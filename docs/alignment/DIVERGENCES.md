@@ -1995,3 +1995,62 @@ the references' differing scopes.
 - **Pinning tests:** `frame_golden compare-all` (default and `-F dst`),
   `crates/hares-input/tests/dx_resolve.rs` (the one-speed `ASHP Cooler`
   resolution case), and `crates/hares-input/tests/hpxml_parity.rs`.
+
+## D-041: Mechanical-ventilation recovery effectiveness is derived from the HVI/CSA C439 rated metrics, not read verbatim
+
+- **Quantity:** the core sensible and latent effectiveness an HPXML HRV or
+  ERV runs at: how the declared recovery ratings (`SRE`, `ASRE`, `TRE`,
+  `ATRE`) and the rated fan power become the effectiveness the equipment
+  applies per step and the envelope's ventilation balance consumes.
+- **Reference behavior:** OpenStudio-HPXML `airflow.rb` applies the rated
+  metrics verbatim as the heat exchanger's effectiveness and substitutes the
+  total fan power into both airstreams; its v1.13.0 form also reverses the
+  cooling-condition denominator's sign, which contradicts the same unit's
+  `SRE`/`TRE` versus `ASRE`/`ATRE` ratings by up to 21.2 percentage points
+  on the HVI-certified EV130 row (tracked upstream in
+  OpenStudio-HPXML#1811). The pre-change HARES resolver was its own defect:
+  it read `SRE`/`TRE` only and set the latent axis to
+  `(TRE - SRE).max(0.0)`, which is identically zero for every real ERV (a
+  total enthalpy effectiveness is always below a sensible one when the two
+  airstreams differ in both temperature and humidity), so every ERV
+  degraded into an HRV with zero latent recovery.
+- **HARES behavior (since this change):** the rated metrics are apparent
+  efficiencies measured with the fan's own power in the airstream, so HARES
+  inverts them through the HVI Publication 920 / CAN-CSA C439 rating
+  conditions (`hares-physics::ventilation::derive_hrv_erv_effectiveness`):
+  the fan power splits evenly between the streams
+  (`P_sup = P_exh = 0.5 * P_fan`), the sensible axis is derived at the
+  heating rating condition, the total axis at the cooling rating condition
+  with a cooling-magnitude denominator (`H = h_in - h_exh > 0`), and the
+  latent axis follows from the consistent after-fan outlet station
+  (`T_out = T_core + P_sup / (m_c * cp)`, `h_out = h_in - eps_T_app * H`,
+  `W_out = W(T_out, h_out)`), so the outlet temperature and humidity ratio
+  are one station pair. An omitted `<FanPower>` defaults to the
+  ANSI/RESNET 301 `1.0 W/CFM`; a fan with no heat-recovery core
+  (`<FanType>balanced</FanType>`) declares no recovery ratings and resolves
+  to the zero-recovery `Balanced` ventilation type, never the HRV default.
+- **Justification:** class (a). The reference's verbatim ratings are the
+  simpler model, but they credit the fan's own power to each airstream in
+  full and its v1.13.0 cooling denominator is sign-reversed; the deeper
+  upstream reference (HVI Publication 920 / CAN-CSA C439) is the measurement
+  standard the ratings themselves are certified under, and its inversion is
+  what makes the rated numbers physically usable as core effectiveness. The
+  latent axis's pre-change subtraction was class (b): a HARES defect, and
+  the root cause of every HARES ERV modelling zero latent recovery.
+- **Measured impact:** the inversion reproduces all 8 HVI-certified
+  RenewAire lab rows across both rating forms (within 0.006 sensible and
+  0.020 latent), with exact numeric oracles at `1e-12`; on a humid-climate
+  dwelling the derived latent recovery lowers the air conditioner's latent
+  cooling load about 7 percent against an equivalent-sensible-effectiveness
+  HRV. All
+  12 golden manifests remain bitwise identical (`CHECKPOINT_VERSION`
+  unchanged). Exhaust-only, supply-only and whole-house fan resolution is
+  unchanged; central fan integrated supply now resolves as a coreless supply
+  fan rather than passing through the unrecognized-type HRV fallback.
+- **Pinning tests:** `crates/hares-physics/src/ventilation.rs` (the numeric
+  oracles, the RenewAire cross-form agreement, the fail-closed bounds),
+  `crates/hares-input/tests/hpxml_parsing_tests.rs` (the per-metric rating
+  rules and the balanced mapping), and
+  `crates/hares-core/tests/ventilation_flow_envelope_coupling.rs` (the
+  end-to-end latent-load comparison, the winter recovery with frost
+  derating, and the balanced fan).

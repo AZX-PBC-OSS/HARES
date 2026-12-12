@@ -3005,3 +3005,49 @@ and remain out, 600FF's peak remains out, and 600 cooling's residual
 is new and worse. The correction stands because the case inputs are
 the standard's; the remaining residuals are the residual-attribution
 study's starting state, and no band moved.
+
+## The HRV/ERV recovery effectiveness is derived from the HVI/CSA C439 rated metrics, and a coreless balanced fan carries none
+
+An HPXML whole-building `VentilationFan` declaring recovery ratings
+(`SensibleRecoveryEfficiency`, `AdjustedSensibleRecoveryEfficiency`,
+`TotalRecoveryEfficiency`, `AdjustedTotalRecoveryEfficiency`) gets its core
+effectiveness from
+`hares_physics::ventilation::derive_hrv_erv_effectiveness`, not from the
+rated numbers read verbatim and not from the legacy
+`(TRE - SRE).max(0.0)` subtraction (identically zero for every real ERV,
+since a total enthalpy effectiveness is always below a sensible one when the
+airstreams differ in both temperature and humidity).
+
+The rated metrics are apparent efficiencies measured with the fan's own
+power in the airstream, so the inversion (HVI Publication 920 / CAN-CSA
+C439) splits the fan power evenly between the streams
+(`P_sup = P_exh = 0.5 * P_fan`), derives the sensible axis at the heating
+rating condition and the total axis at the cooling rating condition with a
+cooling-magnitude denominator, and pairs the latent axis with the same
+after-fan outlet station the sensible axis locates
+(`T_out = T_core + P_sup / (m_c * cp)`,
+`h_out = h_in - eps_T_app * H`, `W_out = W(T_out, h_out)`). An omitted
+`<FanPower>` defaults to the ANSI/RESNET 301 `1.0 W/CFM` before the
+derivation; a rating pair the kernel rejects fails the build, and a raw
+latent effectiveness below zero clamps to zero with a structured warning.
+The per-metric rating rules are the OpenStudio-HPXML Schematron's: an HRV
+declares exactly one sensible rating and no total rating, an ERV exactly one
+of each (mixed `SRE + ATRE` and `ASRE + TRE` allowed), and any fan without
+a heat-recovery core declares none.
+
+`<FanType>balanced</FanType>` resolves to the dedicated `Balanced`
+ventilation type: a 50/50 supply/exhaust fan with no heat-recovery core, so
+zero sensible and latent effectiveness (a supplied non-zero rating fails
+the build), no bypass and no defrost derating. It never inherits the HRV
+type's 70% default recovery. Exhaust-only, supply-only, whole-house and
+unrecognized fan types keep their existing unbalanced resolution.
+
+Out of scope for this change, recorded as follow-ups: supply-fan waste-heat
+injection to the zone thermal port, ERV bypass latent suppression,
+multi-fan flow-weighted aggregation, and HPXML airflow precedence.
+
+Source: HVI Publication 920 rating procedure and CAN/CSA C439; the exact
+numeric oracles and the 8 HVI-certified RenewAire cross-form rows live in
+`crates/hares-physics/src/ventilation.rs`, the boundary rules in
+`crates/hares-input/src/hpxml/ventilation.rs`, and the end-to-end behaviour
+in `crates/hares-core/tests/ventilation_flow_envelope_coupling.rs`.

@@ -2348,7 +2348,7 @@ mod tests {
             assert_eq!(
                 fan.telemetry().get(tk::VENT_SUPPLY_FAN_POWER_W),
                 Some(30.0),
-                "supply fan power undeterred at {t_outdoor} C"
+                "supply fan power not derated at {t_outdoor} C"
             );
             assert_eq!(
                 fan.telemetry().get(tk::VENT_EXHAUST_FAN_POWER_W),
