@@ -22,10 +22,10 @@ use crate::{Equipment, EquipmentConfig, EquipmentRegistry, load_versioned, try_s
 use super::siting::{self, Siting};
 
 // The gas water heater's per-step heat-injection allocation accumulator,
-// read by the site's witness test only: the step brackets the
-// `heat_injections` buffer's construction (a fresh `vec![]` per step,
-// the census's one-allocation-per-water-heater-step site). The counting
-// allocator is installed by this crate's test build alone.
+// read by the site's witness test only: the step brackets the persistent
+// `heat_injections` scratch's clear-and-refill, the census's former
+// one-allocation-per-water-heater-step site. The counting allocator is
+// installed by this crate's test build alone.
 #[cfg(test)]
 thread_local! {
     static GAS_WH_HEAT_INJECTIONS_SITE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -63,31 +63,50 @@ const DEFAULT_BURNER_INPUT_W: f64 = 11_000.0;
 const DEFAULT_BURNER_EFFICIENCY: f64 = 0.78;
 const DEFAULT_FLUE_LOSS_FRACTION: f64 = 0.10;
 const GAS_WH_CHECKPOINT_VERSION: u32 = 3;
-// Standing pilot thermal power in watts (post-conversion heat delivered to the
-// tank or ambient). Typical standing pilot gas consumption is 200–800 BTU/h
-// (60–230 W thermal). 150 W is a reasonable midpoint for residential gas storage
-// water heaters. ASHRAE HoF 2021 Ch.51 Table 2 range; DOE 10 CFR 430 Subpart C
-// App. E §2.6.
-const DEFAULT_PILOT_POWER_W: f64 = 150.0;
+/// Standing-pilot default thermal power [W]: 450 Btu/h, the typical
+/// residential gas storage pilot in Maguire & Burch (2013) p. 4 (citing the
+/// US DOE 2001 Water Heater Final Rule TSD). Expressed through the shared
+/// units helper so this crate carries no raw imperial conversion constant.
+fn default_standing_pilot_power_w() -> f64 {
+    hares_physics::units::power_btu_h_to_w(450.0)
+}
 
-/// Standing-pilot default power from an `ignition_type` override.
+/// Resolve the standing-pilot thermal power [W] from an `ignition_type`
+/// override.
+///
+/// The standing pilot is opt-in: the standard HPXML `<WaterHeatingSystem>`
+/// declares neither a pilot power nor an ignition type, and the reference
+/// models leave the pilot at zero unless one is declared (10 CFR Part 430
+/// Subpart B Appendix E credits the standby/pilot energy inside EF/UEF;
+/// EnergyPlus `WaterHeater:Mixed` defaults Off Cycle Parasitic Fuel to 0 W;
+/// OpenStudio-HPXML `waterheater.rb` and OCHRE `WaterHeater.py` default it
+/// off). A non-gas storage water heater routed to this class therefore burns
+/// no phantom pilot.
 ///
 /// Electronic-ignition spellings mean no pilot light; standing-pilot
-/// spellings keep the default. Any other value is a configuration error —
-/// a typo of "electronic" silently running a standing pilot would burn
-/// ~150 W for the whole simulation with no signal. Matched via
+/// spellings select [`default_standing_pilot_power_w`]. Any other value is a
+/// configuration error: a typo of "electronic" silently running a standing
+/// pilot would burn fuel for the whole simulation with no signal. Matched via
 /// [`normalize_config_name`](crate::config::normalize_config_name)
 /// (case/whitespace/underscore-insensitive).
 fn default_pilot_power_w(ignition_type: Option<&str>) -> Result<f64, HaresError> {
     let Some(s) = ignition_type else {
-        return Ok(DEFAULT_PILOT_POWER_W);
+        return Ok(0.0);
     };
     match crate::config::normalize_config_name(s).as_str() {
-        "electronic" | "electronicignition" => Ok(0.0),
-        "standingpilot" | "pilot" => Ok(DEFAULT_PILOT_POWER_W),
+        "electronic"
+        | "electronicignition"
+        | "iid"
+        | "intermittent"
+        | "intermittentignition"
+        | "spark"
+        | "none" => Ok(0.0),
+        "standingpilot" | "pilot" => Ok(default_standing_pilot_power_w()),
         _ => Err(HaresError::Equipment(format!(
-            "invalid ignition_type '{s}': expected ElectronicIgnition or StandingPilot \
-             (case/whitespace/underscore-insensitive)"
+            "invalid ignition_type '{s}': expected an electronic-ignition spelling \
+             (electronic, electronic ignition, iid, intermittent, spark, none) or a \
+             standing-pilot spelling (standing pilot, pilot); \
+             case/whitespace/underscore-insensitive"
         ))),
     }
 }
@@ -161,10 +180,15 @@ pub struct GasWH {
     /// OCHRE WaterHeater.py:712-723: skin_loss_frac depends on Energy Factor.
     /// EF < 0.7 → 0.64, EF < 0.8 → 0.91, else 0.96
     skin_loss_fraction: f64,
-    /// Maximum safe tank temperature (°C); burner is locked out above this.
+    /// Maximum operating tank temperature (°C); burner and standing pilot
+    /// are cut out while any node is above this limit.
     max_tank_temp_c: f64,
-    /// Fraction of pilot thermal power routed to tank water; remainder to ambient zone.
-    /// Default 0.80 per EnergyPlus OffCycParaFracToTank (WaterThermalTanks.cc:6213-6214).
+    /// Fraction of standing pilot thermal power routed to the tank water;
+    /// the remainder leaves through the central flue. Defaults to the main
+    /// burner's net conversion efficiency to the tank
+    /// (`burner_efficiency_constant * (1 - flue_loss_fraction)`): Maguire &
+    /// Burch (2013) pp. 2-4 take the pilot's conversion efficiency equal to
+    /// the burner's.
     pilot_fraction_to_tank: f64,
     // --- Demand response state ---
     dr_setpoint_offset_c: f64,
@@ -202,6 +226,7 @@ struct GasWhTelemetryCaches {
     fuel_input_w: TelemetrySlotCache,
     pilot_heat_to_water_w: TelemetrySlotCache,
     pilot_heat_to_ambient_w: TelemetrySlotCache,
+    pilot_heat_to_flue_w: TelemetrySlotCache,
     pilot_kw: TelemetrySlotCache,
     fuel_input_kw: TelemetrySlotCache,
     flue_loss_w: TelemetrySlotCache,
@@ -296,7 +321,7 @@ impl GasWH {
             // Default EF ~0.78 → skin_loss_fraction = 0.91
             skin_loss_fraction: default_skin_loss_fraction(DEFAULT_BURNER_EFFICIENCY),
             max_tank_temp_c: DEFAULT_MAX_TANK_TEMP_C,
-            pilot_fraction_to_tank: 0.80,
+            pilot_fraction_to_tank: DEFAULT_BURNER_EFFICIENCY * (1.0 - DEFAULT_FLUE_LOSS_FRACTION),
             dr_setpoint_offset_c: 0.0,
             dr_load_fraction: 1.0,
             dr_duration_remaining_s: None,
@@ -346,6 +371,23 @@ impl GasWH {
             self.deadband_c,
             self.burner_on,
         )
+    }
+
+    /// Whether the tank's high-limit cutout is tripped.
+    ///
+    /// The cutout is the auto-resetting operating high-limit (`max_tank_temp_c`,
+    /// default 60 C, matching the sibling storage classes), not a single-use
+    /// ECO fuse: it trips while any tank node is non-finite or above the
+    /// limit and resets as soon as every node has cooled back to the limit.
+    /// It is pure and idempotent, so the thermal pipeline's repeated
+    /// `update_control` calls within one step neither latch nor double-count
+    /// it. The non-finite test is per node: `f64::max` would discard a NaN
+    /// against a numeric sibling and miss it.
+    fn is_high_limit_tripped(&self) -> bool {
+        self.tank
+            .node_temps()
+            .iter()
+            .any(|&temp| !temp.is_finite() || temp > self.max_tank_temp_c)
     }
 }
 
@@ -511,7 +553,13 @@ impl GasWH {
         self.skin_loss_fraction = c
             .skin_loss_fraction
             .unwrap_or_else(|| default_skin_loss_fraction(self.burner_efficiency_constant));
-        self.pilot_fraction_to_tank = c.pilot_fraction_to_tank.unwrap_or(0.80);
+        // Default the pilot's tank share to the main burner's net conversion
+        // efficiency to the tank. With HPXML resolving flue_loss_fraction to
+        // 0.0 this equals the UA fit's conversion efficiency, so an explicit
+        // standing pilot carries the DOE EF/UEF energy balance exactly.
+        self.pilot_fraction_to_tank = c
+            .pilot_fraction_to_tank
+            .unwrap_or(self.burner_efficiency_constant * (1.0 - self.flue_loss_fraction));
         self.max_tank_temp_c = c.max_tank_temp_c.unwrap_or(DEFAULT_MAX_TANK_TEMP_C);
 
         self.dr_setpoint_offset_c = 0.0;
@@ -601,16 +649,10 @@ impl Equipment for GasWH {
     }
 
     fn update_control(&mut self, env: &EnvironmentState) -> OperatingMode {
-        // Safety cutout: force off if ANY node exceeds max tank temperature.
-        // A high-limit aquastat/thermal fuse responds to the hottest point in the tank.
-        let max_node_temp = self
-            .tank
-            .node_temps()
-            .iter()
-            .copied()
-            .reduce(f64::max)
-            .expect("node_temps is never empty");
-        if !max_node_temp.is_finite() || max_node_temp > self.max_tank_temp_c {
+        // Safety cutout: force off if ANY node exceeds the high limit (or is
+        // non-finite). A high-limit aquastat responds to the hottest point in
+        // the tank.
+        if self.is_high_limit_tripped() {
             self.burner_on = false;
             return OperatingMode::Off;
         }
@@ -629,9 +671,26 @@ impl Equipment for GasWH {
         ports: &mut PortSlots,
     ) -> std::result::Result<(), HaresError> {
         let ambient_c = self.siting.dry_bulb_c(env, &self.descriptor.name)?;
+        // The cutout state is read before the tank is stepped and is
+        // independent of the burner dispatch, so the pilot and the ideal-
+        // capacity make-up see the same tripped state `update_control` used.
+        let high_limit_tripped = self.is_high_limit_tripped();
         let mode = self.update_control(env);
         let ctrl_duty =
             (self.duty_cycle * self.dr_load_fraction * self.ctrl_load_fraction).clamp(0.0, 1.0);
+
+        // Standing pilot heat: the captured fraction heats the tank water at
+        // the burner node, the remainder leaves through the central flue
+        // (Burch & Erickson 2004 p. 394; EnergyPlus WaterThermalTanks.cc:7648,
+        // 8643). Only the high-limit cutout extinguishes an untripped pilot;
+        // ordinary Off, demand response, and a grid outage leave it lit.
+        let active_pilot_power_w = if high_limit_tripped {
+            0.0
+        } else {
+            self.pilot_power_w
+        };
+        let pilot_heat_to_water_w = active_pilot_power_w * self.pilot_fraction_to_tank;
+        let pilot_heat_to_flue_w = active_pilot_power_w * (1.0 - self.pilot_fraction_to_tank);
 
         // Ideal capacity mode (coarse timesteps >= 5 min): compute the duty
         // cycle fraction that delivers just enough heat to maintain the
@@ -649,7 +708,12 @@ impl Equipment for GasWH {
                     ambient_c,
                     dt_s,
                 );
-                (ideal_w / effective_capacity_w).clamp(0.0, 1.0) * ctrl_duty
+                // The pilot already delivers `pilot_heat_to_water_w` to the
+                // burner node this step; the burner only makes up the rest of
+                // the ideal demand, so an explicit standing pilot does not
+                // overshoot the setpoint.
+                ((ideal_w - pilot_heat_to_water_w).max(0.0) / effective_capacity_w).clamp(0.0, 1.0)
+                    * ctrl_duty
             } else {
                 ctrl_duty
             }
@@ -672,12 +736,6 @@ impl Equipment for GasWH {
         let gross_heat_w = burner_input_w * efficiency;
         let flue_loss_w = gross_heat_w * self.flue_loss_fraction;
         let tank_heat_w = (gross_heat_w - flue_loss_w).max(0.0);
-
-        // Standing pilot heat: fraction goes to tank water, remainder to ambient.
-        // EnergyPlus WaterThermalTanks.cc models this as OffCycParaLoad with
-        // OffCycParaFracToTank routing a fraction to the tank.
-        let pilot_heat_to_water_w = self.pilot_power_w * self.pilot_fraction_to_tank;
-        let pilot_heat_to_ambient_w = self.pilot_power_w * (1.0 - self.pilot_fraction_to_tank);
 
         // The step's heat injections, built in the equipment's persistent
         // scratch (cleared, refilled): the burner's and the pilot's tank
@@ -703,26 +761,26 @@ impl Equipment for GasWH {
         }
         let heat_injections = &self.heat_injections_scratch;
 
-        // Conservation invariant: pilot thermal power must equal sum of routed
-        // components. Debug-build check: the split is `p f + p (1 - f)`.
+        // Conservation invariant: the active pilot thermal power equals the
+        // sum of its routed components. Debug-build check: the split is
+        // `p f + p (1 - f)`.
         #[cfg(debug_assertions)]
         {
-            let expected = pilot_heat_to_water_w + pilot_heat_to_ambient_w;
-            let actual = self.pilot_power_w;
+            let expected = pilot_heat_to_water_w + pilot_heat_to_flue_w;
             assert!(
-                (expected - actual).abs() < 1e-6,
-                "pilot heat not conserved: {expected:.9} != {actual:.9}"
+                (expected - active_pilot_power_w).abs() < 1e-6,
+                "pilot heat not conserved: {expected:.9} != {active_pilot_power_w:.9}"
             );
         }
 
         // Standby skin loss to the tank's surroundings, computed before
         // tank.step() updates temperatures. OCHRE WaterHeater.py:712-723:
-        // fraction of tank UA losses that reach the surrounding air.
+        // fraction of tank UA losses that reach the surrounding air. The
+        // pilot's uncaptured heat leaves through the central flue, not here.
         let avg_temp_before =
             weighted_average_tank_temp(self.tank.node_temps(), self.tank.node_volumes_m3());
         let standby_loss_w = self.tank.ua_w_per_k() * (avg_temp_before - ambient_c).max(0.0);
-        let skin_loss_to_surroundings_w =
-            standby_loss_w * self.skin_loss_fraction + pilot_heat_to_ambient_w;
+        let skin_loss_to_surroundings_w = standby_loss_w * self.skin_loss_fraction;
 
         let draw_l_per_min_source = self.draw_l_per_min_source.as_mut();
         let mains_temp_c_source = self.mains_temp_c_source.as_mut();
@@ -778,7 +836,7 @@ impl Equipment for GasWH {
         self.draw_tracker
             .accumulate(draw_volume_l, env.current_time.hour());
 
-        let fuel_input_w = burner_input_w + self.pilot_power_w;
+        let fuel_input_w = burner_input_w + active_pilot_power_w;
         if fuel_input_w > 0.0 {
             ports.accumulate(&PortContribution::Fuel {
                 fuel_type: self.fuel_type,
@@ -786,7 +844,7 @@ impl Equipment for GasWH {
             })?;
         }
 
-        let rated_fan_electric_w = if self.burner_on {
+        let rated_fan_electric_w = if burner_input_w > 0.0 {
             self.fan_power_w
         } else {
             0.0
@@ -863,7 +921,7 @@ impl Equipment for GasWH {
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.pilot_power_w,
             tk::PILOT_POWER_W,
-            self.pilot_power_w,
+            active_pilot_power_w,
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.fuel_input_w,
@@ -878,12 +936,17 @@ impl Equipment for GasWH {
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.pilot_heat_to_ambient_w,
             tk::PILOT_HEAT_TO_AMBIENT_W,
-            pilot_heat_to_ambient_w,
+            0.0,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.pilot_heat_to_flue_w,
+            tk::PILOT_HEAT_TO_FLUE_W,
+            pilot_heat_to_flue_w,
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.pilot_kw,
             tk::PILOT_KW,
-            self.pilot_power_w,
+            active_pilot_power_w,
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.fuel_input_kw,
@@ -1090,7 +1153,16 @@ impl Equipment for GasWH {
             tk::OPERATING_MODE,
             if decoded.burner_on { 1.0 } else { 0.0 },
         );
-        self.telemetry.insert(tk::PILOT_HEAT_TO_WATER_W, 0.0);
+        self.telemetry.insert(
+            tk::PILOT_HEAT_TO_WATER_W,
+            decoded.pilot_power_w * decoded.pilot_fraction_to_tank,
+        );
+        self.telemetry.insert(
+            tk::PILOT_HEAT_TO_FLUE_W,
+            decoded.pilot_power_w * (1.0 - decoded.pilot_fraction_to_tank),
+        );
+        // The pilot's uncaptured heat leaves through the central flue; the
+        // ambient channel stays registered at 0.0 for schema compatibility.
         self.telemetry.insert(tk::PILOT_HEAT_TO_AMBIENT_W, 0.0);
         // Rebuild the restore-instant output from the persisted step
         // values — mirroring the step's own literal: the flows from the
@@ -1214,7 +1286,7 @@ pub fn register_with_registry(registry: &mut EquipmentRegistry) {
 }
 
 fn default_telemetry() -> Telemetry {
-    let mut telemetry = Telemetry::with_capacity(16);
+    let mut telemetry = Telemetry::with_capacity(18);
     telemetry.insert(tk::TANK_AVG_TEMP_C, 0.0);
     telemetry.insert(tk::BURNER_EFFICIENCY, 0.0);
     telemetry.insert(tk::BURNER_EFFICIENCY_SOURCE, 0.0);
@@ -1232,6 +1304,7 @@ fn default_telemetry() -> Telemetry {
     telemetry.insert(tk::OUTLET_TEMP_C, 0.0);
     telemetry.insert(tk::PILOT_HEAT_TO_WATER_W, 0.0);
     telemetry.insert(tk::PILOT_HEAT_TO_AMBIENT_W, 0.0);
+    telemetry.insert(tk::PILOT_HEAT_TO_FLUE_W, 0.0);
     telemetry
 }
 
@@ -1258,7 +1331,8 @@ fn telemetry_fields(n_nodes: usize) -> Vec<TelemetryField> {
         TelemetryField::power_w(tk::BURNER_POWER_W, "Gas burner thermal input power"),
         TelemetryField::power_w(
             tk::PILOT_POWER_W,
-            "Pilot light fuel input power (continuous)",
+            "Pilot light fuel input power (0 W unless a standing pilot is configured; \
+             extinguished while the high-limit cutout is tripped)",
         ),
         TelemetryField::power_w(tk::FUEL_INPUT_W, "Total fuel consumption rate"),
         TelemetryField::power_kw(tk::PILOT_KW, "Pilot light fuel input power"),
@@ -1299,7 +1373,7 @@ fn telemetry_fields(n_nodes: usize) -> Vec<TelemetryField> {
     }
     fields.push(TelemetryField::power_w(
         tk::SKIN_LOSS_W,
-        "Tank jacket (skin) and pilot heat loss to the surrounding zone or ambient location",
+        "Tank jacket (skin) heat loss to the surrounding zone or ambient location",
     ));
     fields.push(TelemetryField::power_w(
         tk::PILOT_HEAT_TO_WATER_W,
@@ -1307,7 +1381,12 @@ fn telemetry_fields(n_nodes: usize) -> Vec<TelemetryField> {
     ));
     fields.push(TelemetryField::power_w(
         tk::PILOT_HEAT_TO_AMBIENT_W,
-        "Pilot thermal power routed to ambient zone",
+        "Pilot thermal power routed to the ambient zone (always 0; uncaptured \
+         pilot heat exits through pilot_heat_to_flue_w)",
+    ));
+    fields.push(TelemetryField::power_w(
+        tk::PILOT_HEAT_TO_FLUE_W,
+        "Pilot thermal power exhausted through the central flue",
     ));
     fields
 }
@@ -1475,6 +1554,10 @@ mod tests {
                     typed.draw_flow_rate_kg_s = Some(*x)
                 }
                 ("draw_flow_rate_kg_s", None) => typed.draw_flow_rate_kg_s = None,
+                ("ua_w_per_k", Some(crate::config::ConfigValue::Float(x))) => {
+                    typed.ua_w_per_k = Some(*x)
+                }
+                ("ua_w_per_k", None) => typed.ua_w_per_k = None,
                 ("ignition_type", Some(crate::config::ConfigValue::Text(x))) => {
                     typed.ignition_type = Some(x.clone())
                 }
@@ -1541,13 +1624,10 @@ mod tests {
     }
 
     /// The gas water heater's heat-injection allocation, the witness for
-    /// the census's per-water-heater-step site: the step built a fresh
-    /// `heat_injections` vector every step (the burner's and the pilot's
-    /// tank injections are known up front, so the buffer is a scratch).
-    /// The site accumulator brackets exactly the vector's construction.
-    /// RED at the parent: one allocation per step, every step (the
-    /// pilot's tank share fires every step). GREEN when the buffer is a
-    /// persistent scratch: zero on every step after the first.
+    /// the census's per-water-heater-step site: the burner and pilot tank
+    /// injections are known up front, so the persistent scratch is cleared
+    /// and refilled without allocating after its first fill. The site
+    /// accumulator brackets exactly that clear-and-refill path.
     #[test]
     fn gas_wh_heat_injections_are_allocation_free_after_the_first_step() {
         let config = config();
@@ -1841,6 +1921,488 @@ mod tests {
             "Burner must fire when all nodes are below max_tank_temp_c"
         );
         assert!(eq.burner_on);
+    }
+
+    /// The high-limit cutout gates BOTH the main burner and the standing
+    /// pilot: once any tank node is above `max_tank_temp_c`, the step reports
+    /// zero burner, zero active pilot, and zero routed pilot heat.
+    #[test]
+    fn high_limit_cutout_extinguishes_burner_and_pilot() {
+        let cfg = config_with_extras(&[
+            ("pilot_power_w", Some(150.0.into())),
+            ("initial_tank_temp_c", Some(40.0.into())),
+            ("max_tank_temp_c", Some(60.0.into())),
+            ("draw_flow_rate_kg_s", Some(0.0.into())),
+        ]);
+        let e = env(21.0);
+        let mut eq = GasWH::new(cfg.clone());
+        eq.init(&cfg, &e).unwrap();
+
+        eq.tank.node_temps_mut().fill(61.0);
+        let mut p = ports();
+        eq.step(&e, Duration::from_secs(60), &mut p).unwrap();
+
+        // Idempotent across repeated control passes within one step.
+        assert_eq!(eq.update_control(&e), hares_types::OperatingMode::Off);
+        assert_eq!(eq.update_control(&e), hares_types::OperatingMode::Off);
+        assert!(!eq.burner_on, "the tripped cutout must hold the burner off");
+        assert_eq!(eq.telemetry().get(tk::BURNER_POWER_W), Some(0.0));
+        assert_eq!(eq.telemetry().get(tk::PILOT_POWER_W), Some(0.0));
+        assert_eq!(eq.telemetry().get(tk::FUEL_INPUT_W), Some(0.0));
+        assert_eq!(eq.telemetry().get(tk::PILOT_HEAT_TO_WATER_W), Some(0.0));
+        assert_eq!(eq.telemetry().get(tk::PILOT_HEAT_TO_FLUE_W), Some(0.0));
+        assert_eq!(p.fuel.get(hares_types::FuelType::Gas), 0.0);
+        assert_eq!(
+            eq.core_output()
+                .flows
+                .fuel_w
+                .expect("gas fuel output")
+                .consumption_w,
+            0.0,
+            "the tripped cutout must also extinguish fuel in CoreOutput"
+        );
+    }
+
+    /// A non-finite tank node trips the high-limit cutout: the per-node check
+    /// catches a NaN that a reduced `f64::max` would discard against numeric
+    /// siblings. The tank itself fails closed on a non-finite node (its
+    /// inversion check rejects the profile), so the cutout predicate is
+    /// asserted directly; the >`max_tank_temp_c` case covers the step path's
+    /// pilot shutoff.
+    #[test]
+    fn high_limit_cutout_trips_on_a_non_finite_node() {
+        let cfg = config_with_extras(&[
+            ("pilot_power_w", Some(150.0.into())),
+            ("initial_tank_temp_c", Some(40.0.into())),
+            ("max_tank_temp_c", Some(60.0.into())),
+            ("draw_flow_rate_kg_s", Some(0.0.into())),
+        ]);
+        let e = env(21.0);
+        let mut eq = GasWH::new(cfg.clone());
+        eq.init(&cfg, &e).unwrap();
+
+        let n = eq.tank.node_temps().len();
+        eq.tank.node_temps_mut()[n / 2] = f64::NAN;
+        assert!(
+            eq.is_high_limit_tripped(),
+            "a NaN node must trip the high-limit cutout"
+        );
+        assert_eq!(eq.update_control(&e), hares_types::OperatingMode::Off);
+        assert!(!eq.burner_on, "the tripped cutout must hold the burner off");
+
+        // Cool the tank below the limit: the cutout resets even after the
+        // non-finite excursion.
+        eq.tank.node_temps_mut().fill(59.0);
+        assert!(
+            !eq.is_high_limit_tripped(),
+            "the cutout must reset once every node is finite and at the limit"
+        );
+    }
+
+    /// The high-limit cutout auto-resets rather than latching: once the tank
+    /// cools back to the limit, the pilot relights. A latched cutout would
+    /// permanently brick hot water after a brief overshoot.
+    #[test]
+    fn high_limit_cutout_auto_resets_when_the_tank_cools() {
+        let cfg = config_with_extras(&[
+            ("pilot_power_w", Some(150.0.into())),
+            ("pilot_fraction_to_tank", Some(0.80.into())),
+            ("initial_tank_temp_c", Some(40.0.into())),
+            ("setpoint_c", Some(52.0.into())),
+            ("max_tank_temp_c", Some(60.0.into())),
+            ("draw_flow_rate_kg_s", Some(0.0.into())),
+        ]);
+        let e = env(21.0);
+        let mut eq = GasWH::new(cfg.clone());
+        eq.init(&cfg, &e).unwrap();
+
+        eq.tank.node_temps_mut().fill(61.0);
+        let mut p = ports();
+        eq.step(&e, Duration::from_secs(60), &mut p).unwrap();
+        assert_eq!(eq.telemetry().get(tk::PILOT_POWER_W), Some(0.0));
+
+        eq.tank.node_temps_mut().fill(60.0);
+        let mut p = ports();
+        eq.step(&e, Duration::from_secs(60), &mut p).unwrap();
+        assert!(
+            eq.telemetry().get(tk::PILOT_POWER_W).unwrap_or(0.0) > 0.0,
+            "the pilot must relight once every node reaches the limit"
+        );
+        assert!(
+            eq.telemetry().get(tk::PILOT_HEAT_TO_FLUE_W).unwrap_or(0.0) > 0.0,
+            "the relit pilot's flue heat must return"
+        );
+
+        // Cool below the thermostat's call edge: the burner resumes too.
+        eq.tank.node_temps_mut().fill(45.0);
+        let mut p = ports();
+        eq.step(&e, Duration::from_secs(60), &mut p).unwrap();
+        assert!(
+            eq.telemetry().get(tk::BURNER_POWER_W).unwrap_or(0.0) > 0.0,
+            "the burner must resume once the tank has cooled below the call edge"
+        );
+    }
+
+    /// A low-UA tank (0.5 W/K) with a large explicit standing pilot and no
+    /// draw must stay bounded by the high-limit cutout: the pilot cycles off
+    /// above `max_tank_temp_c` and relights as the tank cools, so 14 days of
+    /// zero-draw operation never approaches the 100 C tank-temperature
+    /// invariant.
+    #[test]
+    fn low_ua_zero_draw_tank_with_pilot_stays_below_the_high_limit() {
+        let cfg = config_with_extras(&[
+            ("pilot_power_w", Some(150.0.into())),
+            ("pilot_fraction_to_tank", Some(0.80.into())),
+            ("ua_w_per_k", Some(0.5.into())),
+            ("initial_tank_temp_c", Some(40.0.into())),
+            ("setpoint_c", Some(52.0.into())),
+            ("max_tank_temp_c", Some(60.0.into())),
+            ("draw_flow_rate_kg_s", Some(0.0.into())),
+        ]);
+        let mut e = env(21.0);
+        e.time_res = ChronoDuration::seconds(3600);
+        let mut eq = GasWH::new(cfg.clone());
+        eq.init(&cfg, &e).unwrap();
+
+        let mut p = ports();
+        let mut peak_temp_c = f64::NEG_INFINITY;
+        for _ in 0..(14 * 24) {
+            eq.step(&e, Duration::from_secs(3600), &mut p).unwrap();
+            for &temp in eq.tank.node_temps() {
+                peak_temp_c = peak_temp_c.max(temp);
+            }
+        }
+        assert!(
+            peak_temp_c <= 61.0,
+            "the cutout must hold the zero-draw tank near max_tank_temp_c; \
+             peak {peak_temp_c:.3} C"
+        );
+        assert!(
+            peak_temp_c < 100.0,
+            "the zero-draw tank must never approach the 100 C tank-temperature \
+             invariant; peak {peak_temp_c:.3} C"
+        );
+    }
+
+    /// Only the high-limit cutout extinguishes an untripped standing pilot:
+    /// an ordinary mode override Off, a full-shed demand-response event, and
+    /// a grid outage all leave the pilot burning.
+    #[test]
+    fn untripped_standing_pilot_survives_off_dr_and_grid_outage() {
+        use hares_types::{ControlSignal, DRLevel, OperatingMode};
+
+        let cfg = config_with_extras(&[
+            ("pilot_power_w", Some(150.0.into())),
+            ("pilot_fraction_to_tank", Some(0.80.into())),
+            ("initial_tank_temp_c", Some(52.0.into())),
+            ("setpoint_c", Some(52.0.into())),
+            ("max_tank_temp_c", Some(60.0.into())),
+            ("draw_flow_rate_kg_s", Some(0.0.into())),
+        ]);
+        let mut e = env(21.0);
+        let mut eq = GasWH::new(cfg.clone());
+        eq.init(&cfg, &e).unwrap();
+
+        // Ordinary mode override Off: the burner stops, the pilot stays lit.
+        eq.apply_control(&ControlSignal::ModeOverride {
+            mode: OperatingMode::Off,
+        })
+        .unwrap();
+        let mut p = ports();
+        eq.step(&e, Duration::from_secs(60), &mut p).unwrap();
+        assert_eq!(eq.telemetry().get(tk::BURNER_POWER_W), Some(0.0));
+        assert!(eq.telemetry().get(tk::PILOT_POWER_W).unwrap_or(0.0) > 0.0);
+        eq.apply_control(&ControlSignal::ModeOverrideRelease)
+            .unwrap();
+
+        // Full-shed demand response.
+        eq.apply_control(&ControlSignal::DemandResponse {
+            level: DRLevel::GridEmergency,
+            duration_s: None,
+        })
+        .unwrap();
+        let mut p = ports();
+        eq.step(&e, Duration::from_secs(60), &mut p).unwrap();
+        assert_eq!(eq.telemetry().get(tk::BURNER_POWER_W), Some(0.0));
+        assert!(eq.telemetry().get(tk::PILOT_POWER_W).unwrap_or(0.0) > 0.0);
+
+        // Grid outage: the pilot is fuel-side heat and keeps burning.
+        e.grid.voltage_pu = 0.0;
+        let mut p = ports();
+        eq.step(&e, Duration::from_secs(60), &mut p).unwrap();
+        assert!(eq.telemetry().get(tk::PILOT_POWER_W).unwrap_or(0.0) > 0.0);
+        assert!(eq.telemetry().get(tk::PILOT_HEAT_TO_FLUE_W).unwrap_or(0.0) > 0.0);
+    }
+
+    /// At coarse timesteps the ideal-capacity burner duty subtracts the
+    /// pilot's tank heat first, so an explicit standing pilot replaces burner
+    /// heat one-for-one instead of overshooting the setpoint.
+    #[test]
+    fn ideal_capacity_subtracts_pilot_heat_from_the_burner_duty() {
+        let make = |pilot_w: f64| {
+            config_with_extras(&[
+                ("pilot_power_w", Some(pilot_w.into())),
+                ("pilot_fraction_to_tank", Some(0.80.into())),
+                ("initial_tank_temp_c", Some(40.0.into())),
+                ("setpoint_c", Some(52.0.into())),
+                ("deadband_c", Some(2.0.into())),
+                ("flue_loss_fraction", Some(0.0.into())),
+                ("conversion_efficiency", Some(0.8.into())),
+                ("energy_factor", None),
+                ("uniform_energy_factor", None),
+                ("max_tank_temp_c", Some(300.0.into())),
+                ("draw_flow_rate_kg_s", Some(0.0.into())),
+            ])
+        };
+        let mut e = env(21.0);
+        e.time_res = ChronoDuration::seconds(300);
+
+        let cfg_no = make(0.0);
+        let cfg_yes = make(500.0);
+        let mut eq_no = GasWH::new(cfg_no.clone());
+        eq_no.init(&cfg_no, &e).unwrap();
+        let mut eq_yes = GasWH::new(cfg_yes.clone());
+        eq_yes.init(&cfg_yes, &e).unwrap();
+
+        let mut p_no = ports();
+        let mut p_yes = ports();
+        eq_no.step(&e, Duration::from_secs(300), &mut p_no).unwrap();
+        eq_yes
+            .step(&e, Duration::from_secs(300), &mut p_yes)
+            .unwrap();
+
+        let burner_no = eq_no.telemetry().get(tk::BURNER_POWER_W).unwrap();
+        let burner_yes = eq_yes.telemetry().get(tk::BURNER_POWER_W).unwrap();
+        assert!(
+            burner_no > 0.0 && burner_yes > 0.0,
+            "both tanks must fire in ideal mode; no-pilot={burner_no}, pilot={burner_yes}"
+        );
+        assert!(
+            burner_no - burner_yes > 0.0,
+            "the pilot's tank heat must reduce the burner duty: \
+             no-pilot={burner_no}, pilot={burner_yes}"
+        );
+        for (no_pilot, with_pilot) in eq_no.tank.node_temps().iter().zip(eq_yes.tank.node_temps()) {
+            assert!(
+                (no_pilot - with_pilot).abs() < 0.01,
+                "the pilot must replace burner heat, not add to it: \
+                 {no_pilot} vs {with_pilot}"
+            );
+        }
+    }
+
+    /// When the standing pilot covers the rest of an ongoing coarse-step
+    /// heating call, the burner duty and its draft fan both fall to zero.
+    #[test]
+    fn ideal_capacity_fully_met_by_pilot_stops_the_draft_fan() {
+        let cfg = config_with_extras(&[
+            ("pilot_power_w", None),
+            ("ignition_type", Some("standing pilot".into())),
+            ("fan_power_w", Some(65.0.into())),
+            ("initial_tank_temp_c", Some(51.9.into())),
+            ("setpoint_c", Some(52.0.into())),
+            ("deadband_c", Some(2.0.into())),
+            ("draw_flow_rate_kg_s", Some(0.0.into())),
+        ]);
+        let mut e = env(21.0);
+        e.time_res = ChronoDuration::seconds(300);
+        let mut eq = GasWH::new(cfg.clone());
+        eq.init(&cfg, &e).unwrap();
+        // A burner already in its on-cycle remains calling below setpoint.
+        eq.burner_on = true;
+        assert_eq!(eq.update_control(&e), hares_types::OperatingMode::Heating);
+
+        let mut p = ports();
+        eq.step(&e, Duration::from_secs(300), &mut p).unwrap();
+
+        assert!(eq.telemetry().get(tk::PILOT_POWER_W).unwrap() > 0.0);
+        assert_eq!(eq.telemetry().get(tk::BURNER_POWER_W), Some(0.0));
+        assert_eq!(
+            eq.telemetry().get(tk::FAN_ELECTRIC_W),
+            Some(0.0),
+            "a zero-duty burner must not run its draft fan"
+        );
+        assert_eq!(p.electrical.load_power_w, 0.0);
+        assert_eq!(p.electrical.reactive_power_var, 0.0);
+    }
+
+    /// `pilot_fraction_to_tank` defaults to the main burner's net conversion
+    /// efficiency to the tank and honours an explicit override.
+    #[test]
+    fn pilot_fraction_defaults_to_net_burner_conversion_efficiency() {
+        let cfg = config_with_extras(&[
+            ("pilot_power_w", Some(100.0.into())),
+            ("conversion_efficiency", Some(0.8.into())),
+            ("energy_factor", None),
+            ("uniform_energy_factor", None),
+            ("flue_loss_fraction", Some(0.25.into())),
+            ("initial_tank_temp_c", Some(40.0.into())),
+            ("max_tank_temp_c", Some(300.0.into())),
+            ("draw_flow_rate_kg_s", Some(0.0.into())),
+        ]);
+        let mut eq = GasWH::new(cfg.clone());
+        eq.init(&cfg, &env(21.0)).unwrap();
+        assert!(
+            (eq.pilot_fraction_to_tank - 0.6).abs() < 1e-12,
+            "unset pilot fraction must default to burner_efficiency * (1 - flue_loss); \
+             got {}",
+            eq.pilot_fraction_to_tank
+        );
+
+        let cfg_override = config_with_extras(&[
+            ("pilot_power_w", Some(100.0.into())),
+            ("conversion_efficiency", Some(0.8.into())),
+            ("energy_factor", None),
+            ("uniform_energy_factor", None),
+            ("flue_loss_fraction", Some(0.25.into())),
+            ("pilot_fraction_to_tank", Some(0.95.into())),
+            ("initial_tank_temp_c", Some(40.0.into())),
+            ("max_tank_temp_c", Some(300.0.into())),
+            ("draw_flow_rate_kg_s", Some(0.0.into())),
+        ]);
+        let mut eq_override = GasWH::new(cfg_override.clone());
+        eq_override.init(&cfg_override, &env(21.0)).unwrap();
+        assert!(
+            (eq_override.pilot_fraction_to_tank - 0.95).abs() < 1e-12,
+            "an explicit pilot fraction must win; got {}",
+            eq_override.pilot_fraction_to_tank
+        );
+    }
+
+    /// The pilot's uncaptured heat leaves through the central flue: the zone's
+    /// JacketLoss thermal port equals the standby skin loss alone, with no
+    /// pilot ambient leakage added.
+    #[test]
+    fn pilot_flue_heat_does_not_leak_into_the_zone_jacket_loss() {
+        use hares_types::ThermalCategory;
+
+        let cfg = config_with_extras(&[
+            ("pilot_power_w", Some(200.0.into())),
+            ("pilot_fraction_to_tank", Some(0.75.into())),
+            ("skin_loss_fraction", Some(0.5.into())),
+            ("initial_tank_temp_c", Some(55.0.into())),
+            ("setpoint_c", Some(55.0.into())),
+            ("flue_loss_fraction", Some(0.0.into())),
+            ("draw_flow_rate_kg_s", Some(0.0.into())),
+            ("max_tank_temp_c", Some(300.0.into())),
+        ]);
+        let e = env(20.0);
+        let mut eq = GasWH::new(cfg.clone());
+        eq.init(&cfg, &e).unwrap();
+
+        let avg_temp_c =
+            super::weighted_average_tank_temp(eq.tank.node_temps(), eq.tank.node_volumes_m3());
+        let expected_jacket_w = eq.tank.ua_w_per_k() * (avg_temp_c - 20.0) * 0.5;
+
+        let mut p = ports();
+        eq.step(&e, Duration::from_secs(60), &mut p).unwrap();
+
+        let jacket_w = p.thermal[0].sensible_for_category(ThermalCategory::JacketLoss);
+        assert!(
+            (jacket_w - expected_jacket_w).abs() < 1e-6,
+            "the zone jacket loss must be standby * skin fraction ({expected_jacket_w}), \
+             got {jacket_w}"
+        );
+        assert_eq!(
+            eq.telemetry().get(tk::PILOT_HEAT_TO_FLUE_W),
+            Some(200.0 * 0.25)
+        );
+        assert_eq!(eq.telemetry().get(tk::PILOT_HEAT_TO_AMBIENT_W), Some(0.0));
+        // The burner is off, so the main-burner flue channel stays zero: the
+        // pilot's flue heat is reported separately, not folded into it.
+        assert_eq!(eq.telemetry().get(tk::FLUE_LOSS_W), Some(0.0));
+        assert_eq!(eq.telemetry().get(tk::BURNER_POWER_W), Some(0.0));
+    }
+
+    /// A checkpoint round-trips the pilot telemetry: `PILOT_POWER_W`,
+    /// `PILOT_HEAT_TO_WATER_W`, and `PILOT_HEAT_TO_FLUE_W` restore from the
+    /// persisted step, with `PILOT_HEAT_TO_AMBIENT_W` held at zero, for both
+    /// an active and a high-limit-tripped step.
+    #[test]
+    fn checkpoint_round_trips_pilot_heat_telemetry() {
+        let cfg = config_with_extras(&[
+            ("pilot_power_w", Some(150.0.into())),
+            ("pilot_fraction_to_tank", Some(0.80.into())),
+            ("initial_tank_temp_c", Some(40.0.into())),
+            ("max_tank_temp_c", Some(60.0.into())),
+            ("draw_flow_rate_kg_s", Some(0.0.into())),
+        ]);
+        let e = env(21.0);
+        let mut eq = GasWH::new(cfg.clone());
+        eq.init(&cfg, &e).unwrap();
+
+        // Active step: the pilot is lit.
+        let mut p = ports();
+        eq.step(&e, Duration::from_secs(60), &mut p).unwrap();
+        let active_pilot_w = eq.telemetry().get(tk::PILOT_POWER_W).unwrap();
+        assert!(active_pilot_w > 0.0);
+        let saved_active = eq.save_state().unwrap();
+
+        let mut restored = GasWH::new(cfg.clone());
+        restored.init(&cfg, &e).unwrap();
+        restored.load_state(&saved_active).unwrap();
+        assert_eq!(
+            restored.telemetry().get(tk::PILOT_POWER_W),
+            Some(active_pilot_w)
+        );
+        assert_eq!(
+            restored.telemetry().get(tk::PILOT_HEAT_TO_WATER_W),
+            Some(active_pilot_w * 0.80)
+        );
+        assert_eq!(
+            restored.telemetry().get(tk::PILOT_HEAT_TO_FLUE_W),
+            Some(active_pilot_w * (1.0 - 0.80))
+        );
+        assert_eq!(
+            restored.telemetry().get(tk::PILOT_HEAT_TO_AMBIENT_W),
+            Some(0.0)
+        );
+
+        // Tripped step: the persisted effective pilot power is zero.
+        eq.tank.node_temps_mut().fill(61.0);
+        let mut p = ports();
+        eq.step(&e, Duration::from_secs(60), &mut p).unwrap();
+        assert_eq!(eq.telemetry().get(tk::PILOT_POWER_W), Some(0.0));
+        let saved_tripped = eq.save_state().unwrap();
+
+        let mut restored_tripped = GasWH::new(cfg.clone());
+        restored_tripped.init(&cfg, &e).unwrap();
+        restored_tripped.load_state(&saved_tripped).unwrap();
+        assert_eq!(
+            restored_tripped.telemetry().get(tk::PILOT_POWER_W),
+            Some(0.0)
+        );
+        assert_eq!(
+            restored_tripped.telemetry().get(tk::PILOT_HEAT_TO_WATER_W),
+            Some(0.0)
+        );
+        assert_eq!(
+            restored_tripped.telemetry().get(tk::PILOT_HEAT_TO_FLUE_W),
+            Some(0.0)
+        );
+        assert_eq!(
+            restored_tripped
+                .telemetry()
+                .get(tk::PILOT_HEAT_TO_AMBIENT_W),
+            Some(0.0)
+        );
+
+        // The checkpoint stores the tripped step's effective power, not a
+        // permanent extinguished configuration. Cooling after restoration
+        // must relight the configured pilot.
+        restored_tripped.tank.node_temps_mut().fill(60.0);
+        let mut p = ports();
+        restored_tripped
+            .step(&e, Duration::from_secs(60), &mut p)
+            .unwrap();
+        assert_eq!(
+            restored_tripped.telemetry().get(tk::PILOT_POWER_W),
+            Some(150.0)
+        );
+        assert_eq!(
+            restored_tripped.telemetry().get(tk::PILOT_HEAT_TO_FLUE_W),
+            Some(150.0 * (1.0 - 0.80))
+        );
     }
 
     /// Checkpoint restore contract: a restored core output must satisfy the
@@ -2400,59 +2962,86 @@ mod tests {
         );
     }
 
+    /// The standing pilot is opt-in: an unconfigured unit (neither
+    /// `pilot_power_w` nor `ignition_type`) burns no pilot fuel and injects
+    /// no standby heat, matching the standard HPXML system and the reference
+    /// models whose EF/UEF already accounts for standby energy.
     #[test]
-    fn pilot_defaults_to_standing_pilot_power_when_unconfigured() {
-        let cfg = config_with_extras(&[("pilot_power_w", None)]);
-        let mut eq = GasWH::new(cfg.clone());
-        eq.init(&cfg, &env(21.0)).unwrap();
-        assert_eq!(
-            eq.pilot_power_w,
-            super::DEFAULT_PILOT_POWER_W,
-            "missing pilot_power_w + missing ignition_type should assume standing pilot default"
-        );
-    }
-
-    #[test]
-    fn pilot_defaults_to_zero_for_electronic_ignition() {
+    fn pilot_defaults_to_zero_when_unconfigured() {
         let cfg = config_with_extras(&[
             ("pilot_power_w", None),
-            ("ignition_type", Some("electronic".into())),
+            ("setpoint_c", Some(52.0.into())),
+            ("initial_tank_temp_c", Some(52.0.into())),
+            ("draw_flow_rate_kg_s", Some(0.0.into())),
         ]);
+        let e = env(21.0);
         let mut eq = GasWH::new(cfg.clone());
-        eq.init(&cfg, &env(21.0)).unwrap();
+        eq.init(&cfg, &e).unwrap();
         assert_eq!(
             eq.pilot_power_w, 0.0,
-            "electronic ignition should default pilot power to zero"
+            "an unconfigured unit must default the standing pilot off"
+        );
+
+        let mut p = ports();
+        eq.step(&e, Duration::from_secs(3600), &mut p).unwrap();
+        assert_eq!(
+            eq.telemetry().get(tk::FUEL_INPUT_W).unwrap_or(1.0),
+            0.0,
+            "an unconfigured unit must burn no gas at standby"
+        );
+        assert_eq!(
+            eq.telemetry().get(tk::PILOT_HEAT_TO_WATER_W).unwrap_or(1.0),
+            0.0,
+            "an unconfigured unit must inject no pilot heat into the tank"
         );
     }
 
     #[test]
-    fn pilot_defaults_to_zero_for_hpxml_electronic_ignition_string() {
-        let cfg = config_with_extras(&[
-            ("pilot_power_w", None),
-            ("ignition_type", Some("electronic ignition".into())),
-        ]);
-        let mut eq = GasWH::new(cfg.clone());
-        eq.init(&cfg, &env(21.0)).unwrap();
-        assert_eq!(
-            eq.pilot_power_w, 0.0,
-            "HPXML 'electronic ignition' string must suppress pilot power"
-        );
+    fn pilot_defaults_to_zero_for_electronic_ignition_spellings() {
+        for spelling in [
+            "electronic",
+            "electronic ignition",
+            "electronicignition",
+            "electronic_ignition",
+            "IID",
+            "intermittent",
+            "intermittent ignition",
+            " intermittent_ignition ",
+            "spark",
+            "none",
+        ] {
+            let cfg = config_with_extras(&[
+                ("pilot_power_w", None),
+                ("ignition_type", Some(spelling.into())),
+            ]);
+            let mut eq = GasWH::new(cfg.clone());
+            eq.init(&cfg, &env(21.0)).unwrap();
+            assert_eq!(
+                eq.pilot_power_w, 0.0,
+                "ignition_type '{spelling}' must suppress the standing pilot"
+            );
+        }
     }
 
     #[test]
-    fn pilot_keeps_default_for_explicit_standing_pilot() {
-        let cfg = config_with_extras(&[
-            ("pilot_power_w", None),
-            ("ignition_type", Some("StandingPilot".into())),
-        ]);
-        let mut eq = GasWH::new(cfg.clone());
-        eq.init(&cfg, &env(21.0)).unwrap();
-        assert_eq!(
-            eq.pilot_power_w,
-            super::DEFAULT_PILOT_POWER_W,
-            "explicit StandingPilot should keep the standing-pilot default"
+    fn pilot_defaults_to_450_btu_h_for_standing_pilot_spellings() {
+        let expected = super::default_standing_pilot_power_w();
+        assert!(
+            (expected - 131.881_981_5).abs() < 1e-6,
+            "450 Btu/h must convert to ~131.882 W, got {expected}"
         );
+        for spelling in ["StandingPilot", "standing pilot", "standing_pilot", "pilot"] {
+            let cfg = config_with_extras(&[
+                ("pilot_power_w", None),
+                ("ignition_type", Some(spelling.into())),
+            ]);
+            let mut eq = GasWH::new(cfg.clone());
+            eq.init(&cfg, &env(21.0)).unwrap();
+            assert_eq!(
+                eq.pilot_power_w, expected,
+                "ignition_type '{spelling}' must select the 450 Btu/h pilot"
+            );
+        }
     }
 
     #[test]
@@ -2467,6 +3056,10 @@ mod tests {
         let err = eq
             .init(&cfg, &env(21.0))
             .expect_err("unknown ignition_type must fail init");
+        assert!(
+            matches!(&err, hares_types::HaresError::Equipment(_)),
+            "unknown ignition_type must be an equipment configuration error, got {err:?}"
+        );
         assert!(
             format!("{err:?}").contains("ignition_type"),
             "error must name the offending key, got {err:?}"
@@ -2485,12 +3078,25 @@ mod tests {
             eq.pilot_power_w, 7.0,
             "explicit pilot power must override inferred ignition default"
         );
+
+        // An explicit 0 W wins over a standing-pilot ignition type: the
+        // configured power is the physical input.
+        let cfg_zero = config_with_extras(&[
+            ("ignition_type", Some("standing pilot".into())),
+            ("pilot_power_w", Some(0.0.into())),
+        ]);
+        let mut eq_zero = GasWH::new(cfg_zero.clone());
+        eq_zero.init(&cfg_zero, &env(21.0)).unwrap();
+        assert_eq!(
+            eq_zero.pilot_power_w, 0.0,
+            "explicit 0 W must override the standing-pilot ignition default"
+        );
     }
 
     #[test]
     fn standby_step_at_setpoint_still_consumes_gas_from_pilot() {
         let cfg = config_with_extras(&[
-            ("pilot_power_w", None),
+            ("pilot_power_w", Some(150.0.into())),
             ("setpoint_c", Some(52.0.into())),
             ("initial_tank_temp_c", Some(52.0.into())),
             ("draw_flow_rate_kg_s", Some(0.0.into())),
@@ -2978,7 +3584,8 @@ mod tests {
 
     /// Pilot heat must be injected at the burner node regardless of whether the
     /// main burner is firing. With pilot_power_w=100 W and fraction=0.80, the
-    /// telemetry must report 80 W to water and 20 W to ambient.
+    /// telemetry must report 80 W to the tank water and 20 W through the
+    /// central flue, with the ambient channel held at zero.
     #[test]
     fn pilot_heat_to_water_is_injected_at_burner_node_regardless_of_burner_state() {
         let cfg = config_with_extras(&[
@@ -3001,6 +3608,10 @@ mod tests {
             .telemetry()
             .get(tk::PILOT_HEAT_TO_WATER_W)
             .expect("PILOT_HEAT_TO_WATER_W must be present");
+        let to_flue = eq
+            .telemetry()
+            .get(tk::PILOT_HEAT_TO_FLUE_W)
+            .expect("PILOT_HEAT_TO_FLUE_W must be present");
         let to_ambient = eq
             .telemetry()
             .get(tk::PILOT_HEAT_TO_AMBIENT_W)
@@ -3011,8 +3622,12 @@ mod tests {
             "pilot heat to water should be 80.0 W (100.0 * 0.80), got {to_water}"
         );
         assert!(
-            (to_ambient - 20.0).abs() < 1e-9,
-            "pilot heat to ambient should be 20.0 W (100.0 * 0.20), got {to_ambient}"
+            (to_flue - 20.0).abs() < 1e-9,
+            "pilot heat to flue should be 20.0 W (100.0 * 0.20), got {to_flue}"
+        );
+        assert_eq!(
+            to_ambient, 0.0,
+            "pilot heat to ambient must be zero: uncaptured pilot heat exits the flue"
         );
         // Burner should NOT be firing — tank is at setpoint.
         assert_eq!(
@@ -3022,9 +3637,10 @@ mod tests {
         );
     }
 
-    /// Pilot energy is conserved: the sum of heat to water and heat to ambient
-    /// must equal the total pilot power. The tank temperature must rise by the
-    /// expected amount from the water-bound fraction.
+    /// Pilot energy is conserved: the sum of heat to the tank water and heat
+    /// through the central flue must equal the active pilot power. The tank
+    /// temperature must rise from the water-bound fraction, and the flue heat
+    /// must not leak into the surrounding zone as a jacket loss.
     #[test]
     fn pilot_heat_routing_conserves_energy_and_heats_tank_correctly() {
         let cfg = config_with_extras(&[
@@ -3048,16 +3664,18 @@ mod tests {
         eq.step(&e, Duration::from_secs(60), &mut p).unwrap();
 
         let to_water = eq.telemetry().get(tk::PILOT_HEAT_TO_WATER_W).unwrap_or(0.0);
-        let to_ambient = eq
-            .telemetry()
-            .get(tk::PILOT_HEAT_TO_AMBIENT_W)
-            .unwrap_or(0.0);
+        let to_flue = eq.telemetry().get(tk::PILOT_HEAT_TO_FLUE_W).unwrap_or(0.0);
 
-        // Conservation: pilot heat sum = pilot_power_w
-        let sum = to_water + to_ambient;
+        // Conservation: pilot heat sum = active pilot power.
+        let sum = to_water + to_flue;
         assert!(
             (sum - 100.0).abs() < 1e-9,
-            "pilot heat must be conserved: {to_water} + {to_ambient} = {sum}, expected 100.0"
+            "pilot heat must be conserved: {to_water} + {to_flue} = {sum}, expected 100.0"
+        );
+        assert_eq!(
+            eq.telemetry().get(tk::PILOT_HEAT_TO_AMBIENT_W),
+            Some(0.0),
+            "pilot heat must not be routed to the ambient zone"
         );
 
         // Tank temperature must increase from pilot heat injection.

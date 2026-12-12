@@ -117,10 +117,11 @@ pub struct GasWaterHeaterConfig {
     /// When `None`, defaults to the tank setpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hot_draw_temp_c: Option<f64>,
-    /// Fraction of standing pilot thermal power routed to the tank water.
-    /// The remainder is routed as ambient heat loss to the zone.
-    /// Default: 0.80 — matches EnergyPlus's typical OffCycParaFracToTank
-    /// (EnergyPlus WaterThermalTanks.cc:6213-6214).
+    /// Fraction of standing pilot thermal power routed to the tank water;
+    /// the remainder leaves through the central flue. Default: the resolved
+    /// main-burner net conversion efficiency to the tank
+    /// (`burner_efficiency_constant * (1 - flue_loss_fraction)`), per Maguire
+    /// & Burch (2013) pp. 2-4.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pilot_fraction_to_tank: Option<f64>,
     /// Draft-inducer / power-vent blower electrical power (W), drawn while the

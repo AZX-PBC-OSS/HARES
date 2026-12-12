@@ -60,7 +60,8 @@ All water heater types carry `CoreCapabilities::REACTIVE` and report signed reac
 | Gas WH | 0.87 | Draft-inducer fan motor |
 | Tankless / Gas Tankless | 1.0 | Control electronics only, Q=Some(0.0) |
 
-Checkpoint version 2 on all WH types — `REACTIVE_POWER_KVAR` telemetry persists across save/load round-trips.
+Each water heater type carries its own checkpoint version, and
+`REACTIVE_POWER_KVAR` telemetry persists across save/load round-trips.
 
 ---
 
@@ -110,10 +111,17 @@ graph LR
 - Burner input: configurable thermal capacity (default 11 kW)
 - Efficiency: constant AFUE or polynomial `eta(PLR) = c0 + c1*PLR + c2*PLR^2`
 - Flue losses: `flue_loss = gross_heat * flue_loss_fraction` (exits building, default 10%)
-- Tank heat: `gross - flue_loss`, further reduced by skin_loss_fraction
-- Standing pilot: 150 W thermal default (electronic ignition = 0 W); a
-  `pilot_fraction_to_tank` share (default 0.80) heats the tank, the remainder
-  goes to the zone
+- Tank heat: `gross - flue_loss`; jacket losses are reported separately through
+  `skin_loss_fraction`
+- Standing pilot: opt-in. An unconfigured unit (neither `pilot_power_w` nor
+  `ignition_type`) burns no pilot, and electronic-ignition spellings select
+  0 W; an explicit `ignition_type = "standing pilot"` (or `"pilot"`) selects
+  450 Btu/h (~131.9 W). A `pilot_fraction_to_tank` share (default: the
+  burner's net conversion efficiency to the tank,
+  `burner_efficiency * (1 - flue_loss_fraction)`) heats the tank; the
+  remainder exits through the central flue as `pilot_heat_to_flue_w`, not
+  into the zone. The high-limit cutout extinguishes the pilot with the
+  burner.
 
 ### Draft-Inducer / Power-Vent Fan
 
@@ -135,7 +143,8 @@ leaving existing simulations unchanged.
 
 ### Port Interactions
 
-- **Fuel**: `burner_input_w + pilot_power_w`
+- **Fuel**: `burner_input_w + active_pilot_power_w` (the pilot is zero while
+  the high-limit cutout is tripped)
 - **Electrical**: draft-fan power only, while the burner fires (real + Rule R1 reactive)
 - **Thermal**: `standby_loss * skin_loss_fraction` (jacket portion, not flue)
 - **Fluid**: DHW loop
@@ -243,4 +252,7 @@ Duration auto-revert: timer decrements each step, reverts to Normal on expiratio
 | `PowerLimit` | Cap electrical/thermal input |
 | `DemandResponse` | Level + optional duration (auto-revert) |
 
-Safety cutout: if ANY node > `max_tank_temp_c`, all elements forced off until cooled.
+Safety cutout: if any node exceeds `max_tank_temp_c`, all heating is forced
+off until the tank cools back to the limit. The cutout auto-resets; it does
+not latch. The gas water heater additionally treats any non-finite node as
+tripped (a per-node check, so a NaN beside numeric nodes is not missed).
