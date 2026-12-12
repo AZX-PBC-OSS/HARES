@@ -451,10 +451,11 @@ impl GasWH {
             .heating_capacity_w
             .unwrap_or(DEFAULT_BURNER_INPUT_W)
             .max(0.0);
-        self.pilot_power_w = c
-            .pilot_power_w
-            .unwrap_or(default_pilot_power_w(c.ignition_type.as_deref())?)
-            .max(0.0);
+        self.pilot_power_w = match c.pilot_power_w {
+            Some(pilot_power_w) => pilot_power_w,
+            None => default_pilot_power_w(c.ignition_type.as_deref())?,
+        }
+        .max(0.0);
         // Draft-inducer / power-vent blower draw while the burner fires.
         // Default 0 W (atmospheric-vent unit, no blower) preserves existing
         // simulations unchanged unless a value is configured explicitly.
@@ -3091,6 +3092,18 @@ mod tests {
             eq_zero.pilot_power_w, 0.0,
             "explicit 0 W must override the standing-pilot ignition default"
         );
+
+        // Explicit power makes the ignition-derived default irrelevant, so
+        // an unused ignition string must not veto the configured power.
+        let cfg_unused_ignition = config_with_extras(&[
+            ("ignition_type", Some("not a real ignition type".into())),
+            ("pilot_power_w", Some(7.0.into())),
+        ]);
+        let mut eq_unused_ignition = GasWH::new(cfg_unused_ignition.clone());
+        eq_unused_ignition
+            .init(&cfg_unused_ignition, &env(21.0))
+            .expect("explicit pilot power must take precedence over ignition_type");
+        assert_eq!(eq_unused_ignition.pilot_power_w, 7.0);
     }
 
     #[test]
@@ -3658,7 +3671,8 @@ mod tests {
         let mut eq = GasWH::new(cfg.clone());
         eq.init(&cfg, &e).unwrap();
 
-        let tank_avg_before = eq.telemetry().get(tk::TANK_AVG_TEMP_C).unwrap_or(0.0);
+        let tank_avg_before =
+            super::weighted_average_tank_temp(eq.tank.node_temps(), eq.tank.node_volumes_m3());
 
         let mut p = ports();
         eq.step(&e, Duration::from_secs(60), &mut p).unwrap();
