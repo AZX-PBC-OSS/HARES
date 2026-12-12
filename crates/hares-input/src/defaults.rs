@@ -35,6 +35,7 @@ use std::sync::Arc;
 use hares_types::HaresError;
 
 use crate::inputs::InputSource;
+use crate::schedule::PhysicalLineIndex;
 use crate::schedule_resolve::DEFAULT_SCHEDULES_CSV;
 
 use hares_physics::biquadratic::BiquadraticCurve;
@@ -868,7 +869,8 @@ impl DefaultsStore {
             DEFAULT_SCHEDULES_CSV => {
                 // The default schedule profiles are the schedule side's
                 // table: the store carries none, the handle re-parses its
-                // own profiles for this file.
+                // own profiles and composes their bytes into the digest.
+                return Ok(());
             }
             _ => {
                 // Directory dispatch reads only files the tree carries: a
@@ -1376,23 +1378,70 @@ fn is_swapped(path: &Path, swap: Swap<'_>) -> bool {
     matches!(swap, Some((swapped, _)) if swapped == path)
 }
 
-/// The CSV reader for one defaults file: the replacement's content when
-/// the path is the swapped one, else the base file.
-fn csv_reader(
-    path: &Path,
-    swap: Swap<'_>,
-) -> Result<csv::Reader<Box<dyn std::io::Read>>, DefaultsError> {
-    match swap {
-        Some((swapped, content)) if swapped == path => Ok(csv::Reader::from_reader(Box::new(
-            std::io::Cursor::new(content.to_string()),
-        ))),
-        _ => {
-            let file = std::fs::File::open(path).map_err(|e| DefaultsError::Io {
-                path: path.to_path_buf(),
-                source: e,
-            })?;
-            Ok(csv::Reader::from_reader(Box::new(file)))
+/// The authoritative physical 1-based line of a CSV record or parse error,
+/// or `None` when the reader recorded no position.
+///
+/// `comment` is the reader's comment byte, so a `#`-comment-aware reader
+/// resolves the record behind the comment lines it skipped; `None` counts
+/// terminators only.
+fn csv_physical_line(
+    position: Option<&csv::Position>,
+    lines: &PhysicalLineIndex<'_>,
+    comment: Option<u8>,
+) -> Option<u64> {
+    position.map(|position| match comment {
+        Some(comment) => lines.line_at_with_comment(position.byte(), comment),
+        None => lines.line_at(position.byte()),
+    })
+}
+
+/// The `row {n}` label for a CSV record or parse error, resolved to its
+/// authoritative physical 1-based line.
+fn csv_row_label(
+    position: Option<&csv::Position>,
+    lines: &PhysicalLineIndex<'_>,
+    comment: Option<u8>,
+) -> String {
+    match csv_physical_line(position, lines, comment) {
+        Some(line) => format!("row {line}"),
+        None => "unknown row".to_string(),
+    }
+}
+
+/// A `csv::Error` rendered as `{row}: {cause}`: one authoritative physical
+/// row and the structured [`csv::ErrorKind`] cause, never the crate's own
+/// `Display`, whose logical record and line numbers lag on CRLF and
+/// comment-bearing input.
+fn csv_error_reason(
+    err: &csv::Error,
+    lines: &PhysicalLineIndex<'_>,
+    comment: Option<u8>,
+) -> String {
+    format!(
+        "{}: {}",
+        csv_row_label(err.position(), lines, comment),
+        csv_error_cause(err.kind()),
+    )
+}
+
+/// The structured cause of a `csv::Error`, without any logical record or
+/// line numbers.
+fn csv_error_cause(kind: &csv::ErrorKind) -> String {
+    match kind {
+        csv::ErrorKind::Io(err) => err.to_string(),
+        csv::ErrorKind::Utf8 { err, .. } => {
+            format!("invalid UTF-8 in field {}: {err}", err.field())
         }
+        csv::ErrorKind::UnequalLengths {
+            expected_len, len, ..
+        } => format!("expected {expected_len} columns, found {len}"),
+        csv::ErrorKind::Seek => "cannot access headers of a seeked reader".to_string(),
+        csv::ErrorKind::Serialize(message) => message.clone(),
+        csv::ErrorKind::Deserialize { err, .. } => err.to_string(),
+        // `csv::ErrorKind` is `#[non_exhaustive]` and has no `Display` of
+        // its own: a future variant still reports its structured shape
+        // rather than being dropped.
+        other => format!("{other:?}"),
     }
 }
 
@@ -1788,13 +1837,15 @@ fn load_hvac_csv_file(
     swap: Swap<'_>,
 ) -> Result<HvacCurveSet, DefaultsError> {
     log_used(base, log, path, swap);
-    let mut rdr = csv_reader(path, swap)?;
+    let content = read_defaults_file(path, swap)?;
+    let lines = PhysicalLineIndex::new(content.as_bytes());
+    let mut rdr = csv::Reader::from_reader(content.as_bytes());
 
     let headers = rdr
         .headers()
         .map_err(|e| DefaultsError::MalformedToml {
             path: path.to_path_buf(),
-            reason: e.to_string(),
+            reason: csv_error_reason(&e, &lines, None),
         })?
         .clone();
 
@@ -1811,7 +1862,7 @@ fn load_hvac_csv_file(
     for result in rdr.records() {
         let record = result.map_err(|e| DefaultsError::MalformedToml {
             path: path.to_path_buf(),
-            reason: e.to_string(),
+            reason: csv_error_reason(&e, &lines, None),
         })?;
         let row_name = record.get(0).unwrap_or("").to_string();
         let mut values = Vec::with_capacity(n_variants);
@@ -2194,13 +2245,15 @@ fn load_hvac_multispeed_csv(
 
     log_used(base, log, path, swap);
 
-    let mut rdr = csv_reader(path, swap)?;
+    let content = read_defaults_file(path, swap)?;
+    let lines = PhysicalLineIndex::new(content.as_bytes());
+    let mut rdr = csv::Reader::from_reader(content.as_bytes());
 
     let mut rows = Vec::new();
     for (row_idx, rec) in rdr.deserialize::<HashMap<String, String>>().enumerate() {
         let record = rec.map_err(|e| DefaultsError::MalformedToml {
             path: path.to_path_buf(),
-            reason: e.to_string(),
+            reason: csv_error_reason(&e, &lines, None),
         })?;
 
         let hvac_name = record
@@ -2619,20 +2672,11 @@ fn load_water_heating_csv(
         return Err(DefaultsError::MissingFile(path.to_path_buf()));
     }
     log_used(base, log, path, swap);
-    let mut rdr: csv::Reader<Box<dyn std::io::Read>> = match swap {
-        Some((swapped, content)) if swapped == path => csv::ReaderBuilder::new()
-            .comment(Some(b'#'))
-            .from_reader(Box::new(std::io::Cursor::new(content.to_string()))),
-        _ => {
-            let file = std::fs::File::open(path).map_err(|e| DefaultsError::Io {
-                path: path.to_path_buf(),
-                source: e,
-            })?;
-            csv::ReaderBuilder::new()
-                .comment(Some(b'#'))
-                .from_reader(Box::new(file))
-        }
-    };
+    let content = read_defaults_file(path, swap)?;
+    let lines = PhysicalLineIndex::new(content.as_bytes());
+    let mut rdr = csv::ReaderBuilder::new()
+        .comment(Some(b'#'))
+        .from_reader(content.as_bytes());
     let mut rows = Vec::new();
     for result in rdr.records() {
         let record = match result {
@@ -2640,7 +2684,8 @@ fn load_water_heating_csv(
             Err(e) => {
                 tracing::warn!(
                     path = %path.display(),
-                    error = %e,
+                    physical_line = csv_physical_line(e.position(), &lines, Some(b'#')),
+                    error = %csv_error_cause(e.kind()),
                     "skipping malformed row in water heating defaults CSV"
                 );
                 continue;
@@ -2721,32 +2766,27 @@ fn load_vehicle_mapping_csv(
         )));
     }
     log_used(base, log, path, swap);
-    let mut rdr: csv::Reader<Box<dyn std::io::Read>> = match swap {
-        Some((swapped, content)) if swapped == path => csv::ReaderBuilder::new()
-            .comment(Some(b'#'))
-            .from_reader(Box::new(std::io::Cursor::new(content.to_string()))),
-        _ => {
-            let file = std::fs::File::open(path).map_err(|err| {
-                HaresError::Io(format!(
-                    "failed to open EV vehicle mapping CSV '{}': {err}",
-                    path.display()
-                ))
-            })?;
-            csv::ReaderBuilder::new()
-                .comment(Some(b'#'))
-                .from_reader(Box::new(file))
-        }
-    };
+    let content = read_defaults_file(path, swap).map_err(|err| {
+        HaresError::Io(format!(
+            "failed to open EV vehicle mapping CSV '{}': {err}",
+            path.display()
+        ))
+    })?;
+    let lines = PhysicalLineIndex::new(content.as_bytes());
+    let mut rdr = csv::ReaderBuilder::new()
+        .comment(Some(b'#'))
+        .from_reader(content.as_bytes());
     let mut entries: Vec<VehicleMappingEntry> = Vec::new();
     for result in rdr.records() {
         let record = result.map_err(|err| {
-            let row = csv_error_row_label(err.position());
             HaresError::Io(format!(
-                "EV vehicle mapping CSV '{}': {row} is malformed: {err}",
-                path.display()
+                "EV vehicle mapping CSV '{}': {} is malformed: {}",
+                path.display(),
+                csv_row_label(err.position(), &lines, Some(b'#')),
+                csv_error_cause(err.kind()),
             ))
         })?;
-        let row = record_row_label(&record);
+        let row = csv_row_label(record.position(), &lines, Some(b'#'));
         let profile_column = record.get(0).unwrap_or("").trim().to_string();
         let vehicle_type = record.get(1).unwrap_or("").trim().to_string();
         let profile_file = record.get(2).unwrap_or("").trim().to_string();
@@ -2833,24 +2873,6 @@ fn load_vehicle_mapping_csv(
     }
 
     Ok(VehicleMapping { entries })
-}
-
-/// The 1-based line label for one CSV record read from a reader: the row
-/// number the record starts on.
-fn record_row_label(record: &csv::StringRecord) -> String {
-    match record.position() {
-        Some(position) => format!("row {}", position.line()),
-        None => "unknown row".to_string(),
-    }
-}
-
-/// The 1-based line label for a CSV read error, from the error's own
-/// position when the parser recorded one.
-fn csv_error_row_label(position: Option<&csv::Position>) -> String {
-    match position {
-        Some(position) => format!("row {}", position.line()),
-        None => "unknown row".to_string(),
-    }
 }
 
 /// Parse one required numeric field of a vehicle-mapping row, or fail the
@@ -3841,6 +3863,69 @@ ASHP Heater,9.0 HSPF,2,0.72,0.86,4.3,1.0,1.0,4.0,,,,,,\n",
         );
     }
 
+    /// A structurally malformed multispeed row names its physical 1-based
+    /// line on CRLF input, while a validation failure keeps the loader's
+    /// logical data-row numbering (the first data row is `row 1` whatever
+    /// its physical line).
+    #[test]
+    fn multispeed_csv_reports_physical_parser_rows_and_logical_validation_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+
+        // Physical parser error: header line 1, valid row line 2, blank
+        // line 3, structurally malformed row line 4.
+        let malformed_path = base.join("malformed_multispeed.csv");
+        std::fs::write(
+            &malformed_path,
+            concat!(
+                "HVAC Name,HVAC Efficiency,Number of Speeds,Capacity Ratio 1,Air Flow Ratio 1,COP 1\r\n",
+                "ASHP Cooler,16.0 SEER,1,0.72,0.86,4.33748\r\n",
+                "\r\n",
+                "Bad Row,16.0 SEER\r\n",
+            ),
+        )
+        .unwrap();
+        let err =
+            load_hvac_multispeed_csv(base, &mut DefaultsInputLog::new(), &malformed_path, None)
+                .expect_err("a structurally malformed row must fail the load");
+        let reason = match err {
+            DefaultsError::MalformedToml { reason, .. } => reason,
+            other => panic!("expected MalformedToml, got: {other:?}"),
+        };
+        assert!(
+            reason.contains("row 4"),
+            "the malformed row is physical line 4, got: {reason}"
+        );
+        assert!(
+            reason.contains("expected 6 columns, found 2"),
+            "the structured cause must be preserved, got: {reason}"
+        );
+
+        // Validation error: the first data row sits on physical line 3
+        // behind a blank line, yet keeps its logical `row 1` label.
+        let validation_path = base.join("validation_multispeed.csv");
+        std::fs::write(
+            &validation_path,
+            concat!(
+                "HVAC Name,HVAC Efficiency,Number of Speeds,Capacity Ratio 1,Air Flow Ratio 1,COP 1\r\n",
+                "\r\n",
+                "ASHP Cooler,16.0 SEER,not_a_number,0.72,0.86,4.33748\r\n",
+            ),
+        )
+        .unwrap();
+        let err =
+            load_hvac_multispeed_csv(base, &mut DefaultsInputLog::new(), &validation_path, None)
+                .expect_err("an invalid Number of Speeds must fail the load");
+        let reason = match err {
+            DefaultsError::InvalidMultispeedRow { reason, .. } => reason,
+            other => panic!("expected InvalidMultispeedRow, got: {other:?}"),
+        };
+        assert!(
+            reason.contains("row 1 (ASHP Cooler)"),
+            "validation rows stay logical (data row 1, physical line 3), got: {reason}"
+        );
+    }
+
     #[test]
     fn hvac_csv_missing_temperature_bounds_uses_tightened_fallbacks_and_reads_plf_bounds() {
         let dir = tempfile::tempdir().unwrap();
@@ -4094,6 +4179,40 @@ max_Tdb,{tdb_max}\n",
                 Err(DefaultsError::MissingRow { row_name, .. }) if row_name == "a_eir_t"
             ),
             "missing a_eir_t row must propagate as MissingRow error through load_hvac_curves_dir, got: {result:?}",
+        );
+    }
+
+    /// A structurally malformed HVAC curve row names its physical 1-based
+    /// line on CRLF input, counting the blank lines the reader skipped.
+    #[test]
+    fn hvac_curve_csv_malformed_crlf_row_reports_its_physical_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let csv_path = dir.path().join("malformed.csv");
+        std::fs::write(
+            &csv_path,
+            concat!(
+                "Name,Single_1\r\n",
+                "\r\n",
+                "\r\n",
+                "a_eir_t,1.0\r\n",
+                "short\r\n",
+            ),
+        )
+        .unwrap();
+
+        let err = load_hvac_csv_file(&csv_path, &mut DefaultsInputLog::new(), &csv_path, None)
+            .expect_err("a structurally malformed row must fail the load");
+        let reason = match err {
+            DefaultsError::MalformedToml { reason, .. } => reason,
+            other => panic!("expected MalformedToml, got: {other:?}"),
+        };
+        assert!(
+            reason.contains("row 5"),
+            "the malformed row is physical line 5, got: {reason}"
+        );
+        assert!(
+            reason.contains("expected 2 columns, found 1"),
+            "the structured cause must be preserved, got: {reason}"
         );
     }
 
@@ -5043,6 +5162,81 @@ Another_Good,Key2,3.14,m
         );
     }
 
+    /// A structurally malformed CRLF water-heating row warns with its exact
+    /// physical line, keeps the underlying cause, and the loader continues
+    /// past it to the valid rows that follow.
+    #[test]
+    fn water_heating_csv_malformed_crlf_row_warns_with_physical_line_and_continues() {
+        let dir = tempfile::tempdir().unwrap();
+        write_loadable_tree(dir.path());
+        write_complete_ev_mapping(dir.path());
+        let wh_dir = dir.path().join("water_heating");
+        std::fs::create_dir_all(&wh_dir).unwrap();
+        // The malformed row immediately follows two `#` comments and a
+        // blank line on physical line 6: the warning must resolve the
+        // comment-aware physical line, not the reader's lagging logical line.
+        std::fs::write(
+            wh_dir.join("default_paramters.csv"),
+            concat!(
+                "Description,Name,Value,Units\r\n",
+                "Good_Row,GoodKey,42.0,units\r\n",
+                "# comment one\r\n",
+                "# comment two\r\n",
+                "\r\n",
+                "Bad_Row,BadKey\r\n",
+                "After_Row,AfterKey,3.14,m\r\n",
+            ),
+        )
+        .unwrap();
+        create_subdirs(
+            dir.path(),
+            &[
+                "hvac_cooling",
+                "hvac_heating",
+                "battery",
+                "envelope",
+                "ev",
+                "generator",
+                "loads",
+                "pv",
+            ],
+        );
+
+        let mut loaded = None;
+        let logs = crate::hpxml::test_support::captured_warnings(|| {
+            loaded = Some(DefaultsStore::load(dir.path()));
+        });
+        let store = loaded.expect("the load ran").expect("load defaults");
+        let wh = store.water_heating_defaults().unwrap();
+
+        assert!(
+            (wh.get("GoodKey").unwrap() - 42.0).abs() < 1e-6,
+            "the row before the malformed one loads"
+        );
+        assert!(
+            wh.get("AfterKey").is_some(),
+            "loading continues past the malformed row"
+        );
+        assert!(
+            logs.contains("physical_line=6"),
+            "the warning must carry the malformed row's physical line 6: {logs}"
+        );
+        assert!(
+            logs.contains("expected 4 columns, found 2"),
+            "the warning must carry the structured cause: {logs}"
+        );
+        let warning = logs
+            .lines()
+            .find(|line| line.contains("skipping malformed row"))
+            .expect("the malformed-row warning was captured");
+        assert!(
+            !warning.contains("record ")
+                && !warning.contains("line:")
+                && !warning.contains("byte:"),
+            "the warning carries no contradictory reader location: {warning}"
+        );
+    }
+
     #[test]
     fn kw_unit_converted_to_w_at_load_time() {
         // Regression: if a CSV row declares P_hw1 as 4.5 kW, the loader must
@@ -5521,24 +5715,37 @@ Setpoint,T_set,60.0,degC
 
     // ── EV vehicle mapping tests ────────────────────────────────────────
 
+    const VEHICLE_MAPPING_HEADER: &str =
+        "profile_column,vehicle_type,profile_file,capacity_kwh,charger_power_kw,efficiency";
+
+    /// The 50 vehicle-mapping rows (no header) in vehicle order, with
+    /// Vehicle 25's `capacity_kwh` replaced by `vehicle_25_capacity`.
+    fn vehicle_mapping_rows(vehicle_25_capacity: &str) -> Vec<String> {
+        (1..=50)
+            .map(|i| {
+                if i == 25 {
+                    return format!(
+                        "Vehicle 25,MY2030_BEV_SUV,pdf_Veh1,{vehicle_25_capacity},10.26,0.9"
+                    );
+                }
+                let (vtype, cap, chg) = if i >= 36 {
+                    ("MY2030_PHEV_SUV", "14.8", "7.2")
+                } else {
+                    ("MY2030_BEV_SUV", "117.6", "10.26")
+                };
+                format!(
+                    "Vehicle {i},{vtype},pdf_Veh{},{cap},{chg},0.9",
+                    ((i - 1) % 4) + 1
+                )
+            })
+            .collect()
+    }
+
     /// Write a minimal 50-entry vehicle mapping CSV.
     fn vehicle_mapping_csv() -> String {
-        let mut csv_content = String::from(
-            "profile_column,vehicle_type,profile_file,capacity_kwh,charger_power_kw,efficiency\n",
-        );
-        for i in 1..=35 {
-            csv_content.push_str(&format!(
-                "Vehicle {i},MY2030_BEV_SUV,pdf_Veh{},117.6,10.26,0.9\n",
-                ((i - 1) % 4) + 1
-            ));
-        }
-        for i in 36..=50 {
-            csv_content.push_str(&format!(
-                "Vehicle {i},MY2030_PHEV_SUV,pdf_Veh{},14.8,7.2,0.9\n",
-                ((i - 1) % 4) + 1
-            ));
-        }
-        csv_content
+        let mut rows = vec![VEHICLE_MAPPING_HEADER.to_string()];
+        rows.extend(vehicle_mapping_rows("117.6"));
+        rows.join("\n") + "\n"
     }
 
     fn write_vehicle_mapping_csv(dir: &Path) {
@@ -5702,37 +5909,95 @@ Setpoint,T_set,60.0,degC
     }
 
     #[test]
-    fn vehicle_mapping_malformed_row_is_an_error() {
+    fn vehicle_mapping_numeric_error_reports_the_physical_line_for_lf_and_crlf() {
+        for newline in ["\n", "\r\n"] {
+            let dir = tempfile::tempdir().unwrap();
+            write_loadable_tree(dir.path());
+            write_complete_ev_mapping(dir.path());
+            let ev_dir = dir.path().join("ev");
+            std::fs::create_dir_all(&ev_dir).unwrap();
+
+            // 50 rows for Vehicle 1-50, but Vehicle 25 carries a
+            // non-numeric capacity_kwh: the whole load fails naming the
+            // path, the field and the physical line (header is line 1,
+            // Vehicle 25 is line 26) for both LF and CRLF input.
+            let mut rows = vec![VEHICLE_MAPPING_HEADER.to_string()];
+            rows.extend(vehicle_mapping_rows("not_a_number"));
+            std::fs::write(
+                ev_dir.join("vehicle_mapping.csv"),
+                rows.join(newline) + newline,
+            )
+            .unwrap();
+            create_subdirs(
+                dir.path(),
+                &[
+                    "hvac_cooling",
+                    "hvac_heating",
+                    "battery",
+                    "envelope",
+                    "generator",
+                    "loads",
+                    "pv",
+                    "water_heating",
+                ],
+            );
+
+            let err = DefaultsStore::load(dir.path())
+                .expect_err("a malformed EV vehicle mapping row must fail the load");
+            let message = err.to_string();
+            assert!(
+                message.contains("vehicle_mapping.csv"),
+                "newline {newline:?}: the error must name the path, got: {message}"
+            );
+            assert!(
+                message.contains("capacity_kwh"),
+                "newline {newline:?}: the error must name the field, got: {message}"
+            );
+            assert!(
+                message.contains("row 26"),
+                "newline {newline:?}: the error must name physical row 26, got: {message}"
+            );
+            assert_eq!(
+                message.matches("row ").count(),
+                1,
+                "newline {newline:?}: one authoritative row label, got: {message}"
+            );
+        }
+    }
+
+    /// Vehicle 2 immediately follows two consecutive comments and a blank
+    /// line on physical line 6. This exercises the reader position captured
+    /// before it skips that comment run.
+    fn vehicle_mapping_rows_after_comments() -> Vec<String> {
+        let mut vehicles = vehicle_mapping_rows("117.6").into_iter();
+        let mut rows = vec![
+            VEHICLE_MAPPING_HEADER.to_string(),
+            vehicles.next().expect("Vehicle 1 exists"),
+            "# first comment".to_string(),
+            "# second comment".to_string(),
+            String::new(),
+        ];
+        rows.extend(vehicles);
+        rows
+    }
+
+    /// A validation failure on a row behind comment and blank lines names
+    /// its physical line, not the reader's lagging logical line.
+    #[test]
+    fn vehicle_mapping_validation_error_reports_the_physical_line_after_comments() {
         let dir = tempfile::tempdir().unwrap();
         write_loadable_tree(dir.path());
         write_complete_ev_mapping(dir.path());
         let ev_dir = dir.path().join("ev");
         std::fs::create_dir_all(&ev_dir).unwrap();
 
-        // 50 rows for Vehicle 1-50, but Vehicle 25 carries a non-numeric
-        // capacity_kwh: the whole load fails naming the path, the row and
-        // the field.
-        let mut csv_content = String::from(
-            "profile_column,vehicle_type,profile_file,capacity_kwh,charger_power_kw,efficiency\n",
-        );
-        for i in 1..=50 {
-            if i == 25 {
-                csv_content.push_str("Vehicle 25,MY2030_BEV_SUV,pdf_Veh1,not_a_number,10.26,0.9\n");
-            } else {
-                let vtype = if i >= 36 {
-                    "MY2030_PHEV_SUV"
-                } else {
-                    "MY2030_BEV_SUV"
-                };
-                let cap = if i >= 36 { "14.8" } else { "117.6" };
-                let chg = if i >= 36 { "7.2" } else { "10.26" };
-                csv_content.push_str(&format!(
-                    "Vehicle {i},{vtype},pdf_Veh{},{cap},{chg},0.9\n",
-                    ((i - 1) % 4) + 1
-                ));
-            }
-        }
-        std::fs::write(ev_dir.join("vehicle_mapping.csv"), csv_content).unwrap();
+        let mut rows = vehicle_mapping_rows_after_comments();
+        rows[5] = "Vehicle 2,,pdf_Veh2,117.6,10.26,0.9".to_string();
+        std::fs::write(
+            ev_dir.join("vehicle_mapping.csv"),
+            rows.join("\r\n") + "\r\n",
+        )
+        .unwrap();
         create_subdirs(
             dir.path(),
             &[
@@ -5748,20 +6013,76 @@ Setpoint,T_set,60.0,degC
         );
 
         let err = DefaultsStore::load(dir.path())
-            .expect_err("a malformed EV vehicle mapping row must fail the load");
+            .expect_err("an empty required field must fail the load");
         let message = err.to_string();
         assert!(
-            message.contains("vehicle_mapping.csv"),
-            "the error must name the path, got: {message}"
+            message.contains("row 6"),
+            "the empty field immediately after the comments is on physical line 6, got: {message}"
         );
         assert!(
-            message.contains("capacity_kwh"),
-            "the error must name the field, got: {message}"
+            message.contains("vehicle_type"),
+            "the error must name the empty field, got: {message}"
+        );
+        assert_eq!(
+            message.matches("row ").count(),
+            1,
+            "one authoritative row label, got: {message}"
+        );
+    }
+
+    /// A structurally malformed row behind comment and blank lines names its
+    /// physical line in the parser diagnostic, with the structured cause and
+    /// no appended lagging logical line.
+    #[test]
+    fn vehicle_mapping_parser_error_reports_the_physical_line_after_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        write_loadable_tree(dir.path());
+        write_complete_ev_mapping(dir.path());
+        let ev_dir = dir.path().join("ev");
+        std::fs::create_dir_all(&ev_dir).unwrap();
+
+        let mut rows = vehicle_mapping_rows_after_comments();
+        rows[5] = "Vehicle 2,MY2030_BEV_SUV,pdf_Veh2".to_string();
+        std::fs::write(
+            ev_dir.join("vehicle_mapping.csv"),
+            rows.join("\r\n") + "\r\n",
+        )
+        .unwrap();
+        create_subdirs(
+            dir.path(),
+            &[
+                "hvac_cooling",
+                "hvac_heating",
+                "battery",
+                "envelope",
+                "generator",
+                "loads",
+                "pv",
+                "water_heating",
+            ],
+        );
+
+        let err = DefaultsStore::load(dir.path())
+            .expect_err("a structurally malformed row must fail the load");
+        let message = err.to_string();
+        assert!(
+            message.contains("row 6"),
+            "the malformed row immediately after the comments is on physical line 6, got: {message}"
         );
         assert!(
-            message.contains("row 26"),
-            "the error must name the row (header is line 1, Vehicle 25 is \
-             line 26), got: {message}"
+            message.contains("expected 6 columns, found 3"),
+            "the structured cause must be preserved, got: {message}"
+        );
+        assert_eq!(
+            message.matches("row ").count(),
+            1,
+            "one authoritative row label, got: {message}"
+        );
+        assert!(
+            !message.contains("record ")
+                && !message.contains("line:")
+                && !message.contains("byte:"),
+            "no contradictory reader location is appended: {message}"
         );
     }
 
@@ -6732,6 +7053,35 @@ efficiency_ratio = 0.0
         assert!(
             matches!(err, DefaultsError::UnknownDefaultsFile { .. }),
             "expected UnknownDefaultsFile for the non-defaults extension, got: {err}"
+        );
+    }
+
+    /// The schedule profiles live on `ParsedDefaults`, not the store. Their
+    /// replacement is composed into the defaults digest once, at the same
+    /// final position as a base load's profiles.
+    #[test]
+    fn overriding_schedule_profiles_composes_their_bytes_once() {
+        use crate::inputs::{DefaultsSource, InputSource, ParsedDefaults};
+
+        let defaults_dir = shipped_defaults_dir();
+        let source = ParsedDefaults::parse(&DefaultsSource::directory(&defaults_dir))
+            .expect("the repo defaults load");
+        let original = std::fs::read_to_string(defaults_dir.join(DEFAULT_SCHEDULES_CSV))
+            .expect("the shipped schedule profiles read");
+        let replacement = original + "\n";
+        let replaced = source
+            .with_file(
+                DEFAULT_SCHEDULES_CSV,
+                InputSource::Text(replacement.clone().into()),
+            )
+            .expect("the schedule profiles override loads");
+
+        let mut expected_log = source.store().input_log().to_vec();
+        expected_log.push((DEFAULT_SCHEDULES_CSV.to_string(), replacement.into_bytes()));
+        assert_eq!(
+            replaced.composed_digest().expect("the replacement digest"),
+            crate::input::defaults_files_digest(&expected_log),
+            "the profiles contribute their replacement bytes exactly once"
         );
     }
 
