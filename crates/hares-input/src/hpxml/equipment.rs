@@ -1597,12 +1597,23 @@ mod tests {
 
         assert!((typed.flow_rate_m3_s - 75.0 * hares_physics::constants::CFM_TO_M3_S).abs() < 1e-9);
         assert_eq!(typed.fan_power_w, Some(30.0));
-        assert_eq!(typed.sensible_effectiveness, Some(0.75));
+        // The HVI/CSA C439 inversion lifts the rated SRE/TRE to the core
+        // effectiveness, not the legacy `TRE - SRE` subtraction.
+        assert!(
+            typed
+                .sensible_effectiveness
+                .map(|v| (v - 0.761_163_028_031_956_6).abs() < 1e-9)
+                .unwrap_or(false),
+            "got {:?}",
+            typed.sensible_effectiveness
+        );
         assert!(
             typed
                 .latent_effectiveness
-                .map(|v| (v - 0.10).abs() < 1e-9)
-                .unwrap_or(false)
+                .map(|v| (v - 0.944_420_355_295_495_8).abs() < 1e-9)
+                .unwrap_or(false),
+            "got {:?}",
+            typed.latent_effectiveness
         );
         assert_eq!(typed.ventilation_type.as_deref(), Some("erv"));
         assert_eq!(typed.balanced, Some(true));

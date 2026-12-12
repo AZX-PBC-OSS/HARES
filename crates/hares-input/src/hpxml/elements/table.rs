@@ -65,6 +65,22 @@ pub static ADJUSTED_ANNUALK_WH: HpxmlElement = HpxmlElement {
     description: "the <AdjustedAnnualkWh> element the parser reads under its parent",
 };
 
+/// the `<AdjustedSensibleRecoveryEfficiency>` element the parser reads under its parent
+pub static ADJUSTED_SENSIBLE_RECOVERY_EFFICIENCY: HpxmlElement = HpxmlElement {
+    name: "AdjustedSensibleRecoveryEfficiency",
+    context: "VentilationFan (HRV/ERV)",
+    unit: None,
+    description: "the <AdjustedSensibleRecoveryEfficiency> element the parser reads under its parent",
+};
+
+/// the `<AdjustedTotalRecoveryEfficiency>` element the parser reads under its parent
+pub static ADJUSTED_TOTAL_RECOVERY_EFFICIENCY: HpxmlElement = HpxmlElement {
+    name: "AdjustedTotalRecoveryEfficiency",
+    context: "VentilationFan (HRV/ERV)",
+    unit: None,
+    description: "the <AdjustedTotalRecoveryEfficiency> element the parser reads under its parent",
+};
+
 /// the `<AdvancedResearchFeatures>` element the parser reads under its parent
 pub static ADVANCED_RESEARCH_FEATURES: HpxmlElement = HpxmlElement {
     name: "AdvancedResearchFeatures",
@@ -3239,6 +3255,8 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &ACTIVE_DURATION_S,
     &ACTIVE_POWER_W,
     &ADJUSTED_ANNUALK_WH,
+    &ADJUSTED_SENSIBLE_RECOVERY_EFFICIENCY,
+    &ADJUSTED_TOTAL_RECOVERY_EFFICIENCY,
     &ADVANCED_RESEARCH_FEATURES,
     &AEXT,
     &AFUE,

@@ -17,6 +17,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Duration};
 
 use hares_input::defaults::DefaultsStore;
+use hares_input::hpxml::HpxmlError;
 use hares_input::hpxml::ZoneType;
 use hares_input::hpxml::building::parse_building;
 use hares_input::hpxml::equipment::resolve_equipment;
@@ -677,6 +678,104 @@ fn whole_house_fan_type_resolves_to_exhaust_fan_not_hrv() {
         "whole house fan must resolve to exhaust_fan, not hrv"
     );
     assert_eq!(typed.sensible_effectiveness, None);
+}
+
+/// Resolve the single whole-building ventilation fan a systems fragment
+/// declares, through the real parse-and-resolve path.
+fn resolved_ventilation_fan(systems_xml: &str) -> hares_equipment::VentilationConfig {
+    let xml = minimal_xml_with_systems(systems_xml);
+    let building = parse_building(&xml).expect("should parse");
+    let specs = resolve_equipment(
+        &building,
+        building.climate_zone_iecc.as_deref(),
+        None,
+        &DefaultsStore::empty(),
+        None,
+        &mut Vec::new(),
+    )
+    .expect("resolve_equipment");
+    specs
+        .iter()
+        .find(|s| s.name == "Ventilation Fan")
+        .expect("whole-building ventilation fan should be emitted")
+        .typed_config
+        .as_ref()
+        .expect("ventilation fan should carry typed config")
+        .typed()
+        .expect("ventilation typed config")
+}
+
+#[test]
+fn balanced_fan_type_resolves_to_balanced_with_zero_recovery() {
+    let typed = resolved_ventilation_fan(
+        r#"<Systems><MechanicalVentilation><VentilationFans>
+            <VentilationFan>
+                <UsedForWholeBuildingVentilation>true</UsedForWholeBuildingVentilation>
+                <FanType>balanced</FanType>
+                <RatedFlowRate>75</RatedFlowRate>
+                <FanPower>75</FanPower>
+            </VentilationFan>
+        </VentilationFans></MechanicalVentilation></Systems>"#,
+    );
+    assert_eq!(typed.ventilation_type.as_deref(), Some("balanced"));
+    assert_eq!(typed.balanced, Some(true));
+    assert_eq!(typed.sensible_effectiveness, Some(0.0));
+    assert_eq!(typed.latent_effectiveness, Some(0.0));
+}
+
+#[test]
+fn adjusted_recovery_ratings_resolve_to_derived_effectiveness() {
+    let typed = resolved_ventilation_fan(
+        r#"<Systems><MechanicalVentilation><VentilationFans>
+            <VentilationFan>
+                <UsedForWholeBuildingVentilation>true</UsedForWholeBuildingVentilation>
+                <FanType>energy recovery ventilator</FanType>
+                <RatedFlowRate>110</RatedFlowRate>
+                <FanPower>60</FanPower>
+                <AdjustedSensibleRecoveryEfficiency>0.79</AdjustedSensibleRecoveryEfficiency>
+                <AdjustedTotalRecoveryEfficiency>0.526</AdjustedTotalRecoveryEfficiency>
+            </VentilationFan>
+        </VentilationFans></MechanicalVentilation></Systems>"#,
+    );
+    assert_eq!(typed.ventilation_type.as_deref(), Some("erv"));
+    let sensible = typed.sensible_effectiveness.expect("derived sensible");
+    let latent = typed.latent_effectiveness.expect("derived latent");
+    assert!(
+        (sensible - 0.769_703_585_396_442_8).abs() < 1e-9,
+        "got {sensible}"
+    );
+    assert!(
+        (latent - 0.422_303_719_090_310_17).abs() < 1e-9,
+        "got {latent}"
+    );
+}
+
+#[test]
+fn recovery_rating_on_an_exhaust_fan_is_rejected() {
+    let xml = minimal_xml_with_systems(
+        r#"<Systems><MechanicalVentilation><VentilationFans>
+            <VentilationFan>
+                <UsedForWholeBuildingVentilation>true</UsedForWholeBuildingVentilation>
+                <FanType>exhaust only</FanType>
+                <RatedFlowRate>50</RatedFlowRate>
+                <SensibleRecoveryEfficiency>0.5</SensibleRecoveryEfficiency>
+            </VentilationFan>
+        </VentilationFans></MechanicalVentilation></Systems>"#,
+    );
+    let building = parse_building(&xml).expect("should parse");
+    let err = resolve_equipment(
+        &building,
+        building.climate_zone_iecc.as_deref(),
+        None,
+        &DefaultsStore::empty(),
+        None,
+        &mut Vec::new(),
+    )
+    .expect_err("a recovery rating on an exhaust fan must fail closed");
+    assert!(
+        matches!(err, HpxmlError::InvalidField { path, .. } if path == "SensibleRecoveryEfficiency"),
+        "got {err:?}"
+    );
 }
 
 // ===========================================================================

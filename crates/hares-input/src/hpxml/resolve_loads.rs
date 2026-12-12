@@ -12,6 +12,7 @@ use super::HpxmlError;
 use super::building::{Building, XmlNode, ZoneType};
 use super::equipment::{EquipmentSpec, build_spec, build_typed_spec, canonical_instance_namer};
 use super::resolve_pool::resolve_pool_and_spa_loads;
+use super::ventilation::resolve_ventilation_fan;
 use super::wet_appliance::{
     ClothesWasherInputs, DishwasherInputs, EriVersion, OccupancyInputs,
     calc_clothes_washer_energy_gpd, calc_dishwasher_energy_gpd,
@@ -1478,81 +1479,24 @@ pub(super) fn resolve_ventilation(
             continue;
         }
 
-        let flow_cfm = child_f64(fan, &RATED_FLOW_RATE)?;
-        let fan_type_str = child_text(fan, &FAN_TYPE);
-        let fan_type_lower = fan_type_str.as_deref().unwrap_or("").to_ascii_lowercase();
-        let fan_type_label = fan_type_str.as_deref().unwrap_or("<absent>");
-        let flow_m3_s = flow_cfm.map(|cfm| cfm * hares_physics::constants::CFM_TO_M3_S);
-        let fan_power_w = if let Some(power_w) = child_f64(fan, &FAN_POWER)? {
-            Some(power_w)
-        } else if let Some(cfm) = flow_cfm {
-            // OCHRE default W/CFM by fan type when FanPower is absent.
-            let w_per_cfm = match fan_type_lower.as_str() {
-                "energy recovery ventilator" | "heat recovery ventilator" | "balanced" => 1.0,
-                "exhaust only" | "supply only" => 0.35,
-                "whole house fan" => 0.1,
-                other => {
-                    tracing::warn!(
-                        fan_type = other,
-                        "Unrecognized FanType; defaulting to 0.35 W/CFM (exhaust/supply default)"
-                    );
-                    warnings.push(Warning::new(
-                        "hpxml",
-                        format!(
-                            "Ventilation fan type '{fan_type_label}' is not recognized; \
-                             defaulting to 0.35 W/CFM (exhaust/supply default)"
-                        ),
-                    ));
-                    0.35
-                }
-            };
-            Some(cfm * w_per_cfm)
-        } else {
-            None
-        };
-        let balanced = matches!(
-            fan_type_lower.as_str(),
-            "energy recovery ventilator" | "heat recovery ventilator" | "balanced"
-        );
-        let ventilation_type = match fan_type_lower.as_str() {
-            "exhaust only" | "supply only" | "whole house fan" => "exhaust_fan",
-            "energy recovery ventilator" => "erv",
-            "heat recovery ventilator" | "balanced" => "hrv",
-            other => {
-                tracing::warn!(
-                    fan_type = other,
-                    "Unrecognized FanType; defaulting ventilation type to 'hrv'"
-                );
-                warnings.push(Warning::new(
-                    "hpxml",
-                    format!(
-                        "Ventilation fan type '{fan_type_label}' is not recognized; \
-                         defaulting ventilation type to 'hrv'"
-                    ),
-                ));
-                "hrv"
-            }
-        };
-        let sensible_re = child_f64(fan, &SENSIBLE_RECOVERY_EFFICIENCY)?.unwrap_or(0.0);
-        let total_re = child_f64(fan, &TOTAL_RECOVERY_EFFICIENCY)?.unwrap_or(0.0);
-        let latent_re = (total_re - sensible_re).max(0.0);
+        let resolved = resolve_ventilation_fan(fan, warnings)?;
         let cfg = VentilationConfig {
             equipment_id: None,
             zone_id: None,
-            flow_rate_m3_s: flow_m3_s.unwrap_or(0.0),
-            fan_power_w,
+            flow_rate_m3_s: resolved.flow_rate_m3_s.unwrap_or(0.0),
+            fan_power_w: resolved.fan_power_w,
             supply_fan_power_w: None,
             exhaust_fan_power_w: None,
-            sensible_effectiveness: (sensible_re > 0.0).then_some(sensible_re),
-            latent_effectiveness: (latent_re > 0.0).then_some(latent_re),
+            sensible_effectiveness: resolved.sensible_effectiveness,
+            latent_effectiveness: resolved.latent_effectiveness,
             bypass_temp_min_c: None,
             bypass_temp_max_c: None,
             defrost_temp_c: None,
             defrost_initial_time_fraction: None,
             defrost_time_increase_rate_per_k: None,
-            ventilation_type: Some(ventilation_type.to_string()),
-            balanced: Some(balanced),
-            hours_in_operation: child_f64(fan, &HOURS_IN_OPERATION)?,
+            ventilation_type: Some(resolved.kind.ventilation_type().to_string()),
+            balanced: Some(resolved.kind.is_balanced()),
+            hours_in_operation: resolved.hours_in_operation,
         };
         specs.push(build_typed_spec(
             "Ventilation Fan".to_string(),
@@ -4550,8 +4494,8 @@ mod tests {
     }
 
     /// A malformed HRV recovery-efficiency leaf fails the ventilation resolve
-    /// with a `Parse` naming the element and raw text, rather than defaulting
-    /// the effectiveness to zero.
+    /// with an `InvalidField` naming the element and raw text, rather than
+    /// defaulting the effectiveness to zero.
     #[test]
     fn malformed_recovery_efficiency_fails_closed() {
         let details = parse_xml_document(
