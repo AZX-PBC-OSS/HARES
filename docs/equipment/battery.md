@@ -24,7 +24,7 @@ V_terminal = V_oc/2 + sqrt((V_oc/2)^2 + P_dc * R)
 - When discriminant < 0, power clamped to `P_max = V_oc^2 / (4R)`
 - Pack resistance: `R_pack = (R_cell * n_series) / n_parallel` (default R_cell = 0.005 ohm)
 - Inverter efficiency: 0.97 default (applied to AC-DC conversion both directions)
-- **Reactive control**: supports `ReactiveSetpoint`, `PowerFactorSetpoint`, and `PowerSetpoint.reactive_power_kvar` per [power-factor.md](./power-factor.md). kVA clamp with active-power priority: `|Q| ≤ sqrt(max(0, S² − P²))`. Config fields (SI): `power_factor` (default 1.0), `inverter_capacity_va` (default `max(max_charge_w, max_discharge_w)`)
+- **Reactive control**: supports `ReactiveSetpoint`, `PowerFactorSetpoint`, and `PowerSetpoint.reactive_power_var` per [power-factor.md](./power-factor.md). kVA clamp with active-power priority: `|Q| ≤ sqrt(max(0, S² − P²))`. Config fields (SI): `power_factor` (default 1.0), `inverter_capacity_va` (default `inverter_ac_limit_w` for a hybrid, otherwise `max(max_charge_w, max_discharge_w)`)
 
 ## SOC Tracking
 
@@ -33,7 +33,7 @@ Direct Coulomb counting (the pack's stored energy is joules):
 SOC_new = SOC_old + (effective_dc_power_w * dt_s) / capacity_j
 ```
 
-- Ohmic losses subtracted from effective power (both charge and discharge directions)
+- The terminal-voltage model accounts for ohmic losses in its power balance; they are not subtracted a second time from effective power
 - SOC bounded to [min_soc, max_soc] hardware limits (default 0.15-0.95)
 - Self-discharge: optional absolute SOC loss per second (default 0%/day)
 
@@ -125,10 +125,12 @@ The two ways to declare a control:
 
 1. **The battery override's `bms_mode`**, on the dwelling config's
    equipment override map (`overrides={"Battery": {"bms_mode": ...}}` in
-   Python; the JSON text of the `BmsMode`, e.g. `'"Manual"'` or a
-   `{"SelfConsumption": {...}}` object serialised to a string). `Manual`
-   declared explicitly is a declared control: the battery follows commands,
-   as a gym or co-simulation drives it.
+   Python). Accepted spellings: a bare variant identifier (`"Manual"`),
+   the legacy double-encoded JSON text (`'"Manual"'`), a
+   `{"SelfConsumption": {...}}` object serialised to a string, or the
+   typed object itself. `Manual` declared explicitly is a declared
+   control: the battery follows commands, as a gym or co-simulation
+   drives it.
 2. **A registered `BatteryManagement` actor targeting the battery**,
    added to the built dwelling (`add_actor_by_name("BatteryManagement",
    name, {"target": "Battery", ...})`).
@@ -167,6 +169,59 @@ graph TD
   degradation enter the lookup only through the LUT's own axes, never
   through the divisor.
 
+## DC-Coupled Hybrid PV
+
+A battery may carry a DC-coupled PV array behind its own AC inverter by
+setting the optional `dc_pv` block (a DC-only subset of the PV config: array
+geometry, module, losses, soiling, shading, incidence-angle and bifacial
+fields, with the AC-only PV fields rejected at parse time). A `dc_pv` block
+requires a positive `inverter_ac_limit_w` (the shared inverter's AC active
+power ceiling) and rejects `inverter_ac_limit_w` / `dc_dc_efficiency` when
+`dc_pv` is absent.
+
+Efficiency semantics, with no double counting:
+
+- `dc_dc_efficiency` (default `0.99`, the NREL SAM DC-coupled default; set
+  `0.98` to reproduce DiOrio, Freeman, & Blair 2018 Table 1) applies strictly
+  to PV DC to battery cell charging.
+- `charge_efficiency` / `discharge_efficiency` remain the complete AC-bus to
+  cell and cell to AC-bus paths.
+- `inverter_efficiency` (default `0.97`) applies strictly to PV DC to shared
+  AC-bus inversion, and doubles as the default one-way charge/discharge
+  efficiency.
+- `inverter_capacity_va` defaults to `inverter_ac_limit_w`.
+
+Each step runs a single-commit DC-bus ladder: PV DC first serves the local AC
+load, then charges the pack through the DC/DC converter (recovering DC above
+the inverter's AC ceiling instead of clipping it), then the pack serves any
+residual load, and finally the surplus exports. When grid charging is needed
+the net one-way rule routes every PV DC watt into the pack and the grid
+serves the load, so the inverter never inverts and rectifies at the same time.
+The IEEE 1547 layer's per-unit base is `inverter_ac_limit_w`. On a utility
+outage a grid-following (`grid_forming = false`) hybrid ceases AC, vars and DC
+extraction on every outage step, even when another source energizes the
+island.
+
+### Declaring a Hybrid in Python
+
+`Battery(dc_pv={...}, inverter_ac_limit_w=..., dc_dc_efficiency=...,
+ grid_forming=..., bms_mode=..., grid_export_rule=...)` configures the same
+hybrid behind the battery's shared inverter. The nested `dc_pv` dict carries
+only the DC-side fields (`capacity_w`, geometry, `shading`, `iam`, `bifacial`,
+`soiling`, `arrays`); an AC-only key such as `inverter_model` or
+`export_limit_w` is rejected at `Battery(...)`. The block requires a positive
+`inverter_ac_limit_w` and rejects it (and `dc_dc_efficiency`) on an AC-coupled
+battery. `Battery.dc_pv` returns a fresh copy each read, so mutating it cannot
+change the equipment, and `Battery.bms_mode` accepts a bare variant identifier
+(`"Manual"`) or a typed mode object.
+
+A site-level export ceiling is declared on the grid service:
+`SimulationConfig(grid=GridServiceConfig(site_export_limit_w=0.0))` enforces
+strict zero export across the whole premise, and a finite value caps net
+export. A DC-coupled hybrid (or any declared site limit) runs the coordinated
+load-first pipeline, so the pack charges from the shared DC bus while the
+site limit is enforced.
+
 ## Port Interactions
 
 ```mermaid
@@ -193,8 +248,19 @@ graph LR
 | `heater_power_w` | W | Resistive heater power |
 | `discharge_derate` | 0-1 | Temperature derating factor |
 | `cycle_count` | - | Equivalent full cycles (rainflow) |
-| `capacity_fade_pct` | 0-1 | Capacity degradation fraction |
+| `capacity_fade_pct` | 0-100 (percent) | Capacity degradation percentage |
 | `reactive_power_kvar` | var | Signed bus reactive power (positive = absorbing). The key keeps its kvar reporting spelling; the value is VAR (SI) |
+
+A hybrid battery additionally declares the PV channels it reuses
+(`dc_power_kw`, `inverter_clipping_kw`, `curtailment_kw`, `irradiance_w_m2`,
+`soiling_ratio`, `shading_factor`, plus `iam_factor` / `rear_irradiance_w_m2`
+when an array has an active incidence-angle or bifacial model) with the exact
+declarations a standalone PV uses, so the two can coexist in one catalogue.
+It also declares the internal DC-bus channels `dc_available_kw`,
+`clipping_recovery_dc_kw`, `battery_withhold_kw`, `pv_to_load_kw`,
+`pv_to_battery_dc_kw`, `pv_to_grid_kw`, `battery_to_load_kw`,
+`battery_to_grid_kw` and `grid_to_battery_kw`. The battery's own `cell_temp_c`
+is never overwritten with the PV module temperature.
 
 ## Grid Outage Behaviour
 

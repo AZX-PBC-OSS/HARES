@@ -465,6 +465,7 @@ class TestGridServiceConfig:
         assert grid.frequency_hz == 60.0
         assert grid.voltage_pu == 1.0
         assert grid.service is None
+        assert grid.site_export_limit_w is None
         assert repr(grid) == "GridServiceConfig(frequency_hz=60, voltage_pu=1)"
 
     def test_accepts_standard_frequencies_and_voltage_band_edges(self):
@@ -565,6 +566,33 @@ class TestGridServiceConfig:
         round_tripped = SimulationConfig.from_toml(cfg.to_toml())
         assert round_tripped.grid == grid
         assert "service = \"iec_single_phase_230v\"" in cfg.to_toml()
+
+    def test_site_export_limit_defaults_to_none_and_round_trips(self):
+        """The site-level export ceiling defaults uncapped, accepts strict
+        zero-export, is exposed by the getter and repr, participates in
+        equality, and survives the config and TOML round trip."""
+        assert GridServiceConfig().site_export_limit_w is None
+
+        limited = GridServiceConfig(site_export_limit_w=0.0)
+        assert limited.site_export_limit_w == 0.0
+        assert "site_export_limit_w=0" in repr(limited)
+        assert limited == GridServiceConfig(site_export_limit_w=0.0)
+        assert limited != GridServiceConfig()
+
+        cfg = SimulationConfig(**required_kwargs(), grid=limited)
+        round_tripped = SimulationConfig.from_toml(cfg.to_toml())
+        assert round_tripped.grid == limited
+        assert round_tripped.grid.site_export_limit_w == 0.0
+
+    def test_site_export_limit_accepts_a_finite_ceiling(self):
+        grid = GridServiceConfig(site_export_limit_w=10000.0)
+        assert grid.site_export_limit_w == 10000.0
+        assert "site_export_limit_w=10000" in repr(grid)
+
+    def test_site_export_limit_rejects_negative_and_non_finite(self):
+        for invalid in (-1.0, float("nan"), float("inf"), float("-inf")):
+            with pytest.raises(ValueError, match="site_export_limit_w"):
+                GridServiceConfig(site_export_limit_w=invalid)
 
     def test_attaches_to_the_config_and_round_trips_through_toml(self):
         grid = GridServiceConfig(frequency_hz=50.0, voltage_pu=0.96)

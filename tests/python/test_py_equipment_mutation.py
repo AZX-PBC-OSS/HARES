@@ -1,7 +1,7 @@
 """Tests for equipment mutation API -- add, remove, replace, update equipment at runtime."""
 
 import pytest
-from conftest import HARES_DEFAULTS, HPXML, SCHEDULE, WEATHER, make_dwelling
+from conftest import HARES_DEFAULTS, HPXML, SCHEDULE, WEATHER, make_dwelling, make_hybrid_battery
 
 
 def _make_dwelling():
@@ -1109,30 +1109,17 @@ class TestBatteryConfigParams:
             f"Initial SOC should be ~0.8, got {tel['soc'][idx]}"
         )
 
-    def test_inverted_thermal_params_handled_gracefully(self):
-        """Inverted min_charge_temp_c > full_power_temp_c must not silently corrupt state.
-
-        The Rust equipment should either clamp, swap, or return an error. What it must
-        not do is proceed with undefined behaviour. We verify by confirming the
-        simulation either raises a clear exception or completes a step without producing
-        a NaN power value.
-        """
+    def test_inverted_thermal_params_rejected_at_construction(self):
+        """Inverted min_charge_temp_c > full_power_temp_c fails closed at construction."""
         from hares import Battery
 
-        dw = _make_dwelling()
-        bat = Battery("TestBat", capacity_j=36000000, min_charge_temp_c=5.0, full_power_temp_c=0.0)
-        try:
-            dw.add_battery(bat)
-            result = dw.step()
-            assert "timestamp" in result
-            tel = dw.telemetry().equipment()
-            names = tel["names"]
-            powers = tel["power_w"]
-            idx = names.index("TestBat")
-            import math
-            assert not math.isnan(powers[idx]), "Battery power is NaN with inverted thermal params"
-        except (ValueError, RuntimeError):
-            pass  # explicit error from Rust is also acceptable
+        with pytest.raises(ValueError, match="min_charge_temp_c"):
+            Battery(
+                "TestBat",
+                capacity_j=36000000,
+                min_charge_temp_c=5.0,
+                full_power_temp_c=0.0,
+            )
 
 
 class TestCheckpointRoundTrip:
@@ -1588,3 +1575,147 @@ class TestTypedHvacMutationIsolation:
         attribute = "curves"
         with pytest.raises(AttributeError):
             setattr(ac, attribute, {"stages": []})
+
+
+_BIFACIAL = {"model": "opposite_surface", "bifaciality_factor": 0.8}
+
+
+def _make_zero_export_dwelling():
+    """A dwelling on a strict zero-export site limit, initialized but with no
+    PV or battery: the equipment the tests add at runtime is what turns the
+    coordinated pipeline on."""
+    from conftest import reports_for
+
+    from hares import GridServiceConfig, SimulationConfig
+
+    cfg = SimulationConfig(
+        start_time="2019-07-01T00:00:00",
+        duration=86400,
+        time_res=3600,
+        master_seed=0,
+        metrics=True,
+        reports=reports_for(0),
+        grid=GridServiceConfig(site_export_limit_w=0.0),
+    )
+    return make_dwelling(sim_config=cfg)
+
+
+class TestHybridBatteryLifecycle:
+    """A dynamic DC-coupled hybrid battery registers its nested array's
+    irradiance surfaces through `prepare_battery`, and every roster mutation
+    reclaims or restores them while the coordinated pipeline stays active."""
+
+    @staticmethod
+    def _added_surfaces(dw, envelope):
+        return set(dw.surface_ids()) - envelope
+
+    def test_add_hybrid_battery_registers_front_and_rear_surfaces(self):
+        dw = _make_dwelling()
+        envelope = set(dw.surface_ids())
+        dw.add_battery(make_hybrid_battery(bifacial=_BIFACIAL))
+        assert len(self._added_surfaces(dw, envelope)) == 2
+
+    def test_add_monofacial_hybrid_registers_one_surface(self):
+        dw = _make_dwelling()
+        envelope = set(dw.surface_ids())
+        dw.add_battery(make_hybrid_battery())
+        assert len(self._added_surfaces(dw, envelope)) == 1
+
+    def test_removing_hybrid_battery_releases_its_surfaces(self):
+        dw = _make_dwelling()
+        envelope = set(dw.surface_ids())
+        dw.add_battery(make_hybrid_battery(bifacial=_BIFACIAL))
+        dw.remove_equipment("Hybrid")
+        assert self._added_surfaces(dw, envelope) == set()
+
+    def test_replacing_ac_battery_with_bifacial_hybrid_registers_the_rear_surface(self):
+        from hares import Battery
+
+        dw = _make_dwelling()
+        envelope = set(dw.surface_ids())
+        dw.add_battery(Battery("Hybrid", capacity_j=36000000))
+        assert self._added_surfaces(dw, envelope) == set()
+
+        dw.replace_equipment("Hybrid", make_hybrid_battery(bifacial=_BIFACIAL))
+        assert len(self._added_surfaces(dw, envelope)) == 2
+
+    def test_replacing_hybrid_with_ac_battery_releases_the_surfaces(self):
+        from hares import Battery
+
+        dw = _make_dwelling()
+        envelope = set(dw.surface_ids())
+        dw.add_battery(make_hybrid_battery(bifacial=_BIFACIAL))
+        assert len(self._added_surfaces(dw, envelope)) == 2
+
+        dw.replace_equipment("Hybrid", Battery("Hybrid", capacity_j=36000000))
+        assert self._added_surfaces(dw, envelope) == set()
+
+    def test_hybrid_with_iam_optics_publishes_iam_factor_after_replacement(self):
+        dw = _make_dwelling()
+        dw.add_battery(make_hybrid_battery())
+        dw.replace_equipment(
+            "Hybrid",
+            make_hybrid_battery(
+                iam={"model": "martin_ruiz"},
+                shading={"model": "fixed", "annual_fraction": 0.2},
+            ),
+        )
+        result = dw.step()
+        assert "timestamp" in result
+        hybrid = next(eq for eq in dw.equipment() if eq.name == "Hybrid")
+        assert "iam_factor" in hybrid.telemetry()
+
+    def test_hybrid_added_to_a_zero_export_site_holds_the_limit(self):
+        dw = _make_zero_export_dwelling()
+        dw.add_battery(make_hybrid_battery(bifacial=_BIFACIAL, iam={"model": "martin_ruiz"}))
+        for step in range(24):
+            result = dw.step()
+            assert result["net_electric_power_w"] >= -1e-6, (
+                f"step {step}: {result['net_electric_power_w']} W exported after a "
+                "runtime hybrid add on a strict zero-export site"
+            )
+
+    def test_replacing_ac_battery_with_hybrid_holds_zero_export(self):
+        from hares import Battery
+
+        dw = _make_zero_export_dwelling()
+        dw.add_battery(Battery("Hybrid", capacity_j=36000000))
+        dw.replace_equipment("Hybrid", make_hybrid_battery())
+        for step in range(24):
+            result = dw.step()
+            assert result["net_electric_power_w"] >= -1e-6, (
+                f"step {step}: {result['net_electric_power_w']} W exported after a "
+                "runtime AC-to-hybrid replacement"
+            )
+
+    def test_invalid_typed_bms_mode_fails_at_construction(self):
+        with pytest.raises(ValueError, match="bms_mode"):
+            make_hybrid_battery(bms_mode={"NotAMode": {}})
+
+    def test_hybrid_add_rejected_when_active_override_lacks_the_rear_surface(self):
+        from hares._hares import HaresConfigError
+
+        dw = _make_dwelling()
+        surfaces = dw.surface_ids()
+        dw.set_solar_override(_zero_solar_override(surfaces))
+        with pytest.raises(HaresConfigError, match="PV surface"):
+            dw.add_battery(make_hybrid_battery(bifacial=_BIFACIAL))
+        assert "Hybrid" not in dw.equipment_names()
+        assert dw.surface_ids() == surfaces
+
+    def test_rejected_bifacial_hybrid_replacement_preserves_the_existing_battery(self):
+        from hares._hares import HaresConfigError
+
+        dw = _make_dwelling()
+        dw.add_battery(make_hybrid_battery())
+        surfaces = dw.surface_ids()
+        dw.set_solar_override(_zero_solar_override(surfaces))
+
+        with pytest.raises(HaresConfigError, match="PV surface"):
+            dw.replace_equipment("Hybrid", make_hybrid_battery(bifacial=_BIFACIAL))
+
+        assert dw.equipment_names().count("Hybrid") == 1
+        assert dw.surface_ids() == surfaces
+        dw.step()
+        hybrid = next(eq for eq in dw.equipment() if eq.name == "Hybrid")
+        assert "rear_irradiance_w_m2" not in hybrid.telemetry()

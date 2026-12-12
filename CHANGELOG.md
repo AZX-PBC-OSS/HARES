@@ -13,6 +13,25 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Added: the DC-coupled hybrid battery surface. `Battery(dc_pv=...,
+  inverter_ac_limit_w=..., dc_dc_efficiency=..., grid_forming=...,
+  bms_mode=..., grid_export_rule=...)` configures a DC-coupled PV array behind
+  the battery's shared AC inverter. The nested `dc_pv` block carries only the
+  DC-side array fields; an unknown or AC-only key fails at `Battery(...)`, as
+  does a `dc_pv` without a positive `inverter_ac_limit_w`, or the two hybrid
+  knobs on an AC-coupled battery. `Battery.dc_pv` returns a fresh copy each
+  read, and `Battery.bms_mode` accepts a bare variant identifier (`"Manual"`)
+  or a typed mode object and returns the spelling it was built from. A
+  dynamically added or replaced hybrid preflights and registers its array's
+  front and (for `opposite_surface` bifacial) rear irradiance surfaces through
+  `add_battery` / `replace_equipment`, and the roster change releases them.
+  `GridServiceConfig(site_export_limit_w=...)` declares the whole premise's
+  net active-power export ceiling (`0.0` is strict zero-export); a DC-coupled
+  hybrid or a declared site limit runs the coordinated load-first pipeline.
+  The configuration and physics are described in
+  [docs/equipment/battery.md](docs/equipment/battery.md) and
+  [docs/equipment/pv.md](docs/equipment/pv.md).
+
 - Added: the `EvDriverMode` enum (`Auto`, `Manual`) with the
   `EvDriverMode.auto()` / `EvDriverMode.manual()` / `EvDriverMode.from_str`
   constructors, exported from `hares` and listed in `hares.__all__`, plus the
@@ -458,6 +477,17 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   total. The row carries no gains or conduction column: the solver's two
   remaining terms are the step map's affine decomposition against a 0 C
   boundary reference, not physical quantities.
+
+- Changed: the battery override's `bms_mode` and `grid_export_rule`
+  accept the spellings a config naturally writes: a bare variant
+  identifier (`"Manual"`, `"Disabled"`), the legacy double-encoded JSON
+  text (`'"Manual"'`), a typed mode object serialised to a string, or
+  the typed object itself (`{"SelfConsumption": {...}}`), which
+  previously failed the build. Numbers, booleans, arrays, unknown
+  variants and domain-invalid mode parameters fail the build naming the
+  field and the battery. The missing-control diagnostic for an HPXML
+  battery names the routes that work: the override's `bms_mode` or a
+  `BatteryManagement` actor joined after the dwelling is built.
 
 - Changed: the `Battery`, `PV` and `EV` constructors take the SI names,
   keyword-only: `Battery(name, *, capacity_j, max_charge_w=None,

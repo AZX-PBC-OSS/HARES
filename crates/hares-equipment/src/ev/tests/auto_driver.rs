@@ -1731,6 +1731,35 @@ fn islanded_charging_clamps_to_visible_surplus() {
     );
 }
 
+/// The coordinated pipeline prepares PV before storage but commits it after
+/// storage. The islanded clamp must therefore use the supplied local net,
+/// which includes that prepared surplus, rather than the not-yet-complete ports.
+#[test]
+fn islanded_charging_uses_coordinated_surplus() {
+    let mut raw = base_raw();
+    raw.insert(KEY_MAX_CHARGING_POWER_W.to_string(), 11500.0.into());
+    let config = ev_config(raw);
+    let mut ev = Ev::new(config.clone());
+    let env = outage_island_env();
+    ev.init(&config, &env).unwrap();
+    ev.soc = 0.3;
+    ev.set_site_export_allowances(crate::EquipmentSiteExportAllowances {
+        local_net_w: Some(-2500.0),
+        ..Default::default()
+    })
+    .expect("coordinated local net");
+
+    let mut ports = PortSlots::default();
+    ports.electrical.load_power_w = 1500.0;
+    ev.step(&env, Duration::minutes(1), &mut ports).unwrap();
+
+    let charge_w = ev.telemetry().get("active_power_kw").unwrap();
+    assert!(
+        (charge_w - 2500.0).abs() < 1e-6,
+        "the EV must charge from the 2.5 kW coordinated surplus, drew {charge_w} W"
+    );
+}
+
 /// The clamp is outage-only: the same bus state on a live grid charges at
 /// the full EVSE rate.
 #[test]

@@ -15,7 +15,9 @@ use hares_equipment::{
     config::ConfigValue,
 };
 use hares_types::panic_hook::{self, PanicHookGuard};
-use hares_types::{BatteryChemistry, EvConnectionState, HaresError, SurfaceIrradiance};
+use hares_types::{
+    BatteryChemistry, EnvironmentState, EvConnectionState, HaresError, SurfaceIrradiance,
+};
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBytes, PyDict, PyList, PyType};
@@ -506,62 +508,18 @@ fn parse_solar_override_from_list(
 }
 
 fn battery_config_from_py(battery: &PyBattery) -> Result<EquipmentConfig, HaresError> {
-    let cfg = BatteryConfig {
-        equipment_id: None,
-        zone_id: None,
-        capacity_j: battery.capacity_j,
-        max_charge_w: battery.max_charge_w.unwrap_or(5000.0),
-        max_discharge_w: battery.max_discharge_w.unwrap_or(5000.0),
-        power_factor: battery.power_factor,
-        inverter_capacity_va: battery.inverter_capacity_va,
-        n_series: battery.n_series,
-        n_parallel: battery.n_parallel,
-        ah_cell: None,
-        v_cell: None,
-        cell_resistance_ohm: battery.cell_resistance_ohm,
-        pack_voltage_v: None,
-        chemistry: battery
-            .chemistry
-            .map(|c| BatteryChemistry::from(c).as_config_str().to_string()),
-        standby_power_w: battery.standby_power_w,
-        self_discharge_pct_per_day: battery.self_discharge_pct_per_day,
-        min_soc: battery.min_soc,
-        max_soc: battery.max_soc,
-        initial_soc: battery.initial_soc,
-        initial_cell_temp_c: None,
-        import_limit_w: battery.import_limit_w,
-        export_limit_w: battery.export_limit_w,
-        heater_power_w: battery.heater_power_w,
-        heater_threshold_c: battery.heater_threshold_c,
-        min_discharge_temp_c: None,
-        full_power_temp_c: battery.full_power_temp_c,
-        min_charge_temp_c: battery.min_charge_temp_c,
-        cell_thermal_mass_j_per_k: battery.cell_thermal_mass_j_per_k,
-        cell_ua_w_per_k: battery.cell_ua_w_per_k,
-        inverter_efficiency: battery.inverter_efficiency,
-        charge_efficiency: battery.charge_efficiency,
-        discharge_efficiency: battery.discharge_efficiency,
-        bms_mode: None,
-        grid_export_rule: None,
-        grid_forming: None,
-        min_dwell_steps: 0,
-        der_1547: battery.der_1547.clone(),
-    };
-    EquipmentConfig::from_typed(battery.name.clone(), "Battery".to_string(), cfg)
+    EquipmentConfig::from_typed(
+        battery.name.clone(),
+        "Battery".to_string(),
+        battery.to_battery_config(),
+    )
 }
 
 fn pv_config_from_py(pv: &PyPv) -> Result<EquipmentConfig, HaresError> {
     let soiling = pv
         .soiling
         .as_ref()
-        .map(|s| hares_equipment::pv::soiling::SoilingConfig {
-            cleaning_threshold_m: s.cleaning_threshold_mm / 1000.0,
-            rain_accum_period_s: s.rain_accum_hours * 3600.0,
-            soiling_loss_rate_per_s: s.loss_rate_per_day / 86_400.0,
-            grace_period_s: s.grace_period_days * 86_400.0,
-            max_soiling: s.max_loss,
-            initial_soiling: s.initial_loss,
-        });
+        .map(crate::py_equipment::PyPvSoilingConfig::to_soiling_config);
     let cfg = PvConfig {
         equipment_id: None,
         zone_id: None,
@@ -588,6 +546,40 @@ fn pv_config_from_py(pv: &PyPv) -> Result<EquipmentConfig, HaresError> {
         der_1547: pv.der_1547.clone(),
     };
     EquipmentConfig::from_typed(pv.name.clone(), "PV".to_string(), cfg)
+}
+
+/// Preflight a PV owner's registered irradiance surfaces (a standalone
+/// panel's arrays, or a hybrid battery's nested `dc_pv` arrays) and return
+/// an environment whose weather carries a zero placeholder for each. PV init
+/// requires an entry per array; the environment computes the real irradiance
+/// during simulation. The surface preflight runs first so a panel the
+/// dwelling would refuse never reaches init or the roster.
+fn pv_init_environment(
+    dwelling: &Dwelling,
+    orientations: &[hares_equipment::pv::PvOrientation],
+) -> PyResult<EnvironmentState> {
+    let mut init_env = dwelling.latest_env().clone();
+    for orientation in orientations {
+        dwelling
+            .environment
+            .check_pv_surface(orientation.surface_id)
+            .map_err(to_py_err)?;
+        if !init_env
+            .weather
+            .solar_irradiance
+            .iter()
+            .any(|s| s.surface_id == orientation.surface_id)
+        {
+            init_env.weather.solar_irradiance.push(SurfaceIrradiance {
+                surface_id: orientation.surface_id,
+                direct_w_m2: 0.0,
+                diffuse_w_m2: 0.0,
+                reflected_w_m2: 0.0,
+                angle_of_incidence_rad: 0.0,
+            });
+        }
+    }
+    Ok(init_env)
 }
 
 fn ev_config_from_py(ev: &PyEv) -> Result<EquipmentConfig, HaresError> {
@@ -2981,12 +2973,28 @@ impl PyDwelling {
             .equipment_registry
             .create("Battery", config.clone())
             .map_err(to_py_err)?;
-        init_equipment_with_service(
-            eq.as_mut(),
-            &config,
-            dwelling.latest_env(),
-            dwelling.sim_config().grid.resolved_service(),
-        )?;
+        // A DC-coupled hybrid's nested array publishes each array's front
+        // surface and, for an OppositeSurface bifacial model, its
+        // opposite-facing rear surface, so a dynamically added hybrid
+        // preflights and initializes both Perez surfaces exactly as a
+        // standalone panel does.
+        let typed = config
+            .require_typed::<BatteryConfig>("Battery")
+            .map_err(to_py_err)?;
+        let service = dwelling.sim_config().grid.resolved_service();
+        match typed.dc_pv.as_ref() {
+            Some(dc_pv) => {
+                let orientations = dc_pv
+                    .as_harvest_spec()
+                    .irradiance_orientations(&battery.name)
+                    .map_err(to_py_err)?;
+                let init_env = pv_init_environment(dwelling, &orientations)?;
+                init_equipment_with_service(eq.as_mut(), &config, &init_env, service)?;
+            }
+            None => {
+                init_equipment_with_service(eq.as_mut(), &config, dwelling.latest_env(), service)?;
+            }
+        }
         if let Some(ref lut) = battery.charging_curve_lut {
             eq.set_charging_curve_lut(Some(lut.clone()))
                 .map_err(to_py_err)?;
@@ -3028,28 +3036,7 @@ impl PyDwelling {
             .require_typed::<PvConfig>("PV")
             .and_then(|typed| typed.irradiance_orientations(&pv.name))
             .map_err(to_py_err)?;
-
-        let mut init_env = dwelling.latest_env().clone();
-        for orientation in &orientations {
-            dwelling
-                .environment
-                .check_pv_surface(orientation.surface_id)
-                .map_err(to_py_err)?;
-            if !init_env
-                .weather
-                .solar_irradiance
-                .iter()
-                .any(|s| s.surface_id == orientation.surface_id)
-            {
-                init_env.weather.solar_irradiance.push(SurfaceIrradiance {
-                    surface_id: orientation.surface_id,
-                    direct_w_m2: 0.0,
-                    diffuse_w_m2: 0.0,
-                    reflected_w_m2: 0.0,
-                    angle_of_incidence_rad: 0.0,
-                });
-            }
-        }
+        let init_env = pv_init_environment(dwelling, &orientations)?;
         init_equipment_with_service(
             eq.as_mut(),
             &config,

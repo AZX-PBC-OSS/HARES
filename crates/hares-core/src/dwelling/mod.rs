@@ -63,7 +63,8 @@ use hares_envelope::{
 };
 use hares_equipment::{
     ActorSeed, BatteryLutType, ConfigPayload, Equipment, EquipmentConfig, EquipmentRegistry,
-    OcvTable, RegularGridInterpolator, SetpointReconciliation, UNegTable,
+    EquipmentSiteExportAllowances, OcvTable, RegularGridInterpolator, SetpointReconciliation,
+    UNegTable,
 };
 use hares_input::{
     Building, DefaultsSource, Destination, InputSource, PvPanelDefaults, SetpointSource,
@@ -621,63 +622,228 @@ fn actor_equipment<'a>(equipment: &[&'a dyn Equipment]) -> Vec<crate::ActorEquip
         .collect()
 }
 
-/// Register PV array orientations as environment surfaces so Perez irradiance
-/// is computed for them. PV orientations use quantised surface IDs that differ
-/// from the sequential envelope boundary IDs.
+/// A spec that owns a PV array: a standalone `PV` panel or a hybrid
+/// `Battery`'s nested `dc_pv` block. Assembly's three passes (surface
+/// registration, roof attachment, roof shading) read one owner's DC-side
+/// config through the shared [`hares_equipment::PvHarvestSpec`], so a hybrid
+/// assembles exactly as standalone PV does.
+enum PvOwnerConfig {
+    /// A standalone `PV` panel's top-level config.
+    Standalone(Box<hares_equipment::PvConfig>),
+    /// A hybrid battery's nested DC array config.
+    Hybrid(Box<hares_equipment::DcPvConfig>),
+}
+
+impl PvOwnerConfig {
+    /// The borrowed DC-side config view the three passes share.
+    fn harvest_spec(&self) -> hares_equipment::PvHarvestSpec<'_> {
+        match self {
+            Self::Standalone(config) => config.as_harvest_spec(),
+            Self::Hybrid(config) => config.as_harvest_spec(),
+        }
+    }
+
+    /// The roof boundary this owner's array is bound to, if any.
+    fn attached_boundary_id(&self) -> Option<u32> {
+        match self {
+            Self::Standalone(config) => config.attached_boundary_id,
+            Self::Hybrid(config) => config.attached_boundary_id,
+        }
+    }
+
+    /// Whether the owner is a multi-array system. A multi-array system's
+    /// arrays carry their own attachments and are never auto-attached.
+    fn is_multi_array(&self) -> bool {
+        match self {
+            Self::Standalone(config) => config.arrays.is_some(),
+            Self::Hybrid(config) => config.arrays.is_some(),
+        }
+    }
+
+    /// The typed-config JSON path the roof attachment lands on: the
+    /// top-level `attached_boundary_id` for standalone PV, the nested
+    /// `dc_pv.attached_boundary_id` for a hybrid battery.
+    fn attachment_path(&self) -> &'static [&'static str] {
+        match self {
+            Self::Standalone(_) => &[],
+            Self::Hybrid(_) => &["dc_pv"],
+        }
+    }
+
+    /// The owner as diagnostics name it, naming the equipment and, for a
+    /// hybrid, the nested block its array lives in.
+    fn describe(&self, name: &str) -> String {
+        match self {
+            Self::Standalone(_) => format!("PV '{name}'"),
+            Self::Hybrid(_) => format!("Battery '{name}' dc_pv"),
+        }
+    }
+}
+
+/// Resolve a spec's PV-owning config, if it has one: the standalone `PV`
+/// class, or a `Battery` whose merged config carries a `dc_pv` block. The
+/// merged config is the same one equipment construction and `init` read, so
+/// the surfaces, attachments and shading assembly registers cannot diverge
+/// from what the equipment initialises from.
+fn resolve_pv_owner(
+    spec: &hares_input::EquipmentSpec,
+    overrides: &Value,
+) -> Result<Option<PvOwnerConfig>> {
+    match spec.name.as_str() {
+        "PV" => Ok(Some(PvOwnerConfig::Standalone(Box::new(
+            conversions::merged_equipment_config(spec, overrides)?
+                .require_typed::<hares_equipment::PvConfig>("PV")?,
+        )))),
+        "Battery" => {
+            let config = conversions::merged_equipment_config(spec, overrides)?
+                .require_typed::<hares_equipment::BatteryConfig>("Battery")?;
+            Ok(config
+                .dc_pv
+                .map(|dc_pv| PvOwnerConfig::Hybrid(Box::new(dc_pv))))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The owner name a spec's surfaces, attachments and warnings name: its
+/// instance name when it has one, else its class name.
+fn pv_owner_name(spec: &hares_input::EquipmentSpec) -> &str {
+    spec.instance_name.as_deref().unwrap_or(&spec.name)
+}
+
+/// Register each PV owner's irradiance orientations as environment surfaces
+/// so Perez irradiance is computed for them. PV orientations use quantised
+/// surface IDs that differ from the sequential envelope boundary IDs; a
+/// bifacial array's opposite-facing rear surface is registered beside its
+/// front so the harvest reads a real irradiance row for every surface.
 fn register_pv_surfaces(
     specs: &[hares_input::EquipmentSpec],
     env: &mut EnvironmentManager,
     overrides: &Value,
 ) -> Result<()> {
-    for spec in specs.iter().filter(|s| s.name == "PV") {
-        for orientation in pv_irradiance_orientations(spec, overrides)? {
+    for spec in specs {
+        let Some(owner) = resolve_pv_owner(spec, overrides)? else {
+            continue;
+        };
+        for orientation in owner
+            .harvest_spec()
+            .irradiance_orientations(pv_owner_name(spec))?
+        {
             env.register_pv_orientation(orientation)?;
         }
     }
     Ok(())
 }
 
-/// A PV spec's effective typed config: its payload with the dwelling-level
-/// overrides merged, exactly as equipment construction and `init` read it.
-/// Assembly reads the same merged config so the surfaces, roof attachments
-/// and shading it registers cannot diverge from what the PV equipment
-/// initialises from.
-fn merged_pv_config(
-    spec: &hares_input::EquipmentSpec,
-    overrides: &Value,
-) -> Result<hares_equipment::PvConfig> {
-    conversions::merged_equipment_config(spec, overrides)?
-        .require_typed::<hares_equipment::PvConfig>("PV")
+/// Whether a key path through an override object names
+/// `attached_boundary_id`: the top-level field for standalone PV, the nested
+/// `dc_pv` block for a hybrid battery. An explicit `null` names it too: the
+/// caller detached the array and automatic attachment must not override it.
+fn object_path_names_attachment(object: &Map<String, Value>, path: &[&str]) -> bool {
+    let mut current = object;
+    for key in path {
+        match current.get(*key).and_then(Value::as_object) {
+            Some(next) => current = next,
+            None => return false,
+        }
+    }
+    current.contains_key("attached_boundary_id")
 }
 
-/// A PV spec's irradiance orientations, read from the same merged typed
-/// config the PV equipment initialises from. Emits each array's front
-/// orientation plus its opposite-facing rear orientation when the array
-/// resolves to `OppositeSurface`, so the registered surfaces cover every
-/// surface the PV harvest reads.
-fn pv_irradiance_orientations(
-    spec: &hares_input::EquipmentSpec,
+/// Whether the override layers that reach the equipment explicitly name the
+/// owner's `attached_boundary_id`, binding a roof or detaching with `null`.
+/// A caller that named it has taken control of the roof binding, so
+/// automatic attachment must neither overwrite the binding nor warn that no
+/// roof matched. The layer key is checked rather than the merged value: an
+/// explicit `null` merges to `None`, indistinguishable from an absent key.
+fn override_sets_attached_boundary_id(
     overrides: &Value,
-) -> Result<Vec<hares_equipment::PvOrientation>> {
-    let owner = spec.instance_name.as_deref().unwrap_or(&spec.name);
-    merged_pv_config(spec, overrides)?.irradiance_orientations(owner)
-}
-
-/// Whether the override layers that reach the PV class explicitly name
-/// `attached_boundary_id`, binding a roof or detaching with `null`. A
-/// caller that named it has taken control of the roof binding, so
-/// automatic attachment must neither overwrite the binding nor warn that
-/// no roof matched. The layer key is checked rather than the merged value:
-/// an explicit `null` merges to `None`, indistinguishable from an absent
-/// key.
-fn override_sets_attached_boundary_id(overrides: &Value, name: &str) -> Result<bool> {
+    name: &str,
+    path: &[&str],
+) -> Result<bool> {
     let Value::Object(root) = overrides else {
         return Ok(false);
     };
     let layers = hares_input::hpxml::override_layers(root, name)?;
-    let names_it = |layer: &Map<String, Value>| layer.contains_key("attached_boundary_id");
-    Ok(layers.wildcard.is_some_and(|(_, layer)| names_it(layer))
-        || layers.own.is_some_and(names_it))
+    Ok(layers
+        .wildcard
+        .is_some_and(|(_, layer)| object_path_names_attachment(layer, path))
+        || layers
+            .own
+            .is_some_and(|layer| object_path_names_attachment(layer, path)))
+}
+
+/// Whether the spec's typed overrides name the owner's
+/// `attached_boundary_id` through the same path the override layers use.
+fn typed_overrides_name_attachment(spec: &hares_input::EquipmentSpec, path: &[&str]) -> bool {
+    object_path_names_attachment(&spec.typed_overrides, path)
+}
+
+/// The mutable JSON object at `path`, creating intermediate objects on the
+/// way. `None` when a value already on the path is not an object.
+fn ensure_object_path<'a>(
+    value: &'a mut Value,
+    path: &[&str],
+) -> Option<&'a mut Map<String, Value>> {
+    let Value::Object(map) = value else {
+        return None;
+    };
+    match path.split_first() {
+        None => Some(map),
+        Some((key, rest)) => {
+            let child = map
+                .entry((*key).to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            ensure_object_path(child, rest)
+        }
+    }
+}
+
+/// The error a spec with no typed config raises when it must carry a roof
+/// attachment.
+fn no_typed_config(display: &str) -> HaresError {
+    HaresError::Dwelling(format!(
+        "{display}: no typed config to record the roof attachment in"
+    ))
+}
+
+/// Record an auto-attached roof boundary on the owner's typed config JSON:
+/// the top-level `attached_boundary_id` for standalone PV, the nested
+/// `dc_pv.attached_boundary_id` for a hybrid battery. The nested object is
+/// created when an override introduced the `dc_pv` block (the base config of
+/// an AC battery carries none), so the write-back survives the merge that
+/// later applies the override's `dc_pv` fields.
+fn record_roof_attachment(
+    spec: &mut hares_input::EquipmentSpec,
+    path: &[&str],
+    roof_index: u32,
+    display: &str,
+) -> Result<()> {
+    let typed = spec
+        .typed_config
+        .as_mut()
+        .ok_or_else(|| no_typed_config(display))?;
+    let ConfigPayload::Typed { data, .. } = &mut typed.payload else {
+        return Err(no_typed_config(display));
+    };
+    let target = ensure_object_path(data, path).ok_or_else(|| {
+        HaresError::Dwelling(format!(
+            "{display}: its typed config cannot carry the roof attachment \
+             (a path segment is not an object)"
+        ))
+    })?;
+    let value = Value::from(roof_index);
+    match target.get("attached_boundary_id") {
+        Some(existing) if existing == &value => Ok(()),
+        Some(existing) => Err(HaresError::Dwelling(format!(
+            "{display}: already attached to boundary {existing} and cannot \
+             also attach to {value}"
+        ))),
+        None => {
+            target.insert("attached_boundary_id".to_string(), value);
+            Ok(())
+        }
+    }
 }
 
 /// Collector area per watt of DC nameplate capacity: 2 m² of collector per
@@ -752,31 +918,35 @@ fn attach_pv_to_roofs(
         d.min(360.0 - d)
     }
 
-    for spec in specs.iter_mut().filter(|s| s.name == "PV") {
-        let config = merged_pv_config(spec, overrides)?;
-        // A multi-array PV is not attached automatically: each array's own
-        // `attached_boundary_id` attaches it. The single-element case is
+    for spec in specs.iter_mut() {
+        let Some(owner) = resolve_pv_owner(spec, overrides)? else {
+            continue;
+        };
+        // A multi-array owner is not attached automatically: each array's
+        // own `attached_boundary_id` attaches it. The single-element case is
         // included: `array_orientations` still yields one orientation, so
         // without this guard it would auto-attach.
-        if config.arrays.is_some() {
+        if owner.is_multi_array() {
             continue;
         }
+        let path = owner.attachment_path();
         // A typed config's present binding, or a caller that named
         // `attached_boundary_id` in either typed-override channel (a specific
         // roof or an explicit `null` detachment), has taken control of the
         // roof binding. Automatic attachment must neither overwrite it nor
         // warn that no roof matched.
-        if config.attached_boundary_id.is_some()
-            || spec.typed_overrides.contains_key("attached_boundary_id")
-            || override_sets_attached_boundary_id(overrides, &spec.name)?
+        if owner.attached_boundary_id().is_some()
+            || typed_overrides_name_attachment(spec, path)
+            || override_sets_attached_boundary_id(overrides, &spec.name, path)?
         {
             continue;
         }
-        let owner = spec.instance_name.as_deref().unwrap_or(&spec.name);
-        let [orientation] = config.array_orientations(owner)?[..] else {
+        let owner_name = pv_owner_name(spec);
+        let [orientation] = owner.harvest_spec().array_orientations(owner_name)?[..] else {
             continue;
         };
-        let pv_name = owner.to_string();
+        let pv_name = owner_name.to_string();
+        let display = owner.describe(&pv_name);
         let pv_az = orientation.azimuth_deg;
         let pv_tilt = orientation.tilt_deg;
 
@@ -831,59 +1001,29 @@ fn attach_pv_to_roofs(
             let message = match nearest {
                 Some(roof) => match roof.azimuth_deg {
                     Some(az) => format!(
-                        "PV '{pv_name}' attaches to no roof: the nearest roof \
+                        "{display} attaches to no roof: the nearest roof \
                          '{}' is {:.1}° away in azimuth and {:.1}° away in tilt",
                         roof.id,
                         azimuth_difference(az, pv_az),
                         (roof.tilt_deg - pv_tilt).abs()
                     ),
                     None => format!(
-                        "PV '{pv_name}' attaches to no roof: the nearest roof \
+                        "{display} attaches to no roof: the nearest roof \
                          '{}' has no azimuth to compare and is {:.1}° away in tilt",
                         roof.id,
                         (roof.tilt_deg - pv_tilt).abs()
                     ),
                 },
-                None => format!("PV '{pv_name}' attaches to no roof: the building has no roof"),
+                None => format!("{display} attaches to no roof: the building has no roof"),
             };
-            warnings.push_from("PV", message);
+            warnings.push_from(&spec.name, message);
             continue;
         };
 
-        // The attachment lands on the resolved PV's typed config: the
-        // equipment reads it at init and the coverage step reads it back,
-        // so no JSON key carries it.
-        let Some(typed) = spec.typed_config.as_mut() else {
-            return Err(HaresError::Dwelling(format!(
-                "PV '{pv_name}': no typed config to record the roof \
-                 attachment in"
-            )));
-        };
-        let ConfigPayload::Typed { data, .. } = &mut typed.payload else {
-            return Err(HaresError::Dwelling(format!(
-                "PV '{pv_name}': no typed config to record the roof \
-                 attachment in"
-            )));
-        };
-        let value = serde_json::Value::from(roof.index);
-        if data.get("attached_boundary_id") == Some(&value) {
-            continue;
-        }
-        if let Some(existing) = data.get("attached_boundary_id") {
-            return Err(HaresError::Dwelling(format!(
-                "PV '{pv_name}': already attached to boundary {} and cannot \
-                 also attach to {value}",
-                existing
-            )));
-        }
-        if let serde_json::Value::Object(map) = data {
-            map.insert("attached_boundary_id".to_string(), value);
-        } else {
-            return Err(HaresError::Dwelling(format!(
-                "PV '{pv_name}': its typed config is not an object and \
-                 cannot carry the roof attachment"
-            )));
-        }
+        // The attachment lands on the resolved owner's typed config: the
+        // equipment reads it at init and the coverage step reads it back, so
+        // no JSON key carries it.
+        record_roof_attachment(spec, path, roof.index, &display)?;
     }
     Ok(())
 }
@@ -908,41 +1048,39 @@ fn register_pv_roof_shading(
     let mut pv_names_by_roof: std::collections::HashMap<u32, Vec<String>> =
         std::collections::HashMap::new();
 
-    for spec in specs.iter().filter(|s| s.name == "PV") {
-        let pv_name = spec
-            .instance_name
-            .as_deref()
-            .unwrap_or(&spec.name)
-            .to_string();
-        let config = merged_pv_config(spec, overrides)?;
+    for spec in specs {
+        let Some(owner) = resolve_pv_owner(spec, overrides)? else {
+            continue;
+        };
+        let pv_name = owner.describe(pv_owner_name(spec));
         // The attached (roof boundary index, collector capacity) pairs this
         // spec contributes: the multi-array path carries both per array, the
-        // single-array path at the top level. `PvConfig::roof_attachments`
+        // single-array path at the top level. `PvHarvestSpec::roof_attachments`
         // is the one extraction assembly and runtime reconciliation share.
-        for (bid, capacity_w) in config.roof_attachments() {
+        for (bid, capacity_w) in owner.harvest_spec().roof_attachments() {
             let Some(boundary) = building.boundaries.get(bid as usize) else {
                 return Err(HaresError::Dwelling(format!(
-                    "PV '{pv_name}' attaches to boundary {bid} which does not exist; the \
+                    "{pv_name} attaches to boundary {bid} which does not exist; the \
                      roof's area is required to register its shading coverage"
                 )));
             };
             if boundary.boundary_type != hares_input::hpxml::building::BoundaryType::Roof {
                 return Err(HaresError::Dwelling(format!(
-                    "PV '{pv_name}' attaches to boundary {bid} ('{}'), which is not a roof; \
+                    "{pv_name} attaches to boundary {bid} ('{}'), which is not a roof; \
                      roof shading requires a roof boundary",
                     boundary.id
                 )));
             }
             let geom = geometry.get(bid as usize).ok_or_else(|| {
                 HaresError::Dwelling(format!(
-                    "PV '{pv_name}' attaches to boundary {bid} whose \
+                    "{pv_name} attaches to boundary {bid} whose \
                          surface the environment did not register"
                 ))
             })?;
             let roof_area = geom.area_m2;
             if !(roof_area.is_finite() && roof_area > 0.0) {
                 return Err(HaresError::Dwelling(format!(
-                    "PV '{pv_name}' attaches to roof '{}' whose area is not positive \
+                    "{pv_name} attaches to roof '{}' whose area is not positive \
                      ({} m²); the roof's area is required to register its \
                      shading coverage",
                     boundary.id, roof_area
@@ -1401,6 +1539,18 @@ pub struct Dwelling {
     ///   `&mut Dwelling`, so no nested step can observe the buffer
     ///   half-filled.
     stepped_stage_ranks: Vec<u8>,
+    /// The coordinated site pipeline's per-step scratch: the roster indices
+    /// and prepared AC availabilities of the standalone PV sources for the
+    /// step's proportional export allocation, the site phase tag per
+    /// equipment step for the monotonic ordering check, and the per-equipment
+    /// pre-actor storage-deferral snapshot (`site_deferred_storage`) used to
+    /// hold battery-capable devices out of Phase 2 until Phase 4. Cleared and
+    /// refilled each coordinated step; never checkpointed and never read on
+    /// the legacy path.
+    site_pv_indices: Vec<usize>,
+    site_pv_availabilities_w: Vec<f64>,
+    site_execution_phases: Vec<u8>,
+    site_deferred_storage: Vec<bool>,
     /// Per-equipment HPXML setpoint reconciliation records, keyed by instance name.
     /// Populated during `from_config()` / `from_preparsed()` from the typed configs
     /// attached to each `EquipmentSpec`.
@@ -2412,6 +2562,19 @@ fn assemble_from_blueprint_with_seed(
         .clone()
         .unwrap_or_else(|| Value::Object(Map::new()));
 
+    // An HPXML battery whose control cannot be resolved is a construction
+    // error naming the input, not a silent default control: the merged
+    // config's `bms_mode` is the one declaration assembly can see, and a
+    // battery without one would idle for the whole run. Validated before the
+    // PV assembly reads every battery's merged config (a hybrid's `dc_pv`
+    // block), so a malformed battery still fails with its HPXML identity
+    // rather than a bare typed-config error.
+    conversions::validate_battery_controls(
+        &equipment_specs,
+        &override_root,
+        &bp.inputs.hpxml.record().display(),
+    )?;
+
     // Register PV surfaces with the environment so Perez irradiance is
     // computed for PV orientations (which may not match any envelope surface).
     register_pv_surfaces(&equipment_specs, &mut environment, &override_root)?;
@@ -2808,17 +2971,6 @@ fn assemble_from_blueprint_with_seed(
         validate_wildcard_override(&override_root, &population)?;
     }
 
-    // An HPXML battery whose control cannot be resolved is a construction
-    // error naming the input, not a silent default control: the merged
-    // config's `bms_mode` is the one declaration assembly can see, and a
-    // battery without one would idle for the whole run. Runs before any
-    // equipment is constructed, beside the override validations above.
-    conversions::validate_battery_controls(
-        &equipment_specs,
-        &override_root,
-        &bp.inputs.hpxml.record().display(),
-    )?;
-
     debug_assert_eq!(
         equipment_specs.len(),
         hvac_autosize.len(),
@@ -3183,6 +3335,10 @@ fn assemble_from_blueprint_with_seed(
         #[cfg(debug_assertions)]
         executed_actors_scratch: std::collections::HashSet::new(),
         stepped_stage_ranks: Vec::new(),
+        site_pv_indices: Vec::new(),
+        site_pv_availabilities_w: Vec::new(),
+        site_execution_phases: Vec::new(),
+        site_deferred_storage: Vec::new(),
         setpoints_reconciled_by_equipment,
         roof_info,
         wall_azimuths,

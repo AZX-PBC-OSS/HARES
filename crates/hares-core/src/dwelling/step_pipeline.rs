@@ -141,6 +141,25 @@ impl Default for PhaseClock {
         Self::start()
     }
 }
+/// Which observer capture list an equipment step records into: the
+/// non-thermal phases (Independent and Electrical) share one, the thermal
+/// phase owns the other, matching the step snapshot's phase captures.
+#[cfg(feature = "observe")]
+#[derive(Clone, Copy)]
+enum ObserverBucket {
+    Nonthermal,
+    Thermal,
+}
+
+/// The coordinated site pipeline's monotonic execution phases. The numeric
+/// order is the required order: ordinary loads before storage before sources.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SiteExecutionPhase {
+    OrdinaryLoads = 0,
+    Storage = 1,
+    Sources = 2,
+}
+
 /// The step's orchestration state: the phase clock and the per-step
 /// locals the legs hand forward, dropped with the step (an errored step
 /// drops the observer slot exactly as the monolithic step body did).
@@ -225,9 +244,18 @@ impl StepPipeline {
         self.phase_clock
             .enter(&mut d.profiling, ProfilePhase::Equipment);
 
-        self.leg_independent_equipment(d)?;
-        self.leg_electrical_equipment(d)?;
-        self.leg_thermal_equipment(d)?;
+        // The site coordinator chooses one of two mutually exclusive
+        // equipment pipelines. The coordinated branch runs whenever the run
+        // declares a site export limit or the roster carries a DC-coupled
+        // hybrid battery; the legacy branch is the exact prior sequence and
+        // must stay bit-identical for every other run.
+        if d.sim_config.grid.site_export_limit_w.is_some() || d.roster.has_dc_coupled_pv {
+            self.leg_coordinated_equipment(d)?;
+        } else {
+            self.leg_independent_equipment(d)?;
+            self.leg_electrical_equipment(d)?;
+            self.leg_thermal_equipment(d)?;
+        }
         // End of the `equipment` phase (Steps 3 and 3c).
         #[cfg(feature = "profiling")]
         self.phase_clock
@@ -868,29 +896,129 @@ impl StepPipeline {
 
         Ok(())
     }
-    /// The independent equipment leg: the observer capture lists' setup,
-    /// the stage-rank scratch's reset, Phase 1's Independent-stage steps
-    /// (PV, generators), and the PV-BMS re-evaluation pass that
-    /// re-dispatches on same-step generation.
-    #[allow(clippy::too_many_lines)]
-    fn leg_independent_equipment(&mut self, d: &mut Dwelling) -> Result<()> {
-        // Step 3: unified equipment step in stage_rank order
-        // (Independent → Electrical → Thermal).
-        //
-        // Independent equipment (PV, generators) steps first, depositing
-        // generation data to ports. BMS actors re-evaluate based on actual
-        // PV generation. Electrical equipment (battery, EV) steps next
-        // with the revised signals. Thermal equipment (HVAC, water heaters,
-        // ventilation) steps last, committing heating/cooling power with
-        // full visibility of same-step PV generation and storage dispatch.
-        //
-        // This replaces the prior two-pass structure (Step 3a thermal-first,
-        // Step 3b non-thermal-second) that reversed the stage_rank dependency
-        // chain and caused a one-step lag for PV-informed HVAC dispatch.
-        //
-        // The PV-BMS re-evaluation pass is gated behind a timestep threshold
-        // (default: ≥ 5 minutes) because 1-minute timesteps have <1%/s PV
-        // ramp rates where the one-step PV lag has negligible impact.
+    /// Steps one equipment with the observer-capture and rollback contract
+    /// every pipeline phase shares: the pre-step port capture, the optional
+    /// `update_control` (the thermal phase already ran it in the
+    /// scheduled-actor leg), the rollback snapshot, the step with its
+    /// validation, the stage-rank push, and the post-step observation.
+    /// `bucket` selects the observer list (the non-thermal phases versus the
+    /// thermal phase).
+    fn step_equipment_observed(
+        &mut self,
+        d: &mut Dwelling,
+        idx: usize,
+        call_update_control: bool,
+        #[cfg(feature = "observe")] bucket: ObserverBucket,
+    ) -> Result<()> {
+        #[cfg(feature = "observe")]
+        #[cfg(test)]
+        let pp_before = thread_allocations();
+        #[cfg(feature = "observe")]
+        let pre_ports = if self.observing {
+            // The recycled path writes the pre-step capture straight into
+            // the recycled observation's own port Vecs (the capture must
+            // precede the step); a fresh observation (a roster growth)
+            // builds its own capture to move in.
+            let (obs, used) = self.observer_lists_mut(bucket);
+            if *used < obs.len() {
+                observer_capture::capture_ports_into(
+                    &mut obs[*used].pre_step_ports,
+                    &d.port_snapshot_buf,
+                );
+                None
+            } else {
+                Some(observer_capture::capture_ports(&d.port_snapshot_buf))
+            }
+        } else {
+            None
+        };
+        #[cfg(feature = "observe")]
+        #[cfg(test)]
+        d.observe_allocations
+            .record(pp_before, ObserveAllocSite::EquipmentPrePorts);
+
+        if call_update_control {
+            let _ = d.equipment[idx].update_control(&d.latest_env);
+        }
+        if d.step_validation_enabled {
+            d.rollback_ports.copy_into(&d.ports);
+        }
+        // Snapshot the shared electrical bus so the post-step delta is
+        // exactly this equipment's contribution (ElectricalAccumulator is
+        // Copy).
+        let pre_electrical = d.ports.electrical;
+        let pre_state_energy_j = d.equipment[idx].stored_energy_j();
+        if let Err(err) = d.equipment[idx].step(&d.latest_env, self.dt, &mut d.ports) {
+            d.record_equipment_step_failure(idx, err, pre_state_energy_j)?;
+        } else {
+            if d.step_validation_enabled {
+                d.validate_equipment_contract(idx)?;
+                validate_port_core_electrical_consistency(
+                    d.equipment[idx].descriptor(),
+                    d.equipment[idx].core_output(),
+                    pre_electrical,
+                    &d.ports.electrical,
+                )?;
+            }
+            d.record_equipment_step_success(idx);
+            let stage = d.equipment[idx].descriptor().stage;
+            d.stepped_stage_ranks.push(stage_rank(stage));
+        }
+
+        #[cfg(feature = "observe")]
+        {
+            tracing::debug!(
+                stage = ?d.equipment[idx].descriptor().stage,
+                equipment = %d.equipment[idx].descriptor().name,
+                "equipment step executed"
+            );
+            if self.observing {
+                let contribution = observer_capture::diff_ports(&d.port_snapshot_buf, &d.ports);
+                let (obs, used) = self.observer_lists_mut(bucket);
+                if *used < obs.len() {
+                    observer_capture::capture_single_equipment_into(
+                        &mut obs[*used],
+                        d.equipment[idx].as_ref(),
+                        contribution,
+                        None,
+                    );
+                } else {
+                    obs.push(observer_capture::capture_single_equipment(
+                        d.equipment[idx].as_ref(),
+                        contribution,
+                        pre_ports.expect("a fresh observation carries its pre-step capture"),
+                    ));
+                }
+                *used += 1;
+                #[cfg(test)]
+                let ps_before = thread_allocations();
+                d.port_snapshot_buf.copy_into(&d.ports);
+                #[cfg(test)]
+                d.observe_allocations
+                    .record(ps_before, ObserveAllocSite::PortSnapshotBuf);
+            }
+        }
+
+        Ok(())
+    }
+
+    #[cfg(feature = "observe")]
+    fn observer_lists_mut(
+        &mut self,
+        bucket: ObserverBucket,
+    ) -> (&mut Vec<EquipmentObservation>, &mut usize) {
+        match bucket {
+            ObserverBucket::Nonthermal => (&mut self.nonthermal_obs, &mut self.nonthermal_obs_used),
+            ObserverBucket::Thermal => (&mut self.thermal_obs, &mut self.thermal_obs_used),
+        }
+    }
+
+    /// The shared equipment-phase setup: seed the observer capture lists
+    /// from the recycled slot, take the pre-step port snapshot, and clear
+    /// the stage-rank scratch. Both equipment branches (legacy and
+    /// coordinated) begin here so they share one observer/rollback
+    /// contract.
+    fn begin_equipment_phase(&mut self, d: &mut Dwelling) {
         #[cfg(feature = "observe")]
         // The per-equipment observation lists, seeded from the recycled
         // slot's own phase captures: each element's telemetry map and
@@ -949,9 +1077,9 @@ impl StepPipeline {
         // The scratch persists across steps (the dwelling's
         // `stepped_stage_ranks` field) and is re-derived from scratch
         // every step: this clear is the only place that empties it and
-        // the three phase loops below are the only places that fill it,
-        // so the stage-ordering check at the end of the phase reads this
-        // step's ranks and nothing else. That is also why no equipment-
+        // the equipment step sites are the only places that fill it, so the
+        // legacy branch's stage-ordering check reads this step's ranks and
+        // nothing else. That is also why no equipment-
         // or state-mutation point needs to clear it: a stale rank cannot
         // cross a step boundary, a roster change (`install_roster_caches`
         // never reads or restores the buffer; the next step clears it
@@ -963,99 +1091,45 @@ impl StepPipeline {
         d.stepped_stage_ranks.clear();
         #[cfg(test)]
         d.record_snapshot_allocations(stage_rank_alloc_before, SnapshotAllocSite::StageRankScratch);
+    }
+
+    /// The independent equipment leg: Phase 1's Independent-stage steps
+    /// (PV, generators) and the PV-BMS re-evaluation pass that re-dispatches
+    /// on same-step generation.
+    #[allow(clippy::too_many_lines)]
+    fn leg_independent_equipment(&mut self, d: &mut Dwelling) -> Result<()> {
+        // Step 3: unified equipment step in stage_rank order
+        // (Independent → Electrical → Thermal).
+        //
+        // Independent equipment (PV, generators) steps first, depositing
+        // generation data to ports. BMS actors re-evaluate based on actual
+        // PV generation. Electrical equipment (battery, EV) steps next
+        // with the revised signals. Thermal equipment (HVAC, water heaters,
+        // ventilation) steps last, committing heating/cooling power with
+        // full visibility of same-step PV generation and storage dispatch.
+        //
+        // This replaces the prior two-pass structure (Step 3a thermal-first,
+        // Step 3b non-thermal-second) that reversed the stage_rank dependency
+        // chain and caused a one-step lag for PV-informed HVAC dispatch.
+        //
+        // The PV-BMS re-evaluation pass is gated behind a timestep threshold
+        // (default: ≥ 5 minutes) because 1-minute timesteps have <1%/s PV
+        // ramp rates where the one-step PV lag has negligible impact.
+        self.begin_equipment_phase(d);
 
         // Phase 1: Independent-stage equipment (PV, generators).
         for _oi in 0..d.roster.equipment_execution_order.len() {
             let idx = d.roster.equipment_execution_order[_oi];
-            let stage = d.equipment[idx].descriptor().stage;
-            if stage != ExecutionStage::Independent {
+            if d.equipment[idx].descriptor().stage != ExecutionStage::Independent {
                 continue;
             }
-            #[cfg(feature = "observe")]
-            #[cfg(test)]
-            let pp_before = thread_allocations();
-            #[cfg(feature = "observe")]
-            let pre_ports = if self.observing {
-                // The recycled path writes the pre-step capture straight
-                // into the recycled observation's own port Vecs (the
-                // capture must precede the step); a fresh observation (a
-                // roster growth) builds its own capture to move in.
-                if self.nonthermal_obs_used < self.nonthermal_obs.len() {
-                    observer_capture::capture_ports_into(
-                        &mut self.nonthermal_obs[self.nonthermal_obs_used].pre_step_ports,
-                        &d.port_snapshot_buf,
-                    );
-                    None
-                } else {
-                    Some(observer_capture::capture_ports(&d.port_snapshot_buf))
-                }
-            } else {
-                None
-            };
-            #[cfg(feature = "observe")]
-            #[cfg(test)]
-            d.observe_allocations
-                .record(pp_before, ObserveAllocSite::EquipmentPrePorts);
-
-            let _ = d.equipment[idx].update_control(&d.latest_env);
-            if d.step_validation_enabled {
-                d.rollback_ports.copy_into(&d.ports);
-            }
-            // Snapshot the shared electrical bus so the post-step delta is
-            // exactly this equipment's contribution (ElectricalAccumulator
-            // is Copy).
-            let pre_electrical = d.ports.electrical;
-            let pre_state_energy_j = d.equipment[idx].stored_energy_j();
-            if let Err(err) = d.equipment[idx].step(&d.latest_env, self.dt, &mut d.ports) {
-                d.record_equipment_step_failure(idx, err, pre_state_energy_j)?;
-            } else {
-                if d.step_validation_enabled {
-                    d.validate_equipment_contract(idx)?;
-                    validate_port_core_electrical_consistency(
-                        d.equipment[idx].descriptor(),
-                        d.equipment[idx].core_output(),
-                        pre_electrical,
-                        &d.ports.electrical,
-                    )?;
-                }
-                d.record_equipment_step_success(idx);
-                d.stepped_stage_ranks.push(stage_rank(stage));
-            }
-
-            #[cfg(feature = "observe")]
-            {
-                tracing::debug!(
-                    stage = ?stage,
-                    equipment = %d.equipment[idx].descriptor().name,
-                    "equipment step executed"
-                );
-                if self.observing {
-                    let contribution = observer_capture::diff_ports(&d.port_snapshot_buf, &d.ports);
-                    if self.nonthermal_obs_used < self.nonthermal_obs.len() {
-                        observer_capture::capture_single_equipment_into(
-                            &mut self.nonthermal_obs[self.nonthermal_obs_used],
-                            d.equipment[idx].as_ref(),
-                            contribution,
-                            None,
-                        );
-                    } else {
-                        self.nonthermal_obs
-                            .push(observer_capture::capture_single_equipment(
-                                d.equipment[idx].as_ref(),
-                                contribution,
-                                pre_ports
-                                    .expect("a fresh observation carries its pre-step capture"),
-                            ));
-                    }
-                    self.nonthermal_obs_used += 1;
-                    #[cfg(test)]
-                    let ps_before = thread_allocations();
-                    d.port_snapshot_buf.copy_into(&d.ports);
-                    #[cfg(test)]
-                    d.observe_allocations
-                        .record(ps_before, ObserveAllocSite::PortSnapshotBuf);
-                }
-            }
+            self.step_equipment_observed(
+                d,
+                idx,
+                true,
+                #[cfg(feature = "observe")]
+                ObserverBucket::Nonthermal,
+            )?;
         }
 
         // PV-BMS re-evaluation: after Independent-stage equipment has
@@ -1068,24 +1142,34 @@ impl StepPipeline {
                 // The actors' pv argument is W (SI), the port's generation
                 // read with no conversion.
                 let pv_w = -d.ports.electrical.generation_power_w;
-                d.actor_dispatch_buf.clear();
-                for actor in &mut d.actors {
-                    let emitted_from = d.actor_dispatch_buf.len();
-                    actor.adjust_for_pv(pv_w, &d.latest_env, &mut d.actor_dispatch_buf);
-                    crate::actor::check_declared_signals(
-                        actor.as_ref(),
-                        &d.actor_dispatch_buf[emitted_from..],
-                    )?;
-                }
-                if !d.actor_dispatch_buf.is_empty() {
-                    for req in d.actor_dispatch_buf.drain(..) {
-                        d.control_dispatcher.queue(req);
-                    }
-                    d.dispatch_pass()?;
-                }
+                self.reeval_bms_actors(d, pv_w)?;
             }
         }
 
+        Ok(())
+    }
+
+    /// Re-evaluates every BMS actor on the given same-step PV observation and
+    /// dispatches any queued control. The legacy branch calls it behind the
+    /// `PV_RE_EVAL_MIN_STEP_SECS` gate; the coordinated branch calls it
+    /// unconditionally on the prepared PV total so no step lags on shorter
+    /// timesteps.
+    fn reeval_bms_actors(&mut self, d: &mut Dwelling, pv_w: f64) -> Result<()> {
+        d.actor_dispatch_buf.clear();
+        for actor in &mut d.actors {
+            let emitted_from = d.actor_dispatch_buf.len();
+            actor.adjust_for_pv(pv_w, &d.latest_env, &mut d.actor_dispatch_buf);
+            crate::actor::check_declared_signals(
+                actor.as_ref(),
+                &d.actor_dispatch_buf[emitted_from..],
+            )?;
+        }
+        if !d.actor_dispatch_buf.is_empty() {
+            for req in d.actor_dispatch_buf.drain(..) {
+                d.control_dispatcher.queue(req);
+            }
+            d.dispatch_pass()?;
+        }
         Ok(())
     }
     /// The electrical equipment leg: Phase 2's Electrical-stage steps
@@ -1094,94 +1178,16 @@ impl StepPipeline {
         // Phase 2: Electrical-stage equipment (Battery, EV).
         for _oi in 0..d.roster.equipment_execution_order.len() {
             let idx = d.roster.equipment_execution_order[_oi];
-            let stage = d.equipment[idx].descriptor().stage;
-            if stage != ExecutionStage::Electrical {
+            if d.equipment[idx].descriptor().stage != ExecutionStage::Electrical {
                 continue;
             }
-            #[cfg(feature = "observe")]
-            #[cfg(test)]
-            let pp_before = thread_allocations();
-            #[cfg(feature = "observe")]
-            let pre_ports = if self.observing {
-                // The recycled path writes the pre-step capture straight
-                // into the recycled observation's own port Vecs (the
-                // capture must precede the step); a fresh observation (a
-                // roster growth) builds its own capture to move in.
-                if self.nonthermal_obs_used < self.nonthermal_obs.len() {
-                    observer_capture::capture_ports_into(
-                        &mut self.nonthermal_obs[self.nonthermal_obs_used].pre_step_ports,
-                        &d.port_snapshot_buf,
-                    );
-                    None
-                } else {
-                    Some(observer_capture::capture_ports(&d.port_snapshot_buf))
-                }
-            } else {
-                None
-            };
-            #[cfg(feature = "observe")]
-            #[cfg(test)]
-            d.observe_allocations
-                .record(pp_before, ObserveAllocSite::EquipmentPrePorts);
-
-            let _ = d.equipment[idx].update_control(&d.latest_env);
-            if d.step_validation_enabled {
-                d.rollback_ports.copy_into(&d.ports);
-            }
-            // Snapshot the shared electrical bus so the post-step delta is
-            // exactly this equipment's contribution.
-            let pre_electrical = d.ports.electrical;
-            let pre_state_energy_j = d.equipment[idx].stored_energy_j();
-            if let Err(err) = d.equipment[idx].step(&d.latest_env, self.dt, &mut d.ports) {
-                d.record_equipment_step_failure(idx, err, pre_state_energy_j)?;
-            } else {
-                if d.step_validation_enabled {
-                    d.validate_equipment_contract(idx)?;
-                    validate_port_core_electrical_consistency(
-                        d.equipment[idx].descriptor(),
-                        d.equipment[idx].core_output(),
-                        pre_electrical,
-                        &d.ports.electrical,
-                    )?;
-                }
-                d.record_equipment_step_success(idx);
-                d.stepped_stage_ranks.push(stage_rank(stage));
-            }
-
-            #[cfg(feature = "observe")]
-            {
-                tracing::debug!(
-                    stage = ?stage,
-                    equipment = %d.equipment[idx].descriptor().name,
-                    "equipment step executed"
-                );
-                if self.observing {
-                    let contribution = observer_capture::diff_ports(&d.port_snapshot_buf, &d.ports);
-                    if self.nonthermal_obs_used < self.nonthermal_obs.len() {
-                        observer_capture::capture_single_equipment_into(
-                            &mut self.nonthermal_obs[self.nonthermal_obs_used],
-                            d.equipment[idx].as_ref(),
-                            contribution,
-                            None,
-                        );
-                    } else {
-                        self.nonthermal_obs
-                            .push(observer_capture::capture_single_equipment(
-                                d.equipment[idx].as_ref(),
-                                contribution,
-                                pre_ports
-                                    .expect("a fresh observation carries its pre-step capture"),
-                            ));
-                    }
-                    self.nonthermal_obs_used += 1;
-                    #[cfg(test)]
-                    let ps_before = thread_allocations();
-                    d.port_snapshot_buf.copy_into(&d.ports);
-                    #[cfg(test)]
-                    d.observe_allocations
-                        .record(ps_before, ObserveAllocSite::PortSnapshotBuf);
-                }
-            }
+            self.step_equipment_observed(
+                d,
+                idx,
+                true,
+                #[cfg(feature = "observe")]
+                ObserverBucket::Nonthermal,
+            )?;
         }
 
         Ok(())
@@ -1203,119 +1209,17 @@ impl StepPipeline {
             if d.equipment[idx].descriptor().stage != ExecutionStage::Thermal {
                 continue;
             }
-            #[cfg(feature = "observe")]
-            #[cfg(test)]
-            let pp_before = thread_allocations();
-            #[cfg(feature = "observe")]
-            let pre_ports = if self.observing {
-                // The recycled path writes the pre-step capture straight
-                // into the recycled observation's own port Vecs (the
-                // capture must precede the step); a fresh observation (a
-                // roster growth) builds its own capture to move in.
-                if self.thermal_obs_used < self.thermal_obs.len() {
-                    observer_capture::capture_ports_into(
-                        &mut self.thermal_obs[self.thermal_obs_used].pre_step_ports,
-                        &d.port_snapshot_buf,
-                    );
-                    None
-                } else {
-                    Some(observer_capture::capture_ports(&d.port_snapshot_buf))
-                }
-            } else {
-                None
-            };
-            #[cfg(feature = "observe")]
-            #[cfg(test)]
-            d.observe_allocations
-                .record(pp_before, ObserveAllocSite::EquipmentPrePorts);
-
-            if d.step_validation_enabled {
-                d.rollback_ports.copy_into(&d.ports);
-            }
-            // Snapshot the shared electrical bus so the post-step delta is
-            // exactly this equipment's contribution.
-            let pre_electrical = d.ports.electrical;
-            let pre_state_energy_j = d.equipment[idx].stored_energy_j();
-            if let Err(err) = d.equipment[idx].step(&d.latest_env, self.dt, &mut d.ports) {
-                d.record_equipment_step_failure(idx, err, pre_state_energy_j)?;
-            } else {
-                if d.step_validation_enabled {
-                    d.validate_equipment_contract(idx)?;
-                    validate_port_core_electrical_consistency(
-                        d.equipment[idx].descriptor(),
-                        d.equipment[idx].core_output(),
-                        pre_electrical,
-                        &d.ports.electrical,
-                    )?;
-                }
-                d.record_equipment_step_success(idx);
-                d.stepped_stage_ranks
-                    .push(stage_rank(ExecutionStage::Thermal));
-            }
-
-            #[cfg(feature = "observe")]
-            {
-                tracing::debug!(
-                    stage = ?ExecutionStage::Thermal,
-                    equipment = %d.equipment[idx].descriptor().name,
-                    "equipment step executed"
-                );
-                if self.observing {
-                    let contribution = observer_capture::diff_ports(&d.port_snapshot_buf, &d.ports);
-                    if self.thermal_obs_used < self.thermal_obs.len() {
-                        observer_capture::capture_single_equipment_into(
-                            &mut self.thermal_obs[self.thermal_obs_used],
-                            d.equipment[idx].as_ref(),
-                            contribution,
-                            None,
-                        );
-                    } else {
-                        self.thermal_obs
-                            .push(observer_capture::capture_single_equipment(
-                                d.equipment[idx].as_ref(),
-                                contribution,
-                                pre_ports
-                                    .expect("a fresh observation carries its pre-step capture"),
-                            ));
-                    }
-                    self.thermal_obs_used += 1;
-                    #[cfg(test)]
-                    let ps_before = thread_allocations();
-                    d.port_snapshot_buf.copy_into(&d.ports);
-                    #[cfg(test)]
-                    d.observe_allocations
-                        .record(ps_before, ObserveAllocSite::PortSnapshotBuf);
-                }
-            }
+            self.step_equipment_observed(
+                d,
+                idx,
+                false,
+                #[cfg(feature = "observe")]
+                ObserverBucket::Thermal,
+            )?;
         }
 
-        // Observer captures: nonthermal first (Independent + Electrical ran
-        // first), then thermal (Thermal ran last). This reverses the prior
-        // capture order to match the new execution order. The recycled
-        // elements the step did not reach (a roster shrink) truncate away;
-        // the reached ones moved through their in-place updates.
         #[cfg(feature = "observe")]
-        if self.observing {
-            self.nonthermal_obs.truncate(self.nonthermal_obs_used);
-            self.thermal_obs.truncate(self.thermal_obs_used);
-            // The phase captures' port snapshots refill the recycled
-            // Vecs in place; the observation lists move in.
-            #[cfg(test)]
-            let phase_before = thread_allocations();
-            observer_capture::capture_ports_into(&mut self.nonthermal_phase_ports, &d.ports);
-            self.obs_phases.post_nonthermal_equipment = Some(EquipmentPhaseCapture {
-                equipment: std::mem::take(&mut self.nonthermal_obs),
-                ports: std::mem::take(&mut self.nonthermal_phase_ports),
-            });
-            observer_capture::capture_ports_into(&mut self.thermal_phase_ports, &d.ports);
-            self.obs_phases.post_thermal_equipment = Some(EquipmentPhaseCapture {
-                equipment: std::mem::take(&mut self.thermal_obs),
-                ports: std::mem::take(&mut self.thermal_phase_ports),
-            });
-            #[cfg(test)]
-            d.observe_allocations
-                .record(phase_before, ObserveAllocSite::PhaseCaptures);
-        }
+        self.capture_equipment_phases(d);
 
         // Stage-ordering invariant: verify that equipment step execution order
         // respects stage_rank ordering (non-decreasing ranks). The slice is
@@ -1324,6 +1228,60 @@ impl StepPipeline {
         d.invariant_checker
             .check_equipment_step_order(&d.stepped_stage_ranks)?;
 
+        self.finish_equipment_leg(d)
+    }
+
+    /// Publish both captures at the legacy pipeline's final equipment
+    /// boundary, nonthermal first and thermal second.
+    #[cfg(feature = "observe")]
+    fn capture_equipment_phases(&mut self, d: &mut Dwelling) {
+        self.capture_nonthermal_equipment_phase(d);
+        self.capture_thermal_equipment_phase(d);
+    }
+
+    #[cfg(feature = "observe")]
+    fn capture_nonthermal_equipment_phase(&mut self, d: &mut Dwelling) {
+        if !self.observing {
+            return;
+        }
+        self.nonthermal_obs.truncate(self.nonthermal_obs_used);
+        #[cfg(test)]
+        let phase_before = thread_allocations();
+        observer_capture::capture_ports_into(&mut self.nonthermal_phase_ports, &d.ports);
+        self.obs_phases.post_nonthermal_equipment = Some(EquipmentPhaseCapture {
+            equipment: std::mem::take(&mut self.nonthermal_obs),
+            ports: std::mem::take(&mut self.nonthermal_phase_ports),
+        });
+        #[cfg(test)]
+        d.observe_allocations
+            .record(phase_before, ObserveAllocSite::PhaseCaptures);
+    }
+
+    #[cfg(feature = "observe")]
+    fn capture_thermal_equipment_phase(&mut self, d: &mut Dwelling) {
+        if !self.observing {
+            return;
+        }
+        self.thermal_obs.truncate(self.thermal_obs_used);
+        #[cfg(test)]
+        let phase_before = thread_allocations();
+        observer_capture::capture_ports_into(&mut self.thermal_phase_ports, &d.ports);
+        self.obs_phases.post_thermal_equipment = Some(EquipmentPhaseCapture {
+            equipment: std::mem::take(&mut self.thermal_obs),
+            ports: std::mem::take(&mut self.thermal_phase_ports),
+        });
+        #[cfg(test)]
+        d.observe_allocations
+            .record(phase_before, ObserveAllocSite::PhaseCaptures);
+    }
+
+    /// The shared equipment-phase finish: the always-on telemetry latches,
+    /// the health and warning drains, the clamp census, and the ventilation
+    /// propagation into the thermal solver. Runs after either equipment
+    /// branch (legacy and coordinated) so both enforce the same post-step
+    /// contract.
+    #[allow(clippy::too_many_lines)]
+    fn finish_equipment_leg(&mut self, d: &mut Dwelling) -> Result<()> {
         // Non-finite telemetry enforcement (always on): equipment
         // writes are rejected at the Telemetry boundary in every build, and
         // the first rejection is latched; ANY latched map (failed-and-
@@ -1518,6 +1476,346 @@ impl StepPipeline {
 
         Ok(())
     }
+    /// The coordinated site pipeline's equipment leg: the loop-free,
+    /// load-first dispatch that keeps the whole premise's net export inside
+    /// the declared `site_export_limit_w` in one pass.
+    ///
+    /// The phases run in code order and the `site_execution_phases` scratch
+    /// records that order for the runtime check. Phase 1 prepares each PV
+    /// leg's harvest once and caches its deliverable AC availability; Phase 2
+    /// commits the ordinary loads (thermal HVAC and water heating, scheduled
+    /// independent loads) so the storage and sources that follow see the real
+    /// load; Phase 3 re-runs the BMS actors on the prepared PV total,
+    /// bypassing the legacy 300 s gate; Phase 4 steps the storage devices
+    /// against the site's remaining export room after reserving the
+    /// not-yet-committed PV; Phase 5 steps the sources (standalone PV first,
+    /// then generators) against the exact remaining budget.
+    #[allow(clippy::too_many_lines)]
+    fn leg_coordinated_equipment(&mut self, d: &mut Dwelling) -> Result<()> {
+        self.begin_equipment_phase(d);
+        d.site_execution_phases.clear();
+
+        let prepared_pv_w = self.coordinated_prepare_pv(d)?;
+        Self::snapshot_site_storage(d);
+        self.coordinated_ordinary_loads(d)?;
+        #[cfg(feature = "observe")]
+        self.capture_thermal_equipment_phase(d);
+        // The BMS actors see the prepared total, so a hybrid's control is
+        // re-evaluated on the same step's solar with no 300 s gate. The
+        // total is passed directly rather than written into the environment's
+        // electrical summary, which is the documented prior-step summary the
+        // actors and the public API read. Only the re-evaluation observes the
+        // just-committed ordinary load; restore the prior-step summary before
+        // returning so the public environment remains internally consistent.
+        let prior_base_load_w = d.latest_env.electrical.base_load_w;
+        d.latest_env.electrical.base_load_w = d.ports.electrical.load_power_w;
+        let reeval_result = self.reeval_bms_actors(d, prepared_pv_w);
+        d.latest_env.electrical.base_load_w = prior_base_load_w;
+        reeval_result?;
+        self.coordinated_storage(d)?;
+        self.coordinated_sources(d)?;
+
+        #[cfg(feature = "observe")]
+        self.capture_nonthermal_equipment_phase(d);
+
+        // Prepared-PV consumption audit: every PV leg the prepare phase
+        // advanced must have been consumed by its source step. A leftover
+        // means soiling advanced without the generation reaching the bus.
+        for idx in 0..d.equipment.len() {
+            if d.equipment[idx].prepared_pv_availability_w().is_some() {
+                return Err(HaresError::InvariantViolation {
+                    check_name: "site_prepared_pv_unconsumed".to_string(),
+                    value: 0.0,
+                    tolerance: 0.0,
+                });
+            }
+        }
+
+        d.invariant_checker
+            .check_site_execution_order(&d.site_execution_phases)?;
+
+        self.finish_equipment_leg(d)
+    }
+
+    /// Phase 1: advances each PV-bearing equipment's harvest once and caches
+    /// its deliverable AC availability, returning the prepared total for the
+    /// BMS re-evaluation. It is deliberately not written into the
+    /// environment's electrical summary, which stays the prior step's
+    /// delivered values.
+    fn coordinated_prepare_pv(&mut self, d: &mut Dwelling) -> Result<f64> {
+        d.site_pv_indices.clear();
+        d.site_pv_availabilities_w.clear();
+        let mut v_ac = 0.0;
+        let mut v_dc = 0.0;
+        for idx in 0..d.equipment.len() {
+            let is_pv = d.equipment[idx].descriptor().end_use == EndUse::PV;
+            let hybrid = d.equipment[idx].has_integrated_dc_pv();
+            if !is_pv && !hybrid {
+                continue;
+            }
+            d.equipment[idx].prepare_site_pv(&d.latest_env, self.dt)?;
+            let availability = d.equipment[idx].prepared_pv_availability_w().unwrap_or(0.0);
+            if is_pv {
+                v_ac += availability;
+                d.site_pv_indices.push(idx);
+                d.site_pv_availabilities_w.push(availability);
+            } else {
+                v_dc += d.equipment[idx].prepared_pv_harvest_ac_w().unwrap_or(0.0);
+            }
+        }
+        Ok(v_ac + v_dc)
+    }
+
+    /// Phase 2: steps every equipment that is not a PV source, a generator or
+    /// a storage device. The within-phase order is the legacy stage-rank
+    /// order, so only the phase grouping changes.
+    fn coordinated_ordinary_loads(&mut self, d: &mut Dwelling) -> Result<()> {
+        let z = d.electrical_solver.effective_load_scale(&d.latest_env.grid);
+        let prepared_ac_pv_w = d.site_pv_availabilities_w.iter().sum::<f64>();
+        let prepared_dc_pv_w: f64 = (0..d.equipment.len())
+            .filter(|&idx| d.equipment[idx].has_integrated_dc_pv())
+            .map(|idx| d.equipment[idx].prepared_pv_shared_ac_w().unwrap_or(0.0))
+            .sum();
+        for _oi in 0..d.roster.equipment_execution_order.len() {
+            let idx = d.roster.equipment_execution_order[_oi];
+            if Self::is_deferred_site_equipment(d, idx) {
+                continue;
+            }
+            if d.equipment[idx].descriptor().end_use == EndUse::EV {
+                // A charging EV belongs to the ordinary loads the BMS sees.
+                // Supply the same prepared-PV-aware local net as storage so
+                // islanded charging can use this step's solar surplus, and
+                // clear any allowance left by an earlier discharge command.
+                let local_net_w =
+                    Self::site_local_net_w(d, z) - prepared_ac_pv_w - prepared_dc_pv_w;
+                d.equipment[idx].set_site_export_allowances(EquipmentSiteExportAllowances {
+                    local_net_w: Some(local_net_w),
+                    ..Default::default()
+                })?;
+            }
+            let is_thermal = d.equipment[idx].descriptor().stage == ExecutionStage::Thermal;
+            d.site_execution_phases
+                .push(SiteExecutionPhase::OrdinaryLoads as u8);
+            self.step_equipment_observed(
+                d,
+                idx,
+                !is_thermal,
+                #[cfg(feature = "observe")]
+                if is_thermal {
+                    ObserverBucket::Thermal
+                } else {
+                    ObserverBucket::Nonthermal
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Snapshot once per coordinated step which roster entries belong to the
+    /// storage phase (hybrids, batteries, and EVs currently carrying an active
+    /// discharge leg). Reusing this exact snapshot across Phase 2 and Phase 4
+    /// guarantees that a mid-step `Actor::adjust_for_pv` command mutating an
+    /// EV's setpoint cannot step the vehicle twice or zero times.
+    fn snapshot_site_storage(d: &mut Dwelling) {
+        d.site_deferred_storage.clear();
+        d.site_deferred_storage.resize(d.equipment.len(), false);
+        for idx in 0..d.equipment.len() {
+            let eq = d.equipment[idx].as_ref();
+            d.site_deferred_storage[idx] = eq.has_integrated_dc_pv()
+                || eq.descriptor().end_use == EndUse::BATTERY
+                || (eq.descriptor().end_use == EndUse::EV && eq.has_active_discharge_leg());
+        }
+    }
+
+    /// Whether an equipment is deferred out of the ordinary-loads phase into
+    /// its own storage or source phase, reading the per-step storage snapshot.
+    fn is_deferred_site_equipment(d: &Dwelling, idx: usize) -> bool {
+        d.site_deferred_storage[idx]
+            || d.equipment[idx].descriptor().end_use == EndUse::PV
+            || d.equipment[idx].descriptor().end_use == EndUse::GENERATOR
+    }
+
+    /// The ZIP-adjusted local net at the current ports: the premise load at
+    /// the metered scale minus on-site generation (positive = import). The one
+    /// home of the coordinator's `load * z + generation` reads, so the storage
+    /// and source devices balance the same metered net.
+    fn site_local_net_w(d: &Dwelling, zip_scale: f64) -> f64 {
+        d.ports.electrical.load_power_w * zip_scale + d.ports.electrical.generation_power_w
+    }
+
+    /// Phase 4: steps the storage devices (AC batteries, DC-coupled hybrid
+    /// batteries, EVs) with a per-device export allowance that reserves the
+    /// not-yet-committed PV, so a battery discharges only into the room left
+    /// after the sun.
+    fn coordinated_storage(&mut self, d: &mut Dwelling) -> Result<()> {
+        let grid_outage = d.latest_env.grid.grid_outage();
+        let e_w = if grid_outage {
+            0.0
+        } else {
+            d.sim_config
+                .grid
+                .site_export_limit_w
+                .unwrap_or(f64::INFINITY)
+        };
+        // The not-yet-committed PV availability, reserved before any storage
+        // export so the battery yields to the sun: the standalone PV and
+        // every hybrid's own array. `plan_step` lets a storage device serve
+        // the local load unbounded by the export cap, so capping the export
+        // legs is what keeps the site net at or above `-E`. The battery room
+        // is shared (the first battery-capable device consumes it) so two
+        // storage devices cannot each export the whole site limit, and it
+        // reserves every hybrid's PV so a battery discharge never curtails a
+        // hybrid array.
+        let v_ac_rem = d.site_pv_availabilities_w.iter().sum::<f64>();
+        let mut v_dc_rem: f64 = (0..d.equipment.len())
+            .filter(|&idx| d.equipment[idx].has_integrated_dc_pv())
+            .map(|idx| d.equipment[idx].prepared_pv_availability_w().unwrap_or(0.0))
+            .sum();
+        let mut v_dc_shared_rem: f64 = (0..d.equipment.len())
+            .filter(|&idx| d.equipment[idx].has_integrated_dc_pv())
+            .map(|idx| d.equipment[idx].prepared_pv_shared_ac_w().unwrap_or(0.0))
+            .sum();
+        let z = d.electrical_solver.effective_load_scale(&d.latest_env.grid);
+        let mut pv_room = (e_w - v_ac_rem).max(0.0);
+        let mut batt_room = (e_w - v_ac_rem - v_dc_rem).max(0.0);
+        for _oi in 0..d.roster.equipment_execution_order.len() {
+            let idx = d.roster.equipment_execution_order[_oi];
+            if !d.site_deferred_storage[idx] {
+                continue;
+            }
+            let hybrid = d.equipment[idx].has_integrated_dc_pv();
+            // Balance the metered load against PV that has not committed yet:
+            // every standalone array and the remaining load-following hybrids.
+            // Explicit hybrid intents share nothing before their own plan commits.
+            // The current hybrid's own array is excluded because its planner
+            // resolves that harvest directly. Earlier hybrids' delivered AC is
+            // already in the port net, while their DC-to-pack transfer is not
+            // available to this device and is not subtracted again.
+            let v_dc_this = if hybrid {
+                d.equipment[idx].prepared_pv_availability_w().unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            let v_dc_shared_this = if hybrid {
+                d.equipment[idx].prepared_pv_shared_ac_w().unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            let local_net_w =
+                Self::site_local_net_w(d, z) - v_ac_rem - (v_dc_shared_rem - v_dc_shared_this);
+            let allowances = if hybrid {
+                // Solar priority: the hybrid's DC PV exports first, and the
+                // battery-discharge export takes the reserved remainder.
+                let max_dc_pv_export_w = v_dc_this.min(pv_room);
+                pv_room = (pv_room - max_dc_pv_export_w).max(0.0);
+                EquipmentSiteExportAllowances {
+                    max_ac_export_w: f64::INFINITY,
+                    max_dc_pv_export_w,
+                    max_batt_discharge_export_w: batt_room,
+                    local_net_w: Some(local_net_w),
+                }
+            } else {
+                EquipmentSiteExportAllowances {
+                    max_ac_export_w: batt_room,
+                    max_dc_pv_export_w: f64::INFINITY,
+                    max_batt_discharge_export_w: f64::INFINITY,
+                    local_net_w: Some(local_net_w),
+                }
+            };
+            // A finite room is consumed by the first battery-capable device.
+            // With no declared site limit there is no room to consume: later
+            // storage must remain uncapped as well.
+            if e_w.is_finite() {
+                batt_room = 0.0;
+            }
+            d.equipment[idx].set_site_export_allowances(allowances)?;
+            d.site_execution_phases
+                .push(SiteExecutionPhase::Storage as u8);
+            self.step_equipment_observed(
+                d,
+                idx,
+                true,
+                #[cfg(feature = "observe")]
+                ObserverBucket::Nonthermal,
+            )?;
+            if hybrid {
+                v_dc_rem = (v_dc_rem - v_dc_this).max(0.0);
+                v_dc_shared_rem = (v_dc_shared_rem - v_dc_shared_this).max(0.0);
+            }
+        }
+        Ok(())
+    }
+
+    /// Phase 5: steps the sources against the exact remaining export budget.
+    /// The standalone PV units share the budget in proportion to their
+    /// prepared availability, then the generators take the recomputed
+    /// remainder in roster order.
+    fn coordinated_sources(&mut self, d: &mut Dwelling) -> Result<()> {
+        let grid_outage = d.latest_env.grid.grid_outage();
+        let e_w = if grid_outage {
+            0.0
+        } else {
+            d.sim_config
+                .grid
+                .site_export_limit_w
+                .unwrap_or(f64::INFINITY)
+        };
+        let z = d.electrical_solver.effective_load_scale(&d.latest_env.grid);
+        let sum_a: f64 = d.site_pv_availabilities_w.iter().sum();
+        let b_gen = (Self::site_local_net_w(d, z) + e_w).max(0.0);
+        let curtail = sum_a > b_gen;
+        for i in 0..d.site_pv_indices.len() {
+            let idx = d.site_pv_indices[i];
+            let a_k = d.site_pv_availabilities_w[i];
+            let budget_w = if curtail && sum_a > 0.0 {
+                b_gen * (a_k / sum_a)
+            } else {
+                a_k
+            };
+            d.equipment[idx].set_site_export_allowances(EquipmentSiteExportAllowances {
+                max_ac_export_w: budget_w,
+                max_dc_pv_export_w: f64::INFINITY,
+                max_batt_discharge_export_w: f64::INFINITY,
+                local_net_w: None,
+            })?;
+            d.site_execution_phases
+                .push(SiteExecutionPhase::Sources as u8);
+            self.step_equipment_observed(
+                d,
+                idx,
+                true,
+                #[cfg(feature = "observe")]
+                ObserverBucket::Nonthermal,
+            )?;
+        }
+        for _oi in 0..d.roster.equipment_execution_order.len() {
+            let idx = d.roster.equipment_execution_order[_oi];
+            if d.equipment[idx].descriptor().end_use != EndUse::GENERATOR {
+                continue;
+            }
+            // The generator's self-consumption target reads the same
+            // ZIP-adjusted local net its total-output cap is derived from.
+            let local_net_w = Self::site_local_net_w(d, z);
+            let b_rem = (local_net_w + e_w).max(0.0);
+            d.equipment[idx].set_site_export_allowances(EquipmentSiteExportAllowances {
+                max_ac_export_w: b_rem,
+                max_dc_pv_export_w: f64::INFINITY,
+                max_batt_discharge_export_w: f64::INFINITY,
+                local_net_w: Some(local_net_w),
+            })?;
+            d.site_execution_phases
+                .push(SiteExecutionPhase::Sources as u8);
+            self.step_equipment_observed(
+                d,
+                idx,
+                true,
+                #[cfg(feature = "observe")]
+                ObserverBucket::Nonthermal,
+            )?;
+        }
+        Ok(())
+    }
+
     /// The envelope and custom solvers leg: Step 4's thermal integrate
     /// and zone apply, the humidity, electrical and fluid solves, the
     /// custom domain solvers, the BMS PV-staleness diagnostic, and the
@@ -1578,16 +1876,20 @@ impl StepPipeline {
         );
 
         // BMS PV staleness diagnostic: after the electrical solver runs at
-        // Step 4 and the timestep is ≥ 5 min, compare the PV generation used
+        // Step 4 and the timestep is >= 5 min, compare the PV generation used
         // in the BMS decision (bms_pv_stale_kw) against the actual PV
         // generation from the current step (bms_pv_actual_kw). If the
         // re-evaluation pass ran, both telemetry fields are populated and
         // the difference is the stale-data error from the one-step ordering.
         // Compiled to nothing when DEBUG is off (every release build with
         // `release_max_level_info`): the loop and its two telemetry-key
-        // hashes then cost no step time.
+        // hashes then cost no step time. The coordinated pipeline re-evaluates
+        // unconditionally, so its runs read the diagnostic on every step, not
+        // only the 300 s gate.
+        let coordinated =
+            d.sim_config.grid.site_export_limit_w.is_some() || d.roster.has_dc_coupled_pv;
         if tracing::enabled!(tracing::Level::DEBUG)
-            && d.latest_env.time_step_secs() >= PV_RE_EVAL_MIN_STEP_SECS
+            && (d.latest_env.time_step_secs() >= PV_RE_EVAL_MIN_STEP_SECS || coordinated)
         {
             for actor in &d.actors {
                 let Some(tel) = actor.telemetry() else {
@@ -1778,6 +2080,21 @@ impl StepPipeline {
                     value: net_var,
                     tolerance: 0.0,
                 });
+            }
+
+            // Site export limit (always on whenever the run declares one):
+            // the coordinated pipeline caps the sources to hold the net at or
+            // above `-limit`; this check proves the cap held in one pass. An
+            // outage has no export contract to enforce, so it is exempt.
+            if let Some(limit_w) = d.sim_config.grid.site_export_limit_w
+                && !d.latest_env.grid.grid_outage()
+            {
+                d.invariant_checker.check_site_export_limit(
+                    net_w,
+                    d.ports.electrical.load_power_w,
+                    d.ports.electrical.generation_power_w,
+                    limit_w,
+                )?;
             }
 
             // Islanded-imbalance accounting (honest accounting, not fake
@@ -2178,6 +2495,12 @@ impl StepPipeline {
         // the EV's import at its own rate, so the evaluator needs the EV's
         // share of this step's net flow.
         let mut battery_w = 0.0;
+        // The battery's electrical-port net, distinct from the attributed
+        // AC flow above: the base-load subtraction removes exactly the
+        // battery contribution the port classified as load, while
+        // `battery_power_w` reports the grid-facing flow. For a hybrid the
+        // two differ by its DC PV legs.
+        let mut battery_port_w = 0.0;
         let mut ev_w = 0.0;
         let mut pv_w = 0.0;
         for (idx, eq) in d.equipment.iter().enumerate() {
@@ -2186,7 +2509,16 @@ impl StepPipeline {
                 continue;
             };
             if *end_use == EndUse::BATTERY {
-                battery_w += co.flows.electric_w.map_or(0.0, |e| e.signed_w());
+                // A hybrid battery's grid-facing AC flow excludes its DC PV
+                // legs, so a solar-charging pack does not read as
+                // discharging; the port net stays the quantity the base load
+                // subtracts.
+                let port_w = co.flows.electric_w.map_or(0.0, |e| e.signed_w());
+                battery_port_w += port_w;
+                battery_w += eq.power_attribution().map_or(port_w, |a| a.primary_ac_w);
+                if let Some(pv_ac_w) = eq.pv_generation_ac_w() {
+                    pv_w -= pv_ac_w;
+                }
             } else if *end_use == EndUse::EV {
                 ev_w += co.flows.electric_w.map_or(0.0, |e| e.signed_w());
             } else if *end_use == EndUse::PV {
@@ -2231,8 +2563,10 @@ impl StepPipeline {
             // Charge-only subtraction for battery and EV alike: discharge
             // power lands in generation_power_w, never in load_power_w, so
             // subtracting a negative (discharging) value here would inflate
-            // the non-dispatchable base load.
-            base_load_w: d.ports.electrical.load_power_w - battery_w.max(0.0) - ev_w.max(0.0),
+            // the non-dispatchable base load. The battery subtracts its port
+            // net, not its attributed AC flow, so a hybrid's DC PV legs
+            // never leak into the base load an EV's solar tracking reads.
+            base_load_w: d.ports.electrical.load_power_w - battery_port_w.max(0.0) - ev_w.max(0.0),
             net_grid_w: net_grid,
             battery_power_w: battery_w,
             ev_power_w: ev_w,
@@ -2262,7 +2596,14 @@ impl StepPipeline {
                 .filter_map(|idx| d.delivered_output(idx))
                 .map(|co| co.flows.electric_w.map_or(0.0, |e| e.net_consumption_w()))
                 .sum();
-            DwellingTelemetry::verify_consistency(d.clock.current_step(), sum_equip, total)?;
+            // The electrical solver scales the aggregate premise load by the
+            // voltage-dependent ZIP factor, so its total is the ZIP-adjusted
+            // net while the per-equipment outputs are nominal. Apply the same
+            // factor to the load portion before the like-for-like comparison
+            // (the identity at the constant-power default, `z == 1.0`).
+            let zip_scale = d.electrical_solver.effective_load_scale(&d.latest_env.grid);
+            let sum_equip_zip = sum_equip + d.ports.electrical.load_power_w * (zip_scale - 1.0);
+            DwellingTelemetry::verify_consistency(d.clock.current_step(), sum_equip_zip, total)?;
             d.verify_per_zone_thermal_consistency(d.clock.current_step())?;
         }
         d.ports.zero();

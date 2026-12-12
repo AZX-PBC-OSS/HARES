@@ -365,3 +365,57 @@ def test_assign_bms_to_battery_config() -> None:
     r2 = repr(mode2)
     assert "self_consumption" in r2
     assert mode != mode2
+
+
+def test_battery_accepts_bare_and_typed_bms_mode_spellings() -> None:
+    """A hybrid battery's `bms_mode` accepts the bare variant identifier and
+    the typed mode object, and the getter returns the spelling it was built
+    from."""
+    from hares import Battery
+
+    manual = Battery(
+        "b",
+        capacity_j=18000000,
+        dc_pv={"capacity_w": 4000.0},
+        inverter_ac_limit_w=5000.0,
+        bms_mode="Manual",
+    )
+    assert manual.bms_mode == "Manual"
+
+    legacy = Battery(
+        "b",
+        capacity_j=18000000,
+        dc_pv={"capacity_w": 4000.0},
+        inverter_ac_limit_w=5000.0,
+        bms_mode='"Manual"',
+    )
+    assert legacy.bms_mode == "Manual"
+
+    typed = {
+        "SelfConsumption": {
+            "min_soc": 0.1,
+            "max_soc": 0.95,
+            "solar_only_charging": False,
+        }
+    }
+    self_consumption = Battery(
+        "b",
+        capacity_j=18000000,
+        dc_pv={"capacity_w": 4000.0},
+        inverter_ac_limit_w=5000.0,
+        bms_mode=typed,
+    )
+    assert self_consumption.bms_mode == typed
+
+
+def test_battery_rejects_a_non_control_bms_mode_type() -> None:
+    from hares import Battery
+
+    with pytest.raises(ValueError, match="bms_mode"):
+        Battery(
+            "b",
+            capacity_j=18000000,
+            dc_pv={"capacity_w": 4000.0},
+            inverter_ac_limit_w=5000.0,
+            bms_mode=5,  # pyright: ignore[reportArgumentType]  # verify the runtime rejection
+        )

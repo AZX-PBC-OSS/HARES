@@ -3,13 +3,13 @@
 use serde::{Deserialize, Serialize};
 
 use crate::config::EquipmentTypedConfig;
-use crate::pv::array_config::{
-    ArrayType, PvArraySpec, normalize_azimuth, surface_id_for_orientation,
-};
+use crate::pv::array_config::{PvArraySpec, normalize_azimuth, surface_id_for_orientation};
 use crate::pv::bifacial::PvBifacialConfig;
+use crate::pv::harvest::PvHarvestSpec;
 use crate::pv::iam::PvIamConfig;
 use crate::pv::inverter::PvInverterModelConfig;
 use crate::pv::shading::PvShadingConfig;
+use crate::pv::soiling::SoilingConfig;
 
 /// Hard lower bound on the PV DC-to-AC ratio. Covers AC-oversized
 /// microinverter starter arrays (e.g. 400 W DC / 800 W AC = 0.50).
@@ -162,6 +162,97 @@ impl EquipmentTypedConfig for PvConfig {
     }
 }
 
+/// Typed configuration for the DC side of a hybrid PV system.
+///
+/// This is the DC-coupled battery's nested `dc_pv` block. It carries only the
+/// DC-side array, geometry, soiling, shading, incidence-angle and bifacial
+/// fields; the AC-only PV fields (`equipment_id`, `zone_id`,
+/// `inverter_capacity_w`, `inverter_efficiency`, `inverter_model`,
+/// `export_limit_w`, `power_factor`, `der_1547`) are unrepresentable and
+/// rejected at parse time by `deny_unknown_fields`. The hybrid battery owns the
+/// shared AC inverter and its conversion efficiency.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DcPvConfig {
+    // DC capacity of the array (single-array path), in W (SI)
+    pub capacity_w: f64,
+
+    // Array geometry (single-array path)
+    pub tilt_deg: Option<f64>,
+    pub azimuth_deg: Option<f64>,
+
+    /// The envelope boundary index of the roof this array attaches to. The
+    /// multi-array path carries the attachment on each [`PvArraySpec`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attached_boundary_id: Option<u32>,
+
+    // Module characteristics
+    pub module_type: Option<String>,
+    pub noct_c: Option<f64>,
+    pub array_type: Option<String>,
+    pub system_losses_fraction: Option<f64>,
+
+    // Surface resolution for irradiance lookup
+    pub surface_resolution_deg: Option<f64>,
+    // Optional SAM LUT path (CSV/Parquet ingestion handled at init boundary)
+    pub sam_lut_path: Option<String>,
+
+    /// Kimber dynamic soiling model configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soiling: Option<SoilingConfig>,
+
+    /// System-level shading, applied to every array that does not carry its
+    /// own `shading` block. A per-array `shading` with `model: "none"`
+    /// explicitly opts that array out of the system-level fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shading: Option<PvShadingConfig>,
+
+    /// System-level optical incidence-angle modifier, applied to every array
+    /// that does not carry its own `iam` block. A per-array `iam` with
+    /// `model: "none"` explicitly opts that array out of the fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iam: Option<PvIamConfig>,
+
+    /// System-level bifacial rear-irradiance model, applied to every array
+    /// that does not carry its own `bifacial` block. A per-array `bifacial`
+    /// with `model: "none"` explicitly opts that array out of the fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bifacial: Option<PvBifacialConfig>,
+
+    /// Per-array configuration for multi-array systems.
+    #[serde(default)]
+    pub arrays: Option<Vec<PvArraySpec>>,
+}
+
+impl DcPvConfig {
+    /// A borrowed DC-side view of this config, shared with [`PvConfig`].
+    #[must_use]
+    pub fn as_harvest_spec(&self) -> PvHarvestSpec<'_> {
+        PvHarvestSpec {
+            capacity_w: self.capacity_w,
+            tilt_deg: self.tilt_deg,
+            azimuth_deg: self.azimuth_deg,
+            attached_boundary_id: self.attached_boundary_id,
+            module_type: self.module_type.as_deref(),
+            noct_c: self.noct_c,
+            array_type: self.array_type.as_deref(),
+            system_losses_fraction: self.system_losses_fraction,
+            surface_resolution_deg: self.surface_resolution_deg,
+            sam_lut_path: self.sam_lut_path.as_deref(),
+            soiling: self.soiling.as_ref(),
+            shading: self.shading.as_ref(),
+            iam: self.iam.as_ref(),
+            bifacial: self.bifacial.as_ref(),
+            arrays: self.arrays.as_deref(),
+        }
+    }
+
+    /// Validate the DC-side fields for physical plausibility.
+    pub fn validate(&self) -> crate::Result<()> {
+        self.as_harvest_spec().validate()
+    }
+}
+
 /// One PV array's orientation and the irradiance surface it reads.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PvOrientation {
@@ -169,30 +260,6 @@ pub struct PvOrientation {
     /// Normalized to [0, 360).
     pub azimuth_deg: f64,
     pub surface_id: u32,
-}
-
-/// Resolve one array's front orientation, naming the missing field's owner and
-/// path when the input omits a required tilt or azimuth.
-fn resolve_orientation(
-    owner: &str,
-    prefix: &str,
-    tilt: Option<f64>,
-    azimuth: Option<f64>,
-    resolution_deg: f64,
-) -> crate::Result<PvOrientation> {
-    let require = |value: Option<f64>, field: &str| {
-        value.ok_or_else(|| hares_types::HaresError::MissingInput {
-            owner: owner.to_string(),
-            field: format!("{prefix}{field}"),
-        })
-    };
-    let tilt_deg = require(tilt, "tilt_deg")?;
-    let azimuth_deg = normalize_azimuth(require(azimuth, "azimuth_deg")?);
-    Ok(PvOrientation {
-        tilt_deg,
-        azimuth_deg,
-        surface_id: surface_id_for_orientation(tilt_deg, azimuth_deg, resolution_deg)?,
-    })
 }
 
 /// The opposite-facing rear plane angles `(tilt_deg, azimuth_deg)` for a
@@ -226,224 +293,62 @@ pub(crate) fn opposite_orientation(
     })
 }
 
-/// The opposite-facing rear orientation for a front orientation, when the
-/// array resolves to [`PvBifacialConfig::OppositeSurface`].
-fn rear_orientation(
-    front: PvOrientation,
-    bifacial: Option<&PvBifacialConfig>,
-    resolution_deg: f64,
-) -> crate::Result<Option<PvOrientation>> {
-    match bifacial {
-        Some(PvBifacialConfig::OppositeSurface { .. }) => {
-            Ok(Some(opposite_orientation(front, resolution_deg)?))
-        }
-        _ => Ok(None),
-    }
-}
-
-/// Whether a config's model is active (not the explicit `None` opt-out).
-fn iam_is_active(iam: Option<&PvIamConfig>) -> bool {
-    matches!(iam, Some(config) if !matches!(config, PvIamConfig::None {}))
-}
-
-fn bifacial_is_active(bifacial: Option<&PvBifacialConfig>) -> bool {
-    matches!(bifacial, Some(config) if !matches!(config, PvBifacialConfig::None {}))
-}
-
-/// Reject an array's active optical models when they conflict with its SAM
-/// lookup table or its mounting type.
-fn validate_array_optics(
-    label: &str,
-    sam_lut_path: Option<&str>,
-    array_type: Option<&str>,
-    iam: Option<&PvIamConfig>,
-    bifacial: Option<&PvBifacialConfig>,
-) -> crate::Result<()> {
-    use hares_types::HaresError;
-    if sam_lut_path.is_some() && iam_is_active(iam) {
-        return Err(HaresError::Equipment(format!(
-            "{label} combines an active iam model with sam_lut_path; the SAM lookup table \
-             already embeds its own optical model"
-        )));
-    }
-    if sam_lut_path.is_some() && bifacial_is_active(bifacial) {
-        return Err(HaresError::Equipment(format!(
-            "{label} combines an active bifacial model with sam_lut_path"
-        )));
-    }
-    if bifacial_is_active(bifacial)
-        && let Some(array_type) = array_type
-        && matches!(
-            ArrayType::from_str(array_type),
-            Ok(ArrayType::InsulatedBack)
-        )
-    {
-        return Err(HaresError::Equipment(format!(
-            "{label} configures bifacial rear irradiance on an InsulatedBack array, which has \
-             no rear aperture"
-        )));
-    }
-    Ok(())
-}
-
 impl PvConfig {
     pub fn surface_resolution_deg(&self) -> f64 {
         self.surface_resolution_deg
             .unwrap_or(super::DEFAULT_SURFACE_RESOLUTION_DEG)
     }
 
-    /// Each array's front orientation, in array order. A PV has no default tilt
-    /// or azimuth: OS-HPXML requires `ArrayTilt` and one of `ArrayAzimuth` or
-    /// `ArrayOrientation` (EPvalidator.sch), so a missing one is a
-    /// [`HaresError::MissingInput`](hares_types::HaresError::MissingInput)
-    /// naming `owner` and the field.
-    ///
-    /// This stays strictly front-only and 1:1 with `array_specs`: roof
-    /// attachment and `PV::init_typed` both zip the arrays against it.
+    /// A borrowed DC-side view of this config, shared with
+    /// [`DcPvConfig`].
+    #[must_use]
+    pub fn as_harvest_spec(&self) -> PvHarvestSpec<'_> {
+        PvHarvestSpec {
+            capacity_w: self.capacity_w,
+            tilt_deg: self.tilt_deg,
+            azimuth_deg: self.azimuth_deg,
+            attached_boundary_id: self.attached_boundary_id,
+            module_type: self.module_type.as_deref(),
+            noct_c: self.noct_c,
+            array_type: self.array_type.as_deref(),
+            system_losses_fraction: self.system_losses_fraction,
+            surface_resolution_deg: self.surface_resolution_deg,
+            sam_lut_path: self.sam_lut_path.as_deref(),
+            soiling: self.soiling.as_ref(),
+            shading: self.shading.as_ref(),
+            iam: self.iam.as_ref(),
+            bifacial: self.bifacial.as_ref(),
+            arrays: self.arrays.as_deref(),
+        }
+    }
+
+    /// Each array's front orientation, in array order. See
+    /// [`PvHarvestSpec::array_orientations`].
     pub fn array_orientations(&self, owner: &str) -> crate::Result<Vec<PvOrientation>> {
-        let resolution_deg = self.surface_resolution_deg();
-        match &self.arrays {
-            Some(arrays) => arrays
-                .iter()
-                .enumerate()
-                .map(|(i, a)| {
-                    resolve_orientation(
-                        owner,
-                        &format!("arrays[{i}]."),
-                        a.tilt_deg,
-                        a.azimuth_deg,
-                        resolution_deg,
-                    )
-                })
-                .collect(),
-            None => Ok(vec![resolve_orientation(
-                owner,
-                "",
-                self.tilt_deg,
-                self.azimuth_deg,
-                resolution_deg,
-            )?]),
-        }
+        self.as_harvest_spec().array_orientations(owner)
     }
 
-    /// The irradiance orientations the system registers: each array's front
-    /// orientation, followed immediately by its opposite-facing rear
-    /// orientation `(180 - tilt, (azimuth + 180) mod 360)` whenever the array
-    /// resolves to [`PvBifacialConfig::OppositeSurface`]. The
-    /// [`PvBifacialConfig::GroundViewFactor`] model reads horizontal
-    /// irradiance directly and registers no extra Perez surface.
-    ///
-    /// A per-array `bifacial` block wins over the system-level fallback, and
-    /// an explicit `model: "none"` opts a single array out.
+    /// The irradiance orientations the system registers. See
+    /// [`PvHarvestSpec::irradiance_orientations`].
     pub fn irradiance_orientations(&self, owner: &str) -> crate::Result<Vec<PvOrientation>> {
-        let resolution_deg = self.surface_resolution_deg();
-        let mut orientations = Vec::new();
-        match &self.arrays {
-            Some(arrays) => {
-                for (i, spec) in arrays.iter().enumerate() {
-                    let front = resolve_orientation(
-                        owner,
-                        &format!("arrays[{i}]."),
-                        spec.tilt_deg,
-                        spec.azimuth_deg,
-                        resolution_deg,
-                    )?;
-                    let rear = self.array_bifacial(Some(spec));
-                    orientations.push(front);
-                    if let Some(rear) = rear_orientation(front, rear, resolution_deg)? {
-                        orientations.push(rear);
-                    }
-                }
-            }
-            None => {
-                let front = resolve_orientation(
-                    owner,
-                    "",
-                    self.tilt_deg,
-                    self.azimuth_deg,
-                    resolution_deg,
-                )?;
-                let rear = self.array_bifacial(None);
-                orientations.push(front);
-                if let Some(rear) = rear_orientation(front, rear, resolution_deg)? {
-                    orientations.push(rear);
-                }
-            }
-        }
-        Ok(orientations)
-    }
-
-    /// The shading model an array resolves to: its own block when present
-    /// (an explicit `model: "none"` opts out), otherwise the system-level
-    /// fallback.
-    pub(crate) fn array_shading<'a>(
-        &'a self,
-        spec: Option<&'a PvArraySpec>,
-    ) -> Option<&'a PvShadingConfig> {
-        spec.and_then(|spec| spec.shading.as_ref())
-            .or(self.shading.as_ref())
-    }
-
-    /// The incidence-angle modifier an array resolves to: its own block when
-    /// present (an explicit `model: "none"` opts out), otherwise the
-    /// system-level fallback.
-    pub(crate) fn array_iam<'a>(
-        &'a self,
-        spec: Option<&'a PvArraySpec>,
-    ) -> Option<&'a PvIamConfig> {
-        spec.and_then(|spec| spec.iam.as_ref())
-            .or(self.iam.as_ref())
-    }
-
-    /// The bifacial model an array resolves to: its own block when present
-    /// (an explicit `model: "none"` opts out), otherwise the system-level
-    /// fallback.
-    pub(crate) fn array_bifacial<'a>(
-        &'a self,
-        spec: Option<&'a PvArraySpec>,
-    ) -> Option<&'a PvBifacialConfig> {
-        spec.and_then(|spec| spec.bifacial.as_ref())
-            .or(self.bifacial.as_ref())
+        self.as_harvest_spec().irradiance_orientations(owner)
     }
 
     /// The `(roof boundary id, collector capacity watts)` pairs this config
-    /// attaches: the multi-array path carries one pair per attached array,
-    /// the single-array path at the top level. This is the single extraction
-    /// both assembly (`register_pv_roof_shading`) and runtime reconciliation
-    /// (`PV::pv_roof_attachments`) read, so the initial shading and every
-    /// post-roster-change shading cannot diverge.
+    /// attaches. See [`PvHarvestSpec::roof_attachments`].
     #[must_use]
     pub fn roof_attachments(&self) -> Vec<(u32, f64)> {
-        match &self.arrays {
-            Some(arrays) => arrays
-                .iter()
-                .filter_map(|array| {
-                    array
-                        .attached_boundary_id
-                        .map(|boundary_id| (boundary_id, array.capacity_w))
-                })
-                .collect(),
-            None => self
-                .attached_boundary_id
-                .map(|boundary_id| (boundary_id, self.capacity_w))
-                .into_iter()
-                .collect(),
-        }
+        self.as_harvest_spec().roof_attachments()
     }
 
     /// Validate fields for physical plausibility.
     pub fn validate(&self) -> crate::Result<()> {
         use hares_types::HaresError;
 
-        if let Some(shading) = &self.shading {
-            shading.validate()?;
-        }
-        if let Some(iam) = &self.iam {
-            iam.validate()?;
-        }
-        if let Some(bifacial) = &self.bifacial {
-            bifacial.validate()?;
-        }
+        // The DC-side fields are shared with `DcPvConfig` through the harvest
+        // spec; only the AC-side fields are validated here.
+        self.as_harvest_spec().validate()?;
+
         if let Some(export) = self.export_limit_w
             && (!export.is_finite() || export < 0.0)
         {
@@ -466,66 +371,6 @@ impl PvConfig {
             // law) at the boundary rather than at init.
             model.resolve(p_ac0_w)?;
         }
-
-        // Validate per-array specs when multi-array config is present.
-        let total_capacity_w = if let Some(ref arrays) = self.arrays {
-            if arrays.is_empty() {
-                return Err(HaresError::Equipment(
-                    "PV arrays list is empty; supply at least one array spec".to_string(),
-                ));
-            }
-            for (i, spec) in arrays.iter().enumerate() {
-                spec.validate()
-                    .map_err(|e| HaresError::Equipment(format!("PV array[{i}]: {e}")))?;
-                validate_array_optics(
-                    &format!("PV array[{i}]"),
-                    spec.sam_lut_path.as_deref(),
-                    spec.array_type.as_deref(),
-                    self.array_iam(Some(spec)),
-                    self.array_bifacial(Some(spec)),
-                )?;
-            }
-            let sum: f64 = arrays.iter().map(|a| a.capacity_w).sum();
-            if (self.capacity_w - sum).abs() > 0.001 {
-                return Err(HaresError::Equipment(format!(
-                    "PV capacity_w ({}) does not match sum of array capacities ({}); \
-                     set capacity_w to the total or drop the field",
-                    self.capacity_w, sum
-                )));
-            }
-            sum
-        } else {
-            // Single-array path: validate the top-level singular fields.
-            if !self.capacity_w.is_finite() || self.capacity_w <= 0.0 {
-                return Err(HaresError::Equipment(
-                    "PV capacity_w must be finite and > 0".to_string(),
-                ));
-            }
-            if let Some(tilt) = self.tilt_deg {
-                // EnergyPlus PVWatts.cc:118-119 validates tilt ∈ [0, 90];
-                // panels at > 90° face the ground and collect no direct beam.
-                if !tilt.is_finite() || !(0.0..=90.0).contains(&tilt) {
-                    return Err(HaresError::Equipment(
-                        "PV tilt_deg must be finite and within [0, 90]".to_string(),
-                    ));
-                }
-            }
-            if let Some(az) = self.azimuth_deg
-                && (!az.is_finite() || !(0.0..360.0).contains(&az))
-            {
-                return Err(HaresError::Equipment(
-                    "PV azimuth_deg must be finite and within [0, 360)".to_string(),
-                ));
-            }
-            validate_array_optics(
-                "PV array",
-                self.sam_lut_path.as_deref(),
-                self.array_type.as_deref(),
-                self.array_iam(None),
-                self.array_bifacial(None),
-            )?;
-            self.capacity_w
-        };
 
         if self.inverter_model.is_some() {
             let any_lut = match &self.arrays {
@@ -553,13 +398,6 @@ impl PvConfig {
                 )));
             }
         }
-        if let Some(losses) = self.system_losses_fraction
-            && (!losses.is_finite() || !(0.0..1.0).contains(&losses))
-        {
-            return Err(HaresError::Equipment(
-                "PV system_losses_fraction must be finite and within [0, 1)".to_string(),
-            ));
-        }
         if let Some(cap) = self.inverter_capacity_w
             && (!cap.is_finite() || cap <= 0.0)
         {
@@ -572,7 +410,7 @@ impl PvConfig {
             // AC-oversized microinverter starter arrays through DIN VDE V
             // 0126-95:2025-12 plug-in solar systems. Ratios inside the window
             // but outside the typical band warn at init instead of rejecting.
-            let dc_ac_ratio = total_capacity_w / inv_cap;
+            let dc_ac_ratio = self.as_harvest_spec().total_dc_capacity() / inv_cap;
             if !(PV_DC_AC_RATIO_MIN..=PV_DC_AC_RATIO_MAX).contains(&dc_ac_ratio) {
                 return Err(HaresError::Equipment(format!(
                     "PV DC-to-AC ratio {dc_ac_ratio:.2} is outside accepted range \

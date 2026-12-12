@@ -137,6 +137,49 @@ macro_rules! delegate_equipment {
             fn pv_roof_attachments(&self) -> Vec<(u32, f64)> {
                 self.$inner.pv_roof_attachments()
             }
+
+            fn has_integrated_dc_pv(&self) -> bool {
+                self.$inner.has_integrated_dc_pv()
+            }
+
+            fn has_active_discharge_leg(&self) -> bool {
+                self.$inner.has_active_discharge_leg()
+            }
+
+            fn prepare_site_pv(
+                &mut self,
+                env: &hares_types::EnvironmentState,
+                dt: std::time::Duration,
+            ) -> $crate::Result<()> {
+                self.$inner.prepare_site_pv(env, dt)
+            }
+
+            fn prepared_pv_availability_w(&self) -> Option<f64> {
+                self.$inner.prepared_pv_availability_w()
+            }
+
+            fn prepared_pv_shared_ac_w(&self) -> Option<f64> {
+                self.$inner.prepared_pv_shared_ac_w()
+            }
+
+            fn prepared_pv_harvest_ac_w(&self) -> Option<f64> {
+                self.$inner.prepared_pv_harvest_ac_w()
+            }
+
+            fn set_site_export_allowances(
+                &mut self,
+                allowances: $crate::EquipmentSiteExportAllowances,
+            ) -> $crate::Result<()> {
+                self.$inner.set_site_export_allowances(allowances)
+            }
+
+            fn power_attribution(&self) -> Option<$crate::EquipmentPowerAttribution> {
+                self.$inner.power_attribution()
+            }
+
+            fn pv_generation_ac_w(&self) -> Option<f64> {
+                self.$inner.pv_generation_ac_w()
+            }
         }
     };
 }

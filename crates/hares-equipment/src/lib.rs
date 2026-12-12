@@ -148,8 +148,9 @@ pub use protocol_bridge::{
     JsonHandler, ProtocolBridgeConfig, config::HandlerConfig, handler::EquipmentCommand,
 };
 pub use pv::{
-    PV_DC_AC_RATIO_MAX, PV_DC_AC_RATIO_MIN, PV_DC_AC_RATIO_WARN_HIGH, PV_DC_AC_RATIO_WARN_LOW,
-    PvBifacialConfig, PvConfig, PvIamConfig, PvInverterModelConfig, PvOrientation, PvShadingConfig,
+    DcPvConfig, HarvestOutput, PV_DC_AC_RATIO_MAX, PV_DC_AC_RATIO_MIN, PV_DC_AC_RATIO_WARN_HIGH,
+    PV_DC_AC_RATIO_WARN_LOW, PvBifacialConfig, PvConfig, PvHarvestModel, PvHarvestSpec,
+    PvIamConfig, PvInverterModelConfig, PvOrientation, PvShadingConfig,
 };
 pub use raw_params::{IndexCount, ParamForm, ParamKind, RawParam, RawParams, raw_params_for_class};
 pub use registry::{
@@ -229,6 +230,59 @@ pub enum ExpectedMeanPower {
         /// usage multiplier and any uniform runtime month multiplier.
         scale: f64,
     },
+}
+
+/// The hybrid battery's net power attribution for one step.
+///
+/// The balanced internal DC-PV-to-battery transfer lets the end-use ledger
+/// keep utilized solar visible without distorting the premise total:
+/// `primary_ac_w - dc_pv_ac_generation_w` equals the equipment's net electric
+/// consumption, and the `dc_pv_to_battery_w` term cancels when it is booked to
+/// both the battery and the PV end-use columns.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EquipmentPowerAttribution {
+    /// The grid-facing AC battery and auxiliary flow, excluding the PV legs, W
+    /// (positive = consuming).
+    pub primary_ac_w: f64,
+    /// PV DC inverted to the AC bus this step, W.
+    pub dc_pv_ac_generation_w: f64,
+    /// Internal DC-bus PV-to-battery transfer before the DC/DC efficiency, W.
+    pub dc_pv_to_battery_w: f64,
+}
+
+/// The site coordinator's ephemeral per-step dispatch payload: the export
+/// allowances it allocates to each leg plus the ZIP-adjusted local net the
+/// storage and source devices balance. Positive infinity leaves a leg
+/// uncapped; zero blocks its export. These values are runtime scratch and
+/// must never enter an equipment checkpoint.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EquipmentSiteExportAllowances {
+    /// AC-source allowance, W. Batteries, V2G and standalone PV apply this to
+    /// their AC export leg; a generator applies it to its remaining total output.
+    pub max_ac_export_w: f64,
+    /// Hybrid DC-PV export allowance, W.
+    pub max_dc_pv_export_w: f64,
+    /// Hybrid battery-discharge export allowance, W.
+    pub max_batt_discharge_export_w: f64,
+    /// The ZIP-adjusted local net the device balances this step, W
+    /// (`load * z + generation` at the current bus voltage), or `None` to
+    /// read the live port net. The coordinated pipeline supplies it so a
+    /// storage device serves the premise load at its metered scale instead
+    /// of the unscaled port net, keeping the site export exact under a
+    /// non-unity ZIP scale. Before the source phase, the storage value also
+    /// includes prepared standalone PV so self-consumption sees its surplus.
+    pub local_net_w: Option<f64>,
+}
+
+impl Default for EquipmentSiteExportAllowances {
+    fn default() -> Self {
+        Self {
+            max_ac_export_w: f64::INFINITY,
+            max_dc_pv_export_w: f64::INFINITY,
+            max_batt_discharge_export_w: f64::INFINITY,
+            local_net_w: None,
+        }
+    }
 }
 
 /// Common interface implemented by all equipment models.
@@ -696,6 +750,84 @@ pub trait Equipment: Send + Sync {
     /// panel stops shading its old roof.
     fn pv_roof_attachments(&self) -> Vec<(u32, f64)> {
         Vec::new()
+    }
+
+    /// Whether this equipment integrates a DC-coupled PV array behind its own
+    /// AC inverter. `Dwelling` and the output catalogue read it to emit the PV
+    /// end-use column for a hybrid-only home and to run the coordinated site
+    /// pipeline. False for every non-hybrid equipment.
+    fn has_integrated_dc_pv(&self) -> bool {
+        false
+    }
+
+    /// Whether the current control state commands a discharge leg that must
+    /// receive a site export allowance in the coordinated storage phase. An
+    /// EV with no discharge command is an ordinary charging load instead.
+    fn has_active_discharge_leg(&self) -> bool {
+        false
+    }
+
+    /// Prepare the equipment's deliverable PV availability for the coordinated
+    /// site pipeline's prepare phase: advance soiling once and cache the
+    /// ephemeral harvest without writing any port. The default is a no-op for
+    /// equipment with no PV leg; a direct `step` without a prior prepare
+    /// evaluates the harvest inline.
+    fn prepare_site_pv(&mut self, _env: &EnvironmentState, _dt: Duration) -> Result<()> {
+        Ok(())
+    }
+
+    /// The deliverable PV availability the coordinated prepare phase cached
+    /// for this step (W, AC-equivalent, positive = producing), or `None` when
+    /// no prepare ran. Read by the pipeline's Phase 1 sum and its Phase 4
+    /// proportional allocation.
+    fn prepared_pv_availability_w(&self) -> Option<f64> {
+        None
+    }
+
+    /// The prepared AC availability an earlier device may rely on before a
+    /// hybrid commits its own plan. An explicit charge can reserve the DC
+    /// harvest for its pack; discharge, idle and load-following intents share it.
+    fn prepared_pv_shared_ac_w(&self) -> Option<f64> {
+        self.prepared_pv_availability_w()
+    }
+
+    /// The prepared harvest's full AC-equivalent resource for BMS dispatch,
+    /// before AC-deliverable caps. A hybrid can recover DC above its shared
+    /// inverter's AC ceiling into its own pack, so that resource is distinct
+    /// from the availability the site coordinator can deliver to other loads.
+    fn prepared_pv_harvest_ac_w(&self) -> Option<f64> {
+        self.prepared_pv_availability_w()
+    }
+
+    /// Apply the site coordinator's export allowances for the next step.
+    /// The values compose with device limits without replacing them and are
+    /// cleared on re-initialization and checkpoint restore. Equipment without
+    /// a coordinated export leg rejects the call rather than ignoring a cap.
+    fn set_site_export_allowances(
+        &mut self,
+        _allowances: EquipmentSiteExportAllowances,
+    ) -> Result<()> {
+        Err(HaresError::InvalidState(format!(
+            "equipment '{}' has no coordinated site-export leg",
+            self.descriptor().name
+        )))
+    }
+
+    /// The step's power attribution for the end-use ledger, or `None` for
+    /// equipment that does not need one. A hybrid battery reports the split
+    /// between its grid-facing flow and its DC PV legs.
+    fn power_attribution(&self) -> Option<EquipmentPowerAttribution> {
+        None
+    }
+
+    /// The AC-equivalent PV generation this step contributes to the
+    /// electrical summary's observed-PV channel (W, positive = producing),
+    /// or `None` for equipment with no integrated DC PV. A hybrid battery
+    /// reports the DC PV it delivered to the AC bus plus its DC-to-battery
+    /// charge converted at the inverter efficiency, so a dispatch actor
+    /// reads the array's usable solar even while the pack is charging.
+    fn pv_generation_ac_w(&self) -> Option<f64> {
+        None
     }
 
     // -----------------------------------------------------------------

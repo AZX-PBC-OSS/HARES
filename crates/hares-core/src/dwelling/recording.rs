@@ -526,13 +526,42 @@ impl RecordingLayer {
             .take(inputs.equipment.len())
             .enumerate()
         {
-            if let Some(idx) = agg_idx_opt
-                && !inputs.step_failed[eq_idx]
+            if inputs.step_failed[eq_idx] {
+                continue;
+            }
+            let eq = &inputs.equipment[eq_idx];
+            // A hybrid battery books the balanced internal DC-PV transfer:
+            // its Battery column carries the grid-facing flow plus the solar
+            // charging, and the shared PV column carries the utilized solar
+            // negated. The two cancel in the premise total, and the battery
+            // round-trip efficiency stays physical without `metrics.rs`
+            // knowing the hybrid exists. When a hybrid joins after recording
+            // began, the frozen schema may lack one or both columns: if the
+            // Battery aggregate exists without a PV aggregate, the `else if`
+            // branch falls back to booking net consumption to Battery; if a
+            // full row has standalone PV and a premise total but no Battery
+            // aggregate, both branches are skipped so no unbalanced negative
+            // PV leg is written (matching how frozen schemas omit unmapped
+            // mid-run equipment). A PV-only projection has no premise total
+            // to balance and keeps the hybrid's utilized solar directly.
+            if let Some(attribution) = eq.power_attribution()
+                && let Some(pv_idx) = self.bindings.pv_end_use_slot
+                && (agg_idx_opt.is_some() || dwelling_columns.total_electric.is_none())
             {
+                if let Some(idx) = agg_idx_opt {
+                    writer.add(
+                        idx,
+                        attribution.primary_ac_w + attribution.dc_pv_to_battery_w,
+                    );
+                }
+                writer.add(
+                    pv_idx,
+                    -(attribution.dc_pv_ac_generation_w + attribution.dc_pv_to_battery_w),
+                );
+            } else if let Some(idx) = agg_idx_opt {
                 writer.add(
                     idx,
-                    inputs.equipment[eq_idx]
-                        .core_output()
+                    eq.core_output()
                         .flows
                         .electric_w
                         .map_or(0.0, |e| e.net_consumption_w()),

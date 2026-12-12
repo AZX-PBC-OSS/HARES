@@ -404,6 +404,7 @@ fn replay_manifest_round_trips_the_declared_grid_service() {
         frequency_hz: 50.0,
         voltage_pu: 0.96,
         service: Some(hares_input::ElectricalService::iec_three_phase_400v()),
+        site_export_limit_w: None,
     };
     let original = run(config);
 
@@ -420,6 +421,7 @@ fn replay_manifest_round_trips_the_declared_grid_service() {
             frequency_hz: 50.0,
             voltage_pu: 0.96,
             service: Some(hares_input::ElectricalService::iec_three_phase_400v()),
+            site_export_limit_w: None,
         },
         "the declared grid service round-trips through replay.toml"
     );

@@ -138,3 +138,66 @@ fn the_observing_step_allocates_exactly_the_named_bound() {
         after - before,
     );
 }
+
+/// A hybrid (DC-coupled PV behind the battery's own inverter) plus standalone
+/// PV on a declared site export limit at 900 s steps: the coordinated site
+/// pipeline's fixture, including both PV scratch vectors. A Manual battery
+/// idles and seeds no management actor.
+fn coordinated_hybrid_dwelling(steps: usize) -> Dwelling {
+    let mut root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    root.push("../..");
+    let mut sim_config = SimulationConfig::from_toml(
+        "start_time = \"2023-06-01T10:00:00-07:00\"\nduration = 3600\ntime_res = 900",
+    )
+    .expect("the sim config parses");
+    sim_config.duration = chrono::Duration::seconds(900 * steps as i64);
+    sim_config.grid.site_export_limit_w = Some(0.0);
+    let overrides = serde_json::json!({
+        "Battery": {
+            "bms_mode": "\"Manual\"",
+            "dc_pv": {"capacity_w": 8000.0, "tilt_deg": 20.0, "azimuth_deg": 180.0},
+            "inverter_ac_limit_w": 5000.0
+        }
+    });
+    let config = DwellingConfig {
+        hpxml: InputSource::Path(
+            root.join("tests/fixtures/hpxml/ochre_samples/base-pv-battery.xml"),
+        ),
+        schedule: Some(InputSource::Path(
+            root.join("data/examples/BEopt_example_schedule.csv"),
+        )),
+        weather: WeatherInput::Path(
+            root.join("data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
+        ),
+        defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
+        settings: DwellingSettings::new(sim_config, Some(overrides), 1, None),
+    };
+    Dwelling::from_config(config).expect("the coordinated hybrid dwelling builds")
+}
+
+/// The observing coordinated step's steady state: after the warm-in fills
+/// the ring's slots and the capture buffers, 96 observed steps allocate
+/// exactly the named bound. The coordinated pipeline adds no per-step
+/// allocation site beyond the observing capture row; this bound is the
+/// coordinated fixture's own capture remainder.
+#[test]
+fn the_observing_coordinated_step_allocates_exactly_the_named_bound() {
+    let mut dwelling = coordinated_hybrid_dwelling(320);
+    let mut step_result = StepResult::default();
+    dwelling.enable_observer(4);
+
+    step_n(&mut dwelling, &mut step_result, 200, "coordinated warm-in");
+    let before = thread_allocations().expect("the counting allocator is installed");
+    step_n(&mut dwelling, &mut step_result, 96, "coordinated asserted");
+    let after = thread_allocations().expect("the counting allocator is installed");
+
+    assert_eq!(
+        after - before,
+        5_246,
+        "the observing coordinated step allocated {} times over the 96 steps \
+         after the warm-in: the coordinated pipeline adds no per-step \
+         allocation site beyond the observing capture row, so this bound is \
+         the coordinated fixture's own identity-String and diff remainder",
+        after - before,
+    );
+}

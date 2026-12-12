@@ -276,6 +276,17 @@ active, energy is conserved exactly:
 path (neither `inverter_model` nor `export_limit_w`) is unchanged, preserving
 bitwise parity.
 
+The **site-level** export limit is a separate, whole-premise ceiling
+(`SimulationConfig.grid.site_export_limit_w`, or
+`GridServiceConfig(site_export_limit_w=...)` in Python; `0.0` is strict
+zero-export). The coordinated pipeline caps each source's deliverable export
+after the device's own `min(power_limit_w, export_limit_w)`, reserves the
+standalone arrays before battery discharge, and allocates the remaining site
+budget across the arrays in proportion to their prepared availability with
+solar priority over a generator. A DC-coupled hybrid battery's nested `dc_pv`
+block shares this same optical and harvest pipeline, so its arrays carry the
+same shading, IAM and bifacial models described above.
+
 ## Grid-Code Presets
 
 **Source**: `crates/hares-equipment/src/der1547.rs`,

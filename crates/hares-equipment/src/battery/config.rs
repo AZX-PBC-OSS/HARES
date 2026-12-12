@@ -2,7 +2,15 @@
 
 use serde::{Deserialize, Serialize};
 
+use hares_types::{BmsMode, GridExportRule, HaresError};
+
 use crate::config::EquipmentTypedConfig;
+use crate::pv::config::{DcPvConfig, PV_DC_AC_RATIO_MAX, PV_DC_AC_RATIO_MIN};
+
+/// Default PV DC -> battery cell DC/DC efficiency. NREL SAM SSC
+/// `shared/lib_battery_powerflow.cpp` uses `singlePointEfficiencyDCToDC =
+/// 0.99`; set 0.98 to reproduce DiOrio, Freeman, & Blair 2018 Table 1.
+pub const DEFAULT_DC_DC_EFFICIENCY: f64 = 0.99;
 
 /// Typed configuration for a residential battery storage system.
 ///
@@ -51,6 +59,21 @@ pub struct BatteryConfig {
     pub import_limit_w: Option<f64>,
     pub export_limit_w: Option<f64>,
 
+    // DC-coupled hybrid PV (DC side only). `None` = AC-coupled storage.
+    // The nested block carries only DC-side array/optical fields; the AC-only
+    // PV fields are unrepresentable there (`deny_unknown_fields`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dc_pv: Option<DcPvConfig>,
+    /// The shared inverter's AC active-power limit `[W]`. Required finite and
+    /// greater than 0 when `dc_pv` is set; rejected on an AC-coupled battery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inverter_ac_limit_w: Option<f64>,
+    /// The PV DC -> battery cell DC/DC efficiency, in (0, 1]. Defaults to
+    /// [`DEFAULT_DC_DC_EFFICIENCY`] when `dc_pv` is set; rejected on an
+    /// AC-coupled battery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dc_dc_efficiency: Option<f64>,
+
     // Heater
     pub heater_power_w: Option<f64>,
     pub heater_threshold_c: Option<f64>,
@@ -68,12 +91,19 @@ pub struct BatteryConfig {
     pub charge_efficiency: Option<f64>,
     pub discharge_efficiency: Option<f64>,
 
-    // BMS / grid rules (serialised as string, parsed at init)
+    // BMS / grid rules (serialised as string, parsed at init). The
+    // override may carry the legacy double-encoded JSON string
+    // ("\"Manual\""), a bare variant identifier ("Manual"), or the typed
+    // mode object ({"SelfConsumption": {...}}); the deserializer
+    // canonicalizes all three to the string the parsers read.
+    #[serde(default, deserialize_with = "deserialize_json_or_string")]
     pub bms_mode: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_json_or_string")]
     pub grid_export_rule: Option<String>,
     // Reactive power / smart-inverter control (VPP / RL use cases).
     // power_factor defaults to 1.0 (no reactive); inverter_capacity_va
-    // defaults to max(max_charge_w, max_discharge_w) at init time.
+    // defaults to inverter_ac_limit_w for a hybrid, otherwise to
+    // max(max_charge_w, max_discharge_w) at init time.
     pub power_factor: Option<f64>,
     pub inverter_capacity_va: Option<f64>,
 
@@ -104,6 +134,76 @@ pub struct BatteryConfig {
     pub der_1547: Option<crate::der1547::Der1547Settings>,
 }
 
+/// The deserializer of a battery control field that arrives as JSON
+/// `null`, a JSON string (the legacy double-encoded spelling, e.g.
+/// `"\"Manual\""`), or a typed mode object (e.g.
+/// `{"SelfConsumption": {...}}`) canonicalized to its JSON text so the
+/// config carries a single `Option<String>` shape. Numbers, booleans,
+/// and arrays name no control policy and fail here.
+fn deserialize_json_or_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    match value {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(text) => Ok(Some(text)),
+        payload @ serde_json::Value::Object(_) => serde_json::to_string(&payload)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+        other => Err(serde::de::Error::custom(format!(
+            "expected a JSON string, object, or null, got {other}"
+        ))),
+    }
+}
+
+/// Parse a `bms_mode` control field carried as text: a JSON payload (the
+/// legacy double-encoded `"\"Manual\""`, or a typed mode object
+/// canonicalized to JSON text at deserialization) or a bare variant
+/// identifier (`Manual`). The domain validator runs after the parse, so
+/// a shape-valid mode with out-of-range parameters still fails here.
+///
+/// # Errors
+///
+/// [`HaresError::Equipment`] naming `bms_mode` when the text is neither
+/// a valid payload nor a bare variant identifier, or the parsed mode is
+/// domain-invalid.
+pub(crate) fn parse_bms_mode(text: &str) -> crate::Result<BmsMode> {
+    let mode = parse_control_payload::<BmsMode>(text, "bms_mode")?;
+    mode.validate()
+        .map_err(|err| HaresError::Equipment(format!("invalid bms_mode: {err}")))?;
+    Ok(mode)
+}
+
+/// Parse a `grid_export_rule` control field; see [`parse_bms_mode`] for
+/// the accepted spellings and the error contract.
+pub(crate) fn parse_grid_export_rule(text: &str) -> crate::Result<GridExportRule> {
+    parse_control_payload::<GridExportRule>(text, "grid_export_rule")
+}
+
+fn parse_control_payload<T: serde::de::DeserializeOwned>(
+    text: &str,
+    field: &str,
+) -> crate::Result<T> {
+    // Only bare identifiers fall back. Every other failure retains the
+    // JSON parser's cause instead of misclassifying a payload's contents.
+    let parsed = match serde_json::from_str::<T>(text) {
+        Ok(value) => Ok(value),
+        Err(_)
+            if !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') =>
+        {
+            serde_json::from_value(serde_json::Value::String(text.to_owned()))
+        }
+        Err(json_err) => Err(json_err),
+    };
+    parsed.map_err(|err| {
+        HaresError::Equipment(format!(
+            "invalid {field}: expected a JSON payload or a bare variant \
+             identifier: {err}"
+        ))
+    })
+}
+
 impl EquipmentTypedConfig for BatteryConfig {
     fn equipment_type_name() -> &'static str {
         "Battery"
@@ -113,7 +213,6 @@ impl EquipmentTypedConfig for BatteryConfig {
 impl BatteryConfig {
     /// Validate fields for physical plausibility.
     pub fn validate(&self) -> crate::Result<()> {
-        use hares_types::HaresError;
         if !self.capacity_j.is_finite() || self.capacity_j <= 0.0 {
             return Err(HaresError::Equipment(
                 "battery capacity_j must be finite and > 0".to_string(),
@@ -243,6 +342,56 @@ impl BatteryConfig {
                 "battery inverter_capacity_va must be finite and > 0".to_string(),
             ));
         }
+        // DC-coupled hybrid PV: the nested DC-side config and the shared AC
+        // inverter limit travel together. A `dc_pv` block with no positive
+        // `inverter_ac_limit_w` names no inverter to share, and the
+        // hybrid-only knobs on an AC-coupled battery are dead configuration.
+        match (&self.dc_pv, self.inverter_ac_limit_w, self.dc_dc_efficiency) {
+            (Some(dc_pv), limit, dc_eta) => {
+                dc_pv.validate()?;
+                let Some(limit_w) = limit else {
+                    return Err(HaresError::Equipment(
+                        "battery dc_pv requires inverter_ac_limit_w (the shared inverter's \
+                         AC active-power limit)"
+                            .to_string(),
+                    ));
+                };
+                if !limit_w.is_finite() || limit_w <= 0.0 {
+                    return Err(HaresError::Equipment(format!(
+                        "battery inverter_ac_limit_w must be finite and > 0, got {limit_w}"
+                    )));
+                }
+                if let Some(eta) = dc_eta
+                    && (!eta.is_finite() || eta <= 0.0 || eta > 1.0)
+                {
+                    return Err(HaresError::Equipment(format!(
+                        "battery dc_dc_efficiency must be finite and within (0, 1], got {eta}"
+                    )));
+                }
+                if let Some(kva) = self.inverter_capacity_va
+                    && kva < limit_w
+                {
+                    return Err(HaresError::Equipment(format!(
+                        "battery inverter_capacity_va ({kva} VA) must be >= \
+                         inverter_ac_limit_w ({limit_w} W)"
+                    )));
+                }
+            }
+            (None, None, None) => {}
+            (None, _, _) => {
+                return Err(HaresError::Equipment(
+                    "battery inverter_ac_limit_w and dc_dc_efficiency are only valid with \
+                     dc_pv; an AC-coupled battery has no shared DC/AC inverter to size"
+                        .to_string(),
+                ));
+            }
+        }
+        if let Some(text) = &self.bms_mode {
+            parse_bms_mode(text)?;
+        }
+        if let Some(text) = &self.grid_export_rule {
+            parse_grid_export_rule(text)?;
+        }
         Ok(())
     }
 }
@@ -250,7 +399,7 @@ impl BatteryConfig {
 /// The the battery's config's fields as the input schema publishes them.
 impl hares_types::DescribeFields for BatteryConfig {
     fn fields() -> Vec<hares_types::FieldSchema> {
-        crate::describe_fields::field_schemas::<Self>(&[
+        let mut schemas = crate::describe_fields::field_schemas::<Self>(&[
             (
                 "equipment_id",
                 hares_types::FieldMeta {
@@ -464,14 +613,21 @@ impl hares_types::DescribeFields for BatteryConfig {
             (
                 "bms_mode",
                 hares_types::FieldMeta {
-                    description: Some("the battery management strategy"),
+                    description: Some(
+                        "the battery management strategy: a bare variant name \
+                         (such as \"Manual\") or a typed mode object \
+                         (such as {\"SelfConsumption\": {...}})",
+                    ),
                     ..Default::default()
                 },
             ),
             (
                 "grid_export_rule",
                 hares_types::FieldMeta {
-                    description: Some("the grid export rule"),
+                    description: Some(
+                        "the grid export rule: \"Unrestricted\", \"SolarOnly\", \
+                         or \"Disabled\"",
+                    ),
                     ..Default::default()
                 },
             ),
@@ -493,6 +649,37 @@ impl hares_types::DescribeFields for BatteryConfig {
                 "grid_forming",
                 hares_types::FieldMeta {
                     description: Some("whether the unit is grid-forming"),
+                    ..Default::default()
+                },
+            ),
+            (
+                "dc_pv",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the DC-coupled PV block: DC-side array, geometry, soiling, \
+                         shading, incidence-angle and bifacial fields only; absent for \
+                         AC-coupled storage",
+                    ),
+                    ..Default::default()
+                },
+            ),
+            (
+                "inverter_ac_limit_w",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the shared inverter's AC active-power limit, watts; required \
+                         when dc_pv is set",
+                    ),
+                    ..Default::default()
+                },
+            ),
+            (
+                "dc_dc_efficiency",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the PV DC to battery cell DC/DC efficiency in (0, 1]; defaults \
+                         to 0.99 when dc_pv is set",
+                    ),
                     ..Default::default()
                 },
             ),
@@ -519,8 +706,32 @@ impl hares_types::DescribeFields for BatteryConfig {
                     ..Default::default()
                 },
             ),
-        ])
+        ]);
+        // Optional non-numeric fields whose null default probes as `Number`:
+        // publish the exact shape the override merge and deserializer accept.
+        crate::describe_fields::patch_object_field(&mut schemas, "dc_pv");
+        crate::describe_fields::patch_field_type(
+            &mut schemas,
+            "bms_mode",
+            hares_types::ValueType::StringOrObject,
+        );
+        crate::describe_fields::patch_field_type(
+            &mut schemas,
+            "grid_export_rule",
+            hares_types::ValueType::String,
+        );
+        schemas
     }
+}
+
+/// The hybrid PV DC-to-AC ratio band that only warns at init (the nested
+/// DC-side config validates the capacity itself). Outside this band the
+/// hybrid still runs: it intentionally oversizes DC for clipping recovery
+/// into the pack, unlike standalone PV which rejects outside the window.
+#[must_use]
+pub(crate) fn hybrid_dc_ac_ratio_out_of_band(dc_capacity_w: f64, inverter_ac_limit_w: f64) -> bool {
+    let ratio = dc_capacity_w / inverter_ac_limit_w;
+    !(PV_DC_AC_RATIO_MIN..=PV_DC_AC_RATIO_MAX).contains(&ratio)
 }
 
 #[cfg(test)]
@@ -551,6 +762,9 @@ mod tests {
             initial_cell_temp_c: None,
             import_limit_w: None,
             export_limit_w: None,
+            dc_pv: None,
+            inverter_ac_limit_w: None,
+            dc_dc_efficiency: None,
             heater_power_w: None,
             heater_threshold_c: None,
             min_discharge_temp_c: None,
@@ -662,6 +876,129 @@ mod tests {
         cfg.power_factor = Some(0.95);
         cfg.inverter_capacity_va = Some(7000.0);
         assert!(cfg.validate().is_ok());
+    }
+
+    fn dc_pv() -> DcPvConfig {
+        DcPvConfig {
+            capacity_w: 5000.0,
+            tilt_deg: Some(30.0),
+            azimuth_deg: Some(180.0),
+            attached_boundary_id: None,
+            module_type: None,
+            noct_c: None,
+            array_type: None,
+            system_losses_fraction: None,
+            surface_resolution_deg: None,
+            sam_lut_path: None,
+            soiling: None,
+            shading: None,
+            iam: None,
+            bifacial: None,
+            arrays: None,
+        }
+    }
+
+    #[test]
+    fn hybrid_config_requires_a_positive_inverter_ac_limit() {
+        let mut cfg = minimal_battery_config();
+        cfg.dc_pv = Some(dc_pv());
+        assert!(
+            cfg.validate().is_err(),
+            "dc_pv without inverter_ac_limit_w must be rejected"
+        );
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            cfg.inverter_ac_limit_w = Some(bad);
+            assert!(
+                cfg.validate().is_err(),
+                "inverter_ac_limit_w {bad} must be rejected"
+            );
+        }
+        cfg.inverter_ac_limit_w = Some(5000.0);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn hybrid_config_validates_dc_dc_efficiency() {
+        let mut cfg = minimal_battery_config();
+        cfg.dc_pv = Some(dc_pv());
+        cfg.inverter_ac_limit_w = Some(5000.0);
+        for bad in [0.0, -0.1, 1.5, f64::NAN, f64::INFINITY] {
+            cfg.dc_dc_efficiency = Some(bad);
+            assert!(
+                cfg.validate().is_err(),
+                "dc_dc_efficiency {bad} must be rejected"
+            );
+        }
+        cfg.dc_dc_efficiency = Some(0.99);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn hybrid_config_rejects_inverter_capacity_below_the_ac_limit() {
+        let mut cfg = minimal_battery_config();
+        cfg.dc_pv = Some(dc_pv());
+        cfg.inverter_ac_limit_w = Some(7600.0);
+        cfg.inverter_capacity_va = Some(7000.0);
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains("inverter_capacity_va"), "{err}");
+        cfg.inverter_capacity_va = Some(7600.0);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn ac_coupled_battery_rejects_hybrid_only_knobs() {
+        for (limit, eta) in [
+            (Some(5000.0), None),
+            (None, Some(0.99)),
+            (Some(5000.0), Some(0.99)),
+        ] {
+            let mut cfg = minimal_battery_config();
+            cfg.inverter_ac_limit_w = limit;
+            cfg.dc_dc_efficiency = eta;
+            let err = cfg.validate().unwrap_err();
+            assert!(
+                err.to_string().contains("only valid with"),
+                "an AC-coupled battery must reject hybrid-only knobs: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn hybrid_config_validate_propagates_the_nested_dc_side_errors() {
+        let mut cfg = minimal_battery_config();
+        cfg.dc_pv = Some(DcPvConfig {
+            capacity_w: 0.0,
+            ..dc_pv()
+        });
+        cfg.inverter_ac_limit_w = Some(5000.0);
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains("capacity_w"), "{err}");
+    }
+
+    #[test]
+    fn hybrid_dc_ac_ratio_band_flags_only_the_outliers() {
+        assert!(!hybrid_dc_ac_ratio_out_of_band(5000.0, 5000.0));
+        assert!(!hybrid_dc_ac_ratio_out_of_band(1250.0, 5000.0));
+        assert!(hybrid_dc_ac_ratio_out_of_band(600.0, 5000.0));
+        assert!(hybrid_dc_ac_ratio_out_of_band(20_000.0, 5000.0));
+    }
+
+    #[test]
+    fn battery_config_fields_publish_dc_pv_and_control_types_accurately() {
+        use hares_types::{DescribeFields, ValueType};
+        let fields = BatteryConfig::fields();
+        let find = |name: &str| {
+            fields
+                .iter()
+                .find(|field| field.name == name)
+                .unwrap_or_else(|| panic!("the schema must publish {name}"))
+        };
+        assert_eq!(find("dc_pv").value_type, ValueType::Object);
+        assert_eq!(find("bms_mode").value_type, ValueType::StringOrObject);
+        assert_eq!(find("grid_export_rule").value_type, ValueType::String);
+        for name in ["inverter_ac_limit_w", "dc_dc_efficiency"] {
+            assert_eq!(find(name).value_type, ValueType::Number, "{name}");
+        }
     }
 
     /// Temperature fields must be finite and both derate ramps ordered —

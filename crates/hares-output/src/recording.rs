@@ -20,7 +20,9 @@ use std::collections::{HashMap, HashSet};
 
 use arrow::datatypes::Schema;
 use hares_equipment::Equipment;
-use hares_types::{HaresError, Telemetry, TelemetrySlotCache, ZoneId, telemetry_keys as tk};
+use hares_types::{
+    EndUse, HaresError, Telemetry, TelemetrySlotCache, ZoneId, telemetry_keys as tk,
+};
 
 use crate::Catalogue;
 use crate::catalogue::EquipmentColumnFamilies;
@@ -680,6 +682,10 @@ pub struct OutputRowBindings {
     /// End-use aggregate electric-power column of each equipment, in
     /// equipment-vector order.
     pub end_use_aggregates: Vec<Option<usize>>,
+    /// The shared PV end-use aggregate column a hybrid battery books its
+    /// utilized solar into, when the roster carries one. `None` when no
+    /// hybrid is present or the frozen schema lacks the column.
+    pub pv_end_use_slot: Option<usize>,
     /// Telemetry columns of each actor, in actor order.
     pub actors: Vec<Vec<TelemetryColumn>>,
     /// The slots valid every step whose value is the row's zero: the
@@ -835,6 +841,22 @@ pub fn build_output_row_bindings(
     let dwelling = build_dwelling_columns(column_index, first_hvac);
     let equipment_columns = plan_equipment_columns(equipment, column_index, expected)?;
     let end_use_aggregates = build_end_use_aggregate_indices(equipment, column_index);
+    // A hybrid battery books the DC-PV-to-battery transfer to both the
+    // Battery and PV end-use columns so the premise total cancels; the PV
+    // column may exist only because the hybrid produced it (a hybrid-only
+    // home carries no standalone PV equipment), so the bindings resolve it
+    // here once.
+    let has_hybrid = equipment.iter().any(|eq| eq.has_integrated_dc_pv());
+    let has_standalone_pv = equipment
+        .iter()
+        .any(|eq| eq.descriptor().end_use == EndUse::PV);
+    let pv_end_use_slot = has_hybrid
+        .then(|| {
+            column_index
+                .get(&end_use_electric_power_column(&EndUse::PV))
+                .copied()
+        })
+        .flatten();
     // The slots valid every step whose value is the row's zero:
     // - the summed cells whose contributors exist: the duct-losses slot
     //   counts only when the dwelling has HVAC equipment (a non-HVAC
@@ -863,7 +885,15 @@ pub fn build_output_row_bindings(
                 .filter_map(|c| c.duct_losses.as_ref().map(|col| col.column)),
         );
     }
-    let claimed = claimed_slots(&dwelling, &equipment_columns, &end_use_aggregates);
+    // A hybrid-only home's PV end-use column has no equipment aggregate to
+    // claim it: the hybrid's balanced booking is its only producer, so the
+    // binding claims and always-validates it here. A standalone PV already
+    // claims the same slot through its own aggregate, so it is not repeated.
+    let mut claimed = claimed_slots(&dwelling, &equipment_columns, &end_use_aggregates);
+    if !has_standalone_pv && let Some(slot) = pv_end_use_slot {
+        always_valid_slots.push(slot);
+        claimed.insert(slot);
+    }
     for (slot, field) in schema.fields().iter().skip(1).enumerate() {
         if !field.is_nullable() && !claimed.contains(&slot) {
             always_valid_slots.push(slot);
@@ -874,6 +904,7 @@ pub fn build_output_row_bindings(
         dwelling,
         equipment: equipment_columns,
         end_use_aggregates,
+        pv_end_use_slot,
         actors: build_actor_column_map(actors, column_index),
         always_valid_slots,
         diagnostics: build_diagnostics_bindings(schema),
@@ -1739,6 +1770,7 @@ mod tests {
                         end_use: d.end_use.clone(),
                         core_capabilities: d.core_capabilities,
                         telemetry: d.telemetry_fields.clone(),
+                        has_integrated_dc_pv: eq.has_integrated_dc_pv(),
                     }
                 })
                 .collect(),
@@ -1831,6 +1863,7 @@ mod tests {
                             surface.core_capabilities
                         }),
                     telemetry: Vec::new(),
+                    has_integrated_dc_pv: false,
                 })
                 .collect(),
             zones,

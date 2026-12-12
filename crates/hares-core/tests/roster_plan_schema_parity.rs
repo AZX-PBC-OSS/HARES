@@ -129,21 +129,33 @@ fn assert_removed_and_re_added_equipment_restores_the_assembled_schema(
 ) {
     let output_dir = tempfile::tempdir().expect("tempdir");
     let mut dwelling = ochre_dwelling(hpxml_name, &output_dir);
-    let assembled = schema_columns(&dwelling);
     let name = equipment_with_end_use(&dwelling, &end_use);
+    assert_remove_and_re_add_restores_the_assembled_schema(&mut dwelling, &name, hpxml_name);
+}
+
+/// Removes and re-adds the named equipment, asserting the schema returns to
+/// exactly the assembled columns with their metadata. Shared by the fixture
+/// cases and the hybrid battery, whose integrated DC array owns a synthetic
+/// PV end-use column that must leave and return with it.
+fn assert_remove_and_re_add_restores_the_assembled_schema(
+    dwelling: &mut Dwelling,
+    name: &str,
+    context: &str,
+) {
+    let assembled = schema_columns(dwelling);
     assert!(
-        assembled.keys().any(|column| column.starts_with(&name)),
-        "{hpxml_name}: '{name}' owns no schema column, so the comparison would be vacuous"
+        assembled.keys().any(|column| column.starts_with(name)),
+        "{context}: '{name}' owns no schema column, so the comparison would be vacuous"
     );
 
     let equipment = dwelling
-        .remove_equipment(&name)
-        .unwrap_or_else(|err| panic!("{hpxml_name}: remove '{name}': {err}"));
+        .remove_equipment(name)
+        .unwrap_or_else(|err| panic!("{context}: remove '{name}': {err}"));
     dwelling
         .add_equipment(equipment)
-        .unwrap_or_else(|err| panic!("{hpxml_name}: re-add '{name}': {err}"));
+        .unwrap_or_else(|err| panic!("{context}: re-add '{name}': {err}"));
 
-    let re_added = schema_columns(&dwelling);
+    let re_added = schema_columns(dwelling);
     let missing: Vec<&String> = assembled
         .keys()
         .filter(|c| !re_added.contains_key(*c))
@@ -154,13 +166,13 @@ fn assert_removed_and_re_added_equipment_restores_the_assembled_schema(
         .collect();
     assert!(
         missing.is_empty() && extra.is_empty(),
-        "{hpxml_name}: re-adding '{name}' must restore exactly the assembled columns; \
+        "{context}: re-adding '{name}' must restore exactly the assembled columns; \
          missing {missing:?}, extra {extra:?}"
     );
     for (column, metadata) in &assembled {
         assert_eq!(
             &re_added[column], metadata,
-            "{hpxml_name}: column '{column}' must carry the same metadata after '{name}' \
+            "{context}: column '{column}' must carry the same metadata after '{name}' \
              is removed and added back"
         );
     }
@@ -213,4 +225,58 @@ fn assembled_battery_power_column_carries_its_telemetry_unit_provenance() {
         metadata.get("unit_source").map(String::as_str),
         Some("telemetry_field")
     );
+}
+
+/// The base-battery sample with a `dc_pv` override, so the battery is a
+/// hybrid that owns the synthetic PV end-use aggregate.
+fn hybrid_dwelling(output_dir: &tempfile::TempDir) -> Dwelling {
+    Dwelling::from_config(DwellingConfig {
+        hpxml: InputSource::Path(
+            project_root().join("tests/fixtures/hpxml/ochre_samples/base-battery.xml"),
+        ),
+        schedule: Some(InputSource::Path(
+            project_root().join("data/examples/BEopt_example_schedule.csv"),
+        )),
+        weather: WeatherInput::Path(
+            project_root().join("data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
+        ),
+        defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
+        settings: DwellingSettings::new(
+            sim_config(output_dir.path().join("hybrid.csv")),
+            Some(serde_json::json!({
+                "Battery": {
+                    "bms_mode": {
+                        "SelfConsumption": {
+                            "min_soc": 0.1,
+                            "max_soc": 0.95,
+                            "solar_only_charging": false
+                        }
+                    },
+                    "dc_pv": {
+                        "capacity_w": 4000.0,
+                        "tilt_deg": 20.0,
+                        "azimuth_deg": 180.0
+                    },
+                    "inverter_ac_limit_w": 5000.0
+                }
+            })),
+            100,
+            None,
+        ),
+    })
+    .expect("assemble the hybrid dwelling")
+}
+
+/// A hybrid battery owns the PV end-use column for its integrated DC array;
+/// removing and re-adding it must restore exactly the assembled schema, the
+/// synthetic column included.
+#[test]
+fn re_added_hybrid_battery_restores_the_pv_end_use_column() {
+    let output_dir = tempfile::tempdir().expect("tempdir");
+    let mut dwelling = hybrid_dwelling(&output_dir);
+    assert!(
+        schema_columns(&dwelling).contains_key("PV End Use Electric Power (kW)"),
+        "the hybrid battery must own the PV end-use column"
+    );
+    assert_remove_and_re_add_restores_the_assembled_schema(&mut dwelling, "Battery", "hybrid");
 }

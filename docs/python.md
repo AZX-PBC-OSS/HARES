@@ -153,6 +153,76 @@ HPXML schedule fractions takes its default profile from the tree. A
 schedule generated from the HPXML (`schedule=None`) always reads the
 tree's profiles.
 
+## DC-coupled hybrid PV and battery
+
+A battery can carry a DC-coupled PV array behind its own shared AC inverter.
+The nested `dc_pv` block is a DC-only subset of the PV config: it accepts the
+same `shading`, `iam`, `bifacial` and `soiling` models as a standalone `PV`
+(`soiling` accepts a `PvSoilingConfig`, a dict with `PvSoilingConfig` keys
+such as `cleaning_threshold_mm` / `loss_rate_per_day` / `rain_accum_hours`, or
+the engine's SI `SoilingConfig` keys), plus `arrays` for multi-orientation
+sub-arrays (a `dc_pv` and config-override feature; standalone Python `PV(...)`
+takes a single `tilt`/`azimuth`), while rejecting AC-only PV fields at
+construction (see [equipment/pv.md](equipment/pv.md)):
+
+```python
+from hares import Battery, Dwelling, GridServiceConfig, PvSoilingConfig, SimulationConfig
+
+dw = Dwelling.from_hpxml(
+    hpxml="path/to/building.xml",
+    schedule="path/to/schedules.csv",
+    weather="path/to/weather.epw",
+)
+dw.initialize()
+
+hybrid = Battery(
+    "Hybrid",
+    capacity_j=48_600_000,
+    max_charge_w=11_500,
+    max_discharge_w=11_500,
+    dc_pv={
+        "capacity_w": 8_000.0,
+        "tilt_deg": 20.0,
+        "azimuth_deg": 180.0,
+        "iam": {"model": "martin_ruiz"},
+        "bifacial": {"model": "opposite_surface", "bifaciality_factor": 0.8},
+        "soiling": PvSoilingConfig(cleaning_threshold_mm=6.0, loss_rate_per_day=0.0015),
+    },
+    inverter_ac_limit_w=5_000.0,   # the shared inverter's AC ceiling
+    dc_dc_efficiency=0.99,         # PV DC to cell; 0.98 reproduces DiOrio et al. 2018 Table 1
+    bms_mode="Manual",             # or a typed object, e.g. {"SelfConsumption": {...}}
+    grid_export_rule="SolarOnly",
+)
+dw.add_battery(hybrid)
+```
+
+A `dc_pv` block requires a positive `inverter_ac_limit_w`; both
+`inverter_ac_limit_w` and `dc_dc_efficiency` are rejected on an AC-coupled
+battery. The read-only `dc_pv` getter returns a fresh copy each read, so
+mutating it cannot change the equipment. A dynamically added or replaced
+hybrid preflights and registers its array's irradiance surfaces (including
+the opposite-facing rear surface of an `opposite_surface` bifacial array)
+through `add_battery` / `replace_equipment`, and removing it releases them.
+The configuration and physics are described in
+[equipment/battery.md](equipment/battery.md).
+
+A whole-premise export ceiling is declared on the grid service, independent
+of a device's own `PV.export_limit_w`:
+
+```python
+config = SimulationConfig(
+    start_time="2024-06-01T00:00:00",
+    duration=86_400,
+    grid=GridServiceConfig(site_export_limit_w=0.0),  # strict zero-export
+)
+```
+
+`site_export_limit_w` defaults to `None` (uncapped) and must be finite and
+non-negative. A DC-coupled hybrid, or any declared site limit, runs the
+coordinated load-first pipeline: the pack charges from the shared DC bus,
+standalone arrays keep solar priority, and the premise net export stays at or
+below the limit.
+
 ## Time
 
 Every output row's `Time` is an Arrow `Timestamp(Millisecond, None)`:

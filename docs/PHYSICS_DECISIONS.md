@@ -2038,7 +2038,9 @@ re-derived; a save taken mid-disturbance restores the exact 1547 state,
 the accumulator's window position included, into the controller the
 configuration built before the load. PV is now v6: shading is immutable
 typed configuration resolved during initialization, not checkpointed
-state, and v5 blobs are rejected by the same version gate. Only the
+state, and v5 blobs are rejected by the same version gate. Battery is
+now v5 with DC-coupled hybrid PV soiling state added, rejecting v4
+blobs under the same version gate. Only the
 layer's own state rides the checkpoint: the availability and floor inputs
 are per-step caller values (stateless), so nothing of a capability cap is
 carried, and a restored step recomposes them from its own weather,

@@ -124,6 +124,74 @@ fn an_export_cap_books_the_reduction_as_curtailment() {
     }
 }
 
+/// The coordinated site ceiling is ephemeral: after a curtailed prepared
+/// step, the next prepare/step composes with the unchanged device export cap.
+#[test]
+fn prepared_site_budget_does_not_mutate_the_device_export_cap() {
+    let cfg = part_load_config(sandia_model(), Some(1000.0));
+    let sid = front_surface_id(&cfg);
+    let (mut pv, env) = initialized_pv(cfg, vec![sunny_front(sid)]);
+
+    pv.prepare_site_pv(&env, std::time::Duration::from_secs(900))
+        .expect("prepare first step");
+    approx_eq(pv.prepared_pv_availability_w().unwrap(), 1000.0);
+    pv.set_site_export_allowances(crate::EquipmentSiteExportAllowances {
+        max_ac_export_w: 400.0,
+        ..Default::default()
+    })
+    .expect("site budget");
+    step_once(&mut pv, &env);
+    approx_eq(pv.telemetry().get(tk::AC_POWER_KW).unwrap(), 400.0);
+    let dc_w = pv.telemetry().get(tk::DC_POWER_KW).unwrap();
+    let (hardware_ac_w, _) = pv.inverter_model.as_ref().unwrap().ac_from_dc(dc_w);
+    approx_eq(
+        pv.telemetry().get(tk::CURTAILMENT_KW).unwrap(),
+        hardware_ac_w - 400.0,
+    );
+
+    pv.prepare_site_pv(&env, std::time::Duration::from_secs(900))
+        .expect("prepare second step");
+    approx_eq(pv.prepared_pv_availability_w().unwrap(), 1000.0);
+    pv.set_site_export_allowances(crate::EquipmentSiteExportAllowances::default())
+        .expect("uncapped site budget");
+    step_once(&mut pv, &env);
+    approx_eq(pv.telemetry().get(tk::AC_POWER_KW).unwrap(), 1000.0);
+}
+
+/// The scalar path's prepared availability is post-hardware-cap, and a
+/// tighter site budget leaves hardware clipping distinct from curtailment.
+#[test]
+fn prepared_scalar_pv_separates_hardware_clipping_from_site_curtailment() {
+    let mut cfg = base_pv_typed_config();
+    cfg.inverter_capacity_w = Some(3000.0);
+    let sid = front_surface_id(&cfg);
+    let (mut pv, env) = initialized_pv(cfg, vec![very_sunny_front(sid)]);
+
+    pv.prepare_site_pv(&env, std::time::Duration::from_secs(900))
+        .expect("prepare scalar PV");
+    let raw_ac_w: f64 = pv
+        .harvest
+        .per_array_dc_w()
+        .iter()
+        .map(|dc| (dc * pv.inverter_efficiency).max(0.0))
+        .sum();
+    assert!(raw_ac_w > 3000.0, "the fixture must clip: {raw_ac_w} W");
+    approx_eq(pv.prepared_pv_availability_w().unwrap(), 3000.0);
+
+    pv.set_site_export_allowances(crate::EquipmentSiteExportAllowances {
+        max_ac_export_w: 1000.0,
+        ..Default::default()
+    })
+    .expect("site budget");
+    step_once(&mut pv, &env);
+    approx_eq(pv.telemetry().get(tk::AC_POWER_KW).unwrap(), 1000.0);
+    approx_eq(
+        pv.telemetry().get(tk::INVERTER_CLIPPING_KW).unwrap(),
+        raw_ac_w - 3000.0,
+    );
+    approx_eq(pv.telemetry().get(tk::CURTAILMENT_KW).unwrap(), 2000.0);
+}
+
 #[test]
 fn combined_operator_power_limit_and_export_cap_enforces_the_tighter_ceiling() {
     for (power_limit_w, export_limit_w, expected_ac_w) in

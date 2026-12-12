@@ -1385,6 +1385,18 @@ class Battery:
     def cell_thermal_mass_j_per_k(self) -> float | None: ...
     @property
     def cell_ua_w_per_k(self) -> float | None: ...
+    @property
+    def dc_pv(self) -> dict[str, Any] | None: ...
+    @property
+    def inverter_ac_limit_w(self) -> float | None: ...
+    @property
+    def dc_dc_efficiency(self) -> float | None: ...
+    @property
+    def grid_forming(self) -> bool | None: ...
+    @property
+    def bms_mode(self) -> str | dict[str, Any] | None: ...
+    @property
+    def grid_export_rule(self) -> str | None: ...
     def __init__(
         self,
         name: str,
@@ -1418,6 +1430,12 @@ class Battery:
         ocv_table: list[tuple[float, float]] | dict[str, Any] | None = ...,
         uneg_table: list[tuple[float, float]] | dict[str, Any] | None = ...,
         der_1547: Der1547Settings | None = ...,
+        dc_pv: dict[str, Any] | None = ...,
+        inverter_ac_limit_w: float | None = ...,
+        dc_dc_efficiency: float | None = ...,
+        grid_forming: bool | None = ...,
+        bms_mode: str | dict[str, Any] | None = ...,
+        grid_export_rule: str | None = ...,
     ) -> None: ...
     @staticmethod
     def from_product(product_id: BatteryProductId) -> Battery: ...
@@ -3038,19 +3056,22 @@ class ScenarioSample:
         ...
 
 class GridServiceConfig:
-    """The declared grid service: the nominal service frequency and
-    baseline voltage of the utility the simulation is connected to, and the
-    optional residential electrical service topology. The two IEC 60038
-    nominal services (50.0 and 60.0 Hz) are the accepted frequencies; an
-    off-nominal disturbance is a runtime event set with
-    ``Dwelling.set_frequency``. The baseline voltage is a finite value in
-    ``[0.5, 1.5]`` pu; an outage is a runtime event set with
-    ``Dwelling.set_grid_voltage(0.0)``.
+    """The declared grid service: the nominal service frequency,
+    baseline voltage, optional residential electrical service topology,
+    and optional site-level export ceiling of the utility the simulation
+    is connected to. The two IEC 60038 nominal services (50.0 and
+    60.0 Hz) are the accepted frequencies; an off-nominal disturbance is
+    a runtime event set with ``Dwelling.set_frequency``. The baseline
+    voltage is a finite value in ``[0.5, 1.5]`` pu; an outage is a
+    runtime event set with ``Dwelling.set_grid_voltage(0.0)``.
 
     ``service`` accepts a preset name (``ElectricalServiceName``) or an
     explicit ``ElectricalService`` table; an absent service resolves to the
     North American split-phase default. The getter returns the preset name
-    the service matches, else the explicit table, else ``None``."""
+    the service matches, else the explicit table, else ``None``.
+    ``site_export_limit_w`` is the whole premise's net active-power export
+    ceiling [W]: ``None`` leaves it uncapped and ``0.0`` is strict
+    zero-export."""
 
     def __init__(
         self,
@@ -3058,6 +3079,7 @@ class GridServiceConfig:
         frequency_hz: float = ...,
         voltage_pu: float = ...,
         service: ElectricalService | ElectricalServiceName | None = ...,
+        site_export_limit_w: float | None = ...,
         **unexpected: object,
     ) -> None: ...
     @property
@@ -3066,6 +3088,8 @@ class GridServiceConfig:
     def voltage_pu(self) -> float: ...
     @property
     def service(self) -> ElectricalService | ElectricalServiceName | None: ...
+    @property
+    def site_export_limit_w(self) -> float | None: ...
     def __eq__(self, other: object) -> bool: ...
     def __repr__(self) -> str: ...
 

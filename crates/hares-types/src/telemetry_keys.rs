@@ -599,6 +599,58 @@ pub const PV_LUT_NN_FALLBACK_COUNT: &str = "pv_lut_nn_fallback_count";
 /// scope: internal
 pub const Q_SOURCE: &str = "q_source";
 
+// ── Hybrid battery DC bus ──────────────────────────────────────────────────
+
+/// The DC-coupled hybrid battery's available PV harvest this step before the
+/// inverter, load and pack allocations, in kW.
+///
+/// scope: internal
+pub const DC_AVAILABLE_KW: &str = "dc_available_kw";
+
+/// PV DC power recovered above the shared inverter's AC rating and routed
+/// into the pack instead of being clipped, in kW.
+///
+/// scope: internal
+pub const CLIPPING_RECOVERY_DC_KW: &str = "clipping_recovery_dc_kw";
+
+/// Cell DC charge the pack declined to accept against the requested amount
+/// (SOC ceiling, temperature derate, CC-CV curve or matched-impedance
+/// clamp), in kW.
+///
+/// scope: internal
+pub const BATTERY_WITHHOLD_KW: &str = "battery_withhold_kw";
+
+/// PV DC power inverted to serve the local AC load this step, in kW.
+///
+/// scope: internal
+pub const PV_TO_LOAD_KW: &str = "pv_to_load_kw";
+
+/// PV DC power routed through the DC/DC converter into the pack before the
+/// DC/DC efficiency, in kW.
+///
+/// scope: internal
+pub const PV_TO_BATTERY_DC_KW: &str = "pv_to_battery_dc_kw";
+
+/// PV DC power inverted for AC export this step, in kW.
+///
+/// scope: internal
+pub const PV_TO_GRID_KW: &str = "pv_to_grid_kw";
+
+/// Pack DC power discharged to serve the local AC load this step, in kW.
+///
+/// scope: internal
+pub const BATTERY_TO_LOAD_KW: &str = "battery_to_load_kw";
+
+/// Pack DC power discharged for AC export this step, in kW.
+///
+/// scope: internal
+pub const BATTERY_TO_GRID_KW: &str = "battery_to_grid_kw";
+
+/// AC power rectified from the grid into the pack this step, in kW.
+///
+/// scope: internal
+pub const GRID_TO_BATTERY_KW: &str = "grid_to_battery_kw";
+
 // ── DER grid-code response ─────────────────────────────────────────────────
 
 /// The DER inverter's grid-code trip state: 0.0 = online, 1.0 = tripped.
@@ -1315,6 +1367,15 @@ mod tests {
             PV_LUT_INTERP_METHOD,
             PV_LUT_NN_FALLBACK_COUNT,
             Q_SOURCE,
+            DC_AVAILABLE_KW,
+            CLIPPING_RECOVERY_DC_KW,
+            BATTERY_WITHHOLD_KW,
+            PV_TO_LOAD_KW,
+            PV_TO_BATTERY_DC_KW,
+            PV_TO_GRID_KW,
+            BATTERY_TO_LOAD_KW,
+            BATTERY_TO_GRID_KW,
+            GRID_TO_BATTERY_KW,
             // HVAC capacity
             HVAC_HEATING_CAPACITY_W,
             HVAC_COOLING_CAPACITY_W,
@@ -1581,6 +1642,15 @@ mod tests {
             PV_LUT_INTERP_METHOD,
             PV_LUT_NN_FALLBACK_COUNT,
             Q_SOURCE,
+            DC_AVAILABLE_KW,
+            CLIPPING_RECOVERY_DC_KW,
+            BATTERY_WITHHOLD_KW,
+            PV_TO_LOAD_KW,
+            PV_TO_BATTERY_DC_KW,
+            PV_TO_GRID_KW,
+            BATTERY_TO_LOAD_KW,
+            BATTERY_TO_GRID_KW,
+            GRID_TO_BATTERY_KW,
             // HVAC capacity
             HVAC_HEATING_CAPACITY_W,
             HVAC_COOLING_CAPACITY_W,

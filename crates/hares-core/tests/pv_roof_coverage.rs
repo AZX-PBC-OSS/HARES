@@ -962,3 +962,231 @@ fn published_irradiance_follows_the_live_pv_roster() {
         "the departed panel's orientation surface {added_surface_id} must leave the published irradiance"
     );
 }
+
+/// The base-battery sample dwelling with the given typed overrides. The
+/// sample carries one AC-coupled battery; a `dc_pv` override turns it into
+/// a hybrid, so the assembly's surface, attachment and shading work is the
+/// hybrid battery's.
+fn base_battery_dwelling(overrides: serde_json::Value) -> Dwelling {
+    let root = repo_root();
+    Dwelling::from_config(DwellingConfig {
+        hpxml: InputSource::Path(root.join("tests/fixtures/hpxml/ochre_samples/base-battery.xml")),
+        schedule: Some(InputSource::Path(
+            root.join("data/examples/BEopt_example_schedule.csv"),
+        )),
+        weather: WeatherInput::Path(
+            root.join("data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
+        ),
+        defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
+        settings: DwellingSettings::new(sim_config(), Some(overrides), 1, None),
+    })
+    .expect("the base-battery dwelling builds")
+}
+
+/// The typed override that turns the sample's battery into a hybrid whose
+/// single DC array faces `azimuth_deg` at `tilt_deg`.
+fn hybrid_dc_pv_override(capacity_w: f64, tilt_deg: f64, azimuth_deg: f64) -> serde_json::Value {
+    json!({
+        "Battery": {
+            "bms_mode": "\"Manual\"",
+            "dc_pv": {
+                "capacity_w": capacity_w,
+                "tilt_deg": tilt_deg,
+                "azimuth_deg": azimuth_deg
+            },
+            "inverter_ac_limit_w": 5000.0
+        }
+    })
+}
+
+/// The hybrid battery in the dwelling.
+fn hybrid_battery(dwelling: &Dwelling) -> &dyn hares_equipment::Equipment {
+    dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Battery")
+        .expect("the dwelling carries its battery")
+        .as_ref()
+}
+
+/// A hybrid `Battery`'s single DC array attaches to the sample's roof
+/// exactly as a standalone PV does: the roof's registered coverage equals
+/// the array's collector area over the roof's area, and the battery's own
+/// `pv_roof_attachments` reports the same attachment the coverage derives
+/// from.
+#[test]
+fn hybrid_battery_registers_roof_coverage() {
+    let dwelling = base_battery_dwelling(hybrid_dc_pv_override(4000.0, 20.0, 180.0));
+    let roof = omni_roof(&dwelling);
+    let expected = 4000.0 * COLLECTOR_AREA_PER_W / roof.area_m2;
+    assert_eq!(
+        dwelling.environment.pv_roof_coverage(roof.surface_id),
+        Some(expected),
+        "the hybrid array's collector area must shade its attached roof"
+    );
+    assert_eq!(
+        hybrid_battery(&dwelling).pv_roof_attachments(),
+        vec![(roof.surface_id, 4000.0)],
+        "the battery reports the attachment the assembled coverage derives from"
+    );
+}
+
+/// An `OppositeSurface` bifacial hybrid registers its front and rear
+/// irradiance surfaces, exactly as a bifacial standalone PV does, so the
+/// DC harvest reads a real Perez row for the rear aperture.
+#[test]
+fn hybrid_battery_bifacial_registers_front_and_rear_surfaces() {
+    let dwelling = base_battery_dwelling(json!({
+        "Battery": {
+            "bms_mode": "\"Manual\"",
+            "dc_pv": {
+                "capacity_w": 4000.0,
+                "tilt_deg": 20.0,
+                "azimuth_deg": 180.0,
+                "bifacial": {"model": "opposite_surface", "bifaciality_factor": 0.8}
+            },
+            "inverter_ac_limit_w": 5000.0
+        }
+    }));
+    let orientations = hybrid_battery(&dwelling).pv_orientations();
+    assert_eq!(
+        orientations.len(),
+        2,
+        "a bifacial hybrid publishes its front and opposite rear orientation"
+    );
+    for orientation in &orientations {
+        assert!(
+            dwelling
+                .environment
+                .surface_geometry()
+                .iter()
+                .any(|s| s.surface_id == orientation.surface_id),
+            "assembly registers the hybrid's surface {}",
+            orientation.surface_id
+        );
+    }
+}
+
+/// An explicit `dc_pv.attached_boundary_id: null` detaches the hybrid array
+/// from every roof: automatic attachment must neither bind it nor warn, and
+/// the roof carries no shading for it.
+#[test]
+fn hybrid_battery_explicit_null_attachment_opts_out_of_auto_attach() {
+    let mut dwelling = base_battery_dwelling(json!({
+        "Battery": {
+            "bms_mode": "\"Manual\"",
+            "dc_pv": {
+                "capacity_w": 4000.0,
+                "tilt_deg": 20.0,
+                "azimuth_deg": 180.0,
+                "attached_boundary_id": null
+            },
+            "inverter_ac_limit_w": 5000.0
+        }
+    }));
+    assert!(
+        hybrid_battery(&dwelling).pv_roof_attachments().is_empty(),
+        "the explicit null detaches the array"
+    );
+    let roof = omni_roof(&dwelling);
+    assert_eq!(
+        dwelling.environment.pv_roof_coverage(roof.surface_id),
+        None,
+        "a detached array shades no roof"
+    );
+    let warnings = build_warnings(&mut dwelling);
+    assert!(
+        !warnings.iter().any(|m| m.contains("attaches to no roof")),
+        "a caller that named the attachment takes control: no warning: {warnings:?}"
+    );
+}
+
+/// Removing the hybrid battery releases its roof coverage and its irradiance
+/// surfaces, and re-adding it restores both through the dynamic roster path
+/// (`pv_orientations` / `pv_roof_attachments` reconciliation).
+#[test]
+fn hybrid_battery_roster_change_reconciles_roof_coverage() {
+    let mut dwelling = base_battery_dwelling(hybrid_dc_pv_override(4000.0, 20.0, 180.0));
+    let roof = omni_roof(&dwelling);
+    let expected = 4000.0 * COLLECTOR_AREA_PER_W / roof.area_m2;
+    assert_eq!(
+        dwelling.environment.pv_roof_coverage(roof.surface_id),
+        Some(expected)
+    );
+
+    let removed = dwelling
+        .remove_equipment("Battery")
+        .expect("the hybrid battery removes");
+    assert_eq!(
+        dwelling.environment.pv_roof_coverage(roof.surface_id),
+        None,
+        "the departed battery's array shades no roof"
+    );
+
+    dwelling
+        .add_equipment(removed)
+        .expect("the hybrid battery rejoins");
+    assert_eq!(
+        dwelling.environment.pv_roof_coverage(roof.surface_id),
+        Some(expected),
+        "re-adding the battery restores its array's roof shading"
+    );
+    assert_eq!(
+        hybrid_battery(&dwelling).pv_roof_attachments(),
+        vec![(roof.surface_id, 4000.0)],
+        "the rejoined battery reports its attachment again"
+    );
+}
+
+/// A multi-array hybrid carries each array's own attachment on its nested
+/// `dc_pv.arrays` rows, exactly as a multi-array standalone PV does: every
+/// array's collector area shades the roof it names, and the automatic
+/// single-array attachment is skipped.
+#[test]
+fn multi_array_hybrid_registers_each_arrays_roof_coverage() {
+    // The sample's roof boundary id is a fixture constant; read it from an
+    // AC build so the override can name it.
+    let ac_reference = base_battery_dwelling(json!({"Battery": {"bms_mode": "\"Manual\""}}));
+    let roof = omni_roof(&ac_reference);
+
+    let dwelling = base_battery_dwelling(json!({
+        "Battery": {
+            "bms_mode": {
+                "SelfConsumption": {
+                    "min_soc": 0.1,
+                    "max_soc": 0.95,
+                    "solar_only_charging": false
+                }
+            },
+            "dc_pv": {
+                "capacity_w": 3000.0,
+                "arrays": [
+                    {
+                        "capacity_w": 1000.0,
+                        "tilt_deg": 20.0,
+                        "azimuth_deg": 180.0,
+                        "attached_boundary_id": roof.surface_id
+                    },
+                    {
+                        "capacity_w": 2000.0,
+                        "tilt_deg": 20.0,
+                        "azimuth_deg": 180.0,
+                        "attached_boundary_id": roof.surface_id
+                    }
+                ]
+            },
+            "inverter_ac_limit_w": 5000.0
+        }
+    }));
+    let expected = 3000.0 * COLLECTOR_AREA_PER_W / roof.area_m2;
+    assert_eq!(
+        dwelling.environment.pv_roof_coverage(roof.surface_id),
+        Some(expected),
+        "both hybrid arrays' collector areas must shade their roof"
+    );
+    assert_eq!(
+        hybrid_battery(&dwelling).pv_roof_attachments(),
+        vec![(roof.surface_id, 1000.0), (roof.surface_id, 2000.0)],
+        "the battery reports each array's attachment"
+    );
+}

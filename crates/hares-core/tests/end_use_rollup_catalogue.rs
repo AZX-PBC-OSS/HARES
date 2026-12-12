@@ -25,6 +25,7 @@ fn misleadingly_named_equipment_classifies_by_its_descriptor() {
                 end_use: EndUse::PLUG_LOADS,
                 core_capabilities: hares_types::CoreCapabilities::ELECTRIC,
                 telemetry: Vec::new(),
+                has_integrated_dc_pv: false,
             },
             CatalogueEquipment {
                 name: "EV Charger".to_string(),
@@ -34,6 +35,7 @@ fn misleadingly_named_equipment_classifies_by_its_descriptor() {
                 end_use: EndUse::EV,
                 core_capabilities: hares_types::CoreCapabilities::ELECTRIC,
                 telemetry: Vec::new(),
+                has_integrated_dc_pv: false,
             },
         ],
         zones: vec![(hares_types::ZoneId(1), "Indoor".to_string())],

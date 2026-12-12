@@ -175,10 +175,10 @@ fn opt_f64(value: Option<f64>) -> String {
 }
 
 /// The declared grid service, a frozen pyclass over
-/// [`hares_input::GridServiceConfig`]: the nominal service frequency and
-/// baseline voltage. Its constructor runs the same validation
-/// `SimulationConfig::validate` runs and raises that message as
-/// `ValueError`.
+/// [`hares_input::GridServiceConfig`]: the nominal service frequency,
+/// baseline voltage, and optional site-level export ceiling. Its
+/// constructor runs the same validation `SimulationConfig::validate` runs
+/// and raises that message as `ValueError`.
 #[pyclass(name = "GridServiceConfig", frozen, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct PyGridServiceConfig(pub GridServiceConfig);
@@ -191,12 +191,14 @@ impl PyGridServiceConfig {
         frequency_hz = GridServiceConfig::default().frequency_hz,
         voltage_pu = GridServiceConfig::default().voltage_pu,
         service = None,
+        site_export_limit_w = GridServiceConfig::default().site_export_limit_w,
         **unexpected
     ))]
     pub fn new(
         frequency_hz: f64,
         voltage_pu: f64,
         service: Option<&Bound<'_, PyAny>>,
+        site_export_limit_w: Option<f64>,
         unexpected: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         if let Some(unexpected) = unexpected {
@@ -210,6 +212,7 @@ impl PyGridServiceConfig {
             frequency_hz,
             voltage_pu,
             service,
+            site_export_limit_w,
         };
         inner
             .validate()
@@ -245,27 +248,34 @@ impl PyGridServiceConfig {
             .transpose()
     }
 
+    /// The site-level active-power export ceiling [W]; `None` leaves the
+    /// premise uncapped and `Some(0.0)` is strict zero-export.
+    #[getter]
+    pub fn site_export_limit_w(&self) -> Option<f64> {
+        self.0.site_export_limit_w
+    }
+
     pub fn __eq__(&self, other: &Self) -> bool {
         self.0 == other.0
     }
 
     pub fn __repr__(&self) -> String {
-        match &self.0.service {
-            None => format!(
-                "GridServiceConfig(frequency_hz={}, voltage_pu={})",
-                self.0.frequency_hz, self.0.voltage_pu,
-            ),
-            Some(service) => {
-                let service = match service.preset_name() {
-                    Some(name) => format!("'{name}'"),
-                    None => format!("{service:?}"),
-                };
-                format!(
-                    "GridServiceConfig(frequency_hz={}, voltage_pu={}, service={service})",
-                    self.0.frequency_hz, self.0.voltage_pu,
-                )
-            }
+        let mut out = format!(
+            "GridServiceConfig(frequency_hz={}, voltage_pu={}",
+            self.0.frequency_hz, self.0.voltage_pu,
+        );
+        if let Some(service) = &self.0.service {
+            let service = match service.preset_name() {
+                Some(name) => format!("'{name}'"),
+                None => format!("{service:?}"),
+            };
+            out.push_str(&format!(", service={service}"));
         }
+        if let Some(limit_w) = self.0.site_export_limit_w {
+            out.push_str(&format!(", site_export_limit_w={limit_w}"));
+        }
+        out.push(')');
+        out
     }
 }
 

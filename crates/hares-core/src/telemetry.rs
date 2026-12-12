@@ -111,6 +111,12 @@ impl DwellingTelemetry {
     /// Verifies that the per-equipment electric power sum matches the
     /// solver's total within `max(0.001, 1e-6 * |total|)` (a 1 mW floor).
     ///
+    /// The caller supplies the equipment sum at the solver's load scale: the
+    /// solver scales the aggregate premise load by the voltage-dependent ZIP
+    /// factor, so `run_timestep` applies the same factor to the load portion
+    /// of the per-equipment sum before calling here (the identity at the
+    /// constant-power default, `z == 1.0`).
+    ///
     /// Raised from `run_timestep` (where the inputs are computed) in every
     /// build profile: a mismatch is a physics violation and fails the step
     /// with a typed error.

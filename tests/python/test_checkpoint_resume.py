@@ -127,3 +127,72 @@ class TestCheckpointResume:
         b = resumed_result.reports[0]
         assert a.rows == b.rows
         assert a.batches_delivered == b.batches_delivered
+
+
+def _build_hybrid_dwelling():
+    """The base dwelling with a runtime DC-coupled hybrid battery: the
+    checkpoint must carry its pack SOC and Kimber soiling state across the
+    save/load boundary."""
+    from conftest import make_dwelling, make_hybrid_battery, reports_for
+
+    from hares import GridServiceConfig
+
+    cfg = SimulationConfig(
+        start_time="2019-07-01T06:00:00",
+        duration=86400,
+        time_res=3600,
+        master_seed=0,
+        metrics=True,
+        reports=reports_for(0),
+        grid=GridServiceConfig(site_export_limit_w=0.0),
+    )
+    dw = make_dwelling(sim_config=cfg)
+    dw.add_battery(
+        make_hybrid_battery(
+            "Hybrid",
+            capacity_w=8000.0,
+            bms_mode={
+                "SelfConsumption": {
+                    "min_soc": 0.1,
+                    "max_soc": 1.0,
+                    "solar_only_charging": False,
+                }
+            },
+            initial_soc=0.0,
+            min_soc=0.0,
+            soiling={
+                "rain_accum_period_s": 86400.0,
+                "cleaning_threshold_m": 0.006,
+                "soiling_loss_rate_per_s": 1.736e-8,
+                "grace_period_s": 0.0,
+                "max_soiling": 0.3,
+                "initial_soiling": 0.0,
+            },
+        )
+    )
+    return dw
+
+
+def _hybrid_state(dw):
+    telemetry = next(eq for eq in dw.equipment() if eq.name == "Hybrid").telemetry()
+    return float(telemetry["soc"]), float(telemetry["soiling_ratio"])
+
+
+class TestHybridBatteryCheckpointResume:
+    def test_hybrid_state_round_trips_across_a_checkpoint(self):
+        continuous = _build_hybrid_dwelling()
+        for _ in range(6):
+            continuous.step()
+        soc, soiling_ratio = _hybrid_state(continuous)
+        assert soc > 0.0, "the pack must store solar charge before the checkpoint"
+        assert soiling_ratio < 1.0, "the array must accumulate soiling before the checkpoint"
+        state = bytes(continuous.save_state())
+
+        resumed = _build_hybrid_dwelling()
+        resumed.load_state(state)
+
+        for _ in range(6):
+            continuous_step = continuous.step()
+            resumed_step = resumed.step()
+            assert resumed_step["net_electric_power_w"] == continuous_step["net_electric_power_w"]
+            assert _hybrid_state(resumed) == _hybrid_state(continuous)

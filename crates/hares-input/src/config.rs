@@ -257,9 +257,9 @@ impl ScheduleDiversity {
     }
 }
 
-/// The declared grid service: the nominal frequency and baseline voltage
-/// of the utility the simulation is connected to, and the residential
-/// electrical service topology of the connection.
+/// The declared grid service: the nominal frequency, baseline voltage,
+/// residential electrical service topology, and optional whole-site export
+/// ceiling of the utility connection.
 ///
 /// This is the single source of truth for the service's nominal
 /// frequency: [`hares_types::GridState::nominal_frequency_hz`] carries it
@@ -287,6 +287,12 @@ pub struct GridServiceConfig {
     /// default. Default: `None`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service: Option<ElectricalService>,
+    /// Declared site-level active-power export ceiling (W), the
+    /// grid-connection agreement's limit on the whole premise's net export.
+    /// `Some(0.0)` is strict zero-export; `None` leaves the site uncapped.
+    /// A DC-coupled hybrid still uses the coordinated pipeline when this is
+    /// `None`. Default: `None`.
+    pub site_export_limit_w: Option<f64>,
 }
 
 impl Default for GridServiceConfig {
@@ -295,6 +301,7 @@ impl Default for GridServiceConfig {
             frequency_hz: 60.0,
             voltage_pu: 1.0,
             service: None,
+            site_export_limit_w: None,
         }
     }
 }
@@ -308,8 +315,9 @@ impl GridServiceConfig {
     ///
     /// A `frequency_hz` that is not exactly 50.0 or 60.0 Hz (the IEC 60038
     /// nominal services), a `voltage_pu` that is not finite and in
-    /// `[0.5, 1.5]` pu, or a declared `service` that fails
-    /// [`ElectricalService::validate`].
+    /// `[0.5, 1.5]` pu, a declared `service` that fails
+    /// [`ElectricalService::validate`], or a site export limit that is
+    /// negative or non-finite.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.frequency_hz != 50.0 && self.frequency_hz != 60.0 {
             return Err(ConfigError::Validation(format!(
@@ -330,6 +338,14 @@ impl GridServiceConfig {
             service
                 .validate()
                 .map_err(|err| ConfigError::Validation(err.to_string()))?;
+        }
+        if let Some(limit_w) = self.site_export_limit_w
+            && !(limit_w.is_finite() && limit_w >= 0.0)
+        {
+            return Err(ConfigError::Validation(format!(
+                "simulation.grid.site_export_limit_w must be finite and non-negative (W) \
+                 (0.0 is strict zero-export), got {limit_w}"
+            )));
         }
         Ok(())
     }
@@ -1790,6 +1806,7 @@ voltage_pu = 0.96
                 frequency_hz: 50.0,
                 voltage_pu: 0.96,
                 service: None,
+                site_export_limit_w: None,
             }
         );
         let serialized = cfg.to_toml().expect("serialize the config");
@@ -1843,6 +1860,7 @@ voltage_pu = 0.96
                     frequency_hz,
                     voltage_pu,
                     service: None,
+                    site_export_limit_w: None,
                 };
                 cfg.validate().unwrap_or_else(|err| {
                     panic!("{frequency_hz} Hz at {voltage_pu} pu is in contract: {err}")

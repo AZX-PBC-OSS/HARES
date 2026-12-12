@@ -300,3 +300,97 @@ fn a_bifacial_and_a_monofacial_pv_build_one_catalogue_without_conflict() {
         }
     }
 }
+
+/// The base-pv-battery sample dwelling with the given typed overrides: the
+/// sample carries two standalone PV systems and one AC-coupled battery, so
+/// a `dc_pv` override on the battery makes a mixed roster.
+fn base_pv_battery_dwelling(overrides: serde_json::Value) -> Dwelling {
+    let root = repo_root();
+    Dwelling::from_config(DwellingConfig {
+        hpxml: InputSource::Path(
+            root.join("tests/fixtures/hpxml/ochre_samples/base-pv-battery.xml"),
+        ),
+        schedule: Some(InputSource::Path(
+            root.join("data/examples/BEopt_example_schedule.csv"),
+        )),
+        weather: WeatherInput::Path(
+            root.join("data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
+        ),
+        defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
+        settings: DwellingSettings::new(sim_config(), Some(overrides), 1, None),
+    })
+    .expect("the base-pv-battery dwelling builds")
+}
+
+/// A hybrid battery whose DC array carries the same active optics as the
+/// standalone PV override below, so both declare `IAM_FACTOR` and
+/// `REAR_IRRADIANCE_W_M2`.
+fn hybrid_optics_override() -> serde_json::Value {
+    json!({
+        "PV": {
+            "iam": {"model": "martin_ruiz"},
+            "bifacial": {"model": "opposite_surface", "bifaciality_factor": 0.8}
+        },
+        "Battery": {
+            "bms_mode": {
+                "SelfConsumption": {
+                    "min_soc": 0.1,
+                    "max_soc": 0.95,
+                    "solar_only_charging": false
+                }
+            },
+            "dc_pv": {
+                "capacity_w": 3000.0,
+                "tilt_deg": 20.0,
+                "azimuth_deg": 90.0,
+                "iam": {"model": "martin_ruiz"},
+                "bifacial": {"model": "opposite_surface", "bifaciality_factor": 0.8}
+            },
+            "inverter_ac_limit_w": 5000.0
+        }
+    })
+}
+
+/// A hybrid battery with active IAM and bifacial optics coexists with the
+/// sample's two standalone PV systems in one catalogue: the shared keys
+/// declare identically, so assembly succeeds with zero
+/// `CatalogueError::DeclarationConflict`, and both the PV and hybrid
+/// publish the conditional optical channels.
+#[test]
+fn hybrid_and_standalone_pv_build_one_catalogue_without_conflict() {
+    let mut dwelling = base_pv_battery_dwelling(hybrid_optics_override());
+    // Assembly already built the catalogue over the mixed roster; a
+    // declaration conflict would have failed `from_config`.
+    let catalogue = dwelling.catalogue();
+    assert!(
+        catalogue
+            .variables()
+            .iter()
+            .any(|v| v.name.as_ref() == "PV End Use Electric Power (kW)"),
+        "the mixed roster still emits the shared PV end-use column"
+    );
+
+    for _ in 0..4 {
+        dwelling.step().expect("the mixed-optics dwelling steps");
+    }
+    let battery = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Battery")
+        .expect("the dwelling carries its battery")
+        .as_ref();
+    assert!(
+        battery.telemetry().get(tk::IAM_FACTOR).is_some(),
+        "the hybrid publishes its IAM channel beside the standalone PV"
+    );
+    assert!(
+        battery.telemetry().get(tk::REAR_IRRADIANCE_W_M2).is_some(),
+        "the hybrid publishes its rear-irradiance channel beside the standalone PV"
+    );
+    // The hybrid never overwrites the battery's own cell temperature with
+    // the PV module temperature.
+    assert!(
+        battery.telemetry().get(tk::CELL_TEMP_C).is_some(),
+        "the hybrid keeps its own CELL_TEMP_C channel"
+    );
+}

@@ -288,6 +288,11 @@ pub struct CatalogueEquipment {
     /// The equipment's typed telemetry declarations
     /// (`descriptor().telemetry_fields`).
     pub telemetry: Vec<TelemetryField>,
+    /// Whether the equipment integrates a DC-coupled PV array behind its own
+    /// AC inverter. A hybrid battery owns the PV end-use aggregate for its
+    /// array, so the catalogue emits `"PV End Use Electric Power (kW)"` for
+    /// a hybrid-only home that carries no standalone PV equipment.
+    pub has_integrated_dc_pv: bool,
 }
 
 /// One actor's catalogue input: its registered name and typed declarations.
@@ -653,6 +658,10 @@ pub fn build_catalogue(input: &CatalogueInput) -> Result<Catalogue, CatalogueErr
     // order. The rollup groups by the descriptor's end use, never the
     // name string.
     let mut seen_end_uses: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    // The first hybrid battery owns the PV end-use aggregate for its
+    // integrated DC array: no standalone PV equipment is on the roster of a
+    // hybrid-only home, so the column is emitted from the battery's id.
+    let mut hybrid_id: Option<EquipmentId> = None;
     for eq in &input.equipment {
         let end_use = eq.end_use.clone();
         tracing::debug!(
@@ -660,12 +669,32 @@ pub fn build_catalogue(input: &CatalogueInput) -> Result<Catalogue, CatalogueErr
             end_use = %end_use.as_str(),
             "equipment end use at catalogue build"
         );
+        if eq.has_integrated_dc_pv && hybrid_id.is_none() {
+            hybrid_id = Some(eq.id);
+        }
         if seen_end_uses.insert(end_use.display_name().to_string()) {
             let name = end_use_electric_power_column(&end_use);
             push_traced(
                 &mut defs,
                 &mut tags,
                 variable_for(END_USE_AGGREGATE_VARIABLE.clone(), &name, eq.id),
+                1,
+                false,
+            )?;
+        }
+    }
+    // A hybrid battery's integrated DC array produces the PV end-use
+    // aggregate even though no standalone PV equipment carries it, so a
+    // hybrid-only home still reports its utilized solar. A standalone PV
+    // already emitted the column above, so the set keeps it single.
+    if let Some(id) = hybrid_id {
+        let pv = EndUse::PV;
+        if seen_end_uses.insert(pv.display_name().to_string()) {
+            let name = end_use_electric_power_column(&pv);
+            push_traced(
+                &mut defs,
+                &mut tags,
+                variable_for(END_USE_AGGREGATE_VARIABLE.clone(), &name, id),
                 1,
                 false,
             )?;
@@ -2882,6 +2911,7 @@ pub fn build_schema_for_specs(
                     end_use,
                     core_capabilities,
                     telemetry,
+                    has_integrated_dc_pv: false,
                 }
             })
             .collect(),

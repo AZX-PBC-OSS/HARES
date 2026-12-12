@@ -35,7 +35,10 @@ use serde::{Deserialize, Serialize};
 use hares_physics::constants::CP_LIQUID_WATER_J_KG_K;
 
 use crate::config::EquipmentTypedConfig;
-use crate::{Equipment, EquipmentConfig, EquipmentRegistry, load_versioned, try_save_versioned};
+use crate::{
+    Equipment, EquipmentConfig, EquipmentRegistry, EquipmentSiteExportAllowances, load_versioned,
+    try_save_versioned,
+};
 
 // ---------------------------------------------------------------------------
 // Typed config
@@ -840,6 +843,18 @@ pub struct Generator {
     delta_w_per_s: f64,
     grid_import_limit_w: f64,
     export_limit_w: f64,
+    /// The site coordinator's ephemeral total-output cap for this step (W,
+    /// positive; `+inf` when uncapped): the remaining generation the site can
+    /// accept before its net export reaches the declared limit, including the
+    /// load the generator may serve. Composed with the generator's own
+    /// control by `min` without mutating it. Ephemeral runtime scratch, never
+    /// checkpointed.
+    site_export_allowance_w: f64,
+    /// The site coordinator's ZIP-adjusted local net for this step (W), or
+    /// `None` to read the live port net. See
+    /// [`EquipmentSiteExportAllowances::local_net_w`]. Ephemeral runtime
+    /// scratch, never checkpointed.
+    local_net_w: Option<f64>,
 
     // CHP fluid port (active when eta_thermal > 0.0 and loop_id is configured)
     chp_loop_id: Option<LoopId>,
@@ -1020,6 +1035,8 @@ impl Generator {
                 .as_ref()
                 .and_then(|c| c.export_limit_w)
                 .unwrap_or(DEFAULT_EXPORT_LIMIT_W),
+            site_export_allowance_w: f64::INFINITY,
+            local_net_w: None,
             chp_loop_id,
             flow_rate_kg_s: typed
                 .as_ref()
@@ -1192,6 +1209,10 @@ impl Generator {
         self.delta_w_per_s = c.delta_w_per_s.unwrap_or(self.delta_w_per_s);
         self.grid_import_limit_w = c.grid_import_limit_w.unwrap_or(self.grid_import_limit_w);
         self.export_limit_w = c.export_limit_w.unwrap_or(self.export_limit_w);
+        // Re-initialization drops any coordinated-site scratch from a prior
+        // step; it is per-step runtime state, never config.
+        self.site_export_allowance_w = f64::INFINITY;
+        self.local_net_w = None;
         self.flow_rate_kg_s = c.flow_rate_kg_s.unwrap_or(self.flow_rate_kg_s);
         self.supply_temp_c = c.supply_temp_c.unwrap_or(self.supply_temp_c);
         self.return_temp_c = c.return_temp_c.unwrap_or(self.return_temp_c);
@@ -1281,6 +1302,28 @@ impl Equipment for Generator {
         self.init_typed(config)
     }
 
+    fn set_site_export_allowances(
+        &mut self,
+        allowances: EquipmentSiteExportAllowances,
+    ) -> crate::Result<()> {
+        let budget_w = allowances.max_ac_export_w;
+        if budget_w.is_nan() || budget_w < 0.0 {
+            return Err(HaresError::Control(format!(
+                "generator site export allowance must be non-negative or +inf, got {budget_w}"
+            )));
+        }
+        if let Some(local_net_w) = allowances.local_net_w
+            && !local_net_w.is_finite()
+        {
+            return Err(HaresError::Control(format!(
+                "generator site local net must be finite, got {local_net_w}"
+            )));
+        }
+        self.site_export_allowance_w = budget_w;
+        self.local_net_w = allowances.local_net_w;
+        Ok(())
+    }
+
     fn island_source_available(&self) -> bool {
         // A generator islands the home whenever it is grid-forming AND
         // enabled: either self-consumption control is active (it will pick
@@ -1323,9 +1366,27 @@ impl Equipment for Generator {
         }
 
         // Read Stage 1 accumulated net load (load + any earlier generation).
-        let net_load_w = ports.electrical.net_active_w();
+        // The coordinator's ZIP-adjusted net is preferred when present so
+        // the self-consumption target tracks the premise's metered load.
+        let net_load_w = self
+            .local_net_w
+            .take()
+            .unwrap_or_else(|| ports.electrical.net_active_w());
+        let site_export_allowance_w =
+            std::mem::replace(&mut self.site_export_allowance_w, f64::INFINITY);
 
         let unconstrained_w = self.determine_target_w(net_load_w, env.grid.grid_outage());
+        // The coordinated site budget is the total generation the site may
+        // still accept before its net export reaches the allowance, so the
+        // generator's output is capped directly by it (the cap already
+        // accounts for the load the generator may serve). The default `+inf`
+        // allowance leaves the equipment's own control untouched. Taking the
+        // fields above consumes the allowance after this one step.
+        let unconstrained_w = if site_export_allowance_w.is_finite() {
+            unconstrained_w.min(site_export_allowance_w.max(0.0))
+        } else {
+            unconstrained_w
+        };
         // Ramp rate only constrains power increases (OCHRE Generator.py:129).
         // Flag is true only when ramping up and the increase exceeds the limit.
         let ramp_delta = unconstrained_w - self.current_power_w;
@@ -2058,6 +2119,10 @@ impl Equipment for Generator {
             },
             performance: CorePerformance::default(),
         };
+        // A restore lands on a fresh step boundary; any coordinated-site
+        // scratch is per-step runtime state and must not survive it.
+        self.site_export_allowance_w = f64::INFINITY;
+        self.local_net_w = None;
 
         Ok(())
     }
@@ -3443,6 +3508,109 @@ mod tests {
             .unwrap();
         assert!(generator.current_power_w < IDLE_W_THRESHOLD);
         assert_eq!(generator.mode, OperatingMode::Off);
+    }
+
+    #[test]
+    fn site_export_allowance_caps_generator_output() {
+        // The allowance is the site's remaining total generation: a 2 kW load
+        // with a 3 kW allowance may serve the load and export 1 kW, so the
+        // 6 kW setpoint is clamped to 3 kW.
+        let config = gen_config(&[(KEY_DELTA_W_PER_S, 100000.0.into())]);
+        let mut generator = Generator::new(config.clone(), GeneratorKind::GasGenerator);
+        generator.init(&config, &base_env()).unwrap();
+        generator
+            .apply_control(&ControlSignal::PowerSetpoint {
+                active_power_w: 6000.0,
+                reactive_power_var: None,
+                min_soc: None,
+                max_soc: None,
+            })
+            .expect("power setpoint");
+        generator
+            .set_site_export_allowances(crate::EquipmentSiteExportAllowances {
+                max_ac_export_w: 3000.0,
+                ..Default::default()
+            })
+            .expect("site allowance");
+
+        let mut slots = ports_for(&generator);
+        slots.electrical.load_power_w = 2000.0;
+        generator
+            .step(&base_env(), Duration::from_secs(1), &mut slots)
+            .unwrap();
+        assert!(
+            (generator.current_power_w - 3000.0).abs() < 1e-6,
+            "got {}",
+            generator.current_power_w
+        );
+        assert!(
+            (slots.electrical.net_active_w() + 1000.0).abs() < 1e-6,
+            "the export is the allowance minus the served load: {}",
+            slots.electrical.net_active_w()
+        );
+
+        // A zero allowance blocks generation entirely.
+        generator
+            .set_site_export_allowances(crate::EquipmentSiteExportAllowances {
+                max_ac_export_w: 0.0,
+                ..Default::default()
+            })
+            .expect("zero site allowance");
+        let mut blocked = ports_for(&generator);
+        blocked.electrical.load_power_w = 2000.0;
+        generator
+            .step(&base_env(), Duration::from_secs(1), &mut blocked)
+            .unwrap();
+        assert!(
+            generator.current_power_w < IDLE_W_THRESHOLD,
+            "a zero allowance must block generation: {}",
+            generator.current_power_w
+        );
+
+        // Both allowances were consumed by their steps. With no further
+        // coordinator write, the persistent 6 kW setpoint is available again.
+        let mut following = ports_for(&generator);
+        following.electrical.load_power_w = 2000.0;
+        generator
+            .step(&base_env(), Duration::from_secs(1), &mut following)
+            .unwrap();
+        assert!(
+            (generator.current_power_w - 6000.0).abs() < 1e-6,
+            "the one-step allowance must not suppress later output: {}",
+            generator.current_power_w
+        );
+    }
+
+    #[test]
+    fn local_net_bounds_generator_self_consumption_to_the_metred_load() {
+        // Self-consumption serves the load above the import limit. The
+        // coordinator's ZIP-adjusted local net (1.8 kW) sets that target, not
+        // the raw 2 kW port load: with a 500 W import limit the generator
+        // outputs 1.3 kW, leaving the 200 W ZIP gap as import.
+        let config = gen_config(&[
+            (KEY_GRID_IMPORT_LIMIT_W, 500.0.into()),
+            (KEY_EXPORT_LIMIT_W, 0.0.into()),
+            (KEY_DELTA_W_PER_S, 100000.0.into()),
+        ]);
+        let mut generator = Generator::new(config.clone(), GeneratorKind::GasGenerator);
+        generator.init(&config, &base_env()).unwrap();
+        generator
+            .set_site_export_allowances(crate::EquipmentSiteExportAllowances {
+                local_net_w: Some(1800.0),
+                ..Default::default()
+            })
+            .expect("site allowance");
+
+        let mut slots = ports_for(&generator);
+        slots.electrical.load_power_w = 2000.0;
+        generator
+            .step(&base_env(), Duration::from_secs(1), &mut slots)
+            .unwrap();
+        assert!(
+            (generator.current_power_w - 1300.0).abs() < 1e-6,
+            "the target is the metered net minus the import limit, got {}",
+            generator.current_power_w
+        );
     }
 
     #[test]

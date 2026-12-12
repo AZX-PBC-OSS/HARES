@@ -215,7 +215,8 @@ pub struct PyBattery {
     #[pyo3(get)]
     pub power_factor: Option<f64>,
     /// Inverter apparent-power rating [VA]. When `None`, defaults to
-    /// `max(max_charge_w, max_discharge_w)` at init time. Caps
+    /// `inverter_ac_limit_w` for a hybrid and to
+    /// `max(max_charge_w, max_discharge_w)` otherwise. Caps
     /// `|Q| ≤ sqrt(S² − P²)` (active-power priority).
     #[pyo3(get)]
     pub inverter_capacity_va: Option<f64>,
@@ -253,9 +254,83 @@ pub struct PyBattery {
     /// `overrides`, deserialized into the typed settings at the
     /// Python→JSON boundary. `None` leaves the layer unconfigured.
     pub der_1547: Option<hares_equipment::Der1547Settings>,
+    /// The nested DC-coupled PV block: the DC-side array, geometry,
+    /// soiling, shading, incidence-angle and bifacial fields, validated at
+    /// construction so an unknown or AC-only key fails at `Battery(...)`.
+    /// `None` leaves the battery AC-coupled.
+    pub dc_pv: Option<hares_equipment::pv::DcPvConfig>,
+    /// The shared inverter's AC active-power limit [W]; required positive
+    /// when `dc_pv` is set and rejected on an AC-coupled battery.
+    #[pyo3(get)]
+    pub inverter_ac_limit_w: Option<f64>,
+    /// The PV DC to battery cell DC/DC efficiency, in (0, 1]. Defaults to
+    /// 0.99 when `dc_pv` is set.
+    #[pyo3(get)]
+    pub dc_dc_efficiency: Option<f64>,
+    /// Whether the battery inverter can form an island bus during a utility
+    /// outage. `None` (the default) is grid-forming.
+    #[pyo3(get)]
+    pub grid_forming: Option<bool>,
+    /// The declared BMS control, canonicalized to text: a bare variant
+    /// identifier (`"Manual"`) or a typed mode object serialized to JSON.
+    pub bms_mode: Option<String>,
+    /// The declared grid-export rule, canonicalized to text (e.g.
+    /// `"SolarOnly"`, `"Unrestricted"`, `"Disabled"`).
+    pub grid_export_rule: Option<String>,
 }
 
 impl PyBattery {
+    /// Build the typed `BatteryConfig` shared by construction-time validation
+    /// and dwelling attachment so both boundaries enforce identical invariants.
+    pub(crate) fn to_battery_config(&self) -> hares_equipment::BatteryConfig {
+        hares_equipment::BatteryConfig {
+            equipment_id: None,
+            zone_id: None,
+            capacity_j: self.capacity_j,
+            max_charge_w: self.max_charge_w.unwrap_or(5000.0),
+            max_discharge_w: self.max_discharge_w.unwrap_or(5000.0),
+            power_factor: self.power_factor,
+            inverter_capacity_va: self.inverter_capacity_va,
+            n_series: self.n_series,
+            n_parallel: self.n_parallel,
+            ah_cell: None,
+            v_cell: None,
+            cell_resistance_ohm: self.cell_resistance_ohm,
+            pack_voltage_v: None,
+            chemistry: self.chemistry.map(|c| {
+                hares_types::BatteryChemistry::from(c)
+                    .as_config_str()
+                    .to_string()
+            }),
+            standby_power_w: self.standby_power_w,
+            self_discharge_pct_per_day: self.self_discharge_pct_per_day,
+            min_soc: self.min_soc,
+            max_soc: self.max_soc,
+            initial_soc: self.initial_soc,
+            initial_cell_temp_c: None,
+            import_limit_w: self.import_limit_w,
+            export_limit_w: self.export_limit_w,
+            dc_pv: self.dc_pv.clone(),
+            inverter_ac_limit_w: self.inverter_ac_limit_w,
+            dc_dc_efficiency: self.dc_dc_efficiency,
+            heater_power_w: self.heater_power_w,
+            heater_threshold_c: self.heater_threshold_c,
+            min_discharge_temp_c: None,
+            full_power_temp_c: self.full_power_temp_c,
+            min_charge_temp_c: self.min_charge_temp_c,
+            cell_thermal_mass_j_per_k: self.cell_thermal_mass_j_per_k,
+            cell_ua_w_per_k: self.cell_ua_w_per_k,
+            inverter_efficiency: self.inverter_efficiency,
+            charge_efficiency: self.charge_efficiency,
+            discharge_efficiency: self.discharge_efficiency,
+            bms_mode: self.bms_mode.clone(),
+            grid_export_rule: self.grid_export_rule.clone(),
+            grid_forming: self.grid_forming,
+            min_dwell_steps: 0,
+            der_1547: self.der_1547.clone(),
+        }
+    }
+
     fn from_spec(spec: &BatterySpec) -> Self {
         let eta = spec.round_trip_efficiency.sqrt();
         Self {
@@ -289,6 +364,12 @@ impl PyBattery {
             ocv_table: None,
             u_neg_table: None,
             der_1547: None,
+            dc_pv: None,
+            inverter_ac_limit_w: None,
+            dc_dc_efficiency: None,
+            grid_forming: None,
+            bms_mode: None,
+            grid_export_rule: None,
         }
     }
 }
@@ -328,6 +409,12 @@ impl PyBattery {
         ocv_table=None,
         uneg_table=None,
         der_1547=None,
+        dc_pv=None,
+        inverter_ac_limit_w=None,
+        dc_dc_efficiency=None,
+        grid_forming=None,
+        bms_mode=None,
+        grid_export_rule=None,
         **unexpected,
     ))]
     // PyO3 #[new] constructor must match the Python API parameter list.
@@ -364,9 +451,27 @@ impl PyBattery {
         ocv_table: Option<&Bound<'_, PyAny>>,
         uneg_table: Option<&Bound<'_, PyAny>>,
         der_1547: Option<&Bound<'_, PyAny>>,
+        dc_pv: Option<&Bound<'_, PyAny>>,
+        inverter_ac_limit_w: Option<f64>,
+        dc_dc_efficiency: Option<f64>,
+        grid_forming: Option<bool>,
+        bms_mode: Option<&Bound<'_, PyAny>>,
+        grid_export_rule: Option<&Bound<'_, PyAny>>,
         unexpected: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         crate::utils::check_equipment_unexpected_kwargs("Battery", "BatteryConfig", unexpected)?;
+        // The nested DC-coupled block crosses the Python->JSON boundary with
+        // standalone `PvSoilingConfig` normalization so users can pass either
+        // the user-facing `PvSoilingConfig` spelling or SI `SoilingConfig`
+        // keys; all hybrid and battery invariants are enforced once via
+        // `BatteryConfig::validate` below.
+        let dc_pv = dc_pv.map(dc_pv_from_py).transpose()?;
+        let bms_mode = bms_mode
+            .map(|obj| battery_control_text(obj, "bms_mode", true))
+            .transpose()?;
+        let grid_export_rule = grid_export_rule
+            .map(|obj| battery_control_text(obj, "grid_export_rule", false))
+            .transpose()?;
         let der_1547 = match der_1547 {
             Some(obj) => {
                 let value = crate::utils::python_to_json_value(obj)?;
@@ -389,8 +494,14 @@ impl PyBattery {
             Some(obj) => Some(extract_u_neg_table(py, obj)?),
             None => None,
         };
-        Ok(Self {
+        let battery = Self {
             der_1547,
+            dc_pv,
+            inverter_ac_limit_w,
+            dc_dc_efficiency,
+            grid_forming,
+            bms_mode,
+            grid_export_rule,
             name,
             capacity_j,
             max_charge_w,
@@ -420,7 +531,12 @@ impl PyBattery {
             charging_curve_lut: lut,
             ocv_table: ocv,
             u_neg_table: u_neg,
-        })
+        };
+        battery
+            .to_battery_config()
+            .validate()
+            .map_err(crate::py_dwelling::to_py_err_display)?;
+        Ok(battery)
     }
 
     #[staticmethod]
@@ -492,6 +608,35 @@ impl PyBattery {
     #[staticmethod]
     fn lg_resu10h() -> Self {
         Self::from_spec(BatteryProductId::LgResu10h.spec())
+    }
+
+    /// The nested DC-coupled PV block as its canonical SI-normalized dict
+    /// (for example user-unit soiling keys normalized to `cleaning_threshold_m`
+    /// and seconds), or `None` when the battery is AC-coupled. A fresh copy
+    /// each read.
+    #[getter]
+    fn dc_pv(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        optional_config_to_py(py, self.dc_pv.as_ref(), "dc_pv")
+    }
+
+    /// The declared BMS control as the string or dict it was built from, or
+    /// `None` when undeclared. A fresh copy each read.
+    #[getter]
+    fn bms_mode(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        self.bms_mode
+            .as_deref()
+            .map(|text| control_text_to_py(py, text))
+            .transpose()
+    }
+
+    /// The declared grid-export rule as its canonical string, or `None` when
+    /// undeclared.
+    #[getter]
+    fn grid_export_rule(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        self.grid_export_rule
+            .as_deref()
+            .map(|text| control_text_to_py(py, text))
+            .transpose()
     }
 
     fn __repr__(&self) -> String {
@@ -571,12 +716,39 @@ impl PyBattery {
         if let Some(v) = self.cell_ua_w_per_k {
             parts.push(format!("cell_ua_w_per_k={v}"));
         }
+        if let Some(dc_pv) = &self.dc_pv {
+            let text = serde_json::to_string(dc_pv).unwrap_or_default();
+            parts.push(format!("dc_pv={text}"));
+        }
+        if let Some(v) = self.inverter_ac_limit_w {
+            parts.push(format!("inverter_ac_limit_w={v}"));
+        }
+        if let Some(v) = self.dc_dc_efficiency {
+            parts.push(format!("dc_dc_efficiency={v}"));
+        }
+        if let Some(v) = self.grid_forming {
+            parts.push(format!("grid_forming={v}"));
+        }
+        if let Some(v) = &self.bms_mode {
+            parts.push(format!("bms_mode={v:?}"));
+        }
+        if let Some(v) = &self.grid_export_rule {
+            parts.push(format!("grid_export_rule={v:?}"));
+        }
         format!("Battery({})", parts.join(", "))
     }
 }
 
+const DEFAULT_SOILING_CLEANING_THRESHOLD_MM: f64 = 6.0;
+const DEFAULT_SOILING_LOSS_RATE_PER_DAY: f64 = 0.0015;
+const DEFAULT_SOILING_GRACE_PERIOD_DAYS: f64 = 14.0;
+const DEFAULT_SOILING_MAX_LOSS: f64 = 0.30;
+const DEFAULT_SOILING_INITIAL_LOSS: f64 = 0.0;
+const DEFAULT_SOILING_RAIN_ACCUM_HOURS: f64 = 24.0;
+
 #[pyclass(name = "PvSoilingConfig", from_py_object)]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct PyPvSoilingConfig {
     #[pyo3(get)]
     pub cleaning_threshold_mm: f64,
@@ -592,16 +764,114 @@ pub struct PyPvSoilingConfig {
     pub rain_accum_hours: f64,
 }
 
+impl Default for PyPvSoilingConfig {
+    fn default() -> Self {
+        Self {
+            cleaning_threshold_mm: DEFAULT_SOILING_CLEANING_THRESHOLD_MM,
+            loss_rate_per_day: DEFAULT_SOILING_LOSS_RATE_PER_DAY,
+            grace_period_days: DEFAULT_SOILING_GRACE_PERIOD_DAYS,
+            max_loss: DEFAULT_SOILING_MAX_LOSS,
+            initial_loss: DEFAULT_SOILING_INITIAL_LOSS,
+            rain_accum_hours: DEFAULT_SOILING_RAIN_ACCUM_HOURS,
+        }
+    }
+}
+
+impl PyPvSoilingConfig {
+    /// Convert user-facing soiling units (mm, per-day, days, hours) into the
+    /// engine's SI `SoilingConfig`. Shared by standalone `PV` and hybrid
+    /// `Battery(dc_pv={"soiling": ...})`.
+    pub(crate) fn to_soiling_config(&self) -> hares_equipment::pv::soiling::SoilingConfig {
+        hares_equipment::pv::soiling::SoilingConfig {
+            cleaning_threshold_m: self.cleaning_threshold_mm / 1000.0,
+            rain_accum_period_s: self.rain_accum_hours * 3600.0,
+            soiling_loss_rate_per_s: self.loss_rate_per_day / 86_400.0,
+            grace_period_s: self.grace_period_days * 86_400.0,
+            max_soiling: self.max_loss,
+            initial_soiling: self.initial_loss,
+        }
+    }
+}
+
+const PY_SOILING_KEYS: &[&str] = &[
+    "cleaning_threshold_mm",
+    "loss_rate_per_day",
+    "grace_period_days",
+    "max_loss",
+    "initial_loss",
+    "rain_accum_hours",
+];
+
+fn soiling_to_json_value(
+    cfg: &hares_equipment::pv::soiling::SoilingConfig,
+) -> PyResult<serde_json::Value> {
+    for (name, val) in [
+        ("rain_accum_period_s", cfg.rain_accum_period_s),
+        ("cleaning_threshold_m", cfg.cleaning_threshold_m),
+        ("soiling_loss_rate_per_s", cfg.soiling_loss_rate_per_s),
+        ("grace_period_s", cfg.grace_period_s),
+        ("max_soiling", cfg.max_soiling),
+        ("initial_soiling", cfg.initial_soiling),
+    ] {
+        if !val.is_finite() {
+            return Err(PyValueError::new_err(format!(
+                "dc_pv.soiling {name} must be finite, got {val}"
+            )));
+        }
+    }
+    serde_json::to_value(cfg).map_err(crate::py_dwelling::to_py_err_display)
+}
+
+fn dc_pv_soiling_from_py(obj: &Bound<'_, PyAny>) -> PyResult<serde_json::Value> {
+    if obj.is_none() {
+        return Ok(serde_json::Value::Null);
+    }
+    if let Ok(cfg) = obj.extract::<PyRef<'_, PyPvSoilingConfig>>() {
+        return soiling_to_json_value(&cfg.to_soiling_config());
+    }
+    let value = crate::utils::python_to_json_value(obj)?;
+    if let serde_json::Value::Object(ref map) = value
+        && map.keys().any(|k| PY_SOILING_KEYS.contains(&k.as_str()))
+    {
+        let parsed: PyPvSoilingConfig =
+            serde_json::from_value(value).map_err(crate::py_dwelling::to_py_err_display)?;
+        return soiling_to_json_value(&parsed.to_soiling_config());
+    }
+    Ok(value)
+}
+
+fn dc_pv_from_py(obj: &Bound<'_, PyAny>) -> PyResult<hares_equipment::pv::DcPvConfig> {
+    let value = if let Ok(dict) = obj.cast::<PyDict>() {
+        let mut map = serde_json::Map::with_capacity(dict.len());
+        for (k, v) in dict.iter() {
+            let key: String = k
+                .extract()
+                .map_err(|_| PyValueError::new_err("dc_pv dict keys must be strings"))?;
+            let json_val = if key == "soiling" {
+                dc_pv_soiling_from_py(&v)?
+            } else {
+                crate::utils::python_to_json_value(&v)?
+            };
+            map.insert(key, json_val);
+        }
+        serde_json::Value::Object(map)
+    } else {
+        crate::utils::python_to_json_value(obj)?
+    };
+    serde_json::from_value::<hares_equipment::pv::DcPvConfig>(value)
+        .map_err(crate::py_dwelling::to_py_err_display)
+}
+
 #[pymethods]
 impl PyPvSoilingConfig {
     #[new]
     #[pyo3(signature = (
-        cleaning_threshold_mm=6.0,
-        loss_rate_per_day=0.0015,
-        grace_period_days=14.0,
-        max_loss=0.30,
-        initial_loss=0.0,
-        rain_accum_hours=24.0,
+        cleaning_threshold_mm=DEFAULT_SOILING_CLEANING_THRESHOLD_MM,
+        loss_rate_per_day=DEFAULT_SOILING_LOSS_RATE_PER_DAY,
+        grace_period_days=DEFAULT_SOILING_GRACE_PERIOD_DAYS,
+        max_loss=DEFAULT_SOILING_MAX_LOSS,
+        initial_loss=DEFAULT_SOILING_INITIAL_LOSS,
+        rain_accum_hours=DEFAULT_SOILING_RAIN_ACCUM_HOURS,
     ))]
     fn new(
         cleaning_threshold_mm: f64,
@@ -629,11 +899,11 @@ impl PyPvSoilingConfig {
     }
 }
 
-/// Serialize an optional typed PV config to a fresh Python value, mapping a
+/// Serialize an optional typed config to a fresh Python value, mapping a
 /// serialization failure to a `ValueError` naming the field. Every dict getter
 /// routes through this so the copy-on-read contract and the error text have
 /// one implementation.
-fn optional_pv_config_to_py<T: serde::Serialize>(
+fn optional_config_to_py<T: serde::Serialize>(
     py: Python<'_>,
     config: Option<&T>,
     field: &str,
@@ -641,11 +911,54 @@ fn optional_pv_config_to_py<T: serde::Serialize>(
     config
         .map(|config| {
             let value = serde_json::to_value(config).map_err(|err| {
-                PyValueError::new_err(format!("PV {field} could not be serialized: {err}"))
+                PyValueError::new_err(format!("{field} config could not be serialized: {err}"))
             })?;
             crate::py_tariff::json_value_to_py(py, &value)
         })
         .transpose()
+}
+
+/// Canonicalize a battery control field (`bms_mode`, `grid_export_rule`)
+/// from its Python spelling to the text `BatteryConfig` stores. A string
+/// passes through; with `allow_object`, a typed mode object is serialized to
+/// its JSON text. Numbers, booleans and arrays name no control policy and
+/// fail here.
+fn battery_control_text(
+    obj: &Bound<'_, PyAny>,
+    field: &str,
+    allow_object: bool,
+) -> PyResult<String> {
+    if let Ok(text) = obj.extract::<String>() {
+        return Ok(text);
+    }
+    if allow_object {
+        let value = crate::utils::python_to_json_value(obj)?;
+        if matches!(value, serde_json::Value::Object(_)) {
+            return serde_json::to_string(&value).map_err(|err| {
+                PyValueError::new_err(format!("Battery {field} could not be serialized: {err}"))
+            });
+        }
+    }
+    Err(PyValueError::new_err(format!(
+        "Battery {field} must be a string{}",
+        if allow_object { " or an object" } else { "" }
+    )))
+}
+
+/// Render a stored battery control text back to its Python spelling: a typed
+/// mode object becomes the dict it was built from, a JSON string becomes its
+/// inner string, and a bare identifier stays the string.
+fn control_text_to_py(py: Python<'_>, text: &str) -> PyResult<Py<PyAny>> {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
+        match &value {
+            serde_json::Value::Object(_) => return crate::py_tariff::json_value_to_py(py, &value),
+            serde_json::Value::String(inner) => {
+                return Ok(pyo3::types::PyString::new(py, inner).into_any().unbind());
+            }
+            _ => {}
+        }
+    }
+    Ok(pyo3::types::PyString::new(py, text).into_any().unbind())
 }
 
 #[pyclass(name = "PV")]
@@ -828,28 +1141,28 @@ impl PyPv {
     /// or `None` when unshaded. A fresh copy each read.
     #[getter]
     fn shading(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        optional_pv_config_to_py(py, self.shading.as_ref(), "shading")
+        optional_config_to_py(py, self.shading.as_ref(), "shading")
     }
 
     /// The configured incidence-angle modifier as the dict it was built from,
     /// or `None` when inactive. A fresh copy each read.
     #[getter]
     fn iam(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        optional_pv_config_to_py(py, self.iam.as_ref(), "iam")
+        optional_config_to_py(py, self.iam.as_ref(), "iam")
     }
 
     /// The configured part-load inverter model as the dict it was built from,
     /// or `None` when inactive. A fresh copy each read.
     #[getter]
     fn inverter_model(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        optional_pv_config_to_py(py, self.inverter_model.as_ref(), "inverter_model")
+        optional_config_to_py(py, self.inverter_model.as_ref(), "inverter_model")
     }
 
     /// The configured bifacial rear-irradiance model as the dict it was built
     /// from, or `None` when monofacial. A fresh copy each read.
     #[getter]
     fn bifacial(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        optional_pv_config_to_py(py, self.bifacial.as_ref(), "bifacial")
+        optional_config_to_py(py, self.bifacial.as_ref(), "bifacial")
     }
 
     fn __repr__(&self) -> String {

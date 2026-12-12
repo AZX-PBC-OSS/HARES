@@ -25,6 +25,8 @@ pub enum ValueType {
     Array,
     /// A nested table described by its own type.
     Object,
+    /// Either a string identifier or a typed nested object.
+    StringOrObject,
 }
 
 /// A field's physical bounds, as the schema publishes them: an inclusive
