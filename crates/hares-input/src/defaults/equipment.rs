@@ -137,6 +137,17 @@ pub(super) fn load_zip_parameters(
         .collect())
 }
 
+/// Parse one typed PV panel specification TOML document.
+pub(super) fn parse_pv_panel_defaults(
+    path: &Path,
+    content: &str,
+) -> Result<PvPanelDefaults, DefaultsError> {
+    toml::from_str(content).map_err(|e| DefaultsError::MalformedToml {
+        path: path.to_path_buf(),
+        reason: e.to_string(),
+    })
+}
+
 /// Load typed PV panel specification TOML files from `defaults/pv/`.
 ///
 /// Each `.toml` file is deserialized into a [`PvPanelDefaults`] keyed by

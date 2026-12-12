@@ -67,7 +67,9 @@ pub use crate::hvac_rating::{
     canonicalize_cspf_ductless_vsd, canonicalize_rating,
 };
 
-use self::equipment::{load_generator_curve, load_pv_panel_defaults, load_zip_parameters};
+use self::equipment::{
+    load_generator_curve, load_pv_panel_defaults, load_zip_parameters, parse_pv_panel_defaults,
+};
 use self::hvac_curves::load_hvac_curves_dir;
 use self::multispeed::{
     HvacMultispeedIndex, downsample_indices, load_hvac_multispeed_csv, pick_stages,
@@ -231,22 +233,6 @@ impl DefaultsStore {
         store
     }
 
-    /// Load all default parameters from the given directory tree.
-    ///
-    /// Expected layout:
-    /// ```text
-    /// defaults/
-    ///   zip_parameters.toml
-    ///   hvac_cooling/
-    ///   hvac_heating/
-    ///   battery/
-    ///   envelope/
-    ///   ev/
-    ///   generator/
-    ///   loads/
-    ///   pv/
-    ///   water_heating/
-    /// ```
     /// Load all default parameters from the given directory tree.
     ///
     /// Every file the loader reads is required: a missing, unreadable or
@@ -565,24 +551,31 @@ impl DefaultsStore {
                             "pv" => {
                                 // Two loaders walk the pv directory: the
                                 // equipment defaults' tomls and the panel
-                                // specifications'. Both re-parse with the
-                                // swap, each skipping what it does not read.
-                                self.pv = merged;
-                                let panels =
-                                    load_pv_panel_defaults(base, &mut log, &toml_dir, swap)?;
+                                // specifications'. Replacing a typed panel spec
+                                // with TOML that does not deserialize into
+                                // `PvPanelDefaults` fails closed instead of
+                                // dropping the entry and letting panel
+                                // selection fall back to another spec.
                                 let key = normalize_equipment_key(
                                     &Path::new(relative)
                                         .file_stem()
                                         .unwrap_or_default()
                                         .to_string_lossy(),
                                 );
-                                let mut merged = self.pv_panel.as_ref().clone();
-                                if let Some(panel) = panels.get(&key) {
-                                    merged.insert(key, panel.clone());
-                                } else {
-                                    merged.remove(&key);
+                                let panel_override =
+                                    match parse_pv_panel_defaults(&display, content) {
+                                        Ok(panel) => Some(panel),
+                                        Err(err) if self.pv_panel.contains_key(&key) => {
+                                            return Err(err);
+                                        }
+                                        Err(_) => None,
+                                    };
+                                self.pv = merged;
+                                if let Some(panel) = panel_override {
+                                    let mut merged_panels = self.pv_panel.as_ref().clone();
+                                    merged_panels.insert(key, panel);
+                                    self.pv_panel = Arc::new(merged_panels);
                                 }
-                                self.pv_panel = Arc::new(merged);
                             }
                             "water_heating" => self.water_heating = merged,
                             _ => unreachable!("the outer match guards the directory set"),

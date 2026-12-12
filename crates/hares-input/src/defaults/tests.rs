@@ -887,3 +887,145 @@ fn swapped_single_file_loaders_read_an_absent_path() {
     .expect("a swapped generator curve loads from its content");
     assert_eq!(loaded.points.len(), 2);
 }
+
+/// Replacing a typed PV panel spec with TOML that does not deserialize into
+/// `PvPanelDefaults` fails closed through both public override entry points,
+/// instead of dropping the panel and letting default selection fall back to
+/// `premium_470`.
+#[test]
+fn overriding_pv_panel_with_missing_required_field_fails_closed() {
+    use crate::inputs::{DefaultsSource, InputSource, ParsedDefaults};
+
+    let defaults_dir = shipped_defaults_dir();
+    let source = ParsedDefaults::parse(&DefaultsSource::directory(&defaults_dir))
+        .expect("the repo defaults load");
+    let before_count = source.store().pv_panel_count();
+    let before_panel = source
+        .store()
+        .pv_panel_defaults("standard_440")
+        .expect("standard_440 loads in the base store")
+        .clone();
+    assert!(before_panel.default);
+    assert_eq!(before_panel.panel_watts, 440);
+    assert!((before_panel.panel_area_m2 - 2.1).abs() < f64::EPSILON);
+
+    // Valid generic TOML, but missing required `panel_area_m2`.
+    let invalid_panel = "name = \"Standard 440W\"\npanel_watts = 440\ndefault = true\n";
+
+    let err = source
+        .with_file(
+            "pv/standard_440.toml",
+            InputSource::Text(invalid_panel.into()),
+        )
+        .expect_err("a typed-invalid PV panel override must fail closed");
+    let message = err.to_string();
+    assert!(
+        message.contains("standard_440.toml") && message.contains("panel_area_m2"),
+        "expected error naming standard_440.toml and panel_area_m2, got: {message}"
+    );
+
+    // The source store stays intact without dropping `standard_440` or
+    // falling back to `premium_470`.
+    assert_eq!(source.store().pv_panel_count(), before_count);
+    assert_eq!(
+        source.store().pv_panel_defaults("standard_440"),
+        Some(&before_panel)
+    );
+
+    let files = BTreeMap::from([(
+        "pv/standard_440.toml".to_string(),
+        InputSource::Text(invalid_panel.into()),
+    )]);
+    let err = DefaultsStore::load_with_overrides(&defaults_dir, &files)
+        .expect_err("load_with_overrides must reject a typed-invalid PV panel override");
+    assert!(
+        matches!(
+            err,
+            DefaultsError::MalformedToml { ref path, ref reason }
+                if path.file_name().is_some_and(|name| name == "standard_440.toml")
+                    && reason.contains("panel_area_m2")
+        ),
+        "expected MalformedToml naming standard_440.toml and panel_area_m2, got: {err}"
+    );
+}
+
+/// Overriding `envelope/Envelope Materials.csv` reloads the material rows,
+/// leaves sibling envelope tables intact, and updates the defaults digest.
+#[test]
+fn overriding_envelope_materials_updates_lut_and_digest() {
+    use crate::hpxml::building::{BoundaryType, ZoneType};
+    use crate::inputs::{DefaultsSource, InputSource, ParsedDefaults};
+
+    let defaults_dir = shipped_defaults_dir();
+    let source = ParsedDefaults::parse(&DefaultsSource::directory(&defaults_dir))
+        .expect("the repo defaults load");
+    let source_store = source.store();
+    let base_lut = source_store
+        .envelope_lut()
+        .expect("the base envelope LUT loads");
+    let base_result = base_lut
+        .lookup("Adjacent Attic Wall", None, None, None, None)
+        .expect("Adjacent Attic Wall resolves in the base LUT");
+    let base_r = base_result.layers[0].resistance_m2_k_w;
+    assert!((base_r - 0.11).abs() < 1e-6);
+
+    let original = std::fs::read_to_string(defaults_dir.join("envelope/Envelope Materials.csv"))
+        .expect("the shipped Envelope Materials.csv reads");
+    let target = "Adjacent Attic Wall,Standard,,,,OSB SHEATHING 0.5 IN.,0.0127,0.115,512.64,,0.11,";
+    let updated =
+        "Adjacent Attic Wall,Standard,,,,OSB SHEATHING 0.5 IN.,0.0127,0.115,512.64,,0.99,";
+    assert!(
+        original.contains(target),
+        "expected target row in shipped Envelope Materials.csv"
+    );
+    let replacement = original.replacen(target, updated, 1);
+
+    let replaced = source
+        .with_file(
+            "envelope/Envelope Materials.csv",
+            InputSource::Text(replacement.into()),
+        )
+        .expect("the Envelope Materials override loads");
+
+    let replaced_store = replaced.store();
+    let replaced_lut = replaced_store
+        .envelope_lut()
+        .expect("the replaced envelope LUT loads");
+    let replaced_result = replaced_lut
+        .lookup("Adjacent Attic Wall", None, None, None, None)
+        .expect("Adjacent Attic Wall resolves in the replaced LUT");
+    assert!((replaced_result.layers[0].resistance_m2_k_w - 0.99).abs() < 1e-6);
+    assert_eq!(replaced_result.provenance.row.boundary_type, "Standard");
+
+    // Sibling envelope tables remain intact: boundary name resolution and
+    // construction rows still resolve.
+    assert_eq!(
+        replaced_lut.resolve_name(
+            &BoundaryType::Wall,
+            Some(&ZoneType::Conditioned),
+            Some(&ZoneType::Outdoor),
+            None,
+        ),
+        Some("Exterior Wall")
+    );
+    assert!(
+        replaced_lut
+            .lookup("Exterior Wall", Some("WoodStud"), None, None, Some(2.0))
+            .is_ok(),
+        "sibling Envelope Boundary Types.csv rows remain intact"
+    );
+
+    // The source handle's own LUT is unchanged and the defaults digest updates.
+    let source_after = source
+        .store()
+        .envelope_lut()
+        .expect("the source envelope LUT remains")
+        .lookup("Adjacent Attic Wall", None, None, None, None)
+        .expect("Adjacent Attic Wall still resolves in the source LUT");
+    assert!((source_after.layers[0].resistance_m2_k_w - base_r).abs() < 1e-6);
+    assert_ne!(
+        source.composed_digest().expect("base digest"),
+        replaced.composed_digest().expect("replaced digest"),
+        "overriding Envelope Materials.csv must update the defaults digest"
+    );
+}

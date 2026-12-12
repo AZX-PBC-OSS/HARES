@@ -16,9 +16,8 @@
 //!   `Arc<RunResult>` and the dwelling after the measured region.
 //!
 //! The without side pays nothing for the diagnostics (no schema columns,
-//! no per-step capture, no post-hoc accumulator); the with side's delta
-//! over it is the diagnostics' per-step recording cost: the zone and port
-//! reads, the frame writes, and the observe accumulator's record.
+//! no per-step capture); the with side's delta over it is the diagnostics'
+//! per-step recording cost: the zone and port reads and the frame writes.
 
 use std::time::Duration;
 

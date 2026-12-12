@@ -164,18 +164,14 @@ fn bench_invariant_cost_witness_and_rosters_hold() {
 /// The rl_episode bench's year episode runs to completion: the 8760-step
 /// bench's dwelling (the shared synthetic fixture, the shared
 /// YEAR_EPISODE_* shapes, the leap-year start 2024-01-01) steps its full
-/// 8,760-step loop without meeting the run's end. The bench was ungated
-/// in CI until the complete bench gate set ran it, and its first gated
-/// run panicked at the boundary: at a 365-day duration the
-/// typical-weather rule's Feb 29 skip leaves 8,736 steps, and the bench's
-/// 8,760th step was past the configured end (RED at the base `de259c8e`'s
-/// own probe; the fix, the 366-day duration, is in the bench). The
+/// 8,760-step loop without meeting the run's end. At a 365-day duration the
+/// typical-weather rule's Feb 29 skip leaves 8,736 steps, so the bench
+/// configures a 366-day duration to hold all 8,760 leap-year steps. The
 /// non-leap-start case starts 2023-01-01, where the run year carries no
 /// Feb 29 to skip and the same 366-day duration holds the full 8,784
 /// steps: the witness steps every one of them. The suite runs the
 /// episodes' constructions and full step loops at suite cost (about two
-/// seconds), so the boundary can never again sit outside every test's
-/// reach.
+/// seconds), so the boundary stays covered by the regular test suite.
 #[test]
 fn bench_rl_episode_year_episode_steps_to_completion() {
     let dir = tempdir().expect("bench temp dir");

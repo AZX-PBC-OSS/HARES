@@ -195,6 +195,7 @@ pub(super) fn load_water_heating_csv(
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!(
+                    target: "hares_input::defaults::water_heating",
                     path = %path.display(),
                     physical_line = csv_physical_line(e.position(), &lines, Some(b'#')),
                     error = %csv_error_cause(e.kind()),
