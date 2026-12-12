@@ -102,18 +102,8 @@ impl HvacEquipment {
 
         let fractions: &[(ZoneId, f64)] = &self.config.zone_heat_fractions;
 
-        for &(zone, fraction) in fractions {
+        let mut accumulate = |zone, fraction, effective_category| -> crate::Result<()> {
             if fraction > 0.0 {
-                // Contributions to the duct zone (and NOT the conditioned zone)
-                // are tagged DuctLoss so the thermal solver can distinguish
-                // delivered capacity from duct losses in its diagnostics.
-                let effective_category = if self.config.duct_zone_id.is_some_and(|dz| dz == zone)
-                    && Some(zone) != self.config.zone_id
-                {
-                    ThermalCategory::DuctLoss
-                } else {
-                    category
-                };
                 ports.accumulate(&PortContribution::Thermal {
                     zone,
                     sensible_gain_w: sensible_gain_w * fraction,
@@ -121,6 +111,24 @@ impl HvacEquipment {
                     latent_gain_w: latent_gain_w * fraction,
                     category: effective_category,
                 })?;
+            }
+            Ok(())
+        };
+        for &(zone, fraction) in fractions {
+            // A duct zone distinct from the served zone carries DuctLoss. When
+            // it is also the basement zone, its merged fraction includes
+            // post-DSE delivery, which must retain the caller's category.
+            if self.config.duct_zone_id.is_some_and(|dz| dz == zone)
+                && Some(zone) != self.config.zone_id
+            {
+                let duct_fraction = 1.0 - self.config.duct_dse.clamp(0.0, 1.0);
+                let delivered_fraction = fraction - duct_fraction;
+                if delivered_fraction > 0.0 {
+                    accumulate(zone, delivered_fraction, category)?;
+                }
+                accumulate(zone, duct_fraction, ThermalCategory::DuctLoss)?;
+            } else {
+                accumulate(zone, fraction, category)?;
             }
         }
         Ok(())
@@ -490,10 +498,8 @@ mod tests {
         );
     }
 
-    /// When basement_zone == duct_zone (both ZoneId(2)), the merged entry receives
-    /// the correct total watts. The entire merged contribution is tagged DuctLoss
-    /// because the zone matches duct_zone_id and is != conditioned zone. This is
-    /// accepted behavior: the watts are physically correct regardless of category.
+    /// When basement_zone == duct_zone, the merged entry receives the correct
+    /// total watts without confusing delivered basement heat with duct loss.
     #[test]
     fn basement_equals_duct_zone_write_zone_contributions() {
         use hares_types::{PortSlots, ThermalAccumulator, ThermalCategory};
@@ -506,7 +512,7 @@ mod tests {
         hvac.update_zone_heat_fractions().unwrap();
 
         // conditioned: 0.8 * 0.8 = 0.64
-        // merged zone 2: basement(0.8*0.2=0.16) + duct(0.2) = 0.36
+        // merged zone 2: basement delivery (0.8*0.2=0.16) + duct loss (0.2).
         let mut ports = PortSlots {
             thermal: vec![
                 ThermalAccumulator::new(ZoneId(1)),
@@ -532,14 +538,19 @@ mod tests {
             cond.sensible_for_category(ThermalCategory::HvacHeating)
         );
 
-        // Merged zone 2: 10000 * 0.36 = 3600 W tagged DuctLoss (because zone ==
-        // duct_zone_id and zone != conditioned_zone; the basement portion is also
-        // tagged DuctLoss since we only have one merged fraction entry).
+        // Only the 2000 W duct-loss share is DuctLoss. The 1600 W post-DSE
+        // basement delivery remains HvacHeating even though both shares occupy
+        // one merged zone-fraction entry.
         let merged = ports.thermal.iter().find(|a| a.zone == ZoneId(2)).unwrap();
         assert!(
-            (merged.sensible_for_category(ThermalCategory::DuctLoss) - 3_600.0).abs() < 1e-9,
-            "merged zone 2 must receive 3600 W as DuctLoss, got {}",
+            (merged.sensible_for_category(ThermalCategory::DuctLoss) - 2_000.0).abs() < 1e-9,
+            "merged zone 2 must receive 2000 W as DuctLoss, got {}",
             merged.sensible_for_category(ThermalCategory::DuctLoss)
+        );
+        assert!(
+            (merged.sensible_for_category(ThermalCategory::HvacHeating) - 1_600.0).abs() < 1e-9,
+            "merged zone 2 must retain 1600 W as HvacHeating, got {}",
+            merged.sensible_for_category(ThermalCategory::HvacHeating)
         );
 
         // Total watts are physically correct: 6400 + 3600 = 10000

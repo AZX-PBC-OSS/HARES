@@ -28,9 +28,17 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   diagnostic, so a garage water heater's jacket loss no longer enters the
   indoor balance. The `Duct Loss Heat Gain - Indoor (W)` frame column and
   `envelope_loads_kwh.duct_loss_kwh` keep reporting the signed
-  unconditioned duct-loss total. Ten golden manifests are re-captured;
-  the movements and the two bitwise-identical manifests are recorded in
-  the numeric log under [docs/python.md](docs/python.md).
+  unconditioned duct-loss total. When a custom HVAC configuration sends
+  post-DSE heat to a basement that is also its duct zone, those surfaces
+  now count only the actual duct-loss share rather than including the
+  basement delivery; total zone delivery is unchanged. The HVAC thermal
+  consistency check now conserves each unit's post-DSE delivery across
+  served and basement zones instead of requiring each zone to match its
+  full output, so a valid basement split no longer ends the run. A
+  mismatched unit total still fails, and errors cannot cancel across
+  units. Ten golden manifests are re-captured; the movements
+  and the two bitwise-identical manifests are recorded in the numeric log under
+  [docs/python.md](docs/python.md).
 
 - Added: the DC-coupled hybrid battery surface. `Battery(dc_pv=...,
   inverter_ac_limit_w=..., dc_dc_efficiency=..., grid_forming=...,

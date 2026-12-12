@@ -27,7 +27,7 @@ use hares_equipment::{
 use hares_input::defaults::DefaultsStore;
 use hares_input::hpxml::building::parse_building;
 use hares_input::hpxml::equipment::resolve_equipment;
-use hares_types::{EndUse, EnvironmentState, LoopId, PortType};
+use hares_types::{EndUse, EnvironmentState, LoopId, PortType, ZoneId};
 
 #[path = "../../../tests/support/tracing_capture.rs"]
 mod tracing_capture;
@@ -1011,6 +1011,10 @@ struct DuctZoneObservations {
     equipment_output_w: Vec<f64>,
     /// The run's `envelope_loads_kwh.duct_loss_kwh` (metrics were requested).
     envelope_duct_loss_kwh: f64,
+    /// The unconditioned thermal port the built ducted HVAC declares.
+    duct_zone_id: Option<ZoneId>,
+    /// Equipment-port delivery into each modeled zone over the run.
+    zone_delivered_wh: Vec<(ZoneId, f64)>,
     /// The Indoor net-sensible balance before any jacket-loss term. The
     /// garage-water-heater reporting case compares the emitted column against
     /// this direct-injection total.
@@ -1079,12 +1083,25 @@ fn observe_duct_zone_run(
         .unwrap_or_default();
 
     let mut dwelling = Dwelling::from_config(config).expect("the fixture builds a dwelling");
+    let duct_zone_id = dwelling
+        .equipment()
+        .iter()
+        .filter(|eq| {
+            let end_use = &eq.descriptor().end_use;
+            *end_use == EndUse::HVAC_HEATING || *end_use == EndUse::HVAC_COOLING
+        })
+        .flat_map(|eq| eq.ports().iter())
+        .filter(|port| port.port_type == PortType::Thermal)
+        .filter_map(|port| port.zone)
+        .find(|zone| *zone != ZoneId(1));
     let mut observations = DuctZoneObservations {
         duct_loss_w: Vec::with_capacity(hours as usize),
         served_heating_w: Vec::with_capacity(hours as usize),
         served_cooling_w: Vec::with_capacity(hours as usize),
         equipment_output_w: Vec::with_capacity(hours as usize),
         envelope_duct_loss_kwh: 0.0,
+        duct_zone_id,
+        zone_delivered_wh: Vec::new(),
         indoor_net_sensible_without_jacket_w: Vec::with_capacity(hours as usize),
         jacket_loss_w: Vec::with_capacity(hours as usize),
         duct_loss_column_w: None,
@@ -1125,6 +1142,13 @@ fn observe_duct_zone_run(
         .and_then(|metrics| metrics.envelope_loads_kwh.as_ref())
         .expect("the run requested metrics and produced envelope loads")
         .duct_loss_kwh;
+    observations.zone_delivered_wh = result
+        .health
+        .energy_closure
+        .zones
+        .iter()
+        .map(|row| (row.zone, row.delivered_end_use_wh))
+        .collect();
     if let Some(path) = &csv_path {
         observations.duct_loss_column_w = csv_column(path, "Duct Loss Heat Gain - Indoor (W)");
         observations.net_sensible_column_w =
@@ -1165,6 +1189,29 @@ fn csv_column(path: &PathBuf, name: &str) -> Option<Vec<f64>> {
 /// ResStock furnace + central AC and air-source heat pump paths.
 #[test]
 fn unconditioned_duct_zone_receives_signed_duct_loss() {
+    // Neither fixture has other equipment delivering heat into its duct
+    // zone. That zone's metered delivery must therefore equal the aggregate
+    // DuctLoss integral, not merely coexist with a nonzero total that could
+    // have landed in the conditioned zone.
+    let assert_duct_zone_delivery = |run: &DuctZoneObservations, label: &str| {
+        let duct_zone = run
+            .duct_zone_id
+            .unwrap_or_else(|| panic!("{label}: the built HVAC declares no duct-zone port"));
+        let expected_wh = run.duct_loss_w.iter().sum::<f64>();
+        let actual_wh = run
+            .zone_delivered_wh
+            .iter()
+            .find(|(zone, _)| *zone == duct_zone)
+            .map(|(_, delivered)| *delivered)
+            .unwrap_or_else(|| panic!("{label}: duct zone {duct_zone:?} has no delivery row"));
+        assert!(
+            (actual_wh - expected_wh).abs() <= 1e-9 * expected_wh.abs().max(1.0),
+            "{label}: duct zone {duct_zone:?} received {actual_wh} Wh, but the signed \
+             DuctLoss integral is {expected_wh} Wh; zone deliveries: {:?}",
+            run.zone_delivered_wh
+        );
+    };
+
     // A gas furnace + central AC with ducts in a vented attic (Michigan).
     let winter = observe_duct_zone_run("bldg0000022", "G2600350_2018.csv", -5, 1, 15, 24, None);
     let summer = observe_duct_zone_run("bldg0000022", "G2600350_2018.csv", -5, 7, 15, 24, None);
@@ -1178,6 +1225,8 @@ fn unconditioned_duct_zone_receives_signed_duct_loss() {
         "the attic duct zone must lose heat during the cooling season, got {:?}",
         summer.duct_loss_w
     );
+    assert_duct_zone_delivery(&winter, "furnace heating");
+    assert_duct_zone_delivery(&summer, "central AC cooling");
 
     // An air-source heat pump with ducts in a vented crawlspace (Oregon).
     let ashp_winter =
@@ -1194,6 +1243,8 @@ fn unconditioned_duct_zone_receives_signed_duct_loss() {
         "the crawlspace duct zone must lose heat during the cooling season, got {:?}",
         ashp_summer.duct_loss_w
     );
+    assert_duct_zone_delivery(&ashp_winter, "ASHP heating");
+    assert_duct_zone_delivery(&ashp_summer, "ASHP cooling");
 }
 
 /// The zone heat split of an HPXML-built ducted unit is the DSE split: the

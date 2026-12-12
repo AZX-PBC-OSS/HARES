@@ -790,7 +790,12 @@ Maturin builds against the Python in the active virtualenv. Verify with
   indoor-only term, so a garage water heater's jacket loss no longer
   enters the indoor balance. The `Duct Loss Heat Gain - Indoor (W)` frame
   column and `envelope_loads_kwh.duct_loss_kwh` keep carrying the signed
-  unconditioned duct-loss total.
+  unconditioned duct-loss total. A custom HVAC configuration that sends
+  post-DSE heat to a basement which is also its duct zone now keeps that
+  delivery in `HvacHeating` and counts only the actual duct-loss share in
+  `DuctLoss`, leaving total zone delivery unchanged. No golden fixture
+  uses this merged-zone configuration, so the category correction adds
+  no manifest movement.
 
 - 2026-12-11: natural ventilation is solved as a single-zone per-facade
   AirflowNetwork instead of the legacy scalar wind-and-stack estimate.

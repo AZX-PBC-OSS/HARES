@@ -4308,8 +4308,8 @@ mod tests {
         );
     }
 
-    /// End-use routing (`ByEndUse` dispatch, the per-zone HVAC grouping)
-    /// reads the descriptor before the unit's first step, so a unit whose
+    /// End-use routing (`ByEndUse` dispatch) reads the descriptor before the
+    /// unit's first step, so a unit whose
     /// first mode is cooling must already report cooling once its control
     /// has resolved, not the heating label it was constructed with.
     #[test]

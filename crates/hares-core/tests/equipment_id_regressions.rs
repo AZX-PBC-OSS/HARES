@@ -59,10 +59,13 @@ fn fixture_dir() -> PathBuf {
     project_root().join("tests/fixtures/resstock/2025.1/bldg0000007")
 }
 
-/// A home with a garage and a foundation besides the conditioned zone:
-/// environment zones no equipment declares a thermal port on.
+/// A home with a vented attic and a vented crawlspace besides the
+/// conditioned zone. The HVAC serves the conditioned zone and its
+/// crawlspace duct zone, and the water heater sits in the crawlspace, so
+/// the attic is a real environment zone with no thermal declarant at
+/// assembly.
 fn fixture_dir_with_unserved_zones() -> PathBuf {
-    project_root().join("tests/fixtures/resstock/2025.1/bldg0176227")
+    project_root().join("tests/fixtures/resstock/2025.1/bldg0000013")
 }
 
 /// Injects a 75 kWh / 11.5 kW Level-2 EV into the fixture's `<Systems>`
@@ -453,8 +456,8 @@ impl Equipment for IdentityFixtureEquipment {
         if let Some(zone) = self.thermal_port_zone {
             // InternalGain, not HvacHeating: the fixture is not HVAC equipment
             // and reports no thermal_output_w, so an HVAC-category deposit
-            // would trip the (now unconditional) per-zone thermal
-            // consistency check (a non-HVAC deposit is what it is).
+            // would trip the (now unconditional) HVAC thermal consistency
+            // check (a non-HVAC deposit is what it is).
             ports.accumulate(&hares_types::PortContribution::Thermal {
                 zone,
                 sensible_gain_w: 100.0,
