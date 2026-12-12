@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import io
 import sys
+import threading
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
@@ -1393,8 +1394,6 @@ class TestFleetResilience:
 
     def test_fleet_returns_request_order_when_buildings_finish_out_of_order(self, tmp_path: Path):
         """Building 1 finishes only after building 2; the result still starts with 1."""
-        import threading
-
         from hares.data import resstock
 
         meta = self._metadata_file(tmp_path, [1, 2, 3])
@@ -1859,6 +1858,26 @@ class TestBuildingCacheIntegrity:
         assert sha256_path(schedule_path).exists()
         assert validate_cache_integrity(hpxml_path) is True
         assert validate_cache_integrity(schedule_path) is True
+
+    def test_extraction_publishes_every_zip_member(self, tmp_path: Path):
+        """Every member of the bundle ZIP is published, not only the two the
+        building object names, so a bundle carrying extra files is unpacked whole."""
+        from hares.data.resstock import _download_and_extract_zip
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("home.xml", _minimal_hpxml("G0800130"))
+            zf.writestr("in.schedules.csv", "hour,value\n0,1.0\n")
+            zf.writestr("extra.dat", "kept\n")
+        dest_dir = tmp_path / "extracted"
+
+        with mock.patch(
+            "hares.data.resstock._download_file",
+            side_effect=_fake_download(buf.getvalue(), tmp_path),
+        ):
+            _download_and_extract_zip("https://example.com/b.zip", dest_dir)
+
+        assert (dest_dir / "extra.dat").read_text() == "kept\n"
 
     def test_cached_building_reused_when_sidecars_valid(self, tmp_path: Path):
         """fetch_resstock_building skips re-download when cached files pass SHA256."""
@@ -2636,3 +2655,545 @@ class TestResStockInputValidation:
             fetch_fleet(bad_bldg_ids, "2024.2", tmp_path, bad_upgrade_id, {1: 1.0})
 
         pool.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# 17. Concurrent building cache access and atomic extraction
+# ---------------------------------------------------------------------------
+
+
+class TestBuildingCacheConcurrency:
+    """Concurrent fetches serialise per building directory: the same scenario
+    downloads once, distinct upgrades run in parallel, a failed or cancelled
+    download releases the lock, and the lock table is empty once every fetch
+    has finished."""
+
+    def test_concurrent_same_building_and_upgrade_downloads_once(
+        self, tmp_path: Path
+    ) -> None:
+        from hares.data import resstock
+        from hares.data._checksum import validate_cache_integrity
+
+        zip_bytes = _make_zip(schedule_content="upgrade-two\n")
+        first_download_entered = threading.Event()
+        second_lock_attempted = threading.Event()
+        release_first_download = threading.Event()
+        counter_lock = threading.Lock()
+        in_flight = 0
+        max_in_flight = 0
+        lock_calls = 0
+        download_calls: list[str] = []
+
+        real_lock_path = resstock._BUILDING_LOCKS.lock_path
+
+        def counting_lock_path(path: Path):
+            nonlocal lock_calls
+            with counter_lock:
+                lock_calls += 1
+                call_number = lock_calls
+            if call_number >= 2:
+                second_lock_attempted.set()
+            return real_lock_path(path)
+
+        def download(url: str, dest: Path) -> None:
+            nonlocal in_flight, max_in_flight
+            with counter_lock:
+                in_flight += 1
+                max_in_flight = max(max_in_flight, in_flight)
+                download_calls.append(url)
+                first = len(download_calls) == 1
+            try:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(zip_bytes)
+                if first:
+                    first_download_entered.set()
+                    assert release_first_download.wait(timeout=5.0)
+            finally:
+                with counter_lock:
+                    in_flight -= 1
+
+        dummy_epw = tmp_path / "dummy.epw"
+        dummy_epw.write_text("EPW data")
+        results: list[resstock.ResStockBuilding] = []
+        errors: list[BaseException] = []
+
+        def fetch() -> None:
+            try:
+                results.append(
+                    resstock.fetch_resstock_building(
+                        1,
+                        version="2024.2",
+                        upgrade_id=2,
+                        cache_dir=tmp_path,
+                        sample_weight=1.0,
+                    )
+                )
+            except BaseException as exc:
+                errors.append(exc)
+
+        with (
+            mock.patch.object(resstock, "_download_file", side_effect=download),
+            mock.patch.object(
+                resstock._BUILDING_LOCKS, "lock_path", counting_lock_path
+            ),
+            mock.patch(
+                "hares.data.weather.get_epw_for_fips", return_value=dummy_epw
+            ),
+        ):
+            first_thread = threading.Thread(target=fetch)
+            first_thread.start()
+            assert first_download_entered.wait(timeout=5.0)
+            second_thread = threading.Thread(target=fetch)
+            second_thread.start()
+            # The second fetch reaches the per-directory lock while the first
+            # still holds it inside the download, so any second download would
+            # have to overlap the first.
+            assert second_lock_attempted.wait(timeout=5.0)
+            release_first_download.set()
+            first_thread.join(timeout=5.0)
+            second_thread.join(timeout=5.0)
+
+        assert not errors
+        assert not first_thread.is_alive()
+        assert not second_thread.is_alive()
+        assert max_in_flight == 1
+        assert len(download_calls) == 1
+        assert resstock._BUILDING_LOCKS.active_count == 0
+        assert len(results) == 2
+        expected_dir = tmp_path / "2024.2" / "upgrade=2" / "bldg0000001"
+        for building in results:
+            assert building.hpxml_path.parent == expected_dir
+            assert building.schedule_path.read_text() == "upgrade-two\n"
+            assert validate_cache_integrity(building.hpxml_path)
+            assert validate_cache_integrity(building.schedule_path)
+
+    @pytest.mark.parametrize(
+        "scenarios",
+        [
+            ((1, 0), (1, 3)),
+            ((1, 0), (2, 0)),
+        ],
+        ids=["distinct-upgrades", "distinct-buildings"],
+    )
+    def test_concurrent_distinct_cache_directories_download_in_parallel(
+        self,
+        tmp_path: Path,
+        scenarios: tuple[tuple[int, int], tuple[int, int]],
+    ) -> None:
+        from hares.data import resstock
+        from hares.data._checksum import validate_cache_integrity
+
+        cfg = resstock._version_config("2024.2")
+        zip_by_url = {
+            resstock._zip_url(cfg, bldg_id, upgrade_id): _make_zip(
+                schedule_content=f"bldg={bldg_id} upgrade={upgrade_id}\n"
+            )
+            for bldg_id, upgrade_id in scenarios
+        }
+        download_barrier = threading.Barrier(2, timeout=5.0)
+        download_calls: list[str] = []
+        calls_lock = threading.Lock()
+
+        def download(url: str, dest: Path) -> None:
+            with calls_lock:
+                download_calls.append(url)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(zip_by_url[url])
+            # Both directories must be downloading at once. A shared lock
+            # would leave the first caller waiting here until the barrier
+            # times out instead of reaching the second caller.
+            download_barrier.wait()
+
+        dummy_epw = tmp_path / "dummy.epw"
+        dummy_epw.write_text("EPW data")
+        results: dict[tuple[int, int], resstock.ResStockBuilding] = {}
+        errors: list[BaseException] = []
+        start = threading.Barrier(2, timeout=5.0)
+
+        def fetch(bldg_id: int, upgrade_id: int) -> None:
+            try:
+                start.wait()
+                results[(bldg_id, upgrade_id)] = resstock.fetch_resstock_building(
+                    bldg_id,
+                    version="2024.2",
+                    upgrade_id=upgrade_id,
+                    cache_dir=tmp_path,
+                    sample_weight=1.0,
+                )
+            except BaseException as exc:
+                errors.append(exc)
+
+        with (
+            mock.patch.object(resstock, "_download_file", side_effect=download),
+            mock.patch(
+                "hares.data.weather.get_epw_for_fips", return_value=dummy_epw
+            ),
+        ):
+            threads = [
+                threading.Thread(target=fetch, args=scenario)
+                for scenario in scenarios
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=10.0)
+
+        assert not errors
+        assert all(not thread.is_alive() for thread in threads)
+        assert resstock._BUILDING_LOCKS.active_count == 0
+        assert sorted(download_calls) == sorted(zip_by_url)
+        assert set(results) == set(scenarios)
+        for bldg_id, upgrade_id in scenarios:
+            building = results[(bldg_id, upgrade_id)]
+            assert building.schedule_path.read_text() == (
+                f"bldg={bldg_id} upgrade={upgrade_id}\n"
+            )
+            assert building.hpxml_path.parent == (
+                tmp_path
+                / "2024.2"
+                / f"upgrade={upgrade_id}"
+                / f"bldg{bldg_id:07d}"
+            )
+            assert validate_cache_integrity(building.hpxml_path)
+            assert validate_cache_integrity(building.schedule_path)
+
+    def test_failed_download_releases_the_lock_and_lets_the_next_fetch_proceed(
+        self, tmp_path: Path
+    ) -> None:
+        from hares.data import resstock
+        from hares.data._checksum import validate_cache_integrity
+
+        attempts = [0]
+
+        def download(url: str, dest: Path) -> None:
+            attempts[0] += 1
+            if attempts[0] == 1:
+                raise ConnectionError("network down")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(_make_zip(schedule_content="recovered\n"))
+
+        dummy_epw = tmp_path / "dummy.epw"
+        dummy_epw.write_text("EPW data")
+
+        with (
+            mock.patch.object(resstock, "_download_file", side_effect=download),
+            mock.patch(
+                "hares.data.weather.get_epw_for_fips", return_value=dummy_epw
+            ),
+        ):
+            with pytest.raises(ConnectionError):
+                resstock.fetch_resstock_building(
+                    1,
+                    version="2024.2",
+                    cache_dir=tmp_path,
+                    sample_weight=1.0,
+                )
+            assert resstock._BUILDING_LOCKS.active_count == 0
+            recovered = resstock.fetch_resstock_building(
+                1,
+                version="2024.2",
+                cache_dir=tmp_path,
+                sample_weight=1.0,
+            )
+
+        assert recovered.schedule_path.read_text() == "recovered\n"
+        assert validate_cache_integrity(recovered.hpxml_path)
+        assert validate_cache_integrity(recovered.schedule_path)
+
+    def test_cancelled_download_releases_the_lock(self, tmp_path: Path) -> None:
+        from hares.data import resstock
+
+        def download(url: str, dest: Path) -> None:
+            raise resstock._DownloadCancelled
+
+        with mock.patch.object(resstock, "_download_file", side_effect=download):
+            with pytest.raises(resstock._DownloadCancelled):
+                resstock.fetch_resstock_building(
+                    1,
+                    version="2024.2",
+                    cache_dir=tmp_path,
+                    sample_weight=1.0,
+                )
+
+        assert resstock._BUILDING_LOCKS.active_count == 0
+
+    def test_keyboard_interrupt_releases_the_lock_and_allows_recovery(
+        self, tmp_path: Path
+    ) -> None:
+        from hares.data import resstock
+        from hares.data._checksum import validate_cache_integrity
+
+        attempts = 0
+        weather = tmp_path / "weather.epw"
+        weather.write_text("EPW data")
+
+        def download(url: str, dest: Path) -> None:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise KeyboardInterrupt
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(_make_zip(schedule_content="recovered\n"))
+
+        with (
+            mock.patch.object(resstock, "_download_file", side_effect=download),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            resstock.fetch_resstock_building(
+                1,
+                version="2024.2",
+                cache_dir=tmp_path,
+                weather_override=weather,
+                sample_weight=1.0,
+            )
+
+        assert resstock._BUILDING_LOCKS.active_count == 0
+
+        with mock.patch.object(resstock, "_download_file", side_effect=download):
+            recovered = resstock.fetch_resstock_building(
+                1,
+                version="2024.2",
+                cache_dir=tmp_path,
+                weather_override=weather,
+                sample_weight=1.0,
+            )
+
+        assert attempts == 2
+        assert recovered.schedule_path.read_text() == "recovered\n"
+        assert validate_cache_integrity(recovered.hpxml_path)
+        assert validate_cache_integrity(recovered.schedule_path)
+        assert resstock._BUILDING_LOCKS.active_count == 0
+
+    def test_building_lock_is_released_before_the_weather_fetch(
+        self, tmp_path: Path
+    ) -> None:
+        from hares.data import resstock
+
+        def download(url: str, dest: Path) -> None:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(_make_zip())
+
+        observed_active_counts: list[int] = []
+
+        def record_weather(*args: object, **kwargs: object) -> Path:
+            observed_active_counts.append(resstock._BUILDING_LOCKS.active_count)
+            return tmp_path / "weather.epw"
+
+        with (
+            mock.patch.object(resstock, "_download_file", side_effect=download),
+            mock.patch.object(
+                resstock, "_fetch_weather_for_station", side_effect=record_weather
+            ),
+        ):
+            resstock.fetch_resstock_building(
+                1,
+                version="2024.2",
+                cache_dir=tmp_path,
+                sample_weight=1.0,
+            )
+
+        # The per-directory lock must not be held while _WEATHER_LOCK is taken.
+        assert observed_active_counts == [0]
+        assert resstock._BUILDING_LOCKS.active_count == 0
+
+    def test_corrupt_zip_exhaustion_leaves_no_partial_cache_files(
+        self, tmp_path: Path
+    ) -> None:
+        from hares.data.resstock import ZipIntegrityError, _download_and_extract_zip
+
+        dest_dir = tmp_path / "2024.2" / "upgrade=0" / "bldg0000001"
+
+        def download(url: str, dest: Path) -> None:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"not a zip file")
+
+        with (
+            mock.patch("hares.data.resstock._download_file", side_effect=download),
+            mock.patch("hares.data.resstock._wait_before_retry"),
+            pytest.raises(ZipIntegrityError),
+        ):
+            _download_and_extract_zip("https://example.com/b.zip", dest_dir)
+
+        assert not dest_dir.exists()
+
+    def test_atomic_publish_replaces_sidecars_before_payloads(
+        self, tmp_path: Path
+    ) -> None:
+        from hares.data._checksum import validate_cache_integrity
+        from hares.data.resstock import _download_and_extract_zip
+
+        zip_bytes = _make_zip()
+        dest_dir = tmp_path / "extracted"
+        original_replace = Path.replace
+
+        def recording_replace(self: Path, target: str | Path) -> Path:
+            target_path = Path(target)
+            if target_path.suffix in (".xml", ".csv"):
+                sidecar = target_path.parent / f"{target_path.name}.sha256"
+                assert sidecar.exists(), (
+                    f"payload {target_path.name} published before its sidecar"
+                )
+            return original_replace(self, target_path)
+
+        with (
+            mock.patch(
+                "hares.data.resstock._download_file",
+                side_effect=_fake_download(zip_bytes, tmp_path),
+            ),
+            mock.patch.object(Path, "replace", recording_replace),
+        ):
+            _download_and_extract_zip("https://example.com/b.zip", dest_dir)
+
+        assert not any(
+            path.name.startswith(".tmp-extract-") for path in dest_dir.iterdir()
+        )
+        assert validate_cache_integrity(dest_dir / "home.xml")
+        assert validate_cache_integrity(dest_dir / "in.schedules.csv")
+
+    @pytest.mark.parametrize(
+        "blocked_name", ["home.xml", "zz-extra.dat"], ids=["payload", "last-member"]
+    )
+    def test_publish_failure_cleans_staging_and_allows_recovery(
+        self, tmp_path: Path, blocked_name: str
+    ) -> None:
+        from hares.data import resstock
+        from hares.data._checksum import validate_cache_integrity
+
+        dest_dir = tmp_path / "2024.2" / "upgrade=0" / "bldg0000001"
+        blocked_path = dest_dir / blocked_name
+        dest_dir.mkdir(parents=True)
+        # A directory at a member's destination makes its rename fail through
+        # the real filesystem, without patching the production rename mechanism.
+        blocked_path.mkdir()
+        weather = tmp_path / "weather.epw"
+        weather.write_text("EPW data")
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("home.xml", _minimal_hpxml("G0800130"))
+            zf.writestr("in.schedules.csv", "hour,value\n0,1.0\n")
+            zf.writestr("zz-extra.dat", "kept\n")
+        zip_bytes = buf.getvalue()
+
+        with (
+            mock.patch.object(
+                resstock,
+                "_download_file",
+                side_effect=_fake_download(zip_bytes, tmp_path),
+            ),
+            pytest.raises(OSError),
+        ):
+            resstock.fetch_resstock_building(
+                1,
+                version="2024.2",
+                cache_dir=tmp_path,
+                weather_override=weather,
+                sample_weight=1.0,
+            )
+
+        assert resstock._BUILDING_LOCKS.active_count == 0
+        assert blocked_path.is_dir()
+        assert list(dest_dir.glob(".tmp-extract-*")) == []
+
+        blocked_path.rmdir()
+        with mock.patch.object(
+            resstock,
+            "_download_file",
+            side_effect=_fake_download(zip_bytes, tmp_path),
+        ) as download:
+            recovered = resstock.fetch_resstock_building(
+                1,
+                version="2024.2",
+                cache_dir=tmp_path,
+                weather_override=weather,
+                sample_weight=1.0,
+            )
+
+        assert download.call_count == 1
+        assert (dest_dir / "zz-extra.dat").read_text() == "kept\n"
+        assert validate_cache_integrity(recovered.hpxml_path)
+        assert validate_cache_integrity(recovered.schedule_path)
+        assert list(dest_dir.glob(".tmp-extract-*")) == []
+        assert resstock._BUILDING_LOCKS.active_count == 0
+
+    def test_concurrent_fleet_upgrades_share_weather_without_deadlock(
+        self, tmp_path: Path
+    ) -> None:
+        from hares.data import resstock
+
+        cfg = resstock._version_config("2024.2")
+        upgrade_ids = (0, 3, 11)
+        bldg_ids = [1, 2]
+        zip_by_url = {
+            resstock._zip_url(cfg, bldg_id, upgrade_id): _make_zip(
+                schedule_content=f"upgrade={upgrade_id} bldg={bldg_id}\n"
+            )
+            for upgrade_id in upgrade_ids
+            for bldg_id in bldg_ids
+        }
+        download_calls: list[str] = []
+        calls_lock = threading.Lock()
+
+        def download(url: str, dest: Path) -> None:
+            with calls_lock:
+                download_calls.append(url)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(zip_by_url[url])
+
+        dummy_epw = tmp_path / "dummy.epw"
+        dummy_epw.write_text("EPW data")
+        meta = tmp_path / "metadata.parquet"
+        meta.write_bytes(_make_metadata_parquet(bldg_ids))
+        results: dict[int, list[resstock.ResStockBuilding]] = {}
+        errors: list[BaseException] = []
+        start = threading.Barrier(len(upgrade_ids), timeout=5.0)
+
+        def run(upgrade_id: int) -> None:
+            start.wait()
+            try:
+                results[upgrade_id] = resstock.fetch_resstock_fleet(
+                    meta,
+                    bldg_ids=bldg_ids,
+                    version="2024.2",
+                    upgrade_id=upgrade_id,
+                    cache_dir=tmp_path,
+                )
+            except BaseException as exc:
+                errors.append(exc)
+
+        with (
+            mock.patch.object(resstock, "_download_file", side_effect=download),
+            mock.patch(
+                "hares.data.weather.get_epw_for_fips", return_value=dummy_epw
+            ),
+        ):
+            threads = [
+                threading.Thread(target=run, args=(upgrade_id,))
+                for upgrade_id in upgrade_ids
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=15.0)
+
+        assert not errors
+        assert all(not thread.is_alive() for thread in threads)
+        assert resstock._BUILDING_LOCKS.active_count == 0
+        assert sorted(url for url in download_calls if url.endswith(".zip")) == (
+            sorted(zip_by_url)
+        )
+        for upgrade_id in upgrade_ids:
+            by_id = {
+                building.bldg_id: building for building in results[upgrade_id]
+            }
+            assert set(by_id) == set(bldg_ids)
+            for bldg_id, building in by_id.items():
+                assert building.schedule_path.read_text() == (
+                    f"upgrade={upgrade_id} bldg={bldg_id}\n"
+                )
+                assert building.hpxml_path.parent == (
+                    tmp_path
+                    / "2024.2"
+                    / f"upgrade={upgrade_id}"
+                    / f"bldg{bldg_id:07d}"
+                )
+                assert building.weather_path == dummy_epw

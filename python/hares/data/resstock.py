@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import contextlib
 import contextvars
 import dataclasses
 import enum
@@ -15,6 +16,7 @@ import urllib.request
 import warnings
 import xml.etree.ElementTree as ET
 import zipfile
+from collections.abc import Generator
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -23,6 +25,9 @@ from typing_extensions import TypeIs  # typing.TypeIs is Python 3.13+
 
 from hares.data._checksum import (
     remove_cache_with_sidecar as _remove_cache_with_sidecar,
+)
+from hares.data._checksum import (
+    sha256_path as _sha256_path,
 )
 from hares.data._checksum import (
     validate_cache_integrity as _validate_cache_integrity,
@@ -40,6 +45,63 @@ if TYPE_CHECKING:
 log: logging.Logger = logging.getLogger(__name__)
 
 _WEATHER_LOCK = threading.Lock()
+
+
+@dataclasses.dataclass(slots=True)
+class _LockEntry:
+    """One path's lock together with the number of callers sharing it."""
+
+    lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
+    waiters: int = 0
+
+
+class _KeyedLocks:
+    """A bounded table of per-path locks with one entry per active path.
+
+    Callers naming the same resolved path share a lock, so overlapping cache
+    work for one building serialises while distinct buildings run in parallel.
+    An entry is deleted when its last caller releases it, so the table holds
+    only the paths with work in flight and is empty at rest.
+    """
+
+    def __init__(self) -> None:
+        self._guard: threading.Lock = threading.Lock()
+        self._entries: dict[Path, _LockEntry] = {}
+
+    @property
+    def active_count(self) -> int:
+        """Number of paths with a caller holding or waiting on their lock."""
+        with self._guard:
+            return len(self._entries)
+
+    @contextlib.contextmanager
+    def lock_path(self, path: Path) -> Generator[None]:
+        """Hold *path*'s lock for the duration of the ``with`` block.
+
+        The lock is released, and the entry deleted once no caller remains, on
+        every exit path including exceptions and cancellation.
+        """
+        key = path.resolve()
+        with self._guard:
+            entry = self._entries.get(key)
+            if entry is None:
+                entry = _LockEntry()
+                self._entries[key] = entry
+            entry.waiters += 1
+        try:
+            with entry.lock:
+                yield
+        finally:
+            with self._guard:
+                entry.waiters -= 1
+                if entry.waiters == 0:
+                    del self._entries[key]
+
+
+# Serialises the cache check, download, and extraction for one building
+# directory so overlapping fetches of the same scenario never double-download
+# or interleave writes.
+_BUILDING_LOCKS: _KeyedLocks = _KeyedLocks()
 
 # Buildings a fleet fetch downloads at once. Downloads are I/O bound, so
 # threads overlap them; the bound keeps a large fleet from opening thousands
@@ -428,11 +490,7 @@ def _download_and_extract_zip(url: str, dest_dir: Path) -> None:
                     _wait_before_retry(delay)
                     continue
                 raise
-            _extract_zip(zip_dest, dest_dir)
-            for member_name in ("home.xml", "in.schedules.csv"):
-                member_path = dest_dir / member_name
-                if member_path.exists():
-                    _write_sha256_sidecar(member_path)
+            _extract_zip_atomically(zip_dest, dest_dir)
             return
 
 
@@ -606,6 +664,44 @@ def _extract_zip_members(zf: zipfile.ZipFile, dest: Path) -> None:
         target = dest / safe_name
         with zf.open(member) as src, target.open("wb") as dst:
             dst.write(src.read())
+
+
+def _extract_zip_atomically(zip_path: Path, dest_dir: Path) -> None:
+    """Extract *zip_path* into *dest_dir* without exposing a cache-valid partial bundle.
+
+    Members are extracted and hashed in a staging directory on the same
+    filesystem as *dest_dir*, then each staged file is renamed into place.
+    Sidecars are published before their payloads, so an interruption can leave
+    at worst a payload whose sidecar is missing (a cache miss) or whose hash no
+    longer matches (detected corruption), never a payload that looks valid
+    because its sidecar was never written. The staging directory is removed on
+    both the success and error paths.
+    """
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dest_dir, prefix=".tmp-extract-") as tmp:
+        stage_dir = Path(tmp)
+        _extract_zip(zip_path, stage_dir)
+        payloads = [
+            stage_dir / name
+            for name in ("home.xml", "in.schedules.csv")
+            if (stage_dir / name).exists()
+        ]
+        for payload in payloads:
+            _write_sha256_sidecar(payload)
+        sidecar_names = {_sha256_path(payload).name for payload in payloads}
+        payload_names = {payload.name for payload in payloads}
+        staged_files = sorted(stage_dir.iterdir(), key=lambda path: path.name)
+        sidecars = [path for path in staged_files if path.name in sidecar_names]
+        remaining = [path for path in staged_files if path.name not in sidecar_names]
+        # A failed rename must not leave both cache-key payloads looking
+        # complete while another archive member is still missing.
+        publish_order = (
+            sidecars
+            + [path for path in remaining if path.name not in payload_names]
+            + [path for path in remaining if path.name in payload_names]
+        )
+        for staged in publish_order:
+            staged.replace(dest_dir / staged.name)
 
 
 def _parse_weather_station(hpxml_path: Path) -> tuple[str, str] | None:
@@ -1117,25 +1213,32 @@ def fetch_resstock_building(
     hpxml_path = bldg_dir / "home.xml"
     schedule_path = bldg_dir / "in.schedules.csv"
 
-    if (
-        hpxml_path.exists()
-        and hpxml_path.stat().st_size > 0
-        and schedule_path.exists()
-        and schedule_path.stat().st_size > 0
-    ):
-        if not (
-            _validate_cache_integrity(hpxml_path)
-            and _validate_cache_integrity(schedule_path)
+    # One lock per building directory: overlapping fetches of the same
+    # (version, upgrade_id, bldg_id) serialise here, so only the first
+    # downloads and the rest reuse its verified cache. Distinct buildings and
+    # distinct upgrades of one building lock different directories and run in
+    # parallel. The lock is released before the weather fetch below, so it is
+    # never held while _WEATHER_LOCK is acquired.
+    with _BUILDING_LOCKS.lock_path(bldg_dir):
+        if (
+            hpxml_path.exists()
+            and hpxml_path.stat().st_size > 0
+            and schedule_path.exists()
+            and schedule_path.stat().st_size > 0
         ):
-            if _checksum_failures is not None:
-                _checksum_failures[0] += 1
-            _remove_cache_with_sidecar(hpxml_path)
-            _remove_cache_with_sidecar(schedule_path)
+            if not (
+                _validate_cache_integrity(hpxml_path)
+                and _validate_cache_integrity(schedule_path)
+            ):
+                if _checksum_failures is not None:
+                    _checksum_failures[0] += 1
+                _remove_cache_with_sidecar(hpxml_path)
+                _remove_cache_with_sidecar(schedule_path)
+                url = _zip_url(cfg, validated_bldg_id, validated_upgrade_id)
+                _download_and_extract_zip(url, bldg_dir)
+        else:
             url = _zip_url(cfg, validated_bldg_id, validated_upgrade_id)
             _download_and_extract_zip(url, bldg_dir)
-    else:
-        url = _zip_url(cfg, validated_bldg_id, validated_upgrade_id)
-        _download_and_extract_zip(url, bldg_dir)
 
     if weather_override is not None:
         weather_path = weather_override
