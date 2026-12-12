@@ -9,7 +9,7 @@ and [Maturin](https://www.maturin.rs/). The resulting package is called `hares`.
 |-------|----------------|---------|
 | Rust  | 1.99+          | [rustup.rs](https://rustup.rs/) |
 | uv    | 0.11+          | `brew install uv` or [docs.astral.sh/uv](https://docs.astral.sh/uv/) |
-| Python| 3.12–3.13     | Managed by uv (see below) |
+| Python| 3.12-3.13     | Managed by uv (see below) |
 
 ## Quick start
 
@@ -85,7 +85,7 @@ alongside the Python source.
 # Rust tests
 cargo test
 
-# Python tests (fast, parallel — ~5s)
+# Python tests (fast, parallel, ~5s)
 uv run pytest
 
 # Include slow tests (ResStock fetches, PyBaMM model gen)
@@ -746,9 +746,51 @@ The extension hasn't been built yet. Run `uv run maturin develop`.
 
 **Wrong Python version**
 Maturin builds against the Python in the active virtualenv. Verify with
-`uv run python --version` — it should be 3.12.x or 3.13.x.
+`uv run python --version`: it should be 3.12.x or 3.13.x.
 
 ## Numeric changes
+
+- 2026-12-11: HPXML-built ducted HVAC now deposits its sensible duct
+  losses into the modeled unconditioned duct zone instead of discarding
+  them. The resolver's `compute_duct_config` had left `duct_zone_id` at
+  its default on both the heating and cooling arms, so a gas furnace,
+  electric furnace, central air conditioner or air-source heat pump whose
+  ducts run through an attic, garage or crawlspace dropped the signed
+  `DuctLoss` contribution (the zone ran with `duct_loss_kwh` pinned at
+  0.0) while the conditioned zone carried the full delivered load. Both
+  arms now carry the resolved zone, so the deposition reaches the duct
+  zone on the initial build and on an autosize rebuild. Ten manifests
+  move: the nine default fixtures `consumer_shape_900s`,
+  `der_pv_battery_900s`, `der_pv_battery_ev_900s`,
+  `economizer_shoulder_season`, `fleet_mixed_offset`, `full_year_hourly`,
+  `leap_year_february_900s`, `month_boundary_billing_3600s` and
+  `weather_wrap_900s`, plus the DST fixture `full_year_900s_dst`. Every
+  movement is the same in kind: `envelope_loads_kwh.duct_loss_kwh` moves
+  from 0.0 to the signed total deposited into the unconditioned zone over
+  the run, and the conditioning load moves with it. `full_year_hourly` moves
+  its `duct_loss_kwh` from 0.0 to 1509.71 kWh with its `hvac_heating_kwh`
+  11260.87 to 11185.64 kWh and its `hvac_cooling_kwh` 500.73 to 498.83
+  kWh; the DST `full_year_900s_dst` moves 0.0 to 1080.58 kWh with heating
+  11960.59 to 11911.35 kWh and cooling 547.02 to 545.39 kWh; the smaller
+  fixtures move the same way (`der_pv_battery_900s` 0.0 to 6.93 kWh,
+  `economizer_shoulder_season` 0.0 to 34.97 kWh with heating 262.42 to
+  261.06 kWh, `month_boundary_billing_3600s` 0.0 to 126.96 kWh with
+  heating 905.58 to 899.40 kWh, `weather_wrap_900s` 0.0 to 31.87 kWh with
+  heating 336.98 to 335.55 kWh, and `fleet_mixed_offset`'s
+  `bldg_id = 176227` home 0.0 to 10.95 kWh with heating 75.24 to 72.56
+  kWh).
+  `consumer_shape_900s` is cooling-dominated and its net annual duct loss
+  is negative, 0.0 to -140.19 kWh, with cooling 3956.02 to 3858.70 kWh.
+  `fleet_same_offset_300s` and `resstock_2025_fleet` stay bitwise
+  identical because no run in either models unconditioned ducted HVAC.
+  In the same release the Indoor reporting is corrected:
+  `Net Sensible Heat Gain - Indoor (W)` no longer adds the unconditioned
+  duct loss, which the solver never injects into the indoor zone, and it
+  likewise drops the all-zone jacket-loss diagnostic in favour of the
+  indoor-only term, so a garage water heater's jacket loss no longer
+  enters the indoor balance. The `Duct Loss Heat Gain - Indoor (W)` frame
+  column and `envelope_loads_kwh.duct_loss_kwh` keep carrying the signed
+  unconditioned duct-loss total.
 
 - 2026-12-11: natural ventilation is solved as a single-zone per-facade
   AirflowNetwork instead of the legacy scalar wind-and-stack estimate.

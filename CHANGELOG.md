@@ -13,6 +13,25 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Changed: an HPXML-built ducted HVAC system now deposits its sensible
+  duct losses into the modeled unconditioned duct zone instead of
+  discarding them. A gas furnace, electric furnace, central air
+  conditioner or air-source heat pump whose ducts run through an attic,
+  garage or crawlspace previously resolved with no duct zone, so its
+  `envelope_loads_kwh.duct_loss_kwh` stayed at 0.0 and the conditioned
+  zone carried the full delivered load; the resolved zone now reaches the
+  typed configuration on both the heating and cooling arms, including
+  after an autosize rebuild, so the signed duct-zone loss and the
+  corresponding conditioning load are reported. `Net Sensible Heat Gain - Indoor (W)`
+  no longer adds the unconditioned duct loss (the solver never injects it
+  into the indoor zone) and now excludes the all-zone jacket-loss
+  diagnostic, so a garage water heater's jacket loss no longer enters the
+  indoor balance. The `Duct Loss Heat Gain - Indoor (W)` frame column and
+  `envelope_loads_kwh.duct_loss_kwh` keep reporting the signed
+  unconditioned duct-loss total. Ten golden manifests are re-captured;
+  the movements and the two bitwise-identical manifests are recorded in
+  the numeric log under [docs/python.md](docs/python.md).
+
 - Added: the DC-coupled hybrid battery surface. `Battery(dc_pv=...,
   inverter_ac_limit_w=..., dc_dc_efficiency=..., grid_forming=...,
   bms_mode=..., grid_export_rule=...)` configures a DC-coupled PV array behind
@@ -688,7 +707,7 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   site resolution's fallbacks).
 - Added: `resample_weather(weather, site, config)`: the engine's own
   per-step weather channels as a polars frame, one row per step of the
-  configured horizon — the `Time` column and `Outdoor Dry Bulb (C)`,
+  configured horizon: the `Time` column and `Outdoor Dry Bulb (C)`,
   `Outdoor Humidity Ratio (kg/kg)`, `Outdoor Pressure (kPa)`,
   `Wind Speed (m/s)`, `Sky Temperature (C)`, `GHI (W/m2)`, `DNI (W/m2)`,
   `DHI (W/m2)`, `Temperature - Ground (C)` and `Hot Water Mains
