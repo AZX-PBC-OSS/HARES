@@ -1081,10 +1081,10 @@ def test_a_bare_request_inside_the_termination_clamping_window_is_granted_unclam
 
 
 def test_publication_info_via_helics_api_fallback() -> None:
-    """_set_publication_info attaches metadata via helicsPublicationSetInfo fallback.
+    """``set_publication_info`` attaches metadata via the HELICS API fallback.
 
     On HELICS 3.6.1 ``HelicsPublication`` has no ``set_info`` method, so
-    ``_set_publication_info`` falls through to ``helics.helicsPublicationSetInfo``.
+    ``set_publication_info`` falls through to ``helics.helicsPublicationSetInfo``.
     This integration test exercises that production code path by retrieving the
     metadata with ``helicsPublicationGetInfo``.
     """

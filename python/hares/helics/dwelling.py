@@ -84,74 +84,30 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import math
 import sys
-from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from collections.abc import Iterator
 from datetime import datetime
 from itertools import chain
 from typing import Any, TypedDict
 
 from hares import ControlSignal, SimulationConfig
-from hares._hares import MAX_TANK_THERMOSTAT_BAND_C
+from hares import RunResult as _RunResult
 from hares._hares import Dwelling as PyDwelling
 
 from ._helics import helics
-from ._types import (
-    HelicsFederateInfoLike,
-    HelicsPublicationLike,
-    HelicsSubscriptionLike,
-    is_json_object,
+from ._orchestrator import HELICSOrchestrator
+from ._signals import (
+    DEFAULT_EXPORT_PRICE_TOPIC,
+    DEFAULT_GHG_INTENSITY_TOPIC,
+    set_publication_info,
+    validate_control_signal,
 )
-from .federate import (
-    DEFAULT_CONNECT_TIMEOUT_S,
-    DEFAULT_GRANT_TIMEOUT_S,
-    create_value_federate,
-    enter_executing_mode_with_timeout,
-    request_time_with_timeout,
-    validate_timeout,
-)
+from ._types import HELICSPublicationConfig as HELICSPublicationConfig
+from ._types import HelicsPublicationLike, HelicsSubscriptionLike, is_json_object
+from ._types import HELICSSubscriptionConfig as HELICSSubscriptionConfig
+from .federate import DEFAULT_CONNECT_TIMEOUT_S, DEFAULT_GRANT_TIMEOUT_S
 
 _LOG = logging.getLogger(__name__)
-
-# Per-unit voltage range guards: values outside [0.5, 1.5] pu are physically
-# implausible for a connected grid and indicate a likely unit mismatch between
-# the external federate (publishing in volts) and HARES (expecting per-unit).
-VOLTAGE_PU_MIN = 0.5
-VOLTAGE_PU_MAX = 1.5
-
-# The price channel's companion topics: the channel carries the import
-# price, the export price and the GHG intensity as three fields, one
-# topic each (docs/cosim.md's subscription table). The companions ride
-# the price topic's presence: they register beside it at these names
-# unless the caller names others explicitly.
-DEFAULT_EXPORT_PRICE_TOPIC = "grid/export_price"
-DEFAULT_GHG_INTENSITY_TOPIC = "grid/ghg_intensity"
-
-
-def voltage_pu_admitted(voltage_pu: float) -> bool:
-    """The contract's admitted voltage set (docs/cosim.md): exactly ``0.0``
-    is the utility-outage signal (``Dwelling.set_grid_voltage(0.0)``'s own
-    value, the only way an outage enters the engine through the topic), and
-    a finite value in ``[VOLTAGE_PU_MIN, VOLTAGE_PU_MAX]`` pu is a connected
-    grid voltage, the band brownout sags live in. Everything else - a
-    negative value, a value in ``(0.0, 0.5)`` below the band floor, a value
-    above ``VOLTAGE_PU_MAX``, or a non-finite value - is refused.
-
-    Finiteness is checked explicitly: a NaN fails ``voltage_pu < 0.5`` and
-    ``voltage_pu > 1.5`` alike (every IEEE comparison against a NaN is
-    false), so the range comparison alone would admit it.
-    """
-    return voltage_pu == 0.0 or (
-        math.isfinite(voltage_pu) and VOLTAGE_PU_MIN <= voltage_pu <= VOLTAGE_PU_MAX
-    )
-
-# Grid-frequency range guard: values outside [40, 80] Hz are not grid
-# frequencies a premise simulation should be fed and indicate a likely unit
-# mismatch or corruption. The band mirrors the engine setter's admitted band
-# (both nominal frequencies' governing event ranges with transient headroom).
-FREQUENCY_HZ_MIN = 40.0
-FREQUENCY_HZ_MAX = 80.0
 
 
 class HELICSDiagnostics(TypedDict):
@@ -165,211 +121,18 @@ class HELICSDiagnostics(TypedDict):
     helics_stale_subscription_count: int
     helics_update_mask: int
 
-# Control signal value range guards.
-# These Python-level guards mirror the Rust layer's validate_numeric_bounds()
-# ranges so that out-of-range values produce a diagnostic warning at the HELICS
-# boundary before deserialization, consistent with the Rust rejection in
-# apply_control(). Mismatched ranges produce inconsistent diagnostics (valid
-# per Python, rejected per Rust with no boundary warning).
-#   ThermalSetpoint.heating_setpoint_c: [-50, 100] °C  (Rust: [-50, 100])
-#   ThermalSetpoint.cooling_setpoint_c: [0, 60] °C      (Rust: [0, 60])
-#   ThermalSetpoint.deadband_c: [0, MAX_TANK_THERMOSTAT_BAND_C] °C, the range
-#     of some thermostat class, and only with a named setpoint (Rust:
-#     validate_thermal_setpoint_deadband; the device then holds it to its
-#     own class)
-#   DutyCycle.on_fraction: [0, 1]
-#   PowerSetpoint.active_power_w: finite only (Rust: finite only)
-THERMAL_SETPOINT_HEAT_MIN_C = -50.0
-THERMAL_SETPOINT_HEAT_MAX_C = 100.0
-THERMAL_SETPOINT_COOL_MIN_C = 0.0
-THERMAL_SETPOINT_COOL_MAX_C = 60.0
-
-# DutyCycle on_fraction must be in [0, 1].
-DUTY_CYCLE_ON_FRACTION_MIN = 0.0
-DUTY_CYCLE_ON_FRACTION_MAX = 1.0
-
-# Number of consecutive timesteps a subscription can go without receiving
-# data before a stale-subscription warning is emitted.
-STALE_SUBSCRIPTION_THRESHOLD = 10
-
-
-def _validate_thermal_setpoint_band(
-    signal_body: dict[str, Any],
-    equipment: str,
-    logger: logging.Logger,
-) -> int:
-    """Flag a ThermalSetpoint deadband outside the thermostat band range or
-    carried without a named setpoint. Returns the count of flagged fields.
-
-    A coarse screen: the boundary (here and in the fleet federate) does not
-    know the target's thermostat class, so it holds a band to the widest
-    class's range, a storage tank's. A band inside that range but outside
-    the target's own class (a 20 C band on a furnace) passes here and is
-    refused by the equipment, counted in the dwelling's
-    ``rejected_control_signals``; ``Dwelling.thermostat_band_range`` gives
-    a target's own range."""
-    val = signal_body.get("deadband_c")
-    if val is None:
-        return 0
-    try:
-        v = float(val)
-    except (TypeError, ValueError):
-        logger.warning(
-            "Control signal 'ThermalSetpoint' deadband_c for equipment '%s' is not a number: %r",
-            equipment,
-            val,
-        )
-        return 1
-    if not math.isfinite(v) or v < 0.0 or v > MAX_TANK_THERMOSTAT_BAND_C:
-        logger.warning(
-            "Control signal 'ThermalSetpoint' deadband_c for equipment '%s' = %r outside range "
-            "[0, %g] °C",
-            equipment,
-            v,
-            MAX_TANK_THERMOSTAT_BAND_C,
-        )
-        return 1
-    if (
-        signal_body.get("heating_setpoint_c") is None
-        and signal_body.get("cooling_setpoint_c") is None
-    ):
-        logger.warning(
-            "Control signal 'ThermalSetpoint' for equipment '%s' carries deadband_c %r but names "
-            "no setpoint; the release form carries no deadband",
-            equipment,
-            v,
-        )
-        return 1
-    return 0
-
-
-def validate_control_signal(
-    signal_body: dict[str, Any],
-    equipment: str,
-    logger: logging.Logger,
-) -> int:
-    """Validate control signal dict values at the HELICS boundary.
-
-    Returns the count of clamped/flagged fields (0 if all values pass).
-    """
-    signal_type: str = signal_body.get("type", "")
-    clamped = 0
-
-    if signal_type == "ThermalSetpoint":
-        for field, label, lo, hi in [
-            (
-                "heating_setpoint_c",
-                "heating_setpoint_c",
-                THERMAL_SETPOINT_HEAT_MIN_C,
-                THERMAL_SETPOINT_HEAT_MAX_C,
-            ),
-            (
-                "cooling_setpoint_c",
-                "cooling_setpoint_c",
-                THERMAL_SETPOINT_COOL_MIN_C,
-                THERMAL_SETPOINT_COOL_MAX_C,
-            ),
-        ]:
-            val = signal_body.get(field)
-            if val is not None:
-                try:
-                    v = float(val)
-                except (TypeError, ValueError):
-                    clamped += 1
-                    logger.warning(
-                        "Control signal '%s' %s for equipment '%s' is not a number: %r; "
-                        "expected [%.0f, %.0f] °C",
-                        signal_type,
-                        label,
-                        equipment,
-                        val,
-                        lo,
-                        hi,
-                    )
-                    continue
-                if not math.isfinite(v) or v < lo or v > hi:
-                    clamped += 1
-                    logger.warning(
-                        "Control signal '%s' %s for equipment '%s' = %.1f "
-                        "outside range [%.0f, %.0f] °C",
-                        signal_type,
-                        label,
-                        equipment,
-                        v,
-                        lo,
-                        hi,
-                    )
-        clamped += _validate_thermal_setpoint_band(signal_body, equipment, logger)
-    elif signal_type == "DutyCycle":
-        val = signal_body.get("on_fraction")
-        if val is not None:
-            try:
-                v = float(val)
-            except (TypeError, ValueError):
-                clamped += 1
-                logger.warning(
-                    "Control signal '%s' on_fraction for equipment '%s' is not a number: %r; "
-                    "expected [%.1f, %.1f]",
-                    signal_type,
-                    equipment,
-                    val,
-                    DUTY_CYCLE_ON_FRACTION_MIN,
-                    DUTY_CYCLE_ON_FRACTION_MAX,
-                )
-            else:
-                if (
-                    not math.isfinite(v)
-                    or v < DUTY_CYCLE_ON_FRACTION_MIN
-                    or v > DUTY_CYCLE_ON_FRACTION_MAX
-                ):
-                    clamped += 1
-                    logger.warning(
-                        "Control signal '%s' on_fraction for equipment '%s' = %.3f "
-                        "outside range [%.1f, %.1f]",
-                        signal_type,
-                        equipment,
-                        v,
-                        DUTY_CYCLE_ON_FRACTION_MIN,
-                        DUTY_CYCLE_ON_FRACTION_MAX,
-                    )
-    elif signal_type == "PowerSetpoint":
-        val = signal_body.get("active_power_w")
-        if val is not None:
-            try:
-                v = float(val)
-            except (TypeError, ValueError):
-                clamped += 1
-                logger.warning(
-                    "Control signal '%s' active_power_w for equipment '%s' is not a number: %r",
-                    signal_type,
-                    equipment,
-                    val,
-                )
-            else:
-                if not math.isfinite(v):
-                    clamped += 1
-                    logger.warning(
-                        "Control signal '%s' active_power_w for equipment '%s' = %.2f "
-                        "is not finite",
-                        signal_type,
-                        equipment,
-                        v,
-                    )
-
-    return clamped
-
 
 def handle_time_grant(requested: float, granted: float) -> bool:
     """Return ``True`` when the dwelling should advance model state on this grant.
 
     HELICS guarantees ``granted <= requested``.  In multi-rate co-simulations
     ``granted < requested`` indicates an intermediate grant from a faster
-    federate — the caller should publish current results without stepping and
+    federate: the caller should publish current results without stepping and
     re-request the same ``requested`` time.
 
     ``HELICS_TIME_MAXTIME`` is the documented HELICS sentinel for federation
     termination (``helicsFederateRequestTime`` returns it when the federation
-    has been terminated). It is recognised as an expected, handled condition —
+    has been terminated). It is recognised as an expected, handled condition,
     not an invariant violation.
 
     The sentinel is sound only because every request is horizon-bounded or
@@ -385,7 +148,7 @@ def handle_time_grant(requested: float, granted: float) -> bool:
     ``HELICS_TIME_MAXTIME``.
 
     ``granted > requested`` with a non-sentinel value is a HELICS invariant
-    violation that the HELICS runtime should prevent — if it occurs, step
+    violation that the HELICS runtime should prevent: if it occurs, step
     anyway and log a warning.
     """
     if granted >= helics.HELICS_TIME_MAXTIME:
@@ -412,44 +175,11 @@ def handle_time_grant(requested: float, granted: float) -> bool:
     return True
 
 
-def set_publication_info(pub: HelicsPublicationLike, info: str) -> None:
-    """Attach unit metadata to a HELICS publication via ``setInfo()``.
-
-    HELICS ``setInfo()`` stores an arbitrary string that external federates can
-    retrieve with ``helicsPublicationGetInfo()`` / ``helicsInputGetInfo()`` at
-    the subscription side, so downstream consumers can query expected units
-    programmatically rather than inferring them from the publication key.
-
-    Calling ``setInfo()`` is a best-effort metadata operation — if the HELICS
-    bindings do not expose the API (unusual but possible with older wrappers),
-    the call is silently skipped.
-    """
-    try:
-        if hasattr(pub, "set_info"):
-            pub.set_info(info)
-        elif hasattr(helics, "helicsPublicationSetInfo"):
-            helics.helicsPublicationSetInfo(pub, info)
-    except Exception:  # noqa: BLE001 - best-effort metadata; older wrappers may not expose the API
-        pass
-
-
-@dataclass(frozen=True, slots=True)
-class HELICSPublicationConfig:
-    key: str
-    type: str = "double"
-
-
-@dataclass(frozen=True, slots=True)
-class HELICSSubscriptionConfig:
-    key: str
-    type: str = "double"
-
-
-class HELICSDwelling:
+class HELICSDwelling(HELICSOrchestrator):
     """Wrap a single ``PyDwelling`` with HELICS federate lifecycle management.
 
     All federates must use the same time period for correct data exchange.
-    HELICS does not enforce period alignment — it grants time at the minimum
+    HELICS does not enforce period alignment: it grants time at the minimum
     period across all federates. Mismatched periods cause silent data
     misalignment: the slower federate publishes data at unintended times.
 
@@ -483,25 +213,27 @@ class HELICSDwelling:
         max_time_drift_tolerance_s: float | None = None,
     ) -> None:
         self._dwelling = dwelling
-        self._fed_name = fed_name
-        self._broker_address = broker_address
-        self._core_type = core_type
-        self._time_offset_s = time_offset_s
-        self._connect_timeout_s = validate_timeout(connect_timeout_s, "connect_timeout_s")
-        self._grant_timeout_s = validate_timeout(grant_timeout_s, "grant_timeout_s")
-
-        self._start_time, self._period_s = self._peek_timing(dwelling)
+        super().__init__(
+            fed_name,
+            broker_address,
+            core_type,
+            time_offset_s,
+            connect_timeout_s,
+            grant_timeout_s,
+            max_time_drift_tolerance_s,
+        )
+        try:
+            self._start_time, self._period_s = self._peek_timing(dwelling)
+        except Exception as failure:
+            # Reading the dwelling's timing can fail on a malformed or empty
+            # dwelling; release the federate super() created before propagating.
+            self._disconnect_after_constructor_failure(failure)
+            raise
         _LOG.info(
             "HELICS federate %s period %.1fs derived from dwelling timesteps",
             fed_name,
             self._period_s,
         )
-
-        self._fed = create_value_federate(
-            fed_name, core_type, broker_address, self._connect_timeout_s, self._federate_info
-        )
-
-        self._set_flag(helics.HELICS_FLAG_TERMINATE_ON_ERROR, True)
 
         self._pub_power: HelicsPublicationLike | None = None
         self._pub_reactive: HelicsPublicationLike | None = None
@@ -523,28 +255,11 @@ class HELICSDwelling:
         self._pub_equipment_mode: list[HelicsPublicationLike] = []
         self._pub_pv_generation: HelicsPublicationLike | None = None
 
-        self._publication_configs: list[HELICSPublicationConfig] = []
-        self._subscription_configs: list[HELICSSubscriptionConfig] = []
-        self._finalized = False
         # The finished run's result, set when the stepping loop runs to its
         # end and finalises the dwelling through ``finish()``.
-        self._run_result: Any = None
-        self._federation_terminated = False
+        self._run_result: _RunResult | None = None
         self._last_voltage_out_of_range = False
-        self._last_price_negative = False
-        self._last_price_non_finite = False
-        self._last_frequency_out_of_range = False
-        self._control_clamped = 0
-        self._range_violations_total = 0
-        self._stale_counts: dict[str, int] = {}
-        self._update_mask: int = 0
-        self._stale_subscription_count: int = 0
-        self._required_publication_keys: set[str] = set()
-        self._required_subscription_keys: set[str] = set()
-
-        self._max_time_drift_tolerance_s = max_time_drift_tolerance_s
         self._step_index = 0
-        self._time_drift_cumulative_s = 0.0
 
     def register_publications(
         self,
@@ -737,7 +452,7 @@ class HELICSDwelling:
         state *before* ``step()`` advances it to ``start_time + (n+1) * period``.
         The HELICS time to request for that step is therefore the *exit* time
         of the interval (``(n+1) * period``), not the timestep's own entry
-        time -- a federate is already at simulation time 0 immediately after
+        time: a federate is already at simulation time 0 immediately after
         ``enter_executing_mode()``, and HELICS never re-grants a time at or
         before the federate's current time, so requesting entry time 0 for
         the first step would be granted the *next* period boundary instead,
@@ -749,17 +464,12 @@ class HELICSDwelling:
                     "Publications are not registered; call register_publications() first"
                 )
 
-            self._enter_executing_mode()
-            self._verify_registration_completeness()
-            self._verify_helics_counts()
+            self._prepare_run()
             self._step_index = 0
             self._time_drift_cumulative_s = 0.0
             for timestamp in self._timesteps:
                 exit_time_s = (timestamp - self._start_time).total_seconds() + self._period_s
-                granted = self._request_time(exit_time_s)
-                while not handle_time_grant(exit_time_s, granted):
-                    self._publish_results()
-                    granted = self._request_time(exit_time_s)
+                granted = self._request_step_grant(exit_time_s, handle_time_grant)
                 # The sentinel is sound because every request above is a
                 # horizon-bounded exit time: HELICS 3.7.0 clamps grants at
                 # or above HELICS_TIME_MAXTIME / 2 up to
@@ -768,24 +478,8 @@ class HELICSDwelling:
                 if granted >= helics.HELICS_TIME_MAXTIME:
                     self._federation_terminated = True
                     break
-                step_drift = abs(granted - exit_time_s)
-                self._time_drift_cumulative_s += step_drift
                 self._step_index += 1
-                if self._step_index % 1000 == 0:
-                    _LOG.info(
-                        "Time drift at step %d: %.9f seconds",
-                        self._step_index,
-                        self._time_drift_cumulative_s,
-                    )
-                if (
-                    self._max_time_drift_tolerance_s is not None
-                    and self._time_drift_cumulative_s > self._max_time_drift_tolerance_s
-                ):
-                    raise RuntimeError(
-                        f"Time drift {self._time_drift_cumulative_s:.9f}s "
-                        f"exceeds tolerance {self._max_time_drift_tolerance_s:.9f}s "
-                        f"at step {self._step_index}"
-                    )
+                self._record_step_drift(exit_time_s, granted, self._step_index)
                 self._read_subscriptions()
                 self._dwelling.step()
                 self._publish_results()
@@ -797,119 +491,27 @@ class HELICSDwelling:
             # stays ``None``.
             if self._step_index > 0:
                 self._run_result = self._dwelling.finish()
-            # Signal completion to the HELICS federation. A federate that has
-            # no further time steps must inform the broker so it can coordinate
-            # clean shutdown. Without this handshake other federates may stall
-            # at their next request_time() call until the broker detects the
-            # disconnect after the default federate timeout (30-120s).
-            try:
-                _LOG.info(
-                    "HELICS federate %s signalling completion via "
-                    "request_time(HELICS_TIME_MAXTIME)",
-                    self._fed_name,
-                )
-                self._request_time(helics.HELICS_TIME_MAXTIME)
-            except Exception:  # noqa: BLE001 - completion signalling is best-effort; the broker detects the drop
-                _LOG.warning(
-                    "HELICS federate %s request_time(HELICS_TIME_MAXTIME) failed "
-                    "during completion signalling",
-                    self._fed_name,
-                    exc_info=True,
-                )
+            self._signal_completion()
         finally:
             self.finalize()
 
-    def finalize(self) -> None:
-        """Disconnect federate explicitly (idempotent)."""
-        if self._finalized:
-            return
-        self._fed.disconnect()
-        self._finalized = True
-
     @property
-    def run_result(self) -> Any:
+    def run_result(self) -> _RunResult | None:
         """The finished run's ``RunResult``: set when ``run()`` finalised a
         run that stepped at least once (the horizon's end, or a federation
         termination after steps ran); ``None`` while the dwelling has
         stepped nothing to finalise."""
         return self._run_result
 
-    def _enter_executing_mode(self) -> None:
-        """Enter executing mode with a wall-clock deadline.
-
-        On timeout the federate has already been torn down with a
-        non-blocking disconnect, so ``finalize()`` must not issue a blocking
-        ``disconnect()`` afterwards — it could hang on the same stale broker.
-        """
-        try:
-            enter_executing_mode_with_timeout(self._fed, self._connect_timeout_s, self._fed_name)
-        except TimeoutError:
-            self._finalized = True
-            raise
-
-    def _request_time(self, requested_time_s: float) -> float:
-        """Request a HELICS time grant with a wall-clock deadline (see above)."""
-        try:
-            return request_time_with_timeout(
-                self._fed, requested_time_s, self._grant_timeout_s, self._fed_name
-            )
-        except TimeoutError:
-            self._finalized = True
-            raise
-
-    def _apply_price_field(self, sub: HelicsSubscriptionLike, key: str, units: str) -> None:
-        """Apply one price channel field: the channel's one boundary
-        behavior, per field.
-
-        A non-finite value (NaN or infinity) is refused, never applied:
-        the engine's own setter rejects it (a NaN price's comparisons are
-        always false, so the price actors' conditionals silently stop
-        firing), and the one-sided negative check cannot catch it -
-        finiteness is checked first, never relied on the comparison to
-        catch. Flagged invalid and counted, the same refuse-and-count
-        contract the voltage and frequency channels enforce. A negative
-        value warns, counts and is still applied (a negative tariff is a
-        real scenario; the warning is the diagnostic). The named field
-        applies alone: the per-field update preserves the other fields'
-        stored values (docs/cosim.md's subscription table).
-        """
-        try:
-            value = float(sub.double)
-            if not math.isfinite(value):
-                self._last_price_non_finite = True
-                _LOG.warning(
-                    "The %s signal %r is not finite; expected a finite value in %s. "
-                    "Value not applied; keeping last valid value.",
-                    key,
-                    value,
-                    units,
-                )
-            else:
-                if value < 0.0:
-                    self._last_price_negative = True
-                    _LOG.warning(
-                        "The %s signal %.3f is negative; expected >= 0 %s",
-                        key,
-                        value,
-                        units,
-                    )
-                self._dwelling.set_price_signal({key: value})
-        except Exception as exc:  # noqa: BLE001 - one bad channel must not abort the step
-            _LOG.warning("Failed to apply the %s signal: %s", key, exc)
+    def _mark_voltage_refused(self) -> None:
+        self._last_voltage_out_of_range = True
 
     def _read_subscriptions(self) -> None:
         self._last_voltage_out_of_range = False
-        self._last_price_negative = False
-        self._last_price_non_finite = False
-        self._last_frequency_out_of_range = False
-        self._control_clamped = 0
-        self._update_mask = 0
-        self._stale_subscription_count = 0
+        self._reset_diagnostics()
 
-        # Call is_updated() exactly once per registered subscription so that
-        # stale tracking and business logic share the same result.  Building
-        # _sub_objs in the same order as register_subscriptions ensures the
-        # zip below matches _subscription_configs.
+        # Build _sub_objs in register_subscriptions order so the update mask
+        # bits line up with _subscription_configs.
         _sub_objs: list[HelicsSubscriptionLike] = []
         if self._sub_voltage is not None:
             _sub_objs.append(self._sub_voltage)
@@ -924,104 +526,55 @@ class HELICSDwelling:
         if self._sub_frequency is not None:
             _sub_objs.append(self._sub_frequency)
 
-        _updates: list[bool] = []
-        for sub_obj in _sub_objs:
-            _updates.append(sub_obj.is_updated())
-
-        # Map subscription object → its is_updated() result for the business logic.
-        _update_by_sub = dict(zip(_sub_objs, _updates, strict=True))
-
-        for bit_idx, (config, _sub_obj, updated) in enumerate(
-            zip(self._subscription_configs, _sub_objs, _updates, strict=True)
-        ):
-            topic = config.key
-            if updated:
-                self._stale_counts[topic] = 0
-                self._update_mask |= 1 << bit_idx
-            else:
-                count = self._stale_counts.get(topic, 0) + 1
-                self._stale_counts[topic] = count
-                if count >= STALE_SUBSCRIPTION_THRESHOLD:
-                    self._stale_subscription_count += 1
-                    if count == STALE_SUBSCRIPTION_THRESHOLD:
-                        _LOG.warning(
-                            "Subscription '%s' has gone %d consecutive timesteps without data",
-                            topic,
-                            count,
-                        )
+        _update_by_sub = self._track_subscription_updates(_sub_objs)
 
         try:
             if self._sub_voltage is not None and _update_by_sub.get(self._sub_voltage, False):
-                try:
-                    voltage_pu = float(self._sub_voltage.double)
-                    if not voltage_pu_admitted(voltage_pu):
-                        # Unit-mismatch and corruption guard: the refused
-                        # set is a federate publishing absolute volts (e.g.
-                        # 240) instead of per-unit (voltage-dependent ZIP
-                        # loads scale with v^2, so 240 pu multiplies load
-                        # power by ~57,600x and destroys the thermal
-                        # solution), a value in (0.0, 0.5) below the band
-                        # floor, and a non-finite value. Flag and warn, but
-                        # do NOT apply: the dwelling keeps its last valid
-                        # voltage (0.0 admitted is the outage signal, the
-                        # engine's own contract).
-                        self._last_voltage_out_of_range = True
-                        _LOG.warning(
-                            "Grid voltage %r pu outside the contract (exactly 0.0 = utility "
-                            "outage, or a finite value in [%.1f, %.1f] pu); "
-                            "check that the external federate publishes per-unit (not volts). "
-                            "Value not applied; keeping last valid voltage.",
-                            voltage_pu,
-                            VOLTAGE_PU_MIN,
-                            VOLTAGE_PU_MAX,
-                        )
-                    else:
-                        self._dwelling.set_grid_voltage(voltage_pu)
-                except Exception as exc:  # noqa: BLE001 - a rejected voltage must not abort the step
-                    _LOG.warning("Failed to apply grid voltage: %s", exc)
+                # Unit-mismatch and corruption guard: the refused set is a
+                # federate publishing absolute volts (e.g. 240) instead of
+                # per-unit (voltage-dependent ZIP loads scale with v^2, so
+                # 240 pu multiplies load power by ~57,600x and destroys the
+                # thermal solution), a value in (0.0, 0.5) below the band
+                # floor, and a non-finite value. Flag and warn, but do NOT
+                # apply: the dwelling keeps its last valid voltage (0.0
+                # admitted is the outage signal, the engine's own contract).
+                self._apply_voltage(
+                    self._sub_voltage,
+                    "Grid voltage",
+                    self._dwelling.set_grid_voltage,
+                    self._mark_voltage_refused,
+                )
 
             if self._sub_price is not None and _update_by_sub.get(self._sub_price, False):
-                self._apply_price_field(self._sub_price, "electricity_price", "currency/kWh")
+                self._apply_price_field(
+                    self._sub_price,
+                    "electricity_price",
+                    "currency/kWh",
+                    self._dwelling.set_price_signal,
+                )
 
             if self._sub_export_price is not None and _update_by_sub.get(
                 self._sub_export_price, False
             ):
-                self._apply_price_field(self._sub_export_price, "export_price", "currency/kWh")
+                self._apply_price_field(
+                    self._sub_export_price,
+                    "export_price",
+                    "currency/kWh",
+                    self._dwelling.set_price_signal,
+                )
 
             if self._sub_ghg_intensity is not None and _update_by_sub.get(
                 self._sub_ghg_intensity, False
             ):
-                self._apply_price_field(self._sub_ghg_intensity, "ghg_intensity", "kg CO2e/kWh")
+                self._apply_price_field(
+                    self._sub_ghg_intensity,
+                    "ghg_intensity",
+                    "kg CO2e/kWh",
+                    self._dwelling.set_price_signal,
+                )
 
             if self._sub_frequency is not None and _update_by_sub.get(self._sub_frequency, False):
-                try:
-                    frequency_hz = float(self._sub_frequency.double)
-                    if (
-                        not math.isfinite(frequency_hz)
-                        or frequency_hz < FREQUENCY_HZ_MIN
-                        or frequency_hz > FREQUENCY_HZ_MAX
-                    ):
-                        # Unit/corruption guard: a value outside [40, 80] Hz
-                        # is not a grid frequency a premise simulation
-                        # should be fed, and a non-finite value fails the
-                        # band comparison itself (every IEEE comparison
-                        # against a NaN is false), so finiteness is part of
-                        # the guard. Flag and warn, but do NOT apply: the
-                        # dwelling keeps its last valid frequency, the same
-                        # refuse-and-count contract the voltage channel
-                        # enforces.
-                        self._last_frequency_out_of_range = True
-                        _LOG.warning(
-                            "Grid frequency %r Hz outside expected range [%.1f, %.1f]; "
-                            "value not applied; keeping last valid frequency.",
-                            frequency_hz,
-                            FREQUENCY_HZ_MIN,
-                            FREQUENCY_HZ_MAX,
-                        )
-                    else:
-                        self._dwelling.set_frequency(frequency_hz)
-                except Exception as exc:  # noqa: BLE001 - a rejected frequency must not abort the step
-                    _LOG.warning("Failed to apply grid frequency: %s", exc)
+                self._apply_frequency(self._sub_frequency, self._dwelling.set_frequency)
 
             if self._sub_control is None:
                 return
@@ -1053,85 +606,8 @@ class HELICSDwelling:
                         equipment,
                         exc,
                     )
-
         finally:
-            if self._control_clamped > 0:
-                self._range_violations_total += self._control_clamped
-            if self._last_voltage_out_of_range:
-                self._range_violations_total += 1
-            if self._last_price_negative or self._last_price_non_finite:
-                self._range_violations_total += 1
-            if self._last_frequency_out_of_range:
-                self._range_violations_total += 1
-
-    def _verify_registration_completeness(self) -> tuple[set[str], set[str]]:
-        """Check that every required publication and subscription key is registered.
-
-        Logs an error for each required key that was not registered.  This is a
-        no-op when no required keys were configured.
-
-        Returns:
-            (missing_publications, missing_subscriptions) — the sets of required
-            keys that were not registered.  Callers can inspect these to verify
-            completeness without capturing log output.
-        """
-        registered_pub_keys: set[str] = {c.key for c in self._publication_configs}
-        missing_pubs = self._required_publication_keys - registered_pub_keys
-        for key in sorted(missing_pubs):
-            _LOG.error(
-                "Required publication '%s' was not registered; "
-                "external federates subscribing to this topic will receive defaults",
-                key,
-            )
-
-        registered_sub_keys: set[str] = {c.key for c in self._subscription_configs}
-        missing_subs = self._required_subscription_keys - registered_sub_keys
-        for key in sorted(missing_subs):
-            _LOG.error(
-                "Required subscription '%s' was not registered; "
-                "incoming data on this topic will not reach the dwelling model",
-                key,
-            )
-
-        return missing_pubs, missing_subs
-
-    def _verify_helics_counts(self) -> None:
-        """Query HELICS for actual publication and input counts.
-
-        Compares the HELICS-reported counts against the configured config
-        lists and logs a warning on mismatch.  Gracefully degrades when the
-        HELICS query API is unavailable.
-        """
-        try:
-            actual_pub_count = helics.helicsFederateGetPublicationCount(self._fed)
-        except AttributeError:
-            # helicsFederateGetPublicationCount not exposed by this HELICS build
-            return
-        except Exception:  # noqa: BLE001 - the count probe is diagnostic only; degrade silently
-            return
-
-        expected_pub_count = len(self._publication_configs)
-        if actual_pub_count != expected_pub_count:
-            _LOG.warning(
-                "HELICS publication count mismatch: expected %d, HELICS reports %d",
-                expected_pub_count,
-                actual_pub_count,
-            )
-
-        try:
-            actual_input_count = helics.helicsFederateGetInputCount(self._fed)
-        except AttributeError:
-            return
-        except Exception:  # noqa: BLE001 - the count probe is diagnostic only; degrade silently
-            return
-
-        expected_input_count = len(self._subscription_configs)
-        if actual_input_count != expected_input_count:
-            _LOG.warning(
-                "HELICS subscription (input) count mismatch: expected %d, HELICS reports %d",
-                expected_input_count,
-                actual_input_count,
-            )
+            self._record_range_violations(1 if self._last_voltage_out_of_range else 0)
 
     def _publish_results(self) -> None:
         if (
@@ -1224,32 +700,6 @@ class HELICSDwelling:
         outage's exactly 0.0, or a finite value in [0.5, 1.5] pu."""
         return not self._last_voltage_out_of_range
 
-    @property
-    def helics_frequency_valid(self) -> bool:
-        """True when the most recent frequency subscription was in [40, 80] Hz."""
-        return not self._last_frequency_out_of_range
-
-    @property
-    def helics_price_valid(self) -> bool:
-        """True when the most recent price subscription was finite and
-        non-negative."""
-        return not (self._last_price_negative or self._last_price_non_finite)
-
-    @property
-    def helics_control_clamped(self) -> int:
-        """Count of control signal fields that exceeded validation ranges this timestep."""
-        return self._control_clamped
-
-    @property
-    def helics_range_violations_total(self) -> int:
-        """Cumulative count of all range violations (voltage, price, control) across the run."""
-        return self._range_violations_total
-
-    @property
-    def time_drift_cumulative_s(self) -> float:
-        """Cumulative absolute time drift in seconds accumulated across the run."""
-        return self._time_drift_cumulative_s
-
     def get_diagnostic_row(self) -> HELICSDiagnostics:
         """Return a dict of HELICS diagnostic fields for this timestep.
 
@@ -1282,7 +732,7 @@ class HELICSDwelling:
             prefetch.append(second_time)
             _LOG.warning(
                 "HELICS period %.1fs derived from dwelling timesteps; "
-                "all federates must use consistent time periods — "
+                "all federates must use consistent time periods; "
                 "HELICS does not enforce alignment and grants at the minimum period "
                 "across all federates. "
                 "Mismatched periods cause silent data misalignment.",
@@ -1296,86 +746,6 @@ class HELICSDwelling:
         self._timesteps: Iterator[datetime] = chain(prefetch, iterator)
 
         return start_time, period_s
-
-    @staticmethod
-    def _create_federate_info() -> HelicsFederateInfoLike:
-        # The 3.6.1 wheel builds the info object through
-        # helicsCreateFederateInfo(): HelicsFederateInfo's constructor
-        # requires the raw C handle that only the factory produces.
-        if hasattr(helics, "helicsCreateFederateInfo"):
-            return helics.helicsCreateFederateInfo()
-
-        # Fallback for HELICS builds that expose a no-arg HelicsFederateInfo
-        # constructor instead.
-        info_ctor: Callable[[], HelicsFederateInfoLike] | None = getattr(
-            helics, "HelicsFederateInfo", None
-        )
-        if info_ctor is None:
-            raise RuntimeError("HELICS Python module does not expose federate info creation API")
-        try:
-            return info_ctor()
-        except TypeError as exc:
-            raise RuntimeError(
-                "HELICS Python module does not expose federate info creation API"
-            ) from exc
-
-    def _federate_info(self, core_name: str, core_init_value: str) -> HelicsFederateInfoLike:
-        fedinfo = self._create_federate_info()
-        self._configure_federate_info(fedinfo, core_name, core_init_value)
-        return fedinfo
-
-    def _configure_federate_info(
-        self, fedinfo: HelicsFederateInfoLike, core_name: str, core_init_value: str
-    ) -> None:
-        if hasattr(helics, "helicsFederateInfoSetCoreTypeFromString"):
-            helics.helicsFederateInfoSetCoreTypeFromString(fedinfo, self._core_type)
-        else:
-            fedinfo.core_type = self._core_type
-
-        if hasattr(helics, "helicsFederateInfoSetCoreName"):
-            helics.helicsFederateInfoSetCoreName(fedinfo, core_name)
-
-        if hasattr(helics, "helicsFederateInfoSetCoreInitString"):
-            helics.helicsFederateInfoSetCoreInitString(fedinfo, core_init_value)
-        else:
-            if hasattr(fedinfo, "core_init"):
-                fedinfo.core_init = core_init_value
-            if hasattr(fedinfo, "core_init_string"):
-                fedinfo.core_init_string = core_init_value
-
-        # Set time period to 0 (no minimum step constraint) so HELICS can grant
-        # at any time — including intermediate grants from faster federates in
-        # multi-rate co-simulations. The dwelling's actual step cadence is
-        # controlled by the for-loop over self._timesteps, not by this property.
-        # A non-zero period would prevent grants at non-period-aligned times,
-        # foreclosing the while-loop's intermediate-grant branch.
-        self._set_time_property(
-            fedinfo,
-            helics.HELICS_PROPERTY_TIME_PERIOD,
-            0.0,
-        )
-
-        if self._time_offset_s != 0.0:
-            self._set_time_property(
-                fedinfo,
-                helics.HELICS_PROPERTY_TIME_OFFSET,
-                self._time_offset_s,
-            )
-
-    @staticmethod
-    def _set_time_property(
-        fedinfo: HelicsFederateInfoLike, property_key: int, value: float
-    ) -> None:
-        if hasattr(fedinfo, "property"):
-            fedinfo.property[property_key] = value
-            return
-        helics.helicsFederateInfoSetTimeProperty(fedinfo, property_key, value)
-
-    def _set_flag(self, flag: int, enabled: bool) -> None:
-        if hasattr(self._fed, "set_flag_option"):
-            self._fed.set_flag_option(flag, enabled)
-            return
-        helics.helicsFederateSetFlagOption(self._fed, flag, int(enabled))
 
     @staticmethod
     def _iter_control_entries(message: Any) -> list[tuple[str, dict[str, Any]]]:

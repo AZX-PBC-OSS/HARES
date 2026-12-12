@@ -537,6 +537,18 @@ def test_helics_fleet_finalize_on_enter_exception(monkeypatch: pytest.MonkeyPatc
     assert fake_helics.HELICS_TIME_MAXTIME not in fed.requested_times
 
 
+def test_helics_fleet_double_finalize_disconnects_once(monkeypatch: pytest.MonkeyPatch):
+    """``finalize()`` is idempotent: a second call issues no second disconnect."""
+    module, fake_helics = _import_fleet_module(monkeypatch)
+    fleet = _FakeFleet(fake_helics.log)
+    orchestrator = module.HELICSFleet(fleet, fed_name="fleet_1")
+
+    orchestrator.finalize()
+    orchestrator.finalize()
+
+    assert fake_helics.log.count(("disconnect",)) == 1
+
+
 def test_helics_fleet_broadcast_control_applies_to_all_dwellings(
     monkeypatch: pytest.MonkeyPatch,
 ):
@@ -697,6 +709,40 @@ def test_fleet_rejected_reregistration_preserves_prior_registrations(
     ] == prior_registration_calls
 
 
+def test_fleet_reregistering_subscriptions_removes_omitted_channels(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Re-registering with fewer channels clears the omitted handles so they
+    cannot disagree with the new configuration list."""
+    module, fake_helics = _import_fleet_module(monkeypatch)
+    fleet = _FakeFleet(fake_helics.log)
+    orchestrator = module.HELICSFleet(fleet, fed_name="fleet_1")
+    orchestrator.register_subscriptions(
+        voltage_topic="grid/voltage",
+        per_dwelling_voltage_topics=[f"grid/voltage_{i}" for i in range(len(fleet))],
+        control_topic="grid/control",
+        price_topic="grid/price",
+        frequency_topic="grid/frequency",
+    )
+    assert len(orchestrator._sub_voltage_dwelling) == len(fleet)
+    assert orchestrator._sub_control is not None
+    assert orchestrator._sub_price is not None
+    assert orchestrator._sub_export_price is not None
+    assert orchestrator._sub_ghg_intensity is not None
+    assert orchestrator._sub_frequency is not None
+
+    assert orchestrator.register_subscriptions(voltage_topic="grid/voltage") == [
+        module.HELICSSubscriptionConfig(key="grid/voltage", type="double")
+    ]
+
+    assert orchestrator._sub_voltage_dwelling == []
+    assert orchestrator._sub_control is None
+    assert orchestrator._sub_price is None
+    assert orchestrator._sub_export_price is None
+    assert orchestrator._sub_ghg_intensity is None
+    assert orchestrator._sub_frequency is None
+
+
 class _MultiGrantFederate(_FakeFederate):
     """Fake federate that returns a predefined sequence of granted times."""
 
@@ -736,6 +782,14 @@ def test_helics_fleet_multi_rate_grants_only_steps_at_requested_time(
     # Exit-time semantics: step 1 requests exit_time=60s. Five intermediate
     # grants (10-50s) are republished without stepping, then 60s is granted
     # and the fleet steps. Step 2 requests exit_time=120s and is granted.
+    grant_calls: list[tuple[float, float]] = []
+    unpatched_handle_time_grant = module.handle_time_grant
+
+    def _record_time_grant(requested: float, granted: float) -> bool:
+        grant_calls.append((requested, granted))
+        return unpatched_handle_time_grant(requested, granted)
+
+    monkeypatch.setattr(module, "handle_time_grant", _record_time_grant)
     multi_fed = _MultiGrantFederate(
         fed_name="fleet_1",
         fedinfo=fake_helics.last_fedinfo,
@@ -746,6 +800,15 @@ def test_helics_fleet_multi_rate_grants_only_steps_at_requested_time(
 
     orchestrator.run()
 
+    assert grant_calls == [
+        (60.0, 10.0),
+        (60.0, 20.0),
+        (60.0, 30.0),
+        (60.0, 40.0),
+        (60.0, 50.0),
+        (60.0, 60.0),
+        (120.0, 120.0),
+    ]
     assert fleet._step_count == 2
     assert multi_fed.requested_times == [
         60.0,
@@ -1692,10 +1755,13 @@ def test_fleet_stale_subscription_count_increases_when_no_data(
     orchestrator.register_publications()
     orchestrator.register_subscriptions(voltage_topic="grid/voltage")
 
-    for i in range(1, module.STALE_SUBSCRIPTION_THRESHOLD + 1):
+    stale_threshold = importlib.import_module(
+        "hares.helics._signals"
+    ).STALE_SUBSCRIPTION_THRESHOLD
+    for i in range(1, stale_threshold + 1):
         orchestrator._read_subscriptions()
         row = orchestrator.get_diagnostic_row()
-        if i < module.STALE_SUBSCRIPTION_THRESHOLD:
+        if i < stale_threshold:
             assert row["helics_stale_subscription_count"] == 0
         else:
             assert row["helics_stale_subscription_count"] >= 1
@@ -1908,6 +1974,151 @@ def test_fleet_required_subscription_missing_returned(
     missing_pubs, missing_subs = orchestrator._verify_registration_completeness()
     assert "nonexistent_topic" in " ".join(sorted(missing_subs))
     assert len(missing_pubs) == 0
+
+
+def test_fleet_verify_helics_counts_clean_match_logs_no_mismatch(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Matching HELICS-reported counts produce no mismatch warning."""
+    module, fake_helics = _import_fleet_module(monkeypatch)
+    fleet = _FakeFleet(fake_helics.log)
+    orchestrator = module.HELICSFleet(fleet, fed_name="fleet_1")
+    orchestrator.register_publications()
+    orchestrator.register_subscriptions(voltage_topic="grid/voltage")
+
+    monkeypatch.setattr(
+        fake_helics,
+        "helicsFederateGetPublicationCount",
+        lambda fed: len(orchestrator._publication_configs),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        fake_helics,
+        "helicsFederateGetInputCount",
+        lambda fed: len(orchestrator._subscription_configs),
+        raising=False,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="hares.helics.fleet"):
+        orchestrator._verify_helics_counts()
+
+    assert "mismatch" not in caplog.text
+
+
+def test_fleet_verify_helics_counts_mismatch_warnings_are_exact(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A HELICS-reported count that differs from the configured list warns
+    with the exact publication and subscription (input) mismatch text."""
+    module, fake_helics = _import_fleet_module(monkeypatch)
+    fleet = _FakeFleet(fake_helics.log)
+    orchestrator = module.HELICSFleet(fleet, fed_name="fleet_1")
+    orchestrator.register_publications()
+    orchestrator.register_subscriptions(voltage_topic="grid/voltage")
+
+    expected_pubs = len(orchestrator._publication_configs)
+    expected_inputs = len(orchestrator._subscription_configs)
+    monkeypatch.setattr(
+        fake_helics,
+        "helicsFederateGetPublicationCount",
+        lambda fed: expected_pubs + 1,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        fake_helics,
+        "helicsFederateGetInputCount",
+        lambda fed: expected_inputs + 2,
+        raising=False,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="hares.helics.fleet"):
+        orchestrator._verify_helics_counts()
+
+    assert (
+        f"HELICS publication count mismatch: expected {expected_pubs}, "
+        f"HELICS reports {expected_pubs + 1}"
+    ) in caplog.text
+    assert (
+        f"HELICS subscription (input) count mismatch: expected {expected_inputs}, "
+        f"HELICS reports {expected_inputs + 2}"
+    ) in caplog.text
+
+
+@pytest.mark.parametrize("missing_query", ["publication", "input"])
+def test_fleet_verify_helics_counts_missing_query_api_degrades_silently(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    missing_query: str,
+) -> None:
+    """A HELICS build without either count query API logs no mismatch."""
+    module, fake_helics = _import_fleet_module(monkeypatch)
+    fleet = _FakeFleet(fake_helics.log)
+    orchestrator = module.HELICSFleet(fleet, fed_name="fleet_1")
+    orchestrator.register_publications()
+    orchestrator.register_subscriptions(voltage_topic="grid/voltage")
+
+    if missing_query == "publication":
+        monkeypatch.setattr(
+            fake_helics,
+            "helicsFederateGetInputCount",
+            lambda fed: len(orchestrator._subscription_configs),
+            raising=False,
+        )
+    else:
+        monkeypatch.setattr(
+            fake_helics,
+            "helicsFederateGetPublicationCount",
+            lambda fed: len(orchestrator._publication_configs),
+            raising=False,
+        )
+
+    with caplog.at_level(logging.WARNING, logger="hares.helics.fleet"):
+        orchestrator._verify_helics_counts()
+
+    assert "mismatch" not in caplog.text
+
+
+@pytest.mark.parametrize("failing_query", ["publication", "input"])
+def test_fleet_verify_helics_counts_raising_query_api_degrades_silently(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failing_query: str,
+) -> None:
+    """A failure from either count query degrades silently."""
+    module, fake_helics = _import_fleet_module(monkeypatch)
+    fleet = _FakeFleet(fake_helics.log)
+    orchestrator = module.HELICSFleet(fleet, fed_name="fleet_1")
+    orchestrator.register_publications()
+    orchestrator.register_subscriptions(voltage_topic="grid/voltage")
+
+    def _raise(fed: object) -> int:
+        raise RuntimeError("synthetic count query failure")
+
+    if failing_query == "publication":
+        monkeypatch.setattr(
+            fake_helics, "helicsFederateGetPublicationCount", _raise, raising=False
+        )
+        monkeypatch.setattr(
+            fake_helics,
+            "helicsFederateGetInputCount",
+            lambda fed: len(orchestrator._subscription_configs),
+            raising=False,
+        )
+    else:
+        monkeypatch.setattr(
+            fake_helics,
+            "helicsFederateGetPublicationCount",
+            lambda fed: len(orchestrator._publication_configs),
+            raising=False,
+        )
+        monkeypatch.setattr(
+            fake_helics, "helicsFederateGetInputCount", _raise, raising=False
+        )
+
+    with caplog.at_level(logging.WARNING, logger="hares.helics.fleet"):
+        orchestrator._verify_helics_counts()
+
+    assert "mismatch" not in caplog.text
 
 
 def test_fleet_publication_units_match_the_federate_contract(

@@ -1,10 +1,27 @@
-"""Shared structural protocols and type guards for HELICS Python bindings."""
+"""Shared structural protocols, config value types, and type guards for HELICS."""
 
 import math
 import weakref
+from dataclasses import dataclass
 from typing import Any, Protocol
 
 from typing_extensions import TypeIs  # typing.TypeIs is Python 3.13+
+
+
+@dataclass(frozen=True, slots=True)
+class HELICSPublicationConfig:
+    """A registered HELICS publication's fully-qualified key and type."""
+
+    key: str
+    type: str = "double"
+
+
+@dataclass(frozen=True, slots=True)
+class HELICSSubscriptionConfig:
+    """A registered HELICS subscription's fully-qualified key and type."""
+
+    key: str
+    type: str = "double"
 
 
 def validate_timeout(value: float, name: str) -> float:
