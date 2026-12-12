@@ -399,7 +399,13 @@ TRACE_HEATING_OCHRE_KWH = 47.052
 # so the defrost-window records above hold re-verified and unchanged at
 # their 2026-10-19 values (the cause of this row's own movements lives at
 # 900 s and 3600 s steps: the ASHP-bearing goldens, not this trace).
-TRACE_HEATING_HARES_KWH = 38.0847
+# Re-captured 2026-12-12 for the window absorbed-inward solar fix (the
+# incident absorbed gain and the window's interior back-absorption rise,
+# so the zone draws less heating): the 48 h heating fell 38.0847 to
+# 35.6011 kWh. The window transmitted-solar records are unchanged (the fix
+# moves only the absorbed-inward share), and the temperature-divergence
+# records hold inside their 2 percent bound.
+TRACE_HEATING_HARES_KWH = 35.6011
 OVERNIGHT_WORST_C = 0.7844
 OVERNIGHT_MEAN_C = 0.3481
 SOLAR_MEAN_RATIO = 0.9885

@@ -3,7 +3,7 @@
   "features": [],
   "defaults_dir": "python/hares/defaults",
   "defaults_digest": "0c7f6220071c254765a5c7c43451833d289a8a51039fd36232587635fa2f21a8",
-  "git_head": "6bb7a83a5bf99e049935d09f2555596c7a900117",
+  "git_head": "0083bca0446809238cfe664bb83596168b4a6a0a",
   "git_dirty": false,
   "metrics": [],
   "products": {
@@ -156,9 +156,9 @@
         },
         {
           "name": "Total Electric Power (kW)",
-          "digest": "9e43b731f3f53e8b7a039c64c48adfb78b63e932d155b232a1e1de4470287d06",
+          "digest": "0544b4b8b12d0e5df68ef25aba7217f55916c6756a4bbb191eacb2857685466f",
           "blocks": [
-            "9e43b731f3f53e8b7a039c64c48adfb78b63e932d155b232a1e1de4470287d06"
+            "0544b4b8b12d0e5df68ef25aba7217f55916c6756a4bbb191eacb2857685466f"
           ]
         },
         {
@@ -170,9 +170,9 @@
         },
         {
           "name": "Total Reactive Power (kVAR)",
-          "digest": "8774c9e1462f9bfd63b55d6bfa4ac54c5be045397055f4f62350a84fcef4ac69",
+          "digest": "c91b7261830ee94212b2da1ff78f5cae0b52d55ccd7e13179e733c46ed96c40f",
           "blocks": [
-            "8774c9e1462f9bfd63b55d6bfa4ac54c5be045397055f4f62350a84fcef4ac69"
+            "c91b7261830ee94212b2da1ff78f5cae0b52d55ccd7e13179e733c46ed96c40f"
           ]
         },
         {
@@ -184,9 +184,9 @@
         },
         {
           "name": "Temperature - Indoor (C)",
-          "digest": "7272a78c3e68324901ce7299aa19545e49b832666c70bdb1a16eea991ba0226c",
+          "digest": "50906d75c47fc57f1b1b2d9633cea59cc40c7bc03d1092abce37a70ebbbb6ceb",
           "blocks": [
-            "7272a78c3e68324901ce7299aa19545e49b832666c70bdb1a16eea991ba0226c"
+            "50906d75c47fc57f1b1b2d9633cea59cc40c7bc03d1092abce37a70ebbbb6ceb"
           ]
         },
         {
@@ -198,16 +198,16 @@
         },
         {
           "name": "Room AC Electric Power (kW)",
-          "digest": "bba6b50e87ac538744ddde043dab831ccb3f9c8c504a321ed586f279148961e6",
+          "digest": "4e47baca589ed38ca445c3d7af1670c22be5b1a50ec309960368684ac007daef",
           "blocks": [
-            "bba6b50e87ac538744ddde043dab831ccb3f9c8c504a321ed586f279148961e6"
+            "4e47baca589ed38ca445c3d7af1670c22be5b1a50ec309960368684ac007daef"
           ]
         },
         {
           "name": "Heat Pump Water Heater Electric Power (kW)",
-          "digest": "35d3d96a1f0ede4c22aa7264eaefad46e0b02306481283e134c41162e392eb1d",
+          "digest": "de59cae21391e5b8a0b846b99e37f7d8a5f92e1db85c773ca78c64087c0cac79",
           "blocks": [
-            "35d3d96a1f0ede4c22aa7264eaefad46e0b02306481283e134c41162e392eb1d"
+            "de59cae21391e5b8a0b846b99e37f7d8a5f92e1db85c773ca78c64087c0cac79"
           ]
         },
         {
@@ -282,16 +282,16 @@
         },
         {
           "name": "HVAC Cooling End Use Electric Power (kW)",
-          "digest": "bba6b50e87ac538744ddde043dab831ccb3f9c8c504a321ed586f279148961e6",
+          "digest": "4e47baca589ed38ca445c3d7af1670c22be5b1a50ec309960368684ac007daef",
           "blocks": [
-            "bba6b50e87ac538744ddde043dab831ccb3f9c8c504a321ed586f279148961e6"
+            "4e47baca589ed38ca445c3d7af1670c22be5b1a50ec309960368684ac007daef"
           ]
         },
         {
           "name": "Water Heating End Use Electric Power (kW)",
-          "digest": "35d3d96a1f0ede4c22aa7264eaefad46e0b02306481283e134c41162e392eb1d",
+          "digest": "de59cae21391e5b8a0b846b99e37f7d8a5f92e1db85c773ca78c64087c0cac79",
           "blocks": [
-            "35d3d96a1f0ede4c22aa7264eaefad46e0b02306481283e134c41162e392eb1d"
+            "de59cae21391e5b8a0b846b99e37f7d8a5f92e1db85c773ca78c64087c0cac79"
           ]
         },
         {

@@ -159,7 +159,7 @@ pub struct GasEnergyMetrics {
 /// unconditioned duct zones; neither belongs in the conditioned-zone balance.
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct EnvelopeComponentLoadsKwh {
-    /// Window transmitted + absorbed-inward solar gain.
+    /// Window transmitted (through-glass) solar gain only.
     pub window_solar_kwh: f64,
     /// Window conduction into the zone (interior-surface convection —
     /// OCHRE's "Window" component-load category, which covers conduction

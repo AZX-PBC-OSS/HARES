@@ -790,13 +790,15 @@ the references' differing scopes.
   Nothing leaves.
 - **HARES behavior (since this fix):** the diffuse distribution's
   denominator gains each zone's windows at
-  `Area × (τ_diffuse + SHGC − τ)` (`solar.rs`
-  `compute_solar_distribution_into_generic`, the same structure as the
-  EnergyPlus `SUM1`); the transmittance-weighted share of the pool leaves
-  (lost), the absorptance-weighted share splits by the window's
-  inward-flowing fraction N_i (inward to zone air, outward conducted
-  away), the same decomposition the window's beam-absorbed solar already
-  applies (`apply_solar_inputs`). One path for transmitted solar and
+  `Area × (τ_diffuse + (SHGC − τ) / N_i)` (`solar.rs`
+  `window_diffuse_share` feeding `distribute_solar_weights`, the same
+  structure as the EnergyPlus `SUM1`). `SHGC − τ` is already the
+  inward-flowing absorbed fraction `N_i · α_sol`, so dividing by `N_i`
+  recovers the true glass absorptance `α_sol = (SHGC − τ) / N_i`; the
+  distribution applies `N_i` once more, so the window's inward
+  back-absorption weight is `Area × (SHGC − τ)` and its outward conducted
+  weight is `Area × (SHGC − τ) · (1 − N_i) / N_i`. The transmittance-weighted
+  share of the pool leaves (lost). One path for transmitted solar and
   lighting: both flow through `distribute_transmitted_solar`.
 - **Justification:** class (a) against OCHRE, class (b) fix in HARES:
   HARES distributed the diffuse pool over the opaque surfaces only (the
@@ -806,15 +808,18 @@ the references' differing scopes.
   HARES's own SHGC decomposition for consistency between the beam and
   diffuse paths; EnergyPlus resolves the glass-layer heat balance
   explicitly (a later refinement if the layer model arrives).
-- **Measured impact:** on the seven committed goldens (every one has
-  windows) the annual gross consumption moved ≤ 0.005 %, in the
-  expected directions: cooling fell where cooling runs
-  (consumer_shape hvac_cooling 1115.28 → 1114.72 kWh), heating rose
-  slightly (95.12 → 95.18 kWh), and the free-float BESTEST peaks fell
-  (  900FF peak 46.61 → 45.96 °C, min 3.44 → 3.18 °C); case 600's annual
-  cooling fell 6134.0 → 5905.8 kWh. The committed goldens are the
-  re-captured values; the pinning test closes the balance exactly
-  (pool == opaque + out + inward).
+- **Measured impact:** the window's transmittance share of the diffuse
+  and lighting pool leaves the zone instead of being absorbed. The
+  committed goldens were re-captured with the corrected absorbed-inward
+  split (see "Window absorbed-inward solar is `SHGC - τ`, not
+  `(SHGC - τ) · N_i`" in `docs/PHYSICS_DECISIONS.md`), whose larger
+  movement dominates the re-capture: `full_year_hourly` moves its
+  `envelope_loads_kwh.hvac_cooling_kwh` 498.83 to 625.15 kWh and its
+  `hvac_heating_kwh` 11185.64 to 10868.75 kWh, and the free-float
+  BESTEST 900FF peak sits at 46.998743 °C with its minimum at
+  2.764613 °C. The committed goldens are the re-captured values; the
+  pinning test closes the balance exactly (pool == opaque + out +
+  inward).
 - **Pinning tests:** `crates/hares-envelope/src/thermal_solver/solar.rs`
    (`diffuse_pool_leaves_back_out_through_the_windows`: the closed-form
    EnergyPlus shares and the energy closure;

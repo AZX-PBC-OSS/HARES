@@ -750,6 +750,40 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-12: window absorbed-inward solar no longer applies the
+  inward-flowing fraction `N_i` twice. Standard glazing optics give
+  `SHGC = tau + N_i * alpha_sol`, so `SHGC - tau` is already the
+  inward-flowing absorbed fraction and the true glass absorptance is
+  `(SHGC - tau) / N_i`; `resolve_one_window` had stored
+  `(SHGC - tau) * N_i` as the incident absorbed gain, dropping the
+  `1 - N_i` share and contradicting cooling autosizing, and
+  `window_diffuse_share` had passed `SHGC - tau` into the interior
+  diffuse and lighting distribution, which applies `N_i` once more. The
+  transmitted-only `envelope_loads_kwh.window_solar_kwh` is unchanged in
+  every manifest; the absorbed-inward solar and the window's interior
+  back-absorption rise, so cooling rises and heating falls. All twelve
+  manifests are re-captured: `full_year_hourly` moves
+  `envelope_loads_kwh.hvac_cooling_kwh` 498.83 to 625.15 kWh and
+  `hvac_heating_kwh` 11185.64 to 10868.75 kWh (gross 9241.18 to 9271.75
+  kWh); `consumer_shape_900s` moves cooling 3854.77 to 4130.82 kWh and
+  heating 1819.01 to 1680.96 kWh (gross 12131.34 to 12214.79 kWh); the
+  DST `full_year_900s_dst` moves heating 11911.35 to 11539.59 kWh and
+  cooling 545.39 to 671.54 kWh (gross 13325.01 to 13144.54 kWh, the
+  heating-dominated case where the heating saving outweighs the cooling
+  gain); `economizer_shoulder_season` moves heating 261.06 to 241.55
+  kWh and cooling 13.51 to 14.06 kWh; `weather_wrap_900s` moves heating
+  335.55 to 331.70 kWh; `leap_year_february_900s` moves heating 244.33
+  to 239.69 kWh; `month_boundary_billing_3600s` moves heating 899.40 to
+  881.25 kWh; `der_pv_battery_900s` moves heating 25.47 to 17.00 kWh
+  and `der_pv_battery_ev_900s` moves cooling 9.67 to 15.02 kWh with
+  heating 14.86 to 12.02 kWh; the fleets move the same way
+  (`fleet_mixed_offset` homes' heating 884.03 to 866.85, 95.88 to 91.00
+  and 72.75 to 68.51 kWh; `fleet_same_offset_300s` homes' cooling 2.83
+  to 4.55, 33.88 to 36.60 and 10.90 to 13.70 kWh). `resstock_2025_fleet`
+  carries no metrics rows; its fleet aggregate frame columns move
+  (cooling, indoor temperature and the aggregate power columns). No
+  manifest is bitwise identical: every one of the twelve has windows.
+
 - 2026-12-12: a gas storage water heater no longer burns a phantom
   standing pilot when neither a pilot power nor an ignition type is
   configured. The standard HPXML `<WaterHeatingSystem>` and the Python

@@ -3051,3 +3051,57 @@ numeric oracles and the 8 HVI-certified RenewAire cross-form rows live in
 `crates/hares-physics/src/ventilation.rs`, the boundary rules in
 `crates/hares-input/src/hpxml/ventilation.rs`, and the end-to-end behaviour
 in `crates/hares-core/tests/ventilation_flow_envelope_coupling.rs`.
+
+## Window absorbed-inward solar is `SHGC - τ`, not `(SHGC - τ) · N_i`
+
+Standard glazing optics split the solar heat gain coefficient into the
+directly transmitted and the inward-flowing absorbed fractions
+(ASHRAE Handbook of Fundamentals 2021 Ch. 15, ISO 15099 Sec. 4.2.1):
+
+```text
+SHGC = τ + N_i · α_sol   ==>   SHGC - τ = N_i · α_sol
+```
+
+`SHGC - τ` is therefore already the inward-flowing absorbed solar
+fraction, and the true glass absorptance is
+`α_sol = (SHGC - τ) / N_i`. EnergyPlus computes exactly this
+(`vendors/EnergyPlus/src/EnergyPlus/Material.cc`:
+`SolarAbsorb = (SimpleWindowSHGC - Trans) / InflowFraction`) and OCHRE
+does the same (`vendors/OCHRE/ochre/utils/envelope.py`: `absorptivity =
+(window_shgc - transmittance) / radiation_frac`).
+
+Two HARES sites had treated `SHGC - τ` as the raw glass absorptance and
+multiplied by `N_i` (`WindowSolarProperties::radiation_frac`) a second
+time, dropping the `1 - N_i` share of every window's inward absorbed
+solar:
+
+- `ThermalSolver::resolve_one_window` stored `(SHGC - τ) · N_i` as the
+  incident absorbed gain, so `through_glass_w + absorbed_zone_w` fell
+  short of `area · SHGC · poa` and contradicted cooling autosizing
+  (which uses the full SHGC).
+- `window_diffuse_share` passed `α = SHGC - τ` into the diffuse pool
+  distribution, which applies `N_i` once more, so the window's interior
+  back-absorption was under-weighted by `N_i` in `SUM1`.
+
+Both now use the EnergyPlus and OCHRE decomposition:
+`resolve_one_window` stores `(SHGC - τ)` directly, so
+`through_glass_w + absorbed_zone_w == area · SHGC · poa` invariant to
+`N_i`, and `window_diffuse_share` divides by `N_i` before the
+distribution applies it, so the window's inward back-absorption weight is
+`Area · (SHGC - τ)`. `WindowSolarProperties::validate` fails closed at
+construction when `radiation_frac` is outside the finite `(0, 1]` or
+when the diffuse transmittance plus the recovered glass absorptance
+exceeds `1.0 + 1e-12`, so the division cannot reach a silent clamp or a
+zero fallback.
+
+Measured direction of the delta (the affected BESTEST cases run at the
+parent and the tip, every movement the windowed solar's): Case 600
+cooling 5411.481456 to 5708.166274 kWh (enters its band, the under-floor
+drift baseline retired) and heating 4033.911883 to 4004.540334 kWh;
+Case 900 heating 1342.637964 to 1255.408798 kWh (the deficit widens,
+still under the floor) and cooling 2414.283991 to 2621.722660 kWh; Case
+600FF peak 70.248155 to 73.255065 °C and minimum -12.002474 to
+-11.946046 °C; Case 900FF peak 45.528453 to 46.998743 °C (now over the
+ceiling) and minimum 2.379882 to 2.764613 °C. The windowless in-depth
+controls are bitwise unchanged at both commits: 195 heating 3979.967248
+and cooling 601.819095, 395 heating 4385.626148 and cooling 11.988883.
