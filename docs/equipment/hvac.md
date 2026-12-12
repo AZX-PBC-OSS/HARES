@@ -24,7 +24,7 @@ Per-component power telemetry (`compressor_kw`, `fan_kw`, `crankcase_kw`, `backu
 
 ## Efficiency Ratings and Multi-Speed Resolution
 
-**Source**: `crates/hares-input/src/hvac_rating.rs`, `crates/hares-input/src/defaults.rs`, `crates/hares-input/src/hpxml/resolve_hvac.rs`, `crates/hares-physics/src/hvac_ratings.rs`
+**Source**: `crates/hares-input/src/hvac_rating.rs`, `crates/hares-input/src/defaults/hvac_curves.rs`, `crates/hares-input/src/defaults/multispeed.rs`, `crates/hares-input/src/hpxml/resolve_hvac.rs`, `crates/hares-physics/src/hvac_ratings.rs`
 
 HPXML efficiency ratings flow through a typed vocabulary of twelve live metrics (`SEER`, `SEER2`, `EER`, `EER2`, `CEER`, `kW/ton`, `HSPF`, `HSPF2`, `AFUE`, `Percent`, `COP`, `CSPF`). Each cross-metric conversion happens exactly once, at the site the table below names:
 

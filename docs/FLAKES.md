@@ -7,8 +7,8 @@ with `--test-threads=1` attribution available so flakes are nameable.
 
 ## F-001: hares-input generator-defaults tests (status: unreproduced)
 - **Observed once (2026-09-11):**
-  `defaults::tests::malformed_generator_efficiency_curve_returns_none` and
-  `defaults::tests::generator_dir_ignores_csv_with_battery_header_columns`
+  `defaults::equipment::tests::malformed_generator_efficiency_curve_is_a_typed_error` and
+  `defaults::equipment::tests::generator_dir_ignores_csv_with_battery_header_columns`
   failed together in one full observe-featured three-crate run
   (`cargo test --features observe -p hares-envelope -p hares-input -p hares-core`),
   then passed in every subsequent run.

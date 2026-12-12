@@ -681,7 +681,7 @@ static UNIT_SUFFIX_ALLOWED: &[&str] = &[
     "crates/hares-core/src/telemetry.rs",
     "crates/hares-envelope/src/electrical_solver.rs",
     "crates/hares-fleet/src/fold.rs",
-    "crates/hares-input/src/defaults.rs",
+    "crates/hares-input/src/defaults/water_heating.rs",
     "crates/hares-input/src/hpxml/elements/table.rs",
     "crates/hares-input/src/hpxml/equipment.rs",
     "crates/hares-input/src/hpxml/mod.rs",

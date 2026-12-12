@@ -407,6 +407,45 @@ tdb_bounds = [-25.0, 25.0]
     assert_eq!(cooling.variants[0].name, "HP_Cooling_Mode");
     assert_eq!(heating.variants[0].name, "HP_Heating_Mode");
 }
+
+#[test]
+fn defaults_domain_types_remain_available_from_defaults_module() {
+    use hares_input::defaults::{
+        BiquadraticCoefficients, DefaultsCategory, DefaultsStore, EquipmentDefaults,
+        GeneratorCurvePointToml, GeneratorEfficiencyCurve, HvacCurveSet, HvacCurveVariant,
+        PvPanelDefaults, VehicleMapping, VehicleMappingEntry, WaterHeatingDefaults,
+    };
+
+    let defaults_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../python/hares/defaults");
+    let store = DefaultsStore::load(&defaults_dir).expect("load shipped defaults");
+
+    let coefficients: &BiquadraticCoefficients = store
+        .hvac_cooling_coefficients("Air Conditioner")
+        .expect("air conditioner curves");
+    let curve_set: &HvacCurveSet = coefficients;
+    let variant: &HvacCurveVariant = &curve_set.variants[0];
+    let panel: &PvPanelDefaults = store
+        .pv_panel_defaults("standard_440")
+        .expect("standard panel");
+    let mapping: &VehicleMapping = store.ev_mapping().expect("vehicle mapping");
+    let entry: &VehicleMappingEntry = mapping.get("Vehicle 1").expect("first vehicle");
+    let water: &WaterHeatingDefaults = store.water_heating_defaults().expect("water defaults");
+    let generator: &GeneratorEfficiencyCurve =
+        store.generator_curve.as_ref().expect("generator curve");
+    let point: &GeneratorCurvePointToml = generator.points.first().expect("first curve point");
+    let equipment: &EquipmentDefaults = store
+        .equipment_defaults(DefaultsCategory::Generator, "efficiency_curve")
+        .expect("generic generator defaults");
+
+    assert!(!variant.name.is_empty());
+    assert!(panel.panel_watts > 0);
+    assert_eq!(mapping.count(), 50);
+    assert_eq!(entry.profile_column, "Vehicle 1");
+    assert!(water.row_count() > 0);
+    assert!(point.capacity_ratio.is_finite());
+    assert!(!equipment.params.is_empty());
+}
+
 // ===========================================================================
 // 9. ResStock state fallback error
 // ===========================================================================
