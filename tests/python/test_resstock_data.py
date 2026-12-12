@@ -6,6 +6,7 @@ import dataclasses
 import io
 import sys
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -1075,7 +1076,12 @@ def _fake_fleet_building(tmp_path: Path):
         sample_weight: float | None = None,
         **kwargs: object,
     ) -> ResStockBuilding:
-        bdir = (cache_dir or tmp_path) / version / f"bldg{bldg_id:07d}"
+        bdir = (
+            (cache_dir or tmp_path)
+            / version
+            / f"upgrade={upgrade_id}"
+            / f"bldg{bldg_id:07d}"
+        )
         bdir.mkdir(parents=True, exist_ok=True)
         h = bdir / "home.xml"
         s = bdir / "in.schedules.csv"
@@ -1092,6 +1098,34 @@ def _fake_fleet_building(tmp_path: Path):
         )
 
     return _inner
+
+
+def _zip_serving_download(
+    zip_by_url: dict[str, bytes], calls: list[str]
+) -> Callable[[str, Path], None]:
+    """Return a ``_download_file`` stand-in writing the ZIP bytes for *url*.
+
+    Recording every requested URL in *calls* lets a test assert which downloads
+    actually happened, while an unmapped URL fails loudly instead of returning
+    stale bytes.
+    """
+
+    def _download(url: str, dest: Path) -> None:
+        calls.append(url)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(zip_by_url[url])
+
+    return _download
+
+
+def _untyped(fn: Callable[..., object]) -> Callable[..., object]:
+    """Return *fn* viewed as an untyped callable.
+
+    The fail-closed validators exist for callers the type checker never sees
+    (untyped Python, dynamic dispatch), so their wiring is exercised by calling
+    each entry point the way such a caller would.
+    """
+    return fn
 
 
 # ---------------------------------------------------------------------------
@@ -1831,7 +1865,7 @@ class TestBuildingCacheIntegrity:
         from hares.data._checksum import write_sha256_sidecar
         from hares.data.resstock import fetch_resstock_building
 
-        bldg_dir = tmp_path / "2024.2" / "bldg0000001"
+        bldg_dir = tmp_path / "2024.2" / "upgrade=0" / "bldg0000001"
         bldg_dir.mkdir(parents=True)
         hpxml_path = bldg_dir / "home.xml"
         schedule_path = bldg_dir / "in.schedules.csv"
@@ -1873,7 +1907,7 @@ class TestBuildingCacheIntegrity:
             hpxml_content=_minimal_hpxml("G0800130"),
             schedule_content="hour,val\n0,1\n",
         )
-        bldg_dir = tmp_path / "2024.2" / "bldg0000001"
+        bldg_dir = tmp_path / "2024.2" / "upgrade=0" / "bldg0000001"
         bldg_dir.mkdir(parents=True)
         hpxml_path = bldg_dir / "home.xml"
         schedule_path = bldg_dir / "in.schedules.csv"
@@ -1922,3 +1956,683 @@ class TestBuildingCacheIntegrity:
 
         assert validate_cache_integrity(result.hpxml_path) is True
         assert validate_cache_integrity(result.schedule_path) is True
+
+
+# ---------------------------------------------------------------------------
+# 15. Upgrade-partitioned building cache isolation
+# ---------------------------------------------------------------------------
+
+
+class TestUpgradeCacheIsolation:
+    """Each upgrade scenario caches its building bundle in its own directory, so
+    one upgrade's files can never serve another and a legacy unpartitioned
+    directory is never mistaken for the baseline."""
+
+    def test_different_upgrades_of_same_building_cache_independently(
+        self, tmp_path: Path
+    ) -> None:
+        from hares.data.resstock import _version_config, _zip_url, fetch_resstock_building
+
+        cfg = _version_config("2024.2")
+        zip_by_url = {
+            _zip_url(cfg, 1, 0): _make_zip(schedule_content="baseline\n"),
+            _zip_url(cfg, 1, 3): _make_zip(schedule_content="upgrade-three\n"),
+        }
+        calls: list[str] = []
+        dummy_epw = tmp_path / "dummy.epw"
+        dummy_epw.write_text("EPW data")
+
+        with (
+            mock.patch(
+                "hares.data.resstock._download_file",
+                side_effect=_zip_serving_download(zip_by_url, calls),
+            ),
+            mock.patch(
+                "hares.data.weather.get_epw_for_fips", return_value=dummy_epw
+            ),
+        ):
+            baseline = fetch_resstock_building(
+                1,
+                version="2024.2",
+                upgrade_id=0,
+                cache_dir=tmp_path,
+                sample_weight=1.0,
+            )
+            upgrade = fetch_resstock_building(
+                1,
+                version="2024.2",
+                upgrade_id=3,
+                cache_dir=tmp_path,
+                sample_weight=1.0,
+            )
+            # Re-fetching each upgrade must reuse its own verified cache entry.
+            baseline_again = fetch_resstock_building(
+                1,
+                version="2024.2",
+                upgrade_id=0,
+                cache_dir=tmp_path,
+                sample_weight=1.0,
+            )
+            upgrade_again = fetch_resstock_building(
+                1,
+                version="2024.2",
+                upgrade_id=3,
+                cache_dir=tmp_path,
+                sample_weight=1.0,
+            )
+
+        assert baseline.hpxml_path.parent == (
+            tmp_path / "2024.2" / "upgrade=0" / "bldg0000001"
+        )
+        assert upgrade.hpxml_path.parent == (
+            tmp_path / "2024.2" / "upgrade=3" / "bldg0000001"
+        )
+        assert baseline.schedule_path.read_text() == "baseline\n"
+        assert upgrade.schedule_path.read_text() == "upgrade-three\n"
+        assert baseline_again.hpxml_path == baseline.hpxml_path
+        assert upgrade_again.hpxml_path == upgrade.hpxml_path
+        assert sorted(u for u in calls if u.endswith(".zip")) == sorted(zip_by_url)
+
+    def test_upgrade_fetched_before_baseline_does_not_poison_baseline(
+        self, tmp_path: Path
+    ) -> None:
+        from hares.data.resstock import _version_config, _zip_url, fetch_resstock_building
+
+        cfg = _version_config("2024.2")
+        zip_by_url = {
+            _zip_url(cfg, 1, 5): _make_zip(schedule_content="upgrade-five\n"),
+            _zip_url(cfg, 1, 0): _make_zip(schedule_content="baseline\n"),
+        }
+        calls: list[str] = []
+        dummy_epw = tmp_path / "dummy.epw"
+        dummy_epw.write_text("EPW data")
+
+        with (
+            mock.patch(
+                "hares.data.resstock._download_file",
+                side_effect=_zip_serving_download(zip_by_url, calls),
+            ),
+            mock.patch(
+                "hares.data.weather.get_epw_for_fips", return_value=dummy_epw
+            ),
+        ):
+            upgrade = fetch_resstock_building(
+                1,
+                version="2024.2",
+                upgrade_id=5,
+                cache_dir=tmp_path,
+                sample_weight=1.0,
+            )
+            baseline = fetch_resstock_building(
+                1,
+                version="2024.2",
+                upgrade_id=0,
+                cache_dir=tmp_path,
+                sample_weight=1.0,
+            )
+
+        assert upgrade.schedule_path.read_text() == "upgrade-five\n"
+        assert baseline.schedule_path.read_text() == "baseline\n"
+        assert upgrade.hpxml_path.parent != baseline.hpxml_path.parent
+
+    def test_legacy_unpartitioned_cache_dir_is_not_reused_for_baseline(
+        self, tmp_path: Path
+    ) -> None:
+        from hares.data._checksum import write_sha256_sidecar
+        from hares.data.resstock import _version_config, _zip_url, fetch_resstock_building
+
+        legacy_dir = tmp_path / "2024.2" / "bldg0000001"
+        legacy_dir.mkdir(parents=True)
+        legacy_hpxml = legacy_dir / "home.xml"
+        legacy_schedule = legacy_dir / "in.schedules.csv"
+        legacy_hpxml.write_text(_minimal_hpxml("G0800130"))
+        legacy_schedule.write_text("legacy sentinel\n")
+        write_sha256_sidecar(legacy_hpxml)
+        write_sha256_sidecar(legacy_schedule)
+
+        cfg = _version_config("2024.2")
+        zip_by_url = {_zip_url(cfg, 1, 0): _make_zip(schedule_content="fresh\n")}
+        calls: list[str] = []
+        dummy_epw = tmp_path / "dummy.epw"
+        dummy_epw.write_text("EPW data")
+
+        with (
+            mock.patch(
+                "hares.data.resstock._download_file",
+                side_effect=_zip_serving_download(zip_by_url, calls),
+            ),
+            mock.patch(
+                "hares.data.weather.get_epw_for_fips", return_value=dummy_epw
+            ),
+        ):
+            result = fetch_resstock_building(
+                1,
+                version="2024.2",
+                upgrade_id=0,
+                cache_dir=tmp_path,
+                sample_weight=1.0,
+            )
+
+        assert result.hpxml_path.parent == (
+            tmp_path / "2024.2" / "upgrade=0" / "bldg0000001"
+        )
+        assert result.schedule_path.read_text() == "fresh\n"
+        # The unprovenanced legacy files are untouched, never served as baseline.
+        assert legacy_schedule.read_text() == "legacy sentinel\n"
+        assert [u for u in calls if u.endswith(".zip")] == [_zip_url(cfg, 1, 0)]
+
+    def test_version_enum_and_string_share_same_upgrade_cache_entry(
+        self, tmp_path: Path
+    ) -> None:
+        from hares.data.resstock import (
+            ResStockVersion,
+            _version_config,
+            _zip_url,
+            fetch_resstock_building,
+        )
+
+        cfg = _version_config("2024.2")
+        zip_by_url = {_zip_url(cfg, 1, 2): _make_zip(schedule_content="upgrade-two\n")}
+        calls: list[str] = []
+        dummy_epw = tmp_path / "dummy.epw"
+        dummy_epw.write_text("EPW data")
+
+        with (
+            mock.patch(
+                "hares.data.resstock._download_file",
+                side_effect=_zip_serving_download(zip_by_url, calls),
+            ),
+            mock.patch(
+                "hares.data.weather.get_epw_for_fips", return_value=dummy_epw
+            ),
+        ):
+            from_enum = fetch_resstock_building(
+                1,
+                version=ResStockVersion.V2024_2,
+                upgrade_id=2,
+                cache_dir=tmp_path,
+                sample_weight=1.0,
+            )
+            from_string = fetch_resstock_building(
+                1,
+                version="2024.2",
+                upgrade_id=2,
+                cache_dir=tmp_path,
+                sample_weight=1.0,
+            )
+
+        assert from_enum.hpxml_path == from_string.hpxml_path
+        assert [u for u in calls if u.endswith(".zip")] == [_zip_url(cfg, 1, 2)]
+
+    def test_multi_digit_upgrade_id_uses_unpadded_upgrade_segment(
+        self, tmp_path: Path
+    ) -> None:
+        from hares.data.resstock import _version_config, _zip_url, fetch_resstock_building
+
+        cfg = _version_config("2024.2")
+        zip_url = _zip_url(cfg, 1, 100)
+        assert "upgrade=100" in zip_url
+        assert "up100.zip" in zip_url
+
+        calls: list[str] = []
+        dummy_epw = tmp_path / "dummy.epw"
+        dummy_epw.write_text("EPW data")
+        with (
+            mock.patch(
+                "hares.data.resstock._download_file",
+                side_effect=_zip_serving_download({zip_url: _make_zip()}, calls),
+            ),
+            mock.patch(
+                "hares.data.weather.get_epw_for_fips", return_value=dummy_epw
+            ),
+        ):
+            result = fetch_resstock_building(
+                1,
+                version="2024.2",
+                upgrade_id=100,
+                cache_dir=tmp_path,
+                sample_weight=1.0,
+            )
+
+        assert result.hpxml_path.parent == (
+            tmp_path / "2024.2" / "upgrade=100" / "bldg0000001"
+        )
+
+    def test_nonbaseline_upgrades_isolate_buildings_and_share_canonical_weather(
+        self, tmp_path: Path
+    ) -> None:
+        from hares.data.resstock import (
+            ResStockVersion,
+            _version_config,
+            _weather_url,
+            _zip_url,
+            fetch_resstock_building,
+        )
+
+        cfg = _version_config("2025.1")
+        hpxml_by_upgrade = {
+            upgrade_id: _minimal_hpxml("G0800130").replace(
+                "<HPXML>", f"<HPXML><!-- upgrade={upgrade_id} -->"
+            )
+            for upgrade_id in (11, 16)
+        }
+        zip_by_url = {
+            _zip_url(cfg, 1, upgrade_id): _make_zip(
+                hpxml_content=hpxml_by_upgrade[upgrade_id],
+                schedule_content=f"upgrade={upgrade_id}\n",
+            )
+            for upgrade_id in (11, 16)
+        }
+        weather_url = _weather_url(cfg, "CO", "G0800130")
+        calls: list[str] = []
+
+        def download(url: str, dest: Path) -> None:
+            calls.append(url)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if url.endswith(".zip"):
+                dest.write_bytes(zip_by_url[url])
+            else:
+                assert url == weather_url
+                dest.write_text("shared weather\n")
+
+        with mock.patch("hares.data.resstock._download_file", side_effect=download):
+            upgrade_eleven = fetch_resstock_building(
+                1,
+                version=ResStockVersion.V2025_1,
+                upgrade_id=11,
+                cache_dir=tmp_path,
+                sample_weight=1.0,
+            )
+            upgrade_sixteen = fetch_resstock_building(
+                1,
+                version="2025.1",
+                upgrade_id=16,
+                cache_dir=tmp_path,
+                sample_weight=1.0,
+            )
+
+        assert upgrade_eleven.hpxml_path.parent == (
+            tmp_path / "2025.1" / "upgrade=11" / "bldg0000001"
+        )
+        assert upgrade_sixteen.hpxml_path.parent == (
+            tmp_path / "2025.1" / "upgrade=16" / "bldg0000001"
+        )
+        assert upgrade_eleven.hpxml_path.read_text() == hpxml_by_upgrade[11]
+        assert upgrade_sixteen.hpxml_path.read_text() == hpxml_by_upgrade[16]
+        assert upgrade_eleven.schedule_path.read_text() == "upgrade=11\n"
+        assert upgrade_sixteen.schedule_path.read_text() == "upgrade=16\n"
+        expected_weather = tmp_path / "2025.1" / "weather" / "G0800130_2018.csv"
+        assert upgrade_eleven.weather_path == expected_weather
+        assert upgrade_sixteen.weather_path == expected_weather
+        assert [url for url in calls if url.endswith(".zip")] == list(zip_by_url)
+        assert calls.count(weather_url) == 1
+
+    def test_fleet_fetches_distinct_upgrades_without_cross_upgrade_collision(
+        self, tmp_path: Path
+    ) -> None:
+        from hares.data.resstock import _version_config, _zip_url, fetch_resstock_fleet
+
+        cfg = _version_config("2024.2")
+        upgrade_ids = (0, 4, 11, 16, 100)
+        zip_by_url: dict[str, bytes] = {}
+        for upgrade_id in upgrade_ids:
+            for bldg_id in (1, 2):
+                zip_by_url[_zip_url(cfg, bldg_id, upgrade_id)] = _make_zip(
+                    schedule_content=f"upgrade={upgrade_id} bldg={bldg_id}\n"
+                )
+        calls: list[str] = []
+        dummy_epw = tmp_path / "dummy.epw"
+        dummy_epw.write_text("EPW data")
+        meta = tmp_path / "metadata.parquet"
+        meta.write_bytes(_make_metadata_parquet([1, 2]))
+
+        with (
+            mock.patch(
+                "hares.data.resstock._download_file",
+                side_effect=_zip_serving_download(zip_by_url, calls),
+            ),
+            mock.patch(
+                "hares.data.weather.get_epw_for_fips", return_value=dummy_epw
+            ),
+        ):
+            fetched = {
+                upgrade_id: fetch_resstock_fleet(
+                    meta,
+                    bldg_ids=[1, 2],
+                    version="2024.2",
+                    upgrade_id=upgrade_id,
+                    cache_dir=tmp_path,
+                )
+                for upgrade_id in upgrade_ids
+            }
+
+        for upgrade_id, buildings in fetched.items():
+            by_id = {b.bldg_id: b for b in buildings}
+            assert set(by_id) == {1, 2}
+            for bldg_id, building in by_id.items():
+                assert building.schedule_path.read_text() == (
+                    f"upgrade={upgrade_id} bldg={bldg_id}\n"
+                )
+                assert building.hpxml_path.parent == (
+                    tmp_path
+                    / "2024.2"
+                    / f"upgrade={upgrade_id}"
+                    / f"bldg{bldg_id:07d}"
+                )
+        assert sorted(u for u in calls if u.endswith(".zip")) == sorted(zip_by_url)
+
+
+# ---------------------------------------------------------------------------
+# 16. Fail-closed upgrade_id / bldg_id validation
+# ---------------------------------------------------------------------------
+
+
+_NON_INT_IDS: list[object] = [True, False, "0", 1.5, None]
+_NON_INT_IDS_CASES = ["bool-true", "bool-false", "string", "float", "none"]
+
+
+class TestResStockInputValidation:
+    """Invalid scenario identifiers fail closed with ``TypeError`` (bool or
+    non-int) or ``ValueError`` (out of range) before any metadata scan, disk
+    write, or network call."""
+
+    def test_unknown_version_fails_before_metadata_or_download(
+        self, tmp_path: Path
+    ) -> None:
+        from hares.data import resstock
+
+        missing_metadata = tmp_path / "missing.parquet"
+        with (
+            mock.patch.object(resstock, "_download_file") as download,
+            mock.patch.object(resstock, "ThreadPoolExecutor") as pool,
+        ):
+            with pytest.raises(ValueError, match="Unknown ResStock version"):
+                resstock.fetch_resstock_building(
+                    1,
+                    version="2024.99",
+                    cache_dir=tmp_path,
+                    metadata_path=missing_metadata,
+                )
+            with pytest.raises(ValueError, match="Unknown ResStock version"):
+                resstock.fetch_resstock_fleet(
+                    missing_metadata,
+                    bldg_ids=[1],
+                    version="2024.99",
+                    cache_dir=tmp_path,
+                )
+            with pytest.raises(ValueError, match="Unknown ResStock version"):
+                resstock._fetch_fleet([1], "2024.99", tmp_path, 0, {1: 1.0})
+
+        download.assert_not_called()
+        pool.assert_not_called()
+        assert list(tmp_path.iterdir()) == []
+
+    @pytest.mark.parametrize("bad", _NON_INT_IDS, ids=_NON_INT_IDS_CASES)
+    def test_validate_upgrade_id_rejects_non_int(self, bad: object) -> None:
+        from hares.data.resstock import _validate_upgrade_id
+
+        with pytest.raises(TypeError, match="upgrade_id must be an int"):
+            _validate_upgrade_id(bad)
+
+    @pytest.mark.parametrize("bad", [-1, -100], ids=["minus-one", "minus-hundred"])
+    def test_validate_upgrade_id_rejects_negative(self, bad: int) -> None:
+        from hares.data.resstock import _validate_upgrade_id
+
+        with pytest.raises(ValueError, match="upgrade_id must be >= 0"):
+            _validate_upgrade_id(bad)
+
+    def test_validate_upgrade_id_accepts_zero_and_positive(self) -> None:
+        from hares.data.resstock import _validate_upgrade_id
+
+        assert _validate_upgrade_id(0) == 0
+        assert _validate_upgrade_id(11) == 11
+
+    @pytest.mark.parametrize("bad", _NON_INT_IDS, ids=_NON_INT_IDS_CASES)
+    def test_validate_bldg_id_rejects_non_int(self, bad: object) -> None:
+        from hares.data.resstock import _validate_bldg_id
+
+        with pytest.raises(TypeError, match="bldg_id must be an int"):
+            _validate_bldg_id(bad)
+
+    @pytest.mark.parametrize("bad", [0, -1], ids=["zero", "negative"])
+    def test_validate_bldg_id_rejects_non_positive(self, bad: int) -> None:
+        from hares.data.resstock import _validate_bldg_id
+
+        with pytest.raises(ValueError, match="bldg_id must be >= 1"):
+            _validate_bldg_id(bad)
+
+    @pytest.mark.parametrize("bad", _NON_INT_IDS, ids=_NON_INT_IDS_CASES)
+    def test_cache_and_url_builders_reject_non_int_upgrade_id(
+        self, tmp_path: Path, bad: object
+    ) -> None:
+        from hares.data import resstock
+
+        cfg = resstock._version_config("2024.2")
+        cache_dir = _untyped(resstock._building_cache_dir)
+        zip_url = _untyped(resstock._zip_url)
+        meta_url = _untyped(resstock.metadata_url)
+
+        with pytest.raises(TypeError, match="upgrade_id must be an int"):
+            cache_dir(tmp_path, "2024.2", 1, bad)
+        with pytest.raises(TypeError, match="upgrade_id must be an int"):
+            zip_url(cfg, 1, bad)
+        with pytest.raises(TypeError, match="upgrade_id must be an int"):
+            meta_url(cfg, bad)
+
+    @pytest.mark.parametrize("bad", [-1, -100], ids=["minus-one", "minus-hundred"])
+    def test_cache_and_url_builders_reject_negative_upgrade_id(
+        self, tmp_path: Path, bad: int
+    ) -> None:
+        from hares.data import resstock
+
+        cfg = resstock._version_config("2024.2")
+        cache_dir = _untyped(resstock._building_cache_dir)
+        zip_url = _untyped(resstock._zip_url)
+        meta_url = _untyped(resstock.metadata_url)
+
+        with pytest.raises(ValueError, match="upgrade_id must be >= 0"):
+            cache_dir(tmp_path, "2024.2", 1, bad)
+        with pytest.raises(ValueError, match="upgrade_id must be >= 0"):
+            zip_url(cfg, 1, bad)
+        with pytest.raises(ValueError, match="upgrade_id must be >= 0"):
+            meta_url(cfg, bad)
+
+    @pytest.mark.parametrize("bad", _NON_INT_IDS, ids=_NON_INT_IDS_CASES)
+    def test_cache_and_url_builders_reject_non_int_bldg_id(
+        self, tmp_path: Path, bad: object
+    ) -> None:
+        from hares.data import resstock
+
+        cfg = resstock._version_config("2024.2")
+        cache_dir = _untyped(resstock._building_cache_dir)
+        zip_url = _untyped(resstock._zip_url)
+
+        with pytest.raises(TypeError, match="bldg_id must be an int"):
+            cache_dir(tmp_path, "2024.2", bad, 0)
+        with pytest.raises(TypeError, match="bldg_id must be an int"):
+            zip_url(cfg, bad, 0)
+
+    @pytest.mark.parametrize("bad", [0, -1], ids=["zero", "negative"])
+    def test_cache_and_url_builders_reject_non_positive_bldg_id(
+        self, tmp_path: Path, bad: int
+    ) -> None:
+        from hares.data import resstock
+
+        cfg = resstock._version_config("2024.2")
+        cache_dir = _untyped(resstock._building_cache_dir)
+        zip_url = _untyped(resstock._zip_url)
+
+        with pytest.raises(ValueError, match="bldg_id must be >= 1"):
+            cache_dir(tmp_path, "2024.2", bad, 0)
+        with pytest.raises(ValueError, match="bldg_id must be >= 1"):
+            zip_url(cfg, bad, 0)
+
+    @pytest.mark.parametrize("bad", _NON_INT_IDS, ids=_NON_INT_IDS_CASES)
+    def test_fetch_building_rejects_invalid_upgrade_id_before_io(
+        self, tmp_path: Path, bad: object
+    ) -> None:
+        from hares.data import resstock
+
+        fetch = _untyped(resstock.fetch_resstock_building)
+        with (
+            mock.patch.object(resstock, "_download_file") as download,
+            pytest.raises(TypeError, match="upgrade_id must be an int"),
+        ):
+            fetch(
+                1,
+                version="2024.2",
+                upgrade_id=bad,
+                cache_dir=tmp_path,
+                metadata_path=tmp_path / "missing.parquet",
+            )
+        download.assert_not_called()
+
+    def test_fetch_building_rejects_negative_upgrade_id_before_io(
+        self, tmp_path: Path
+    ) -> None:
+        from hares.data import resstock
+
+        fetch = _untyped(resstock.fetch_resstock_building)
+        with (
+            mock.patch.object(resstock, "_download_file") as download,
+            pytest.raises(ValueError, match="upgrade_id must be >= 0"),
+        ):
+            fetch(
+                1,
+                version="2024.2",
+                upgrade_id=-1,
+                cache_dir=tmp_path,
+                metadata_path=tmp_path / "missing.parquet",
+            )
+        download.assert_not_called()
+
+    @pytest.mark.parametrize("bad", _NON_INT_IDS, ids=_NON_INT_IDS_CASES)
+    def test_fetch_building_rejects_invalid_bldg_id_before_io(
+        self, tmp_path: Path, bad: object
+    ) -> None:
+        from hares.data import resstock
+
+        fetch = _untyped(resstock.fetch_resstock_building)
+        with (
+            mock.patch.object(resstock, "_download_file") as download,
+            pytest.raises(TypeError, match="bldg_id must be an int"),
+        ):
+            fetch(
+                bad,
+                version="2024.2",
+                cache_dir=tmp_path,
+                metadata_path=tmp_path / "missing.parquet",
+            )
+        download.assert_not_called()
+
+    @pytest.mark.parametrize("bad", [0, -1], ids=["zero", "negative"])
+    def test_fetch_building_rejects_non_positive_bldg_id_before_io(
+        self, tmp_path: Path, bad: int
+    ) -> None:
+        from hares.data import resstock
+
+        fetch = _untyped(resstock.fetch_resstock_building)
+        with (
+            mock.patch.object(resstock, "_download_file") as download,
+            pytest.raises(ValueError, match="bldg_id must be >= 1"),
+        ):
+            fetch(
+                bad,
+                version="2024.2",
+                cache_dir=tmp_path,
+                metadata_path=tmp_path / "missing.parquet",
+            )
+        download.assert_not_called()
+
+    @pytest.mark.parametrize("bad", _NON_INT_IDS, ids=_NON_INT_IDS_CASES)
+    def test_fleet_rejects_invalid_upgrade_id_before_metadata(
+        self, tmp_path: Path, bad: object
+    ) -> None:
+        from hares.data import resstock
+
+        fleet = _untyped(resstock.fetch_resstock_fleet)
+        with (
+            mock.patch.object(resstock, "fetch_resstock_building") as fetch,
+            pytest.raises(TypeError, match="upgrade_id must be an int"),
+        ):
+            fleet(
+                tmp_path / "missing.parquet",
+                bldg_ids=[1],
+                upgrade_id=bad,
+                cache_dir=tmp_path,
+            )
+        fetch.assert_not_called()
+
+    def test_fleet_rejects_negative_upgrade_id_before_metadata(
+        self, tmp_path: Path
+    ) -> None:
+        from hares.data import resstock
+
+        fleet = _untyped(resstock.fetch_resstock_fleet)
+        with (
+            mock.patch.object(resstock, "fetch_resstock_building") as fetch,
+            pytest.raises(ValueError, match="upgrade_id must be >= 0"),
+        ):
+            fleet(
+                tmp_path / "missing.parquet",
+                bldg_ids=[1],
+                upgrade_id=-1,
+                cache_dir=tmp_path,
+            )
+        fetch.assert_not_called()
+
+    @pytest.mark.parametrize("bad", _NON_INT_IDS, ids=_NON_INT_IDS_CASES)
+    def test_fleet_rejects_non_int_bldg_ids_entries_before_metadata(
+        self, tmp_path: Path, bad: object
+    ) -> None:
+        from hares.data import resstock
+
+        fleet = _untyped(resstock.fetch_resstock_fleet)
+        with (
+            mock.patch.object(resstock, "fetch_resstock_building") as fetch,
+            pytest.raises(TypeError, match="bldg_ids entry must be an int"),
+        ):
+            fleet(
+                tmp_path / "missing.parquet",
+                bldg_ids=[bad],
+                cache_dir=tmp_path,
+            )
+        fetch.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("bad_bldg_ids", "bad_upgrade_id", "error_type", "message"),
+        [
+            ([True], 0, TypeError, "bldg_id must be an int"),
+            (["1"], 0, TypeError, "bldg_id must be an int"),
+            ([1], "0", TypeError, "upgrade_id must be an int"),
+            ([1], -1, ValueError, "upgrade_id must be >= 0"),
+            ([0], 0, ValueError, "bldg_id must be >= 1"),
+            ([-1], 0, ValueError, "bldg_id must be >= 1"),
+        ],
+        ids=[
+            "bool-building",
+            "string-building",
+            "string-upgrade",
+            "negative-upgrade",
+            "zero-building",
+            "negative-building",
+        ],
+    )
+    def test_fetch_fleet_rejects_invalid_ids_before_workers(
+        self,
+        tmp_path: Path,
+        bad_bldg_ids: list[object],
+        bad_upgrade_id: object,
+        error_type: type[Exception],
+        message: str,
+    ) -> None:
+        from hares.data import resstock
+
+        fetch_fleet = _untyped(resstock._fetch_fleet)
+        with (
+            mock.patch.object(resstock, "ThreadPoolExecutor") as pool,
+            pytest.raises(error_type, match=message),
+        ):
+            fetch_fleet(bad_bldg_ids, "2024.2", tmp_path, bad_upgrade_id, {1: 1.0})
+
+        pool.assert_not_called()

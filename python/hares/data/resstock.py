@@ -173,20 +173,79 @@ def _default_cache_dir() -> Path:
     return base / "hares" / "resstock"
 
 
-def _building_cache_dir(cache_dir: Path, version: str, bldg_id: int) -> Path:
-    return cache_dir / version / f"bldg{bldg_id:07d}"
+def _require_int(value: object, name: str) -> int:
+    """Return *value* as a bare ``int``, rejecting booleans and non-integers.
+
+    A bool is an ``int`` subclass at runtime, but a caller passing ``True``
+    meant a flag, not building or upgrade id 1, so booleans are rejected.
+    Normalising through ``int()`` also strips any int subclass (such as an
+    ``IntEnum``) before the value is formatted into a URL or cache path.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an int, got {type(value).__name__}")
+    return int(value)
+
+
+def _validate_upgrade_id(upgrade_id: object) -> int:
+    """Validate that *upgrade_id* is a non-negative integer, rejecting booleans."""
+    value = _require_int(upgrade_id, "upgrade_id")
+    if value < 0:
+        raise ValueError(f"upgrade_id must be >= 0, got {value}")
+    return value
+
+
+def _validate_bldg_id(bldg_id: object) -> int:
+    """Validate that *bldg_id* is a positive integer, rejecting booleans."""
+    value = _require_int(bldg_id, "bldg_id")
+    if value <= 0:
+        raise ValueError(f"bldg_id must be >= 1, got {value}")
+    return value
+
+
+def _building_cache_dir(
+    cache_dir: Path, version: str, bldg_id: int, upgrade_id: int = 0
+) -> Path:
+    """Resolve the cache directory for one building and upgrade scenario.
+
+    The layout is ``<cache_dir>/<version>/upgrade=<upgrade_id>/bldg<bldg_id:07d>``,
+    matching the OEDI S3 Hive partitioning. The ``bldg<bldg_id:07d>`` leaf keeps
+    ``<cache_dir>/<version>/upgrade=<upgrade_id>`` usable directly as a
+    ``buildings_dir`` for the Rust fleet loader, and keeps every upgrade's files
+    disjoint so one upgrade can never serve another. Weather caches stay shared
+    across upgrades because weather does not depend on the upgrade scenario.
+    """
+    parsed_version = _parse_version(version)
+    validated_bldg_id = _validate_bldg_id(bldg_id)
+    validated_upgrade_id = _validate_upgrade_id(upgrade_id)
+    return (
+        cache_dir
+        / parsed_version.value
+        / f"upgrade={validated_upgrade_id}"
+        / f"bldg{validated_bldg_id:07d}"
+    )
 
 
 def _zip_url(cfg: _VersionConfig, bldg_id: int, upgrade_id: int) -> str:
-    rel = cfg.zip_template.format(upgrade=upgrade_id, bldg_id=bldg_id)
+    """Return the OEDI S3 URL of the building bundle ZIP for one upgrade."""
+    validated_bldg_id = _validate_bldg_id(bldg_id)
+    validated_upgrade_id = _validate_upgrade_id(upgrade_id)
+    rel = cfg.zip_template.format(
+        upgrade=validated_upgrade_id, bldg_id=validated_bldg_id
+    )
     return _OEDI_BASE + cfg.base_path + rel
 
 
 def metadata_url(cfg: _VersionConfig, upgrade_id: int) -> str:
-    if upgrade_id == 0:
+    """Return the OEDI S3 URL of the metadata parquet for one upgrade.
+
+    ``upgrade_id=0`` selects the baseline metadata file; a positive id selects
+    that upgrade's file.
+    """
+    validated_upgrade_id = _validate_upgrade_id(upgrade_id)
+    if validated_upgrade_id == 0:
         rel = cfg.metadata_baseline
     else:
-        rel = cfg.metadata_upgrade.format(upgrade=upgrade_id)
+        rel = cfg.metadata_upgrade.format(upgrade=validated_upgrade_id)
     return _OEDI_BASE + cfg.base_path + rel
 
 
@@ -1009,7 +1068,16 @@ def fetch_resstock_building(
 ) -> ResStockBuilding:
     """Download a ResStock building bundle from OEDI S3 and return local paths.
 
-    Files are cached to *cache_dir* and re-used on subsequent calls.
+    Files are cached under
+    ``<cache_dir>/<version>/upgrade=<upgrade_id>/bldg<bldg_id:07d>/`` and re-used
+    on subsequent calls. Each upgrade scenario has its own directory, so a
+    building fetched for one upgrade can never serve another; weather caches are
+    shared across upgrades.
+
+    Raises ``TypeError`` when *bldg_id* or *upgrade_id* is a bool or not an int,
+    and ``ValueError`` when *bldg_id* is not positive, *upgrade_id* is negative,
+    or *version* is unknown, before any metadata lookup, disk access, or network
+    request.
 
     Parameters
     ----------
@@ -1031,12 +1099,21 @@ def fetch_resstock_building(
         correctly aggregated to population level.
     """
     base_cache = cache_dir if cache_dir is not None else _default_cache_dir()
-    cfg = _version_config(version)
+    # Validate the scenario identifiers up front so a bad value fails closed
+    # before a metadata scan, a disk write, or a network request.
+    parsed_version = _parse_version(version)
+    cfg = _version_config(parsed_version.value)
+    validated_bldg_id = _validate_bldg_id(bldg_id)
+    validated_upgrade_id = _validate_upgrade_id(upgrade_id)
     # The weight resolves before anything is fetched, so a metadata parquet
     # that cannot answer the lookup fails the fetch before it reaches the
     # network, the same fail-fast order the fleet path keeps.
-    resolved_weight = _resolve_sample_weight(bldg_id, metadata_path, sample_weight)
-    bldg_dir = _building_cache_dir(base_cache, version, bldg_id)
+    resolved_weight = _resolve_sample_weight(
+        validated_bldg_id, metadata_path, sample_weight
+    )
+    bldg_dir = _building_cache_dir(
+        base_cache, parsed_version.value, validated_bldg_id, validated_upgrade_id
+    )
     hpxml_path = bldg_dir / "home.xml"
     schedule_path = bldg_dir / "in.schedules.csv"
 
@@ -1054,10 +1131,10 @@ def fetch_resstock_building(
                 _checksum_failures[0] += 1
             _remove_cache_with_sidecar(hpxml_path)
             _remove_cache_with_sidecar(schedule_path)
-            url = _zip_url(cfg, bldg_id, upgrade_id)
+            url = _zip_url(cfg, validated_bldg_id, validated_upgrade_id)
             _download_and_extract_zip(url, bldg_dir)
     else:
-        url = _zip_url(cfg, bldg_id, upgrade_id)
+        url = _zip_url(cfg, validated_bldg_id, validated_upgrade_id)
         _download_and_extract_zip(url, bldg_dir)
 
     if weather_override is not None:
@@ -1074,12 +1151,12 @@ def fetch_resstock_building(
             cfg,
             hpxml_path,
             base_cache,
-            version,
+            parsed_version.value,
             weather_format=weather_format,
         )
 
     return ResStockBuilding(
-        bldg_id=bldg_id,
+        bldg_id=validated_bldg_id,
         sample_weight=resolved_weight,
         hpxml_path=hpxml_path,
         schedule_path=schedule_path,
@@ -1114,7 +1191,8 @@ def _fetch_fleet(
     ``fetch_resstock_building`` is the one download path for a single building
     and for a fleet alike, so a stand-in for it covers both. A building whose
     fetch fails is logged and skipped; the rest of the fleet is returned in
-    request order. An unknown ``version`` fails the whole fetch up front.
+    request order. An unknown ``version``, a bool or non-int id, or a negative
+    ``upgrade_id`` fails the whole fetch up front, before any worker starts.
 
     An interrupt (Ctrl-C) stops the fleet at once: queued buildings never
     start, retries stop, and with httpx installed the downloads in flight are
@@ -1123,6 +1201,8 @@ def _fetch_fleet(
     first.
     """
     _parse_version(version)
+    upgrade_id = _validate_upgrade_id(upgrade_id)
+    bldg_ids = [_validate_bldg_id(bid) for bid in bldg_ids]
     checksum_failures = {bid: [0] for bid in bldg_ids}
     cancelled = threading.Event()
 
@@ -1181,6 +1261,14 @@ def fetch_resstock_fleet(
 ) -> list[ResStockBuilding]:
     """Fetch a fleet of ResStock buildings with metadata-driven sample weights.
 
+    Buildings are cached under
+    ``<cache_dir>/<version>/upgrade=<upgrade_id>/bldg<bldg_id:07d>/``, so each
+    upgrade scenario has its own directory and weather caches stay shared.
+
+    Raises ``TypeError`` when *upgrade_id* or any entry of *bldg_ids* is a bool
+    or not an int, and ``ValueError`` when *upgrade_id* is negative or *version*
+    is unknown, before the metadata parquet is opened or a worker starts.
+
     Parameters
     ----------
     metadata_path:
@@ -1208,6 +1296,15 @@ def fetch_resstock_fleet(
 
     if bldg_ids is not None and n_buildings is not None:
         raise ValueError("Specify at most one of bldg_ids or n_buildings.")
+
+    # Validate the scenario up front so a bad version, upgrade id, or id type
+    # fails closed before the metadata parquet is opened or a worker starts.
+    # Negative integer ids stay in the list: the metadata lookup owns that
+    # contract and reports them as absent buildings.
+    parsed_version = _parse_version(version)
+    upgrade_id = _validate_upgrade_id(upgrade_id)
+    if bldg_ids is not None:
+        bldg_ids = [_require_int(bid, "bldg_ids entry") for bid in bldg_ids]
 
     lf, id_col, weight_col = _scan_metadata(metadata_path)
 
@@ -1263,7 +1360,7 @@ def fetch_resstock_fleet(
 
     return _fetch_fleet(
         selected_ids,
-        version,
+        parsed_version.value,
         base_cache,
         upgrade_id,
         weights,
