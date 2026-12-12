@@ -86,58 +86,38 @@ from __future__ import annotations
 
 import json
 import logging
-import math
-from collections.abc import Callable
+from functools import partial
 from typing import Any
-
-try:
-    import helics
-except ImportError as exc:  # pragma: no cover - exercised via import test
-    raise ImportError(
-        "HELICS not installed. Install with: pip install 'hares[helics]'"
-    ) from exc
 
 from hares import ControlSignal
 from hares._hares import SteppableFleet as PySteppableFleet
 
+from ._helics import helics
+from ._orchestrator import HELICSOrchestrator
+from ._signals import (
+    DEFAULT_EXPORT_PRICE_TOPIC,
+    DEFAULT_GHG_INTENSITY_TOPIC,
+    set_publication_info,
+    validate_control_signal,
+)
 from ._types import (
-    HelicsFederateInfoLike,
+    HELICSPublicationConfig,
     HelicsPublicationLike,
+    HELICSSubscriptionConfig,
     HelicsSubscriptionLike,
     is_json_object,
 )
-from .dwelling import (
-    DEFAULT_EXPORT_PRICE_TOPIC,
-    DEFAULT_GHG_INTENSITY_TOPIC,
-    FREQUENCY_HZ_MAX,
-    FREQUENCY_HZ_MIN,
-    STALE_SUBSCRIPTION_THRESHOLD,
-    VOLTAGE_PU_MAX,
-    VOLTAGE_PU_MIN,
-    HELICSPublicationConfig,
-    HELICSSubscriptionConfig,
-    handle_time_grant,
-    set_publication_info,
-    validate_control_signal,
-    voltage_pu_admitted,
-)
-from .federate import (
-    DEFAULT_CONNECT_TIMEOUT_S,
-    DEFAULT_GRANT_TIMEOUT_S,
-    create_value_federate,
-    enter_executing_mode_with_timeout,
-    request_time_with_timeout,
-    validate_timeout,
-)
+from .dwelling import handle_time_grant
+from .federate import DEFAULT_CONNECT_TIMEOUT_S, DEFAULT_GRANT_TIMEOUT_S
 
 _LOG = logging.getLogger(__name__)
 
 
-class HELICSFleet:
+class HELICSFleet(HELICSOrchestrator):
     """Wrap a ``PySteppableFleet`` as a single HELICS value federate.
 
     All federates must use the same time period for correct data exchange.
-    HELICS does not enforce period alignment — it grants time at the minimum
+    HELICS does not enforce period alignment: it grants time at the minimum
     period across all federates. Mismatched periods cause silent data
     misalignment: the slower federate publishes data at unintended times.
 
@@ -174,13 +154,6 @@ class HELICSFleet:
         max_time_drift_tolerance_s: float | None = None,
     ) -> None:
         self._fleet = fleet
-        self._fed_name = fed_name
-        self._broker_address = broker_address
-        self._core_type = core_type
-        self._time_offset_s = time_offset_s
-        self._connect_timeout_s = validate_timeout(connect_timeout_s, "connect_timeout_s")
-        self._grant_timeout_s = validate_timeout(grant_timeout_s, "grant_timeout_s")
-
         self._time_res_s = float(fleet.time_res_s())
         self._total_steps = int(fleet.total_steps())
         self._n_dwellings = len(fleet)
@@ -191,12 +164,15 @@ class HELICSFleet:
             self._total_steps,
             self._n_dwellings,
         )
-
-        self._fed = create_value_federate(
-            fed_name, core_type, broker_address, self._connect_timeout_s, self._federate_info
+        super().__init__(
+            fed_name,
+            broker_address,
+            core_type,
+            time_offset_s,
+            connect_timeout_s,
+            grant_timeout_s,
+            max_time_drift_tolerance_s,
         )
-
-        self._set_flag(helics.HELICS_FLAG_TERMINATE_ON_ERROR, True)
 
         self._pub_aggregate_power: HelicsPublicationLike | None = None
         self._pub_aggregate_reactive: HelicsPublicationLike | None = None
@@ -224,25 +200,8 @@ class HELICSFleet:
         self._sub_ghg_intensity: HelicsSubscriptionLike | None = None
         self._sub_frequency: HelicsSubscriptionLike | None = None
 
-        self._publication_configs: list[HELICSPublicationConfig] = []
-        self._subscription_configs: list[HELICSSubscriptionConfig] = []
-        self._finalized = False
-        self._federation_terminated = False
         self._last_voltage_all_out_of_range = False
         self._last_per_dwelling_voltage_out_of_range = False
-        self._last_price_negative = False
-        self._last_price_non_finite = False
-        self._last_frequency_out_of_range = False
-        self._control_clamped = 0
-        self._range_violations_total = 0
-        self._stale_counts: dict[str, int] = {}
-        self._update_mask: int = 0
-        self._stale_subscription_count: int = 0
-        self._required_publication_keys: set[str] = set()
-        self._required_subscription_keys: set[str] = set()
-
-        self._max_time_drift_tolerance_s = max_time_drift_tolerance_s
-        self._time_drift_cumulative_s = 0.0
 
     def register_publications(
         self,
@@ -264,43 +223,50 @@ class HELICSFleet:
             required_keys: Optional set of fully-qualified publication keys that
                 must be registered. After entering execution mode, any missing
                 required key is logged as an error.
+
+        Note:
+            All Python-side publication handles and configs are staged locally
+            and committed atomically only after every HELICS registration call
+            succeeds, so an intermediate error leaves prior Python state intact.
+            Any HELICS C-side publication handle already created on the broker
+            before the failure cannot be rolled back by the HELICS C API.
         """
         aggregate_power_name = "aggregate_power_w"
         aggregate_reactive_name = "aggregate_reactive_var"
         aggregate_interchange_name = "aggregate_grid_interchange_w"
-        self._pub_aggregate_power = self._fed.register_publication(aggregate_power_name, "double")
-        self._pub_aggregate_reactive = self._fed.register_publication(
+        pub_aggregate_power = self._fed.register_publication(aggregate_power_name, "double")
+        pub_aggregate_reactive = self._fed.register_publication(
             aggregate_reactive_name, "double"
         )
-        self._pub_aggregate_interchange = self._fed.register_publication(
+        pub_aggregate_interchange = self._fed.register_publication(
             aggregate_interchange_name, "double"
         )
 
-        set_publication_info(self._pub_aggregate_power, "units=W")
-        set_publication_info(self._pub_aggregate_reactive, "units=VAR")
-        set_publication_info(self._pub_aggregate_interchange, "units=W")
+        set_publication_info(pub_aggregate_power, "units=W")
+        set_publication_info(pub_aggregate_reactive, "units=VAR")
+        set_publication_info(pub_aggregate_interchange, "units=W")
 
-        self._pub_dwelling_power = []
-        self._pub_dwelling_reactive = []
         configs: list[HELICSPublicationConfig] = [
             HELICSPublicationConfig(key=f"{prefix}{self._fed_name}/{aggregate_power_name}"),
             HELICSPublicationConfig(key=f"{prefix}{self._fed_name}/{aggregate_reactive_name}"),
             HELICSPublicationConfig(key=f"{prefix}{self._fed_name}/{aggregate_interchange_name}"),
         ]
 
-        # Per-dwelling power and reactive (existing)
-        self._pub_dwelling_interchange = []
-        self._pub_dwelling_islanded = []
-        self._pub_dwelling_bus_voltage = []
-        self._pub_dwelling_unserved = []
-        self._pub_dwelling_excess = []
+        # Per-dwelling power, reactive, and grid-facing publications
+        pub_dwelling_power: list[HelicsPublicationLike] = []
+        pub_dwelling_reactive: list[HelicsPublicationLike] = []
+        pub_dwelling_interchange: list[HelicsPublicationLike] = []
+        pub_dwelling_islanded: list[HelicsPublicationLike] = []
+        pub_dwelling_bus_voltage: list[HelicsPublicationLike] = []
+        pub_dwelling_unserved: list[HelicsPublicationLike] = []
+        pub_dwelling_excess: list[HelicsPublicationLike] = []
         for dwelling_index in range(self._n_dwellings):
             power_name = f"dwelling_{dwelling_index}/total_power_w"
             reactive_name = f"dwelling_{dwelling_index}/reactive_power_var"
             pub_power = self._fed.register_publication(power_name, "double")
             pub_reactive = self._fed.register_publication(reactive_name, "double")
-            self._pub_dwelling_power.append(pub_power)
-            self._pub_dwelling_reactive.append(pub_reactive)
+            pub_dwelling_power.append(pub_power)
+            pub_dwelling_reactive.append(pub_reactive)
             set_publication_info(pub_power, "units=W")
             set_publication_info(pub_reactive, "units=VAR")
             configs.append(HELICSPublicationConfig(key=f"{prefix}{self._fed_name}/{power_name}"))
@@ -330,11 +296,11 @@ class HELICSFleet:
             set_publication_info(pub_bus_voltage, "units=pu")
             set_publication_info(pub_unserved, "units=W")
             set_publication_info(pub_excess, "units=W")
-            self._pub_dwelling_interchange.append(pub_interchange)
-            self._pub_dwelling_islanded.append(pub_islanded)
-            self._pub_dwelling_bus_voltage.append(pub_bus_voltage)
-            self._pub_dwelling_unserved.append(pub_unserved)
-            self._pub_dwelling_excess.append(pub_excess)
+            pub_dwelling_interchange.append(pub_interchange)
+            pub_dwelling_islanded.append(pub_islanded)
+            pub_dwelling_bus_voltage.append(pub_bus_voltage)
+            pub_dwelling_unserved.append(pub_unserved)
+            pub_dwelling_excess.append(pub_excess)
             for key in (
                 f"dwelling_{dwelling_index}/grid_interchange_w",
                 f"dwelling_{dwelling_index}/islanded",
@@ -346,24 +312,24 @@ class HELICSFleet:
 
         # Aggregate zone temperature publication (mean across fleet)
         agg_zone_temp_name = "aggregate_zone_temp_c"
-        self._pub_aggregate_zone_temp = self._fed.register_publication(agg_zone_temp_name, "double")
-        set_publication_info(self._pub_aggregate_zone_temp, "units=degC")
+        pub_aggregate_zone_temp = self._fed.register_publication(agg_zone_temp_name, "double")
+        set_publication_info(pub_aggregate_zone_temp, "units=degC")
         configs.append(HELICSPublicationConfig(key=f"{prefix}{self._fed_name}/{agg_zone_temp_name}"))
 
         # Aggregate SOC publication (mean across fleet)
         agg_soc_name = "aggregate_soc_pct"
-        self._pub_aggregate_soc = self._fed.register_publication(agg_soc_name, "double")
-        set_publication_info(self._pub_aggregate_soc, "units=pct")
+        pub_aggregate_soc = self._fed.register_publication(agg_soc_name, "double")
+        set_publication_info(pub_aggregate_soc, "units=pct")
         configs.append(HELICSPublicationConfig(key=f"{prefix}{self._fed_name}/{agg_soc_name}"))
 
-        # Per-dwelling zone and equipment publications — each dwelling's
+        # Per-dwelling zone and equipment publications: each dwelling's
         # publication surface is sized to its own telemetry shape so
         # heterogeneous fleets (different zone/equipment counts per
         # dwelling) get the correct publications.
-        self._pub_dwelling_zone_temp = []
-        self._pub_dwelling_equipment_power = []
-        self._pub_dwelling_equipment_soc = []
-        self._pub_dwelling_equipment_mode = []
+        pub_dwelling_zone_temp: list[list[HelicsPublicationLike]] = []
+        pub_dwelling_equipment_power: list[list[HelicsPublicationLike]] = []
+        pub_dwelling_equipment_soc: list[list[HelicsPublicationLike]] = []
+        pub_dwelling_equipment_mode: list[list[HelicsPublicationLike]] = []
         for dwelling_index in range(self._n_dwellings):
             dwelling_telemetry = self._fleet.telemetry(dwelling_index)
             zonedata = dwelling_telemetry.zone()
@@ -378,7 +344,7 @@ class HELICSFleet:
                 set_publication_info(pub, "units=degC")
                 dwelling_zone_pubs.append(pub)
                 configs.append(HELICSPublicationConfig(key=f"{prefix}{self._fed_name}/{key}"))
-            self._pub_dwelling_zone_temp.append(dwelling_zone_pubs)
+            pub_dwelling_zone_temp.append(dwelling_zone_pubs)
 
             dw_power_pubs: list[HelicsPublicationLike] = []
             dw_soc_pubs: list[HelicsPublicationLike] = []
@@ -402,10 +368,28 @@ class HELICSFleet:
                 set_publication_info(pub_m, "units=enum")
                 dw_mode_pubs.append(pub_m)
                 configs.append(HELICSPublicationConfig(key=f"{prefix}{self._fed_name}/{m_key}"))
-            self._pub_dwelling_equipment_power.append(dw_power_pubs)
-            self._pub_dwelling_equipment_soc.append(dw_soc_pubs)
-            self._pub_dwelling_equipment_mode.append(dw_mode_pubs)
+            pub_dwelling_equipment_power.append(dw_power_pubs)
+            pub_dwelling_equipment_soc.append(dw_soc_pubs)
+            pub_dwelling_equipment_mode.append(dw_mode_pubs)
 
+        # Commit staged handles and metadata together only after every HELICS
+        # registration succeeds so partial failures leave prior Python state intact.
+        self._pub_aggregate_power = pub_aggregate_power
+        self._pub_aggregate_reactive = pub_aggregate_reactive
+        self._pub_aggregate_interchange = pub_aggregate_interchange
+        self._pub_dwelling_power = pub_dwelling_power
+        self._pub_dwelling_reactive = pub_dwelling_reactive
+        self._pub_dwelling_interchange = pub_dwelling_interchange
+        self._pub_dwelling_islanded = pub_dwelling_islanded
+        self._pub_dwelling_bus_voltage = pub_dwelling_bus_voltage
+        self._pub_dwelling_unserved = pub_dwelling_unserved
+        self._pub_dwelling_excess = pub_dwelling_excess
+        self._pub_aggregate_zone_temp = pub_aggregate_zone_temp
+        self._pub_aggregate_soc = pub_aggregate_soc
+        self._pub_dwelling_zone_temp = pub_dwelling_zone_temp
+        self._pub_dwelling_equipment_power = pub_dwelling_equipment_power
+        self._pub_dwelling_equipment_soc = pub_dwelling_equipment_soc
+        self._pub_dwelling_equipment_mode = pub_dwelling_equipment_mode
         self._publication_configs = configs
         if required_keys is not None:
             self._required_publication_keys = set(required_keys)
@@ -452,53 +436,72 @@ class HELICSFleet:
             required_keys: Optional set of fully-qualified subscription keys that
                 must be registered. After entering execution mode, any missing
                 required key is logged as an error.
-        """
-        configs: list[HELICSSubscriptionConfig] = []
 
-        self._sub_voltage_dwelling = []
+        Note:
+            All Python-side subscription handles and configs are staged locally
+            and committed atomically only after every HELICS registration call
+            succeeds, so an intermediate error leaves prior Python state intact.
+            Any HELICS C-side subscription handle already created on the broker
+            before the failure cannot be rolled back by the HELICS C API.
+        """
+        # Validate before touching any state or registering anything: a
+        # rejected re-registration must leave the prior registrations, their
+        # handles, and the configs exactly as they were.
+        if (
+            per_dwelling_voltage_topics is not None
+            and len(per_dwelling_voltage_topics) != self._n_dwellings
+        ):
+            raise ValueError(
+                f"per_dwelling_voltage_topics length ({len(per_dwelling_voltage_topics)}) "
+                f"must match fleet size ({self._n_dwellings})"
+            )
+
+        configs: list[HELICSSubscriptionConfig] = []
+        sub_voltage_all: HelicsSubscriptionLike | None = None
+        sub_voltage_dwelling: list[HelicsSubscriptionLike] = []
+        sub_control: HelicsSubscriptionLike | None = None
+        sub_price: HelicsSubscriptionLike | None = None
+        sub_export_price: HelicsSubscriptionLike | None = None
+        sub_ghg_intensity: HelicsSubscriptionLike | None = None
+        sub_frequency: HelicsSubscriptionLike | None = None
+
         if voltage_topic is not None:
-            self._sub_voltage_all = self._fed.register_subscription(voltage_topic, "double")
+            sub_voltage_all = self._fed.register_subscription(voltage_topic, "double")
             configs.append(HELICSSubscriptionConfig(key=voltage_topic, type="double"))
-        else:
-            self._sub_voltage_all = None
 
         if per_dwelling_voltage_topics is not None:
-            if len(per_dwelling_voltage_topics) != self._n_dwellings:
-                raise ValueError(
-                    f"per_dwelling_voltage_topics length ({len(per_dwelling_voltage_topics)}) "
-                    f"must match fleet size ({self._n_dwellings})"
-                )
             for key in per_dwelling_voltage_topics:
                 subscription = self._fed.register_subscription(key, "double")
-                self._sub_voltage_dwelling.append(subscription)
+                sub_voltage_dwelling.append(subscription)
                 configs.append(HELICSSubscriptionConfig(key=key, type="double"))
 
         if control_topic is not None:
-            self._sub_control = self._fed.register_subscription(control_topic, "string")
+            sub_control = self._fed.register_subscription(control_topic, "string")
             configs.append(HELICSSubscriptionConfig(key=control_topic, type="string"))
-        else:
-            self._sub_control = None
 
         if price_topic is not None:
-            self._sub_price = self._fed.register_subscription(price_topic, "double")
+            sub_price = self._fed.register_subscription(price_topic, "double")
             configs.append(HELICSSubscriptionConfig(key=price_topic, type="double"))
             export_topic = export_price_topic or DEFAULT_EXPORT_PRICE_TOPIC
-            self._sub_export_price = self._fed.register_subscription(export_topic, "double")
+            sub_export_price = self._fed.register_subscription(export_topic, "double")
             configs.append(HELICSSubscriptionConfig(key=export_topic, type="double"))
             ghg_topic = ghg_intensity_topic or DEFAULT_GHG_INTENSITY_TOPIC
-            self._sub_ghg_intensity = self._fed.register_subscription(ghg_topic, "double")
+            sub_ghg_intensity = self._fed.register_subscription(ghg_topic, "double")
             configs.append(HELICSSubscriptionConfig(key=ghg_topic, type="double"))
-        else:
-            self._sub_price = None
-            self._sub_export_price = None
-            self._sub_ghg_intensity = None
 
         if frequency_topic is not None:
-            self._sub_frequency = self._fed.register_subscription(frequency_topic, "double")
+            sub_frequency = self._fed.register_subscription(frequency_topic, "double")
             configs.append(HELICSSubscriptionConfig(key=frequency_topic, type="double"))
-        else:
-            self._sub_frequency = None
 
+        # Commit staged handles and metadata together only after every HELICS
+        # registration succeeds so partial failures leave prior Python state intact.
+        self._sub_voltage_all = sub_voltage_all
+        self._sub_voltage_dwelling = sub_voltage_dwelling
+        self._sub_control = sub_control
+        self._sub_price = sub_price
+        self._sub_export_price = sub_export_price
+        self._sub_ghg_intensity = sub_ghg_intensity
+        self._sub_frequency = sub_frequency
         self._subscription_configs = configs
         if required_keys is not None:
             self._required_subscription_keys = set(required_keys)
@@ -515,7 +518,7 @@ class HELICSFleet:
 
         Each fleet step advances state from ``sim_time_s`` to
         ``sim_time_s + time_res_s``, so the HELICS time to request is the
-        *exit* time of the interval, not its entry time -- a federate is
+        *exit* time of the interval, not its entry time: a federate is
         already at simulation time 0 immediately after
         ``enter_executing_mode()``, and HELICS never re-grants a time at or
         before the federate's current time, so requesting entry time 0 for
@@ -528,9 +531,7 @@ class HELICSFleet:
                     "Publications are not registered; call register_publications() first"
                 )
 
-            self._enter_executing_mode()
-            self._verify_registration_completeness()
-            self._verify_helics_counts()
+            self._prepare_run()
             sim_time_s = 0.0
             step_count = 0
             self._time_drift_cumulative_s = 0.0
@@ -543,10 +544,7 @@ class HELICSFleet:
                     break
 
                 exit_time_s = sim_time_s + self._time_res_s
-                granted = self._request_time(exit_time_s)
-                while not handle_time_grant(exit_time_s, granted):
-                    self._publish_results()
-                    granted = self._request_time(exit_time_s)
+                granted = self._request_step_grant(exit_time_s, handle_time_grant)
 
                 # The sentinel is sound because every request above is a
                 # horizon-bounded exit time: HELICS 3.7.0 clamps grants at
@@ -557,133 +555,32 @@ class HELICSFleet:
                     self._federation_terminated = True
                     break
 
-                # The dwelling federate's own drift rule (docs/cosim.md's
-                # drift clause): the absolute difference between requested
-                # and granted times accumulates across the run, and a
-                # tolerance's breach raises rather than silently skewing
-                # the federation.
-                step_drift = abs(granted - exit_time_s)
-                self._time_drift_cumulative_s += step_drift
                 step_count += 1
-                if (
-                    self._max_time_drift_tolerance_s is not None
-                    and self._time_drift_cumulative_s > self._max_time_drift_tolerance_s
-                ):
-                    raise RuntimeError(
-                        f"Time drift {self._time_drift_cumulative_s:.9f}s "
-                        f"exceeds tolerance {self._max_time_drift_tolerance_s:.9f}s "
-                        f"at step {step_count}"
-                    )
-
+                self._record_step_drift(exit_time_s, granted, step_count)
                 self._read_subscriptions()
                 self._fleet.step()
                 self._publish_results()
 
                 sim_time_s = exit_time_s
-            # Signal completion to the HELICS federation. A federate that has
-            # no further time steps must inform the broker so it can coordinate
-            # clean shutdown. Without this handshake other federates may stall
-            # at their next request_time() call until the broker detects the
-            # disconnect after the default federate timeout (30-120s).
-            try:
-                _LOG.info(
-                    "HELICS federate %s signalling completion via "
-                    "request_time(HELICS_TIME_MAXTIME)",
-                    self._fed_name,
-                )
-                self._request_time(helics.HELICS_TIME_MAXTIME)
-            except Exception:  # noqa: BLE001 - completion signalling is best-effort; the broker detects the drop
-                _LOG.warning(
-                    "HELICS federate %s request_time(HELICS_TIME_MAXTIME) failed "
-                    "during completion signalling",
-                    self._fed_name,
-                    exc_info=True,
-                )
+            self._signal_completion()
         finally:
             self.finalize()
 
-    def finalize(self) -> None:
-        """Disconnect federate explicitly (idempotent)."""
-        if self._finalized:
-            return
-        self._fed.disconnect()
-        self._finalized = True
+    def _mark_voltage_all_refused(self) -> None:
+        self._last_voltage_all_out_of_range = True
 
-    def _enter_executing_mode(self) -> None:
-        """Enter executing mode with a wall-clock deadline.
-
-        On timeout the federate has already been torn down with a
-        non-blocking disconnect, so ``finalize()`` must not issue a blocking
-        ``disconnect()`` afterwards — it could hang on the same stale broker.
-        """
-        try:
-            enter_executing_mode_with_timeout(self._fed, self._connect_timeout_s, self._fed_name)
-        except TimeoutError:
-            self._finalized = True
-            raise
-
-    def _request_time(self, requested_time_s: float) -> float:
-        """Request a HELICS time grant with a wall-clock deadline (see above)."""
-        try:
-            return request_time_with_timeout(
-                self._fed, requested_time_s, self._grant_timeout_s, self._fed_name
-            )
-        except TimeoutError:
-            self._finalized = True
-            raise
-
-    def _apply_price_field_all(self, sub: HelicsSubscriptionLike, key: str, units: str) -> None:
-        """Apply one price channel field to every dwelling: the dwelling
-        federate's boundary behavior applied exactly (docs/cosim.md), per
-        field.
-
-        A non-finite value is refused before the setter, flagged invalid
-        and counted, never applied. A negative value warns, counts and is
-        still applied (a negative tariff is a real scenario; the warning
-        is the diagnostic). The named field applies alone through the
-        per-field update: the other fields' stored values are preserved.
-        """
-        try:
-            value = float(sub.double)
-            if not math.isfinite(value):
-                self._last_price_non_finite = True
-                _LOG.warning(
-                    "The %s signal %r is not finite; expected a finite value in %s. "
-                    "Value not applied; keeping last valid value.",
-                    key,
-                    value,
-                    units,
-                )
-            else:
-                if value < 0.0:
-                    self._last_price_negative = True
-                    _LOG.warning(
-                        "The %s signal %.3f is negative; expected >= 0 %s",
-                        key,
-                        value,
-                        units,
-                    )
-                self._fleet.update_price_signal_all({key: value})
-        except Exception as exc:  # noqa: BLE001 - one bad channel must not abort the step
-            _LOG.warning("Failed to apply the fleet-wide %s signal: %s", key, exc)
+    def _mark_per_dwelling_voltage_refused(self) -> None:
+        self._last_per_dwelling_voltage_out_of_range = True
 
     def _read_subscriptions(self) -> None:
         self._last_voltage_all_out_of_range = False
         self._last_per_dwelling_voltage_out_of_range = False
-        self._last_price_negative = False
-        self._last_price_non_finite = False
-        self._last_frequency_out_of_range = False
-        self._control_clamped = 0
-        self._update_mask = 0
-        self._stale_subscription_count = 0
+        self._reset_diagnostics()
 
-        # Track stale subscription counts and build update mask.
-        # Bits match _subscription_configs order (register_subscriptions'
-        # registration order): bit 0 = fleet-wide voltage, bits 1..N =
-        # per-dwelling voltages, then control, then the price channel's
-        # three fields (import, export, GHG), then frequency last.
-        # is_updated() is called exactly once per subscription so that
-        # stale tracking and business logic share the same result.
+        # Build _sub_objs in register_subscriptions order (bit 0 = fleet-wide
+        # voltage, bits 1..N = per-dwelling voltages, then control, the price
+        # channel's three fields, then frequency) so the update mask bits line
+        # up with _subscription_configs.
         _sub_objs: list[HelicsSubscriptionLike] = []
         if self._sub_voltage_all is not None:
             _sub_objs.append(self._sub_voltage_all)
@@ -699,126 +596,65 @@ class HELICSFleet:
         if self._sub_frequency is not None:
             _sub_objs.append(self._sub_frequency)
 
-        _updates: list[bool] = []
-        for sub_obj in _sub_objs:
-            _updates.append(sub_obj.is_updated())
+        _update_by_sub = self._track_subscription_updates(_sub_objs)
 
-        _update_by_sub = dict(zip(_sub_objs, _updates, strict=True))
-
-        for bit_idx, (config, _sub_obj, updated) in enumerate(
-            zip(self._subscription_configs, _sub_objs, _updates, strict=True)
-        ):
-            topic = config.key
-            if updated:
-                self._stale_counts[topic] = 0
-                self._update_mask |= 1 << bit_idx
-            else:
-                count = self._stale_counts.get(topic, 0) + 1
-                self._stale_counts[topic] = count
-                if count >= STALE_SUBSCRIPTION_THRESHOLD:
-                    self._stale_subscription_count += 1
-                    if count == STALE_SUBSCRIPTION_THRESHOLD:
-                        _LOG.warning(
-                            "Subscription '%s' has gone %d consecutive timesteps without data",
-                            topic,
-                            count,
-                        )
         try:
-
             if self._sub_voltage_all is not None and _update_by_sub.get(
                 self._sub_voltage_all, False
             ):
-                try:
-                    voltage_pu = float(self._sub_voltage_all.double)
-                    if not voltage_pu_admitted(voltage_pu):
-                        # The ONE boundary behavior (the dwelling federate's
-                        # exactly): the refused set - a negative value, a
-                        # value in (0.0, 0.5) below the band floor, a value
-                        # above 1.5, a non-finite value - is flagged,
-                        # counted and never applied; the dwellings keep
-                        # their last valid voltage. Exactly 0.0 admitted is
-                        # the utility-outage signal, the engine's own
-                        # contract.
-                        self._last_voltage_all_out_of_range = True
-                        _LOG.warning(
-                            "Fleet-wide grid voltage %r pu outside the contract (exactly 0.0 = "
-                            "utility outage, or a finite value in [%.1f, %.1f] pu); "
-                            "check that the external federate publishes per-unit (not volts). "
-                            "Value not applied; keeping last valid voltage.",
-                            voltage_pu,
-                            VOLTAGE_PU_MIN,
-                            VOLTAGE_PU_MAX,
-                        )
-                    else:
-                        self._fleet.set_grid_voltage_all(voltage_pu)
-                except Exception as exc:  # noqa: BLE001 - a rejected voltage must not abort the step
-                    _LOG.warning("Failed to apply fleet-wide grid voltage: %s", exc)
+                # The ONE boundary behavior (the dwelling federate's exactly):
+                # the refused set - a negative value, a value in (0.0, 0.5)
+                # below the band floor, a value above 1.5, a non-finite value -
+                # is flagged, counted and never applied; the dwellings keep
+                # their last valid voltage. Exactly 0.0 admitted is the
+                # utility-outage signal, the engine's own contract.
+                self._apply_voltage(
+                    self._sub_voltage_all,
+                    "Fleet-wide grid voltage",
+                    self._fleet.set_grid_voltage_all,
+                    self._mark_voltage_all_refused,
+                )
 
             for dwelling_index, subscription in enumerate(self._sub_voltage_dwelling):
-                if _update_by_sub.get(subscription, False):
-                    try:
-                        voltage_pu = float(subscription.double)
-                        if not voltage_pu_admitted(voltage_pu):
-                            # The ONE boundary behavior: out-of-band and
-                            # non-finite values are flagged, counted and
-                            # never applied; exactly 0.0 admitted is the
-                            # utility-outage signal.
-                            self._last_per_dwelling_voltage_out_of_range = True
-                            _LOG.warning(
-                                "Grid voltage for dwelling %d %r pu outside the contract (exactly "
-                                "0.0 = utility outage, or a finite value in [%.1f, %.1f] pu); "
-                                "value not applied; keeping last valid voltage.",
-                                dwelling_index,
-                                voltage_pu,
-                                VOLTAGE_PU_MIN,
-                                VOLTAGE_PU_MAX,
-                            )
-                        else:
-                            self._fleet.set_grid_voltage(dwelling_index, voltage_pu)
-                    except Exception as exc:  # noqa: BLE001 - a rejected voltage must not abort the step
-                        _LOG.warning(
-                            "Failed to apply grid voltage for dwelling %d: %s",
-                            dwelling_index,
-                            exc,
-                        )
+                if not _update_by_sub.get(subscription, False):
+                    continue
+                self._apply_voltage(
+                    subscription,
+                    f"Grid voltage for dwelling {dwelling_index}",
+                    partial(self._fleet.set_grid_voltage, dwelling_index),
+                    self._mark_per_dwelling_voltage_refused,
+                )
 
             if self._sub_price is not None and _update_by_sub.get(self._sub_price, False):
-                self._apply_price_field_all(self._sub_price, "electricity_price", "currency/kWh")
+                self._apply_price_field(
+                    self._sub_price,
+                    "electricity_price",
+                    "currency/kWh",
+                    self._fleet.update_price_signal_all,
+                )
 
             if self._sub_export_price is not None and _update_by_sub.get(
                 self._sub_export_price, False
             ):
-                self._apply_price_field_all(self._sub_export_price, "export_price", "currency/kWh")
+                self._apply_price_field(
+                    self._sub_export_price,
+                    "export_price",
+                    "currency/kWh",
+                    self._fleet.update_price_signal_all,
+                )
 
             if self._sub_ghg_intensity is not None and _update_by_sub.get(
                 self._sub_ghg_intensity, False
             ):
-                self._apply_price_field_all(self._sub_ghg_intensity, "ghg_intensity", "kg CO2e/kWh")
+                self._apply_price_field(
+                    self._sub_ghg_intensity,
+                    "ghg_intensity",
+                    "kg CO2e/kWh",
+                    self._fleet.update_price_signal_all,
+                )
 
             if self._sub_frequency is not None and _update_by_sub.get(self._sub_frequency, False):
-                try:
-                    frequency_hz = float(self._sub_frequency.double)
-                    if (
-                        not math.isfinite(frequency_hz)
-                        or frequency_hz < FREQUENCY_HZ_MIN
-                        or frequency_hz > FREQUENCY_HZ_MAX
-                    ):
-                        # The ONE boundary behavior on the fleet's own
-                        # frequency channel: a value outside [40, 80] Hz or
-                        # non-finite is flagged, counted and never applied;
-                        # the dwellings keep their last valid frequency.
-                        self._last_frequency_out_of_range = True
-                        _LOG.warning(
-                            "Grid frequency %r Hz outside expected range [%.1f, %.1f]; "
-                            "value not applied; keeping last valid frequency.",
-                            frequency_hz,
-                            FREQUENCY_HZ_MIN,
-                            FREQUENCY_HZ_MAX,
-                        )
-                    else:
-                        self._fleet.set_frequency_all(frequency_hz)
-                except Exception as exc:  # noqa: BLE001 - a rejected frequency must not abort the step
-                    _LOG.warning("Failed to apply grid frequency: %s", exc)
+                self._apply_frequency(self._sub_frequency, self._fleet.set_frequency_all)
 
             if self._sub_control is None or not _update_by_sub.get(self._sub_control, False):
                 return
@@ -853,85 +689,10 @@ class HELICSFleet:
                         equipment_name,
                         exc,
                     )
-
         finally:
-            if self._control_clamped > 0:
-                self._range_violations_total += self._control_clamped
-            if self._last_voltage_all_out_of_range:
-                self._range_violations_total += 1
-            if self._last_per_dwelling_voltage_out_of_range:
-                self._range_violations_total += 1
-            if self._last_price_negative or self._last_price_non_finite:
-                self._range_violations_total += 1
-            if self._last_frequency_out_of_range:
-                self._range_violations_total += 1
-
-    def _verify_registration_completeness(self) -> tuple[set[str], set[str]]:
-        """Check that every required publication and subscription key is registered.
-
-        Logs an error for each required key that was not registered.  This is a
-        no-op when no required keys were configured.
-
-        Returns:
-            (missing_publications, missing_subscriptions) — the sets of required
-            keys that were not registered.  Callers can inspect these to verify
-            completeness without capturing log output.
-        """
-        registered_pub_keys: set[str] = {c.key for c in self._publication_configs}
-        missing_pubs = self._required_publication_keys - registered_pub_keys
-        for key in sorted(missing_pubs):
-            _LOG.error(
-                "Required publication '%s' was not registered; "
-                "external federates subscribing to this topic will receive defaults",
-                key,
-            )
-
-        registered_sub_keys: set[str] = {c.key for c in self._subscription_configs}
-        missing_subs = self._required_subscription_keys - registered_sub_keys
-        for key in sorted(missing_subs):
-            _LOG.error(
-                "Required subscription '%s' was not registered; "
-                "incoming data on this topic will not reach the dwelling models",
-                key,
-            )
-
-        return missing_pubs, missing_subs
-
-    def _verify_helics_counts(self) -> None:
-        """Query HELICS for actual publication and input counts.
-
-        Compares the HELICS-reported counts against the configured config
-        lists and logs a warning on mismatch.  Gracefully degrades when the
-        HELICS query API is unavailable.
-        """
-        try:
-            actual_pub_count = helics.helicsFederateGetPublicationCount(self._fed)
-        except AttributeError:
-            return
-        except Exception:  # noqa: BLE001 - the count probe is diagnostic only; degrade silently
-            return
-
-        expected_pub_count = len(self._publication_configs)
-        if actual_pub_count != expected_pub_count:
-            _LOG.warning(
-                "HELICS publication count mismatch: expected %d, HELICS reports %d",
-                expected_pub_count,
-                actual_pub_count,
-            )
-
-        try:
-            actual_input_count = helics.helicsFederateGetInputCount(self._fed)
-        except AttributeError:
-            return
-        except Exception:  # noqa: BLE001 - the count probe is diagnostic only; degrade silently
-            return
-
-        expected_input_count = len(self._subscription_configs)
-        if actual_input_count != expected_input_count:
-            _LOG.warning(
-                "HELICS subscription (input) count mismatch: expected %d, HELICS reports %d",
-                expected_input_count,
-                actual_input_count,
+            self._record_range_violations(
+                (1 if self._last_voltage_all_out_of_range else 0)
+                + (1 if self._last_per_dwelling_voltage_out_of_range else 0)
             )
 
     def _publish_results(self) -> None:
@@ -1039,6 +800,11 @@ class HELICSFleet:
             3  # aggregate power + reactive + grid interchange
             + len(self._pub_dwelling_power)
             + len(self._pub_dwelling_reactive)
+            + len(self._pub_dwelling_interchange)
+            + len(self._pub_dwelling_islanded)
+            + len(self._pub_dwelling_bus_voltage)
+            + len(self._pub_dwelling_unserved)
+            + len(self._pub_dwelling_excess)
             + sum(len(pubs) for pubs in self._pub_dwelling_zone_temp)
             + sum(len(pubs) for pubs in self._pub_dwelling_equipment_power)
             + sum(len(pubs) for pubs in self._pub_dwelling_equipment_soc)
@@ -1064,84 +830,6 @@ class HELICSFleet:
             self._fleet.current_step(),
         )
 
-    @staticmethod
-    def _create_federate_info() -> HelicsFederateInfoLike:
-        # The 3.6.1 wheel builds the info object through
-        # helicsCreateFederateInfo(): HelicsFederateInfo's constructor
-        # requires the raw C handle that only the factory produces.
-        if hasattr(helics, "helicsCreateFederateInfo"):
-            return helics.helicsCreateFederateInfo()
-
-        # Fallback for HELICS builds that expose a no-arg HelicsFederateInfo
-        # constructor instead.
-        info_ctor: Callable[[], HelicsFederateInfoLike] | None = getattr(
-            helics, "HelicsFederateInfo", None
-        )
-        if info_ctor is None:
-            raise RuntimeError("HELICS Python module does not expose federate info creation API")
-        try:
-            return info_ctor()
-        except TypeError as exc:
-            raise RuntimeError(
-                "HELICS Python module does not expose federate info creation API"
-            ) from exc
-
-    def _federate_info(self, core_name: str, core_init_value: str) -> HelicsFederateInfoLike:
-        fedinfo = self._create_federate_info()
-        self._configure_federate_info(fedinfo, core_name, core_init_value)
-        return fedinfo
-
-    def _configure_federate_info(
-        self, fedinfo: HelicsFederateInfoLike, core_name: str, core_init_value: str
-    ) -> None:
-        if hasattr(helics, "helicsFederateInfoSetCoreTypeFromString"):
-            helics.helicsFederateInfoSetCoreTypeFromString(fedinfo, self._core_type)
-        else:
-            fedinfo.core_type = self._core_type
-
-        if hasattr(helics, "helicsFederateInfoSetCoreName"):
-            helics.helicsFederateInfoSetCoreName(fedinfo, core_name)
-
-        if hasattr(helics, "helicsFederateInfoSetCoreInitString"):
-            helics.helicsFederateInfoSetCoreInitString(fedinfo, core_init_value)
-        else:
-            if hasattr(fedinfo, "core_init"):
-                fedinfo.core_init = core_init_value
-            if hasattr(fedinfo, "core_init_string"):
-                fedinfo.core_init_string = core_init_value
-
-        # Set time period to 0 (no minimum step constraint) so HELICS can grant
-        # at any time — including intermediate grants from faster federates in
-        # multi-rate co-simulations. The fleet's actual step cadence is
-        # controlled by the while-loop over self._time_res_s, not by this property.
-        self._set_time_property(
-            fedinfo,
-            helics.HELICS_PROPERTY_TIME_PERIOD,
-            0.0,
-        )
-
-        if self._time_offset_s != 0.0:
-            self._set_time_property(
-                fedinfo,
-                helics.HELICS_PROPERTY_TIME_OFFSET,
-                self._time_offset_s,
-            )
-
-    @staticmethod
-    def _set_time_property(
-        fedinfo: HelicsFederateInfoLike, property_key: int, value: float
-    ) -> None:
-        if hasattr(fedinfo, "property"):
-            fedinfo.property[property_key] = value
-            return
-        helics.helicsFederateInfoSetTimeProperty(fedinfo, property_key, value)
-
-    def _set_flag(self, flag: int, enabled: bool) -> None:
-        if hasattr(self._fed, "set_flag_option"):
-            self._fed.set_flag_option(flag, enabled)
-            return
-        helics.helicsFederateSetFlagOption(self._fed, flag, int(enabled))
-
     @property
     def helics_voltage_all_valid(self) -> bool:
         """True when the most recent fleet-wide voltage subscription was
@@ -1153,34 +841,6 @@ class HELICSFleet:
         """True when all per-dwelling voltage subscriptions were admitted this
         timestep (the outage's exactly 0.0, or a finite value in [0.5, 1.5] pu)."""
         return not self._last_per_dwelling_voltage_out_of_range
-
-    @property
-    def helics_frequency_valid(self) -> bool:
-        """True when the most recent frequency subscription was a finite value
-        in [40, 80] Hz."""
-        return not self._last_frequency_out_of_range
-
-    @property
-    def helics_price_valid(self) -> bool:
-        """True when the most recent price subscription was finite and
-        non-negative."""
-        return not (self._last_price_negative or self._last_price_non_finite)
-
-    @property
-    def helics_control_clamped(self) -> int:
-        """Count of control signal fields that exceeded validation ranges this timestep."""
-        return self._control_clamped
-
-    @property
-    def helics_range_violations_total(self) -> int:
-        """Cumulative count of all range violations (voltage, price, frequency,
-        control) across the run."""
-        return self._range_violations_total
-
-    @property
-    def time_drift_cumulative_s(self) -> float:
-        """Cumulative absolute time drift in seconds accumulated across the run."""
-        return self._time_drift_cumulative_s
 
     def get_diagnostic_row(self) -> dict[str, object]:
         """Return a dict of HELICS diagnostic fields for this timestep.
@@ -1235,6 +895,9 @@ class HELICSFleet:
 
     @staticmethod
     def _is_int_like(value: Any) -> bool:
+        # bool is an int subclass, but True/False are not dwelling indices.
+        if isinstance(value, bool):
+            return False
         if isinstance(value, int):
             return value >= 0
         if not isinstance(value, str):
@@ -1246,6 +909,9 @@ class HELICSFleet:
 
     @staticmethod
     def _is_negative_int_like(value: Any) -> bool:
+        # bool is an int subclass, but True/False are not dwelling indices.
+        if isinstance(value, bool):
+            return False
         if isinstance(value, int):
             return value < 0
         if not isinstance(value, str):

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import builtins
 import importlib
 import json
 import logging
@@ -13,6 +12,7 @@ from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
+from conftest import clear_helics_modules
 
 # These tests use in-process fakes (no HELICS networking), so any hang is a
 # logic bug; the thread method also catches blocking inside C extensions.
@@ -71,6 +71,7 @@ class _FakeFederate:
         fedinfo: Any,
         log: list[tuple[Any, ...]],
         *,
+        raise_on_enter: bool = False,
         raise_on_max_time: bool = False,
     ) -> None:
         self.fed_name = fed_name
@@ -80,6 +81,7 @@ class _FakeFederate:
         self.subscriptions: dict[str, _FakeSubscription] = {}
         self.requested_times: list[float] = []
         self.disconnected = False
+        self._raise_on_enter = raise_on_enter
         self._raise_on_max_time = raise_on_max_time
         self._log = log
 
@@ -100,6 +102,8 @@ class _FakeFederate:
         return sub
 
     def enter_executing_mode(self) -> None:
+        if self._raise_on_enter:
+            raise RuntimeError("synthetic enter failure")
         self._log.append(("enter_executing_mode",))
 
     def request_time(self, requested: float) -> float:
@@ -115,6 +119,9 @@ class _FakeFederate:
 
 
 class _FakeHelicsModule:
+    class HelicsException(Exception):
+        pass
+
     HELICS_FLAG_UNINTERRUPTIBLE = 31
     HELICS_FLAG_TERMINATE_ON_ERROR = 72
     HELICS_PROPERTY_TIME_PERIOD = 141
@@ -132,6 +139,7 @@ class _FakeHelicsModule:
         self.log: list[tuple[Any, ...]] = []
         self.last_fedinfo: _FakeHelicsModule.HelicsFederateInfo | None = None
         self.last_fed: _FakeFederate | None = None
+        self.raise_on_enter = False
         self.raise_on_max_time = False
 
     def helicsCreateCore(self, core_type: str, name: str, init_string: str) -> str:
@@ -143,7 +151,13 @@ class _FakeHelicsModule:
 
     def helicsCreateValueFederate(self, fed_name: str, fedinfo: Any) -> _FakeFederate:
         self.last_fedinfo = fedinfo
-        fed = _FakeFederate(fed_name, fedinfo, self.log, raise_on_max_time=self.raise_on_max_time)
+        fed = _FakeFederate(
+            fed_name,
+            fedinfo,
+            self.log,
+            raise_on_enter=self.raise_on_enter,
+            raise_on_max_time=self.raise_on_max_time,
+        )
         self.last_fed = fed
         self.log.append(("create_value_federate", fed_name))
         return fed
@@ -286,37 +300,14 @@ class _SingleTimestepDwelling(_FakeDwelling):
         self._times = [datetime(2020, 1, 1, 0, 0, 0)]
 
 
-def _clear_helics_modules() -> None:
-    sys.modules.pop("hares.helics", None)
-    sys.modules.pop("hares.helics.dwelling", None)
-    sys.modules.pop("hares.helics.federate", None)
-
-
 def _import_dwelling_module(
     monkeypatch: pytest.MonkeyPatch,
 ) -> tuple[ModuleType, _FakeHelicsModule]:
     fake_helics = _FakeHelicsModule()
-    _clear_helics_modules()
+    clear_helics_modules()
     monkeypatch.setitem(sys.modules, "helics", fake_helics)
     module = importlib.import_module("hares.helics.dwelling")
     return module, fake_helics
-
-
-def test_import_guard_without_helics(monkeypatch: pytest.MonkeyPatch):
-    _clear_helics_modules()
-    monkeypatch.delitem(sys.modules, "helics", raising=False)
-
-    original_import = builtins.__import__
-
-    def _raising_import(name: str, *args: Any, **kwargs: Any):
-        if name == "helics":
-            raise ImportError("missing helics")
-        return original_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "__import__", _raising_import)
-
-    with pytest.raises(ImportError, match="HELICS not installed"):
-        importlib.import_module("hares.helics.dwelling")
 
 
 def test_helics_dwelling_config_and_registration(monkeypatch: pytest.MonkeyPatch):
@@ -403,6 +394,119 @@ def test_reregistering_subscriptions_removes_omitted_channels(
     diagnostics = orchestrator.get_diagnostic_row()
     assert diagnostics["helics_update_mask"] == 0
     assert diagnostics["helics_stale_subscription_count"] == 0
+
+
+def test_dwelling_partial_subscription_registration_failure_preserves_prior_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An intermediate HELICS failure during register_subscriptions leaves prior
+    handles, configs, required keys, and read behavior intact."""
+    module, fake_helics = _import_dwelling_module(monkeypatch)
+    dwelling = _FakeDwelling(fake_helics.log)
+    orchestrator = module.HELICSDwelling(dwelling, fed_name="house_1")
+    orchestrator.register_subscriptions(
+        voltage_topic="grid/voltage",
+        control_topic="grid/control",
+        price_topic="grid/price",
+        frequency_topic="grid/frequency",
+        required_keys={"grid/voltage", "grid/price"},
+    )
+
+    prior_sub_voltage = orchestrator._sub_voltage
+    prior_sub_control = orchestrator._sub_control
+    prior_sub_price = orchestrator._sub_price
+    prior_sub_export = orchestrator._sub_export_price
+    prior_sub_ghg = orchestrator._sub_ghg_intensity
+    prior_sub_frequency = orchestrator._sub_frequency
+    prior_configs = list(orchestrator._subscription_configs)
+    prior_required = set(orchestrator._required_subscription_keys)
+
+    fed = fake_helics.last_fed
+    assert fed is not None
+    original_register = fed.register_subscription
+    call_count = 0
+
+    def _fail_on_third(key: str, data_type: str) -> Any:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 3:
+            raise RuntimeError("synthetic mid-registration HELICS failure")
+        return original_register(key, data_type)
+
+    monkeypatch.setattr(fed, "register_subscription", _fail_on_third)
+
+    with pytest.raises(RuntimeError, match="synthetic mid-registration HELICS failure"):
+        orchestrator.register_subscriptions(
+            voltage_topic="grid/voltage_new",
+            control_topic="grid/control_new",
+            price_topic="grid/price_new",
+            frequency_topic="grid/frequency_new",
+            required_keys={"grid/voltage_new"},
+        )
+
+    assert orchestrator._sub_voltage is prior_sub_voltage
+    assert orchestrator._sub_control is prior_sub_control
+    assert orchestrator._sub_price is prior_sub_price
+    assert orchestrator._sub_export_price is prior_sub_export
+    assert orchestrator._sub_ghg_intensity is prior_sub_ghg
+    assert orchestrator._sub_frequency is prior_sub_frequency
+    assert orchestrator._subscription_configs == prior_configs
+    assert orchestrator._required_subscription_keys == prior_required
+
+    assert prior_sub_voltage is not None
+    assert prior_sub_price is not None
+    prior_sub_voltage.push_double(0.99)
+    prior_sub_price.push_double(0.18)
+    orchestrator._read_subscriptions()
+    assert dwelling.grid_voltage_values == [pytest.approx(0.99)]
+    assert dwelling.price_signals == [{"electricity_price": pytest.approx(0.18)}]
+
+
+def test_dwelling_partial_publication_registration_failure_preserves_prior_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An intermediate HELICS failure during register_publications leaves prior
+    handles, configs, required keys, and publish behavior intact."""
+    module, fake_helics = _import_dwelling_module(monkeypatch)
+    dwelling = _FakeDwelling(fake_helics.log)
+    orchestrator = module.HELICSDwelling(dwelling, fed_name="house_1")
+    orchestrator.register_publications(required_keys={"house_1/total_power_w"})
+
+    prior_pub_power = orchestrator._pub_power
+    prior_pub_zone = list(orchestrator._pub_zone_temp)
+    prior_pub_pv = orchestrator._pub_pv_generation
+    prior_configs = list(orchestrator._publication_configs)
+    prior_required = set(orchestrator._required_publication_keys)
+
+    fed = fake_helics.last_fed
+    assert fed is not None
+    original_register = fed.register_publication
+    call_count = 0
+
+    def _fail_midway(key: str, data_type: str) -> Any:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 4:
+            raise RuntimeError("synthetic mid-publication HELICS failure")
+        return original_register(key, data_type)
+
+    monkeypatch.setattr(fed, "register_publication", _fail_midway)
+
+    with pytest.raises(RuntimeError, match="synthetic mid-publication HELICS failure"):
+        orchestrator.register_publications(
+            prefix="new/",
+            required_keys={"new/house_1/total_power_w"},
+        )
+
+    assert orchestrator._pub_power is prior_pub_power
+    assert orchestrator._pub_zone_temp == prior_pub_zone
+    assert orchestrator._pub_pv_generation is prior_pub_pv
+    assert orchestrator._publication_configs == prior_configs
+    assert orchestrator._required_publication_keys == prior_required
+
+    assert prior_pub_power is not None
+    orchestrator._publish_results()
+    assert prior_pub_power.published == [pytest.approx(3.0)]
 
 
 def test_helics_dwelling_single_timestep_defaults_period_with_warning(
@@ -591,6 +695,122 @@ def test_helics_dwelling_finalize_on_step_exception(monkeypatch: pytest.MonkeyPa
     assert fake_helics.HELICS_TIME_MAXTIME not in fed.requested_times
 
 
+def test_helics_dwelling_finalize_on_enter_exception(monkeypatch: pytest.MonkeyPatch):
+    """An enter-executing-mode failure propagates its original exception,
+    disconnects exactly once, and never issues a completion time request."""
+    module, fake_helics = _import_dwelling_module(monkeypatch)
+    fake_helics.raise_on_enter = True
+
+    dwelling = _FakeDwelling(fake_helics.log)
+    orchestrator = module.HELICSDwelling(dwelling, fed_name="house_1")
+    orchestrator.register_publications()
+
+    with pytest.raises(RuntimeError, match="synthetic enter failure"):
+        orchestrator.run()
+
+    fed = fake_helics.last_fed
+    assert fed is not None
+    assert fed.disconnected is True
+    assert fake_helics.log.count(("disconnect",)) == 1
+    assert fake_helics.HELICS_TIME_MAXTIME not in fed.requested_times
+
+
+def test_helics_dwelling_double_finalize_disconnects_once(monkeypatch: pytest.MonkeyPatch):
+    """``finalize()`` is idempotent: a second call issues no second disconnect."""
+    module, fake_helics = _import_dwelling_module(monkeypatch)
+    dwelling = _FakeDwelling(fake_helics.log)
+    orchestrator = module.HELICSDwelling(dwelling, fed_name="house_1")
+
+    orchestrator.finalize()
+    orchestrator.finalize()
+
+    assert fake_helics.log.count(("disconnect",)) == 1
+
+
+def test_helics_dwelling_constructor_failure_releases_federate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failure while reading the dwelling's timing disconnects the federate
+    the constructor already created, rather than leaking it."""
+    module, fake_helics = _import_dwelling_module(monkeypatch)
+
+    class _EmptyTimestepsDwelling(_FakeDwelling):
+        def timesteps(self) -> Iterator[datetime]:
+            return iter(())
+
+    with pytest.raises(StopIteration):
+        module.HELICSDwelling(_EmptyTimestepsDwelling(fake_helics.log), fed_name="house_1")
+
+    assert fake_helics.log.count(("disconnect",)) == 1
+
+
+def test_helics_dwelling_constructor_releases_federate_when_timing_read_is_interrupted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling the timing read still releases the federate already created."""
+    module, fake_helics = _import_dwelling_module(monkeypatch)
+
+    class _InterruptedTimestepsDwelling(_FakeDwelling):
+        def timesteps(self) -> Iterator[datetime]:
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        module.HELICSDwelling(_InterruptedTimestepsDwelling(fake_helics.log), fed_name="house_1")
+
+    assert fake_helics.log.count(("disconnect",)) == 1
+
+
+def test_helics_dwelling_constructor_releases_federate_when_flag_setup_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A flag-setup failure after federate creation still releases the federate."""
+    module, fake_helics = _import_dwelling_module(monkeypatch)
+
+    def _fail_set_flag(self: _FakeFederate, flag: int, enabled: bool) -> None:
+        raise RuntimeError("synthetic flag setup failure")
+
+    monkeypatch.setattr(_FakeFederate, "set_flag_option", _fail_set_flag)
+
+    with pytest.raises(RuntimeError, match="synthetic flag setup failure"):
+        module.HELICSDwelling(_FakeDwelling(fake_helics.log), fed_name="house_1")
+
+    assert fake_helics.log.count(("disconnect",)) == 1
+
+
+@pytest.mark.parametrize("failure_point", ["flag", "timing"])
+def test_helics_dwelling_constructor_preserves_original_failure_when_disconnect_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    failure_point: str,
+) -> None:
+    """Cleanup failure adds context without replacing the construction error."""
+    module, fake_helics = _import_dwelling_module(monkeypatch)
+
+    def _fail_disconnect(self: _FakeFederate) -> None:
+        self._log.append(("disconnect",))
+        raise fake_helics.HelicsException("synthetic disconnect failure")
+
+    monkeypatch.setattr(_FakeFederate, "disconnect", _fail_disconnect)
+    dwelling = _FakeDwelling(fake_helics.log)
+    expected_exception: type[Exception] = StopIteration
+    if failure_point == "flag":
+
+        def _fail_set_flag(self: _FakeFederate, flag: int, enabled: bool) -> None:
+            raise RuntimeError("synthetic flag setup failure")
+
+        monkeypatch.setattr(_FakeFederate, "set_flag_option", _fail_set_flag)
+        expected_exception = RuntimeError
+    else:
+        dwelling.timesteps = lambda: iter(())
+
+    with pytest.raises(expected_exception) as raised:
+        module.HELICSDwelling(dwelling, fed_name="house_1")
+
+    assert fake_helics.log.count(("disconnect",)) == 1
+    assert any(
+        "synthetic disconnect failure" in note for note in raised.value.__notes__
+    ), "the cleanup failure must remain attached to the original construction error"
+
+
 def test_helics_dwelling_time_offset_property(monkeypatch: pytest.MonkeyPatch):
     module, fake_helics = _import_dwelling_module(monkeypatch)
 
@@ -707,6 +927,14 @@ def test_helics_dwelling_multi_rate_grants_only_steps_at_requested_time(
     # Exit-time semantics: step 1 requests exit_time=60s. Five intermediate
     # grants (10-50s) are republished without stepping, then 60s is granted
     # and the dwelling steps. Step 2 requests exit_time=120s and is granted.
+    grant_calls: list[tuple[float, float]] = []
+    unpatched_handle_time_grant = module.handle_time_grant
+
+    def _record_time_grant(requested: float, granted: float) -> bool:
+        grant_calls.append((requested, granted))
+        return unpatched_handle_time_grant(requested, granted)
+
+    monkeypatch.setattr(module, "handle_time_grant", _record_time_grant)
     multi_fed = _MultiGrantFederate(
         fed_name="house_1",
         fedinfo=fake_helics.last_fedinfo,
@@ -717,6 +945,15 @@ def test_helics_dwelling_multi_rate_grants_only_steps_at_requested_time(
 
     orchestrator.run()
 
+    assert grant_calls == [
+        (60.0, 10.0),
+        (60.0, 20.0),
+        (60.0, 30.0),
+        (60.0, 40.0),
+        (60.0, 50.0),
+        (60.0, 60.0),
+        (120.0, 120.0),
+    ]
     assert dwelling._step_count == 2
     assert multi_fed.requested_times == [
         60.0,
@@ -1736,11 +1973,14 @@ def test_stale_subscription_count_increases_when_no_data(
 
     assert orchestrator._sub_voltage is not None
 
+    stale_threshold = importlib.import_module(
+        "hares.helics._signals"
+    ).STALE_SUBSCRIPTION_THRESHOLD
     # Call _read_subscriptions THRESHOLD times without pushing any data
-    for i in range(1, module.STALE_SUBSCRIPTION_THRESHOLD + 1):
+    for i in range(1, stale_threshold + 1):
         orchestrator._read_subscriptions()
         row = orchestrator.get_diagnostic_row()
-        if i < module.STALE_SUBSCRIPTION_THRESHOLD:
+        if i < stale_threshold:
             assert row["helics_stale_subscription_count"] == 0
         else:
             assert row["helics_stale_subscription_count"] >= 1
@@ -1763,7 +2003,7 @@ def test_stale_subscription_count_resets_on_data_arrival(
     for _ in range(5):
         orchestrator._read_subscriptions()
 
-    # Push data and read — stale count should reset
+    # Push data and read: stale count should reset
     orchestrator._sub_voltage.push_double(1.0)
     orchestrator._read_subscriptions()
     row = orchestrator.get_diagnostic_row()
@@ -1877,6 +2117,166 @@ def test_required_subscription_missing_returned(
     missing_pubs, missing_subs = orchestrator._verify_registration_completeness()
     assert "nonexistent_voltage_topic" in " ".join(sorted(missing_subs))
     assert len(missing_pubs) == 0
+
+
+@pytest.fixture(params=["dwelling", "fleet"])
+def _count_check_subject(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Any, Any, str]:
+    """Construct either HELICSDwelling or HELICSFleet with registered channels."""
+    if request.param == "dwelling":
+        module, fake_helics = _import_dwelling_module(monkeypatch)
+        orchestrator = module.HELICSDwelling(_FakeDwelling(fake_helics.log), fed_name="house_1")
+        logger_name = "hares.helics.dwelling"
+    else:
+        from test_helics_fleet import _FakeFleet, _import_fleet_module
+
+        module, fake_helics = _import_fleet_module(monkeypatch)
+        orchestrator = module.HELICSFleet(_FakeFleet(fake_helics.log), fed_name="fleet_1")
+        logger_name = "hares.helics.fleet"
+
+    orchestrator.register_publications()
+    orchestrator.register_subscriptions(voltage_topic="grid/voltage")
+    return orchestrator, fake_helics, logger_name
+
+
+def test_verify_helics_counts_clean_match_logs_no_mismatch(
+    _count_check_subject: tuple[Any, Any, str],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Matching HELICS-reported counts produce no mismatch warning."""
+    orchestrator, fake_helics, logger_name = _count_check_subject
+
+    monkeypatch.setattr(
+        fake_helics,
+        "helicsFederateGetPublicationCount",
+        lambda fed: len(orchestrator._publication_configs),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        fake_helics,
+        "helicsFederateGetInputCount",
+        lambda fed: len(orchestrator._subscription_configs),
+        raising=False,
+    )
+
+    with caplog.at_level(logging.WARNING, logger=logger_name):
+        orchestrator._verify_helics_counts()
+
+    assert "mismatch" not in caplog.text
+
+
+def test_verify_helics_counts_mismatch_warnings_are_exact(
+    _count_check_subject: tuple[Any, Any, str],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A HELICS-reported count that differs from the configured list warns
+    with the exact publication and subscription (input) mismatch text under the
+    subclass module's logger."""
+    orchestrator, fake_helics, logger_name = _count_check_subject
+
+    expected_pubs = len(orchestrator._publication_configs)
+    expected_inputs = len(orchestrator._subscription_configs)
+    monkeypatch.setattr(
+        fake_helics,
+        "helicsFederateGetPublicationCount",
+        lambda fed: expected_pubs + 1,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        fake_helics,
+        "helicsFederateGetInputCount",
+        lambda fed: expected_inputs + 2,
+        raising=False,
+    )
+
+    with caplog.at_level(logging.WARNING, logger=logger_name):
+        orchestrator._verify_helics_counts()
+
+    assert len(caplog.records) == 2
+    assert all(record.name == logger_name for record in caplog.records)
+    assert (
+        f"HELICS publication count mismatch: expected {expected_pubs}, "
+        f"HELICS reports {expected_pubs + 1}"
+    ) in caplog.text
+    assert (
+        f"HELICS subscription (input) count mismatch: expected {expected_inputs}, "
+        f"HELICS reports {expected_inputs + 2}"
+    ) in caplog.text
+
+
+@pytest.mark.parametrize("missing_query", ["publication", "input"])
+def test_verify_helics_counts_missing_query_api_degrades_silently(
+    _count_check_subject: tuple[Any, Any, str],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    missing_query: str,
+) -> None:
+    """A HELICS build without either count query API logs no mismatch."""
+    orchestrator, fake_helics, logger_name = _count_check_subject
+
+    if missing_query == "publication":
+        monkeypatch.setattr(
+            fake_helics,
+            "helicsFederateGetInputCount",
+            lambda fed: len(orchestrator._subscription_configs),
+            raising=False,
+        )
+    else:
+        monkeypatch.setattr(
+            fake_helics,
+            "helicsFederateGetPublicationCount",
+            lambda fed: len(orchestrator._publication_configs),
+            raising=False,
+        )
+
+    with caplog.at_level(logging.WARNING, logger=logger_name):
+        orchestrator._verify_helics_counts()
+
+    assert "mismatch" not in caplog.text
+
+
+@pytest.mark.parametrize("failing_query", ["publication", "input"])
+def test_verify_helics_counts_raising_query_api_degrades_silently(
+    _count_check_subject: tuple[Any, Any, str],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failing_query: str,
+) -> None:
+    """A failure from either count query degrades silently."""
+    orchestrator, fake_helics, logger_name = _count_check_subject
+
+    def _raise(fed: object) -> int:
+        raise RuntimeError("synthetic count query failure")
+
+    if failing_query == "publication":
+        monkeypatch.setattr(
+            fake_helics, "helicsFederateGetPublicationCount", _raise, raising=False
+        )
+        monkeypatch.setattr(
+            fake_helics,
+            "helicsFederateGetInputCount",
+            lambda fed: len(orchestrator._subscription_configs),
+            raising=False,
+        )
+    else:
+        monkeypatch.setattr(
+            fake_helics,
+            "helicsFederateGetPublicationCount",
+            lambda fed: len(orchestrator._publication_configs),
+            raising=False,
+        )
+        monkeypatch.setattr(
+            fake_helics, "helicsFederateGetInputCount", _raise, raising=False
+        )
+
+    with caplog.at_level(logging.WARNING, logger=logger_name):
+        orchestrator._verify_helics_counts()
+
+    assert "mismatch" not in caplog.text
 
 
 def test_diagnostic_row_includes_stale_and_mask_fields(

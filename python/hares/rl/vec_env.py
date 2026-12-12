@@ -9,7 +9,7 @@ import secrets
 import warnings
 from collections.abc import Callable, Mapping, Sequence
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict
 
 import numpy as np
 
@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     # The checker sees the real base class, parameterized by the env's
     # types (the observations, rewards and actions are float64 ndarrays);
     # at runtime the guarded import above decides.
+    from gymnasium.spaces import Space as _GymSpace
     from gymnasium.vector import VectorEnv as _GymVectorEnv
 
     _VectorEnvBase = _GymVectorEnv[np.ndarray, np.ndarray, np.ndarray]
@@ -66,6 +67,8 @@ if TYPE_CHECKING:
     from hares._hares_types import StepResult
 
 __all__ = [
+    "FallbackActionSpace",
+    "FallbackObservationSpace",
     "RewardContext",
     "VecDwellingGymEnv",
     "action_bounds",
@@ -76,6 +79,22 @@ __all__ = [
     "rust_batch_step",
     "sorted_action_layout",
 ]
+
+
+class FallbackObservationSpace(TypedDict):
+    """Dict stand-in for ``observation_space`` when ``gymnasium`` is absent."""
+
+    shape: tuple[int]
+    dtype: type[np.float64]
+
+
+class FallbackActionSpace(TypedDict):
+    """Dict stand-in for ``action_space`` when ``gymnasium`` is absent."""
+
+    shape: tuple[int]
+    dtype: type[np.float64]
+    low: np.ndarray
+    high: np.ndarray
 
 # The extension's batch entrypoint, held as an Optional module global so
 # step() has two branches to serve and a caller can force the pure-Python
@@ -171,7 +190,10 @@ class VecDwellingGymEnv(_VectorEnvBase):
     Gymnasium is installed: the standard vector wrappers accept it, the
     per-env spaces ride `single_observation_space` /
     `single_action_space` (the fleet steps one shared space), and the
-    base's `close` bookkeeping drives `close_extras`.
+    base's `close` bookkeeping drives `close_extras`. When Gymnasium is
+    absent, all four space attributes carry the dict stand-ins
+    (`FallbackObservationSpace` / `FallbackActionSpace`) with the same
+    shared-space contract.
 
     Every step dispatches through the extension's precompiled action-plan path
     (`batch_step_with_plan`, the `ActionPlan` built in the constructor)
@@ -184,6 +206,16 @@ class VecDwellingGymEnv(_VectorEnvBase):
     entrypoint is absent entirely); the three paths publish the same
     observations, rewards, dones, truncs and infos.
     """
+
+    num_envs: int
+    closed: bool
+    # Documented optional-dependency union: without Gymnasium, the space
+    # attributes carry typed dict stand-ins rather than Gymnasium Spaces.
+    observation_space: _GymSpace[np.ndarray] | FallbackObservationSpace
+    action_space: _GymSpace[np.ndarray] | FallbackActionSpace
+    single_observation_space: _GymSpace[np.ndarray] | FallbackObservationSpace
+    single_action_space: _GymSpace[np.ndarray] | FallbackActionSpace
+
     def __init__(
         self,
         dwellings: Sequence[PyDwelling],
@@ -348,18 +380,23 @@ class VecDwellingGymEnv(_VectorEnvBase):
             self.single_action_space = self.action_space
         else:
             # The no-Gymnasium surface keeps its dict-shaped stand-ins
-            # (the base class's space attributes do not exist to type
-            # against).
-            self.observation_space = {  # pyright: ignore[reportAttributeAccessIssue]
+            # and exposes the same shared-space contract on single_*.
+            obs_space: FallbackObservationSpace = {
                 "shape": (len(self._observation_fields),),
                 "dtype": np.float64,
             }
-            self.action_space = {  # pyright: ignore[reportAttributeAccessIssue]
+            action_space: FallbackActionSpace = {
                 "shape": (len(self._action_layout),),
                 "dtype": np.float64,
                 "low": action_low_arr,
                 "high": action_high_arr,
             }
+            # VectorEnv types these as gymnasium.Space; without Gymnasium
+            # the runtime base is object and the attributes hold these dicts.
+            self.observation_space = obs_space  # pyright: ignore[reportIncompatibleVariableOverride]
+            self.action_space = action_space  # pyright: ignore[reportIncompatibleVariableOverride]
+            self.single_observation_space = obs_space  # pyright: ignore[reportIncompatibleVariableOverride]
+            self.single_action_space = action_space  # pyright: ignore[reportIncompatibleVariableOverride]
         self._observation_bounds: dict[str, tuple[float, float]] = {
             field: (float(low), float(high))
             for field, (low, high) in zip(self._observation_fields, bounds, strict=True)
@@ -459,7 +496,7 @@ class VecDwellingGymEnv(_VectorEnvBase):
         seed: object = None,
         options: dict[str, Any] | None = None,
         mask: np.ndarray | None = None,
-    ):
+    ) -> tuple[np.ndarray, list[dict[str, Any]]]:
         """Reset the masked envs (every env by default) and return the batch's
         observations.
 
@@ -598,7 +635,9 @@ class VecDwellingGymEnv(_VectorEnvBase):
     # The infos slot is the documented divergence from the base class's
     # batch-dict shape: every row is one env's own dict, the shape the
     # extension's info contract publishes.
-    def step(self, actions: np.ndarray):  # pyright: ignore[reportIncompatibleMethodOverride]
+    def step(  # pyright: ignore[reportIncompatibleMethodOverride]
+        self, actions: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[dict[str, Any]]]:
         """Advance every dwelling one timestep.
 
         ``actions`` is the ``(n_envs, n_actions)`` float64 array, passed to

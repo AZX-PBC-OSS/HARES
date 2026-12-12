@@ -22,7 +22,7 @@ from hares.data._checksum import (
     write_sha256_sidecar as _write_sha256_sidecar,
 )
 
-log = logging.getLogger(__name__)
+log: logging.Logger = logging.getLogger(__name__)
 
 
 # NLR Data Catalog: TMY3 EPW files by county FIPS code.
