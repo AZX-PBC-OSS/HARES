@@ -71,6 +71,14 @@ fn default_standing_pilot_power_w() -> f64 {
     hares_physics::units::power_btu_h_to_w(450.0)
 }
 
+/// Split active standing-pilot thermal power [W] into `(to_tank_water_w, to_flue_w)`.
+fn pilot_heat_split(active_pilot_power_w: f64, fraction_to_tank: f64) -> (f64, f64) {
+    (
+        active_pilot_power_w * fraction_to_tank,
+        active_pilot_power_w * (1.0 - fraction_to_tank),
+    )
+}
+
 /// Resolve the standing-pilot thermal power [W] from an `ignition_type`
 /// override.
 ///
@@ -515,6 +523,13 @@ impl GasWH {
             (ef * c.performance_adjustment.unwrap_or(1.0), 2.0)
         } else if let Some(uef) = c.uniform_energy_factor {
             let ef = UEF_TO_EF_GAS_SLOPE * uef + UEF_TO_EF_GAS_INTERCEPT;
+            if !ef.is_finite() || !(0.0..=1.0).contains(&ef) {
+                return Err(HaresError::Equipment(format!(
+                    "Gas Water Heater '{}': UEF-derived energy factor ({ef}) from \
+                     uniform_energy_factor ({uef}) must be finite and within [0.0, 1.0]",
+                    config.name
+                )));
+            }
             (ef * c.performance_adjustment.unwrap_or(1.0), 3.0)
         } else {
             return Err(hares_types::HaresError::Equipment(format!(
@@ -526,25 +541,16 @@ impl GasWH {
             )));
         };
 
+        if !efficiency.is_finite() || !(0.0..=1.0).contains(&efficiency) {
+            return Err(HaresError::Equipment(format!(
+                "Gas Water Heater '{}': resolved burner efficiency ({efficiency}) must be \
+                 finite and within [0.0, 1.0]",
+                config.name
+            )));
+        }
+
         // source: 0=Default, 1=ConversionEfficiency, 2=EnergyFactor, 3=UniformEnergyFactor
         self.burner_efficiency_constant = efficiency;
-
-        #[cfg(debug_assertions)]
-        {
-            assert!(
-                (0.0..=1.0).contains(&self.burner_efficiency_constant),
-                "burner_efficiency_constant must be in [0.0, 1.0], got {}",
-                self.burner_efficiency_constant
-            );
-            if 3.0 == source {
-                let converted = UEF_TO_EF_GAS_SLOPE * c.uniform_energy_factor.unwrap()
-                    + UEF_TO_EF_GAS_INTERCEPT;
-                assert!(
-                    converted <= 1.0,
-                    "UEF->EF converted value must not exceed 1.0, got {converted}"
-                );
-            }
-        }
 
         self.burner_efficiency_poly = None;
 
@@ -558,9 +564,18 @@ impl GasWH {
         // efficiency to the tank. With HPXML resolving flue_loss_fraction to
         // 0.0 this equals the UA fit's conversion efficiency, so an explicit
         // standing pilot carries the DOE EF/UEF energy balance exactly.
-        self.pilot_fraction_to_tank = c
-            .pilot_fraction_to_tank
-            .unwrap_or(self.burner_efficiency_constant * (1.0 - self.flue_loss_fraction));
+        let derived_pilot_fraction =
+            self.burner_efficiency_constant * (1.0 - self.flue_loss_fraction);
+        self.pilot_fraction_to_tank = c.pilot_fraction_to_tank.unwrap_or(derived_pilot_fraction);
+        if !self.pilot_fraction_to_tank.is_finite()
+            || !(0.0..=1.0).contains(&self.pilot_fraction_to_tank)
+        {
+            return Err(HaresError::Equipment(format!(
+                "Gas Water Heater '{}': pilot_fraction_to_tank ({}) must be finite and \
+                 within [0.0, 1.0]",
+                config.name, self.pilot_fraction_to_tank
+            )));
+        }
         self.max_tank_temp_c = c.max_tank_temp_c.unwrap_or(DEFAULT_MAX_TANK_TEMP_C);
 
         self.dr_setpoint_offset_c = 0.0;
@@ -690,8 +705,8 @@ impl Equipment for GasWH {
         } else {
             self.pilot_power_w
         };
-        let pilot_heat_to_water_w = active_pilot_power_w * self.pilot_fraction_to_tank;
-        let pilot_heat_to_flue_w = active_pilot_power_w * (1.0 - self.pilot_fraction_to_tank);
+        let (pilot_heat_to_water_w, pilot_heat_to_flue_w) =
+            pilot_heat_split(active_pilot_power_w, self.pilot_fraction_to_tank);
 
         // Ideal capacity mode (coarse timesteps >= 5 min): compute the duty
         // cycle fraction that delivers just enough heat to maintain the
@@ -1154,14 +1169,12 @@ impl Equipment for GasWH {
             tk::OPERATING_MODE,
             if decoded.burner_on { 1.0 } else { 0.0 },
         );
-        self.telemetry.insert(
-            tk::PILOT_HEAT_TO_WATER_W,
-            decoded.pilot_power_w * decoded.pilot_fraction_to_tank,
-        );
-        self.telemetry.insert(
-            tk::PILOT_HEAT_TO_FLUE_W,
-            decoded.pilot_power_w * (1.0 - decoded.pilot_fraction_to_tank),
-        );
+        let (pilot_heat_to_water_w, pilot_heat_to_flue_w) =
+            pilot_heat_split(decoded.pilot_power_w, decoded.pilot_fraction_to_tank);
+        self.telemetry
+            .insert(tk::PILOT_HEAT_TO_WATER_W, pilot_heat_to_water_w);
+        self.telemetry
+            .insert(tk::PILOT_HEAT_TO_FLUE_W, pilot_heat_to_flue_w);
         // The pilot's uncaptured heat leaves through the central flue; the
         // ambient channel stays registered at 0.0 for schema compatibility.
         self.telemetry.insert(tk::PILOT_HEAT_TO_AMBIENT_W, 0.0);
@@ -2273,6 +2286,107 @@ mod tests {
             "an explicit pilot fraction must win; got {}",
             eq_override.pilot_fraction_to_tank
         );
+    }
+
+    /// Non-physical burner efficiencies above 1.0 (such as a direct config with
+    /// `energy_factor = 1.2` or `uniform_energy_factor = 1.2`) must fail closed
+    /// at initialization in both debug and release builds rather than deriving
+    /// a `pilot_fraction_to_tank > 1.0` that routes more heat to the tank than
+    /// the pilot consumes and produces negative flue power. Valid efficiencies
+    /// always keep both water and flue splits non-negative and bounded by the
+    /// active pilot power.
+    #[test]
+    fn non_physical_efficiency_fails_closed_and_valid_pilot_splits_stay_bounded() {
+        for (field, value) in [
+            ("energy_factor", 1.2),
+            ("uniform_energy_factor", 1.2),
+            ("energy_factor", -0.1),
+            ("uniform_energy_factor", -0.1),
+        ] {
+            let cfg = config_with_extras(&[
+                ("pilot_power_w", Some(100.0.into())),
+                ("conversion_efficiency", None),
+                ("energy_factor", None),
+                ("uniform_energy_factor", None),
+                (field, Some(value.into())),
+                ("flue_loss_fraction", Some(0.10.into())),
+                ("pilot_fraction_to_tank", None),
+            ]);
+            let mut eq = GasWH::new(cfg.clone());
+            let err = eq
+                .init(&cfg, &env(21.0))
+                .expect_err("non-physical efficiency must fail closed at init");
+            assert!(
+                matches!(err, hares_types::HaresError::Equipment(_)),
+                "{field}={value}: expected HaresError::Equipment, got {err:?}"
+            );
+        }
+
+        // Direct struct validation also rejects non-finite efficiencies.
+        let mut nan_cfg: crate::GasWaterHeaterConfig = config().typed().unwrap();
+        nan_cfg.conversion_efficiency = None;
+        nan_cfg.energy_factor = Some(f64::NAN);
+        assert!(
+            matches!(
+                nan_cfg.validate(),
+                Err(hares_types::HaresError::Equipment(_))
+            ),
+            "non-finite energy_factor must fail GasWaterHeaterConfig::validate()"
+        );
+
+        // Valid boundary efficiencies (EF = 1.0, UEF = 1.0, conversion_efficiency = 0.80)
+        // must initialize cleanly and produce non-negative water and flue heat
+        // splits bounded by active pilot power.
+        let valid_cases: &[(&str, f64, f64)] = &[
+            ("energy_factor", 1.0, 0.0),
+            ("energy_factor", 1.0, 0.10),
+            ("uniform_energy_factor", 1.0, 0.10),
+            ("conversion_efficiency", 0.80, 0.25),
+        ];
+        for &(field, value, flue_loss) in valid_cases {
+            let pilot_w = 100.0;
+            let cfg = config_with_extras(&[
+                ("pilot_power_w", Some(pilot_w.into())),
+                ("conversion_efficiency", None),
+                ("energy_factor", None),
+                ("uniform_energy_factor", None),
+                (field, Some(value.into())),
+                ("flue_loss_fraction", Some(flue_loss.into())),
+                ("pilot_fraction_to_tank", None),
+                ("initial_tank_temp_c", Some(52.0.into())),
+                ("setpoint_c", Some(52.0.into())),
+                ("draw_flow_rate_kg_s", Some(0.0.into())),
+            ]);
+            let e = env(21.0);
+            let mut eq = GasWH::new(cfg.clone());
+            eq.init(&cfg, &e)
+                .unwrap_or_else(|err| panic!("{field}={value} must initialize cleanly: {err}"));
+            assert!(
+                (0.0..=1.0).contains(&eq.pilot_fraction_to_tank),
+                "{field}={value}: derived pilot_fraction_to_tank must stay in [0, 1], got {}",
+                eq.pilot_fraction_to_tank
+            );
+
+            let mut p = ports();
+            eq.step(&e, Duration::from_secs(60), &mut p).unwrap();
+
+            let active_pilot_w = eq.telemetry().get(tk::PILOT_POWER_W).unwrap();
+            let to_water_w = eq.telemetry().get(tk::PILOT_HEAT_TO_WATER_W).unwrap();
+            let to_flue_w = eq.telemetry().get(tk::PILOT_HEAT_TO_FLUE_W).unwrap();
+            assert_eq!(active_pilot_w, pilot_w);
+            assert!(
+                to_water_w >= 0.0 && to_water_w <= active_pilot_w,
+                "{field}={value}: pilot heat to water ({to_water_w}) must be in [0, {active_pilot_w}]"
+            );
+            assert!(
+                to_flue_w >= 0.0 && to_flue_w <= active_pilot_w,
+                "{field}={value}: pilot heat to flue ({to_flue_w}) must be in [0, {active_pilot_w}]"
+            );
+            assert!(
+                ((to_water_w + to_flue_w) - active_pilot_w).abs() < 1e-9,
+                "{field}={value}: split must sum to active pilot power"
+            );
+        }
     }
 
     /// The pilot's uncaptured heat leaves through the central flue: the zone's

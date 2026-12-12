@@ -10,7 +10,7 @@ use hares_equipment::{
 };
 use hares_types::{FuelType, Warning, parse_trimmed_f64};
 
-use super::building::{Building, XmlNode, parse_power_reading};
+use super::building::{Building, XmlNode, convert_power_to_w, parse_power_reading, units_attr};
 use super::data_patches::HpxmlDataPatches;
 use super::equipment::EquipmentSpec;
 use super::water_heater_ua::{UaInputs, WhCategory, ua_from_energy_factor};
@@ -1146,17 +1146,16 @@ fn child_power_w(
 }
 
 /// Parse the `PilotPower` child element into SI watts, honouring an optional
-/// HPXML `units` attribute (SI-at-the-boundary policy: never read an HPXML
-/// numeric without checking its declared units). HPXML expresses pilot-light
-/// power in Btu/h: the sibling HVAC convention is literally named
-/// `PilotLightBtuh` (see vendors/OCHRE/test/OS-HPXML Sample Files/
-/// base-hvac-furnace-gas-only-pilot.xml and OCHRE's parser,
-/// vendors/OCHRE/ochre/utils/hpxml.py:845), so `Btuh` is the default when no
-/// `units` attribute is present. An explicit `W` is accepted as-is.
+/// HPXML `units` attribute or its legacy `unit` alias (SI-at-the-boundary
+/// policy: never read an HPXML numeric without checking its declared units).
+/// HPXML expresses pilot-light power in Btu/h: the sibling HVAC convention is
+/// literally named `PilotLightBtuh` (see vendors/OCHRE/test/OS-HPXML Sample
+/// Files/base-hvac-furnace-gas-only-pilot.xml and OCHRE's parser,
+/// vendors/OCHRE/ochre/utils/hpxml.py:845), so Btu/h is the default when no
+/// unit attribute is present. Delegates unit normalization and conversion to
+/// the canonical power parser (`units_attr` + `convert_power_to_w`).
 /// Unrecognized units fail closed with `HpxmlError::InvalidField` naming the
-/// water heating system and the received units: under the standing-pilot
-/// default a silent `None` would stand in a plausible pilot power for
-/// malformed external XML.
+/// water heating system and the raw received unit string.
 fn child_pilot_power_w(
     node: &XmlNode,
     system_id: Option<&str>,
@@ -1166,20 +1165,30 @@ fn child_pilot_power_w(
     };
     let value = hares_types::parse_trimmed_f64(&el.text)
         .ok_or_else(|| super::xml_helpers::malformed_child_numeric(node, el))?;
-    let units = el.attrs.get("units").map(String::as_str).unwrap_or("Btuh");
-    match units.to_ascii_lowercase().as_str() {
-        "btuh" | "btu/h" | "btu/hr" => Ok(Some(conv::power_btu_h_to_w(value))),
-        "w" | "watts" => Ok(Some(value)),
-        _ => Err(super::HpxmlError::InvalidField {
-            path: "WaterHeatingSystem/PilotPower",
-            system_kind: "Water Heating System",
-            system_id: system_id.unwrap_or("unknown").to_string(),
-            value_received: units.to_string(),
-            reason: "PilotPower units must be Btuh, Btu/h, Btu/hr, W, or watts \
-                     (case-insensitive); any other unit would silently become \
-                     a default pilot power"
-                .into(),
-        }),
+    let units = units_attr(el);
+    match convert_power_to_w(value, units.as_deref()) {
+        Ok(reading) => Ok(Some(reading.watts)),
+        Err(super::HpxmlError::UnrecognisedUnit { unit, .. }) => {
+            let raw_units = el
+                .attrs
+                .get("units")
+                .or_else(|| el.attrs.get("unit"))
+                .map(String::as_str)
+                .unwrap_or(&unit);
+            Err(super::HpxmlError::InvalidField {
+                path: "WaterHeatingSystem/PilotPower",
+                system_kind: "Water Heating System",
+                system_id: system_id.unwrap_or("unknown").to_string(),
+                value_received: raw_units.to_string(),
+                reason: "PilotPower units must be a supported power unit \
+                         (Btuh, Btu/h, Btu/hr, Btu/hour, kBtuh, kBtu/h, kBtu/hr, \
+                         kBtu/hour, W, watt, watts, kW, kilowatt, or kilowatts; \
+                         case- and whitespace-insensitive); unrecognized units \
+                         fail closed rather than falling back to a default"
+                    .into(),
+            })
+        }
+        Err(other) => Err(other),
     }
 }
 
@@ -3133,15 +3142,26 @@ mod tests {
 
     #[test]
     fn pilot_power_unit_aliases_resolve_case_insensitively() {
-        for (units, expected_w) in [
-            ("bTuH", conv::power_btu_h_to_w(500.0)),
-            ("btu/h", conv::power_btu_h_to_w(500.0)),
-            ("BtU/Hr", conv::power_btu_h_to_w(500.0)),
-            ("w", 500.0),
-            ("WaTtS", 500.0),
+        for (units, value, expected_w) in [
+            ("bTuH", 500.0, conv::power_btu_h_to_w(500.0)),
+            ("btu/h", 500.0, conv::power_btu_h_to_w(500.0)),
+            ("BtU/Hr", 500.0, conv::power_btu_h_to_w(500.0)),
+            ("Btu/hour", 500.0, conv::power_btu_h_to_w(500.0)),
+            ("kBtu/h", 0.5, conv::power_btu_h_to_w(500.0)),
+            ("kBtuh", 0.5, conv::power_btu_h_to_w(500.0)),
+            ("kBtu/hr", 0.5, conv::power_btu_h_to_w(500.0)),
+            ("kBtu/hour", 0.5, conv::power_btu_h_to_w(500.0)),
+            ("w", 500.0, 500.0),
+            ("watt", 500.0, 500.0),
+            ("WaTtS", 500.0, 500.0),
+            ("kW", 0.5, 500.0),
+            ("kilowatt", 0.5, 500.0),
+            ("kilowatts", 0.5, 500.0),
+            ("  W  ", 500.0, 500.0),
+            ("  Btu/hr ", 500.0, conv::power_btu_h_to_w(500.0)),
         ] {
             let cfg = parse_gas_wh_config(&gas_wh_xml_with_pilot_power(&format!(
-                r#"<PilotPower units="{units}">500</PilotPower>"#
+                r#"<PilotPower units="{units}">{value}</PilotPower>"#
             )));
             let actual_w = cfg
                 .pilot_power_w
@@ -3150,6 +3170,52 @@ mod tests {
                 (actual_w - expected_w).abs() <= 1e-12,
                 "units {units:?}: expected {expected_w} W, got {actual_w} W"
             );
+        }
+    }
+
+    /// The legacy `unit` attribute alias is honoured through the canonical
+    /// `units_attr` helper rather than silently falling back to Btu/h.
+    #[test]
+    fn pilot_power_legacy_unit_attribute_alias_is_honoured() {
+        for (unit, value, expected_w) in [
+            ("W", 500.0, 500.0),
+            ("  W  ", 500.0, 500.0),
+            ("kW", 0.5, 500.0),
+            ("Btu/hr", 500.0, conv::power_btu_h_to_w(500.0)),
+            ("kBtu/h", 0.5, conv::power_btu_h_to_w(500.0)),
+        ] {
+            let cfg = parse_gas_wh_config(&gas_wh_xml_with_pilot_power(&format!(
+                r#"<PilotPower unit="{unit}">{value}</PilotPower>"#
+            )));
+            let actual_w = cfg
+                .pilot_power_w
+                .unwrap_or_else(|| panic!("unit {unit:?} must resolve to pilot power"));
+            assert!(
+                (actual_w - expected_w).abs() <= 1e-12,
+                "unit {unit:?}: expected {expected_w} W, got {actual_w} W"
+            );
+        }
+
+        // An unrecognized value in the legacy `unit` attribute also fails
+        // closed with the system-identifying InvalidField diagnostic.
+        let err = parse_gas_wh_result(&gas_wh_xml_with_pilot_power(
+            r#"<PilotPower unit="Therms/hr">600</PilotPower>"#,
+        ))
+        .expect_err("unknown legacy unit attribute must fail closed");
+        match err {
+            crate::hpxml::HpxmlError::InvalidField {
+                path,
+                system_kind,
+                system_id,
+                value_received,
+                ..
+            } => {
+                assert_eq!(path, "WaterHeatingSystem/PilotPower");
+                assert_eq!(system_kind, "Water Heating System");
+                assert_eq!(system_id, "wh1");
+                assert_eq!(value_received, "Therms/hr");
+            }
+            other => panic!("expected InvalidField, got {other:?}"),
         }
     }
 

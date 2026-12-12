@@ -150,12 +150,12 @@ impl GasWaterHeaterConfig {
     pub fn validate(&self) -> crate::Result<()> {
         check_finite("gas_wh: tank_volume_m3", self.tank_volume_m3, 0.0, true)?;
         check_finite("gas_wh: tank_height_m", self.tank_height_m, 0.0, true)?;
-        check_range("gas_wh: energy_factor", self.energy_factor, 0.0, 1.5)?;
+        check_range("gas_wh: energy_factor", self.energy_factor, 0.0, 1.0)?;
         check_range(
             "gas_wh: uniform_energy_factor",
             self.uniform_energy_factor,
             0.0,
-            1.5,
+            1.0,
         )?;
         check_finite(
             "gas_wh: heating_capacity_w",
