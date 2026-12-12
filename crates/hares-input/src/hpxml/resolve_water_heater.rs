@@ -330,7 +330,7 @@ pub(super) fn resolve_water_heaters(
                     draw_flow_rate_source: None,
                     mains_temp_c_source: None,
                     appliance_draw_flow_rate_source: None,
-                    pilot_power_w: child_pilot_power_w(wh)?,
+                    pilot_power_w: child_pilot_power_w(wh, wh_id.as_deref())?,
                     flue_loss_fraction: gas_flue_loss_fraction,
                     skin_loss_fraction: None,
                     ignition_type: child_text(wh, &IGNITION_TYPE),
@@ -1148,13 +1148,19 @@ fn child_power_w(
 /// Parse the `PilotPower` child element into SI watts, honouring an optional
 /// HPXML `units` attribute (SI-at-the-boundary policy: never read an HPXML
 /// numeric without checking its declared units). HPXML expresses pilot-light
-/// power in Btu/h — the sibling HVAC convention is literally named
+/// power in Btu/h: the sibling HVAC convention is literally named
 /// `PilotLightBtuh` (see vendors/OCHRE/test/OS-HPXML Sample Files/
 /// base-hvac-furnace-gas-only-pilot.xml and OCHRE's parser,
-/// vendors/OCHRE/ochre/utils/hpxml.py:845) — so `Btuh` is the default when no
+/// vendors/OCHRE/ochre/utils/hpxml.py:845), so `Btuh` is the default when no
 /// `units` attribute is present. An explicit `W` is accepted as-is.
-/// Unrecognized units are rejected (with a warning) rather than guessed.
-fn child_pilot_power_w(node: &XmlNode) -> Result<Option<f64>, super::HpxmlError> {
+/// Unrecognized units fail closed with `HpxmlError::InvalidField` naming the
+/// water heating system and the received units: under the standing-pilot
+/// default a silent `None` would stand in a plausible pilot power for
+/// malformed external XML.
+fn child_pilot_power_w(
+    node: &XmlNode,
+    system_id: Option<&str>,
+) -> Result<Option<f64>, super::HpxmlError> {
     let Some(el) = node.child(&PILOT_POWER) else {
         return Ok(None);
     };
@@ -1164,15 +1170,16 @@ fn child_pilot_power_w(node: &XmlNode) -> Result<Option<f64>, super::HpxmlError>
     match units.to_ascii_lowercase().as_str() {
         "btuh" | "btu/h" | "btu/hr" => Ok(Some(conv::power_btu_h_to_w(value))),
         "w" | "watts" => Ok(Some(value)),
-        other => {
-            tracing::warn!(
-                units = other,
-                value,
-                field = "PilotPower",
-                "unrecognized power unit; accepted: Btuh, W — ignoring value"
-            );
-            Ok(None)
-        }
+        _ => Err(super::HpxmlError::InvalidField {
+            path: "WaterHeatingSystem/PilotPower",
+            system_kind: "Water Heating System",
+            system_id: system_id.unwrap_or("unknown").to_string(),
+            value_received: units.to_string(),
+            reason: "PilotPower units must be Btuh, Btu/h, Btu/hr, W, or watts \
+                     (case-insensitive); any other unit would silently become \
+                     a default pilot power"
+                .into(),
+        }),
     }
 }
 
@@ -2958,7 +2965,7 @@ mod tests {
         )
     }
 
-    fn parse_gas_wh_config(xml: &str) -> GasWaterHeaterConfig {
+    fn parse_gas_wh_result(xml: &str) -> Result<GasWaterHeaterConfig, crate::hpxml::HpxmlError> {
         let root = parse_xml_document(xml).expect("xml must parse");
         let building = building_for_test(&root);
         let mut specs = Vec::new();
@@ -2969,17 +2976,21 @@ mod tests {
             &mut specs,
             None,
             &mut Vec::new(),
-        )
-        .expect("water heaters must resolve");
+        )?;
         let spec = specs
             .iter()
             .find(|s| s.name == "Gas Water Heater")
             .expect("Gas Water Heater spec must be emitted");
-        spec.typed_config
+        Ok(spec
+            .typed_config
             .as_ref()
             .expect("typed config expected")
             .typed()
-            .expect("typed GasWaterHeaterConfig")
+            .expect("typed GasWaterHeaterConfig"))
+    }
+
+    fn parse_gas_wh_config(xml: &str) -> GasWaterHeaterConfig {
+        parse_gas_wh_result(xml).expect("water heaters must resolve")
     }
 
     #[test]
@@ -3121,14 +3132,88 @@ mod tests {
     }
 
     #[test]
+    fn pilot_power_unit_aliases_resolve_case_insensitively() {
+        for (units, expected_w) in [
+            ("bTuH", conv::power_btu_h_to_w(500.0)),
+            ("btu/h", conv::power_btu_h_to_w(500.0)),
+            ("BtU/Hr", conv::power_btu_h_to_w(500.0)),
+            ("w", 500.0),
+            ("WaTtS", 500.0),
+        ] {
+            let cfg = parse_gas_wh_config(&gas_wh_xml_with_pilot_power(&format!(
+                r#"<PilotPower units="{units}">500</PilotPower>"#
+            )));
+            let actual_w = cfg
+                .pilot_power_w
+                .unwrap_or_else(|| panic!("units {units:?} must resolve to pilot power"));
+            assert!(
+                (actual_w - expected_w).abs() <= 1e-12,
+                "units {units:?}: expected {expected_w} W, got {actual_w} W"
+            );
+        }
+    }
+
+    /// An unrecognized `units` attribute fails closed with `InvalidField`
+    /// naming the system, field path, received units, and accepted set:
+    /// under the standing-pilot default a silent `None` would substitute a
+    /// plausible pilot power for malformed external XML.
+    #[test]
     fn pilot_power_with_unknown_units_is_rejected() {
-        let cfg = parse_gas_wh_config(&gas_wh_xml_with_pilot_power(
+        let err = parse_gas_wh_result(&gas_wh_xml_with_pilot_power(
             r#"<PilotPower units="therms">600</PilotPower>"#,
-        ));
-        assert!(
-            cfg.pilot_power_w.is_none(),
-            "PilotPower with unrecognized units must be rejected (None), not guessed"
-        );
+        ))
+        .expect_err("PilotPower with unrecognized units must fail closed");
+        match err {
+            crate::hpxml::HpxmlError::InvalidField {
+                path,
+                system_kind,
+                system_id,
+                value_received,
+                reason,
+            } => {
+                assert_eq!(path, "WaterHeatingSystem/PilotPower");
+                assert_eq!(system_kind, "Water Heating System");
+                assert_eq!(system_id, "wh1");
+                assert_eq!(value_received, "therms");
+                let reason = reason.as_ref();
+                assert!(
+                    reason.contains("Btuh") && reason.contains("W"),
+                    "the reason must name the accepted units, got: {reason}"
+                );
+            }
+            other => panic!("expected InvalidField, got {other:?}"),
+        }
+    }
+
+    /// The error reports the `units` attribute exactly as it appeared in the
+    /// file, not a normalized form, so the operator can find the offending
+    /// markup.
+    #[test]
+    fn pilot_power_unknown_units_are_reported_as_received() {
+        let err = parse_gas_wh_result(&gas_wh_xml_with_pilot_power(
+            r#"<PilotPower units="kWh/year">600</PilotPower>"#,
+        ))
+        .expect_err("PilotPower with unrecognized units must fail closed");
+        match err {
+            crate::hpxml::HpxmlError::InvalidField { value_received, .. } => {
+                assert_eq!(value_received, "kWh/year");
+            }
+            other => panic!("expected InvalidField, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pilot_power_unknown_units_without_system_id_name_the_unknown_system() {
+        let xml = gas_wh_xml_with_pilot_power(r#"<PilotPower units="therms">600</PilotPower>"#)
+            .replace(r#"<SystemIdentifier id="wh1"/>"#, "");
+        let err = parse_gas_wh_result(&xml)
+            .expect_err("PilotPower with unrecognized units must fail closed");
+        match err {
+            crate::hpxml::HpxmlError::InvalidField { system_id, .. } => {
+                assert_eq!(system_id, "unknown");
+            }
+            other => panic!("expected InvalidField, got {other:?}"),
+        }
     }
 
     #[test]
