@@ -482,15 +482,6 @@ impl ParsedWeather {
         start: chrono::NaiveDateTime,
         weather_year: crate::weather::WeatherYear,
     ) -> Result<Arc<WeatherTimeSeries>, HaresError> {
-        // A request at the file's own step is the file's series: run the
-        // same fail-closed validation the full resample runs, then share
-        // the allocation instead of deep-cloning the series.
-        if self.series.meta.source_step_secs == step_secs {
-            self.series
-                .resample_precheck(step_secs, weather_year)
-                .map_err(|err| HaresError::Io(format!("weather resample failed: {err}")))?;
-            return Ok(Arc::clone(&self.series));
-        }
         let key = (step_secs, first_hour, start, weather_year);
         let mut cached = self.resampled.lock().expect("resample cache");
         if let Some(index) = cached.iter().position(|(cached_key, _)| cached_key == &key) {
@@ -500,11 +491,22 @@ impl ParsedWeather {
         }
         drop(cached);
 
-        let series = Arc::new(
+        let series = if self.series.meta.source_step_secs == step_secs {
+            // A request at the file's own step is the file's series: run the
+            // same fail-closed validation the full resample runs, then share
+            // the allocation instead of deep-cloning the series. The cache
+            // avoids rebuilding actual-year addressing on repeated requests.
             self.series
-                .resample(step_secs, first_hour, start, weather_year)
-                .map_err(|err| HaresError::Io(format!("weather resample failed: {err}")))?,
-        );
+                .resample_precheck(step_secs, weather_year)
+                .map_err(|err| HaresError::Io(format!("weather resample failed: {err}")))?;
+            Arc::clone(&self.series)
+        } else {
+            Arc::new(
+                self.series
+                    .resample(step_secs, first_hour, start, weather_year)
+                    .map_err(|err| HaresError::Io(format!("weather resample failed: {err}")))?,
+            )
+        };
         let mut cached = self.resampled.lock().expect("resample cache");
         // A concurrent caller may have published the same key while this
         // resample ran. Keep one LRU entry per key in either case.

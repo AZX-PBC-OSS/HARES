@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use arrow::array::{Array, Float64Array, RecordBatch, StringArray};
+use arrow::array::{Array, Float64Array, RecordBatch};
 use arrow::datatypes::DataType;
 use chrono::{DateTime, Duration, FixedOffset, TimeZone};
 use hares_core::{
@@ -57,9 +57,13 @@ fn sim_config(start_time: DateTime<FixedOffset>, duration_s: i64, step_s: i64) -
     }
 }
 
-/// The parity fixture's config: one HPXML, one schedule, one weather file,
-/// the repo's defaults tree.
-fn cz4a_config(start: DateTime<FixedOffset>, duration_s: i64) -> DwellingConfig {
+/// The parity fixture's config at the given step: one HPXML, one schedule,
+/// one weather file, the repo's defaults tree.
+fn cz4a_config_at_step(
+    start: DateTime<FixedOffset>,
+    duration_s: i64,
+    step_s: i64,
+) -> DwellingConfig {
     let fixture = project_root().join("tests/fixtures/parity/cz4a_ashp_hpwh");
     DwellingConfig {
         hpxml: InputSource::Path(fixture.join("building.xml")),
@@ -67,12 +71,17 @@ fn cz4a_config(start: DateTime<FixedOffset>, duration_s: i64) -> DwellingConfig 
         weather: WeatherInput::Path(fixture.join("weather.epw")),
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: DwellingSettings {
-            sim_config: sim_config(start, duration_s, 900),
+            sim_config: sim_config(start, duration_s, step_s),
             overrides: None,
             bldg_id: 1,
             patches: None,
         },
     }
+}
+
+/// The parity fixture's config at the 900 s consumer step.
+fn cz4a_config(start: DateTime<FixedOffset>, duration_s: i64) -> DwellingConfig {
+    cz4a_config_at_step(start, duration_s, 900)
 }
 
 fn start_at() -> DateTime<FixedOffset> {
@@ -87,12 +96,17 @@ fn run_and_collect(dwelling: &mut Dwelling) -> Vec<RecordBatch> {
     dwelling.flushed_batches().to_vec()
 }
 
-/// Every column of every batch compared bitwise: float64 columns by their
-/// bit patterns (so a sign flip or a payload difference cannot hide), Utf8
-/// columns by their bytes.
+/// Every column of every batch compared exactly: float64 columns by their
+/// bit patterns (so a sign flip or a payload difference cannot hide), and
+/// every other array by Arrow's value and null equality.
 fn assert_frames_bitwise_equal(a: &[RecordBatch], b: &[RecordBatch], context: &str) {
     assert_eq!(a.len(), b.len(), "{context}: batch count");
     for (batch_index, (x, y)) in a.iter().zip(b.iter()).enumerate() {
+        assert_eq!(
+            x.schema(),
+            y.schema(),
+            "{context}: batch {batch_index} schema"
+        );
         assert_eq!(
             x.num_rows(),
             y.num_rows(),
@@ -134,27 +148,40 @@ fn assert_frames_bitwise_equal(a: &[RecordBatch], b: &[RecordBatch], context: &s
                         }
                     }
                 }
-                DataType::Utf8 | DataType::LargeUtf8 => {
-                    let xa = cx
-                        .as_any()
-                        .downcast_ref::<StringArray>()
-                        .expect("utf8 column");
-                    let ya = cy
-                        .as_any()
-                        .downcast_ref::<StringArray>()
-                        .expect("utf8 column");
-                    for row in 0..x.num_rows() {
-                        assert_eq!(
-                            xa.value(row),
-                            ya.value(row),
-                            "{context}: batch {batch_index} column {col} row {row}"
-                        );
-                    }
-                }
                 _ => assert!(cx == cy, "{context}: batch {batch_index} column {col}"),
             }
         }
     }
+}
+
+/// Every value of the frame column named `column`, across the batches.
+fn frame_column(frames: &[RecordBatch], column: &str) -> Vec<f64> {
+    let mut values = Vec::new();
+    for batch in frames {
+        let index = batch
+            .schema()
+            .index_of(column)
+            .unwrap_or_else(|_| panic!("the frame carries the '{column}' column"));
+        let array = batch
+            .column(index)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("the frame power column is float64");
+        values.extend(array.iter().flatten());
+    }
+    values
+}
+
+/// Whether some column is a lazy derived column over a materialized source
+/// column: it holds no backing vector of its own (`capacity` is `None`) and
+/// shares a materialized column's allocation by pointer.
+fn schedule_has_lazy_column_over_source(schedule: &hares_input::ScheduleTimeSeries) -> bool {
+    schedule.columns.iter().enumerate().any(|(i, column)| {
+        column.capacity().is_none()
+            && schedule.columns.iter().enumerate().any(|(j, source)| {
+                i != j && source.capacity().is_some() && column.shares_storage_with(source)
+            })
+    })
 }
 
 /// Two dwellings built from one `Arc<DwellingBlueprint>` produce
@@ -331,6 +358,97 @@ fn blueprints_from_different_hpxml_share_weather() {
             &format!("{name}: shared weather vs own parse"),
         );
     }
+}
+
+/// At the weather file's own hourly step the blueprint reuses the parsed
+/// series' allocation instead of resampling it, records the parse's single
+/// read with its resolved format, and builds its derived power columns
+/// lazily over the parsed fraction columns.
+#[test]
+fn hourly_blueprint_reuses_the_parsed_weather_and_shares_derived_columns() {
+    let blueprint = DwellingBlueprint::from_config(cz4a_config_at_step(start_at(), 3600, 3600))
+        .expect("the blueprint builds");
+
+    assert!(
+        Arc::ptr_eq(
+            &blueprint.inputs().weather.series(),
+            &blueprint.resampled_weather()
+        ),
+        "a same-step resample reuses the parsed weather series' allocation"
+    );
+
+    let records = blueprint
+        .input_records()
+        .expect("the config's parse read its files");
+    assert_eq!(
+        records.weather_format,
+        WeatherFormat::Epw,
+        "the single read records the detected weather format"
+    );
+    assert!(
+        records.schedule.is_some(),
+        "the parse records the schedule file it read"
+    );
+
+    let dwelling = blueprint.build().expect("the build");
+    assert!(
+        schedule_has_lazy_column_over_source(dwelling.environment.schedule()),
+        "a lazy derived column shares its source fraction column's allocation"
+    );
+}
+
+/// The assembled sub-hourly event-heavy run: one blueprint builds both
+/// dwellings, the first run uninterrupted and the second checkpointed
+/// mid-run and resumed in a fresh build. The runs' frames are bitwise equal,
+/// the event appliances replay their compact triples, the derived power
+/// columns are lazy over the parsed fraction columns, and the run reads the
+/// precomputed forcing table.
+#[test]
+fn subhourly_event_run_resumes_bitwise_from_a_checkpoint() {
+    let blueprint = DwellingBlueprint::from_config(cz4a_config_at_step(start_at(), 24 * 3600, 300))
+        .expect("the blueprint builds");
+
+    let mut continuous = blueprint.build().expect("the continuous build");
+    assert!(
+        continuous.environment.forcing_table().is_some(),
+        "the assembled run reads a precomputed forcing table"
+    );
+    assert!(
+        schedule_has_lazy_column_over_source(continuous.environment.schedule()),
+        "the resolved schedule carries lazy derived columns over its source columns"
+    );
+
+    // A mid-run checkpoint: the interrupted build steps to the checkpoint,
+    // a fresh build of the same blueprint restores it, and the resumed run
+    // continues to the horizon.
+    let checkpoint_step = 210usize;
+    let mut interrupted = blueprint.build().expect("the interrupted build");
+    for _ in 0..checkpoint_step {
+        interrupted.step().expect("step before the checkpoint");
+    }
+    let checkpoint = interrupted.save_checkpoint().expect("the checkpoint saves");
+    let mut resumed = blueprint.build().expect("the resumed build");
+    resumed
+        .load_checkpoint(checkpoint)
+        .expect("the checkpoint restores");
+
+    let continuous_frames = run_and_collect(&mut continuous);
+    let resumed_frames = run_and_collect(&mut resumed);
+    assert!(!continuous_frames.is_empty(), "the run produced frames");
+    assert_frames_bitwise_equal(&continuous_frames, &resumed_frames, "resumed run");
+
+    // The dishwasher's event window replays through the compact triples:
+    // the resolver emits no expanded event series, so a nonzero event power
+    // in the frame is the compact path's replay.
+    let dishwasher_power = frame_column(&continuous_frames, "Dishwasher Electric Power (kW)");
+    assert!(
+        dishwasher_power.iter().any(|&power| power > 0.0),
+        "the event appliance replayed a nonzero event load"
+    );
+    assert!(
+        dishwasher_power[checkpoint_step] > 0.0,
+        "the checkpoint restores immediately before a step inside the dishwasher event"
+    );
 }
 
 /// HPXML, weather and schedule given as content, and defaults given as the
