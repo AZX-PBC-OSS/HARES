@@ -560,7 +560,7 @@ pub trait Equipment: Send + Sync {
     }
 
     /// Returns the per-timestep effective ventilation recovery efficiencies
-    /// `(sensible, latent)` if this equipment is a ventilation device (HRV/ERV).
+    /// `(sensible, latent)` if this equipment is a ventilation device.
     ///
     /// These values account for bypass and defrost derating and must be
     /// propagated to `ThermalSolverConfig.ventilation` before each thermal

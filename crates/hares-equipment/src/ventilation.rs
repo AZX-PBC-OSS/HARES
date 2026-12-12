@@ -1,4 +1,4 @@
-//! Mechanical ventilation equipment: exhaust fans, HRV, and ERV.
+//! Mechanical ventilation equipment: exhaust fans, balanced fans, HRV, and ERV.
 //!
 //! Models residential mechanical ventilation per ASHRAE 62.2 with optional
 //! heat/energy recovery. Better than OCHRE (which uses ScheduledLoad) by
@@ -40,7 +40,7 @@ use crate::{Equipment, EquipmentConfig, EquipmentRegistry, load_versioned, try_s
 // Typed config
 // ---------------------------------------------------------------------------
 
-/// Typed configuration for mechanical ventilation (exhaust fan, HRV, ERV).
+/// Typed configuration for mechanical ventilation (exhaust fan, balanced fan, HRV, ERV).
 ///
 /// `flow_rate_m3_s` must be provided in SI units (m³/s). Convert CFM at the
 /// parse boundary using `hares_physics::constants::CFM_TO_M3_S`.
@@ -51,9 +51,9 @@ pub struct VentilationConfig {
     pub zone_id: Option<u16>,
     pub flow_rate_m3_s: f64,
     /// Total combined fan power (W) for exhaust + supply fans.
-    /// For balanced systems (HRV/ERV) when supply/exhaust fan power is not
-    /// provided separately, this is assumed to be the total and is split
-    /// equally between supply and exhaust fans. For exhaust-only systems
+    /// For balanced systems (balanced fan, HRV, or ERV) when supply/exhaust
+    /// fan power is not provided separately, this is assumed to be the total
+    /// and is split equally between supply and exhaust fans. For exhaust-only systems
     /// this is the single exhaust fan power.
     pub fan_power_w: Option<f64>,
     /// Rated supply fan power (W) for balanced systems.
@@ -87,10 +87,10 @@ pub struct VentilationConfig {
     /// at roughly −25 °C outdoor air temperature.
     /// EnergyPlus HeatRecovery.cc:2997,3035.
     pub defrost_time_increase_rate_per_k: Option<f64>,
-    /// Ventilation type: "exhaust_fan", "hrv", or "erv"
+    /// Ventilation type: "exhaust_fan", "balanced", "hrv", or "erv"
     pub ventilation_type: Option<String>,
-    /// Whether the system is balanced (HRV/ERV, supply and exhaust) or
-    /// one-directional (exhaust/supply). When unset, resolved from
+    /// Whether the system is balanced (balanced fan, HRV, or ERV: supply and
+    /// exhaust) or one-directional (exhaust/supply). When unset, resolved from
     /// `ventilation_type` through [`VentilationConfig::resolved_balanced`],
     /// the one derivation the envelope's recovery gate reads; the HPXML
     /// path sets the field to the document's own declared balance.
@@ -101,18 +101,18 @@ pub struct VentilationConfig {
 
 impl VentilationConfig {
     /// The balance the envelope's recovery gate reads: the field when
-    /// set, else the ventilation type's own balance (an HRV or ERV
-    /// exchanges supply and exhaust; an exhaust or supply fan moves air
-    /// one way). A type string the equipment would reject resolves as
-    /// unbalanced here: the equipment's init fails the build with the
-    /// typed error naming the accepted spellings, so this arm is never
-    /// the simulation's answer.
+    /// set, else the ventilation type's own balance (a balanced fan, an
+    /// HRV, or an ERV exchanges supply and exhaust; an exhaust or supply
+    /// fan moves air one way). A type string the equipment would reject
+    /// resolves as unbalanced here: the equipment's init fails the build
+    /// with the typed error naming the accepted spellings, so this arm is
+    /// never the simulation's answer.
     pub fn resolved_balanced(&self) -> bool {
         match self.balanced {
             Some(balanced) => balanced,
             None => matches!(
                 parse_ventilation_type(self.ventilation_type.as_deref()),
-                Ok(VentilationType::Hrv) | Ok(VentilationType::Erv)
+                Ok(VentilationType::Balanced) | Ok(VentilationType::Hrv) | Ok(VentilationType::Erv)
             ),
         }
     }
@@ -299,6 +299,11 @@ const BYPASS_SUPPLY_FAN_POWER_FRACTION: f64 = 0.6;
 pub enum VentilationType {
     /// Simple exhaust fan -- no recovery.
     ExhaustFan,
+    /// Balanced supply/exhaust fan with no heat-recovery core: equal supply
+    /// and exhaust flow, zero sensible and latent recovery, no bypass and no
+    /// defrost. Distinct from `Hrv` so a coreless balanced fan never
+    /// inherits the 70% sensible default, bypass, or frost derating.
+    Balanced,
     /// Heat recovery ventilator -- sensible recovery only.
     Hrv,
     /// Energy recovery ventilator -- sensible + latent recovery.
@@ -314,12 +319,14 @@ fn parse_ventilation_type(raw: Option<&str>) -> crate::Result<VentilationType> {
         "exhaust_fan" | "exhaust fan" | "exhaust only" | "supply only" | "whole house fan" => {
             Ok(VentilationType::ExhaustFan)
         }
+        "balanced" => Ok(VentilationType::Balanced),
         "hrv" | "heat recovery ventilator" => Ok(VentilationType::Hrv),
         "erv" | "energy recovery ventilator" => Ok(VentilationType::Erv),
         _ => Err(HaresError::Equipment(format!(
             "unrecognised ventilation_type '{value}'; \
              expected one of: exhaust_fan, exhaust fan, exhaust only, supply only, \
-             whole house fan, hrv, heat recovery ventilator, erv, energy recovery ventilator"
+             whole house fan, balanced, hrv, heat recovery ventilator, erv, \
+             energy recovery ventilator"
         ))),
     }
 }
@@ -433,6 +440,7 @@ impl Ventilation {
             end_use,
             equipment_type: Cow::Borrowed(match ventilation_type {
                 VentilationType::ExhaustFan => "ExhaustFan",
+                VentilationType::Balanced => "Balanced",
                 VentilationType::Hrv => "HRV",
                 VentilationType::Erv => "ERV",
             }),
@@ -501,8 +509,9 @@ impl Ventilation {
 
     /// Effective sensible effectiveness after bypass and defrost adjustments.
     fn compute_effective_sensible_effectiveness(&self, t_outdoor_c: f64) -> f64 {
-        if self.ventilation_type == VentilationType::ExhaustFan {
-            return 0.0;
+        match self.ventilation_type {
+            VentilationType::ExhaustFan | VentilationType::Balanced => return 0.0,
+            VentilationType::Hrv | VentilationType::Erv => {}
         }
         if t_outdoor_c >= self.bypass_temp_min_c && t_outdoor_c <= self.bypass_temp_max_c {
             return 0.0;
@@ -512,13 +521,49 @@ impl Ventilation {
 
     /// Effective latent effectiveness (ERV only).
     fn compute_effective_latent_effectiveness(&self, t_outdoor_c: f64) -> f64 {
-        if self.ventilation_type != VentilationType::Erv {
-            return 0.0;
+        match self.ventilation_type {
+            VentilationType::Erv => {}
+            VentilationType::ExhaustFan | VentilationType::Balanced | VentilationType::Hrv => {
+                return 0.0;
+            }
         }
         if t_outdoor_c >= self.bypass_temp_min_c && t_outdoor_c <= self.bypass_temp_max_c {
             return 0.0;
         }
         self.latent_effectiveness * (1.0 - self.compute_defrost_fraction(t_outdoor_c))
+    }
+
+    /// Runtime range invariants for the effective recovery effectiveness the
+    /// envelope consumes: each effective value must lie within
+    /// `0.0..=rated` for the types that model recovery. Bypass and defrost
+    /// only ever lower an effective value, so a value outside that range
+    /// means the derivation went wrong.
+    fn check_effective_effectiveness_range(&self) -> crate::Result<()> {
+        match self.ventilation_type {
+            VentilationType::ExhaustFan => {}
+            VentilationType::Balanced | VentilationType::Hrv | VentilationType::Erv => {
+                let rated = self.sensible_effectiveness;
+                if !(0.0..=rated).contains(&self.effective_sensible_effectiveness) {
+                    return Err(HaresError::InvariantViolation {
+                        check_name: "ventilation_effective_sensible_effectiveness_range"
+                            .to_string(),
+                        value: self.effective_sensible_effectiveness,
+                        tolerance: 1e-12,
+                    });
+                }
+            }
+        }
+        if matches!(self.ventilation_type, VentilationType::Erv) {
+            let rated = self.latent_effectiveness;
+            if !(0.0..=rated).contains(&self.effective_latent_effectiveness) {
+                return Err(HaresError::InvariantViolation {
+                    check_name: "ventilation_effective_latent_effectiveness_range".to_string(),
+                    value: self.effective_latent_effectiveness,
+                    tolerance: 1e-12,
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -532,10 +577,28 @@ impl Ventilation {
         self.ventilation_type = parse_ventilation_type(c.ventilation_type.as_deref())?;
         self.descriptor.equipment_type = Cow::Borrowed(match self.ventilation_type {
             VentilationType::ExhaustFan => "ExhaustFan",
+            VentilationType::Balanced => "Balanced",
             VentilationType::Hrv => "HRV",
             VentilationType::Erv => "ERV",
         });
         self.flow_rate_m3_s = c.flow_rate_m3_s;
+
+        // A balanced fan has no heat-recovery core: a supplied non-zero
+        // sensible or latent rating cannot be honoured, so fail closed
+        // rather than silently dropping the recovery the caller asked for.
+        if self.ventilation_type == VentilationType::Balanced {
+            let sensible_supplied = c.sensible_effectiveness.unwrap_or(0.0);
+            let latent_supplied = c.latent_effectiveness.unwrap_or(0.0);
+            if sensible_supplied != 0.0 || latent_supplied != 0.0 {
+                return Err(HaresError::Equipment(format!(
+                    "{}: balanced ventilation has no heat-recovery core; \
+                     sensible_effectiveness and latent_effectiveness must be omitted \
+                     or zero, got sensible_effectiveness={sensible_supplied}, \
+                     latent_effectiveness={latent_supplied}",
+                    self.descriptor.name
+                )));
+            }
+        }
 
         // Resolve fan power: prefer explicit supply/exhaust, fall back to fan_power_w.
         match (c.supply_fan_power_w, c.exhaust_fan_power_w) {
@@ -545,8 +608,10 @@ impl Ventilation {
             }
             _ => {
                 let total = c.fan_power_w.unwrap_or(DEFAULT_FAN_POWER_W);
-                let is_balanced = self.ventilation_type == VentilationType::Hrv
-                    || self.ventilation_type == VentilationType::Erv;
+                let is_balanced = matches!(
+                    self.ventilation_type,
+                    VentilationType::Balanced | VentilationType::Hrv | VentilationType::Erv
+                );
                 if is_balanced {
                     tracing::info!(
                         total_fan_power_w = total,
@@ -561,9 +626,15 @@ impl Ventilation {
                 }
             }
         }
+        let default_sensible_effectiveness = match self.ventilation_type {
+            VentilationType::Balanced => 0.0,
+            VentilationType::ExhaustFan | VentilationType::Hrv | VentilationType::Erv => {
+                DEFAULT_SENSIBLE_EFFECTIVENESS
+            }
+        };
         self.sensible_effectiveness = c
             .sensible_effectiveness
-            .unwrap_or(DEFAULT_SENSIBLE_EFFECTIVENESS)
+            .unwrap_or(default_sensible_effectiveness)
             .clamp(0.0, 1.0);
         self.latent_effectiveness = c
             .latent_effectiveness
@@ -925,11 +996,22 @@ impl Equipment for Ventilation {
 
         let eff_s = self.compute_effective_sensible_effectiveness(t_outdoor_c);
         let eff_l = self.compute_effective_latent_effectiveness(t_outdoor_c);
-        let bypass_active = self.ventilation_type != VentilationType::ExhaustFan
-            && t_outdoor_c >= self.bypass_temp_min_c
+        let bypass_active = matches!(
+            self.ventilation_type,
+            VentilationType::Hrv | VentilationType::Erv
+        ) && t_outdoor_c >= self.bypass_temp_min_c
             && t_outdoor_c <= self.bypass_temp_max_c;
 
-        let defrost_fraction = self.compute_defrost_fraction(t_outdoor_c);
+        // A coreless balanced fan has no recovery core to frost-protect, so
+        // it reports no defrost derating and takes no supply-fan power
+        // reduction. The recovering types and the exhaust fan keep their
+        // existing defrost behavior.
+        let defrost_fraction = match self.ventilation_type {
+            VentilationType::Balanced => 0.0,
+            VentilationType::ExhaustFan | VentilationType::Hrv | VentilationType::Erv => {
+                self.compute_defrost_fraction(t_outdoor_c)
+            }
+        };
 
         // Effective fan power per fan, scaled by schedule and operating conditions.
         let mut effective_supply_fan_power_w = self.supply_fan_power_w * schedule_frac;
@@ -1086,17 +1168,7 @@ impl Equipment for Ventilation {
                     tolerance: 1e-12,
                 });
             }
-            if self.ventilation_type != VentilationType::ExhaustFan {
-                let rated = self.sensible_effectiveness;
-                if !(0.0..=rated).contains(&self.effective_sensible_effectiveness) {
-                    return Err(HaresError::InvariantViolation {
-                        check_name: "ventilation_effective_sensible_effectiveness_range"
-                            .to_string(),
-                        value: self.effective_sensible_effectiveness,
-                        tolerance: 1e-12,
-                    });
-                }
-            }
+            self.check_effective_effectiveness_range()?;
         }
 
         self.mode = self.mode.resolve_idle(true, None);
@@ -1513,6 +1585,36 @@ mod tests {
         .unwrap()
     }
 
+    fn balanced_config() -> EquipmentConfig {
+        EquipmentConfig::from_typed(
+            "Balanced".to_string(),
+            "Ventilation Fan".to_string(),
+            VentilationConfig {
+                fan_power_w: Some(60.0),
+                ventilation_type: Some("balanced".to_string()),
+                ..minimal_ventilation_config()
+            },
+        )
+        .unwrap()
+    }
+
+    fn balanced_config_with_recovery(
+        sensible_effectiveness: Option<f64>,
+        latent_effectiveness: Option<f64>,
+    ) -> EquipmentConfig {
+        EquipmentConfig::from_typed(
+            "Balanced".to_string(),
+            "Ventilation Fan".to_string(),
+            VentilationConfig {
+                ventilation_type: Some("balanced".to_string()),
+                sensible_effectiveness,
+                latent_effectiveness,
+                ..minimal_ventilation_config()
+            },
+        )
+        .unwrap()
+    }
+
     #[test]
     fn parse_ventilation_type_rejects_unrecognised_text_value() {
         let err = parse_ventilation_type(Some("hrv_plus")).unwrap_err();
@@ -1524,6 +1626,10 @@ mod tests {
         assert!(
             msg.contains("unrecognised"),
             "error must indicate the value was unrecognised, got: {msg}"
+        );
+        assert!(
+            msg.contains("balanced"),
+            "the accepted-type list must name balanced, got: {msg}"
         );
     }
 
@@ -1554,6 +1660,13 @@ mod tests {
                 parse_ventilation_type(Some(text)).unwrap(),
                 VentilationType::Erv,
                 "text '{text}' must map to Erv"
+            );
+        }
+        for text in ["balanced", " Balanced ", "BALANCED"] {
+            assert_eq!(
+                parse_ventilation_type(Some(text)).unwrap(),
+                VentilationType::Balanced,
+                "text '{text}' must map to Balanced"
             );
         }
     }
@@ -2166,6 +2279,231 @@ mod tests {
         assert_eq!(fan.sensible_effectiveness, 0.75);
         assert_eq!(fan.latent_effectiveness, 0.10);
         assert!((fan.schedule_source.value_at(&env).unwrap() - (8.0 / 24.0)).abs() < 1e-9);
+    }
+
+    /// A balanced fan is a 50/50 supply/exhaust pair with no heat-recovery
+    /// core: `fan_power_w` splits equally, both ratings default to zero, and
+    /// the type resolves as balanced for the envelope's recovery gate.
+    #[test]
+    fn balanced_init_splits_fan_power_and_zeroes_recovery() {
+        let cfg = balanced_config();
+        let typed: VentilationConfig = cfg.typed().expect("typed config");
+        let mut fan = Ventilation::new(cfg.clone());
+        let e = env(10.0, 20.0);
+        fan.init(&cfg, &e).expect("init");
+
+        assert_eq!(fan.ventilation_type, VentilationType::Balanced);
+        assert_eq!(fan.descriptor().equipment_type, "Balanced");
+        assert!(
+            (fan.supply_fan_power_w - 30.0).abs() < 1e-9,
+            "balanced fan_power_w=60 must split 30 W to supply, got {}",
+            fan.supply_fan_power_w
+        );
+        assert!(
+            (fan.exhaust_fan_power_w - 30.0).abs() < 1e-9,
+            "balanced fan_power_w=60 must split 30 W to exhaust, got {}",
+            fan.exhaust_fan_power_w
+        );
+        assert_eq!(fan.sensible_effectiveness, 0.0);
+        assert_eq!(fan.latent_effectiveness, 0.0);
+        assert!(
+            typed.resolved_balanced(),
+            "balanced ventilation type must resolve as a balanced system"
+        );
+    }
+
+    /// Across cold, shoulder, and hot outdoor temperatures a balanced fan
+    /// reports zero recovery, no bypass, no defrost derating, and the full
+    /// 50/50 fan power split. The cold and 21 C cases would activate HRV
+    /// defrost and bypass respectively, proving the type never inherits them.
+    #[test]
+    fn balanced_has_no_recovery_bypass_or_defrost_across_seasons() {
+        let cfg = balanced_config();
+        for t_outdoor in [-25.0, 10.0, 21.0, 35.0] {
+            let mut fan = Ventilation::new(cfg.clone());
+            let e = env(t_outdoor, 22.0);
+            fan.init(&cfg, &e).expect("init");
+            let mut ports = PortSlots {
+                thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+                ..PortSlots::default()
+            };
+            fan.step(&e, Duration::from_secs(300), &mut ports)
+                .expect("step");
+
+            let (eff_s, eff_l) = fan
+                .effective_ventilation_effectiveness()
+                .expect("balanced provides effectiveness");
+            assert_eq!(eff_s, 0.0, "sensible effectiveness at {t_outdoor} C");
+            assert_eq!(eff_l, 0.0, "latent effectiveness at {t_outdoor} C");
+            assert_eq!(
+                fan.telemetry().get(tk::BYPASS_ACTIVE),
+                Some(0.0),
+                "balanced must never bypass at {t_outdoor} C"
+            );
+            assert_eq!(
+                fan.telemetry().get(tk::VENT_DEFROST_FRACTION),
+                Some(0.0),
+                "balanced must never derate for defrost at {t_outdoor} C"
+            );
+            assert_eq!(
+                fan.telemetry().get(tk::VENT_SUPPLY_FAN_POWER_W),
+                Some(30.0),
+                "supply fan power undeterred at {t_outdoor} C"
+            );
+            assert_eq!(
+                fan.telemetry().get(tk::VENT_EXHAUST_FAN_POWER_W),
+                Some(30.0),
+                "exhaust fan power at {t_outdoor} C"
+            );
+            assert_eq!(
+                fan.telemetry().get(tk::FAN_POWER_W),
+                Some(60.0),
+                "total fan power at {t_outdoor} C"
+            );
+            assert_eq!(fan.telemetry().get(tk::SENSIBLE_RECOVERY_W), Some(0.0));
+            assert_eq!(fan.telemetry().get(tk::LATENT_RECOVERY_W), Some(0.0));
+        }
+    }
+
+    /// A supplied non-zero sensible or latent rating cannot be honoured by a
+    /// coreless balanced fan, so init must fail closed rather than silently
+    /// dropping it. Explicit zeroes are the only accepted recovery input.
+    #[test]
+    fn balanced_rejects_non_zero_recovery_effectiveness() {
+        let e = env(10.0, 20.0);
+        for (sensible, latent) in [(Some(0.5), None), (None, Some(0.1)), (Some(0.1), Some(0.2))] {
+            let cfg = balanced_config_with_recovery(sensible, latent);
+            let mut fan = Ventilation::new(cfg.clone());
+            let err = fan
+                .init(&cfg, &e)
+                .expect_err("non-zero recovery on a balanced fan must fail init");
+            match err {
+                HaresError::Equipment(msg) => assert!(
+                    msg.contains("balanced"),
+                    "the error must name the balanced type, got: {msg}"
+                ),
+                other => panic!("expected Equipment error, got {other:?}"),
+            }
+        }
+
+        let cfg = balanced_config_with_recovery(Some(0.0), Some(0.0));
+        let mut fan = Ventilation::new(cfg.clone());
+        fan.init(&cfg, &e)
+            .expect("explicit zero recovery must be accepted");
+        assert_eq!(fan.sensible_effectiveness, 0.0);
+        assert_eq!(fan.latent_effectiveness, 0.0);
+    }
+
+    /// A balanced unit's checkpoint restores a state the core contract
+    /// accepts, and a step after the restore reproduces the same zero
+    /// recovery, zero defrost, zero bypass, and full fan power.
+    #[test]
+    fn balanced_checkpoint_round_trip_preserves_running_state() {
+        let cfg = balanced_config();
+        let e = env(-10.0, 20.0);
+        let mut fan = Ventilation::new(cfg.clone());
+        fan.init(&cfg, &e).expect("init");
+        fan.apply_control(&ControlSignal::ModeOverride {
+            mode: OperatingMode::On,
+        })
+        .expect("mode on");
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        fan.step(&e, Duration::from_secs(300), &mut ports)
+            .expect("step");
+        let checkpoint = fan.save_state().expect("save balanced checkpoint");
+
+        let restored_cfg = balanced_config();
+        let mut restored = Ventilation::new(restored_cfg.clone());
+        restored.init(&restored_cfg, &e).expect("init restored");
+        restored
+            .load_state(&checkpoint)
+            .expect("restore balanced checkpoint");
+        hares_types::equipment::validate_core_contract(
+            restored.descriptor(),
+            restored.core_output(),
+            &mut Vec::new(),
+        )
+        .expect("restored balanced state must satisfy the core contract");
+
+        let mut restored_ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        restored
+            .step(&e, Duration::from_secs(300), &mut restored_ports)
+            .expect("step restored");
+        let (eff_s, eff_l) = restored
+            .effective_ventilation_effectiveness()
+            .expect("restored balanced provides effectiveness");
+        assert_eq!(eff_s, 0.0);
+        assert_eq!(eff_l, 0.0);
+        assert_eq!(restored.telemetry().get(tk::FAN_POWER_W), Some(60.0));
+        assert_eq!(
+            restored.telemetry().get(tk::VENT_DEFROST_FRACTION),
+            Some(0.0)
+        );
+        assert_eq!(restored.telemetry().get(tk::BYPASS_ACTIVE), Some(0.0));
+    }
+
+    /// The ERV latent range invariant mirrors the sensible one: a valid ERV
+    /// step passes, and a step whose effective latent value leaves
+    /// `0.0..=rated` returns the named `InvariantViolation`. The rated value
+    /// is driven below zero because valid derivations only ever lower the
+    /// effective value, so this is the violating state the guard exists to
+    /// catch.
+    #[test]
+    fn erv_effective_latent_effectiveness_range_invariant_fires_when_violated() {
+        let cfg = erv_config();
+        let mut erv = Ventilation::new(cfg.clone());
+        let e = env(5.0, 20.0);
+        erv.init(&cfg, &e).expect("init");
+
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        erv.step(&e, Duration::from_secs(300), &mut ports)
+            .expect("a valid ERV step must satisfy the latent range invariant");
+
+        // Rated latent below zero puts the effective value outside
+        // `0.0..=rated`; valid inputs never do this, which is why the guard
+        // is defensive.
+        erv.latent_effectiveness = -0.1;
+        let err = erv
+            .step(&e, Duration::from_secs(300), &mut ports)
+            .expect_err("latent effectiveness outside 0..=rated must fail the step");
+        match err {
+            HaresError::InvariantViolation { check_name, .. } => assert_eq!(
+                check_name, "ventilation_effective_latent_effectiveness_range",
+                "the invariant must name the latent effectiveness range check"
+            ),
+            other => panic!("expected InvariantViolation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn erv_effective_latent_effectiveness_range_rejects_effective_above_rated() {
+        let cfg = erv_config();
+        let mut erv = Ventilation::new(cfg.clone());
+        erv.init(&cfg, &env(5.0, 20.0)).expect("init");
+        erv.latent_effectiveness = 0.5;
+        erv.effective_latent_effectiveness = 0.6;
+
+        let err = erv
+            .check_effective_effectiveness_range()
+            .expect_err("effective latent effectiveness above rated must violate the range");
+        match err {
+            HaresError::InvariantViolation { check_name, .. } => {
+                assert_eq!(
+                    check_name,
+                    "ventilation_effective_latent_effectiveness_range"
+                )
+            }
+            other => panic!("expected InvariantViolation, got {other:?}"),
+        }
     }
 
     #[test]
