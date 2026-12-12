@@ -68,26 +68,10 @@ pub fn normalize_draw_profile(
         return Vec::new();
     }
 
-    if avg_daily_consumption_l <= 0.0 {
-        return vec![0.0; raw_fractions.len()];
-    }
-
     let n = raw_fractions.len() as f64;
     let sum: f64 = raw_fractions.iter().sum();
     let mean = sum / n;
-
-    if mean <= 0.0 {
-        return vec![0.0; raw_fractions.len()];
-    }
-
-    // Convert daily target to L/min rate, then build a scale factor that maps
-    // the fractional schedule mean to that rate in mass terms. Dividing by 60
-    // converts L/min → L/s; multiplying by the drawn water's density turns
-    // the litre rate into kg/s.
-    let annual_mean_l_per_min = avg_daily_consumption_l / MINUTES_PER_DAY;
-    let scale = annual_mean_l_per_min * rho_kg_per_l / mean;
-
-    raw_fractions.iter().map(|&f| f * scale / 60.0).collect()
+    normalize_draw_profile_at_mean(raw_fractions, mean, avg_daily_consumption_l, rho_kg_per_l)
 }
 
 /// [`normalize_draw_profile`] with the mean stated explicitly instead of

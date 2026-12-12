@@ -2402,8 +2402,8 @@ mod tests {
         }
     }
 
-    /// The parser shrinks every materialized column to its exact length, for
-    /// BOM-prefixed, CRLF, and multiline-quoted CSVs alike.
+    /// The parser shrinks every materialized column to its exact length when
+    /// the row estimate is exact, too high, or too low.
     #[test]
     fn parsed_columns_carry_no_excess_capacity() {
         let bom = concat!(
@@ -2421,7 +2421,17 @@ mod tests {
             "2021-01-01T00:00:00-07:00,\"1.5\n\"\n",
             "2021-01-01T00:15:00-07:00,2.5\n",
         );
-        for (label, csv) in [("BOM", bom), ("CRLF", crlf), ("multiline", multiline)] {
+        let no_final_newline = concat!(
+            "Time,Load (kW)\n",
+            "2021-01-01T00:00:00-07:00,1.5\n",
+            "2021-01-01T00:15:00-07:00,2.5",
+        );
+        for (label, csv) in [
+            ("BOM", bom),
+            ("CRLF", crlf),
+            ("multiline", multiline),
+            ("no final newline", no_final_newline),
+        ] {
             let series = parse_schedule_csv_str(csv, &[], None, None)
                 .unwrap_or_else(|err| panic!("{label}: the schedule parses: {err}"));
             assert!(!series.columns.is_empty(), "{label}: has columns");

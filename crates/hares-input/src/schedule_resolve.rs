@@ -2169,7 +2169,7 @@ enum PowerScheduleTier {
     /// derived carrier column is built from.
     Column(ScheduleColumn),
     /// A daily profile, from the spec's HPXML fractions or the defaults store.
-    /// Boxed: a profile is far larger than the column variant's `Arc`.
+    /// Boxed: a profile is far larger than the column variant.
     Profile(Box<DefaultScheduleProfile>),
 }
 
