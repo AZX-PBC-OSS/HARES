@@ -172,6 +172,26 @@ fn a_dc_pv_config_validate_rejects_the_same_dc_defects_as_a_pv_config() {
     }
 }
 
+#[test]
+fn multi_array_configs_reject_a_non_finite_total_capacity() {
+    let mut pv = base_pv_typed_config();
+    pv.capacity_w = f64::NAN;
+    pv.arrays = Some(vec![
+        array_spec(3000.0, 30.0, 180.0, None),
+        array_spec(2000.0, 30.0, 180.0, None),
+    ]);
+    let dc = dc_config_from(&pv);
+
+    assert!(
+        pv.validate().is_err(),
+        "a NaN total must not bypass the array-capacity comparison"
+    );
+    assert!(
+        dc.validate().is_err(),
+        "the nested DC config must enforce the same finite-total boundary"
+    );
+}
+
 // --- Shared PvHarvestSpec derivation ---
 
 #[test]

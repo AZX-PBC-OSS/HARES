@@ -1687,19 +1687,18 @@ impl Dwelling {
             }
         }
         // A hybrid's Battery and PV aggregates form one balanced producer:
-        // recording the Battery value requires the PV counterpart even when
-        // a named report does not project it. Keep that counterpart in the
-        // hidden union so a fresh Battery-only selection is not mistaken for
-        // a frozen schema that never had the PV producer.
-        if !self.sim_config.metrics
-            && equipment.iter().any(|eq| eq.has_integrated_dc_pv())
-            && seen.contains(&hares_output::end_use_electric_power_column(
-                &EndUse::BATTERY,
-            ))
-        {
+        // recording either value requires the other counterpart even when a
+        // named report does not project it. Keep both in the hidden union so
+        // a fresh single-end-use selection is not mistaken for a frozen
+        // schema that never had the balancing producer.
+        if !self.sim_config.metrics && equipment.iter().any(|eq| eq.has_integrated_dc_pv()) {
+            let battery = hares_output::end_use_electric_power_column(&EndUse::BATTERY);
             let pv = hares_output::end_use_electric_power_column(&EndUse::PV);
-            if seen.insert(pv.clone()) {
-                union.push(pv);
+            if seen.contains(&battery) && seen.insert(pv.clone()) {
+                union.push(pv.clone());
+            }
+            if seen.contains(&pv) && seen.insert(battery.clone()) {
+                union.push(battery);
             }
         }
         if self.sim_config.metrics {

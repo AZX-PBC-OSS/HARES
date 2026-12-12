@@ -250,6 +250,14 @@ impl PvHarvestSpec<'_> {
     /// [`DcPvConfig`](super::config::DcPvConfig): the AC-side checks live on
     /// `PvConfig` because a DC-only config cannot carry them.
     pub fn validate(&self) -> crate::Result<()> {
+        // The declared total is read back and compared with the array sum.
+        // Validate it on both paths: a NaN comparison is false and would
+        // otherwise let a multi-array config bypass the mismatch check.
+        if !self.capacity_w.is_finite() || self.capacity_w <= 0.0 {
+            return Err(HaresError::Equipment(
+                "PV capacity_w must be finite and > 0".to_string(),
+            ));
+        }
         if let Some(shading) = self.shading {
             shading.validate()?;
         }
@@ -280,11 +288,6 @@ impl PvHarvestSpec<'_> {
             }
         } else {
             // Single-array path: validate the top-level singular fields.
-            if !self.capacity_w.is_finite() || self.capacity_w <= 0.0 {
-                return Err(HaresError::Equipment(
-                    "PV capacity_w must be finite and > 0".to_string(),
-                ));
-            }
             if let Some(tilt) = self.tilt_deg {
                 // EnergyPlus PVWatts.cc:118-119 validates tilt ∈ [0, 90];
                 // panels at > 90° face the ground and collect no direct beam.

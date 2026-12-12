@@ -215,7 +215,8 @@ pub struct PyBattery {
     #[pyo3(get)]
     pub power_factor: Option<f64>,
     /// Inverter apparent-power rating [VA]. When `None`, defaults to
-    /// `max(max_charge_w, max_discharge_w)` at init time. Caps
+    /// `inverter_ac_limit_w` for a hybrid and to
+    /// `max(max_charge_w, max_discharge_w)` otherwise. Caps
     /// `|Q| ≤ sqrt(S² − P²)` (active-power priority).
     #[pyo3(get)]
     pub inverter_capacity_va: Option<f64>,

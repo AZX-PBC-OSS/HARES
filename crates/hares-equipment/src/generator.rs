@@ -1370,16 +1370,20 @@ impl Equipment for Generator {
         // the self-consumption target tracks the premise's metered load.
         let net_load_w = self
             .local_net_w
+            .take()
             .unwrap_or_else(|| ports.electrical.net_active_w());
+        let site_export_allowance_w =
+            std::mem::replace(&mut self.site_export_allowance_w, f64::INFINITY);
 
         let unconstrained_w = self.determine_target_w(net_load_w, env.grid.grid_outage());
         // The coordinated site budget is the total generation the site may
         // still accept before its net export reaches the allowance, so the
         // generator's output is capped directly by it (the cap already
         // accounts for the load the generator may serve). The default `+inf`
-        // allowance leaves the equipment's own control untouched.
-        let unconstrained_w = if self.site_export_allowance_w.is_finite() {
-            unconstrained_w.min(self.site_export_allowance_w.max(0.0))
+        // allowance leaves the equipment's own control untouched. Taking the
+        // fields above consumes the allowance after this one step.
+        let unconstrained_w = if site_export_allowance_w.is_finite() {
+            unconstrained_w.min(site_export_allowance_w.max(0.0))
         } else {
             unconstrained_w
         };
@@ -3560,6 +3564,19 @@ mod tests {
         assert!(
             generator.current_power_w < IDLE_W_THRESHOLD,
             "a zero allowance must block generation: {}",
+            generator.current_power_w
+        );
+
+        // Both allowances were consumed by their steps. With no further
+        // coordinator write, the persistent 6 kW setpoint is available again.
+        let mut following = ports_for(&generator);
+        following.electrical.load_power_w = 2000.0;
+        generator
+            .step(&base_env(), Duration::from_secs(1), &mut following)
+            .unwrap();
+        assert!(
+            (generator.current_power_w - 6000.0).abs() < 1e-6,
+            "the one-step allowance must not suppress later output: {}",
             generator.current_power_w
         );
     }

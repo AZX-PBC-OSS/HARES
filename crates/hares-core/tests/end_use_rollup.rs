@@ -232,9 +232,20 @@ fn build_hybrid_dwelling_with_selection(
     metrics: bool,
     selection: &str,
 ) -> Dwelling {
+    build_dwelling_with_overrides("base-battery.xml", overrides, metrics, selection)
+}
+
+fn build_dwelling_with_overrides(
+    hpxml_name: &str,
+    overrides: serde_json::Value,
+    metrics: bool,
+    selection: &str,
+) -> Dwelling {
     let config = DwellingConfig {
         hpxml: InputSource::Path(
-            project_root().join("tests/fixtures/hpxml/ochre_samples/base-battery.xml"),
+            project_root()
+                .join("tests/fixtures/hpxml/ochre_samples")
+                .join(hpxml_name),
         ),
         schedule: Some(InputSource::Path(
             project_root().join("data/examples/BEopt_example_schedule.csv"),
@@ -295,7 +306,41 @@ fn solar_round_trip_override() -> serde_json::Value {
 /// battery round-trip efficiency when the pack charges from DC solar.
 #[test]
 fn hybrid_only_dwelling_books_balanced_pv_and_battery_end_use() {
-    let result = run_hybrid_fixture(solar_round_trip_override(), true);
+    let mut dwelling = build_hybrid_dwelling(solar_round_trip_override(), true);
+    for _ in 0..42 {
+        dwelling.step().expect("the hybrid dwelling steps");
+    }
+    // Self-consumption serves local load without exporting the pack. Drain
+    // the remaining charge explicitly so the round-trip metric compares a
+    // complete charge/discharge cycle rather than energy left in the pack.
+    for _ in 42..48 {
+        // Reassert the external override above the actor's scheduled policy
+        // on each remaining step.
+        dwelling
+            .apply_control_validated(
+                "Battery",
+                hares_types::ControlSignal::PowerSetpoint {
+                    active_power_w: -20_000.0,
+                    reactive_power_var: None,
+                    min_soc: None,
+                    max_soc: None,
+                },
+                Some(hares_control::PriorityTier::Safety),
+            )
+            .expect("the explicit final discharge is accepted");
+        dwelling.step().expect("the final discharge steps");
+    }
+    let result = dwelling.finish().expect("finish the hybrid dwelling");
+    let final_soc = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Battery")
+        .and_then(|eq| eq.telemetry().get("soc"))
+        .expect("the hybrid publishes SOC");
+    assert!(
+        final_soc.abs() < 1e-12,
+        "the controlled round trip must finish empty, got SOC {final_soc}"
+    );
     let columns = report_columns(&result);
     let column = |name: &str| -> Vec<f64> {
         columns
@@ -380,6 +425,44 @@ fn hybrid_pv_end_use_populates_without_the_battery_column_selected() {
             && columns[0].1.iter().any(|value| *value < -1e-9),
         "the selected PV aggregate must carry the hybrid's utilized solar"
     );
+}
+
+/// Selecting PV beside the premise total retains the hidden Battery producer
+/// too, so the balanced booking and both public columns match the full report.
+#[test]
+fn hybrid_pv_and_total_selection_preserves_producer_values() {
+    let full = run_hybrid_fixture(solar_round_trip_override(), false);
+    let full_columns = report_columns(&full);
+    let mut selected = build_hybrid_dwelling_with_selection(
+        solar_round_trip_override(),
+        false,
+        "named = [\"PV End Use Electric Power (kW)\", \"Total Electric Power (kW)\"]",
+    );
+    let selected = selected.simulate().expect("the selected report runs");
+    let selected_columns = report_columns(&selected);
+    assert_eq!(selected_columns.len(), 2);
+    for name in [
+        "PV End Use Electric Power (kW)",
+        "Total Electric Power (kW)",
+    ] {
+        let expected = &full_columns
+            .iter()
+            .find(|(column, _)| column == name)
+            .expect("the full report carries the column")
+            .1;
+        let actual = &selected_columns
+            .iter()
+            .find(|(column, _)| column == name)
+            .expect("the selected report carries the column")
+            .1;
+        for (row, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "row {row}: selecting PV and Total changed '{name}'"
+            );
+        }
+    }
 }
 
 /// Selecting only the Battery aggregate must not change its values: the PV
@@ -536,6 +619,81 @@ fn hybrid_joined_after_freeze_keeps_the_end_use_sum_balanced() {
         assert!(
             (sum - total_row).abs() < 1e-9,
             "row {row}: the frozen-schema end-use sum {sum} must equal the premise total {total_row}"
+        );
+    }
+}
+
+/// A hybrid added after recording began cannot book its internal transfer
+/// when the frozen schema has standalone PV but no Battery aggregate: the
+/// negative PV leg would otherwise be unbalanced and double-count the solar.
+#[test]
+fn hybrid_added_to_a_frozen_pv_schema_does_not_unbalance_the_pv_aggregate() {
+    let mut dwelling =
+        build_dwelling_with_overrides("base-pv.xml", serde_json::json!({}), false, "verbosity = 8");
+    dwelling.step().expect("the PV dwelling freezes its schema");
+    let mut battery_config = solar_round_trip_override()["Battery"].clone();
+    battery_config["capacity_j"] = serde_json::json!(36_000_000.0);
+    battery_config["max_charge_w"] = serde_json::json!(5000.0);
+    battery_config["max_discharge_w"] = serde_json::json!(5000.0);
+    battery_config["initial_cell_temp_c"] = serde_json::json!(20.0);
+    battery_config["standby_power_w"] = serde_json::json!(0.0);
+    let config = hares_equipment::EquipmentConfig::from_typed(
+        "Battery".to_string(),
+        "Battery".to_string(),
+        serde_json::from_value::<hares_equipment::BatteryConfig>(battery_config)
+            .expect("hybrid config"),
+    )
+    .expect("typed hybrid config");
+    let mut hybrid = hares_equipment::battery::Battery::new(config.clone());
+    hares_equipment::Equipment::init(&mut hybrid, &config, &dwelling.latest_env().clone())
+        .expect("init hybrid");
+    dwelling
+        .add_equipment(Box::new(hybrid))
+        .expect("the hybrid joins the frozen PV roster");
+
+    let mut saw_dc_charge = false;
+    for _ in 0..12 {
+        dwelling.step().expect("the expanded dwelling steps");
+        saw_dc_charge |= battery_attribution(&dwelling)
+            .is_some_and(|attribution| attribution.dc_pv_to_battery_w > 0.0);
+    }
+    assert!(
+        saw_dc_charge,
+        "the fixture must exercise the unbalanced DC-charge leg"
+    );
+    assert_eq!(dwelling.health().port_rollbacks, 0);
+    dwelling.finish().expect("the expanded run finishes");
+    let columns = batches_columns(dwelling.flushed_batches());
+    assert!(
+        columns
+            .iter()
+            .any(|(name, _)| name == "PV End Use Electric Power (kW)"),
+        "the frozen schema retains its standalone-PV aggregate"
+    );
+    assert!(
+        !columns
+            .iter()
+            .any(|(name, _)| name == "Battery End Use Electric Power (kW)"),
+        "the added hybrid has no Battery aggregate in the frozen schema"
+    );
+    let column = |name: &str| -> &[f64] {
+        columns
+            .iter()
+            .find(|(n, _)| n == name)
+            .unwrap_or_else(|| panic!("the frozen schema carries '{name}'"))
+            .1
+            .as_slice()
+    };
+    let pv_aggregate = column("PV End Use Electric Power (kW)");
+    let pv1 = column("PV #1 Electric Power (kW)");
+    let pv2 = column("PV #2 Electric Power (kW)");
+    for row in 0..pv_aggregate.len() {
+        let standalone_sum = pv1[row] + pv2[row];
+        assert!(
+            (pv_aggregate[row] - standalone_sum).abs() < 1e-9,
+            "row {row}: the PV aggregate {} must retain only the standalone arrays' {standalone_sum}; \
+             the hybrid's DC charge has no Battery counterpart in this frozen schema",
+            pv_aggregate[row]
         );
     }
 }

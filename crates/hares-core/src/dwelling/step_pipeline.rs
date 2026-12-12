@@ -1559,7 +1559,7 @@ impl StepPipeline {
                 d.site_pv_indices.push(idx);
                 d.site_pv_availabilities_w.push(availability);
             } else {
-                v_dc += availability;
+                v_dc += d.equipment[idx].prepared_pv_harvest_ac_w().unwrap_or(0.0);
             }
         }
         Ok(v_ac + v_dc)
@@ -1569,10 +1569,28 @@ impl StepPipeline {
     /// a storage device. The within-phase order is the legacy stage-rank
     /// order, so only the phase grouping changes.
     fn coordinated_ordinary_loads(&mut self, d: &mut Dwelling) -> Result<()> {
+        let z = d.electrical_solver.effective_load_scale(&d.latest_env.grid);
+        let prepared_ac_pv_w = d.site_pv_availabilities_w.iter().sum::<f64>();
+        let prepared_dc_pv_w: f64 = (0..d.equipment.len())
+            .filter(|&idx| d.equipment[idx].has_integrated_dc_pv())
+            .map(|idx| d.equipment[idx].prepared_pv_shared_ac_w().unwrap_or(0.0))
+            .sum();
         for _oi in 0..d.roster.equipment_execution_order.len() {
             let idx = d.roster.equipment_execution_order[_oi];
             if Self::is_deferred_site_equipment(d.equipment[idx].as_ref()) {
                 continue;
+            }
+            if d.equipment[idx].descriptor().end_use == EndUse::EV {
+                // A charging EV belongs to the ordinary loads the BMS sees.
+                // Supply the same prepared-PV-aware local net as storage so
+                // islanded charging can use this step's solar surplus, and
+                // clear any allowance left by an earlier discharge command.
+                let local_net_w =
+                    Self::site_local_net_w(d, z) - prepared_ac_pv_w - prepared_dc_pv_w;
+                d.equipment[idx].set_site_export_allowances(EquipmentSiteExportAllowances {
+                    local_net_w: Some(local_net_w),
+                    ..Default::default()
+                })?;
             }
             let is_thermal = d.equipment[idx].descriptor().stage == ExecutionStage::Thermal;
             d.site_execution_phases
@@ -1593,13 +1611,14 @@ impl StepPipeline {
     }
 
     /// Whether an equipment is deferred out of the ordinary-loads phase into
-    /// its own storage or source phase.
+    /// its own storage or source phase. An EV defers only when its current
+    /// command includes discharge; a charging EV is an ordinary load.
     fn is_deferred_site_equipment(eq: &dyn Equipment) -> bool {
         eq.has_integrated_dc_pv()
             || eq.descriptor().end_use == EndUse::PV
             || eq.descriptor().end_use == EndUse::GENERATOR
             || eq.descriptor().end_use == EndUse::BATTERY
-            || eq.descriptor().end_use == EndUse::EV
+            || (eq.descriptor().end_use == EndUse::EV && eq.has_active_discharge_leg())
     }
 
     /// The ZIP-adjusted local net at the current ports: the premise load at
@@ -1634,9 +1653,13 @@ impl StepPipeline {
         // reserves every hybrid's PV so a battery discharge never curtails a
         // hybrid array.
         let v_ac_rem = d.site_pv_availabilities_w.iter().sum::<f64>();
-        let v_dc_rem: f64 = (0..d.equipment.len())
+        let mut v_dc_rem: f64 = (0..d.equipment.len())
             .filter(|&idx| d.equipment[idx].has_integrated_dc_pv())
             .map(|idx| d.equipment[idx].prepared_pv_availability_w().unwrap_or(0.0))
+            .sum();
+        let mut v_dc_shared_rem: f64 = (0..d.equipment.len())
+            .filter(|&idx| d.equipment[idx].has_integrated_dc_pv())
+            .map(|idx| d.equipment[idx].prepared_pv_shared_ac_w().unwrap_or(0.0))
             .sum();
         let z = d.electrical_solver.effective_load_scale(&d.latest_env.grid);
         let mut pv_room = (e_w - v_ac_rem).max(0.0);
@@ -1645,21 +1668,33 @@ impl StepPipeline {
             let idx = d.roster.equipment_execution_order[_oi];
             let hybrid = d.equipment[idx].has_integrated_dc_pv();
             let is_ac_storage = d.equipment[idx].descriptor().end_use == EndUse::BATTERY && !hybrid;
-            let is_ev = d.equipment[idx].descriptor().end_use == EndUse::EV;
+            let is_ev = d.equipment[idx].descriptor().end_use == EndUse::EV
+                && d.equipment[idx].has_active_discharge_leg();
             if !(hybrid || is_ac_storage || is_ev) {
                 continue;
             }
-            // Balance the metered load against the standalone PV already
-            // prepared for this step. Storage runs before that PV commits its
-            // ports, but self-consumption must still see its surplus to charge
-            // rather than discharge or strand the array. Earlier storage
-            // contributions are already in the port net, so successive devices
-            // divide the same prepared surplus without double-counting it.
-            let local_net_w = Self::site_local_net_w(d, z) - v_ac_rem;
+            // Balance the metered load against PV that has not committed yet:
+            // every standalone array and the remaining load-following hybrids.
+            // Explicit hybrid intents share nothing before their own plan commits.
+            // The current hybrid's own array is excluded because its planner
+            // resolves that harvest directly. Earlier hybrids' delivered AC is
+            // already in the port net, while their DC-to-pack transfer is not
+            // available to this device and is not subtracted again.
+            let v_dc_this = if hybrid {
+                d.equipment[idx].prepared_pv_availability_w().unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            let v_dc_shared_this = if hybrid {
+                d.equipment[idx].prepared_pv_shared_ac_w().unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            let local_net_w =
+                Self::site_local_net_w(d, z) - v_ac_rem - (v_dc_shared_rem - v_dc_shared_this);
             let allowances = if hybrid {
                 // Solar priority: the hybrid's DC PV exports first, and the
                 // battery-discharge export takes the reserved remainder.
-                let v_dc_this = d.equipment[idx].prepared_pv_availability_w().unwrap_or(0.0);
                 let max_dc_pv_export_w = v_dc_this.min(pv_room);
                 pv_room = (pv_room - max_dc_pv_export_w).max(0.0);
                 EquipmentSiteExportAllowances {
@@ -1692,6 +1727,10 @@ impl StepPipeline {
                 #[cfg(feature = "observe")]
                 ObserverBucket::Nonthermal,
             )?;
+            if hybrid {
+                v_dc_rem = (v_dc_rem - v_dc_this).max(0.0);
+                v_dc_shared_rem = (v_dc_shared_rem - v_dc_shared_this).max(0.0);
+            }
         }
         Ok(())
     }

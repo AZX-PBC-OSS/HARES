@@ -24,7 +24,7 @@ V_terminal = V_oc/2 + sqrt((V_oc/2)^2 + P_dc * R)
 - When discriminant < 0, power clamped to `P_max = V_oc^2 / (4R)`
 - Pack resistance: `R_pack = (R_cell * n_series) / n_parallel` (default R_cell = 0.005 ohm)
 - Inverter efficiency: 0.97 default (applied to AC-DC conversion both directions)
-- **Reactive control**: supports `ReactiveSetpoint`, `PowerFactorSetpoint`, and `PowerSetpoint.reactive_power_kvar` per [power-factor.md](./power-factor.md). kVA clamp with active-power priority: `|Q| ≤ sqrt(max(0, S² − P²))`. Config fields (SI): `power_factor` (default 1.0), `inverter_capacity_va` (default `max(max_charge_w, max_discharge_w)`)
+- **Reactive control**: supports `ReactiveSetpoint`, `PowerFactorSetpoint`, and `PowerSetpoint.reactive_power_var` per [power-factor.md](./power-factor.md). kVA clamp with active-power priority: `|Q| ≤ sqrt(max(0, S² − P²))`. Config fields (SI): `power_factor` (default 1.0), `inverter_capacity_va` (default `inverter_ac_limit_w` for a hybrid, otherwise `max(max_charge_w, max_discharge_w)`)
 
 ## SOC Tracking
 
@@ -33,7 +33,7 @@ Direct Coulomb counting (the pack's stored energy is joules):
 SOC_new = SOC_old + (effective_dc_power_w * dt_s) / capacity_j
 ```
 
-- Ohmic losses subtracted from effective power (both charge and discharge directions)
+- The terminal-voltage model accounts for ohmic losses in its power balance; they are not subtracted a second time from effective power
 - SOC bounded to [min_soc, max_soc] hardware limits (default 0.15-0.95)
 - Self-discharge: optional absolute SOC loss per second (default 0%/day)
 
@@ -248,7 +248,7 @@ graph LR
 | `heater_power_w` | W | Resistive heater power |
 | `discharge_derate` | 0-1 | Temperature derating factor |
 | `cycle_count` | - | Equivalent full cycles (rainflow) |
-| `capacity_fade_pct` | 0-1 | Capacity degradation fraction |
+| `capacity_fade_pct` | 0-100 (percent) | Capacity degradation percentage |
 | `reactive_power_kvar` | var | Signed bus reactive power (positive = absorbing). The key keeps its kvar reporting spelling; the value is VAR (SI) |
 
 A hybrid battery additionally declares the PV channels it reuses

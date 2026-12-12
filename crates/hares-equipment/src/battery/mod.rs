@@ -302,7 +302,7 @@ struct BatteryCheckpoint {
     dr_level: DRLevel,
     dr_duration_remaining_s: Option<f64>,
     external_power_limit_w: Option<f64>,
-    /// Reactive-power override [kVAR]. `None` = no override (baseline
+    /// Reactive-power override [var]. `None` = no override (baseline
     /// power-factor path); `Some(0.0)` is a commanded zero and forces Q = 0.
     q_setpoint_var: Option<f64>,
     power_factor: f64,
@@ -441,7 +441,7 @@ pub struct Battery {
     // Demand response state
     dr_level: DRLevel,
     dr_duration_remaining_s: Option<f64>,
-    /// External power limit from PowerLimit signal [kW]. Applied as ceiling in clamp_power.
+    /// External power limit from PowerLimit signal [W]. Applied as ceiling in clamp_power.
     external_power_limit_w: Option<f64>,
 
     last_daily_update_day: i32,
@@ -472,6 +472,10 @@ pub struct Battery {
     /// Ephemeral prepared DC harvest for the coordinated pipeline's prepare
     /// phase. `None` means the next step evaluates the harvest inline.
     prepared_harvest_w: Option<f64>,
+    /// The prepared array's AC-deliverable availability after the shared
+    /// inverter cap and offline gates. Kept separate from the full DC harvest,
+    /// which can also charge this battery above that AC ceiling.
+    prepared_pv_availability_w: Option<f64>,
     /// The last hybrid step's end-use attribution; `None` for AC-coupled.
     power_attribution: Option<EquipmentPowerAttribution>,
     /// Ephemeral site-coordinator export ceilings for the next step.
@@ -644,6 +648,7 @@ impl Battery {
             inverter_efficiency: DEFAULT_INVERTER_EFFICIENCY,
             dc_dc_efficiency: DEFAULT_DC_DC_EFFICIENCY,
             prepared_harvest_w: None,
+            prepared_pv_availability_w: None,
             power_attribution: None,
             site_export_allowances: EquipmentSiteExportAllowances::default(),
             der1547: None,
@@ -723,8 +728,12 @@ impl Battery {
     /// live port net (the legacy path). The coordinator's value keeps the
     /// storage's local service at the premise's metered load scale instead
     /// of the unscaled port accumulation.
-    fn effective_local_net_w(&self, ports: &PortSlots) -> f64 {
-        self.site_export_allowances
+    fn effective_local_net_w(
+        &self,
+        ports: &PortSlots,
+        allowances: EquipmentSiteExportAllowances,
+    ) -> f64 {
+        allowances
             .local_net_w
             .unwrap_or_else(|| ports.electrical.net_active_w())
     }
@@ -1379,6 +1388,7 @@ impl Battery {
         self.register_hybrid_telemetry();
         self.core_output = CoreOutput::default();
         self.prepared_harvest_w = None;
+        self.prepared_pv_availability_w = None;
         self.power_attribution = None;
         self.site_export_allowances = EquipmentSiteExportAllowances::default();
 
@@ -1468,7 +1478,10 @@ impl Battery {
     ) -> std::result::Result<(), HaresError> {
         let dt_s = dt.as_secs_f64();
         let dt_hours = dt_s / SECONDS_PER_HOUR;
-        let net_load_w = self.effective_local_net_w(ports);
+        // The coordinator's allowances belong to this step alone. Consume
+        // them even when a later operation returns an error.
+        let site_export_allowances = std::mem::take(&mut self.site_export_allowances);
+        let net_load_w = self.effective_local_net_w(ports, site_export_allowances);
         let bus_dead = !env.grid.bus_energized();
         let period_idle = env.unavailable_periods.zeroes_battery();
         let grid_outage = env.grid.grid_outage();
@@ -1486,6 +1499,7 @@ impl Battery {
                 self.harvest.output().total_dc_power_w
             }
         };
+        self.prepared_pv_availability_w = None;
         let output = *self.harvest.output();
 
         let s = self.inverter_ac_limit_w.unwrap_or(0.0);
@@ -1602,9 +1616,9 @@ impl Battery {
                 GridExportRule::Disabled | GridExportRule::SolarOnly
             );
         let allowances = HybridAllowances {
-            pv_export_w: export_cap.min(self.site_export_allowances.max_dc_pv_export_w),
+            pv_export_w: export_cap.min(site_export_allowances.max_dc_pv_export_w),
             battery_export_w: export_cap
-                .min(self.site_export_allowances.max_batt_discharge_export_w)
+                .min(site_export_allowances.max_batt_discharge_export_w)
                 .min(self.export_limit_w.unwrap_or(f64::INFINITY)),
             battery_export_allowed,
             grid_export_allowed,
@@ -2295,14 +2309,61 @@ impl Equipment for Battery {
         if !self.hybrid_active() {
             return Ok(());
         }
+        if self.prepared_harvest_w.is_some() {
+            return Ok(());
+        }
         self.harvest.step(env)?;
-        self.prepared_harvest_w = Some(self.harvest.output().total_dc_power_w);
+        let harvest_w = self.harvest.output().total_dc_power_w;
+        self.prepared_harvest_w = Some(harvest_w);
+        // A GridConnect command disables delivery but does not erase the
+        // solar resource: the same-step BMS re-evaluation may reconnect on
+        // seeing this availability. Bus and outage gates are physical.
+        let offline = !env.grid.bus_energized()
+            || (env.grid.grid_outage() && !self.grid_forming)
+            || env.unavailable_periods.zeroes_battery();
+        self.prepared_pv_availability_w = Some(if offline {
+            0.0
+        } else {
+            (harvest_w * self.inverter_efficiency).min(self.inverter_ac_limit_w.unwrap_or(0.0))
+        });
         Ok(())
     }
 
     fn prepared_pv_availability_w(&self) -> Option<f64> {
-        // The pipeline reserves AC-equivalent availability, so the prepared
-        // DC harvest converts at the shared inverter's efficiency.
+        self.prepared_pv_availability_w.map(|availability| {
+            if self.grid_connected {
+                availability
+            } else {
+                // The full resource remains visible to the BMS, which may
+                // reconnect this step. Until it does, no other device may
+                // spend this hybrid's AC availability.
+                0.0
+            }
+        })
+    }
+
+    fn prepared_pv_shared_ac_w(&self) -> Option<f64> {
+        let shares_uncommitted_pv = match (self.power_setpoint_w, self.soc_target) {
+            // Only an explicit charge can reserve the DC harvest for this
+            // pack. Discharge and idle intents leave it available to earlier
+            // storage, exactly as load-following self-consumption does.
+            (Some(setpoint_w), _) => setpoint_w <= 0.0,
+            (None, Some(target_soc)) => target_soc <= self.soc,
+            (None, None) => true,
+        };
+        self.prepared_pv_availability_w().map(|availability| {
+            if shares_uncommitted_pv {
+                availability
+            } else {
+                // An explicit charge can route all DC harvest to this pack
+                // under the one-way inverter rule. Do not let an earlier
+                // device spend the same harvest as AC surplus.
+                0.0
+            }
+        })
+    }
+
+    fn prepared_pv_harvest_ac_w(&self) -> Option<f64> {
         self.prepared_harvest_w
             .map(|dc_w| dc_w * self.inverter_efficiency)
     }
@@ -2415,7 +2476,10 @@ impl Equipment for Battery {
         }
 
         // -- Read Stage 1 accumulated electrical power --
-        let net_load_w = self.effective_local_net_w(ports);
+        // As on the hybrid path, the coordinator's allowances are consumed
+        // by this step rather than becoming a persistent device limit.
+        let site_export_allowances = std::mem::take(&mut self.site_export_allowances);
+        let net_load_w = self.effective_local_net_w(ports, site_export_allowances);
 
         // Grid outage with a de-energized bus: the battery can neither charge
         // (nothing on the bus to charge from) nor dispatch (nothing to
@@ -2497,7 +2561,7 @@ impl Equipment for Battery {
         let deliverable_w = self
             .external_power_limit_w
             .map_or(deliverable_w, |pl| deliverable_w.min(pl))
-            .min(net_load_w.max(0.0) + self.site_export_allowances.max_ac_export_w);
+            .min(net_load_w.max(0.0) + site_export_allowances.max_ac_export_w);
         let charge_hw_max = self.max_charge_w * dr_fraction;
         let absorbable_w = self
             .import_limit_w
@@ -2612,7 +2676,7 @@ impl Equipment for Battery {
         // The site allowance caps only the exported portion; discharge that
         // serves the already-committed local load remains available.
         if target_power_w < 0.0 {
-            let deliverable_w = net_load_w.max(0.0) + self.site_export_allowances.max_ac_export_w;
+            let deliverable_w = net_load_w.max(0.0) + site_export_allowances.max_ac_export_w;
             target_power_w = target_power_w.max(-deliverable_w);
         }
 
@@ -2878,6 +2942,7 @@ impl Equipment for Battery {
             cp.dc_pv_soiling_state,
         );
         self.prepared_harvest_w = None;
+        self.prepared_pv_availability_w = None;
         self.power_attribution = None;
         self.site_export_allowances = EquipmentSiteExportAllowances::default();
 

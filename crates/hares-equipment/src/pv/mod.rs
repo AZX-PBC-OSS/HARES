@@ -437,10 +437,14 @@ impl PV {
         // Hardware AC conversion. The part-load model converts the aggregate
         // DC once and reports the energy clipped at its AC rating; the scalar
         // path (an export cap without a model) clips per the inverter
-        // capacity. The legacy path pre-clips nothing here: its clipping is
-        // booked by `apply_inverter_limits` later, exactly as before, so the
+        // capacity. A coordinated site ceiling also needs the hardware/site
+        // split before the final limit. The unconstrained legacy path
+        // pre-clips nothing here: its clipping is booked by
+        // `apply_inverter_limits` later, exactly as before, so the
         // no-active-model arithmetic stays bit-for-bit.
-        let active_electrical = self.inverter_model.is_some() || self.export_limit_w.is_some();
+        let active_electrical = self.inverter_model.is_some()
+            || self.export_limit_w.is_some()
+            || self.site_export_budget_w.is_finite();
         let (mut ac_w, hw_clipping_w) = if let Some(model) = &self.inverter_model {
             model.ac_from_dc(total_dc_power_w)
         } else if active_electrical {
@@ -490,8 +494,13 @@ impl PV {
         if !env.grid.bus_energized() {
             return 0.0;
         }
+        // The legacy scalar plan deliberately defers clipping to its final
+        // apparent-power limit. Site reservation nevertheless needs the real
+        // post-hardware availability, independent of that legacy bookkeeping
+        // order.
         self.plan_ac_from_harvest(self.harvest.output().total_dc_power_w)
             .ac_w
+            .min(self.inverter_capacity_w.unwrap_or(f64::INFINITY))
     }
 
     /// The DC power that produces a given AC delivery through the active

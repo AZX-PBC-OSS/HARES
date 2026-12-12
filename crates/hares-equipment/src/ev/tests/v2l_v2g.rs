@@ -939,10 +939,8 @@ fn site_export_allowance_caps_v2g_export() {
         "a zero site allowance must block V2G export"
     );
 
-    // Restoring the default allowance leaves the next step uncapped, so it
-    // exports again under the persistent leg rating.
-    ev.set_site_export_allowances(crate::EquipmentSiteExportAllowances::default())
-        .expect("uncapped allowance");
+    // The allowance applies to one step only, so the following step exports
+    // again under the persistent leg rating without another coordinator write.
     let mut resumed = PortSlots::default();
     ev.step(&env, Duration::minutes(15), &mut resumed)
         .expect("resumed step");

@@ -760,6 +760,13 @@ pub trait Equipment: Send + Sync {
         false
     }
 
+    /// Whether the current control state commands a discharge leg that must
+    /// receive a site export allowance in the coordinated storage phase. An
+    /// EV with no discharge command is an ordinary charging load instead.
+    fn has_active_discharge_leg(&self) -> bool {
+        false
+    }
+
     /// Prepare the equipment's deliverable PV availability for the coordinated
     /// site pipeline's prepare phase: advance soiling once and cache the
     /// ephemeral harvest without writing any port. The default is a no-op for
@@ -775,6 +782,21 @@ pub trait Equipment: Send + Sync {
     /// proportional allocation.
     fn prepared_pv_availability_w(&self) -> Option<f64> {
         None
+    }
+
+    /// The prepared AC availability an earlier device may rely on before a
+    /// hybrid commits its own plan. An explicit charge can reserve the DC
+    /// harvest for its pack; discharge, idle and load-following intents share it.
+    fn prepared_pv_shared_ac_w(&self) -> Option<f64> {
+        self.prepared_pv_availability_w()
+    }
+
+    /// The prepared harvest's full AC-equivalent resource for BMS dispatch,
+    /// before AC-deliverable caps. A hybrid can recover DC above its shared
+    /// inverter's AC ceiling into its own pack, so that resource is distinct
+    /// from the availability the site coordinator can deliver to other loads.
+    fn prepared_pv_harvest_ac_w(&self) -> Option<f64> {
+        self.prepared_pv_availability_w()
     }
 
     /// Apply the site coordinator's export allowances for the next step.

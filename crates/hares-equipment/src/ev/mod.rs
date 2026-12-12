@@ -2336,6 +2336,10 @@ impl Equipment for Ev {
         out.append(&mut self.warnings);
     }
 
+    fn has_active_discharge_leg(&self) -> bool {
+        self.commanded_discharge_leg().is_some()
+    }
+
     fn set_site_export_allowances(
         &mut self,
         allowances: EquipmentSiteExportAllowances,
@@ -2406,7 +2410,13 @@ impl Equipment for Ev {
         let local_net_w = self
             .local_net_w
             .unwrap_or_else(|| ports.electrical.net_active_w());
-        let mut power = self.run_charging_physics(env, dt, local_net_w)?;
+        let power_result = self.run_charging_physics(env, dt, local_net_w);
+        // Site allowances are one-step dispatch scratch, not persistent
+        // limits. Clear them on both success and error after the physics
+        // that reads them has finished.
+        self.site_export_allowance_w = f64::INFINITY;
+        self.local_net_w = None;
+        let mut power = power_result?;
 
         // Grid outage (de-energized home bus): the EVSE has no supply, so
         // charging and battery preconditioning stop — gated at the control

@@ -142,6 +142,10 @@ macro_rules! delegate_equipment {
                 self.$inner.has_integrated_dc_pv()
             }
 
+            fn has_active_discharge_leg(&self) -> bool {
+                self.$inner.has_active_discharge_leg()
+            }
+
             fn prepare_site_pv(
                 &mut self,
                 env: &hares_types::EnvironmentState,
@@ -152,6 +156,14 @@ macro_rules! delegate_equipment {
 
             fn prepared_pv_availability_w(&self) -> Option<f64> {
                 self.$inner.prepared_pv_availability_w()
+            }
+
+            fn prepared_pv_shared_ac_w(&self) -> Option<f64> {
+                self.$inner.prepared_pv_shared_ac_w()
+            }
+
+            fn prepared_pv_harvest_ac_w(&self) -> Option<f64> {
+                self.$inner.prepared_pv_harvest_ac_w()
             }
 
             fn set_site_export_allowances(

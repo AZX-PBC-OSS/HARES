@@ -64,8 +64,8 @@ pub struct BatteryConfig {
     // PV fields are unrepresentable there (`deny_unknown_fields`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dc_pv: Option<DcPvConfig>,
-    /// The shared inverter's AC active-power limit [W]. Required finite and
-    /// > 0 when `dc_pv` is set; rejected on an AC-coupled battery.
+    /// The shared inverter's AC active-power limit `[W]`. Required finite and
+    /// greater than 0 when `dc_pv` is set; rejected on an AC-coupled battery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inverter_ac_limit_w: Option<f64>,
     /// The PV DC -> battery cell DC/DC efficiency, in (0, 1]. Defaults to
@@ -700,8 +700,8 @@ impl hares_types::DescribeFields for BatteryConfig {
                 },
             ),
         ]);
-        // `dc_pv` is an `Option<DcPvConfig>` whose null default probes as
-        // `Number`; the schema must publish the object the override merge
+        // `dc_pv` is an `Option<DcPvConfig>` whose null default is inferred
+        // as `Number`; the schema must publish the object the override merge
         // accepts.
         for schema in schemas.iter_mut() {
             if schema.name == "dc_pv" {

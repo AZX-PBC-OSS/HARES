@@ -1179,6 +1179,28 @@ fn coordinated_hybrid_modes_preserve_dispatch_at_all_timesteps() {
     }
 }
 
+/// The BMS sees the full DC resource, including harvest above the shared
+/// inverter's AC-deliverable ceiling that can still charge the pack.
+#[test]
+fn coordinated_bms_observes_hybrid_harvest_above_the_ac_cap() {
+    let mut dwelling = hybrid_dwelling(Some(0.0), 12_000.0);
+
+    dwelling.step().expect("coordinated hybrid step");
+
+    let actor = dwelling
+        .telemetry()
+        .expect("dwelling telemetry")
+        .actor_telemetry
+        .get("BatteryManagementActor:Battery")
+        .expect("BMS actor telemetry")
+        .clone();
+    let observed_pv_w = actor.get("bms_pv_actual_kw").copied().unwrap_or(0.0);
+    assert!(
+        observed_pv_w > 5000.0,
+        "the 5 kW AC cap must not hide the larger DC resource from the BMS: {observed_pv_w} W"
+    );
+}
+
 /// When the site budget curtails two standalone arrays, each receives the
 /// same fraction of its own prepared availability rather than an equal share
 /// or roster-order priority.
@@ -1222,6 +1244,187 @@ fn multiple_pvs_share_site_budget_in_proportion_to_availability() {
         (delivered_ratio - expected_ratio).abs() < 1e-9,
         "delivered ratio {delivered_ratio} must match availability ratio \
          {expected_ratio}: DC {dc_w:?}, AC {ac_w:?}"
+    );
+}
+
+/// An AC pack ahead of a hybrid in roster order absorbs that hybrid's
+/// prepared surplus before the array has to curtail under strict zero-export.
+#[test]
+fn ac_battery_absorbs_a_later_hybrids_surplus_before_curtailment() {
+    let mut dwelling = solar_only_ac_dwelling();
+    add_hybrid_battery(
+        &mut dwelling,
+        "Hybrid",
+        serde_json::json!({
+            "SelfConsumption": {
+                "min_soc": 0.1,
+                "max_soc": 0.95,
+                "solar_only_charging": true,
+                "surplus_deadband_w": 0.0
+            }
+        }),
+        0.95,
+        0.95,
+        12_000.0,
+    );
+
+    let result = dwelling.step().expect("mixed-storage coordinated step");
+
+    let ac_charge_w = dwelling
+        .equipment()
+        .iter()
+        .find(|equipment| equipment.descriptor().name == "Battery")
+        .and_then(|equipment| equipment.telemetry().get("active_power_kw"))
+        .expect("AC battery power");
+    assert!(
+        ac_charge_w > 100.0,
+        "the earlier AC pack must absorb the later hybrid's surplus, got {ac_charge_w} W"
+    );
+    assert!(
+        result.net_electric_power_w.abs() < 1e-6,
+        "storage absorption must leave no export or import: {} W",
+        result.net_electric_power_w
+    );
+}
+
+/// A later hybrid's one-way grid-charging plan reserves its DC harvest for
+/// its own pack. An earlier solar-only pack must not treat that harvest as
+/// AC surplus and create additional grid charging.
+#[test]
+fn ac_battery_does_not_charge_from_pv_reserved_for_hybrid_pack() {
+    use hares_types::ControlSignal;
+
+    let mut dwelling = solar_only_ac_dwelling();
+    add_hybrid_battery(
+        &mut dwelling,
+        "Hybrid",
+        serde_json::json!("Manual"),
+        0.2,
+        0.95,
+        2_000.0,
+    );
+    dwelling.apply_control(
+        "Hybrid",
+        ControlSignal::PowerSetpoint {
+            active_power_w: 5000.0,
+            reactive_power_var: None,
+            min_soc: None,
+            max_soc: None,
+        },
+    );
+
+    dwelling.step().expect("reserved-hybrid-PV step");
+
+    let hybrid = dwelling
+        .equipment()
+        .iter()
+        .find(|equipment| equipment.descriptor().name == "Hybrid")
+        .expect("hybrid equipment");
+    let telemetry = hybrid.telemetry();
+    assert!(telemetry.get("pv_to_battery_dc_kw").unwrap_or(0.0) > 0.0);
+    assert!(
+        telemetry.get("grid_to_battery_kw").unwrap_or(0.0) > 0.0,
+        "the fixture must exercise the one-way PV-plus-grid charge branch: {telemetry:?}"
+    );
+    let ac_power_w = dwelling
+        .equipment()
+        .iter()
+        .find(|equipment| equipment.descriptor().name == "Battery")
+        .and_then(|equipment| equipment.telemetry().get("active_power_kw"))
+        .expect("AC battery power");
+    assert!(
+        ac_power_w <= 0.0,
+        "the solar-only AC pack charged from PV already committed to the hybrid pack: {ac_power_w} W"
+    );
+}
+
+/// An explicitly discharging hybrid does not reserve its DC harvest for the
+/// pack. An earlier solar-only AC pack must see that solar instead of
+/// discharging while the hybrid's array exports.
+#[test]
+fn ac_battery_sees_a_later_hybrids_pv_during_explicit_discharge() {
+    use hares_types::ControlSignal;
+
+    let mut dwelling = solar_only_ac_dwelling();
+    add_hybrid_battery(
+        &mut dwelling,
+        "Hybrid",
+        serde_json::json!("Manual"),
+        0.8,
+        0.95,
+        12_000.0,
+    );
+    dwelling.apply_control(
+        "Hybrid",
+        ControlSignal::PowerSetpoint {
+            active_power_w: -5000.0,
+            reactive_power_var: None,
+            min_soc: None,
+            max_soc: None,
+        },
+    );
+
+    let result = dwelling
+        .step()
+        .expect("explicit-discharge mixed-storage step");
+
+    let ac_power_w = dwelling
+        .equipment()
+        .iter()
+        .find(|equipment| equipment.descriptor().name == "Battery")
+        .and_then(|equipment| equipment.telemetry().get("active_power_kw"))
+        .expect("AC battery power");
+    assert!(
+        ac_power_w > 100.0,
+        "the earlier AC pack must absorb the later hybrid's solar rather than discharge: {ac_power_w} W"
+    );
+    assert!(
+        result.net_electric_power_w.abs() < 1e-6,
+        "solar absorption must leave no import or export: {} W",
+        result.net_electric_power_w
+    );
+}
+
+/// A manually disconnected hybrid has no AC-deliverable availability for
+/// other storage, even though its DC resource remains visible to its own BMS.
+#[test]
+fn disconnected_hybrid_does_not_supply_other_storage() {
+    use hares_types::ControlSignal;
+
+    let mut dwelling = solar_only_ac_dwelling();
+    add_hybrid_battery(
+        &mut dwelling,
+        "Hybrid",
+        serde_json::json!("Manual"),
+        0.95,
+        0.95,
+        12_000.0,
+    );
+    dwelling.apply_control("Hybrid", ControlSignal::GridConnect { connected: false });
+
+    let result = dwelling.step().expect("disconnected-hybrid step");
+
+    let ac_power_w = dwelling
+        .equipment()
+        .iter()
+        .find(|equipment| equipment.descriptor().name == "Battery")
+        .and_then(|equipment| equipment.telemetry().get("active_power_kw"))
+        .expect("AC battery power");
+    assert!(
+        ac_power_w <= 0.0,
+        "the AC pack must not charge from a disconnected hybrid: {ac_power_w} W"
+    );
+    let hybrid_power_w = dwelling
+        .equipment()
+        .iter()
+        .find(|equipment| equipment.descriptor().name == "Hybrid")
+        .and_then(|equipment| equipment.telemetry().get("active_power_kw"))
+        .expect("hybrid power");
+    assert_eq!(hybrid_power_w, 0.0);
+    assert!(
+        result.net_electric_power_w >= -1e-6,
+        "strict zero-export must still hold within solver round-off: {} W (AC {ac_power_w} W, result {result:?})",
+        result.net_electric_power_w
     );
 }
 
@@ -1343,6 +1546,103 @@ impl hares_core::actor::Actor for ManualEvDriver {
     }
 }
 
+fn solar_only_ac_dwelling() -> Dwelling {
+    let mut overrides = self_consumption_overrides();
+    overrides["Battery"]["bms_mode"]["SelfConsumption"]["solar_only_charging"] =
+        serde_json::json!(true);
+    overrides["Battery"]["initial_soc"] = serde_json::json!(0.2);
+    overrides["Battery"]["standby_power_w"] = serde_json::json!(0.0);
+    let mut dwelling = pv_battery_dwelling_with_overrides_and_warmup(
+        Some(0.0),
+        1.0,
+        overrides,
+        hares_input::Warmup::Disabled,
+    );
+    for name in ["PV #1", "PV #2"] {
+        dwelling
+            .remove_equipment(name)
+            .expect("remove standalone PV");
+    }
+    dwelling
+}
+
+fn add_hybrid_battery(
+    dwelling: &mut Dwelling,
+    name: &str,
+    bms_mode: serde_json::Value,
+    initial_soc: f64,
+    max_soc: f64,
+    dc_pv_capacity_w: f64,
+) {
+    use hares_equipment::battery::Battery;
+    use hares_equipment::{BatteryConfig, Equipment, EquipmentConfig};
+
+    let config = EquipmentConfig::from_typed(
+        name.to_string(),
+        "Battery".to_string(),
+        serde_json::from_value::<BatteryConfig>(serde_json::json!({
+            "capacity_j": 36_000_000.0,
+            "max_charge_w": 5000.0,
+            "max_discharge_w": 5000.0,
+            "initial_soc": initial_soc,
+            "max_soc": max_soc,
+            "initial_cell_temp_c": 20.0,
+            "standby_power_w": 0.0,
+            "dc_pv": {
+                "capacity_w": dc_pv_capacity_w,
+                "tilt_deg": 20.0,
+                "azimuth_deg": 180.0
+            },
+            "inverter_ac_limit_w": 5000.0,
+            "bms_mode": bms_mode
+        }))
+        .expect("hybrid config"),
+    )
+    .expect("typed hybrid config");
+    let mut hybrid = Battery::new(config.clone());
+    hybrid
+        .init(&config, &dwelling.latest_env().clone())
+        .expect("init hybrid");
+    dwelling
+        .add_equipment(Box::new(hybrid))
+        .expect("add hybrid after the AC pack");
+}
+
+fn add_charging_ev(dwelling: &mut Dwelling, power_w: f64) {
+    use hares_equipment::ev::Ev;
+    use hares_equipment::{Equipment, EquipmentConfig, EvConfig};
+    use hares_types::ControlSignal;
+
+    let config = EquipmentConfig::from_typed(
+        "EV".to_string(),
+        "EV".to_string(),
+        serde_json::from_value::<EvConfig>(serde_json::json!({
+            "capacity_j": 28_800_000.0,
+            "max_charging_power_w": 7200.0,
+            "initial_soc": 0.2,
+            "battery_temp_c": 20.0,
+            "heater_power_w": 0.0
+        }))
+        .expect("EV config"),
+    )
+    .expect("typed EV config");
+    let mut ev = Ev::new(config.clone());
+    ev.init(&config, &dwelling.latest_env().clone())
+        .expect("init EV");
+    dwelling
+        .add_equipment_with_actors(Box::new(ev), vec![Box::new(ManualEvDriver)])
+        .expect("add charging EV with manual driver");
+    dwelling.apply_control(
+        "EV",
+        ControlSignal::PowerSetpoint {
+            active_power_w: power_w,
+            reactive_power_var: None,
+            min_soc: None,
+            max_soc: None,
+        },
+    );
+}
+
 /// Strict zero-export caps a generator's total output at the ordinary load
 /// it can serve, rather than allowing its larger explicit setpoint to export.
 #[test]
@@ -1450,6 +1750,64 @@ fn zero_export_v2g_serves_local_load_through_dwelling() {
     assert_eq!(ev_w, -2000.0);
 }
 
+/// A charging EV steps with the ordinary loads and can still consume the
+/// prepared standalone-PV surplus while the utility is out.
+#[test]
+fn islanded_charging_ev_uses_prepared_pv_surplus() {
+    use hares_types::EndUse;
+
+    let mut overrides = self_consumption_overrides();
+    overrides["Battery"]["bms_mode"]["SelfConsumption"]["solar_only_charging"] =
+        serde_json::json!(true);
+    overrides["Battery"]["initial_soc"] = serde_json::json!(0.2);
+    overrides["Battery"]["standby_power_w"] = serde_json::json!(0.0);
+    overrides["Battery"]["grid_forming"] = serde_json::json!(true);
+    overrides["PV"] = serde_json::json!({"capacity_w": 12_000.0});
+    let mut dwelling = pv_battery_dwelling_with_overrides_and_warmup(
+        Some(0.0),
+        1.0,
+        overrides,
+        hares_input::Warmup::Disabled,
+    );
+    add_charging_ev(&mut dwelling, 5000.0);
+    dwelling.set_grid_voltage(0.0).expect("utility outage");
+
+    // Island formation lags the first outage step by one interval; the
+    // second step runs with the battery-held bus energized.
+    dwelling.step().expect("outage onset step");
+    let result = dwelling.step().expect("islanded charging-EV step");
+
+    let ev_w = dwelling
+        .equipment()
+        .iter()
+        .find(|equipment| equipment.descriptor().name == "EV")
+        .and_then(|equipment| equipment.telemetry().get("active_power_kw"))
+        .expect("EV power");
+    let pv_w = dwelling
+        .equipment()
+        .iter()
+        .filter(|equipment| equipment.descriptor().end_use == EndUse::PV)
+        .filter_map(|equipment| equipment.telemetry().get("ac_power_kw"))
+        .sum::<f64>();
+    let battery_w = dwelling
+        .equipment()
+        .iter()
+        .find(|equipment| equipment.descriptor().name == "Battery")
+        .and_then(|equipment| equipment.telemetry().get("active_power_kw"))
+        .expect("battery power");
+    assert_eq!(
+        ev_w,
+        5000.0,
+        "grid {:?}, PV {pv_w} W, battery {battery_w} W, result {result:?}",
+        dwelling.latest_env().grid
+    );
+    assert!(
+        result.net_electric_power_w.abs() < 1e-6,
+        "prepared PV covers the ordinary loads, EV and remaining storage: {} W",
+        result.net_electric_power_w
+    );
+}
+
 struct CurrentLoadObserver {
     observed_loads_w: Arc<Mutex<Vec<f64>>>,
 }
@@ -1508,6 +1866,30 @@ fn coordinated_bms_reevaluation_reads_current_step_load() {
         0.0,
         "the public electrical summary remains the documented prior-step summary"
     );
+}
+
+/// A charging EV is an ordinary load, so the same-step BMS observation
+/// includes its demand before any storage dispatch is re-evaluated.
+#[test]
+fn coordinated_bms_reevaluation_reads_charging_ev_load() {
+    let mut dwelling = build_zero_export_dwelling("coordinated-charging-ev-load");
+    add_constant_load(&mut dwelling, 2000.0);
+    add_charging_ev(&mut dwelling, 5000.0);
+    let observed_loads_w = Arc::new(Mutex::new(Vec::new()));
+    dwelling
+        .add_actor(Box::new(CurrentLoadObserver {
+            observed_loads_w: Arc::clone(&observed_loads_w),
+        }))
+        .expect("add load observer");
+
+    let result = dwelling.step().expect("coordinated charging-EV step");
+
+    assert_eq!(
+        *observed_loads_w.lock().expect("load observations lock"),
+        [7000.0],
+        "the BMS must see the 2 kW ordinary load plus the EV's 5 kW charging demand"
+    );
+    assert_eq!(result.net_electric_power_w, 7000.0);
 }
 
 /// A non-zero site limit binds exactly: the coordinated pipeline exports up

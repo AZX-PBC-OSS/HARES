@@ -193,7 +193,7 @@ pub(crate) fn plan_step(
         plan.ac_surplus_to_pack_ac_w = surplus_charge_cell / eta_c;
         plan.grid_to_pack_ac_w = utility_charge_cell / eta_c;
         recompute_derived(&mut plan, eff);
-        plan.withhold_dc_w = (charge_target - plan.cell_net_w).max(0.0);
+        plan.withhold_dc_w = (charge_target - plan.cell_net_w.max(0.0)).max(0.0);
         return plan;
     }
 
@@ -202,6 +202,14 @@ pub(crate) fn plan_step(
     // Step 1: PV DC -> shared inverter -> local AC load.
     plan.pv_to_load_dc_w = ((demand.min(s)) / eta_i).min(h_rem);
     h_rem -= plan.pv_to_load_dc_w;
+    // Only surplus left after local PV service is a self-consumption charge
+    // request. An explicit target already names its request; discharge has no
+    // charge request to withhold.
+    let charge_request = match intent {
+        BatteryIntent::Charge { cell_w, .. } => cell_w.max(0.0),
+        BatteryIntent::SelfConsumption { .. } => (h_rem * eta_dc).min(max_charge),
+        BatteryIntent::Discharge { .. } => 0.0,
+    };
 
     // Resolve the effective charge / discharge request. Self-consumption
     // charges from the PV surplus and discharges the residual load; an
@@ -250,9 +258,10 @@ pub(crate) fn plan_step(
     plan.pv_export_dc_w = pv_export_ac / eta_i;
     plan.site_curtail_dc_w = pv_hw_dc - plan.pv_export_dc_w;
 
-    // Step 5: pack -> remaining AC export (only when not charging, after the
-    // PV export has been reserved).
-    if discharge_cell > plan.pack_to_load_dc_w
+    // Step 5: pack -> remaining AC export only for an explicit discharge
+    // request, after reserving PV. Self-consumption stops at the local load.
+    if matches!(intent, BatteryIntent::Discharge { .. })
+        && discharge_cell > plan.pack_to_load_dc_w
         && allowances.battery_export_allowed
         && allowances.grid_export_allowed
     {
@@ -266,7 +275,9 @@ pub(crate) fn plan_step(
     }
 
     recompute_derived(&mut plan, eff);
-    plan.withhold_dc_w = (charge_target - plan.cell_net_w).max(0.0);
+    // Only accepted charge satisfies a charge request. A discharging plan
+    // has declined no charge, so its signed cell power is not withheld charge.
+    plan.withhold_dc_w = (charge_request - plan.cell_net_w.max(0.0)).max(0.0);
     plan
 }
 
@@ -639,6 +650,31 @@ mod tests {
     }
 
     #[test]
+    fn self_consumption_deficit_does_not_report_charge_withholding() {
+        let plan = plan_step(
+            1_000.0,
+            3_000.0,
+            10_000.0,
+            eff(),
+            cap(10_000.0, 10_000.0),
+            BatteryIntent::SelfConsumption { solar_only: false },
+            allowances(),
+            false,
+        );
+
+        assert!(plan.cell_net_w < 0.0, "the residual load discharges");
+        assert_eq!(
+            plan.pack_export_dc_w, 0.0,
+            "self-consumption balances the local load without exporting the pack: {plan:?}"
+        );
+        assert_eq!(
+            plan.withhold_dc_w, 0.0,
+            "PV consumed by the local load was never a charge request: {plan:?}"
+        );
+        assert_conserved(&plan);
+    }
+
+    #[test]
     fn combined_pv_and_grid_commit_withholds_only_beyond_the_pack_cap() {
         // 2 kW PV, pack accepts 3 kW cell, request 5 kW: PV covers 1.98 kW,
         // the grid covers the rest up to the cap, the excess is withheld.
@@ -676,6 +712,10 @@ mod tests {
         assert!((plan.pack_to_load_dc_w * eff().discharge - 3_000.0).abs() < 1e-9);
         assert!(plan.pack_export_dc_w > 0.0);
         assert!(plan.p_inv_ac_w < 0.0);
+        assert_eq!(
+            plan.withhold_dc_w, 0.0,
+            "discharge is not declined charge: {plan:?}"
+        );
         assert_conserved(&plan);
     }
 

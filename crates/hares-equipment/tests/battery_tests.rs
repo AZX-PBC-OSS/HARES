@@ -2225,6 +2225,40 @@ fn ac_battery_site_export_allowance_limits_only_export() {
 }
 
 #[test]
+fn ac_battery_site_export_allowance_lasts_only_one_step() {
+    let config = battery_config();
+    let env = base_env();
+    let mut bat = Battery::new(config.clone());
+    bat.init(&config, &env).expect("init");
+    bat.apply_control(&ControlSignal::PowerSetpoint {
+        active_power_w: -4_000.0,
+        reactive_power_var: None,
+        min_soc: None,
+        max_soc: None,
+    })
+    .expect("discharge setpoint");
+    bat.set_site_export_allowances(hares_equipment::EquipmentSiteExportAllowances {
+        max_ac_export_w: 0.0,
+        ..Default::default()
+    })
+    .expect("zero site allowance");
+
+    let mut capped = PortSlots::default();
+    bat.step(&env, Duration::from_secs(900), &mut capped)
+        .expect("capped step");
+    assert_eq!(capped.electrical.net_active_w(), 0.0);
+
+    let mut following = PortSlots::default();
+    bat.step(&env, Duration::from_secs(900), &mut following)
+        .expect("following step");
+    assert!(
+        (following.electrical.net_active_w() + 4_000.0).abs() < 1e-6,
+        "the one-step allowance must not suppress later discharge: {} W",
+        following.electrical.net_active_w()
+    );
+}
+
+#[test]
 fn ac_battery_local_net_bounds_discharge_to_the_metred_load() {
     // The coordinator's ZIP-adjusted local net (1.8 kW) caps the discharge,
     // not the raw 2 kW port load: the setpoint clamps to 1.8 kW and the raw
@@ -2317,6 +2351,41 @@ fn ac_battery_site_export_allowance_preserves_local_load_under_frequency() {
     assert!(
         (bat.telemetry().get("active_power_kw").expect("active") + 2_500.0).abs() < 1e-6,
         "frequency response preserves 2 kW local service plus the 500 W export allowance"
+    );
+}
+
+#[test]
+fn hybrid_site_export_allowances_last_only_one_step() {
+    let dc_pv = dc_pv_config();
+    let env = hybrid_env(&dc_pv, 0.0, false, None);
+    let mut bat = make_hybrid(dc_pv, None, &env);
+    bat.apply_control(&ControlSignal::PowerSetpoint {
+        active_power_w: -4_000.0,
+        reactive_power_var: None,
+        min_soc: None,
+        max_soc: None,
+    })
+    .expect("discharge setpoint");
+    bat.set_site_export_allowances(hares_equipment::EquipmentSiteExportAllowances {
+        max_ac_export_w: 0.0,
+        max_dc_pv_export_w: 0.0,
+        max_batt_discharge_export_w: 0.0,
+        local_net_w: None,
+    })
+    .expect("zero site allowances");
+
+    let mut capped = PortSlots::default();
+    bat.step(&env, Duration::from_secs(900), &mut capped)
+        .expect("capped step");
+    assert_eq!(capped.electrical.net_active_w(), 0.0);
+
+    let mut following = PortSlots::default();
+    bat.step(&env, Duration::from_secs(900), &mut following)
+        .expect("following step");
+    assert!(
+        (following.electrical.net_active_w() + 4_000.0).abs() < 1e-6,
+        "the one-step allowances must not suppress later discharge: {} W",
+        following.electrical.net_active_w()
     );
 }
 
