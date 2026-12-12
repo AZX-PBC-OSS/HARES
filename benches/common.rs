@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use chrono::Duration;
+use chrono::{Duration, FixedOffset, TimeZone};
 use hares_core::Dwelling;
 use hares_core::{DwellingConfig, SimulationConfig};
 
@@ -153,6 +153,62 @@ pub fn write_weather_epw(path: &PathBuf) {
     }
 
     fs::write(path, lines.join("\n")).expect("failed to write weather fixture");
+}
+
+/// The cz4a parity fixture's one-day run at one-minute steps with a CSV
+/// report at `output`: the diagnostics benchmark's config, shared with the
+/// bench_construction smoke test. `diagnostics` is the two arms' only
+/// difference, so the benchmark's delta is the diagnostics recording.
+pub fn cz4a_config(diagnostics: bool, output: &Path) -> DwellingConfig {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/parity/cz4a_ashp_hpwh");
+    let start = FixedOffset::east_opt(-7 * 3600)
+        .expect("offset")
+        .with_ymd_and_hms(2023, 1, 1, 0, 0, 0)
+        .single()
+        .expect("start");
+    DwellingConfig {
+        hpxml: InputSource::Path(fixture.join("building.xml")),
+        schedule: Some(InputSource::Path(fixture.join("schedule.csv"))),
+        weather: WeatherInput::Path(fixture.join("weather.epw")),
+        defaults: DefaultsSource::directory(repo_defaults_path()),
+        settings: DwellingSettings::new(
+            SimulationConfig {
+                grid: Default::default(),
+                max_memory_rows: None,
+                scenario_seed: None,
+                schedule_diversity: Default::default(),
+                start_time: start,
+                duration: Duration::hours(24),
+                time_res: Duration::minutes(1),
+                reports: vec![hares_input::ReportSpec {
+                    name: "file".to_string(),
+                    selection: hares_input::Selection::Verbosity(2),
+                    frequency: hares_input::Frequency::default(),
+                    destination: hares_input::Destination::Csv {
+                        path: output.to_path_buf(),
+                        overwrite: true,
+                    },
+                }],
+                diagnostics,
+                metrics: false,
+                output_chunk_size: 1024,
+                setpoint_deadband_c: None,
+                master_seed: 0,
+                civil_timezone: None,
+                site_location: hares_input::SiteLocationOverride::default(),
+                max_consecutive_step_failures: hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
+                health_policy: hares_input::HealthPolicy::default(),
+                first_hour_interpolation: hares_input::FirstHour::default(),
+                weather_year: hares_input::WeatherYear::default(),
+                warmup: hares_input::Warmup::Disabled,
+                strict_envelope_lut: false,
+            },
+            None,
+            1,
+            None,
+        ),
+    }
 }
 
 pub fn build_dwelling_config(
