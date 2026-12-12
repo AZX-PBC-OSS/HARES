@@ -164,7 +164,15 @@ use serde::{Deserialize, Serialize};
 /// per-step propagations from the ventilation equipment a restore lands
 /// between). Checkpoints written by v26 builds are rejected by the
 /// version gate.
-pub const CHECKPOINT_VERSION: u32 = 27;
+///
+/// v28: the electrical domain carries the per-bus and per-island-component
+/// breakdown of the last solve, and the per-bus switchover-unserved
+/// energy. The multi-bus model's between-steps reads (the per-bus
+/// telemetry and output columns, the switchover energy a transfer step
+/// booked) read this breakdown, and a restore without it handed them the
+/// rebuild's warm-up values. Checkpoints written by v27 builds are
+/// rejected by the version gate.
+pub const CHECKPOINT_VERSION: u32 = 28;
 
 /// One equipment's checkpointed state, identity-keyed.
 ///
@@ -314,7 +322,8 @@ pub struct ReportSection {
 
 /// The electrical domain's between-steps state: the aggregate solver's
 /// last solve (the net powers the observation's power fields and the
-/// telemetry's totals report) and the island imbalance the step's own
+/// telemetry's totals report), the per-bus breakdown the per-bus telemetry
+/// and output columns read, and the island imbalance the step's own
 /// accounting derived from that net.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ElectricalCheckpoint {
@@ -326,6 +335,37 @@ pub struct ElectricalCheckpoint {
     /// The surplus generation the island could not absorb at the restored
     /// step (would-be phantom export); 0.0 when not islanded.
     pub island_excess_w: f64,
+    /// The switchover-unserved energy (J) across every bus at the restored
+    /// step: active energy loads could not consume because an immediate
+    /// island transfer energized their bus for only part of the step.
+    pub switchover_unserved_energy_j: f64,
+    /// The per-bus breakdown of the restored step: the main bus first, then
+    /// each declared sub-bus in ascending id order. The aggregate sums
+    /// above are the sum of these entries.
+    pub buses: Vec<ElectricalBusCheckpoint>,
+    /// The per-island-component imbalance of the restored step, one entry
+    /// per topology component, all zero when no component is islanded. The
+    /// aggregate sums above are the sum of these entries.
+    pub island_components: Vec<ElectricalIslandCheckpoint>,
+}
+
+/// One bus's checkpointed electrical state.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ElectricalBusCheckpoint {
+    pub bus_id: hares_types::BusId,
+    pub net_active_w: f64,
+    pub net_reactive_var: f64,
+    pub switchover_unserved_energy_j: f64,
+    /// The island component this bus belongs to in the saved topology.
+    /// Bounds-checked against `island_components` on restore.
+    pub component_idx: Option<usize>,
+}
+
+/// One island component's checkpointed imbalance (W).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ElectricalIslandCheckpoint {
+    pub island_unserved_w: f64,
+    pub island_excess_w: f64,
 }
 
 impl DwellingCheckpoint {
@@ -333,8 +373,8 @@ impl DwellingCheckpoint {
     /// can carry non-finite floats before JSON serialization:
     /// `env_equipment_telemetry` (channels and non-finite latches),
     /// `env_equipment_core` (flows, state, and performance floats), and
-    /// `electrical` (`net_active_w`, `net_reactive_var`, `island_unserved_w`,
-    /// `island_excess_w`).
+    /// `electrical` (the aggregate fields and every nested per-bus and
+    /// per-island-component value).
     ///
     /// JSON has no `NaN` or `Infinity` representation, so `serde_json` encodes
     /// non-finite floats as `null`, which fails strict `f64` deserialization on
@@ -411,6 +451,34 @@ impl DwellingCheckpoint {
             "electrical.island_excess_w",
             self.electrical.island_excess_w,
         )?;
+        check_finite(
+            "electrical.switchover_unserved_energy_j",
+            self.electrical.switchover_unserved_energy_j,
+        )?;
+        for (i, bus) in self.electrical.buses.iter().enumerate() {
+            check_finite(
+                &format!("electrical.buses[{i}].net_active_w"),
+                bus.net_active_w,
+            )?;
+            check_finite(
+                &format!("electrical.buses[{i}].net_reactive_var"),
+                bus.net_reactive_var,
+            )?;
+            check_finite(
+                &format!("electrical.buses[{i}].switchover_unserved_energy_j"),
+                bus.switchover_unserved_energy_j,
+            )?;
+        }
+        for (i, component) in self.electrical.island_components.iter().enumerate() {
+            check_finite(
+                &format!("electrical.island_components[{i}].island_unserved_w"),
+                component.island_unserved_w,
+            )?;
+            check_finite(
+                &format!("electrical.island_components[{i}].island_excess_w"),
+                component.island_excess_w,
+            )?;
+        }
         Ok(())
     }
 
@@ -702,6 +770,9 @@ mod tests {
                 net_reactive_var: -12.25,
                 island_unserved_w: 850.0,
                 island_excess_w: 0.0,
+                switchover_unserved_energy_j: 0.0,
+                buses: Vec::new(),
+                island_components: Vec::new(),
             },
             health: crate::health::RunHealth {
                 port_rollbacks: 1,
@@ -770,9 +841,9 @@ mod tests {
     /// The checkpoint schema `PINNED_VERSION` reads, as the SHA-256 of
     /// [`type_schema_with`] over `DwellingCheckpoint`, its nested enums
     /// traced before the root so every variant is recorded.
-    const PINNED_VERSION: u32 = 27;
+    const PINNED_VERSION: u32 = 28;
     const PINNED_SCHEMA_SHA256: &str =
-        "edc7045b3281f020746ea2ff25eef954929e81e6c1ba6270c6bd325d8650ef78";
+        "ee76bf0fead34bbcc96efdb533a6fd2e1658dd20db516846fda27b344ce15436";
 
     /// The checkpoint's serde schema, including the embedded
     /// `ThermalSnapshot` and every type it nests, is the one pinned for the
@@ -911,6 +982,9 @@ mod tests {
                 net_reactive_var: 0.0,
                 island_unserved_w: 0.0,
                 island_excess_w: 0.0,
+                switchover_unserved_energy_j: 0.0,
+                buses: Vec::new(),
+                island_components: Vec::new(),
             },
             warnings: crate::dwelling::WarningLogSnapshot::default(),
         };
@@ -952,6 +1026,9 @@ mod tests {
                 net_reactive_var: 0.0,
                 island_unserved_w: 0.0,
                 island_excess_w: 0.0,
+                switchover_unserved_energy_j: 0.0,
+                buses: Vec::new(),
+                island_components: Vec::new(),
             },
             warnings: crate::dwelling::WarningLogSnapshot::default(),
         };
@@ -1156,6 +1233,9 @@ mod tests {
                 net_reactive_var: 0.0,
                 island_unserved_w: 0.0,
                 island_excess_w: 0.0,
+                switchover_unserved_energy_j: 0.0,
+                buses: Vec::new(),
+                island_components: Vec::new(),
             },
             warnings: crate::dwelling::WarningLogSnapshot::default(),
         };
@@ -1216,6 +1296,9 @@ mod tests {
                 net_reactive_var: 0.0,
                 island_unserved_w: 0.0,
                 island_excess_w: 0.0,
+                switchover_unserved_energy_j: 0.0,
+                buses: Vec::new(),
+                island_components: Vec::new(),
             },
             warnings: crate::dwelling::WarningLogSnapshot::default(),
         };
@@ -1696,6 +1779,9 @@ occupancy = 0.0
                 net_reactive_var: 0.0,
                 island_unserved_w: 0.0,
                 island_excess_w: 0.0,
+                switchover_unserved_energy_j: 0.0,
+                buses: Vec::new(),
+                island_components: Vec::new(),
             },
             warnings: crate::dwelling::WarningLogSnapshot::default(),
         };
@@ -1743,6 +1829,9 @@ occupancy = 0.0
                 net_reactive_var: 0.0,
                 island_unserved_w: 0.0,
                 island_excess_w: 0.0,
+                switchover_unserved_energy_j: 0.0,
+                buses: Vec::new(),
+                island_components: Vec::new(),
             },
             warnings: crate::dwelling::WarningLogSnapshot::default(),
         };

@@ -153,6 +153,45 @@ pub fn parse_end_use_electric_power_column_key(name: &str) -> Option<String> {
     EndUse::from_display(display).map(|end_use| end_use.as_str().to_string())
 }
 
+/// The per-bus column-name builders. A bus is named by its numeric id
+/// (`BusId::MAIN` is `Bus 0`), so the catalogue's conditional per-bus
+/// columns and the recording bindings that resolve them share one spelling
+/// and cannot drift.
+pub fn bus_net_active_power_column(bus: hares_types::BusId) -> String {
+    format!("Bus {} Net Active Power (kW)", bus.0)
+}
+
+/// The bus's net reactive power column name (`kVAR`).
+pub fn bus_net_reactive_power_column(bus: hares_types::BusId) -> String {
+    format!("Bus {} Net Reactive Power (kVAR)", bus.0)
+}
+
+/// The bus's voltage column name (per unit).
+pub fn bus_voltage_column(bus: hares_types::BusId) -> String {
+    format!("Bus {} Voltage (pu)", bus.0)
+}
+
+/// The bus's energization flag column name.
+pub fn bus_energized_column(bus: hares_types::BusId) -> String {
+    format!("Bus {} Energized (bool)", bus.0)
+}
+
+/// The bus's switchover-unserved energy column name (joules).
+pub fn bus_switchover_unserved_energy_column(bus: hares_types::BusId) -> String {
+    format!("Bus {} Switchover Unserved Energy (J)", bus.0)
+}
+
+/// The per-island-component column-name builders, named by component index.
+/// The component's unserved-load column name (watts).
+pub fn island_component_unserved_power_column(component: usize) -> String {
+    format!("Island Component {component} Unserved Power (W)")
+}
+
+/// The component's excess-generation column name (watts).
+pub fn island_component_excess_power_column(component: usize) -> String {
+    format!("Island Component {component} Excess Power (W)")
+}
+
 /// Whether `name` is a **reserved** output column — one the schema emits
 /// independently of any equipment instance, whose name nevertheless sits
 /// verbatim in the per-equipment `{name} {suffix}` namespace.

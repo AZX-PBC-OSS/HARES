@@ -133,6 +133,35 @@ impl Dwelling {
                 net_reactive_var: self.electrical_solver.net_reactive_var(),
                 island_unserved_w: self.island_unserved_w,
                 island_excess_w: self.island_excess_w,
+                switchover_unserved_energy_j: self.electrical_solver.switchover_unserved_energy_j(),
+                buses: self
+                    .roster
+                    .bus_topology
+                    .buses()
+                    .iter()
+                    .map(|&bus| crate::checkpoint::ElectricalBusCheckpoint {
+                        bus_id: bus,
+                        net_active_w: self.electrical_solver.bus_net_active_w(bus),
+                        net_reactive_var: self.electrical_solver.bus_net_reactive_var(bus),
+                        switchover_unserved_energy_j: self
+                            .electrical_solver
+                            .bus_switchover_unserved_energy_j(bus),
+                        component_idx: self.roster.bus_topology.component_of(bus).map(usize::from),
+                    })
+                    .collect(),
+                island_components: (0..usize::from(self.roster.bus_topology.component_count()))
+                    .map(|i| {
+                        let (unserved_w, excess_w) = self
+                            .island_component_imbalance
+                            .get(i)
+                            .copied()
+                            .unwrap_or((0.0, 0.0));
+                        crate::checkpoint::ElectricalIslandCheckpoint {
+                            island_unserved_w: unserved_w,
+                            island_excess_w: excess_w,
+                        }
+                    })
+                    .collect(),
             },
             warnings: self.warnings.snapshot(),
         };
@@ -164,6 +193,7 @@ impl Dwelling {
         // field's doc carries the full proof). A restored step therefore
         // cannot read a rank from the pre-restore run.
         self.validate_building_state(&cp)?;
+        self.validate_electrical_checkpoint(&cp)?;
         // The run-surface sections validate against this dwelling before
         // anything changes: a report the dwelling cannot resume, a
         // section without its live counterpart (or the reverse), a metrics
@@ -260,14 +290,38 @@ impl Dwelling {
         }
         self.health = cp.health;
         // The electrical domain's between-steps state continues the written
-        // run's: the aggregate solver's last solve and the island imbalance
-        // the step's accounting derived from it (the observation's power
-        // fields, the telemetry's totals and island fields, the Python env
-        // dict) are the saved run's, not the rebuild's warm-up's.
-        self.electrical_solver
-            .restore_net(cp.electrical.net_active_w, cp.electrical.net_reactive_var);
+        // run's: the aggregate solver's last solve, its per-bus breakdown
+        // (the per-bus telemetry and output columns), the switchover energy a
+        // transfer step booked, and the island imbalance the step's
+        // accounting derived from it (the observation's power fields, the
+        // telemetry's totals and island fields, the Python env dict) are the
+        // saved run's, not the rebuild's warm-up's.
+        let bus_states: Vec<hares_envelope::BusElectricalState> = cp
+            .electrical
+            .buses
+            .iter()
+            .map(|bus| hares_envelope::BusElectricalState {
+                bus_id: bus.bus_id,
+                net_active_w: bus.net_active_w,
+                net_reactive_var: bus.net_reactive_var,
+                switchover_unserved_energy_j: bus.switchover_unserved_energy_j,
+            })
+            .collect();
+        self.electrical_solver.restore_state(
+            cp.electrical.net_active_w,
+            cp.electrical.net_reactive_var,
+            cp.electrical.switchover_unserved_energy_j,
+            &bus_states,
+        );
         self.island_unserved_w = cp.electrical.island_unserved_w;
         self.island_excess_w = cp.electrical.island_excess_w;
+        self.island_component_imbalance.clear();
+        self.island_component_imbalance.extend(
+            cp.electrical
+                .island_components
+                .iter()
+                .map(|c| (c.island_unserved_w, c.island_excess_w)),
+        );
         self.warnings.restore(cp.warnings.clone());
 
         // Restore the checkpoint's actor-facing equipment snapshots directly:
@@ -571,6 +625,148 @@ impl Dwelling {
         }
         FluidSolver::validate_payload(&cp.fluid_states)
             .map_err(|err| HaresError::Envelope(format!("restore fluid state failed: {err}")))
+    }
+
+    /// Validates the checkpoint's electrical section against this dwelling's
+    /// topology and aggregate identities before anything mutates: the bus
+    /// ids must be exactly the topology's buses (main first, then ascending
+    /// non-main), every value finite, every `component_idx` in bounds, and
+    /// the per-bus and per-component sums must reproduce the section's
+    /// aggregate fields. A mismatch (a corrupted or foreign checkpoint) is a
+    /// typed error leaving the dwelling unchanged.
+    fn validate_electrical_checkpoint(&self, cp: &DwellingCheckpoint) -> Result<()> {
+        let electrical = &cp.electrical;
+        let topology = &self.roster.bus_topology;
+        let expected_buses = topology.buses();
+        let component_count = usize::from(topology.component_count());
+
+        if electrical.buses.len() != expected_buses.len() {
+            return Err(HaresError::Io(format!(
+                "checkpoint electrical bus count mismatch: checkpoint has {} buses, \
+                 dwelling topology has {} buses",
+                electrical.buses.len(),
+                expected_buses.len()
+            )));
+        }
+        if electrical.island_components.len() != component_count {
+            return Err(HaresError::Io(format!(
+                "checkpoint island component count mismatch: checkpoint has {}, dwelling \
+                 topology has {component_count}",
+                electrical.island_components.len()
+            )));
+        }
+
+        let check_finite = |section: &str, value: f64| -> Result<()> {
+            if !value.is_finite() {
+                return Err(HaresError::Io(format!(
+                    "checkpoint {section} has non-finite value {value}"
+                )));
+            }
+            Ok(())
+        };
+        check_finite("electrical.net_active_w", electrical.net_active_w)?;
+        check_finite("electrical.net_reactive_var", electrical.net_reactive_var)?;
+        check_finite("electrical.island_unserved_w", electrical.island_unserved_w)?;
+        check_finite("electrical.island_excess_w", electrical.island_excess_w)?;
+        check_finite(
+            "electrical.switchover_unserved_energy_j",
+            electrical.switchover_unserved_energy_j,
+        )?;
+
+        for (i, (entry, &expected)) in electrical.buses.iter().zip(expected_buses).enumerate() {
+            if entry.bus_id != expected {
+                return Err(HaresError::Io(format!(
+                    "checkpoint electrical bus {i} mismatch: checkpoint bus_id={}, dwelling \
+                     topology bus_id={expected}",
+                    entry.bus_id
+                )));
+            }
+            if let Some(idx) = entry.component_idx
+                && idx >= component_count
+            {
+                return Err(HaresError::Io(format!(
+                    "checkpoint electrical bus {} component_idx {idx} is out of bounds for \
+                     {component_count} components",
+                    entry.bus_id
+                )));
+            }
+            check_finite(
+                &format!("electrical.buses[{i}].net_active_w"),
+                entry.net_active_w,
+            )?;
+            check_finite(
+                &format!("electrical.buses[{i}].net_reactive_var"),
+                entry.net_reactive_var,
+            )?;
+            check_finite(
+                &format!("electrical.buses[{i}].switchover_unserved_energy_j"),
+                entry.switchover_unserved_energy_j,
+            )?;
+        }
+        for (i, component) in electrical.island_components.iter().enumerate() {
+            check_finite(
+                &format!("electrical.island_components[{i}].island_unserved_w"),
+                component.island_unserved_w,
+            )?;
+            check_finite(
+                &format!("electrical.island_components[{i}].island_excess_w"),
+                component.island_excess_w,
+            )?;
+        }
+
+        // Aggregate sum identities: the per-bus and per-component breakdowns
+        // must reproduce the section's aggregates. Floating-point association
+        // differs between the per-bus sum and the solver's accumulation, so
+        // the check is tolerant at the same scale the step's own electrical
+        // consistency check uses.
+        let close = |section: &str, sum: f64, aggregate: f64| -> Result<()> {
+            let tolerance = 0.001_f64.max(1e-6 * aggregate.abs());
+            if (sum - aggregate).abs() > tolerance {
+                return Err(HaresError::Io(format!(
+                    "checkpoint {section} aggregate mismatch: breakdown sums to {sum}, \
+                     aggregate field is {aggregate}"
+                )));
+            }
+            Ok(())
+        };
+        close(
+            "electrical.net_active_w",
+            electrical.buses.iter().map(|b| b.net_active_w).sum(),
+            electrical.net_active_w,
+        )?;
+        close(
+            "electrical.net_reactive_var",
+            electrical.buses.iter().map(|b| b.net_reactive_var).sum(),
+            electrical.net_reactive_var,
+        )?;
+        close(
+            "electrical.switchover_unserved_energy_j",
+            electrical
+                .buses
+                .iter()
+                .map(|b| b.switchover_unserved_energy_j)
+                .sum(),
+            electrical.switchover_unserved_energy_j,
+        )?;
+        close(
+            "electrical.island_unserved_w",
+            electrical
+                .island_components
+                .iter()
+                .map(|c| c.island_unserved_w)
+                .sum(),
+            electrical.island_unserved_w,
+        )?;
+        close(
+            "electrical.island_excess_w",
+            electrical
+                .island_components
+                .iter()
+                .map(|c| c.island_excess_w)
+                .sum(),
+            electrical.island_excess_w,
+        )?;
+        Ok(())
     }
 
     /// Applies the building physics part of a checkpoint that

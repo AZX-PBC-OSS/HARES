@@ -68,6 +68,20 @@ pub struct ElectricalSolverConfig {
     pub nominal_voltage_pu: f64,
 }
 
+/// One bus's solved electrical state, retained from the last `resolve` so
+/// the between-steps reads (per-bus telemetry and output columns, the
+/// checkpoint) continue the solved step instead of the cleared port
+/// accumulators. The main bus is always present first.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BusElectricalState {
+    pub bus_id: BusId,
+    pub net_active_w: f64,
+    pub net_reactive_var: f64,
+    /// The switchover-unserved energy (J) this bus contributed to the last
+    /// solve.
+    pub switchover_unserved_energy_j: f64,
+}
+
 impl Default for ElectricalSolverConfig {
     fn default() -> Self {
         Self {
@@ -87,8 +101,10 @@ pub struct ElectricalSolver {
     net_active_w: f64,
     net_reactive_var: f64,
     switchover_unserved_energy_j: f64,
-    main_switchover_unserved_energy_j: f64,
-    sub_bus_switchover_unserved_energy_j: Vec<(BusId, f64)>,
+    /// The last solve's per-bus state: the main bus first, then each
+    /// declared sub-bus in port order. Reused in place, so a steady-state
+    /// solve allocates nothing.
+    buses: Vec<BusElectricalState>,
 }
 
 impl ElectricalSolver {
@@ -103,8 +119,7 @@ impl ElectricalSolver {
             net_active_w: 0.0,
             net_reactive_var: 0.0,
             switchover_unserved_energy_j: 0.0,
-            main_switchover_unserved_energy_j: 0.0,
-            sub_bus_switchover_unserved_energy_j: Vec::new(),
+            buses: Vec::new(),
         })
     }
 
@@ -140,10 +155,58 @@ impl ElectricalSolver {
 
     /// Restores the last solve's nets from a checkpoint: the between-steps
     /// reads (the observation's power fields, the telemetry's totals)
-    /// continue the saved run's instead of the rebuild's warm-up's.
-    pub fn restore_net(&mut self, net_active_w: f64, net_reactive_var: f64) {
+    /// continue the saved run's instead of the rebuild's warm-up's. The
+    /// per-bus state restores beside them so the per-bus telemetry and
+    /// output columns and the next checkpoint continue the saved run's.
+    pub fn restore_state(
+        &mut self,
+        net_active_w: f64,
+        net_reactive_var: f64,
+        switchover_unserved_energy_j: f64,
+        buses: &[BusElectricalState],
+    ) {
         self.net_active_w = net_active_w;
         self.net_reactive_var = net_reactive_var;
+        self.switchover_unserved_energy_j = switchover_unserved_energy_j;
+        self.buses.clear();
+        self.buses.extend_from_slice(buses);
+    }
+
+    /// Drops retained buses that left the roster and recomputes the
+    /// aggregates from the surviving per-bus states. When every retained
+    /// bus remains, returns without any floating-point work, preserving the
+    /// last solve on bits; otherwise the aggregate cannot keep a bus the
+    /// current topology no longer carries.
+    pub fn retain_buses(&mut self, buses: &[BusId]) {
+        if self.buses.iter().all(|state| buses.contains(&state.bus_id)) {
+            return;
+        }
+        self.buses.retain(|state| buses.contains(&state.bus_id));
+        self.net_active_w = self.buses.iter().map(|state| state.net_active_w).sum();
+        self.net_reactive_var = self.buses.iter().map(|state| state.net_reactive_var).sum();
+        self.switchover_unserved_energy_j = self
+            .buses
+            .iter()
+            .map(|state| state.switchover_unserved_energy_j)
+            .sum();
+    }
+
+    /// The last solve's net active power on `bus` (W), or 0.0 for a bus the
+    /// solve did not cover.
+    #[must_use]
+    pub fn bus_net_active_w(&self, bus_id: BusId) -> f64 {
+        self.bus_state(bus_id).map_or(0.0, |s| s.net_active_w)
+    }
+
+    /// The last solve's net reactive power on `bus` (var), or 0.0 for a bus
+    /// the solve did not cover.
+    #[must_use]
+    pub fn bus_net_reactive_var(&self, bus_id: BusId) -> f64 {
+        self.bus_state(bus_id).map_or(0.0, |s| s.net_reactive_var)
+    }
+
+    fn bus_state(&self, bus_id: BusId) -> Option<&BusElectricalState> {
+        self.buses.iter().find(|state| state.bus_id == bus_id)
     }
 
     /// The switchover-unserved energy one bus contributed to the most
@@ -151,13 +214,8 @@ impl ElectricalSolver {
     /// telemetry after the step's port accumulators have been cleared.
     #[must_use]
     pub fn bus_switchover_unserved_energy_j(&self, bus_id: BusId) -> f64 {
-        if bus_id == BusId::MAIN {
-            return self.main_switchover_unserved_energy_j;
-        }
-        self.sub_bus_switchover_unserved_energy_j
-            .iter()
-            .find_map(|&(id, energy_j)| (id == bus_id).then_some(energy_j))
-            .unwrap_or(0.0)
+        self.bus_state(bus_id)
+            .map_or(0.0, |s| s.switchover_unserved_energy_j)
     }
 
     /// Returns the ZIP load scale factor for the given per-unit voltage.
@@ -245,21 +303,31 @@ impl DomainSolver for ElectricalSolver {
         // The main bus is the single-bus fast path: with no sub-buses the
         // result is bit-identical to the pre-sub-bus solver (one multiply,
         // one add, the raw reactive sum).
-        let mut p_load_adj = ports.electrical.load_power_w * load_scale;
-        let mut p_gen = ports.electrical.generation_power_w;
-        let mut p_reactive = ports.electrical.reactive_power_var;
-        self.main_switchover_unserved_energy_j = if ports.electrical.switchover_unserved_w == 0.0 {
+        let main_load_adj = ports.electrical.load_power_w * load_scale;
+        let main_gen = ports.electrical.generation_power_w;
+        let main_reactive = ports.electrical.reactive_power_var;
+        let main_unserved_j = if ports.electrical.switchover_unserved_w == 0.0 {
             0.0
         } else {
             ports.electrical.switchover_unserved_w * load_scale * dt_s
         };
-        let mut unserved_j = self.main_switchover_unserved_energy_j;
-        self.sub_bus_switchover_unserved_energy_j.clear();
+        self.buses.clear();
+        self.buses.push(BusElectricalState {
+            bus_id: BusId::MAIN,
+            net_active_w: main_load_adj + main_gen,
+            net_reactive_var: main_reactive,
+            switchover_unserved_energy_j: main_unserved_j,
+        });
+        let mut p_load_adj = main_load_adj;
+        let mut p_gen = main_gen;
+        let mut p_reactive = main_reactive;
+        let mut unserved_j = main_unserved_j;
         if !ports.electrical_sub_buses.is_empty() {
             for sub in &ports.electrical_sub_buses {
                 let acc = &sub.electrical;
                 let bus_scale = self.bus_load_scale(&env.grid, sub.bus_id);
-                p_load_adj += acc.load_power_w * bus_scale;
+                let sub_load_adj = acc.load_power_w * bus_scale;
+                p_load_adj += sub_load_adj;
                 p_gen += acc.generation_power_w;
                 p_reactive += acc.reactive_power_var;
                 let bus_unserved_j = if acc.switchover_unserved_w == 0.0 {
@@ -267,8 +335,12 @@ impl DomainSolver for ElectricalSolver {
                 } else {
                     acc.switchover_unserved_w * bus_scale * dt_s
                 };
-                self.sub_bus_switchover_unserved_energy_j
-                    .push((sub.bus_id, bus_unserved_j));
+                self.buses.push(BusElectricalState {
+                    bus_id: sub.bus_id,
+                    net_active_w: sub_load_adj + acc.generation_power_w,
+                    net_reactive_var: acc.reactive_power_var,
+                    switchover_unserved_energy_j: bus_unserved_j,
+                });
                 unserved_j += bus_unserved_j;
             }
         }

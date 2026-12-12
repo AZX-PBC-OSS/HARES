@@ -1426,6 +1426,8 @@ impl Dwelling {
         equipment: &[&dyn Equipment],
         actors: &[&dyn Actor],
         zones: Vec<(ZoneId, String)>,
+        buses: &[BusId],
+        island_component_count: usize,
     ) -> CatalogueInput {
         let equipment_input = equipment
             .iter()
@@ -1454,6 +1456,11 @@ impl Dwelling {
             equipment: equipment_input,
             zones,
             actors: actor_input,
+            buses: buses.to_vec(),
+            island_component_count,
+            has_immediate_transfer: equipment
+                .iter()
+                .any(|eq| eq.island_transfer().is_immediate()),
         }
     }
 
@@ -1571,15 +1578,27 @@ impl Dwelling {
             Self::validate_actor_telemetry(actor)?;
         }
 
+        // The roster-frozen bus topology: every fallible placement rule is
+        // decided here, before the catalogue and before the change commits,
+        // so a rejected topology leaves the dwelling exactly as it was and
+        // the catalogue's conditional per-bus columns know the declared
+        // buses.
+        let topology = bus_topology::build(equipment, &self.warned_empty_backed_buses)?;
+
         // The catalogue merges every source's typed declarations. Built at
         // every plan point (assembly, and again on an equipment mutation or
         // actor registration), readable from build on, before the first
         // step; a duplicate name or a contradicting aggregation fails the
         // change here.
         let catalogue = Arc::new(
-            build_catalogue(&Self::catalogue_input(equipment, actors, self.zone_names())).map_err(
-                |err| HaresError::InvalidState(format!("output variable catalogue: {err}")),
-            )?,
+            build_catalogue(&Self::catalogue_input(
+                equipment,
+                actors,
+                self.zone_names(),
+                topology.topology.buses(),
+                usize::from(topology.topology.component_count()),
+            ))
+            .map_err(|err| HaresError::InvalidState(format!("output variable catalogue: {err}")))?,
         );
 
         let output = if self.reports.is_empty() && !self.sim_config.metrics {
@@ -1595,7 +1614,7 @@ impl Dwelling {
             )
             == 0
         {
-            self.plan_fresh_schema(equipment, actors, &catalogue)?
+            self.plan_fresh_schema(equipment, actors, &catalogue, &topology.topology)?
         } else {
             // The freeze-time column index of the frozen union schema, the
             // one index the rebuilt bindings resolve against (the zone
@@ -1608,6 +1627,8 @@ impl Dwelling {
                     equipment,
                     &actor_telemetry_views(actors),
                     &self.roster.expected_columns,
+                    topology.topology.buses(),
+                    usize::from(topology.topology.component_count()),
                 )?,
             }))
         };
@@ -1656,7 +1677,8 @@ impl Dwelling {
         // The roster-frozen bus topology: every fallible placement rule is
         // decided here, before the change commits, so a rejected topology
         // leaves the dwelling exactly as it was.
-        let topology = bus_topology::build(equipment, &self.warned_empty_backed_buses)?;
+        // (Built above, before the catalogue: it decides the conditional
+        // per-bus columns.)
 
         Ok(RosterPlan {
             equipment_id_by_name,
@@ -1693,6 +1715,7 @@ impl Dwelling {
         equipment: &[&dyn Equipment],
         actors: &[&dyn Actor],
         catalogue: &Catalogue,
+        topology: &bus_topology::BusTopology,
     ) -> Result<OutputCachesPlan> {
         // Every report's selection resolves against the catalogue first:
         // the variables each report records, in its own column order. The
@@ -1827,6 +1850,8 @@ impl Dwelling {
             equipment,
             &actor_telemetry_views(actors),
             &expected_columns,
+            topology.buses(),
+            usize::from(topology.component_count()),
         )?;
         let envelope_columns = build_envelope_columns(&column_index);
 
@@ -1962,6 +1987,13 @@ impl Dwelling {
         self.roster.has_immediate_transfer = plan.has_immediate_transfer;
         self.roster.has_sub_buses = plan.bus_topology.has_sub_buses();
         self.roster.bus_topology = plan.bus_topology;
+        // The retained solve and its component breakdown must describe the
+        // same topology a checkpoint writes. A departed bus cannot remain
+        // in the aggregate while its per-bus entry is gone; unchanged bus
+        // sets keep the previous solve on bits.
+        self.electrical_solver
+            .retain_buses(self.roster.bus_topology.buses());
+        super::step_pipeline::refresh_island_component_imbalance(self);
         self.warned_empty_backed_buses = plan.warned_empty_backed_buses;
         for warning in plan.empty_backed_bus_warnings {
             self.warnings.push_warning(warning);

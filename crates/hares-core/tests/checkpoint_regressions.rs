@@ -12,11 +12,14 @@ use arrow::compute::concat_batches;
 use chrono::{Duration, FixedOffset, TimeZone};
 use hares_core::{Dwelling, DwellingCheckpoint, DwellingConfig, SimulationConfig};
 use hares_equipment::EvConfig;
+use hares_equipment::battery::Battery;
 use hares_equipment::config::ConfigValue;
 use hares_equipment::ev::Ev;
 use hares_equipment::scheduled_load::ScheduledLoad;
-use hares_equipment::{Equipment, EquipmentConfig};
-use hares_types::{AmbientLocation, AmbientOtherSpaceTemps, EndUse, EquipmentId, ZoneState};
+use hares_equipment::{BatteryConfig, Equipment, EquipmentConfig};
+use hares_types::{
+    AmbientLocation, AmbientOtherSpaceTemps, BusId, EndUse, EquipmentId, IslandTransfer, ZoneState,
+};
 
 /// Write a minimal synthetic-TOML dwelling (no equipment, just envelope).
 fn write_minimal_toml(path: &Path) {
@@ -1467,7 +1470,7 @@ fn hybrid_checkpoint_dwelling() -> Dwelling {
 }
 
 /// The hybrid battery's v5 state (soiling and SOC included) round-trips
-/// inside `DwellingCheckpoint` v27 bit-identically, and the resumed run
+/// inside `DwellingCheckpoint` v28 bit-identically, and the resumed run
 /// continues bit-for-bit with the interrupted one.
 #[test]
 fn hybrid_battery_checkpoint_round_trips_bit_identically() {
@@ -1521,6 +1524,346 @@ fn hybrid_battery_checkpoint_round_trips_bit_identically() {
         assert_eq!(
             a_soiling, b_soiling,
             "post-restore step {step}: soiling ratio differs"
+        );
+    }
+}
+
+/// A constant-power scheduled load of `watts` on `bus`.
+fn add_scheduled_load(dwelling: &mut Dwelling, name: &str, watts: f64, bus: BusId) {
+    let env = dwelling.latest_env().clone();
+    let mut raw: HashMap<String, ConfigValue> = HashMap::new();
+    raw.insert("power_schedule_source".to_string(), "constant".into());
+    raw.insert("power_constant_w".to_string(), watts.into());
+    raw.insert("sensible_gain_fraction".to_string(), 0.5.into());
+    raw.insert("zone_id".to_string(), 1.0.into());
+    let mut config = EquipmentConfig::raw(name.to_string(), "ScheduledLoad".to_string(), raw);
+    config.electrical_bus_id = bus;
+    let mut eq = ScheduledLoad::new(config.clone(), EndUse::LIGHTING, "ScheduledLoad");
+    eq.init(&config, &env).expect("init ScheduledLoad");
+    dwelling
+        .add_equipment(Box::new(eq))
+        .expect("add_equipment must succeed");
+}
+
+/// A multi-bus dwelling: a main-bus load, a sub-bus load, and an inline
+/// battery backing the sub-bus with the given island transfer.
+fn build_multi_bus_dwelling(dir: &Path, island_transfer: IslandTransfer) -> Dwelling {
+    let (_toml, mut dwelling) = build_dwelling_with_base_load(dir);
+    add_scheduled_load(&mut dwelling, "SubLoad", 1500.0, BusId(1));
+
+    let config = BatteryConfig {
+        backed_buses: Some(vec![BusId(1)]),
+        equipment_id: None,
+        zone_id: None,
+        capacity_j: 10.0 * 3.6e6,
+        max_charge_w: 5000.0,
+        max_discharge_w: 5000.0,
+        n_series: None,
+        n_parallel: None,
+        ah_cell: None,
+        v_cell: None,
+        cell_resistance_ohm: None,
+        pack_voltage_v: None,
+        chemistry: None,
+        standby_power_w: Some(0.0),
+        self_discharge_pct_per_day: None,
+        min_soc: Some(0.1),
+        max_soc: None,
+        initial_soc: Some(0.6),
+        initial_cell_temp_c: None,
+        import_limit_w: None,
+        export_limit_w: None,
+        dc_pv: None,
+        inverter_ac_limit_w: None,
+        dc_dc_efficiency: None,
+        heater_power_w: None,
+        heater_threshold_c: None,
+        min_discharge_temp_c: None,
+        full_power_temp_c: None,
+        min_charge_temp_c: None,
+        cell_thermal_mass_j_per_k: None,
+        cell_ua_w_per_k: None,
+        inverter_efficiency: None,
+        charge_efficiency: None,
+        discharge_efficiency: None,
+        bms_mode: None,
+        grid_export_rule: None,
+        power_factor: None,
+        inverter_capacity_va: None,
+        grid_forming: None,
+        min_dwell_steps: 0,
+        der_1547: None,
+        bypass_mode: false,
+        pass_through_limit_w: None,
+        bypass_efficiency: None,
+        bypass_charge_limit_w: None,
+        island_transfer,
+    };
+    let mut config =
+        EquipmentConfig::from_typed("SubBattery".to_string(), "Battery".to_string(), config)
+            .expect("battery config");
+    config.electrical_bus_id = BusId(1);
+    let env = dwelling.latest_env().clone();
+    let mut bat = Battery::new(config.clone());
+    bat.init(&config, &env).expect("init Battery");
+    dwelling
+        .add_equipment(Box::new(bat))
+        .expect("add_equipment must succeed");
+    dwelling
+}
+
+/// A building-only restore keeps the new segment's freshly built equipment,
+/// so the prior segment's electrical topology is not a compatibility gate.
+#[test]
+fn building_state_restore_keeps_the_new_segments_electrical_topology() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let transfer = IslandTransfer::immediate(20.0).expect("valid transfer");
+    let mut donor = build_multi_bus_dwelling(dir.path(), transfer);
+    donor.step().expect("donor step");
+    let checkpoint = donor.save_checkpoint().expect("save checkpoint");
+
+    let (_toml, mut restored) = build_dwelling_with_base_load(dir.path());
+    restored
+        .restore_building_state(&checkpoint)
+        .expect("the building state restores without adopting the old electrical roster");
+    assert_eq!(
+        restored
+            .equipment()
+            .iter()
+            .map(|equipment| equipment.descriptor().name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["BaseLoad"],
+        "the new segment keeps its own single-bus equipment"
+    );
+    assert_eq!(
+        restored
+            .save_checkpoint()
+            .expect("save the restored segment")
+            .electrical
+            .buses
+            .iter()
+            .map(|bus| bus.bus_id)
+            .collect::<Vec<_>>(),
+        vec![BusId::MAIN],
+        "the restored segment still checkpoints its own topology"
+    );
+}
+
+/// Saves and resumes a multi-bus UPS + `Immediate` switchover dwelling mid
+/// outage: the restored dwelling's per-bus switchover state and aggregate
+/// imbalance equal the written run's, and the next step continues on bits.
+#[test]
+fn multi_bus_checkpoint_restores_per_bus_switchover_state() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let transfer = IslandTransfer::immediate(20.0).expect("valid transfer");
+    let mut donor = build_multi_bus_dwelling(dir.path(), transfer);
+    donor.step().expect("utility-up step");
+    donor.set_grid_voltage(0.0).expect("outage");
+    donor.step().expect("outage transfer step");
+
+    let donor_telem = donor.telemetry().expect("telemetry");
+    assert!(
+        donor_telem.switchover_unserved_energy_j > 0.0,
+        "fixture: the transfer step books switchover energy"
+    );
+    let checkpoint = donor.save_checkpoint().expect("save checkpoint");
+    assert_eq!(
+        checkpoint.electrical.buses.first().map(|bus| bus.bus_id),
+        Some(BusId::MAIN),
+        "the per-bus checkpoint carries the main bus first"
+    );
+    assert!(
+        checkpoint
+            .electrical
+            .buses
+            .iter()
+            .any(|bus| bus.bus_id == BusId(1)),
+        "the per-bus checkpoint carries the sub-bus"
+    );
+    assert!(
+        checkpoint.electrical.switchover_unserved_energy_j > 0.0,
+        "the checkpoint carries the transfer's switchover energy"
+    );
+    assert!(
+        !checkpoint.electrical.island_components.is_empty(),
+        "the checkpoint carries the per-component imbalance"
+    );
+
+    let mut restored = build_multi_bus_dwelling(dir.path(), transfer);
+    // The grid input is run configuration, not checkpoint state: the
+    // scenario re-applies the outage before restoring, so the resumed run's
+    // first step reads the same grid it is restored into.
+    restored.set_grid_voltage(0.0).expect("outage");
+    let expected_electrical = checkpoint.electrical.clone();
+    restored.load_checkpoint(checkpoint).expect("restore");
+    let restored_telem = restored.telemetry().expect("telemetry");
+    assert_eq!(
+        restored_telem.switchover_unserved_energy_j, donor_telem.switchover_unserved_energy_j,
+        "the aggregate switchover energy restores on bits"
+    );
+    assert_eq!(
+        restored_telem.island_unserved_w, donor_telem.island_unserved_w,
+        "the island imbalance restores"
+    );
+    for bus in [BusId::MAIN, BusId(1)] {
+        let donor_bus = donor_telem
+            .bus_telemetry
+            .iter()
+            .find(|entry| entry.bus_id == bus)
+            .expect("the donor reports the bus");
+        let restored_bus = restored_telem
+            .bus_telemetry
+            .iter()
+            .find(|entry| entry.bus_id == bus)
+            .expect("the restored dwelling reports the bus");
+        assert_eq!(
+            restored_bus.switchover_unserved_energy_j, donor_bus.switchover_unserved_energy_j,
+            "bus {bus} switchover energy restores on bits"
+        );
+    }
+
+    // The restored per-bus and per-component state is the written run's: a
+    // save taken immediately after the restore reproduces the donor's
+    // checkpoint section field for field.
+    assert_eq!(
+        restored.save_checkpoint().expect("re-save").electrical,
+        expected_electrical,
+        "the restored electrical section round-trips"
+    );
+
+    // The next step continues the donor's on bits: the restored grid state
+    // (the outage) and the per-bus solver state drive the same island
+    // formation the uninterrupted run reached.
+    donor.step().expect("donor island step");
+    restored.step().expect("restored island step");
+    assert_eq!(
+        restored.telemetry().expect("telemetry"),
+        donor.telemetry().expect("telemetry"),
+        "the first post-restore step matches the uninterrupted run"
+    );
+}
+
+/// A checkpoint taken after a roster change that removes a sub-bus carries
+/// the current topology's electrical state and restores before the next
+/// step, just as a checkpoint taken after an ordinary equipment removal
+/// does on a single-bus dwelling.
+#[test]
+fn checkpoint_after_removing_a_sub_bus_restores_into_the_current_topology() {
+    for outage in [false, true] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let transfer = IslandTransfer::immediate(20.0).expect("valid transfer");
+        let mut written = build_multi_bus_dwelling(dir.path(), transfer);
+        let mut restored = build_multi_bus_dwelling(dir.path(), transfer);
+        written.step().expect("written utility-up step");
+        restored.step().expect("restored utility-up step");
+        if outage {
+            written.set_grid_voltage(0.0).expect("written outage");
+            restored.set_grid_voltage(0.0).expect("restored outage");
+            written.step().expect("written transfer step");
+            restored.step().expect("restored transfer step");
+        }
+
+        for dwelling in [&mut written, &mut restored] {
+            dwelling
+                .remove_equipment("SubLoad")
+                .expect("remove the only sub-bus load");
+            dwelling
+                .remove_equipment("SubBattery")
+                .expect("remove the only sub-bus source");
+        }
+
+        let checkpoint = written.save_checkpoint().expect("save after removal");
+        assert_eq!(
+            checkpoint
+                .electrical
+                .buses
+                .iter()
+                .map(|bus| bus.bus_id)
+                .collect::<Vec<_>>(),
+            vec![BusId::MAIN],
+            "the removed sub-bus is absent from the current topology (outage={outage})"
+        );
+        restored
+            .load_checkpoint(checkpoint)
+            .expect("a checkpoint saved after the removal restores into that same roster");
+        let restored_telemetry = restored.telemetry().expect("restored telemetry");
+        let written_telemetry = written.telemetry().expect("written telemetry");
+        assert_eq!(
+            restored_telemetry.total_power_w, written_telemetry.total_power_w,
+            "restore preserves the reconciled between-steps net power on bits (outage={outage})"
+        );
+        assert_eq!(
+            restored_telemetry.reactive_power_var, written_telemetry.reactive_power_var,
+            "restore preserves the reconciled reactive power on bits (outage={outage})"
+        );
+        assert_eq!(
+            restored_telemetry.switchover_unserved_energy_j,
+            written_telemetry.switchover_unserved_energy_j,
+            "restore preserves the reconciled switchover energy on bits (outage={outage})"
+        );
+        assert_eq!(
+            restored_telemetry.bus_telemetry, written_telemetry.bus_telemetry,
+            "restore preserves the current topology's per-bus telemetry (outage={outage})"
+        );
+
+        written.step().expect("written post-removal step");
+        restored.step().expect("restored post-removal step");
+        assert_eq!(
+            restored.telemetry().expect("restored telemetry"),
+            written.telemetry().expect("written telemetry"),
+            "the resumed run continues the current single-bus roster on bits (outage={outage})"
+        );
+    }
+}
+
+/// A corrupted electrical checkpoint (wrong or reordered bus ids, a
+/// non-finite value, an out-of-bounds component index, or an aggregate
+/// that does not match its per-bus sum) is rejected before anything
+/// mutates: the dwelling that rejected it holds the same state as one
+/// never offered it.
+#[test]
+fn corrupted_electrical_checkpoint_is_rejected_without_mutating_the_dwelling() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let transfer = IslandTransfer::immediate(20.0).expect("valid transfer");
+    let mut donor = build_multi_bus_dwelling(dir.path(), transfer);
+    donor.step().expect("utility-up step");
+    donor.set_grid_voltage(0.0).expect("outage");
+    donor.step().expect("outage transfer step");
+    let valid = donor.save_checkpoint().expect("save checkpoint");
+
+    let mut wrong_bus = valid.clone();
+    wrong_bus.electrical.buses[1].bus_id = BusId(7);
+    let mut out_of_order = valid.clone();
+    out_of_order.electrical.buses.swap(0, 1);
+    let mut non_finite = valid.clone();
+    non_finite.electrical.buses[1].switchover_unserved_energy_j = f64::NAN;
+    let mut bad_component = valid.clone();
+    bad_component.electrical.buses[1].component_idx = Some(usize::MAX);
+    let mut aggregate_mismatch = valid.clone();
+    aggregate_mismatch.electrical.net_active_w += 1000.0;
+
+    for (bad, expected) in [
+        (wrong_bus, "bus 1 mismatch"),
+        (out_of_order, "bus 0 mismatch"),
+        (non_finite, "non-finite"),
+        (bad_component, "out of bounds"),
+        (aggregate_mismatch, "aggregate mismatch"),
+    ] {
+        let mut offered = build_multi_bus_dwelling(dir.path(), transfer);
+        let mut untouched = build_multi_bus_dwelling(dir.path(), transfer);
+        offered.step().expect("offered step");
+        untouched.step().expect("untouched step");
+        let err = offered
+            .load_checkpoint(bad)
+            .expect_err("a corrupted electrical checkpoint must be rejected");
+        assert!(
+            err.to_string().contains(expected),
+            "the error names the corruption ('{expected}'): {err}"
+        );
+        assert_eq!(
+            offered.save_checkpoint().expect("save offered"),
+            untouched.save_checkpoint().expect("save untouched"),
+            "a rejected electrical checkpoint changed the dwelling"
         );
     }
 }

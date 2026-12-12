@@ -32,12 +32,15 @@ use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use serde::{Deserialize, Serialize};
 
 use hares_types::{
-    AcrossHomes, Aggregation, CoreCapabilities, EndUse, EquipmentId, FuelType, Sampling,
+    AcrossHomes, Aggregation, BusId, CoreCapabilities, EndUse, EquipmentId, FuelType, Sampling,
     TelemetryField, Unit, VariableKind, ZoneId,
 };
 
 use crate::columns::{
-    end_use_electric_power_column, fuel_reports_gas_power_column, is_reserved_output_column_name,
+    bus_energized_column, bus_net_active_power_column, bus_net_reactive_power_column,
+    bus_switchover_unserved_energy_column, bus_voltage_column, end_use_electric_power_column,
+    fuel_reports_gas_power_column, is_reserved_output_column_name,
+    island_component_excess_power_column, island_component_unserved_power_column,
 };
 use hares_input::hpxml::EquipmentSpec;
 use hares_input::hpxml::equipment::canonical_instance_namer;
@@ -313,6 +316,19 @@ pub struct CatalogueInput {
     pub zones: Vec<(ZoneId, String)>,
     /// The actors, in registration order.
     pub actors: Vec<CatalogueActor>,
+    /// The dwelling's declared electrical buses, main bus first then each
+    /// non-main bus ascending. The per-bus columns are emitted only when
+    /// this lists a sub-bus or `has_immediate_transfer` is set.
+    pub buses: Vec<BusId>,
+    /// The number of island components the topology declares (at least one
+    /// when `buses` is non-empty). The per-component imbalance columns are
+    /// emitted only when this exceeds one, so a single-bus dwelling's
+    /// aggregate imbalance is not duplicated per component.
+    pub island_component_count: usize,
+    /// Whether any source declares an `Immediate` island transfer, so a
+    /// single-bus dwelling with an immediate transfer emits its main bus's
+    /// switchover-energy column.
+    pub has_immediate_transfer: bool,
 }
 
 /// The catalogue of every output variable a built model can produce.
@@ -488,7 +504,8 @@ impl Catalogue {
     /// the labels joined by the ASCII unit separator, or `quantity:` with
     /// the across-homes rule); the over-time aggregation (`sum`, `mean`,
     /// `mode`, `last`); the sampling rule (`interval-mean`,
-    /// `instant-at-start`, `instant-at-end`); the unit's symbol; and the
+    /// `instant-at-start`, `instant-at-end`, `interval-total`); the unit's
+    /// symbol; and the
     /// nullability (`0` never null, `1` nullable). Every semantic field
     /// the catalogue declares is covered; the prose `description` and the
     /// `source` tag are not, so a digest names the variables a schema
@@ -540,6 +557,7 @@ impl Catalogue {
                     Sampling::IntervalMean => "interval-mean",
                     Sampling::InstantAtStart => "instant-at-start",
                     Sampling::InstantAtEnd => "instant-at-end",
+                    Sampling::IntervalTotal => "interval-total",
                 }
                 .as_bytes(),
             );
@@ -618,6 +636,134 @@ pub fn build_catalogue(input: &CatalogueInput) -> Result<Catalogue, CatalogueErr
 
     // ── Block: verbosity 0 — totals and always-present context ─────────────
     push_statics(&mut defs, &mut tags, 0)?;
+
+    // ── Conditional: per-bus and per-island-component electrical columns ───
+    // Emitted only for a multi-bus or Immediate dwelling, so a legacy
+    // single-bus StepLag dwelling's schema and catalogue digest are
+    // byte-identical. The per-component columns are emitted only when the
+    // topology declares more than one component, so a single-bus dwelling's
+    // aggregate imbalance is not duplicated per component.
+    fn dwelling_def(
+        name: String,
+        unit: Unit,
+        kind: VariableKind,
+        aggregation: Aggregation,
+        sampling: Sampling,
+        description: &'static str,
+    ) -> VariableDef {
+        VariableDef {
+            name: Cow::Owned(name),
+            unit,
+            kind,
+            aggregation,
+            sampling,
+            nullable: false,
+            source: VariableSource::Dwelling,
+            description: Cow::Borrowed(description),
+        }
+    }
+    if input.buses.len() > 1 || input.has_immediate_transfer {
+        type BusColumnName = fn(BusId) -> String;
+        let specs: [(
+            BusColumnName,
+            Unit,
+            VariableKind,
+            Aggregation,
+            Sampling,
+            &str,
+        ); 5] = [
+            (
+                bus_net_active_power_column,
+                Unit::Kilowatt,
+                VariableKind::Power,
+                Aggregation::Mean,
+                Sampling::IntervalMean,
+                "Net active power on the bus",
+            ),
+            (
+                bus_net_reactive_power_column,
+                Unit::VoltAmpereReactive,
+                VariableKind::Power,
+                Aggregation::Mean,
+                Sampling::IntervalMean,
+                "Net reactive power on the bus",
+            ),
+            (
+                bus_voltage_column,
+                Unit::None,
+                VariableKind::Ratio,
+                Aggregation::Mean,
+                Sampling::InstantAtEnd,
+                "Bus voltage",
+            ),
+            (
+                bus_energized_column,
+                Unit::Boolean,
+                VariableKind::State,
+                Aggregation::Mean,
+                Sampling::InstantAtEnd,
+                "Whether the bus is energized",
+            ),
+            (
+                bus_switchover_unserved_energy_column,
+                Unit::Joule,
+                VariableKind::Energy,
+                Aggregation::Sum,
+                Sampling::IntervalTotal,
+                "Active energy loads could not consume because an immediate island transfer \
+                 energized the bus for only part of the step",
+            ),
+        ];
+        for &bus in &input.buses {
+            for (name, unit, kind, aggregation, sampling, description) in &specs {
+                push_traced(
+                    &mut defs,
+                    &mut tags,
+                    dwelling_def(
+                        name(bus),
+                        *unit,
+                        kind.clone(),
+                        *aggregation,
+                        *sampling,
+                        description,
+                    ),
+                    0,
+                    false,
+                )?;
+            }
+        }
+    }
+    if input.island_component_count > 1 {
+        type ComponentColumnName = fn(usize) -> String;
+        let specs: [(ComponentColumnName, &str); 2] = [
+            (
+                island_component_unserved_power_column,
+                "Load the island component failed to cover",
+            ),
+            (
+                island_component_excess_power_column,
+                "Surplus generation the island component could not absorb",
+            ),
+        ];
+        for component in 0..input.island_component_count {
+            for (name, description) in &specs {
+                push_traced(
+                    &mut defs,
+                    &mut tags,
+                    dwelling_def(
+                        name(component),
+                        Unit::Watt,
+                        VariableKind::Power,
+                        Aggregation::Mean,
+                        Sampling::IntervalMean,
+                        description,
+                    ),
+                    0,
+                    false,
+                )?;
+            }
+        }
+    }
 
     // ── Block: verbosity 1 — per-equipment power ───────────────────────────
     for (eq, name) in &instances {
@@ -2919,6 +3065,9 @@ pub fn build_schema_for_specs(
             .collect(),
         zones: zone_names.to_vec(),
         actors: Vec::new(),
+        buses: Vec::new(),
+        island_component_count: 0,
+        has_immediate_transfer: false,
     };
     match build_catalogue(&input) {
         Ok(catalogue) => build_schema(&catalogue, verbosity, false),

@@ -263,21 +263,14 @@ pub(crate) fn build(
         let own = eq.electrical_bus_id();
         let bypass = eq.bypass_mode();
         // A bypass UPS is a pass-through: its output buses join its input
-        // bus's component rather than forming their own. Every other source
-        // forms one new output component.
-        let component = if bypass {
-            None
-        } else {
-            let component = component_count;
-            component_count = component_count.checked_add(1).ok_or_else(|| {
-                HaresError::Equipment(
-                    "electrical bus topology carries more island components than the \
-                     model can index"
-                        .to_string(),
-                )
-            })?;
-            Some(component)
-        };
+        // bus's component rather than forming their own. A source backing
+        // the main bus (a whole-home island, `backed_buses: None`) joins the
+        // main component (0) with every bus it backs. Every other source
+        // forms one output component, allocated lazily on its first backed
+        // bus: a source whose bus another source already backs adds no
+        // component, so no bus maps to an unused component id.
+        let backs_main = scope.iter().any(|bus| bus.is_main());
+        let mut component: Option<u16> = None;
         for bus in scope {
             let bus = *bus;
             let Some(pos) = buses.binary_search(&bus).ok() else {
@@ -291,7 +284,7 @@ pub(crate) fn build(
                 // generator, a V2G vehicle): they share the main component
                 // and their availability is ORed.
                 if nodes[pos].backing_source.is_none() {
-                    nodes[pos].component = component.unwrap_or(0);
+                    nodes[pos].component = 0;
                     nodes[pos].backing_source = Some(idx);
                 }
                 main_sources.push(idx);
@@ -300,8 +293,24 @@ pub(crate) fn build(
             match nodes[pos].backing_source {
                 None => {
                     nodes[pos].backing_source = Some(idx);
-                    if let Some(component) = component {
-                        nodes[pos].component = component;
+                    if !bypass && !backs_main {
+                        let assigned = match component {
+                            Some(assigned) => assigned,
+                            None => {
+                                let assigned = component_count;
+                                component_count =
+                                    component_count.checked_add(1).ok_or_else(|| {
+                                        HaresError::Equipment(
+                                        "electrical bus topology carries more island components \
+                                         than the model can index"
+                                            .to_string(),
+                                    )
+                                    })?;
+                                component = Some(assigned);
+                                assigned
+                            }
+                        };
+                        nodes[pos].component = assigned;
                     }
                     if bypass {
                         nodes[pos].bypass_input = Some(own);

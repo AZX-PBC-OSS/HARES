@@ -707,7 +707,9 @@ fn the_coordinated_site_step_allocates_nothing_in_steady_state() {
 /// inline battery backing the sub-bus. The bus state, island formation, and
 /// the coordinated storage order all run on the step path. `bypass` makes the
 /// inline battery an inline bypass UPS (input on MAIN) so the pass-through
-/// path runs too.
+/// path runs too. A verbosity-0 `Memory` report is configured, so the
+/// conditional per-bus and per-component output columns record on the step
+/// path under the same allocation assertion.
 fn multi_bus_dwelling(tag: &str, bypass: bool) -> Dwelling {
     multi_bus_dwelling_with_transfer(tag, bypass, IslandTransfer::StepLag)
 }
@@ -736,6 +738,11 @@ time_res = 60
 duration = 12000
 output_chunk_size = 1000
 master_seed = 0
+
+[[simulation.reports]]
+name = "frame"
+selection = { verbosity = 0 }
+destination = "memory"
 [geometry]
 number_of_bedrooms = 3.0
 floor_area_m2 = 48.0
@@ -853,8 +860,9 @@ fn the_multi_bus_step_allocates_nothing_in_steady_state() {
         after - before,
         0,
         "the multi-bus step allocated {} times over the 96 steps after the \
-         warm-in: the sub-bus grid state, the component solve, and the \
-         bottom-up storage order must all be pre-allocated",
+         warm-in: the sub-bus grid state, the component solve, the bottom-up \
+         storage order, and the per-bus output columns must all be \
+         pre-allocated",
         after - before,
     );
 }

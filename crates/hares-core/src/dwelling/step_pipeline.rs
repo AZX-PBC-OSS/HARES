@@ -2440,46 +2440,41 @@ impl StepPipeline {
             // sub-bus island and two disjoint live islands never cancel. Both
             // are 0.0 during normal (grid-connected) operation. See
             // docs/outage-behavior.md.
-            if d.latest_env.grid.any_bus_islanded() {
-                let (unserved_w, excess_w) = island_component_imbalance(d);
-                d.island_unserved_w = unserved_w;
-                d.island_excess_w = excess_w;
-                if d.island_unserved_w > ISLAND_UNSERVED_WARN_THRESHOLD_W {
-                    // Per-run warn-once: the first occurrence records the
-                    // scenario warning in the run's warning log (every
-                    // build) and logs at warn level; unserved load recurs
-                    // every islanded step, so later occurrences log at
-                    // debug level. The gate is the dwelling's own, so the
-                    // next run (a dwelling rebuilt from its blueprint)
-                    // warns again.
-                    if !d.island_unserved_warned {
-                        d.island_unserved_warned = true;
-                        tracing::warn!(
-                            step = d.clock.current_step(),
-                            island_unserved_w = d.island_unserved_w,
-                            "islanded operation: on-site sources are not covering the load \
+            refresh_island_component_imbalance(d);
+            if d.latest_env.grid.any_bus_islanded()
+                && d.island_unserved_w > ISLAND_UNSERVED_WARN_THRESHOLD_W
+            {
+                // Per-run warn-once: the first occurrence records the
+                // scenario warning in the run's warning log (every
+                // build) and logs at warn level; unserved load recurs
+                // every islanded step, so later occurrences log at
+                // debug level. The gate is the dwelling's own, so the
+                // next run (a dwelling rebuilt from its blueprint)
+                // warns again.
+                if !d.island_unserved_warned {
+                    d.island_unserved_warned = true;
+                    tracing::warn!(
+                        step = d.clock.current_step(),
+                        island_unserved_w = d.island_unserved_w,
+                        "islanded operation: on-site sources are not covering the load \
                              (unserved load; subsequent occurrences logged at debug level)"
-                        );
-                        d.warnings.push_from(
-                            "island",
-                            format!(
-                                "islanded operation: on-site sources are not covering the load \
+                    );
+                    d.warnings.push_from(
+                        "island",
+                        format!(
+                            "islanded operation: on-site sources are not covering the load \
                                  (unserved load {} W; subsequent occurrences logged at debug \
                                  level)",
-                                d.island_unserved_w
-                            ),
-                        );
-                    } else {
-                        tracing::debug!(
-                            step = d.clock.current_step(),
-                            island_unserved_w = d.island_unserved_w,
-                            "islanded operation: unserved load"
-                        );
-                    }
+                            d.island_unserved_w
+                        ),
+                    );
+                } else {
+                    tracing::debug!(
+                        step = d.clock.current_step(),
+                        island_unserved_w = d.island_unserved_w,
+                        "islanded operation: unserved load"
+                    );
                 }
-            } else {
-                d.island_unserved_w = 0.0;
-                d.island_excess_w = 0.0;
             }
         }
 
@@ -2980,9 +2975,17 @@ impl StepPipeline {
 /// sub-bus island, and two disjoint live islands (one short, one long)
 /// never cancel. A single-bus island is one component, so the result is the
 /// pre-sub-bus `net.max(0.0)` / `(-net).max(0.0)` pair on bits.
-fn island_component_imbalance(d: &Dwelling) -> (f64, f64) {
+///
+/// `out` is filled in place, one entry per topology component indexed by
+/// component id (a dead component keeps `(0.0, 0.0)`), so the per-component
+/// output columns and the checkpoint read the same breakdown the aggregate
+/// sums.
+fn island_component_imbalance(d: &Dwelling, out: &mut Vec<(f64, f64)>) -> (f64, f64) {
     let grid = &d.latest_env.grid;
     let topology = &d.roster.bus_topology;
+    let component_count = usize::from(topology.component_count());
+    out.clear();
+    out.resize(component_count, (0.0, 0.0));
     let mut unserved_w = 0.0;
     let mut excess_w = 0.0;
     for component in 0..topology.component_count() {
@@ -2993,12 +2996,35 @@ fn island_component_imbalance(d: &Dwelling) -> (f64, f64) {
                 continue;
             }
             live = true;
-            net_w += d.electrical_solver.bus_net_w(&d.ports, grid, bus);
+            net_w += d.electrical_solver.bus_net_active_w(bus);
         }
         if live {
-            unserved_w += net_w.max(0.0);
-            excess_w += (-net_w).max(0.0);
+            let unserved = net_w.max(0.0);
+            let excess = (-net_w).max(0.0);
+            out[usize::from(component)] = (unserved, excess);
+            unserved_w += unserved;
+            excess_w += excess;
         }
     }
     (unserved_w, excess_w)
+}
+
+/// Refreshes the aggregate and per-component island imbalance from the
+/// solver's retained per-bus state. The step calls this after the solve;
+/// a roster change calls it after dropping departed buses so a checkpoint
+/// taken before the next step still describes the current topology.
+pub(super) fn refresh_island_component_imbalance(d: &mut Dwelling) {
+    let mut component_imbalance = std::mem::take(&mut d.island_component_imbalance);
+    if d.latest_env.grid.any_bus_islanded() {
+        let (unserved_w, excess_w) = island_component_imbalance(d, &mut component_imbalance);
+        d.island_unserved_w = unserved_w;
+        d.island_excess_w = excess_w;
+    } else {
+        d.island_unserved_w = 0.0;
+        d.island_excess_w = 0.0;
+        let component_count = usize::from(d.roster.bus_topology.component_count());
+        component_imbalance.clear();
+        component_imbalance.resize(component_count, (0.0, 0.0));
+    }
+    d.island_component_imbalance = component_imbalance;
 }

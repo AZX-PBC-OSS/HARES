@@ -14,16 +14,20 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
+use arrow::array::{Array, Float64Array};
+use arrow::record_batch::RecordBatch;
 use hares_core::Dwelling;
 use hares_equipment::battery::Battery;
 use hares_equipment::config::ConfigValue;
 use hares_equipment::scheduled_load::ScheduledLoad;
 use hares_equipment::{BatteryConfig, Equipment, EquipmentConfig};
 use hares_types::telemetry_keys as tk;
-use hares_types::{BusId, ControlSignal, EndUse, IslandTransfer};
+use hares_types::{
+    Aggregation, BusId, ControlSignal, EndUse, IslandTransfer, Sampling, Unit, VariableKind,
+};
 
-fn write_minimal_toml(path: &Path) {
-    let content = r#"building_id = 9411
+fn minimal_toml_body() -> &'static str {
+    r#"building_id = 9411
 
 [simulation]
 start_time = "2024-06-15T12:00:00Z"
@@ -53,8 +57,11 @@ ach = 0.0
 
 [schedule]
 occupancy = 0.0
-"#;
-    fs::write(path, content).expect("failed to write synthetic TOML");
+"#
+}
+
+fn write_minimal_toml(path: &Path) {
+    fs::write(path, minimal_toml_body()).expect("failed to write synthetic TOML");
 }
 
 /// A dwelling with no equipment, ready for the caller's roster.
@@ -65,8 +72,36 @@ fn empty_dwelling(tag: &str) -> Dwelling {
     Dwelling::from_toml_config(&toml_path).expect("build dwelling")
 }
 
+/// A dwelling with no equipment and one verbosity-`verbosity` `Memory`
+/// report, ready for the caller's roster: the recorded rows let a test
+/// assert the output columns' values beside the telemetry.
+fn empty_dwelling_with_report(tag: &str, verbosity: u8) -> Dwelling {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let toml_path = dir.path().join(format!("{tag}.toml"));
+    // The report block belongs to `[simulation]`, so it is spliced in
+    // before the next top-level table header.
+    let report = format!(
+        "\n[[simulation.reports]]\nname = \"frame\"\nselection = {{ verbosity = {verbosity} }}\n\
+         destination = \"memory\"\n"
+    );
+    let content = minimal_toml_body().replace("\n[geometry]", &format!("{report}\n[geometry]"));
+    fs::write(&toml_path, content).expect("failed to write synthetic TOML");
+    Dwelling::from_toml_config(&toml_path).expect("build dwelling")
+}
+
 /// A constant-power scheduled load of `watts` on `bus`.
 fn add_load(dwelling: &mut Dwelling, name: &str, watts: f64, bus: BusId) {
+    add_load_with_zip(dwelling, name, watts, bus, None);
+}
+
+/// A constant-power scheduled load with an optional reactive ZIP model.
+fn add_load_with_zip(
+    dwelling: &mut Dwelling,
+    name: &str,
+    watts: f64,
+    bus: BusId,
+    zip: Option<hares_physics::zip::ZipLoad>,
+) {
     let env = dwelling.latest_env().clone();
     let mut raw: HashMap<String, ConfigValue> = HashMap::new();
     raw.insert("power_schedule_source".to_string(), "constant".into());
@@ -75,6 +110,7 @@ fn add_load(dwelling: &mut Dwelling, name: &str, watts: f64, bus: BusId) {
     raw.insert("zone_id".to_string(), 1.0.into());
     let mut config = EquipmentConfig::raw(name.to_string(), "ScheduledLoad".to_string(), raw);
     config.electrical_bus_id = bus;
+    config.zip = zip;
     let mut eq = ScheduledLoad::new(config.clone(), EndUse::LIGHTING, "ScheduledLoad");
     eq.init(&config, &env).expect("init ScheduledLoad");
     dwelling
@@ -493,6 +529,307 @@ fn delivered_load_w(dwelling: &Dwelling, name: &str) -> f64 {
         .position(|n| n == name)
         .unwrap_or_else(|| panic!("equipment '{name}' not found"));
     telemetry.equipment_power_w[idx]
+}
+
+/// Reads a named `Float64` value column from a concatenated report batch,
+/// one value per recorded row.
+fn recorded_column(batch: &RecordBatch, name: &str) -> Vec<f64> {
+    let idx = batch
+        .schema()
+        .fields()
+        .iter()
+        .position(|field| field.name() == name)
+        .unwrap_or_else(|| panic!("report schema lacks column '{name}'"));
+    let array = batch
+        .column(idx)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .expect("the value column is f64");
+    (0..array.len()).map(|row| array.value(row)).collect()
+}
+
+/// The catalogue's conditional electrical columns follow the topology: a
+/// multi-bus dwelling emits the per-bus and per-island-component columns,
+/// an `Immediate` single-bus dwelling emits its main bus's switchover
+/// column, and a legacy single-bus `StepLag` dwelling emits none.
+#[test]
+fn conditional_bus_columns_follow_the_topology() {
+    use hares_output::build_schema;
+
+    let column_names = |dwelling: &Dwelling| -> Vec<String> {
+        build_schema(&dwelling.catalogue(), 0, false)
+            .fields()
+            .iter()
+            .map(|field| field.name().clone())
+            .collect()
+    };
+
+    let mut multi = empty_dwelling("multi-bus-catalogue");
+    add_load(&mut multi, "SubLoad", 500.0, BusId(1));
+    add_battery(
+        &mut multi,
+        "SubBattery",
+        BusId(1),
+        Some(vec![BusId(1)]),
+        5000.0,
+        0.6,
+        None,
+    );
+    let names = column_names(&multi);
+    let catalogue = multi.catalogue();
+    let switchover = catalogue
+        .resolve("Bus 1 Switchover Unserved Energy (J)")
+        .expect("the sub-bus switchover variable is declared");
+    assert_eq!(switchover.unit, Unit::Joule);
+    assert_eq!(switchover.kind, VariableKind::Energy);
+    assert_eq!(switchover.aggregation, Aggregation::Sum);
+    assert_eq!(switchover.sampling, Sampling::IntervalTotal);
+    for expected in [
+        "Bus 0 Net Active Power (kW)",
+        "Bus 0 Net Reactive Power (kVAR)",
+        "Bus 0 Voltage (pu)",
+        "Bus 0 Energized (bool)",
+        "Bus 0 Switchover Unserved Energy (J)",
+        "Bus 1 Net Active Power (kW)",
+        "Bus 1 Switchover Unserved Energy (J)",
+        "Island Component 0 Unserved Power (W)",
+        "Island Component 1 Unserved Power (W)",
+        "Island Component 1 Excess Power (W)",
+    ] {
+        assert!(
+            names.iter().any(|name| name == expected),
+            "multi-bus schema lacks '{expected}': {names:?}"
+        );
+    }
+
+    let mut immediate = empty_dwelling("immediate-catalogue");
+    add_load(&mut immediate, "MainLoad", 1000.0, BusId::MAIN);
+    add_battery_with_island_transfer(
+        &mut immediate,
+        "MainBattery",
+        BusId::MAIN,
+        None,
+        5000.0,
+        0.6,
+        None,
+        IslandTransfer::immediate(20.0).expect("valid transfer"),
+    );
+    let names = column_names(&immediate);
+    assert!(
+        names
+            .iter()
+            .any(|name| name == "Bus 0 Switchover Unserved Energy (J)"),
+        "an Immediate single-bus dwelling emits its main bus's switchover column: {names:?}"
+    );
+    assert!(
+        !names
+            .iter()
+            .any(|name| name.starts_with("Island Component ")),
+        "a single-component dwelling must not duplicate its aggregate imbalance: {names:?}"
+    );
+
+    let mut legacy = empty_dwelling("legacy-catalogue");
+    add_load(&mut legacy, "MainLoad", 1000.0, BusId::MAIN);
+    let names = column_names(&legacy);
+    assert!(
+        !names
+            .iter()
+            .any(|name| name.starts_with("Bus ") || name.starts_with("Island Component ")),
+        "a legacy single-bus StepLag catalogue must emit no bus columns: {names:?}"
+    );
+
+    // A whole-home source plus an inline bypass UPS forms one component: the
+    // bypass output bus joins the main component rather than allocating an
+    // unused one, so the catalogue emits no phantom second component.
+    let mut whole_home = empty_dwelling("whole-home-catalogue");
+    add_load(&mut whole_home, "SubLoad", 500.0, BusId(1));
+    add_battery(
+        &mut whole_home,
+        "MainBattery",
+        BusId::MAIN,
+        None,
+        5000.0,
+        0.6,
+        None,
+    );
+    add_bypass_battery(
+        &mut whole_home,
+        "Ups",
+        BusId::MAIN,
+        vec![BusId(1)],
+        0.6,
+        None,
+        None,
+    );
+    let names = column_names(&whole_home);
+    assert!(
+        !names
+            .iter()
+            .any(|name| name.starts_with("Island Component ")),
+        "a whole-home source plus inline bypass UPS forms one component, so no per-component \
+         column (and no phantom component) is emitted: {names:?}"
+    );
+}
+
+/// The conditional per-bus and per-component output columns record the
+/// solver's per-bus state and the step's component imbalance: the values
+/// match the telemetry, the aggregate imbalance is the sum of the
+/// components (never double-summed), and a dead main bus records zero
+/// while the live sub-bus records its own net.
+#[test]
+fn multi_bus_recording_writes_the_per_bus_and_component_columns() {
+    let mut dwelling = empty_dwelling_with_report("multi-bus-record", 0);
+    add_load(&mut dwelling, "MainLoad", 1000.0, BusId::MAIN);
+    add_load_with_zip(
+        &mut dwelling,
+        "SubLoad",
+        1000.0,
+        BusId(1),
+        Some(hares_physics::zip::ZipLoad::reactive_only(
+            0.0, 0.0, 1.0, 0.8,
+        )),
+    );
+    add_battery(
+        &mut dwelling,
+        "SubBattery",
+        BusId(1),
+        Some(vec![BusId(1)]),
+        500.0,
+        0.6,
+        None,
+    );
+
+    dwelling.step().expect("utility-up step");
+    dwelling.set_grid_voltage(0.0).expect("outage");
+    dwelling.step().expect("outage first step");
+    dwelling.step().expect("island formation");
+    let island = dwelling.telemetry().expect("telemetry");
+    let result = dwelling.finish().expect("finish");
+    let batches = result.reports[0].batches();
+    let batch = arrow::compute::concat_batches(&batches[0].schema(), batches).expect("concat");
+
+    let bus0_net = recorded_column(&batch, "Bus 0 Net Active Power (kW)");
+    let bus1_net = recorded_column(&batch, "Bus 1 Net Active Power (kW)");
+    let bus1_reactive = recorded_column(&batch, "Bus 1 Net Reactive Power (kVAR)");
+    let bus0_energized = recorded_column(&batch, "Bus 0 Energized (bool)");
+    let bus1_energized = recorded_column(&batch, "Bus 1 Energized (bool)");
+    assert_eq!(
+        bus0_energized[0], 1.0,
+        "both buses are energized at utility up"
+    );
+    assert_eq!(
+        bus1_energized[0], 1.0,
+        "both buses are energized at utility up"
+    );
+    assert!(
+        (bus0_net[0] - 1.0).abs() < 1e-9,
+        "the main bus records its 1000 W load: {}",
+        bus0_net[0]
+    );
+    // The unmanaged inline battery self-consumes its 500 W discharge limit
+    // at utility up, so the sub-bus net is its 1000 W load less that 500 W.
+    assert!(
+        (bus1_net[0] - 0.5).abs() < 1e-9,
+        "the sub bus records its load less the self-consumption discharge: {}",
+        bus1_net[0]
+    );
+    assert!(
+        (bus1_reactive[0] - 0.75).abs() < 1e-9,
+        "1000 W at 0.8 power factor records 750 var as 0.75 kVAR: {}",
+        bus1_reactive[0]
+    );
+
+    assert_eq!(
+        bus0_energized[2], 0.0,
+        "the dead main bus records not-energized"
+    );
+    assert!(
+        bus0_net[2].abs() < 1e-9,
+        "the dead main bus records zero net: {}",
+        bus0_net[2]
+    );
+    assert_eq!(
+        bus1_energized[2], 1.0,
+        "the backed sub-bus records energized"
+    );
+    assert!(
+        (bus1_net[2] - 0.5).abs() < 1e-9,
+        "the sub-bus net is its load less the battery discharge: {}",
+        bus1_net[2]
+    );
+
+    let component0 = recorded_column(&batch, "Island Component 0 Unserved Power (W)");
+    let component1 = recorded_column(&batch, "Island Component 1 Unserved Power (W)");
+    assert!(
+        component0[2].abs() < 1e-9,
+        "the dead main component records no imbalance: {}",
+        component0[2]
+    );
+    assert!(
+        (component1[2] - 500.0).abs() < 1e-9,
+        "the live sub component records its 500 W shortfall: {}",
+        component1[2]
+    );
+    assert!(
+        (component0[2] + component1[2] - island.island_unserved_w).abs() < 1e-9,
+        "the components sum to the aggregate imbalance, never double-counted"
+    );
+}
+
+/// An immediate transfer records the served net power, energized voltage,
+/// and transition-step unserved energy on its bus. The following formed
+/// island step returns the energy column to zero rather than carrying the
+/// transition's value forward.
+#[test]
+fn immediate_transfer_recording_writes_net_power_voltage_and_unserved_energy() {
+    let mut dwelling = empty_dwelling_with_report("immediate-record", 0);
+    add_load(&mut dwelling, "MainLoad", 1500.0, BusId::MAIN);
+    add_battery_with_island_transfer(
+        &mut dwelling,
+        "MainBattery",
+        BusId::MAIN,
+        None,
+        500.0,
+        0.6,
+        None,
+        IslandTransfer::immediate(20.0).expect("valid transfer"),
+    );
+
+    dwelling.step().expect("utility-up step");
+    dwelling.set_grid_voltage(0.0).expect("outage");
+    dwelling.step().expect("immediate transfer step");
+    dwelling.step().expect("formed island step");
+    let result = dwelling.finish().expect("finish");
+    let batches = result.reports[0].batches();
+    let batch = arrow::compute::concat_batches(&batches[0].schema(), batches).expect("concat");
+
+    let net = recorded_column(&batch, "Bus 0 Net Active Power (kW)");
+    let voltage = recorded_column(&batch, "Bus 0 Voltage (pu)");
+    let energized = recorded_column(&batch, "Bus 0 Energized (bool)");
+    let unserved = recorded_column(&batch, "Bus 0 Switchover Unserved Energy (J)");
+    let expected_transition_net_kw = (1499.5 - 500.0 * (1.0 - 20.0 / 60_000.0)) / 1000.0;
+    assert!(
+        (net[1] - expected_transition_net_kw).abs() < 1e-9,
+        "the transition row records served load less served battery output: {}",
+        net[1]
+    );
+    assert_eq!(
+        voltage[1], 1.0,
+        "the immediate island holds nominal voltage"
+    );
+    assert_eq!(
+        energized[1], 1.0,
+        "the immediate transfer energizes the bus"
+    );
+    assert!(
+        (unserved[1] - 30.0).abs() < 1e-9,
+        "1500 W for 20 ms of a 60 s step is 30 J unserved: {}",
+        unserved[1]
+    );
+    assert_eq!(
+        unserved[2], 0.0,
+        "the formed island step books no further transfer energy"
+    );
 }
 
 // ---------------------------------------------------------------------------

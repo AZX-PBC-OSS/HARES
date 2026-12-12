@@ -1768,6 +1768,13 @@ pub struct Dwelling {
     /// export, `(-net_active_w()).max(0.0)`); 0.0 when not islanded. Carried
     /// by the checkpoint beside `island_unserved_w`.
     island_excess_w: f64,
+    /// The per-island-component imbalance of the step, indexed by the
+    /// topology's component id: `(island_unserved_w, island_excess_w)` per
+    /// component. All zeros when the utility is up. The per-component
+    /// output columns and the checkpoint read it, so the aggregate
+    /// `island_unserved_w`/`island_excess_w` are their sum. Reused in place,
+    /// so a steady-state step allocates nothing.
+    island_component_imbalance: Vec<(f64, f64)>,
     /// Whether this run has already raised the islanded unserved-load
     /// warning. Per dwelling, so per run: the warning is a scenario signal
     /// whose first occurrence in a run is recorded in the run's warning
@@ -3410,6 +3417,7 @@ fn assemble_from_blueprint_with_seed(
         },
         island_unserved_w: 0.0,
         island_excess_w: 0.0,
+        island_component_imbalance: Vec::new(),
         island_unserved_warned: false,
         warned_empty_backed_buses: Vec::new(),
         grid_frequency_override_hz: None,
@@ -6172,6 +6180,8 @@ impl Dwelling {
             equipment: &self.equipment,
             actors: &self.actors,
             gains: self.thermal_solver.component_gains(),
+            electrical: &self.electrical_solver,
+            island_components: &self.island_component_imbalance,
         };
         self.roster.recording.record_step(
             &mut writer,
@@ -7961,6 +7971,8 @@ destination = "memory"
             &equipment,
             &recording::actor_telemetry_views(&actor_refs),
             &expected,
+            dwelling.roster.bus_topology.buses(),
+            usize::from(dwelling.roster.bus_topology.component_count()),
         )
         .expect("test helper: producer bindings must resolve against the frozen schema");
         dwelling
@@ -13070,6 +13082,9 @@ occupancy = 1.0
                     output_variables: a.output_variables().to_vec(),
                 })
                 .collect(),
+            buses: Vec::new(),
+            island_component_count: 0,
+            has_immediate_transfer: false,
         };
         let catalogue = hares_output::build_catalogue(&input).expect("the actor catalogue builds");
         let extended = hares_output::build_schema(&catalogue, 0, false);
@@ -22376,6 +22391,8 @@ occupancy = 0.0
             &equipment,
             &recording::actor_telemetry_views(&actors),
             &expected,
+            dwelling.roster.bus_topology.buses(),
+            usize::from(dwelling.roster.bus_topology.component_count()),
         )
         .expect("bindings resolve");
 
@@ -22490,6 +22507,8 @@ occupancy = 0.0
             &equipment,
             &recording::actor_telemetry_views(&actors),
             &golden_columns.keys().cloned().collect(),
+            dwelling.roster.bus_topology.buses(),
+            usize::from(dwelling.roster.bus_topology.component_count()),
         )
         .expect("bindings resolve");
 
