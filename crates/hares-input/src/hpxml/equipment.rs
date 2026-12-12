@@ -4,6 +4,7 @@ use serde_json::{Map, Value, json};
 
 use hares_equipment::ConfigPayload;
 use hares_equipment::{EquipmentConfig, EquipmentTypedConfig};
+use hares_types::BusId;
 use hares_types::FuelType;
 use hares_types::Warning;
 
@@ -65,6 +66,11 @@ pub struct EquipmentSpec {
     /// other (and for a cooling spec whose config cannot carry the active
     /// source).
     pub cooling_setpoint_source: Option<crate::setpoint_source::SetpointSource>,
+    /// The electrical bus this equipment is wired to, when a caller (a
+    /// programmatic builder or a test) sets it directly. `None` leaves the
+    /// equipment on [`BusId::MAIN`]; the reserved `"electrical_bus_id"`
+    /// override key takes precedence over this field.
+    pub electrical_bus_id: Option<BusId>,
 }
 
 /// The equipment the HPXML building describes, before any override: the
@@ -239,6 +245,7 @@ pub(crate) fn build_spec(
         primary_role: None,
         heating_setpoint_source: None,
         cooling_setpoint_source: None,
+        electrical_bus_id: None,
     }
 }
 
@@ -275,6 +282,7 @@ where
         primary_role: None,
         heating_setpoint_source: None,
         cooling_setpoint_source: None,
+        electrical_bus_id: None,
     })
 }
 
@@ -440,7 +448,9 @@ fn set_spec_loop_id<T: hares_equipment::EquipmentTypedConfig>(
         .typed_config
         .as_mut()
         .expect("typed config checked present above");
+    let electrical_bus_id = cfg.electrical_bus_id;
     *cfg = EquipmentConfig::from_typed(cfg.name.clone(), cfg.ochre_class.clone(), typed)?;
+    cfg.electrical_bus_id = electrical_bus_id;
     Ok(())
 }
 
@@ -479,7 +489,9 @@ fn set_indirect_tank_boiler_loop_id(
         .typed_config
         .as_mut()
         .expect("typed config checked present above");
+    let electrical_bus_id = cfg.electrical_bus_id;
     *cfg = EquipmentConfig::from_typed(cfg.name.clone(), cfg.ochre_class.clone(), typed)?;
+    cfg.electrical_bus_id = electrical_bus_id;
     Ok(())
 }
 
@@ -3125,6 +3137,11 @@ mod tests {
         use super::set_boiler_loop_id;
 
         let mut specs = vec![typed_spec_with("Gas Boiler", gas_boiler_config())];
+        specs[0]
+            .typed_config
+            .as_mut()
+            .expect("boiler typed config")
+            .electrical_bus_id = hares_types::BusId(1);
         set_boiler_loop_id(&mut specs, 0, 1).expect("the wired boiler takes its id");
         assert_eq!(
             specs[0].parameters.get("loop_id"),
@@ -3138,6 +3155,41 @@ mod tests {
             .typed()
             .expect("GasBoilerConfig");
         assert_eq!(boiler_cfg.loop_id, Some(1));
+        assert_eq!(
+            specs[0]
+                .typed_config
+                .as_ref()
+                .expect("boiler typed config")
+                .electrical_bus_id,
+            hares_types::BusId(1),
+            "rewriting the typed payload must preserve the electrical bus sidecar"
+        );
+    }
+
+    #[test]
+    fn indirect_tank_wiring_preserves_electrical_bus_sidecar() {
+        use super::set_indirect_tank_boiler_loop_id;
+
+        let config: hares_equipment::IndirectTankConfig =
+            serde_json::from_value(json!({})).expect("the optional tank fields default");
+        let mut specs = vec![typed_spec_with("Indirect Tank", config)];
+        specs[0]
+            .typed_config
+            .as_mut()
+            .expect("tank typed config")
+            .electrical_bus_id = hares_types::BusId(1);
+
+        set_indirect_tank_boiler_loop_id(&mut specs, 0, 1)
+            .expect("the indirect tank takes its boiler loop id");
+
+        assert_eq!(
+            specs[0]
+                .typed_config
+                .as_ref()
+                .expect("tank typed config")
+                .electrical_bus_id,
+            hares_types::BusId(1)
+        );
     }
 
     fn make_spec(name: &str) -> super::EquipmentSpec {

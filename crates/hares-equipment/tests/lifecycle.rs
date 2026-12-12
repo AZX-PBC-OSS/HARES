@@ -38,8 +38,8 @@ use hares_equipment::{
 };
 use hares_types::rng::{RngStream, dwelling_seed};
 use hares_types::{
-    ControlSignal, CoreCapabilities, CoreOutput, EnvironmentState, EquipmentDescriptor, FuelType,
-    OperatingMode, PortSlots, SurfaceIrradiance, ThermostatAxes, ThermostatAxis,
+    BusId, ControlSignal, CoreCapabilities, CoreOutput, EnvironmentState, EquipmentDescriptor,
+    FuelType, OperatingMode, PortSlots, SurfaceIrradiance, ThermostatAxes, ThermostatAxis,
     ThermostatBandClass, ZoneId, telemetry_keys as tk, validate_core_contract,
 };
 
@@ -1612,6 +1612,49 @@ fn all_registered_equipment_core_output_matches_capabilities_and_ports() {
             );
         }
     }
+}
+
+/// The common bus sidecar reaches every registered electrical declaration,
+/// including wrapper types whose inner core owns the declaration.
+#[test]
+fn all_registered_electrical_equipment_declares_the_configured_bus() {
+    let registry = EquipmentRegistry::new();
+    let mut electrical_classes = 0;
+    for class in registry.known_names() {
+        let mut cfg = config_for_class(class);
+        cfg.electrical_bus_id = BusId(1);
+        let env = env_for_class(class);
+        let mut eq = registry
+            .create(class, cfg.clone())
+            .unwrap_or_else(|e| panic!("create failed for '{class}': {e}"));
+        eq.init(&cfg, &env)
+            .unwrap_or_else(|e| panic!("init failed for '{class}': {e}"));
+
+        let electrical_ports: Vec<_> = eq
+            .ports()
+            .iter()
+            .filter(|decl| decl.port_type == hares_types::PortType::Electrical)
+            .collect();
+        if electrical_ports.is_empty() {
+            continue;
+        }
+        electrical_classes += 1;
+        assert!(
+            electrical_ports
+                .iter()
+                .all(|decl| decl.electrical_bus_id == Some(BusId(1))),
+            "'{class}' did not stamp its configured bus onto every electrical declaration"
+        );
+        assert_eq!(
+            eq.electrical_bus_id(),
+            BusId(1),
+            "'{class}' must read the same bus back through the Equipment boundary"
+        );
+    }
+    assert!(
+        electrical_classes >= 20,
+        "the registry-wide check must exercise the electrical population"
+    );
 }
 
 /// Every registered type's thermostat band class and setpoint axes agree:

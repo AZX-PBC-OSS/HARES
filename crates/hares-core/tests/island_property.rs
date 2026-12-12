@@ -274,7 +274,10 @@ fn the_island_properties_hold_over_the_random_ensemble() {
             dwelling.step().expect("the islanded step");
             if c.trip_1547 {
                 assert!(
-                    !dwelling.latest_env().grid.bus_energized(),
+                    !dwelling
+                        .latest_env()
+                        .grid
+                        .bus_energized(hares_types::BusId::MAIN),
                     "case {index} step {step}: a latched 1547 trip is no \
                      island source: the bus must stay dead"
                 );

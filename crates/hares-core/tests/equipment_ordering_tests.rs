@@ -23,7 +23,7 @@ use hares_core::Dwelling;
 use hares_core::dwelling::stage_rank;
 use hares_equipment::{Equipment, EquipmentConfig};
 use hares_types::{
-    ControlCapabilities, CoreCapabilities, CoreOutput, CoreState, ElectricPower, EndUse,
+    BusId, ControlCapabilities, CoreCapabilities, CoreOutput, CoreState, ElectricPower, EndUse,
     EnvironmentState, EquipmentDescriptor, EquipmentId, ExecutionStage, FuelType, HaresError,
     OperatingMode, PortContribution, PortDeclaration, PortSlots, Soc, Telemetry,
 };
@@ -368,6 +368,8 @@ impl Equipment for StepOrderSpy {
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: self.electrical_power_w,
                 reactive_power_var: 0.0,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })?;
             self.core_output.flows.electric_w =
                 Some(ElectricPower::Bidirectional(self.electrical_power_w));

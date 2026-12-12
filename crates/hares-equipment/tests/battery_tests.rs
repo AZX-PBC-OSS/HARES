@@ -3,7 +3,7 @@ use std::time::Duration;
 use chrono::{FixedOffset, TimeZone};
 use hares_equipment::{BatteryConfig, ConfigPayload, Equipment, EquipmentConfig, battery::Battery};
 use hares_types::{
-    BmsMode, ControlSignal, EnvironmentState, GridExportRule, GridState, PortContribution,
+    BmsMode, BusId, ControlSignal, EnvironmentState, GridExportRule, GridState, PortContribution,
     PortSlots, WeatherState, ZoneId, ZoneState,
 };
 
@@ -49,6 +49,8 @@ fn base_env() -> EnvironmentState {
             frequency_hz: 60.0,
             nominal_frequency_hz: 60.0,
             island_bus_voltage_pu: None,
+            main_energized_fraction: 1.0,
+            sub_buses: Vec::new(),
         },
         schedule_row: None,
         unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -372,6 +374,8 @@ fn self_consumption_charges_when_exporting() {
         .accumulate(&PortContribution::Electrical {
             active_power_w: -5_000.0,
             reactive_power_var: 0.0,
+            bus_id: BusId::MAIN,
+            switchover_unserved_w: 0.0,
         })
         .expect("accumulate PV generation");
 
@@ -409,6 +413,8 @@ fn self_consumption_discharges_when_importing() {
         .accumulate(&PortContribution::Electrical {
             active_power_w: 3_000.0,
             reactive_power_var: 0.0,
+            bus_id: BusId::MAIN,
+            switchover_unserved_w: 0.0,
         })
         .expect("accumulate load");
 
@@ -923,6 +929,8 @@ fn hybrid_serves_load_from_pv_without_grid_exchange() {
         .accumulate(&PortContribution::Electrical {
             active_power_w: 3_000.0,
             reactive_power_var: 0.0,
+            bus_id: BusId::MAIN,
+            switchover_unserved_w: 0.0,
         })
         .expect("load");
     bat.step(&env, Duration::from_secs(900), &mut ports)
@@ -993,6 +1001,8 @@ fn hybrid_islanded_serves_load_without_exporting() {
         .accumulate(&PortContribution::Electrical {
             active_power_w: 4_000.0,
             reactive_power_var: 0.0,
+            bus_id: BusId::MAIN,
+            switchover_unserved_w: 0.0,
         })
         .expect("load");
     bat.step(&env, Duration::from_secs(900), &mut ports)
@@ -1139,6 +1149,8 @@ fn hybrid_power_attribution_balances_against_net_consumption() {
         .accumulate(&PortContribution::Electrical {
             active_power_w: 1_000.0,
             reactive_power_var: 0.0,
+            bus_id: BusId::MAIN,
+            switchover_unserved_w: 0.0,
         })
         .expect("load");
     bat.step(&env, Duration::from_secs(900), &mut ports)
@@ -1433,6 +1445,8 @@ fn hybrid_inverter_ac_power_never_exceeds_the_shared_limit() {
         .accumulate(&PortContribution::Electrical {
             active_power_w: 3_000.0,
             reactive_power_var: 0.0,
+            bus_id: BusId::MAIN,
+            switchover_unserved_w: 0.0,
         })
         .expect("load");
     bat.step(&env, Duration::from_secs(900), &mut ports)
@@ -1609,6 +1623,8 @@ fn hybrid_self_consumption_absorbs_ac_surplus() {
             .accumulate(&PortContribution::Electrical {
                 active_power_w: -2_000.0,
                 reactive_power_var: 0.0,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })
             .expect("AC surplus");
 
@@ -1636,6 +1652,8 @@ fn hybrid_self_consumption_combines_dc_and_ac_surplus() {
         .accumulate(&PortContribution::Electrical {
             active_power_w: -1_000.0,
             reactive_power_var: 0.0,
+            bus_id: BusId::MAIN,
+            switchover_unserved_w: 0.0,
         })
         .expect("AC surplus");
 
@@ -1752,6 +1770,8 @@ fn hybrid_import_limit_does_not_throttle_ac_surplus_charging() {
             .accumulate(&PortContribution::Electrical {
                 active_power_w: -2_000.0,
                 reactive_power_var: 0.0,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })
             .expect("AC surplus");
 
@@ -1797,6 +1817,8 @@ fn hybrid_ac_surplus_is_used_before_the_limited_utility_import() {
         .accumulate(&PortContribution::Electrical {
             active_power_w: -2_000.0,
             reactive_power_var: 0.0,
+            bus_id: BusId::MAIN,
+            switchover_unserved_w: 0.0,
         })
         .expect("AC surplus");
 
@@ -2163,6 +2185,8 @@ fn hybrid_export_limit_does_not_throttle_local_load() {
         .accumulate(&PortContribution::Electrical {
             active_power_w: 3_000.0,
             reactive_power_var: 0.0,
+            bus_id: BusId::MAIN,
+            switchover_unserved_w: 0.0,
         })
         .expect("local load");
 
@@ -2211,6 +2235,8 @@ fn ac_battery_site_export_allowance_limits_only_export() {
             .accumulate(&PortContribution::Electrical {
                 active_power_w: 2_000.0,
                 reactive_power_var: 0.0,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })
             .expect("local load");
 
@@ -2290,6 +2316,8 @@ fn ac_battery_local_net_bounds_discharge_to_the_metred_load() {
         .accumulate(&PortContribution::Electrical {
             active_power_w: 2_000.0,
             reactive_power_var: 0.0,
+            bus_id: BusId::MAIN,
+            switchover_unserved_w: 0.0,
         })
         .expect("local load");
 
@@ -2342,6 +2370,8 @@ fn ac_battery_site_export_allowance_preserves_local_load_under_frequency() {
         .accumulate(&PortContribution::Electrical {
             active_power_w: 2_000.0,
             reactive_power_var: 0.0,
+            bus_id: BusId::MAIN,
+            switchover_unserved_w: 0.0,
         })
         .expect("local load");
 
@@ -2534,6 +2564,8 @@ fn hybrid_unavailable_period_power_outage_idles_pack_but_keeps_pv_running() {
         .accumulate(&PortContribution::Electrical {
             active_power_w: 1_000.0,
             reactive_power_var: 0.0,
+            bus_id: BusId::MAIN,
+            switchover_unserved_w: 0.0,
         })
         .expect("local load");
 

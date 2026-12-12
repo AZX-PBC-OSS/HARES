@@ -730,7 +730,9 @@ impl Equipment for Ventilation {
     }
 
     fn init(&mut self, config: &EquipmentConfig, _env: &EnvironmentState) -> crate::Result<()> {
-        self.init_typed(config)
+        self.init_typed(config)?;
+        crate::config::stamp_electrical_bus(&mut self.ports, config.electrical_bus_id);
+        Ok(())
     }
 
     fn update_control(&mut self, _env: &EnvironmentState) -> OperatingMode {
@@ -771,7 +773,7 @@ impl Equipment for Ventilation {
         }
         let is_running = self.mode != OperatingMode::Off
             && self.dr_level != DRLevel::GridEmergency
-            && env.grid.bus_energized()
+            && env.grid.bus_energized(self.electrical_bus_id())
             && !period_zeroed;
 
         // Advance the DR duration once per step, at this step's own on/off
@@ -1073,7 +1075,7 @@ impl Equipment for Ventilation {
         // deep-sag entry): the fan motor's draw evaluates the unit row at
         // the ACTUAL bus voltage. The airflow is the fan model's own
         // physics (the envelope solver's ventilation exchange is unchanged).
-        let bus_voltage_pu = env.grid.bus_voltage_pu();
+        let bus_voltage_pu = env.grid.bus_voltage_pu(self.electrical_bus_id());
         let fan_w = effective_fan_power_w * self.zip.deep_sag_real_multiplier(bus_voltage_pu);
         let reactive_power_var =
             self.zip
@@ -1083,6 +1085,8 @@ impl Equipment for Ventilation {
         ports.accumulate(&PortContribution::Electrical {
             active_power_w: fan_w,
             reactive_power_var,
+            bus_id: self.electrical_bus_id(),
+            switchover_unserved_w: 0.0,
         })?;
 
         // Ventilation thermal load is handled by the envelope solver's
@@ -1513,6 +1517,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -3196,6 +3202,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),

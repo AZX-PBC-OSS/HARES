@@ -22,6 +22,10 @@ macro_rules! delegate_equipment {
                 self.$inner.ports()
             }
 
+            fn electrical_bus_id(&self) -> hares_types::BusId {
+                self.$inner.electrical_bus_id()
+            }
+
             fn init(
                 &mut self,
                 config: &$crate::EquipmentConfig,

@@ -13,7 +13,7 @@ Two distinct concepts, both carried in `GridState` (`hares-types`):
 | Concept | Field / method | Meaning |
 |---------|----------------|---------|
 | Utility outage | `voltage_pu == 0.0` (`GridState::grid_outage()`) | The distribution feeder is dead. Set externally: scenario config, `Dwelling::set_grid_voltage(0.0)`, `Fleet::set_grid_voltage*`, or the `grid/voltage` topic's 0.0. (The HELICS voltage topic carries the outage itself: exactly 0.0 is the outage signal, and values outside [0.5, 1.5] pu are refused with the last valid value held, per docs/cosim.md's boundary contract.) |
-| Bus energization | `GridState::bus_energized()` / `GridState::bus_voltage_pu()` | Whether the **home's bus** carries voltage. During an outage, an island-capable source holds the bus at nominal (`island_bus_voltage_pu == Some(1.0)`); otherwise the bus is dead. |
+| Bus energization | `GridState::bus_energized(bus_id)` / `GridState::bus_voltage_pu(bus_id)` | Whether the **home's bus** (`BusId::MAIN`) carries voltage. During an outage, an island-capable source holds the bus at nominal (`island_bus_voltage_pu == Some(1.0)`); otherwise the bus is dead. |
 
 The dwelling resolves bus energization at the start of every timestep:
 during an outage, an island-capable source holds the bus at 1.0 pu (the
@@ -79,7 +79,7 @@ behaviour) while still reporting availability for island formation.
 
 ## The gating rule
 
-**Loads gate on `bus_energized()`, never on raw `voltage_pu == 0.0`.**
+**Loads gate on `bus_energized(bus_id)`, never on raw `voltage_pu == 0.0`.**
 Gating happens at the **control level** (the root of dispatch — the
 water-heater precedent), so delivered energy ≡ metered energy by
 construction: a gated element/compressor/fan produces no heat *and* no
@@ -88,7 +88,7 @@ draw, never "zero reported power with full delivered heat."
 **Sources do not gate on the bus** — they are what keeps it energized.
 
 Voltage-dependent physics (ZIP real-power scaling, reactive power) evaluates
-at `bus_voltage_pu()`: islanded equipment sees nominal voltage; a dead bus
+at `bus_voltage_pu(bus_id)`: islanded equipment sees nominal voltage; a dead bus
 produces no power and no vars. The electrical solver
 (`ElectricalSolver::effective_load_scale`) holds the ZIP scale at 1.0 on a
 dead bus so any un-gated (leaked) load stays fully visible at the meter
@@ -166,7 +166,7 @@ operation (the bus is at nominal voltage).
 
 ## Observability
 
-- Rust: `EnvironmentState::grid` — `voltage_pu` (utility), `bus_voltage_pu()`,
+- Rust: `EnvironmentState::grid` — `voltage_pu` (utility), `bus_voltage_pu(bus_id)`,
   `islanded()`; `DwellingTelemetry` — `island_unserved_w`,
   `island_excess_w`.
 - Python (`Dwelling.get_env_dict()`): `grid_voltage_pu`, `grid_bus_voltage_pu`,

@@ -163,8 +163,8 @@ impl ElectricalSolver {
     /// the same scale.
     #[must_use]
     pub fn effective_load_scale(&self, grid: &hares_types::GridState) -> f64 {
-        if grid.bus_energized() {
-            self.zip_load_scale(grid.bus_voltage_pu())
+        if grid.bus_energized(hares_types::BusId::MAIN) {
+            self.zip_load_scale(grid.bus_voltage_pu(hares_types::BusId::MAIN))
         } else {
             1.0
         }
@@ -210,8 +210,8 @@ mod tests {
 
     use chrono::{FixedOffset, TimeZone};
     use hares_types::{
-        DomainSolver, EnvironmentState, GridState, PortContribution, PortSlots, WeatherState,
-        ZoneState,
+        BusId, DomainSolver, EnvironmentState, GridState, PortContribution, PortSlots,
+        WeatherState, ZoneState,
     };
 
     use crate::electrical_solver::{
@@ -256,6 +256,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -282,18 +284,24 @@ mod tests {
             .accumulate(&PortContribution::Electrical {
                 active_power_w: 1000.0,
                 reactive_power_var: 0.0,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })
             .unwrap();
         ports
             .accumulate(&PortContribution::Electrical {
                 active_power_w: 2000.0,
                 reactive_power_var: 0.0,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })
             .unwrap();
         ports
             .accumulate(&PortContribution::Electrical {
                 active_power_w: 3000.0,
                 reactive_power_var: 0.0,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })
             .unwrap();
         let update = solver
@@ -317,6 +325,8 @@ mod tests {
             .accumulate(&PortContribution::Electrical {
                 active_power_w: 6000.0,
                 reactive_power_var: 0.0,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })
             .unwrap();
         let _ = solver.resolve_new(&ports, &env, Duration::from_secs(60));
@@ -337,12 +347,16 @@ mod tests {
             .accumulate(&PortContribution::Electrical {
                 active_power_w: -5000.0,
                 reactive_power_var: 0.0,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })
             .unwrap();
         ports
             .accumulate(&PortContribution::Electrical {
                 active_power_w: 3000.0,
                 reactive_power_var: 0.0,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })
             .unwrap();
 
@@ -365,12 +379,16 @@ mod tests {
             .accumulate(&PortContribution::Electrical {
                 active_power_w: 1500.0,
                 reactive_power_var: 0.2,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })
             .unwrap();
         ports
             .accumulate(&PortContribution::Electrical {
                 active_power_w: -500.0,
                 reactive_power_var: -0.1,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })
             .unwrap();
         let _ = solver.resolve_new(&ports, &env, Duration::from_secs(60));
@@ -397,12 +415,16 @@ mod tests {
             .accumulate(&PortContribution::Electrical {
                 active_power_w: 1500.0,
                 reactive_power_var: 0.2,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })
             .unwrap();
         ports
             .accumulate(&PortContribution::Electrical {
                 active_power_w: -500.0,
                 reactive_power_var: -0.1,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })
             .unwrap();
         let _ = solver.resolve_new(&ports, &env, Duration::from_secs(60));
@@ -432,6 +454,8 @@ mod tests {
             .accumulate(&PortContribution::Electrical {
                 active_power_w: 10000.0,
                 reactive_power_var: 0.0,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })
             .unwrap();
         let _ = solver.resolve_new(&ports, &env, Duration::from_secs(60));
@@ -476,6 +500,8 @@ mod tests {
             .accumulate(&PortContribution::Electrical {
                 active_power_w: 10000.0,
                 reactive_power_var: 0.0,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })
             .unwrap();
         let _ = solver.resolve_new(&ports, &env, Duration::from_secs(60));
@@ -506,12 +532,16 @@ mod tests {
             .accumulate(&PortContribution::Electrical {
                 active_power_w: 10000.0,
                 reactive_power_var: 0.0,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })
             .unwrap();
         ports
             .accumulate(&PortContribution::Electrical {
                 active_power_w: -3000.0,
                 reactive_power_var: 0.0,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })
             .unwrap();
         let _ = solver.resolve_new(&ports, &env, Duration::from_secs(60));
@@ -570,6 +600,8 @@ mod tests {
             .accumulate(&PortContribution::Electrical {
                 active_power_w: load_w,
                 reactive_power_var: 0.0,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })
             .unwrap();
         let _ = solver.resolve_new(&ports, &env, Duration::from_secs(60));
@@ -713,6 +745,8 @@ mod tests {
             frequency_hz: 60.0,
             nominal_frequency_hz: 60.0,
             island_bus_voltage_pu: None,
+            main_energized_fraction: 1.0,
+            sub_buses: Vec::new(),
         };
         assert!((solver.effective_load_scale(&up) - solver.zip_load_scale(0.95)).abs() <= 1e-12);
 
@@ -723,6 +757,8 @@ mod tests {
             frequency_hz: 60.0,
             nominal_frequency_hz: 60.0,
             island_bus_voltage_pu: Some(1.0),
+            main_energized_fraction: 1.0,
+            sub_buses: Vec::new(),
         };
         assert!((solver.effective_load_scale(&islanded) - 1.0).abs() <= 1e-12);
 
@@ -733,6 +769,8 @@ mod tests {
             frequency_hz: 60.0,
             nominal_frequency_hz: 60.0,
             island_bus_voltage_pu: None,
+            main_energized_fraction: 1.0,
+            sub_buses: Vec::new(),
         };
         assert_eq!(solver.effective_load_scale(&dead), 1.0);
     }
@@ -755,6 +793,8 @@ mod tests {
             .accumulate(&PortContribution::Electrical {
                 active_power_w: 10_000.0,
                 reactive_power_var: 0.0,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })
             .unwrap();
         let _ = solver.resolve_new(&ports, &env, Duration::from_secs(60));

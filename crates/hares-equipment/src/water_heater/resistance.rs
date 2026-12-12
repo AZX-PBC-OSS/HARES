@@ -747,7 +747,9 @@ impl Equipment for ResistanceWH {
     }
 
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
-        self.init_typed(config, env)
+        self.init_typed(config, env)?;
+        crate::config::stamp_electrical_bus(&mut self.ports, config.electrical_bus_id);
+        Ok(())
     }
 
     fn set_electrical_service(&mut self, service: ElectricalService) {
@@ -800,7 +802,7 @@ impl Equipment for ResistanceWH {
         // resumes normally once power returns. Islanded (battery/generator-
         // backed) homes keep an energized bus and are not affected — see
         // `GridState::bus_energized` and docs/outage-behavior.md.
-        if !env.grid.bus_energized() {
+        if !env.grid.bus_energized(self.electrical_bus_id()) {
             self.upper_element_on = false;
             self.lower_element_on = false;
             return OperatingMode::Off;
@@ -911,7 +913,9 @@ impl Equipment for ResistanceWH {
         // deliver. The control composition above (duty, DR, the combined
         // clamp) acts on the rated draw; the voltage response multiplies
         // the result (the two multiplications commute).
-        let voltage_multiplier = self.zip.deep_sag_real_multiplier(env.grid.bus_voltage_pu());
+        let voltage_multiplier = self
+            .zip
+            .deep_sag_real_multiplier(env.grid.bus_voltage_pu(self.electrical_bus_id()));
         let upper_power_w = upper_power_w * voltage_multiplier;
         let lower_power_w = lower_power_w * voltage_multiplier;
 
@@ -994,12 +998,14 @@ impl Equipment for ResistanceWH {
         let reactive_power_var = self.zip.reactive_var_cached(
             &self.zip_pf_cache,
             electric_power_w,
-            env.grid.bus_voltage_pu(),
+            env.grid.bus_voltage_pu(self.electrical_bus_id()),
         );
         if electric_power_w > 0.0 {
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: electric_power_w,
                 reactive_power_var,
+                bus_id: self.electrical_bus_id(),
+                switchover_unserved_w: 0.0,
             })?;
         }
 
@@ -1486,6 +1492,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -1790,6 +1798,7 @@ mod tests {
             )],
             custom: vec![],
             humidity: vec![],
+            electrical_sub_buses: Vec::new(),
         }
     }
 
@@ -2811,6 +2820,8 @@ mod element_priority_tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -2881,6 +2892,7 @@ mod element_priority_tests {
             )],
             custom: vec![],
             humidity: vec![],
+            electrical_sub_buses: Vec::new(),
         }
     }
 
@@ -3546,6 +3558,8 @@ mod ambient_tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -3741,6 +3755,8 @@ mod branch_circuit_tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),

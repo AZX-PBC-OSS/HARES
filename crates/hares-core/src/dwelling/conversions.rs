@@ -492,6 +492,7 @@ pub(crate) fn equipment_config_from_spec(
     // ZIP parameters travel exclusively in the sidecar for raw and typed
     // equipment alike; `hares_equipment::resolve_zip` is the single consumer.
     cfg.zip = spec.zip_params;
+    cfg.electrical_bus_id = spec.electrical_bus_id.unwrap_or(hares_types::BusId::MAIN);
     Ok(cfg)
 }
 
@@ -727,6 +728,7 @@ fn spec_config_from_typed(
     // override map) into the sidecar so deny_unknown_fields payloads never
     // see it; it is merged field-wise into the ZIP base.
     let zip_override = merged.remove("zip");
+    let bus_override = merged.remove(RESERVED_ELECTRICAL_BUS_ID_OVERRIDE);
     let zip = merge_zip_override(
         base_zip,
         zip_override.as_ref(),
@@ -758,6 +760,11 @@ fn spec_config_from_typed(
     );
     eq_cfg.setpoints_reconciled = typed.setpoints_reconciled.clone();
     eq_cfg.zip = zip;
+    eq_cfg.electrical_bus_id = resolve_electrical_bus_id(
+        bus_override.as_ref(),
+        spec.electrical_bus_id.or(Some(typed.electrical_bus_id)),
+        &spec.name,
+    )?;
     Ok(eq_cfg)
 }
 
@@ -881,6 +888,7 @@ pub(crate) fn merged_equipment_config(
     // `equipment_config_from_spec` stores in the sidecar (the only ZIP
     // channel).
     let zip_override = merged.remove("zip");
+    let bus_override = merged.remove(RESERVED_ELECTRICAL_BUS_ID_OVERRIDE);
     let zip_params = merge_zip_override(
         spec.zip_params,
         zip_override.as_ref(),
@@ -900,6 +908,11 @@ pub(crate) fn merged_equipment_config(
         primary_role: spec.primary_role.clone(),
         heating_setpoint_source: spec.heating_setpoint_source.clone(),
         cooling_setpoint_source: spec.cooling_setpoint_source.clone(),
+        electrical_bus_id: Some(resolve_electrical_bus_id(
+            bus_override.as_ref(),
+            spec.electrical_bus_id,
+            &spec.name,
+        )?),
     };
     equipment_config_from_spec(&merged_spec)
 }
@@ -907,6 +920,42 @@ pub(crate) fn merged_equipment_config(
 /// The reserved override object that carries an equipment's ZIP
 /// coefficients, which every equipment takes.
 const RESERVED_ZIP_OVERRIDE: &str = "zip";
+
+/// The reserved override key that carries an equipment's electrical bus id.
+/// Like `zip` it travels inside the override map and is peeled into the
+/// [`EquipmentConfig`] sidecar so `deny_unknown_fields` payloads never see
+/// it.
+const RESERVED_ELECTRICAL_BUS_ID_OVERRIDE: &str = "electrical_bus_id";
+
+/// Resolve an equipment's electrical bus id from the reserved
+/// `"electrical_bus_id"` override value (which wins) and the spec's own
+/// field. A malformed override (non-integer, negative, or beyond `u16`) is
+/// a hard configuration error at build time, matching the reserved `zip`
+/// object's ethos.
+fn resolve_electrical_bus_id(
+    override_value: Option<&Value>,
+    spec_value: Option<hares_types::BusId>,
+    equipment_name: &str,
+) -> Result<hares_types::BusId> {
+    let Some(value) = override_value else {
+        return Ok(spec_value.unwrap_or(hares_types::BusId::MAIN));
+    };
+    // Accept any finite integral number in range (so `1.0` from a TOML/JSON
+    // producer lands like `1`), matching the equipment-id parser's style.
+    let Some(id) = value.as_f64() else {
+        return Err(HaresError::Equipment(format!(
+            "equipment '{equipment_name}': \"electrical_bus_id\" must be a \
+             non-negative integer bus id, got: {value}"
+        )));
+    };
+    if !id.is_finite() || id < 0.0 || id.fract() != 0.0 || id > u16::MAX as f64 {
+        return Err(HaresError::Equipment(format!(
+            "equipment '{equipment_name}': invalid electrical_bus_id value {id}: \
+             must be a non-negative integer within u16 range"
+        )));
+    }
+    Ok(hares_types::BusId(id as u16))
+}
 
 /// The removed-key check one override layer's keys run through: the key
 /// is looked up under the class's config type (the same class-to-config
@@ -1221,7 +1270,7 @@ pub(crate) fn validate_wildcard_override(
     for (key, value) in wildcard {
         reject_reserved_key(source, key, &every_equipment)?;
         let key = hares_equipment::canonical_gain_key(key);
-        if key == RESERVED_ZIP_OVERRIDE {
+        if key == RESERVED_ZIP_OVERRIDE || key == RESERVED_ELECTRICAL_BUS_ID_OVERRIDE {
             continue;
         }
         let mut read = false;
@@ -1274,6 +1323,7 @@ fn raw_load_parameters(
             reject_reserved_key(source, key, &spec.name)?;
             let key = canonical_gain_key(key);
             if key == RESERVED_ZIP_OVERRIDE
+                || key == RESERVED_ELECTRICAL_BUS_ID_OVERRIDE
                 || params.is_none_or(|params| params.reads(key, &lookup))
             {
                 nested_insert(&mut merged, key, value);
@@ -1290,7 +1340,9 @@ fn raw_load_parameters(
     }
     if let Some(params) = params
         && let Some(key) = own.keys().map(|key| canonical_gain_key(key)).find(|key| {
-            *key != RESERVED_ZIP_OVERRIDE && !params.reads(key, &|name| merged.get(name))
+            *key != RESERVED_ZIP_OVERRIDE
+                && *key != RESERVED_ELECTRICAL_BUS_ID_OVERRIDE
+                && !params.reads(key, &|name| merged.get(name))
         })
     {
         return Err(HaresError::InvalidEquipmentParameter {
@@ -1325,6 +1377,7 @@ fn apply_typed_overrides(
             reject_shadowed_wh_efficiency(type_name, merged, layers, key, value, equipment)?;
             reject_shadowed_stage_scalar(type_name, merged, layers, key, value, equipment)?;
             if key == RESERVED_ZIP_OVERRIDE
+                || key == RESERVED_ELECTRICAL_BUS_ID_OVERRIDE
                 || typed_reads(type_name, merged, key, value, equipment)?
             {
                 nested_insert(merged, key, value);
@@ -2400,6 +2453,7 @@ pub(super) mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         }
     }
 
@@ -2437,6 +2491,99 @@ pub(super) mod tests {
 
         assert!((cfg.afue - 0.96).abs() < 1e-12);
         assert!((cfg.capacity_w - 12_000.0).abs() < 1e-12);
+    }
+
+    /// The reserved `electrical_bus_id` override reaches the config sidecar
+    /// on the raw and typed paths alike, the spec's own field is the
+    /// fallback, the override wins over the field, and a malformed value
+    /// fails the build rather than silently defaulting to the main bus.
+    #[test]
+    fn electrical_bus_id_override_reaches_the_config() {
+        // Raw path.
+        let raw_spec = raw_load_spec("Lighting");
+        let raw_merged =
+            merged_equipment_config(&raw_spec, &json!({"Lighting": {"electrical_bus_id": 2}}))
+                .expect("the raw override merges");
+        assert_eq!(raw_merged.electrical_bus_id, hares_types::BusId(2));
+
+        // Typed path.
+        let typed_spec = gas_furnace_spec();
+        let typed_merged = merged_equipment_config(
+            &typed_spec,
+            &json!({"Gas Furnace": {"electrical_bus_id": 3}}),
+        )
+        .expect("the typed override merges");
+        assert_eq!(typed_merged.electrical_bus_id, hares_types::BusId(3));
+
+        // The wildcard layer reaches both payload channels through the same
+        // reserved sidecar rather than leaking into either payload schema.
+        let raw_wildcard =
+            merged_equipment_config(&raw_spec, &json!({"all": {"electrical_bus_id": 6}}))
+                .expect("the raw wildcard merges");
+        assert_eq!(raw_wildcard.electrical_bus_id, hares_types::BusId(6));
+        let typed_wildcard =
+            merged_equipment_config(&typed_spec, &json!({"*": {"electrical_bus_id": 6}}))
+                .expect("the typed wildcard merges");
+        assert_eq!(typed_wildcard.electrical_bus_id, hares_types::BusId(6));
+
+        // The spec's own field is the fallback when no override reaches it,
+        // on a typed spec as well as a raw one.
+        let mut field_spec = raw_load_spec("Lighting");
+        field_spec.electrical_bus_id = Some(hares_types::BusId(4));
+        let field_merged = merged_equipment_config(&field_spec, &json!({})).expect("no override");
+        assert_eq!(field_merged.electrical_bus_id, hares_types::BusId(4));
+        let mut typed_field_spec = gas_furnace_spec();
+        typed_field_spec.electrical_bus_id = Some(hares_types::BusId(4));
+        let typed_field_merged =
+            merged_equipment_config(&typed_field_spec, &json!({})).expect("no override");
+        assert_eq!(typed_field_merged.electrical_bus_id, hares_types::BusId(4));
+
+        // A sidecar already present on the typed config is the fallback too,
+        // matching the ZIP sidecar's precedence.
+        let mut typed_sidecar_spec = gas_furnace_spec();
+        typed_sidecar_spec
+            .typed_config
+            .as_mut()
+            .expect("typed config")
+            .electrical_bus_id = hares_types::BusId(4);
+        let typed_sidecar_merged =
+            merged_equipment_config(&typed_sidecar_spec, &json!({})).expect("no override");
+        assert_eq!(
+            typed_sidecar_merged.electrical_bus_id,
+            hares_types::BusId(4)
+        );
+
+        // The override wins over the spec field.
+        let mut both = raw_load_spec("Lighting");
+        both.electrical_bus_id = Some(hares_types::BusId(4));
+        let both_merged =
+            merged_equipment_config(&both, &json!({"Lighting": {"electrical_bus_id": 5}}))
+                .expect("the override wins");
+        assert_eq!(both_merged.electrical_bus_id, hares_types::BusId(5));
+
+        // A malformed value fails closed.
+        let err = merged_equipment_config(
+            &raw_spec,
+            &json!({"Lighting": {"electrical_bus_id": "one"}}),
+        )
+        .expect_err("a non-integer bus id must fail");
+        assert!(err.to_string().contains("electrical_bus_id"), "{err}");
+
+        // A finite integral float lands like an integer, and an
+        // out-of-range value fails closed.
+        let float_merged =
+            merged_equipment_config(&raw_spec, &json!({"Lighting": {"electrical_bus_id": 1.0}}))
+                .expect("an integral float bus id is accepted");
+        assert_eq!(float_merged.electrical_bus_id, hares_types::BusId(1));
+        let out_of_range = merged_equipment_config(
+            &raw_spec,
+            &json!({"Lighting": {"electrical_bus_id": 70_000.0}}),
+        )
+        .expect_err("a bus id beyond u16 must fail");
+        assert!(
+            out_of_range.to_string().contains("electrical_bus_id"),
+            "{out_of_range}"
+        );
     }
 
     /// A non-default load-fraction override on each symmetric heating class
@@ -2623,6 +2770,7 @@ pub(super) mod tests {
             primary_role: Some("heating".to_string()),
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         }
     }
 
@@ -3119,6 +3267,7 @@ pub(super) mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         }
     }
 
@@ -3197,6 +3346,7 @@ pub(super) mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         };
 
         apply_spec_bag_to_typed_config(&mut spec).expect("the raw-text fuel must land normalized");
@@ -3284,6 +3434,7 @@ pub(super) mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         };
 
         let err = apply_spec_bag_to_typed_config(&mut spec)
@@ -3356,6 +3507,7 @@ pub(super) mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         }
     }
 
@@ -3578,6 +3730,7 @@ pub(super) mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         }
     }
 
@@ -3608,6 +3761,7 @@ pub(super) mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         }
     }
 
@@ -3661,6 +3815,7 @@ pub(super) mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         }
     }
 
@@ -3731,6 +3886,7 @@ pub(super) mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         }
     }
 
@@ -4045,6 +4201,7 @@ pub(super) mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         }
     }
 
@@ -4139,6 +4296,8 @@ pub(super) mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -6342,6 +6501,7 @@ pub(super) mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         }
     }
 
@@ -6970,6 +7130,7 @@ pub(super) mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         }
     }
 
@@ -7261,6 +7422,7 @@ pub(super) mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         }
     }
 
@@ -7321,6 +7483,7 @@ pub(super) mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         }
     }
 
@@ -7364,6 +7527,7 @@ pub(super) mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         };
         let typed_payload = match class {
             "PV" => json!({"capacity_w": 5000.0, "tilt_deg": 30.0, "azimuth_deg": 180.0}),

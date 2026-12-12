@@ -451,7 +451,9 @@ impl Equipment for IndirectTank {
     }
 
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
-        self.init_typed(config, env)
+        self.init_typed(config, env)?;
+        crate::config::stamp_electrical_bus(&mut self.ports, config.electrical_bus_id);
+        Ok(())
     }
 
     fn update_control(&mut self, env: &EnvironmentState) -> OperatingMode {
@@ -974,6 +976,8 @@ mod control_domain_tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -1351,6 +1355,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),

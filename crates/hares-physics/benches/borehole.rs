@@ -60,6 +60,8 @@ fn bench_environment() -> EnvironmentState {
             frequency_hz: 60.0,
             nominal_frequency_hz: 60.0,
             island_bus_voltage_pu: None,
+            main_energized_fraction: 1.0,
+            sub_buses: Vec::new(),
         },
         ambient_other_space_c: hares_types::AmbientOtherSpaceTemps::default(),
         schedule_row: None,

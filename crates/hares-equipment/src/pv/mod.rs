@@ -491,7 +491,7 @@ impl PV {
     /// this step (W, positive = producing): the plan's AC output, zero on a
     /// de-energized bus (no MPPT load, no export).
     fn site_availability_ac_w(&self, env: &EnvironmentState) -> f64 {
-        if !env.grid.bus_energized() {
+        if !env.grid.bus_energized(self.electrical_bus_id()) {
             return 0.0;
         }
         // The legacy scalar plan deliberately defers clipping to its final
@@ -859,7 +859,9 @@ impl Equipment for PV {
             return Err(e);
         }
         self.warnings.clear();
-        self.init_typed(config, env)
+        self.init_typed(config, env)?;
+        crate::config::stamp_electrical_bus(&mut self.ports, config.electrical_bus_id);
+        Ok(())
     }
 
     fn drain_warnings(&mut self, out: &mut Vec<Warning>) {
@@ -917,7 +919,7 @@ impl Equipment for PV {
         // bus stays energized and the PV keeps producing alongside the
         // grid-forming source. Panel thermal/soiling states keep evolving
         // either way. See docs/outage-behavior.md.
-        let mut inverter_online = env.grid.bus_energized();
+        let mut inverter_online = env.grid.bus_energized(self.electrical_bus_id());
         if !inverter_online {
             total_ac_power_w = 0.0;
             total_dc_power_w = 0.0;
@@ -943,10 +945,11 @@ impl Equipment for PV {
         let mut der1547_ride_through_s = 0.0;
         let mut der1547_enter_service_s = 0.0;
         let mut der1547_fw_adj_pu = 0.0;
+        let bus_id = self.electrical_bus_id();
         match &mut self.der1547 {
             Some(controller) => {
                 let outcome = controller.step(
-                    env.grid.bus_voltage_pu(),
+                    env.grid.bus_voltage_pu(bus_id),
                     env.grid.frequency_hz,
                     dt.as_secs_f64(),
                     true,
@@ -988,9 +991,9 @@ impl Equipment for PV {
                 der1547_fw_adj_pu = outcome.fw_adj_pu;
             }
             None => {
-                let v = env.grid.bus_voltage_pu();
+                let v = env.grid.bus_voltage_pu(self.electrical_bus_id());
                 let f = env.grid.frequency_hz;
-                let excursion = env.grid.bus_energized()
+                let excursion = env.grid.bus_energized(self.electrical_bus_id())
                     && Der1547Controller::excursion_present(v, f, env.grid.nominal_frequency_hz);
                 if excursion && !self.der1547_unconfigured_in_excursion {
                     self.der1547_unconfigured_excursions += 1;
@@ -1112,6 +1115,8 @@ impl Equipment for PV {
         ports.accumulate(&PortContribution::Electrical {
             active_power_w: (-final_p_w),
             reactive_power_var: final_q_var,
+            bus_id: self.electrical_bus_id(),
+            switchover_unserved_w: 0.0,
         })?;
 
         let mean_irradiance_w_m2 = output.mean_irradiance_w_m2;
@@ -1693,6 +1698,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),

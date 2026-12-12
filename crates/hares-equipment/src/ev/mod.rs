@@ -1907,7 +1907,7 @@ impl Ev {
                 // discharging (the vehicle itself keeps an islanded bus
                 // energized). A de-energized bus removes the supply.
                 EvConnectionState::HomePluggedIn => {
-                    discharge_leg.is_some() || env.grid.bus_energized()
+                    discharge_leg.is_some() || env.grid.bus_energized(self.electrical_bus_id())
                 }
                 // Away: the only modeled supply is the commanded away
                 // charger.
@@ -1971,13 +1971,14 @@ impl Ev {
             } else {
                 0.0
             };
+            let bus_id = self.electrical_bus_id();
             match &mut self.der1547 {
                 Some(controller) => {
                     // `compute_discharge` returns the port's sign
                     // (negative = export); the controller's contract is
                     // injection space (positive = export), negated here.
                     let outcome = controller.step(
-                        env.grid.bus_voltage_pu(),
+                        env.grid.bus_voltage_pu(bus_id),
                         env.grid.frequency_hz,
                         dt.as_secs_f64(),
                         !env.grid.grid_outage(),
@@ -1999,9 +2000,9 @@ impl Ev {
                     self.der1547_step_outcome = Some(outcome);
                 }
                 None => {
-                    let v = env.grid.bus_voltage_pu();
+                    let v = env.grid.bus_voltage_pu(self.electrical_bus_id());
                     let f = env.grid.frequency_hz;
-                    let excursion = env.grid.bus_energized()
+                    let excursion = env.grid.bus_energized(self.electrical_bus_id())
                         && crate::der1547::Der1547Controller::excursion_present(
                             v,
                             f,
@@ -2329,7 +2330,9 @@ impl Equipment for Ev {
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
         self.ready_by_power_warned = false;
         self.warnings.clear();
-        self.init_typed(config, env)
+        self.init_typed(config, env)?;
+        crate::config::stamp_electrical_bus(&mut self.ports, config.electrical_bus_id);
+        Ok(())
     }
 
     fn drain_warnings(&mut self, out: &mut Vec<Warning>) {
@@ -2428,7 +2431,7 @@ impl Equipment for Ev {
         // See docs/outage-behavior.md.
         if self.connection_state == EvConnectionState::HomePluggedIn
             && !power.is_discharge
-            && !env.grid.bus_energized()
+            && !env.grid.bus_energized(self.electrical_bus_id())
         {
             power.charge_leg_ac_w = 0.0;
             power.heater_draw_w = 0.0;
@@ -2449,7 +2452,7 @@ impl Equipment for Ev {
         if self.connection_state == EvConnectionState::HomePluggedIn
             && power.charge_leg_ac_w > 0.0
             && env.grid.grid_outage()
-            && env.grid.bus_energized()
+            && env.grid.bus_energized(self.electrical_bus_id())
         {
             let visible_surplus_w = (-local_net_w).max(0.0);
             power.charge_leg_ac_w = power.charge_leg_ac_w.min(visible_surplus_w);
@@ -2494,16 +2497,19 @@ impl Equipment for Ev {
                 // standby and cell-heater loads on top). A de-energized bus
                 // produces no vars either — a commanded q-setpoint cannot
                 // be served by a dead EVSE.
-                let q_var = if power.is_discharge || env.grid.bus_energized() {
-                    self.compute_reactive_var(inverter_leg_w)
-                } else {
-                    0.0
-                };
+                let q_var =
+                    if power.is_discharge || env.grid.bus_energized(self.electrical_bus_id()) {
+                        self.compute_reactive_var(inverter_leg_w)
+                    } else {
+                        0.0
+                    };
                 self.reactive_power_var = q_var;
 
                 ports.accumulate(&PortContribution::Electrical {
                     active_power_w: (self.active_power_w),
                     reactive_power_var: q_var,
+                    bus_id: self.electrical_bus_id(),
+                    switchover_unserved_w: 0.0,
                 })?;
             }
             EvConnectionState::AwayPluggedIn => {

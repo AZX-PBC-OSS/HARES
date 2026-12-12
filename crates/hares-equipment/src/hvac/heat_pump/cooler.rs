@@ -198,6 +198,7 @@ impl HpCooler {
         cfg.zip = source.zip;
         cfg.zone_map = source.zone_map.clone();
         cfg.zone_capacitance_j_per_k = source.zone_capacitance_j_per_k;
+        cfg.electrical_bus_id = source.electrical_bus_id;
         Ok(cfg)
     }
 }
@@ -267,6 +268,7 @@ impl Equipment for HpCooler {
                 MSHP_CRANKCASE_HEATER_THRESHOLD_C,
             );
         }
+        crate::config::stamp_electrical_bus(&mut self.ports, config.electrical_bus_id);
         Ok(())
     }
 
@@ -531,6 +533,7 @@ impl GshpCooler {
         cfg.zip = source.zip;
         cfg.zone_map = source.zone_map.clone();
         cfg.zone_capacitance_j_per_k = source.zone_capacitance_j_per_k;
+        cfg.electrical_bus_id = source.electrical_bus_id;
         Ok(cfg)
     }
 }
@@ -619,6 +622,7 @@ impl Equipment for GshpCooler {
             ),
         );
         self.pump_zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.pump_zip.pf);
+        crate::config::stamp_electrical_bus(&mut self.ports, config.electrical_bus_id);
         Ok(())
     }
 
@@ -677,7 +681,7 @@ impl Equipment for GshpCooler {
             // AirConditioner carries the compressor/fan response.
             * crate::hvac::reactive::secondary_motor_real_multiplier(
                 &crate::hvac::reactive::LOOP_PUMP_ZIP,
-                env.grid.bus_voltage_pu(),
+                env.grid.bus_voltage_pu(self.electrical_bus_id()),
             )
         } else {
             0.0
@@ -699,12 +703,14 @@ impl Equipment for GshpCooler {
         let pump_q = self.pump_zip.reactive_var_cached(
             &self.pump_zip_pf_cache,
             pump_w,
-            env.grid.bus_voltage_pu(),
+            env.grid.bus_voltage_pu(self.electrical_bus_id()),
         );
         if pump_w > 0.0 || pump_q != 0.0 {
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: (pump_w),
                 reactive_power_var: pump_q,
+                bus_id: self.electrical_bus_id(),
+                switchover_unserved_w: 0.0,
             })?;
         }
 
@@ -990,6 +996,7 @@ impl WshpCooler {
         cfg.zip = source.zip;
         cfg.zone_map = source.zone_map.clone();
         cfg.zone_capacitance_j_per_k = source.zone_capacitance_j_per_k;
+        cfg.electrical_bus_id = source.electrical_bus_id;
         Ok(cfg)
     }
 }
@@ -1069,6 +1076,7 @@ impl Equipment for WshpCooler {
             ),
         );
         self.pump_zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.pump_zip.pf);
+        crate::config::stamp_electrical_bus(&mut self.ports, config.electrical_bus_id);
         Ok(())
     }
 
@@ -1110,7 +1118,7 @@ impl Equipment for WshpCooler {
                 // pump's real response.
                 * crate::hvac::reactive::secondary_motor_real_multiplier(
                     &crate::hvac::reactive::LOOP_PUMP_ZIP,
-                    env.grid.bus_voltage_pu(),
+                    env.grid.bus_voltage_pu(self.electrical_bus_id()),
                 )
         } else {
             0.0
@@ -1130,12 +1138,14 @@ impl Equipment for WshpCooler {
         let pump_q = self.pump_zip.reactive_var_cached(
             &self.pump_zip_pf_cache,
             pump_w,
-            env.grid.bus_voltage_pu(),
+            env.grid.bus_voltage_pu(self.electrical_bus_id()),
         );
         if pump_w > 0.0 || pump_q != 0.0 {
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: (pump_w),
                 reactive_power_var: pump_q,
+                bus_id: self.electrical_bus_id(),
+                switchover_unserved_w: 0.0,
             })?;
         }
 
@@ -1278,6 +1288,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),

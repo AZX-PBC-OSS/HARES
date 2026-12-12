@@ -76,6 +76,7 @@ fn make_spec(name: &str, annual_kwh: f64) -> EquipmentSpec {
         primary_role: None,
         heating_setpoint_source: None,
         cooling_setpoint_source: None,
+        electrical_bus_id: None,
     }
 }
 
@@ -146,6 +147,8 @@ fn base_env(payload: Vec<f64>) -> EnvironmentState {
             frequency_hz: 60.0,
             nominal_frequency_hz: 60.0,
             island_bus_voltage_pu: None,
+            main_energized_fraction: 1.0,
+            sub_buses: Vec::new(),
         },
         schedule_row: None,
         unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -910,6 +913,7 @@ fn hvac_without_setpoints_takes_the_os_hpxml_defaults() {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         },
         EquipmentSpec {
             instance_name: None,
@@ -939,6 +943,7 @@ fn hvac_without_setpoints_takes_the_os_hpxml_defaults() {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         },
     ];
 

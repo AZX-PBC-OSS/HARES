@@ -663,7 +663,9 @@ impl Equipment for GasWH {
     }
 
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
-        self.init_typed(config, env)
+        self.init_typed(config, env)?;
+        crate::config::stamp_electrical_bus(&mut self.ports, config.electrical_bus_id);
+        Ok(())
     }
 
     fn update_control(&mut self, env: &EnvironmentState) -> OperatingMode {
@@ -878,8 +880,8 @@ impl Equipment for GasWH {
         // deep-sag entry): the draft-inducer fan motor's draw evaluates
         // the unit row (the fan-motor row) at the ACTUAL bus voltage. The
         // gas-side heat is voltage invariant.
-        let bus_voltage_pu = env.grid.bus_voltage_pu();
-        let fan_electric_w = if !env.grid.bus_energized() {
+        let bus_voltage_pu = env.grid.bus_voltage_pu(self.electrical_bus_id());
+        let fan_electric_w = if !env.grid.bus_energized(self.electrical_bus_id()) {
             0.0
         } else {
             rated_fan_electric_w * self.zip.deep_sag_real_multiplier(bus_voltage_pu)
@@ -893,6 +895,8 @@ impl Equipment for GasWH {
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: fan_electric_w,
                 reactive_power_var: fan_reactive_var,
+                bus_id: self.electrical_bus_id(),
+                switchover_unserved_w: 0.0,
             })?;
         }
 
@@ -1464,6 +1468,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -1820,6 +1826,7 @@ mod tests {
             )],
             custom: vec![],
             humidity: vec![],
+            electrical_sub_buses: Vec::new(),
         }
     }
 

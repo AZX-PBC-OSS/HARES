@@ -697,6 +697,17 @@ impl Equipment for RoomAC {
 }
 
 impl CoolingCore {
+    /// The electrical bus this core is wired to, read from its electrical
+    /// port declaration. `BusId::MAIN` when it declares no bus. Mirrors
+    /// [`crate::Equipment::electrical_bus_id`] for the inner core, which is
+    /// not itself an `Equipment`.
+    pub(super) fn electrical_bus_id(&self) -> hares_types::BusId {
+        self.ports
+            .iter()
+            .find_map(|decl| decl.electrical_bus_id)
+            .unwrap_or(hares_types::BusId::MAIN)
+    }
+
     /// The resolved cooling parameters the physics steps with: the rated
     /// capacity and EIR of the first stage (the staging solve's entry
     /// point) and the rated SHR the latent degradation reads.
@@ -944,6 +955,7 @@ impl CoolingCore {
             });
         }
 
+        crate::config::stamp_electrical_bus(&mut self.ports, config.electrical_bus_id);
         Ok(())
     }
 
@@ -1481,7 +1493,8 @@ impl CoolingCore {
         // compressor and blower — force off before any override handling
         // (WH precedent). Islanded (battery/generator-backed) homes keep an
         // energized bus and are not affected. See docs/outage-behavior.md.
-        if outage_forces_off(&mut self.hvac, env)
+        let bus_id = self.electrical_bus_id();
+        if outage_forces_off(&mut self.hvac, env, bus_id)
             || unavailable_period_forces_off(&mut self.hvac, env, false, true)
         {
             self.operating_mode = OperatingMode::Off;
@@ -1809,7 +1822,7 @@ impl CoolingCore {
         // AND the cooling coil is not running.
         // A de-energized bus (grid outage without backup) also removes the
         // crankcase heater's supply — it is a standby load, not a source.
-        let crankcase_w = if env.grid.bus_energized() {
+        let crankcase_w = if env.grid.bus_energized(self.electrical_bus_id()) {
             self.crankcase_heater_power_internal(env.weather.outdoor_temp_c, self.last_cooling_rtf)
         } else {
             0.0
@@ -1831,7 +1844,7 @@ impl CoolingCore {
         // and capacity curves, voltage-invariant); the control composition
         // acts on the rated draw, and the voltage response multiplies the
         // result (the two multiplications commute).
-        let bus_voltage_pu = env.grid.bus_voltage_pu();
+        let bus_voltage_pu = env.grid.bus_voltage_pu(self.electrical_bus_id());
         let motor_multiplier = self.zip.deep_sag_real_multiplier(bus_voltage_pu);
         // The blower's real response evaluates the physical fan-motor row
         // (the sentinel or not: pf = 0.0 is reactive-only and must never
@@ -1877,6 +1890,8 @@ impl CoolingCore {
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: (electric_w),
                 reactive_power_var,
+                bus_id: self.electrical_bus_id(),
+                switchover_unserved_w: 0.0,
             })?;
         }
 
@@ -3105,6 +3120,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -7567,6 +7584,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -8569,6 +8588,8 @@ mod dr_tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -9204,6 +9225,8 @@ mod crankcase_tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -9312,6 +9335,8 @@ mod crankcase_tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -9643,6 +9668,8 @@ mod ideal_capacity_tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -10126,6 +10153,8 @@ mod defaults_tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -10172,6 +10201,8 @@ mod defaults_tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -10718,6 +10749,8 @@ mod speed_selection_parity_tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),

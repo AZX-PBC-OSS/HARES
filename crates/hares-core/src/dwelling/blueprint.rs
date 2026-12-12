@@ -891,6 +891,7 @@ mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         }
     }
 
@@ -1163,11 +1164,10 @@ mod tests {
         );
     }
 
-    /// A typed standalone mini-split keeps its system type through the
-    /// autosize rebuild, so inspection and the assembled equipment use the
-    /// same four-stage fallback rather than collapsing to the scalar default.
+    /// A typed standalone mini-split keeps its system type and electrical bus
+    /// sidecar through composition and the autosize rebuild.
     #[test]
-    fn typed_autosized_mini_split_keeps_runtime_fallback_stage_table() {
+    fn typed_autosized_mini_split_preserves_runtime_configuration() {
         let config: hares_equipment::CentralAirConditionerConfig = serde_json::from_value(json!({
             "capacity_w": 24_000.0,
             "eir": 0.3,
@@ -1177,14 +1177,14 @@ mod tests {
         let mut spec = dx_spec("Air Conditioner", "Typed Autosized MSHP", Map::new());
         spec.parameters
             .insert("autosize_cooling".to_string(), json!(true));
-        spec.typed_config = Some(
-            hares_equipment::EquipmentConfig::from_typed(
-                "Typed Autosized MSHP".to_string(),
-                "Air Conditioner".to_string(),
-                config,
-            )
-            .expect("the typed mini-split config builds"),
-        );
+        let mut typed = hares_equipment::EquipmentConfig::from_typed(
+            "Typed Autosized MSHP".to_string(),
+            "Air Conditioner".to_string(),
+            config,
+        )
+        .expect("the typed mini-split config builds");
+        typed.electrical_bus_id = hares_types::BusId(1);
+        spec.typed_config = Some(typed);
         let expected_ratios =
             hares_equipment::hvac::heat_pump::constants::MSHP_COOLING_DEFAULT_STAGE_RATIOS.to_vec();
         let mut builder = builder();
@@ -1226,6 +1226,16 @@ mod tests {
             rated_capacity.value.to_bits(),
             capacities[0].to_bits(),
             "the runtime and inspection ladders start at the same capacity"
+        );
+        let assembled = dwelling
+            .equipment()
+            .iter()
+            .find(|equipment| equipment.descriptor().name == "Typed Autosized MSHP")
+            .expect("the assembled mini-split");
+        assert_eq!(
+            assembled.electrical_bus_id(),
+            hares_types::BusId(1),
+            "composition and autosizing must preserve the typed instance's bus"
         );
     }
 

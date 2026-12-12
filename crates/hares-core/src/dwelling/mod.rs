@@ -229,7 +229,24 @@ fn initialize_equipment(
     env: &EnvironmentState,
 ) -> Result<()> {
     eq.set_electrical_service(service);
-    eq.init(config, env)
+    eq.init(config, env)?;
+    // Every equipment that declares an electrical port must stamp the
+    // configured bus onto it (see `stamp_electrical_bus`): a forgotten
+    // stamp would silently wire the equipment to the main bus and gate it
+    // on the wrong voltage. Development builds catch the omission here
+    // rather than at a step that gates on the wrong bus.
+    debug_assert!(
+        !eq.ports()
+            .iter()
+            .any(|decl| decl.port_type == hares_types::PortType::Electrical)
+            || eq.electrical_bus_id() == config.electrical_bus_id,
+        "equipment '{}' declares an electrical port on {} but its config wires it to {}: \
+         init did not stamp the configured bus",
+        config.name,
+        eq.electrical_bus_id(),
+        config.electrical_bus_id,
+    );
+    Ok(())
 }
 
 /// Entrance-1 unassigned-id rejection, diagnosing *why* the sentinel
@@ -4023,7 +4040,9 @@ impl Dwelling {
             self.equipment(),
             self.environment.schedule(),
             self.environment.schedule_upsample_factor(),
-            self.latest_env.grid.bus_voltage_pu(),
+            self.latest_env
+                .grid
+                .bus_voltage_pu(hares_types::BusId::MAIN),
         )
     }
 
@@ -4406,6 +4425,8 @@ impl Dwelling {
                 .unwrap_or(service.frequency_hz),
             nominal_frequency_hz: service.frequency_hz,
             island_bus_voltage_pu: None,
+            main_energized_fraction: 1.0,
+            sub_buses: Vec::new(),
         });
     }
 
@@ -4696,7 +4717,10 @@ impl Dwelling {
                 self.electrical_solver.net_active_w()
             },
             islanded: self.latest_env.grid.islanded(),
-            bus_voltage_pu: self.latest_env.grid.bus_voltage_pu(),
+            bus_voltage_pu: self
+                .latest_env
+                .grid
+                .bus_voltage_pu(hares_types::BusId::MAIN),
             grid_frequency_hz: self.latest_env.grid.frequency_hz,
             nominal_frequency_hz: self.latest_env.grid.nominal_frequency_hz,
             island_unserved_w: self.island_unserved_w,
@@ -4823,7 +4847,10 @@ impl Dwelling {
                 }
             }
             ObservationKind::Islanded => self.latest_env.grid.islanded() as u8 as f64,
-            ObservationKind::BusVoltagePu => self.latest_env.grid.bus_voltage_pu(),
+            ObservationKind::BusVoltagePu => self
+                .latest_env
+                .grid
+                .bus_voltage_pu(hares_types::BusId::MAIN),
             ObservationKind::GridFrequencyHz => self.latest_env.grid.frequency_hz,
             ObservationKind::NominalFrequencyHz => self.latest_env.grid.nominal_frequency_hz,
             ObservationKind::ZoneTemperature { id, .. } => self.zone_temperature_c(*id)?,
@@ -6917,6 +6944,7 @@ mod tests {
     use hares_equipment::config::ConfigValue;
     use hares_equipment::{Equipment, EquipmentConfig};
     use hares_tariff::ElectricTariff;
+    use hares_types::BusId;
     use hares_types::ports::{PortContribution, PortSlots};
     use hares_types::{
         ControlCapabilities, ControlSignal, CoreCapabilities, CoreOutput, DRLevel, EndUse,
@@ -7988,6 +8016,8 @@ destination = "memory"
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: self.active_power_kw * 1000.0,
                 reactive_power_var: self.reactive_power_var,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })?;
             // Keep CoreOutput consistent with the port contribution above
             // (validate_port_core_electrical_consistency is unconditional).
@@ -8122,6 +8152,8 @@ destination = "memory"
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: 0.0000,
                 reactive_power_var: 0.0,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })?;
             self.core_output.flows.electric_w = Some(hares_types::ElectricPower::consumption(0.0)?);
             Ok(())
@@ -8339,6 +8371,8 @@ destination = "memory"
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: self.true_power_kw * 1000.0,
                 reactive_power_var: 0.0,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })?;
             Ok(())
         }
@@ -8460,6 +8494,8 @@ destination = "memory"
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: self.active_power_kw * 1000.0,
                 reactive_power_var: self.silent_reactive_kvar,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })?;
             Ok(())
         }
@@ -8580,6 +8616,8 @@ destination = "memory"
                 ports.accumulate(&PortContribution::Electrical {
                     active_power_w: 1.0000,
                     reactive_power_var: 0.0,
+                    bus_id: BusId::MAIN,
+                    switchover_unserved_w: 0.0,
                 })?;
             }
             Ok(())
@@ -12932,6 +12970,7 @@ occupancy = 1.0
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         };
 
         let base_cfg = equipment_config_from_spec(&spec).expect("raw spec conversion must succeed");
@@ -13229,6 +13268,8 @@ occupancy = 1.0
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -13423,6 +13464,8 @@ occupancy = 1.0
                     frequency_hz: 60.0,
                     nominal_frequency_hz: 60.0,
                     island_bus_voltage_pu: None,
+                    main_energized_fraction: 1.0,
+                    sub_buses: Vec::new(),
                 },
                 schedule_row: None,
                 unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -14518,6 +14561,8 @@ occupancy = 0.0
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: 500.0000,
                 reactive_power_var: 0.1,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })?;
             ports.accumulate(&PortContribution::Thermal {
                 zone: ZoneId(1),
@@ -14634,6 +14679,8 @@ occupancy = 0.0
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: self.power_w,
                 reactive_power_var: 0.0,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })?;
             // Keep CoreOutput consistent with the port contribution above
             // (validate_port_core_electrical_consistency is unconditional).
@@ -15071,6 +15118,8 @@ occupancy = 0.0
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: self.power_w,
                 reactive_power_var: 0.0,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })?;
             if self.heats_zone {
                 ports.accumulate(&PortContribution::Thermal {

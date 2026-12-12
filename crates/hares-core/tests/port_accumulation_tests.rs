@@ -5,8 +5,8 @@
 //! entire simulated timestep with multiple equipment contributions.
 
 use hares_types::{
-    DomainId, FluidNodeId, FluidType, FuelType, HeatTransferDirection, LoopId, PortContribution,
-    PortDeclaration, PortSlots, ThermalAccumulator, ThermalCategory, ZoneId,
+    BusId, DomainId, FluidNodeId, FluidType, FuelType, HeatTransferDirection, LoopId,
+    PortContribution, PortDeclaration, PortSlots, ThermalAccumulator, ThermalCategory, ZoneId,
 };
 
 fn approx_eq(left: f64, right: f64) {
@@ -45,6 +45,8 @@ fn electrical(active_kw: f64) -> PortContribution {
     PortContribution::Electrical {
         active_power_w: active_kw * 1000.0,
         reactive_power_var: 0.0,
+        bus_id: BusId::MAIN,
+        switchover_unserved_w: 0.0,
     }
 }
 
@@ -101,12 +103,16 @@ fn reactive_power_accumulates_algebraically() {
         .accumulate(&PortContribution::Electrical {
             active_power_w: 1.0,
             reactive_power_var: 0.5,
+            bus_id: BusId::MAIN,
+            switchover_unserved_w: 0.0,
         })
         .unwrap();
     ports
         .accumulate(&PortContribution::Electrical {
             active_power_w: 1.0,
             reactive_power_var: -0.2,
+            bus_id: BusId::MAIN,
+            switchover_unserved_w: 0.0,
         })
         .unwrap();
     approx_eq(ports.electrical.reactive_power_var, 0.3);

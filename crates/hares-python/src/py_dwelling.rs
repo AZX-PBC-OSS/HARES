@@ -2734,7 +2734,10 @@ impl PyDwelling {
         // service voltage (0.0 = outage); `grid_bus_voltage_pu` is the bus
         // voltage equipment actually sees (nonzero when a backup source
         // islands the home).
-        dict.set_item("grid_bus_voltage_pu", env.grid.bus_voltage_pu())?;
+        dict.set_item(
+            "grid_bus_voltage_pu",
+            env.grid.bus_voltage_pu(hares_types::BusId::MAIN),
+        )?;
         dict.set_item("grid_islanded", env.grid.islanded())?;
         // Islanded-imbalance accounting: residual load the island sources
         // could not cover / surplus generation the island could not absorb.
@@ -4225,6 +4228,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),

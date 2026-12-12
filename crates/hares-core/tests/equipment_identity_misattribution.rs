@@ -342,6 +342,7 @@ fn malformed_equipment_id_rejection_names_the_received_value() {
         primary_role: None,
         heating_setpoint_source: None,
         cooling_setpoint_source: None,
+        electrical_bus_id: None,
     };
     spec.parameters
         .insert("equipment_id".to_string(), serde_json::json!(-1));
@@ -409,6 +410,7 @@ fn equipment_named_total_at_build_time_never_silences_the_aggregate_total() {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         })
         .expect("add spec");
     let mut dwelling = blueprint

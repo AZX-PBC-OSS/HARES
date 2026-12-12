@@ -359,7 +359,9 @@ impl Equipment for ScheduledLoad {
     }
 
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
-        self.init_from_config(config, env)
+        self.init_from_config(config, env)?;
+        crate::config::stamp_electrical_bus(&mut self.ports, config.electrical_bus_id);
+        Ok(())
     }
 
     fn update_control(&mut self, _env: &EnvironmentState) -> OperatingMode {
@@ -393,7 +395,7 @@ impl Equipment for ScheduledLoad {
                  the load's outputs are zero for the step"
             );
         }
-        if !env.grid.bus_energized() || period_zeroed {
+        if !env.grid.bus_energized(self.electrical_bus_id()) || period_zeroed {
             self.last_non_zero_power_w = 0.0;
             self.last_non_zero_gas_w = 0.0;
             self.last_nominal_draw_w = None;
@@ -529,7 +531,7 @@ impl Equipment for ScheduledLoad {
                 let q = self.zip.reactive_var_cached(
                     &self.zip_pf_cache,
                     override_w,
-                    env.grid.bus_voltage_pu(),
+                    env.grid.bus_voltage_pu(self.electrical_bus_id()),
                 );
                 (override_w, q, 0.0, (override_w > 0.0).then_some(override_w))
             } else {
@@ -592,7 +594,7 @@ impl Equipment for ScheduledLoad {
                     // recorded deep-sag form (the monotone hold for the
                     // classes whose physics is monotone), and the reactive
                     // side scales with the evaluated real draw.
-                    let voltage_pu = env.grid.bus_voltage_pu();
+                    let voltage_pu = env.grid.bus_voltage_pu(self.electrical_bus_id());
                     let real_w = scheduled_power_w * self.zip.deep_sag_real_multiplier(voltage_pu);
                     let reactive_var =
                         self.zip
@@ -620,6 +622,8 @@ impl Equipment for ScheduledLoad {
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: (electric_power_w),
                 reactive_power_var,
+                bus_id: self.electrical_bus_id(),
+                switchover_unserved_w: 0.0,
             })?;
             self.last_non_zero_power_w = electric_power_w;
         } else {
@@ -1198,6 +1202,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -4237,24 +4243,62 @@ mod tests {
         );
     }
 
+    /// An equipment configured on a non-main bus declares that bus, gates on
+    /// that bus's energization (never on MAIN's), and writes its electrical
+    /// contribution to that bus. The declaration, the gate, and the port
+    /// write all read one bus id, so a mis-wired equipment cannot run on a
+    /// dead bus or deposit on the wrong one.
     #[test]
-    fn dbg_sl() {
-        let config = config_with_schedule("s", "Lighting", &[2.0]);
+    fn electrical_bus_id_wires_declaration_gating_and_contribution() {
+        let mut config = config_with_schedule("s", "Lighting", &[2.0]);
+        config.electrical_bus_id = hares_types::BusId(1);
         let mut eq = ScheduledLoad::new(config.clone(), hares_types::EndUse::LIGHTING, "Lighting");
-        let env = base_env();
+        let mut env = base_env();
         eq.init(&config, &env).unwrap();
-        eq.apply_control(&ControlSignal::LoadFraction { fraction: 0.5 })
-            .unwrap();
-        let mut ports = PortSlots {
-            thermal: vec![hares_types::ThermalAccumulator::new(ZoneId(1))],
-            ..PortSlots::default()
-        };
+        assert!(
+            eq.ports()
+                .contains(&hares_types::PortDeclaration::electrical_on_bus(
+                    hares_types::BusId(1)
+                )),
+            "the configured bus must reach the electrical declaration"
+        );
+        assert_eq!(eq.electrical_bus_id(), hares_types::BusId(1));
+
+        // Utility out, MAIN dead, the sub-bus islanded: the load runs on its
+        // own bus and deposits there, not on the dead main bus.
+        env.grid.voltage_pu = 0.0;
+        env.grid.island_bus_voltage_pu = None;
+        env.grid.set_sub_bus(hares_types::SubBusGridState::islanded(
+            hares_types::BusId(1),
+            1.0,
+        ));
+        let mut ports = PortSlots::from_declarations(eq.ports());
         eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
-        eprintln!(
-            "DBG net={} telem={} sched_w={}",
-            ports.electrical.net_active_w(),
-            eq.telemetry().get(tk::ELECTRIC_KW).unwrap_or(-9.0),
-            eq.power_source.value_at(&env).unwrap_or(-9.0)
+        assert_eq!(
+            ports.electrical.load_power_w, 0.0,
+            "the dead MAIN bus receives nothing"
+        );
+        assert!(
+            ports
+                .electrical_on_bus(hares_types::BusId(1))
+                .unwrap()
+                .load_power_w
+                > 0.0,
+            "the islanded sub-bus carries the load"
+        );
+
+        // Sub-bus isolated and dead while MAIN is live: the load drops to
+        // zero despite the live utility bus.
+        let mut dead_sub = hares_types::SubBusGridState::new(hares_types::BusId(1));
+        dead_sub.isolated_from_main = true;
+        let mut env = base_env();
+        env.grid.set_sub_bus(dead_sub);
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+        assert_eq!(
+            ports.electrical_totals().net_active_w(),
+            0.0,
+            "a dead sub-bus drops the load even with a live MAIN bus"
         );
     }
 }

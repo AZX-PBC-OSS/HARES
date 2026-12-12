@@ -2718,6 +2718,7 @@ mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         }];
         let schema = crate::build_schema_for_specs(&specs, 1, &[]);
         let result = plan_for(&schema, &test_config(None));

@@ -1489,7 +1489,7 @@ impl Battery {
         // them even when a later operation returns an error.
         let site_export_allowances = std::mem::take(&mut self.site_export_allowances);
         let net_load_w = self.effective_local_net_w(ports, site_export_allowances);
-        let bus_dead = !env.grid.bus_energized();
+        let bus_dead = !env.grid.bus_energized(self.electrical_bus_id());
         let period_idle = env.unavailable_periods.zeroes_battery();
         let grid_outage = env.grid.grid_outage();
         let anti_island = grid_outage && !self.grid_forming;
@@ -1660,6 +1660,7 @@ impl Battery {
         // the plan is re-solved offline (all harvest booked to curtailment);
         // an active droop reallocates in reverse priority.
         let mut der = DerTelemetry::default();
+        let bus_id = self.electrical_bus_id();
         match &mut self.der1547 {
             Some(controller) => {
                 let p_normal_w = plan.net_injection_w();
@@ -1682,7 +1683,7 @@ impl Battery {
                     };
                 let p_floor_w = -ac_charge_headroom_w.min(ac_charge_source_w).min(s_eff);
                 let outcome = controller.step(
-                    env.grid.bus_voltage_pu(),
+                    env.grid.bus_voltage_pu(bus_id),
                     env.grid.frequency_hz,
                     dt_s,
                     !grid_outage,
@@ -1718,9 +1719,9 @@ impl Battery {
                 };
             }
             None => {
-                let v = env.grid.bus_voltage_pu();
+                let v = env.grid.bus_voltage_pu(self.electrical_bus_id());
                 let f = env.grid.frequency_hz;
-                let excursion = env.grid.bus_energized()
+                let excursion = env.grid.bus_energized(self.electrical_bus_id())
                     && Der1547Controller::excursion_present(v, f, env.grid.nominal_frequency_hz);
                 if excursion && !self.der1547_unconfigured_in_excursion {
                     self.der1547_unconfigured_excursions += 1;
@@ -2007,6 +2008,8 @@ impl Battery {
         ports.accumulate(&PortContribution::Electrical {
             active_power_w: (port_power_w),
             reactive_power_var: clamped_q_var,
+            bus_id: self.electrical_bus_id(),
+            switchover_unserved_w: 0.0,
         })?;
 
         // -- Optional thermal port: heat from ohmic losses only --
@@ -2347,7 +2350,8 @@ impl Equipment for Battery {
         // seeing this availability. Only physical bus loss or anti-islanding
         // removes PV availability; an HPXML unavailable period idles only the
         // battery pack while integrated PV keeps running.
-        let offline = !env.grid.bus_energized() || (env.grid.grid_outage() && !self.grid_forming);
+        let offline = !env.grid.bus_energized(self.electrical_bus_id())
+            || (env.grid.grid_outage() && !self.grid_forming);
         self.prepared_pv_availability_w = Some(if offline {
             0.0
         } else {
@@ -2444,7 +2448,9 @@ impl Equipment for Battery {
 
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
         self.warnings.clear();
-        self.init_typed(config, env)
+        self.init_typed(config, env)?;
+        crate::config::stamp_electrical_bus(&mut self.ports, config.electrical_bus_id);
+        Ok(())
     }
 
     fn drain_warnings(&mut self, out: &mut Vec<Warning>) {
@@ -2521,7 +2527,7 @@ impl Equipment for Battery {
         // Standby electronics and the cell heater lose their supply too
         // (gated below). During islanded operation the bus is energized and
         // dispatch proceeds normally. See docs/outage-behavior.md.
-        let bus_dead = !env.grid.bus_energized();
+        let bus_dead = !env.grid.bus_energized(self.electrical_bus_id());
 
         // An unavailable period zeroing the battery's rows (`Power Outage`:
         // `battery_charging` and `battery_discharging`) leaves the battery
@@ -2615,10 +2621,11 @@ impl Equipment for Battery {
         // convention that leaves the battery idle for the step whatever
         // the bus.
         let dispatch_live = self.grid_connected && !bus_dead && !period_idle;
+        let bus_id = self.electrical_bus_id();
         match &mut self.der1547 {
             Some(controller) => {
                 let outcome = controller.step(
-                    env.grid.bus_voltage_pu(),
+                    env.grid.bus_voltage_pu(bus_id),
                     env.grid.frequency_hz,
                     dt_s,
                     !env.grid.grid_outage(),
@@ -2658,9 +2665,9 @@ impl Equipment for Battery {
                 };
             }
             None => {
-                let v = env.grid.bus_voltage_pu();
+                let v = env.grid.bus_voltage_pu(self.electrical_bus_id());
                 let f = env.grid.frequency_hz;
-                let excursion = env.grid.bus_energized()
+                let excursion = env.grid.bus_energized(self.electrical_bus_id())
                     && Der1547Controller::excursion_present(v, f, env.grid.nominal_frequency_hz);
                 if excursion && !self.der1547_unconfigured_in_excursion {
                     self.der1547_unconfigured_excursions += 1;
@@ -3626,6 +3633,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -7868,7 +7877,7 @@ mod tests {
         dead.grid.voltage_pu = 0.0;
         dead.grid.island_bus_voltage_pu = None;
         assert!(
-            !dead.grid.bus_energized(),
+            !dead.grid.bus_energized(hares_types::BusId::MAIN),
             "fixture: the outage's bus is de-energized"
         );
         for step in 0..2 {

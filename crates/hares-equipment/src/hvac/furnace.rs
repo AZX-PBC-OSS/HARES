@@ -291,6 +291,7 @@ impl Equipment for ElectricFurnace {
         self.telemetry = electric_furnace_default_telemetry();
         register_ebm_telemetry_keys(&mut self.telemetry);
         self.core_output = CoreOutput::default();
+        crate::config::stamp_electrical_bus(&mut self.ports, config.electrical_bus_id);
         Ok(())
     }
 
@@ -302,7 +303,8 @@ impl Equipment for ElectricFurnace {
         // calls or overrides. Gated before override handling; islanded
         // (battery/generator-backed) homes keep an energized bus and are
         // not affected. See docs/outage-behavior.md.
-        if outage_forces_off(&mut self.hvac, env)
+        let bus_id = self.electrical_bus_id();
+        if outage_forces_off(&mut self.hvac, env, bus_id)
             || unavailable_period_forces_off(&mut self.hvac, env, true, false)
         {
             self.operating_mode = OperatingMode::Off;
@@ -347,7 +349,7 @@ impl Equipment for ElectricFurnace {
         // row, and its waste heat follows its scaled draw. The control
         // composition (duty) acts on the rated draw; the voltage response
         // multiplies the result (the two multiplications commute).
-        let bus_voltage_pu = env.grid.bus_voltage_pu();
+        let bus_voltage_pu = env.grid.bus_voltage_pu(self.electrical_bus_id());
         let element_multiplier = self.zip.deep_sag_real_multiplier(bus_voltage_pu);
         // The blower's real response evaluates the physical fan-motor row
         // (the sentinel or not: pf = 0.0 is reactive-only and must never
@@ -390,6 +392,8 @@ impl Equipment for ElectricFurnace {
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: (electric_w),
                 reactive_power_var,
+                bus_id: self.electrical_bus_id(),
+                switchover_unserved_w: 0.0,
             })?;
         }
         if total_sensible_w > 0.0 {
@@ -887,6 +891,7 @@ impl Equipment for GasFurnace {
         self.telemetry = gas_furnace_default_telemetry();
         register_ebm_telemetry_keys(&mut self.telemetry);
         self.core_output = CoreOutput::default();
+        crate::config::stamp_electrical_bus(&mut self.ports, config.electrical_bus_id);
         Ok(())
     }
 
@@ -898,7 +903,8 @@ impl Equipment for GasFurnace {
         // calls or overrides. Gated before override handling; islanded
         // (battery/generator-backed) homes keep an energized bus and are
         // not affected. See docs/outage-behavior.md.
-        if outage_forces_off(&mut self.hvac, env)
+        let bus_id = self.electrical_bus_id();
+        if outage_forces_off(&mut self.hvac, env, bus_id)
             || unavailable_period_forces_off(&mut self.hvac, env, true, false)
         {
             self.operating_mode = OperatingMode::Off;
@@ -944,7 +950,7 @@ impl Equipment for GasFurnace {
         // heat follows the scaled draw. The fuel-side heat is voltage
         // invariant. The control composition (duty) acts on the rated
         // draw; the voltage response multiplies the result.
-        let bus_voltage_pu = env.grid.bus_voltage_pu();
+        let bus_voltage_pu = env.grid.bus_voltage_pu(self.electrical_bus_id());
         let fan_multiplier = self.zip.deep_sag_real_multiplier(bus_voltage_pu);
         let fan_w = (self.fan_power_w * duty) * sf * fan_multiplier;
         let fuel_input_w = if gross_capacity_w > 0.0 {
@@ -973,6 +979,8 @@ impl Equipment for GasFurnace {
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: (fan_w),
                 reactive_power_var,
+                bus_id: self.electrical_bus_id(),
+                switchover_unserved_w: 0.0,
             })?;
         }
         if total_sensible_w > 0.0 {
@@ -1664,6 +1672,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),

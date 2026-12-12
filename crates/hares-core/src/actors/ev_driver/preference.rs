@@ -42,8 +42,8 @@ pub struct DecisionContext<'a> {
     pub pack_temp_c: Option<f64>,
     /// True while the vehicle is physically connected to the home EVSE
     /// (`DriverPhase::HomePluggedIn`). The preconditioning estimate also
-    /// requires the grid bus energized (`env.grid.bus_energized()`): a
-    /// heater with no supply cannot warm the pack.
+    /// requires the grid bus energized (`GridState::bus_energized` on the
+    /// main bus): a heater with no supply cannot warm the pack.
     pub home_plugged_in: bool,
 }
 
@@ -229,7 +229,7 @@ pub(super) fn needed_charge_hours_to_target(
 /// cannot promise a warm-up and returns `None`.
 fn preconditioning_raw_hours(energy_j: f64, ctx: &DecisionContext) -> Option<f64> {
     let capability = ctx.pack_preconditioning?;
-    if !ctx.home_plugged_in || !ctx.env.grid.bus_energized() {
+    if !ctx.home_plugged_in || !ctx.env.grid.bus_energized(hares_types::BusId::MAIN) {
         return None;
     }
     let pack_temp_c = ctx.pack_temp_c?;

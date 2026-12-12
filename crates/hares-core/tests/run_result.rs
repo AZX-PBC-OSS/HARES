@@ -1024,6 +1024,7 @@ fn load_equipment_init_warning_reaches_dwelling_and_run_result() {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         })
         .expect("add the microwave spec");
     let mut dwelling = blueprint.build().expect("dwelling builds");

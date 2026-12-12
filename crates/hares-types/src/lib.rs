@@ -13,6 +13,7 @@ extern crate uom;
 
 #[cfg(feature = "profiling")]
 pub mod alloc_count;
+pub mod bus;
 #[cfg(feature = "observe")]
 pub mod clamp_census;
 pub mod control_signal;
@@ -43,6 +44,7 @@ pub mod thermostat_band;
 pub mod warning;
 pub mod zone_map;
 
+pub use bus::*;
 pub use control_signal::*;
 pub use domain_solver::*;
 pub use electrical_service::*;
@@ -133,6 +135,8 @@ pub mod test_utils {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: crate::environment::UnavailablePeriodState::default(),

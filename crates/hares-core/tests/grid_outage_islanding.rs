@@ -4,7 +4,7 @@
 //! `Dwelling::set_grid_voltage(0.0)` signals a **utility** outage. The
 //! dwelling resolves bus energization at the start of each timestep:
 //! - no island-capable source → the bus is dead
-//!   (`GridState::bus_energized() == false`) and every load force-offs at
+//!   (`GridState::bus_energized(BusId::MAIN) == false`) and every load force-offs at
 //!   the control level;
 //! - an island-capable source (battery with usable charge, generator,
 //!   discharging V2G EV) → the bus is held at nominal
@@ -346,7 +346,7 @@ fn outage_without_backup_deenergizes_bus_and_drops_loads() {
         "voltage_pu 0.0 signals a utility outage"
     );
     assert!(
-        !grid.bus_energized(),
+        !grid.bus_energized(hares_types::BusId::MAIN),
         "no island source → the bus must be de-energized"
     );
     assert_eq!(grid.island_bus_voltage_pu, None);
@@ -553,7 +553,7 @@ fn outage_with_depleted_battery_does_not_island() {
 
     let grid = &dwelling.latest_env().grid;
     assert!(
-        !grid.bus_energized(),
+        !grid.bus_energized(hares_types::BusId::MAIN),
         "a battery at its SOC floor cannot island the home"
     );
 
@@ -700,14 +700,17 @@ fn ev_at_discharge_floor_with_latched_export_does_not_hold_bus() {
     let grid = &dwelling.latest_env().grid;
     assert!(grid.grid_outage());
     assert!(
-        !grid.bus_energized(),
+        !grid.bus_energized(hares_types::BusId::MAIN),
         "an EV delivering zero watts must not hold the bus energized"
     );
     assert_eq!(grid.island_bus_voltage_pu, None);
 
     dwelling.step().expect("second outage step");
     assert!(
-        !dwelling.latest_env().grid.bus_energized(),
+        !dwelling
+            .latest_env()
+            .grid
+            .bus_energized(hares_types::BusId::MAIN),
         "the phantom source never energizes the bus"
     );
 }
@@ -755,7 +758,7 @@ fn dr_shed_ev_does_not_island() {
     dwelling.step().expect("outage step");
     let grid = &dwelling.latest_env().grid;
     assert!(
-        !grid.bus_energized(),
+        !grid.bus_energized(hares_types::BusId::MAIN),
         "a DR-shed EV delivers nothing and must not island the home"
     );
     assert_eq!(grid.island_bus_voltage_pu, None);
@@ -821,7 +824,10 @@ fn island_follows_ev_delivery_and_collapses_when_it_stops() {
         "the pack ends at its strategy floor: delivery stopped"
     );
     assert!(
-        !dwelling.latest_env().grid.bus_energized(),
+        !dwelling
+            .latest_env()
+            .grid
+            .bus_energized(hares_types::BusId::MAIN),
         "the island collapses when the delivery stops"
     );
 }

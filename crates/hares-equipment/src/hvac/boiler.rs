@@ -409,6 +409,7 @@ impl Equipment for ElectricBoiler {
         self.telemetry = electric_boiler_default_telemetry();
         register_ebm_telemetry_keys(&mut self.telemetry);
         self.core_output = CoreOutput::default();
+        crate::config::stamp_electrical_bus(&mut self.ports, config.electrical_bus_id);
         Ok(())
     }
 
@@ -420,7 +421,8 @@ impl Equipment for ElectricBoiler {
         // calls or overrides. Gated before override handling; islanded
         // (battery/generator-backed) homes keep an energized bus and are
         // not affected. See docs/outage-behavior.md.
-        if outage_forces_off(&mut self.hvac, env)
+        let bus_id = self.electrical_bus_id();
+        if outage_forces_off(&mut self.hvac, env, bus_id)
             || unavailable_period_forces_off(&mut self.hvac, env, true, false)
         {
             self.operating_mode = OperatingMode::Off;
@@ -464,7 +466,7 @@ impl Equipment for ElectricBoiler {
         // shares honored); the circulation pump motor evaluates its own
         // pump-motor row. The control composition (duty) acts on the
         // rated draw; the voltage response multiplies the result.
-        let bus_voltage_pu = env.grid.bus_voltage_pu();
+        let bus_voltage_pu = env.grid.bus_voltage_pu(self.electrical_bus_id());
         let element_multiplier = self.zip.deep_sag_real_multiplier(bus_voltage_pu);
         // The pump's real response evaluates the physical pump-motor row
         // (the sentinel or not: pf = 0.0 is reactive-only and must never
@@ -553,19 +555,22 @@ impl Equipment for ElectricBoiler {
         // Per-component reactive (see `hvac::reactive`): the resistance
         // element at the unit ZIP (pf 1.0 → Q ≡ 0), the circulation pump
         // motor at pf 0.84.
-        let reactive_power_var =
-            self.zip
-                .reactive_var_cached(&self.zip_pf_cache, element_w, env.grid.bus_voltage_pu())
-                + self.pump_zip.reactive_var_cached(
-                    &self.pump_zip_pf_cache,
-                    pump_w,
-                    env.grid.bus_voltage_pu(),
-                );
+        let reactive_power_var = self.zip.reactive_var_cached(
+            &self.zip_pf_cache,
+            element_w,
+            env.grid.bus_voltage_pu(self.electrical_bus_id()),
+        ) + self.pump_zip.reactive_var_cached(
+            &self.pump_zip_pf_cache,
+            pump_w,
+            env.grid.bus_voltage_pu(self.electrical_bus_id()),
+        );
         let ebm_window = step_equivalent_battery(&self.hvac, env)?;
         if electric_w > 0.0 {
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: (electric_w),
                 reactive_power_var,
+                bus_id: self.electrical_bus_id(),
+                switchover_unserved_w: 0.0,
             })?;
         }
 
@@ -1044,6 +1049,7 @@ impl Equipment for GasBoiler {
         self.telemetry = gas_boiler_default_telemetry();
         register_ebm_telemetry_keys(&mut self.telemetry);
         self.core_output = CoreOutput::default();
+        crate::config::stamp_electrical_bus(&mut self.ports, config.electrical_bus_id);
         Ok(())
     }
 
@@ -1055,7 +1061,8 @@ impl Equipment for GasBoiler {
         // calls or overrides. Gated before override handling; islanded
         // (battery/generator-backed) homes keep an energized bus and are
         // not affected. See docs/outage-behavior.md.
-        if outage_forces_off(&mut self.hvac, env)
+        let bus_id = self.electrical_bus_id();
+        if outage_forces_off(&mut self.hvac, env, bus_id)
             || unavailable_period_forces_off(&mut self.hvac, env, true, false)
         {
             self.operating_mode = OperatingMode::Off;
@@ -1159,7 +1166,7 @@ impl Equipment for GasBoiler {
         // deep-sag entry): the circulation pump motor's draw evaluates the
         // unit row (the pump-motor row) at the ACTUAL bus voltage. The
         // fuel-side heat is voltage invariant.
-        let bus_voltage_pu = env.grid.bus_voltage_pu();
+        let bus_voltage_pu = env.grid.bus_voltage_pu(self.electrical_bus_id());
         let electric_w = if thermal_output_w > 0.0 {
             self.pump_w * sf * self.zip.deep_sag_real_multiplier(bus_voltage_pu)
         } else {
@@ -1180,6 +1187,8 @@ impl Equipment for GasBoiler {
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: (electric_w),
                 reactive_power_var,
+                bus_id: self.electrical_bus_id(),
+                switchover_unserved_w: 0.0,
             })?;
         }
         if thermal_output_w > 0.0 {
@@ -1531,6 +1540,7 @@ fn declared_fluid_port(loop_id: Option<LoopId>) -> PortDeclaration {
         domain_id: None,
         fluid_type: Some(FluidType::Water),
         fluid_node_id: None,
+        electrical_bus_id: None,
     }
 }
 
@@ -1821,6 +1831,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),

@@ -1316,8 +1316,16 @@ impl Dwelling {
     fn ensure_ports_satisfied(&self, eq: &dyn Equipment) -> Result<()> {
         for decl in eq.ports() {
             let satisfied = match decl.port_type {
-                // Singletons: always present via `PortSlots::default` parts.
-                hares_types::PortType::Electrical | hares_types::PortType::Fuel => true,
+                // The main bus is always present via `PortSlots::default`; a
+                // non-main electrical declaration must name a bus the frozen
+                // table already carries, else the equipment's contributions
+                // would land nowhere at step time.
+                hares_types::PortType::Electrical => {
+                    let bus_id = decl.electrical_bus_id.unwrap_or(hares_types::BusId::MAIN);
+                    self.ports.electrical_on_bus(bus_id).is_some()
+                }
+                // Fuel is a singleton, always present via `PortSlots::default`.
+                hares_types::PortType::Fuel => true,
                 hares_types::PortType::Thermal => decl
                     .zone
                     .is_some_and(|z| self.ports.thermal.iter().any(|t| t.zone == z)),
@@ -1344,17 +1352,18 @@ impl Dwelling {
             if !satisfied {
                 return Err(HaresError::Equipment(format!(
                     "equipment '{}' declares a {:?} port (zone={:?}, loop={:?}, \
-                     domain={:?}) with no accumulator in the dwelling's port-slot \
-                     table, and the table is frozen because stepping has begun \
-                     (step {}): its contributions through that port would be \
-                     silently miswired or dropped. Add the equipment before the \
-                     first step, or declare it against a zone/loop/domain the \
-                     dwelling already carries.",
+                     domain={:?}, electrical_bus={:?}) with no accumulator in the \
+                     dwelling's port-slot table, and the table is frozen because \
+                     stepping has begun (step {}): its contributions through that \
+                     port would be silently miswired or dropped. Add the equipment \
+                     before the first step, or declare it against a zone/loop/domain \
+                     the dwelling already carries.",
                     eq.descriptor().name,
                     decl.port_type,
                     decl.zone,
                     decl.loop_id,
                     decl.domain_id,
+                    decl.electrical_bus_id,
                     self.clock.current_step
                 )));
             }

@@ -16,9 +16,9 @@ use chrono::{Duration, FixedOffset, TimeZone};
 use hares_core::{Dwelling, DwellingConfig};
 use hares_equipment::Equipment;
 use hares_types::{
-    ControlCapabilities, CoreCapabilities, CoreOutput, ElectricPower, EndUse, EnvironmentState,
-    EquipmentDescriptor, EquipmentId, FuelType, HaresError, OperatingMode, PortContribution,
-    PortSlots, Telemetry, TelemetryField,
+    BusId, ControlCapabilities, CoreCapabilities, CoreOutput, ElectricPower, EndUse,
+    EnvironmentState, EquipmentDescriptor, EquipmentId, FuelType, HaresError, OperatingMode,
+    PortContribution, PortSlots, Telemetry, TelemetryField,
 };
 use serde_json::json;
 
@@ -182,6 +182,8 @@ impl Equipment for BoundaryProbe {
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: self.electric_load_kw * 1000.0,
                 reactive_power_var: 0.0,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })?;
         }
         Ok(())
@@ -400,6 +402,7 @@ fn malformed_explicit_equipment_id_fails_the_build_loudly() {
         primary_role: None,
         heating_setpoint_source: None,
         cooling_setpoint_source: None,
+        electrical_bus_id: None,
     };
     spec.parameters
         .insert("equipment_id".to_string(), json!(-1));
@@ -524,6 +527,7 @@ fn malformed_equipment_id_in_the_typed_payload_fails_the_build_loudly() {
         primary_role: None,
         heating_setpoint_source: None,
         cooling_setpoint_source: None,
+        electrical_bus_id: None,
     };
     blueprint.add_equipment_spec(spec).expect("add spec");
 
@@ -600,6 +604,7 @@ fn non_identity_init_failure_is_fatal_after_the_identity_checks() {
         primary_role: None,
         heating_setpoint_source: None,
         cooling_setpoint_source: None,
+        electrical_bus_id: None,
     };
     blueprint.add_equipment_spec(spec).expect("add spec");
 

@@ -415,7 +415,9 @@ impl Equipment for TanklessWH {
     }
 
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
-        self.init_typed(config, env)
+        self.init_typed(config, env)?;
+        crate::config::stamp_electrical_bus(&mut self.ports, config.electrical_bus_id);
+        Ok(())
     }
 
     fn update_control(&mut self, env: &EnvironmentState) -> OperatingMode {
@@ -426,7 +428,8 @@ impl Equipment for TanklessWH {
         // water was still heated to setpoint. Gas-fired units keep firing
         // (fuel-side heat is unaffected); their electric ignition-controller
         // parasitic is zeroed separately in `step`.
-        if self.fuel_type == FuelType::Electric && !env.grid.bus_energized() {
+        if self.fuel_type == FuelType::Electric && !env.grid.bus_energized(self.electrical_bus_id())
+        {
             return OperatingMode::Off;
         }
 
@@ -546,17 +549,21 @@ impl Equipment for TanklessWH {
             // at every voltage: the uniform evaluation keeps the contract
             // total across the fleet). Q from the already-computed real
             // power.
-            let electric_w =
-                fuel_input_w * self.zip.deep_sag_real_multiplier(env.grid.bus_voltage_pu());
+            let electric_w = fuel_input_w
+                * self
+                    .zip
+                    .deep_sag_real_multiplier(env.grid.bus_voltage_pu(self.electrical_bus_id()));
             let reactive_var = self.zip.reactive_var_cached(
                 &self.zip_pf_cache,
                 electric_w,
-                env.grid.bus_voltage_pu(),
+                env.grid.bus_voltage_pu(self.electrical_bus_id()),
             );
             if electric_w > 0.0 || reactive_var != 0.0 {
                 ports.accumulate(&PortContribution::Electrical {
                     active_power_w: electric_w,
                     reactive_power_var: reactive_var,
+                    bus_id: self.electrical_bus_id(),
+                    switchover_unserved_w: 0.0,
                 })?;
             }
             ((electric_w).max(0.0), reactive_var)
@@ -576,7 +583,7 @@ impl Equipment for TanklessWH {
             // bedroom-indexed standby parasitic (ochre/utils/hpxml.py:1188-1190)
             // or a configured override.
             // Grid outage guard and Rule R1 Q as above.
-            let parasitic_w = if !env.grid.bus_energized() {
+            let parasitic_w = if !env.grid.bus_energized(self.electrical_bus_id()) {
                 0.0
             } else {
                 self.parasitic_power_w
@@ -584,11 +591,13 @@ impl Equipment for TanklessWH {
             let parasitic_var = self.zip.reactive_var_cached(
                 &self.zip_pf_cache,
                 parasitic_w,
-                env.grid.bus_voltage_pu(),
+                env.grid.bus_voltage_pu(self.electrical_bus_id()),
             );
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: parasitic_w,
                 reactive_power_var: parasitic_var,
+                bus_id: self.electrical_bus_id(),
+                switchover_unserved_w: 0.0,
             })?;
             parasitic_electric_w_reported = parasitic_w.max(0.0);
             ((parasitic_w).max(0.0), parasitic_var)
@@ -1032,6 +1041,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),

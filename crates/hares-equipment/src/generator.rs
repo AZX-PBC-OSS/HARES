@@ -1299,7 +1299,9 @@ impl Equipment for Generator {
     }
 
     fn init(&mut self, config: &EquipmentConfig, _env: &EnvironmentState) -> crate::Result<()> {
-        self.init_typed(config)
+        self.init_typed(config)?;
+        crate::config::stamp_electrical_bus(&mut self.ports, config.electrical_bus_id);
+        Ok(())
     }
 
     fn set_site_export_allowances(
@@ -1655,6 +1657,8 @@ impl Equipment for Generator {
         ports.accumulate(&PortContribution::Electrical {
             active_power_w: (-net_output_w),
             reactive_power_var: 0.0,
+            bus_id: self.electrical_bus_id(),
+            switchover_unserved_w: 0.0,
         })?;
 
         // Write fuel port.
@@ -2637,6 +2641,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),

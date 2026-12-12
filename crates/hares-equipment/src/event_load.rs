@@ -854,6 +854,8 @@ impl EventBasedLoad {
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w,
                 reactive_power_var,
+                bus_id: self.electrical_bus_id(),
+                switchover_unserved_w: 0.0,
             })?;
         }
 
@@ -1097,6 +1099,7 @@ impl Equipment for EventBasedLoad {
         ));
 
         self.replay = EventReplay::from_config(config)?;
+        crate::config::stamp_electrical_bus(&mut self.ports, config.electrical_bus_id);
         Ok(())
     }
 
@@ -1137,7 +1140,7 @@ impl Equipment for EventBasedLoad {
                  row: the load's outputs are zero for the step"
             );
         }
-        let bus_energized = env.grid.bus_energized() && !period_zeroed;
+        let bus_energized = env.grid.bus_energized(self.electrical_bus_id()) && !period_zeroed;
 
         let dt_s = dt.as_secs_f64();
         if self.delay_remaining_s > 0.0 {
@@ -1166,7 +1169,7 @@ impl Equipment for EventBasedLoad {
         self.update_outputs(
             ports,
             month_scale,
-            env.grid.bus_voltage_pu(),
+            env.grid.bus_voltage_pu(self.electrical_bus_id()),
             bus_energized,
             powered_fraction,
         )?;
@@ -1527,6 +1530,8 @@ impl WetAppliance {
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w,
                 reactive_power_var,
+                bus_id: self.electrical_bus_id(),
+                switchover_unserved_w: 0.0,
             })?;
         }
 
@@ -1754,6 +1759,7 @@ impl Equipment for WetAppliance {
         ));
 
         self.replay = EventReplay::from_config(config)?;
+        crate::config::stamp_electrical_bus(&mut self.ports, config.electrical_bus_id);
         Ok(())
     }
 
@@ -1783,7 +1789,7 @@ impl Equipment for WetAppliance {
         // that fall during the outage are missed, not deferred. Islanded homes
         // keep an energized bus and are not affected. See
         // docs/outage-behavior.md.
-        let bus_energized = env.grid.bus_energized();
+        let bus_energized = env.grid.bus_energized(self.electrical_bus_id());
 
         let dt_s = dt.as_secs_f64();
         if self.delay_remaining_s > 0.0 {
@@ -1810,7 +1816,7 @@ impl Equipment for WetAppliance {
         self.update_outputs(
             ports,
             month_scale,
-            env.grid.bus_voltage_pu(),
+            env.grid.bus_voltage_pu(self.electrical_bus_id()),
             bus_energized,
             phase_power_w,
         )?;
@@ -2407,6 +2413,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),

@@ -9,7 +9,7 @@
 
 use chrono::{FixedOffset, TimeZone};
 use hares_types::{
-    AmbientOtherSpaceTemps, ControlCapabilities, ControlSignal, EnvironmentState, GridState,
+    AmbientOtherSpaceTemps, BusId, ControlCapabilities, ControlSignal, EnvironmentState, GridState,
     PortContribution, PortDeclaration, PortSlots, ThermalAccumulator, ThermalCategory,
     WeatherState, ZoneId, ZoneState,
 };
@@ -64,6 +64,8 @@ fn base_env() -> EnvironmentState {
             frequency_hz: 60.0,
             nominal_frequency_hz: 60.0,
             island_bus_voltage_pu: None,
+            main_energized_fraction: 1.0,
+            sub_buses: Vec::new(),
         },
         schedule_row: None,
         unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -138,6 +140,8 @@ fn electrical_contribution_routes_load_vs_generation() {
         .accumulate(&PortContribution::Electrical {
             active_power_w: 1_500.0,
             reactive_power_var: 0.0,
+            bus_id: BusId::MAIN,
+            switchover_unserved_w: 0.0,
         })
         .expect("accumulate load must succeed");
 
@@ -157,6 +161,8 @@ fn electrical_contribution_routes_load_vs_generation() {
         .accumulate(&PortContribution::Electrical {
             active_power_w: -1_000.0,
             reactive_power_var: 0.0,
+            bus_id: BusId::MAIN,
+            switchover_unserved_w: 0.0,
         })
         .expect("accumulate generation must succeed");
 
@@ -202,6 +208,8 @@ fn zero_resets_all_slots_while_preserving_structure() {
         .accumulate(&PortContribution::Electrical {
             active_power_w: 2_000.0,
             reactive_power_var: 0.5,
+            bus_id: BusId::MAIN,
+            switchover_unserved_w: 0.0,
         })
         .expect("accumulate electrical");
 

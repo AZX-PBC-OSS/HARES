@@ -1231,6 +1231,8 @@ impl EnvironmentManager {
             frequency_hz: options.grid.frequency_hz,
             nominal_frequency_hz: options.grid.frequency_hz,
             island_bus_voltage_pu: None,
+            main_energized_fraction: 1.0,
+            sub_buses: Vec::new(),
         };
 
         Ok(Self {
@@ -2002,14 +2004,21 @@ impl EnvironmentManager {
         // Step 4: grid defaults / overrides. A runtime override replaces
         // the voltage and instantaneous frequency only; the declared
         // nominal frequency is always stamped from `base_grid`, so a
-        // disturbance can never overwrite the service's nominal.
-        state.grid = match &self.grid_override {
-            Some(over) => GridState {
-                nominal_frequency_hz: self.base_grid.nominal_frequency_hz,
-                ..over.clone()
-            },
-            None => self.base_grid.clone(),
-        };
+        // disturbance can never overwrite the service's nominal. The
+        // fields are written in place (and the sub-bus vector cleared and
+        // refilled into its retained capacity) so a steady-state step on a
+        // single-bus or multi-bus dwelling allocates nothing here.
+        let grid_source = self.grid_override.as_ref().unwrap_or(&self.base_grid);
+        state.grid.voltage_pu = grid_source.voltage_pu;
+        state.grid.frequency_hz = grid_source.frequency_hz;
+        state.grid.nominal_frequency_hz = self.base_grid.nominal_frequency_hz;
+        state.grid.island_bus_voltage_pu = grid_source.island_bus_voltage_pu;
+        state.grid.main_energized_fraction = grid_source.main_energized_fraction;
+        state.grid.sub_buses.clear();
+        state
+            .grid
+            .sub_buses
+            .extend_from_slice(&grid_source.sub_buses);
 
         // Step 5: domain slots -- the schedule and mains payloads are
         // written in place into their slots' retained vectors, so a
@@ -4723,6 +4732,8 @@ mod tests {
             frequency_hz: 59.8,
             nominal_frequency_hz: 60.0,
             island_bus_voltage_pu: None,
+            main_energized_fraction: 1.0,
+            sub_buses: Vec::new(),
         });
         let env_override = manager.update(&clock(), &[]).unwrap();
         assert_eq!(env_override.grid.voltage_pu, 0.95);
@@ -4760,6 +4771,8 @@ mod tests {
                 frequency_hz: 50.0,
                 nominal_frequency_hz: 50.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             }
         );
 
@@ -4771,6 +4784,8 @@ mod tests {
             frequency_hz: 49.2,
             nominal_frequency_hz: 60.0,
             island_bus_voltage_pu: None,
+            main_energized_fraction: 1.0,
+            sub_buses: Vec::new(),
         });
         let disturbed = manager.update(&clock(), &[]).unwrap();
         assert_eq!(disturbed.grid.voltage_pu, 0.85);
@@ -5994,6 +6009,74 @@ mod tests {
             0,
             "the PV-roof-coverage path allocated {} times in steady state",
             after - before
+        );
+    }
+
+    /// A multi-bus grid override allocates nothing in steady state: the
+    /// in-place update clears the retained `sub_buses` vector and refills it
+    /// from the override, so the second and later steps reuse the capacity
+    /// the first step grew. This is the path a dwelling with an inline UPS
+    /// sub-bus runs every step.
+    #[test]
+    fn multi_bus_grid_override_allocates_nothing_in_steady_state() {
+        use hares_types::alloc_count::thread_allocations;
+
+        std::hint::black_box(Box::new(0u8));
+
+        let start = ts(0);
+        let mut env = EnvironmentManager::new(
+            weather_series(),
+            schedule_series(),
+            &building(Some(21.0)),
+            StdDuration::from_secs(3600),
+            start,
+            None,
+        )
+        .unwrap();
+        env.set_grid_override(GridState {
+            voltage_pu: 1.0,
+            frequency_hz: 60.0,
+            nominal_frequency_hz: 60.0,
+            island_bus_voltage_pu: None,
+            main_energized_fraction: 1.0,
+            sub_buses: vec![
+                hares_types::SubBusGridState::new(hares_types::BusId(1)),
+                hares_types::SubBusGridState::new(hares_types::BusId(2)),
+            ],
+        });
+        let clock = SimClock::new(start, Duration::hours(1), Duration::hours(2));
+        let mut state = env.update(&clock, &[]).unwrap();
+
+        // The first steps grow `state.grid.sub_buses` to the override's
+        // length; the measured steps then reuse that capacity.
+        for _ in 0..3 {
+            env.update_in_place(&mut state, &clock).unwrap();
+        }
+        assert_eq!(state.grid.sub_buses.len(), 2, "the override's buses landed");
+        let before = thread_allocations().expect("the test build installs the counting allocator");
+        for _ in 0..4 {
+            env.update_in_place(&mut state, &clock).unwrap();
+        }
+        let after = thread_allocations().expect("the test build installs the counting allocator");
+        assert_eq!(
+            after - before,
+            0,
+            "the multi-bus override path allocated {} times in steady state",
+            after - before
+        );
+
+        let retained_capacity = state.grid.sub_buses.capacity();
+        env.clear_grid_override();
+        env.update_in_place(&mut state, &clock).unwrap();
+        assert!(
+            state.grid.sub_buses.is_empty(),
+            "clearing the override must not leave stale sub-bus state behind"
+        );
+        assert_eq!(state.grid, GridState::default());
+        assert_eq!(
+            state.grid.sub_buses.capacity(),
+            retained_capacity,
+            "returning to the base grid must retain the allocation for a later override"
         );
     }
 

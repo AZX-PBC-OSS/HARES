@@ -696,6 +696,7 @@ impl Equipment for Dehumidifier {
             parasitic_electric_w: 0.0,
             nominal_electric_w: 0.0,
         });
+        crate::config::stamp_electrical_bus(&mut self.ports, config.electrical_bus_id);
         Ok(())
     }
 
@@ -704,7 +705,7 @@ impl Equipment for Dehumidifier {
         // force off before humidistat control (WH precedent). Humidistat
         // hysteresis resumes once power returns. Islanded homes keep an
         // energized bus and are not affected. See docs/outage-behavior.md.
-        if !env.grid.bus_energized() {
+        if !env.grid.bus_energized(self.electrical_bus_id()) {
             self.is_on = false;
             self.operating_mode = OperatingMode::Off;
             return OperatingMode::Off;
@@ -801,7 +802,7 @@ impl Equipment for Dehumidifier {
         let raw = self.performance_snapshot(
             zone.temperature_c,
             rh.clamp(RH_MIN_FRACTION, RH_MAX_FRACTION),
-            env.grid.bus_voltage_pu(),
+            env.grid.bus_voltage_pu(self.electrical_bus_id()),
         );
         // Grid outage guard: off-cycle parasitic load (standby electronics,
         // controls, crankcase heater) must not be drawn from a de-energized
@@ -814,7 +815,8 @@ impl Equipment for Dehumidifier {
         // (a `Power Outage`) is forced off the same way by update_control,
         // and the guard here zeroes the parasitic with it: the unit draws
         // nothing on a flagged step.
-        let snapshot = if !env.grid.bus_energized() || env.unavailable_periods.zeroes_dehumidifier()
+        let snapshot = if !env.grid.bus_energized(self.electrical_bus_id())
+            || env.unavailable_periods.zeroes_dehumidifier()
         {
             PerformanceSnapshot {
                 electric_power_w: 0.0,
@@ -874,12 +876,14 @@ impl Equipment for Dehumidifier {
         let reactive_power_var = self.zip.reactive_var_cached(
             &self.zip_pf_cache,
             snapshot.electric_power_w,
-            env.grid.bus_voltage_pu(),
+            env.grid.bus_voltage_pu(self.electrical_bus_id()),
         );
         if snapshot.electric_power_w > 0.0 || reactive_power_var != 0.0 {
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: snapshot.electric_power_w,
                 reactive_power_var,
+                bus_id: self.electrical_bus_id(),
+                switchover_unserved_w: 0.0,
             })?;
         }
         if snapshot.sensible_gain_w != 0.0 || snapshot.latent_removal_w != 0.0 {
@@ -1313,6 +1317,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),

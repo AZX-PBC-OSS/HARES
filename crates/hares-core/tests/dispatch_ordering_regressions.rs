@@ -20,10 +20,10 @@ use hares_core::Dwelling;
 use hares_core::actor::Actor;
 use hares_equipment::{Equipment, EquipmentConfig};
 use hares_types::{
-    ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput, CorePerformance,
-    CoreState, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor, EquipmentId,
-    ExecutionStage, FuelType, HaresError, OperatingMode, PortContribution, PortDeclaration,
-    PortSlots, Telemetry, TelemetryField, telemetry_keys as tk,
+    BusId, ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput,
+    CorePerformance, CoreState, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor,
+    EquipmentId, ExecutionStage, FuelType, HaresError, OperatingMode, PortContribution,
+    PortDeclaration, PortSlots, Telemetry, TelemetryField, telemetry_keys as tk,
 };
 
 // ---------------------------------------------------------------------------
@@ -175,6 +175,8 @@ impl Equipment for StubPowerEquipment {
         ports.accumulate(&PortContribution::Electrical {
             active_power_w: -effective_kw.max(0.0) * 1000.0,
             reactive_power_var: 0.0,
+            bus_id: BusId::MAIN,
+            switchover_unserved_w: 0.0,
         })?;
         // Generation convention: signed_w will be negative for this source.
         self.core_output = CoreOutput {

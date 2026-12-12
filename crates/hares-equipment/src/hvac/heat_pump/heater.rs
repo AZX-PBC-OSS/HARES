@@ -893,6 +893,7 @@ impl HeatPumpHeaterCore {
         );
         self.core_output = CoreOutput::default();
 
+        crate::config::stamp_electrical_bus(&mut self.ports, config.electrical_bus_id);
         Ok(())
     }
 
@@ -1427,7 +1428,8 @@ impl HeatPumpHeaterCore {
         // honoured at restoration. Islanded (battery/generator-backed) homes
         // keep an energized bus and are not affected.
         // See docs/outage-behavior.md.
-        if outage_forces_off(&mut self.hvac, env)
+        let bus_id = self.electrical_bus_id();
+        if outage_forces_off(&mut self.hvac, env, bus_id)
             || unavailable_period_forces_off(&mut self.hvac, env, true, false)
         {
             self.hvac.runtime.last_speed_index = 0;
@@ -1606,20 +1608,22 @@ impl HeatPumpHeaterCore {
         let reactive_power_var = self.zip.reactive_var_cached(
             &self.zip_pf_cache,
             step.compressor_w * sf,
-            env.grid.bus_voltage_pu(),
+            env.grid.bus_voltage_pu(self.electrical_bus_id()),
         ) + self.fan_zip.reactive_var_cached(
             &self.fan_zip_pf_cache,
             step.fan_w * sf,
-            env.grid.bus_voltage_pu(),
+            env.grid.bus_voltage_pu(self.electrical_bus_id()),
         ) + self.pump_zip.reactive_var_cached(
             &self.pump_zip_pf_cache,
             step.pump_w * sf,
-            env.grid.bus_voltage_pu(),
+            env.grid.bus_voltage_pu(self.electrical_bus_id()),
         );
         if scaled_electric_w > 0.0 || reactive_power_var != 0.0 {
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: (scaled_electric_w),
                 reactive_power_var,
+                bus_id: self.electrical_bus_id(),
+                switchover_unserved_w: 0.0,
             })?;
         }
         let scaled_fuel_w = step.fuel_w * self.hvac.config.space_fraction;
@@ -2527,7 +2531,7 @@ impl HeatPumpHeaterCore {
         // (energized) bus keeps the draw and a dead one drops it, as with
         // the AC crankcase heater.
         self.pan_heater_on = matches!(self.variant, HeaterVariant::Minisplit)
-            && env.grid.bus_energized()
+            && env.grid.bus_energized(self.electrical_bus_id())
             && env.weather.outdoor_temp_c < self.pan_heater_temp_c
             && self.pan_heater_w > 0.0;
         let mut pan_heater_w = if self.pan_heater_on {
@@ -2562,7 +2566,7 @@ impl HeatPumpHeaterCore {
         // is the equipment's own physics. The control composition below
         // (duty, load fraction, power limit) acts on the values it sees;
         // the multiplicative parts commute with this response.
-        let bus_voltage_pu = env.grid.bus_voltage_pu();
+        let bus_voltage_pu = env.grid.bus_voltage_pu(self.electrical_bus_id());
         let motor_multiplier = self.zip.deep_sag_real_multiplier(bus_voltage_pu);
         // The fan's real response evaluates the physical fan-motor row (the
         // sentinel or not: pf = 0.0 is reactive-only and must never flatten
@@ -3410,6 +3414,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -6671,6 +6677,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -10759,6 +10767,8 @@ mod ideal_capacity_tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),

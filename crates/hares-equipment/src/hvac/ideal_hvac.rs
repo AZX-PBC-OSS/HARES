@@ -640,6 +640,7 @@ impl Equipment for IdealHvac {
         self.telemetry = ideal_hvac_default_telemetry();
         register_ebm_telemetry_keys(&mut self.telemetry);
         self.core_output = CoreOutput::default();
+        crate::config::stamp_electrical_bus(&mut self.ports, config.electrical_bus_id);
         Ok(())
     }
 
@@ -657,8 +658,8 @@ impl Equipment for IdealHvac {
         // dispatch for both axes, so either row's flag closes the gate).
         let flags = env.unavailable_periods;
         let period_off = flags.zeroes_space_heating() || flags.zeroes_space_cooling();
-        if !env.grid.bus_energized() || period_off {
-            if period_off && env.grid.bus_energized() {
+        if !env.grid.bus_energized(self.electrical_bus_id()) || period_off {
+            if period_off && env.grid.bus_energized(self.electrical_bus_id()) {
                 tracing::debug!(
                     heating_zeroed = flags.zeroes_space_heating(),
                     cooling_zeroed = flags.zeroes_space_cooling(),
@@ -931,7 +932,7 @@ impl Equipment for IdealHvac {
         // voltage). Ideal HVAC is unity pf (OCHRE Ideal = 1.0) → Q exactly
         // zero. Wired uniformly so the cross-equipment consistency check
         // (port/CoreOutput/telemetry) stays uniform across the fleet.
-        let bus_voltage_pu = env.grid.bus_voltage_pu();
+        let bus_voltage_pu = env.grid.bus_voltage_pu(self.electrical_bus_id());
         let fan_w = fan_power_w * self.zip.deep_sag_real_multiplier(bus_voltage_pu);
         let reactive_power_var =
             self.zip
@@ -940,6 +941,8 @@ impl Equipment for IdealHvac {
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: (fan_w),
                 reactive_power_var,
+                bus_id: self.electrical_bus_id(),
+                switchover_unserved_w: 0.0,
             })?;
         }
 
@@ -1453,6 +1456,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),

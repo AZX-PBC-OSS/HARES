@@ -625,6 +625,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             domains: hares_types::DomainSlots::default(),
             schedule_row: Some(0),

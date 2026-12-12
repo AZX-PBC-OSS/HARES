@@ -1188,6 +1188,7 @@ fn rebuild_dx_typed_config(
     };
     rebuilt.setpoints_reconciled = previous_config.setpoints_reconciled.clone();
     rebuilt.zip = previous_config.zip;
+    rebuilt.electrical_bus_id = previous_config.electrical_bus_id;
     Ok(rebuilt)
 }
 
@@ -10513,6 +10514,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -10639,6 +10642,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),

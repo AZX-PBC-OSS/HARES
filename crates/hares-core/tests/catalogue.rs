@@ -51,6 +51,7 @@ fn spec(name: &str, fuel: FuelType, instance_name: Option<String>) -> EquipmentS
         primary_role: None,
         heating_setpoint_source: None,
         cooling_setpoint_source: None,
+        electrical_bus_id: None,
     }
 }
 

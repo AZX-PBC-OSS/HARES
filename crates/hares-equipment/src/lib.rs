@@ -38,7 +38,7 @@ pub mod water_heater;
 use std::time::Duration;
 
 use hares_types::{
-    BmsMode, ChargingStrategy, ControlSignal, CoreCapabilities, ElectricalService,
+    BmsMode, BusId, ChargingStrategy, ControlSignal, CoreCapabilities, ElectricalService,
     EnvironmentState, EquipmentDescriptor, EquipmentHealthCounts, EquipmentId, GridExportRule,
     HaresError, OperatingMode, PlugInPolicy, PortDeclaration, PortSlots, Warning,
     ensure_signal_supported,
@@ -289,6 +289,19 @@ impl Default for EquipmentSiteExportAllowances {
 pub trait Equipment: Send + Sync {
     fn descriptor(&self) -> &EquipmentDescriptor;
     fn ports(&self) -> &[PortDeclaration];
+
+    /// The electrical bus this equipment is wired to, read from its
+    /// electrical [`PortDeclaration`]. [`BusId::MAIN`] when the equipment
+    /// declares no bus. Environment gating (`bus_energized`,
+    /// `bus_voltage_pu`) and the equipment's electrical port writes both
+    /// read this one value, so they can never disagree.
+    fn electrical_bus_id(&self) -> BusId {
+        self.ports()
+            .iter()
+            .find_map(|decl| decl.electrical_bus_id)
+            .unwrap_or(BusId::MAIN)
+    }
+
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> Result<()>;
 
     /// Receives the dwelling's resolved electrical service immediately
@@ -1144,6 +1157,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
