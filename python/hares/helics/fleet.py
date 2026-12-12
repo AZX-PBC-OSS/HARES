@@ -90,16 +90,10 @@ import math
 from collections.abc import Callable
 from typing import Any
 
-try:
-    import helics
-except ImportError as exc:  # pragma: no cover - exercised via import test
-    raise ImportError(
-        "HELICS not installed. Install with: pip install 'hares[helics]'"
-    ) from exc
-
 from hares import ControlSignal
 from hares._hares import SteppableFleet as PySteppableFleet
 
+from ._helics import helics
 from ._types import (
     HelicsFederateInfoLike,
     HelicsPublicationLike,

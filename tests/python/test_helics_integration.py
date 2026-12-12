@@ -13,10 +13,11 @@ import sys
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
+from types import ModuleType
 from typing import TYPE_CHECKING, Any, Self
 
 import pytest
-from conftest import HARES_DEFAULTS, HPXML, SCHEDULE, WEATHER
+from conftest import HARES_DEFAULTS, HPXML, SCHEDULE, WEATHER, clear_helics_modules
 
 if importlib.util.find_spec("helics") is None:  # pragma: no cover - optional dependency
     pytest.skip("helics not installed", allow_module_level=True)
@@ -512,15 +513,6 @@ def _avg(values: list[float]) -> float:
     return sum(values) / len(values)
 
 
-def _clear_helics_modules() -> None:
-    sys.modules.pop("hares.helics", None)
-    sys.modules.pop("hares.helics.broker", None)
-    sys.modules.pop("hares.helics.dwelling", None)
-    sys.modules.pop("hares.helics.federate", None)
-    sys.modules.pop("hares.helics.fleet", None)
-    sys.modules.pop("hares.helics.runner", None)
-
-
 def test_a_federate_that_fails_before_it_is_ready_fails_the_test_with_its_own_error() -> None:
     with pytest.raises(ValueError, match="connect_timeout_s"), _Federation(
         n_federates=2
@@ -788,21 +780,69 @@ def test_fleet_invalid_dwelling_index() -> None:
 
 
 @pytest.mark.usefixtures("restore_helics_modules")
-def test_helics_import_guard(monkeypatch: pytest.MonkeyPatch) -> None:
-    _clear_helics_modules()
+def test_clear_helics_modules_clears_only_the_package_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The restore fixture matters: the helper deletes every real cached
+    ``hares.helics`` submodule, and monkeypatch alone would put back only
+    the synthetic entries set here, leaving later tests to re-import fresh
+    modules while stale ones stay bound on the package."""
+    names = (
+        "hares.helics",
+        "hares.helics._helics",
+        "hares.helics.future",
+        "hares.helics.future.nested",
+        "hares.helics_extra",
+        "helics",
+        "helics.cli",
+    )
+    modules = {name: ModuleType(name) for name in names}
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+
+    clear_helics_modules()
+
+    for name in names[:4]:
+        assert name not in sys.modules
+    for name in names[4:]:
+        assert sys.modules[name] is modules[name]
+
+
+@pytest.mark.parametrize(
+    "module_name",
+    [
+        "hares.helics.broker",
+        "hares.helics.federate",
+        "hares.helics.dwelling",
+        "hares.helics.fleet",
+    ],
+)
+@pytest.mark.usefixtures("restore_helics_modules")
+def test_helics_import_guard(
+    module_name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every public ``hares.helics`` module reports a missing wheel identically.
+
+    The shared ``_helics`` guard raises the exact install hint, with the
+    wheel's own ``ImportError`` preserved as ``__cause__``.
+    """
+    clear_helics_modules()
     monkeypatch.delitem(sys.modules, "helics", raising=False)
 
     original_import = builtins.__import__
+    missing_helics = ImportError("missing helics")
 
     def _raising_import(name: str, *args: Any, **kwargs: Any):
         if name == "helics":
-            raise ImportError("missing helics")
+            raise missing_helics
         return original_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", _raising_import)
 
-    with pytest.raises(ImportError, match="HELICS not installed"):
-        from hares.helics import HELICSDwelling  # noqa: F401
+    with pytest.raises(ImportError) as excinfo:
+        importlib.import_module(module_name)
+    assert str(excinfo.value) == "HELICS not installed. Install with: pip install 'hares[helics]'"
+    assert excinfo.value.__cause__ is missing_helics
 
 
 def test_stale_broker_raises_timeout_instead_of_hanging() -> None:

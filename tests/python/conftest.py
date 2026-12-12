@@ -146,8 +146,26 @@ def reports_for(verbosity: int = 0, csv_path: str | None = None) -> list[ReportS
     return reports
 
 
+def _is_hares_helics_module(name: str) -> bool:
+    return name == "hares.helics" or name.startswith("hares.helics.")
+
+
 def _is_helics_module(name: str) -> bool:
-    return name in ("helics", "hares.helics") or name.startswith(("helics.", "hares.helics."))
+    return (
+        name == "helics"
+        or name.startswith("helics.")
+        or _is_hares_helics_module(name)
+    )
+
+
+def clear_helics_modules() -> None:
+    """Drop every cached ``hares.helics`` module so a re-import rebinds ``helics``.
+
+    Prefix-based, so newly added ``hares.helics`` submodules are covered without
+    editing this helper. The external ``helics`` wheel module is left untouched.
+    """
+    for name in [name for name in sys.modules if _is_hares_helics_module(name)]:
+        del sys.modules[name]
 
 
 @pytest.fixture(autouse=True)

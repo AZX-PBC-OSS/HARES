@@ -92,17 +92,11 @@ from datetime import datetime
 from itertools import chain
 from typing import Any, TypedDict
 
-try:
-    import helics
-except ImportError as exc:  # pragma: no cover - exercised via import test
-    raise ImportError(
-        "HELICS not installed. Install with: pip install 'hares[helics]'"
-    ) from exc
-
 from hares import ControlSignal, SimulationConfig
 from hares._hares import MAX_TANK_THERMOSTAT_BAND_C
 from hares._hares import Dwelling as PyDwelling
 
+from ._helics import helics
 from ._types import (
     HelicsFederateInfoLike,
     HelicsPublicationLike,

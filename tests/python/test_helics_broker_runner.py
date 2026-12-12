@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import builtins
 import importlib
 import logging
 import os
@@ -15,6 +14,7 @@ from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
+from conftest import clear_helics_modules
 
 # These tests use in-process fakes (no HELICS networking), so any hang is a
 # logic bug; the thread method also catches blocking inside C extensions.
@@ -62,38 +62,15 @@ class _FakeHelicsModule:
         return broker.is_connected()
 
 
-def _clear_helics_modules() -> None:
-    sys.modules.pop("hares.helics", None)
-    sys.modules.pop("hares.helics.broker", None)
-    sys.modules.pop("hares.helics.runner", None)
-
-
 def _import_broker_runner_modules(
     monkeypatch: pytest.MonkeyPatch,
 ) -> tuple[ModuleType, ModuleType, _FakeHelicsModule]:
     fake_helics = _FakeHelicsModule()
-    _clear_helics_modules()
+    clear_helics_modules()
     monkeypatch.setitem(sys.modules, "helics", fake_helics)
     broker_module = importlib.import_module("hares.helics.broker")
     runner_module = importlib.import_module("hares.helics.runner")
     return broker_module, runner_module, fake_helics
-
-
-def test_broker_import_guard_without_helics(monkeypatch: pytest.MonkeyPatch) -> None:
-    _clear_helics_modules()
-    monkeypatch.delitem(sys.modules, "helics", raising=False)
-
-    original_import = builtins.__import__
-
-    def _raising_import(name: str, *args: Any, **kwargs: Any):
-        if name == "helics":
-            raise ImportError("missing helics")
-        return original_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "__import__", _raising_import)
-
-    with pytest.raises(ImportError, match="HELICS not installed"):
-        importlib.import_module("hares.helics.broker")
 
 
 def test_a_plain_helics_import_binds_no_cli_attribute() -> None:

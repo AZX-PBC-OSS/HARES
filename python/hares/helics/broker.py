@@ -15,14 +15,8 @@ import weakref
 from collections.abc import Callable
 from typing import Any
 
+from ._helics import helics
 from ._types import validate_timeout
-
-try:
-    import helics
-except ImportError as exc:  # pragma: no cover - exercised via import test
-    raise ImportError(
-        "HELICS not installed. Install with: pip install 'hares[helics]'"
-    ) from exc
 
 _LOG = logging.getLogger(__name__)
 
