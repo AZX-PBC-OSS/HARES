@@ -113,8 +113,9 @@ impl ThermalSolver {
             // N_i: inward-flowing fraction of glass-absorbed solar (EnergyPlus window model).
             // Distinct from surface radiation_frac used for LWR exchange.
             // SHGC >= transmittance is validated at construction
-            // (ThermalSolverConfig::validate), so the clamp below only
-            // guards the arithmetic; an inverted pair never reaches a step.
+            // (ThermalSolverConfig::validate), so the clamp in
+            // `resolve_one_window` only guards arithmetic; an inverted pair
+            // never reaches a step.
             let absorbed_zone_w = win.area_m2 * absorbed_inward * poa_w_m2;
 
             u[win.air_input_index] += absorbed_zone_w;
@@ -317,7 +318,9 @@ pub(super) struct ResolvedSolarWindow {
     area_m2: f64,
     transmittance_summer: f64,
     transmittance_winter: f64,
-    /// `(shgc − τ).max(0) · radiation_frac` per season.
+    /// `(shgc − τ).max(0)` per season: the inward-flowing share of the
+    /// glass-absorbed solar, `N_i · α_sol`, already carrying the window's
+    /// inward fraction.
     absorbed_inward_summer: f64,
     absorbed_inward_winter: f64,
     /// Effective SHGC per season, retained for the window solar diagnostic.
@@ -588,7 +591,12 @@ fn window_diffuse_share(win: &WindowSolarProperties, is_winter: bool) -> WindowD
     };
     let shgc = if is_winter { win.winter_shgc } else { win.shgc };
     let tau_diff = transmittance * win.glazing_curve.diffuse_iam();
-    let alpha = (shgc - transmittance).max(0.0);
+    // `SHGC = τ + N_i · α_sol`, so `SHGC - τ` is already the inward-flowing
+    // absorbed fraction and the true glass absorptance is `(SHGC - τ) / N_i`.
+    // The distribution applies `N_i` once more to reach zone air, so
+    // `alpha_weight · n_i == area · (SHGC - τ)`. `radiation_frac` is validated
+    // to a finite `(0, 1]` at construction, so the division is safe here.
+    let alpha = (shgc - transmittance).max(0.0) / win.radiation_frac;
     WindowDiffuseShare {
         tau_weight: win.area_m2 * tau_diff,
         alpha_weight: win.area_m2 * alpha,
@@ -693,9 +701,8 @@ impl ThermalSolver {
             area_m2: win.area_m2,
             transmittance_summer: win.transmittance,
             transmittance_winter: win.winter_transmittance,
-            absorbed_inward_summer: (win.shgc - win.transmittance).max(0.0) * win.radiation_frac,
-            absorbed_inward_winter: (win.winter_shgc - win.winter_transmittance).max(0.0)
-                * win.radiation_frac,
+            absorbed_inward_summer: (win.shgc - win.transmittance).max(0.0),
+            absorbed_inward_winter: (win.winter_shgc - win.winter_transmittance).max(0.0),
             #[cfg(any(debug_assertions, feature = "observe_detailed"))]
             shgc_summer: win.shgc,
             #[cfg(any(debug_assertions, feature = "observe_detailed"))]
@@ -1626,7 +1633,7 @@ mod tests {
             abs_low[0]
         );
         // At near-horizontal sun the floor share must collapse toward the
-        // geometric sin limit — the legacy 0.3-clamp phantom-deposition
+        // geometric sin limit: the legacy 0.3-clamp phantom-deposition
         // regression guard.
         let floor_low = abs_low[0] / abs_low.iter().sum::<f64>();
         assert!(
@@ -1637,110 +1644,121 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------------
-    // Regression tests for ticket 049: window absorbed-solar inward fraction
+    // Window absorbed-solar inward fraction
     // ---------------------------------------------------------------------------
     //
-    // The EnergyPlus SimpleGlazingSystem model (Engineering Reference, Window
-    // Calculation Module, Step 5) computes the inward-flowing fraction of
-    // glass-absorbed solar via:
+    // EnergyPlus SimpleGlazingSystem (Engineering Reference, Window Calculation
+    // Module, Step 5) computes the inward-flowing fraction of glass-absorbed
+    // solar via:
     //
     //   Fracinward = (Ro,s + 0.5 * Rl,w) / (Ro,s + Rl,w + Ri,s)
     //
-    // where Ri,s and Ro,s are polynomial functions of (SHGC − Tsol) and
-    // Rl,w = 1/U − Ri,w − Ro,w (glass resistance without film coefficients).
-    //
-    // HARES correctly implements this in `hares_physics::solar::calculate_window_parameters`,
-    // which returns `(transmittance, radiation_frac)`.  The `radiation_frac` field
-    // in `WindowSolarProperties` IS this inward-flowing fraction — not the RC
-    // voltage-divider ratio for longwave exchange.
-    //
-    // Ticket 049 claims that `radiation_frac` in `WindowSolarProperties` is the
-    // "RC network surface-film voltage-divider ratio" and therefore wrong.  These
-    // tests demonstrate:
-    //   (a) The E+ Step-5 radiation_frac for a typical window is NOT ~0.196
-    //       (the ticket's claimed N_i = h_ci/(h_ci+h_co) = 8.3/42.3 value).
-    //   (b) The value returned by calculate_window_parameters for a representative
-    //       window is in the range expected from the EnergyPlus polynomial model
-    //       (≈ 0.40–0.70 for U < 3.4), not 0.196.
-    //
-    // The FAILING test below checks that the production absorbed_inward calculation
-    // (which multiplies by radiation_frac — the EnergyPlus Step-5 value) does NOT
-    // equal what the ticket's proposed N_i = h_ci/(h_ci+h_co) ≈ 0.196 would give.
-    // After the ticket's fix lands, the compute path must NOT change to use 0.196.
+    // where Ri,s and Ro,s are polynomial functions of `SHGC - Tsol` and
+    // Rl,w = 1/U - Ri,w - Ro,w (glass resistance without film coefficients).
+    // `hares_physics::solar::calculate_window_parameters` returns
+    // `(transmittance, radiation_frac)`, and that `radiation_frac` is this
+    // inward-flowing fraction `N_i`.
 
-    /// Verify that `calculate_window_parameters` produces a radiation_frac in the
-    /// expected range from the EnergyPlus Step 5 polynomial model, and that this
-    /// value is materially different from the ticket's proposed N_i = 8.3/42.3
-    /// ≈ 0.196.  This is the reference calculation ticket 049 cites as "correct";
-    /// the test shows that HARES already uses a more accurate formula.
+    /// A representative EnergyPlus Step 4/5 window recovers a physical glass
+    /// absorptance: `α_sol = (SHGC - τ) / N_i` is finite and its diffuse-weighted
+    /// back-absorption `τ_diffuse + α_sol` stays within 1. This is the bound
+    /// `WindowSolarProperties::validate` enforces, checked here on optics produced
+    /// by the real producer.
     #[test]
-    fn window_radiation_frac_is_not_nfrc_simple_ratio() {
-        // Typical double-pane window: SHGC=0.25, U=1.8 W/m²·K (U < 3.4 branch).
-        // r_glass ≈ 1/1.8 − 0.17 − 0.03 ≈ 0.356 m²·K/W (approximate).
-        let shgc = 0.25_f64;
+    fn representative_window_recovers_physical_glass_absorptance() {
+        let shgc = 0.30_f64;
         let u = 1.8_f64;
-        let r_total = 1.0 / u;
-        let r_glass = (r_total - 0.17 - 0.03).max(0.0);
-        let (_transmittance, radiation_frac) =
+        let r_glass = (1.0 / u - 0.17 - 0.03).max(0.0);
+        let (transmittance, n_i) =
             hares_physics::solar::calculate_window_parameters(shgc, u, r_glass);
-
-        // EnergyPlus Step-5 result for this window is ~0.45–0.60.
-        // The ticket's proposed N_i = 8.3/(8.3+34.0) ≈ 0.196.
-        let ticket_n_i = 8.3_f64 / (8.3 + 34.0);
+        assert!(n_i > 0.0 && n_i <= 1.0, "N_i must be in (0, 1], got {n_i}");
+        let alpha_sol = (shgc - transmittance) / n_i;
         assert!(
-            (radiation_frac - ticket_n_i).abs() > 0.10,
-            "radiation_frac ({radiation_frac:.3}) should differ materially from ticket N_i ({ticket_n_i:.3}); \
-             WindowSolarProperties.radiation_frac is already the EnergyPlus Step-5 inward fraction, \
-             not a simple h_ci/(h_ci+h_co) ratio"
+            alpha_sol.is_finite() && alpha_sol >= 0.0,
+            "α_sol={alpha_sol}"
         );
+        let tau_diff = transmittance * GlazingCurve::from_u_shgc(u, shgc).diffuse_iam();
         assert!(
-            radiation_frac > 0.30,
-            "E+ Step-5 radiation_frac for a low-U window should be > 0.30, got {radiation_frac:.3}"
+            tau_diff + alpha_sol <= 1.0 + 1e-12,
+            "a real window must satisfy the diffuse realizability bound: \
+             τ_diffuse {tau_diff} + α_sol {alpha_sol}"
         );
     }
 
-    /// Regression guard: the absorbed_inward formula in apply_solar_inputs uses
-    /// WindowSolarProperties.radiation_frac as the EnergyPlus Fracinward, which is
-    /// correct.  Using the ticket's proposed N_i = 0.196 instead would underestimate
-    /// the inward heat flux by ≈ 2–3× for typical residential windows.
-    /// This test documents the expected energy magnitude and guards against
-    /// an incorrect replacement of radiation_frac with a fixed 0.196.
+    /// The window diffuse-share producer recovers the true glass absorptance
+    /// `α_sol = (SHGC - τ) / N_i` from the SHGC decomposition. The distribution
+    /// then applies `N_i` once, so the window's inward absorbed share is
+    /// `area · (SHGC - τ)` and the enclosure's diffuse pool closes exactly.
+    /// Multiplying by `N_i` twice would under-weight the back-absorption.
     #[test]
-    fn absorbed_inward_uses_ep_step5_fraction_not_nfrc_ratio() {
-        let shgc = 0.25_f64;
-        let transmittance = 0.21_f64;
-        let u = 1.8_f64;
-        let r_total = 1.0 / u;
-        let r_glass = (r_total - 0.17 - 0.03).max(0.0);
-        let (_, radiation_frac) =
-            hares_physics::solar::calculate_window_parameters(shgc, u, r_glass);
+    fn window_diffuse_share_recovers_glass_absorptance_from_inward_fraction() {
+        let area_m2 = 10.0;
+        let shgc = 0.5;
+        let transmittance = 0.3;
+        let n_i = 0.5;
+        let win = window_props(area_m2, shgc, shgc, transmittance, transmittance, n_i);
+        let share = window_diffuse_share(&win, false);
 
-        let area_m2 = 1.0_f64;
-        let poa_w_m2 = 1000.0_f64; // 1 kW/m² reference irradiance
-
-        // Production formula (current code):
-        let absorbed_inward_ep =
-            (shgc - transmittance).max(0.0) * radiation_frac * area_m2 * poa_w_m2;
-
-        // Ticket's proposed formula using N_i = h_ci/(h_ci+h_co):
-        let ticket_n_i = 8.3_f64 / (8.3 + 34.0);
-        let absorbed_inward_ticket =
-            (shgc - transmittance).max(0.0) * ticket_n_i * area_m2 * poa_w_m2;
-
-        // The two should differ by > 20 W (for 1 m² at 1 kW/m²):
-        // absorbed = (0.25-0.21) × poa = 40 W total glass absorption;
-        // E+ fraction ≈ 0.5+ → ~20+ W inward; ticket fraction 0.196 → ~7.8 W inward.
+        let alpha_sol = (shgc - transmittance) / n_i;
+        let tau_diff = transmittance * win.glazing_curve.diffuse_iam();
         assert!(
-            (absorbed_inward_ep - absorbed_inward_ticket).abs() > 5.0,
-            "E+ Step-5 absorbed_inward ({absorbed_inward_ep:.2} W) should differ substantially \
-             from ticket N_i estimate ({absorbed_inward_ticket:.2} W)"
+            (share.alpha_weight - area_m2 * alpha_sol).abs() < 1e-12,
+            "alpha_weight {} != area · (SHGC - τ) / N_i {}",
+            share.alpha_weight,
+            area_m2 * alpha_sol
         );
-        // Guard: E+ value must be larger (more heat flows inward per E+ model).
         assert!(
-            absorbed_inward_ep > absorbed_inward_ticket,
-            "E+ Step-5 inward fraction ({radiation_frac:.3}) should exceed \
-             NFRC simple ratio ({ticket_n_i:.3})"
+            (share.alpha_weight * share.n_i - area_m2 * (shgc - transmittance)).abs() < 1e-12,
+            "alpha_weight · N_i {} != area · (SHGC - τ) {}",
+            share.alpha_weight * share.n_i,
+            area_m2 * (shgc - transmittance)
         );
+        assert!((share.tau_weight - area_m2 * tau_diff).abs() < 1e-12);
+
+        // One opaque surface of equal area closes the enclosure. The expected
+        // opaque, leave-back-out and inward shares are closed-form from SUM1.
+        let surfaces = vec![make_surface(area_m2, 0.5, false)];
+        let diffuse = 240.0;
+        let (absorbed, split) =
+            compute_solar_distribution(&surfaces, &[share], 0.0, diffuse, TEST_ALT, TEST_AZ);
+        let sum1 = area_m2 * 0.5 + share.weight();
+        let expected_opaque = diffuse * area_m2 * 0.5 / sum1;
+        let expected_out =
+            diffuse * (share.tau_weight + share.alpha_weight * (1.0 - share.n_i)) / sum1;
+        let expected_air = diffuse * share.alpha_weight * share.n_i / sum1;
+        assert!(
+            (absorbed[0] - expected_opaque).abs() < 1e-9,
+            "{}",
+            absorbed[0]
+        );
+        assert!(
+            (split.window_out_w - expected_out).abs() < 1e-9,
+            "{}",
+            split.window_out_w
+        );
+        assert!(
+            (split.window_air_w - expected_air).abs() < 1e-9,
+            "{}",
+            split.window_air_w
+        );
+        assert!(
+            (absorbed[0] + split.window_out_w + split.window_air_w - diffuse).abs() < 1e-9,
+            "the diffuse pool must close: {} + {} + {} != {diffuse}",
+            absorbed[0],
+            split.window_out_w,
+            split.window_air_w
+        );
+    }
+
+    /// A window that transmits all it absorbs (`SHGC == τ`) has zero glass
+    /// absorptance, so its back-absorption weight is exactly zero even with a
+    /// positive inward fraction.
+    #[test]
+    fn window_diffuse_share_is_zero_absorptance_when_shgc_equals_transmittance() {
+        let win = window_props(8.0, 0.4, 0.4, 0.4, 0.4, 0.6);
+        let share = window_diffuse_share(&win, false);
+        assert_eq!(share.alpha_weight, 0.0);
+        assert!(share.tau_weight > 0.0);
     }
 
     // ── Prepared-path differential tests ─────────────────────────────────────
@@ -2021,9 +2039,24 @@ mod tests {
         zone.stamp_beam_weights(alt, az, 3);
 
         for is_winter in [false, true] {
+            // Independent closed-form shares: `τ_diffuse = τ · diffuse_iam` and
+            // `α_sol = (SHGC - τ) / N_i`. The reference must not call the
+            // producer under test, or the comparison would be tautological.
             let windows: Vec<WindowDiffuseShare> = [&w1, &w2]
                 .into_iter()
-                .map(|w| window_diffuse_share(w, is_winter))
+                .map(|w| {
+                    let (shgc, transmittance) = if is_winter {
+                        (w.winter_shgc, w.winter_transmittance)
+                    } else {
+                        (w.shgc, w.transmittance)
+                    };
+                    WindowDiffuseShare {
+                        tau_weight: w.area_m2 * (transmittance * w.glazing_curve.diffuse_iam()),
+                        alpha_weight: w.area_m2
+                            * ((shgc - transmittance).max(0.0) / w.radiation_frac),
+                        n_i: w.radiation_frac,
+                    }
+                })
                 .collect();
             let mut prepared_absorbed = Vec::new();
             let prepared_split = zone.distribute(is_winter, 400.0, 250.0, &mut prepared_absorbed);

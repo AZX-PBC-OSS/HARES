@@ -169,37 +169,49 @@ fn run_single_case(case: &BestestCase) {
 /// band), 950 cooling 648.128364 → 629.396857 (in band). The no-change
 /// controls are bitwise at both commits: 195 heating 3979.967248 and
 /// cooling 601.819095, 395 heating 4385.626148 and cooling 11.988883.
+///
+/// Re-measured 2026-12-12 (the window absorbed-inward solar double-N_i and
+/// diffuse back-absorption fix): `SHGC - τ` is already the inward-flowing
+/// absorbed fraction `N_i · α_sol`, so the incident absorbed gain and the
+/// window's share of the interior diffuse/lighting pool both rise. Every
+/// windowed case gains solar in the same direction: 600 cooling 5411.5 →
+/// 5708.2 (IN BAND, baseline withdrawn), 600 heating 4033.9 → 4004.5 (in
+/// band), 900 heating 1342.6 → 1255.4 (the deficit widens, still under the
+/// floor), 900 cooling 2414.3 → 2621.7 (in band), 600FF peak 70.25 → 73.26
+/// (further over the ceiling), 600FF min -12.00 → -11.95 (in band), 900FF
+/// peak 45.53 → 47.00 (now 1.00 K over the ceiling, baseline added), 900FF
+/// min 2.38 → 2.76 (further over). The windowless in-depth controls are
+/// bitwise at both commits: 195 heating 3979.967248 and cooling 601.819095,
+/// 395 heating 4385.626148 and cooling 11.988883.
 fn drift_baseline(case_id: &str, metric: BestestMetric) -> Option<f64> {
     use BestestMetric::*;
     Some(match (case_id, metric) {
-        // 600: heating IN BAND (4033.9 in [3993, 4504]) since the gains'
-        // radiant split moved to the standard's 0.6; baseline withdrawn.
-        // Cooling: 5411.5 vs band 5432–6162, 20.5 under the floor: it was
-        // in band at the parent and the split moved it below, the one
-        // worsened residual the re-measure above records.
-        ("600", AnnualCoolingLoadKwh) => 5411.481456,
+        // 600: heating IN BAND (4004.5 in [3993, 4504]). Cooling IN BAND
+        // (5708.2 in [5432, 6162]) since the window solar fix raised the
+        // absorbed share; the former 5411.5 under-floor baseline is retired.
         // 640: heating energy IN BAND (2543.7 in [2403, 2682]); no baseline.
-        // 395: heating 4385.6 vs band 4565–5145 (4.0 % under the floor;
+        // 395: heating 4385.6 vs band 4565-5145 (4.0 % under the floor;
         // cooling 11.99 in [4, 21]; both bitwise at the parent: the in-depth
         // pair is the gains family's zero-gain control). The 195 twin (the
         // same envelope at emittance 0.1) lands in band on the same physics;
         // the 395's emittance-0.9 row carries the modeling-choice aggregate
         // the function doc names.
         ("395", AnnualHeatingLoadKwh) => 4385.626148,
-        // 900: heating 1342.6 vs band 1379–1814 (2.5 % under the floor; the
-        // split halved the deficit from 70.0). The slab's seasonal
-        // memory is the reduction's diurnal-band fit residual (the fit
-        // serves the diurnal period the ISO witness pins; the exceedance
+        // 900: heating 1255.4 vs band 1379-1814 (9.0 % under the floor; the
+        // window solar fix widens the deficit from 2.5 %). The slab's
+        // seasonal memory is the reduction's diurnal-band fit residual (the
+        // fit serves the diurnal period the ISO witness pins; the exceedance
         // counter is zero on these assemblies), the envelope-numerics
         // row's neighbor.
-        ("900", AnnualHeatingLoadKwh) => 1342.637964,
-        // 600FF: peak vs band 62.4–68.4 (min in band: strict). The
-        // ceiling's enhanced film bleeds the free-float peak toward the
-        // attic: 70.25, 1.85 K over.
-        ("600FF", PeakZoneTempC) => 70.248155,
-        // 900FF: peak IN BAND (45.53 in [43.3, 46.0]); min vs 0.6–2.2 at
-        // 2.38 (0.18 over; the split moved it from 2.49).
-        ("900FF", MinZoneTempC) => 2.379882,
+        ("900", AnnualHeatingLoadKwh) => 1255.408798,
+        // 600FF: peak vs band 62.4-68.4 (min in band: strict). The window
+        // solar fix lifts the free-float peak further: 73.26, 4.86 K over.
+        ("600FF", PeakZoneTempC) => 73.255065,
+        // 900FF: peak 47.00 vs band 43.3-46.0 (1.00 K over; the window
+        // solar fix moved it from 45.53 in band). Min vs 0.6-2.2 at 2.76
+        // (0.56 over; the fix moved it from 2.38).
+        ("900FF", PeakZoneTempC) => 46.998743,
+        ("900FF", MinZoneTempC) => 2.764613,
         _ => return None,
     })
 }

@@ -4,7 +4,7 @@
 //! Arm structure (the study's own contract):
 //!
 //! - **Control**: the production construction (StarMesh), rerun and
-//!   pinned bitwise against the parent `5d5a73d0`'s P1 baseline. A moved
+//!   pinned bitwise against the corrected window-solar baseline. A moved
 //!   control is a STOP: the study would not be measuring one factor.
 //! - **Arm a - the LWR method**: the same case, the same fixture, the
 //!   same inputs, built through the study's explicit
@@ -53,31 +53,38 @@ const ARM_CASE_IDS: [&str; 6] = ["600", "900", "600FF", "900FF", "195", "395"];
 /// star-mesh operating point, boundary_rc.rs's own constant).
 const T_REF_K: f64 = 293.15;
 
-/// The parent `5d5a73d0`'s P1 baseline at full precision: the controls'
-/// bitwise pins, `(heating kWh, cooling kWh, peak C, min C)`. The
-/// parent's own figures - captured by the strict selection's run at the
-/// parent and the study's control capture, printed at round-trip
-/// precision - are the values the drift-lock table's six-decimal record
-/// rounds. The five strict-selection metrics' pins are the parent run's
-/// own prints (the strict tests' RED/GREEN capture); the rest are the
-/// control rerun's, identical bitwise because the knob's default path
-/// changes no production byte.
+/// Full-precision production controls, `(heating kWh, cooling kWh, peak C,
+/// min C)`, printed at round-trip precision. The absorbed-inward window solar
+/// correction removed the second `N_i` factor from incident gain and recovered
+/// diffuse glass absorptance as `(SHGC - tau) / N_i`. The controls were
+/// re-based on 2026-12-12 with these measured old -> new tuples:
+/// - 600: `(4033.9118828772553, 5411.481455516629, 35.59735759983536,
+///   20.079235047172308)` -> `(4004.540334238629, 5708.166273850323,
+///   37.297376448573196, 20.079235047172308)`.
+/// - 900: `(1342.6379642783231, 2414.283990829509, 31.085189651608207,
+///   19.996422928972333)` -> `(1255.4087980416132, 2621.722660192439,
+///   31.449746135835735, 19.996422928972333)`.
+/// - 600FF: `(0, 0, 70.24815460460714, -12.002474434568812)` ->
+///   `(0, 0, 73.2550654238394, -11.946045786503719)`.
+/// - 900FF: `(0, 0, 45.52845274667295, 2.3798816266459015)` ->
+///   `(0, 0, 46.998742894712514, 2.764613023165971)`.
+/// The windowless 195 and 395 controls are bitwise unchanged.
 fn pinned_control(case_id: &str) -> (f64, f64, f64, f64) {
     match case_id {
         "600" => (
-            4033.9118828772553,
-            5411.481455516629,
-            35.59735759983536,
+            4004.540334238629,
+            5708.166273850323,
+            37.297376448573196,
             20.079235047172308,
         ),
         "900" => (
-            1342.6379642783231,
-            2414.283990829509,
-            31.085189651608207,
+            1255.4087980416132,
+            2621.722660192439,
+            31.449746135835735,
             19.996422928972333,
         ),
-        "600FF" => (0.0, 0.0, 70.24815460460714, -12.002474434568812),
-        "900FF" => (0.0, 0.0, 45.52845274667295, 2.3798816266459015),
+        "600FF" => (0.0, 0.0, 73.2550654238394, -11.946045786503719),
+        "900FF" => (0.0, 0.0, 46.998742894712514, 2.764613023165971),
         "195" => (
             3979.9672483804015,
             601.8190946633296,
@@ -354,8 +361,8 @@ fn run_arm(case: &BestestCase, method: InteriorLwrMethod) -> (ArmRecord, Resolve
     (record, resolved)
 }
 
-/// The control's bitwise pin: the parent's P1 baseline reproduced to the
-/// last bit on every metric the run records.
+/// The control's bitwise pin: the corrected production baseline reproduced to
+/// the last bit on every metric the run records.
 fn assert_control_bitwise(record: &ArmRecord) {
     let (heating, cooling, peak, min) = pinned_control(record.case_id);
     let checks: [(&str, f64, f64); 4] = [
@@ -368,7 +375,7 @@ fn assert_control_bitwise(record: &ArmRecord) {
         assert_eq!(
             value.to_bits(),
             pinned.to_bits(),
-            "case {}: the control's {} {} moved off the parent's pinned \
+            "case {}: the control's {} {} moved off the pinned control \
              baseline {pinned} (bitwise): the study measures one factor and \
              a moved control is a STOP",
             record.case_id,

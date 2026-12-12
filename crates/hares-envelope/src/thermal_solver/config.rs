@@ -274,19 +274,41 @@ impl NaturalVentilationConfig {
 }
 
 impl WindowSolarProperties {
-    /// A window's SHGC must be at least its transmittance: SHGC decomposes
-    /// into the transmitted share plus a glass-absorbed share, so an
-    /// inverted (or non-finite) pair is self-contradictory configuration.
-    /// The check is construction-time and covers both seasons' pairs (the
-    /// per-step path reads only the active season's), naming the surface.
+    /// Construction-time validation of one window's solar optics.
+    ///
+    /// The solver derives two quantities from these fields without a runtime
+    /// guard: the inward-flowing absorbed share `SHGC - τ` (already `N_i · α_sol`)
+    /// and the true glass absorptance `(SHGC - τ) / radiation_frac`. Both must
+    /// be physical, so this fails closed at construction rather than clamping
+    /// mid-step.
+    ///
+    /// Rejects, naming the surface:
+    /// - a non-finite or out-of-range `radiation_frac` (must be `0 < N_i <= 1`);
+    /// - a season whose SHGC is below `transmittance - 1e-6`, or whose derived
+    ///   glass absorptance is non-finite;
+    /// - a season whose hemispherical back-absorption `τ_diffuse + α_sol`
+    ///   exceeds 1 (a window cannot sink more than all incident diffuse).
+    ///
+    /// Normal-incidence `τ + α_sol` may legitimately exceed 1 (the EnergyPlus
+    /// Step 4/5 polynomials reach 1.0214); only the diffuse-weighted sum is
+    /// checked.
     pub fn validate(&self, surface_id: u32) -> std::result::Result<(), String> {
+        let n_i = self.radiation_frac;
+        // `!(finite && 0 < n_i <= 1)` keeps NaN and both signed zeros in the
+        // rejection path.
+        if !(n_i.is_finite() && n_i > 0.0 && n_i <= 1.0) {
+            return Err(format!(
+                "window {surface_id}: radiation_frac ({n_i}) must be finite and in \
+                 (0, 1]; it is the inward-flowing fraction N_i that converts glass \
+                 absorptance to the inward absorbed share"
+            ));
+        }
         for (season, shgc, transmittance) in [
             ("summer", self.shgc, self.transmittance),
             ("winter", self.winter_shgc, self.winter_transmittance),
         ] {
             // `partial_cmp` keeps the non-finite cases in the rejection path:
-            // a NaN on either side never satisfies the comparison, matching
-            // the assertion this construction check replaces.
+            // a NaN on either side never satisfies the comparison.
             let holds = shgc
                 .partial_cmp(&(transmittance - 1e-6))
                 .is_some_and(|ord| ord != std::cmp::Ordering::Less);
@@ -296,6 +318,16 @@ impl WindowSolarProperties {
                      transmittance ({transmittance}); the solar heat gain coefficient \
                      decomposes into the transmitted share plus an absorbed share, \
                      so it must be at least the transmittance"
+                ));
+            }
+            let alpha = (shgc - transmittance) / n_i;
+            let tau_diff = transmittance * self.glazing_curve.diffuse_iam();
+            if !alpha.is_finite() || tau_diff + alpha > 1.0 + 1e-12 {
+                return Err(format!(
+                    "window {surface_id}: {season} glazing optics are unphysical: \
+                     diffuse transmittance ({tau_diff}) plus glass absorptance ({alpha}) \
+                     is non-finite or exceeds 1.0 (SHGC {shgc}, transmittance \
+                     {transmittance}, radiation_frac {n_i})"
                 ));
             }
         }
@@ -308,8 +340,9 @@ impl WindowSolarProperties {
 /// Used by the thermal solver to apply angle-of-incidence (IAM) corrections to
 /// window solar gains, following the EnergyPlus angular transmittance model.
 ///
-/// Pre-computed `transmittance` and `radiation_frac` decompose SHGC into
-/// transmitted and absorbed fractions per EnergyPlus Steps 4–5.
+/// Pre-computed `transmittance` (`τ`) and `radiation_frac` (`N_i`) decompose
+/// SHGC into transmitted and inward-flowing absorbed fractions per EnergyPlus
+/// Steps 4-5: `SHGC = τ + N_i · α_sol`.
 /// The `glazing_curve` is precomputed from `u_factor_w_m2_k` and `shgc` at
 /// construction time to avoid recomputing it every timestep.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -326,7 +359,10 @@ pub struct WindowSolarProperties {
     pub transmittance: f64,
     /// Winter solar transmittance at normal incidence (dimensionless).
     pub winter_transmittance: f64,
-    /// Inward-flowing fraction of absorbed solar (dimensionless).
+    /// Inward-flowing fraction `N_i` of the glass-absorbed solar [-]: of the
+    /// total glass absorptance `α_sol`, this share reaches the zone and the
+    /// rest conducts back out. `SHGC - τ = N_i · α_sol`, so
+    /// `α_sol = (SHGC - τ) / radiation_frac`.
     pub radiation_frac: f64,
     /// Precomputed EnergyPlus glazing curve from `u_factor_w_m2_k` and `shgc`.
     pub glazing_curve: GlazingCurve,
@@ -1468,6 +1504,112 @@ mod tests {
             .validate(7)
             .expect_err("a non-finite SHGC must fail");
         assert!(err.to_string().contains("7"), "names the surface: {err}");
+    }
+
+    /// `radiation_frac` is the inward-flowing fraction `N_i`. A zero, negative,
+    /// non-finite or out-of-range value leaves the derived glass absorptance
+    /// `(SHGC - τ) / N_i` undefined or unphysical, so it must fail closed at
+    /// construction, naming the surface.
+    #[test]
+    fn window_solar_properties_reject_invalid_radiation_frac() {
+        for (label, n_i) in [
+            ("zero", 0.0),
+            ("negative zero", -0.0),
+            ("negative", -0.5),
+            ("above one", 1.5),
+            ("nan", f64::NAN),
+            ("infinity", f64::INFINITY),
+        ] {
+            let mut win = window_props(0.5, 0.4);
+            win.radiation_frac = n_i;
+            let err = match win.validate(9) {
+                Ok(()) => panic!("{label} radiation_frac must be rejected"),
+                Err(err) => err,
+            };
+            assert!(err.contains("9"), "{label}: names the surface: {err}");
+            assert!(
+                err.contains("radiation_frac"),
+                "{label}: names the field: {err}"
+            );
+        }
+
+        // `N_i = 1.0` is the upper bound, and `SHGC == τ` with positive `N_i`
+        // yields zero glass absorptance; both are physical.
+        let mut win = window_props(0.5, 0.4);
+        win.radiation_frac = 1.0;
+        assert!(win.validate(1).is_ok());
+        let mut win = window_props(0.4, 0.4);
+        win.radiation_frac = 0.3;
+        assert!(win.validate(1).is_ok());
+    }
+
+    /// A glazing whose diffuse-weighted back-absorption `τ_diffuse + α_sol`
+    /// exceeds 1 would sink more than all incident diffuse in the enclosure
+    /// balance. It must fail closed, naming the season and the offending
+    /// optics; the exact boundary passes, and a normal-incidence `τ + α_sol`
+    /// above 1 is allowed (the EnergyPlus Step 4/5 polynomials reach 1.0214).
+    #[test]
+    fn window_solar_properties_reject_unrealizable_diffuse_absorptance() {
+        let shgc = 0.6_f64;
+        let transmittance = 0.4_f64;
+        let g = hares_physics::solar::GlazingCurve::from_u_shgc(1.8, shgc).diffuse_iam();
+        let boundary_n_i = (shgc - transmittance) / (1.0 - transmittance * g);
+
+        let mut win = window_props(shgc, transmittance);
+        win.radiation_frac = boundary_n_i;
+        assert!(
+            win.validate(3).is_ok(),
+            "the exact diffuse realizability boundary must be accepted"
+        );
+        // This fixture also has normal-incidence `τ + α_sol > 1`, proving the
+        // bound is checked on the diffuse-weighted sum only.
+        assert!(transmittance + (shgc - transmittance) / boundary_n_i > 1.0);
+
+        win.radiation_frac = boundary_n_i * 0.9;
+        let err = win
+            .validate(3)
+            .expect_err("over-limit diffuse absorptance must fail");
+        assert!(err.contains("3"), "names the surface: {err}");
+        assert!(err.contains("summer"), "names the season: {err}");
+        assert!(
+            err.contains("absorptance"),
+            "names the offending optics: {err}"
+        );
+
+        // The same bound is enforced on the winter optics.
+        let mut win = window_props(0.6, 0.4);
+        win.winter_shgc = 0.9;
+        win.winter_transmittance = 0.2;
+        win.radiation_frac = 0.5;
+        let err = win
+            .validate(3)
+            .expect_err("over-limit winter optics must fail");
+        assert!(err.contains("winter"), "names the season: {err}");
+    }
+
+    #[test]
+    fn window_solar_properties_accept_energyplus_high_shgc_optics() {
+        let shgc = 0.95;
+        let u_factor = 3.5;
+        let (r_glass, _, _) = hares_physics::solar::window_u_factor_decomposition(u_factor)
+            .expect("the EnergyPlus U-factor is in range");
+        let (transmittance, n_i) =
+            hares_physics::solar::calculate_window_parameters(shgc, u_factor, r_glass);
+        let alpha = (shgc - transmittance) / n_i;
+        assert!(
+            transmittance + alpha > 1.0,
+            "this producer pair must exercise normal-incidence tau + alpha above 1: {}",
+            transmittance + alpha
+        );
+
+        let mut win = window_props(shgc, transmittance);
+        win.u_factor_w_m2_k = u_factor;
+        win.radiation_frac = n_i;
+        win.glazing_curve = hares_physics::solar::GlazingCurve::from_u_shgc(u_factor, shgc);
+        assert!(
+            win.validate(31).is_ok(),
+            "the diffuse-weighted sum remains physical and must be accepted"
+        );
     }
 
     #[test]

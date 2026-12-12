@@ -1271,19 +1271,22 @@ pub fn window_u_factor_decomposition(u_factor_w_m2_k: f64) -> Result<(f64, f64, 
 /// Pre-computed window optical parameters from EnergyPlus Simple Window Model.
 ///
 /// Decomposes SHGC into transmittance and absorbed fractions using the
-/// EnergyPlus Steps 4–5 polynomial correlations.
+/// EnergyPlus Steps 4-5 polynomial correlations.
 ///
 /// # Returns
 /// `(transmittance, radiation_frac)` where:
 /// - `transmittance`: solar transmittance at normal incidence [0, 1]
 /// - `radiation_frac`: inward-flowing fraction of absorbed solar [0, 1]
 ///
-/// The absorbed fraction is `SHGC - transmittance`. Of that, `radiation_frac`
-/// flows to the interior zone; the remainder is lost to the exterior.
+/// The inward-flowing absorbed fraction is `SHGC - transmittance`, which by
+/// `SHGC = τ + N_i · α_sol` already equals `N_i · α_sol`; the true glass
+/// absorptance is `α_sol = (SHGC - transmittance) / radiation_frac`. The
+/// returned `radiation_frac` is `N_i`, the share of that glass absorptance
+/// that reaches the interior zone (the remainder conducts back out).
 ///
 /// # References
-/// - EnergyPlus Engineering Reference, Window Calculation Module, Steps 4–5.
-/// - OCHRE `ochre/utils/envelope.py:405–431`.
+/// - EnergyPlus Engineering Reference, Window Calculation Module, Steps 4-5.
+/// - OCHRE `ochre/utils/envelope.py:405-431`.
 /// - ASHRAE Fundamentals Ch. 15: `SHGC = T_sol + A_sol × N_i`.
 #[must_use]
 pub fn calculate_window_parameters(

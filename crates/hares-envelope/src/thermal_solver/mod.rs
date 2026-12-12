@@ -6544,9 +6544,14 @@ mod tests {
     /// The reported "Window Transmitted Solar Gain" quantity is the
     /// through-glass flux only, excluding the inward-flowing share of the
     /// glass-absorbed solar: `through_glass = A·τ·POA` and
-    /// `injected = through_glass + A·(SHGC − τ)·N_i·POA` per window. The
+    /// `injected = through_glass + A·(SHGC − τ)·POA` per window. The
     /// through-glass value is what OCHRE reports under the same name
     /// (Envelope.py:1160: `transmitted_gain = solar_gain × transmittance`).
+    ///
+    /// The absorbed share `SHGC - τ` already carries the inward fraction, so
+    /// two windows with identical SHGC and τ but different valid `N_i` inject
+    /// identical solar. Multiplying by `N_i` a second time breaks both the
+    /// closure and this invariance.
     #[test]
     fn window_transmitted_report_excludes_absorbed_inward_share() {
         use hares_physics::solar::{GlazingCurve, calculate_window_parameters, window_iam};
@@ -6569,18 +6574,6 @@ mod tests {
         let u = 1.8_f64;
         let area_m2 = 2.0_f64;
         let (transmittance, radiation_frac) = calculate_window_parameters(shgc, u, 0.01);
-        let win_props = WindowSolarProperties {
-            shgc,
-            winter_shgc: shgc,
-            u_factor_w_m2_k: u,
-            area_m2,
-            transmittance,
-            winter_transmittance: transmittance,
-            radiation_frac,
-            glazing_curve: GlazingCurve::from_u_shgc(u, shgc),
-            tilt_deg: 90.0,
-            azimuth_deg: 180.0,
-        };
 
         let mut env = env_for_temp(zone_temp, outdoor_temp);
         env.weather.solar_irradiance = vec![SurfaceIrradiance {
@@ -6609,58 +6602,85 @@ mod tests {
             node_capacitances: HashMap::new(),
             node_index: HashMap::new(),
         };
-        let cfg = ThermalSolverConfig {
-            indoor_zone_id: ZoneId(1),
-            window_properties: HashMap::from([(window_surface_id, win_props)]),
-            window_zone_ids: HashMap::new(),
-            window_ids_sorted: Vec::new(),
-            exterior_surfaces: vec![],
-            interior_lwr_zones: vec![],
-            infiltration: vec![],
-            ventilation_flow_m3_s: 0.0,
-            ventilation: MechanicalVentilationParams::default(),
-            natural_ventilation: None,
-            supply_duct_leakage_m3_s: 0.0,
-            return_duct_leakage_m3_s: 0.0,
-            interior_solar_zones: Vec::new(),
-            boundary_diagnostics: Vec::new(),
-            film_coefficient_model: FilmCoefficientModel::default(),
-            interior_convection_injections: Vec::new(),
-            interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
-            ideal_capacity_degraded_threshold: 3,
-        };
-        let mut solver = ThermalSolver::new(model, wiring, cfg, 60.0, &env, zone_temp).unwrap();
-        solver.x[0] = zone_temp;
-        {
+
+        let make_solver = |radiation_frac: f64| -> ThermalSolver {
+            let win_props = WindowSolarProperties {
+                shgc,
+                winter_shgc: shgc,
+                u_factor_w_m2_k: u,
+                area_m2,
+                transmittance,
+                winter_transmittance: transmittance,
+                radiation_frac,
+                glazing_curve: GlazingCurve::from_u_shgc(u, shgc),
+                tilt_deg: 90.0,
+                azimuth_deg: 180.0,
+            };
+            let cfg = ThermalSolverConfig {
+                indoor_zone_id: ZoneId(1),
+                window_properties: HashMap::from([(window_surface_id, win_props)]),
+                window_zone_ids: HashMap::new(),
+                window_ids_sorted: Vec::new(),
+                exterior_surfaces: vec![],
+                interior_lwr_zones: vec![],
+                infiltration: vec![],
+                ventilation_flow_m3_s: 0.0,
+                ventilation: MechanicalVentilationParams::default(),
+                natural_ventilation: None,
+                supply_duct_leakage_m3_s: 0.0,
+                return_duct_leakage_m3_s: 0.0,
+                interior_solar_zones: Vec::new(),
+                boundary_diagnostics: Vec::new(),
+                film_coefficient_model: FilmCoefficientModel::default(),
+                interior_convection_injections: Vec::new(),
+                interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
+                ideal_capacity_degraded_threshold: 3,
+            };
+            let mut solver =
+                ThermalSolver::new(model.clone(), wiring.clone(), cfg, 60.0, &env, zone_temp)
+                    .unwrap();
+            solver.x[0] = zone_temp;
             let ports = PortSlots {
                 thermal: vec![ThermalAccumulator::new(ZoneId(1))],
                 ..Default::default()
             };
             solver.prepare_inputs(&ports, &env).unwrap();
-        }
+            solver
+        };
 
-        let gains = solver.component_gains();
         let iam = window_iam(5.0_f64.to_radians(), GlazingCurve::from_u_shgc(u, shgc));
         let poa_beam = 500.0 * iam;
         let expected_through_glass = area_m2 * transmittance * poa_beam;
-        let expected_absorbed = area_m2 * (shgc - transmittance) * radiation_frac * poa_beam;
+        let expected_absorbed = area_m2 * (shgc - transmittance) * poa_beam;
+        let expected_injected = expected_through_glass + expected_absorbed;
+        // The closure is exact: transmitted plus inward absorbed equals the full
+        // `area · SHGC · POA` gain.
+        assert!(
+            (expected_injected - area_m2 * shgc * poa_beam).abs() < 1e-9,
+            "transmitted + absorbed {expected_injected} != area·SHGC·POA {}",
+            area_m2 * shgc * poa_beam
+        );
 
-        assert!(
-            (gains.window_through_glass_w - expected_through_glass).abs() < 1e-9,
-            "through-glass {} != area·τ·POA {}",
-            gains.window_through_glass_w,
-            expected_through_glass
-        );
-        assert!(
-            (gains.window_solar_w - (expected_through_glass + expected_absorbed)).abs() < 1e-9,
-            "injected {} != through-glass + absorbed-inward {}",
-            gains.window_solar_w,
-            expected_through_glass + expected_absorbed
-        );
-        assert!(
-            gains.window_solar_w > gains.window_through_glass_w,
-            "the absorbed-inward share must be part of the injection total only"
-        );
+        for n_i in [radiation_frac, 0.2, 0.5, 0.9, 1.0] {
+            let solver = make_solver(n_i);
+            let gains = solver.component_gains();
+            assert!(
+                (gains.window_through_glass_w - expected_through_glass).abs() < 1e-9,
+                "N_i={n_i}: through-glass {} != area·τ·POA {}",
+                gains.window_through_glass_w,
+                expected_through_glass
+            );
+            assert!(
+                (gains.window_solar_w - expected_injected).abs() < 1e-9,
+                "N_i={n_i}: injected {} != through-glass + absorbed-inward {}",
+                gains.window_solar_w,
+                expected_injected
+            );
+            assert!(
+                gains.window_solar_w > gains.window_through_glass_w,
+                "N_i={n_i}: the absorbed-inward share must be part of the injection total only"
+            );
+        }
     }
 
     /// Iterative LWR solver with rad_frac produces a different zone temperature
@@ -7401,13 +7421,13 @@ mod tests {
         );
     }
 
-    /// Per ANSI/RESNET 301, winter months (Oct–Apr) must use winter_transmittance and
-    /// winter_shgc; summer months (May–Sep) must use the summer values.
+    /// Per ANSI/RESNET 301, winter months (Oct-Apr) must use winter_transmittance and
+    /// winter_shgc; summer months (May-Sep) must use the summer values.
     ///
-    /// Window has transmittance=0.30 (summer) and winter_transmittance=0.40 (winter).
-    /// The zone temperature delta is proportional to transmitted solar, so January
+    /// Window has SHGC=0.35 (summer) and winter_shgc=0.46 (winter).
+    /// The zone temperature delta is proportional to total window solar, so January
     /// must produce a larger delta than July, and the ratio must match the
-    /// transmittance ratio exactly (0.40/0.30 ≈ 1.333).
+    /// SHGC ratio exactly (0.46/0.35 ≈ 1.314).
     #[test]
     fn winter_shading_uses_winter_transmittance() {
         let zone_temp = 20.0_f64;
@@ -7568,15 +7588,16 @@ mod tests {
             .zone_temperatures_c[0]
             .1;
 
-        // January (winter): winter_transmittance=0.40 → more solar gain → higher T.
-        // July (summer): transmittance=0.30 → less solar gain → lower T.
+        // January (winter): winter SHGC=0.46 → more solar gain → higher T.
+        // July (summer): SHGC=0.35 → less solar gain → lower T.
         assert!(
             t_jan > t_jul,
-            "January (winter transmittance=0.40) must produce higher zone temp than July (summer transmittance=0.30): t_jan={t_jan:.6}, t_jul={t_jul:.6}"
+            "January (winter SHGC=0.46) must produce higher zone temp than July (summer SHGC=0.35): t_jan={t_jan:.6}, t_jul={t_jul:.6}"
         );
 
-        // The temperature rise above zone_temp is proportional to transmitted solar.
-        // Ratio of gains = winter_transmittance / summer_transmittance = 0.40/0.30 ≈ 1.333.
+        // The temperature rise above zone_temp is proportional to the window solar
+        // gain, which closes to `area · SHGC · POA` (transmitted plus inward
+        // absorbed). Ratio of gains = winter_shgc / summer_shgc = 0.46/0.35.
         let delta_jan = t_jan - zone_temp;
         let delta_jul = t_jul - zone_temp;
         assert!(
@@ -7588,10 +7609,10 @@ mod tests {
             "July solar must raise zone temperature: delta={delta_jul:.6}"
         );
         let ratio = delta_jan / delta_jul;
-        let expected_ratio = winter_transmittance / summer_transmittance;
+        let expected_ratio = winter_shgc / summer_shgc;
         assert!(
-            (ratio - expected_ratio).abs() < 0.02,
-            "gain ratio must match transmittance ratio ({expected_ratio:.4}): actual={ratio:.4}"
+            (ratio - expected_ratio).abs() < 1e-12,
+            "gain ratio must match SHGC ratio ({expected_ratio:.15}): actual={ratio:.15}"
         );
     }
 
@@ -9795,7 +9816,7 @@ mod tests {
             };
             let shgc = if is_winter { win.winter_shgc } else { win.shgc };
             let tau_diff = transmittance * win.glazing_curve.diffuse_iam();
-            let alpha = (shgc - transmittance).max(0.0);
+            let alpha = (shgc - transmittance).max(0.0) / win.radiation_frac;
             shares.push(WindowDiffuseShare {
                 tau_weight: win.area_m2 * tau_diff,
                 alpha_weight: win.area_m2 * alpha,
@@ -9842,7 +9863,7 @@ mod tests {
             let transmitted_diffuse_w = win.area_m2 * transmittance * poa_diffuse;
             let transmitted_total_w = transmitted_beam_w + transmitted_diffuse_w;
             through_glass_w += transmitted_total_w;
-            let absorbed_inward = (shgc - transmittance).max(0.0) * win.radiation_frac;
+            let absorbed_inward = (shgc - transmittance).max(0.0);
             let absorbed_zone_w = win.area_m2 * absorbed_inward * poa_w_m2;
             let zone_id = solver.config.window_zone_ids.get(&irr.surface_id).copied();
             let air_idx = zone_id
