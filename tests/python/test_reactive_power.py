@@ -611,10 +611,80 @@ class TestZipPfOverride:
         assert tel["reactive_power_kvar"] != 0.0
 
 
+class TestSecondaryMotorPfOverride:
+    """A ``secondary_pf`` override on the HPXML-resolved Air Conditioner
+    retargets the condenser fan's reactive power only: real power stays
+    bit-identical and Q rises when the fan power factor drops."""
+
+    def test_secondary_pf_fan_override_changes_q_leaves_p_identical(self, tmp_path):
+        from hares import Dwelling, SimulationConfig
+
+        common: _CommonKwargs = {
+            "hpxml": _base_xml_with_cooling_setpoint(tmp_path),
+            "schedule": SCHEDULE,
+            "weather": WEATHER,
+            "start_time": "2019-07-01T14:00:00",
+            "duration_s": 21600,
+            "time_res_s": 60,
+            "defaults_path": str(HARES_DEFAULTS),
+            "bldg_id": 42,
+            "master_seed": 0,
+        }
+        sim_config = SimulationConfig(
+            start_time=common["start_time"],
+            duration=common["duration_s"],
+            time_res=common["time_res_s"],
+            master_seed=common["master_seed"],
+        )
+
+        dw_base = Dwelling.from_hpxml(
+            hpxml=common["hpxml"],
+            schedule=common["schedule"],
+            weather=common["weather"],
+            defaults=common["defaults_path"],
+            bldg_id=common["bldg_id"],
+            config=sim_config,
+        )
+        dw_base.initialize()
+
+        dw_ov = Dwelling.from_hpxml(
+            hpxml=common["hpxml"],
+            schedule=common["schedule"],
+            weather=common["weather"],
+            defaults=common["defaults_path"],
+            bldg_id=common["bldg_id"],
+            config=sim_config,
+            overrides={"Air Conditioner": {"secondary_pf": {"fan": 0.5}}},
+        )
+        dw_ov.initialize()
+
+        compressor_kw = 0.0
+        for _ in range(360):
+            dw_base.step()
+            dw_ov.step()
+            tel = _equipment_telemetry(dw_base, "Air Conditioner")
+            compressor_kw = tel.get("compressor_kw", 0.0)
+            if compressor_kw > 0.0:
+                break
+        assert compressor_kw > 0.0, "AC compressor must run in a July afternoon hour"
+
+        co_base = _equipment_core_output(dw_base, "Air Conditioner")
+        co_ov = _equipment_core_output(dw_ov, "Air Conditioner")
+
+        assert co_base.electric_w == co_ov.electric_w, (
+            "the secondary_pf override must leave real power bit-identical"
+        )
+        q_base = co_base.reactive_power_var
+        q_ov = co_ov.reactive_power_var
+        assert q_base is not None and q_ov is not None
+        assert q_ov > q_base, (
+            f"a lower fan power factor must raise reactive power, got {q_base} -> {q_ov}"
+        )
+
+
 # ---------------------------------------------------------------------------
 # (e) Default battery (pf=1.0) emits Q == 0
 # ---------------------------------------------------------------------------
-
 
 class TestDefaultBatteryZeroQ:
     def test_default_battery_q_zero(self):

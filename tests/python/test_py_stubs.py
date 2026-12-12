@@ -767,3 +767,123 @@ class TestSimulationConfigInterface:
             start_time="2024-01-01T00:00:00Z", duration=3600, civil_timezone=None
         )
         assert cfg.civil_timezone is None
+
+
+# ---------------------------------------------------------------------------
+# Public surface: the international grid-code, electrical-service, ZIP and
+# secondary-motor-PF types
+# ---------------------------------------------------------------------------
+
+
+class TestInternationalSurface:
+    """The grid-code, electrical-service, ZIP and secondary-motor-PF symbols
+    are exported and their runtime TypedDicts carry the documented keys."""
+
+    NAMES = [
+        "ZipOverride",
+        "SecondaryMotorPf",
+        "ElectricalService",
+        "BranchCircuit",
+        "Der1547Settings",
+        "Der1547Overrides",
+        "GridCodeName",
+        "Der1547CategoryName",
+        "DroopPowerReferenceName",
+        "ElectricalServiceName",
+        "ServicePhaseName",
+        "ElectricalStandardName",
+        "BusbarRuleName",
+        "AmpacityStandardName",
+        "required_service_ampacity",
+    ]
+
+    TYPED_DICT_KEYS = {
+        "ZipOverride": {"zp", "ip", "pp", "zq", "iq", "pq", "pf", "v0"},
+        "SecondaryMotorPf": {"fan", "pump"},
+        "ElectricalService": {
+            "line_to_neutral_v",
+            "standard",
+            "phase",
+            "line_to_line_v",
+            "busbar_rule",
+            "main_breaker_a",
+            "busbar_rating_a",
+        },
+        "BranchCircuit": {
+            "breaker_a",
+            "voltage_v",
+            "phase_count",
+            "continuous_derate",
+        },
+        "Der1547Settings": {"category", "grid_code", "overrides"},
+        "Der1547Overrides": {
+            "uv1_v",
+            "uv1_s",
+            "uv2_v",
+            "uv2_s",
+            "ov1_v",
+            "ov1_s",
+            "ov2_v",
+            "ov2_s",
+            "nominal_freq_hz",
+            "uf1_hz",
+            "uf1_s",
+            "uf2_hz",
+            "uf2_s",
+            "of1_hz",
+            "of1_s",
+            "of2_hz",
+            "of2_s",
+            "fw_db_of_hz",
+            "fw_db_uf_hz",
+            "fw_k_of",
+            "fw_k_uf",
+            "es_v_low_pu",
+            "es_v_high_pu",
+            "es_f_low_hz",
+            "es_f_high_hz",
+            "es_delay_s",
+            "fw_of_ref",
+        },
+    }
+
+    REQUIRED_TYPED_DICT_KEYS = {
+        "ElectricalService": {"line_to_neutral_v", "standard"},
+        "BranchCircuit": {"breaker_a"},
+    }
+
+    def test_names_are_exported(self) -> None:
+        for name in self.NAMES:
+            assert name in hares.__all__, f"{name!r} is missing from __all__"
+            assert hasattr(hares, name), f"{name!r} is declared but missing"
+
+    def test_typed_dicts_carry_their_documented_keys(self) -> None:
+        for name, expected in self.TYPED_DICT_KEYS.items():
+            cls = getattr(hares, name)
+            declared = set(getattr(cls, "__required_keys__", ())) | set(
+                getattr(cls, "__optional_keys__", ())
+            )
+            assert declared == expected, f"{name}: declared keys {declared} != {expected}"
+
+        for name in self.TYPED_DICT_KEYS:
+            cls = getattr(hares, name)
+            expected = self.REQUIRED_TYPED_DICT_KEYS.get(name, set())
+            assert set(cls.__required_keys__) == expected, (
+                f"{name}: required keys {cls.__required_keys__} != {expected}"
+            )
+
+    def test_imported_hares_types_reach_all(self) -> None:
+        from hares import _hares_types
+
+        exported = {
+            name
+            for name in vars(hares)
+            if not name.startswith("_") and hasattr(_hares_types, name)
+        }
+        missing = exported - set(hares.__all__)
+        assert missing == set(), (
+            f"names imported from _hares_types but absent from __all__: {missing}"
+        )
+
+    def test_required_service_ampacity_is_callable(self) -> None:
+        assert callable(hares.required_service_ampacity)

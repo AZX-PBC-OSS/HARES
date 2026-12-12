@@ -276,6 +276,51 @@ active, energy is conserved exactly:
 path (neither `inverter_model` nor `export_limit_w`) is unchanged, preserving
 bitwise parity.
 
+## Grid-Code Presets
+
+**Source**: `crates/hares-equipment/src/der1547.rs`,
+`crates/hares-physics/src/constants.rs`
+
+The PV inverter's `der_1547` block names a grid code: the legacy
+`category` (IEEE 1547-2018 abnormal-performance category I, II or III), a
+named `grid_code`, or `custom`. The named profiles are `ieee_1547_cat_i`,
+`ieee_1547_cat_ii`, `ieee_1547_cat_iii`, `en_50549_1`,
+`as_nzs_4777_2_2020_a2_region_a`, `iec_61727` and `custom`; exactly one
+of `category` and `grid_code` must be set. The PV inverter is a
+non-synchronous generator, so EN 50549-1 resolves its LFSM-O reference to
+`FrozenPower` (the pre-disturbance output) and AS/NZS 4777.2 selects the
+generation frequency-Watt curve; the battery and EV inverters are
+energy-storage inverters and resolve the storage variants of the same
+profiles. EN 50549-1 and custom storage apply the Generic equations to the
+EV's home charge leg, and AS/NZS storage applies its charge curtailment and
+over-frequency ramp, all within SOC and charger limits. IEEE profiles retain
+their export-only charge-leg behavior. Away charging remains on its own
+site's supply. The named profile's nominal frequency must match the declared
+`simulation.grid.frequency_hz`; a named profile pins its nominal and
+directs a non-standard service frequency to `custom`.
+
+- `en_50549_1` requires all sixteen DSO-delegated interface-protection
+  fields (clause 4.9.3 pins no defaults) and rejects an incomplete set in
+  one error naming every absent field.
+- `as_nzs_4777_2_2020_a2_region_a` pins the single-stage Region A tables
+  and the standard's own generation/storage frequency response. Amd
+  3:2026 is not aliased to this profile.
+- `iec_61727` is PV-only and has no frequency-Watt function: attaching it
+  to an energy-storage inverter or supplying a `fw_*` override fails
+  closed.
+- `custom` requires all twenty-six core fields, so it can never inherit a
+  50 Hz trip point from a 60 Hz default.
+- An unconfigured inverter keeps the pre-1547 behaviour and watches the
+  service's continuous-operation band: [0.88, 1.10] pu and
+  [58.5, 61.2] Hz at 60 Hz, or [0.85, 1.10] pu and [49.0, 51.0] Hz at
+  50 Hz.
+
+Deferred (documented in [PHYSICS_DECISIONS.md](../PHYSICS_DECISIONS.md)):
+the dynamic-DER pieces not modeled are open-loop response timing, the
+20 s hysteresis hold, enter-service soft ramp-up, rolling-mean
+over-voltage, UVRT/OVRT, ROCOF, phase-jump immunity, reactive-power
+control and anti-islanding.
+
 ## Bifacial Rear Irradiance
 
 **Source**: `crates/hares-equipment/src/pv/bifacial.rs`, `crates/hares-equipment/src/pv/shading.rs`
@@ -434,6 +479,23 @@ unattainable fail rather than returning a smaller or zero-panel system, and
 reversed, negative, or non-finite target bounds fail (`InvalidSizingBounds`)
 before any clamping. Non-finite or non-positive `inverter_ac_w` and
 `max_dc_ac_ratio` values are likewise rejected before sizing.
+
+The interconnection check follows the service's busbar rule. Without a
+service it is the NEC 2023 Art. 705.12(B)(2) rule: the continuous backfeed
+current is `(1.20 * busbar - main_breaker) / 1.25`, so a 100 A busbar with
+a 100 A main breaker permits 16 A (3840 W AC) and a 200 A busbar with a
+200 A main breaker permits 32 A (7680 W AC). Passing a `service` preset
+name or explicit table (on `size_pv_system` and
+`Dwelling.estimate_pv_capacity`, where the dwelling defaults to its
+resolved grid service) selects `Nec120PercentOppositeEnds`, `ServiceRated`
+(`I_inv <= min(busbar, main)`) or `IecLoadSideSummation` (`I_inv <=
+busbar - main`, failing closed when either rating is absent), converting
+current to power with the service's unity-PF voltage (240 V split phase,
+230 V single phase, `sqrt(3) * 400 V` three-phase wye).
+`hares.required_service_ampacity` is the fallible inverse, returning the
+smallest standard rating or raising `ValueError` when the target exceeds
+the series. Declaring an explicit service ampacity together with
+`main_panel_ampacity` or `main_breaker_ampacity` fails closed.
 
 In Python all of these failures raise `ValueError`; the Rust variant names
 above (`InsufficientRoof`, `InvalidSizingBounds`) are internal detail and are

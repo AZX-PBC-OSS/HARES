@@ -5,8 +5,8 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use hares_equipment::{
-    ElectricResistanceWaterHeaterConfig, EquipmentConfig, GasWaterHeaterConfig,
-    HeatPumpWaterHeaterConfig, IndirectTankConfig, TanklessWaterHeaterConfig,
+    BranchCircuitConfig, ElectricResistanceWaterHeaterConfig, EquipmentConfig,
+    GasWaterHeaterConfig, HeatPumpWaterHeaterConfig, IndirectTankConfig, TanklessWaterHeaterConfig,
 };
 use hares_types::{FuelType, Warning, parse_trimmed_f64};
 
@@ -384,6 +384,7 @@ pub(super) fn resolve_water_heaters(
                     jacket_r_value_m2_k_w,
                     fixture_delivery_temp_c: None,
                     hot_draw_temp_c: None,
+                    branch_circuit: None,
                 };
                 typed_spec(name.clone(), fuel, cfg, defaults)?
             }
@@ -1190,6 +1191,32 @@ fn param_str(params: &Map<String, Value>, key: &str) -> Option<String> {
     params.get(key).and_then(Value::as_str).map(str::to_string)
 }
 
+/// Parse a `branch_circuit` payload from the raw parameters.
+///
+/// The resolver writes the object as JSON; parsing is strict so a malformed
+/// payload is an error naming the equipment rather than a silently dropped
+/// branch circuit, which would let the post-autosize rebuild fall back to the
+/// service default and lose the configured circuit.
+fn branch_circuit_from_params(
+    params: &Map<String, Value>,
+    name: &str,
+) -> Result<Option<BranchCircuitConfig>, super::HpxmlError> {
+    let Some(value) = params.get("branch_circuit") else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    serde_json::from_value(value.clone())
+        .map(Some)
+        .map_err(|err| {
+            super::HpxmlError::Parse(
+                format!("equipment '{name}': its 'branch_circuit' payload is invalid: {err}")
+                    .into(),
+            )
+        })
+}
+
 /// The water heater's fuel from its rebuild parameters.
 ///
 /// An absent or JSON-null parameter is the `Gas` default. A present value
@@ -1311,6 +1338,7 @@ fn try_build_elec_res_wh_config(
         max_combined_power_w: param_f64(params, "max_combined_power_w"),
         fixture_delivery_temp_c: param_f64(params, "fixture_delivery_temp_c"),
         hot_draw_temp_c: param_f64(params, "hot_draw_temp_c"),
+        branch_circuit: branch_circuit_from_params(params, name)?,
     };
     Ok(EquipmentConfig::from_typed(
         name.to_string(),
@@ -2072,6 +2100,7 @@ mod tests {
             max_combined_power_w: None,
             fixture_delivery_temp_c: None,
             hot_draw_temp_c: None,
+            branch_circuit: None,
         };
         let spec = typed_spec(
             "Electric Resistance Water Heater".to_string(),
@@ -4371,6 +4400,62 @@ mod tests {
         assert!(
             err.to_string().contains("wh_noua"),
             "the error names the water heater, got: {err}"
+        );
+    }
+
+    /// The post-autosize rebuild carries the branch circuit from the raw
+    /// parameters into the typed config: an autosized Python
+    /// `ElectricResistanceWH` stores its circuit in `spec.parameters`, and the
+    /// rebuild must not drop it back to the service default. A malformed
+    /// payload fails naming the equipment rather than silently dropping it.
+    #[test]
+    fn rebuild_preserves_the_branch_circuit_from_params() {
+        let mut params = Map::new();
+        params.insert(
+            "branch_circuit".to_string(),
+            serde_json::json!({
+                "voltage_v": 240.0,
+                "breaker_a": 25,
+                "phase_count": 1,
+                "continuous_derate": 0.9,
+            }),
+        );
+        let cfg = rebuild_wh_typed_config("Electric Resistance Water Heater", &params)
+            .expect("the resistance water heater rebuilds from params");
+        let typed = cfg
+            .typed::<ElectricResistanceWaterHeaterConfig>()
+            .expect("electric resistance wh config");
+        assert_eq!(
+            typed.branch_circuit,
+            Some(BranchCircuitConfig {
+                voltage_v: Some(240.0),
+                breaker_a: 25,
+                phase_count: Some(1),
+                continuous_derate: Some(0.9),
+            }),
+            "the rebuild keeps the branch circuit the parameters carried"
+        );
+
+        let cfg = rebuild_wh_typed_config("Electric Resistance Water Heater", &Map::new())
+            .expect("the resistance water heater rebuilds from params");
+        assert!(
+            cfg.typed::<ElectricResistanceWaterHeaterConfig>()
+                .expect("electric resistance wh config")
+                .branch_circuit
+                .is_none(),
+            "an absent branch_circuit stays unset"
+        );
+
+        let mut bad = Map::new();
+        bad.insert(
+            "branch_circuit".to_string(),
+            serde_json::json!({"breaker_a": "thirty"}),
+        );
+        let err = rebuild_wh_typed_config("Electric Resistance Water Heater", &bad)
+            .expect_err("a malformed branch_circuit payload fails the rebuild");
+        assert!(
+            err.to_string().contains("branch_circuit"),
+            "the error names the field, got: {err}"
         );
     }
 }

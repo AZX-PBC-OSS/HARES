@@ -248,6 +248,24 @@ fn is_heat_pump_equipment(spec: &EquipmentSpec) -> bool {
         || (name_lower.contains("heat pump") && !name_lower.contains("water"))
 }
 
+/// Carry one field from a caller-supplied typed config into the parameter
+/// bag used for its rebuild, unless the bag already declares that field.
+fn preserve_typed_config_field(spec: &mut EquipmentSpec, field: &str) {
+    let value = spec
+        .typed_config
+        .as_ref()
+        .and_then(|config| match &config.payload {
+            hares_equipment::ConfigPayload::Typed {
+                data: serde_json::Value::Object(fields),
+                ..
+            } => fields.get(field).cloned(),
+            _ => None,
+        });
+    if let Some(value) = value {
+        spec.parameters.entry(field.to_string()).or_insert(value);
+    }
+}
+
 /// Autosize HVAC equipment capacities for all specs that are missing
 /// explicit capacity values from HPXML.
 ///
@@ -607,6 +625,11 @@ pub fn autosize_equipment_capacities(
         // spec in place would run autosized parameters through
         // placeholder-capacity equipment.
         if had_typed_config || had_autosize_flags {
+            // The parameter bag normally carries this override from the Python
+            // constructor or typed-spec builder. A caller-supplied typed config
+            // is also a supported construction path, so retain its override when
+            // the bag does not duplicate it.
+            preserve_typed_config_field(spec, "secondary_pf");
             spec.typed_config = Some(
                 rebuild_hvac_typed_config(&spec.name, &spec.parameters, &ctx.duct_params).map_err(
                     |e| hares_types::HaresError::Dwelling(format!("autosize rebuild: {e}")),
@@ -861,7 +884,10 @@ pub fn autosize_water_heater_capacities(
 
         // Rebuild typed config from the (now updated) parameters so
         // downstream consumers see the autosized capacity and volume. A
-        // rebuild that fails is an error naming the water heater: silently
+        // caller-supplied typed config carries its branch circuit on the
+        // payload; retain it when the parameter bag does not duplicate it.
+        preserve_typed_config_field(spec, "branch_circuit");
+        // A rebuild that fails is an error naming the water heater: silently
         // leaving the raw spec in place would run autosized parameters
         // through placeholder-capacity equipment.
         spec.typed_config = Some(
@@ -1757,6 +1783,121 @@ mod tests {
              SHRs, speed control mode, plf_cd) must be bit-identical across the \
              autosize rebuild"
         );
+    }
+
+    /// A secondary-PF override carried only by a typed, autosized spec reaches
+    /// the post-autosize config on both the DX and resistance-heating paths.
+    #[test]
+    fn autosize_rebuild_preserves_typed_secondary_pf() {
+        let spec = |name: &str, autosize_key: &str, data: Value| {
+            let mut params = Map::new();
+            params.insert(autosize_key.to_string(), json!(true));
+            if name != "Air Conditioner" {
+                params.insert("heating_efficiency".to_string(), json!(1.0));
+            }
+            EquipmentSpec {
+                name: name.to_string(),
+                instance_name: Some(name.to_string()),
+                fuel_type: FuelType::Electric,
+                parameters: params,
+                zip_params: None,
+                typed_overrides: Map::new(),
+                typed_config: Some(hares_equipment::EquipmentConfig::with_payload(
+                    name.to_string(),
+                    name.to_string(),
+                    hares_equipment::ConfigPayload::Typed {
+                        type_name: name.to_string(),
+                        version: 1,
+                        data,
+                    },
+                )),
+                system_id: None,
+                related_hvac_idref: None,
+                primary_role: None,
+                heating_setpoint_source: None,
+                cooling_setpoint_source: None,
+            }
+        };
+        let mut specs = vec![
+            spec(
+                "Air Conditioner",
+                "autosize_cooling",
+                json!({
+                    "capacity_w": 24_000.0,
+                    "eir": 0.22,
+                    "zone_id": 1,
+                    "secondary_pf": {"fan": 0.5}
+                }),
+            ),
+            spec(
+                "Electric Furnace",
+                "autosize_heating",
+                json!({
+                    "capacity_w": 10_000.0,
+                    "eir": 1.0,
+                    "zone_id": 1,
+                    "setpoint": {},
+                    "secondary_pf": {"fan": 0.5}
+                }),
+            ),
+            spec(
+                "Electric Boiler",
+                "autosize_heating",
+                json!({
+                    "capacity_w": 10_000.0,
+                    "eir": 1.0,
+                    "zone_id": 1,
+                    "loop_id": 1,
+                    "setpoint": {},
+                    "secondary_pf": {"pump": 0.5}
+                }),
+            ),
+        ];
+        let defaults = hares_input::DefaultsStore::load(&crate::dwelling::shipped_defaults_dir())
+            .expect("the shipped defaults tree loads");
+        for spec in &mut specs {
+            hares_input::resolve_dx_spec_with_defaults(spec, &defaults, &mut Vec::new())
+                .expect("the typed autosized spec resolves");
+        }
+
+        let env = one_zone_env(20.0, 10.0);
+        let thermal = build_1r1c_solver(&env, 20.0);
+        let ctx = AutosizeContext {
+            design_conditions: Some(DesignConditions {
+                heating_design_db_c: -10.0,
+                cooling_design_db_c: 35.0,
+            }),
+            weather_lat: 0.0,
+            weather_lon: 0.0,
+            weather_elevation_m: 0.0,
+            duct_params: DuctDseParams::default(),
+            internal_gains_w: 0.0,
+            internal_gains_latent_w: 0.0,
+        };
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &minimal_building(), ZONE)
+            .expect("the typed equipment autosizes");
+
+        for spec in specs {
+            let hares_equipment::ConfigPayload::Typed { data, .. } = &spec
+                .typed_config
+                .as_ref()
+                .expect("autosizing produces a typed config")
+                .payload
+            else {
+                panic!("the autosized config stays typed")
+            };
+            let expected = if spec.name == "Electric Boiler" {
+                json!({"pump": 0.5})
+            } else {
+                json!({"fan": 0.5})
+            };
+            assert_eq!(
+                data.get("secondary_pf"),
+                Some(&expected),
+                "{} retains its typed secondary-PF override",
+                spec.name
+            );
+        }
     }
 
     /// A malformed `curves` payload in an autosize spec must fail the
@@ -3243,6 +3384,45 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
         }
+    }
+
+    /// A typed, autosized spec keeps its branch circuit when the parameter bag
+    /// does not duplicate that instance configuration.
+    #[test]
+    fn wh_autosize_preserves_a_typed_branch_circuit() {
+        let branch_circuit = json!({
+            "breaker_a": 20,
+            "voltage_v": 230.0,
+            "phase_count": 1,
+            "continuous_derate": 1.0
+        });
+        let mut spec = wh_spec("Electric Resistance Water Heater", FuelType::Electric, &[]);
+        let config: hares_equipment::ElectricResistanceWaterHeaterConfig =
+            serde_json::from_value(json!({"branch_circuit": branch_circuit}))
+                .expect("the typed water-heater config deserializes");
+        spec.typed_config = Some(
+            hares_equipment::EquipmentConfig::from_typed(
+                "Electric Resistance Water Heater".to_string(),
+                "Electric Resistance Water Heater".to_string(),
+                config,
+            )
+            .expect("the typed water-heater config builds"),
+        );
+
+        let mut specs = vec![spec];
+        autosize_water_heater_capacities(&mut specs, Some(3.0), 10.0)
+            .expect("the typed water heater autosizes");
+        let rebuilt: hares_equipment::ElectricResistanceWaterHeaterConfig = specs[0]
+            .typed_config
+            .as_ref()
+            .expect("autosizing rebuilds the typed config")
+            .typed()
+            .expect("the rebuilt config deserializes");
+        assert_eq!(
+            rebuilt.branch_circuit,
+            serde_json::from_value(branch_circuit).expect("the expected branch circuit"),
+            "the rebuild must not drop the typed instance's branch circuit"
+        );
     }
 
     #[test]

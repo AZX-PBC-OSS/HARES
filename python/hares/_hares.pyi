@@ -15,16 +15,49 @@ from ._hares_types import (
     ActorTimingSummary as ActorTimingSummary,
 )
 from ._hares_types import (
+    AmpacityStandardName as AmpacityStandardName,
+)
+from ._hares_types import (
     ArrowArrayExportable as ArrowArrayExportable,
 )
 from ._hares_types import (
     ArrowStreamExportable as ArrowStreamExportable,
 )
 from ._hares_types import (
+    BranchCircuit as BranchCircuit,
+)
+from ._hares_types import (
+    BusbarRuleName as BusbarRuleName,
+)
+from ._hares_types import (
+    Der1547CategoryName as Der1547CategoryName,
+)
+from ._hares_types import (
+    Der1547Overrides as Der1547Overrides,
+)
+from ._hares_types import (
+    Der1547Settings as Der1547Settings,
+)
+from ._hares_types import (
+    DroopPowerReferenceName as DroopPowerReferenceName,
+)
+from ._hares_types import (
+    ElectricalService as ElectricalService,
+)
+from ._hares_types import (
+    ElectricalServiceName as ElectricalServiceName,
+)
+from ._hares_types import (
+    ElectricalStandardName as ElectricalStandardName,
+)
+from ._hares_types import (
     FleetStepEntry,
     ProfilingSummary,
     SteppableBuildError,
     StepResult,
+)
+from ._hares_types import (
+    GridCodeName as GridCodeName,
 )
 from ._hares_types import (
     HvacCurveBounds as HvacCurveBounds,
@@ -66,10 +99,19 @@ from ._hares_types import (
     ResolvedOpeningDict as ResolvedOpeningDict,
 )
 from ._hares_types import (
+    SecondaryMotorPf as SecondaryMotorPf,
+)
+from ._hares_types import (
+    ServicePhaseName as ServicePhaseName,
+)
+from ._hares_types import (
     SpeedControlModeName as SpeedControlModeName,
 )
 from ._hares_types import (
     SteppableStepResult as SteppableStepResult,
+)
+from ._hares_types import (
+    ZipOverride as ZipOverride,
 )
 
 # Thermostat switching band bounds [°C]: the sensor-resolution floor of a
@@ -1361,7 +1403,7 @@ class Battery:
         charging_curve_lut: str | dict[str, Any] | None = ...,
         ocv_table: list[tuple[float, float]] | dict[str, Any] | None = ...,
         uneg_table: list[tuple[float, float]] | dict[str, Any] | None = ...,
-        der_1547: dict[str, Any] | None = ...,
+        der_1547: Der1547Settings | None = ...,
     ) -> None: ...
     @staticmethod
     def from_product(product_id: BatteryProductId) -> Battery: ...
@@ -1459,7 +1501,7 @@ class PV:
         inverter_model: dict[str, Any] | None = None,
         export_limit_w: float | None = None,
         bifacial: dict[str, Any] | None = None,
-        der_1547: dict[str, Any] | None = ...,
+        der_1547: Der1547Settings | None = ...,
     ) -> None: ...
     def __repr__(self) -> str: ...
 
@@ -1627,7 +1669,7 @@ class EV:
         chemistry: BatteryChemistry | None = ...,
         fuel_economy_j_per_m: float | None = ...,
         charging_curve_lut: str | dict[str, Any] | None = ...,
-        der_1547: dict[str, Any] | None = ...,
+        der_1547: Der1547Settings | None = ...,
     ) -> None: ...
     @staticmethod
     def from_vehicle(vehicle_id: VehicleId) -> EV: ...
@@ -1761,6 +1803,7 @@ class AirConditioner:
         stage_shrs: list[float] | None = ...,
         speed_control_mode: SpeedControlModeName | None = ...,
         plf_cd: float | None = ...,
+        secondary_pf: SecondaryMotorPf | None = ...,
     ) -> None: ...
     @property
     def name(self) -> str: ...
@@ -1800,6 +1843,8 @@ class AirConditioner:
     def speed_control_mode(self) -> SpeedControlModeName | None: ...
     @property
     def plf_cd(self) -> float | None: ...
+    @property
+    def secondary_pf(self) -> SecondaryMotorPf | None: ...
     def __repr__(self) -> str: ...
 
 class RoomAC:
@@ -1819,6 +1864,7 @@ class RoomAC:
         curves: HvacCurveSet | None = ...,
         rating: HvacRating | None = ...,
         plf_cd: float | None = ...,
+        secondary_pf: SecondaryMotorPf | None = ...,
     ) -> None: ...
     @property
     def name(self) -> str: ...
@@ -1846,6 +1892,8 @@ class RoomAC:
     def rating(self) -> HvacRating | None: ...
     @property
     def plf_cd(self) -> float | None: ...
+    @property
+    def secondary_pf(self) -> SecondaryMotorPf | None: ...
     def __repr__(self) -> str: ...
 
 class ASHPHeater:
@@ -1870,6 +1918,7 @@ class ASHPHeater:
         stage_eirs: list[float] | None = ...,
         speed_control_mode: SpeedControlModeName | None = ...,
         min_compressor_fraction: float | None = ...,
+        secondary_pf: SecondaryMotorPf | None = ...,
     ) -> None: ...
     @property
     def name(self) -> str: ...
@@ -1907,6 +1956,8 @@ class ASHPHeater:
     def speed_control_mode(self) -> SpeedControlModeName | None: ...
     @property
     def min_compressor_fraction(self) -> float | None: ...
+    @property
+    def secondary_pf(self) -> SecondaryMotorPf | None: ...
     def __repr__(self) -> str: ...
 
 class ASHPCooler:
@@ -1931,6 +1982,7 @@ class ASHPCooler:
         stage_shrs: list[float] | None = ...,
         speed_control_mode: SpeedControlModeName | None = ...,
         plf_cd: float | None = ...,
+        secondary_pf: SecondaryMotorPf | None = ...,
     ) -> None: ...
     @property
     def name(self) -> str: ...
@@ -1968,6 +2020,8 @@ class ASHPCooler:
     def speed_control_mode(self) -> SpeedControlModeName | None: ...
     @property
     def plf_cd(self) -> float | None: ...
+    @property
+    def secondary_pf(self) -> SecondaryMotorPf | None: ...
     def __repr__(self) -> str: ...
 
 class MSHPCooler:
@@ -1991,6 +2045,7 @@ class MSHPCooler:
         stage_shrs: list[float] | None = ...,
         speed_control_mode: SpeedControlModeName | None = ...,
         plf_cd: float | None = ...,
+        secondary_pf: SecondaryMotorPf | None = ...,
     ) -> None: ...
     @property
     def name(self) -> str: ...
@@ -2026,6 +2081,8 @@ class MSHPCooler:
     def speed_control_mode(self) -> SpeedControlModeName | None: ...
     @property
     def plf_cd(self) -> float | None: ...
+    @property
+    def secondary_pf(self) -> SecondaryMotorPf | None: ...
     def __repr__(self) -> str: ...
 
 class MSHPHeater:
@@ -2049,6 +2106,7 @@ class MSHPHeater:
         stage_eirs: list[float] | None = ...,
         speed_control_mode: SpeedControlModeName | None = ...,
         min_compressor_fraction: float | None = ...,
+        secondary_pf: SecondaryMotorPf | None = ...,
     ) -> None: ...
     @property
     def name(self) -> str: ...
@@ -2084,6 +2142,8 @@ class MSHPHeater:
     def speed_control_mode(self) -> SpeedControlModeName | None: ...
     @property
     def min_compressor_fraction(self) -> float | None: ...
+    @property
+    def secondary_pf(self) -> SecondaryMotorPf | None: ...
     def __repr__(self) -> str: ...
 
 class ElectricBaseboard:
@@ -2127,6 +2187,8 @@ class ElectricBoiler:
         heating_setpoint_c: float | None = ...,
         cooling_setpoint_c: float | None = ...,
         oversizing_factor: float | None = ...,
+        *,
+        secondary_pf: SecondaryMotorPf | None = ...,
     ) -> None: ...
     @property
     def name(self) -> str: ...
@@ -2144,6 +2206,8 @@ class ElectricBoiler:
     def cooling_setpoint_c(self) -> float | None: ...
     @property
     def oversizing_factor(self) -> float | None: ...
+    @property
+    def secondary_pf(self) -> SecondaryMotorPf | None: ...
     def __repr__(self) -> str: ...
 
 class ElectricFurnace:
@@ -2158,6 +2222,8 @@ class ElectricFurnace:
         heating_setpoint_c: float | None = ...,
         cooling_setpoint_c: float | None = ...,
         oversizing_factor: float | None = ...,
+        *,
+        secondary_pf: SecondaryMotorPf | None = ...,
     ) -> None: ...
     @property
     def name(self) -> str: ...
@@ -2177,6 +2243,8 @@ class ElectricFurnace:
     def cooling_setpoint_c(self) -> float | None: ...
     @property
     def oversizing_factor(self) -> float | None: ...
+    @property
+    def secondary_pf(self) -> SecondaryMotorPf | None: ...
     def __repr__(self) -> str: ...
 
 class GasBoiler:
@@ -2297,6 +2365,7 @@ class ElectricResistanceWH:
         zone_id: int,
         avg_water_draw_l_per_day: float | None = ...,
         oversizing_factor: float | None = ...,
+        branch_circuit: BranchCircuit | None = ...,
     ) -> None: ...
     @property
     def name(self) -> str: ...
@@ -2316,6 +2385,8 @@ class ElectricResistanceWH:
     def avg_water_draw_l_per_day(self) -> float | None: ...
     @property
     def oversizing_factor(self) -> float | None: ...
+    @property
+    def branch_circuit(self) -> BranchCircuit | None: ...
     def __repr__(self) -> str: ...
 
 class HeatPumpWH:
@@ -2724,12 +2795,20 @@ def size_pv_system(
     max_dc_ac_ratio: float | None = None,
     main_panel_ampacity: int | None = None,
     main_breaker_ampacity: int | None = None,
+    service: ElectricalService | ElectricalServiceName | None = None,
 ) -> PvSizingResult: ...
 
 def required_main_panel_ampacity(
     *,
     target_ac_w: float,
     main_breaker_amps: int | None = None,
+) -> int: ...
+
+def required_service_ampacity(
+    service: ElectricalService | ElectricalServiceName,
+    *,
+    target_ac_w: float,
+    standard: AmpacityStandardName,
 ) -> int: ...
 
 # ---------------------------------------------------------------------------
@@ -2940,24 +3019,33 @@ class ScenarioSample:
 
 class GridServiceConfig:
     """The declared grid service: the nominal service frequency and
-    baseline voltage of the utility the simulation is connected to. The
-    two IEC 60038 nominal services (50.0 and 60.0 Hz) are the accepted
-    frequencies; an off-nominal disturbance is a runtime event set with
+    baseline voltage of the utility the simulation is connected to, and the
+    optional residential electrical service topology. The two IEC 60038
+    nominal services (50.0 and 60.0 Hz) are the accepted frequencies; an
+    off-nominal disturbance is a runtime event set with
     ``Dwelling.set_frequency``. The baseline voltage is a finite value in
     ``[0.5, 1.5]`` pu; an outage is a runtime event set with
-    ``Dwelling.set_grid_voltage(0.0)``."""
+    ``Dwelling.set_grid_voltage(0.0)``.
+
+    ``service`` accepts a preset name (``ElectricalServiceName``) or an
+    explicit ``ElectricalService`` table; an absent service resolves to the
+    North American split-phase default. The getter returns the preset name
+    the service matches, else the explicit table, else ``None``."""
 
     def __init__(
         self,
         *,
         frequency_hz: float = ...,
         voltage_pu: float = ...,
+        service: ElectricalService | ElectricalServiceName | None = ...,
         **unexpected: object,
     ) -> None: ...
     @property
     def frequency_hz(self) -> float: ...
     @property
     def voltage_pu(self) -> float: ...
+    @property
+    def service(self) -> ElectricalService | ElectricalServiceName | None: ...
     def __eq__(self, other: object) -> bool: ...
     def __repr__(self) -> str: ...
 
@@ -3744,9 +3832,20 @@ class ParsedSchedule:
     def from_text(cls, text: str, weather_meta: ParsedWeather | None = ...) -> ParsedSchedule: ...
 
 class ParsedDefaults:
-    def __init__(self, base: str, files: dict[str, str] | None = ...) -> None: ...
+    def __init__(
+        self,
+        base: str,
+        files: dict[str, str] | None = ...,
+        zip_class_overrides: dict[str, ZipOverride] | None = ...,
+    ) -> None: ...
     def read_files(self) -> list[str]: ...
     def with_file(self, relative_path: str, content: str) -> ParsedDefaults: ...
+    def with_zip_overrides(
+        self, overrides: dict[str, ZipOverride]
+    ) -> ParsedDefaults: ...
+    def with_zip_for_class(
+        self, class_name: str, **coefficients: float
+    ) -> ParsedDefaults: ...
 
 class ParsedInputs:
     """The parsed-input handles one blueprint is built from."""
@@ -4017,6 +4116,7 @@ class Dwelling:
         max_dc_ac_ratio: float | None = ...,
         main_panel_ampacity: int | None = ...,
         main_breaker_ampacity: int | None = ...,
+        service: ElectricalService | ElectricalServiceName | None = ...,
         roof_shape: RoofShape | None = ...,
     ) -> PvSizingResult: ...
     def set_electric_tariff(

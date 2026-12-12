@@ -578,6 +578,20 @@ impl DwellingBlueprintBuilder {
         // a failed resolution cannot leave a warning for equipment that
         // never joined the blueprint.
         let defaults = self.inputs.defaults.store();
+        // The ZIP class row comes from the same store the DX resolution
+        // reads: a programmatic spec without an explicit sidecar takes its
+        // class's row, so a class-level override reaches an equipment added
+        // through this seam exactly as it reaches an HPXML-resolved one. A
+        // sidecar already on the typed config is that instance's explicit
+        // row and keeps its existing precedence over the class default.
+        if spec.zip_params.is_none()
+            && spec
+                .typed_config
+                .as_ref()
+                .is_none_or(|typed| typed.zip.is_none())
+        {
+            spec.zip_params = defaults.zip_params(&spec.name).cloned();
+        }
         let mut resolution_warnings = Vec::new();
         resolve_dx_spec_with_defaults(&mut spec, &defaults, &mut resolution_warnings)
             .map_err(|err| HaresError::Equipment(err.to_string()))?;
@@ -943,6 +957,51 @@ mod tests {
         assert!(
             builder.hvac_stage_table("Programmatic Furnace").is_none(),
             "a non-DX unit exposes no stage table"
+        );
+    }
+
+    /// An explicit ZIP sidecar on a caller-supplied typed config is the
+    /// instance's own configuration, not an absent sidecar to replace with
+    /// the class row during composition.
+    #[test]
+    fn add_equipment_spec_preserves_the_typed_configs_explicit_zip() {
+        let config: hares_equipment::GasFurnaceConfig = serde_json::from_value(json!({
+            "capacity_w": 10_000.0,
+            "afue": 0.9,
+            "zone_id": 1
+        }))
+        .expect("the typed furnace config deserializes");
+        let mut typed = hares_equipment::EquipmentConfig::from_typed(
+            "Explicit ZIP Furnace".to_string(),
+            "Gas Furnace".to_string(),
+            config,
+        )
+        .expect("the typed furnace config builds");
+        let explicit = hares_physics::zip::ZipLoad {
+            zp: 0.25,
+            ip: 0.5,
+            pp: 0.25,
+            ..hares_physics::zip::zip_defaults_for_class("Gas Furnace")
+                .expect("the furnace class row")
+        };
+        typed.zip = Some(explicit);
+        let mut spec = dx_spec("Gas Furnace", "Explicit ZIP Furnace", Map::new());
+        spec.typed_config = Some(typed);
+        let mut builder = builder();
+        builder
+            .add_equipment_spec(spec)
+            .expect("the explicitly configured furnace adds");
+
+        let dwelling = builder.build().expect("the dwelling builds");
+        let actual = dwelling
+            .equipment()
+            .iter()
+            .find(|equipment| equipment.descriptor().name == "Explicit ZIP Furnace")
+            .and_then(|equipment| equipment.resolved_zip())
+            .expect("the furnace publishes its resolved ZIP");
+        assert_eq!(
+            actual.zip, explicit,
+            "composition must preserve the typed config's instance ZIP"
         );
     }
 

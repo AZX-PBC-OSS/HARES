@@ -12,7 +12,7 @@ import pytest
 from skip_gate import pytest_addoption, pytest_configure  # noqa: F401  (hooks)
 
 if TYPE_CHECKING:
-    from hares import ReportSpec
+    from hares import ParsedDefaults, ReportSpec
 
 # Every test runs off the network unless marked ``network`` (offline_guard).
 pytest_plugins = ["offline_guard_plugin", "pytester"]
@@ -181,6 +181,7 @@ def make_dwelling(
     sim_config=None,
     csv_path: str | None = None,
     metrics: bool = True,
+    defaults: str | ParsedDefaults | None = None,
     **kw,
 ):
     """Build and initialize a dwelling from the committed BEopt inputs.
@@ -211,7 +212,7 @@ def make_dwelling(
         SCHEDULE,
         WEATHER,
         config=sim_config,
-        defaults=str(HARES_DEFAULTS),
+        defaults=str(HARES_DEFAULTS) if defaults is None else defaults,
         bldg_id=42,
         **kw,
     )

@@ -42,7 +42,7 @@ pub use config::{
 };
 pub use defaults::{
     BiquadraticCoefficients, DefaultsCategory, DefaultsError, DefaultsStore, EquipmentDefaults,
-    HvacCurveSet, HvacCurveVariant, PvPanelDefaults, ZipLoad,
+    HvacCurveSet, HvacCurveVariant, PvPanelDefaults, ZipLoad, ZipOverride,
 };
 pub use draw_profile::{
     DistributionSystem, FixtureEfficiency, ansi_resnet_daily_hot_water_l,
@@ -60,6 +60,12 @@ pub use epw::{
     DesignConditions, SkyTempModel, berdahl_martin_sky_emissivity, clark_allen_sky_emissivity,
     compute_sky_temp_c, monthly_day_counts, parse_epw, parse_epw_location_state,
     parse_epw_station_wmo, sky_temp_from_emissivity,
+};
+/// The residential electrical service domain types, re-exported for the
+/// config's consumers so a service resolved from `GridServiceConfig` can be
+/// named through this crate's own surface.
+pub use hares_types::electrical_service::{
+    AmpacityStandard, BusbarRule, ElectricalService, ElectricalStandard, ServicePhase,
 };
 pub use hvac_rating::{
     COMBUSTION_EXTRAPOLATED_EFF_MAX, COMBUSTION_EXTRAPOLATED_EFF_MIN, CanonicalRating,

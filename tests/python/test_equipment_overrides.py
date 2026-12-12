@@ -19,7 +19,9 @@ from hares import (
     ASHPHeater,
     Dwelling,
     DwellingBlueprint,
+    ElectricResistanceWH,
     GasWaterHeater,
+    GridServiceConfig,
     SimulationConfig,
     TanklessWaterHeater,
 )
@@ -168,6 +170,172 @@ class TestKnownFieldOverrides:
             overrides={"Electric Resistance Water Heater": {"setpoint_c": 60.0}},
         )
         step_a_day(dw)
+
+
+class TestResistanceWHBranchCircuit:
+    """The resistance water heater's branch circuit travels from the Python
+    constructor through the autosize rebuild and fails closed against the
+    dwelling's resolved service, and its overload warning surfaces through
+    ``Dwelling.take_warnings()``."""
+
+    BASE_SAMPLE = str(ROOT / "tests/fixtures/hpxml/ochre_samples/base.xml")
+
+    def make_blueprint(self):
+        return DwellingBlueprint.from_hpxml(
+            self.BASE_SAMPLE,
+            None,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=1,
+            config=SimulationConfig(
+                start_time=START,
+                duration=timedelta(hours=24),
+                time_res=900,
+            ),
+        )
+
+    def test_branch_circuit_round_trips_through_the_constructor(self):
+        wh = ElectricResistanceWH(
+            name="wh",
+            autosize=False,
+            tank_volume_m3=0.2,
+            heating_capacity_w=4500.0,
+            zone_id=1,
+            branch_circuit={
+                "breaker_a": 30,
+                "voltage_v": 240.0,
+                "phase_count": 1,
+                "continuous_derate": 0.8,
+            },
+        )
+        assert wh.branch_circuit == {
+            "breaker_a": 30,
+            "voltage_v": 240.0,
+            "phase_count": 1,
+            "continuous_derate": 0.8,
+        }
+        assert (
+            ElectricResistanceWH(
+                name="wh",
+                autosize=False,
+                tank_volume_m3=0.2,
+                heating_capacity_w=4500.0,
+                zone_id=1,
+            ).branch_circuit
+            is None
+        )
+
+    @pytest.mark.parametrize(
+        ("branch_circuit", "match"),
+        [
+            ({"breaker_a": 30, "nope": 1.0}, "nope"),
+            ({"voltage_v": 240.0}, "breaker_a"),
+            ({"breaker_a": "thirty"}, "invalid type"),
+            ({"breaker_a": 0}, "breaker_a"),
+            ({"breaker_a": 30, "phase_count": 2}, "phase_count"),
+        ],
+        ids=["unknown-key", "missing-breaker", "wrong-type", "zero-breaker", "bad-phase"],
+    )
+    def test_invalid_branch_circuit_raises_at_construction(self, branch_circuit, match):
+        with pytest.raises(ValueError, match=match):
+            ElectricResistanceWH(
+                name="wh",
+                autosize=False,
+                tank_volume_m3=0.2,
+                heating_capacity_w=4500.0,
+                zone_id=1,
+                branch_circuit=branch_circuit,
+            )
+
+    def test_autosized_branch_circuit_survives_the_rebuild_and_fails_closed(self):
+        # The out-of-tolerance voltage is only reachable if the branch circuit
+        # travels from ``spec.parameters`` through the autosize rebuild into
+        # the typed config the equipment initializes from.
+        bp = self.make_blueprint()
+        bp.remove_equipment("Electric Resistance Water Heater")
+        bp.add_equipment(
+            ElectricResistanceWH(
+                name="Electric Resistance Water Heater",
+                autosize=True,
+                zone_id=1,
+                avg_water_draw_l_per_day=200.0,
+                branch_circuit={"breaker_a": 30, "voltage_v": 600.0},
+            )
+        )
+        with pytest.raises(HaresEquipmentError, match="voltage_v"):
+            dw = bp.build()
+            dw.initialize()
+
+    def test_non_autosized_branch_circuit_reaches_the_typed_config(self):
+        # The non-autosized constructor supplies a typed config directly rather
+        # than rebuilding it from parameters. Its branch circuit must reach that
+        # payload too, where init checks it against the service.
+        bp = self.make_blueprint()
+        bp.remove_equipment("Electric Resistance Water Heater")
+        bp.add_equipment(
+            ElectricResistanceWH(
+                name="Electric Resistance Water Heater",
+                autosize=False,
+                tank_volume_m3=0.2,
+                heating_capacity_w=4500.0,
+                zone_id=1,
+                avg_water_draw_l_per_day=200.0,
+                branch_circuit={"breaker_a": 30, "voltage_v": 600.0},
+            )
+        )
+        with pytest.raises(HaresEquipmentError, match="voltage_v"):
+            dw = bp.build()
+            dw.initialize()
+
+    def test_branch_overload_warning_surfaces_through_take_warnings(self):
+        # 2 x 1,100 W = 2,200 W exceeds a 10 A / 240 V branch at the
+        # default NEC 80% derate (1,920 W), but not at 100% (2,400 W).
+        dw = make_sample_dwelling(
+            self.BASE_SAMPLE,
+            overrides={
+                "Electric Resistance Water Heater": {
+                    "element_priority_mode": "Simultaneous",
+                    "heating_capacity_w": 1100.0,
+                    "branch_circuit": {"breaker_a": 10},
+                }
+            },
+        )
+        warnings = dw.take_warnings()
+        assert any(
+            "branch-circuit" in warning and "1920" in warning for warning in warnings
+        ), warnings
+        # The warning is drained once: a second read is empty.
+        assert dw.take_warnings() == []
+
+    def test_absent_branch_circuit_on_iec_service_warns_unverified(self):
+        dw = Dwelling.from_hpxml(
+            self.BASE_SAMPLE,
+            None,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=1,
+            config=SimulationConfig(
+                start_time=START,
+                duration=timedelta(hours=24),
+                time_res=900,
+                grid=GridServiceConfig(service="iec_single_phase_230v"),
+            ),
+            overrides={
+                "Electric Resistance Water Heater": {
+                    "element_priority_mode": "Simultaneous",
+                    "heating_capacity_w": 4500.0,
+                }
+            },
+        )
+        dw.initialize()
+        warnings = dw.take_warnings()
+        assert any("unverified" in warning for warning in warnings), warnings
+
+    def test_branch_circuit_type_is_public(self):
+        import hares
+
+        assert "BranchCircuit" in hares.__all__
+        assert hares.BranchCircuit is not None
 
 
 class TestTypedSpecBuilderConstructions:

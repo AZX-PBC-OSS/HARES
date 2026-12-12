@@ -1,14 +1,17 @@
 //! Unit tests for the PV part-load inverter, export cap, curtailment, and
-//! IEEE 1547 frequency-droop electrical pipeline.
+//! Grid-code frequency-droop electrical pipeline.
 
 use hares_types::{ControlSignal, telemetry_keys as tk};
 
 use super::super::{DEFAULT_INVERTER_EFFICIENCY, Equipment, PvArraySpec};
+use super::as_nzs_settings;
 use super::fixtures::{
-    dim_front, front_surface_id, initialized_pv, part_load_config, sandia_model, step_once,
-    sunny_front, tabulated_model, very_sunny_front,
+    dim_front, front_surface_id, initialized_pv, initialized_pv_on_service, part_load_config,
+    sandia_model, step_once, sunny_front, tabulated_model, very_sunny_front,
 };
-use super::{approx_eq, base_pv_typed_config, cat2_settings, env_with_surfaces};
+use super::{
+    approx_eq, base_pv_typed_config, cat2_settings, en50549_1_settings, env_with_surfaces,
+};
 
 #[test]
 fn a_part_load_inverter_is_dark_below_the_self_consumption_onset() {
@@ -282,6 +285,70 @@ fn an_export_cap_without_an_explicit_rating_uses_the_hardware_rating_for_der1547
     );
     // Export-cap curtailment remains distinct from hardware clipping.
     approx_eq(pv.telemetry().get(tk::CURTAILMENT_KW).unwrap(), 1000.0);
+}
+
+/// The 50 Hz grid-code interaction with the export cap and the part-load
+/// inverter model: EN 50549-1's FrozenPower reference droops the
+/// export-capped operating point (the pre-disturbance output, not the
+/// hardware rating), and the DC follows through the model's exact inverse.
+#[test]
+fn en50549_1_pv_droop_composes_with_the_export_cap_and_the_part_load_inverse() {
+    for inverter_model in [sandia_model(), tabulated_model()] {
+        let mut cfg = part_load_config(inverter_model, Some(4000.0));
+        cfg.der_1547 = Some(en50549_1_settings());
+        let sid = front_surface_id(&cfg);
+        let sunny = very_sunny_front(sid);
+        let (mut pv, nominal) = initialized_pv_on_service(cfg, vec![sunny.clone()], 50.0);
+        step_once(&mut pv, &nominal);
+        approx_eq(pv.telemetry().get(tk::AC_POWER_KW).unwrap(), 4000.0);
+
+        let mut high_frequency = nominal.clone();
+        high_frequency.grid.frequency_hz = 50.70;
+        step_once(&mut pv, &high_frequency);
+
+        // The frozen pre-disturbance output is the export-capped 4000 W
+        // (0.8 pu of the 5000 W hardware rating): at 0.5 Hz beyond the
+        // 0.20 Hz deadband the frozen-power ramp sheds 0.2 x 0.8 pu.
+        let expected_ac = (0.8 - 0.2 * 0.8) * 5000.0;
+        approx_eq(pv.telemetry().get(tk::AC_POWER_KW).unwrap(), expected_ac);
+        let dc = pv.telemetry().get(tk::DC_POWER_KW).unwrap();
+        let model = pv.inverter_model.as_ref().unwrap();
+        let (curve_ac, curve_clip) = model.ac_from_dc(dc);
+        approx_eq(curve_ac, expected_ac);
+        assert_eq!(curve_clip, 0.0);
+        assert_eq!(pv.telemetry().get(tk::INVERTER_CLIPPING_KW), Some(0.0));
+    }
+}
+
+/// AS/NZS 4777.2's generation curve also composes with the export cap and
+/// the part-load inverse: the over-frequency ramp scales the
+/// export-capped operating point toward zero at f_Pmin.
+#[test]
+fn as_nzs_generation_droop_composes_with_the_export_cap_and_the_part_load_inverse() {
+    for inverter_model in [sandia_model(), tabulated_model()] {
+        let mut cfg = part_load_config(inverter_model, Some(4000.0));
+        cfg.der_1547 = Some(as_nzs_settings());
+        let sid = front_surface_id(&cfg);
+        let sunny = very_sunny_front(sid);
+        let (mut pv, nominal) = initialized_pv_on_service(cfg, vec![sunny.clone()], 50.0);
+        step_once(&mut pv, &nominal);
+        approx_eq(pv.telemetry().get(tk::AC_POWER_KW).unwrap(), 4000.0);
+
+        let mut high_frequency = nominal.clone();
+        high_frequency.grid.frequency_hz = 50.50;
+        step_once(&mut pv, &high_frequency);
+
+        // The export-capped 0.8 pu output at 50.50 Hz scales by
+        // (f_Pmin - f)/(f_Pmin - f_ULCO) = (52.0 - 50.5)/(52.0 - 50.25).
+        let expected_ac = 0.8 * ((52.0 - 50.5) / (52.0 - 50.25)) * 5000.0;
+        approx_eq(pv.telemetry().get(tk::AC_POWER_KW).unwrap(), expected_ac);
+        let dc = pv.telemetry().get(tk::DC_POWER_KW).unwrap();
+        let model = pv.inverter_model.as_ref().unwrap();
+        let (curve_ac, curve_clip) = model.ac_from_dc(dc);
+        approx_eq(curve_ac, expected_ac);
+        assert_eq!(curve_clip, 0.0);
+        assert_eq!(pv.telemetry().get(tk::INVERTER_CLIPPING_KW), Some(0.0));
+    }
 }
 
 #[test]

@@ -171,6 +171,9 @@ pub struct CentralAirConditionerConfig {
     /// that declares both.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub curves: Option<super::curve_config::HvacCurveSetConfig>,
+    /// The condenser fan motor's reactive power factor override, `fan` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_pf: Option<super::core_config::SecondaryMotorPfConfig>,
 }
 
 impl EquipmentTypedConfig for CentralAirConditionerConfig {
@@ -276,6 +279,9 @@ impl CentralAirConditionerConfig {
         }
         super::core_config::validate_plf_cd("CentralAirConditionerConfig", self.plf_cd)?;
         self.duct.validate("CentralAirConditionerConfig")?;
+        if let Some(pf) = &self.secondary_pf {
+            pf.validate_fan_only("CentralAirConditionerConfig")?;
+        }
         if let Some(v) = self.airflow_m3_s_per_w
             && v <= 0.0
         {
@@ -475,6 +481,9 @@ pub struct RoomAcConfig {
     /// present for a uniform DX surface.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub curves: Option<super::curve_config::HvacCurveSetConfig>,
+    /// The condenser fan motor's reactive power factor override, `fan` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_pf: Option<super::core_config::SecondaryMotorPfConfig>,
 }
 
 impl EquipmentTypedConfig for RoomAcConfig {
@@ -519,6 +528,9 @@ impl RoomAcConfig {
             }
         }
         super::core_config::validate_plf_cd("RoomAcConfig", self.plf_cd)?;
+        if let Some(pf) = &self.secondary_pf {
+            pf.validate_fan_only("RoomAcConfig")?;
+        }
         if let Some(v) = self.airflow_m3_s_per_w
             && v <= 0.0
         {
@@ -1043,11 +1055,19 @@ impl hares_types::DescribeFields for CentralAirConditionerConfig {
                     ..Default::default()
                 },
             ),
+            (
+                "secondary_pf",
+                hares_types::FieldMeta {
+                    description: Some("the condenser fan motor's reactive power factor override"),
+                    ..Default::default()
+                },
+            ),
         ]);
         // `curves` is an `Option<HvacCurveSetConfig>` whose null default probes
         // as `Number`; the schema must publish the object the override merge
-        // accepts.
+        // accepts. `secondary_pf` is the same shape.
         crate::describe_fields::patch_object_field(&mut schemas, "curves");
+        crate::describe_fields::patch_object_field(&mut schemas, "secondary_pf");
         schemas
     }
 }
@@ -1233,11 +1253,19 @@ impl hares_types::DescribeFields for RoomAcConfig {
                     ..Default::default()
                 },
             ),
+            (
+                "secondary_pf",
+                hares_types::FieldMeta {
+                    description: Some("the condenser fan motor's reactive power factor override"),
+                    ..Default::default()
+                },
+            ),
         ]);
         // `curves` is an `Option<HvacCurveSetConfig>` whose null default probes
         // as `Number`; the schema must publish the object the override merge
-        // accepts.
+        // accepts. `secondary_pf` is the same shape.
         crate::describe_fields::patch_object_field(&mut schemas, "curves");
+        crate::describe_fields::patch_object_field(&mut schemas, "secondary_pf");
         schemas
     }
 }
@@ -1394,6 +1422,7 @@ mod tests {
             min_oat_compressor_cooling_c: None,
             economizer: None,
             curves: None,
+            secondary_pf: None,
         };
         let ec = typed_config(cfg.clone());
         assert!(ec.is_typed());
@@ -1469,6 +1498,7 @@ mod tests {
             min_oat_compressor_cooling_c: None,
             economizer: None,
             curves: None,
+            secondary_pf: None,
         };
         assert!(cfg.validate().is_err());
     }
@@ -1516,6 +1546,7 @@ mod tests {
             min_oat_compressor_cooling_c: None,
             economizer: None,
             curves: None,
+            secondary_pf: None,
         };
         assert!(cfg.validate().is_err());
     }
@@ -1563,6 +1594,7 @@ mod tests {
             min_oat_compressor_cooling_c: None,
             economizer: None,
             curves: None,
+            secondary_pf: None,
         };
         assert!(cfg.validate().is_err());
     }
@@ -1610,6 +1642,7 @@ mod tests {
             min_oat_compressor_cooling_c: None,
             economizer: None,
             curves: None,
+            secondary_pf: None,
         };
         assert!(cfg.validate().is_err());
     }
@@ -1657,6 +1690,7 @@ mod tests {
             min_oat_compressor_cooling_c: None,
             economizer: None,
             curves: None,
+            secondary_pf: None,
         };
 
         assert_eq!(
@@ -1718,6 +1752,7 @@ mod tests {
                 min_oat_compressor_cooling_c: None,
                 economizer: None,
                 curves: None,
+                secondary_pf: None,
             }
         }
 
@@ -1769,6 +1804,7 @@ mod tests {
             min_oat_compressor_cooling_c: None,
             fraction_load_served: None,
             curves: None,
+            secondary_pf: None,
         };
         let ec = typed_config(cfg.clone());
         let recovered: RoomAcConfig = ec.typed().unwrap();
@@ -1804,6 +1840,7 @@ mod tests {
             min_oat_compressor_cooling_c: None,
             fraction_load_served: None,
             curves: None,
+            secondary_pf: None,
         };
         assert!(cfg.validate().is_err());
     }
@@ -1835,6 +1872,7 @@ mod tests {
             min_oat_compressor_cooling_c: None,
             fraction_load_served: None,
             curves: None,
+            secondary_pf: None,
         };
         assert!(cfg.validate().is_err());
     }
@@ -1868,6 +1906,7 @@ mod tests {
             min_oat_compressor_cooling_c: None,
             fraction_load_served: None,
             curves: None,
+            secondary_pf: None,
         };
         assert_eq!(cfg.derived_cooling_startup_cd(), Some(0.07));
     }
@@ -1901,6 +1940,7 @@ mod tests {
             min_oat_compressor_cooling_c: None,
             fraction_load_served: None,
             curves: None,
+            secondary_pf: None,
         };
         assert_eq!(cfg.derived_cooling_startup_cd(), Some(0.20));
     }
@@ -1933,6 +1973,7 @@ mod tests {
             min_oat_compressor_cooling_c: None,
             fraction_load_served: None,
             curves: None,
+            secondary_pf: None,
         };
         assert_eq!(cfg.derived_cooling_startup_cd(), Some(0.15));
     }
@@ -1964,6 +2005,7 @@ mod tests {
             min_oat_compressor_cooling_c: None,
             fraction_load_served: None,
             curves: None,
+            secondary_pf: None,
         };
         assert_eq!(cfg.derived_cooling_startup_cd(), None);
     }
@@ -2135,6 +2177,7 @@ mod tests {
             min_oat_compressor_cooling_c: None,
             fraction_load_served: None,
             curves: None,
+            secondary_pf: None,
         };
         assert!(cfg.validate().is_err());
     }
@@ -2166,6 +2209,7 @@ mod tests {
             min_oat_compressor_cooling_c: None,
             fraction_load_served: None,
             curves: None,
+            secondary_pf: None,
         };
         assert!(cfg.validate().is_err());
     }
@@ -2214,6 +2258,7 @@ mod tests {
             min_oat_compressor_cooling_c: None,
             economizer: None,
             curves: None,
+            secondary_pf: None,
         };
         // derived_plf_cd ignores startup_cd; returns SEER-derived value (SEER=10 → 0.20).
         assert_eq!(cfg.derived_plf_cd(), Some(0.20));
@@ -2249,6 +2294,7 @@ mod tests {
             min_oat_compressor_cooling_c: None,
             fraction_load_served: None,
             curves: None,
+            secondary_pf: None,
         };
         // derived_plf_cd ignores startup_cd; returns SEER-derived value (SEER=14 → 0.07).
         assert_eq!(cfg.derived_plf_cd(), Some(0.07));

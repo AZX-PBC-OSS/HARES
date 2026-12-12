@@ -205,10 +205,19 @@ impl Equipment for ElectricFurnace {
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
         let typed =
             require_typed_with_source_context::<ElectricFurnaceConfig>(config, "Electric Furnace")?;
+        typed.validate()?;
         self.hvac.init(config, env)?;
         self.zip = crate::config::resolve_reactive_zip(config)?;
-        self.fan_zip =
-            super::reactive::secondary_motor_zip(&self.zip, super::reactive::FAN_MOTOR_ZIP);
+        // The blower's reactive row takes the `secondary_pf.fan` override
+        // (only `pf` changes); its real response keeps evaluating the
+        // physical `FAN_MOTOR_ZIP` row.
+        self.fan_zip = super::reactive::secondary_motor_zip(
+            &self.zip,
+            super::reactive::secondary_motor_zip_with_pf(
+                super::reactive::FAN_MOTOR_ZIP,
+                typed.secondary_pf.and_then(|pf| pf.fan),
+            ),
+        );
         self.rated_capacity_w = typed.capacity_w.max(0.0);
         self.eir = typed.eir;
         let airflow_m3_s = self.hvac.config.airflow_m3_s_per_w * self.rated_capacity_w;

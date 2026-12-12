@@ -2,8 +2,8 @@
 
 use hares_equipment::EquipmentConfig;
 use hares_equipment::water_heater::wh_config::{
-    ElectricResistanceWaterHeaterConfig, GasWaterHeaterConfig, HeatPumpWaterHeaterConfig,
-    IndirectTankConfig, TanklessWaterHeaterConfig,
+    BranchCircuitConfig, ElectricResistanceWaterHeaterConfig, GasWaterHeaterConfig,
+    HeatPumpWaterHeaterConfig, IndirectTankConfig, TanklessWaterHeaterConfig,
 };
 use hares_input::EquipmentSpec;
 use hares_types::FuelType;
@@ -209,12 +209,14 @@ pub struct PyElectricResistanceWH {
     pub avg_water_draw_l_per_day: Option<f64>,
     #[pyo3(get)]
     pub oversizing_factor: Option<f64>,
+    /// The dedicated branch circuit, or `None`.
+    pub branch_circuit: Option<BranchCircuitConfig>,
 }
 
 #[pymethods]
 impl PyElectricResistanceWH {
     #[new]
-    #[pyo3(signature = (name, autosize=true, tank_volume_m3=None, uniform_energy_factor=None, heating_capacity_w=None, setpoint_c=None, *, zone_id, avg_water_draw_l_per_day=None, oversizing_factor=None))]
+    #[pyo3(signature = (name, autosize=true, tank_volume_m3=None, uniform_energy_factor=None, heating_capacity_w=None, setpoint_c=None, *, zone_id, avg_water_draw_l_per_day=None, oversizing_factor=None, branch_circuit=None))]
     // PyO3 #[new] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -227,6 +229,7 @@ impl PyElectricResistanceWH {
         zone_id: u16,
         avg_water_draw_l_per_day: Option<f64>,
         oversizing_factor: Option<f64>,
+        branch_circuit: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         if !autosize && (tank_volume_m3.is_none() || heating_capacity_w.is_none()) {
             return Err(PyValueError::new_err(
@@ -240,6 +243,9 @@ impl PyElectricResistanceWH {
                 "ElectricResistanceWH: tank_volume_m3 must be positive",
             ));
         }
+        let branch_circuit = branch_circuit
+            .map(crate::utils::branch_circuit_from_py)
+            .transpose()?;
         Ok(Self {
             name,
             autosize,
@@ -250,7 +256,24 @@ impl PyElectricResistanceWH {
             zone_id,
             avg_water_draw_l_per_day,
             oversizing_factor,
+            branch_circuit,
         })
+    }
+
+    /// The dedicated branch circuit as the table it was built from, or
+    /// `None`. A fresh Python object each read.
+    #[getter]
+    fn branch_circuit(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        self.branch_circuit
+            .map(|bc| {
+                let value = serde_json::to_value(bc).map_err(|err| {
+                    PyValueError::new_err(format!(
+                        "the branch circuit could not be serialized: {err}"
+                    ))
+                })?;
+                crate::py_tariff::json_value_to_py(py, &value)
+            })
+            .transpose()
     }
 
     fn __repr__(&self) -> String {
@@ -286,6 +309,10 @@ pub fn elec_res_wh_spec_from_py(wh: &PyElectricResistanceWH) -> PyResult<Equipme
     {
         params.insert("autosize_water_heater_factor".into(), json!(v));
     }
+    // The branch circuit must travel through `spec.parameters`: an autosized
+    // heater is rebuilt from those parameters after sizing, and a circuit
+    // left out of them would be silently dropped by the rebuild.
+    insert_opt(&mut params, "branch_circuit", wh.branch_circuit);
 
     let typed_config = if wh.autosize {
         None
@@ -331,6 +358,7 @@ pub fn elec_res_wh_spec_from_py(wh: &PyElectricResistanceWH) -> PyResult<Equipme
             max_combined_power_w: None,
             fixture_delivery_temp_c: None,
             hot_draw_temp_c: None,
+            branch_circuit: wh.branch_circuit,
         };
         Some(
             EquipmentConfig::from_typed(

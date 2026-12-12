@@ -98,14 +98,10 @@ class TestRealPowerZipApplicability:
         The row's real coefficients scale the equipment's physics-computed
         draw at the bus voltage (the recorded deep-sag decision), so the
         published ``(zp, ip, pp)`` are the class row's own and the flag
-        declares them governing: the brownout round's F1/F2 defect was a
-        structural ``(0,0,1)`` pin that reported constant power while the
-        table scored the row an impedance or a motor response. That defect
-        class is a real side re-pinned to ``(0, 0, 1)`` behind a ``True``
-        flag, and a re-pin evaluates flat 1.0 at every voltage (the Ideal
-        class's own constant-power row), so the pins below hold the class
-        rows exactly and their hand-derived deep-sag evaluations, which a
-        re-pin cannot satisfy.
+        declares them governing, rather than a constant-power ``(0, 0, 1)``
+        placeholder behind a ``True`` flag. Because a constant-power row
+        evaluates flat 1.0 at every voltage, the checks below pin both the
+        class rows and their hand-derived deep-sag evaluations.
         """
         dw = make_dwelling(duration_s=600, time_res_s=60)
 
@@ -253,9 +249,9 @@ class TestPremiseVoltageResponse:
         Every ZIP-bearing equipment appears in exactly one roster, on the
         side its own ``real_power_zip_applies`` flag declares; equipment
         with no ZIP concept at all appears in neither. A flag/roster
-        disagreement on any equipment class — not just the ones named
-        above — would let a caller reconcile the two APIs into a wrong
-        premise answer.
+        disagreement on any equipment class (not just the ones named above)
+        would let a caller reconcile the two APIs into a wrong premise
+        answer.
         """
         dw = make_dwelling(duration_s=600, time_res_s=60)
         premise = dw.premise_zip()
@@ -322,7 +318,7 @@ class TestPremiseVoltageResponse:
                 f"power-weighted mean of the published per-equipment values"
             )
         # Each governing row is init-validated to sum to 1, so the weighted
-        # mean does too — a caller can rely on closure.
+        # mean does too; a caller can rely on closure.
         assert premise["zp"] + premise["ip"] + premise["pp"] == pytest.approx(1.0)
         # pf aggregates through the power-weighted mean of tan(acos(pf)):
         # reactive power is proportional to tan(phi), and
@@ -344,9 +340,8 @@ class TestScheduleDataIntegrity:
 
         The premise aggregate weights equipment by expected mean draw over
         the loaded schedule; a NaN admitted at load (``str::parse::<f64>``
-        accepts ``"nan"``) would degrade that weight with no signal — the
-        same failure class as the Rule R1 conflation, one layer down. The
-        loader rejects non-finite values at the parse boundary, and the
+        accepts ``"nan"``) would silently degrade that weight with no signal.
+        The loader rejects non-finite values at the parse boundary, and the
         error must carry its cause (which value, which column) to the
         caller through the bindings.
         """
@@ -389,16 +384,12 @@ class TestZipDataIntegrity:
         """Corrupt ZIP coefficients must never reach the published dicts.
 
         The defaults sidecar (``zip_parameters.toml`` under the
-        user-supplied ``defaults``) is the reachable non-finite
-        channel: TOML parses ``nan`` natively, the loader does no
-        finiteness check, and the sum-based init validation passes NaN
-        (NaN comparisons are false). The corrupt coefficient then flows
-        into ``equipment_zip()`` and — power-weighted over a finite,
-        positive-weight roster — into ``premise_zip()``, which publishes a
-        structurally normal aggregate with ``nan`` where a coefficient
-        belongs: the same silent-degradation class as the Rule R1
-        conflation, one channel over. The build must reject it with its
-        cause (the defect and the offending equipment row) instead.
+        user-supplied ``defaults``) is a reachable non-finite input channel:
+        TOML parses ``nan`` natively, and a sum-based check alone would pass
+        NaN because NaN comparisons evaluate false, allowing ``nan`` to flow
+        into ``equipment_zip()`` and power-weighted into ``premise_zip()``.
+        The build must reject non-finite coefficients at load with the defect
+        and offending equipment row.
         """
         import re
 
@@ -444,15 +435,13 @@ class TestZipDataIntegrity:
     def test_tiny_v0_zip_override_fails_loudly_with_cause(self):
         """A v0 that overflows the normalized voltage must fail at build.
 
-        The ``"zip"`` override channel accepts any finite f64, and
-        ``v0 > 0`` validation is necessary but not sufficient: a positive
-        v0 small enough that ``v / v0`` overflows makes the ZIP multiplier
-        NaN (subnormal v0: ``0 * inf``) or infinite (tiny v0: ``v_norm**2``
-        past ``f64::MAX``). Executed on this checkout, a subnormal v0
-        override builds and initializes cleanly — every guard passes — and
-        then panics the simulation mid-step (release builds: silent NaN in
-        every electric power value). A config typo must be rejected at the
-        boundary with its cause, not deferred to a mid-simulation crash.
+        The ``"zip"`` override channel accepts finite f64 values, and
+        ``v0 > 0`` validation alone is insufficient: a positive v0 small
+        enough that ``v / v0`` overflows makes the ZIP multiplier NaN
+        (subnormal v0: ``0 * inf``) or infinite (tiny v0: ``v_norm**2`` past
+        ``f64::MAX``). A subnormal v0 override must be rejected at the build
+        boundary with its cause rather than reaching stepping and producing
+        NaN electric power values.
         """
         from hares import Dwelling
 
@@ -532,16 +521,13 @@ class TestDeepSagSteppedResponse:
 
 
 class TestDeepSagShapes:
-    """The brownout round's deep-sag shapes, witnessed at the dwelling.
+    """Deep-sag voltage-response shapes witnessed at the assembled dwelling.
 
-    F1: the resistive element draws V²/R at the actual voltage (the
-    resistance water heater's element drew 110.348223229 W, bitwise, at
-    1.0 and 0.5 pu at the parent). F2: the motor families respond per
-    their recorded rows (the ASHP's compressor drew 0.03 percent flatter
-    at 0.5 pu against the row's +15.5 percent). F3: the refrigerator's
-    row no longer turns at 0.843 pu (the draw fell 1.4675x → 0.9787x of
-    nominal from 0.5 pu to 0.7 pu: the stalled-draw class the record
-    does not model).
+    Resistive elements follow P = V^2 / R at the actual bus voltage,
+    motor-driven equipment follows its fitted ZIP row, the refrigerator
+    response holds monotonically at its stationary point below the 0.843 pu
+    turning voltage, and the premise aggregate reports the assembled
+    deep-sag scale of the active load mix.
     """
 
     def _equipment_powers(self, dw):
@@ -549,14 +535,12 @@ class TestDeepSagShapes:
         return dict(zip(list(tel["names"]), list(tel["power_w"]), strict=True))
 
     def test_resistance_water_heater_element_draws_v_squared_over_r(self):
-        """F1's witness: the element's draw evaluates its pure-impedance
-        row at the actual voltage. Every firing step draws exactly the
-        rated watts × V²: a quarter of the watts at half voltage, where
-        the parent drew 110.348223229 W, bitwise, at 1.0 and 0.5 pu. The
-        two runs' firing steps are NOT paired: the sag run's tank heats at
-        a quarter rate, the thermostats answer, and the two control
-        trajectories legitimately diverge: the response of each firing
-        step is what the row governs."""
+        """The resistive element's draw evaluates its pure-impedance row at
+        the actual bus voltage: every firing step draws rated watts * V^2
+        (one quarter of rated power at 0.5 pu). The two runs' firing steps
+        are not paired because the sag run's tank heats at a quarter rate
+        and thermostat cycling diverges; each firing step's draw is what
+        the impedance row governs."""
         dw_nominal = make_dwelling(duration_s=86400, time_res_s=60)
         dw_sag = make_dwelling(duration_s=86400, time_res_s=60)
         dw_nominal.set_grid_voltage(1.0)
@@ -586,11 +570,10 @@ class TestDeepSagShapes:
         )
 
     def test_refrigerator_deep_sag_response_is_monotone_in_voltage(self):
-        """F3's witness: the held turn. The refrigerator's evaluated
-        response is the row's stationary value at every voltage below the
-        0.843 pu turn, so the 0.5 pu and 0.7 pu draws agree bitwise and
-        both sit below the 0.85 pu draw (the raw row answered 1.4675x at
-        0.5 pu and 0.9787x at 0.7 pu: the draw rose as the voltage fell)."""
+        """The refrigerator's evaluated response holds at its quadratic
+        stationary value for every voltage below the 0.843 pu turning point,
+        so the 0.5 pu and 0.7 pu draws agree bitwise and both sit below the
+        0.85 pu draw (preventing a non-physical rise in draw as voltage falls)."""
         dwellings = {}
         for v in (0.5, 0.7, 0.85, 1.0):
             dw = make_dwelling(duration_s=600, time_res_s=60)
@@ -620,12 +603,10 @@ class TestDeepSagShapes:
             )
 
     def test_premise_zip_reports_the_assembled_deep_sag_response(self):
-        """F10's witness: the stepped dwelling's premise aggregate reports
-        the assembled deep-sag response of the moment's composition, equal
-        to the sag run's own scaled-draw/raw-draw ratio. At the parent the
-        expected-mean weights (the dryer, the range: loads off at the
-        moment) understated the assembled response by up to 24.8 percent
-        at 0.5 pu, and no deep-sag scale was reported at all."""
+        """The stepped dwelling's premise aggregate reports the assembled
+        deep-sag response of the moment's active load composition, equal to
+        the sag run's scaled-draw / raw-draw ratio rather than an expected-mean
+        weighting over idle equipment."""
         dw_sag = make_dwelling(duration_s=600, time_res_s=60)
         dw_sag.set_grid_voltage(0.5)
         for _ in range(10):
@@ -660,4 +641,212 @@ class TestDeepSagShapes:
         assert raw_row != pytest.approx(reported, rel=1e-6), (
             "the reported scale must carry the rows' deep-sag forms (the "
             f"held turn), not the raw polynomial's {raw_row}"
+        )
+
+
+class TestZipClassOverrides:
+    """A class-level ZIP override reaches the equipment of that class and
+    governs its stepped draw, without touching any other class."""
+
+    def _override_defaults(self, class_name="Indoor Lighting", **coefficients):
+        import hares
+
+        return hares.ParsedDefaults(str(HARES_DEFAULTS)).with_zip_for_class(
+            class_name, **coefficients
+        )
+
+    def test_override_reaches_the_class_row_and_leaves_others(self):
+        overridden = make_dwelling(
+            duration_s=600,
+            time_res_s=60,
+            defaults=self._override_defaults(zp=0.5, ip=0.5, pp=0.0, pf=0.9),
+        )
+        row = overridden.equipment_zip("Indoor Lighting")
+        assert row is not None
+        assert (row["zp"], row["ip"], row["pp"]) == (0.5, 0.5, 0.0)
+        assert row["pf"] == pytest.approx(0.9)
+        # The absent reactive coefficients keep the class's packaged values.
+        packaged = make_dwelling(duration_s=600, time_res_s=60)
+        assert overridden.equipment_zip("Refrigerator") == packaged.equipment_zip(
+            "Refrigerator"
+        ), "an unmentioned class keeps its packaged row"
+
+    def test_override_reaches_every_instance_of_the_class(self, tmp_path):
+        """Two HPXML-resolved instances of one class both take the
+        override: the class row is shared, not copied per instance."""
+        import re
+
+        fixture = Path(HPXML).parent / "base-dhw-multiple.xml"
+        source = fixture.read_text()
+        match = re.search(
+            r"([ \t]*<WaterHeatingSystem>\s*<SystemIdentifier id='WaterHeatingSystem1'/>"
+            r".*?</WaterHeatingSystem>)",
+            source,
+            re.DOTALL,
+        )
+        assert match is not None, "fixture: the first water heating system exists"
+        original = match.group(1).replace(
+            "<FractionDHWLoadServed>0.2</FractionDHWLoadServed>",
+            "<FractionDHWLoadServed>0.1</FractionDHWLoadServed>",
+        )
+        duplicate = original.replace("WaterHeatingSystem1", "WaterHeatingSystem7")
+        patched = source.replace(
+            match.group(1), original + "\n" + duplicate, 1
+        )
+        two_heaters = tmp_path / "two_resistance_water_heaters.xml"
+        two_heaters.write_text(patched)
+
+        from hares import Dwelling, SimulationConfig
+
+        defaults = self._override_defaults(
+            "Electric Resistance Water Heater", zp=0.5, ip=0.5, pp=0.0
+        )
+        dwelling = Dwelling.from_hpxml(
+            str(two_heaters),
+            SCHEDULE,
+            WEATHER,
+            defaults=defaults,
+            bldg_id=42,
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=600,
+                time_res=60,
+                master_seed=0,
+            ),
+        )
+        dwelling.initialize()
+        instances = [
+            name
+            for name in dwelling.equipment_names()
+            if name.startswith("Electric Resistance Water Heater")
+        ]
+        assert len(instances) == 2, f"fixture: two instances, got {instances}"
+        for name in instances:
+            row = dwelling.equipment_zip(name)
+            assert row is not None
+            assert (row["zp"], row["ip"], row["pp"]) == (0.5, 0.5, 0.0), (
+                f"{name}: every instance of the overridden class takes the row"
+            )
+
+    def test_override_reaches_a_python_constructed_equipment(self):
+        """An equipment added through the Python constructor takes its
+        class's overridden row through the same composition-time defaults
+        seam an HPXML-resolved instance uses."""
+        from hares import DwellingBlueprint, ElectricResistanceWH, SimulationConfig
+
+        defaults = self._override_defaults(
+            "Electric Resistance Water Heater", zp=0.5, ip=0.5, pp=0.0
+        )
+        blueprint = DwellingBlueprint.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=defaults,
+            bldg_id=42,
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=600,
+                time_res=60,
+                master_seed=0,
+            ),
+        )
+        blueprint.add_equipment(
+            ElectricResistanceWH(
+                "Added Water Heater",
+                tank_volume_m3=0.19,
+                uniform_energy_factor=0.95,
+                heating_capacity_w=4500.0,
+                zone_id=1,
+                avg_water_draw_l_per_day=200.0,
+            )
+        )
+        dwelling = blueprint.build()
+        dwelling.initialize()
+        instances = [
+            name
+            for name in dwelling.equipment_names()
+            if name.startswith("Electric Resistance Water Heater")
+        ]
+        assert len(instances) == 2, f"fixture: two instances, got {instances}"
+        # The base fixture's one instance is HPXML-resolved; the other is the
+        # Python-constructed one. Both must carry the overridden class row.
+        for name in instances:
+            row = dwelling.equipment_zip(name)
+            assert row is not None
+            assert (row["zp"], row["ip"], row["pp"]) == (0.5, 0.5, 0.0), (
+                f"{name}: the overridden class row must reach the Python-constructed "
+                f"instance through the composition-time defaults seam"
+            )
+
+    def test_override_scales_the_stepped_draw(self):
+        """At an off-nominal bus voltage the overridden class's stepped
+        draw is the raw draw times the override row's deep-sag form, not
+        the packaged row's."""
+        # The packaged run stays at nominal voltage, where the deep-sag form
+        # is exactly 1.0, so its published draw recovers the raw schedule
+        # draw bit-exactly; the overridden run at 0.8 pu then publishes the
+        # raw draw times the override row's evaluated response.
+        packaged = make_dwelling(duration_s=600, time_res_s=60)
+        overridden = make_dwelling(
+            duration_s=600,
+            time_res_s=60,
+            defaults=self._override_defaults(zp=0.5, ip=0.5, pp=0.0),
+        )
+        v = 0.8
+        overridden.set_grid_voltage(v)
+        override_row = overridden.equipment_zip("Indoor Lighting")
+        override_mult = _deep_sag_real_multiplier(override_row, v, as_fitted=False)
+        witness_steps = 0
+        for _ in range(10):
+            packaged.step()
+            overridden.step()
+            p_base = dict(
+                zip(
+                    list(packaged.telemetry().equipment()["names"]),
+                    list(packaged.telemetry().equipment()["power_w"]),
+                    strict=True,
+                )
+            )
+            p_override = dict(
+                zip(
+                    list(overridden.telemetry().equipment()["names"]),
+                    list(overridden.telemetry().equipment()["power_w"]),
+                    strict=True,
+                )
+            )
+            if p_base.get("Indoor Lighting", 0.0) == 0.0:
+                continue
+            raw = p_base["Indoor Lighting"]
+            expected = raw * override_mult
+            assert _f64_bits(p_override["Indoor Lighting"]) == _f64_bits(expected), (
+                f"the overridden draw must be the raw draw {raw} W times the "
+                f"override response {override_mult} ({expected} W), got "
+                f"{p_override['Indoor Lighting']} W"
+            )
+            witness_steps += 1
+        assert witness_steps > 0, "the fixture must draw lighting power in the window"
+
+    def test_constructor_and_method_overrides_agree(self):
+        """``zip_class_overrides`` and ``with_zip_overrides`` build the same
+        effective class row."""
+        import hares
+        from hares import ZipOverride
+
+        overrides: dict[str, ZipOverride] = {"Indoor Lighting": {"pf": 0.9}}
+        via_constructor = make_dwelling(
+            duration_s=600,
+            time_res_s=60,
+            defaults=hares.ParsedDefaults(
+                str(HARES_DEFAULTS), zip_class_overrides=overrides
+            ),
+        )
+        via_method = make_dwelling(
+            duration_s=600,
+            time_res_s=60,
+            defaults=hares.ParsedDefaults(str(HARES_DEFAULTS)).with_zip_overrides(
+                overrides
+            ),
+        )
+        assert via_constructor.equipment_zip("Indoor Lighting") == via_method.equipment_zip(
+            "Indoor Lighting"
         )

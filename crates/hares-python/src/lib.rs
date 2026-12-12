@@ -298,5 +298,9 @@ fn _hares(m: &Bound<'_, PyModule>) -> PyResult<()> {
         py_pv_sizing::required_main_panel_ampacity,
         m
     )?)?;
+    m.add_function(wrap_pyfunction!(
+        py_pv_sizing::required_service_ampacity,
+        m
+    )?)?;
     Ok(())
 }

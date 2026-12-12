@@ -138,6 +138,9 @@ pub struct ElectricFurnaceConfig {
     pub setpoint: HvacSetpointConfig,
     #[serde(default)]
     pub ducts: DuctConfig,
+    /// The blower fan motor's reactive power factor override, `fan` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_pf: Option<super::core_config::SecondaryMotorPfConfig>,
 }
 
 impl EquipmentTypedConfig for ElectricFurnaceConfig {
@@ -158,7 +161,20 @@ impl Default for ElectricFurnaceConfig {
             number_of_speeds: 1,
             setpoint: HvacSetpointConfig::default(),
             ducts: DuctConfig::default(),
+            secondary_pf: None,
         }
+    }
+}
+
+impl ElectricFurnaceConfig {
+    /// Validate the blower fan's optional `secondary_pf` override: every
+    /// present power factor is finite and in `(0.0, 1.0]`, and a `pump`
+    /// override is refused (an electric furnace has no circulation pump).
+    pub fn validate(&self) -> crate::Result<()> {
+        if let Some(pf) = &self.secondary_pf {
+            pf.validate_fan_only("ElectricFurnaceConfig")?;
+        }
+        Ok(())
     }
 }
 
@@ -345,6 +361,10 @@ pub struct ElectricBoilerConfig {
     pub number_of_speeds: u8,
     #[serde(default)]
     pub setpoint: HvacSetpointConfig,
+    /// The circulation pump motor's reactive power factor override, `pump`
+    /// only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_pf: Option<super::core_config::SecondaryMotorPfConfig>,
 }
 
 impl EquipmentTypedConfig for ElectricBoilerConfig {
@@ -368,7 +388,20 @@ impl Default for ElectricBoilerConfig {
             fan_power_w: None,
             number_of_speeds: 1,
             setpoint: HvacSetpointConfig::default(),
+            secondary_pf: None,
         }
+    }
+}
+
+impl ElectricBoilerConfig {
+    /// Validate the circulation pump's optional `secondary_pf` override:
+    /// every present power factor is finite and in `(0.0, 1.0]`, and a `fan`
+    /// override is refused (an electric boiler has no blower fan).
+    pub fn validate(&self) -> crate::Result<()> {
+        if let Some(pf) = &self.secondary_pf {
+            pf.validate_pump_only("ElectricBoilerConfig")?;
+        }
+        Ok(())
     }
 }
 
@@ -593,7 +626,7 @@ impl hares_types::DescribeFields for GasFurnaceConfig {
 /// The the electric furnace's config's fields as the input schema publishes them.
 impl hares_types::DescribeFields for ElectricFurnaceConfig {
     fn fields() -> Vec<hares_types::FieldSchema> {
-        crate::describe_fields::field_schemas::<Self>(&[
+        let mut schemas = crate::describe_fields::field_schemas::<Self>(&[
             (
                 "fraction_load_served",
                 hares_types::FieldMeta {
@@ -658,7 +691,18 @@ impl hares_types::DescribeFields for ElectricFurnaceConfig {
                     ..Default::default()
                 },
             ),
-        ])
+            (
+                "secondary_pf",
+                hares_types::FieldMeta {
+                    description: Some("the blower fan motor's reactive power factor override"),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        // `secondary_pf` is an `Option` whose null default resolves as a
+        // number; the override merge accepts an object for it.
+        crate::describe_fields::patch_object_field(&mut schemas, "secondary_pf");
+        schemas
     }
 }
 
@@ -777,7 +821,7 @@ impl hares_types::DescribeFields for GasBoilerConfig {
 /// The the electric boiler's config's fields as the input schema publishes them.
 impl hares_types::DescribeFields for ElectricBoilerConfig {
     fn fields() -> Vec<hares_types::FieldSchema> {
-        crate::describe_fields::field_schemas::<Self>(&[
+        let mut schemas = crate::describe_fields::field_schemas::<Self>(&[
             (
                 "fraction_load_served",
                 hares_types::FieldMeta {
@@ -863,7 +907,20 @@ impl hares_types::DescribeFields for ElectricBoilerConfig {
                     ..Default::default()
                 },
             ),
-        ])
+            (
+                "secondary_pf",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the circulation pump motor's reactive power factor override",
+                    ),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        // `secondary_pf` is an `Option` whose null default resolves as a
+        // number; the override merge accepts an object for it.
+        crate::describe_fields::patch_object_field(&mut schemas, "secondary_pf");
+        schemas
     }
 }
 

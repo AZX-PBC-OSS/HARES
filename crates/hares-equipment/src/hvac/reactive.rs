@@ -22,9 +22,11 @@
 //!   [`crate::config::resolve_reactive_zip`] (config sidecar override →
 //!   class defaults). A user `"zip"`/`pf` override therefore retargets the
 //!   *primary* component, not the whole blend.
-//! - **Secondary fan/pump motors** use the fixed physical component ZIPs
-//!   below ([`FAN_MOTOR_ZIP`], [`LOOP_PUMP_ZIP`]). Their REAL response
-//!   always evaluates the physical component row
+//! - **Secondary fan/pump motors** use the physical component ZIPs below
+//!   ([`FAN_MOTOR_ZIP`], [`LOOP_PUMP_ZIP`]) unless a per-equipment
+//!   `secondary_pf` override retargets the matching component's reactive row
+//!   through [`secondary_motor_zip_with_pf`] (only `pf` changes). Their REAL
+//!   response always evaluates the physical component row
 //!   ([`secondary_motor_real_multiplier`]); the unit-level `pf = 0.0`
 //!   sentinel disables only the reactive side, secondary components
 //!   included ([`secondary_motor_zip`] resolves the row the reactive sum
@@ -115,6 +117,21 @@ pub(crate) fn secondary_motor_zip(unit_zip: &ZipLoad, component: ZipLoad) -> Zip
 /// answers 0.355 at 0.5 pu.
 pub(crate) fn secondary_motor_real_multiplier(component: &ZipLoad, voltage_pu: f64) -> f64 {
     component.deep_sag_real_multiplier(voltage_pu, true)
+}
+
+/// The secondary motor component row with its power factor retargeted by a
+/// user `secondary_pf` override, or the physical row unchanged when the
+/// override is absent.
+///
+/// Only `pf` changes: [`ZipLoad::reactive_var`] reads `pf` and the reactive
+/// coefficients, so the override retargets the component's reactive power
+/// while the physical constant row (never this one) continues to drive
+/// [`secondary_motor_real_multiplier`]'s deep-sag real response.
+pub(crate) fn secondary_motor_zip_with_pf(component: ZipLoad, pf: Option<f64>) -> ZipLoad {
+    match pf {
+        Some(pf) => ZipLoad { pf, ..component },
+        None => component,
+    }
 }
 
 #[cfg(test)]

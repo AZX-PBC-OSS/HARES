@@ -140,7 +140,7 @@ When a parent flat bound and `curves.bounds` disagree on the same axis, `curves.
 
 ### Python DX and Mini-Split Constructors
 
-`RoomAC`, `MSHPCooler`, and `MSHPHeater` are first-class constructors. All six DX constructors accept `curves`, `rating`, and their applicable stage ladder and speed-control keywords. Central and heat-pump cooling constructors also accept `stage_shrs`, every cooling constructor accepts `plf_cd`, and heat-pump heaters accept `min_compressor_fraction`. On fixed-capacity multi-stage equipment, `stage_capacities_w` can replace a redundant scalar `capacity_w`: the final stage supplies the rated scalar during composition. Likewise, the final `stage_eirs` entry supplies an omitted scalar EIR. The `curves` keyword is a plain dict deserialized into `HvacCurveSetConfig`; `rating` is a `{kind, value}` dict using the canonical uppercase metric names. `RoomAC` is scalar: it has no `fan_power_w` parameter or multi-stage parameters and rejects a multi-stage `curves` set. A declared `rating` conflicts with an explicit `eir`/`eer`/`seer`/`hspf` on the same constructor.
+`RoomAC`, `MSHPCooler`, and `MSHPHeater` are first-class constructors. All six DX constructors accept `curves`, `rating`, and their applicable stage ladder and speed-control keywords. Central and heat-pump cooling constructors also accept `stage_shrs`, every cooling constructor accepts `plf_cd`, and heat-pump heaters accept `min_compressor_fraction`. On fixed-capacity multi-stage equipment, `stage_capacities_w` can replace a redundant scalar `capacity_w`: the final stage supplies the rated scalar during composition. Likewise, the final `stage_eirs` entry supplies an omitted scalar EIR. The `curves` keyword is a plain dict deserialized into `HvacCurveSetConfig`; `rating` is a `{kind, value}` dict using the canonical uppercase metric names. `RoomAC` is scalar: it has no `fan_power_w` parameter or multi-stage parameters and rejects a multi-stage `curves` set. A declared `rating` conflicts with an explicit `eir`/`eer`/`seer`/`hspf` on the same constructor. The eight applicable HVAC constructors (`AirConditioner`, `RoomAC`, `ASHPHeater`, `ASHPCooler`, `MSHPHeater`, `MSHPCooler`, `ElectricFurnace`, `ElectricBoiler`) also accept a keyword-only `secondary_pf` table that retargets a secondary motor's reactive power factor. The six DX constructors and `ElectricFurnace` accept `{"fan": pf}`; `ElectricBoiler` accepts `{"pump": pf}`. A component the unit does not have is refused at construction.
 
 A mini-split routes to the `MSHP Cooler` / `MSHP Heater` class, so it takes the mini-split defaults (a four-speed variable-speed ladder, the mini-split curve family, and a crankcase default with no required ASHP backup capacity). `ASHPCooler(..., is_mini_split=True)` and `ASHPHeater(..., is_mini_split=True)` take the same route.
 
@@ -264,15 +264,15 @@ Q_total = Σ_c  P_c · tan(acos(pf_c)) · reactive_base_c(V)
 |-----------|----|--------|
 | Compressor (heating) | 0.84 | Unit ZIP: class default (Hajagos & Danai 1998) or `"zip"` override |
 | Compressor (cooling) | 0.96 | Unit ZIP: class default (Hajagos & Danai 1998) or `"zip"` override |
-| Indoor blower / outdoor fan | 0.87 | `FAN_MOTOR_ZIP` (OCHRE fans row) |
-| Ground/water-loop pump (GSHP/WSHP) | 0.84 | `LOOP_PUMP_ZIP` (PUMPS row) |
+| Indoor blower / outdoor fan | 0.87 | `FAN_MOTOR_ZIP` (OCHRE fans row), or a `secondary_pf.fan` override |
+| Ground/water-loop pump (GSHP/WSHP) | 0.84 | `LOOP_PUMP_ZIP` (PUMPS row), or a `secondary_pf.pump` override |
 | ER backup, crankcase / base-pan heater, resistive defrost | 1.0 | Resistive — Q ≡ 0 by construction |
 
 GSHP/WSHP heaters and coolers use the same compressor PF as their air-source counterparts (identical compressor motor class). Compressor PF is physics, not a control surface.
 
 The per-component split eliminates the former ER-backup phantom-kvar artifact: with a folded whole-unit pf 0.84, a 10 kW resistive ER element was wrongly assigned `0.646 · P_ER` (~6.5 kvar) of reactive power during backup events. Now ER-active timesteps carry only the compressor + fan Q, compressor-only rows are unchanged (`Q/P = tan(acos(0.84))`), ER-only rows carry just the blower Q, and crankcase-only standby draws zero vars — matching real AMI signatures.
 
-**Config semantics**: a user `"zip"` sidecar override (`pf`/`zq`/`iq`/`pq`) retargets the **compressor component only** (the component the class row describes); fan/pump components keep their fixed physical values, and resistive components are always Q ≡ 0. Exception: the `pf = 0.0` sentinel (e.g. `ZipLoad::constant_power()`) disables reactive power for the whole unit, secondary components included. See [power-factor.md](./power-factor.md#hvac-all-types).
+**Config semantics**: a user `"zip"` sidecar override (`pf`/`zq`/`iq`/`pq`) retargets the **compressor component only** (the component the class row describes); resistive components are always Q ≡ 0. A per-equipment `secondary_pf` override (`fan`/`pump`) instead retargets the matching secondary component's reactive row (only its `pf` changes; its real deep-sag response stays on the physical component row). Exception: the `pf = 0.0` sentinel (e.g. `ZipLoad::constant_power()`) disables reactive power for the whole unit, secondary components included. See [power-factor.md](./power-factor.md#hvac-all-types).
 
 All typed HVAC equipment is covered by the class-defaults table in [power-factor.md](./power-factor.md).
 

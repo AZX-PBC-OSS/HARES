@@ -54,6 +54,94 @@ pub(super) fn validate_plf_cd(config_name: &str, value: Option<f64>) -> crate::R
     Ok(())
 }
 
+/// Per-component power-factor overrides for a unit's secondary fan and
+/// circulation pump motors.
+///
+/// A present field retargets that component's reactive power factor while
+/// leaving its real (deep-sag) response on the physical component row. Both
+/// fields are optional; every present value must be finite and strictly in
+/// `(0.0, 1.0]` (`0.0` is the unit-level reactive-off sentinel and `1.0`
+/// yields zero reactive power). Unknown fields are rejected.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecondaryMotorPfConfig {
+    /// The indoor blower / condenser fan motor's power factor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fan: Option<f64>,
+    /// The hydronic / ground-loop circulation pump motor's power factor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pump: Option<f64>,
+}
+
+impl SecondaryMotorPfConfig {
+    /// Every present power factor is finite and strictly in `(0.0, 1.0]`.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError::Equipment`] naming the config, the component and the
+    /// out-of-range value.
+    pub fn validate(&self, config_name: &str) -> crate::Result<()> {
+        for (component, value) in [("fan", self.fan), ("pump", self.pump)] {
+            if let Some(pf) = value
+                && (!pf.is_finite() || pf <= 0.0 || pf > 1.0)
+            {
+                return Err(HaresError::Equipment(format!(
+                    "{config_name}: secondary_pf.{component} must be finite and in \
+                     (0.0, 1.0], got {pf}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate a component set that carries only a fan: a `pump` override
+    /// is refused, naming the field.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError::Equipment`] on a range violation or an inapplicable
+    /// `pump`.
+    pub fn validate_fan_only(&self, config_name: &str) -> crate::Result<()> {
+        self.validate(config_name)?;
+        if self.pump.is_some() {
+            return Err(HaresError::Equipment(format!(
+                "{config_name}: secondary_pf.pump is not applicable; this equipment \
+                 has no circulation pump"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Validate a component set that carries only a pump: a `fan` override
+    /// is refused, naming the field.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError::Equipment`] on a range violation or an inapplicable
+    /// `fan`.
+    pub fn validate_pump_only(&self, config_name: &str) -> crate::Result<()> {
+        self.validate(config_name)?;
+        if self.fan.is_some() {
+            return Err(HaresError::Equipment(format!(
+                "{config_name}: secondary_pf.fan is not applicable; this equipment \
+                 has no blower fan"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The fan-only projection: the `pump` field dropped, or `None` when no
+    /// fan override is present. The heat-pump cooler mappers use it to carry
+    /// the fan override into the inner central-AC config while applying the
+    /// pump override on the outer unit.
+    pub(crate) fn fan_only(self) -> Option<Self> {
+        self.fan.map(|fan| Self {
+            fan: Some(fan),
+            pump: None,
+        })
+    }
+}
+
 /// Resolve the PLF cycling degradation coefficient (Cd) from config keys and
 /// equipment-type defaults. Precedence:
 ///   1. Explicit key: "cooling_cd" > "cd"
@@ -1034,5 +1122,104 @@ mod tests {
         let cfg = typed_config(serde_json::json!({}));
         let bounds = load_bounds_pair(&cfg, "lo", "hi", (-5.0, 5.0)).expect("defaults are valid");
         assert_eq!(bounds, (-5.0, 5.0));
+    }
+
+    /// Every present power factor is finite and strictly in `(0.0, 1.0]`:
+    /// `0.0` (the reactive-off sentinel), a negative, a value above one, and
+    /// a non-finite value are all refused, naming the component.
+    #[test]
+    fn secondary_pf_rejects_out_of_range_and_non_finite_values() {
+        for (label, pf) in [
+            ("zero", 0.0),
+            ("negative", -0.1),
+            ("above one", 1.01),
+            ("nan", f64::NAN),
+            ("infinite", f64::INFINITY),
+        ] {
+            let config = SecondaryMotorPfConfig {
+                fan: Some(pf),
+                pump: None,
+            };
+            let err = config
+                .validate("TestConfig")
+                .expect_err(&format!("{label} must fail closed"));
+            let message = err.to_string();
+            assert!(
+                message.contains("secondary_pf.fan") && message.contains("TestConfig"),
+                "{label}: the error names the config and the component; got {message}"
+            );
+        }
+        for (label, pf) in [("one", 1.0), ("unity", 0.5)] {
+            let config = SecondaryMotorPfConfig {
+                fan: Some(pf),
+                pump: None,
+            };
+            config
+                .validate("TestConfig")
+                .unwrap_or_else(|err| panic!("{label} is in range: {err}"));
+        }
+    }
+
+    /// A fan-only component set refuses a `pump` override and accepts a
+    /// `fan` override; a pump-only set is the mirror image.
+    #[test]
+    fn secondary_pf_fan_only_and_pump_only_reject_the_other_component() {
+        let fan = SecondaryMotorPfConfig {
+            fan: Some(0.9),
+            pump: None,
+        };
+        let pump = SecondaryMotorPfConfig {
+            fan: None,
+            pump: Some(0.9),
+        };
+        fan.validate_fan_only("FanUnit").expect("fan accepted");
+        pump.validate_pump_only("PumpUnit").expect("pump accepted");
+        let err = pump
+            .validate_fan_only("FanUnit")
+            .expect_err("pump refused on a fan-only unit");
+        assert!(err.to_string().contains("secondary_pf.pump"), "{err}");
+        let err = fan
+            .validate_pump_only("PumpUnit")
+            .expect_err("fan refused on a pump-only unit");
+        assert!(err.to_string().contains("secondary_pf.fan"), "{err}");
+    }
+
+    /// The fan-only projection drops the pump field and is `None` when no fan
+    /// override is present.
+    #[test]
+    fn secondary_pf_fan_only_projection_drops_pump() {
+        let both = SecondaryMotorPfConfig {
+            fan: Some(0.9),
+            pump: Some(0.8),
+        };
+        assert_eq!(
+            both.fan_only(),
+            Some(SecondaryMotorPfConfig {
+                fan: Some(0.9),
+                pump: None
+            })
+        );
+        assert_eq!(
+            SecondaryMotorPfConfig {
+                fan: None,
+                pump: Some(0.8)
+            }
+            .fan_only(),
+            None
+        );
+    }
+
+    /// An unknown nested key is a deserialization error, so a corrupt
+    /// override fails closed rather than being silently dropped.
+    #[test]
+    fn secondary_pf_rejects_unknown_fields() {
+        let err = serde_json::from_value::<SecondaryMotorPfConfig>(
+            serde_json::json!({"fan": 0.9, "not_a_component": 0.5}),
+        )
+        .expect_err("an unknown key is rejected");
+        assert!(
+            err.to_string().contains("not_a_component"),
+            "the error names the unknown key; got {err}"
+        );
     }
 }

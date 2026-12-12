@@ -38,9 +38,10 @@ pub mod water_heater;
 use std::time::Duration;
 
 use hares_types::{
-    BmsMode, ChargingStrategy, ControlSignal, CoreCapabilities, EnvironmentState,
-    EquipmentDescriptor, EquipmentHealthCounts, EquipmentId, GridExportRule, HaresError,
-    OperatingMode, PlugInPolicy, PortDeclaration, PortSlots, Warning, ensure_signal_supported,
+    BmsMode, ChargingStrategy, ControlSignal, CoreCapabilities, ElectricalService,
+    EnvironmentState, EquipmentDescriptor, EquipmentHealthCounts, EquipmentId, GridExportRule,
+    HaresError, OperatingMode, PlugInPolicy, PortDeclaration, PortSlots, Warning,
+    ensure_signal_supported,
 };
 
 /// Nameplate pack-preconditioning capability an EV publishes so its driver
@@ -108,7 +109,8 @@ pub use config::{
 };
 pub use der1547::{
     Der1547Category, Der1547Controller, Der1547Overrides, Der1547Settings, Der1547State,
-    Der1547Tables, trip_reason,
+    Der1547Tables, Der1547Technology, DroopPowerReference, FrequencyResponseKind, GridCode,
+    trip_reason,
 };
 pub use ev::ChargingCurveLut;
 pub use ev::EV_AC_MAX_CHARGING_POWER_W;
@@ -138,6 +140,7 @@ pub use hvac::{
     AIRFLOW_CENTRAL_AC_M3_S_PER_W, AIRFLOW_HEATING_M3_S_PER_W, AIRFLOW_MSHP_COOLING_M3_S_PER_W,
     AIRFLOW_ROOM_AC_M3_S_PER_W, EquivalentBatteryModel, HvacConfig, HvacControlState,
     HvacEquipment, HvacEquipmentType, HvacRuntimeState, MAX_SPEEDS, RuntimeSetpointOverride,
+    SecondaryMotorPfConfig,
 };
 pub use hvac::{DefrostConfig, DefrostControl, DefrostStrategy};
 pub use ndinterp::RegularGridInterpolator;
@@ -158,8 +161,8 @@ pub use registry::{
 pub use ventilation::VentilationConfig;
 pub use water_heater::DHW_DEMAND_LOOP;
 pub use water_heater::wh_config::{
-    ElectricResistanceWaterHeaterConfig, GasWaterHeaterConfig, HeatPumpWaterHeaterConfig,
-    IndirectTankConfig, TanklessWaterHeaterConfig,
+    BranchCircuitConfig, ElectricResistanceWaterHeaterConfig, GasWaterHeaterConfig,
+    HeatPumpWaterHeaterConfig, IndirectTankConfig, TanklessWaterHeaterConfig,
 };
 
 /// Equipment-layer result type.
@@ -233,6 +236,14 @@ pub trait Equipment: Send + Sync {
     fn descriptor(&self) -> &EquipmentDescriptor;
     fn ports(&self) -> &[PortDeclaration];
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> Result<()>;
+
+    /// Receives the dwelling's resolved electrical service immediately
+    /// before [`Equipment::init`], so an equipment whose initialization
+    /// depends on the service (a water heater checking its branch circuit
+    /// against the panel) reads it without the service ever touching the
+    /// shared grid state. The default is a no-op: equipment that does not
+    /// model the service ignores it.
+    fn set_electrical_service(&mut self, _service: ElectricalService) {}
     fn update_control(&mut self, env: &EnvironmentState) -> OperatingMode;
     fn step(
         &mut self,
@@ -791,10 +802,10 @@ mod tests {
     use chrono::{FixedOffset, TimeZone};
     use hares_types::{
         ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput,
-        CorePerformance, CoreState, DRLevel, EndUse, EnvironmentState, EquipmentDescriptor,
-        EquipmentId, EvConnectionState, ExecutionStage, FuelType, GridState, IdealCapacityMode,
-        InverterPriority, OperatingMode, PortDeclaration, PortSlots, ProtocolId, SurfaceIrradiance,
-        Telemetry, TelemetryField, WeatherState, ZoneId, ZoneState,
+        CorePerformance, CoreState, DRLevel, ElectricalService, EndUse, EnvironmentState,
+        EquipmentDescriptor, EquipmentId, EvConnectionState, ExecutionStage, FuelType, GridState,
+        IdealCapacityMode, InverterPriority, OperatingMode, PortDeclaration, PortSlots, ProtocolId,
+        SurfaceIrradiance, Telemetry, TelemetryField, WeatherState, ZoneId, ZoneState,
     };
     use serde::ser::Error as _;
     use serde::{Deserialize, Serialize};
@@ -808,6 +819,7 @@ mod tests {
         state_value: f64,
         core_output: CoreOutput,
         initialized: bool,
+        electrical_service: Option<ElectricalService>,
         pv_orientations: Vec<crate::pv::PvOrientation>,
         pv_roof_attachments: Vec<(u32, f64)>,
     }
@@ -834,6 +846,7 @@ mod tests {
                 state_value: 0.0,
                 core_output: CoreOutput::default(),
                 initialized: false,
+                electrical_service: None,
                 pv_orientations: Vec::new(),
                 pv_roof_attachments: Vec::new(),
             }
@@ -868,6 +881,10 @@ mod tests {
         ) -> crate::Result<()> {
             self.telemetry.insert("x", self.state_value);
             Ok(())
+        }
+
+        fn set_electrical_service(&mut self, service: ElectricalService) {
+            self.electrical_service = Some(service);
         }
 
         fn update_control(&mut self, _env: &EnvironmentState) -> OperatingMode {
@@ -1063,6 +1080,18 @@ mod tests {
             expected_attachments,
             "pv_roof_attachments through the wrapper must reach the inner equipment"
         );
+    }
+
+    #[test]
+    fn delegate_equipment_forwards_electrical_service_to_inner() {
+        let mut wrapper = WrappedMock {
+            inner: MockEquipment::new(ControlCapabilities::empty()),
+        };
+        let service = ElectricalService::iec_three_phase_400v();
+
+        wrapper.set_electrical_service(service);
+
+        assert_eq!(wrapper.inner.electrical_service, Some(service));
     }
 
     #[test]

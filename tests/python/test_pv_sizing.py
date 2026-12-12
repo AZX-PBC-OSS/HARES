@@ -1,11 +1,18 @@
 """Tests for PV sizing, roof plane introspection, and PV power production."""
 
 from pathlib import Path
+from typing import cast
 
 import pytest
 
 import hares as hares
-from hares import SimulationConfig
+from hares import (
+    AmpacityStandardName,
+    ElectricalService,
+    ElectricalServiceName,
+    GridServiceConfig,
+    SimulationConfig,
+)
 
 REPO = Path(__file__).resolve().parents[2]
 EXAMPLES = REPO / "data" / "examples"
@@ -256,7 +263,7 @@ class TestSub2000wSizing:
         )
         assert result.num_panels == 2
         assert result.capacity_w == pytest.approx(400.0)
-        assert "elec_constraint=ok, max_ac=4800.0 W" in repr(result)
+        assert "elec_constraint=ok, max_ac=3840.0 W" in repr(result)
         assert "kW" not in repr(result)
 
     def test_size_pv_system_sizes_sub_2000w_targets(self):
@@ -618,6 +625,9 @@ class TestStandaloneSizePvSystem:
             usable, target_w=8000.0, inverter_ac_w=5000.0, max_dc_ac_ratio=1.2
         )
         assert with_inv.capacity_w <= no_inv.capacity_w
+        assert with_inv.capacity_w <= 5000.0 * 1.2, (
+            "whole-panel rounding must not exceed the inverter's 6,000 W DC input limit"
+        )
 
     def test_inverter_limit_below_minimum_raises(self):
         plane = hares.RoofPlane(area_m2=100.0, tilt_deg=26.0, azimuth_deg=180.0)
@@ -648,23 +658,22 @@ class TestStandaloneSizePvSystem:
                 main_panel_ampacity=100,
             )
 
-    def test_panel_rounding_can_meet_minimum_after_an_electrical_limit(self):
+    def test_electrical_limit_rejects_an_unattainable_whole_panel_minimum(self):
         plane = hares.RoofPlane(area_m2=100.0, tilt_deg=26.0, azimuth_deg=180.0)
         usable = hares.compute_usable_area(
             [plane], roof_shape=hares.RoofShape.Gable, latitude=40.0
         )
 
-        result = hares.size_pv_system(
-            usable,
-            target_w=8000.0,
-            min_w=5600.0,
-            main_panel_ampacity=100,
-        )
-
-        # The continuous limit is about 5581 W, but sizing rounds up to whole
-        # panels. Thirteen 440 W panels satisfy the 5600 W minimum.
-        assert result.num_panels == 13
-        assert result.capacity_w == pytest.approx(5720.0)
+        # The continuous limit is about 4465 W DC. Ten 440 W panels fit below
+        # it; an eleventh would exceed the electrical limit, so the 4800 W
+        # minimum is unattainable rather than licensing an oversized array.
+        with pytest.raises(ValueError, match=r"capacity 4400\.0 W .* below minimum 4800\.0 W"):
+            hares.size_pv_system(
+                usable,
+                target_w=8000.0,
+                min_w=4800.0,
+                main_panel_ampacity=100,
+            )
 
     def test_zero_inverter_capacity_does_not_return_zero_panel_success(self):
         plane = hares.RoofPlane(area_m2=100.0, tilt_deg=26.0, azimuth_deg=180.0)
@@ -681,26 +690,31 @@ class TestStandaloneSizePvSystem:
             )
 
     def test_nec_100a_panel_clamps_to_backfeed_limit(self):
-        """100 A main panel → ~4.8 kW AC backfeed limit → system clamped."""
+        """100 A main panel gives a 3840 W AC backfeed limit; the system clamps."""
         plane = hares.RoofPlane(area_m2=100.0, tilt_deg=26.0, azimuth_deg=180.0)
         usable = hares.compute_usable_area(
             [plane], roof_shape=hares.RoofShape.Gable, latitude=40.0
         )
         # Without electrical limit, target 10 kW is achievable.
         no_limit = hares.size_pv_system(usable, target_w=10000.0)
-        # With 100 A panel, backfeed = 100 × 1.2 − 100 = 20 A → 4.8 kW AC.
+        # With 100 A panel, backfeed = (100 * 1.2 - 100) / 1.25 = 16 A, 3840 W AC.
         limited = hares.size_pv_system(usable, target_w=10000.0, main_panel_ampacity=100)
         assert limited.capacity_w < no_limit.capacity_w, (
             f"100 A panel ({limited.capacity_w:.2f} W) must be less than "
             f"unconstrained ({no_limit.capacity_w:.2f} W)"
         )
-        # ~4.8 kW AC → ~5.6 kW DC at 14% losses, 1.0 DC:AC ratio.
+        # 3840 W AC gives ~4465 W DC at 14% losses, 1.0 DC:AC ratio.
         assert limited.capacity_w <= 6000.0, (
-            f"100 A panel must limit to ≤ 6000 W DC, got {limited.capacity_w:.2f}"
+            f"100 A panel must limit to <= 6000 W DC, got {limited.capacity_w:.2f}"
+        )
+        estimated_ac_w = limited.capacity_w * (1.0 - limited.system_losses_fraction)
+        assert limited.max_ac_w is not None
+        assert estimated_ac_w <= limited.max_ac_w, (
+            f"whole-panel rounding must not exceed the 3,840 W AC limit: {estimated_ac_w} W"
         )
 
     def test_nec_200a_panel_allows_larger_system(self):
-        """200 A main panel → ~9.6 kW AC backfeed → larger capacity than 100 A."""
+        """200 A main panel (7680 W AC backfeed) allows more than 100 A."""
         plane = hares.RoofPlane(area_m2=100.0, tilt_deg=26.0, azimuth_deg=180.0)
         usable = hares.compute_usable_area(
             [plane], roof_shape=hares.RoofShape.Gable, latitude=40.0
@@ -712,6 +726,26 @@ class TestStandaloneSizePvSystem:
             f"than 100 A panel ({result_100a.capacity_w:.2f} W)"
         )
 
+    def test_nec_forward_cases_match_the_continuous_output_rule(self):
+        """NEC 2023 Art. 705.12(B)(2): (1.20 * busbar - main) / 1.25."""
+        plane = hares.RoofPlane(area_m2=100.0, tilt_deg=26.0, azimuth_deg=180.0)
+        usable = hares.compute_usable_area(
+            [plane], roof_shape=hares.RoofShape.Gable, latitude=40.0
+        )
+        for busbar, main, amps, watts in [
+            (100, 100, 16.0, 3840.0),
+            (200, 200, 32.0, 7680.0),
+            (200, 150, 72.0, 17280.0),
+        ]:
+            result = hares.size_pv_system(
+                usable,
+                target_w=30000.0,
+                main_panel_ampacity=busbar,
+                main_breaker_ampacity=main,
+            )
+            assert result.max_backfeed_amps == amps
+            assert result.max_ac_w == watts
+
     def test_nec_result_exposes_electrical_constraint_fields(self):
         """PvSizingResult exposes max_backfeed_amps, max_ac_w, and
         electrical_constraint_binding."""
@@ -722,10 +756,10 @@ class TestStandaloneSizePvSystem:
         result = hares.size_pv_system(
             usable, target_w=10000.0, main_panel_ampacity=100
         )
-        assert result.max_backfeed_amps == 20.0
-        assert result.max_ac_w == 4800.0
+        assert result.max_backfeed_amps == 16.0
+        assert result.max_ac_w == 3840.0
         assert result.electrical_constraint_binding is True
-        assert "elec_constraint=bind, max_ac=4800.0 W" in repr(result)
+        assert "elec_constraint=bind, max_ac=3840.0 W" in repr(result)
         assert "kW" not in repr(result)
 
     def test_no_ampacity_fields_are_none(self):
@@ -742,25 +776,289 @@ class TestStandaloneSizePvSystem:
 
 
 class TestRequiredMainPanelAmpacity:
-    """required_main_panel_ampacity — reverse NEC 120% service sizing."""
+    """required_main_panel_ampacity: reverse NEC 2023 Art. 705.12(B)(2)."""
 
-    def test_4_8kw_needs_100a(self):
-        assert hares.required_main_panel_ampacity(target_ac_w=4800.0) == 100
+    def test_4_8kw_needs_125a(self):
+        assert hares.required_main_panel_ampacity(target_ac_w=4800.0) == 125
 
-    def test_9_6kw_needs_200a(self):
-        assert hares.required_main_panel_ampacity(target_ac_w=9600.0) == 200
+    def test_9_6kw_needs_400a(self):
+        assert hares.required_main_panel_ampacity(target_ac_w=9600.0) == 400
 
-    def test_5kw_needs_125a(self):
-        assert hares.required_main_panel_ampacity(target_ac_w=5000.0) == 125
+    def test_5kw_needs_150a(self):
+        assert hares.required_main_panel_ampacity(target_ac_w=5000.0) == 150
 
     def test_explicit_breaker(self):
         assert hares.required_main_panel_ampacity(target_ac_w=10000.0, main_breaker_amps=150) == 200
 
+    def test_never_sizes_panel_below_the_declared_breaker(self):
+        assert (
+            hares.required_main_panel_ampacity(
+                target_ac_w=1000.0, main_breaker_amps=225
+            )
+            == 225
+        )
+
     def test_rounds_up_to_nearest_standard(self):
-        # 4810 W → 20.04 A backfeed → busbar ≥ 100.2 → 125
-        assert hares.required_main_panel_ampacity(target_ac_w=4810.0) == 125
-        # 9610 W → 40.04 A → busbar ≥ 200.2 → 225
-        assert hares.required_main_panel_ampacity(target_ac_w=9610.0) == 225
+        # 4810 W -> 20.04 A -> busbar >= 6.25 * 20.04 = 125.3 -> 150
+        assert hares.required_main_panel_ampacity(target_ac_w=4810.0) == 150
+        # 9610 W -> 40.04 A -> busbar >= 250.3 -> 400
+        assert hares.required_main_panel_ampacity(target_ac_w=9610.0) == 400
 
     def test_saturates_at_400(self):
         assert hares.required_main_panel_ampacity(target_ac_w=100000.0) == 400
+
+    @pytest.mark.parametrize(
+        "target_ac_w",
+        [float("nan"), float("inf"), float("-inf"), -5000.0, 0.0],
+        ids=["nan", "pos_inf", "neg_inf", "negative", "zero"],
+    )
+    def test_rejects_non_finite_or_non_positive_target(self, target_ac_w: float):
+        with pytest.raises(ValueError, match="target_ac_w"):
+            hares.required_main_panel_ampacity(target_ac_w=target_ac_w)
+
+
+class TestRequiredServiceAmpacity:
+    """required_service_ampacity - fallible service-aware reverse sizing."""
+
+    def test_iec_single_phase_5kw_needs_25a(self):
+        assert (
+            hares.required_service_ampacity(
+                "iec_single_phase_230v", target_ac_w=5000.0, standard="iec60898_1"
+            )
+            == 25
+        )
+
+    def test_nec_split_phase_reverse(self):
+        # 4800 W -> 125 A; 9600 W -> 250 A raw, which exceeds the residential
+        # series and rounds to 400 A.
+        assert (
+            hares.required_service_ampacity(
+                "north_america_split_phase",
+                target_ac_w=4800.0,
+                standard="nec_residential",
+            )
+            == 125
+        )
+        assert (
+            hares.required_service_ampacity(
+                "north_america_split_phase",
+                target_ac_w=9600.0,
+                standard="nec_residential",
+            )
+            == 400
+        )
+
+    def test_three_phase_wye_current_selects_the_iec_rating(self):
+        service: ElectricalService = {
+            "phase": "three_phase_wye",
+            "line_to_neutral_v": 230.0,
+            "line_to_line_v": 400.0,
+            "standard": "iec",
+            "busbar_rule": "service_rated",
+            "main_breaker_a": 32,
+            "busbar_rating_a": 32,
+        }
+        # 10 kW on a 400 V three-phase wye service is 14.43375673 A per phase;
+        # the smallest IEC 60898-1 rating that carries it is 16 A.
+        assert (
+            hares.required_service_ampacity(
+                service, target_ac_w=10000.0, standard="iec60898_1"
+            )
+            == 16
+        )
+
+    def test_nec_never_sizes_busbar_below_the_declared_main(self):
+        service: ElectricalService = {
+            "line_to_neutral_v": 120.0,
+            "line_to_line_v": 240.0,
+            "standard": "nec",
+            "busbar_rule": "nec120_percent_opposite_ends",
+            "main_breaker_a": 225,
+        }
+        assert (
+            hares.required_service_ampacity(
+                service, target_ac_w=1000.0, standard="nec_residential"
+            )
+            == 225
+        )
+
+    def test_exceeds_largest_rating_raises(self):
+        with pytest.raises(ValueError, match="exceeds the largest"):
+            hares.required_service_ampacity(
+                "north_america_split_phase",
+                target_ac_w=100000.0,
+                standard="nec_residential",
+            )
+
+    def test_unknown_standard_raises(self):
+        with pytest.raises(ValueError, match="iec60898_1"):
+            hares.required_service_ampacity(
+                "north_america_split_phase",
+                target_ac_w=4800.0,
+                standard=cast("AmpacityStandardName", "not_a_standard"),
+            )
+
+    def test_load_side_summation_requires_both_ratings(self):
+        service: ElectricalService = {
+            "phase": "single_phase",
+            "line_to_neutral_v": 230.0,
+            "standard": "iec",
+            "busbar_rule": "iec_load_side_summation",
+            "main_breaker_a": 80,
+        }
+        with pytest.raises(ValueError, match="IecLoadSideSummation"):
+            hares.required_service_ampacity(
+                service, target_ac_w=5000.0, standard="iec60898_1"
+            )
+
+
+class TestServiceAwareSizing:
+    """size_pv_system with an explicit electrical service."""
+
+    @staticmethod
+    def _usable():
+        plane = hares.RoofPlane(area_m2=100.0, tilt_deg=26.0, azimuth_deg=180.0)
+        return hares.compute_usable_area(
+            [plane], roof_shape=hares.RoofShape.Gable, latitude=40.0
+        )
+
+    def test_service_rated_single_phase_limits_ac_power(self):
+        service: ElectricalService = {
+            "phase": "single_phase",
+            "line_to_neutral_v": 230.0,
+            "standard": "iec",
+            "busbar_rule": "service_rated",
+            "main_breaker_a": 63,
+            "busbar_rating_a": 63,
+        }
+        result = hares.size_pv_system(self._usable(), target_w=30000.0, service=service)
+        assert result.max_backfeed_amps == 63.0
+        assert result.max_ac_w == 14490.0
+
+    def test_three_phase_service_rated_uses_line_to_line_voltage(self):
+        service: ElectricalService = {
+            "phase": "three_phase_wye",
+            "line_to_neutral_v": 230.0,
+            "line_to_line_v": 400.0,
+            "standard": "iec",
+            "busbar_rule": "service_rated",
+            "main_breaker_a": 32,
+            "busbar_rating_a": 32,
+        }
+        result = hares.size_pv_system(self._usable(), target_w=30000.0, service=service)
+        assert result.max_backfeed_amps == 32.0
+        assert result.max_ac_w == pytest.approx(32.0 * (3**0.5) * 400.0)
+
+    def test_load_side_summation_subtracts_the_main_breaker(self):
+        service: ElectricalService = {
+            "phase": "single_phase",
+            "line_to_neutral_v": 230.0,
+            "standard": "iec",
+            "busbar_rule": "iec_load_side_summation",
+            "main_breaker_a": 80,
+            "busbar_rating_a": 100,
+        }
+        result = hares.size_pv_system(self._usable(), target_w=30000.0, service=service)
+        assert result.max_backfeed_amps == 20.0
+        assert result.max_ac_w == 4600.0
+
+    def test_service_and_legacy_ampacity_conflict_raises(self):
+        service: ElectricalService = {
+            "line_to_neutral_v": 120.0,
+            "line_to_line_v": 240.0,
+            "standard": "nec",
+            "main_breaker_a": 200,
+            "busbar_rating_a": 200,
+        }
+        with pytest.raises(ValueError, match="declare the interconnection rating once"):
+            hares.size_pv_system(
+                self._usable(),
+                target_w=10000.0,
+                main_panel_ampacity=100,
+                service=service,
+            )
+
+    def test_legacy_breaker_without_panel_raises(self):
+        with pytest.raises(ValueError, match="main_panel_ampacity"):
+            hares.size_pv_system(
+                self._usable(), target_w=10000.0, main_breaker_ampacity=100
+            )
+
+    def test_zero_legacy_main_breaker_raises(self):
+        with pytest.raises(ValueError, match="main breaker ampacity must be positive"):
+            hares.size_pv_system(
+                self._usable(),
+                target_w=10000.0,
+                main_panel_ampacity=100,
+                main_breaker_ampacity=0,
+            )
+
+
+class TestEstimatePvCapacityService:
+    """Dwelling.estimate_pv_capacity inherits the resolved grid service."""
+
+    def test_service_override_limits_the_system(self, dwelling_summer_24h):
+        service: ElectricalService = {
+            "line_to_neutral_v": 120.0,
+            "line_to_line_v": 240.0,
+            "standard": "nec",
+            "busbar_rule": "nec120_percent_opposite_ends",
+            "main_breaker_a": 100,
+            "busbar_rating_a": 100,
+        }
+        result = dwelling_summer_24h.estimate_pv_capacity(
+            target_w=10000.0, service=service
+        )
+        assert result.max_backfeed_amps == 16.0
+        assert result.max_ac_w == 3840.0
+
+    def test_service_preset_string_override_pairs_with_legacy_ampacity(
+        self, dwelling_summer_24h
+    ):
+        result = dwelling_summer_24h.estimate_pv_capacity(
+            target_w=10000.0,
+            main_panel_ampacity=100,
+            main_breaker_ampacity=100,
+            service="north_america_split_phase",
+        )
+        assert result.max_backfeed_amps == 16.0
+        assert result.max_ac_w == 3840.0
+
+    def test_resolved_service_defaults_from_the_grid_config(self):
+        from hares import Dwelling
+
+        service: ElectricalService = {
+            "line_to_neutral_v": 120.0,
+            "line_to_line_v": 240.0,
+            "standard": "nec",
+            "busbar_rule": "nec120_percent_opposite_ends",
+            "main_breaker_a": 200,
+            "busbar_rating_a": 200,
+        }
+        dw = Dwelling.from_hpxml(
+            hpxml=HPXML,
+            schedule=SCHEDULE,
+            weather=WEATHER,
+            config=SimulationConfig(
+                start_time="2019-07-15T00:00:00Z",
+                duration=86400,
+                time_res=900,
+                grid=GridServiceConfig(service=service),
+            ),
+        )
+        result = dw.estimate_pv_capacity(target_w=10000.0)
+        assert result.max_backfeed_amps == 32.0
+        assert result.max_ac_w == 7680.0
+
+    def test_missing_service_ampacity_records_a_warning(self, dwelling_summer_24h):
+        result = dwelling_summer_24h.estimate_pv_capacity(target_w=6000.0)
+        assert result.main_panel_ampacity_missing is True
+        warnings = dwelling_summer_24h.take_warnings()
+        assert any("electrical code check" in w for w in warnings)
+
+    def test_unknown_service_preset_raises(self, dwelling_summer_24h):
+        with pytest.raises(ValueError, match="unknown electrical service preset"):
+            dwelling_summer_24h.estimate_pv_capacity(
+                target_w=6000.0,
+                service=cast("ElectricalServiceName", "european_230v"),
+            )

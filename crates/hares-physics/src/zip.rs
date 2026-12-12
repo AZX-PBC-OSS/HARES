@@ -57,6 +57,68 @@ fn default_v0() -> f64 {
     1.0
 }
 
+/// A partial override of one equipment class's [`ZipLoad`] row.
+///
+/// Every field is optional: a present field replaces the class's effective
+/// value, an absent field keeps it ([`ZipOverride::apply_to`]). Unknown
+/// fields are rejected (`deny_unknown_fields`), so a misspelled
+/// coefficient fails closed rather than silently leaving the class's own
+/// value in place.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ZipOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zp: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pp: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zq: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iq: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pf: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v0: Option<f64>,
+}
+
+impl ZipOverride {
+    /// The base row with this override's present fields merged onto it:
+    /// each `Some` field replaces the base's, each `None` keeps it.
+    #[must_use]
+    pub fn apply_to(self, base: ZipLoad) -> ZipLoad {
+        ZipLoad {
+            zp: self.zp.unwrap_or(base.zp),
+            ip: self.ip.unwrap_or(base.ip),
+            pp: self.pp.unwrap_or(base.pp),
+            zq: self.zq.unwrap_or(base.zq),
+            iq: self.iq.unwrap_or(base.iq),
+            pq: self.pq.unwrap_or(base.pq),
+            pf: self.pf.unwrap_or(base.pf),
+            v0: self.v0.unwrap_or(base.v0),
+        }
+    }
+}
+
+impl From<ZipLoad> for ZipOverride {
+    /// The full replacement: every field of the row is set on the override.
+    fn from(zip: ZipLoad) -> Self {
+        Self {
+            zp: Some(zip.zp),
+            ip: Some(zip.ip),
+            pp: Some(zip.pp),
+            zq: Some(zip.zq),
+            iq: Some(zip.iq),
+            pq: Some(zip.pq),
+            pf: Some(zip.pf),
+            v0: Some(zip.v0),
+        }
+    }
+}
+
 /// A [`ZipLoad`] plus the regime it was resolved under: whether the
 /// real-power coefficients govern the equipment's real power, or are the
 /// DER controller's reactive-only view with real power coming from
@@ -150,6 +212,72 @@ pub const ZIP_COEFFICIENT_MAGNITUDE_MAX: f64 = 100.0;
 /// `1 / v0`) bounded well away from overflow.
 pub const ZIP_V0_MIN: f64 = 0.1;
 pub const ZIP_V0_MAX: f64 = 10.0;
+
+/// The coefficient-sum target the ZIP model must satisfy so that it is a
+/// pure redistribution at the reference voltage.
+pub const ZIP_SUM_TARGET: f64 = 1.0;
+/// The floating-point tolerance for the coefficient-sum invariant
+/// (literature coefficient sets round to 1.0 within it).
+pub const ZIP_SUM_TOLERANCE: f64 = 1e-9;
+
+/// Validate a resolved ZIP row against every numeric invariant the model
+/// relies on: finiteness, a positive reference voltage, plausible
+/// magnitudes, and the coefficient sums.
+///
+/// This is the single home of the ZIP invariants shared by the equipment
+/// init validation and the class-level defaults override path.
+///
+/// # Errors
+///
+/// A message naming the offending field and the violated invariant. The
+/// caller adds its own context (the equipment or the overridden class).
+pub fn validate_zip_load(zip: &ZipLoad) -> Result<(), String> {
+    let fields = [
+        ("zp", zip.zp),
+        ("ip", zip.ip),
+        ("pp", zip.pp),
+        ("zq", zip.zq),
+        ("iq", zip.iq),
+        ("pq", zip.pq),
+        ("pf", zip.pf),
+        ("v0", zip.v0),
+    ];
+    for (field, value) in fields {
+        if !value.is_finite() {
+            return Err(format!(
+                "non-finite ZIP coefficient {field} = {value}; ZIP coefficients \
+                 must be finite"
+            ));
+        }
+    }
+    if zip.v0 <= 0.0 {
+        return Err(format!(
+            "ZIP reference voltage v0 = {} must be positive (division operand in \
+             the ZIP polynomial)",
+            zip.v0
+        ));
+    }
+    validate_plausible_magnitudes(zip)?;
+    let real_sum = zip.zp + zip.ip + zip.pp;
+    if (real_sum - ZIP_SUM_TARGET).abs() > ZIP_SUM_TOLERANCE {
+        return Err(format!(
+            "invalid ZIP coefficients: zp + ip + pp = {real_sum} (zp={}, ip={}, \
+             pp={}), expected {ZIP_SUM_TARGET}",
+            zip.zp, zip.ip, zip.pp
+        ));
+    }
+    if zip.pf != 0.0 {
+        let reactive_sum = zip.zq + zip.iq + zip.pq;
+        if (reactive_sum - ZIP_SUM_TARGET).abs() > ZIP_SUM_TOLERANCE {
+            return Err(format!(
+                "invalid reactive ZIP coefficients: zq + iq + pq = {reactive_sum} \
+                 (zq={}, iq={}, pq={}), expected {ZIP_SUM_TARGET}",
+                zip.zq, zip.iq, zip.pq
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// Reject ZIP rows whose magnitudes cannot be physically meaningful,
 /// naming the offending field.
@@ -733,8 +861,8 @@ pub fn zip_defaults_for_class(class_name: &str) -> Option<ZipLoad> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ZIP_CLASS_NAMES as ALL_CLASS_NAMES, ZipLoad, deep_sag_row_evaluates_as_fitted,
-        zip_defaults_for_class,
+        ZIP_CLASS_NAMES as ALL_CLASS_NAMES, ZipLoad, ZipOverride, deep_sag_row_evaluates_as_fitted,
+        validate_zip_load, zip_defaults_for_class,
     };
 
     /// Reference implementation mirroring the legacy
@@ -1255,5 +1383,162 @@ mod tests {
                 "{name}: the policy roster must match the recorded families"
             );
         }
+    }
+
+    // ── ZipOverride and validate_zip_load ────────────────────────────────
+
+    /// A partial override replaces the fields it sets and keeps the base's
+    /// for every field it leaves absent.
+    #[test]
+    fn zip_override_merges_present_fields_and_keeps_absent_ones() {
+        let base = zip_defaults_for_class("Air Conditioner").expect("row");
+        let override_zip = ZipOverride {
+            pf: Some(0.9),
+            zp: Some(1.5),
+            ..ZipOverride::default()
+        };
+        let merged = override_zip.apply_to(base);
+        assert_eq!(merged.pf, 0.9, "the present pf replaces the base's");
+        assert_eq!(merged.zp, 1.5, "the present zp replaces the base's");
+        assert_eq!(merged.ip, base.ip, "an absent ip keeps the base's");
+        assert_eq!(merged.pp, base.pp);
+        assert_eq!(merged.zq, base.zq);
+        assert_eq!(merged.iq, base.iq);
+        assert_eq!(merged.pq, base.pq);
+        assert_eq!(merged.v0, base.v0);
+    }
+
+    /// `From<ZipLoad>` is a full replacement: every field is set on the
+    /// override, so applying it to a different base yields the row exactly.
+    #[test]
+    fn zip_override_from_zip_load_sets_every_field() {
+        let row = zip_defaults_for_class("Refrigerator").expect("row");
+        let override_zip = ZipOverride::from(row);
+        let different_base = zip_defaults_for_class("Lighting").expect("row");
+        assert_eq!(override_zip.apply_to(different_base), row);
+    }
+
+    /// The override rejects an unknown field (`deny_unknown_fields`): a
+    /// misspelled coefficient fails closed instead of silently leaving the
+    /// class's own value in place.
+    #[test]
+    fn zip_override_denies_unknown_fields() {
+        let err = serde_json::from_str::<ZipOverride>(r#"{"fp": 0.9}"#)
+            .expect_err("an unknown field must be rejected");
+        assert!(
+            err.to_string().contains("fp"),
+            "the error must name the unknown field, got: {err}"
+        );
+        // Every known coefficient is accepted.
+        let all = r#"{"zp":0.1,"ip":0.2,"pp":0.7,"zq":0.1,"iq":0.2,"pq":0.7,"pf":0.9,"v0":1.0}"#;
+        let parsed: ZipOverride = serde_json::from_str(all).expect("every known field parses");
+        assert_eq!(parsed.zp, Some(0.1));
+        assert_eq!(parsed.v0, Some(1.0));
+    }
+
+    #[test]
+    fn validate_zip_load_accepts_every_class_row() {
+        for name in ALL_CLASS_NAMES {
+            let zip = zip_defaults_for_class(name).expect("row");
+            validate_zip_load(&zip).unwrap_or_else(|err| {
+                panic!("class row {name} must satisfy the ZIP invariants: {err}")
+            });
+        }
+        validate_zip_load(&ZipLoad::constant_power()).expect("constant power is valid");
+    }
+
+    #[test]
+    fn validate_zip_load_rejects_non_finite_coefficients() {
+        let base = zip_defaults_for_class("ASHP Heater").expect("row");
+        for (field, zip) in [
+            (
+                "zp",
+                ZipLoad {
+                    zp: f64::NAN,
+                    ..base
+                },
+            ),
+            (
+                "zq",
+                ZipLoad {
+                    zq: f64::INFINITY,
+                    ..base
+                },
+            ),
+            (
+                "pf",
+                ZipLoad {
+                    pf: f64::NAN,
+                    ..base
+                },
+            ),
+            (
+                "v0",
+                ZipLoad {
+                    v0: f64::INFINITY,
+                    ..base
+                },
+            ),
+        ] {
+            let err = validate_zip_load(&zip).expect_err("non-finite must be rejected");
+            assert!(
+                err.contains(field),
+                "the error must name {field}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_zip_load_rejects_non_positive_reference_voltage() {
+        let base = zip_defaults_for_class("ASHP Heater").expect("row");
+        for v0 in [0.0_f64, -1.0] {
+            let err = validate_zip_load(&ZipLoad { v0, ..base })
+                .expect_err("non-positive v0 must be rejected");
+            assert!(err.contains("v0"), "the error must name v0, got: {err}");
+        }
+    }
+
+    #[test]
+    fn validate_zip_load_rejects_implausible_magnitudes() {
+        let zip = ZipLoad {
+            zp: 1.79e308,
+            ip: -1.79e308,
+            pp: 1.0,
+            ..ZipLoad::constant_power()
+        };
+        let err = validate_zip_load(&zip).expect_err("an implausible row must be rejected");
+        assert!(
+            err.contains("zp"),
+            "the error must name the field, got: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_zip_load_rejects_bad_real_sum() {
+        let zip = ZipLoad {
+            pp: 0.9,
+            ..ZipLoad::constant_power()
+        };
+        let err = validate_zip_load(&zip).expect_err("a bad real sum must be rejected");
+        assert!(
+            err.contains("zp + ip + pp"),
+            "the error must name the real sum, got: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_zip_load_rejects_bad_reactive_sum_when_pf_nonzero() {
+        let zip = ZipLoad::reactive_only(0.3, 0.3, 0.3, 0.9);
+        let err = validate_zip_load(&zip).expect_err("a bad reactive sum must be rejected");
+        assert!(
+            err.contains("zq + iq + pq"),
+            "the error must name the reactive sum, got: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_zip_load_ignores_reactive_sum_with_pf_zero_sentinel() {
+        let zip = ZipLoad::reactive_only(0.3, 0.3, 0.3, 0.0);
+        validate_zip_load(&zip).expect("the pf=0 sentinel skips the reactive sum");
     }
 }

@@ -146,10 +146,22 @@ from ._hares import (
     parse_weather,
     replay,
     required_main_panel_ampacity,
+    required_service_ampacity,
     resample_weather,
     size_pv_system,
 )
 from ._hares_types import (
+    AmpacityStandardName,
+    BranchCircuit,
+    BusbarRuleName,
+    Der1547CategoryName,
+    Der1547Overrides,
+    Der1547Settings,
+    DroopPowerReferenceName,
+    ElectricalService,
+    ElectricalServiceName,
+    ElectricalStandardName,
+    GridCodeName,
     HvacCurveBounds,
     HvacCurveRatingPoint,
     HvacCurveSet,
@@ -158,7 +170,10 @@ from ._hares_types import (
     HvacStageCurveBounds,
     HvacStageCurves,
     HvacStageTable,
+    SecondaryMotorPf,
+    ServicePhaseName,
     SpeedControlModeName,
+    ZipOverride,
 )
 
 __all__ = [
@@ -171,6 +186,7 @@ __all__ = [
     "Actor",
     "AirConditioner",
     "Alignment",
+    "AmpacityStandardName",
     # Equipment
     "Battery",
     "BatteryChemistry",
@@ -179,8 +195,10 @@ __all__ = [
     "BmsAction",
     "BmsMode",
     "BmsScheduleWindow",
+    "BranchCircuit",
     # Build identity
     "BuildInfo",
+    "BusbarRuleName",
     "CalibrationDwelling",
     "CalibrationRun",
     "Catalogue",
@@ -192,8 +210,12 @@ __all__ = [
     "Coverage",
     "DRLevel",
     "DepartureConstraint",
+    "Der1547CategoryName",
+    "Der1547Overrides",
+    "Der1547Settings",
     "Destination",
     "DispatchRequest",
+    "DroopPowerReferenceName",
     "DutyCycleComponent",
     # Core simulation
     "Dwelling",
@@ -206,6 +228,9 @@ __all__ = [
     "ElectricResistanceWH",
     # Tariffs
     "ElectricTariff",
+    "ElectricalService",
+    "ElectricalServiceName",
+    "ElectricalStandardName",
     # Enums
     "EndUse",
     "EnvelopeComponentLoadsKwh",
@@ -229,6 +254,7 @@ __all__ = [
     "GasTariffBuilder",
     # Water heater equipment
     "GasWaterHeater",
+    "GridCodeName",
     "GridExportRule",
     "GridInteractionMetrics",
     "GridServiceConfig",
@@ -278,7 +304,9 @@ __all__ = [
     # Results
     "RunResult",
     "ScenarioSpec",
+    "SecondaryMotorPf",
     "Selection",
+    "ServicePhaseName",
     "Signal",
     "SimStatus",
     "SimulationConfig",
@@ -307,6 +335,7 @@ __all__ = [
     "WarmupResiduals",
     "Warning",
     "WeatherTimeSeries",
+    "ZipOverride",
     "__version__",
     # Gym / RL
     "batch_step",
@@ -333,6 +362,7 @@ __all__ = [
     # Replay
     "replay",
     "required_main_panel_ampacity",
+    "required_service_ampacity",
     # Per-step weather channels
     "resample_weather",
     "size_pv_system",

@@ -16,6 +16,7 @@ use thiserror::Error;
 
 use crate::site_location::SiteLocationOverride;
 use crate::weather::{FirstHour, WeatherYear};
+use hares_types::ElectricalService;
 
 pub use hares_types::removed_keys::{
     KeyScope, REMOVED_KEYS, RemovedKey, removed_key, removed_key_message,
@@ -257,7 +258,8 @@ impl ScheduleDiversity {
 }
 
 /// The declared grid service: the nominal frequency and baseline voltage
-/// of the utility the simulation is connected to.
+/// of the utility the simulation is connected to, and the residential
+/// electrical service topology of the connection.
 ///
 /// This is the single source of truth for the service's nominal
 /// frequency: [`hares_types::GridState::nominal_frequency_hz`] carries it
@@ -265,6 +267,11 @@ impl ScheduleDiversity {
 /// overwrites it. The two nominal services of IEC 60038 (50 Hz and 60 Hz)
 /// are the accepted values; a non-standard nominal is not a service a
 /// premise simulation should be fed.
+///
+/// The `service` field describes the electrical topology (phase, nominal
+/// voltages, ampacity rules). It is optional: absent, the 60 Hz service
+/// still resolves to the North American split-phase default through
+/// [`Self::resolved_service`], so existing configs keep their behavior.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GridServiceConfig {
@@ -274,6 +281,12 @@ pub struct GridServiceConfig {
     /// Declared baseline utility service voltage (pu) in `[0.5, 1.5]`.
     /// Default: 1.0.
     pub voltage_pu: f64,
+    /// The residential electrical service topology: a preset name or an
+    /// explicit table. Absent keeps the connection undeclared, and
+    /// [`Self::resolved_service`] supplies the North American split-phase
+    /// default. Default: `None`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service: Option<ElectricalService>,
 }
 
 impl Default for GridServiceConfig {
@@ -281,6 +294,7 @@ impl Default for GridServiceConfig {
         Self {
             frequency_hz: 60.0,
             voltage_pu: 1.0,
+            service: None,
         }
     }
 }
@@ -293,8 +307,9 @@ impl GridServiceConfig {
     /// # Errors
     ///
     /// A `frequency_hz` that is not exactly 50.0 or 60.0 Hz (the IEC 60038
-    /// nominal services), or a `voltage_pu` that is not finite and in
-    /// `[0.5, 1.5]` pu.
+    /// nominal services), a `voltage_pu` that is not finite and in
+    /// `[0.5, 1.5]` pu, or a declared `service` that fails
+    /// [`ElectricalService::validate`].
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.frequency_hz != 50.0 && self.frequency_hz != 60.0 {
             return Err(ConfigError::Validation(format!(
@@ -311,7 +326,24 @@ impl GridServiceConfig {
                 self.voltage_pu
             )));
         }
+        if let Some(service) = &self.service {
+            service
+                .validate()
+                .map_err(|err| ConfigError::Validation(err.to_string()))?;
+        }
         Ok(())
+    }
+
+    /// The service the dwelling is connected to: the declared `service`
+    /// when present, else the North American `120/240 V` split-phase
+    /// default. This is the one resolution every consumer reads (the
+    /// equipment initialisation seam, service-aware PV sizing and the
+    /// Python sizing surface), so an undeclared service behaves exactly
+    /// like an explicitly declared split-phase one.
+    #[must_use]
+    pub fn resolved_service(&self) -> ElectricalService {
+        self.service
+            .unwrap_or_else(ElectricalService::north_america_split_phase)
     }
 }
 
@@ -524,7 +556,10 @@ impl hares_types::DescribeFields for SimulationConfig {
             first_hour_interpolation: FirstHour::default(),
             weather_year: WeatherYear::default(),
             warmup: Warmup::default(),
-            grid: GridServiceConfig::default(),
+            grid: GridServiceConfig {
+                service: Some(ElectricalService::north_america_split_phase()),
+                ..GridServiceConfig::default()
+            },
             strict_envelope_lut: false,
         };
         let mut fields = describe(
@@ -695,8 +730,9 @@ impl hares_types::DescribeFields for SimulationConfig {
                     "grid",
                     FieldMeta {
                         description: Some(
-                            "the declared grid service: nominal frequency (50.0 or 60.0 Hz) and \
-                             baseline voltage in [0.5, 1.5] pu",
+                            "the declared grid service: nominal frequency (50.0 or 60.0 Hz), \
+                             baseline voltage in [0.5, 1.5] pu, and the optional electrical \
+                             service (a preset name or an explicit phase/voltage/ampacity table)",
                         ),
                         ..Default::default()
                     },
@@ -1257,6 +1293,7 @@ mod duration_seconds {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hares_types::{BusbarRule, ElectricalStandard, ServicePhase};
     use std::path::PathBuf;
 
     #[test]
@@ -1752,6 +1789,7 @@ voltage_pu = 0.96
             GridServiceConfig {
                 frequency_hz: 50.0,
                 voltage_pu: 0.96,
+                service: None,
             }
         );
         let serialized = cfg.to_toml().expect("serialize the config");
@@ -1804,6 +1842,7 @@ voltage_pu = 0.96
                 cfg.grid = GridServiceConfig {
                     frequency_hz,
                     voltage_pu,
+                    service: None,
                 };
                 cfg.validate().unwrap_or_else(|err| {
                     panic!("{frequency_hz} Hz at {voltage_pu} pu is in contract: {err}")
@@ -1875,6 +1914,156 @@ frequency_hz = 58.0
                 "the error names the required band ({invalid}): {message}"
             );
         }
+    }
+
+    #[test]
+    fn grid_service_resolves_an_undeclared_service_to_split_phase() {
+        let cfg = SimulationConfig::from_toml(
+            "start_time = \"2024-01-01T00:00:00+00:00\"\nduration = 3600",
+        )
+        .expect("a config without a service");
+        assert_eq!(cfg.grid.service, None);
+        assert_eq!(
+            cfg.grid.resolved_service(),
+            ElectricalService::north_america_split_phase(),
+            "an undeclared service resolves to the North American split-phase default"
+        );
+    }
+
+    #[test]
+    fn grid_service_default_serialization_omits_the_service() {
+        let cfg = SimulationConfig::from_toml(
+            "start_time = \"2024-01-01T00:00:00+00:00\"\nduration = 3600",
+        )
+        .expect("minimal config");
+        let serialized = cfg.to_toml().expect("serialize");
+        assert!(
+            !serialized.contains("service"),
+            "an undeclared service must not serialize: {serialized}"
+        );
+    }
+
+    #[test]
+    fn grid_service_parses_a_preset_name_and_round_trips() {
+        let toml = r#"
+start_time = "2024-01-01T00:00:00+00:00"
+duration = 3600
+
+[grid]
+frequency_hz = 50.0
+voltage_pu = 0.96
+service = "iec_three_phase_400v"
+"#;
+        let cfg = SimulationConfig::from_toml(toml).expect("a preset service parses");
+        assert_eq!(
+            cfg.grid.service,
+            Some(ElectricalService::iec_three_phase_400v())
+        );
+        assert_eq!(
+            cfg.grid.resolved_service(),
+            ElectricalService::iec_three_phase_400v()
+        );
+        let serialized = cfg.to_toml().expect("serialize");
+        assert!(
+            serialized.contains("service = \"iec_three_phase_400v\""),
+            "a preset service serializes back to its name: {serialized}"
+        );
+        let round_tripped = SimulationConfig::from_toml(&serialized).expect("re-parse");
+        assert_eq!(round_tripped.grid, cfg.grid);
+    }
+
+    #[test]
+    fn grid_service_parses_an_explicit_table_and_round_trips() {
+        let toml = r#"
+start_time = "2024-01-01T00:00:00+00:00"
+duration = 3600
+
+[grid]
+frequency_hz = 50.0
+service = { phase = "three_phase_wye", line_to_neutral_v = 240.0, line_to_line_v = 415.0, standard = "iec", busbar_rule = "iec_load_side_summation", main_breaker_a = 63, busbar_rating_a = 100 }
+"#;
+        let cfg = SimulationConfig::from_toml(toml).expect("an explicit service parses");
+        let service = cfg.grid.service.expect("the table sets a service");
+        assert_eq!(service.phase, ServicePhase::ThreePhaseWye);
+        assert_eq!(service.line_to_neutral_v, 240.0);
+        assert_eq!(service.line_to_line_v, Some(415.0));
+        assert_eq!(service.standard, ElectricalStandard::Iec);
+        assert_eq!(service.busbar_rule, BusbarRule::IecLoadSideSummation);
+        assert_eq!(service.main_breaker_a, Some(63));
+        assert_eq!(service.busbar_rating_a, Some(100));
+        let serialized = cfg.to_toml().expect("serialize");
+        let round_tripped = SimulationConfig::from_toml(&serialized).expect("re-parse");
+        assert_eq!(round_tripped.grid, cfg.grid);
+    }
+
+    #[test]
+    fn grid_service_rejects_an_unknown_preset_name() {
+        let toml = r#"
+start_time = "2024-01-01T00:00:00+00:00"
+duration = 3600
+
+[grid]
+service = "european_230v"
+"#;
+        let err = SimulationConfig::from_toml(toml).expect_err("an unknown preset fails closed");
+        let message = err.to_string();
+        assert!(
+            message.contains("european_230v"),
+            "the error names the rejected value: {message}"
+        );
+    }
+
+    #[test]
+    fn grid_service_rejects_an_unknown_explicit_table_key() {
+        let toml = r#"
+start_time = "2024-01-01T00:00:00+00:00"
+duration = 3600
+
+[grid]
+service = { line_to_neutral_v = 230.0, standard = "iec", phase_count = 3 }
+"#;
+        let err =
+            SimulationConfig::from_toml(toml).expect_err("an unknown service key fails closed");
+        assert!(
+            err.to_string().contains("phase_count"),
+            "the error names the unknown key: {err}"
+        );
+    }
+
+    #[test]
+    fn grid_service_validation_fails_closed_on_an_invalid_service() {
+        let base = SimulationConfig::from_toml(
+            "start_time = \"2024-01-01T00:00:00+00:00\"\nduration = 3600",
+        )
+        .expect("base config");
+        let mut cfg = base.clone();
+        cfg.grid.service = Some(ElectricalService {
+            line_to_line_v: Some(230.0),
+            ..ElectricalService::north_america_split_phase()
+        });
+        let err = cfg
+            .validate()
+            .expect_err("a split-phase line-to-line outside 1% must fail");
+        assert!(
+            err.to_string().contains("line_to_line_v"),
+            "the error names the violated field: {err}"
+        );
+    }
+
+    #[test]
+    fn grid_service_schema_describes_a_sample_service() {
+        let grid = <SimulationConfig as hares_types::DescribeFields>::fields()
+            .into_iter()
+            .find(|field| field.name == "grid")
+            .expect("the input schema describes the grid service");
+        assert_eq!(grid.value_type, hares_types::ValueType::Object);
+        assert_eq!(
+            grid.default["service"],
+            serde_json::json!("north_america_split_phase"),
+            "the schema's grid sample carries a sample electrical service"
+        );
+        assert_eq!(grid.default["frequency_hz"], serde_json::json!(60.0));
+        assert_eq!(grid.default["voltage_pu"], serde_json::json!(1.0));
     }
 
     #[test]

@@ -10,6 +10,9 @@ composition-resolved and post-autosize stage tables, and stepping a built
 ``Dwelling``.
 """
 
+# The negative constructor calls below must need their narrow suppressions.
+# pyright: reportUnnecessaryTypeIgnoreComment=true
+
 from __future__ import annotations
 
 from typing import Any
@@ -23,6 +26,8 @@ from hares import (
     ASHPCooler,
     ASHPHeater,
     DwellingBlueprint,
+    ElectricBoiler,
+    ElectricFurnace,
     EndUse,
     HvacCurveSet,
     HvacRating,
@@ -701,3 +706,163 @@ class TestEndToEnd:
         post_table = dw.hvac_stage_table("MSHP Cooler")
         assert post_table is not None
         assert post_table.get("curves") == custom
+
+
+class TestSecondaryMotorPf:
+    """The keyword-only ``secondary_pf`` override across the 8 applicable
+    HVAC classes: the getter round-trips it, and construction fails closed on
+    an inapplicable component, an out-of-range value, or an unknown key."""
+
+    def test_fan_override_round_trips_on_fan_only_classes(self) -> None:
+        for factory in (
+            AirConditioner,
+            RoomAC,
+            ASHPHeater,
+            ASHPCooler,
+            MSHPCooler,
+            MSHPHeater,
+        ):
+            unit = factory("Unit", autosize=True, secondary_pf={"fan": 0.5})
+            assert unit.secondary_pf == {"fan": 0.5}
+
+    def test_pump_override_round_trips_on_electric_boiler(self) -> None:
+        boiler = ElectricBoiler("Boiler", autosize=True, secondary_pf={"pump": 0.9})
+        assert boiler.secondary_pf == {"pump": 0.9}
+
+    def test_fan_override_round_trips_on_electric_furnace(self) -> None:
+        furnace = ElectricFurnace("Furnace", autosize=True, secondary_pf={"fan": 0.9})
+        assert furnace.secondary_pf == {"fan": 0.9}
+
+    def test_absent_override_reads_none(self) -> None:
+        assert AirConditioner("Unit", autosize=True).secondary_pf is None
+
+    def test_override_is_keyword_only_on_every_applicable_class(self) -> None:
+        import inspect
+
+        for name in (
+            "AirConditioner",
+            "RoomAC",
+            "ASHPHeater",
+            "ASHPCooler",
+            "MSHPHeater",
+            "MSHPCooler",
+            "ElectricFurnace",
+            "ElectricBoiler",
+        ):
+            parameter = inspect.signature(getattr(hares, name)).parameters["secondary_pf"]
+            assert parameter.kind is inspect.Parameter.KEYWORD_ONLY, name
+
+        with pytest.raises(TypeError):
+            ElectricBoiler(
+                "Boiler",
+                True,
+                1000.0,
+                1.0,
+                None,
+                None,
+                None,
+                None,
+                {"pump": 0.9},  # pyright: ignore[reportCallIssue]  # positional is invalid
+            )
+        with pytest.raises(TypeError):
+            ElectricFurnace(
+                "Furnace",
+                True,
+                1000.0,
+                1.0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                {"fan": 0.9},  # pyright: ignore[reportCallIssue]  # positional is invalid
+            )
+
+    @pytest.mark.parametrize(
+        ("factory_name", "override"),
+        [
+            ("AirConditioner", {"pump": 0.9}),
+            ("RoomAC", {"pump": 0.9}),
+            ("ASHPCooler", {"pump": 0.9}),
+            ("MSHPHeater", {"pump": 0.9}),
+            ("ElectricBoiler", {"fan": 0.9}),
+        ],
+        ids=[
+            "ac-pump",
+            "room-ac-pump",
+            "ashp-cooler-pump",
+            "mshp-heater-pump",
+            "boiler-fan",
+        ],
+    )
+    def test_inapplicable_component_is_rejected(self, factory_name, override) -> None:
+        factory: Any = getattr(hares, factory_name)
+        with pytest.raises(ValueError, match="secondary_pf"):
+            factory("Unit", autosize=True, secondary_pf=override)
+
+    @pytest.mark.parametrize(
+        "override",
+        [
+            {"fan": 0.0},
+            {"fan": -0.1},
+            {"fan": 1.5},
+            {"fan": float("nan")},
+            {"fan": float("inf")},
+        ],
+        ids=["zero", "negative", "above-one", "nan", "infinite"],
+    )
+    def test_out_of_range_value_is_rejected(self, override) -> None:
+        # A finite out-of-range value is rejected by the config validator; a
+        # non-finite value is rejected at the Python-to-JSON boundary. Both
+        # fail closed with a clear message.
+        with pytest.raises(ValueError, match="secondary_pf|non-finite"):
+            AirConditioner("Unit", autosize=True, secondary_pf=override)
+
+    def test_unknown_nested_key_is_rejected(self) -> None:
+        override: Any = {"fan": 0.5, "bogus": 1}
+        with pytest.raises(ValueError, match="secondary_pf"):
+            AirConditioner("Unit", autosize=True, secondary_pf=override)
+
+    def test_programmatic_autosized_rating_reaches_runtime_reactive_power(self) -> None:
+        from hares import ControlSignal
+
+        def run(secondary_pf: Any) -> tuple[float, float]:
+            bp = _replace_hvac(
+                _blueprint(
+                    duration_s=600,
+                    start_time="2019-07-15T12:00:00",
+                ),
+                cooling=AirConditioner(
+                    "Programmatic AC",
+                    autosize=True,
+                    rating=SEER_RATING,
+                    secondary_pf=secondary_pf,
+                ),
+            )
+            dw = bp.build()
+            dw.initialize()
+            dw.apply_control(
+                "Programmatic AC",
+                ControlSignal.thermal_setpoint(heat_c=15.0, cool_c=18.0),
+            )
+            equipment = next(
+                eq for eq in dw.equipment() if eq.name == "Programmatic AC"
+            )
+            for _ in range(10):
+                dw.step()
+                equipment = next(
+                    eq for eq in dw.equipment() if eq.name == "Programmatic AC"
+                )
+                if equipment.telemetry()["compressor_kw"] > 0.0:
+                    break
+            assert equipment.telemetry()["compressor_kw"] > 0.0
+            output = equipment.core_output
+            assert output.electric_w is not None
+            assert output.reactive_power_var is not None
+            return output.electric_w, output.reactive_power_var
+
+        baseline_p, baseline_q = run(None)
+        overridden_p, overridden_q = run({"fan": 0.5})
+
+        assert overridden_p == baseline_p
+        assert overridden_q > baseline_q

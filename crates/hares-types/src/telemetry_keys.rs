@@ -599,9 +599,9 @@ pub const PV_LUT_NN_FALLBACK_COUNT: &str = "pv_lut_nn_fallback_count";
 /// scope: internal
 pub const Q_SOURCE: &str = "q_source";
 
-// ── IEEE 1547 DER response ─────────────────────────────────────────────────
+// ── DER grid-code response ─────────────────────────────────────────────────
 
-/// The DER inverter's IEEE 1547 trip state: 0.0 = online, 1.0 = tripped.
+/// The DER inverter's grid-code trip state: 0.0 = online, 1.0 = tripped.
 /// A tripped inverter ceases to energize: no active power, no vars.
 ///
 /// scope: internal
@@ -644,7 +644,7 @@ pub const DER1547_ENTER_SERVICE_S: &str = "der1547_enter_service_s";
 /// scope: internal
 pub const DER1547_FW_ADJ_PU: &str = "der1547_fw_adj_pu";
 
-/// Cumulative count of grid excursions this DER saw while no IEEE 1547
+/// Cumulative count of grid excursions this DER saw while no grid-code
 /// trip tables were configured: the counted-event surface behind the
 /// run's first warning. 0.0 when the layer is configured.
 ///

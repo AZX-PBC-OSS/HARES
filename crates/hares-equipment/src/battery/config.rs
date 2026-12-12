@@ -88,10 +88,12 @@ pub struct BatteryConfig {
     #[serde(default)]
     pub min_dwell_steps: usize,
 
-    /// The inverter's IEEE 1547-2018 response: the assigned
-    /// abnormal-performance category's default trip tables, the
-    /// frequency-droop (frequency-Watt) parameters and the enter-service
-    /// criteria, operator-settable per parameter. `None` (the default)
+    /// The inverter's grid-code response: a named `grid_code` (IEEE
+    /// 1547 categories I/II/III, EN 50549-1, AS/NZS 4777.2 Region A,
+    /// IEC 61727) or `custom`, or the legacy `category`, whose default
+    /// trip tables, frequency-droop (frequency-Watt) parameters and
+    /// enter-service criteria govern, operator-settable per parameter.
+    /// `None` (the default)
     /// leaves the layer unconfigured: the inverter behaves as the
     /// pre-1547 model did and the run's first grid excursion is warned
     /// with the excursion counted in `der1547_unconfigured_excursions`
@@ -505,9 +507,10 @@ impl hares_types::DescribeFields for BatteryConfig {
                 "der_1547",
                 hares_types::FieldMeta {
                     description: Some(
-                        "the inverter's IEEE 1547-2018 response: the assigned \
-                         abnormal-performance category (I, II or III) whose \
-                         default trip, frequency-droop and enter-service \
+                        "the inverter's grid-code response: a named profile \
+                         (IEEE 1547 categories I/II/III, EN 50549-1, \
+                         AS/NZS 4777.2 Region A, IEC 61727) or `custom`, \
+                         whose trip, frequency-Watt and enter-service \
                          settings govern, plus optional per-parameter \
                          overrides; absent means unconfigured (the pre-1547 \
                          behavior, excursions warned once and counted); the \

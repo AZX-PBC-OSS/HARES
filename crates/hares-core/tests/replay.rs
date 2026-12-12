@@ -7,7 +7,9 @@
 
 use std::path::{Path, PathBuf};
 
-use arrow::array::Array;
+#[path = "../../../tests/support/replay_assertions.rs"]
+mod replay_assertions;
+
 use arrow::record_batch::RecordBatch;
 use hares_core::replay;
 use hares_core::{Dwelling, DwellingConfig, DwellingSettings, RunResult, derive_dwelling_rng, rng};
@@ -97,63 +99,63 @@ fn run(config: DwellingConfig) -> std::sync::Arc<RunResult> {
         .expect("the run completes")
 }
 
-fn memory_batches(result: &RunResult) -> Vec<RecordBatch> {
-    result
-        .reports
-        .iter()
-        .flat_map(|report| report.batches().to_vec())
-        .collect()
-}
+use replay_assertions::{
+    assert_batches_bitwise_equal, assert_metrics_bitwise_equal, assert_runs_bitwise_equal,
+    memory_batches,
+};
 
-/// Every column of every batch compared bitwise: float64 columns by their
-/// bit patterns, every other column by its bytes.
-fn assert_batches_bitwise_equal(a: &[RecordBatch], b: &[RecordBatch], context: &str) {
-    assert_eq!(a.len(), b.len(), "{context}: the same batch count");
-    for (index, (left, right)) in a.iter().zip(b.iter()).enumerate() {
-        assert_eq!(
-            left.schema().fields(),
-            right.schema().fields(),
-            "{context}: batch {index} schemas"
-        );
-        for (column, (l, r)) in left.columns().iter().zip(right.columns()).enumerate() {
-            let name = left.schema().field(column).name().to_string();
-            match (
-                l.as_any().downcast_ref::<arrow::array::Float64Array>(),
-                r.as_any().downcast_ref::<arrow::array::Float64Array>(),
-            ) {
-                (Some(l), Some(r)) => {
-                    assert_eq!(l.len(), r.len(), "{context}: {name} length");
-                    for row in 0..l.len() {
-                        let lv = if l.is_null(row) {
-                            None
-                        } else {
-                            Some(l.value(row).to_bits())
-                        };
-                        let rv = if r.is_null(row) {
-                            None
-                        } else {
-                            Some(r.value(row).to_bits())
-                        };
-                        assert_eq!(lv, rv, "{context}: {name} row {row}");
-                    }
-                }
-                _ => {
-                    assert_eq!(l, r, "{context}: {name} values");
-                }
-            }
-        }
-    }
-}
+/// Metric equality alone cannot witness a bit-identical replay: signed zero
+/// compares equal under `PartialEq` despite carrying different IEEE-754 bits.
+#[test]
+fn replay_metric_comparison_distinguishes_signed_zero() {
+    use hares_output::metrics::{
+        EfficiencyMetrics, GridInteractionMetrics, PeakPowerKw, Reliability, RollingPeakKw,
+        SimulationCoverage, TotalEnergyKwh,
+    };
 
-fn assert_runs_bitwise_equal(original: &RunResult, replayed: &RunResult, context: &str) {
-    assert_batches_bitwise_equal(
-        &memory_batches(original),
-        &memory_batches(replayed),
-        &format!("{context}: the reports on bits"),
-    );
-    assert_eq!(
-        original.metrics, replayed.metrics,
-        "{context}: the metrics on bits"
+    let original = Some(hares_core::RunMetrics {
+        total_energy_kwh: TotalEnergyKwh {
+            net_energy_kwh: 0.0,
+            gross_consumption_kwh: 0.0,
+            gross_pv_generation_kwh: 0.0,
+            per_end_use: std::collections::BTreeMap::new(),
+            duration_hours: 0.0,
+        },
+        peak_power_kw: PeakPowerKw {
+            per_end_use: std::collections::BTreeMap::new(),
+            rolling: RollingPeakKw {
+                peak_15min_kw: 0.0,
+                peak_30min_kw: 0.0,
+                peak_60min_kw: 0.0,
+            },
+        },
+        comfort_hours: None,
+        unmet_load_hours: None,
+        renewable_energy_fraction: None,
+        grid_interaction_metrics: GridInteractionMetrics {
+            peak_import_kw: 0.0,
+            peak_export_kw: 0.0,
+        },
+        envelope_loads_kwh: None,
+        efficiency: EfficiencyMetrics::default(),
+        rows_with_partial_setpoint_data_fraction: None,
+        simulation_duration_hours: 0.0,
+        coverage: SimulationCoverage::PartialYear,
+        nan_step_count: 0,
+        metrics_reliability: Reliability::Reliable,
+        gas_energy: None,
+    });
+    let replayed = original.clone().map(|mut metrics| {
+        metrics.simulation_duration_hours = -0.0;
+        metrics
+    });
+
+    let comparison = std::panic::catch_unwind(|| {
+        assert_metrics_bitwise_equal(&original, &replayed, "signed-zero witness");
+    });
+    assert!(
+        comparison.is_err(),
+        "the replay metric comparison must reject different float bits"
     );
 }
 
@@ -401,6 +403,7 @@ fn replay_manifest_round_trips_the_declared_grid_service() {
     config.settings.sim_config.grid = GridServiceConfig {
         frequency_hz: 50.0,
         voltage_pu: 0.96,
+        service: Some(hares_input::ElectricalService::iec_three_phase_400v()),
     };
     let original = run(config);
 
@@ -416,6 +419,7 @@ fn replay_manifest_round_trips_the_declared_grid_service() {
         GridServiceConfig {
             frequency_hz: 50.0,
             voltage_pu: 0.96,
+            service: Some(hares_input::ElectricalService::iec_three_phase_400v()),
         },
         "the declared grid service round-trips through replay.toml"
     );
@@ -526,6 +530,81 @@ destination = "memory"
         .simulate()
         .expect("the replay runs");
     assert_runs_bitwise_equal(&original, &result, "text-weather replay vs original");
+}
+
+/// `replay_round_trips_zip_class_overrides`: a run whose defaults carried a
+/// class-level ZIP override exports and replays bitwise. The generated
+/// `zip_parameters.toml` replacement is stored in the export, recorded in
+/// the run's defaults provenance, and the replayed frames and metrics equal
+/// the original's on bits with no replay blocker.
+#[test]
+fn replay_round_trips_zip_class_overrides() {
+    use hares_input::{ParsedDefaults, ZipOverride};
+    use std::collections::BTreeMap;
+
+    let inputs = tempfile::tempdir().expect("the inputs directory");
+    let mut config = consumer_shape_config(inputs.path(), 4 * 3600, false);
+
+    // Merge the override onto the consumer shape's own defaults source, so
+    // its envelope replacement survives alongside the generated ZIP one.
+    let parsed = ParsedDefaults::parse(&config.defaults).expect("the consumer defaults load");
+    let overrides = BTreeMap::from([(
+        "Indoor Lighting".to_string(),
+        ZipOverride {
+            zp: Some(0.5),
+            ip: Some(0.5),
+            pp: Some(0.0),
+            pf: Some(0.9),
+            ..ZipOverride::default()
+        },
+    )]);
+    let overridden = parsed
+        .with_zip_overrides(&overrides)
+        .expect("the ZIP override applies");
+    config.defaults = overridden.record().clone();
+
+    let original = run(config);
+
+    let export = tempfile::tempdir().expect("the export directory");
+    original
+        .export_replay(export.path())
+        .expect("the export writes");
+    assert!(
+        exported_file(export.path(), "defaults/zip_parameters.toml").is_file(),
+        "the generated ZIP replacement is stored in the export"
+    );
+
+    let inputs = original
+        .provenance
+        .inputs
+        .as_ref()
+        .expect("the run records its inputs");
+    let replaced: Vec<&str> = inputs
+        .defaults_replacements
+        .iter()
+        .map(|(relative, _)| relative.as_str())
+        .collect();
+    assert!(
+        replaced.contains(&"zip_parameters.toml"),
+        "the ZIP replacement is recorded in the defaults provenance: {replaced:?}"
+    );
+
+    let replayed = replay::load(export.path(), &repo_root().join("python/hares/defaults"))
+        .expect("the export loads");
+    let result = replayed
+        .build()
+        .expect("the replay builds")
+        .simulate()
+        .expect("the replay runs");
+    assert_runs_bitwise_equal(&original, &result, "ZIP override replay vs original");
+    assert_eq!(
+        original.warnings, result.warnings,
+        "ZIP override replay vs original: the warnings round-trip"
+    );
+    assert_eq!(
+        original.warnings_dropped, result.warnings_dropped,
+        "ZIP override replay vs original: the dropped-warning count round-trips"
+    );
 }
 
 /// `replay_with_attached_tariff_reproduces_billing`: the run with

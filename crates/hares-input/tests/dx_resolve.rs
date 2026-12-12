@@ -8,6 +8,7 @@
 use std::path::Path;
 
 use hares_equipment::hvac::cooling_config::{CentralAirConditionerConfig, RoomAcConfig};
+use hares_equipment::hvac::heating_config::{ElectricBoilerConfig, ElectricFurnaceConfig};
 use hares_input::{
     DefaultsStore, EquipmentSpec,
     hpxml::{
@@ -1345,5 +1346,152 @@ fn measured_scalar_eir_wins_over_seasonal_rating_across_dx_classes() {
             expected_stages,
             "{name} stage count"
         );
+    }
+}
+
+/// A caller-declared `secondary_pf` reaches the rebuilt typed config through
+/// the composition-time resolver, so a rated or DX-extended unit never drops
+/// the override during the typed-config rebuild.
+#[test]
+fn secondary_pf_survives_dx_typed_config_rebuild() {
+    let defaults = repo_defaults();
+    let mut params = Map::new();
+    params.insert("cooling_capacity_w".to_string(), json!(24_000.0));
+    params.insert("efficiency_seer".to_string(), json!(16.0));
+    params.insert("secondary_pf".to_string(), json!({"fan": 0.5}));
+    let mut spec = dx_spec("Air Conditioner", params);
+
+    resolve_dx_spec_with_defaults(&mut spec, &defaults, &mut Vec::new())
+        .expect("the AC with a secondary_pf override resolves");
+
+    let cfg: CentralAirConditionerConfig = typed(&spec);
+    let pf = cfg
+        .secondary_pf
+        .expect("the rebuilt typed config keeps secondary_pf");
+    assert_eq!(pf.fan, Some(0.5));
+    assert_eq!(pf.pump, None);
+}
+
+/// A malformed `secondary_pf` payload fails closed during the rebuild rather
+/// than being silently dropped.
+#[test]
+fn secondary_pf_malformed_dx_rebuild_fails_closed() {
+    let defaults = repo_defaults();
+    let mut params = Map::new();
+    params.insert("cooling_capacity_w".to_string(), json!(24_000.0));
+    params.insert("efficiency_seer".to_string(), json!(16.0));
+    params.insert(
+        "secondary_pf".to_string(),
+        json!({"fan": 0.5, "not_a_component": 0.9}),
+    );
+    let mut spec = dx_spec("Air Conditioner", params);
+
+    let err = resolve_dx_spec_with_defaults(&mut spec, &defaults, &mut Vec::new())
+        .expect_err("an unknown nested key fails closed");
+    assert!(err.to_string().contains("secondary_pf"), "{err}");
+}
+
+/// The electric furnace and electric boiler builders carry their fan and pump
+/// overrides through `rebuild_hvac_typed_config`, the autosize rebuild seam.
+#[test]
+fn secondary_pf_rebuild_reaches_furnace_and_boiler_builders() {
+    let params = Map::from_iter([
+        ("heating_capacity_w".to_string(), json!(10_000.0)),
+        ("heating_efficiency".to_string(), json!(1.0)),
+        ("secondary_pf".to_string(), json!({"fan": 0.5})),
+    ]);
+    let rebuilt = rebuild_hvac_typed_config("Electric Furnace", &params, &DuctDseParams::default())
+        .expect("the electric furnace rebuilds with secondary_pf");
+    let cfg: ElectricFurnaceConfig = rebuilt.typed().expect("typed furnace");
+    assert_eq!(cfg.secondary_pf.and_then(|pf| pf.fan), Some(0.5));
+
+    let params = Map::from_iter([
+        ("heating_capacity_w".to_string(), json!(10_000.0)),
+        ("heating_efficiency".to_string(), json!(1.0)),
+        ("secondary_pf".to_string(), json!({"pump": 0.5})),
+    ]);
+    let rebuilt = rebuild_hvac_typed_config("Electric Boiler", &params, &DuctDseParams::default())
+        .expect("the electric boiler rebuilds with secondary_pf");
+    let cfg: ElectricBoilerConfig = rebuilt.typed().expect("typed boiler");
+    assert_eq!(cfg.secondary_pf.and_then(|pf| pf.pump), Some(0.5));
+}
+
+/// A secondary PF already present on the typed payload survives a rating-driven
+/// rebuild even when the raw parameter bag does not duplicate it. This is the
+/// state after a spec-level typed override lands on an existing config.
+#[test]
+fn secondary_pf_on_existing_typed_config_survives_rating_rebuild() {
+    let defaults = repo_defaults();
+    let config: CentralAirConditionerConfig = serde_json::from_value(json!({
+        "capacity_w": 24_000.0,
+        "eir": 0.22,
+        "secondary_pf": {"fan": 0.5},
+        "zone_id": 1,
+    }))
+    .expect("AC config with secondary PF deserializes");
+    let mut params = Map::new();
+    params.insert("cooling_capacity_w".to_string(), json!(24_000.0));
+    params.insert("rating".to_string(), json!({"kind": "SEER", "value": 16.0}));
+    let mut spec = dx_spec("Air Conditioner", params);
+    spec.typed_config = Some(
+        hares_equipment::EquipmentConfig::from_typed(
+            "AC".to_string(),
+            "Air Conditioner".to_string(),
+            config,
+        )
+        .expect("the typed config builds"),
+    );
+
+    resolve_dx_spec_with_defaults(&mut spec, &defaults, &mut Vec::new())
+        .expect("the rated typed AC resolves");
+
+    let cfg: CentralAirConditionerConfig = typed(&spec);
+    assert_eq!(
+        cfg.secondary_pf.and_then(|pf| pf.fan),
+        Some(0.5),
+        "the rebuild must retain the typed payload's secondary PF"
+    );
+}
+
+/// The room AC and heat-pump rebuilders use the same strict parameter helper,
+/// including every source variant those builders serve.
+#[test]
+fn secondary_pf_rebuild_reaches_room_ac_and_heat_pump_builders() {
+    let secondary = json!({"fan": 0.5});
+    let room_params = Map::from_iter([
+        ("cooling_capacity_w".to_string(), json!(10_000.0)),
+        ("eir".to_string(), json!(0.3)),
+        ("secondary_pf".to_string(), secondary.clone()),
+    ]);
+    let rebuilt = rebuild_hvac_typed_config("Room AC", &room_params, &DuctDseParams::default())
+        .expect("the room AC rebuilds with secondary_pf");
+    let cfg: RoomAcConfig = rebuilt.typed().expect("typed room AC");
+    assert_eq!(cfg.secondary_pf.and_then(|pf| pf.fan), Some(0.5));
+
+    for name in ["ASHP Heater", "MSHP Heater", "GSHP Heater", "WSHP Heater"] {
+        let params = Map::from_iter([
+            ("heating_capacity_w".to_string(), json!(10_000.0)),
+            ("heating_eir".to_string(), json!(0.3)),
+            ("backup_capacity_w".to_string(), json!(5_000.0)),
+            ("secondary_pf".to_string(), secondary.clone()),
+        ]);
+        let rebuilt = rebuild_hvac_typed_config(name, &params, &DuctDseParams::default())
+            .unwrap_or_else(|err| panic!("{name} rebuilds with secondary_pf: {err}"));
+        let cfg: hares_equipment::HeatPumpHeaterConfig =
+            rebuilt.typed().expect("typed heat-pump heater");
+        assert_eq!(cfg.common.secondary_pf.and_then(|pf| pf.fan), Some(0.5));
+    }
+
+    for name in ["ASHP Cooler", "MSHP Cooler", "GSHP Cooler", "WSHP Cooler"] {
+        let params = Map::from_iter([
+            ("cooling_capacity_w".to_string(), json!(10_000.0)),
+            ("cooling_eir".to_string(), json!(0.3)),
+            ("secondary_pf".to_string(), secondary.clone()),
+        ]);
+        let rebuilt = rebuild_hvac_typed_config(name, &params, &DuctDseParams::default())
+            .unwrap_or_else(|err| panic!("{name} rebuilds with secondary_pf: {err}"));
+        let cfg: hares_equipment::HeatPumpCoolerConfig =
+            rebuilt.typed().expect("typed heat-pump cooler");
+        assert_eq!(cfg.common.secondary_pf.and_then(|pf| pf.fan), Some(0.5));
     }
 }

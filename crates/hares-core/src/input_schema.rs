@@ -370,6 +370,51 @@ mod tests {
         );
     }
 
+    /// A valid non-empty nested `secondary_pf` override is accepted by the
+    /// merge on every applicable config, while an unknown nested key is
+    /// rejected. The merge is the composition path a TOML or JSON override
+    /// takes, so this pins the nested-object schema the applicable configs
+    /// publish.
+    #[test]
+    fn nested_secondary_pf_overrides_are_accepted_and_invalid_ones_rejected() {
+        use serde_json::json;
+        for (class, valid) in [
+            ("Air Conditioner", json!({"fan": 0.9})),
+            ("Room AC", json!({"fan": 0.9})),
+            ("ASHP Heater", json!({"fan": 0.9})),
+            ("ASHP Cooler", json!({"fan": 0.9})),
+            ("MSHP Heater", json!({"fan": 0.9})),
+            ("MSHP Cooler", json!({"fan": 0.9})),
+            ("Electric Furnace", json!({"fan": 0.9})),
+            ("Electric Boiler", json!({"pump": 0.9})),
+        ] {
+            let spec =
+                sample_spec(class).unwrap_or_else(|| panic!("class '{class}' builds a sample"));
+
+            let accepted = json!({ class: {"secondary_pf": valid.clone()} });
+            let merged = crate::dwelling::conversions::merged_equipment_config(&spec, &accepted)
+                .unwrap_or_else(|err| {
+                    panic!("class '{class}': a valid secondary_pf override is accepted: {err}")
+                });
+            let hares_equipment::ConfigPayload::Typed { data, .. } = &merged.payload else {
+                panic!("class '{class}': the merged config stays typed");
+            };
+            assert_eq!(
+                data.get("secondary_pf"),
+                Some(&valid),
+                "class '{class}': the accepted override reaches the merged typed config"
+            );
+
+            let unknown = json!({ class: {"secondary_pf": {"not_a_component": 0.9}} });
+            let err = crate::dwelling::conversions::merged_equipment_config(&spec, &unknown)
+                .expect_err("an unknown nested key is rejected");
+            assert!(
+                err.to_string().contains("not_a_component"),
+                "class '{class}': the unknown-key rejection names the key: {err}"
+            );
+        }
+    }
+
     /// The schema's override classes are the equipment registry's names
     /// plus the reserved `envelope` key.
     #[test]
@@ -430,6 +475,53 @@ mod tests {
         assert!(
             err.to_string().contains("opaque_r_scale") && err.to_string().contains("(0, 10]"),
             "the rejection names the field and the bounds: {err}"
+        );
+    }
+
+    /// A valid nested `branch_circuit` override is accepted by the merge on
+    /// the resistance water heater, while an unknown nested key and a missing
+    /// breaker rating are rejected. The merge is the composition path a TOML
+    /// or JSON override takes, so this pins the nested-object schema the
+    /// config publishes.
+    #[test]
+    fn nested_branch_circuit_overrides_are_accepted_and_invalid_ones_rejected() {
+        use serde_json::json;
+        let class = "Electric Resistance Water Heater";
+        let spec = sample_spec(class).unwrap_or_else(|| panic!("class '{class}' builds a sample"));
+
+        let accepted = json!({ class: {"branch_circuit": {
+            "voltage_v": 240.0,
+            "breaker_a": 30,
+            "phase_count": 1,
+            "continuous_derate": 0.8,
+        }}});
+        let merged = crate::dwelling::conversions::merged_equipment_config(&spec, &accepted)
+            .unwrap_or_else(|err| {
+                panic!("class '{class}': a valid nested branch_circuit override is accepted: {err}")
+            });
+        let hares_equipment::ConfigPayload::Typed { data, .. } = &merged.payload else {
+            panic!("class '{class}': the merged config stays typed");
+        };
+        assert_eq!(
+            data.get("branch_circuit"),
+            accepted.get(class).and_then(|c| c.get("branch_circuit")),
+            "the accepted override reaches the merged typed config"
+        );
+
+        let unknown = json!({ class: {"branch_circuit": {"breaker_a": 30, "volts": 240.0}} });
+        let err = crate::dwelling::conversions::merged_equipment_config(&spec, &unknown)
+            .expect_err("an unknown nested key is rejected");
+        assert!(
+            err.to_string().contains("volts"),
+            "the unknown-key rejection names the key: {err}"
+        );
+
+        let missing_breaker = json!({ class: {"branch_circuit": {"voltage_v": 240.0}} });
+        let err = crate::dwelling::conversions::merged_equipment_config(&spec, &missing_breaker)
+            .expect_err("a missing breaker rating is rejected");
+        assert!(
+            err.to_string().contains("breaker_a"),
+            "the rejection names the missing key: {err}"
         );
     }
 

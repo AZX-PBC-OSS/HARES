@@ -366,3 +366,170 @@ class HvacStageTable(TypedDict):
     plf_cd: NotRequired[float]
     rating: NotRequired[HvacRating]
     autosize: bool
+
+
+# ---------------------------------------------------------------------------
+# DER grid-code configuration
+# ---------------------------------------------------------------------------
+
+GridCodeName = Literal[
+    "ieee_1547_cat_i",
+    "ieee_1547_cat_ii",
+    "ieee_1547_cat_iii",
+    "en_50549_1",
+    "as_nzs_4777_2_2020_a2_region_a",
+    "iec_61727",
+    "custom",
+]
+
+Der1547CategoryName = Literal["I", "II", "III"]
+
+DroopPowerReferenceName = Literal["rated_power", "frozen_power"]
+
+
+class Der1547Overrides(TypedDict):
+    """Operator overrides on a DER grid-code profile.
+
+    Every field names the standard parameter it overrides. A named profile
+    pins its nominal frequency and does not accept ``nominal_freq_hz``; a
+    profile whose response is fixed by the standard (AS/NZS 4777.2) or
+    disabled (IEC 61727) rejects the frequency-Watt parameters. An
+    out-of-range or non-finite value is a configuration error naming the
+    parameter.
+    """
+
+    uv1_v: NotRequired[float]
+    uv1_s: NotRequired[float]
+    uv2_v: NotRequired[float]
+    uv2_s: NotRequired[float]
+    ov1_v: NotRequired[float]
+    ov1_s: NotRequired[float]
+    ov2_v: NotRequired[float]
+    ov2_s: NotRequired[float]
+    nominal_freq_hz: NotRequired[float]
+    uf1_hz: NotRequired[float]
+    uf1_s: NotRequired[float]
+    uf2_hz: NotRequired[float]
+    uf2_s: NotRequired[float]
+    of1_hz: NotRequired[float]
+    of1_s: NotRequired[float]
+    of2_hz: NotRequired[float]
+    of2_s: NotRequired[float]
+    fw_db_of_hz: NotRequired[float]
+    fw_db_uf_hz: NotRequired[float]
+    fw_k_of: NotRequired[float]
+    fw_k_uf: NotRequired[float]
+    es_v_low_pu: NotRequired[float]
+    es_v_high_pu: NotRequired[float]
+    es_f_low_hz: NotRequired[float]
+    es_f_high_hz: NotRequired[float]
+    es_delay_s: NotRequired[float]
+    fw_of_ref: NotRequired[DroopPowerReferenceName]
+
+
+class Der1547Settings(TypedDict):
+    """A DER's grid-code response configuration.
+
+    Exactly one of ``category`` (the legacy IEEE 1547-2018
+    abnormal-performance category) or ``grid_code`` (a named profile, or
+    ``custom`` for a fully declared profile) must be set. ``overrides``
+    tunes the resolved profile; a named profile rejects
+    ``overrides.nominal_freq_hz``.
+    """
+
+    category: NotRequired[Der1547CategoryName]
+    grid_code: NotRequired[GridCodeName]
+    overrides: NotRequired[Der1547Overrides]
+
+
+# ---------------------------------------------------------------------------
+# Residential electrical service
+# ---------------------------------------------------------------------------
+
+ElectricalServiceName = Literal[
+    "north_america_split_phase",
+    "north_america_three_phase_208v",
+    "iec_single_phase_230v",
+    "iec_three_phase_400v",
+]
+
+ServicePhaseName = Literal["split_phase", "single_phase", "three_phase_wye"]
+
+ElectricalStandardName = Literal["nec", "iec"]
+
+BusbarRuleName = Literal[
+    "nec120_percent_opposite_ends",
+    "service_rated",
+    "iec_load_side_summation",
+]
+
+AmpacityStandardName = Literal["nec_residential", "iec60898_1"]
+
+
+class ElectricalService(TypedDict):
+    """An explicit electrical service table.
+
+    ``line_to_neutral_v`` and ``standard`` are required; ``phase`` defaults
+    to ``"split_phase"`` and ``busbar_rule`` to ``"service_rated"``.
+    ``line_to_line_v`` is absent for a two-wire single-phase service and
+    present otherwise. Unknown keys are rejected. A named preset string
+    (``ElectricalServiceName``) may be passed in place of this table.
+    """
+
+    line_to_neutral_v: float
+    standard: ElectricalStandardName
+    phase: NotRequired[ServicePhaseName]
+    line_to_line_v: NotRequired[float]
+    busbar_rule: NotRequired[BusbarRuleName]
+    main_breaker_a: NotRequired[int]
+    busbar_rating_a: NotRequired[int]
+
+
+class BranchCircuit(TypedDict):
+    """A resistance water heater's dedicated branch circuit.
+
+    ``breaker_a`` is required; ``voltage_v`` defaults to the resolved
+    service's phase voltage, ``phase_count`` to 3 on a three-phase wye
+    service and 1 otherwise, and ``continuous_derate`` to 0.80 on an NEC
+    service and 1.0 on an IEC service. Unknown keys are rejected.
+    """
+
+    breaker_a: int
+    voltage_v: NotRequired[float]
+    phase_count: NotRequired[Literal[1, 3]]
+    continuous_derate: NotRequired[float]
+
+
+class ZipOverride(TypedDict):
+    """A partial override of one equipment class's ZIP coefficients.
+
+    Every field is optional: a present field replaces the class's effective
+    value (including any earlier replacement), an absent one keeps it. The
+    merged row must still satisfy the ZIP invariants (``zp + ip + pp`` ≈ 1.0
+    and, when ``pf`` is nonzero,
+    ``zq + iq + pq`` ≈ 1.0), or the override is rejected. Unknown keys are
+    rejected.
+    """
+
+    zp: NotRequired[float]
+    ip: NotRequired[float]
+    pp: NotRequired[float]
+    zq: NotRequired[float]
+    iq: NotRequired[float]
+    pq: NotRequired[float]
+    pf: NotRequired[float]
+    v0: NotRequired[float]
+
+
+class SecondaryMotorPf(TypedDict):
+    """A secondary motor power-factor override.
+
+    ``fan`` retargets an indoor blower or condenser fan motor; ``pump``
+    retargets a hydronic or ground-loop circulation pump motor. Both are
+    optional; every present value must be finite and in ``(0.0, 1.0]``
+    (``1.0`` yields zero reactive power). Unknown keys are rejected, and a
+    component the equipment does not have is refused at construction.
+    """
+
+    fan: NotRequired[float]
+    pump: NotRequired[float]

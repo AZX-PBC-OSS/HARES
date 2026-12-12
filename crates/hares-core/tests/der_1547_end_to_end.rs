@@ -7,7 +7,7 @@
 //! The nominal-frequency-aware half runs the same layer on a declared 50 Hz
 //! service: a 50 Hz profile rides its own nominal, droops and trips around
 //! it, and reconnects inside its own enter-service window; unconfigured PV,
-//! Battery and EV watch the band scaled to the service; and a profile whose
+//! Battery and EV watch the 50 Hz continuous-operation band; and a profile whose
 //! nominal does not match the service fails closed at init for every class.
 
 use std::path::PathBuf;
@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use hares_core::actor::Actor;
 use hares_core::{Dwelling, DwellingConfig, DwellingSettings};
-use hares_equipment::der1547::Der1547Settings;
+use hares_equipment::der1547::{Der1547Settings, GridCode};
 use hares_equipment::ev::Ev;
 use hares_equipment::{Equipment, EquipmentConfig, EvConfig};
 use hares_input::{DefaultsSource, GridServiceConfig, InputSource, WeatherInput};
@@ -49,6 +49,7 @@ fn sim_config_on(frequency_hz: f64) -> hares_input::SimulationConfig {
     config.grid = GridServiceConfig {
         frequency_hz,
         voltage_pu: 1.0,
+        ..GridServiceConfig::default()
     };
     config
 }
@@ -60,6 +61,7 @@ fn sim_config_noon_on(frequency_hz: f64) -> hares_input::SimulationConfig {
     config.grid = GridServiceConfig {
         frequency_hz,
         voltage_pu: 1.0,
+        ..GridServiceConfig::default()
     };
     config
 }
@@ -523,11 +525,58 @@ fn configured_fifty_hz_pv_and_battery_ride_droop_trip_and_reconnect() {
     }
 }
 
-/// Unconfigured PV and Battery on a 50 Hz service watch the band scaled to
-/// the declared nominal: no excursion at 50.0 Hz, and one at each side just
-/// outside the exact [48.75, 51.0] Hz bounds.
+/// A named AS/NZS 4777.2 Region A profile attached through `grid_code` on a
+/// 50 Hz service: the single-stage under-frequency protection reports the
+/// stage-1 label (UF1, code 6, never UF2), and the V2G EV's export branch
+/// resolves the same profile under its energy-storage technology.
 #[test]
-fn unconfigured_pv_and_battery_watch_the_scaled_fifty_hz_band() {
+fn configured_as_nzs_grid_code_reports_stage_one_and_governs_the_ev_storage() {
+    let config = pv_battery_config_on(
+        sim_config_on(50.0),
+        json!({
+            "PV": {"der_1547": {"grid_code": "as_nzs_4777_2_2020_a2_region_a"}},
+            "Battery": {
+                "der_1547": {"grid_code": "as_nzs_4777_2_2020_a2_region_a"},
+                "bms_mode": "\"Manual\""
+            },
+        }),
+    );
+    let mut dwelling = Dwelling::from_config(config).expect("the grid code attaches");
+    dwelling.step().expect("the nominal step");
+    dwelling
+        .set_frequency(46.5)
+        .expect("46.5 Hz is in contract");
+    dwelling.step().expect("the under-frequency step");
+    for class in ["PV", "Battery"] {
+        let tel = equipment_telemetry(&dwelling, class);
+        assert_eq!(tel.get("der1547_tripped"), Some(1.0), "{class} trips");
+        assert_eq!(
+            tel.get("der1547_trip_reason"),
+            Some(6.0),
+            "{class} reports the single stage's UF1 label, never UF2"
+        );
+    }
+
+    // The EV's export branch resolves the grid code as an energy-storage
+    // inverter: the profile attaches and governs it at nominal.
+    let mut env = dwelling.latest_env().clone();
+    env.grid.frequency_hz = 50.0;
+    let ev_config = v2g_ev_config(Some(Der1547Settings::from_grid_code(
+        GridCode::AsNzs4777_2RegionA,
+    )));
+    let mut ev = Ev::new(ev_config.clone());
+    ev.init(&ev_config, &env)
+        .expect("the EV's energy-storage profile attaches");
+    discharge_step(&mut ev, &env);
+    assert_eq!(ev.telemetry().get("der1547_tripped"), Some(0.0));
+}
+
+/// Unconfigured PV and Battery on a 50 Hz service watch the primary-source
+/// continuous-operation band shared by EN 50549-1 and IEC 61727: no
+/// excursion at 50.0 Hz, and one just outside each exact [49.0, 51.0] Hz
+/// bound (including 48.75 Hz, the old proportional heuristic's edge).
+#[test]
+fn unconfigured_pv_and_battery_watch_the_fifty_hz_band() {
     let config = pv_battery_config_on(
         sim_config_on(50.0),
         json!({"Battery": {"bms_mode": "\"Manual\""}}),
@@ -543,17 +592,17 @@ fn unconfigured_pv_and_battery_watch_the_scaled_fifty_hz_band() {
         );
     }
 
-    // 48.74 Hz is just below the scaled 48.75 Hz bound.
+    // 48.99 Hz is just below the 49.0 Hz bound.
     dwelling
-        .set_frequency(48.74)
-        .expect("48.74 Hz is in contract");
+        .set_frequency(48.99)
+        .expect("48.99 Hz is in contract");
     dwelling.step().expect("the under-frequency step");
     for class in ["PV", "Battery"] {
         let tel = equipment_telemetry(&dwelling, class);
         assert_eq!(
             tel.get("der1547_unconfigured_excursions"),
             Some(1.0),
-            "{class} flags 48.74 Hz as an excursion"
+            "{class} flags 48.99 Hz as an excursion"
         );
     }
 
@@ -577,11 +626,11 @@ fn unconfigured_pv_and_battery_watch_the_scaled_fifty_hz_band() {
     }
 }
 
-/// An unconfigured V2G EV on a 50 Hz service watches the same scaled band:
-/// its export branch runs against the real dwelling environment, so the
-/// declared nominal reaches the EV's excursion detector.
+/// An unconfigured V2G EV on a 50 Hz service watches the same explicit
+/// band: its export branch runs against the real dwelling environment, so
+/// the declared nominal reaches the EV's excursion detector.
 #[test]
-fn an_unconfigured_v2g_ev_watches_the_scaled_fifty_hz_band() {
+fn an_unconfigured_v2g_ev_watches_the_fifty_hz_band() {
     let config = pv_battery_config_on(
         sim_config_on(50.0),
         json!({"Battery": {"bms_mode": "\"Manual\""}}),
@@ -602,12 +651,12 @@ fn an_unconfigured_v2g_ev_watches_the_scaled_fifty_hz_band() {
     );
 
     let mut low = env.clone();
-    low.grid.frequency_hz = 48.74;
+    low.grid.frequency_hz = 48.99;
     discharge_step(&mut ev, &low);
     assert_eq!(
         ev.telemetry().get("der1547_unconfigured_excursions"),
         Some(1.0),
-        "48.74 Hz is below the scaled 48.75 Hz bound"
+        "48.99 Hz is below the 49.0 Hz bound"
     );
 
     discharge_step(&mut ev, &env);
@@ -617,7 +666,7 @@ fn an_unconfigured_v2g_ev_watches_the_scaled_fifty_hz_band() {
     assert_eq!(
         ev.telemetry().get("der1547_unconfigured_excursions"),
         Some(2.0),
-        "51.01 Hz is above the scaled 51.0 Hz bound"
+        "51.01 Hz is above the 51.0 Hz bound"
     );
 }
 

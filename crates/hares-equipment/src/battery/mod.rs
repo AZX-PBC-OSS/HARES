@@ -39,7 +39,7 @@ pub use hares_types::BatteryLutType;
 // ---------------------------------------------------------------------------
 
 use crate::config::{KEY_ZONE_ID, constructor_equipment_id};
-use crate::der1547::{Der1547Controller, Der1547State};
+use crate::der1547::{Der1547Controller, Der1547State, Der1547Technology};
 #[cfg(test)]
 pub(crate) const KEY_CAPACITY_J: &str = "capacity_j";
 #[cfg(test)]
@@ -434,7 +434,7 @@ pub struct Battery {
     /// `island_source_available` even when charged and dischargeable.
     grid_forming: bool,
 
-    /// The inverter's IEEE 1547 controller, `Some` when the config carries
+    /// The inverter's grid-code controller, `Some` when the config carries
     /// a `der_1547` block. Its state rides the checkpoint. The layer
     /// governs grid-connected operation only.
     der1547: Option<Der1547Controller>,
@@ -1101,7 +1101,7 @@ impl Battery {
         self.min_dwell_steps = c.min_dwell_steps;
         self.grid_forming = c.grid_forming.unwrap_or(true);
 
-        // The IEEE 1547 layer: built from the config's `der_1547` block.
+        // The grid-code layer: built from the config's `der_1547` block.
         // The droop's per-unit base is the inverter's active-power rating
         // at unity power factor: the larger of the two dispatch limits.
         self.der1547 = match &c.der_1547 {
@@ -1109,6 +1109,7 @@ impl Battery {
                 let p_max_w = self.max_charge_w.max(self.max_discharge_w);
                 Some(Der1547Controller::new(
                     settings,
+                    Der1547Technology::EnergyStorage,
                     p_max_w,
                     &self.descriptor.name,
                     env.grid.nominal_frequency_hz,
@@ -1314,7 +1315,7 @@ impl Equipment for Battery {
             0.0
         };
 
-        // -- The configured IEEE 1547 layer (grid-connected surface) --
+        // -- The configured grid-code layer (grid-connected surface) --
         // The abnormal-condition trip tables, the frequency-droop
         // (frequency-Watt) function and the return-to-service delay apply
         // to the inverter's grid-connected interchange, in injection
@@ -1431,7 +1432,7 @@ impl Equipment for Battery {
                             bus_voltage_pu = v,
                             grid_frequency_hz = f,
                             "battery inverter has no der_1547 trip tables \
-                             configured: the IEEE 1547 voltage and frequency \
+                             configured: the grid-code voltage and frequency \
                              response layer is inactive and the inverter rides \
                              the excursion as a pinned source; configure \
                              `der_1547` to enable it"
@@ -1995,7 +1996,7 @@ impl Equipment for Battery {
         self.external_power_limit_w = cp.external_power_limit_w;
         self.q_setpoint_var = cp.q_setpoint_var;
         self.power_factor = cp.power_factor;
-        // The IEEE 1547 layer's run state: restored into the live
+        // The grid-code layer's run state: restored into the live
         // controller when the layer is configured (init_typed built it
         // from the config before load_state ran).
         self.der1547_unconfigured_excursions = cp.der1547_unconfigured_excursions;
@@ -2482,7 +2483,7 @@ fn battery_telemetry_fields() -> Vec<TelemetryField> {
         TelemetryField::code_code(
             tk::DER1547_TRIPPED,
             &["online", "tripped"],
-            "IEEE 1547 trip state: 0.0 = online, 1.0 = tripped (cease to \
+            "Grid-code trip state: 0.0 = online, 1.0 = tripped (cease to \
                  energize). Always 0.0 when no `der_1547` block is configured.",
         ),
         TelemetryField::code_code(
@@ -2493,18 +2494,18 @@ fn battery_telemetry_fields() -> Vec<TelemetryField> {
         TelemetryField::flow_mean(
             tk::DER1547_RIDE_THROUGH_S,
             hares_types::Unit::Second,
-            "Seconds accumulated in the governing IEEE 1547 trip band this \
+            "Seconds accumulated in the governing grid-code trip band this \
                  disturbance (the clearing-time window's position)",
         ),
         TelemetryField::flow_mean(
             tk::DER1547_ENTER_SERVICE_S,
             hares_types::Unit::Second,
-            "Seconds accumulated inside the IEEE 1547 enter-service windows \
+            "Seconds accumulated inside the grid-code enter-service windows \
                  while tripped (the return-to-service delay's position)",
         ),
         TelemetryField::ratio(
             tk::DER1547_FW_ADJ_PU,
-            "The IEEE 1547 frequency-droop adjustment, per unit of the \
+            "The grid-code frequency-droop adjustment, per unit of the \
                  inverter's active-power rating (negative = curtailed)",
         ),
         TelemetryField::running_total(
@@ -2709,7 +2710,8 @@ mod tests {
 
     fn cat2_settings() -> crate::der1547::Der1547Settings {
         crate::der1547::Der1547Settings {
-            category: crate::der1547::Der1547Category::CatII,
+            category: Some(crate::der1547::Der1547Category::CatII),
+            grid_code: None,
             overrides: None,
         }
     }
@@ -2934,6 +2936,52 @@ mod tests {
         assert!(
             (bat.telemetry().get(tk::DER1547_FW_ADJ_PU).unwrap_or(0.0) + 1.0 / 6.0).abs() < 1e-9,
             "the droop's published adjustment is -1/6 pu"
+        );
+        assert_eq!(bat.telemetry().get(tk::DER1547_TRIPPED), Some(0.0));
+    }
+
+    /// The AS/NZS storage profile reaches the battery through its production
+    /// dispatch path: discharge curtails to zero at the transition, then the
+    /// second stage commands charge toward the pack's configured floor.
+    #[test]
+    fn der1547_as_nzs_storage_response_governs_battery_discharge_and_charge() {
+        let settings = crate::der1547::Der1547Settings::from_grid_code(
+            crate::der1547::GridCode::AsNzs4777_2RegionA,
+        );
+        let config = battery_config_with_der1547(Some(settings));
+        let mut bat = Battery::new(config.clone());
+        let mut nominal = base_env();
+        nominal.grid.nominal_frequency_hz = 50.0;
+        nominal.grid.frequency_hz = 50.0;
+        bat.init(&config, &nominal).unwrap();
+        bat.apply_control(&ControlSignal::PowerSetpoint {
+            active_power_w: -3000.0,
+            reactive_power_var: None,
+            min_soc: None,
+            max_soc: None,
+        })
+        .unwrap();
+
+        let mut transition = nominal.clone();
+        transition.grid.frequency_hz = 50.75;
+        let mut ports = default_ports();
+        bat.step(&transition, Duration::from_secs(60), &mut ports)
+            .unwrap();
+        assert_eq!(
+            bat.telemetry().get(tk::ACTIVE_POWER_KW),
+            Some(10.0),
+            "discharge is fully curtailed, leaving only the standby draw"
+        );
+
+        let mut stage_two = nominal;
+        stage_two.grid.frequency_hz = 51.5;
+        let mut ports = default_ports();
+        bat.step(&stage_two, Duration::from_secs(60), &mut ports)
+            .unwrap();
+        let power_w = bat.telemetry().get(tk::ACTIVE_POWER_KW).unwrap();
+        assert!(
+            (power_w - 3010.0).abs() < 1e-6,
+            "60% of the 5000 W charge floor plus standby is delivered, got {power_w} W"
         );
         assert_eq!(bat.telemetry().get(tk::DER1547_TRIPPED), Some(0.0));
     }

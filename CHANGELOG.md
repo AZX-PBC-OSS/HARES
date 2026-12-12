@@ -13,6 +13,82 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Added: class-level ZIP overrides on `ParsedDefaults`. Python exposes
+  `ParsedDefaults(base, files=None, zip_class_overrides=None)`,
+  `ParsedDefaults.with_zip_overrides(overrides)` and
+  `ParsedDefaults.with_zip_for_class(class_name, **coefficients)`, along with
+  the exported `ZipOverride` `TypedDict` (`zp`, `ip`, `pp`, `zq`, `iq`, `pq`,
+  `pf`, `v0`, all optional). Overridden class rows compose onto packaged
+  defaults, validate the ZIP closure invariants, propagate to every HPXML- and
+  Python-constructed equipment instance of that class, and participate in the
+  defaults provenance digest.
+
+- Added: dedicated branch-circuit configuration on `ElectricResistanceWH`.
+  `ElectricResistanceWH` takes an optional `branch_circuit` keyword and
+  exposes a read-only `branch_circuit` property, paired with the exported
+  `BranchCircuit` `TypedDict` (`breaker_a`, optional `voltage_v`,
+  `phase_count` and `continuous_derate`). Branch circuits are validated
+  against the dwelling's resolved `ElectricalService` (accepting either
+  line-to-neutral or line-to-line single-phase voltages on three-phase wye
+  services when `voltage_v` is declared) and govern simultaneous-element
+  adequacy checks.
+
+- Added: per-equipment secondary motor power-factor overrides on the eight
+  applicable HVAC classes (`AirConditioner`, `RoomAC`, `ASHPHeater`,
+  `ASHPCooler`, `MSHPCooler`, `MSHPHeater`, `ElectricBoiler` and
+  `ElectricFurnace`). Each constructor accepts a keyword-only `secondary_pf`
+  argument and exposes a read-only `secondary_pf` property, paired with the
+  exported `SecondaryMotorPf` `TypedDict` (`fan`, `pump`). Invalid keys,
+  out-of-range power factors, or components absent from the equipment class
+  raise `ValueError`.
+
+- Added: service-aware PV interconnection sizing. `hares.size_pv_system`
+  and `Dwelling.estimate_pv_capacity` take an optional keyword-only
+  `service` (a preset name or explicit `ElectricalService` table); the
+  dwelling defaults it to its resolved grid service. The service's busbar
+  rule selects the backfeed limit (`Nec120PercentOppositeEnds`,
+  `ServiceRated` as `min(busbar, main)`, or `IecLoadSideSummation` as
+  `busbar - main`, failing closed when a required rating is absent), and
+  the service's unity-power-factor voltage converts the limit to AC power
+  (240 V split phase, 230 V single phase, `sqrt(3) * 400 V` balanced
+  three-phase wye). The new
+  `hares.required_service_ampacity(service, target_ac_w=..., standard=...)`
+  returns the smallest rating in the `nec_residential` or `iec60898_1`
+  series that carries a target AC output, raising `ValueError` when the
+  target exceeds the series. Declaring an explicit service ampacity
+  alongside `main_panel_ampacity` or `main_breaker_ampacity` fails closed.
+
+- Changed: the PV interconnection backfeed limit applies the NEC 2023
+  Art. 705.12(B)(2) 125% inverter continuous-output factor. The continuous
+  backfeed current is now `(1.20 * busbar - main_breaker) / 1.25`, so a
+  100 A busbar with a 100 A main breaker permits 16 A (3840 W AC) rather
+  than 20 A (4800 W AC), and the reverse helper
+  `required_main_panel_ampacity` and `required_service_ampacity` now
+  require `(1.25 * I + main) / 1.20`. `hares.required_main_panel_ampacity`
+  also validates `target_ac_w` fail-closed and raises `ValueError` for
+  non-finite or non-positive values.
+
+- Added: the optional residential electrical service on the declared grid
+  service. `[simulation.grid].service` (Rust
+  `GridServiceConfig::service: Option<ElectricalService>`) accepts one of the
+  four presets (`north_america_split_phase`, `north_america_three_phase_208v`,
+  `iec_single_phase_230v`, `iec_three_phase_400v`) or an explicit table of
+  `phase`, `line_to_neutral_v`, `line_to_line_v`, `standard`,
+  `busbar_rule`, `main_breaker_a` and `busbar_rating_a`; an undeclared
+  service resolves to `north_america_split_phase` through
+  `GridServiceConfig::resolved_service`, and an undeclared service still
+  serialises without a `service` key. The `ElectricalService`,
+  `ServicePhase`, `ElectricalStandard`, `BusbarRule` and `AmpacityStandard`
+  domain types live in `hares-types` and are re-exported from `hares-physics`
+  and `hares-input`. Python exposes the `GridServiceConfig(service=...)`
+  keyword and read-only `service` property, plus the exported
+  `ElectricalService` `TypedDict` and its `ElectricalServiceName`,
+  `ServicePhaseName`, `ElectricalStandardName` and `BusbarRuleName` literals;
+  an unknown preset name, an unknown table key or an out-of-contract service
+  raises `ValueError`. `Dwelling` now hands each equipment item the resolved
+  service through `Equipment::set_electrical_service` immediately before its
+  `init`, without touching the shared grid state.
+
 - Changed: natural ventilation is solved as a single-zone per-facade
   AirflowNetwork instead of the legacy scalar wind-and-stack estimate.
   Every operable window becomes an aperture with a Swami & Chandra (1988)
@@ -328,10 +404,26 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   `SimulationConfig.grid`, so a 60 Hz profile cannot attach to a 50 Hz
   service. Absent (the default) leaves the layer unconfigured: the
   pre-1547 behavior with the run's first grid excursion warned and every
-  excursion counted, watched on a band scaled to the declared service
-  frequency. The per-DER trip state (0.0 online, 1.0 tripped) reads on
+  excursion counted, watched on the declared 50 or 60 Hz service's
+  continuous-operation band. The per-DER trip state (0.0 online, 1.0 tripped) reads on
   the telemetry surface's `equipment()` dict under `der1547_tripped`,
   aligned with `names`.
+
+- Added: the `grid_code` key in the `der_1547` dict on the `PV`, `Battery`
+  and `EV` constructors: a named grid-code profile (`ieee_1547_cat_i`,
+  `ieee_1547_cat_ii`, `ieee_1547_cat_iii`, `en_50549_1`,
+  `as_nzs_4777_2_2020_a2_region_a`, `iec_61727`) or `custom`, mutually
+  exclusive with the legacy `category`. EN 50549-1 has no built-in
+  interface protection and requires all sixteen DSO-delegated fields;
+  `custom` requires all twenty-six core fields; IEC 61727 is PV-only and
+  rejects the frequency-Watt overrides; a named profile pins its nominal
+  frequency and rejects `overrides.nominal_freq_hz`. The `overrides` dict
+  gains `fw_of_ref` (`rated_power` or `frozen_power`). The single-stage
+  50 Hz profiles report the stage-1 trip label (`UF1`/`OF1`), and an
+  unconfigured DER on a 50 Hz service watches `[0.85, 1.10] pu` and
+  `[49.0, 51.0] Hz`. The runtime `Der1547Settings`, `Der1547Overrides`,
+  `GridCodeName`, `Der1547CategoryName` and `DroopPowerReferenceName`
+  types are exported from `hares`.
 
 - Added: `EnergyClosureReport` (with `system`, `zones`,
   `residual_ppm_of_gross`), `ClosureRow` (with `stored_delta_wh`,

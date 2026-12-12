@@ -8,14 +8,15 @@ use std::sync::Arc;
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyType};
+use pyo3::types::{PyAnyMethods, PyDict, PyType};
 
 use hares_input::{
     DefaultsSource, InputSource, ParsedDefaults, ParsedHpxml, ParsedSchedule, ParsedWeather,
-    WeatherFormat, WeatherInput,
+    WeatherFormat, WeatherInput, ZipOverride,
 };
 
 use crate::py_dwelling::{construct_detached, to_py_err};
+use crate::utils::python_to_json_value;
 
 /// The weather format a text or bytes weather input parses as: the path
 /// form detects it from the file, content cannot be re-detected.
@@ -187,6 +188,48 @@ impl PyParsedSchedule {
     }
 }
 
+/// Deserialize one class override after the Python-to-JSON conversion.
+/// JSON null must not become an absent `Option` field: the caller supplied
+/// a non-numeric coefficient, which the Python boundary rejects.
+fn zip_override_from_json(class_name: &str, json: serde_json::Value) -> PyResult<ZipOverride> {
+    if let serde_json::Value::Object(fields) = &json
+        && let Some((field, _)) = fields.iter().find(|(_, value)| value.is_null())
+    {
+        return Err(PyValueError::new_err(format!(
+            "invalid ZIP override for class '{class_name}': field '{field}' must be numeric, \
+             not null"
+        )));
+    }
+    serde_json::from_value(json).map_err(|err| {
+        PyValueError::new_err(format!(
+            "invalid ZIP override for class '{class_name}': {err}"
+        ))
+    })
+}
+
+/// The ZIP class overrides a Python mapping names: each key is an
+/// equipment class name, each value a `ZipOverride` mapping (a subset of
+/// `zp`/`ip`/`pp`/`zq`/`iq`/`pq`/`pf`/`v0`). An unknown field, a
+/// non-finite float, or a non-numeric value raises `ValueError` here, at
+/// the Python boundary, before any Rust call sees it.
+fn zip_overrides_from_py(
+    dict: Option<&Bound<'_, PyDict>>,
+) -> PyResult<BTreeMap<String, ZipOverride>> {
+    let Some(dict) = dict else {
+        return Ok(BTreeMap::new());
+    };
+    let mut overrides = BTreeMap::new();
+    for (key, value) in dict.iter() {
+        let class_name: String = key.extract().map_err(|_| {
+            PyValueError::new_err("ZIP class override keys must be equipment class name strings")
+        })?;
+        let json = python_to_json_value(&value)?;
+        let override_zip = zip_override_from_json(&class_name, json)?;
+        overrides.insert(class_name, override_zip);
+    }
+    Ok(overrides)
+}
+
 /// The parsed defaults tree: the base directory plus per-file
 /// replacements, loaded once and shared.
 #[pyclass(frozen, name = "ParsedDefaults")]
@@ -198,8 +241,13 @@ pub struct PyParsedDefaults {
 #[pymethods]
 impl PyParsedDefaults {
     #[new]
-    #[pyo3(signature = (base, files = None))]
-    pub fn new(py: Python<'_>, base: &str, files: Option<&Bound<'_, PyDict>>) -> PyResult<Self> {
+    #[pyo3(signature = (base, files = None, zip_class_overrides = None))]
+    pub fn new(
+        py: Python<'_>,
+        base: &str,
+        files: Option<&Bound<'_, PyDict>>,
+        zip_class_overrides: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Self> {
         let mut replacements = BTreeMap::new();
         if let Some(files) = files {
             for (key, value) in files.iter() {
@@ -208,12 +256,20 @@ impl PyParsedDefaults {
                 replacements.insert(relative, InputSource::Text(content.into()));
             }
         }
+        let zip_overrides = zip_overrides_from_py(zip_class_overrides)?;
         let source = DefaultsSource {
             base: std::path::PathBuf::from(base),
             files: replacements,
         };
-        let inner =
-            construct_detached(py, move || ParsedDefaults::parse(&source)).map_err(to_py_err)?;
+        let inner = construct_detached(py, move || {
+            let parsed = ParsedDefaults::parse(&source)?;
+            if zip_overrides.is_empty() {
+                Ok(parsed)
+            } else {
+                parsed.with_zip_overrides(&zip_overrides)
+            }
+        })
+        .map_err(to_py_err)?;
         Ok(Self {
             inner: Arc::new(inner),
         })
@@ -235,6 +291,57 @@ impl PyParsedDefaults {
             let source = InputSource::Text(content.into());
             let relative = relative_path.to_string();
             move || inner.with_file(&relative, source)
+        })
+        .map_err(to_py_err)?;
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
+    }
+
+    /// The tree with class-level ZIP rows overridden: each named class's
+    /// effective row (including any earlier replacement) has the override's
+    /// present fields merged onto it, the merged table is validated, and the
+    /// result travels the same `zip_parameters.toml` replacement path
+    /// `with_file` uses (full provenance and replay). An unknown class name
+    /// raises `ValueError` naming the valid class keys.
+    pub fn with_zip_overrides(
+        &self,
+        py: Python<'_>,
+        overrides: &Bound<'_, PyDict>,
+    ) -> PyResult<Self> {
+        let overrides = zip_overrides_from_py(Some(overrides))?;
+        let inner = construct_detached(py, {
+            let inner = Arc::clone(&self.inner);
+            move || inner.with_zip_overrides(&overrides)
+        })
+        .map_err(to_py_err)?;
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
+    }
+
+    /// The tree with one class's ZIP row overridden: the thin wrapper over
+    /// [`Self::with_zip_overrides`]. The coefficients are keyword arguments
+    /// (`zp`, `ip`, `pp`, `zq`, `iq`, `pq`, `pf`, `v0`); an unknown
+    /// coefficient or a non-finite value raises `ValueError`.
+    #[pyo3(signature = (class_name, **coefficients))]
+    pub fn with_zip_for_class(
+        &self,
+        py: Python<'_>,
+        class_name: &str,
+        coefficients: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Self> {
+        let coefficients = coefficients
+            .filter(|dict| !dict.is_empty())
+            .ok_or_else(|| {
+                PyValueError::new_err("with_zip_for_class requires at least one ZIP coefficient")
+            })?;
+        let json = python_to_json_value(coefficients.as_any())?;
+        let override_zip = zip_override_from_json(class_name, json)?;
+        let class_name = class_name.to_string();
+        let inner = construct_detached(py, {
+            let inner = Arc::clone(&self.inner);
+            move || inner.with_zip_for_class(&class_name, override_zip)
         })
         .map_err(to_py_err)?;
         Ok(Self {

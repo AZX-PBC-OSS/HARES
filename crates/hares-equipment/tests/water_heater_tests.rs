@@ -113,6 +113,7 @@ fn resistance_config(
             max_combined_power_w: None,
             fixture_delivery_temp_c: None,
             hot_draw_temp_c: None,
+            branch_circuit: None,
         },
     )
     .unwrap()
@@ -680,6 +681,7 @@ fn energy_conservation_over_draw_cycle() {
             max_combined_power_w: None,
             fixture_delivery_temp_c: None,
             hot_draw_temp_c: None,
+            branch_circuit: None,
         },
     )
     .unwrap();
@@ -841,6 +843,7 @@ fn max_tank_temp_safety_limit() {
             max_combined_power_w: None,
             fixture_delivery_temp_c: None,
             hot_draw_temp_c: None,
+            branch_circuit: None,
         },
     )
     .unwrap();
@@ -1065,6 +1068,7 @@ fn resistance_config_with_ramp(
             max_combined_power_w: None,
             fixture_delivery_temp_c: None,
             hot_draw_temp_c: None,
+            branch_circuit: None,
         },
     )
     .unwrap()
@@ -1328,6 +1332,7 @@ fn tmv_reduces_draw_volume_for_hot_tank() {
             max_combined_power_w: None,
             fixture_delivery_temp_c: Some(fixture_temp_c),
             hot_draw_temp_c: None,
+            branch_circuit: None,
         },
     )
     .unwrap();
@@ -1394,6 +1399,7 @@ fn tmv_unmet_load_when_tank_cold() {
             max_combined_power_w: None,
             fixture_delivery_temp_c: Some(fixture_temp_c),
             hot_draw_temp_c: None,
+            branch_circuit: None,
         },
     )
     .unwrap();

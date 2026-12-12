@@ -129,6 +129,7 @@ fn probe_wh_config() -> ElectricResistanceWaterHeaterConfig {
         max_combined_power_w: None,
         fixture_delivery_temp_c: None,
         hot_draw_temp_c: None,
+        branch_circuit: None,
     }
 }
 

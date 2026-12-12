@@ -5,9 +5,9 @@ use std::borrow::Cow;
 
 use hares_equipment::{Equipment, EquipmentConfig};
 use hares_types::{
-    ControlCapabilities, ControlSignal, CoreCapabilities, CoreOutput, DRLevel, EndUse,
-    EquipmentDescriptor, EquipmentId, ExecutionStage, FuelType, OperatingMode, PortDeclaration,
-    PortSlots, Telemetry, TelemetryField, ZoneId, telemetry_keys as tk,
+    ControlCapabilities, ControlSignal, CoreCapabilities, CoreOutput, DRLevel, ElectricalService,
+    EndUse, EquipmentDescriptor, EquipmentId, ExecutionStage, FuelType, OperatingMode,
+    PortDeclaration, PortSlots, Telemetry, TelemetryField, ZoneId, telemetry_keys as tk,
 };
 
 pub(super) struct TestEquipment {
@@ -18,6 +18,11 @@ pub(super) struct TestEquipment {
     pub(super) last_dr_level: Option<DRLevel>,
     pub(super) core_output: CoreOutput,
     pub(super) initialized: bool,
+    /// The electrical service handed over by `set_electrical_service`, and
+    /// the value `init` observed, so a test can assert the service reached
+    /// the equipment before initialization.
+    pub(super) electrical_service: Option<ElectricalService>,
+    pub(super) service_at_init: Option<ElectricalService>,
 }
 
 impl TestEquipment {
@@ -52,6 +57,8 @@ impl TestEquipment {
             last_dr_level: None,
             core_output: CoreOutput::default(),
             initialized: false,
+            electrical_service: None,
+            service_at_init: None,
         }
     }
 }
@@ -85,10 +92,17 @@ impl Equipment for TestEquipment {
         _config: &EquipmentConfig,
         _env: &hares_types::EnvironmentState,
     ) -> std::result::Result<(), hares_types::HaresError> {
+        // The service the dwelling handed over before this call: recorded
+        // here so a test can assert the injection order.
+        self.service_at_init = self.electrical_service;
         self.telemetry.insert(tk::LAST_POWER_KW, self.last_power_kw);
         self.telemetry
             .insert(tk::LAST_SOC_TARGET, self.last_soc_target);
         Ok(())
+    }
+
+    fn set_electrical_service(&mut self, service: ElectricalService) {
+        self.electrical_service = Some(service);
     }
 
     fn update_control(&mut self, _env: &hares_types::EnvironmentState) -> OperatingMode {

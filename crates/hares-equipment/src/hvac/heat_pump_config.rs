@@ -149,6 +149,12 @@ pub struct HeatPumpCommonConfig {
     /// that declares both. Forwarded to the cooler mappers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub curves: Option<super::curve_config::HvacCurveSetConfig>,
+    /// The secondary fan and circulation pump motor reactive power factor
+    /// overrides. `fan` applies to every heat pump; `pump` is allowed only
+    /// on ground- and water-source units (the init refuses `pump` on an
+    /// air-source or mini-split unit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_pf: Option<super::core_config::SecondaryMotorPfConfig>,
     /// Minimum compressor speed as a fraction of rated capacity for mini-split heat
     /// pumps, as declared by the input (HPXML `MinimumCapacity` / HeatingCapacity).
     /// `None` (the serde default) means undeclared: the mini-split heater takes
@@ -297,6 +303,7 @@ impl Default for HeatPumpCommonConfig {
             cap_ff_coeffs: None,
             eir_ff_coeffs: None,
             curves: None,
+            secondary_pf: None,
             min_compressor_fraction: None,
             eir_part_load_benefit: None,
             er_stages: 1,
@@ -1110,8 +1117,18 @@ impl hares_types::DescribeFields for HeatPumpHeaterConfig {
                     ..Default::default()
                 },
             ),
+            (
+                "secondary_pf",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the fan and circulation pump motor reactive power factor overrides",
+                    ),
+                    ..Default::default()
+                },
+            ),
         ]);
         crate::describe_fields::patch_object_field(&mut schemas, "curves");
+        crate::describe_fields::patch_object_field(&mut schemas, "secondary_pf");
         schemas
     }
 }
@@ -1600,8 +1617,18 @@ impl hares_types::DescribeFields for HeatPumpCoolerConfig {
                     ..Default::default()
                 },
             ),
+            (
+                "secondary_pf",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the fan and circulation pump motor reactive power factor overrides",
+                    ),
+                    ..Default::default()
+                },
+            ),
         ]);
         crate::describe_fields::patch_object_field(&mut schemas, "curves");
+        crate::describe_fields::patch_object_field(&mut schemas, "secondary_pf");
         schemas
     }
 }
@@ -1633,6 +1660,9 @@ impl HeatPumpHeaterConfig {
     pub fn validate(&self) -> crate::Result<()> {
         use hares_types::HaresError;
         validate_borehole_fields(&self.common, "HeatPumpHeaterConfig")?;
+        if let Some(pf) = &self.common.secondary_pf {
+            pf.validate("HeatPumpHeaterConfig")?;
+        }
         let check = |v: f64, field: &str| -> crate::Result<()> {
             if !v.is_finite() || v <= 0.0 {
                 Err(HaresError::Equipment(format!(
@@ -1961,6 +1991,9 @@ impl HeatPumpCoolerConfig {
 
         validate_borehole_fields(&self.common, "HeatPumpCoolerConfig")?;
         self.common.duct.validate("HeatPumpCoolerConfig")?;
+        if let Some(pf) = &self.common.secondary_pf {
+            pf.validate("HeatPumpCoolerConfig")?;
+        }
         let check_positive = |value: f64, field: &str| -> crate::Result<()> {
             if !value.is_finite() || value <= 0.0 {
                 Err(HaresError::Equipment(format!(

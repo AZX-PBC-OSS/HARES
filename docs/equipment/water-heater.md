@@ -74,6 +74,23 @@ Checkpoint version 2 on all WH types — `REACTIVE_POWER_KVAR` telemetry persist
 - **MasterSlave** mode (default): upper locks out lower while firing
 - **Simultaneous** mode: both can fire concurrently
 
+### Branch-Circuit Adequacy
+
+The optional `branch_circuit` config declares the dedicated circuit feeding the
+elements: its `breaker_a` (required), `voltage_v`, `phase_count` (1 or 3) and
+`continuous_derate`. At initialization the circuit is resolved against the
+dwelling's electrical service: an incompatible phase count or a voltage more
+than 5% from the service's phase voltage fails the build, and in Simultaneous
+mode a combined element draw above `voltage * breaker_a * derate` (times
+`sqrt(3)` for a three-phase branch) raises a warning through
+`Dwelling::take_warnings()`.
+
+In Simultaneous mode, when `branch_circuit` is absent, an NEC service falls
+back to the residential default (30 A, single phase, 80% derate at the
+service's phase voltage, 5,760 W on the default 240 V split-phase service) and
+warns above it; an IEC service has no default breaker rating, so the run warns
+that adequacy is unverified instead of inventing one.
+
 ### Port Interactions
 
 ```mermaid

@@ -190,19 +190,26 @@ impl PyGridServiceConfig {
         *,
         frequency_hz = GridServiceConfig::default().frequency_hz,
         voltage_pu = GridServiceConfig::default().voltage_pu,
+        service = None,
         **unexpected
     ))]
     pub fn new(
         frequency_hz: f64,
         voltage_pu: f64,
+        service: Option<&Bound<'_, PyAny>>,
         unexpected: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         if let Some(unexpected) = unexpected {
             unexpected_keyword_error("GridServiceConfig", unexpected, &[])?;
         }
+        let service = match service {
+            Some(obj) => Some(crate::utils::electrical_service_from_py(obj)?),
+            None => None,
+        };
         let inner = GridServiceConfig {
             frequency_hz,
             voltage_pu,
+            service,
         };
         inner
             .validate()
@@ -220,15 +227,45 @@ impl PyGridServiceConfig {
         self.0.voltage_pu
     }
 
+    /// The declared electrical service, as the preset name it matches or
+    /// the explicit table it was built from; `None` when undeclared. A
+    /// fresh Python object each read.
+    #[getter]
+    pub fn service(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        self.0
+            .service
+            .map(|service| {
+                let value = serde_json::to_value(service).map_err(|err| {
+                    PyValueError::new_err(format!(
+                        "the electrical service could not be serialized: {err}"
+                    ))
+                })?;
+                crate::py_tariff::json_value_to_py(py, &value)
+            })
+            .transpose()
+    }
+
     pub fn __eq__(&self, other: &Self) -> bool {
         self.0 == other.0
     }
 
     pub fn __repr__(&self) -> String {
-        format!(
-            "GridServiceConfig(frequency_hz={}, voltage_pu={})",
-            self.0.frequency_hz, self.0.voltage_pu,
-        )
+        match &self.0.service {
+            None => format!(
+                "GridServiceConfig(frequency_hz={}, voltage_pu={})",
+                self.0.frequency_hz, self.0.voltage_pu,
+            ),
+            Some(service) => {
+                let service = match service.preset_name() {
+                    Some(name) => format!("'{name}'"),
+                    None => format!("{service:?}"),
+                };
+                format!(
+                    "GridServiceConfig(frequency_hz={}, voltage_pu={}, service={service})",
+                    self.0.frequency_hz, self.0.voltage_pu,
+                )
+            }
+        }
     }
 }
 

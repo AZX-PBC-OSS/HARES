@@ -17,7 +17,14 @@ from hares import (
     ReportSpec,
     Selection,
     SimulationConfig,
+    ZipOverride,
 )
+
+
+def _zip_overrides(overrides: dict[str, ZipOverride]) -> dict[str, ZipOverride]:
+    """A typed ZIP class-override mapping (a dict literal's inferred value
+    type is wider than the ``ZipOverride`` TypedDict the API reads)."""
+    return overrides
 
 
 def _frame(dwelling):
@@ -106,3 +113,88 @@ def test_schedule_handle_takes_the_weather_meta_fallback(tmp_path):
     f_handle = _frame(from_handle)
     assert f_handle.equals(_frame(from_text_handle)), "from_path and from_text parse the same"
     assert f_handle.equals(_frame(from_path)), "the handle's parse is the config path's parse"
+
+
+def test_zip_class_overrides_reject_unknown_class_listing_valid_keys():
+    """An override naming no equipment class fails closed, naming the
+    valid class keys: a typo must never silently leave the packaged row."""
+    import hares
+
+    with pytest.raises(ValueError, match="No Such Equipment") as excinfo:
+        hares.ParsedDefaults(
+            str(HARES_DEFAULTS),
+            zip_class_overrides=_zip_overrides({"No Such Equipment": {"pf": 0.9}}),
+        )
+    assert "indoor_lighting" in str(excinfo.value), (
+        "the rejection must list the valid class keys"
+    )
+
+
+def test_zip_class_overrides_reject_an_unknown_coefficient_field():
+    """``deny_unknown_fields`` at the Python boundary: a misspelled
+    coefficient raises ``ValueError`` rather than silently applying nothing."""
+    import hares
+
+    with pytest.raises(ValueError, match="fp"):
+        # The unknown field is the point of this test: the runtime rejects it,
+        # and the type checker is told so deliberately.
+        hares.ParsedDefaults(
+            str(HARES_DEFAULTS),
+            zip_class_overrides=_zip_overrides(
+                {"Indoor Lighting": {"fp": 0.9}}  # type: ignore[arg-type]
+            ),
+        )
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [float("nan"), float("inf"), "0.9", None],
+    ids=["nan", "infinite", "string", "none"],
+)
+def test_zip_class_overrides_reject_non_finite_or_non_numeric(bad):
+    """A non-finite or non-numeric coefficient raises ``ValueError`` at the
+    boundary: it can never reach the ZIP polynomial or silently mean absent."""
+    import hares
+
+    with pytest.raises(ValueError):
+        hares.ParsedDefaults(
+            str(HARES_DEFAULTS),
+            zip_class_overrides=_zip_overrides(
+                # The invalid values are intentional: runtime must reject them.
+                {"Indoor Lighting": {"pf": bad}}  # type: ignore[arg-type]
+            ),
+        )
+
+
+def test_zip_class_overrides_reject_a_merged_row_that_violates_the_sums():
+    """A partial override that leaves the real sum off 1.0 fails closed
+    naming the violated sum: the merged table is always a valid ZIP."""
+    import hares
+
+    with pytest.raises(ValueError, match=r"zp \+ ip \+ pp"):
+        hares.ParsedDefaults(
+            str(HARES_DEFAULTS),
+            zip_class_overrides=_zip_overrides({"Indoor Lighting": {"zp": 0.5}}),
+        )
+
+
+def test_with_zip_for_class_requires_a_coefficient():
+    """An empty coefficient set is a caller mistake, not a silent no-op."""
+    import hares
+
+    base = hares.ParsedDefaults(str(HARES_DEFAULTS))
+    with pytest.raises(ValueError, match="at least one ZIP coefficient"):
+        base.with_zip_for_class("Indoor Lighting")
+
+
+def test_with_zip_for_class_rejects_a_null_coefficient():
+    """A supplied null is not an omitted optional field: the keyword API
+    rejects it as non-numeric instead of returning an unchanged class row."""
+    import hares
+
+    base = hares.ParsedDefaults(str(HARES_DEFAULTS))
+    with pytest.raises(ValueError, match="pf"):
+        base.with_zip_for_class(
+            "Indoor Lighting",
+            pf=None,  # type: ignore[arg-type]  # exercise runtime rejection
+        )

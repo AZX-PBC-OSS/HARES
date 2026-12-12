@@ -1186,8 +1186,24 @@ impl CoolingCore {
         self.crankcase_heater_w = 0.0;
         self.last_cooling_rtf = 0.0;
         self.zip = crate::config::resolve_reactive_zip(config)?;
-        self.fan_zip =
-            super::reactive::secondary_motor_zip(&self.zip, super::reactive::FAN_MOTOR_ZIP);
+        // The condenser fan's reactive row takes the `secondary_pf.fan`
+        // override (only `pf` changes); its real response keeps evaluating
+        // the physical `FAN_MOTOR_ZIP` row.
+        let fan_pf = if self.is_room_ac {
+            config
+                .require_typed::<RoomAcConfig>("Room AC")?
+                .secondary_pf
+                .and_then(|pf| pf.fan)
+        } else {
+            config
+                .require_typed::<CentralAirConditionerConfig>("Air Conditioner")?
+                .secondary_pf
+                .and_then(|pf| pf.fan)
+        };
+        self.fan_zip = super::reactive::secondary_motor_zip(
+            &self.zip,
+            super::reactive::secondary_motor_zip_with_pf(super::reactive::FAN_MOTOR_ZIP, fan_pf),
+        );
         self.telemetry = default_telemetry();
         register_ebm_telemetry_keys(&mut self.telemetry);
         // Per-stage SHR telemetry for diagnostic CSV output.
@@ -2749,6 +2765,7 @@ fn typed_ac_test_config(eir: f64) -> EquipmentConfig {
             min_oat_compressor_cooling_c: None,
             economizer: None,
             curves: None,
+            secondary_pf: None,
         },
     )
     .unwrap()
@@ -2862,6 +2879,7 @@ mod tests {
                 min_oat_compressor_cooling_c: None,
                 fraction_load_served: None,
                 curves: None,
+                secondary_pf: None,
             },
         )
         .unwrap()
@@ -3298,6 +3316,7 @@ mod tests {
             min_oat_compressor_cooling_c: None,
             fraction_load_served: None,
             curves: None,
+            secondary_pf: None,
         }
     }
 
@@ -5771,6 +5790,7 @@ mod tests {
                 min_oat_compressor_cooling_c: None,
                 economizer: None,
                 curves: None,
+                secondary_pf: None,
             },
         )
         .unwrap();
@@ -6353,6 +6373,7 @@ mod tests {
                 min_oat_compressor_cooling_c: None,
                 fraction_load_served: None,
                 curves: None,
+                secondary_pf: None,
             },
         )
         .unwrap();
@@ -6922,6 +6943,7 @@ mod tests {
                 min_oat_compressor_cooling_c: None,
                 economizer: None,
                 curves: None,
+                secondary_pf: None,
             },
         )
         .unwrap()
@@ -7040,6 +7062,7 @@ mod tests {
                 min_oat_compressor_cooling_c: None,
                 fraction_load_served: None,
                 curves: None,
+                secondary_pf: None,
             },
         )
         .unwrap();
@@ -7332,6 +7355,7 @@ mod tests {
             min_oat_compressor_cooling_c: Some(min_oat_cooling_c),
             economizer: None,
             curves: None,
+            secondary_pf: None,
         };
         let cfg =
             EquipmentConfig::from_typed("AC".to_string(), "Air Conditioner".to_string(), inner_cfg)
@@ -8343,6 +8367,7 @@ mod dr_tests {
                 min_oat_compressor_cooling_c: None,
                 economizer: None,
                 curves: None,
+                secondary_pf: None,
             },
         )
         .unwrap();
@@ -8963,6 +8988,7 @@ mod crankcase_tests {
                 min_oat_compressor_cooling_c: None,
                 economizer: None,
                 curves: None,
+                secondary_pf: None,
             },
         )
         .unwrap();
@@ -9070,6 +9096,7 @@ mod crankcase_tests {
                 min_oat_compressor_cooling_c: None,
                 economizer: None,
                 curves: None,
+                secondary_pf: None,
             },
         )
         .unwrap();
@@ -9552,6 +9579,7 @@ mod ideal_capacity_tests {
                 min_oat_compressor_cooling_c: None,
                 fraction_load_served: None,
                 curves: None,
+                secondary_pf: None,
             },
         )
         .unwrap();
@@ -9623,6 +9651,7 @@ mod ideal_capacity_tests {
                 min_oat_compressor_cooling_c: None,
                 fraction_load_served: None,
                 curves: None,
+                secondary_pf: None,
             },
         )
         .unwrap();
@@ -9695,6 +9724,7 @@ mod ideal_capacity_tests {
                 min_oat_compressor_cooling_c: None,
                 economizer: None,
                 curves: None,
+                secondary_pf: None,
             },
         )
         .unwrap();
@@ -9732,6 +9762,7 @@ mod ideal_capacity_tests {
                 min_oat_compressor_cooling_c: None,
                 fraction_load_served: None,
                 curves: None,
+                secondary_pf: None,
             },
         )
         .unwrap();
@@ -9925,6 +9956,7 @@ mod defaults_tests {
                 min_oat_compressor_cooling_c: None,
                 economizer: None,
                 curves: None,
+                secondary_pf: None,
             },
         )
         .unwrap();
@@ -10200,6 +10232,7 @@ mod defaults_tests {
                 min_oat_compressor_cooling_c: None,
                 economizer: None,
                 curves: None,
+                secondary_pf: None,
             },
         )
         .unwrap();
@@ -10286,6 +10319,7 @@ mod defaults_tests {
                 min_oat_compressor_cooling_c: None,
                 fraction_load_served: None,
                 curves: None,
+                secondary_pf: None,
             },
         )
         .unwrap();
@@ -10467,6 +10501,7 @@ mod speed_selection_parity_tests {
             min_oat_compressor_cooling_c: None,
             economizer: None,
             curves: None,
+            secondary_pf: None,
         };
         let mut cfg =
             EquipmentConfig::from_typed("AC".to_string(), "Air Conditioner".to_string(), typed)
@@ -10606,6 +10641,7 @@ mod speed_selection_parity_tests {
                 min_oat_compressor_cooling_c: None,
                 fraction_load_served: None,
                 curves: None,
+                secondary_pf: None,
             },
         )
         .unwrap();
@@ -10656,6 +10692,7 @@ mod speed_selection_parity_tests {
                 min_oat_compressor_cooling_c: None,
                 fraction_load_served: None,
                 curves: None,
+                secondary_pf: None,
             },
         )
         .unwrap();
@@ -10709,6 +10746,7 @@ mod speed_selection_parity_tests {
                 min_oat_compressor_cooling_c: None,
                 fraction_load_served: None,
                 curves: None,
+                secondary_pf: None,
             },
         )
         .unwrap();
@@ -10761,6 +10799,7 @@ mod speed_selection_parity_tests {
                 min_oat_compressor_cooling_c: None,
                 economizer: None,
                 curves: None,
+                secondary_pf: None,
             },
         )
         .unwrap();
@@ -10841,6 +10880,7 @@ mod speed_selection_parity_tests {
             min_oat_compressor_cooling_c: None,
             economizer: None,
             curves: None,
+            secondary_pf: None,
         };
         let mut cfg =
             EquipmentConfig::from_typed("AC".to_string(), "Air Conditioner".to_string(), typed)
