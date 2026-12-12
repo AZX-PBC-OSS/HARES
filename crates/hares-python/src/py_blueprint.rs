@@ -278,11 +278,13 @@ pub(crate) fn builder_inputs(
         defaults_handle,
         inputs.generation,
     )?;
-    // The HPXML, weather and schedule handles re-read their sources for
-    // the record digests, so records are computed only when those three
-    // are sources (a handle there may outlive its file). The defaults
-    // handle carries its own read log and profiles bytes, so it records
-    // from memory whether it was passed as a source or a handle.
+    // The HPXML and schedule handles re-read their sources for the record
+    // digests, so records are computed only when those are sources (a
+    // handle there may outlive its file). The weather handle carries the
+    // parse's own in-memory record, and the defaults handle its read log
+    // and profiles bytes, so both record whether passed as a source or a
+    // handle; the weather source stays in the gate so the recorded set is
+    // unchanged.
     let sources_recordable = matches!(inputs.hpxml, crate::py_inputs::HpxmlArg::Source(_))
         && matches!(inputs.weather, crate::py_inputs::WeatherArg::Source(_))
         && inputs

@@ -173,39 +173,96 @@ impl RecordStamp {
 /// - Other extensions produce an error listing supported formats.
 pub fn detect_weather_format(path: impl AsRef<Path>) -> Result<WeatherFormat, WeatherError> {
     let path = path.as_ref();
+    detect_weather_format_with(path, || {
+        let lines = read_header_lines(path, 3)?;
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        sniff_csv_format(&refs)
+    })
+}
+
+/// Detect the format of in-memory weather content whose path (extension)
+/// and first lines are already known: the content twin of
+/// [`detect_weather_format`], sharing its sniffing rule so the two never
+/// diverge. [`ParsedWeather::parse`] reads a weather file's bytes once and
+/// calls this rather than re-reading the file.
+///
+/// [`ParsedWeather::parse`]: crate::ParsedWeather::parse
+pub(crate) fn detect_weather_format_from_str(
+    path: &Path,
+    contents: &str,
+) -> Result<WeatherFormat, WeatherError> {
+    detect_weather_format_with(path, || {
+        let lines: Vec<&str> = contents.lines().take(3).collect();
+        sniff_csv_format(&lines)
+    })
+}
+
+/// The one format decision both detection entry points share: the path's
+/// extension names the family (`.epw` is EPW; `.csv` sniffs the header
+/// through `sniff_csv`), and any other extension is the unsupported error
+/// before the file is touched. The CSV sniffer is lazy so an `.epw` or an
+/// unsupported extension opens no file.
+fn detect_weather_format_with(
+    path: &Path,
+    sniff_csv: impl FnOnce() -> Result<WeatherFormat, WeatherError>,
+) -> Result<WeatherFormat, WeatherError> {
+    match weather_extension(path)? {
+        WeatherExtension::Epw => Ok(WeatherFormat::Epw),
+        WeatherExtension::Csv => sniff_csv(),
+    }
+}
+
+/// The path extensions weather parsing accepts.
+pub(crate) enum WeatherExtension {
+    Epw,
+    Csv,
+}
+
+/// Validate the path extension without touching the file.
+/// `ParsedWeather::parse` uses this before its single read so an
+/// unsupported path retains the public parser's error precedence.
+pub(crate) fn weather_extension(path: &Path) -> Result<WeatherExtension, WeatherError> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-
     match ext.as_str() {
-        "epw" => Ok(WeatherFormat::Epw),
-        "csv" => sniff_csv_header(path),
-        _ => {
-            let ext_display = if ext.is_empty() {
-                "(none)".to_string()
-            } else {
-                format!(".{ext}")
-            };
-            Err(WeatherError::Parse(format!(
-                "unsupported weather file extension {ext_display}; supported formats: .epw, .csv (PSM3/TMY3/ResStock)"
-            )))
-        }
+        "epw" => return Ok(WeatherExtension::Epw),
+        "csv" => return Ok(WeatherExtension::Csv),
+        _ => {}
     }
+    let ext_display = if ext.is_empty() {
+        "(none)".to_string()
+    } else {
+        format!(".{ext}")
+    };
+    Err(WeatherError::Parse(format!(
+        "unsupported weather file extension {ext_display}; supported formats: .epw, .csv (PSM3/TMY3/ResStock)"
+    )))
 }
 
-/// Read the first lines of a CSV file and detect whether it is PSM3, TMY3, or ResStock format.
-fn sniff_csv_header(path: &Path) -> Result<WeatherFormat, WeatherError> {
+/// The file's first `max` lines, CRLF-stripped, mapping I/O errors.
+fn read_header_lines(path: &Path, max: usize) -> Result<Vec<String>, WeatherError> {
     let file = std::fs::File::open(path).map_err(|source| WeatherError::Io {
         path: path.display().to_string(),
         source,
     })?;
-    let reader = std::io::BufReader::new(file);
-    let mut lines_iter = reader.lines();
+    let mut lines = Vec::new();
+    for line in std::io::BufReader::new(file).lines().take(max) {
+        lines.push(line.map_err(|source| WeatherError::Io {
+            path: path.display().to_string(),
+            source,
+        })?);
+    }
+    Ok(lines)
+}
 
-    // Line 1.
-    let line1 = next_line(&mut lines_iter, path, 1)?;
+/// Detect whether a CSV's first lines are PSM3, TMY3, or ResStock format.
+/// A branch that needs a line the content does not carry reports the
+/// missing-line parse error.
+fn sniff_csv_format(lines: &[&str]) -> Result<WeatherFormat, WeatherError> {
+    let line1 = lines.first().copied().ok_or_else(|| missing_line(1))?;
     let fields: Vec<&str> = line1.split(',').collect();
 
     // PSM3: line 1 starts with "Source" and has 10+ fields.
@@ -217,10 +274,10 @@ fn sniff_csv_header(path: &Path) -> Result<WeatherFormat, WeatherError> {
 
     if looks_like_psm3_line1 {
         // Line 2: field values -- skip (we only need lines 1 and 3 for detection).
-        let _line2 = next_line(&mut lines_iter, path, 2)?;
+        let _line2 = lines.get(1).copied().ok_or_else(|| missing_line(2))?;
 
         // Line 3: column names -- must contain temporal and at least one solar column.
-        let line3 = next_line(&mut lines_iter, path, 3)?;
+        let line3 = lines.get(2).copied().ok_or_else(|| missing_line(3))?;
         let cols: Vec<&str> = line3.split(',').map(str::trim).collect();
         let has = |name: &str| cols.iter().any(|c| c.eq_ignore_ascii_case(name));
 
@@ -234,14 +291,14 @@ fn sniff_csv_header(path: &Path) -> Result<WeatherFormat, WeatherError> {
     }
 
     // ResStock: detectable from line 1 alone.
-    if crate::resstock_csv::is_resstock_csv_header(&line1) {
+    if crate::resstock_csv::is_resstock_csv_header(line1) {
         return Ok(WeatherFormat::ResStockCsv);
     }
 
     // TMY3: line 1 is station metadata; line 2 is the column header.
     // The column header contains "Date (MM/DD/YYYY)" and solar columns.
-    let line2 = next_line(&mut lines_iter, path, 2)?;
-    if crate::tmy3::is_tmy3_column_header(&line2) {
+    let line2 = lines.get(1).copied().ok_or_else(|| missing_line(2))?;
+    if crate::tmy3::is_tmy3_column_header(line2) {
         return Ok(WeatherFormat::Tmy3);
     }
 
@@ -252,23 +309,29 @@ fn sniff_csv_header(path: &Path) -> Result<WeatherFormat, WeatherError> {
     ))
 }
 
-/// Read the next line from a buffered reader, mapping I/O errors.
-fn next_line(
-    lines: &mut std::io::Lines<std::io::BufReader<std::fs::File>>,
-    path: &Path,
-    line_num: usize,
-) -> Result<String, WeatherError> {
-    lines
-        .next()
-        .ok_or_else(|| {
-            WeatherError::Parse(format!(
-                "CSV file has fewer than {line_num} lines; cannot detect format"
-            ))
-        })?
-        .map_err(|source| WeatherError::Io {
-            path: path.display().to_string(),
-            source,
-        })
+/// The parse error a header-sniffing branch reports when the content has
+/// fewer lines than it needs.
+fn missing_line(line_num: usize) -> WeatherError {
+    WeatherError::Parse(format!(
+        "CSV file has fewer than {line_num} lines; cannot detect format"
+    ))
+}
+
+/// A non-empty run of ASCII digits as a `u32`, `None` when the slice is
+/// empty or holds a non-digit: the fixed-width timestamp fast paths'
+/// primitive, so the parsers share one digit reader.
+pub(crate) fn parse_ascii_digits(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut value = 0u32;
+    for &byte in bytes {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value * 10 + u32::from(byte - b'0');
+    }
+    Some(value)
 }
 
 /// Reads a weather file's header metadata with no data row read: the
@@ -817,6 +880,31 @@ impl WeatherTimeSeries {
         }
     }
 
+    /// The fail-closed checks every resample request runs before any
+    /// work: the target step is non-zero and the weather-year addressing
+    /// resolves (a complete data period, and dated records for an
+    /// actual-year run). [`crate::ParsedWeather::resampled`] calls this
+    /// before its same-step fast path, so an invalid request fails
+    /// identically whether or not the source is already at the target
+    /// step.
+    ///
+    /// # Errors
+    ///
+    /// [`WeatherError::Resample`] when `target_step_secs` is zero, and
+    /// the errors [`WeatherAddressing::new`] returns.
+    pub(crate) fn resample_precheck(
+        &self,
+        target_step_secs: u32,
+        weather_year: WeatherYear,
+    ) -> Result<WeatherAddressing, WeatherError> {
+        if target_step_secs == 0 {
+            return Err(WeatherError::Resample(
+                "target_step_secs must be > 0".to_string(),
+            ));
+        }
+        WeatherAddressing::new(self, weather_year)
+    }
+
     /// Resolve the series to the run's step, by the EnergyPlus weather
     /// rules:
     ///
@@ -857,16 +945,10 @@ impl WeatherTimeSeries {
         start: chrono::NaiveDateTime,
         weather_year: WeatherYear,
     ) -> Result<Self, WeatherError> {
-        if target_step_secs == 0 {
-            return Err(WeatherError::Resample(
-                "target_step_secs must be > 0".to_string(),
-            ));
-        }
-
         // The calendar-date addressing the run's reads use (the typical
         // and actual year rules): the interpolation's first-hour rule and
         // the construction checks resolve records through it.
-        let addressing = WeatherAddressing::new(self, weather_year)?;
+        let addressing = self.resample_precheck(target_step_secs, weather_year)?;
 
         let source = self.meta.source_step_secs;
 

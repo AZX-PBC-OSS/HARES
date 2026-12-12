@@ -406,3 +406,70 @@ fn periods_detach_only_the_columns_they_zero() {
         "the live column carries the zeroed steps"
     );
 }
+
+/// The flag-column check accepts a schedule that carries none of the four
+/// flag columns, and validates a wrapping-year period's column exactly as
+/// it validates an in-year one: the period's day ordinals and its year-end
+/// wrap resolve once, so the flagged rows are the year's tail and head.
+#[test]
+fn schedule_flag_columns_accept_absent_and_wrapping_periods() {
+    // A wrapping-year period (Dec 20 to Jan 10) flags the year's tail and
+    // head; a present `Vacancy` column matching the flags passes.
+    let wrap = UnavailablePeriod {
+        kind: UnavailableKind::Vacancy,
+        begin_month: 12,
+        begin_day: 20,
+        begin_hour: 0,
+        end_month: 1,
+        end_day: 10,
+        end_hour: 24,
+        natural_ventilation: hares_input::NaturalVentilation::RegularSchedule,
+    };
+    // None of the four flag columns: a real period still needs no
+    // per-row flag-column validation.
+    let without_flags = synthetic_annual_schedule(&[("occupants", 1.0)]);
+    hares_input::check_schedule_flag_columns(&without_flags, &[wrap])
+        .expect("a schedule with no flag columns accepts the period");
+
+    let mut schedule = synthetic_annual_schedule(&[("occupants", 1.0), ("Vacancy", 0.0)]);
+    let flags = hares_input::unavailable_period_flags(&schedule, &[wrap]);
+    let flagged: Vec<usize> = flags
+        .iter()
+        .enumerate()
+        .filter(|(_, flag)| flag.vacancy)
+        .map(|(row, _)| row)
+        .collect();
+    // Dec 20 through Dec 31 (12 days) plus Jan 1 through Jan 10 (10 days).
+    assert_eq!(
+        flagged.len(),
+        22 * 24,
+        "the wrapping period flags the year's tail and head only"
+    );
+    assert!(
+        flagged.iter().any(|&row| row < 24 * 10),
+        "the year's head is flagged"
+    );
+    assert!(
+        flagged.iter().any(|&row| row >= 8760 - 24 * 12),
+        "the year's tail is flagged"
+    );
+    assert!(!flags[24 * 180].vacancy, "midsummer is not flagged");
+
+    let idx = schedule.column_index["Vacancy"];
+    for (row, flag) in flags.iter().enumerate() {
+        schedule.column_mut(idx).expect("the column")[row] = if flag.vacancy { 1.0 } else { 0.0 };
+    }
+    hares_input::check_schedule_flag_columns(&schedule, &[wrap])
+        .expect("the matching wrapping-period column passes");
+
+    // A single disagreeing row fails naming the column and the row.
+    schedule.column_mut(idx).expect("the column")[0] = 0.0;
+    let err = hares_input::check_schedule_flag_columns(&schedule, &[wrap])
+        .expect_err("a disagreeing wrapping-period column fails");
+    let msg = err.to_string();
+    assert!(msg.contains("Vacancy"), "the error names the column: {msg}");
+    assert!(
+        msg.contains("row 0"),
+        "the error names the first row: {msg}"
+    );
+}
