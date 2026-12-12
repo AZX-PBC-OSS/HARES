@@ -7522,15 +7522,19 @@ destination = "memory"
             "the observed dispatch captures allocated {} times over 4 \
              observed steps: the retained signals Vec and merge target \
              allocate nothing, and the same-tier conflict scan's own \
-             transients (this fixture's steady step records one real \
-             same-tier conflict, the two ASHP-heater requests) run on \
-             the dispatcher's persistent scratch and the rented inner \
-             signals buffer",
+             transients (this fixture's steady step records two real \
+             same-tier conflicts: ASHP Heater's three Schedule-tier \
+             requests and ASHP Cooler's two) run on the dispatcher's \
+             persistent scratch and the rented inner signals buffer",
             delta,
         );
 
         // The captured content is unchanged: every pass's signals in
         // dispatch order over the pre-pass's conflict list.
+        // Steady-step dispatch for cz6b_pv_battery_ev: 2 cycling HVAC units
+        // (ASHP Heater, ASHP Cooler) × 2 thermal-port zones (Indoor + vented-attic
+        // duct zone) NonHvacZoneInput signals, plus IdealCapacity (ASHP Heater),
+        // SelfConsumption (Battery), and SOCTarget (Electric Vehicle) = 7 signals.
         let snapshots = dwelling.drain_observations();
         let last = snapshots
             .last()
@@ -7540,7 +7544,25 @@ destination = "memory"
             .post_dispatch
             .as_ref()
             .expect("the dispatch capture");
-        assert_eq!(post.signals.len(), 5, "the step's five dispatched signals");
+        assert_eq!(
+            post.signals.len(),
+            7,
+            "the step's seven dispatched signals (4 NonHvacZoneInput across \
+             2 thermal-port zones × 2 cycling HVAC units + IdealCapacity + \
+             SelfConsumption + SOCTarget)"
+        );
+        assert!(
+            post.signals.iter().all(|s| s.delivered),
+            "every captured steady-step signal must be delivered"
+        );
+        assert_eq!(
+            post.signals
+                .iter()
+                .filter(|s| matches!(s.signal, ControlSignal::NonHvacZoneInput { .. }))
+                .count(),
+            4,
+            "two cycling HVAC units × two thermal-port zones (Indoor + attic duct zone)"
+        );
         assert!(
             post.same_tier_conflicts.is_empty(),
             "the merged capture keeps the pre-pass's conflict list (empty here), \
