@@ -124,7 +124,7 @@ operation (the bus is at nominal voltage).
 | EV (charging) | Home charging + battery preconditioning stop; SOC holds; no vars (even on a commanded q-setpoint) | *Away* charging is off-site and unaffected by the home's outage. While **islanded**, charging is clamped to the on-site generation surplus (see Meter behaviour) |
 | EV (V2L/V2G discharge) | **Not gated**: the EV is a source; while discharging it islands the home (one-step lag) | With a `der_1547` block on the EV the export leg answers the grid signals when **grid-connected** per the configured grid code; the layer is bypassed on outage steps (both the export leg and the charge leg's frequency response), and the charge leg is the vehicle's load-side behavior that never trips |
 | PV | **Inverter trips** (IEEE 1547 anti-islanding): no AC, no DC extraction, no vars | Keeps producing when the home is islanded by a grid-forming source; panel thermal/soiling states evolve either way. With a `der_1547` block configured the inverter also answers the bus voltage and frequency per the selected grid code (the trip tables, the ride-through windows, the enter-service reconnection delay; see `docs/PHYSICS_DECISIONS.md`) |
-| Battery (charge) | Blocked — nothing on a dead bus to charge from | Standby electronics and cell heater also 0 W (they are AC loads). While **islanded**, charging is clamped to the on-site generation surplus (see Meter behaviour) |
+| Battery (charge) | Blocked: nothing on a dead bus to charge from | Standby electronics and cell heater also 0 W (they are AC loads). While **islanded**, charging is clamped to the on-site generation surplus (see Meter behaviour); a `bypass_mode` UPS recharges from the upstream island instead |
 | Battery (discharge) | Dispatching 0 W: a dead bus has nothing to deliver into; discharge capability *is* what energizes it, one step after the outage | A dead bus with a capable battery present is the island's formation lag (the outage's first step); otherwise the battery cannot serve (empty, cold, disconnected, grid-following, or a latched IEEE 1547 trip). A battery with a `der_1547` block answers the grid signals when **grid-connected** per the selected grid code; the layer is bypassed on outage steps (an island source is never tripped off its own island) |
 | Generator | **Runs** — an outage is precisely when it runs (self-consumption picks up the house load). In `standby_mode`, runs ONLY during an outage and stays off otherwise. | Never gated; `grid_forming` flag (default true) controls island-source eligibility |
 
@@ -142,7 +142,10 @@ operation (the bus is at nominal voltage).
     `PowerSetpoint` charge command beyond the surplus is curtailed;
     self-consumption is unaffected (it already charges only from surplus).
     Discharge is never clamped — thermal-stage loads step after the battery,
-    and a discharge clamp would strand them.
+    and a discharge clamp would strand them. A `bypass_mode` UPS is the
+    exception: it recharges from the upstream island source's measured
+    capability plus the on-site surplus, so a whole-home source can supply it
+    in the same step.
   - **EV charging is clamped to the same surplus**: the islanded charge leg
     caps at the Stage-1 surplus exactly as the battery's target does, so an
     11.5 kW EVSE on a smaller island charges at the surplus and the pack's

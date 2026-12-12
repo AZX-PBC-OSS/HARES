@@ -251,6 +251,10 @@ impl BatterySpec {
                 grid_forming: None,
                 min_dwell_steps: 0,
                 der_1547: None,
+                bypass_mode: false,
+                pass_through_limit_w: None,
+                bypass_efficiency: None,
+                bypass_charge_limit_w: None,
             },
         )
     }
@@ -785,6 +789,10 @@ mod tests {
             grid_forming: None,
             min_dwell_steps: 0,
             der_1547: None,
+            bypass_mode: false,
+            pass_through_limit_w: None,
+            bypass_efficiency: None,
+            bypass_charge_limit_w: None,
         };
         // n_series derived: round(50.4 / 3.2) = round(15.75) = 16
         // Verify through init: create battery, init, check n_series
@@ -1476,6 +1484,10 @@ mod tests {
                     grid_forming: None,
                     min_dwell_steps: 0,
                     der_1547: None,
+                    bypass_mode: false,
+                    pass_through_limit_w: None,
+                    bypass_efficiency: None,
+                    bypass_charge_limit_w: None,
                 },
             )
             .unwrap()

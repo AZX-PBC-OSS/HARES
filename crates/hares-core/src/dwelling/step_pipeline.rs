@@ -456,28 +456,41 @@ impl StepPipeline {
             main_live.then_some(ISLAND_BUS_NOMINAL_VOLTAGE_PU);
         d.latest_env.grid.sub_buses.clear();
         if d.roster.bus_topology.has_sub_buses() {
-            for &bus in d.roster.bus_topology.buses() {
+            // Top-down so a bypass UPS's input bus is resolved before the
+            // output bus it feeds.
+            for &bus in d.roster.bus_topology.buses_top_down() {
                 if bus.is_main() {
                     continue;
                 }
-                let follows_main = d.roster.bus_topology.follows_main(bus);
-                let island_voltage = if island_formed {
-                    d.roster
-                        .bus_topology
-                        .backing_source(bus)
-                        .filter(|&idx| d.equipment[idx].island_source_available())
-                        .map(|_| ISLAND_BUS_NOMINAL_VOLTAGE_PU)
-                } else {
-                    None
-                };
+                // A bypass UPS output bus is energized by a pass-through from
+                // a live input bus, or by its own island source on input
+                // loss. Every other bus is energized only by its backing
+                // source. A bus following the main bus stays coupled; an
+                // isolated bus reads its own island voltage.
+                let input = d.roster.bus_topology.bypass_input(bus);
+                let input_live = input.is_some_and(|b| d.latest_env.grid.bus_energized(b));
+                let source_live = d
+                    .roster
+                    .bus_topology
+                    .backing_source(bus)
+                    .is_some_and(|idx| d.equipment[idx].island_source_available());
+                let energized = island_formed && (input_live || source_live);
+                // A bypass bus is isolated whenever its input is dead (the
+                // switch opens); a plain bus follows the frozen component
+                // rule. An isolated bus reads its own island voltage.
+                let isolated = utility_out
+                    && match input {
+                        Some(_) => !input_live,
+                        None => !d.roster.bus_topology.follows_main(bus),
+                    };
                 d.latest_env
                     .grid
                     .sub_buses
                     .push(hares_types::SubBusGridState {
                         bus_id: bus,
-                        island_bus_voltage_pu: island_voltage,
+                        island_bus_voltage_pu: energized.then_some(ISLAND_BUS_NOMINAL_VOLTAGE_PU),
                         energized_fraction: 1.0,
-                        isolated_from_main: utility_out && !follows_main,
+                        isolated_from_main: isolated,
                     });
             }
         }
@@ -985,6 +998,21 @@ impl StepPipeline {
         let pre_electrical = d.ports.electrical_totals();
         let pre_state_energy_j = d.equipment[idx].stored_energy_j();
         if let Err(err) = d.equipment[idx].step(&d.latest_env, self.dt, &mut d.ports) {
+            // A bypass rating breach or prohibited discharge command is a
+            // fail-closed UPS contract violation, not a recoverable equipment
+            // failure. Preserve its typed cause instead of tolerating it or
+            // letting a later invariant mask it.
+            let bypass_control_rejection =
+                d.equipment[idx].bypass_mode() && matches!(&err, HaresError::Control(_));
+            if bypass_control_rejection
+                || matches!(
+                    &err,
+                    HaresError::InvariantViolation { check_name, .. }
+                        if check_name.starts_with("pass_through_limit")
+                )
+            {
+                return Err(err);
+            }
             d.record_equipment_step_failure(idx, err, pre_state_energy_j)?;
         } else {
             if d.step_validation_enabled {
@@ -1739,6 +1767,30 @@ impl StepPipeline {
         }
     }
 
+    /// The dispatchable island discharge the devices that step after `idx`
+    /// in `component` can still deliver this step (W). A downstream inline
+    /// bypass UPS uses it to bound its outage recharge: the upstream source
+    /// steps later in the bottom-up order, so its capability is the supply
+    /// the pre-source component net does not yet contain.
+    fn upstream_island_capability_w(
+        d: &Dwelling,
+        idx: usize,
+        component: u16,
+        dt: std::time::Duration,
+    ) -> f64 {
+        let order = d.roster.bus_topology.bottom_up();
+        let start = order
+            .iter()
+            .position(|&other| other == idx)
+            .map_or(order.len(), |pos| pos + 1);
+        order[start..]
+            .iter()
+            .copied()
+            .filter(|&other| Self::equipment_island_component(d, other) == component)
+            .filter_map(|other| d.equipment[other].available_island_discharge_w(dt))
+            .sum()
+    }
+
     /// Prepared standalone PV in one island component.
     fn prepared_ac_pv_in_component(d: &Dwelling, component: u16) -> f64 {
         d.site_pv_indices
@@ -1853,6 +1905,18 @@ impl StepPipeline {
             } else {
                 Self::site_local_net_w(d, z) - v_ac_rem - (v_dc_shared_rem - v_dc_shared_this)
             };
+            // A downstream inline bypass UPS recharges from the upstream
+            // island. The component net above does not yet contain the
+            // upstream source's discharge (it steps later in the bottom-up
+            // order), so bound the recharge by the upstream sources'
+            // available capability instead of the pre-source net.
+            let upstream_island_surplus_w = if grid_outage && d.equipment[idx].bypass_mode() {
+                let component = Self::equipment_island_component(d, idx);
+                let capability_w = Self::upstream_island_capability_w(d, idx, component, self.dt);
+                Some((capability_w - local_net_w).max(0.0))
+            } else {
+                None
+            };
             let allowances = if hybrid {
                 // Solar priority: the hybrid's DC PV exports first, and the
                 // battery-discharge export takes the reserved remainder.
@@ -1863,6 +1927,7 @@ impl StepPipeline {
                     max_dc_pv_export_w,
                     max_batt_discharge_export_w: batt_room,
                     local_net_w: Some(local_net_w),
+                    upstream_island_surplus_w,
                 }
             } else {
                 EquipmentSiteExportAllowances {
@@ -1878,6 +1943,7 @@ impl StepPipeline {
                     max_dc_pv_export_w: f64::INFINITY,
                     max_batt_discharge_export_w: f64::INFINITY,
                     local_net_w: Some(local_net_w),
+                    upstream_island_surplus_w,
                 }
             };
             // A finite room is consumed by the first battery-capable device.
@@ -1945,6 +2011,7 @@ impl StepPipeline {
                 max_dc_pv_export_w: f64::INFINITY,
                 max_batt_discharge_export_w: f64::INFINITY,
                 local_net_w: None,
+                upstream_island_surplus_w: None,
             })?;
             d.site_execution_phases
                 .push(SiteExecutionPhase::Sources as u8);
@@ -1970,6 +2037,7 @@ impl StepPipeline {
                 max_dc_pv_export_w: f64::INFINITY,
                 max_batt_discharge_export_w: f64::INFINITY,
                 local_net_w: Some(local_net_w),
+                upstream_island_surplus_w: None,
             })?;
             d.site_execution_phases
                 .push(SiteExecutionPhase::Sources as u8);

@@ -126,8 +126,16 @@ macro_rules! delegate_equipment {
                 self.$inner.is_island_source_capable()
             }
 
+            fn available_island_discharge_w(&self, dt: std::time::Duration) -> Option<f64> {
+                self.$inner.available_island_discharge_w(dt)
+            }
+
             fn supports_bidirectional_power(&self) -> bool {
                 self.$inner.supports_bidirectional_power()
+            }
+
+            fn bypass_mode(&self) -> bool {
+                self.$inner.bypass_mode()
             }
 
             fn resolved_zip(&self) -> Option<hares_physics::zip::ResolvedZip> {

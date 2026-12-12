@@ -309,6 +309,9 @@ pub const DEFROST_ELAPSED_S: &str = "defrost_elapsed_s";
 pub const BYPASS_ACTIVE: &str = "bypass_active";
 
 /// scope: internal
+pub const PASS_THROUGH_POWER_KW: &str = "pass_through_power_kw";
+
+/// scope: internal
 pub const BYPASS_FACTOR: &str = "bypass_factor";
 
 /// scope: internal
@@ -1304,6 +1307,7 @@ mod tests {
             DEFROST_ACCUMULATED_FROST_S,
             DEFROST_ELAPSED_S,
             BYPASS_ACTIVE,
+            PASS_THROUGH_POWER_KW,
             BYPASS_FACTOR,
             IS_ON,
             RAMP_LIMITED,
@@ -1580,6 +1584,7 @@ mod tests {
             DEFROST_ACCUMULATED_FROST_S,
             DEFROST_ELAPSED_S,
             BYPASS_ACTIVE,
+            PASS_THROUGH_POWER_KW,
             BYPASS_FACTOR,
             IS_ON,
             RAMP_LIMITED,

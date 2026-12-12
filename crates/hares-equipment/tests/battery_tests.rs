@@ -3,8 +3,8 @@ use std::time::Duration;
 use chrono::{FixedOffset, TimeZone};
 use hares_equipment::{BatteryConfig, ConfigPayload, Equipment, EquipmentConfig, battery::Battery};
 use hares_types::{
-    BmsMode, BusId, ControlSignal, EnvironmentState, GridExportRule, GridState, PortContribution,
-    PortSlots, WeatherState, ZoneId, ZoneState,
+    BmsMode, BusId, ControlSignal, EnvironmentState, GridExportRule, GridState, HaresError,
+    PortContribution, PortSlots, WeatherState, ZoneId, ZoneState,
 };
 
 // ---------------------------------------------------------------------------
@@ -111,6 +111,10 @@ fn base_battery_config() -> BatteryConfig {
         grid_forming: None,
         min_dwell_steps: 0,
         der_1547: None,
+        bypass_mode: false,
+        pass_through_limit_w: None,
+        bypass_efficiency: None,
+        bypass_charge_limit_w: None,
     }
 }
 
@@ -2422,6 +2426,7 @@ fn hybrid_site_export_allowances_last_only_one_step() {
         max_dc_pv_export_w: 0.0,
         max_batt_discharge_export_w: 0.0,
         local_net_w: None,
+        upstream_island_surplus_w: None,
     })
     .expect("zero site allowances");
 
@@ -2467,6 +2472,7 @@ fn hybrid_site_export_allowances_are_ephemeral_and_clear_on_restore() {
         max_dc_pv_export_w: 0.0,
         max_batt_discharge_export_w: 0.0,
         local_net_w: None,
+        upstream_island_surplus_w: None,
     })
     .expect("zero site allowances");
     assert_eq!(
@@ -2721,5 +2727,544 @@ fn hybrid_power_limit_constrains_integrated_pv_delivery_and_export() {
     assert!(
         (dc_avail - harvest_sum).abs() < 1e-9,
         "harvest conservation violated under PowerLimit: {dc_avail} vs {harvest_sum}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Inline bypass UPS
+// ---------------------------------------------------------------------------
+
+/// A bypass UPS with the given pass-through rating, efficiency, charge cap,
+/// backed scope and initial SOC, ready to step.
+fn make_bypass_battery(
+    pass_through_limit_w: Option<f64>,
+    bypass_efficiency: Option<f64>,
+    bypass_charge_limit_w: Option<f64>,
+    backed_buses: Option<Vec<BusId>>,
+    initial_soc: f64,
+) -> Battery {
+    let mut cfg = base_battery_config();
+    cfg.bypass_mode = true;
+    cfg.pass_through_limit_w = pass_through_limit_w;
+    cfg.bypass_efficiency = bypass_efficiency;
+    cfg.bypass_charge_limit_w = bypass_charge_limit_w;
+    cfg.backed_buses = backed_buses;
+    cfg.initial_soc = Some(initial_soc);
+    let config = EquipmentConfig::from_typed("InlineUps".to_string(), "Battery".to_string(), cfg)
+        .expect("typed bypass config");
+    let env = base_env();
+    let mut bat = Battery::new(config.clone());
+    bat.init(&config, &env).expect("init bypass battery");
+    bat
+}
+
+/// A ports table with `watts` of gross load accumulated on `bus`.
+fn ports_with_load(watts: f64, bus: BusId) -> PortSlots {
+    let mut ports = PortSlots::default();
+    ports
+        .accumulate(&PortContribution::Electrical {
+            active_power_w: watts,
+            reactive_power_var: 0.0,
+            bus_id: bus,
+            switchover_unserved_w: 0.0,
+        })
+        .expect("accumulate load");
+    ports
+}
+
+/// A downstream load above the declared pass-through rating fails closed with
+/// the typed invariant error naming the UPS, the actual load and the limit,
+/// and leaves SOC untouched because the check runs before any commit.
+#[test]
+fn bypass_pass_through_limit_fails_closed_before_soc_mutation() {
+    let mut bat = make_bypass_battery(Some(1000.0), Some(1.0), Some(0.0), None, 0.5);
+    let env = base_env();
+    let soc_before = bat.telemetry().get("soc").expect("soc");
+    let mut ports = ports_with_load(1500.0, BusId::MAIN);
+
+    let err = bat
+        .step(&env, Duration::from_secs(60), &mut ports)
+        .expect_err("a pass-through overload must fail closed");
+    match err {
+        HaresError::InvariantViolation {
+            check_name,
+            value,
+            tolerance,
+        } => {
+            assert!(check_name.contains("pass_through_limit"), "{check_name}");
+            assert!(check_name.contains("InlineUps"), "{check_name}");
+            assert!((value - 1500.0).abs() < 1e-9, "actual {value}");
+            assert!((tolerance - 1000.0).abs() < 1e-9, "limit {tolerance}");
+        }
+        other => panic!("expected InvariantViolation, got {other:?}"),
+    }
+    assert_eq!(
+        bat.telemetry().get("soc"),
+        Some(soc_before),
+        "a pass-through breach must not mutate SOC"
+    );
+}
+
+/// A downstream load exactly at the limit, with extra input-side standby
+/// and bypass losses, does not falsely trip: the check is on the adjusted
+/// gross downstream load excluding the UPS's own losses.
+#[test]
+fn bypass_load_at_the_limit_with_input_losses_does_not_falsely_trip() {
+    let mut cfg = base_battery_config();
+    cfg.bypass_mode = true;
+    cfg.pass_through_limit_w = Some(1000.0);
+    cfg.bypass_efficiency = Some(0.9);
+    cfg.bypass_charge_limit_w = Some(0.0);
+    cfg.standby_power_w = Some(50.0);
+    cfg.initial_soc = Some(0.5);
+    let config =
+        EquipmentConfig::from_typed("InlineUps".to_string(), "Battery".to_string(), cfg).unwrap();
+    let env = base_env();
+    let mut bat = Battery::new(config.clone());
+    bat.init(&config, &env).expect("init bypass battery");
+    let mut ports = ports_with_load(1000.0, BusId::MAIN);
+    bat.step(&env, Duration::from_secs(60), &mut ports)
+        .expect("a load at the limit must not trip");
+    let expected_input_w = 50.0 + 1000.0 * (1.0 / 0.9 - 1.0);
+    let actual_input_w = bat.telemetry().get("active_power_kw").unwrap();
+    assert!(
+        (actual_input_w - expected_input_w).abs() < 1e-6,
+        "input-side losses must book without entering the rating check: {actual_input_w} W"
+    );
+}
+
+/// A bypass UPS declared without `bypass_efficiency` models an ideal switch
+/// and raises a structured init warning naming the missing field.
+#[test]
+fn bypass_ideal_switch_emits_a_structured_init_warning() {
+    let mut bat = make_bypass_battery(None, None, None, None, 0.5);
+    let mut warnings = Vec::new();
+    bat.drain_warnings(&mut warnings);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.message.contains("bypass_efficiency")),
+        "the ideal-switch model must warn naming bypass_efficiency: {warnings:?}"
+    );
+}
+
+/// A declared bypass efficiency books the raw input-side loss on the input
+/// bus: `D_pos * (1 / eta - 1)`.
+#[test]
+fn bypass_efficiency_books_input_side_loss() {
+    let mut bat = make_bypass_battery(Some(5000.0), Some(0.9), Some(0.0), None, 0.5);
+    let env = base_env();
+    let mut ports = ports_with_load(900.0, BusId::MAIN);
+    bat.step(&env, Duration::from_secs(60), &mut ports)
+        .expect("bypass step");
+    let active_w = bat
+        .telemetry()
+        .get("active_power_kw")
+        .expect("active power");
+    let expected_w = 900.0 * (1.0 / 0.9 - 1.0);
+    assert!(
+        (active_w - expected_w).abs() < 1e-6,
+        "the input-side loss must be {expected_w} W, got {active_w} W"
+    );
+}
+
+/// `bypass_charge_limit_w` honors `Some(0.0)` (no utility AC recharge) and
+/// `Some(w)` (a capped recharge), with `None` recharging to `max_charge_w`.
+#[test]
+fn bypass_charge_limit_honors_zero_cap_and_none() {
+    let env = base_env();
+
+    // Zero disables utility AC recharge.
+    let mut bat = make_bypass_battery(Some(5000.0), Some(1.0), Some(0.0), None, 0.5);
+    let mut ports = ports_with_load(500.0, BusId::MAIN);
+    bat.step(&env, Duration::from_secs(60), &mut ports)
+        .expect("bypass step");
+    assert!(
+        bat.telemetry().get("active_power_kw").unwrap_or(-1.0).abs() < 1e-9,
+        "Some(0.0) must disable utility AC recharge, got {:?}",
+        bat.telemetry().get("active_power_kw")
+    );
+
+    // A cap bounds the recharge.
+    let mut bat = make_bypass_battery(Some(5000.0), Some(1.0), Some(2000.0), None, 0.5);
+    let mut ports = ports_with_load(500.0, BusId::MAIN);
+    bat.step(&env, Duration::from_secs(60), &mut ports)
+        .expect("bypass step");
+    let capped_w = bat.telemetry().get("active_power_kw").unwrap_or(0.0);
+    assert!(
+        (capped_w - 2000.0).abs() < 1.0,
+        "Some(2000.0) must cap the recharge at 2 kW, got {capped_w} W"
+    );
+
+    // None recharges up to max_charge_w.
+    let mut bat = make_bypass_battery(Some(5000.0), Some(1.0), None, None, 0.5);
+    let mut ports = ports_with_load(500.0, BusId::MAIN);
+    bat.step(&env, Duration::from_secs(60), &mut ports)
+        .expect("bypass step");
+    let uncapped_w = bat.telemetry().get("active_power_kw").unwrap_or(0.0);
+    assert!(
+        uncapped_w > capped_w,
+        "None must recharge beyond the 2 kW cap, got {uncapped_w} W"
+    );
+}
+
+/// A runtime discharge command cannot be served while the input is live: the
+/// step fails closed with a typed control error.
+#[test]
+fn bypass_rejects_a_runtime_discharge_command() {
+    let mut bat = make_bypass_battery(Some(5000.0), Some(1.0), Some(0.0), None, 0.5);
+    bat.apply_control(&ControlSignal::PowerSetpoint {
+        active_power_w: -1000.0,
+        reactive_power_var: None,
+        min_soc: None,
+        max_soc: None,
+    })
+    .expect("apply discharge setpoint");
+    let env = base_env();
+    let mut ports = ports_with_load(500.0, BusId::MAIN);
+    let err = bat
+        .step(&env, Duration::from_secs(60), &mut ports)
+        .expect_err("a discharge command in bypass must fail closed");
+    assert!(
+        err.to_string().contains("bypass"),
+        "the error must name the bypass constraint, got: {err}"
+    );
+
+    bat.apply_control(&ControlSignal::SOCTarget {
+        target_soc: 0.4,
+        min_soc: Some(0.15),
+        max_soc: Some(0.95),
+    })
+    .expect("apply a lower SOC target");
+    let mut ports = ports_with_load(500.0, BusId::MAIN);
+    let err = bat
+        .step(&env, Duration::from_secs(60), &mut ports)
+        .expect_err("a lower SOC target is also a discharge command");
+    assert!(
+        err.to_string().contains("bypass"),
+        "the SOC-target rejection must name the bypass constraint, got: {err}"
+    );
+}
+
+/// Grid-code frequency response may curtail bypass recharge, but it must not
+/// turn the pass-through unit into a source while its AC input is live.
+#[test]
+fn bypass_under_frequency_response_cannot_discharge_the_pack() {
+    use hares_equipment::{Der1547Category, Der1547Settings};
+
+    let mut cfg = base_battery_config();
+    cfg.bypass_mode = true;
+    cfg.bypass_efficiency = Some(1.0);
+    cfg.bypass_charge_limit_w = Some(1000.0);
+    cfg.der_1547 = Some(Der1547Settings {
+        category: Some(Der1547Category::CatII),
+        grid_code: None,
+        overrides: None,
+    });
+    let config =
+        EquipmentConfig::from_typed("InlineUps".to_string(), "Battery".to_string(), cfg).unwrap();
+    let mut env = base_env();
+    env.grid.frequency_hz = 59.0;
+    let mut bat = Battery::new(config.clone());
+    bat.init(&config, &env).expect("init bypass battery");
+    let mut ports = ports_with_load(500.0, BusId::MAIN);
+
+    bat.step(&env, Duration::from_secs(60), &mut ports)
+        .expect("bypass step");
+
+    let active_w = bat.telemetry().get("active_power_kw").unwrap();
+    assert!(
+        active_w >= 0.0,
+        "frequency response must not discharge a live-input bypass UPS, got {active_w} W"
+    );
+    let adjustment_pu = bat.telemetry().get("der1547_fw_adj_pu").unwrap();
+    assert!(
+        (adjustment_pu - 0.2).abs() < 1e-12,
+        "telemetry must report the delivered 1000 W curtailment on a 5000 W rating, got {adjustment_pu} pu"
+    );
+}
+
+/// Over-frequency absorption remains bounded by the configured bypass
+/// recharge cap rather than the pack's larger charge rating.
+#[test]
+fn bypass_over_frequency_response_respects_the_recharge_cap() {
+    use hares_equipment::{Der1547Category, Der1547Settings};
+
+    let mut cfg = base_battery_config();
+    cfg.bypass_mode = true;
+    cfg.bypass_efficiency = Some(1.0);
+    cfg.bypass_charge_limit_w = Some(1000.0);
+    cfg.der_1547 = Some(Der1547Settings {
+        category: Some(Der1547Category::CatII),
+        grid_code: None,
+        overrides: None,
+    });
+    let config =
+        EquipmentConfig::from_typed("InlineUps".to_string(), "Battery".to_string(), cfg).unwrap();
+    let mut env = base_env();
+    env.grid.frequency_hz = 61.0;
+    let mut bat = Battery::new(config.clone());
+    bat.init(&config, &env).expect("init bypass battery");
+    let mut ports = ports_with_load(500.0, BusId::MAIN);
+
+    bat.step(&env, Duration::from_secs(60), &mut ports)
+        .expect("bypass step");
+
+    let active_w = bat.telemetry().get("active_power_kw").unwrap();
+    assert!(
+        active_w <= 1000.0 + 1e-6,
+        "frequency response exceeded the 1000 W bypass recharge cap: {active_w} W"
+    );
+}
+
+/// A hybrid bypass UPS recharges from DC solar first and tops up with AC,
+/// with zero AC backfeed; `Some(0.0)` reduces the AC leg to zero while solar
+/// still charges, proving AC is reduced before solar.
+#[test]
+fn hybrid_bypass_recharges_from_solar_before_ac_with_zero_backfeed() {
+    let dc_pv = dc_pv_config();
+    let env = hybrid_env(&dc_pv, 800.0, false, None);
+
+    let mut config = base_battery_config();
+    config.bypass_mode = true;
+    config.bypass_efficiency = Some(1.0);
+    config.bypass_charge_limit_w = Some(1000.0);
+    config.dc_pv = Some(dc_pv.clone());
+    config.inverter_ac_limit_w = Some(5000.0);
+    config.standby_power_w = Some(0.0);
+    let mut bat = make_hybrid_with_config(config, &env);
+    let mut ports = ports_with_load(700.0, BusId::MAIN);
+    bat.step(&env, Duration::from_secs(900), &mut ports)
+        .expect("hybrid bypass step");
+    assert_eq!(bat.telemetry().get("bypass_active"), Some(1.0));
+    assert!(
+        (bat.telemetry().get("pass_through_power_kw").unwrap() - 700.0).abs() < 1e-6,
+        "the pass-through channel carries the downstream load"
+    );
+    assert!(
+        bat.telemetry().get("pv_to_battery_dc_kw").unwrap() > 0.0,
+        "DC solar charges the pack first"
+    );
+    assert!(
+        bat.telemetry().get("grid_to_battery_kw").unwrap() > 0.0,
+        "AC tops up the recharge"
+    );
+    assert_eq!(
+        bat.telemetry().get("pv_to_grid_kw"),
+        Some(0.0),
+        "the bypass UPS never backfeeds PV to the AC bus"
+    );
+    assert_eq!(bat.telemetry().get("battery_to_grid_kw"), Some(0.0));
+
+    // Zero AC cap: the AC leg is reduced to zero while solar still charges.
+    let mut config = base_battery_config();
+    config.bypass_mode = true;
+    config.bypass_efficiency = Some(1.0);
+    config.bypass_charge_limit_w = Some(0.0);
+    config.dc_pv = Some(dc_pv);
+    config.inverter_ac_limit_w = Some(5000.0);
+    config.standby_power_w = Some(0.0);
+    let mut bat = make_hybrid_with_config(config, &env);
+    let mut ports = ports_with_load(700.0, BusId::MAIN);
+    bat.step(&env, Duration::from_secs(900), &mut ports)
+        .expect("hybrid bypass step");
+    assert_eq!(
+        bat.telemetry().get("grid_to_battery_kw"),
+        Some(0.0),
+        "a zero AC cap reduces the AC recharge before solar"
+    );
+    assert!(
+        bat.telemetry().get("pv_to_battery_dc_kw").unwrap() > 0.0,
+        "solar still charges with the AC leg disabled"
+    );
+}
+
+/// A live upstream island supplies the AC portion of hybrid bypass recharge
+/// in the same step: the pre-source component net is not the limit, and the
+/// measured surplus covers input-side losses before pack recharge.
+#[test]
+fn hybrid_bypass_recharges_from_a_live_upstream_island() {
+    let dc_pv = dc_pv_config();
+    let env = hybrid_env(&dc_pv, 0.0, true, Some(1.0));
+    let mut config = base_battery_config();
+    config.bypass_mode = true;
+    config.bypass_efficiency = Some(0.9);
+    config.bypass_charge_limit_w = Some(1000.0);
+    config.backed_buses = Some(vec![BusId(1)]);
+    config.dc_pv = Some(dc_pv);
+    config.inverter_ac_limit_w = Some(5000.0);
+    config.standby_power_w = Some(50.0);
+    config.initial_soc = Some(0.4);
+
+    // The coordinated component net also carries 1300 W of input-bus load.
+    // Only the 700 W backed load below enters the pass-through power meter.
+    let run = |config: BatteryConfig, surplus_w: Option<f64>| {
+        let mut bat = make_hybrid_with_config(config, &env);
+        bat.set_site_export_allowances(hares_equipment::EquipmentSiteExportAllowances {
+            local_net_w: Some(2000.0),
+            upstream_island_surplus_w: surplus_w,
+            ..Default::default()
+        })
+        .expect("allowances");
+        let mut ports = PortSlots::from_declarations(bat.ports());
+        ports
+            .accumulate(&PortContribution::Electrical {
+                active_power_w: 700.0,
+                reactive_power_var: 0.0,
+                bus_id: BusId(1),
+                switchover_unserved_w: 0.0,
+            })
+            .expect("downstream load");
+        bat.step(&env, Duration::from_secs(900), &mut ports)
+            .expect("hybrid bypass step");
+        bat.telemetry().get("grid_to_battery_kw").unwrap()
+    };
+
+    let uncapped_w = run(config.clone(), None);
+    assert!(
+        (uncapped_w - 1000.0).abs() < 1e-6,
+        "the upstream island must supply the capped AC recharge, got {uncapped_w} W"
+    );
+
+    let bounded_w = run(config, Some(400.0));
+    let expected_w = 400.0 - 50.0 - 700.0 * (1.0 / 0.9 - 1.0);
+    assert!(
+        (bounded_w - expected_w).abs() < 1e-6,
+        "standby and bypass loss must consume upstream headroom first: \
+         expected {expected_w} W, got {bounded_w} W"
+    );
+}
+
+/// A hybrid bypass UPS with its input dead islands its backed sub-bus on
+/// stored energy and runs the DC-bus ladder.
+#[test]
+fn hybrid_bypass_islands_its_backed_bus_through_the_dc_ladder() {
+    let dc_pv = dc_pv_config();
+    let mut env = hybrid_env(&dc_pv, 100.0, true, None);
+    // The input (MAIN) is dead; the backed bus 1 is islanded at nominal.
+    env.grid.sub_buses = vec![hares_types::SubBusGridState::islanded(BusId(1), 1.0)];
+    let mut config = base_battery_config();
+    config.bypass_mode = true;
+    config.bypass_efficiency = Some(1.0);
+    config.backed_buses = Some(vec![BusId(1)]);
+    config.dc_pv = Some(dc_pv);
+    config.inverter_ac_limit_w = Some(5000.0);
+    config.standby_power_w = Some(0.0);
+    config.initial_soc = Some(0.6);
+    let mut bat = make_hybrid_with_config(config, &env);
+    // The coordinator supplies the backed component's net.
+    bat.set_site_export_allowances(hares_equipment::EquipmentSiteExportAllowances {
+        local_net_w: Some(2000.0),
+        ..Default::default()
+    })
+    .expect("allowances");
+    let mut ports = PortSlots::from_declarations(bat.ports());
+    bat.step(&env, Duration::from_secs(900), &mut ports)
+        .expect("hybrid island step");
+    assert_eq!(bat.telemetry().get("bypass_active"), Some(0.0));
+    assert!(
+        bat.telemetry().get("pv_to_load_kw").unwrap() > 0.0,
+        "the ladder serves the load from PV"
+    );
+    assert!(
+        bat.telemetry().get("battery_to_load_kw").unwrap() > 0.0,
+        "the ladder serves the residual load from the pack"
+    );
+}
+
+/// A non-bypass battery never registers the inline bypass channels, so a
+/// legacy battery's telemetry surface is unchanged.
+#[test]
+fn non_bypass_battery_does_not_register_bypass_telemetry() {
+    let mut bat = make_battery();
+    let env = base_env();
+    step_n(&mut bat, 1, &env);
+    assert_eq!(bat.telemetry().get("bypass_active"), None);
+    assert_eq!(bat.telemetry().get("pass_through_power_kw"), None);
+}
+
+/// A single-bus bypass UPS (no explicit scope) backs its own input bus, so
+/// during an outage it islands that bus on stored energy instead of treating
+/// its own island as a live input and idling.
+#[test]
+fn single_bus_bypass_ups_islands_on_stored_energy() {
+    let mut bat = make_bypass_battery(Some(5000.0), Some(1.0), Some(0.0), None, 0.6);
+    let mut env = base_env();
+    env.grid.voltage_pu = 0.0;
+    env.grid.island_bus_voltage_pu = Some(1.0);
+    let mut ports = ports_with_load(800.0, BusId::MAIN);
+    bat.step(&env, Duration::from_secs(60), &mut ports)
+        .expect("island step");
+    assert_eq!(
+        bat.telemetry().get("bypass_active"),
+        Some(0.0),
+        "a UPS holding its own bus up is islanding, not passing through"
+    );
+    assert!(
+        bat.telemetry().get("active_power_kw").unwrap() < 0.0,
+        "the pack discharges to serve the island, got {:?}",
+        bat.telemetry().get("active_power_kw")
+    );
+}
+
+/// A hybrid source's advertised delivery also respects its pack's electrical
+/// ceiling, independently of its shared-inverter and nameplate ratings.
+#[test]
+fn available_island_discharge_reflects_hybrid_pack_electrical_limit() {
+    let dc_pv = dc_pv_config();
+    let env = hybrid_env(&dc_pv, 0.0, true, Some(1.0));
+    let mut config = base_battery_config();
+    config.initial_soc = Some(0.9);
+    config.n_series = Some(96);
+    config.n_parallel = Some(1);
+    config.cell_resistance_ohm = Some(0.2);
+    config.dc_pv = Some(dc_pv);
+    config.inverter_ac_limit_w = Some(5000.0);
+    let bat = make_hybrid_with_config(config, &env);
+
+    let available = bat
+        .available_island_discharge_w(Duration::from_secs(60))
+        .expect("a charged hybrid is an island source");
+    let cell_ocv = hares_equipment::OcvTable::default_li_nmc().voltage_at_soc(0.9);
+    let pack_ocv = 96.0 * cell_ocv;
+    let expected = pack_ocv.powi(2) / (4.0 * 96.0 * 0.2) * 0.97;
+    assert!(
+        (available - expected).abs() < 1e-9,
+        "expected the matched-impedance AC bound {expected} W, got {available} W"
+    );
+}
+
+/// The upstream capability a downstream bypass UPS sees is the source's
+/// deliverable discharge: its nameplate limit when stored energy is ample,
+/// and its stored-energy headroom when that binds first.
+#[test]
+fn available_island_discharge_reflects_nameplate_and_soc_headroom() {
+    let env = base_env();
+
+    let mut ample = base_battery_config();
+    ample.initial_soc = Some(0.5);
+    let config = EquipmentConfig::from_typed("Source".to_string(), "Battery".to_string(), ample)
+        .expect("typed config");
+    let mut bat = Battery::new(config.clone());
+    bat.init(&config, &env).expect("init");
+    assert_eq!(
+        bat.available_island_discharge_w(Duration::from_secs(60)),
+        Some(5000.0),
+        "ample stored energy reports the nameplate discharge limit"
+    );
+
+    let mut shallow = base_battery_config();
+    shallow.initial_soc = Some(0.151);
+    let config = EquipmentConfig::from_typed("Source".to_string(), "Battery".to_string(), shallow)
+        .expect("typed config");
+    let mut bat = Battery::new(config.clone());
+    bat.init(&config, &env).expect("init");
+    let available = bat
+        .available_island_discharge_w(Duration::from_secs(60))
+        .expect("an island source reports its capability");
+    let expected = (0.151 - 0.15) * 13.5 * 3.6e6 / 60.0 * 0.97;
+    assert!(
+        (available - expected).abs() < 1e-9,
+        "expected the stored-energy bound {expected} W, got {available} W"
     );
 }

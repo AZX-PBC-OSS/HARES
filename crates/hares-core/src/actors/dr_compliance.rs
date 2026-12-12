@@ -1834,6 +1834,7 @@ mod tests {
                 descriptor,
                 electrical_bus_id: hares_types::BusId::MAIN,
                 backed_buses: None,
+                bypass_mode: false,
                 thermostat_axes: match descriptor.id {
                     AC_ID => Some(ThermostatAxes::One(Cooling)),
                     FURNACE_ID => Some(ThermostatAxes::One(Heating)),

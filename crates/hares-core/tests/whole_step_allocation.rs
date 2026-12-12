@@ -704,8 +704,10 @@ fn the_coordinated_site_step_allocates_nothing_in_steady_state() {
 
 /// A synthetic multi-bus dwelling: a main-bus load, a sub-bus load, and an
 /// inline battery backing the sub-bus. The bus state, island formation, and
-/// the coordinated storage order all run on the step path.
-fn multi_bus_dwelling(tag: &str) -> Dwelling {
+/// the coordinated storage order all run on the step path. `bypass` makes the
+/// inline battery an inline bypass UPS (input on MAIN) so the pass-through
+/// path runs too.
+fn multi_bus_dwelling(tag: &str, bypass: bool) -> Dwelling {
     use hares_equipment::battery::Battery;
     use hares_equipment::config::ConfigValue;
     use hares_equipment::scheduled_load::ScheduledLoad;
@@ -809,10 +811,14 @@ occupancy = 0.0
         grid_forming: None,
         min_dwell_steps: 0,
         der_1547: None,
+        bypass_mode: bypass,
+        pass_through_limit_w: None,
+        bypass_efficiency: bypass.then_some(1.0),
+        bypass_charge_limit_w: bypass.then_some(0.0),
     };
     let mut config =
         EquipmentConfig::from_typed("SubBattery".to_string(), "Battery".to_string(), cfg).unwrap();
-    config.electrical_bus_id = BusId(1);
+    config.electrical_bus_id = if bypass { BusId::MAIN } else { BusId(1) };
     let mut bat = Battery::new(config.clone());
     bat.init(&config, &env).expect("init Battery");
     dwelling.add_equipment(Box::new(bat)).expect("add battery");
@@ -824,7 +830,7 @@ occupancy = 0.0
 /// multi-bus dwelling steps without allocating.
 #[test]
 fn the_multi_bus_step_allocates_nothing_in_steady_state() {
-    let mut dwelling = multi_bus_dwelling("multi-bus-alloc");
+    let mut dwelling = multi_bus_dwelling("multi-bus-alloc", false);
     let mut step_result = StepResult::default();
 
     step_n(&mut dwelling, &mut step_result, 5, "multi-bus warm-in");
@@ -838,6 +844,28 @@ fn the_multi_bus_step_allocates_nothing_in_steady_state() {
         "the multi-bus step allocated {} times over the 96 steps after the \
          warm-in: the sub-bus grid state, the component solve, and the \
          bottom-up storage order must all be pre-allocated",
+        after - before,
+    );
+}
+
+/// An inline bypass UPS's pass-through step is likewise allocation-free in
+/// steady state: the downstream-load scan, the pass-through rating check, and
+/// the recharge commit all run over pre-allocated state.
+#[test]
+fn the_bypass_ups_step_allocates_nothing_in_steady_state() {
+    let mut dwelling = multi_bus_dwelling("bypass-ups-alloc", true);
+    let mut step_result = StepResult::default();
+
+    step_n(&mut dwelling, &mut step_result, 5, "bypass warm-in");
+    let before = thread_allocations().expect("the counting allocator is installed");
+    step_n(&mut dwelling, &mut step_result, 96, "bypass asserted");
+    let after = thread_allocations().expect("the counting allocator is installed");
+
+    assert_eq!(
+        after - before,
+        0,
+        "the bypass UPS step allocated {} times over the 96 steps after the \
+         warm-in: the pass-through scan and recharge must be pre-allocated",
         after - before,
     );
 }

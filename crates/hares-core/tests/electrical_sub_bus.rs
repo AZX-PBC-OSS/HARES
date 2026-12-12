@@ -104,6 +104,79 @@ fn add_battery(
         .expect("add_equipment must succeed");
 }
 
+/// An inline bypass UPS on `bus` backing `backed_buses`, with the given
+/// pass-through rating and optional charge cap, at `initial_soc`.
+fn add_bypass_battery(
+    dwelling: &mut Dwelling,
+    name: &str,
+    bus: BusId,
+    backed_buses: Vec<BusId>,
+    initial_soc: f64,
+    pass_through_limit_w: Option<f64>,
+    bypass_charge_limit_w: Option<f64>,
+) {
+    let mut cfg = battery_config(Some(backed_buses), 5000.0, initial_soc, None);
+    cfg.bypass_mode = true;
+    cfg.pass_through_limit_w = pass_through_limit_w;
+    cfg.bypass_charge_limit_w = bypass_charge_limit_w;
+    let mut config =
+        EquipmentConfig::from_typed(name.to_string(), "Battery".to_string(), cfg).unwrap();
+    config.electrical_bus_id = bus;
+    let env = dwelling.latest_env().clone();
+    let mut bat = Battery::new(config.clone());
+    bat.init(&config, &env).expect("init bypass Battery");
+    dwelling
+        .add_equipment(Box::new(bat))
+        .expect("add_equipment must succeed");
+}
+
+/// The standard downstream UPS used by the upstream-headroom cases.
+fn add_inline_recharge_ups(dwelling: &mut Dwelling) {
+    add_bypass_battery(
+        dwelling,
+        "InlineUps",
+        BusId::MAIN,
+        vec![BusId(1)],
+        0.4,
+        None,
+        Some(1000.0),
+    );
+}
+
+/// Transition from utility service to a formed upstream island.
+fn form_upstream_island(dwelling: &mut Dwelling) {
+    dwelling.step().expect("utility up");
+    dwelling.set_grid_voltage(0.0).expect("outage");
+    dwelling.step().expect("outage first step");
+    dwelling.step().expect("upstream island");
+}
+
+/// An equipment's grid-facing active power, positive when consuming.
+fn equipment_active_power_w(dwelling: &Dwelling, name: &str) -> f64 {
+    dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == name)
+        .and_then(|eq| eq.telemetry().get("active_power_kw"))
+        .unwrap_or_else(|| panic!("active power for {name}"))
+}
+
+/// The downstream UPS uses exactly the expected input power without
+/// shedding any load from the upstream island.
+fn assert_inline_input_power_and_balance(dwelling: &Dwelling, expected_w: f64) {
+    let ups_w = equipment_active_power_w(dwelling, "InlineUps");
+    assert!(
+        (ups_w - expected_w).abs() < 1.0,
+        "expected {expected_w} W of upstream-limited input power, got {ups_w} W"
+    );
+    let telem = dwelling.telemetry().expect("telemetry");
+    assert!(
+        telem.island_unserved_w.abs() < 1.0,
+        "the bounded recharge must not shed island load, got {} W unserved",
+        telem.island_unserved_w
+    );
+}
+
 /// A real standalone PV array on MAIN, initialized with its irradiance
 /// surface present before the roster registers it.
 fn add_main_pv(dwelling: &mut Dwelling, name: &str, capacity_w: f64) {
@@ -137,7 +210,7 @@ fn add_main_pv(dwelling: &mut Dwelling, name: &str, capacity_w: f64) {
 }
 
 /// A real DC-coupled hybrid on MAIN with a declared PV array.
-fn add_main_hybrid(dwelling: &mut Dwelling, name: &str, capacity_w: f64) {
+fn add_main_hybrid(dwelling: &mut Dwelling, name: &str, capacity_w: f64, inverter_ac_limit_w: f64) {
     let mut cfg = battery_config(Some(vec![BusId::MAIN]), 5000.0, 0.95, None);
     cfg.dc_pv = Some(
         serde_json::from_value(serde_json::json!({
@@ -147,7 +220,7 @@ fn add_main_hybrid(dwelling: &mut Dwelling, name: &str, capacity_w: f64) {
         }))
         .expect("DC PV config"),
     );
-    cfg.inverter_ac_limit_w = Some(5000.0);
+    cfg.inverter_ac_limit_w = Some(inverter_ac_limit_w);
     let orientations = cfg
         .dc_pv
         .as_ref()
@@ -245,6 +318,10 @@ fn battery_config(
         grid_forming: None,
         min_dwell_steps: 0,
         der_1547: None,
+        bypass_mode: false,
+        pass_through_limit_w: None,
+        bypass_efficiency: None,
+        bypass_charge_limit_w: None,
     }
 }
 
@@ -600,7 +677,7 @@ fn standalone_pv_does_not_serve_a_separate_island() {
 fn hybrid_pv_does_not_serve_a_separate_island() {
     let mut dwelling = empty_dwelling("hybrid-pv-component-isolation");
     add_load(&mut dwelling, "SubLoad", 600.0, BusId(1));
-    add_main_hybrid(&mut dwelling, "MainHybrid", 1000.0);
+    add_main_hybrid(&mut dwelling, "MainHybrid", 1000.0, 5000.0);
     add_battery(
         &mut dwelling,
         "SubBattery",
@@ -1035,6 +1112,36 @@ fn caller_supplied_automatic_bms_on_sub_bus_is_rejected() {
     );
 }
 
+/// A single-bus bypass UPS has no sub-bus scope to trigger the generic
+/// automatic-controller rejection, so its own pass-through contract must
+/// reject an actor-owning external BMS at registration.
+#[test]
+fn single_bus_bypass_rejects_automatic_bms_actor() {
+    let mut dwelling = empty_dwelling("single-bus-bypass-automatic-bms");
+    add_load(&mut dwelling, "MainLoad", 500.0, BusId::MAIN);
+    let mut cfg = battery_config(Some(vec![BusId::MAIN]), 5000.0, 0.6, None);
+    cfg.bypass_mode = true;
+    cfg.bypass_efficiency = Some(1.0);
+    cfg.bypass_charge_limit_w = Some(0.0);
+    let config =
+        EquipmentConfig::from_typed("InlineUps".to_string(), "Battery".to_string(), cfg).unwrap();
+    let mut battery = Battery::new(config.clone());
+    battery
+        .init(&config, &dwelling.latest_env().clone())
+        .expect("init bypass battery");
+    dwelling
+        .add_equipment(Box::new(battery))
+        .expect("add bypass battery");
+
+    let err = dwelling
+        .add_actor(Box::new(automatic_bms("InlineUps")))
+        .expect_err("an automatic BMS cannot own a pass-through UPS");
+    assert!(
+        err.to_string().contains("bypass") && err.to_string().contains("InlineUps"),
+        "the error must name the bypass contract and UPS, got: {err}"
+    );
+}
+
 /// Replacement revalidates a surviving caller-supplied BMS against the
 /// proposed bus scope and leaves the original equipment installed on failure.
 #[test]
@@ -1205,5 +1312,696 @@ fn dynamic_replace_with_an_undeclared_output_bus_is_rejected_atomically() {
             .iter()
             .any(|eq| eq.descriptor().name == "SubLoad"),
         "the rejected replacement leaves the original equipment installed"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Inline bypass UPS
+// ---------------------------------------------------------------------------
+
+/// With the utility up an inline bypass UPS passes its downstream load
+/// through: both buses appear in the premise totals, the UPS reports
+/// `bypass_active == 1` with the downstream load as `pass_through_power_kw`,
+/// and the pack does not discharge. On outage the UPS islands the backed bus.
+#[test]
+fn inline_bypass_ups_passes_through_utility_up_and_islands_on_outage() {
+    let mut dwelling = empty_dwelling("bypass-ups-w5");
+    add_load(&mut dwelling, "MainLoad", 1000.0, BusId::MAIN);
+    add_load(&mut dwelling, "SubLoad", 500.0, BusId(1));
+    add_bypass_battery(
+        &mut dwelling,
+        "InlineUps",
+        BusId::MAIN,
+        vec![BusId(1)],
+        0.6,
+        Some(3000.0),
+        Some(0.0),
+    );
+
+    dwelling.step().expect("utility-up bypass step");
+    let telem = dwelling.telemetry().expect("telemetry");
+    assert!(!telem.islanded, "the utility is up");
+    assert!(
+        (telem.total_power_w - 1500.0).abs() < 10.0,
+        "both buses appear in the premise total, got {} W",
+        telem.total_power_w
+    );
+    assert!(
+        (telem.grid_interchange_w - 1500.0).abs() < 10.0,
+        "grid interchange includes both buses, got {} W",
+        telem.grid_interchange_w
+    );
+    let ups = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "InlineUps")
+        .expect("inline UPS");
+    assert_eq!(ups.telemetry().get("bypass_active"), Some(1.0));
+    assert!(
+        (ups.telemetry().get("pass_through_power_kw").unwrap_or(-1.0) - 500.0).abs() < 1e-6,
+        "pass-through power is the downstream load, got {:?}",
+        ups.telemetry().get("pass_through_power_kw")
+    );
+    assert!(
+        ups.telemetry().get("active_power_kw").unwrap_or(-1.0) >= -1e-9,
+        "the pack never discharges in bypass, got {:?}",
+        ups.telemetry().get("active_power_kw")
+    );
+
+    // Outage: the backed bus islands on the UPS, MAIN drops to zero.
+    dwelling.set_grid_voltage(0.0).expect("outage");
+    dwelling.step().expect("outage first step");
+    dwelling.step().expect("sub-bus island formation");
+
+    let telem = dwelling.telemetry().expect("telemetry");
+    assert!(telem.islanded, "the backed sub-bus islands");
+    assert_eq!(telem.grid_interchange_w, 0.0);
+    assert_eq!(bus_entry(&dwelling, BusId::MAIN).voltage_pu, 0.0);
+    assert!(bus_entry(&dwelling, BusId(1)).energized);
+    assert!(delivered_load_w(&dwelling, "SubLoad") > 1.0);
+    assert_eq!(delivered_load_w(&dwelling, "MainLoad"), 0.0);
+    assert!(
+        telem.island_unserved_w.abs() < 1.0,
+        "the UPS covers its backed load exactly, got {} W",
+        telem.island_unserved_w
+    );
+    let ups = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "InlineUps")
+        .expect("inline UPS");
+    assert_eq!(ups.telemetry().get("bypass_active"), Some(0.0));
+}
+
+/// A single-bus bypass UPS supplies both the served load and its own AC
+/// auxiliaries from the pack, leaving no phantom island shortfall.
+#[test]
+fn single_bus_bypass_island_covers_its_ac_auxiliaries() {
+    let mut dwelling = empty_dwelling("single-bus-bypass-auxiliaries");
+    add_load(&mut dwelling, "MainLoad", 500.0, BusId::MAIN);
+    let mut cfg = battery_config(Some(vec![BusId::MAIN]), 5000.0, 0.6, None);
+    cfg.bypass_mode = true;
+    cfg.bypass_efficiency = Some(1.0);
+    cfg.bypass_charge_limit_w = Some(0.0);
+    cfg.standby_power_w = Some(50.0);
+    let config =
+        EquipmentConfig::from_typed("InlineUps".to_string(), "Battery".to_string(), cfg).unwrap();
+    let mut bat = Battery::new(config.clone());
+    bat.init(&config, &dwelling.latest_env().clone())
+        .expect("init bypass battery");
+    dwelling
+        .add_equipment(Box::new(bat))
+        .expect("add bypass battery");
+
+    dwelling.step().expect("utility up");
+    dwelling.set_grid_voltage(0.0).expect("outage");
+    dwelling.step().expect("outage first step");
+    dwelling.step().expect("single-bus island");
+
+    let telem = dwelling.telemetry().expect("telemetry");
+    assert!(
+        telem.island_unserved_w.abs() < 1e-6,
+        "the pack must cover the load and its 50 W standby draw, got {} W unserved",
+        telem.island_unserved_w
+    );
+}
+
+/// A whole-home source on MAIN plus an inline bypass UPS on `BusId(1)` forms
+/// one live component during whole-home islanding and transitions cleanly to
+/// a UPS-only island when the whole-home source stops, with zero phantom
+/// imbalance at each step and a clean recovery when the utility returns.
+#[test]
+fn whole_home_source_and_inline_bypass_ups_transition_cleanly() {
+    let mut dwelling = empty_dwelling("bypass-ups-w8");
+    add_load(&mut dwelling, "MainLoad", 800.0, BusId::MAIN);
+    add_load(&mut dwelling, "SubLoad", 500.0, BusId(1));
+    // Whole-home battery on MAIN with no scope: it backs every declared bus.
+    add_battery(
+        &mut dwelling,
+        "WholeHome",
+        BusId::MAIN,
+        None,
+        5000.0,
+        0.8,
+        None,
+    );
+    // Inline bypass UPS on MAIN backing only bus 1.
+    add_bypass_battery(
+        &mut dwelling,
+        "InlineUps",
+        BusId::MAIN,
+        vec![BusId(1)],
+        0.8,
+        None,
+        Some(0.0),
+    );
+
+    dwelling.step().expect("utility up");
+
+    // Whole-home island: one {MAIN, 1} live component, fully balanced.
+    dwelling.set_grid_voltage(0.0).expect("outage");
+    dwelling.step().expect("outage first step");
+    dwelling.step().expect("whole-home island formation");
+    let telem = dwelling.telemetry().expect("telemetry");
+    assert!(telem.islanded);
+    assert!(bus_entry(&dwelling, BusId::MAIN).energized);
+    assert!(bus_entry(&dwelling, BusId(1)).energized);
+    assert!(
+        telem.island_unserved_w.abs() < 1.0,
+        "the whole-home island balances, got {} W unserved",
+        telem.island_unserved_w
+    );
+    assert!(
+        telem.island_excess_w.abs() < 1.0,
+        "no phantom imbalance, got {} W excess",
+        telem.island_excess_w
+    );
+
+    // Stop the whole-home source: only the UPS island remains. The control
+    // is dispatched on the next step, so the island drop lands the step
+    // after that.
+    dwelling.apply_control("WholeHome", ControlSignal::GridConnect { connected: false });
+    dwelling.step().expect("apply the whole-home disconnect");
+    dwelling.step().expect("UPS-only island");
+    let telem = dwelling.telemetry().expect("telemetry");
+    assert!(telem.islanded, "the UPS-only island reports islanded");
+    assert_eq!(
+        bus_entry(&dwelling, BusId::MAIN).voltage_pu,
+        0.0,
+        "the unbacked main bus is dead"
+    );
+    assert!(bus_entry(&dwelling, BusId(1)).energized);
+    assert!(delivered_load_w(&dwelling, "SubLoad") > 1.0);
+    assert_eq!(delivered_load_w(&dwelling, "MainLoad"), 0.0);
+    assert!(
+        telem.island_unserved_w.abs() < 1.0,
+        "the UPS covers the backed load, got {} W unserved",
+        telem.island_unserved_w
+    );
+
+    // Utility recovery closes every island.
+    dwelling.set_grid_voltage(1.0).expect("utility restoration");
+    dwelling.step().expect("recovery step");
+    let telem = dwelling.telemetry().expect("telemetry");
+    assert!(!telem.islanded, "recovery closes the island");
+    assert!(bus_entry(&dwelling, BusId::MAIN).energized);
+    assert!(bus_entry(&dwelling, BusId(1)).energized);
+    assert!(
+        (telem.grid_interchange_w - 1300.0).abs() < 10.0,
+        "the restored PCC meters both buses, got {} W",
+        telem.grid_interchange_w
+    );
+}
+
+/// A downstream overload is a run-stopping invariant breach, not an
+/// equipment failure the generic rollback budget can tolerate and continue.
+#[test]
+fn bypass_overload_fails_the_dwelling_step_without_mutating_soc() {
+    let mut dwelling = empty_dwelling("bypass-overload-fail-closed");
+    add_load(&mut dwelling, "SubLoad", 1500.0, BusId(1));
+    add_bypass_battery(
+        &mut dwelling,
+        "InlineUps",
+        BusId::MAIN,
+        vec![BusId(1)],
+        0.6,
+        Some(1000.0),
+        Some(0.0),
+    );
+    let soc_before = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "InlineUps")
+        .and_then(|eq| eq.telemetry().get("soc"))
+        .expect("UPS SOC");
+
+    let err = dwelling
+        .step()
+        .expect_err("the first overloaded step must fail closed");
+    match err {
+        hares_types::HaresError::InvariantViolation { check_name, .. } => {
+            assert!(check_name.contains("pass_through_limit"), "{check_name}");
+            assert!(check_name.contains("InlineUps"), "{check_name}");
+        }
+        other => panic!("expected the pass-through invariant, got {other:?}"),
+    }
+    let soc_after = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "InlineUps")
+        .and_then(|eq| eq.telemetry().get("soc"))
+        .expect("UPS SOC");
+    assert_eq!(soc_after, soc_before, "the overload must not commit SOC");
+}
+
+/// A discharge command while the bypass input is live is a caller error,
+/// not a recoverable equipment failure that the dwelling may tolerate.
+#[test]
+fn bypass_discharge_command_fails_the_dwelling_step() {
+    let mut dwelling = empty_dwelling("bypass-discharge-fail-closed");
+    add_load(&mut dwelling, "SubLoad", 500.0, BusId(1));
+    add_bypass_battery(
+        &mut dwelling,
+        "InlineUps",
+        BusId::MAIN,
+        vec![BusId(1)],
+        0.6,
+        None,
+        Some(0.0),
+    );
+    dwelling.apply_control(
+        "InlineUps",
+        ControlSignal::PowerSetpoint {
+            active_power_w: -1000.0,
+            reactive_power_var: None,
+            min_soc: None,
+            max_soc: None,
+        },
+    );
+
+    let err = dwelling
+        .step()
+        .expect_err("the bypass discharge command must fail closed");
+    assert!(
+        matches!(err, hares_types::HaresError::Control(_)) && err.to_string().contains("bypass"),
+        "expected the typed bypass control rejection, got {err:?}"
+    );
+}
+
+/// While a whole-home source holds the input island live, the downstream UPS
+/// may recharge through bypass. The upstream source sees and serves that
+/// recharge in the same step rather than treating the pre-source net as a
+/// reason to suppress it.
+#[test]
+fn whole_home_island_supplies_bypass_recharge_in_the_same_step() {
+    let mut dwelling = empty_dwelling("bypass-upstream-island-recharge");
+    add_load(&mut dwelling, "MainLoad", 800.0, BusId::MAIN);
+    add_load(&mut dwelling, "SubLoad", 500.0, BusId(1));
+    add_battery(
+        &mut dwelling,
+        "WholeHome",
+        BusId::MAIN,
+        None,
+        5000.0,
+        0.9,
+        None,
+    );
+    add_bypass_battery(
+        &mut dwelling,
+        "InlineUps",
+        BusId::MAIN,
+        vec![BusId(1)],
+        0.4,
+        None,
+        Some(1000.0),
+    );
+
+    dwelling.step().expect("utility up");
+    dwelling.set_grid_voltage(0.0).expect("outage");
+    dwelling.step().expect("outage first step");
+    dwelling.step().expect("whole-home island");
+
+    let ups_w = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "InlineUps")
+        .and_then(|eq| eq.telemetry().get("active_power_kw"))
+        .expect("UPS active power");
+    assert!(
+        (ups_w - 1000.0).abs() < 1.0,
+        "the live upstream island must supply the capped recharge, got {ups_w} W"
+    );
+    let telem = dwelling.telemetry().expect("telemetry");
+    assert!(
+        telem.island_unserved_w.abs() < 1.0,
+        "the upstream source must cover load plus recharge, got {} W unserved",
+        telem.island_unserved_w
+    );
+}
+
+/// A bypass UPS yields to the upstream source's actual capability: when the
+/// source's headroom is less than the load plus the recharge cap, the UPS
+/// recharges only into the remaining headroom and the island stays balanced.
+#[test]
+fn bypass_recharge_yields_to_bounded_upstream_headroom() {
+    let mut dwelling = empty_dwelling("bypass-upstream-headroom");
+    add_load(&mut dwelling, "MainLoad", 800.0, BusId::MAIN);
+    add_load(&mut dwelling, "SubLoad", 500.0, BusId(1));
+    // 1500 W capability against 1300 W load leaves 200 W for the recharge,
+    // far below the UPS's 1000 W cap.
+    add_battery(
+        &mut dwelling,
+        "WholeHome",
+        BusId::MAIN,
+        None,
+        1500.0,
+        0.9,
+        None,
+    );
+    add_bypass_battery(
+        &mut dwelling,
+        "InlineUps",
+        BusId::MAIN,
+        vec![BusId(1)],
+        0.4,
+        None,
+        Some(1000.0),
+    );
+
+    dwelling.step().expect("utility up");
+    dwelling.set_grid_voltage(0.0).expect("outage");
+    dwelling.step().expect("outage first step");
+    dwelling.step().expect("whole-home island");
+
+    let ups_w = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "InlineUps")
+        .and_then(|eq| eq.telemetry().get("active_power_kw"))
+        .expect("UPS active power");
+    assert!(
+        (ups_w - 200.0).abs() < 1.0,
+        "the recharge must stop at the upstream headroom, got {ups_w} W"
+    );
+    let telem = dwelling.telemetry().expect("telemetry");
+    assert!(
+        telem.island_unserved_w.abs() < 1.0,
+        "the bounded recharge must not shed island load, got {} W unserved",
+        telem.island_unserved_w
+    );
+}
+
+/// Upstream headroom must cover the UPS's input-side auxiliaries and bypass
+/// loss as well as its pack recharge.
+#[test]
+fn bypass_recharge_reserves_upstream_headroom_for_input_losses() {
+    let mut dwelling = empty_dwelling("bypass-input-loss-headroom");
+    add_load(&mut dwelling, "MainLoad", 800.0, BusId::MAIN);
+    add_load(&mut dwelling, "SubLoad", 500.0, BusId(1));
+    add_battery(
+        &mut dwelling,
+        "WholeHome",
+        BusId::MAIN,
+        None,
+        1500.0,
+        0.9,
+        None,
+    );
+    let mut cfg = battery_config(Some(vec![BusId(1)]), 5000.0, 0.4, None);
+    cfg.bypass_mode = true;
+    cfg.bypass_efficiency = Some(0.9);
+    cfg.bypass_charge_limit_w = Some(1000.0);
+    cfg.standby_power_w = Some(50.0);
+    let config =
+        EquipmentConfig::from_typed("InlineUps".to_string(), "Battery".to_string(), cfg).unwrap();
+    let mut bat = Battery::new(config.clone());
+    bat.init(&config, &dwelling.latest_env().clone())
+        .expect("init bypass battery");
+    dwelling
+        .add_equipment(Box::new(bat))
+        .expect("add bypass battery");
+    form_upstream_island(&mut dwelling);
+
+    // The 1500 W source has 200 W beyond the 1300 W house load. The UPS
+    // spends 50 W on standby and 55.56 W on bypass loss before pack recharge.
+    assert_inline_input_power_and_balance(&dwelling, 200.0);
+}
+
+/// Generator ramp and parasitic limits narrow the same-step supply available
+/// for downstream recharge, not just the generator's eventual nameplate output.
+#[test]
+fn bypass_recharge_yields_to_generator_ramp_and_parasitic_limits() {
+    let mut dwelling = empty_dwelling("bypass-generator-deliverable-headroom");
+    add_load(&mut dwelling, "MainLoad", 800.0, BusId::MAIN);
+    add_load(&mut dwelling, "SubLoad", 500.0, BusId(1));
+    let typed: hares_equipment::GeneratorConfig = serde_json::from_value(serde_json::json!({
+        "rated_power_w": 5000.0,
+        "fuel_type": "Gas",
+        "efficiency_type": "constant",
+        "eta_electric": 0.3,
+        "standby_mode": true,
+        "delta_w_per_s": 30.0,
+        "parasitic_fraction": 0.1
+    }))
+    .expect("generator config");
+    let config = EquipmentConfig::from_typed(
+        "WholeHomeGenerator".to_string(),
+        "Gas Generator".to_string(),
+        typed,
+    )
+    .expect("typed generator config");
+    let mut generator = hares_equipment::EquipmentRegistry::new()
+        .create("Gas Generator", config.clone())
+        .expect("create generator");
+    generator
+        .init(&config, &dwelling.latest_env().clone())
+        .expect("init generator");
+    dwelling
+        .add_equipment(generator)
+        .expect("add whole-home generator");
+    add_inline_recharge_ups(&mut dwelling);
+    form_upstream_island(&mut dwelling);
+
+    // Sixty seconds of ramp permits 1800 W gross, or 1620 W after the
+    // parasitic load. The 1300 W house load leaves 320 W for recharge.
+    assert_inline_input_power_and_balance(&dwelling, 320.0);
+}
+
+/// A hybrid upstream source cannot deliver its pack's full nameplate through
+/// a smaller shared inverter, so the downstream UPS recharges only into the
+/// inverter headroom remaining after the house load.
+#[test]
+fn bypass_recharge_yields_to_upstream_hybrid_inverter_limit() {
+    let mut dwelling = empty_dwelling("bypass-hybrid-inverter-headroom");
+    add_load(&mut dwelling, "MainLoad", 800.0, BusId::MAIN);
+    add_load(&mut dwelling, "SubLoad", 500.0, BusId(1));
+    add_main_hybrid(&mut dwelling, "WholeHomeHybrid", 1000.0, 1500.0);
+    add_inline_recharge_ups(&mut dwelling);
+    form_upstream_island(&mut dwelling);
+
+    assert_inline_input_power_and_balance(&dwelling, 200.0);
+}
+
+/// An AC-coupled upstream battery's configured delivery limit also bounds
+/// the supply it can offer a downstream UPS during the same islanded step.
+#[test]
+fn bypass_recharge_yields_to_upstream_battery_export_limit() {
+    let mut dwelling = empty_dwelling("bypass-battery-export-headroom");
+    add_load(&mut dwelling, "MainLoad", 800.0, BusId::MAIN);
+    add_load(&mut dwelling, "SubLoad", 500.0, BusId(1));
+    let mut cfg = battery_config(None, 5000.0, 0.9, None);
+    cfg.export_limit_w = Some(1500.0);
+    let config = EquipmentConfig::from_typed("WholeHome".to_string(), "Battery".to_string(), cfg)
+        .expect("typed battery config");
+    let mut battery = Battery::new(config.clone());
+    battery
+        .init(&config, &dwelling.latest_env().clone())
+        .expect("init whole-home battery");
+    dwelling
+        .add_equipment(Box::new(battery))
+        .expect("add whole-home battery");
+    add_inline_recharge_ups(&mut dwelling);
+    form_upstream_island(&mut dwelling);
+
+    assert_inline_input_power_and_balance(&dwelling, 200.0);
+}
+
+/// The upstream pack's electrical ceiling, not only its nameplate rating,
+/// bounds the recharge a downstream bypass UPS may draw.
+#[test]
+fn bypass_recharge_yields_to_upstream_pack_electrical_limit() {
+    let mut dwelling = empty_dwelling("bypass-pack-electrical-headroom");
+    add_load(&mut dwelling, "MainLoad", 800.0, BusId::MAIN);
+    add_load(&mut dwelling, "SubLoad", 500.0, BusId(1));
+    let mut cfg = battery_config(None, 5000.0, 0.9, None);
+    cfg.n_series = Some(96);
+    cfg.n_parallel = Some(1);
+    cfg.cell_resistance_ohm = Some(0.2);
+    cfg.discharge_efficiency = Some(0.97);
+    let config = EquipmentConfig::from_typed("WholeHome".to_string(), "Battery".to_string(), cfg)
+        .expect("typed battery config");
+    let mut battery = Battery::new(config.clone());
+    battery
+        .init(&config, &dwelling.latest_env().clone())
+        .expect("init whole-home battery");
+    dwelling
+        .add_equipment(Box::new(battery))
+        .expect("add whole-home battery");
+    add_inline_recharge_ups(&mut dwelling);
+    dwelling.step().expect("utility up");
+    dwelling.set_grid_voltage(0.0).expect("outage");
+    dwelling.step().expect("outage first step");
+
+    // Evaluate the physical bound independently at the SOC the coordinator
+    // will see before the upstream source steps.
+    let source_soc = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "WholeHome")
+        .and_then(|eq| eq.telemetry().get("soc"))
+        .expect("upstream SOC");
+    let cell_ocv = hares_equipment::OcvTable::default_li_nmc().voltage_at_soc(source_soc);
+    let pack_ocv = 96.0 * cell_ocv;
+    let pack_resistance = 96.0 * 0.2;
+    let source_capability_w = pack_ocv.powi(2) / (4.0 * pack_resistance) * 0.97;
+    let expected_recharge_w = (source_capability_w - 1300.0).clamp(0.0, 1000.0);
+
+    dwelling.step().expect("upstream island");
+    assert_inline_input_power_and_balance(&dwelling, expected_recharge_w);
+}
+
+/// An upstream battery held at an explicit idle setpoint can form the island
+/// but cannot follow additional load, so it offers no downstream recharge.
+#[test]
+fn bypass_recharge_waits_for_a_load_following_upstream_source() {
+    let mut dwelling = empty_dwelling("bypass-commanded-upstream-source");
+    add_load(&mut dwelling, "MainLoad", 800.0, BusId::MAIN);
+    add_load(&mut dwelling, "SubLoad", 500.0, BusId(1));
+    add_battery(
+        &mut dwelling,
+        "WholeHome",
+        BusId::MAIN,
+        None,
+        5000.0,
+        0.9,
+        None,
+    );
+    add_inline_recharge_ups(&mut dwelling);
+    dwelling.apply_control(
+        "WholeHome",
+        ControlSignal::PowerSetpoint {
+            active_power_w: 0.0,
+            reactive_power_var: None,
+            min_soc: None,
+            max_soc: None,
+        },
+    );
+    form_upstream_island(&mut dwelling);
+
+    let ups_w = equipment_active_power_w(&dwelling, "InlineUps");
+    assert!(
+        ups_w.abs() < 1.0,
+        "a commanded upstream source must not promise recharge headroom, got {ups_w} W"
+    );
+}
+
+/// A multi-bus bypass UPS with no explicit scope would couple the whole home
+/// to the UPS; the roster rejects it before mutating state.
+#[test]
+fn multi_bus_bypass_ups_without_a_scope_is_rejected() {
+    let mut dwelling = empty_dwelling("bypass-ups-no-scope");
+    add_load(&mut dwelling, "SubLoad", 500.0, BusId(1));
+    let mut cfg = battery_config(None, 5000.0, 0.6, None);
+    cfg.bypass_mode = true;
+    let mut config =
+        EquipmentConfig::from_typed("InlineUps".to_string(), "Battery".to_string(), cfg).unwrap();
+    config.electrical_bus_id = BusId::MAIN;
+    let env = dwelling.latest_env().clone();
+    let mut bat = Battery::new(config.clone());
+    bat.init(&config, &env).expect("init bypass battery");
+    let before = dwelling.equipment().len();
+    let err = dwelling
+        .add_equipment(Box::new(bat))
+        .expect_err("a multi-bus bypass UPS must declare its backed buses");
+    assert!(
+        err.to_string().contains("bypass") && err.to_string().contains("InlineUps"),
+        "the error must name the bypass UPS, got: {err}"
+    );
+    assert_eq!(dwelling.equipment().len(), before);
+}
+
+/// When the UPS's pack hits its floor the backed bus drops cleanly to zero on
+/// the following step: the load, standby and heater all stop together.
+#[test]
+fn bypass_ups_soc_exhaustion_drops_the_backed_bus_cleanly() {
+    let mut dwelling = empty_dwelling("bypass-soc-exhaustion");
+    add_load(&mut dwelling, "MainLoad", 500.0, BusId::MAIN);
+    add_load(&mut dwelling, "SubLoad", 300.0, BusId(1));
+    let mut cfg = battery_config(Some(vec![BusId(1)]), 1000.0, 0.1001, None);
+    cfg.bypass_mode = true;
+    cfg.bypass_efficiency = Some(1.0);
+    cfg.bypass_charge_limit_w = Some(0.0);
+    cfg.min_soc = Some(0.1);
+    let mut config =
+        EquipmentConfig::from_typed("InlineUps".to_string(), "Battery".to_string(), cfg).unwrap();
+    config.electrical_bus_id = BusId::MAIN;
+    let env = dwelling.latest_env().clone();
+    let mut bat = Battery::new(config.clone());
+    bat.init(&config, &env).expect("init bypass battery");
+    dwelling
+        .add_equipment(Box::new(bat))
+        .expect("add bypass battery");
+
+    dwelling.step().expect("utility up");
+    dwelling.set_grid_voltage(0.0).expect("outage");
+    dwelling.step().expect("outage first step");
+    dwelling
+        .step()
+        .expect("island formation drains the pack to its floor");
+    // The pack is at its floor, so the next step opens the bypass switch.
+    dwelling.step().expect("soc exhaustion step");
+
+    assert!(
+        !bus_entry(&dwelling, BusId(1)).energized,
+        "the backed bus drops when the pack hits its floor"
+    );
+    assert_eq!(
+        bus_entry(&dwelling, BusId(1)).voltage_pu,
+        0.0,
+        "the dropped bus is de-energized"
+    );
+    assert_eq!(
+        delivered_load_w(&dwelling, "SubLoad"),
+        0.0,
+        "the dropped bus force-offs its load"
+    );
+}
+
+/// A sub-bus whose own source is exhausted stays dead even while the main
+/// bus is live on a different source: a plain (non-bypass) sub-bus never
+/// silently couples to a live main bus.
+#[test]
+fn dead_sub_bus_source_does_not_couple_to_a_live_main_bus() {
+    let mut dwelling = empty_dwelling("dead-sub-source-live-main");
+    add_load(&mut dwelling, "MainLoad", 800.0, BusId::MAIN);
+    add_load(&mut dwelling, "SubLoad", 500.0, BusId(1));
+    add_battery(
+        &mut dwelling,
+        "MainBattery",
+        BusId::MAIN,
+        Some(vec![BusId::MAIN]),
+        5000.0,
+        0.8,
+        None,
+    );
+    // The sub-bus battery sits at its floor, so it cannot island the sub-bus.
+    add_battery(
+        &mut dwelling,
+        "SubBattery",
+        BusId(1),
+        Some(vec![BusId(1)]),
+        5000.0,
+        0.1,
+        None,
+    );
+
+    dwelling.step().expect("utility up");
+    dwelling.set_grid_voltage(0.0).expect("outage");
+    dwelling.step().expect("outage first step");
+    dwelling.step().expect("island formation");
+
+    assert!(
+        bus_entry(&dwelling, BusId::MAIN).energized,
+        "the main bus is backed by its available source"
+    );
+    assert!(
+        !bus_entry(&dwelling, BusId(1)).energized,
+        "an exhausted sub-bus source leaves the sub-bus dead"
+    );
+    assert_eq!(bus_entry(&dwelling, BusId(1)).voltage_pu, 0.0);
+    assert_eq!(
+        delivered_load_w(&dwelling, "SubLoad"),
+        0.0,
+        "the dead sub-bus force-offs its load"
     );
 }

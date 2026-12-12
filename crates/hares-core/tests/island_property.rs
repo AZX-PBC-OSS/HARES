@@ -186,6 +186,10 @@ fn build_case(scratch: &Path, case: (usize, IslandCase)) -> Dwelling {
         } else {
             None
         },
+        bypass_mode: false,
+        pass_through_limit_w: None,
+        bypass_efficiency: None,
+        bypass_charge_limit_w: None,
     };
     let config =
         EquipmentConfig::from_typed("Battery".to_string(), "Battery".to_string(), battery_config)

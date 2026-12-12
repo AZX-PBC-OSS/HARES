@@ -124,6 +124,37 @@ pub struct BatteryConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backed_buses: Option<Vec<BusId>>,
 
+    /// Whether this battery is an inline UPS running in bypass mode: while
+    /// its AC input bus is energized (utility up or an upstream island), the
+    /// downstream backed loads pass through with zero pack discharge, and on
+    /// input loss the UPS islands its backed buses on stored energy. A
+    /// bypass UPS is a pass-through device, so it carries no automatic
+    /// control mode and never discharges on command while its input is live.
+    #[serde(default)]
+    pub bypass_mode: bool,
+
+    /// The continuous active-power rating of the UPS's bypass path `[W]`.
+    /// The adjusted gross downstream load is checked against this before the
+    /// step commits storage; a breach fails closed with a typed invariant
+    /// error and no SOC mutation. `None` leaves the pass-through unbounded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass_through_limit_w: Option<f64>,
+
+    /// The one-way efficiency of the UPS's bypass path, in `(0, 1]`. `None`
+    /// models an ideal switch (zero pass-through loss) and raises a
+    /// structured init warning; `Some(eta)` books the raw input-side loss
+    /// `D_pos * (1 / eta - 1)` on the AC input bus so the solver applies the
+    /// ZIP load model once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bypass_efficiency: Option<f64>,
+
+    /// The maximum utility AC recharge power while in bypass `[W]`. `None`
+    /// recharges up to `max_charge_w`; `Some(0.0)` disables utility AC
+    /// recharge (DC-coupled PV still charges the pack); `Some(w)` caps the
+    /// AC leg.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bypass_charge_limit_w: Option<f64>,
+
     // Actor-level dwell: minimum steps a mode/action must persist before it can change.
     // Defaults to 0 (no dwell enforcement) for backward compatibility.
     #[serde(default)]
@@ -397,11 +428,58 @@ impl BatteryConfig {
                 ));
             }
         }
-        if let Some(text) = &self.bms_mode {
-            parse_bms_mode(text)?;
-        }
+        let bms_mode = self.bms_mode.as_deref().map(parse_bms_mode).transpose()?;
         if let Some(text) = &self.grid_export_rule {
             parse_grid_export_rule(text)?;
+        }
+        // The bypass-only knobs describe the pass-through path; declaring
+        // any of them without `bypass_mode` is dead configuration.
+        for (name, val) in [
+            ("pass_through_limit_w", self.pass_through_limit_w),
+            ("bypass_efficiency", self.bypass_efficiency),
+            ("bypass_charge_limit_w", self.bypass_charge_limit_w),
+        ] {
+            if !self.bypass_mode && val.is_some() {
+                return Err(HaresError::Equipment(format!(
+                    "battery {name} is only valid with bypass_mode: a non-bypass \
+                     battery has no pass-through path to size"
+                )));
+            }
+        }
+        if let Some(limit_w) = self.pass_through_limit_w
+            && (!limit_w.is_finite() || limit_w <= 0.0)
+        {
+            return Err(HaresError::Equipment(format!(
+                "battery pass_through_limit_w must be finite and > 0, got {limit_w}"
+            )));
+        }
+        if let Some(eta) = self.bypass_efficiency
+            && (!eta.is_finite() || eta <= 0.0 || eta > 1.0)
+        {
+            return Err(HaresError::Equipment(format!(
+                "battery bypass_efficiency must be finite and within (0, 1], got {eta}"
+            )));
+        }
+        if let Some(limit_w) = self.bypass_charge_limit_w
+            && (!limit_w.is_finite() || limit_w < 0.0)
+        {
+            return Err(HaresError::Equipment(format!(
+                "battery bypass_charge_limit_w must be finite and >= 0, got {limit_w}"
+            )));
+        }
+        if self.bypass_mode && self.grid_forming == Some(false) {
+            return Err(HaresError::Equipment(
+                "battery grid_forming must not be false with bypass_mode: a bypass \
+                 UPS must island its backed buses on input loss"
+                    .to_string(),
+            ));
+        }
+        if self.bypass_mode && bms_mode.is_some_and(|mode| !matches!(mode, BmsMode::Manual)) {
+            return Err(HaresError::Equipment(
+                "battery bms_mode must be absent or Manual with bypass_mode: an \
+                 actor-owning control cannot dispatch a pass-through UPS"
+                    .to_string(),
+            ));
         }
         if let Some(buses) = &self.backed_buses {
             if buses.is_empty() {
@@ -702,6 +780,49 @@ impl hares_types::DescribeFields for BatteryConfig {
                 },
             ),
             (
+                "bypass_mode",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "whether the unit is an inline UPS running in bypass mode: \
+                         pass-through while its AC input bus is energized, \
+                         stored-energy islanding on input loss",
+                    ),
+                    ..Default::default()
+                },
+            ),
+            (
+                "pass_through_limit_w",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the continuous active-power rating of the bypass path, watts; \
+                         the adjusted gross downstream load is checked against it \
+                         before storage commits",
+                    ),
+                    ..Default::default()
+                },
+            ),
+            (
+                "bypass_efficiency",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the one-way efficiency of the bypass path in (0, 1]; absent \
+                         models an ideal switch and warns at init",
+                    ),
+                    ..Default::default()
+                },
+            ),
+            (
+                "bypass_charge_limit_w",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the maximum utility AC recharge power while in bypass, \
+                         watts; absent recharges up to max_charge_w, zero disables \
+                         utility AC recharge",
+                    ),
+                    ..Default::default()
+                },
+            ),
+            (
                 "grid_forming",
                 hares_types::FieldMeta {
                     description: Some("whether the unit is grid-forming"),
@@ -798,6 +919,10 @@ mod tests {
     fn minimal_battery_config() -> BatteryConfig {
         BatteryConfig {
             backed_buses: None,
+            bypass_mode: false,
+            pass_through_limit_w: None,
+            bypass_efficiency: None,
+            bypass_charge_limit_w: None,
             der_1547: None,
             equipment_id: None,
             zone_id: None,
@@ -1126,5 +1251,112 @@ mod tests {
             .is_ok(),
             "an equal min/full pair is a legal step cutoff"
         );
+    }
+
+    /// The bypass-only knobs describe a pass-through path; declaring any of
+    /// them on a non-bypass battery is dead configuration and fails closed.
+    #[test]
+    fn battery_config_rejects_bypass_only_fields_without_bypass_mode() {
+        let mut cfg = minimal_battery_config();
+        cfg.pass_through_limit_w = Some(3000.0);
+        let err = cfg
+            .validate()
+            .expect_err("pass_through_limit_w needs bypass_mode");
+        assert!(err.to_string().contains("pass_through_limit_w"), "{err}");
+
+        let mut cfg = minimal_battery_config();
+        cfg.bypass_efficiency = Some(0.95);
+        let err = cfg
+            .validate()
+            .expect_err("bypass_efficiency needs bypass_mode");
+        assert!(err.to_string().contains("bypass_efficiency"), "{err}");
+
+        let mut cfg = minimal_battery_config();
+        cfg.bypass_charge_limit_w = Some(0.0);
+        let err = cfg
+            .validate()
+            .expect_err("bypass_charge_limit_w needs bypass_mode");
+        assert!(err.to_string().contains("bypass_charge_limit_w"), "{err}");
+    }
+
+    /// A bypass UPS must be grid-forming (it islands its backed buses on
+    /// input loss), so `grid_forming: Some(false)` with `bypass_mode` fails.
+    #[test]
+    fn battery_config_rejects_grid_following_bypass_mode() {
+        let mut cfg = minimal_battery_config();
+        cfg.bypass_mode = true;
+        cfg.grid_forming = Some(false);
+        let err = cfg
+            .validate()
+            .expect_err("a grid-following bypass UPS is invalid");
+        assert!(err.to_string().contains("grid_forming"), "{err}");
+    }
+
+    /// The bypass field ranges are validated: the pass-through rating is
+    /// positive, the efficiency in (0, 1], and the charge cap non-negative.
+    #[test]
+    fn battery_config_validates_bypass_field_ranges() {
+        let rejects = |mutate: &dyn Fn(&mut BatteryConfig)| {
+            let mut cfg = minimal_battery_config();
+            cfg.bypass_mode = true;
+            mutate(&mut cfg);
+            cfg.validate()
+        };
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                rejects(&|c| c.pass_through_limit_w = Some(bad)).is_err(),
+                "pass_through_limit_w {bad} must be rejected"
+            );
+        }
+        for bad in [0.0, -0.1, 1.5, f64::NAN, f64::INFINITY] {
+            assert!(
+                rejects(&|c| c.bypass_efficiency = Some(bad)).is_err(),
+                "bypass_efficiency {bad} must be rejected"
+            );
+        }
+        for bad in [-1.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                rejects(&|c| c.bypass_charge_limit_w = Some(bad)).is_err(),
+                "bypass_charge_limit_w {bad} must be rejected"
+            );
+        }
+        assert!(
+            rejects(&|c| {
+                c.pass_through_limit_w = Some(3000.0);
+                c.bypass_efficiency = Some(1.0);
+                c.bypass_charge_limit_w = Some(0.0);
+            })
+            .is_ok(),
+            "a valid bypass configuration must pass"
+        );
+    }
+
+    /// Bypass validation owns the control rule for both dwelling assembly
+    /// and direct or dynamic equipment initialization.
+    #[test]
+    fn battery_config_rejects_actor_owning_bms_in_bypass_mode() {
+        let mut cfg = minimal_battery_config();
+        cfg.bypass_mode = true;
+        cfg.bms_mode = Some(
+            serde_json::json!({
+                "SelfConsumption": {
+                    "min_soc": 0.1,
+                    "max_soc": 0.9,
+                    "solar_only_charging": false,
+                    "surplus_deadband_w": 0.0
+                }
+            })
+            .to_string(),
+        );
+        let err = cfg
+            .validate()
+            .expect_err("an automatic bypass control must be rejected");
+        assert!(err.to_string().contains("bms_mode"), "{err}");
+
+        cfg.bms_mode = Some("Manual".to_string());
+        cfg.validate().expect("Manual is valid on a bypass UPS");
+        cfg.bms_mode = None;
+        cfg.validate()
+            .expect("an absent control is valid on a bypass UPS");
     }
 }

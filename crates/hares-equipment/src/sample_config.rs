@@ -532,6 +532,10 @@ pub fn sample_config_for_class(class: &str) -> Option<EquipmentConfig> {
                 grid_forming: None,
                 min_dwell_steps: 0,
                 der_1547: None,
+                bypass_mode: false,
+                pass_through_limit_w: None,
+                bypass_efficiency: None,
+                bypass_charge_limit_w: None,
             },
         ),
         "PV" => typed_alias_config(

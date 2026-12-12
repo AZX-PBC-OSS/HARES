@@ -31,6 +31,9 @@ pub struct ActorEquipment<'a> {
     /// Its explicitly backed output buses, or `None` for whole-home or
     /// non-source equipment, as declared by `Equipment::backed_buses`.
     pub backed_buses: Option<&'a [BusId]>,
+    /// Whether this equipment is an inline UPS whose live-input path must
+    /// remain pass-through rather than accepting an automatic BMS owner.
+    pub bypass_mode: bool,
     /// The setpoints its thermostat serves, as the equipment declares them.
     pub thermostat_axes: Option<ThermostatAxes>,
     /// The EV's nameplate pack-preconditioning capability when the equipment

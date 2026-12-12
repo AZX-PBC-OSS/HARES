@@ -1126,6 +1126,16 @@ impl Generator {
         }
     }
 
+    /// Convert a grid-visible net output target into the gross generator
+    /// output required after its parasitic electrical load.
+    fn gross_output_for_net_w(&self, net_w: f64) -> f64 {
+        if self.parasitic_fraction > 0.0 {
+            net_w / (1.0 - self.parasitic_fraction)
+        } else {
+            net_w
+        }
+    }
+
     /// Determine the unconstrained target power before ramp-rate limiting.
     ///
     /// Priority 1: standby suppression (standby_mode && no outage → 0).
@@ -1158,7 +1168,8 @@ impl Generator {
             let desired_import = net_load_w
                 .min(self.grid_import_limit_w)
                 .max(-self.export_limit_w);
-            (net_load_w - desired_import).clamp(0.0, max_ac)
+            self.gross_output_for_net_w((net_load_w - desired_import).clamp(0.0, max_ac))
+                .clamp(0.0, max_ac)
         };
 
         // Enforce minimum operating power regardless of control source.
@@ -1330,6 +1341,20 @@ impl Equipment for Generator {
         self.rated_power_w > 0.0 && self.grid_forming
     }
 
+    fn available_island_discharge_w(&self, dt: std::time::Duration) -> Option<f64> {
+        // A self-consumption generator follows the island net, but this
+        // step's ramp and parasitic load narrow the AC power it can deliver.
+        if !self.island_source_available()
+            || !self.self_consumption_enabled
+            || self.power_setpoint_w.is_some()
+        {
+            return None;
+        }
+        let gross_w =
+            (self.current_power_w + self.delta_w_per_s * dt.as_secs_f64()).min(self.max_ac_w());
+        Some(gross_w * (1.0 - self.parasitic_fraction))
+    }
+
     fn island_source_available(&self) -> bool {
         // A generator islands the home whenever it is grid-forming AND
         // enabled: either self-consumption control is active (it will pick
@@ -1389,7 +1414,10 @@ impl Equipment for Generator {
         // allowance leaves the equipment's own control untouched. Taking the
         // fields above consumes the allowance after this one step.
         let unconstrained_w = if site_export_allowance_w.is_finite() {
-            unconstrained_w.min(site_export_allowance_w.max(0.0))
+            unconstrained_w.min(
+                self.gross_output_for_net_w(site_export_allowance_w.max(0.0))
+                    .min(self.max_ac_w()),
+            )
         } else {
             unconstrained_w
         };
@@ -5159,6 +5187,42 @@ mod tests {
         assert!(
             !generator.island_source_available(),
             "disabled generator cannot island the home"
+        );
+    }
+
+    /// Only load-following control can offer additional same-step discharge
+    /// to a downstream device; an explicit setpoint remains a fixed command.
+    #[test]
+    fn island_discharge_capability_requires_load_following_control() {
+        let config = gen_config(&[(KEY_DELTA_W_PER_S, 100000.0.into())]);
+        let mut generator = Generator::new(config.clone(), GeneratorKind::GasGenerator);
+        generator.init(&config, &base_env()).unwrap();
+        assert_eq!(
+            generator.available_island_discharge_w(Duration::from_secs(60)),
+            Some(10000.0)
+        );
+
+        generator
+            .apply_control(&ControlSignal::PowerSetpoint {
+                active_power_w: 1000.0,
+                reactive_power_var: None,
+                min_soc: None,
+                max_soc: None,
+            })
+            .expect("explicit generator setpoint");
+        assert_eq!(
+            generator.available_island_discharge_w(Duration::from_secs(60)),
+            None,
+            "a fixed setpoint cannot follow a downstream recharge"
+        );
+
+        generator
+            .apply_control(&ControlSignal::ModeOverrideRelease)
+            .expect("release the fixed setpoint");
+        assert_eq!(
+            generator.available_island_discharge_w(Duration::from_secs(60)),
+            Some(10000.0),
+            "releasing the command restores load-following capability"
         );
     }
 

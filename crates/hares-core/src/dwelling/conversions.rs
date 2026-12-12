@@ -1143,6 +1143,11 @@ pub(crate) fn validate_battery_controls(
                 "{context}: its merged configuration is invalid: {err}"
             ))
         })?;
+        if battery.bypass_mode {
+            // `BatteryConfig::validate` admits only absent or Manual control,
+            // here and on direct or dynamic equipment initialization.
+            continue;
+        }
         if battery.bms_mode.is_some() {
             continue;
         }

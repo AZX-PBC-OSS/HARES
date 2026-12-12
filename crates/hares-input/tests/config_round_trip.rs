@@ -520,6 +520,10 @@ fn sample_battery_config() -> BatteryConfig {
         grid_forming: Some(true),
         min_dwell_steps: 0,
         der_1547: None,
+        bypass_mode: false,
+        pass_through_limit_w: None,
+        bypass_efficiency: None,
+        bypass_charge_limit_w: None,
     }
 }
 

@@ -1162,3 +1162,47 @@ fn backed_buses_override_reaches_the_assembled_topology() {
         "the topology must consume the scope and report the sub-bus"
     );
 }
+
+/// A bypass UPS is a pass-through device with no dispatch policy: an
+/// actor-owning control mode is rejected at assembly, while an absent or
+/// Manual control is accepted.
+#[test]
+fn bypass_battery_rejects_an_actor_owning_control() {
+    let overrides = json!({
+        "Battery": {
+            "bypass_mode": true,
+            "bms_mode": {
+                "SelfConsumption": {
+                    "min_soc": 0.1,
+                    "max_soc": 1.0,
+                    "solar_only_charging": false,
+                    "surplus_deadband_w": 0.0
+                }
+            }
+        }
+    });
+    let err = Dwelling::from_config(config(&fixture("base-battery.xml"), Some(overrides), 10))
+        .err()
+        .expect("a bypass UPS with an actor-owning control must fail the build");
+    assert!(
+        err.to_string().contains("bypass"),
+        "the error must name the bypass constraint, got: {err}"
+    );
+}
+
+/// A bypass UPS with a Manual control builds and steps.
+#[test]
+fn bypass_battery_with_a_manual_control_builds() {
+    let overrides = json!({
+        "Battery": {
+            "bypass_mode": true,
+            "bms_mode": MANUAL_BMS_MODE,
+            "bypass_efficiency": 0.98,
+            "bypass_charge_limit_w": 0.0
+        }
+    });
+    let mut dwelling =
+        Dwelling::from_config(config(&fixture("base-battery.xml"), Some(overrides), 10))
+            .expect("a Manual bypass UPS must build");
+    dwelling.step().expect("the bypass UPS must step");
+}

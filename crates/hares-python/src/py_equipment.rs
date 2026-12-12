@@ -329,6 +329,10 @@ impl PyBattery {
             grid_forming: self.grid_forming,
             min_dwell_steps: 0,
             der_1547: self.der_1547.clone(),
+            bypass_mode: false,
+            pass_through_limit_w: None,
+            bypass_efficiency: None,
+            bypass_charge_limit_w: None,
         }
     }
 

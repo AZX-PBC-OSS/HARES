@@ -152,6 +152,9 @@ pub(super) struct RosterCaches {
     /// roster's declarations and rebuilt on every roster change; read by the
     /// step dispatcher to choose the coordinated site pipeline.
     pub(super) has_dc_coupled_pv: bool,
+    /// Whether the live roster carries an inline bypass UPS. Read by the
+    /// step dispatcher's coordinated-pipeline trigger.
+    pub(super) has_bypass_battery: bool,
     /// The roster-frozen electrical bus topology: which buses exist, which
     /// equipment backs each during an outage, the island components, and the
     /// bottom-up storage order. Rebuilt on every roster change; read on the
@@ -175,6 +178,7 @@ impl Default for RosterCaches {
             catalogue: Arc::new(Catalogue::default()),
             invariant_reads: Vec::new(),
             has_dc_coupled_pv: false,
+            has_bypass_battery: false,
             bus_topology: BusTopology::default(),
             has_sub_buses: false,
         }
@@ -253,6 +257,8 @@ struct RosterPlan {
     /// Whether the prospective roster carries an integrated DC-coupled PV
     /// array (a hybrid battery).
     has_dc_coupled_pv: bool,
+    /// Whether the prospective roster carries an inline bypass UPS.
+    has_bypass_battery: bool,
     /// The prospective roster's electrical bus topology.
     bus_topology: BusTopology,
     /// The structured warnings an empty backed sub-bus raises this change.
@@ -1644,6 +1650,7 @@ impl Dwelling {
             catalogue,
             invariant_reads,
             has_dc_coupled_pv: equipment.iter().any(|eq| eq.has_integrated_dc_pv()),
+            has_bypass_battery: equipment.iter().any(|eq| eq.bypass_mode()),
             bus_topology: topology.topology,
             empty_backed_bus_warnings: topology.empty_backed_bus_warnings,
             warned_empty_backed_buses: topology.warned_empty_backed_buses,
@@ -1927,6 +1934,7 @@ impl Dwelling {
         self.equipment_id_by_name = plan.equipment_id_by_name;
         self.roster.catalogue = plan.catalogue;
         self.roster.has_dc_coupled_pv = plan.has_dc_coupled_pv;
+        self.roster.has_bypass_battery = plan.has_bypass_battery;
         self.roster.has_sub_buses = plan.bus_topology.has_sub_buses();
         self.roster.bus_topology = plan.bus_topology;
         self.warned_empty_backed_buses = plan.warned_empty_backed_buses;

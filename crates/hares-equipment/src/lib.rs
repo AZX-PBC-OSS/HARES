@@ -273,6 +273,13 @@ pub struct EquipmentSiteExportAllowances {
     /// source phase, the value also includes prepared PV in the same
     /// component so self-consumption sees its surplus.
     pub local_net_w: Option<f64>,
+    /// The upstream island's surplus power available to a downstream inline
+    /// bypass UPS this step (W, positive = headroom), or `None` when the
+    /// coordinator does not bound it. A bypass UPS caps its outage recharge
+    /// here so it yields to the upstream source's actual capability instead
+    /// of the pre-source component net, which does not yet contain the
+    /// upstream discharge. Other equipment ignores it.
+    pub upstream_island_surplus_w: Option<f64>,
 }
 
 impl Default for EquipmentSiteExportAllowances {
@@ -282,6 +289,7 @@ impl Default for EquipmentSiteExportAllowances {
             max_dc_pv_export_w: f64::INFINITY,
             max_batt_discharge_export_w: f64::INFINITY,
             local_net_w: None,
+            upstream_island_surplus_w: None,
         }
     }
 }
@@ -534,12 +542,39 @@ pub trait Equipment: Send + Sync {
         false
     }
 
+    /// The AC power this equipment can still deliver to its island component
+    /// this step if called on to serve island load (W, positive =
+    /// deliverable), or `None` when it cannot serve as an island source or
+    /// its dispatch does not follow the island net. Read by the coordinator
+    /// to bound a downstream inline bypass UPS's outage recharge so the UPS
+    /// yields to the upstream source's actual capability rather than the
+    /// pre-source component net. `dt` is the step duration, used to convert
+    /// stored-energy headroom into a power bound. The default is `None`;
+    /// overridden by `Battery` and `Generator` (load-following island
+    /// sources). A commanded source such as a V2L/V2G EV reports `None`: it
+    /// does not increase its output to cover a downstream recharge.
+    fn available_island_discharge_w(&self, dt: std::time::Duration) -> Option<f64> {
+        let _ = dt;
+        None
+    }
+
     /// Whether this equipment can export stored energy to its bus (a
     /// bidirectional source), independent of its current dispatch. Read by
     /// `BusTopology` to reject a bidirectional EV placed on a non-main
     /// sub-bus (a plain charging load on a sub-bus is allowed). The default
     /// is `false`; overridden by `Ev`.
     fn supports_bidirectional_power(&self) -> bool {
+        false
+    }
+
+    /// Whether this equipment is an inline UPS operating in bypass mode:
+    /// while its AC input bus is energized it passes its downstream load
+    /// through with no pack discharge, and it islands its backed buses on
+    /// input loss. Read by `BusTopology` to permit an upstream source to
+    /// overlap the bypass UPS's output scope and by the coordinated pipeline
+    /// trigger. The default is `false`; overridden by `Battery` (its
+    /// `bypass_mode` config).
+    fn bypass_mode(&self) -> bool {
         false
     }
 

@@ -606,6 +606,7 @@ fn actor_equipment<'a>(equipment: &[&'a dyn Equipment]) -> Vec<crate::ActorEquip
             descriptor: eq.descriptor(),
             electrical_bus_id: eq.electrical_bus_id(),
             backed_buses: eq.backed_buses(),
+            bypass_mode: eq.bypass_mode(),
             thermostat_axes: eq.thermostat_axes(),
             pack_preconditioning: eq.pack_preconditioning(),
         })
@@ -4258,6 +4259,7 @@ impl Dwelling {
         self.sim_config.grid.site_export_limit_w.is_some()
             || self.roster.has_dc_coupled_pv
             || self.roster.has_sub_buses
+            || self.roster.has_bypass_battery
     }
 
     #[cfg(any(debug_assertions, feature = "observe_detailed"))]

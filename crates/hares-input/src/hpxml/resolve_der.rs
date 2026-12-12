@@ -244,6 +244,10 @@ pub(super) fn resolve_batteries(
             grid_forming: None,
             min_dwell_steps: 0,
             der_1547: None,
+            bypass_mode: false,
+            pass_through_limit_w: None,
+            bypass_efficiency: None,
+            bypass_charge_limit_w: None,
         };
         let mut spec = build_typed_spec("Battery".to_string(), FuelType::Electric, cfg, defaults)?;
         spec.system_id = battery_id_opt;

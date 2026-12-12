@@ -1128,17 +1128,25 @@ impl Actor for BatteryManagementActor {
                     .backed_buses
                     .is_some_and(|scope| scope.iter().any(|bus| !bus.is_main()))
         };
-        if !equipment.iter().any(touches_sub_bus) {
-            return Ok(());
-        }
         let battery_name = match &self.battery.target {
             DispatchTarget::ByName(name) => name,
             DispatchTarget::ByEndUse(_) => return Ok(()),
         };
-        let Some(battery) = equipment
+        let battery = equipment
             .iter()
-            .find(|equipment| equipment.descriptor.name.as_str() == battery_name.as_ref())
-        else {
+            .find(|equipment| equipment.descriptor.name.as_str() == battery_name.as_ref());
+        if battery.is_some_and(|battery| battery.bypass_mode) {
+            return Err(HaresError::Equipment(format!(
+                "battery '{battery_name}' is an inline bypass UPS with automatic BMS mode from \
+                 actor '{}': a pass-through UPS must use Manual control without an automatic \
+                 external BMS",
+                self.name,
+            )));
+        }
+        if !equipment.iter().any(touches_sub_bus) {
+            return Ok(());
+        }
+        let Some(battery) = battery else {
             // An actor registered before its equipment retains the documented
             // no-feedback mode. The joining roster change validates the target.
             return Ok(());

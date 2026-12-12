@@ -61,6 +61,24 @@ impl PackElectrical {
         self.cell_resistance_ohm * self.n_series as f64 / self.n_parallel.max(1) as f64
     }
 
+    /// Maximum discharge power at the matched-impedance point, `Voc²/(4R)`.
+    /// A pack with no positive open-circuit voltage cannot deliver power, so
+    /// its ceiling is zero. Zero modeled resistance disables the ohmic solve;
+    /// the AC dispatch layer delivers the unclamped request with no resistive
+    /// loss, so there is no matched-impedance ceiling and the bound is
+    /// unbounded.
+    pub(crate) fn max_discharge_power_w(&self, cell_ocv_v: f64) -> f64 {
+        let pack_ocv = self.pack_ocv_v(cell_ocv_v);
+        let pack_resistance = self.pack_resistance_ohm();
+        if pack_ocv <= 0.0 {
+            0.0
+        } else if pack_resistance <= 0.0 {
+            f64::INFINITY
+        } else {
+            pack_ocv * pack_ocv / (4.0 * pack_resistance)
+        }
+    }
+
     /// Solve the terminal voltage for a requested pack-terminal DC power.
     ///
     /// Quadratic terminal-voltage formula (OCHRE method, Battery.py:295):
@@ -92,9 +110,9 @@ impl PackElectrical {
         let (terminal_v, actual_dc_power_w, clamped) = if discriminant >= 0.0 {
             (half_voc + discriminant.sqrt(), dc_power_w, false)
         } else {
-            // Maximum extractable power P_max = Voc²/(4R); at this limit
-            // terminal voltage = Voc/2 (matched-impedance condition).
-            let p_max_w = pack_ocv * pack_ocv / (4.0 * pack_resistance);
+            // At this limit terminal voltage = Voc/2 (matched-impedance
+            // condition).
+            let p_max_w = self.max_discharge_power_w(cell_ocv_v);
             let clamped = dc_power_w.abs().min(p_max_w) * dc_power_w.signum();
             (half_voc, clamped, true)
         };
@@ -197,5 +215,24 @@ mod tests {
         assert_eq!(t.current_a, 0.0);
         assert_eq!(t.ohmic_loss_w, 0.0);
         assert!((t.terminal_v - pack().pack_ocv_v(3.7)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn zero_resistance_pack_has_no_matched_impedance_ceiling() {
+        // With no modeled resistance the ohmic solve is disabled and AC
+        // dispatch delivers the unclamped request, so there is no finite
+        // matched-impedance ceiling.
+        let ideal = PackElectrical {
+            n_series: 96,
+            n_parallel: 43,
+            cell_resistance_ohm: 0.0,
+        };
+        assert!(ideal.max_discharge_power_w(3.7).is_infinite());
+        // No open-circuit voltage still means no deliverable power.
+        assert_eq!(ideal.max_discharge_power_w(0.0), 0.0);
+        // A resistive pack keeps the finite Voc^2/(4R) ceiling.
+        let resistive = pack();
+        let expected = resistive.pack_ocv_v(3.7).powi(2) / (4.0 * resistive.pack_resistance_ohm());
+        assert!((resistive.max_discharge_power_w(3.7) - expected).abs() / expected < 1e-12);
     }
 }
