@@ -71,15 +71,24 @@ fn probe_field_type<T: DeserializeOwned>(name: &str) -> ValueType {
     }
 }
 
+/// Publish `name`'s schema with `value_type`.
+///
+/// A field the empty object defaults to `None` probes as `Number` (the null
+/// default is advisory); configs whose optional fields accept a non-numeric
+/// shape override the probed type here so the published schema stays honest.
+pub(crate) fn patch_field_type(schemas: &mut [FieldSchema], name: &str, value_type: ValueType) {
+    if let Some(schema) = schemas.iter_mut().find(|schema| schema.name == name) {
+        schema.value_type = value_type;
+    }
+}
+
 /// Publish `name`'s schema as `ValueType::Object`.
 ///
 /// A field the empty object defaults to `None` probes as `Number` (the null
 /// default is advisory); when the override merge accepts an object for it,
 /// the schema must publish the object shape.
 pub(crate) fn patch_object_field(schemas: &mut [FieldSchema], name: &str) {
-    if let Some(schema) = schemas.iter_mut().find(|schema| schema.name == name) {
-        schema.value_type = ValueType::Object;
-    }
+    patch_field_type(schemas, name, ValueType::Object);
 }
 
 /// The field schemas: names from the probe, defaults from the config's

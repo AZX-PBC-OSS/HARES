@@ -1120,8 +1120,10 @@ class TestBatteryConfigParams:
         from hares import Battery
 
         dw = _make_dwelling()
-        bat = Battery("TestBat", capacity_j=36000000, min_charge_temp_c=5.0, full_power_temp_c=0.0)
         try:
+            bat = Battery(
+                "TestBat", capacity_j=36000000, min_charge_temp_c=5.0, full_power_temp_c=0.0
+            )
             dw.add_battery(bat)
             result = dw.step()
             assert "timestamp" in result

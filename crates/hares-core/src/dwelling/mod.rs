@@ -1548,6 +1548,7 @@ pub struct Dwelling {
     site_pv_indices: Vec<usize>,
     site_pv_availabilities_w: Vec<f64>,
     site_execution_phases: Vec<u8>,
+    site_deferred_storage: Vec<bool>,
     /// Per-equipment HPXML setpoint reconciliation records, keyed by instance name.
     /// Populated during `from_config()` / `from_preparsed()` from the typed configs
     /// attached to each `EquipmentSpec`.
@@ -3335,6 +3336,7 @@ fn assemble_from_blueprint_with_seed(
         site_pv_indices: Vec::new(),
         site_pv_availabilities_w: Vec::new(),
         site_execution_phases: Vec::new(),
+        site_deferred_storage: Vec::new(),
         setpoints_reconciled_by_equipment,
         roof_info,
         wall_azimuths,

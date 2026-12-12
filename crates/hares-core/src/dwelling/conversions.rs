@@ -911,9 +911,9 @@ const RESERVED_ZIP_OVERRIDE: &str = "zip";
 /// The removed-key check one override layer's keys run through: the key
 /// is looked up under the class's config type (the same class-to-config
 /// mapping the registry's factories implement) and an old key fails
-/// naming its replacement. A JSON-string payload field (`bms_mode`,
-/// `charging_strategy`) is parsed and its keys are pathed under the
-/// variant; a typed JSON object payload is walked the same way; an array
+/// naming its replacement. Payload fields (`bms_mode`, `charging_strategy`)
+/// have their JSON-string variant keys pathed under the variant (and
+/// `bms_mode` typed JSON objects are walked the same way); an array
 /// field's element objects are walked under the `[]` row.
 fn check_override_removed_key(class: &str, source: &str, key: &str, value: &Value) -> Result<()> {
     let Some(config_type) = hares_equipment::config_type_for_class(class) else {
@@ -931,9 +931,10 @@ fn check_override_removed_key(class: &str, source: &str, key: &str, value: &Valu
         Ok(())
     };
     reject(format!("{config_type}.{key}"))?;
-    // The payload fields: the field's variant keys are pathed under the
-    // field, whether the override carries the legacy JSON-string payload
-    // or the typed JSON object the deserializer accepts.
+    // Walk variant keys inside payload fields: `bms_mode` accepts either a
+    // JSON string or a typed JSON object; `charging_strategy` carries a
+    // JSON-string payload (an object value is rejected later by typed
+    // deserialization, and walking it here still reports any removed key).
     if key == "bms_mode" || key == "charging_strategy" {
         let payload = match value {
             Value::String(text) => serde_json::from_str::<Value>(text).ok(),

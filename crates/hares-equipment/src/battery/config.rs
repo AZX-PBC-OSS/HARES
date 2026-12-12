@@ -613,14 +613,21 @@ impl hares_types::DescribeFields for BatteryConfig {
             (
                 "bms_mode",
                 hares_types::FieldMeta {
-                    description: Some("the battery management strategy"),
+                    description: Some(
+                        "the battery management strategy: a bare variant name \
+                         (such as \"Manual\") or a typed mode object \
+                         (such as {\"SelfConsumption\": {...}})",
+                    ),
                     ..Default::default()
                 },
             ),
             (
                 "grid_export_rule",
                 hares_types::FieldMeta {
-                    description: Some("the grid export rule"),
+                    description: Some(
+                        "the grid export rule: \"Unrestricted\", \"SolarOnly\", \
+                         or \"Disabled\"",
+                    ),
                     ..Default::default()
                 },
             ),
@@ -700,14 +707,19 @@ impl hares_types::DescribeFields for BatteryConfig {
                 },
             ),
         ]);
-        // `dc_pv` is an `Option<DcPvConfig>` whose null default is inferred
-        // as `Number`; the schema must publish the object the override merge
-        // accepts.
-        for schema in schemas.iter_mut() {
-            if schema.name == "dc_pv" {
-                schema.value_type = hares_types::ValueType::Object;
-            }
-        }
+        // Optional non-numeric fields whose null default probes as `Number`:
+        // publish the exact shape the override merge and deserializer accept.
+        crate::describe_fields::patch_object_field(&mut schemas, "dc_pv");
+        crate::describe_fields::patch_field_type(
+            &mut schemas,
+            "bms_mode",
+            hares_types::ValueType::StringOrObject,
+        );
+        crate::describe_fields::patch_field_type(
+            &mut schemas,
+            "grid_export_rule",
+            hares_types::ValueType::String,
+        );
         schemas
     }
 }
@@ -972,20 +984,20 @@ mod tests {
     }
 
     #[test]
-    fn battery_config_fields_publish_dc_pv_as_an_object() {
+    fn battery_config_fields_publish_dc_pv_and_control_types_accurately() {
         use hares_types::{DescribeFields, ValueType};
         let fields = BatteryConfig::fields();
-        let dc_pv = fields
-            .iter()
-            .find(|field| field.name == "dc_pv")
-            .expect("the schema must publish dc_pv");
-        assert_eq!(dc_pv.value_type, ValueType::Object);
-        for name in ["inverter_ac_limit_w", "dc_dc_efficiency"] {
-            let field = fields
+        let find = |name: &str| {
+            fields
                 .iter()
                 .find(|field| field.name == name)
-                .unwrap_or_else(|| panic!("the schema must publish {name}"));
-            assert_eq!(field.value_type, ValueType::Number, "{name}");
+                .unwrap_or_else(|| panic!("the schema must publish {name}"))
+        };
+        assert_eq!(find("dc_pv").value_type, ValueType::Object);
+        assert_eq!(find("bms_mode").value_type, ValueType::StringOrObject);
+        assert_eq!(find("grid_export_rule").value_type, ValueType::String);
+        for name in ["inverter_ac_limit_w", "dc_dc_efficiency"] {
+            assert_eq!(find(name).value_type, ValueType::Number, "{name}");
         }
     }
 

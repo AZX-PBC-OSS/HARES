@@ -187,7 +187,13 @@ class TestBatteryInterface:
             capacity_j=18000000,
             dc_pv={"capacity_w": 4000.0, "tilt_deg": 20.0, "azimuth_deg": 180.0},
             inverter_ac_limit_w=5000.0,
-            bms_mode={"SelfConsumption": {"min_soc": 0.1, "max_soc": 0.95}},
+            bms_mode={
+                "SelfConsumption": {
+                    "min_soc": 0.1,
+                    "max_soc": 0.95,
+                    "solar_only_charging": False,
+                }
+            },
         )
         for name in (
             "dc_pv",
@@ -276,6 +282,95 @@ class TestBatteryInterface:
         }
         with pytest.raises(ValueError, match=match):
             hares.Battery(**kwargs)
+
+    def test_hybrid_rejects_inverter_capacity_va_below_ac_limit_at_construction(self) -> None:
+        with pytest.raises(ValueError, match="inverter_capacity_va"):
+            hares.Battery(
+                name="b",
+                capacity_j=18_000_000,
+                dc_pv={"capacity_w": 4_000.0},
+                inverter_ac_limit_w=5_000.0,
+                inverter_capacity_va=1_000.0,
+            )
+
+    def test_dc_pv_soiling_accepts_standalone_and_si_spellings(self) -> None:
+        from_obj = hares.Battery(
+            name="b",
+            capacity_j=18_000_000,
+            dc_pv={
+                "capacity_w": 4_000.0,
+                "soiling": hares.PvSoilingConfig(
+                    cleaning_threshold_mm=5.0,
+                    loss_rate_per_day=0.002,
+                    grace_period_days=10.0,
+                    max_loss=0.25,
+                    initial_loss=0.01,
+                    rain_accum_hours=12.0,
+                ),
+            },
+            inverter_ac_limit_w=5_000.0,
+        )
+        from_user_dict = hares.Battery(
+            name="b",
+            capacity_j=18_000_000,
+            dc_pv={
+                "capacity_w": 4_000.0,
+                "soiling": {
+                    "cleaning_threshold_mm": 5.0,
+                    "loss_rate_per_day": 0.002,
+                    "grace_period_days": 10.0,
+                    "max_loss": 0.25,
+                    "initial_loss": 0.01,
+                    "rain_accum_hours": 12.0,
+                },
+            },
+            inverter_ac_limit_w=5_000.0,
+        )
+        from_si_dict = hares.Battery(
+            name="b",
+            capacity_j=18_000_000,
+            dc_pv={
+                "capacity_w": 4_000.0,
+                "soiling": {
+                    "cleaning_threshold_m": 0.005,
+                    "soiling_loss_rate_per_s": 0.002 / 86_400.0,
+                    "grace_period_s": 10.0 * 86_400.0,
+                    "max_soiling": 0.25,
+                    "initial_soiling": 0.01,
+                    "rain_accum_period_s": 12.0 * 3_600.0,
+                },
+            },
+            inverter_ac_limit_w=5_000.0,
+        )
+        assert from_obj.dc_pv is not None
+        assert from_user_dict.dc_pv == from_obj.dc_pv
+        assert from_si_dict.dc_pv == from_obj.dc_pv
+        soiling = from_obj.dc_pv["soiling"]
+        assert soiling["cleaning_threshold_m"] == pytest.approx(0.005)
+        assert soiling["rain_accum_period_s"] == pytest.approx(43_200.0)
+        assert soiling["soiling_loss_rate_per_s"] == pytest.approx(0.002 / 86_400.0)
+
+        with pytest.raises(ValueError, match="unknown field"):
+            hares.Battery(
+                name="b",
+                capacity_j=18_000_000,
+                dc_pv={
+                    "capacity_w": 4_000.0,
+                    "soiling": {
+                        "cleaning_threshold_mm": 5.0,
+                        "cleaning_threshold_m": 0.005,
+                    },
+                },
+                inverter_ac_limit_w=5_000.0,
+            )
+
+    def test_grid_export_rule_getter_canonicalizes_legacy_quoted_string(self) -> None:
+        b = hares.Battery(
+            name="b",
+            capacity_j=18_000_000,
+            grid_export_rule='"Disabled"',
+        )
+        assert b.grid_export_rule == "Disabled"
 
 
 # ---------------------------------------------------------------------------

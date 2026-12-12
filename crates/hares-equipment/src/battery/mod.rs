@@ -1405,16 +1405,16 @@ impl Battery {
     }
 
     /// Rebuild the descriptor's telemetry declarations and register the hybrid
-    /// channels conditionally. AC-coupled batteries keep the base 29-field
-    /// descriptor; a hybrid adds the DC-bus and optical channels, and an
-    /// inactive conditional channel is unregistered (never removed, which
-    /// would leave a NaN tombstone rejected by JSON checkpoints).
+    /// channels conditionally. `init_typed` starts from a fresh base
+    /// `default_telemetry()`, so AC-coupled batteries keep the base 29-field
+    /// descriptor and a hybrid appends only its active DC-bus and optical
+    /// channels without leaving NaN tombstones across re-init.
     fn register_hybrid_telemetry(&mut self) {
         self.descriptor.telemetry_fields = battery_telemetry_fields();
         let active = self.hybrid_active();
-        let iam_active = active && self.harvest.iam_active();
-        let bifacial_active = active && self.harvest.bifacial_active();
         if active {
+            let iam_active = self.harvest.iam_active();
+            let bifacial_active = self.harvest.bifacial_active();
             for field in hybrid_telemetry_fields(iam_active, bifacial_active) {
                 let initial = match field.name.as_ref() {
                     tk::SOILING_RATIO => self
@@ -1429,17 +1429,6 @@ impl Battery {
                 self.descriptor.telemetry_fields.push(field);
             }
         }
-        if !iam_active {
-            self.telemetry.unregister(tk::IAM_FACTOR);
-        }
-        if !bifacial_active {
-            self.telemetry.unregister(tk::REAR_IRRADIANCE_W_M2);
-        }
-        if !active {
-            for key in HYBRID_TELEMETRY_KEYS {
-                self.telemetry.unregister(key);
-            }
-        }
     }
 
     /// Resolve the hybrid BMS/external intent for the step.
@@ -1448,9 +1437,7 @@ impl Battery {
             && self.power_setpoint_w.is_none()
             && self.soc_target.is_none()
         {
-            BatteryIntent::SelfConsumption {
-                solar_only: self.solar_only_charging,
-            }
+            BatteryIntent::SelfConsumption
         } else if target_ac_w > IDLE_POWER_THRESHOLD_W {
             BatteryIntent::Charge {
                 cell_w: target_ac_w * self.charge_efficiency,
@@ -1487,7 +1474,11 @@ impl Battery {
         let grid_outage = env.grid.grid_outage();
         let anti_island = grid_outage && !self.grid_forming;
         let islanded = grid_outage && !bus_dead;
-        let offline = bus_dead || anti_island || period_idle || !self.grid_connected;
+        // An HPXML unavailable period (`Power Outage`) zeroes only battery
+        // pack charge/discharge rows; it does not de-energize the bus or stop
+        // PV generation. Only physical bus loss, anti-islanding, or an
+        // explicit disconnect takes the shared inverter offline.
+        let offline = bus_dead || anti_island || !self.grid_connected;
 
         // Harvest the DC bus through the shared engine (advances soiling once,
         // fills the per-array scratch). A prior `prepare_site_pv` has already
@@ -1510,7 +1501,9 @@ impl Battery {
             discharge: self.discharge_efficiency,
         };
 
-        // Resolve the intent from the BMS/external control.
+        // Resolve the intent from the BMS/external control. During an
+        // unavailable period that zeroes battery rows, hold the pack idle
+        // while keeping the shared inverter online for PV delivery.
         let dr_fraction = if islanded {
             1.0
         } else {
@@ -1526,11 +1519,20 @@ impl Battery {
         } else {
             target_ac_w
         };
-        let intent = self.hybrid_intent(target_ac_w, !grid_outage);
+        let intent = if period_idle {
+            BatteryIntent::Charge {
+                cell_w: 0.0,
+                allow_grid: false,
+            }
+        } else {
+            self.hybrid_intent(target_ac_w, !grid_outage)
+        };
 
         // The pack's acceptance this step: the temperature derate and charging
         // curve (through `clamp_power`), the SOC ceiling and floor in energy
-        // terms, and the matched-impedance discharge bound.
+        // terms, and the matched-impedance discharge bound. An unavailable
+        // period zeroes pack capability so neither the ladder nor DER droop
+        // dispatches the cells while PV continues running.
         let eff_min_soc = self
             .soc_target_min
             .map(|v| v.max(self.min_soc))
@@ -1540,8 +1542,8 @@ impl Battery {
             .map(|v| v.min(self.max_soc))
             .unwrap_or(self.max_soc);
         let soc_before = self.soc;
-        let charge_blocked = !self.charge_allowed() || self.soc >= eff_max_soc;
-        let discharge_blocked = self.soc <= eff_min_soc;
+        let charge_blocked = period_idle || !self.charge_allowed() || self.soc >= eff_max_soc;
+        let discharge_blocked = period_idle || self.soc <= eff_min_soc;
         let mut charge_ac_limit = if charge_blocked {
             0.0
         } else {
@@ -1615,11 +1617,16 @@ impl Battery {
                 self.grid_export_rule,
                 GridExportRule::Disabled | GridExportRule::SolarOnly
             );
+        let operator_power_limit_w = self
+            .external_power_limit_w
+            .map_or(f64::INFINITY, |pl| pl.max(0.0));
+        let s_eff = s.min(operator_power_limit_w);
         let allowances = HybridAllowances {
             pv_export_w: export_cap.min(site_export_allowances.max_dc_pv_export_w),
             battery_export_w: export_cap
                 .min(site_export_allowances.max_batt_discharge_export_w)
                 .min(self.export_limit_w.unwrap_or(f64::INFINITY)),
+            operator_power_limit_w,
             battery_export_allowed,
             grid_export_allowed,
             grid_charge_allowed,
@@ -1638,7 +1645,7 @@ impl Battery {
                 let p_normal_w = plan.net_injection_w();
                 let p_avail_w = (cap.max_discharge_w * self.discharge_efficiency
                     + h_dc_w * self.inverter_efficiency)
-                    .min(s);
+                    .min(s_eff);
                 // PV available to the pack consumes charge capability before
                 // any additional AC absorption. The floor covers
                 // on-site AC surplus plus permitted utility import, not the
@@ -1653,7 +1660,7 @@ impl Battery {
                     } else {
                         0.0
                     };
-                let p_floor_w = -ac_charge_headroom_w.min(ac_charge_source_w).min(s);
+                let p_floor_w = -ac_charge_headroom_w.min(ac_charge_source_w).min(s_eff);
                 let outcome = controller.step(
                     env.grid.bus_voltage_pu(),
                     env.grid.frequency_hz,
@@ -1749,7 +1756,7 @@ impl Battery {
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.curtailment_kw,
             tk::CURTAILMENT_KW,
-            plan.site_curtail_dc_w + plan.der_curtail_dc_w,
+            plan.site_curtail_dc_w + plan.der_curtail_dc_w + plan.operator_curtail_dc_w,
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.irradiance_w_m2,
@@ -2317,10 +2324,10 @@ impl Equipment for Battery {
         self.prepared_harvest_w = Some(harvest_w);
         // A GridConnect command disables delivery but does not erase the
         // solar resource: the same-step BMS re-evaluation may reconnect on
-        // seeing this availability. Bus and outage gates are physical.
-        let offline = !env.grid.bus_energized()
-            || (env.grid.grid_outage() && !self.grid_forming)
-            || env.unavailable_periods.zeroes_battery();
+        // seeing this availability. Only physical bus loss or anti-islanding
+        // removes PV availability; an HPXML unavailable period idles only the
+        // battery pack while integrated PV keeps running.
+        let offline = !env.grid.bus_energized() || (env.grid.grid_outage() && !self.grid_forming);
         self.prepared_pv_availability_w = Some(if offline {
             0.0
         } else {
@@ -2332,7 +2339,10 @@ impl Equipment for Battery {
     fn prepared_pv_availability_w(&self) -> Option<f64> {
         self.prepared_pv_availability_w.map(|availability| {
             if self.grid_connected {
-                availability
+                let operator_limit = self
+                    .external_power_limit_w
+                    .map_or(f64::INFINITY, |pl| pl.max(0.0));
+                availability.min(operator_limit)
             } else {
                 // The full resource remains visible to the BMS, which may
                 // reconnect this step. Until it does, no other device may
@@ -3455,28 +3465,6 @@ fn battery_telemetry_fields() -> Vec<TelemetryField> {
         ),
     ]
 }
-
-/// Every telemetry channel a hybrid battery registers on top of the base
-/// AC-coupled set. Used to unregister the channels on an AC-coupled re-init.
-const HYBRID_TELEMETRY_KEYS: &[&str] = &[
-    tk::DC_POWER_KW,
-    tk::INVERTER_CLIPPING_KW,
-    tk::CURTAILMENT_KW,
-    tk::IRRADIANCE_W_M2,
-    tk::SOILING_RATIO,
-    tk::SHADING_FACTOR,
-    tk::DC_AVAILABLE_KW,
-    tk::CLIPPING_RECOVERY_DC_KW,
-    tk::BATTERY_WITHHOLD_KW,
-    tk::PV_TO_LOAD_KW,
-    tk::PV_TO_BATTERY_DC_KW,
-    tk::PV_TO_GRID_KW,
-    tk::BATTERY_TO_LOAD_KW,
-    tk::BATTERY_TO_GRID_KW,
-    tk::GRID_TO_BATTERY_KW,
-    tk::IAM_FACTOR,
-    tk::REAR_IRRADIANCE_W_M2,
-];
 
 /// The hybrid battery's telemetry declarations. The reused PV keys
 /// (`DC_POWER_KW`, `INVERTER_CLIPPING_KW`, `CURTAILMENT_KW`,

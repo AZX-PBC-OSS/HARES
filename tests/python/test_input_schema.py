@@ -162,9 +162,9 @@ def test_input_schema_omits_secondary_motor_pf_on_inapplicable_classes():
         assert "secondary_pf" not in fields, f"{name} has no secondary motor"
 
 
-def test_input_schema_publishes_the_battery_hybrid_fields():
-    """The Battery override class publishes the hybrid configuration: the
-    nested `dc_pv` block as an object, and its two numeric companions."""
+def test_input_schema_publishes_the_battery_hybrid_and_control_fields():
+    """The Battery override class publishes the hybrid configuration and
+    control fields with their accepted shapes (never advisory `number`)."""
     import hares
 
     schema = hares.input_schema()
@@ -173,6 +173,12 @@ def test_input_schema_publishes_the_battery_hybrid_fields():
     fields = {field["name"]: field for field in classes["Battery"]["fields"]}
     assert fields["dc_pv"]["value_type"] == "object", (
         "the nested dc_pv block is published as an object, not a scalar"
+    )
+    assert fields["bms_mode"]["value_type"] == "string_or_object", (
+        "bms_mode accepts bare variant strings or typed mode objects, never numbers"
+    )
+    assert fields["grid_export_rule"]["value_type"] == "string", (
+        "grid_export_rule accepts variant strings, never numbers"
     )
     assert fields["inverter_ac_limit_w"]["value_type"] == "number"
     assert fields["dc_dc_efficiency"]["value_type"] == "number"

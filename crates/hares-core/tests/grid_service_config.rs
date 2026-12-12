@@ -1929,3 +1929,346 @@ fn hybrid_exports_up_to_the_site_limit() {
         "the hybrid's DC PV should reach the grid within the limit"
     );
 }
+
+/// An EV whose setpoint is flipped during `Actor::adjust_for_pv` between the
+/// ordinary-loads phase and the storage phase must still step exactly once
+/// with coherent SOC and electrical balance in both directions
+/// (charge-to-discharge and discharge-to-charge).
+#[test]
+fn ev_classification_snapshot_prevents_double_or_skipped_step_when_actor_flips_setpoint() {
+    use hares_control::{DispatchRequest, DispatchTarget, PriorityTier};
+    use hares_equipment::ev::Ev;
+    use hares_equipment::{Equipment, EquipmentConfig, EvConfig};
+    use hares_types::ControlSignal;
+    use std::sync::{Arc, Mutex};
+
+    struct ManualEvDriver;
+    impl hares_core::actor::Actor for ManualEvDriver {
+        fn name(&self) -> &str {
+            "EvDriver:EV"
+        }
+        fn output_variables(&self) -> &[hares_types::TelemetryField] {
+            &[]
+        }
+        fn decide(
+            &mut self,
+            _env: &hares_types::EnvironmentState,
+            _out: &mut Vec<DispatchRequest>,
+        ) {
+        }
+    }
+
+    struct FlipEvSetpoint {
+        fired: Arc<Mutex<usize>>,
+        to_w: f64,
+    }
+    impl hares_core::actor::Actor for FlipEvSetpoint {
+        fn name(&self) -> &str {
+            "flip-ev-setpoint"
+        }
+        fn output_variables(&self) -> &[hares_types::TelemetryField] {
+            &[]
+        }
+        fn decide(
+            &mut self,
+            _env: &hares_types::EnvironmentState,
+            _out: &mut Vec<DispatchRequest>,
+        ) {
+        }
+        fn adjust_for_pv(
+            &mut self,
+            _pv_w: f64,
+            _env: &hares_types::EnvironmentState,
+            out: &mut Vec<DispatchRequest>,
+        ) {
+            *self.fired.lock().expect("fired lock") += 1;
+            out.push(DispatchRequest {
+                target: DispatchTarget::ByName(Arc::from("EV")),
+                signal: ControlSignal::PowerSetpoint {
+                    active_power_w: self.to_w,
+                    reactive_power_var: None,
+                    min_soc: None,
+                    max_soc: None,
+                },
+                priority: PriorityTier::UserOverride,
+            });
+        }
+    }
+
+    let build = |tag: &str, initial_setpoint_w: f64, flip_to_w: Option<f64>| {
+        let mut dwelling = build_zero_export_dwelling(tag);
+        let config = EquipmentConfig::from_typed(
+            "EV".to_string(),
+            "EV".to_string(),
+            serde_json::from_value::<EvConfig>(serde_json::json!({
+                "capacity_j": 28_800_000.0,
+                "max_charging_power_w": 7200.0,
+                "initial_soc": 0.5,
+                "battery_temp_c": 20.0,
+                "heater_power_w": 0.0,
+                "v2g_enabled": true,
+                "v2g_soc_reserve": 0.1,
+                "v2g_max_discharge_w": 7200.0
+            }))
+            .expect("EV config"),
+        )
+        .expect("typed EV config");
+        let mut ev = Ev::new(config.clone());
+        ev.init(&config, &dwelling.latest_env().clone())
+            .expect("init EV");
+        dwelling
+            .add_equipment_with_actors(Box::new(ev), vec![Box::new(ManualEvDriver)])
+            .expect("add EV");
+        dwelling.apply_control(
+            "EV",
+            ControlSignal::PowerSetpoint {
+                active_power_w: initial_setpoint_w,
+                reactive_power_var: None,
+                min_soc: None,
+                max_soc: None,
+            },
+        );
+        let fired = Arc::new(Mutex::new(0usize));
+        if let Some(to_w) = flip_to_w {
+            dwelling
+                .add_actor(Box::new(FlipEvSetpoint {
+                    fired: Arc::clone(&fired),
+                    to_w,
+                }))
+                .expect("add flip actor");
+        }
+        (dwelling, fired)
+    };
+    let ev_soc = |dwelling: &Dwelling| {
+        dwelling
+            .equipment()
+            .iter()
+            .find(|e| e.descriptor().name == "EV")
+            .and_then(|e| e.telemetry().get("soc"))
+            .expect("EV soc")
+    };
+
+    // Direction 1: charge -> discharge mid-step. The EV is classified once as
+    // an ordinary load before Phase 2, commits its single charge step, and is
+    // NOT stepped a second time in Phase 4 despite adjust_for_pv flipping its
+    // setpoint to -5000 W.
+    let (mut baseline, _) = build("ev-snap-baseline", 5000.0, None);
+    let soc_before = ev_soc(&baseline);
+    let base_res = baseline.step().expect("baseline charge step");
+    let soc_charge_only = ev_soc(&baseline);
+    assert!(
+        soc_charge_only > soc_before + 0.005,
+        "baseline 5 kW charge over 60 s must raise SOC: {soc_before} -> {soc_charge_only}"
+    );
+
+    let (mut charge_to_discharge, fired) = build("ev-snap-c2d", 5000.0, Some(-5000.0));
+    let c2d_res = charge_to_discharge
+        .step()
+        .expect("charge-to-discharge step must succeed with a single commit");
+    assert_eq!(*fired.lock().expect("fired lock"), 1);
+    assert!(
+        (ev_soc(&charge_to_discharge) - soc_charge_only).abs() < 1e-12,
+        "charge-to-discharge EV must commit exactly once as the Phase 2 ordinary load: {} vs {}",
+        ev_soc(&charge_to_discharge),
+        soc_charge_only
+    );
+    assert!(
+        (c2d_res.net_electric_power_w - base_res.net_electric_power_w).abs() < 1e-9,
+        "port power must match the single charge commit: {} vs {}",
+        c2d_res.net_electric_power_w,
+        base_res.net_electric_power_w
+    );
+
+    // Direction 2: discharge -> charge mid-step. The EV is classified once as
+    // storage before Phase 2, skipped in Phase 2, and steps once in Phase 4
+    // (honoring the new +5000 W charge setpoint rather than being skipped in
+    // both phases).
+    let (mut discharge_to_charge, fired_rev) = build("ev-snap-d2c", -5000.0, Some(5000.0));
+    let d2c_res = discharge_to_charge
+        .step()
+        .expect("discharge-to-charge step must succeed with a single commit");
+    assert_eq!(*fired_rev.lock().expect("fired lock"), 1);
+    assert!(
+        (ev_soc(&discharge_to_charge) - soc_charge_only).abs() < 1e-12,
+        "discharge-to-charge EV must commit once in Phase 4 with the flipped charge command: {} vs {}",
+        ev_soc(&discharge_to_charge),
+        soc_charge_only
+    );
+    assert!(
+        (d2c_res.net_electric_power_w - base_res.net_electric_power_w).abs() < 1e-9,
+        "port power must match the single charge commit: {} vs {}",
+        d2c_res.net_electric_power_w,
+        base_res.net_electric_power_w
+    );
+}
+
+/// Under a binding site export limit with both PV and a fossil generator
+/// competing for export headroom, solar takes priority: PV runs uncurtailed
+/// and the generator receives only the remaining budget (or zero when PV
+/// alone fills the site budget).
+#[test]
+fn solar_takes_priority_over_fossil_generator_under_site_export_limit() {
+    use hares_equipment::generator::{Generator, GeneratorConfig, GeneratorKind};
+    use hares_equipment::{Equipment, EquipmentConfig};
+    use hares_types::ControlSignal;
+
+    // First measure uncapped PV AC output at this noon step so we can choose
+    // site budgets that exercise both partial-remainder and zero-remainder
+    // generator allocation cleanly.
+    let mut baseline = pv_battery_dwelling_with_overrides(
+        None,
+        1.0,
+        serde_json::json!({"Battery": {"bms_mode": "Manual", "standby_power_w": 0.0}}),
+    );
+    baseline.apply_control(
+        "Battery",
+        ControlSignal::SelfConsumption {
+            enabled: false,
+            solar_only_charging: false,
+        },
+    );
+    baseline.step().expect("uncapped PV step");
+    let total_pv_ac_w: f64 = baseline
+        .equipment()
+        .iter()
+        .filter(|eq| eq.descriptor().end_use == hares_types::EndUse::PV)
+        .map(|eq| eq.telemetry().get("ac_power_kw").expect("PV ac_power_kw"))
+        .sum();
+    assert!(
+        total_pv_ac_w > 1_000.0,
+        "fixture must provide substantial daytime PV: {total_pv_ac_w} W"
+    );
+
+    let add_generator = |dwelling: &mut Dwelling, setpoint_w: f64| {
+        let config = EquipmentConfig::from_typed(
+            "Generator".to_string(),
+            "Gas Generator".to_string(),
+            serde_json::from_value::<GeneratorConfig>(serde_json::json!({
+                "rated_power_w": 6000.0,
+                "fuel_type": "Gas",
+                "eta_electric": 0.35,
+                "efficiency_type": "constant",
+                "delta_w_per_s": 100000.0
+            }))
+            .expect("generator config"),
+        )
+        .expect("typed generator config");
+        let mut generator = Generator::new(config.clone(), GeneratorKind::GasGenerator);
+        generator
+            .init(&config, &dwelling.latest_env().clone())
+            .expect("init generator");
+        dwelling
+            .add_equipment(Box::new(generator))
+            .expect("add generator");
+        dwelling.apply_control(
+            "Generator",
+            ControlSignal::PowerSetpoint {
+                active_power_w: setpoint_w,
+                reactive_power_var: None,
+                min_soc: None,
+                max_soc: None,
+            },
+        );
+    };
+
+    // Case 1: Site export limit allows full PV plus a 1000 W remainder, while
+    // the generator asks for 6000 W (generator-first ordering would burn full
+    // fuel and curtail PV). Solar must run uncurtailed and the generator must
+    // take only the remaining budget.
+    let remainder_w = 1_000.0;
+    let limit_with_remainder_w = total_pv_ac_w + remainder_w;
+    let mut dwelling = pv_battery_dwelling_with_overrides(
+        Some(limit_with_remainder_w),
+        1.0,
+        serde_json::json!({"Battery": {"bms_mode": "Manual", "standby_power_w": 0.0}}),
+    );
+    dwelling.apply_control(
+        "Battery",
+        ControlSignal::SelfConsumption {
+            enabled: false,
+            solar_only_charging: false,
+        },
+    );
+    add_generator(&mut dwelling, 6_000.0);
+
+    let result = dwelling
+        .step()
+        .expect("solar-priority partial-remainder step");
+    assert!(
+        result.net_electric_power_w >= -limit_with_remainder_w - 1e-6,
+        "site export invariant violated: {} W vs -{} W",
+        result.net_electric_power_w,
+        limit_with_remainder_w
+    );
+    let pv_delivered_w: f64 = dwelling
+        .equipment()
+        .iter()
+        .filter(|eq| eq.descriptor().end_use == hares_types::EndUse::PV)
+        .map(|eq| eq.telemetry().get("ac_power_kw").expect("PV ac_power_kw"))
+        .sum();
+    let pv_curtailed_w: f64 = dwelling
+        .equipment()
+        .iter()
+        .filter(|eq| eq.descriptor().end_use == hares_types::EndUse::PV)
+        .map(|eq| eq.telemetry().get("curtailment_kw").unwrap_or(0.0))
+        .sum();
+    let generator_w = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Generator")
+        .and_then(|eq| eq.telemetry().get("electric_output_kw"))
+        .expect("generator electric output");
+
+    assert!(
+        (pv_delivered_w - total_pv_ac_w).abs() < 1e-6,
+        "PV must run uncurtailed ahead of the generator: delivered {pv_delivered_w} W vs available {total_pv_ac_w} W"
+    );
+    assert!(
+        pv_curtailed_w.abs() < 1e-6,
+        "PV must not curtail while a fossil generator is dispatching: {pv_curtailed_w} W"
+    );
+    assert!(
+        generator_w > 0.0 && generator_w < 6_000.0,
+        "generator must fill only the remaining site budget, not its full 6 kW setpoint: {generator_w} W"
+    );
+    assert!(
+        (result.net_electric_power_w + limit_with_remainder_w).abs() < 1e-6,
+        "combined PV + remaining generator output should bind at the site export limit: {} W vs -{} W",
+        result.net_electric_power_w,
+        limit_with_remainder_w
+    );
+
+    // Case 2: Site export limit is tighter than available PV alone (500 W).
+    // PV consumes the entire budget and the generator produces 0 W.
+    let tight_limit_w = 500.0;
+    let mut tight = pv_battery_dwelling_with_overrides(
+        Some(tight_limit_w),
+        1.0,
+        serde_json::json!({"Battery": {"bms_mode": "Manual", "standby_power_w": 0.0}}),
+    );
+    tight.apply_control(
+        "Battery",
+        ControlSignal::SelfConsumption {
+            enabled: false,
+            solar_only_charging: false,
+        },
+    );
+    add_generator(&mut tight, 6_000.0);
+
+    let tight_res = tight.step().expect("solar-priority tight-limit step");
+    assert!(
+        tight_res.net_electric_power_w >= -tight_limit_w - 1e-6,
+        "tight site export invariant violated: {} W",
+        tight_res.net_electric_power_w
+    );
+    let tight_gen_w = tight
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Generator")
+        .and_then(|eq| eq.telemetry().get("electric_output_kw"))
+        .expect("tight generator output");
+    assert_eq!(
+        tight_gen_w, 0.0,
+        "generator must receive 0 W when solar already fills the entire site budget"
+    );
+}

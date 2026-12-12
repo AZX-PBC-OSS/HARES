@@ -508,65 +508,18 @@ fn parse_solar_override_from_list(
 }
 
 fn battery_config_from_py(battery: &PyBattery) -> Result<EquipmentConfig, HaresError> {
-    let cfg = BatteryConfig {
-        equipment_id: None,
-        zone_id: None,
-        capacity_j: battery.capacity_j,
-        max_charge_w: battery.max_charge_w.unwrap_or(5000.0),
-        max_discharge_w: battery.max_discharge_w.unwrap_or(5000.0),
-        power_factor: battery.power_factor,
-        inverter_capacity_va: battery.inverter_capacity_va,
-        n_series: battery.n_series,
-        n_parallel: battery.n_parallel,
-        ah_cell: None,
-        v_cell: None,
-        cell_resistance_ohm: battery.cell_resistance_ohm,
-        pack_voltage_v: None,
-        chemistry: battery
-            .chemistry
-            .map(|c| BatteryChemistry::from(c).as_config_str().to_string()),
-        standby_power_w: battery.standby_power_w,
-        self_discharge_pct_per_day: battery.self_discharge_pct_per_day,
-        min_soc: battery.min_soc,
-        max_soc: battery.max_soc,
-        initial_soc: battery.initial_soc,
-        initial_cell_temp_c: None,
-        import_limit_w: battery.import_limit_w,
-        export_limit_w: battery.export_limit_w,
-        dc_pv: battery.dc_pv.clone(),
-        inverter_ac_limit_w: battery.inverter_ac_limit_w,
-        dc_dc_efficiency: battery.dc_dc_efficiency,
-        heater_power_w: battery.heater_power_w,
-        heater_threshold_c: battery.heater_threshold_c,
-        min_discharge_temp_c: None,
-        full_power_temp_c: battery.full_power_temp_c,
-        min_charge_temp_c: battery.min_charge_temp_c,
-        cell_thermal_mass_j_per_k: battery.cell_thermal_mass_j_per_k,
-        cell_ua_w_per_k: battery.cell_ua_w_per_k,
-        inverter_efficiency: battery.inverter_efficiency,
-        charge_efficiency: battery.charge_efficiency,
-        discharge_efficiency: battery.discharge_efficiency,
-        bms_mode: battery.bms_mode.clone(),
-        grid_export_rule: battery.grid_export_rule.clone(),
-        grid_forming: battery.grid_forming,
-        min_dwell_steps: 0,
-        der_1547: battery.der_1547.clone(),
-    };
-    EquipmentConfig::from_typed(battery.name.clone(), "Battery".to_string(), cfg)
+    EquipmentConfig::from_typed(
+        battery.name.clone(),
+        "Battery".to_string(),
+        battery.to_battery_config(),
+    )
 }
 
 fn pv_config_from_py(pv: &PyPv) -> Result<EquipmentConfig, HaresError> {
     let soiling = pv
         .soiling
         .as_ref()
-        .map(|s| hares_equipment::pv::soiling::SoilingConfig {
-            cleaning_threshold_m: s.cleaning_threshold_mm / 1000.0,
-            rain_accum_period_s: s.rain_accum_hours * 3600.0,
-            soiling_loss_rate_per_s: s.loss_rate_per_day / 86_400.0,
-            grace_period_s: s.grace_period_days * 86_400.0,
-            max_soiling: s.max_loss,
-            initial_soiling: s.initial_loss,
-        });
+        .map(crate::py_equipment::PyPvSoilingConfig::to_soiling_config);
     let cfg = PvConfig {
         equipment_id: None,
         zone_id: None,

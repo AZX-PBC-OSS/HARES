@@ -535,14 +535,15 @@ impl RecordingLayer {
             // charging, and the shared PV column carries the utilized solar
             // negated. The two cancel in the premise total, and the battery
             // round-trip efficiency stays physical without `metrics.rs`
-            // knowing the hybrid exists. The booking needs both columns: a
-            // hybrid that joined after recording began may have no PV or
-            // Battery column in the frozen schema, so it falls back to its
-            // net consumption. In particular, a full row that has standalone
-            // PV but no Battery aggregate cannot carry the negative PV leg
-            // alone without breaking the premise sum. A PV-only projection
-            // has no premise total to balance and intentionally keeps the
-            // hybrid's utilized solar without selecting the Battery column.
+            // knowing the hybrid exists. When a hybrid joins after recording
+            // began, the frozen schema may lack one or both columns: if the
+            // Battery aggregate exists without a PV aggregate, the `else if`
+            // branch falls back to booking net consumption to Battery; if a
+            // full row has standalone PV and a premise total but no Battery
+            // aggregate, both branches are skipped so no unbalanced negative
+            // PV leg is written (matching how frozen schemas omit unmapped
+            // mid-run equipment). A PV-only projection has no premise total
+            // to balance and keeps the hybrid's utilized solar directly.
             if let Some(attribution) = eq.power_attribution()
                 && let Some(pv_idx) = self.bindings.pv_end_use_slot
                 && (agg_idx_opt.is_some() || dwelling_columns.total_electric.is_none())

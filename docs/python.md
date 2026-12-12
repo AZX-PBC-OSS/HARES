@@ -156,13 +156,24 @@ tree's profiles.
 ## DC-coupled hybrid PV and battery
 
 A battery can carry a DC-coupled PV array behind its own shared AC inverter.
-The nested `dc_pv` block is a DC-only subset of the PV config, so it accepts
-the same `shading`, `iam`, `bifacial`, `soiling` and `arrays` models as a
-standalone `PV` (see [equipment/pv.md](equipment/pv.md)) but rejects the
-AC-only PV fields at construction:
+The nested `dc_pv` block is a DC-only subset of the PV config: it accepts the
+same `shading`, `iam`, `bifacial` and `soiling` models as a standalone `PV`
+(`soiling` accepts a `PvSoilingConfig`, a dict with `PvSoilingConfig` keys
+such as `cleaning_threshold_mm` / `loss_rate_per_day` / `rain_accum_hours`, or
+the engine's SI `SoilingConfig` keys), plus `arrays` for multi-orientation
+sub-arrays (a `dc_pv` and config-override feature; standalone Python `PV(...)`
+takes a single `tilt`/`azimuth`), while rejecting AC-only PV fields at
+construction (see [equipment/pv.md](equipment/pv.md)):
 
 ```python
-from hares import Battery, GridServiceConfig, SimulationConfig
+from hares import Battery, Dwelling, GridServiceConfig, PvSoilingConfig, SimulationConfig
+
+dw = Dwelling.from_hpxml(
+    hpxml="path/to/building.xml",
+    schedule="path/to/schedules.csv",
+    weather="path/to/weather.epw",
+)
+dw.initialize()
 
 hybrid = Battery(
     "Hybrid",
@@ -175,6 +186,7 @@ hybrid = Battery(
         "azimuth_deg": 180.0,
         "iam": {"model": "martin_ruiz"},
         "bifacial": {"model": "opposite_surface", "bifaciality_factor": 0.8},
+        "soiling": PvSoilingConfig(cleaning_threshold_mm=6.0, loss_rate_per_day=0.0015),
     },
     inverter_ac_limit_w=5_000.0,   # the shared inverter's AC ceiling
     dc_dc_efficiency=0.99,         # PV DC to cell; 0.98 reproduces DiOrio et al. 2018 Table 1

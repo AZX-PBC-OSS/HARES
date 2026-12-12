@@ -2496,3 +2496,174 @@ fn hybrid_prepare_then_step_matches_a_direct_step() {
     );
     assert_eq!(p1.electrical.net_active_w(), p2.electrical.net_active_w());
 }
+
+#[test]
+fn hybrid_unavailable_period_power_outage_idles_pack_but_keeps_pv_running() {
+    use hares_equipment::Equipment;
+
+    // HPXML Power Outage unavailable period zeroes only battery charge/discharge
+    // rows; the bus stays energized and integrated PV keeps harvesting and
+    // delivering power while the pack stays idle.
+    let dc_pv = dc_pv_config();
+    let mut env = hybrid_env(&dc_pv, 800.0, false, None);
+    env.unavailable_periods.power_outage = true;
+    let mut bat = make_hybrid_with_config(
+        BatteryConfig {
+            dc_pv: Some(dc_pv),
+            inverter_ac_limit_w: Some(5_000.0),
+            standby_power_w: Some(25.0),
+            self_discharge_pct_per_day: Some(0.0),
+            ..base_battery_config()
+        },
+        &env,
+    );
+    let soc_before = bat.telemetry().get("soc").expect("soc");
+
+    bat.prepare_site_pv(&env, Duration::from_secs(900))
+        .expect("prepare");
+    let prepared_avail = bat
+        .prepared_pv_availability_w()
+        .expect("prepared availability");
+    assert!(
+        prepared_avail > 0.0,
+        "unavailable period must not zero hybrid PV availability: {prepared_avail}"
+    );
+
+    let mut ports = PortSlots::default();
+    ports
+        .accumulate(&PortContribution::Electrical {
+            active_power_w: 1_000.0,
+            reactive_power_var: 0.0,
+        })
+        .expect("local load");
+
+    bat.step(&env, Duration::from_secs(900), &mut ports)
+        .expect("step");
+
+    let dc_avail = bat
+        .telemetry()
+        .get("dc_available_kw")
+        .expect("dc_available");
+    let dc_extracted = bat.telemetry().get("dc_power_kw").expect("dc_power");
+    let pv_to_load = bat.telemetry().get("pv_to_load_kw").expect("pv_to_load");
+    let pv_to_grid = bat.telemetry().get("pv_to_grid_kw").expect("pv_to_grid");
+    let pv_to_pack = bat
+        .telemetry()
+        .get("pv_to_battery_dc_kw")
+        .expect("pv_to_battery");
+    let batt_to_load = bat
+        .telemetry()
+        .get("battery_to_load_kw")
+        .expect("battery_to_load");
+    let batt_to_grid = bat
+        .telemetry()
+        .get("battery_to_grid_kw")
+        .expect("battery_to_grid");
+    let grid_to_batt = bat
+        .telemetry()
+        .get("grid_to_battery_kw")
+        .expect("grid_to_battery");
+    let clip = bat.telemetry().get("inverter_clipping_kw").expect("clip");
+    let curtail = bat.telemetry().get("curtailment_kw").expect("curtailment");
+
+    assert!(dc_avail > 0.0, "daytime irradiance must produce DC harvest");
+    assert_eq!(
+        dc_extracted, dc_avail,
+        "inverter stays online and extracts full DC harvest"
+    );
+    assert!(
+        pv_to_load > 0.0 && pv_to_grid > 0.0,
+        "PV serves local load ({pv_to_load} W DC) and exports surplus ({pv_to_grid} W DC)"
+    );
+    assert_eq!(pv_to_pack, 0.0, "pack must not charge during power_outage");
+    assert_eq!(batt_to_load, 0.0, "pack must not discharge to load");
+    assert_eq!(batt_to_grid, 0.0, "pack must not discharge to grid");
+    assert_eq!(grid_to_batt, 0.0, "pack must not charge from grid");
+    assert_eq!(curtail, 0.0, "unconstrained PV must not be curtailed");
+    assert_eq!(
+        bat.telemetry().get("soc"),
+        Some(soc_before),
+        "pack SOC must stay unchanged with zero self-discharge"
+    );
+    assert_eq!(
+        bat.telemetry().get("standby_power_w"),
+        Some(25.0),
+        "energized bus keeps standby supply active"
+    );
+    let harvest_sum = pv_to_load + pv_to_pack + pv_to_grid + clip + curtail;
+    assert!(
+        (dc_avail - harvest_sum).abs() < 1e-9,
+        "harvest conservation violated: {dc_avail} vs {harvest_sum}"
+    );
+    let attr = bat.power_attribution().expect("attribution");
+    assert_eq!(attr.dc_pv_to_battery_w, 0.0);
+    assert!(attr.dc_pv_ac_generation_w > 1_000.0);
+    assert_eq!(attr.primary_ac_w, 25.0);
+}
+
+#[test]
+fn hybrid_power_limit_constrains_integrated_pv_delivery_and_export() {
+    use hares_equipment::Equipment;
+
+    let mut dc_pv = dc_pv_config();
+    dc_pv.capacity_w = 5_000.0;
+    let env = hybrid_env(&dc_pv, 1_000.0, false, None);
+    let mut bat = make_hybrid_with_config(
+        BatteryConfig {
+            dc_pv: Some(dc_pv),
+            inverter_ac_limit_w: Some(5_000.0),
+            initial_soc: Some(0.95),
+            max_soc: Some(0.95),
+            ..base_battery_config()
+        },
+        &env,
+    );
+    bat.apply_control(&ControlSignal::PowerLimit {
+        max_power_w: 1_500.0,
+        ramp_rate_w_per_s: None,
+    })
+    .expect("power limit");
+
+    bat.prepare_site_pv(&env, Duration::from_secs(900))
+        .expect("prepare");
+    assert!(
+        bat.prepared_pv_availability_w().expect("availability") <= 1_500.0 + 1e-9,
+        "prepared availability must reflect the active operator PowerLimit"
+    );
+
+    let mut ports = PortSlots::default();
+    bat.step(&env, Duration::from_secs(900), &mut ports)
+        .expect("step");
+
+    let active_w = bat.telemetry().get("active_power_kw").expect("active");
+    let dc_avail = bat
+        .telemetry()
+        .get("dc_available_kw")
+        .expect("dc_available");
+    let pv_to_load = bat.telemetry().get("pv_to_load_kw").expect("pv_to_load");
+    let pv_to_pack = bat
+        .telemetry()
+        .get("pv_to_battery_dc_kw")
+        .expect("pv_to_pack");
+    let pv_to_grid = bat.telemetry().get("pv_to_grid_kw").expect("pv_to_grid");
+    let clip = bat.telemetry().get("inverter_clipping_kw").expect("clip");
+    let curtail = bat.telemetry().get("curtailment_kw").expect("curtailment");
+
+    assert!(
+        (active_w + 1_500.0).abs() < 1e-6,
+        "PowerLimit must cap integrated PV export at 1500 W, got {active_w} W"
+    );
+    assert_eq!(
+        clip, 0.0,
+        "operator curtailment below the 5 kW inverter rating must not book as hardware clipping"
+    );
+    assert!(
+        curtail > 0.0,
+        "excess PV blocked by PowerLimit must book to curtailment"
+    );
+    let harvest_sum = pv_to_load + pv_to_pack + pv_to_grid + clip + curtail;
+    assert!(
+        (dc_avail - harvest_sum).abs() < 1e-9,
+        "harvest conservation violated under PowerLimit: {dc_avail} vs {harvest_sum}"
+    );
+}

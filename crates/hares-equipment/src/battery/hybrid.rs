@@ -48,7 +48,7 @@ pub(crate) enum BatteryIntent {
     /// Discharge the pack toward `cell_w` (>= 0).
     Discharge { cell_w: f64 },
     /// Balance the local load: absorb the PV surplus, discharge the residual.
-    SelfConsumption { solar_only: bool },
+    SelfConsumption,
 }
 
 /// The site, DER and operator allowances the ladder allocates within, all W.
@@ -58,6 +58,9 @@ pub(crate) struct HybridAllowances {
     pub pv_export_w: f64,
     /// Site export budget available to the battery leg.
     pub battery_export_w: f64,
+    /// Operator active-power ceiling (`ControlSignal::PowerLimit`) on the
+    /// shared inverter AC terminals; `+inf` when no external limit is set.
+    pub operator_power_limit_w: f64,
     /// Whether the grid export rule permits battery export.
     pub battery_export_allowed: bool,
     /// Whether the grid can accept export this step (no outage).
@@ -86,6 +89,9 @@ pub(crate) struct HybridPlan {
     /// The DC above the shared inverter's AC ceiling that the pack recovered
     /// instead of clipping.
     pub clipping_recovery_dc_w: f64,
+    /// Harvest curtailed by the operator's `PowerLimit` below the shared
+    /// inverter's hardware ceiling.
+    pub operator_curtail_dc_w: f64,
     pub site_curtail_dc_w: f64,
     pub der_curtail_dc_w: f64,
     pub pack_to_load_dc_w: f64,
@@ -97,6 +103,9 @@ pub(crate) struct HybridPlan {
     pub p_inv_ac_w: f64,
     pub cell_net_w: f64,
     pub loss_w: f64,
+    /// Original pre-DER cell charge request (W, >= 0) used to recompute
+    /// `withhold_dc_w` whenever DER adjusts the plan.
+    pub charge_request_dc_w: f64,
     pub withhold_dc_w: f64,
     /// True when the inverter conducted nothing (dead bus or anti-islanding).
     pub offline: bool,
@@ -147,6 +156,7 @@ pub(crate) fn plan_step(
     }
 
     let s = inverter_ac_limit_w;
+    let s_eff = s.min(allowances.operator_power_limit_w.max(0.0));
     let demand = net_load_w.max(0.0);
     let eta_i = eff.inverter;
     let eta_dc = eff.dc_dc;
@@ -167,7 +177,7 @@ pub(crate) fn plan_step(
             cell_w.max(0.0),
             allow_grid && allowances.grid_charge_allowed,
         ),
-        BatteryIntent::SelfConsumption { .. } => (
+        BatteryIntent::SelfConsumption => (
             (pv_charge_cell_full + ac_surplus_w * eta_c).min(max_charge),
             false,
         ),
@@ -176,7 +186,7 @@ pub(crate) fn plan_step(
     let ac_need_cell = (charge_target - pv_charge_cell_full).max(0.0);
     let ac_capability_cell = ac_need_cell
         .min((max_charge - pv_charge_cell_full).max(0.0))
-        .min(s * eta_c);
+        .min(s_eff * eta_c);
     // On-site AC surplus is not utility import. Absorb it first, then use
     // only the utility shortfall against the import allowance. Both legs share
     // one rectification commitment and the shared inverter's AC ceiling.
@@ -192,22 +202,22 @@ pub(crate) fn plan_step(
         plan.pv_to_pack_dc_w = pv_charge_dc_full;
         plan.ac_surplus_to_pack_ac_w = surplus_charge_cell / eta_c;
         plan.grid_to_pack_ac_w = utility_charge_cell / eta_c;
+        plan.charge_request_dc_w = charge_target;
         recompute_derived(&mut plan, eff);
-        plan.withhold_dc_w = (charge_target - plan.cell_net_w.max(0.0)).max(0.0);
         return plan;
     }
 
     let mut h_rem = h_dc_w;
 
     // Step 1: PV DC -> shared inverter -> local AC load.
-    plan.pv_to_load_dc_w = ((demand.min(s)) / eta_i).min(h_rem);
+    plan.pv_to_load_dc_w = ((demand.min(s_eff)) / eta_i).min(h_rem);
     h_rem -= plan.pv_to_load_dc_w;
     // Only surplus left after local PV service is a self-consumption charge
     // request. An explicit target already names its request; discharge has no
     // charge request to withhold.
     let charge_request = match intent {
         BatteryIntent::Charge { cell_w, .. } => cell_w.max(0.0),
-        BatteryIntent::SelfConsumption { .. } => (h_rem * eta_dc).min(max_charge),
+        BatteryIntent::SelfConsumption => (h_rem * eta_dc).min(max_charge),
         BatteryIntent::Discharge { .. } => 0.0,
     };
 
@@ -217,7 +227,7 @@ pub(crate) fn plan_step(
     let (charge_cell, discharge_cell) = match intent {
         BatteryIntent::Charge { cell_w, .. } => (cell_w.max(0.0).min(max_charge), 0.0),
         BatteryIntent::Discharge { cell_w } => (0.0, cell_w.max(0.0).min(max_discharge)),
-        BatteryIntent::SelfConsumption { .. } => {
+        BatteryIntent::SelfConsumption => {
             if h_rem > 0.0 {
                 (max_charge, 0.0)
             } else if demand > plan.pv_to_load_dc_w * eta_i {
@@ -239,14 +249,15 @@ pub(crate) fn plan_step(
     if discharge_cell > 0.0 {
         let pv_load_ac = plan.pv_to_load_dc_w * eta_i;
         let residual_ac = (demand - pv_load_ac).max(0.0);
-        let headroom_ac = (s - pv_load_ac).max(0.0);
+        let headroom_ac = (s_eff - pv_load_ac).max(0.0);
         let pack_to_load_ac = residual_ac.min(headroom_ac).min(discharge_cell * eta_d);
         plan.pack_to_load_dc_w = pack_to_load_ac / eta_d;
     }
 
     // Step 4: remaining PV DC -> AC export, split into hardware clipping
-    // (the shared inverter's AC headroom) and site curtailment (the export
-    // budget below the hardware ceiling).
+    // (the shared inverter's AC headroom), operator curtailment (the
+    // external PowerLimit below the hardware ceiling) and site curtailment
+    // (the site export budget below the operator ceiling).
     let pre_export_ac = plan.pv_to_load_dc_w * eta_i + plan.pack_to_load_dc_w * eta_d;
     let inv_headroom_dc = ((s - pre_export_ac).max(0.0)) / eta_i;
     let pv_hw_dc = h_rem.min(inv_headroom_dc);
@@ -254,9 +265,13 @@ pub(crate) fn plan_step(
     let ceiling_dc = plan.pv_to_load_dc_w + inv_headroom_dc;
     plan.clipping_recovery_dc_w = (h_dc_w - ceiling_dc).max(0.0).min(plan.pv_to_pack_dc_w);
     let pv_hw_ac = pv_hw_dc * eta_i;
-    let pv_export_ac = pv_hw_ac.min(allowances.pv_export_w.max(0.0));
+    let op_headroom_ac = (s_eff - pre_export_ac).max(0.0);
+    let pv_op_ac = pv_hw_ac.min(op_headroom_ac);
+    let pv_op_dc = pv_op_ac / eta_i;
+    plan.operator_curtail_dc_w = pv_hw_dc - pv_op_dc;
+    let pv_export_ac = pv_op_ac.min(allowances.pv_export_w.max(0.0));
     plan.pv_export_dc_w = pv_export_ac / eta_i;
-    plan.site_curtail_dc_w = pv_hw_dc - plan.pv_export_dc_w;
+    plan.site_curtail_dc_w = pv_op_dc - plan.pv_export_dc_w;
 
     // Step 5: pack -> remaining AC export only for an explicit discharge
     // request, after reserving PV. Self-consumption stops at the local load.
@@ -268,22 +283,21 @@ pub(crate) fn plan_step(
         let pre_batt_export_ac = plan.pv_to_load_dc_w * eta_i
             + plan.pv_export_dc_w * eta_i
             + plan.pack_to_load_dc_w * eta_d;
-        let headroom_ac = (s - pre_batt_export_ac).max(0.0);
+        let headroom_ac = (s_eff - pre_batt_export_ac).max(0.0);
         let batt_export_ac = headroom_ac.min(allowances.battery_export_w.max(0.0));
         let remaining_discharge_cell = discharge_cell - plan.pack_to_load_dc_w;
         plan.pack_export_dc_w = (batt_export_ac / eta_d).min(remaining_discharge_cell);
     }
 
+    plan.charge_request_dc_w = charge_request;
     recompute_derived(&mut plan, eff);
-    // Only accepted charge satisfies a charge request. A discharging plan
-    // has declined no charge, so its signed cell power is not withheld charge.
-    plan.withhold_dc_w = (charge_request - plan.cell_net_w.max(0.0)).max(0.0);
     plan
 }
 
-/// Recompute the derived net cell power, net inverter AC power and conversion
-/// loss from the plan's physical flows. Called after any flow adjustment so
-/// the conservation identities hold by construction.
+/// Recompute the derived net cell power, net inverter AC power, conversion
+/// loss and charge withholding from the plan's physical flows. Called after
+/// any flow adjustment so conservation and withholding stay consistent by
+/// construction.
 pub(crate) fn recompute_derived(plan: &mut HybridPlan, eff: HybridEfficiencies) {
     let eta_i = eff.inverter;
     let eta_dc = eff.dc_dc;
@@ -300,6 +314,9 @@ pub(crate) fn recompute_derived(plan: &mut HybridPlan, eff: HybridEfficiencies) 
         + plan.pv_to_pack_dc_w * (1.0 - eta_dc)
         + plan.ac_to_pack_ac_w() * (1.0 - eta_c)
         + (plan.pack_to_load_dc_w + plan.pack_export_dc_w) * (1.0 - eta_d);
+    // Only accepted charge satisfies a charge request. A discharging plan
+    // has declined no charge, so its signed cell power is not withheld charge.
+    plan.withhold_dc_w = (plan.charge_request_dc_w - plan.cell_net_w.max(0.0)).max(0.0);
 }
 
 /// Apply the IEEE 1547 frequency-droop reference to the plan in reverse
@@ -322,6 +339,8 @@ pub(crate) fn apply_reference(
     if plan.offline {
         return;
     }
+    let original_charge_request = plan.charge_request_dc_w;
+    let s_eff = inverter_ac_limit_w.min(allowances.operator_power_limit_w.max(0.0));
     let eta_i = eff.inverter;
     let eta_d = eff.discharge;
     let delta = p_ref_w - plan.net_injection_w();
@@ -382,6 +401,8 @@ pub(crate) fn apply_reference(
                         allowances,
                     );
                 }
+                absorbed.charge_request_dc_w = original_charge_request;
+                recompute_derived(&mut absorbed, eff);
                 *plan = absorbed;
                 return;
             }
@@ -426,13 +447,16 @@ pub(crate) fn apply_reference(
                     allowances,
                 );
             }
+            boosted.charge_request_dc_w = original_charge_request;
+            recompute_derived(&mut boosted, eff);
             *plan = boosted;
             return;
         }
         // Boost injection: battery export first, then recover clipped PV. The
-        // boost stays inside the site budgets, so it cannot over-export past
-        // a device or site allowance.
-        let add = delta;
+        // boost stays inside the site and operator budgets, so it cannot
+        // over-export past a device, operator or site allowance.
+        let inv_headroom_ac = (s_eff - plan.net_injection_w()).max(0.0);
+        let add = delta.min(inv_headroom_ac);
         let batt_budget_dc = if allowances.battery_export_allowed && allowances.grid_export_allowed
         {
             ((allowances.battery_export_w.max(0.0) - plan.pack_export_dc_w * eta_d).max(0.0))
@@ -490,10 +514,14 @@ pub(crate) fn conservation_residual_w(plan: &HybridPlan) -> f64 {
             + plan.pv_to_pack_dc_w
             + plan.pv_export_dc_w
             + plan.inverter_clip_dc_w
+            + plan.operator_curtail_dc_w
             + plan.site_curtail_dc_w
             + plan.der_curtail_dc_w);
-    let h_used =
-        plan.h_dc_w - (plan.inverter_clip_dc_w + plan.site_curtail_dc_w + plan.der_curtail_dc_w);
+    let h_used = plan.h_dc_w
+        - (plan.inverter_clip_dc_w
+            + plan.operator_curtail_dc_w
+            + plan.site_curtail_dc_w
+            + plan.der_curtail_dc_w);
     let first_law = h_used + plan.p_inv_ac_w - plan.cell_net_w - plan.loss_w;
     harvest_residual.abs().max(first_law.abs())
 }
@@ -522,6 +550,7 @@ mod tests {
         HybridAllowances {
             pv_export_w: f64::INFINITY,
             battery_export_w: f64::INFINITY,
+            operator_power_limit_w: f64::INFINITY,
             battery_export_allowed: true,
             grid_export_allowed: true,
             grid_charge_allowed: true,
@@ -547,7 +576,7 @@ mod tests {
             10_000.0,
             eff(),
             cap(10_000.0, 10_000.0),
-            BatteryIntent::SelfConsumption { solar_only: false },
+            BatteryIntent::SelfConsumption,
             allowances(),
             false,
         );
@@ -573,7 +602,7 @@ mod tests {
             5_000.0,
             eff(),
             cap(20_000.0, 20_000.0),
-            BatteryIntent::SelfConsumption { solar_only: false },
+            BatteryIntent::SelfConsumption,
             allowances(),
             false,
         );
@@ -595,7 +624,7 @@ mod tests {
             5_000.0,
             eff(),
             cap(2_000.0, 2_000.0),
-            BatteryIntent::SelfConsumption { solar_only: false },
+            BatteryIntent::SelfConsumption,
             allowances(),
             false,
         );
@@ -657,7 +686,7 @@ mod tests {
             10_000.0,
             eff(),
             cap(10_000.0, 10_000.0),
-            BatteryIntent::SelfConsumption { solar_only: false },
+            BatteryIntent::SelfConsumption,
             allowances(),
             false,
         );
@@ -749,7 +778,7 @@ mod tests {
             10_000.0,
             eff(),
             cap(2_000.0, 10_000.0),
-            BatteryIntent::SelfConsumption { solar_only: false },
+            BatteryIntent::SelfConsumption,
             allow,
             false,
         );
@@ -772,7 +801,7 @@ mod tests {
                 20_000.0,
                 eff(),
                 cap(5_000.0, 5_000.0),
-                BatteryIntent::SelfConsumption { solar_only: false },
+                BatteryIntent::SelfConsumption,
                 allow,
                 false,
             );
@@ -794,7 +823,7 @@ mod tests {
             10_000.0,
             eff(),
             cap(10_000.0, 10_000.0),
-            BatteryIntent::SelfConsumption { solar_only: false },
+            BatteryIntent::SelfConsumption,
             allowances(),
             true,
         );
@@ -802,6 +831,107 @@ mod tests {
         assert_eq!(plan.p_inv_ac_w, 0.0);
         assert_eq!(plan.cell_net_w, 0.0);
         assert_eq!(plan.der_curtail_dc_w, 8_000.0);
+        assert_conserved(&plan);
+    }
+
+    #[test]
+    fn operator_power_limit_caps_pv_delivery_separately_from_clipping_and_site_curtailment() {
+        // 8 kW DC on a 5 kW hardware inverter, 3 kW operator limit, 2 kW site
+        // export cap, pack idle: hardware clips above 5 kW AC, operator
+        // curtails 5 kW -> 3 kW AC, site curtails 3 kW -> 2 kW AC.
+        let mut allow = allowances();
+        allow.operator_power_limit_w = 3_000.0;
+        allow.pv_export_w = 2_000.0;
+        let plan = plan_step(
+            8_000.0,
+            0.0,
+            5_000.0,
+            eff(),
+            cap(0.0, 0.0),
+            BatteryIntent::SelfConsumption,
+            allow,
+            false,
+        );
+        let eta_i = eff().inverter;
+        assert!(
+            (plan.inverter_clip_dc_w - (8_000.0 - 5_000.0 / eta_i)).abs() < 1e-9,
+            "hardware clipping stays strictly above the 5 kW rating: {plan:?}"
+        );
+        assert!(
+            (plan.operator_curtail_dc_w - (5_000.0 - 3_000.0) / eta_i).abs() < 1e-9,
+            "operator curtailment books the 5 kW -> 3 kW slice: {plan:?}"
+        );
+        assert!(
+            (plan.site_curtail_dc_w - (3_000.0 - 2_000.0) / eta_i).abs() < 1e-9,
+            "site curtailment books the 3 kW -> 2 kW slice: {plan:?}"
+        );
+        assert!((plan.pv_export_dc_w * eta_i - 2_000.0).abs() < 1e-9);
+        assert_eq!(plan.der_curtail_dc_w, 0.0);
+        assert_conserved(&plan);
+
+        // Local load delivery is also bounded by the operator limit.
+        let mut load_allow = allowances();
+        load_allow.operator_power_limit_w = 2_000.0;
+        let load_plan = plan_step(
+            4_000.0,
+            3_500.0,
+            5_000.0,
+            eff(),
+            cap(0.0, 0.0),
+            BatteryIntent::SelfConsumption,
+            load_allow,
+            false,
+        );
+        assert!((load_plan.pv_to_load_dc_w * eta_i - 2_000.0).abs() < 1e-9);
+        assert_eq!(load_plan.pv_export_dc_w, 0.0);
+        assert_eq!(load_plan.inverter_clip_dc_w, 0.0);
+        assert_eq!(load_plan.site_curtail_dc_w, 0.0);
+        assert!(
+            (load_plan.operator_curtail_dc_w - (4_000.0 - 2_000.0 / eta_i)).abs() < 1e-9,
+            "excess PV above operator load ceiling books to operator curtailment: {load_plan:?}"
+        );
+        assert!((-load_plan.p_inv_ac_w - 2_000.0).abs() < 1e-9);
+        assert_conserved(&load_plan);
+    }
+
+    #[test]
+    fn der_trimming_rectification_updates_cell_power_and_withholding() {
+        // Request 5 kW cell charge with 1 kW PV and full pack headroom: the
+        // pre-DER plan satisfies the full request (withhold == 0) via PV DC
+        // plus utility rectification.
+        let capability = cap(5_000.0, 5_000.0);
+        let allow = allowances();
+        let mut plan = plan_step(
+            1_000.0,
+            0.0,
+            10_000.0,
+            eff(),
+            capability,
+            BatteryIntent::Charge {
+                cell_w: 5_000.0,
+                allow_grid: true,
+            },
+            allow,
+            false,
+        );
+        assert!((plan.cell_net_w - 5_000.0).abs() < 1e-9);
+        assert_eq!(plan.withhold_dc_w, 0.0);
+        assert!(plan.grid_to_pack_ac_w > 1_000.0);
+
+        // Under-frequency DER trims AC absorption to 1 kW (net injection = -1 kW).
+        apply_reference(&mut plan, -1_000.0, 0.0, 10_000.0, eff(), capability, allow);
+        let expected_cell_w = 1_000.0 * eff().dc_dc + 1_000.0 * eff().charge;
+        let expected_withhold_w = 5_000.0 - expected_cell_w;
+        assert!(
+            (plan.cell_net_w - expected_cell_w).abs() < 1e-9,
+            "trimmed cell power mismatch: {plan:?}"
+        );
+        assert!(
+            (plan.withhold_dc_w - expected_withhold_w).abs() < 1e-9,
+            "withholding must reflect the DER-trimmed charge request: got {}, expected {}",
+            plan.withhold_dc_w,
+            expected_withhold_w
+        );
         assert_conserved(&plan);
     }
 
@@ -947,8 +1077,7 @@ mod tests {
             cap(50_000.0, 50_000.0),
         ];
         let intents = [
-            BatteryIntent::SelfConsumption { solar_only: false },
-            BatteryIntent::SelfConsumption { solar_only: true },
+            BatteryIntent::SelfConsumption,
             BatteryIntent::Charge {
                 cell_w: 3_000.0,
                 allow_grid: true,
@@ -962,24 +1091,35 @@ mod tests {
                         for allow in [
                             allowances(),
                             HybridAllowances {
+                                pv_export_w: f64::INFINITY,
+                                battery_export_w: f64::INFINITY,
+                                operator_power_limit_w: 2_000.0,
+                                battery_export_allowed: true,
+                                grid_export_allowed: true,
+                                grid_charge_allowed: true,
+                                grid_charge_ac_w: f64::INFINITY,
+                            },
+                            HybridAllowances {
                                 pv_export_w: 0.0,
                                 battery_export_w: 0.0,
+                                operator_power_limit_w: f64::INFINITY,
                                 battery_export_allowed: false,
                                 grid_export_allowed: false,
                                 grid_charge_allowed: false,
                                 grid_charge_ac_w: f64::INFINITY,
                             },
                         ] {
+                            let s_eff = 5_000.0_f64.min(allow.operator_power_limit_w);
                             let plan = plan_step(h, load, 5_000.0, eff(), c, intent, allow, false);
                             assert_conserved(&plan);
                             assert!(
-                                plan.p_inv_ac_w.abs() <= 5_000.0 + 1e-9,
-                                "shared inverter exceeds 5 kW: {plan:?}"
+                                plan.p_inv_ac_w.abs() <= s_eff + 1e-9,
+                                "shared inverter exceeds {s_eff} W: {plan:?}"
                             );
                             // The controller's documented contract bounds its
                             // reference to the caller's availability/floor,
-                            // both capped by the 5 kW shared inverter here.
-                            for p_ref_w in [-5_000.0, 0.0, 5_000.0] {
+                            // both capped by the effective shared inverter limit.
+                            for p_ref_w in [-s_eff, 0.0, s_eff] {
                                 let mut adjusted = plan;
                                 apply_reference(
                                     &mut adjusted,
@@ -992,14 +1132,24 @@ mod tests {
                                 );
                                 assert_conserved(&adjusted);
                                 assert!(
-                                    adjusted.p_inv_ac_w.abs() <= 5_000.0 + 1e-9,
-                                    "DER reference exceeds 5 kW: {adjusted:?}"
+                                    adjusted.p_inv_ac_w.abs() <= s_eff + 1e-9,
+                                    "DER reference exceeds {s_eff} W: {adjusted:?}"
                                 );
                                 assert!(
                                     adjusted.ac_to_pack_ac_w() == 0.0
                                         || adjusted.pack_to_load_dc_w + adjusted.pack_export_dc_w
                                             == 0.0,
                                     "rectification overlaps battery discharge: {adjusted:?}"
+                                );
+                                let expected_withhold = (plan.charge_request_dc_w
+                                    - adjusted.cell_net_w.max(0.0))
+                                .max(0.0);
+                                assert!(
+                                    (adjusted.withhold_dc_w - expected_withhold).abs() < 1e-9,
+                                    "withholding must stay consistent after DER adjustment: \
+                                     got {}, expected {} in {adjusted:?}",
+                                    adjusted.withhold_dc_w,
+                                    expected_withhold
                                 );
                             }
                         }

@@ -1496,6 +1496,7 @@ impl StepPipeline {
         d.site_execution_phases.clear();
 
         let prepared_pv_w = self.coordinated_prepare_pv(d)?;
+        Self::snapshot_site_storage(d);
         self.coordinated_ordinary_loads(d)?;
         #[cfg(feature = "observe")]
         self.capture_thermal_equipment_phase(d);
@@ -1577,7 +1578,7 @@ impl StepPipeline {
             .sum();
         for _oi in 0..d.roster.equipment_execution_order.len() {
             let idx = d.roster.equipment_execution_order[_oi];
-            if Self::is_deferred_site_equipment(d.equipment[idx].as_ref()) {
+            if Self::is_deferred_site_equipment(d, idx) {
                 continue;
             }
             if d.equipment[idx].descriptor().end_use == EndUse::EV {
@@ -1610,15 +1611,28 @@ impl StepPipeline {
         Ok(())
     }
 
+    /// Snapshot once per coordinated step which roster entries belong to the
+    /// storage phase (hybrids, batteries, and EVs currently carrying an active
+    /// discharge leg). Reusing this exact snapshot across Phase 2 and Phase 4
+    /// guarantees that a mid-step `Actor::adjust_for_pv` command mutating an
+    /// EV's setpoint cannot step the vehicle twice or zero times.
+    fn snapshot_site_storage(d: &mut Dwelling) {
+        d.site_deferred_storage.clear();
+        d.site_deferred_storage.resize(d.equipment.len(), false);
+        for idx in 0..d.equipment.len() {
+            let eq = d.equipment[idx].as_ref();
+            d.site_deferred_storage[idx] = eq.has_integrated_dc_pv()
+                || eq.descriptor().end_use == EndUse::BATTERY
+                || (eq.descriptor().end_use == EndUse::EV && eq.has_active_discharge_leg());
+        }
+    }
+
     /// Whether an equipment is deferred out of the ordinary-loads phase into
-    /// its own storage or source phase. An EV defers only when its current
-    /// command includes discharge; a charging EV is an ordinary load.
-    fn is_deferred_site_equipment(eq: &dyn Equipment) -> bool {
-        eq.has_integrated_dc_pv()
-            || eq.descriptor().end_use == EndUse::PV
-            || eq.descriptor().end_use == EndUse::GENERATOR
-            || eq.descriptor().end_use == EndUse::BATTERY
-            || (eq.descriptor().end_use == EndUse::EV && eq.has_active_discharge_leg())
+    /// its own storage or source phase, reading the per-step storage snapshot.
+    fn is_deferred_site_equipment(d: &Dwelling, idx: usize) -> bool {
+        d.site_deferred_storage[idx]
+            || d.equipment[idx].descriptor().end_use == EndUse::PV
+            || d.equipment[idx].descriptor().end_use == EndUse::GENERATOR
     }
 
     /// The ZIP-adjusted local net at the current ports: the premise load at
@@ -1666,13 +1680,10 @@ impl StepPipeline {
         let mut batt_room = (e_w - v_ac_rem - v_dc_rem).max(0.0);
         for _oi in 0..d.roster.equipment_execution_order.len() {
             let idx = d.roster.equipment_execution_order[_oi];
-            let hybrid = d.equipment[idx].has_integrated_dc_pv();
-            let is_ac_storage = d.equipment[idx].descriptor().end_use == EndUse::BATTERY && !hybrid;
-            let is_ev = d.equipment[idx].descriptor().end_use == EndUse::EV
-                && d.equipment[idx].has_active_discharge_leg();
-            if !(hybrid || is_ac_storage || is_ev) {
+            if !d.site_deferred_storage[idx] {
                 continue;
             }
+            let hybrid = d.equipment[idx].has_integrated_dc_pv();
             // Balance the metered load against PV that has not committed yet:
             // every standalone array and the remaining load-following hybrids.
             // Explicit hybrid intents share nothing before their own plan commits.
