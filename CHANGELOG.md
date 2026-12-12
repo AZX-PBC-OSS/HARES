@@ -13,6 +13,30 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Changed: `TanklessWH` now tempers its fixture draw to a `40.6 C` delivery
+  temperature by default (matching the four storage water heaters and OCHRE),
+  so for `T_mains < T_fix < T_set`, a within-capacity fixture draw burns
+  `(T_fix - T_mains) / (T_set - T_mains)` of the fuel the previous
+  setpoint-delivery model burned; the wet appliances' hot-water draw stays
+  untempered. `TanklessWaterHeaterConfig` exposes the typed
+  `fixture_delivery_temp_c` override (absent keeps `40.6 C`, negative and
+  non-finite values fail closed), wired through HPXML resolution, Python
+  dwelling construction's `overrides=` channel, and every explicit struct
+  literal. A draw beyond the unit's capacity now caps thermal output at
+  capacity and solves the coupled thermostatic-mixing-valve and
+  heat-exchanger equilibrium in closed form, keeping the outlet temperature
+  continuous as the valve moves between diluted and full-hot operation. Every
+  non-firing step reports the inlet temperature rather than the setpoint.
+  Combustion (gas, propane, fuel-oil) tankless standby
+  parasitic electricity resolved from HPXML now uses OCHRE's bedroom-indexed
+  `5 + 60 * on_time_frac` W default for every non-electric unit (previously
+  gas only), overridable with `parasitic_power_w`; direct typed construction
+  without that field uses `0.0 W`. `TANKLESS_WH_CHECKPOINT_VERSION`
+  stays `3`, `CHECKPOINT_VERSION` stays `27`, and all twelve `frame_golden`
+  manifests remain bitwise identical. The divergence from OpenStudio-HPXML's
+  zero standby stub is recorded as D-042 in
+  [docs/alignment/DIVERGENCES.md](docs/alignment/DIVERGENCES.md).
+
 - Changed: window absorbed-inward solar is no longer multiplied by the
   inward-flowing fraction twice. Standard glazing optics give `SHGC = tau
   + N_i * alpha_sol`, so `SHGC - tau` is already the inward-flowing

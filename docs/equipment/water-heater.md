@@ -4,7 +4,7 @@
 
 **Source**: `crates/hares-equipment/src/water_heater/`
 
-HARES models four water heater types sharing a common stratified tank model: electric resistance, gas, heat pump (HPWH), and tankless/instantaneous.
+HARES models electric-resistance, gas, heat-pump, and indirect storage water heaters on a common stratified tank model, plus tankless/instantaneous heaters with no storage.
 
 ## Stratified Tank Model
 
@@ -35,11 +35,11 @@ Positive displacement model: water drawn from top, mains injected at bottom. Eac
 
 ```mermaid
 graph LR
-    SCHED["Fixture Schedule<br/>(hot_water_fixtures column)"] --> TOTAL["Total Draw<br/>(kg/s)"]
-    APP["Appliance Schedule<br/>(hot_water_clothes_washer and<br/>hot_water_dishwasher columns)"] --> TOTAL
-    TOTAL --> TMV["Tempering Mixing Valve"]
+    SCHED["Fixture Schedule<br/>(hot_water_fixtures column)"] --> TMV["Tempering Mixing Valve"]
+    APP["Appliance Schedule<br/>(hot_water_clothes_washer and<br/>hot_water_dishwasher columns)"] --> TOTAL["Total Tank Draw<br/>(kg/s)"]
     MAINS["Mains Water Temp<br/>(Burch-Christensen)"] --> TMV
-    TMV --> DRAW["Tank Draw<br/>(top out, bottom in)"]
+    TMV --> TOTAL
+    TOTAL --> DRAW["Tank Draw<br/>(top out, bottom in)"]
 ```
 
 - The tempered fixture draw and the wet appliances' untempered draw (each
@@ -195,10 +195,34 @@ graph LR
 
 **Source**: `water_heater/tankless.rs`
 
-- On-demand heating with no storage
-- Capacity-limited: over-capacity -> reduced outlet temperature
-- Gas tankless: fuel input = `thermal_output / efficiency` + parasitic (7.38W ANSI RESNET 301)
-- Electric tankless: electrical input = `thermal_output / efficiency`
+- On-demand heating with no storage. Ignition gates on the hot-side flow
+  exceeding `min_flow_kg_s`; every non-firing step (Off, hot-side flow at or
+  below the minimum, setpoint at or below inlet, zero duty, or zero capacity)
+  adds no heat and passes water through at the inlet temperature.
+- Tempered fixture delivery: the scheduled fixture draw is tempered to
+  `fixture_delivery_temp_c` (default `40.6 C`, the same default as the four
+  storage water heaters) through the shared thermostatic-mixing-valve
+  `tmv_hot_fraction`, so only the hot-side fraction passes through the heat
+  exchanger. For `T_mains < T_fix < T_set`, a within-capacity fixture draw
+  therefore burns `(T_fix - T_mains) / (T_set - T_mains)` of the fuel an
+  untempered draw burns. The wet appliances' hot-water draw is untempered and
+  takes hot water directly.
+- Capacity-limited: a draw whose instantaneous demand exceeds the rated (or
+  power-limited) capacity fires at capacity and solves the coupled
+  thermostatic-mixing-valve and heat-exchanger equilibrium in closed form.
+  Thermal output stays capped while the outlet temperature falls below the
+  setpoint continuously as the valve moves between diluted and full-hot
+  operation.
+- Combustion (gas, propane, fuel-oil) tankless: fuel input =
+  `thermal_output / efficiency`, plus a continuous ignition-controller
+  standby parasitic on the electrical port. HPXML resolution supplies OCHRE's
+  bedroom-indexed `5 + 60 * on_time_frac` W default (`ochre/utils/hpxml.py`),
+  while direct typed construction without `parasitic_power_w` uses `0.0 W`.
+  An explicit `parasitic_power_w` overrides either default, including `0.0`
+  for the OpenStudio-HPXML zero stub. The divergence is recorded as D-042 in the
+  [divergence ledger](../alignment/DIVERGENCES.md).
+- Electric tankless: electrical input = `thermal_output / efficiency`, with
+  no standby parasitic.
 - UEF handling: a declared UEF is the energy factor directly (OCHRE's
   instantaneous-water-heater branch, `hpxml.py:1055-1058`, reads
   `energy_factor = uniform_energy_factor` with no conversion); the

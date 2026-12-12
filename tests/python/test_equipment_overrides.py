@@ -422,3 +422,73 @@ class TestTypedSpecBuilderConstructions:
                 capacity_w=10000.0,
                 backup_fuel="banana",
             )
+
+
+class TestTanklessWaterHeaterOverrides:
+    """The override channel reaches the tankless water heater's tempered
+    fixture delivery and standby parasitic through the compiled extension:
+    the untempered delivery burns measurably more fuel than the default
+    40.6 C delivery, the parasitic override lands on the assembled unit, and
+    a negative delivery temperature fails closed at init."""
+
+    SAMPLE = str(SAMPLES / "base-dhw-tankless-gas.xml")
+    NAME = "Gas Tankless Water Heater"
+    # The sample's 125 F setpoint.
+    SETPOINT_C = 51.666666666666664
+    # OCHRE's bedroom-indexed standby parasitic for the sample's three
+    # bedrooms: 5.0 + 60.0 * 0.0397.
+    OCHRE_STANDBY_PARASITIC_W = 7.382
+    STEP_S = 900.0
+
+    def dhw_fuel_joules(self, overrides) -> float:
+        dw = make_sample_dwelling(self.SAMPLE, overrides=overrides)
+        total = 0.0
+        for _ in range(24 * 3600 // int(self.STEP_S)):
+            dw.step()
+            for eq in dw.equipment():
+                if eq.descriptor.equipment_type == "Tankless Water Heater":
+                    total += eq.telemetry()["fuel_input_w"] * self.STEP_S
+        return total
+
+    def standby_parasitic_w(self, overrides) -> float:
+        dw = make_sample_dwelling(self.SAMPLE, overrides=overrides)
+        dw.step()
+        return next(
+            eq.telemetry()["parasitic_electric_w"]
+            for eq in dw.equipment()
+            if eq.descriptor.equipment_type == "Tankless Water Heater"
+        )
+
+    def test_untempered_delivery_burns_more_fuel_than_the_default(self):
+        tempered = self.dhw_fuel_joules(None)
+        untempered = self.dhw_fuel_joules(
+            {self.NAME: {"fixture_delivery_temp_c": self.SETPOINT_C}}
+        )
+        ratio = untempered / tempered
+        # The fixture-only ratio at ~9 C January mains is ~1.35; the wet
+        # appliances draw untempered in both runs and pull the observed ratio
+        # toward 1, landing near 1.31. The band confirms a material reduction
+        # without pinning the appliance split.
+        assert 1.2 < ratio < 1.45, (
+            f"an untempered {self.SETPOINT_C} C delivery must burn materially more "
+            f"fuel than the 40.6 C default; tempered {tempered} J, untempered "
+            f"{untempered} J, ratio {ratio}"
+        )
+
+    def test_standby_parasitic_override_reaches_the_unit(self):
+        assert self.standby_parasitic_w(None) == pytest.approx(
+            self.OCHRE_STANDBY_PARASITIC_W
+        )
+        assert (
+            self.standby_parasitic_w(
+                {self.NAME: {"parasitic_power_w": 0.0}}
+            )
+            == 0.0
+        )
+
+    def test_negative_fixture_delivery_temp_raises(self):
+        with pytest.raises(HaresEquipmentError, match="fixture_delivery_temp_c"):
+            make_sample_dwelling(
+                self.SAMPLE,
+                overrides={self.NAME: {"fixture_delivery_temp_c": -1.0}},
+            )

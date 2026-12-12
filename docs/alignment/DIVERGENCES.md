@@ -2058,3 +2058,42 @@ the references' differing scopes.
   `crates/hares-core/tests/ventilation_flow_envelope_coupling.rs` (the
   end-to-end latent-load comparison, the winter recovery with frost
   derating, and the balanced fan).
+
+## D-042: HPXML resolves a combustion tankless water heater's bedroom-indexed standby parasitic, not the zero stub
+
+- **Quantity:** the continuous electric standby draw of an HPXML-resolved
+  combustion (gas, propane or fuel-oil) instantaneous water heater, present
+  whether or not the burner fires.
+- **Reference behavior:** OpenStudio-HPXML's EnergyPlus path models no
+  standby electric draw for an instantaneous water heater; its source
+  carries the explicit comment `# FUTURE: These are always zero right now;
+  develop smart defaults.` OCHRE instead assigns the bedroom-indexed
+  ANSI/RESNET 301 on-time fractions as `5.0 + 60.0 * on_time_frac` W, with
+  the fraction selected from `[0.0269, 0.0333, 0.0397, 0.0462, 0.0529]`
+  for one through five bedrooms (`vendors/OCHRE/ochre/utils/hpxml.py`).
+- **HARES behavior (since this change):** an HPXML-resolved non-electric
+  instantaneous unit draws OCHRE's bedroom-indexed standby parasitic on its
+  electrical port each step, whether or not the burner fires. An explicit
+  `parasitic_power_w` (including `0.0`) overrides the default. Direct typed
+  construction has no bedroom count and defaults an absent parasitic to
+  `0.0 W`. An electric unit draws none, and a grid outage zeroes the draw
+  with the unit's other electric parasitics.
+- **Justification:** class (a). OpenStudio-HPXML's zero is an explicit
+  placeholder its own source defers, not a measured standby draw; HARES
+  follows OCHRE's bedroom-indexed ignition-controller draw, and the
+  `parasitic_power_w` override keeps the zero stub reachable for a caller
+  who wants it.
+- **Measured impact:** the OCHRE three-bedroom sample resolves `7.382 W`;
+  a five-bedroom home resolves `8.174 W` (`71.6 kWh/yr`). The draw adds no
+  heat, so it moves electric energy only, and no `frame_golden` manifest
+  uses an instantaneous water heater.
+- **Pinning tests:** `crates/hares-input/src/hpxml/resolve_water_heater.rs`
+  (`gas_tankless_parasitic_power_computed_from_hpxml_bedrooms`,
+  `combustion_tankless_parasitic_power_covers_propane_and_oil`,
+  `electric_tankless_parasitic_power_is_none`),
+  `crates/hares-equipment/src/water_heater/tankless.rs`
+  (`gas_parasitic_electric_draw_present_when_burner_firing`,
+  `gas_parasitic_power_configurable`,
+  `absent_combustion_parasitic_defaults_to_zero_for_typed_construction`), and
+  `crates/hares-core/tests/tankless_wh_tempering.rs`
+  (`standby_parasitic_power_override_reaches_the_assembled_unit`).

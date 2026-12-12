@@ -1832,7 +1832,7 @@ mod tests {
     #[test]
     fn at_capacity_boundary_delivers_setpoint() {
         // Construct capacity from the hot-side demand's own floating-point
-        // operations, making the <= boundary exact rather than one ULP away.
+        // operations, keeping the <= comparison at its floating-point boundary.
         let m_dot = 20_000.0 / (CP_LIQUID_WATER_J_KG_K * (40.6 - 20.0));
         let hot_draw_kg_s = m_dot * ((40.6 - 20.0) / (50.0 - 20.0));
         let capacity_w = hot_draw_kg_s * CP_LIQUID_WATER_J_KG_K * (50.0 - 20.0);
@@ -2354,6 +2354,23 @@ mod tests {
             "WeatherState serde default mains_temp_c must be 10.0, got {}",
             w.mains_temp_c
         );
+    }
+
+    /// Direct typed construction has no bedroom count from which to resolve
+    /// the HPXML standby default, so an absent parasitic means no draw.
+    #[test]
+    fn absent_combustion_parasitic_defaults_to_zero_for_typed_construction() {
+        let mut typed = typed_config();
+        typed.parasitic_power_w = None;
+        typed.draw_flow_rate_kg_s = Some(0.0);
+        let cfg = config_from_typed(typed);
+        let mut eq = TanklessWH::new(cfg.clone());
+        eq.init(&cfg, &env()).unwrap();
+
+        let ports = step_once(&mut eq);
+
+        assert_eq!(ports.electrical.load_power_w, 0.0);
+        assert_eq!(eq.telemetry().get(tk::PARASITIC_ELECTRIC_W), Some(0.0));
     }
 
     /// Parasitic power is passed through directly from config.
