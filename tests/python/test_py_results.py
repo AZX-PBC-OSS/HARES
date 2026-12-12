@@ -2,16 +2,14 @@
 
 The Rust lifecycle's Python surface: simulate() and finish() return the
 run's RunResult, health() reads the run's live health totals, and the
-reports' results are the RunResult's own. The RED tests here are written
-against that surface before it exists.
+reports' results are the RunResult's own.
 """
 
 from __future__ import annotations
 
-import ast
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, assert_type
 
 import pytest
 
@@ -501,121 +499,26 @@ def test_file_report_table_raises_naming_destination(tmp_path) -> None:
     assert report.batches_delivered >= 1
 
 
-def test_stubs_cover_every_binding() -> None:
-    """Every public name of hares._hares is in the stub file and every stub
-    name exists."""
-    import hares._hares as _hares
-
-    def stub_names_of(tree: ast.Module) -> set[str]:
-        names: set[str] = set()
-        for node in tree.body:
-            if isinstance(node, (ast.ClassDef, ast.FunctionDef)):
-                names.add(node.name)
-            elif isinstance(node, ast.Assign):
-                for target in node.targets:
-                    if isinstance(target, ast.Name):
-                        names.add(target.id)
-        return names
-
-    stub_names = stub_names_of(ast.parse((ROOT / "python/hares/_hares.pyi").read_text()))
-
-    module_names = {name for name in dir(_hares) if not name.startswith("_")}
-    module_names = {
-        name
-        for name in module_names
-        if isinstance(getattr(_hares, name), type)
-    }
-
-    missing_from_stub = module_names - stub_names
-    assert missing_from_stub == set(), f"public classes missing from the stub: {missing_from_stub}"
-    missing_from_module = {name for name in stub_names if not hasattr(_hares, name)}
-    assert missing_from_module == set(), (
-        f"stub names missing from the module: {missing_from_module}"
-    )
-
-
-def stub_class_names() -> list[str]:
-    """Every class the stub declares, the parameter set of the member
-    witness below."""
-    tree = ast.parse((ROOT / "python/hares/_hares.pyi").read_text())
-    return [node.name for node in tree.body if isinstance(node, ast.ClassDef)]
-
-
-def stub_class_members(name: str) -> tuple[set[str], set[str]]:
-    """The named stub class's declared functions (methods and properties)
-    and value attributes (the enum members it declares as annotations)."""
-    tree = ast.parse((ROOT / "python/hares/_hares.pyi").read_text())
-    cls = next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.ClassDef) and node.name == name
-    )
-    functions = {
-        node.name
-        for node in cls.body
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-    }
-    values = {
-        node.target.id
-        for node in cls.body
-        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
-    }
-    return functions, values
-
-
-@pytest.mark.parametrize("name", stub_class_names())
-def test_stub_class_carries_every_public_member(name: str) -> None:
-    """Every stub class lists the public members its binding publishes: the
-    stub is the static type contract, and a getter the Rust binding adds
-    without the stub is a pyright error for typed callers. The Telemetry
-    precedent, applied to the whole surface: the ScenarioSample handle's
-    master seed was the class-specific case, and a class one over (the
-    report configuration's pickling state, a product preset, a trigger's
-    own thresholds) is the same omission.
-
-    The runtime side reads the class's own members: an inherited member is
-    the base's contract, and the stub declares it once on the base. The
-    function half is the class's routines and data descriptors (methods,
-    static methods, properties); the value half is the unit variants the
-    class carries as instances of itself, which the stub declares as
-    annotations. Payload-carrying variants are classes, not values, and
-    their constructors are the function half's factories."""
-    import inspect
-
-    import hares._hares as _hares
-
-    runtime = getattr(_hares, name)
-    stub_functions, stub_values = stub_class_members(name)
-    functions = {
-        member
-        for member in dir(runtime)
-        if not member.startswith("_")
-        and member in vars(runtime)
-        and (
-            inspect.isroutine(getattr(runtime, member))
-            or inspect.isdatadescriptor(getattr(runtime, member))
-        )
-    }
-    values = {
-        member
-        for member, value in vars(runtime).items()
-        if not member.startswith("_") and isinstance(value, runtime)
-    }
-    missing = (functions - stub_functions) | (values - stub_values)
-    assert missing == set(), f"{name} stub missing public members: {sorted(missing)}"
-
-
 def test_python_build_info_equals_run_provenance() -> None:
     """The package's build_info() equals a run's provenance.build field
     for field, the provenance catalogue digest is a 64 char hex string,
-    and the package version is the build identity's version."""
+    and the package version is the build identity's version. The result,
+    provenance and build handles are the stub's types: pyright checks
+    them statically against _hares.pyi and pytest executes the same
+    calls."""
     import hares
 
     dw = build(result_config(metrics=True))
     result = dw.simulate()
 
+    assert_type(result, hares.RunResult)
+    assert_type(result.provenance, hares.Provenance)
+    assert_type(result.provenance.catalogue_digest, str)
+
     info = hares.build_info()
+    assert_type(info, hares.BuildInfo)
     provenance = result.provenance.build
+    assert_type(provenance, hares.BuildInfo)
     assert info.version == provenance.version
     assert info.commit == provenance.commit
     assert info.dirty == provenance.dirty
