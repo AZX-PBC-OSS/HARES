@@ -223,43 +223,50 @@ class HELICSFleet(HELICSOrchestrator):
             required_keys: Optional set of fully-qualified publication keys that
                 must be registered. After entering execution mode, any missing
                 required key is logged as an error.
+
+        Note:
+            All Python-side publication handles and configs are staged locally
+            and committed atomically only after every HELICS registration call
+            succeeds, so an intermediate error leaves prior Python state intact.
+            Any HELICS C-side publication handle already created on the broker
+            before the failure cannot be rolled back by the HELICS C API.
         """
         aggregate_power_name = "aggregate_power_w"
         aggregate_reactive_name = "aggregate_reactive_var"
         aggregate_interchange_name = "aggregate_grid_interchange_w"
-        self._pub_aggregate_power = self._fed.register_publication(aggregate_power_name, "double")
-        self._pub_aggregate_reactive = self._fed.register_publication(
+        pub_aggregate_power = self._fed.register_publication(aggregate_power_name, "double")
+        pub_aggregate_reactive = self._fed.register_publication(
             aggregate_reactive_name, "double"
         )
-        self._pub_aggregate_interchange = self._fed.register_publication(
+        pub_aggregate_interchange = self._fed.register_publication(
             aggregate_interchange_name, "double"
         )
 
-        set_publication_info(self._pub_aggregate_power, "units=W")
-        set_publication_info(self._pub_aggregate_reactive, "units=VAR")
-        set_publication_info(self._pub_aggregate_interchange, "units=W")
+        set_publication_info(pub_aggregate_power, "units=W")
+        set_publication_info(pub_aggregate_reactive, "units=VAR")
+        set_publication_info(pub_aggregate_interchange, "units=W")
 
-        self._pub_dwelling_power = []
-        self._pub_dwelling_reactive = []
         configs: list[HELICSPublicationConfig] = [
             HELICSPublicationConfig(key=f"{prefix}{self._fed_name}/{aggregate_power_name}"),
             HELICSPublicationConfig(key=f"{prefix}{self._fed_name}/{aggregate_reactive_name}"),
             HELICSPublicationConfig(key=f"{prefix}{self._fed_name}/{aggregate_interchange_name}"),
         ]
 
-        # Per-dwelling power and reactive (existing)
-        self._pub_dwelling_interchange = []
-        self._pub_dwelling_islanded = []
-        self._pub_dwelling_bus_voltage = []
-        self._pub_dwelling_unserved = []
-        self._pub_dwelling_excess = []
+        # Per-dwelling power, reactive, and grid-facing publications
+        pub_dwelling_power: list[HelicsPublicationLike] = []
+        pub_dwelling_reactive: list[HelicsPublicationLike] = []
+        pub_dwelling_interchange: list[HelicsPublicationLike] = []
+        pub_dwelling_islanded: list[HelicsPublicationLike] = []
+        pub_dwelling_bus_voltage: list[HelicsPublicationLike] = []
+        pub_dwelling_unserved: list[HelicsPublicationLike] = []
+        pub_dwelling_excess: list[HelicsPublicationLike] = []
         for dwelling_index in range(self._n_dwellings):
             power_name = f"dwelling_{dwelling_index}/total_power_w"
             reactive_name = f"dwelling_{dwelling_index}/reactive_power_var"
             pub_power = self._fed.register_publication(power_name, "double")
             pub_reactive = self._fed.register_publication(reactive_name, "double")
-            self._pub_dwelling_power.append(pub_power)
-            self._pub_dwelling_reactive.append(pub_reactive)
+            pub_dwelling_power.append(pub_power)
+            pub_dwelling_reactive.append(pub_reactive)
             set_publication_info(pub_power, "units=W")
             set_publication_info(pub_reactive, "units=VAR")
             configs.append(HELICSPublicationConfig(key=f"{prefix}{self._fed_name}/{power_name}"))
@@ -289,11 +296,11 @@ class HELICSFleet(HELICSOrchestrator):
             set_publication_info(pub_bus_voltage, "units=pu")
             set_publication_info(pub_unserved, "units=W")
             set_publication_info(pub_excess, "units=W")
-            self._pub_dwelling_interchange.append(pub_interchange)
-            self._pub_dwelling_islanded.append(pub_islanded)
-            self._pub_dwelling_bus_voltage.append(pub_bus_voltage)
-            self._pub_dwelling_unserved.append(pub_unserved)
-            self._pub_dwelling_excess.append(pub_excess)
+            pub_dwelling_interchange.append(pub_interchange)
+            pub_dwelling_islanded.append(pub_islanded)
+            pub_dwelling_bus_voltage.append(pub_bus_voltage)
+            pub_dwelling_unserved.append(pub_unserved)
+            pub_dwelling_excess.append(pub_excess)
             for key in (
                 f"dwelling_{dwelling_index}/grid_interchange_w",
                 f"dwelling_{dwelling_index}/islanded",
@@ -305,24 +312,24 @@ class HELICSFleet(HELICSOrchestrator):
 
         # Aggregate zone temperature publication (mean across fleet)
         agg_zone_temp_name = "aggregate_zone_temp_c"
-        self._pub_aggregate_zone_temp = self._fed.register_publication(agg_zone_temp_name, "double")
-        set_publication_info(self._pub_aggregate_zone_temp, "units=degC")
+        pub_aggregate_zone_temp = self._fed.register_publication(agg_zone_temp_name, "double")
+        set_publication_info(pub_aggregate_zone_temp, "units=degC")
         configs.append(HELICSPublicationConfig(key=f"{prefix}{self._fed_name}/{agg_zone_temp_name}"))
 
         # Aggregate SOC publication (mean across fleet)
         agg_soc_name = "aggregate_soc_pct"
-        self._pub_aggregate_soc = self._fed.register_publication(agg_soc_name, "double")
-        set_publication_info(self._pub_aggregate_soc, "units=pct")
+        pub_aggregate_soc = self._fed.register_publication(agg_soc_name, "double")
+        set_publication_info(pub_aggregate_soc, "units=pct")
         configs.append(HELICSPublicationConfig(key=f"{prefix}{self._fed_name}/{agg_soc_name}"))
 
         # Per-dwelling zone and equipment publications: each dwelling's
         # publication surface is sized to its own telemetry shape so
         # heterogeneous fleets (different zone/equipment counts per
         # dwelling) get the correct publications.
-        self._pub_dwelling_zone_temp = []
-        self._pub_dwelling_equipment_power = []
-        self._pub_dwelling_equipment_soc = []
-        self._pub_dwelling_equipment_mode = []
+        pub_dwelling_zone_temp: list[list[HelicsPublicationLike]] = []
+        pub_dwelling_equipment_power: list[list[HelicsPublicationLike]] = []
+        pub_dwelling_equipment_soc: list[list[HelicsPublicationLike]] = []
+        pub_dwelling_equipment_mode: list[list[HelicsPublicationLike]] = []
         for dwelling_index in range(self._n_dwellings):
             dwelling_telemetry = self._fleet.telemetry(dwelling_index)
             zonedata = dwelling_telemetry.zone()
@@ -337,7 +344,7 @@ class HELICSFleet(HELICSOrchestrator):
                 set_publication_info(pub, "units=degC")
                 dwelling_zone_pubs.append(pub)
                 configs.append(HELICSPublicationConfig(key=f"{prefix}{self._fed_name}/{key}"))
-            self._pub_dwelling_zone_temp.append(dwelling_zone_pubs)
+            pub_dwelling_zone_temp.append(dwelling_zone_pubs)
 
             dw_power_pubs: list[HelicsPublicationLike] = []
             dw_soc_pubs: list[HelicsPublicationLike] = []
@@ -361,10 +368,28 @@ class HELICSFleet(HELICSOrchestrator):
                 set_publication_info(pub_m, "units=enum")
                 dw_mode_pubs.append(pub_m)
                 configs.append(HELICSPublicationConfig(key=f"{prefix}{self._fed_name}/{m_key}"))
-            self._pub_dwelling_equipment_power.append(dw_power_pubs)
-            self._pub_dwelling_equipment_soc.append(dw_soc_pubs)
-            self._pub_dwelling_equipment_mode.append(dw_mode_pubs)
+            pub_dwelling_equipment_power.append(dw_power_pubs)
+            pub_dwelling_equipment_soc.append(dw_soc_pubs)
+            pub_dwelling_equipment_mode.append(dw_mode_pubs)
 
+        # Commit staged handles and metadata together only after every HELICS
+        # registration succeeds so partial failures leave prior Python state intact.
+        self._pub_aggregate_power = pub_aggregate_power
+        self._pub_aggregate_reactive = pub_aggregate_reactive
+        self._pub_aggregate_interchange = pub_aggregate_interchange
+        self._pub_dwelling_power = pub_dwelling_power
+        self._pub_dwelling_reactive = pub_dwelling_reactive
+        self._pub_dwelling_interchange = pub_dwelling_interchange
+        self._pub_dwelling_islanded = pub_dwelling_islanded
+        self._pub_dwelling_bus_voltage = pub_dwelling_bus_voltage
+        self._pub_dwelling_unserved = pub_dwelling_unserved
+        self._pub_dwelling_excess = pub_dwelling_excess
+        self._pub_aggregate_zone_temp = pub_aggregate_zone_temp
+        self._pub_aggregate_soc = pub_aggregate_soc
+        self._pub_dwelling_zone_temp = pub_dwelling_zone_temp
+        self._pub_dwelling_equipment_power = pub_dwelling_equipment_power
+        self._pub_dwelling_equipment_soc = pub_dwelling_equipment_soc
+        self._pub_dwelling_equipment_mode = pub_dwelling_equipment_mode
         self._publication_configs = configs
         if required_keys is not None:
             self._required_publication_keys = set(required_keys)
@@ -411,6 +436,13 @@ class HELICSFleet(HELICSOrchestrator):
             required_keys: Optional set of fully-qualified subscription keys that
                 must be registered. After entering execution mode, any missing
                 required key is logged as an error.
+
+        Note:
+            All Python-side subscription handles and configs are staged locally
+            and committed atomically only after every HELICS registration call
+            succeeds, so an intermediate error leaves prior Python state intact.
+            Any HELICS C-side subscription handle already created on the broker
+            before the failure cannot be rolled back by the HELICS C API.
         """
         # Validate before touching any state or registering anything: a
         # rejected re-registration must leave the prior registrations, their
@@ -425,46 +457,51 @@ class HELICSFleet(HELICSOrchestrator):
             )
 
         configs: list[HELICSSubscriptionConfig] = []
+        sub_voltage_all: HelicsSubscriptionLike | None = None
+        sub_voltage_dwelling: list[HelicsSubscriptionLike] = []
+        sub_control: HelicsSubscriptionLike | None = None
+        sub_price: HelicsSubscriptionLike | None = None
+        sub_export_price: HelicsSubscriptionLike | None = None
+        sub_ghg_intensity: HelicsSubscriptionLike | None = None
+        sub_frequency: HelicsSubscriptionLike | None = None
 
-        self._sub_voltage_dwelling = []
         if voltage_topic is not None:
-            self._sub_voltage_all = self._fed.register_subscription(voltage_topic, "double")
+            sub_voltage_all = self._fed.register_subscription(voltage_topic, "double")
             configs.append(HELICSSubscriptionConfig(key=voltage_topic, type="double"))
-        else:
-            self._sub_voltage_all = None
 
         if per_dwelling_voltage_topics is not None:
             for key in per_dwelling_voltage_topics:
                 subscription = self._fed.register_subscription(key, "double")
-                self._sub_voltage_dwelling.append(subscription)
+                sub_voltage_dwelling.append(subscription)
                 configs.append(HELICSSubscriptionConfig(key=key, type="double"))
 
         if control_topic is not None:
-            self._sub_control = self._fed.register_subscription(control_topic, "string")
+            sub_control = self._fed.register_subscription(control_topic, "string")
             configs.append(HELICSSubscriptionConfig(key=control_topic, type="string"))
-        else:
-            self._sub_control = None
 
         if price_topic is not None:
-            self._sub_price = self._fed.register_subscription(price_topic, "double")
+            sub_price = self._fed.register_subscription(price_topic, "double")
             configs.append(HELICSSubscriptionConfig(key=price_topic, type="double"))
             export_topic = export_price_topic or DEFAULT_EXPORT_PRICE_TOPIC
-            self._sub_export_price = self._fed.register_subscription(export_topic, "double")
+            sub_export_price = self._fed.register_subscription(export_topic, "double")
             configs.append(HELICSSubscriptionConfig(key=export_topic, type="double"))
             ghg_topic = ghg_intensity_topic or DEFAULT_GHG_INTENSITY_TOPIC
-            self._sub_ghg_intensity = self._fed.register_subscription(ghg_topic, "double")
+            sub_ghg_intensity = self._fed.register_subscription(ghg_topic, "double")
             configs.append(HELICSSubscriptionConfig(key=ghg_topic, type="double"))
-        else:
-            self._sub_price = None
-            self._sub_export_price = None
-            self._sub_ghg_intensity = None
 
         if frequency_topic is not None:
-            self._sub_frequency = self._fed.register_subscription(frequency_topic, "double")
+            sub_frequency = self._fed.register_subscription(frequency_topic, "double")
             configs.append(HELICSSubscriptionConfig(key=frequency_topic, type="double"))
-        else:
-            self._sub_frequency = None
 
+        # Commit staged handles and metadata together only after every HELICS
+        # registration succeeds so partial failures leave prior Python state intact.
+        self._sub_voltage_all = sub_voltage_all
+        self._sub_voltage_dwelling = sub_voltage_dwelling
+        self._sub_control = sub_control
+        self._sub_price = sub_price
+        self._sub_export_price = sub_export_price
+        self._sub_ghg_intensity = sub_ghg_intensity
+        self._sub_frequency = sub_frequency
         self._subscription_configs = configs
         if required_keys is not None:
             self._required_subscription_keys = set(required_keys)

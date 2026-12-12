@@ -709,6 +709,137 @@ def test_fleet_rejected_reregistration_preserves_prior_registrations(
     ] == prior_registration_calls
 
 
+def test_fleet_partial_subscription_registration_failure_preserves_prior_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An intermediate HELICS registration failure during re-registration leaves
+    prior subscription handles, configs, required keys, and read behavior intact."""
+    module, fake_helics = _import_fleet_module(monkeypatch)
+    fleet = _FakeFleet(fake_helics.log)
+    orchestrator = module.HELICSFleet(fleet, fed_name="fleet_1")
+    prior_required = {"grid/voltage", "grid/control", "grid/price", "grid/frequency"}
+    orchestrator.register_subscriptions(
+        voltage_topic="grid/voltage",
+        per_dwelling_voltage_topics=[f"grid/voltage_{i}" for i in range(len(fleet))],
+        control_topic="grid/control",
+        price_topic="grid/price",
+        frequency_topic="grid/frequency",
+        required_keys=prior_required,
+    )
+
+    prior_sub_all = orchestrator._sub_voltage_all
+    prior_sub_dwelling = list(orchestrator._sub_voltage_dwelling)
+    prior_sub_control = orchestrator._sub_control
+    prior_sub_price = orchestrator._sub_price
+    prior_sub_export_price = orchestrator._sub_export_price
+    prior_sub_ghg_intensity = orchestrator._sub_ghg_intensity
+    prior_sub_frequency = orchestrator._sub_frequency
+    prior_configs = list(orchestrator._subscription_configs)
+    prior_required_keys = set(orchestrator._required_subscription_keys)
+
+    fed = fake_helics.last_fed
+    assert fed is not None
+    original_register = fed.register_subscription
+    call_count = 0
+
+    def _fail_on_third(key: str, data_type: str) -> Any:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 3:
+            raise RuntimeError("synthetic mid-registration HELICS failure")
+        return original_register(key, data_type)
+
+    monkeypatch.setattr(fed, "register_subscription", _fail_on_third)
+
+    with pytest.raises(RuntimeError, match="synthetic mid-registration HELICS failure"):
+        orchestrator.register_subscriptions(
+            voltage_topic="grid/voltage_new",
+            per_dwelling_voltage_topics=[f"grid/voltage_new_{i}" for i in range(len(fleet))],
+            control_topic="grid/control_new",
+            price_topic="grid/price_new",
+            frequency_topic="grid/frequency_new",
+            required_keys={"grid/voltage_new"},
+        )
+
+    assert orchestrator._sub_voltage_all is prior_sub_all
+    assert orchestrator._sub_voltage_dwelling == prior_sub_dwelling
+    assert orchestrator._sub_control is prior_sub_control
+    assert orchestrator._sub_price is prior_sub_price
+    assert orchestrator._sub_export_price is prior_sub_export_price
+    assert orchestrator._sub_ghg_intensity is prior_sub_ghg_intensity
+    assert orchestrator._sub_frequency is prior_sub_frequency
+    assert orchestrator._subscription_configs == prior_configs
+    assert orchestrator._required_subscription_keys == prior_required_keys
+
+    # Subsequent reads continue working against the intact prior handles and configs.
+    assert prior_sub_all is not None
+    assert prior_sub_price is not None
+    assert prior_sub_frequency is not None
+    prior_sub_all.push_double(1.02)
+    prior_sub_dwelling[1].push_double(0.98)
+    prior_sub_price.push_double(0.25)
+    prior_sub_frequency.push_double(60.0)
+    orchestrator._read_subscriptions()
+
+    assert fleet.grid_voltage_all_values == [pytest.approx(1.02)]
+    assert fleet.grid_voltage_values == [(1, pytest.approx(0.98))]
+    assert fleet.price_signals == [{"electricity_price": pytest.approx(0.25)}]
+    assert fleet.frequency_values == [pytest.approx(60.0)]
+    diagnostics = orchestrator.get_diagnostic_row()
+    assert diagnostics["helics_voltage_all_valid"] is True
+    assert diagnostics["per_dwelling_voltage_valid"] is True
+    assert diagnostics["helics_price_valid"] is True
+    assert diagnostics["helics_frequency_valid"] is True
+
+
+def test_fleet_partial_publication_registration_failure_preserves_prior_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An intermediate HELICS failure during register_publications leaves prior
+    publication handles, configs, required keys, and publish behavior intact."""
+    module, fake_helics = _import_fleet_module(monkeypatch)
+    fleet = _FakeFleet(fake_helics.log)
+    orchestrator = module.HELICSFleet(fleet, fed_name="fleet_1")
+    orchestrator.register_publications(required_keys={"fleet_1/aggregate_power_w"})
+
+    prior_agg_power = orchestrator._pub_aggregate_power
+    prior_dwelling_power = list(orchestrator._pub_dwelling_power)
+    prior_zone_temp = [list(pubs) for pubs in orchestrator._pub_dwelling_zone_temp]
+    prior_configs = list(orchestrator._publication_configs)
+    prior_required_keys = set(orchestrator._required_publication_keys)
+
+    fed = fake_helics.last_fed
+    assert fed is not None
+    original_register = fed.register_publication
+    call_count = 0
+
+    def _fail_midway(key: str, data_type: str) -> Any:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 5:
+            raise RuntimeError("synthetic mid-publication HELICS failure")
+        return original_register(key, data_type)
+
+    monkeypatch.setattr(fed, "register_publication", _fail_midway)
+
+    with pytest.raises(RuntimeError, match="synthetic mid-publication HELICS failure"):
+        orchestrator.register_publications(
+            prefix="new/",
+            required_keys={"new/fleet_1/aggregate_power_w"},
+        )
+
+    assert orchestrator._pub_aggregate_power is prior_agg_power
+    assert orchestrator._pub_dwelling_power == prior_dwelling_power
+    assert orchestrator._pub_dwelling_zone_temp == prior_zone_temp
+    assert orchestrator._publication_configs == prior_configs
+    assert orchestrator._required_publication_keys == prior_required_keys
+
+    # Publishing still writes to the intact prior handles without error.
+    assert prior_agg_power is not None
+    orchestrator._publish_results()
+    assert prior_agg_power.published == [pytest.approx(6.0)]
+
+
 def test_fleet_reregistering_subscriptions_removes_omitted_channels(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1974,151 +2105,6 @@ def test_fleet_required_subscription_missing_returned(
     missing_pubs, missing_subs = orchestrator._verify_registration_completeness()
     assert "nonexistent_topic" in " ".join(sorted(missing_subs))
     assert len(missing_pubs) == 0
-
-
-def test_fleet_verify_helics_counts_clean_match_logs_no_mismatch(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """Matching HELICS-reported counts produce no mismatch warning."""
-    module, fake_helics = _import_fleet_module(monkeypatch)
-    fleet = _FakeFleet(fake_helics.log)
-    orchestrator = module.HELICSFleet(fleet, fed_name="fleet_1")
-    orchestrator.register_publications()
-    orchestrator.register_subscriptions(voltage_topic="grid/voltage")
-
-    monkeypatch.setattr(
-        fake_helics,
-        "helicsFederateGetPublicationCount",
-        lambda fed: len(orchestrator._publication_configs),
-        raising=False,
-    )
-    monkeypatch.setattr(
-        fake_helics,
-        "helicsFederateGetInputCount",
-        lambda fed: len(orchestrator._subscription_configs),
-        raising=False,
-    )
-
-    with caplog.at_level(logging.WARNING, logger="hares.helics.fleet"):
-        orchestrator._verify_helics_counts()
-
-    assert "mismatch" not in caplog.text
-
-
-def test_fleet_verify_helics_counts_mismatch_warnings_are_exact(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A HELICS-reported count that differs from the configured list warns
-    with the exact publication and subscription (input) mismatch text."""
-    module, fake_helics = _import_fleet_module(monkeypatch)
-    fleet = _FakeFleet(fake_helics.log)
-    orchestrator = module.HELICSFleet(fleet, fed_name="fleet_1")
-    orchestrator.register_publications()
-    orchestrator.register_subscriptions(voltage_topic="grid/voltage")
-
-    expected_pubs = len(orchestrator._publication_configs)
-    expected_inputs = len(orchestrator._subscription_configs)
-    monkeypatch.setattr(
-        fake_helics,
-        "helicsFederateGetPublicationCount",
-        lambda fed: expected_pubs + 1,
-        raising=False,
-    )
-    monkeypatch.setattr(
-        fake_helics,
-        "helicsFederateGetInputCount",
-        lambda fed: expected_inputs + 2,
-        raising=False,
-    )
-
-    with caplog.at_level(logging.WARNING, logger="hares.helics.fleet"):
-        orchestrator._verify_helics_counts()
-
-    assert (
-        f"HELICS publication count mismatch: expected {expected_pubs}, "
-        f"HELICS reports {expected_pubs + 1}"
-    ) in caplog.text
-    assert (
-        f"HELICS subscription (input) count mismatch: expected {expected_inputs}, "
-        f"HELICS reports {expected_inputs + 2}"
-    ) in caplog.text
-
-
-@pytest.mark.parametrize("missing_query", ["publication", "input"])
-def test_fleet_verify_helics_counts_missing_query_api_degrades_silently(
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    missing_query: str,
-) -> None:
-    """A HELICS build without either count query API logs no mismatch."""
-    module, fake_helics = _import_fleet_module(monkeypatch)
-    fleet = _FakeFleet(fake_helics.log)
-    orchestrator = module.HELICSFleet(fleet, fed_name="fleet_1")
-    orchestrator.register_publications()
-    orchestrator.register_subscriptions(voltage_topic="grid/voltage")
-
-    if missing_query == "publication":
-        monkeypatch.setattr(
-            fake_helics,
-            "helicsFederateGetInputCount",
-            lambda fed: len(orchestrator._subscription_configs),
-            raising=False,
-        )
-    else:
-        monkeypatch.setattr(
-            fake_helics,
-            "helicsFederateGetPublicationCount",
-            lambda fed: len(orchestrator._publication_configs),
-            raising=False,
-        )
-
-    with caplog.at_level(logging.WARNING, logger="hares.helics.fleet"):
-        orchestrator._verify_helics_counts()
-
-    assert "mismatch" not in caplog.text
-
-
-@pytest.mark.parametrize("failing_query", ["publication", "input"])
-def test_fleet_verify_helics_counts_raising_query_api_degrades_silently(
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-    failing_query: str,
-) -> None:
-    """A failure from either count query degrades silently."""
-    module, fake_helics = _import_fleet_module(monkeypatch)
-    fleet = _FakeFleet(fake_helics.log)
-    orchestrator = module.HELICSFleet(fleet, fed_name="fleet_1")
-    orchestrator.register_publications()
-    orchestrator.register_subscriptions(voltage_topic="grid/voltage")
-
-    def _raise(fed: object) -> int:
-        raise RuntimeError("synthetic count query failure")
-
-    if failing_query == "publication":
-        monkeypatch.setattr(
-            fake_helics, "helicsFederateGetPublicationCount", _raise, raising=False
-        )
-        monkeypatch.setattr(
-            fake_helics,
-            "helicsFederateGetInputCount",
-            lambda fed: len(orchestrator._subscription_configs),
-            raising=False,
-        )
-    else:
-        monkeypatch.setattr(
-            fake_helics,
-            "helicsFederateGetPublicationCount",
-            lambda fed: len(orchestrator._publication_configs),
-            raising=False,
-        )
-        monkeypatch.setattr(
-            fake_helics, "helicsFederateGetInputCount", _raise, raising=False
-        )
-
-    with caplog.at_level(logging.WARNING, logger="hares.helics.fleet"):
-        orchestrator._verify_helics_counts()
-
-    assert "mismatch" not in caplog.text
 
 
 def test_fleet_publication_units_match_the_federate_contract(

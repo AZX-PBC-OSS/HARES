@@ -2785,6 +2785,10 @@ def test_vec_env_is_a_gymnasium_vector_env_with_single_spaces():
         episode_length=timedelta(minutes=5),
     )
     assert isinstance(env, gymnasium.vector.VectorEnv)
+    assert isinstance(env.observation_space, spaces.Box)
+    assert isinstance(env.action_space, spaces.Box)
+    assert isinstance(env.single_observation_space, spaces.Box)
+    assert isinstance(env.single_action_space, spaces.Box)
     assert env.single_observation_space == env.observation_space
     assert env.single_action_space == env.action_space
     assert env.observation_space.shape == (len(_OBS_FIELDS),)

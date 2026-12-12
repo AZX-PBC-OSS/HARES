@@ -75,9 +75,8 @@ def voltage_pu_admitted(voltage_pu: float) -> bool:
     negative value, a value in ``(0.0, 0.5)`` below the band floor, a value
     above ``VOLTAGE_PU_MAX``, or a non-finite value - is refused.
 
-    Finiteness is checked explicitly: a NaN fails ``voltage_pu < 0.5`` and
-    ``voltage_pu > 1.5`` alike (every IEEE comparison against a NaN is
-    false), so the range comparison alone would admit it.
+    ``math.isfinite`` explicitly rejects ``NaN`` and ``+/-inf`` before the
+    chained range check, keeping finite-domain validation explicit.
     """
     return voltage_pu == 0.0 or (
         math.isfinite(voltage_pu) and VOLTAGE_PU_MIN <= voltage_pu <= VOLTAGE_PU_MAX
@@ -87,9 +86,8 @@ def voltage_pu_admitted(voltage_pu: float) -> bool:
 def frequency_hz_admitted(frequency_hz: float) -> bool:
     """The engine setter's admitted grid-frequency band, ``[40, 80]`` Hz.
 
-    Finiteness is checked explicitly: a NaN fails both range comparisons
-    (every IEEE comparison against a NaN is false), so the band comparison
-    alone would admit it.
+    ``math.isfinite`` explicitly rejects ``NaN`` and ``+/-inf`` before the
+    chained range check, keeping finite-domain validation explicit.
     """
     return (
         math.isfinite(frequency_hz)

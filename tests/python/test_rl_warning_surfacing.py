@@ -63,6 +63,92 @@ assert rl.VecDwellingGymEnv is vec_env.VecDwellingGymEnv
     assert result.returncode == 0, result.stderr
 
 
+def test_vec_env_constructs_with_fallback_spaces_without_gymnasium() -> None:
+    """VecDwellingGymEnv constructs and steps without gymnasium, exposing the
+    dict fallback on both batched and single_* space attributes."""
+    import subprocess
+    import sys
+
+    script = """
+import sys
+from datetime import timedelta
+
+sys.modules["gymnasium"] = None
+
+import numpy as np
+
+from hares._hares import Dwelling as PyDwelling
+from hares._hares import SimulationConfig
+from hares.rl.vec_env import VecDwellingGymEnv
+
+hpxml, schedule, weather, defaults = sys.argv[1:5]
+dwelling = PyDwelling.from_hpxml(
+    hpxml=hpxml,
+    schedule=schedule,
+    weather=weather,
+    defaults=defaults,
+    config=SimulationConfig(
+        start_time="2019-01-01T00:00:00",
+        duration=600,
+        time_res=60,
+        master_seed=0,
+    ),
+)
+env = VecDwellingGymEnv(
+    dwellings=[dwelling],
+    observation_fields=["total_power_w", "outdoor_temp"],
+    action_space_config={"Gas Furnace": ["heat_c"]},
+    reward_fn=lambda ctx: -ctx["total_power_w"],
+    episode_length=timedelta(minutes=5),
+)
+
+assert isinstance(env.observation_space, dict)
+assert env.observation_space == {"shape": (2,), "dtype": np.float64}
+assert env.single_observation_space is env.observation_space
+
+assert isinstance(env.action_space, dict)
+assert env.action_space["shape"] == (1,)
+assert env.action_space["dtype"] is np.float64
+assert isinstance(env.action_space["low"], np.ndarray)
+assert isinstance(env.action_space["high"], np.ndarray)
+assert env.action_space["low"].shape == (1,)
+assert env.action_space["high"].shape == (1,)
+assert env.single_action_space is env.action_space
+
+obs, infos = env.reset(seed=0)
+assert obs.shape == (1, 2)
+assert len(infos) == 1
+step_obs, rewards, dones, truncs, step_infos = env.step(
+    np.full((1, 1), 21.0, dtype=np.float64)
+)
+assert step_obs.shape == (1, 2)
+assert rewards.shape == (1,)
+assert dones.shape == (1,)
+assert truncs.shape == (1,)
+assert len(step_infos) == 1
+env.close()
+assert env.closed
+"""
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            script,
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            str(HARES_DEFAULTS),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    assert result.returncode == 0, result.stderr
+
+
 # ---------------------------------------------------------------------------
 # VecDwellingGymEnv -- the extension's batch_step
 # ---------------------------------------------------------------------------
