@@ -1022,15 +1022,12 @@ impl Equipment for Ventilation {
             effective_supply_fan_power_w *= BYPASS_SUPPLY_FAN_POWER_FRACTION;
         }
         if defrost_fraction > 0.0 {
-            // Known approximation: supply fan power is scaled by (1 −
-            // defrost_fraction) as a proxy for reduced supply-side operation
-            // duration. The ticket (directive 3) calls for scaling by "the
-            // actual mass flow fraction through each fan"; HARES does not yet
-            // model per-fan defrost flow fractions. A proper defrost flow
-            // fraction requires the T-0590 defrost model (time-fraction-based
-            // frost control with supply/exhaust modulation). Until that lands,
-            // the continuous defrost fraction is used as a conservative
-            // first-order proxy.
+            // Known approximation: supply fan power is scaled by
+            // `(1 - defrost_fraction)` as a proxy for reduced supply-side
+            // operation duration, because HARES does not yet model per-fan
+            // defrost mass flow fractions (time-fraction-based frost control
+            // with supply/exhaust modulation). Until that lands, the continuous
+            // defrost fraction is used as a conservative first-order proxy.
             effective_supply_fan_power_w *= 1.0 - defrost_fraction;
         }
 

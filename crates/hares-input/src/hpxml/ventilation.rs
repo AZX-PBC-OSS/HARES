@@ -14,8 +14,8 @@
 
 use hares_physics::constants::CFM_TO_M3_S;
 use hares_physics::ventilation::{
-    DerivedRecoveryEffectiveness, SensibleRecoveryRating, TotalRecoveryRating,
-    derive_hrv_erv_effectiveness,
+    DerivedRecoveryEffectiveness, RecoveryDerivationError, SensibleRecoveryRating,
+    TotalRecoveryRating, derive_hrv_erv_effectiveness,
 };
 use hares_types::Warning;
 
@@ -88,8 +88,12 @@ impl FanKind {
         }
     }
 
-    /// The default fan power per CFM when `<FanPower>` is absent: the OCHRE
-    /// defaults HARES has always applied by fan type.
+    /// Default fan power per CFM when `<FanPower>` is absent.
+    ///
+    /// Uses HARES's established defaults by fan type: `0.35` W/CFM for exhaust,
+    /// supply, and unrecognized fans; `0.1` W/CFM for whole-house fans; and
+    /// `1.0` W/CFM for balanced, HRV, and ERV fans per ANSI/RESNET 301 (unlike
+    /// OCHRE, which uses `0.7` W/CFM for balanced fans).
     pub(super) fn default_w_per_cfm(self) -> f64 {
         match self {
             Self::ExhaustOnly | Self::SupplyOnly | Self::Unrecognized => 0.35,
@@ -141,7 +145,8 @@ pub(super) struct ResolvedVentilationFan {
 ///
 /// A malformed, non-finite, or out-of-range recovery rating, a rating on a
 /// fan with no heat-recovery core, a missing or duplicated rating on an
-/// HRV/ERV, or a rating pair the physics kernel rejects.
+/// HRV/ERV, a missing `RatedFlowRate` on an HRV/ERV, or a rating pair the
+/// physics kernel rejects.
 pub(super) fn resolve_ventilation_fan(
     fan: &XmlNode,
     warnings: &mut Vec<Warning>,
@@ -191,7 +196,7 @@ pub(super) fn resolve_ventilation_fan(
     };
 
     let (sensible_effectiveness, latent_effectiveness) =
-        resolve_recovery_effectiveness(fan, kind, flow_m3_s, fan_power_w, warnings)?;
+        resolve_recovery_effectiveness(fan, kind, flow_cfm, fan_power_w, warnings)?;
 
     Ok(ResolvedVentilationFan {
         kind,
@@ -255,7 +260,7 @@ impl RecoveryRatings {
 fn resolve_recovery_effectiveness(
     fan: &XmlNode,
     kind: FanKind,
-    flow_m3_s: Option<f64>,
+    flow_cfm: Option<f64>,
     fan_power_w: Option<f64>,
     warnings: &mut Vec<Warning>,
 ) -> Result<(Option<f64>, Option<f64>), HpxmlError> {
@@ -288,7 +293,7 @@ fn resolve_recovery_effectiveness(
     }
 
     let (sensible_element, sensible_value, sensible) = select_sensible(&ratings, &system_id)?;
-    let (total_value, total) = if kind == FanKind::Hrv {
+    let (total_info, total) = if kind == FanKind::Hrv {
         if let Some((element, value)) = ratings.first_total() {
             return Err(HpxmlError::InvalidField {
                 path: element.name,
@@ -302,27 +307,158 @@ fn resolve_recovery_effectiveness(
         }
         (None, None)
     } else {
-        let (value, rating) = select_total(&ratings, &system_id)?;
-        (Some(value), Some(rating))
+        let (element, value, rating) = select_total(&ratings, &system_id)?;
+        (Some((element, value)), Some(rating))
     };
 
-    let derived = derive_hrv_erv_effectiveness(
-        sensible,
-        total,
-        flow_m3_s.unwrap_or(0.0),
-        fan_power_w.unwrap_or(0.0),
-    )
-    .map_err(|err| HpxmlError::InvalidField {
-        path: sensible_element.name,
-        system_kind: SYSTEM_KIND,
-        system_id: system_id.clone(),
-        value_received: sensible_value.to_string(),
-        reason: format!("recovery ratings are physically inconsistent: {err}").into(),
-    })?;
+    let Some(flow_cfm) = flow_cfm else {
+        return Err(HpxmlError::InvalidField {
+            path: RATED_FLOW_RATE.name,
+            system_kind: SYSTEM_KIND,
+            system_id,
+            value_received: "<absent>".to_string(),
+            reason: "an HRV or ERV must declare RatedFlowRate so recovery effectiveness can be \
+                     derived"
+                .into(),
+        });
+    };
 
-    emit_anomaly_warnings(&derived, sensible_value, total_value, &system_id, warnings);
+    let flow_m3_s = flow_cfm * CFM_TO_M3_S;
+    let derived =
+        derive_hrv_erv_effectiveness(sensible, total, flow_m3_s, fan_power_w.unwrap_or(0.0))
+            .map_err(|err| {
+                map_derivation_error(
+                    &err,
+                    &system_id,
+                    flow_cfm,
+                    sensible_element,
+                    sensible_value,
+                    total_info,
+                )
+            })?;
+
+    emit_anomaly_warnings(
+        &derived,
+        sensible_value,
+        total_info.map(|(_, value)| value),
+        &system_id,
+        warnings,
+    );
 
     Ok((Some(derived.sensible), Some(derived.latent)))
+}
+
+/// Attribute a physics-kernel [`RecoveryDerivationError`] to the offending
+/// HPXML element path and received value.
+fn map_derivation_error(
+    err: &RecoveryDerivationError,
+    system_id: &str,
+    flow_cfm: f64,
+    sensible_element: &'static HpxmlElement,
+    sensible_value: f64,
+    total_info: Option<(&'static HpxmlElement, f64)>,
+) -> HpxmlError {
+    let pair_attribution = || match total_info {
+        Some((total_element, total_value)) => (
+            recovery_pair_path(sensible_element, total_element),
+            format!("{sensible_value}/{total_value}"),
+        ),
+        None => (sensible_element.name, sensible_value.to_string()),
+    };
+
+    let (path, value_received, reason) = match err {
+        RecoveryDerivationError::NegativeFlowRate { .. } => (
+            RATED_FLOW_RATE.name,
+            flow_cfm.to_string(),
+            format!("invalid ventilation input for recovery derivation: {err}"),
+        ),
+        RecoveryDerivationError::NegativeFanPower { total_fan_power_w } => (
+            FAN_POWER.name,
+            total_fan_power_w.to_string(),
+            format!("invalid ventilation input for recovery derivation: {err}"),
+        ),
+        RecoveryDerivationError::NonFiniteInput { field, value } => {
+            let path = match *field {
+                "flow rate" => RATED_FLOW_RATE.name,
+                "total fan power" => FAN_POWER.name,
+                "sensible recovery efficiency" => SENSIBLE_RECOVERY_EFFICIENCY.name,
+                "adjusted sensible recovery efficiency" => {
+                    ADJUSTED_SENSIBLE_RECOVERY_EFFICIENCY.name
+                }
+                "total recovery efficiency" => TOTAL_RECOVERY_EFFICIENCY.name,
+                "adjusted total recovery efficiency" => ADJUSTED_TOTAL_RECOVERY_EFFICIENCY.name,
+                _ => sensible_element.name,
+            };
+            (
+                path,
+                value.to_string(),
+                format!("invalid ventilation input for recovery derivation: {err}"),
+            )
+        }
+        RecoveryDerivationError::SensibleEffectivenessOutOfRange { .. } => (
+            sensible_element.name,
+            sensible_value.to_string(),
+            format!("recovery ratings are physically inconsistent: {err}"),
+        ),
+        RecoveryDerivationError::TotalEffectivenessOutOfRange { .. } => {
+            let (path, value_received) = match total_info {
+                Some((total_element, total_value)) => (total_element.name, total_value.to_string()),
+                None => (TOTAL_RECOVERY_EFFICIENCY.name, "<absent>".to_string()),
+            };
+            (
+                path,
+                value_received,
+                format!("recovery ratings are physically inconsistent: {err}"),
+            )
+        }
+        RecoveryDerivationError::LatentEffectivenessExceedsOne { .. } => {
+            let (path, value_received) = pair_attribution();
+            (
+                path,
+                value_received,
+                format!("recovery ratings are physically inconsistent: {err}"),
+            )
+        }
+        _ => {
+            let (path, value_received) = pair_attribution();
+            (
+                path,
+                value_received,
+                format!("recovery effectiveness derivation failed: {err}"),
+            )
+        }
+    };
+
+    HpxmlError::InvalidField {
+        path,
+        system_kind: SYSTEM_KIND,
+        system_id: system_id.to_string(),
+        value_received,
+        reason: reason.into(),
+    }
+}
+
+/// Static element-pair path for errors caused by the combined sensible and
+/// total recovery ratings.
+fn recovery_pair_path(
+    sensible_element: &'static HpxmlElement,
+    total_element: &'static HpxmlElement,
+) -> &'static str {
+    match (sensible_element.name, total_element.name) {
+        ("SensibleRecoveryEfficiency", "TotalRecoveryEfficiency") => {
+            "SensibleRecoveryEfficiency/TotalRecoveryEfficiency"
+        }
+        ("SensibleRecoveryEfficiency", "AdjustedTotalRecoveryEfficiency") => {
+            "SensibleRecoveryEfficiency/AdjustedTotalRecoveryEfficiency"
+        }
+        ("AdjustedSensibleRecoveryEfficiency", "TotalRecoveryEfficiency") => {
+            "AdjustedSensibleRecoveryEfficiency/TotalRecoveryEfficiency"
+        }
+        ("AdjustedSensibleRecoveryEfficiency", "AdjustedTotalRecoveryEfficiency") => {
+            "AdjustedSensibleRecoveryEfficiency/AdjustedTotalRecoveryEfficiency"
+        }
+        _ => "SensibleRecoveryEfficiency/TotalRecoveryEfficiency",
+    }
 }
 
 /// Read a present recovery rating, rejecting malformed or non-finite text
@@ -416,10 +552,18 @@ fn select_sensible(
 fn select_total(
     ratings: &RecoveryRatings,
     system_id: &str,
-) -> Result<(f64, TotalRecoveryRating), HpxmlError> {
+) -> Result<(&'static HpxmlElement, f64, TotalRecoveryRating), HpxmlError> {
     match (ratings.total, ratings.adjusted_total) {
-        (Some(tre), None) => Ok((tre, TotalRecoveryRating::Tre(tre))),
-        (None, Some(atre)) => Ok((atre, TotalRecoveryRating::Atre(atre))),
+        (Some(tre), None) => Ok((
+            &TOTAL_RECOVERY_EFFICIENCY,
+            tre,
+            TotalRecoveryRating::Tre(tre),
+        )),
+        (None, Some(atre)) => Ok((
+            &ADJUSTED_TOTAL_RECOVERY_EFFICIENCY,
+            atre,
+            TotalRecoveryRating::Atre(atre),
+        )),
         (Some(_), Some(atre)) => Err(HpxmlError::InvalidField {
             path: ADJUSTED_TOTAL_RECOVERY_EFFICIENCY.name,
             system_kind: SYSTEM_KIND,
@@ -859,19 +1003,183 @@ mod tests {
     }
 
     #[test]
+    fn missing_rated_flow_rate_on_hrv_or_erv_fails_closed() {
+        for (label, xml) in [
+            (
+                "hrv_sre",
+                "<FanType>heat recovery ventilator</FanType>\
+                 <SensibleRecoveryEfficiency>0.72</SensibleRecoveryEfficiency>",
+            ),
+            (
+                "hrv_asre_with_power",
+                "<FanType>heat recovery ventilator</FanType><FanPower>60</FanPower>\
+                 <AdjustedSensibleRecoveryEfficiency>0.79</AdjustedSensibleRecoveryEfficiency>",
+            ),
+            (
+                "erv_sre_tre",
+                "<FanType>energy recovery ventilator</FanType>\
+                 <SensibleRecoveryEfficiency>0.72</SensibleRecoveryEfficiency>\
+                 <TotalRecoveryEfficiency>0.48</TotalRecoveryEfficiency>",
+            ),
+            (
+                "erv_asre_atre_with_power",
+                "<FanType>energy recovery ventilator</FanType><FanPower>60</FanPower>\
+                 <AdjustedSensibleRecoveryEfficiency>0.79</AdjustedSensibleRecoveryEfficiency>\
+                 <AdjustedTotalRecoveryEfficiency>0.526</AdjustedTotalRecoveryEfficiency>",
+            ),
+        ] {
+            let err = resolve_err(xml);
+            assert!(
+                matches!(
+                    err,
+                    HpxmlError::InvalidField {
+                        path,
+                        ref value_received,
+                        ..
+                    } if path == "RatedFlowRate" && value_received == "<absent>"
+                ),
+                "{label}: expected InvalidField on absent RatedFlowRate, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
     fn physically_impossible_rating_pair_is_rejected() {
         // A low sensible rating against a high total rating drives the outlet
         // humidity ratio below the exhaust stream.
         let err = resolve_err(
-            "<FanType>energy recovery ventilator</FanType><RatedFlowRate>50</RatedFlowRate>\
+            "<FanType>energy recovery ventilator</FanType>\
+             <RatedFlowRate>110</RatedFlowRate><FanPower>60</FanPower>\
              <SensibleRecoveryEfficiency>0.1</SensibleRecoveryEfficiency>\
              <TotalRecoveryEfficiency>0.95</TotalRecoveryEfficiency>",
         );
         assert!(
-            matches!(err, HpxmlError::InvalidField { ref reason, .. }
-                if reason.contains("physically inconsistent")),
+            matches!(
+                err,
+                HpxmlError::InvalidField {
+                    path,
+                    ref value_received,
+                    ref reason,
+                    ..
+                } if path == "SensibleRecoveryEfficiency/TotalRecoveryEfficiency"
+                    && value_received == "0.1/0.95"
+                    && reason.contains("physically inconsistent")
+            ),
             "got {err:?}"
         );
+    }
+
+    #[test]
+    fn derivation_errors_attribute_the_offending_field_and_value() {
+        for (label, xml, expected_path, expected_value) in [
+            (
+                "negative_flow_hrv",
+                "<FanType>heat recovery ventilator</FanType><RatedFlowRate>-50</RatedFlowRate>\
+                 <FanPower>60</FanPower>\
+                 <SensibleRecoveryEfficiency>0.72</SensibleRecoveryEfficiency>",
+                "RatedFlowRate",
+                "-50",
+            ),
+            (
+                "negative_flow_erv",
+                "<FanType>energy recovery ventilator</FanType><RatedFlowRate>-50</RatedFlowRate>\
+                 <SensibleRecoveryEfficiency>0.72</SensibleRecoveryEfficiency>\
+                 <TotalRecoveryEfficiency>0.48</TotalRecoveryEfficiency>",
+                "RatedFlowRate",
+                "-50",
+            ),
+            (
+                "negative_power_hrv",
+                "<FanType>heat recovery ventilator</FanType><RatedFlowRate>110</RatedFlowRate>\
+                 <FanPower>-25</FanPower>\
+                 <SensibleRecoveryEfficiency>0.72</SensibleRecoveryEfficiency>",
+                "FanPower",
+                "-25",
+            ),
+            (
+                "negative_power_erv",
+                "<FanType>energy recovery ventilator</FanType><RatedFlowRate>110</RatedFlowRate>\
+                 <FanPower>-25</FanPower>\
+                 <SensibleRecoveryEfficiency>0.72</SensibleRecoveryEfficiency>\
+                 <TotalRecoveryEfficiency>0.48</TotalRecoveryEfficiency>",
+                "FanPower",
+                "-25",
+            ),
+            (
+                "sensible_out_of_range_sre",
+                "<FanType>heat recovery ventilator</FanType><RatedFlowRate>110</RatedFlowRate>\
+                 <FanPower>60</FanPower>\
+                 <SensibleRecoveryEfficiency>1.0</SensibleRecoveryEfficiency>",
+                "SensibleRecoveryEfficiency",
+                "1",
+            ),
+            (
+                "sensible_out_of_range_asre",
+                "<FanType>heat recovery ventilator</FanType><RatedFlowRate>110</RatedFlowRate>\
+                 <FanPower>60</FanPower>\
+                 <AdjustedSensibleRecoveryEfficiency>0.01</AdjustedSensibleRecoveryEfficiency>",
+                "AdjustedSensibleRecoveryEfficiency",
+                "0.01",
+            ),
+            (
+                "total_out_of_range_tre",
+                "<FanType>energy recovery ventilator</FanType><RatedFlowRate>110</RatedFlowRate>\
+                 <FanPower>60</FanPower>\
+                 <SensibleRecoveryEfficiency>0.72</SensibleRecoveryEfficiency>\
+                 <TotalRecoveryEfficiency>1.0</TotalRecoveryEfficiency>",
+                "TotalRecoveryEfficiency",
+                "1",
+            ),
+            (
+                "latent_pair_sre_tre",
+                "<FanType>energy recovery ventilator</FanType><RatedFlowRate>110</RatedFlowRate>\
+                 <FanPower>60</FanPower>\
+                 <SensibleRecoveryEfficiency>0.1</SensibleRecoveryEfficiency>\
+                 <TotalRecoveryEfficiency>0.95</TotalRecoveryEfficiency>",
+                "SensibleRecoveryEfficiency/TotalRecoveryEfficiency",
+                "0.1/0.95",
+            ),
+            (
+                "latent_pair_sre_atre",
+                "<FanType>energy recovery ventilator</FanType><RatedFlowRate>110</RatedFlowRate>\
+                 <FanPower>60</FanPower>\
+                 <SensibleRecoveryEfficiency>0.1</SensibleRecoveryEfficiency>\
+                 <AdjustedTotalRecoveryEfficiency>0.95</AdjustedTotalRecoveryEfficiency>",
+                "SensibleRecoveryEfficiency/AdjustedTotalRecoveryEfficiency",
+                "0.1/0.95",
+            ),
+            (
+                "latent_pair_asre_tre",
+                "<FanType>energy recovery ventilator</FanType><RatedFlowRate>110</RatedFlowRate>\
+                 <FanPower>60</FanPower>\
+                 <AdjustedSensibleRecoveryEfficiency>0.1</AdjustedSensibleRecoveryEfficiency>\
+                 <TotalRecoveryEfficiency>0.95</TotalRecoveryEfficiency>",
+                "AdjustedSensibleRecoveryEfficiency/TotalRecoveryEfficiency",
+                "0.1/0.95",
+            ),
+            (
+                "latent_pair_asre_atre",
+                "<FanType>energy recovery ventilator</FanType><RatedFlowRate>110</RatedFlowRate>\
+                 <FanPower>60</FanPower>\
+                 <AdjustedSensibleRecoveryEfficiency>0.1</AdjustedSensibleRecoveryEfficiency>\
+                 <AdjustedTotalRecoveryEfficiency>0.95</AdjustedTotalRecoveryEfficiency>",
+                "AdjustedSensibleRecoveryEfficiency/AdjustedTotalRecoveryEfficiency",
+                "0.1/0.95",
+            ),
+        ] {
+            let err = resolve_err(xml);
+            assert!(
+                matches!(
+                    err,
+                    HpxmlError::InvalidField {
+                        path,
+                        ref value_received,
+                        ..
+                    } if path == expected_path && value_received == expected_value
+                ),
+                "{label}: expected path={expected_path} value={expected_value}, got {err:?}"
+            );
+        }
     }
 
     #[test]

@@ -6,8 +6,8 @@ use hares_physics::{
         EPSILON as PSYCHROMETRIC_PRESSURE_RATIO,
         LATENT_HEAT_VAPORISATION_KJ_KG as VAPOR_LATENT_HEAT_KJ_PER_KG,
         SPECIFIC_HEAT_DRY_AIR_KJ_KG_K as DRY_AIR_CP_KJ_PER_KG_K,
-        SPECIFIC_HEAT_WATER_VAPOUR_KJ_KG_K as VAPOR_CP_KJ_PER_KG_K, dew_point, moist_air_enthalpy,
-        saturation_pressure_pa,
+        SPECIFIC_HEAT_WATER_VAPOUR_KJ_KG_K as VAPOR_CP_KJ_PER_KG_K, dew_point,
+        humidity_ratio_from_enthalpy, moist_air_enthalpy, saturation_pressure_pa,
     },
 };
 use hares_types::HaresError;
@@ -344,7 +344,7 @@ pub(super) fn coil_bypass_factor(
     let d_h = q_w / mfr;
     let h_in = moist_air_enthalpy(db_in_c, w_in);
     let h_tin_wout = h_in - (1.0 - shr) * d_h;
-    let w_out = humidity_ratio_from_enthalpy_and_t_dry_bulb(h_tin_wout, db_in_c);
+    let w_out = humidity_ratio_from_enthalpy(db_in_c, h_tin_wout).max(0.0);
     let d_w = w_in - w_out;
 
     let h_out = h_in - d_h;
@@ -437,13 +437,6 @@ fn humidity_ratio_from_rel_hum(t_db_c: f64, rel_hum: f64, p_pa: f64) -> f64 {
     let rel_hum = rel_hum.clamp(0.0, 1.0);
     let vap = rel_hum * saturation_pressure_pa(t_db_c);
     PSYCHROMETRIC_PRESSURE_RATIO * vap / (p_pa - vap)
-}
-
-fn humidity_ratio_from_enthalpy_and_t_dry_bulb(h_j_kg: f64, t_db_c: f64) -> f64 {
-    let h_kj_kg = h_j_kg / 1000.0;
-    ((h_kj_kg - DRY_AIR_CP_KJ_PER_KG_K * t_db_c)
-        / (VAPOR_LATENT_HEAT_KJ_PER_KG + VAPOR_CP_KJ_PER_KG_K * t_db_c))
-        .max(0.0)
 }
 
 fn t_dry_bulb_from_enthalpy_and_humidity_ratio(h_j_kg: f64, w: f64) -> f64 {
