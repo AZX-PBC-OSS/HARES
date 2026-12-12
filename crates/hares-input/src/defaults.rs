@@ -739,7 +739,7 @@ impl DefaultsStore {
         store.generator_curve = Some(load_generator_curve(
             defaults_dir,
             &mut log,
-            &defaults_dir.join("generator"),
+            &defaults_dir.join("generator/efficiency_curve.toml"),
             None,
         )?);
         store.loads = Arc::new(load_toml_dir(
@@ -777,7 +777,7 @@ impl DefaultsStore {
         store.ev_mapping = Some(load_vehicle_mapping_csv(
             defaults_dir,
             &mut log,
-            &defaults_dir.join("ev"),
+            &defaults_dir.join("ev/vehicle_mapping.csv"),
             None,
         )?);
 
@@ -871,6 +871,12 @@ impl DefaultsStore {
                 // own profiles for this file.
             }
             _ => {
+                // Directory dispatch reads only files the tree carries: a
+                // relative path that resolves to no file on disk is an
+                // unknown override, not a silent no-op.
+                if !display.is_file() {
+                    return Err(unknown_defaults_file(base, relative));
+                }
                 let parent = Path::new(relative)
                     .parent()
                     .and_then(|parent| parent.to_str())
@@ -888,16 +894,26 @@ impl DefaultsStore {
                     ) => {
                         self.envelope_lut = Some(self.reload_envelope_lut(&display, swap)?);
                     }
-                    ("hvac_cooling" | "hvac_heating", _) => {
+                    ("hvac_cooling" | "hvac_heating", _)
+                        if relative.ends_with(".toml") || relative.ends_with(".csv") =>
+                    {
                         let dir = display
                             .parent()
                             .expect("the file has a parent")
                             .to_path_buf();
                         let map = load_hvac_curves_dir(base, &mut log, &dir, swap)?;
                         if parent == "hvac_cooling" {
-                            self.hvac_cooling = Arc::new(map);
+                            self.hvac_cooling = Arc::new(merged_with_replaced_entry(
+                                &self.hvac_cooling,
+                                &map,
+                                relative,
+                            ));
                         } else {
-                            self.hvac_heating = Arc::new(map);
+                            self.hvac_heating = Arc::new(merged_with_replaced_entry(
+                                &self.hvac_heating,
+                                &map,
+                                relative,
+                            ));
                         }
                     }
                     (
@@ -910,33 +926,61 @@ impl DefaultsStore {
                             .expect("the file has a parent")
                             .to_path_buf();
                         let map = load_toml_dir(base, &mut log, &toml_dir, swap)?;
+                        // The group reload sees base siblings, but those
+                        // siblings may already carry earlier replacements.
+                        // Only the current file's entry changes.
+                        let current = match dir {
+                            "battery" => &self.battery,
+                            "envelope" => &self.envelope,
+                            "ev" => &self.ev,
+                            "generator" => &self.generator,
+                            "loads" => &self.loads,
+                            "pv" => &self.pv,
+                            "water_heating" => &self.water_heating,
+                            _ => unreachable!("the outer match guards the directory set"),
+                        };
+                        let merged = Arc::new(merged_with_replaced_entry(current, &map, relative));
                         match dir {
-                            "battery" => self.battery = Arc::new(map),
-                            "envelope" => self.envelope = Arc::new(map),
-                            "ev" => self.ev = Arc::new(map),
-                            "generator" => self.generator = Arc::new(map),
-                            "loads" => self.loads = Arc::new(map),
+                            "battery" => self.battery = merged,
+                            "envelope" => self.envelope = merged,
+                            "ev" => self.ev = merged,
+                            "generator" => {
+                                // Two loaders walk the generator directory:
+                                // the equipment defaults' tomls and the
+                                // typed efficiency curve. A replacement of
+                                // the curve reloads both views.
+                                self.generator = merged;
+                                if file_name == "efficiency_curve.toml" {
+                                    self.generator_curve =
+                                        Some(load_generator_curve(base, &mut log, &display, swap)?);
+                                }
+                            }
+                            "loads" => self.loads = merged,
                             "pv" => {
                                 // Two loaders walk the pv directory: the
                                 // equipment defaults' tomls and the panel
                                 // specifications'. Both re-parse with the
                                 // swap, each skipping what it does not read.
-                                self.pv = Arc::new(map);
-                                self.pv_panel = Arc::new(load_pv_panel_defaults(
-                                    base, &mut log, &toml_dir, swap,
-                                )?);
+                                self.pv = merged;
+                                let panels =
+                                    load_pv_panel_defaults(base, &mut log, &toml_dir, swap)?;
+                                let key = normalize_equipment_key(
+                                    &Path::new(relative)
+                                        .file_stem()
+                                        .unwrap_or_default()
+                                        .to_string_lossy(),
+                                );
+                                let mut merged = self.pv_panel.as_ref().clone();
+                                if let Some(panel) = panels.get(&key) {
+                                    merged.insert(key, panel.clone());
+                                } else {
+                                    merged.remove(&key);
+                                }
+                                self.pv_panel = Arc::new(merged);
                             }
-                            "water_heating" => self.water_heating = Arc::new(map),
+                            "water_heating" => self.water_heating = merged,
                             _ => unreachable!("the outer match guards the directory set"),
                         }
-                    }
-                    ("generator", "efficiency_curve.toml") => {
-                        let dir = display
-                            .parent()
-                            .expect("the file has a parent")
-                            .to_path_buf();
-                        self.generator_curve =
-                            Some(load_generator_curve(base, &mut log, &dir, swap)?);
                     }
                     _ => {
                         return Err(unknown_defaults_file(base, relative));
@@ -945,12 +989,22 @@ impl DefaultsStore {
             }
         }
         // The replacement's bytes are this store's log entry for the path
-        // now: the digest over the log is the digest over the content the
+        // now. A file two loaders read (the generator curve, the pv panel
+        // specs) is logged once per loader, so update every matching entry:
+        // the digest over the log is the digest over the content the
         // store's tables actually came from.
-        let entry = (relative.to_string(), content.as_bytes().to_vec());
-        match self.input_log.iter().position(|(path, _)| path == relative) {
-            Some(pos) => self.input_log[pos] = entry,
-            None => self.input_log.push(entry),
+        let replacement = content.as_bytes();
+        let mut replaced = false;
+        for (path, bytes) in &mut self.input_log {
+            if path == relative {
+                bytes.clear();
+                bytes.extend_from_slice(replacement);
+                replaced = true;
+            }
+        }
+        if !replaced {
+            self.input_log
+                .push((relative.to_string(), replacement.to_vec()));
         }
         Ok(())
     }
@@ -1313,6 +1367,13 @@ fn read_defaults_file(path: &Path, swap: Swap<'_>) -> Result<String, DefaultsErr
             source: e,
         }),
     }
+}
+
+/// Whether the swap supplies this path: a loader whose read site matches
+/// the path reads the replacement's content, so the path need not exist
+/// on disk.
+fn is_swapped(path: &Path, swap: Swap<'_>) -> bool {
+    matches!(swap, Some((swapped, _)) if swapped == path)
 }
 
 /// The CSV reader for one defaults file: the replacement's content when
@@ -2127,7 +2188,7 @@ fn load_hvac_multispeed_csv(
 ) -> Result<Vec<HvacMultispeedParameters>, DefaultsError> {
     const MAX_HVAC_STAGES: usize = 4;
 
-    if !path.exists() {
+    if !is_swapped(path, swap) && !path.exists() {
         return Err(DefaultsError::MissingFile(path.to_path_buf()));
     }
 
@@ -2496,6 +2557,28 @@ fn check_hspf_cop_monotonicity(rows: &[HvacMultispeedParameters]) -> Vec<(String
     findings
 }
 
+/// Merge a group reload into the effective table without discarding earlier
+/// replacements of sibling files. The directory loaders accept one swap, so
+/// their other entries are base-tree values rather than the current state.
+fn merged_with_replaced_entry<T: Clone>(
+    current: &HashMap<String, T>,
+    reloaded: &HashMap<String, T>,
+    relative: &str,
+) -> HashMap<String, T> {
+    let key = normalize_equipment_key(
+        &Path::new(relative)
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy(),
+    );
+    let replacement = reloaded
+        .get(&key)
+        .expect("a successfully parsed override has its file-stem entry");
+    let mut merged = current.clone();
+    merged.insert(key, replacement.clone());
+    merged
+}
+
 pub(crate) fn normalize_equipment_key(raw: &str) -> String {
     let mut normalized = String::with_capacity(raw.len());
     let mut last_was_sep = false;
@@ -2532,7 +2615,7 @@ fn load_water_heating_csv(
     path: &Path,
     swap: Swap<'_>,
 ) -> Result<WaterHeatingDefaults, DefaultsError> {
-    if !path.exists() {
+    if !is_swapped(path, swap) && !path.exists() {
         return Err(DefaultsError::MissingFile(path.to_path_buf()));
     }
     log_used(base, log, path, swap);
@@ -2627,24 +2710,23 @@ fn load_water_heating_csv(
 fn load_vehicle_mapping_csv(
     base: &Path,
     log: &mut DefaultsInputLog,
-    ev_dir: &Path,
+    path: &Path,
     swap: Swap<'_>,
 ) -> Result<VehicleMapping, HaresError> {
-    let path = ev_dir.join("vehicle_mapping.csv");
-    if !path.exists() {
+    if !is_swapped(path, swap) && !path.exists() {
         return Err(HaresError::Io(format!(
             "EV vehicle mapping CSV not found at '{}'; \
              vehicle-to-type mapping unavailable",
             path.display()
         )));
     }
-    log_used(base, log, &path, swap);
+    log_used(base, log, path, swap);
     let mut rdr: csv::Reader<Box<dyn std::io::Read>> = match swap {
         Some((swapped, content)) if swapped == path => csv::ReaderBuilder::new()
             .comment(Some(b'#'))
             .from_reader(Box::new(std::io::Cursor::new(content.to_string()))),
         _ => {
-            let file = std::fs::File::open(&path).map_err(|err| {
+            let file = std::fs::File::open(path).map_err(|err| {
                 HaresError::Io(format!(
                     "failed to open EV vehicle mapping CSV '{}': {err}",
                     path.display()
@@ -2695,7 +2777,7 @@ fn load_vehicle_mapping_csv(
         // converts once, with uom, into the entry's SI fields.
         let capacity_j = uom::si::f64::Energy::new::<uom::si::energy::kilowatt_hour>(
             vehicle_mapping_numeric_field(
-                &path,
+                path,
                 &row,
                 "capacity_kwh",
                 capacity_str,
@@ -2707,7 +2789,7 @@ fn load_vehicle_mapping_csv(
 
         let charger_power_w =
             uom::si::f64::Power::new::<uom::si::power::kilowatt>(vehicle_mapping_numeric_field(
-                &path,
+                path,
                 &row,
                 "charger_power_kw",
                 charger_str,
@@ -2717,7 +2799,7 @@ fn load_vehicle_mapping_csv(
             .get::<uom::si::power::watt>();
 
         let efficiency = vehicle_mapping_numeric_field(
-            &path,
+            path,
             &row,
             "efficiency",
             efficiency_str,
@@ -3214,24 +3296,23 @@ fn check_dir_for_foreign_csv_params(dir: &Path, foreign_params: &[&str]) -> Vec<
 fn load_generator_curve(
     base: &Path,
     log: &mut DefaultsInputLog,
-    dir: &Path,
+    path: &Path,
     swap: Swap<'_>,
 ) -> Result<GeneratorEfficiencyCurve, DefaultsError> {
-    let path = dir.join("efficiency_curve.toml");
-    if !path.exists() {
-        return Err(DefaultsError::MissingFile(path));
+    if !is_swapped(path, swap) && !path.exists() {
+        return Err(DefaultsError::MissingFile(path.to_path_buf()));
     }
-    log_used(base, log, &path, swap);
-    let content = read_defaults_file(&path, swap)?;
+    log_used(base, log, path, swap);
+    let content = read_defaults_file(path, swap)?;
     let curve: GeneratorEfficiencyCurve =
         toml::from_str(&content).map_err(|e| DefaultsError::MalformedToml {
-            path: path.clone(),
+            path: path.to_path_buf(),
             reason: e.to_string(),
         })?;
     // Validate the points at load time.
     if curve.points.len() < 2 {
         return Err(DefaultsError::MalformedToml {
-            path: path.clone(),
+            path: path.to_path_buf(),
             reason: "generator efficiency curve has fewer than 2 points".into(),
         });
     }
@@ -3242,7 +3323,7 @@ fn load_generator_curve(
             || point.efficiency_ratio < 0.0
         {
             return Err(DefaultsError::MalformedToml {
-                path: path.clone(),
+                path: path.to_path_buf(),
                 reason: format!(
                     "invalid generator efficiency curve point \
                      (capacity_ratio={}, efficiency_ratio={})",
@@ -3254,7 +3335,7 @@ fn load_generator_curve(
     for window in curve.points.windows(2) {
         if window[1].capacity_ratio <= window[0].capacity_ratio {
             return Err(DefaultsError::MalformedToml {
-                path: path.clone(),
+                path: path.to_path_buf(),
                 reason: "generator efficiency curve points not strictly increasing".into(),
             });
         }
@@ -4225,7 +4306,7 @@ max_Tdb,{tdb_max}\n",
         let mapping = load_vehicle_mapping_csv(
             &defaults_dir,
             &mut DefaultsInputLog::new(),
-            &defaults_dir.join("ev"),
+            &defaults_dir.join("ev/vehicle_mapping.csv"),
             None,
         )
         .expect("shipped vehicle mapping loads");
@@ -4244,7 +4325,7 @@ max_Tdb,{tdb_max}\n",
         let mapping = load_vehicle_mapping_csv(
             &defaults_dir,
             &mut DefaultsInputLog::new(),
-            &defaults_dir.join("ev"),
+            &defaults_dir.join("ev/vehicle_mapping.csv"),
             None,
         )
         .expect("the shipped vehicle mapping loads");
@@ -5441,7 +5522,7 @@ Setpoint,T_set,60.0,degC
     // ── EV vehicle mapping tests ────────────────────────────────────────
 
     /// Write a minimal 50-entry vehicle mapping CSV.
-    fn write_vehicle_mapping_csv(dir: &Path) {
+    fn vehicle_mapping_csv() -> String {
         let mut csv_content = String::from(
             "profile_column,vehicle_type,profile_file,capacity_kwh,charger_power_kw,efficiency\n",
         );
@@ -5457,7 +5538,11 @@ Setpoint,T_set,60.0,degC
                 ((i - 1) % 4) + 1
             ));
         }
-        std::fs::write(dir.join("vehicle_mapping.csv"), csv_content).unwrap();
+        csv_content
+    }
+
+    fn write_vehicle_mapping_csv(dir: &Path) {
+        std::fs::write(dir.join("vehicle_mapping.csv"), vehicle_mapping_csv()).unwrap();
     }
 
     /// Fixture helper: a defaults tree whose EV mapping is not the subject
@@ -6282,5 +6367,425 @@ efficiency_ratio = 0.0
             .zip_params("probe equipment")
             .expect("the replacement's row is in the replaced store");
         assert!((probe.zp - 3.0).abs() < f64::EPSILON);
+    }
+
+    /// Overriding `ev/vehicle_mapping.csv` reloads the typed EV view and
+    /// the input digest, and leaves the source handle's own view untouched.
+    #[test]
+    fn overriding_vehicle_mapping_updates_the_ev_view_and_digest() {
+        use crate::inputs::{DefaultsSource, InputSource, ParsedDefaults};
+
+        let defaults_dir = shipped_defaults_dir();
+        let source = ParsedDefaults::parse(&DefaultsSource::directory(&defaults_dir))
+            .expect("the repo defaults load");
+        let base_capacity = source
+            .store()
+            .ev_mapping()
+            .expect("the base mapping loads")
+            .get("Vehicle 1")
+            .expect("Vehicle 1 maps")
+            .capacity_j;
+
+        // The fixture's Vehicle 1 is a 117.6 kWh BEV, distinct from the
+        // shipped PHEV row, so the override is observable.
+        let replacement = vehicle_mapping_csv();
+        let expected_capacity = 117.6 * 3.6e6;
+
+        let replaced = source
+            .with_file(
+                "ev/vehicle_mapping.csv",
+                InputSource::Text(replacement.clone().into()),
+            )
+            .expect("the EV mapping override loads");
+
+        let updated = replaced
+            .store()
+            .ev_mapping()
+            .expect("the replaced mapping loads")
+            .get("Vehicle 1")
+            .expect("Vehicle 1 maps")
+            .capacity_j;
+        assert!(
+            (updated - expected_capacity).abs() < 1e-3,
+            "the override's row must be in the replaced store"
+        );
+        assert_ne!(updated, base_capacity);
+        assert_eq!(
+            base_capacity,
+            source
+                .store()
+                .ev_mapping()
+                .expect("the source mapping remains")
+                .get("Vehicle 1")
+                .expect("Vehicle 1 maps")
+                .capacity_j,
+            "the source handle's mapping must be unchanged"
+        );
+        assert_ne!(
+            source.composed_digest().expect("digest"),
+            replaced.composed_digest().expect("digest"),
+            "the override changes the defaults digest"
+        );
+        let replaced_store = replaced.store();
+        let logged: Vec<&Vec<u8>> = replaced_store
+            .input_log()
+            .iter()
+            .filter(|(path, _)| path == "ev/vehicle_mapping.csv")
+            .map(|(_, bytes)| bytes)
+            .collect();
+        assert_eq!(logged.len(), 1, "the EV mapping is loaded once");
+        assert_eq!(logged[0], replacement.as_bytes());
+
+        // The directory-override entry point reaches the same dispatch.
+        let via_overrides = DefaultsStore::load_with_overrides(
+            &defaults_dir,
+            &BTreeMap::from([(
+                "ev/vehicle_mapping.csv".to_string(),
+                InputSource::Text(replacement.into()),
+            )]),
+        )
+        .expect("the EV mapping override loads through load_with_overrides");
+        let overridden = via_overrides
+            .ev_mapping()
+            .expect("the replaced mapping loads")
+            .get("Vehicle 1")
+            .expect("Vehicle 1 maps")
+            .capacity_j;
+        assert!((overridden - expected_capacity).abs() < 1e-3);
+    }
+
+    /// Overriding `generator/efficiency_curve.toml` reloads both the generic
+    /// generator table and the typed curve, and a malformed curve fails the
+    /// override instead of leaving the typed view stale.
+    #[test]
+    fn overriding_generator_curve_reloads_both_views() {
+        use crate::inputs::{DefaultsSource, InputSource, ParsedDefaults};
+
+        let defaults_dir = shipped_defaults_dir();
+        let source = ParsedDefaults::parse(&DefaultsSource::directory(&defaults_dir))
+            .expect("the repo defaults load");
+        assert!(
+            source
+                .store()
+                .generator_efficiency_curve_points()
+                .expect("the base curve loads")
+                .len()
+                > 2,
+            "the shipped curve has several points"
+        );
+
+        let replacement = "[[points]]\ncapacity_ratio = 0.0\nefficiency_ratio = 0.1\n\
+                           [[points]]\ncapacity_ratio = 1.0\nefficiency_ratio = 0.9\n";
+        let replaced = source
+            .with_file(
+                "generator/efficiency_curve.toml",
+                InputSource::Text(replacement.into()),
+            )
+            .expect("the generator curve override loads");
+
+        let replaced_store = replaced.store();
+        let points = replaced_store
+            .generator_efficiency_curve_points()
+            .expect("the replaced curve loads");
+        assert_eq!(points.len(), 2);
+        assert!((points[0].efficiency_ratio - 0.1).abs() < f64::EPSILON);
+
+        // The generic generator table reloaded too: its `efficiency_curve`
+        // entry carries the replacement's two points.
+        let generic_points = replaced_store
+            .equipment_defaults(DefaultsCategory::Generator, "efficiency_curve")
+            .expect("the generator table carries the curve file")
+            .params
+            .get("points")
+            .and_then(toml::Value::as_array)
+            .expect("the generic table's points array");
+        assert_eq!(generic_points.len(), 2);
+
+        // A non-increasing curve fails the override rather than leaving the
+        // typed view stale at the base curve.
+        let malformed = "[[points]]\ncapacity_ratio = 1.0\nefficiency_ratio = 0.5\n\
+                         [[points]]\ncapacity_ratio = 0.5\nefficiency_ratio = 0.6\n";
+        let err = source
+            .with_file(
+                "generator/efficiency_curve.toml",
+                InputSource::Text(malformed.into()),
+            )
+            .expect_err("a non-increasing curve must fail the override");
+        let message = err.to_string();
+        assert!(message.contains("efficiency_curve.toml"), "{message}");
+        assert!(message.contains("strictly increasing"), "{message}");
+    }
+
+    /// Every replacement in one generator batch survives the directory
+    /// reload, keeping the generic and typed curve views on the same input.
+    #[test]
+    fn batched_generator_overrides_preserve_every_replacement() {
+        use crate::inputs::InputSource;
+
+        let dir = tempfile::tempdir().unwrap();
+        write_loadable_tree(dir.path());
+        write_complete_ev_mapping(dir.path());
+        std::fs::write(dir.path().join("generator/other.toml"), "base = true\n").unwrap();
+        let curve = "[[points]]\ncapacity_ratio = 0.0\nefficiency_ratio = 0.2\n\
+                     [[points]]\ncapacity_ratio = 1.0\nefficiency_ratio = 0.8\n";
+        let files = BTreeMap::from([
+            (
+                "generator/efficiency_curve.toml".to_string(),
+                InputSource::Text(curve.into()),
+            ),
+            (
+                "generator/other.toml".to_string(),
+                InputSource::Text("replacement = true\n".into()),
+            ),
+        ]);
+
+        let store = DefaultsStore::load_with_overrides(dir.path(), &files)
+            .expect("both generator replacements load");
+        let generic_points = store
+            .equipment_defaults(DefaultsCategory::Generator, "efficiency_curve")
+            .expect("the generic curve remains loaded")
+            .params
+            .get("points")
+            .and_then(toml::Value::as_array)
+            .expect("the generic curve points");
+        assert_eq!(
+            generic_points[0]
+                .get("efficiency_ratio")
+                .and_then(toml::Value::as_float),
+            Some(0.2)
+        );
+        assert_eq!(
+            store
+                .equipment_defaults(DefaultsCategory::Generator, "other")
+                .and_then(|defaults| defaults.params.get("replacement"))
+                .and_then(toml::Value::as_bool),
+            Some(true)
+        );
+        let typed_points = store
+            .generator_efficiency_curve_points()
+            .expect("the typed curve remains loaded");
+        assert_eq!(typed_points[0].efficiency_ratio, 0.2);
+    }
+
+    /// Batched PV replacements retain both the generic and typed views of
+    /// every replaced panel, not just the last file's directory reload.
+    #[test]
+    fn batched_pv_overrides_preserve_every_replacement() {
+        use crate::inputs::InputSource;
+
+        let dir = tempfile::tempdir().unwrap();
+        write_loadable_tree(dir.path());
+        write_complete_ev_mapping(dir.path());
+        let pv_dir = dir.path().join("pv");
+        std::fs::create_dir(&pv_dir).unwrap();
+        std::fs::write(
+            pv_dir.join("standard_440.toml"),
+            "name = \"Standard\"\npanel_watts = 440\npanel_area_m2 = 2.1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            pv_dir.join("z_other.toml"),
+            "name = \"Other\"\npanel_watts = 400\npanel_area_m2 = 2.0\n",
+        )
+        .unwrap();
+        let standard = "name = \"Standard replacement\"\npanel_watts = 450\npanel_area_m2 = 2.2\n";
+        let other = "name = \"Other replacement\"\npanel_watts = 410\npanel_area_m2 = 2.3\n";
+        let files = BTreeMap::from([
+            (
+                "pv/standard_440.toml".to_string(),
+                InputSource::Text(standard.into()),
+            ),
+            (
+                "pv/z_other.toml".to_string(),
+                InputSource::Text(other.into()),
+            ),
+        ]);
+
+        let store = DefaultsStore::load_with_overrides(dir.path(), &files)
+            .expect("both PV replacements load");
+        for (name, watts) in [("standard_440", 450), ("z_other", 410)] {
+            assert_eq!(
+                store
+                    .equipment_defaults(DefaultsCategory::Pv, name)
+                    .and_then(|defaults| defaults.params.get("panel_watts"))
+                    .and_then(toml::Value::as_integer),
+                Some(i64::from(watts))
+            );
+            assert_eq!(
+                store.pv_panel_defaults(name).map(|panel| panel.panel_watts),
+                Some(watts)
+            );
+        }
+    }
+
+    /// A replacement of a file two loaders read refreshes every input-log
+    /// entry for that path: no stale base bytes survive, and the entry count
+    /// and load order are unchanged.
+    #[test]
+    fn overriding_a_dual_loaded_file_refreshes_every_log_entry() {
+        use crate::inputs::{DefaultsSource, InputSource, ParsedDefaults};
+
+        let defaults_dir = shipped_defaults_dir();
+        let source = ParsedDefaults::parse(&DefaultsSource::directory(&defaults_dir))
+            .expect("the repo defaults load");
+        let base_paths: Vec<String> = source
+            .store()
+            .input_log()
+            .iter()
+            .map(|(path, _)| path.clone())
+            .collect();
+        let count = |paths: &[String], target: &str| {
+            paths.iter().filter(|path| path.as_str() == target).count()
+        };
+        assert_eq!(
+            count(&base_paths, "generator/efficiency_curve.toml"),
+            2,
+            "the generator curve is read by two loaders"
+        );
+        assert_eq!(
+            count(&base_paths, "pv/standard_440.toml"),
+            2,
+            "the pv panel spec is read by two loaders"
+        );
+
+        for (relative, replacement) in [
+            (
+                "generator/efficiency_curve.toml",
+                "[[points]]\ncapacity_ratio = 0.0\nefficiency_ratio = 0.1\n\
+                 [[points]]\ncapacity_ratio = 1.0\nefficiency_ratio = 0.9\n",
+            ),
+            (
+                "pv/standard_440.toml",
+                "name = \"Standard 440W\"\npanel_watts = 440\npanel_area_m2 = 2.1\n",
+            ),
+        ] {
+            let replaced = source
+                .with_file(relative, InputSource::Text(replacement.into()))
+                .expect("the dual-loaded override loads");
+            let replaced_store = replaced.store();
+            let log = replaced_store.input_log();
+            let replaced_paths: Vec<String> = log.iter().map(|(path, _)| path.clone()).collect();
+            assert_eq!(
+                replaced_paths, base_paths,
+                "the override must preserve entry count and load order"
+            );
+            let entries: Vec<&Vec<u8>> = log
+                .iter()
+                .filter(|(path, _)| path == relative)
+                .map(|(_, bytes)| bytes)
+                .collect();
+            assert_eq!(entries.len(), 2);
+            for bytes in entries {
+                assert_eq!(
+                    bytes,
+                    replacement.as_bytes(),
+                    "every entry for '{relative}' must carry the replacement, not stale base bytes"
+                );
+            }
+        }
+    }
+
+    /// An override naming a file the tree does not carry, or a non-defaults
+    /// extension inside a known directory, fails closed.
+    #[test]
+    fn overriding_unknown_or_non_defaults_files_fails_closed() {
+        use crate::inputs::InputSource;
+
+        let defaults_dir = shipped_defaults_dir();
+        for relative in ["ev/not_in_base.toml", "hvac_cooling/not_in_base.csv"] {
+            let files =
+                BTreeMap::from([(relative.to_string(), InputSource::Text("irrelevant".into()))]);
+            let err = DefaultsStore::load_with_overrides(&defaults_dir, &files)
+                .expect_err("an unknown override path must fail closed");
+            assert!(
+                matches!(err, DefaultsError::UnknownDefaultsFile { .. }),
+                "expected UnknownDefaultsFile for '{relative}', got: {err}"
+            );
+        }
+
+        // A file that exists inside a known directory but carries a
+        // non-defaults extension is rejected by the extension guard.
+        let dir = tempfile::tempdir().unwrap();
+        write_loadable_tree(dir.path());
+        write_complete_ev_mapping(dir.path());
+        create_subdirs(
+            dir.path(),
+            &[
+                "hvac_cooling",
+                "hvac_heating",
+                "battery",
+                "envelope",
+                "ev",
+                "generator",
+                "loads",
+                "pv",
+                "water_heating",
+            ],
+        );
+        std::fs::write(dir.path().join("hvac_cooling/notes.txt"), "not a curve\n").unwrap();
+        let files = BTreeMap::from([(
+            "hvac_cooling/notes.txt".to_string(),
+            InputSource::Text("not a curve\n".into()),
+        )]);
+        let err = DefaultsStore::load_with_overrides(dir.path(), &files)
+            .expect_err("a non-defaults extension must fail closed");
+        assert!(
+            matches!(err, DefaultsError::UnknownDefaultsFile { .. }),
+            "expected UnknownDefaultsFile for the non-defaults extension, got: {err}"
+        );
+    }
+
+    /// A swapped single-file loader reads the replacement even when the path
+    /// is absent on disk: the swap, not the filesystem, is the contract.
+    #[test]
+    fn swapped_single_file_loaders_read_an_absent_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let mut log = DefaultsInputLog::new();
+
+        let multispeed_path = base.join("absent_multispeed.csv");
+        let multispeed = "HVAC Name,HVAC Efficiency,Number of Speeds\n";
+        let rows = load_hvac_multispeed_csv(
+            base,
+            &mut log,
+            &multispeed_path,
+            Some((multispeed_path.as_path(), multispeed)),
+        )
+        .expect("a swapped multispeed CSV loads from its content");
+        assert!(rows.is_empty());
+
+        let water_path = base.join("absent_water_heating.csv");
+        let water = "Description,Name,Value,Units\n";
+        let wh = load_water_heating_csv(
+            base,
+            &mut log,
+            &water_path,
+            Some((water_path.as_path(), water)),
+        )
+        .expect("a swapped water-heating CSV loads from its content");
+        assert_eq!(wh.row_count(), 0);
+
+        let mapping_path = base.join("absent_vehicle_mapping.csv");
+        let mapping_csv = vehicle_mapping_csv();
+        let mapping = load_vehicle_mapping_csv(
+            base,
+            &mut log,
+            &mapping_path,
+            Some((mapping_path.as_path(), mapping_csv.as_str())),
+        )
+        .expect("a swapped vehicle mapping loads from its content");
+        assert_eq!(mapping.count(), 50);
+
+        let curve_path = base.join("absent_efficiency_curve.toml");
+        let curve = "[[points]]\ncapacity_ratio = 0.0\nefficiency_ratio = 0.0\n\
+                     [[points]]\ncapacity_ratio = 1.0\nefficiency_ratio = 1.0\n";
+        let loaded = load_generator_curve(
+            base,
+            &mut log,
+            &curve_path,
+            Some((curve_path.as_path(), curve)),
+        )
+        .expect("a swapped generator curve loads from its content");
+        assert_eq!(loaded.points.len(), 2);
     }
 }
