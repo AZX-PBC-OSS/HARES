@@ -10,6 +10,7 @@ import enum
 import logging
 import os
 import random
+import shutil
 import tempfile
 import threading
 import urllib.request
@@ -89,8 +90,11 @@ class _KeyedLocks:
                 self._entries[key] = entry
             entry.waiters += 1
         try:
-            with entry.lock:
+            _acquire_lock_interruptibly(entry.lock)
+            try:
                 yield
+            finally:
+                entry.lock.release()
         finally:
             with self._guard:
                 entry.waiters -= 1
@@ -111,6 +115,18 @@ _FLEET_DOWNLOAD_WORKERS = 16
 # How often a fleet fetch waiting on its downloads returns to the interpreter
 # to act on a Ctrl-C (see _result_interruptibly).
 _INTERRUPT_CHECK_S = 0.1
+
+
+def _acquire_lock_interruptibly(lock: threading.Lock) -> None:
+    """Acquire *lock* in slices so the main thread can process Ctrl-C.
+
+    Polars installs a SIGINT handler with ``SA_RESTART``, which would otherwise
+    restart an untimed lock wait without giving Python a chance to raise the
+    pending ``KeyboardInterrupt``.
+    """
+    while not lock.acquire(timeout=_INTERRUPT_CHECK_S):
+        pass
+
 
 # Connect, read, write and pool timeout for every download, in seconds: long
 # enough for a slow S3 stream to keep going between chunks, finite so a
@@ -499,9 +515,9 @@ def _download_file(
 ) -> None:
     """Download url to dest using httpx, boto3, or urllib (in that order).
 
-    Transient failures are retried with exponential backoff.  The temporary
-    ``.tmp`` file is removed only once all retries are exhausted, so a mid-stream
-    failure does not force the caller to restart from a clean slate prematurely.
+    Transient failures are retried with exponential backoff. The temporary
+    ``.tmp`` file is removed when the download ultimately fails, so a partial
+    download never masquerades as a valid file.
     """
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".tmp")
@@ -663,7 +679,7 @@ def _extract_zip_members(zf: zipfile.ZipFile, dest: Path) -> None:
             continue
         target = dest / safe_name
         with zf.open(member) as src, target.open("wb") as dst:
-            dst.write(src.read())
+            shutil.copyfileobj(src, dst)
 
 
 def _extract_zip_atomically(zip_path: Path, dest_dir: Path) -> None:
@@ -985,10 +1001,13 @@ def _fetch_weather(
     # Buildings of a fleet are fetched concurrently and share weather caches
     # (one EPW archive, one CSV per county); one fetch at a time keeps two
     # buildings from writing the same cache file.
-    with _WEATHER_LOCK:
+    _acquire_lock_interruptibly(_WEATHER_LOCK)
+    try:
         return _fetch_weather_for_station(
             cfg, hpxml_path, cache_dir, version, station, weather_format
         )
+    finally:
+        _WEATHER_LOCK.release()
 
 
 def _fetch_weather_for_station(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import io
+import signal
 import sys
 import threading
 import zipfile
@@ -1129,6 +1130,16 @@ def _untyped(fn: Callable[..., object]) -> Callable[..., object]:
     return fn
 
 
+def _interrupt_main_thread_when(event: threading.Event) -> threading.Timer:
+    """Return a timer that interrupts the main thread once *event* is set."""
+
+    def interrupt() -> None:
+        if event.wait(timeout=1.0):
+            signal.raise_signal(signal.SIGINT)
+
+    return threading.Timer(0.05, interrupt)
+
+
 # ---------------------------------------------------------------------------
 # 8. Climate zone extraction and zone validation
 # ---------------------------------------------------------------------------
@@ -1458,6 +1469,59 @@ class TestFleetResilience:
         fetch.assert_not_called()
 
 class TestWeatherLock:
+    def test_weather_lock_wait_can_be_interrupted_on_the_main_thread(
+        self, tmp_path: Path
+    ) -> None:
+        from hares.data import resstock
+
+        hpxml = tmp_path / "home.xml"
+        hpxml.write_text(_minimal_hpxml("G0800130"))
+        lock_entered = threading.Event()
+        release_lock = threading.Event()
+        weather_fetch_started = threading.Event()
+        errors: list[BaseException] = []
+
+        def hold_weather_lock() -> None:
+            try:
+                with resstock._WEATHER_LOCK:
+                    lock_entered.set()
+                    if not release_lock.wait(timeout=2.0):
+                        raise AssertionError(
+                            "the weather lock holder was not released after the interrupt"
+                        )
+            except BaseException as exc:
+                errors.append(exc)
+
+        real_parse_station = resstock._parse_weather_station
+
+        def note_weather_fetch(path: Path):
+            weather_fetch_started.set()
+            return real_parse_station(path)
+
+        holder = threading.Thread(target=hold_weather_lock)
+        holder.start()
+        assert lock_entered.wait(timeout=5.0)
+        interrupt = _interrupt_main_thread_when(weather_fetch_started)
+        try:
+            with mock.patch.object(
+                resstock, "_parse_weather_station", note_weather_fetch
+            ):
+                interrupt.start()
+                with pytest.raises(KeyboardInterrupt):
+                    resstock._fetch_weather(
+                        resstock._version_config("2024.2"),
+                        hpxml,
+                        tmp_path,
+                        "2024.2",
+                    )
+        finally:
+            release_lock.set()
+            interrupt.cancel()
+            holder.join(timeout=5.0)
+
+        assert not holder.is_alive()
+        assert not errors
+
     def test_weather_cache_work_runs_under_the_fleet_weather_lock(self, tmp_path: Path):
         """Concurrent buildings share weather caches, so their cache work is serialised."""
         from hares.data import resstock
@@ -2766,6 +2830,71 @@ class TestBuildingCacheConcurrency:
             assert building.schedule_path.read_text() == "upgrade-two\n"
             assert validate_cache_integrity(building.hpxml_path)
             assert validate_cache_integrity(building.schedule_path)
+
+    def test_building_lock_wait_can_be_interrupted_on_the_main_thread(
+        self, tmp_path: Path
+    ) -> None:
+        from hares.data import resstock
+
+        download_entered = threading.Event()
+        release_download = threading.Event()
+        second_lock_attempted = threading.Event()
+        errors: list[BaseException] = []
+        weather = tmp_path / "weather.epw"
+        weather.write_text("EPW data")
+
+        def download(url: str, dest: Path) -> None:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(_make_zip())
+            if not download_entered.is_set():
+                download_entered.set()
+                if not release_download.wait(timeout=2.0):
+                    raise AssertionError("the lock holder was not released after the interrupt")
+
+        def hold_building_lock() -> None:
+            try:
+                resstock.fetch_resstock_building(
+                    1,
+                    version="2024.2",
+                    cache_dir=tmp_path,
+                    weather_override=weather,
+                    sample_weight=1.0,
+                )
+            except BaseException as exc:
+                errors.append(exc)
+
+        real_lock_path = resstock._BUILDING_LOCKS.lock_path
+
+        def note_second_lock(path: Path):
+            second_lock_attempted.set()
+            return real_lock_path(path)
+
+        with mock.patch.object(resstock, "_download_file", side_effect=download):
+            holder = threading.Thread(target=hold_building_lock)
+            holder.start()
+            assert download_entered.wait(timeout=5.0)
+            interrupt = _interrupt_main_thread_when(second_lock_attempted)
+            try:
+                with mock.patch.object(
+                    resstock._BUILDING_LOCKS, "lock_path", note_second_lock
+                ):
+                    interrupt.start()
+                    with pytest.raises(KeyboardInterrupt):
+                        resstock.fetch_resstock_building(
+                            1,
+                            version="2024.2",
+                            cache_dir=tmp_path,
+                            weather_override=weather,
+                            sample_weight=1.0,
+                        )
+            finally:
+                release_download.set()
+                interrupt.cancel()
+                holder.join(timeout=5.0)
+
+        assert not holder.is_alive()
+        assert not errors
+        assert resstock._BUILDING_LOCKS.active_count == 0
 
     @pytest.mark.parametrize(
         "scenarios",
