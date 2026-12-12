@@ -1789,6 +1789,25 @@ impl StepPipeline {
         net_w
     }
 
+    /// The ZIP-adjusted gross load an inline bypass UPS carries on its
+    /// backed buses. Ordinary loads have committed before storage steps, so
+    /// this is the same metered load the electrical solver will resolve.
+    fn bypass_downstream_adjusted_w(d: &Dwelling, idx: usize) -> Option<f64> {
+        let equipment = d.equipment[idx].as_ref();
+        if !equipment.bypass_mode() {
+            return None;
+        }
+        let load_on_bus = |bus| {
+            d.ports.electrical_on_bus(bus).map_or(0.0, |acc| {
+                acc.load_power_w * d.electrical_solver.bus_load_scale(&d.latest_env.grid, bus)
+            })
+        };
+        Some(match equipment.backed_buses() {
+            Some(scope) => scope.iter().map(|&bus| load_on_bus(bus)).sum(),
+            None => load_on_bus(equipment.electrical_bus_id()),
+        })
+    }
+
     /// The island component an equipment dispatches into. An explicitly
     /// scoped source uses its output component; every other device uses the
     /// component of its configured electrical bus.
@@ -2007,6 +2026,7 @@ impl StepPipeline {
             } else {
                 None
             };
+            let bypass_downstream_adjusted_w = Self::bypass_downstream_adjusted_w(d, idx);
             let allowances = if hybrid {
                 // Solar priority: the hybrid's DC PV exports first, and the
                 // battery-discharge export takes the reserved remainder.
@@ -2017,6 +2037,7 @@ impl StepPipeline {
                     max_dc_pv_export_w,
                     max_batt_discharge_export_w: batt_room,
                     local_net_w: Some(local_net_w),
+                    bypass_downstream_adjusted_w,
                     upstream_island_surplus_w,
                 }
             } else {
@@ -2033,6 +2054,7 @@ impl StepPipeline {
                     max_dc_pv_export_w: f64::INFINITY,
                     max_batt_discharge_export_w: f64::INFINITY,
                     local_net_w: Some(local_net_w),
+                    bypass_downstream_adjusted_w,
                     upstream_island_surplus_w,
                 }
             };
@@ -2101,6 +2123,7 @@ impl StepPipeline {
                 max_dc_pv_export_w: f64::INFINITY,
                 max_batt_discharge_export_w: f64::INFINITY,
                 local_net_w: None,
+                bypass_downstream_adjusted_w: None,
                 upstream_island_surplus_w: None,
             })?;
             d.site_execution_phases
@@ -2127,6 +2150,7 @@ impl StepPipeline {
                 max_dc_pv_export_w: f64::INFINITY,
                 max_batt_discharge_export_w: f64::INFINITY,
                 local_net_w: Some(local_net_w),
+                bypass_downstream_adjusted_w: None,
                 upstream_island_surplus_w: None,
             })?;
             d.site_execution_phases

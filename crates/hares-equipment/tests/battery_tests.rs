@@ -2427,6 +2427,7 @@ fn hybrid_site_export_allowances_last_only_one_step() {
         max_dc_pv_export_w: 0.0,
         max_batt_discharge_export_w: 0.0,
         local_net_w: None,
+        bypass_downstream_adjusted_w: None,
         upstream_island_surplus_w: None,
     })
     .expect("zero site allowances");
@@ -2473,6 +2474,7 @@ fn hybrid_site_export_allowances_are_ephemeral_and_clear_on_restore() {
         max_dc_pv_export_w: 0.0,
         max_batt_discharge_export_w: 0.0,
         local_net_w: None,
+        bypass_downstream_adjusted_w: None,
         upstream_island_surplus_w: None,
     })
     .expect("zero site allowances");
@@ -3233,6 +3235,64 @@ fn available_island_discharge_reflects_hybrid_pack_electrical_limit() {
         (available - expected).abs() < 1e-9,
         "expected the matched-impedance AC bound {expected} W, got {available} W"
     );
+}
+
+/// A partial transfer scales the resistive pack's instantaneous
+/// matched-impedance ceiling into the same step-average bound on both the
+/// AC-coupled and shared-inverter dispatch paths.
+#[test]
+fn immediate_transfer_scales_pack_matched_impedance_on_ac_and_hybrid_paths() {
+    for hybrid in [false, true] {
+        let mut config = base_battery_config();
+        config.initial_soc = Some(0.9);
+        config.n_series = Some(96);
+        config.n_parallel = Some(1);
+        config.cell_resistance_ohm = Some(0.2);
+        config.island_transfer = IslandTransfer::immediate(30_000.0).expect("valid transfer");
+        let dc_pv = dc_pv_config();
+        if hybrid {
+            config.dc_pv = Some(dc_pv.clone());
+            config.inverter_ac_limit_w = Some(5000.0);
+        }
+        let equipment =
+            EquipmentConfig::from_typed("Battery".to_string(), "Battery".to_string(), config)
+                .expect("battery config");
+        let mut env = if hybrid {
+            hybrid_env(&dc_pv, 0.0, true, Some(1.0))
+        } else {
+            base_env()
+        };
+        env.grid.voltage_pu = 0.0;
+        env.grid.island_bus_voltage_pu = Some(1.0);
+        env.grid.main_energized_fraction = 0.5;
+        let mut bat = Battery::new(equipment.clone());
+        bat.init(&equipment, &env).expect("battery init");
+        bat.apply_control(&ControlSignal::PowerSetpoint {
+            active_power_w: -5000.0,
+            reactive_power_var: None,
+            min_soc: None,
+            max_soc: None,
+        })
+        .expect("discharge command");
+        let mut ports = if hybrid {
+            ports_with_load(4000.0, BusId::MAIN)
+        } else {
+            PortSlots::default()
+        };
+
+        bat.step(&env, Duration::from_secs(60), &mut ports)
+            .expect("transfer step");
+
+        let cell_ocv = hares_equipment::OcvTable::default_li_nmc().voltage_at_soc(0.9);
+        let pack_ocv = 96.0 * cell_ocv;
+        let full_step_ac_limit = pack_ocv.powi(2) / (4.0 * 96.0 * 0.2) * 0.97;
+        let expected = full_step_ac_limit * 0.5;
+        let delivered = -ports.electrical.generation_power_w;
+        assert!(
+            (delivered - expected).abs() < 1e-9,
+            "hybrid={hybrid}: the half-step pack ceiling is {expected} W, got {delivered} W"
+        );
+    }
 }
 
 /// The upstream capability a downstream bypass UPS sees is the source's

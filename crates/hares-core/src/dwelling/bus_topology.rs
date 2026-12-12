@@ -280,6 +280,17 @@ pub(crate) fn build(
                 )));
             };
             if bus.is_main() {
+                // A source wired to a non-main input cannot back the MAIN
+                // bus that input ultimately follows. That reverse claim
+                // closes a backing cycle rather than describing a supported
+                // whole-home placement.
+                if !own.is_main() {
+                    return Err(HaresError::Equipment(format!(
+                        "electrical bus topology contains a cycle through '{}': its non-main \
+                         input bus {own} cannot back MAIN, which feeds that input",
+                        eq.descriptor().name,
+                    )));
+                }
                 // Several sources may back the main bus (a battery and a
                 // generator, a V2G vehicle): they share the main component
                 // and their availability is ORed.

@@ -273,6 +273,13 @@ pub struct EquipmentSiteExportAllowances {
     /// source phase, the value also includes prepared PV in the same
     /// component so self-consumption sees its surplus.
     pub local_net_w: Option<f64>,
+    /// The ZIP-adjusted gross load on an inline bypass UPS's backed buses
+    /// this step (W), excluding its own input-side auxiliary and conversion
+    /// draws. The coordinator computes it at each backed bus's voltage so the
+    /// pass-through rating is checked against the load actually carried.
+    /// `None` on non-bypass equipment and on a direct equipment step, where
+    /// the battery falls back to its raw port load.
+    pub bypass_downstream_adjusted_w: Option<f64>,
     /// The upstream island's surplus power available to a downstream inline
     /// bypass UPS this step (W, positive = headroom), or `None` when the
     /// coordinator does not bound it. A bypass UPS caps its outage recharge
@@ -289,6 +296,7 @@ impl Default for EquipmentSiteExportAllowances {
             max_dc_pv_export_w: f64::INFINITY,
             max_batt_discharge_export_w: f64::INFINITY,
             local_net_w: None,
+            bypass_downstream_adjusted_w: None,
             upstream_island_surplus_w: None,
         }
     }

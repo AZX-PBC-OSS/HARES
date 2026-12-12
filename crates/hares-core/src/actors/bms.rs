@@ -1151,11 +1151,11 @@ impl Actor for BatteryManagementActor {
             // no-feedback mode. The joining roster change validates the target.
             return Ok(());
         };
-        if touches_sub_bus(battery) {
+        if touches_sub_bus(battery) || battery.backed_buses.is_none() {
             return Err(HaresError::Equipment(format!(
                 "battery '{battery_name}' serves a sub-bus with an automatic BMS mode from \
-                 actor '{}': a bus-scoped controller does not exist yet, so a battery serving \
-                 a sub-bus must use Manual control without an automatic external BMS",
+                 actor '{}': a bus-scoped controller does not exist yet; use Manual control, \
+                 or explicitly scope the battery to MAIN before attaching automatic control",
                 self.name,
             )));
         }

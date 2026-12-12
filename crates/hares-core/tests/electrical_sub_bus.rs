@@ -1550,6 +1550,38 @@ fn automatic_bms_battery_on_sub_bus_is_rejected() {
     );
 }
 
+/// A whole-home scope is not a bus-scoped controller: on a multi-bus
+/// dwelling an automatic external BMS must explicitly scope its battery to
+/// MAIN rather than implicitly controlling every backed component.
+#[test]
+fn caller_supplied_automatic_bms_with_whole_home_scope_is_rejected() {
+    let mut dwelling = empty_dwelling("whole-home-caller-bms");
+    add_load(&mut dwelling, "SubLoad", 500.0, BusId(1));
+    add_battery(
+        &mut dwelling,
+        "WholeHome",
+        BusId::MAIN,
+        None,
+        5000.0,
+        0.6,
+        None,
+    );
+    let actors_before = dwelling.actor_count();
+
+    let err = dwelling
+        .add_actor(Box::new(automatic_bms("WholeHome")))
+        .expect_err("an unscoped automatic BMS must not control a multi-bus source");
+    assert!(
+        err.to_string().contains("automatic BMS") && err.to_string().contains("WholeHome"),
+        "the error must name the unscoped controller and battery, got: {err}"
+    );
+    assert_eq!(
+        dwelling.actor_count(),
+        actors_before,
+        "the rejected actor must not join the roster"
+    );
+}
+
 /// A caller-supplied non-Manual BMS follows the same bus-scope rule as the
 /// built-in actor seeded from battery config.
 #[test]
@@ -1680,6 +1712,37 @@ fn cyclic_backing_graph_is_rejected() {
     assert!(
         err.to_string().contains("cycle"),
         "the error must name the cycle, got: {err}"
+    );
+}
+
+/// A source cannot back the MAIN input that ultimately feeds its own
+/// non-main wiring. That reverse claim is a backing cycle, not a supported
+/// whole-home source placement.
+#[test]
+fn non_main_source_backing_main_is_rejected_as_a_cycle() {
+    let mut dwelling = empty_dwelling("main-backfeed-cycle");
+    add_load(&mut dwelling, "MainLoad", 500.0, BusId::MAIN);
+
+    let cfg = battery_config(Some(vec![BusId::MAIN]), 5000.0, 0.6, None);
+    let mut config =
+        EquipmentConfig::from_typed("Backfeed".to_string(), "Battery".to_string(), cfg).unwrap();
+    config.electrical_bus_id = BusId(1);
+    let mut battery = Battery::new(config.clone());
+    battery
+        .init(&config, &dwelling.latest_env().clone())
+        .expect("init Battery");
+    let err = dwelling
+        .add_equipment(Box::new(battery))
+        .expect_err("a non-main source backing MAIN forms a cycle");
+    assert!(
+        err.to_string().contains("cycle") && err.to_string().contains("Backfeed"),
+        "the error must name the cycle and source, got: {err}"
+    );
+    assert!(
+        !dwelling
+            .equipment()
+            .iter()
+            .any(|eq| eq.descriptor().name == "Backfeed")
     );
 }
 
@@ -2008,6 +2071,64 @@ fn bypass_overload_fails_the_dwelling_step_without_mutating_soc() {
         }
         other => panic!("expected the pass-through invariant, got {other:?}"),
     }
+    let soc_after = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "InlineUps")
+        .and_then(|eq| eq.telemetry().get("soc"))
+        .expect("UPS SOC");
+    assert_eq!(soc_after, soc_before, "the overload must not commit SOC");
+}
+
+/// The bypass rating applies to the ZIP-adjusted downstream load, not its
+/// raw nominal-watt port contribution. A utility swell can therefore breach
+/// the continuous rating even when the raw load equals that rating.
+#[test]
+fn bypass_overload_uses_the_zip_adjusted_downstream_load() {
+    let mut dwelling = empty_dwelling("bypass-overload-zip-adjusted");
+    dwelling.electrical_solver =
+        hares_envelope::ElectricalSolver::new(hares_envelope::ElectricalSolverConfig {
+            zip: hares_envelope::SolverZipCoefficients::new(0.0, 1.0, 0.0)
+                .expect("pure-current ZIP coefficients"),
+            nominal_voltage_pu: 1.0,
+        })
+        .expect("electrical solver");
+    add_load_with_zip(
+        &mut dwelling,
+        "SubLoad",
+        1000.0,
+        BusId(1),
+        Some(hares_physics::zip::ZipLoad::reactive_only(
+            0.0, 0.0, 1.0, 0.0,
+        )),
+    );
+    add_bypass_battery(
+        &mut dwelling,
+        "InlineUps",
+        BusId::MAIN,
+        vec![BusId(1)],
+        0.6,
+        Some(1000.0),
+        Some(0.0),
+    );
+    dwelling
+        .set_grid_voltage(1.2)
+        .expect("the utility swell is in the admitted band");
+    let soc_before = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "InlineUps")
+        .and_then(|eq| eq.telemetry().get("soc"))
+        .expect("UPS SOC");
+
+    let err = dwelling
+        .step()
+        .expect_err("1200 W of adjusted downstream load exceeds the 1000 W rating");
+    assert!(
+        matches!(err, hares_types::HaresError::InvariantViolation { .. })
+            && err.to_string().contains("pass_through_limit"),
+        "expected the pass-through invariant, got {err:?}"
+    );
     let soc_after = dwelling
         .equipment()
         .iter()
@@ -2671,6 +2792,56 @@ fn immediate_transfer_scales_ups_auxiliaries_without_island_imbalance() {
         "the UPS must cover exactly its scaled auxiliaries: unserved {} W, excess {} W",
         telem.island_unserved_w,
         telem.island_excess_w
+    );
+    let expected_unserved_j = 20.0 + (100.0 + 200.0) * (1.0 - fraction) * 60.0;
+    assert!(
+        (telem.switchover_unserved_energy_j - expected_unserved_j).abs() < 1e-9,
+        "the load, standby, and heater interruptions must all book energy: expected \
+         {expected_unserved_j} J, got {} J",
+        telem.switchover_unserved_energy_j
+    );
+}
+
+/// A non-ideal bypass path's conversion loss is also an interrupted load.
+/// Its unserved energy comes from the downstream load's raw unserved
+/// sideband, so the loss is neither dropped nor scaled by the fraction twice.
+#[test]
+fn immediate_bypass_books_the_conversion_loss_interruption() {
+    let mut dwelling = empty_dwelling("bypass-loss-transfer-energy");
+    add_load(&mut dwelling, "CriticalLoad", 1000.0, BusId(1));
+    add_battery_with_island_transfer(
+        &mut dwelling,
+        "WholeHome",
+        BusId::MAIN,
+        None,
+        5000.0,
+        0.9,
+        None,
+        IslandTransfer::immediate(20.0).expect("valid transfer"),
+    );
+    let mut cfg = battery_config(Some(vec![BusId(1)]), 5000.0, 0.8, None);
+    cfg.bypass_mode = true;
+    cfg.bypass_efficiency = Some(0.8);
+    cfg.bypass_charge_limit_w = Some(0.0);
+    cfg.island_transfer = IslandTransfer::immediate(20.0).expect("valid transfer");
+    let config =
+        EquipmentConfig::from_typed("Ups".to_string(), "Battery".to_string(), cfg).unwrap();
+    let mut ups = Battery::new(config.clone());
+    ups.init(&config, &dwelling.latest_env().clone())
+        .expect("init bypass UPS");
+    dwelling.add_equipment(Box::new(ups)).expect("add UPS");
+
+    dwelling.step().expect("nominal step");
+    dwelling.set_grid_voltage(0.0).expect("outage");
+    dwelling.step().expect("transfer step");
+
+    // The 1000 W load loses 20 J. At 80% bypass efficiency its 250 W of
+    // full-step conversion loss loses another 5 J over the same 20 ms.
+    let telem = dwelling.telemetry().expect("telemetry");
+    assert!(
+        (telem.switchover_unserved_energy_j - 25.0).abs() < 1e-9,
+        "load and conversion-loss interruptions must close to 25 J, got {} J",
+        telem.switchover_unserved_energy_j
     );
 }
 

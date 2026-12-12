@@ -767,6 +767,18 @@ impl Battery {
         (actual_ac_power_w, ohmic_loss_w, terminal_v, current_a)
     }
 
+    /// The pack's matched-impedance discharge ceiling at its current SOC,
+    /// expressed as AC terminal power before bus-availability scaling.
+    fn pack_discharge_ac_limit_w(&self) -> f64 {
+        let pack = crate::pack_electrical::PackElectrical {
+            n_series: self.n_series,
+            n_parallel: self.n_parallel,
+            cell_resistance_ohm: self.cell_resistance_ohm,
+        };
+        pack.max_discharge_power_w(self.ocv_table.voltage_at_soc(self.soc))
+            * self.discharge_efficiency
+    }
+
     /// The electrical bus whose energization governs this step's dispatch
     /// and receives its AC contribution. A bypass UPS with a live AC input
     /// is a pass-through and uses its input bus. Otherwise utility-up
@@ -1644,8 +1656,13 @@ impl Battery {
         // recharge the pack. The downstream load is not served by the
         // inverter, so the ladder balances no AC load.
         let bypass = self.bypass_active(env);
+        let bypass_downstream_raw_w = if bypass {
+            self.bypass_downstream_raw_load_w(ports)
+        } else {
+            0.0
+        };
         let bypass_downstream_w = if bypass {
-            self.bypass_downstream_load_w(ports)
+            self.bypass_downstream_adjusted_load_w(ports, site_export_allowances)
         } else {
             0.0
         };
@@ -1660,7 +1677,13 @@ impl Battery {
         if self.bypass_mode && !bypass && grid_outage && !bus_dead {
             net_load_w += availability.served(self.standby_power_w + self.expected_heater_w(true));
         }
-        let bypass_loss_w = self.bypass_loss_w(bypass_downstream_w);
+        let bypass_loss_w = self.bypass_loss_w(bypass_downstream_raw_w);
+        let bypass_loss_adjusted_w = self.bypass_loss_w(bypass_downstream_w);
+        let bypass_loss_unserved_w = if bypass {
+            self.bypass_loss_w(self.bypass_downstream_unserved_w(ports))
+        } else {
+            0.0
+        };
 
         // Harvest the DC bus through the shared engine (advances soiling once,
         // fills the per-array scratch). A prior `prepare_site_pv` has already
@@ -1801,8 +1824,8 @@ impl Battery {
             cell_resistance_ohm: self.cell_resistance_ohm,
         };
         let cell_ocv = self.ocv_table.voltage_at_soc(self.soc);
-        discharge_ac_limit = discharge_ac_limit
-            .min(pack.max_discharge_power_w(cell_ocv) * self.discharge_efficiency);
+        discharge_ac_limit =
+            discharge_ac_limit.min(availability.served(self.pack_discharge_ac_limit_w()));
         let cap = PackCapability {
             max_charge_w: charge_ac_limit * self.charge_efficiency,
             max_discharge_w: discharge_ac_limit / self.discharge_efficiency,
@@ -1850,7 +1873,7 @@ impl Battery {
                     .min(if grid_outage {
                         self.bypass_ac_recharge_surplus_w(
                             upstream_island_surplus_w,
-                            bypass_loss_w,
+                            bypass_loss_adjusted_w,
                             availability,
                         )
                     } else {
@@ -2080,6 +2103,7 @@ impl Battery {
             ports,
             plan.p_inv_ac_w,
             bypass_loss_w,
+            bypass_loss_unserved_w,
             !bus_dead && !anti_island && !der.tripped,
             ohmic_loss_w,
             terminal_v,
@@ -2118,8 +2142,9 @@ impl Battery {
     /// advance. `actual_power_w` is the battery's net AC grid-side power
     /// (positive = charging/importing), `port_extra_w` an additional
     /// non-pack AC draw booked on the same port (the bypass path's input-side
-    /// loss), `ac_energized` whether the inverter and its AC auxiliaries may
-    /// exchange power, and `soc_before` the pre-step SOC.
+    /// loss), `port_extra_unserved_w` that draw's own interrupted portion,
+    /// `ac_energized` whether the inverter and its AC auxiliaries may exchange
+    /// power, and `soc_before` the pre-step SOC.
     #[expect(
         clippy::too_many_arguments,
         reason = "the shared step tail forwards each path's resolved commit values explicitly"
@@ -2131,6 +2156,7 @@ impl Battery {
         ports: &mut PortSlots,
         actual_power_w: f64,
         port_extra_w: f64,
+        port_extra_unserved_w: f64,
         ac_energized: bool,
         ohmic_loss_w: f64,
         terminal_v: f64,
@@ -2162,7 +2188,7 @@ impl Battery {
         // min_charge_temp threshold.
         // A de-energized AC supply removes the heater's supply: it is an AC
         // load, not powered from the cells.
-        let heater_w = if ac_energized
+        let full_heater_w = if ac_energized
             && self.heater_power_w > 0.0
             && self.cell_temp_c <= self.heater_threshold_c
         {
@@ -2172,7 +2198,7 @@ impl Battery {
             self.heater_active = false;
             0.0
         };
-        let heater_w = availability.served(heater_w);
+        let heater_w = availability.served(full_heater_w);
 
         // -- Lumped cell thermal model --
         // dT/dt = (Q_ohmic + Q_heater - UA * (T_cell - T_ambient)) / C_thermal
@@ -2195,13 +2221,19 @@ impl Battery {
         // -- Standby power is consumed whenever the AC supply is energized --
         // (grid up or islanded); a dead bus or cease-to-energize state removes
         // the supply for the battery's own control electronics.
-        let standby_w = if ac_energized {
+        let full_standby_w = if ac_energized {
             self.standby_power_w
         } else {
             0.0
         };
-        let standby_w = availability.served(standby_w);
+        let standby_w = availability.served(full_standby_w);
         let port_power_w = actual_power_w + port_extra_w + standby_w + heater_w;
+        // The pack's dispatch is source or discretionary-charge power, not an
+        // interrupted load. Its required AC auxiliaries are load-side demands,
+        // so their full-step demand supplies the same cancellation-free split
+        // as every other equipment's interrupted load.
+        let switchover_unserved_w =
+            availability.unserved(full_standby_w + full_heater_w) + port_extra_unserved_w;
 
         // -- Reactive power: control-precedence then baseline pf --
         // A `Some` q_setpoint (including a commanded 0.0) is an absolute
@@ -2239,7 +2271,7 @@ impl Battery {
             active_power_w: (port_power_w),
             reactive_power_var: clamped_q_var,
             bus_id: self.dispatch_bus_id(env),
-            switchover_unserved_w: 0.0,
+            switchover_unserved_w,
         })?;
 
         // -- Optional thermal port: heat from ohmic losses only --
@@ -2535,7 +2567,13 @@ impl Battery {
         soc_before: f64,
         eff_min_soc: f64,
         eff_max_soc: f64,
+        availability: BusAvailability,
     ) -> (f64, f64, f64, f64) {
+        // The matched-impedance ceiling is instantaneous. On a partial
+        // transfer its step-average bound follows the energized fraction,
+        // just like the nameplate and operator limits.
+        let target_power_w =
+            target_power_w.max(-availability.served(self.pack_discharge_ac_limit_w()));
         let (power_w, _ohmic_loss_w, terminal_v, current_a) =
             self.compute_electrical(target_power_w);
         // DC power seen by the cells after inverter conversion. The
@@ -2582,25 +2620,51 @@ impl Battery {
         (actual_power_w, ohmic_loss_w, terminal_v, current_a)
     }
 
-    /// The adjusted gross downstream load (W) the bypass path carries: the
-    /// summed load on the UPS's backed buses, excluding the UPS's own
-    /// standby, trickle and bypass loss. The bypass bus sits at nominal
-    /// voltage, so the ZIP scale is 1.0 and the raw port load is the adjusted
-    /// load.
-    fn bypass_downstream_load_w(&self, ports: &PortSlots) -> f64 {
+    /// Sum one raw electrical quantity over the UPS's backed buses,
+    /// excluding the UPS's own not-yet-written input-side contribution.
+    fn bypass_downstream_value_w(
+        &self,
+        ports: &PortSlots,
+        select: impl Fn(&hares_types::ElectricalAccumulator) -> f64,
+    ) -> f64 {
         match self.backed_buses.as_deref() {
             Some(scope) => scope
                 .iter()
                 .filter_map(|&bus| ports.electrical_on_bus(bus))
-                .map(|acc| acc.load_power_w)
+                .map(select)
                 .sum(),
             None => {
                 let bus = self.electrical_bus_id();
-                ports
-                    .electrical_on_bus(bus)
-                    .map_or(0.0, |acc| acc.load_power_w)
+                ports.electrical_on_bus(bus).map_or(0.0, select)
             }
         }
+    }
+
+    /// The raw gross downstream load (W) on the UPS's backed buses. The
+    /// coordinator separately supplies its ZIP-adjusted value for the rating
+    /// check and island-headroom accounting.
+    fn bypass_downstream_raw_load_w(&self, ports: &PortSlots) -> f64 {
+        self.bypass_downstream_value_w(ports, |acc| acc.load_power_w)
+    }
+
+    /// The raw downstream load interrupted by an immediate transfer (W).
+    /// Reading the loads' own sideband preserves their exact full-minus-served
+    /// split when deriving the associated bypass conversion loss.
+    fn bypass_downstream_unserved_w(&self, ports: &PortSlots) -> f64 {
+        self.bypass_downstream_value_w(ports, |acc| acc.switchover_unserved_w)
+    }
+
+    /// The gross downstream load at the backed buses' own ZIP scales (W).
+    /// A direct equipment step has no coordinator-supplied scale and retains
+    /// the raw port value.
+    fn bypass_downstream_adjusted_load_w(
+        &self,
+        ports: &PortSlots,
+        allowances: EquipmentSiteExportAllowances,
+    ) -> f64 {
+        allowances
+            .bypass_downstream_adjusted_w
+            .unwrap_or_else(|| self.bypass_downstream_raw_load_w(ports))
     }
 
     /// The raw input-side bypass loss (W) for the pass-through load: zero
@@ -2851,6 +2915,13 @@ impl Equipment for Battery {
                 "battery site local net must be finite, got {local_net_w}"
             )));
         }
+        if let Some(load_w) = allowances.bypass_downstream_adjusted_w
+            && (!load_w.is_finite() || load_w < 0.0)
+        {
+            return Err(HaresError::Control(format!(
+                "battery bypass downstream load must be finite and non-negative, got {load_w}"
+            )));
+        }
         self.site_export_allowances = allowances;
         Ok(())
     }
@@ -2974,14 +3045,7 @@ impl Equipment for Battery {
         // interval is the deliverable energy ceiling.
         let headroom_w = (self.soc - soc_floor).max(0.0) * self.capacity_j / dt.as_secs_f64()
             * self.discharge_efficiency;
-        let pack = crate::pack_electrical::PackElectrical {
-            n_series: self.n_series,
-            n_parallel: self.n_parallel,
-            cell_resistance_ohm: self.cell_resistance_ohm,
-        };
-        let pack_discharge_ac_w = pack
-            .max_discharge_power_w(self.ocv_table.voltage_at_soc(self.soc))
-            * self.discharge_efficiency;
+        let pack_discharge_ac_w = self.pack_discharge_ac_limit_w();
         let delivery_headroom_w = if self.hybrid_active() {
             // The coordinator subtracts prepared PV from the component net.
             // That PV already occupies the shared inverter, whose remaining
@@ -3056,8 +3120,13 @@ impl Equipment for Battery {
         // toward its ceiling. `bus_id` is the input bus here (see
         // `dispatch_bus_id`).
         let bypass = self.bypass_active(env);
+        let bypass_downstream_raw_w = if bypass {
+            self.bypass_downstream_raw_load_w(ports)
+        } else {
+            0.0
+        };
         let bypass_downstream_w = if bypass {
-            self.bypass_downstream_load_w(ports)
+            self.bypass_downstream_adjusted_load_w(ports, site_export_allowances)
         } else {
             0.0
         };
@@ -3065,7 +3134,13 @@ impl Equipment for Battery {
             self.check_bypass_pass_through(bypass_downstream_w, availability)?;
             self.reject_bypass_discharge_command()?;
         }
-        let bypass_loss_w = self.bypass_loss_w(bypass_downstream_w);
+        let bypass_loss_w = self.bypass_loss_w(bypass_downstream_raw_w);
+        let bypass_loss_adjusted_w = self.bypass_loss_w(bypass_downstream_w);
+        let bypass_loss_unserved_w = if bypass {
+            self.bypass_loss_w(self.bypass_downstream_unserved_w(ports))
+        } else {
+            0.0
+        };
         // `battery_charging` and `battery_discharging`) leaves the battery
         // idle for the step, whatever the bus: an HPXML `Power Outage` is
         // OpenStudio-HPXML's end-use convention, not a bus state, and the
@@ -3291,7 +3366,7 @@ impl Equipment for Battery {
             let charge_surplus_w = if bypass {
                 self.bypass_ac_recharge_surplus_w(
                     upstream_island_surplus_w,
-                    bypass_loss_w,
+                    bypass_loss_adjusted_w,
                     availability,
                 )
             } else {
@@ -3352,8 +3427,14 @@ impl Equipment for Battery {
         // -- Compute electrical model, advance SOC, recover the actual
         // delivered power after any operating-bound clamp --
         let soc_before = self.soc;
-        let (actual_power_w, ohmic_loss_w, terminal_v, current_a) =
-            self.commit_ac_dispatch(target_power_w, dt_s, soc_before, eff_min_soc, eff_max_soc);
+        let (actual_power_w, ohmic_loss_w, terminal_v, current_a) = self.commit_ac_dispatch(
+            target_power_w,
+            dt_s,
+            soc_before,
+            eff_min_soc,
+            eff_max_soc,
+            availability,
+        );
 
         let result = self.finish_step(
             env,
@@ -3361,6 +3442,7 @@ impl Equipment for Battery {
             ports,
             actual_power_w,
             bypass_loss_w,
+            bypass_loss_unserved_w,
             !bus_dead,
             ohmic_loss_w,
             terminal_v,

@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 ///
 /// [`BusId::MAIN`] (`BusId(0)`) is the utility service bus every dwelling
 /// has. Non-main ids name sub-buses behind an inline UPS or another backed
-/// source. Ids are assigned by the dwelling's bus topology and are stable
-/// for the life of a run.
+/// source. Equipment wiring declares the ids, and the dwelling's topology
+/// keeps them stable for the life of a run.
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
 )]

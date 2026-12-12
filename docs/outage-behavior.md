@@ -3,7 +3,7 @@
 This document defines HARES's outage/islanding semantics and the physically
 correct behaviour of every electrical equipment family during a utility
 outage. It generalizes the water-heater precedent
-([water-heater.md — Grid Outage Behaviour](equipment/water-heater.md#grid-outage-behaviour))
+([water-heater.md: Grid Outage Behaviour](equipment/water-heater.md#grid-outage-behaviour))
 to all equipment.
 
 ## Semantics
@@ -28,7 +28,7 @@ restoration step itself).
 
 Island sources:
 
-- **Battery** — grid-connected and dischargeable: SOC above its effective
+- **Battery**: grid-connected and dischargeable: SOC above its effective
   floor (`min_soc`, narrowed by any SOC-target window), hardware discharge
   capability, cell temperature above the discharge cutoff, AND grid-forming
   (`grid_forming` flag, default true; set false for grid-following-only
@@ -39,14 +39,14 @@ Island sources:
   the only source serving the home. For the same reason the DR fraction
   does not scale the battery's dispatch while islanded: an island has no
   interchange to curtail.
-- **Generator** — enabled (self-consumption control active, or an explicit
+- **Generator**: enabled (self-consumption control active, or an explicit
   positive setpoint) AND grid-forming (`grid_forming` flag, default true).
   Fuel is modeled as unlimited (no on-site tank model). In `standby_mode`
-  (default false), the generator runs ONLY during an outage — it remains
+  (default false), the generator runs ONLY during an outage; it remains
   idle during normal utility operation but still reports
   `island_source_available()` so the dwelling can form an island when the
   outage occurs.
-- **EV** — plugged in at home **and actually delivering V2L/V2G export**:
+- **EV**: plugged in at home **and actually delivering V2L/V2G export**:
   the previous step's delivered export is positive, the pack sits above
   the commanded leg's effective discharge floor, and DR is not commanding
   a full shed. A merely plugged-in EV is not counted (most EVSEs cannot
@@ -67,7 +67,7 @@ Island sources:
   alive through a full event. A partial event's shortfall therefore
   surfaces as `island_unserved_w`, and a full event's zero delivery
   collapses the island.
-- **PV is never an island source** — it is a grid-following inverter
+- **PV is never an island source**: it is a grid-following inverter
   (IEEE 1547) and cannot form a bus on its own.
 
 Grid-forming capability (transfer switch / grid-forming inverter) is
@@ -80,19 +80,19 @@ behaviour) while still reporting availability for island formation.
 ## The gating rule
 
 **Loads gate on `bus_energized(bus_id)`, never on raw `voltage_pu == 0.0`.**
-Gating happens at the **control level** (the root of dispatch — the
+Gating happens at the **control level** (the root of dispatch, the
 water-heater precedent), so delivered energy ≡ metered energy by
 construction: a gated element/compressor/fan produces no heat *and* no
 draw, never "zero reported power with full delivered heat."
 
-**Sources do not gate on the bus** — they are what keeps it energized.
+**Sources do not gate on the bus**: they are what keeps it energized.
 
 Voltage-dependent physics (ZIP real-power scaling, reactive power) evaluates
 at `bus_voltage_pu(bus_id)`: islanded equipment sees nominal voltage; a dead bus
 produces no power and no vars. The electrical solver
 (`ElectricalSolver::effective_load_scale`) holds the ZIP scale at 1.0 on a
 dead bus so any un-gated (leaked) load stays fully visible at the meter
-instead of being ZIP-attenuated — the electrical-balance invariant and the
+instead of being ZIP-attenuated: the electrical-balance invariant and the
 no-outage regression gate then catch it.
 
 ## Island transfer and the switchover step
@@ -182,30 +182,30 @@ operation (the bus is at nominal voltage).
 | Heat pump WH | Compressor, backup element, standby parasitic off | Off-timer keeps advancing; min-off honoured at restoration |
 | Electric tankless WH | Cannot fire: outlet = inlet, 0 W | Resumes on restoration |
 | Gas / gas tankless WH | Burner + pilot keep firing; electric parasitics (draft fan, ignition controller) 0 W | Modelling simplification following OCHRE: gas water heating stays available |
-| Indirect tank | Unaffected directly | No electrical port — but its boiler force-offs (below), so loop heat stops |
+| Indirect tank | Unaffected directly | No electrical port, but its boiler force-offs (below), so loop heat stops |
 | Central AC / Room AC | Compressor + blower off; **crankcase heater 0 W** | Forced off before ModeOverride/DR handling; thermostat FSM resumes on restoration |
 | ASHP / MSHP / GSHP / WSHP heater | Compressor, ER backup, blower, defrost, pan heater off | ER off-timer bookkeeping advances as for any forced off |
 | ASHP / MSHP / GSHP cooler | As Central AC (shared cooling core); ground-loop pump off | Pump follows the compressor |
 | Electric furnace / baseboard / boiler | Elements + blower/circulator off | |
-| Gas furnace | **Off — no fuel burned** | The blower and burner controls are electric; unlike a gas WH, a forced-air furnace cannot deliver heat without power |
-| Gas boiler | **Off — no fuel burned** | Burner controls and circulation pump are electric |
+| Gas furnace | **Off, no fuel burned** | The blower and burner controls are electric; unlike a gas WH, a forced-air furnace cannot deliver heat without power |
+| Gas boiler | **Off, no fuel burned** | Burner controls and circulation pump are electric |
 | Ideal HVAC | Off; solver ideal target cleared | |
 | Dehumidifier | Off | Humidistat hysteresis resumes on restoration |
 | Ventilation (HRV/ERV/exhaust) | Fans off: no airflow, no recovery, 0 W | |
-| Scheduled loads (lighting, MELs, …) | 0 W, no gains | Gas scheduled loads are also zeroed — modern gas appliances need electricity (electronic ignition, controls) |
+| Scheduled loads (lighting, MELs, …) | 0 W, no gains | Gas scheduled loads are also zeroed: modern gas appliances need electricity (electronic ignition, controls) |
 | Event loads / wet appliances | 0 W, no gains; time and schedule state advance, phase/cycle timers run | Cycles that fall during the outage are missed, not deferred |
 | EV (charging) | Home charging + battery preconditioning stop; SOC holds; no vars (even on a commanded q-setpoint) | *Away* charging is off-site and unaffected by the home's outage. While **islanded**, charging is clamped to the on-site generation surplus (see Meter behaviour) |
 | EV (V2L/V2G discharge) | **Not gated**: the EV is a source; while discharging it islands the home (one-step lag) | With a `der_1547` block on the EV the export leg answers the grid signals when **grid-connected** per the configured grid code; the layer is bypassed on outage steps (both the export leg and the charge leg's frequency response), and the charge leg is the vehicle's load-side behavior that never trips |
 | PV | **Inverter trips** (IEEE 1547 anti-islanding): no AC, no DC extraction, no vars | Keeps producing when the home is islanded by a grid-forming source; panel thermal/soiling states evolve either way. With a `der_1547` block configured the inverter also answers the bus voltage and frequency per the selected grid code (the trip tables, the ride-through windows, the enter-service reconnection delay; see `docs/PHYSICS_DECISIONS.md`) |
 | Battery (charge) | Blocked: nothing on a dead bus to charge from | Standby electronics and cell heater also 0 W (they are AC loads). While **islanded**, charging is clamped to the on-site generation surplus (see Meter behaviour); a `bypass_mode` UPS recharges from the upstream island instead |
 | Battery (discharge) | Dispatching 0 W: a dead bus has nothing to deliver into; discharge capability *is* what energizes it, one step after the outage | A dead bus with a capable battery present is the island's formation lag (the outage's first step); otherwise the battery cannot serve (empty, cold, disconnected, grid-following, or a latched IEEE 1547 trip). A battery with a `der_1547` block answers the grid signals when **grid-connected** per the selected grid code; the layer is bypassed on outage steps (an island source is never tripped off its own island) |
-| Generator | **Runs** — an outage is precisely when it runs (self-consumption picks up the house load). In `standby_mode`, runs ONLY during an outage and stays off otherwise. | Never gated; `grid_forming` flag (default true) controls island-source eligibility |
+| Generator | **Runs**: an outage is precisely when it runs (self-consumption picks up the house load). In `standby_mode`, runs ONLY during an outage and stays off otherwise. | Never gated; `grid_forming` flag (default true) controls island-source eligibility |
 
 ## Meter behaviour
 
 - **Dead bus**: every load is force-gated, PV is tripped, battery/EV draw
   nothing → net grid power is exactly 0 kW. Any non-zero residual indicates
-  an un-gated load (kept visible by design — see `effective_load_scale`).
+  an un-gated load (kept visible by design; see `effective_load_scale`).
 - **Islanded**: loads run and sources serve them; the "grid" channel of the
   electrical solver reports the island's internal balance.
   - **Battery charging is clamped to the on-site surplus**: during a utility
@@ -214,7 +214,7 @@ operation (the bus is at nominal voltage).
     surplus (PV/generator output beyond the loads). An explicit
     `PowerSetpoint` charge command beyond the surplus is curtailed;
     self-consumption is unaffected (it already charges only from surplus).
-    Discharge is never clamped — thermal-stage loads step after the battery,
+    Discharge is never clamped: thermal-stage loads step after the battery,
     and a discharge clamp would strand them. A `bypass_mode` UPS is the
     exception: it recharges from the upstream island source's measured
     capability plus the on-site surplus, so a whole-home source can supply it
@@ -226,7 +226,7 @@ operation (the bus is at nominal voltage).
     Away charging is off-site and unaffected.
   - **Residual imbalance is accounted, not faked**: any remaining net flow at
     the service entrance during islanded operation is reported as
-    `island_unserved_w` (load the island sources failed to cover — e.g.
+    `island_unserved_w` (load the island sources failed to cover, e.g.
     load beyond `max_discharge_w`; the would-be phantom import) and
     `island_excess_w` (surplus generation the island could not absorb; the
     would-be phantom export) on `DwellingTelemetry` and in the Python
@@ -244,7 +244,7 @@ operation (the bus is at nominal voltage).
 
 ## Observability
 
-- Rust: `EnvironmentState::grid` — `voltage_pu` (utility), `bus_voltage_pu(bus_id)`,
+- Rust: `EnvironmentState::grid`: `voltage_pu` (utility), `bus_voltage_pu(bus_id)`,
   `bus_energized_fraction(bus_id)`, `islanded()`; `DwellingTelemetry`:
   `island_unserved_w`, `island_excess_w`, `switchover_unserved_energy_j`,
   and `bus_telemetry` (per-bus voltage, energization, island state, and
