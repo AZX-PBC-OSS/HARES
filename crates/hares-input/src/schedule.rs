@@ -1118,6 +1118,55 @@ impl<'a> PhysicalLineIndex<'a> {
             .line_break_offsets
             .partition_point(|&offset| offset < start) as u64
     }
+
+    /// The 1-based physical line containing the record whose `csv-core`
+    /// position reports `byte_offset`, when the reader also skips
+    /// `comment`-prefixed lines.
+    ///
+    /// `csv-core` snapshots the reader position before it discards the
+    /// terminator run and any comment lines that precede the record, so the
+    /// offset can sit on a terminator byte or at the start of a comment.
+    /// Advance past alternating terminator runs and comment lines, then
+    /// count the line breaks strictly before the record. The reader strips
+    /// an initial UTF-8 BOM without reflecting it in the record's contents,
+    /// so skip it here before looking for a leading comment.
+    pub(crate) fn line_at_with_comment(&self, byte_offset: u64, comment: u8) -> u64 {
+        let mut start = byte_offset as usize;
+        if start == 0 && self.source.starts_with(b"\xef\xbb\xbf") {
+            start = 3;
+        }
+        loop {
+            let after_terminators = skip_record_terminators(self.source, start);
+            if after_terminators != start {
+                start = after_terminators;
+                continue;
+            }
+            if self.source.get(start) != Some(&comment) {
+                break;
+            }
+            start = comment_end(self.source, start);
+        }
+        1 + self
+            .line_break_offsets
+            .partition_point(|&offset| offset < start) as u64
+    }
+}
+
+/// Advance a byte offset to the line feed that ends the comment it sits on,
+/// or to end of input when the comment is the last line.
+///
+/// `csv-core`'s comment state is left only by a line feed, so a comment
+/// terminated by a standalone carriage return keeps consuming the following
+/// physical lines as comment content; matching that keeps the resolved line
+/// identical to the reader's own record position.
+fn comment_end(source: &[u8], mut offset: usize) -> usize {
+    while let Some(&byte) = source.get(offset) {
+        if byte == b'\n' {
+            break;
+        }
+        offset += 1;
+    }
+    offset
 }
 
 /// Advance a byte offset past a run of CSV record-terminator bytes (`\n` or
@@ -1234,7 +1283,7 @@ mod tests {
     use chrono::{DateTime, Duration, FixedOffset};
 
     use super::{
-        ColumnAggregation, ScheduleColumn, ScheduleError, ScheduleTimeSeries,
+        ColumnAggregation, PhysicalLineIndex, ScheduleColumn, ScheduleError, ScheduleTimeSeries,
         ScheduleTimestampOrigin, parse_schedule_csv, parse_schedule_csv_str,
     };
     use crate::weather::WeatherMeta;
@@ -2453,5 +2502,73 @@ mod tests {
             err.to_string().contains("failed to parse value"),
             "the quoted field reaches the value parse: {err}"
         );
+    }
+
+    /// `line_at_with_comment` resolves the record's physical line when the
+    /// offset sits on a terminator run, at the start of a comment, or after
+    /// several alternating comment and blank lines, across LF, CRLF and
+    /// standalone CR terminators. Offsets match the positions `csv-core`
+    /// reports for comment-aware readers (end of the previous record's
+    /// terminator).
+    #[test]
+    fn line_at_with_comment_resolves_comment_prefixed_records() {
+        // (name, source, byte offset reported by the reader, expected line)
+        let cases: &[(&str, &str, u64, u64)] = &[
+            ("lf comment", "h\n#c\nr\n", 2, 3),
+            ("crlf comment", "h\r\n#c\r\nr\r\n", 2, 3),
+            ("standalone cr", "h\rr\r", 2, 2),
+            ("blank lines", "h\n\nr\n", 1, 3),
+            ("consecutive comments", "h\n#c\n#d\nr\n", 2, 4),
+            ("comment between blanks", "h\n#c\n\n#d\nr\n", 2, 5),
+            ("trailing comment without newline", "h\n#tail", 2, 2),
+            // `csv-core` leaves a comment only at a line feed, so the
+            // carriage return does not end it and the following line is
+            // still comment content.
+            ("cr-terminated comment", "h\r#c\rr\r\nx\n", 2, 4),
+        ];
+        for (name, source, offset, expected) in cases {
+            let lines = PhysicalLineIndex::new(source.as_bytes());
+            assert_eq!(
+                lines.line_at_with_comment(*offset, b'#'),
+                *expected,
+                "case {name}: source {source:?} offset {offset}"
+            );
+        }
+    }
+
+    /// The index agrees with the positions a comment-aware `csv::Reader`
+    /// reports for every record, so a reader can map each record straight to
+    /// its physical line.
+    #[test]
+    fn line_at_with_comment_matches_comment_aware_reader_positions() {
+        let cases: &[(&str, &str, &[u64])] = &[
+            ("lf", "h\n#c\nr1\nr2\n", &[1, 3, 4]),
+            ("bom before comment", "\u{FEFF}#c\r\nh\r\nr1\r\n", &[2, 3]),
+            ("crlf", "h\r\n#c\r\nr1\r\nr2\r\n", &[1, 3, 4]),
+            ("standalone cr", "h\rr1\rr2\r", &[1, 2, 3]),
+            ("blank then comment", "h\n\n#c\nr1\n", &[1, 4]),
+            ("consecutive comments", "h\n#c\n#d\nr1\n", &[1, 4]),
+            (
+                "quoted multiline before comments",
+                "h\n\"multi\nline\"\r\n#c\r\n\r\nr1\n",
+                &[1, 2, 6],
+            ),
+            ("cr-terminated comment", "h\r#c\rr\r\nx\n", &[1, 4]),
+        ];
+        for (name, source, expected) in cases {
+            let lines = PhysicalLineIndex::new(source.as_bytes());
+            let mut reader = csv::ReaderBuilder::new()
+                .has_headers(false)
+                .flexible(true)
+                .comment(Some(b'#'))
+                .from_reader(source.as_bytes());
+            let mut record = csv::StringRecord::new();
+            let mut physical_lines = Vec::new();
+            while reader.read_record(&mut record).expect("read record") {
+                let position = record.position().expect("record position");
+                physical_lines.push(lines.line_at_with_comment(position.byte(), b'#'));
+            }
+            assert_eq!(physical_lines, *expected, "case {name}: source {source:?}");
+        }
     }
 }

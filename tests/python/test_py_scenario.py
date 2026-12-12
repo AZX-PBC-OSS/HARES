@@ -13,6 +13,7 @@ differently, and the marginals conform to the spec's distributions.
 
 import statistics
 from pathlib import Path
+from typing import assert_type
 
 import pytest
 
@@ -639,6 +640,17 @@ class TestScenarioPairing:
         )
         setpoint = next(p for p in wh["parameters"] if p["name"] == "setpoint_c")
         return setpoint["value"]
+
+    def test_the_sample_handle_records_its_draw_key(self):
+        """The handle's draw key is the triple it sampled under: the
+        properties the stub types as ``int`` (pyright checks the exact
+        types) and pytest reads back as the values it sampled with."""
+        spec = load_spec()
+        sample = spec.sample_record(master_seed=7, scenario_id=3, bldg_id=42)
+        assert_type(sample.master_seed, int)
+        assert_type(sample.scenario_id, int)
+        assert_type(sample.bldg_id, int)
+        assert (sample.master_seed, sample.scenario_id, sample.bldg_id) == (7, 3, 42)
 
     def test_a_mismatched_scenario_seed_is_refused_before_any_home_runs(self):
         """A study that samples under scenario 3 and builds with

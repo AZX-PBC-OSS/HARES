@@ -1,8 +1,11 @@
-"""Final type stub audit for the hares public API."""
+"""The hares public API surface: ``hares.__all__`` consistency with the
+module's actual exports, and the runtime behaviour of the exported
+classes and enums (construction, defaults, round trips, read-only
+getters, validation errors)."""
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, assert_type
 
 import pytest
 
@@ -43,6 +46,42 @@ class TestAllConsistency:
         assert missing_from_all == set(), (
             f"Names imported from _hares but absent from __all__: {missing_from_all}"
         )
+
+
+# ---------------------------------------------------------------------------
+# Typed handles: pyright checks these against _hares.pyi, pytest executes them
+# ---------------------------------------------------------------------------
+
+
+class TestTypedHandles:
+    """Key public handles carry the stub's exact types: pyright checks the
+    ``assert_type`` calls statically against ``_hares.pyi`` and pytest
+    executes the same calls and the paired runtime assertions."""
+
+    def test_build_info_handle(self) -> None:
+        info = hares.build_info()
+        assert_type(info, hares.BuildInfo)
+        assert_type(info.version, str)
+        assert_type(info.profile, str)
+        assert_type(info.features, list[str])
+        assert info.version == hares.__version__, (
+            "the build identity's version is the package version"
+        )
+
+    def test_battery_handle(self) -> None:
+        b = hares.Battery(name="b", capacity_j=18000000)
+        assert_type(b, hares.Battery)
+        assert_type(b.name, str)
+        assert_type(b.capacity_j, float)
+        assert_type(b.max_charge_w, float | None)
+        assert b.name == "b" and b.capacity_j == 18000000
+
+    def test_control_signal_handle(self) -> None:
+        sig = hares.ControlSignal.power_setpoint(active_power_w=3000.0)
+        assert_type(sig, hares.ControlSignal)
+        d = sig.to_dict()
+        assert_type(d, dict[str, Any])
+        assert d["active_power_w"] == 3000.0
 
 
 # ---------------------------------------------------------------------------

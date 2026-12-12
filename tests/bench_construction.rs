@@ -12,7 +12,7 @@ mod bench_common;
 
 use std::path::Path;
 
-use hares_core::{Dwelling, SimulationEngine};
+use hares_core::{Dwelling, DwellingBlueprint, SimulationEngine};
 use hares_fleet::Fleet;
 use tempfile::tempdir;
 
@@ -164,18 +164,14 @@ fn bench_invariant_cost_witness_and_rosters_hold() {
 /// The rl_episode bench's year episode runs to completion: the 8760-step
 /// bench's dwelling (the shared synthetic fixture, the shared
 /// YEAR_EPISODE_* shapes, the leap-year start 2024-01-01) steps its full
-/// 8,760-step loop without meeting the run's end. The bench was ungated
-/// in CI until the complete bench gate set ran it, and its first gated
-/// run panicked at the boundary: at a 365-day duration the
-/// typical-weather rule's Feb 29 skip leaves 8,736 steps, and the bench's
-/// 8,760th step was past the configured end (RED at the base `de259c8e`'s
-/// own probe; the fix, the 366-day duration, is in the bench). The
+/// 8,760-step loop without meeting the run's end. At a 365-day duration the
+/// typical-weather rule's Feb 29 skip leaves 8,736 steps, so the bench
+/// configures a 366-day duration to hold all 8,760 leap-year steps. The
 /// non-leap-start case starts 2023-01-01, where the run year carries no
 /// Feb 29 to skip and the same 366-day duration holds the full 8,784
 /// steps: the witness steps every one of them. The suite runs the
 /// episodes' constructions and full step loops at suite cost (about two
-/// seconds), so the boundary can never again sit outside every test's
-/// reach.
+/// seconds), so the boundary stays covered by the regular test suite.
 #[test]
 fn bench_rl_episode_year_episode_steps_to_completion() {
     let dir = tempdir().expect("bench temp dir");
@@ -222,6 +218,52 @@ fn bench_rl_episode_year_episode_steps_to_completion() {
         dwelling
             .step()
             .unwrap_or_else(|err| panic!("the non-leap year episode's step {step} fails: {err}"));
+    }
+}
+
+/// The diagnostics_report bench's construction path: the shared cz4a
+/// parity fixture through `cz4a_config`, one `DwellingBlueprint` per arm
+/// (the parse the bench hoists outside the timed region), then
+/// `blueprint.build()` plus `engine.run_dwelling`, the exact calls each
+/// timed iteration makes. Both arms complete and write 1,440 CSV rows,
+/// with the diagnostics columns present only in the `with` arm; no
+/// wall-clock assertion.
+#[test]
+fn bench_diagnostics_report_blueprint_constructs_and_runs() {
+    let dir = tempdir().expect("bench temp dir");
+    let engine = SimulationEngine::new();
+    for (label, diagnostics) in [("without", false), ("with", true)] {
+        let output = dir.path().join(format!("bench-diagnostics-{label}.csv"));
+        let blueprint =
+            DwellingBlueprint::from_config(bench_common::cz4a_config(diagnostics, &output))
+                .unwrap_or_else(|e| {
+                    panic!("the diagnostics bench's {label} blueprint must construct: {e}")
+                });
+        let sim_config = blueprint.settings().sim_config.clone();
+        let mut dwelling = blueprint
+            .build()
+            .unwrap_or_else(|e| panic!("the diagnostics bench's {label} dwelling must build: {e}"));
+        engine
+            .run_dwelling(&mut dwelling, &sim_config)
+            .unwrap_or_else(|e| panic!("the diagnostics bench's {label} run must complete: {e}"));
+        let csv = std::fs::read_to_string(&output)
+            .unwrap_or_else(|e| panic!("the diagnostics bench's {label} CSV must exist: {e}"));
+        let mut rows = csv
+            .lines()
+            .filter(|line| !line.starts_with('#') && !line.trim().is_empty());
+        let header = rows
+            .next()
+            .unwrap_or_else(|| panic!("the diagnostics bench's {label} CSV needs a header"));
+        assert_eq!(
+            header.split(',').any(|column| column == "zone1_temp_c"),
+            diagnostics,
+            "the diagnostics bench's {label} arm must wire its diagnostics request"
+        );
+        assert_eq!(
+            rows.count(),
+            1_440,
+            "the diagnostics bench's {label} arm must run the full one-day fixture"
+        );
     }
 }
 
