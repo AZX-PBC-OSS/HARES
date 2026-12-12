@@ -35,6 +35,34 @@ _CLEAN_ACTION_CONFIG = {"Gas Furnace": ["heat_c"]}
 _REJECTED_ACTION_CONFIG = {"Gas Furnace": ["cool_c"]}
 
 
+def test_rl_package_imports_without_gymnasium() -> None:
+    """The optional dependency is absent, not merely unused by the caller."""
+    import subprocess
+    import sys
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+sys.modules["gymnasium"] = None
+import hares.rl as rl
+import hares.rl.gym_env as gym_env
+import hares.rl.vec_env as vec_env
+assert rl.DwellingGymEnv is gym_env.DwellingGymEnv
+assert rl.VecDwellingGymEnv is vec_env.VecDwellingGymEnv
+""",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    assert result.returncode == 0, result.stderr
+
+
 # ---------------------------------------------------------------------------
 # VecDwellingGymEnv -- the extension's batch_step
 # ---------------------------------------------------------------------------

@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     # The checker sees the real base class, parameterized by the env's
     # types (the observations, rewards and actions are float64 ndarrays);
     # at runtime the guarded import above decides.
+    from gymnasium.spaces import Space as _GymSpace
     from gymnasium.vector import VectorEnv as _GymVectorEnv
 
     _VectorEnvBase = _GymVectorEnv[np.ndarray, np.ndarray, np.ndarray]
@@ -184,6 +185,14 @@ class VecDwellingGymEnv(_VectorEnvBase):
     entrypoint is absent entirely); the three paths publish the same
     observations, rewards, dones, truncs and infos.
     """
+
+    num_envs: int
+    closed: bool
+    observation_space: _GymSpace[np.ndarray]
+    action_space: _GymSpace[np.ndarray]
+    single_observation_space: _GymSpace[np.ndarray]
+    single_action_space: _GymSpace[np.ndarray]
+
     def __init__(
         self,
         dwellings: Sequence[PyDwelling],
@@ -459,7 +468,7 @@ class VecDwellingGymEnv(_VectorEnvBase):
         seed: object = None,
         options: dict[str, Any] | None = None,
         mask: np.ndarray | None = None,
-    ):
+    ) -> tuple[np.ndarray, list[dict[str, Any]]]:
         """Reset the masked envs (every env by default) and return the batch's
         observations.
 
@@ -598,7 +607,9 @@ class VecDwellingGymEnv(_VectorEnvBase):
     # The infos slot is the documented divergence from the base class's
     # batch-dict shape: every row is one env's own dict, the shape the
     # extension's info contract publishes.
-    def step(self, actions: np.ndarray):  # pyright: ignore[reportIncompatibleMethodOverride]
+    def step(  # pyright: ignore[reportIncompatibleMethodOverride]
+        self, actions: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[dict[str, Any]]]:
         """Advance every dwelling one timestep.
 
         ``actions`` is the ``(n_envs, n_actions)`` float64 array, passed to

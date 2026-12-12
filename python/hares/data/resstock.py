@@ -37,7 +37,7 @@ if TYPE_CHECKING:
 
     from hares.data._cuttable_transport import Connections
 
-log = logging.getLogger(__name__)
+log: logging.Logger = logging.getLogger(__name__)
 
 _WEATHER_LOCK = threading.Lock()
 

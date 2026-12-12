@@ -35,7 +35,8 @@ if TYPE_CHECKING:
     # shape lives in hares._hares_types.
     from hares._hares_types import StepResult
 
-    _GYM_BASE = gym.Env
+    # The env's observations and actions are float64 ndarrays.
+    _GYM_BASE = gym.Env[np.ndarray, np.ndarray]
 else:
     try:
         import gymnasium as gym
@@ -539,6 +540,10 @@ class DwellingGymEnv(_GYM_BASE):
     other value, or an out-of-range integer, is refused before anything
     is touched.
     """
+
+    observation_space: spaces.Space[np.ndarray]
+    action_space: spaces.Space[np.ndarray]
+
     def __init__(
         self,
         config: GymDwellingConfig,
