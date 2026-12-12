@@ -361,6 +361,7 @@ fn lifecycle_battery() {
     let cfg = typed_alias_config(
         "Battery",
         BatteryConfig {
+            backed_buses: None,
             equipment_id: None,
             zone_id: None,
             capacity_j: 13.5 * 3.6e6,
@@ -1118,6 +1119,7 @@ fn typed_config_for_class(class: &str) -> EquipmentConfig {
         "Battery" => typed_alias_config(
             class,
             BatteryConfig {
+                backed_buses: None,
                 equipment_id: None,
                 zone_id: None,
                 capacity_j: 13.5 * 3.6e6,

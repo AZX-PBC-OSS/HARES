@@ -2365,6 +2365,20 @@ impl Equipment for Ev {
         Ok(())
     }
 
+    fn is_island_source_capable(&self) -> bool {
+        // A vehicle with a V2L or V2G leg can hold the home bus during an
+        // outage; a plain charging vehicle cannot.
+        self.v2l_enabled || self.v2g_enabled
+    }
+
+    fn supports_bidirectional_power(&self) -> bool {
+        // V2G (grid export) is the capability a sub-bus placement cannot
+        // model: a V2G-capable vehicle must island/feed the main bus under
+        // the dwelling's one V2G component. V2L (vehicle-to-load) only feeds
+        // the vehicle's own loads and is not a bus-export capability.
+        self.v2g_enabled
+    }
+
     fn island_source_available(&self) -> bool {
         // An EV plugged in at home and actually delivering V2L/V2G export is
         // a source that can hold the home bus energized during a utility

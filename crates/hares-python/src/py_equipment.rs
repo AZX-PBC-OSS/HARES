@@ -284,6 +284,7 @@ impl PyBattery {
     /// and dwelling attachment so both boundaries enforce identical invariants.
     pub(crate) fn to_battery_config(&self) -> hares_equipment::BatteryConfig {
         hares_equipment::BatteryConfig {
+            backed_buses: None,
             equipment_id: None,
             zone_id: None,
             capacity_j: self.capacity_j,

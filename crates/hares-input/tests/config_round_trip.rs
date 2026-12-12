@@ -479,6 +479,7 @@ fn sample_heat_pump_water_heater_config() -> HeatPumpWaterHeaterConfig {
 
 fn sample_battery_config() -> BatteryConfig {
     BatteryConfig {
+        backed_buses: None,
         equipment_id: Some(15),
         zone_id: Some(1),
         capacity_j: 48600000.0,

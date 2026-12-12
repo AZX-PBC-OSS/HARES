@@ -210,6 +210,7 @@ impl BatterySpec {
             self.label.to_string(),
             "Battery".to_string(),
             BatteryConfig {
+                backed_buses: None,
                 equipment_id: None,
                 zone_id: None,
                 capacity_j: self.capacity_j(),
@@ -743,6 +744,7 @@ mod tests {
         use chrono::TimeZone;
         // 48V LFP pack using ah_cell/v_cell derivation path: 50.4V / 3.2V = ~15.75 → 16S
         let cfg = BatteryConfig {
+            backed_buses: None,
             equipment_id: None,
             zone_id: None,
             capacity_j: 5.0 * 3.6e6,
@@ -1433,6 +1435,7 @@ mod tests {
                 spec.label.to_string(),
                 "Battery".to_string(),
                 BatteryConfig {
+                    backed_buses: None,
                     equipment_id: None,
                     zone_id: None,
                     capacity_j: spec.capacity_j(),

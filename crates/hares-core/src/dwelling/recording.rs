@@ -834,8 +834,14 @@ fn write_diagnostics_row(
         );
     }
     // The diagnostics CSV's reporting names convert once from SI here.
-    writer.write(diag.electrical_net_w, ports.electrical.net_active_w());
-    writer.write(diag.electrical_net_var, ports.electrical.reactive_power_var);
+    writer.write(
+        diag.electrical_net_w,
+        ports.electrical_totals().net_active_w(),
+    );
+    writer.write(
+        diag.electrical_net_var,
+        ports.electrical_totals().reactive_power_var,
+    );
     writer.write(diag.envelope.port_radiant_w, gains.port_radiant_w);
     writer.write(diag.envelope.port_shortwave_w, gains.port_shortwave_w);
     writer.write(diag.envelope.port_convective_w, gains.port_convective_w);

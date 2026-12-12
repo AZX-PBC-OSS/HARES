@@ -506,11 +506,12 @@ pub struct EquipmentConfig {
 
 /// Stamp `bus_id` onto every electrical port declaration in `ports`.
 ///
-/// Equipment call this from `init` after they build their ports so the
-/// declaration they gate and write through carries the configured bus.
-/// [`crate::Equipment::electrical_bus_id`] then reads the one declaration,
-/// keeping environment gating and port writes in sync. Inert when `ports`
-/// carries no electrical declaration.
+/// Equipment call this from `init` after they build their inherent ports so
+/// the configured input declaration carries the configured bus. A scoped
+/// source adds any distinct output declarations after this stamp.
+/// [`crate::Equipment::electrical_bus_id`] reads the first electrical
+/// declaration as that input. Inert when `ports` carries no electrical
+/// declaration.
 pub(crate) fn stamp_electrical_bus(ports: &mut [hares_types::PortDeclaration], bus_id: BusId) {
     for decl in ports.iter_mut() {
         if decl.port_type == hares_types::PortType::Electrical {

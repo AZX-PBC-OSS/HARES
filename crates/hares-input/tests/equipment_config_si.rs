@@ -155,6 +155,7 @@ fn full_pv_config() -> PvConfig {
 
 fn full_battery_config(bms_mode: Option<String>) -> BatteryConfig {
     BatteryConfig {
+        backed_buses: None,
         equipment_id: Some(1),
         zone_id: Some(1),
         capacity_j: 13.5 * 3.6e6,

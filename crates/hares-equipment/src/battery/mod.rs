@@ -16,11 +16,11 @@ use std::time::Duration;
 use hares_physics::zip::{PowerFactorCache, ResolvedZip, ZipLoad};
 use hares_types::telemetry_keys as tk;
 use hares_types::{
-    BatteryChemistry, BmsMode, ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows,
-    CoreOutput, CorePerformance, CoreState, DRLevel, ElectricPower, EndUse, EnvironmentState,
-    EquipmentDescriptor, EquipmentId, ExecutionStage, FuelType, GridExportRule, HaresError,
-    OperatingMode, PortContribution, PortDeclaration, PortSlots, Soc, Telemetry, TelemetryField,
-    TelemetrySlotCache, ThermalCategory, Warning, ZoneId, demand_response_command,
+    BatteryChemistry, BmsMode, BusId, ControlCapabilities, ControlSignal, CoreCapabilities,
+    CoreFlows, CoreOutput, CorePerformance, CoreState, DRLevel, ElectricPower, EndUse,
+    EnvironmentState, EquipmentDescriptor, EquipmentId, ExecutionStage, FuelType, GridExportRule,
+    HaresError, OperatingMode, PortContribution, PortDeclaration, PortSlots, Soc, Telemetry,
+    TelemetryField, TelemetrySlotCache, ThermalCategory, Warning, ZoneId, demand_response_command,
 };
 use serde::{Deserialize, Serialize};
 
@@ -472,6 +472,11 @@ pub struct Battery {
     /// `island_source_available` even when charged and dischargeable.
     grid_forming: bool,
 
+    /// The buses this battery backs during a utility outage, read from
+    /// `BatteryConfig::backed_buses`. `None` means every declared bus
+    /// (whole-home backup).
+    backed_buses: Option<Vec<hares_types::BusId>>,
+
     /// The DC-coupled PV harvest engine. `empty()` for an AC-coupled
     /// battery; stepping an empty model yields zero harvest.
     harvest: PvHarvestModel,
@@ -657,6 +662,7 @@ impl Battery {
             grid_export_rule: GridExportRule::Unrestricted,
             min_dwell_steps: 0,
             grid_forming: true,
+            backed_buses: None,
             harvest: PvHarvestModel::empty(),
             inverter_ac_limit_w: None,
             inverter_efficiency: DEFAULT_INVERTER_EFFICIENCY,
@@ -737,11 +743,32 @@ impl Battery {
         (actual_ac_power_w, ohmic_loss_w, terminal_v, current_a)
     }
 
+    /// The electrical bus whose energization governs this step's dispatch
+    /// and receives its AC contribution. Utility-up operation always uses
+    /// the configured input bus. During an outage an explicit output scope
+    /// selects a live backed bus, or the first scoped bus when none is live
+    /// so the source stays offline rather than dispatching into an
+    /// independently energized input component.
+    fn dispatch_bus_id(&self, env: &EnvironmentState) -> BusId {
+        let input_bus = self.electrical_bus_id();
+        if !env.grid.grid_outage() {
+            return input_bus;
+        }
+        let Some(scope) = self.backed_buses.as_deref() else {
+            return input_bus;
+        };
+        scope
+            .iter()
+            .copied()
+            .find(|&bus| env.grid.bus_energized(bus))
+            .unwrap_or_else(|| scope[0])
+    }
+
     /// The local net this step's dispatch balances: the coordinator's
     /// ZIP-adjusted net when the ephemeral payload supplies it, else the
     /// live port net (the legacy path). The coordinator's value keeps the
-    /// storage's local service at the premise's metered load scale instead
-    /// of the unscaled port accumulation.
+    /// storage's local service at the coupled premise or island component's
+    /// metered load scale instead of the unscaled port accumulation.
     fn effective_local_net_w(
         &self,
         ports: &PortSlots,
@@ -1319,6 +1346,7 @@ impl Battery {
         }
         self.min_dwell_steps = c.min_dwell_steps;
         self.grid_forming = c.grid_forming.unwrap_or(true);
+        self.backed_buses = c.backed_buses.clone();
 
         // The grid-code layer: built from the config's `der_1547` block.
         // The droop's per-unit base is the inverter's active-power rating
@@ -1489,7 +1517,8 @@ impl Battery {
         // them even when a later operation returns an error.
         let site_export_allowances = std::mem::take(&mut self.site_export_allowances);
         let net_load_w = self.effective_local_net_w(ports, site_export_allowances);
-        let bus_dead = !env.grid.bus_energized(self.electrical_bus_id());
+        let bus_id = self.dispatch_bus_id(env);
+        let bus_dead = !env.grid.bus_energized(bus_id);
         let period_idle = env.unavailable_periods.zeroes_battery();
         let grid_outage = env.grid.grid_outage();
         let anti_island = grid_outage && !self.grid_forming;
@@ -1660,7 +1689,6 @@ impl Battery {
         // the plan is re-solved offline (all harvest booked to curtailment);
         // an active droop reallocates in reverse priority.
         let mut der = DerTelemetry::default();
-        let bus_id = self.electrical_bus_id();
         match &mut self.der1547 {
             Some(controller) => {
                 let p_normal_w = plan.net_injection_w();
@@ -1719,9 +1747,9 @@ impl Battery {
                 };
             }
             None => {
-                let v = env.grid.bus_voltage_pu(self.electrical_bus_id());
+                let v = env.grid.bus_voltage_pu(bus_id);
                 let f = env.grid.frequency_hz;
-                let excursion = env.grid.bus_energized(self.electrical_bus_id())
+                let excursion = env.grid.bus_energized(bus_id)
                     && Der1547Controller::excursion_present(v, f, env.grid.nominal_frequency_hz);
                 if excursion && !self.der1547_unconfigured_in_excursion {
                     self.der1547_unconfigured_excursions += 1;
@@ -2008,7 +2036,7 @@ impl Battery {
         ports.accumulate(&PortContribution::Electrical {
             active_power_w: (port_power_w),
             reactive_power_var: clamped_q_var,
-            bus_id: self.electrical_bus_id(),
+            bus_id: self.dispatch_bus_id(env),
             switchover_unserved_w: 0.0,
         })?;
 
@@ -2350,8 +2378,9 @@ impl Equipment for Battery {
         // seeing this availability. Only physical bus loss or anti-islanding
         // removes PV availability; an HPXML unavailable period idles only the
         // battery pack while integrated PV keeps running.
-        let offline = !env.grid.bus_energized(self.electrical_bus_id())
-            || (env.grid.grid_outage() && !self.grid_forming);
+        let bus_id = self.dispatch_bus_id(env);
+        let offline =
+            !env.grid.bus_energized(bus_id) || (env.grid.grid_outage() && !self.grid_forming);
         self.prepared_pv_availability_w = Some(if offline {
             0.0
         } else {
@@ -2449,12 +2478,46 @@ impl Equipment for Battery {
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
         self.warnings.clear();
         self.init_typed(config, env)?;
+        // Reinitialization replaces prior output declarations rather than
+        // accumulating them beside the single configured input declaration.
+        let mut input_seen = false;
+        self.ports.retain(|decl| {
+            if decl.port_type != hares_types::PortType::Electrical {
+                true
+            } else if input_seen {
+                false
+            } else {
+                input_seen = true;
+                true
+            }
+        });
         crate::config::stamp_electrical_bus(&mut self.ports, config.electrical_bus_id);
+        if let Some(scope) = &self.backed_buses {
+            for &bus in scope {
+                if !bus.is_main()
+                    && bus != config.electrical_bus_id
+                    && !self
+                        .ports
+                        .iter()
+                        .any(|port| port.electrical_bus_id == Some(bus))
+                {
+                    self.ports.push(PortDeclaration::electrical_on_bus(bus));
+                }
+            }
+        }
         Ok(())
     }
 
     fn drain_warnings(&mut self, out: &mut Vec<Warning>) {
         out.append(&mut self.warnings);
+    }
+
+    fn backed_buses(&self) -> Option<&[hares_types::BusId]> {
+        self.backed_buses.as_deref()
+    }
+
+    fn is_island_source_capable(&self) -> bool {
+        self.grid_forming
     }
 
     fn island_source_available(&self) -> bool {
@@ -2516,6 +2579,7 @@ impl Equipment for Battery {
         // by this step rather than becoming a persistent device limit.
         let site_export_allowances = std::mem::take(&mut self.site_export_allowances);
         let net_load_w = self.effective_local_net_w(ports, site_export_allowances);
+        let bus_id = self.dispatch_bus_id(env);
 
         // Grid outage with a de-energized bus: the battery can neither charge
         // (nothing on the bus to charge from) nor dispatch (nothing to
@@ -2527,7 +2591,7 @@ impl Equipment for Battery {
         // Standby electronics and the cell heater lose their supply too
         // (gated below). During islanded operation the bus is energized and
         // dispatch proceeds normally. See docs/outage-behavior.md.
-        let bus_dead = !env.grid.bus_energized(self.electrical_bus_id());
+        let bus_dead = !env.grid.bus_energized(bus_id);
 
         // An unavailable period zeroing the battery's rows (`Power Outage`:
         // `battery_charging` and `battery_discharging`) leaves the battery
@@ -2621,7 +2685,6 @@ impl Equipment for Battery {
         // convention that leaves the battery idle for the step whatever
         // the bus.
         let dispatch_live = self.grid_connected && !bus_dead && !period_idle;
-        let bus_id = self.electrical_bus_id();
         match &mut self.der1547 {
             Some(controller) => {
                 let outcome = controller.step(
@@ -2665,9 +2728,9 @@ impl Equipment for Battery {
                 };
             }
             None => {
-                let v = env.grid.bus_voltage_pu(self.electrical_bus_id());
+                let v = env.grid.bus_voltage_pu(bus_id);
                 let f = env.grid.frequency_hz;
-                let excursion = env.grid.bus_energized(self.electrical_bus_id())
+                let excursion = env.grid.bus_energized(bus_id)
                     && Der1547Controller::excursion_present(v, f, env.grid.nominal_frequency_hz);
                 if excursion && !self.der1547_unconfigured_in_excursion {
                     self.der1547_unconfigured_excursions += 1;
@@ -3660,6 +3723,7 @@ mod tests {
 
     fn battery_config(overrides: &[(&str, f64)]) -> EquipmentConfig {
         let mut cfg = BatteryConfig {
+            backed_buses: None,
             der_1547: None,
             equipment_id: None,
             zone_id: None,
@@ -3738,6 +3802,7 @@ mod tests {
 
     fn typed_battery_config(chemistry: Option<&str>, bms_mode: Option<BmsMode>) -> EquipmentConfig {
         let cfg = BatteryConfig {
+            backed_buses: None,
             der_1547: None,
             equipment_id: None,
             zone_id: None,
@@ -3798,6 +3863,7 @@ mod tests {
 
     fn battery_config_fields() -> BatteryConfig {
         BatteryConfig {
+            backed_buses: None,
             der_1547: None,
             equipment_id: None,
             zone_id: None,
@@ -3845,6 +3911,7 @@ mod tests {
         settings: Option<crate::der1547::Der1547Settings>,
     ) -> EquipmentConfig {
         let cfg = BatteryConfig {
+            backed_buses: None,
             der_1547: settings,
             ..battery_config_fields()
         };
@@ -4286,6 +4353,7 @@ mod tests {
         // of it must stop at the limit, not the 5000 W rating (0.4 pu
         // anchor + 0.154667 pu ramp capped at 0.4 pu).
         let cfg = BatteryConfig {
+            backed_buses: None,
             der_1547: Some(cat2_settings()),
             export_limit_w: Some(2000.0),
             ..battery_config_fields()
@@ -4339,6 +4407,7 @@ mod tests {
         // of the rating. The port carries the charge plus the 10 W
         // standby draw.
         let cfg = BatteryConfig {
+            backed_buses: None,
             der_1547: Some(cat2_settings()),
             import_limit_w: Some(500.0),
             ..battery_config_fields()
@@ -4413,6 +4482,7 @@ mod tests {
             "Test Battery".to_string(),
             "Battery".to_string(),
             BatteryConfig {
+                backed_buses: None,
                 der_1547: Some(cat2_settings()),
                 ..battery_config_fields()
             },
@@ -5857,6 +5927,7 @@ mod tests {
             "Test Battery".to_string(),
             "Battery".to_string(),
             BatteryConfig {
+                backed_buses: None,
                 der_1547: None,
                 heater_power_w: Some(500.0),
                 heater_threshold_c: Some(5.0),
@@ -6142,6 +6213,7 @@ mod tests {
                 "TestBat".to_string(),
                 "Battery".to_string(),
                 BatteryConfig {
+                    backed_buses: None,
                     der_1547: None,
                     standby_power_w: Some(0.0),
                     self_discharge_pct_per_day: Some(0.0),
@@ -6241,6 +6313,7 @@ mod tests {
                 "TestBat".to_string(),
                 "Battery".to_string(),
                 BatteryConfig {
+                    backed_buses: None,
                     der_1547: None,
                     capacity_j,
                     standby_power_w: Some(0.0),
@@ -6450,6 +6523,7 @@ mod tests {
             "Test Battery".to_string(),
             "Battery".to_string(),
             BatteryConfig {
+                backed_buses: None,
                 der_1547: None,
                 standby_power_w: Some(0.0),
                 initial_soc: Some(0.5),
@@ -9634,6 +9708,7 @@ mod tests {
     #[test]
     fn charging_baseline_q_positive_absorbing() {
         let cfg = BatteryConfig {
+            backed_buses: None,
             der_1547: None,
             equipment_id: None,
             zone_id: None,
@@ -9711,6 +9786,7 @@ mod tests {
     #[test]
     fn discharging_baseline_q_negative_supplying() {
         let cfg = BatteryConfig {
+            backed_buses: None,
             der_1547: None,
             equipment_id: None,
             zone_id: None,
@@ -9788,6 +9864,7 @@ mod tests {
     #[test]
     fn reactive_setpoint_overrides_baseline_q() {
         let cfg = BatteryConfig {
+            backed_buses: None,
             der_1547: None,
             equipment_id: None,
             zone_id: None,
@@ -9857,6 +9934,7 @@ mod tests {
     #[test]
     fn reactive_setpoint_zero_forces_q_zero_over_pf_baseline() {
         let cfg = BatteryConfig {
+            backed_buses: None,
             der_1547: None,
             equipment_id: None,
             zone_id: None,
@@ -10041,6 +10119,7 @@ mod tests {
     #[test]
     fn kva_clamp_curtails_reactive_not_active_power() {
         let cfg = BatteryConfig {
+            backed_buses: None,
             der_1547: None,
             equipment_id: None,
             zone_id: None,
@@ -10127,6 +10206,7 @@ mod tests {
     #[test]
     fn kva_clamp_reduces_q_to_inverter_limit() {
         let cfg = BatteryConfig {
+            backed_buses: None,
             der_1547: None,
             equipment_id: None,
             zone_id: None,
@@ -10273,6 +10353,7 @@ mod tests {
                     "Test Battery".to_string(),
                     "Battery".to_string(),
                     BatteryConfig {
+                        backed_buses: None,
                         der_1547: None,
                         equipment_id: None,
                         zone_id: None,
@@ -10548,6 +10629,7 @@ mod tests {
             "Test Battery".to_string(),
             "Battery".to_string(),
             BatteryConfig {
+                backed_buses: None,
                 der_1547: None,
                 heater_power_w: Some(900.0),
                 ..battery_config(&[])

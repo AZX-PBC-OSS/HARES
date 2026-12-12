@@ -79,6 +79,7 @@ fn build_islanded_dwelling(tag: &str) -> Dwelling {
         .expect("add_equipment must succeed");
 
     let cfg = BatteryConfig {
+        backed_buses: None,
         equipment_id: None,
         zone_id: None,
         capacity_j: 10.0 * 3.6e6,

@@ -1,0 +1,1209 @@
+//! Integration tests for electrical sub-buses: a dwelling whose loads and
+//! sources are wired to non-main `BusId`s behind an inline source (a UPS or
+//! portable power station).
+//!
+//! The tests drive the real `Dwelling` assembly and stepping: a multi-bus
+//! dwelling accounts for every bus in its premise totals, a utility outage
+//! drops the unbacked main bus while a backed sub-bus keeps serving its
+//! load, the island imbalance is summed per live component so a dead bus
+//! never contaminates a live one and disjoint islands never cancel, and the
+//! roster-frozen topology fails closed on a shape the model cannot
+//! represent.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+
+use hares_core::Dwelling;
+use hares_equipment::battery::Battery;
+use hares_equipment::config::ConfigValue;
+use hares_equipment::scheduled_load::ScheduledLoad;
+use hares_equipment::{BatteryConfig, Equipment, EquipmentConfig};
+use hares_types::{BusId, ControlSignal, EndUse};
+
+fn write_minimal_toml(path: &Path) {
+    let content = r#"building_id = 9411
+
+[simulation]
+start_time = "2024-06-15T12:00:00Z"
+time_res = 60
+duration = 1800
+output_chunk_size = 1000
+master_seed = 0
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 120.0
+
+[materials]
+wall_r_value_m2_k_w = 2.8
+
+[hvac]
+equipment_name = "none"
+
+[weather]
+outdoor_temp_c = 20.0
+dew_point_c = 10.0
+rel_humidity_pct = 50.0
+pressure_kpa = 101.325
+
+[infiltration]
+ach = 0.0
+
+[schedule]
+occupancy = 0.0
+"#;
+    fs::write(path, content).expect("failed to write synthetic TOML");
+}
+
+/// A dwelling with no equipment, ready for the caller's roster.
+fn empty_dwelling(tag: &str) -> Dwelling {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let toml_path = dir.path().join(format!("{tag}.toml"));
+    write_minimal_toml(&toml_path);
+    Dwelling::from_toml_config(&toml_path).expect("build dwelling")
+}
+
+/// A constant-power scheduled load of `watts` on `bus`.
+fn add_load(dwelling: &mut Dwelling, name: &str, watts: f64, bus: BusId) {
+    let env = dwelling.latest_env().clone();
+    let mut raw: HashMap<String, ConfigValue> = HashMap::new();
+    raw.insert("power_schedule_source".to_string(), "constant".into());
+    raw.insert("power_constant_w".to_string(), watts.into());
+    raw.insert("sensible_gain_fraction".to_string(), 0.5.into());
+    raw.insert("zone_id".to_string(), 1.0.into());
+    let mut config = EquipmentConfig::raw(name.to_string(), "ScheduledLoad".to_string(), raw);
+    config.electrical_bus_id = bus;
+    let mut eq = ScheduledLoad::new(config.clone(), EndUse::LIGHTING, "ScheduledLoad");
+    eq.init(&config, &env).expect("init ScheduledLoad");
+    dwelling
+        .add_equipment(Box::new(eq))
+        .expect("add_equipment must succeed");
+}
+
+/// A battery on `bus` with the given discharge limit and `backed_buses`
+/// scope, at `initial_soc`.
+fn add_battery(
+    dwelling: &mut Dwelling,
+    name: &str,
+    bus: BusId,
+    backed_buses: Option<Vec<BusId>>,
+    max_discharge_w: f64,
+    initial_soc: f64,
+    bms_mode: Option<&str>,
+) {
+    let cfg = battery_config(backed_buses, max_discharge_w, initial_soc, bms_mode);
+    let mut config =
+        EquipmentConfig::from_typed(name.to_string(), "Battery".to_string(), cfg).unwrap();
+    config.electrical_bus_id = bus;
+    let env = dwelling.latest_env().clone();
+    let mut bat = Battery::new(config.clone());
+    bat.init(&config, &env).expect("init Battery");
+    dwelling
+        .add_equipment(Box::new(bat))
+        .expect("add_equipment must succeed");
+}
+
+/// A real standalone PV array on MAIN, initialized with its irradiance
+/// surface present before the roster registers it.
+fn add_main_pv(dwelling: &mut Dwelling, name: &str, capacity_w: f64) {
+    let typed: hares_equipment::PvConfig = serde_json::from_value(serde_json::json!({
+        "capacity_w": capacity_w,
+        "tilt_deg": 30.0,
+        "azimuth_deg": 180.0
+    }))
+    .expect("PV config");
+    let config = EquipmentConfig::from_typed(name.to_string(), "PV".to_string(), typed)
+        .expect("typed PV config");
+    let surface_id = config
+        .require_typed::<hares_equipment::PvConfig>("PV")
+        .expect("read PV config")
+        .array_orientations(name)
+        .expect("PV orientation")[0]
+        .surface_id;
+    let mut env = dwelling.latest_env().clone();
+    env.weather
+        .solar_irradiance
+        .push(hares_types::SurfaceIrradiance {
+            surface_id,
+            direct_w_m2: 0.0,
+            diffuse_w_m2: 0.0,
+            reflected_w_m2: 0.0,
+            angle_of_incidence_rad: 0.0,
+        });
+    let mut pv = hares_equipment::pv::PV::new(config.clone());
+    pv.init(&config, &env).expect("init PV");
+    dwelling.add_equipment(Box::new(pv)).expect("add PV");
+}
+
+/// A real DC-coupled hybrid on MAIN with a declared PV array.
+fn add_main_hybrid(dwelling: &mut Dwelling, name: &str, capacity_w: f64) {
+    let mut cfg = battery_config(Some(vec![BusId::MAIN]), 5000.0, 0.95, None);
+    cfg.dc_pv = Some(
+        serde_json::from_value(serde_json::json!({
+            "capacity_w": capacity_w,
+            "tilt_deg": 30.0,
+            "azimuth_deg": 180.0
+        }))
+        .expect("DC PV config"),
+    );
+    cfg.inverter_ac_limit_w = Some(5000.0);
+    let orientations = cfg
+        .dc_pv
+        .as_ref()
+        .expect("hybrid array")
+        .as_harvest_spec()
+        .irradiance_orientations(name)
+        .expect("hybrid orientations");
+    let config = EquipmentConfig::from_typed(name.to_string(), "Battery".to_string(), cfg).unwrap();
+    let mut env = dwelling.latest_env().clone();
+    for orientation in orientations {
+        env.weather
+            .solar_irradiance
+            .push(hares_types::SurfaceIrradiance {
+                surface_id: orientation.surface_id,
+                direct_w_m2: 0.0,
+                diffuse_w_m2: 0.0,
+                reflected_w_m2: 0.0,
+                angle_of_incidence_rad: 0.0,
+            });
+    }
+    let mut hybrid = Battery::new(config.clone());
+    hybrid.init(&config, &env).expect("init hybrid");
+    dwelling
+        .add_equipment(Box::new(hybrid))
+        .expect("add hybrid");
+}
+
+/// Give every registered envelope and equipment surface a 1000 W/m2 direct
+/// irradiance row, repeated every step.
+fn set_full_sun(dwelling: &mut Dwelling) {
+    let row: Vec<_> = dwelling
+        .environment
+        .surface_geometry()
+        .iter()
+        .map(|surface| hares_types::SurfaceIrradiance {
+            surface_id: surface.surface_id,
+            direct_w_m2: 1000.0,
+            diffuse_w_m2: 0.0,
+            reflected_w_m2: 0.0,
+            angle_of_incidence_rad: 0.0,
+        })
+        .collect();
+    dwelling
+        .environment
+        .set_solar_override(vec![row])
+        .expect("full-sun override");
+}
+
+/// The test battery config, with only the scenario-relevant fields varied.
+fn battery_config(
+    backed_buses: Option<Vec<BusId>>,
+    max_discharge_w: f64,
+    initial_soc: f64,
+    bms_mode: Option<&str>,
+) -> BatteryConfig {
+    BatteryConfig {
+        backed_buses,
+        equipment_id: None,
+        zone_id: None,
+        capacity_j: 10.0 * 3.6e6,
+        max_charge_w: 5000.0,
+        max_discharge_w,
+        n_series: None,
+        n_parallel: None,
+        ah_cell: None,
+        v_cell: None,
+        cell_resistance_ohm: None,
+        pack_voltage_v: None,
+        chemistry: None,
+        standby_power_w: Some(0.0),
+        self_discharge_pct_per_day: None,
+        min_soc: Some(0.1),
+        max_soc: None,
+        initial_soc: Some(initial_soc),
+        initial_cell_temp_c: None,
+        import_limit_w: None,
+        export_limit_w: None,
+        dc_pv: None,
+        inverter_ac_limit_w: None,
+        dc_dc_efficiency: None,
+        heater_power_w: None,
+        heater_threshold_c: None,
+        min_discharge_temp_c: None,
+        full_power_temp_c: None,
+        min_charge_temp_c: None,
+        cell_thermal_mass_j_per_k: None,
+        cell_ua_w_per_k: None,
+        inverter_efficiency: None,
+        charge_efficiency: None,
+        discharge_efficiency: None,
+        bms_mode: bms_mode.map(str::to_string),
+        grid_export_rule: None,
+        power_factor: None,
+        inverter_capacity_va: None,
+        grid_forming: None,
+        min_dwell_steps: 0,
+        der_1547: None,
+    }
+}
+
+/// A caller-supplied automatic controller for `battery_name`.
+fn automatic_bms(battery_name: &str) -> hares_core::actors::BatteryManagementActor {
+    hares_core::actors::BatteryManagementActor::new(
+        battery_name,
+        hares_core::actors::BmsParams {
+            bms_mode: hares_types::BmsMode::SelfConsumption {
+                min_soc: 0.1,
+                max_soc: 0.9,
+                solar_only_charging: false,
+                surplus_deadband_w: 0.0,
+            },
+            grid_export_rule: hares_types::GridExportRule::Unrestricted,
+            max_charge_w: 5000.0,
+            max_discharge_w: 5000.0,
+            price_schedule: None,
+            steps_per_day: 96,
+            min_dwell_steps: 0,
+        },
+    )
+}
+
+/// The dwelling's per-bus telemetry entry for `bus`, if present.
+fn bus_entry(dwelling: &Dwelling, bus: BusId) -> hares_core::telemetry::BusTelemetry {
+    dwelling
+        .telemetry()
+        .expect("telemetry")
+        .bus_telemetry
+        .into_iter()
+        .find(|entry| entry.bus_id == bus)
+        .unwrap_or_else(|| panic!("no telemetry entry for {bus}"))
+}
+
+/// The summed scheduled-load power the equipment actually delivered this
+/// step (W), read through the public telemetry surface.
+fn delivered_load_w(dwelling: &Dwelling, name: &str) -> f64 {
+    let telemetry = dwelling.telemetry().expect("telemetry");
+    let idx = telemetry
+        .equipment_names
+        .iter()
+        .position(|n| n == name)
+        .unwrap_or_else(|| panic!("equipment '{name}' not found"));
+    telemetry.equipment_power_w[idx]
+}
+
+// ---------------------------------------------------------------------------
+// Utility-up accounting
+// ---------------------------------------------------------------------------
+
+/// With the utility up, loads on the main bus and a sub-bus both flow: the
+/// premise total and grid interchange include both, and the telemetry
+/// consistency check passes over the whole premise.
+#[test]
+fn utility_up_accounts_for_main_and_sub_bus_loads() {
+    let mut dwelling = empty_dwelling("multi-bus-up");
+    add_load(&mut dwelling, "MainLoad", 1000.0, BusId::MAIN);
+    add_load(&mut dwelling, "SubLoad", 500.0, BusId(1));
+    add_battery(
+        &mut dwelling,
+        "SubBattery",
+        BusId(1),
+        Some(vec![BusId(1)]),
+        5000.0,
+        0.6,
+        None,
+    );
+    // Hold the inline battery idle so the utility-up total is the two loads
+    // alone; without a bypass model the coordinated pipeline would otherwise
+    // have the battery self-consume the sub-bus load.
+    dwelling.apply_control(
+        "SubBattery",
+        ControlSignal::PowerSetpoint {
+            active_power_w: 0.0,
+            reactive_power_var: None,
+            min_soc: None,
+            max_soc: None,
+        },
+    );
+
+    dwelling.step().expect("nominal step");
+    let telem = dwelling.telemetry().expect("telemetry");
+    assert!(
+        (telem.total_power_w - 1500.0).abs() < 10.0,
+        "premise total must include both buses, got {} W",
+        telem.total_power_w
+    );
+    assert!(
+        (telem.grid_interchange_w - 1500.0).abs() < 10.0,
+        "grid interchange must include both buses, got {} W",
+        telem.grid_interchange_w
+    );
+    assert!(!telem.islanded, "the utility is up");
+
+    // Both bus entries report the utility voltage.
+    assert_eq!(bus_entry(&dwelling, BusId::MAIN).voltage_pu, 1.0);
+    assert_eq!(bus_entry(&dwelling, BusId(1)).voltage_pu, 1.0);
+    assert!(bus_entry(&dwelling, BusId(1)).energized);
+}
+
+// ---------------------------------------------------------------------------
+// Utility outage
+// ---------------------------------------------------------------------------
+
+/// A utility outage drops the unbacked main bus to zero while the backed
+/// sub-bus keeps serving its load from the inline battery. The published
+/// grid interchange is exactly zero, the dwelling reports islanded, and the
+/// main bus voltage is zero while the sub-bus stays energized.
+#[test]
+fn outage_keeps_backed_sub_bus_serving_its_load() {
+    let mut dwelling = empty_dwelling("multi-bus-outage");
+    add_load(&mut dwelling, "MainLoad", 1000.0, BusId::MAIN);
+    add_load(&mut dwelling, "SubLoad", 500.0, BusId(1));
+    add_battery(
+        &mut dwelling,
+        "SubBattery",
+        BusId(1),
+        Some(vec![BusId(1)]),
+        5000.0,
+        0.6,
+        None,
+    );
+
+    dwelling.step().expect("nominal step");
+    dwelling
+        .set_grid_voltage(0.0)
+        .expect("the override is in contract");
+    // The outage's first step is the dead-bus step (the island's one-step
+    // formation lag).
+    dwelling.step().expect("outage first step");
+    // The second step forms the sub-bus island.
+    dwelling.step().expect("sub-bus island formation");
+
+    let telem = dwelling.telemetry().expect("telemetry");
+    assert!(telem.islanded, "the sub-bus island reports islanded");
+    assert_eq!(telem.grid_interchange_w, 0.0, "an island has no grid flow");
+    assert_eq!(
+        telem.bus_voltage_pu, 0.0,
+        "the unbacked main bus is dead; bus_voltage_pu stays MAIN"
+    );
+
+    let main = bus_entry(&dwelling, BusId::MAIN);
+    assert!(!main.energized, "the main bus is dead");
+    assert_eq!(main.voltage_pu, 0.0);
+    let sub = bus_entry(&dwelling, BusId(1));
+    assert!(sub.energized, "the backed sub-bus stays energized");
+    assert!(sub.islanded, "the sub-bus is islanded");
+    assert_eq!(sub.voltage_pu, 1.0);
+
+    assert!(
+        delivered_load_w(&dwelling, "SubLoad") > 1.0,
+        "the backed sub-bus serves its load, got {} W",
+        delivered_load_w(&dwelling, "SubLoad")
+    );
+    assert_eq!(
+        delivered_load_w(&dwelling, "MainLoad"),
+        0.0,
+        "the dead main bus force-offs its load"
+    );
+
+    dwelling.apply_control(
+        "SubBattery",
+        ControlSignal::PowerSetpoint {
+            active_power_w: 0.0,
+            reactive_power_var: None,
+            min_soc: None,
+            max_soc: None,
+        },
+    );
+    dwelling
+        .set_grid_voltage(1.0)
+        .expect("restore utility voltage");
+    dwelling.step().expect("utility restoration step");
+    let restored = dwelling.telemetry().expect("telemetry");
+    assert!(
+        !restored.islanded,
+        "utility restoration closes every island"
+    );
+    assert_eq!(restored.island_unserved_w, 0.0);
+    assert_eq!(restored.island_excess_w, 0.0);
+    assert!(bus_entry(&dwelling, BusId::MAIN).energized);
+    assert!(bus_entry(&dwelling, BusId(1)).energized);
+    assert!(!bus_entry(&dwelling, BusId(1)).islanded);
+    assert!(delivered_load_w(&dwelling, "MainLoad") > 1.0);
+    assert!(
+        (restored.grid_interchange_w - 1500.0).abs() < 1e-6,
+        "the restored PCC meters both buses again, got {} W",
+        restored.grid_interchange_w
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Per-component island balance
+// ---------------------------------------------------------------------------
+
+/// The main bus is dead and the sub-bus is live: the sub-bus's imbalance is
+/// reported, not cancelled against the dead main bus.
+#[test]
+fn dead_main_does_not_contaminate_live_sub_bus_island() {
+    let mut dwelling = empty_dwelling("dead-main-isolation");
+    add_load(&mut dwelling, "MainLoad", 1000.0, BusId::MAIN);
+    // The sub-bus load exceeds the battery's discharge limit, so the live
+    // island reports the shortfall.
+    add_load(&mut dwelling, "SubLoad", 600.0, BusId(1));
+    add_battery(
+        &mut dwelling,
+        "SubBattery",
+        BusId(1),
+        Some(vec![BusId(1)]),
+        100.0,
+        0.6,
+        None,
+    );
+
+    dwelling.step().expect("nominal step");
+    dwelling
+        .set_grid_voltage(0.0)
+        .expect("the override is in contract");
+    dwelling.step().expect("outage first step");
+    dwelling.step().expect("sub-bus island formation");
+
+    let telem = dwelling.telemetry().expect("telemetry");
+    assert!(telem.islanded);
+    assert!(
+        (telem.island_unserved_w - 500.0).abs() < 10.0,
+        "the live sub-bus reports its 500 W shortfall, got {} W",
+        telem.island_unserved_w
+    );
+    assert_eq!(
+        telem.island_excess_w, 0.0,
+        "the dead main bus contributes no excess"
+    );
+}
+
+/// Two disjoint live sub-bus islands: one short 500 W, one long 300 W. The
+/// totals sum the components without cancellation.
+#[test]
+fn disjoint_live_components_do_not_cancel() {
+    let mut dwelling = empty_dwelling("disjoint-islands");
+    // BusId(1): a 600 W load behind a 100 W battery, a 500 W shortfall.
+    add_load(&mut dwelling, "SubLoad1", 600.0, BusId(1));
+    add_battery(
+        &mut dwelling,
+        "SubBattery1",
+        BusId(1),
+        Some(vec![BusId(1)]),
+        100.0,
+        0.6,
+        None,
+    );
+    // BusId(2): no load, a battery commanded to discharge 300 W, so the
+    // island runs a 300 W surplus.
+    add_battery(
+        &mut dwelling,
+        "SubBattery2",
+        BusId(2),
+        Some(vec![BusId(2)]),
+        5000.0,
+        0.6,
+        None,
+    );
+    dwelling.apply_control(
+        "SubBattery2",
+        ControlSignal::PowerSetpoint {
+            active_power_w: -300.0,
+            reactive_power_var: None,
+            min_soc: None,
+            max_soc: None,
+        },
+    );
+
+    dwelling.step().expect("nominal step");
+    dwelling
+        .set_grid_voltage(0.0)
+        .expect("the override is in contract");
+    dwelling.step().expect("outage first step");
+    dwelling.step().expect("island formation");
+
+    let telem = dwelling.telemetry().expect("telemetry");
+    assert!(telem.islanded, "both sub-bus islands are live");
+    assert!(
+        (telem.island_unserved_w - 500.0).abs() < 10.0,
+        "the short island reports 500 W, got {} W",
+        telem.island_unserved_w
+    );
+    assert!(
+        (telem.island_excess_w - 300.0).abs() < 10.0,
+        "the long island reports 300 W excess (uncancelled), got {} W",
+        telem.island_excess_w
+    );
+}
+
+/// Standalone solar on a live MAIN component cannot use a separate short
+/// sub-bus island as demand. The shortfall remains attributed to the sub-bus
+/// and MAIN does not accumulate phantom excess.
+#[test]
+fn standalone_pv_does_not_serve_a_separate_island() {
+    let mut dwelling = empty_dwelling("standalone-pv-component-isolation");
+    add_load(&mut dwelling, "SubLoad", 600.0, BusId(1));
+    add_battery(
+        &mut dwelling,
+        "MainBattery",
+        BusId::MAIN,
+        Some(vec![BusId::MAIN]),
+        5000.0,
+        0.95,
+        None,
+    );
+    add_battery(
+        &mut dwelling,
+        "SubBattery",
+        BusId(1),
+        Some(vec![BusId(1)]),
+        100.0,
+        0.6,
+        None,
+    );
+    add_main_pv(&mut dwelling, "MainPV", 1000.0);
+    set_full_sun(&mut dwelling);
+
+    dwelling.step().expect("nominal step");
+    dwelling
+        .set_grid_voltage(0.0)
+        .expect("the override is in contract");
+    dwelling.step().expect("outage first step");
+    dwelling.step().expect("island formation");
+
+    let telem = dwelling.telemetry().expect("telemetry");
+    assert!(
+        (telem.island_unserved_w - 500.0).abs() < 10.0,
+        "MAIN solar must not cover the sub-bus shortfall, got {} W",
+        telem.island_unserved_w
+    );
+    assert!(
+        telem.island_excess_w.abs() < 1e-6,
+        "MAIN solar must not create cross-component excess, got {} W",
+        telem.island_excess_w
+    );
+    let pv = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "MainPV")
+        .expect("MAIN PV");
+    assert!(pv.telemetry().get("irradiance_w_m2").unwrap_or(0.0) > 0.0);
+    assert_eq!(pv.telemetry().get("ac_power_kw"), Some(0.0));
+}
+
+/// A hybrid's DC solar remains inside its own component: with a full pack
+/// and no MAIN load, it cannot serve the separate short sub-bus island or
+/// create MAIN-side excess.
+#[test]
+fn hybrid_pv_does_not_serve_a_separate_island() {
+    let mut dwelling = empty_dwelling("hybrid-pv-component-isolation");
+    add_load(&mut dwelling, "SubLoad", 600.0, BusId(1));
+    add_main_hybrid(&mut dwelling, "MainHybrid", 1000.0);
+    add_battery(
+        &mut dwelling,
+        "SubBattery",
+        BusId(1),
+        Some(vec![BusId(1)]),
+        100.0,
+        0.6,
+        None,
+    );
+    set_full_sun(&mut dwelling);
+
+    dwelling.step().expect("nominal step");
+    dwelling
+        .set_grid_voltage(0.0)
+        .expect("the override is in contract");
+    dwelling.step().expect("outage first step");
+    dwelling.step().expect("island formation");
+
+    let telem = dwelling.telemetry().expect("telemetry");
+    assert!(
+        (telem.island_unserved_w - 500.0).abs() < 10.0,
+        "MAIN hybrid solar must not cover the sub-bus shortfall, got {} W",
+        telem.island_unserved_w
+    );
+    assert!(
+        telem.island_excess_w.abs() < 1e-6,
+        "MAIN hybrid solar must not create cross-component excess, got {} W",
+        telem.island_excess_w
+    );
+    let hybrid = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "MainHybrid")
+        .expect("MAIN hybrid");
+    assert!(hybrid.telemetry().get("dc_available_kw").unwrap_or(0.0) > 0.0);
+    assert_eq!(hybrid.telemetry().get("pv_to_load_kw"), Some(0.0));
+}
+
+/// An upstream source on the dead main bus backs only the sub-bus. Its
+/// discharge belongs to the live output component even though its own input
+/// bus is dead, so a fully served sub-bus reports no unserved load.
+#[test]
+fn upstream_source_power_counts_toward_its_backed_sub_bus() {
+    let mut dwelling = empty_dwelling("upstream-backed-sub-bus");
+    add_load(&mut dwelling, "MainLoad", 1000.0, BusId::MAIN);
+    add_load(&mut dwelling, "SubLoad", 500.0, BusId(1));
+    add_battery(
+        &mut dwelling,
+        "UpstreamBattery",
+        BusId::MAIN,
+        Some(vec![BusId(1)]),
+        5000.0,
+        0.6,
+        None,
+    );
+
+    dwelling.step().expect("nominal step");
+    dwelling
+        .set_grid_voltage(0.0)
+        .expect("the override is in contract");
+    dwelling.step().expect("outage first step");
+    dwelling.step().expect("sub-bus island formation");
+
+    let telem = dwelling.telemetry().expect("telemetry");
+    assert!(bus_entry(&dwelling, BusId(1)).energized);
+    assert!(!bus_entry(&dwelling, BusId::MAIN).energized);
+    assert!(
+        delivered_load_w(&dwelling, "SubLoad") > 1.0,
+        "the upstream battery serves the backed load"
+    );
+    assert!(
+        telem.island_unserved_w.abs() < 1e-6,
+        "the served output component must not report unserved load, got {} W",
+        telem.island_unserved_w
+    );
+    assert!(
+        telem.island_excess_w.abs() < 1e-6,
+        "the balanced output component must not report excess, got {} W",
+        telem.island_excess_w
+    );
+}
+
+/// With separate live main and sub-bus components, upstream source power is
+/// attributed exactly once: it neither inflates the main component's excess
+/// nor leaves the backed component short.
+#[test]
+fn upstream_source_power_is_not_double_counted_across_live_components() {
+    let mut dwelling = empty_dwelling("upstream-source-two-live-components");
+    add_load(&mut dwelling, "MainLoad", 1000.0, BusId::MAIN);
+    add_load(&mut dwelling, "SubLoad", 500.0, BusId(1));
+    add_battery(
+        &mut dwelling,
+        "MainBattery",
+        BusId::MAIN,
+        Some(vec![BusId::MAIN]),
+        5000.0,
+        0.6,
+        None,
+    );
+    add_battery(
+        &mut dwelling,
+        "UpstreamBattery",
+        BusId::MAIN,
+        Some(vec![BusId(1)]),
+        5000.0,
+        0.6,
+        None,
+    );
+
+    dwelling.step().expect("nominal step");
+    dwelling
+        .set_grid_voltage(0.0)
+        .expect("the override is in contract");
+    dwelling.step().expect("outage first step");
+    dwelling.step().expect("island formation");
+
+    let telem = dwelling.telemetry().expect("telemetry");
+    assert!(bus_entry(&dwelling, BusId::MAIN).energized);
+    assert!(bus_entry(&dwelling, BusId(1)).energized);
+    assert!(
+        telem.island_unserved_w.abs() < 1e-6,
+        "both components are fully served, got {} W unserved",
+        telem.island_unserved_w
+    );
+    assert!(
+        telem.island_excess_w.abs() < 1e-6,
+        "upstream discharge must not leak into main-bus excess, got {} W",
+        telem.island_excess_w
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Multiple main-bus sources
+// ---------------------------------------------------------------------------
+
+/// Two island sources on the main bus (a common battery-plus-generator or
+/// two-pack setup) coexist: their availability is ORed, and neither is
+/// rejected as a duplicate owner. Only non-main sub-buses reject a second
+/// owner.
+#[test]
+fn multiple_main_bus_sources_coexist_and_island() {
+    let mut dwelling = empty_dwelling("two-main-sources");
+    add_load(&mut dwelling, "MainLoad", 500.0, BusId::MAIN);
+    add_battery(
+        &mut dwelling,
+        "BatteryA",
+        BusId::MAIN,
+        None,
+        5000.0,
+        0.6,
+        None,
+    );
+    add_battery(
+        &mut dwelling,
+        "BatteryB",
+        BusId::MAIN,
+        None,
+        5000.0,
+        0.6,
+        None,
+    );
+
+    dwelling.step().expect("nominal step");
+    dwelling
+        .set_grid_voltage(0.0)
+        .expect("the override is in contract");
+    dwelling.step().expect("outage first step");
+    dwelling.step().expect("island formation");
+
+    let telem = dwelling.telemetry().expect("telemetry");
+    assert!(telem.islanded, "two main-bus sources island the home");
+    assert!(
+        delivered_load_w(&dwelling, "MainLoad") > 1.0,
+        "the islanded main load runs"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Fail-closed configuration
+// ---------------------------------------------------------------------------
+
+/// Every `backed_buses` shape the model cannot represent is rejected at the
+/// config boundary, before any dwelling state changes.
+#[test]
+fn invalid_backed_buses_configs_are_rejected() {
+    // Empty list.
+    let err = battery_config(Some(vec![]), 5000.0, 0.6, None)
+        .validate()
+        .expect_err("an empty backed_buses list must be rejected");
+    assert!(
+        err.to_string().contains("backed_buses"),
+        "the error must name backed_buses, got: {err}"
+    );
+
+    // Duplicate entries.
+    let err = battery_config(Some(vec![BusId(1), BusId(1)]), 5000.0, 0.6, None)
+        .validate()
+        .expect_err("a duplicate backed bus must be rejected");
+    assert!(err.to_string().contains("more than once"), "got: {err}");
+
+    // Mixed main and non-main.
+    let err = battery_config(Some(vec![BusId::MAIN, BusId(1)]), 5000.0, 0.6, None)
+        .validate()
+        .expect_err("a mixed main and non-main scope must be rejected");
+    assert!(err.to_string().contains("not a mix"), "got: {err}");
+
+    // Grid-following with an explicit scope.
+    let mut cfg = battery_config(Some(vec![BusId(1)]), 5000.0, 0.6, None);
+    cfg.grid_forming = Some(false);
+    let err = cfg
+        .validate()
+        .expect_err("grid_forming false with a scope must be rejected");
+    assert!(err.to_string().contains("grid_forming"), "got: {err}");
+}
+
+/// A failed topology rule leaves the dwelling's roster unchanged.
+#[test]
+fn duplicate_sub_bus_owners_are_rejected_without_mutating_the_roster() {
+    let mut dwelling = empty_dwelling("duplicate-owners");
+    add_battery(
+        &mut dwelling,
+        "BatteryA",
+        BusId(1),
+        Some(vec![BusId(1)]),
+        5000.0,
+        0.6,
+        None,
+    );
+    let before = dwelling.equipment().len();
+
+    // A second source claiming the same sub-bus.
+    let cfg = battery_config(Some(vec![BusId(1)]), 5000.0, 0.6, None);
+    let mut config =
+        EquipmentConfig::from_typed("BatteryB".to_string(), "Battery".to_string(), cfg).unwrap();
+    config.electrical_bus_id = BusId(1);
+    let env = dwelling.latest_env().clone();
+    let mut bat = Battery::new(config.clone());
+    bat.init(&config, &env).expect("init Battery");
+    let err = dwelling
+        .add_equipment(Box::new(bat))
+        .expect_err("two sources on one component must be rejected");
+    assert!(
+        err.to_string().contains("backed by both"),
+        "the error must name the duplicate owners, got: {err}"
+    );
+    assert_eq!(
+        dwelling.equipment().len(),
+        before,
+        "a rejected source must not join the roster"
+    );
+}
+
+/// A non-main generator is rejected: a generator is a main-bus source. The
+/// topology keys the rule on `descriptor().end_use`, so the test uses a
+/// scheduled load tagged with the generator end use to isolate the bus rule
+/// from generator environment wiring.
+#[test]
+fn non_main_generator_is_rejected() {
+    let mut dwelling = empty_dwelling("non-main-generator");
+    let env = dwelling.latest_env().clone();
+    let mut raw: HashMap<String, ConfigValue> = HashMap::new();
+    raw.insert("power_schedule_source".to_string(), "constant".into());
+    raw.insert("power_constant_w".to_string(), 1000.0.into());
+    raw.insert("sensible_gain_fraction".to_string(), 0.5.into());
+    raw.insert("zone_id".to_string(), 1.0.into());
+    let mut config =
+        EquipmentConfig::raw("SubGenerator".to_string(), "ScheduledLoad".to_string(), raw);
+    config.electrical_bus_id = BusId(1);
+    let mut eq = ScheduledLoad::new(config.clone(), EndUse::GENERATOR, "ScheduledLoad");
+    eq.init(&config, &env).expect("init");
+    let err = dwelling
+        .add_equipment(Box::new(eq))
+        .expect_err("a non-main generator must be rejected");
+    assert!(
+        err.to_string().contains("generator") && err.to_string().contains("SubGenerator"),
+        "the error must name the offending generator, got: {err}"
+    );
+}
+
+/// A standalone PV array on a sub-bus is rejected. As with the generator
+/// rule, the topology keys on `descriptor().end_use`, so a scheduled load
+/// tagged with the PV end use isolates the bus rule from PV surface wiring.
+#[test]
+fn non_main_standalone_pv_is_rejected() {
+    let mut dwelling = empty_dwelling("non-main-pv");
+    let env = dwelling.latest_env().clone();
+    let mut raw: HashMap<String, ConfigValue> = HashMap::new();
+    raw.insert("power_schedule_source".to_string(), "constant".into());
+    raw.insert("power_constant_w".to_string(), 1000.0.into());
+    raw.insert("sensible_gain_fraction".to_string(), 0.5.into());
+    raw.insert("zone_id".to_string(), 1.0.into());
+    let mut config = EquipmentConfig::raw("SubPv".to_string(), "ScheduledLoad".to_string(), raw);
+    config.electrical_bus_id = BusId(1);
+    let mut eq = ScheduledLoad::new(config.clone(), EndUse::PV, "ScheduledLoad");
+    eq.init(&config, &env).expect("init");
+    let err = dwelling
+        .add_equipment(Box::new(eq))
+        .expect_err("a non-main standalone PV must be rejected");
+    assert!(
+        err.to_string().contains("PV") && err.to_string().contains("SubPv"),
+        "the error must name the offending PV, got: {err}"
+    );
+}
+
+/// A V2G-capable EV on a sub-bus is rejected; an ordinary charging EV on a
+/// sub-bus is allowed.
+#[test]
+fn bidirectional_ev_on_sub_bus_is_rejected_but_a_plain_load_is_allowed() {
+    let mut dwelling = empty_dwelling("non-main-ev");
+    add_load(&mut dwelling, "SubLoad", 500.0, BusId(1));
+
+    let env = dwelling.latest_env().clone();
+    let mut cfg = hares_equipment::EvConfig {
+        equipment_id: None,
+        capacity_j: 8.0 * 3.6e6,
+        charging_level: None,
+        max_charging_power_w: 11_500.0,
+        charging_efficiency: None,
+        l1_current_a: None,
+        l1_voltage_v: None,
+        soc_max: None,
+        initial_soc: Some(0.6),
+        battery_temp_c: Some(20.0),
+        min_charge_temp_c: None,
+        full_power_temp_c: None,
+        heater_power_w: Some(0.0),
+        heater_threshold_c: None,
+        thermal_mass_j_per_k: None,
+        ua_w_per_k: None,
+        n_series: None,
+        n_parallel: None,
+        cell_resistance_ohm: None,
+        v2l_enabled: Some(false),
+        v2l_soc_reserve: None,
+        v2l_max_discharge_w: None,
+        v2g_enabled: Some(true),
+        v2g_soc_reserve: None,
+        v2g_max_discharge_w: Some(5000.0),
+        chemistry: None,
+        fuel_economy_j_per_m: None,
+        ready_soc: None,
+        charging_strategy: None,
+        plug_in_policy: None,
+        power_limit_w: None,
+        initial_connection_state: None,
+        driver_mode: None,
+        power_factor: None,
+        charger_capacity_va: None,
+        cc_cv_transition_soc: None,
+        charging_priority: None,
+        discharge_respects_deadline: true,
+        der_1547: None,
+    };
+    let mut config =
+        EquipmentConfig::from_typed("V2gEv".to_string(), "EV".to_string(), cfg.clone()).unwrap();
+    config.electrical_bus_id = BusId(1);
+    let mut ev = hares_equipment::ev::Ev::new(config.clone());
+    ev.init(&config, &env).expect("init EV");
+    let err = dwelling
+        .add_equipment(Box::new(ev))
+        .expect_err("a V2G EV on a sub-bus must be rejected");
+    assert!(
+        err.to_string().contains("V2G") && err.to_string().contains("V2gEv"),
+        "the error must name the V2G vehicle, got: {err}"
+    );
+
+    // The same vehicle without V2G is an ordinary load and is accepted.
+    cfg.v2g_enabled = Some(false);
+    let mut config =
+        EquipmentConfig::from_typed("PlainEv".to_string(), "EV".to_string(), cfg).unwrap();
+    config.electrical_bus_id = BusId(1);
+    let mut ev = hares_equipment::ev::Ev::new(config.clone());
+    ev.init(&config, &env).expect("init plain EV");
+    dwelling
+        .add_equipment(Box::new(ev))
+        .expect("an ordinary EV load on a sub-bus must be accepted");
+}
+
+/// An automatically controlled battery on a sub-bus is rejected: there is
+/// no bus-scoped controller, so a non-Manual BMS would balance the whole
+/// premise against a sub-bus battery.
+#[test]
+fn automatic_bms_battery_on_sub_bus_is_rejected() {
+    let mut dwelling = empty_dwelling("sub-bus-auto-bms");
+    add_load(&mut dwelling, "SubLoad", 500.0, BusId(1));
+
+    let cfg = battery_config(
+        Some(vec![BusId(1)]),
+        5000.0,
+        0.6,
+        Some(
+            "{\"SelfConsumption\":{\"min_soc\":0.1,\"max_soc\":0.9,\"solar_only_charging\":false}}",
+        ),
+    );
+    let mut config =
+        EquipmentConfig::from_typed("AutoBattery".to_string(), "Battery".to_string(), cfg).unwrap();
+    config.electrical_bus_id = BusId(1);
+    let env = dwelling.latest_env().clone();
+    let mut bat = Battery::new(config.clone());
+    bat.init(&config, &env).expect("init Battery");
+    let err = dwelling
+        .add_equipment(Box::new(bat))
+        .expect_err("an automatic BMS battery on a sub-bus must be rejected");
+    assert!(
+        err.to_string().contains("automatic BMS"),
+        "the error must explain the missing bus-scoped controller, got: {err}"
+    );
+}
+
+/// A caller-supplied non-Manual BMS follows the same bus-scope rule as the
+/// built-in actor seeded from battery config.
+#[test]
+fn caller_supplied_automatic_bms_on_sub_bus_is_rejected() {
+    let mut dwelling = empty_dwelling("sub-bus-caller-bms");
+    add_load(&mut dwelling, "SubLoad", 500.0, BusId(1));
+    add_battery(
+        &mut dwelling,
+        "SubBattery",
+        BusId(1),
+        Some(vec![BusId(1)]),
+        5000.0,
+        0.6,
+        None,
+    );
+
+    let err = dwelling
+        .add_actor(Box::new(automatic_bms("SubBattery")))
+        .expect_err("a caller-supplied automatic BMS on a sub-bus must be rejected");
+    assert!(
+        err.to_string().contains("automatic BMS") && err.to_string().contains("SubBattery"),
+        "the error must name the unscoped controller and battery, got: {err}"
+    );
+}
+
+/// Replacement revalidates a surviving caller-supplied BMS against the
+/// proposed bus scope and leaves the original equipment installed on failure.
+#[test]
+fn replacement_revalidates_caller_supplied_bms_bus_scope() {
+    let mut dwelling = empty_dwelling("replacement-caller-bms");
+    add_load(&mut dwelling, "SubLoad", 500.0, BusId(1));
+    add_battery(
+        &mut dwelling,
+        "Battery",
+        BusId::MAIN,
+        Some(vec![BusId::MAIN]),
+        5000.0,
+        0.6,
+        None,
+    );
+    dwelling
+        .add_actor(Box::new(automatic_bms("Battery")))
+        .expect("an automatic BMS scoped to MAIN is valid in a multi-bus dwelling");
+    dwelling.step().expect("first step");
+
+    let cfg = battery_config(Some(vec![BusId(1)]), 5000.0, 0.6, None);
+    let mut config =
+        EquipmentConfig::from_typed("Battery".to_string(), "Battery".to_string(), cfg).unwrap();
+    config.electrical_bus_id = BusId(1);
+    let env = dwelling.latest_env().clone();
+    let mut battery = Battery::new(config.clone());
+    battery.init(&config, &env).expect("init Battery");
+    let err = match dwelling.replace_equipment("Battery", Box::new(battery)) {
+        Err(err) => err,
+        Ok(_) => panic!("replacement must revalidate the surviving BMS's bus scope"),
+    };
+    assert!(
+        err.to_string().contains("automatic BMS") && err.to_string().contains("Battery"),
+        "the error must name the unscoped controller and battery, got: {err}"
+    );
+
+    let original = dwelling
+        .equipment()
+        .iter()
+        .find(|equipment| equipment.descriptor().name == "Battery")
+        .expect("the rejected replacement leaves the original installed");
+    assert_eq!(original.electrical_bus_id(), BusId::MAIN);
+    assert_eq!(original.backed_buses(), Some(&[BusId::MAIN][..]));
+}
+
+/// A cycle in the backing graph (a source on BusId(1) backing BusId(2)
+/// while another on BusId(2) backs BusId(1)) is rejected.
+#[test]
+fn cyclic_backing_graph_is_rejected() {
+    let mut dwelling = empty_dwelling("cyclic-backing");
+    // The first source assembles: it backs BusId(2) from BusId(1).
+    add_battery(
+        &mut dwelling,
+        "BatteryA",
+        BusId(1),
+        Some(vec![BusId(2)]),
+        5000.0,
+        0.6,
+        None,
+    );
+
+    // The second source closes the loop: it backs BusId(1) from BusId(2).
+    let cfg = battery_config(Some(vec![BusId(1)]), 5000.0, 0.6, None);
+    let mut config =
+        EquipmentConfig::from_typed("BatteryB".to_string(), "Battery".to_string(), cfg).unwrap();
+    config.electrical_bus_id = BusId(2);
+    let env = dwelling.latest_env().clone();
+    let mut bat = Battery::new(config.clone());
+    bat.init(&config, &env).expect("init Battery");
+    let err = dwelling
+        .add_equipment(Box::new(bat))
+        .expect_err("a cyclic backing graph must be rejected");
+    assert!(
+        err.to_string().contains("cycle"),
+        "the error must name the cycle, got: {err}"
+    );
+}
+
+/// A backed sub-bus with no loads attached assembles (loads may be added
+/// later) and records a structured warning.
+#[test]
+fn empty_backed_sub_bus_warns_instead_of_failing() {
+    let mut dwelling = empty_dwelling("empty-backed-bus");
+    add_battery(
+        &mut dwelling,
+        "SubBattery",
+        BusId::MAIN,
+        Some(vec![BusId(1)]),
+        5000.0,
+        0.6,
+        None,
+    );
+    dwelling.step().expect("nominal step");
+    dwelling
+        .set_grid_voltage(0.0)
+        .expect("the override is in contract");
+    dwelling.step().expect("outage first step");
+    dwelling
+        .step()
+        .expect("an empty upstream-backed bus steps after island formation");
+    let result = dwelling.finish().expect("the run finishes");
+    assert!(
+        result
+            .warnings
+            .iter()
+            .any(|w| w.source.as_ref() == "bus_topology"
+                && w.message.contains("no loads attached")),
+        "an empty backed sub-bus must warn, got: {:?}",
+        result.warnings
+    );
+}
+
+/// After stepping begins, equipment may only join a bus the frozen
+/// port-slot table already carries: a new undeclared sub-bus is rejected.
+#[test]
+fn dynamic_add_on_an_undeclared_bus_is_rejected() {
+    let mut dwelling = empty_dwelling("dynamic-undeclared-bus");
+    add_load(&mut dwelling, "SubLoad", 500.0, BusId(1));
+    dwelling.step().expect("first step");
+
+    let env = dwelling.latest_env().clone();
+    let mut raw: HashMap<String, ConfigValue> = HashMap::new();
+    raw.insert("power_schedule_source".to_string(), "constant".into());
+    raw.insert("power_constant_w".to_string(), 500.0.into());
+    raw.insert("sensible_gain_fraction".to_string(), 0.5.into());
+    raw.insert("zone_id".to_string(), 1.0.into());
+    let mut config = EquipmentConfig::raw("LateLoad".to_string(), "ScheduledLoad".to_string(), raw);
+    config.electrical_bus_id = BusId(2);
+    let mut eq = ScheduledLoad::new(config.clone(), EndUse::LIGHTING, "ScheduledLoad");
+    eq.init(&config, &env).expect("init");
+    let err = dwelling
+        .add_equipment(Box::new(eq))
+        .expect_err("a mid-run undeclared bus must be rejected");
+    assert!(
+        err.to_string().contains("LateLoad"),
+        "the error must name the offending equipment, got: {err}"
+    );
+}
+
+/// Replacement follows the same frozen-bus rule and leaves the original
+/// equipment installed when its proposed output scope names a new bus.
+#[test]
+fn dynamic_replace_with_an_undeclared_output_bus_is_rejected_atomically() {
+    let mut dwelling = empty_dwelling("dynamic-replace-undeclared-bus");
+    add_load(&mut dwelling, "SubLoad", 500.0, BusId(1));
+    dwelling.step().expect("first step");
+    let before = dwelling.equipment().len();
+
+    let cfg = battery_config(Some(vec![BusId(2)]), 5000.0, 0.6, None);
+    let mut config =
+        EquipmentConfig::from_typed("Replacement".to_string(), "Battery".to_string(), cfg).unwrap();
+    config.electrical_bus_id = BusId::MAIN;
+    let env = dwelling.latest_env().clone();
+    let mut battery = Battery::new(config.clone());
+    battery.init(&config, &env).expect("init Battery");
+    let err = match dwelling.replace_equipment("SubLoad", Box::new(battery)) {
+        Err(err) => err,
+        Ok(_) => panic!("a replacement cannot declare a new bus after stepping"),
+    };
+    assert!(
+        err.to_string().contains("Replacement") && err.to_string().contains("BusId(2)"),
+        "the error must name the replacement and undeclared bus, got: {err}"
+    );
+    assert_eq!(dwelling.equipment().len(), before);
+    assert!(
+        dwelling
+            .equipment()
+            .iter()
+            .any(|eq| eq.descriptor().name == "SubLoad"),
+        "the rejected replacement leaves the original equipment installed"
+    );
+}

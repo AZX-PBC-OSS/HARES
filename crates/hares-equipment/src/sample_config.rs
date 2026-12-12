@@ -491,6 +491,7 @@ pub fn sample_config_for_class(class: &str) -> Option<EquipmentConfig> {
         "Battery" => typed_alias_config(
             class,
             crate::battery::BatteryConfig {
+                backed_buses: None,
                 equipment_id: None,
                 zone_id: None,
                 capacity_j: 13.5 * 3.6e6,

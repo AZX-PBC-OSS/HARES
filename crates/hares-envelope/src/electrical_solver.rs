@@ -23,7 +23,8 @@
 use std::time::Duration;
 
 use hares_types::{
-    DomainId, DomainSolver, DomainUpdate, ELECTRICAL, EnvironmentState, HaresError, PortSlots,
+    BusId, DomainId, DomainSolver, DomainUpdate, ELECTRICAL, EnvironmentState, GridState,
+    HaresError, PortSlots,
 };
 use thiserror::Error;
 
@@ -163,11 +164,34 @@ impl ElectricalSolver {
     /// the same scale.
     #[must_use]
     pub fn effective_load_scale(&self, grid: &hares_types::GridState) -> f64 {
-        if grid.bus_energized(hares_types::BusId::MAIN) {
-            self.zip_load_scale(grid.bus_voltage_pu(hares_types::BusId::MAIN))
+        self.bus_load_scale(grid, BusId::MAIN)
+    }
+
+    /// ZIP load scale for one bus, evaluated at that bus's voltage. A bus
+    /// with its own island voltage (a backed sub-bus during an outage) is
+    /// scaled at its own voltage; a bus following the main bus is scaled at
+    /// the main bus's voltage. A de-energized bus holds the scale at 1.0 for
+    /// the same leak-visible reason [`Self::effective_load_scale`] documents.
+    #[must_use]
+    pub fn bus_load_scale(&self, grid: &GridState, bus_id: BusId) -> f64 {
+        if grid.bus_energized(bus_id) {
+            self.zip_load_scale(grid.bus_voltage_pu(bus_id))
         } else {
             1.0
         }
+    }
+
+    /// The ZIP-adjusted net active power on one bus (W): load at the bus's
+    /// voltage scale plus signed generation. The whole-premise total
+    /// [`Self::net_active_w`] is the sum over the main bus and every sub-bus;
+    /// the island balance sums this per island component so distinct islands
+    /// never cancel.
+    #[must_use]
+    pub fn bus_net_w(&self, ports: &PortSlots, grid: &GridState, bus_id: BusId) -> f64 {
+        let Some(acc) = ports.electrical_on_bus(bus_id) else {
+            return 0.0;
+        };
+        acc.load_power_w * self.bus_load_scale(grid, bus_id) + acc.generation_power_w
     }
 }
 
@@ -183,14 +207,24 @@ impl DomainSolver for ElectricalSolver {
         _dt: Duration,
         out: &mut DomainUpdate,
     ) -> std::result::Result<(), HaresError> {
-        let p_load = ports.electrical.load_power_w;
-        let p_gen = ports.electrical.generation_power_w;
         let load_scale = self.effective_load_scale(&env.grid);
 
-        let p_load_adj = p_load * load_scale;
-        let p_gen_adj = p_gen;
-        self.net_active_w = p_load_adj + p_gen_adj;
-        self.net_reactive_var = ports.electrical.reactive_power_var;
+        // The main bus is the single-bus fast path: with no sub-buses the
+        // result is bit-identical to the pre-sub-bus solver (one multiply,
+        // one add, the raw reactive sum).
+        let mut p_load_adj = ports.electrical.load_power_w * load_scale;
+        let mut p_gen = ports.electrical.generation_power_w;
+        let mut p_reactive = ports.electrical.reactive_power_var;
+        if !ports.electrical_sub_buses.is_empty() {
+            for sub in &ports.electrical_sub_buses {
+                let acc = &sub.electrical;
+                p_load_adj += acc.load_power_w * self.bus_load_scale(&env.grid, sub.bus_id);
+                p_gen += acc.generation_power_w;
+                p_reactive += acc.reactive_power_var;
+            }
+        }
+        self.net_active_w = p_load_adj + p_gen;
+        self.net_reactive_var = p_reactive;
 
         out.domain_id = ELECTRICAL;
         out.zone_temperatures_c.clear();
@@ -210,8 +244,8 @@ mod tests {
 
     use chrono::{FixedOffset, TimeZone};
     use hares_types::{
-        BusId, DomainSolver, EnvironmentState, GridState, PortContribution, PortSlots,
-        WeatherState, ZoneState,
+        BusId, DomainSolver, EnvironmentState, GridState, PortContribution, PortDeclaration,
+        PortSlots, SubBusGridState, WeatherState, ZoneState,
     };
 
     use crate::electrical_solver::{
@@ -773,6 +807,47 @@ mod tests {
             sub_buses: Vec::new(),
         };
         assert_eq!(solver.effective_load_scale(&dead), 1.0);
+    }
+
+    #[test]
+    fn resolve_applies_utility_zip_scale_to_every_bus_and_sums_reactive_power() {
+        let zip = SolverZipCoefficients::new(0.5, 0.3, 0.2).unwrap();
+        let mut solver = ElectricalSolver::new(ElectricalSolverConfig {
+            zip,
+            nominal_voltage_pu: 1.0,
+        })
+        .unwrap();
+        let mut env = env_with_voltage(0.9);
+        env.grid.sub_buses = vec![SubBusGridState::new(BusId(1))];
+        let mut ports = PortSlots::from_declarations(&[
+            PortDeclaration::electrical(),
+            PortDeclaration::electrical_on_bus(BusId(1)),
+        ]);
+        for (bus_id, active_power_w, reactive_power_var) in [
+            (BusId::MAIN, 1000.0, 10.0),
+            (BusId::MAIN, -100.0, -2.0),
+            (BusId(1), 500.0, 20.0),
+            (BusId(1), -50.0, -4.0),
+        ] {
+            ports
+                .accumulate(&PortContribution::Electrical {
+                    active_power_w,
+                    reactive_power_var,
+                    bus_id,
+                    switchover_unserved_w: 0.0,
+                })
+                .unwrap();
+        }
+
+        let _ = solver.resolve_new(&ports, &env, Duration::from_secs(60));
+        let scale = 0.5 * 0.9 * 0.9 + 0.3 * 0.9 + 0.2;
+        let expected = (1000.0 + 500.0) * scale - 100.0 - 50.0;
+        assert!(
+            (solver.net_active_w() - expected).abs() <= 1e-10,
+            "net={} expected={expected}",
+            solver.net_active_w()
+        );
+        assert_eq!(solver.net_reactive_var(), 24.0);
     }
 
     #[test]

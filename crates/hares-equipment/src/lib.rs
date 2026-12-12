@@ -266,11 +266,12 @@ pub struct EquipmentSiteExportAllowances {
     pub max_batt_discharge_export_w: f64,
     /// The ZIP-adjusted local net the device balances this step, W
     /// (`load * z + generation` at the current bus voltage), or `None` to
-    /// read the live port net. The coordinated pipeline supplies it so a
-    /// storage device serves the premise load at its metered scale instead
-    /// of the unscaled port net, keeping the site export exact under a
-    /// non-unity ZIP scale. Before the source phase, the storage value also
-    /// includes prepared standalone PV so self-consumption sees its surplus.
+    /// read the live port net. The coordinated pipeline supplies the coupled
+    /// premise net while utility is up and the device's live island-component
+    /// net during an outage, keeping service and site export exact under a
+    /// non-unity ZIP scale without cross-island cancellation. Before the
+    /// source phase, the value also includes prepared PV in the same
+    /// component so self-consumption sees its surplus.
     pub local_net_w: Option<f64>,
 }
 
@@ -290,15 +291,16 @@ pub trait Equipment: Send + Sync {
     fn descriptor(&self) -> &EquipmentDescriptor;
     fn ports(&self) -> &[PortDeclaration];
 
-    /// The electrical bus this equipment is wired to, read from its
-    /// electrical [`PortDeclaration`]. [`BusId::MAIN`] when the equipment
-    /// declares no bus. Environment gating (`bus_energized`,
-    /// `bus_voltage_pu`) and the equipment's electrical port writes both
-    /// read this one value, so they can never disagree.
+    /// The electrical input bus this equipment is wired to, read from its
+    /// first electrical [`PortDeclaration`]. [`BusId::MAIN`] when the
+    /// equipment declares no bus. Reading the first declaration rather than
+    /// the first non-main id preserves MAIN (`None`) when a scoped source
+    /// also declares non-main output ports.
     fn electrical_bus_id(&self) -> BusId {
         self.ports()
             .iter()
-            .find_map(|decl| decl.electrical_bus_id)
+            .find(|decl| decl.port_type == hares_types::PortType::Electrical)
+            .and_then(|decl| decl.electrical_bus_id)
             .unwrap_or(BusId::MAIN)
     }
 
@@ -492,26 +494,52 @@ pub trait Equipment: Send + Sync {
     /// registry knows cannot skip the read-back.
     fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter>;
 
-    /// Whether this equipment can act as an islanding source that keeps the
-    /// home bus energized during a utility outage.
+    /// Whether this equipment can currently hold a bus energized during a
+    /// utility outage.
     ///
-    /// The dwelling ORs this across all equipment at the start of each
-    /// timestep; when the utility voltage is 0.0 pu and any source reports
-    /// `true`, the bus is held at nominal voltage
-    /// (`GridState::island_bus_voltage_pu = Some(1.0)`) so loads keep
-    /// running — see `GridState::bus_energized`.
+    /// At the start of each timestep the dwelling reads this through the
+    /// roster-frozen topology: a main bus forms when any of its sources is
+    /// available, and a non-main bus forms when its backing source is
+    /// available. Formation retains the documented one-step lag.
     ///
     /// Default `false` (loads are never island sources). Overridden by:
-    /// - Battery: grid-connected, dischargeable (SOC above its floor,
-    ///   temperature/DR permit discharge).
-    /// - Generator: enabled (self-consumption on, or a positive setpoint).
-    /// - EV: plugged in at home and actively discharging (V2L/V2G) — a
+    /// - Battery: grid-forming, grid-connected, and dischargeable.
+    /// - Generator: grid-forming and enabled (self-consumption on, or a
+    ///   positive setpoint).
+    /// - EV: plugged in at home and actively discharging (V2L/V2G); a
     ///   plugged-in EV that is not discharging cannot form a bus.
-    ///
-    /// Modeling note: island capability (a grid-forming inverter / transfer
-    /// switch) is assumed present whenever the source can deliver power;
-    /// there is no separate opt-in flag yet.
     fn island_source_available(&self) -> bool {
+        false
+    }
+
+    /// The explicit buses this equipment backs as an island source during a
+    /// utility outage, or `None` when it declares no explicit scope. For an
+    /// island-source-capable equipment, `None` means every declared bus
+    /// (whole-home backup); other equipment backs no buses. `Some(list)`
+    /// names one output component. Read by the roster-frozen `BusTopology`.
+    /// The default is `None`; overridden by `Battery` (its `backed_buses`
+    /// config).
+    fn backed_buses(&self) -> Option<&[BusId]> {
+        None
+    }
+
+    /// Whether this equipment can hold a bus energized during a utility
+    /// outage: a grid-forming battery, a generator, or a bidirectional
+    /// (V2L/V2G) EV. Read by `BusTopology` to decide which buses an
+    /// equipment backs. Distinct from [`Self::supports_bidirectional_power`],
+    /// which marks the V2G export capability the sub-bus placement rule
+    /// rejects. The default is `false`; overridden by `Battery` (its
+    /// `grid_forming`), `Generator`, and `Ev` (its V2L/V2G legs).
+    fn is_island_source_capable(&self) -> bool {
+        false
+    }
+
+    /// Whether this equipment can export stored energy to its bus (a
+    /// bidirectional source), independent of its current dispatch. Read by
+    /// `BusTopology` to reject a bidirectional EV placed on a non-main
+    /// sub-bus (a plain charging load on a sub-bus is allowed). The default
+    /// is `false`; overridden by `Ev`.
+    fn supports_bidirectional_power(&self) -> bool {
         false
     }
 

@@ -250,11 +250,12 @@ pub(crate) fn diff_ports(before: &PortSlots, after: &PortSlots) -> EquipmentCont
 
     EquipmentContribution {
         thermal,
-        electrical_load_w: after.electrical.load_power_w - before.electrical.load_power_w,
-        electrical_gen_w: after.electrical.generation_power_w
-            - before.electrical.generation_power_w,
-        electrical_reactive_var: after.electrical.reactive_power_var
-            - before.electrical.reactive_power_var,
+        electrical_load_w: after.electrical_totals().load_power_w
+            - before.electrical_totals().load_power_w,
+        electrical_gen_w: after.electrical_totals().generation_power_w
+            - before.electrical_totals().generation_power_w,
+        electrical_reactive_var: after.electrical_totals().reactive_power_var
+            - before.electrical_totals().reactive_power_var,
         fuel_consumption_w,
         fluid,
     }
@@ -303,9 +304,9 @@ pub(crate) fn capture_ports_into(capture: &mut PortsCapture, ports: &PortSlots) 
             direction: f.direction,
         }));
 
-    capture.electrical_load_w = ports.electrical.load_power_w;
-    capture.electrical_gen_w = ports.electrical.generation_power_w;
-    capture.electrical_reactive_var = ports.electrical.reactive_power_var;
+    capture.electrical_load_w = ports.electrical_totals().load_power_w;
+    capture.electrical_gen_w = ports.electrical_totals().generation_power_w;
+    capture.electrical_reactive_var = ports.electrical_totals().reactive_power_var;
 }
 
 /// Electrical port balance observability scalars for [`capture_solvers`],

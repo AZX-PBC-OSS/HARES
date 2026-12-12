@@ -2,6 +2,7 @@
 
 mod autosize;
 pub mod blueprint;
+mod bus_topology;
 mod checkpointing;
 pub(crate) mod conversions;
 mod dispatcher;
@@ -90,11 +91,11 @@ use hares_tariff::{BillingPeriodSummary, TariffEvaluator};
 use hares_types::ElectricPower;
 use hares_types::rng::RngStream;
 use hares_types::{
-    ALL_FUEL_TYPES, BmsMode, ChargingStrategy, ControlSignal, DomainSolver, ElectricalService,
-    ElectricalSummary, EndUse, EnvironmentState, EquipmentId, ExecutionStage, GridState,
-    HaresError, HealthEvent, OperatingMode, PortContribution, PortDeclaration, PortSlots,
-    ScheduleSource, ThermalAccumulator, ThermalCategory, Warning, ZoneId, ZoneMap, ZoneRole,
-    ZoneState, telemetry_keys as tk, validate_core_contract,
+    ALL_FUEL_TYPES, BmsMode, BusId, ChargingStrategy, ControlSignal, DomainSolver,
+    ElectricalService, ElectricalSummary, EndUse, EnvironmentState, EquipmentId, ExecutionStage,
+    GridState, HaresError, HealthEvent, OperatingMode, PortContribution, PortDeclaration,
+    PortSlots, ScheduleSource, ThermalAccumulator, ThermalCategory, Warning, ZoneId, ZoneMap,
+    ZoneRole, ZoneState, telemetry_keys as tk, validate_core_contract,
 };
 use hares_types::{ControlCapabilities, CoreOutput, validate_port_core_electrical_consistency};
 #[cfg(test)]
@@ -123,7 +124,7 @@ use crate::result::{
 use crate::rng::SeededStream;
 use crate::rng::{advance_dwelling_rng, derive_sub_rng, ev_driver_stream};
 use crate::scheduler::{ExecutionPhase, StepScheduler};
-use crate::telemetry::{DwellingTelemetry, ObservationWarnOnce};
+use crate::telemetry::{BusTelemetry, DwellingTelemetry, ObservationWarnOnce};
 use crate::{Actor, ActorInterest, EnvironmentManager, SimClock};
 
 #[cfg(feature = "observe")]
@@ -603,6 +604,8 @@ fn actor_equipment<'a>(equipment: &[&'a dyn Equipment]) -> Vec<crate::ActorEquip
         .iter()
         .map(|eq| crate::ActorEquipment {
             descriptor: eq.descriptor(),
+            electrical_bus_id: eq.electrical_bus_id(),
+            backed_buses: eq.backed_buses(),
             thermostat_axes: eq.thermostat_axes(),
             pack_preconditioning: eq.pack_preconditioning(),
         })
@@ -1773,6 +1776,11 @@ pub struct Dwelling {
     /// run may record the same warning once more (the record's content is
     /// unchanged beyond that duplicate, the `warned_discarded_state` bound).
     island_unserved_warned: bool,
+    /// Backed sub-buses the topology has already warned about for having no
+    /// loads attached. Per dwelling, so a bus warns at most once across the
+    /// roster changes of one run. Not checkpointed: a restored run may warn
+    /// once more, which is harmless.
+    warned_empty_backed_buses: Vec<BusId>,
     /// The run's grid-frequency override, the value `set_frequency`
     /// stored. Composed into the environment's grid state beside the
     /// voltage override: `set_grid_voltage` must never overwrite a set
@@ -3402,6 +3410,7 @@ fn assemble_from_blueprint_with_seed(
         island_unserved_w: 0.0,
         island_excess_w: 0.0,
         island_unserved_warned: false,
+        warned_empty_backed_buses: Vec::new(),
         grid_frequency_override_hz: None,
         grid_voltage_override_pu: None,
         observation_warn_once: ObservationWarnOnce::default(),
@@ -4239,6 +4248,18 @@ impl Dwelling {
         self.island_excess_w
     }
 
+    /// Whether the step runs the coordinated site equipment pipeline rather
+    /// than the legacy independent/electrical/thermal sequence. The two
+    /// branches are mutually exclusive and share one predicate, so the
+    /// equipment leg selection and the BMS PV-staleness diagnostic can never
+    /// disagree about which branch ran. A legacy single-bus, non-bypass,
+    /// step-lag dwelling runs the untouched legacy branch (bit-identical).
+    pub(super) fn uses_coordinated_equipment_pipeline(&self) -> bool {
+        self.sim_config.grid.site_export_limit_w.is_some()
+            || self.roster.has_dc_coupled_pv
+            || self.roster.has_sub_buses
+    }
+
     #[cfg(any(debug_assertions, feature = "observe_detailed"))]
     pub fn envelope_diagnostics(&self) -> &EnvelopeDiagnostics {
         &self.envelope_diagnostics
@@ -4676,6 +4697,25 @@ impl Dwelling {
             }
         }
 
+        // Per-bus electrical breakdown: main bus first, then each declared
+        // sub-bus. Empty on a single-bus dwelling, so a legacy caller sees no
+        // new surface.
+        let bus_telemetry: Vec<BusTelemetry> = if self.roster.bus_topology.has_sub_buses() {
+            self.roster
+                .bus_topology
+                .buses()
+                .iter()
+                .map(|&bus| BusTelemetry {
+                    bus_id: bus,
+                    voltage_pu: self.latest_env.grid.bus_voltage_pu(bus),
+                    energized: self.latest_env.grid.bus_energized(bus),
+                    islanded: self.latest_env.grid.bus_islanded(bus),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         let telem = DwellingTelemetry {
             timestep_index: self.clock.current_step(),
             current_time: self.latest_env.current_time,
@@ -4716,12 +4756,13 @@ impl Dwelling {
             } else {
                 self.electrical_solver.net_active_w()
             },
-            islanded: self.latest_env.grid.islanded(),
+            islanded: self.latest_env.grid.any_bus_islanded(),
             bus_voltage_pu: self
                 .latest_env
                 .grid
                 .bus_voltage_pu(hares_types::BusId::MAIN),
             grid_frequency_hz: self.latest_env.grid.frequency_hz,
+            bus_telemetry,
             nominal_frequency_hz: self.latest_env.grid.nominal_frequency_hz,
             island_unserved_w: self.island_unserved_w,
             island_excess_w: self.island_excess_w,
@@ -5957,10 +5998,11 @@ impl Dwelling {
         let name = &self.equipment[idx].descriptor().name;
         let id = self.equipment[idx].descriptor().id;
         let discarded_thermal_w = discarded_thermal_w(&self.rollback_ports, &self.ports);
-        let discarded_electrical_w: f64 =
-            self.rollback_ports.electrical.net_active_w() - self.ports.electrical.net_active_w();
-        let discarded_electrical_kvar: f64 = self.rollback_ports.electrical.reactive_power_var
-            - self.ports.electrical.reactive_power_var;
+        let discarded_electrical_w: f64 = self.rollback_ports.electrical_totals().net_active_w()
+            - self.ports.electrical_totals().net_active_w();
+        let discarded_electrical_kvar: f64 =
+            self.rollback_ports.electrical_totals().reactive_power_var
+                - self.ports.electrical_totals().reactive_power_var;
         let discarded_fuel_w: f64 = ALL_FUEL_TYPES
             .iter()
             .map(|&ft| self.rollback_ports.fuel.get(ft))
@@ -6302,11 +6344,15 @@ impl Dwelling {
         // by the electrical_net_finite block earlier in run_timestep, so no
         // redundant NaN screen here.)
         let net_w = self.electrical_solver.net_active_w();
-        let scale = self
-            .electrical_solver
-            .effective_load_scale(&self.latest_env.grid);
-        let port_net =
-            self.ports.electrical.load_power_w * scale + self.ports.electrical.generation_power_w;
+        let grid = &self.latest_env.grid;
+        let main_scale = self.electrical_solver.effective_load_scale(grid);
+        let mut port_net = self.ports.electrical.load_power_w * main_scale
+            + self.ports.electrical.generation_power_w;
+        for sub in &self.ports.electrical_sub_buses {
+            port_net += sub.electrical.load_power_w
+                * self.electrical_solver.bus_load_scale(grid, sub.bus_id)
+                + sub.electrical.generation_power_w;
+        }
         checker.check_electrical(net_w, &[-port_net])?;
 
         // Reactive balance: solver net reactive must match port accumulation.
@@ -6314,7 +6360,7 @@ impl Dwelling {
         // the comparison is a simple difference against the port-side signed
         // reactive sum.
         let net_var = self.electrical_solver.net_reactive_var();
-        checker.check_reactive(net_var, self.ports.electrical.reactive_power_var)?;
+        checker.check_reactive(net_var, self.ports.electrical_totals().reactive_power_var)?;
 
         // Fuel accumulator must not contain electric contributions: electric
         // power routes through ElectricalAccumulator, never through the fuel

@@ -562,6 +562,7 @@ fn oracle_battery_self_discharge_24h() {
         "TestBattery".to_string(),
         "Battery".to_string(),
         BatteryConfig {
+            backed_buses: None,
             equipment_id: None,
             zone_id: None,
             capacity_j: 13.5 * 3.6e6,

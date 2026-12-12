@@ -701,3 +701,143 @@ fn the_coordinated_site_step_allocates_nothing_in_steady_state() {
         after - before,
     );
 }
+
+/// A synthetic multi-bus dwelling: a main-bus load, a sub-bus load, and an
+/// inline battery backing the sub-bus. The bus state, island formation, and
+/// the coordinated storage order all run on the step path.
+fn multi_bus_dwelling(tag: &str) -> Dwelling {
+    use hares_equipment::battery::Battery;
+    use hares_equipment::config::ConfigValue;
+    use hares_equipment::scheduled_load::ScheduledLoad;
+    use hares_equipment::{BatteryConfig, Equipment, EquipmentConfig};
+    use hares_types::{BusId, EndUse};
+    use std::collections::HashMap;
+    use std::fs;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let toml_path = dir.path().join(format!("{tag}.toml"));
+    let content = r#"building_id = 9412
+
+[simulation]
+start_time = "2024-06-15T12:00:00Z"
+time_res = 60
+duration = 12000
+output_chunk_size = 1000
+master_seed = 0
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 120.0
+
+[materials]
+wall_r_value_m2_k_w = 2.8
+
+[hvac]
+equipment_name = "none"
+
+[weather]
+outdoor_temp_c = 20.0
+dew_point_c = 10.0
+rel_humidity_pct = 50.0
+pressure_kpa = 101.325
+
+[infiltration]
+ach = 0.0
+
+[schedule]
+occupancy = 0.0
+"#;
+    fs::write(&toml_path, content).expect("write toml");
+    let mut dwelling = Dwelling::from_toml_config(&toml_path).expect("build dwelling");
+
+    let env = dwelling.latest_env().clone();
+    for (name, watts, bus) in [
+        ("MainLoad", 1000.0, BusId::MAIN),
+        ("SubLoad", 500.0, BusId(1)),
+    ] {
+        let mut raw: HashMap<String, ConfigValue> = HashMap::new();
+        raw.insert("power_schedule_source".to_string(), "constant".into());
+        raw.insert("power_constant_w".to_string(), watts.into());
+        raw.insert("sensible_gain_fraction".to_string(), 0.5.into());
+        raw.insert("zone_id".to_string(), 1.0.into());
+        let mut config = EquipmentConfig::raw(name.to_string(), "ScheduledLoad".to_string(), raw);
+        config.electrical_bus_id = bus;
+        let mut eq = ScheduledLoad::new(config.clone(), EndUse::LIGHTING, "ScheduledLoad");
+        eq.init(&config, &env).expect("init ScheduledLoad");
+        dwelling.add_equipment(Box::new(eq)).expect("add load");
+    }
+
+    let cfg = BatteryConfig {
+        backed_buses: Some(vec![BusId(1)]),
+        equipment_id: None,
+        zone_id: None,
+        capacity_j: 10.0 * 3.6e6,
+        max_charge_w: 5000.0,
+        max_discharge_w: 5000.0,
+        n_series: None,
+        n_parallel: None,
+        ah_cell: None,
+        v_cell: None,
+        cell_resistance_ohm: None,
+        pack_voltage_v: None,
+        chemistry: None,
+        standby_power_w: None,
+        self_discharge_pct_per_day: None,
+        min_soc: Some(0.1),
+        max_soc: None,
+        initial_soc: Some(0.6),
+        initial_cell_temp_c: None,
+        import_limit_w: None,
+        export_limit_w: None,
+        dc_pv: None,
+        inverter_ac_limit_w: None,
+        dc_dc_efficiency: None,
+        heater_power_w: None,
+        heater_threshold_c: None,
+        min_discharge_temp_c: None,
+        full_power_temp_c: None,
+        min_charge_temp_c: None,
+        cell_thermal_mass_j_per_k: None,
+        cell_ua_w_per_k: None,
+        inverter_efficiency: None,
+        charge_efficiency: None,
+        discharge_efficiency: None,
+        bms_mode: None,
+        grid_export_rule: None,
+        power_factor: None,
+        inverter_capacity_va: None,
+        grid_forming: None,
+        min_dwell_steps: 0,
+        der_1547: None,
+    };
+    let mut config =
+        EquipmentConfig::from_typed("SubBattery".to_string(), "Battery".to_string(), cfg).unwrap();
+    config.electrical_bus_id = BusId(1);
+    let mut bat = Battery::new(config.clone());
+    bat.init(&config, &env).expect("init Battery");
+    dwelling.add_equipment(Box::new(bat)).expect("add battery");
+    dwelling
+}
+
+/// The multi-bus step's steady state: after the first step fills the
+/// pre-allocated sub-bus state, component scratch, and bottom-up order, a
+/// multi-bus dwelling steps without allocating.
+#[test]
+fn the_multi_bus_step_allocates_nothing_in_steady_state() {
+    let mut dwelling = multi_bus_dwelling("multi-bus-alloc");
+    let mut step_result = StepResult::default();
+
+    step_n(&mut dwelling, &mut step_result, 5, "multi-bus warm-in");
+    let before = thread_allocations().expect("the counting allocator is installed");
+    step_n(&mut dwelling, &mut step_result, 96, "multi-bus asserted");
+    let after = thread_allocations().expect("the counting allocator is installed");
+
+    assert_eq!(
+        after - before,
+        0,
+        "the multi-bus step allocated {} times over the 96 steps after the \
+         warm-in: the sub-bus grid state, the component solve, and the \
+         bottom-up storage order must all be pre-allocated",
+        after - before,
+    );
+}

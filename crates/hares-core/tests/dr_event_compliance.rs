@@ -97,6 +97,7 @@ fn build_dwelling(scratch: &Path, tag: &str, time_res_s: u64) -> Dwelling {
     let _ = equipment_id;
 
     let battery_config = BatteryConfig {
+        backed_buses: None,
         equipment_id: None,
         zone_id: None,
         capacity_j: BATTERY_CAPACITY_J,

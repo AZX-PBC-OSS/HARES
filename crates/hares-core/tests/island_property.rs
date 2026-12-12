@@ -134,6 +134,7 @@ fn build_case(scratch: &Path, case: (usize, IslandCase)) -> Dwelling {
         .expect("add_equipment must succeed");
 
     let battery_config = BatteryConfig {
+        backed_buses: None,
         equipment_id: None,
         zone_id: None,
         capacity_j: BATTERY_CAPACITY_J,

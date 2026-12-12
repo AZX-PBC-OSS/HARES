@@ -1326,6 +1326,10 @@ impl Equipment for Generator {
         Ok(())
     }
 
+    fn is_island_source_capable(&self) -> bool {
+        self.rated_power_w > 0.0 && self.grid_forming
+    }
+
     fn island_source_available(&self) -> bool {
         // A generator islands the home whenever it is grid-forming AND
         // enabled: either self-consumption control is active (it will pick

@@ -247,9 +247,9 @@ impl StepPipeline {
         // The site coordinator chooses one of two mutually exclusive
         // equipment pipelines. The coordinated branch runs whenever the run
         // declares a site export limit or the roster carries a DC-coupled
-        // hybrid battery; the legacy branch is the exact prior sequence and
-        // must stay bit-identical for every other run.
-        if d.sim_config.grid.site_export_limit_w.is_some() || d.roster.has_dc_coupled_pv {
+        // hybrid battery or sub-buses; the legacy branch is the exact prior
+        // sequence and must stay bit-identical for every other run.
+        if d.uses_coordinated_equipment_pipeline() {
             self.leg_coordinated_equipment(d)?;
         } else {
             self.leg_independent_equipment(d)?;
@@ -428,9 +428,9 @@ impl StepPipeline {
 
         // Resolve bus energization for this step. During a utility outage
         // (voltage_pu == 0.0), an island-capable source (battery with usable
-        // charge, generator, discharging V2G EV) holds the home bus at
-        // nominal voltage so loads keep running; otherwise the bus is dead
-        // and every load force-offs at the control level (see
+        // charge, generator, discharging V2G EV) holds the buses it backs at
+        // nominal voltage so loads keep running; otherwise those buses are
+        // dead and every load force-offs at the control level (see
         // `GridState::bus_energized`). The formation condition reads the
         // previous step's outage (the capture above) and the source
         // availability from the equipment state, both end-of-previous-step
@@ -438,14 +438,49 @@ impl StepPipeline {
         // give an outage's first step the dead bus and formation the step
         // after; the step's own voltage collapses a formed island on the
         // restoration step itself.
-        d.latest_env.grid.island_bus_voltage_pu = if prior_step_outage
-            && d.latest_env.grid.voltage_pu == 0.0
-            && d.equipment.iter().any(|eq| eq.island_source_available())
-        {
-            Some(ISLAND_BUS_NOMINAL_VOLTAGE_PU)
-        } else {
-            None
-        };
+        //
+        // Each bus's backing source is frozen in the roster topology, so a
+        // sub-bus backed by its own source islands only that component while
+        // the main bus stays dead, and a whole-home source islands every
+        // bus together. A bus that shares the main bus's component follows
+        // the main bus rather than forming its own island.
+        let utility_out = d.latest_env.grid.voltage_pu == 0.0;
+        let island_formed = prior_step_outage && utility_out;
+        let main_live = island_formed
+            && d.roster
+                .bus_topology
+                .main_sources()
+                .iter()
+                .any(|&idx| d.equipment[idx].island_source_available());
+        d.latest_env.grid.island_bus_voltage_pu =
+            main_live.then_some(ISLAND_BUS_NOMINAL_VOLTAGE_PU);
+        d.latest_env.grid.sub_buses.clear();
+        if d.roster.bus_topology.has_sub_buses() {
+            for &bus in d.roster.bus_topology.buses() {
+                if bus.is_main() {
+                    continue;
+                }
+                let follows_main = d.roster.bus_topology.follows_main(bus);
+                let island_voltage = if island_formed {
+                    d.roster
+                        .bus_topology
+                        .backing_source(bus)
+                        .filter(|&idx| d.equipment[idx].island_source_available())
+                        .map(|_| ISLAND_BUS_NOMINAL_VOLTAGE_PU)
+                } else {
+                    None
+                };
+                d.latest_env
+                    .grid
+                    .sub_buses
+                    .push(hares_types::SubBusGridState {
+                        bus_id: bus,
+                        island_bus_voltage_pu: island_voltage,
+                        energized_fraction: 1.0,
+                        isolated_from_main: utility_out && !follows_main,
+                    });
+            }
+        }
 
         // Step-start humidity invariant: confirm that the humidity ratio in
         // `latest_env.zones` matches the humidity solver's committed state.
@@ -945,8 +980,9 @@ impl StepPipeline {
         }
         // Snapshot the shared electrical bus so the post-step delta is
         // exactly this equipment's contribution (ElectricalAccumulator is
-        // Copy).
-        let pre_electrical = d.ports.electrical;
+        // Copy). The premise totals fold in every sub-bus, so an equipment
+        // on a sub-bus contributes to the snapshot too.
+        let pre_electrical = d.ports.electrical_totals();
         let pre_state_energy_j = d.equipment[idx].stored_energy_j();
         if let Err(err) = d.equipment[idx].step(&d.latest_env, self.dt, &mut d.ports) {
             d.record_equipment_step_failure(idx, err, pre_state_energy_j)?;
@@ -957,7 +993,7 @@ impl StepPipeline {
                     d.equipment[idx].descriptor(),
                     d.equipment[idx].core_output(),
                     pre_electrical,
-                    &d.ports.electrical,
+                    &d.ports.electrical_totals(),
                 )?;
                 d.verify_equipment_thermal_consistency(idx)?;
             }
@@ -1142,7 +1178,7 @@ impl StepPipeline {
             if time_step_secs >= PV_RE_EVAL_MIN_STEP_SECS {
                 // The actors' pv argument is W (SI), the port's generation
                 // read with no conversion.
-                let pv_w = -d.ports.electrical.generation_power_w;
+                let pv_w = -d.ports.electrical_totals().generation_power_w;
                 self.reeval_bms_actors(d, pv_w)?;
             }
         }
@@ -1509,7 +1545,7 @@ impl StepPipeline {
         // just-committed ordinary load; restore the prior-step summary before
         // returning so the public environment remains internally consistent.
         let prior_base_load_w = d.latest_env.electrical.base_load_w;
-        d.latest_env.electrical.base_load_w = d.ports.electrical.load_power_w;
+        d.latest_env.electrical.base_load_w = d.ports.electrical_totals().load_power_w;
         let reeval_result = self.reeval_bms_actors(d, prepared_pv_w);
         d.latest_env.electrical.base_load_w = prior_base_load_w;
         reeval_result?;
@@ -1587,8 +1623,18 @@ impl StepPipeline {
                 // Supply the same prepared-PV-aware local net as storage so
                 // islanded charging can use this step's solar surplus, and
                 // clear any allowance left by an earlier discharge command.
-                let local_net_w =
-                    Self::site_local_net_w(d, z) - prepared_ac_pv_w - prepared_dc_pv_w;
+                let local_net_w = if d.latest_env.grid.grid_outage() && d.roster.has_sub_buses {
+                    let component = Self::equipment_island_component(d, idx);
+                    let prepared_ac = Self::prepared_ac_pv_in_component(d, component);
+                    let prepared_dc = Self::prepared_shared_dc_pv_in_component(
+                        d,
+                        component,
+                        d.roster.bus_topology.bottom_up(),
+                    );
+                    Self::island_component_net_w(d, component) - prepared_ac - prepared_dc
+                } else {
+                    Self::site_local_net_w(d, z) - prepared_ac_pv_w - prepared_dc_pv_w
+                };
                 d.equipment[idx].set_site_export_allowances(EquipmentSiteExportAllowances {
                     local_net_w: Some(local_net_w),
                     ..Default::default()
@@ -1637,11 +1683,89 @@ impl StepPipeline {
     }
 
     /// The ZIP-adjusted local net at the current ports: the premise load at
-    /// the metered scale minus on-site generation (positive = import). The one
-    /// home of the coordinator's `load * z + generation` reads, so the storage
-    /// and source devices balance the same metered net.
+    /// each bus's metered scale minus on-site generation (positive =
+    /// import). The one home of the coordinator's `load * z + generation`
+    /// reads, so the storage and source devices balance the same metered
+    /// net. On a single-bus dwelling this is exactly
+    /// `load * zip_scale + generation` (0-ULP); a sub-bus is scaled at its
+    /// own voltage.
     fn site_local_net_w(d: &Dwelling, zip_scale: f64) -> f64 {
-        d.ports.electrical.load_power_w * zip_scale + d.ports.electrical.generation_power_w
+        let grid = &d.latest_env.grid;
+        let mut net_w =
+            d.ports.electrical.load_power_w * zip_scale + d.ports.electrical.generation_power_w;
+        for sub in &d.ports.electrical_sub_buses {
+            net_w += sub.electrical.load_power_w
+                * d.electrical_solver.bus_load_scale(grid, sub.bus_id)
+                + sub.electrical.generation_power_w;
+        }
+        net_w
+    }
+
+    /// The island component an equipment dispatches into. An explicitly
+    /// scoped source uses its output component; every other device uses the
+    /// component of its configured electrical bus.
+    fn equipment_island_component(d: &Dwelling, idx: usize) -> u16 {
+        let topology = &d.roster.bus_topology;
+        let bus = topology
+            .output_bus(idx)
+            .unwrap_or_else(|| d.equipment[idx].electrical_bus_id());
+        topology
+            .component_of(bus)
+            .expect("roster topology contains every equipment electrical bus")
+    }
+
+    /// The current net of one live island component. Dead buses contribute
+    /// nothing, so one component cannot serve or absorb another's load.
+    fn island_component_net_w(d: &Dwelling, component: u16) -> f64 {
+        let grid = &d.latest_env.grid;
+        let topology = &d.roster.bus_topology;
+        let mut net_w = 0.0;
+        for &bus in topology.buses() {
+            if topology.component_of(bus) == Some(component) && grid.bus_energized(bus) {
+                net_w += d.electrical_solver.bus_net_w(&d.ports, grid, bus);
+            }
+        }
+        net_w
+    }
+
+    /// The local net a device balances: all coupled buses while utility is
+    /// up, but only its own connected component during an outage. The
+    /// single-bus path retains the legacy arithmetic exactly.
+    fn equipment_local_net_w(d: &Dwelling, idx: usize, zip_scale: f64) -> f64 {
+        if d.latest_env.grid.grid_outage() && d.roster.has_sub_buses {
+            Self::island_component_net_w(d, Self::equipment_island_component(d, idx))
+        } else {
+            Self::site_local_net_w(d, zip_scale)
+        }
+    }
+
+    /// Prepared standalone PV in one island component.
+    fn prepared_ac_pv_in_component(d: &Dwelling, component: u16) -> f64 {
+        d.site_pv_indices
+            .iter()
+            .enumerate()
+            .filter(|&(_, &idx)| Self::equipment_island_component(d, idx) == component)
+            .map(|(slot, _)| d.site_pv_availabilities_w[slot])
+            .sum()
+    }
+
+    /// Prepared, not-yet-committed hybrid PV shared with other storage in
+    /// one component. `remaining` is the bottom-up storage suffix whose
+    /// devices have not stepped yet.
+    fn prepared_shared_dc_pv_in_component(
+        d: &Dwelling,
+        component: u16,
+        remaining: &[usize],
+    ) -> f64 {
+        remaining
+            .iter()
+            .copied()
+            .filter(|&idx| {
+                d.equipment[idx].has_integrated_dc_pv()
+                    && Self::equipment_island_component(d, idx) == component
+            })
+            .map(|idx| d.equipment[idx].prepared_pv_shared_ac_w().unwrap_or(0.0))
+            .sum()
     }
 
     /// Phase 4: steps the storage devices (AC batteries, DC-coupled hybrid
@@ -1679,8 +1803,21 @@ impl StepPipeline {
         let z = d.electrical_solver.effective_load_scale(&d.latest_env.grid);
         let mut pv_room = (e_w - v_ac_rem).max(0.0);
         let mut batt_room = (e_w - v_ac_rem - v_dc_rem).max(0.0);
-        for _oi in 0..d.roster.equipment_execution_order.len() {
-            let idx = d.roster.equipment_execution_order[_oi];
+        // Bottom-up by bus depth on a multi-bus dwelling so a downstream
+        // storage device's standby, loss, and recharge land in the port net
+        // before the upstream source that serves it steps; a single-bus
+        // dwelling keeps the legacy stage-rank order exactly.
+        let storage_count = if d.roster.has_sub_buses {
+            d.roster.bus_topology.bottom_up().len()
+        } else {
+            d.roster.equipment_execution_order.len()
+        };
+        for _oi in 0..storage_count {
+            let idx = if d.roster.has_sub_buses {
+                d.roster.bus_topology.bottom_up()[_oi]
+            } else {
+                d.roster.equipment_execution_order[_oi]
+            };
             if !d.site_deferred_storage[idx] {
                 continue;
             }
@@ -1702,8 +1839,20 @@ impl StepPipeline {
             } else {
                 0.0
             };
-            let local_net_w =
-                Self::site_local_net_w(d, z) - v_ac_rem - (v_dc_shared_rem - v_dc_shared_this);
+            let local_net_w = if grid_outage && d.roster.has_sub_buses {
+                let component = Self::equipment_island_component(d, idx);
+                let prepared_ac = Self::prepared_ac_pv_in_component(d, component);
+                let prepared_dc = Self::prepared_shared_dc_pv_in_component(
+                    d,
+                    component,
+                    &d.roster.bus_topology.bottom_up()[_oi..],
+                );
+                Self::island_component_net_w(d, component)
+                    - prepared_ac
+                    - (prepared_dc - v_dc_shared_this)
+            } else {
+                Self::site_local_net_w(d, z) - v_ac_rem - (v_dc_shared_rem - v_dc_shared_this)
+            };
             let allowances = if hybrid {
                 // Solar priority: the hybrid's DC PV exports first, and the
                 // battery-discharge export takes the reserved remainder.
@@ -1717,7 +1866,15 @@ impl StepPipeline {
                 }
             } else {
                 EquipmentSiteExportAllowances {
-                    max_ac_export_w: batt_room,
+                    // An outage has no PCC export to cap. Intentional
+                    // discharge beyond the component's load remains visible
+                    // as island excess rather than being suppressed by the
+                    // grid-export budget.
+                    max_ac_export_w: if grid_outage && d.roster.has_sub_buses {
+                        f64::INFINITY
+                    } else {
+                        batt_room
+                    },
                     max_dc_pv_export_w: f64::INFINITY,
                     max_batt_discharge_export_w: f64::INFINITY,
                     local_net_w: Some(local_net_w),
@@ -1763,7 +1920,17 @@ impl StepPipeline {
         };
         let z = d.electrical_solver.effective_load_scale(&d.latest_env.grid);
         let sum_a: f64 = d.site_pv_availabilities_w.iter().sum();
-        let b_gen = (Self::site_local_net_w(d, z) + e_w).max(0.0);
+        let source_net_w = if grid_outage && d.roster.has_sub_buses {
+            let component = d
+                .roster
+                .bus_topology
+                .component_of(BusId::MAIN)
+                .expect("the main bus is always in the roster topology");
+            Self::island_component_net_w(d, component)
+        } else {
+            Self::site_local_net_w(d, z)
+        };
+        let b_gen = (source_net_w + e_w).max(0.0);
         let curtail = sum_a > b_gen;
         for i in 0..d.site_pv_indices.len() {
             let idx = d.site_pv_indices[i];
@@ -1796,7 +1963,7 @@ impl StepPipeline {
             }
             // The generator's self-consumption target reads the same
             // ZIP-adjusted local net its total-output cap is derived from.
-            let local_net_w = Self::site_local_net_w(d, z);
+            let local_net_w = Self::equipment_local_net_w(d, idx, z);
             let b_rem = (local_net_w + e_w).max(0.0);
             d.equipment[idx].set_site_export_allowances(EquipmentSiteExportAllowances {
                 max_ac_export_w: b_rem,
@@ -1887,8 +2054,7 @@ impl StepPipeline {
         // hashes then cost no step time. The coordinated pipeline re-evaluates
         // unconditionally, so its runs read the diagnostic on every step, not
         // only the 300 s gate.
-        let coordinated =
-            d.sim_config.grid.site_export_limit_w.is_some() || d.roster.has_dc_coupled_pv;
+        let coordinated = d.uses_coordinated_equipment_pipeline();
         if tracing::enabled!(tracing::Level::DEBUG)
             && (d.latest_env.time_step_secs() >= PV_RE_EVAL_MIN_STEP_SECS || coordinated)
         {
@@ -1918,9 +2084,18 @@ impl StepPipeline {
         #[cfg(feature = "observe")]
         if d.observer_buf.is_some() {
             let zip_scale = d.electrical_solver.effective_load_scale(&d.latest_env.grid);
-            let port_load_raw_w = d.ports.electrical.load_power_w;
-            let port_load_adj_w = port_load_raw_w * zip_scale;
-            let port_net_w = port_load_adj_w + d.ports.electrical.generation_power_w;
+            let totals = d.ports.electrical_totals();
+            let port_load_raw_w = totals.load_power_w;
+            // Each bus's load at its own voltage scale, so the residual is
+            // the same ZIP-adjusted comparison the solver and the invariant
+            // checker make (identical to the single-bus product on one bus).
+            let mut port_load_adj_w = d.ports.electrical.load_power_w * zip_scale;
+            for sub in &d.ports.electrical_sub_buses {
+                port_load_adj_w += sub.electrical.load_power_w
+                    * d.electrical_solver
+                        .bus_load_scale(&d.latest_env.grid, sub.bus_id);
+            }
+            let port_net_w = port_load_adj_w + totals.generation_power_w;
             let residual = (d.electrical_solver.net_active_w() - port_net_w).abs();
             // The thermal-update buffer's capture clone, deferred to the
             // capture site (the census's A2): the buffer's content is
@@ -2092,23 +2267,27 @@ impl StepPipeline {
             {
                 d.invariant_checker.check_site_export_limit(
                     net_w,
-                    d.ports.electrical.load_power_w,
-                    d.ports.electrical.generation_power_w,
+                    d.ports.electrical_totals().load_power_w,
+                    d.ports.electrical_totals().generation_power_w,
                     limit_w,
                 )?;
             }
 
             // Islanded-imbalance accounting (honest accounting, not fake
-            // physics): while islanded there is no service connection, so any
-            // residual net flow the electrical solver reports at the "grid"
-            // channel is a power-balance violation inside the island —
-            // positive = load the island sources failed to cover (would-be
-            // phantom import), negative = surplus generation the island could
-            // not absorb (would-be phantom export). Both are 0.0 during
-            // normal (grid-connected) operation. See docs/outage-behavior.md.
-            if d.latest_env.grid.islanded() {
-                d.island_unserved_w = net_w.max(0.0);
-                d.island_excess_w = (-net_w).max(0.0);
+            // physics): while any bus is islanded there is no service
+            // connection, so any residual net flow inside a live island is a
+            // power-balance violation inside that island: positive = load
+            // the island sources failed to cover (would-be phantom import),
+            // negative = surplus generation the island could not absorb
+            // (would-be phantom export). The totals sum distinct live island
+            // components, so a dead main bus never contaminates a live
+            // sub-bus island and two disjoint live islands never cancel. Both
+            // are 0.0 during normal (grid-connected) operation. See
+            // docs/outage-behavior.md.
+            if d.latest_env.grid.any_bus_islanded() {
+                let (unserved_w, excess_w) = island_component_imbalance(d);
+                d.island_unserved_w = unserved_w;
+                d.island_excess_w = excess_w;
                 if d.island_unserved_w > ISLAND_UNSERVED_WARN_THRESHOLD_W {
                     // Per-run warn-once: the first occurrence records the
                     // scenario warning in the run's warning log (every
@@ -2567,7 +2746,9 @@ impl StepPipeline {
             // the non-dispatchable base load. The battery subtracts its port
             // net, not its attributed AC flow, so a hybrid's DC PV legs
             // never leak into the base load an EV's solar tracking reads.
-            base_load_w: d.ports.electrical.load_power_w - battery_port_w.max(0.0) - ev_w.max(0.0),
+            base_load_w: d.ports.electrical_totals().load_power_w
+                - battery_port_w.max(0.0)
+                - ev_w.max(0.0),
             net_grid_w: net_grid,
             battery_power_w: battery_w,
             ev_power_w: ev_w,
@@ -2595,13 +2776,20 @@ impl StepPipeline {
                 .filter_map(|idx| d.delivered_output(idx))
                 .map(|co| co.flows.electric_w.map_or(0.0, |e| e.net_consumption_w()))
                 .sum();
-            // The electrical solver scales the aggregate premise load by the
+            // The electrical solver scales each bus's load by its own
             // voltage-dependent ZIP factor, so its total is the ZIP-adjusted
             // net while the per-equipment outputs are nominal. Apply the same
-            // factor to the load portion before the like-for-like comparison
-            // (the identity at the constant-power default, `z == 1.0`).
-            let zip_scale = d.electrical_solver.effective_load_scale(&d.latest_env.grid);
-            let sum_equip_zip = sum_equip + d.ports.electrical.load_power_w * (zip_scale - 1.0);
+            // factor to each bus's load portion before the like-for-like
+            // comparison (the identity at the constant-power default,
+            // `z == 1.0`).
+            let mut sum_equip_zip = sum_equip;
+            for &bus in d.roster.bus_topology.buses() {
+                let Some(acc) = d.ports.electrical_on_bus(bus) else {
+                    continue;
+                };
+                let bus_scale = d.electrical_solver.bus_load_scale(&d.latest_env.grid, bus);
+                sum_equip_zip += acc.load_power_w * (bus_scale - 1.0);
+            }
             DwellingTelemetry::verify_consistency(d.clock.current_step(), sum_equip_zip, total)?;
         }
         d.ports.zero();
@@ -2628,4 +2816,33 @@ impl StepPipeline {
 
         Ok(())
     }
+}
+
+/// The island imbalance (W) summed over the distinct live island
+/// components: `(unserved, excess)`. A component with no energized bus
+/// contributes nothing, so a dead main bus never contaminates a live
+/// sub-bus island, and two disjoint live islands (one short, one long)
+/// never cancel. A single-bus island is one component, so the result is the
+/// pre-sub-bus `net.max(0.0)` / `(-net).max(0.0)` pair on bits.
+fn island_component_imbalance(d: &Dwelling) -> (f64, f64) {
+    let grid = &d.latest_env.grid;
+    let topology = &d.roster.bus_topology;
+    let mut unserved_w = 0.0;
+    let mut excess_w = 0.0;
+    for component in 0..topology.component_count() {
+        let mut net_w = 0.0;
+        let mut live = false;
+        for &bus in topology.buses() {
+            if topology.component_of(bus) != Some(component) || !grid.bus_energized(bus) {
+                continue;
+            }
+            live = true;
+            net_w += d.electrical_solver.bus_net_w(&d.ports, grid, bus);
+        }
+        if live {
+            unserved_w += net_w.max(0.0);
+            excess_w += (-net_w).max(0.0);
+        }
+    }
+    (unserved_w, excess_w)
 }

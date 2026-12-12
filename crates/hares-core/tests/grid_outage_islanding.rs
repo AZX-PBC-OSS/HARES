@@ -265,6 +265,7 @@ fn add_battery_with_discharge_limit(
     max_discharge_kw: f64,
 ) {
     let cfg = BatteryConfig {
+        backed_buses: None,
         equipment_id: None,
         zone_id: None,
         capacity_j: 10.0 * 3.6e6,

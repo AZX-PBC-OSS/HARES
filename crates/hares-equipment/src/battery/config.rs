@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use hares_types::{BmsMode, GridExportRule, HaresError};
+use hares_types::{BmsMode, BusId, GridExportRule, HaresError};
 
 use crate::config::EquipmentTypedConfig;
 use crate::pv::config::{DcPvConfig, PV_DC_AC_RATIO_MAX, PV_DC_AC_RATIO_MIN};
@@ -112,6 +112,17 @@ pub struct BatteryConfig {
     /// grid-following-only batteries that cannot island the home even when
     /// charged and dischargeable.
     pub grid_forming: Option<bool>,
+
+    /// The buses this battery's inverter output feeds during a utility
+    /// outage. `None` (the default) means every declared bus (whole-home
+    /// backup). `Some(list)` names one output component: the entries must be
+    /// non-empty, duplicate-free, and either all MAIN or all non-main. A
+    /// non-empty list may name a bus with no loads attached; that is a
+    /// structured init warning, not an error, so incremental equipment
+    /// ordering still assembles. An empty list is rejected: it would name a
+    /// source with no output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backed_buses: Option<Vec<BusId>>,
 
     // Actor-level dwell: minimum steps a mode/action must persist before it can change.
     // Defaults to 0 (no dwell enforcement) for backward compatibility.
@@ -392,6 +403,40 @@ impl BatteryConfig {
         if let Some(text) = &self.grid_export_rule {
             parse_grid_export_rule(text)?;
         }
+        if let Some(buses) = &self.backed_buses {
+            if buses.is_empty() {
+                return Err(HaresError::Equipment(
+                    "battery backed_buses must not be empty: an empty list names a \
+                     source with no output; omit the field to back every declared bus"
+                        .to_string(),
+                ));
+            }
+            let has_main = buses.iter().any(|bus| bus.is_main());
+            let has_non_main = buses.iter().any(|bus| !bus.is_main());
+            if has_main && has_non_main {
+                return Err(HaresError::Equipment(
+                    "battery backed_buses must name either the main bus or non-main \
+                     sub-buses, not a mix"
+                        .to_string(),
+                ));
+            }
+            let mut seen: Vec<BusId> = Vec::with_capacity(buses.len());
+            for bus in buses {
+                if seen.contains(bus) {
+                    return Err(HaresError::Equipment(format!(
+                        "battery backed_buses lists bus {bus} more than once"
+                    )));
+                }
+                seen.push(*bus);
+            }
+            if self.grid_forming == Some(false) {
+                return Err(HaresError::Equipment(
+                    "battery grid_forming must not be false when backed_buses is set: \
+                     a grid-following inverter cannot island the buses it backs"
+                        .to_string(),
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -646,6 +691,17 @@ impl hares_types::DescribeFields for BatteryConfig {
                 },
             ),
             (
+                "backed_buses",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the buses this battery backs during a utility outage: a \
+                         non-empty, duplicate-free list of bus ids, either all MAIN \
+                         or all non-main; absent means every declared bus",
+                    ),
+                    ..Default::default()
+                },
+            ),
+            (
                 "grid_forming",
                 hares_types::FieldMeta {
                     description: Some("whether the unit is grid-forming"),
@@ -741,6 +797,7 @@ mod tests {
 
     fn minimal_battery_config() -> BatteryConfig {
         BatteryConfig {
+            backed_buses: None,
             der_1547: None,
             equipment_id: None,
             zone_id: None,

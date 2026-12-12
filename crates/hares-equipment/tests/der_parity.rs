@@ -100,6 +100,7 @@ fn battery_cfg(capacity_energy_j: f64, initial_soc: f64, inverter_eta: f64) -> E
         "Battery".to_string(),
         "Battery".to_string(),
         BatteryConfig {
+            backed_buses: None,
             equipment_id: None,
             zone_id: None,
             capacity_j: capacity_energy_j,

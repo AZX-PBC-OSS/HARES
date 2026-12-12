@@ -118,6 +118,18 @@ macro_rules! delegate_equipment {
                 self.$inner.island_source_available()
             }
 
+            fn backed_buses(&self) -> Option<&[hares_types::BusId]> {
+                self.$inner.backed_buses()
+            }
+
+            fn is_island_source_capable(&self) -> bool {
+                self.$inner.is_island_source_capable()
+            }
+
+            fn supports_bidirectional_power(&self) -> bool {
+                self.$inner.supports_bidirectional_power()
+            }
+
             fn resolved_zip(&self) -> Option<hares_physics::zip::ResolvedZip> {
                 self.$inner.resolved_zip()
             }

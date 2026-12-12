@@ -1117,3 +1117,48 @@ fn electrical_bus_id_override_reaches_the_assembled_equipment_and_ports() {
         "the frozen port-slot table must carry the sub-bus accumulator"
     );
 }
+
+/// The typed `backed_buses` override reaches the assembled battery and its
+/// roster-frozen topology, so a UPS's output scope is configurable through
+/// the same real override path as every other typed field.
+#[test]
+fn backed_buses_override_reaches_the_assembled_topology() {
+    let overrides = json!({
+        "Battery": {"bms_mode": "\"Manual\"", "backed_buses": [1]}
+    });
+    let mut dwelling =
+        Dwelling::from_config(config(&fixture("base-battery.xml"), Some(overrides), 10))
+            .expect("a declared backed-buses scope must build");
+
+    // The assembly path raises the empty-backed-bus warning for BusId(1).
+    assert!(
+        dwelling
+            .take_warnings()
+            .iter()
+            .any(|w| w.source.as_ref() == "bus_topology"
+                && w.message.contains("no loads attached")),
+        "the assembled topology must warn about the empty backed sub-bus"
+    );
+
+    let battery = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().end_use == hares_types::EndUse::BATTERY)
+        .expect("the fixture carries a battery");
+    assert_eq!(
+        battery.backed_buses(),
+        Some(&[hares_types::BusId(1)][..]),
+        "the typed override must reach the battery's backed-buses scope"
+    );
+
+    dwelling.step().expect("first step");
+    assert!(
+        dwelling
+            .telemetry()
+            .expect("telemetry")
+            .bus_telemetry
+            .iter()
+            .any(|entry| entry.bus_id == hares_types::BusId(1)),
+        "the topology must consume the scope and report the sub-bus"
+    );
+}

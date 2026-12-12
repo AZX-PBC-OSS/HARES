@@ -25,8 +25,8 @@ use hares_output::{
 };
 use hares_tariff::{ElectricTariff, TariffEvaluator};
 use hares_types::{
-    AmbientLocation, CoreOutput, CustomAccumulator, EndUse, EquipmentId, FluidType, HaresError,
-    HumidityAccumulator, LoopId, PortDeclaration, PortSlots, TelemetrySlotCache,
+    AmbientLocation, BusId, CoreOutput, CustomAccumulator, EndUse, EquipmentId, FluidType,
+    HaresError, HumidityAccumulator, LoopId, PortDeclaration, PortSlots, TelemetrySlotCache,
     ThermalAccumulator, Warning, ZoneId, telemetry_keys as tk,
 };
 
@@ -40,6 +40,7 @@ use hares_output::recording::{
     build_zone_column_caches, enrich_schema_with_telemetry_units, zone_display_name,
 };
 
+use super::bus_topology::{self, BusTopology};
 use super::dispatcher::{describe_target, target_lost};
 use super::recording::{RecordingLayer, actor_telemetry_views, build_envelope_columns};
 use super::{
@@ -151,6 +152,14 @@ pub(super) struct RosterCaches {
     /// roster's declarations and rebuilt on every roster change; read by the
     /// step dispatcher to choose the coordinated site pipeline.
     pub(super) has_dc_coupled_pv: bool,
+    /// The roster-frozen electrical bus topology: which buses exist, which
+    /// equipment backs each during an outage, the island components, and the
+    /// bottom-up storage order. Rebuilt on every roster change; read on the
+    /// step path.
+    pub(super) bus_topology: BusTopology,
+    /// Whether the topology carries any non-main sub-bus. Read by the step
+    /// dispatcher's coordinated-pipeline trigger.
+    pub(super) has_sub_buses: bool,
 }
 
 impl Default for RosterCaches {
@@ -166,6 +175,8 @@ impl Default for RosterCaches {
             catalogue: Arc::new(Catalogue::default()),
             invariant_reads: Vec::new(),
             has_dc_coupled_pv: false,
+            bus_topology: BusTopology::default(),
+            has_sub_buses: false,
         }
     }
 }
@@ -242,6 +253,13 @@ struct RosterPlan {
     /// Whether the prospective roster carries an integrated DC-coupled PV
     /// array (a hybrid battery).
     has_dc_coupled_pv: bool,
+    /// The prospective roster's electrical bus topology.
+    bus_topology: BusTopology,
+    /// The structured warnings an empty backed sub-bus raises this change.
+    empty_backed_bus_warnings: Vec<Warning>,
+    /// The full set of backed buses those warnings cover, installed on the
+    /// dwelling so a later roster change does not repeat them.
+    warned_empty_backed_buses: Vec<BusId>,
 }
 
 /// The actor roster a roster change commits: which live actors stay (by
@@ -1608,6 +1626,11 @@ impl Dwelling {
         // `check_step_invariants` scans, not to the stage-rank execution order.
         let invariant_reads = build_invariant_read_caches(equipment, self.tank_node_keys.len());
 
+        // The roster-frozen bus topology: every fallible placement rule is
+        // decided here, before the change commits, so a rejected topology
+        // leaves the dwelling exactly as it was.
+        let topology = bus_topology::build(equipment, &self.warned_empty_backed_buses)?;
+
         Ok(RosterPlan {
             equipment_id_by_name,
             dispatch_targets: compute_equipment_dispatch_targets(equipment),
@@ -1621,6 +1644,9 @@ impl Dwelling {
             catalogue,
             invariant_reads,
             has_dc_coupled_pv: equipment.iter().any(|eq| eq.has_integrated_dc_pv()),
+            bus_topology: topology.topology,
+            empty_backed_bus_warnings: topology.empty_backed_bus_warnings,
+            warned_empty_backed_buses: topology.warned_empty_backed_buses,
         })
     }
 
@@ -1901,6 +1927,12 @@ impl Dwelling {
         self.equipment_id_by_name = plan.equipment_id_by_name;
         self.roster.catalogue = plan.catalogue;
         self.roster.has_dc_coupled_pv = plan.has_dc_coupled_pv;
+        self.roster.has_sub_buses = plan.bus_topology.has_sub_buses();
+        self.roster.bus_topology = plan.bus_topology;
+        self.warned_empty_backed_buses = plan.warned_empty_backed_buses;
+        for warning in plan.empty_backed_bus_warnings {
+            self.warnings.push_warning(warning);
+        }
         // Every actor's equipment binding goes stale on any identity change
         // (a replacement receives a new never-reused id, and an actor
         // registered before its equipment existed had no binding), and a

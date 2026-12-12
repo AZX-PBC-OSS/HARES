@@ -203,6 +203,7 @@ pub(super) fn resolve_batteries(
             "nominal energy capacity (kWh) is required to size the pack; no silent default permitted",
         )?;
         let cfg = BatteryConfig {
+            backed_buses: None,
             equipment_id: None,
             zone_id: None,
             capacity_j,

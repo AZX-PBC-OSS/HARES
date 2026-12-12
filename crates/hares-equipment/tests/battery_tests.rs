@@ -70,6 +70,7 @@ fn base_env() -> EnvironmentState {
 
 fn base_battery_config() -> BatteryConfig {
     BatteryConfig {
+        backed_buses: None,
         equipment_id: None,
         zone_id: None,
         capacity_j: 13.5 * 3.6e6,
@@ -219,6 +220,7 @@ fn soc_clamped_at_min_max() {
             "Battery".to_string(),
             "Battery".to_string(),
             BatteryConfig {
+                backed_buses: None,
                 initial_soc: Some(0.16),
                 grid_forming: None,
                 min_dwell_steps: 0,
@@ -255,6 +257,7 @@ fn soc_clamped_at_min_max() {
             "Battery".to_string(),
             "Battery".to_string(),
             BatteryConfig {
+                backed_buses: None,
                 initial_soc: Some(0.94),
                 grid_forming: None,
                 min_dwell_steps: 0,
@@ -830,6 +833,7 @@ fn hybrid_config(dc_pv: DcPvConfig, grid_forming: Option<bool>) -> EquipmentConf
         "Battery".to_string(),
         "Battery".to_string(),
         BatteryConfig {
+            backed_buses: None,
             dc_pv: Some(dc_pv),
             inverter_ac_limit_w: Some(5000.0),
             grid_forming,
@@ -1429,6 +1433,7 @@ fn hybrid_inverter_ac_power_never_exceeds_the_shared_limit() {
         "Battery".to_string(),
         "Battery".to_string(),
         BatteryConfig {
+            backed_buses: None,
             dc_pv: Some(dc_pv),
             inverter_ac_limit_w: Some(5000.0),
             max_charge_w: 2000.0,
@@ -1483,6 +1488,7 @@ fn hybrid_pv_charge_takes_priority_over_grid_charge() {
         "Battery".to_string(),
         "Battery".to_string(),
         BatteryConfig {
+            backed_buses: None,
             dc_pv: Some(dc_pv),
             inverter_ac_limit_w: Some(5000.0),
             max_charge_w: 2000.0,
@@ -1539,6 +1545,7 @@ fn hybrid_grid_charging_does_not_double_count_the_dc_dc_efficiency() {
             "Battery".to_string(),
             "Battery".to_string(),
             BatteryConfig {
+                backed_buses: None,
                 dc_pv: Some(dc_pv),
                 inverter_ac_limit_w: Some(5000.0),
                 dc_dc_efficiency: Some(dc_dc),
@@ -1684,6 +1691,7 @@ fn hybrid_grid_charge_respects_the_shared_inverter_limit() {
     let env = hybrid_env(&dc_pv, 0.0, false, None);
     let mut bat = make_hybrid_with_config(
         BatteryConfig {
+            backed_buses: None,
             dc_pv: Some(dc_pv),
             inverter_ac_limit_w: Some(1_000.0),
             ..base_battery_config()
@@ -1714,6 +1722,7 @@ fn hybrid_import_limit_does_not_throttle_dc_solar_charging() {
     let env = hybrid_env(&dc_pv, 1_000.0, false, None);
     let mut bat = make_hybrid_with_config(
         BatteryConfig {
+            backed_buses: None,
             dc_pv: Some(dc_pv),
             inverter_ac_limit_w: Some(5_000.0),
             import_limit_w: Some(500.0),
@@ -1758,6 +1767,7 @@ fn hybrid_import_limit_does_not_throttle_ac_surplus_charging() {
         let env = hybrid_env(&dc_pv, 0.0, outage, island_bus_pu);
         let mut bat = make_hybrid_with_config(
             BatteryConfig {
+                backed_buses: None,
                 dc_pv: Some(dc_pv),
                 inverter_ac_limit_w: Some(5_000.0),
                 import_limit_w: Some(500.0),
@@ -1798,6 +1808,7 @@ fn hybrid_ac_surplus_is_used_before_the_limited_utility_import() {
     let env = hybrid_env(&dc_pv, 0.0, false, None);
     let mut bat = make_hybrid_with_config(
         BatteryConfig {
+            backed_buses: None,
             dc_pv: Some(dc_pv),
             inverter_ac_limit_w: Some(5_000.0),
             import_limit_w: Some(500.0),
@@ -1843,6 +1854,7 @@ fn hybrid_grid_following_ceases_auxiliary_and_reactive_power() {
     let env = hybrid_env(&dc_pv, 800.0, true, Some(1.0));
     let mut bat = make_hybrid_with_config(
         BatteryConfig {
+            backed_buses: None,
             dc_pv: Some(dc_pv),
             inverter_ac_limit_w: Some(5_000.0),
             grid_forming: Some(false),
@@ -1887,6 +1899,7 @@ fn hybrid_discharge_respects_the_cold_pack_derate() {
         let env = hybrid_env(&dc_pv, 0.0, false, None);
         let mut bat = make_hybrid_with_config(
             BatteryConfig {
+                backed_buses: None,
                 dc_pv: Some(dc_pv),
                 inverter_ac_limit_w: Some(5_000.0),
                 initial_cell_temp_c: Some(cell_temp_c),
@@ -1923,6 +1936,7 @@ fn hybrid_soc_update_uses_temperature_derated_capacity() {
     let capacity_j = 13.5 * 3.6e6;
     let mut bat = make_hybrid_with_config(
         BatteryConfig {
+            backed_buses: None,
             dc_pv: Some(dc_pv),
             inverter_ac_limit_w: Some(5_000.0),
             initial_cell_temp_c: Some(-10.0),
@@ -1969,6 +1983,7 @@ fn hybrid_frequency_droop_respects_export_rule_and_inverter_limit() {
         env.grid.frequency_hz = 59.0;
         let mut bat = make_hybrid_with_config(
             BatteryConfig {
+                backed_buses: None,
                 dc_pv: Some(dc_pv),
                 inverter_ac_limit_w: Some(inverter_limit_w),
                 grid_export_rule: Some(rule.to_string()),
@@ -2017,6 +2032,7 @@ fn hybrid_frequency_boost_from_charging_preserves_one_way_flow() {
         env.grid.frequency_hz = 59.0;
         let mut bat = make_hybrid_with_config(
             BatteryConfig {
+                backed_buses: None,
                 dc_pv: Some(dc_pv),
                 inverter_ac_limit_w: Some(5_000.0),
                 der_1547: Some(Der1547Settings {
@@ -2070,6 +2086,7 @@ fn hybrid_over_frequency_reference_can_increase_charging() {
     env.grid.frequency_hz = 61.0;
     let mut bat = make_hybrid_with_config(
         BatteryConfig {
+            backed_buses: None,
             dc_pv: Some(dc_pv),
             inverter_ac_limit_w: Some(5_000.0),
             der_1547: Some(Der1547Settings {
@@ -2110,6 +2127,7 @@ fn hybrid_der_trip_ceases_ac_vars_and_dc_extraction() {
     env.grid.voltage_pu = 0.6;
     let mut bat = make_hybrid_with_config(
         BatteryConfig {
+            backed_buses: None,
             dc_pv: Some(dc_pv),
             inverter_ac_limit_w: Some(5_000.0),
             der_1547: Some(Der1547Settings {
@@ -2173,6 +2191,7 @@ fn hybrid_export_limit_does_not_throttle_local_load() {
     let env = hybrid_env(&dc_pv, 0.0, false, None);
     let mut bat = make_hybrid_with_config(
         BatteryConfig {
+            backed_buses: None,
             dc_pv: Some(dc_pv),
             inverter_ac_limit_w: Some(5_000.0),
             export_limit_w: Some(0.0),
@@ -2210,6 +2229,7 @@ fn ac_battery_site_export_allowance_limits_only_export() {
             "Battery".to_string(),
             "Battery".to_string(),
             BatteryConfig {
+                backed_buses: None,
                 export_limit_w: Some(persistent_limit_w),
                 ..base_battery_config()
             },
@@ -2339,6 +2359,7 @@ fn ac_battery_site_export_allowance_preserves_local_load_under_frequency() {
         "Battery".to_string(),
         "Battery".to_string(),
         BatteryConfig {
+            backed_buses: None,
             export_limit_w: Some(5_000.0),
             der_1547: Some(Der1547Settings {
                 category: Some(Der1547Category::CatII),
@@ -2425,6 +2446,7 @@ fn hybrid_site_export_allowances_are_ephemeral_and_clear_on_restore() {
     let env = hybrid_env(&dc_pv, 800.0, false, None);
     let mut bat = make_hybrid_with_config(
         BatteryConfig {
+            backed_buses: None,
             dc_pv: Some(dc_pv),
             inverter_ac_limit_w: Some(5_000.0),
             export_limit_w: Some(1_000.0),
@@ -2539,6 +2561,7 @@ fn hybrid_unavailable_period_power_outage_idles_pack_but_keeps_pv_running() {
     env.unavailable_periods.power_outage = true;
     let mut bat = make_hybrid_with_config(
         BatteryConfig {
+            backed_buses: None,
             dc_pv: Some(dc_pv),
             inverter_ac_limit_w: Some(5_000.0),
             standby_power_w: Some(25.0),
@@ -2642,6 +2665,7 @@ fn hybrid_power_limit_constrains_integrated_pv_delivery_and_export() {
     let env = hybrid_env(&dc_pv, 1_000.0, false, None);
     let mut bat = make_hybrid_with_config(
         BatteryConfig {
+            backed_buses: None,
             dc_pv: Some(dc_pv),
             inverter_ac_limit_w: Some(5_000.0),
             initial_soc: Some(0.95),

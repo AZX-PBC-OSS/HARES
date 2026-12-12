@@ -18,14 +18,19 @@ use std::sync::Arc;
 use hares_control::{DispatchRequest, DispatchTarget};
 use hares_equipment::PackPreconditioning;
 use hares_types::{
-    ControlCapabilities, EnvironmentState, EquipmentDescriptor, EquipmentId, HaresError, Telemetry,
-    TelemetryField, ThermostatAxes, ZoneId,
+    BusId, ControlCapabilities, EnvironmentState, EquipmentDescriptor, EquipmentId, HaresError,
+    Telemetry, TelemetryField, ThermostatAxes, ZoneId,
 };
 
 /// What an actor reads about one equipment when its bindings resolve.
 #[derive(Clone, Copy, Debug)]
 pub struct ActorEquipment<'a> {
     pub descriptor: &'a EquipmentDescriptor,
+    /// The equipment's configured electrical input bus.
+    pub electrical_bus_id: BusId,
+    /// Its explicitly backed output buses, or `None` for whole-home or
+    /// non-source equipment, as declared by `Equipment::backed_buses`.
+    pub backed_buses: Option<&'a [BusId]>,
     /// The setpoints its thermostat serves, as the equipment declares them.
     pub thermostat_axes: Option<ThermostatAxes>,
     /// The EV's nameplate pack-preconditioning capability when the equipment
