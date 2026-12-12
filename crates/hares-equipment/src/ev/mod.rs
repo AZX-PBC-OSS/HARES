@@ -10,8 +10,8 @@ use hares_types::{
     BatteryChemistry, ChargingLevel, ChargingPriority, ChargingStrategy, ControlCapabilities,
     ControlSignal, CoreCapabilities, CoreFlows, CoreOutput, CorePerformance, CoreState, DRLevel,
     ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor, EquipmentId, EvConnectionState,
-    ExecutionStage, FuelType, HaresError, OperatingMode, PlugInPolicy, PortContribution,
-    PortDeclaration, PortSlots, Soc, Telemetry, Warning, demand_response_command,
+    EvDriverMode, ExecutionStage, FuelType, HaresError, OperatingMode, PlugInPolicy,
+    PortContribution, PortDeclaration, PortSlots, Soc, Telemetry, Warning, demand_response_command,
 };
 
 use crate::battery::ocv::{OcvTable, UNegTable};
@@ -189,6 +189,10 @@ pub struct Ev {
 
     charging_strategy: ChargingStrategy,
     plug_in_policy: PlugInPolicy,
+    /// Whether the dwelling auto-registers the built-in `EvDriver:<name>` actor
+    /// for this EV. Configuration-derived, not checkpointed: a restored EV
+    /// takes its mode from the config `init` reads.
+    driver_mode: EvDriverMode,
 
     power_limit_w: Option<f64>,
     /// External active power setpoint [kW]. Positive = charging command,
@@ -318,6 +322,7 @@ impl Ev {
         let fuel_economy_j_per_m = DEFAULT_FUEL_ECONOMY_J_PER_M;
         let charging_strategy = ChargingStrategy::Immediate { target_soc: 1.0 };
         let plug_in_policy = PlugInPolicy::Always;
+        let driver_mode = EvDriverMode::Auto;
         let charging_priority = ChargingPriority::default();
 
         let ev = Self {
@@ -381,6 +386,7 @@ impl Ev {
             v2l_power_w: 0.0,
             charging_strategy,
             plug_in_policy,
+            driver_mode,
             power_limit_w: None,
             power_setpoint_w: None,
             charging_priority,
@@ -417,6 +423,12 @@ impl Ev {
 
     pub fn charging_strategy(&self) -> &ChargingStrategy {
         &self.charging_strategy
+    }
+
+    /// The EV's effective driver mode: [`EvDriverMode::Auto`] unless the config
+    /// set `driver_mode` to `Manual`.
+    pub fn driver_mode(&self) -> EvDriverMode {
+        self.driver_mode
     }
 
     fn init_typed(
@@ -529,6 +541,7 @@ impl Ev {
             .unwrap_or(DEFAULT_FUEL_ECONOMY_J_PER_M);
         self.ready_soc = c.ready_soc.unwrap_or(self.soc_max);
         self.power_limit_w = c.power_limit_w;
+        self.driver_mode = c.driver_mode.unwrap_or_default();
         self.charging_priority = c.charging_priority.unwrap_or_default();
 
         self.power_factor = c.power_factor.unwrap_or(1.0);
@@ -598,6 +611,37 @@ impl Ev {
             self.plug_in_policy = parse_plug_in_policy(policy_str)?;
         } else {
             self.plug_in_policy = PlugInPolicy::Always;
+        }
+
+        // A `Manual` EV registers no built-in driver, so an explicit
+        // `charging_strategy` or `plug_in_policy` has no consumer. The fields
+        // are still parsed and validated above (fail-closed on malformed
+        // input); this warning makes the ignored configuration observable
+        // rather than silently inert.
+        if self.driver_mode == EvDriverMode::Manual {
+            let unused: Vec<&str> = [
+                c.charging_strategy.is_some().then_some("charging_strategy"),
+                c.plug_in_policy.is_some().then_some("plug_in_policy"),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            if !unused.is_empty() {
+                self.warnings.push(Warning::new(
+                    self.descriptor.name.as_str(),
+                    format!(
+                        "EV: driver_mode is Manual but {} {} configured; {} \
+                         unused without a built-in driver",
+                        unused.join(" and "),
+                        if unused.len() == 1 { "is" } else { "are" },
+                        if unused.len() == 1 {
+                            "the setting is"
+                        } else {
+                            "the settings are"
+                        },
+                    ),
+                ));
+            }
         }
 
         // Reset transient state
@@ -2360,6 +2404,14 @@ impl Equipment for Ev {
     }
 
     fn actor_seed(&self) -> Option<crate::ActorSeed> {
+        // A Manual EV registers no built-in driver: an external controller
+        // owns every ControlSignal (the `BmsMode::Manual` contract). The EV
+        // still publishes its pack preconditioning through
+        // `Equipment::pack_preconditioning`, so a driver a caller registers
+        // itself receives the same capability.
+        if self.driver_mode == EvDriverMode::Manual {
+            return None;
+        }
         // The driver actor is the vehicle-use simulation (departures, trips,
         // SOC depletion), not just charging-schedule logic: every strategy,
         // `Immediate` included, needs it or the EV never leaves home, never
@@ -2375,32 +2427,42 @@ impl Equipment for Ev {
             capacity_j: self.battery_capacity_j_rated,
             max_charge_w: self.home_evse_rating_w(),
             fuel_economy_j_per_m: self.fuel_economy_j_per_m,
-            // A charging-curve LUT bypasses the linear BMS temperature ramp
-            // in `compute_charging_power_w`, so `charge_derate_at_threshold`
-            // from that ramp does not describe the LUT's hold-temperature
-            // acceptance rate. Omit the linear-ramp preconditioning shortcut
-            // when a LUT is active so the driver stays on the conservative
-            // instantaneous fallback instead of under-predicting charge time.
-            pack_preconditioning: self.charging_curve_lut.is_none().then(|| {
-                crate::PackPreconditioning {
-                    heater_power_w: self.heater_power_w,
-                    pack_thermal_mass_j_per_k: self.thermal_mass_j_per_k,
-                    pack_ua_w_per_k: self.ua_w_per_k,
-                    heater_threshold_c: self.heater_threshold_c,
-                    // The derate the pack reaches once warmed to the heater
-                    // threshold: the hold-temperature charge capability the
-                    // driver's preconditioning estimate holds at. Zero when
-                    // the threshold sits at or below the plating cutoff, so
-                    // the estimate correctly falls back instead of promising
-                    // a charge the pack could never accept.
-                    charge_derate_at_threshold: crate::linear_temp_derate(
-                        self.heater_threshold_c,
-                        self.min_charge_temp_c,
-                        self.full_power_temp_c,
-                    ),
-                    charging_efficiency: self.charging_efficiency,
-                }
-            }),
+            pack_preconditioning: self.pack_preconditioning(),
+        })
+    }
+
+    fn pack_preconditioning(&self) -> Option<crate::PackPreconditioning> {
+        // The single source of truth for EV pack preconditioning, read by
+        // both the built-in driver seed and every metadata reader
+        // (`Dwelling::actor_equipment`, `ev_driver_actor_for`) independent of
+        // `driver_mode`: a Manual EV still publishes its capability to a
+        // caller-registered driver.
+        //
+        // A charging-curve LUT bypasses the linear BMS temperature ramp in
+        // `compute_charging_power_w`, so `charge_derate_at_threshold` from
+        // that ramp does not describe the LUT's hold-temperature acceptance
+        // rate. Omit the linear-ramp preconditioning shortcut when a LUT is
+        // active so the driver stays on the conservative instantaneous
+        // fallback instead of under-predicting charge time.
+        self.charging_curve_lut.is_none().then(|| {
+            crate::PackPreconditioning {
+                heater_power_w: self.heater_power_w,
+                pack_thermal_mass_j_per_k: self.thermal_mass_j_per_k,
+                pack_ua_w_per_k: self.ua_w_per_k,
+                heater_threshold_c: self.heater_threshold_c,
+                // The derate the pack reaches once warmed to the heater
+                // threshold: the hold-temperature charge capability the
+                // driver's preconditioning estimate holds at. Zero when
+                // the threshold sits at or below the plating cutoff, so
+                // the estimate correctly falls back instead of promising
+                // a charge the pack could never accept.
+                charge_derate_at_threshold: crate::linear_temp_derate(
+                    self.heater_threshold_c,
+                    self.min_charge_temp_c,
+                    self.full_power_temp_c,
+                ),
+                charging_efficiency: self.charging_efficiency,
+            }
         })
     }
 

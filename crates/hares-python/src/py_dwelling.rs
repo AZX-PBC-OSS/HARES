@@ -670,6 +670,10 @@ fn ev_config_from_py(ev: &PyEv) -> Result<EquipmentConfig, HaresError> {
         initial_connection_state: ev
             .initial_connection_state
             .map(|state| EvConnectionState::from(state).to_string()),
+        // The Python `EvDriverMode` crosses the boundary here: `Manual`
+        // reaches `EvConfig`, so the assembled EV registers no built-in
+        // `EvDriver:<name>` actor.
+        driver_mode: ev.driver_mode.map(Into::into),
         power_factor: ev.power_factor,
         charger_capacity_va: ev.charger_capacity_va,
         cc_cv_transition_soc: None,
@@ -1830,9 +1834,11 @@ impl PyDwelling {
         Ok(())
     }
 
-    /// Add an EV with the driver actor that simulates its use. The driver
-    /// joins with the EV; drivers and battery managers already attached to
-    /// other equipment keep their state.
+    /// Add an EV. An `Auto` EV joins with the driver actor that simulates
+    /// its use, so drivers and battery managers already attached to other
+    /// equipment keep their state. An EV built with `driver_mode=EvDriverMode.Manual`
+    /// joins actorless, leaving every control signal to the caller; pair it
+    /// with `add_actor_by_name` when an external `EvDriver` should own it.
     pub fn add_ev(&mut self, ev: &PyEv) -> PyResult<()> {
         let mut dwelling = self.acquire()?;
         let eq = self.prepare_ev(ev, &dwelling)?;
@@ -1840,6 +1846,12 @@ impl PyDwelling {
         Ok(())
     }
 
+    /// Add a catalog EV with the archetype `EvDriver` attached explicitly:
+    /// the driver actor is built from the vehicle spec and archetype preset
+    /// and registered under the canonical `EvDriver:<name>` name, so it takes
+    /// the place of the driver an `Auto` EV's actor seed would otherwise
+    /// build. Use it when the caller wants the built-in use simulation with
+    /// an explicit seed and archetype instead of the dwelling's default.
     pub fn add_ev_with_driver(
         &mut self,
         vehicle_id: PyVehicleId,
@@ -1863,6 +1875,7 @@ impl PyDwelling {
             spec,
             preset,
             Some(max_power_w),
+            None,
         ))
         .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
 
@@ -2770,15 +2783,8 @@ fn ev_driver_actor_for(
     params: hares_core::actors::EvDriverParams,
     day_roll: hares_core::ChaCha8Rng,
 ) -> hares_core::actors::EvDriverActor {
-    let pack_preconditioning = match equipment.actor_seed() {
-        Some(hares_equipment::ActorSeed::Ev {
-            pack_preconditioning,
-            ..
-        }) => pack_preconditioning,
-        _ => None,
-    };
     hares_core::actors::EvDriverActor::new(actor_name, target, params, day_roll)
-        .with_pack_preconditioning(pack_preconditioning)
+        .with_pack_preconditioning(equipment.pack_preconditioning())
 }
 
 /// The driver params an EV added through `add_ev_with_driver` is built
@@ -4986,15 +4992,13 @@ mod tests {
         }
     }
 
-    /// `add_ev_with_driver` attaches the EV's nameplate pack-preconditioning
-    /// capability to the live driver, the same wiring the dwelling's built-in
-    /// seed path performs. A cold, derated, connected home session then
-    /// reports the supply-aware two-term estimate, not the ambient fallback
-    /// the driver would publish without the capability. This exercises the
-    /// production `ev_driver_actor_for` seam, so dropping the attachment
-    /// fails it.
+    /// `ev_driver_actor_for` attaches a Manual EV's nameplate
+    /// pack-preconditioning capability to the live driver even though the EV
+    /// has no built-in actor seed. A cold, derated, connected home session
+    /// then reports the supply-aware two-term estimate, not the ambient
+    /// fallback the driver would publish without the capability.
     #[test]
-    fn add_ev_with_driver_attaches_the_equipment_pack_preconditioning() {
+    fn ev_driver_actor_for_attaches_manual_ev_pack_preconditioning() {
         let _test_count_exclusive = crate::py_dwelling::TEST_COUNT_EXCLUSIVITY
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -5015,34 +5019,32 @@ mod tests {
             spec,
             preset,
             Some(max_power_w),
+            Some(crate::py_enums::PyEvDriverMode::Manual),
         ))
-        .expect("EV config");
+        .expect("Manual EV config");
         let env = pv_env(30.0, 180.0);
         let registry = EquipmentRegistry::new();
         let mut eq = registry
             .create("EV", config.clone())
             .expect("EV should be registered");
         eq.init(&config, &env).expect("EV init");
+        assert!(
+            eq.actor_seed().is_none(),
+            "test precondition: a Manual EV has no built-in actor seed"
+        );
 
         // The producer end: the equipment publishes a usable capability.
-        match eq.actor_seed() {
-            Some(hares_equipment::ActorSeed::Ev {
-                pack_preconditioning: Some(capability),
-                ..
-            }) => {
-                assert!(
-                    capability.heater_power_w > 0.0,
-                    "precondition: the default EV carries a pack heater"
-                );
-                assert!(
-                    capability.charge_derate_at_threshold > 0.0,
-                    "precondition: the default EV has a chargeable heater threshold"
-                );
-            }
-            other => {
-                panic!("the EV must publish a pack-preconditioning capability, got {other:?}")
-            }
-        }
+        let capability = eq
+            .pack_preconditioning()
+            .expect("the EV must publish a pack-preconditioning capability");
+        assert!(
+            capability.heater_power_w > 0.0,
+            "precondition: the default EV carries a pack heater"
+        );
+        assert!(
+            capability.charge_derate_at_threshold > 0.0,
+            "precondition: the default EV has a chargeable heater threshold"
+        );
 
         let make_params = || EvDriverParams {
             strategy: ChargingStrategy::Immediate { target_soc: 1.0 },

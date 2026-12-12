@@ -324,17 +324,21 @@ class TestEvPowerFactorCharging:
 
 class TestEvReactiveSetpoint:
     def _make_ev_dwelling(self, **ev_kw: Any):
-        from hares import EV, EvConnectionState
+        from hares import EV, EvConnectionState, EvDriverMode
 
         dw = make_dwelling(
             duration_s=600, time_res_s=60, start_time="2019-07-01T12:00:00"
         )
         dw.initialize()
+        # Manual so the commanded PowerSetpoint is the only writer: the
+        # built-in Auto driver would otherwise override it with its own
+        # charging target and the exact active-power assertions would drift.
         defaults: dict[str, Any] = dict(
             capacity_j=270000000,
             max_charging_power_w=7200,
             initial_soc=0.5,
             initial_connection_state=EvConnectionState.HomePluggedIn,
+            driver_mode=EvDriverMode.Manual,
         )
         defaults.update(ev_kw)
         ev = EV("TestEV", **defaults)
@@ -352,7 +356,11 @@ class TestEvReactiveSetpoint:
         dw.step()
 
         tel = _equipment_telemetry(dw, "TestEV")
+        p = tel["active_power_kw"]
         q = tel["reactive_power_kvar"]
+        assert p == pytest.approx(2000.0, rel=1e-6), (
+            f"PowerSetpoint(2000 W) should command exactly 2000 W, got P={p}"
+        )
         assert math.isclose(q, 1500.0, rel_tol=1e-6), (
             f"ReactiveSetpoint(1.5 kvar) should override baseline pf, got Q={q} var"
         )
@@ -368,7 +376,9 @@ class TestEvReactiveSetpoint:
         tel = _equipment_telemetry(dw, "TestEV")
         p = tel["active_power_kw"]
         q = tel["reactive_power_kvar"]
-        assert p > 0.0
+        assert p == pytest.approx(2000.0, rel=1e-6), (
+            f"PowerSetpoint(2000 W) should command exactly 2000 W, got P={p}"
+        )
         expected_q = p * math.tan(math.acos(0.8))
         assert math.isclose(q, expected_q, rel_tol=1e-6), (
             f"PowerFactorSetpoint(0.8): expected Q={expected_q}, got Q={q}"
@@ -384,7 +394,11 @@ class TestEvReactiveSetpoint:
         dw.step()
 
         tel = _equipment_telemetry(dw, "TestEV")
+        p = tel["active_power_kw"]
         q = tel["reactive_power_kvar"]
+        assert p == pytest.approx(2000.0, rel=1e-6), (
+            f"PowerSetpoint(2000 W) should command exactly 2000 W, got P={p}"
+        )
         assert math.isclose(q, 750.0, rel_tol=1e-6), (
             f"PowerSetpoint(reactive=750 var) should set Q=750 var, got Q={q}"
         )
@@ -398,6 +412,9 @@ class TestEvReactiveSetpoint:
         dw.step()
         tel_before = _equipment_telemetry(dw, "TestEV")
         p_before = tel_before["active_power_kw"]
+        assert p_before == pytest.approx(3000.0, rel=1e-6), (
+            f"PowerSetpoint(3000 W) should command exactly 3000 W, got P={p_before}"
+        )
 
         dw.apply_control("TestEV", ControlSignal.reactive_setpoint(var=500.0))
         dw.step()
@@ -415,18 +432,21 @@ class TestEvReactiveSetpoint:
 
 class TestDefaultEvZeroQ:
     def test_default_ev_emits_q_zero_and_real_power_unchanged(self):
-        from hares import EV, ControlSignal, EvConnectionState
+        from hares import EV, ControlSignal, EvConnectionState, EvDriverMode
 
         dw = make_dwelling(
             duration_s=600, time_res_s=60, start_time="2019-07-01T12:00:00"
         )
         dw.initialize()
+        # Manual so the 3000 W PowerSetpoint is the exact commanded active
+        # power; the Auto driver would override it with its own target.
         ev = EV(
             "TestEV",
             capacity_j=270000000,
             max_charging_power_w=7200,
             initial_soc=0.5,
             initial_connection_state=EvConnectionState.HomePluggedIn,
+            driver_mode=EvDriverMode.Manual,
         )
         dw.add_ev(ev)
         dw.apply_control("TestEV", ControlSignal.power_setpoint(active_power_w=3000.0))
@@ -437,13 +457,18 @@ class TestDefaultEvZeroQ:
         assert co.reactive_power_var is not None, (
             "EV with REACTIVE cap must set reactive_power_kvar to Some"
         )
+        assert co.electric_w == pytest.approx(3000.0, rel=1e-6), (
+            f"CoreOutput.electric_w should equal the 3000 W command, got {co.electric_w}"
+        )
+        assert tel["active_power_kw"] == pytest.approx(3000.0, rel=1e-6), (
+            f"Active power should be exactly 3000 W, got {tel['active_power_kw']}"
+        )
         assert abs(co.reactive_power_var) < 1e-9, (
             f"Default pf=1.0 should give Q≈0, got {co.reactive_power_var}"
         )
         assert abs(tel["reactive_power_kvar"]) < 1e-9, (
-            f"Telemetry Q should be ≈0 for default EV, got {tel['reactive_power_var']}"
+            f"Telemetry Q should be ≈0 for default EV, got {tel['reactive_power_kvar']}"
         )
-        assert tel["active_power_kw"] > 0, "Real power should be >0 with power setpoint"
 
 
 # ---------------------------------------------------------------------------

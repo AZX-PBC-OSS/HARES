@@ -213,6 +213,56 @@ The driver's `needed_charge_hours` estimate keys on the equipment's published ch
 | `EvSetReadyBy` | Latch the ready-by deadline (departure hour + target SOC) |
 | `EvClearReadyBy` | Clear the latched ready-by deadline (the driver's trip cancellation) |
 
+## Driver Mode and Control Ownership
+
+An EV either runs its built-in use simulation or it does not. `EvDriverMode`
+selects which, and the mode is the single-writer contract for every control
+signal the EV accepts.
+
+| Mode | Built-in `EvDriver:<name>` actor | Owner of the EV's control signals |
+|------|----------------------------------|-----------------------------------|
+| `Auto` (default) | Attached at assembly, and re-attached by `set_tariff` / `auto_register_actors` | The driver |
+| `Manual` | Never attached | The caller |
+
+`Auto` is the default and preserves the pre-existing behavior: the driver
+simulates departures, trips, SOC depletion and the charging schedule, so an
+external `PowerSetpoint` competes with the driver's own `SOCTarget` and
+schedule. `Manual` leaves the EV actorless, so the caller's `ControlSignal`s
+are the only writer and nothing overwrites them on Step 0, Step 1, or the
+driver's scheduled departure and arrival events.
+
+`driver_mode` is config-backed (`EvConfig::driver_mode`, the Python
+`EV(driver_mode=...)` keyword and `EV.driver_mode` property, and the
+`"driver_mode"` HPXML override), so the target configuration supplies the mode
+across assembly, same-config checkpoint restore, and roster rebuilds (restoring
+a checkpoint whose actor roster does not match the target dwelling fails
+closed). An omitted or `None` value resolves to `Auto`. A
+`Manual` EV that also states an explicit `charging_strategy` or
+`plug_in_policy` still parses and validates those fields (malformed input
+fails closed) and emits one warning: without a built-in driver the fields are
+unused.
+
+Three construction paths decide the driver, and they are mutually exclusive
+by design:
+
+- `Dwelling.add_ev(ev)` with `driver_mode=EvDriverMode.Auto` (the default)
+  attaches the built-in `EvDriver:<name>`.
+- `Dwelling.add_ev_with_driver(vehicle_id, archetype_id, seed)` attaches an
+  archetype driver explicitly under the same canonical `EvDriver:<name>`
+  name, taking the place of the built-in one.
+- `Dwelling.add_ev(ev)` with `driver_mode=EvDriverMode.Manual` attaches
+  nothing. Pair the EV with a caller-registered actor
+  (`Dwelling.add_actor_by_name`) when an external driver should own it; the
+  EV still publishes its nameplate
+  pack-preconditioning capability to any registered `EvDriver`, and live
+  charging-curve LUT changes reach it through the equipment refresh.
+
+With a `Manual` EV the caller writes every control directly: in Python, an
+explicit `ControlSignal.power_setpoint(active_power_w=0.0)` holds the EV idle,
+a positive value charges, and a negative value discharges V2L/V2G. `EvPlugIn`
+sets the connection state, `EvDrive` debits the pack for a disconnected trip,
+and `EvAwayCharge` charges off-site without residential power.
+
 ## Port Interactions
 
 ```mermaid

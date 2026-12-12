@@ -1636,3 +1636,142 @@ fn ev_init_typed_sets_fields_from_ev_config() {
     assert_eq!(ev.charging_level, ChargingLevel::L2);
     assert!((ev.rated_power_w - 7200.0).abs() < 1e-6);
 }
+
+/// A `Manual` EV config carrying the given explicit schedule settings.
+fn manual_ev_config(strategy: Option<&str>, policy: Option<&str>) -> EquipmentConfig {
+    let mut raw = base_raw();
+    raw.insert(
+        KEY_DRIVER_MODE.to_string(),
+        crate::config::ConfigValue::Text("Manual".to_string()),
+    );
+    if let Some(strategy) = strategy {
+        raw.insert(
+            KEY_CHARGING_STRATEGY.to_string(),
+            crate::config::ConfigValue::Text(strategy.to_string()),
+        );
+    }
+    if let Some(policy) = policy {
+        raw.insert(
+            KEY_PLUG_IN_POLICY.to_string(),
+            crate::config::ConfigValue::Text(policy.to_string()),
+        );
+    }
+    ev_config(raw)
+}
+
+/// A `Manual` EV registers no built-in driver, so an explicit
+/// `charging_strategy` or `plug_in_policy` has no consumer. `init` emits
+/// exactly one structured warning naming every unused setting, so the ignored
+/// configuration is observable rather than silently inert; `Auto` consumes the
+/// settings and does not warn.
+#[test]
+fn manual_mode_warns_about_explicit_schedule_settings() {
+    let valid_strategy = r#"{"Immediate":{"target_soc":0.9}}"#;
+    let valid_policy = r#""Always""#;
+
+    // Manual with neither setting: no warning.
+    let config = manual_ev_config(None, None);
+    let mut ev = Ev::new(config.clone());
+    ev.init(&config, &sample_env()).unwrap();
+    let mut drained = Vec::new();
+    ev.drain_warnings(&mut drained);
+    assert!(
+        drained.is_empty(),
+        "a Manual EV with no explicit schedule settings must not warn, got {drained:?}"
+    );
+
+    // Manual with each explicit setting (and both together): one warning
+    // naming every unused field.
+    for (strategy, policy, expected) in [
+        (Some(valid_strategy), None, vec!["charging_strategy"]),
+        (None, Some(valid_policy), vec!["plug_in_policy"]),
+        (
+            Some(valid_strategy),
+            Some(valid_policy),
+            vec!["charging_strategy", "plug_in_policy"],
+        ),
+    ] {
+        let config = manual_ev_config(strategy, policy);
+        let mut ev = Ev::new(config.clone());
+        ev.init(&config, &sample_env()).unwrap();
+        let mut drained = Vec::new();
+        ev.drain_warnings(&mut drained);
+        assert_eq!(
+            drained.len(),
+            1,
+            "exactly one warning for {expected:?}, got {drained:?}"
+        );
+        assert_eq!(drained[0].source.as_ref(), "EV #1");
+        assert_eq!(drained[0].step_index, None);
+        for field in expected {
+            assert!(
+                drained[0].message.contains(field),
+                "the warning must name '{field}': {}",
+                drained[0].message
+            );
+        }
+        assert!(
+            drained[0].message.contains("without a built-in driver"),
+            "the warning must explain the setting is unused: {}",
+            drained[0].message
+        );
+    }
+
+    // The warning is Manual-only: Auto with explicit settings does not warn.
+    let mut raw = base_raw();
+    raw.insert(
+        KEY_CHARGING_STRATEGY.to_string(),
+        crate::config::ConfigValue::Text(valid_strategy.to_string()),
+    );
+    raw.insert(
+        KEY_PLUG_IN_POLICY.to_string(),
+        crate::config::ConfigValue::Text(valid_policy.to_string()),
+    );
+    let config = ev_config(raw);
+    let mut ev = Ev::new(config.clone());
+    ev.init(&config, &sample_env()).unwrap();
+    let mut drained = Vec::new();
+    ev.drain_warnings(&mut drained);
+    assert!(
+        drained.is_empty(),
+        "Auto mode consumes the explicit settings and must not warn, got {drained:?}"
+    );
+}
+
+/// Parsing and validating `charging_strategy` and `plug_in_policy` is
+/// unconditional: a malformed value fails `init` in `Manual` mode exactly as
+/// it does in `Auto` mode, before any warning is raised.
+#[test]
+fn manual_mode_still_fails_closed_on_malformed_schedule_settings() {
+    for (key, bad) in [
+        (KEY_CHARGING_STRATEGY, "not json"),
+        (KEY_CHARGING_STRATEGY, r#"{"NoSuchVariant":{}}"#),
+        (KEY_PLUG_IN_POLICY, "not json"),
+        (KEY_PLUG_IN_POLICY, r#"{"LowSoc":{"threshold":1.5}}"#),
+    ] {
+        let mut raw = base_raw();
+        raw.insert(
+            KEY_DRIVER_MODE.to_string(),
+            crate::config::ConfigValue::Text("Manual".to_string()),
+        );
+        raw.insert(
+            key.to_string(),
+            crate::config::ConfigValue::Text(bad.to_string()),
+        );
+        let config = ev_config(raw);
+        let mut ev = Ev::new(config.clone());
+        let err = ev
+            .init(&config, &sample_env())
+            .expect_err("malformed schedule settings must fail closed in Manual mode");
+        assert!(
+            err.to_string().contains(key),
+            "the error must name {key}, got {err}"
+        );
+        let mut drained = Vec::new();
+        ev.drain_warnings(&mut drained);
+        assert!(
+            drained.is_empty(),
+            "a failed init must not also warn, got {drained:?}"
+        );
+    }
+}

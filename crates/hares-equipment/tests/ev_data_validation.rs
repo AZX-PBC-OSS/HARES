@@ -192,6 +192,7 @@ fn l1_ev_config(
             plug_in_policy: None,
             power_limit_w: None,
             initial_connection_state: None,
+            driver_mode: None,
             power_factor: None,
             charger_capacity_va: None,
             cc_cv_transition_soc: None,

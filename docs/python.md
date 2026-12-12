@@ -254,6 +254,28 @@ name; a unit that names none fails when the dwelling is built.
   `hpwh_winter_cop_under_the_vapour_conserving_blend_against_the_rh_average`
   test in `hares-equipment`).
 
+## EV driver mode
+
+`EV` takes a keyword-only `driver_mode` and reports the configured value
+back as the `EV.driver_mode` property (`None` when omitted). The value is an
+`EvDriverMode` (`Auto` or `Manual`, with `EvDriverMode.auto()` /
+`EvDriverMode.manual()` and the case-insensitive
+`EvDriverMode.from_str("auto")` / `EvDriverMode.from_str("manual")`).
+
+`Auto` (the default, and what an omitted or `None` `driver_mode` resolves
+to) attaches the built-in `EvDriver:<name>` actor to the EV when it joins a
+dwelling, so the vehicle-use simulation owns its charging. `Manual` leaves
+the EV actorless: `Dwelling.add_ev(ev)` registers no driver, and every
+`ControlSignal` the EV accepts (`PowerSetpoint`, `SOCTarget`, `EvPlugIn`,
+`EvDrive`, `EvAwayCharge`) is yours to write. Use
+`Dwelling.add_ev_with_driver(vehicle_id, archetype_id, seed)` to attach an
+archetype driver explicitly (replacing the default built-in driver), or
+`Dwelling.add_actor_by_name` to pair a
+`Manual` EV with your own actor. The ownership contract, the idle
+`ControlSignal.power_setpoint(active_power_w=0.0)` behavior and the
+`EvPlugIn` / `EvDrive` / `EvAwayCharge` controls are described in
+[equipment/ev.md](equipment/ev.md).
+
 ## Reinforcement learning
 
 The `hares.rl` package wraps the engine in Gymnasium environments

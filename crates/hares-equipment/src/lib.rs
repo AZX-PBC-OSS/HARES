@@ -52,9 +52,9 @@ use hares_types::{
 ///
 /// All fields are SI: heater and loss powers in W, thermal mass in J/K,
 /// temperatures in degrees Celsius, and the efficiency is a dimensionless
-/// (0, 1] factor. The capability is immutable nameplate data rebuilt from
-/// the equipment's `actor_seed()` on every assembly, never persisted in an
-/// actor checkpoint.
+/// (0, 1] factor. The capability is immutable nameplate data read from the
+/// equipment's [`Equipment::pack_preconditioning`] on every assembly, never
+/// persisted in an actor checkpoint.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PackPreconditioning {
     /// Pack-heater nameplate power \[W\]. Zero when the vehicle has no heater.
@@ -451,6 +451,17 @@ pub trait Equipment: Send + Sync {
     /// Returns an actor seed if this equipment wants a built-in actor
     /// auto-registered during dwelling initialization.
     fn actor_seed(&self) -> Option<ActorSeed> {
+        None
+    }
+
+    /// The nameplate pack-preconditioning capability this equipment publishes
+    /// to any driver actor that targets it, `None` when it has none.
+    ///
+    /// Read on its own, independent of [`Self::actor_seed`]: an EV configured
+    /// with no built-in driver still publishes its capability so a driver a
+    /// caller registers itself receives the same supply-aware cold-charge
+    /// estimate. Default `None` (only the EV has pack preconditioning).
+    fn pack_preconditioning(&self) -> Option<PackPreconditioning> {
         None
     }
 

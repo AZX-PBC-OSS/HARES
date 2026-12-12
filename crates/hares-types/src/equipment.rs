@@ -573,6 +573,45 @@ impl fmt::Display for EvConnectionState {
     }
 }
 
+/// Whether the dwelling auto-registers a built-in `EvDriver:<name>` actor for
+/// this EV.
+///
+/// Mirrors `BmsMode::Manual` for the stationary Battery: `Auto` (the default)
+/// attaches the vehicle-use simulation (departures, trips, SOC depletion and
+/// the charging schedule), while `Manual` leaves the EV actorless so an
+/// external controller owns every `ControlSignal`. A `Manual` EV still
+/// publishes its nameplate pack preconditioning to any `EvDriver` a caller
+/// registers itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EvDriverMode {
+    /// Auto-register the built-in `EvDriver:<name>` actor.
+    #[default]
+    Auto,
+    /// Leave the EV actorless; an external controller owns its control.
+    Manual,
+}
+
+impl std::str::FromStr for EvDriverMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "manual" => Ok(Self::Manual),
+            _ => Err(format!("invalid EvDriverMode: {s}")),
+        }
+    }
+}
+
+impl fmt::Display for EvDriverMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Auto => "Auto",
+            Self::Manual => "Manual",
+        })
+    }
+}
+
 /// When the EV should plug in at home.
 ///
 /// Parsed from override JSON: unknown fields are rejected so a mistyped
@@ -2362,6 +2401,45 @@ mod tests {
             let decoded: EvConnectionState = serde_json::from_str(&json).expect("deserialize");
             assert_eq!(decoded, state);
         }
+    }
+
+    #[test]
+    fn ev_driver_mode_default_is_auto() {
+        assert_eq!(EvDriverMode::default(), EvDriverMode::Auto);
+    }
+
+    #[test]
+    fn ev_driver_mode_from_str_and_display() {
+        assert_eq!(EvDriverMode::Auto.to_string(), "Auto");
+        assert_eq!(EvDriverMode::Manual.to_string(), "Manual");
+        // Case-insensitive, matching the sibling EV enums.
+        assert_eq!("auto".parse::<EvDriverMode>().unwrap(), EvDriverMode::Auto);
+        assert_eq!("AUTO".parse::<EvDriverMode>().unwrap(), EvDriverMode::Auto);
+        assert_eq!(
+            "Manual".parse::<EvDriverMode>().unwrap(),
+            EvDriverMode::Manual
+        );
+        assert_eq!(
+            "mAnUaL".parse::<EvDriverMode>().unwrap(),
+            EvDriverMode::Manual
+        );
+        // Strict: near-misses and unknown values are rejected.
+        for bad in ["automatic", "autos", "manual mode", "", "on", "off"] {
+            assert!(
+                bad.parse::<EvDriverMode>().is_err(),
+                "'{bad}' must not parse as an EvDriverMode"
+            );
+        }
+    }
+
+    #[test]
+    fn ev_driver_mode_round_trips_through_json() {
+        for mode in [EvDriverMode::Auto, EvDriverMode::Manual] {
+            let json = serde_json::to_string(&mode).expect("serialize");
+            let decoded: EvDriverMode = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(decoded, mode);
+        }
+        assert!(serde_json::from_str::<EvDriverMode>("\"Automatic\"").is_err());
     }
 
     #[test]

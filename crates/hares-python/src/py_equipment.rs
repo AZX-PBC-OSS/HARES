@@ -15,7 +15,7 @@ use pyo3::types::{PyDict, PyList};
 
 use crate::py_enums::{
     PyBatteryChemistry, PyBatteryProductId, PyChargingLevel, PyEvArchetypeId, PyEvConnectionState,
-    PyVehicleId,
+    PyEvDriverMode, PyVehicleId,
 };
 
 /// Extract a `RegularGridInterpolator` from a Python dict with numpy arrays or an NPZ path.
@@ -927,6 +927,10 @@ pub struct PyEv {
     pub fuel_economy_j_per_m: Option<f64>,
     /// Optional 4D charging curve LUT (soc × temp × c_rate × soh → power_fraction).
     pub charging_curve_lut: Option<RegularGridInterpolator>,
+    /// Whether the dwelling auto-registers the built-in `EvDriver:<name>`
+    /// actor; `None` keeps the `Auto` default.
+    #[pyo3(get)]
+    pub driver_mode: Option<PyEvDriverMode>,
     /// The export inverter's grid-code response surface (`der_1547`): a
     /// dict with exactly one legacy `category` or `grid_code`, plus optional
     /// `overrides`, deserialized into the typed settings at the
@@ -937,7 +941,7 @@ pub struct PyEv {
 #[pymethods]
 impl PyEv {
     #[new]
-    #[pyo3(signature = (name, *, capacity_j=None, max_charging_power_w=None, charging_level=None, l1_current_a=None, l1_voltage_v=None, initial_soc=None, initial_connection_state=None, power_factor=None, charger_capacity_va=None, battery_temp_c=None, min_charge_temp_c=None, full_power_temp_c=None, heater_power_w=None, heater_threshold_c=None, thermal_mass_j_per_k=None, ua_w_per_k=None, n_series=None, n_parallel=None, cell_resistance_ohm=None, chemistry=None, fuel_economy_j_per_m=None, charging_curve_lut=None, der_1547=None, **unexpected))]
+    #[pyo3(signature = (name, *, capacity_j=None, max_charging_power_w=None, charging_level=None, l1_current_a=None, l1_voltage_v=None, initial_soc=None, initial_connection_state=None, power_factor=None, charger_capacity_va=None, battery_temp_c=None, min_charge_temp_c=None, full_power_temp_c=None, heater_power_w=None, heater_threshold_c=None, thermal_mass_j_per_k=None, ua_w_per_k=None, n_series=None, n_parallel=None, cell_resistance_ohm=None, chemistry=None, fuel_economy_j_per_m=None, charging_curve_lut=None, der_1547=None, driver_mode=None, **unexpected))]
     // PyO3 #[new] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -966,6 +970,7 @@ impl PyEv {
         fuel_economy_j_per_m: Option<f64>,
         charging_curve_lut: Option<&Bound<'_, PyAny>>,
         der_1547: Option<&Bound<'_, PyAny>>,
+        driver_mode: Option<PyEvDriverMode>,
         unexpected: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         crate::utils::check_equipment_unexpected_kwargs("EV", "EvConfig", unexpected)?;
@@ -1008,32 +1013,41 @@ impl PyEv {
             fuel_economy_j_per_m,
             charging_curve_lut: lut,
             der_1547,
+            driver_mode,
         })
     }
 
     #[staticmethod]
-    fn from_vehicle(vehicle_id: PyVehicleId) -> Self {
+    #[pyo3(signature = (vehicle_id, *, driver_mode=None))]
+    fn from_vehicle(vehicle_id: PyVehicleId, driver_mode: Option<PyEvDriverMode>) -> Self {
         let rust_id: VehicleId = vehicle_id.into();
-        Self::from_spec(rust_id.spec())
+        Self::from_spec(rust_id.spec(), driver_mode)
     }
 
     #[staticmethod]
-    #[pyo3(signature = (vehicle_id, archetype_id, *, max_charging_power_w=None))]
+    #[pyo3(signature = (vehicle_id, archetype_id, *, max_charging_power_w=None, driver_mode=None))]
     fn from_vehicle_with_archetype(
         vehicle_id: PyVehicleId,
         archetype_id: PyEvArchetypeId,
         max_charging_power_w: Option<f64>,
+        driver_mode: Option<PyEvDriverMode>,
     ) -> Self {
         let rust_vid: VehicleId = vehicle_id.into();
         let rust_aid: EvArchetypeId = archetype_id.into();
-        Self::from_spec_with_preset(rust_vid.spec(), rust_aid.preset(), max_charging_power_w)
+        Self::from_spec_with_preset(
+            rust_vid.spec(),
+            rust_aid.preset(),
+            max_charging_power_w,
+            driver_mode,
+        )
     }
 
     #[staticmethod]
-    fn by_vehicle_id(id: &str) -> PyResult<Self> {
+    #[pyo3(signature = (id, *, driver_mode=None))]
+    fn by_vehicle_id(id: &str, driver_mode: Option<PyEvDriverMode>) -> PyResult<Self> {
         let spec = hares_equipment::ev::catalog::by_id(id)
             .ok_or_else(|| PyValueError::new_err(format!("unknown vehicle: {id}")))?;
-        Ok(Self::from_spec(spec))
+        Ok(Self::from_spec(spec, driver_mode))
     }
 
     #[staticmethod]
@@ -1046,56 +1060,69 @@ impl PyEv {
     }
 
     #[staticmethod]
-    fn tesla_model_y_lr() -> Self {
-        Self::from_spec(VehicleId::TeslaModelYLr.spec())
+    #[pyo3(signature = (*, driver_mode=None))]
+    fn tesla_model_y_lr(driver_mode: Option<PyEvDriverMode>) -> Self {
+        Self::from_spec(VehicleId::TeslaModelYLr.spec(), driver_mode)
     }
     #[staticmethod]
-    fn tesla_model_y_sr() -> Self {
-        Self::from_spec(VehicleId::TeslaModelYSr.spec())
+    #[pyo3(signature = (*, driver_mode=None))]
+    fn tesla_model_y_sr(driver_mode: Option<PyEvDriverMode>) -> Self {
+        Self::from_spec(VehicleId::TeslaModelYSr.spec(), driver_mode)
     }
     #[staticmethod]
-    fn tesla_model_3_lr() -> Self {
-        Self::from_spec(VehicleId::TeslaModel3Lr.spec())
+    #[pyo3(signature = (*, driver_mode=None))]
+    fn tesla_model_3_lr(driver_mode: Option<PyEvDriverMode>) -> Self {
+        Self::from_spec(VehicleId::TeslaModel3Lr.spec(), driver_mode)
     }
     #[staticmethod]
-    fn chevy_bolt_ev() -> Self {
-        Self::from_spec(VehicleId::ChevyBoltEv.spec())
+    #[pyo3(signature = (*, driver_mode=None))]
+    fn chevy_bolt_ev(driver_mode: Option<PyEvDriverMode>) -> Self {
+        Self::from_spec(VehicleId::ChevyBoltEv.spec(), driver_mode)
     }
     #[staticmethod]
-    fn chevy_bolt_euv() -> Self {
-        Self::from_spec(VehicleId::ChevyBoltEuv.spec())
+    #[pyo3(signature = (*, driver_mode=None))]
+    fn chevy_bolt_euv(driver_mode: Option<PyEvDriverMode>) -> Self {
+        Self::from_spec(VehicleId::ChevyBoltEuv.spec(), driver_mode)
     }
     #[staticmethod]
-    fn ford_mache_sr() -> Self {
-        Self::from_spec(VehicleId::FordMacheSr.spec())
+    #[pyo3(signature = (*, driver_mode=None))]
+    fn ford_mache_sr(driver_mode: Option<PyEvDriverMode>) -> Self {
+        Self::from_spec(VehicleId::FordMacheSr.spec(), driver_mode)
     }
     #[staticmethod]
-    fn ford_mache_er() -> Self {
-        Self::from_spec(VehicleId::FordMacheEr.spec())
+    #[pyo3(signature = (*, driver_mode=None))]
+    fn ford_mache_er(driver_mode: Option<PyEvDriverMode>) -> Self {
+        Self::from_spec(VehicleId::FordMacheEr.spec(), driver_mode)
     }
     #[staticmethod]
-    fn ford_lightning_er() -> Self {
-        Self::from_spec(VehicleId::FordLightningEr.spec())
+    #[pyo3(signature = (*, driver_mode=None))]
+    fn ford_lightning_er(driver_mode: Option<PyEvDriverMode>) -> Self {
+        Self::from_spec(VehicleId::FordLightningEr.spec(), driver_mode)
     }
     #[staticmethod]
-    fn hyundai_ioniq5_lr() -> Self {
-        Self::from_spec(VehicleId::HyundaiIoniq5Lr.spec())
+    #[pyo3(signature = (*, driver_mode=None))]
+    fn hyundai_ioniq5_lr(driver_mode: Option<PyEvDriverMode>) -> Self {
+        Self::from_spec(VehicleId::HyundaiIoniq5Lr.spec(), driver_mode)
     }
     #[staticmethod]
-    fn nissan_leaf30() -> Self {
-        Self::from_spec(VehicleId::NissanLeaf30.spec())
+    #[pyo3(signature = (*, driver_mode=None))]
+    fn nissan_leaf30(driver_mode: Option<PyEvDriverMode>) -> Self {
+        Self::from_spec(VehicleId::NissanLeaf30.spec(), driver_mode)
     }
     #[staticmethod]
-    fn jeep_4xe() -> Self {
-        Self::from_spec(VehicleId::Jeep4xe.spec())
+    #[pyo3(signature = (*, driver_mode=None))]
+    fn jeep_4xe(driver_mode: Option<PyEvDriverMode>) -> Self {
+        Self::from_spec(VehicleId::Jeep4xe.spec(), driver_mode)
     }
     #[staticmethod]
-    fn toyota_rav4_prime() -> Self {
-        Self::from_spec(VehicleId::ToyotaRav4Prime.spec())
+    #[pyo3(signature = (*, driver_mode=None))]
+    fn toyota_rav4_prime(driver_mode: Option<PyEvDriverMode>) -> Self {
+        Self::from_spec(VehicleId::ToyotaRav4Prime.spec(), driver_mode)
     }
     #[staticmethod]
-    fn chevy_volt_gen1() -> Self {
-        Self::from_spec(VehicleId::ChevyVoltGen1.spec())
+    #[pyo3(signature = (*, driver_mode=None))]
+    fn chevy_volt_gen1(driver_mode: Option<PyEvDriverMode>) -> Self {
+        Self::from_spec(VehicleId::ChevyVoltGen1.spec(), driver_mode)
     }
 
     fn __repr__(&self) -> String {
@@ -1112,7 +1139,7 @@ impl PyEv {
 }
 
 impl PyEv {
-    fn from_spec(spec: &VehicleSpec) -> Self {
+    fn from_spec(spec: &VehicleSpec, driver_mode: Option<PyEvDriverMode>) -> Self {
         Self {
             name: spec.label.to_string(),
             capacity_j: Some(spec.capacity_j()),
@@ -1138,6 +1165,7 @@ impl PyEv {
             fuel_economy_j_per_m: Some(spec.fuel_economy_j_per_m()),
             charging_curve_lut: None,
             der_1547: None,
+            driver_mode,
         }
     }
 
@@ -1148,8 +1176,9 @@ impl PyEv {
         spec: &VehicleSpec,
         preset: &hares_equipment::ev::catalog::ArchetypePreset,
         max_charging_power_w: Option<f64>,
+        driver_mode: Option<PyEvDriverMode>,
     ) -> Self {
-        let mut ev = Self::from_spec(spec);
+        let mut ev = Self::from_spec(spec, driver_mode);
         ev.max_charging_power_w =
             Some(max_charging_power_w.unwrap_or_else(|| preset.effective_charging_power_w(spec)));
         ev.charging_level = Some(PyChargingLevel::from(preset.charging_level));

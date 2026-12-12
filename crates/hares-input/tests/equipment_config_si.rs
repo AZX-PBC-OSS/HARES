@@ -229,6 +229,7 @@ fn full_ev_config(strategy: Option<String>) -> EvConfig {
         plug_in_policy: None,
         power_limit_w: Some(11000.0),
         initial_connection_state: None,
+        driver_mode: None,
         power_factor: Some(1.0),
         charger_capacity_va: Some(11500.0),
         cc_cv_transition_soc: Some(0.85),

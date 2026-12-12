@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 use chrono::{Duration, FixedOffset, TimeZone};
-use hares_core::{Dwelling, DwellingConfig};
+use hares_core::{Dwelling, DwellingBlueprint, DwellingConfig};
 
 /// The run length and 15-minute step budget. Three days matches the
 /// driver's daily-event roll: a single day may legitimately be a
@@ -132,11 +132,10 @@ fn build_dwelling(overrides: Option<Value>) -> Result<Dwelling, hares_types::Har
     Dwelling::from_config(config(&hpxml_path, overrides))
 }
 
-/// Write the base sample with both published EV forms injected: the 22 kW
-/// detailed charger and an EV `PlugLoad`, so one document declares both.
-fn build_dwelling_with_both_ev_forms(
-    overrides: Option<Value>,
-) -> Result<Dwelling, hares_types::HaresError> {
+/// Write the base sample with both published EV forms injected (the 22 kW
+/// detailed charger and an EV `PlugLoad`, so one document declares both)
+/// into `dir`, returning the written path.
+fn write_both_ev_forms_hpxml(dir: &Path) -> PathBuf {
     let base_path = project_root().join("tests/fixtures/hpxml/ochre_samples/base.xml");
     let xml = std::fs::read_to_string(&base_path).expect("the base sample must be readable");
     let with_charger = xml.replace("</Systems>", &format!("{EV_BLOCK}</Systems>"));
@@ -146,11 +145,30 @@ fn build_dwelling_with_both_ev_forms(
         xml, patched,
         "the base sample must carry Systems and MiscLoads blocks"
     );
-
-    let dir = tempfile::tempdir().expect("temp dir for the patched sample");
-    let hpxml_path = dir.path().join("base-both-ev.xml");
+    let hpxml_path = dir.join("base-both-ev.xml");
     std::fs::write(&hpxml_path, &patched).expect("the patched sample must be writable");
+    hpxml_path
+}
+
+/// Build the both-EV-forms document through the real production entry point.
+fn build_dwelling_with_both_ev_forms(
+    overrides: Option<Value>,
+) -> Result<Dwelling, hares_types::HaresError> {
+    let dir = tempfile::tempdir().expect("temp dir for the patched sample");
+    let hpxml_path = write_both_ev_forms_hpxml(dir.path());
     Dwelling::from_config(config(&hpxml_path, overrides))
+}
+
+/// The dwelling's registered actor names, read from the published actor
+/// telemetry after a step (the observation surface a caller sees).
+fn actor_names(dwelling: &Dwelling) -> Vec<String> {
+    dwelling
+        .telemetry()
+        .expect("telemetry")
+        .actor_telemetry
+        .keys()
+        .cloned()
+        .collect()
 }
 
 fn equipment_by_name<'a>(dwelling: &'a Dwelling, name: &str) -> &'a dyn hares_equipment::Equipment {
@@ -294,6 +312,51 @@ fn hpxml_combined_charger_and_ev_plug_load_assemble_two_independent_evs() {
         plug_load_charged,
         "the EV plug load must charge at least once"
     );
+}
+
+/// The `driver_mode: "Manual"` override reaches both published HPXML EV
+/// sources end to end: the detailed `ElectricVehicleCharger` (`"EV"`) and
+/// the plug-load resolver (`"Electric Vehicle"`) each assemble without a
+/// built-in `EvDriver:<name>`, while the same document with no override
+/// registers one per EV. The override passes the blueprint's `validate()`
+/// read-back and its `build()` assembly; the control builds through the same
+/// `Dwelling::from_config` path.
+#[test]
+fn hpxml_driver_mode_manual_override_assembles_both_ev_forms_without_a_driver() {
+    let mut auto = build_dwelling_with_both_ev_forms(None).expect("the default document builds");
+    auto.step().expect("the control steps");
+    let auto_actors = actor_names(&auto);
+    for name in ["EvDriver:EV", "EvDriver:Electric Vehicle"] {
+        assert!(
+            auto_actors.contains(&name.to_string()),
+            "the control document must register '{name}': {auto_actors:?}"
+        );
+    }
+
+    // The Manual override passes the blueprint's own validation read-back
+    // and the real assembly, through the same blueprint.
+    let dir = tempfile::tempdir().expect("temp dir for the patched sample");
+    let hpxml_path = write_both_ev_forms_hpxml(dir.path());
+    let blueprint = DwellingBlueprint::from_config(config(
+        &hpxml_path,
+        Some(json!({
+            "EV": {"driver_mode": "Manual"},
+            "Electric Vehicle": {"driver_mode": "Manual"},
+        })),
+    ))
+    .expect("the blueprint builds with the Manual override");
+    blueprint
+        .validate()
+        .expect("the Manual override passes validation");
+    let mut manual = blueprint.build().expect("the Manual override assembles");
+    manual.step().expect("the Manual document steps");
+    let manual_actors = actor_names(&manual);
+    for name in ["EvDriver:EV", "EvDriver:Electric Vehicle"] {
+        assert!(
+            !manual_actors.contains(&name.to_string()),
+            "the Manual override must not register '{name}': {manual_actors:?}"
+        );
+    }
 }
 
 /// An out-of-envelope override is rejected when the dwelling builds, naming

@@ -616,13 +616,7 @@ fn actor_equipment<'a>(equipment: &[&'a dyn Equipment]) -> Vec<crate::ActorEquip
         .map(|eq| crate::ActorEquipment {
             descriptor: eq.descriptor(),
             thermostat_axes: eq.thermostat_axes(),
-            pack_preconditioning: match eq.actor_seed() {
-                Some(hares_equipment::ActorSeed::Ev {
-                    pack_preconditioning,
-                    ..
-                }) => pack_preconditioning,
-                _ => None,
-            },
+            pack_preconditioning: eq.pack_preconditioning(),
         })
         .collect()
 }
@@ -8914,6 +8908,7 @@ destination = "memory"
                 plug_in_policy: None,
                 power_limit_w: None,
                 initial_connection_state: None,
+                driver_mode: Some(hares_types::EvDriverMode::Manual),
                 power_factor: None,
                 charger_capacity_va: None,
                 cc_cv_transition_soc: None,
@@ -8925,15 +8920,10 @@ destination = "memory"
         .expect("typed EV config");
         let mut ev = Ev::new(config.clone());
         ev.init(&config, &env).expect("init EV");
-        // An idle actor holds the driver's name, so the EV runs on the
+        // A Manual EV registers no built-in driver, so the EV runs on the
         // control command below alone.
         dwelling
-            .add_equipment_with_actors(
-                Box::new(ev),
-                vec![Box::new(StubActor {
-                    name: "EvDriver:EV1".to_string(),
-                })],
-            )
+            .add_equipment(Box::new(ev))
             .expect("add_equipment must succeed");
 
         // Command a 2 kW discharge and step once.
@@ -11121,6 +11111,15 @@ occupancy = 1.0
         fn actor_seed(&self) -> Option<ActorSeed> {
             self.seed.clone()
         }
+        fn pack_preconditioning(&self) -> Option<hares_equipment::PackPreconditioning> {
+            match &self.seed {
+                Some(ActorSeed::Ev {
+                    pack_preconditioning,
+                    ..
+                }) => *pack_preconditioning,
+                _ => None,
+            }
+        }
     }
 
     // Minimal actor for testing ordering and idempotency.
@@ -11522,16 +11521,18 @@ occupancy = 1.0
     }
 
     /// An `"EvDriver"` created through `ActorRegistry` and registered via
-    /// `Dwelling::add_actor_by_name` receives the target EV's
-    /// `PackPreconditioning` capability when `resolve_equipment` runs, so it
-    /// computes the bounded supply-aware cold-charge hours instead of
-    /// blowing up on the instantaneous `1/derate` fallback.
+    /// `Dwelling::add_actor_by_name` receives a Manual EV's
+    /// `PackPreconditioning` capability when `resolve_equipment` runs. Live
+    /// charging-curve LUT changes refresh that metadata: attaching a LUT
+    /// selects the conservative instantaneous bound and clearing it restores
+    /// the bounded supply-aware estimate.
     #[test]
-    fn registry_ev_driver_receives_pack_preconditioning_through_resolve_equipment() {
-        let (_dir, toml_path) = temp_toml("registry_ev_driver_preconditioning");
+    fn manual_ev_registry_driver_tracks_pack_preconditioning_lut_changes() {
+        let (_dir, toml_path) = temp_toml("manual_registry_ev_driver_preconditioning");
         write_minimal_toml(&toml_path);
         let mut dwelling = Dwelling::from_toml_config(&toml_path).expect("build dwelling");
-        add_driven_ev(&mut dwelling, "EV1");
+        let manual = driven_ev_with_driver_mode("EV1", &dwelling.latest_env, Some("Manual"));
+        dwelling.add_equipment(manual).expect("add Manual EV");
 
         let registry = crate::ActorRegistry::new();
         let config = crate::ActorConfig::new("RegistryDriver", "EvDriver")
@@ -11546,8 +11547,64 @@ occupancy = 1.0
         let registry_hours = decide_needed_charge_hours(&mut dwelling, "RegistryDriver", &env);
         assert!(
             registry_hours.is_finite() && registry_hours > 0.0 && registry_hours < 24.0,
-            "registry-constructed EvDriver must compute bounded supply-aware preconditioning \
+            "a Manual EV's registry driver must compute bounded supply-aware preconditioning \
              hours (< 24 h), not the 1/derate blow-up; got {registry_hours}"
+        );
+
+        let lut = RegularGridInterpolator::new(
+            vec![vec![0.0, 1.0], vec![-20.0, 25.0], vec![0.5], vec![1.0]],
+            vec![0.1f32, 0.1, 0.1, 0.1],
+            hares_equipment::ndinterp::ExtrapolationStrategy::Clamp,
+        )
+        .expect("build low-cap charging curve LUT");
+        dwelling
+            .set_ev_charging_curve_lut("EV1", lut)
+            .expect("attach charging curve LUT");
+        let lut_hours = decide_needed_charge_hours(&mut dwelling, "RegistryDriver", &env);
+        assert!(
+            lut_hours > 5000.0,
+            "attaching a LUT must disable the linear-ramp shortcut, got {lut_hours}"
+        );
+
+        dwelling
+            .clear_ev_charging_curve_lut("EV1")
+            .expect("clear charging curve LUT");
+        let cleared_hours = decide_needed_charge_hours(&mut dwelling, "RegistryDriver", &env);
+        assert!(
+            cleared_hours.is_finite() && cleared_hours > 0.0 && cleared_hours < 24.0,
+            "clearing the LUT must restore bounded supply-aware preconditioning, got \
+             {cleared_hours}"
+        );
+    }
+
+    /// A `Manual` EV assembles with no built-in `EvDriver` actor, while an
+    /// `Auto` EV in the same dwelling still gets one. This is the end-to-end
+    /// wiring from the config-backed mode through `Ev::actor_seed` to the
+    /// dwelling's actor roster: a Rust caller can assemble a `Manual` EV and
+    /// drive it entirely from external control signals.
+    #[test]
+    fn manual_ev_assembles_without_a_built_in_driver_actor() {
+        let (_dir, toml_path) = temp_toml("manual_ev_no_built_in_driver");
+        write_minimal_toml(&toml_path);
+        let mut dwelling = Dwelling::from_toml_config(&toml_path).expect("build dwelling");
+
+        add_driven_ev(&mut dwelling, "EV_AUTO");
+        assert!(
+            dwelling
+                .actors
+                .iter()
+                .any(|actor| actor.name() == "EvDriver:EV_AUTO"),
+            "an Auto EV must register its built-in driver"
+        );
+
+        let manual = driven_ev_with_driver_mode("EV_MANUAL", &dwelling.latest_env, Some("Manual"));
+        dwelling.add_equipment(manual).expect("add the Manual EV");
+        assert!(
+            !dwelling
+                .actors
+                .iter()
+                .any(|actor| actor.name() == "EvDriver:EV_MANUAL"),
+            "a Manual EV must assemble with no built-in driver actor"
         );
     }
 
@@ -13496,6 +13553,47 @@ master_seed = 0
             counter,
             Some(7.0),
             "actor state must be restored from the checkpoint blob (visible via actor telemetry)"
+        );
+    }
+
+    /// Equal actor counts do not make different rosters compatible: every
+    /// live actor must find its own saved state, and a rejected restore leaves
+    /// the live actor's current state untouched.
+    #[test]
+    fn checkpoint_rejects_an_equal_sized_actor_roster_with_a_missing_name() {
+        let (_dir, toml_path) = temp_toml("actor_roster_name_mismatch");
+        write_minimal_toml(&toml_path);
+
+        let mut source = Dwelling::from_toml_config(&toml_path).expect("build source");
+        source
+            .add_actor(Box::new(StatefulStubActor::new("SavedActor", 7)))
+            .expect("add the saved actor");
+        source.step().expect("source step");
+        let checkpoint = source.save_checkpoint().expect("save checkpoint");
+        assert_eq!(checkpoint.actor_states.len(), 1);
+
+        let mut target = Dwelling::from_toml_config(&toml_path).expect("build target");
+        target
+            .add_actor(Box::new(StatefulStubActor::new("DifferentActor", 11)))
+            .expect("add the differently named live actor");
+        let err = target
+            .load_checkpoint(checkpoint)
+            .expect_err("an equal-sized but differently named roster is incompatible");
+        assert!(
+            err.to_string()
+                .contains("checkpoint missing actor state for 'DifferentActor'"),
+            "the rejection must name the live actor whose state is absent, got: {err}"
+        );
+        assert_eq!(
+            target
+                .telemetry()
+                .expect("telemetry")
+                .actor_telemetry
+                .get("DifferentActor")
+                .and_then(|channels| channels.get("counter"))
+                .copied(),
+            Some(11.0),
+            "the rejected restore must not overwrite the live actor's state"
         );
     }
 
@@ -17243,12 +17341,26 @@ destination = "memory"
     /// `env`: its actor seed builds an `EvDriver:<name>` that rolls driving
     /// days from its RNG stream.
     fn driven_ev(name: &str, env: &EnvironmentState) -> Box<dyn Equipment> {
-        let config: hares_equipment::EvConfig = serde_json::from_value(serde_json::json!({
+        driven_ev_with_driver_mode(name, env, None)
+    }
+
+    /// A real EV initialised against `env` with an explicit `driver_mode`
+    /// override (`None` keeps the config default of `Auto`).
+    fn driven_ev_with_driver_mode(
+        name: &str,
+        env: &EnvironmentState,
+        driver_mode: Option<&str>,
+    ) -> Box<dyn Equipment> {
+        let mut payload = serde_json::json!({
             "capacity_j": 216000000.0,
             "charging_level": "L2",
             "max_charging_power_w": 7200.0,
-        }))
-        .expect("minimal EvConfig");
+        });
+        if let Some(mode) = driver_mode {
+            payload["driver_mode"] = serde_json::json!(mode);
+        }
+        let config: hares_equipment::EvConfig =
+            serde_json::from_value(payload).expect("minimal EvConfig");
         let config = EquipmentConfig::from_typed(name.to_string(), "EV".to_string(), config)
             .expect("typed EV config");
         let mut ev = EquipmentRegistry::new()
@@ -18828,6 +18940,156 @@ latent_gain_fraction = 0.08
             !actor_names(&dwelling).contains(&"EvDriver:EV1".to_string()),
             "the driver must leave with the EV: {:?}",
             actor_names(&dwelling)
+        );
+    }
+
+    /// Replacing an `Auto` EV with a `Manual` one evicts the built-in
+    /// driver: the replacement's actor seed is `None`, so no driver is
+    /// built for it and the evicted driver's name leaves the
+    /// auto-registered set.
+    #[test]
+    fn replacing_an_auto_ev_with_a_manual_ev_evicts_the_built_in_driver() {
+        let mut dwelling = bestest_dwelling();
+        add_driven_ev(&mut dwelling, "EV1");
+        assert!(actor_names(&dwelling).contains(&"EvDriver:EV1".to_string()));
+
+        let manual = driven_ev_with_driver_mode("EV1", &dwelling.latest_env, Some("Manual"));
+        if let Err(err) = dwelling.replace_equipment("EV1", manual) {
+            panic!("replace the Auto EV with a Manual EV: {err}");
+        }
+        assert!(
+            !actor_names(&dwelling).contains(&"EvDriver:EV1".to_string()),
+            "an Auto -> Manual replacement must evict the built-in driver: {:?}",
+            actor_names(&dwelling)
+        );
+        assert!(
+            !dwelling
+                .auto_registered_actor_names
+                .contains("EvDriver:EV1"),
+            "the evicted driver's name must leave the auto-registered set"
+        );
+    }
+
+    /// Replacing a `Manual` EV with an `Auto` one attaches the built-in
+    /// driver: the replacement's actor seed is `Some`, so the driver the
+    /// evicted actorless EV never had is built.
+    #[test]
+    fn replacing_a_manual_ev_with_an_auto_ev_attaches_the_built_in_driver() {
+        let mut dwelling = bestest_dwelling();
+        let manual = driven_ev_with_driver_mode("EV1", &dwelling.latest_env, Some("Manual"));
+        dwelling.add_equipment(manual).expect("add the Manual EV");
+        assert!(!actor_names(&dwelling).contains(&"EvDriver:EV1".to_string()));
+
+        let auto = driven_ev("EV1", &dwelling.latest_env);
+        if let Err(err) = dwelling.replace_equipment("EV1", auto) {
+            panic!("replace the Manual EV with an Auto EV: {err}");
+        }
+        assert!(
+            actor_names(&dwelling).contains(&"EvDriver:EV1".to_string()),
+            "a Manual -> Auto replacement must attach the built-in driver: {:?}",
+            actor_names(&dwelling)
+        );
+    }
+
+    /// A `Manual -> Auto` replacement builds no driver when a user actor
+    /// already holds the canonical `EvDriver:<name>`: the user actor stays
+    /// and the built-in seed is suppressed by the taken name.
+    #[test]
+    fn replacing_a_manual_ev_whose_name_a_user_driver_holds_attaches_no_built_in() {
+        let mut dwelling = bestest_dwelling();
+        let manual = driven_ev_with_driver_mode("EV1", &dwelling.latest_env, Some("Manual"));
+        dwelling
+            .add_equipment_with_actors(
+                manual,
+                vec![Box::new(StubActor {
+                    name: "EvDriver:EV1".to_string(),
+                })],
+            )
+            .expect("add the Manual EV with a user driver");
+
+        let auto = driven_ev("EV1", &dwelling.latest_env);
+        if let Err(err) = dwelling.replace_equipment("EV1", auto) {
+            panic!("replace the Manual EV with an Auto EV: {err}");
+        }
+        assert!(
+            actor_names(&dwelling).contains(&"EvDriver:EV1".to_string()),
+            "the user driver must stay: {:?}",
+            actor_names(&dwelling)
+        );
+        assert!(
+            !dwelling
+                .auto_registered_actor_names
+                .contains("EvDriver:EV1"),
+            "the name-holding actor is the caller's, not auto-registered"
+        );
+    }
+
+    /// An omitted-`Auto` EV replaced by an explicit-`Auto` EV keeps its
+    /// driver and stream: the two configurations produce the same
+    /// `ActorSeed`, so the replacement takes over in place.
+    #[test]
+    fn replacing_an_omitted_auto_ev_with_an_explicit_auto_ev_keeps_the_driver() {
+        let mut dwelling = bestest_dwelling();
+        add_driven_ev(&mut dwelling, "EV1");
+        let stream = driver_stream(&dwelling, "EV1");
+
+        let explicit_auto = driven_ev_with_driver_mode("EV1", &dwelling.latest_env, Some("Auto"));
+        if let Err(err) = dwelling.replace_equipment("EV1", explicit_auto) {
+            panic!("replace the omitted-Auto EV with an explicit-Auto EV: {err}");
+        }
+        assert_eq!(
+            driver_stream(&dwelling, "EV1"),
+            stream,
+            "an explicit-Auto replacement must keep the driver and its stream"
+        );
+    }
+
+    /// A `Manual` EV consumes no EV-driver stream and does not disturb a
+    /// sibling `Auto` EV's driver: with a `Manual` EV added between two
+    /// `Auto` EVs, each `Auto` driver holds exactly the stream it holds in
+    /// a control dwelling with no `Manual` EV. A `Manual` EV that consumed
+    /// a stream would shift the second `Auto` EV's stream and fail here.
+    #[test]
+    fn a_manual_ev_does_not_shift_a_sibling_auto_evs_driver_stream() {
+        let mut mixed = bestest_dwelling();
+        add_driven_ev(&mut mixed, "EV_AUTO");
+        let manual = driven_ev_with_driver_mode("EV_MANUAL", &mixed.latest_env, Some("Manual"));
+        mixed.add_equipment(manual).expect("add the Manual EV");
+        add_driven_ev(&mut mixed, "EV_AUTO2");
+
+        let mut control = bestest_dwelling();
+        add_driven_ev(&mut control, "EV_AUTO");
+        add_driven_ev(&mut control, "EV_AUTO2");
+
+        assert_eq!(
+            driver_stream(&mixed, "EV_AUTO"),
+            driver_stream(&control, "EV_AUTO"),
+            "the first Auto EV's stream must be unchanged by the Manual EV"
+        );
+        assert_eq!(
+            driver_stream(&mixed, "EV_AUTO2"),
+            driver_stream(&control, "EV_AUTO2"),
+            "the Manual EV must not consume the second Auto EV's stream"
+        );
+        assert_ne!(
+            driver_stream(&mixed, "EV_AUTO"),
+            driver_stream(&mixed, "EV_AUTO2"),
+            "the two Auto EVs still drive on distinct streams"
+        );
+
+        // The cursor must also remain aligned for the next driver, not merely
+        // leave the two existing drivers on the expected streams.
+        add_driven_ev(&mut mixed, "EV_AUTO3");
+        add_driven_ev(&mut control, "EV_AUTO3");
+        assert_eq!(
+            driver_stream(&mixed, "EV_AUTO3"),
+            driver_stream(&control, "EV_AUTO3"),
+            "the next Auto EV must take the same fresh stream in both rosters"
+        );
+        assert_ne!(
+            driver_stream(&mixed, "EV_AUTO3"),
+            driver_stream(&mixed, "EV_AUTO2"),
+            "the next driver must not alias the preceding Auto EV's stream"
         );
     }
 

@@ -384,7 +384,7 @@ jobs:
       # develop` below is the one and only build of the extension in this job.
       # A bare `uv sync` builds it first and the later `uv run` rebuilds it,
       # doubling the Rust compile time.
-      - run: uv sync --locked --no-install-project --group dev --extra helics
+      - run: uv sync --locked --no-install-project --group dev --extra helics --extra rl
       - run: uv run --no-sync maturin develop
       - name: List stray files (before)
         run: |
@@ -393,7 +393,12 @@ jobs:
             ':(exclude).venv' ':(exclude)*__pycache__*' ':(exclude)*.pytest_cache*' \
             ':(exclude)*.ruff_cache*' ':(exclude)python/*/_hares*.so' \
             ':(exclude)test-results.xml' | sort > target/stray-before.txt
-      - run: uv run --no-sync pytest -n 4 --max-worker-restart=0 -m "not slow and not ochre" --junitxml=test-results.xml
+      # The RL gym suite runs in its own lane below under --fail-on-skip,
+      # so a missing gymnasium fails the job instead of silently skipping
+      # the module; the main lane leaves it out to avoid double execution.
+      - run: uv run --no-sync pytest -n 4 --max-worker-restart=0 -m "not slow and not ochre" --ignore=tests/python/test_gym_env.py --junitxml=test-results.xml
+      - name: "RL gym suite (fails closed on a skipped module or test)"
+        run: uv run --no-sync pytest -n 4 --max-worker-restart=0 tests/python/test_gym_env.py -rxX --fail-on-skip
       - name: Stray check
         run: |
           git status --porcelain --ignored --untracked-files=all -- . ':(exclude)target' \

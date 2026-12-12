@@ -68,10 +68,10 @@ use py_dwelling::{PyDwelling, PyTimestepsIter};
 use py_enums::{
     PyBatteryChemistry, PyBatteryProductId, PyBmsAction, PyBmsMode, PyBmsScheduleWindow,
     PyChargingLevel, PyChargingStrategy, PyControlCapabilities, PyDepartureConstraint,
-    PyDutyCycleComponent, PyEndUse, PyEvArchetypeId, PyEvConnectionState, PyExecutionStage,
-    PyExtrapolationStrategy, PyFluidType, PyFuelType, PyGridExportRule, PyIdealCapacityMode,
-    PyInverterPriority, PyLutType, PyPlugInPolicy, PyResStockVersion, PySimStatus,
-    PyStormWatchTrigger, PyVehicleId, PyVehicleType,
+    PyDutyCycleComponent, PyEndUse, PyEvArchetypeId, PyEvConnectionState, PyEvDriverMode,
+    PyExecutionStage, PyExtrapolationStrategy, PyFluidType, PyFuelType, PyGridExportRule,
+    PyIdealCapacityMode, PyInverterPriority, PyLutType, PyPlugInPolicy, PyResStockVersion,
+    PySimStatus, PyStormWatchTrigger, PyVehicleId, PyVehicleType,
 };
 use py_equipment::{
     PyBattery, PyCoreOutput, PyEquipment, PyEquipmentDescriptor, PyEv, PyProtocolBridge, PyPv,
@@ -175,6 +175,7 @@ fn _hares(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyChargingLevel>()?;
     m.add_class::<PyVehicleType>()?;
     m.add_class::<PyEvConnectionState>()?;
+    m.add_class::<PyEvDriverMode>()?;
     m.add_class::<PyPlugInPolicy>()?;
     m.add_class::<PyVehicleId>()?;
     m.add_class::<PyEvArchetypeId>()?;

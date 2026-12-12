@@ -28,6 +28,39 @@ def _init_dwelling(**kw):
     return dw
 
 
+def _equipment_telemetry(dw, name: str) -> dict:
+    """The named equipment's telemetry after the latest step."""
+    for equipment in dw.equipment():
+        if equipment.name == name:
+            return equipment.telemetry()
+    raise AssertionError(f"equipment {name!r} not found")
+
+
+# EV telemetry connection-state codes (crates/hares-equipment/src/ev/telemetry.rs).
+_CONNECTION_HOME = 0.0
+_CONNECTION_AWAY = 1.0
+_CONNECTION_DISCONNECTED = 2.0
+
+
+def _manual_ev_48h_dwelling():
+    """A 48-hour (192 x 900 s) dwelling with warmup disabled.
+
+    The manual-EV suites step a full two days across the Day 1 and Day 2
+    08:00/18:00 boundaries the built-in driver would use, so the run must
+    not warm up (``warmup=None``)."""
+    from hares import SimulationConfig
+
+    return make_dwelling(
+        sim_config=SimulationConfig(
+            start_time="2019-01-01T00:00:00",
+            duration=48 * 3600,
+            time_res=900,
+            master_seed=0,
+            warmup=None,
+        )
+    )
+
+
 @pytest.fixture(scope="module")
 def initialized_dwelling():
     """Single initialized dwelling shared across read-only test classes."""
@@ -1009,10 +1042,16 @@ class TestEvLifecycle:
 
 class TestEvControlSignals:
     def test_ev_plug_in_disconnected_zero_power(self):
-        from hares import EV, ControlSignal, EvConnectionState
+        from hares import EV, ControlSignal, EvConnectionState, EvDriverMode
 
         dw = _init_dwelling(duration_s=600, time_res_s=60)
-        ev = EV("EV1", capacity_j=216000000, max_charging_power_w=7200, initial_soc=0.3)
+        ev = EV(
+            "EV1",
+            capacity_j=216000000,
+            max_charging_power_w=7200,
+            initial_soc=0.3,
+            driver_mode=EvDriverMode.Manual,
+        )
         dw.add_ev(ev)
         dw.apply_control("EV1", ControlSignal.ev_plug_in(EvConnectionState.Disconnected))
         dw.step()
@@ -1021,7 +1060,7 @@ class TestEvControlSignals:
         assert tel["power_w"][idx] == 0.0
 
     def test_ev_drive_deducts_soc(self):
-        from hares import EV, ControlSignal, EvConnectionState
+        from hares import EV, ControlSignal, EvConnectionState, EvDriverMode
 
         dw = _init_dwelling(duration_s=600, time_res_s=60)
         # Pack temperature pinned (see test_ev_away_charge_no_residential_power):
@@ -1029,7 +1068,13 @@ class TestEvControlSignals:
         # initializes at the (Denver, January, -18 C) outdoor ambient and
         # the usable capacity carries the reversible cold-temperature
         # contraction, shifting the debit.
-        ev = EV("EV1", capacity_j=270000000, initial_soc=0.5, battery_temp_c=20.0)
+        ev = EV(
+            "EV1",
+            capacity_j=270000000,
+            initial_soc=0.5,
+            battery_temp_c=20.0,
+            driver_mode=EvDriverMode.Manual,
+        )
         dw.add_ev(ev)
         # Disconnect then drive
         dw.apply_control("EV1", ControlSignal.ev_plug_in(EvConnectionState.Disconnected))
@@ -1044,14 +1089,20 @@ class TestEvControlSignals:
         assert abs(soc - (0.5 - 10.0 / 72.7)) < 0.02
 
     def test_ev_away_charge_no_residential_power(self):
-        from hares import EV, ControlSignal, EvConnectionState
+        from hares import EV, ControlSignal, EvConnectionState, EvDriverMode
 
         dw = _init_dwelling(duration_s=600, time_res_s=60)
         # Pack temperature pinned: the subject is away charging's
         # residential-power and SOC behavior. Unpinned, the pack now
         # initializes at the (Denver, January) outdoor ambient and the
         # first steps are preconditioning, not charging.
-        ev = EV("EV1", capacity_j=216000000, initial_soc=0.3, battery_temp_c=20.0)
+        ev = EV(
+            "EV1",
+            capacity_j=216000000,
+            initial_soc=0.3,
+            battery_temp_c=20.0,
+            driver_mode=EvDriverMode.Manual,
+        )
         dw.add_ev(ev)
         dw.apply_control("EV1", ControlSignal.ev_plug_in(EvConnectionState.Disconnected))
         dw.step()
@@ -1064,19 +1115,15 @@ class TestEvControlSignals:
         assert tel["power_w"][idx] == 0.0
         # SOC should increase
         assert tel["soc"][idx] > 0.3
+        # No built-in driver competes for the away-charge command.
+        assert dw.health().rejected_control_signals == 0
 
     def test_ev_l1_omitted_power_bounds_home_and_away_charging(self):
         """An L1 EV that omits max_charging_power_w takes its rating from
         the stated circuit, and that rating bounds both home and away
         charging. An explicit max_charging_power_w keeps the home circuit
         limit while allowing away charging up to the onboard rating."""
-        from hares import EV, ChargingLevel, ControlSignal, EvConnectionState
-
-        def telemetry_for(dw, name):
-            for equipment in dw.equipment():
-                if equipment.name == name:
-                    return equipment.telemetry()
-            raise AssertionError(f"equipment {name!r} not found")
+        from hares import EV, ChargingLevel, ControlSignal, EvConnectionState, EvDriverMode
 
         def add_l1_ev(dw, name, explicit_power_w):
             dw.add_ev(
@@ -1089,6 +1136,7 @@ class TestEvControlSignals:
                     l1_voltage_v=230.0,
                     initial_soc=0.3,
                     battery_temp_c=20.0,
+                    driver_mode=EvDriverMode.Manual,
                 )
             )
 
@@ -1104,11 +1152,11 @@ class TestEvControlSignals:
         omitted = _init_dwelling(duration_s=600, time_res_s=60)
         add_l1_ev(omitted, "OmittedL1", None)
         omitted.step()
-        assert telemetry_for(omitted, "OmittedL1")["active_power_kw"] == pytest.approx(
-            3680.0, rel=1e-6
-        )
+        assert _equipment_telemetry(omitted, "OmittedL1")[
+            "active_power_kw"
+        ] == pytest.approx(3680.0, rel=1e-6)
         charge_away(omitted, "OmittedL1")
-        assert telemetry_for(omitted, "OmittedL1")[
+        assert _equipment_telemetry(omitted, "OmittedL1")[
             "away_charge_power_kw"
         ] == pytest.approx(3680.0, rel=1e-6)
 
@@ -1117,17 +1165,17 @@ class TestEvControlSignals:
         explicit = _init_dwelling(duration_s=600, time_res_s=60)
         add_l1_ev(explicit, "ExplicitL1", 7200.0)
         explicit.step()
-        assert telemetry_for(explicit, "ExplicitL1")["active_power_kw"] == pytest.approx(
-            3680.0, rel=1e-6
-        )
+        assert _equipment_telemetry(explicit, "ExplicitL1")[
+            "active_power_kw"
+        ] == pytest.approx(3680.0, rel=1e-6)
         charge_away(explicit, "ExplicitL1")
-        assert telemetry_for(explicit, "ExplicitL1")[
+        assert _equipment_telemetry(explicit, "ExplicitL1")[
             "away_charge_power_kw"
         ] == pytest.approx(7200.0, rel=1e-6)
 
     def test_ev_home_plugged_in_charges_by_default(self):
         """EV defaults to HomePluggedIn and charges to soc_max without any actor."""
-        from hares import EV
+        from hares import EV, EvDriverMode
 
         dw = _init_dwelling(duration_s=600, time_res_s=60)
         # Pack temperature pinned (see test_ev_away_charge_no_residential_power):
@@ -1138,6 +1186,7 @@ class TestEvControlSignals:
             max_charging_power_w=7200,
             initial_soc=0.3,
             battery_temp_c=20.0,
+            driver_mode=EvDriverMode.Manual,
         )
         dw.add_ev(ev)
         for _ in range(5):
@@ -1148,25 +1197,280 @@ class TestEvControlSignals:
 
     def test_ev_drive_while_home_plugged_in_raises(self):
         """EvDrive must be rejected when not Disconnected."""
-        from hares import EV, ControlSignal, EvConnectionState
+        from hares import EV, ControlSignal, EvConnectionState, EvDriverMode
 
         dw = _init_dwelling(duration_s=300, time_res_s=60)
         ev = EV("EV1", capacity_j=216000000, initial_soc=0.5,
-                initial_connection_state=EvConnectionState.HomePluggedIn)
+                initial_connection_state=EvConnectionState.HomePluggedIn,
+                driver_mode=EvDriverMode.Manual)
         dw.add_ev(ev)
         with pytest.raises((ValueError, RuntimeError)):
             dw.apply_control("EV1", ControlSignal.ev_drive(energy_j=1.8e7))
 
     def test_ev_away_charge_while_home_raises(self):
         """EvAwayCharge must be rejected when not AwayPluggedIn."""
-        from hares import EV, ControlSignal, EvConnectionState
+        from hares import EV, ControlSignal, EvConnectionState, EvDriverMode
 
         dw = _init_dwelling(duration_s=300, time_res_s=60)
         ev = EV("EV1", capacity_j=216000000, initial_soc=0.3,
-                initial_connection_state=EvConnectionState.HomePluggedIn)
+                initial_connection_state=EvConnectionState.HomePluggedIn,
+                driver_mode=EvDriverMode.Manual)
         dw.add_ev(ev)
         with pytest.raises((ValueError, RuntimeError)):
             dw.apply_control("EV1", ControlSignal.ev_away_charge(power_w=7200.0))
+
+
+class TestManualEv48HourControl:
+    """48-hour (192 x 900 s) manual EV control with no built-in driver.
+
+    Every case drives the real ``Dwelling`` across both days and the Day 1
+    and Day 2 08:00/18:00 boundaries. In ``EvDriverMode.Manual`` no
+    ``EvDriver:<name>`` actor exists, so the external ``ControlSignal`` is
+    the only writer: the commanded power must land exactly and every step
+    must report zero rejected control signals.
+    """
+
+    def test_disconnected_ev_drive_debits_soc_exactly_once(self):
+        from hares import EV, ControlSignal, EvConnectionState, EvDriverMode
+
+        dw = _manual_ev_48h_dwelling()
+        ev = EV(
+            "EV1",
+            capacity_j=270000000,
+            max_charging_power_w=7200,
+            initial_soc=0.5,
+            battery_temp_c=20.0,
+            driver_mode=EvDriverMode.Manual,
+        )
+        dw.add_ev(ev)
+        dw.apply_control("EV1", ControlSignal.ev_plug_in(EvConnectionState.Disconnected))
+
+        # Park Disconnected through Day 1's 08:00 departure boundary. The
+        # remaining run crosses both days' arrival and departure boundaries.
+        for _ in range(48):
+            dw.step()
+        before = _equipment_telemetry(dw, "EV1")
+        assert before["connection_state"] == _CONNECTION_DISCONNECTED
+
+        # One EvDrive debits SOC by exactly energy / the pre-step usable
+        # capacity (the legacy `capacity_kwh` telemetry key carries Joules).
+        drive_energy_j = 3.6e7
+        dw.apply_control("EV1", ControlSignal.ev_drive(energy_j=drive_energy_j))
+        dw.step()
+        after = _equipment_telemetry(dw, "EV1")
+        expected_soc = before["soc"] - drive_energy_j / before["capacity_kwh"]
+        assert after["soc"] == expected_soc
+
+        # The debit lands once: the rest of the 48 h stays Disconnected and
+        # parked, with no second debit and no re-plug.
+        for _ in range(192 - 49):
+            dw.step()
+        final = _equipment_telemetry(dw, "EV1")
+        assert final["connection_state"] == _CONNECTION_DISCONNECTED
+        assert final["soc"] == after["soc"]
+        assert not [
+            name for name in dw.telemetry().actors() if name.startswith("EvDriver:")
+        ]
+        assert dw.health().rejected_control_signals == 0
+
+    def test_home_power_setpoint_holds_zero_w_across_both_days(self):
+        from hares import EV, ControlSignal, EvDriverMode
+
+        dw = _manual_ev_48h_dwelling()
+        ev = EV(
+            "EV1",
+            capacity_j=270000000,
+            max_charging_power_w=7200,
+            initial_soc=0.5,
+            battery_temp_c=20.0,
+            driver_mode=EvDriverMode.Manual,
+        )
+        dw.add_ev(ev)
+        dw.apply_control("EV1", ControlSignal.power_setpoint(active_power_w=0.0))
+
+        for _ in range(192):
+            dw.step()
+            tel = _equipment_telemetry(dw, "EV1")
+            assert tel["connection_state"] == _CONNECTION_HOME
+            assert tel["active_power_kw"] == 0.0
+
+        assert dw.health().rejected_control_signals == 0
+
+    def test_home_power_setpoint_pulses_2000_w_at_both_day_boundaries(self):
+        from hares import EV, ControlSignal, EvDriverMode
+
+        dw = _manual_ev_48h_dwelling()
+        ev = EV(
+            "EV1",
+            capacity_j=270000000,
+            max_charging_power_w=7200,
+            initial_soc=0.5,
+            battery_temp_c=20.0,
+            driver_mode=EvDriverMode.Manual,
+        )
+        dw.add_ev(ev)
+
+        # 900 s steps from midnight: steps 32/128 are 08:00 and 72/168 are
+        # 18:00 on Day 1 and Day 2. Hold 0 W between boundaries and pulse
+        # 2000 W on each one; the commanded power must land exactly and the
+        # EV must never leave the home plug.
+        boundaries = {32, 72, 128, 168}
+        for step in range(192):
+            commanded = 2000.0 if step in boundaries else 0.0
+            dw.apply_control("EV1", ControlSignal.power_setpoint(active_power_w=commanded))
+            dw.step()
+            tel = _equipment_telemetry(dw, "EV1")
+            assert tel["connection_state"] == _CONNECTION_HOME
+            assert tel["active_power_kw"] == commanded
+
+        assert dw.health().rejected_control_signals == 0
+
+    def test_away_charging_survives_both_days_and_mid_run_tariff(self):
+        from hares import EV, ControlSignal, ElectricTariff, EvConnectionState, EvDriverMode
+
+        dw = _manual_ev_48h_dwelling()
+        ev = EV(
+            "EV1",
+            capacity_j=270000000,
+            max_charging_power_w=7200,
+            initial_soc=0.2,
+            battery_temp_c=20.0,
+            driver_mode=EvDriverMode.Manual,
+        )
+        dw.add_ev(ev)
+        dw.apply_control("EV1", ControlSignal.ev_plug_in(EvConnectionState.Disconnected))
+        dw.apply_control("EV1", ControlSignal.ev_plug_in(EvConnectionState.AwayPluggedIn))
+        dw.apply_control("EV1", ControlSignal.ev_away_charge(power_w=700.0))
+        start_soc = _equipment_telemetry(dw, "EV1")["soc"]
+
+        tariff = (
+            ElectricTariff.builder()
+            .set_name("Flat")
+            .add_tou_period(
+                "all", [{"day": "any", "start_hour": 0, "end_hour": 24}], "all"
+            )
+            .add_energy_rate("all", "all", 0.15)
+            .set_fixed_charges(0.0, 0.0)
+            .build()
+        )
+        for step in range(192):
+            if step == 96:
+                # Re-runs actor auto-registration mid-run: it must neither
+                # resurrect a driver nor clear the active away-charge command.
+                dw.set_electric_tariff(tariff)
+            dw.step()
+            tel = _equipment_telemetry(dw, "EV1")
+            assert tel["connection_state"] == _CONNECTION_AWAY
+            # The telemetry is actual intake after thermal derating and taper,
+            # not the charger rating; it must remain positive and bounded by
+            # the command on every step, including immediately after the tariff.
+            assert 0.0 < tel["away_charge_power_kw"] <= 700.0, (
+                f"away charging stopped or exceeded its command at step {step}: "
+                f"{tel['away_charge_power_kw']} W"
+            )
+
+        final = _equipment_telemetry(dw, "EV1")
+        assert final["soc"] > start_soc
+        assert not [
+            name for name in dw.telemetry().actors() if name.startswith("EvDriver:")
+        ]
+        assert dw.health().rejected_control_signals == 0
+
+
+class TestAutoEvDriverCharacterization:
+    """A default ``Auto`` EV and an explicit ``EvDriverMode.Auto`` EV are
+    the same equipment: the built-in driver keeps its 08:00 departure and
+    18:00 arrival rhythm and still honours a dispatched ``PowerLimit``."""
+
+    def _auto_soc_trajectory(self, driver_mode):
+        from hares import EV
+
+        dw = make_dwelling(duration_s=24 * 3600, time_res_s=900, seed=0)
+        if driver_mode is None:
+            ev = EV(
+                "EV1",
+                capacity_j=270000000,
+                max_charging_power_w=7200,
+                initial_soc=0.5,
+                battery_temp_c=20.0,
+            )
+        else:
+            ev = EV(
+                "EV1",
+                capacity_j=270000000,
+                max_charging_power_w=7200,
+                initial_soc=0.5,
+                battery_temp_c=20.0,
+                driver_mode=driver_mode,
+            )
+        dw.add_ev(ev)
+        trajectory = []
+        for _ in range(96):
+            dw.step()
+            trajectory.append(_equipment_telemetry(dw, "EV1")["soc"])
+        return trajectory
+
+    def test_default_and_explicit_auto_are_bitwise_identical(self):
+        from hares import EvDriverMode
+
+        assert self._auto_soc_trajectory(None) == self._auto_soc_trajectory(
+            EvDriverMode.Auto
+        )
+
+    def test_builtin_driver_departs_at_0800_and_returns_at_1800(self):
+        from hares import EV
+
+        dw = make_dwelling(duration_s=24 * 3600, time_res_s=900, seed=0)
+        dw.add_ev(
+            EV(
+                "EV1",
+                capacity_j=270000000,
+                max_charging_power_w=7200,
+                initial_soc=0.5,
+                battery_temp_c=20.0,
+            )
+        )
+        connections = []
+        for _ in range(96):
+            dw.step()
+            connections.append(_equipment_telemetry(dw, "EV1")["connection_state"])
+
+        # 900 s steps from midnight: step 32 is 08:00 and step 72 is 18:00.
+        assert connections[31] == _CONNECTION_HOME
+        assert connections[32] == _CONNECTION_DISCONNECTED
+        assert connections[71] == _CONNECTION_DISCONNECTED
+        assert connections[72] == _CONNECTION_HOME
+
+    def test_power_limit_caps_builtin_driver_charging_after_arrival(self):
+        from hares import EV, ControlSignal
+
+        dw = make_dwelling(duration_s=24 * 3600, time_res_s=900, seed=0)
+        dw.add_ev(
+            EV(
+                "EV1",
+                capacity_j=270000000,
+                max_charging_power_w=7200,
+                initial_soc=0.5,
+                battery_temp_c=20.0,
+            )
+        )
+
+        # The driver returns home and starts charging at 18:00 (step 72).
+        # Dispatch the cap on the following step so the arrival plug-in is
+        # not arbitrated against it in the same step.
+        for step in range(96):
+            if step == 73:
+                dw.apply_control("EV1", ControlSignal.power_limit(max_power_w=1000.0))
+            dw.step()
+            tel = _equipment_telemetry(dw, "EV1")
+            if step == 73:
+                # The cap binds the driver's own charging command, which
+                # would otherwise draw 7200 W here.
+                assert tel["active_power_kw"] == 1000.0
+            if step >= 73:
+                assert tel["connection_state"] == _CONNECTION_HOME
+                assert tel["active_power_kw"] <= 1000.0
+        assert _equipment_telemetry(dw, "EV1")["soc"] > 0.5
 
 
 class TestEquipmentMutationRoundTrip:

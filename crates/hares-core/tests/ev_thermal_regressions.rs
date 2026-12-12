@@ -218,6 +218,7 @@ fn probe_ev(
             plug_in_policy: None,
             power_limit_w: None,
             initial_connection_state: initial_connection_state.map(|s| s.to_string()),
+            driver_mode: None,
             power_factor: None,
             charger_capacity_va: None,
             cc_cv_transition_soc: None,

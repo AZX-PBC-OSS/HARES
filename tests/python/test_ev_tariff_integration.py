@@ -952,3 +952,76 @@ class TestDefaultStrategyEv:
             f"re-added vehicle draws {readded:.1f} kWh vs control {control:.1f} kWh; "
             "the re-added vehicle lost its driver entirely"
         )
+
+
+class TestManualEvTariffAndRoster:
+    """A Manual EV keeps its single-writer contract across tariff updates
+    and roster replacement: no built-in driver is attached, and replacing
+    the EV toggles the driver with its ``driver_mode``."""
+
+    def test_set_electric_tariff_does_not_resurrect_a_manual_ev_driver(self):
+        from hares import EV, EvDriverMode
+
+        tariff = _build_flat_tariff()
+        dw = make_dwelling(duration_s=2 * 86400, time_res_s=900, seed=42)
+        dw.initialize()
+        dw.add_ev(
+            EV(
+                "EV1",
+                capacity_j=270000000,
+                max_charging_power_w=7680,
+                driver_mode=EvDriverMode.Manual,
+            )
+        )
+        assert not [n for n in dw.telemetry().actors() if n.startswith("EvDriver:")]
+
+        # set_electric_tariff re-runs actor auto-registration: a Manual EV
+        # must still register no driver.
+        dw.set_electric_tariff(tariff)
+        dw.step()
+        assert not [n for n in dw.telemetry().actors() if n.startswith("EvDriver:")]
+        assert dw.health().rejected_control_signals == 0
+
+    def test_replace_equipment_toggles_between_auto_and_manual(self):
+        from hares import EV, EvDriverMode
+
+        dw = make_dwelling(duration_s=2 * 86400, time_res_s=900, seed=42)
+        dw.initialize()
+        dw.add_ev(
+            EV(
+                "EV1",
+                capacity_j=270000000,
+                max_charging_power_w=7680,
+                driver_mode=EvDriverMode.Manual,
+            )
+        )
+        assert not [n for n in dw.telemetry().actors() if n.startswith("EvDriver:")]
+
+        # Manual -> Auto attaches the built-in driver.
+        dw.replace_equipment(
+            "EV1",
+            EV(
+                "EV1",
+                capacity_j=270000000,
+                max_charging_power_w=7680,
+                driver_mode=EvDriverMode.Auto,
+            ),
+        )
+        dw.step()
+        assert [n for n in dw.telemetry().actors() if n.startswith("EvDriver:")] == [
+            "EvDriver:EV1"
+        ]
+
+        # Auto -> Manual evicts it again.
+        dw.replace_equipment(
+            "EV1",
+            EV(
+                "EV1",
+                capacity_j=270000000,
+                max_charging_power_w=7680,
+                driver_mode=EvDriverMode.Manual,
+            ),
+        )
+        dw.step()
+        assert not [n for n in dw.telemetry().actors() if n.startswith("EvDriver:")]
+        assert dw.health().rejected_control_signals == 0
