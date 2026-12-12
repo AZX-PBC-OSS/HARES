@@ -85,8 +85,8 @@ fn generated_schedule_uses_default_profiles_when_dir_provided() {
     .expect("the shipped profiles generate the schedule");
     // Occupancy varies over the day when using defaults profile
     let occ_idx = sched.column_index["occupants"];
-    let midnight = sched.columns[occ_idx][0];
-    let noon = sched.columns[occ_idx][12];
+    let midnight = sched.columns[occ_idx].get(0);
+    let noon = sched.columns[occ_idx].get(12);
     assert!(midnight > 0.0 && noon > 0.0);
     assert!(
         (midnight - noon).abs() > 1e-9,
@@ -139,7 +139,8 @@ fn generated_schedule_has_one_occupants_column() {
             occupancy.weekday_fractions[hour]
         } * occupancy.month_multipliers[month];
         assert_eq!(
-            sched.columns[occ_idx][i], expected,
+            sched.columns[occ_idx].get(i),
+            expected,
             "occupants[{i}] must be the Occupancy profile value"
         );
     }

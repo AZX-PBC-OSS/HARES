@@ -10,13 +10,326 @@ use thiserror::Error;
 
 use crate::weather::WeatherMeta;
 
-/// One schedule column, shared behind an `Arc`.
+/// One schedule column: either a shared materialized value vector or a
+/// lazily derived view over one (or two) shared vectors.
 ///
-/// A clone of the owning [`ScheduleTimeSeries`] shares every column by
-/// pointer; a writer detaches only the column it mutates
-/// ([`ScheduleTimeSeries::column_mut`] / `Arc::make_mut`), so read-only
-/// clones cost a pointer copy instead of a value copy.
-pub type ScheduleColumn = Arc<Vec<f64>>;
+/// A derived column stores only its source vectors' `Arc`s and its scalar
+/// parameters, so a resolver stage that scales a parsed fraction column
+/// allocates nothing beyond the value type. Every derived variant's sources
+/// are materialized `Arc<Vec<f64>>`s, which caps the derivation depth at one
+/// and keeps [`get`](Self::get) strictly O(1) and non-recursive.
+///
+/// A clone of the owning [`ScheduleTimeSeries`] shares every backing value
+/// allocation; a writer detaches only the column it mutates
+/// ([`ScheduleTimeSeries::column_mut`]), so read-only clones reuse the value
+/// vectors instead of copying them.
+#[derive(Clone, Debug)]
+pub struct ScheduleColumn(ScheduleColumnRepr);
+
+/// The storage of a [`ScheduleColumn`]. Kept private so a derived variant can
+/// only be built through a constructor, which enforces the depth-1 cap.
+#[derive(Clone, Debug)]
+enum ScheduleColumnRepr {
+    /// An owned value vector shared behind an `Arc`.
+    Materialized(Arc<Vec<f64>>),
+    /// Every row is the same value.
+    Constant { value: f64, len: usize },
+    /// `source[row] * scale`.
+    Scaled { source: Arc<Vec<f64>>, scale: f64 },
+    /// `(source[row] * scale) / divisor`.
+    ScaledDiv {
+        source: Arc<Vec<f64>>,
+        scale: f64,
+        divisor: f64,
+    },
+    /// `(left[row] * left_scale) / divisor + (right[row] * right_scale) / divisor`.
+    ScaledSumDiv {
+        left: Arc<Vec<f64>>,
+        left_scale: f64,
+        right: Arc<Vec<f64>>,
+        right_scale: f64,
+        divisor: f64,
+    },
+}
+
+impl ScheduleColumn {
+    /// Wrap an owned value vector.
+    #[must_use]
+    pub fn from_values(values: Vec<f64>) -> Self {
+        Self(ScheduleColumnRepr::Materialized(Arc::new(values)))
+    }
+
+    /// Wrap a value vector that is already shared behind an `Arc`, without
+    /// copying its values.
+    #[must_use]
+    pub fn from_shared(values: Arc<Vec<f64>>) -> Self {
+        Self(ScheduleColumnRepr::Materialized(values))
+    }
+
+    /// A column whose every row is `value`.
+    #[must_use]
+    pub fn constant(value: f64, len: usize) -> Self {
+        Self(ScheduleColumnRepr::Constant { value, len })
+    }
+
+    /// `source[row] * scale`, sharing `source`'s storage when it is
+    /// materialized and materializing it once otherwise (the depth-1 cap).
+    #[must_use]
+    pub fn scaled(source: &Self, scale: f64) -> Self {
+        Self(ScheduleColumnRepr::Scaled {
+            source: source.shared_values(),
+            scale,
+        })
+    }
+
+    /// `(source[row] * scale) / divisor`.
+    #[must_use]
+    pub fn scaled_div(source: &Self, scale: f64, divisor: f64) -> Self {
+        Self(ScheduleColumnRepr::ScaledDiv {
+            source: source.shared_values(),
+            scale,
+            divisor,
+        })
+    }
+
+    /// `(left[row] * left_scale) / divisor + (right[row] * right_scale) / divisor`.
+    #[must_use]
+    pub fn scaled_sum_div(
+        left: &Self,
+        left_scale: f64,
+        right: &Self,
+        right_scale: f64,
+        divisor: f64,
+    ) -> Self {
+        debug_assert_eq!(
+            left.len(),
+            right.len(),
+            "a ScaledSumDiv's operands are rows of one schedule and must have equal length"
+        );
+        Self(ScheduleColumnRepr::ScaledSumDiv {
+            left: left.shared_values(),
+            left_scale,
+            right: right.shared_values(),
+            right_scale,
+            divisor,
+        })
+    }
+
+    /// The materialized backing vector: shares a materialized column's `Arc`
+    /// and materializes a derived column into a fresh one, which is what caps
+    /// the derivation depth at one.
+    fn shared_values(&self) -> Arc<Vec<f64>> {
+        match &self.0 {
+            ScheduleColumnRepr::Materialized(values) => Arc::clone(values),
+            derived => Arc::new(derived.materialized()),
+        }
+    }
+
+    /// The number of rows.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether the column has no rows.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The row's value.
+    ///
+    /// # Panics
+    /// Panics when `row` is out of range, like a slice index.
+    #[inline]
+    #[must_use]
+    pub fn get(&self, row: usize) -> f64 {
+        self.0.get(row)
+    }
+
+    /// Iterate the rows in order.
+    #[must_use]
+    pub fn iter(&self) -> ScheduleColumnIter<'_> {
+        ScheduleColumnIter {
+            column: self,
+            front: 0,
+            back: self.len(),
+        }
+    }
+
+    /// Whether `self` and `other` share any backing value allocation by
+    /// pointer: a materialized column's own vector, or a derived column's
+    /// source vector(s). A constant holds no value vector and shares nothing.
+    #[must_use]
+    pub fn shares_storage_with(&self, other: &Self) -> bool {
+        let ours = self.backing_allocations();
+        let theirs = other.backing_allocations();
+        ours.into_iter()
+            .flatten()
+            .any(|a| theirs.into_iter().flatten().any(|b| Arc::ptr_eq(a, b)))
+    }
+
+    /// The column's backing value allocations (at most two: a
+    /// [`ScaledSumDiv`](ScheduleColumnRepr::ScaledSumDiv) has both operands).
+    fn backing_allocations(&self) -> [Option<&Arc<Vec<f64>>>; 2] {
+        match &self.0 {
+            ScheduleColumnRepr::Materialized(values) => [Some(values), None],
+            ScheduleColumnRepr::Scaled { source, .. }
+            | ScheduleColumnRepr::ScaledDiv { source, .. } => [Some(source), None],
+            ScheduleColumnRepr::ScaledSumDiv { left, right, .. } => [Some(left), Some(right)],
+            ScheduleColumnRepr::Constant { .. } => [None, None],
+        }
+    }
+
+    /// Materialize the rows into an owned vector.
+    #[must_use]
+    pub fn materialize(&self) -> Vec<f64> {
+        self.0.materialized()
+    }
+
+    /// The backing allocation's capacity, or `None` for constant and derived
+    /// columns, which hold no value vector of their own.
+    #[must_use]
+    pub fn capacity(&self) -> Option<usize> {
+        match &self.0 {
+            ScheduleColumnRepr::Materialized(values) => Some(values.capacity()),
+            _ => None,
+        }
+    }
+
+    /// Shrink a materialized column's backing allocation to its length.
+    /// Constant and derived columns hold no value vector of their own and are
+    /// unchanged.
+    pub fn shrink_to_fit(&mut self) {
+        if let ScheduleColumnRepr::Materialized(values) = &mut self.0 {
+            Arc::make_mut(values).shrink_to_fit();
+        }
+    }
+
+    /// A mutable view of the value vector, materializing a derived column on
+    /// first use and detaching it from any shared clones (`Arc::make_mut`).
+    fn materialized_mut(&mut self) -> &mut Vec<f64> {
+        if !matches!(self.0, ScheduleColumnRepr::Materialized(_)) {
+            self.0 = ScheduleColumnRepr::Materialized(Arc::new(self.0.materialized()));
+        }
+        match &mut self.0 {
+            ScheduleColumnRepr::Materialized(values) => Arc::make_mut(values),
+            // The column was replaced with a materialized one just above.
+            _ => unreachable!("a derived column was materialized in place"),
+        }
+    }
+}
+
+impl ScheduleColumnRepr {
+    /// The number of rows.
+    fn len(&self) -> usize {
+        match self {
+            ScheduleColumnRepr::Materialized(values) => values.len(),
+            ScheduleColumnRepr::Constant { len, .. } => *len,
+            ScheduleColumnRepr::Scaled { source, .. }
+            | ScheduleColumnRepr::ScaledDiv { source, .. } => source.len(),
+            ScheduleColumnRepr::ScaledSumDiv { left, .. } => left.len(),
+        }
+    }
+
+    /// The row's value, the one place each variant's arithmetic is written.
+    #[inline]
+    fn get(&self, row: usize) -> f64 {
+        match self {
+            ScheduleColumnRepr::Materialized(values) => values[row],
+            ScheduleColumnRepr::Constant { value, len } => {
+                assert!(
+                    row < *len,
+                    "index out of range for ScheduleColumn: index={row}, len={len}"
+                );
+                *value
+            }
+            ScheduleColumnRepr::Scaled { source, scale } => source[row] * scale,
+            ScheduleColumnRepr::ScaledDiv {
+                source,
+                scale,
+                divisor,
+            } => (source[row] * scale) / divisor,
+            ScheduleColumnRepr::ScaledSumDiv {
+                left,
+                left_scale,
+                right,
+                right_scale,
+                divisor,
+            } => (left[row] * left_scale) / divisor + (right[row] * right_scale) / divisor,
+        }
+    }
+
+    /// The rows of a column as an owned vector.
+    fn materialized(&self) -> Vec<f64> {
+        match self {
+            ScheduleColumnRepr::Materialized(values) => values.as_ref().clone(),
+            ScheduleColumnRepr::Constant { value, len } => vec![*value; *len],
+            derived => (0..derived.len()).map(|row| derived.get(row)).collect(),
+        }
+    }
+}
+
+impl PartialEq for ScheduleColumn {
+    /// Value-wise equality in row order, the comparison the derived-column
+    /// deduplication and the downstream schedule equality checks use.
+    fn eq(&self, other: &Self) -> bool {
+        if self.len() != other.len() {
+            return false;
+        }
+        if let (ScheduleColumnRepr::Materialized(a), ScheduleColumnRepr::Materialized(b)) =
+            (&self.0, &other.0)
+            && Arc::ptr_eq(a, b)
+        {
+            return true;
+        }
+        self.iter().eq(other.iter())
+    }
+}
+
+/// The row iterator of a [`ScheduleColumn`], yielding each row's computed
+/// value in order.
+#[derive(Debug)]
+pub struct ScheduleColumnIter<'a> {
+    column: &'a ScheduleColumn,
+    front: usize,
+    back: usize,
+}
+
+impl Iterator for ScheduleColumnIter<'_> {
+    type Item = f64;
+
+    #[inline]
+    fn next(&mut self) -> Option<f64> {
+        if self.front < self.back {
+            let value = self.column.get(self.front);
+            self.front += 1;
+            Some(value)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.back - self.front;
+        (len, Some(len))
+    }
+}
+
+impl DoubleEndedIterator for ScheduleColumnIter<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<f64> {
+        if self.front < self.back {
+            self.back -= 1;
+            Some(self.column.get(self.back))
+        } else {
+            None
+        }
+    }
+}
+
+impl ExactSizeIterator for ScheduleColumnIter<'_> {}
 
 /// A [`ScheduleTimeSeries`]'s row timestamps, shared behind an `Arc` for the
 /// same reason as [`ScheduleColumn`].
@@ -327,7 +640,7 @@ impl ScheduleTimeSeries {
             });
         }
 
-        Ok(col[timestep_index])
+        Ok(col.get(timestep_index))
     }
 
     /// Append a new column to the schedule. The data length must match `self.len()`.
@@ -337,11 +650,11 @@ impl ScheduleTimeSeries {
         data: Vec<f64>,
         aggregation: ColumnAggregation,
     ) -> Result<(), ScheduleError> {
-        self.add_column_shared(name, Arc::new(data), aggregation)
+        self.add_column_shared(name, ScheduleColumn::from_values(data), aggregation)
     }
 
-    /// Append a column that is already shared behind an `Arc`, without
-    /// copying its values. Used when a new column is a copy of an existing
+    /// Append an existing [`ScheduleColumn`] without copying its values.
+    /// Used when a new column is a copy of an existing
     /// one (the basement-lighting copy of `lighting_interior`): the two
     /// columns share their values by pointer until one is detached.
     ///
@@ -379,7 +692,9 @@ impl ScheduleTimeSeries {
     /// (`Arc::make_mut`) on first use. `None` when the index is out of
     /// range.
     pub fn column_mut(&mut self, col_idx: usize) -> Option<&mut Vec<f64>> {
-        self.columns.get_mut(col_idx).map(Arc::make_mut)
+        self.columns
+            .get_mut(col_idx)
+            .map(ScheduleColumn::materialized_mut)
     }
 
     /// Append a derived column and return its column index.
@@ -390,6 +705,20 @@ impl ScheduleTimeSeries {
         &mut self,
         name: &str,
         data: Vec<f64>,
+        aggregation: ColumnAggregation,
+    ) -> Result<usize, ScheduleError> {
+        self.append_derived_column_lazy(name, ScheduleColumn::from_values(data), aggregation)
+    }
+
+    /// Append a derived [`ScheduleColumn`] and return its column index, sharing
+    /// a lazy column's storage rather than materializing it.
+    ///
+    /// If `name` already exists with identical values and aggregation, the existing
+    /// index is returned. If the name exists with different data, a suffixed name is used.
+    pub fn append_derived_column_lazy(
+        &mut self,
+        name: &str,
+        data: ScheduleColumn,
         aggregation: ColumnAggregation,
     ) -> Result<usize, ScheduleError> {
         if data.len() != self.timestamps.len() {
@@ -406,7 +735,7 @@ impl ScheduleTimeSeries {
             && self
                 .columns
                 .get(existing_idx)
-                .is_some_and(|existing| existing.as_slice() == data.as_slice())
+                .is_some_and(|existing| *existing == data)
             && self.column_aggregations.get(existing_idx) == Some(&aggregation)
         {
             return Ok(existing_idx);
@@ -420,7 +749,7 @@ impl ScheduleTimeSeries {
         }
 
         let idx = self.columns.len();
-        self.columns.push(Arc::new(data));
+        self.columns.push(data);
         self.column_names.push(candidate.clone());
         self.column_index.insert(candidate, idx);
         self.column_aggregations.push(aggregation);
@@ -516,10 +845,10 @@ impl ScheduleTimeSeries {
             let mut columns = Vec::with_capacity(self.columns.len());
             for col in &self.columns {
                 let mut out = Vec::with_capacity(col.len() * repeat);
-                for &value in col.iter() {
+                for value in col.iter() {
                     out.extend(std::iter::repeat_n(value, repeat));
                 }
-                columns.push(Arc::new(out));
+                columns.push(ScheduleColumn::from_values(out));
             }
 
             Ok(ScheduleTimeSeries {
@@ -568,15 +897,23 @@ impl ScheduleTimeSeries {
 
             let mut columns = Vec::with_capacity(self.columns.len());
             for (col, &agg) in self.columns.iter().zip(self.column_aggregations.iter()) {
-                let out: Vec<f64> = col
-                    .chunks(factor)
-                    .take(out_len)
-                    .map(|chunk| match agg {
-                        ColumnAggregation::Mean => chunk.iter().sum::<f64>() / chunk.len() as f64,
-                        ColumnAggregation::Sum => chunk.iter().sum::<f64>(),
-                    })
-                    .collect();
-                columns.push(Arc::new(out));
+                let mut out = Vec::with_capacity(out_len);
+                let mut rows = col.iter();
+                for _ in 0..out_len {
+                    let mut sum = 0.0;
+                    let mut count = 0usize;
+                    for _ in 0..factor {
+                        if let Some(value) = rows.next() {
+                            sum += value;
+                            count += 1;
+                        }
+                    }
+                    out.push(match agg {
+                        ColumnAggregation::Mean => sum / count as f64,
+                        ColumnAggregation::Sum => sum,
+                    });
+                }
+                columns.push(ScheduleColumn::from_values(out));
             }
 
             Ok(ScheduleTimeSeries {
@@ -713,8 +1050,24 @@ pub(crate) fn parse_schedule_csv_str(
         }
     }
 
-    let mut timestamps = Vec::new();
-    let mut columns = vec![Vec::new(); data_column_names.len()];
+    // Pre-size the row vectors from the post-BOM newline count: the CSV
+    // reader's rows are close to one per line, and a quoted multiline field
+    // only makes this an overestimate (the columns are shrunk to their exact
+    // length before they are shared).
+    let est_rows = contents
+        .as_bytes()
+        .iter()
+        .filter(|&&byte| byte == b'\n')
+        .count()
+        .saturating_sub(1);
+    let mut timestamps = if time_col_idx.is_some() {
+        Vec::with_capacity(est_rows)
+    } else {
+        Vec::new()
+    };
+    let mut columns: Vec<Vec<f64>> = (0..data_column_names.len())
+        .map(|_| Vec::with_capacity(est_rows))
+        .collect();
     // Whether any timestamped row carried an explicit offset, and whether any
     // was naive: a file that mixes the two is rejected before cadence
     // inference, because the two conventions are addressed differently.
@@ -824,10 +1177,18 @@ pub(crate) fn parse_schedule_csv_str(
     }
 
     let num_columns = data_column_names.len();
+    timestamps.shrink_to_fit();
+    let mut columns: Vec<ScheduleColumn> = columns
+        .into_iter()
+        .map(ScheduleColumn::from_values)
+        .collect();
+    for column in &mut columns {
+        column.shrink_to_fit();
+    }
     let series = ScheduleTimeSeries {
         timestamps: Arc::new(timestamps),
         column_names: data_column_names,
-        columns: columns.into_iter().map(Arc::new).collect(),
+        columns,
         column_index,
         source_step_secs,
         column_aggregations: vec![ColumnAggregation::Mean; num_columns],
@@ -1389,19 +1750,19 @@ mod tests {
             upsampled.columns[0]
                 .iter()
                 .take(1)
-                .all(|v| (*v - 0.1).abs() < 1e-9)
+                .all(|v| (v - 0.1).abs() < 1e-9)
         );
         assert!(
             upsampled.columns[0]
                 .iter()
                 .skip(1)
                 .take(1)
-                .all(|v| (*v - 0.2).abs() < 1e-9)
+                .all(|v| (v - 0.2).abs() < 1e-9)
         );
         // Every per-step read is the held row's value, bitwise.
         for step in 0..upsampled.len() * factor as usize {
-            let read = upsampled.columns[0][step / factor as usize];
-            let expected = series.columns[0][step / factor as usize];
+            let read = upsampled.columns[0].get(step / factor as usize);
+            let expected = series.columns[0].get(step / factor as usize);
             assert_eq!(read.to_bits(), expected.to_bits());
         }
     }
@@ -1440,14 +1801,14 @@ mod tests {
         // Group 1: rows with values 60, 70, 80, 90, 100 → mean = 80
         let temp_col = &downsampled.columns[0];
         assert!(
-            (temp_col[0] - 30.0).abs() < 1e-9,
+            (temp_col.get(0) - 30.0).abs() < 1e-9,
             "expected mean 30.0, got {}",
-            temp_col[0]
+            temp_col.get(0)
         );
         assert!(
-            (temp_col[1] - 80.0).abs() < 1e-9,
+            (temp_col.get(1) - 80.0).abs() < 1e-9,
             "expected mean 80.0, got {}",
-            temp_col[1]
+            temp_col.get(1)
         );
     }
 
@@ -1467,14 +1828,14 @@ mod tests {
         // Group 1: 6 + 7 + 8 + 9 + 10 = 40
         let energy_col = &downsampled.columns[1];
         assert!(
-            (energy_col[0] - 15.0).abs() < 1e-9,
+            (energy_col.get(0) - 15.0).abs() < 1e-9,
             "expected sum 15.0, got {}",
-            energy_col[0]
+            energy_col.get(0)
         );
         assert!(
-            (energy_col[1] - 40.0).abs() < 1e-9,
+            (energy_col.get(1) - 40.0).abs() < 1e-9,
             "expected sum 40.0, got {}",
-            energy_col[1]
+            energy_col.get(1)
         );
     }
 
@@ -1563,8 +1924,8 @@ mod tests {
             .expect("the duplicate annual endpoint is not a partial data group");
         assert_eq!(downsampled.len(), 4380);
         assert_eq!(downsampled.source_step_secs, 7200);
-        assert_eq!(downsampled.columns[0][0], 0.5);
-        assert_eq!(downsampled.columns[0][4379], 8758.5);
+        assert_eq!(downsampled.columns[0].get(0), 0.5);
+        assert_eq!(downsampled.columns[0].get(4379), 8758.5);
     }
 
     #[test]
@@ -1722,7 +2083,7 @@ mod tests {
         ScheduleTimeSeries {
             timestamps: Arc::new(timestamps),
             column_names: vec!["load".to_string()],
-            columns: vec![Arc::new(vec![0.0; n])],
+            columns: vec![ScheduleColumn::from_values(vec![0.0; n])],
             column_index: [("load".to_string(), 0usize)].into_iter().collect(),
             source_step_secs,
             column_aggregations: vec![ColumnAggregation::Mean],
@@ -1750,21 +2111,21 @@ mod tests {
             "the clone shares the timestamps"
         );
         for (col, (a, b)) in series.columns.iter().zip(&sibling.columns).enumerate() {
-            assert!(Arc::ptr_eq(a, b), "the clone shares column {col}");
+            assert!(a.shares_storage_with(b), "the clone shares column {col}");
         }
 
         series.column_mut(0).expect("column 0")[0] = 9.0;
         assert!(
-            !Arc::ptr_eq(&series.columns[0], &sibling.columns[0]),
+            !series.columns[0].shares_storage_with(&sibling.columns[0]),
             "the written column detached from the clone"
         );
         assert_eq!(
-            sibling.columns[0][0].to_bits(),
+            sibling.columns[0].get(0).to_bits(),
             0.0_f64.to_bits(),
             "the sibling keeps the original value"
         );
         assert!(
-            Arc::ptr_eq(&series.columns[1], &sibling.columns[1]),
+            series.columns[1].shares_storage_with(&sibling.columns[1]),
             "the untouched column stays shared"
         );
     }
@@ -1778,13 +2139,13 @@ mod tests {
         let timestamps = (0..4).map(|i| start + Duration::hours(i as i64)).collect();
         let mut series =
             explicit_series(timestamps, 3600, ScheduleTimestampOrigin::SyntheticAnnual);
-        let shared: ScheduleColumn = Arc::new(vec![1.0, 2.0, 3.0, 4.0]);
+        let shared = ScheduleColumn::from_values(vec![1.0, 2.0, 3.0, 4.0]);
         series
-            .add_column_shared("copy", Arc::clone(&shared), ColumnAggregation::Mean)
+            .add_column_shared("copy", shared.clone(), ColumnAggregation::Mean)
             .expect("the shared column appends");
         let idx = series.column_index["copy"];
         assert!(
-            Arc::ptr_eq(&series.columns[idx], &shared),
+            series.columns[idx].shares_storage_with(&shared),
             "the appended column is the source allocation"
         );
     }
@@ -1806,7 +2167,7 @@ mod tests {
         assert_eq!(first.columns.len(), 2);
         assert_eq!(second.columns.len(), 1, "the sibling clone did not grow");
         assert!(
-            Arc::ptr_eq(&first.columns[0], &second.columns[0]),
+            first.columns[0].shares_storage_with(&second.columns[0]),
             "the original column stays shared"
         );
         assert!(!second.column_index.contains_key("derived"));
@@ -1822,7 +2183,7 @@ mod tests {
         let first = series
             .append_derived_column("derived", vec![1.0, 2.0, 3.0, 4.0], ColumnAggregation::Mean)
             .expect("the first derived column appends");
-        let existing = Arc::clone(&series.columns[first]);
+        let existing = series.columns[first].clone();
 
         let second = series
             .append_derived_column("derived", vec![1.0, 2.0, 3.0, 4.0], ColumnAggregation::Mean)
@@ -1831,9 +2192,252 @@ mod tests {
         assert_eq!(second, first);
         assert_eq!(series.columns.len(), 2, "no duplicate column is appended");
         assert!(
-            Arc::ptr_eq(&series.columns[first], &existing),
+            series.columns[first].shares_storage_with(&existing),
             "the existing allocation is reused"
         );
+
+        let equivalent_lazy =
+            ScheduleColumn::scaled(&ScheduleColumn::from_values(vec![0.5, 1.0, 1.5, 2.0]), 2.0);
+        let lazy = series
+            .append_derived_column_lazy("derived", equivalent_lazy, ColumnAggregation::Mean)
+            .expect("equal lazy and materialized values resolve to the existing column");
+        assert_eq!(lazy, first);
+        assert_eq!(
+            series.columns.len(),
+            2,
+            "cross-representation equality does not append a duplicate"
+        );
+    }
+
+    /// Every variant reads the values its materialized computation produces,
+    /// bit for bit, including signed zeros, and `iter` yields the same
+    /// sequence in order and in reverse.
+    #[test]
+    fn column_variants_read_their_values_bitwise() {
+        let source_values = [0.0, -0.0, 1.5, -2.25, 3.0, -0.0, 4.0];
+        let source = ScheduleColumn::from_shared(Arc::new(source_values.to_vec()));
+        let other_values = [-0.0, 2.0, -0.5, 0.0, -0.0, 7.0, -3.0];
+        let other = ScheduleColumn::from_values(other_values.to_vec());
+
+        let scaled_scale = 1.25;
+        let div_scale = 0.75;
+        let divisor = 60.0;
+        let sum_left_scale = 2.5;
+        let sum_right_scale = -1.5;
+
+        let cases: [(&str, ScheduleColumn, Vec<f64>); 5] = [
+            ("Materialized", source.clone(), source_values.to_vec()),
+            (
+                "Constant",
+                ScheduleColumn::constant(-0.0, source_values.len()),
+                vec![-0.0; source_values.len()],
+            ),
+            (
+                "Scaled",
+                ScheduleColumn::scaled(&source, scaled_scale),
+                source_values.iter().map(|v| v * scaled_scale).collect(),
+            ),
+            (
+                "ScaledDiv",
+                ScheduleColumn::scaled_div(&source, div_scale, divisor),
+                source_values
+                    .iter()
+                    .map(|v| (v * div_scale) / divisor)
+                    .collect(),
+            ),
+            (
+                "ScaledSumDiv",
+                ScheduleColumn::scaled_sum_div(
+                    &source,
+                    sum_left_scale,
+                    &other,
+                    sum_right_scale,
+                    divisor,
+                ),
+                source_values
+                    .iter()
+                    .zip(other_values.iter())
+                    .map(|(l, r)| (l * sum_left_scale) / divisor + (r * sum_right_scale) / divisor)
+                    .collect(),
+            ),
+        ];
+
+        for (label, column, expected) in cases {
+            assert_eq!(column.len(), expected.len(), "{label}: length");
+            for (row, want) in expected.iter().enumerate() {
+                assert_eq!(
+                    column.get(row).to_bits(),
+                    want.to_bits(),
+                    "{label}: row {row} ({} vs {want})",
+                    column.get(row)
+                );
+            }
+            let want: Vec<u64> = expected.iter().map(|v| v.to_bits()).collect();
+            let forward: Vec<u64> = column.iter().map(f64::to_bits).collect();
+            assert_eq!(forward, want, "{label}: iter order");
+            let mut reverse: Vec<u64> = column.iter().rev().map(f64::to_bits).collect();
+            reverse.reverse();
+            assert_eq!(reverse, want, "{label}: reverse iter order");
+            assert_eq!(column.materialize(), expected, "{label}: materialize");
+            assert_eq!(
+                column.iter().len(),
+                expected.len(),
+                "{label}: ExactSizeIterator length"
+            );
+        }
+    }
+
+    /// A derived column built over an already-derived column flattens to one
+    /// level: it reads the same values, and it shares a materialized source's
+    /// allocation rather than nesting a derivation.
+    #[test]
+    fn derived_columns_flatten_to_one_level_and_share_their_source() {
+        let source = ScheduleColumn::from_values(vec![1.0, -0.0, 3.0]);
+        let first = ScheduleColumn::scaled(&source, 2.0);
+        let second = ScheduleColumn::scaled(&first, 3.0);
+
+        for row in 0..source.len() {
+            assert_eq!(
+                second.get(row).to_bits(),
+                (first.get(row) * 3.0).to_bits(),
+                "row {row}: the flattened derivation keeps the value"
+            );
+        }
+        // The first derivation shares the materialized source; the second
+        // materialized the first into its own backing vector, so it aliases
+        // neither the source nor the first derivation.
+        assert!(first.shares_storage_with(&source));
+        assert!(!second.shares_storage_with(&source));
+        assert!(!second.shares_storage_with(&first));
+        assert_eq!(
+            second.capacity(),
+            None,
+            "a derived column has no own buffer"
+        );
+    }
+
+    /// A clone shares a derived column by pointer; writing through
+    /// `column_mut` materializes the writer's copy and detaches it, leaving
+    /// the sibling's derived column unchanged.
+    #[test]
+    fn writing_a_derived_column_materializes_and_detaches_it() {
+        let start =
+            DateTime::parse_from_rfc3339("2025-01-01T00:00:00+00:00").expect("valid timestamp");
+        let timestamps = (0..4).map(|i| start + Duration::hours(i as i64)).collect();
+        let mut series =
+            explicit_series(timestamps, 3600, ScheduleTimestampOrigin::SyntheticAnnual);
+        let source = ScheduleColumn::from_values(vec![1.0, 2.0, 3.0, 4.0]);
+        let idx = series
+            .append_derived_column_lazy(
+                "scaled",
+                ScheduleColumn::scaled(&source, 2.0),
+                ColumnAggregation::Mean,
+            )
+            .expect("the derived column appends");
+        let sibling = series.clone();
+
+        series.column_mut(idx).expect("the derived column")[0] = 9.0;
+
+        assert_eq!(series.columns[idx].get(0), 9.0);
+        assert_eq!(
+            sibling.columns[idx].get(0),
+            2.0,
+            "the sibling keeps the derived value"
+        );
+        assert!(
+            !series.columns[idx].shares_storage_with(&sibling.columns[idx]),
+            "the written column detached from the clone"
+        );
+        assert_eq!(
+            series.columns[idx].capacity(),
+            Some(series.columns[idx].len())
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "index out of range for ScheduleColumn")]
+    fn constant_columns_reject_reads_past_their_length() {
+        let _ = ScheduleColumn::constant(0.0, 1).get(1);
+    }
+
+    #[test]
+    fn resampling_computes_lazy_columns_like_materialized_columns() {
+        let start =
+            DateTime::parse_from_rfc3339("2025-01-01T00:00:00+00:00").expect("valid timestamp");
+        let timestamps = (0..4).map(|i| start + Duration::hours(i as i64)).collect();
+        let mut series = explicit_series(
+            timestamps,
+            3600,
+            ScheduleTimestampOrigin::ExplicitOffsetAware,
+        );
+        let source_values = [0.1, -0.0, 1.5, 3.0];
+        let scale = 2.5;
+        series.columns[0] =
+            ScheduleColumn::scaled(&ScheduleColumn::from_values(source_values.to_vec()), scale);
+
+        let upsampled = series.resample(1800).expect("the lazy column upsamples");
+        assert!(
+            upsampled.columns[0].shares_storage_with(&series.columns[0]),
+            "the compact zero-order hold shares the lazy column"
+        );
+        for (row, source) in source_values.iter().enumerate() {
+            assert_eq!(
+                upsampled.columns[0].get(row).to_bits(),
+                (source * scale).to_bits()
+            );
+        }
+
+        let downsampled = series.resample(7200).expect("the lazy column downsamples");
+        let expected: Vec<f64> = source_values
+            .chunks(2)
+            .map(|chunk| chunk.iter().map(|value| value * scale).sum::<f64>() / 2.0)
+            .collect();
+        assert_eq!(downsampled.columns[0].len(), expected.len());
+        for (row, expected) in expected.iter().enumerate() {
+            assert_eq!(
+                downsampled.columns[0].get(row).to_bits(),
+                expected.to_bits(),
+                "row {row}: downsampling evaluates the lazy values in source order"
+            );
+        }
+    }
+
+    /// The parser shrinks every materialized column to its exact length, for
+    /// BOM-prefixed, CRLF, and multiline-quoted CSVs alike.
+    #[test]
+    fn parsed_columns_carry_no_excess_capacity() {
+        let bom = concat!(
+            "\u{FEFF}Time,Load (kW)\n",
+            "2021-01-01T00:00:00-07:00,1.5\n",
+            "2021-01-01T00:15:00-07:00,2.5\n",
+        );
+        let crlf = concat!(
+            "Time,Load (kW)\r\n",
+            "2021-01-01T00:00:00-07:00,1.5\r\n",
+            "2021-01-01T00:15:00-07:00,2.5\r\n",
+        );
+        let multiline = concat!(
+            "Time,\"Load\n(kW)\"\n",
+            "2021-01-01T00:00:00-07:00,\"1.5\n\"\n",
+            "2021-01-01T00:15:00-07:00,2.5\n",
+        );
+        for (label, csv) in [("BOM", bom), ("CRLF", crlf), ("multiline", multiline)] {
+            let series = parse_schedule_csv_str(csv, &[], None, None)
+                .unwrap_or_else(|err| panic!("{label}: the schedule parses: {err}"));
+            assert!(!series.columns.is_empty(), "{label}: has columns");
+            assert_eq!(
+                series.timestamps.capacity(),
+                series.timestamps.len(),
+                "{label}: timestamps must be shrunk to their length"
+            );
+            for (name, column) in series.column_names.iter().zip(&series.columns) {
+                assert_eq!(
+                    column.capacity(),
+                    Some(column.len()),
+                    "{label}: column '{name}' must be shrunk to its length"
+                );
+            }
+        }
     }
 
     #[test]

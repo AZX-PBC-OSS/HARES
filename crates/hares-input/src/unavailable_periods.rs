@@ -298,7 +298,7 @@ pub fn check_schedule_flag_columns(
                         column = %key,
                         kind = column.column_name(),
                         row,
-                        value = *other,
+                        value = other,
                         verdict = "differs",
                         "schedule flag column checked against the \
                          unavailable periods"

@@ -2022,7 +2022,7 @@ impl EnvironmentManager {
         let held_row = schedule_idx / self.schedule_upsample_factor as usize;
         let schedule_payload = state.domains.schedule.payload_mut();
         schedule_payload.clear();
-        schedule_payload.extend(self.schedule.columns.iter().map(|col| col[held_row]));
+        schedule_payload.extend(self.schedule.columns.iter().map(|col| col.get(held_row)));
 
         let mains_payload = state.domains.mains_water.payload_mut();
         mains_payload.clear();
@@ -2851,6 +2851,7 @@ mod tests {
     use hares_input::WeatherYear;
     use hares_input::hpxml::building::XmlNode;
     use hares_input::hpxml::{Boundary, BoundaryType, Site, Window, Zone, ZoneType};
+    use hares_input::schedule::ScheduleColumn;
     use hares_physics::psychrometrics::wet_bulb_from_humidity_ratio;
     use std::collections::HashMap;
     use std::path::PathBuf;
@@ -3310,7 +3311,7 @@ mod tests {
         ScheduleTimeSeries {
             timestamps: Arc::new(vec![ts(0), ts(1)]),
             column_names: vec!["known_schedule".to_string()],
-            columns: vec![Arc::new(vec![1.23, 4.56])],
+            columns: vec![ScheduleColumn::from_values(vec![1.23, 4.56])],
             column_index: index,
             source_step_secs: 3600,
             column_aggregations: vec![],
@@ -3327,7 +3328,7 @@ mod tests {
         ScheduleTimeSeries {
             timestamps: Arc::new(timestamps),
             column_names: vec!["test".to_string()],
-            columns: vec![Arc::new(vec![0.0; n])],
+            columns: vec![ScheduleColumn::from_values(vec![0.0; n])],
             column_index: index,
             source_step_secs: 3600,
             column_aggregations: vec![],
@@ -3352,7 +3353,7 @@ mod tests {
         ScheduleTimeSeries {
             timestamps: Arc::new(timestamps),
             column_names: vec!["row_idx".to_string()],
-            columns: vec![Arc::new(values)],
+            columns: vec![ScheduleColumn::from_values(values)],
             column_index: index,
             source_step_secs: step_secs,
             column_aggregations: vec![],
@@ -4929,7 +4930,7 @@ mod tests {
         let schedule = ScheduleTimeSeries {
             timestamps: Arc::new(timestamps),
             column_names: vec!["hour_idx".to_string()],
-            columns: vec![Arc::new(row_values)],
+            columns: vec![ScheduleColumn::from_values(row_values)],
             column_index: col_idx,
             source_step_secs: 3600,
             column_aggregations: vec![],
@@ -6104,7 +6105,7 @@ mod tests {
             ScheduleTimeSeries {
                 timestamps: Arc::new(timestamps),
                 column_names: vec!["hour_idx".to_string()],
-                columns: vec![Arc::new(values)],
+                columns: vec![ScheduleColumn::from_values(values)],
                 column_index: index,
                 source_step_secs: 3600,
                 column_aggregations: vec![],
@@ -6440,7 +6441,7 @@ mod tests {
             ScheduleTimeSeries {
                 timestamps: Arc::new(timestamps),
                 column_names: vec!["row_idx".to_string()],
-                columns: vec![Arc::new(values)],
+                columns: vec![ScheduleColumn::from_values(values)],
                 column_index: index,
                 source_step_secs: 900,
                 column_aggregations: vec![],

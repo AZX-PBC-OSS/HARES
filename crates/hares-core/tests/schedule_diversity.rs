@@ -12,7 +12,6 @@
 //! the schedule is the generated family's.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use chrono::{Duration, TimeZone};
 
@@ -80,9 +79,8 @@ fn config(bldg_id: i64, master_seed: u64, scenario_seed: Option<u64>) -> Dwellin
     }
 }
 
-/// The resampled schedule's columns as raw f64 rows: the witness compares
-/// these bitwise.
-fn schedule_rows(dwelling: &Dwelling) -> Vec<Arc<Vec<f64>>> {
+/// The resampled schedule's columns: the witness compares these by value.
+fn schedule_rows(dwelling: &Dwelling) -> Vec<hares_input::ScheduleColumn> {
     let schedule = dwelling.blueprint().resampled_schedule();
     schedule.columns.clone()
 }
@@ -367,7 +365,12 @@ fn diversity_off_restores_the_shared_profile() {
             .column_index
             .get(name)
             .unwrap_or_else(|| panic!("the direct schedule carries {name}"));
-        if column[..24.min(column.len())] != direct.columns[*idx][..24.min(column.len())] {
+        let rows = 24.min(column.len());
+        if !column
+            .iter()
+            .take(rows)
+            .eq(direct.columns[*idx].iter().take(rows))
+        {
             differing += 1;
         }
     }

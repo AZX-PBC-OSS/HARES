@@ -30,7 +30,7 @@ use std::sync::Arc;
 
 use hares_input::defaults::DefaultsStore;
 use hares_input::{
-    ColumnAggregation, EquipmentSpec, ScheduleTimeSeries, ScheduleTimestampOrigin,
+    ColumnAggregation, EquipmentSpec, ScheduleColumn, ScheduleTimeSeries, ScheduleTimestampOrigin,
     inject_schedule_into_specs, parse_hpxml, parse_schedule_csv, resolve_equipment,
 };
 use hares_physics::units::temperature_f_to_c;
@@ -397,7 +397,7 @@ fn missing_setpoints_resolve_to_the_default_profile_source() {
     let mut schedule = ScheduleTimeSeries {
         timestamps: Arc::new(vec![start]),
         column_names: vec!["occupants".to_string()],
-        columns: vec![Arc::new(vec![1.0])],
+        columns: vec![ScheduleColumn::from_values(vec![1.0])],
         column_index: [("occupants".to_string(), 0_usize)].into_iter().collect(),
         source_step_secs: 60,
         column_aggregations: vec![ColumnAggregation::Mean],

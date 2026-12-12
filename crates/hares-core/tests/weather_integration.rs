@@ -13,7 +13,9 @@ use hares_core::{EnvironmentInitOptions, EnvironmentManager, SimClock};
 use hares_input::hpxml::building::XmlNode;
 use hares_input::hpxml::{Boundary, BoundaryType, Site, Window, Zone, ZoneType};
 use hares_input::schedule::ColumnAggregation;
-use hares_input::{ScheduleTimeSeries, ScheduleTimestampOrigin, WeatherMeta, WeatherTimeSeries};
+use hares_input::{
+    ScheduleColumn, ScheduleTimeSeries, ScheduleTimestampOrigin, WeatherMeta, WeatherTimeSeries,
+};
 
 #[path = "../../../tests/support/denver_offset.rs"]
 mod denver_offset;
@@ -140,7 +142,7 @@ fn minimal_schedule() -> ScheduleTimeSeries {
     ScheduleTimeSeries {
         timestamps: Arc::new(timestamps),
         column_names: vec!["occupancy".to_string()],
-        columns: vec![Arc::new(vec![1.0; n])],
+        columns: vec![ScheduleColumn::from_values(vec![1.0; n])],
         column_index: index,
         source_step_secs: 3600,
         column_aggregations: vec![ColumnAggregation::Mean],
@@ -622,7 +624,7 @@ fn leap_year_dec31_reads_correct_weather_row() {
                     .collect(),
             ),
             column_names: vec!["occupancy".to_string()],
-            columns: vec![Arc::new(vec![1.0; n])],
+            columns: vec![ScheduleColumn::from_values(vec![1.0; n])],
             column_index: index,
             source_step_secs: 3600,
             column_aggregations: vec![ColumnAggregation::Mean],

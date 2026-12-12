@@ -6,7 +6,6 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use chrono::{Datelike, Timelike};
 use hares_equipment::event_load::extract_event_power_triples;
@@ -28,7 +27,7 @@ use tracing::warn;
 
 use crate::EquipmentSpec;
 use crate::defaults::DefaultsStore;
-use crate::draw_profile::normalize_draw_profile_at_mean;
+use crate::draw_profile::draw_profile_scale;
 use crate::hpxml::{MICROWAVE_DEFAULT_ANNUAL_KWH, build_spec};
 use crate::schedule::{
     ColumnAggregation, PhysicalLineIndex, ScheduleColumn, ScheduleFormatFamily, ScheduleTimeSeries,
@@ -838,7 +837,7 @@ pub fn inject_schedule_into_specs_with_pre_period(
     {
         // The copy shares the interior column's values by pointer: the two
         // columns stay one allocation until one of them is detached.
-        let values = Arc::clone(&schedule.columns[interior_idx]);
+        let values = schedule.columns[interior_idx].clone();
         let aggregation = schedule
             .column_aggregations
             .get(interior_idx)
@@ -1106,9 +1105,9 @@ fn validate_setpoint_column(
                  schedule's columns"
         ))
     })?;
-    if let Some(&value) = values
+    if let Some(value) = values
         .iter()
-        .find(|&value| setpoint_value_is_implausible(*value, disabled_setpoint_c))
+        .find(|value| setpoint_value_is_implausible(*value, disabled_setpoint_c))
     {
         return Err(HaresError::Equipment(format!(
             "schedule CSV column '{column}': the resolved setpoint {value:.2} °C is outside \
@@ -1577,8 +1576,10 @@ fn inject_water_heater_schedule_columns(
             // (the peak OpenStudio-HPXML computes), the shape from the
             // zeroed one: the period removes volume.
             let mean = column_mean(pre_period_columns, col_idx, &raw_values, upsample_factor);
-            let kg_s_series: Vec<f64> =
-                normalize_draw_profile_at_mean(&raw_values, mean, avg_daily_l, rho_kg_per_l);
+            let kg_s_column = normalized_draw_column(
+                &raw_values,
+                draw_profile_scale(mean, avg_daily_l, rho_kg_per_l),
+            );
 
             let col_name = format!(
                 "hot_water_draw_kg_s_{}_{}",
@@ -1586,7 +1587,7 @@ fn inject_water_heater_schedule_columns(
                 i
             );
             let derived_col_idx = schedule
-                .append_derived_column(&col_name, kg_s_series, ColumnAggregation::Mean)
+                .append_derived_column_lazy(&col_name, kg_s_column, ColumnAggregation::Mean)
                 .map_err(|err| {
                     let msg = format!(
                         "failed to append normalized draw column for {}: {err}",
@@ -1607,58 +1608,35 @@ fn inject_water_heater_schedule_columns(
         let washer_share = washer.share_for(spec, wh_count);
         let dishwasher_share = dishwasher.share_for(spec, wh_count);
         if washer_share.is_some() || dishwasher_share.is_some() {
-            let mut appliance_draw: Option<Vec<f64>> = None;
-            if let (Some(col_idx), Some(volume_l)) =
-                (washer_col, washer_share.map(|share| washer.daily_l * share))
-            {
-                let mean = column_mean(
-                    pre_period_columns,
-                    col_idx,
-                    &schedule.columns[col_idx],
-                    upsample_factor,
-                );
-                let series = normalize_draw_profile_at_mean(
-                    &schedule.columns[col_idx],
-                    mean,
-                    volume_l,
-                    rho_kg_per_l,
-                );
-                appliance_draw = Some(series);
-            }
-            if let (Some(col_idx), Some(volume_l)) = (
-                dishwasher_col,
-                dishwasher_share.map(|share| dishwasher.daily_l * share),
-            ) {
-                let mean = column_mean(
-                    pre_period_columns,
-                    col_idx,
-                    &schedule.columns[col_idx],
-                    upsample_factor,
-                );
-                let series = normalize_draw_profile_at_mean(
-                    &schedule.columns[col_idx],
-                    mean,
-                    volume_l,
-                    rho_kg_per_l,
-                );
-                appliance_draw = match appliance_draw {
-                    Some(mut combined) => {
-                        for (sum, value) in combined.iter_mut().zip(series) {
-                            *sum += value;
-                        }
-                        Some(combined)
-                    }
-                    None => Some(series),
+            let washer_draw = if let (Some(col_idx), Some(share)) = (washer_col, washer_share) {
+                let source = schedule.columns[col_idx].clone();
+                let mean = column_mean(pre_period_columns, col_idx, &source, upsample_factor);
+                Some((
+                    source,
+                    draw_profile_scale(mean, washer.daily_l * share, rho_kg_per_l),
+                ))
+            } else {
+                None
+            };
+            let dishwasher_draw =
+                if let (Some(col_idx), Some(share)) = (dishwasher_col, dishwasher_share) {
+                    let source = schedule.columns[col_idx].clone();
+                    let mean = column_mean(pre_period_columns, col_idx, &source, upsample_factor);
+                    Some((
+                        source,
+                        draw_profile_scale(mean, dishwasher.daily_l * share, rho_kg_per_l),
+                    ))
+                } else {
+                    None
                 };
-            }
-            if let Some(series) = appliance_draw {
+            if let Some(series) = combine_appliance_draws(washer_draw, dishwasher_draw) {
                 let col_name = format!(
                     "appliance_hot_water_draw_kg_s_{}_{}",
                     normalize_schedule_col_name(&spec.name),
                     i
                 );
                 let appliance_col_idx = schedule
-                    .append_derived_column(&col_name, series, ColumnAggregation::Mean)
+                    .append_derived_column_lazy(&col_name, series, ColumnAggregation::Mean)
                     .map_err(|err| {
                         let msg = format!(
                             "failed to append the appliance draw column for {}: {err}",
@@ -1967,13 +1945,13 @@ fn first_present_column(csv_col_map: &HashMap<String, usize>, names: &[&str]) ->
 fn column_mean(
     pre_period_columns: Option<&[ScheduleColumn]>,
     col_idx: usize,
-    live_column: &[f64],
+    live_column: &ScheduleColumn,
     upsample_factor: u32,
 ) -> f64 {
     debug_assert!(upsample_factor >= 1, "the rows' expansion is at least 1");
-    let column: &[f64] = pre_period_columns
+    let column: &ScheduleColumn = pre_period_columns
         .and_then(|pre| pre.get(col_idx))
-        .map_or(live_column, |pre: &ScheduleColumn| pre.as_slice());
+        .unwrap_or(live_column);
     if column.is_empty() {
         return 0.0;
     }
@@ -1983,9 +1961,53 @@ fn column_mean(
     let factor = upsample_factor as usize;
     column
         .iter()
-        .flat_map(|v| std::iter::repeat_n(*v, factor))
+        .flat_map(|v| std::iter::repeat_n(v, factor))
         .sum::<f64>()
         / (column.len() * factor) as f64
+}
+
+/// A normalized draw column: the raw fraction column scaled to mass flow
+/// (`(source[row] * scale) / 60.0`), or an all-zero `Constant` when the
+/// profile normalizes to zeros (a non-positive volume or mean).
+fn normalized_draw_column(source: &ScheduleColumn, scale: Option<f64>) -> ScheduleColumn {
+    match scale {
+        Some(scale) => ScheduleColumn::scaled_div(source, scale, 60.0),
+        None => ScheduleColumn::constant(0.0, source.len()),
+    }
+}
+
+/// Combine the washer's and dishwasher's normalized draws into one column.
+///
+/// The exact evaluation matches summing the two materialized series: a
+/// profile that normalized to zeros contributes an exact `+0.0` (so a `-0.0`
+/// row in the other appliance stays `+0.0`), and a single present appliance
+/// is its own scaled column.
+fn combine_appliance_draws(
+    washer: Option<(ScheduleColumn, Option<f64>)>,
+    dishwasher: Option<(ScheduleColumn, Option<f64>)>,
+) -> Option<ScheduleColumn> {
+    match (washer, dishwasher) {
+        (Some((left, left_scale)), Some((right, right_scale))) => {
+            let len = left.len();
+            let zero = || ScheduleColumn::constant(0.0, len);
+            Some(match (left_scale, right_scale) {
+                (Some(left_scale), Some(right_scale)) => {
+                    ScheduleColumn::scaled_sum_div(&left, left_scale, &right, right_scale, 60.0)
+                }
+                (Some(left_scale), None) => {
+                    ScheduleColumn::scaled_sum_div(&left, left_scale, &zero(), 0.0, 60.0)
+                }
+                (None, Some(right_scale)) => {
+                    ScheduleColumn::scaled_sum_div(&zero(), 0.0, &right, right_scale, 60.0)
+                }
+                (None, None) => zero(),
+            })
+        }
+        (Some((source, scale)), None) | (None, Some((source, scale))) => {
+            Some(normalized_draw_column(&source, scale))
+        }
+        (None, None) => None,
+    }
 }
 
 fn inject_power_schedule(
@@ -2164,9 +2186,9 @@ impl PowerScheduleTier {
         match self {
             Self::Column(fraction_series) => {
                 let column_name = carrier.derived_column_name(&spec.name);
-                let w_series: Vec<f64> = fraction_series.iter().map(|f| f * max_w).collect();
+                let w_column = ScheduleColumn::scaled(fraction_series, max_w);
                 let derived_col_idx = schedule
-                    .append_derived_column(&column_name, w_series, ColumnAggregation::Mean)
+                    .append_derived_column_lazy(&column_name, w_column, ColumnAggregation::Mean)
                     .map_err(|err| {
                         let msg = format!(
                             "failed to append derived {} column for {}: {err}",
@@ -2704,14 +2726,14 @@ fn inject_event_schedule(
         // repeated-in-order sum the materialised rows carried, bitwise.
         let mean_fraction: f64 = fraction_series
             .iter()
-            .flat_map(|f| std::iter::repeat_n(*f, factor))
+            .flat_map(|f| std::iter::repeat_n(f, factor))
             .sum::<f64>()
             / expanded_len as f64;
         if let Some(max_w) = determine_max_w(spec, mean_fraction) {
             // The compact triples carry the event extraction directly: the
             // step resolution `factor` never materializes as a per-step
             // series. The values are fractions x the W maximum: W (SI).
-            let triples = extract_event_power_triples(fraction_series, max_w, factor)
+            let triples = extract_event_power_triples(fraction_series.iter(), max_w, factor)
                 .expect("the expanded step count was checked not to overflow above");
             spec.parameters.insert(
                 "event_power_events".to_string(),
@@ -3009,9 +3031,11 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    use super::{determine_max_w, inject_schedule_into_specs};
+    use super::{
+        determine_max_w, inject_schedule_into_specs, inject_schedule_into_specs_with_pre_period,
+    };
     use crate::defaults::DefaultsStore;
-    use crate::{EquipmentSpec, ScheduleTimeSeries, ScheduleTimestampOrigin};
+    use crate::{EquipmentSpec, ScheduleColumn, ScheduleTimeSeries, ScheduleTimestampOrigin};
     use chrono::{DateTime, Duration};
     use hares_equipment::{
         ConfigPayload, ElectricResistanceWaterHeaterConfig, EquipmentConfig, GasWaterHeaterConfig,
@@ -3130,8 +3154,8 @@ mod tests {
                 "hot_water_mains_temperature".to_string(),
             ],
             columns: vec![
-                Arc::new(draw_values.to_vec()),
-                Arc::new(mains_values.to_vec()),
+                ScheduleColumn::from_values(draw_values.to_vec()),
+                ScheduleColumn::from_values(mains_values.to_vec()),
             ],
             column_index,
             source_step_secs: 3600,
@@ -3155,7 +3179,7 @@ mod tests {
         ScheduleTimeSeries {
             timestamps: Arc::new(timestamps),
             column_names: vec!["dishwasher".to_string()],
-            columns: vec![Arc::new(values.to_vec())],
+            columns: vec![ScheduleColumn::from_values(values.to_vec())],
             column_index,
             source_step_secs: 3600,
             column_aggregations: vec![crate::ColumnAggregation::Mean],
@@ -3189,8 +3213,8 @@ mod tests {
                 "cooling_setpoint".to_string(),
             ],
             columns: vec![
-                Arc::new(heating_values.to_vec()),
-                Arc::new(cooling_values.to_vec()),
+                ScheduleColumn::from_values(heating_values.to_vec()),
+                ScheduleColumn::from_values(cooling_values.to_vec()),
             ],
             column_index,
             source_step_secs: 3600,
@@ -3291,7 +3315,7 @@ mod tests {
             .get("power_schedule_col")
             .and_then(Value::as_u64)
             .expect("power_schedule_col must be present") as usize;
-        (*schedule.columns[col_idx]).clone()
+        schedule.columns[col_idx].materialize()
     }
 
     fn write_default_profile_csv(path: &std::path::Path) {
@@ -3781,7 +3805,7 @@ mod tests {
             .and_then(Value::as_u64)
             .expect("power_schedule_col must be present") as usize;
         assert!(
-            schedule.columns[derived_idx].iter().all(|kw| *kw == 0.0),
+            schedule.columns[derived_idx].iter().all(|kw| kw == 0.0),
             "the derived kW column must be all zero"
         );
 
@@ -3835,7 +3859,7 @@ mod tests {
             .and_then(Value::as_u64)
             .expect("power_schedule_col must be present") as usize;
         assert!(
-            schedule.columns[derived_idx].iter().all(|kw| *kw == 0.0),
+            schedule.columns[derived_idx].iter().all(|kw| kw == 0.0),
             "the derived kW column must be all zero"
         );
     }
@@ -4427,9 +4451,9 @@ mod tests {
         for (i, &frac) in fractions.iter().enumerate() {
             let expected_kg_s = frac * scale / 60.0;
             assert!(
-                (resolved[i] - expected_kg_s).abs() < 1e-10,
+                (resolved.get(i) - expected_kg_s).abs() < 1e-10,
                 "timestep {i}: expected {expected_kg_s:.8e} kg/s, got {:.8e}",
-                resolved[i]
+                resolved.get(i)
             );
         }
 
@@ -4505,9 +4529,9 @@ mod tests {
         for (i, &frac) in fractions.iter().enumerate() {
             let expected_kg_s = frac * scale / 60.0;
             assert!(
-                (resolved[i] - expected_kg_s).abs() < 1e-10,
+                (resolved.get(i) - expected_kg_s).abs() < 1e-10,
                 "timestep {i}: expected {expected_kg_s:.8e} kg/s at the hot supply density, got {:.8e}",
-                resolved[i]
+                resolved.get(i)
             );
         }
     }
@@ -4794,7 +4818,7 @@ mod tests {
         (annual_gas_j / hares_physics::constants::SECONDS_PER_YEAR) / mean_fraction
     }
 
-    fn assert_series_approx(got: &[f64], want: &[f64], context: &str) {
+    fn assert_series_approx(got: &ScheduleColumn, want: &[f64], context: &str) {
         assert_eq!(got.len(), want.len(), "{context}: length mismatch");
         for (i, (g, w)) in got.iter().zip(want.iter()).enumerate() {
             let tol = 1e-9 * w.abs().max(1.0);
@@ -4854,11 +4878,7 @@ mod tests {
         assert_eq!(schedule.column_names[gas_col], "gas_schedule_w_gas_grill");
         let gas_max_w = expected_gas_max_w(annual_gas_j, mean_fraction);
         let want: Vec<f64> = fractions.iter().map(|f| f * gas_max_w).collect();
-        assert_series_approx(
-            schedule.columns[gas_col].as_slice(),
-            &want,
-            "derived gas column",
-        );
+        assert_series_approx(&schedule.columns[gas_col], &want, "derived gas column");
     }
 
     #[test]
@@ -4960,7 +4980,7 @@ mod tests {
             .and_then(Value::as_u64)
             .expect("gas_schedule_col") as usize;
         assert!(
-            schedule.columns[gas_col].iter().all(|v| *v == 0.0),
+            schedule.columns[gas_col].iter().all(|v| v == 0.0),
             "a declared zero gas load derives an all-zero gas column"
         );
     }
@@ -5009,7 +5029,7 @@ mod tests {
             annual_electric_j / hares_physics::constants::SECONDS_PER_YEAR / mean_fraction;
         let want_power: Vec<f64> = fractions.iter().map(|f| f * power_max_w).collect();
         assert_series_approx(
-            schedule.columns[power_col].as_slice(),
+            &schedule.columns[power_col],
             &want_power,
             "derived power column",
         );
@@ -5020,11 +5040,7 @@ mod tests {
             .expect("gas_schedule_col") as usize;
         let gas_max_w = expected_gas_max_w(annual_gas_j, mean_fraction);
         let want_gas: Vec<f64> = fractions.iter().map(|f| f * gas_max_w).collect();
-        assert_series_approx(
-            schedule.columns[gas_col].as_slice(),
-            &want_gas,
-            "derived gas column",
-        );
+        assert_series_approx(&schedule.columns[gas_col], &want_gas, "derived gas column");
     }
 
     #[test]
@@ -6275,7 +6291,7 @@ mod tests {
         // All timesteps are weekdays (Wed & Thu), so fraction = weekday_fraction * month_multiplier = 0.5 * 1.0
         for (i, val) in col.iter().enumerate() {
             assert!(
-                (*val - 0.5).abs() < 1e-10,
+                (val - 0.5).abs() < 1e-10,
                 "hour {i}: expected 0.5, got {val}"
             );
         }
@@ -6332,15 +6348,15 @@ mod tests {
 
         assert_eq!(col.len(), 168);
         // Day 1 (Wed): weekday → 0.8
-        for (h, &v) in col.iter().enumerate().take(24) {
+        for (h, v) in col.iter().enumerate().take(24) {
             assert!((v - 0.8).abs() < 1e-10, "Wed hour {h}: expected 0.8");
         }
         // Day 5 (Sun): weekend → 0.3
-        for (h, &v) in col.iter().enumerate().skip(96).take(24) {
+        for (h, v) in col.iter().enumerate().skip(96).take(24) {
             assert!((v - 0.3).abs() < 1e-10, "Sun hour {}: expected 0.3", h - 96);
         }
         // Day 6 (Mon): weekday → 0.8
-        for (h, &v) in col.iter().enumerate().skip(144).take(24) {
+        for (h, v) in col.iter().enumerate().skip(144).take(24) {
             assert!(
                 (v - 0.8).abs() < 1e-10,
                 "Mon hour {}: expected 0.8",
@@ -6394,7 +6410,7 @@ mod tests {
         // Every hour in June: 0.5 * 2.0 = 1.0
         for (i, val) in col.iter().enumerate() {
             assert!(
-                (*val - 1.0).abs() < 1e-10,
+                (val - 1.0).abs() < 1e-10,
                 "June hour {i}: expected 1.0, got {val}"
             );
         }
@@ -6473,7 +6489,7 @@ mod tests {
         let col = &schedule.columns[col_idx];
         for (i, val) in col.iter().enumerate() {
             assert!(
-                (*val - existing_values[i]).abs() < 1e-10,
+                (val - existing_values[i]).abs() < 1e-10,
                 "hour {i}: expected existing value {}, got {val}",
                 existing_values[i]
             );
@@ -6556,7 +6572,7 @@ mod tests {
         ScheduleTimeSeries {
             timestamps: Arc::new(timestamps),
             column_names: vec!["occupants".to_string()],
-            columns: vec![Arc::new(values.to_vec())],
+            columns: vec![ScheduleColumn::from_values(values.to_vec())],
             column_index,
             source_step_secs: 3600,
             column_aggregations: vec![crate::schedule::ColumnAggregation::Mean],
@@ -6581,7 +6597,10 @@ mod tests {
         ScheduleTimeSeries {
             timestamps: Arc::new(timestamps),
             column_names: vec!["microwave".to_string(), "Occupancy (Persons)".to_string()],
-            columns: vec![Arc::new(values.to_vec()), Arc::new(vec![1.0; values.len()])],
+            columns: vec![
+                ScheduleColumn::from_values(values.to_vec()),
+                ScheduleColumn::from_values(vec![1.0; values.len()]),
+            ],
             column_index,
             source_step_secs: 3600,
             column_aggregations: vec![crate::ColumnAggregation::Mean; 2],
@@ -6610,9 +6629,9 @@ mod tests {
                 "occupants".to_string(),
             ],
             columns: vec![
-                Arc::new(values.to_vec()),
-                Arc::new(vec![0.04; values.len()]),
-                Arc::new(vec![1.0; values.len()]),
+                ScheduleColumn::from_values(values.to_vec()),
+                ScheduleColumn::from_values(vec![0.04; values.len()]),
+                ScheduleColumn::from_values(vec![1.0; values.len()]),
             ],
             column_index,
             source_step_secs: 3600,
@@ -6752,6 +6771,63 @@ mod tests {
         assert!(
             (radiant - 0.6).abs() < 1e-12,
             "a declared microwave takes OS-HPXML's plug-load radiant split"
+        );
+    }
+
+    #[test]
+    fn event_injection_expands_compact_step_bounds_at_the_source_resolution() {
+        let fractions = [0.0, 1.0, 0.5, 0.0];
+        let factor = 3usize;
+        let mut schedule = make_beopt_schedule_with_microwave_column(&fractions);
+        let mut specs = vec![make_spec("Microwave", 100.0)];
+
+        inject_schedule_into_specs_with_pre_period(
+            &mut specs,
+            &mut schedule,
+            None,
+            factor as u32,
+            None,
+            &DefaultsStore::empty(),
+            &mut Vec::new(),
+        )
+        .expect("event injection succeeds at three steps per source row");
+
+        let mean_fraction = fractions
+            .iter()
+            .flat_map(|value| std::iter::repeat_n(*value, factor))
+            .sum::<f64>()
+            / (fractions.len() * factor) as f64;
+        let max_w = (100.0 * 3.6e6 / hares_physics::constants::SECONDS_PER_YEAR) / mean_fraction;
+        let mut event_sum = 0.0;
+        for value in [1.0, 0.5] {
+            let scaled = value * max_w;
+            for _ in 0..factor {
+                event_sum += scaled;
+            }
+        }
+        let triples: Vec<f64> = specs[0]
+            .parameters
+            .get("event_power_events")
+            .and_then(Value::as_array)
+            .expect("event_power_events must be an array")
+            .iter()
+            .map(|value| value.as_f64().expect("event power is numeric"))
+            .collect();
+        assert_eq!(triples.len(), 3);
+        assert_eq!(triples[0], 3.0);
+        assert_eq!(triples[1], 9.0);
+        assert_eq!(
+            triples[2].to_bits(),
+            (event_sum / 6.0).to_bits(),
+            "the event power accumulates each scaled source row three times in order"
+        );
+        assert_eq!(
+            specs[0]
+                .parameters
+                .get("event_schedule_len")
+                .and_then(Value::as_f64),
+            Some(12.0),
+            "the compact schedule length counts expanded steps"
         );
     }
 
@@ -7010,9 +7086,9 @@ mod tests {
                 "Occupancy (Persons)".to_string(),
             ],
             columns: vec![
-                Arc::new(vec![0.1, 0.5, 0.3, 0.1]),
-                Arc::new(vec![0.0, 1.0, 0.5, 0.0]),
-                Arc::new(vec![1.0, 1.0, 1.0, 1.0]),
+                ScheduleColumn::from_values(vec![0.1, 0.5, 0.3, 0.1]),
+                ScheduleColumn::from_values(vec![0.0, 1.0, 0.5, 0.0]),
+                ScheduleColumn::from_values(vec![1.0, 1.0, 1.0, 1.0]),
             ],
             column_index,
             source_step_secs: 3600,
@@ -7099,7 +7175,7 @@ mod tests {
         ScheduleTimeSeries {
             timestamps: Arc::new(timestamps),
             column_names: vec![name.to_string()],
-            columns: vec![Arc::new(values.to_vec())],
+            columns: vec![ScheduleColumn::from_values(values.to_vec())],
             column_index,
             source_step_secs: 3600,
             column_aggregations: vec![crate::ColumnAggregation::Mean],
@@ -7173,10 +7249,7 @@ mod tests {
             "copied lighting_basement column must match lighting_interior values"
         );
         assert!(
-            Arc::ptr_eq(
-                &schedule.columns[*basement_idx],
-                &schedule.columns[interior_idx]
-            ),
+            schedule.columns[*basement_idx].shares_storage_with(&schedule.columns[interior_idx]),
             "the basement copy shares the interior column's allocation"
         );
         let basement = specs
@@ -7234,8 +7307,8 @@ mod tests {
                 "lighting_basement".to_string(),
             ],
             columns: vec![
-                Arc::new(vec![0.02, 0.01, 0.005]),
-                Arc::new(vec![0.9, 0.8, 0.7]),
+                ScheduleColumn::from_values(vec![0.02, 0.01, 0.005]),
+                ScheduleColumn::from_values(vec![0.9, 0.8, 0.7]),
             ],
             column_index,
             source_step_secs: 3600,
@@ -7991,5 +8064,40 @@ mod tests {
                 "{name} no longer byte-matches the OS-HPXML v1.12.0 tag the contract pins"
             );
         }
+    }
+
+    /// Combining a normalized-to-zero appliance with a positive one keeps the
+    /// exact `+0.0` the materialized sum produced: a `-0.0` row in the
+    /// positive appliance stays `+0.0` after the zero contribution is added.
+    #[test]
+    fn combining_a_zero_appliance_draw_preserves_signed_zero_parity() {
+        let source = ScheduleColumn::from_values(vec![-0.0, 0.5]);
+        let positive = ScheduleColumn::scaled_div(&source, 2.0, 60.0);
+        let zero = ScheduleColumn::constant(0.0, 2);
+
+        // A zero-normalized washer beside a positive dishwasher.
+        let column = super::combine_appliance_draws(
+            Some((zero.clone(), None)),
+            Some((source.clone(), Some(2.0))),
+        )
+        .expect("one present appliance combines");
+        for row in 0..2 {
+            let expected = 0.0 + positive.get(row);
+            assert_eq!(
+                column.get(row).to_bits(),
+                expected.to_bits(),
+                "row {row}: the zero contribution must add an exact +0.0"
+            );
+        }
+
+        // Both zero-normalized: an all-zero constant, every row a positive
+        // zero.
+        let both_zero =
+            super::combine_appliance_draws(Some((zero.clone(), None)), Some((zero, None)))
+                .expect("both present appliances combine");
+        assert!(
+            both_zero.iter().all(|v| v == 0.0 && v.is_sign_positive()),
+            "both zero-normalized profiles yield an all positive-zero column"
+        );
     }
 }

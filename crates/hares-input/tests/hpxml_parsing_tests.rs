@@ -29,7 +29,7 @@ use hares_input::hpxml::validation::{
     validate_schedule_required_columns,
 };
 use hares_input::weather::{WeatherMeta, WeatherTimeSeries};
-use hares_input::{ScheduleTimeSeries, ScheduleTimestampOrigin};
+use hares_input::{ScheduleColumn, ScheduleTimeSeries, ScheduleTimestampOrigin};
 use hares_types::AmbientLocation;
 
 // ---------------------------------------------------------------------------
@@ -106,7 +106,7 @@ fn empty_schedule_ts() -> ScheduleTimeSeries {
             DateTime::parse_from_rfc3339("2021-01-01T01:00:00-07:00").unwrap(),
         ]),
         column_names: vec!["Load (kW)".to_string()],
-        columns: vec![Arc::new(vec![1.0, 2.0])],
+        columns: vec![ScheduleColumn::from_values(vec![1.0, 2.0])],
         column_index: [("Load (kW)".to_string(), 0)].into_iter().collect(),
         source_step_secs: 3600,
         column_aggregations: vec![hares_input::schedule::ColumnAggregation::Mean],
@@ -1039,7 +1039,7 @@ fn validation_uses_normalized_column_names_for_matching() {
     let schedule = ScheduleTimeSeries {
         timestamps: Arc::new(vec![]),
         column_names: vec!["Clothes  Washer   (kW)".to_string()],
-        columns: vec![Arc::new(vec![])],
+        columns: vec![ScheduleColumn::from_values(vec![])],
         column_index: [("Clothes  Washer   (kW)".to_string(), 0)]
             .into_iter()
             .collect(),
@@ -1062,7 +1062,7 @@ fn validation_detects_missing_column_even_with_spacing() {
     let schedule = ScheduleTimeSeries {
         timestamps: Arc::new(vec![]),
         column_names: vec!["Clothes  Washer   (kW)".to_string()],
-        columns: vec![Arc::new(vec![])],
+        columns: vec![ScheduleColumn::from_values(vec![])],
         column_index: [("Clothes  Washer   (kW)".to_string(), 0)]
             .into_iter()
             .collect(),

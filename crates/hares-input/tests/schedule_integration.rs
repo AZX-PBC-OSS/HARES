@@ -13,8 +13,8 @@ use hares_equipment::{event_load::WetAppliance, scheduled_load::ScheduledLoad};
 use hares_input::defaults::DefaultsStore;
 use hares_input::hpxml::building::parse_building;
 use hares_input::{
-    EquipmentSpec, ScheduleTimeSeries, ScheduleTimestampOrigin, inject_schedule_into_specs,
-    resolve_equipment,
+    EquipmentSpec, ScheduleColumn, ScheduleTimeSeries, ScheduleTimestampOrigin,
+    inject_schedule_into_specs, resolve_equipment,
 };
 use hares_types::rng::{RngStream, dwelling_seed};
 use hares_types::{
@@ -42,7 +42,7 @@ fn make_schedule(columns: &[(&str, &[f64])]) -> ScheduleTimeSeries {
     for (idx, (name, col)) in columns.iter().enumerate() {
         column_names.push((*name).to_string());
         column_index.insert((*name).to_string(), idx);
-        data.push(Arc::new(col.to_vec()));
+        data.push(ScheduleColumn::from_values(col.to_vec()));
     }
 
     ScheduleTimeSeries {
@@ -170,7 +170,7 @@ fn base_env(payload: Vec<f64>) -> EnvironmentState {
 }
 
 fn payload_for_row(schedule: &ScheduleTimeSeries, row: usize) -> Vec<f64> {
-    schedule.columns.iter().map(|col| col[row]).collect()
+    schedule.columns.iter().map(|col| col.get(row)).collect()
 }
 
 fn write_default_profile_csv(path: &std::path::Path) {
@@ -268,7 +268,7 @@ fn io_injection_to_scheduled_load_step_column_source() {
     eq.step(&env, Duration::from_secs(60), &mut ports)
         .expect("scheduled load step should pass");
 
-    let expected_w = schedule.columns[col_idx][0];
+    let expected_w = schedule.columns[col_idx].get(0);
     assert!((ports.electrical.net_active_w() - expected_w).abs() < 1e-9);
 }
 

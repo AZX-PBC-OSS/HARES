@@ -87,11 +87,11 @@ fn extract_events_from_w_series(w_series: &[f64]) -> Vec<ExtractedEvent> {
 }
 
 /// The compact flat `[start_step, end_step, power_w, ...]` triples of the
-/// contiguous runs where `fraction_series[row] * max_w > 0.0`, at `factor`
+/// contiguous runs where each row's `value * max_w > 0.0`, at `factor`
 /// steps per source row.
 ///
 /// Bitwise-identical to `extract_events_from_w_series` over the series
-/// that repeats each `fraction_series[row] * max_w` `factor` times in order,
+/// that repeats each row's `value * max_w` `factor` times in order,
 /// without materializing that expanded series: each source row's scaled
 /// value accumulates `factor` times in order, exactly as the expanded
 /// series' scan would, so a non-power-of-two `factor` (3, 5, 15) keeps the
@@ -102,40 +102,47 @@ fn extract_events_from_w_series(w_series: &[f64]) -> Vec<ExtractedEvent> {
 /// the schedule resolver checks the same product with `checked_mul` and
 /// fails closed before emitting the triples.
 #[must_use]
-pub fn extract_event_power_triples(
-    fraction_series: &[f64],
+pub fn extract_event_power_triples<I>(
+    fraction_series: I,
     max_w: f64,
     factor: usize,
-) -> Option<Vec<f64>> {
+) -> Option<Vec<f64>>
+where
+    I: ExactSizeIterator<Item = f64>,
+{
     debug_assert!(factor >= 1, "the rows' expansion is at least 1");
     fraction_series.len().checked_mul(factor)?;
     let mut triples = Vec::new();
-    let mut row = 0;
-    while row < fraction_series.len() {
+    let mut rows = fraction_series.peekable();
+    let mut row = 0usize;
+    while let Some(&value) = rows.peek() {
+        let scaled = value * max_w;
+        // The legacy scan's predicate is `> 0.0`, so a NaN row is a
+        // separator there too; the explicit NaN arm keeps that, where
+        // a bare `scaled <= 0.0` would wrongly continue the run on NaN.
+        if scaled.is_nan() || scaled <= 0.0 {
+            rows.next();
+            row += 1;
+            continue;
+        }
         let start_row = row;
         let mut sum = 0.0;
-        while row < fraction_series.len() {
-            let scaled = fraction_series[row] * max_w;
-            // The legacy scan's predicate is `> 0.0`, so a NaN row is a
-            // separator there too; the explicit NaN arm keeps that, where
-            // a bare `scaled <= 0.0` would wrongly continue the run on NaN.
+        while let Some(&value) = rows.peek() {
+            let scaled = value * max_w;
             if scaled.is_nan() || scaled <= 0.0 {
                 break;
             }
+            rows.next();
             for _ in 0..factor {
                 sum += scaled;
             }
             row += 1;
         }
-        if row > start_row {
-            let start_step = start_row * factor;
-            let end_step = row * factor;
-            triples.push(start_step as f64);
-            triples.push(end_step as f64);
-            triples.push(sum / (end_step - start_step) as f64);
-        } else {
-            row += 1;
-        }
+        let start_step = start_row * factor;
+        let end_step = row * factor;
+        triples.push(start_step as f64);
+        triples.push(end_step as f64);
+        triples.push(sum / (end_step - start_step) as f64);
     }
     Some(triples)
 }
@@ -4119,9 +4126,12 @@ mod tests {
         for fraction_series in series {
             for &max_w in &[1234.5, 0.1, 1.0, 1e9, f64::NAN] {
                 for &factor in &[1usize, 3, 5, 15, 60] {
-                    let compact =
-                        super::extract_event_power_triples(fraction_series, max_w, factor)
-                            .expect("a test series does not overflow the step count");
+                    let compact = super::extract_event_power_triples(
+                        fraction_series.iter().copied(),
+                        max_w,
+                        factor,
+                    )
+                    .expect("a test series does not overflow the step count");
                     let legacy = legacy_compact_triples(fraction_series, max_w, factor);
                     assert_eq!(
                         compact.len(),
@@ -4295,7 +4305,7 @@ mod tests {
         compact.test_extras_mut().insert(
             super::KEY_EVENT_POWER_EVENTS.to_string(),
             crate::config::ConfigValue::FloatArray(
-                super::extract_event_power_triples(series, 1.0, 1)
+                super::extract_event_power_triples(series.iter().copied(), 1.0, 1)
                     .expect("a test series does not overflow the step count"),
             ),
         );
@@ -4561,8 +4571,12 @@ mod tests {
             compact_cfg.test_extras_mut().insert(
                 super::KEY_EVENT_POWER_EVENTS.to_string(),
                 crate::config::ConfigValue::FloatArray(
-                    super::extract_event_power_triples(&fraction_series, max_w, factor)
-                        .expect("a test series does not overflow the step count"),
+                    super::extract_event_power_triples(
+                        fraction_series.iter().copied(),
+                        max_w,
+                        factor,
+                    )
+                    .expect("a test series does not overflow the step count"),
                 ),
             );
             compact_cfg.test_extras_mut().insert(

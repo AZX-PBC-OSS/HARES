@@ -221,11 +221,11 @@ fn blueprint_dwellings_share_schedule_columns_and_timestamps() {
     );
     for (col, shared_col) in shared.columns.iter().enumerate() {
         assert!(
-            Arc::ptr_eq(&s1.columns[col], shared_col),
+            s1.columns[col].shares_storage_with(shared_col),
             "dwelling 1 shares column {col} with the blueprint"
         );
         assert!(
-            Arc::ptr_eq(&s1.columns[col], &s2.columns[col]),
+            s1.columns[col].shares_storage_with(&s2.columns[col]),
             "sibling dwellings share column {col}"
         );
     }

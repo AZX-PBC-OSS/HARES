@@ -467,7 +467,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use hares_input::schedule::ScheduleTimestampOrigin;
+    use hares_input::schedule::{ScheduleColumn, ScheduleTimestampOrigin};
     use hares_types::{CoreOutput, EnvironmentState, OperatingMode, PortDeclaration, Telemetry};
 
     /// Minimal `Equipment` impl for exercising the aggregation across the
@@ -634,7 +634,7 @@ mod tests {
         ScheduleTimeSeries {
             timestamps: Arc::new(Vec::new()),
             column_names: vec!["lighting".to_string()],
-            columns: vec![Arc::new(vec![1.0, 3.0])],
+            columns: vec![ScheduleColumn::from_values(vec![1.0, 3.0])],
             column_index: std::collections::HashMap::new(),
             source_step_secs: 60,
             column_aggregations: Vec::new(),
@@ -1619,7 +1619,7 @@ mod tests {
         let schedule = ScheduleTimeSeries {
             timestamps: Arc::new(Vec::new()),
             column_names: vec!["lighting".to_string()],
-            columns: vec![Arc::new(vec![2.0, -1.0, 4.0])],
+            columns: vec![ScheduleColumn::from_values(vec![2.0, -1.0, 4.0])],
             column_index: std::collections::HashMap::new(),
             source_step_secs: 60,
             column_aggregations: Vec::new(),
@@ -1628,6 +1628,37 @@ mod tests {
         // Negative placeholder values draw no power, matching load semantics.
         assert_eq!(schedule_column_mean_w(&schedule, 0, 1), Some(2.0));
         assert_eq!(schedule_column_mean_w(&schedule, 1, 1), None);
+    }
+
+    #[test]
+    fn lazy_column_mean_matches_the_expanded_materialized_values_bitwise() {
+        let source_values = [0.1, -0.25, 1.3];
+        let scale = 2.5;
+        let factor = 3;
+        let schedule = ScheduleTimeSeries {
+            timestamps: Arc::new(Vec::new()),
+            column_names: vec!["lighting".to_string()],
+            columns: vec![ScheduleColumn::scaled(
+                &ScheduleColumn::from_values(source_values.to_vec()),
+                scale,
+            )],
+            column_index: std::collections::HashMap::new(),
+            source_step_secs: 60,
+            column_aggregations: Vec::new(),
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
+        };
+        let expanded: Vec<f64> = source_values
+            .iter()
+            .flat_map(|value| std::iter::repeat_n(value * scale, factor))
+            .collect();
+        let expected =
+            expanded.iter().map(|value| value.max(0.0)).sum::<f64>() / expanded.len() as f64;
+
+        assert_eq!(
+            schedule_column_mean_w(&schedule, 0, factor as u32).map(f64::to_bits),
+            Some(expected.to_bits()),
+            "the mean evaluates and clamps each lazy row at every expanded step"
+        );
     }
 
     #[test]
@@ -1641,7 +1672,7 @@ mod tests {
         let schedule = ScheduleTimeSeries {
             timestamps: Arc::new(Vec::new()),
             column_names: vec!["lighting".to_string()],
-            columns: vec![Arc::new(vec![2.0, f64::NAN, 4.0])],
+            columns: vec![ScheduleColumn::from_values(vec![2.0, f64::NAN, 4.0])],
             column_index: std::collections::HashMap::new(),
             source_step_secs: 60,
             column_aggregations: Vec::new(),
@@ -1662,7 +1693,7 @@ mod tests {
             let schedule = ScheduleTimeSeries {
                 timestamps: Arc::new(Vec::new()),
                 column_names: vec!["lighting".to_string()],
-                columns: vec![Arc::new(vec![2.0, bad, 4.0])],
+                columns: vec![ScheduleColumn::from_values(vec![2.0, bad, 4.0])],
                 column_index: std::collections::HashMap::new(),
                 source_step_secs: 60,
                 column_aggregations: Vec::new(),
@@ -1683,7 +1714,7 @@ mod tests {
         let nan_schedule = ScheduleTimeSeries {
             timestamps: Arc::new(Vec::new()),
             column_names: vec!["lighting".to_string()],
-            columns: vec![Arc::new(vec![1.0, f64::NAN])],
+            columns: vec![ScheduleColumn::from_values(vec![1.0, f64::NAN])],
             column_index: std::collections::HashMap::new(),
             source_step_secs: 60,
             column_aggregations: Vec::new(),
@@ -1840,7 +1871,7 @@ mod tests {
         let schedule = ScheduleTimeSeries {
             timestamps: Arc::new(Vec::new()),
             column_names: Vec::new(),
-            columns: vec![Arc::new(Vec::new())],
+            columns: vec![ScheduleColumn::from_values(Vec::new())],
             column_index: std::collections::HashMap::new(),
             source_step_secs: 60,
             column_aggregations: Vec::new(),

@@ -16,9 +16,9 @@ use std::sync::Arc;
 use chrono::DateTime;
 use hares_core::{EnvironmentInitOptions, EnvironmentManager};
 use hares_input::{
-    ColumnAggregation, DataPeriod, NaturalVentilation, RecordLabel, ScheduleTimeSeries,
-    ScheduleTimestampOrigin, UnavailableKind, UnavailablePeriod, WeatherMeta, WeatherTimeSeries,
-    parse_schedule_csv,
+    ColumnAggregation, DataPeriod, NaturalVentilation, RecordLabel, ScheduleColumn,
+    ScheduleTimeSeries, ScheduleTimestampOrigin, UnavailableKind, UnavailablePeriod, WeatherMeta,
+    WeatherTimeSeries, parse_schedule_csv,
 };
 use hares_types::UnavailablePeriodState;
 use hares_types::alloc_count::{CountingAllocator, thread_alloc_bytes, thread_allocations};
@@ -68,8 +68,8 @@ fn assert_zero_order_hold(
     );
     for (col_idx, column) in resampled.columns.iter().enumerate() {
         for step in 0..per_step_rows {
-            let read = column[step / read_factor as usize];
-            let expected = source.columns[col_idx][step / source_factor as usize];
+            let read = column.get(step / read_factor as usize);
+            let expected = source.columns[col_idx].get(step / source_factor as usize);
             assert_eq!(
                 read.to_bits(),
                 expected.to_bits(),
@@ -106,7 +106,7 @@ fn resample_holds_the_source_resolution_not_an_expanded_copy() {
     assert_eq!(source.columns.len(), resampled.columns.len());
     for (col, (src, dst)) in source.columns.iter().zip(&resampled.columns).enumerate() {
         assert!(
-            Arc::ptr_eq(src, dst),
+            src.shares_storage_with(dst),
             "the compact resample shares source column {col} by pointer"
         );
     }
@@ -142,7 +142,10 @@ fn resample_holds_the_source_resolution_not_an_expanded_copy() {
         );
         assert_eq!(resampled.columns.len(), clone.columns.len());
         for (col, (a, b)) in resampled.columns.iter().zip(&clone.columns).enumerate() {
-            assert!(Arc::ptr_eq(a, b), "resampled clone {i} shares column {col}");
+            assert!(
+                a.shares_storage_with(b),
+                "resampled clone {i} shares column {col}"
+            );
         }
     }
     drop(clones);
@@ -186,7 +189,7 @@ fn cloning_a_parsed_schedule_shares_every_row_and_column() {
         );
         assert_eq!(source.columns.len(), clone.columns.len());
         for (col, (a, b)) in source.columns.iter().zip(&clone.columns).enumerate() {
-            assert!(Arc::ptr_eq(a, b), "clone {i} shares column {col}");
+            assert!(a.shares_storage_with(b), "clone {i} shares column {col}");
         }
     }
 }
@@ -207,7 +210,9 @@ fn a_stamp_unaligned_to_its_own_step_still_expands() {
                 .collect(),
         ),
         column_names: vec!["occupants".to_string()],
-        columns: vec![Arc::new((0..48).map(|i| f64::from(i) / 48.0).collect())],
+        columns: vec![ScheduleColumn::from_values(
+            (0..48).map(|i| f64::from(i) / 48.0).collect(),
+        )],
         column_index: [("occupants".to_string(), 0_usize)].into_iter().collect(),
         source_step_secs: 3600,
         column_aggregations: vec![ColumnAggregation::Mean],

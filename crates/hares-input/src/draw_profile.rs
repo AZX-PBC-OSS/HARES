@@ -107,18 +107,29 @@ pub fn normalize_draw_profile_at_mean(
         return Vec::new();
     }
 
-    if avg_daily_consumption_l <= 0.0 {
-        return vec![0.0; raw_fractions.len()];
+    match draw_profile_scale(mean_raw_fractions, avg_daily_consumption_l, rho_kg_per_l) {
+        Some(scale) => raw_fractions.iter().map(|&f| f * scale / 60.0).collect(),
+        None => vec![0.0; raw_fractions.len()],
     }
+}
 
-    if mean_raw_fractions <= 0.0 {
-        return vec![0.0; raw_fractions.len()];
+/// The scale factor [`normalize_draw_profile_at_mean`] applies to each raw
+/// fraction (`raw * scale / 60.0`), or `None` when the profile normalizes to
+/// all zeros (a non-positive daily consumption or a non-positive raw mean).
+///
+/// Split out so a caller can build the same normalized column lazily instead
+/// of materializing it.
+#[must_use]
+pub fn draw_profile_scale(
+    mean_raw_fractions: f64,
+    avg_daily_consumption_l: f64,
+    rho_kg_per_l: f64,
+) -> Option<f64> {
+    if avg_daily_consumption_l <= 0.0 || mean_raw_fractions <= 0.0 {
+        return None;
     }
-
     let annual_mean_l_per_min = avg_daily_consumption_l / MINUTES_PER_DAY;
-    let scale = annual_mean_l_per_min * rho_kg_per_l / mean_raw_fractions;
-
-    raw_fractions.iter().map(|&f| f * scale / 60.0).collect()
+    Some(annual_mean_l_per_min * rho_kg_per_l / mean_raw_fractions)
 }
 
 /// Water fixture efficiency for a low-flow vs standard fixture set.
@@ -595,5 +606,33 @@ mod tests {
             d_ins < d_unins,
             "insulated recirculation should have lower losses: {d_ins:.4} vs {d_unins:.4}"
         );
+    }
+
+    /// The split scale helper reproduces the materialized normalization bit
+    /// for bit, including a `-0.0` fraction and every zero case (a
+    /// non-positive mean, a non-positive daily consumption, and a non-positive
+    /// mean that is not all zeros).
+    #[test]
+    fn draw_profile_scale_reproduces_the_materialized_normalization_bitwise() {
+        let fractions = [0.0, -0.0, 0.5, 1.0, 2.0];
+        for (mean, avg, rho) in [
+            (0.7, 200.0, 1.0),
+            (0.0, 200.0, 1.0),
+            (0.7, 0.0, 1.0),
+            (0.7, -5.0, 1.0),
+            (-1.0, 200.0, 0.987),
+        ] {
+            let materialized = normalize_draw_profile_at_mean(&fractions, mean, avg, rho);
+            let lazily: Vec<f64> = match draw_profile_scale(mean, avg, rho) {
+                Some(scale) => fractions.iter().map(|&f| f * scale / 60.0).collect(),
+                None => vec![0.0; fractions.len()],
+            };
+            let materialized_bits: Vec<u64> = materialized.iter().map(|v| v.to_bits()).collect();
+            let lazy_bits: Vec<u64> = lazily.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(
+                materialized_bits, lazy_bits,
+                "mean {mean}, avg {avg}, rho {rho}"
+            );
+        }
     }
 }

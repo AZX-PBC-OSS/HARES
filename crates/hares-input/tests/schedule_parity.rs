@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Duration};
 use hares_input::{
-    ColumnAggregation, DefaultsStore, EquipmentSpec, ScheduleTimeSeries, ScheduleTimestampOrigin,
-    inject_schedule_into_specs,
+    ColumnAggregation, DefaultsStore, EquipmentSpec, ScheduleColumn, ScheduleTimeSeries,
+    ScheduleTimestampOrigin, inject_schedule_into_specs,
 };
 use hares_types::FuelType;
 use serde_json::{Map, Value};
@@ -38,7 +38,7 @@ fn make_hourly_schedule(columns: &[(&str, &[f64])]) -> ScheduleTimeSeries {
     for (idx, (name, col)) in columns.iter().enumerate() {
         column_names.push((*name).to_string());
         column_index.insert((*name).to_string(), idx);
-        data.push(Arc::new(col.to_vec()));
+        data.push(ScheduleColumn::from_values(col.to_vec()));
     }
 
     ScheduleTimeSeries {
@@ -111,7 +111,7 @@ fn resolved_w_series(spec: &EquipmentSpec, schedule: &ScheduleTimeSeries) -> Vec
                 .get("power_schedule_col")
                 .and_then(Value::as_u64)
                 .expect("power_schedule_col should be present") as usize;
-            (*schedule.columns[col_idx]).clone()
+            schedule.columns[col_idx].materialize()
         }
         "constant" => {
             let w = spec
