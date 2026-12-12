@@ -607,6 +607,119 @@ fn resstock_mels_usage_multiplier_improves_other_parity() {
     );
 }
 
+/// The unconfigured gas water heater burns no standing pilot. On the
+/// ResStock fixture that carried the former hardwired 150 W pilot, the
+/// unconfigured run is step-for-step identical to one that sets
+/// `pilot_power_w = 0.0` explicitly, while an explicit 150 W standing
+/// pilot changes the run. This pins the opt-in default and the equipment
+/// override wiring on the real fixture, through the real Dwelling entry
+/// point, rather than only at the GasWH unit level.
+#[test]
+fn unconfigured_gas_water_heater_burns_no_pilot() {
+    let fixture = discover_fixtures()
+        .expect("failed to discover parity fixtures")
+        .into_iter()
+        .find_map(|fixture| match fixture {
+            DiscoveredFixture::Complete(complete) if complete.id == "resstock_bldg0112631_24h" => {
+                Some(complete)
+            }
+            _ => None,
+        })
+        .expect("the resstock_bldg0112631_24h parity fixture is committed");
+
+    let unconfigured = run_fixture_columns(&fixture, None).expect("the unconfigured fixture run");
+    let zero_pilot = run_fixture_columns(
+        &fixture,
+        Some(serde_json::json!({"Gas Water Heater": {"pilot_power_w": 0.0}})),
+    )
+    .expect("the explicit zero-pilot run");
+    let standing_pilot = run_fixture_columns(
+        &fixture,
+        Some(serde_json::json!({"Gas Water Heater": {"pilot_power_w": 150.0}})),
+    )
+    .expect("the explicit standing-pilot run");
+
+    let gas_series = |columns: &BTreeMap<String, Vec<Option<f64>>>| -> Vec<f64> {
+        option_series(
+            columns
+                .get("Gas Water Heater Gas Power (therms/hour)")
+                .expect("the run carries the gas water heater's gas column"),
+        )
+    };
+    let unconfigured_gas = gas_series(&unconfigured);
+    let zero_pilot_gas = gas_series(&zero_pilot);
+    let standing_pilot_gas = gas_series(&standing_pilot);
+
+    assert_eq!(
+        unconfigured_gas.len(),
+        zero_pilot_gas.len(),
+        "the two runs must cover the same horizon"
+    );
+    for (step, (unconfigured_therms, zero_pilot_therms)) in
+        unconfigured_gas.iter().zip(&zero_pilot_gas).enumerate()
+    {
+        assert_eq!(
+            unconfigured_therms, zero_pilot_therms,
+            "step {step}: an unconfigured gas water heater must resolve to no pilot, so its \
+             gas draw must match an explicit pilot_power_w = 0.0 run"
+        );
+    }
+    assert_ne!(
+        unconfigured_gas, standing_pilot_gas,
+        "an explicit 150 W standing pilot must change the fixture's gas draw: the \
+         pilot_power_w override is not reaching the water heater"
+    );
+}
+
+/// On the committed gas-WH fixture with a sound OCHRE reference, the pilot
+/// change must move the directly metered gas energy toward OCHRE, not merely
+/// leave the aggregate tolerance bands green.
+///
+/// ResStock is excluded because its OCHRE reference omits the fixture draw:
+/// the vendored schedule and tank use different water-column names. Removing
+/// the phantom pilot also increases replacement burner gas there, so neither
+/// the committed nor draw-corrected reference supports this assertion.
+#[test]
+fn gas_water_heater_pilot_removal_moves_energy_toward_reference() {
+    let fixture = discover_fixtures()
+        .expect("failed to discover parity fixtures")
+        .into_iter()
+        .find_map(|fixture| match fixture {
+            DiscoveredFixture::Complete(complete) if complete.id == "cz5a_minisplit_gas_wh" => {
+                Some(complete)
+            }
+            _ => None,
+        })
+        .expect("the cz5a_minisplit_gas_wh parity fixture is committed");
+
+    let actual = run_fixture_columns(&fixture, None).expect("the current fixture run");
+    let reference = read_parquet_option_columns(&fixture.reference_output_parquet)
+        .expect("the committed reference reads");
+    let actual_therms = integrate_kw_series(&option_series(
+        actual
+            .get("Gas Water Heater Gas Power (therms/hour)")
+            .expect("the run carries the gas water heater's gas column"),
+    ));
+    let reference_therms = integrate_kw_series(&option_series(
+        reference
+            .get("Water Heating Gas Power (therms/hour)")
+            .expect("the reference carries the water heating gas column"),
+    ));
+
+    // The fixture's integrated gas-WH energy before the pilot change.
+    const PREVIOUS_THERMS: f64 = 0.005118;
+    let previous_error = (PREVIOUS_THERMS - reference_therms).abs();
+    let current_error = (actual_therms - reference_therms).abs();
+
+    assert!(
+        current_error < previous_error,
+        "cz5a_minisplit_gas_wh: pilot removal must reduce absolute gas-WH error against \
+         OCHRE: previous {PREVIOUS_THERMS:.6} therms (error {previous_error:.6}), current \
+         {actual_therms:.6} therms (error {current_error:.6}), reference \
+         {reference_therms:.6} therms"
+    );
+}
+
 /// Runs one fixture at a verbosity-8 frame and reconciles it. All
 /// failures come back as strings so one fixture's violations report
 /// beside the others instead of stopping the corpus at the first.

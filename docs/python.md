@@ -750,6 +750,38 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-12: a gas storage water heater no longer burns a phantom
+  standing pilot when neither a pilot power nor an ignition type is
+  configured. The standard HPXML `<WaterHeatingSystem>` and the Python
+  `GasWaterHeater` declare neither, and the reference models leave the
+  off-cycle pilot at zero (the DOE EF/UEF rating already credits
+  standby and pilot energy), so an unconfigured `GasWH` now resolves
+  `pilot_power_w = 0.0`; an explicit `ignition_type = "standing pilot"`
+  selects 450 Btu/h, an electronic-ignition spelling selects zero, and
+  an unrecognized spelling fails closed. The configured pilot also
+  cycles off with the burner above the auto-resetting `max_tank_temp_c`
+  high limit and routes its uncaptured combustion heat to the central
+  flue (`pilot_heat_to_flue_w`) instead of the zone. Three gas-water-
+  heater manifests are re-captured: `consumer_shape_900s`,
+  `fleet_mixed_offset` and `fleet_same_offset_300s`. Each moves the
+  same way: the water heater's gas column moves as the burner replaces
+  the removed pilot's tank heat, the zone loses the pilot's phantom
+  ambient gain, and the conditioning load follows. `consumer_shape_900s` moves
+  `envelope_loads_kwh.hvac_cooling_kwh` 3858.70 to 3854.77 kWh,
+  `envelope_loads_kwh.hvac_heating_kwh` 1815.74 to 1819.01 kWh and
+  `envelope_loads_kwh.duct_loss_kwh` -140.19 to -139.27 kWh;
+  `fleet_mixed_offset` moves home 0's heating 876.67 to 884.03 kWh and
+  home 2's heating 72.56 to 72.75 kWh; `fleet_same_offset_300s` moves
+  its three homes' heating 33.11 to 33.99, 30.19 to 30.89 and 23.56 to
+  24.21 kWh with cooling 3.22 to 2.83, 33.86 to 33.88 and 11.46 to
+  10.90 kWh. The other nine manifests (`der_pv_battery_900s`,
+  `der_pv_battery_ev_900s`, `economizer_shoulder_season`,
+  `full_year_900s_dst`, `full_year_hourly`, `leap_year_february_900s`,
+  `month_boundary_billing_3600s`, `resstock_2025_fleet` and
+  `weather_wrap_900s`) compare bitwise identical: the eight non-ResStock
+  manifests model no gas storage water heater, and
+  `resstock_2025_fleet`'s fleet aggregate is unchanged.
+
 - 2026-12-11: HPXML-built ducted HVAC now deposits its sensible duct
   losses into the modeled unconditioned duct zone instead of discarding
   them. The resolver's `compute_duct_config` had left `duct_zone_id` at

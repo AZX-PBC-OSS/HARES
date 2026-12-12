@@ -13,6 +13,22 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Changed: a gas storage water heater no longer burns a phantom
+  standing pilot when neither a pilot power nor an ignition type is
+  configured. The standard HPXML `<WaterHeatingSystem>` and the Python
+  `GasWaterHeater` declare neither, so an unconfigured `GasWH` now
+  resolves `pilot_power_w = 0.0`; an explicit `ignition_type =
+  "standing pilot"` selects 450 Btu/h, an electronic-ignition spelling
+  selects zero, and an unrecognized spelling fails closed instead of
+  silently burning fuel. The configured pilot now cycles off with the
+  burner above the auto-resetting `max_tank_temp_c` high limit and its
+  uncaptured combustion heat exits via the central flue rather than the
+  zone. An HPXML `<PilotPower>` element with an unrecognized `units`
+  attribute now fails closed at resolution instead of substituting a
+  default. Three golden manifests are re-captured; the movements and the
+  nine bitwise-identical manifests are recorded in the numeric log under
+  [docs/python.md](docs/python.md).
+
 - Changed: an HPXML-built ducted HVAC system now deposits its sensible
   duct losses into the modeled unconditioned duct zone instead of
   discarding them. A gas furnace, electric furnace, central air
