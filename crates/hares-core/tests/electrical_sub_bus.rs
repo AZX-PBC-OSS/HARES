@@ -2848,3 +2848,50 @@ fn step_lag_outage_curtails_the_unextracted_hybrid_harvest() {
          got {curtailment_w} W"
     );
 }
+
+/// A nested bypass chain: a source backs BusId(2), a bypass UPS on BusId(2)
+/// backs BusId(1), and loads sit on both. The topology resolves the chain
+/// top-down (BusId(2) before BusId(1)), which descends in bus id, but the
+/// published sub-bus state must stay ascending by bus id so every bus stays
+/// addressable by `GridState::sub_bus`'s binary search.
+#[test]
+fn nested_bypass_chain_keeps_every_bus_addressable() {
+    let mut dwelling = empty_dwelling("nested-bypass");
+    add_load(&mut dwelling, "Load1", 500.0, BusId(1));
+    add_load(&mut dwelling, "Load2", 500.0, BusId(2));
+    add_battery(
+        &mut dwelling,
+        "Bus2Battery",
+        BusId(2),
+        Some(vec![BusId(2)]),
+        5000.0,
+        0.6,
+        None,
+    );
+    add_bypass_battery(
+        &mut dwelling,
+        "Ups",
+        BusId(2),
+        vec![BusId(1)],
+        0.6,
+        None,
+        None,
+    );
+
+    dwelling.step().expect("nominal step");
+    let env = dwelling.latest_env();
+    let sub_bus_ids: Vec<u16> = env.grid.sub_buses.iter().map(|s| s.bus_id.0).collect();
+    assert_eq!(
+        sub_bus_ids,
+        vec![1, 2],
+        "the published sub-bus state is ascending by bus id"
+    );
+    assert!(
+        env.grid.bus_energized(BusId(2)),
+        "the source-fed bus stays addressable and energized"
+    );
+    assert!(
+        env.grid.bus_energized(BusId(1)),
+        "the bypass-fed bus stays addressable and energized"
+    );
+}

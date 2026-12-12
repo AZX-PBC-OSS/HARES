@@ -4236,6 +4236,17 @@ impl Dwelling {
         &self.latest_env
     }
 
+    /// The dwelling's declared electrical buses, ascending, the main bus
+    /// first. `[BusId::MAIN]` on a single-bus dwelling and every declared
+    /// sub-bus otherwise. The roster-frozen topology owns the list, so a
+    /// caller reads the same buses before the first step as after it (the
+    /// per-step environment view fills the sub-bus state in only once the
+    /// step runs).
+    #[must_use]
+    pub fn electrical_buses(&self) -> &[BusId] {
+        self.roster.bus_topology.buses()
+    }
+
     /// The dwelling's thermal (envelope) solver.
     #[must_use]
     pub fn thermal_solver(&self) -> &ThermalSolver {

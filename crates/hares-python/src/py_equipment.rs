@@ -6,9 +6,9 @@ use hares_equipment::ndinterp::ExtrapolationStrategy;
 use hares_equipment::ndinterp::RegularGridInterpolator;
 use hares_equipment::{OcvTable, UNegTable};
 use hares_types::{
-    CoreOutput as RustCoreOutput, ElectricPower, EquipmentDescriptor as RustEquipmentDescriptor,
-    FuelType, IslandTransfer, OperatingMode, Telemetry as RustTelemetry,
-    TelemetryField as RustTelemetryField,
+    BusId, CoreOutput as RustCoreOutput, ElectricPower,
+    EquipmentDescriptor as RustEquipmentDescriptor, FuelType, IslandTransfer, OperatingMode,
+    Telemetry as RustTelemetry, TelemetryField as RustTelemetryField,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -16,7 +16,7 @@ use pyo3::types::{PyDict, PyList};
 
 use crate::py_enums::{
     PyBatteryChemistry, PyBatteryProductId, PyChargingLevel, PyEvArchetypeId, PyEvConnectionState,
-    PyEvDriverMode, PyVehicleId,
+    PyEvDriverMode, PyIslandTransfer, PyVehicleId,
 };
 
 /// Extract a `RegularGridInterpolator` from a Python dict with numpy arrays or an NPZ path.
@@ -278,6 +278,36 @@ pub struct PyBattery {
     /// The declared grid-export rule, canonicalized to text (e.g.
     /// `"SolarOnly"`, `"Unrestricted"`, `"Disabled"`).
     pub grid_export_rule: Option<String>,
+    /// The electrical bus this battery is wired to. `None` (the default) is
+    /// the main utility service bus; a non-main id places the battery behind
+    /// that sub-bus.
+    #[pyo3(get)]
+    pub electrical_bus_id: Option<u16>,
+    /// The buses this battery's inverter backs during an outage, or `None`
+    /// for a whole-home source that backs every declared bus. A non-empty
+    /// list names one output component (all main or all non-main).
+    #[pyo3(get)]
+    pub backed_buses: Option<Vec<u16>>,
+    /// Whether this battery is an inline UPS in bypass mode: its downstream
+    /// backed loads pass through while its input is live, and it islands its
+    /// backed buses on stored energy when the input is lost.
+    #[pyo3(get)]
+    pub bypass_mode: bool,
+    /// The continuous active-power rating of the UPS bypass path `[W]`. A
+    /// downstream load above it fails the step closed. `None` leaves the
+    /// pass-through unbounded.
+    #[pyo3(get)]
+    pub pass_through_limit_w: Option<f64>,
+    /// The one-way efficiency of the UPS bypass path, in `(0, 1]`. `None`
+    /// models an ideal switch (zero pass-through loss).
+    #[pyo3(get)]
+    pub bypass_efficiency: Option<f64>,
+    /// The maximum utility AC recharge power while in bypass `[W]`. `None`
+    /// recharges up to `max_charge_w`; `Some(0.0)` disables AC recharge.
+    #[pyo3(get)]
+    pub bypass_charge_limit_w: Option<f64>,
+    /// How the inverter transfers onto an island when the utility drops.
+    pub island_transfer: IslandTransfer,
 }
 
 impl PyBattery {
@@ -285,7 +315,10 @@ impl PyBattery {
     /// and dwelling attachment so both boundaries enforce identical invariants.
     pub(crate) fn to_battery_config(&self) -> hares_equipment::BatteryConfig {
         hares_equipment::BatteryConfig {
-            backed_buses: None,
+            backed_buses: self
+                .backed_buses
+                .as_ref()
+                .map(|buses| buses.iter().copied().map(BusId).collect::<Vec<BusId>>()),
             equipment_id: None,
             zone_id: None,
             capacity_j: self.capacity_j,
@@ -330,11 +363,11 @@ impl PyBattery {
             grid_forming: self.grid_forming,
             min_dwell_steps: 0,
             der_1547: self.der_1547.clone(),
-            bypass_mode: false,
-            pass_through_limit_w: None,
-            bypass_efficiency: None,
-            bypass_charge_limit_w: None,
-            island_transfer: IslandTransfer::StepLag,
+            bypass_mode: self.bypass_mode,
+            pass_through_limit_w: self.pass_through_limit_w,
+            bypass_efficiency: self.bypass_efficiency,
+            bypass_charge_limit_w: self.bypass_charge_limit_w,
+            island_transfer: self.island_transfer,
         }
     }
 
@@ -377,6 +410,13 @@ impl PyBattery {
             grid_forming: None,
             bms_mode: None,
             grid_export_rule: None,
+            electrical_bus_id: None,
+            backed_buses: None,
+            bypass_mode: false,
+            pass_through_limit_w: None,
+            bypass_efficiency: None,
+            bypass_charge_limit_w: None,
+            island_transfer: IslandTransfer::StepLag,
         }
     }
 }
@@ -422,6 +462,13 @@ impl PyBattery {
         grid_forming=None,
         bms_mode=None,
         grid_export_rule=None,
+        electrical_bus_id=None,
+        backed_buses=None,
+        bypass_mode=false,
+        pass_through_limit_w=None,
+        bypass_efficiency=None,
+        bypass_charge_limit_w=None,
+        island_transfer=None,
         **unexpected,
     ))]
     // PyO3 #[new] constructor must match the Python API parameter list.
@@ -464,6 +511,13 @@ impl PyBattery {
         grid_forming: Option<bool>,
         bms_mode: Option<&Bound<'_, PyAny>>,
         grid_export_rule: Option<&Bound<'_, PyAny>>,
+        electrical_bus_id: Option<u16>,
+        backed_buses: Option<Vec<u16>>,
+        bypass_mode: bool,
+        pass_through_limit_w: Option<f64>,
+        bypass_efficiency: Option<f64>,
+        bypass_charge_limit_w: Option<f64>,
+        island_transfer: Option<PyIslandTransfer>,
         unexpected: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         crate::utils::check_equipment_unexpected_kwargs("Battery", "BatteryConfig", unexpected)?;
@@ -509,6 +563,15 @@ impl PyBattery {
             grid_forming,
             bms_mode,
             grid_export_rule,
+            electrical_bus_id,
+            backed_buses,
+            bypass_mode,
+            pass_through_limit_w,
+            bypass_efficiency,
+            bypass_charge_limit_w,
+            island_transfer: island_transfer
+                .map(IslandTransfer::from)
+                .unwrap_or_default(),
             name,
             capacity_j,
             max_charge_w,
@@ -646,6 +709,12 @@ impl PyBattery {
             .transpose()
     }
 
+    /// How the inverter transfers onto an island when the utility drops.
+    #[getter]
+    fn island_transfer(&self) -> PyIslandTransfer {
+        PyIslandTransfer::from(self.island_transfer)
+    }
+
     fn __repr__(&self) -> String {
         let mut parts = vec![
             format!("name={:?}", self.name),
@@ -741,6 +810,27 @@ impl PyBattery {
         }
         if let Some(v) = &self.grid_export_rule {
             parts.push(format!("grid_export_rule={v:?}"));
+        }
+        if let Some(v) = self.electrical_bus_id {
+            parts.push(format!("electrical_bus_id={v}"));
+        }
+        if let Some(buses) = &self.backed_buses {
+            parts.push(format!("backed_buses={buses:?}"));
+        }
+        if self.bypass_mode {
+            parts.push("bypass_mode=True".to_string());
+        }
+        if let Some(v) = self.pass_through_limit_w {
+            parts.push(format!("pass_through_limit_w={v}"));
+        }
+        if let Some(v) = self.bypass_efficiency {
+            parts.push(format!("bypass_efficiency={v}"));
+        }
+        if let Some(v) = self.bypass_charge_limit_w {
+            parts.push(format!("bypass_charge_limit_w={v}"));
+        }
+        if let Some(switchover_ms) = self.island_transfer.switchover_ms() {
+            parts.push(format!("island_transfer={switchover_ms}"));
         }
         format!("Battery({})", parts.join(", "))
     }
@@ -1011,12 +1101,17 @@ pub struct PyPv {
     /// `overrides`, deserialized into the typed settings at the
     /// Python→JSON boundary. `None` leaves the layer unconfigured.
     pub der_1547: Option<hares_equipment::Der1547Settings>,
+    /// The electrical bus this array is wired to. `None` (the default) is
+    /// the main utility service bus; a non-main id places the array behind
+    /// that sub-bus.
+    #[pyo3(get)]
+    pub electrical_bus_id: Option<u16>,
 }
 
 #[pymethods]
 impl PyPv {
     #[new]
-    #[pyo3(signature = (name, *, capacity_w, tilt, azimuth, sam_lut_path=None, soiling=None, inverter_capacity_w=None, shading=None, iam=None, inverter_model=None, export_limit_w=None, bifacial=None, der_1547=None, **unexpected))]
+    #[pyo3(signature = (name, *, capacity_w, tilt, azimuth, sam_lut_path=None, soiling=None, inverter_capacity_w=None, shading=None, iam=None, inverter_model=None, export_limit_w=None, bifacial=None, der_1547=None, electrical_bus_id=None, **unexpected))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         name: String,
@@ -1032,6 +1127,7 @@ impl PyPv {
         export_limit_w: Option<&Bound<'_, PyAny>>,
         bifacial: Option<&Bound<'_, PyAny>>,
         der_1547: Option<&Bound<'_, PyAny>>,
+        electrical_bus_id: Option<u16>,
         unexpected: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         crate::utils::check_equipment_unexpected_kwargs("PV", "PvConfig", unexpected)?;
@@ -1141,6 +1237,7 @@ impl PyPv {
             export_limit_w,
             bifacial,
             der_1547,
+            electrical_bus_id,
         })
     }
 
@@ -1256,12 +1353,17 @@ pub struct PyEv {
     /// `overrides`, deserialized into the typed settings at the
     /// Python→JSON boundary. `None` leaves the layer unconfigured.
     pub der_1547: Option<hares_equipment::Der1547Settings>,
+    /// The electrical bus this vehicle's charger is wired to. `None` (the
+    /// default) is the main utility service bus; a non-main id places the
+    /// charger behind that sub-bus.
+    #[pyo3(get)]
+    pub electrical_bus_id: Option<u16>,
 }
 
 #[pymethods]
 impl PyEv {
     #[new]
-    #[pyo3(signature = (name, *, capacity_j=None, max_charging_power_w=None, charging_level=None, l1_current_a=None, l1_voltage_v=None, initial_soc=None, initial_connection_state=None, power_factor=None, charger_capacity_va=None, battery_temp_c=None, min_charge_temp_c=None, full_power_temp_c=None, heater_power_w=None, heater_threshold_c=None, thermal_mass_j_per_k=None, ua_w_per_k=None, n_series=None, n_parallel=None, cell_resistance_ohm=None, chemistry=None, fuel_economy_j_per_m=None, charging_curve_lut=None, der_1547=None, driver_mode=None, **unexpected))]
+    #[pyo3(signature = (name, *, capacity_j=None, max_charging_power_w=None, charging_level=None, l1_current_a=None, l1_voltage_v=None, initial_soc=None, initial_connection_state=None, power_factor=None, charger_capacity_va=None, battery_temp_c=None, min_charge_temp_c=None, full_power_temp_c=None, heater_power_w=None, heater_threshold_c=None, thermal_mass_j_per_k=None, ua_w_per_k=None, n_series=None, n_parallel=None, cell_resistance_ohm=None, chemistry=None, fuel_economy_j_per_m=None, charging_curve_lut=None, der_1547=None, driver_mode=None, electrical_bus_id=None, **unexpected))]
     // PyO3 #[new] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -1291,6 +1393,7 @@ impl PyEv {
         charging_curve_lut: Option<&Bound<'_, PyAny>>,
         der_1547: Option<&Bound<'_, PyAny>>,
         driver_mode: Option<PyEvDriverMode>,
+        electrical_bus_id: Option<u16>,
         unexpected: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         crate::utils::check_equipment_unexpected_kwargs("EV", "EvConfig", unexpected)?;
@@ -1334,6 +1437,7 @@ impl PyEv {
             charging_curve_lut: lut,
             der_1547,
             driver_mode,
+            electrical_bus_id,
         })
     }
 
@@ -1486,6 +1590,7 @@ impl PyEv {
             charging_curve_lut: None,
             der_1547: None,
             driver_mode,
+            electrical_bus_id: None,
         }
     }
 
@@ -1748,6 +1853,7 @@ pub struct PyEquipment {
     core_output: RustCoreOutput,
     telemetry: RustTelemetry,
     resolved_zip: Option<hares_physics::zip::ResolvedZip>,
+    electrical_bus_id: u16,
 }
 
 impl PyEquipment {
@@ -1756,12 +1862,14 @@ impl PyEquipment {
         core_output: RustCoreOutput,
         telemetry: RustTelemetry,
         resolved_zip: Option<hares_physics::zip::ResolvedZip>,
+        electrical_bus_id: u16,
     ) -> Self {
         Self {
             descriptor,
             core_output,
             telemetry,
             resolved_zip,
+            electrical_bus_id,
         }
     }
 }
@@ -1771,6 +1879,13 @@ impl PyEquipment {
     #[getter]
     fn name(&self) -> &str {
         &self.descriptor.name
+    }
+
+    /// The electrical bus this equipment is wired to: `0` is the main
+    /// utility service bus, a non-zero id is a backed sub-bus.
+    #[getter]
+    fn electrical_bus_id(&self) -> u16 {
+        self.electrical_bus_id
     }
 
     #[getter]

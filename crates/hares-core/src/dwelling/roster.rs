@@ -1987,6 +1987,7 @@ impl Dwelling {
         self.roster.has_immediate_transfer = plan.has_immediate_transfer;
         self.roster.has_sub_buses = plan.bus_topology.has_sub_buses();
         self.roster.bus_topology = plan.bus_topology;
+        self.sync_grid_sub_buses_with_topology();
         // The retained solve and its component breakdown must describe the
         // same topology a checkpoint writes. A departed bus cannot remain
         // in the aggregate while its per-bus entry is gone; unchanged bus
@@ -2096,6 +2097,24 @@ impl Dwelling {
         // every equipment and actor change funnels through, so a new
         // mutation cannot forget it.
         self.reconcile_pv_environment();
+    }
+
+    /// Keep the environment view aligned with the declared topology. A newly
+    /// declared bus follows the main bus until the next step resolves its
+    /// source; surviving buses retain their committed state and departed buses
+    /// disappear.
+    pub(super) fn sync_grid_sub_buses_with_topology(&mut self) {
+        self.latest_env
+            .grid
+            .sub_buses
+            .retain(|sub| self.roster.bus_topology.component_of(sub.bus_id).is_some());
+        for &bus in self.roster.bus_topology.buses() {
+            if !bus.is_main() && self.latest_env.grid.sub_bus(bus).is_none() {
+                self.latest_env
+                    .grid
+                    .set_sub_bus(hares_types::SubBusGridState::new(bus));
+            }
+        }
     }
 
     /// Filters `latest_env.equipment_core` and `latest_env.equipment_telemetry`

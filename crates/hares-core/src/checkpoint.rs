@@ -24,7 +24,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::checksum;
 use hares_envelope::ThermalSnapshot;
-use hares_types::{ElectricalSummary, HaresError, ZoneId};
+use hares_types::{ElectricalSummary, HaresError, SubBusGridState, ZoneId};
 use serde::{Deserialize, Serialize};
 
 /// Bump whenever checkpoint schema or state encoding changes. The test
@@ -172,7 +172,16 @@ use serde::{Deserialize, Serialize};
 /// booked) read this breakdown, and a restore without it handed them the
 /// rebuild's warm-up values. Checkpoints written by v27 builds are
 /// rejected by the version gate.
-pub const CHECKPOINT_VERSION: u32 = 28;
+///
+/// v29: the electrical domain carries the environment's committed grid
+/// view resolved at the checkpoint step: the island-formed main bus
+/// voltage and energization fraction and every declared sub-bus's island
+/// and energization state. The between-steps bus reads (the Python env
+/// dict's `grid_buses`, the observation's per-bus energization) read this
+/// view, and a restore without it handed them the rebuild's override
+/// defaults until the next step re-resolved the grid. Checkpoints written
+/// by v28 builds are rejected by the version gate.
+pub const CHECKPOINT_VERSION: u32 = 29;
 
 /// One equipment's checkpointed state, identity-keyed.
 ///
@@ -323,8 +332,8 @@ pub struct ReportSection {
 /// The electrical domain's between-steps state: the aggregate solver's
 /// last solve (the net powers the observation's power fields and the
 /// telemetry's totals report), the per-bus breakdown the per-bus telemetry
-/// and output columns read, and the island imbalance the step's own
-/// accounting derived from that net.
+/// and output columns read, the island imbalance the step's own accounting
+/// derived from that net, and the environment's committed grid view.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ElectricalCheckpoint {
     pub net_active_w: f64,
@@ -347,6 +356,42 @@ pub struct ElectricalCheckpoint {
     /// per topology component, all zero when no component is islanded. The
     /// aggregate sums above are the sum of these entries.
     pub island_components: Vec<ElectricalIslandCheckpoint>,
+    /// The environment grid view resolved at the restored step.
+    pub grid: GridStateCheckpoint,
+}
+
+/// The environment grid view resolved at the checkpoint step: the
+/// island-formed main bus voltage and energization fraction and every
+/// declared sub-bus's island and energization state.
+///
+/// The utility service voltage and frequency are run inputs, not checkpoint
+/// state: a restore reads them from the dwelling it restores into, so they
+/// are deliberately absent here. The fields carried are the step-resolved
+/// outputs a between-steps bus read (the Python env dict's `grid_buses`, the
+/// observation's per-bus energization) reads before the next step
+/// re-resolves the grid.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GridStateCheckpoint {
+    /// The island-formed main bus voltage (pu) at the restored step, `None`
+    /// when no source held the main bus.
+    pub island_bus_voltage_pu: Option<f64>,
+    /// Fraction of the restored step the main bus was energized.
+    pub main_energized_fraction: f64,
+    /// The declared sub-buses' state, ascending by bus id. Empty on a
+    /// single-bus dwelling.
+    pub sub_buses: Vec<SubBusGridState>,
+}
+
+impl Default for GridStateCheckpoint {
+    /// A utility-up single-bus dwelling's view: the main bus fully
+    /// energized, no island, no sub-buses.
+    fn default() -> Self {
+        Self {
+            island_bus_voltage_pu: None,
+            main_energized_fraction: 1.0,
+            sub_buses: Vec::new(),
+        }
+    }
 }
 
 /// One bus's checkpointed electrical state.
@@ -369,12 +414,12 @@ pub struct ElectricalIslandCheckpoint {
 }
 
 impl DwellingCheckpoint {
-    /// Validates the actor-facing snapshot and top-level electrical fields that
-    /// can carry non-finite floats before JSON serialization:
+    /// Validates the actor-facing snapshot and electrical fields before JSON
+    /// serialization, rejecting non-finite floats and invalid grid fractions:
     /// `env_equipment_telemetry` (channels and non-finite latches),
     /// `env_equipment_core` (flows, state, and performance floats), and
-    /// `electrical` (the aggregate fields and every nested per-bus and
-    /// per-island-component value).
+    /// `electrical` (the aggregate fields, every nested per-bus and
+    /// per-island-component value, and the resolved grid view).
     ///
     /// JSON has no `NaN` or `Infinity` representation, so `serde_json` encodes
     /// non-finite floats as `null`, which fails strict `f64` deserialization on
@@ -388,6 +433,16 @@ impl DwellingCheckpoint {
                 return Err(HaresError::InvalidState(format!(
                     "checkpoint {section} has non-finite value {value}: \
                      JSON checkpoints require finite floats"
+                )));
+            }
+            Ok(())
+        };
+
+        let check_fraction = |section: &str, value: f64| -> Result<(), HaresError> {
+            check_finite(section, value)?;
+            if !(0.0..=1.0).contains(&value) {
+                return Err(HaresError::InvalidState(format!(
+                    "checkpoint {section} has energization fraction {value} outside [0, 1]"
                 )));
             }
             Ok(())
@@ -478,6 +533,25 @@ impl DwellingCheckpoint {
                 &format!("electrical.island_components[{i}].island_excess_w"),
                 component.island_excess_w,
             )?;
+        }
+        check_fraction(
+            "electrical.grid.main_energized_fraction",
+            self.electrical.grid.main_energized_fraction,
+        )?;
+        if let Some(voltage) = self.electrical.grid.island_bus_voltage_pu {
+            check_finite("electrical.grid.island_bus_voltage_pu", voltage)?;
+        }
+        for (i, sub) in self.electrical.grid.sub_buses.iter().enumerate() {
+            check_fraction(
+                &format!("electrical.grid.sub_buses[{i}].energized_fraction"),
+                sub.energized_fraction,
+            )?;
+            if let Some(voltage) = sub.island_bus_voltage_pu {
+                check_finite(
+                    &format!("electrical.grid.sub_buses[{i}].island_bus_voltage_pu"),
+                    voltage,
+                )?;
+            }
         }
         Ok(())
     }
@@ -596,10 +670,10 @@ mod tests {
 
     use super::{
         ActorStateCheckpoint, CHECKPOINT_VERSION, DwellingCheckpoint, ElectricalCheckpoint,
-        EquipmentStateCheckpoint, ReportSection,
+        EquipmentStateCheckpoint, GridStateCheckpoint, ReportSection,
     };
     use hares_envelope::{THERMAL_SNAPSHOT_SCHEMA_VERSION, ThermalSnapshot};
-    use hares_types::{ElectricalSummary, ZoneId};
+    use hares_types::{BusId, ElectricalSummary, SubBusGridState, ZoneId};
 
     fn empty_thermal() -> ThermalSnapshot {
         ThermalSnapshot {
@@ -773,6 +847,11 @@ mod tests {
                 switchover_unserved_energy_j: 0.0,
                 buses: Vec::new(),
                 island_components: Vec::new(),
+                grid: GridStateCheckpoint {
+                    island_bus_voltage_pu: Some(1.0),
+                    main_energized_fraction: 0.75,
+                    sub_buses: vec![SubBusGridState::islanded(BusId(1), 1.0)],
+                },
             },
             health: crate::health::RunHealth {
                 port_rollbacks: 1,
@@ -841,9 +920,9 @@ mod tests {
     /// The checkpoint schema `PINNED_VERSION` reads, as the SHA-256 of
     /// [`type_schema_with`] over `DwellingCheckpoint`, its nested enums
     /// traced before the root so every variant is recorded.
-    const PINNED_VERSION: u32 = 28;
+    const PINNED_VERSION: u32 = 29;
     const PINNED_SCHEMA_SHA256: &str =
-        "ee76bf0fead34bbcc96efdb533a6fd2e1658dd20db516846fda27b344ce15436";
+        "f16416df4b8763501db96e14cfa83e1b82402c0ed501bdba13d46eda43ef9bc9";
 
     /// The checkpoint's serde schema, including the embedded
     /// `ThermalSnapshot` and every type it nests, is the one pinned for the
@@ -985,6 +1064,7 @@ mod tests {
                 switchover_unserved_energy_j: 0.0,
                 buses: Vec::new(),
                 island_components: Vec::new(),
+                grid: GridStateCheckpoint::default(),
             },
             warnings: crate::dwelling::WarningLogSnapshot::default(),
         };
@@ -1029,6 +1109,7 @@ mod tests {
                 switchover_unserved_energy_j: 0.0,
                 buses: Vec::new(),
                 island_components: Vec::new(),
+                grid: GridStateCheckpoint::default(),
             },
             warnings: crate::dwelling::WarningLogSnapshot::default(),
         };
@@ -1236,6 +1317,7 @@ mod tests {
                 switchover_unserved_energy_j: 0.0,
                 buses: Vec::new(),
                 island_components: Vec::new(),
+                grid: GridStateCheckpoint::default(),
             },
             warnings: crate::dwelling::WarningLogSnapshot::default(),
         };
@@ -1299,6 +1381,7 @@ mod tests {
                 switchover_unserved_energy_j: 0.0,
                 buses: Vec::new(),
                 island_components: Vec::new(),
+                grid: GridStateCheckpoint::default(),
             },
             warnings: crate::dwelling::WarningLogSnapshot::default(),
         };
@@ -1782,6 +1865,7 @@ occupancy = 0.0
                 switchover_unserved_energy_j: 0.0,
                 buses: Vec::new(),
                 island_components: Vec::new(),
+                grid: GridStateCheckpoint::default(),
             },
             warnings: crate::dwelling::WarningLogSnapshot::default(),
         };
@@ -1832,6 +1916,7 @@ occupancy = 0.0
                 switchover_unserved_energy_j: 0.0,
                 buses: Vec::new(),
                 island_components: Vec::new(),
+                grid: GridStateCheckpoint::default(),
             },
             warnings: crate::dwelling::WarningLogSnapshot::default(),
         };

@@ -198,7 +198,7 @@ fn continuous_and_resumed(
         interrupted.step().expect("the interrupted run steps");
     }
     let checkpoint = interrupted.save_checkpoint().expect("checkpoint saves");
-    assert_eq!(checkpoint.format_version, 28, "checkpoint schema version");
+    assert_eq!(checkpoint.format_version, 29, "checkpoint schema version");
     let file = checkpoint_path("resume");
     checkpoint.save(&file).expect("checkpoint writes");
 

@@ -508,11 +508,15 @@ fn parse_solar_override_from_list(
 }
 
 fn battery_config_from_py(battery: &PyBattery) -> Result<EquipmentConfig, HaresError> {
-    EquipmentConfig::from_typed(
+    let mut config = EquipmentConfig::from_typed(
         battery.name.clone(),
         "Battery".to_string(),
         battery.to_battery_config(),
-    )
+    )?;
+    config.electrical_bus_id = battery
+        .electrical_bus_id
+        .map_or(hares_types::BusId::MAIN, hares_types::BusId);
+    Ok(config)
 }
 
 fn pv_config_from_py(pv: &PyPv) -> Result<EquipmentConfig, HaresError> {
@@ -545,7 +549,11 @@ fn pv_config_from_py(pv: &PyPv) -> Result<EquipmentConfig, HaresError> {
         arrays: None,
         der_1547: pv.der_1547.clone(),
     };
-    EquipmentConfig::from_typed(pv.name.clone(), "PV".to_string(), cfg)
+    let mut config = EquipmentConfig::from_typed(pv.name.clone(), "PV".to_string(), cfg)?;
+    config.electrical_bus_id = pv
+        .electrical_bus_id
+        .map_or(hares_types::BusId::MAIN, hares_types::BusId);
+    Ok(config)
 }
 
 /// Preflight a PV owner's registered irradiance surfaces (a standalone
@@ -673,7 +681,11 @@ fn ev_config_from_py(ev: &PyEv) -> Result<EquipmentConfig, HaresError> {
         discharge_respects_deadline: true,
         der_1547: ev.der_1547.clone(),
     };
-    EquipmentConfig::from_typed(ev.name.clone(), "EV".to_string(), cfg)
+    let mut config = EquipmentConfig::from_typed(ev.name.clone(), "EV".to_string(), cfg)?;
+    config.electrical_bus_id = ev
+        .electrical_bus_id
+        .map_or(hares_types::BusId::MAIN, hares_types::BusId);
+    Ok(config)
 }
 
 fn protocol_bridge_config_from_py(
@@ -1616,6 +1628,7 @@ impl PyDwelling {
                     dwelling.reported_core_output(idx),
                     eq.telemetry().clone(),
                     eq.resolved_zip(),
+                    eq.electrical_bus_id().0,
                 )
             })
             .collect())
@@ -2739,6 +2752,28 @@ impl PyDwelling {
             env.grid.bus_voltage_pu(hares_types::BusId::MAIN),
         )?;
         dict.set_item("grid_islanded", env.grid.islanded())?;
+        // Per-bus electrical state, main bus first then each backed sub-bus,
+        // present only on a multi-bus dwelling so a single-bus env dict is
+        // unchanged. The declared buses come from the roster-frozen topology,
+        // so the view is present before the first step too (the environment
+        // fills the sub-bus state in as the step runs).
+        let declared_buses = dwelling.electrical_buses();
+        if declared_buses.len() > 1 {
+            let bus_entry = |bus: hares_types::BusId| -> PyResult<Py<PyDict>> {
+                let entry = PyDict::new(py);
+                entry.set_item("bus_id", bus.0)?;
+                entry.set_item("voltage_pu", env.grid.bus_voltage_pu(bus))?;
+                entry.set_item("energized", env.grid.bus_energized(bus))?;
+                entry.set_item("islanded", env.grid.bus_islanded(bus))?;
+                entry.set_item("energized_fraction", env.grid.bus_energized_fraction(bus))?;
+                Ok(entry.into())
+            };
+            let mut buses: Vec<Py<PyDict>> = Vec::with_capacity(declared_buses.len());
+            for &bus in declared_buses {
+                buses.push(bus_entry(bus)?);
+            }
+            dict.set_item("grid_buses", buses)?;
+        }
         // Islanded-imbalance accounting: residual load the island sources
         // could not cover / surplus generation the island could not absorb.
         // Both 0.0 during normal (grid-connected) operation.
@@ -4266,6 +4301,7 @@ mod tests {
             export_limit_w: None,
             bifacial: None,
             der_1547: None,
+            electrical_bus_id: None,
         };
         let config = pv_config_from_py(&pv).expect("PV config");
         let typed: PvConfig = config.typed().expect("typed PvConfig");
@@ -4296,6 +4332,7 @@ mod tests {
             export_limit_w: None,
             bifacial: None,
             der_1547: None,
+            electrical_bus_id: None,
         };
         let config = pv_config_from_py(&pv).expect("PV config");
         let typed: PvConfig = config.typed().expect("typed PvConfig");
@@ -4332,6 +4369,7 @@ mod tests {
             export_limit_w: Some(1000.0),
             bifacial: Some(bifacial.clone()),
             der_1547: None,
+            electrical_bus_id: None,
         };
         let config = pv_config_from_py(&pv).expect("PV config");
         let typed: PvConfig = config.typed().expect("typed PvConfig");
@@ -4360,6 +4398,7 @@ mod tests {
             export_limit_w: None,
             bifacial: None,
             der_1547: None,
+            electrical_bus_id: None,
         };
         let config = pv_config_from_py(&pv).expect("PV config");
         let env = pv_env(30.0, 180.0);
@@ -4395,6 +4434,7 @@ mod tests {
                 export_limit_w: None,
                 bifacial: None,
                 der_1547: None,
+                electrical_bus_id: None,
             };
             let config = pv_config_from_py(&pv).expect("PV config");
             let env = pv_env(30.0, 180.0);

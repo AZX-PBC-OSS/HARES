@@ -259,6 +259,52 @@ class TestBatteryInterface:
         assert isinstance(fresh_mode, dict)
         assert fresh_mode["SelfConsumption"]["min_soc"] == 0.1
 
+    def test_ups_and_sub_bus_fields_default(self) -> None:
+        b = hares.Battery(name="b", capacity_j=18000000)
+        assert b.electrical_bus_id is None
+        assert b.backed_buses is None
+        assert b.bypass_mode is False
+        assert b.pass_through_limit_w is None
+        assert b.bypass_efficiency is None
+        assert b.bypass_charge_limit_w is None
+        assert b.island_transfer == hares.IslandTransfer.step_lag()
+
+    def test_ups_and_sub_bus_fields_round_trip(self) -> None:
+        b = hares.Battery(
+            name="ups",
+            capacity_j=18000000,
+            electrical_bus_id=1,
+            backed_buses=[1],
+            bypass_mode=True,
+            pass_through_limit_w=3000.0,
+            bypass_efficiency=0.95,
+            bypass_charge_limit_w=0.0,
+            island_transfer=hares.IslandTransfer.immediate(20.0),
+        )
+        assert b.electrical_bus_id == 1
+        assert b.backed_buses == [1]
+        assert b.bypass_mode is True
+        assert b.pass_through_limit_w == 3000.0
+        assert b.bypass_efficiency == 0.95
+        assert b.bypass_charge_limit_w == 0.0
+        assert b.island_transfer == hares.IslandTransfer.immediate(20.0)
+        assert b.island_transfer.switchover_ms == 20.0
+        representation = repr(b)
+        for field in (
+            "backed_buses=",
+            "bypass_mode=True",
+            "pass_through_limit_w=3000",
+            "bypass_efficiency=0.95",
+            "bypass_charge_limit_w=0",
+        ):
+            assert field in representation
+
+    def test_bypass_fields_without_bypass_mode_fail_closed(self) -> None:
+        with pytest.raises(ValueError, match="pass_through_limit_w"):
+            hares.Battery(
+                name="b", capacity_j=18000000, pass_through_limit_w=3000.0
+            )
+
     def test_dc_pv_rejects_ac_only_and_unknown_keys(self) -> None:
         with pytest.raises(ValueError, match="unknown field"):
             hares.Battery(
@@ -434,6 +480,27 @@ class TestBatteryInterface:
             grid_export_rule='"Disabled"',
         )
         assert b.grid_export_rule == "Disabled"
+
+
+# ---------------------------------------------------------------------------
+# Spot-check: IslandTransfer interface
+# ---------------------------------------------------------------------------
+
+
+class TestIslandTransferInterface:
+    def test_step_lag_has_no_delay(self) -> None:
+        transfer = hares.IslandTransfer.step_lag()
+        assert transfer.switchover_ms is None
+        assert transfer.is_immediate is False
+
+    def test_immediate_round_trips_the_delay(self) -> None:
+        transfer = hares.IslandTransfer.immediate(20.0)
+        assert transfer.switchover_ms == 20.0
+        assert transfer.is_immediate is True
+
+    def test_invalid_delay_is_rejected(self) -> None:
+        with pytest.raises(ValueError, match="switchover_ms"):
+            hares.IslandTransfer.immediate(-1.0)
 
 
 # ---------------------------------------------------------------------------

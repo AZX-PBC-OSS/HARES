@@ -1470,7 +1470,7 @@ fn hybrid_checkpoint_dwelling() -> Dwelling {
 }
 
 /// The hybrid battery's v5 state (soiling and SOC included) round-trips
-/// inside `DwellingCheckpoint` v28 bit-identically, and the resumed run
+/// inside `DwellingCheckpoint` v29 bit-identically, and the resumed run
 /// continues bit-for-bit with the interrupted one.
 #[test]
 fn hybrid_battery_checkpoint_round_trips_bit_identically() {
@@ -1722,6 +1722,15 @@ fn multi_bus_checkpoint_restores_per_bus_switchover_state() {
         );
     }
 
+    // The between-steps environment grid view is the written run's: a bus
+    // read before the first post-restore step sees the donor's resolved
+    // energization, not the rebuild's override defaults.
+    assert_eq!(
+        restored.latest_env().grid,
+        donor.latest_env().grid,
+        "the restored grid view matches the written run's before any step"
+    );
+
     // The restored per-bus and per-component state is the written run's: a
     // save taken immediately after the restore reproduces the donor's
     // checkpoint section field for field.
@@ -1817,10 +1826,10 @@ fn checkpoint_after_removing_a_sub_bus_restores_into_the_current_topology() {
 }
 
 /// A corrupted electrical checkpoint (wrong or reordered bus ids, a
-/// non-finite value, an out-of-bounds component index, or an aggregate
-/// that does not match its per-bus sum) is rejected before anything
-/// mutates: the dwelling that rejected it holds the same state as one
-/// never offered it.
+/// non-finite or out-of-range value, an out-of-bounds component index, or
+/// an aggregate that does not match its per-bus sum) is rejected before
+/// anything mutates: the dwelling that rejected it holds the same state as
+/// one never offered it.
 #[test]
 fn corrupted_electrical_checkpoint_is_rejected_without_mutating_the_dwelling() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1841,6 +1850,17 @@ fn corrupted_electrical_checkpoint_is_rejected_without_mutating_the_dwelling() {
     bad_component.electrical.buses[1].component_idx = Some(usize::MAX);
     let mut aggregate_mismatch = valid.clone();
     aggregate_mismatch.electrical.net_active_w += 1000.0;
+    let mut wrong_grid_sub_bus = valid.clone();
+    wrong_grid_sub_bus.electrical.grid.sub_buses[0].bus_id = BusId(7);
+    let mut non_finite_grid = valid.clone();
+    non_finite_grid.electrical.grid.main_energized_fraction = f64::NAN;
+    let mut excessive_grid_fraction = valid.clone();
+    excessive_grid_fraction
+        .electrical
+        .grid
+        .main_energized_fraction = 1.5;
+    let mut negative_sub_bus_fraction = valid.clone();
+    negative_sub_bus_fraction.electrical.grid.sub_buses[0].energized_fraction = -0.25;
 
     for (bad, expected) in [
         (wrong_bus, "bus 1 mismatch"),
@@ -1848,6 +1868,10 @@ fn corrupted_electrical_checkpoint_is_rejected_without_mutating_the_dwelling() {
         (non_finite, "non-finite"),
         (bad_component, "out of bounds"),
         (aggregate_mismatch, "aggregate mismatch"),
+        (wrong_grid_sub_bus, "grid sub-bus mismatch"),
+        (non_finite_grid, "non-finite"),
+        (excessive_grid_fraction, "outside [0, 1]"),
+        (negative_sub_bus_fraction, "outside [0, 1]"),
     ] {
         let mut offered = build_multi_bus_dwelling(dir.path(), transfer);
         let mut untouched = build_multi_bus_dwelling(dir.path(), transfer);

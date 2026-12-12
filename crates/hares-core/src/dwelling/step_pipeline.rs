@@ -541,15 +541,17 @@ impl StepPipeline {
                         Some(_) => !input_live,
                         None => !d.roster.bus_topology.follows_main(bus),
                     };
-                d.latest_env
-                    .grid
-                    .sub_buses
-                    .push(hares_types::SubBusGridState {
-                        bus_id: bus,
-                        island_bus_voltage_pu: energized.then_some(ISLAND_BUS_NOMINAL_VOLTAGE_PU),
-                        energized_fraction: fraction,
-                        isolated_from_main: isolated,
-                    });
+                // Insert by bus id, not by the depth order this loop walks:
+                // `sub_buses` is contractually ascending by bus id (its
+                // lookups binary-search it), while a bypass chain's depth
+                // order can descend in id. The depth walk still resolves an
+                // input bus before its output bus.
+                d.latest_env.grid.set_sub_bus(hares_types::SubBusGridState {
+                    bus_id: bus,
+                    island_bus_voltage_pu: energized.then_some(ISLAND_BUS_NOMINAL_VOLTAGE_PU),
+                    energized_fraction: fraction,
+                    isolated_from_main: isolated,
+                });
             }
         }
 

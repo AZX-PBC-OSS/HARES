@@ -231,10 +231,11 @@ operation (the bus is at nominal voltage).
     `island_excess_w` (surplus generation the island could not absorb; the
     would-be phantom export) on `DwellingTelemetry` and in the Python
     telemetry/env dict. Both are 0.0 during normal grid-connected operation.
-    The two values ride the dwelling checkpoint (v28) beside the aggregate
-    electrical solver's last solve and its per-bus and per-island-component
-    breakdown, so a restored run reads the written run's imbalance between
-    the restore and its next step.
+    The two values ride the dwelling checkpoint (v29) beside the aggregate
+    electrical solver's last solve, its per-bus and per-island-component
+    breakdown, and the environment's resolved grid view, so a restored run
+    reads the written run's imbalance and bus energization between the
+    restore and its next step.
     Unserved load above 50 W while islanded emits a rate-limited
     `tracing` warning (once per run, debug-level thereafter). Enforcing
     hard island power balance (load shedding, source saturation physics)
@@ -248,8 +249,10 @@ operation (the bus is at nominal voltage).
   `island_unserved_w`, `island_excess_w`, `switchover_unserved_energy_j`,
   and `bus_telemetry` (per-bus voltage, energization, island state, and
   switchover-unserved energy; empty on a single-bus dwelling).
-- Python (`Dwelling.get_env_dict()`): `grid_voltage_pu`, `grid_bus_voltage_pu`,
-  `grid_islanded`, `island_unserved_w`, `island_excess_w`. The same two
+- Python (`Dwelling.latest_env()`): `grid_voltage_pu`, `grid_bus_voltage_pu`,
+  `grid_islanded`, `island_unserved_w`, `island_excess_w`, and (on a
+  multi-bus dwelling) `grid_buses`, the per-bus `bus_id` / `voltage_pu` /
+  `energized` / `islanded` / `energized_fraction` entries. The same two
   island fields are also getters on the `Telemetry` object.
 - Python actors (`env["grid"]`): `voltage_pu`, `bus_voltage_pu`, `islanded`.
 

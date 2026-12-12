@@ -162,6 +162,11 @@ impl Dwelling {
                         }
                     })
                     .collect(),
+                grid: crate::checkpoint::GridStateCheckpoint {
+                    island_bus_voltage_pu: self.latest_env.grid.island_bus_voltage_pu,
+                    main_energized_fraction: self.latest_env.grid.main_energized_fraction,
+                    sub_buses: self.latest_env.grid.sub_buses.clone(),
+                },
             },
             warnings: self.warnings.snapshot(),
         };
@@ -250,6 +255,15 @@ impl Dwelling {
             .collect();
 
         self.latest_env = restore_env;
+        // The environment grid view resolved at the checkpoint step is the
+        // written run's: the update inside `environment_with_checkpoint_zones`
+        // stamped the rebuild's override defaults, so a between-steps bus
+        // read before the first post-restore step would otherwise differ from
+        // the written run's. The utility voltage and frequency stay the run's
+        // inputs, not the checkpoint's, so only the resolved fields restore.
+        self.latest_env.grid.island_bus_voltage_pu = cp.electrical.grid.island_bus_voltage_pu;
+        self.latest_env.grid.main_energized_fraction = cp.electrical.grid.main_energized_fraction;
+        self.latest_env.grid.sub_buses = cp.electrical.grid.sub_buses.clone();
         self.apply_building_state(&cp)?;
         self.clock.current_step = cp.timestep_index;
         let mut restored_rng = ChaCha8Rng::from_seed(cp.rng_state);
@@ -404,6 +418,10 @@ impl Dwelling {
         let env = self.environment_with_checkpoint_zones(cp, 0, false)?;
         self.apply_building_state(cp)?;
         self.latest_env = env;
+        // The environment rebuild clears the resolved sub-bus entries. This
+        // restore starts a new segment with its own roster, so its declared
+        // buses begin by following the current main bus.
+        self.sync_grid_sub_buses_with_topology();
         self.prior_electrical_summary = cp.prior_electrical_summary.clone();
         self.clock.current_step = 0;
         self.snapshot_equipment_state();
@@ -664,6 +682,15 @@ impl Dwelling {
             }
             Ok(())
         };
+        let check_fraction = |section: &str, value: f64| -> Result<()> {
+            check_finite(section, value)?;
+            if !(0.0..=1.0).contains(&value) {
+                return Err(HaresError::Io(format!(
+                    "checkpoint {section} has energization fraction {value} outside [0, 1]"
+                )));
+            }
+            Ok(())
+        };
         check_finite("electrical.net_active_w", electrical.net_active_w)?;
         check_finite("electrical.net_reactive_var", electrical.net_reactive_var)?;
         check_finite("electrical.island_unserved_w", electrical.island_unserved_w)?;
@@ -712,6 +739,44 @@ impl Dwelling {
                 &format!("electrical.island_components[{i}].island_excess_w"),
                 component.island_excess_w,
             )?;
+        }
+
+        // The environment grid view must describe this topology: resolved
+        // values finite, energization fractions in [0, 1], and the sub-bus
+        // list exactly the declared non-main buses in ascending order. A
+        // mismatch is a corrupted or foreign checkpoint, not a shape the
+        // restore could reconcile.
+        let grid = &electrical.grid;
+        check_fraction(
+            "electrical.grid.main_energized_fraction",
+            grid.main_energized_fraction,
+        )?;
+        if let Some(voltage) = grid.island_bus_voltage_pu {
+            check_finite("electrical.grid.island_bus_voltage_pu", voltage)?;
+        }
+        let expected_sub_buses: Vec<_> = expected_buses
+            .iter()
+            .copied()
+            .filter(|bus| !bus.is_main())
+            .collect();
+        let checkpoint_sub_buses: Vec<_> = grid.sub_buses.iter().map(|sub| sub.bus_id).collect();
+        if checkpoint_sub_buses != expected_sub_buses {
+            return Err(HaresError::Io(format!(
+                "checkpoint electrical grid sub-bus mismatch: checkpoint has \
+                 {checkpoint_sub_buses:?}, dwelling topology has {expected_sub_buses:?}"
+            )));
+        }
+        for (i, sub) in grid.sub_buses.iter().enumerate() {
+            check_fraction(
+                &format!("electrical.grid.sub_buses[{i}].energized_fraction"),
+                sub.energized_fraction,
+            )?;
+            if let Some(voltage) = sub.island_bus_voltage_pu {
+                check_finite(
+                    &format!("electrical.grid.sub_buses[{i}].island_bus_voltage_pu"),
+                    voltage,
+                )?;
+            }
         }
 
         // Aggregate sum identities: the per-bus and per-component breakdowns

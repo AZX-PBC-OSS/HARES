@@ -13,6 +13,25 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Added: the electrical sub-bus and inline UPS surface. Every electrical
+  equipment constructor accepts `electrical_bus_id` (a non-negative integer,
+  `None` for the main utility service bus), and `Equipment.electrical_bus_id`
+  reports the resolved bus. `Battery(backed_buses=..., bypass_mode=...,
+  pass_through_limit_w=..., bypass_efficiency=..., bypass_charge_limit_w=...,
+  island_transfer=...)` configures a UPS that passes its downstream loads
+  through while its input is live and islands its backed buses on stored
+  energy on input loss, composing with the DC-coupled `dc_pv` block and the
+  resolved `ElectricalService`; a downstream load above `pass_through_limit_w`
+  fails the step closed before any state-of-charge mutation. The frozen
+  `IslandTransfer` value (`IslandTransfer.step_lag()` and
+  `IslandTransfer.immediate(switchover_ms)`) selects the one-step legacy lag
+  or a transfer within the outage's own step. `Dwelling.latest_env()` carries
+  a per-bus `grid_buses` list on a multi-bus dwelling, and the conditional
+  `Bus {id}` output columns record per-bus power, voltage, energization, and
+  switchover-unserved energy. The configuration and physics are described in
+  [docs/outage-behavior.md](docs/outage-behavior.md) and
+  [docs/python.md](docs/python.md).
+
 - Changed: HPXML `<DuctLeakage><Units>Percent</Units>` is now read as
   the dimensionless fraction HPXML defines, not a percentage. The parser
   had divided every `Percent` value by 100, under-counting supply and

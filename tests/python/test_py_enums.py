@@ -14,6 +14,7 @@ from hares import (
     FluidType,
     FuelType,
     InverterPriority,
+    IslandTransfer,
     LutType,
     Mode,
     OperatingMode,
@@ -483,3 +484,56 @@ class TestChargingStrategy:
             ChargingStrategy.solar_surplus(min_charge_rate_w=-1000.0)
         with pytest.raises(ValueError):
             ChargingStrategy.solar_surplus(min_charge_rate_w=float("nan"))
+
+
+class TestIslandTransfer:
+    def test_step_lag_is_the_default_lag(self):
+        transfer = IslandTransfer.step_lag()
+        assert transfer.switchover_ms is None
+        assert transfer.is_immediate is False
+        assert str(transfer) == "StepLag"
+        assert repr(transfer) == "IslandTransfer.StepLag"
+
+    def test_immediate_carries_the_declared_delay(self):
+        transfer = IslandTransfer.immediate(20.0)
+        assert transfer.switchover_ms == 20.0
+        assert transfer.is_immediate is True
+        assert "20" in repr(transfer)
+
+    def test_immediate_accepts_zero_delay(self):
+        assert IslandTransfer.immediate(0.0).switchover_ms == 0.0
+
+    @pytest.mark.parametrize(
+        "switchover_ms",
+        [-1.0, float("nan"), float("inf"), float("-inf")],
+        ids=["negative", "nan", "infinite", "negative-infinite"],
+    )
+    def test_immediate_rejects_an_invalid_delay(self, switchover_ms):
+        with pytest.raises(ValueError, match="switchover_ms"):
+            IslandTransfer.immediate(switchover_ms)
+
+    def test_equality_and_hash_follow_the_delay(self):
+        assert IslandTransfer.step_lag() == IslandTransfer.step_lag()
+        assert IslandTransfer.immediate(20.0) == IslandTransfer.immediate(20.0)
+        assert IslandTransfer.immediate(20.0) != IslandTransfer.immediate(30.0)
+        assert IslandTransfer.immediate(20.0) != IslandTransfer.step_lag()
+        assert hash(IslandTransfer.immediate(20.0)) == hash(
+            IslandTransfer.immediate(20.0)
+        )
+        assert len({IslandTransfer.step_lag(), IslandTransfer.immediate(20.0)}) == 2
+
+    def test_signed_zero_delays_have_equal_hashes(self):
+        positive_zero = IslandTransfer.immediate(0.0)
+        negative_zero = IslandTransfer.immediate(-0.0)
+
+        assert positive_zero == negative_zero
+        assert hash(positive_zero) == hash(negative_zero)
+        assert len({positive_zero, negative_zero}) == 1
+
+    def test_instances_are_immutable(self):
+        transfer = IslandTransfer.immediate(20.0)
+        # A dynamic name keeps the read-only contract the point of the test
+        # rather than the literal assignment the type checker would flag.
+        attribute = "switchover_ms"
+        with pytest.raises(AttributeError):
+            setattr(transfer, attribute, 30.0)
