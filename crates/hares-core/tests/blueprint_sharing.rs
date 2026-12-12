@@ -451,6 +451,42 @@ fn subhourly_event_run_resumes_bitwise_from_a_checkpoint() {
     );
 }
 
+/// An `event_power_w_series` override applied through `DwellingConfig.overrides`
+/// drives the event appliance replay even when the schedule resolver injects
+/// compact event triples for the same equipment.
+#[test]
+fn event_power_w_series_override_drives_event_appliance_replay() {
+    let baseline = DwellingBlueprint::from_config(cz4a_config_at_step(start_at(), 24 * 3600, 300))
+        .expect("baseline blueprint");
+    let mut baseline_run = baseline.build().expect("baseline build");
+    let baseline_power = frame_column(
+        &run_and_collect(&mut baseline_run),
+        "Dishwasher Electric Power (kW)",
+    );
+    assert!(
+        baseline_power.iter().any(|&power| power > 0.0),
+        "the schedule-derived replay powers the dishwasher"
+    );
+
+    let mut overridden_config = cz4a_config_at_step(start_at(), 24 * 3600, 300);
+    overridden_config.settings.overrides = Some(serde_json::json!({
+        "Dishwasher": { "event_power_w_series": vec![5000.0; 288] }
+    }));
+    let overridden = DwellingBlueprint::from_config(overridden_config)
+        .expect("the override is accepted by the schema and merge");
+    let mut overridden_run = overridden.build().expect("overridden build");
+    let overridden_power = frame_column(
+        &run_and_collect(&mut overridden_run),
+        "Dishwasher Electric Power (kW)",
+    );
+
+    assert!(
+        overridden_power.iter().any(|&power| power > 4.0),
+        "the event_power_w_series override must drive the dishwasher replay; got max {} kW",
+        overridden_power.iter().copied().fold(f64::MIN, f64::max)
+    );
+}
+
 /// HPXML, weather and schedule given as content, and defaults given as the
 /// repository directory with `envelope/Envelope Materials.csv` replaced by
 /// edited content, produce a run bitwise equal to a run from paths with

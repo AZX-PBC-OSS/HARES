@@ -185,25 +185,40 @@ impl PartialEq for EventReplay {
 }
 
 impl EventReplay {
-    /// Build the replay from the config's compact event triples when both
-    /// compact keys are present, else from the legacy `event_power_w_series`
-    /// verbatim.
+    /// Build the replay from `event_power_w_series` when present, else from
+    /// the compact event triples when both compact keys are present.
     ///
-    /// The compact keys enter fail-closed: a half-present pair, a
-    /// non-multiple-of-three length, a wrongly typed or non-finite value, a
-    /// non-integral or out-of-range step index, an empty or reversed interval,
-    /// unsorted or overlapping intervals, or an interval past `event_schedule_len` is an
-    /// error naming the equipment and compact key. A config with neither compact key
-    /// falls back to the legacy series; with no legacy series either, it has no replay
-    /// (`is_active` false), as before.
+    /// Checking `event_power_w_series` first preserves caller overrides: the
+    /// schedule resolver injects the compact pair (`event_power_events`,
+    /// `event_schedule_len`), and an explicit `event_power_w_series` override
+    /// lands alongside those keys in the merged config and must win. A present
+    /// `event_power_w_series` with the wrong type fails closed rather than
+    /// falling back to the compact pair.
+    ///
+    /// When `event_power_w_series` is absent, the compact keys enter
+    /// fail-closed: a half-present pair, a non-multiple-of-three length, a
+    /// wrongly typed or non-finite value, a non-integral or out-of-range step
+    /// index, an empty or reversed interval, unsorted or overlapping
+    /// intervals, or an interval past `event_schedule_len` is an error naming
+    /// the equipment and compact key. A config with neither the legacy series
+    /// nor either compact key has no replay (`is_active` false), as before.
     fn from_config(config: &EquipmentConfig) -> crate::Result<Self> {
+        if let Some(legacy) = config.raw_value(KEY_EVENT_POWER_W_SERIES, ParamKind::NumberList) {
+            return match legacy {
+                ConfigValue::FloatArray(w_series) => Ok(Self::from_w_series(w_series)),
+                _ => Err(HaresError::Equipment(format!(
+                    "equipment '{}' has invalid type for '{}': must be a number list",
+                    config.name, KEY_EVENT_POWER_W_SERIES
+                ))),
+            };
+        }
         let events = config.raw_value(KEY_EVENT_POWER_EVENTS, ParamKind::NumberList);
         let schedule_len = config.raw_value(KEY_EVENT_SCHEDULE_LEN, ParamKind::Number);
         match (events, schedule_len) {
             (Some(ConfigValue::FloatArray(triples)), Some(ConfigValue::Float(schedule_len))) => {
                 Self::from_compact(config, triples, *schedule_len)
             }
-            (None, None) => Ok(Self::from_legacy(config)),
+            (None, None) => Ok(Self::default()),
             (Some(_), None) => Err(HaresError::Equipment(format!(
                 "equipment '{}' carries '{}' without '{}': the compact event keys \
                  are both or neither",
@@ -224,17 +239,14 @@ impl EventReplay {
 
     /// The legacy replay: the config's W series, which enters in W (SI) and
     /// the replay holds in W (SI), scanned into events.
-    fn from_legacy(config: &EquipmentConfig) -> Self {
-        config
-            .get_f64_array(KEY_EVENT_POWER_W_SERIES)
-            .map(|w_series| Self {
-                events: extract_events_from_w_series(w_series),
-                schedule_len: w_series.len(),
-                current: None,
-                cursor: 0,
-                last_row: None,
-            })
-            .unwrap_or_default()
+    fn from_w_series(w_series: &[f64]) -> Self {
+        Self {
+            events: extract_events_from_w_series(w_series),
+            schedule_len: w_series.len(),
+            current: None,
+            cursor: 0,
+            last_row: None,
+        }
     }
 
     fn from_compact(
@@ -4694,8 +4706,8 @@ mod tests {
     }
 
     #[test]
-    fn compact_event_keys_take_precedence_over_a_legacy_series() {
-        let mut config = compact_config("compact_precedence", vec![0.0, 1.0, 250.0], 2.0);
+    fn legacy_event_power_w_series_takes_precedence_over_compact_keys() {
+        let mut config = compact_config("legacy_precedence", vec![0.0, 1.0, 250.0], 2.0);
         config.test_extras_mut().insert(
             KEY_EVENT_POWER_W_SERIES.to_string(),
             crate::config::ConfigValue::FloatArray(vec![900.0, 900.0]),
@@ -4703,16 +4715,31 @@ mod tests {
 
         let mut load = EventBasedLoad::new(config.clone());
         load.init(&config, &base_env())
-            .expect("compact config init");
+            .expect("legacy override config init");
         let mut ports = PortSlots::from_declarations(load.ports());
         load.step(&env_at_row(0), Duration::from_secs(60), &mut ports)
-            .expect("compact event step");
-        assert_eq!(ports.electrical.load_power_w, 250.0);
+            .expect("legacy event step 0");
+        assert_eq!(ports.electrical.load_power_w, 900.0);
 
         ports.zero();
         load.step(&env_at_row(1), Duration::from_secs(60), &mut ports)
-            .expect("step after the compact event");
-        assert_eq!(ports.electrical.load_power_w, 0.0);
+            .expect("legacy event step 1");
+        assert_eq!(ports.electrical.load_power_w, 900.0);
+    }
+
+    #[test]
+    fn wrongly_typed_legacy_event_series_fails_closed_without_compact_fallback() {
+        let mut config = compact_config("wrong_legacy_type", vec![0.0, 1.0, 250.0], 2.0);
+        config.test_extras_mut().insert(
+            KEY_EVENT_POWER_W_SERIES.to_string(),
+            crate::config::ConfigValue::Text("not a list".to_string()),
+        );
+        let err = EventReplay::from_config(&config)
+            .expect_err("a wrongly typed event_power_w_series must fail closed");
+        assert!(
+            err.to_string().contains(KEY_EVENT_POWER_W_SERIES),
+            "error must name the invalid key: {err}"
+        );
     }
 
     #[test]

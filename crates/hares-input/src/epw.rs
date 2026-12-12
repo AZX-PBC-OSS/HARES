@@ -1155,14 +1155,22 @@ const MONTH_START_DAY_LEAP: [u32; 12] = [0, 31, 60, 91, 121, 152, 182, 213, 244,
 const MONTH_LENGTH_NON_LEAP: [u32; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 /// The leap-year twin of [`MONTH_LENGTH_NON_LEAP`].
 const MONTH_LENGTH_LEAP: [u32; 12] = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+/// Derive the mid-month (day 15) anchor day-of-year for each month from its
+/// 0-based month-start offset table so the two tables cannot drift.
+const fn mid_month_anchors(month_starts: &[u32; 12]) -> [f64; 12] {
+    let mut anchors = [0.0; 12];
+    let mut i = 0;
+    while i < 12 {
+        anchors[i] = (month_starts[i] + 15) as f64;
+        i += 1;
+    }
+    anchors
+}
+
 /// The mid-month (day 15) anchor day-of-year for each month, non-leap.
-const MID_MONTH_ANCHOR_NON_LEAP: [f64; 12] = [
-    15.0, 46.0, 74.0, 105.0, 135.0, 166.0, 196.0, 227.0, 258.0, 288.0, 319.0, 349.0,
-];
+const MID_MONTH_ANCHOR_NON_LEAP: [f64; 12] = mid_month_anchors(&MONTH_START_DAY_NON_LEAP);
 /// The leap-year twin of [`MID_MONTH_ANCHOR_NON_LEAP`].
-const MID_MONTH_ANCHOR_LEAP: [f64; 12] = [
-    15.0, 46.0, 75.0, 106.0, 136.0, 167.0, 197.0, 228.0, 259.0, 289.0, 320.0, 350.0,
-];
+const MID_MONTH_ANCHOR_LEAP: [f64; 12] = mid_month_anchors(&MONTH_START_DAY_LEAP);
 
 pub(crate) fn interpolate_ground_temp_c(
     monthly_ground_temps: &[f64; 12],
@@ -3105,6 +3113,22 @@ mod tests {
                         "validation error: invalid calendar date for interpolation: \
                          month={month}, day={invalid}"
                     )
+                );
+
+                let anchors = if is_leap {
+                    &super::MID_MONTH_ANCHOR_LEAP
+                } else {
+                    &super::MID_MONTH_ANCHOR_NON_LEAP
+                };
+                let expected_mid = f64::from(
+                    chrono::NaiveDate::from_ymd_opt(reference, month, 15)
+                        .expect("day 15 exists in every month")
+                        .ordinal(),
+                );
+                assert_eq!(
+                    anchors[(month - 1) as usize].to_bits(),
+                    expected_mid.to_bits(),
+                    "mid-month anchor for month={month} leap={is_leap}"
                 );
             }
         }

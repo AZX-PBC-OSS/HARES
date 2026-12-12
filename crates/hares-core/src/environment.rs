@@ -3354,22 +3354,24 @@ mod tests {
 
     /// The forcing table and the per-step path agree bit for bit across
     /// six-year runs that cross the 2024 and 2028 Feb 29 cutoffs, for both
-    /// the typical skip (a 365-day file, the leap day not simulated) and a
-    /// leap-year file (Feb 29 simulated). The precomputed Feb 29 cutoffs,
-    /// hoisted solar geometry, and day-of-year mains cache are all exercised
-    /// across multiple year boundaries.
+    /// 365-day and 366-day synthetic series. Both cases have empty record
+    /// stamps (`daily_weather` sets `series.stamps = Vec::new()`), so both
+    /// exercise the `skip_feb29 = true` path with precomputed Feb 29 cutoffs,
+    /// hoisted solar geometry, and the day-of-year mains cache across
+    /// multiple year boundaries; the non-skip actual-year path is covered by
+    /// `crates/hares-core/tests/forcing_table.rs::forcing_table_run_equals_uncached_run_subhourly_actual_year`.
     #[test]
     fn forcing_table_matches_per_step_across_leap_year_boundaries() {
         for (name, days, start) in [
             (
-                "typical file skips Feb 29",
+                "365-day series across leap boundaries",
                 365usize,
                 utc_offset()
                     .with_ymd_and_hms(2023, 12, 30, 0, 0, 0)
                     .unwrap(),
             ),
             (
-                "leap-year file simulates Feb 29",
+                "366-day series across leap boundaries",
                 366usize,
                 utc_offset().with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap(),
             ),
