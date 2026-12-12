@@ -180,10 +180,11 @@ extend-exclude = ["vendors", "tests/fixtures"]
 [tool.ruff.lint]
 # The project's lint families: pycodestyle (E/W), pyflakes (F), isort (I),
 # flake8-bugbear (B), pyupgrade (UP), flake8-blind-except (BLE), suppression
-# hygiene (PGH003 blanket-type-ignore and PGH004 blanket-noqa bans, plus RUF100
-# dead-noqa detection), and the RUF022 `__all__` sort. The rule set keeps families
-# whose findings are actionable here; a wider selection nobody fixes is worse
-# than a narrower one everyone does.
+# hygiene (PGH003 bans bare `# type: ignore`, PGH004 bans bare `# noqa`, and
+# RUF100 flags unused `# noqa` directives; use `# pyright: ignore[rule]` for
+# rule-scoped Pyright suppressions), and the RUF022 `__all__` sort. The rule
+# set keeps families whose findings are actionable here; a wider selection
+# nobody fixes is worse than a narrower one everyone does.
 select = ["E", "W", "F", "I", "B", "UP", "BLE", "PGH003", "PGH004", "RUF100", "RUF022"]
 
 [tool.ruff.lint.isort]

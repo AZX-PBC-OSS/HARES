@@ -1075,6 +1075,17 @@ class TestAdapterTomlSerialization:
         assert text.index("a = 2") < text.index("z = 1")
         assert tomllib.loads(text) == forward
 
+    @pytest.mark.parametrize("adapter", ["sam_battery", "pybamm_battery"])
+    def test_unsupported_value_fails_closed_with_type_error(
+        self, adapter: str, tmp_path: Path
+    ) -> None:
+        out_path = tmp_path / "unsupported.toml"
+
+        with pytest.raises(TypeError):
+            _save_artifact_params(adapter, {"bad": object()}, out_path)
+
+        assert not out_path.exists()
+
 
 # ---------------------------------------------------------------------------
 # Fallback chain (__init__)

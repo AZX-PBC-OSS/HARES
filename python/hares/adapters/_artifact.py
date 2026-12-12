@@ -1,9 +1,9 @@
 """Shared TOML artifact serialization and cache helpers for adapters.
 
-Battery adapters persist parameter sets as TOML files beside a ``.hash``
-sidecar.  This module owns the canonical serialization and cache-staleness
-checks so every adapter writes deterministic, correctly escaped TOML from a
-single implementation.
+Adapters persist artifacts beside a ``.hash`` sidecar, and battery adapters
+serialize parameter sets as TOML files.  This module owns the canonical
+hashing, cache-staleness checks, and TOML serialization so every adapter
+uses a single implementation.
 """
 
 from __future__ import annotations
@@ -46,7 +46,7 @@ def dumps_toml(data: Mapping[str, TomlValue]) -> str:
 
     Keys are sorted recursively so the output is stable for a given mapping.
     ``tomli_w`` emits scalars before nested tables as TOML requires and
-    escapes quotes, backslashes, newlines, and Unicode correctly.
+    escapes quotes, backslashes, and newlines and preserves UTF-8 Unicode.
     """
     return tomli_w.dumps(_sort_table(data))
 

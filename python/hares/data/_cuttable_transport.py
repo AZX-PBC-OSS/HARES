@@ -202,7 +202,7 @@ class CuttableTransport(httpx.BaseTransport):
         # the mapping httpx.Response takes.
         extensions = cast(
             "Mapping[str, Any]",
-            response.extensions,  # type: ignore[reportUnknownMemberType]
+            response.extensions,  # pyright: ignore[reportUnknownMemberType]
         )
         return httpx.Response(
             status_code=response.status,

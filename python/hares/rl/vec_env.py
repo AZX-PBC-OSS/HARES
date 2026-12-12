@@ -350,11 +350,11 @@ class VecDwellingGymEnv(_VectorEnvBase):
             # The no-Gymnasium surface keeps its dict-shaped stand-ins
             # (the base class's space attributes do not exist to type
             # against).
-            self.observation_space = {  # type: ignore[reportAttributeAccessIssue]
+            self.observation_space = {  # pyright: ignore[reportAttributeAccessIssue]
                 "shape": (len(self._observation_fields),),
                 "dtype": np.float64,
             }
-            self.action_space = {  # type: ignore[reportAttributeAccessIssue]
+            self.action_space = {  # pyright: ignore[reportAttributeAccessIssue]
                 "shape": (len(self._action_layout),),
                 "dtype": np.float64,
                 "low": action_low_arr,
@@ -453,7 +453,7 @@ class VecDwellingGymEnv(_VectorEnvBase):
     # The infos slot is the documented divergence from the base class's
     # batch-dict shape: every row is one env's own dict, the shape the
     # extension's info contract publishes.
-    def reset(  # type: ignore[reportIncompatibleMethodOverride]
+    def reset(  # pyright: ignore[reportIncompatibleMethodOverride]
         self,
         *,
         seed: object = None,
@@ -598,7 +598,7 @@ class VecDwellingGymEnv(_VectorEnvBase):
     # The infos slot is the documented divergence from the base class's
     # batch-dict shape: every row is one env's own dict, the shape the
     # extension's info contract publishes.
-    def step(self, actions: np.ndarray):  # type: ignore[reportIncompatibleMethodOverride]
+    def step(self, actions: np.ndarray):  # pyright: ignore[reportIncompatibleMethodOverride]
         """Advance every dwelling one timestep.
 
         ``actions`` is the ``(n_envs, n_actions)`` float64 array, passed to
@@ -793,7 +793,7 @@ class VecDwellingGymEnv(_VectorEnvBase):
         # The runtime base is the real VectorEnv whenever Gymnasium is
         # installed; the fallback's close is this branch's own.
         if _HAS_VECTOR_BASE:
-            _VectorEnvBaseRuntime.close(self)  # type: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
+            _VectorEnvBaseRuntime.close(self)  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
         else:
             self.closed = True
 
