@@ -140,6 +140,12 @@ impl EventReplay {
         !self.events.is_empty()
     }
 
+    fn reset(&mut self) {
+        self.current = None;
+        self.cursor = 0;
+        self.last_row = None;
+    }
+
     /// Finds the event under way at this step's schedule row; returns
     /// whether one is.
     fn locate(&mut self, env: &EnvironmentState) -> crate::Result<bool> {
@@ -737,7 +743,7 @@ impl Equipment for EventBasedLoad {
         self.phase = EventPhase::Idle;
         self.remaining_phase_s = 0.0;
         self.delay_remaining_s = 0.0;
-        self.replay.current = None;
+        self.replay.reset();
         self.event_window_source.reset();
         self.event_probability_source.reset();
         if let Some(draws) = self.start_draws.as_mut() {
@@ -1412,7 +1418,7 @@ impl Equipment for WetAppliance {
         self.phase_index = 0;
         self.elapsed_in_phase_s = 0.0;
         self.delay_remaining_s = 0.0;
-        self.replay.current = None;
+        self.replay.reset();
         self.event_window_source.reset();
         self.event_probability_source.reset();
         if let Some(draws) = self.start_draws.as_mut() {
@@ -4136,6 +4142,52 @@ mod tests {
             stepped, fresh,
             "logical equality ignores the traversal history"
         );
+    }
+
+    #[test]
+    fn event_replay_reset_returns_to_construction_position() {
+        let series = [0.0, 1000.0, 1000.0, 0.0, 2000.0, 0.0];
+        let env = base_env();
+
+        let mut event_cfg = event_config("replay_reset_event", "EventBasedLoad");
+        event_cfg.test_extras_mut().insert(
+            KEY_EVENT_POWER_W_SERIES.to_string(),
+            crate::config::ConfigValue::FloatArray(series.to_vec()),
+        );
+        let mut load = EventBasedLoad::new(event_cfg.clone());
+        load.init(&event_cfg, &env).unwrap();
+        let mut slots = PortSlots::from_declarations(load.ports());
+        for row in 0..=4 {
+            load.step(&env_at_row(row), Duration::from_secs(60), &mut slots)
+                .unwrap();
+        }
+        assert!(load.replay.current.is_some());
+        assert!(load.replay.cursor > 0);
+        assert_eq!(load.replay.last_row, Some(4));
+        load.reset_stochastic_state();
+        assert_eq!(load.replay.current, None);
+        assert_eq!(load.replay.cursor, 0);
+        assert_eq!(load.replay.last_row, None);
+
+        let mut wet_cfg = event_config("replay_reset_wet", "Dishwasher");
+        wet_cfg.test_extras_mut().insert(
+            KEY_EVENT_POWER_W_SERIES.to_string(),
+            crate::config::ConfigValue::FloatArray(series.to_vec()),
+        );
+        let mut wet = WetAppliance::new(wet_cfg.clone(), "Dishwasher");
+        wet.init(&wet_cfg, &env).unwrap();
+        let mut wet_slots = PortSlots::from_declarations(wet.ports());
+        for row in 0..=4 {
+            wet.step(&env_at_row(row), Duration::from_secs(60), &mut wet_slots)
+                .unwrap();
+        }
+        assert!(wet.replay.current.is_some());
+        assert!(wet.replay.cursor > 0);
+        assert_eq!(wet.replay.last_row, Some(4));
+        wet.reset_stochastic_state();
+        assert_eq!(wet.replay.current, None);
+        assert_eq!(wet.replay.cursor, 0);
+        assert_eq!(wet.replay.last_row, None);
     }
 
     #[test]

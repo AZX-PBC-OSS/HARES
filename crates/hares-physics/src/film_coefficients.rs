@@ -815,27 +815,48 @@ mod tests {
     }
 
     /// `tarp_h_natural_with_abs_cos` is the precomputed-tilt form of
-    /// `tarp_h_natural`: when the caller's `abs_cos_tilt` is the tilt's own
-    /// `libm::cos(...).abs()` the two must agree bit for bit, because the
-    /// thermal solver swaps the precomputed path in for the direct one.
+    /// `tarp_h_natural`. Compare both entry points bit for bit against an
+    /// independent Walton (1983) TARP reference implementation using `libm`
+    /// and the original arithmetic order across the tilt, delta-T, and
+    /// warm-side-sign grid, so neither helper can silently drift.
     #[test]
     fn tarp_h_natural_with_abs_cos_matches_tarp_h_natural_bit_for_bit() {
+        let walton_1983_reference = |tilt_deg: f64, delta_t_k: f64, above_hotter: bool| -> f64 {
+            let cbrt_dt = libm::cbrt(delta_t_k);
+            if (tilt_deg - 90.0).abs() < 1e-9 {
+                1.31 * cbrt_dt
+            } else {
+                let cos_tilt = libm::cos(tilt_deg.to_radians()).abs();
+                if above_hotter {
+                    9.482 * cbrt_dt / (7.238 - cos_tilt)
+                } else {
+                    1.810 * cbrt_dt / (1.382 + cos_tilt)
+                }
+            }
+        };
+
         let tilts = [
             90.0_f64,
             90.0 + 5e-10, // inside the 1e-9 vertical branch
             90.0 - 5e-10,
             90.0 + 2e-9, // just outside it, on the correlation's branches
+            90.0 - 2e-9,
             0.0,
-            180.0,
+            15.0,
             30.0,
             45.0,
+            60.0,
+            120.0,
             135.0,
+            165.0,
+            180.0,
         ];
-        let delta_ts = [0.0, 0.1, 1.0, 12.9];
+        let delta_ts = [0.0, 0.1, 1.0, 5.0, 12.9, 40.0];
         for tilt_deg in tilts {
             let abs_cos_tilt = libm::cos(tilt_deg.to_radians()).abs();
             for delta_t_k in delta_ts {
                 for above_hotter in [true, false] {
+                    let expected = walton_1983_reference(tilt_deg, delta_t_k, above_hotter);
                     assert_eq!(
                         tarp_h_natural_with_abs_cos(
                             tilt_deg,
@@ -844,8 +865,13 @@ mod tests {
                             above_hotter
                         )
                         .to_bits(),
+                        expected.to_bits(),
+                        "precomputed helper: tilt {tilt_deg}, delta_t {delta_t_k}, above_hotter {above_hotter}"
+                    );
+                    assert_eq!(
                         tarp_h_natural(tilt_deg, delta_t_k, above_hotter).to_bits(),
-                        "tilt {tilt_deg}, delta_t {delta_t_k}, above_hotter {above_hotter}"
+                        expected.to_bits(),
+                        "direct entry point: tilt {tilt_deg}, delta_t {delta_t_k}, above_hotter {above_hotter}"
                     );
                 }
             }

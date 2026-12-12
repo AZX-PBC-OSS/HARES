@@ -298,7 +298,6 @@ struct HeaterTelemetryCaches {
     mode_duration_s: TelemetrySlotCache,
     min_on_time_s: TelemetrySlotCache,
     min_off_time_s: TelemetrySlotCache,
-    high_side_curve_clamped_speed_frac: TelemetrySlotCache,
     #[cfg(feature = "observe")]
     startup_timer_reset_count: TelemetrySlotCache,
     #[cfg(feature = "observe")]
@@ -2083,7 +2082,10 @@ impl HeatPumpHeaterCore {
         // collapse every fractional blend onto the low stage.
         let num_speeds = self.hvac.config.heating_capacities_w.len().max(1);
         self.telemetry.set_existing_cached(
-            &mut self.telemetry_caches.high_side_curve_clamped_speed_frac,
+            &mut self
+                .telemetry_caches
+                .helpers
+                .high_side_curve_clamped_speed_frac,
             tk::HIGH_SIDE_CURVE_CLAMPED_SPEED_FRAC,
             0.0,
         );

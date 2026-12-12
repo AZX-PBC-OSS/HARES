@@ -163,9 +163,17 @@ impl TelemetrySlotCache {
             self.schema_id = telemetry.schema.id;
             self.slot = telemetry.schema.slot(key);
         }
-        self.slot
-            .map(|index| telemetry.values[index])
-            .filter(|value| !value.is_nan())
+        match self.slot.map(|index| telemetry.values[index]) {
+            Some(value) if value.is_nan() => None,
+            Some(value) => {
+                debug_assert!(
+                    value.is_finite(),
+                    "TelemetrySlotCache::get found non-finite value {value} for key '{key}'"
+                );
+                Some(value)
+            }
+            None => None,
+        }
     }
 }
 

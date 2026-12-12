@@ -615,8 +615,7 @@ pub(crate) struct HvacHelperTelemetryCaches {
     ebm_min_energy_kwh: TelemetrySlotCache,
     ebm_max_energy_kwh: TelemetrySlotCache,
     ebm_max_power_kw: TelemetrySlotCache,
-    #[cfg(feature = "observe")]
-    high_side_curve_clamped_speed_frac: TelemetrySlotCache,
+    pub(crate) high_side_curve_clamped_speed_frac: TelemetrySlotCache,
 }
 
 /// Register EBM telemetry keys on an equipment's telemetry map.

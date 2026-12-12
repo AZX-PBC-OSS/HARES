@@ -327,7 +327,7 @@ struct IdentityFixtureEquipment {
     core_output: CoreOutput,
     ports: Vec<hares_types::PortDeclaration>,
     /// When set, `step` writes a real thermal port contribution for this
-    /// zone — the behavioral probe for port-slot coverage (an uncovered
+    /// zone: the behavioral check for port-slot coverage (an uncovered
     /// zone fails the step with "undeclared thermal zone").
     thermal_port_zone: Option<hares_types::ZoneId>,
     /// A constant electric load [kW]: claimed in the core output (with the
@@ -351,7 +351,7 @@ impl IdentityFixtureEquipment {
                 stage: ExecutionStage::Independent,
                 control_capabilities: ControlCapabilities::empty(),
                 core_capabilities: CoreCapabilities::empty(),
-                telemetry_fields: vec![TelemetryField::ratio("probe", "identity probe")],
+                telemetry_fields: vec![TelemetryField::ratio("fixture", "identity fixture")],
                 zone_type: None,
             },
             telemetry: Telemetry::with_capacity(1),
@@ -387,7 +387,7 @@ impl IdentityFixtureEquipment {
 
     /// Pose as another end use: the descriptor's `end_use` drives
     /// end-use-keyed dwelling machinery (invariant checks, dispatch
-    /// fan-out, output aggregation) — this builder lets a test probe that
+    /// fan-out, output aggregation); this builder lets a test exercise that
     /// machinery without a real equipment of that type.
     fn with_end_use(mut self, end_use: EndUse) -> Self {
         self.descriptor.end_use = end_use;
@@ -395,15 +395,15 @@ impl IdentityFixtureEquipment {
     }
 
     /// Publish a core-output SOC with the matching HAS_SOC capability,
-    /// mirroring the real storage equipment the probe stands in for (every
+    /// mirroring the real storage equipment the fixture stands in for (every
     /// real Battery/EV publishes SOC at every step, and the dwelling's
     /// soc_bounds monitor fails loudly on an absent SOC for that
-    /// population) — so a probe isolating a different gate stays green
+    /// population), so a fixture isolating a different gate stays green
     /// there.
     fn with_published_soc(mut self, soc: f64) -> Self {
         self.descriptor.core_capabilities |= CoreCapabilities::HAS_SOC;
         self.core_output.state.soc =
-            Some(Soc::try_from(soc).expect("probe SOC must be within [0, 1]"));
+            Some(Soc::try_from(soc).expect("fixture SOC must be within [0, 1]"));
         self
     }
 }
@@ -436,7 +436,7 @@ impl Equipment for IdentityFixtureEquipment {
     }
 
     fn init(&mut self, _: &EquipmentConfig, _: &EnvironmentState) -> Result<(), HaresError> {
-        self.telemetry.insert("probe", 0.0);
+        self.telemetry.insert("fixture", 0.0);
         Ok(())
     }
 
@@ -451,7 +451,7 @@ impl Equipment for IdentityFixtureEquipment {
         ports: &mut PortSlots,
     ) -> Result<(), HaresError> {
         if let Some(zone) = self.thermal_port_zone {
-            // InternalGain, not HvacHeating: the probe is not HVAC equipment
+            // InternalGain, not HvacHeating: the fixture is not HVAC equipment
             // and reports no thermal_output_w, so an HVAC-category deposit
             // would trip the (now unconditional) per-zone thermal
             // consistency check (a non-HVAC deposit is what it is).
@@ -584,7 +584,7 @@ fn add_equipment_assigns_never_reused_ids_across_both_entrances() {
     // Removal frees no ids: the next id-less add never reissues a removed id.
     dwelling
         .remove_equipment("FixtureAuto1")
-        .expect("remove probe");
+        .expect("remove fixture");
     dwelling
         .add_equipment(Box::new(IdentityFixtureEquipment::new("FixtureAuto2", 0)))
         .expect("unassigned equipment must be auto-assigned");
@@ -1061,7 +1061,7 @@ fn checkpoint_restore_rejects_spec_reorder_with_named_error() {
 }
 
 /// Equipment added after construction gains port-slot coverage for its
-/// declared ports while no step has run: the probe declares (and step-writes)
+/// declared ports while no step has run: the fixture declares (and step-writes)
 /// a thermal port for an environment zone the assembly table never
 /// allocated (a real env zone with no equipment declarant, so the thermal
 /// solver's wiring knows it) — before the fix, the table was never rebuilt
@@ -1092,7 +1092,7 @@ fn added_equipment_gains_port_slot_coverage_before_first_step() {
          equipment's declared zone {zone:?} has an accumulator"
     );
     dwelling.step().expect(
-        "the probe's thermal contribution must land, not fail as an \
+        "the fixture's thermal contribution must land, not fail as an \
                  undeclared zone",
     );
 }
@@ -1227,7 +1227,7 @@ fn midrun_equipment_add_with_recording_gets_empty_map_not_panic() {
     }
     // Add equipment mid-run, with output recording active — the exact
     // `add_ev` mid-simulation flow. Its declarations are electrical-only
-    // (the default probe carries no ports beyond that), so the frozen-table
+    // (the default fixture carries no ports beyond that), so the frozen-table
     // guard passes; the column-map re-derivation must not demand columns.
     dwelling
         .add_equipment(Box::new(IdentityFixtureEquipment::new("FixtureLate", 0)))
@@ -1448,7 +1448,7 @@ fn end_use_aggregates_match_per_equipment_columns_after_midrun_remove() {
 /// positional and `record_step` zips it against the live equipment vector,
 /// so an equipment added mid-run was silently TRUNCATED out of the
 /// end-use aggregates (its energy vanished from them) before the
-/// re-derivation. A live 0.5 kW OTHER probe joining after a recorded day
+/// re-derivation. A live 0.5 kW OTHER fixture joining after a recorded day
 /// must raise its end-use aggregate by exactly its load, step for step —
 /// the add-side twin of the remove test above.
 #[test]
@@ -1479,7 +1479,7 @@ fn midrun_added_equipment_contributes_to_its_end_use_aggregate() {
         "precondition: the fixture must carry OTHER end-use equipment"
     );
 
-    // The live OTHER probe joins mid-run: schema-unknown (no per-equipment
+    // The live OTHER fixture joins mid-run: schema-unknown (no per-equipment
     // column of its own), but its 0.5 kW must reach the end-use aggregate.
     dwelling
         .add_equipment(Box::new(
@@ -1521,7 +1521,7 @@ fn midrun_added_equipment_contributes_to_its_end_use_aggregate() {
         let sum: f64 = member_idx.iter().map(|&i| row[i]).sum();
         assert!(
             (agg - sum - 0.5).abs() < 1e-6,
-            "the mid-run-added probe's 0.5 kW is missing from the OTHER \
+            "the mid-run-added fixture's 0.5 kW is missing from the OTHER \
              end-use aggregate on day-2 step {step}: aggregate = {agg}, \
              day-1 member sum = {sum} — the positional aggregate map \
              truncated the added equipment out of the aggregates"
@@ -2331,14 +2331,14 @@ fn midrun_added_equipment_is_observable_before_its_first_step() {
          joining equipment — actors reading its output on the joining step \
          otherwise get the no-observation sentinel"
     );
-    let probe = dwelling
+    let fixture = dwelling
         .equipment()
         .iter()
         .find(|eq| eq.descriptor().name == "FixtureJoinObs")
-        .expect("probe joined the vector");
+        .expect("fixture joined the vector");
     assert_eq!(
         dwelling.latest_env().equipment_core.get(&new_id),
-        Some(probe.core_output()),
+        Some(fixture.core_output()),
         "the seeded entry must be the equipment's own current core output — \
          the value the end-of-step snapshot will commit"
     );
@@ -2508,7 +2508,7 @@ fn actor_binding_recovers_when_its_equipment_arrives_later() {
 #[test]
 fn ev_capacity_check_fails_loudly_when_ev_telemetry_keys_are_absent() {
     let mut dwelling = build_fixture_dwelling(&fixture_dir(), false, None);
-    // An EV-end-use probe whose telemetry carries none of the four static
+    // An EV-end-use fixture whose telemetry carries none of the four static
     // keys — reachable only through a wiring defect, never through the real
     // EV constructor (which publishes them at construction, `Ev::new`).
     dwelling
@@ -2517,7 +2517,7 @@ fn ev_capacity_check_fails_loudly_when_ev_telemetry_keys_are_absent() {
                 .with_end_use(EndUse::EV)
                 .with_published_soc(0.5),
         ))
-        .expect("probe must register");
+        .expect("fixture must register");
     let err = dwelling
         .step()
         .expect_err("absent static EV telemetry must fail the step loudly");
