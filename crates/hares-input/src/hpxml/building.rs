@@ -4176,7 +4176,10 @@ pub(super) fn units_attr(node: &XmlNode) -> Option<String> {
         .map(|s| normalize_ascii(s))
 }
 
-fn convert_power_to_w(value: f64, units: Option<&str>) -> Result<PowerReading, HpxmlError> {
+pub(super) fn convert_power_to_w(
+    value: f64,
+    units: Option<&str>,
+) -> Result<PowerReading, HpxmlError> {
     let (watts, btu_per_hour) = match units {
         Some("btu/h") | Some("btu/hr") | Some("btuh") | Some("btu/hour") => {
             (conv::power_btu_h_to_w(value), value)

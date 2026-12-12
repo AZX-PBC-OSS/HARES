@@ -1230,6 +1230,87 @@ fn invalid_capacity_readings_fail_at_the_owning_boundary() {
 }
 
 #[test]
+fn pilot_power_unknown_units_fail_public_equipment_resolution() {
+    let xml = minimal_xml_with_systems(
+        r#"<Systems><WaterHeating>
+            <WaterHeatingSystem>
+                <SystemIdentifier id="wh1"/>
+                <FuelType>natural gas</FuelType>
+                <WaterHeaterType>storage water heater</WaterHeaterType>
+                <TankVolume>40</TankVolume>
+                <EnergyFactor>0.59</EnergyFactor>
+                <HeatingCapacity>36000</HeatingCapacity>
+                <PilotPower units="therms">600</PilotPower>
+            </WaterHeatingSystem>
+        </WaterHeating></Systems>"#,
+    );
+    let building = hares_input::hpxml::parse_hpxml_str(&xml)
+        .expect("structural parsing must preserve PilotPower for equipment resolution");
+    let err = resolve_equipment(
+        &building,
+        building.climate_zone_iecc.as_deref(),
+        None,
+        &DefaultsStore::empty(),
+        None,
+        &mut Vec::new(),
+    )
+    .expect_err("unknown PilotPower units must fail public equipment resolution");
+
+    match err {
+        hares_input::hpxml::HpxmlError::InvalidField {
+            path,
+            system_kind,
+            system_id,
+            value_received,
+            ..
+        } => {
+            assert_eq!(path, "WaterHeatingSystem/PilotPower");
+            assert_eq!(system_kind, "Water Heating System");
+            assert_eq!(system_id, "wh1");
+            assert_eq!(value_received, "therms");
+        }
+        other => panic!("expected InvalidField, got {other:?}"),
+    }
+}
+
+#[test]
+fn pilot_power_legacy_unit_attribute_resolves_through_public_equipment_resolution() {
+    let xml = minimal_xml_with_systems(
+        r#"<Systems><WaterHeating>
+            <WaterHeatingSystem>
+                <SystemIdentifier id="wh1"/>
+                <FuelType>natural gas</FuelType>
+                <WaterHeaterType>storage water heater</WaterHeaterType>
+                <TankVolume>40</TankVolume>
+                <EnergyFactor>0.59</EnergyFactor>
+                <HeatingCapacity>36000</HeatingCapacity>
+                <PilotPower unit="W">500</PilotPower>
+            </WaterHeatingSystem>
+        </WaterHeating></Systems>"#,
+    );
+    let building = hares_input::hpxml::parse_hpxml_str(&xml)
+        .expect("structural parsing must preserve PilotPower with legacy unit attr");
+    let specs = resolve_equipment(
+        &building,
+        building.climate_zone_iecc.as_deref(),
+        None,
+        &DefaultsStore::empty(),
+        None,
+        &mut Vec::new(),
+    )
+    .expect("PilotPower with legacy unit=\"W\" must resolve cleanly");
+    let wh = specs
+        .iter()
+        .find(|s| s.name == "Gas Water Heater")
+        .expect("Gas Water Heater spec must be emitted");
+    assert_eq!(
+        wh.parameters.get("pilot_power_w").and_then(|v| v.as_f64()),
+        Some(500.0),
+        "legacy unit=\"W\" must resolve to 500 W rather than falling back to Btu/h"
+    );
+}
+
+#[test]
 fn water_heater_setpoint_equipment_resolution_stores_celsius() {
     let xml = minimal_xml_with_systems(
         r#"<Systems><WaterHeating>
