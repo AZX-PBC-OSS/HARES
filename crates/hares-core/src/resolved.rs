@@ -114,8 +114,10 @@ pub enum RValueSource {
     /// The single-resistor fallback with nothing declared: the
     /// `NominalRValue` layer sum, else the default R, after a LUT miss.
     FallbackR,
-    /// The F-factor perimeter method (a slab): no declared R drives it.
-    SlabFfactor,
+    /// The ISO 13370 reduced annual-harmonic slab ground model: the
+    /// `R_fictitious + R_floor + R_si` zone-to-ground resistance a slab
+    /// reports. No declared R drives it.
+    SlabIso13370,
 }
 
 impl RValueSource {
@@ -128,7 +130,7 @@ impl RValueSource {
             Self::LutRowR => "LUT row",
             Self::MaterialLayers => "material layers",
             Self::FallbackR => "fallback R",
-            Self::SlabFfactor => "F-factor slab",
+            Self::SlabIso13370 => "ISO 13370 slab",
         }
     }
 }
@@ -138,8 +140,8 @@ impl RValueSource {
 /// and the kept layers' own resistances and capacitances (per area), outside
 /// to inside. A same-zone fin's series runs from its zero-flux plane to its
 /// inside face; its node-centred wiring omits the cut surface's opening stub.
-/// Layers are empty for slab (F-factor) boundaries: the F-factor perimeter
-/// conductance is not a layer stack.
+/// Layers are empty for slab (ISO 13370) boundaries: the slab's zone-to-ground
+/// resistance is reported as a whole, not as a layer stack.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedBoundary {
     pub id: String,
@@ -149,7 +151,12 @@ pub struct ResolvedBoundary {
     /// same-zone fin this runs from the zero-flux plane to the inside face.
     pub r_effective_m2k_w: f64,
     /// Interior plus exterior film resistance (the exterior film zero
-    /// where the assembly applies none).
+    /// where the assembly applies none). For a slab this is the RC
+    /// network's convection-only StarMesh film, while
+    /// [`r_effective_m2k_w`](Self::r_effective_m2k_w) is the ISO 13370
+    /// zone-to-ground total (which carries the standard's 0.17 m²·K/W
+    /// surface resistance instead), so the two do not sum to the slab's
+    /// `r_effective`.
     pub films_m2k_w: f64,
     /// The boundary's full-stack thermal capacitance, including layers
     /// outside a same-zone adiabatic cut (matching
@@ -164,7 +171,7 @@ pub struct ResolvedBoundary {
     /// The winning source of the boundary's resistance (the opaque-R
     /// precedence): the declared assembly R-value, the LUT row's own
     /// construction R, the explicit material layers, the fallback, or
-    /// the F-factor slab method.
+    /// the ISO 13370 slab ground model.
     pub r_source: RValueSource,
     pub layers: Vec<ResolvedLayer>,
     /// The selected envelope LUT row's full provenance: the row identity,
@@ -408,12 +415,13 @@ pub(crate) fn resolved_envelope(
             &bd.boundary_type,
             bd.assembly_r_value_m2_k_w.is_some(),
         )?;
-        // The effective resistance the network conducts through, films
-        // included, is the diagnostic's total for every boundary: an
-        // outside-facing boundary's full layer series plus both films, a
-        // same-zone fin's kept-layer series from the zero-flux plane to the
-        // inside face plus the one interior film. The read-back's layers are
-        // the same kept layers, so `sum(layers) + films` equals it exactly.
+        // The diagnostic supplies the effective resistance. For non-slabs it
+        // is the network's series with films included: an outside-facing
+        // boundary's full layer series plus both films, or a same-zone fin's
+        // kept-layer series plus the one interior film, so the read-back's
+        // layers satisfy `sum(layers) + films == r_effective`. A slab instead
+        // reports the ISO zone-to-ground total and no layer list, as documented
+        // on `ResolvedBoundary`.
         let r_effective_m2k_w = diagnostic.r_total_m2_k_w;
         // The LUT provenance is index-aligned with the boundary inputs (and
         // thus with `building.boundaries`), so it is read strictly by the
@@ -463,8 +471,8 @@ pub(crate) fn resolved_envelope(
 /// resistances (the framing correction the parallel-path method applies)
 /// when it took the material path, and a single layer carrying the
 /// fallback assembly R when no layer stack exists. Slabs report none and
-/// the F-factor method as their source: the F-factor perimeter conductance
-/// is not a layer stack.
+/// the ISO 13370 slab ground model as their source: the slab's
+/// zone-to-ground resistance is reported as a whole, not as a layer stack.
 fn resolved_layers(
     input: &BoundaryInput,
     same_zone: bool,
@@ -472,7 +480,7 @@ fn resolved_layers(
     has_declared_r: bool,
 ) -> Result<(Vec<ResolvedLayer>, RValueSource), HaresError> {
     if *kind == BoundaryType::Slab {
-        return Ok((Vec::new(), RValueSource::SlabFfactor));
+        return Ok((Vec::new(), RValueSource::SlabIso13370));
     }
     if !input.precomputed_rc.is_empty() {
         let layers = input
@@ -706,6 +714,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: 0.9,
             foundation_depth_m: 0.0,
+            reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
         };

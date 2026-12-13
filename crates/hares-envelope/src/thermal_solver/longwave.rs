@@ -1924,6 +1924,7 @@ mod tests {
         let config = ThermalSolverConfig {
             indoor_zone_id: ZoneId(1),
             boundary_diagnostics: vec![BoundaryDiagnosticInfo::SteadyState {
+                zone_id: ZoneId(1),
                 ua_w_k: 20.0,
                 driving_temp: DrivingTemp::Outdoor,
                 category: BoundaryCategory::Wall,
@@ -2037,6 +2038,7 @@ mod tests {
         let config = ThermalSolverConfig {
             indoor_zone_id: ZoneId(1),
             boundary_diagnostics: vec![BoundaryDiagnosticInfo::SteadyState {
+                zone_id: ZoneId(1),
                 ua_w_k: 20.0,
                 driving_temp: DrivingTemp::Ground { depth_m: 2.0 },
                 category: BoundaryCategory::Wall,
@@ -2097,6 +2099,7 @@ mod tests {
         let config = ThermalSolverConfig {
             indoor_zone_id: ZoneId(1),
             boundary_diagnostics: vec![BoundaryDiagnosticInfo::SteadyState {
+                zone_id: ZoneId(1),
                 ua_w_k: 20.0,
                 driving_temp: DrivingTemp::Ground { depth_m: 8.0 },
                 category: BoundaryCategory::Wall,
@@ -2203,6 +2206,7 @@ mod tests {
         let config = ThermalSolverConfig {
             indoor_zone_id: ZoneId(1),
             boundary_diagnostics: vec![BoundaryDiagnosticInfo::SteadyState {
+                zone_id: ZoneId(1),
                 ua_w_k: 20.0,
                 driving_temp: DrivingTemp::Outdoor,
                 category: BoundaryCategory::Wall,

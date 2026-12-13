@@ -180,9 +180,10 @@ fn coordinated_hybrid_dwelling(steps: usize) -> Dwelling {
 /// exactly the named bound. The coordinated pipeline adds no per-step
 /// allocation site beyond the observing capture row; this bound is the
 /// coordinated fixture's own capture remainder. That remainder includes the
-/// row's value-dependent per-step diff, so corrected window solar optics
-/// (which shift the observed gains) move the exact count; the bound is
-/// re-pinned with the physics, not loosened.
+/// row's value-dependent per-step diff, so an intentional physics change
+/// that shifts the observed gains (such as the ISO 13370 slab ground model)
+/// moves the exact count; the bound is re-pinned with the physics, not
+/// loosened.
 #[test]
 fn the_observing_coordinated_step_allocates_exactly_the_named_bound() {
     let mut dwelling = coordinated_hybrid_dwelling(320);
@@ -196,7 +197,7 @@ fn the_observing_coordinated_step_allocates_exactly_the_named_bound() {
 
     assert_eq!(
         after - before,
-        5_234,
+        5_176,
         "the observing coordinated step allocated {} times over the 96 steps \
          after the warm-in: the coordinated pipeline adds no per-step \
          allocation site beyond the observing capture row, so this bound is \

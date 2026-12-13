@@ -401,8 +401,10 @@ fn ochre_ashp_fixture_total_shape_and_timing_aligns() {
     // the same-zone precomputed boundary's resistor order (the cut stub is
     // the resistor removed, so the partition wall's multi-layer fin stores
     // its capacitors one half-layer toward the cut surface and the zone
-    // warms earlier: centre 35 to 32).
-    let expected_center: usize = 32;
+    // warms earlier: centre 35 to 32), and the ISO 13370 slab ground model
+    // (the slab's damped equivalent ground depth and massless soil raise the
+    // ground-coupled resistance: centre 32 to 35).
+    let expected_center: usize = 35;
     assert!(
         actual_center.abs_diff(expected_center) <= 2,
         "ASHP HVAC electric power timing center must stay near step {expected_center}: actual={actual_center}"

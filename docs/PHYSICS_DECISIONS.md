@@ -263,7 +263,7 @@ resistance: it is a construction error naming the boundary, the declared
 R and the film sum. The clamp the old code applied
 (`(r - r_film_int - r_film_ext).max(1e-6)`) would otherwise scale the LUT
 layers to almost no resistance without a word. Slab boundaries (the
-F-factor perimeter method), boundaries with explicit material layers and
+ISO 13370 ground model), boundaries with explicit material layers and
 boundaries without a declared R are unchanged.
 
 OCHRE uses the LUT row as is: the declared `AssemblyEffectiveRValue`
@@ -2514,7 +2514,7 @@ drift-lock re-measurement of 2026-11-01 (the resolved floor buffers the
 zone: 600 heating −2.1 percent, cooling −1.6 percent, 640 heating energy
 −3.2 percent, 600FF peak −1.3 K, 900FF min +0.06 K; the committed golden
 fixtures are bitwise unchanged - their homes route the envelope LUT and
-the slab F-factor path, neither of which the split rule touches).
+the then-current slab F-factor path, neither of which the split rule touches).
 
 ## The envelope's resolved layer chains condense to five-node band-limited ladders
 
@@ -3149,3 +3149,64 @@ still under the floor) and cooling 2414.283991 to 2621.722660 kWh; Case
 ceiling) and minimum 2.379882 to 2.764613 °C. The windowless in-depth
 controls are bitwise unchanged at both commits: 195 heating 3979.967248
 and cooling 601.819095, 395 heating 4385.626148 and cooling 11.988883.
+
+## A slab floor's ground coupling is the ISO 13370 reduced annual-harmonic model
+
+A slab-on-grade or buried slab floor exchanges heat with the ground through
+a three-dimensional path whose length is set by the floor's size and edge
+insulation, not by its area alone. HARES resolves it with ISO 13370:2017's
+reduced annual-harmonic method (`iso13370_slab_ground`,
+`hares-physics::ground`), the analytical model EnergyPlus's Kiva boundary
+condition also rests on:
+
+- The characteristic dimension is `b_prime = A / (0.5 P)` (ISO 13370
+  Sec. 9.3), the floor build-up resistance is
+  `r_f = thickness / lambda_concrete + carpet_fraction * r_carpet +
+  whole_slab_r`, and the effective thickness is
+  `d_t = w + lambda_g (R_si + r_f + R_se)`. The steady conductance follows
+  the standard's continuous branch at `x = d_t + 0.5 z`: the
+  `2 lambda_g / (pi b_prime + x) * ln(pi b_prime / x + 1)` form below
+  `b_prime` and `lambda_g / (0.457 b_prime + x)` at or above it.
+- Annex D edge insulation reduces the perimeter's linear thermal
+  transmittance by `psi_ge`; a vertical edge uses `m = 2` and a horizontal
+  one `m = 1`, and when vertical and horizontal edges are both declared the
+  larger reduction wins. Exterior-horizontal and partial under-slab
+  insulation are two horizontal placements, for which this reduced model has
+  no composition rule: declaring both is a slab-scoped construction error
+  rather than silently dropping either layer. Whole-slab insulation remains
+  composable with an edge layer.
+- The periodic conductance `h_pe` (Annex C Eq. C.7 / Annex D Eq. D.5)
+  carries the annual ground harmonic; its ratio to the steady conductance
+  gives the equivalent depth `z_eq = -delta ln(h_pe / h_ss)` with
+  `delta = sqrt(alpha * 365 / pi)`. The ground temperature the floor sees
+  is the Kusuda-Achenbach term at `z_eq` on the existing zero-allocation
+  ground-temperature cache, so no new exterior target or
+  driving-temperature variant enters the solver.
+
+The dwelling assembly emits the floor exterior-to-interior as the massless
+ISO soil (`R_fictitious`, `C = 0`), the real concrete capacitor
+(`R_concrete`, `C = rho cp thickness`) and a massless carpet plus
+whole-slab layer: `merge_zero_capacitance_nodes` then yields one capacitor
+for a concrete slab and none for a dirt crawlspace, so the soil thermal
+mass is never double-counted with `z_eq`. The StarMesh network keeps its
+convection-only interior film (the radiative part rides the zone's interior
+star), while the diagnostics report the ISO total
+`R_total = R_fictitious + r_f + R_si` and `UA = A / R_total` under
+`RValueSource::SlabIso13370`.
+
+The F-factor perimeter method is retained only as the typed ASHRAE
+90.1-2022 Table A6.3.1-1 API (`f2_ashrae_90_1`), whose legacy scalar
+`f2_coefficient` entry point delegates to the `24 in. vertical` row; no
+production path calls it. A buried `FoundationWall`'s own ISO `U_bw`,
+flux-weighted depth and above-grade strip are a clean Phase 2 boundary: the
+connected-wall resolution weights the slab's exposed perimeter by each
+wall's gross length and apportions the walkout remainder, but the wall
+keeps its legacy construction path.
+
+Measured direction: the over-coupled legacy path is gone, so the floor
+exchanges less heat with the ground and the winter heating draw falls
+(the full-year hourly fixture's heating 10585.44 to 7885.91 kWh). Cooling
+moves downward on the full-year fixtures and upward on the shorter DER and
+economizer fixtures. The ten moving slab-bearing golden manifests are
+re-captured; `resstock_2025_fleet` and `fleet_same_offset_300s` are
+bitwise identical. See `docs/alignment/DIVERGENCES.md` D-043 and D-018.

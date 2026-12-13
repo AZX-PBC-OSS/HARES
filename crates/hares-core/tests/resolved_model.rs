@@ -266,8 +266,10 @@ fn resolved_model_reports_autosized_capacity() {
 /// same-zone fin's is the EnergyPlus adiabatic zero-flux cut's kept-layer
 /// series (the cut layer scaled by its kept fraction), which the read-back
 /// reports. The diagnostic's total is that same series plus the films, so
-/// `sum(layers) + films == r_effective` uniformly. Slabs (the F-factor
-/// perimeter method) report no layers.
+/// `sum(layers) + films == r_effective` holds for every non-slab opaque
+/// boundary. Slabs (the ISO 13370 ground model) report no layers and are
+/// excluded because their ISO reported total and StarMesh film use
+/// different interior film conventions.
 #[test]
 fn resolved_layers_sum_to_the_boundary_resistance() {
     let dwelling =
@@ -282,7 +284,7 @@ fn resolved_layers_sum_to_the_boundary_resistance() {
         if boundary.kind == hares_input::hpxml::BoundaryType::Slab {
             assert!(
                 boundary.layers.is_empty(),
-                "the F-factor slab reports no layers (the plan's shape), got {}",
+                "the ISO 13370 slab reports no layers (the plan's shape), got {}",
                 boundary.layers.len()
             );
             continue;
@@ -377,9 +379,9 @@ fn parity_furnace_dwelling() -> Dwelling {
 }
 
 /// The read-back's values are the ones the steps use. At the run's first
-/// full-fire step (pinned at step 6: the furnace comes out of warm-up
-/// partial, then meets a load above its capacity; the EnergyPlus weather
-/// phase correction moved the arrival from 4 to 6) the furnace's step
+/// full-fire step (pinned at step 7: the furnace comes out of warm-up
+/// partial, then meets a load above its capacity; the ISO 13370 slab
+/// ground model moved the arrival from 6 to 7) the furnace's step
 /// telemetry fuel_input_w is the read-back's rated capacity over its
 /// AFUE, bit for bit: the burner burns exactly the resolved values'
 /// ratio.
@@ -416,7 +418,7 @@ fn step_telemetry_uses_the_read_back_furnace_values() {
     }
     let (step, fuel) =
         pinned_step.expect("the furnace reaches full fire within the pinned horizon");
-    assert_eq!(step, 6, "the first full-fire step is pinned");
+    assert_eq!(step, 7, "the first full-fire step is pinned");
     assert_eq!(
         fuel.to_bits(),
         full_fire_fuel_w.to_bits(),
@@ -1239,6 +1241,7 @@ fn genuine_missing_r_boundary() -> hares_input::hpxml::Boundary {
         perimeter_m: None,
         perimeter_insulation_r_m2_k_w: None,
         foundation_depth_m: None,
+        slab_spec: None,
         subsurface_area_m2: 0.0,
     }
 }
@@ -1965,7 +1968,7 @@ fn resolved_boundary_lut_provenance_attaches_only_to_lut_backed_boundaries() {
     );
     assert!(
         boundary("Slab1").lut.is_none(),
-        "a slab takes the F-factor path"
+        "a slab takes the ISO 13370 ground path"
     );
 
     let blueprint = DwellingBlueprint::from_config(cfg).expect("the blueprint builds");

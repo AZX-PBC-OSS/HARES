@@ -30,6 +30,7 @@ pub(crate) fn initialize_steady_state(
     env: &EnvironmentState,
     indoor_temp_c: f64,
     pinned_zones: &[ZoneId],
+    soil_diffusivity_m2_per_day: f64,
 ) -> Result<DVector<f64>> {
     let n = model.state_dim();
     let m = model.input_dim();
@@ -53,7 +54,7 @@ pub(crate) fn initialize_steady_state(
                 env.weather.ground_t_mean_c,
                 env.weather.ground_t_amplitude_c,
                 env.weather.ground_phase_day,
-                hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+                soil_diffusivity_m2_per_day,
             );
         }
     }
@@ -418,7 +419,15 @@ mod tests {
         let (model, wiring) = one_node_model(a, b);
         let env = minimal_env(indoor_temp, outdoor_temp);
 
-        let x = initialize_steady_state(&model, &wiring, &env, indoor_temp, &[]).unwrap();
+        let x = initialize_steady_state(
+            &model,
+            &wiring,
+            &env,
+            indoor_temp,
+            &[],
+            hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+        )
+        .unwrap();
 
         // Expected: x = b * outdoor / (1 - a) = 0.2 * (-5) / 0.2 = -5
         let expected = b * outdoor_temp / (1.0 - a);
@@ -426,6 +435,105 @@ mod tests {
             (x[0] - expected).abs() < 1e-10,
             "expected {expected}, got {}",
             x[0]
+        );
+    }
+
+    /// The steady-state ground boundary condition is evaluated with the
+    /// diffusivity the caller supplies, not a hardcoded default: two
+    /// diffusivities give the two Kusuda temperatures.
+    #[test]
+    fn ground_temperature_input_uses_the_supplied_soil_diffusivity() {
+        let a = 0.5;
+        let b = 0.5;
+        let (model, mut wiring) = one_node_model(a, b);
+        wiring.ground_temp_input_indices = vec![0];
+        wiring.ground_temp_input_depths_m = vec![1.5];
+        let mut env = minimal_env(20.0, -5.0);
+        // A non-zero amplitude makes the diffusivity observable: at zero
+        // amplitude every diffusivity collapses to the annual mean.
+        env.weather.ground_t_amplitude_c = 8.0;
+
+        let slow = initialize_steady_state(&model, &wiring, &env, 20.0, &[], 0.02).unwrap();
+        let fast = initialize_steady_state(&model, &wiring, &env, 20.0, &[], 0.10).unwrap();
+
+        let expected_slow = b * hares_physics::ground::kusuda_achenbach_temp(
+            1.5,
+            env.weather.day_of_year,
+            env.weather.ground_t_mean_c,
+            env.weather.ground_t_amplitude_c,
+            env.weather.ground_phase_day,
+            0.02,
+        ) / (1.0 - a);
+        assert!(
+            (slow[0] - expected_slow).abs() < 1e-12,
+            "the steady state must carry the supplied diffusivity's ground \
+             temperature: expected {expected_slow}, got {}",
+            slow[0]
+        );
+        assert_ne!(
+            slow[0].to_bits(),
+            fast[0].to_bits(),
+            "a diffusivity change must change the steady-state ground input"
+        );
+    }
+
+    /// Solver construction supplies its configured diffusivity to the
+    /// steady-state solve, not merely to the runtime ground cache.
+    #[test]
+    fn solver_construction_threads_soil_diffusivity_to_steady_state() {
+        let coupling = 0.3;
+        let wall_decay = 0.5;
+        let ground_gain = 0.2;
+        let a_d = DMatrix::from_row_slice(2, 2, &[0.0, 0.0, coupling, wall_decay]);
+        // Inputs: ground temperature and zone sensible heat. Only the free
+        // wall state receives the ground driving temperature.
+        let b_d = DMatrix::from_row_slice(2, 2, &[0.0, 0.0, ground_gain, 0.0]);
+        let model =
+            StateSpaceModel::from_discrete(a_d, b_d, DMatrix::identity(2, 2), DMatrix::zeros(2, 2))
+                .unwrap();
+        let wiring = StateSpaceWiring {
+            zone_state_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_output_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
+            ground_temp_input_indices: vec![0],
+            ground_temp_input_depths_m: vec![1.5],
+            c_zone_j_k: HashMap::from([(ZoneId(1), 1_000.0)]),
+            ..Default::default()
+        };
+        let mut env = minimal_env(20.0, -5.0);
+        env.weather.ground_t_amplitude_c = 8.0;
+
+        let solver = |diffusivity| {
+            let config = crate::ThermalSolverConfig {
+                soil_diffusivity_m2_per_day: diffusivity,
+                ..crate::ThermalSolverConfig::new(ZoneId(1))
+            };
+            crate::ThermalSolver::new(model.clone(), wiring.clone(), config, 60.0, &env, 20.0)
+                .unwrap()
+        };
+        let slow = solver(0.02);
+        let fast = solver(0.10);
+        let ground_slow = hares_physics::ground::kusuda_achenbach_temp(
+            1.5,
+            env.weather.day_of_year,
+            env.weather.ground_t_mean_c,
+            env.weather.ground_t_amplitude_c,
+            env.weather.ground_phase_day,
+            0.02,
+        );
+        let expected_slow = (coupling * 20.0 + ground_gain * ground_slow) / (1.0 - wall_decay);
+
+        assert_eq!(slow.x[0], 20.0, "the conditioned zone stays pinned");
+        assert!(
+            (slow.x[1] - expected_slow).abs() < 1e-12,
+            "the constructed steady state must use the configured diffusivity: \
+             expected {expected_slow}, got {}",
+            slow.x[1]
+        );
+        assert_ne!(
+            slow.x[1].to_bits(),
+            fast.x[1].to_bits(),
+            "the constructor must not replace the configured diffusivity with the default"
         );
     }
 
@@ -466,7 +574,15 @@ mod tests {
         let indoor = 20.0;
         let env = minimal_env(indoor, outdoor);
 
-        let x = initialize_steady_state(&model, &wiring, &env, indoor, &[ZoneId(1)]).unwrap();
+        let x = initialize_steady_state(
+            &model,
+            &wiring,
+            &env,
+            indoor,
+            &[ZoneId(1)],
+            hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+        )
+        .unwrap();
 
         assert_eq!(x.len(), 2);
         // State 0 should be pinned at indoor temp.
@@ -525,7 +641,14 @@ mod tests {
         let env = minimal_env(indoor, -5.0);
 
         // Pass ZoneId(2) as the pinned zone — it is not in zone_state_indices.
-        let result = initialize_steady_state(&model, &wiring, &env, indoor, &[ZoneId(2)]);
+        let result = initialize_steady_state(
+            &model,
+            &wiring,
+            &env,
+            indoor,
+            &[ZoneId(2)],
+            hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+        );
 
         match result {
             Err(ThermalSolverError::IndoorZoneIdNotRegistered { id, registered }) => {
@@ -570,7 +693,15 @@ mod tests {
         let indoor = 21.0;
         let env = minimal_env(indoor, -5.0);
 
-        let x = initialize_steady_state(&model, &wiring, &env, indoor, &[]).unwrap();
+        let x = initialize_steady_state(
+            &model,
+            &wiring,
+            &env,
+            indoor,
+            &[],
+            hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+        )
+        .unwrap();
 
         assert_eq!(x.len(), 2);
         for i in 0..x.len() {
@@ -676,7 +807,15 @@ mod tests {
         });
         let x = {
             let _guard = install_warn_counter(counter.clone());
-            initialize_steady_state(&model, &wiring, &env, indoor, &[]).unwrap()
+            initialize_steady_state(
+                &model,
+                &wiring,
+                &env,
+                indoor,
+                &[],
+                hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+            )
+            .unwrap()
         };
         assert_eq!(x.len(), 2);
         assert!(
@@ -729,7 +868,15 @@ mod tests {
         });
         let x = {
             let _guard = install_warn_counter(counter.clone());
-            initialize_steady_state(&model, &wiring, &env, indoor, &[ZoneId(1)]).unwrap()
+            initialize_steady_state(
+                &model,
+                &wiring,
+                &env,
+                indoor,
+                &[ZoneId(1)],
+                hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+            )
+            .unwrap()
         };
         // The fallback substitutes the uniform indoor temperature for every
         // state: both the re-inserted pinned zone and the reduced state sit
@@ -792,7 +939,15 @@ mod tests {
         });
         let x = {
             let _guard = install_warn_counter(counter.clone());
-            initialize_steady_state(&model, &wiring, &env, indoor, &[ZoneId(1)]).unwrap()
+            initialize_steady_state(
+                &model,
+                &wiring,
+                &env,
+                indoor,
+                &[ZoneId(1)],
+                hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+            )
+            .unwrap()
         };
         assert_eq!(x.as_slice(), &[21.0, 21.0]);
         assert_eq!(
@@ -841,7 +996,14 @@ mod tests {
         let indoor = 21.0;
         let env = minimal_env(indoor, -5.0);
 
-        let result = initialize_steady_state(&model, &wiring, &env, indoor, &[ZoneId(1)]);
+        let result = initialize_steady_state(
+            &model,
+            &wiring,
+            &env,
+            indoor,
+            &[ZoneId(1)],
+            hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+        );
 
         match result {
             Err(ThermalSolverError::ZoneStateIndexOutOfBounds {
@@ -899,7 +1061,14 @@ mod tests {
         let indoor = 21.0;
         let env = minimal_env(indoor, -5.0);
 
-        let result = initialize_steady_state(&model, &wiring, &env, indoor, &[ZoneId(1)]);
+        let result = initialize_steady_state(
+            &model,
+            &wiring,
+            &env,
+            indoor,
+            &[ZoneId(1)],
+            hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+        );
 
         match result {
             Err(ThermalSolverError::SingularInitialization {
@@ -956,7 +1125,14 @@ mod tests {
         let indoor = 21.0;
         let env = minimal_env(indoor, -5.0);
 
-        let result = initialize_steady_state(&model, &wiring, &env, indoor, &[ZoneId(1)]);
+        let result = initialize_steady_state(
+            &model,
+            &wiring,
+            &env,
+            indoor,
+            &[ZoneId(1)],
+            hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+        );
 
         match result {
             Err(ThermalSolverError::SingularInitialization {
@@ -1016,7 +1192,14 @@ mod tests {
             ..env
         };
 
-        let result = initialize_steady_state(&model, &wiring, &env, indoor, &[ZoneId(1)]);
+        let result = initialize_steady_state(
+            &model,
+            &wiring,
+            &env,
+            indoor,
+            &[ZoneId(1)],
+            hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+        );
 
         match result {
             Err(ThermalSolverError::ZoneNotInEnvironment {

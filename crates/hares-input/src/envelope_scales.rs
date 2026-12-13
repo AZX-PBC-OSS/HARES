@@ -14,16 +14,16 @@ pub const ENVELOPE_OVERRIDE_KEY: &str = "envelope";
 /// `opaque_r_scale` on every layer's resistance, `thermal_mass_scale` on
 /// every such layer's capacitance. The films are unscaled and the row
 /// selection reads the declared R unscaled, so no scale ever changes the
-/// selected row. Slab boundaries (the ASHRAE F-factor perimeter method)
-/// are outside both scales: their single resistor is the perimeter
-/// method's, not a construction layer's.
+/// selected row. Slab boundaries (the ISO 13370 ground model) are outside
+/// both scales: their resistance comes from the ground model, not a
+/// construction layer's.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct EnvelopeScales {
     /// Every opaque LUT or material layer's resistance multiplies by this,
     /// films unscaled; the row selection reads the declared R unscaled, so
-    /// the scale never re-selects a row. Slab boundaries (the F-factor
-    /// perimeter method) are outside the scale. Default 1.0, bounds
+    /// the scale never re-selects a row. Slab boundaries (the ISO 13370
+    /// ground model) are outside the scale. Default 1.0, bounds
     /// (0, 10].
     pub opaque_r_scale: f64,
     /// Every opaque LUT or material layer's capacitance multiplies by
@@ -90,7 +90,7 @@ impl hares_types::DescribeFields for EnvelopeScales {
                             "every opaque construction layer's resistance multiplies by \
                              this, films unscaled; the LUT row is selected on the \
                              declared R unscaled, so the scale never re-selects a row. \
-                             Slab boundaries (the F-factor perimeter method) and the \
+                             Slab boundaries (the ISO 13370 ground model) and the \
                              fenestration are outside the scale",
                         ),
                         ..Default::default()

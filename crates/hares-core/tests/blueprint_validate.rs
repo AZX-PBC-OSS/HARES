@@ -236,7 +236,7 @@ fn resolved_boundaries_carry_identity_and_layers() {
         .expect("the fixture has a slab");
     assert!(
         slab.layers.is_empty(),
-        "the F-factor slab carries no construction layer stack"
+        "the ISO 13370 slab carries no construction layer stack"
     );
     for boundary in boundaries {
         for layer in &boundary.layers {

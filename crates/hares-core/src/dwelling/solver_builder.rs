@@ -1158,6 +1158,7 @@ pub(crate) fn build_default_solvers(
     let indoor = indoor_zone(building, env)?;
     let mut thermal_cfg = ThermalSolverConfig {
         interior_lwr_method,
+        soil_diffusivity_m2_per_day: building.soil_diffusivity_m2_per_day,
         ..ThermalSolverConfig::new(indoor.id)
     };
     for (zone_idx, zone) in env.zones.iter().enumerate() {
@@ -1421,12 +1422,19 @@ pub(crate) fn build_default_solvers(
                         radiation_frac,
                         category: cat,
                     });
-            } else if sb.is_conditioned_interior
-                || (sb.is_exterior && cat == BoundaryCategory::Window)
-            {
-                // Boundary without RC interior node -- use steady-state UA diagnostic.
-                let diag_bd = diag_by_idx.get(&sb.surface_idx);
-                if let Some(d) = diag_bd {
+            } else if let Some(d) = diag_by_idx.get(&sb.surface_idx) {
+                // A boundary without an RC interior node: a conditioned
+                // boundary (a window or fallback-R surface), or an
+                // unconditioned ground-coupled surface such as a massless
+                // dirt crawlspace floor. The ground case keeps the floor's
+                // conduction to the ground node visible as a steady-state
+                // diagnostic even though it has no capacitor of its own.
+                let is_unconditioned_ground =
+                    matches!(d.exterior_target, ExteriorTarget::Ground) && d.n_rc_nodes == 0;
+                if sb.is_conditioned_interior
+                    || (sb.is_exterior && cat == BoundaryCategory::Window)
+                    || is_unconditioned_ground
+                {
                     let driving_temp = match d.exterior_target {
                         ExteriorTarget::Ground => DrivingTemp::Ground {
                             depth_m: d.foundation_depth_m,
@@ -1436,6 +1444,7 @@ pub(crate) fn build_default_solvers(
                     thermal_cfg
                         .boundary_diagnostics
                         .push(BoundaryDiagnosticInfo::SteadyState {
+                            zone_id: sb.zone_id,
                             ua_w_k: d.ua_w_per_k,
                             driving_temp,
                             category: cat,
@@ -2295,6 +2304,8 @@ mod tests {
             temperature_capacitance_multiplier: 7.0,
             hvac_deadband_c: None,
             climate_zone_iecc: None,
+            soil_conductivity_w_m_k: hares_physics::ground::DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             unavailable_periods: Vec::new(),
             details_xml: hares_input::hpxml::building::XmlNode {
                 name: "root".into(),
@@ -2322,6 +2333,192 @@ mod tests {
             })
             .collect();
         env
+    }
+
+    /// A programmatic massless dirt crawlspace floor slab, buried 0.6 m.
+    fn dirt_floor_boundary() -> Boundary {
+        Boundary {
+            id: "crawlspace-floor".to_string(),
+            boundary_type: BoundaryType::Slab,
+            area_m2: 60.0,
+            azimuth_deg: None,
+            assembly_r_value_m2_k_w: None,
+            r_value_layers_m2_k_w: Vec::new(),
+            interior_zone: Some(ZoneType::Foundation),
+            exterior_zone: Some(ZoneType::Ground),
+            material_layers: Vec::new(),
+            framing_factor: None,
+            construction_type: None,
+            finish_type: None,
+            insulation_details: None,
+            has_radiant_barrier: false,
+            solar_absorptance: None,
+            emittance: None,
+            tilt_deg: Some(180.0),
+            lut_boundary_name: None,
+            partition_finish: None,
+            floor_or_ceiling: None,
+            perimeter_m: Some(32.0),
+            perimeter_insulation_r_m2_k_w: None,
+            foundation_depth_m: Some(0.6),
+            slab_spec: Some(hares_input::hpxml::SlabThermalSpec {
+                burial_depth_m: 0.6,
+                exposed_perimeter_m: 32.0,
+                thickness_m: 0.0,
+                carpet_fraction: 0.0,
+                carpet_r_m2_k_w: 0.0,
+                perimeter_insulation_r_m2_k_w: 0.0,
+                perimeter_insulation_depth_m: 0.0,
+                under_slab_insulation_r_m2_k_w: 0.0,
+                under_slab_insulation_width_m: 0.0,
+                under_slab_insulation_spans_entire_slab: false,
+                exterior_horizontal_insulation_r_m2_k_w: 0.0,
+                exterior_horizontal_insulation_width_m: 0.0,
+                wall_thickness_m: 0.30,
+            }),
+            subsurface_area_m2: 0.0,
+        }
+    }
+
+    /// The site's soil diffusivity reaches the thermal solver config, and an
+    /// unconditioned ground-coupled dirt floor (no RC interior node) emits a
+    /// `SteadyState` diagnostic driven by the equivalent ground depth, so its
+    /// conduction stays visible instead of dropping out of the diagnostics.
+    #[test]
+    fn unconditioned_dirt_floor_emits_a_ground_steady_state_diagnostic() {
+        use hares_envelope::thermal_solver::{BoundaryDiagnosticInfo, DrivingTemp};
+
+        let mut building = building_with_zones(vec![
+            zone_of_type(ZoneType::Conditioned),
+            zone_of_type(ZoneType::Foundation),
+        ]);
+        building.zones[1].hpxml_location = Some("crawlspace - vented".to_string());
+        building.zones[1].ventilation_sla = Some(0.0003);
+        building.zones[1].height_m = Some(1.0);
+        building.boundaries = vec![dirt_floor_boundary()];
+        building.soil_diffusivity_m2_per_day = 0.07;
+        let env = env_with_zone_temps(&[21.0, 12.0]);
+        let sim_config = hares_input::SimulationConfig::from_toml(
+            "start_time = \"2026-01-01T12:00:00Z\"\n\
+             duration = 3600\n\
+             time_res = 60\n\
+             warmup = \"disabled\"\n",
+        )
+        .expect("the solver config parses");
+        let weather_avgs = super::WeatherAverages {
+            avg_wind_m_s: 2.0,
+            avg_ambient_c: 10.0,
+            avg_ground_c: 12.0,
+            wsf: Some(0.3),
+        };
+        let mut warnings = crate::dwelling::WarningLog::new();
+        let bundle = super::build_default_solvers(
+            &env,
+            &sim_config,
+            super::SolverInputs {
+                building: &building,
+                defaults: &hares_input::DefaultsStore::empty(),
+                weather_avgs: &weather_avgs,
+                equipment_specs: &[],
+                overrides: None,
+                site_elevation_m: 0.0,
+                envelope_scales: &hares_input::EnvelopeScales::default(),
+                interior_lwr_method: hares_envelope::InteriorLwrMethod::StarMesh,
+            },
+            &mut warnings,
+        )
+        .expect("the dirt-floor dwelling assembles");
+
+        assert_eq!(
+            bundle.thermal.config().soil_diffusivity_m2_per_day,
+            0.07,
+            "the site's soil diffusivity reaches the thermal solver config"
+        );
+        let resolved_floor = &bundle.resolved_envelope.boundaries[0];
+        assert!(
+            resolved_floor.r_effective_m2k_w > 0.0,
+            "the ISO ground model reports a positive total resistance"
+        );
+        let ua_w_per_k = resolved_floor.area_m2 / resolved_floor.r_effective_m2k_w;
+        // The dirt floor is massless: the envelope reports no RC node.
+        #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+        {
+            let floor_diag = bundle
+                .envelope_diagnostics
+                .boundaries
+                .iter()
+                .find(|d| d.boundary_idx == 0)
+                .expect("the dirt floor has an envelope diagnostic");
+            assert_eq!(floor_diag.n_rc_nodes, 0, "the dirt floor is massless");
+            assert!(
+                floor_diag.r_total_m2_k_w > 0.0,
+                "the ISO ground model reports a positive total resistance"
+            );
+            assert_eq!(
+                floor_diag.ua_w_per_k.to_bits(),
+                ua_w_per_k.to_bits(),
+                "diagnostic UA matches resolved envelope area / R"
+            );
+        }
+        // The solver carries a ground-driven SteadyState diagnostic for it.
+        let ground_depths: Vec<f64> = bundle
+            .thermal
+            .config()
+            .boundary_diagnostics
+            .iter()
+            .filter_map(|d| match d {
+                BoundaryDiagnosticInfo::SteadyState {
+                    driving_temp: DrivingTemp::Ground { depth_m },
+                    ..
+                } => Some(*depth_m),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ground_depths.len(),
+            1,
+            "the unconditioned dirt floor emits exactly one ground steady-state diagnostic"
+        );
+        assert!(
+            ground_depths[0] > 0.0,
+            "the ground depth is the ISO equivalent Kusuda depth"
+        );
+
+        // The flux uses the crawlspace air, not the conditioned zone's air.
+        // With only this floor in the component ledger, the expected gain is
+        // its diagnostic UA times ground minus the crawlspace's solved air.
+        use hares_types::{DomainSolver, DomainUpdate, PortSlots, ThermalAccumulator};
+        let mut thermal = bundle.thermal;
+        let ports = PortSlots {
+            thermal: env
+                .zones
+                .iter()
+                .map(|zone| ThermalAccumulator::new(zone.id))
+                .collect(),
+            ..Default::default()
+        };
+        let mut update = DomainUpdate::empty(hares_types::THERMAL);
+        thermal
+            .resolve(
+                &ports,
+                &env,
+                std::time::Duration::from_secs(60),
+                &mut update,
+            )
+            .expect("the two-zone dwelling steps");
+        let crawlspace_temp_c = update
+            .zone_temperatures_c
+            .iter()
+            .find(|(zone, _)| *zone == ZoneId(2))
+            .map(|(_, temp)| *temp)
+            .expect("the crawlspace has a solved temperature");
+        let expected_floor_w =
+            ua_w_per_k * (thermal.component_gains().driving_ground_temp_c - crawlspace_temp_c);
+        assert!(
+            (thermal.component_gains().floor_heat_gain_w - expected_floor_w).abs() < 1e-9,
+            "the dirt-floor flux must use crawlspace air {crawlspace_temp_c} C, not conditioned air: got {} W, expected {expected_floor_w} W",
+            thermal.component_gains().floor_heat_gain_w
+        );
     }
 
     /// The thermal solver's indoor zone is the conditioned zone, found by
@@ -2745,6 +2942,7 @@ mod tests {
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: None,
+            slab_spec: None,
             subsurface_area_m2: 0.0,
         }
     }
@@ -2798,6 +2996,7 @@ mod tests {
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: None,
+            slab_spec: None,
             subsurface_area_m2: 0.0,
         };
         assert_eq!(
@@ -2835,6 +3034,7 @@ mod tests {
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: None,
+            slab_spec: None,
             subsurface_area_m2: 0.0,
         };
         assert_eq!(
@@ -2900,6 +3100,7 @@ mod tests {
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: None,
+            slab_spec: None,
             subsurface_area_m2: 0.0,
         };
         assert_eq!(
@@ -3553,6 +3754,7 @@ mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                slab_spec: None,
                 subsurface_area_m2: 0.0,
             }],
             windows: vec![],
@@ -3584,6 +3786,8 @@ mod tests {
             temperature_capacitance_multiplier: 7.0,
             hvac_deadband_c: None,
             climate_zone_iecc: None,
+            soil_conductivity_w_m_k: hares_physics::ground::DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             unavailable_periods: Vec::new(),
             details_xml: hares_input::hpxml::building::XmlNode {
                 name: String::new(),
@@ -3609,6 +3813,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: 0.9,
             foundation_depth_m: 0.0,
+            reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
         }];
@@ -3779,6 +3984,7 @@ mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                slab_spec: None,
                 subsurface_area_m2: 0.0,
             }],
             windows: vec![],
@@ -3810,6 +4016,8 @@ mod tests {
             temperature_capacitance_multiplier: 7.0,
             hvac_deadband_c: None,
             climate_zone_iecc: None,
+            soil_conductivity_w_m_k: hares_physics::ground::DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             unavailable_periods: Vec::new(),
             details_xml: hares_input::hpxml::building::XmlNode {
                 name: String::new(),
@@ -3835,6 +4043,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: 0.9,
             foundation_depth_m: 0.0,
+            reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
         }];
@@ -4033,6 +4242,7 @@ mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                slab_spec: None,
                 subsurface_area_m2: 0.0,
             }],
             windows: vec![],
@@ -4064,6 +4274,8 @@ mod tests {
             temperature_capacitance_multiplier: 7.0,
             hvac_deadband_c: None,
             climate_zone_iecc: None,
+            soil_conductivity_w_m_k: hares_physics::ground::DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             unavailable_periods: Vec::new(),
             details_xml: hares_input::hpxml::building::XmlNode {
                 name: String::new(),
@@ -4091,6 +4303,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: 0.9,
             foundation_depth_m: 0.0,
+            reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
         }];
@@ -4349,6 +4562,7 @@ occupancy = 1.0
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                slab_spec: None,
                 subsurface_area_m2: 0.0,
             }],
             windows: vec![],
@@ -4393,6 +4607,8 @@ occupancy = 1.0
             temperature_capacitance_multiplier: 7.0,
             hvac_deadband_c: None,
             climate_zone_iecc: None,
+            soil_conductivity_w_m_k: hares_physics::ground::DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             unavailable_periods: Vec::new(),
             details_xml: hares_input::hpxml::building::XmlNode {
                 name: String::new(),
@@ -4422,6 +4638,7 @@ occupancy = 1.0
             framing_factor: None,
             interior_emissivity: 0.84,
             foundation_depth_m: 0.0,
+            reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
         }];
@@ -4657,6 +4874,7 @@ occupancy = 1.0
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                slab_spec: None,
                 subsurface_area_m2: 0.0,
             }],
             windows: vec![Window {
@@ -4701,6 +4919,8 @@ occupancy = 1.0
             temperature_capacitance_multiplier: 7.0,
             hvac_deadband_c: None,
             climate_zone_iecc: None,
+            soil_conductivity_w_m_k: hares_physics::ground::DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             unavailable_periods: Vec::new(),
             details_xml: hares_input::hpxml::building::XmlNode {
                 name: String::new(),
@@ -4733,6 +4953,7 @@ occupancy = 1.0
             framing_factor: None,
             interior_emissivity: 0.84,
             foundation_depth_m: 0.0,
+            reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
         }];
@@ -4943,6 +5164,7 @@ occupancy = 1.0
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                slab_spec: None,
                 subsurface_area_m2: 0.0,
             }],
             windows: vec![Window {
@@ -4987,6 +5209,8 @@ occupancy = 1.0
             temperature_capacitance_multiplier: 7.0,
             hvac_deadband_c: None,
             climate_zone_iecc: None,
+            soil_conductivity_w_m_k: hares_physics::ground::DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             unavailable_periods: Vec::new(),
             details_xml: hares_input::hpxml::building::XmlNode {
                 name: String::new(),
@@ -5219,6 +5443,7 @@ occupancy = 1.0
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                slab_spec: None,
                 subsurface_area_m2: 0.0,
             }],
             windows: vec![Window {
@@ -5263,6 +5488,8 @@ occupancy = 1.0
             temperature_capacitance_multiplier: 7.0,
             hvac_deadband_c: None,
             climate_zone_iecc: None,
+            soil_conductivity_w_m_k: hares_physics::ground::DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             unavailable_periods: Vec::new(),
             details_xml: hares_input::hpxml::building::XmlNode {
                 name: String::new(),

@@ -1485,6 +1485,7 @@ mod tests {
 
         // Case 2: NaN open_fraction with closed comfort gate.
         let bad_fraction_config = ThermalSolverConfig {
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             natural_ventilation: Some(NaturalVentilationConfig {
                 open_fraction: f64::NAN,
                 ..NaturalVentilationConfig::from_window_area(1.0)

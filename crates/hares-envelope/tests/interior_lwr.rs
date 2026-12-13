@@ -389,6 +389,7 @@ fn lwr_zone_without_scriptf_must_error_at_construction() {
     };
 
     let config = ThermalSolverConfig {
+        soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
         indoor_zone_id: ZoneId(1),
         window_properties: HashMap::new(),
         window_zone_ids: HashMap::new(),
@@ -597,6 +598,7 @@ fn interior_lwr_converges_by_flux_residual_within_iter_budget() {
     lwr_zone.compute_scriptf();
 
     let config = ThermalSolverConfig {
+        soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
         indoor_zone_id: ZoneId(1),
         window_properties: HashMap::new(),
         window_zone_ids: HashMap::new(),

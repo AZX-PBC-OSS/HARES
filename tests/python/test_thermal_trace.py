@@ -348,8 +348,8 @@ def test_output_columns_present(
 # inclusive) hold each measured pair so the reasons cannot go stale.
 # ---------------------------------------------------------------------------
 
-TRACE_WORST_6H_C = 1.8920
-TRACE_MEAN_48H_C = 0.3815
+TRACE_WORST_6H_C = 2.1993
+TRACE_MEAN_48H_C = 0.4161
 TRACE_HEATING_OCHRE_KWH = 47.052
 # OVERNIGHT_WORST_C updated by the opaque-R precedence row (the
 # numeric-fixes ledger's opaque-R precedence entry, 2026-10-16): the declared
@@ -412,9 +412,18 @@ TRACE_HEATING_OCHRE_KWH = 47.052
 # the larger duct loss re-couples the zone (the OCHRE side is the vendor's
 # own, unmoved at 47.052 kWh; the zone-temperature records held inside
 # their 2 percent bounds).
-TRACE_HEATING_HARES_KWH = 39.2108
-OVERNIGHT_WORST_C = 0.7844
-OVERNIGHT_MEAN_C = 0.3481
+# Re-captured 2026-12-13 for the slab floor's ISO 13370 ground model (the
+# legacy F-factor plus convection-film path replaced, so the floor's ground
+# conductance drops and the zone draws less heating): the 48 h heating fell
+# 39.2108 to 31.0806 kWh, the worst-6 h divergence 1.8920 to 2.1993 C, the
+# 48 h mean 0.3815 to 0.4161 C, the worst overnight divergence 0.7844 to
+# 1.0007 C and the overnight mean 0.3481 to 0.4127 C (OCHRE's own 47.052
+# kWh unchanged). The floor model is the divergence's new leading term:
+# OCHRE's geometry-independent material-R floor and the ISO 13370 floor
+# respond differently (DIVERGENCES D-043).
+TRACE_HEATING_HARES_KWH = 31.0806
+OVERNIGHT_WORST_C = 1.0007
+OVERNIGHT_MEAN_C = 0.4127
 SOLAR_MEAN_RATIO = 0.9885
 SOLAR_WORST_REL_ERR = 0.0918
 

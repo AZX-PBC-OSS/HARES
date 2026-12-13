@@ -18,6 +18,7 @@ use hares_physics::units as conv;
 
 use super::HpxmlError;
 use super::ParseError;
+use super::SlabThermalSpec;
 use super::elements::*;
 use super::partition_wall_mass::{PartitionWallFinish, parse_partition_wall_mass};
 use super::xml_helpers::{element_id, xs_boolean};
@@ -175,26 +176,40 @@ pub struct Boundary {
     ///
     /// Parsed from HPXML `<Slab>/<ExposedPerimeter>` (HPXML 4.x) or
     /// `<Slab>/<Perimeter>` (HPXML 3.x), in feet; converted to meters via
-    /// `ValueKind::Length`. When absent, derived from `4 × sqrt(area_m2)` as a
-    /// square-plan approximation. Required for the ASHRAE F-factor perimeter
-    /// heat loss method.
+    /// `ValueKind::Length`. `None` when the document declares none; the
+    /// square-plan approximation `4 × sqrt(area_m2)` lives in the slab's
+    /// [`slab_spec`](Self::slab_spec). Read by the programmatic/synthetic
+    /// slab path when no [`slab_spec`](Self::slab_spec) is present.
     pub perimeter_m: Option<f64>,
     /// Perimeter insulation nominal R-value [m²·K/W] (SI) for slab boundaries.
     ///
     /// Parsed from HPXML `<Slab>/<PerimeterInsulation>/<Layer>/<NominalRValue>`
-    /// (converted from IP ft²·°F·h/Btu). Used to select the ASHRAE F2 perimeter
-    /// heat loss coefficient via [`hares_physics::ground::f2_coefficient`].
+    /// (converted from IP ft²·°F·h/Btu); `None` when the document declares
+    /// none. Read by the programmatic/synthetic slab path (as a whole-slab
+    /// layer) when no [`slab_spec`](Self::slab_spec) is present; the parsed
+    /// spec's `perimeter_insulation_r_m2_k_w` is what the ISO 13370 ground
+    /// model reads.
     pub perimeter_insulation_r_m2_k_w: Option<f64>,
-    /// Foundation depth below grade (m) for ground temperature calculations.
+    /// Foundation depth below grade (m).
     ///
     /// For foundation walls: the centroid depth of the below-grade portion
-    /// (typically `DepthBelowGrade / 2.0`). For slabs: the depth below grade
-    /// of the adjacent foundation wall (i.e., `DepthBelowGrade`).
-    ///
-    /// This depth is used by the Kusuda-Achenbach ground temperature model
-    /// in the thermal solver for `DrivingTemp::Ground` boundaries.
+    /// (typically `DepthBelowGrade / 2.0`), passed directly to the
+    /// Kusuda-Achenbach ground temperature model for `DrivingTemp::Ground`
+    /// boundaries. For parsed slabs: the resolved burial depth from the
+    /// connected ground-coupled foundation walls' weighted mean or the slab's
+    /// own `<DepthBelowGrade>` (see [`SlabThermalSpec`]); assembly
+    /// (`convert_building_boundaries`) drives Kusuda-Achenbach with the
+    /// ISO 13370 equivalent depth `z_eq` instead of this burial depth.
     /// `None` for above-grade boundaries. Populated during HPXML post-processing.
     pub foundation_depth_m: Option<f64>,
+    /// The complete SI thermal spec of a slab boundary, populated only for
+    /// [`BoundaryType::Slab`]. It carries the space-matched burial depth and
+    /// connected foundation wall thickness resolved from the slab's own
+    /// `<Slab>` node and the `<FoundationWall>`s that share its space, plus
+    /// the thickness, carpet and insulation properties the slab ground model
+    /// reads. `None` for every non-slab boundary and for programmatically
+    /// built slab boundaries, which derive their spec from the flat fields.
+    pub slab_spec: Option<SlabThermalSpec>,
     /// Gross subsurface area (m²) deducted from this boundary's `area_m2`:
     /// the attached window and door areas on an exterior wall, capped at the
     /// wall's declared area (a subsurface total larger than its parent is a
@@ -373,6 +388,15 @@ pub struct Building {
     /// the HPXML has none, the zone OS-HPXML derives from the weather
     /// station (`climate_zone::apply_climate_zone_default`).
     pub climate_zone_iecc: Option<String>,
+    /// Site soil thermal conductivity [W/(m*K)] from
+    /// `<Site><Soil><Conductivity>` (preferred) or
+    /// `<Site><extension><GroundConductivity>`, defaulting to
+    /// [`hares_physics::ground::DEFAULT_SOIL_CONDUCTIVITY_W_M_K`].
+    pub soil_conductivity_w_m_k: f64,
+    /// Site soil thermal diffusivity [m^2/day] from
+    /// `<Site><Soil><extension><Diffusivity>`, defaulting to
+    /// [`hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY`].
+    pub soil_diffusivity_m2_per_day: f64,
     /// Raw HPXML parse tree retained for downstream consumers that still read
     /// fields which have not been promoted to typed members on `Building`.
     pub details_xml: XmlNode,
@@ -880,6 +904,7 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
         .ok_or_else(|| HpxmlError::Parse("missing BuildingSummary".into()))?;
 
     let site = extract_site(root)?;
+    let site_soil = super::site_soil::extract_site_soil(root)?;
 
     // The strictly scoped `Systems/HVAC` read: malformed capacities or
     // efficiency units fail the parse here, and the `Building` projections
@@ -1193,73 +1218,70 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
     // Post-process foundation wall boundaries: override construction_type with
     // foundation_name, apply insulation details and area scaling.
     // OCHRE hpxml.py:408-410: boundaries["Foundation Wall"]["Construction Type"] = foundation_name
-    let mut foundation_depth_m: Option<f64> = None;
-    for bd in &mut boundaries {
-        if bd.boundary_type == BoundaryType::FoundationWall {
+    // `parse_boundaries` emits one boundary per node in document order, so the
+    // zip preserves the association even when a node has no SystemIdentifier.
+    if let Some(walls_group) = details.path(&[&ENCLOSURE, &FOUNDATION_WALLS]) {
+        for (bd, wall_node) in boundaries
+            .iter_mut()
+            .filter(|bd| bd.boundary_type == BoundaryType::FoundationWall)
+            .zip(walls_group.children_named(&FOUNDATION_WALL))
+        {
             if let Some(ref fnd_name) = foundation_name {
                 bd.construction_type = Some(fnd_name.clone());
             }
             let (insulation, area_scale, depth_below_grade) =
-                extract_foundation_wall_insulation(details, &bd.id)?;
+                extract_foundation_wall_insulation(wall_node)?;
             bd.insulation_details = insulation;
             bd.area_m2 *= area_scale;
-            if foundation_depth_m.is_none() && depth_below_grade > 0.0 {
-                foundation_depth_m = Some(depth_below_grade);
-            }
             bd.foundation_depth_m = Some(depth_below_grade / 2.0);
         }
     }
 
-    // Post-process slab boundaries: extract insulation details from PerimeterInsulation
-    // and UnderSlabInsulation elements, and parse perimeter geometry for the ASHRAE
-    // F-factor perimeter heat loss method.
+    // Post-process slab boundaries: resolve each slab's complete SI thermal
+    // spec from its own <Slab> node and the connected <FoundationWall>s that
+    // share its space, and keep the flat perimeter fields that programmatic
+    // builders without a thermal spec still read.
     //
     // OCHRE envelope.py:462-485 for insulation details.
-    // ASHRAE HoF 2021 Ch. 17 for F-factor perimeter method.
+    // OpenStudio-HPXML Slab.connected_foundation_walls and
+    // Defaults.apply_slabs for the depth and wall-thickness precedence.
+    let foundation_wall_geometries =
+        super::slab_thermal::collect_foundation_wall_geometries(details)?;
     if let Some(slabs_group) = details.path(&[&ENCLOSURE, &SLABS]) {
-        for bd in &mut boundaries {
-            if bd.boundary_type == BoundaryType::Slab {
-                // The slab interface is at the base of the foundation wall
-                // (top of slab ≈ bottom of wall). Propagate from the first
-                // foundation wall's `DepthBelowGrade`.
-                if bd.foundation_depth_m.is_none() {
-                    // Fall back to foundation wall depth, or the EPW reference
-                    // depth for building surface ground contact (0.5 m) if
-                    // no foundation wall exists. Depth=0 evaluates Kusuda-
-                    // Achenbach at the ground surface, tracking outdoor air
-                    // with no seasonal damping — physically incorrect for a
-                    // slab-on-grade.
-                    bd.foundation_depth_m = foundation_depth_m
-                        .or(Some(hares_physics::ground::DEFAULT_SLAB_GROUND_DEPTH_M));
-                }
-
-                if let Some(slab_node) = slabs_group.children_named(&SLAB).find(|n| {
-                    n.child(&SYSTEM_IDENTIFIER)
-                        .and_then(|si| si.attrs.get("id"))
-                        .map(|id| id == &bd.id)
-                        .unwrap_or(false)
-                }) {
-                    bd.insulation_details = extract_slab_insulation(slab_node)?;
-
-                    // Parse exposed perimeter length for F-factor method.
-                    // HPXML 4.x <ExposedPerimeter> and 3.x <Perimeter>, in feet;
-                    // convert to meters via ValueKind::Length.
-                    bd.perimeter_m = parse_value_with_units(
-                        slab_node
-                            .child(&EXPOSED_PERIMETER)
-                            .or_else(|| slab_node.child(&PERIMETER)),
-                        ValueKind::Length,
-                    )?;
-
-                    // Parse perimeter insulation R-value for F2 coefficient selection.
-                    // HPXML NominalRValue is in IP ft²·°F·h/Btu; convert to SI m²·K/W
-                    // via ValueKind::RValue.
-                    bd.perimeter_insulation_r_m2_k_w = parse_value_with_units(
-                        slab_node.path(&[&PERIMETER_INSULATION, &LAYER, &NOMINAL_R_VALUE]),
-                        ValueKind::RValue,
-                    )?;
-                }
-            }
+        // As above, the parser's document-order emission is the association;
+        // an ID is not required and cannot select the wrong duplicate ID.
+        for (bd, slab_node) in boundaries
+            .iter_mut()
+            .filter(|bd| bd.boundary_type == BoundaryType::Slab)
+            .zip(slabs_group.children_named(&SLAB))
+        {
+            bd.insulation_details = extract_slab_insulation(slab_node)?;
+            // The flat fields keep the document's declared values (an absent
+            // perimeter stays `None`) for programmatic builders without a
+            // thermal spec; the spec below carries the resolved values the
+            // slab ground model reads.
+            bd.perimeter_m = parse_value_with_units(
+                slab_node
+                    .child(&EXPOSED_PERIMETER)
+                    .or_else(|| slab_node.child(&PERIMETER)),
+                ValueKind::Length,
+            )?;
+            bd.perimeter_insulation_r_m2_k_w = parse_value_with_units(
+                slab_node.path(&[&PERIMETER_INSULATION, &LAYER, &NOMINAL_R_VALUE]),
+                ValueKind::RValue,
+            )?;
+            let interior_adjacent_to = slab_node
+                .child(&INTERIOR_ADJACENT_TO)
+                .map(|node| node.text.trim().to_string())
+                .unwrap_or_default();
+            let spec = super::slab_thermal::resolve_slab_thermal_spec(
+                slab_node,
+                &interior_adjacent_to,
+                bd.area_m2,
+                &foundation_wall_geometries,
+            )?;
+            bd.foundation_depth_m = Some(spec.burial_depth_m);
+            bd.slab_spec = Some(spec);
         }
     }
 
@@ -1386,6 +1408,7 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                slab_spec: None,
                 subsurface_area_m2: 0.0,
             });
         }
@@ -1449,6 +1472,7 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
                     perimeter_m: None,
                     perimeter_insulation_r_m2_k_w: None,
                     foundation_depth_m: None,
+                    slab_spec: None,
                     subsurface_area_m2: 0.0,
                 });
             }
@@ -1632,6 +1656,8 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
             .path(&[&CLIMATEAND_RISK_ZONES, &CLIMATE_ZONE_IECC])
             .and_then(|iecc| super::xml_helpers::child_text(iecc, &CLIMATE_ZONE))
             .filter(|zone| !zone.is_empty()),
+        soil_conductivity_w_m_k: site_soil.conductivity_w_m_k,
+        soil_diffusivity_m2_per_day: site_soil.diffusivity_m2_per_day,
         unavailable_periods: crate::unavailable_periods::parse_unavailable_periods(root)?,
         eri_calculation_version: root
             .path(&[&SOFTWARE_INFO, &EXTENSION, &ERI_CALCULATION, &VERSION])
@@ -2070,6 +2096,7 @@ fn parse_windows(
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: None,
+            slab_spec: None,
             subsurface_area_m2: 0.0,
         });
     }
@@ -2353,6 +2380,7 @@ fn parse_skylights(
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: None,
+            slab_spec: None,
             subsurface_area_m2: 0.0,
         });
     }
@@ -2674,6 +2702,7 @@ fn parse_boundary(
         perimeter_m: None,
         perimeter_insulation_r_m2_k_w: None,
         foundation_depth_m: None,
+        slab_spec: None,
         subsurface_area_m2: 0.0,
     })
 }
@@ -3024,42 +3053,22 @@ fn infer_exterior_zone(boundary_type: &BoundaryType) -> Option<ZoneType> {
 /// Returns `(insulation_details, area_scale, depth_below_grade_m)`.
 /// `depth_below_grade_m` defaults to the wall height when absent from HPXML.
 ///
-/// `details` is the BuildingDetails node; `wall_id` identifies which FoundationWall.
+/// `node` is the FoundationWall associated with the boundary in document order.
 fn extract_foundation_wall_insulation(
-    details: &XmlNode,
-    wall_id: &str,
+    node: &XmlNode,
 ) -> Result<(Option<String>, f64, f64), HpxmlError> {
-    // Find the FoundationWall element matching this boundary's ID.
-    let wall_node = details
-        .path(&[&ENCLOSURE, &FOUNDATION_WALLS])
-        .and_then(|group| {
-            group.children_named(&FOUNDATION_WALL).find(|n| {
-                n.child(&SYSTEM_IDENTIFIER)
-                    .and_then(|si| si.attrs.get("id"))
-                    .map(|id| id == wall_id)
-                    .unwrap_or(false)
-            })
-        });
-    let Some(node) = wall_node else {
-        return Ok((Some("Uninsulated".to_string()), 1.0, 0.0));
-    };
-
-    // Area scaling: depth_below_grade / height.
-    let height = parse_value_with_units(node.child(&HEIGHT), ValueKind::Length)?;
-    let height_for_scale = height.unwrap_or(1.0);
-    let depth_below_grade =
-        parse_value_with_units(node.child(&DEPTH_BELOW_GRADE), ValueKind::Length)?
-            .unwrap_or(height_for_scale);
-    let area_scale = if let Some(height_m) = height {
-        if height_m > 0.0 && (depth_below_grade - height_m).abs() > 0.01 {
-            (depth_below_grade / height_m).clamp(0.0, 1.0)
+    // The shared geometry parse validates the burial depth and applies the
+    // one-foot missing-height default; the area scales by the below-grade
+    // fraction of the wall.
+    let geometry = super::slab_thermal::FoundationWallGeometry::parse(node)?;
+    let height_for_scale = geometry.effective_height_m;
+    let depth_below_grade = geometry.depth_below_grade_m;
+    let area_scale =
+        if height_for_scale > 0.0 && (depth_below_grade - height_for_scale).abs() > 0.01 {
+            (depth_below_grade / height_for_scale).clamp(0.0, 1.0)
         } else {
             1.0
-        }
-    } else {
-        1.0
-    };
-    let height_m = height.filter(|h| *h > 0.0);
+        };
 
     // Sum nominal R-values from insulation layers.
     // Read raw IP values (no unit conversion) for the LUT insulation details string,
@@ -3099,7 +3108,7 @@ fn extract_foundation_wall_insulation(
             .unwrap_or(height_for_scale);
 
         let r_int = r_ip.round() as i32;
-        if insulation_height > 0.0 && height_m.is_some_and(|h| insulation_height <= h / 2.0) {
+        if insulation_height > 0.0 && insulation_height <= height_for_scale / 2.0 {
             format!("Half R{r_int}")
         } else {
             format!("R{r_int}")
@@ -6165,6 +6174,53 @@ mod tests {
         );
     }
 
+    /// A missing wall height defaults to one foot for the below-grade area
+    /// ratio as well as for depth validation.
+    #[test]
+    fn foundation_wall_missing_height_scales_area_by_default_height() {
+        let xml = SAMPLE_XML.replace(
+            "<FoundationWall>\n            <SystemIdentifier id=\"FoundationWall1\"/>\n            <InteriorAdjacentTo>basement - conditioned</InteriorAdjacentTo>\n            <ExteriorAdjacentTo>ground</ExteriorAdjacentTo>\n            <Area units=\"ft2\">60</Area>\n          </FoundationWall>",
+            "<FoundationWall>\n            <SystemIdentifier id=\"FoundationWall1\"/>\n            <InteriorAdjacentTo>basement - conditioned</InteriorAdjacentTo>\n            <ExteriorAdjacentTo>ground</ExteriorAdjacentTo>\n            <Area units=\"ft2\">60</Area>\n            <DepthBelowGrade units=\"ft\">0.5</DepthBelowGrade>\n          </FoundationWall>",
+        );
+        let building =
+            parse_building(&xml).expect("the one-foot default accepts a half-foot depth");
+        let wall = building
+            .boundaries
+            .iter()
+            .find(|boundary| boundary.boundary_type == BoundaryType::FoundationWall)
+            .expect("foundation wall expected");
+
+        let declared_area_m2 = 60.0 * 0.092_903_04;
+        assert!(
+            (wall.area_m2 - declared_area_m2 * 0.5).abs() < 1e-9,
+            "a half-foot burial in the defaulted one-foot wall keeps half the area: got {}, expected {}",
+            wall.area_m2,
+            declared_area_m2 * 0.5
+        );
+        assert!(
+            (wall.foundation_depth_m.unwrap_or(0.0) - 0.25 * 0.3048).abs() < 1e-12,
+            "the ground temperature uses the below-grade centroid"
+        );
+    }
+
+    /// Insulation covering half of the defaulted one-foot wall is half-wall
+    /// insulation, just as it is when the height is declared explicitly.
+    #[test]
+    fn foundation_wall_missing_height_classifies_half_wall_insulation() {
+        let xml = SAMPLE_XML.replace(
+            "<FoundationWall>\n            <SystemIdentifier id=\"FoundationWall1\"/>\n            <InteriorAdjacentTo>basement - conditioned</InteriorAdjacentTo>\n            <ExteriorAdjacentTo>ground</ExteriorAdjacentTo>\n            <Area units=\"ft2\">60</Area>\n          </FoundationWall>",
+            "<FoundationWall>\n            <SystemIdentifier id=\"FoundationWall1\"/>\n            <InteriorAdjacentTo>basement - conditioned</InteriorAdjacentTo>\n            <ExteriorAdjacentTo>ground</ExteriorAdjacentTo>\n            <Area units=\"ft2\">60</Area>\n            <DepthBelowGrade units=\"ft\">0.5</DepthBelowGrade>\n            <Insulation><Layer><NominalRValue>10</NominalRValue>\n              <DistanceToTopOfInsulation units=\"ft\">0</DistanceToTopOfInsulation>\n              <DistanceToBottomOfInsulation units=\"ft\">0.5</DistanceToBottomOfInsulation>\n            </Layer></Insulation>\n          </FoundationWall>",
+        );
+        let building = parse_building(&xml).expect("the one-foot default accepts the wall");
+        let wall = building
+            .boundaries
+            .iter()
+            .find(|boundary| boundary.boundary_type == BoundaryType::FoundationWall)
+            .expect("foundation wall expected");
+
+        assert_eq!(wall.insulation_details.as_deref(), Some("Half R10"));
+    }
+
     /// The foundation is as tall as its tallest foundation wall, not its
     /// first, and its volume is the slab area times that height
     /// (OS-HPXML geometry.rb `calculate_zone_volume`); the declared
@@ -6752,6 +6808,17 @@ mod tests {
             .find(|b| b.boundary_type == BoundaryType::Slab)
             .expect("slab expected");
         assert_eq!(slab.insulation_details.as_deref(), Some("4ft R10 Exterior"));
+        let spec = slab
+            .slab_spec
+            .as_ref()
+            .expect("the slab has a thermal spec");
+        assert!(
+            (spec.under_slab_insulation_r_m2_k_w - hares_physics::units::r_value_ip_to_si(10.0))
+                .abs()
+                < 1e-9
+        );
+        assert!((spec.under_slab_insulation_width_m - 4.0 * 0.3048).abs() < 1e-9);
+        assert!(!spec.under_slab_insulation_spans_entire_slab);
     }
 
     #[test]
@@ -6769,7 +6836,7 @@ mod tests {
         assert_eq!(slab.insulation_details.as_deref(), Some("Minimal"));
     }
 
-    // ── F-factor perimeter parsing regression tests ─────────────────────
+    // ── Slab perimeter parsing regression tests ─────────────────────────
 
     #[test]
     fn slab_exposed_perimeter_parsed_from_hpxml_4x() {
@@ -6850,6 +6917,123 @@ mod tests {
             Some("2ft R5 Perimeter"),
             "insulation_details should identify perimeter-only insulation"
         );
+    }
+
+    // ── Slab thermal spec tests ─────────────────────────────────────────
+
+    /// The mixed basement + garage fixture: the garage slab keeps its declared
+    /// 0.0 ft depth and never inherits the basement wall's 7 ft, while the
+    /// basement slab takes the connected wall's perimeter-weighted depth and
+    /// 8 in. thickness.
+    #[test]
+    fn mixed_basement_and_garage_slabs_resolve_space_matched_depths() {
+        let xml = include_str!(
+            "../../../../tests/fixtures/hpxml/ochre_samples/base-foundation-basement-garage.xml"
+        );
+        let building = crate::hpxml::parse_hpxml_str(xml).expect("the mixed fixture must parse");
+        let basement = building
+            .boundaries
+            .iter()
+            .find(|b| b.id == "Slab1")
+            .expect("the fixture declares Slab1");
+        let garage = building
+            .boundaries
+            .iter()
+            .find(|b| b.id == "Slab2")
+            .expect("the fixture declares Slab2");
+
+        let basement_spec = basement.slab_spec.as_ref().expect("Slab1 has a spec");
+        assert!(
+            (basement_spec.burial_depth_m - 7.0 * 0.3048).abs() < 1e-9,
+            "basement depth: {}",
+            basement_spec.burial_depth_m
+        );
+        assert!((basement_spec.wall_thickness_m - 0.2032).abs() < 1e-9);
+        assert_eq!(
+            basement.foundation_depth_m,
+            Some(basement_spec.burial_depth_m)
+        );
+
+        let garage_spec = garage.slab_spec.as_ref().expect("Slab2 has a spec");
+        assert_eq!(garage_spec.burial_depth_m, 0.0);
+        assert_eq!(garage_spec.wall_thickness_m, 0.30);
+        assert_eq!(garage.foundation_depth_m, Some(0.0));
+    }
+
+    /// A slab without an identifier still receives its own thermal spec
+    /// instead of being skipped by the post-processing pass.
+    #[test]
+    fn slab_without_system_identifier_still_resolves_thermal_spec() {
+        let xml = include_str!(
+            "../../../../tests/fixtures/hpxml/ochre_samples/base-foundation-basement-garage.xml"
+        )
+        .replace("<SystemIdentifier id='Slab2'/>", "");
+        let building = crate::hpxml::parse_hpxml_str(&xml)
+            .expect("a slab without a SystemIdentifier remains parseable");
+        let garage = building
+            .boundaries
+            .iter()
+            .find(|b| {
+                b.boundary_type == BoundaryType::Slab && b.interior_zone == Some(ZoneType::Garage)
+            })
+            .expect("the garage slab remains in the model");
+        let spec = garage
+            .slab_spec
+            .as_ref()
+            .expect("the unidentified slab has a thermal spec");
+        assert_eq!(spec.burial_depth_m, 0.0);
+        assert_eq!(garage.foundation_depth_m, Some(0.0));
+    }
+
+    /// Foundation-wall geometry and insulation do not depend on a document
+    /// identifier being present.
+    #[test]
+    fn foundation_wall_without_system_identifier_uses_declared_geometry() {
+        let xml = include_str!(
+            "../../../../tests/fixtures/hpxml/ochre_samples/base-foundation-basement-garage.xml"
+        )
+        .replace("<SystemIdentifier id='FoundationWall1'/>", "")
+        .replace("<AttachedToFoundationWall idref='FoundationWall1'/>", "");
+        let building = crate::hpxml::parse_hpxml_str(&xml)
+            .expect("a foundation wall without a SystemIdentifier remains parseable");
+        let wall = building
+            .boundaries
+            .iter()
+            .find(|b| b.boundary_type == BoundaryType::FoundationWall)
+            .expect("the foundation wall remains in the model");
+        assert_eq!(wall.foundation_depth_m, Some(7.0 * 0.3048 / 2.0));
+        assert_eq!(wall.insulation_details.as_deref(), Some("R9"));
+    }
+
+    /// Site soil properties parsed from `<Site><Soil>` reach the `Building`.
+    #[test]
+    fn site_soil_properties_reach_the_building() {
+        let xml = include_str!(
+            "../../../../tests/fixtures/hpxml/ochre_samples/base-foundation-basement-garage.xml"
+        )
+        .replace(
+            "<SiteType>suburban</SiteType>",
+            "<SiteType>suburban</SiteType>\
+             <Soil><Conductivity>1.1</Conductivity>\
+             <extension><Diffusivity>0.02288</Diffusivity></extension></Soil>",
+        );
+        let building = crate::hpxml::parse_hpxml_str(&xml).expect("the site soil must parse");
+        assert!((building.soil_conductivity_w_m_k - 1.1 * 1.730_734_666).abs() < 1e-9);
+        assert!((building.soil_diffusivity_m2_per_day - 0.051_015).abs() < 1e-6);
+    }
+
+    /// A foundation wall whose declared depth exceeds its height fails the
+    /// parse naming the wall, rather than scaling its area past the wall.
+    #[test]
+    fn foundation_wall_depth_above_height_fails_the_parse() {
+        let xml = SAMPLE_XML.replace(
+            "<FoundationWall>\n            <SystemIdentifier id=\"FoundationWall1\"/>\n            <InteriorAdjacentTo>basement - conditioned</InteriorAdjacentTo>\n            <ExteriorAdjacentTo>ground</ExteriorAdjacentTo>\n            <Area units=\"ft2\">60</Area>\n          </FoundationWall>",
+            "<FoundationWall>\n            <SystemIdentifier id=\"FoundationWall1\"/>\n            <InteriorAdjacentTo>basement - conditioned</InteriorAdjacentTo>\n            <ExteriorAdjacentTo>ground</ExteriorAdjacentTo>\n            <Area units=\"ft2\">60</Area>\n            <Height units=\"ft\">8</Height>\n            <DepthBelowGrade units=\"ft\">10</DepthBelowGrade>\n          </FoundationWall>",
+        );
+        let err = crate::hpxml::parse_hpxml_str(&xml).expect_err("depth above height must fail");
+        let shown = err.to_string();
+        assert!(shown.contains("FoundationWall1"), "{shown}");
+        assert!(shown.contains("DepthBelowGrade"), "{shown}");
     }
 
     // ── Furniture boundary auto-generation tests ────────────────────────

@@ -1055,11 +1055,24 @@ pub struct BoundaryInput {
     /// 0.0 = grade surface. For above-grade boundaries (Outdoor, Zone), this
     /// field is unused but must be set to a valid value.
     ///
-    /// Typical values: slab-on-grade floor ≈ 0.1–0.5 m, basement wall centroid
-    /// ≈ 1.2 m for a 2.4 m basement, crawlspace floor ≈ 0.5–1.0 m.
+    /// Typical values: a slab's ISO 13370 equivalent Kusuda depth (about
+    /// 1.4-2.7 m), or a basement/crawlspace wall centroid such as 1.2 m for
+    /// a 2.4 m basement.
     ///
-    /// Default: 0.0 m (grade surface — matches pre-fix behaviour).
+    /// Default: 0.0 m (grade surface, matching pre-fix behaviour).
     pub foundation_depth_m: f64,
+    /// The total zone-to-ground resistance the diagnostics and the resolved
+    /// read-back report, when it differs from the assembled RC network's own
+    /// series.
+    ///
+    /// A slab reports the ISO 13370 `R_fictitious + R_floor + R_si` here: the
+    /// RC network keeps the convection-only StarMesh interior film (its
+    /// radiation rides the zone star), while the ISO 13370 standard fixes the
+    /// reported surface resistance at 0.17 m²·K/W. `None` for every boundary
+    /// whose reported total is the assembled layer series plus films, which is
+    /// every boundary but a slab. Set by `building_to_boundary_inputs` in
+    /// `hares-core`.
+    pub reported_r_total_m2_k_w: Option<f64>,
     /// Whether this positive-area boundary used the default 2.5 m²·K/W R-value
     /// fallback because no usable R-value data was specified: no
     /// `AssemblyEffectiveRValue`, no `NominalRValue` layers, and no material
@@ -1549,10 +1562,13 @@ pub fn assemble_building_rc(
     let mut ground_connected = false;
     let mut boundary_diagnostics: Vec<BoundaryDiagnostic> = Vec::with_capacity(boundaries.len());
 
-    // Window boundaries whose interior film includes h_rad need a floating
-    // window_node in StarMesh mode. Collected during the boundary loop and
-    // consumed in the star-mesh section to add window_node ↔ star_node edges.
-    let mut window_for_starmesh: Vec<(usize, NodeId)> = Vec::new();
+    // Boundaries whose interior film is decomposed into a convection-only
+    // zone-air edge plus a floating interior surface node in StarMesh mode:
+    // windows, opaque fallback-R boundaries, and all-massless precomputed
+    // boundaries (dirt crawlspace floors). Collected during the boundary loop
+    // and consumed in the star-mesh section to add surface_node <-> star_node
+    // edges.
+    let mut floating_surface_nodes: Vec<(usize, NodeId)> = Vec::new();
 
     for (bd_idx, bd) in boundaries.iter().enumerate() {
         if bd.area_m2 <= 0.0 {
@@ -1610,17 +1626,28 @@ pub fn assemble_building_rc(
                     },
                 );
             }
+            // A massless precomputed boundary (all-zero capacitance) has no
+            // capacitor node, so it is absent from `layer_info`. Its floating
+            // surface node still joins the zone's radiation star, so collect
+            // it for the star-mesh section.
+            if built.inner_node.is_none()
+                && let Some(s_node) = built.surface_node
+            {
+                floating_surface_nodes.push((bd_idx, s_node));
+            }
             // n_nodes counts capacitance-bearing RC nodes only.
             // surface_node (floating, no cap) must be excluded.
             let n_cap_nodes = (graph.next_layer_id - nodes_before) as usize
                 - if built.surface_node.is_some() { 1 } else { 0 };
-            let r_total = built.r_fin_m2_k_w
-                + bd.r_film_interior_m2_k_w
-                + if same_zone {
-                    0.0
-                } else {
-                    bd.r_film_exterior_m2_k_w
-                };
+            let r_total = bd.reported_r_total_m2_k_w.unwrap_or(
+                built.r_fin_m2_k_w
+                    + bd.r_film_interior_m2_k_w
+                    + if same_zone {
+                        0.0
+                    } else {
+                        bd.r_film_exterior_m2_k_w
+                    },
+            );
             assert!(
                 r_total > 0.0,
                 "boundary {bd_idx}: precomputed R_total must be > 0, got {r_total}"
@@ -1897,8 +1924,8 @@ pub fn assemble_building_rc(
                     let r_glass_ext_abs = (bd.fallback_r_m2_k_w + bd.r_film_exterior_m2_k_w) / a;
                     graph.add_resistance(window_node, exterior_node, r_glass_ext_abs.max(1e-6));
 
-                    // Store for star-mesh section (window_node ↔ star_node edge).
-                    window_for_starmesh.push((bd_idx, window_node));
+                    // Store for star-mesh section (window_node <-> star_node edge).
+                    floating_surface_nodes.push((bd_idx, window_node));
                 } else {
                     // Film is convection-only (opaque fallback-R): decompose into
                     // surface_node for star-mesh radiation participation.
@@ -1921,8 +1948,8 @@ pub fn assemble_building_rc(
                     let r_rest_abs = (bd.fallback_r_m2_k_w + bd.r_film_exterior_m2_k_w) / a;
                     graph.add_resistance(surface_node, exterior_node, r_rest_abs.max(1e-6));
 
-                    // Store for star-mesh section (surface_node ↔ star_node edge).
-                    window_for_starmesh.push((bd_idx, surface_node));
+                    // Store for star-mesh section (surface_node <-> star_node edge).
+                    floating_surface_nodes.push((bd_idx, surface_node));
                 }
             } else {
                 // ScriptF mode: original combined path
@@ -2024,8 +2051,9 @@ pub fn assemble_building_rc(
     if interior_lwr_method == InteriorLwrMethod::StarMesh {
         const T_REF_K: f64 = 293.15; // 20°C operating point (OCHRE, TRNSYS, ESP-r)
 
-        // Build lookup from bd_idx to floating surface node (windows + fallback-R).
-        let floating_node_map: HashMap<usize, NodeId> = window_for_starmesh
+        // Build lookup from bd_idx to floating surface node (windows,
+        // fallback-R, and all-massless precomputed boundaries).
+        let floating_node_map: HashMap<usize, NodeId> = floating_surface_nodes
             .iter()
             .map(|&(bd_idx, sn)| (bd_idx, sn))
             .collect();
@@ -2057,7 +2085,8 @@ pub fn assemble_building_rc(
 
                 // Look up the surface_node for this boundary.
                 // Priority: surface_node from layer_info (RC-layer boundaries),
-                // then floating_node_map (windows + opaque fallback-R).
+                // then floating_node_map (windows, fallback-R, and massless
+                // precomputed boundaries).
                 let surface_node = layer_info
                     .get(&bd_idx)
                     .and_then(|info| info.surface_node)
@@ -2857,6 +2886,30 @@ impl RcGraphState {
 
         if nodes == 0 {
             let total_r: f64 = res_list.iter().sum();
+            if !params.same_zone && params.interior_lwr_method == InteriorLwrMethod::StarMesh {
+                // All-massless two-faced boundary: a dirt crawlspace floor's
+                // massless ISO soil carries the whole series resistance with no
+                // capacitor. Wire a floating interior surface node between the
+                // convection-only interior film and the material-plus-exterior-
+                // film resistance to the ground/outdoor driving node, and join
+                // it to the zone's interior radiation star (the assembler
+                // registers this node from `BuiltBoundary::surface_node`). The
+                // node holds no capacitance, so the boundary still reports zero
+                // RC nodes while retaining interior LWR participation. Air is
+                // transparent to longwave radiation, so the convection-only film
+                // is the sole zone-air coupling, matching the capacitor-bearing
+                // StarMesh boundaries' topology.
+                let s_node = self.alloc_node_no_cap();
+                let r_conv_abs = params.r_film_interior / params.boundary_area;
+                let r_material_abs = (total_r + params.r_film_exterior) / params.boundary_area;
+                self.add_resistance(params.interior_node, s_node, r_conv_abs.max(1e-6));
+                self.add_resistance(s_node, params.exterior_node, r_material_abs.max(1e-6));
+                return Ok(BuiltBoundary {
+                    surface_node: Some(s_node),
+                    r_fin_m2_k_w,
+                    ..BuiltBoundary::empty()
+                });
+            }
             let r_total = total_r
                 + if params.same_zone {
                     0.0
@@ -2991,8 +3044,9 @@ struct BuiltBoundary {
     inner_node: Option<NodeId>,
     /// The outermost node, closest to the exterior. `None` as above.
     outer_node: Option<NodeId>,
-    /// The floating surface node in StarMesh mode; `None` in ScriptF mode or
-    /// when no capacitor node remained.
+    /// The floating surface node in StarMesh mode; `None` in ScriptF mode.
+    /// An all-massless StarMesh boundary carries this node even though it has
+    /// no capacitor nodes.
     surface_node: Option<NodeId>,
     /// The physical series resistance the fin conducts through: the kept
     /// layers' full resistances. For a same-zone fin this is the resistance
@@ -3119,7 +3173,7 @@ pub fn steel_frame_u_zone_method(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nalgebra::DVector;
+    use nalgebra::{DMatrix, DVector};
 
     fn make_layer(
         thickness: f64,
@@ -3156,6 +3210,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             foundation_depth_m: 0.0,
+            reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
         }
@@ -4520,6 +4575,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             foundation_depth_m: 0.0,
+            reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
         }
@@ -4811,6 +4867,290 @@ mod tests {
         }
     }
 
+    /// Controlled-DC conductance [W/K] from a zone's air node to its ground
+    /// driving node, solved on the assembled matrices: pin the zone air to 0 K
+    /// and the ground driving node to 1 K (other external nodes at 0 K), solve
+    /// `A_c x = -B_ext[:, ground]` for the remaining internal nodes, and sum the
+    /// current entering the ground node. This measures the network's actual
+    /// steady-state conductance, radiation included, not the bookkeeping
+    /// `A / r_total`.
+    fn dc_zone_air_to_ground_conductance_w_per_k(rc: &BuildingRC, zone_idx: usize) -> f64 {
+        let n = rc.a_c.nrows();
+        let zone_row = rc.zone_state_rows[zone_idx];
+        let ground_col = rc
+            .ground_cols
+            .first()
+            .expect("the fixture has a ground boundary")
+            .1;
+        let unknowns: Vec<usize> = (0..n).filter(|&row| row != zone_row).collect();
+        let k = unknowns.len();
+        let mut m = DMatrix::<f64>::zeros(k, k);
+        let mut rhs = DVector::<f64>::zeros(k);
+        for (r, &i) in unknowns.iter().enumerate() {
+            for (c, &j) in unknowns.iter().enumerate() {
+                m[(r, c)] = rc.a_c[(i, j)];
+            }
+            rhs[r] = -rc.b_ext[(i, ground_col)];
+        }
+        // nalgebra's LU solve underflows on a zero-dimension system (a
+        // single-surface zone has no free internal node), so skip it.
+        let solved = if k == 0 {
+            DVector::<f64>::zeros(0)
+        } else {
+            m.lu()
+                .solve(&rhs)
+                .expect("the controlled-DC system is nonsingular")
+        };
+        let mut x = DVector::<f64>::zeros(n);
+        for (r, &i) in unknowns.iter().enumerate() {
+            x[i] = solved[r];
+        }
+        // Current into the ground node (held at 1 K) from every internal node.
+        let mut q_into_ground = 0.0;
+        for (i, node) in rc.internal_node_order.iter().enumerate() {
+            let c_i = rc.node_capacitances[node];
+            let g_ig = rc.b_ext[(i, ground_col)] * c_i;
+            q_into_ground += g_ig * (x[i] - 1.0);
+        }
+        -q_into_ground
+    }
+
+    /// An all-massless precomputed boundary (a dirt crawlspace floor's massless
+    /// ISO soil) has no capacitor node, but in StarMesh mode it still joins the
+    /// zone's interior radiation star through a floating surface node. The
+    /// radiation path shows up as a direct conductance between the boundary's
+    /// ground driving node and the other surface's mass node, which is absent
+    /// when the dirt floor does not radiate.
+    #[test]
+    fn precomputed_all_massless_star_mesh_radiates_through_the_zone_star() {
+        let caps = derive_zone_capacitances(
+            &[ZoneInput {
+                floor_area_m2: Some(100.0),
+                volume_m3: Some(250.0),
+                temperature_capacitance_multiplier: TEMPERATURE_CAPACITANCE_MULTIPLIER_DEFAULT,
+            }],
+            hares_physics::constants::SEA_LEVEL_PRESSURE_PA,
+        )
+        .unwrap();
+
+        let dirt = |emissivity: f64| {
+            let mut boundary = make_precomputed_boundary(
+                20.0,
+                0,
+                ExteriorTarget::Ground,
+                vec![PrecomputedRCLayer {
+                    resistance_m2_k_w: 1.0,
+                    capacitance_kj_m2_k: 0.0,
+                }],
+                2.5,
+            );
+            boundary.interior_emissivity = emissivity;
+            boundary
+        };
+        // A mass-bearing outdoor wall gives the zone a second interior surface
+        // for the dirt floor to exchange longwave radiation with.
+        let wall = make_boundary(
+            20.0,
+            0,
+            ExteriorTarget::Outdoor,
+            vec![make_layer(0.1, 0.5, 1000.0, 800.0, 0.0)],
+            2.5,
+        );
+
+        let assemble = |dirt_emissivity: f64| {
+            let boundaries = vec![dirt(dirt_emissivity), wall.clone()];
+            assemble_building_rc(&boundaries, 1, &caps, InteriorLwrMethod::StarMesh).unwrap()
+        };
+        let (rc_radiant, diag_radiant) = assemble(0.9);
+        let (rc_dark, _) = assemble(0.0);
+
+        // The all-massless dirt boundary reports zero RC nodes and no
+        // `layer_info` entry (it has no capacitor node), yet it is wired.
+        assert_eq!(diag_radiant.boundaries[0].n_rc_nodes, 0);
+        assert_eq!(diag_radiant.boundaries[0].path, RCPath::Precomputed);
+        assert!(!rc_radiant.layer_info.contains_key(&0));
+
+        let ground_col = rc_radiant.ground_cols.first().unwrap().1;
+        let wall_mass = rc_radiant.layer_info[&1].inner_node;
+        let wall_row = rc_radiant.node_index[&wall_mass];
+        assert!(
+            rc_radiant.b_ext[(wall_row, ground_col)] > 0.0,
+            "a radiating dirt floor must couple the wall mass node to ground"
+        );
+        assert_eq!(
+            rc_dark.b_ext[(
+                rc_dark.node_index[&rc_dark.layer_info[&1].inner_node],
+                ground_col
+            )],
+            0.0,
+            "without radiation the wall mass node has no path to ground"
+        );
+
+        // Controlled DC: radiation opens a parallel path from the dirt surface
+        // to the rest of the enclosure, so the actual zone-air-to-ground
+        // conductance exceeds the convection-only series.
+        let conv_only = 20.0 / (0.12 + 1.0 + R_FILM_EXTERIOR_M2_K_W);
+        let radiant = dc_zone_air_to_ground_conductance_w_per_k(&rc_radiant, 0);
+        let dark = dc_zone_air_to_ground_conductance_w_per_k(&rc_dark, 0);
+        assert!(
+            (dark - conv_only).abs() <= 1e-12 * conv_only,
+            "without radiation the dirt floor is the convection-only series: \
+             {dark} vs {conv_only}"
+        );
+        assert!(
+            radiant > dark,
+            "interior LWR must raise the actual zone-air-to-ground conductance: \
+             {radiant} vs {dark}"
+        );
+    }
+
+    /// Controlled-DC steady-state conductance through the assembled StarMesh
+    /// network for both a 1-capacitor concrete slab and a 0-capacitor dirt
+    /// floor: the actual zone-air-to-ground conductance is the full series
+    /// (material plus films), not the bookkeeping `A / r_total` alone, and the
+    /// massless boundary is not dropped from the network.
+    #[test]
+    fn precomputed_slab_star_mesh_steady_state_conductance_matches_the_series() {
+        let caps = derive_zone_capacitances(
+            &[ZoneInput {
+                floor_area_m2: Some(100.0),
+                volume_m3: Some(250.0),
+                temperature_capacitance_multiplier: TEMPERATURE_CAPACITANCE_MULTIPLIER_DEFAULT,
+            }],
+            hares_physics::constants::SEA_LEVEL_PRESSURE_PA,
+        )
+        .unwrap();
+
+        let area_m2 = 20.0;
+        let r_film_interior = 0.12;
+        let r_fictitious = 1.0;
+        // Exterior -> interior: massless ISO soil outside the concrete mass.
+        let concrete_slab = vec![
+            PrecomputedRCLayer {
+                resistance_m2_k_w: r_fictitious,
+                capacitance_kj_m2_k: 0.0,
+            },
+            PrecomputedRCLayer {
+                resistance_m2_k_w: 0.2,
+                capacitance_kj_m2_k: 50.0,
+            },
+        ];
+        let dirt_floor = vec![PrecomputedRCLayer {
+            resistance_m2_k_w: r_fictitious,
+            capacitance_kj_m2_k: 0.0,
+        }];
+
+        for (label, layers, r_material, expected_nodes) in [
+            ("concrete slab", concrete_slab, 0.2, 1),
+            ("dirt floor", dirt_floor, 0.0, 0),
+        ] {
+            let boundary =
+                make_precomputed_boundary(area_m2, 0, ExteriorTarget::Ground, layers, 2.5);
+            let (rc, diag) =
+                assemble_building_rc(&[boundary], 1, &caps, InteriorLwrMethod::StarMesh).unwrap();
+
+            assert_eq!(
+                diag.boundaries[0].n_rc_nodes, expected_nodes,
+                "{label}: the capacitor-node count"
+            );
+            let conductance = dc_zone_air_to_ground_conductance_w_per_k(&rc, 0);
+            let expected_r = r_film_interior + r_material + r_fictitious + R_FILM_EXTERIOR_M2_K_W;
+            let expected = area_m2 / expected_r;
+            assert!(
+                (conductance - expected).abs() <= 1e-12 * expected,
+                "{label}: the assembled network's steady-state conductance must be \
+                 the full series {expected} W/K, got {conductance} W/K"
+            );
+            // The bookkeeping resistance must agree with the wired network.
+            assert!(
+                (diag.boundaries[0].r_total_m2_k_w - expected_r).abs() <= 1e-12 * expected_r,
+                "{label}: r_total bookkeeping must match the wired series"
+            );
+        }
+    }
+
+    /// Controlled DC on a multi-surface zone: with a large guard surface near
+    /// zone air temperature, the floor's actual interior film is the parallel
+    /// convection plus star-mesh radiation combination, so the network's
+    /// steady-state resistance is `R_fictitious + R_floor + R_combined`, well
+    /// below the convection-only series. Verified for both a 1-capacitor
+    /// concrete slab and a 0-capacitor dirt floor.
+    #[test]
+    fn precomputed_floor_star_mesh_conductance_matches_the_combined_interior_film() {
+        let caps = derive_zone_capacitances(
+            &[ZoneInput {
+                floor_area_m2: Some(100.0),
+                volume_m3: Some(250.0),
+                temperature_capacitance_multiplier: TEMPERATURE_CAPACITANCE_MULTIPLIER_DEFAULT,
+            }],
+            hares_physics::constants::SEA_LEVEL_PRESSURE_PA,
+        )
+        .unwrap();
+
+        let area_m2 = 20.0;
+        let r_film_interior = 0.12;
+        let r_fictitious = 1.0;
+        let emissivity = crate::longwave_radiation::EMISSIVITY_DEFAULT;
+        let h_conv = 1.0 / r_film_interior;
+        let h_rad = hares_physics::constants::linearised_h_rad(emissivity, 293.15);
+        let r_combined = 1.0 / (h_conv + h_rad);
+
+        let concrete_slab = vec![
+            PrecomputedRCLayer {
+                resistance_m2_k_w: r_fictitious,
+                capacitance_kj_m2_k: 0.0,
+            },
+            PrecomputedRCLayer {
+                resistance_m2_k_w: 0.2,
+                capacitance_kj_m2_k: 50.0,
+            },
+        ];
+        let dirt_floor = vec![PrecomputedRCLayer {
+            resistance_m2_k_w: r_fictitious,
+            capacitance_kj_m2_k: 0.0,
+        }];
+        // A large, thin, near-isothermal guard surface: its own convection and
+        // material conductance dwarf the floor's radiation coupling, so it
+        // sits at zone air temperature and the floor sees a full enclosure.
+        let guard = make_boundary(
+            1.0e5,
+            0,
+            ExteriorTarget::Outdoor,
+            vec![make_layer(0.001, 10.0, 1000.0, 800.0, 0.0)],
+            2.5,
+        );
+
+        for (label, layers, r_material) in [
+            ("concrete slab", concrete_slab, 0.2),
+            ("dirt floor", dirt_floor, 0.0),
+        ] {
+            let floor = make_precomputed_boundary(area_m2, 0, ExteriorTarget::Ground, layers, 2.5);
+            let (rc, _) = assemble_building_rc(
+                &[floor, guard.clone()],
+                1,
+                &caps,
+                InteriorLwrMethod::StarMesh,
+            )
+            .unwrap();
+
+            let r_actual = area_m2 / dc_zone_air_to_ground_conductance_w_per_k(&rc, 0);
+            let r_combined_series = r_fictitious + r_material + r_combined + R_FILM_EXTERIOR_M2_K_W;
+            let r_conv_only_series =
+                r_fictitious + r_material + r_film_interior + R_FILM_EXTERIOR_M2_K_W;
+            assert!(
+                r_conv_only_series - r_combined_series > 0.01 * r_conv_only_series,
+                "{label}: the combined film must differ materially from the \
+                 convection-only film for this test to have teeth"
+            );
+            assert!(
+                (r_actual - r_combined_series).abs() <= 0.01 * r_combined_series,
+                "{label}: the actual network resistance {r_actual} must match \
+                 R_fictitious + R_floor + R_combined {r_combined_series}, not the \
+                 convection-only series {r_conv_only_series}"
+            );
+        }
+    }
+
     /// A zero-resistance capacitive exterior layer puts the cut target at
     /// zero. The retained interior resistance is massless, so the fin has no
     /// node and must not wire a forbidden zone-to-zone self-loop.
@@ -4932,6 +5272,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             foundation_depth_m: 0.0,
+            reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
         };
@@ -4992,6 +5333,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             foundation_depth_m: 0.0,
+            reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
         }];
@@ -6388,6 +6730,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             foundation_depth_m: 0.0,
+            reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
         };
@@ -6407,6 +6750,7 @@ mod tests {
             framing_factor: Some(0.25),
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             foundation_depth_m: 0.0,
+            reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
         };
@@ -6677,6 +7021,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             foundation_depth_m: 0.0,
+            reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
         };
@@ -6727,6 +7072,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             foundation_depth_m: 0.0,
+            reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
         };
@@ -6777,6 +7123,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             foundation_depth_m: 0.0,
+            reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
         };
@@ -6826,6 +7173,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             foundation_depth_m: 0.0,
+            reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
         };
@@ -6874,6 +7222,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             foundation_depth_m: 0.0,
+            reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
         };
@@ -6917,6 +7266,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             foundation_depth_m: 0.0,
+            reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
         };
@@ -6983,6 +7333,7 @@ mod tests {
                 framing_factor: None,
                 interior_emissivity: emissivity,
                 foundation_depth_m: 0.0,
+                reported_r_total_m2_k_w: None,
                 #[cfg(feature = "observe")]
                 used_default_r: false,
             })

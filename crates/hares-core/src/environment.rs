@@ -3684,6 +3684,7 @@ mod tests {
                     perimeter_m: None,
                     perimeter_insulation_r_m2_k_w: None,
                     foundation_depth_m: None,
+                    slab_spec: None,
                     subsurface_area_m2: 0.0,
                 },
                 Boundary {
@@ -3710,6 +3711,7 @@ mod tests {
                     perimeter_m: None,
                     perimeter_insulation_r_m2_k_w: None,
                     foundation_depth_m: None,
+                    slab_spec: None,
                     subsurface_area_m2: 0.0,
                 },
             ],
@@ -3742,6 +3744,8 @@ mod tests {
             temperature_capacitance_multiplier: 7.0,
             hvac_deadband_c: None,
             climate_zone_iecc: None,
+            soil_conductivity_w_m_k: hares_physics::ground::DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             unavailable_periods: Vec::new(),
             details_xml,
             parse_warnings: Vec::new(),
@@ -6883,6 +6887,7 @@ mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                slab_spec: None,
                 subsurface_area_m2: 0.0,
             });
             b
@@ -6961,6 +6966,7 @@ mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                slab_spec: None,
                 subsurface_area_m2: 0.0,
             });
             b
@@ -7015,6 +7021,7 @@ mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                slab_spec: None,
                 subsurface_area_m2: 0.0,
             });
             b
@@ -7071,6 +7078,7 @@ mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                slab_spec: None,
                 subsurface_area_m2: 0.0,
             });
             b

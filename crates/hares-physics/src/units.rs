@@ -160,9 +160,10 @@ pub fn r_value_ip_to_si(r_ip: f64) -> f64 {
 }
 
 // --- Thermal conductivity ---
-// BTU/(hr·ft·°F) → W/(m·K):  exact factor derived from BTU(IT) definition.
+// BTU/(hr·ft·°F) → W/(m·K):  factor derived from the IT BTU definition
+// (1055.05585262 / (3600 * 0.3048 * 5/9) = 1.73073466637...).
 // uom's ThermalConductivity has no BTU-based units, so manual constant.
-const CONDUCTIVITY_BTU_HR_FT_F_TO_W_M_K: f64 = 1.730_734_67;
+pub(crate) const CONDUCTIVITY_BTU_HR_FT_F_TO_W_M_K: f64 = 1.730_734_666;
 
 // BTU·in/(hr·ft²·°F) → W/(m·K):  = above / 12.
 const CONDUCTIVITY_BTU_IN_HR_FT2_F_TO_W_M_K: f64 = 0.144_227_91;
@@ -384,7 +385,7 @@ mod tests {
 
     #[test]
     fn conductivity_btu_hr_ft_f_matches_old_constant() {
-        approx_eq(conductivity_btu_h_ft_f_to_w_m_k(1.0), 1.730_734_67, 1e-12);
+        approx_eq(conductivity_btu_h_ft_f_to_w_m_k(1.0), 1.730_734_666, 1e-12);
     }
 
     #[test]

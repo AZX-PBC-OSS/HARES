@@ -8,7 +8,7 @@
 //! selection is unchanged, so a declared R between rows moves the
 //! resolved resistance instead of stepping between rows. A declared R at
 //! or below the convention film sum leaves no material resistance and is
-//! a construction error. Slabs (F-factor), explicit material layers and
+//! a construction error. Slabs (ISO 13370), explicit material layers and
 //! boundaries without a declared R are unchanged. The read-back names the
 //! winning source.
 
@@ -16,7 +16,7 @@ use std::path::PathBuf;
 
 use chrono::{Duration, TimeZone};
 use hares_core::{
-    DwellingBlueprint, DwellingConfig, DwellingSettings, RValueSource, ResolvedBoundary,
+    Dwelling, DwellingBlueprint, DwellingConfig, DwellingSettings, RValueSource, ResolvedBoundary,
     ResolvedModel,
 };
 use hares_input::{
@@ -350,36 +350,188 @@ fn assembly_r_and_opaque_r_scale_compose() {
     );
 }
 
-/// The paths the opaque-R precedence does not touch: base.xml's slab resolves bitwise as at
-/// the parent commit (the F-factor perimeter method, the F-factor slab
-/// named the winning source), and a boundary with explicit material
-/// layers resolves bitwise as at the parent too, declared R or not.
+/// base.xml's slab resolves through the ISO 13370 ground model, with no
+/// construction layer list and the ISO source named as the winning source.
 #[test]
-fn slab_and_material_layer_boundaries_are_unchanged() {
+fn slab_resolves_through_iso13370_ground_model() {
     let model = resolved_for(base_xml_config(24 * 3600, None));
     let slab = boundary(&model, "Slab1");
     assert!(
         slab.layers.is_empty(),
-        "the F-factor slab reports no layers"
+        "the ISO 13370 slab reports no layers"
     );
     assert_eq!(
         slab.r_effective_m2k_w.to_bits(),
-        SLAB_PARENT_R_BITS,
-        "the slab's effective R is the parent commit's, on bits"
+        SLAB_ISO_R_BITS,
+        "the slab's effective R is the ISO 13370 zone-to-ground total, on bits"
     );
     assert_eq!(
         slab.c_j_k.to_bits(),
-        SLAB_PARENT_C_BITS,
-        "the slab's capacitance is the parent commit's, on bits"
+        SLAB_ISO_C_BITS,
+        "the slab's capacitance is the concrete mass, on bits"
     );
     assert_eq!(
         slab.r_source,
-        RValueSource::SlabFfactor,
-        "the slab's winning source is the F-factor method"
+        RValueSource::SlabIso13370,
+        "the slab's winning source is the ISO 13370 ground model"
     );
+    assert_eq!(slab.r_source.label(), "ISO 13370 slab");
 }
 
-/// The parent commit's slab read-back, pinned on bits (captured at this
-/// row's base before the change; the F-factor path is untouched).
-const SLAB_PARENT_R_BITS: u64 = 2.171971496437055_f64.to_bits();
-const SLAB_PARENT_C_BITS: u64 = 26488514.7648_f64.to_bits();
+/// A conditioned-finished 849 ft^2 variant of the mixed fixture's basement
+/// slab, buried 7 ft, retains the realistic ISO 13370 conductance rather
+/// than the legacy perimeter method's roughly 99 W/K.
+#[test]
+fn deep_basement_slab_has_realistic_ground_conductance() {
+    let original = std::fs::read_to_string(
+        project_root()
+            .join("tests/fixtures/hpxml/ochre_samples/base-foundation-basement-garage.xml"),
+    )
+    .expect("the mixed-foundation fixture reads");
+    let edited = original
+        .replacen("<Area>950.0</Area>", "<Area>849.0</Area>", 1)
+        .replacen("<CarpetFraction>0.0</CarpetFraction>", "", 1)
+        .replacen("<CarpetRValue>0.0</CarpetRValue>", "", 1);
+    assert_ne!(
+        edited, original,
+        "the basement slab takes the required area"
+    );
+    let (dir, path) = temp_file::temp_file("deep-basement-849.xml");
+    std::fs::write(&path, edited).expect("the edited fixture writes");
+
+    let mut config = base_xml_config(24 * 3600, None);
+    config.hpxml = InputSource::Path(path.clone());
+    let dwelling = Dwelling::from_config(config).expect("the mixed-foundation dwelling builds");
+    let building = hares_input::parse_hpxml(&path).expect("the mixed-foundation HPXML parses");
+    let slab_idx = building
+        .boundaries
+        .iter()
+        .position(|boundary| boundary.id == "Slab1")
+        .expect("the fixture has Slab1");
+    let slab = &building.boundaries[slab_idx];
+    let spec = slab.slab_spec.as_ref().expect("Slab1 has a thermal spec");
+    assert!((slab.area_m2 - 849.0 * 0.092_903_04).abs() < 1e-9);
+    assert!((spec.burial_depth_m - 7.0 * 0.3048).abs() < 1e-9);
+    assert_eq!(spec.carpet_fraction, 0.8);
+    assert_eq!(spec.carpet_r_m2_k_w, 0.352_220);
+
+    let resolved_slab = dwelling
+        .resolved_model()
+        .boundaries
+        .iter()
+        .find(|boundary| boundary.id == "Slab1")
+        .expect("resolved model exposes Slab1");
+    let resolved_ua = resolved_slab.area_m2 / resolved_slab.r_effective_m2k_w;
+    assert!(
+        (30.0..=34.0).contains(&resolved_ua),
+        "the deep basement slab's conductance must be 30-34 W/K, got {resolved_ua}"
+    );
+    #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+    {
+        let ua = dwelling.envelope_diagnostics().boundaries[slab_idx].ua_w_per_k;
+        assert!(
+            (30.0..=34.0).contains(&ua),
+            "the deep basement slab's conductance must be 30-34 W/K, got {ua}"
+        );
+    }
+    drop(dir);
+}
+
+/// Non-default site soil properties follow the real HPXML-to-dwelling path:
+/// conductivity and diffusivity both reach the slab kernel, and diffusivity
+/// also reaches the thermal solver's ground-temperature configuration.
+#[test]
+fn site_soil_reaches_the_slab_kernel_and_solver_config() {
+    use hares_physics::ground::{
+        DEFAULT_SOIL_CONDUCTIVITY_W_M_K, SlabGroundInput, iso13370_slab_ground,
+    };
+
+    let original =
+        std::fs::read_to_string(project_root().join("tests/fixtures/hpxml/ochre_samples/base.xml"))
+            .expect("base.xml reads");
+    let edited = original.replace(
+        "<SiteType>suburban</SiteType>",
+        "<SiteType>suburban</SiteType>\
+         <Soil><Conductivity>1.1</Conductivity>\
+         <extension><Diffusivity>0.02288</Diffusivity></extension></Soil>",
+    );
+    assert_ne!(edited, original, "the fixture gains explicit site soil");
+    let (dir, path) = temp_file::temp_file("base-site-soil.xml");
+    std::fs::write(&path, edited).expect("the edited fixture writes");
+
+    let building = hares_input::parse_hpxml(&path).expect("the edited HPXML parses");
+    assert_ne!(
+        building.soil_conductivity_w_m_k, DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
+        "the fixture must exercise non-default conductivity"
+    );
+    let slab_idx = building
+        .boundaries
+        .iter()
+        .position(|boundary| boundary.id == "Slab1")
+        .expect("the fixture has Slab1");
+    let slab = &building.boundaries[slab_idx];
+    let spec = slab.slab_spec.as_ref().expect("Slab1 has a thermal spec");
+    assert_eq!(spec.perimeter_insulation_r_m2_k_w, 0.0);
+    assert_eq!(spec.under_slab_insulation_r_m2_k_w, 0.0);
+    assert_eq!(spec.exterior_horizontal_insulation_r_m2_k_w, 0.0);
+    let expected = iso13370_slab_ground(&SlabGroundInput {
+        area_m2: slab.area_m2,
+        exposed_perimeter_m: spec.exposed_perimeter_m,
+        burial_depth_m: spec.burial_depth_m,
+        soil_conductivity_w_m_k: building.soil_conductivity_w_m_k,
+        soil_diffusivity_m2_per_day: building.soil_diffusivity_m2_per_day,
+        wall_thickness_m: spec.wall_thickness_m,
+        slab_thickness_m: spec.thickness_m,
+        carpet_fraction: spec.carpet_fraction,
+        carpet_r_m2_k_w: spec.carpet_r_m2_k_w,
+        whole_slab_insulation_r_m2_k_w: 0.0,
+        vertical_edge_insulation: None,
+        horizontal_edge_insulation: None,
+    })
+    .expect("the site-soil slab input is valid");
+
+    let mut config = base_xml_config(24 * 3600, None);
+    config.hpxml = InputSource::Path(path);
+    let dwelling = Dwelling::from_config(config).expect("the site-soil dwelling builds");
+    let resolved_slab = dwelling
+        .resolved_model()
+        .boundaries
+        .iter()
+        .find(|boundary| boundary.id == "Slab1")
+        .expect("resolved model exposes Slab1");
+    assert_eq!(
+        resolved_slab.r_effective_m2k_w.to_bits(),
+        expected.r_total_m2_k_w.to_bits(),
+        "the assembled slab uses the HPXML site conductivity"
+    );
+    #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+    {
+        let diagnostic = &dwelling.envelope_diagnostics().boundaries[slab_idx];
+        assert_eq!(
+            diagnostic.r_total_m2_k_w.to_bits(),
+            expected.r_total_m2_k_w.to_bits(),
+            "the assembled slab uses the HPXML site conductivity"
+        );
+        assert_eq!(
+            diagnostic.foundation_depth_m.to_bits(),
+            expected.effective_ground_depth_m.to_bits(),
+            "the assembled slab uses the HPXML site diffusivity for its equivalent depth"
+        );
+    }
+    assert_eq!(
+        dwelling
+            .thermal_solver()
+            .config()
+            .soil_diffusivity_m2_per_day
+            .to_bits(),
+        building.soil_diffusivity_m2_per_day.to_bits(),
+        "the live thermal solver receives the HPXML site diffusivity"
+    );
+    drop(dir);
+}
+
+/// base.xml's slab read-back under the ISO 13370 model: the
+/// `R_fictitious + R_floor + R_si` zone-to-ground total and the concrete
+/// mass capacitance.
+const SLAB_ISO_R_BITS: u64 = 2.3114750675092437_f64.to_bits();
+const SLAB_ISO_C_BITS: u64 = 26912331.0010368_f64.to_bits();

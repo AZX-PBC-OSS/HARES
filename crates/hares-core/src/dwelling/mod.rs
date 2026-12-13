@@ -13254,6 +13254,8 @@ occupancy = 1.0
             temperature_capacitance_multiplier: 7.0,
             hvac_deadband_c: None,
             climate_zone_iecc: None,
+            soil_conductivity_w_m_k: hares_physics::ground::DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             unavailable_periods: Vec::new(),
             details_xml: XmlNode {
                 name: String::new(),
@@ -20369,13 +20371,13 @@ latent_gain_fraction = 0.08
                     ..
                 } => {
                     assert!(converged);
-                    assert_eq!(*days_run, 2, "the leap candidate converges on day 2");
+                    assert_eq!(*days_run, 3, "the leap candidate converges on day 3");
                     *days_run
                 }
                 other => panic!("expected Ran, got {other:?}"),
             }
         };
-        assert_eq!(default_days, 2);
+        assert_eq!(default_days, 3);
 
         let config = parity_candidate(
             "cz4a_ashp_hpwh",

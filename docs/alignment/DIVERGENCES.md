@@ -925,17 +925,22 @@ the references' differing scopes.
   temperature table (the weather file's monthly shallow temperatures,
   carried through the weather state; the deep ground term uses the
   Kusuda-Achenbach correlation whose parameters derive from the same
-  table).
+  table). Since `D-043`, a slab floor's ground coupling is the ISO 13370
+  reduced annual-harmonic model, whose equivalent depth `z_eq` is
+  evaluated on the same zero-allocation ground-temperature cache: the
+  slab's ground temperature is the Kusuda term at `z_eq` (about 1.6 m for
+  a slab-on-grade), still seeded by the EPW table, rather than the 0.5 m
+  shallow node the legacy F-factor path read.
 - **Justification:** class (a): the reference derives its ground
   temperature from an air-based DOE-2 correlation and does not read the
   EPW's ground table. The EPW table is the OS-HPXML v1.12.0 source;
   HARES follows the measured station data.
-- **Measured impact:** the slab's floor heat gain over the winter
-  conditioned oracle: HARES -216.6 W mean against OCHRE -724.8 W
-  (OCHRE's warmer correlated ground heats the slab; HARES's measured
-  2.78 C January ground does not). On the free-float winter oracle
-  this is the largest single component gap (Floor -26.7 W HARES
-  against +183.3 W OCHRE) and it pushes the free-float indoor mean
+- **Measured impact:** before D-043's slab model, the slab's floor heat
+  gain over the winter conditioned oracle was HARES -216.6 W mean against
+  OCHRE -724.8 W (OCHRE's warmer correlated ground heated the slab;
+  HARES's measured 2.78 C January ground did not). On the free-float
+  winter oracle this was the largest single component gap (Floor -26.7 W
+  HARES against +183.3 W OCHRE) and pushed the free-float indoor mean
   apart (HARES 11.43 C, OCHRE 13.38 C, MAE 1.94 C).
 - **Pinning tests:** the free-float and conditioned oracles' floor
   heat-gain diagnostics (`tests/freefloat_oracle.rs`,
@@ -2125,3 +2130,82 @@ the references' differing scopes.
   `absent_combustion_parasitic_defaults_to_zero_for_typed_construction`), and
   `crates/hares-core/tests/tankless_wh_tempering.rs`
   (`standby_parasitic_power_override_reaches_the_assembled_unit`).
+
+## D-043: A slab floor's ground coupling is the ISO 13370 reduced annual-harmonic model
+
+- **Quantity:** the steady-state and periodic thermal conductance between a
+  slab-on-grade or buried slab floor and the ground, and the equivalent
+  ground depth that drives it.
+- **Reference behavior:** OCHRE gives every foundation floor a
+  geometry-independent material resistance (`Foundation Floor,
+  Uninsulated`, `R_mat = 0.970132 m2*K/W`) and drives it from a DOE-2
+  air-temperature correlation (D-018). OpenStudio-HPXML and EnergyPlus
+  resolve a slab-on-grade through the ASHRAE 90.1 Table A6.3.1-1 F-factor
+  perimeter method and a Kiva-style ground model. The pre-change HARES
+  path was its own defect: it computed `r_slab = A / (F2 * P) -
+  r_film_int` with the convection-only film `1 / 0.948 = 1.054852
+  m2*K/W`, stealing `0.8907 m2*K/W` from every StarMesh slab whose
+  radiation-plus-convection film is `0.1642 m2*K/W`; it applied the
+  heating-season slab-on-grade `F2` unconditionally to buried Heated
+  Basement and crawlspace slabs; it read the `12 in. horizontal` Table
+  A6.3.1-1 row where the F-factor's own definition is the `24 in.
+  vertical` row; and it drove every slab from the 0.5 m shallow ground
+  node. Measured, a 7 ft Heated Basement slab (`~849 ft2`) resolved
+  `99.30 W/K` (`U = 1.259 W/(m2*K)`); separately, a `1200 ft2`
+  slab-on-grade reached `~1.76x` its ASHRAE F-factor nominal.
+- **HARES behavior (since this change):** `iso13370_slab_ground`
+  (hares-physics::ground) resolves the floor's total conductance from
+  ISO 13370:2017's reduced annual-harmonic method: the characteristic
+  dimension `b_prime = A / (0.5 P)`, the floor build-up `r_f` (concrete
+  plus carpet plus whole-slab insulation), the C0-continuous branch at
+  `x = wall_thickness + lambda_g (R_si + r_f + R_se) + 0.5 z` against
+  `b_prime`, Annex D edge insulation (declaring both exterior-horizontal
+  and partial under-slab horizontal edge insulation fails closed), and the
+  periodic conductance `h_pe` whose ratio to the steady conductance gives
+  the equivalent Kusuda depth `z_eq = -delta ln(h_pe / h_ss)`. The
+  dwelling assembly emits the massless ISO soil outside the real concrete
+  capacitance (one capacitor for a concrete slab, none for a dirt
+  crawlspace) so the soil thermal mass is never double-counted with
+  `z_eq`; `z_eq` rides the existing zero-allocation ground-temperature
+  cache as the boundary's foundation depth; the diagnostics report
+  `R_total = R_fictitious + R_f + R_si` and `UA = A / R_total` under
+  `RValueSource::SlabIso13370` while the StarMesh network keeps the
+  convection-only interior film. `f2_ashrae_90_1` carries the full ASHRAE
+  90.1-2022 Table A6.3.1-1 API; the legacy scalar `f2_coefficient` is
+  retained for backwards compatibility and delegates to the `24 in.
+  vertical` row. A buried `FoundationWall`'s own ISO `U_bw`, flux-weighted
+  depth and above-grade strip remain a clean Phase 2 boundary: the
+  connected-wall depth resolution weights the slab's exposed perimeter by
+  each wall's gross length and apportions the walkout remainder, but the
+  wall itself keeps its legacy construction path.
+- **Justification:** class (a) with a class (b) component. The reference's
+  geometry-independent material R is simpler and consistent with OCHRE's
+  controls-first design goal; HARES follows the deeper upstream standard,
+  ISO 13370:2017, whose reduced annual-harmonic method is the analytical
+  basis EnergyPlus's Kiva model also rests on and which ASHRAE 90.1 itself
+  points to for slab-on-grade. The pre-change path's film subtraction,
+  unconditional F2 and wrong Table row were HARES defects.
+- **Measured impact:** the 24 h OCHRE parity heating draw falls from HARES
+  34.677 to 33.477 kWh against OCHRE's unmoved 30.997 kWh (the difference
+  moves from +11.9% to +8.0%); the thermal trace's 48 h heating falls
+  39.211 to 31.081 kWh and its temperature divergence grows (worst 6 h
+  1.892 to 2.199 C, overnight worst 0.784 to 1.001 C), because OCHRE's
+  floor model and the ISO 13370 floor respond differently. Ten of the
+  twelve golden manifests are re-captured; the full-year hourly fixture's
+  heating falls 10585.44 to 7885.91 kWh and its cooling 607.80 to 553.54
+  kWh, the DST full-year's heating 12462.73 to 9747.34 kWh and cooling
+  473.67 to 390.43 kWh, and the consumer shape's heating 1664.37 to
+  1522.96 kWh with cooling 4082.49 to 3827.38 kWh. `resstock_2025_fleet`
+  compares bitwise identical: its slab-bearing building finishes degraded
+  on an unrelated attic warning, and a warned home enters no cell of the
+  fleet aggregate. `fleet_same_offset_300s` is bitwise identical: its
+  building carries no slab and no ground-coupled wall.
+- **Pinning tests:** `crates/hares-physics` (the ISO 13370 analytical
+  oracles and the Table A6.3.1-1 rows), `crates/hares-core/tests/
+  envelope_assembly_r.rs` and `resolved_model.rs` (the concrete/dirt
+  assembly and the `ISO 13370 slab` read-back), `crates/hares-envelope/src/
+  boundary_rc.rs` and `tests/structural_envelope_oracle.rs` (the dirt-floor
+  radiative participation and controlled-DC StarMesh conductance),
+  `frame_golden compare-all` (default and `-F dst`), and the OCHRE parity
+  suite (`tests/python/test_ochre_parity.py`,
+  `tests/python/test_thermal_trace.py`).
