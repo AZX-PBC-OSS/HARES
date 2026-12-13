@@ -268,9 +268,13 @@ impl Equipment for ElectricFurnace {
         self.rated_capacity_w = typed.capacity_w.max(0.0);
         self.eir = typed.eir;
         let airflow_m3_s = self.hvac.config.airflow_m3_s_per_w * self.rated_capacity_w;
-        self.fan_power_w = typed
-            .fan_power_w
-            .unwrap_or_else(|| self.hvac.fan_power_w(airflow_m3_s));
+        // The SI specific fan power wins over the absolute `fan_power_w`.
+        // The core carries that specific value, or its default when neither
+        // channel is set; only an absolute-only config bypasses the core here.
+        self.fan_power_w = match (typed.fan_power_w_per_m3_s, typed.fan_power_w) {
+            (Some(_), _) | (None, None) => self.hvac.fan_power_w(airflow_m3_s),
+            (None, Some(w)) => w,
+        };
         typed.ducts.validate("Electric Furnace")?;
         self.hvac.config.duct_dse = typed.ducts.dse_heat.unwrap_or(1.0).clamp(0.0, 1.0);
         self.hvac.config.duct_zone_id = typed.ducts.duct_zone_id.map(ZoneId);
@@ -864,9 +868,13 @@ impl Equipment for GasFurnace {
         self.rated_capacity_w = typed.capacity_w.max(0.0);
         self.fuel_efficiency = typed.afue;
         let airflow_m3_s = self.rated_capacity_w * self.hvac.config.airflow_m3_s_per_w;
-        self.fan_power_w = typed
-            .fan_power_w
-            .unwrap_or_else(|| self.hvac.fan_power_w(airflow_m3_s));
+        // The SI specific fan power wins over the absolute `fan_power_w`.
+        // The core carries that specific value, or its default when neither
+        // channel is set; only an absolute-only config bypasses the core here.
+        self.fan_power_w = match (typed.fan_power_w_per_m3_s, typed.fan_power_w) {
+            (Some(_), _) | (None, None) => self.hvac.fan_power_w(airflow_m3_s),
+            (None, Some(w)) => w,
+        };
         self.hvac.config.duct_dse = typed.ducts.dse_heat.unwrap_or(1.0).clamp(0.0, 1.0);
         self.hvac.config.duct_zone_id = typed.ducts.duct_zone_id.map(ZoneId);
         self.hvac.update_zone_heat_fractions()?;
@@ -2230,6 +2238,184 @@ mod tests {
         eq.init(&cfg, &env(18.0)).expect("gas furnace init");
 
         assert!((eq.fan_power_w - 500.0).abs() < 1e-9);
+    }
+
+    /// The SI specific fan power wins over the absolute `fan_power_w` on the
+    /// gas furnace: the two channels cannot disagree when both are declared.
+    #[test]
+    fn gas_furnace_specific_fan_power_takes_precedence_over_absolute() {
+        const CAPACITY_W: f64 = 10_000.0;
+        const SPECIFIC_W_PER_M3_S: f64 = 1_000.0;
+        let cfg = EquipmentConfig::from_typed(
+            "GF".to_string(),
+            "Gas Furnace".to_string(),
+            GasFurnaceConfig {
+                afue: 0.8,
+                capacity_w: CAPACITY_W,
+                fan_power_w: Some(500.0),
+                fan_power_w_per_m3_s: Some(SPECIFIC_W_PER_M3_S),
+                zone_id: Some(1),
+                ..GasFurnaceConfig::default()
+            },
+        )
+        .unwrap();
+
+        let mut eq = GasFurnace::new(cfg.clone());
+        eq.init(&cfg, &env(18.0)).expect("gas furnace init");
+
+        let airflow_m3_s = eq.hvac.config.airflow_m3_s_per_w * CAPACITY_W;
+        assert!(
+            (eq.fan_power_w - SPECIFIC_W_PER_M3_S * airflow_m3_s).abs() < 1e-9,
+            "the specific value must win over the absolute 500 W, got {}",
+            eq.fan_power_w
+        );
+    }
+
+    /// The electric furnace honours the same specific-over-absolute precedence.
+    #[test]
+    fn electric_furnace_specific_fan_power_takes_precedence_over_absolute() {
+        const CAPACITY_W: f64 = 8_000.0;
+        const SPECIFIC_W_PER_M3_S: f64 = 900.0;
+        let cfg = EquipmentConfig::from_typed(
+            "EF".to_string(),
+            "Electric Furnace".to_string(),
+            ElectricFurnaceConfig {
+                eir: 1.0,
+                capacity_w: CAPACITY_W,
+                fan_power_w: Some(400.0),
+                fan_power_w_per_m3_s: Some(SPECIFIC_W_PER_M3_S),
+                zone_id: Some(1),
+                ..ElectricFurnaceConfig::default()
+            },
+        )
+        .unwrap();
+
+        let mut eq = ElectricFurnace::new(cfg.clone());
+        eq.init(&cfg, &env(18.0)).expect("electric furnace init");
+
+        let airflow_m3_s = eq.hvac.config.airflow_m3_s_per_w * CAPACITY_W;
+        assert!(
+            (eq.fan_power_w - SPECIFIC_W_PER_M3_S * airflow_m3_s).abs() < 1e-9,
+            "the specific value must win over the absolute 400 W, got {}",
+            eq.fan_power_w
+        );
+    }
+
+    /// A gravity furnace's `0.0` specific fan power stays zero through
+    /// stepping: the burner still fires, but the blower draws nothing.
+    #[test]
+    fn gas_furnace_gravity_specific_fan_power_delivers_no_fan_electricity() {
+        let cfg = EquipmentConfig::from_typed(
+            "GF".to_string(),
+            "Gas Furnace".to_string(),
+            GasFurnaceConfig {
+                afue: 0.8,
+                capacity_w: 10_000.0,
+                fan_power_w_per_m3_s: Some(0.0),
+                zone_id: Some(1),
+                ..GasFurnaceConfig::default()
+            },
+        )
+        .unwrap();
+
+        let mut eq = GasFurnace::new(cfg.clone());
+        let env = env(18.0);
+        eq.init(&cfg, &env).expect("gas furnace init");
+        assert_eq!(eq.fan_power_w, 0.0, "0.0 must not fall back to the default");
+
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.update_control(&env);
+        eq.step(&env, Duration::from_secs(60), &mut ports)
+            .expect("gravity furnace step");
+
+        assert_eq!(
+            ports.electrical.net_active_w(),
+            0.0,
+            "a gravity furnace draws no blower power"
+        );
+        assert!(
+            ports.fuel.get(hares_types::FuelType::Gas) > 0.0,
+            "the gravity furnace still burns fuel"
+        );
+    }
+
+    /// Re-initializing a furnace without either fan-power channel resets the
+    /// core to `DEFAULT_FAN_POWER_W_PER_M3_S` rather than keeping the first
+    /// init's value, so repeated init calls on one object are idempotent.
+    #[test]
+    fn furnace_reinit_without_specific_fan_power_resets_to_default() {
+        let capacity_w = 3.0 * W_PER_TON;
+        let with_specific = EquipmentConfig::from_typed(
+            "GF".to_string(),
+            "Gas Furnace".to_string(),
+            GasFurnaceConfig {
+                afue: 0.8,
+                capacity_w,
+                fan_power_w_per_m3_s: Some(1_000.0),
+                zone_id: Some(1),
+                ..GasFurnaceConfig::default()
+            },
+        )
+        .unwrap();
+        let without = EquipmentConfig::from_typed(
+            "GF".to_string(),
+            "Gas Furnace".to_string(),
+            GasFurnaceConfig {
+                afue: 0.8,
+                capacity_w,
+                zone_id: Some(1),
+                ..GasFurnaceConfig::default()
+            },
+        )
+        .unwrap();
+
+        let mut eq = GasFurnace::new(with_specific.clone());
+        eq.init(&with_specific, &env(18.0)).expect("first init");
+        let airflow_m3_s = eq.hvac.config.airflow_m3_s_per_w * capacity_w;
+        assert!((eq.fan_power_w - 1_000.0 * airflow_m3_s).abs() < 1e-9);
+
+        eq.init(&without, &env(18.0)).expect("second init");
+        // 0.365 W per cubic foot per minute, expressed in SI.
+        let expected_default = 773.391_201_200_600_1 * airflow_m3_s;
+        assert!(
+            (eq.fan_power_w - expected_default).abs() < 1e-9,
+            "a re-init without a fan-power channel resets to the rated default: \
+             expected {expected_default}, got {}",
+            eq.fan_power_w
+        );
+        assert!(
+            (eq.fan_power_w - 1_000.0 * airflow_m3_s).abs() > 1.0,
+            "the first init's specific value must be cleared"
+        );
+    }
+
+    /// A negative specific fan power is rejected at init, naming the field.
+    #[test]
+    fn gas_furnace_init_rejects_negative_specific_fan_power() {
+        let cfg = EquipmentConfig::from_typed(
+            "GF".to_string(),
+            "Gas Furnace".to_string(),
+            GasFurnaceConfig {
+                afue: 0.8,
+                capacity_w: 10_000.0,
+                fan_power_w_per_m3_s: Some(-0.5),
+                zone_id: Some(1),
+                ..GasFurnaceConfig::default()
+            },
+        )
+        .unwrap();
+
+        let mut eq = GasFurnace::new(cfg.clone());
+        let err = eq
+            .init(&cfg, &env(18.0))
+            .expect_err("a negative specific fan power is rejected");
+        assert!(
+            err.to_string().contains("fan_power_w_per_m3_s"),
+            "the error names the field: {err}"
+        );
     }
 
     /// Fuel consumption is independent of duct DSE -- the furnace burns the same

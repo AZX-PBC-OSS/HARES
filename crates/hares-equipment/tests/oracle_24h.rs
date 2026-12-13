@@ -132,6 +132,7 @@ fn oracle_gas_furnace_24h_constant_heating() {
             afue,
             fraction_load_served: None,
             fan_power_w: Some(0.0),
+            fan_power_w_per_m3_s: None,
             number_of_speeds: 1,
             stage_heating_capacities_w: None,
             stage_heating_eirs: None,

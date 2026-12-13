@@ -661,6 +661,7 @@ pub fn autosize_equipment_capacities(
             if is_electric_resistance_heating(spec) {
                 preserve_typed_config_field(spec, "eir");
             }
+            preserve_typed_config_field(spec, "fan_power_w_per_m3_s");
             preserve_typed_config_field(spec, "secondary_pf");
             let electrical_bus_id = spec
                 .typed_config
@@ -2227,6 +2228,124 @@ mod tests {
                 spec.name
             );
         }
+    }
+
+    /// Furnace specific fan power survives autosizing from both supported
+    /// sources: a typed SI override and the raw CFM parameter an HPXML spec
+    /// carries while its typed config waits for a capacity.
+    #[test]
+    fn autosize_rebuild_preserves_specific_fan_power() {
+        let declared_specific = 1_059.44_f64;
+        let mut params = Map::new();
+        params.insert("autosize_heating".to_string(), json!(true));
+        params.insert("efficiency_afue".to_string(), json!(0.92));
+        let mut specs = vec![EquipmentSpec {
+            name: "Gas Furnace".to_string(),
+            instance_name: Some("Gas Furnace".to_string()),
+            fuel_type: FuelType::Gas,
+            parameters: params,
+            zip_params: None,
+            typed_overrides: Map::new(),
+            typed_config: Some(hares_equipment::EquipmentConfig::with_payload(
+                "Gas Furnace".to_string(),
+                "Gas Furnace".to_string(),
+                hares_equipment::ConfigPayload::Typed {
+                    type_name: "Gas Furnace".to_string(),
+                    version: 1,
+                    data: json!({
+                        "capacity_w": 10_000.0,
+                        "afue": 0.92,
+                        "fan_power_w_per_m3_s": declared_specific,
+                        "zone_id": 1,
+                        "setpoint": {}
+                    }),
+                },
+            )),
+            system_id: None,
+            related_hvac_idref: None,
+            primary_role: None,
+            heating_setpoint_source: None,
+            cooling_setpoint_source: None,
+            electrical_bus_id: None,
+        }];
+        let mut hpxml_params = Map::new();
+        hpxml_params.insert("autosize_heating".to_string(), json!(true));
+        hpxml_params.insert("efficiency_afue".to_string(), json!(0.92));
+        hpxml_params.insert("fan_power_w_per_cfm".to_string(), json!(0.5));
+        hpxml_params.insert("auxiliary_power_w".to_string(), json!(300.0));
+        specs.push(EquipmentSpec {
+            name: "Gas Furnace".to_string(),
+            instance_name: Some("HPXML Gas Furnace".to_string()),
+            fuel_type: FuelType::Gas,
+            parameters: hpxml_params,
+            zip_params: None,
+            typed_overrides: Map::new(),
+            typed_config: None,
+            system_id: None,
+            related_hvac_idref: None,
+            primary_role: None,
+            heating_setpoint_source: None,
+            cooling_setpoint_source: None,
+            electrical_bus_id: None,
+        });
+
+        let defaults = hares_input::DefaultsStore::load(&crate::dwelling::shipped_defaults_dir())
+            .expect("the shipped defaults tree loads");
+        for spec in &mut specs {
+            hares_input::resolve_dx_spec_with_defaults(spec, &defaults, &mut Vec::new())
+                .expect("the autosized spec resolves");
+        }
+
+        let env = one_zone_env(20.0, 10.0);
+        let thermal = build_1r1c_solver(&env, 20.0);
+        let ctx = AutosizeContext {
+            design_conditions: Some(DesignConditions {
+                heating_design_db_c: -10.0,
+                cooling_design_db_c: 35.0,
+            }),
+            weather_lat: 0.0,
+            weather_lon: 0.0,
+            weather_elevation_m: 0.0,
+            duct_params: DuctDseParams::default(),
+            internal_gains_w: 0.0,
+            internal_gains_latent_w: 0.0,
+        };
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &minimal_building(), ZONE)
+            .expect("the furnace specs autosize");
+
+        let hares_equipment::ConfigPayload::Typed { data, .. } = &specs[0]
+            .typed_config
+            .as_ref()
+            .expect("autosizing produces a typed config")
+            .payload
+        else {
+            panic!("the autosized config stays typed")
+        };
+        let specific = data
+            .get("fan_power_w_per_m3_s")
+            .and_then(serde_json::Value::as_f64)
+            .expect("the rebuilt config carries the specific fan power");
+        assert!(
+            (specific - declared_specific).abs() < 1e-12,
+            "the rebuild must preserve fan_power_w_per_m3_s={declared_specific}, got {specific}"
+        );
+
+        let hpxml_config: hares_equipment::GasFurnaceConfig = specs[1]
+            .typed_config
+            .as_ref()
+            .expect("the HPXML autosize rebuild produces a typed config")
+            .typed()
+            .expect("the rebuilt HPXML furnace config deserializes");
+        assert_eq!(hpxml_config.fan_power_w, None);
+        let hpxml_specific = hpxml_config
+            .fan_power_w_per_m3_s
+            .expect("the HPXML CFM parameter converts to the SI field");
+        let expected_hpxml = 0.5 / hares_physics::constants::CFM_TO_M3_S;
+        assert!(
+            (hpxml_specific - expected_hpxml).abs() < 1e-9,
+            "the HPXML rebuild must convert 0.5 W/CFM to {expected_hpxml}, \
+             not fall back to EAE or the default; got {hpxml_specific}"
+        );
     }
 
     /// An autosized DX spec whose typed config carries a placeholder scalar

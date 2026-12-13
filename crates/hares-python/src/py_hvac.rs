@@ -335,6 +335,10 @@ pub struct PyGasFurnace {
     pub zone_id: Option<u16>,
     #[pyo3(get)]
     pub fan_power_w: Option<f64>,
+    /// Specific fan power [W/(m^3/s)], the SI form of HPXML's
+    /// `FanPowerWattsPerCFM`. Takes precedence over `fan_power_w`.
+    #[pyo3(get)]
+    pub fan_power_w_per_m3_s: Option<f64>,
     #[pyo3(get)]
     pub number_of_speeds: Option<u8>,
     #[pyo3(get)]
@@ -348,7 +352,7 @@ pub struct PyGasFurnace {
 #[pymethods]
 impl PyGasFurnace {
     #[new]
-    #[pyo3(signature = (name, autosize=true, capacity_w=None, afue=None, zone_id=None, fan_power_w=None, number_of_speeds=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, electrical_bus_id=None))]
+    #[pyo3(signature = (name, autosize=true, capacity_w=None, afue=None, zone_id=None, fan_power_w=None, number_of_speeds=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, electrical_bus_id=None, *, fan_power_w_per_m3_s=None))]
     // PyO3 #[new] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -363,6 +367,7 @@ impl PyGasFurnace {
         cooling_setpoint_c: Option<f64>,
         oversizing_factor: Option<f64>,
         electrical_bus_id: Option<u16>,
+        fan_power_w_per_m3_s: Option<f64>,
     ) -> PyResult<Self> {
         if !autosize && capacity_w.is_none() {
             return Err(PyValueError::new_err(
@@ -383,6 +388,13 @@ impl PyGasFurnace {
                 "GasFurnace: afue must be between 0 and 1",
             ));
         }
+        if let Some(v) = fan_power_w_per_m3_s
+            && (!v.is_finite() || v < 0.0)
+        {
+            return Err(PyValueError::new_err(
+                "GasFurnace: fan_power_w_per_m3_s must be finite and non-negative",
+            ));
+        }
         Ok(Self {
             electrical_bus_id,
             name,
@@ -391,6 +403,7 @@ impl PyGasFurnace {
             afue,
             zone_id,
             fan_power_w,
+            fan_power_w_per_m3_s,
             number_of_speeds,
             heating_setpoint_c,
             cooling_setpoint_c,
@@ -416,6 +429,7 @@ pub fn gas_furnace_spec_from_py(gf: &PyGasFurnace) -> PyResult<EquipmentSpec> {
     insert_opt(&mut params, "efficiency_afue", gf.afue);
     insert_opt(&mut params, "zone_id", gf.zone_id);
     insert_opt(&mut params, "fan_power_w", gf.fan_power_w);
+    insert_opt(&mut params, "fan_power_w_per_m3_s", gf.fan_power_w_per_m3_s);
     insert_opt(&mut params, "number_of_speeds", gf.number_of_speeds);
     insert_opt(&mut params, "heating_setpoint_c", gf.heating_setpoint_c);
     insert_opt(&mut params, "cooling_setpoint_c", gf.cooling_setpoint_c);
@@ -433,6 +447,7 @@ pub fn gas_furnace_spec_from_py(gf: &PyGasFurnace) -> PyResult<EquipmentSpec> {
             afue: gf.afue.unwrap_or(0.80),
             zone_id: gf.zone_id,
             fan_power_w: gf.fan_power_w,
+            fan_power_w_per_m3_s: gf.fan_power_w_per_m3_s,
             number_of_speeds: gf.number_of_speeds.unwrap_or(1),
             setpoint: setpoint_config(gf.heating_setpoint_c, gf.cooling_setpoint_c),
             ..GasFurnaceConfig::default()
@@ -2449,6 +2464,10 @@ pub struct PyElectricFurnace {
     pub zone_id: Option<u16>,
     #[pyo3(get)]
     pub fan_power_w: Option<f64>,
+    /// Specific fan power [W/(m^3/s)], the SI form of HPXML's
+    /// `FanPowerWattsPerCFM`. Takes precedence over `fan_power_w`.
+    #[pyo3(get)]
+    pub fan_power_w_per_m3_s: Option<f64>,
     #[pyo3(get)]
     pub heating_setpoint_c: Option<f64>,
     #[pyo3(get)]
@@ -2462,7 +2481,7 @@ pub struct PyElectricFurnace {
 #[pymethods]
 impl PyElectricFurnace {
     #[new]
-    #[pyo3(signature = (name, autosize=true, capacity_w=None, eir=None, zone_id=None, fan_power_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, secondary_pf=None, electrical_bus_id=None))]
+    #[pyo3(signature = (name, autosize=true, capacity_w=None, eir=None, zone_id=None, fan_power_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, secondary_pf=None, electrical_bus_id=None, fan_power_w_per_m3_s=None))]
     // PyO3 #[new] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -2477,6 +2496,7 @@ impl PyElectricFurnace {
         oversizing_factor: Option<f64>,
         secondary_pf: Option<&Bound<'_, PyAny>>,
         electrical_bus_id: Option<u16>,
+        fan_power_w_per_m3_s: Option<f64>,
     ) -> PyResult<Self> {
         if !autosize && capacity_w.is_none() {
             return Err(PyValueError::new_err(
@@ -2497,6 +2517,13 @@ impl PyElectricFurnace {
                 "ElectricFurnace: eir must be positive and finite",
             ));
         }
+        if let Some(v) = fan_power_w_per_m3_s
+            && (!v.is_finite() || v < 0.0)
+        {
+            return Err(PyValueError::new_err(
+                "ElectricFurnace: fan_power_w_per_m3_s must be finite and non-negative",
+            ));
+        }
         let secondary_pf =
             parse_secondary_pf("ElectricFurnace", secondary_pf, SecondaryMotor::FanOnly)?;
         Ok(Self {
@@ -2507,6 +2534,7 @@ impl PyElectricFurnace {
             eir,
             zone_id,
             fan_power_w,
+            fan_power_w_per_m3_s,
             heating_setpoint_c,
             cooling_setpoint_c,
             oversizing_factor,
@@ -2538,6 +2566,7 @@ pub fn electric_furnace_spec_from_py(ef: &PyElectricFurnace) -> PyResult<Equipme
     params.insert("eir".into(), json!(eir));
     insert_opt(&mut params, "zone_id", ef.zone_id);
     insert_opt(&mut params, "fan_power_w", ef.fan_power_w);
+    insert_opt(&mut params, "fan_power_w_per_m3_s", ef.fan_power_w_per_m3_s);
     insert_opt(&mut params, "heating_setpoint_c", ef.heating_setpoint_c);
     insert_opt(&mut params, "cooling_setpoint_c", ef.cooling_setpoint_c);
     if ef.autosize
@@ -2555,6 +2584,7 @@ pub fn electric_furnace_spec_from_py(ef: &PyElectricFurnace) -> PyResult<Equipme
             eir,
             zone_id: ef.zone_id,
             fan_power_w: ef.fan_power_w,
+            fan_power_w_per_m3_s: ef.fan_power_w_per_m3_s,
             setpoint: setpoint_config(ef.heating_setpoint_c, ef.cooling_setpoint_c),
             secondary_pf: ef.secondary_pf,
             ..ElectricFurnaceConfig::default()

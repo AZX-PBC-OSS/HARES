@@ -30,6 +30,7 @@ from hares import (
     ElectricBoiler,
     ElectricFurnace,
     EndUse,
+    GasFurnace,
     HvacCurveSet,
     HvacRating,
     MSHPCooler,
@@ -756,6 +757,126 @@ class TestElectricResistanceEir:
 
         assert resolved["rated_eir"] == pytest.approx(1.15)
         assert resolved["efficiency"] == pytest.approx(1.0 / 1.15)
+
+
+class TestFurnaceSpecificFanPower:
+    """The keyword-only ``fan_power_w_per_m3_s`` surface on both furnaces:
+    the getter round-trips it, construction fails closed on an invalid value,
+    and the value reaches a real assembled dwelling's blower draw."""
+
+    def test_specific_fan_power_round_trips_on_both_furnaces(self) -> None:
+        gas = GasFurnace(
+            "Gas", autosize=False, capacity_w=10_000.0, fan_power_w_per_m3_s=1_000.0
+        )
+        assert gas.fan_power_w_per_m3_s == 1_000.0
+        electric = ElectricFurnace(
+            "Electric",
+            autosize=False,
+            capacity_w=10_000.0,
+            fan_power_w_per_m3_s=900.0,
+        )
+        assert electric.fan_power_w_per_m3_s == 900.0
+        for furnace in (gas, electric):
+            with pytest.raises(AttributeError):
+                setattr(  # noqa: B010  # deliberate write to a read-only property
+                    furnace, "fan_power_w_per_m3_s", 0.0
+                )
+
+    def test_absent_specific_fan_power_reads_none(self) -> None:
+        assert GasFurnace("Gas", autosize=True).fan_power_w_per_m3_s is None
+        assert ElectricFurnace("Electric", autosize=True).fan_power_w_per_m3_s is None
+
+    def test_specific_fan_power_is_keyword_only(self) -> None:
+        with pytest.raises(TypeError):
+            GasFurnace(
+                "Gas",
+                True,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                1_000.0,  # pyright: ignore[reportCallIssue]  # positional is invalid
+            )
+        with pytest.raises(TypeError):
+            ElectricFurnace(
+                "Electric",
+                True,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                1_000.0,  # pyright: ignore[reportCallIssue]  # positional is invalid
+            )
+
+    @pytest.mark.parametrize("value", [-1.0, float("nan"), float("inf")])
+    def test_invalid_specific_fan_power_is_rejected(self, value: float) -> None:
+        with pytest.raises(ValueError, match="fan_power_w_per_m3_s"):
+            GasFurnace(
+                "Gas", autosize=False, capacity_w=10_000.0, fan_power_w_per_m3_s=value
+            )
+        with pytest.raises(ValueError, match="fan_power_w_per_m3_s"):
+            ElectricFurnace(
+                "Electric",
+                autosize=False,
+                capacity_w=10_000.0,
+                fan_power_w_per_m3_s=value,
+            )
+
+    @pytest.mark.parametrize(
+        ("factory", "autosize"),
+        [
+            (GasFurnace, True),
+            (GasFurnace, False),
+            (ElectricFurnace, True),
+            (ElectricFurnace, False),
+        ],
+        ids=["gas-autosized", "gas-fixed", "electric-autosized", "electric-fixed"],
+    )
+    def test_specific_fan_power_scales_the_assembled_blower_draw(
+        self, factory, autosize: bool
+    ) -> None:
+        def first_step_electric_power(specific: float) -> float:
+            if factory is GasFurnace:
+                equipment = GasFurnace(
+                    "Furnace",
+                    autosize=autosize,
+                    capacity_w=None if autosize else 10_000.0,
+                    afue=0.8,
+                    heating_setpoint_c=30.0,
+                    fan_power_w_per_m3_s=specific,
+                )
+            else:
+                equipment = ElectricFurnace(
+                    "Furnace",
+                    autosize=autosize,
+                    capacity_w=None if autosize else 10_000.0,
+                    heating_setpoint_c=30.0,
+                    fan_power_w_per_m3_s=specific,
+                )
+            bp = _replace_hvac(_blueprint(duration_s=3600), heating=equipment)
+            dw = bp.build()
+            dw.initialize()
+            return float(dw.step()["net_electric_power_w"])
+
+        without_blower = first_step_electric_power(0.0)
+        single = first_step_electric_power(1_000.0)
+        double = first_step_electric_power(2_000.0)
+
+        # The thermostat's feedback on the blower's waste heat keeps the
+        # increase from being exactly linear, but the blower draw must rise
+        # with the specific fan power, proving the value reached the runtime.
+        assert single > without_blower, "the blower draw must rise above zero fan power"
+        assert double > single, "a larger specific fan power must draw more"
+        assert single - without_blower > 1.0, "the specific fan power must draw real power"
+        assert double - single > 1.0
 
 
 class TestSecondaryMotorPf:

@@ -11,6 +11,7 @@ use super::core_config::default_one;
 use super::core_config::equipment_type_name;
 use super::core_config::validate_eir;
 use super::core_config::validate_load_fraction;
+use super::core_config::validate_specific_fan_power;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -42,6 +43,13 @@ pub struct GasFurnaceConfig {
     pub fraction_load_served: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fan_power_w: Option<f64>,
+    /// Specific fan power [W/(m^3/s)]: the blower's rated watts per unit
+    /// supply airflow. HPXML's `<extension><FanPowerWattsPerCFM>` is
+    /// converted to this SI value at the input boundary. `0.0` is a valid
+    /// value (a gravity furnace has no blower); when set it takes precedence
+    /// over [`Self::fan_power_w`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fan_power_w_per_m3_s: Option<f64>,
     #[serde(default = "default_one")]
     pub number_of_speeds: u8,
     /// Per-stage heating capacities (W): the stage ladder the control's
@@ -77,6 +85,7 @@ impl Default for GasFurnaceConfig {
             afue: 0.80,
             fraction_load_served: None,
             fan_power_w: None,
+            fan_power_w_per_m3_s: None,
             number_of_speeds: 1,
             stage_heating_capacities_w: None,
             stage_heating_eirs: None,
@@ -111,6 +120,11 @@ impl GasFurnaceConfig {
             "fraction_load_served",
             self.fraction_load_served,
         )?;
+        validate_specific_fan_power(
+            "GasFurnaceConfig",
+            "fan_power_w_per_m3_s",
+            self.fan_power_w_per_m3_s,
+        )?;
         self.ducts.validate("GasFurnaceConfig")?;
         Ok(())
     }
@@ -134,6 +148,13 @@ pub struct ElectricFurnaceConfig {
     pub fraction_load_served: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fan_power_w: Option<f64>,
+    /// Specific fan power [W/(m^3/s)]: the blower's rated watts per unit
+    /// supply airflow. HPXML's `<extension><FanPowerWattsPerCFM>` is
+    /// converted to this SI value at the input boundary. `0.0` is a valid
+    /// value (a gravity furnace has no blower); when set it takes precedence
+    /// over [`Self::fan_power_w`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fan_power_w_per_m3_s: Option<f64>,
     #[serde(default = "default_one")]
     pub number_of_speeds: u8,
     pub setpoint: HvacSetpointConfig,
@@ -159,6 +180,7 @@ impl Default for ElectricFurnaceConfig {
             eir: 1.0,
             fraction_load_served: None,
             fan_power_w: None,
+            fan_power_w_per_m3_s: None,
             number_of_speeds: 1,
             setpoint: HvacSetpointConfig::default(),
             ducts: DuctConfig::default(),
@@ -174,6 +196,11 @@ impl ElectricFurnaceConfig {
     /// override is refused (an electric furnace has no circulation pump).
     pub fn validate(&self) -> crate::Result<()> {
         validate_eir("ElectricFurnaceConfig", self.eir)?;
+        validate_specific_fan_power(
+            "ElectricFurnaceConfig",
+            "fan_power_w_per_m3_s",
+            self.fan_power_w_per_m3_s,
+        )?;
         if let Some(pf) = &self.secondary_pf {
             pf.validate_fan_only("ElectricFurnaceConfig")?;
         }
@@ -599,6 +626,13 @@ impl hares_types::DescribeFields for GasFurnaceConfig {
                 },
             ),
             (
+                "fan_power_w_per_m3_s",
+                hares_types::FieldMeta {
+                    description: Some("the blower's specific fan power, W/(m^3/s)"),
+                    ..Default::default()
+                },
+            ),
+            (
                 "number_of_speeds",
                 hares_types::FieldMeta {
                     description: Some("the number of speed stages"),
@@ -681,6 +715,13 @@ impl hares_types::DescribeFields for ElectricFurnaceConfig {
                 "fan_power_w",
                 hares_types::FieldMeta {
                     description: Some("the fan's rated power, watts"),
+                    ..Default::default()
+                },
+            ),
+            (
+                "fan_power_w_per_m3_s",
+                hares_types::FieldMeta {
+                    description: Some("the blower's specific fan power, W/(m^3/s)"),
                     ..Default::default()
                 },
             ),
@@ -1669,5 +1710,69 @@ mod tests {
                 ..ElectricBaseboardConfig::default()
             },
         );
+    }
+
+    /// Both furnace configs accept an absent, zero, or positive specific fan
+    /// power (a gravity furnace's `0.0` must stay valid) and reject a negative
+    /// or non-finite one fail-closed, naming the field.
+    #[test]
+    fn furnace_configs_validate_specific_fan_power() {
+        use hares_types::HaresError;
+
+        for value in [None, Some(0.0), Some(0.5), Some(1_059.44)] {
+            GasFurnaceConfig {
+                capacity_w: 10_000.0,
+                afue: 0.80,
+                fan_power_w_per_m3_s: value,
+                ..GasFurnaceConfig::default()
+            }
+            .validate()
+            .unwrap_or_else(|e| panic!("GasFurnaceConfig fan power {value:?} must be valid: {e}"));
+            ElectricFurnaceConfig {
+                capacity_w: 10_000.0,
+                eir: 1.0,
+                fan_power_w_per_m3_s: value,
+                ..ElectricFurnaceConfig::default()
+            }
+            .validate()
+            .unwrap_or_else(|e| {
+                panic!("ElectricFurnaceConfig fan power {value:?} must be valid: {e}")
+            });
+        }
+
+        for value in [
+            Some(-0.1),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+        ] {
+            let err = GasFurnaceConfig {
+                capacity_w: 10_000.0,
+                afue: 0.80,
+                fan_power_w_per_m3_s: value,
+                ..GasFurnaceConfig::default()
+            }
+            .validate()
+            .expect_err("an invalid GasFurnaceConfig specific fan power is rejected");
+            assert!(matches!(err, HaresError::Equipment(_)), "{err}");
+            assert!(
+                err.to_string().contains("fan_power_w_per_m3_s"),
+                "the error names the field: {err}"
+            );
+
+            let err = ElectricFurnaceConfig {
+                capacity_w: 10_000.0,
+                eir: 1.0,
+                fan_power_w_per_m3_s: value,
+                ..ElectricFurnaceConfig::default()
+            }
+            .validate()
+            .expect_err("an invalid ElectricFurnaceConfig specific fan power is rejected");
+            assert!(matches!(err, HaresError::Equipment(_)), "{err}");
+            assert!(
+                err.to_string().contains("fan_power_w_per_m3_s"),
+                "the error names the field: {err}"
+            );
+        }
     }
 }

@@ -134,6 +134,7 @@ fn gas_furnace_config(name: &str) -> EquipmentConfig {
             capacity_w: 10_000.0,
             number_of_speeds: 1,
             fan_power_w: Some(0.0),
+            fan_power_w_per_m3_s: None,
             stage_heating_capacities_w: None,
             stage_heating_eirs: None,
             setpoint: HvacSetpointConfig::default(),
@@ -155,6 +156,7 @@ fn electric_furnace_config(name: &str) -> EquipmentConfig {
             capacity_w: 10_000.0,
             number_of_speeds: 1,
             fan_power_w: Some(0.0),
+            fan_power_w_per_m3_s: None,
             setpoint: HvacSetpointConfig::default(),
             ducts: DuctConfig::default(),
             secondary_pf: None,
@@ -437,6 +439,7 @@ fn gas_furnace_consumes_gas_fuel() {
             capacity_w: 10_000.0,
             number_of_speeds: 1,
             fan_power_w: Some(400.0),
+            fan_power_w_per_m3_s: None,
             stage_heating_capacities_w: None,
             stage_heating_eirs: None,
             setpoint: HvacSetpointConfig::default(),
@@ -509,6 +512,58 @@ fn electric_furnace_consumes_electricity() {
         ports.fuel.get(FuelType::Gas).abs() < 1e-6,
         "electric furnace must consume zero gas, got {:.4} W",
         ports.fuel.get(FuelType::Gas),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 4b. gas_furnace_specific_fan_power_produces_matching_blower_draw
+//     The SI specific fan power produces `specific * airflow` blower watts
+//     at full duty, so the HPXML FanPowerWattsPerCFM reaches the runtime.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gas_furnace_specific_fan_power_produces_matching_blower_draw() {
+    use hares_equipment::hvac::AIRFLOW_HEATING_M3_S_PER_W;
+    const CAPACITY_W: f64 = 10_000.0;
+    const SPECIFIC_W_PER_M3_S: f64 = 1_000.0;
+
+    let cfg = EquipmentConfig::from_typed(
+        "GF".to_string(),
+        "Gas Furnace".to_string(),
+        GasFurnaceConfig {
+            equipment_id: None,
+            zone_id: Some(1),
+            afue: 0.8,
+            fraction_load_served: None,
+            capacity_w: CAPACITY_W,
+            number_of_speeds: 1,
+            fan_power_w: None,
+            fan_power_w_per_m3_s: Some(SPECIFIC_W_PER_M3_S),
+            stage_heating_capacities_w: None,
+            stage_heating_eirs: None,
+            setpoint: HvacSetpointConfig::default(),
+            ducts: DuctConfig::default(),
+        },
+    )
+    .unwrap();
+
+    let registry = EquipmentRegistry::new();
+    let env = env_with_zone_temp(18.0);
+    let mut eq = registry.create("Gas Furnace", cfg.clone()).unwrap();
+    eq.init(&cfg, &env).unwrap();
+    eq.update_control(&env);
+    let mut ports = ports_for_zone1();
+    eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+
+    let expected_fan_w = SPECIFIC_W_PER_M3_S * CAPACITY_W * AIRFLOW_HEATING_M3_S_PER_W;
+    let fan_w = ports.electrical.net_active_w();
+    assert!(
+        (fan_w - expected_fan_w).abs() < 1.0,
+        "expected the specific fan power to draw {expected_fan_w:.1} W, got {fan_w:.1} W"
+    );
+    assert!(
+        ports.fuel.get(FuelType::Gas) > 0.0,
+        "the furnace still burns gas while the blower runs"
     );
 }
 
@@ -935,6 +990,7 @@ fn electric_resistance_heaters_use_eir_as_input_ratio() {
             capacity_w: THERMAL_OUTPUT_W,
             number_of_speeds: 1,
             fan_power_w: Some(0.0),
+            fan_power_w_per_m3_s: None,
             setpoint: HvacSetpointConfig::default(),
             ducts: DuctConfig::default(),
             secondary_pf: None,
@@ -2031,6 +2087,7 @@ fn fsm_both_paths_respect_min_cycle_time_lockout() {
             capacity_w: 10_000.0,
             number_of_speeds: 1,
             fan_power_w: Some(0.0),
+            fan_power_w_per_m3_s: None,
             stage_heating_capacities_w: None,
             stage_heating_eirs: None,
             setpoint: HvacSetpointConfig::default(),
@@ -3704,6 +3761,7 @@ fn update_mode_heating_to_deadband_transition() {
             capacity_w: 10_000.0,
             number_of_speeds: 1,
             fan_power_w: Some(0.0),
+            fan_power_w_per_m3_s: None,
             stage_heating_capacities_w: None,
             stage_heating_eirs: None,
             setpoint: HvacSetpointConfig::default(),
@@ -4459,6 +4517,7 @@ fn furnace_thermal_port_equals_rated_capacity_at_sf1() {
             capacity_w: CAPACITY_W,
             number_of_speeds: 1,
             fan_power_w: Some(0.0),
+            fan_power_w_per_m3_s: None,
             setpoint: HvacSetpointConfig::default(),
             ducts: DuctConfig::default(),
             secondary_pf: None,
@@ -5585,6 +5644,7 @@ fn electric_furnace_secondary_pf_config(fan_power_w: f64, fan_pf: Option<f64>) -
             capacity_w: 10_000.0,
             number_of_speeds: 1,
             fan_power_w: Some(fan_power_w),
+            fan_power_w_per_m3_s: None,
             setpoint: HvacSetpointConfig::default(),
             ducts: DuctConfig::default(),
             secondary_pf: fan_pf.map(|fan| SecondaryMotorPfConfig {

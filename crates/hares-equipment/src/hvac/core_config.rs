@@ -522,6 +522,27 @@ pub(super) fn validate_eir(owner: &str, eir: f64) -> crate::Result<()> {
     Ok(())
 }
 
+/// Fail-closed validation of a blower's specific fan power [W/(m^3/s)].
+///
+/// Specific fan power is a non-negative physical quantity, so a non-finite or
+/// negative value is rejected while `0.0` stays valid: a gravity furnace has
+/// no blower and must not fall back to the default. `owner` names the config
+/// and `field` the key so the error identifies the offending input.
+pub(crate) fn validate_specific_fan_power(
+    owner: &str,
+    field: &str,
+    value: Option<f64>,
+) -> crate::Result<()> {
+    if let Some(v) = value
+        && (!v.is_finite() || v < 0.0)
+    {
+        return Err(HaresError::Equipment(format!(
+            "{owner}: {field} must be finite and non-negative, got {v}"
+        )));
+    }
+    Ok(())
+}
+
 /// Fail-closed validation that an explicit `speed_control_mode` agrees with
 /// the declared stage count and any per-stage tables.
 ///
