@@ -6,13 +6,14 @@ use std::sync::Arc;
 use chrono::{DateTime, Datelike, Duration, FixedOffset};
 use hares_input::{
     EquipmentSpec, HvacStageTable, InputRecords, InputSource, ParsedInputs, SiteLocation,
-    WeatherInput, epw::DesignConditions, hpxml::resolve_equipment, resolve_dx_spec_with_defaults,
-    site_location::resolve_site_location,
+    WeatherDstDates, WeatherInput, epw::DesignConditions, hpxml::resolve_equipment,
+    resolve_dx_spec_with_defaults, site_location::resolve_site_location,
 };
 use hares_output::Catalogue;
-use hares_types::{EndUse, HaresError, Warning};
+use hares_types::{DstWindow, EndUse, HaresError, Warning};
 
 use super::solver_builder::{WeatherAverages, compute_weather_averages};
+use crate::clock::DstRule;
 use crate::derive_dwelling_rng_scenario;
 use crate::dwelling::{DwellingConfig, DwellingSettings, WarningLog};
 use crate::resolved::ResolvedModel;
@@ -43,8 +44,7 @@ pub struct DwellingBlueprint {
     pub(super) local_start: DateTime<FixedOffset>,
     pub(super) init_chrono: Duration,
     pub(super) time_res: std::time::Duration,
-    #[cfg(feature = "dst")]
-    pub(super) parsed_civil_tz: Option<chrono_tz::Tz>,
+    pub(super) dst_rule: DstRule,
     pub(super) rng: rand_chacha::ChaCha8Rng,
     /// Whether a `DwellingBlueprintBuilder` mutator changed the parsed
     /// equipment before this blueprint froze: a run built from it is not
@@ -270,8 +270,7 @@ impl DwellingBlueprint {
             local_start: self.local_start,
             init_chrono: self.init_chrono,
             time_res: self.time_res,
-            #[cfg(feature = "dst")]
-            parsed_civil_tz: self.parsed_civil_tz,
+            dst_rule: self.dst_rule,
             input_records: self.input_records.clone(),
             blueprint_edited: self.blueprint_edited,
             #[cfg(feature = "experimental-scriptf")]
@@ -302,8 +301,7 @@ pub struct DwellingBlueprintBuilder {
     pub(super) local_start: DateTime<FixedOffset>,
     pub(super) init_chrono: Duration,
     pub(super) time_res: std::time::Duration,
-    #[cfg(feature = "dst")]
-    pub(super) parsed_civil_tz: Option<chrono_tz::Tz>,
+    pub(super) dst_rule: DstRule,
     pub(super) input_records: Option<InputRecords>,
     /// Whether a mutator changed the parsed equipment: frozen into the
     /// blueprint as the blueprint-edited replay blocker's record.
@@ -384,16 +382,8 @@ impl DwellingBlueprintBuilder {
             Duration::zero()
         };
 
-        #[cfg(feature = "dst")]
-        let parsed_civil_tz: Option<chrono_tz::Tz> = settings
-            .sim_config
-            .civil_timezone
-            .as_deref()
-            .map(|name| {
-                name.parse::<chrono_tz::Tz>()
-                    .map_err(|_| HaresError::Io(format!("invalid civil timezone: {name}")))
-            })
-            .transpose()?;
+        let dst_rule =
+            resolve_dst_rule(&settings.sim_config, &building.site, inputs.weather.meta())?;
 
         // A FixedOffset has no gaps or repeated hours, so a naive local
         // wall time converts to exactly one instant at that offset: the
@@ -445,8 +435,7 @@ impl DwellingBlueprintBuilder {
             local_start,
             init_chrono,
             time_res,
-            #[cfg(feature = "dst")]
-            parsed_civil_tz,
+            dst_rule,
             blueprint_edited: false,
             #[cfg(feature = "experimental-scriptf")]
             experimental_interior_lwr_method: hares_envelope::InteriorLwrMethod::StarMesh,
@@ -629,8 +618,7 @@ impl DwellingBlueprintBuilder {
             local_start,
             init_chrono,
             time_res,
-            #[cfg(feature = "dst")]
-            parsed_civil_tz,
+            dst_rule,
             input_records,
             blueprint_edited,
             #[cfg(feature = "experimental-scriptf")]
@@ -682,8 +670,7 @@ impl DwellingBlueprintBuilder {
             local_start,
             init_chrono,
             time_res,
-            #[cfg(feature = "dst")]
-            parsed_civil_tz,
+            dst_rule,
             rng,
             blueprint_edited,
             #[cfg(feature = "experimental-scriptf")]
@@ -716,6 +703,58 @@ pub(crate) fn checked_offset(offset_hours: f64) -> Result<FixedOffset, HaresErro
     // A FixedOffset has no gaps or repeated hours; the value was checked
     // finite and within ±24 h after rounding.
     Ok(FixedOffset::east_opt(secs).expect("valid site offset"))
+}
+
+/// Resolve the run's daylight-saving rule from the config, the home's HPXML
+/// site and the weather header, by the locked precedence:
+///
+/// 1. an explicit `civil_timezone` supplies an IANA rule;
+/// 2. `daylight_saving = "off"` disables daylight saving whatever the file
+///    declares;
+/// 3. a home declaring `<DSTObserved>true</DSTObserved>` gets a fixed-date
+///    window from its HPXML extension dates, else a numeric EPW window, else
+///    the US default;
+/// 4. `<DSTObserved>false</DSTObserved>` or an absent declaration runs on
+///    local standard time.
+///
+/// A `<DSTObserved>true</DSTObserved>` home that must fall back to a weather
+/// header rule the parser could not resolve to a fixed window fails closed
+/// rather than silently substituting the US dates.
+fn resolve_dst_rule(
+    config: &hares_input::SimulationConfig,
+    site: &hares_input::hpxml::Site,
+    weather_meta: &hares_input::WeatherMeta,
+) -> Result<DstRule, HaresError> {
+    if let Some(name) = &config.civil_timezone {
+        let tz = name
+            .parse::<chrono_tz::Tz>()
+            .map_err(|_| HaresError::Io(format!("invalid civil timezone: {name}")))?;
+        return Ok(DstRule::Iana(tz));
+    }
+    if config.daylight_saving == hares_input::DaylightSavingMode::Off {
+        return Ok(DstRule::None);
+    }
+    match site.dst_observed {
+        Some(true) => {
+            let window = match site.dst_window {
+                Some(window) => window,
+                None => match &weather_meta.dst_dates {
+                    WeatherDstDates::Fixed(window) => *window,
+                    WeatherDstDates::Unsupported(rule) => {
+                        return Err(HaresError::Io(format!(
+                            "the home declares <DSTObserved>true</DSTObserved> without explicit \
+                             DST dates, and the weather file's daylight-saving rule ({rule}) is \
+                             not a fixed month/day window HARES can apply; supply the DST begin \
+                             and end dates in the HPXML or set daylight_saving = \"off\""
+                        )));
+                    }
+                    WeatherDstDates::Absent => DstWindow::US_DEFAULT,
+                },
+            };
+            Ok(DstRule::FixedDateWindow(window))
+        }
+        Some(false) | None => Ok(DstRule::None),
+    }
 }
 
 /// Reads a home's site UTC offset from its inputs the way the built

@@ -1939,9 +1939,10 @@ def test_gym_forwards_every_sim_config_field(tmp_path: Path):
     read back from the built dwelling equals the one passed on every field
     the class exposes.
 
-    civil_timezone stays at its default here: the engine honours it only in
-    a dst build, and the gate's extension is a plain build. Its getter is
-    pinned at the config surface in test_py_config.py.
+    The civil timezone is an explicit IANA zone: the engine honours it in the
+    default build, so this exercises the runtime path without any feature
+    flag. ``daylight_saving`` stays at its ``hpxml`` default because an
+    explicit zone and ``off`` contradict.
     """
     sim_config = SimulationConfig(
         start_time="2019-03-04T05:06:07",
@@ -1958,7 +1959,8 @@ def test_gym_forwards_every_sim_config_field(tmp_path: Path):
         output_chunk_size=1234,
         master_seed=7,
         setpoint_deadband_c=1.5,
-        daylight_saving="off",
+        civil_timezone="America/Denver",
+        daylight_saving="hpxml",
         site_location=SiteLocationOverride(
             latitude_deg=40.0,
             longitude_deg=-105.0,

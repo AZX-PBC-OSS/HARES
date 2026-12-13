@@ -617,8 +617,8 @@ pub fn emit_site_diagnostics(diagnostics: &[SiteDiagnostic]) {
                     iana_timezone = %iana_timezone,
                     utc_offset_h = utc_offset_h,
                     "site UTC offset: no source provided an offset; looked up {utc_offset_h:+}h \
-                     (standard time, {iana_timezone}) from coordinates. DST is applied separately \
-                     via civil_timezone when enabled.",
+                     (standard time, {iana_timezone}) from coordinates. Daylight saving is \
+                     applied separately by the run's resolved DST rule.",
                 );
             }
             SiteDiagnostic::UtcOffsetDerivedFromLongitude {

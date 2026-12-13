@@ -39,6 +39,7 @@ use thiserror::Error;
 
 use crate::SimClock;
 use crate::ambient_air::{MoistAir, scheduled_space_air};
+use crate::clock::DstRule;
 
 #[cfg(test)]
 #[path = "../../../tests/support/tracing_capture.rs"]
@@ -140,8 +141,6 @@ pub(crate) struct StepWeatherEvaluator {
     ground_t_mean_c: f64,
     ground_t_amplitude_c: f64,
     ground_phase_day: f64,
-    #[cfg(feature = "dst")]
-    civil_tz: Option<chrono_tz::Tz>,
     forcing: Option<Arc<ForcingTable>>,
     forcing_key: ForcingKey,
 }
@@ -170,10 +169,6 @@ pub enum StepWeatherError {
     Manager(#[from] EnvironmentManagerError),
     #[error(transparent)]
     Hares(#[from] HaresError),
-    /// A civil timezone name no timezone database resolves.
-    #[error("invalid timezone: {0}")]
-    #[cfg(feature = "dst")]
-    InvalidTimezone(String),
 }
 
 impl std::fmt::Debug for StepWeatherEvaluator {
@@ -196,8 +191,8 @@ impl StepWeatherEvaluator {
     /// site's values into the manager's own metadata copy, the
     /// calendar-date addressing (the weather-year rule against the
     /// parsed file), the start record, the mains inputs, the hemisphere
-    /// and phase rules, the civil timezone, and the forcing table
-    /// resolved on the parsed-weather handle when the caller carries one
+    /// and phase rules, and the forcing table resolved on the
+    /// parsed-weather handle when the caller carries one
     /// (a table shared with the handle's other constructions), built
     /// privately when not.
     ///
@@ -212,7 +207,6 @@ impl StepWeatherEvaluator {
         resolved_site: Option<&SiteLocation>,
         step_secs: u32,
         start_time: DateTime<FixedOffset>,
-        civil_timezone: Option<&str>,
         first_hour: hares_input::FirstHour,
         horizon_steps: Option<u64>,
         weather_handle: Option<&ParsedWeather>,
@@ -329,22 +323,6 @@ impl StepWeatherEvaluator {
         let ground_t_mean_c = mains_t_annual_avg_c;
         let ground_t_amplitude_c = mains_dt_annual_range_c / 2.0;
 
-        // Parse civil timezone for DST-aware schedule indexing.
-        #[cfg(feature = "dst")]
-        let civil_tz: Option<chrono_tz::Tz> = match civil_timezone {
-            Some(name) => Some(
-                name.parse::<chrono_tz::Tz>()
-                    .map_err(|_| StepWeatherError::InvalidTimezone(name.to_owned()))?,
-            ),
-            None => None,
-        };
-        #[cfg(not(feature = "dst"))]
-        if civil_timezone.is_some() {
-            return Err(StepWeatherError::Manager(
-                EnvironmentManagerError::DstNotEnabled,
-            ));
-        }
-
         let forcing_key = ForcingKey {
             time_res_secs: step_secs,
             local_start: start_time.naive_local(),
@@ -355,7 +333,6 @@ impl StepWeatherEvaluator {
             latitude_bits: weather_meta.latitude.to_bits(),
             longitude_bits: weather_meta.longitude.to_bits(),
             elevation_bits: weather_meta.elevation_m.to_bits(),
-            civil_timezone: civil_timezone.map(str::to_owned),
         };
         let build = || {
             build_forcing_table(
@@ -369,8 +346,6 @@ impl StepWeatherEvaluator {
                 forcing_key.horizon_steps,
                 mains_t_annual_avg_c,
                 mains_dt_annual_range_c,
-                #[cfg(feature = "dst")]
-                civil_tz.as_ref(),
             )
         };
         let forcing = if FORCE_PER_STEP_FORCING.load(std::sync::atomic::Ordering::Relaxed) {
@@ -401,8 +376,6 @@ impl StepWeatherEvaluator {
             ground_t_mean_c,
             ground_t_amplitude_c,
             ground_phase_day,
-            #[cfg(feature = "dst")]
-            civil_tz,
             forcing,
             forcing_key,
         })
@@ -560,17 +533,9 @@ impl StepWeatherEvaluator {
                     moist_air_enthalpy(outdoor_temp_c, outdoor_humidity_ratio);
                 FORCING_COMPUTATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-                // Day-of-year from DST-aware civil time when a timezone is configured,
-                // so that consumers (solar_position, Perez irradiance, mains temp, weather field)
-                // observe the civil wall-clock day, not the fixed-offset day which may
-                // be wrong across DST transitions.
-                #[cfg(feature = "dst")]
-                let day_of_year = self
-                    .civil_tz
-                    .as_ref()
-                    .map(|tz| now.with_timezone(tz).ordinal())
-                    .unwrap_or_else(|| now.ordinal());
-                #[cfg(not(feature = "dst"))]
+                // The solar, Perez and water-mains calendar is local standard
+                // time: daylight saving never moves the sun or the ground, so
+                // the fixed-offset day is the correct day here.
                 let day_of_year = now.ordinal();
 
                 let pos = solar_position(
@@ -595,14 +560,6 @@ impl StepWeatherEvaluator {
                 )
             }
         };
-        #[cfg(all(feature = "dst", debug_assertions))]
-        if let Some(ref tz) = self.civil_tz {
-            let civil_ordinal = now.with_timezone(tz).ordinal();
-            debug_assert!(
-                civil_ordinal == day_of_year,
-                "DST-aware civil day-of-year ({civil_ordinal}) does not match computed day_of_year ({day_of_year})"
-            );
-        }
 
         Ok(StepWeather {
             outdoor_temp_c,
@@ -769,8 +726,6 @@ pub enum EnvironmentManagerError {
     EmptySchedule,
     #[error("invalid IANA timezone: {0}")]
     InvalidTimezone(String),
-    #[error("civil_timezone requires the 'dst' cargo feature")]
-    DstNotEnabled,
     #[error(
         "surface {surface_type} at boundary index {boundary_idx} is missing azimuth; orientation is required for solar-receiving surfaces"
     )]
@@ -831,8 +786,11 @@ fn check_override_carries(
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct EnvironmentInitOptions<'a> {
-    pub civil_timezone: Option<&'a str>,
+pub struct EnvironmentInitOptions {
+    /// The daylight-saving rule the run's schedule addressing and per-step
+    /// civil offset derive from. [`DstRule::None`] keeps every schedule on
+    /// local standard time.
+    pub dst_rule: DstRule,
     pub initial_rng: Option<ChaCha8Rng>,
     pub setpoint_deadband_c: Option<f64>,
     /// The run's horizon in steps: the number of rows the shared forcing
@@ -901,23 +859,23 @@ pub struct EnvironmentManager {
     /// Computed by `update_in_place` and consumed by observer capture.
     #[cfg(feature = "observe")]
     pub(crate) raw_mains_temp_f: f64,
-    /// Raw day-of-year from `FixedOffset` clock (before DST conversion).
-    /// Captured alongside `civil_day_of_year` to surface DST transition
-    /// discrepancies in the per-step diagnostics CSV.
+    /// Day-of-year from the local standard-time (`FixedOffset`) clock.
+    /// Captured alongside the civil ordinal to surface daylight-saving
+    /// transition discrepancies in the per-step diagnostics CSV.
     #[cfg(feature = "observe")]
     pub(crate) obs_raw_day_of_year: u32,
-    /// Day-of-year from DST-aware civil timezone. Equal to `obs_raw_day_of_year`
-    /// when no civil timezone is configured or when DST is not in effect.
+    /// Day-of-year from the civil clock the run's daylight-saving rule
+    /// derives. Equal to `obs_raw_day_of_year` when the rule is not active.
     #[cfg(feature = "observe")]
     pub(crate) obs_civil_day_of_year: u32,
     /// Day-of-year in UTC. Used to diagnose discrepancies between UTC and
     /// civil day-of-year across DST transition boundaries.
     #[cfg(feature = "observe")]
     pub(crate) obs_utc_day_of_year: u32,
-    /// When set, synthetic annual schedule indexing uses DST-aware civil time
-    /// from this IANA timezone. Explicit schedules and weather are unaffected.
-    #[cfg(feature = "dst")]
-    civil_tz: Option<chrono_tz::Tz>,
+    /// The daylight-saving rule: synthetic annual schedule indexing and the
+    /// per-step `dst_offset_secs` derive from it. Explicit schedules and the
+    /// physical/solar/weather domains are unaffected.
+    dst_rule: DstRule,
     /// Optional pre-computed per-surface irradiance for each timestep.
     /// When set, bypasses the built-in Perez tilted irradiance computation
     /// in `update()`. Indexed as `solar_override[step % len][surface_idx]`.
@@ -966,10 +924,10 @@ impl EnvironmentManager {
     /// Build an environment manager from weather/schedule series and parsed HPXML building.
     ///
     /// `civil_timezone` optionally specifies an IANA timezone string (e.g.
-    /// `"America/New_York"`) for DST-aware synthetic annual schedule indexing.
-    /// Explicit schedules always use their own timestamp-origin rule. Requires
-    /// the `dst` cargo feature; returns [`EnvironmentManagerError::DstNotEnabled`]
-    /// if a timezone is supplied without the feature.
+    /// `"America/New_York"`) for DST-aware synthetic annual schedule indexing
+    /// and the per-step civil offset. Explicit schedules always use their own
+    /// timestamp-origin rule. An unresolvable name returns
+    /// [`EnvironmentManagerError::InvalidTimezone`].
     pub fn new(
         weather: WeatherTimeSeries,
         schedule: ScheduleTimeSeries,
@@ -978,6 +936,13 @@ impl EnvironmentManager {
         start_time: DateTime<FixedOffset>,
         civil_timezone: Option<&str>,
     ) -> Result<Self, EnvironmentManagerError> {
+        let dst_rule = match civil_timezone {
+            Some(name) => DstRule::Iana(
+                name.parse::<chrono_tz::Tz>()
+                    .map_err(|_| EnvironmentManagerError::InvalidTimezone(name.to_owned()))?,
+            ),
+            None => DstRule::None,
+        };
         Self::new_with_options(
             weather,
             schedule,
@@ -985,7 +950,7 @@ impl EnvironmentManager {
             time_res,
             start_time,
             EnvironmentInitOptions {
-                civil_timezone,
+                dst_rule,
                 ..EnvironmentInitOptions::default()
             },
         )
@@ -999,7 +964,7 @@ impl EnvironmentManager {
         building: &Building,
         time_res: StdDuration,
         start_time: DateTime<FixedOffset>,
-        options: EnvironmentInitOptions<'_>,
+        options: EnvironmentInitOptions,
     ) -> Result<Self, EnvironmentManagerError> {
         let step_secs = u32::try_from(time_res.as_secs()).unwrap_or(u32::MAX);
         if step_secs == 0 {
@@ -1048,7 +1013,7 @@ impl EnvironmentManager {
         time_res: StdDuration,
         start_time: DateTime<FixedOffset>,
         site_location: &SiteLocation,
-        options: EnvironmentInitOptions<'_>,
+        options: EnvironmentInitOptions,
     ) -> Result<Self, EnvironmentManagerError> {
         let step_secs = u32::try_from(time_res.as_secs()).unwrap_or(u32::MAX);
         if step_secs == 0 {
@@ -1088,27 +1053,13 @@ impl EnvironmentManager {
         start_time: DateTime<FixedOffset>,
         site_location: Option<&SiteLocation>,
         weather_handle: Option<&ParsedWeather>,
-        options: EnvironmentInitOptions<'_>,
+        options: EnvironmentInitOptions,
     ) -> Result<Self, EnvironmentManagerError> {
         if weather.is_empty() {
             return Err(EnvironmentManagerError::EmptyWeather);
         }
         if schedule.is_empty() {
             return Err(EnvironmentManagerError::EmptySchedule);
-        }
-
-        // Parse civil timezone for DST-aware schedule indexing.
-        #[cfg(feature = "dst")]
-        let civil_tz: Option<chrono_tz::Tz> = match options.civil_timezone {
-            Some(name) => Some(
-                name.parse::<chrono_tz::Tz>()
-                    .map_err(|_| EnvironmentManagerError::InvalidTimezone(name.to_owned()))?,
-            ),
-            None => None,
-        };
-        #[cfg(not(feature = "dst"))]
-        if options.civil_timezone.is_some() {
-            return Err(EnvironmentManagerError::DstNotEnabled);
         }
 
         // The per-step weather evaluation: the same construction the
@@ -1123,7 +1074,6 @@ impl EnvironmentManager {
             site_location,
             step_secs,
             start_time,
-            options.civil_timezone,
             options.first_hour_interpolation,
             options.horizon_steps,
             weather_handle,
@@ -1132,10 +1082,6 @@ impl EnvironmentManager {
             StepWeatherError::Manager(manager_error) => manager_error,
             StepWeatherError::EmptyWeather => EnvironmentManagerError::EmptyWeather,
             StepWeatherError::Hares(hares_error) => EnvironmentManagerError::Forcing(hares_error),
-            #[cfg(feature = "dst")]
-            StepWeatherError::InvalidTimezone(name) => {
-                EnvironmentManagerError::InvalidTimezone(name)
-            }
         })?;
 
         let zone_types = building
@@ -1220,7 +1166,7 @@ impl EnvironmentManager {
             initial_outdoor_temp_c,
             initial_ground_temp_c,
             initial_outdoor_humidity_ratio,
-            start_time,
+            options.dst_rule.civil_time(start_time),
             options.initial_rng,
             options.setpoint_deadband_c,
         )?;
@@ -1256,8 +1202,7 @@ impl EnvironmentManager {
             obs_civil_day_of_year: 0,
             #[cfg(feature = "observe")]
             obs_utc_day_of_year: 0,
-            #[cfg(feature = "dst")]
-            civil_tz,
+            dst_rule: options.dst_rule,
             solar_override: None,
             pv_surface_ids: Vec::new(),
             pv_roof_coverage,
@@ -1546,12 +1491,12 @@ impl EnvironmentManager {
     ///
     /// - `SyntheticAnnual` (index-only or generated 365-day annual data) is
     ///   addressed by calendar date: the shared day ordinal (Feb 29 sharing
-    ///   Mar 1) times the day length plus the time of day. With a DST-aware
-    ///   civil timezone configured the civil clock is read, so occupancy and
-    ///   rate schedules follow local DST transitions; weather indexing is
+    ///   Mar 1) times the day length plus the time of day. The civil clock the
+    ///   run's daylight-saving rule derives is read, so occupancy and rate
+    ///   schedules follow local DST transitions; weather indexing is
     ///   unaffected, because solar position and meteorological data are
     ///   physical quantities tied to UTC, not civil time. Leap-year alignment
-    ///   holds regardless of DST configuration.
+    ///   holds whatever the rule.
     /// - `ExplicitOffsetAware` is addressed by the exact UTC instant elapsed
     ///   from the table's first timestamp, so an RFC 3339 CSV never has DST
     ///   applied twice.
@@ -1606,13 +1551,10 @@ impl EnvironmentManager {
                 elapsed_secs_to_row(elapsed_secs, span_secs, step_secs)
             }
             ScheduleTimestampOrigin::SyntheticAnnual => {
-                #[cfg(feature = "dst")]
-                let civil_secs = match self.civil_tz {
-                    Some(tz) => calendar_seconds(&clock.current_time().with_timezone(&tz)),
-                    None => calendar_seconds(&clock.current_time()),
-                };
-                #[cfg(not(feature = "dst"))]
-                let civil_secs = calendar_seconds(&clock.current_time());
+                // The synthetic annual table reads the civil wall clock; a
+                // fixed-date window's or an IANA zone's offset lands the read
+                // on the row the civil hour names.
+                let civil_secs = calendar_seconds(&self.dst_rule.civil_time(clock.current_time()));
                 (civil_secs % span_secs as u64 / step_secs) as usize
             }
         }
@@ -1898,15 +1840,6 @@ impl EnvironmentManager {
             std::sync::atomic::Ordering::Relaxed,
         );
 
-        #[cfg(all(feature = "dst", debug_assertions))]
-        if let Some(ref tz) = self.civil_tz {
-            let civil_ordinal = now.with_timezone(tz).ordinal();
-            debug_assert!(
-                civil_ordinal == day_of_year,
-                "DST-aware civil day-of-year ({civil_ordinal}) does not match computed day_of_year ({day_of_year})"
-            );
-        }
-
         // day_of_year is computed once (in the evaluator) and passed unchanged to solar_position(),
         // extraterrestrial_irradiance(), and the step's Perez sky. All consumers read the
         // same let-binding, so UTC-vs-civil divergence during DST transitions cannot
@@ -2087,7 +2020,10 @@ impl EnvironmentManager {
         {
             self.raw_mains_temp_f = weather.raw_mains_temp_f;
             self.obs_raw_day_of_year = weather.raw_day_of_year;
-            self.obs_civil_day_of_year = day_of_year;
+            // The civil ordinal, kept beside the standard-time one so a
+            // daylight-saving transition's discrepancy stays diagnosable;
+            // the weather's own `day_of_year` stays on standard time.
+            self.obs_civil_day_of_year = self.dst_rule.civil_time(now).ordinal();
             self.obs_utc_day_of_year = weather.utc_day_of_year;
         }
         state.weather.rainfall_m = weather.rainfall_m;
@@ -2095,12 +2031,16 @@ impl EnvironmentManager {
         state.weather.ground_t_mean_c = weather.ground_t_mean_c;
         state.weather.ground_t_amplitude_c = weather.ground_t_amplitude_c;
         state.weather.ground_phase_day = weather.ground_phase_day;
-        // Because `day_of_year` above may differ from `current_time().ordinal()`
-        // when DST is active, use the DST-aware value stored in `day_of_year`
-        // for consistency with mains temperature and other calendar-sensitive fields.
+        // The solar and mains calendar is local standard time: the evaluator's
+        // `day_of_year` is the fixed-offset day, never a civil-shifted one.
         state.weather.day_of_year = day_of_year as f64;
 
         state.current_time = clock.current_time();
+        // The step's civil offset, derived from the standard-time instant and
+        // the resolved rule: zero-alloc, one offset computation per step, and
+        // the single value every `EnvironmentState::civil_time()` consumer
+        // reads.
+        state.dst_offset_secs = self.dst_rule.offset_seconds_at(now);
         state.time_res = clock.time_res;
         state.price_signal = Default::default();
         state.electrical = Default::default();
@@ -2190,7 +2130,6 @@ fn build_forcing_table(
     horizon_steps: u64,
     mains_t_annual_avg_c: f64,
     mains_dt_annual_range_c: f64,
-    #[cfg(feature = "dst")] civil_tz: Option<&chrono_tz::Tz>,
 ) -> Result<ForcingTable, HaresError> {
     let is_southern = weather_meta.latitude < 0.0;
     let mains_hemisphere = if is_southern {
@@ -2295,11 +2234,9 @@ fn build_forcing_table(
         let outdoor_wet_bulb_c =
             wet_bulb_from_humidity_ratio(outdoor_temp_c, outdoor_humidity_ratio, pressure_pa);
         let outdoor_enthalpy_j_kg = moist_air_enthalpy(outdoor_temp_c, outdoor_humidity_ratio);
-        #[cfg(feature = "dst")]
-        let day_of_year = civil_tz
-            .map(|tz| now.with_timezone(tz).ordinal())
-            .unwrap_or_else(|| now.ordinal());
-        #[cfg(not(feature = "dst"))]
+        // The solar and water-mains calendar is local standard time, the same
+        // day the per-step computation reads: daylight saving never moves the
+        // sun or the ground.
         let day_of_year = now.ordinal();
         let pos = solar_position_precomputed(&solar_geometry, now, day_of_year);
         let mains_temp_c = match cached_mains {
@@ -2808,7 +2745,6 @@ pub fn resample_weather(
         Some(site),
         step_secs,
         config.start_time,
-        config.civil_timezone.as_deref(),
         config.first_hour_interpolation,
         // The horizon the run's own table is sized to: the run's own
         // steps.
@@ -2821,10 +2757,6 @@ pub fn resample_weather(
             HaresError::InvalidState("the weather series is empty".to_string())
         }
         StepWeatherError::Hares(hares_error) => hares_error,
-        #[cfg(feature = "dst")]
-        StepWeatherError::InvalidTimezone(name) => {
-            HaresError::InvalidState(format!("invalid civil timezone: {name}"))
-        }
     })?;
 
     // The channels, in the catalogue's order: the row plan's order.
@@ -6420,10 +6352,9 @@ mod tests {
         );
     }
 
-    // ---- DST-aware schedule tests (require `dst` feature) ----
+    // ---- Civil-time schedule addressing tests ----
 
-    #[cfg(feature = "dst")]
-    mod dst_tests {
+    mod civil_schedule_tests {
         use super::*;
 
         /// Build an annual hourly schedule (8760 rows) where column 0 holds
@@ -6655,6 +6586,33 @@ mod tests {
                 Some(0),
                 "a naive table reads local standard time from its first row"
             );
+        }
+
+        /// Observer diagnostics retain both calendars at a civil-midnight
+        /// boundary: the weather row stays standard while the civil ordinal
+        /// advances.
+        #[cfg(feature = "observe")]
+        #[test]
+        fn observe_civil_ordinal_is_distinct_from_the_standard_ordinal() {
+            let est = FixedOffset::west_opt(5 * 3600).expect("offset");
+            let start = est.with_ymd_and_hms(2024, 3, 10, 23, 0, 0).unwrap();
+            let mut manager = EnvironmentManager::new(
+                annual_hourly_weather(),
+                annual_hourly_schedule(),
+                &building(Some(21.0)),
+                StdDuration::from_secs(3600),
+                start,
+                Some("America/New_York"),
+            )
+            .expect("manager");
+            let clock = SimClock::new(start, Duration::hours(1), Duration::hours(1));
+
+            let env = manager.update(&clock, &[]).expect("update");
+
+            assert_eq!(manager.obs_raw_day_of_year, 70);
+            assert_eq!(manager.obs_civil_day_of_year, 71);
+            assert_eq!(env.weather.day_of_year, 70.0);
+            assert_eq!(env.dst_offset_secs, 3600);
         }
 
         /// Weather state is identical regardless of whether DST is enabled.

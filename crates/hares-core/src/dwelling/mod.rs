@@ -2375,18 +2375,13 @@ fn build_from_blueprint_inner_with_seed(
             settings.sim_config.time_res,
             settings.sim_config.duration,
         );
-        #[cfg(feature = "dst")]
-        let clock = {
-            let mut civil = clock;
-            civil.civil_tz = bp.parsed_civil_tz;
-            civil
-        };
+        let mut clock = clock;
+        clock.dst_rule = bp.dst_rule;
         // The weather-year rule's Feb 29 skip: the clock steps from the
         // last step of Feb 28 to Mar 1 00:00 when the day is not
         // simulated (the typical rule over a file without Feb 29
         // records), and the run's step count is the calendar steps less
         // the skipped day's.
-        let mut clock = clock;
         clock.skip_feb29 = settings
             .sim_config
             .weather_year
@@ -2449,15 +2444,10 @@ fn assemble_from_blueprint_with_seed(
         config.sim_config.time_res,
         config.sim_config.duration + bp.init_chrono,
     );
-    #[cfg(feature = "dst")]
-    let clock = {
-        let mut civil = clock;
-        civil.civil_tz = bp.parsed_civil_tz;
-        civil
-    };
+    let mut clock = clock;
+    clock.dst_rule = bp.dst_rule;
     // The weather-year rule's Feb 29 skip, shared by production and by
     // warm-up's replay when the replay crosses the skipped date.
-    let mut clock = clock;
     clock.skip_feb29 = config
         .sim_config
         .weather_year
@@ -2471,7 +2461,7 @@ fn assemble_from_blueprint_with_seed(
         local_start,
         &bp.site_location,
         EnvironmentInitOptions {
-            civil_timezone: config.sim_config.civil_timezone.as_deref(),
+            dst_rule: bp.dst_rule,
             initial_rng: Some(rng.clone()),
             setpoint_deadband_c: config.sim_config.setpoint_deadband_c,
             horizon_steps: Some(forcing_horizon_steps(

@@ -401,7 +401,11 @@ cargo build --release -F profiling
 
 ### `dst`
 
-Daylight Saving Time support for schedule indexing (adds `chrono-tz`).
+A no-op compatibility selector. Daylight saving is honoured
+unconditionally (the `chrono-tz` dependency is always present), so this
+feature gates no code; it is retained so existing `-F dst` commands and the
+golden manifests captured under it keep working. A build with or without it
+behaves identically.
 
 ```bash
 cargo build --release -F dst

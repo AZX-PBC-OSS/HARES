@@ -10,6 +10,7 @@ import math
 import threading
 from array import array
 from datetime import datetime
+from typing import Literal
 
 import polars as pl
 import pytest
@@ -1937,3 +1938,95 @@ class TestHybridBatterySimulation:
             equipment = dw.telemetry().equipment()
             index = equipment["names"].index("Hybrid")
             assert equipment["power_w"][index] == pytest.approx(0.0, abs=1e-9)
+
+
+# ---------------------------------------------------------------------------
+# Daylight-saving time domains
+# ---------------------------------------------------------------------------
+
+
+class TestDaylightSavingTimeDomains:
+    """A DST-observing home's civil schedules shift while the weather stays on
+    local standard time, proved through the real ``Dwelling.from_hpxml`` entry
+    point. The cz4a parity fixture declares ``<DSTObserved>true</DSTObserved>``
+    with explicit dates inside the US window, so a June run is inside DST."""
+
+    @staticmethod
+    def _dwelling(daylight_saving: Literal["hpxml", "off"]):
+        from conftest import HARES_DEFAULTS, ROOT, reports_for
+
+        from hares import Dwelling, SimulationConfig
+
+        fixture = ROOT / "tests/fixtures/parity/cz4a_ashp_hpwh"
+        sim_config = SimulationConfig(
+            start_time="2024-06-01T00:00:00-07:00",
+            duration=86400,
+            time_res=3600,
+            master_seed=0,
+            warmup=None,
+            daylight_saving=daylight_saving,
+            reports=reports_for(2),
+        )
+        dwelling = Dwelling.from_hpxml(
+            str(fixture / "building.xml"),
+            str(fixture / "schedule.csv"),
+            str(fixture / "weather.epw"),
+            config=sim_config,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=1,
+        )
+        dwelling.initialize()
+        return dwelling
+
+    @staticmethod
+    def _telemetry(dwelling, equipment_name: str, key: str) -> float:
+        equipment = next(eq for eq in dwelling.equipment() if eq.name == equipment_name)
+        return equipment.telemetry()[key]
+
+    def test_dst_observing_home_shifts_schedules_but_not_weather(self):
+        observing = self._dwelling("hpxml")
+        standard = self._dwelling("off")
+        channels = (
+            ("MELs", "electric_kw"),
+            ("TV", "electric_kw"),
+            ("ASHP Heater", "schedule_heating_setpoint_c"),
+            ("Heat Pump Water Heater", "draw_flow_rate_kg_s"),
+        )
+        observing_values = {channel: [] for channel in channels}
+        standard_values = {channel: [] for channel in channels}
+
+        for step in range(24):
+            observing.step()
+            standard.step()
+            env_observing = observing.latest_env()
+            env_standard = standard.latest_env()
+            assert env_observing["schedule_row"] == (
+                env_standard["schedule_row"] + 1
+            ), f"step {step}: the synthetic CSV must advance one civil hour"
+            assert env_observing["current_time"] == env_standard["current_time"]
+            for field in ("outdoor_temp_c", "mains_temp_c", "ghi_w_m2"):
+                assert env_observing[field] == env_standard[field], (
+                    f"step {step}: {field} must stay on local standard time"
+                )
+            for channel in channels:
+                equipment_name, key = channel
+                observing_values[channel].append(
+                    self._telemetry(observing, equipment_name, key)
+                )
+                standard_values[channel].append(
+                    self._telemetry(standard, equipment_name, key)
+                )
+
+        for channel, values in observing_values.items():
+            baseline = standard_values[channel]
+            assert values[:-1] == baseline[1:], (
+                f"{channel} must read the standard run's next civil hour"
+            )
+            assert values != baseline, f"{channel} must materially shift in this fixture"
+
+        df_observing = observing.finish().reports[0].table()
+        df_standard = standard.finish().reports[0].table()
+        assert df_observing.columns == df_standard.columns
+        assert df_observing["Time"].to_list() == df_standard["Time"].to_list()
+        outdoor = "Outdoor Dry Bulb (C)"
+        assert df_observing[outdoor].to_list() == df_standard[outdoor].to_list()

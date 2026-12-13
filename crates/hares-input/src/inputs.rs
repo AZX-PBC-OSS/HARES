@@ -2742,7 +2742,6 @@ mod tests {
             latitude_bits: f64::from(marker).to_bits(),
             longitude_bits: (-104.99f64).to_bits(),
             elevation_bits: 1609.3f64.to_bits(),
-            civil_timezone: None,
         }
     }
 

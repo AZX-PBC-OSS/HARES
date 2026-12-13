@@ -932,8 +932,8 @@ pub struct EnvironmentState {
     /// simulation step grid, not an elapsed-second count. Selected by the
     /// table's timestamp origin (`ScheduleTimestampOrigin`): for a
     /// synthetic annual table the row of the step's 365-day calendar date
-    /// and time (leap-day skip and year wrap applied, optionally converted
-    /// to civil time under the `dst` feature); for an explicitly
+    /// and time (leap-day skip and year wrap applied, converted to civil
+    /// time under the run's daylight-saving rule); for an explicitly
     /// timestamped table the elapsed seconds from the table's first
     /// timestamp divided by the sim step. Every origin wraps cyclically
     /// past the table's span. An upsampled table holds its

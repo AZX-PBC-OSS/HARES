@@ -320,10 +320,9 @@ fn forcing_table_run_equals_uncached_run() {
 }
 
 /// The DST fixture's shape: a run across a spring-forward transition with a
-/// civil timezone reads the civil day of year through the shared table and
-/// gives bitwise-equal frames both ways.
+/// civil timezone keeps the shared table on standard time and gives
+/// bitwise-equal frames both ways.
 #[test]
-#[cfg(feature = "dst")]
 fn forcing_table_run_equals_uncached_run_across_dst() {
     let _counter_exclusive = COUNTER_EXCLUSIVITY
         .lock()
@@ -536,6 +535,37 @@ fn forcing_key_differs_by_first_hour() {
     );
 }
 
+/// `forcing_table_shared_across_dst_rules`: two blueprints over one
+/// parsed-weather handle that differ only in their daylight-saving rule (an
+/// explicit civil timezone versus none) read one `Arc<ForcingTable>`. The
+/// forcing is local standard time, so a DST rule is never a key input.
+#[test]
+fn forcing_table_shared_across_dst_rules() {
+    let _counter_exclusive = COUNTER_EXCLUSIVITY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let shared = SharedCz4a::new();
+    let standard = shared
+        .blueprint(cz4a_settings(start_at("2023-07-01T00:00:00-07:00"), 1))
+        .build()
+        .expect("build");
+    let mut civil_settings = cz4a_settings(start_at("2023-07-01T00:00:00-07:00"), 1);
+    civil_settings.sim_config.civil_timezone = Some("America/Denver".to_string());
+    let civil = shared.blueprint(civil_settings).build().expect("build");
+
+    assert_eq!(
+        standard.environment.forcing_key(),
+        civil.environment.forcing_key(),
+        "the forcing keys must be equal across DST rules"
+    );
+    let standard_table = standard.environment.forcing_table().expect("table").clone();
+    let civil_table = civil.environment.forcing_table().expect("table").clone();
+    assert!(
+        Arc::ptr_eq(&standard_table, &civil_table),
+        "a DST rule must not key the forcing table: both runs share one"
+    );
+}
+
 /// `forcing_key_differs_by_start_date`: two blueprints over one
 /// parsed-weather handle that differ only in start date produce different
 /// keys and different tables on that handle.
@@ -575,7 +605,6 @@ fn forcing_key_differs_by_start_date() {
 /// sharing the naive local start at two offsets keys the same except in
 /// the offset field, and their tables differ in the solar position rows.
 #[test]
-#[cfg(feature = "dst")]
 fn forcing_key_differs_by_utc_offset_at_equal_instant() {
     let _counter_exclusive = COUNTER_EXCLUSIVITY
         .lock()
@@ -674,7 +703,6 @@ fn forcing_key_differs_by_utc_offset_at_equal_instant() {
 /// The projection of a `ForcingKey` onto every field but the UTC offset,
 /// for the differ-only-in-offset assertion.
 #[derive(Debug, PartialEq, Eq)]
-#[cfg(feature = "dst")]
 struct ForcingKeyFields {
     time_res_secs: u32,
     local_start: chrono::NaiveDateTime,
@@ -682,10 +710,8 @@ struct ForcingKeyFields {
     latitude_bits: u64,
     longitude_bits: u64,
     elevation_bits: u64,
-    civil_timezone: Option<String>,
 }
 
-#[cfg(feature = "dst")]
 impl ForcingKeyFields {
     fn of(key: &hares_input::ForcingKey) -> Self {
         Self {
@@ -695,7 +721,6 @@ impl ForcingKeyFields {
             latitude_bits: key.latitude_bits,
             longitude_bits: key.longitude_bits,
             elevation_bits: key.elevation_bits,
-            civil_timezone: key.civil_timezone.clone(),
         }
     }
 }
@@ -1099,7 +1124,6 @@ fn forcing_key_at(start: &str) -> hares_input::ForcingKey {
         latitude_bits: 39.74f64.to_bits(),
         longitude_bits: (-104.99f64).to_bits(),
         elevation_bits: 1609.3f64.to_bits(),
-        civil_timezone: None,
     }
 }
 

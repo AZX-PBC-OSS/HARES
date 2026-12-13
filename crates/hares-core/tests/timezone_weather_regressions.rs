@@ -1,14 +1,15 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::Duration as StdDuration;
 
 use chrono::{DateTime, Duration, FixedOffset, TimeZone};
-use hares_core::{EnvironmentManager, SimClock};
+use hares_core::{Dwelling, DwellingConfig, DwellingSettings, EnvironmentManager, SimClock};
 use hares_input::hpxml::building::XmlNode;
 use hares_input::hpxml::{Boundary, BoundaryType, Site, Window, Zone, ZoneType};
 use hares_input::schedule::ColumnAggregation;
 use hares_input::{
-    ScheduleColumn, ScheduleTimeSeries, ScheduleTimestampOrigin, WeatherDstDates, WeatherMeta,
-    WeatherTimeSeries,
+    DaylightSavingMode, DefaultsSource, InputSource, ScheduleColumn, ScheduleTimeSeries,
+    ScheduleTimestampOrigin, WeatherDstDates, WeatherInput, WeatherMeta, WeatherTimeSeries,
 };
 
 fn offset_east(seconds: i32) -> FixedOffset {
@@ -347,33 +348,6 @@ fn fixed_offset_schedule_does_not_apply_dst_without_civil_timezone() {
     );
 }
 
-#[cfg(not(feature = "dst"))]
-#[test]
-fn civil_timezone_requires_dst_feature() {
-    let start = offset_west(5 * 3600)
-        .with_ymd_and_hms(2024, 3, 10, 0, 0, 0)
-        .single()
-        .expect("valid start");
-    let err = EnvironmentManager::new(
-        sequential_weather(10.0, 24, -5.0),
-        hourly_schedule(start),
-        &minimal_building(),
-        StdDuration::from_secs(3600),
-        start,
-        Some("America/New_York"),
-    )
-    .expect_err("civil timezone should require dst feature");
-
-    assert!(
-        matches!(
-            err,
-            hares_core::environment::EnvironmentManagerError::DstNotEnabled
-        ),
-        "expected DstNotEnabled, got {err:?}"
-    );
-}
-
-#[cfg(feature = "dst")]
 #[test]
 fn spring_forward_civil_timezone_skips_schedule_hour_but_not_weather_hour() {
     let start = offset_west(5 * 3600)
@@ -412,7 +386,6 @@ fn spring_forward_civil_timezone_skips_schedule_hour_but_not_weather_hour() {
     );
 }
 
-#[cfg(feature = "dst")]
 #[test]
 fn fall_back_civil_timezone_repeats_schedule_hour_but_not_weather_hour() {
     let start = offset_west(4 * 3600)
@@ -451,7 +424,6 @@ fn fall_back_civil_timezone_repeats_schedule_hour_but_not_weather_hour() {
     );
 }
 
-#[cfg(feature = "dst")]
 #[test]
 fn invalid_civil_timezone_is_rejected() {
     let start = offset_east(0)
@@ -478,15 +450,14 @@ fn invalid_civil_timezone_is_rejected() {
     );
 }
 
-#[cfg(feature = "dst")]
-mod simclock_dst_tests {
+mod simclock_civil_time_tests {
     use chrono::{Datelike, Duration, FixedOffset, TimeZone, Timelike};
     use chrono_tz::America::New_York;
-    use hares_core::SimClock;
+    use hares_core::{DstRule, SimClock};
 
     /// Spring-forward: at step 23 starting from 2024-03-10 00:00 EST (-05:00),
     /// the fixed-offset clock says March 10 23:00 EST (ordinal0 = 69), but the
-    /// DST-aware civil time must be March 11 00:00 EDT (ordinal0 = 70).
+    /// civil time must be March 11 00:00 EDT (ordinal0 = 70).
     #[test]
     fn civil_time_skips_spring_forward_hour() {
         let start = FixedOffset::west_opt(5 * 3600)
@@ -496,7 +467,7 @@ mod simclock_dst_tests {
             .expect("valid start");
 
         let mut clock = SimClock::new(start, Duration::hours(1), Duration::hours(24));
-        clock.civil_tz = Some(New_York);
+        clock.dst_rule = DstRule::Iana(New_York);
 
         // Step through to step 23 (= 23 hours elapsed).
         for _ in 0..23 {
@@ -514,7 +485,7 @@ mod simclock_dst_tests {
         );
 
         // Civil time at step 23: March 11 00:00 EDT (ordinal0 = 70).
-        let civil = clock.current_civil_time().expect("civil time must be Some");
+        let civil = clock.current_civil_time();
         assert_eq!(
             civil.hour(),
             0,
@@ -536,7 +507,7 @@ mod simclock_dst_tests {
     }
 
     /// Fall-back: starting from 2024-11-03 00:00 EDT (-04:00), steps 1 and 2
-    /// both map to civil hour 01:00 — first as 01:00 EDT (before the transition)
+    /// both map to civil hour 01:00, first as 01:00 EDT (before the transition)
     /// and then as 01:00 EST (after the transition). These are distinct UTC
     /// instants.
     #[test]
@@ -548,33 +519,28 @@ mod simclock_dst_tests {
             .expect("valid start");
 
         let mut clock = SimClock::new(start, Duration::hours(1), Duration::hours(4));
-        clock.civil_tz = Some(New_York);
+        clock.dst_rule = DstRule::Iana(New_York);
 
         // Step 0: civil = 00:00 EDT.
-        let civil0 = clock.current_civil_time().expect("civil step 0");
+        let civil0 = clock.current_civil_time();
         assert_eq!(civil0.hour(), 0);
         clock.next();
 
         // Step 1: civil = 01:00 EDT (first 01:00, before fall-back).
-        let civil1 = clock.current_civil_time().expect("civil step 1");
+        let civil1 = clock.current_civil_time();
         assert_eq!(civil1.hour(), 1);
         let utc1 = civil1.naive_utc();
-        // At UTC 05:00 on Nov 3, America/New_York is still in EDT (UTC-4).
-        // 01:00 EDT maps from UTC 05:00.
         clock.next();
 
         // Step 2: civil = 01:00 EST (second 01:00, after fall-back).
-        let civil2 = clock.current_civil_time().expect("civil step 2");
+        let civil2 = clock.current_civil_time();
         assert_eq!(civil2.hour(), 1);
         let utc2 = civil2.naive_utc();
 
-        // Both are hour 1, but with different UTC times.
         assert_ne!(
             utc1, utc2,
             "fall-back repeated 01:00 hour must map to distinct UTC instants"
         );
-        // Step 2 (UTC 06:00) is exactly 1 hour after step 1 (UTC 05:00),
-        // even though both civil hours appear as 01:00.
         let diff_secs = (utc2 - utc1).num_seconds();
         assert!(
             diff_secs == 3600,
@@ -583,158 +549,725 @@ mod simclock_dst_tests {
 
         clock.next();
         // Step 3: civil = 02:00 EST.
-        let civil3 = clock.current_civil_time().expect("civil step 3");
+        let civil3 = clock.current_civil_time();
         assert_eq!(civil3.hour(), 2);
+    }
+
+    /// An IANA zone transitions at its own 02:00 local wall clock: one second
+    /// before the spring-forward the offset is zero, at 02:00 it is +3600.
+    #[test]
+    fn iana_spring_forward_transitions_at_two_am() {
+        let rule = DstRule::Iana(New_York);
+        let est = FixedOffset::west_opt(5 * 3600).expect("offset");
+        let before = est
+            .with_ymd_and_hms(2024, 3, 10, 1, 59, 59)
+            .single()
+            .expect("valid instant");
+        let at = est
+            .with_ymd_and_hms(2024, 3, 10, 2, 0, 0)
+            .single()
+            .expect("valid instant");
+        assert_eq!(rule.offset_seconds_at(before), 0);
+        assert_eq!(rule.offset_seconds_at(at), 3600);
+    }
+
+    /// A fixed-date window reproduces EnergyPlus's whole-day transition hours:
+    /// the begin day's 00:00 LST reads civil 01:00, an active day's 23:00 LST
+    /// reads the next day's civil 00:00, and the end day's 23:00 LST reads the
+    /// next day's civil 00:00, which the next standard midnight repeats.
+    #[test]
+    fn fixed_date_window_transitions_match_energyplus_hours() {
+        let window = hares_types::DstWindow::new(3, 10, 11, 3).expect("a valid window");
+        let rule = DstRule::FixedDateWindow(window);
+        let est = FixedOffset::west_opt(5 * 3600).expect("offset");
+
+        // Begin day 2024-03-10 at 00:00 LST -> civil 01:00.
+        let begin_midnight = est
+            .with_ymd_and_hms(2024, 3, 10, 0, 0, 0)
+            .single()
+            .expect("valid instant");
+        assert_eq!(rule.offset_seconds_at(begin_midnight), 3600);
+        let begin_civil = rule.civil_time(begin_midnight);
+        assert_eq!(begin_civil.hour(), 1);
+        assert_eq!(begin_civil.day(), 10);
+
+        // An active day at 23:00 LST -> the next day's civil 00:00.
+        let active_late = est
+            .with_ymd_and_hms(2024, 6, 1, 23, 0, 0)
+            .single()
+            .expect("valid instant");
+        let active_civil = rule.civil_time(active_late);
+        assert_eq!(active_civil.hour(), 0);
+        assert_eq!(active_civil.day(), 2);
+        assert_eq!(active_civil.month(), 6);
+
+        // End day (Nov 3) at 23:00 LST -> the next day's civil 00:00.
+        let end_late = est
+            .with_ymd_and_hms(2024, 11, 3, 23, 0, 0)
+            .single()
+            .expect("valid instant");
+        assert_eq!(rule.offset_seconds_at(end_late), 3600);
+        let end_civil = rule.civil_time(end_late);
+        assert_eq!(end_civil.day(), 4);
+        assert_eq!(end_civil.hour(), 0);
+
+        // The next standard midnight is not active: civil == standard 00:00.
+        let next_midnight = est
+            .with_ymd_and_hms(2024, 11, 4, 0, 0, 0)
+            .single()
+            .expect("valid instant");
+        assert_eq!(rule.offset_seconds_at(next_midnight), 0);
+        let next_civil = rule.civil_time(next_midnight);
+        assert_eq!(next_civil.day(), 4);
+        assert_eq!(next_civil.hour(), 0);
+    }
+
+    /// A window ending on December 31 reads a civil January 1 at 23:00 LST:
+    /// the schedule ordinal wraps from day 366 to day 1.
+    #[test]
+    fn fixed_date_window_wraps_year_end_to_day_one() {
+        let window = hares_types::DstWindow::new(3, 10, 12, 31).expect("a valid window");
+        let rule = DstRule::FixedDateWindow(window);
+        let est = FixedOffset::west_opt(5 * 3600).expect("offset");
+        let dec31_late = est
+            .with_ymd_and_hms(2024, 12, 31, 23, 0, 0)
+            .single()
+            .expect("valid instant");
+        let civil = rule.civil_time(dec31_late);
+        assert_eq!(civil.year(), 2025);
+        assert_eq!(civil.month(), 1);
+        assert_eq!(civil.day(), 1);
+        assert_eq!(hares_types::schedule_day_ordinal(&civil), 1);
     }
 }
 
-#[cfg(feature = "dst")]
+/// The weather domain stays on local standard time across a spring-forward:
+/// the day of year, solar geometry and water-mains temperature are identical
+/// step for step with and without a daylight-saving rule. The legacy behaviour
+/// shifted them to the civil ordinal.
 #[test]
-fn spring_forward_day_of_year_at_boundary_step_uses_civil_ordinal() {
+fn spring_forward_weather_stays_on_standard_time() {
     let start = offset_west(5 * 3600)
         .with_ymd_and_hms(2024, 3, 10, 0, 0, 0)
         .single()
         .expect("valid spring-forward start");
-    let mut manager = EnvironmentManager::new(
-        sequential_weather(20.0, 24, -5.0),
+    let weather = sunny_weather(24, 40.7128, -74.0060, -5.0);
+
+    let mut standard = EnvironmentManager::new(
+        weather.clone(),
+        hourly_schedule(start),
+        &minimal_building(),
+        StdDuration::from_secs(3600),
+        start,
+        None,
+    )
+    .expect("standard manager");
+    let mut civil = EnvironmentManager::new(
+        weather,
         hourly_schedule(start),
         &minimal_building(),
         StdDuration::from_secs(3600),
         start,
         Some("America/New_York"),
     )
-    .expect("manager");
+    .expect("civil manager");
+
     let mut clock = SimClock::new(start, Duration::hours(1), Duration::hours(24));
-
-    // Step to step 23: wall-clock 23:00 EST on the fixed-offset clock.
-    // Civil time via America/New_York: 23:00 EST = 04:00 UTC March 11
-    // = 00:00 EDT March 11.  ordinal() on March 11 in leap year 2024 is 71
-    // (31 Jan + 29 Feb + 11 = 71).  Without the DST-aware fix the raw
-    // FixedOffset ordinal would be March 10 = 70.
-    for _ in 0..23 {
-        clock.next();
+    for step in 0..24 {
+        let a = standard.update(&clock, &[]).unwrap();
+        let b = civil.update(&clock, &[]).unwrap();
+        assert_eq!(
+            a.weather.day_of_year, 70.0,
+            "step {step}: the standard-time ordinal is March 10"
+        );
+        assert_eq!(
+            a.weather.day_of_year, b.weather.day_of_year,
+            "step {step}: the day of year is standard-time invariant"
+        );
+        assert_eq!(
+            a.weather.solar_altitude_deg, b.weather.solar_altitude_deg,
+            "step {step}: solar altitude is standard-time invariant"
+        );
+        assert_eq!(
+            a.weather.solar_azimuth_deg, b.weather.solar_azimuth_deg,
+            "step {step}: solar azimuth is standard-time invariant"
+        );
+        assert_eq!(
+            a.weather.mains_temp_c, b.weather.mains_temp_c,
+            "step {step}: water-mains temperature is standard-time invariant"
+        );
+        assert!(
+            !a.weather.solar_irradiance.is_empty(),
+            "step {step}: the irradiance series is populated"
+        );
+        assert_eq!(
+            a.weather.solar_irradiance, b.weather.solar_irradiance,
+            "step {step}: Perez irradiance is standard-time invariant"
+        );
+        if clock.next().is_none() {
+            break;
+        }
     }
-    assert_eq!(clock.current_step(), 23);
-
-    let env = manager.update(&clock, &[]).unwrap();
-
-    assert_eq!(
-        env.weather.day_of_year, 71.0,
-        "at step 23 (civil time 00:00 EDT March 11), day_of_year must be 71 (March 11), \
-         not 70 (March 10 fixed-offset); got {}",
-        env.weather.day_of_year
-    );
 }
 
-#[cfg(feature = "dst")]
+/// The same invariance at 15-minute resolution over the spring-forward day:
+/// every step reads the standard-time ordinal even though the civil clock
+/// crosses midnight four steps before the standard clock does.
 #[test]
-fn spring_forward_day_of_year_at_15min_resolution_all_steps() {
+fn spring_forward_weather_stays_on_standard_time_at_15min_resolution() {
     let start = offset_west(5 * 3600)
         .with_ymd_and_hms(2024, 3, 10, 0, 0, 0)
         .single()
         .expect("valid spring-forward start");
-    let mut manager = EnvironmentManager::new(
-        sequential_weather(20.0, 96, -5.0),
+    let weather = sunny_weather(96, 40.7128, -74.0060, -5.0);
+
+    let mut standard = EnvironmentManager::new(
+        weather.clone(),
         hourly_schedule(start),
         &minimal_building(),
-        StdDuration::from_secs(900), // 15 minutes
+        StdDuration::from_secs(900),
+        start,
+        None,
+    )
+    .expect("standard manager");
+    let mut civil = EnvironmentManager::new(
+        weather,
+        hourly_schedule(start),
+        &minimal_building(),
+        StdDuration::from_secs(900),
         start,
         Some("America/New_York"),
     )
-    .expect("manager");
-    let mut clock = SimClock::new(start, Duration::minutes(15), Duration::hours(24));
+    .expect("civil manager");
 
-    // 96 steps at 15-min resolution = 24 physical hours.
-    // Fixed-offset clock: all 96 steps are calendar March 10 (ordinal 70).
-    // Civil time: steps 0-91 are March 10 (ordinal 70), steps 92-95 are
-    // March 11 (ordinal 71) because 23:00 EST = 00:00 EDT March 11.
-    // ordinal() on March 10 in leap year 2024 = 70 (31+29+10).
-    // ordinal() on March 11 in leap year 2024 = 71 (31+29+11).
+    let mut clock = SimClock::new(start, Duration::minutes(15), Duration::hours(24));
     for step in 0..96 {
-        let env = manager.update(&clock, &[]).unwrap();
-        let doy = env.weather.day_of_year;
-        if step < 92 {
-            assert_eq!(
-                doy, 70.0,
-                "step {step}: before civil midnight, day_of_year must be 70 (March 10); got {doy}"
-            );
-        } else {
-            assert_eq!(
-                doy, 71.0,
-                "step {step}: after civil midnight, day_of_year must be 71 (March 11); got {doy}"
-            );
-        }
-        // Advance for next step (skip on last iteration).
+        let a = standard.update(&clock, &[]).unwrap();
+        let b = civil.update(&clock, &[]).unwrap();
+        assert_eq!(
+            a.weather.day_of_year, 70.0,
+            "step {step}: every standard-time step of March 10 reads ordinal 70"
+        );
+        assert_eq!(
+            a.weather.solar_altitude_deg, b.weather.solar_altitude_deg,
+            "step {step}: solar altitude is standard-time invariant"
+        );
+        assert_eq!(
+            a.weather.mains_temp_c, b.weather.mains_temp_c,
+            "step {step}: water-mains temperature is standard-time invariant"
+        );
         if step < 95 {
             clock.next();
         }
     }
 }
 
-#[cfg(feature = "dst")]
+/// The schedule domain shifts to the civil clock while the weather channels do
+/// not: at the spring-forward boundary step the synthetic annual schedule reads
+/// the civil hour (the next day's 00:00) while the weather keeps the standard
+/// day's values.
 #[test]
-fn spring_forward_day_of_year_at_hourly_boundary_steps() {
+fn spring_forward_shifts_schedule_but_not_weather() {
     let start = offset_west(5 * 3600)
         .with_ymd_and_hms(2024, 3, 10, 0, 0, 0)
         .single()
         .expect("valid spring-forward start");
+    let weather = sunny_weather(24, 40.7128, -74.0060, -5.0);
 
-    // Use sunny weather so irradiance is non-zero, verifying the path through
-    // perez_tilted_irradiance/omni_directional_irradiance is exercised.
-    let mut manager = EnvironmentManager::new(
-        sunny_weather(24, 40.7128, -74.0060, -5.0),
+    let mut standard = EnvironmentManager::new(
+        weather.clone(),
+        hourly_schedule(start),
+        &minimal_building(),
+        StdDuration::from_secs(3600),
+        start,
+        None,
+    )
+    .expect("standard manager");
+    let mut civil = EnvironmentManager::new(
+        weather,
         hourly_schedule(start),
         &minimal_building(),
         StdDuration::from_secs(3600),
         start,
         Some("America/New_York"),
     )
-    .expect("manager");
-    let mut clock = SimClock::new(start, Duration::hours(1), Duration::hours(24));
+    .expect("civil manager");
 
-    // Test steps 22, 23, 24, the spring-forward boundary hour.
-    // Step 22: civil time = 22:00 EST March 10, ordinal = 70.
-    // Step 23: civil time = 23:00 EST = 00:00 EDT March 11, ordinal = 71.
-    // Step 24: civil time = 00:00 EDT → 01:00 EDT March 11, ordinal = 71.
-    for _ in 0..22 {
+    let mut clock = SimClock::new(start, Duration::hours(1), Duration::hours(24));
+    for _ in 0..23 {
         clock.next();
     }
-    // Step 22
-    let env22 = manager.update(&clock, &[]).unwrap();
-    assert_eq!(
-        env22.weather.day_of_year, 70.0,
-        "step 22: day_of_year must be 70 (March 10, DST-aware civil), got {}",
-        env22.weather.day_of_year
-    );
-    // Irradiance buffers are populated: all components use the same day_of_year.
-    assert!(
-        !env22.weather.solar_irradiance.is_empty(),
-        "step 22: solar_irradiance must be populated"
-    );
+    let standard_env = standard.update(&clock, &[]).unwrap();
+    let civil_env = civil.update(&clock, &[]).unwrap();
 
-    // Step 23, the boundary hour where civil time crosses midnight.
-    clock.next();
-    let env23 = manager.update(&clock, &[]).unwrap();
-    assert_eq!(
-        env23.weather.day_of_year, 71.0,
-        "step 23: day_of_year must be 71 (March 11, DST-aware civil after spring-forward), got {}",
-        env23.weather.day_of_year
-    );
+    // Standard time at step 23 is 23:00, reading schedule hour 23.
     assert!(
-        !env23.weather.solar_irradiance.is_empty(),
-        "step 23: solar_irradiance must be populated"
+        (schedule_value(&standard_env) - 23.0).abs() < 1e-6,
+        "the standard run reads hour 23 at step 23"
     );
+    // Civil time at step 23 is the next day's 00:00; the synthetic table's
+    // annual cycle wraps, so the shifted read differs from the standard one.
+    assert_ne!(
+        schedule_value(&standard_env),
+        schedule_value(&civil_env),
+        "the civil run's schedule read must shift with the daylight-saving clock"
+    );
+    assert_eq!(
+        civil_env.dst_offset_secs, 3600,
+        "the civil run reports the daylight-saving offset"
+    );
+    assert_eq!(
+        standard_env.dst_offset_secs, 0,
+        "the standard run reports no offset"
+    );
+    assert_eq!(
+        standard_env.weather.outdoor_temp_c, civil_env.weather.outdoor_temp_c,
+        "the weather stays on standard time"
+    );
+}
 
-    // Step 24
-    clock.next();
-    let env24 = manager.update(&clock, &[]).unwrap();
+// ---------------------------------------------------------------------------
+// End-to-end Dwelling time-domain separation
+// ---------------------------------------------------------------------------
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn cz4a_dir() -> PathBuf {
+    repo_root().join("tests/fixtures/parity/cz4a_ashp_hpwh")
+}
+
+/// A dwelling config over the given HPXML and weather, one summer or winter
+/// day at hourly steps, warm-up disabled (the OCHRE fixtures' premise).
+fn cz4a_config_paths(
+    hpxml: PathBuf,
+    weather: PathBuf,
+    start: &str,
+    daylight_saving: DaylightSavingMode,
+) -> DwellingConfig {
+    let mut sim_config = hares_input::SimulationConfig::from_toml(&format!(
+        "start_time = \"{start}\"\nduration = 86400\ntime_res = 3600\nwarmup = \"disabled\""
+    ))
+    .expect("the sim config parses");
+    sim_config.daylight_saving = daylight_saving;
+    DwellingConfig {
+        hpxml: InputSource::Path(hpxml),
+        schedule: Some(InputSource::Path(cz4a_dir().join("schedule.csv"))),
+        weather: WeatherInput::Path(weather),
+        defaults: DefaultsSource::directory(repo_root().join("python/hares/defaults")),
+        settings: DwellingSettings::new(sim_config, None, 1, None),
+    }
+}
+
+fn cz4a_config(start: &str, daylight_saving: DaylightSavingMode) -> DwellingConfig {
+    cz4a_config_paths(
+        cz4a_dir().join("building.xml"),
+        cz4a_dir().join("weather.epw"),
+        start,
+        daylight_saving,
+    )
+}
+
+/// The schedule domain's whole per-step payload.
+fn schedule_payload(env: &hares_types::EnvironmentState) -> Vec<f64> {
+    env.domains
+        .schedule
+        .get()
+        .and_then(|domain| domain.custom_payload.clone())
+        .unwrap_or_default()
+}
+
+/// The HPXML with its `<TimeZone>` DST date extension stripped: the home
+/// still declares `<DSTObserved>true</DSTObserved>` but names no window.
+fn hpxml_without_dst_dates(dir: &tempfile::TempDir) -> PathBuf {
+    let original =
+        std::fs::read_to_string(cz4a_dir().join("building.xml")).expect("the fixture HPXML reads");
+    let block = "        <extension>\n          <DSTBeginMonth dataSource='software'>3</DSTBeginMonth>\n          <DSTBeginDayOfMonth dataSource='software'>12</DSTBeginDayOfMonth>\n          <DSTEndMonth dataSource='software'>11</DSTEndMonth>\n          <DSTEndDayOfMonth dataSource='software'>5</DSTEndDayOfMonth>\n        </extension>\n";
+    let stripped = original.replacen(block, "", 1);
+    assert_ne!(
+        original, stripped,
+        "the fixture declares the DST date extension"
+    );
+    let path = dir.path().join("building.xml");
+    std::fs::write(&path, stripped).expect("the stripped HPXML writes");
+    path
+}
+
+/// The HPXML with `<DSTObserved>true</DSTObserved>` flipped to `false`.
+fn hpxml_with_dst_observed_false(dir: &tempfile::TempDir) -> PathBuf {
+    let original =
+        std::fs::read_to_string(cz4a_dir().join("building.xml")).expect("the fixture HPXML reads");
+    let flipped = original.replacen(
+        "<DSTObserved dataSource='software'>true</DSTObserved>",
+        "<DSTObserved dataSource='software'>false</DSTObserved>",
+        1,
+    );
+    assert_ne!(original, flipped, "the fixture declares DSTObserved");
+    let path = dir.path().join("building.xml");
+    std::fs::write(&path, flipped).expect("the flipped HPXML writes");
+    path
+}
+
+/// The fixture weather with its `HOLIDAYS/DAYLIGHT SAVINGS` header replaced
+/// by `header` (a full header line).
+fn weather_with_dst_header(dir: &tempfile::TempDir, header: &str) -> PathBuf {
+    let original =
+        std::fs::read_to_string(cz4a_dir().join("weather.epw")).expect("the fixture weather reads");
+    let replaced = original.replacen("HOLIDAYS/DAYLIGHT SAVINGS,No,0,0,0", header, 1);
+    assert_ne!(original, replaced, "the fixture has the DST header");
+    let path = dir.path().join("weather.epw");
+    std::fs::write(&path, replaced).expect("the rewritten weather writes");
+    path
+}
+
+/// The fixture weather with a named (non-numeric) daylight-saving rule in
+/// the EPW header, which the parser keeps as `Unsupported`.
+fn weather_with_named_dst_rule(dir: &tempfile::TempDir) -> PathBuf {
+    weather_with_dst_header(
+        dir,
+        "HOLIDAYS/DAYLIGHT SAVINGS,No,2nd Sunday in March,1st Sunday in November,0",
+    )
+}
+
+/// The fixture weather with a numeric `month/day` daylight-saving rule in the
+/// EPW header, which the parser resolves to a fixed window.
+fn weather_with_numeric_dst_rule(dir: &tempfile::TempDir) -> PathBuf {
+    weather_with_dst_header(dir, "HOLIDAYS/DAYLIGHT SAVINGS,No,3/12,11/5,0")
+}
+
+/// A DST-observing home's civil schedules shift by the daylight-saving hour
+/// through the real `Dwelling` entry point, while the weather domain stays on
+/// local standard time.
+#[test]
+fn dst_observing_dwelling_shifts_civil_schedules_and_keeps_standard_time() {
+    let start = "2024-06-01T00:00:00-07:00";
+    let mut observing = Dwelling::from_config(cz4a_config(start, DaylightSavingMode::Hpxml))
+        .expect("the DST-observing dwelling builds");
+    let mut off = Dwelling::from_config(cz4a_config(start, DaylightSavingMode::Off))
+        .expect("the standard-time dwelling builds");
+
+    let mut observing_schedule = Vec::new();
+    let mut off_schedule = Vec::new();
+    for step in 0..24 {
+        observing.step().expect("the observing run steps");
+        off.step().expect("the standard run steps");
+        let a = observing.latest_env();
+        let b = off.latest_env();
+
+        assert_eq!(
+            a.dst_offset_secs, 3600,
+            "step {step}: the home observes DST"
+        );
+        assert_eq!(b.dst_offset_secs, 0, "step {step}: the off run is standard");
+        assert_eq!(
+            a.current_time, b.current_time,
+            "step {step}: both runs share the standard-time clock"
+        );
+        assert_eq!(
+            a.civil_time().naive_local(),
+            b.civil_time().naive_local() + Duration::hours(1),
+            "step {step}: the civil clock leads standard time by one hour"
+        );
+        assert_eq!(
+            a.weather.outdoor_temp_c, b.weather.outdoor_temp_c,
+            "step {step}: weather is standard-time invariant"
+        );
+        assert_eq!(
+            a.weather.day_of_year, b.weather.day_of_year,
+            "step {step}: the day of year is standard-time invariant"
+        );
+        assert_eq!(
+            a.weather.solar_altitude_deg, b.weather.solar_altitude_deg,
+            "step {step}: solar geometry is standard-time invariant"
+        );
+        assert_eq!(
+            a.weather.mains_temp_c, b.weather.mains_temp_c,
+            "step {step}: water-mains temperature is standard-time invariant"
+        );
+
+        observing_schedule.push(schedule_payload(a));
+        off_schedule.push(schedule_payload(b));
+    }
+    assert!(
+        !observing_schedule.is_empty() && !observing_schedule[0].is_empty(),
+        "the fixture publishes synthetic schedule payloads"
+    );
     assert_eq!(
-        env24.weather.day_of_year, 71.0,
-        "step 24: day_of_year must be 71 (March 11, DST-aware civil), got {}",
-        env24.weather.day_of_year
+        observing_schedule[..23],
+        off_schedule[1..],
+        "every synthetic CSV column must read the standard run's next-hour row"
+    );
+    assert_ne!(
+        observing_schedule, off_schedule,
+        "the DST-observing home's civil schedules must shift with the clock"
+    );
+}
+
+/// RL clock observations stay on local standard time even while schedule
+/// consumers read the civil clock.
+#[test]
+fn rl_clock_fields_stay_on_standard_time_during_dst() {
+    let start = "2024-06-01T00:00:00-07:00";
+    let mut observing = Dwelling::from_config(cz4a_config(start, DaylightSavingMode::Hpxml))
+        .expect("the DST-observing dwelling builds");
+    let mut standard = Dwelling::from_config(cz4a_config(start, DaylightSavingMode::Off))
+        .expect("the standard-time dwelling builds");
+    observing.step().expect("the observing run steps");
+    standard.step().expect("the standard run steps");
+
+    let fields = ["clock_hour", "clock_day", "time_sin", "time_cos"];
+    let observing_values = observing
+        .observation_vec(&fields)
+        .expect("the observing RL clock reads");
+    let standard_values = standard
+        .observation_vec(&fields)
+        .expect("the standard RL clock reads");
+    assert_eq!(observing.latest_env().dst_offset_secs, 3600);
+    assert_eq!(observing_values, standard_values);
+    assert_eq!(
+        observing_values,
+        vec![0.0, 153.0, 0.0, 1.0],
+        "midnight standard time is hour 0 on June 1's ordinal, not civil 01:00"
+    );
+}
+
+/// Outside the daylight-saving window the observing and off runs read the
+/// same standard-time schedules: the rule only shifts while it is active.
+#[test]
+fn standard_time_window_shifts_no_schedules() {
+    let start = "2024-01-15T00:00:00-07:00";
+    let mut observing = Dwelling::from_config(cz4a_config(start, DaylightSavingMode::Hpxml))
+        .expect("the DST-observing dwelling builds");
+    let mut off = Dwelling::from_config(cz4a_config(start, DaylightSavingMode::Off))
+        .expect("the standard-time dwelling builds");
+
+    let mut observing_schedule = Vec::new();
+    let mut off_schedule = Vec::new();
+    for _ in 0..24 {
+        observing.step().expect("the observing run steps");
+        off.step().expect("the standard run steps");
+        assert_eq!(
+            observing.latest_env().dst_offset_secs,
+            0,
+            "January is outside the daylight-saving window"
+        );
+        observing_schedule.extend(schedule_payload(observing.latest_env()));
+        off_schedule.extend(schedule_payload(off.latest_env()));
+    }
+    assert_eq!(
+        observing_schedule, off_schedule,
+        "standard time reads the same schedules whatever the rule"
+    );
+}
+
+/// Initial conditions read the same civil thermostat profile as runtime steps:
+/// at 05:00 LST on the DST begin date, civil 06:00 selects the 71 F setpoint
+/// rather than the standard-hour 65 F setback.
+#[test]
+fn initial_conditioned_temperature_uses_the_civil_thermostat_hour() {
+    let start = "2024-03-12T05:00:00-07:00";
+    let mut observing_config = cz4a_config(start, DaylightSavingMode::Hpxml);
+    observing_config.settings.sim_config.setpoint_deadband_c = Some(0.0);
+    let observing =
+        Dwelling::from_config(observing_config).expect("the DST-observing dwelling builds");
+    let mut standard_config = cz4a_config(start, DaylightSavingMode::Off);
+    standard_config.settings.sim_config.setpoint_deadband_c = Some(0.0);
+    let standard =
+        Dwelling::from_config(standard_config).expect("the standard-time dwelling builds");
+
+    assert_eq!(observing.latest_env().dst_offset_secs, 3600);
+    assert_eq!(standard.latest_env().dst_offset_secs, 0);
+    assert_eq!(observing.latest_env().weather.outdoor_temp_c, -1.1);
+    assert!(
+        (observing.latest_env().zones[0].temperature_c - (71.0_f64 - 32.0) * 5.0 / 9.0).abs()
+            < 1e-12,
+        "the initial zone must use civil 06:00's 71 F setpoint, got {} C",
+        observing.latest_env().zones[0].temperature_c
     );
     assert!(
-        !env24.weather.solar_irradiance.is_empty(),
-        "step 24: solar_irradiance must be populated"
+        (standard.latest_env().zones[0].temperature_c - (65.0_f64 - 32.0) * 5.0 / 9.0).abs()
+            < 1e-12,
+        "the standard run must use 05:00's 65 F setpoint, got {} C",
+        standard.latest_env().zones[0].temperature_c
+    );
+}
+
+/// A home declaring `<DSTObserved>false</DSTObserved>` runs on local standard
+/// time even in summer: the declaration is the model's own opt-out.
+#[test]
+fn dst_observed_false_home_runs_standard_time_in_summer() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let hpxml = hpxml_with_dst_observed_false(&dir);
+    let mut dwelling = Dwelling::from_config(cz4a_config_paths(
+        hpxml,
+        cz4a_dir().join("weather.epw"),
+        "2024-06-01T00:00:00-07:00",
+        DaylightSavingMode::Hpxml,
+    ))
+    .expect("the DSTObserved=false dwelling builds");
+
+    for step in 0..24 {
+        dwelling.step().expect("the run steps");
+        assert_eq!(
+            dwelling.latest_env().dst_offset_secs,
+            0,
+            "step {step}: a DSTObserved=false home runs on standard time"
+        );
+    }
+}
+
+/// An explicit `civil_timezone` wins over the HPXML declaration: the home's
+/// `<DSTObserved>false</DSTObserved>` is overridden by the IANA zone, whose
+/// summer offset is +3600.
+#[test]
+fn explicit_civil_timezone_takes_precedence_over_hpxml_dst() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let hpxml = hpxml_with_dst_observed_false(&dir);
+    let mut config = cz4a_config_paths(
+        hpxml,
+        cz4a_dir().join("weather.epw"),
+        "2024-06-01T00:00:00-07:00",
+        DaylightSavingMode::Hpxml,
+    );
+    config.settings.sim_config.civil_timezone = Some("America/Denver".to_string());
+    let mut dwelling = Dwelling::from_config(config).expect("the civil-timezone dwelling builds");
+
+    dwelling.step().expect("the run steps");
+    assert_eq!(
+        dwelling.latest_env().dst_offset_secs,
+        3600,
+        "an explicit civil timezone supplies the IANA rule whatever the HPXML says"
+    );
+}
+
+/// A home that declares `<DSTObserved>true</DSTObserved>` without its own
+/// dates and whose weather header names an unresolvable rule fails closed
+/// rather than silently substituting the US default window.
+#[test]
+fn unresolvable_weather_dst_rule_fails_closed() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let hpxml = hpxml_without_dst_dates(&dir);
+    let weather = weather_with_named_dst_rule(&dir);
+    let err = match Dwelling::from_config(cz4a_config_paths(
+        hpxml,
+        weather,
+        "2024-06-01T00:00:00-07:00",
+        DaylightSavingMode::Hpxml,
+    )) {
+        Ok(_) => panic!("an unresolvable weather DST rule must fail closed"),
+        Err(err) => err,
+    };
+    let message = err.to_string();
+    assert!(
+        message.contains("DSTObserved") || message.contains("daylight"),
+        "the error names the DST declaration and the unresolvable rule: {message}"
+    );
+}
+
+/// Explicit HPXML dates take precedence over the weather fallback, so an
+/// unsupported EPW rule does not reject a home that never reads that rule.
+#[test]
+fn explicit_hpxml_dst_window_bypasses_an_unresolvable_weather_rule() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let weather = weather_with_named_dst_rule(&dir);
+    let mut dwelling = Dwelling::from_config(cz4a_config_paths(
+        cz4a_dir().join("building.xml"),
+        weather,
+        "2024-06-01T00:00:00-07:00",
+        DaylightSavingMode::Hpxml,
+    ))
+    .expect("explicit HPXML dates make the weather fallback unnecessary");
+
+    dwelling.step().expect("the run steps");
+    assert_eq!(dwelling.latest_env().dst_offset_secs, 3600);
+}
+
+/// The first equipment telemetry value under `key`, if any equipment writes it.
+fn equipment_telemetry_value(dwelling: &Dwelling, key: &str) -> Option<f64> {
+    dwelling
+        .equipment()
+        .iter()
+        .find_map(|equipment| equipment.telemetry().get(key))
+}
+
+/// A DST-observing home's HPXML `DailyProfile` thermostat shifts with the
+/// civil clock: the setpoint the civil clock reads at hour `i` is the
+/// standard clock's setpoint at hour `i + 1`.
+#[test]
+fn dst_observing_dwelling_shifts_the_daily_profile_thermostat() {
+    let start = "2024-06-01T00:00:00-07:00";
+    let mut observing = Dwelling::from_config(cz4a_config(start, DaylightSavingMode::Hpxml))
+        .expect("the DST-observing dwelling builds");
+    let mut off = Dwelling::from_config(cz4a_config(start, DaylightSavingMode::Off))
+        .expect("the standard-time dwelling builds");
+
+    let key = hares_types::telemetry_keys::SCHEDULE_HEATING_SETPOINT_C;
+    let mut observing_setpoints = Vec::new();
+    let mut off_setpoints = Vec::new();
+    for step in 0..24 {
+        observing.step().expect("the observing run steps");
+        off.step().expect("the standard run steps");
+        observing_setpoints.push(
+            equipment_telemetry_value(&observing, key)
+                .unwrap_or_else(|| panic!("step {step}: the heating setpoint telemetry")),
+        );
+        off_setpoints.push(
+            equipment_telemetry_value(&off, key)
+                .unwrap_or_else(|| panic!("step {step}: the heating setpoint telemetry")),
+        );
+    }
+
+    for step in 0..23 {
+        assert_eq!(
+            observing_setpoints[step],
+            off_setpoints[step + 1],
+            "step {step}: the daily profile's setpoint must shift with the civil clock"
+        );
+    }
+    assert_ne!(
+        observing_setpoints, off_setpoints,
+        "the thermostat sequence must differ between the civil and standard runs"
+    );
+}
+
+/// With neither HPXML nor EPW dates, the resolver applies the US default
+/// window rather than disabling DST or inventing a weather-dependent rule.
+#[test]
+fn dst_observed_home_falls_back_to_the_us_default_window() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let hpxml = hpxml_without_dst_dates(&dir);
+    let mut dwelling = Dwelling::from_config(cz4a_config_paths(
+        hpxml,
+        cz4a_dir().join("weather.epw"),
+        "2024-06-01T00:00:00-07:00",
+        DaylightSavingMode::Hpxml,
+    ))
+    .expect("the US-default dwelling builds");
+
+    dwelling.step().expect("the run steps");
+    assert_eq!(dwelling.latest_env().dst_offset_secs, 3600);
+}
+
+/// A home declaring `<DSTObserved>true</DSTObserved>` without its own dates
+/// falls back to a numeric weather-header window when the EPW carries one.
+#[test]
+fn dst_observed_home_falls_back_to_a_numeric_weather_window() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let hpxml = hpxml_without_dst_dates(&dir);
+    let weather = weather_with_numeric_dst_rule(&dir);
+    let mut dwelling = Dwelling::from_config(cz4a_config_paths(
+        hpxml,
+        weather,
+        "2024-06-01T00:00:00-07:00",
+        DaylightSavingMode::Hpxml,
+    ))
+    .expect("the numeric weather window builds");
+
+    dwelling.step().expect("the run steps");
+    assert_eq!(
+        dwelling.latest_env().dst_offset_secs,
+        3600,
+        "a June run inside the weather header's 3/12..11/5 window observes DST"
     );
 }

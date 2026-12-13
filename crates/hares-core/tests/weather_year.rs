@@ -602,9 +602,8 @@ fn partial_year_file_is_an_error() {
 /// Weather records are addressed by the local standard time date and
 /// hour, never by the civil time of a civil_timezone with daylight
 /// saving: the same run with and without `civil_timezone` reads the same
-/// weather records step for step. (A pin; requires the `dst` feature.)
+/// weather records step for step.
 #[test]
-#[cfg(feature = "dst")]
 fn weather_is_read_by_standard_time_under_daylight_saving() {
     let weather = cz4a_dir().join("weather.epw");
     let site = resolved_site(&weather);

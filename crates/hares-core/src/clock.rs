@@ -7,7 +7,8 @@
 //! synthetic annual schedule evaluation, daily profiles, and actor logic.
 //! Explicitly timestamped CSVs are the exception: offset-aware rows compare
 //! exact UTC instants, while naive rows compare local wall-clock fields.
-//! For schedule addressing, `civil_timezone` affects synthetic annual tables alone.
+//! For schedule addressing, the clock's [`DstRule`] affects synthetic annual
+//! tables alone.
 //!
 //! For wall-clock-driven inputs, pass the intended local hour in
 //! `start_time`. If you mean noon Denver time, pass `12:00` -- not `19:00 UTC`.
@@ -24,19 +25,88 @@
 #[cfg(feature = "observe")]
 use std::cell::Cell;
 
-#[cfg(all(feature = "dst", feature = "observe"))]
+#[cfg(feature = "observe")]
 use chrono::Timelike;
-use chrono::{DateTime, Datelike, Duration, FixedOffset};
+use chrono::{DateTime, Datelike, Duration, FixedOffset, Offset};
+use hares_types::DstWindow;
+
+/// The rule a run uses to derive civil (daylight-saving) wall-clock time
+/// from its local standard-time clock.
+///
+/// The simulation's physical state (weather, solar geometry, water mains,
+/// cycle and degradation timers, report timestamps) always reads local
+/// standard time. A `DstRule` shifts only the schedule-driven domains to the
+/// civil clock: a whole-day fixed-date window or an IANA zone's own
+/// transitions. Every rule is a pure function of the standard-time instant,
+/// so the offset is recomputed on demand with no stored transition table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DstRule {
+    /// No daylight saving: civil time is local standard time.
+    #[default]
+    None,
+    /// A fixed-date annual window: every local standard-time calendar day in
+    /// `[begin, end]` observes a one-hour offset, including both endpoints.
+    FixedDateWindow(DstWindow),
+    /// An IANA timezone's own transition rules, resolved by `chrono-tz`.
+    Iana(chrono_tz::Tz),
+}
+
+impl DstRule {
+    /// The daylight-saving offset in seconds at local standard-time
+    /// `standard_time`: `0` when daylight saving is not in effect, `3600`
+    /// inside a fixed-date window, and the IANA zone's own difference
+    /// otherwise.
+    #[must_use]
+    pub fn offset_seconds_at(&self, standard_time: DateTime<FixedOffset>) -> i32 {
+        match self {
+            DstRule::None => 0,
+            DstRule::FixedDateWindow(window) => {
+                // The activity test reads the standard-time date before any
+                // offset, matching EnergyPlus's fixed-date rule: a day is
+                // wholly in or out of daylight saving.
+                if window.is_dst_active_on(standard_time.date_naive()) {
+                    3600
+                } else {
+                    0
+                }
+            }
+            DstRule::Iana(tz) => {
+                let civil = standard_time.with_timezone(tz);
+                civil.offset().fix().local_minus_utc() - standard_time.offset().local_minus_utc()
+            }
+        }
+    }
+
+    /// The civil (daylight-saving) wall clock at local standard-time
+    /// `standard_time`: the same UTC instant read at the standard offset plus
+    /// [`Self::offset_seconds_at`]. Zero-alloc and stack-only.
+    #[must_use]
+    pub fn civil_time(&self, standard_time: DateTime<FixedOffset>) -> DateTime<FixedOffset> {
+        let offset_secs = self.offset_seconds_at(standard_time);
+        if offset_secs == 0 {
+            return standard_time;
+        }
+        let civil_offset_secs = standard_time
+            .offset()
+            .local_minus_utc()
+            .checked_add(offset_secs)
+            .expect("a daylight-saving offset cannot overflow the fixed-offset range");
+        let civil_offset = FixedOffset::east_opt(civil_offset_secs)
+            .expect("a daylight-saving offset stays inside the representable range");
+        standard_time.with_timezone(&civil_offset)
+    }
+}
 
 /// Monotonic simulation clock over a fixed horizon.
 ///
 /// Pass `start_time` with the intended local wall-clock time (see module docs).
 /// The `.hour()` component is used directly by schedule-based equipment.
 ///
-/// When `civil_tz` is set (requires `dst` feature), `current_civil_time()`
-/// provides DST-aware civil wall-clock time. The fixed-offset clock never adjusts
-/// for DST — its `.ordinal()` / `.hour()` may produce wrong calendar-field values
-/// during transitions. Use `current_civil_time()` for any calendar-sensitive computation.
+/// The clock carries a [`DstRule`], and `current_civil_time()` reads the
+/// position through it. The fixed-offset clock itself never adjusts for DST
+/// -- its `.ordinal()` / `.hour()` may produce wrong calendar-field values
+/// during transitions. Use `current_civil_time()` for any calendar-sensitive
+/// computation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SimClock {
     pub start_time: DateTime<FixedOffset>,
@@ -51,11 +121,10 @@ pub struct SimClock {
     /// the 365-day mapping rule (EnergyPlus, "Treat Weather as Actual" = No,
     /// simulates such a leap year as a 365-day year).
     pub skip_feb29: bool,
-    /// DST-aware IANA timezone for civil time queries.
-    /// When set, [`current_civil_time`](Self::current_civil_time) converts the
-    /// fixed-offset clock position through DST rules.
-    #[cfg(feature = "dst")]
-    pub civil_tz: Option<chrono_tz::Tz>,
+    /// The daylight-saving rule for civil-time queries.
+    /// [`current_civil_time`](Self::current_civil_time) derives the civil wall
+    /// clock from the fixed-offset clock position through it.
+    pub dst_rule: DstRule,
     /// Observer capture: last civil hour computed by `current_civil_time()`.
     #[cfg(feature = "observe")]
     pub obs_civil_hour: Cell<Option<u32>>,
@@ -99,8 +168,7 @@ impl SimClock {
             duration,
             current_step: 0,
             skip_feb29: false,
-            #[cfg(feature = "dst")]
-            civil_tz: None,
+            dst_rule: DstRule::None,
             #[cfg(feature = "observe")]
             obs_civil_hour: Cell::new(None),
             #[cfg(feature = "observe")]
@@ -157,38 +225,28 @@ impl SimClock {
 
     /// DST-aware civil (wall-clock) time at the current step.
     ///
-    /// Returns `None` when no civil timezone is configured. When set, the
-    /// fixed-offset clock position is converted through the configured IANA
-    /// timezone, applying DST rules so that calendar fields (`.ordinal()`,
-    /// `.hour()`, `.minute()`) reflect the civil wall-clock time instead of the
-    /// fixed-offset digits.
+    /// The fixed-offset clock position read at the offset the clock's
+    /// [`DstRule`] derives, so calendar fields (`.ordinal()`, `.hour()`,
+    /// `.minute()`) reflect the civil wall clock instead of the standard-time
+    /// digits. With [`DstRule::None`] the result equals [`Self::current_time`].
     ///
-    /// Invariant: the conversion from `DateTime<FixedOffset>` → `DateTime<Tz>`
-    /// is always unambiguous because both representations reference the same UTC
-    /// instant. The naive-local hour of the fixed-offset clock may differ from the
-    /// civil hour during DST transitions.
-    ///
-    /// Requires the `dst` cargo feature.
-    #[cfg(feature = "dst")]
+    /// Invariant: the conversion preserves the UTC instant, because the civil
+    /// representation references the same instant at the shifted offset. The
+    /// naive-local hour of the fixed-offset clock may differ from the civil
+    /// hour during DST transitions.
     #[must_use]
-    pub fn current_civil_time(&self) -> Option<DateTime<chrono_tz::Tz>> {
-        self.civil_tz.map(|tz| {
-            let fixed = self.current_time();
-            let civil = fixed.with_timezone(&tz);
+    pub fn current_civil_time(&self) -> DateTime<FixedOffset> {
+        let fixed = self.current_time();
+        let civil = self.dst_rule.civil_time(fixed);
 
-            // The conversion is always unambiguous (both representations
-            // reference the same UTC instant), so no plausibility check
-            // remains here.
+        #[cfg(feature = "observe")]
+        {
+            self.obs_civil_hour.set(Some(civil.hour()));
+            self.obs_civil_ordinal.set(Some(civil.ordinal()));
+            self.obs_fixed_offset_hour.set(Some(fixed.hour()));
+        }
 
-            #[cfg(feature = "observe")]
-            {
-                self.obs_civil_hour.set(Some(civil.hour()));
-                self.obs_civil_ordinal.set(Some(civil.ordinal()));
-                self.obs_fixed_offset_hour.set(Some(fixed.hour()));
-            }
-
-            civil
-        })
+        civil
     }
 
     /// Total number of simulation steps.

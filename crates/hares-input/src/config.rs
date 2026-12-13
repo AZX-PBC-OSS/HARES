@@ -476,10 +476,10 @@ pub struct SimulationConfig {
     pub schedule_diversity: ScheduleDiversity,
     /// IANA timezone for civil-time schedule indexing (e.g. "America/Denver").
     /// When set, occupancy schedules and utility rates are indexed by civil
-    /// (wall-clock) time including DST transitions. Weather indexing is unaffected.
-    /// The string is validated as an IANA zone name by [`Self::validate`], and
-    /// the runtime honours it only in a `dst`-feature build of `hares-core`;
-    /// without that feature, setting this field produces a runtime error.
+    /// (wall-clock) time including DST transitions. Weather indexing is
+    /// unaffected. The string is validated as an IANA zone name by
+    /// [`Self::validate`] and resolved into the run's daylight-saving rule
+    /// eagerly, so an unresolvable name fails at validation, not at runtime.
     #[serde(default)]
     pub civil_timezone: Option<String>,
     /// Whether the run applies the home's HPXML daylight-saving declaration
@@ -713,9 +713,7 @@ impl hares_types::DescribeFields for SimulationConfig {
                 (
                     "civil_timezone",
                     FieldMeta {
-                        description: Some(
-                            "the IANA timezone for civil-time schedule indexing (a dst-feature field)",
-                        ),
+                        description: Some("the IANA timezone for civil-time schedule indexing"),
                         ..Default::default()
                     },
                 ),
