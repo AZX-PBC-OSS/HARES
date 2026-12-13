@@ -46,12 +46,10 @@ use super::ac_config::{
     CentralAirConditionerConfig, DEFAULT_MIN_OAT_COMPRESSOR_COOLING_C, RoomAcConfig,
     default_cooling_curve_pair, default_telemetry, telemetry_fields,
 };
-use super::coil_physics::{
-    CoilOperatingState, CoilResult, LatentDegradationParams, calculate_shr,
-    effective_shr_with_latent_degradation,
-};
+use super::coil_physics::{CoilResult, calculate_shr};
 use super::default_curves::BiquadraticCurveSource;
 use super::heat_pump::mini_split_fallback_capacity_ratios;
+use super::hvac_core::BiquadraticStageEvaluation;
 use super::latent_degradation::compute_coil_ao_by_stage;
 use super::speed_control::{SpeedSelection, interpolate_speed_stages};
 use super::staging::{DEFAULT_PLF_DEGRADATION_COEFF, DEFAULT_STARTUP_CD};
@@ -118,13 +116,12 @@ pub(super) struct CoolingCore {
     flow_fraction_correction: f64,
     coil_ao_by_stage: Vec<f64>,
     is_room_ac: bool,
-    /// Rated SHR at AHRI conditions, stored for latent degradation model.
+    /// Rated SHR at AHRI conditions: the per-stage coil Ao seed when the
+    /// config declares no per-stage SHRs, and the baseline of the
+    /// `rated_latent_w` observe diagnostic.
     rated_shr: f64,
     /// Per-stage rated SHR values, if provided by config.
     pub(crate) stage_shrs: Vec<f64>,
-    /// Henderson-Rengarajan latent degradation model parameters.
-    /// All four fields must be > 0 (checked via `is_active()`) to enable the model.
-    latent_degradation: LatentDegradationParams,
     last_adp_c: f64,
     last_bypass_factor: f64,
 
@@ -258,10 +255,6 @@ struct AcTelemetryCaches {
     min_off_time_s: TelemetrySlotCache,
     #[cfg(feature = "observe")]
     startup_timer_reset_count: TelemetrySlotCache,
-    #[cfg(feature = "observe")]
-    latent_degradation_active: TelemetrySlotCache,
-    #[cfg(feature = "observe")]
-    shr_before_degradation: TelemetrySlotCache,
     helpers: HvacHelperTelemetryCaches,
 }
 
@@ -715,7 +708,8 @@ impl CoolingCore {
 
     /// The resolved cooling parameters the physics steps with: the rated
     /// capacity and EIR of the first stage (the staging solve's entry
-    /// point) and the rated SHR the latent degradation reads.
+    /// point) and the rated SHR the per-stage coil Ao and the
+    /// `rated_latent_w` diagnostic read.
     fn resolved_cooling_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
         vec![
             hares_types::ResolvedParameter::new(
@@ -901,7 +895,6 @@ impl CoolingCore {
             is_room_ac,
             rated_shr: 0.75,
             stage_shrs: vec![],
-            latent_degradation: LatentDegradationParams::default(),
             last_adp_c: 0.0,
             last_bypass_factor: 0.0,
             min_oat_cooling_c: -25.0,
@@ -951,14 +944,6 @@ impl CoolingCore {
         }
 
         self.init_from_typed(config, env)?;
-
-        if self.is_room_ac && !self.latent_degradation.is_active() {
-            return Err(HaresError::InvariantViolation {
-                check_name: "room_ac_latent_degradation_inactive".to_string(),
-                value: 0.0,
-                tolerance: 0.0,
-            });
-        }
 
         crate::config::stamp_electrical_bus(&mut self.ports, config)?;
         Ok(())
@@ -1022,21 +1007,6 @@ impl CoolingCore {
                     "Room AC init: PLF degradation Cd (AHRI 210/240) and startup ramp Cd (Winkler 2011)"
                 );
             }
-
-            // EnergyPlus Coil:Cooling:DX field N11 (Nominal Time for Condensate
-            // Removal to Begin), suggested value 1000 s (V26-1-0 IDD §Coil:Cooling:DX);
-            // zero means the latent degradation model is disabled.  Room ACs are
-            // single-speed cycling units where part-load re-evaporation is more
-            // relevant than for variable-speed central systems; the same default
-            // applies regardless of equipment class — there is no room-AC-specific
-            // field split in the IDD.  Other parameters: gamma=1.5 (N9),
-            // Nmax=3 cyc/hr (N10), tau=45 s (N12).
-            self.latent_degradation = LatentDegradationParams {
-                twet_rated_s: 1000.0,
-                gamma_rated: 1.5,
-                max_cycling_rate: 3.0,
-                latent_time_constant_s: 45.0,
-            };
         } else {
             let cfg = config.require_typed::<CentralAirConditionerConfig>("Air Conditioner")?;
             cfg.validate()?;
@@ -1157,9 +1127,10 @@ impl CoolingCore {
             self.stage_shrs = cfg.stage_shrs.clone().unwrap_or_default();
             if !self.stage_shrs.is_empty() {
                 // AHRI 210/240 rated cooling test conditions correspond to
-                // full-load (last stage) operation, not the first/lowest speed.
-                // The Henderson-Rengarajan latent degradation model uses rated_shr
-                // as its baseline for computing rated_latent_w (line 1277).
+                // full-load (last stage) operation, not the first/lowest speed,
+                // so the rated SHR (the per-stage Ao seed and the
+                // `rated_latent_w` diagnostic's baseline) takes the last
+                // stage's value.
                 self.rated_shr = self.stage_shrs[self.stage_shrs.len() - 1].clamp(0.0, 1.0);
             }
 
@@ -1182,16 +1153,6 @@ impl CoolingCore {
                     "Central AC init: PLF degradation Cd (AHRI 210/240) and startup ramp Cd (Winkler 2011)"
                 );
             }
-
-            // EnergyPlus Coil:Cooling:DX field N11 (Nominal Time for Condensate
-            // Removal to Begin), suggested value 1000 s (V26-1-0 IDD §Coil:Cooling:DX);
-            // zero means the latent degradation model is disabled.
-            self.latent_degradation = LatentDegradationParams {
-                twet_rated_s: 1000.0,
-                gamma_rated: 1.5,
-                max_cycling_rate: 3.0,
-                latent_time_constant_s: 45.0,
-            };
 
             // The outdoor-air economizer's resolution: the damper's flows
             // (the minimum clamped to its limit, counted), the changeover
@@ -1370,24 +1331,11 @@ impl CoolingCore {
                 ));
             }
             self.telemetry
-                .insert("latent_degradation_active".to_string(), 0.0);
-            self.descriptor.telemetry_fields.push(TelemetryField::ratio(
-                "latent_degradation_active",
-                "1.0 if Henderson-Rengarajan latent degradation is active this step",
-            ));
-            self.telemetry
-                .insert("shr_before_degradation".to_string(), self.rated_shr);
-            self.descriptor.telemetry_fields.push(TelemetryField::ratio(
-                "shr_before_degradation",
-                "Steady-state SHR before Henderson-Rengarajan latent degradation",
-            ));
-            // AHRI full-load SHR baseline for latent degradation model.
-            self.telemetry
                 .insert("rated_shr".to_string(), self.rated_shr);
             self.descriptor.telemetry_fields.push(TelemetryField::ratio(
                 "rated_shr",
-                "Rated sensible heat ratio at AHRI full-load conditions \
-                             (baseline for latent degradation model)",
+                "Rated sensible heat ratio at AHRI full-load conditions (the per-stage \
+                 coil Ao seed when no per-stage SHRs are declared)",
             ));
             let rated_cap_w = self
                 .hvac
@@ -1403,8 +1351,8 @@ impl CoolingCore {
                 .telemetry_fields
                 .push(TelemetryField::power_w(
                     "rated_latent_w",
-                    "Rated latent capacity (W) at AHRI full-load conditions \
-                             (baseline for Henderson-Rengarajan latent degradation model)",
+                    "Rated latent capacity (W) at AHRI full-load conditions from the \
+                     rated SHR and top-stage capacity (diagnostic)",
                 ));
         }
 
@@ -2662,83 +2610,43 @@ impl CoolingCore {
 
         let flow_m3_s = flow_m3_s_for_fan;
 
-        let ao = self.ao_for_speed(speed_index);
-        let CoilResult {
-            shr,
-            supply_temp_c,
-            adp_temp_c,
-            bypass_factor,
-            ..
-        } = calculate_shr(
-            coil_entering_db_c,
-            zone.humidity_ratio,
-            env.weather.pressure_kpa,
-            (total_capacity_w).max(0.0),
-            flow_m3_s,
-            ao,
-        )?;
-        let steady_state_shr = shr.clamp(0.0, 1.0);
-        self.last_adp_c = adp_temp_c;
-        self.last_bypass_factor = bypass_factor;
-
-        // Apply Henderson-Rengarajan latent degradation at part load.
-        // RTF = PLR / PLF; at continuous operation (plf==0 guard is already
-        // handled above) this reduces to PLR / PLF.
+        // RTF = PLR / PLF, clamped to [0, 1]; a zero PLF falls back to 1.0
+        // rather than dividing by zero.
         let rtf = if plf > 0.0 {
             (plr / plf).clamp(0.0, 1.0)
         } else {
             1.0
         };
-        let shr = if self.latent_degradation.is_active() {
-            // Rated latent capacity at AHRI conditions (single-stage nominal).
-            let rated_cap_w = self
-                .hvac
-                .config
-                .cooling_capacities_w
-                .get(speed_index)
-                .copied()
-                .unwrap_or_else(|| {
-                    self.hvac
-                        .config
-                        .cooling_capacities_w
-                        .last()
-                        .copied()
-                        .unwrap_or(0.0)
-                });
-            let rated_latent_w = rated_cap_w * (1.0 - self.rated_shr);
-            let actual_latent_w = total_capacity_w * (1.0 - steady_state_shr);
-            effective_shr_with_latent_degradation(
-                CoilOperatingState {
-                    steady_state_shr,
-                    runtime_fraction: rtf,
-                    entering_db_c: zone.temperature_c,
-                    entering_wb_c: coil_entering_wb_c,
-                    rated_latent_capacity_w: rated_latent_w,
-                    actual_latent_capacity_w: actual_latent_w,
-                },
-                &self.latent_degradation,
-            )
-        } else {
-            steady_state_shr
-        };
 
-        #[cfg(feature = "observe")]
-        {
-            self.telemetry.set_existing_cached(
-                &mut self.telemetry_caches.latent_degradation_active,
-                tk::LATENT_DEGRADATION_ACTIVE,
-                if self.latent_degradation.is_active() {
-                    1.0
-                } else {
-                    0.0
-                },
-            );
-            self.telemetry.set_existing_cached(
-                &mut self.telemetry_caches.shr_before_degradation,
-                tk::SHR_BEFORE_DEGRADATION,
-                steady_state_shr,
-            );
-        }
+        // The coil's steady full-on SHR is an intensive property: it is
+        // evaluated at the bracket's full-on stage capacity, airflow and Ao
+        // at the step's entering air, and is independent of the delivered
+        // part-load capacity, startup ramp, economizer credit and space
+        // fraction applied around it. A zero delivered capacity (the
+        // thermostat's latched hold or the economizer's free-cooling credit
+        // covering the whole stage load) has no coil operation: no
+        // dehumidification and no coil temperature drop.
+        let coil = if total_capacity_w <= 0.0 {
+            CoilResult {
+                shr: 1.0,
+                adp_temp_c: coil_entering_db_c,
+                bypass_factor: 1.0,
+                supply_temp_c: coil_entering_db_c,
+            }
+        } else {
+            self.steady_full_on_shr(
+                coil_entering_db_c,
+                zone.humidity_ratio,
+                env.weather.pressure_kpa,
+                speed_index,
+                eval_speed_frac,
+                &cap_eval,
+            )?
+        };
+        let shr = coil.shr.clamp(0.0, 1.0);
+        let supply_temp_c = coil.supply_temp_c;
+        self.last_adp_c = coil.adp_temp_c;
+        self.last_bypass_factor = coil.bypass_factor;
 
         self.hvac.config.shr = shr;
 
@@ -2761,6 +2669,73 @@ impl CoolingCore {
             rtf,
             economizer_credit_w: economizer_credit_applied_w,
         })
+    }
+
+    /// Evaluate the coil's steady full-on SHR and diagnostics for the step's
+    /// stage bracket.
+    ///
+    /// SHR is an intensive coil property: each stage is evaluated at its own
+    /// full-on capacity paired with that stage's airflow and Ao, at the
+    /// common post-fan-shaft-heat entering air, and is independent of the
+    /// delivered part-load capacity. A fractional multi-speed bracket
+    /// (`speed_frac > 0.0` between two distinct stages) evaluates the low and
+    /// high stages independently and blends them linearly, matching EnergyPlus
+    /// `DXCoils.cc:13286` and OCHRE `HVAC.py:485-510`; the diagnostic supply
+    /// temperature, apparatus dew point and bypass factor blend the same way,
+    /// which preserves endpoint continuity while delivered cooling depends
+    /// solely on the blended `shr`. A discrete bracket evaluates its single
+    /// stage. The stage multipliers arrive pre-evaluated on `cap_eval`, so the
+    /// blend makes no extra curve calls and allocates nothing.
+    fn steady_full_on_shr(
+        &self,
+        coil_entering_db_c: f64,
+        w_in: f64,
+        pressure_kpa: f64,
+        speed_index: usize,
+        speed_frac: f64,
+        cap_eval: &BiquadraticStageEvaluation,
+    ) -> crate::Result<CoilResult> {
+        let capacities = &self.hvac.config.cooling_capacities_w;
+        let num_speeds = capacities.len().max(1);
+        let lo = speed_index.min(num_speeds - 1);
+        let hi = (speed_index + 1).min(num_speeds - 1);
+        if speed_frac > 0.0 && hi > lo {
+            let cap_lo = capacities.get(lo).copied().unwrap_or(0.0);
+            let cap_hi = capacities.get(hi).copied().unwrap_or(0.0);
+            let coil_lo = calculate_shr(
+                coil_entering_db_c,
+                w_in,
+                pressure_kpa,
+                (cap_lo * cap_eval.flow_adjusted_low).max(0.0),
+                self.hvac.airflow_m3_s_for_capacity_w(cap_lo),
+                self.ao_for_speed(lo),
+            )?;
+            let coil_hi = calculate_shr(
+                coil_entering_db_c,
+                w_in,
+                pressure_kpa,
+                (cap_hi * cap_eval.flow_adjusted_high).max(0.0),
+                self.hvac.airflow_m3_s_for_capacity_w(cap_hi),
+                self.ao_for_speed(hi),
+            )?;
+            let f = speed_frac;
+            Ok(CoilResult {
+                shr: (1.0 - f) * coil_lo.shr + f * coil_hi.shr,
+                supply_temp_c: (1.0 - f) * coil_lo.supply_temp_c + f * coil_hi.supply_temp_c,
+                adp_temp_c: (1.0 - f) * coil_lo.adp_temp_c + f * coil_hi.adp_temp_c,
+                bypass_factor: (1.0 - f) * coil_lo.bypass_factor + f * coil_hi.bypass_factor,
+            })
+        } else {
+            let cap = capacities.get(lo).copied().unwrap_or(0.0);
+            calculate_shr(
+                coil_entering_db_c,
+                w_in,
+                pressure_kpa,
+                (cap * cap_eval.flow_adjusted_low).max(0.0),
+                self.hvac.airflow_m3_s_for_capacity_w(cap),
+                self.ao_for_speed(lo),
+            )
+        }
     }
 
     fn compute_coil_ao(&mut self, rated_shr: f64) -> crate::Result<()> {
@@ -5703,6 +5678,27 @@ mod tests {
             (delivered_w - expected_w).abs() < 1.0,
             "expected ideal_ceiling * startup_multiplier = {expected_w:.2} W, got {delivered_w:.2} W"
         );
+
+        // The ramp scales delivery after the intensive coil evaluation. Once
+        // the same request runs at a later startup point, capacity recovers
+        // while every coil diagnostic remains unchanged.
+        let starting_adp_c = core.last_adp_c;
+        let starting_bypass_factor = core.last_bypass_factor;
+        let mut later_environment = environment.clone();
+        later_environment.time_res = ChronoDuration::minutes(20);
+        let later = core
+            .calculate_performance(&later_environment, 20.0)
+            .unwrap();
+        let later_delivered_w = later.sensible_cooling_w + later.latent_cooling_w;
+        assert!(
+            later_delivered_w > delivered_w,
+            "the later startup point must recover capacity: {later_delivered_w} W vs \
+             {delivered_w} W"
+        );
+        assert_eq!(later.shr, perf.shr);
+        assert_eq!(later.supply_temp_c, perf.supply_temp_c);
+        assert_eq!(core.last_adp_c, starting_adp_c);
+        assert_eq!(core.last_bypass_factor, starting_bypass_factor);
     }
 
     /// Ideal-capacity reselection brackets the request against every stage's
@@ -8234,9 +8230,9 @@ mod tests {
     }
 
     /// Regression: with per-stage SHRs [0.85, 0.70], `rated_shr` must be 0.70
-    /// so that the Henderson-Rengarajan latent degradation baseline
-    /// `rated_latent_w = rated_cap_w * (1.0 - rated_shr)` uses the correct
-    /// full-load SHR rather than the incorrect first-stage SHR.
+    /// so that the `rated_latent_w = rated_cap_w * (1.0 - rated_shr)` observe
+    /// diagnostic uses the correct full-load SHR rather than the incorrect
+    /// first-stage SHR.
     #[test]
     fn rated_latent_baseline_uses_full_load_shr() {
         let cfg = ac_config_with(|typed| {
@@ -8403,6 +8399,22 @@ mod tests {
             Some(0.0),
             "the design flow's outdoor air at a 17 K difference carries more than \
              the stage load: the compressor defers to zero"
+        );
+        let supply_temp_c = eq.telemetry().get(tk::SUPPLY_TEMP_C).unwrap();
+        assert!(
+            supply_temp_c > 26.0,
+            "the fixture's fan shaft heat must raise the coil entering air above the \
+             26 C zone, got {supply_temp_c} C"
+        );
+        assert_eq!(
+            eq.telemetry().get(tk::APPARATUS_DEW_POINT_C),
+            Some(supply_temp_c),
+            "with the DX coil fully deferred, ADP rests at the fan-heated entering air"
+        );
+        assert_eq!(
+            eq.telemetry().get(tk::BYPASS_FACTOR),
+            Some(1.0),
+            "with the DX coil fully deferred, all air bypasses the coil"
         );
         assert!(
             eq.telemetry().get(tk::ELECTRIC_KW).unwrap_or(0.0) > 0.0,
@@ -10589,18 +10601,12 @@ mod ideal_capacity_tests {
 
 #[cfg(test)]
 mod defaults_tests {
-    use std::time::Duration;
-
     use chrono::{Duration as ChronoDuration, FixedOffset, TimeZone};
-    use hares_types::{
-        ControlSignal, EnvironmentState, GridState, HumidityAccumulator, PortSlots,
-        ThermalAccumulator, WeatherState, ZoneId, ZoneState, telemetry_keys as tk,
-    };
+    use hares_types::{EnvironmentState, GridState, WeatherState, ZoneId, ZoneState};
 
-    use super::{AirConditioner, RoomAC};
+    use super::{AirConditioner, CoolingCore};
     use crate::{
         CentralAirConditionerConfig, DuctConfig, Equipment, EquipmentConfig, HvacSetpointConfig,
-        RoomAcConfig,
     };
 
     fn make_env(zone_temp_c: f64) -> EnvironmentState {
@@ -10968,212 +10974,317 @@ mod defaults_tests {
         );
     }
 
-    // Single-stage AC initialised without explicit latent degradation params must
-    // have the Henderson-Rengarajan model active with EnergyPlus residential DX
-    // defaults (twet=1000 s, gamma=1.5, Nmax=3 cyc/hr, tau=45 s).
-    // At part load (RTF < 1) the model must return SHR > steady-state SHR,
-    // reflecting moisture re-evaporation during the off cycle.
+    /// A 3-ton single-speed central AC with the startup ramp disabled, the
+    /// fixture for the steady full-on SHR behaviour. The rated SHR seeds the
+    /// stage Ao the coil solver evaluates against.
+    fn three_ton_single_speed_ac() -> EquipmentConfig {
+        typed_central_ac(serde_json::json!({
+            "zone_id": 1,
+            "capacity_w": 10_550.5,
+            "eir": 3.412_141_633 / 16.0,
+            "shr": 0.75,
+            "number_of_speeds": 1,
+            "startup_cd": 0.0,
+            "airflow_m3_s_per_w": crate::hvac::hvac_core::AIRFLOW_CENTRAL_AC_M3_S_PER_W,
+        }))
+    }
+
+    /// A two-stage central AC whose stages carry distinct capacities and SHRs,
+    /// so each stage's full-on capacity, airflow and Ao must reach its own coil
+    /// evaluation. Fan heat is zero, keeping entering air identical across the
+    /// bracket. Fractional interpolation is explicit so `eval_speed_frac`
+    /// reaches the blend.
+    fn two_stage_distinct_capacity_ac() -> EquipmentConfig {
+        typed_central_ac(serde_json::json!({
+            "zone_id": 1,
+            "capacity_w": 10_000.0,
+            "eir": 0.30,
+            "number_of_speeds": 2,
+            "speed_control_mode": "MultiSpeedInterpolated",
+            "stage_capacities_w": [6_000.0, 10_000.0],
+            "stage_eirs": [0.30, 0.30],
+            "stage_shrs": [0.80, 0.60],
+            "fan_power_w": 0.0,
+            "startup_cd": 0.0,
+            "airflow_m3_s_per_w": crate::hvac::hvac_core::AIRFLOW_CENTRAL_AC_M3_S_PER_W,
+        }))
+    }
+
+    /// The humidity ratio at a dry-bulb and relative humidity at standard
+    /// pressure: the environment carries the ratio directly, so the tests
+    /// build it with the standard psychrometric relation.
+    fn humidity_ratio_at(t_db_c: f64, relative_humidity: f64) -> f64 {
+        let p_pa = 101_325.0;
+        let p_vap =
+            relative_humidity * hares_physics::psychrometrics::saturation_pressure_pa(t_db_c);
+        hares_physics::psychrometrics::EPSILON * p_vap / (p_pa - p_vap)
+    }
+
+    /// An initialised cooling core with the solver-driven ideal path disabled,
+    /// so `duty_cycle` is the part-load ratio the test sets.
+    fn cooling_core(cfg: &EquipmentConfig, env: &EnvironmentState) -> CoolingCore {
+        let mut core = CoolingCore::new(cfg.clone(), false);
+        core.init(cfg, env)
+            .expect("the cooling core must initialise");
+        core.use_ideal = false;
+        core
+    }
+
+    /// The coil SHR is an intensive property: at fixed entering air and a
+    /// fixed stage bracket, part-load ratio must not change it. The delivered
+    /// sensible/latent split scales the same SHR by the delivered capacity, so
+    /// a humid coil keeps removing latent heat at low PLR instead of collapsing
+    /// to a sensible-only 0.95-1.00.
     #[test]
-    fn central_ac_defaults_latent_degradation_active_and_raises_shr_at_part_load() {
-        let cfg = EquipmentConfig::from_typed(
-            "AC".to_string(),
-            "Air Conditioner".to_string(),
-            CentralAirConditionerConfig {
-                plf_cd: None,
-                speed_control_mode: None,
-                equipment_id: None,
-                zone_id: Some(1),
-                capacity_w: 8_000.0,
-                eir: 3.412_141_633 / 16.0,
-                shr: Some(0.75),
-                number_of_speeds: 1,
-                stage_capacities_w: None,
-                stage_eirs: None,
-                stage_shrs: None,
-                fan_power_w: None,
-                fan_power_w_per_cfm: None,
-                setpoint: HvacSetpointConfig {
-                    cooling_setpoint_c: Some(24.0),
-                    heating_setpoint_c: Some(18.0),
-                    heating_setpoint_source: None,
-                    cooling_setpoint_source: None,
-                },
-                hysteresis_c: Some(1.0),
-                airflow_m3_s_per_w: Some(crate::hvac::hvac_core::AIRFLOW_CENTRAL_AC_M3_S_PER_W),
-                fraction_load_served: None,
-                crankcase_heater_w: None,
-                crankcase_heater_threshold_c: None,
-                crankcase_capacity_curve_coeffs: None,
-                duct: DuctConfig::default(),
-                system_type: None,
-                startup_cd: None,
-                biquadratic_x1_min: None,
-                biquadratic_x1_max: None,
-                biquadratic_x2_min: None,
-                biquadratic_x2_max: None,
-                ff_min: None,
-                ff_max: None,
-                plf_min: None,
-                plf_max: None,
-                capacity_biquadratic_coeffs: None,
-                eir_biquadratic_coeffs: None,
-                eir_plr_coefficients: None,
-                cap_ff_coeffs: None,
-                eir_ff_coeffs: None,
-                charge_defect_ratio: None,
-                min_oat_compressor_cooling_c: None,
-                economizer: None,
-                curves: None,
-                secondary_pf: None,
-            },
-        )
-        .unwrap();
+    fn part_load_shr_is_invariant_to_part_load_ratio() {
+        let cfg = three_ton_single_speed_ac();
+        let env = make_env_coarse(24.0, 60, humidity_ratio_at(24.0, 0.55));
+        let mut core = cooling_core(&cfg, &env);
 
-        let env = make_env(28.0);
-        let mut eq = AirConditioner::new(cfg.clone());
-        eq.init(&cfg, &env).unwrap();
+        core.hvac.runtime.duty_cycle = 0.20;
+        let part_load = core.calculate_performance(&env, 1.0).unwrap();
+        core.hvac.runtime.duty_cycle = 1.00;
+        let full_load = core.calculate_performance(&env, 1.0).unwrap();
 
         assert!(
-            eq.core.latent_degradation.is_active(),
-            "latent degradation must be active after init for central AC"
+            (part_load.shr - full_load.shr).abs() < 1e-12,
+            "the coil SHR is intensive: PLR 0.20 and 1.00 must evaluate the same \
+             full-on SHR, got {} vs {}",
+            part_load.shr,
+            full_load.shr
         );
         assert!(
-            (eq.core.latent_degradation.twet_rated_s - 1000.0).abs() < 1e-9,
-            "twet_rated_s must be 1000 s (EnergyPlus Coil:Cooling:DX suggested default), got {}",
-            eq.core.latent_degradation.twet_rated_s
+            (part_load.shr - 0.7506).abs() < 0.002,
+            "a humid 3-ton coil at rated SHR 0.75 must hold SHR ~0.7506, got {}",
+            part_load.shr
+        );
+        let total = part_load.sensible_cooling_w + part_load.latent_cooling_w;
+        let latent_fraction = part_load.latent_cooling_w / total;
+        assert!(
+            (latent_fraction - 0.2494).abs() < 0.002,
+            "the humid coil's latent fraction must be ~24.94%, got {latent_fraction:.4}"
         );
         assert!(
-            (eq.core.latent_degradation.gamma_rated - 1.5).abs() < 1e-9,
-            "gamma_rated must be 1.5 (EnergyPlus residential default), got {}",
-            eq.core.latent_degradation.gamma_rated
-        );
-
-        // Run the AC at partial load (zone barely above setpoint) so RTF < 1
-        // and the Henderson-Rengarajan model has room to degrade latent capacity.
-        // The reported SHR must be strictly above the rated SHR of 0.75 because
-        // moisture re-evaporation during off cycles raises the effective SHR.
-        let mut ports = PortSlots {
-            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
-            humidity: vec![HumidityAccumulator::new(ZoneId(1))],
-            ..PortSlots::default()
-        };
-        eq.update_control(&env);
-        eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
-
-        let reported_shr = eq.telemetry().get(tk::SHR).unwrap_or(0.0);
-        assert!(
-            reported_shr >= 0.75,
-            "SHR with latent degradation at part load must be >= rated SHR 0.75, got {reported_shr:.4}"
-        );
-        assert!(
-            reported_shr <= 1.0,
-            "SHR must be <= 1.0, got {reported_shr:.4}"
+            (part_load.supply_temp_c - 13.42).abs() < 0.05,
+            "the wet coil's supply air must be ~13.42 C, got {}",
+            part_load.supply_temp_c
         );
     }
 
-    // Room AC initialised without explicit latent degradation params must
-    // have the Henderson-Rengarajan model active with EnergyPlus defaults
-    // (twet=1000 s, gamma=1.5, Nmax=3 cyc/hr, tau=45 s).
-    // At part load (RTF < 1) the model must return SHR > steady-state SHR,
-    // reflecting moisture re-evaporation during the off cycle.
+    /// A partial economizer credit reduces delivered DX capacity after SHR is
+    /// evaluated. It must not feed that reduced capacity back into the coil
+    /// calculation or change any of the full-on coil diagnostics.
     #[test]
-    fn room_ac_defaults_latent_degradation_active_and_raises_shr_at_part_load() {
-        let cfg = EquipmentConfig::from_typed(
-            "RAC".to_string(),
-            "Room AC".to_string(),
-            RoomAcConfig {
-                plf_cd: None,
-                equipment_id: None,
-                zone_id: Some(1),
-                capacity_w: 3_500.0,
-                eir: 3.412_141_633 / 10.0,
-                setpoint: HvacSetpointConfig {
-                    cooling_setpoint_c: Some(24.0),
-                    heating_setpoint_c: Some(18.0),
-                    heating_setpoint_source: None,
-                    cooling_setpoint_source: None,
-                },
-                hysteresis_c: Some(1.0),
-                airflow_m3_s_per_w: None,
-                biquadratic_x1_min: None,
-                biquadratic_x1_max: None,
-                biquadratic_x2_min: None,
-                biquadratic_x2_max: None,
-                ff_min: None,
-                ff_max: None,
-                plf_min: None,
-                plf_max: None,
-                shr: Some(0.75),
-                startup_cd: None,
-                crankcase_heater_w: None,
-                crankcase_heater_threshold_c: None,
-                crankcase_capacity_curve_coeffs: None,
-                min_oat_compressor_cooling_c: None,
-                fraction_load_served: None,
-                curves: None,
-                secondary_pf: None,
-            },
-        )
-        .unwrap();
+    fn partial_economizer_credit_does_not_change_steady_full_on_shr() {
+        let baseline_cfg = three_ton_single_speed_ac();
+        let economizer_cfg = typed_central_ac(serde_json::json!({
+            "zone_id": 1,
+            "capacity_w": 10_550.5,
+            "eir": 3.412_141_633 / 16.0,
+            "shr": 0.75,
+            "number_of_speeds": 1,
+            "startup_cd": 0.0,
+            "airflow_m3_s_per_w": crate::hvac::hvac_core::AIRFLOW_CENTRAL_AC_M3_S_PER_W,
+            "economizer": {
+                "changeover_setpoint_c": 10.0,
+                "damper": {
+                    "minimum_oa_flow_m3_s": 0.0,
+                    "design_oa_flow_m3_s": 0.1
+                }
+            }
+        }));
+        let mut env = make_env_coarse(26.0, 60, humidity_ratio_at(26.0, 0.55));
+        env.weather.outdoor_temp_c = 9.0;
+        env.weather.outdoor_humidity_ratio = 0.005;
 
-        let env = make_env_coarse(28.0, 900, 0.016);
-        let mut eq = RoomAC::new(cfg.clone());
-        eq.init(&cfg, &env).unwrap();
+        let mut baseline = cooling_core(&baseline_cfg, &env);
+        baseline.hvac.runtime.duty_cycle = 1.0;
+        let without_credit = baseline.calculate_performance(&env, 1.0).unwrap();
+        let baseline_adp_c = baseline.last_adp_c;
+        let baseline_bypass_factor = baseline.last_bypass_factor;
 
-        assert!(
-            eq.core.latent_degradation.is_active(),
-            "latent degradation must be active after init for room AC"
+        let mut economizer = cooling_core(&economizer_cfg, &env);
+        assert_eq!(
+            economizer.update_control(&env),
+            super::OperatingMode::Cooling
         );
-        assert!(
-            (eq.core.latent_degradation.twet_rated_s - 1000.0).abs() < 1e-9,
-            "twet_rated_s must be 1000 s (EnergyPlus Coil:Cooling:DX suggested default), got {}",
-            eq.core.latent_degradation.twet_rated_s
-        );
-        assert!(
-            (eq.core.latent_degradation.gamma_rated - 1.5).abs() < 1e-9,
-            "gamma_rated must be 1.5, got {}",
-            eq.core.latent_degradation.gamma_rated
-        );
-        assert!(
-            (eq.core.latent_degradation.max_cycling_rate - 3.0).abs() < 1e-9,
-            "max_cycling_rate must be 3.0 cyc/hr, got {}",
-            eq.core.latent_degradation.max_cycling_rate
-        );
-        assert!(
-            (eq.core.latent_degradation.latent_time_constant_s - 45.0).abs() < 1e-9,
-            "latent_time_constant_s must be 45 s, got {}",
-            eq.core.latent_degradation.latent_time_constant_s
-        );
+        let with_credit = economizer.calculate_performance(&env, 1.0).unwrap();
+        let baseline_capacity_w =
+            without_credit.sensible_cooling_w + without_credit.latent_cooling_w;
+        let economizer_capacity_w = with_credit.sensible_cooling_w + with_credit.latent_cooling_w;
 
-        // At 900 s timestep (≥ 300 s Auto threshold), use_ideal_capacity returns
-        // true and the equipment enters the solver-driven ideal-capacity path.
-        // A 65%-rated IdealCapacity signal (2275 W ≈ 65% of 3500 W) combined with
-        // a humid-climate humidity_ratio (0.016) produces a non-trivial
-        // steady_state_shr < 1.0 that the degradation model can meaningfully raise.
-        // This avoids the round-2 failure mode (RTF=1.0 early-return) AND the
-        // round-3 failure mode (steady_state_shr already saturated at 1.0).
-        eq.apply_control(&ControlSignal::IdealCapacity {
-            capacity_w: -2275.0, // ~65% of 3500 W rated capacity
-            degraded: false,
-        })
-        .unwrap();
+        assert!(with_credit.economizer_credit_w > 0.0);
+        assert!(
+            economizer_capacity_w > 0.0 && economizer_capacity_w < baseline_capacity_w,
+            "the fixture must apply a partial credit: baseline={baseline_capacity_w} W, \
+             economizer={economizer_capacity_w} W"
+        );
+        assert_eq!(with_credit.shr, without_credit.shr);
+        assert_eq!(with_credit.supply_temp_c, without_credit.supply_temp_c);
+        assert_eq!(economizer.last_adp_c, baseline_adp_c);
+        assert_eq!(economizer.last_bypass_factor, baseline_bypass_factor);
+    }
 
-        let mut ports = PortSlots {
-            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
-            humidity: vec![HumidityAccumulator::new(ZoneId(1))],
-            ..PortSlots::default()
+    /// Dry entering air has no latent load, so the coil solver saturates: the
+    /// apparatus dew point clamps to the entering dry-bulb and SHR reaches 1.0
+    /// without a special case.
+    #[test]
+    fn dry_entering_air_yields_saturation_shr() {
+        let cfg = three_ton_single_speed_ac();
+        let env = make_env_coarse(24.0, 60, humidity_ratio_at(24.0, 0.15));
+        let mut core = cooling_core(&cfg, &env);
+        core.hvac.runtime.duty_cycle = 1.0;
+
+        let perf = core.calculate_performance(&env, 1.0).unwrap();
+        assert_eq!(
+            perf.shr, 1.0,
+            "dry entering air must yield SHR 1.0 from the coil solver, got {}",
+            perf.shr
+        );
+    }
+
+    /// A fractional multi-speed bracket evaluates each stage's SHR at its own
+    /// full-on capacity, airflow and Ao and blends them linearly, so the
+    /// midpoint is the arithmetic mean of the two stage SHRs. The blend reuses
+    /// the already-evaluated stage curve multipliers and allocates nothing.
+    #[test]
+    fn fractional_multi_speed_blends_stage_shr_linearly_without_allocating() {
+        let cfg = two_stage_distinct_capacity_ac();
+        let env = make_env_coarse(24.0, 60, humidity_ratio_at(24.0, 0.55));
+        let mut core = cooling_core(&cfg, &env);
+        core.hvac.runtime.duty_cycle = 1.0;
+        core.hvac.runtime.last_speed_index = 0;
+
+        let evaluate = |core: &mut CoolingCore, speed_index, speed_frac| {
+            core.hvac.runtime.last_speed_index = speed_index;
+            core.hvac.runtime.last_speed_frac = speed_frac;
+            let perf = core.calculate_performance(&env, 1.0).unwrap();
+            (perf, core.last_adp_c, core.last_bypass_factor)
         };
-        eq.update_control(&env);
-        eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+        let (low, low_adp_c, low_bypass_factor) = evaluate(&mut core, 0, 0.0);
+        let (high, high_adp_c, high_bypass_factor) = evaluate(&mut core, 0, 1.0);
+        let (discrete_high, discrete_high_adp_c, discrete_high_bypass_factor) =
+            evaluate(&mut core, 1, 0.0);
 
-        let reported_shr = eq.telemetry().get(tk::SHR).unwrap_or(0.0);
+        // Warm the path before the allocation bracket so the first call's
+        // one-time state cannot be mistaken for a per-step site.
+        let _ = evaluate(&mut core, 0, 0.5);
+        let before = hares_types::alloc_count::thread_allocations()
+            .expect("this crate's test build installs the counting allocator");
+        let (mid, mid_adp_c, mid_bypass_factor) = evaluate(&mut core, 0, 0.5);
+        let after = hares_types::alloc_count::thread_allocations()
+            .expect("this crate's test build installs the counting allocator");
+
         assert!(
-            reported_shr > 0.75,
-            "SHR with latent degradation at part load must exceed rated SHR 0.75, got {reported_shr:.4}"
+            (high.shr - low.shr).abs() > 0.05,
+            "the fixture's stages must differ for the blend to be observable, got \
+             shr_lo={} shr_hi={}",
+            low.shr,
+            high.shr
         );
         assert!(
-            reported_shr <= 1.0,
-            "SHR must be <= 1.0, got {reported_shr:.4}"
+            (mid.shr - 0.5 * (low.shr + high.shr)).abs() < 1e-12,
+            "a 0.5 bracket weight must blend the stage SHRs linearly: mid={} \
+             expected={}",
+            mid.shr,
+            0.5 * (low.shr + high.shr)
+        );
+        for (name, actual, expected) in [
+            ("SHR", mid.shr, 0.5 * (low.shr + high.shr)),
+            (
+                "supply temperature",
+                mid.supply_temp_c,
+                0.5 * (low.supply_temp_c + high.supply_temp_c),
+            ),
+            (
+                "apparatus dew point",
+                mid_adp_c,
+                0.5 * (low_adp_c + high_adp_c),
+            ),
+            (
+                "bypass factor",
+                mid_bypass_factor,
+                0.5 * (low_bypass_factor + high_bypass_factor),
+            ),
+        ] {
+            assert!(
+                (actual - expected).abs() < 1e-12,
+                "the midpoint {name} must blend linearly: actual={actual}, expected={expected}"
+            );
+        }
+        for (name, fractional, discrete) in [
+            ("SHR", high.shr, discrete_high.shr),
+            (
+                "supply temperature",
+                high.supply_temp_c,
+                discrete_high.supply_temp_c,
+            ),
+            ("apparatus dew point", high_adp_c, discrete_high_adp_c),
+            (
+                "bypass factor",
+                high_bypass_factor,
+                discrete_high_bypass_factor,
+            ),
+        ] {
+            assert!(
+                (fractional - discrete).abs() < 1e-12,
+                "the bracket's high endpoint must continue into the next discrete stage: \
+                 {name} fractional={fractional}, discrete={discrete}"
+            );
+        }
+
+        // A fractional weight already at the top stage falls back to that
+        // stage alone rather than indexing beyond the capacity or Ao tables.
+        let (top, top_adp_c, top_bypass_factor) = evaluate(&mut core, 1, 0.5);
+        assert_eq!(top.shr, discrete_high.shr);
+        assert_eq!(top.supply_temp_c, discrete_high.supply_temp_c);
+        assert_eq!(top_adp_c, discrete_high_adp_c);
+        assert_eq!(top_bypass_factor, discrete_high_bypass_factor);
+        assert_eq!(
+            after - before,
+            0,
+            "the multi-speed SHR blend allocated {} times in the steady state",
+            after - before
+        );
+    }
+
+    /// A zero delivered capacity (the thermostat's latched hold or an
+    /// economizer's free-cooling credit covering the whole stage load) skips
+    /// the coil solver: no dehumidification, no coil temperature drop, and the
+    /// diagnostics rest on the entering air.
+    #[test]
+    fn zero_delivered_capacity_skips_the_coil_solver() {
+        let cfg = typed_central_ac(serde_json::json!({
+            "zone_id": 1,
+            "capacity_w": 10_550.5,
+            "eir": 3.412_141_633 / 16.0,
+            "shr": 0.75,
+            "number_of_speeds": 1,
+            "startup_cd": 0.0,
+            "fan_power_w": 0.0,
+            "airflow_m3_s_per_w": crate::hvac::hvac_core::AIRFLOW_CENTRAL_AC_M3_S_PER_W,
+        }));
+        let env = make_env_coarse(24.0, 60, humidity_ratio_at(24.0, 0.55));
+        let mut core = cooling_core(&cfg, &env);
+        core.hvac.runtime.duty_cycle = 0.0;
+
+        let perf = core.calculate_performance(&env, 1.0).unwrap();
+
+        assert_eq!(perf.shr, 1.0, "zero DX duty must publish SHR 1.0");
+        assert_eq!(perf.sensible_cooling_w, 0.0);
+        assert_eq!(perf.latent_cooling_w, 0.0);
+        assert_eq!(
+            perf.supply_temp_c, 24.0,
+            "with no fan heat the entering air is the 24 C zone air; got {}",
+            perf.supply_temp_c
+        );
+        assert_eq!(
+            core.last_adp_c, 24.0,
+            "the apparatus dew point is the entering air"
+        );
+        assert_eq!(
+            core.last_bypass_factor, 1.0,
+            "a coil that never runs bypasses all the air"
         );
     }
 }

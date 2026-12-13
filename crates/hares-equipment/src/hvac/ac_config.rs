@@ -18,7 +18,7 @@ pub(super) const DEFAULT_ROOM_AC_EIR_CURVE: [f64; 6] =
     [2.287, -0.1732, 0.004745, 0.01662, 0.000484, -0.001306];
 
 pub(super) fn default_telemetry() -> Telemetry {
-    let mut telemetry = Telemetry::with_capacity(37);
+    let mut telemetry = Telemetry::with_capacity(35);
     telemetry.insert(tk::ELECTRIC_KW, 0.0);
     telemetry.insert(tk::REACTIVE_POWER_KVAR, 0.0);
     telemetry.insert(tk::SENSIBLE_COOLING_W, 0.0);
@@ -56,11 +56,6 @@ pub(super) fn default_telemetry() -> Telemetry {
     telemetry.insert(tk::RUNTIME_COOLING_SETPOINT_C, 0.0);
     telemetry.insert(tk::SPEED_FRAC, 0.0);
     telemetry.insert(tk::HIGH_SIDE_CURVE_CLAMPED_SPEED_FRAC, 0.0);
-    // Observe-gated diagnostics: an unknown telemetry key latches a typed
-    // error surfaced at the end of the step, so every observe-only set site
-    // must have its key pre-populated here.
-    telemetry.insert(tk::LATENT_DEGRADATION_ACTIVE, 0.0);
-    telemetry.insert(tk::SHR_BEFORE_DEGRADATION, 1.0);
     telemetry.insert(tk::PART_LOAD_RATIO, 0.0);
     telemetry.insert(tk::PART_LOAD_FACTOR, 0.0);
     telemetry.insert(tk::STARTUP_MULTIPLIER, 0.0);
