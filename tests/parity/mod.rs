@@ -49,33 +49,6 @@ const METRIC_EQUIPMENT_MODE_CYCLES: &str = "equipment_mode_cycle_count_relative_
 /// where a frame has them.
 fn fixture_override(fixture_id: &str, metric: &'static str) -> Option<f64> {
     match (fixture_id, metric) {
-        // cz5a_minisplit_gas_wh: the peak's residual is the pinned-start
-        // recovery minute's maximum electric draw at the -19 C design
-        // temperature: HARES draws 18.04 kW there and OCHRE's 14.8094 kW,
-        // while the window's HVAC energies agree to 3.913360 % (the
-        // fixture's orphan air distribution system is gone from both
-        // sides' inputs, so the old 33.6 % / 32.3 % residuals are closed
-        // at 3.913360 % and 3.687947 %, the corpus comparison's measured
-        // cz5a pair, inside the default bands). The cause is established:
-        // the minute is ER-only on both sides, because the compressor
-        // locks out at OCHRE's 0 F default (-17.78 C, hpxml.py:947-951)
-        // above the window's -19.4 C. HARES's binary backup strip fires
-        // its full 17.58 kW rating for the minute plus ~0.3 kW fan;
-        // OCHRE's ER fills the ideal load 14.41 kW plus its 0.25 kW fan
-        // and the 0.15 kW pan heater (HVAC.py:1396-1407, 1427-1436,
-        // 1482-1497). OCHRE's 14.8094 kW reference peak already carried
-        // its 0.15 kW pan draw (OCHRE conditions it on ambient
-        // temperature alone, HVAC.py:1495, so it runs in this ER-only
-        // minute); only HARES moved, 17.89 to 18.04 kW, when its 0.15 kW
-        // joined the larger HARES peak, moving the residual 20.8 to
-        // 21.8 %: the residual is the ER dispatch divergence measured at
-        // the peak.
-        // EnergyPlus's unitary heat pump fires the full supplementary
-        // element as HARES does; OCHRE's ideal ER fill is its own
-        // continuous dispatch. The default stage table (D-020)'s only
-        // vote in this window is the fan's capacity-proportional flow
-        // (staging.rs:466): the window never operates the compressor.
-        ("cz5a_minisplit_gas_wh", METRIC_PEAK_HVAC_POWER) => Some(22.5),
         // cz6b_resistance_res_wh: both models cycle the resistance element
         // at its rating from the same pinned start, but the two envelope
         // models put the same total capacitance in different places, the
@@ -403,8 +376,8 @@ const MODE_HEATING_HP_AND_ER: f64 = 9.0;
 /// - The MSHP fixture carries the pan-heater standby column: on every
 ///   energized step below the 0 C threshold the column reads the OCHRE
 ///   class attribute (HVAC.py:1482, gated on ambient temperature alone,
-///   HVAC.py:1495) - compressor running or not, which is the pin that
-///   holds the winter standby draw in place mechanically.
+///   HVAC.py:1495) - the compressor-off path that is the pin holding the
+///   winter standby draw in place mechanically.
 #[test]
 fn ochre_fixtures_reconcile_every_end_use() {
     let discovered = discover_fixtures().expect("failed to discover parity fixtures");
@@ -1289,14 +1262,14 @@ fn reconcile_fixture(fixture: &ParityFixture) -> Result<(), Vec<String>> {
     }
 
     // Below the threshold the column pins the minisplit fixture's
-    // standby: every below-threshold minute reads the 0.150 kW class
-    // attribute (HVAC.py:1482) whether or not the compressor ran, and
-    // the window's shape is part of the pin. Of cz5a's 60 minutes all
-    // 60 sit below the threshold and 42 of them at the heater's idle
-    // resolutions (41 after the ceiling film's frozen-regime correction
-    // and before the slab model; see the assert's note); both counts are
-    // asserted, not logged, so a window, weather or idle-classification change that
-    // empties the standby half fails the pin instead of passing it
+    // compressor-off draw: every below-threshold minute reads the 0.150 kW
+    // class attribute (HVAC.py:1482), and the window's shape is part of
+    // the pin. Of cz5a's 60 minutes all 60 sit below the threshold and all
+    // 60 resolve to ER-only (the ideal-mode backup fills the residual
+    // continuously and the compressor locks out at the design
+    // temperature); both counts are asserted, not logged, so a window,
+    // weather or mode-classification change that empties the
+    // compressor-off path fails the pin instead of passing it
     // unexercised.
     if fixture.id == "cz5a_minisplit_gas_wh" {
         if hp_heaters.is_empty() {
@@ -1318,7 +1291,7 @@ fn reconcile_fixture(fixture: &ParityFixture) -> Result<(), Vec<String>> {
                     continue;
                 };
                 let mut cold_rows = 0;
-                let mut cold_standby_rows = 0;
+                let mut cold_er_only_rows = 0;
                 for row in 0..row_count {
                     let (Some(t_ext), Some(pan_kw)) = (
                         oat.get(row).copied().flatten(),
@@ -1332,17 +1305,19 @@ fn reconcile_fixture(fixture: &ParityFixture) -> Result<(), Vec<String>> {
                     };
                     if t_ext < 0.0 {
                         cold_rows += 1;
-                        // The heater's idle resolutions: Off, Standby, and the
-                        // On a nonzero standby flow resolves to.
-                        let idle = matches!(
-                            columns
-                                .get(&format!("{} Mode (-)", instance.name))
-                                .and_then(|c| c.get(row).copied())
-                                .flatten(),
-                            Some(0.0) | Some(4.0) | Some(12.0)
-                        );
-                        if idle {
-                            cold_standby_rows += 1;
+                        // The pan heater's substance is its draw while the
+                        // compressor is off, so the cold window must resolve
+                        // to ER-only (the design temperature sits below the
+                        // compressor lockout). The fully-idle path
+                        // (Off/Standby) is pinned by the heater module's
+                        // winter-standby unit test.
+                        let er_only = columns
+                            .get(&format!("{} Mode (-)", instance.name))
+                            .and_then(|c| c.get(row).copied())
+                            .flatten()
+                            == Some(MODE_HEATING_ER);
+                        if er_only {
+                            cold_er_only_rows += 1;
                         }
                         if (pan_kw - EXPECTED_PAN_HEATER_COLUMN_KW).abs() > 1e-9 {
                             failures.push(format!(
@@ -1360,22 +1335,18 @@ fn reconcile_fixture(fixture: &ParityFixture) -> Result<(), Vec<String>> {
                         fixture.id
                     ));
                 }
-                // The idle-resolution count re-measured at 42 after the
-                // ISO 13370 slab ground model replaced the legacy F-factor
-                // floor path: the slab's conductance and equivalent Kusuda
-                // depth change the zone's trajectory enough that another of
-                // the window's minutes' compressor start lands an
-                // idle-resolution mode (the ceiling film's frozen-regime
-                // correction had moved it to 41 before this). The pin's
-                // substance, that the standby half of the cold window is
-                // populated, holds at 42 of 60; the exact count is asserted
-                // so the trajectory's drift fails the pin instead of passing
-                // it unexercised.
-                if cold_standby_rows != 42 {
+                // Ideal-mode backup now fills the exact thermal residual, so
+                // the window runs the backup element continuously and every
+                // cold minute resolves to ER-only (the compressor locks out
+                // at the -19.4 C design temperature). The pin asserts that
+                // shape so the pan-heater column is exercised on the
+                // compressor-off path in every cold minute instead of passing
+                // unexercised.
+                if cold_er_only_rows != 60 {
                     failures.push(format!(
-                        "{}: {cold_standby_rows} of {cold_rows} below-threshold minutes at the \
-                         heater's idle resolutions, expected 42: the standby half of the \
-                         pan-heater pin is empty",
+                        "{}: {cold_er_only_rows} of {cold_rows} below-threshold minutes in \
+                         ER-only mode, expected 60: the pan-heater pin's compressor-off path \
+                         is empty",
                         fixture.id
                     ));
                 }

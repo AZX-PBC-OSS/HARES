@@ -79,7 +79,7 @@ Every fallback is named in the axis's consolidated warning.
 
 ### Analytical Single-Speed Policy
 
-A unit declared at one speed never queries the multispeed CSV on either axis. Its rated point converts analytically: `EIR = 3.412141633 / rating` for a stated `SEER`, `EER`, or `HSPF`, `EIR = 1 / COP` for a stated COP, the fractional `AFUE` as-is, or the ISO 16358-1 conversion for a fixed-speed `CSPF`. The rationale: HARES's stage EIR is the gross compressor/coil EIR and the indoor fan is modeled separately, so a CSV stage row derived from net (fan-inclusive) test ratings would double-count indoor fan energy. A one-speed request therefore never borrows a multi-speed family either; the single-speed model is analytical all the way down.
+A unit declared at one speed never queries the multispeed CSV on either axis. Its rated point converts analytically: `EIR = 3.412141633 / rating` for a stated `SEER` or `EER`, `EIR = 1 / COP` for a stated COP, the fractional `AFUE` as-is, or the ISO 16358-1 conversion for a fixed-speed `CSPF`. A stated `HSPF` on a single-speed air-source heat pump (`ASHP`/`MSHP` heater or cooler) converts through the OpenStudio-HPXML 47 F gross rated COP regression, `COP_47 = 0.0353*HSPF^2 + 0.0331*HSPF + 0.9447` and `EIR_47 = 1 / COP_47` (`crates/hares-physics/src/hvac_ratings.rs`), because seasonal HSPF already folds in cold-weather degradation, defrost, fan power, and cycling losses that treating it as the 47 F gross point would double-count; ground- and water-source heat pumps keep `EIR = 3.412141633 / HSPF`. A non-finite or non-positive `HSPF` or `HSPF2` fails closed at the HPXML boundary. The rationale: HARES's stage EIR is the gross compressor/coil EIR and the indoor fan is modeled separately, so a CSV stage row derived from net (fan-inclusive) test ratings would double-count indoor fan energy. A one-speed request therefore never borrows a multi-speed family either; the single-speed model is analytical all the way down.
 
 ### ISO 16358-1 CSPF Cooling
 
@@ -237,6 +237,19 @@ Separate capacity + EIR stages with lockout logic:
   the hard expiry; a soft time below the hard one clamps up to it)
 - **Temperature lockout**: HP locked out below -17.78C; ER locked out below 4.44C
 - **Supplemental threshold**: ER disabled when OAT > 21C
+
+Dispatch depends on the control mode. In ideal mode (`use_ideal`, the
+coarse-timestep ideal-capacity solver) the element fills the exact thermal
+residual after heat-pump capacity and indoor fan heat,
+`er_capacity_w = clamp(ideal_capacity_w - hp_capacity_w - fan_power_w, 0,
+backup_capacity_w)`, for every heat-pump type and every stage count;
+`er_stages_on` reports the minimum stages whose combined rating covers that
+fill (0 when the fill is zero) without quantizing the thermal output to a
+stage boundary. In non-ideal mode the thermostat's on/off cycling supplies
+the time-averaged part-load, so the element runs at full rated
+`backup_capacity_w` with all stages on whenever it is called. ER-only
+operation holds the compressor part-load factor at its neutral `1.0` and
+reports `runtime_fraction = 0.0` with `cop = None`, since no compressor runs.
 
 ### Port Interactions
 

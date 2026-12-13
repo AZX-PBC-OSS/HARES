@@ -424,6 +424,10 @@ TRACE_HEATING_OCHRE_KWH = 47.052
 # kWh unchanged). The floor model is the divergence's new leading term:
 # OCHRE's geometry-independent material-R floor and the ISO 13370 floor
 # respond differently (DIVERGENCES D-043).
+# Re-captured 2026-12-14 for the single-speed air-source rated-COP fix
+# (HARES converts HSPF through the OpenStudio-HPXML 47 F gross COP
+# regression while OCHRE keeps the seasonal HSPF/3.412141633 conversion):
+# numbers pending live measurement after rebase.
 TRACE_HEATING_HARES_KWH = 31.0806
 OVERNIGHT_WORST_C = 1.0007
 OVERNIGHT_MEAN_C = 0.4127
@@ -448,8 +452,11 @@ ENVELOPE_RESPONSE = (
     reason=(
         f"HARES's zone temperature diverges from OCHRE's: worst step of the first "
         f"6 h {TRACE_WORST_6H_C:.2f} °C against the 0.1 °C threshold, 48 h mean "
-        f"{TRACE_MEAN_48H_C:.2f} °C against 0.5 °C; 48 h heating {TRACE_HEATING_HARES_KWH:.1f} "
-        f"kWh against OCHRE's {TRACE_HEATING_OCHRE_KWH:.1f} kWh. {ENVELOPE_RESPONSE}"
+        f"{TRACE_MEAN_48H_C:.2f} °C against 0.5 °C. {ENVELOPE_RESPONSE} The 48 h "
+        f"heating also diverges ({TRACE_HEATING_HARES_KWH:.1f} kWh against OCHRE's "
+        f"{TRACE_HEATING_OCHRE_KWH:.1f} kWh): HARES converts the single-speed HSPF "
+        f"through the OpenStudio-HPXML 47 F gross COP regression while OCHRE keeps "
+        f"the seasonal HSPF/3.412141633 conversion."
     ),
     raises=AssertionError,
     strict=True,

@@ -821,6 +821,20 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-14: single-speed air-source heat pumps now convert their
+  seasonal `HSPF` to the 47 F gross rated compressor `COP` through the
+  OpenStudio-HPXML regression (`COP_47 = 0.0353*HSPF^2 + 0.0331*HSPF +
+  0.9447`, fail-closed on a non-finite or non-positive `HSPF`/`HSPF2`),
+  and in coarse-timestep ideal mode the backup electric resistance fills
+  the exact residual after heat-pump capacity and indoor fan heat instead
+  of firing its full rated capacity. The first fix lowers the compressor
+  electric draw of every single-speed air-source heat pump; the second
+  removes the ideal-mode 15-minute square-wave backup spikes (the peak
+  HVAC draw falls with it) and holds neutral `runtime_fraction = 0.0` and
+  `cop = None` in ER-only operation. Five manifests carry a single-speed
+  air-source heat pump and are re-captured (numbers pending live
+  re-capture against the rebased baseline).
+
 - 2026-12-13: the engine now honors HPXML `<DSTObserved>` and the
   `daylight_saving` config mode unconditionally: a home declaring
   `<DSTObserved>true</DSTObserved>` reads its synthetic annual schedules,

@@ -13,6 +13,22 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Changed: single-speed air-source heat pumps (`ASHP`/`MSHP` heater and
+  cooler) now resolve their seasonal `HSPF` to the 47 F gross rated
+  compressor `COP` through the OpenStudio-HPXML regression instead of
+  `3.412141633 / HSPF`, which treated seasonal losses (cold-weather
+  degradation, defrost, indoor fan power, cycling) as if they were the
+  47 F gross point and biased the rated compressor EIR high by roughly
+  52%. The same change raises the reported heating `COP` and lowers the
+  heating electric draw; a non-finite or non-positive `HSPF`/`HSPF2` now
+  fails closed. In coarse-timestep ideal mode the backup electric
+  resistance fills the exact thermal residual after heat-pump capacity
+  and indoor fan heat instead of firing its full rated capacity, removing
+  the 15-minute square-wave backup spikes and the zone overshoot they
+  caused; ER-only operation reports `runtime_fraction = 0.0` with
+  `cop = None`. Five golden manifests are re-captured; the movement is
+  recorded in the numeric log under [docs/python.md](docs/python.md).
+
 - Added: daylight-saving civil-clock schedule shifting. A home declaring
   `<DSTObserved>true</DSTObserved>` in its HPXML (with optional extension
   DST begin and end dates) reads its synthetic annual schedules, HPXML

@@ -3289,6 +3289,17 @@ impl HeatPumpHeaterCore {
         self.telemetry.insert(tk::SPEED_INDEX, decoded.speed_index);
         self.telemetry
             .insert(tk::OPERATING_MODE, decoded.operating_mode.as_code());
+        let compressor_mode = matches!(
+            decoded.operating_mode,
+            OperatingMode::HeatingHP | OperatingMode::HeatingHPAndER
+        );
+        if !compressor_mode {
+            // Restore the neutral compressor-off values directly: PLF and
+            // runtime are derived telemetry, not additional checkpoint state.
+            self.hvac.runtime.plf_state = 1.0;
+            self.telemetry.insert(tk::PART_LOAD_FACTOR, 1.0);
+            self.telemetry.insert(tk::RUNTIME_FRACTION, 0.0);
+        }
         self.telemetry.insert(
             tk::DEFROST_ACTIVE,
             if decoded.defrost_active { 1.0 } else { 0.0 },
@@ -3311,10 +3322,9 @@ impl HeatPumpHeaterCore {
         // (the pair the step published was guard-valid), speed from the
         // restored `last_speed_index`, setpoint from the restored
         // thermostat state (mode-keyed with the restored DR offset, as
-        // the step keys it). COP and main power are not checkpointed:
-        // COP publishes as None while the restored mode is idle (the
-        // output cell null, recomputed on the next step) and as the
-        // guard-allowed 0.0 while it is active; main power stays None.
+        // the step keys it). COP and main power are not checkpointed: both
+        // stay None at the restore instant and are recomputed on the next step,
+        // rather than inventing a zero COP from the operating-mode label alone.
         // `CoreOutput::default()` (all fields `None`) violates the
         // presence rules for every
         // declared capability
@@ -3349,11 +3359,7 @@ impl HeatPumpHeaterCore {
                 setpoint_c: Some(active_setpoint_c),
             },
             performance: CorePerformance {
-                // The restore instant's COP: None while the restored mode is
-                // idle (the next step recomputes it), the guard-allowed 0.0
-                // while it is active, so the restored output stays one
-                // `validate_core_contract` accepts.
-                cop: decoded.operating_mode.is_active().then_some(0.0),
+                cop: None,
                 main_power_w: None,
             },
         };
@@ -9401,6 +9407,19 @@ mod tests {
             Some(0.0),
             "a fully curtailed compressor has no runtime even while ER heat continues"
         );
+
+        // Restore has no compressor-draw field to reconstruct COP from. The
+        // combined mode must not manufacture a zero COP for this curtailed step.
+        let state = eq.save_state().unwrap();
+        let mut restored = ASHPHeater::new(cfg.clone());
+        restored.init(&cfg, &environment).unwrap();
+        restored.load_state(&state).unwrap();
+        assert_eq!(
+            restored.core_output().state.operating_mode,
+            Some(OperatingMode::HeatingHPAndER)
+        );
+        assert_eq!(restored.core_output().performance.cop, None);
+        assert_eq!(restored.telemetry().get(tk::RUNTIME_FRACTION), Some(0.0));
     }
 
     // Resistive defrost is a protective, deterministic draw: like ER it must
@@ -10637,6 +10656,48 @@ mod tests {
             )
             .expect("the restored heating output must satisfy the core contract");
         }
+    }
+
+    /// An ER-only checkpoint restores the same compressor-off telemetry the
+    /// stepped state published, rather than reconstructing a placeholder COP
+    /// and a degraded part-load factor for a compressor that did not run.
+    #[test]
+    fn checkpoint_restores_compressor_off_telemetry_for_er_only() {
+        let cfg = heater_config_with(|typed| {
+            typed.hp_lockout_temp_c = Some(10.0);
+            typed.er_lockout_temp_c = Some(5.0);
+            typed.er_setpoint_offset_c = Some(0.0);
+        });
+        let environment = env(18.0, 0.0, 0.003);
+        let mut source = ASHPHeater::new(cfg.clone());
+        source.init(&cfg, &environment).unwrap();
+        assert_eq!(
+            source.update_control(&environment),
+            OperatingMode::HeatingER
+        );
+        source
+            .step(
+                &environment,
+                Duration::from_secs(60),
+                &mut PortSlots::from_declarations(source.ports()),
+            )
+            .unwrap();
+        assert_eq!(source.core_output().performance.cop, None);
+        assert_eq!(source.telemetry().get(tk::PART_LOAD_FACTOR), Some(1.0));
+        assert_eq!(source.telemetry().get(tk::RUNTIME_FRACTION), Some(0.0));
+        let state = source.save_state().unwrap();
+
+        let mut restored = ASHPHeater::new(cfg.clone());
+        restored.init(&cfg, &environment).unwrap();
+        restored.load_state(&state).unwrap();
+
+        assert_eq!(
+            restored.core_output().state.operating_mode,
+            Some(OperatingMode::HeatingER)
+        );
+        assert_eq!(restored.core_output().performance.cop, None);
+        assert_eq!(restored.telemetry().get(tk::PART_LOAD_FACTOR), Some(1.0));
+        assert_eq!(restored.telemetry().get(tk::RUNTIME_FRACTION), Some(0.0));
     }
 
     /// The checkpoint gate refuses the previous schema by name and by both

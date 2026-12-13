@@ -671,22 +671,36 @@ the references' differing scopes.
   class of unit runs just above its -17.8 °C lockout. Class
   (a): the reference's default curve set keeps the pre-v1.12.0 DOE-2
   vintage the sentence above names; HARES keeps the current
-  reference physics. OCHRE stays the bar for the rated-COP conversion
-  (HSPF/3.412141633, `ochre/utils/hpxml.py:855-856`), which OS-HPXML
-  v1.12.0 replaces with the Addendum 82 `cop47full` interpolation table
-  (`defaults.rb:8288-8298`): HARES's absolute COP at a given outdoor
-  temperature is therefore lower than OS-HPXML's read of the same unit
-  (measured below); the curve shapes now agree. The single-speed
-  analytical policy is unchanged and now explicit: a one-speed unit never
+  reference physics. OCHRE 0.9.2 keeps the seasonal
+  `HSPF / 3.412141633` rated-COP conversion
+  (`ochre/utils/hpxml.py:855-856`); HARES instead converts a single-speed
+  air-source `HSPF` to its 47 F gross rated `COP` through the
+  OpenStudio-HPXML / ResStock 2025.1 quadratic regression
+  (`COP_47 = 0.0353*HSPF^2 + 0.0331*HSPF + 0.9447`,
+  `crates/hares-physics/src/hvac_ratings.rs`), which OpenStudio-HPXML
+  applies directly to a stated `HSPF` and the later v1.12.0 reference
+  resolves through its Addendum 82 `cop47full` interpolation table
+  (`defaults.rb:8288-8298`). Seasonal HSPF already
+  folds in cold-weather degradation, defrost, fan power, and cycling
+  losses, so using it directly as the 47 F gross point double-counted
+  those losses and biased OCHRE's rated compressor EIR high; the two
+  rated points now diverge, for `HSPF = 9.5` OCHRE reads
+  `9.5 / 3.412141633 = 2.784` against HARES's regression `4.445`, while
+  the curve shapes still agree and the D-014 curves are unchanged. The
+  single-speed analytical policy is explicit: a one-speed unit never
   queries the multispeed CSV on either axis, so the anchor-model default
   curves above remain the single-speed ASHP's whole heating model. A
   stated `HSPF2` folds onto `HSPF` by the ducting-aware MINHERS Addendum
-  71f ratio (0.85 ducted, 0.90 ductless) before the same
-  `HSPF / 3.412141633` conversion, so the *2 transition metric reaches
-  the identical rated point a legacy `HSPF` statement would.
+  71f ratio (0.85 ducted, 0.90 ductless) before the same 47 F gross COP
+  regression, so the *2 transition metric reaches the identical rated
+  point a legacy `HSPF` statement would.
 - **Measured impact:** for the 12 kW, HSPF 9.5 ASHP of the pinning tests
-  at -17 °C outdoor (dry January air, RH ≈ 80%): full-load compressor
-  COP 1.80 → 1.56, capacity at -17 °C 5.82 kW → 5.18 kW. Between the anchors
+  at -17 °C outdoor (dry January air, RH ≈ 80%), the curve's normalized
+  COP against the seasonal `HSPF / 3.412141633` reference point moves
+  1.80 → 1.56, capacity at -17 °C 5.82 kW → 5.18 kW (the absolute rated
+  point now comes from the 47 F gross COP regression above, so the
+  production compressor COP at every temperature is higher than these
+  reference-normalized figures). Between the anchors
   the quadratic EIR sits within ~3% of the reference's rational form
   (at 0 °C: 1.101 vs 1.137); above the rating point the quadratic turns
   EIR back up where the reference's linear power model keeps improving
@@ -1107,8 +1121,8 @@ the references' differing scopes.
   compressor lockout both sides default to (`hpxml.py:947-951`), so the
   window never operates the compressor and the stage table's only vote
   there is the fan's capacity-proportional flow (`staging.rs:466`); the
-  peak residual is the ER dispatch difference established in
-  `tests/parity/mod.rs`.
+  peak residual measures 8.88 %, inside the default 20 % band, because
+  both sides now fill the ideal load continuously.
 - **Pinning tests:** `crates/hares-input/tests/hvac_csv_tests.rs`
   (`shipped_multispeed_rows_match_ochre_verbatim` fails when any row
   OCHRE ships reverts to a re-derivation, provenance included;
