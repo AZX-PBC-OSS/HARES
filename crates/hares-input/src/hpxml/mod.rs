@@ -20,6 +20,7 @@ mod resolve_loads;
 mod resolve_pool;
 mod resolve_water_heater;
 pub mod validation;
+mod ventilation;
 pub mod water_heater_ua;
 mod wet_appliance;
 pub(crate) mod xml_helpers;

@@ -13,6 +13,29 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Added: first-principles ERV latent recovery for HPXML mechanical
+  ventilation. A whole-building `VentilationFan` declaring recovery ratings
+  now gets its core effectiveness from the HVI Publication 920 / CAN-CSA
+  C439 inversion of those ratings (with the fan power split evenly between
+  the airstreams and the latent axis paired with the after-fan outlet
+  station), replacing the legacy `TRE - SRE` subtraction that modelled zero
+  latent recovery whenever `TRE <= SRE`. The adjusted rating elements
+  `AdjustedSensibleRecoveryEfficiency` and `AdjustedTotalRecoveryEfficiency`
+  are parsed, and the recovery ratings are validated fail-closed against
+  the OpenStudio-HPXML per-metric rules: an HRV declares exactly one
+  sensible rating and no total rating, an ERV exactly one of each, and a
+  fan without a heat-recovery core declares none. On an HRV, ERV, or balanced
+  fan, an omitted `<FanPower>` defaults to the ANSI/RESNET 301 `1.0 W/CFM`. The
+  `<FanType>balanced</FanType>` mapping now resolves to a dedicated
+  balanced ventilation type with zero recovery, no bypass and no defrost
+  instead of silently inheriting the HRV default's 70% recovery. Central fan
+  integrated supply now resolves as a coreless supply fan rather than passing
+  through the unrecognized-type HRV fallback. The derivation is recorded as
+  `D-041` in
+  [docs/alignment/DIVERGENCES.md](docs/alignment/DIVERGENCES.md) and
+  [docs/PHYSICS_DECISIONS.md](docs/PHYSICS_DECISIONS.md). Golden manifests
+  are unchanged.
+
 - Changed: a gas storage water heater no longer burns a phantom
   standing pilot when neither a pilot power nor an ignition type is
   configured. The standard HPXML `<WaterHeatingSystem>` and the Python
