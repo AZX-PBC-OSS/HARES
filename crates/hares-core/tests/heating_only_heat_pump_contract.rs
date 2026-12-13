@@ -3,12 +3,10 @@
 //! The OS-HPXML heating-only autosize samples declare a heat pump with no
 //! HeatingCapacity or CoolingCapacity (both autosized) and
 //! `FractionCoolLoadServed = 0`. The cooling side's space-fraction-scaled
-//! electric draw is zero on every step while its thermostat still calls for
-//! cooling on a warm step, and the unit delivers real zone cooling: the
-//! published operating mode must stay Cooling (the delivered thermal flow
-//! counts as activity, mirroring OCHRE HVAC.py:556-561, where power scales
-//! by the space fraction and "sensible/latent gains to envelope are not
-//! updated"), and the core output must satisfy
+//! extensive surfaces are all zero on every step, so on a warm step its
+//! thermostat calls for cooling but the unit serves nothing: the published
+//! operating mode resolves to Standby (an active mode backed by no flow
+//! would violate the mode-flow guard), and the core output must satisfy
 //! `validate_core_contract` on every step of the day.
 //!
 //! The ground-to-air heating-only sample is not among these cases: it fails
@@ -46,7 +44,7 @@ fn build_sample(sample: &str, month: u32) -> Dwelling {
     // geometry.rb `create_or_get_space`, 1704-1716), the ground-coupled
     // basement holds the zone under the defaulted 78 °F on a Denver July
     // day, and the mode contract the test pins (the cooler's operating mode
-    // while it delivers) would otherwise never be exercised.
+    // while its thermostat calls) would otherwise never be exercised.
     let xml = std::fs::read_to_string(&sample_path)
         .unwrap_or_else(|err| panic!("{sample} must be readable: {err}"));
     let with_cooling = xml.replace(
@@ -108,32 +106,37 @@ fn build_sample(sample: &str, month: u32) -> Dwelling {
 
 fn step_a_day(mut dwelling: Dwelling, sample: &str, month: u32) {
     let steps = 24 * 3600 / 900;
-    let mut saw_active_cooling = false;
+    let mut saw_standby_cooling_call = false;
     for step in 0..steps {
         dwelling.step().unwrap_or_else(|err| {
             panic!("{sample} month {month} step {step} must step without an error: {err}")
         });
         // The contract is enforced by the dwelling on every step (a
-        // violation fails the run), but the July assertion below keeps this
-        // test meaningful if the step-path validation ever moved: the July
-        // day must contain a step where the cooling side actively cools, the
-        // exact state the defect broke (zone cooling delivered with a
-        // space-fraction-zero electric draw).
+        // violation fails the run), but the mode check below keeps this test
+        // meaningful if the step-path validation ever moved: a zero space
+        // fraction serves no flow, so the cooler must never report an active
+        // Cooling mode (the pre-fix defect delivered zone cooling with a
+        // zero electric draw).
         for eq in dwelling.equipment() {
             if eq.descriptor().name.ends_with(" Cooler") {
                 let mode = eq.telemetry().get("operating_mode").unwrap_or(0.0);
-                // 2 = OperatingMode::Cooling.
-                if mode == 2.0 {
-                    saw_active_cooling = true;
+                // 2 = OperatingMode::Cooling, 4 = OperatingMode::Standby.
+                assert_ne!(
+                    mode, 2.0,
+                    "{sample} month {month} step {step}: the cooler must not report \
+                     an active Cooling mode while the zero space fraction serves no flow"
+                );
+                if mode == 4.0 {
+                    saw_standby_cooling_call = true;
                 }
             }
         }
     }
     if month == 7 {
         assert!(
-            saw_active_cooling,
-            "{sample}: the July day must include an active cooling step on the \
-             heat pump's cooler, the state the mode-resolution defect broke"
+            saw_standby_cooling_call,
+            "{sample}: the July day must exercise a cooling call that the zero \
+             space fraction resolves to Standby"
         );
     }
 }

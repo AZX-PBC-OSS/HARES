@@ -182,6 +182,50 @@ unchanged (every golden runs the ideal path at its resolution); the
 single-building benchmark (60 s steps) runs about 10 % faster with the
 modulating fraction than with whole-step cycling.
 
+## The service boundary scales the HVAC's served delivery and meter by one `space_fraction`
+
+An HVAC unit declared to serve a partial load fraction scales its served
+thermal and moisture delivery by the same fraction it scales its metered
+electric and fuel input: the two sides are one energy at the service
+boundary, so First-Law conservation leaves no asymmetry between them. The
+cooling core (`CoolingCore::step`,
+`crates/hares-equipment/src/hvac/air_conditioner.rs`) and the heat-pump
+heater core (`HeatPumpHeaterCore::step`,
+`crates/hares-equipment/src/hvac/heat_pump/heater.rs`) resolve the served
+sensible, latent, economizer, fan, compressor, crankcase, defrost, and
+capacity terms once from `let sf = self.hvac.config.space_fraction` and
+write those served values to the thermal port, the cooling core's humidity
+port, the extensive telemetry channels, the EBM thermal input, and
+`CoreOutput`. The GSHP cooler pairs the served coil terms with the served
+compressor draw (`last_compressor_w * sf`) in the borehole balance; the WSHP
+cooler inherits the same served inner-core outputs and scales its water-loop
+pump separately. Intensive quantities (COP, SHR, PLR, PLF, RTF, setpoints,
+curve ratios, defrost fractions) stay unscaled, so COP is invariant for `sf > 0` and undefined at `sf = 0.0`,
+where the unit resolves to `OperatingMode::Standby`.
+
+Before the fix the cooling and heat-pump classes scaled only the meter, so
+a unit at `sf` of its draw delivered its whole output: apparent COPs up to
+`12.74` at `sf = 0.2` and perpetual-motion cooling at `sf = 0.0`. The
+symmetric heating units (furnace, boiler, baseboard) already scaled both
+sides, so the fix makes every HVAC class follow one convention. The
+bus-voltage response resolves before the served write, so the thermal-port
+and `CoreOutput` contributions carry the same voltage-scaled draw the
+electrical port reports and `verify_equipment_thermal_consistency` holds
+under off-nominal bus voltage. The cooling and heat-pump heater checkpoint
+versions bump fail-closed (`5 -> 6`, no migration shim) because their
+persisted state now carries served cooling and thermal output; the global
+`CHECKPOINT_VERSION` is unchanged.
+
+Option S2 (not yet implemented): EnergyPlus-style sequential load
+allocation across the several systems that share one zone. Today each
+system on a zone independently asks for the zone's whole load and delivers
+its own `space_fraction` share; under a coarse-timestep `IdealCapacity`
+signal a single partial-fraction system delivers less than the solver
+requested, so the solver may drive the request up across steps. Sequential
+allocation would subtract each system's delivered share from the zone's
+remaining load in a declared order; the single-system and
+single-fraction-per-home goldens are unaffected either way.
+
 ## A declared assembly R-value sets the resistance of the LUT layers
 
 For an opaque boundary matched to an envelope LUT row, the declared

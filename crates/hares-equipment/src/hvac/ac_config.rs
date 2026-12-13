@@ -42,7 +42,7 @@ pub(super) fn default_telemetry() -> Telemetry {
     telemetry.insert(tk::CRANKCASE_KW, 0.0);
     // OCHRE HVAC.py:575: main_power = total_input - fan.
     telemetry.insert(tk::MAIN_POWER_KW, 0.0);
-    // ASHRAE 152: duct_loss = gross_capacity * (1 - dse).
+    // ASHRAE 152: duct_loss = served_capacity * (1 - dse).
     telemetry.insert(tk::DUCT_LOSS_W, 0.0);
     telemetry.insert(tk::SUPPLY_TEMP_C, 0.0);
     telemetry.insert(tk::APPARATUS_DEW_POINT_C, 0.0);
@@ -93,15 +93,15 @@ pub(super) fn telemetry_fields() -> Vec<TelemetryField> {
         TelemetryField::power_w(tk::LATENT_COOLING_W, "Delivered latent cooling magnitude"),
         TelemetryField::power_w(
             tk::COIL_SENSIBLE_COOLING_W,
-            "Gross sensible cooling at the coil (positive magnitude, pre-DSE); distinguishes coil output from fan waste heat",
+            "Served sensible cooling at the coil (positive magnitude, pre-DSE, space_fraction-scaled); distinguishes coil output from fan waste heat",
         ),
         TelemetryField::power_w(
             tk::COIL_LATENT_COOLING_W,
-            "Gross latent cooling at the coil (pre-DSE)",
+            "Served latent cooling at the coil (pre-DSE, space_fraction-scaled)",
         ),
         TelemetryField::power_w(
             tk::LATENT_GAINS_W,
-            "Pre-DSE gross latent cooling scaled by space_fraction; matches OCHRE HVAC.py:595 Latent Gains column",
+            "Served pre-DSE latent cooling; matches OCHRE HVAC.py:595 Latent Gains column",
         )
         .not_nullable(),
         TelemetryField::power_w(
@@ -136,7 +136,7 @@ pub(super) fn telemetry_fields() -> Vec<TelemetryField> {
         ),
         TelemetryField::ratio(tk::COP, "Coefficient of performance (AHRI: excludes fan)"),
         TelemetryField::ratio(tk::RUNTIME_FRACTION, "Runtime fraction (PLR/PLF) [0..1]")
-        .not_nullable(),
+            .not_nullable(),
         TelemetryField::power_kw(
             tk::COMPRESSOR_KW,
             "Compressor-only electric power (space_fraction-scaled)",
@@ -156,7 +156,7 @@ pub(super) fn telemetry_fields() -> Vec<TelemetryField> {
         ),
         TelemetryField::power_w(
             tk::DUCT_LOSS_W,
-            "Duct distribution losses per ASHRAE 152: gross_capacity * (1 - dse)",
+            "Duct distribution losses per ASHRAE 152: served_capacity * (1 - dse)",
         ),
         TelemetryField::temp_c(tk::SUPPLY_TEMP_C, "Supply air temperature leaving the coil"),
         TelemetryField::temp_c(

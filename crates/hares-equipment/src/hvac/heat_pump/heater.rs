@@ -366,7 +366,9 @@ struct HeaterState {
 // for startup ramp persistence across checkpoint restart.
 // Version 5: added `last_nominal_draw_w`, the assembled base that un-scales the
 // checkpointed moment draw for the premise aggregate.
-const HEATER_CHECKPOINT_VERSION: u32 = 5;
+// Version 6: `thermal_output_w` persists the served (space-fraction scaled,
+// post-DSE) delivery; a v5 blob carries gross magnitudes and is refused.
+const HEATER_CHECKPOINT_VERSION: u32 = 6;
 
 #[derive(Clone, Copy)]
 struct HeaterControl {
@@ -420,7 +422,7 @@ struct HeaterStep {
     /// Latent gain to zone [W]. Zero during normal heating; positive during
     /// reverse-cycle defrost when heating_shr < 1.0 (indoor-coil surface moisture).
     latent_gain_w: f64,
-    /// Ground-loop circulation pump electrical power [kW]. GSHP only; zero
+    /// Ground-loop circulation pump electrical power [W]. GSHP only; zero
     /// for air-source equipment.
     pump_w: f64,
     /// The moment's assembled base (the final components' pre-scaling sum,
@@ -1609,12 +1611,23 @@ impl HeatPumpHeaterCore {
         step.defrost_extra_power_w = availability.served(step.defrost_extra_power_w);
         step.defrost_q_w = availability.served(step.defrost_q_w);
 
-        if step.thermal_output_w > 0.0 {
-            let sensible_gain_w = step.thermal_output_w - step.latent_gain_w;
+        // The served extensive thermal, defrost, and borehole surfaces are
+        // scaled once here, at the service boundary (after bus availability
+        // above). The electrical, fuel, reactive, and submeter surfaces are
+        // scaled once below; the nominal draw already carries the fraction
+        // from `compute_step`.
+        let served_thermal_output_w = step.thermal_output_w * sf;
+        let served_latent_gain_w = step.latent_gain_w * sf;
+        let served_hp_capacity_w = step.hp_capacity_w * sf;
+        let served_er_capacity_w = step.er_capacity_w * sf;
+        let served_defrost_q_w = step.defrost_q_w * sf;
+        let served_defrost_extra_power_w = step.defrost_extra_power_w * sf;
+        if served_thermal_output_w > 0.0 {
+            let sensible_gain_w = served_thermal_output_w - served_latent_gain_w;
             self.hvac.write_zone_thermal_contributions(
                 ports,
                 sensible_gain_w,
-                step.latent_gain_w,
+                served_latent_gain_w,
                 ThermalCategory::HvacHeating,
             )?;
         }
@@ -1646,7 +1659,7 @@ impl HeatPumpHeaterCore {
                 switchover_unserved_w,
             })?;
         }
-        let scaled_fuel_w = step.fuel_w * self.hvac.config.space_fraction;
+        let scaled_fuel_w = step.fuel_w * sf;
         if scaled_fuel_w > 0.0
             && let Some(fuel_type) = self.backup_fuel_type
         {
@@ -1661,7 +1674,7 @@ impl HeatPumpHeaterCore {
         // Eskilson's convention). Only the heat-pump coil draws from the
         // ground; fan waste heat and backup resistance heat are indoor-side
         // gains and must not increase the recorded extraction.
-        let borehole_heat_w = -(step.hp_capacity_w - step.compressor_w);
+        let borehole_heat_w = -(served_hp_capacity_w - step.compressor_w * sf);
         self.source_temp
             .record_source_heat_rate(borehole_heat_w, dt_s);
 
@@ -1684,18 +1697,18 @@ impl HeatPumpHeaterCore {
 
         // Telemetry reports delivered (post-DSE) thermal output for the conditioned zone.
         let dse = self.hvac.effective_duct_dse();
-        let delivered_thermal_w = step.thermal_output_w * dse;
-        // ASHRAE 152: duct_loss = gross_capacity * (1 - dse).
-        // Use hp_capacity_w + er_capacity_w (pure gross thermal capacity) without
-        // fan heat. step.thermal_output_w includes fan_heat_w which is dissipated
+        let delivered_thermal_w = served_thermal_output_w * dse;
+        // ASHRAE 152: duct_loss = served_capacity * (1 - dse).
+        // Use the served hp + er capacity (pure pre-DSE thermal capacity) without
+        // fan heat. The served thermal output includes fan heat, which is dissipated
         // at the indoor unit / zone side, not upstream in the duct; fan heat is not
         // subject to duct distribution losses.
-        let gross_capacity_w = step.hp_capacity_w + step.er_capacity_w;
-        let duct_loss_w = gross_capacity_w * (1.0 - dse);
+        let served_capacity_w = served_hp_capacity_w + served_er_capacity_w;
+        let duct_loss_w = served_capacity_w * (1.0 - dse);
         // OCHRE HVAC.py:1464-1467: ASHP heater Main Power = compressor-only (excludes ER).
         // For ASHP/MSHP: main_power = total_input - fan - er_backup - pan_heater.
         // OCHRE HVAC.py:575 defines main_power = total_input_w - fan_w.
-        let main_power_w = step.compressor_w * self.hvac.config.space_fraction;
+        let main_power_w = step.compressor_w * sf;
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.electric_kw,
             tk::ELECTRIC_KW,
@@ -1742,11 +1755,10 @@ impl HeatPumpHeaterCore {
         // could exceed the compressor's physical COP (the clamp below
         // papering over the largest cases). A step with no compressor
         // input has no COP to report (None, the null cell).
-        let compressor_only_w = step.compressor_w;
         let hp_gross_thermal_w = step.hp_capacity_w + step.fan_w;
-        let cop = if compressor_only_w > 1e-6 {
+        let cop = if step.compressor_w * sf > 1e-6 {
             Some(
-                (hp_gross_thermal_w / compressor_only_w)
+                (hp_gross_thermal_w / step.compressor_w)
                     // AHRI 210/240-2023: ASHP heating COP ~1.5–5.0; clamp to [0.0, 10.0]
                     // to exclude physically impossible values from telemetry. Non-finite
                     // input survives the clamp: a NaN COP reaching telemetry is a typed
@@ -1792,7 +1804,7 @@ impl HeatPumpHeaterCore {
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.compressor_kw,
             tk::COMPRESSOR_KW,
-            step.compressor_w * self.hvac.config.space_fraction,
+            step.compressor_w * sf,
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.main_power_kw,
@@ -1812,12 +1824,12 @@ impl HeatPumpHeaterCore {
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.defrost_extra_power_w,
             tk::DEFROST_EXTRA_POWER_W,
-            step.defrost_extra_power_w,
+            served_defrost_extra_power_w,
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.defrost_q_w,
             tk::DEFROST_Q_W,
-            step.defrost_q_w,
+            served_defrost_q_w,
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.defrost_capacity_multiplier,
@@ -1880,32 +1892,32 @@ impl HeatPumpHeaterCore {
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.fan_kw,
             tk::FAN_KW,
-            step.fan_w * self.hvac.config.space_fraction,
+            step.fan_w * sf,
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.pump_power_kw,
             tk::PUMP_POWER_KW,
-            step.pump_w * self.hvac.config.space_fraction,
+            step.pump_w * sf,
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.backup_er_kw,
             tk::BACKUP_ER_KW,
-            step.backup_er_w * self.hvac.config.space_fraction,
+            step.backup_er_w * sf,
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.pan_heater_kw,
             tk::PAN_HEATER_KW,
-            step.pan_heater_w * self.hvac.config.space_fraction,
+            step.pan_heater_w * sf,
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.hp_capacity_w,
             tk::HP_CAPACITY_W,
-            step.hp_capacity_w,
+            served_hp_capacity_w,
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.er_capacity_w,
             tk::ER_CAPACITY_W,
-            step.er_capacity_w,
+            served_er_capacity_w,
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.er_stages_on,
@@ -1940,7 +1952,7 @@ impl HeatPumpHeaterCore {
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.heating_latent_w,
             tk::HEATING_LATENT_W,
-            step.latent_gain_w,
+            served_latent_gain_w,
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.speed_frac,
@@ -2001,9 +2013,9 @@ impl HeatPumpHeaterCore {
             tk::MIN_OFF_TIME_S,
             self.hvac.thermostat_fsm.min_off_time_s,
         );
-        if step.latent_gain_w > 0.0 {
+        if served_latent_gain_w > 0.0 {
             tracing::debug!(
-                heating_latent_w = step.latent_gain_w,
+                heating_latent_w = served_latent_gain_w,
                 "heating latent gain during defrost"
             );
         }
@@ -5490,6 +5502,478 @@ mod tests {
         );
     }
 
+    // -----------------------------------------------------------------------
+    // First-Law space-fraction conservation sweep
+    //
+    // Every heat-pump heater class serves the same extensive thermal surfaces
+    // (ports, telemetry, CoreOutput) through one shared core, so one fixture
+    // shape captures them all. The electrical, fuel, reactive, and submeter
+    // inputs are scaled once by the same service boundary, and the nominal
+    // draw carries the fraction from `compute_step`; the served thermal,
+    // defrost, and borehole locals are scaled once there too. The sweep proves
+    // every extensive channel scales linearly with `space_fraction` and the
+    // intensive COP stays invariant.
+    // -----------------------------------------------------------------------
+
+    /// Build a heat-pump heater of `class` at the given served fraction with a
+    /// ducted heating distribution where the class supports it (so the
+    /// duct-zone `DuctLoss` surface is exercised) and a defrost-capable latent
+    /// share. The `mutate` hook adds the backup composition a fixture needs.
+    fn heat_pump_heater_at(
+        class: &str,
+        sf: f64,
+        mutate: impl FnOnce(&mut HeatPumpHeaterConfig),
+    ) -> EquipmentConfig {
+        let mut typed = heater_typed_config();
+        typed.common.fraction_heating_load_served = Some(sf);
+        typed.common.backup_capacity_w = Some(0.0);
+        typed.common.duct = crate::DuctConfig {
+            dse_heat: Some(0.8),
+            duct_zone_id: Some(2),
+            ..Default::default()
+        };
+        // A sub-unity heating SHR makes reverse-cycle defrost leave a small
+        // positive latent gain, so HEATING_LATENT_W is a live channel.
+        typed.heating_shr = Some(0.9);
+        mutate(&mut typed);
+        let mut cfg = EquipmentConfig::from_typed(
+            format!("{class} at fraction {sf}"),
+            class.to_string(),
+            typed,
+        )
+        .unwrap();
+        add_identity_biquadratic_curves(&mut cfg);
+        cfg.zone_capacitance_j_per_k = 7_200_000.0;
+        cfg
+    }
+
+    fn ashp_heater_at(sf: f64) -> EquipmentConfig {
+        heat_pump_heater_at("ASHP Heater", sf, |_| {})
+    }
+
+    fn mshp_heater_at(sf: f64) -> EquipmentConfig {
+        heat_pump_heater_at("MSHP Heater", sf, |_| {})
+    }
+
+    fn gshp_heater_at(sf: f64) -> EquipmentConfig {
+        heat_pump_heater_at("GSHP Heater", sf, |_| {})
+    }
+
+    fn wshp_heater_at(sf: f64) -> EquipmentConfig {
+        heat_pump_heater_at("WSHP Heater", sf, |_| {})
+    }
+
+    fn ashp_heater_electric_backup_at(sf: f64) -> EquipmentConfig {
+        heat_pump_heater_at("ASHP Heater", sf, |typed| {
+            typed.common.backup_capacity_w = Some(4_000.0);
+            typed.common.backup_eir = Some(1.0);
+        })
+    }
+
+    fn ashp_heater_gas_backup_at(sf: f64) -> EquipmentConfig {
+        heat_pump_heater_at("ASHP Heater", sf, |typed| {
+            typed.common.backup_capacity_w = Some(4_000.0);
+            typed.common.backup_fuel = Some(hares_types::FuelType::Gas);
+        })
+    }
+
+    /// One heater step's served extensive channels and intensive outcomes.
+    struct HeaterStepSample {
+        channels: Vec<(&'static str, f64)>,
+        intensive_channels: Vec<(&'static str, f64)>,
+        /// `(zone, sensible_gain_w, latent_gain_w)` for every thermal port the
+        /// step wrote, so a ducted unit's conditioned and duct-zone `DuctLoss`
+        /// surfaces are each covered.
+        thermal_ports: Vec<(ZoneId, f64, f64)>,
+        core_thermal_w: f64,
+        cop: Option<f64>,
+        mode: Option<OperatingMode>,
+        /// The served compressor draw minus the served capacity: the quantity a
+        /// GSHP records as ground extraction. The air-source variants compute
+        /// the same difference but do not record it.
+        borehole_heat_w: f64,
+    }
+
+    fn sample_heater_step(
+        eq: &mut dyn Equipment,
+        environment: &EnvironmentState,
+    ) -> HeaterStepSample {
+        let mode = eq.update_control(environment);
+        assert!(
+            matches!(
+                mode,
+                OperatingMode::HeatingHP | OperatingMode::HeatingHPAndER
+            ),
+            "the fixture must call for compressor heating, got {mode:?}"
+        );
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.step(environment, Duration::from_secs(900), &mut ports)
+            .expect("the heating step runs");
+        let tel = eq.telemetry();
+        let thermal_ports = ports
+            .thermal
+            .iter()
+            .map(|t| (t.zone, t.sensible_gain_w, t.latent_gain_w))
+            .collect();
+        let co = eq.core_output();
+        hares_types::validate_core_contract(eq.descriptor(), co, &mut Vec::new())
+            .expect("a heating step's core output must satisfy the contract");
+        let borehole_heat_w = -(tel.get(tk::HP_CAPACITY_W).unwrap_or(0.0)
+            - tel.get(tk::COMPRESSOR_KW).unwrap_or(0.0));
+        let intensive_channels = [
+            tk::CAP_RATIO,
+            tk::CAP_RATIO_RAW,
+            tk::EIR_RATIO,
+            tk::ER_STAGES_ON,
+            tk::DEFROST_ACTIVE,
+            tk::DEFROST_TIME_FRACTION,
+            tk::DEFROST_CAPACITY_MULTIPLIER,
+            tk::DEFROST_CYCLE_STATE,
+            tk::DEFROST_ACCUMULATED_FROST_S,
+            tk::DEFROST_ELAPSED_S,
+            tk::HEATING_SETPOINT_C,
+            tk::COOLING_SETPOINT_C,
+            tk::SCHEDULE_HEATING_SETPOINT_C,
+            tk::SCHEDULE_COOLING_SETPOINT_C,
+            tk::RUNTIME_HEATING_SETPOINT_C,
+            tk::RUNTIME_COOLING_SETPOINT_C,
+            tk::PART_LOAD_RATIO,
+            tk::PART_LOAD_FACTOR,
+            tk::RUNTIME_FRACTION,
+            tk::SPEED_INDEX,
+            tk::SPEED_FRAC,
+        ]
+        .into_iter()
+        .map(|key| (key, tel.get(key).unwrap_or(0.0)))
+        .collect();
+        HeaterStepSample {
+            channels: vec![
+                (
+                    "THERMAL_OUTPUT_W",
+                    tel.get(tk::THERMAL_OUTPUT_W).unwrap_or(0.0),
+                ),
+                ("HP_CAPACITY_W", tel.get(tk::HP_CAPACITY_W).unwrap_or(0.0)),
+                ("ER_CAPACITY_W", tel.get(tk::ER_CAPACITY_W).unwrap_or(0.0)),
+                (
+                    "HEATING_LATENT_W",
+                    tel.get(tk::HEATING_LATENT_W).unwrap_or(0.0),
+                ),
+                ("DEFROST_Q_W", tel.get(tk::DEFROST_Q_W).unwrap_or(0.0)),
+                (
+                    "DEFROST_EXTRA_POWER_W",
+                    tel.get(tk::DEFROST_EXTRA_POWER_W).unwrap_or(0.0),
+                ),
+                ("DUCT_LOSS_W", tel.get(tk::DUCT_LOSS_W).unwrap_or(0.0)),
+                ("ELECTRIC_KW", tel.get(tk::ELECTRIC_KW).unwrap_or(0.0)),
+                ("COMPRESSOR_KW", tel.get(tk::COMPRESSOR_KW).unwrap_or(0.0)),
+                ("FAN_KW", tel.get(tk::FAN_KW).unwrap_or(0.0)),
+                ("PUMP_POWER_KW", tel.get(tk::PUMP_POWER_KW).unwrap_or(0.0)),
+                ("BACKUP_ER_KW", tel.get(tk::BACKUP_ER_KW).unwrap_or(0.0)),
+                ("PAN_HEATER_KW", tel.get(tk::PAN_HEATER_KW).unwrap_or(0.0)),
+                ("MAIN_POWER_KW", tel.get(tk::MAIN_POWER_KW).unwrap_or(0.0)),
+                ("FUEL_INPUT_W", tel.get(tk::FUEL_INPUT_W).unwrap_or(0.0)),
+                ("PORT_FUEL_W", ports.fuel.get(hares_types::FuelType::Gas)),
+                (
+                    "CORE_FUEL_W",
+                    co.flows
+                        .fuel_w
+                        .map(|fuel| fuel.consumption_w)
+                        .unwrap_or(0.0),
+                ),
+                (
+                    "REACTIVE_POWER_KVAR",
+                    tel.get(tk::REACTIVE_POWER_KVAR).unwrap_or(0.0),
+                ),
+                (
+                    "EBM_BASELINE_POWER_KW",
+                    tel.get(tk::EBM_BASELINE_POWER_KW).unwrap_or(0.0),
+                ),
+                ("PORT_ELECTRIC_W", ports.electrical.net_active_w()),
+                ("PORT_REACTIVE_VAR", ports.electrical.reactive_power_var),
+                (
+                    "CORE_ELECTRIC_W",
+                    co.flows
+                        .electric_w
+                        .map(|power| power.net_consumption_w())
+                        .unwrap_or(0.0),
+                ),
+                (
+                    "CORE_REACTIVE_VAR",
+                    co.flows.reactive_power_var.unwrap_or(0.0),
+                ),
+                (
+                    "CORE_MAIN_POWER_W",
+                    co.performance.main_power_w.unwrap_or(0.0),
+                ),
+                (
+                    "NOMINAL_ELECTRIC_DRAW_W",
+                    eq.nominal_electric_draw_w().unwrap_or(0.0),
+                ),
+            ],
+            intensive_channels,
+            thermal_ports,
+            core_thermal_w: co.flows.thermal_output_w.unwrap_or(0.0),
+            cop: co.performance.cop,
+            mode: co.state.operating_mode,
+            borehole_heat_w,
+        }
+    }
+
+    fn heater_channel(sample: &HeaterStepSample, name: &str) -> f64 {
+        sample
+            .channels
+            .iter()
+            .find(|(channel_name, _)| *channel_name == name)
+            .map(|(_, value)| *value)
+            .unwrap_or_else(|| panic!("the sample must carry the {name} channel"))
+    }
+
+    /// Assert every served extensive surface in `sample` equals its
+    /// `space_fraction = 1.0` reference value times `sf` within 1e-6 W, and
+    /// that COP and the other intensive channels stay invariant.
+    fn assert_heating_conserves_first_law(
+        reference: &HeaterStepSample,
+        sample: &HeaterStepSample,
+        sf: f64,
+        label: &str,
+    ) {
+        // The full-fraction reference must actually serve heat and draw power,
+        // or the linear-scaling assertions would pass vacuously on all-zero
+        // surfaces.
+        assert!(
+            heater_channel(reference, "THERMAL_OUTPUT_W") > 1.0,
+            "{label}: the full-fraction reference must serve heat"
+        );
+        for name in [
+            "HP_CAPACITY_W",
+            "ELECTRIC_KW",
+            "COMPRESSOR_KW",
+            "FAN_KW",
+            "MAIN_POWER_KW",
+            "PORT_ELECTRIC_W",
+            "PORT_REACTIVE_VAR",
+            "CORE_ELECTRIC_W",
+            "CORE_REACTIVE_VAR",
+            "CORE_MAIN_POWER_W",
+            "EBM_BASELINE_POWER_KW",
+            "NOMINAL_ELECTRIC_DRAW_W",
+        ] {
+            let value = heater_channel(reference, name);
+            assert!(
+                value.abs() > 1e-6,
+                "{label}: the full-fraction reference must exercise {name}, got {value}"
+            );
+        }
+        assert!(
+            reference.core_thermal_w > 1.0,
+            "{label}: the full-fraction reference must deliver heat"
+        );
+        assert!(
+            !reference.thermal_ports.is_empty()
+                && reference
+                    .thermal_ports
+                    .iter()
+                    .all(|(_, sensible, _)| sensible.abs() > 1.0),
+            "{label}: every declared thermal port must carry the reference's sensible heat"
+        );
+        if heater_channel(reference, "DUCT_LOSS_W").abs() > 1e-6 {
+            assert!(
+                reference.thermal_ports.len() >= 2,
+                "{label}: a ducted reference must carry both conditioned and duct-zone ports"
+            );
+        }
+        if heater_channel(reference, "HEATING_LATENT_W").abs() > 1e-6 {
+            assert!(
+                reference
+                    .thermal_ports
+                    .iter()
+                    .any(|(_, _, latent)| latent.abs() > 1e-6),
+                "{label}: a live latent channel must also reach a thermal port"
+            );
+        }
+
+        for ((name, reference_value), (_, value)) in reference.channels.iter().zip(&sample.channels)
+        {
+            let expected = reference_value * sf;
+            assert!(
+                (value - expected).abs() <= 1e-6,
+                "{label}: {name} must scale linearly with space_fraction {sf}: \
+                 reference={reference_value}, expected={expected}, got={value}"
+            );
+        }
+
+        let expected_core_thermal = reference.core_thermal_w * sf;
+        assert!(
+            (sample.core_thermal_w - expected_core_thermal).abs() <= 1e-6,
+            "{label}: CoreOutput.flows.thermal_output_w must scale linearly with \
+             space_fraction {sf}: reference={}, expected={expected_core_thermal}, got={}",
+            reference.core_thermal_w,
+            sample.core_thermal_w
+        );
+
+        for ((name, reference_value), (_, value)) in reference
+            .intensive_channels
+            .iter()
+            .zip(&sample.intensive_channels)
+        {
+            assert_eq!(
+                value.to_bits(),
+                reference_value.to_bits(),
+                "{label}: {name} is intensive and must not change at space_fraction {sf}: \
+                 reference={reference_value}, got={value}"
+            );
+        }
+
+        let expected_borehole = reference.borehole_heat_w * sf;
+        assert!(
+            (sample.borehole_heat_w - expected_borehole).abs() <= 1e-6,
+            "{label}: the served borehole heat extraction must scale linearly with \
+             space_fraction {sf}: reference={}, expected={expected_borehole}, got={}",
+            reference.borehole_heat_w,
+            sample.borehole_heat_w
+        );
+
+        if sf > 0.0 {
+            assert_eq!(
+                reference.thermal_ports.len(),
+                sample.thermal_ports.len(),
+                "{label}: the same thermal ports must be written at every fraction"
+            );
+            for ((zone, reference_sensible, reference_latent), (sample_zone, sensible, latent)) in
+                reference.thermal_ports.iter().zip(&sample.thermal_ports)
+            {
+                assert_eq!(
+                    zone, sample_zone,
+                    "{label}: the thermal ports must be written to the same zones"
+                );
+                for (name, reference_value, value) in [
+                    ("sensible", reference_sensible, sensible),
+                    ("latent", reference_latent, latent),
+                ] {
+                    let expected = reference_value * sf;
+                    assert!(
+                        (value - expected).abs() <= 1e-6,
+                        "{label}: zone {zone:?} thermal {name} must scale linearly with \
+                         space_fraction {sf}: reference={reference_value}, expected={expected}, \
+                         got={value}"
+                    );
+                }
+            }
+            let reference_cop = reference
+                .cop
+                .expect("the full-fraction step registers a COP");
+            let cop = sample.cop.expect("a served step registers a COP");
+            assert!(
+                (cop - reference_cop).abs() <= 1e-9,
+                "{label}: COP must stay invariant under space_fraction {sf}: \
+                 reference={reference_cop}, got={cop}"
+            );
+            assert_eq!(
+                sample.mode, reference.mode,
+                "{label}: a served heating step keeps its operating mode"
+            );
+        } else {
+            for (zone, sensible, latent) in &sample.thermal_ports {
+                assert!(
+                    sensible.abs() <= 1e-9 && latent.abs() <= 1e-9,
+                    "{label}: a zero-fraction step serves no thermal heat, got \
+                     zone {zone:?} sensible={sensible} latent={latent}"
+                );
+            }
+            assert_eq!(
+                sample.cop, None,
+                "{label}: COP must be undefined at space_fraction 0"
+            );
+            assert_eq!(
+                sample.mode,
+                Some(OperatingMode::Standby),
+                "{label}: a zero-fraction heating call resolves to Standby"
+            );
+        }
+    }
+
+    /// Every extensive surface a heat-pump heater step serves scales linearly
+    /// with `space_fraction`, and intensive channels stay invariant. The sweep
+    /// covers all four heating classes plus the electric and combustion backup
+    /// compositions, so the ER, fuel, pump, pan-heater, defrost, latent,
+    /// duct-loss and GSHP borehole channels are all exercised. The fraction
+    /// carried by the electrical, fuel and submeter inputs must not be applied
+    /// a second time.
+    #[test]
+    fn heating_served_extensives_scale_with_space_fraction() {
+        type Fixture = (
+            &'static str,
+            &'static str,
+            fn(f64) -> EquipmentConfig,
+            &'static [&'static str],
+        );
+        let registry = EquipmentRegistry::new();
+        let environment = env(18.0, -5.0, 0.005);
+        let fixtures: [Fixture; 6] = [
+            (
+                "ASHP heater",
+                "ASHP Heater",
+                ashp_heater_at,
+                &[
+                    "HEATING_LATENT_W",
+                    "DEFROST_Q_W",
+                    "DEFROST_EXTRA_POWER_W",
+                    "DUCT_LOSS_W",
+                ],
+            ),
+            (
+                "MSHP heater",
+                "MSHP Heater",
+                mshp_heater_at,
+                &["PAN_HEATER_KW"],
+            ),
+            (
+                "GSHP heater",
+                "GSHP Heater",
+                gshp_heater_at,
+                &["PUMP_POWER_KW"],
+            ),
+            (
+                "WSHP heater",
+                "WSHP Heater",
+                wshp_heater_at,
+                &["PUMP_POWER_KW"],
+            ),
+            (
+                "electric-backup ASHP heater",
+                "ASHP Heater",
+                ashp_heater_electric_backup_at,
+                &["ER_CAPACITY_W", "BACKUP_ER_KW"],
+            ),
+            (
+                "gas-backup ASHP heater",
+                "ASHP Heater",
+                ashp_heater_gas_backup_at,
+                &["FUEL_INPUT_W", "PORT_FUEL_W", "CORE_FUEL_W"],
+            ),
+        ];
+        for (label, class, config_for, must_be_nonzero) in fixtures {
+            let reference_cfg = config_for(1.0);
+            let mut reference_eq = registry.create(class, reference_cfg.clone()).unwrap();
+            reference_eq.init(&reference_cfg, &environment).unwrap();
+            let reference = sample_heater_step(reference_eq.as_mut(), &environment);
+            for channel in must_be_nonzero {
+                assert!(
+                    heater_channel(&reference, channel).abs() > 1e-6,
+                    "{label}: the full-fraction reference must exercise {channel} \
+                     so its scaling is not vacuous"
+                );
+            }
+            for sf in [0.0, 0.2, 0.4, 0.6] {
+                let cfg = config_for(sf);
+                let mut eq = registry.create(class, cfg.clone()).unwrap();
+                eq.init(&cfg, &environment).unwrap();
+                let sample = sample_heater_step(eq.as_mut(), &environment);
+                assert_heating_conserves_first_law(&reference, &sample, sf, label);
+            }
+        }
+    }
+
     /// A binding power limit is part of the control composition the base
     /// carries: the base is what the same limited state draws at the
     /// reference voltage. The heater applies its limit to the voltage-scaled
@@ -6631,6 +7115,77 @@ mod tests {
                 "{key} must follow the energized fraction: full {full_value}, partial {partial_value}"
             );
         }
+    }
+
+    #[test]
+    fn partial_bus_availability_composes_with_space_fraction_across_thermal_and_electrical() {
+        let sf = 0.4;
+        let avail = 0.5;
+        let combined = sf * avail;
+        let run = |fraction: f64, energized_fraction: f64| {
+            let cfg = heater_config_with(|typed| {
+                typed.common.fraction_heating_load_served = Some(fraction);
+                typed.common.duct.dse_heat = Some(0.8);
+            });
+            let mut state = env(18.0, 5.0, 0.003);
+            if energized_fraction < 1.0 {
+                state.grid.voltage_pu = 0.0;
+                state.grid.island_bus_voltage_pu = Some(1.0);
+                state.grid.main_energized_fraction = energized_fraction;
+            }
+            let mut eq = ASHPHeater::new(cfg.clone());
+            eq.init(&cfg, &state).unwrap();
+            eq.update_control(&state);
+            let mut ports = PortSlots {
+                thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+                ..PortSlots::default()
+            };
+            eq.step(&state, Duration::from_secs(60), &mut ports)
+                .unwrap();
+            (eq, ports)
+        };
+
+        let (base_eq, base_ports) = run(1.0, 1.0);
+        let (_sf_eq, sf_ports) = run(sf, 1.0);
+        let (both_eq, both_ports) = run(sf, avail);
+
+        for key in [
+            tk::THERMAL_OUTPUT_W,
+            tk::HP_CAPACITY_W,
+            tk::DUCT_LOSS_W,
+            tk::ELECTRIC_KW,
+            tk::MAIN_POWER_KW,
+            tk::COMPRESSOR_KW,
+            tk::FAN_KW,
+        ] {
+            let base_v = base_eq.telemetry().get(key).unwrap();
+            let both_v = both_eq.telemetry().get(key).unwrap();
+            assert!(base_v > 0.0, "fixture: {key} must be active");
+            assert!(
+                (both_v - base_v * combined).abs() < 1e-9 * base_v,
+                "{key} must scale by sf * availability ({combined}): base {base_v}, both {both_v}"
+            );
+        }
+        assert!(
+            (both_ports.thermal[0].sensible_gain_w
+                - base_ports.thermal[0].sensible_gain_w * combined)
+                .abs()
+                < 1e-9 * base_ports.thermal[0].sensible_gain_w.abs(),
+            "sensible thermal port must scale by sf * availability"
+        );
+        assert!(
+            (both_ports.electrical.load_power_w + both_ports.electrical.switchover_unserved_w
+                - sf_ports.electrical.load_power_w)
+                .abs()
+                < 1e-9 * sf_ports.electrical.load_power_w,
+            "served + switchover_unserved must close against the space-fraction full-step draw"
+        );
+        let base_cop = base_eq.core_output().performance.cop.unwrap();
+        let both_cop = both_eq.core_output().performance.cop.unwrap();
+        assert!(
+            (both_cop - base_cop).abs() < 1e-9,
+            "COP must stay invariant under partial sf and availability: base {base_cop}, both {both_cop}"
+        );
     }
 
     #[test]
@@ -9780,6 +10335,139 @@ mod tests {
         );
     }
 
+    /// A v6 checkpoint round-trips the served heating telemetry at partial
+    /// space fractions: a restored unit's persisted thermal output matches
+    /// the saved unit's served value, and the partial-fraction value is the
+    /// full-fraction value times the fraction. The pre-v6 blob persisted
+    /// gross values and is refused by the gate (see the version tests).
+    #[test]
+    fn checkpoint_round_trip_preserves_served_heating_at_partial_fractions() {
+        let environment = env(18.0, -5.0, 0.005);
+        let full_cfg = ashp_heater_at(1.0);
+        let mut full = ASHPHeater::new(full_cfg.clone());
+        full.init(&full_cfg, &environment).unwrap();
+        full.update_control(&environment);
+        let mut full_ports = PortSlots::from_declarations(full.ports());
+        full.step(&environment, Duration::from_secs(900), &mut full_ports)
+            .unwrap();
+        let full_served = full.telemetry().get(tk::THERMAL_OUTPUT_W).unwrap_or(0.0);
+        assert!(
+            full_served > 0.0,
+            "fixture: the full-fraction step must serve heat"
+        );
+
+        for sf in [0.0, 0.4, 1.0] {
+            let cfg = ashp_heater_at(sf);
+            let mut source = ASHPHeater::new(cfg.clone());
+            source.init(&cfg, &environment).unwrap();
+            source.update_control(&environment);
+            let mut ports = PortSlots::from_declarations(source.ports());
+            source
+                .step(&environment, Duration::from_secs(900), &mut ports)
+                .unwrap();
+            let saved = source.telemetry().get(tk::THERMAL_OUTPUT_W).unwrap_or(0.0);
+            assert!(
+                (saved - full_served * sf).abs() <= 1e-6,
+                "sf={sf}: the persisted thermal output must be the served value \
+                 (the full-fraction value times the fraction): full={full_served}, saved={saved}"
+            );
+            let state = source.save_state().unwrap();
+
+            let mut restored = ASHPHeater::new(cfg.clone());
+            restored.init(&cfg, &environment).unwrap();
+            restored.load_state(&state).unwrap();
+            assert_eq!(
+                restored
+                    .telemetry()
+                    .get(tk::THERMAL_OUTPUT_W)
+                    .unwrap_or(0.0),
+                saved,
+                "sf={sf}: restored thermal output must match the saved served value"
+            );
+            assert_eq!(
+                restored.core_output().flows.thermal_output_w,
+                Some(saved),
+                "sf={sf}: the restored core flow must carry the saved served value"
+            );
+            hares_types::validate_core_contract(
+                restored.descriptor(),
+                restored.core_output(),
+                &mut Vec::new(),
+            )
+            .expect("the restored heating output must satisfy the core contract");
+        }
+    }
+
+    /// The checkpoint gate refuses the previous schema by name and by both
+    /// versions. A version-5 blob persisted gross (unscaled) post-DSE thermal
+    /// output, so its magnitudes are not the served value this build writes;
+    /// the gate, not a decode attempt, is the answer. There is no v5 migration.
+    #[test]
+    fn checkpoint_gate_refuses_the_version_5_blob_naming_both_versions() {
+        let cfg = ashp_heater_at(0.4);
+        let environment = env(18.0, -5.0, 0.005);
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &environment).unwrap();
+        let mut blob = eq.save_state().unwrap();
+        assert_eq!(
+            u32::from_le_bytes(blob[..4].try_into().unwrap()),
+            super::HEATER_CHECKPOINT_VERSION,
+            "the saved blob carries the current schema token"
+        );
+
+        // The blob below is otherwise the valid v6 payload; only the token
+        // claims the previous schema, so a refusal must come from the gate.
+        blob[..4].copy_from_slice(&5u32.to_le_bytes());
+        let mut restored = ASHPHeater::new(cfg.clone());
+        restored.init(&cfg, &environment).unwrap();
+        let err = restored
+            .load_state(&blob)
+            .expect_err("a version-5 blob must be refused by the version-6 gate");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Heater") && msg.contains("blob=5") && msg.contains("expected=6"),
+            "the refusal must name the equipment and both versions; got: {msg}"
+        );
+        assert!(
+            !msg.contains("postcard") && !msg.contains("deserialization failed"),
+            "the refusal must come from the version gate, not a postcard decode; got: {msg}"
+        );
+    }
+
+    /// The gate compares the token to this build's schema by inequality, not
+    /// by order: a token from a schema after this one is refused by the same
+    /// path, naming both versions. A checkpoint written by a newer build must
+    /// never be decoded by an older one, which would read the newer payload's
+    /// bytes as this schema's fields.
+    #[test]
+    fn checkpoint_gate_refuses_a_future_version_blob_naming_both_versions() {
+        let cfg = ashp_heater_at(0.4);
+        let environment = env(18.0, -5.0, 0.005);
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &environment).unwrap();
+        let mut blob = eq.save_state().unwrap();
+        let future = super::HEATER_CHECKPOINT_VERSION + 1;
+        // The blob below is otherwise the valid current payload; only the
+        // token claims the future schema, so a refusal must come from the gate.
+        blob[..4].copy_from_slice(&future.to_le_bytes());
+        let mut restored = ASHPHeater::new(cfg.clone());
+        restored.init(&cfg, &environment).unwrap();
+        let err = restored
+            .load_state(&blob)
+            .expect_err("a blob from a future schema must be refused by the current gate");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Heater")
+                && msg.contains(&format!("blob={future}"))
+                && msg.contains(&format!("expected={}", super::HEATER_CHECKPOINT_VERSION)),
+            "the refusal must name the equipment and both versions; got: {msg}"
+        );
+        assert!(
+            !msg.contains("postcard") && !msg.contains("deserialization failed"),
+            "the refusal must come from the version gate, not a postcard decode; got: {msg}"
+        );
+    }
+
     /// `startup_was_on`, `startup_c_d`, and `startup_time_since_start_min`
     /// must survive a checkpoint round-trip. The edge-detection flag `was_on`
     /// gates whether the next on-step fires a fresh startup ramp; losing it
@@ -10296,6 +10984,29 @@ mod tests {
         );
     }
 
+    /// A heating call serving no space records no ground load. The ground
+    /// temperature is the observable side effect here: reconstructing a
+    /// borehole rate from zeroed telemetry would not detect a gross write.
+    #[test]
+    fn gshp_heater_zero_fraction_leaves_ground_temperature_undisturbed() {
+        let cfg = gshp_heater_at(0.0);
+        let environment = env(18.0, -5.0, 0.002);
+        let mut eq = GshpHeater::new(cfg.clone());
+        eq.init(&cfg, &environment).unwrap();
+        let far_field = eq.core.source_temp.compute(&environment);
+
+        assert_eq!(eq.update_control(&environment), OperatingMode::HeatingHP);
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.step(&environment, Duration::from_secs(900), &mut ports)
+            .unwrap();
+
+        assert_eq!(
+            eq.core.source_temp.compute(&environment),
+            far_field,
+            "a zero-fraction heating call must not perturb the ground model"
+        );
+    }
+
     /// Real GSHP heating wiring: stepping a production-constructed
     /// `GshpHeater` under a heating call must route the step's heat
     /// extraction through `SourceTemperature::BoreholeGFunction` so that
@@ -10304,8 +11015,9 @@ mod tests {
     #[test]
     fn gshp_heater_step_records_extraction_that_cools_entering_water() {
         let mut typed = gshp_typed_config();
-        // Component telemetry is scaled by the served-space fraction, but the
-        // borehole needs the unit's gross compressor draw.
+        // The served telemetry carries the space fraction, and the borehole
+        // extraction is the served coil load: the served capacity minus the
+        // served compressor draw.
         typed.common.fraction_heating_load_served = Some(0.5);
         // Four boreholes keep the per-borehole extraction rate moderate, so
         // the unit keeps running across all steps instead of collapsing its
@@ -10353,7 +11065,7 @@ mod tests {
             let ewt = eq.core.source_temp.compute(&e);
             let tel = eq.telemetry();
             let expected_heat_w = -(tel.get(tk::HP_CAPACITY_W).unwrap_or(0.0)
-                - tel.get(tk::COMPRESSOR_KW).unwrap_or(0.0) / 0.5);
+                - tel.get(tk::COMPRESSOR_KW).unwrap_or(0.0));
             reference.record_heat_rate(expected_heat_w, 900.0);
             let expected_ewt = reference.compute_entering_water_temp(&e);
             assert!(

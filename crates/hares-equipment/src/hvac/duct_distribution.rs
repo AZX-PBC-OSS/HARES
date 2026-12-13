@@ -26,7 +26,7 @@ impl HvacEquipment {
 
     /// Compute `zone_heat_fractions` from `duct_dse` and `duct_zone_id`.
     ///
-    /// Fractions are absolute multipliers on gross capacity:
+    /// Fractions are absolute multipliers on pre-DSE capacity:
     ///   - conditioned zone: `effective_dse * (1 - basement_frac)`
     ///   - basement zone (if any): `effective_dse * basement_frac`
     ///   - duct zone (if any and different from conditioned): `1.0 - effective_dse`
@@ -35,7 +35,7 @@ impl HvacEquipment {
     pub fn update_zone_heat_fractions(&mut self) -> crate::Result<()> {
         let served_zone = self.config.served_zone()?;
         // When ducts are located within the conditioned space, losses loop back to
-        // the same zone (effectively DSE = 1.0). Route full gross capacity there.
+        // the same zone (effectively DSE = 1.0). Route full served capacity there.
         if self.config.duct_zone_id == Some(served_zone) && self.config.duct_dse < 1.0 {
             warn!(
                 duct_dse = self.config.duct_dse,
@@ -92,10 +92,10 @@ impl HvacEquipment {
         self.config.zone_heat_fractions = merged;
     }
 
-    /// Distribute gross capacity across zones using absolute `zone_heat_fractions`.
+    /// Distribute pre-DSE capacity across zones using absolute `zone_heat_fractions`.
     ///
     /// Each fraction is a direct multiplier on `sensible_gain_w` / `latent_gain_w`.
-    /// Callers must pass gross (pre-DSE) capacity.
+    /// Callers must pass the served pre-DSE capacity after applying `space_fraction`.
     pub fn write_zone_thermal_contributions(
         &self,
         ports: &mut PortSlots,

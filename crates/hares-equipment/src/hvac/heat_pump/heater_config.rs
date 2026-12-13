@@ -106,7 +106,7 @@ pub(super) fn heater_telemetry_fields() -> Vec<TelemetryField> {
         ),
         TelemetryField::power_w(
             tk::DUCT_LOSS_W,
-            "Duct distribution losses per ASHRAE 152: gross_capacity * (1 - dse)",
+            "Duct distribution losses per ASHRAE 152: served_capacity * (1 - dse)",
         ),
         TelemetryField::ratio(
             tk::DEFROST_TIME_FRACTION,

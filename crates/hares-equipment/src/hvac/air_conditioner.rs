@@ -102,10 +102,12 @@ pub(super) struct CoolingCore {
     /// Scales the crankcase heater's draw by the coil's off fraction and answers
     /// the cooler's compressor-ran read for its own step bookkeeping.
     pub(super) last_cooling_rtf: f64,
-    /// Gross compressor power of the most recent step [W], after the bus-voltage
-    /// response but before the `space_fraction` scaling applied to telemetry.
-    /// Used by the GSHP cooler for the borehole heat-rejection balance, which
-    /// pairs it with the gross (unscaled) coil sensible/latent values.
+    /// Compressor power of the most recent step [W], after the bus-voltage
+    /// response and bus energized-fraction scaling but before the
+    /// `space_fraction` scaling applied to the served surfaces. Used by the
+    /// GSHP cooler for the borehole heat-rejection balance, which scales it
+    /// by the space fraction and pairs it with the served coil sensible and
+    /// latent values.
     pub(super) last_compressor_w: f64,
     /// The moment's nominal component draw of the most recent step (W, the
     /// components' pre-scaling sum at the reference voltage, space fraction
@@ -324,7 +326,10 @@ struct AirConditionerState {
 // continuously-run one's instead of gaining a 1.0 sentinel key. Also added
 // `last_nominal_draw_w`, the assembled base that un-scales the checkpointed
 // moment draw for the premise aggregate.
-const AC_CHECKPOINT_VERSION: u32 = 5;
+// Version 6: `sensible_cooling_w`/`latent_cooling_w` persist the served
+// (space-fraction scaled) post-DSE values instead of the gross 1.0x values,
+// so a v5 blob is refused rather than silently reinterpreting its magnitudes.
+const AC_CHECKPOINT_VERSION: u32 = 6;
 
 /// The economizer's resolved declaration: the config's damper and changeover
 /// with the damper's minimum flow clamped to its limit (the clamp counted at
@@ -409,9 +414,9 @@ impl AirConditioner {
         );
     }
 
-    /// The gross coil sensible/latent cooling the most recent inner step
-    /// published, read through the shared slot caches (the GSHP/WSHP cooler's
-    /// borehole heat-rejection balance).
+    /// The served (space-fraction scaled) coil sensible/latent cooling the
+    /// most recent inner step published, read through the shared slot caches
+    /// (the GSHP cooler's borehole heat-rejection balance).
     pub(super) fn coil_cooling_w(&mut self) -> (f64, f64) {
         let sensible = self
             .core
@@ -1669,15 +1674,47 @@ impl CoolingCore {
         // own accounts and reset before the step recomputes them.
         self.economizer_oa_flow_m3_s = 0.0;
         self.economizer_free_cooling_w = 0.0;
+        let bus_id = self.electrical_bus_id();
         // An immediate island transfer energizes the bus for only part of
         // the outage's first step: the coil, fans, and delivered cooling
         // run for the energized fraction.
-        let availability = BusAvailability::of(&env.grid, self.electrical_bus_id());
+        let availability = BusAvailability::of(&env.grid, bus_id);
+
+        // The bus-voltage response resolves before any served write: the
+        // compressor and fan thermal-port contributions must carry the same
+        // voltage-scaled draw the electrical port and CoreOutput report.
+        // The declared deep-sag response (docs/PHYSICS_DECISIONS.md, the
+        // deep-sag entry): the compressor motor's draw evaluates the unit
+        // row (the recorded Hajagos & Danai compressor row, as fitted) at
+        // the ACTUAL bus voltage: its deep-sag elevation is the measured
+        // static draw of the family; the blower/condenser fan motors
+        // evaluate their own fan-motor row; the crankcase heater is a
+        // resistive element and evaluates the impedance share, P = V²/R.
+        // The thermal delivery is the equipment's own physics (the COP
+        // and capacity curves, voltage-invariant); the control composition
+        // acts on the rated draw, and the voltage response multiplies the
+        // result (the two multiplications commute).
+        let bus_voltage_pu = env.grid.bus_voltage_pu(bus_id);
+        let motor_multiplier = self.zip.deep_sag_real_multiplier(bus_voltage_pu);
+        // The blower's real response evaluates the physical fan-motor row
+        // (the sentinel or not: pf = 0.0 is reactive-only and must never
+        // flatten it); the sentinel-substituted `fan_zip` row is the
+        // reactive sum's surface only.
+        let fan_multiplier = super::reactive::secondary_motor_real_multiplier(
+            &super::reactive::FAN_MOTOR_ZIP,
+            bus_voltage_pu,
+        );
+        let v_norm = bus_voltage_pu / self.zip.v0;
+        let resistive_multiplier = v_norm * v_norm;
 
         let mut compressor_w = 0.0;
         let mut fan_w = 0.0;
         let mut sensible_cooling_w = 0.0;
         let mut latent_cooling_w = 0.0;
+        let mut economizer_credit_applied_w = 0.0;
+        let mut oa_flow_at_fan_duty_m3_s = 0.0;
+        let mut effective_load = 1.0;
+        let mut thermal_ratio = 1.0;
 
         let dt_min = dt.as_secs_f64() / 60.0;
         if self.operating_mode == OperatingMode::Cooling {
@@ -1711,7 +1748,6 @@ impl CoolingCore {
             // contribution below nets the same value, so the unit's
             // zone-facing flow and its reported service are one net, two
             // faces.
-            let mut oa_flow_at_fan_duty_m3_s = 0.0;
             if let Some(econ) = &self.economizer {
                 let fan_duty = self.hvac.runtime.duty_cycle.clamp(0.0, 1.0);
                 oa_flow_at_fan_duty_m3_s =
@@ -1720,7 +1756,7 @@ impl CoolingCore {
             }
 
             // Apply compound load multipliers (duty cycle * transient load * DR).
-            let effective_load = (self.ctrl_duty_cycle
+            effective_load = (self.ctrl_duty_cycle
                 * self.ctrl_load_fraction
                 * self.dr_load_fraction
                 * self.dr_duty_cycle)
@@ -1729,7 +1765,7 @@ impl CoolingCore {
 
             // Apply PowerLimit: clamp electric, proportionally reduce thermal.
             let total_electric_w = compressor_w + fan_w;
-            let (final_electric_w, thermal_ratio) = if self.ctrl_power_limit_w.is_finite()
+            let (final_electric_w, applied_thermal_ratio) = if self.ctrl_power_limit_w.is_finite()
                 && total_electric_w > self.ctrl_power_limit_w
             {
                 let ratio = self.ctrl_power_limit_w / total_electric_w.max(f64::MIN_POSITIVE);
@@ -1737,6 +1773,7 @@ impl CoolingCore {
             } else {
                 (total_electric_w, 1.0)
             };
+            thermal_ratio = applied_thermal_ratio;
 
             compressor_w = (compressor_w * thermal_ratio * effective_load).max(0.0);
             fan_w = (fan_w * thermal_ratio * effective_load).max(0.0);
@@ -1756,48 +1793,7 @@ impl CoolingCore {
             // a heat gain the cooling category's sign convention cannot
             // carry, so the excess rides the fan's heat term instead of
             // flipping the category's sign.
-            let economizer_credit_applied_w =
-                availability.served(perf.economizer_credit_w * thermal_ratio * effective_load);
-            self.economizer_free_cooling_w = economizer_credit_applied_w;
-            // The controls' load fraction and an active power limit both
-            // scale the coil's delivered capacity and the fan's average
-            // power; the outdoor-air flow the fan passes scales with them
-            // too. The published flow is therefore the same flow the
-            // credit is metered against, so a consumer reading the flow
-            // and the outdoor condition recovers the credit. Guarded so a
-            // unit without an economizer keeps its damper-free step.
-            if self.economizer.is_some() {
-                self.economizer_oa_flow_m3_s =
-                    availability.served(oa_flow_at_fan_duty_m3_s * effective_load * thermal_ratio);
-            }
-            sensible_cooling_w = availability.served(sensible_cooling_w);
-            latent_cooling_w = availability.served(latent_cooling_w);
-            let fan_heat_w = availability.served(fan_w);
-            let net_cooling_w = -sensible_cooling_w - economizer_credit_applied_w + fan_heat_w;
-            if net_cooling_w > 0.0 {
-                #[cfg(feature = "observe")]
-                hares_types::clamp_census::record(
-                    hares_types::clamp_census::ClampSite::EconomizerNetCoolingFloor,
-                );
-            }
-            self.hvac.write_zone_thermal_contributions(
-                ports,
-                net_cooling_w.min(0.0),
-                -latent_cooling_w,
-                ThermalCategory::HvacCooling,
-            )?;
-
-            if latent_cooling_w.abs() > 0.0 {
-                let moisture_mass_flow_kg_s = -latent_cooling_w / LATENT_HEAT_VAPORISATION_0C_J_KG;
-                for &(zone, fraction) in &self.hvac.config.zone_heat_fractions {
-                    if fraction > 0.0 {
-                        ports.accumulate(&PortContribution::Humidity {
-                            zone,
-                            moisture_mass_flow_kg_s: moisture_mass_flow_kg_s * fraction,
-                        })?;
-                    }
-                }
-            }
+            economizer_credit_applied_w = perf.economizer_credit_w * thermal_ratio * effective_load;
 
             self.hvac.advance_speed_timer(dt.as_secs_f64());
             self.run_time_s += dt.as_secs_f64();
@@ -1828,7 +1824,7 @@ impl CoolingCore {
         // AND the cooling coil is not running.
         // A de-energized bus (grid outage without backup) also removes the
         // crankcase heater's supply — it is a standby load, not a source.
-        let crankcase_w = if env.grid.bus_energized(self.electrical_bus_id()) {
+        let crankcase_w = if env.grid.bus_energized(bus_id) {
             self.crankcase_heater_power_internal(env.weather.outdoor_temp_c, self.last_cooling_rtf)
         } else {
             0.0
@@ -1839,29 +1835,6 @@ impl CoolingCore {
         }
 
         let sf = self.hvac.config.space_fraction;
-        // The declared deep-sag response (docs/PHYSICS_DECISIONS.md, the
-        // deep-sag entry): the compressor motor's draw evaluates the unit
-        // row (the recorded Hajagos & Danai compressor row, as fitted) at
-        // the ACTUAL bus voltage: its deep-sag elevation is the measured
-        // static draw of the family; the blower/condenser fan motors
-        // evaluate their own fan-motor row; the crankcase heater is a
-        // resistive element and evaluates the impedance share, P = V²/R.
-        // The thermal delivery is the equipment's own physics (the COP
-        // and capacity curves, voltage-invariant); the control composition
-        // acts on the rated draw, and the voltage response multiplies the
-        // result (the two multiplications commute).
-        let bus_voltage_pu = env.grid.bus_voltage_pu(self.electrical_bus_id());
-        let motor_multiplier = self.zip.deep_sag_real_multiplier(bus_voltage_pu);
-        // The blower's real response evaluates the physical fan-motor row
-        // (the sentinel or not: pf = 0.0 is reactive-only and must never
-        // flatten it); the sentinel-substituted `fan_zip` row is the
-        // reactive sum's surface only.
-        let fan_multiplier = super::reactive::secondary_motor_real_multiplier(
-            &super::reactive::FAN_MOTOR_ZIP,
-            bus_voltage_pu,
-        );
-        let v_norm = bus_voltage_pu / self.zip.v0;
-        let resistive_multiplier = v_norm * v_norm;
         // The moment's nominal component draw: the components' pre-scaling
         // sum, the composition the scaled sum below evaluates through their
         // own rows (the compressor and fan motors through their recorded
@@ -1875,45 +1848,110 @@ impl CoolingCore {
         // nameplate rating: the step's own reference-voltage draw.
         let nominal_component_w = (compressor_w + fan_w + self.crankcase_heater_w) * sf;
         let last_nominal_draw_w = (nominal_component_w > 0.0).then_some(nominal_component_w);
+        // Apply the bus-voltage multipliers once: the thermal and humidity
+        // port writes, the electrical port, the sub-meters and CoreOutput
+        // all read the same voltage-scaled draw.
         let compressor_w = compressor_w * motor_multiplier;
         let fan_w = fan_w * fan_multiplier;
         let crankcase_w = self.crankcase_heater_w * resistive_multiplier;
-        let electric_w = (compressor_w + fan_w + crankcase_w) * sf;
-        // Q from the already-computed (voltage-scaled) real power, per
+
+        // Served extensive quantities, computed once at the service
+        // boundary: both the space fraction and the bus energized fraction
+        // scale every extensive surface the unit writes (thermal and
+        // humidity ports, electrical port, telemetry, CoreOutput, EBM
+        // input, GSHP borehole balance). Intensive quantities (COP, SHR,
+        // PLR, setpoints) stay unscaled.
+        let served_sensible_w = availability.served(sensible_cooling_w * sf);
+        let served_latent_w = availability.served(latent_cooling_w * sf);
+        let served_econ_credit_w = availability.served(economizer_credit_applied_w * sf);
+        self.economizer_free_cooling_w = served_econ_credit_w;
+        // The controls' load fraction and an active power limit both scale
+        // the coil's delivered capacity and the fan's average power; the
+        // outdoor-air flow the fan passes scales with them too. The
+        // published flow is therefore the same flow the credit is metered
+        // against, so a consumer reading the flow and the outdoor condition
+        // recovers the credit. Guarded so a unit without an economizer keeps
+        // its damper-free step.
+        if self.economizer.is_some() {
+            self.economizer_oa_flow_m3_s =
+                availability.served(oa_flow_at_fan_duty_m3_s * effective_load * thermal_ratio * sf);
+        }
+        // Store post-voltage, post-availability, pre-space-fraction
+        // compressor power for `GshpCooler::step`, which multiplies by `sf`
+        // once when pairing it with the served coil cooling.
+        self.last_compressor_w = availability.served(compressor_w);
+        let served_fan_w = availability.served(fan_w * sf);
+        let served_compressor_w = availability.served(compressor_w * sf);
+        let served_crankcase_w = availability.served(crankcase_w * sf);
+        let full_electric_w = (compressor_w + fan_w + crankcase_w) * sf;
+        let switchover_unserved_w = availability.unserved(full_electric_w);
+        let electric_w = availability.served(full_electric_w);
+        // Q from the already-computed (voltage-scaled, served) real power, per
         // component (see `hvac::reactive`): compressor at the unit ZIP
         // (pf 0.96), blower/condenser fans at pf 0.87. The crankcase
         // heater is resistive (pf 1.0) and contributes Q ≡ 0.
         let reactive_power_var =
             self.zip
-                .reactive_var_cached(&self.zip_pf_cache, compressor_w * sf, bus_voltage_pu)
+                .reactive_var_cached(&self.zip_pf_cache, served_compressor_w, bus_voltage_pu)
                 + self.fan_zip.reactive_var_cached(
                     &self.fan_zip_pf_cache,
-                    fan_w * sf,
+                    served_fan_w,
                     bus_voltage_pu,
                 );
-        let switchover_unserved_w = availability.unserved(electric_w);
-        let compressor_w = availability.served(compressor_w);
-        self.last_compressor_w = compressor_w;
-        let fan_w = availability.served(fan_w);
-        let crankcase_w = availability.served(crankcase_w);
-        let electric_w = availability.served(electric_w);
-        let reactive_power_var = availability.served(reactive_power_var);
+
+        // The cooling unit's zone-facing sensible flow: the coil's served
+        // share nets beside the economizer's free-cooling credit and the
+        // fan's waste heat, with the sensible net floored at zero. The floor
+        // covers the step where the fan's waste heat exceeds the damper's OA
+        // cooling plus the deferred coil, a heat gain the cooling category's
+        // sign convention cannot carry, so the excess rides the fan's heat
+        // term instead of flipping the category's sign (counted in the clamp
+        // census). Latent removal remains a cooling flow. Zero on every
+        // non-cooling step.
+        let mut served_net_cooling_w = 0.0;
+        if self.operating_mode == OperatingMode::Cooling {
+            served_net_cooling_w = -served_sensible_w - served_econ_credit_w + served_fan_w;
+            if served_net_cooling_w > 0.0 {
+                #[cfg(feature = "observe")]
+                hares_types::clamp_census::record(
+                    hares_types::clamp_census::ClampSite::EconomizerNetCoolingFloor,
+                );
+            }
+            self.hvac.write_zone_thermal_contributions(
+                ports,
+                served_net_cooling_w.min(0.0),
+                -served_latent_w,
+                ThermalCategory::HvacCooling,
+            )?;
+
+            if served_latent_w.abs() > 0.0 {
+                let moisture_mass_flow_kg_s = -served_latent_w / LATENT_HEAT_VAPORISATION_0C_J_KG;
+                for &(zone, fraction) in &self.hvac.config.zone_heat_fractions {
+                    if fraction > 0.0 {
+                        ports.accumulate(&PortContribution::Humidity {
+                            zone,
+                            moisture_mass_flow_kg_s: moisture_mass_flow_kg_s * fraction,
+                        })?;
+                    }
+                }
+            }
+        }
+
         if electric_w > 0.0 || reactive_power_var != 0.0 {
             ports.accumulate(&PortContribution::Electrical {
-                active_power_w: (electric_w),
+                active_power_w: electric_w,
                 reactive_power_var,
-                bus_id: self.electrical_bus_id(),
+                bus_id,
                 switchover_unserved_w,
             })?;
         }
 
         // Telemetry reports delivered (post-DSE) values for the conditioned zone.
         let dse = self.hvac.effective_duct_dse();
-        let fan_heat_w = fan_w;
-        // ASHRAE 152: duct_loss = gross_capacity * (1 - dse).
-        // sensible_cooling_w + latent_cooling_w are pre-DSE (gross) values from compute_performance.
-        let gross_cooling_w = sensible_cooling_w + latent_cooling_w;
-        let duct_loss_w = gross_cooling_w * (1.0 - dse);
+        // ASHRAE 152: duct_loss = served_capacity * (1 - dse).
+        // served_sensible_w + served_latent_w are the served (space-fraction
+        // scaled) pre-DSE values from the service boundary.
+        let duct_loss_w = (served_sensible_w + served_latent_w) * (1.0 - dse);
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.electric_kw,
             tk::ELECTRIC_KW,
@@ -1927,42 +1965,42 @@ impl CoolingCore {
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.sensible_cooling_w,
             tk::SENSIBLE_COOLING_W,
-            sensible_cooling_w * dse,
+            served_sensible_w * dse,
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.latent_cooling_w,
             tk::LATENT_COOLING_W,
-            latent_cooling_w * dse,
+            served_latent_w * dse,
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.coil_sensible_cooling_w,
             tk::COIL_SENSIBLE_COOLING_W,
-            sensible_cooling_w,
+            served_sensible_w,
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.coil_latent_cooling_w,
             tk::COIL_LATENT_COOLING_W,
-            latent_cooling_w,
+            served_latent_w,
         );
         // OCHRE HVAC.py:595: Latent Gains = latent_gain * space_fraction (pre-DSE).
-        // coil_latent_cooling_w is the pre-DSE gross latent; space_fraction scales
-        // the output to the conditioned-space fraction served by this equipment.
+        // served_latent_w is already the served (space-fraction scaled) pre-DSE
+        // latent, so it is written without a second scaling.
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.latent_gains_w,
             tk::LATENT_GAINS_W,
-            latent_cooling_w * self.hvac.config.space_fraction,
+            served_latent_w,
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.fan_heat_w,
             tk::FAN_HEAT_W,
-            fan_heat_w,
+            served_fan_w,
         );
         // OCHRE HVAC.py:575: main_power = total_input_w - fan_w.
         // For cooling equipment total_input = compressor + fan, so main = compressor.
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.main_power_kw,
             tk::MAIN_POWER_KW,
-            compressor_w * self.hvac.config.space_fraction,
+            served_compressor_w,
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.duct_loss_w,
@@ -1974,7 +2012,7 @@ impl CoolingCore {
         // value with the step's delivered sensible cooling). The cached
         // write's `set_or_register` fallback preserves that registration;
         // later steps update the dense slot without hashing the key.
-        if sensible_cooling_w > 0.0 {
+        if served_sensible_w > 0.0 {
             #[cfg(test)]
             let site_before = hares_types::alloc_count::thread_allocations();
             self.telemetry.set_cached(
@@ -1991,28 +2029,28 @@ impl CoolingCore {
             }
         }
         let original_mode = self.operating_mode;
-        let post_dse_sensible_w = sensible_cooling_w * dse;
-        let post_dse_latent_w = latent_cooling_w * dse;
+        let post_dse_sensible_w = served_sensible_w * dse;
+        let post_dse_latent_w = served_latent_w * dse;
         // The unit's reported service is its own net: the economizer's
         // free-cooling delivery nets beside the coil's share, and the fan's
-        // waste heat nets against them, the whole net floored at zero,
-        // matching the port contribution's floor (a step where the fan's
-        // waste heat exceeds the damper's OA cooling plus the deferred coil
-        // is a heat gain the cooling mode's sign rule cannot report; the
-        // electric draw and the fan's heat telemetry carry it instead).
-        // Zero on every step the unit has no economizer, so the flow is
-        // the damper-free unit's own.
-        let delivered_thermal_w = (-(post_dse_sensible_w + post_dse_latent_w)
-            - self.economizer_free_cooling_w * dse
-            + fan_heat_w * dse)
-            .min(0.0);
+        // waste heat nets against them. When that sensible net is a heat
+        // gain, the port floors only its sensible component at zero; the
+        // latent component still removes heat and must remain in CoreOutput.
+        // Keep the original evaluation order on the unclamped path.
+        let delivered_thermal_w = if served_net_cooling_w > 0.0 {
+            -post_dse_latent_w
+        } else {
+            (-(post_dse_sensible_w + post_dse_latent_w) - self.economizer_free_cooling_w * dse
+                + served_fan_w * dse)
+                .min(0.0)
+        };
         // The delivered thermal flow counts as activity, the same term the
-        // mode-flow guard's active-mode rule and the ASHP heater's
-        // mode resolution count: a unit whose space-fraction-scaled electric
-        // draw is zero (fraction_load_served = 0, a heating-only heat pump's
-        // cooling side) still delivers real zone cooling and must keep its
-        // active mode rather than resolve to Standby, which the thermal-sign
-        // contract rejects against a cooling flow.
+        // mode-flow guard's active-mode rule and the ASHP heater's mode
+        // resolution count: a unit whose space fraction serves none of the
+        // load (fraction_load_served = 0, a heating-only heat pump's cooling
+        // side) delivers no thermal flow and no electrical draw, so it
+        // resolves to Standby rather than reporting an active mode backed by
+        // nothing.
         let has_nonzero_flow = electric_w > 0.0 || delivered_thermal_w != 0.0;
         self.operating_mode =
             original_mode.resolve_idle(has_nonzero_flow, Some(delivered_thermal_w));
@@ -2060,8 +2098,8 @@ impl CoolingCore {
         // COP per AHRI/SEER convention: excludes fan power from denominator.
         // The COP of a step with no compressor input is undefined, not zero:
         // None (the cell null) when the compressor did not run.
-        let compressor_only_w = compressor_w;
-        let total_cooling_w = sensible_cooling_w + latent_cooling_w;
+        let compressor_only_w = served_compressor_w;
+        let total_cooling_w = served_sensible_w + served_latent_w;
         let cop = if compressor_only_w > 1e-6 {
             Some(
                 (total_cooling_w / compressor_only_w)
@@ -2096,17 +2134,17 @@ impl CoolingCore {
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.compressor_kw,
             tk::COMPRESSOR_KW,
-            compressor_w * sf,
+            served_compressor_w,
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.fan_kw,
             tk::FAN_KW,
-            fan_w * sf,
+            served_fan_w,
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.crankcase_kw,
             tk::CRANKCASE_KW,
-            crankcase_w * sf,
+            served_crankcase_w,
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.supply_temp_c,
@@ -2256,7 +2294,7 @@ impl CoolingCore {
             },
             performance: CorePerformance {
                 cop,
-                main_power_w: Some(compressor_w * self.hvac.config.space_fraction),
+                main_power_w: Some(served_compressor_w),
             },
         };
 
@@ -2704,8 +2742,9 @@ impl CoolingCore {
 
         self.hvac.config.shr = shr;
 
-        // Return gross (pre-DSE) sensible/latent. zone_heat_fractions (set from
-        // duct_dse during init) distributes gross output to conditioned and duct zones.
+        // Return gross (pre-DSE, pre-space-fraction) sensible/latent. The service
+        // boundary applies space_fraction before zone_heat_fractions distributes the
+        // served output to conditioned and duct zones.
         let (sensible_cooling_w, latent_cooling_w) =
             self.hvac.sensible_latent_from_shr(total_capacity_w);
 
@@ -3086,12 +3125,15 @@ mod tests {
     use chrono::{Duration as ChronoDuration, FixedOffset, TimeZone};
     use hares_types::{
         ControlSignal, DRLevel, EnvironmentState, ExecutionStage, GridState, HumidityAccumulator,
-        OperatingMode, PortSlots, ThermalAccumulator, WeatherState, ZoneId, ZoneState,
-        telemetry_keys as tk,
+        OperatingMode, PortSlots, ThermalAccumulator, ThermalCategory, WeatherState, ZoneId,
+        ZoneState, telemetry_keys as tk,
     };
 
     use super::{AirConditioner, CoolingCore, HvacEquipmentType, RoomAC, SpeedControlMode};
     use crate::hvac::ThermostatMode;
+    use crate::hvac::cooling_conservation::{
+        assert_cooling_conserves_first_law, sample_cooling_step,
+    };
 
     use crate::{
         CentralAirConditionerConfig, DuctConfig, Equipment, EquipmentConfig, EquipmentRegistry,
@@ -3665,54 +3707,49 @@ mod tests {
     }
 
     /// A cooling unit serving none of the load (`fraction_load_served = 0`,
-    /// a heating-only heat pump's dormant cooling side) still runs its
-    /// thermostat: on a cooling call the step delivers zone cooling while
-    /// the space-fraction-scaled electric draw is zero. The delivered
-    /// thermal flow is the unit's real output, so the published operating
-    /// mode must stay Cooling (the flow the mode-flow guard counts) and the
-    /// core output must satisfy the contract. Mirrors OCHRE HVAC.py:556-561:
-    /// power scales by the space fraction, "sensible/latent gains to
-    /// envelope are not updated".
+    /// a heating-only heat pump's dormant cooling side) delivers nothing on
+    /// a cooling call: the space fraction scales every extensive surface to
+    /// zero, so no cooling is delivered without a draw. The step resolves to
+    /// Standby (an active mode backed by no flow would violate the mode-flow
+    /// guard) and the core output must satisfy the contract.
     #[test]
-    fn zero_fraction_cooling_step_satisfies_the_core_contract() {
+    fn zero_fraction_cooling_step_delivers_nothing_and_resolves_to_standby() {
         let cfg = ac_config_with(|typed| typed.fraction_load_served = Some(0.0));
         let mut eq = AirConditioner::new(cfg.clone());
         let hot = env(26.0, 0.01, 19.0, 30.0);
         eq.init(&cfg, &hot).unwrap();
         assert_eq!(eq.update_control(&hot), OperatingMode::Cooling);
-        let mut ports = PortSlots {
-            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
-            humidity: vec![HumidityAccumulator::new(ZoneId(1))],
-            ..PortSlots::default()
-        };
+        let mut ports = PortSlots::from_declarations(eq.ports());
         eq.step(&hot, Duration::from_secs(60), &mut ports).unwrap();
 
-        // The OCHRE-faithful delivery: zone cooling happens, electric is
-        // scaled to zero by the zero fraction.
+        // No served load: zero thermal, humidity and electrical flow.
+        assert_eq!(ports.thermal[0].sensible_gain_w, 0.0);
+        assert_eq!(ports.thermal[0].latent_gain_w, 0.0);
+        assert_eq!(ports.humidity[0].moisture_mass_flow_kg_s, 0.0);
+        assert_eq!(ports.electrical.load_power_w, 0.0);
+        // Intensive surfaces: COP undefined, SHR unregistered.
+        assert_eq!(eq.telemetry().get(tk::COP), Some(0.0));
         assert!(
-            ports.thermal[0].sensible_gain_w < 0.0,
-            "the cooling side still delivers its zone cooling"
-        );
-        assert_eq!(
-            ports.electrical.load_power_w, 0.0,
-            "a zero fraction scales the electric draw to zero"
+            !eq.telemetry().contains_key(tk::SHR),
+            "SHR must stay unregistered when no sensible cooling is served"
         );
         let co = eq.core_output();
         assert_eq!(
             co.state.operating_mode,
-            Some(OperatingMode::Cooling),
-            "an active cooling delivery must report Cooling, not Standby"
+            Some(OperatingMode::Standby),
+            "a zero-fraction cooling call delivers nothing and resolves to Standby"
         );
+        assert_eq!(co.performance.cop, None);
+        assert_eq!(co.flows.thermal_output_w, Some(0.0));
         hares_types::validate_core_contract(eq.descriptor(), co, &mut Vec::new())
             .expect("zero-fraction cooling step must satisfy the core-output contract");
     }
 
-    /// With a 0.5 load fraction the room AC's electrical port is halved
-    /// relative to 1.0 while its sensible and latent zone delivery are not
-    /// (D-035: the meter scales, the zone gains do not), the same asymmetry
-    /// the central AC and the heat-pump cooler carry.
+    /// With a 0.5 load fraction every extensive surface the room AC writes
+    /// is halved relative to 1.0, so the served cooling matches the served
+    /// meter (First-Law conservation), and the intensive COP is unchanged.
     #[test]
-    fn room_ac_electrical_halved_thermal_unscaled_at_half_fraction() {
+    fn room_ac_halves_every_extensive_surface_at_half_fraction() {
         let hot = env(28.0, 0.01, 19.0, 35.0);
 
         let run = |fraction: f64| {
@@ -3720,22 +3757,22 @@ mod tests {
             let mut eq = RoomAC::new(cfg.clone());
             eq.init(&cfg, &hot).unwrap();
             assert_eq!(eq.update_control(&hot), OperatingMode::Cooling);
-            let mut ports = PortSlots {
-                thermal: vec![ThermalAccumulator::new(ZoneId(1))],
-                humidity: vec![HumidityAccumulator::new(ZoneId(1))],
-                ..PortSlots::default()
-            };
+            let mut ports = PortSlots::from_declarations(eq.ports());
             eq.step(&hot, Duration::from_secs(60), &mut ports).unwrap();
             (
                 ports.electrical.net_active_w(),
                 ports.thermal[0].sensible_gain_w,
                 ports.thermal[0].latent_gain_w,
+                ports.humidity[0].moisture_mass_flow_kg_s,
                 eq.telemetry().get(tk::COMPRESSOR_KW).unwrap_or(0.0),
+                eq.telemetry().get(tk::COP),
             )
         };
 
-        let (electric_full, sensible_full, latent_full, compressor_full) = run(1.0);
-        let (electric_half, sensible_half, latent_half, compressor_half) = run(0.5);
+        let (electric_full, sensible_full, latent_full, humidity_full, compressor_full, cop_full) =
+            run(1.0);
+        let (electric_half, sensible_half, latent_half, humidity_half, compressor_half, cop_half) =
+            run(0.5);
 
         assert!(
             sensible_full < -1.0 && latent_full < -1.0,
@@ -3743,30 +3780,153 @@ mod tests {
              got sensible={sensible_full:.1} W, latent={latent_full:.1} W"
         );
         assert!(compressor_full > 0.0, "the compressor sub-meter is active");
-        let electric_ratio = electric_half / electric_full.max(1e-9);
+        for (name, full, half) in [
+            ("meter", electric_full, electric_half),
+            ("compressor sub-meter", compressor_full, compressor_half),
+            ("sensible zone delivery", sensible_full, sensible_half),
+            ("latent zone delivery", latent_full, latent_half),
+            ("humidity port", humidity_full, humidity_half),
+        ] {
+            let ratio = half / full;
+            assert!(
+                (ratio - 0.5).abs() < 1e-6,
+                "load fraction 0.5 must halve the room AC {name}: \
+                 full={full}, half={half}, ratio={ratio:.6}"
+            );
+        }
+        let cop_full = cop_full.expect("COP registered while cooling");
+        let cop_half = cop_half.expect("COP registered while cooling");
         assert!(
-            (electric_ratio - 0.5).abs() < 1e-6,
-            "load fraction 0.5 halves the room AC meter: \
-             full={electric_full:.1} W, half={electric_half:.1} W, ratio={electric_ratio:.6}"
+            (cop_full - cop_half).abs() < 1e-9,
+            "COP must stay invariant under space_fraction: full={cop_full}, half={cop_half}"
         );
-        let compressor_ratio = compressor_half / compressor_full;
+    }
+
+    fn central_ac_at(sf: f64) -> EquipmentConfig {
+        let mut cfg = ac_config_with(|typed| typed.fraction_load_served = Some(sf));
+        cfg.zone_capacitance_j_per_k = 7_200_000.0;
+        cfg
+    }
+
+    fn room_ac_at(sf: f64) -> EquipmentConfig {
+        let mut cfg = room_ac_config_with(|typed| typed.fraction_load_served = Some(sf));
+        cfg.zone_capacitance_j_per_k = 7_200_000.0;
+        cfg
+    }
+
+    /// A ducted central AC with a distinct duct zone (2) and a basement
+    /// share (zone 3), so the sweep exercises the duct-zone DuctLoss and the
+    /// basement split as served extensive surfaces.
+    fn ducted_ac_at(sf: f64) -> EquipmentConfig {
+        let mut cfg = ac_config_with(|typed| {
+            typed.fraction_load_served = Some(sf);
+            typed.duct = DuctConfig {
+                dse_cool: Some(0.8),
+                duct_zone_id: Some(2),
+                ..DuctConfig::default()
+            };
+        });
+        cfg.test_extras_mut()
+            .insert("basement_zone_id".to_string(), 3.0.into());
+        cfg.test_extras_mut()
+            .insert("basement_airflow_ratio".to_string(), 0.2.into());
+        cfg.zone_capacitance_j_per_k = 7_200_000.0;
+        cfg
+    }
+
+    /// Every extensive surface a cooling step writes scales linearly with
+    /// `space_fraction`, and the intensive COP stays invariant. The sweep
+    /// covers the central AC and the room AC, including a ducted unit whose
+    /// duct-zone DuctLoss and basement share are served surfaces too; the
+    /// heat-pump coolers carry their own sweep in `heat_pump::cooler`.
+    #[test]
+    fn cooling_served_extensives_scale_with_space_fraction() {
+        type Fixture = (&'static str, &'static str, fn(f64) -> EquipmentConfig);
+        let registry = EquipmentRegistry::new();
+        let environment = env(28.0, 0.010, 19.0, 35.0);
+        let fixtures: [Fixture; 3] = [
+            ("central AC", "Air Conditioner", central_ac_at),
+            ("room AC", "Room AC", room_ac_at),
+            ("ducted central AC", "Air Conditioner", ducted_ac_at),
+        ];
+        for (label, class, config_for) in fixtures {
+            let reference_cfg = config_for(1.0);
+            let mut reference_eq = registry.create(class, reference_cfg.clone()).unwrap();
+            reference_eq.init(&reference_cfg, &environment).unwrap();
+            let reference = sample_cooling_step(reference_eq.as_mut(), &environment);
+            for sf in [0.0, 0.2, 0.4, 0.6] {
+                let cfg = config_for(sf);
+                let mut eq = registry.create(class, cfg.clone()).unwrap();
+                eq.init(&cfg, &environment).unwrap();
+                let sample = sample_cooling_step(eq.as_mut(), &environment);
+                assert_cooling_conserves_first_law(&reference, &sample, sf, label);
+            }
+        }
+    }
+
+    /// Off-nominal bus voltage: the compressor and fan thermal-port
+    /// contributions carry the voltage-scaled draw, so the HVAC cooling port
+    /// total matches `CoreOutput.flows.thermal_output_w` (the check
+    /// `verify_equipment_thermal_consistency` makes on the dwelling). The
+    /// reported nominal draw stays the pre-voltage reference sum, unchanged
+    /// by the bus voltage.
+    #[test]
+    fn cooling_thermal_port_matches_core_output_under_off_nominal_bus_voltage() {
+        let cfg = ac_config();
+        let run = |voltage_pu: f64| {
+            let mut environment = env(28.0, 0.009, 19.0, 35.0);
+            environment.grid.voltage_pu = voltage_pu;
+            let mut eq = AirConditioner::new(cfg.clone());
+            eq.init(&cfg, &environment).unwrap();
+            assert_eq!(eq.update_control(&environment), OperatingMode::Cooling);
+            let mut ports = PortSlots::from_declarations(eq.ports());
+            eq.step(&environment, Duration::from_secs(60), &mut ports)
+                .unwrap();
+            let port_total: f64 = ports
+                .thermal
+                .iter()
+                .map(|t| {
+                    t.sensible_for_category(ThermalCategory::HvacCooling)
+                        + t.radiant_for_category(ThermalCategory::HvacCooling)
+                        + t.latent_for_category(ThermalCategory::HvacCooling)
+                })
+                .sum();
+            (
+                port_total,
+                eq.core_output().flows.thermal_output_w.unwrap(),
+                eq.telemetry().get(tk::ELECTRIC_KW).unwrap(),
+                eq.nominal_electric_draw_w(),
+            )
+        };
+
+        let (port_nominal, core_nominal, electric_nominal, nominal_draw_nominal) = run(1.0);
+        let (port_sag, core_sag, electric_sag, nominal_draw_sag) = run(0.85);
+
+        for (label, port, core) in [
+            ("nominal voltage", port_nominal, core_nominal),
+            ("0.85 pu", port_sag, core_sag),
+        ] {
+            assert!(
+                (port - core).abs() <= 1.0_f64.max(1e-6 * port.abs()),
+                "{label}: HVAC cooling port total {port} must match \
+                 CoreOutput thermal_output_w {core}"
+            );
+        }
+        // The off-nominal multiplier changes the delivered draw ...
         assert!(
-            (compressor_ratio - 0.5).abs() < 1e-6,
-            "load fraction 0.5 halves the room AC compressor sub-meter: \
-             full={compressor_full:.4} kW, half={compressor_half:.4} kW, \
-             ratio={compressor_ratio:.6}"
+            (electric_sag - electric_nominal).abs() > 1e-9,
+            "0.85 pu must change the delivered electric draw \
+             (nominal={electric_nominal}, sag={electric_sag})"
         );
-        let sensible_ratio = sensible_half / sensible_full.min(-1e-9);
+        // ... while the reported nominal component draw is the pre-voltage
+        // reference sum, unchanged by the bus voltage.
+        let nominal_draw_nominal =
+            nominal_draw_nominal.expect("the cooling step reports a nominal draw");
+        let nominal_draw_sag = nominal_draw_sag.expect("the cooling step reports a nominal draw");
         assert!(
-            (sensible_ratio - 1.0).abs() < 1e-6,
-            "load fraction 0.5 leaves the room AC sensible zone delivery unscaled (D-035): \
-             full={sensible_full:.1} W, half={sensible_half:.1} W, ratio={sensible_ratio:.6}"
-        );
-        let latent_ratio = latent_half / latent_full.min(-1e-9);
-        assert!(
-            (latent_ratio - 1.0).abs() < 1e-6,
-            "load fraction 0.5 leaves the room AC latent zone delivery unscaled (D-035): \
-             full={latent_full:.1} W, half={latent_half:.1} W, ratio={latent_ratio:.6}"
+            (nominal_draw_nominal - nominal_draw_sag).abs() < 1e-9,
+            "nominal component draw must be the pre-voltage sum: \
+             nominal={nominal_draw_nominal}, sag={nominal_draw_sag}"
         );
     }
 
@@ -3980,7 +4140,7 @@ mod tests {
         let fan_w = eq.telemetry().get(tk::FAN_KW).unwrap_or(0.0);
         let fan_heat_w = fan_w;
 
-        // Telemetry reports gross cooling (sensible + latent) before fan-heat offset.
+        // Telemetry reports served cooling (sensible + latent) before fan-heat offset.
         // Port thermal sensible includes fan waste heat: gain = -sensible + fan_heat.
         // So: telemetry_total = -(port_sensible + port_latent) + fan_heat.
         let telemetry_total = sens + lat;
@@ -4346,12 +4506,11 @@ mod tests {
     }
 
     /// The checkpoint gate refuses the previous schema by name and by both
-    /// versions. A version-4 blob (the schema before `shr` became
-    /// `Option<f64>`) cannot be decoded as v5: postcard's `Option` tag
-    /// would be read from the first byte of the old `f64`, so the gate,
-    /// not a decode attempt, is the answer. There is no v4 migration.
+    /// versions. A version-5 blob persisted gross (unscaled) post-DSE values,
+    /// so its magnitudes are not the served values this build writes; the gate,
+    /// not a decode attempt, is the answer. There is no v5 migration.
     #[test]
-    fn checkpoint_gate_refuses_the_version_4_blob_naming_both_versions() {
+    fn checkpoint_gate_refuses_the_version_5_blob_naming_both_versions() {
         let cfg = ac_config();
         let environment = env(20.0, 0.008, 15.0, 20.0);
         let mut eq = AirConditioner::new(cfg.clone());
@@ -4363,17 +4522,17 @@ mod tests {
             "the saved blob carries the current schema token"
         );
 
-        // The blob below is otherwise the valid v5 payload; only the token
+        // The blob below is otherwise the valid v6 payload; only the token
         // claims the previous schema, so a refusal must come from the gate.
-        blob[..4].copy_from_slice(&4u32.to_le_bytes());
+        blob[..4].copy_from_slice(&5u32.to_le_bytes());
         let mut restored = AirConditioner::new(cfg.clone());
         restored.init(&cfg, &environment).unwrap();
         let err = restored
             .load_state(&blob)
-            .expect_err("a version-4 blob must be refused by the version-5 gate");
+            .expect_err("a version-5 blob must be refused by the version-6 gate");
         let msg = err.to_string();
         assert!(
-            msg.contains("AirConditioner") && msg.contains("blob=4") && msg.contains("expected=5"),
+            msg.contains("AirConditioner") && msg.contains("blob=5") && msg.contains("expected=6"),
             "the refusal must name the equipment and both versions; got: {msg}"
         );
         assert!(
@@ -4417,6 +4576,66 @@ mod tests {
             !msg.contains("postcard") && !msg.contains("deserialization failed"),
             "the refusal must come from the version gate, not a postcard decode; got: {msg}"
         );
+    }
+
+    /// A v6 checkpoint round-trips the served cooling telemetry and core
+    /// sensible/latent flows at partial space fractions. The pre-v6 blob
+    /// persisted gross values and is refused by the gate (see the version tests).
+    #[test]
+    fn checkpoint_round_trip_preserves_served_cooling_at_partial_fractions() {
+        for sf in [0.0, 0.4, 1.0] {
+            let cfg = ac_config_with(|typed| typed.fraction_load_served = Some(sf));
+            let environment = env(28.0, 0.010, 19.0, 35.0);
+            let mut source = AirConditioner::new(cfg.clone());
+            source.init(&cfg, &environment).unwrap();
+            source.update_control(&environment);
+            let mut source_ports = PortSlots::from_declarations(source.ports());
+            source
+                .step(&environment, Duration::from_secs(60), &mut source_ports)
+                .unwrap();
+            let saved_sensible = source
+                .telemetry()
+                .get(tk::SENSIBLE_COOLING_W)
+                .unwrap_or(0.0);
+            let saved_latent = source.telemetry().get(tk::LATENT_COOLING_W).unwrap_or(0.0);
+            let state = source.save_state().unwrap();
+
+            let mut restored = AirConditioner::new(cfg.clone());
+            restored.init(&cfg, &environment).unwrap();
+            restored.load_state(&state).unwrap();
+            assert_eq!(
+                restored
+                    .telemetry()
+                    .get(tk::SENSIBLE_COOLING_W)
+                    .unwrap_or(0.0),
+                saved_sensible,
+                "sf={sf}: restored sensible cooling must match the saved served value"
+            );
+            assert_eq!(
+                restored
+                    .telemetry()
+                    .get(tk::LATENT_COOLING_W)
+                    .unwrap_or(0.0),
+                saved_latent,
+                "sf={sf}: restored latent cooling must match the saved served value"
+            );
+            assert_eq!(
+                restored.core_output().flows.sensible_cooling_w,
+                Some(-saved_sensible),
+                "sf={sf}: the restored core flow must carry the saved served sensible cooling"
+            );
+            assert_eq!(
+                restored.core_output().flows.latent_cooling_w,
+                Some(-saved_latent),
+                "sf={sf}: the restored core flow must carry the saved served latent cooling"
+            );
+            hares_types::validate_core_contract(
+                restored.descriptor(),
+                restored.core_output(),
+                &mut Vec::new(),
+            )
+            .expect("the restored cooling output must satisfy the core contract");
+        }
     }
 
     #[test]
@@ -4737,6 +4956,98 @@ mod tests {
                 - full.1.humidity[0].moisture_mass_flow_kg_s * 0.5)
                 .abs()
                 < 1e-12
+        );
+    }
+
+    #[test]
+    fn partial_bus_availability_composes_with_space_fraction_without_double_scaling() {
+        let sf = 0.4;
+        let avail = 0.5;
+        let combined_factor = sf * avail;
+        let run = |fraction: f64, energized_fraction: f64| {
+            let cfg = ac_config_with(|typed| {
+                typed.startup_cd = None;
+                typed.fraction_load_served = Some(fraction);
+                typed.duct.dse_cool = Some(0.8);
+            });
+            let mut state = env(27.0, 0.012, 20.0, 35.0);
+            if energized_fraction < 1.0 {
+                state.grid.voltage_pu = 0.0;
+                state.grid.island_bus_voltage_pu = Some(1.0);
+                state.grid.main_energized_fraction = energized_fraction;
+            }
+            let mut eq = AirConditioner::new(cfg.clone());
+            eq.init(&cfg, &state).unwrap();
+            eq.update_control(&state);
+            let mut ports = PortSlots {
+                thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+                humidity: vec![HumidityAccumulator::new(ZoneId(1))],
+                ..PortSlots::default()
+            };
+            eq.step(&state, Duration::from_secs(60), &mut ports)
+                .unwrap();
+            (eq, ports)
+        };
+
+        let (base_eq, base_ports) = run(1.0, 1.0);
+        let (_sf_eq, sf_ports) = run(sf, 1.0);
+        let (both_eq, both_ports) = run(sf, avail);
+
+        for key in [
+            tk::SENSIBLE_COOLING_W,
+            tk::LATENT_COOLING_W,
+            tk::COIL_SENSIBLE_COOLING_W,
+            tk::COIL_LATENT_COOLING_W,
+            tk::LATENT_GAINS_W,
+            tk::FAN_HEAT_W,
+            tk::DUCT_LOSS_W,
+            tk::ELECTRIC_KW,
+            tk::MAIN_POWER_KW,
+            tk::COMPRESSOR_KW,
+            tk::FAN_KW,
+        ] {
+            let base_v = base_eq.telemetry().get(key).unwrap();
+            let both_v = both_eq.telemetry().get(key).unwrap();
+            assert!(base_v > 0.0, "fixture: {key} must be active");
+            assert!(
+                (both_v - base_v * combined_factor).abs() < 1e-9 * base_v,
+                "{key} must scale by sf * availability ({combined_factor}): base {base_v}, both {both_v}"
+            );
+        }
+
+        assert!(
+            (both_ports.thermal[0].sensible_gain_w
+                - base_ports.thermal[0].sensible_gain_w * combined_factor)
+                .abs()
+                < 1e-9 * base_ports.thermal[0].sensible_gain_w.abs(),
+            "sensible thermal port must scale by sf * availability"
+        );
+        assert!(
+            (both_ports.thermal[0].latent_gain_w
+                - base_ports.thermal[0].latent_gain_w * combined_factor)
+                .abs()
+                < 1e-9 * base_ports.thermal[0].latent_gain_w.abs(),
+            "latent thermal port must scale by sf * availability"
+        );
+        assert!(
+            (both_ports.humidity[0].moisture_mass_flow_kg_s
+                - base_ports.humidity[0].moisture_mass_flow_kg_s * combined_factor)
+                .abs()
+                < 1e-12,
+            "humidity port must scale by sf * availability"
+        );
+        assert!(
+            (both_ports.electrical.load_power_w + both_ports.electrical.switchover_unserved_w
+                - sf_ports.electrical.load_power_w)
+                .abs()
+                < 1e-9 * sf_ports.electrical.load_power_w,
+            "served + switchover_unserved must close against the space-fraction full-step draw"
+        );
+        let base_cop = base_eq.core_output().performance.cop.unwrap();
+        let both_cop = both_eq.core_output().performance.cop.unwrap();
+        assert!(
+            (both_cop - base_cop).abs() < 1e-9,
+            "COP must stay invariant under partial sf and availability: base {base_cop}, both {both_cop}"
         );
     }
 
@@ -7073,10 +7384,10 @@ mod tests {
 
     // ── Duct loss and main power telemetry ──────────────────────────────────
 
-    /// AC duct_loss_w must equal gross_cooling * (1 - dse).
-    /// ASHRAE 152. Uses pre-DSE gross values, not post-DSE telemetry.
+    /// AC duct_loss_w must equal served pre-DSE cooling * (1 - dse).
+    /// ASHRAE 152. Uses served coil values, not post-DSE telemetry.
     #[test]
-    fn ac_duct_loss_uses_pre_dse_gross_capacity() {
+    fn ac_duct_loss_uses_pre_dse_served_capacity() {
         let cfg = ac_config_with(|c| {
             c.duct = DuctConfig {
                 dse_cool: Some(0.8),
@@ -7098,12 +7409,12 @@ mod tests {
         let duct_loss_w = eq.telemetry().get(tk::DUCT_LOSS_W).unwrap();
         let coil_sensible = eq.telemetry().get(tk::COIL_SENSIBLE_COOLING_W).unwrap();
         let coil_latent = eq.telemetry().get(tk::COIL_LATENT_COOLING_W).unwrap();
-        let gross = coil_sensible + coil_latent;
+        let served = coil_sensible + coil_latent;
         let dse = eq.core.hvac.config.duct_dse.clamp(0.0, 1.0);
-        let expected = gross * (1.0 - dse);
+        let expected = served * (1.0 - dse);
         assert!(
             (duct_loss_w - expected).abs() < 1e-3,
-            "duct_loss_w must be gross * (1 - dse) = {expected}, got {duct_loss_w}"
+            "duct_loss_w must be served * (1 - dse) = {expected}, got {duct_loss_w}"
         );
     }
 
@@ -7197,12 +7508,15 @@ mod tests {
         );
     }
 
-    /// latent_gains_w must equal pre-DSE coil latent * space_fraction.
-    /// OCHRE HVAC.py:595: Latent Gains = latent_gain * space_fraction.
-    /// Must NOT use post-DSE latent_cooling_w which is 80% of the correct value at dse=0.8.
+    /// latent_gains_w must equal the served pre-DSE coil latent, with no
+    /// second space_fraction scaling (OCHRE HVAC.py:595: Latent Gains =
+    /// latent_gain * space_fraction). It must NOT be the post-DSE
+    /// latent_cooling_w (80% of the served value at dse=0.8) and must NOT
+    /// multiply the served coil latent by the fraction a second time.
     #[test]
-    fn ac_latent_gains_uses_pre_dse_gross_latent_times_space_fraction() {
+    fn ac_latent_gains_is_the_served_coil_latent_without_a_second_scaling() {
         let cfg = ac_config_with(|c| {
+            c.fraction_load_served = Some(0.5);
             c.duct = DuctConfig {
                 dse_cool: Some(0.8),
                 ..DuctConfig::default()
@@ -7212,30 +7526,28 @@ mod tests {
         let e = env(28.0, 0.009, 19.0, 35.0);
         eq.init(&cfg, &e).unwrap();
 
-        let mut ports = PortSlots {
-            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
-            humidity: vec![HumidityAccumulator::new(ZoneId(1))],
-            ..PortSlots::default()
-        };
+        let mut ports = PortSlots::from_declarations(eq.ports());
         eq.update_control(&e);
         eq.step(&e, Duration::from_secs(60), &mut ports).unwrap();
 
         let latent_gains_w = eq.telemetry().get(tk::LATENT_GAINS_W).unwrap();
         let coil_latent = eq.telemetry().get(tk::COIL_LATENT_COOLING_W).unwrap();
         let sf = eq.core.hvac.config.space_fraction;
-        let expected = coil_latent * sf;
+        assert!(coil_latent > 0.0, "the fixture must serve latent cooling");
         assert!(
-            (latent_gains_w - expected).abs() < 1e-3,
-            "latent_gains_w must be coil_latent * space_fraction = {expected}, got {latent_gains_w}"
+            (latent_gains_w - coil_latent).abs() < 1e-9,
+            "latent_gains_w must equal the served coil latent {coil_latent}, got {latent_gains_w}"
+        );
+        assert!(
+            (latent_gains_w - coil_latent * sf).abs() > 1e-9,
+            "latent_gains_w must not scale the served coil latent by the fraction a second time"
         );
         // Verify it is NOT the post-DSE value.
         let post_dse_latent = eq.telemetry().get(tk::LATENT_COOLING_W).unwrap();
-        if sf > 0.0 && coil_latent > 0.0 {
-            assert!(
-                (latent_gains_w - post_dse_latent).abs() > 1e-3,
-                "latent_gains_w must NOT equal post-DSE latent_cooling_w; got gains={latent_gains_w} post_dse={post_dse_latent}"
-            );
-        }
+        assert!(
+            (latent_gains_w - post_dse_latent).abs() > 1e-3,
+            "latent_gains_w must NOT equal post-DSE latent_cooling_w; got gains={latent_gains_w} post_dse={post_dse_latent}"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -8370,6 +8682,60 @@ mod tests {
         }
     }
 
+    /// The economizer's published free-cooling credit and outdoor-air flow
+    /// scale with `space_fraction` like every other served extensive
+    /// surface.
+    #[test]
+    fn economizer_credit_and_oa_flow_scale_with_space_fraction() {
+        let cool = env_with_oa(26.0, 9.0, 0.005);
+        let run = |sf: f64| {
+            let cfg = ac_config_with(|typed| {
+                typed.fraction_load_served = Some(sf);
+                typed.crankcase_heater_w = Some(0.0);
+                typed.economizer = Some(economizer_config());
+            });
+            let mut eq = AirConditioner::new(cfg.clone());
+            eq.init(&cfg, &cool).unwrap();
+            assert_eq!(eq.update_control(&cool), OperatingMode::Cooling);
+            let mut ports = cooling_ports();
+            eq.step(&cool, Duration::from_secs(60), &mut ports).unwrap();
+            (
+                eq.telemetry()
+                    .get(tk::ECONOMIZER_FREE_COOLING_W)
+                    .unwrap_or(0.0),
+                eq.telemetry()
+                    .get(tk::ECONOMIZER_OA_FLOW_M3_S)
+                    .unwrap_or(0.0),
+            )
+        };
+
+        let (credit_full, flow_full) = run(1.0);
+        assert!(
+            credit_full > 0.0,
+            "the fixture must apply a free-cooling credit"
+        );
+        assert!(flow_full > 0.0, "the fixture must pass outdoor air");
+        for sf in [0.2, 0.4, 0.6] {
+            let (credit, flow) = run(sf);
+            assert!(
+                (credit - credit_full * sf).abs() <= 1e-6,
+                "sf={sf}: the free-cooling credit must scale with space_fraction \
+                 (full={credit_full}, got={credit})"
+            );
+            assert!(
+                (flow - flow_full * sf).abs() <= 1e-9,
+                "sf={sf}: the outdoor-air flow must scale with space_fraction \
+                 (full={flow_full}, got={flow})"
+            );
+        }
+        let (credit_zero, flow_zero) = run(0.0);
+        assert_eq!(
+            credit_zero, 0.0,
+            "no free-cooling credit at a zero fraction"
+        );
+        assert_eq!(flow_zero, 0.0, "no outdoor-air flow at a zero fraction");
+    }
+
     #[test]
     fn economizer_free_cooling_credit_equals_the_dx_stage_load_reduction() {
         // The same unit with and without the economizer, the same env: the
@@ -8425,23 +8791,48 @@ mod tests {
 
     #[test]
     fn economizer_net_cooling_floor_is_counted() {
-        // A damper whose minimum flow is its design flow and an outdoor air
+        // A small, humid load with constant outdoor air and outdoor air
         // warmer than the zone: the damper carries no free-cooling credit,
         // and its fan-power share exceeds the coil's sensible delivery, so
-        // the net cooling is a heat gain the cooling category's sign rule
-        // cannot carry. The floor at zero is a counted census event.
-        let cfg = economizer_ac_config(|econ| {
-            econ.damper.minimum_oa_flow_m3_s = 50.0;
-            econ.damper.design_oa_flow_m3_s = 50.0;
+        // the sensible net is a heat gain the cooling category's sign rule
+        // cannot carry. The floor at zero is a counted census event; latent
+        // removal still belongs to both the port and CoreOutput.
+        let cfg = ac_config_with(|typed| {
+            typed.capacity_w = 1_000.0;
+            typed.crankcase_heater_w = Some(0.0);
+            let mut economizer = economizer_config();
+            economizer.damper.minimum_oa_flow_m3_s = 0.6;
+            economizer.damper.design_oa_flow_m3_s = 0.6;
+            typed.economizer = Some(economizer);
         });
         #[cfg(feature = "observe")]
         let _ = hares_types::clamp_census::take();
         let mut eq = AirConditioner::new(cfg.clone());
-        let hot = env_with_oa(26.0, 30.0, 0.005);
+        let mut hot = env_with_oa(26.0, 30.0, 0.005);
+        hot.zones[0].humidity_ratio = 0.02;
         eq.init(&cfg, &hot).unwrap();
         assert_eq!(eq.update_control(&hot), OperatingMode::Cooling);
         let mut ports = cooling_ports();
         eq.step(&hot, Duration::from_secs(60), &mut ports).unwrap();
+        let port_sensible = ports.thermal[0].sensible_for_category(ThermalCategory::HvacCooling);
+        let port_latent = ports.thermal[0].latent_for_category(ThermalCategory::HvacCooling);
+        assert_eq!(
+            port_sensible, 0.0,
+            "the fixture must activate the sensible-cooling floor"
+        );
+        assert!(
+            port_latent < 0.0,
+            "the clamped step must still deliver latent cooling"
+        );
+        let port_total = port_sensible
+            + ports.thermal[0].radiant_for_category(ThermalCategory::HvacCooling)
+            + port_latent;
+        let core_total = eq.core_output().flows.thermal_output_w.unwrap();
+        assert!(
+            (port_total - core_total).abs() <= 1.0_f64.max(1e-6 * port_total.abs()),
+            "the floored sensible heat must not distort latent cooling in CoreOutput: \
+             port={port_total}, core={core_total}"
+        );
         #[cfg(feature = "observe")]
         {
             let census = hares_types::clamp_census::take();
@@ -8453,7 +8844,7 @@ mod tests {
             assert_eq!(
                 census.total(),
                 1,
-                "no other clamp fires in this probe, so the census names the net floor alone"
+                "no other clamp fires in this step, so the census names the net floor alone"
             );
         }
     }
