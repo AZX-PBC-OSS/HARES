@@ -782,7 +782,10 @@ Maturin builds against the Python in the active virtualenv. Verify with
   11742.30 kWh and cooling 545.39 to 532.93 kWh. Three manifests stay
   bitwise identical: `der_pv_battery_900s` declares `CFM25` leakage,
   `fleet_same_offset_300s` models no ducts, and `resstock_2025_fleet`
-  is the degraded fleet whose aggregate is unchanged.
+  is the degraded fleet whose aggregate is unchanged. The `cz4a_ashp_hpwh`
+  fixture's pinned per-step diagnostics snapshot
+  (`crates/hares-core/tests/fixtures/diagnostics_cz4a.csv`) is re-captured
+  with the same cause.
 
 - 2026-12-12: window absorbed-inward solar no longer applies the
   inward-flowing fraction `N_i` twice. Standard glazing optics give

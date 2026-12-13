@@ -24,8 +24,11 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   or `<TotalOrToOutside>`, an out-of-range fraction, an unrecognized
   unit, or a `"total"`-only measurement with no paired `"to outside"`
   reading fails closed with a typed error instead of resolving a silent
-  default. Nine golden manifests are re-captured; the movements and the
-  three bitwise-identical manifests are recorded in the numeric log
+  default. Raw equipment duct leakage fractions use the same fail-closed
+  domain, and a degenerate ASHRAE 152 configuration that produces a
+  non-finite DSE returns a typed physics error instead of reporting no
+  distribution loss. Nine golden manifests are re-captured; the movements
+  and the three bitwise-identical manifests are recorded in the numeric log
   under [docs/python.md](docs/python.md).
 
 - Changed: `TanklessWH` now tempers its fixture draw to a `40.6 C` delivery

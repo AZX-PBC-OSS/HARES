@@ -522,16 +522,10 @@ pub fn resolve_duct_dse(config: &EquipmentConfig, ctx: &DuctDseContext) -> crate
             config.name
         ))
     })?;
-    let supply_leak = config
-        .get_f64("duct_supply_leakage_frac")
-        .unwrap_or(0.0)
-        .clamp(0.0, 1.0);
+    let supply_leak = config.get_f64("duct_supply_leakage_frac").unwrap_or(0.0);
     let supply_area = config.get_f64("duct_supply_area_m2").unwrap_or(0.0);
     let supply_r = config.get_f64("duct_supply_r_m2_k_w").unwrap_or(0.0);
-    let return_leak = config
-        .get_f64("duct_return_leakage_frac")
-        .unwrap_or(0.0)
-        .clamp(0.0, 1.0);
+    let return_leak = config.get_f64("duct_return_leakage_frac").unwrap_or(0.0);
     let return_area = config.get_f64("duct_return_area_m2").unwrap_or(0.0);
     let return_r = config.get_f64("duct_return_r_m2_k_w").unwrap_or(0.0);
 
@@ -1003,11 +997,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn zero_explicit_leakage_defaults_to_zone_type_class() {
-        use std::collections::HashMap;
-
-        let ctx = DuctDseContext {
+    fn duct_dse_context() -> DuctDseContext {
+        DuctDseContext {
             is_heating: true,
             capacity_w: 12_000.0,
             fan_flow_m3_s: 0.5,
@@ -1015,57 +1006,92 @@ mod tests {
             capacity_low_w: None,
             fan_flow_low_m3_s: None,
             is_heat_pump: false,
-        };
+        }
+    }
 
-        let make_config = |zone_type: &str| -> EquipmentConfig {
-            EquipmentConfig::with_payload(
-                "test".to_string(),
-                "Gas Furnace".to_string(),
-                ConfigPayload::Raw {
-                    data: HashMap::from([
-                        (
-                            "duct_zone_type".to_string(),
-                            ConfigValue::Text(zone_type.to_string()),
-                        ),
-                        ("duct_latitude_deg".to_string(), ConfigValue::Float(40.0)),
-                        ("duct_longitude_deg".to_string(), ConfigValue::Float(-105.0)),
-                        (
-                            "duct_house_volume_m3".to_string(),
-                            ConfigValue::Float(400.0),
-                        ),
-                        (
-                            "duct_supply_leakage_frac".to_string(),
-                            ConfigValue::Float(0.0),
-                        ),
-                        (
-                            "duct_return_leakage_frac".to_string(),
-                            ConfigValue::Float(0.0),
-                        ),
-                        ("duct_supply_area_m2".to_string(), ConfigValue::Float(20.0)),
-                        ("duct_supply_r_m2_k_w".to_string(), ConfigValue::Float(0.5)),
-                        ("duct_return_area_m2".to_string(), ConfigValue::Float(12.0)),
-                        ("duct_return_r_m2_k_w".to_string(), ConfigValue::Float(0.5)),
-                    ]),
-                },
-            )
-        };
+    fn raw_duct_config(zone_type: &str, supply_leak: f64, return_leak: f64) -> EquipmentConfig {
+        EquipmentConfig::with_payload(
+            "test".to_string(),
+            "Gas Furnace".to_string(),
+            ConfigPayload::Raw {
+                data: std::collections::HashMap::from([
+                    (
+                        "duct_zone_type".to_string(),
+                        ConfigValue::Text(zone_type.to_string()),
+                    ),
+                    ("duct_latitude_deg".to_string(), ConfigValue::Float(40.0)),
+                    ("duct_longitude_deg".to_string(), ConfigValue::Float(-105.0)),
+                    (
+                        "duct_house_volume_m3".to_string(),
+                        ConfigValue::Float(400.0),
+                    ),
+                    (
+                        "duct_supply_leakage_frac".to_string(),
+                        ConfigValue::Float(supply_leak),
+                    ),
+                    (
+                        "duct_return_leakage_frac".to_string(),
+                        ConfigValue::Float(return_leak),
+                    ),
+                    ("duct_supply_area_m2".to_string(), ConfigValue::Float(20.0)),
+                    ("duct_supply_r_m2_k_w".to_string(), ConfigValue::Float(0.5)),
+                    ("duct_return_area_m2".to_string(), ConfigValue::Float(12.0)),
+                    ("duct_return_r_m2_k_w".to_string(), ConfigValue::Float(0.5)),
+                ]),
+            },
+        )
+    }
 
-        let attic_dse = resolve_duct_dse(&make_config("attic_unvented"), &ctx).unwrap();
-        let basement_dse = resolve_duct_dse(&make_config("unins_basement"), &ctx).unwrap();
+    #[test]
+    fn zero_explicit_leakage_defaults_to_zone_type_class() {
+        let attic_dse = resolve_duct_dse(
+            &raw_duct_config("attic_unvented", 0.0, 0.0),
+            &duct_dse_context(),
+        )
+        .unwrap();
+        let basement_dse = resolve_duct_dse(
+            &raw_duct_config("unins_basement", 0.0, 0.0),
+            &duct_dse_context(),
+        )
+        .unwrap();
 
         assert!(
             attic_dse < basement_dse,
-            "attic DSE ({attic_dse}) must be < basement DSE ({basement_dse}) — \
+            "attic DSE ({attic_dse}) must be < basement DSE ({basement_dse}): \
              attic defaults to Unsealed (more leakage), basement to WellSealed (less leakage)"
         );
         assert!(
             (0.0..1.0).contains(&attic_dse),
-            "attic DSE {attic_dse} must be in (0,1) — class-default leakage must not be zero"
+            "attic DSE {attic_dse} must be in (0,1): class-default leakage must not be zero"
         );
         assert!(
             (0.0..1.0).contains(&basement_dse),
-            "basement DSE {basement_dse} must be in (0,1) — class-default leakage must not be zero"
+            "basement DSE {basement_dse} must be in (0,1): class-default leakage must not be zero"
         );
+    }
+
+    #[test]
+    fn raw_duct_leakage_outside_fraction_domain_is_rejected() {
+        for (label, supply, return_leak, invalid_value) in [
+            ("supply above one", 1.5, 0.05, "1.5"),
+            ("return above one", 0.08, 1.5, "1.5"),
+            ("supply below zero", -0.1, 0.05, "-0.1"),
+            ("return below zero", 0.08, -0.1, "-0.1"),
+        ] {
+            let err = resolve_duct_dse(
+                &raw_duct_config("attic_unvented", supply, return_leak),
+                &duct_dse_context(),
+            )
+            .expect_err("out-of-range raw leakage must not be clamped into a valid DSE");
+            assert!(
+                matches!(err, hares_types::HaresError::Physics(_)),
+                "{label}: expected a typed physics error, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains(invalid_value),
+                "{label}: the error must retain the rejected input, got {err}"
+            );
+        }
     }
 
     /// Duct parameters with no conditioned volume are an error naming the
@@ -1074,15 +1100,6 @@ mod tests {
     fn duct_dse_without_a_house_volume_errors() {
         use std::collections::HashMap;
 
-        let ctx = DuctDseContext {
-            is_heating: true,
-            capacity_w: 12_000.0,
-            fan_flow_m3_s: 0.5,
-            n_speeds: 1,
-            capacity_low_w: None,
-            fan_flow_low_m3_s: None,
-            is_heat_pump: false,
-        };
         let config = EquipmentConfig::with_payload(
             "Unhoused".to_string(),
             "Gas Furnace".to_string(),
@@ -1097,7 +1114,8 @@ mod tests {
                 ]),
             },
         );
-        let err = resolve_duct_dse(&config, &ctx).expect_err("no house volume must fail");
+        let err =
+            resolve_duct_dse(&config, &duct_dse_context()).expect_err("no house volume must fail");
         assert!(
             err.to_string().contains("Unhoused")
                 && err.to_string().contains("duct_house_volume_m3"),

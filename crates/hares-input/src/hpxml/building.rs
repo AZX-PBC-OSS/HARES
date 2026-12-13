@@ -1,7 +1,6 @@
 //! HPXML building envelope and geometry parsing.
 
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
@@ -3969,10 +3968,9 @@ fn parse_air_distribution_leakage(air_dist: &XmlNode) -> Result<DuctLeakageMaps,
         fraction_by_type: HashMap::new(),
         cfm25_by_type: HashMap::new(),
     };
-    // Duct types with a stored 'to outside' measurement, and the measurement
-    // id of each 'total' audit record awaiting its paired 'to outside'.
-    let mut saw_to_outside: HashSet<String> = HashSet::new();
-    let mut saw_total_only: HashMap<String, String> = HashMap::new();
+    // The measurement id of each 'total' audit record. The final leakage maps
+    // determine whether a matching 'to outside' measurement was present.
+    let mut total_measurements: HashMap<String, String> = HashMap::new();
     for meas in &measurements {
         let dtype = meas
             .first_descendant(&DUCT_TYPE)
@@ -4005,7 +4003,7 @@ fn parse_air_distribution_leakage(air_dist: &XmlNode) -> Result<DuctLeakageMaps,
                     "DuctLeakageMeasurement is a 'total' audit record; HARES models \
                      'to outside' duct leakage and ignores the 'total' measurement"
                 );
-                saw_total_only.insert(dtype, meas_id);
+                total_measurements.insert(dtype, meas_id);
                 continue;
             }
             other => {
@@ -4060,7 +4058,6 @@ fn parse_air_distribution_leakage(air_dist: &XmlNode) -> Result<DuctLeakageMaps,
                 }
                 leakage.fraction_by_type.insert(dtype.clone(), fraction);
                 leakage.cfm25_by_type.remove(&dtype);
-                saw_to_outside.insert(dtype);
             }
             "cfm25" => {
                 if !(value.is_finite() && value >= 0.0) {
@@ -4084,7 +4081,6 @@ fn parse_air_distribution_leakage(air_dist: &XmlNode) -> Result<DuctLeakageMaps,
                 }
                 leakage.cfm25_by_type.insert(dtype.clone(), value);
                 leakage.fraction_by_type.remove(&dtype);
-                saw_to_outside.insert(dtype);
             }
             _ => {
                 return Err(HpxmlError::UnrecognisedUnit {
@@ -4101,8 +4097,10 @@ fn parse_air_distribution_leakage(air_dist: &XmlNode) -> Result<DuctLeakageMaps,
 
     // A 'total'-only measurement must fail closed: silently falling back to
     // the zone's default leakage class would understate the duct losses.
-    for (dtype, meas_id) in saw_total_only {
-        if !saw_to_outside.contains(&dtype) {
+    for (dtype, meas_id) in total_measurements {
+        if !leakage.fraction_by_type.contains_key(&dtype)
+            && !leakage.cfm25_by_type.contains_key(&dtype)
+        {
             return Err(HpxmlError::InvalidField {
                 path: "DuctLeakageMeasurement/DuctLeakage/TotalOrToOutside",
                 system_kind: "AirDistribution",
