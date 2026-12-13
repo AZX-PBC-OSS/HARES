@@ -783,7 +783,8 @@ Maturin builds against the Python in the active virtualenv. Verify with
   11378.72 kWh and cooling 671.54 to 675.48 kWh. Three manifests stay
   bitwise identical: `der_pv_battery_900s` declares `CFM25` leakage,
   `fleet_same_offset_300s` models no ducts, and `resstock_2025_fleet`
-  is the degraded fleet whose aggregate is unchanged. The `cz4a_ashp_hpwh`
+  has only one ok home (which has no ducts) while its ducted home is
+  degraded, so no ducted home reaches the fleet aggregate. The `cz4a_ashp_hpwh`
   fixture's pinned per-step diagnostics snapshot
   (`crates/hares-core/tests/fixtures/diagnostics_cz4a.csv`) is re-captured
   with the same cause.

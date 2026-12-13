@@ -324,9 +324,8 @@ pub fn validate_building_ranges(building: &Building) -> ValidationReport {
                 format!("must be in [20, 1000] m^2, got {area_m2:.3}"),
             ));
         }
-        // Programmatic `Building` callers (the Python API and manual
-        // construction) bypass the HPXML parser's fail-closed duct-leakage
-        // checks, so validate the same domain here.
+        // Validate `Building` duct-leakage domains when `validate_building_ranges`
+        // is called on a `Building` (matching the HPXML parser's bounds).
         for duct in &zone.duct_systems {
             if let Some(frac) = duct.leakage_fraction
                 && !(frac.is_finite() && (0.0..1.0).contains(&frac))
@@ -1063,15 +1062,14 @@ mod tests {
         );
     }
 
-    /// Programmatic `Building` callers bypass the parser's fail-closed duct
-    /// leakage checks, so `validate_building_ranges` must reject out-of-range
-    /// values on `zone.duct_systems`.
+    /// `validate_building_ranges` rejects out-of-range and non-finite
+    /// duct-leakage values on `zone.duct_systems`.
     #[test]
-    fn duct_leakage_range_validation_covers_programmatic_buildings() {
+    fn validate_building_ranges_checks_duct_leakage_bounds() {
         use crate::hpxml::building::{DuctLocation, DuctSystem, DuctType};
 
         let duct = |leakage_fraction: Option<f64>, leakage_cfm25: Option<f64>| DuctSystem {
-            id: "programmatic".to_string(),
+            id: "duct-1".to_string(),
             leakage_fraction,
             leakage_cfm25,
             insulation_r_value_m2_k_w: Some(0.5),
@@ -1108,7 +1106,7 @@ mod tests {
         let report = validate_building_ranges(&building);
         assert!(
             !report.errors.iter().any(|e| e.field == "DuctLeakage"),
-            "valid programmatic duct leakage must not be reported, got {:?}",
+            "valid duct leakage must not be reported, got {:?}",
             report.errors
         );
     }

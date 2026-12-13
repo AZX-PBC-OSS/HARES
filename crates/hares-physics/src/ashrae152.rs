@@ -806,28 +806,48 @@ pub fn calculate_dse(input: &DuctDseInput) -> Result<f64, HaresError> {
     // ------------------------------------------------------------------
     // 8. Resolve leakage fractions from leakage class when specified
     // ------------------------------------------------------------------
+    // Direct leakage fractions follow the HPXML [0, 1) domain; class-derived
+    // conversions may clamp to 1.0 and remain in [0, 1].
     let resolved_supply_leakage_frac = match input.supply_leakage_class {
-        Some(lc) => lc.to_leakage_fraction(supply_area_ft2, fan_flow_cfm),
-        None => input.supply_leakage_frac,
+        Some(lc) => {
+            let frac = lc.to_leakage_fraction(supply_area_ft2, fan_flow_cfm);
+            if !(0.0..=1.0).contains(&frac) {
+                return Err(HaresError::Physics(format!(
+                    "resolved supply leakage fraction must be in [0, 1], got {frac}"
+                )));
+            }
+            frac
+        }
+        None => {
+            if !(0.0..1.0).contains(&input.supply_leakage_frac) {
+                return Err(HaresError::Physics(format!(
+                    "supply leakage fraction must be in [0, 1), got {}",
+                    input.supply_leakage_frac
+                )));
+            }
+            input.supply_leakage_frac
+        }
     };
     let resolved_return_leakage_frac = match input.return_leakage_class {
-        Some(lc) => lc.to_leakage_fraction(return_area_ft2, fan_flow_cfm),
-        None => input.return_leakage_frac,
+        Some(lc) => {
+            let frac = lc.to_leakage_fraction(return_area_ft2, fan_flow_cfm);
+            if !(0.0..=1.0).contains(&frac) {
+                return Err(HaresError::Physics(format!(
+                    "resolved return leakage fraction must be in [0, 1], got {frac}"
+                )));
+            }
+            frac
+        }
+        None => {
+            if !(0.0..1.0).contains(&input.return_leakage_frac) {
+                return Err(HaresError::Physics(format!(
+                    "return leakage fraction must be in [0, 1), got {}",
+                    input.return_leakage_frac
+                )));
+            }
+            input.return_leakage_frac
+        }
     };
-
-    // ASHRAE 152-2014 §5: resolved leakage fractions must be in [0, 1].
-    // The fractions are user input (directly, or resolved from a leakage
-    // class), so a violation is a typed error in every build profile.
-    if !(0.0..=1.0).contains(&resolved_supply_leakage_frac) {
-        return Err(HaresError::Physics(format!(
-            "resolved supply leakage fraction must be in [0, 1], got {resolved_supply_leakage_frac}"
-        )));
-    }
-    if !(0.0..=1.0).contains(&resolved_return_leakage_frac) {
-        return Err(HaresError::Physics(format!(
-            "resolved return leakage fraction must be in [0, 1], got {resolved_return_leakage_frac}"
-        )));
-    }
 
     #[cfg(feature = "observe")]
     {
@@ -1119,14 +1139,17 @@ mod tests {
 
     #[test]
     fn degenerate_dse_is_a_typed_error_not_no_loss() {
-        let input = DuctDseInput {
-            supply_leakage_frac: 1.0,
+        let class_saturated = DuctDseInput {
+            supply_leakage_class: Some(DuctLeakageClass::Unsealed),
+            supply_area_m2: 1_000.0,
+            fan_flow_m3_s: 0.001,
             ..representative_heating_input()
         };
-        let err = calculate_dse(&input).expect_err("full-flow leakage must not report no loss");
+        let err = calculate_dse(&class_saturated)
+            .expect_err("class-derived full-flow leakage must not report no loss");
         assert!(
-            matches!(err, HaresError::Physics(_)),
-            "expected a typed physics error, got {err:?}"
+            matches!(err, HaresError::Physics(_)) && err.to_string().contains("non-finite"),
+            "expected a non-finite typed physics error, got {err:?}"
         );
     }
 

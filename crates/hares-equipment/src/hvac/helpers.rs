@@ -1073,10 +1073,14 @@ mod tests {
     #[test]
     fn raw_duct_leakage_outside_fraction_domain_is_rejected() {
         for (label, supply, return_leak, invalid_value) in [
+            ("supply at one", 1.0, 0.05, "1"),
+            ("return at one", 0.08, 1.0, "1"),
             ("supply above one", 1.5, 0.05, "1.5"),
             ("return above one", 0.08, 1.5, "1.5"),
             ("supply below zero", -0.1, 0.05, "-0.1"),
             ("return below zero", 0.08, -0.1, "-0.1"),
+            ("supply NaN", f64::NAN, 0.05, "NaN"),
+            ("return NaN", 0.08, f64::NAN, "NaN"),
         ] {
             let err = resolve_duct_dse(
                 &raw_duct_config("attic_unvented", supply, return_leak),

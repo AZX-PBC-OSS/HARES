@@ -1,6 +1,6 @@
 //! HPXML building envelope and geometry parsing.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
 
@@ -3968,9 +3968,9 @@ fn parse_air_distribution_leakage(air_dist: &XmlNode) -> Result<DuctLeakageMaps,
         fraction_by_type: HashMap::new(),
         cfm25_by_type: HashMap::new(),
     };
-    // The measurement id of each 'total' audit record. The final leakage maps
-    // determine whether a matching 'to outside' measurement was present.
-    let mut total_measurements: HashMap<String, String> = HashMap::new();
+    // The measurement id of each 'total' audit record. A BTreeMap keeps error
+    // reporting deterministic when multiple duct types are total-only.
+    let mut total_measurements: BTreeMap<String, String> = BTreeMap::new();
     for meas in &measurements {
         let dtype = meas
             .first_descendant(&DUCT_TYPE)
