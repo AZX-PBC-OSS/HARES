@@ -17,6 +17,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Duration};
 
 use hares_input::defaults::DefaultsStore;
+use hares_input::hpxml::DuctLocation;
 use hares_input::hpxml::HpxmlError;
 use hares_input::hpxml::ZoneType;
 use hares_input::hpxml::building::parse_building;
@@ -3998,6 +3999,29 @@ fn missing_conditioned_volume_takes_the_os_hpxml_default() {
         "the default must be a warning, got {:?}",
         building.parse_warnings
     );
+    // Ducts1 and Ducts2 declare no DuctLocation and no legacy Location. Each
+    // is excluded with one warning in document order, and no zone is
+    // fabricated to host it.
+    let omitted: Vec<&str> = building
+        .parse_warnings
+        .iter()
+        .filter(|w| w.message.starts_with("duct '"))
+        .map(|w| w.message.as_str())
+        .collect();
+    assert_eq!(
+        omitted.len(),
+        2,
+        "one omitted-location warning per duct: {omitted:?}"
+    );
+    assert!(omitted[0].contains("Ducts1") && omitted[0].contains("omits DuctLocation"));
+    assert!(omitted[1].contains("Ducts2") && omitted[1].contains("omits DuctLocation"));
+    assert!(
+        building
+            .zones
+            .iter()
+            .all(|zone| zone.duct_systems.is_empty()),
+        "an omitted location must not fabricate a zone"
+    );
 }
 
 /// A constant setpoint with a daily setback or setup takes it for
@@ -4123,6 +4147,194 @@ fn missing_foundations_group_is_a_structured_warning() {
         .find(|w| w.message.contains("no <Foundations> group"))
         .expect("the missing-<Foundations> warning must be a structured parse warning");
     assert_eq!(warning.source.as_ref(), "hpxml");
+}
+
+// ===========================================================================
+// HPXML DuctLocation routing through real fixtures
+// ===========================================================================
+
+fn parse_ochre_sample(sample: &str) -> hares_input::Building {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/hpxml/ochre_samples")
+        .join(sample);
+    parse_hpxml(&path).unwrap_or_else(|e| panic!("{sample} should parse: {e:?}"))
+}
+
+/// `living space` is HPXML's standard label for ducts in the conditioned
+/// space. They attach to the conditioned zone with no duct warning, so they
+/// are not routed to a fabricated zone and silently dropped.
+#[test]
+fn multifamily_living_space_ducts_attach_to_the_conditioned_zone() {
+    let building = parse_ochre_sample("base-bldgtype-multifamily.xml");
+    let conditioned = building
+        .zones
+        .iter()
+        .find(|zone| zone.zone_type == ZoneType::Conditioned)
+        .expect("conditioned zone");
+    assert_eq!(conditioned.duct_systems.len(), 2, "Ducts1 and Ducts2");
+    assert!(
+        conditioned
+            .duct_systems
+            .iter()
+            .all(|duct| duct.location == DuctLocation::InsideConditionedSpace),
+        "living-space ducts must be inside conditioned space"
+    );
+    assert!(
+        !building
+            .parse_warnings
+            .iter()
+            .any(|w| w.message.starts_with("duct '")),
+        "a conditioned-space duct needs no warning, got {:?}",
+        building.parse_warnings
+    );
+}
+
+/// `under slab` is a valid HPXML location with no modeled thermal zone: the
+/// parser warns once per duct in document order and fabricates no zone.
+#[test]
+fn dehumidifier_under_slab_ducts_warn_in_document_order() {
+    let building = parse_ochre_sample("base-appliances-dehumidifier.xml");
+    assert!(
+        building
+            .zones
+            .iter()
+            .all(|zone| zone.duct_systems.is_empty()),
+        "no zone may host an under-slab duct"
+    );
+    let warnings: Vec<&str> = building
+        .parse_warnings
+        .iter()
+        .filter(|w| w.message.starts_with("duct '"))
+        .map(|w| w.message.as_str())
+        .collect();
+    assert_eq!(warnings.len(), 2, "one warning per duct: {warnings:?}");
+    assert!(
+        warnings[0].contains("Ducts1") && warnings[0].contains("under slab"),
+        "first warning: {}",
+        warnings[0]
+    );
+    assert!(
+        warnings[1].contains("Ducts2") && warnings[1].contains("under slab"),
+        "second warning: {}",
+        warnings[1]
+    );
+    assert!(
+        building
+            .parse_warnings
+            .iter()
+            .filter(|w| w.message.starts_with("duct '"))
+            .all(|w| w.source.as_ref() == "hpxml"),
+        "duct warnings must name the hpxml producer"
+    );
+}
+
+/// A conditioned-space or nonthermal duct fixture resolves with no fabricated
+/// duct zone: `duct_zone_id` is absent from both ducted HVAC equipment specs.
+#[test]
+fn conditioned_and_nonthermal_duct_fixtures_resolve_with_no_duct_zone() {
+    for sample in [
+        "base-bldgtype-multifamily.xml",
+        "base-appliances-dehumidifier.xml",
+    ] {
+        let building = parse_ochre_sample(sample);
+        let specs = resolve_equipment(
+            &building,
+            building.climate_zone_iecc.as_deref(),
+            None,
+            &DefaultsStore::empty(),
+            None,
+            &mut Vec::new(),
+        )
+        .unwrap_or_else(|e| panic!("{sample} must resolve: {e:?}"));
+        for equipment in ["Gas Furnace", "Air Conditioner"] {
+            let spec = specs
+                .iter()
+                .find(|spec| spec.name == equipment)
+                .unwrap_or_else(|| panic!("{sample}: {equipment} must resolve"));
+            assert!(
+                !spec.parameters.contains_key("duct_zone_id"),
+                "{sample}: {equipment} must not carry a fabricated duct zone"
+            );
+        }
+    }
+}
+
+/// The unconditioned-basement fixture's ducts deposit their ASHRAE 152 DSE
+/// losses into the foundation zone. Before the fix `basement - unconditioned`
+/// was misread as conditioned, so the DSE was silently dropped.
+#[test]
+fn unconditioned_basement_ducts_resolve_to_the_foundation_dse_zone() {
+    use hares_equipment::hvac::cooling_config::CentralAirConditionerConfig;
+    use hares_equipment::hvac::heating_config::GasFurnaceConfig;
+
+    // The fixture declares no site coordinates; the DSE needs them.
+    let building = parse_edited_sample("base-foundation-unconditioned-basement.xml", |xml| {
+        xml.replacen(
+            "<SiteType>suburban</SiteType>",
+            "<SiteType>suburban</SiteType><Latitude>40.0</Latitude>\
+             <Longitude>-105.0</Longitude>",
+            1,
+        )
+    });
+    let specs = resolve_equipment(
+        &building,
+        building.climate_zone_iecc.as_deref(),
+        None,
+        &DefaultsStore::empty(),
+        None,
+        &mut Vec::new(),
+    )
+    .expect("the unconditioned-basement fixture must resolve");
+
+    // Zones sort conditioned, attic, foundation, so the foundation is zone 3.
+    let furnace = specs
+        .iter()
+        .find(|spec| spec.name == "Gas Furnace")
+        .expect("the fixture's gas furnace must resolve");
+    let furnace_cfg: GasFurnaceConfig = furnace
+        .typed_config
+        .as_ref()
+        .expect("the gas furnace must carry a typed config")
+        .typed()
+        .expect("the gas furnace typed config must deserialize");
+    assert_eq!(
+        furnace_cfg.ducts.duct_zone_id,
+        Some(3),
+        "conditioned=1, attic=2, foundation=3"
+    );
+    assert_eq!(
+        furnace
+            .parameters
+            .get("duct_zone_type")
+            .and_then(|v| v.as_str()),
+        Some("basement_ins_ceiling")
+    );
+    let dse_heat = furnace_cfg.ducts.dse_heat.expect("heating DSE");
+    assert!(
+        dse_heat.is_finite() && dse_heat > 0.0 && dse_heat < 1.0,
+        "dse_heat={dse_heat}"
+    );
+
+    let ac = specs
+        .iter()
+        .find(|spec| spec.name == "Air Conditioner")
+        .expect("the fixture's central AC must resolve");
+    let ac_cfg: CentralAirConditionerConfig = ac
+        .typed_config
+        .as_ref()
+        .expect("the central AC must carry a typed config")
+        .typed()
+        .expect("the central AC typed config must deserialize");
+    assert_eq!(ac_cfg.duct.duct_zone_id, Some(3));
+    assert_eq!(
+        ac.parameters.get("duct_zone_type").and_then(|v| v.as_str()),
+        Some("basement_ins_ceiling")
+    );
+    let dse_cool = ac_cfg.duct.dse_cool.expect("cooling DSE");
+    assert!(
+        dse_cool.is_finite() && dse_cool > 0.0 && dse_cool < 1.0,
+        "dse_cool={dse_cool}"
+    );
 }
 
 #[test]

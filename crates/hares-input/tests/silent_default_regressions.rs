@@ -627,7 +627,7 @@ const DUCTED_FURNACE_SYSTEMS: &str = r#"<Systems>
             <DuctType>supply</DuctType>
             <DuctInsulationRValue units="hr-ft2-F/BTU">6</DuctInsulationRValue>
             <DuctSurfaceArea units="ft2">150</DuctSurfaceArea>
-            <DuctLocation>attic vented</DuctLocation>
+            <DuctLocation>attic - vented</DuctLocation>
           </Ducts>
         </AirDistribution>
       </DistributionSystemType>
@@ -658,27 +658,52 @@ fn ducts_outside_conditioned_space_require_site_latitude() {
 
 #[test]
 fn ducts_outside_conditioned_space_resolve_when_site_data_present() {
-    // `wrap_systems` includes Latitude, Longitude, and ConditionedBuildingVolume.
-    let xml = wrap_systems(DUCTED_FURNACE_SYSTEMS);
+    // `wrap_systems` includes Latitude, Longitude, and ConditionedBuildingVolume
+    // but declares no attic. Add one for this fixture alone so the attic duct
+    // has a zone to attach to; the shared wrapper stays unchanged for the
+    // tests that do not exercise attic routing.
+    let xml = wrap_systems(DUCTED_FURNACE_SYSTEMS).replace(
+        "<Enclosure><Walls /></Enclosure>",
+        "<Enclosure><Walls /><Attics><Attic><FloorArea units=\"ft2\">500</FloorArea>\
+         </Attic></Attics></Enclosure>",
+    );
     let specs = resolve(&xml).expect("ducted furnace should resolve with full site data");
     let furnace = specs
         .iter()
         .find(|s| s.name == "Gas Furnace")
         .expect("Gas Furnace spec must be present");
-    // The happy path here is that `resolve_equipment` returns Ok -- the
-    // absence of a lat/lon MissingField is the contract. When the attic
-    // zone plumbing produces a valid `duct_zone_id`, `duct_latitude_deg`
-    // is also injected; verify that compound behaviour when available.
-    if furnace.parameters.contains_key("duct_zone_id") {
-        assert!(
-            furnace.parameters.contains_key("duct_latitude_deg"),
-            "duct_latitude_deg must accompany duct_zone_id"
-        );
-        assert!(
-            furnace.parameters.contains_key("duct_longitude_deg"),
-            "duct_longitude_deg must accompany duct_zone_id"
-        );
-    }
+    // The attic is the second zone after the conditioned zone, so the duct
+    // resolves to zone id 2 with the vented-attic ASHRAE 152 model and the
+    // fixture's site coordinates.
+    assert_eq!(
+        furnace
+            .parameters
+            .get("duct_zone_id")
+            .and_then(|v| v.as_u64()),
+        Some(2),
+        "the attic duct must deposit its losses in the attic zone"
+    );
+    assert_eq!(
+        furnace
+            .parameters
+            .get("duct_zone_type")
+            .and_then(|v| v.as_str()),
+        Some("attic_vented"),
+    );
+    assert_eq!(
+        furnace
+            .parameters
+            .get("duct_latitude_deg")
+            .and_then(|v| v.as_f64()),
+        Some(40.0),
+    );
+    assert_eq!(
+        furnace
+            .parameters
+            .get("duct_longitude_deg")
+            .and_then(|v| v.as_f64()),
+        Some(-105.0),
+    );
 }
 
 // --- Ticket 085: missing HeatingCapacity triggers autosizing flag, not silent drop -----
