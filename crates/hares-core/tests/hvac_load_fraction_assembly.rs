@@ -234,12 +234,13 @@ fn fraction_load_served_override_scales_the_assembled_heater() {
 }
 
 /// A July step built from a partial `FractionCoolLoadServed` draws the
-/// fraction of the electricity the same step draws at 1.0: the HPXML
-/// cooling fraction reaches the assembled air conditioner's meter. The
-/// zone delivery is not scaled (the cooling-side asymmetry), so the two
-/// dwellings share a zone trajectory and the meter ratio is the fraction.
+/// fraction of both the electricity and the served cooling the same step
+/// delivers at 1.0 (First-Law conservation): the HPXML cooling fraction
+/// reaches every extensive surface of the assembled air conditioner. The two
+/// dwellings start from the same state, so at the first cooling step the
+/// zone trajectories still agree and both ratios are the fraction.
 #[test]
-fn partial_hpxml_cooling_fraction_scales_the_assembled_air_conditioner_meter() {
+fn partial_hpxml_cooling_fraction_scales_the_assembled_air_conditioner() {
     let (_full_dir, full_path) = home_with_cooling_fraction("1.0");
     let (_partial_dir, partial_path) = home_with_cooling_fraction("0.5");
 
@@ -248,9 +249,6 @@ fn partial_hpxml_cooling_fraction_scales_the_assembled_air_conditioner_meter() {
     let mut partial = Dwelling::from_config(config(&partial_path, 7, 28, 0, 24, None))
         .expect("the partial-fraction dwelling builds");
 
-    // The cooling fraction leaves the zone trajectory untouched (the
-    // cooling-side asymmetry), so the two dwellings stay in sync and the
-    // meter ratio at any cooling step is the fraction.
     for _ in 0..24 {
         full.step().expect("the full-fraction dwelling steps");
         partial.step().expect("the partial-fraction dwelling steps");
@@ -258,11 +256,25 @@ fn partial_hpxml_cooling_fraction_scales_the_assembled_air_conditioner_meter() {
         if full_electric == 0.0 {
             continue;
         }
-        let ratio = electric_w(&partial, "Air Conditioner") / full_electric;
+        // The first cooling step: the two dwellings share the zone state, so
+        // the served cooling ratio is the fraction too.
+        let electric_ratio = electric_w(&partial, "Air Conditioner") / full_electric;
         assert!(
-            (ratio - 0.5).abs() < 1e-6,
+            (electric_ratio - 0.5).abs() < 1e-6,
             "the 0.5 HPXML cooling fraction must halve the assembled air conditioner's meter: \
-             full={full_electric}, ratio={ratio}"
+             full={full_electric}, ratio={electric_ratio}"
+        );
+        let full_thermal = thermal_output_w(&full, "Air Conditioner");
+        let partial_thermal = thermal_output_w(&partial, "Air Conditioner");
+        assert!(
+            full_thermal < 0.0,
+            "the full-fraction air conditioner must deliver cooling at its first cooling step"
+        );
+        let thermal_ratio = partial_thermal / full_thermal;
+        assert!(
+            (thermal_ratio - 0.5).abs() < 1e-6,
+            "the 0.5 HPXML cooling fraction must halve the assembled air conditioner's served \
+             cooling: full={full_thermal}, partial={partial_thermal}, ratio={thermal_ratio}"
         );
         return;
     }

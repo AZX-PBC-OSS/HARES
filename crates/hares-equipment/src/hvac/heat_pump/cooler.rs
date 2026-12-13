@@ -643,11 +643,14 @@ impl Equipment for GshpCooler {
         // Eskilson's convention). Q_condenser = cooling_output + compressor_power.
         let dt_s = dt.as_secs_f64();
         let (coil_sens_w, coil_lat_w) = self.inner.coil_cooling_w();
-        // Gross compressor power in W (pre-`space_fraction`) to match the
-        // gross coil values above; COMPRESSOR_KW telemetry is scaled by
-        // space_fraction.
-        let compressor_w = self.inner.core.last_compressor_w;
-        let borehole_heat_w = coil_sens_w + coil_lat_w + compressor_w;
+        let sf = self.inner.core.hvac.config.space_fraction;
+        // The borehole balance is the heat the condenser rejects: the served
+        // coil cooling plus the served compressor draw. The coil values are
+        // already served (bus-availability and space-fraction scaled);
+        // `last_compressor_w` is post-voltage and post-availability but
+        // pre-space-fraction, so scale it once by `sf` here.
+        let served_compressor_w = self.inner.core.last_compressor_w * sf;
+        let borehole_heat_w = coil_sens_w + coil_lat_w + served_compressor_w;
         self.inner
             .core
             .source_temp
@@ -659,7 +662,6 @@ impl Equipment for GshpCooler {
         // compressor/fan/crankcase (the GSHP heater likewise applies
         // space_fraction to its combined electric_w, pump included).
         let compressor_ran = self.inner.core.last_cooling_rtf > 0.0;
-        let sf = self.inner.core.hvac.config.space_fraction;
         let pump_nominal_w = if compressor_ran {
             hares_physics::pump::compute_ground_loop_pump_power_w(
                 self.pump_loop_depth_m,
@@ -1260,16 +1262,20 @@ mod tests {
     use hares_types::telemetry_keys as tk;
     use hares_types::{
         ControlCapabilities, ControlSignal, EndUse, EnvironmentState, ExecutionStage, FuelType,
-        GridState, PortSlots, ThermalAccumulator, WeatherState, ZoneId, ZoneState,
+        GridState, OperatingMode, PortSlots, ThermalAccumulator, WeatherState, ZoneId, ZoneState,
     };
 
     use super::{
         super::super::super::Equipment, super::super::super::EquipmentConfig, GshpCooler, HpCooler,
         WshpCooler,
     };
+    use crate::EquipmentRegistry;
     use crate::HvacSetpointConfig;
     use crate::config::ConfigPayload;
     use crate::hvac::SpeedControlMode;
+    use crate::hvac::cooling_conservation::{
+        assert_cooling_conserves_first_law, sample_cooling_step,
+    };
 
     fn cooling_env(zone_temp_c: f64, outdoor_c: f64) -> EnvironmentState {
         EnvironmentState {
@@ -2165,12 +2171,12 @@ mod tests {
         );
     }
 
-    /// With a 0.5 cooling load fraction the MSHP cooler's electrical port is
-    /// halved relative to 1.0 while its sensible and latent zone delivery are
-    /// not (D-035: the meter scales, the zone gains do not), the same
-    /// asymmetry the central AC and the room AC carry.
+    /// With a 0.5 cooling load fraction every extensive surface the MSHP
+    /// cooler writes is halved relative to 1.0, so the served cooling matches
+    /// the served meter (First-Law conservation), and the intensive COP is
+    /// unchanged.
     #[test]
-    fn mshp_cooler_electrical_halved_thermal_unscaled_at_half_fraction() {
+    fn mshp_cooler_halves_every_extensive_surface_at_half_fraction() {
         let config_for = |fraction: f64| {
             EquipmentConfig::from_typed(
                 "mshp_fraction".to_string(),
@@ -2228,31 +2234,65 @@ mod tests {
              got sensible={sensible_full:.1} W, latent={latent_full:.1} W"
         );
         assert!(compressor_full > 0.0, "the compressor sub-meter is active");
-        let electric_ratio = electric_half / electric_full.max(1e-9);
-        assert!(
-            (electric_ratio - 0.5).abs() < 1e-6,
-            "load fraction 0.5 halves the MSHP cooler meter: \
-             full={electric_full:.1} W, half={electric_half:.1} W, ratio={electric_ratio:.6}"
-        );
-        let compressor_ratio = compressor_half / compressor_full;
-        assert!(
-            (compressor_ratio - 0.5).abs() < 1e-6,
-            "load fraction 0.5 halves the MSHP cooler compressor sub-meter: \
-             full={compressor_full:.4} kW, half={compressor_half:.4} kW, \
-             ratio={compressor_ratio:.6}"
-        );
-        let sensible_ratio = sensible_half / sensible_full.min(-1e-9);
-        assert!(
-            (sensible_ratio - 1.0).abs() < 1e-6,
-            "load fraction 0.5 leaves the MSHP cooler sensible zone delivery unscaled (D-035): \
-             full={sensible_full:.1} W, half={sensible_half:.1} W, ratio={sensible_ratio:.6}"
-        );
-        let latent_ratio = latent_half / latent_full.min(-1e-9);
-        assert!(
-            (latent_ratio - 1.0).abs() < 1e-6,
-            "load fraction 0.5 leaves the MSHP cooler latent zone delivery unscaled (D-035): \
-             full={latent_full:.1} W, half={latent_half:.1} W, ratio={latent_ratio:.6}"
-        );
+        for (name, full, half) in [
+            ("meter", electric_full, electric_half),
+            ("compressor sub-meter", compressor_full, compressor_half),
+            ("sensible zone delivery", sensible_full, sensible_half),
+            ("latent zone delivery", latent_full, latent_half),
+        ] {
+            let ratio = half / full;
+            assert!(
+                (ratio - 0.5).abs() < 1e-6,
+                "load fraction 0.5 must halve the MSHP cooler {name}: \
+                 full={full}, half={half}, ratio={ratio:.6}"
+            );
+        }
+    }
+
+    /// The heat-pump cooler config at `sf`, for the conservation sweep.
+    fn heat_pump_cooler_at(class: &str, sf: f64) -> EquipmentConfig {
+        let mut cfg = EquipmentConfig::from_typed(
+            class.to_string(),
+            class.to_string(),
+            crate::HeatPumpCoolerConfig {
+                common: crate::HeatPumpCommonConfig {
+                    zone_id: Some(1),
+                    cooling_capacity_w: Some(8_000.0),
+                    cooling_eir: Some(0.33),
+                    fraction_cooling_load_served: Some(sf),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        cfg.zone_capacitance_j_per_k = 7_200_000.0;
+        cfg
+    }
+
+    /// Every extensive surface a heat-pump cooler step writes scales
+    /// linearly with `space_fraction`, and the intensive COP stays
+    /// invariant. The sweep covers the air-source, ground-source and
+    /// water-source coolers; the GSHP borehole balance is verified
+    /// separately by `gshp_cooler_step_records_rejection_across_checkpoint_restore`.
+    #[test]
+    fn heat_pump_cooling_served_extensives_scale_with_space_fraction() {
+        let registry = EquipmentRegistry::new();
+        let environment = cooling_env(28.0, 35.0);
+        for class in ["ASHP Cooler", "GSHP Cooler", "WSHP Cooler"] {
+            let config_for = |sf: f64| heat_pump_cooler_at(class, sf);
+            let reference_cfg = config_for(1.0);
+            let mut reference_eq = registry.create(class, reference_cfg.clone()).unwrap();
+            reference_eq.init(&reference_cfg, &environment).unwrap();
+            let reference = sample_cooling_step(reference_eq.as_mut(), &environment);
+            for sf in [0.0, 0.2, 0.4, 0.6] {
+                let cfg = config_for(sf);
+                let mut eq = registry.create(class, cfg.clone()).unwrap();
+                eq.init(&cfg, &environment).unwrap();
+                let sample = sample_cooling_step(eq.as_mut(), &environment);
+                assert_cooling_conserves_first_law(&reference, &sample, sf, class);
+            }
+        }
     }
 
     // -------------------------------------------------------------------
@@ -2613,8 +2653,8 @@ mod tests {
                     zone_id: Some(1),
                     cooling_capacity_w: Some(8_000.0),
                     cooling_eir: Some(0.33),
-                    // Component telemetry is scaled by the served-space
-                    // fraction, but the borehole needs the unit's gross draw.
+                    // Partial space service: the borehole balance is the
+                    // served coil cooling plus the served compressor draw.
                     fraction_cooling_load_served: Some(0.5),
                     // Four boreholes keep the per-borehole rejection rate
                     // moderate, so the unit keeps running across all steps
@@ -2629,8 +2669,9 @@ mod tests {
         .unwrap();
         // Zone well above the default cooling setpoint so the thermostat
         // issues a cooling call. Off-nominal voltage and partial space service
-        // check that the ground load uses the compressor's actual gross power,
-        // not its reference-voltage draw or its scaled telemetry value.
+        // check that the ground load uses the served coil cooling plus the
+        // served compressor draw (the voltage-scaled, space-fraction-scaled
+        // power), not the gross pre-fraction draw.
         let mut env = cooling_env(28.0, 35.0);
         env.grid.voltage_pu = 0.9;
         let mut eq = GshpCooler::new(cfg.clone());
@@ -2678,7 +2719,7 @@ mod tests {
                  cooling call the borehole would never see a load"
             );
             let ewt = eq.inner.core.source_temp.compute(&env);
-            let expected_heat_w = coil_sens_w + coil_lat_w + compressor_w / 0.5;
+            let expected_heat_w = coil_sens_w + coil_lat_w + compressor_w;
             reference.record_heat_rate(expected_heat_w, 900.0);
             let expected_ewt = reference.compute_entering_water_temp(&env);
             assert!(
@@ -2706,6 +2747,62 @@ mod tests {
                  physically consistent"
             );
         }
+    }
+
+    /// The GSHP cooler's borehole heat rejection scales with `space_fraction`:
+    /// one step's entering-water perturbation from the undisturbed far-field
+    /// temperature is proportional to the recorded heat rate, so a partial
+    /// fraction's perturbation is the fraction times the full-fraction one.
+    #[test]
+    fn gshp_cooler_borehole_heat_rejection_scales_with_space_fraction() {
+        let env = cooling_env(28.0, 35.0);
+        let run = |sf: f64| {
+            let cfg = EquipmentConfig::from_typed(
+                "gshp_fraction".to_string(),
+                "GSHP Cooler".to_string(),
+                crate::HeatPumpCoolerConfig {
+                    common: crate::HeatPumpCommonConfig {
+                        zone_id: Some(1),
+                        cooling_capacity_w: Some(8_000.0),
+                        cooling_eir: Some(0.33),
+                        fraction_cooling_load_served: Some(sf),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let mut eq = GshpCooler::new(cfg.clone());
+            eq.init(&cfg, &env).unwrap();
+            // The undisturbed far-field temperature before any recorded load.
+            let far_field = eq.inner.core.source_temp.compute(&env);
+            assert_eq!(eq.update_control(&env), OperatingMode::Cooling);
+            let mut ports = PortSlots::from_declarations(eq.ports());
+            eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+            (far_field, eq.inner.core.source_temp.compute(&env))
+        };
+
+        let (far_field, after_full) = run(1.0);
+        let perturbation_full = after_full - far_field;
+        assert!(
+            perturbation_full > 0.0,
+            "the full-fraction GSHP step must reject heat to the ground"
+        );
+        for sf in [0.2, 0.4, 0.6] {
+            let (far_field, after) = run(sf);
+            let perturbation = after - far_field;
+            assert!(
+                (perturbation - perturbation_full * sf).abs()
+                    <= 1e-9 * perturbation_full.abs().max(1.0),
+                "sf={sf}: the borehole heat rejection must scale with space_fraction \
+                 (full perturbation={perturbation_full}, got={perturbation})"
+            );
+        }
+        let (far_field, after_zero) = run(0.0);
+        assert_eq!(
+            after_zero, far_field,
+            "a zero fraction must reject no heat to the ground"
+        );
     }
 
     /// D2ACooler (ASHP/air-air cooler) must apply ThermalSetpointDelta by

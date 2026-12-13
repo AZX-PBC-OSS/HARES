@@ -4536,12 +4536,11 @@ fn baseboard_thermal_port_equals_rated_capacity_at_sf1() {
 }
 
 // ---------------------------------------------------------------------------
-// AC load-fraction asymmetry
+// AC load-fraction conservation
 //
-// The air conditioner scales its metered electric draw by `space_fraction`
-// while leaving the sensible and latent gains it writes to the zone unscaled
-// (D-035). These tests pin both sides: the default-fraction baseline and the
-// 0.5 split between the halved meter and the unscaled delivery.
+// The air conditioner scales every extensive surface by `space_fraction`, so
+// the served cooling matches the served meter (First-Law conservation).
+// These tests pin the default-fraction baseline and the 0.5 split.
 // ---------------------------------------------------------------------------
 
 /// At the default load fraction (1.0) the air conditioner's sensible port is
@@ -4617,11 +4616,11 @@ fn ac_sensible_thermal_port_strongly_negative_at_sf1() {
     );
 }
 
-/// With a 0.5 load fraction the air conditioner's electrical port is halved
-/// relative to 1.0 while the sensible thermal port is not (D-035: the meter
-/// scales, the zone gains do not).
+/// With a 0.5 load fraction every extensive surface the air conditioner
+/// writes is halved relative to 1.0, so the served cooling matches the
+/// served meter.
 #[test]
-fn ac_electrical_halved_thermal_unscaled_at_half_sf() {
+fn ac_halves_every_extensive_surface_at_half_sf() {
     let make_ac_cfg = |sf: f64| {
         EquipmentConfig::from_typed(
             "ac".to_string(),
@@ -4712,22 +4711,18 @@ fn ac_electrical_halved_thermal_unscaled_at_half_sf() {
     // Electrical port must be halved — this is the existing correct behavior.
     let elec_ratio = elec_half / elec_full.max(1e-9);
     assert!(
-        (elec_ratio - 0.5).abs() < 0.02,
+        (elec_ratio - 0.5).abs() < 1e-6,
         "electrical port must be halved at sf=0.5 (elec_full={elec_full:.1} W, \
-         elec_half={elec_half:.1} W, ratio={elec_ratio:.4})"
+         elec_half={elec_half:.1} W, ratio={elec_ratio:.6})"
     );
 
-    // Sensible thermal port is NOT halved under the current architecture (matching
-    // OCHRE HVAC.py: "Note: sensible/latent gains to envelope are not updated"
-    // when space_fraction is applied, and add_gains_to_zone() uses unscaled
-    // sensible_gain). If thermal-port scaling by space_fraction is implemented, change ~1.0 to ~0.5.
+    // The sensible thermal port scales with space_fraction too, so the
+    // served cooling matches the served meter (First-Law conservation).
     let sensible_ratio = sens_half / sens_full.min(-1e-9);
     assert!(
-        (sensible_ratio - 1.0).abs() < 0.05,
-        "AC sensible thermal port is NOT scaled by space_fraction in current \
-         architecture (matches OCHRE HVAC.py add_gains_to_zone). \
-         sens_full={sens_full:.1} W, sens_half={sens_half:.1} W, ratio={sensible_ratio:.4}. \
-         If thermal-port scaling by space_fraction is implemented, update this assertion to expect ratio≈0.5."
+        (sensible_ratio - 0.5).abs() < 1e-6,
+        "AC sensible thermal port must scale with space_fraction: \
+         sens_full={sens_full:.1} W, sens_half={sens_half:.1} W, ratio={sensible_ratio:.6}"
     );
 }
 

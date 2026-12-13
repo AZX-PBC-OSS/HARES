@@ -6,6 +6,8 @@ pub mod baseboard;
 pub mod boiler;
 pub(super) mod coil_physics;
 pub mod cooling_config;
+#[cfg(test)]
+pub(crate) mod cooling_conservation;
 pub(super) mod core_config;
 pub mod curve_config;
 pub(super) mod default_curves;
