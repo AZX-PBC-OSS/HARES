@@ -818,17 +818,16 @@ pub struct HeatPumpWaterHeaterConfig {
     pub wall_heat_fraction: Option<f64>,
     pub capacity_biquadratic_coeffs: Option<[f64; 6]>,
     pub cop_biquadratic_coeffs: Option<[f64; 6]>,
-    /// Controls whether the COP biquadratic curve coefficients are already
-    /// normalized for the OCHRE `cop_nominal * curve()` convention.
+    /// Controls whether the COP biquadratic curve output is re-normalised
+    /// against `cop` at the domain midpoint.
     ///
-    /// - `true` (or `None`, the default): HARES computes a `cop_scale` that anchors
-    ///   the curve output to `cop` (typically a UEF-derived rated COP) at the domain
-    ///   midpoint — the existing behaviour.  COP = cop_curve(T_wb, T_tank) * cop_scale.
-    /// - `false`: the curve is treated as a direct multiplier on `cop` with no
-    ///   re-normalisation — matching OCHRE's `cop_nominal * cop_curve()` convention.
-    ///   COP = cop_curve(T_wb, T_tank) * cop.  Set this when providing custom
-    ///   coefficients from EnergyPlus, BEopt, or other tools that follow the OCHRE
-    ///   convention.
+    /// - `false` (or `None`, the default): the curve is a direct multiplier on
+    ///   `cop` with no re-normalisation, matching OCHRE's
+    ///   `cop_nominal * cop_curve()` convention.  COP = cop_curve(T_wb, T_tank) * cop.
+    ///   EnergyPlus, OCHRE, and OS-HPXML COP curves all follow this convention.
+    /// - `true`: HARES computes a `cop_scale` that anchors the active curve
+    ///   output to `cop` (typically a UEF-derived rated COP) at the domain
+    ///   midpoint.  COP = cop_curve(T_wb, T_tank) * cop_scale.
     ///
     /// Source: vendors/OCHRE/ochre/Equipment/WaterHeater.py:637-640.
     #[serde(default, skip_serializing_if = "Option::is_none")]

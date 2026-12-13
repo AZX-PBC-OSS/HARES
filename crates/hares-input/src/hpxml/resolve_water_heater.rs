@@ -490,13 +490,16 @@ pub(super) fn resolve_water_heaters(
                     wall_heat_fraction: Some(hpwh_wall_heat_fraction(&location)),
                     capacity_biquadratic_coeffs: None,
                     cop_biquadratic_coeffs: None,
-                    cop_curve_is_normalized: None,
+                    cop_curve_is_normalized: Some(false),
                     performance_adjustment,
                     zone_type: zone_name.clone(),
                     first_hour_rating_m3,
                     jacket_r_value_m2_k_w,
                     fixture_delivery_temp_c: None,
-                    low_power_hpwh: Some(low_power),
+                    // Keep automatic selection below the low-power class threshold:
+                    // an explicit false here would suppress the UEF 4.8 to 4.9
+                    // cross-fade during equipment initialization.
+                    low_power_hpwh: low_power.then_some(true),
                     uniform_energy_factor: uef,
                 };
                 typed_spec(name.clone(), fuel, cfg, defaults)?
@@ -1420,7 +1423,9 @@ fn try_build_hpwh_config(
         wall_heat_fraction: param_f64(params, "wall_heat_fraction"),
         capacity_biquadratic_coeffs: None,
         cop_biquadratic_coeffs: None,
-        cop_curve_is_normalized: None,
+        cop_curve_is_normalized: params
+            .get("cop_curve_is_normalized")
+            .and_then(Value::as_bool),
         performance_adjustment: param_f64(params, "performance_adjustment"),
         zone_type: param_str(params, "zone_type"),
         first_hour_rating_m3: param_f64(params, "first_hour_rating_m3"),
@@ -3700,6 +3705,113 @@ mod tests {
             Some(18_000.0),
             "an explicit units=\"W\" capacity must not be re-scaled as Btu/h"
         );
+    }
+
+    fn resolve_hpwh_spec_with_uef(uef: f64) -> EquipmentSpec {
+        let xml = format!(
+            r#"
+            <HPXML schemaVersion="4.0" xmlns="http://hpxmlonline.com/2019/10">
+              <Building>
+                <BuildingDetails>
+                  <BuildingSummary>
+                    <BuildingConstruction>
+                      <NumberofBedrooms>3</NumberofBedrooms>
+                    </BuildingConstruction>
+                  </BuildingSummary>
+                  <WaterHeating>
+                    <WaterHeatingSystem>
+                      <SystemIdentifier id="wh1"/>
+                      <FuelType>electricity</FuelType>
+                      <WaterHeaterType>heat pump water heater</WaterHeaterType>
+                      <TankVolume>50</TankVolume>
+                      <HotWaterTemperature>125</HotWaterTemperature>
+                      <UniformEnergyFactor>{uef}</UniformEnergyFactor>
+                    </WaterHeatingSystem>
+                  </WaterHeating>
+                </BuildingDetails>
+              </Building>
+            </HPXML>
+            "#
+        );
+        let root = parse_xml_document(&xml).expect("xml must parse");
+        let building = building_for_test(&root);
+        let mut specs = Vec::new();
+        resolve_water_heaters(
+            &building,
+            building.climate_zone_iecc.as_deref(),
+            &DefaultsStore::empty(),
+            &mut specs,
+            None,
+            &mut Vec::new(),
+        )
+        .expect("water heaters must resolve");
+        specs
+            .into_iter()
+            .find(|s| s.name == "Heat Pump Water Heater")
+            .expect("HPWH spec must be emitted")
+    }
+
+    /// An HPXML-resolved heat pump water heater defaults to direct OCHRE COP
+    /// scaling (`cop_curve_is_normalized: Some(false)`), and the autosize
+    /// rebuild propagates both explicit values instead of dropping them.
+    #[test]
+    fn hpwh_cop_curve_is_normalized_defaults_false_and_survives_rebuild() {
+        let spec = resolve_hpwh_spec_with_uef(3.75);
+        let cfg: HeatPumpWaterHeaterConfig = spec
+            .typed_config
+            .as_ref()
+            .expect("typed config expected")
+            .typed()
+            .expect("typed HeatPumpWaterHeaterConfig");
+        assert_eq!(
+            cfg.cop_curve_is_normalized,
+            Some(false),
+            "resolved HPWHs must default to direct OCHRE COP scaling"
+        );
+        assert_eq!(
+            spec.parameters.get("cop_curve_is_normalized"),
+            Some(&serde_json::Value::Bool(false)),
+            "the resolved spec's parameter bag must carry the direct-scaling \
+             default the autosize rebuild reads"
+        );
+
+        // The autosize rebuild reads the parameter bag, which `typed_spec`
+        // populates from the serialized typed config; both explicit values
+        // must survive rather than reverting to the default.
+        for expected in [false, true] {
+            let mut params = serde_json::Map::new();
+            params.insert(
+                "cop_curve_is_normalized".to_string(),
+                serde_json::Value::Bool(expected),
+            );
+            let rebuilt = rebuild_wh_typed_config("Heat Pump Water Heater", &params)
+                .expect("HPWH rebuilds from params")
+                .typed::<HeatPumpWaterHeaterConfig>()
+                .expect("rebuilt HeatPumpWaterHeaterConfig");
+            assert_eq!(
+                rebuilt.cop_curve_is_normalized,
+                Some(expected),
+                "the rebuild must propagate cop_curve_is_normalized = {expected}"
+            );
+        }
+    }
+
+    /// UEFs in the cross-fade band must reach equipment initialization without
+    /// an explicit false low-power override, which would suppress blending.
+    #[test]
+    fn hpxml_crossfade_uef_keeps_curve_selection_automatic() {
+        let spec = resolve_hpwh_spec_with_uef(4.85);
+        let cfg: HeatPumpWaterHeaterConfig = spec
+            .typed_config
+            .as_ref()
+            .expect("typed config expected")
+            .typed()
+            .expect("typed HeatPumpWaterHeaterConfig");
+        assert_eq!(
+            cfg.low_power_hpwh, None,
+            "UEF 4.85 must retain automatic curve selection so init can blend at weight 0.25"
+        );
+        assert_eq!(cfg.uniform_energy_factor, Some(4.85));
     }
 
     /// A present but malformed capacity is an error, not a silent fallback to

@@ -143,15 +143,16 @@ pub struct HeatPumpWH {
     /// performance adjustment, the anchor the curve's scale is computed
     /// against. Constant after init; the read-back reports it.
     rated_cop: f64,
-    /// Scaling factor applied to the COP biquadratic output.
-    /// When HPXML provides a UEF-derived COP, this anchors the curve to that rated value
-    /// by computing scale = cop_rated / cop_curve(rated_conditions).
-    /// Defaults to 1.0 (no scaling; pure curve output).
+    /// Scaling factor applied to the COP biquadratic output. With the default
+    /// direct OCHRE convention this equals `cop_rated`; explicit normalization
+    /// computes `cop_rated / active_curve(rated_conditions)`.
+    /// Defaults to 1.0 before `init` resolves it.
     cop_scale: f64,
-    /// When `true` (default), `cop_scale` is computed to anchor the curve output
-    /// to `cop_rated` at the domain midpoint. When `false`, the curve coefficients
-    /// are treated as an OCHRE-format direct multiplier on `cop_rated` with no
-    /// re-normalisation — `cop_scale` is set to `cop_rated` directly.
+    /// When `false` (the default), the curve coefficients are an OCHRE-format
+    /// direct multiplier on `cop_rated`: `cop_scale` is `cop_rated` with no
+    /// re-normalisation. When `true`, `cop_scale` anchors the active curve
+    /// (including the low-power cross-fade) to `cop_rated` at the domain
+    /// midpoint.
     /// Source: vendors/OCHRE/ochre/Equipment/WaterHeater.py:637-640.
     cop_curve_is_normalized: bool,
     /// Tempering valve delivery temperature (°C) for hot draws (e.g. dishwasher).
@@ -167,10 +168,8 @@ pub struct HeatPumpWH {
     /// Low-power HPWH capacity biquadratic curve (UEF >= 4.9). `None` for standard HPWH.
     /// Source: vendors/OCHRE/ochre/Equipment/WaterHeater.py line 469.
     low_power_capacity_curve: Option<BiquadraticCurve>,
-    /// Blend factor for cross-fading standard → low-power curve outputs.
-    /// 0.0 = pure standard; 1.0 = pure low-power. Intermediate values
-    /// linear-interpolate between the two curve evaluations per timestep.
-    low_power_blend_factor: f64,
+    /// The resolved standard/low-power curve selection the step evaluates.
+    cop_curve_selection: CopCurveSelection,
     min_ambient_temp_c: f64,
     max_ambient_temp_c: f64,
     max_tank_temp_c: f64,
@@ -258,6 +257,68 @@ struct HeatPumpWhTelemetryCaches {
     wall_sensible_gain_w: TelemetrySlotCache,
     unmet_load_w: TelemetrySlotCache,
     operating_mode: TelemetrySlotCache,
+}
+
+/// The resolved COP/capacity curve pair for a heat pump water heater.
+///
+/// HARES cross-fades a standard and a low-power (120 V) biquadratic curve pair
+/// by UEF; a full replacement collapses to the low-power pair so the per-step
+/// evaluation branches once on this selection instead of overloading a blend
+/// weight.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CopCurveSelection {
+    /// The standard curve pair (`cop_curve` / `capacity_curve`).
+    Standard,
+    /// A standard/low-power cross-fade by `weight` in `(0, 1)`.
+    Blended { weight: f64 },
+    /// The low-power pair, already swapped into the standard fields.
+    LowPower,
+}
+
+impl CopCurveSelection {
+    /// The diagnostic label the `observe` log reports.
+    #[cfg(feature = "observe")]
+    fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Blended { .. } => "blended",
+            Self::LowPower => "low_power",
+        }
+    }
+
+    /// The cross-fade weight: 0 for standard, 1 for pure low-power.
+    #[cfg(feature = "observe")]
+    fn blend_weight(self) -> f64 {
+        match self {
+            Self::Standard => 0.0,
+            Self::Blended { weight } => weight,
+            Self::LowPower => 1.0,
+        }
+    }
+}
+
+/// Evaluate a biquadratic curve at `(zone_temp_c, tank_temp_c)`, cross-fading
+/// toward its low-power pair for a blended selection.
+///
+/// A blended selection requires the low-power curve: a missing pair is a
+/// construction invariant violation, not a silent fallback to the standard
+/// curve.
+fn blended_curve_value(
+    standard: &BiquadraticCurve,
+    low_power: Option<&BiquadraticCurve>,
+    selection: CopCurveSelection,
+    zone_temp_c: f64,
+    tank_temp_c: f64,
+) -> f64 {
+    let standard_value = standard.evaluate(zone_temp_c, tank_temp_c);
+    match selection {
+        CopCurveSelection::Blended { weight } => {
+            let low_power =
+                low_power.expect("the low-power curve is set for a blended curve selection");
+            (1.0 - weight) * standard_value + weight * low_power.evaluate(zone_temp_c, tank_temp_c)
+        }
+        CopCurveSelection::Standard | CopCurveSelection::LowPower => standard_value,
+    }
 }
 
 /// Parse an `element_hp_control_mode` override (case/whitespace-insensitive).
@@ -368,7 +429,7 @@ impl HeatPumpWH {
                 output_max: None,
             },
             cop_scale: 1.0,
-            cop_curve_is_normalized: true,
+            cop_curve_is_normalized: false,
             rated_cop: DEFAULT_RATED_COP,
             tempering_valve_setpoint_c: None,
             fixture_delivery_temp_c: super::DEFAULT_FIXTURE_DELIVERY_TEMP_C,
@@ -382,7 +443,7 @@ impl HeatPumpWH {
             },
             low_power_cop_curve: None,
             low_power_capacity_curve: None,
-            low_power_blend_factor: 0.0,
+            cop_curve_selection: CopCurveSelection::Standard,
             min_ambient_temp_c: DEFAULT_MIN_AMBIENT_TEMP_C,
             max_ambient_temp_c: DEFAULT_MAX_AMBIENT_TEMP_C,
             max_tank_temp_c: DEFAULT_MAX_TANK_TEMP_C,
@@ -418,6 +479,32 @@ impl HeatPumpWH {
             draw_tracker: super::DrawVolumeTracker::new(),
             telemetry_caches: HeatPumpWhTelemetryCaches::default(),
         }
+    }
+
+    /// Evaluate the active COP curve at `(zone_temp_c, tank_temp_c)`.
+    ///
+    /// A blended selection cross-fades the standard and low-power pairs; the
+    /// standard and pure low-power selections both evaluate `self.cop_curve`
+    /// (the pure low-power selection already replaced it).
+    fn active_cop_at(&self, zone_temp_c: f64, tank_temp_c: f64) -> f64 {
+        blended_curve_value(
+            &self.cop_curve,
+            self.low_power_cop_curve.as_ref(),
+            self.cop_curve_selection,
+            zone_temp_c,
+            tank_temp_c,
+        )
+    }
+
+    /// Evaluate the active capacity curve at `(zone_temp_c, tank_temp_c)`.
+    fn active_capacity_at(&self, zone_temp_c: f64, tank_temp_c: f64) -> f64 {
+        blended_curve_value(
+            &self.capacity_curve,
+            self.low_power_capacity_curve.as_ref(),
+            self.cop_curve_selection,
+            zone_temp_c,
+            tank_temp_c,
+        )
     }
 
     /// Composite thermostat temperature: 3/4 upper node + 1/4 lower node.
@@ -535,7 +622,7 @@ impl HeatPumpWH {
             c.cop.unwrap_or(DEFAULT_RATED_COP) * c.performance_adjustment.unwrap_or(1.0);
         self.rated_cop = cop_rated;
 
-        self.cop_curve_is_normalized = c.cop_curve_is_normalized.unwrap_or(true);
+        self.cop_curve_is_normalized = c.cop_curve_is_normalized.unwrap_or(false);
 
         self.cop_curve = BiquadraticCurve {
             coeffs: c.cop_biquadratic_coeffs.unwrap_or(DEFAULT_COP_CURVE),
@@ -545,28 +632,6 @@ impl HeatPumpWH {
             output_min: None,
             output_max: None,
         };
-        let ref_zone_temp = (self.cop_curve.x1_bounds.0 + self.cop_curve.x1_bounds.1) * 0.5;
-        let ref_tank_temp = (self.cop_curve.x2_bounds.0 + self.cop_curve.x2_bounds.1) * 0.5;
-        if self.cop_curve_is_normalized {
-            let cop_at_ref = self
-                .cop_curve
-                .evaluate(ref_zone_temp, ref_tank_temp)
-                .max(1e-6);
-            self.cop_scale = (cop_rated / cop_at_ref).max(0.1);
-        } else {
-            self.cop_scale = cop_rated;
-        }
-
-        #[cfg(debug_assertions)]
-        {
-            if !self.cop_curve_is_normalized {
-                debug_assert!(
-                    (self.cop_scale - cop_rated).abs() < 1e-12,
-                    "cop_scale ({}) must equal cop_rated ({cop_rated}) when cop_curve_is_normalized is false",
-                    self.cop_scale
-                );
-            }
-        }
 
         self.tempering_valve_setpoint_c = c.tempering_valve_setpoint_c.filter(|&t| t > 0.0);
         self.fixture_delivery_temp_c = c
@@ -633,11 +698,12 @@ impl HeatPumpWH {
             0.0
         };
 
-        if blend_factor > 0.0 {
-            // When blend < 1.0, the standard curve stays unmodified and the
-            // low-power curve provides the alternate endpoint for cross-fade.
-            // When blend == 1.0, the standard curve is replaced by the
-            // low-power curve and cop_scale recalibrated.
+        // Resolve the curve pair from the blend factor: a full replacement
+        // swaps in the low-power pair, an intermediate factor keeps the
+        // standard pair and records the cross-fade weight.
+        self.low_power_cop_curve = None;
+        self.low_power_capacity_curve = None;
+        self.cop_curve_selection = if blend_factor > 0.0 {
             let lp_cop_curve = BiquadraticCurve {
                 coeffs: DEFAULT_LOW_POWER_COP_CURVE,
                 x1_bounds: self.cop_curve.x1_bounds,
@@ -658,22 +724,31 @@ impl HeatPumpWH {
             if (blend_factor - 1.0).abs() < 1e-9 {
                 self.cop_curve = lp_cop_curve;
                 self.capacity_curve = lp_capacity_curve;
-                if self.cop_curve_is_normalized {
-                    let cop_at_ref = self
-                        .cop_curve
-                        .evaluate(ref_zone_temp, ref_tank_temp)
-                        .max(1e-6);
-                    self.cop_scale = (cop_rated / cop_at_ref).max(0.1);
-                } else {
-                    self.cop_scale = cop_rated;
-                }
-                self.low_power_blend_factor = 0.0;
-            } else if blend_factor > 0.0 {
+                CopCurveSelection::LowPower
+            } else {
                 self.low_power_cop_curve = Some(lp_cop_curve);
                 self.low_power_capacity_curve = Some(lp_capacity_curve);
-                self.low_power_blend_factor = blend_factor;
+                CopCurveSelection::Blended {
+                    weight: blend_factor,
+                }
             }
-        }
+        } else {
+            CopCurveSelection::Standard
+        };
+
+        // Resolve `cop_scale` once, after the final curve selection: the
+        // default (`false`) multiplies the curve output directly by
+        // `cop_rated`, while explicit `Some(true)` anchors the active curve
+        // (including the low-power cross-fade) to `cop_rated` at the domain
+        // midpoint. Capacity curves stay unnormalized.
+        let ref_zone_temp = (self.cop_curve.x1_bounds.0 + self.cop_curve.x1_bounds.1) * 0.5;
+        let ref_tank_temp = (self.cop_curve.x2_bounds.0 + self.cop_curve.x2_bounds.1) * 0.5;
+        self.cop_scale = if self.cop_curve_is_normalized {
+            let cop_at_ref = self.active_cop_at(ref_zone_temp, ref_tank_temp).max(1e-6);
+            (cop_rated / cop_at_ref).max(0.1)
+        } else {
+            cop_rated
+        };
 
         let use_widened_bounds = effective_low_power || blend_factor > 0.0;
 
@@ -706,21 +781,24 @@ impl HeatPumpWH {
                     self.max_ambient_temp_c,
                     DEFAULT_LOW_POWER_MAX_AMBIENT_TEMP_C
                 );
-                if self.low_power_blend_factor > 0.0 {
-                    debug_assert!(
-                        self.low_power_cop_curve.is_some(),
-                        "low_power_cop_curve must be set when blend_factor > 0"
-                    );
-                    debug_assert!(
-                        self.low_power_capacity_curve.is_some(),
-                        "low_power_capacity_curve must be set when blend_factor > 0"
-                    );
-                }
-                if (self.low_power_blend_factor - 1.0).abs() < 1e-9 {
-                    debug_assert!(
-                        self.cop_curve.coeffs != DEFAULT_COP_CURVE,
-                        "COP curve must differ from standard when low-power is active"
-                    );
+                match self.cop_curve_selection {
+                    CopCurveSelection::Blended { .. } => {
+                        debug_assert!(
+                            self.low_power_cop_curve.is_some(),
+                            "low_power_cop_curve must be set for a blended curve selection"
+                        );
+                        debug_assert!(
+                            self.low_power_capacity_curve.is_some(),
+                            "low_power_capacity_curve must be set for a blended curve selection"
+                        );
+                    }
+                    CopCurveSelection::LowPower => {
+                        debug_assert!(
+                            self.cop_curve.coeffs != DEFAULT_COP_CURVE,
+                            "COP curve must differ from standard when low-power is active"
+                        );
+                    }
+                    CopCurveSelection::Standard => {}
                 }
             }
         }
@@ -787,18 +865,11 @@ impl HeatPumpWH {
 
         #[cfg(feature = "observe")]
         {
-            let curve_id = if (self.low_power_blend_factor - 1.0).abs() < 1e-9 {
-                "low_power"
-            } else if self.low_power_blend_factor > 0.0 {
-                "blended"
-            } else {
-                "standard"
-            };
             tracing::info!(
                 equipment = %config.name,
                 low_power_hpwh = effective_low_power,
-                blend_factor = self.low_power_blend_factor,
-                curve_set = curve_id,
+                blend_factor = self.cop_curve_selection.blend_weight(),
+                curve_set = self.cop_curve_selection.label(),
                 min_ambient_c = self.min_ambient_temp_c,
                 max_ambient_c = self.max_ambient_temp_c,
                 cop_curve_is_normalized = self.cop_curve_is_normalized,
@@ -1044,17 +1115,7 @@ impl Equipment for HeatPumpWH {
         // Use wet-bulb temperature for COP/capacity curves: HPWH performance depends
         // on available enthalpy in the ambient air, not dry-bulb temperature alone.
         let wet_bulb_c = inlet.wet_bulb_c;
-        let cop_raw = if self.low_power_blend_factor > 0.0 {
-            let std_cop = self.cop_curve.evaluate(wet_bulb_c, tank_avg_temp_c);
-            let lp_cop = self
-                .low_power_cop_curve
-                .expect("low_power_cop_curve set when blend_factor > 0")
-                .evaluate(wet_bulb_c, tank_avg_temp_c);
-            ((1.0 - self.low_power_blend_factor) * std_cop + self.low_power_blend_factor * lp_cop)
-                * self.cop_scale
-        } else {
-            self.cop_curve.evaluate(wet_bulb_c, tank_avg_temp_c) * self.cop_scale
-        };
+        let cop_raw = self.active_cop_at(wet_bulb_c, tank_avg_temp_c) * self.cop_scale;
         // Divisor floor: when the biquadratic COP curve evaluates to ≤ 0
         // within valid input bounds, the raw COP would be zero or negative,
         // producing divide-by-zero (Inf) in the compressor power calculation
@@ -1066,19 +1127,9 @@ impl Equipment for HeatPumpWH {
         let cop = cop_raw.clamp(0.0, 8.0);
         // Capacity multiplier modulates the rated delivered heat based on ambient
         // wet-bulb and tank temperature, matching EnergyPlus/OCHRE HPWH model.
-        let cap_mult = if self.low_power_blend_factor > 0.0 {
-            let std_cap = self.capacity_curve.evaluate(wet_bulb_c, tank_avg_temp_c);
-            let lp_cap = self
-                .low_power_capacity_curve
-                .expect("low_power_capacity_curve set when blend_factor > 0")
-                .evaluate(wet_bulb_c, tank_avg_temp_c);
-            ((1.0 - self.low_power_blend_factor) * std_cap + self.low_power_blend_factor * lp_cap)
-                .max(0.0)
-        } else {
-            self.capacity_curve
-                .evaluate(wet_bulb_c, tank_avg_temp_c)
-                .max(0.0)
-        };
+        let cap_mult = self
+            .active_capacity_at(wet_bulb_c, tank_avg_temp_c)
+            .max(0.0);
         // capacity_actual_w = rated compressor input * cap_mult (rated capacity delivered).
         // power_input_w = capacity_actual_w / cop_actual (electrical input required).
         let capacity_actual_w = self.compressor_power_w * cap_mult;
@@ -1865,7 +1916,7 @@ mod tests {
         ZoneState, telemetry_keys as tk,
     };
 
-    use super::{HeatPumpWH, weighted_average_tank_temp};
+    use super::{CopCurveSelection, HeatPumpWH, weighted_average_tank_temp};
     use crate::water_heater::hpwh_compressor::{
         DEFAULT_CAPACITY_CURVE, DEFAULT_COP_CURVE, DEFAULT_LOW_POWER_CAPACITY_CURVE,
         DEFAULT_LOW_POWER_COP_CURVE, DEFAULT_LOW_POWER_MAX_AMBIENT_TEMP_C,
@@ -1980,6 +2031,54 @@ mod tests {
 
     pub(super) fn config() -> EquipmentConfig {
         equipment_config(base_typed_config())
+    }
+
+    #[cfg(feature = "observe")]
+    #[derive(Clone, Default)]
+    struct CurveLogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    #[cfg(feature = "observe")]
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CurveLogBuffer {
+        type Writer = CurveLogWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            CurveLogWriter(std::sync::Arc::clone(&self.0))
+        }
+    }
+
+    #[cfg(feature = "observe")]
+    struct CurveLogWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    #[cfg(feature = "observe")]
+    impl std::io::Write for CurveLogWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .expect("curve log buffer mutex")
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "observe")]
+    fn capture_curve_selection_init(typed: HeatPumpWaterHeaterConfig) -> String {
+        let buffer = CurveLogBuffer::default();
+        let subscriber = tracing_subscriber::fmt::Subscriber::builder()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(buffer.clone())
+            .finish();
+        let cfg = equipment_config(typed);
+        tracing::subscriber::with_default(subscriber, || {
+            let mut eq = HeatPumpWH::new(cfg.clone());
+            eq.init(&cfg, &env(20.0)).expect("init should succeed");
+        });
+        let captured = buffer.0.lock().expect("curve log buffer mutex").clone();
+        String::from_utf8(captured).expect("curve selection log is UTF-8")
     }
 
     /// A typed config stripped of its loop id fails init naming the
@@ -2327,9 +2426,12 @@ mod tests {
         eq.init(&cfg, &e).expect("init should succeed");
         // UEF = 4.85 → blend_factor = (4.85 - 4.8) / 0.2 = 0.25
         assert!(
-            (eq.low_power_blend_factor - 0.25).abs() < 1e-6,
-            "UEF=4.85 should give blend factor 0.25, got {}",
-            eq.low_power_blend_factor
+            matches!(
+                eq.cop_curve_selection,
+                CopCurveSelection::Blended { weight } if (weight - 0.25).abs() < 1e-6
+            ),
+            "UEF=4.85 should give a 0.25 blend weight, got {:?}",
+            eq.cop_curve_selection
         );
         assert!(
             eq.low_power_cop_curve.is_some(),
@@ -2362,8 +2464,9 @@ mod tests {
         let mut eq = HeatPumpWH::new(cfg.clone());
         eq.init(&cfg, &e).expect("init should succeed");
         assert!(
-            eq.low_power_blend_factor.abs() < 1e-12,
-            "UEF=4.0 must not activate blending"
+            matches!(eq.cop_curve_selection, CopCurveSelection::Standard),
+            "UEF=4.0 must not activate blending, got {:?}",
+            eq.cop_curve_selection
         );
         assert!(eq.low_power_cop_curve.is_none());
         assert!(eq.low_power_capacity_curve.is_none());
@@ -2384,7 +2487,10 @@ mod tests {
         let mut eq = HeatPumpWH::new(cfg.clone());
         eq.init(&cfg, &e).expect("init should succeed");
         // Explicit false must override auto-detection.
-        assert!(eq.low_power_blend_factor.abs() < 1e-12);
+        assert!(matches!(
+            eq.cop_curve_selection,
+            CopCurveSelection::Standard
+        ));
         assert!(eq.low_power_cop_curve.is_none());
         assert!((eq.min_ambient_temp_c - DEFAULT_MIN_AMBIENT_TEMP_C).abs() < 1e-3);
     }
@@ -4399,10 +4505,10 @@ mod tests {
         let mut eq = HeatPumpWH::new(cfg.clone());
         eq.init(&cfg, &e).expect("init should succeed");
 
-        // blend_factor == 1.0 fully replaces standard curve with low-power curve.
         assert!(
-            (eq.low_power_blend_factor - 0.0).abs() < 1e-12,
-            "blend_factor should be 0 after full replacement"
+            matches!(eq.cop_curve_selection, CopCurveSelection::LowPower),
+            "a full low-power replacement selects the low-power pair, got {:?}",
+            eq.cop_curve_selection
         );
         assert!(
             eq.cop_curve.coeffs == DEFAULT_LOW_POWER_COP_CURVE,
@@ -4438,9 +4544,9 @@ mod tests {
         );
     }
 
-    /// When `cop_curve_is_normalized = true` (the default), the existing
-    /// anchoring behaviour is preserved: COP at the domain midpoint equals
-    /// `cop_rated`. The curve output is re-normalised via `cop_scale`.
+    /// Explicit `cop_curve_is_normalized: Some(true)` anchors COP to
+    /// `cop_rated` at the domain midpoint. The curve output is re-normalised
+    /// via `cop_scale`.
     #[test]
     fn cop_curve_normalized_anchors_cop_to_rated_at_midpoint() {
         let mut typed = base_typed_config();
@@ -4466,6 +4572,228 @@ mod tests {
             (cop - DEFAULT_RATED_COP).abs() < 1e-2,
             "normalized COP ({cop:.4}) should equal cop_rated ({}) at domain midpoint",
             DEFAULT_RATED_COP
+        );
+    }
+
+    /// The default (`cop_curve_is_normalized: None`) is direct OCHRE scaling:
+    /// `cop_scale == cop_rated`, so COP equals `cop_rated * cop_curve(T_wb, T_tank)`
+    /// on both a standard and a pure low-power unit, with the capacity curve
+    /// left unnormalized.
+    #[test]
+    fn cop_curve_default_uses_direct_ochre_scaling() {
+        let ref_wb = (DEFAULT_ZONE_TEMP_BOUNDS_C.0 + DEFAULT_ZONE_TEMP_BOUNDS_C.1) * 0.5;
+        let ref_tank = (DEFAULT_TANK_TEMP_BOUNDS_C.0 + DEFAULT_TANK_TEMP_BOUNDS_C.1) * 0.5;
+        let e = env_with_wet_bulb(30.0, ref_wb);
+
+        for low_power in [false, true] {
+            let mut typed = base_typed_config();
+            typed.cop = Some(DEFAULT_RATED_COP);
+            // None is the default direct-scaling selection.
+            typed.cop_curve_is_normalized = None;
+            typed.low_power_hpwh = Some(low_power);
+            typed.uniform_energy_factor = low_power.then_some(5.0);
+            typed.initial_tank_temp_c = Some(45.0);
+            typed.setpoint_c = Some(55.0);
+            typed.draw_flow_rate_kg_s = Some(0.0);
+            let cfg = equipment_config(typed);
+            let mut eq = HeatPumpWH::new(cfg.clone());
+            eq.init(&cfg, &e).expect("init should succeed");
+
+            assert!(
+                (eq.cop_scale - DEFAULT_RATED_COP).abs() < 1e-9,
+                "default cop_scale must equal cop_rated ({DEFAULT_RATED_COP}), got {} \
+                 for low_power={low_power}",
+                eq.cop_scale
+            );
+
+            let mut ports = ports();
+            eq.step(&e, Duration::from_secs(60), &mut ports)
+                .expect("step");
+            let cop = eq.telemetry().get(tk::COP).expect("COP telemetry");
+            let expected = DEFAULT_RATED_COP * eq.cop_curve.evaluate(ref_wb, ref_tank);
+            assert!(
+                (cop - expected).abs() < 1e-3,
+                "default COP ({cop:.4}) must equal cop_rated * cop_curve ({expected:.4}) \
+                 for low_power={low_power}"
+            );
+        }
+    }
+
+    /// Explicit `cop_curve_is_normalized: Some(true)` on a pure low-power unit
+    /// anchors the low-power curve to `cop_rated` at the domain midpoint.
+    #[test]
+    fn cop_curve_normalized_low_power_anchors_cop_to_rated_at_midpoint() {
+        let ref_wb = (DEFAULT_ZONE_TEMP_BOUNDS_C.0 + DEFAULT_ZONE_TEMP_BOUNDS_C.1) * 0.5;
+        let e = env_with_wet_bulb(30.0, ref_wb);
+
+        let mut typed = base_typed_config();
+        typed.cop = Some(DEFAULT_RATED_COP);
+        typed.cop_curve_is_normalized = Some(true);
+        typed.low_power_hpwh = Some(true);
+        typed.uniform_energy_factor = Some(5.0);
+        typed.initial_tank_temp_c = Some(45.0);
+        typed.setpoint_c = Some(55.0);
+        typed.draw_flow_rate_kg_s = Some(0.0);
+        let cfg = equipment_config(typed);
+        let mut eq = HeatPumpWH::new(cfg.clone());
+        eq.init(&cfg, &e).expect("init should succeed");
+
+        let mut ports = ports();
+        eq.step(&e, Duration::from_secs(60), &mut ports)
+            .expect("step");
+        let cop = eq.telemetry().get(tk::COP).expect("COP telemetry");
+        assert!(
+            (cop - DEFAULT_RATED_COP).abs() < 1e-2,
+            "low-power normalized COP ({cop:.4}) must equal cop_rated ({DEFAULT_RATED_COP}) \
+             at the midpoint"
+        );
+    }
+
+    /// Explicit `cop_curve_is_normalized: Some(true)` anchors the blended
+    /// standard/low-power cross-fade to `cop_rated` at the domain midpoint:
+    /// `cop_scale = cop_rated / ((1 - w) * std(ref) + w * lp(ref))`.
+    #[test]
+    fn cop_curve_normalized_blended_anchors_cop_to_rated_at_midpoint() {
+        let ref_wb = (DEFAULT_ZONE_TEMP_BOUNDS_C.0 + DEFAULT_ZONE_TEMP_BOUNDS_C.1) * 0.5;
+        let ref_tank = (DEFAULT_TANK_TEMP_BOUNDS_C.0 + DEFAULT_TANK_TEMP_BOUNDS_C.1) * 0.5;
+        let e = env_with_wet_bulb(30.0, ref_wb);
+
+        let mut typed = base_typed_config();
+        typed.cop = Some(DEFAULT_RATED_COP);
+        typed.cop_curve_is_normalized = Some(true);
+        typed.low_power_hpwh = None;
+        typed.uniform_energy_factor = Some(4.85);
+        typed.compressor_power_w = Some(1_499.4);
+        typed.initial_tank_temp_c = Some(45.0);
+        typed.setpoint_c = Some(55.0);
+        typed.draw_flow_rate_kg_s = Some(0.0);
+        let cfg = equipment_config(typed);
+        let mut eq = HeatPumpWH::new(cfg.clone());
+        eq.init(&cfg, &e).expect("init should succeed");
+
+        let weight = 0.25;
+        assert!(
+            matches!(
+                eq.cop_curve_selection,
+                CopCurveSelection::Blended { weight: w } if (w - weight).abs() < 1e-6
+            ),
+            "UEF 4.85 must resolve a 0.25 blend weight, got {:?}",
+            eq.cop_curve_selection
+        );
+        let std_at_ref = DEFAULT_COP_CURVE[0]
+            + DEFAULT_COP_CURVE[1] * ref_wb
+            + DEFAULT_COP_CURVE[2] * ref_wb * ref_wb
+            + DEFAULT_COP_CURVE[3] * ref_tank
+            + DEFAULT_COP_CURVE[4] * ref_tank * ref_tank
+            + DEFAULT_COP_CURVE[5] * ref_tank * ref_wb;
+        let c = &DEFAULT_LOW_POWER_COP_CURVE;
+        let lp_at_ref = c[0]
+            + c[1] * ref_wb
+            + c[2] * ref_wb * ref_wb
+            + c[3] * ref_tank
+            + c[4] * ref_tank * ref_tank
+            + c[5] * ref_tank * ref_wb;
+        let blended_at_ref = (1.0 - weight) * std_at_ref + weight * lp_at_ref;
+        let expected_scale = DEFAULT_RATED_COP / blended_at_ref;
+        assert!(
+            (eq.cop_scale - expected_scale).abs() < 1e-9,
+            "blended normalized cop_scale must be cop_rated / blended(ref) \
+             ({expected_scale}), got {}",
+            eq.cop_scale
+        );
+
+        let mut ports = ports();
+        eq.step(&e, Duration::from_secs(60), &mut ports)
+            .expect("step");
+        let cop = eq.telemetry().get(tk::COP).expect("COP telemetry");
+        assert!(
+            (cop - DEFAULT_RATED_COP).abs() < 1e-2,
+            "blended normalized COP ({cop:.4}) must equal cop_rated ({DEFAULT_RATED_COP}) \
+             at the midpoint"
+        );
+    }
+
+    /// Reinitializing a blended unit as standard clears the old low-power
+    /// pair, so the next step uses only the standard COP and capacity curves.
+    #[test]
+    fn reinitialization_clears_the_previous_blended_curve_pair() {
+        let ref_wb = (DEFAULT_ZONE_TEMP_BOUNDS_C.0 + DEFAULT_ZONE_TEMP_BOUNDS_C.1) * 0.5;
+        let ref_tank = (DEFAULT_TANK_TEMP_BOUNDS_C.0 + DEFAULT_TANK_TEMP_BOUNDS_C.1) * 0.5;
+        let e = env_with_wet_bulb(30.0, ref_wb);
+
+        let mut blended = base_typed_config();
+        blended.cop = Some(DEFAULT_RATED_COP);
+        blended.low_power_hpwh = None;
+        blended.uniform_energy_factor = Some(4.85);
+        blended.compressor_power_w = Some(1_499.4);
+        blended.initial_tank_temp_c = Some(ref_tank);
+        blended.setpoint_c = Some(55.0);
+        let blended_cfg = equipment_config(blended);
+        let mut eq = HeatPumpWH::new(blended_cfg.clone());
+        eq.init(&blended_cfg, &e).expect("blended init");
+
+        let mut standard = base_typed_config();
+        standard.cop = Some(DEFAULT_RATED_COP);
+        standard.low_power_hpwh = Some(false);
+        standard.uniform_energy_factor = None;
+        standard.initial_tank_temp_c = Some(ref_tank);
+        standard.setpoint_c = Some(55.0);
+        let standard_cfg = equipment_config(standard);
+        eq.init(&standard_cfg, &e).expect("standard reinit");
+
+        let mut ports = ports();
+        eq.step(&e, Duration::from_secs(60), &mut ports)
+            .expect("step after standard reinit");
+        let expected_cop = DEFAULT_RATED_COP * eq.cop_curve.evaluate(ref_wb, ref_tank);
+        let cop = eq.telemetry().get(tk::COP).expect("COP telemetry");
+        assert!(
+            (cop - expected_cop).abs() < 1e-3,
+            "standard reinit COP ({cop}) must exclude the previous blend ({expected_cop})"
+        );
+        let expected_cap = eq.capacity_curve.evaluate(ref_wb, ref_tank);
+        let cap = eq
+            .telemetry()
+            .get(tk::CAP_MULT)
+            .expect("capacity telemetry");
+        assert!(
+            (cap - expected_cap).abs() < 1e-3,
+            "standard reinit capacity ({cap}) must exclude the previous blend ({expected_cap})"
+        );
+    }
+
+    /// The observe event reports the active curve and weight reached through
+    /// real equipment initialization for every curve-selection branch.
+    #[cfg(feature = "observe")]
+    #[test]
+    fn observe_curve_selection_event_reports_active_curve_and_weight() {
+        let mut standard = base_typed_config();
+        standard.low_power_hpwh = Some(false);
+        let standard_log = capture_curve_selection_init(standard);
+        assert!(
+            standard_log.contains("HPWH curve selection")
+                && standard_log.contains("curve_set=\"standard\"")
+                && standard_log.contains("blend_factor=0.0"),
+            "standard initialization emitted: {standard_log}"
+        );
+
+        let mut blended = base_typed_config();
+        blended.low_power_hpwh = None;
+        blended.uniform_energy_factor = Some(4.85);
+        blended.compressor_power_w = Some(1_499.4);
+        let blended_log = capture_curve_selection_init(blended);
+        assert!(
+            blended_log.contains("curve_set=\"blended\""),
+            "blended initialization emitted: {blended_log}"
+        );
+
+        let mut low_power = base_typed_config();
+        low_power.low_power_hpwh = Some(true);
+        low_power.uniform_energy_factor = Some(5.0);
+        let low_power_log = capture_curve_selection_init(low_power);
+        assert!(
+            low_power_log.contains("curve_set=\"low_power\"")
+                && low_power_log.contains("blend_factor=1.0"),
+            "pure low-power initialization emitted: {low_power_log}"
         );
     }
 
