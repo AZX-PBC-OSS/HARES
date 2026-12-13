@@ -13,6 +13,21 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Changed: HPXML `<DuctLeakage><Units>Percent</Units>` is now read as
+  the dimensionless fraction HPXML defines, not a percentage. The parser
+  had divided every `Percent` value by 100, under-counting supply and
+  return duct leakage 100 times, which raised the ASHRAE 152 duct
+  distribution efficiency toward unity, suppressed duct loss, and reduced
+  any section 9.3 duct-imbalance infiltration. The `<TotalOrToOutside>`
+  element is now required and
+  validated per `<AirDistribution>`, and a missing `<Units>`, `<Value>`
+  or `<TotalOrToOutside>`, an out-of-range fraction, an unrecognized
+  unit, or a `"total"`-only measurement with no paired `"to outside"`
+  reading fails closed with a typed error instead of resolving a silent
+  default. Nine golden manifests are re-captured; the movements and the
+  three bitwise-identical manifests are recorded in the numeric log
+  under [docs/python.md](docs/python.md).
+
 - Changed: `TanklessWH` now tempers its fixture draw to a `40.6 C` delivery
   temperature by default (matching the four storage water heaters and OCHRE),
   so for `T_mains < T_fix < T_set`, a within-capacity fixture draw burns

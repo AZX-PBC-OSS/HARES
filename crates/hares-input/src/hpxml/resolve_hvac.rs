@@ -1403,7 +1403,7 @@ fn compute_duct_config(
     let house_vol = duct_params.house_volume_m3;
     // Start with the static per-duct leakage fractions (fractional, dimensionless).
     // CFM25 values, if present, override these after fan flow becomes available.
-    // Out-of-range static leakage is not clamped: `calculate_dse` reports it as
+    // Out-of-range static leakage is not clamped: the validation below reports
     // a typed physics error rather than silently biasing the DSE.
     let mut supply_leak = duct_params.supply_leakage_frac;
     let supply_area = duct_params.supply_area_m2;
@@ -1414,6 +1414,17 @@ fn compute_duct_config(
 
     if capacity_w <= 0.0 {
         return Ok(DuctConfig::default());
+    }
+
+    // The static aggregate follows the HPXML fraction domain. In particular,
+    // exactly one can arise from individually valid ducts and must not reach
+    // the DSE calculation's degenerate no-loss fallback.
+    for (label, leakage) in [("supply", supply_leak), ("return", return_leak)] {
+        if !(0.0..1.0).contains(&leakage) {
+            return Err(HpxmlError::from(HaresError::Physics(format!(
+                "static {label} leakage fraction must be in [0, 1), got {leakage}"
+            ))));
+        }
     }
 
     let cfm_per_ton = if is_heating { 350.0_f64 } else { 400.0_f64 };
@@ -8877,7 +8888,7 @@ mod tests {
         );
     }
 
-    /// A static leakage fraction outside [0, 1] is a typed physics error, not
+    /// A static leakage fraction outside [0, 1) is a typed physics error, not
     /// a silent clamp: a programmatic `Building` can carry one, and clamping
     /// would quietly bias the ASHRAE 152 DSE.
     #[test]
@@ -8897,6 +8908,28 @@ mod tests {
                 "{label}: expected HpxmlError::Equipment(HaresError::Physics), got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn aggregated_static_duct_leakage_at_one_is_rejected() {
+        let mut first = duct(DuctType::Supply, 10.0, 6.0);
+        first.leakage_fraction = Some(0.5);
+        let mut second = duct(DuctType::Supply, 10.0, 6.0);
+        second.leakage_fraction = Some(0.5);
+        let mut building = empty_building(vec![unconditioned_zone(vec![first, second])]);
+        building.site.latitude_deg = Some(40.0);
+        building.site.longitude_deg = Some(-105.0);
+
+        let params = compute_duct_dse_params(&building, None)
+            .expect("two individually valid duct fractions resolve");
+        assert_eq!(params.supply_leakage_frac, 1.0);
+
+        let err = compute_duct_config(&params, 12_000.0, true, 1, false, None)
+            .expect_err("an aggregate that leaks the entire fan flow must fail closed");
+        assert!(
+            matches!(err, HpxmlError::Equipment(HaresError::Physics(_))),
+            "expected a typed physics error, got {err:?}"
+        );
     }
 
     #[test]
