@@ -2507,3 +2507,282 @@ fn resolved_model_reports_gross_wall_side_ratios() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// HPXML heat pump water heater assembly
+// ---------------------------------------------------------------------------
+
+/// The ResStock fixture's own HPXML, schedule and weather, at the site's
+/// resolved standard-time offset and the weather file's own year.
+fn resstock_hpwh_config() -> DwellingConfig {
+    let home = project_root().join("tests/fixtures/resstock/2025.1/bldg0019694");
+    let mut config = config(&home.join("home.xml"));
+    config.schedule = Some(InputSource::Path(home.join("in.schedules.csv")));
+    config.weather = WeatherInput::Path(
+        project_root().join("tests/fixtures/resstock/2025.1/weather/G5300330_2018.csv"),
+    );
+    config.settings.sim_config.weather_year = hares_input::WeatherYear::Actual;
+    let offset = hares_core::dwelling::site_offset(&config).expect("the site offset resolves");
+    config.settings.sim_config.start_time = offset
+        .with_ymd_and_hms(2018, 1, 1, 0, 0, 0)
+        .single()
+        .expect("the local start resolves");
+    config
+}
+
+/// The heat pump water heater's resolved typed config from the production
+/// resolver (`Dwelling::from_config`'s own resolution step).
+fn resolved_hpwh_config(hpxml: &Path) -> hares_equipment::HeatPumpWaterHeaterConfig {
+    let building = hares_input::hpxml::parse_hpxml(hpxml).expect("the HPXML parses");
+    let specs = hares_input::hpxml::equipment::resolve_equipment(
+        &building,
+        building.climate_zone_iecc.as_deref(),
+        None,
+        &hares_input::defaults::DefaultsStore::empty(),
+        None,
+        &mut Vec::new(),
+    )
+    .expect("the equipment resolves");
+    specs
+        .iter()
+        .find(|spec| spec.name == "Heat Pump Water Heater")
+        .expect("the dwelling has a heat pump water heater")
+        .typed_config
+        .as_ref()
+        .expect("the heat pump water heater carries a typed config")
+        .typed()
+        .expect("the heat pump water heater typed config")
+}
+
+/// The ResStock HPWH declares its compressor thermal output and its backup
+/// element capacity in the HPXML-native Btu/h and a hybrid operating mode;
+/// the production resolver maps all three onto their true fields, and the
+/// assembled dwelling carries the compressor capacity and the declared tank
+/// volume through to the equipment model and steps.
+#[test]
+fn resstock_hpwh_capacities_reach_the_assembled_dwelling() {
+    let home = project_root().join("tests/fixtures/resstock/2025.1/bldg0019694/home.xml");
+    let config = resolved_hpwh_config(&home);
+    // 6273 Btu/h of compressor thermal output, 15355 Btu/h of backup element
+    // capacity, and a hybrid/auto operating mode.
+    assert!(
+        (config.compressor_power_w.expect("compressor capacity") - 1838.4348).abs() < 1e-3,
+        "the compressor thermal output must map to the compressor field, got {:?}",
+        config.compressor_power_w
+    );
+    assert!(
+        (config.backup_element_power_w.expect("backup capacity") - 4500.1063).abs() < 1e-3,
+        "the backup element capacity must map to the backup field, got {:?}",
+        config.backup_element_power_w
+    );
+    assert_eq!(
+        config.hp_only_mode,
+        Some(false),
+        "hybrid/auto must resolve to the hybrid control strategy"
+    );
+
+    let mut dwelling =
+        Dwelling::from_config(resstock_hpwh_config()).expect("the resstock HPWH dwelling builds");
+    let (compressor_w, volume_m3) = {
+        let model = dwelling.resolved_model();
+        (
+            parameter(model, "Heat Pump Water Heater", "heating_capacity_w").value,
+            parameter(model, "Heat Pump Water Heater", "tank_volume_m3").value,
+        )
+    };
+    assert!(
+        (compressor_w - 1838.4348).abs() < 1e-3,
+        "the assembled compressor must carry the resolved thermal capacity, got {compressor_w} W"
+    );
+    let expected_volume_m3 = 50.0 * 0.9 * 0.003_785_411_784;
+    assert!(
+        (volume_m3 - expected_volume_m3).abs() < 1e-6,
+        "the declared 50 gal tank must be preserved, got {volume_m3} m3"
+    );
+
+    let step_result = dwelling.step().expect("the assembled dwelling steps");
+    assert!(step_result.net_electric_power_w.is_finite());
+}
+
+/// The cz4a fixture with its heat pump water heater moved to the given
+/// location and UEF, plus the given extra water-heating-system elements.
+/// Returns the temp directory, the HPXML path, and the built dwelling.
+fn lockout_hpwh_dwelling(
+    location: &str,
+    uniform_energy_factor: f64,
+    extra_elements: &str,
+    duration: Duration,
+) -> (tempfile::TempDir, PathBuf, Dwelling) {
+    let dir = fixture_dir("parity/cz4a_ashp_hpwh");
+    let xml = std::fs::read_to_string(dir.join("building.xml")).expect("the fixture HPXML reads");
+    for anchor in [
+        "<Location dataSource='software'>living space</Location>",
+        "<UniformEnergyFactor>3.75</UniformEnergyFactor>",
+        "<FirstHourRating>68.0</FirstHourRating>",
+    ] {
+        assert!(xml.contains(anchor), "missing HPXML anchor: {anchor}");
+    }
+    let edited = xml
+        .replace(
+            "<Location dataSource='software'>living space</Location>",
+            &format!("<Location>{location}</Location>"),
+        )
+        .replace(
+            "<UniformEnergyFactor>3.75</UniformEnergyFactor>",
+            &format!("<UniformEnergyFactor>{uniform_energy_factor}</UniformEnergyFactor>"),
+        )
+        .replace(
+            "<FirstHourRating>68.0</FirstHourRating>",
+            &format!("<FirstHourRating>68.0</FirstHourRating>{extra_elements}"),
+        );
+    let (tmp, hpxml_path) = write_hpxml(&edited);
+
+    let mut config = config(&hpxml_path);
+    config.schedule = Some(InputSource::Path(dir.join("schedule.csv")));
+    config.weather = WeatherInput::Path(dir.join("weather.epw"));
+    config.settings.sim_config.start_time =
+        chrono::DateTime::parse_from_rfc3339("2023-01-01T00:00:00-07:00")
+            .expect("the fixture start parses");
+    config.settings.sim_config.duration = duration;
+    let dwelling = Dwelling::from_config(config).expect("the lockout HPWH dwelling builds");
+    (tmp, hpxml_path, dwelling)
+}
+
+/// The index of the dwelling's heat pump water heater in its equipment list.
+fn hpwh_index(dwelling: &Dwelling) -> usize {
+    dwelling
+        .equipment()
+        .iter()
+        .position(|e| e.descriptor().equipment_type.as_ref() == "Heat Pump Water Heater")
+        .expect("the dwelling has a heat pump water heater")
+}
+
+/// Drive a backup-less heat-pump-only unit through a cold call during its
+/// ambient lockout and prove that neither a backup mode nor backup power
+/// appears through the full dwelling assembly.
+fn assert_backup_less_heat_pump_only_never_dispatches_backup(
+    location: &str,
+    uniform_energy_factor: f64,
+    ambient_is_locked_out: impl Fn(&Dwelling) -> bool,
+) {
+    use hares_types::OperatingMode;
+    use hares_types::telemetry_keys as tk;
+
+    let (_tmp, hpxml_path, mut dwelling) = lockout_hpwh_dwelling(
+        location,
+        uniform_energy_factor,
+        "<BackupHeatingCapacity>0</BackupHeatingCapacity>\
+         <HPWHOperatingMode>heat pump only</HPWHOperatingMode>",
+        Duration::hours(24),
+    );
+    let index = hpwh_index(&dwelling);
+
+    let config = resolved_hpwh_config(&hpxml_path);
+    assert_eq!(
+        config.backup_element_power_w,
+        Some(0.0),
+        "an explicit zero backup capacity must survive the resolution"
+    );
+    assert_eq!(
+        config.hp_only_mode,
+        Some(true),
+        "heat pump only must survive the resolution"
+    );
+    let setpoint_c = parameter(
+        dwelling.resolved_model(),
+        "Heat Pump Water Heater",
+        "setpoint_c",
+    )
+    .value;
+
+    let mut coldest_lockout_tank_c = f64::INFINITY;
+    for _ in 0..96 {
+        dwelling.step().expect("the dwelling steps");
+        let hpwh = &dwelling.equipment()[index];
+        let mode = hpwh.core_output().state.operating_mode;
+        assert!(
+            !matches!(
+                mode,
+                Some(OperatingMode::BackupElement | OperatingMode::Standby)
+            ),
+            "a unit with no backup element must never dispatch one, got {mode:?}"
+        );
+        let element_w = hpwh
+            .telemetry()
+            .get(tk::BACKUP_ELEMENT_POWER_W)
+            .expect("the unit reports its element power");
+        assert_eq!(element_w, 0.0, "the backup element must draw no power");
+        let tank_c = hpwh
+            .telemetry()
+            .get(tk::TANK_AVG_TEMP_C)
+            .expect("the unit reports its tank temperature");
+        if ambient_is_locked_out(&dwelling) {
+            coldest_lockout_tank_c = coldest_lockout_tank_c.min(tank_c);
+        }
+    }
+
+    // The guard is only exercised when the tank calls for heat during the
+    // lockout, not while the unit is idle or the compressor is available.
+    assert!(
+        coldest_lockout_tank_c < setpoint_c - 13.0,
+        "the run must draw the tank below the backup threshold during lockout: coldest \
+         {coldest_lockout_tank_c} C, setpoint {setpoint_c} C"
+    );
+}
+
+/// The standard compressor class is locked out by the 4.44 C
+/// `other non-freezing space` ambient floor, and its absent backup element
+/// stays off through a cold call.
+#[test]
+fn backup_less_heat_pump_only_never_enters_backup_element_mode() {
+    assert_backup_less_heat_pump_only_never_dispatches_backup(
+        "other non-freezing space",
+        3.75,
+        |dwelling| {
+            dwelling
+                .latest_env()
+                .ambient_air(hares_types::AmbientLocation::OtherNonFreezingSpace)
+                .expect("the non-freezing ambient is computed")
+                .dry_bulb_c
+                < (45.0_f64 - 32.0) * 5.0 / 9.0
+        },
+    );
+}
+
+/// A low-power 120 V unit remains available at 4.44 C, so its lockout case
+/// uses the cold outdoor ambient below its own 2.78 C floor. Its absent
+/// backup element stays off through a cold call in that regime too.
+#[test]
+fn backup_less_low_power_unit_never_enters_backup_element_mode_during_lockout() {
+    assert_backup_less_heat_pump_only_never_dispatches_backup("outside", 4.9, |dwelling| {
+        dwelling.latest_env().weather.outdoor_temp_c < (37.0_f64 - 32.0) * 5.0 / 9.0
+    });
+}
+
+/// An omitted backup element keeps the equipment model's 4500 W default
+/// through the full assembly: under ambient lockout the compressor is locked
+/// out and the default element is the only heat source, so it fires once the
+/// tank calls for heat.
+#[test]
+fn omitted_backup_element_defaults_to_4500_w_and_fires_on_lockout() {
+    use hares_types::telemetry_keys as tk;
+
+    let (_, _, mut dwelling) =
+        lockout_hpwh_dwelling("other non-freezing space", 3.75, "", Duration::hours(24));
+    let index = hpwh_index(&dwelling);
+
+    let mut peak_element_w = 0.0_f64;
+    for _ in 0..96 {
+        dwelling.step().expect("the dwelling steps");
+        let element_w = dwelling.equipment()[index]
+            .telemetry()
+            .get(tk::BACKUP_ELEMENT_POWER_W)
+            .expect("the unit reports its element power");
+        peak_element_w = peak_element_w.max(element_w);
+    }
+    assert!(
+        (peak_element_w - 4500.0).abs() < 1.0,
+        "an omitted backup element must default to 4500 W and fire under lockout, peak \
+         {peak_element_w} W"
+    );
+}

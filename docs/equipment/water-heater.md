@@ -56,7 +56,7 @@ graph LR
 
 ## Reactive Power
 
-All water heater types carry `CoreCapabilities::REACTIVE` and report signed reactive power on port, CoreOutput, and telemetry. Per-family power factors are defined in the class-defaults table in [power-factor.md](./power-factor.md). The pre-existing port-vs-CoreOutput inconsistency (port had Q from ZIP but CoreOutput was `None`) is fixed — all three channels agree. Reactive power follows Rule R1: `Q = P · tan(acos(pf)) · reactive_base(V)` computed from the already-computed real power.
+All water heater types carry `CoreCapabilities::REACTIVE` and report signed reactive power on port, CoreOutput, and telemetry. Per-family power factors are defined in the class-defaults table in [power-factor.md](./power-factor.md). The pre-existing port-vs-CoreOutput inconsistency (port had Q from ZIP but CoreOutput was `None`) is fixed; all three channels agree. Reactive power follows Rule R1: `Q = P · tan(acos(pf)) · reactive_base(V)` computed from the already-computed real power.
 
 | WH Type | PF | Notes |
 |---------|----|-------|
@@ -140,7 +140,7 @@ fan-motor class row) but adds no heat to the tank or zone.
 
 **HPXML mapping**: the HPXML schema has no standard `WaterHeatingSystem`
 element for water-heater fan power, so HARES reads
-`WaterHeatingSystem/extension/FanPowerWatts` — the same extension convention
+`WaterHeatingSystem/extension/FanPowerWatts`, the same extension convention
 used for HVAC systems (and by OCHRE's HPXML parser). The optional `units`
 attribute is checked at the hares-input boundary (`W` default per the element
 name; `kW` converted; anything else rejected with a warning). Absent → 0 W,
@@ -160,7 +160,8 @@ leaving existing simulations unchanged.
 
 ### COP & Capacity Curves
 
-Biquadratic functions of wet-bulb temperature and tank average temperature:
+Biquadratic functions of wet-bulb temperature and the condenser-weighted
+lower-tank temperature:
 ```
 COP(wb, T_tank) = c0 + c1*wb + c2*wb^2 + c3*T_tank + c4*T_tank^2 + c5*wb*T_tank
 ```
@@ -170,13 +171,32 @@ midpoint re-normalization, so a unit rated `cop_rated` reports
 `COP = cop_rated * cop_curve(wb, T_tank)`, the OCHRE, EnergyPlus and
 OS-HPXML convention. The optional `cop_curve_is_normalized` field defaults
 to `false` (direct scaling); an explicit `true` re-anchors the active curve
-at the reference wet-bulb and tank temperature, including the linear blend
-when the low-power curve is cross-faded in. Capacity curves are never
-normalized.
+at the legacy reference conditions (`25 C` wet-bulb, `45 C` tank), including
+the linear blend when the low-power curve is cross-faded in. Capacity curves
+are never normalized.
+
+`T_tank` is the condenser-weighted lower-tank temperature, not the whole-tank
+average: the condenser heats the lower tank, so sensing the volume-weighted
+average depresses post-draw COP on a stratified tank. The weighting is the
+exact top-down interval-overlap projection of the 12-node OCHRE calibration
+onto the tank's node count, computed once at initialization and shared by the
+heat injection and the curve sensing. `tk::TANK_AVG_TEMP_C` telemetry remains
+the volume-weighted whole-tank average.
+
+The tank-temperature curve domain is `(0.0, 100.0) C`, so cold post-draw
+lower-tank water is no longer clamped at `20 C` and the curve evaluates at its
+true temperature. The wet-bulb domain stays `(5.0, 45.0) C`.
 
 ### Condenser Heat Distribution
 
-12-node default: bottom-biased OCHRE-calibrated weights `[0,0,0,0,0,5,10,15,20,25,30,5] / 110`
+The condenser weights are one OCHRE-calibrated reference distribution,
+`OCHRE_12NODE_CONDENSER_WEIGHTS = [0,0,0,0,0,5,10,15,20,25,30,5]` (top-down
+index 0 is the hottest node, sum 110), projected onto the tank's node count by
+exact top-down interval overlap and normalized once at initialization. The
+6-node default projects to `[0,0,5,25,45,35] / 110`, 2 nodes to `[0.0, 1.0]`,
+1 node to `[1.0]`, and 12 nodes to the literal calibration. The same
+normalized slice drives both the heat injection and the curve sensing, with no
+per-step allocation.
 
 ### Evaporator Cooling Effect
 
@@ -190,6 +210,12 @@ normalized.
 - Ambient bounds: 7.2C-43.3C standard; 2.8C-62.8C low-power
 - Minimum on-time: 600s default (prevents short-cycling)
 - Backup element: fires at setpoint - offset (default 13C), 4500W default
+- Backup is available only when the unit has one (`backup_element_power_w >
+  0.0`): a backup-less 120 V unit never enters `BackupElement` mode. In the
+  ambient range, `hp_only_mode` suppresses the backup while the compressor is
+  available; outside the ambient range the compressor is locked out and an
+  available backup element is the only heat source, so ambient lockout runs
+  the backup even in `hp_only_mode`, matching OCHRE and OpenStudio-HPXML
 - Under `MutuallyExclusive`, the compressor runs the normal band
   `(setpoint - offset, setpoint - deadband)`; at or below `setpoint - offset`
   the backup element takes over once the compressor's minimum on-time has
@@ -200,6 +226,28 @@ normalized.
 ### Composite Control Temperature
 
 Weighted average: `0.75 * T_upper_node + 0.25 * T_lower_node` (OCHRE convention for usable energy representation)
+
+### HPXML Mapping and Autosizing
+
+- `<HeatingCapacity>` is the compressor's thermal output `[W_th]` (HPXML
+  v3.x/v4.x), mapped directly onto `compressor_power_w` and never multiplied
+  by a COP. A non-finite or non-positive value fails closed. HPXML v5.0 and
+  OpenStudio-HPXML v1.13 switch this element to electric input; a future
+  schema gate must branch on the schema version.
+- `<BackupHeatingCapacity>` is the backup element's electric capacity
+  `[W_e]`, mapped onto `backup_element_power_w`. A non-finite or negative
+  value fails closed; an explicit `0` is preserved for a backup-less 120 V
+  unit, and an omitted element keeps the `4500 W` default.
+- `<HPWHOperatingMode>` maps onto `hp_only_mode`: `hybrid/auto` selects
+  `false`, `heat pump only` selects `true`, and an absent element leaves the
+  hybrid default. An unsupported or unknown mode fails closed.
+
+When `<HeatingCapacity>` is absent, the dwelling autosizer sizes the
+compressor from the effective rated COP as `500 * cop_eff * autosize_factor`
+(the OCHRE / OpenStudio-HPXML v1.12 compressor sizing), leaving
+`backup_element_power_w` and the declared tank volume untouched. The
+electric-resistance first-hour-rating sizing applies to the other water
+heater classes only.
 
 ### Port Interactions
 
@@ -263,7 +311,7 @@ keeps an energized bus and its water heating (see
 [outage-behavior.md](../outage-behavior.md) for the system-wide semantics
 that generalize this table to all equipment families). Gating happens
 **at the root of dispatch** (control/element level), never by merely
-zeroing the reported electric draw — tank energy change always equals
+zeroing the reported electric draw; tank energy change always equals
 delivered heat minus losses:
 
 | WH Type | During outage | Notes |
