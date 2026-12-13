@@ -13,6 +13,7 @@ use hares_equipment::hvac::heating_config::{
     GasBoilerConfig, GasFurnaceConfig, HvacSetpointConfig, IdealHvacConfig,
 };
 use hares_input::{EquipmentSpec, HvacRating};
+use hares_physics::hvac_ratings::ashp_single_speed_hspf_to_eir_47;
 use hares_types::FuelType;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -1226,7 +1227,11 @@ fn heat_pump_heater_spec(
     // scalar during composition, so neither path takes the class default.
     let use_rating = dx.rating.is_some();
     let hspf_value = hspf.unwrap_or(8.2);
-    let heating_eir = BTU_PER_HR_PER_W / hspf_value.max(1e-6);
+    // The 47 F gross rated EIR follows the OpenStudio-HPXML regression, not
+    // the seasonal HSPF reciprocal; an out-of-domain rating fails closed
+    // rather than defaulting to a fabricated rated point.
+    let heating_eir = ashp_single_speed_hspf_to_eir_47(hspf_value)
+        .ok_or_else(|| PyValueError::new_err("hspf must be positive and finite"))?;
     let mut params = Map::new();
 
     if autosize {
@@ -2656,6 +2661,87 @@ pub fn electric_furnace_spec_from_py(ef: &PyElectricFurnace) -> PyResult<Equipme
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Python heat-pump heater builder converts the default and explicit
+    /// `HSPF` through the 47 F gross rated regression, and rejects an
+    /// out-of-domain `hspf` instead of defaulting.
+    #[test]
+    fn heat_pump_heater_spec_uses_the_47f_regression() {
+        let dx = DxExtensions::default();
+        let expected = ashp_single_speed_hspf_to_eir_47(8.2).expect("8.2 HSPF converts");
+
+        let default_spec = heat_pump_heater_spec(
+            "ASHP Heater",
+            false,
+            Some(10_000.0),
+            None,
+            None,
+            Some(false),
+            Some(5_000.0),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &dx,
+            &None,
+        )
+        .expect("the default-HSPF heater spec builds");
+        assert_eq!(
+            default_spec.parameters.get("heating_eir"),
+            Some(&json!(expected)),
+            "the default HSPF 8.2 must carry the 47 F rated EIR"
+        );
+
+        let explicit_spec = heat_pump_heater_spec(
+            "ASHP Heater",
+            false,
+            Some(10_000.0),
+            Some(8.2),
+            None,
+            Some(false),
+            Some(5_000.0),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &dx,
+            &None,
+        )
+        .expect("the explicit-HSPF heater spec builds");
+        assert_eq!(
+            explicit_spec.parameters.get("efficiency_hspf"),
+            Some(&json!(8.2)),
+            "an explicit HSPF reaches the resolver as efficiency_hspf"
+        );
+        assert!(
+            explicit_spec.parameters.get("heating_eir").is_none(),
+            "an explicit HSPF must resolve through the regression, not a baked EIR"
+        );
+
+        let err = heat_pump_heater_spec(
+            "ASHP Heater",
+            false,
+            Some(10_000.0),
+            Some(0.0),
+            None,
+            Some(false),
+            Some(5_000.0),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &dx,
+            &None,
+        )
+        .expect_err("an invalid hspf must fail closed");
+        assert!(err.to_string().contains("hspf"), "got: {err}");
+    }
 
     #[test]
     fn measured_stage_eirs_supply_omitted_scalar_eir() {

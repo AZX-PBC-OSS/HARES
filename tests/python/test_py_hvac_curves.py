@@ -25,6 +25,7 @@ from hares import (
     AirConditioner,
     ASHPCooler,
     ASHPHeater,
+    Dwelling,
     DwellingBlueprint,
     ElectricBaseboard,
     ElectricBoiler,
@@ -258,6 +259,94 @@ class TestConstructorSurface:
         assert rac.rating == EER_RATING
         assert rac.plf_cd == 0.25
         assert rac.curves is None
+
+
+# ---------------------------------------------------------------------------
+# Single-speed air-source 47 F rated COP
+# ---------------------------------------------------------------------------
+
+
+def _rated_eir(dw: Dwelling, name: str) -> float:
+    """The resolved rated EIR of the named equipment from the built dwelling's
+    read-back, after autosizing and defaults resolution."""
+    resolved = next(entry for entry in dw.resolved_model()["equipment"] if entry["name"] == name)
+    parameters = {parameter["name"]: parameter["value"] for parameter in resolved["parameters"]}
+    return float(parameters["rated_eir"])
+
+
+class TestSingleSpeedHeatPumpRatedCop:
+    """A single-speed air-source heat pump maps its seasonal HSPF to the
+    OpenStudio-HPXML 47 F gross rated COP, so the default HSPF 8.2 and an
+    explicit ``hspf=8.2`` land on the same rated EIR through the real
+    autosize and resolution path rather than the inflated seasonal
+    3.412/HSPF reciprocal."""
+
+    # The 47 F gross rated EIR at the default HSPF 8.2.
+    EIR_47_AT_8_2 = 0.278575
+    SEASONAL_RECIPROCAL_AT_8_2 = 3.412141633 / 8.2
+
+    def test_default_and_explicit_hspf_resolve_the_same_rated_eir(self) -> None:
+        # A central ASHP needs a backup capacity to build; it does not affect
+        # the compressor rated EIR.
+        default = _replace_hvac(
+            _blueprint(),
+            heating=ASHPHeater("HP", capacity_w=10_000.0, backup_capacity_w=5_000.0),
+        )
+        explicit = _replace_hvac(
+            _blueprint(),
+            heating=ASHPHeater("HP", capacity_w=10_000.0, hspf=8.2, backup_capacity_w=5_000.0),
+        )
+
+        default_eir = _rated_eir(default.build(), "HP")
+        explicit_eir = _rated_eir(explicit.build(), "HP")
+
+        assert default_eir == pytest.approx(self.EIR_47_AT_8_2, abs=1e-6)
+        assert explicit_eir == pytest.approx(self.EIR_47_AT_8_2, abs=1e-6)
+        assert default_eir == pytest.approx(explicit_eir, rel=1e-9)
+        # The 47 F rated point is not the seasonal HSPF reciprocal.
+        assert abs(default_eir - self.SEASONAL_RECIPROCAL_AT_8_2) > 0.05
+
+    def test_mshp_default_hspf_resolves_the_47f_rated_eir(self) -> None:
+        bp = _replace_hvac(_blueprint(), heating=MSHPHeater("MH", capacity_w=10_000.0))
+        assert _rated_eir(bp.build(), "MH") == pytest.approx(self.EIR_47_AT_8_2, abs=1e-6)
+
+    @pytest.mark.parametrize("factory", [ASHPHeater, MSHPHeater], ids=["ashp", "mshp"])
+    def test_single_speed_hspf_entry_points_agree(self, factory) -> None:
+        rating: HvacRating = {"kind": "HSPF", "value": 8.2}
+        default = factory(
+            "HP",
+            capacity_w=10_000.0,
+            backup_capacity_w=5_000.0,
+            speed_control_mode="single_speed",
+        )
+        scalar = factory(
+            "HP",
+            capacity_w=10_000.0,
+            hspf=8.2,
+            backup_capacity_w=5_000.0,
+            speed_control_mode="single_speed",
+        )
+        declared = factory(
+            "HP",
+            capacity_w=10_000.0,
+            rating=rating,
+            backup_capacity_w=5_000.0,
+            speed_control_mode="single_speed",
+        )
+
+        default_eir = _rated_eir(_replace_hvac(_blueprint(), heating=default).build(), "HP")
+        scalar_eir = _rated_eir(_replace_hvac(_blueprint(), heating=scalar).build(), "HP")
+        declared_eir = _rated_eir(_replace_hvac(_blueprint(), heating=declared).build(), "HP")
+
+        assert default_eir == pytest.approx(self.EIR_47_AT_8_2, abs=1e-6)
+        assert scalar_eir == pytest.approx(default_eir, rel=1e-9)
+        assert declared_eir == pytest.approx(default_eir, rel=1e-9)
+
+    @pytest.mark.parametrize("factory", [ASHPHeater, MSHPHeater], ids=["ashp", "mshp"])
+    @pytest.mark.parametrize("hspf", [0.0, -5.0, float("nan"), float("inf")])
+    def test_invalid_hspf_raises_value_error(self, factory, hspf: float) -> None:
+        with pytest.raises(ValueError, match="hspf"):
+            factory("HP", capacity_w=10_000.0, hspf=hspf)
 
 
 # ---------------------------------------------------------------------------
