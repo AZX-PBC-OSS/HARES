@@ -3293,13 +3293,18 @@ impl HeatPumpHeaterCore {
             decoded.operating_mode,
             OperatingMode::HeatingHP | OperatingMode::HeatingHPAndER
         );
-        if !compressor_mode {
-            // Restore the neutral compressor-off values directly: PLF and
-            // runtime are derived telemetry, not additional checkpoint state.
-            self.hvac.runtime.plf_state = 1.0;
-            self.telemetry.insert(tk::PART_LOAD_FACTOR, 1.0);
-            self.telemetry.insert(tk::RUNTIME_FRACTION, 0.0);
-        }
+        // PLF is derived from the checkpointed duty and speed; a mode with no
+        // compressor call restores the neutral value. Runtime stays zero at the
+        // restore instant because compressor draw is not checkpointed. The next
+        // step recomputes both from actual operation.
+        let plf = if compressor_mode {
+            self.hvac.part_load_factor(decoded.duty_cycle)
+        } else {
+            1.0
+        };
+        self.hvac.runtime.plf_state = plf;
+        self.telemetry.insert(tk::PART_LOAD_FACTOR, plf);
+        self.telemetry.insert(tk::RUNTIME_FRACTION, 0.0);
         self.telemetry.insert(
             tk::DEFROST_ACTIVE,
             if decoded.defrost_active { 1.0 } else { 0.0 },
@@ -9419,6 +9424,7 @@ mod tests {
             Some(OperatingMode::HeatingHPAndER)
         );
         assert_eq!(restored.core_output().performance.cop, None);
+        assert_eq!(restored.telemetry().get(tk::PART_LOAD_FACTOR), Some(1.0));
         assert_eq!(restored.telemetry().get(tk::RUNTIME_FRACTION), Some(0.0));
     }
 
@@ -9655,6 +9661,58 @@ mod tests {
             "electric_w must not exceed limit after ER shed; \
              electric={limited_electric_w:.4}, limit={limit_w:.4}"
         );
+    }
+
+    /// A zero power limit sheds ER and scales the compressor to zero, but the
+    /// ground-loop pump remains energized by the compressor call. That pump draw
+    /// keeps the combined mode active, so compressor telemetry must come from the
+    /// actual compressor draw rather than the mode label.
+    #[test]
+    fn power_limited_combined_mode_with_loop_pump_reports_zero_compressor_runtime() {
+        let mut typed = gshp_typed_config();
+        typed.common.backup_capacity_w = Some(4_000.0);
+        typed.common.backup_eir = Some(1.0);
+        typed.common.fan_power_w = Some(0.0);
+        let cfg = EquipmentConfig::from_typed(
+            "gshp_power_limited".to_string(),
+            "GSHP Heater".to_string(),
+            typed,
+        )
+        .unwrap();
+        let environment = env(18.0, 5.0, 0.003);
+        let mut eq = GshpHeater::new(cfg.clone());
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.init(&cfg, &environment).unwrap();
+        eq.apply_control(&ControlSignal::ModeOverride {
+            mode: OperatingMode::HeatingHPAndER,
+        })
+        .unwrap();
+        eq.apply_control(&ControlSignal::PowerLimit {
+            max_power_w: 0.0,
+            ramp_rate_w_per_s: None,
+        })
+        .unwrap();
+        assert_eq!(
+            eq.update_control(&environment),
+            OperatingMode::HeatingHPAndER
+        );
+
+        eq.step(&environment, Duration::from_secs(60), &mut ports)
+            .unwrap();
+
+        assert_eq!(eq.telemetry().get(tk::COMPRESSOR_KW), Some(0.0));
+        assert_eq!(eq.telemetry().get(tk::HP_CAPACITY_W), Some(0.0));
+        assert_eq!(eq.telemetry().get(tk::ER_CAPACITY_W), Some(0.0));
+        assert!(
+            eq.telemetry().get(tk::PUMP_POWER_KW).unwrap_or(0.0) > 0.0,
+            "the loop pump must keep the combined mode active after the compressor is shed"
+        );
+        assert_eq!(
+            eq.core_output().state.operating_mode,
+            Some(OperatingMode::HeatingHPAndER)
+        );
+        assert_eq!(eq.core_output().performance.cop, None);
+        assert_eq!(eq.telemetry().get(tk::RUNTIME_FRACTION), Some(0.0));
     }
 
     // After the soft lockout timeout fires, ER must remain available even if
@@ -10656,6 +10714,46 @@ mod tests {
             )
             .expect("the restored heating output must satisfy the core contract");
         }
+    }
+
+    /// A compressor-mode checkpoint reconstructs PLF from the persisted duty
+    /// and speed instead of leaving the fresh telemetry placeholder.
+    #[test]
+    fn checkpoint_restores_compressor_plf_from_duty_and_speed() {
+        let mut cfg = heater_config();
+        cfg.test_extras_mut()
+            .insert("use_ideal_capacity".to_string(), true.into());
+        let mut environment = env(18.0, 5.0, 0.003);
+        environment.time_res = ChronoDuration::minutes(15);
+        let mut source = ASHPHeater::new(cfg.clone());
+        source.init(&cfg, &environment).unwrap();
+        source
+            .apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: 4_000.0,
+                degraded: false,
+            })
+            .unwrap();
+        assert_eq!(
+            source.update_control(&environment),
+            OperatingMode::HeatingHP
+        );
+        source
+            .step(
+                &environment,
+                Duration::from_secs(900),
+                &mut PortSlots::from_declarations(source.ports()),
+            )
+            .unwrap();
+        let plf = source.telemetry().get(tk::PART_LOAD_FACTOR).unwrap();
+        assert!((0.0..1.0).contains(&plf), "fixture must be part-load");
+        let state = source.save_state().unwrap();
+
+        let mut restored = ASHPHeater::new(cfg.clone());
+        restored.init(&cfg, &environment).unwrap();
+        restored.load_state(&state).unwrap();
+
+        assert_eq!(restored.telemetry().get(tk::PART_LOAD_FACTOR), Some(plf));
+        assert_eq!(restored.core.hvac.runtime.plf_state, plf);
     }
 
     /// An ER-only checkpoint restores the same compressor-off telemetry the
