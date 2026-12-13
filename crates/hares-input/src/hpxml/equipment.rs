@@ -1685,8 +1685,9 @@ mod tests {
                   <SystemIdentifier id="LeakSupply"/>
                   <DuctType>supply</DuctType>
                   <DuctLeakage>
-                    <Value>10</Value>
+                    <Value>0.10</Value>
                     <Units>Percent</Units>
+                    <TotalOrToOutside>to outside</TotalOrToOutside>
                   </DuctLeakage>
                 </DuctLeakageMeasurement>
                 <Ducts>
@@ -1744,6 +1745,14 @@ mod tests {
         assert!(
             furnace.parameters.contains_key("duct_supply_leakage_frac"),
             "raw duct supply leakage must be passed through"
+        );
+        assert_eq!(
+            furnace
+                .parameters
+                .get("duct_supply_leakage_frac")
+                .and_then(|v| v.as_f64()),
+            Some(0.10),
+            "HPXML Percent duct leakage is a fraction and must pass through verbatim"
         );
     }
 

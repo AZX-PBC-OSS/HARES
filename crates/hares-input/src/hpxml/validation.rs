@@ -324,6 +324,30 @@ pub fn validate_building_ranges(building: &Building) -> ValidationReport {
                 format!("must be in [20, 1000] m^2, got {area_m2:.3}"),
             ));
         }
+        // Programmatic `Building` callers (the Python API and manual
+        // construction) bypass the HPXML parser's fail-closed duct-leakage
+        // checks, so validate the same domain here.
+        for duct in &zone.duct_systems {
+            if let Some(frac) = duct.leakage_fraction
+                && !(frac.is_finite() && (0.0..1.0).contains(&frac))
+            {
+                report.errors.push(ValidationError::new(
+                    "DuctLeakage",
+                    format!(
+                        "duct leakage fraction must be a dimensionless value in [0, 1) \
+                         (HPXML Units='Percent' is already fractional), got {frac}"
+                    ),
+                ));
+            }
+            if let Some(cfm25) = duct.leakage_cfm25
+                && !(cfm25.is_finite() && cfm25 >= 0.0)
+            {
+                report.errors.push(ValidationError::new(
+                    "DuctLeakage",
+                    format!("duct leakage CFM25 must be finite and non-negative, got {cfm25}"),
+                ));
+            }
+        }
     }
 
     if let Some(ach50) = building.infiltration_ach50
@@ -1036,6 +1060,56 @@ mod tests {
                 .warnings
                 .iter()
                 .any(|w| matches!(w, ValidationWarning { field, .. } if field == "PVTilt"))
+        );
+    }
+
+    /// Programmatic `Building` callers bypass the parser's fail-closed duct
+    /// leakage checks, so `validate_building_ranges` must reject out-of-range
+    /// values on `zone.duct_systems`.
+    #[test]
+    fn duct_leakage_range_validation_covers_programmatic_buildings() {
+        use crate::hpxml::building::{DuctLocation, DuctSystem, DuctType};
+
+        let duct = |leakage_fraction: Option<f64>, leakage_cfm25: Option<f64>| DuctSystem {
+            id: "programmatic".to_string(),
+            leakage_fraction,
+            leakage_cfm25,
+            insulation_r_value_m2_k_w: Some(0.5),
+            surface_area_m2: Some(10.0),
+            location: DuctLocation::OutsideConditionedSpace,
+            duct_type: DuctType::Supply,
+        };
+
+        for (label, fraction, cfm25) in [
+            ("fraction below zero", Some(-0.1), None),
+            ("fraction one", Some(1.0), None),
+            ("fraction above one", Some(12.0), None),
+            ("fraction NaN", Some(f64::NAN), None),
+            ("negative CFM25", None, Some(-1.0)),
+            ("infinite CFM25", None, Some(f64::INFINITY)),
+        ] {
+            let mut building = parse_building(BASE_XML).expect("base document parses");
+            building.zones[0].duct_systems = vec![duct(fraction, cfm25)];
+            let report = validate_building_ranges(&building);
+            assert!(
+                report.errors.iter().any(|e| e.field == "DuctLeakage"),
+                "{label}: a DuctLeakage error is required, got {:?}",
+                report.errors
+            );
+        }
+
+        let mut building = parse_building(BASE_XML).expect("base document parses");
+        building.zones[0].duct_systems = vec![
+            duct(Some(0.0), None),
+            duct(Some(0.99), None),
+            duct(None, Some(0.0)),
+            duct(None, Some(250.0)),
+        ];
+        let report = validate_building_ranges(&building);
+        assert!(
+            !report.errors.iter().any(|e| e.field == "DuctLeakage"),
+            "valid programmatic duct leakage must not be reported, got {:?}",
+            report.errors
         );
     }
 

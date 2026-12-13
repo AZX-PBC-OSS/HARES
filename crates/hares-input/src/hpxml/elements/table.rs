@@ -2846,6 +2846,14 @@ pub static TOTAL_ANNUAL_POWER_CONSUMPTION_IN_STANDBY_MODE: HpxmlElement = HpxmlE
     description: "the <TotalAnnualPowerConsumptionInStandbyMode> element the parser reads under its parent",
 };
 
+/// the `<TotalOrToOutside>` element the parser reads under its parent
+pub static TOTAL_OR_TO_OUTSIDE: HpxmlElement = HpxmlElement {
+    name: "TotalOrToOutside",
+    context: "BuildingDetails/Systems/HVAC/HVACDistribution/DistributionSystemType/AirDistribution/DuctLeakageMeasurement/DuctLeakage/TotalOrToOutside",
+    unit: None,
+    description: "whether a <DuctLeakage> measurement is 'to outside' or 'total'",
+};
+
 /// the `<TotalRecoveryEfficiency>` element the parser reads under its parent
 pub static TOTAL_RECOVERY_EFFICIENCY: HpxmlElement = HpxmlElement {
     name: "TotalRecoveryEfficiency",
@@ -3602,6 +3610,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &TILT,
     &TIME_ZONE,
     &TOTAL_ANNUAL_POWER_CONSUMPTION_IN_STANDBY_MODE,
+    &TOTAL_OR_TO_OUTSIDE,
     &TOTAL_RECOVERY_EFFICIENCY,
     &TOTAL_SETBACK_HOURSPER_WEEK_HEATING,
     &TOTAL_SETUP_HOURSPER_WEEK_COOLING,

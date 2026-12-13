@@ -620,7 +620,7 @@ const DUCTED_FURNACE_SYSTEMS: &str = r#"<Systems>
           <DuctLeakageMeasurement>
             <SystemIdentifier id="LeakSupply"/>
             <DuctType>supply</DuctType>
-            <DuctLeakage><Value>10</Value><Units>Percent</Units></DuctLeakage>
+            <DuctLeakage><Value>0.10</Value><Units>Percent</Units><TotalOrToOutside>to outside</TotalOrToOutside></DuctLeakage>
           </DuctLeakageMeasurement>
           <Ducts>
             <SystemIdentifier id="SupplyDuct1"/>

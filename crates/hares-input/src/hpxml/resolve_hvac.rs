@@ -1403,10 +1403,12 @@ fn compute_duct_config(
     let house_vol = duct_params.house_volume_m3;
     // Start with the static per-duct leakage fractions (fractional, dimensionless).
     // CFM25 values, if present, override these after fan flow becomes available.
-    let mut supply_leak = duct_params.supply_leakage_frac.clamp(0.0, 1.0);
+    // Out-of-range static leakage is not clamped: `calculate_dse` reports it as
+    // a typed physics error rather than silently biasing the DSE.
+    let mut supply_leak = duct_params.supply_leakage_frac;
     let supply_area = duct_params.supply_area_m2;
     let supply_r = duct_params.supply_r_m2_k_w;
-    let mut return_leak = duct_params.return_leakage_frac.clamp(0.0, 1.0);
+    let mut return_leak = duct_params.return_leakage_frac;
     let return_area = duct_params.return_area_m2;
     let return_r = duct_params.return_r_m2_k_w;
 
@@ -8873,6 +8875,28 @@ mod tests {
             config.dse_heat.unwrap() < 1.0,
             "DSE must reflect duct losses for nonzero leakage fraction"
         );
+    }
+
+    /// A static leakage fraction outside [0, 1] is a typed physics error, not
+    /// a silent clamp: a programmatic `Building` can carry one, and clamping
+    /// would quietly bias the ASHRAE 152 DSE.
+    #[test]
+    fn compute_duct_config_rejects_out_of_range_static_leakage() {
+        for (label, supply, return_leak) in [
+            ("supply above one", 1.5, 0.05),
+            ("return above one", 0.08, 1.5),
+            ("supply below zero", -0.1, 0.05),
+        ] {
+            let mut params = ducted_dse_params(2);
+            params.supply_leakage_frac = supply;
+            params.return_leakage_frac = return_leak;
+            let err = compute_duct_config(&params, 12_000.0, true, 1, false, None)
+                .expect_err(&format!("{label} must be a typed error"));
+            assert!(
+                matches!(err, HpxmlError::Equipment(HaresError::Physics(_))),
+                "{label}: expected HpxmlError::Equipment(HaresError::Physics), got {err:?}"
+            );
+        }
     }
 
     #[test]
