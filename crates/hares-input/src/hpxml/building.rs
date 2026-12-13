@@ -3922,11 +3922,22 @@ fn parse_duct_systems(
     zones: &mut HashMap<String, Zone>,
     parse_warnings: &mut Vec<Warning>,
 ) -> Result<(), HpxmlError> {
+    let mut hvac_distribution_nodes = Vec::new();
+    details.descendants(&HVAC_DISTRIBUTION, &mut hvac_distribution_nodes);
     let mut air_dist_nodes = Vec::new();
-    details.descendants(&AIR_DISTRIBUTION, &mut air_dist_nodes);
-    for air_dist in &air_dist_nodes {
+    for hvac_distribution in &hvac_distribution_nodes {
+        let hvac_distribution_id =
+            element_id(hvac_distribution).unwrap_or_else(|| "unknown".to_string());
+        let mut nested = Vec::new();
+        hvac_distribution.descendants(&AIR_DISTRIBUTION, &mut nested);
+        for air_dist in nested {
+            let air_distribution_id =
+                element_id(air_dist).unwrap_or_else(|| hvac_distribution_id.clone());
+            air_dist_nodes.push((air_dist, air_distribution_id));
+        }
+    }
+    for (air_dist, air_distribution_id) in air_dist_nodes {
         let leakage = parse_air_distribution_leakage(air_dist)?;
-        let air_distribution_id = element_id(air_dist).unwrap_or_else(|| "unknown".to_string());
         let mut child_ducts = Vec::new();
         air_dist.descendants(&DUCTS, &mut child_ducts);
 
@@ -10188,35 +10199,7 @@ mod tests {
     /// section is minimal but valid, so a duct-leakage failure is the parse's
     /// only possible error.
     fn duct_leakage_document(air_distributions: &[&str]) -> String {
-        let hvac_distributions = air_distributions
-            .iter()
-            .map(|air_distribution| {
-                format!(
-                    "<HVACDistribution><DistributionSystemType>\
-                     {air_distribution}</DistributionSystemType></HVACDistribution>"
-                )
-            })
-            .collect::<String>();
-        format!(
-            r#"<HPXML schemaVersion="4.0" xmlns="http://hpxmlonline.com/2019/10">
-  <Building>
-    <BuildingDetails>
-      <BuildingSummary>
-        <Site><SiteType>suburban</SiteType></Site>
-        <BuildingConstruction>
-          <ConditionedFloorArea>1000</ConditionedFloorArea>
-          <ConditionedBuildingVolume>8000</ConditionedBuildingVolume>
-          <NumberofConditionedFloorsAboveGrade>1</NumberofConditionedFloorsAboveGrade>
-        </BuildingConstruction>
-      </BuildingSummary>
-      <Enclosure/>
-      <Systems>
-        <HVAC>{hvac_distributions}</HVAC>
-      </Systems>
-    </BuildingDetails>
-  </Building>
-</HPXML>"#
-        )
+        duct_system_document("", air_distributions)
     }
 
     /// One `<DuctLeakageMeasurement>` with the given `<DuctLeakage>` body, so
@@ -11358,12 +11341,21 @@ mod tests {
                 duct_with("DuctB", "supply", "attic - unvented", Some("0"), None, None),
             ],
         );
-        assert_error_variant(
-            parse_building(&duct_system_document(ATTIC_ENCLOSURE, &[&zero_total]))
-                .expect_err("zero total weight"),
-            "InvalidField",
-            "zero total weight",
+        let xml = duct_system_document(ATTIC_ENCLOSURE, &[&zero_total]).replacen(
+            "<HVACDistribution>",
+            "<HVACDistribution><SystemIdentifier id=\"AtticDistribution\"/>",
+            1,
         );
+        let err = parse_building(&xml).expect_err("zero total weight");
+        match err {
+            HpxmlError::InvalidField {
+                path, system_id, ..
+            } => {
+                assert_eq!(path, "AirDistribution");
+                assert_eq!(system_id, "AtticDistribution");
+            }
+            other => panic!("expected InvalidField, got {other:?}"),
+        }
     }
 
     /// An explicit zero measurement is assigned verbatim to every participant

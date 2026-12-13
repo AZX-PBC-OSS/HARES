@@ -1782,6 +1782,14 @@ pub static HVAC_CONTROL: HpxmlElement = HpxmlElement {
     description: "the <HVACControl> element the parser reads under its parent",
 };
 
+/// the `<HVACDistribution>` element the parser reads under its parent
+pub static HVAC_DISTRIBUTION: HpxmlElement = HpxmlElement {
+    name: "HVACDistribution",
+    context: "BuildingDetails/Systems/HVAC/HVACDistribution",
+    unit: None,
+    description: "the <HVACDistribution> element the parser reads under its parent",
+};
+
 /// the `<HVACPlant>` element the parser reads under its parent
 pub static HVAC_PLANT: HpxmlElement = HpxmlElement {
     name: "HVACPlant",
@@ -3549,6 +3557,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &HSPF_2,
     &HVAC,
     &HVAC_CONTROL,
+    &HVAC_DISTRIBUTION,
     &HVAC_PLANT,
     &IGNITION_TYPE,
     &INFILTRATION_HEIGHT,
