@@ -1805,35 +1805,62 @@ impl StepPipeline {
     }
 
     /// The ZIP-adjusted gross load an inline bypass UPS carries on its
-    /// backed buses. Ordinary loads have committed before storage steps, so
-    /// this is the same metered load the electrical solver will resolve.
-    fn bypass_downstream_adjusted_w(d: &Dwelling, idx: usize) -> Option<f64> {
+    /// transitively backed buses, plus the raw load and the interrupted
+    /// switchover load. Ordinary loads have committed before storage steps,
+    /// so this is the same metered load the electrical solver will resolve.
+    /// During an outage only buses coupled into the UPS's live component
+    /// count, so an isolated non-bypass child island is excluded while a
+    /// nested bypass chain stays included; while utility is up the whole
+    /// precomputed subtree passes through.
+    fn bypass_downstream_load(d: &Dwelling, idx: usize) -> Option<BypassDownstreamLoad> {
         let equipment = d.equipment[idx].as_ref();
         if !equipment.bypass_mode() {
             return None;
         }
-        let load_on_bus = |bus| {
-            d.ports.electrical_on_bus(bus).map_or(0.0, |acc| {
-                acc.load_power_w * d.electrical_solver.bus_load_scale(&d.latest_env.grid, bus)
-            })
-        };
-        Some(match equipment.backed_buses() {
-            Some(scope) => scope.iter().map(|&bus| load_on_bus(bus)).sum(),
-            None => load_on_bus(equipment.electrical_bus_id()),
+        let grid = &d.latest_env.grid;
+        let outage_component = grid
+            .grid_outage()
+            .then(|| Self::equipment_island_component(d, idx));
+        let mut raw_w = 0.0;
+        let mut adjusted_w = 0.0;
+        let mut unserved_w = 0.0;
+        for &bus in d.roster.bus_topology.bypass_downstream_buses(idx) {
+            if let Some(component) = outage_component
+                && Self::live_component_of(d, bus) != Some(component)
+            {
+                continue;
+            }
+            let Some(acc) = d.ports.electrical_on_bus(bus) else {
+                continue;
+            };
+            raw_w += acc.load_power_w;
+            adjusted_w += acc.load_power_w * d.electrical_solver.bus_load_scale(grid, bus);
+            unserved_w += acc.switchover_unserved_w;
+        }
+        Some(BypassDownstreamLoad {
+            raw_w,
+            adjusted_w,
+            unserved_w,
         })
     }
 
-    /// The island component an equipment dispatches into. An explicitly
-    /// scoped source uses its output component; every other device uses the
-    /// component of its configured electrical bus.
-    fn equipment_island_component(d: &Dwelling, idx: usize) -> u16 {
+    /// The island component an equipment dispatches into this step. An
+    /// explicitly scoped source uses its output component; every other
+    /// device uses the live component of its configured electrical bus.
+    fn equipment_island_component(d: &Dwelling, idx: usize) -> BusId {
         let topology = &d.roster.bus_topology;
         let bus = topology
             .output_bus(idx)
             .unwrap_or_else(|| d.equipment[idx].electrical_bus_id());
-        topology
-            .component_of(bus)
+        Self::live_component_of(d, bus)
             .expect("roster topology contains every equipment electrical bus")
+    }
+
+    /// The live component of `bus` under the current grid state.
+    fn live_component_of(d: &Dwelling, bus: BusId) -> Option<BusId> {
+        d.roster
+            .bus_topology
+            .live_component_of(bus, &d.latest_env.grid)
     }
 
     fn equipment_bus_availability(d: &Dwelling, idx: usize) -> hares_types::BusAvailability {
@@ -1865,12 +1892,12 @@ impl StepPipeline {
 
     /// The current net of one live island component. Dead buses contribute
     /// nothing, so one component cannot serve or absorb another's load.
-    fn island_component_net_w(d: &Dwelling, component: u16) -> f64 {
+    fn island_component_net_w(d: &Dwelling, component: BusId) -> f64 {
         let grid = &d.latest_env.grid;
         let topology = &d.roster.bus_topology;
         let mut net_w = 0.0;
         for &bus in topology.buses() {
-            if topology.component_of(bus) == Some(component) && grid.bus_energized(bus) {
+            if topology.live_component_of(bus, grid) == Some(component) && grid.bus_energized(bus) {
                 net_w += d.electrical_solver.bus_net_w(&d.ports, grid, bus);
             }
         }
@@ -1896,7 +1923,7 @@ impl StepPipeline {
     fn upstream_island_capability_w(
         d: &Dwelling,
         idx: usize,
-        component: u16,
+        component: BusId,
         dt: std::time::Duration,
     ) -> f64 {
         let order = d.roster.bus_topology.bottom_up();
@@ -1917,7 +1944,7 @@ impl StepPipeline {
     }
 
     /// Prepared standalone PV in one island component.
-    fn prepared_ac_pv_in_component(d: &Dwelling, component: u16) -> f64 {
+    fn prepared_ac_pv_in_component(d: &Dwelling, component: BusId) -> f64 {
         d.site_pv_indices
             .iter()
             .enumerate()
@@ -1931,7 +1958,7 @@ impl StepPipeline {
     /// devices have not stepped yet.
     fn prepared_shared_dc_pv_in_component(
         d: &Dwelling,
-        component: u16,
+        component: BusId,
         remaining: &[usize],
     ) -> f64 {
         remaining
@@ -2042,7 +2069,7 @@ impl StepPipeline {
             } else {
                 None
             };
-            let bypass_downstream_adjusted_w = Self::bypass_downstream_adjusted_w(d, idx);
+            let bypass_downstream = Self::bypass_downstream_load(d, idx);
             let allowances = if hybrid {
                 // Solar priority: the hybrid's DC PV exports first, and the
                 // battery-discharge export takes the reserved remainder.
@@ -2053,7 +2080,7 @@ impl StepPipeline {
                     max_dc_pv_export_w,
                     max_batt_discharge_export_w: batt_room,
                     local_net_w: Some(local_net_w),
-                    bypass_downstream_adjusted_w,
+                    bypass_downstream,
                     upstream_island_surplus_w,
                 }
             } else {
@@ -2070,7 +2097,7 @@ impl StepPipeline {
                     max_dc_pv_export_w: f64::INFINITY,
                     max_batt_discharge_export_w: f64::INFINITY,
                     local_net_w: Some(local_net_w),
-                    bypass_downstream_adjusted_w,
+                    bypass_downstream,
                     upstream_island_surplus_w,
                 }
             };
@@ -2115,12 +2142,8 @@ impl StepPipeline {
         let z = d.electrical_solver.effective_load_scale(&d.latest_env.grid);
         let sum_a: f64 = d.site_pv_availabilities_w.iter().sum();
         let source_net_w = if grid_outage && d.roster.has_sub_buses {
-            let component = d
-                .roster
-                .bus_topology
-                .component_of(BusId::MAIN)
-                .expect("the main bus is always in the roster topology");
-            Self::island_component_net_w(d, component)
+            // The main bus's live component is always MAIN.
+            Self::island_component_net_w(d, BusId::MAIN)
         } else {
             Self::site_local_net_w(d, z)
         };
@@ -2139,7 +2162,7 @@ impl StepPipeline {
                 max_dc_pv_export_w: f64::INFINITY,
                 max_batt_discharge_export_w: f64::INFINITY,
                 local_net_w: None,
-                bypass_downstream_adjusted_w: None,
+                bypass_downstream: None,
                 upstream_island_surplus_w: None,
             })?;
             d.site_execution_phases
@@ -2166,7 +2189,7 @@ impl StepPipeline {
                 max_dc_pv_export_w: f64::INFINITY,
                 max_batt_discharge_export_w: f64::INFINITY,
                 local_net_w: Some(local_net_w),
-                bypass_downstream_adjusted_w: None,
+                bypass_downstream: None,
                 upstream_island_surplus_w: None,
             })?;
             d.site_execution_phases
@@ -3018,35 +3041,40 @@ impl StepPipeline {
 /// never cancel. A single-bus island is one component, so the result is the
 /// pre-sub-bus `net.max(0.0)` / `(-net).max(0.0)` pair on bits.
 ///
-/// `out` is filled in place, one entry per topology component indexed by
-/// component id (a dead component keeps `(0.0, 0.0)`), so the per-component
-/// output columns and the checkpoint read the same breakdown the aggregate
-/// sums.
+/// `out` is filled in place, one entry per topology component in
+/// [`BusTopology::components`] slot order (a component with no energized bus
+/// keeps `(0.0, 0.0)`), so the per-component output columns and the
+/// checkpoint read the same breakdown the aggregate sums.
 fn island_component_imbalance(d: &Dwelling, out: &mut Vec<(f64, f64)>) -> (f64, f64) {
     let grid = &d.latest_env.grid;
     let topology = &d.roster.bus_topology;
-    let component_count = usize::from(topology.component_count());
+    let components = topology.components();
     out.clear();
-    out.resize(component_count, (0.0, 0.0));
+    out.resize(components.len(), (0.0, 0.0));
+    // Accumulate each live bus's net into its component's slot first, then
+    // split once per component so two buses of one island never cancel into
+    // a false unserved/excess pair.
+    for &bus in topology.buses() {
+        if !grid.bus_energized(bus) {
+            continue;
+        }
+        let Some(component) = topology.live_component_of(bus, grid) else {
+            continue;
+        };
+        let Some(slot) = topology.component_index(component) else {
+            continue;
+        };
+        out[slot].0 += d.electrical_solver.bus_net_active_w(bus);
+    }
     let mut unserved_w = 0.0;
     let mut excess_w = 0.0;
-    for component in 0..topology.component_count() {
-        let mut net_w = 0.0;
-        let mut live = false;
-        for &bus in topology.buses() {
-            if topology.component_of(bus) != Some(component) || !grid.bus_energized(bus) {
-                continue;
-            }
-            live = true;
-            net_w += d.electrical_solver.bus_net_active_w(bus);
-        }
-        if live {
-            let unserved = net_w.max(0.0);
-            let excess = (-net_w).max(0.0);
-            out[usize::from(component)] = (unserved, excess);
-            unserved_w += unserved;
-            excess_w += excess;
-        }
+    for entry in out.iter_mut() {
+        let net_w = entry.0;
+        let unserved = net_w.max(0.0);
+        let excess = (-net_w).max(0.0);
+        *entry = (unserved, excess);
+        unserved_w += unserved;
+        excess_w += excess;
     }
     (unserved_w, excess_w)
 }
@@ -3064,7 +3092,7 @@ pub(super) fn refresh_island_component_imbalance(d: &mut Dwelling) {
     } else {
         d.island_unserved_w = 0.0;
         d.island_excess_w = 0.0;
-        let component_count = usize::from(d.roster.bus_topology.component_count());
+        let component_count = d.roster.bus_topology.components().len();
         component_imbalance.clear();
         component_imbalance.resize(component_count, (0.0, 0.0));
     }

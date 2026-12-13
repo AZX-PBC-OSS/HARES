@@ -8,6 +8,14 @@
 //! storage order. It is rebuilt whenever the roster changes and frozen per
 //! roster state, so the per-step path only reads it.
 //!
+//! Component identity is canonical and step-conditional. A source's
+//! canonical component key comes from its declared scope, so a surviving
+//! component keeps its output-column identity across roster mutations. Each
+//! bus carries an `own_component` [`BusId`], and
+//! [`BusTopology::live_component_of`] walks a bypass UPS's input while
+//! that input is energized, so two parallel bypass UPSes on a dead main
+//! separate into disjoint islands while a live input couples them.
+//!
 //! The topology fails closed at assembly on a shape the model cannot
 //! represent: a non-main generator, a non-main bidirectional (V2G) EV, a
 //! standalone PV on a sub-bus, an unscoped whole-home island source (a
@@ -15,12 +23,13 @@
 //! claiming one sub-bus, a multi-bus bypass UPS with no explicit scope, or
 //! a topology cycle. An inline bypass UPS may overlap an upstream source's
 //! scope when its input bus lies inside that scope: its output buses then
-//! join the input bus's island component. An empty backed sub-bus is a
+//! couple to the input bus's live component while that input is energized,
+//! and form their own island when it dies. An empty backed sub-bus is a
 //! warning, not an error: loads may be added after the source, so
 //! incremental assembly stays possible.
 
 use hares_equipment::Equipment;
-use hares_types::{BusId, EndUse, HaresError, Warning};
+use hares_types::{BusId, EndUse, EquipmentId, HaresError, Warning};
 
 /// One bus's frozen place in the topology.
 #[derive(Clone, Copy, Debug)]
@@ -32,10 +41,14 @@ struct BusNode {
     /// For a bypass UPS output bus, the AC input bus it couples to while
     /// that input is energized. `None` for every other bus.
     bypass_input: Option<BusId>,
-    /// The island component this bus belongs to. Buses that share a source
-    /// share a component; a bus with no source belongs to the main bus's
-    /// component.
-    component: u16,
+    /// The canonical component root this bus belongs to when it is not
+    /// coupled upstream through a live bypass input: `BusId::MAIN` for the
+    /// main bus, an unbacked bus, or a bus backed by a main-bus source;
+    /// otherwise the representative non-main [`BusId`] of the backing
+    /// source's declared scope (the highest bus in it). Derived from the
+    /// source's declared scope, not from the buses it currently backs, so it
+    /// is stable when a nested bypass source takes over a lower bus.
+    own_component: BusId,
 }
 
 /// The roster-frozen electrical bus topology.
@@ -55,8 +68,17 @@ pub(crate) struct BusTopology {
     /// roster. A source's explicit non-main scope forms one component, so any
     /// of its output buses identifies that component for island dispatch.
     output_buses: Vec<Option<BusId>>,
-    /// The number of distinct island components (component ids `0..count`).
-    component_count: u16,
+    /// The distinct canonical island components, ascending. Always starts
+    /// with `BusId::MAIN`; the slot of a component in this slice is the
+    /// index the per-component output columns and the checkpoint use.
+    components: Vec<BusId>,
+    /// Flat CSR storage of each bypass UPS's transitive downstream buses,
+    /// parallel to the roster: equipment `idx`'s slice is
+    /// `bypass_downstream_buses[range]`. Every bus reachable from the
+    /// UPS's declared backed-bus scope through the backing graph, so a nested
+    /// bypass chain's load reaches the outer UPS's pass-through loads.
+    bypass_downstream_buses: Vec<BusId>,
+    bypass_downstream_ranges: Vec<std::ops::Range<usize>>,
     /// The declared buses ordered top-down by depth (main bus first, then
     /// each sub-bus above the sources that feed it), so the per-step
     /// energization pass resolves a bypass UPS input before its output.
@@ -94,14 +116,52 @@ impl BusTopology {
         self.buses.len() > 1
     }
 
-    /// The number of distinct island components.
-    pub(crate) fn component_count(&self) -> u16 {
-        self.component_count
+    /// The distinct canonical island components, ascending, always starting
+    /// with `BusId::MAIN`.
+    pub(crate) fn components(&self) -> &[BusId] {
+        &self.components
     }
 
-    /// The component id of `bus`, `None` when the bus is undeclared.
-    pub(crate) fn component_of(&self, bus: BusId) -> Option<u16> {
-        self.node_of(bus).map(|node| node.component)
+    /// The slot of `component` in [`Self::components`], `None` when the
+    /// component is not declared.
+    pub(crate) fn component_index(&self, component: BusId) -> Option<usize> {
+        self.components.binary_search(&component).ok()
+    }
+
+    /// Whether `bus` is a declared bus in the topology.
+    pub(crate) fn contains_bus(&self, bus: BusId) -> bool {
+        self.node_of(bus).is_some()
+    }
+
+    /// The live island component `bus` dispatches into this step. Starting
+    /// from `bus`, a bypass UPS output bus couples to its AC input bus while
+    /// that input is energized, so the walk follows `bypass_input` edges
+    /// until it reaches a bus whose input is dead or absent and returns that
+    /// bus's canonical `own_component`. Two parallel bypass UPSes on a dead
+    /// main therefore report disjoint components, while a live input couples
+    /// the downstream bus into its upstream component. An undeclared bus has
+    /// no component.
+    pub(crate) fn live_component_of(
+        &self,
+        bus: BusId,
+        grid: &hares_types::GridState,
+    ) -> Option<BusId> {
+        let mut node = self.node_of(bus)?;
+        let mut steps = 0usize;
+        while let Some(input) = node.bypass_input {
+            if !grid.bus_energized(input) {
+                break;
+            }
+            let Some(next) = self.node_of(input) else {
+                break;
+            };
+            node = next;
+            steps += 1;
+            if steps > self.buses.len() {
+                break;
+            }
+        }
+        Some(node.own_component)
     }
 
     /// The equipment index backing `bus`, `None` when the bus follows its
@@ -121,20 +181,65 @@ impl BusTopology {
         &self.main_sources
     }
 
+    /// Each declared bus's outage energization chain as the equipment ids
+    /// that can hold it up: the main bus lists every main source, and a
+    /// sub-bus lists its own backing source plus every source feeding its
+    /// bypass input chain. A roster change compares this against the previous
+    /// topology, so it can tell a changed backing/coupling contract from an
+    /// unchanged roster's retained step.
+    pub(crate) fn energization_sources(
+        &self,
+        equipment_ids: &[EquipmentId],
+    ) -> Vec<(BusId, Vec<EquipmentId>)> {
+        self.buses
+            .iter()
+            .map(|&bus| {
+                let mut sources = Vec::new();
+                let mut cursor = Some(bus);
+                while let Some(current) = cursor {
+                    if current.is_main() {
+                        sources.extend(self.main_sources.iter().map(|&idx| equipment_ids[idx]));
+                        break;
+                    }
+                    let Some(node) = self.node_of(current) else {
+                        break;
+                    };
+                    if let Some(idx) = node.backing_source {
+                        sources.push(equipment_ids[idx]);
+                    }
+                    cursor = node.bypass_input;
+                }
+                sources.sort_unstable();
+                sources.dedup();
+                (bus, sources)
+            })
+            .collect()
+    }
+
     /// A non-main output bus backed by `source_idx`, if it has one. The bus
     /// identifies the source's output component during island dispatch.
     pub(crate) fn output_bus(&self, source_idx: usize) -> Option<BusId> {
         self.output_buses.get(source_idx).copied().flatten()
     }
 
-    /// Whether `bus` belongs to the same island component as the main bus.
-    /// Such a bus follows the main bus rather than forming its own island.
-    /// An undeclared bus is never a declared bus's component.
+    /// Whether `bus` belongs to the main bus's canonical component. Such a
+    /// bus follows the main bus rather than forming its own island. An
+    /// undeclared bus is never a declared bus's component. Called only for
+    /// non-bypass buses, whose coupling is static.
     pub(crate) fn follows_main(&self, bus: BusId) -> bool {
-        matches!(
-            (self.component_of(bus), self.component_of(BusId::MAIN)),
-            (Some(component), Some(main)) if component == main
-        )
+        self.node_of(bus)
+            .is_some_and(|node| node.own_component.is_main())
+    }
+
+    /// The transitive downstream buses an inline bypass UPS carries through
+    /// its pass-through path, or an empty slice for non-bypass equipment.
+    /// Precomputed so the per-step pass-through load is one contiguous scan.
+    pub(crate) fn bypass_downstream_buses(&self, source_idx: usize) -> &[BusId] {
+        self.bypass_downstream_ranges
+            .get(source_idx)
+            .map_or(&[][..], |range| {
+                &self.bypass_downstream_buses[range.clone()]
+            })
     }
 
     /// The equipment indices ordered bottom-up by bus depth (deepest
@@ -264,11 +369,10 @@ pub(crate) fn build(
             bus_id,
             backing_source: None,
             bypass_input: None,
-            component: 0,
+            own_component: BusId::MAIN,
         })
         .collect();
     let mut parents: Vec<Option<BusId>> = vec![None; buses.len()];
-    let mut component_count: u16 = 1;
     let mut main_sources: Vec<usize> = Vec::new();
     for (idx, eq) in equipment.iter().enumerate() {
         let Some(scope) = &scopes[idx] else {
@@ -276,15 +380,6 @@ pub(crate) fn build(
         };
         let own = eq.electrical_bus_id();
         let bypass = eq.bypass_mode();
-        // A bypass UPS is a pass-through: its output buses join its input
-        // bus's component rather than forming their own. A source backing
-        // the main bus (a whole-home island, `backed_buses: None`) joins the
-        // main component (0) with every bus it backs. Every other source
-        // forms one output component, allocated lazily on its first backed
-        // bus: a source whose bus another source already backs adds no
-        // component, so no bus maps to an unused component id.
-        let backs_main = scope.iter().any(|bus| bus.is_main());
-        let mut component: Option<u16> = None;
         for bus in scope {
             let bus = *bus;
             let Some(pos) = buses.binary_search(&bus).ok() else {
@@ -309,7 +404,6 @@ pub(crate) fn build(
                 // generator, a V2G vehicle): they share the main component
                 // and their availability is ORed.
                 if nodes[pos].backing_source.is_none() {
-                    nodes[pos].component = 0;
                     nodes[pos].backing_source = Some(idx);
                 }
                 main_sources.push(idx);
@@ -318,25 +412,6 @@ pub(crate) fn build(
             match nodes[pos].backing_source {
                 None => {
                     nodes[pos].backing_source = Some(idx);
-                    if !bypass && !backs_main {
-                        let assigned = match component {
-                            Some(assigned) => assigned,
-                            None => {
-                                let assigned = component_count;
-                                component_count =
-                                    component_count.checked_add(1).ok_or_else(|| {
-                                        HaresError::Equipment(
-                                        "electrical bus topology carries more island components \
-                                         than the model can index"
-                                            .to_string(),
-                                    )
-                                    })?;
-                                component = Some(assigned);
-                                assigned
-                            }
-                        };
-                        nodes[pos].component = assigned;
-                    }
                     if bypass {
                         nodes[pos].bypass_input = Some(own);
                     }
@@ -366,9 +441,10 @@ pub(crate) fn build(
                             eq.descriptor().name
                         )));
                     }
-                    // The bypass UPS owns the bus's island when its input is
-                    // dead, so its backing source and input win.
-                    if bypass {
+                    // A downstream bypass UPS owns the bus's island when its
+                    // input is dead. When the new source is the upstream
+                    // wrapper, the existing downstream bypass retains ownership.
+                    if downstream_bypass {
                         nodes[pos].backing_source = Some(idx);
                         nodes[pos].bypass_input = Some(own);
                         parents[pos] = if own == bus {
@@ -383,41 +459,9 @@ pub(crate) fn build(
     }
 
     // An unclaimed bus follows the main bus.
-    let main_component = nodes
-        .iter()
-        .find(|node| node.bus_id.is_main())
-        .map(|node| node.component)
-        .unwrap_or(0);
     for (pos, node) in nodes.iter_mut().enumerate() {
         if node.backing_source.is_none() && !node.bus_id.is_main() {
-            node.component = main_component;
             parents[pos] = Some(BusId::MAIN);
-        }
-    }
-
-    // A bypass UPS output bus inherits its input bus's component so the
-    // coupled bus and its upstream form one live component. Resolve a chain
-    // of bypass UPSes by following the input to a bus whose component is
-    // already final.
-    for pos in 0..nodes.len() {
-        let Some(mut target) = nodes[pos].bypass_input else {
-            continue;
-        };
-        let mut steps = 0usize;
-        while let Ok(target_pos) = buses.binary_search(&target) {
-            match nodes[target_pos].bypass_input {
-                Some(next) => {
-                    target = next;
-                    steps += 1;
-                    if steps > buses.len() {
-                        break;
-                    }
-                }
-                None => {
-                    nodes[pos].component = nodes[target_pos].component;
-                    break;
-                }
-            }
         }
     }
 
@@ -481,7 +525,7 @@ pub(crate) fn build(
                 format!(
                     "backed sub-bus {} has no loads attached: the source backs an \
                      empty bus until loads are added",
-                    node.bus_id
+                    node.bus_id.0
                 ),
             ));
         }
@@ -497,6 +541,99 @@ pub(crate) fn build(
         if let Some(source_idx) = node.backing_source {
             output_buses[source_idx].get_or_insert(node.bus_id);
         }
+    }
+
+    // Whether each source backs the main bus. A main-bus source's canonical
+    // component is MAIN; a non-main source forms its own component.
+    let backs_main: Vec<bool> = scopes
+        .iter()
+        .map(|scope| {
+            scope
+                .as_ref()
+                .is_some_and(|b| b.iter().any(|bus| bus.is_main()))
+        })
+        .collect();
+
+    // The canonical component root per non-main source: the highest non-main bus
+    // in its declared scope. Read from the declared scope, not from the buses the
+    // source currently backs, so a nested bypass source taking over a lower bus
+    // does not re-key the surviving outer component onto the departed
+    // component's output columns. A main-bus source's root is MAIN, so it has no
+    // entry here. Nested sources can share a root while coupled through a
+    // live input; declared-scope roots remain stable across ownership changes.
+    let component_roots: Vec<Option<BusId>> = scopes
+        .iter()
+        .enumerate()
+        .map(|(idx, scope)| {
+            if backs_main[idx] {
+                return None;
+            }
+            scope
+                .as_ref()
+                .and_then(|scope| scope.iter().copied().filter(|bus| !bus.is_main()).max())
+        })
+        .collect();
+
+    // The canonical component root of every bus: MAIN for the main bus, an
+    // unbacked bus, or a bus backed by a main-bus source; otherwise the backing
+    // source's declared-scope root. Stable across roster mutations because it is
+    // a bus id read from the declared scope, not a roster ordinal or a bus the
+    // source currently backs.
+    for node in &mut nodes {
+        if node.bus_id.is_main() {
+            continue;
+        }
+        node.own_component = match node.backing_source {
+            Some(source_idx) if !backs_main[source_idx] => component_roots[source_idx]
+                .expect("a non-main source backs at least one non-main bus"),
+            _ => BusId::MAIN,
+        };
+    }
+    let mut components: Vec<BusId> = nodes.iter().map(|node| node.own_component).collect();
+    components.push(BusId::MAIN);
+    components.sort_unstable();
+    components.dedup();
+
+    // Flat CSR of each bypass UPS's transitive downstream buses. Seed from
+    // its declared backed-bus scope, then mark every bus whose parent is already
+    // marked, so a nested bypass chain's load is counted by the outer UPS.
+    let mut bypass_downstream_buses: Vec<BusId> = Vec::new();
+    let mut bypass_downstream_ranges: Vec<std::ops::Range<usize>> =
+        Vec::with_capacity(equipment.len());
+    for idx in 0..equipment.len() {
+        let start = bypass_downstream_buses.len();
+        if equipment[idx].bypass_mode() {
+            let mut marked = vec![false; buses.len()];
+            match scopes[idx].as_deref() {
+                Some(scope) => {
+                    for bus in scope {
+                        if let Ok(pos) = buses.binary_search(bus) {
+                            marked[pos] = true;
+                        }
+                    }
+                }
+                None => {
+                    if let Ok(pos) = buses.binary_search(&equipment[idx].electrical_bus_id()) {
+                        marked[pos] = true;
+                    }
+                }
+            }
+            for &bus in &bus_depth_order {
+                let pos = buses.binary_search(&bus).unwrap_or(0);
+                if let Some(parent) = parents[pos]
+                    && let Ok(parent_pos) = buses.binary_search(&parent)
+                    && marked[parent_pos]
+                {
+                    marked[pos] = true;
+                }
+            }
+            for (pos, &bus) in buses.iter().enumerate() {
+                if marked[pos] {
+                    bypass_downstream_buses.push(bus);
+                }
+            }
+        }
+        bypass_downstream_ranges.push(start..bypass_downstream_buses.len());
     }
 
     // Bottom-up storage order: every equipment, deepest bus first. A source
@@ -521,7 +658,9 @@ pub(crate) fn build(
             nodes,
             main_sources,
             output_buses,
-            component_count,
+            components,
+            bypass_downstream_buses,
+            bypass_downstream_ranges,
             bus_depth_order,
             bottom_up,
         },

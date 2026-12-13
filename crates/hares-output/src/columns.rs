@@ -181,15 +181,16 @@ pub fn bus_switchover_unserved_energy_column(bus: hares_types::BusId) -> String 
     format!("Bus {} Switchover Unserved Energy (J)", bus.0)
 }
 
-/// The per-island-component column-name builders, named by component index.
+/// The per-island-component column-name builders, named by the component's
+/// canonical root bus id so the columns stay stable across roster changes.
 /// The component's unserved-load column name (watts).
-pub fn island_component_unserved_power_column(component: usize) -> String {
-    format!("Island Component {component} Unserved Power (W)")
+pub fn island_component_unserved_power_column(component: hares_types::BusId) -> String {
+    format!("Island Component {} Unserved Power (W)", component.0)
 }
 
 /// The component's excess-generation column name (watts).
-pub fn island_component_excess_power_column(component: usize) -> String {
-    format!("Island Component {component} Excess Power (W)")
+pub fn island_component_excess_power_column(component: hares_types::BusId) -> String {
+    format!("Island Component {} Excess Power (W)", component.0)
 }
 
 /// Whether `name` is a **reserved** output column — one the schema emits

@@ -11,11 +11,10 @@
 //! represent.
 
 use std::collections::HashMap;
-use std::fs;
-use std::path::Path;
 
 use arrow::array::{Array, Float64Array};
 use arrow::record_batch::RecordBatch;
+use common::write_synthetic_dwelling_toml;
 use hares_core::Dwelling;
 use hares_equipment::battery::Battery;
 use hares_equipment::config::ConfigValue;
@@ -26,72 +25,11 @@ use hares_types::{
     Aggregation, BusId, ControlSignal, EndUse, IslandTransfer, Sampling, Unit, VariableKind,
 };
 
-fn minimal_toml_body() -> &'static str {
-    r#"building_id = 9411
-
-[simulation]
-start_time = "2024-06-15T12:00:00Z"
-time_res = 60
-duration = 1800
-output_chunk_size = 1000
-master_seed = 0
-[geometry]
-number_of_bedrooms = 3.0
-floor_area_m2 = 48.0
-zone_volume_m3 = 120.0
-
-[materials]
-wall_r_value_m2_k_w = 2.8
-
-[hvac]
-equipment_name = "none"
-
-[weather]
-outdoor_temp_c = 20.0
-dew_point_c = 10.0
-rel_humidity_pct = 50.0
-pressure_kpa = 101.325
-
-[infiltration]
-ach = 0.0
-
-[schedule]
-occupancy = 0.0
-"#
-}
-
-fn write_minimal_toml(path: &Path) {
-    fs::write(path, minimal_toml_body()).expect("failed to write synthetic TOML");
-}
-
-/// A dwelling with no equipment, ready for the caller's roster.
-fn empty_dwelling(tag: &str) -> Dwelling {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let toml_path = dir.path().join(format!("{tag}.toml"));
-    write_minimal_toml(&toml_path);
-    Dwelling::from_toml_config(&toml_path).expect("build dwelling")
-}
-
-/// A dwelling with no equipment and one verbosity-`verbosity` `Memory`
-/// report, ready for the caller's roster: the recorded rows let a test
-/// assert the output columns' values beside the telemetry.
-fn empty_dwelling_with_report(tag: &str, verbosity: u8) -> Dwelling {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let toml_path = dir.path().join(format!("{tag}.toml"));
-    // The report block belongs to `[simulation]`, so it is spliced in
-    // before the next top-level table header.
-    let report = format!(
-        "\n[[simulation.reports]]\nname = \"frame\"\nselection = {{ verbosity = {verbosity} }}\n\
-         destination = \"memory\"\n"
-    );
-    let content = minimal_toml_body().replace("\n[geometry]", &format!("{report}\n[geometry]"));
-    fs::write(&toml_path, content).expect("failed to write synthetic TOML");
-    Dwelling::from_toml_config(&toml_path).expect("build dwelling")
-}
+mod common;
 
 /// A constant-power scheduled load of `watts` on `bus`.
 fn add_load(dwelling: &mut Dwelling, name: &str, watts: f64, bus: BusId) {
-    add_load_with_zip(dwelling, name, watts, bus, None);
+    common::add_scheduled_load(dwelling, name, watts, bus, "ScheduledLoad");
 }
 
 /// A constant-power scheduled load with an optional reactive ZIP model.
@@ -102,20 +40,25 @@ fn add_load_with_zip(
     bus: BusId,
     zip: Option<hares_physics::zip::ZipLoad>,
 ) {
-    let env = dwelling.latest_env().clone();
-    let mut raw: HashMap<String, ConfigValue> = HashMap::new();
-    raw.insert("power_schedule_source".to_string(), "constant".into());
-    raw.insert("power_constant_w".to_string(), watts.into());
-    raw.insert("sensible_gain_fraction".to_string(), 0.5.into());
-    raw.insert("zone_id".to_string(), 1.0.into());
-    let mut config = EquipmentConfig::raw(name.to_string(), "ScheduledLoad".to_string(), raw);
-    config.electrical_bus_id = bus;
-    config.zip = zip;
-    let mut eq = ScheduledLoad::new(config.clone(), EndUse::LIGHTING, "ScheduledLoad");
-    eq.init(&config, &env).expect("init ScheduledLoad");
-    dwelling
-        .add_equipment(Box::new(eq))
-        .expect("add_equipment must succeed");
+    common::add_scheduled_load_with_zip(dwelling, name, watts, bus, "ScheduledLoad", zip);
+}
+
+/// A dwelling with no equipment, ready for the caller's roster.
+fn empty_dwelling(tag: &str) -> Dwelling {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let toml_path = dir.path().join(format!("{tag}.toml"));
+    write_synthetic_dwelling_toml(&toml_path, 9411, 1800, None);
+    Dwelling::from_toml_config(&toml_path).expect("build dwelling")
+}
+
+/// A dwelling with no equipment and one verbosity-`verbosity` `Memory`
+/// report, ready for the caller's roster: the recorded rows let a test
+/// assert the output columns' values beside the telemetry.
+fn empty_dwelling_with_report(tag: &str, verbosity: u8) -> Dwelling {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let toml_path = dir.path().join(format!("{tag}.toml"));
+    write_synthetic_dwelling_toml(&toml_path, 9411, 1800, Some(verbosity));
+    Dwelling::from_toml_config(&toml_path).expect("build dwelling")
 }
 
 /// A battery on `bus` with the given discharge limit and `backed_buses`
@@ -187,6 +130,7 @@ fn add_bypass_battery(
         initial_soc,
         pass_through_limit_w,
         bypass_charge_limit_w,
+        None,
         IslandTransfer::StepLag,
     );
 }
@@ -203,12 +147,14 @@ fn add_bypass_battery_with_island_transfer(
     initial_soc: f64,
     pass_through_limit_w: Option<f64>,
     bypass_charge_limit_w: Option<f64>,
+    bypass_efficiency: Option<f64>,
     island_transfer: IslandTransfer,
 ) {
     let mut cfg = battery_config(Some(backed_buses), 5000.0, initial_soc, None);
     cfg.bypass_mode = true;
     cfg.pass_through_limit_w = pass_through_limit_w;
     cfg.bypass_charge_limit_w = bypass_charge_limit_w;
+    cfg.bypass_efficiency = bypass_efficiency;
     cfg.island_transfer = island_transfer;
     let mut config =
         EquipmentConfig::from_typed(name.to_string(), "Battery".to_string(), cfg).unwrap();
@@ -439,51 +385,10 @@ fn battery_config(
 ) -> BatteryConfig {
     BatteryConfig {
         backed_buses,
-        equipment_id: None,
-        zone_id: None,
-        capacity_j: 10.0 * 3.6e6,
-        max_charge_w: 5000.0,
         max_discharge_w,
-        n_series: None,
-        n_parallel: None,
-        ah_cell: None,
-        v_cell: None,
-        cell_resistance_ohm: None,
-        pack_voltage_v: None,
-        chemistry: None,
-        standby_power_w: Some(0.0),
-        self_discharge_pct_per_day: None,
-        min_soc: Some(0.1),
-        max_soc: None,
         initial_soc: Some(initial_soc),
-        initial_cell_temp_c: None,
-        import_limit_w: None,
-        export_limit_w: None,
-        dc_pv: None,
-        inverter_ac_limit_w: None,
-        dc_dc_efficiency: None,
-        heater_power_w: None,
-        heater_threshold_c: None,
-        min_discharge_temp_c: None,
-        full_power_temp_c: None,
-        min_charge_temp_c: None,
-        cell_thermal_mass_j_per_k: None,
-        cell_ua_w_per_k: None,
-        inverter_efficiency: None,
-        charge_efficiency: None,
-        discharge_efficiency: None,
         bms_mode: bms_mode.map(str::to_string),
-        grid_export_rule: None,
-        power_factor: None,
-        inverter_capacity_va: None,
-        grid_forming: None,
-        min_dwell_steps: 0,
-        der_1547: None,
-        bypass_mode: false,
-        pass_through_limit_w: None,
-        bypass_efficiency: None,
-        bypass_charge_limit_w: None,
-        island_transfer: IslandTransfer::StepLag,
+        ..common::default_test_battery_config()
     }
 }
 
@@ -638,9 +543,33 @@ fn conditional_bus_columns_follow_the_topology() {
         "a legacy single-bus StepLag catalogue must emit no bus columns: {names:?}"
     );
 
-    // A whole-home source plus an inline bypass UPS forms one component: the
-    // bypass output bus joins the main component rather than allocating an
-    // unused one, so the catalogue emits no phantom second component.
+    // A whole-home source backing every bus with an unbacked sub-bus load is
+    // a single component: the sub-bus follows MAIN, so no per-component
+    // column is emitted.
+    let mut single_component = empty_dwelling("single-component-catalogue");
+    add_load(&mut single_component, "SubLoad", 500.0, BusId(1));
+    add_battery(
+        &mut single_component,
+        "MainBattery",
+        BusId::MAIN,
+        None,
+        5000.0,
+        0.6,
+        None,
+    );
+    let names = column_names(&single_component);
+    assert!(
+        !names
+            .iter()
+            .any(|name| name.starts_with("Island Component ")),
+        "a whole-home source with an unbacked sub-bus load forms one component, so no \
+         per-component column is emitted: {names:?}"
+    );
+
+    // A whole-home source plus an inline bypass UPS can separate onto its own
+    // island when the whole-home source depletes, so the dwelling has two
+    // canonical components (MAIN and the UPS output bus) and emits both sets
+    // of per-component columns.
     let mut whole_home = empty_dwelling("whole-home-catalogue");
     add_load(&mut whole_home, "SubLoad", 500.0, BusId(1));
     add_battery(
@@ -662,13 +591,18 @@ fn conditional_bus_columns_follow_the_topology() {
         None,
     );
     let names = column_names(&whole_home);
-    assert!(
-        !names
-            .iter()
-            .any(|name| name.starts_with("Island Component ")),
-        "a whole-home source plus inline bypass UPS forms one component, so no per-component \
-         column (and no phantom component) is emitted: {names:?}"
-    );
+    for expected in [
+        "Island Component 0 Unserved Power (W)",
+        "Island Component 0 Excess Power (W)",
+        "Island Component 1 Unserved Power (W)",
+        "Island Component 1 Excess Power (W)",
+    ] {
+        assert!(
+            names.iter().any(|name| name == expected),
+            "a whole-home source plus inline bypass UPS emits both component columns, missing \
+             '{expected}': {names:?}"
+        );
+    }
 }
 
 /// The conditional per-bus and per-component output columns record the
@@ -2307,6 +2241,7 @@ fn immediate_bypass_overload_fails_closed_against_the_scaled_rating() {
         0.6,
         Some(1000.0),
         Some(0.0),
+        None,
         IslandTransfer::immediate(30_000.0).expect("valid transfer"),
     );
     dwelling
@@ -3557,5 +3492,1046 @@ fn nested_bypass_descending_bus_ids_keeps_downstream_bus_energized() {
         telem.island_unserved_w.abs() < 1.0,
         "the 5000 W upstream battery must cover both 500 W loads with zero unserved, got {} W",
         telem.island_unserved_w
+    );
+}
+
+/// Two inline bypass UPSes wired to MAIN with no whole-home source open
+/// their transfer switches on outage and form electrically disjoint output
+/// islands. The empty island's UPS must not discharge to cover the loaded
+/// island's shortfall, and the shortfall must appear in `island_unserved_w`.
+#[test]
+fn parallel_bypass_ups_on_dead_main_form_disjoint_islands() {
+    let mut dwelling = empty_dwelling("parallel-bypass-disjoint-islands");
+    add_load(&mut dwelling, "Load2", 600.0, BusId(2));
+
+    let add_ups =
+        |dwelling: &mut Dwelling, name: &str, backed: Vec<BusId>, max_discharge_w: f64| {
+            let mut cfg = battery_config(Some(backed), max_discharge_w, 0.6, None);
+            cfg.bypass_mode = true;
+            cfg.island_transfer = IslandTransfer::StepLag;
+            let mut config =
+                EquipmentConfig::from_typed(name.to_string(), "Battery".to_string(), cfg).unwrap();
+            config.electrical_bus_id = BusId::MAIN;
+            let env = dwelling.latest_env().clone();
+            let mut bat = Battery::new(config.clone());
+            bat.init(&config, &env).expect("init bypass Battery");
+            dwelling
+                .add_equipment(Box::new(bat))
+                .expect("add_equipment must succeed");
+        };
+    add_ups(&mut dwelling, "UpsA", vec![BusId(2)], 100.0);
+    add_ups(&mut dwelling, "UpsB", vec![BusId(3)], 5000.0);
+
+    dwelling.step().expect("nominal step");
+    dwelling.set_grid_voltage(0.0).expect("outage");
+    dwelling.step().expect("outage first step");
+    dwelling.step().expect("island formation");
+    dwelling.step().expect("steady island step");
+
+    let env = dwelling.latest_env();
+    for bus in [BusId(2), BusId(3)] {
+        assert!(
+            env.grid.bus_energized(bus),
+            "backed sub-bus {bus} must stay energized by its own UPS"
+        );
+        assert!(
+            env.grid
+                .sub_bus(bus)
+                .is_some_and(|state| state.isolated_from_main),
+            "backed sub-bus {bus} must be isolated from dead MAIN"
+        );
+    }
+
+    let telem = dwelling.telemetry().expect("telemetry");
+    let ups_b_w = equipment_active_power_w(&dwelling, "UpsB");
+    assert!(
+        (telem.island_unserved_w - 500.0).abs() < 10.0,
+        "the bus-2 island's 500 W shortfall must be reported, got {} W",
+        telem.island_unserved_w
+    );
+    assert!(
+        telem.island_excess_w.abs() < 10.0,
+        "neither disjoint island carries excess generation, got {} W",
+        telem.island_excess_w
+    );
+    assert!(
+        ups_b_w.abs() < 10.0,
+        "the empty bus-3 island's UPS must not discharge to cover bus 2, got {ups_b_w} W"
+    );
+}
+
+/// In a two-deep inline bypass chain (`UpsOuter` on MAIN backing bus 1,
+/// `UpsInner` on bus 1 backing bus 2), bus 2's load physically passes
+/// through `UpsOuter`'s bypass path. Exceeding `UpsOuter`'s declared
+/// `pass_through_limit_w` must fail closed before `UpsOuter` commits storage.
+#[test]
+fn nested_bypass_chain_rates_outer_ups_on_transitive_downstream_load() {
+    let mut dwelling = empty_dwelling("nested-bypass-transitive-rating");
+    add_load(&mut dwelling, "Load2", 2000.0, BusId(2));
+    add_bypass_battery(
+        &mut dwelling,
+        "UpsOuter",
+        BusId::MAIN,
+        vec![BusId(1)],
+        0.5,
+        Some(1000.0),
+        Some(0.0),
+    );
+    add_bypass_battery(
+        &mut dwelling,
+        "UpsInner",
+        BusId(1),
+        vec![BusId(2)],
+        0.5,
+        None,
+        Some(0.0),
+    );
+
+    let outer_soc_before = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "UpsOuter")
+        .and_then(|eq| eq.telemetry().get(tk::SOC))
+        .expect("UpsOuter initial SOC");
+
+    let result = dwelling.step();
+    assert!(
+        result.is_err(),
+        "the 2000 W transitive downstream load exceeds UpsOuter's 1000 W pass_through_limit_w \
+         and must fail closed"
+    );
+    let err = result.expect_err("already asserted");
+    assert!(
+        err.to_string().contains("pass_through_limit"),
+        "the overload error must name pass_through_limit, got: {err}"
+    );
+    let outer_soc_after = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "UpsOuter")
+        .and_then(|eq| eq.telemetry().get(tk::SOC))
+        .expect("UpsOuter post-failure SOC");
+    assert_eq!(
+        outer_soc_after, outer_soc_before,
+        "pass-through overload must fail before UpsOuter commits storage"
+    );
+}
+
+/// The outer UPS's pass-through conversion loss is booked on the whole
+/// transitive downstream load, not just its direct backed buses: a load on a
+/// bus two bypass hops downstream still passes through the outer switch.
+#[test]
+fn nested_bypass_chain_books_outer_conversion_loss_on_transitive_load() {
+    let mut dwelling = empty_dwelling("nested-bypass-transitive-loss");
+    add_load(&mut dwelling, "Load2", 1000.0, BusId(2));
+    add_bypass_battery_with_island_transfer(
+        &mut dwelling,
+        "UpsOuter",
+        BusId::MAIN,
+        vec![BusId(1)],
+        0.6,
+        None,
+        Some(0.0),
+        Some(0.9),
+        IslandTransfer::StepLag,
+    );
+    add_bypass_battery(
+        &mut dwelling,
+        "UpsInner",
+        BusId(1),
+        vec![BusId(2)],
+        0.6,
+        None,
+        Some(0.0),
+    );
+
+    dwelling.step().expect("utility-up step");
+    // The 1000 W on bus 2 passes through the ideal UpsInner and the 0.9
+    // efficient UpsOuter, so the outer UPS books 1000 * (1/0.9 - 1) W on its
+    // input bus. Only the transitive load produces that loss; the direct
+    // bus-1 load is zero.
+    let telem = dwelling.telemetry().expect("telemetry");
+    let expected_w = 1000.0 / 0.9;
+    assert!(
+        (telem.grid_interchange_w - expected_w).abs() < 2.0,
+        "the outer UPS must book its transitive pass-through conversion loss, got {} W, \
+         expected {expected_w} W",
+        telem.grid_interchange_w
+    );
+}
+
+/// The outer UPS's interrupted-transfer conversion loss is booked on the
+/// transitively interrupted downstream load, so the unserved sideband of a
+/// load two bypass hops downstream still produces the outer switch's loss.
+#[test]
+fn nested_bypass_chain_books_outer_unserved_loss_on_transitive_load() {
+    let mut dwelling = empty_dwelling("nested-bypass-transitive-unserved");
+    add_load(&mut dwelling, "Load3", 500.0, BusId(3));
+    add_battery_with_island_transfer(
+        &mut dwelling,
+        "Bus1Battery",
+        BusId(1),
+        Some(vec![BusId(1)]),
+        5000.0,
+        0.6,
+        None,
+        IslandTransfer::immediate(20.0).expect("valid transfer"),
+    );
+    add_bypass_battery_with_island_transfer(
+        &mut dwelling,
+        "UpsOuter",
+        BusId(1),
+        vec![BusId(2)],
+        0.6,
+        None,
+        Some(0.0),
+        Some(0.9),
+        IslandTransfer::StepLag,
+    );
+    add_bypass_battery(
+        &mut dwelling,
+        "UpsInner",
+        BusId(2),
+        vec![BusId(3)],
+        0.6,
+        None,
+        Some(0.0),
+    );
+
+    dwelling.step().expect("utility up");
+    dwelling.set_grid_voltage(0.0).expect("outage");
+    dwelling.step().expect("immediate transfer step");
+
+    // Load3's 500 W is interrupted for 20 ms: 10 J. The outer UPS's 0.9
+    // efficient switch adds (1/0.9 - 1) of that interrupted energy as its own
+    // conversion loss, so the total is 10 / 0.9 J. A direct-only unserved sum
+    // would read 10 J.
+    let telem = dwelling.telemetry().expect("telemetry");
+    let expected_j = 10.0 / 0.9;
+    assert!(
+        (telem.switchover_unserved_energy_j - expected_j).abs() < 0.05,
+        "the outer UPS must book its transitive interrupted-transfer loss, got {} J, \
+         expected {expected_j} J",
+        telem.switchover_unserved_energy_j
+    );
+}
+
+/// A checkpoint's per-component imbalance is derived from the restored solver
+/// per-bus state, so restoring a checkpoint whose component array is in a
+/// foreign order still lands each component's values in its canonical slot
+/// rather than swapping them.
+#[test]
+fn checkpoint_restore_canonicalizes_component_imbalance_order() {
+    let build = || {
+        let mut dwelling = empty_dwelling("restore-component-order");
+        // Bus 1: 600 W load behind a 100 W battery -> 500 W unserved.
+        add_load(&mut dwelling, "SubLoad1", 600.0, BusId(1));
+        add_battery(
+            &mut dwelling,
+            "SubBattery1",
+            BusId(1),
+            Some(vec![BusId(1)]),
+            100.0,
+            0.6,
+            None,
+        );
+        // Bus 2: no load, battery commanded to discharge 300 W -> 300 W excess.
+        add_battery(
+            &mut dwelling,
+            "SubBattery2",
+            BusId(2),
+            Some(vec![BusId(2)]),
+            5000.0,
+            0.6,
+            None,
+        );
+        dwelling.apply_control(
+            "SubBattery2",
+            ControlSignal::PowerSetpoint {
+                active_power_w: -300.0,
+                reactive_power_var: None,
+                min_soc: None,
+                max_soc: None,
+            },
+        );
+        dwelling.step().expect("nominal step");
+        dwelling.set_grid_voltage(0.0).expect("outage");
+        dwelling.step().expect("outage first step");
+        dwelling.step().expect("island formation");
+        dwelling
+    };
+
+    let donor = build();
+    let mut checkpoint = donor.save_checkpoint().expect("save checkpoint");
+    // Canonical components are [MAIN, BusId(1), BusId(2)]. Swap the two
+    // sub-bus entries to a foreign order; the aggregate sums are unchanged,
+    // so the checkpoint still validates.
+    assert_eq!(
+        checkpoint.electrical.island_components.len(),
+        3,
+        "MAIN plus two sub-bus components"
+    );
+    checkpoint.electrical.island_components.swap(1, 2);
+
+    let mut restored = build();
+    restored
+        .load_checkpoint(checkpoint)
+        .expect("restore the foreign-ordered checkpoint");
+    let canonical = restored.save_checkpoint().expect("re-save");
+    assert!(
+        (canonical.electrical.island_components[1].island_unserved_w - 500.0).abs() < 10.0,
+        "bus 1's 500 W shortfall must stay in slot 1, got {}",
+        canonical.electrical.island_components[1].island_unserved_w
+    );
+    assert!(
+        (canonical.electrical.island_components[2].island_excess_w - 300.0).abs() < 10.0,
+        "bus 2's 300 W surplus must stay in slot 2, got {}",
+        canonical.electrical.island_components[2].island_excess_w
+    );
+}
+
+/// Removing one sub-bus island source after recording starts must not shift
+/// a surviving island's unserved or excess power into the removed island's
+/// frozen output columns.
+#[test]
+fn removing_first_sub_bus_source_preserves_surviving_component_columns() {
+    let mut dwelling = empty_dwelling_with_report("stable-component-columns-after-removal", 0);
+    // Bus 1: 600 W load behind a 100 W battery -> 500 W unserved.
+    add_load(&mut dwelling, "SubLoad1", 600.0, BusId(1));
+    add_battery(
+        &mut dwelling,
+        "SubBattery1",
+        BusId(1),
+        Some(vec![BusId(1)]),
+        100.0,
+        0.6,
+        None,
+    );
+    // Bus 2: no load, battery commanded to discharge 300 W -> 300 W excess.
+    add_battery(
+        &mut dwelling,
+        "SubBattery2",
+        BusId(2),
+        Some(vec![BusId(2)]),
+        5000.0,
+        0.6,
+        None,
+    );
+    dwelling.apply_control(
+        "SubBattery2",
+        ControlSignal::PowerSetpoint {
+            active_power_w: -300.0,
+            reactive_power_var: None,
+            min_soc: None,
+            max_soc: None,
+        },
+    );
+
+    dwelling.step().expect("nominal step");
+    dwelling.set_grid_voltage(0.0).expect("outage");
+    dwelling.step().expect("outage first step");
+    dwelling.step().expect("island formation");
+
+    dwelling
+        .remove_equipment("SubBattery1")
+        .expect("remove first sub-bus source");
+    dwelling.step().expect("post-removal island step");
+
+    let result = dwelling.finish().expect("finish");
+    let batches = result.reports[0].batches();
+    let batch = arrow::compute::concat_batches(&batches[0].schema(), batches).expect("concat");
+    let c1_unserved = recorded_column(&batch, "Island Component 1 Unserved Power (W)");
+    let c1_excess = recorded_column(&batch, "Island Component 1 Excess Power (W)");
+    let c2_unserved = recorded_column(&batch, "Island Component 2 Unserved Power (W)");
+    let c2_excess = recorded_column(&batch, "Island Component 2 Excess Power (W)");
+    let before = c1_unserved.len() - 2;
+    let after = c1_unserved.len() - 1;
+
+    assert!(
+        (c1_unserved[before] - 500.0).abs() < 10.0,
+        "component 1 carried bus 1's 500 W shortfall before removal, got {}",
+        c1_unserved[before]
+    );
+    assert!(
+        c1_excess[before].abs() < 10.0,
+        "component 1 carried no excess before removal, got {}",
+        c1_excess[before]
+    );
+    assert!(
+        (c2_excess[before] - 300.0).abs() < 10.0,
+        "component 2 carried bus 2's 300 W surplus before removal, got {}",
+        c2_excess[before]
+    );
+    assert!(
+        c1_unserved[after].abs() < 10.0 && c1_excess[after].abs() < 10.0,
+        "component 1 is bus 1's (now dead) component and must record 0/0 after removal, \
+         got unserved={} excess={}",
+        c1_unserved[after],
+        c1_excess[after]
+    );
+    assert!(
+        c2_unserved[after].abs() < 10.0 && (c2_excess[after] - 300.0).abs() < 10.0,
+        "component 2 is bus 2's surviving component and must retain its 300 W surplus, \
+         got unserved={} excess={}",
+        c2_unserved[after],
+        c2_excess[after]
+    );
+}
+
+/// Declaring the downstream UPS before its overlapping upstream wrapper
+/// must not flatten the backing chain. When the outer UPS has no stored
+/// energy, the inner UPS still islands its output through its own source.
+#[test]
+fn reversed_nested_bypass_declaration_preserves_downstream_islanding() {
+    let mut dwelling = empty_dwelling("reversed-nested-bypass-declaration");
+    add_load(&mut dwelling, "Load1", 500.0, BusId(1));
+    add_bypass_battery(
+        &mut dwelling,
+        "UpsInner",
+        BusId(2),
+        vec![BusId(1)],
+        0.8,
+        None,
+        Some(0.0),
+    );
+    add_bypass_battery(
+        &mut dwelling,
+        "UpsOuter",
+        BusId::MAIN,
+        vec![BusId(1), BusId(2)],
+        0.0,
+        None,
+        Some(0.0),
+    );
+
+    dwelling.step().expect("utility up");
+    dwelling.set_grid_voltage(0.0).expect("outage");
+    dwelling.step().expect("outage first step");
+    dwelling.step().expect("inner UPS island");
+
+    assert!(
+        (delivered_load_w(&dwelling, "Load1") - 500.0).abs() < 1.0,
+        "the available inner UPS must serve its load when declared first, got {} W",
+        delivered_load_w(&dwelling, "Load1")
+    );
+    assert!(
+        dwelling
+            .telemetry()
+            .expect("telemetry")
+            .island_unserved_w
+            .abs()
+            < 1.0,
+        "the inner island must not inherit the empty outer UPS's shortfall"
+    );
+}
+
+/// Removing a nested bypass source must not re-key the surviving outer
+/// component onto the removed component's frozen output columns when the
+/// outer source's direct scope contains both buses.
+#[test]
+fn removing_nested_bypass_source_preserves_coupled_component_columns() {
+    let mut dwelling = empty_dwelling_with_report("nested-bypass-stable-component-columns", 0);
+    add_load(&mut dwelling, "Load1", 6000.0, BusId(1));
+    add_bypass_battery(
+        &mut dwelling,
+        "UpsOuter",
+        BusId::MAIN,
+        vec![BusId(1), BusId(2)],
+        0.6,
+        None,
+        Some(0.0),
+    );
+    add_bypass_battery(
+        &mut dwelling,
+        "UpsInner",
+        BusId(2),
+        vec![BusId(1)],
+        0.6,
+        None,
+        Some(0.0),
+    );
+
+    dwelling.step().expect("nominal step");
+    dwelling.set_grid_voltage(0.0).expect("outage");
+    dwelling.step().expect("outage first step");
+    dwelling.step().expect("coupled island formation");
+    dwelling
+        .remove_equipment("UpsInner")
+        .expect("remove nested bypass source");
+    dwelling.step().expect("post-removal island step");
+
+    let result = dwelling.finish().expect("finish");
+    let batches = result.reports[0].batches();
+    let batch = arrow::compute::concat_batches(&batches[0].schema(), batches).expect("concat");
+    let c1 = recorded_column(&batch, "Island Component 1 Unserved Power (W)");
+    let c2 = recorded_column(&batch, "Island Component 2 Unserved Power (W)");
+    let before = c1.len() - 2;
+    let after = c1.len() - 1;
+    assert!(c1[before].abs() < 10.0);
+    assert!(
+        (c2[before] - 1000.0).abs() < 10.0,
+        "the coupled outer component owns the shortfall before removal, got {}",
+        c2[before]
+    );
+    assert!(
+        c1[after].abs() < 10.0 && (c2[after] - 1000.0).abs() < 10.0,
+        "the surviving outer component must retain its column after removal, got \
+         component1={} component2={}",
+        c1[after],
+        c2[after]
+    );
+}
+
+/// The shared-inverter hybrid step consumes the same coordinator-supplied
+/// transitive downstream load as the AC-coupled step. A load two bypass hops
+/// downstream therefore appears in the outer hybrid UPS's pass-through
+/// telemetry rather than disappearing from its direct-bus-only fallback.
+#[test]
+fn nested_bypass_hybrid_reports_transitive_pass_through_load() {
+    let mut dwelling = empty_dwelling("nested-bypass-hybrid-pass-through");
+    add_load(&mut dwelling, "Load2", 1000.0, BusId(2));
+    add_bypass_hybrid(
+        &mut dwelling,
+        "UpsOuter",
+        BusId::MAIN,
+        vec![BusId(1)],
+        1000.0,
+        5000.0,
+        IslandTransfer::StepLag,
+    );
+    add_bypass_battery(
+        &mut dwelling,
+        "UpsInner",
+        BusId(1),
+        vec![BusId(2)],
+        0.6,
+        None,
+        Some(0.0),
+    );
+
+    dwelling.step().expect("utility-up step");
+    let outer = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "UpsOuter")
+        .expect("outer hybrid UPS");
+    assert!(
+        (outer
+            .telemetry()
+            .get(tk::PASS_THROUGH_POWER_KW)
+            .unwrap_or(-1.0)
+            - 1000.0)
+            .abs()
+            < 1e-6,
+        "the outer hybrid must report the transitive 1000 W load, got {:?}",
+        outer.telemetry().get(tk::PASS_THROUGH_POWER_KW)
+    );
+}
+
+/// Removing an upstream bypass UPS must sever its retained coupling before a
+/// checkpoint: the surviving downstream UPS owns its own component even when
+/// the departed source's bus remains declared as the downstream unit's input.
+#[test]
+fn removing_upstream_bypass_severs_retained_coupling_before_checkpoint() {
+    let mut dwelling = empty_dwelling("remove-upstream-bypass-before-checkpoint");
+    add_load(&mut dwelling, "Load1", 6000.0, BusId(1));
+    add_bypass_battery(
+        &mut dwelling,
+        "UpsOuter",
+        BusId::MAIN,
+        vec![BusId(1), BusId(2)],
+        0.6,
+        None,
+        Some(0.0),
+    );
+    let mut cfg = battery_config(Some(vec![BusId(1)]), 100.0, 0.6, None);
+    cfg.bypass_mode = true;
+    let mut config =
+        EquipmentConfig::from_typed("UpsInner".to_string(), "Battery".to_string(), cfg).unwrap();
+    config.electrical_bus_id = BusId(2);
+    let env = dwelling.latest_env().clone();
+    let mut inner = Battery::new(config.clone());
+    inner.init(&config, &env).expect("init inner UPS");
+    dwelling
+        .add_equipment(Box::new(inner))
+        .expect("add inner UPS");
+
+    dwelling.step().expect("utility up");
+    dwelling.set_grid_voltage(0.0).expect("outage");
+    dwelling.step().expect("outage first step");
+    dwelling.step().expect("coupled island");
+    dwelling
+        .remove_equipment("UpsOuter")
+        .expect("remove upstream UPS");
+
+    let checkpoint = dwelling
+        .save_checkpoint()
+        .expect("checkpoint after removal");
+    assert_eq!(checkpoint.electrical.island_components.len(), 2);
+    assert!(
+        checkpoint.electrical.island_components[0]
+            .island_unserved_w
+            .abs()
+            < 1.0,
+        "the departed coupling must not move the retained shortfall into MAIN's component: {}",
+        checkpoint.electrical.island_components[0].island_unserved_w
+    );
+    assert!(
+        (checkpoint.electrical.island_components[1].island_unserved_w - 1000.0).abs() < 1.0,
+        "the surviving inner component must retain the 1000 W shortfall: {}",
+        checkpoint.electrical.island_components[1].island_unserved_w
+    );
+    let bus1 = checkpoint
+        .electrical
+        .buses
+        .iter()
+        .find(|bus| bus.bus_id == BusId(1))
+        .expect("bus 1 remains declared");
+    assert_eq!(
+        bus1.component_idx,
+        Some(1),
+        "bus 1 must belong to the surviving inner UPS's canonical component, not the departed \
+         coupling's MAIN component"
+    );
+}
+
+/// Removing an upstream source must not leave a downstream bus energized by
+/// pass-through when its own surviving UPS has no usable charge.
+#[test]
+fn removing_upstream_bypass_drops_pass_through_without_a_live_downstream_source() {
+    let mut dwelling = empty_dwelling("remove-upstream-with-empty-downstream");
+    add_load(&mut dwelling, "Load1", 6000.0, BusId(1));
+    add_bypass_battery(
+        &mut dwelling,
+        "UpsOuter",
+        BusId::MAIN,
+        vec![BusId(1), BusId(2)],
+        0.6,
+        None,
+        Some(0.0),
+    );
+    add_bypass_battery(
+        &mut dwelling,
+        "UpsInner",
+        BusId(2),
+        vec![BusId(1)],
+        0.0,
+        None,
+        Some(0.0),
+    );
+
+    dwelling.step().expect("utility up");
+    dwelling.set_grid_voltage(0.0).expect("outage");
+    dwelling.step().expect("outage first step");
+    dwelling
+        .step()
+        .expect("outer island supplies the inner bypass");
+    assert!(dwelling.latest_env().grid.bus_energized(BusId(1)));
+
+    dwelling
+        .remove_equipment("UpsOuter")
+        .expect("remove the only usable upstream source");
+
+    assert!(
+        !dwelling.latest_env().grid.bus_energized(BusId(1)),
+        "the empty inner UPS must not retain the departed outer UPS's pass-through energization"
+    );
+    let checkpoint = dwelling
+        .save_checkpoint()
+        .expect("checkpoint after upstream removal");
+    let bus1 = checkpoint
+        .electrical
+        .grid
+        .sub_buses
+        .iter()
+        .find(|sub| sub.bus_id == BusId(1))
+        .expect("bus 1 remains declared");
+    assert_eq!(bus1.island_bus_voltage_pu, None);
+    assert_eq!(bus1.energized_fraction, 0.0);
+    assert!(bus1.isolated_from_main);
+    assert!(
+        checkpoint
+            .electrical
+            .island_components
+            .iter()
+            .all(|component| component.island_unserved_w == 0.0),
+        "a dead downstream island has no live island imbalance"
+    );
+}
+
+/// Removing the last main-bus island source must end MAIN's retained island
+/// claim immediately, so a checkpoint taken before the next step cannot resume
+/// a bus that nothing backs.
+#[test]
+fn removing_last_main_island_source_de_energizes_main_before_checkpoint() {
+    let mut dwelling = empty_dwelling("remove-last-main-source-before-checkpoint");
+    add_load(&mut dwelling, "MainLoad", 6000.0, BusId::MAIN);
+    add_battery(
+        &mut dwelling,
+        "MainBattery",
+        BusId::MAIN,
+        Some(vec![BusId::MAIN]),
+        5000.0,
+        0.6,
+        None,
+    );
+
+    dwelling.step().expect("utility up");
+    dwelling.set_grid_voltage(0.0).expect("outage");
+    dwelling.step().expect("outage first step");
+    dwelling.step().expect("main island");
+    assert!(dwelling.latest_env().grid.bus_energized(BusId::MAIN));
+    assert!((dwelling.telemetry().expect("telemetry").island_unserved_w - 1000.0).abs() < 1.0);
+
+    dwelling
+        .remove_equipment("MainBattery")
+        .expect("remove the only main-bus source");
+
+    let checkpoint = dwelling
+        .save_checkpoint()
+        .expect("checkpoint after removal");
+    assert_eq!(checkpoint.electrical.grid.island_bus_voltage_pu, None);
+    assert_eq!(checkpoint.electrical.grid.main_energized_fraction, 0.0);
+    assert!(
+        !dwelling.latest_env().grid.bus_energized(BusId::MAIN),
+        "the departed source must not leave MAIN energized"
+    );
+    assert_eq!(checkpoint.electrical.island_components.len(), 1);
+    assert_eq!(
+        checkpoint.electrical.island_components[0].island_unserved_w, 0.0,
+        "a dead MAIN has no live island imbalance"
+    );
+
+    dwelling
+        .load_checkpoint(checkpoint)
+        .expect("restore after removal");
+    assert!(
+        !dwelling.latest_env().grid.bus_energized(BusId::MAIN),
+        "restoring the checkpoint must not resurrect the departed source's island"
+    );
+    assert_eq!(
+        dwelling.telemetry().expect("telemetry").island_unserved_w,
+        0.0
+    );
+}
+
+/// Removing the source feeding a MAIN-coupled bypass UPS must transfer its
+/// retained pass-through state to its own available island before checkpointing.
+#[test]
+fn removing_main_source_preserves_available_bypass_island_before_checkpoint() {
+    let mut dwelling = empty_dwelling("remove-main-source-with-available-bypass");
+    add_load(&mut dwelling, "SubLoad", 500.0, BusId(1));
+    add_battery(
+        &mut dwelling,
+        "MainBattery",
+        BusId::MAIN,
+        Some(vec![BusId::MAIN]),
+        5000.0,
+        0.6,
+        None,
+    );
+    add_bypass_battery(
+        &mut dwelling,
+        "Ups",
+        BusId::MAIN,
+        vec![BusId(1)],
+        0.6,
+        None,
+        Some(0.0),
+    );
+
+    dwelling.step().expect("utility up");
+    dwelling.set_grid_voltage(0.0).expect("outage");
+    dwelling.step().expect("outage first step");
+    dwelling.step().expect("main island feeds the bypass");
+    assert!(dwelling.latest_env().grid.bus_energized(BusId::MAIN));
+    assert!(dwelling.latest_env().grid.bus_energized(BusId(1)));
+    assert!(
+        !dwelling
+            .latest_env()
+            .grid
+            .sub_bus(BusId(1))
+            .expect("bus 1")
+            .isolated_from_main
+    );
+
+    dwelling
+        .remove_equipment("MainBattery")
+        .expect("remove the bypass UPS's upstream source");
+    assert!(!dwelling.latest_env().grid.bus_energized(BusId::MAIN));
+    assert!(
+        dwelling.latest_env().grid.bus_energized(BusId(1)),
+        "the charged UPS must retain its bus as an island after pass-through ends"
+    );
+
+    let checkpoint = dwelling.save_checkpoint().expect("checkpoint");
+    let bus1 = checkpoint
+        .electrical
+        .grid
+        .sub_buses
+        .iter()
+        .find(|sub| sub.bus_id == BusId(1))
+        .expect("bus 1 checkpoint");
+    assert!(bus1.isolated_from_main);
+    assert_eq!(bus1.island_bus_voltage_pu, Some(1.0));
+    dwelling.load_checkpoint(checkpoint).expect("restore");
+    assert!(dwelling.latest_env().grid.bus_energized(BusId(1)));
+    dwelling.step().expect("post-restore island step");
+    assert!(
+        dwelling
+            .telemetry()
+            .expect("telemetry")
+            .island_unserved_w
+            .abs()
+            < 1e-6
+    );
+}
+
+/// Removing a MAIN source must propagate an upstream bypass island's changed
+/// coupling through the rest of a live nested chain before checkpointing.
+#[test]
+fn removing_main_source_preserves_nested_bypass_islands_before_checkpoint() {
+    let mut dwelling = empty_dwelling("remove-main-source-with-nested-bypasses");
+    add_load(&mut dwelling, "SubLoad", 500.0, BusId(2));
+    add_battery(
+        &mut dwelling,
+        "MainBattery",
+        BusId::MAIN,
+        Some(vec![BusId::MAIN]),
+        5000.0,
+        0.6,
+        None,
+    );
+    add_bypass_battery(
+        &mut dwelling,
+        "UpsOuter",
+        BusId::MAIN,
+        vec![BusId(1)],
+        0.6,
+        None,
+        Some(0.0),
+    );
+    add_bypass_battery(
+        &mut dwelling,
+        "UpsInner",
+        BusId(1),
+        vec![BusId(2)],
+        0.6,
+        None,
+        Some(0.0),
+    );
+
+    dwelling.step().expect("utility up");
+    dwelling.set_grid_voltage(0.0).expect("outage");
+    dwelling.step().expect("outage first step");
+    dwelling
+        .step()
+        .expect("main island feeds the nested bypasses");
+    for bus in [BusId::MAIN, BusId(1), BusId(2)] {
+        assert!(dwelling.latest_env().grid.bus_energized(bus));
+    }
+
+    dwelling
+        .remove_equipment("MainBattery")
+        .expect("remove the nested bypass chain's MAIN source");
+    assert!(!dwelling.latest_env().grid.bus_energized(BusId::MAIN));
+    for bus in [BusId(1), BusId(2)] {
+        assert!(
+            dwelling.latest_env().grid.bus_energized(bus),
+            "the live upstream island must keep nested bus {bus} energized"
+        );
+        assert!(
+            dwelling
+                .latest_env()
+                .grid
+                .sub_bus(bus)
+                .expect("nested bus")
+                .isolated_from_main,
+            "nested bus {bus} must inherit the upstream island's isolation"
+        );
+    }
+
+    let checkpoint = dwelling.save_checkpoint().expect("checkpoint");
+    dwelling.load_checkpoint(checkpoint).expect("restore");
+    assert!(dwelling.latest_env().grid.bus_energized(BusId(2)));
+    dwelling.step().expect("post-restore island step");
+    assert!(
+        dwelling
+            .telemetry()
+            .expect("telemetry")
+            .island_unserved_w
+            .abs()
+            < 1e-6
+    );
+}
+
+/// Removing the last *available* main-bus source must end the retained island
+/// even when an empty source still occupies a main-source topology slot.
+#[test]
+fn removing_last_available_main_island_source_de_energizes_main_before_checkpoint() {
+    let mut dwelling = empty_dwelling("remove-last-available-main-source-before-checkpoint");
+    add_load(&mut dwelling, "MainLoad", 500.0, BusId::MAIN);
+    add_battery(
+        &mut dwelling,
+        "EmptyMainBattery",
+        BusId::MAIN,
+        Some(vec![BusId::MAIN]),
+        5000.0,
+        0.0,
+        None,
+    );
+    add_battery(
+        &mut dwelling,
+        "ChargedMainBattery",
+        BusId::MAIN,
+        Some(vec![BusId::MAIN]),
+        5000.0,
+        0.6,
+        None,
+    );
+    dwelling.step().expect("utility up");
+    dwelling.set_grid_voltage(0.0).expect("outage");
+    dwelling.step().expect("outage first step");
+    dwelling.step().expect("main island");
+    assert!(dwelling.latest_env().grid.bus_energized(BusId::MAIN));
+
+    dwelling
+        .remove_equipment("ChargedMainBattery")
+        .expect("remove the only available main source");
+
+    assert!(
+        !dwelling.latest_env().grid.bus_energized(BusId::MAIN),
+        "the empty survivor must not retain the departed source's island"
+    );
+    let checkpoint = dwelling
+        .save_checkpoint()
+        .expect("checkpoint after removal");
+    assert_eq!(checkpoint.electrical.grid.island_bus_voltage_pu, None);
+    assert_eq!(checkpoint.electrical.grid.main_energized_fraction, 0.0);
+}
+
+/// A roster edit that leaves a bus's energization contract alone must not
+/// collapse its retained island: ordinary depletion keeps the documented
+/// one-step lag, so the bus falls on the next step, not at the edit.
+#[test]
+fn unrelated_roster_edit_keeps_the_depleted_island_until_the_next_step() {
+    let mut dwelling = empty_dwelling("depleted-island-unrelated-edit");
+    add_load(&mut dwelling, "SubLoad", 300.0, BusId(1));
+    let mut cfg = battery_config(Some(vec![BusId(1)]), 1000.0, 0.1001, None);
+    cfg.bypass_mode = true;
+    cfg.bypass_efficiency = Some(1.0);
+    cfg.bypass_charge_limit_w = Some(0.0);
+    cfg.min_soc = Some(0.1);
+    let mut config =
+        EquipmentConfig::from_typed("Ups".to_string(), "Battery".to_string(), cfg).unwrap();
+    config.electrical_bus_id = BusId::MAIN;
+    let env = dwelling.latest_env().clone();
+    let mut bat = Battery::new(config.clone());
+    bat.init(&config, &env).expect("init ups");
+    dwelling.add_equipment(Box::new(bat)).expect("add ups");
+
+    dwelling.step().expect("utility up");
+    dwelling.set_grid_voltage(0.0).expect("outage");
+    dwelling.step().expect("outage first step");
+    dwelling
+        .step()
+        .expect("island formation drains the pack to its floor");
+    assert!(
+        bus_entry(&dwelling, BusId(1)).energized,
+        "the formation step leaves the island energized"
+    );
+
+    // An unrelated load join changes no bus's energization contract.
+    add_load(&mut dwelling, "ExtraSubLoad", 100.0, BusId(1));
+    assert!(
+        bus_entry(&dwelling, BusId(1)).energized,
+        "an unrelated roster edit must keep the retained island (the depletion lag)"
+    );
+
+    dwelling
+        .step()
+        .expect("the next step collapses the depleted island");
+    assert!(
+        !bus_entry(&dwelling, BusId(1)).energized,
+        "the island collapses on the step after availability ends"
+    );
+}
+
+/// Removing a redundant main source that contributes nothing (an empty pack
+/// beside a charged one) must not clear a MAIN island a surviving source still
+/// holds: the reconciliation clears only a bus whose changed chain no surviving
+/// source energizes.
+#[test]
+fn removing_a_redundant_empty_main_source_keeps_the_available_island() {
+    let mut dwelling = empty_dwelling("redundant-empty-main-source");
+    add_load(&mut dwelling, "MainLoad", 500.0, BusId::MAIN);
+    add_battery(
+        &mut dwelling,
+        "EmptyMain",
+        BusId::MAIN,
+        Some(vec![BusId::MAIN]),
+        5000.0,
+        0.0,
+        None,
+    );
+    add_battery(
+        &mut dwelling,
+        "ChargedMain",
+        BusId::MAIN,
+        Some(vec![BusId::MAIN]),
+        5000.0,
+        0.6,
+        None,
+    );
+    dwelling.step().expect("utility up");
+    dwelling.set_grid_voltage(0.0).expect("outage");
+    dwelling.step().expect("outage first step");
+    dwelling.step().expect("main island");
+    assert!(dwelling.latest_env().grid.bus_energized(BusId::MAIN));
+
+    dwelling
+        .remove_equipment("EmptyMain")
+        .expect("remove the redundant empty source");
+    assert!(
+        dwelling.latest_env().grid.bus_energized(BusId::MAIN),
+        "a surviving available source must keep the island up"
+    );
+}
+
+/// Replacing the only available main source with an empty one is a
+/// source-identity change: the reconciliation must clear the island the
+/// departed source held, even though the topology still lists a main source.
+#[test]
+fn replacing_the_available_main_source_with_an_empty_one_collapses_the_island() {
+    let mut dwelling = empty_dwelling("replace-main-source-with-empty");
+    add_load(&mut dwelling, "MainLoad", 500.0, BusId::MAIN);
+    add_battery(
+        &mut dwelling,
+        "MainBattery",
+        BusId::MAIN,
+        Some(vec![BusId::MAIN]),
+        5000.0,
+        0.6,
+        None,
+    );
+    dwelling.step().expect("utility up");
+    dwelling.set_grid_voltage(0.0).expect("outage");
+    dwelling.step().expect("outage first step");
+    dwelling.step().expect("main island");
+    assert!(dwelling.latest_env().grid.bus_energized(BusId::MAIN));
+
+    let cfg = battery_config(Some(vec![BusId::MAIN]), 5000.0, 0.0, None);
+    let mut config =
+        EquipmentConfig::from_typed("MainBattery".to_string(), "Battery".to_string(), cfg).unwrap();
+    config.electrical_bus_id = BusId::MAIN;
+    let env = dwelling.latest_env().clone();
+    let mut battery = Battery::new(config.clone());
+    battery.init(&config, &env).expect("init Battery");
+    dwelling
+        .replace_equipment("MainBattery", Box::new(battery))
+        .expect("replace the charged source with an empty one");
+    assert!(
+        !dwelling.latest_env().grid.bus_energized(BusId::MAIN),
+        "an empty replacement must not inherit the departed source's island"
     );
 }

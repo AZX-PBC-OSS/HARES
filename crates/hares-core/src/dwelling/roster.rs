@@ -1427,7 +1427,7 @@ impl Dwelling {
         actors: &[&dyn Actor],
         zones: Vec<(ZoneId, String)>,
         buses: &[BusId],
-        island_component_count: usize,
+        island_components: &[BusId],
     ) -> CatalogueInput {
         let equipment_input = equipment
             .iter()
@@ -1457,7 +1457,7 @@ impl Dwelling {
             zones,
             actors: actor_input,
             buses: buses.to_vec(),
-            island_component_count,
+            island_components: island_components.to_vec(),
             has_immediate_transfer: equipment
                 .iter()
                 .any(|eq| eq.island_transfer().is_immediate()),
@@ -1596,7 +1596,7 @@ impl Dwelling {
                 actors,
                 self.zone_names(),
                 topology.topology.buses(),
-                usize::from(topology.topology.component_count()),
+                topology.topology.components(),
             ))
             .map_err(|err| HaresError::InvalidState(format!("output variable catalogue: {err}")))?,
         );
@@ -1628,7 +1628,7 @@ impl Dwelling {
                     &actor_telemetry_views(actors),
                     &self.roster.expected_columns,
                     topology.topology.buses(),
-                    usize::from(topology.topology.component_count()),
+                    topology.topology.components(),
                 )?,
             }))
         };
@@ -1845,7 +1845,7 @@ impl Dwelling {
             &actor_telemetry_views(actors),
             &expected_columns,
             topology.buses(),
-            usize::from(topology.component_count()),
+            topology.components(),
         )?;
         let envelope_columns = build_envelope_columns(&column_index);
 
@@ -1980,8 +1980,17 @@ impl Dwelling {
         self.roster.has_bypass_battery = plan.has_bypass_battery;
         self.roster.has_immediate_transfer = plan.has_immediate_transfer;
         self.roster.has_sub_buses = plan.bus_topology.has_sub_buses();
+        let previous_energization = self
+            .roster
+            .bus_topology
+            .energization_sources(&self.roster.equipment_ids);
         self.roster.bus_topology = plan.bus_topology;
+        let current_energization = self
+            .roster
+            .bus_topology
+            .energization_sources(&plan.equipment_ids);
         self.sync_grid_sub_buses_with_topology();
+        self.reconcile_retained_island_claims(&previous_energization, &current_energization);
         // The retained solve and its component breakdown must describe the
         // same topology a checkpoint writes. A departed bus cannot remain
         // in the aggregate while its per-bus entry is gone; unchanged bus
@@ -2101,7 +2110,7 @@ impl Dwelling {
         self.latest_env
             .grid
             .sub_buses
-            .retain(|sub| self.roster.bus_topology.component_of(sub.bus_id).is_some());
+            .retain(|sub| self.roster.bus_topology.contains_bus(sub.bus_id));
         for &bus in self.roster.bus_topology.buses() {
             if !bus.is_main() && self.latest_env.grid.sub_bus(bus).is_none() {
                 self.latest_env
@@ -2109,6 +2118,134 @@ impl Dwelling {
                     .set_sub_bus(hares_types::SubBusGridState::new(bus));
             }
         }
+    }
+
+    /// Reconcile the retained grid against a roster change. A bus whose
+    /// energization contract changed (the equipment ids along its backing and
+    /// bypass-input chain, so a removed or replaced source, or a re-coupled
+    /// input) can no longer trust its retained island claim and is cleared
+    /// when no surviving source or live input still energizes it. A bus whose
+    /// contract is unchanged keeps its retained step, so ordinary depletion
+    /// still collapses only on the next step.
+    pub(super) fn reconcile_retained_island_claims(
+        &mut self,
+        previous: &[(BusId, Vec<EquipmentId>)],
+        current: &[(BusId, Vec<EquipmentId>)],
+    ) {
+        if !self.latest_env.grid.grid_outage() {
+            return;
+        }
+        // Top-down so a bypass output bus reads its input's reconciled state.
+        let order: Vec<BusId> = self.roster.bus_topology.buses_top_down().to_vec();
+        for bus in order {
+            let Some((_, sources)) = current.iter().find(|(b, _)| *b == bus) else {
+                continue;
+            };
+            let unchanged = previous
+                .iter()
+                .any(|(prev_bus, prev_sources)| prev_bus == &bus && prev_sources == sources);
+            if unchanged
+                || self.preserve_retained_bypass_state(bus)
+                || self.island_still_energizable(bus)
+            {
+                continue;
+            }
+            self.de_energize_reconciled_bus(bus);
+        }
+    }
+
+    /// Preserve an already-live bypass bus's retained energization across a
+    /// changed chain. A live input passes through its isolation state, so a
+    /// nested output cannot keep following a dead MAIN after its input becomes
+    /// an island. A dead input opens the switch when the bus's own source
+    /// remains available. Previously dead buses are never energized here.
+    fn preserve_retained_bypass_state(&mut self, bus: BusId) -> bool {
+        let Some(input) = self.roster.bus_topology.bypass_input(bus) else {
+            return false;
+        };
+        let Some(sub) = self.latest_env.grid.sub_bus(bus).copied() else {
+            return false;
+        };
+        if sub.island_bus_voltage_pu.is_none() || sub.energized_fraction <= 0.0 {
+            return false;
+        }
+        if self.latest_env.grid.bus_energized(input) {
+            let input_isolated = self
+                .latest_env
+                .grid
+                .sub_bus(input)
+                .is_some_and(|input| input.isolated_from_main);
+            if sub.isolated_from_main != input_isolated {
+                self.latest_env
+                    .grid
+                    .set_sub_bus(hares_types::SubBusGridState {
+                        isolated_from_main: input_isolated,
+                        ..sub
+                    });
+            }
+            return true;
+        }
+        if sub.isolated_from_main
+            || !self
+                .roster
+                .bus_topology
+                .backing_source(bus)
+                .is_some_and(|idx| self.equipment[idx].island_source_available())
+        {
+            return false;
+        }
+        self.latest_env
+            .grid
+            .set_sub_bus(hares_types::SubBusGridState {
+                isolated_from_main: true,
+                ..sub
+            });
+        true
+    }
+
+    /// Whether `bus` has a surviving source or live bypass input that still
+    /// energizes it under the current topology and the reconciled grid.
+    fn island_still_energizable(&self, bus: BusId) -> bool {
+        if bus.is_main() {
+            return self
+                .roster
+                .bus_topology
+                .main_sources()
+                .iter()
+                .any(|&idx| self.equipment[idx].island_source_available());
+        }
+        let input_live = self
+            .roster
+            .bus_topology
+            .bypass_input(bus)
+            .is_some_and(|input| self.latest_env.grid.bus_energized(input));
+        let source_live = self
+            .roster
+            .bus_topology
+            .backing_source(bus)
+            .is_some_and(|idx| self.equipment[idx].island_source_available());
+        input_live || source_live
+    }
+
+    /// Write the de-energized state a step would resolve for `bus`: no island
+    /// voltage, zero energized fraction, and isolated from the main bus when it
+    /// has a bypass input (the switch opens) or does not follow MAIN.
+    fn de_energize_reconciled_bus(&mut self, bus: BusId) {
+        if bus.is_main() {
+            self.latest_env.grid.island_bus_voltage_pu = None;
+            self.latest_env.grid.main_energized_fraction = 0.0;
+            return;
+        }
+        let isolated = self.roster.bus_topology.bypass_input(bus).is_some()
+            || !self.roster.bus_topology.follows_main(bus);
+        self.latest_env
+            .grid
+            .set_sub_bus(hares_types::SubBusGridState {
+                bus_id: bus,
+                island_bus_voltage_pu: None,
+                energized_fraction: 0.0,
+                isolated_from_main: isolated,
+            });
     }
 
     /// Filters `latest_env.equipment_core` and `latest_env.equipment_telemetry`

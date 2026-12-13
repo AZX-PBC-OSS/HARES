@@ -2427,7 +2427,7 @@ fn hybrid_site_export_allowances_last_only_one_step() {
         max_dc_pv_export_w: 0.0,
         max_batt_discharge_export_w: 0.0,
         local_net_w: None,
-        bypass_downstream_adjusted_w: None,
+        bypass_downstream: None,
         upstream_island_surplus_w: None,
     })
     .expect("zero site allowances");
@@ -2474,7 +2474,7 @@ fn hybrid_site_export_allowances_are_ephemeral_and_clear_on_restore() {
         max_dc_pv_export_w: 0.0,
         max_batt_discharge_export_w: 0.0,
         local_net_w: None,
-        bypass_downstream_adjusted_w: None,
+        bypass_downstream: None,
         upstream_island_surplus_w: None,
     })
     .expect("zero site allowances");

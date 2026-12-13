@@ -262,8 +262,8 @@ pub(super) struct StepRecordInputs<'a> {
     /// net active/reactive power and the switchover-unserved energy the
     /// per-bus columns read after the port accumulators are cleared).
     pub(super) electrical: &'a hares_envelope::ElectricalSolver,
-    /// The step's per-island-component imbalance, indexed by the topology's
-    /// component id: the per-component columns' producer values.
+    /// The step's per-island-component imbalance, in the topology's canonical
+    /// component order: the per-component columns' producer values.
     pub(super) island_components: &'a [(f64, f64)],
 }
 
@@ -685,9 +685,9 @@ impl RecordingLayer {
             }
         }
 
-        // Conditional per-island-component imbalance columns, indexed by
-        // component id. A component with no retained entry records the
-        // zero, so a utility-up step reports no island imbalance.
+        // Conditional per-island-component imbalance columns, in canonical
+        // component order. A component with no retained entry records zero,
+        // so a utility-up step reports no island imbalance.
         for (component, cols) in self.bindings.island_components.iter().enumerate() {
             let (unserved_w, excess_w) = inputs
                 .island_components

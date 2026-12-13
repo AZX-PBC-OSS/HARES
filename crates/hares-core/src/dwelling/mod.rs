@@ -63,9 +63,9 @@ use hares_envelope::{
     ElectricalSolver, FluidSolver, FluidSolverConfig, HumiditySolver, ThermalSolver,
 };
 use hares_equipment::{
-    ActorSeed, BatteryLutType, ConfigPayload, Equipment, EquipmentConfig, EquipmentRegistry,
-    EquipmentSiteExportAllowances, OcvTable, RegularGridInterpolator, SetpointReconciliation,
-    UNegTable,
+    ActorSeed, BatteryLutType, BypassDownstreamLoad, ConfigPayload, Equipment, EquipmentConfig,
+    EquipmentRegistry, EquipmentSiteExportAllowances, OcvTable, RegularGridInterpolator,
+    SetpointReconciliation, UNegTable,
 };
 use hares_input::{
     Building, DefaultsSource, Destination, InputSource, PvPanelDefaults, SetpointSource,
@@ -1768,8 +1768,8 @@ pub struct Dwelling {
     /// export, `(-net_active_w()).max(0.0)`); 0.0 when not islanded. Carried
     /// by the checkpoint beside `island_unserved_w`.
     island_excess_w: f64,
-    /// The per-island-component imbalance of the step, indexed by the
-    /// topology's component id: `(island_unserved_w, island_excess_w)` per
+    /// The per-island-component imbalance of the step, in the topology's
+    /// canonical component order: `(island_unserved_w, island_excess_w)` per
     /// component. All zeros when the utility is up. The per-component
     /// output columns and the checkpoint read it, so the aggregate
     /// `island_unserved_w`/`island_excess_w` are their sum. Reused in place,
@@ -7983,7 +7983,7 @@ destination = "memory"
             &recording::actor_telemetry_views(&actor_refs),
             &expected,
             dwelling.roster.bus_topology.buses(),
-            usize::from(dwelling.roster.bus_topology.component_count()),
+            dwelling.roster.bus_topology.components(),
         )
         .expect("test helper: producer bindings must resolve against the frozen schema");
         dwelling
@@ -13094,7 +13094,7 @@ occupancy = 1.0
                 })
                 .collect(),
             buses: Vec::new(),
-            island_component_count: 0,
+            island_components: Vec::new(),
             has_immediate_transfer: false,
         };
         let catalogue = hares_output::build_catalogue(&input).expect("the actor catalogue builds");
@@ -22403,7 +22403,7 @@ occupancy = 0.0
             &recording::actor_telemetry_views(&actors),
             &expected,
             dwelling.roster.bus_topology.buses(),
-            usize::from(dwelling.roster.bus_topology.component_count()),
+            dwelling.roster.bus_topology.components(),
         )
         .expect("bindings resolve");
 
@@ -22519,7 +22519,7 @@ occupancy = 0.0
             &recording::actor_telemetry_views(&actors),
             &golden_columns.keys().cloned().collect(),
             dwelling.roster.bus_topology.buses(),
-            usize::from(dwelling.roster.bus_topology.component_count()),
+            dwelling.roster.bus_topology.components(),
         )
         .expect("bindings resolve");
 

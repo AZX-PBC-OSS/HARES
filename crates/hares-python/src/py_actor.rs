@@ -2388,7 +2388,7 @@ mod tests {
                     output_variables: wrapper.output_variables().to_vec(),
                 }],
                 buses: Vec::new(),
-                island_component_count: 0,
+                island_components: Vec::new(),
                 has_immediate_transfer: false,
             };
             let catalogue =

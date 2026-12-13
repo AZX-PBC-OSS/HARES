@@ -26,6 +26,14 @@ step after. A formed island collapses when its source dies, also one
 step after the availability ends (restoration collapses it on the
 restoration step itself).
 
+A roster change that removes or replaces a bus's energizing source, or
+re-couples its bypass input, re-resolves the retained between-steps grid
+against the surviving sources' availability immediately, so a checkpoint
+taken before the next step cannot persist an island no surviving source
+backs. A roster change that leaves a bus's backing and coupling chain
+unchanged keeps its retained step, so ordinary depletion still collapses
+only on the next step.
+
 Island sources:
 
 - **Battery**: grid-connected and dischargeable: SOC above its effective
@@ -257,6 +265,13 @@ operation (the bus is at nominal voltage).
   `energized` / `islanded` / `energized_fraction` entries. The same two
   island fields are also getters on the `Telemetry` object.
 - Python actors (`env["grid"]`): `voltage_pu`, `bus_voltage_pu`, `islanded`.
+- Recorded output columns: on a multi-component dwelling the schema emits
+  `Island Component {bus_id} Unserved Power (W)` and
+  `Island Component {bus_id} Excess Power (W)` per island component. The
+  component is named by its canonical root bus id (always `0` for the main
+  bus, otherwise the highest bus in its source's declared non-main scope),
+  so a component's column keeps its identity across a mid-run roster change
+  rather than shifting to a removed component's slot.
 
 ## Testing
 

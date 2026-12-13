@@ -172,7 +172,7 @@ fn all_classes_catalogue() -> hares_output::Catalogue {
             })
             .collect(),
         buses: Vec::new(),
-        island_component_count: 0,
+        island_components: Vec::new(),
         has_immediate_transfer: false,
     };
     build_catalogue(&input).expect("the all-classes catalogue builds")
@@ -479,7 +479,7 @@ fn duplicate_variable_name_is_an_assembly_error() {
             },
         ],
         buses: Vec::new(),
-        island_component_count: 0,
+        island_components: Vec::new(),
         has_immediate_transfer: false,
     };
     let err = build_catalogue(&input).expect_err("a duplicate name is an assembly error");
@@ -509,7 +509,7 @@ fn energy_variable_declared_mean_is_rejected() {
             )],
         }],
         buses: Vec::new(),
-        island_component_count: 0,
+        island_components: Vec::new(),
         has_immediate_transfer: false,
     };
     let err = build_catalogue(&input).expect_err("Energy must aggregate as Sum");
@@ -539,7 +539,7 @@ fn last_aggregation_on_a_non_quantity_is_rejected() {
             )],
         }],
         buses: Vec::new(),
-        island_component_count: 0,
+        island_components: Vec::new(),
         has_immediate_transfer: false,
     };
     let err = build_catalogue(&input).expect_err("Last is legal only for a Quantity");
@@ -904,7 +904,7 @@ fn contradicting_equipment_declarations_fail_assembly() {
         zones: Vec::new(),
         actors: Vec::new(),
         buses: Vec::new(),
-        island_component_count: 0,
+        island_components: Vec::new(),
         has_immediate_transfer: false,
     };
     let err = build_catalogue(&input).expect_err("a contradicted channel is an assembly error");
@@ -939,7 +939,7 @@ fn static_column_contradicting_a_declared_channel_fails_assembly() {
         zones: Vec::new(),
         actors: Vec::new(),
         buses: Vec::new(),
-        island_component_count: 0,
+        island_components: Vec::new(),
         has_immediate_transfer: false,
     };
     let err = build_catalogue(&input).expect_err("a contradicted column is an assembly error");

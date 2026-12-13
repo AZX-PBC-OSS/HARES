@@ -720,8 +720,8 @@ pub struct OutputRowBindings {
     /// emitted (main first, then ascending non-main). Every slot is `None`
     /// on a legacy single-bus schema.
     pub buses: Vec<BusColumns>,
-    /// The conditional per-island-component columns, indexed by component
-    /// id. Every slot is `None` on a single-component schema.
+    /// The conditional per-island-component columns, in canonical component
+    /// order. Every slot is `None` on a single-component schema.
     pub island_components: Vec<IslandComponentColumns>,
     /// The diagnostics block's slots, present only when the frozen schema
     /// carries the block (the run requested the diagnostics report). The
@@ -864,14 +864,14 @@ pub fn build_output_row_bindings(
     actors: &[(&str, Option<&Telemetry>)],
     expected: &HashSet<String>,
     buses: &[hares_types::BusId],
-    island_component_count: usize,
+    island_components: &[hares_types::BusId],
 ) -> Result<OutputRowBindings, HaresError> {
     let first_hvac = equipment
         .iter()
         .position(|eq| eq.descriptor().end_use.is_hvac_or_water_heating());
     let dwelling = build_dwelling_columns(column_index, first_hvac);
     let bus_columns = build_bus_columns(column_index, buses);
-    let island_components = build_island_component_columns(column_index, island_component_count);
+    let island_components = build_island_component_columns(column_index, island_components);
     let equipment_columns = plan_equipment_columns(equipment, column_index, expected)?;
     let end_use_aggregates = build_end_use_aggregate_indices(equipment, column_index);
     // A hybrid battery books the DC-PV-to-battery transfer to both the
@@ -974,13 +974,14 @@ fn build_bus_columns(
 }
 
 /// Resolves the conditional per-island-component columns against the
-/// freeze-time column index, one entry per component id.
+/// freeze-time column index, one entry per canonical component root bus id.
 fn build_island_component_columns(
     column_index: &HashMap<String, usize>,
-    island_component_count: usize,
+    island_components: &[hares_types::BusId],
 ) -> Vec<IslandComponentColumns> {
-    (0..island_component_count)
-        .map(|component| IslandComponentColumns {
+    island_components
+        .iter()
+        .map(|&component| IslandComponentColumns {
             unserved_w: column_index
                 .get(&island_component_unserved_power_column(component))
                 .copied(),
@@ -1412,7 +1413,7 @@ mod tests {
             .into_iter()
             .collect(),
             &[],
-            0,
+            &[],
         )
         .expect_err("schema drift for a known equipment must be a typed error");
         assert!(
@@ -1450,7 +1451,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             &[],
-            0,
+            &[],
         )
         .expect("reserved-aggregate shadowing must not error");
         let cols = &bindings.equipment[0];
@@ -1862,7 +1863,7 @@ mod tests {
             zones: Vec::new(),
             actors: Vec::new(),
             buses: Vec::new(),
-            island_component_count: 0,
+            island_components: Vec::new(),
             has_immediate_transfer: false,
         };
         crate::build_catalogue(&input).expect("the test catalogue builds")
@@ -1957,7 +1958,7 @@ mod tests {
             zones,
             actors: Vec::new(),
             buses: Vec::new(),
-            island_component_count: 0,
+            island_components: Vec::new(),
             has_immediate_transfer: false,
         };
         let catalogue = crate::build_catalogue(&input).expect("the specs catalogue builds");

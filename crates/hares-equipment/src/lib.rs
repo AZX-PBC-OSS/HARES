@@ -250,6 +250,21 @@ pub struct EquipmentPowerAttribution {
     pub dc_pv_to_battery_w: f64,
 }
 
+/// The transitive downstream load an inline bypass UPS carries this step,
+/// computed by the site coordinator over the UPS's precomputed downstream
+/// bus subtree. Grouping the three sums keeps a half-populated payload
+/// unrepresentable: the rating check, the conversion loss, and the
+/// interrupted-transfer sideband must all describe the same bus set.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BypassDownstreamLoad {
+    /// The raw gross downstream load (W) at the backed buses' ports.
+    pub raw_w: f64,
+    /// The downstream load at each backed bus's own ZIP scale (W).
+    pub adjusted_w: f64,
+    /// The raw downstream load interrupted by an immediate transfer (W).
+    pub unserved_w: f64,
+}
+
 /// The site coordinator's ephemeral per-step dispatch payload: the export
 /// allowances it allocates to each leg plus the ZIP-adjusted local net the
 /// storage and source devices balance. Positive infinity leaves a leg
@@ -273,13 +288,14 @@ pub struct EquipmentSiteExportAllowances {
     /// source phase, the value also includes prepared PV in the same
     /// component so self-consumption sees its surplus.
     pub local_net_w: Option<f64>,
-    /// The ZIP-adjusted gross load on an inline bypass UPS's backed buses
-    /// this step (W), excluding its own input-side auxiliary and conversion
-    /// draws. The coordinator computes it at each backed bus's voltage so the
-    /// pass-through rating is checked against the load actually carried.
-    /// `None` on non-bypass equipment and on a direct equipment step, where
-    /// the battery falls back to its raw port load.
-    pub bypass_downstream_adjusted_w: Option<f64>,
+    /// The transitive downstream load on an inline bypass UPS's backed buses
+    /// this step, excluding its own input-side auxiliary and conversion
+    /// draws. The coordinator computes it over the UPS's precomputed
+    /// downstream subtree at each backed bus's voltage so the pass-through
+    /// rating is checked against the load actually carried, including a
+    /// nested bypass chain. `None` on non-bypass equipment and on a direct
+    /// equipment step, where the battery falls back to its raw port load.
+    pub bypass_downstream: Option<BypassDownstreamLoad>,
     /// The upstream island's surplus power available to a downstream inline
     /// bypass UPS this step (W, positive = headroom), or `None` when the
     /// coordinator does not bound it. A bypass UPS caps its outage recharge
@@ -296,7 +312,7 @@ impl Default for EquipmentSiteExportAllowances {
             max_dc_pv_export_w: f64::INFINITY,
             max_batt_discharge_export_w: f64::INFINITY,
             local_net_w: None,
-            bypass_downstream_adjusted_w: None,
+            bypass_downstream: None,
             upstream_island_surplus_w: None,
         }
     }

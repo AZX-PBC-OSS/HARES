@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use hares_physics::constants::SECONDS_PER_HOUR;
 
 use crate::{
-    Equipment, EquipmentConfig, EquipmentPowerAttribution, EquipmentRegistry,
+    BypassDownstreamLoad, Equipment, EquipmentConfig, EquipmentPowerAttribution, EquipmentRegistry,
     EquipmentSiteExportAllowances, load_versioned, try_save_versioned,
 };
 
@@ -1656,18 +1656,17 @@ impl Battery {
         // recharge the pack. The downstream load is not served by the
         // inverter, so the ladder balances no AC load.
         let bypass = self.bypass_active(env);
-        let bypass_downstream_raw_w = if bypass {
-            self.bypass_downstream_raw_load_w(ports)
+        let bypass_downstream = if bypass {
+            self.bypass_downstream_load(ports, site_export_allowances)
         } else {
-            0.0
-        };
-        let bypass_downstream_w = if bypass {
-            self.bypass_downstream_adjusted_load_w(ports, site_export_allowances)
-        } else {
-            0.0
+            BypassDownstreamLoad {
+                raw_w: 0.0,
+                adjusted_w: 0.0,
+                unserved_w: 0.0,
+            }
         };
         if bypass {
-            self.check_bypass_pass_through(bypass_downstream_w, availability)?;
+            self.check_bypass_pass_through(bypass_downstream.adjusted_w, availability)?;
             self.reject_bypass_discharge_command()?;
             net_load_w = 0.0;
         }
@@ -1677,13 +1676,9 @@ impl Battery {
         if self.bypass_mode && !bypass && grid_outage && !bus_dead {
             net_load_w += availability.served(self.standby_power_w + self.expected_heater_w(true));
         }
-        let bypass_loss_w = self.bypass_loss_w(bypass_downstream_raw_w);
-        let bypass_loss_adjusted_w = self.bypass_loss_w(bypass_downstream_w);
-        let bypass_loss_unserved_w = if bypass {
-            self.bypass_loss_w(self.bypass_downstream_unserved_w(ports))
-        } else {
-            0.0
-        };
+        let bypass_loss_w = self.bypass_loss_w(bypass_downstream.raw_w);
+        let bypass_loss_adjusted_w = self.bypass_loss_w(bypass_downstream.adjusted_w);
+        let bypass_loss_unserved_w = self.bypass_loss_w(bypass_downstream.unserved_w);
 
         // Harvest the DC bus through the shared engine (advances soiling once,
         // fills the per-array scratch). A prior `prepare_site_pv` has already
@@ -2111,7 +2106,7 @@ impl Battery {
             soc_before,
             der,
         );
-        self.write_bypass_telemetry(bypass, bypass_downstream_w);
+        self.write_bypass_telemetry(bypass, bypass_downstream.adjusted_w);
         let standby_w = self
             .telemetry_caches
             .standby_power_w
@@ -2654,17 +2649,24 @@ impl Battery {
         self.bypass_downstream_value_w(ports, |acc| acc.switchover_unserved_w)
     }
 
-    /// The gross downstream load at the backed buses' own ZIP scales (W).
-    /// A direct equipment step has no coordinator-supplied scale and retains
-    /// the raw port value.
-    fn bypass_downstream_adjusted_load_w(
+    /// The transitive downstream load this step: the coordinator's
+    /// precomputed payload over the UPS's backed-bus subtree, or the UPS's
+    /// own backed-bus port sums on a direct equipment step (no coordinator).
+    /// A nested bypass chain's load reaches the outer UPS here, so its
+    /// pass-through rating sees every watt it carries.
+    fn bypass_downstream_load(
         &self,
         ports: &PortSlots,
         allowances: EquipmentSiteExportAllowances,
-    ) -> f64 {
-        allowances
-            .bypass_downstream_adjusted_w
-            .unwrap_or_else(|| self.bypass_downstream_raw_load_w(ports))
+    ) -> BypassDownstreamLoad {
+        allowances.bypass_downstream.unwrap_or_else(|| {
+            let raw_w = self.bypass_downstream_raw_load_w(ports);
+            BypassDownstreamLoad {
+                raw_w,
+                adjusted_w: raw_w,
+                unserved_w: self.bypass_downstream_unserved_w(ports),
+            }
+        })
     }
 
     /// The raw input-side bypass loss (W) for the pass-through load: zero
@@ -2915,12 +2917,19 @@ impl Equipment for Battery {
                 "battery site local net must be finite, got {local_net_w}"
             )));
         }
-        if let Some(load_w) = allowances.bypass_downstream_adjusted_w
-            && (!load_w.is_finite() || load_w < 0.0)
-        {
-            return Err(HaresError::Control(format!(
-                "battery bypass downstream load must be finite and non-negative, got {load_w}"
-            )));
+        if let Some(load) = allowances.bypass_downstream {
+            for (name, value) in [
+                ("raw_w", load.raw_w),
+                ("adjusted_w", load.adjusted_w),
+                ("unserved_w", load.unserved_w),
+            ] {
+                if !value.is_finite() || value < 0.0 {
+                    return Err(HaresError::Control(format!(
+                        "battery bypass downstream load {name} must be finite and \
+                         non-negative, got {value}"
+                    )));
+                }
+            }
         }
         self.site_export_allowances = allowances;
         Ok(())
@@ -3128,27 +3137,22 @@ impl Equipment for Battery {
         // toward its ceiling. `bus_id` is the input bus here (see
         // `dispatch_bus_id`).
         let bypass = self.bypass_active(env);
-        let bypass_downstream_raw_w = if bypass {
-            self.bypass_downstream_raw_load_w(ports)
+        let bypass_downstream = if bypass {
+            self.bypass_downstream_load(ports, site_export_allowances)
         } else {
-            0.0
-        };
-        let bypass_downstream_w = if bypass {
-            self.bypass_downstream_adjusted_load_w(ports, site_export_allowances)
-        } else {
-            0.0
+            BypassDownstreamLoad {
+                raw_w: 0.0,
+                adjusted_w: 0.0,
+                unserved_w: 0.0,
+            }
         };
         if bypass {
-            self.check_bypass_pass_through(bypass_downstream_w, availability)?;
+            self.check_bypass_pass_through(bypass_downstream.adjusted_w, availability)?;
             self.reject_bypass_discharge_command()?;
         }
-        let bypass_loss_w = self.bypass_loss_w(bypass_downstream_raw_w);
-        let bypass_loss_adjusted_w = self.bypass_loss_w(bypass_downstream_w);
-        let bypass_loss_unserved_w = if bypass {
-            self.bypass_loss_w(self.bypass_downstream_unserved_w(ports))
-        } else {
-            0.0
-        };
+        let bypass_loss_w = self.bypass_loss_w(bypass_downstream.raw_w);
+        let bypass_loss_adjusted_w = self.bypass_loss_w(bypass_downstream.adjusted_w);
+        let bypass_loss_unserved_w = self.bypass_loss_w(bypass_downstream.unserved_w);
         // `battery_charging` and `battery_discharging`) leaves the battery
         // idle for the step, whatever the bus: an HPXML `Power Outage` is
         // OpenStudio-HPXML's end-use convention, not a bus state, and the
@@ -3464,7 +3468,7 @@ impl Equipment for Battery {
                 fw_adj_pu: der1547_fw_adj_pu,
             },
         );
-        self.write_bypass_telemetry(bypass, bypass_downstream_w);
+        self.write_bypass_telemetry(bypass, bypass_downstream.adjusted_w);
         result
     }
 

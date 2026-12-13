@@ -21,64 +21,19 @@ use hares_types::{
     AmbientLocation, AmbientOtherSpaceTemps, BusId, EndUse, EquipmentId, IslandTransfer, ZoneState,
 };
 
-/// Write a minimal synthetic-TOML dwelling (no equipment, just envelope).
-fn write_minimal_toml(path: &Path) {
-    let content = r#"building_id = 9001
-
-[simulation]
-start_time = "2024-06-15T12:00:00Z"
-time_res = 60
-duration = 600
-output_chunk_size = 1000
-master_seed = 0
-[geometry]
-number_of_bedrooms = 3.0
-floor_area_m2 = 48.0
-zone_volume_m3 = 120.0
-
-[materials]
-wall_r_value_m2_k_w = 2.8
-
-[hvac]
-equipment_name = "none"
-
-[weather]
-outdoor_temp_c = 20.0
-dew_point_c = 10.0
-rel_humidity_pct = 50.0
-pressure_kpa = 101.325
-
-[infiltration]
-ach = 0.0
-
-[schedule]
-occupancy = 0.0
-"#;
-    fs::write(path, content).expect("failed to write synthetic TOML");
-}
+mod common;
 
 /// Builds the dwelling from a TOML written into `dir`; the path is returned so
 /// the test can build the restore target from the same definition.
 fn build_dwelling_with_base_load(dir: &Path) -> (PathBuf, Dwelling) {
     let toml_path = dir.join("dwelling.toml");
-    write_minimal_toml(&toml_path);
+    common::write_synthetic_dwelling_toml(&toml_path, 9001, 600, None);
 
     let mut dwelling = Dwelling::from_toml_config(&toml_path).expect("build dwelling");
 
-    // Programmatically add a 1.5 kW constant-power ScheduledLoad so the
-    // electrical solver and prior_electrical_summary are exercised.
-    let env = dwelling.latest_env().clone();
-    let mut raw: HashMap<String, ConfigValue> = HashMap::new();
-    raw.insert("power_schedule_source".to_string(), "constant".into());
-    raw.insert("power_constant_w".to_string(), 1500.0.into());
-    raw.insert("sensible_gain_fraction".to_string(), 0.5.into());
-    raw.insert("zone_id".to_string(), 1.0.into());
-    let config = EquipmentConfig::raw("BaseLoad".to_string(), "ScheduledLoad".to_string(), raw);
-    let mut eq = ScheduledLoad::new(config.clone(), EndUse::LIGHTING, "Lighting");
-    eq.init(&config, &env).expect("init ScheduledLoad");
-    dwelling
-        .add_equipment(Box::new(eq))
-        .expect("add_equipment must succeed");
+    // A 1.5 kW constant-power ScheduledLoad so the electrical solver and
+    // prior_electrical_summary are exercised.
+    common::add_scheduled_load(&mut dwelling, "BaseLoad", 1500.0, BusId::MAIN, "Lighting");
 
     (toml_path, dwelling)
 }
@@ -1528,76 +1483,16 @@ fn hybrid_battery_checkpoint_round_trips_bit_identically() {
     }
 }
 
-/// A constant-power scheduled load of `watts` on `bus`.
-fn add_scheduled_load(dwelling: &mut Dwelling, name: &str, watts: f64, bus: BusId) {
-    let env = dwelling.latest_env().clone();
-    let mut raw: HashMap<String, ConfigValue> = HashMap::new();
-    raw.insert("power_schedule_source".to_string(), "constant".into());
-    raw.insert("power_constant_w".to_string(), watts.into());
-    raw.insert("sensible_gain_fraction".to_string(), 0.5.into());
-    raw.insert("zone_id".to_string(), 1.0.into());
-    let mut config = EquipmentConfig::raw(name.to_string(), "ScheduledLoad".to_string(), raw);
-    config.electrical_bus_id = bus;
-    let mut eq = ScheduledLoad::new(config.clone(), EndUse::LIGHTING, "ScheduledLoad");
-    eq.init(&config, &env).expect("init ScheduledLoad");
-    dwelling
-        .add_equipment(Box::new(eq))
-        .expect("add_equipment must succeed");
-}
-
 /// A multi-bus dwelling: a main-bus load, a sub-bus load, and an inline
 /// battery backing the sub-bus with the given island transfer.
 fn build_multi_bus_dwelling(dir: &Path, island_transfer: IslandTransfer) -> Dwelling {
     let (_toml, mut dwelling) = build_dwelling_with_base_load(dir);
-    add_scheduled_load(&mut dwelling, "SubLoad", 1500.0, BusId(1));
+    common::add_scheduled_load(&mut dwelling, "SubLoad", 1500.0, BusId(1), "ScheduledLoad");
 
     let config = BatteryConfig {
         backed_buses: Some(vec![BusId(1)]),
-        equipment_id: None,
-        zone_id: None,
-        capacity_j: 10.0 * 3.6e6,
-        max_charge_w: 5000.0,
-        max_discharge_w: 5000.0,
-        n_series: None,
-        n_parallel: None,
-        ah_cell: None,
-        v_cell: None,
-        cell_resistance_ohm: None,
-        pack_voltage_v: None,
-        chemistry: None,
-        standby_power_w: Some(0.0),
-        self_discharge_pct_per_day: None,
-        min_soc: Some(0.1),
-        max_soc: None,
-        initial_soc: Some(0.6),
-        initial_cell_temp_c: None,
-        import_limit_w: None,
-        export_limit_w: None,
-        dc_pv: None,
-        inverter_ac_limit_w: None,
-        dc_dc_efficiency: None,
-        heater_power_w: None,
-        heater_threshold_c: None,
-        min_discharge_temp_c: None,
-        full_power_temp_c: None,
-        min_charge_temp_c: None,
-        cell_thermal_mass_j_per_k: None,
-        cell_ua_w_per_k: None,
-        inverter_efficiency: None,
-        charge_efficiency: None,
-        discharge_efficiency: None,
-        bms_mode: None,
-        grid_export_rule: None,
-        power_factor: None,
-        inverter_capacity_va: None,
-        grid_forming: None,
-        min_dwell_steps: 0,
-        der_1547: None,
-        bypass_mode: false,
-        pass_through_limit_w: None,
-        bypass_efficiency: None,
-        bypass_charge_limit_w: None,
         island_transfer,
+        ..common::default_test_battery_config()
     };
     let mut config =
         EquipmentConfig::from_typed("SubBattery".to_string(), "Battery".to_string(), config)

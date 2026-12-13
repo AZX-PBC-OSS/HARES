@@ -146,10 +146,16 @@ impl Dwelling {
                         switchover_unserved_energy_j: self
                             .electrical_solver
                             .bus_switchover_unserved_energy_j(bus),
-                        component_idx: self.roster.bus_topology.component_of(bus).map(usize::from),
+                        component_idx: self
+                            .roster
+                            .bus_topology
+                            .live_component_of(bus, &self.latest_env.grid)
+                            .and_then(|component| {
+                                self.roster.bus_topology.component_index(component)
+                            }),
                     })
                     .collect(),
-                island_components: (0..usize::from(self.roster.bus_topology.component_count()))
+                island_components: (0..self.roster.bus_topology.components().len())
                     .map(|i| {
                         let (unserved_w, excess_w) = self
                             .island_component_imbalance
@@ -259,8 +265,8 @@ impl Dwelling {
         // written run's: the update inside `environment_with_checkpoint_zones`
         // stamped the rebuild's override defaults, so a between-steps bus
         // read before the first post-restore step would otherwise differ from
-        // the written run's. The utility voltage and frequency stay the run's
-        // inputs, not the checkpoint's, so only the resolved fields restore.
+        // the written run's. Frequency stays the restoring run's input; utility
+        // voltage is reconciled below from the checkpoint's resolved view.
         self.latest_env.grid.island_bus_voltage_pu = cp.electrical.grid.island_bus_voltage_pu;
         self.latest_env.grid.main_energized_fraction = cp.electrical.grid.main_energized_fraction;
         self.latest_env.grid.sub_buses = cp.electrical.grid.sub_buses.clone();
@@ -329,7 +335,9 @@ impl Dwelling {
         // transfer step booked, and the island imbalance the step's
         // accounting derived from it (the observation's power fields, the
         // telemetry's totals and island fields, the Python env dict) are the
-        // saved run's, not the rebuild's warm-up's.
+        // saved run's, not the rebuild's warm-up's. The per-component
+        // imbalance is the one part derived from the rest rather than adopted
+        // verbatim, so it is recomputed below in canonical component order.
         let bus_states: Vec<hares_envelope::BusElectricalState> = cp
             .electrical
             .buses
@@ -347,15 +355,13 @@ impl Dwelling {
             cp.electrical.switchover_unserved_energy_j,
             &bus_states,
         );
-        self.island_unserved_w = cp.electrical.island_unserved_w;
-        self.island_excess_w = cp.electrical.island_excess_w;
-        self.island_component_imbalance.clear();
-        self.island_component_imbalance.extend(
-            cp.electrical
-                .island_components
-                .iter()
-                .map(|c| (c.island_unserved_w, c.island_excess_w)),
-        );
+        // The per-component imbalance is derived from the solver's per-bus
+        // state, so recompute it in canonical component order from the state
+        // just restored rather than adopting the checkpoint's array order.
+        // This keeps a checkpoint written under a different component ordering
+        // from misattributing a component's values, and the aggregate fields
+        // are the same derivation the save performed.
+        super::step_pipeline::refresh_island_component_imbalance(self);
         self.warnings.restore(cp.warnings.clone());
 
         // Restore the checkpoint's actor-facing equipment snapshots directly:
@@ -668,15 +674,16 @@ impl Dwelling {
     /// Validates the checkpoint's electrical section against this dwelling's
     /// topology and aggregate identities before anything mutates: the bus
     /// ids must be exactly the topology's buses (main first, then ascending
-    /// non-main), every value finite, every `component_idx` in bounds, and
-    /// the per-bus and per-component sums must reproduce the section's
-    /// aggregate fields. A mismatch (a corrupted or foreign checkpoint) is a
-    /// typed error leaving the dwelling unchanged.
+    /// non-main), every value finite, every `component_idx` in bounds of the
+    /// saved component array, and the per-bus and per-component sums must
+    /// reproduce the section's aggregate fields. Restore derives the current
+    /// canonical breakdown from the per-bus state. A mismatch (a corrupted or
+    /// foreign checkpoint) is a typed error leaving the dwelling unchanged.
     fn validate_electrical_checkpoint(&self, cp: &DwellingCheckpoint) -> Result<()> {
         let electrical = &cp.electrical;
         let topology = &self.roster.bus_topology;
         let expected_buses = topology.buses();
-        let component_count = usize::from(topology.component_count());
+        let component_count = topology.components().len();
 
         if electrical.buses.len() != expected_buses.len() {
             return Err(HaresError::Io(format!(
@@ -688,8 +695,8 @@ impl Dwelling {
         }
         if electrical.island_components.len() != component_count {
             return Err(HaresError::Io(format!(
-                "checkpoint island component count mismatch: checkpoint has {}, dwelling \
-                 topology has {component_count}",
+                "checkpoint island component count mismatch: checkpoint has {}, \
+                 dwelling topology has {component_count}",
                 electrical.island_components.len()
             )));
         }
@@ -732,8 +739,8 @@ impl Dwelling {
                 && idx >= component_count
             {
                 return Err(HaresError::Io(format!(
-                    "checkpoint electrical bus {} component_idx {idx} is out of bounds for \
-                     {component_count} components",
+                    "checkpoint electrical bus {} component_idx {idx} is out of bounds for the \
+                     {component_count} topology components",
                     entry.bus_id
                 )));
             }

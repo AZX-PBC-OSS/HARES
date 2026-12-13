@@ -353,8 +353,9 @@ pub struct ElectricalCheckpoint {
     /// above are the sum of these entries.
     pub buses: Vec<ElectricalBusCheckpoint>,
     /// The per-island-component imbalance of the restored step, one entry
-    /// per topology component, all zero when no component is islanded. The
-    /// aggregate sums above are the sum of these entries.
+    /// per topology component in canonical root-bus order, all zero when no
+    /// component is islanded. The aggregate sums above are the sum of these
+    /// entries.
     pub island_components: Vec<ElectricalIslandCheckpoint>,
     /// The environment grid view resolved at the restored step.
     pub grid: GridStateCheckpoint,
@@ -365,8 +366,10 @@ pub struct ElectricalCheckpoint {
 /// declared sub-bus's island and energization state.
 ///
 /// The utility service voltage and frequency are run inputs, not checkpoint
-/// state: a restore reads them from the dwelling it restores into, so they
-/// are deliberately absent here. The fields carried are the step-resolved
+/// state: a restore reads frequency from the dwelling it restores into, and
+/// reconciles the between-steps `latest_env.grid.voltage_pu` from
+/// [`GridStateCheckpoint::was_utility_outage`] so the restored view agrees
+/// with the checkpointed step. The fields carried are the step-resolved
 /// outputs a between-steps bus read (the Python env dict's `grid_buses`, the
 /// observation's per-bus energization) reads before the next step
 /// re-resolves the grid.
@@ -418,8 +421,8 @@ pub struct ElectricalBusCheckpoint {
     pub net_active_w: f64,
     pub net_reactive_var: f64,
     pub switchover_unserved_energy_j: f64,
-    /// The island component this bus belongs to in the saved topology.
-    /// Bounds-checked against `island_components` on restore.
+    /// The index of this bus's live island component in `island_components`.
+    /// Bounds-checked against the saved component count on restore.
     pub component_idx: Option<usize>,
 }
 

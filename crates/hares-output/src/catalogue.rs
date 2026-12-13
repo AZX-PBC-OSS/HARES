@@ -320,11 +320,13 @@ pub struct CatalogueInput {
     /// non-main bus ascending. The per-bus columns are emitted only when
     /// this lists a sub-bus or `has_immediate_transfer` is set.
     pub buses: Vec<BusId>,
-    /// The number of island components the topology declares (at least one
-    /// when `buses` is non-empty). The per-component imbalance columns are
-    /// emitted only when this exceeds one, so a single-bus dwelling's
-    /// aggregate imbalance is not duplicated per component.
-    pub island_component_count: usize,
+    /// The dwelling's canonical island components, ascending by root bus id
+    /// and always starting with the main bus. The per-component imbalance
+    /// columns are emitted only when this lists more than one, so a
+    /// single-component dwelling's aggregate imbalance is not duplicated per
+    /// component. Named by root bus id so the columns stay stable across
+    /// roster changes.
+    pub island_components: Vec<BusId>,
     /// Whether any source declares an `Immediate` island transfer, so a
     /// single-bus dwelling with an immediate transfer emits its main bus's
     /// switchover-energy column.
@@ -733,8 +735,8 @@ pub fn build_catalogue(input: &CatalogueInput) -> Result<Catalogue, CatalogueErr
             }
         }
     }
-    if input.island_component_count > 1 {
-        type ComponentColumnName = fn(usize) -> String;
+    if input.island_components.len() > 1 {
+        type ComponentColumnName = fn(BusId) -> String;
         let specs: [(ComponentColumnName, &str); 2] = [
             (
                 island_component_unserved_power_column,
@@ -745,7 +747,7 @@ pub fn build_catalogue(input: &CatalogueInput) -> Result<Catalogue, CatalogueErr
                 "Surplus generation the island component could not absorb",
             ),
         ];
-        for component in 0..input.island_component_count {
+        for &component in &input.island_components {
             for (name, description) in &specs {
                 push_traced(
                     &mut defs,
@@ -3066,7 +3068,7 @@ pub fn build_schema_for_specs(
         zones: zone_names.to_vec(),
         actors: Vec::new(),
         buses: Vec::new(),
-        island_component_count: 0,
+        island_components: Vec::new(),
         has_immediate_transfer: false,
     };
     match build_catalogue(&input) {
