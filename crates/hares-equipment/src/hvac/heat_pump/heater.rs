@@ -7118,6 +7118,77 @@ mod tests {
     }
 
     #[test]
+    fn partial_bus_availability_composes_with_space_fraction_across_thermal_and_electrical() {
+        let sf = 0.4;
+        let avail = 0.5;
+        let combined = sf * avail;
+        let run = |fraction: f64, energized_fraction: f64| {
+            let cfg = heater_config_with(|typed| {
+                typed.common.fraction_heating_load_served = Some(fraction);
+                typed.common.duct.dse_heat = Some(0.8);
+            });
+            let mut state = env(18.0, 5.0, 0.003);
+            if energized_fraction < 1.0 {
+                state.grid.voltage_pu = 0.0;
+                state.grid.island_bus_voltage_pu = Some(1.0);
+                state.grid.main_energized_fraction = energized_fraction;
+            }
+            let mut eq = ASHPHeater::new(cfg.clone());
+            eq.init(&cfg, &state).unwrap();
+            eq.update_control(&state);
+            let mut ports = PortSlots {
+                thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+                ..PortSlots::default()
+            };
+            eq.step(&state, Duration::from_secs(60), &mut ports)
+                .unwrap();
+            (eq, ports)
+        };
+
+        let (base_eq, base_ports) = run(1.0, 1.0);
+        let (_sf_eq, sf_ports) = run(sf, 1.0);
+        let (both_eq, both_ports) = run(sf, avail);
+
+        for key in [
+            tk::THERMAL_OUTPUT_W,
+            tk::HP_CAPACITY_W,
+            tk::DUCT_LOSS_W,
+            tk::ELECTRIC_KW,
+            tk::MAIN_POWER_KW,
+            tk::COMPRESSOR_KW,
+            tk::FAN_KW,
+        ] {
+            let base_v = base_eq.telemetry().get(key).unwrap();
+            let both_v = both_eq.telemetry().get(key).unwrap();
+            assert!(base_v > 0.0, "fixture: {key} must be active");
+            assert!(
+                (both_v - base_v * combined).abs() < 1e-9 * base_v,
+                "{key} must scale by sf * availability ({combined}): base {base_v}, both {both_v}"
+            );
+        }
+        assert!(
+            (both_ports.thermal[0].sensible_gain_w
+                - base_ports.thermal[0].sensible_gain_w * combined)
+                .abs()
+                < 1e-9 * base_ports.thermal[0].sensible_gain_w.abs(),
+            "sensible thermal port must scale by sf * availability"
+        );
+        assert!(
+            (both_ports.electrical.load_power_w + both_ports.electrical.switchover_unserved_w
+                - sf_ports.electrical.load_power_w)
+                .abs()
+                < 1e-9 * sf_ports.electrical.load_power_w,
+            "served + switchover_unserved must close against the space-fraction full-step draw"
+        );
+        let base_cop = base_eq.core_output().performance.cop.unwrap();
+        let both_cop = both_eq.core_output().performance.cop.unwrap();
+        assert!(
+            (both_cop - base_cop).abs() < 1e-9,
+            "COP must stay invariant under partial sf and availability: base {base_cop}, both {both_cop}"
+        );
+    }
+
+    #[test]
     fn default_lockout_above_er_threshold_runs_hp_only() {
         let cfg = heater_config();
         let mut eq = ASHPHeater::new(cfg.clone());

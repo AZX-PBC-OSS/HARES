@@ -2805,6 +2805,75 @@ mod tests {
         );
     }
 
+    #[test]
+    fn gshp_cooler_partial_bus_availability_composes_with_space_fraction() {
+        let sf = 0.4;
+        let avail = 0.5;
+        let combined = sf * avail;
+        let run = |fraction: f64, energized_fraction: f64| {
+            let mut state = cooling_env(28.0, 35.0);
+            if energized_fraction < 1.0 {
+                state.grid.voltage_pu = 0.0;
+                state.grid.island_bus_voltage_pu = Some(1.0);
+                state.grid.main_energized_fraction = energized_fraction;
+            }
+            let cfg = EquipmentConfig::from_typed(
+                "gshp_avail_sf".to_string(),
+                "GSHP Cooler".to_string(),
+                crate::HeatPumpCoolerConfig {
+                    common: crate::HeatPumpCommonConfig {
+                        zone_id: Some(1),
+                        cooling_capacity_w: Some(8_000.0),
+                        cooling_eir: Some(0.33),
+                        fraction_cooling_load_served: Some(fraction),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let mut eq = GshpCooler::new(cfg.clone());
+            eq.init(&cfg, &state).unwrap();
+            let far_field = eq.inner.core.source_temp.compute(&state);
+            assert_eq!(eq.update_control(&state), OperatingMode::Cooling);
+            let mut ports = PortSlots::from_declarations(eq.ports());
+            eq.step(&state, Duration::from_secs(60), &mut ports)
+                .unwrap();
+            let perturbation = eq.inner.core.source_temp.compute(&state) - far_field;
+            (eq, ports, perturbation)
+        };
+
+        let (base_eq, base_ports, base_pert) = run(1.0, 1.0);
+        let (_sf_eq, sf_ports, _sf_pert) = run(sf, 1.0);
+        let (both_eq, both_ports, both_pert) = run(sf, avail);
+
+        assert!(base_pert > 0.0);
+        assert!(
+            (both_pert - base_pert * combined).abs() <= 1e-9 * base_pert.abs().max(1.0),
+            "borehole perturbation must scale by sf * availability ({combined}): base {base_pert}, both {both_pert}"
+        );
+        assert!(
+            (both_ports.electrical.load_power_w - base_ports.electrical.load_power_w * combined)
+                .abs()
+                < 1e-9 * base_ports.electrical.load_power_w,
+            "total GSHP electrical load (compressor + fan + pump) must scale by sf * availability"
+        );
+        assert!(
+            (both_ports.electrical.load_power_w + both_ports.electrical.switchover_unserved_w
+                - sf_ports.electrical.load_power_w)
+                .abs()
+                < 1e-9 * sf_ports.electrical.load_power_w,
+            "served + switchover_unserved must close against the space-fraction full-step draw"
+        );
+        let base_pump = base_eq.telemetry().get(tk::PUMP_POWER_KW).unwrap();
+        let both_pump = both_eq.telemetry().get(tk::PUMP_POWER_KW).unwrap();
+        assert!(base_pump > 0.0);
+        assert!(
+            (both_pump - base_pump * combined).abs() < 1e-9 * base_pump,
+            "pump power must scale by sf * availability"
+        );
+    }
+
     /// D2ACooler (ASHP/air-air cooler) must apply ThermalSetpointDelta by
     /// adjusting the runtime setpoint via the catch-all → HvacEquipment path.
     #[test]
