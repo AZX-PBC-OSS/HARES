@@ -821,17 +821,17 @@ Maturin builds against the Python in the active virtualenv. Verify with
   raises the `MutuallyExclusive` backup-element offset to `13.0 C` with a
   latch-to-setpoint handover. Four manifests carry an HPWH and are
   re-captured. `leap_year_february_900s` moves
-  `total_energy_kwh.per_end_use.water_heating` 3.21 to 21.20 kWh and
-  `total_energy_kwh.gross_consumption_kwh` 212.20 to 240.61 kWh, with
-  `peak_power_kw.per_end_use.water_heating` 509.46 to 2444.18 W and
-  `envelope_loads_kwh.hvac_heating_kwh` 239.69 to 257.64 kWh (the
+  `total_energy_kwh.per_end_use.water_heating` 3.22 to 21.19 kWh and
+  `total_energy_kwh.gross_consumption_kwh` 226.49 to 255.77 kWh, with
+  `peak_power_kw.per_end_use.water_heating` 509.22 to 2444.18 W and
+  `envelope_loads_kwh.hvac_heating_kwh` 236.20 to 253.86 kWh (the
   evaporator's cooling effect and the added tank load couple into the
-  zone); `weather_wrap_900s` moves water heating 3.34 to 13.97 kWh,
-  gross 310.15 to 332.46 kWh and peak water heating 508.65 to 2371.22 W;
-  the DST `full_year_900s_dst` moves water heating 278.32 to 1295.12 kWh,
-  gross 13144.54 to 14767.24 kWh and peak water heating 580.30 to
-  2378.82 W, with cooling 671.54 to 481.87 kWh and heating 11539.59 to
-  12636.28 kWh; `resstock_2025_fleet` carries no metrics rows, and its
+  zone); `weather_wrap_900s` moves water heating 3.21 to 15.47 kWh,
+  gross 333.78 to 358.09 kWh and peak water heating 508.14 to 2371.22 W;
+  the DST `full_year_900s_dst` moves water heating 278.79 to 1285.01 kWh,
+  gross 13885.90 to 15551.71 kWh and peak water heating 581.91 to
+  2378.82 W, with cooling 675.48 to 473.67 kWh and heating 11378.72 to
+  12462.73 kWh; `resstock_2025_fleet` carries no metrics rows, and its
   aggregate frame's `Total Electric Power (kW)`, `Total Reactive Power
   (kVAR)`, `Heat Pump Water Heater Electric Power (kW)` and `Water
   Heating End Use Electric Power (kW)` columns move while its `homes`,
