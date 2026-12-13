@@ -162,10 +162,12 @@ pub struct HeatPumpWH {
     /// Fixture delivery temperature for TMV blending (°C). Default 40.6°C.
     fixture_delivery_temp_c: f64,
     capacity_curve: BiquadraticCurve,
-    /// Low-power HPWH COP biquadratic curve (UEF >= 4.9). `None` for standard HPWH.
+    /// Low-power COP curve endpoint retained for a blended selection. `None`
+    /// for a standard selection or a full low-power replacement.
     /// Source: vendors/OCHRE/ochre/Equipment/WaterHeater.py line 470.
     low_power_cop_curve: Option<BiquadraticCurve>,
-    /// Low-power HPWH capacity biquadratic curve (UEF >= 4.9). `None` for standard HPWH.
+    /// Low-power capacity curve endpoint retained for a blended selection.
+    /// `None` for a standard selection or a full low-power replacement.
     /// Source: vendors/OCHRE/ochre/Equipment/WaterHeater.py line 469.
     low_power_capacity_curve: Option<BiquadraticCurve>,
     /// The resolved standard/low-power curve selection the step evaluates.
@@ -4745,6 +4747,70 @@ mod tests {
             "blended normalized COP ({cop:.4}) must equal cop_rated ({DEFAULT_RATED_COP}) \
              at the midpoint"
         );
+    }
+
+    /// A blended unit uses its active curve under either COP scaling
+    /// convention, while the capacity curve stays unnormalized in both.
+    #[test]
+    fn blended_cop_scaling_uses_the_active_curve_without_normalizing_capacity() {
+        let ref_wb = (DEFAULT_ZONE_TEMP_BOUNDS_C.0 + DEFAULT_ZONE_TEMP_BOUNDS_C.1) * 0.5;
+        let ref_tank = (DEFAULT_TANK_TEMP_BOUNDS_C.0 + DEFAULT_TANK_TEMP_BOUNDS_C.1) * 0.5;
+        let mut e = env(30.0);
+        e.weather.outdoor_temp_c = 30.0;
+        e.weather.outdoor_wet_bulb_c = ref_wb;
+        let evaluate = |c: &[f64; 6]| {
+            c[0] + c[1] * ref_wb
+                + c[2] * ref_wb * ref_wb
+                + c[3] * ref_tank
+                + c[4] * ref_tank * ref_tank
+                + c[5] * ref_tank * ref_wb
+        };
+        let weight = 0.25;
+        let blended_cop = (1.0 - weight) * evaluate(&DEFAULT_COP_CURVE)
+            + weight * evaluate(&DEFAULT_LOW_POWER_COP_CURVE);
+        let expected_capacity = (1.0 - weight) * evaluate(&DEFAULT_CAPACITY_CURVE)
+            + weight * evaluate(&DEFAULT_LOW_POWER_CAPACITY_CURVE);
+
+        for normalized in [false, true] {
+            let mut typed = base_typed_config();
+            typed.cop = Some(DEFAULT_RATED_COP);
+            typed.cop_curve_is_normalized = Some(normalized);
+            typed.low_power_hpwh = None;
+            typed.uniform_energy_factor = Some(4.85);
+            typed.compressor_power_w = Some(1_499.4);
+            typed.initial_tank_temp_c = Some(ref_tank);
+            typed.setpoint_c = Some(55.0);
+            typed.draw_flow_rate_kg_s = Some(0.0);
+            typed.zone_id = None;
+            typed.zone_type = Some("outside".to_string());
+            let cfg = equipment_config(typed);
+            let mut eq = HeatPumpWH::new(cfg.clone());
+            eq.init(&cfg, &e).expect("init should succeed");
+
+            let mut ports = ports();
+            eq.step(&e, Duration::from_secs(60), &mut ports)
+                .expect("step");
+
+            let expected_cop = if normalized {
+                DEFAULT_RATED_COP
+            } else {
+                DEFAULT_RATED_COP * blended_cop
+            };
+            let cop = eq.telemetry().get(tk::COP).expect("COP telemetry");
+            assert!(
+                (cop - expected_cop).abs() < 1e-9,
+                "blended COP ({cop}) must equal {expected_cop} for normalized={normalized}"
+            );
+            let capacity = eq
+                .telemetry()
+                .get(tk::CAP_MULT)
+                .expect("capacity telemetry");
+            assert!(
+                (capacity - expected_capacity).abs() < 1e-9,
+                "capacity ({capacity}) must stay at the unnormalized blend \
+                 ({expected_capacity}) for normalized={normalized}"
+            );
+        }
     }
 
     /// Reinitializing a blended unit as standard clears the old low-power
