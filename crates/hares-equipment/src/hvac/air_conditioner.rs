@@ -28,11 +28,11 @@ use chrono::{DateTime, FixedOffset};
 use hares_physics::constants::LATENT_HEAT_VAPORISATION_0C_J_KG;
 use hares_physics::ground::SourceTemperature;
 use hares_types::{
-    ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput, CorePerformance,
-    CoreState, DRLevel, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor,
-    EquipmentHealthCounts, EquipmentId, ExecutionStage, FuelType, HaresError, OperatingMode,
-    PortContribution, PortDeclaration, PortSlots, Telemetry, TelemetryField, TelemetrySlotCache,
-    ThermalCategory, Warning, demand_response_command,
+    BusAvailability, ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput,
+    CorePerformance, CoreState, DRLevel, ElectricPower, EndUse, EnvironmentState,
+    EquipmentDescriptor, EquipmentHealthCounts, EquipmentId, ExecutionStage, FuelType, HaresError,
+    OperatingMode, PortContribution, PortDeclaration, PortSlots, Telemetry, TelemetryField,
+    TelemetrySlotCache, ThermalCategory, Warning, demand_response_command,
 };
 use serde::{Deserialize, Serialize};
 
@@ -697,6 +697,17 @@ impl Equipment for RoomAC {
 }
 
 impl CoolingCore {
+    /// The electrical bus this core is wired to, read from its electrical
+    /// port declaration. `BusId::MAIN` when it declares no bus. Mirrors
+    /// [`crate::Equipment::electrical_bus_id`] for the inner core, which is
+    /// not itself an `Equipment`.
+    pub(super) fn electrical_bus_id(&self) -> hares_types::BusId {
+        self.ports
+            .iter()
+            .find_map(|decl| decl.electrical_bus_id)
+            .unwrap_or(hares_types::BusId::MAIN)
+    }
+
     /// The resolved cooling parameters the physics steps with: the rated
     /// capacity and EIR of the first stage (the staging solve's entry
     /// point) and the rated SHR the latent degradation reads.
@@ -944,6 +955,7 @@ impl CoolingCore {
             });
         }
 
+        crate::config::stamp_electrical_bus(&mut self.ports, config)?;
         Ok(())
     }
 
@@ -1481,7 +1493,8 @@ impl CoolingCore {
         // compressor and blower — force off before any override handling
         // (WH precedent). Islanded (battery/generator-backed) homes keep an
         // energized bus and are not affected. See docs/outage-behavior.md.
-        if outage_forces_off(&mut self.hvac, env)
+        let bus_id = self.electrical_bus_id();
+        if outage_forces_off(&mut self.hvac, env, bus_id)
             || unavailable_period_forces_off(&mut self.hvac, env, false, true)
         {
             self.operating_mode = OperatingMode::Off;
@@ -1656,6 +1669,10 @@ impl CoolingCore {
         // own accounts and reset before the step recomputes them.
         self.economizer_oa_flow_m3_s = 0.0;
         self.economizer_free_cooling_w = 0.0;
+        // An immediate island transfer energizes the bus for only part of
+        // the outage's first step: the coil, fans, and delivered cooling
+        // run for the energized fraction.
+        let availability = BusAvailability::of(&env.grid, self.electrical_bus_id());
 
         let mut compressor_w = 0.0;
         let mut fan_w = 0.0;
@@ -1740,7 +1757,7 @@ impl CoolingCore {
             // carry, so the excess rides the fan's heat term instead of
             // flipping the category's sign.
             let economizer_credit_applied_w =
-                perf.economizer_credit_w * thermal_ratio * effective_load;
+                availability.served(perf.economizer_credit_w * thermal_ratio * effective_load);
             self.economizer_free_cooling_w = economizer_credit_applied_w;
             // The controls' load fraction and an active power limit both
             // scale the coil's delivered capacity and the fan's average
@@ -1751,9 +1768,11 @@ impl CoolingCore {
             // unit without an economizer keeps its damper-free step.
             if self.economizer.is_some() {
                 self.economizer_oa_flow_m3_s =
-                    oa_flow_at_fan_duty_m3_s * effective_load * thermal_ratio;
+                    availability.served(oa_flow_at_fan_duty_m3_s * effective_load * thermal_ratio);
             }
-            let fan_heat_w = fan_w;
+            sensible_cooling_w = availability.served(sensible_cooling_w);
+            latent_cooling_w = availability.served(latent_cooling_w);
+            let fan_heat_w = availability.served(fan_w);
             let net_cooling_w = -sensible_cooling_w - economizer_credit_applied_w + fan_heat_w;
             if net_cooling_w > 0.0 {
                 #[cfg(feature = "observe")]
@@ -1809,7 +1828,7 @@ impl CoolingCore {
         // AND the cooling coil is not running.
         // A de-energized bus (grid outage without backup) also removes the
         // crankcase heater's supply — it is a standby load, not a source.
-        let crankcase_w = if env.grid.bus_energized() {
+        let crankcase_w = if env.grid.bus_energized(self.electrical_bus_id()) {
             self.crankcase_heater_power_internal(env.weather.outdoor_temp_c, self.last_cooling_rtf)
         } else {
             0.0
@@ -1831,7 +1850,7 @@ impl CoolingCore {
         // and capacity curves, voltage-invariant); the control composition
         // acts on the rated draw, and the voltage response multiplies the
         // result (the two multiplications commute).
-        let bus_voltage_pu = env.grid.bus_voltage_pu();
+        let bus_voltage_pu = env.grid.bus_voltage_pu(self.electrical_bus_id());
         let motor_multiplier = self.zip.deep_sag_real_multiplier(bus_voltage_pu);
         // The blower's real response evaluates the physical fan-motor row
         // (the sentinel or not: pf = 0.0 is reactive-only and must never
@@ -1857,7 +1876,6 @@ impl CoolingCore {
         let nominal_component_w = (compressor_w + fan_w + self.crankcase_heater_w) * sf;
         let last_nominal_draw_w = (nominal_component_w > 0.0).then_some(nominal_component_w);
         let compressor_w = compressor_w * motor_multiplier;
-        self.last_compressor_w = compressor_w;
         let fan_w = fan_w * fan_multiplier;
         let crankcase_w = self.crankcase_heater_w * resistive_multiplier;
         let electric_w = (compressor_w + fan_w + crankcase_w) * sf;
@@ -1873,10 +1891,19 @@ impl CoolingCore {
                     fan_w * sf,
                     bus_voltage_pu,
                 );
+        let switchover_unserved_w = availability.unserved(electric_w);
+        let compressor_w = availability.served(compressor_w);
+        self.last_compressor_w = compressor_w;
+        let fan_w = availability.served(fan_w);
+        let crankcase_w = availability.served(crankcase_w);
+        let electric_w = availability.served(electric_w);
+        let reactive_power_var = availability.served(reactive_power_var);
         if electric_w > 0.0 || reactive_power_var != 0.0 {
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: (electric_w),
                 reactive_power_var,
+                bus_id: self.electrical_bus_id(),
+                switchover_unserved_w,
             })?;
         }
 
@@ -3105,6 +3132,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -4663,6 +4692,51 @@ mod tests {
         assert!(
             duty_full > duty_part,
             "the deeper the zone into the band, the larger the fraction"
+        );
+    }
+
+    #[test]
+    fn partial_bus_availability_scales_cooling_and_moisture_outputs() {
+        let cfg = ac_config_with(|typed| typed.startup_cd = None);
+        let run = |state: &EnvironmentState| {
+            let mut eq = AirConditioner::new(cfg.clone());
+            eq.init(&cfg, state).unwrap();
+            eq.update_control(state);
+            let mut ports = PortSlots {
+                thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+                humidity: vec![HumidityAccumulator::new(ZoneId(1))],
+                ..PortSlots::default()
+            };
+            eq.step(state, Duration::from_secs(60), &mut ports).unwrap();
+            (eq, ports)
+        };
+
+        let full = run(&env(27.0, 0.012, 20.0, 35.0));
+        let mut transfer_env = env(27.0, 0.012, 20.0, 35.0);
+        transfer_env.grid.voltage_pu = 0.0;
+        transfer_env.grid.island_bus_voltage_pu = Some(1.0);
+        transfer_env.grid.main_energized_fraction = 0.5;
+        let partial = run(&transfer_env);
+
+        for key in [
+            tk::SENSIBLE_COOLING_W,
+            tk::LATENT_COOLING_W,
+            tk::MAIN_POWER_KW,
+            tk::FAN_KW,
+        ] {
+            let full_value = full.0.telemetry().get(key).unwrap();
+            let partial_value = partial.0.telemetry().get(key).unwrap();
+            assert!(full_value > 0.0, "fixture: {key} must be active");
+            assert!(
+                (partial_value - full_value * 0.5).abs() < 1e-9 * full_value,
+                "{key} must follow the energized fraction: full {full_value}, partial {partial_value}"
+            );
+        }
+        assert!(
+            (partial.1.humidity[0].moisture_mass_flow_kg_s
+                - full.1.humidity[0].moisture_mass_flow_kg_s * 0.5)
+                .abs()
+                < 1e-12
         );
     }
 
@@ -7567,6 +7641,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -8071,6 +8147,36 @@ mod tests {
     }
 
     #[test]
+    fn partial_bus_availability_scales_economizer_delivery() {
+        let cfg = economizer_ac_config(|_| {});
+        let run = |state: &EnvironmentState| {
+            let mut eq = AirConditioner::new(cfg.clone());
+            eq.init(&cfg, state).unwrap();
+            eq.update_control(state);
+            let mut ports = cooling_ports();
+            eq.step(state, Duration::from_secs(60), &mut ports).unwrap();
+            eq
+        };
+
+        let full = run(&env_with_oa(26.0, 9.0, 0.005));
+        let mut transfer_env = env_with_oa(26.0, 9.0, 0.005);
+        transfer_env.grid.voltage_pu = 0.0;
+        transfer_env.grid.island_bus_voltage_pu = Some(1.0);
+        transfer_env.grid.main_energized_fraction = 0.5;
+        let partial = run(&transfer_env);
+
+        for key in [tk::ECONOMIZER_OA_FLOW_M3_S, tk::ECONOMIZER_FREE_COOLING_W] {
+            let full_value = full.telemetry().get(key).unwrap();
+            let partial_value = partial.telemetry().get(key).unwrap();
+            assert!(full_value > 0.0, "fixture: {key} must be active");
+            assert!(
+                (partial_value - full_value * 0.5).abs() < 1e-9 * full_value,
+                "{key} must follow the energized fraction: full {full_value}, partial {partial_value}"
+            );
+        }
+    }
+
+    #[test]
     fn economizer_humid_lockout_holds_damper_minimum_and_runs_mechanical_cooling() {
         let cfg = economizer_ac_config(|_| {});
         let mut eq = AirConditioner::new(cfg.clone());
@@ -8569,6 +8675,8 @@ mod dr_tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -9204,6 +9312,8 @@ mod crankcase_tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -9312,6 +9422,8 @@ mod crankcase_tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -9643,6 +9755,8 @@ mod ideal_capacity_tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -10126,6 +10240,8 @@ mod defaults_tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -10172,6 +10288,8 @@ mod defaults_tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -10718,6 +10836,8 @@ mod speed_selection_parity_tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),

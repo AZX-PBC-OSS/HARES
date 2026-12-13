@@ -119,6 +119,8 @@ fn fifty_hz_service() -> GridState {
         frequency_hz: 50.0,
         nominal_frequency_hz: 50.0,
         island_bus_voltage_pu: None,
+        main_energized_fraction: 1.0,
+        sub_buses: Vec::new(),
     }
 }
 
@@ -213,6 +215,8 @@ fn voltage_and_frequency_overrides_compose_in_either_order() {
         frequency_hz: 49.2,
         nominal_frequency_hz: 50.0,
         island_bus_voltage_pu: None,
+        main_energized_fraction: 1.0,
+        sub_buses: Vec::new(),
     };
 
     let mut frequency_first = build_dwelling("grid-frequency-first", 50.0, 0.96);
@@ -341,6 +345,8 @@ fn checkpoint_restore_preserves_nominal_with_an_active_disturbance() {
         frequency_hz: 49.2,
         nominal_frequency_hz: 50.0,
         island_bus_voltage_pu: None,
+        main_energized_fraction: 1.0,
+        sub_buses: Vec::new(),
     };
     assert_eq!(restored.latest_env().grid, expected);
     restored.step().expect("step after the restore");

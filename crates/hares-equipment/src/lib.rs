@@ -38,7 +38,7 @@ pub mod water_heater;
 use std::time::Duration;
 
 use hares_types::{
-    BmsMode, ChargingStrategy, ControlSignal, CoreCapabilities, ElectricalService,
+    BmsMode, BusId, ChargingStrategy, ControlSignal, CoreCapabilities, ElectricalService,
     EnvironmentState, EquipmentDescriptor, EquipmentHealthCounts, EquipmentId, GridExportRule,
     HaresError, OperatingMode, PlugInPolicy, PortDeclaration, PortSlots, Warning,
     ensure_signal_supported,
@@ -250,6 +250,21 @@ pub struct EquipmentPowerAttribution {
     pub dc_pv_to_battery_w: f64,
 }
 
+/// The transitive downstream load an inline bypass UPS carries this step,
+/// computed by the site coordinator over the UPS's precomputed downstream
+/// bus subtree. Grouping the three sums keeps a half-populated payload
+/// unrepresentable: the rating check, the conversion loss, and the
+/// interrupted-transfer sideband must all describe the same bus set.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BypassDownstreamLoad {
+    /// The raw gross downstream load (W) at the backed buses' ports.
+    pub raw_w: f64,
+    /// The downstream load at each backed bus's own ZIP scale (W).
+    pub adjusted_w: f64,
+    /// The raw downstream load interrupted by an immediate transfer (W).
+    pub unserved_w: f64,
+}
+
 /// The site coordinator's ephemeral per-step dispatch payload: the export
 /// allowances it allocates to each leg plus the ZIP-adjusted local net the
 /// storage and source devices balance. Positive infinity leaves a leg
@@ -266,12 +281,28 @@ pub struct EquipmentSiteExportAllowances {
     pub max_batt_discharge_export_w: f64,
     /// The ZIP-adjusted local net the device balances this step, W
     /// (`load * z + generation` at the current bus voltage), or `None` to
-    /// read the live port net. The coordinated pipeline supplies it so a
-    /// storage device serves the premise load at its metered scale instead
-    /// of the unscaled port net, keeping the site export exact under a
-    /// non-unity ZIP scale. Before the source phase, the storage value also
-    /// includes prepared standalone PV so self-consumption sees its surplus.
+    /// read the live port net. The coordinated pipeline supplies the coupled
+    /// premise net while utility is up and the device's live island-component
+    /// net during an outage, keeping service and site export exact under a
+    /// non-unity ZIP scale without cross-island cancellation. Before the
+    /// source phase, the value also includes prepared PV in the same
+    /// component so self-consumption sees its surplus.
     pub local_net_w: Option<f64>,
+    /// The transitive downstream load on an inline bypass UPS's backed buses
+    /// this step, excluding its own input-side auxiliary and conversion
+    /// draws. The coordinator computes it over the UPS's precomputed
+    /// downstream subtree at each backed bus's voltage so the pass-through
+    /// rating is checked against the load actually carried, including a
+    /// nested bypass chain. `None` on non-bypass equipment and on a direct
+    /// equipment step, where the battery falls back to its raw port load.
+    pub bypass_downstream: Option<BypassDownstreamLoad>,
+    /// The upstream island's surplus power available to a downstream inline
+    /// bypass UPS this step (W, positive = headroom), or `None` when the
+    /// coordinator does not bound it. A bypass UPS caps its outage recharge
+    /// here so it yields to the upstream source's actual capability instead
+    /// of the pre-source component net, which does not yet contain the
+    /// upstream discharge. Other equipment ignores it.
+    pub upstream_island_surplus_w: Option<f64>,
 }
 
 impl Default for EquipmentSiteExportAllowances {
@@ -281,6 +312,8 @@ impl Default for EquipmentSiteExportAllowances {
             max_dc_pv_export_w: f64::INFINITY,
             max_batt_discharge_export_w: f64::INFINITY,
             local_net_w: None,
+            bypass_downstream: None,
+            upstream_island_surplus_w: None,
         }
     }
 }
@@ -289,6 +322,20 @@ impl Default for EquipmentSiteExportAllowances {
 pub trait Equipment: Send + Sync {
     fn descriptor(&self) -> &EquipmentDescriptor;
     fn ports(&self) -> &[PortDeclaration];
+
+    /// The electrical input bus this equipment is wired to, read from its
+    /// first electrical [`PortDeclaration`]. [`BusId::MAIN`] when the
+    /// equipment declares no bus. Reading the first declaration rather than
+    /// the first non-main id preserves MAIN (`None`) when a scoped source
+    /// also declares non-main output ports.
+    fn electrical_bus_id(&self) -> BusId {
+        self.ports()
+            .iter()
+            .find(|decl| decl.port_type == hares_types::PortType::Electrical)
+            .and_then(|decl| decl.electrical_bus_id)
+            .unwrap_or(BusId::MAIN)
+    }
+
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> Result<()>;
 
     /// Receives the dwelling's resolved electrical service immediately
@@ -479,27 +526,97 @@ pub trait Equipment: Send + Sync {
     /// registry knows cannot skip the read-back.
     fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter>;
 
-    /// Whether this equipment can act as an islanding source that keeps the
-    /// home bus energized during a utility outage.
+    /// Whether this equipment can currently hold a bus energized during a
+    /// utility outage.
     ///
-    /// The dwelling ORs this across all equipment at the start of each
-    /// timestep; when the utility voltage is 0.0 pu and any source reports
-    /// `true`, the bus is held at nominal voltage
-    /// (`GridState::island_bus_voltage_pu = Some(1.0)`) so loads keep
-    /// running — see `GridState::bus_energized`.
+    /// At the start of each timestep the dwelling reads this through the
+    /// roster-frozen topology: a main bus forms when any of its sources is
+    /// available, and a non-main bus forms when its backing source is
+    /// available. Formation retains the documented one-step lag.
     ///
     /// Default `false` (loads are never island sources). Overridden by:
-    /// - Battery: grid-connected, dischargeable (SOC above its floor,
-    ///   temperature/DR permit discharge).
-    /// - Generator: enabled (self-consumption on, or a positive setpoint).
-    /// - EV: plugged in at home and actively discharging (V2L/V2G) — a
+    /// - Battery: grid-forming, grid-connected, and dischargeable.
+    /// - Generator: grid-forming and enabled (self-consumption on, or a
+    ///   positive setpoint).
+    /// - EV: plugged in at home and actively discharging (V2L/V2G); a
     ///   plugged-in EV that is not discharging cannot form a bus.
-    ///
-    /// Modeling note: island capability (a grid-forming inverter / transfer
-    /// switch) is assumed present whenever the source can deliver power;
-    /// there is no separate opt-in flag yet.
     fn island_source_available(&self) -> bool {
         false
+    }
+
+    /// The explicit buses this equipment backs as an island source during a
+    /// utility outage, or `None` when it declares no explicit scope. For an
+    /// island-source-capable equipment, `None` means every declared bus
+    /// (whole-home backup); other equipment backs no buses. `Some(list)`
+    /// names one output component. Read by the roster-frozen `BusTopology`.
+    /// The default is `None`; overridden by `Battery` (its `backed_buses`
+    /// config).
+    fn backed_buses(&self) -> Option<&[BusId]> {
+        None
+    }
+
+    /// Whether this equipment can hold a bus energized during a utility
+    /// outage: a grid-forming battery, a generator, or a bidirectional
+    /// (V2L/V2G) EV. Read by `BusTopology` to decide which buses an
+    /// equipment backs. Distinct from [`Self::supports_bidirectional_power`],
+    /// which marks the V2G export capability the sub-bus placement rule
+    /// rejects. The default is `false`; overridden by `Battery` (its
+    /// `grid_forming`), `Generator`, and `Ev` (its V2L/V2G legs).
+    fn is_island_source_capable(&self) -> bool {
+        false
+    }
+
+    /// The AC power this equipment can still deliver to its island component
+    /// this step if called on to serve island load (W, positive =
+    /// deliverable), or `None` when it cannot serve as an island source or
+    /// its dispatch does not follow the island net. Read by the coordinator
+    /// to bound a downstream inline bypass UPS's outage recharge so the UPS
+    /// yields to the upstream source's actual capability rather than the
+    /// pre-source component net. `env` is the resolved environment for the
+    /// step (an inline bypass source returns `None` while actively passing
+    /// through, see `bypass_active`). `dt` is the step duration, used to
+    /// convert stored-energy headroom into a power bound. The default is
+    /// `None`; overridden by `Battery` and `Generator` (load-following
+    /// island sources). A commanded source such as a V2L/V2G EV reports
+    /// `None`: it does not increase its output to cover a downstream
+    /// recharge.
+    fn available_island_discharge_w(
+        &self,
+        env: &EnvironmentState,
+        dt: std::time::Duration,
+    ) -> Option<f64> {
+        let _ = (env, dt);
+        None
+    }
+
+    /// Whether this equipment can export stored energy to its bus (a
+    /// bidirectional source), independent of its current dispatch. Read by
+    /// `BusTopology` to reject a bidirectional EV placed on a non-main
+    /// sub-bus (a plain charging load on a sub-bus is allowed). The default
+    /// is `false`; overridden by `Ev`.
+    fn supports_bidirectional_power(&self) -> bool {
+        false
+    }
+
+    /// Whether this equipment is an inline UPS operating in bypass mode:
+    /// while its AC input bus is energized it passes its downstream load
+    /// through with no pack discharge, and it islands its backed buses on
+    /// input loss. Read by `BusTopology` to permit an upstream source to
+    /// overlap the bypass UPS's output scope and by the coordinated pipeline
+    /// trigger. The default is `false`; overridden by `Battery` (its
+    /// `bypass_mode` config).
+    fn bypass_mode(&self) -> bool {
+        false
+    }
+
+    /// How this source transfers onto an island when the utility drops.
+    /// Read by the coordinated pipeline to resolve the outage's first step:
+    /// an `Immediate` source energizes its backed buses for
+    /// `1 - switchover_ms / dt` of that step. The default is
+    /// [`hares_types::IslandTransfer::StepLag`] (the documented one-step
+    /// lag); overridden by `Battery` (its `island_transfer` config).
+    fn island_transfer(&self) -> hares_types::IslandTransfer {
+        hares_types::IslandTransfer::StepLag
     }
 
     /// Returns an actor seed if this equipment wants a built-in actor
@@ -1144,6 +1261,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),

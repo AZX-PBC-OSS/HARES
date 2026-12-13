@@ -34,6 +34,7 @@ fn sampling_tag(sampling: Sampling) -> &'static str {
         Sampling::IntervalMean => "interval-mean",
         Sampling::InstantAtStart => "instant-at-start",
         Sampling::InstantAtEnd => "instant-at-end",
+        Sampling::IntervalTotal => "interval-total",
     }
 }
 
@@ -116,7 +117,7 @@ impl PyVariable {
     }
 
     /// When in the step the value is taken: `"interval-mean"`,
-    /// `"instant-at-start"` or `"instant-at-end"`.
+    /// `"instant-at-start"`, `"instant-at-end"` or `"interval-total"`.
     #[getter]
     fn sampling(&self) -> &'static str {
         sampling_tag(self.inner.sampling)
@@ -683,5 +684,16 @@ mod tests {
                 "the error names the stream's defect: {err}"
             );
         });
+    }
+
+    /// `Sampling::IntervalTotal` maps to the `"interval-total"` spelling
+    /// through the shared tag helper the `Variable.sampling` getter reads.
+    #[test]
+    fn interval_total_sampling_tag_maps_to_interval_total() {
+        use hares_types::Sampling;
+        assert_eq!(
+            super::sampling_tag(Sampling::IntervalTotal),
+            "interval-total"
+        );
     }
 }

@@ -71,6 +71,8 @@ fn two_zone_env(zone1_temp_c: f64, zone2_temp_c: f64, outdoor_temp_c: f64) -> En
             frequency_hz: 60.0,
             nominal_frequency_hz: 60.0,
             island_bus_voltage_pu: None,
+            main_energized_fraction: 1.0,
+            sub_buses: Vec::new(),
         },
         schedule_row: None,
         unavailable_periods: hares_types::UnavailablePeriodState::default(),

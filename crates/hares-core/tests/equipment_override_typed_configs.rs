@@ -757,6 +757,7 @@ fn blueprint_added_pv_applies_the_spec_bag_override() {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         };
         blueprint.add_equipment_spec(spec).expect("add PV spec");
         let mut dwelling = blueprint.build().expect("the dwelling must build");
@@ -958,6 +959,7 @@ fn unreadable_battery_config_fails_the_build_naming_the_battery() {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         })
         .expect("add the battery spec");
 
@@ -1071,4 +1073,136 @@ fn bare_grid_export_rule_override_builds() {
     dwelling
         .step()
         .expect("the declared control must step without an error");
+}
+
+/// The reserved `electrical_bus_id` override reaches the assembled
+/// equipment's declaration through the real dwelling assembly, and the
+/// frozen port-slot table the dwelling steps through carries the sub-bus
+/// accumulator. This closes the config-to-port-table chain the unit tests
+/// cover in pieces: a mis-ordered assembly (ports frozen before init) would
+/// leave the declaration on MAIN and the table without the sub-bus.
+#[test]
+fn electrical_bus_id_override_reaches_the_assembled_equipment_and_ports() {
+    let overrides = json!({ "Indoor Lighting": { "electrical_bus_id": 1 } });
+    let dwelling = Dwelling::from_config(config(
+        &fixture("base-lighting-mixed.xml"),
+        Some(overrides),
+        10,
+    ))
+    .expect("a declared bus id must build");
+
+    let configured: Vec<_> = dwelling
+        .equipment()
+        .iter()
+        .filter(|eq| eq.electrical_bus_id() == hares_types::BusId(1))
+        .collect();
+    assert_eq!(
+        configured.len(),
+        1,
+        "exactly the overridden lighting load is wired to BusId(1)"
+    );
+    assert!(
+        configured[0]
+            .ports()
+            .contains(&hares_types::PortDeclaration::electrical_on_bus(
+                hares_types::BusId(1)
+            )),
+        "the override must reach the assembled equipment's declaration"
+    );
+    assert!(
+        dwelling
+            .ports
+            .electrical_on_bus(hares_types::BusId(1))
+            .is_some(),
+        "the frozen port-slot table must carry the sub-bus accumulator"
+    );
+}
+
+/// The typed `backed_buses` override reaches the assembled battery and its
+/// roster-frozen topology, so a UPS's output scope is configurable through
+/// the same real override path as every other typed field.
+#[test]
+fn backed_buses_override_reaches_the_assembled_topology() {
+    let overrides = json!({
+        "Battery": {"bms_mode": "\"Manual\"", "backed_buses": [1]}
+    });
+    let mut dwelling =
+        Dwelling::from_config(config(&fixture("base-battery.xml"), Some(overrides), 10))
+            .expect("a declared backed-buses scope must build");
+
+    // The assembly path raises the empty-backed-bus warning for BusId(1).
+    assert!(
+        dwelling
+            .take_warnings()
+            .iter()
+            .any(|w| w.source.as_ref() == "bus_topology"
+                && w.message.contains("no loads attached")),
+        "the assembled topology must warn about the empty backed sub-bus"
+    );
+
+    let battery = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().end_use == hares_types::EndUse::BATTERY)
+        .expect("the fixture carries a battery");
+    assert_eq!(
+        battery.backed_buses(),
+        Some(&[hares_types::BusId(1)][..]),
+        "the typed override must reach the battery's backed-buses scope"
+    );
+
+    dwelling.step().expect("first step");
+    assert!(
+        dwelling
+            .telemetry()
+            .expect("telemetry")
+            .bus_telemetry
+            .iter()
+            .any(|entry| entry.bus_id == hares_types::BusId(1)),
+        "the topology must consume the scope and report the sub-bus"
+    );
+}
+
+/// A bypass UPS is a pass-through device with no dispatch policy: an
+/// actor-owning control mode is rejected at assembly, while an absent or
+/// Manual control is accepted.
+#[test]
+fn bypass_battery_rejects_an_actor_owning_control() {
+    let overrides = json!({
+        "Battery": {
+            "bypass_mode": true,
+            "bms_mode": {
+                "SelfConsumption": {
+                    "min_soc": 0.1,
+                    "max_soc": 1.0,
+                    "solar_only_charging": false,
+                    "surplus_deadband_w": 0.0
+                }
+            }
+        }
+    });
+    let err = Dwelling::from_config(config(&fixture("base-battery.xml"), Some(overrides), 10))
+        .err()
+        .expect("a bypass UPS with an actor-owning control must fail the build");
+    assert!(
+        err.to_string().contains("bypass"),
+        "the error must name the bypass constraint, got: {err}"
+    );
+}
+
+/// A bypass UPS with a Manual control builds and steps.
+#[test]
+fn bypass_battery_with_a_manual_control_builds() {
+    let overrides = json!({
+        "Battery": {
+            "bypass_mode": true,
+            "bms_mode": MANUAL_BMS_MODE,
+            "bypass_efficiency": 0.98,
+            "bypass_charge_limit_w": 0.0
+        }
+    });
+    let mut dwelling =
+        Dwelling::from_config(config(&fixture("base-battery.xml"), Some(overrides), 10))
+            .expect("a Manual bypass UPS must build");
+    dwelling.step().expect("the bypass UPS must step");
 }

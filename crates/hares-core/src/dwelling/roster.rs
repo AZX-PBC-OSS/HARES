@@ -25,8 +25,8 @@ use hares_output::{
 };
 use hares_tariff::{ElectricTariff, TariffEvaluator};
 use hares_types::{
-    AmbientLocation, CoreOutput, CustomAccumulator, EndUse, EquipmentId, FluidType, HaresError,
-    HumidityAccumulator, LoopId, PortDeclaration, PortSlots, TelemetrySlotCache,
+    AmbientLocation, BusId, CoreOutput, CustomAccumulator, EndUse, EquipmentId, FluidType,
+    HaresError, HumidityAccumulator, LoopId, PortDeclaration, PortSlots, TelemetrySlotCache,
     ThermalAccumulator, Warning, ZoneId, telemetry_keys as tk,
 };
 
@@ -40,6 +40,7 @@ use hares_output::recording::{
     build_zone_column_caches, enrich_schema_with_telemetry_units, zone_display_name,
 };
 
+use super::bus_topology::{self, BusTopology};
 use super::dispatcher::{describe_target, target_lost};
 use super::recording::{RecordingLayer, actor_telemetry_views, build_envelope_columns};
 use super::{
@@ -151,6 +152,21 @@ pub(super) struct RosterCaches {
     /// roster's declarations and rebuilt on every roster change; read by the
     /// step dispatcher to choose the coordinated site pipeline.
     pub(super) has_dc_coupled_pv: bool,
+    /// Whether the live roster carries an inline bypass UPS. Read by the
+    /// step dispatcher's coordinated-pipeline trigger.
+    pub(super) has_bypass_battery: bool,
+    /// Whether the live roster carries a source that transfers onto an
+    /// island within the outage step. Read by the step dispatcher's
+    /// coordinated-pipeline trigger.
+    pub(super) has_immediate_transfer: bool,
+    /// The roster-frozen electrical bus topology: which buses exist, which
+    /// equipment backs each during an outage, the island components, and the
+    /// bottom-up storage order. Rebuilt on every roster change; read on the
+    /// step path.
+    pub(super) bus_topology: BusTopology,
+    /// Whether the topology carries any non-main sub-bus. Read by the step
+    /// dispatcher's coordinated-pipeline trigger.
+    pub(super) has_sub_buses: bool,
 }
 
 impl Default for RosterCaches {
@@ -166,6 +182,10 @@ impl Default for RosterCaches {
             catalogue: Arc::new(Catalogue::default()),
             invariant_reads: Vec::new(),
             has_dc_coupled_pv: false,
+            has_bypass_battery: false,
+            has_immediate_transfer: false,
+            bus_topology: BusTopology::default(),
+            has_sub_buses: false,
         }
     }
 }
@@ -242,6 +262,18 @@ struct RosterPlan {
     /// Whether the prospective roster carries an integrated DC-coupled PV
     /// array (a hybrid battery).
     has_dc_coupled_pv: bool,
+    /// Whether the prospective roster carries an inline bypass UPS.
+    has_bypass_battery: bool,
+    /// Whether the prospective roster carries a source that transfers onto
+    /// an island within the outage step.
+    has_immediate_transfer: bool,
+    /// The prospective roster's electrical bus topology.
+    bus_topology: BusTopology,
+    /// The structured warnings an empty backed sub-bus raises this change.
+    empty_backed_bus_warnings: Vec<Warning>,
+    /// The full set of backed buses those warnings cover, installed on the
+    /// dwelling so a later roster change does not repeat them.
+    warned_empty_backed_buses: Vec<BusId>,
 }
 
 /// The actor roster a roster change commits: which live actors stay (by
@@ -1316,8 +1348,16 @@ impl Dwelling {
     fn ensure_ports_satisfied(&self, eq: &dyn Equipment) -> Result<()> {
         for decl in eq.ports() {
             let satisfied = match decl.port_type {
-                // Singletons: always present via `PortSlots::default` parts.
-                hares_types::PortType::Electrical | hares_types::PortType::Fuel => true,
+                // The main bus is always present via `PortSlots::default`; a
+                // non-main electrical declaration must name a bus the frozen
+                // table already carries, else the equipment's contributions
+                // would land nowhere at step time.
+                hares_types::PortType::Electrical => {
+                    let bus_id = decl.electrical_bus_id.unwrap_or(hares_types::BusId::MAIN);
+                    self.ports.electrical_on_bus(bus_id).is_some()
+                }
+                // Fuel is a singleton, always present via `PortSlots::default`.
+                hares_types::PortType::Fuel => true,
                 hares_types::PortType::Thermal => decl
                     .zone
                     .is_some_and(|z| self.ports.thermal.iter().any(|t| t.zone == z)),
@@ -1344,17 +1384,18 @@ impl Dwelling {
             if !satisfied {
                 return Err(HaresError::Equipment(format!(
                     "equipment '{}' declares a {:?} port (zone={:?}, loop={:?}, \
-                     domain={:?}) with no accumulator in the dwelling's port-slot \
-                     table, and the table is frozen because stepping has begun \
-                     (step {}): its contributions through that port would be \
-                     silently miswired or dropped. Add the equipment before the \
-                     first step, or declare it against a zone/loop/domain the \
-                     dwelling already carries.",
+                     domain={:?}, electrical_bus={:?}) with no accumulator in the \
+                     dwelling's port-slot table, and the table is frozen because \
+                     stepping has begun (step {}): its contributions through that \
+                     port would be silently miswired or dropped. Add the equipment \
+                     before the first step, or declare it against a zone/loop/domain \
+                     the dwelling already carries.",
                     eq.descriptor().name,
                     decl.port_type,
                     decl.zone,
                     decl.loop_id,
                     decl.domain_id,
+                    decl.electrical_bus_id,
                     self.clock.current_step
                 )));
             }
@@ -1385,6 +1426,8 @@ impl Dwelling {
         equipment: &[&dyn Equipment],
         actors: &[&dyn Actor],
         zones: Vec<(ZoneId, String)>,
+        buses: &[BusId],
+        island_components: &[BusId],
     ) -> CatalogueInput {
         let equipment_input = equipment
             .iter()
@@ -1413,6 +1456,11 @@ impl Dwelling {
             equipment: equipment_input,
             zones,
             actors: actor_input,
+            buses: buses.to_vec(),
+            island_components: island_components.to_vec(),
+            has_immediate_transfer: equipment
+                .iter()
+                .any(|eq| eq.island_transfer().is_immediate()),
         }
     }
 
@@ -1530,15 +1578,27 @@ impl Dwelling {
             Self::validate_actor_telemetry(actor)?;
         }
 
+        // The roster-frozen bus topology: every fallible placement rule is
+        // decided here, before the catalogue and before the change commits,
+        // so a rejected topology leaves the dwelling exactly as it was and
+        // the catalogue's conditional per-bus columns know the declared
+        // buses.
+        let topology = bus_topology::build(equipment, &self.warned_empty_backed_buses)?;
+
         // The catalogue merges every source's typed declarations. Built at
         // every plan point (assembly, and again on an equipment mutation or
         // actor registration), readable from build on, before the first
         // step; a duplicate name or a contradicting aggregation fails the
         // change here.
         let catalogue = Arc::new(
-            build_catalogue(&Self::catalogue_input(equipment, actors, self.zone_names())).map_err(
-                |err| HaresError::InvalidState(format!("output variable catalogue: {err}")),
-            )?,
+            build_catalogue(&Self::catalogue_input(
+                equipment,
+                actors,
+                self.zone_names(),
+                topology.topology.buses(),
+                topology.topology.components(),
+            ))
+            .map_err(|err| HaresError::InvalidState(format!("output variable catalogue: {err}")))?,
         );
 
         let output = if self.reports.is_empty() && !self.sim_config.metrics {
@@ -1554,7 +1614,7 @@ impl Dwelling {
             )
             == 0
         {
-            self.plan_fresh_schema(equipment, actors, &catalogue)?
+            self.plan_fresh_schema(equipment, actors, &catalogue, &topology.topology)?
         } else {
             // The freeze-time column index of the frozen union schema, the
             // one index the rebuilt bindings resolve against (the zone
@@ -1567,6 +1627,8 @@ impl Dwelling {
                     equipment,
                     &actor_telemetry_views(actors),
                     &self.roster.expected_columns,
+                    topology.topology.buses(),
+                    topology.topology.components(),
                 )?,
             }))
         };
@@ -1599,6 +1661,19 @@ impl Dwelling {
         // `check_step_invariants` scans, not to the stage-rank execution order.
         let invariant_reads = build_invariant_read_caches(equipment, self.tank_node_keys.len());
 
+        // An immediate island transfer must complete within one timestep:
+        // the declared switchover delay is checked against the run's
+        // timestep here, before the change commits, so a rejected transfer
+        // leaves the dwelling exactly as it was.
+        let dt_ms = self.sim_config.time_res.num_milliseconds() as f64;
+        for eq in equipment {
+            eq.island_transfer()
+                .first_step_energized_fraction(dt_ms)
+                .map_err(|err| {
+                    HaresError::Equipment(format!("equipment '{}': {err}", eq.descriptor().name))
+                })?;
+        }
+
         Ok(RosterPlan {
             equipment_id_by_name,
             dispatch_targets: compute_equipment_dispatch_targets(equipment),
@@ -1612,6 +1687,13 @@ impl Dwelling {
             catalogue,
             invariant_reads,
             has_dc_coupled_pv: equipment.iter().any(|eq| eq.has_integrated_dc_pv()),
+            has_bypass_battery: equipment.iter().any(|eq| eq.bypass_mode()),
+            has_immediate_transfer: equipment
+                .iter()
+                .any(|eq| eq.island_transfer().is_immediate()),
+            bus_topology: topology.topology,
+            empty_backed_bus_warnings: topology.empty_backed_bus_warnings,
+            warned_empty_backed_buses: topology.warned_empty_backed_buses,
         })
     }
 
@@ -1627,6 +1709,7 @@ impl Dwelling {
         equipment: &[&dyn Equipment],
         actors: &[&dyn Actor],
         catalogue: &Catalogue,
+        topology: &bus_topology::BusTopology,
     ) -> Result<OutputCachesPlan> {
         // Every report's selection resolves against the catalogue first:
         // the variables each report records, in its own column order. The
@@ -1761,6 +1844,8 @@ impl Dwelling {
             equipment,
             &actor_telemetry_views(actors),
             &expected_columns,
+            topology.buses(),
+            topology.components(),
         )?;
         let envelope_columns = build_envelope_columns(&column_index);
 
@@ -1892,6 +1977,31 @@ impl Dwelling {
         self.equipment_id_by_name = plan.equipment_id_by_name;
         self.roster.catalogue = plan.catalogue;
         self.roster.has_dc_coupled_pv = plan.has_dc_coupled_pv;
+        self.roster.has_bypass_battery = plan.has_bypass_battery;
+        self.roster.has_immediate_transfer = plan.has_immediate_transfer;
+        self.roster.has_sub_buses = plan.bus_topology.has_sub_buses();
+        let previous_energization = self
+            .roster
+            .bus_topology
+            .energization_sources(&self.roster.equipment_ids);
+        self.roster.bus_topology = plan.bus_topology;
+        let current_energization = self
+            .roster
+            .bus_topology
+            .energization_sources(&plan.equipment_ids);
+        self.sync_grid_sub_buses_with_topology();
+        self.reconcile_retained_island_claims(&previous_energization, &current_energization);
+        // The retained solve and its component breakdown must describe the
+        // same topology a checkpoint writes. A departed bus cannot remain
+        // in the aggregate while its per-bus entry is gone; unchanged bus
+        // sets keep the previous solve on bits.
+        self.electrical_solver
+            .retain_buses(self.roster.bus_topology.buses());
+        super::step_pipeline::refresh_island_component_imbalance(self);
+        self.warned_empty_backed_buses = plan.warned_empty_backed_buses;
+        for warning in plan.empty_backed_bus_warnings {
+            self.warnings.push_warning(warning);
+        }
         // Every actor's equipment binding goes stale on any identity change
         // (a replacement receives a new never-reused id, and an actor
         // registered before its equipment existed had no binding), and a
@@ -1990,6 +2100,152 @@ impl Dwelling {
         // every equipment and actor change funnels through, so a new
         // mutation cannot forget it.
         self.reconcile_pv_environment();
+    }
+
+    /// Keep the environment view aligned with the declared topology. A newly
+    /// declared bus follows the main bus until the next step resolves its
+    /// source; surviving buses retain their committed state and departed buses
+    /// disappear.
+    pub(super) fn sync_grid_sub_buses_with_topology(&mut self) {
+        self.latest_env
+            .grid
+            .sub_buses
+            .retain(|sub| self.roster.bus_topology.contains_bus(sub.bus_id));
+        for &bus in self.roster.bus_topology.buses() {
+            if !bus.is_main() && self.latest_env.grid.sub_bus(bus).is_none() {
+                self.latest_env
+                    .grid
+                    .set_sub_bus(hares_types::SubBusGridState::new(bus));
+            }
+        }
+    }
+
+    /// Reconcile the retained grid against a roster change. A bus whose
+    /// energization contract changed (the equipment ids along its backing and
+    /// bypass-input chain, so a removed or replaced source, or a re-coupled
+    /// input) can no longer trust its retained island claim and is cleared
+    /// when no surviving source or live input still energizes it. A bus whose
+    /// contract is unchanged keeps its retained step, so ordinary depletion
+    /// still collapses only on the next step.
+    pub(super) fn reconcile_retained_island_claims(
+        &mut self,
+        previous: &[(BusId, Vec<EquipmentId>)],
+        current: &[(BusId, Vec<EquipmentId>)],
+    ) {
+        if !self.latest_env.grid.grid_outage() {
+            return;
+        }
+        // Top-down so a bypass output bus reads its input's reconciled state.
+        let order: Vec<BusId> = self.roster.bus_topology.buses_top_down().to_vec();
+        for bus in order {
+            let Some((_, sources)) = current.iter().find(|(b, _)| *b == bus) else {
+                continue;
+            };
+            let unchanged = previous
+                .iter()
+                .any(|(prev_bus, prev_sources)| prev_bus == &bus && prev_sources == sources);
+            if unchanged
+                || self.preserve_retained_bypass_state(bus)
+                || self.island_still_energizable(bus)
+            {
+                continue;
+            }
+            self.de_energize_reconciled_bus(bus);
+        }
+    }
+
+    /// Preserve an already-live bypass bus's retained energization across a
+    /// changed chain. A live input passes through its isolation state, so a
+    /// nested output cannot keep following a dead MAIN after its input becomes
+    /// an island. A dead input opens the switch when the bus's own source
+    /// remains available. Previously dead buses are never energized here.
+    fn preserve_retained_bypass_state(&mut self, bus: BusId) -> bool {
+        let Some(input) = self.roster.bus_topology.bypass_input(bus) else {
+            return false;
+        };
+        let Some(sub) = self.latest_env.grid.sub_bus(bus).copied() else {
+            return false;
+        };
+        if sub.island_bus_voltage_pu.is_none() || sub.energized_fraction <= 0.0 {
+            return false;
+        }
+        if self.latest_env.grid.bus_energized(input) {
+            let input_isolated = self
+                .latest_env
+                .grid
+                .sub_bus(input)
+                .is_some_and(|input| input.isolated_from_main);
+            if sub.isolated_from_main != input_isolated {
+                self.latest_env
+                    .grid
+                    .set_sub_bus(hares_types::SubBusGridState {
+                        isolated_from_main: input_isolated,
+                        ..sub
+                    });
+            }
+            return true;
+        }
+        if sub.isolated_from_main
+            || !self
+                .roster
+                .bus_topology
+                .backing_source(bus)
+                .is_some_and(|idx| self.equipment[idx].island_source_available())
+        {
+            return false;
+        }
+        self.latest_env
+            .grid
+            .set_sub_bus(hares_types::SubBusGridState {
+                isolated_from_main: true,
+                ..sub
+            });
+        true
+    }
+
+    /// Whether `bus` has a surviving source or live bypass input that still
+    /// energizes it under the current topology and the reconciled grid.
+    fn island_still_energizable(&self, bus: BusId) -> bool {
+        if bus.is_main() {
+            return self
+                .roster
+                .bus_topology
+                .main_sources()
+                .iter()
+                .any(|&idx| self.equipment[idx].island_source_available());
+        }
+        let input_live = self
+            .roster
+            .bus_topology
+            .bypass_input(bus)
+            .is_some_and(|input| self.latest_env.grid.bus_energized(input));
+        let source_live = self
+            .roster
+            .bus_topology
+            .backing_source(bus)
+            .is_some_and(|idx| self.equipment[idx].island_source_available());
+        input_live || source_live
+    }
+
+    /// Write the de-energized state a step would resolve for `bus`: no island
+    /// voltage, zero energized fraction, and isolated from the main bus when it
+    /// has a bypass input (the switch opens) or does not follow MAIN.
+    fn de_energize_reconciled_bus(&mut self, bus: BusId) {
+        if bus.is_main() {
+            self.latest_env.grid.island_bus_voltage_pu = None;
+            self.latest_env.grid.main_energized_fraction = 0.0;
+            return;
+        }
+        let isolated = self.roster.bus_topology.bypass_input(bus).is_some()
+            || !self.roster.bus_topology.follows_main(bus);
+        self.latest_env
+            .grid
+            .set_sub_bus(hares_types::SubBusGridState {
+                bus_id: bus,
+                island_bus_voltage_pu: None,
+                energized_fraction: 0.0,
+                isolated_from_main: isolated,
+            });
     }
 
     /// Filters `latest_env.equipment_core` and `latest_env.equipment_telemetry`

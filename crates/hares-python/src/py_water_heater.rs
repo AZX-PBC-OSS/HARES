@@ -24,6 +24,11 @@ use crate::utils::{insert_opt, make_spec};
 pub struct PyGasWaterHeater {
     #[pyo3(get)]
     pub name: String,
+    /// The electrical bus this equipment is wired to. `None` (the default)
+    /// is the main utility service bus; a non-main id places the equipment
+    /// behind that sub-bus.
+    #[pyo3(get)]
+    pub electrical_bus_id: Option<u16>,
     #[pyo3(get)]
     pub autosize: bool,
     #[pyo3(get)]
@@ -45,7 +50,7 @@ pub struct PyGasWaterHeater {
 #[pymethods]
 impl PyGasWaterHeater {
     #[new]
-    #[pyo3(signature = (name, autosize=true, tank_volume_m3=None, uniform_energy_factor=None, heating_capacity_w=None, setpoint_c=None, *, zone_id, avg_water_draw_l_per_day=None, oversizing_factor=None))]
+    #[pyo3(signature = (name, autosize=true, tank_volume_m3=None, uniform_energy_factor=None, heating_capacity_w=None, setpoint_c=None, *, zone_id, avg_water_draw_l_per_day=None, oversizing_factor=None, electrical_bus_id=None))]
     // PyO3 #[new] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -58,6 +63,7 @@ impl PyGasWaterHeater {
         zone_id: u16,
         avg_water_draw_l_per_day: Option<f64>,
         oversizing_factor: Option<f64>,
+        electrical_bus_id: Option<u16>,
     ) -> PyResult<Self> {
         if !autosize && (tank_volume_m3.is_none() || heating_capacity_w.is_none()) {
             return Err(PyValueError::new_err(
@@ -72,6 +78,7 @@ impl PyGasWaterHeater {
             ));
         }
         Ok(Self {
+            electrical_bus_id,
             name,
             autosize,
             tank_volume_m3,
@@ -193,6 +200,11 @@ pub fn gas_wh_spec_from_py(wh: &PyGasWaterHeater) -> PyResult<EquipmentSpec> {
 pub struct PyElectricResistanceWH {
     #[pyo3(get)]
     pub name: String,
+    /// The electrical bus this equipment is wired to. `None` (the default)
+    /// is the main utility service bus; a non-main id places the equipment
+    /// behind that sub-bus.
+    #[pyo3(get)]
+    pub electrical_bus_id: Option<u16>,
     #[pyo3(get)]
     pub autosize: bool,
     #[pyo3(get)]
@@ -216,7 +228,7 @@ pub struct PyElectricResistanceWH {
 #[pymethods]
 impl PyElectricResistanceWH {
     #[new]
-    #[pyo3(signature = (name, autosize=true, tank_volume_m3=None, uniform_energy_factor=None, heating_capacity_w=None, setpoint_c=None, *, zone_id, avg_water_draw_l_per_day=None, oversizing_factor=None, branch_circuit=None))]
+    #[pyo3(signature = (name, autosize=true, tank_volume_m3=None, uniform_energy_factor=None, heating_capacity_w=None, setpoint_c=None, *, zone_id, avg_water_draw_l_per_day=None, oversizing_factor=None, branch_circuit=None, electrical_bus_id=None))]
     // PyO3 #[new] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -230,6 +242,7 @@ impl PyElectricResistanceWH {
         avg_water_draw_l_per_day: Option<f64>,
         oversizing_factor: Option<f64>,
         branch_circuit: Option<&Bound<'_, PyAny>>,
+        electrical_bus_id: Option<u16>,
     ) -> PyResult<Self> {
         if !autosize && (tank_volume_m3.is_none() || heating_capacity_w.is_none()) {
             return Err(PyValueError::new_err(
@@ -247,6 +260,7 @@ impl PyElectricResistanceWH {
             .map(crate::utils::branch_circuit_from_py)
             .transpose()?;
         Ok(Self {
+            electrical_bus_id,
             name,
             autosize,
             tank_volume_m3,
@@ -391,6 +405,11 @@ pub fn elec_res_wh_spec_from_py(wh: &PyElectricResistanceWH) -> PyResult<Equipme
 pub struct PyHeatPumpWH {
     #[pyo3(get)]
     pub name: String,
+    /// The electrical bus this equipment is wired to. `None` (the default)
+    /// is the main utility service bus; a non-main id places the equipment
+    /// behind that sub-bus.
+    #[pyo3(get)]
+    pub electrical_bus_id: Option<u16>,
     #[pyo3(get)]
     pub autosize: bool,
     #[pyo3(get)]
@@ -414,7 +433,7 @@ pub struct PyHeatPumpWH {
 #[pymethods]
 impl PyHeatPumpWH {
     #[new]
-    #[pyo3(signature = (name, autosize=true, tank_volume_m3=None, cop=None, backup_capacity_w=None, compressor_power_w=None, setpoint_c=None, *, zone_id, avg_water_draw_l_per_day=None, oversizing_factor=None))]
+    #[pyo3(signature = (name, autosize=true, tank_volume_m3=None, cop=None, backup_capacity_w=None, compressor_power_w=None, setpoint_c=None, *, zone_id, avg_water_draw_l_per_day=None, oversizing_factor=None, electrical_bus_id=None))]
     // PyO3 #[new] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -428,6 +447,7 @@ impl PyHeatPumpWH {
         zone_id: u16,
         avg_water_draw_l_per_day: Option<f64>,
         oversizing_factor: Option<f64>,
+        electrical_bus_id: Option<u16>,
     ) -> PyResult<Self> {
         if !autosize && (tank_volume_m3.is_none() || backup_capacity_w.is_none()) {
             return Err(PyValueError::new_err(
@@ -447,6 +467,7 @@ impl PyHeatPumpWH {
             return Err(PyValueError::new_err("HeatPumpWH: cop must be positive"));
         }
         Ok(Self {
+            electrical_bus_id,
             name,
             autosize,
             tank_volume_m3,
@@ -575,6 +596,11 @@ pub fn hpwh_spec_from_py(wh: &PyHeatPumpWH) -> PyResult<EquipmentSpec> {
 pub struct PyTanklessWaterHeater {
     #[pyo3(get)]
     pub name: String,
+    /// The electrical bus this equipment is wired to. `None` (the default)
+    /// is the main utility service bus; a non-main id places the equipment
+    /// behind that sub-bus.
+    #[pyo3(get)]
+    pub electrical_bus_id: Option<u16>,
     #[pyo3(get)]
     pub autosize: bool,
     #[pyo3(get)]
@@ -594,7 +620,7 @@ pub struct PyTanklessWaterHeater {
 #[pymethods]
 impl PyTanklessWaterHeater {
     #[new]
-    #[pyo3(signature = (name, autosize=true, heating_capacity_w=None, uniform_energy_factor=None, setpoint_c=None, *, zone_id, avg_water_draw_l_per_day=None, oversizing_factor=None))]
+    #[pyo3(signature = (name, autosize=true, heating_capacity_w=None, uniform_energy_factor=None, setpoint_c=None, *, zone_id, avg_water_draw_l_per_day=None, oversizing_factor=None, electrical_bus_id=None))]
     // PyO3 #[new] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -606,6 +632,7 @@ impl PyTanklessWaterHeater {
         zone_id: u16,
         avg_water_draw_l_per_day: Option<f64>,
         oversizing_factor: Option<f64>,
+        electrical_bus_id: Option<u16>,
     ) -> PyResult<Self> {
         if !autosize && heating_capacity_w.is_none() {
             return Err(PyValueError::new_err(
@@ -620,6 +647,7 @@ impl PyTanklessWaterHeater {
             ));
         }
         Ok(Self {
+            electrical_bus_id,
             name,
             autosize,
             heating_capacity_w,

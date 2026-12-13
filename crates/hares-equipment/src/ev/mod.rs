@@ -7,12 +7,12 @@ use chrono::{DateTime, FixedOffset, Timelike};
 use hares_physics::zip::{PowerFactorCache, ResolvedZip, ZipLoad};
 use hares_types::telemetry_keys as tk;
 use hares_types::{
-    BatteryChemistry, ChargingLevel, ChargingPriority, ChargingStrategy, ControlCapabilities,
-    ControlSignal, CoreCapabilities, CoreFlows, CoreOutput, CorePerformance, CoreState, DRLevel,
-    ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor, EquipmentId, EvConnectionState,
-    EvDriverMode, ExecutionStage, FuelType, HaresError, OperatingMode, PlugInPolicy,
-    PortContribution, PortDeclaration, PortSlots, Soc, Telemetry, TelemetrySlotCache, Warning,
-    demand_response_command,
+    BatteryChemistry, BusAvailability, ChargingLevel, ChargingPriority, ChargingStrategy,
+    ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput, CorePerformance,
+    CoreState, DRLevel, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor, EquipmentId,
+    EvConnectionState, EvDriverMode, ExecutionStage, FuelType, HaresError, OperatingMode,
+    PlugInPolicy, PortContribution, PortDeclaration, PortSlots, Soc, Telemetry, TelemetrySlotCache,
+    Warning, demand_response_command,
 };
 
 use crate::battery::ocv::{OcvTable, UNegTable};
@@ -1907,7 +1907,7 @@ impl Ev {
                 // discharging (the vehicle itself keeps an islanded bus
                 // energized). A de-energized bus removes the supply.
                 EvConnectionState::HomePluggedIn => {
-                    discharge_leg.is_some() || env.grid.bus_energized()
+                    discharge_leg.is_some() || env.grid.bus_energized(self.electrical_bus_id())
                 }
                 // Away: the only modeled supply is the commanded away
                 // charger.
@@ -1971,13 +1971,14 @@ impl Ev {
             } else {
                 0.0
             };
+            let bus_id = self.electrical_bus_id();
             match &mut self.der1547 {
                 Some(controller) => {
                     // `compute_discharge` returns the port's sign
                     // (negative = export); the controller's contract is
                     // injection space (positive = export), negated here.
                     let outcome = controller.step(
-                        env.grid.bus_voltage_pu(),
+                        env.grid.bus_voltage_pu(bus_id),
                         env.grid.frequency_hz,
                         dt.as_secs_f64(),
                         !env.grid.grid_outage(),
@@ -1999,9 +2000,9 @@ impl Ev {
                     self.der1547_step_outcome = Some(outcome);
                 }
                 None => {
-                    let v = env.grid.bus_voltage_pu();
+                    let v = env.grid.bus_voltage_pu(self.electrical_bus_id());
                     let f = env.grid.frequency_hz;
-                    let excursion = env.grid.bus_energized()
+                    let excursion = env.grid.bus_energized(self.electrical_bus_id())
                         && crate::der1547::Der1547Controller::excursion_present(
                             v,
                             f,
@@ -2329,7 +2330,9 @@ impl Equipment for Ev {
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
         self.ready_by_power_warned = false;
         self.warnings.clear();
-        self.init_typed(config, env)
+        self.init_typed(config, env)?;
+        crate::config::stamp_electrical_bus(&mut self.ports, config)?;
+        Ok(())
     }
 
     fn drain_warnings(&mut self, out: &mut Vec<Warning>) {
@@ -2360,6 +2363,23 @@ impl Equipment for Ev {
         self.site_export_allowance_w = budget_w;
         self.local_net_w = allowances.local_net_w;
         Ok(())
+    }
+
+    fn is_island_source_capable(&self) -> bool {
+        // A vehicle with a V2L or V2G leg can hold the home bus during an
+        // outage; a plain charging vehicle cannot.
+        self.v2l_enabled || self.v2g_enabled
+    }
+
+    fn supports_bidirectional_power(&self) -> bool {
+        // V2G (grid export) is a bidirectional capability distinct from
+        // V2L: a V2G vehicle can export to the grid, while a V2L-only
+        // vehicle backs the home bus during an outage without exporting.
+        // `BusTopology` rejects a V2G vehicle here with the specific
+        // bidirectional message and rejects a V2L-only vehicle through
+        // `is_island_source_capable`, since neither can be modeled on a
+        // sub-bus.
+        self.v2g_enabled
     }
 
     fn island_source_available(&self) -> bool {
@@ -2428,11 +2448,14 @@ impl Equipment for Ev {
         // See docs/outage-behavior.md.
         if self.connection_state == EvConnectionState::HomePluggedIn
             && !power.is_discharge
-            && !env.grid.bus_energized()
+            && !env.grid.bus_energized(self.electrical_bus_id())
         {
             power.charge_leg_ac_w = 0.0;
             power.heater_draw_w = 0.0;
         }
+
+        let availability = BusAvailability::of(&env.grid, self.electrical_bus_id());
+        let mut full_charge_leg_ac_w = power.charge_leg_ac_w;
 
         // Islanded charge clamp: no phantom island import during an outage.
         // While the utility is out and the bus is energized (an island a
@@ -2449,14 +2472,35 @@ impl Equipment for Ev {
         if self.connection_state == EvConnectionState::HomePluggedIn
             && power.charge_leg_ac_w > 0.0
             && env.grid.grid_outage()
-            && env.grid.bus_energized()
+            && env.grid.bus_energized(self.electrical_bus_id())
         {
             let visible_surplus_w = (-local_net_w).max(0.0);
-            power.charge_leg_ac_w = power.charge_leg_ac_w.min(visible_surplus_w);
+            // The coordinator's local net already carries scaled loads and
+            // prepared PV. Compare the full-step command with the equivalent
+            // full-step surplus, then scale the capped command exactly once.
+            // Keeping the capped full-step value also gives the unserved
+            // split the same demand the port and pack actually serve.
+            let full_surplus_w = visible_surplus_w / availability.fraction();
+            full_charge_leg_ac_w = full_charge_leg_ac_w.min(full_surplus_w);
+            power.charge_leg_ac_w = availability.served(full_charge_leg_ac_w);
         }
 
         match self.connection_state {
             EvConnectionState::HomePluggedIn => {
+                let full_export_ac_w = power.export_ac_w;
+                let full_active_power_w = if power.is_discharge {
+                    full_export_ac_w
+                } else {
+                    full_charge_leg_ac_w + power.heater_draw_w / self.charging_efficiency.max(0.01)
+                };
+                let switchover_unserved_w = availability.unserved(full_active_power_w.max(0.0));
+                if env.grid.bus_energized(self.electrical_bus_id()) {
+                    // The pack, heater, and port all consume or deliver the
+                    // same step-average energy. The charge leg's islanded
+                    // clamp already capped and scaled it; scale the other legs here.
+                    power.heater_draw_w = availability.served(power.heater_draw_w);
+                    power.export_ac_w = availability.served(power.export_ac_w);
+                }
                 self.v2l_active = power.is_discharge;
                 self.v2l_power_w = if power.is_discharge {
                     -power.export_ac_w
@@ -2469,16 +2513,15 @@ impl Equipment for Ev {
                 // the heater (the BMS raise), export when discharging. The
                 // pack-side heater is not an AC-side load, so it adds no
                 // port power of its own.
-                let inverter_leg_w = if power.is_discharge {
-                    power.export_ac_w
+                let full_inverter_leg_w = if power.is_discharge {
+                    full_export_ac_w
                 } else {
-                    power.charge_leg_ac_w
+                    full_charge_leg_ac_w
                 };
-                self.active_power_w = if power.is_discharge {
-                    power.export_ac_w
+                self.active_power_w = if env.grid.bus_energized(self.electrical_bus_id()) {
+                    availability.served(full_active_power_w)
                 } else {
-                    power.charge_leg_ac_w
-                        + (power.heater_draw_w) / self.charging_efficiency.max(0.01)
+                    full_active_power_w
                 };
 
                 self.away_charge_actual_w = 0.0;
@@ -2494,16 +2537,24 @@ impl Equipment for Ev {
                 // standby and cell-heater loads on top). A de-energized bus
                 // produces no vars either — a commanded q-setpoint cannot
                 // be served by a dead EVSE.
-                let q_var = if power.is_discharge || env.grid.bus_energized() {
-                    self.compute_reactive_var(inverter_leg_w)
-                } else {
-                    0.0
-                };
+                let mut q_var =
+                    if power.is_discharge || env.grid.bus_energized(self.electrical_bus_id()) {
+                        self.compute_reactive_var(full_inverter_leg_w)
+                    } else {
+                        0.0
+                    };
+                if env.grid.bus_energized(self.electrical_bus_id()) {
+                    q_var = availability.served(q_var);
+                }
+                // A V2G discharge export is a source, never switchover-
+                // unserved load. A dead bus keeps the legacy source command.
                 self.reactive_power_var = q_var;
 
                 ports.accumulate(&PortContribution::Electrical {
                     active_power_w: (self.active_power_w),
                     reactive_power_var: q_var,
+                    bus_id: self.electrical_bus_id(),
+                    switchover_unserved_w,
                 })?;
             }
             EvConnectionState::AwayPluggedIn => {

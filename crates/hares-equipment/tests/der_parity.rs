@@ -24,8 +24,8 @@ use hares_equipment::{
     GeneratorEfficiencyCurvePoint, PvConfig,
 };
 use hares_types::{
-    ControlSignal, EnvironmentState, FuelType, GridState, PortSlots, SurfaceIrradiance,
-    WeatherState, ZoneId, ZoneState,
+    ControlSignal, EnvironmentState, FuelType, GridState, IslandTransfer, PortSlots,
+    SurfaceIrradiance, WeatherState, ZoneId, ZoneState,
 };
 
 // ---------------------------------------------------------------------------
@@ -76,6 +76,8 @@ fn base_env() -> EnvironmentState {
             frequency_hz: 60.0,
             nominal_frequency_hz: 60.0,
             island_bus_voltage_pu: None,
+            main_energized_fraction: 1.0,
+            sub_buses: Vec::new(),
         },
         schedule_row: None,
         unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -98,6 +100,7 @@ fn battery_cfg(capacity_energy_j: f64, initial_soc: f64, inverter_eta: f64) -> E
         "Battery".to_string(),
         "Battery".to_string(),
         BatteryConfig {
+            backed_buses: None,
             equipment_id: None,
             zone_id: None,
             capacity_j: capacity_energy_j,
@@ -138,6 +141,11 @@ fn battery_cfg(capacity_energy_j: f64, initial_soc: f64, inverter_eta: f64) -> E
             grid_forming: None,
             min_dwell_steps: 0,
             der_1547: None,
+            bypass_mode: false,
+            pass_through_limit_w: None,
+            bypass_efficiency: None,
+            bypass_charge_limit_w: None,
+            island_transfer: IslandTransfer::StepLag,
         },
     )
     .unwrap()

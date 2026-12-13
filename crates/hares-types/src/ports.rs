@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{DomainId, FluidNodeId, FluidType, FuelType, HaresError, LoopId, ZoneId};
+use crate::{BusId, DomainId, FluidNodeId, FluidType, FuelType, HaresError, LoopId, ZoneId};
 
 pub const CUSTOM_PAYLOAD_LEN: usize = 16;
 
@@ -90,6 +90,17 @@ pub enum PortContribution {
     Electrical {
         active_power_w: f64,
         reactive_power_var: f64,
+        /// The bus this contribution belongs to. Defaults to
+        /// [`BusId::MAIN`] so a contribution that names no bus lands on the
+        /// utility service bus.
+        #[serde(default)]
+        bus_id: BusId,
+        /// Active power the step could not serve because the bus changed
+        /// state mid-step (W, `>= 0.0`). Excluded from `net_active_w`; the
+        /// electrical solver books it as unserved energy. Zero on every
+        /// step but an `Immediate` transfer transition.
+        #[serde(default)]
+        switchover_unserved_w: f64,
     },
     Fuel {
         fuel_type: FuelType,
@@ -146,6 +157,12 @@ pub struct PortDeclaration {
     /// node within the loop topology. `None` defaults to `FluidNodeId(0)`
     /// (serial loop). Set when contributing to a parallel-branch node.
     pub fluid_node_id: Option<FluidNodeId>,
+    /// The electrical bus an `Electrical` port belongs to. `None` and
+    /// `Some(BusId::MAIN)` both mean the main utility service bus; a
+    /// non-main id places the equipment behind that sub-bus. Inert for
+    /// non-electrical ports.
+    #[serde(default)]
+    pub electrical_bus_id: Option<BusId>,
 }
 
 impl PortDeclaration {
@@ -157,6 +174,22 @@ impl PortDeclaration {
             domain_id: None,
             fluid_type: None,
             fluid_node_id: None,
+            electrical_bus_id: None,
+        }
+    }
+
+    /// Declares an electrical port on a specific bus. [`BusId::MAIN`]
+    /// normalizes to `None`, so the declaration equals
+    /// [`Self::electrical`] exactly.
+    pub const fn electrical_on_bus(bus_id: BusId) -> Self {
+        Self {
+            port_type: PortType::Electrical,
+            zone: None,
+            loop_id: None,
+            domain_id: None,
+            fluid_type: None,
+            fluid_node_id: None,
+            electrical_bus_id: if bus_id.is_main() { None } else { Some(bus_id) },
         }
     }
 
@@ -168,6 +201,7 @@ impl PortDeclaration {
             domain_id: None,
             fluid_type: None,
             fluid_node_id: None,
+            electrical_bus_id: None,
         }
     }
 
@@ -179,6 +213,7 @@ impl PortDeclaration {
             domain_id: None,
             fluid_type: None,
             fluid_node_id: None,
+            electrical_bus_id: None,
         }
     }
 
@@ -190,6 +225,7 @@ impl PortDeclaration {
             domain_id: None,
             fluid_type: Some(fluid_type),
             fluid_node_id: None,
+            electrical_bus_id: None,
         }
     }
 
@@ -204,6 +240,7 @@ impl PortDeclaration {
             domain_id: None,
             fluid_type: Some(fluid_type),
             fluid_node_id: Some(node_id),
+            electrical_bus_id: None,
         }
     }
 
@@ -215,6 +252,7 @@ impl PortDeclaration {
             domain_id: Some(domain_id),
             fluid_type: None,
             fluid_node_id: None,
+            electrical_bus_id: None,
         }
     }
 
@@ -226,6 +264,7 @@ impl PortDeclaration {
             domain_id: None,
             fluid_type: None,
             fluid_node_id: None,
+            electrical_bus_id: None,
         }
     }
 }
@@ -375,12 +414,19 @@ impl ThermalAccumulator {
     }
 }
 
-/// Electrical contribution totals on the shared v1 bus.
+/// Electrical contribution totals on one bus.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct ElectricalAccumulator {
     pub reactive_power_var: f64,
     pub load_power_w: f64,
     pub generation_power_w: f64,
+    /// Active power the step could not serve because the bus changed state
+    /// mid-step (W, `>= 0.0`). Excluded from [`Self::net_active_w`]: it is
+    /// energy the loads did not consume, booked separately as unserved
+    /// energy by the electrical solver. Zero on every step but an
+    /// `Immediate` transfer transition.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub switchover_unserved_w: f64,
     /// Total count of electrical contributions accumulated this timestep.
     /// Gated on `observe` so zero overhead in production builds. The
     /// hares-core observer layer reads this counter and cross-references it
@@ -390,14 +436,55 @@ pub struct ElectricalAccumulator {
     pub electrical_contribution_count: usize,
 }
 
+/// Serde `skip_serializing_if` predicate for an exactly-zero `f64`.
+fn is_zero(value: &f64) -> bool {
+    *value == 0.0
+}
+
 impl ElectricalAccumulator {
     /// Net active power (W): load (positive) + generation (negative).
+    /// Excludes [`Self::switchover_unserved_w`], which is unserved energy,
+    /// not a contribution to the bus balance.
     pub fn net_active_w(&self) -> f64 {
         self.load_power_w + self.generation_power_w
     }
 
+    /// Fold `other`'s totals into `self`, field by field. Used to sum a
+    /// dwelling's buses into one premise total.
+    pub fn add_assign(&mut self, other: &Self) {
+        self.reactive_power_var += other.reactive_power_var;
+        self.load_power_w += other.load_power_w;
+        self.generation_power_w += other.generation_power_w;
+        self.switchover_unserved_w += other.switchover_unserved_w;
+        #[cfg(feature = "observe")]
+        {
+            self.electrical_contribution_count += other.electrical_contribution_count;
+        }
+    }
+
     pub fn zero(&mut self) {
         *self = Self::default();
+    }
+}
+
+/// Electrical accumulation for one non-main bus: the bus identity beside
+/// the accumulator its contributions land in.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, Default)]
+pub struct BusElectricalAccumulator {
+    pub bus_id: BusId,
+    pub electrical: ElectricalAccumulator,
+}
+
+impl BusElectricalAccumulator {
+    pub fn new(bus_id: BusId) -> Self {
+        Self {
+            bus_id,
+            electrical: ElectricalAccumulator::default(),
+        }
+    }
+
+    pub fn zero(&mut self) {
+        self.electrical.zero();
     }
 }
 
@@ -642,7 +729,13 @@ impl HumidityAccumulator {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct PortSlots {
     pub thermal: Vec<ThermalAccumulator>,
+    /// Main utility service bus ([`BusId::MAIN`]) electrical accumulation,
+    /// kept inline so single-bus dwellings never touch a `Vec`.
     pub electrical: ElectricalAccumulator,
+    /// Non-main bus electrical accumulators, sorted ascending by
+    /// [`BusId`], pre-allocated once in [`PortSlots::from_declarations`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub electrical_sub_buses: Vec<BusElectricalAccumulator>,
     pub fuel: FuelAccumulator,
     pub fluid: Vec<FluidAccumulator>,
     pub custom: Vec<CustomAccumulator>,
@@ -658,6 +751,7 @@ impl PortSlots {
         let mut fluid = Vec::new();
         let mut custom = Vec::new();
         let mut humidity = Vec::new();
+        let mut electrical_sub_buses: Vec<BusElectricalAccumulator> = Vec::new();
 
         for decl in decls {
             match decl.port_type {
@@ -698,14 +792,26 @@ impl PortSlots {
                         humidity.push(HumidityAccumulator::new(zone));
                     }
                 }
-                // Electrical and Fuel are singletons; pre-initialized via Default.
-                PortType::Electrical | PortType::Fuel => {}
+                // Electrical and Fuel are singletons; the main bus accumulator
+                // is pre-initialized via Default. A non-main electrical
+                // declaration adds one pre-sized sub-bus slot.
+                PortType::Electrical => {
+                    if let Some(bus_id) = decl.electrical_bus_id
+                        && !bus_id.is_main()
+                        && !electrical_sub_buses.iter().any(|s| s.bus_id == bus_id)
+                    {
+                        electrical_sub_buses.push(BusElectricalAccumulator::new(bus_id));
+                    }
+                }
+                PortType::Fuel => {}
             }
         }
+        electrical_sub_buses.sort_unstable_by_key(|s| s.bus_id);
 
         Self {
             thermal,
             electrical: ElectricalAccumulator::default(),
+            electrical_sub_buses,
             fuel: FuelAccumulator::default(),
             fluid,
             custom,
@@ -725,10 +831,52 @@ impl PortSlots {
     pub fn copy_into(&mut self, source: &Self) {
         self.thermal.clone_from(&source.thermal);
         self.electrical = source.electrical;
+        self.electrical_sub_buses
+            .clone_from(&source.electrical_sub_buses);
         self.fuel = source.fuel;
         self.fluid.clone_from(&source.fluid);
         self.custom.clone_from(&source.custom);
         self.humidity.clone_from(&source.humidity);
+    }
+
+    /// The dwelling's premise-wide electrical totals: [`Self::electrical`]
+    /// returned directly on a single-bus dwelling (zero extra float ops, so
+    /// the single-bus result is bit-identical), otherwise the main bus
+    /// accumulator plus every sub-bus accumulator.
+    #[must_use]
+    pub fn electrical_totals(&self) -> ElectricalAccumulator {
+        if self.electrical_sub_buses.is_empty() {
+            return self.electrical;
+        }
+        let mut total = self.electrical;
+        for sub in &self.electrical_sub_buses {
+            total.add_assign(&sub.electrical);
+        }
+        total
+    }
+
+    /// The accumulator for one bus, `None` when the bus is not declared.
+    /// The main bus is always present.
+    #[must_use]
+    pub fn electrical_on_bus(&self, bus_id: BusId) -> Option<&ElectricalAccumulator> {
+        if bus_id.is_main() {
+            return Some(&self.electrical);
+        }
+        self.electrical_sub_buses
+            .binary_search_by_key(&bus_id, |s| s.bus_id)
+            .ok()
+            .map(|idx| &self.electrical_sub_buses[idx].electrical)
+    }
+
+    fn electrical_on_bus_mut(&mut self, bus_id: BusId) -> Option<&mut ElectricalAccumulator> {
+        if bus_id.is_main() {
+            return Some(&mut self.electrical);
+        }
+        let idx = self
+            .electrical_sub_buses
+            .binary_search_by_key(&bus_id, |s| s.bus_id)
+            .ok()?;
+        Some(&mut self.electrical_sub_buses[idx].electrical)
     }
 
     pub fn zero(&mut self) {
@@ -736,6 +884,9 @@ impl PortSlots {
             thermal.zero();
         }
         self.electrical.zero();
+        for sub in &mut self.electrical_sub_buses {
+            sub.zero();
+        }
         self.fuel.zero();
         for fluid in &mut self.fluid {
             fluid.zero();
@@ -779,6 +930,8 @@ impl PortSlots {
             PortContribution::Electrical {
                 active_power_w,
                 reactive_power_var,
+                bus_id,
+                switchover_unserved_w,
             } => {
                 // Defensive sign-convention validation: electrical power values
                 // must be finite. Non-finite (NaN, ±∞) values indicate an
@@ -791,12 +944,30 @@ impl PortSlots {
                          reactive_power_var={reactive_power_var}"
                     )));
                 }
+                // The unserved sideband is unserved energy: a non-zero write
+                // must be a finite, non-negative number of watts, else the
+                // solver's energy accounts would silently go wrong.
+                if *switchover_unserved_w != 0.0
+                    && (!switchover_unserved_w.is_finite() || *switchover_unserved_w < 0.0)
+                {
+                    return Err(HaresError::Equipment(format!(
+                        "invalid electrical switchover_unserved_w: {switchover_unserved_w} \
+                         (must be finite and non-negative)"
+                    )));
+                }
 
-                self.electrical.reactive_power_var += reactive_power_var;
+                let Some(total) = self.electrical_on_bus_mut(*bus_id) else {
+                    return Err(HaresError::Equipment(format!(
+                        "undeclared electrical bus: {bus_id} has no accumulator in the \
+                         dwelling's port-slot table"
+                    )));
+                };
+                total.reactive_power_var += reactive_power_var;
+                total.switchover_unserved_w += switchover_unserved_w;
                 if *active_power_w >= 0.0 {
-                    self.electrical.load_power_w += active_power_w;
+                    total.load_power_w += active_power_w;
                 } else {
-                    self.electrical.generation_power_w += active_power_w;
+                    total.generation_power_w += active_power_w;
                 }
 
                 // Invariant: accumulated load power must be non-negative, and
@@ -808,22 +979,22 @@ impl PortSlots {
                 // electric power in one step) would be a false positive. The
                 // guard exists to catch sign errors and the factor-1000 unit
                 // regression pattern where a kW value silently enters the W port.
-                if self.electrical.load_power_w < 0.0 {
+                if total.load_power_w < 0.0 {
                     return Err(HaresError::Equipment(format!(
                         "electrical load_power_w must be non-negative, got {}",
-                        self.electrical.load_power_w
+                        total.load_power_w
                     )));
                 }
-                if self.electrical.generation_power_w > 0.0 {
+                if total.generation_power_w > 0.0 {
                     return Err(HaresError::Equipment(format!(
                         "electrical generation_power_w must be non-positive, got {}",
-                        self.electrical.generation_power_w
+                        total.generation_power_w
                     )));
                 }
 
                 #[cfg(feature = "observe")]
                 {
-                    self.electrical.electrical_contribution_count += 1;
+                    total.electrical_contribution_count += 1;
                 }
             }
             PortContribution::Fuel {
@@ -1086,6 +1257,7 @@ mod tests {
                 zone: ZoneId(1),
                 moisture_mass_flow_kg_s: 0.001,
             }],
+            electrical_sub_buses: Vec::new(),
         };
 
         slots.zero();
@@ -1120,6 +1292,8 @@ mod tests {
         let result = slots.accumulate(&PortContribution::Electrical {
             active_power_w: f64::NAN,
             reactive_power_var: 0.0,
+            bus_id: BusId::MAIN,
+            switchover_unserved_w: 0.0,
         });
         assert!(
             result.is_err(),
@@ -1129,6 +1303,8 @@ mod tests {
         let result = slots.accumulate(&PortContribution::Electrical {
             active_power_w: 1500.0,
             reactive_power_var: f64::NAN,
+            bus_id: BusId::MAIN,
+            switchover_unserved_w: 0.0,
         });
         assert!(
             result.is_err(),
@@ -1143,6 +1319,8 @@ mod tests {
             .accumulate(&PortContribution::Electrical {
                 active_power_w: -500.0,
                 reactive_power_var: 0.0,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })
             .expect("a negative write seeds the generation side");
         // A positive write onto the generation side is impossible via the sign
@@ -1152,6 +1330,8 @@ mod tests {
         let result = slots.accumulate(&PortContribution::Electrical {
             active_power_w: 1.0,
             reactive_power_var: 0.0,
+            bus_id: BusId::MAIN,
+            switchover_unserved_w: 0.0,
         });
         assert!(
             result.is_err(),
@@ -1514,18 +1694,218 @@ mod tests {
             .accumulate(&PortContribution::Electrical {
                 active_power_w: 3000.0,
                 reactive_power_var: 0.4,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })
             .unwrap();
         slots
             .accumulate(&PortContribution::Electrical {
                 active_power_w: -5000.0,
                 reactive_power_var: -0.1,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })
             .unwrap();
         approx_eq(slots.electrical.net_active_w(), -2000.0);
         approx_eq(slots.electrical.reactive_power_var, 0.3);
         approx_eq(slots.electrical.load_power_w, 3000.0);
         approx_eq(slots.electrical.generation_power_w, -5000.0);
+    }
+
+    /// A single-bus dwelling keeps its electrical accumulator inline: the
+    /// sub-bus vector stays empty and `electrical_totals` returns the main
+    /// accumulator directly, so the single-bus premise total is bit-identical
+    /// to the pre-sub-bus result.
+    #[test]
+    fn port_slots_single_bus_keeps_main_inline() {
+        assert_eq!(
+            PortDeclaration::electrical_on_bus(BusId::MAIN),
+            PortDeclaration::electrical(),
+            "an explicit MAIN declaration must normalize to the legacy declaration"
+        );
+        let mut slots = PortSlots::from_declarations(&[PortDeclaration::electrical()]);
+        assert!(
+            slots.electrical_sub_buses.is_empty(),
+            "a MAIN-only declaration must not allocate a sub-bus slot"
+        );
+        slots
+            .accumulate(&PortContribution::Electrical {
+                active_power_w: 1200.0,
+                reactive_power_var: 0.2,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
+            })
+            .unwrap();
+        let totals = slots.electrical_totals();
+        assert_eq!(
+            totals, slots.electrical,
+            "the single-bus total is the main bus"
+        );
+        assert!(slots.electrical_on_bus(BusId::MAIN).is_some());
+        assert!(
+            slots.electrical_on_bus(BusId(1)).is_none(),
+            "an undeclared bus has no accumulator"
+        );
+    }
+
+    /// Non-main declarations produce one sorted accumulator each, and
+    /// contributions route to the bus they name; `electrical_totals` sums the
+    /// main and sub-bus accumulators into the premise total.
+    #[test]
+    fn port_slots_sort_and_route_non_main_buses() {
+        let mut slots = PortSlots::from_declarations(&[
+            PortDeclaration::electrical(),
+            PortDeclaration::electrical_on_bus(BusId(3)),
+            PortDeclaration::electrical_on_bus(BusId(1)),
+        ]);
+        assert_eq!(
+            slots
+                .electrical_sub_buses
+                .iter()
+                .map(|s| s.bus_id)
+                .collect::<Vec<_>>(),
+            vec![BusId(1), BusId(3)],
+            "sub-bus accumulators are sorted ascending by bus id"
+        );
+        slots
+            .accumulate(&PortContribution::Electrical {
+                active_power_w: 100.0,
+                reactive_power_var: 0.0,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
+            })
+            .unwrap();
+        slots
+            .accumulate(&PortContribution::Electrical {
+                active_power_w: 200.0,
+                reactive_power_var: 0.0,
+                bus_id: BusId(1),
+                switchover_unserved_w: 0.0,
+            })
+            .unwrap();
+        slots
+            .accumulate(&PortContribution::Electrical {
+                active_power_w: -50.0,
+                reactive_power_var: 0.0,
+                bus_id: BusId(3),
+                switchover_unserved_w: 0.0,
+            })
+            .unwrap();
+        approx_eq(slots.electrical.load_power_w, 100.0);
+        approx_eq(
+            slots.electrical_on_bus(BusId(1)).unwrap().load_power_w,
+            200.0,
+        );
+        approx_eq(
+            slots
+                .electrical_on_bus(BusId(3))
+                .unwrap()
+                .generation_power_w,
+            -50.0,
+        );
+        approx_eq(slots.electrical_totals().net_active_w(), 250.0);
+    }
+
+    /// `zero` and `copy_into` reset and refill the sub-bus vector in place,
+    /// so a steady-state step reuses its capacity instead of reallocating.
+    #[test]
+    fn port_slots_zero_and_copy_into_preserve_sub_bus_capacity() {
+        let declarations = [
+            PortDeclaration::electrical(),
+            PortDeclaration::electrical_on_bus(BusId(1)),
+            PortDeclaration::electrical_on_bus(BusId(2)),
+        ];
+        let mut slots = PortSlots::from_declarations(&declarations);
+        slots
+            .accumulate(&PortContribution::Electrical {
+                active_power_w: 125.0,
+                reactive_power_var: 3.0,
+                bus_id: BusId(2),
+                switchover_unserved_w: 7.0,
+            })
+            .unwrap();
+        let totals = slots.electrical_totals();
+        assert_eq!(totals.net_active_w(), 125.0);
+        assert_eq!(
+            totals.switchover_unserved_w, 7.0,
+            "premise totals carry the unserved sideband without adding it to net power"
+        );
+
+        let capacity = slots.electrical_sub_buses.capacity();
+        assert!(capacity >= 2);
+        slots.zero();
+        assert_eq!(
+            slots.electrical_sub_buses.capacity(),
+            capacity,
+            "zero must keep the sub-bus capacity"
+        );
+        assert!(
+            slots
+                .electrical_sub_buses
+                .iter()
+                .all(|slot| slot.electrical == ElectricalAccumulator::default()),
+            "zero must clear every sub-bus value, not only MAIN"
+        );
+
+        let mut target = PortSlots::from_declarations(&declarations);
+        target
+            .accumulate(&PortContribution::Electrical {
+                active_power_w: 900.0,
+                reactive_power_var: -2.0,
+                bus_id: BusId(1),
+                switchover_unserved_w: 4.0,
+            })
+            .unwrap();
+        let target_capacity = target.electrical_sub_buses.capacity();
+        target.copy_into(&slots);
+        assert_eq!(
+            target.electrical_sub_buses.capacity(),
+            target_capacity,
+            "copy_into must keep the destination's sub-bus capacity"
+        );
+        assert_eq!(
+            target, slots,
+            "copy_into must replace stale sub-bus contents as well as the layout"
+        );
+    }
+
+    /// A write to an undeclared non-main bus, or a non-finite/negative
+    /// `switchover_unserved_w`, fails closed with `HaresError::Equipment`
+    /// rather than silently dropping the contribution or corrupting the
+    /// energy accounts.
+    #[test]
+    fn port_slots_fail_closed_on_undeclared_bus_and_invalid_unserved() {
+        let mut slots = PortSlots::from_declarations(&[PortDeclaration::electrical()]);
+        let undeclared = slots.accumulate(&PortContribution::Electrical {
+            active_power_w: 10.0,
+            reactive_power_var: 0.0,
+            bus_id: BusId(7),
+            switchover_unserved_w: 0.0,
+        });
+        assert!(
+            matches!(undeclared, Err(HaresError::Equipment(ref message)) if message.contains("undeclared electrical bus")),
+            "an undeclared bus must fail closed, got {undeclared:?}"
+        );
+        let negative = slots.accumulate(&PortContribution::Electrical {
+            active_power_w: 10.0,
+            reactive_power_var: 0.0,
+            bus_id: BusId::MAIN,
+            switchover_unserved_w: -1.0,
+        });
+        assert!(
+            matches!(negative, Err(HaresError::Equipment(ref message)) if message.contains("switchover_unserved_w")),
+            "a negative unserved write must fail closed, got {negative:?}"
+        );
+        let nan = slots.accumulate(&PortContribution::Electrical {
+            active_power_w: 10.0,
+            reactive_power_var: 0.0,
+            bus_id: BusId::MAIN,
+            switchover_unserved_w: f64::NAN,
+        });
+        assert!(
+            matches!(nan, Err(HaresError::Equipment(ref message)) if message.contains("switchover_unserved_w")),
+            "a non-finite unserved write must fail closed, got {nan:?}"
+        );
     }
 
     #[test]
@@ -1535,6 +1915,8 @@ mod tests {
             .accumulate(&PortContribution::Electrical {
                 active_power_w: 3000.0,
                 reactive_power_var: 0.0,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })
             .unwrap();
         approx_eq(slots.electrical.load_power_w, 3000.0);
@@ -1548,6 +1930,8 @@ mod tests {
             .accumulate(&PortContribution::Electrical {
                 active_power_w: -5000.0,
                 reactive_power_var: 0.0,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })
             .unwrap();
         approx_eq(slots.electrical.load_power_w, 0.0);
@@ -1560,6 +1944,8 @@ mod tests {
         let result = slots.accumulate(&PortContribution::Electrical {
             active_power_w: f64::NAN,
             reactive_power_var: 0.0,
+            bus_id: BusId::MAIN,
+            switchover_unserved_w: 0.0,
         });
         assert!(
             result.is_err(),
@@ -1573,6 +1959,8 @@ mod tests {
         let result = slots.accumulate(&PortContribution::Electrical {
             active_power_w: 0.0,
             reactive_power_var: f64::INFINITY,
+            bus_id: BusId::MAIN,
+            switchover_unserved_w: 0.0,
         });
         assert!(
             result.is_err(),
@@ -1587,6 +1975,8 @@ mod tests {
             .accumulate(&PortContribution::Electrical {
                 active_power_w: 0.0,
                 reactive_power_var: 0.0,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })
             .unwrap();
         approx_eq(slots.electrical.load_power_w, 0.0);
@@ -1706,7 +2096,7 @@ mod tests {
     }
 
     // =======================================================================
-    // T-0084: Fluid accumulator thermal_power_w accumulation
+    // Fluid accumulator thermal_power_w accumulation
     // =======================================================================
 
     #[test]
@@ -1767,7 +2157,7 @@ mod tests {
     }
 
     // =======================================================================
-    // T-0132: PortContribution unit consistency — all power fields in W
+    // PortContribution unit consistency: all power fields in W
     // =======================================================================
 
     #[test]
@@ -1782,6 +2172,8 @@ mod tests {
         let electrical = PortContribution::Electrical {
             active_power_w: 1500.0,
             reactive_power_var: 0.0,
+            bus_id: BusId::MAIN,
+            switchover_unserved_w: 0.0,
         };
         match electrical {
             PortContribution::Electrical { active_power_w, .. } => {

@@ -3,9 +3,29 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, FixedOffset};
-use hares_types::{EquipmentId, HaresError, ZoneId};
+use hares_types::{BusId, EquipmentId, HaresError, ZoneId};
 
 use crate::observation::{ObservationPlan, ObservationSurface, telemetry_observe_into};
+
+/// Electrical telemetry for one bus: the utility main bus or a backed
+/// sub-bus. A sub-bus carries its own voltage, energization, and island
+/// state so a caller can see which buses survived an outage.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BusTelemetry {
+    pub bus_id: BusId,
+    /// The bus voltage (pu): the utility or island voltage when energized,
+    /// 0.0 when de-energized.
+    pub voltage_pu: f64,
+    /// Whether the bus carries voltage for a positive fraction of the step.
+    pub energized: bool,
+    /// Whether the utility is out and this bus is held by an island source.
+    pub islanded: bool,
+    /// The switchover-unserved energy (J) on this bus this step: active
+    /// energy its loads could not consume because an immediate island
+    /// transfer energized the bus for only part of the step, at the bus's
+    /// ZIP scale. Zero on every step but a transfer transition.
+    pub switchover_unserved_energy_j: f64,
+}
 
 /// Dense telemetry snapshot for one dwelling timestep.
 #[derive(Debug, Clone, PartialEq)]
@@ -37,16 +57,25 @@ pub struct DwellingTelemetry {
     /// island's internal response, `island_unserved_w` / `island_excess_w`,
     /// never as a phantom grid load); the meter's net flow otherwise.
     pub grid_interchange_w: f64,
-    /// True when the dwelling is islanded: the utility is out and an
-    /// on-site source holds the bus energized.
+    /// True when any bus is islanded: the utility is out and an on-site
+    /// source holds at least one bus (main or sub-bus) energized.
     pub islanded: bool,
-    /// The bus voltage (pu) the dwelling's equipment sees: the utility
-    /// voltage when the utility is up, the island-formed bus voltage
-    /// during an outage with an island source, 0.0 on a de-energized bus.
+    /// The main bus voltage (pu): the utility voltage when the utility is
+    /// up, the island-formed main voltage during an outage with a main
+    /// island source, or 0.0 when the main bus is de-energized. Sub-bus
+    /// voltages are reported separately in `bus_telemetry`.
     pub bus_voltage_pu: f64,
     /// The instantaneous grid frequency (Hz): the utility service
     /// frequency, or the value a runtime `set_frequency` disturbance sets.
     pub grid_frequency_hz: f64,
+    /// Per-bus electrical telemetry, main bus first then each sub-bus. Empty
+    /// on a single-bus dwelling, so a legacy caller sees no new surface.
+    pub bus_telemetry: Vec<BusTelemetry>,
+    /// The switchover-unserved energy (J) across every bus this step: active
+    /// energy loads could not consume because an immediate island transfer
+    /// energized their bus for only part of the step. Zero on every step but
+    /// a transfer transition, so legacy runs report zero.
+    pub switchover_unserved_energy_j: f64,
     /// The declared nominal grid service frequency (Hz): the service's own
     /// frequency, invariant under runtime disturbances (distinct from
     /// [`DwellingTelemetry::grid_frequency_hz`]).
@@ -59,7 +88,7 @@ pub struct DwellingTelemetry {
     /// islanded.
     pub island_excess_w: f64,
     pub outdoor_temp_c: f64,
-    /// Outdoor humidity ratio [kg water / kg dry air], typically 0.001–0.030.
+    /// Outdoor humidity ratio [kg water / kg dry air], typically 0.001 to 0.030.
     pub outdoor_humidity_ratio: f64,
     /// The environment's published schedule row for the step: a zero-based
     /// row index on the simulation step grid, selected by the table's
@@ -236,6 +265,8 @@ mod tests {
             islanded: false,
             bus_voltage_pu: 1.0,
             grid_frequency_hz: 60.0,
+            bus_telemetry: Vec::new(),
+            switchover_unserved_energy_j: 0.0,
             nominal_frequency_hz: 60.0,
             island_unserved_w: 0.0,
             island_excess_w: 0.0,
@@ -328,10 +359,10 @@ mod tests {
     #[test]
     fn outdoor_humidity_ratio_observation_has_plausible_range() {
         let t = sample();
-        // Humidity ratio in mild conditions is typically 0.001–0.030 kg/kg.
+        // Humidity ratio in mild conditions is typically 0.001 to 0.030 kg/kg.
         assert!(
             (0.001..=0.030).contains(&t.outdoor_humidity_ratio),
-            "outdoor_humidity_ratio={} outside plausible outdoor range 0.001–0.030 kg/kg",
+            "outdoor_humidity_ratio={} outside plausible outdoor range 0.001 to 0.030 kg/kg",
             t.outdoor_humidity_ratio,
         );
         let obs = t.to_observation_vec(&["outdoor_humidity_ratio"]).unwrap();

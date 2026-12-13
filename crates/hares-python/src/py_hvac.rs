@@ -320,6 +320,11 @@ pub(crate) fn hvac_stage_table_to_py(
 pub struct PyGasFurnace {
     #[pyo3(get)]
     pub name: String,
+    /// The electrical bus this equipment is wired to. `None` (the default)
+    /// is the main utility service bus; a non-main id places the equipment
+    /// behind that sub-bus.
+    #[pyo3(get)]
+    pub electrical_bus_id: Option<u16>,
     #[pyo3(get)]
     pub autosize: bool,
     #[pyo3(get)]
@@ -343,7 +348,7 @@ pub struct PyGasFurnace {
 #[pymethods]
 impl PyGasFurnace {
     #[new]
-    #[pyo3(signature = (name, autosize=true, capacity_w=None, afue=None, zone_id=None, fan_power_w=None, number_of_speeds=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None))]
+    #[pyo3(signature = (name, autosize=true, capacity_w=None, afue=None, zone_id=None, fan_power_w=None, number_of_speeds=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, electrical_bus_id=None))]
     // PyO3 #[new] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -357,6 +362,7 @@ impl PyGasFurnace {
         heating_setpoint_c: Option<f64>,
         cooling_setpoint_c: Option<f64>,
         oversizing_factor: Option<f64>,
+        electrical_bus_id: Option<u16>,
     ) -> PyResult<Self> {
         if !autosize && capacity_w.is_none() {
             return Err(PyValueError::new_err(
@@ -378,6 +384,7 @@ impl PyGasFurnace {
             ));
         }
         Ok(Self {
+            electrical_bus_id,
             name,
             autosize,
             capacity_w,
@@ -466,6 +473,11 @@ fn dx_rating_to_py(dx: &DxExtensions, py: Python<'_>) -> PyResult<Py<PyAny>> {
 pub struct PyAirConditioner {
     #[pyo3(get)]
     pub name: String,
+    /// The electrical bus this equipment is wired to. `None` (the default)
+    /// is the main utility service bus; a non-main id places the equipment
+    /// behind that sub-bus.
+    #[pyo3(get)]
+    pub electrical_bus_id: Option<u16>,
     #[pyo3(get)]
     pub autosize: bool,
     #[pyo3(get)]
@@ -497,7 +509,7 @@ pub struct PyAirConditioner {
 #[pymethods]
 impl PyAirConditioner {
     #[new]
-    #[pyo3(signature = (name, autosize=true, capacity_w=None, eir=None, seer=None, zone_id=None, shr=None, number_of_speeds=None, fan_power_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, curves=None, rating=None, stage_capacities_w=None, stage_eirs=None, stage_shrs=None, speed_control_mode=None, plf_cd=None, secondary_pf=None))]
+    #[pyo3(signature = (name, autosize=true, capacity_w=None, eir=None, seer=None, zone_id=None, shr=None, number_of_speeds=None, fan_power_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, curves=None, rating=None, stage_capacities_w=None, stage_eirs=None, stage_shrs=None, speed_control_mode=None, plf_cd=None, secondary_pf=None, electrical_bus_id=None))]
     // PyO3 #[new] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -521,6 +533,7 @@ impl PyAirConditioner {
         speed_control_mode: Option<String>,
         plf_cd: Option<f64>,
         secondary_pf: Option<&Bound<'_, PyAny>>,
+        electrical_bus_id: Option<u16>,
     ) -> PyResult<Self> {
         if !autosize && capacity_w.is_none() && stage_capacities_w.is_none() {
             return Err(PyValueError::new_err(
@@ -559,6 +572,7 @@ impl PyAirConditioner {
         let secondary_pf =
             parse_secondary_pf("AirConditioner", secondary_pf, SecondaryMotor::FanOnly)?;
         Ok(Self {
+            electrical_bus_id,
             name,
             autosize,
             capacity_w,
@@ -743,6 +757,11 @@ pub fn ac_spec_from_py(ac: &PyAirConditioner) -> PyResult<EquipmentSpec> {
 pub struct PyRoomAC {
     #[pyo3(get)]
     pub name: String,
+    /// The electrical bus this equipment is wired to. `None` (the default)
+    /// is the main utility service bus; a non-main id places the equipment
+    /// behind that sub-bus.
+    #[pyo3(get)]
+    pub electrical_bus_id: Option<u16>,
     #[pyo3(get)]
     pub autosize: bool,
     #[pyo3(get)]
@@ -770,7 +789,7 @@ pub struct PyRoomAC {
 #[pymethods]
 impl PyRoomAC {
     #[new]
-    #[pyo3(signature = (name, autosize=true, capacity_w=None, eir=None, eer=None, zone_id=None, shr=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, curves=None, rating=None, plf_cd=None, secondary_pf=None))]
+    #[pyo3(signature = (name, autosize=true, capacity_w=None, eir=None, eer=None, zone_id=None, shr=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, curves=None, rating=None, plf_cd=None, secondary_pf=None, electrical_bus_id=None))]
     // PyO3 #[new] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -788,6 +807,7 @@ impl PyRoomAC {
         rating: Option<&Bound<'_, PyAny>>,
         plf_cd: Option<f64>,
         secondary_pf: Option<&Bound<'_, PyAny>>,
+        electrical_bus_id: Option<u16>,
     ) -> PyResult<Self> {
         if !autosize && capacity_w.is_none() {
             return Err(PyValueError::new_err(
@@ -822,6 +842,7 @@ impl PyRoomAC {
         }
         let secondary_pf = parse_secondary_pf("RoomAC", secondary_pf, SecondaryMotor::FanOnly)?;
         Ok(Self {
+            electrical_bus_id,
             name,
             autosize,
             capacity_w,
@@ -959,6 +980,11 @@ pub fn room_ac_spec_from_py(ac: &PyRoomAC) -> PyResult<EquipmentSpec> {
 pub struct PyASHPHeater {
     #[pyo3(get)]
     pub name: String,
+    /// The electrical bus this equipment is wired to. `None` (the default)
+    /// is the main utility service bus; a non-main id places the equipment
+    /// behind that sub-bus.
+    #[pyo3(get)]
+    pub electrical_bus_id: Option<u16>,
     #[pyo3(get)]
     pub autosize: bool,
     #[pyo3(get)]
@@ -992,7 +1018,7 @@ pub struct PyASHPHeater {
 #[pymethods]
 impl PyASHPHeater {
     #[new]
-    #[pyo3(signature = (name, autosize=true, capacity_w=None, hspf=None, zone_id=None, is_mini_split=None, backup_capacity_w=None, backup_fuel=None, fan_power_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, curves=None, rating=None, stage_capacities_w=None, stage_eirs=None, speed_control_mode=None, min_compressor_fraction=None, secondary_pf=None))]
+    #[pyo3(signature = (name, autosize=true, capacity_w=None, hspf=None, zone_id=None, is_mini_split=None, backup_capacity_w=None, backup_fuel=None, fan_power_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, curves=None, rating=None, stage_capacities_w=None, stage_eirs=None, speed_control_mode=None, min_compressor_fraction=None, secondary_pf=None, electrical_bus_id=None))]
     // PyO3 #[new] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -1015,6 +1041,7 @@ impl PyASHPHeater {
         speed_control_mode: Option<String>,
         min_compressor_fraction: Option<f64>,
         secondary_pf: Option<&Bound<'_, PyAny>>,
+        electrical_bus_id: Option<u16>,
     ) -> PyResult<Self> {
         if !autosize && capacity_w.is_none() && stage_capacities_w.is_none() {
             return Err(PyValueError::new_err(
@@ -1047,6 +1074,7 @@ impl PyASHPHeater {
         reject_rating_conflict("ASHPHeater", &dx.rating, &[("hspf", hspf.is_some())])?;
         let secondary_pf = parse_secondary_pf("ASHPHeater", secondary_pf, SecondaryMotor::FanOnly)?;
         Ok(Self {
+            electrical_bus_id,
             name,
             autosize,
             capacity_w,
@@ -1253,6 +1281,11 @@ pub fn ashp_heater_spec_from_py(hp: &PyASHPHeater) -> PyResult<EquipmentSpec> {
 pub struct PyASHPCooler {
     #[pyo3(get)]
     pub name: String,
+    /// The electrical bus this equipment is wired to. `None` (the default)
+    /// is the main utility service bus; a non-main id places the equipment
+    /// behind that sub-bus.
+    #[pyo3(get)]
+    pub electrical_bus_id: Option<u16>,
     #[pyo3(get)]
     pub autosize: bool,
     #[pyo3(get)]
@@ -1282,7 +1315,7 @@ pub struct PyASHPCooler {
 #[pymethods]
 impl PyASHPCooler {
     #[new]
-    #[pyo3(signature = (name, autosize=true, capacity_w=None, seer=None, zone_id=None, is_mini_split=None, shr=None, fan_power_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, curves=None, rating=None, stage_capacities_w=None, stage_eirs=None, stage_shrs=None, speed_control_mode=None, plf_cd=None, secondary_pf=None))]
+    #[pyo3(signature = (name, autosize=true, capacity_w=None, seer=None, zone_id=None, is_mini_split=None, shr=None, fan_power_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, curves=None, rating=None, stage_capacities_w=None, stage_eirs=None, stage_shrs=None, speed_control_mode=None, plf_cd=None, secondary_pf=None, electrical_bus_id=None))]
     // PyO3 #[new] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -1305,6 +1338,7 @@ impl PyASHPCooler {
         speed_control_mode: Option<String>,
         plf_cd: Option<f64>,
         secondary_pf: Option<&Bound<'_, PyAny>>,
+        electrical_bus_id: Option<u16>,
     ) -> PyResult<Self> {
         if !autosize && capacity_w.is_none() && stage_capacities_w.is_none() {
             return Err(PyValueError::new_err(
@@ -1336,6 +1370,7 @@ impl PyASHPCooler {
         reject_rating_conflict("ASHPCooler", &dx.rating, &[("seer", seer.is_some())])?;
         let secondary_pf = parse_secondary_pf("ASHPCooler", secondary_pf, SecondaryMotor::FanOnly)?;
         Ok(Self {
+            electrical_bus_id,
             name,
             autosize,
             capacity_w,
@@ -1521,6 +1556,11 @@ pub fn ashp_cooler_spec_from_py(hp: &PyASHPCooler) -> PyResult<EquipmentSpec> {
 pub struct PyMSHPCooler {
     #[pyo3(get)]
     pub name: String,
+    /// The electrical bus this equipment is wired to. `None` (the default)
+    /// is the main utility service bus; a non-main id places the equipment
+    /// behind that sub-bus.
+    #[pyo3(get)]
+    pub electrical_bus_id: Option<u16>,
     #[pyo3(get)]
     pub autosize: bool,
     #[pyo3(get)]
@@ -1548,7 +1588,7 @@ pub struct PyMSHPCooler {
 #[pymethods]
 impl PyMSHPCooler {
     #[new]
-    #[pyo3(signature = (name, autosize=true, capacity_w=None, seer=None, zone_id=None, shr=None, fan_power_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, curves=None, rating=None, stage_capacities_w=None, stage_eirs=None, stage_shrs=None, speed_control_mode=None, plf_cd=None, secondary_pf=None))]
+    #[pyo3(signature = (name, autosize=true, capacity_w=None, seer=None, zone_id=None, shr=None, fan_power_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, curves=None, rating=None, stage_capacities_w=None, stage_eirs=None, stage_shrs=None, speed_control_mode=None, plf_cd=None, secondary_pf=None, electrical_bus_id=None))]
     // PyO3 #[new] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -1570,6 +1610,7 @@ impl PyMSHPCooler {
         speed_control_mode: Option<String>,
         plf_cd: Option<f64>,
         secondary_pf: Option<&Bound<'_, PyAny>>,
+        electrical_bus_id: Option<u16>,
     ) -> PyResult<Self> {
         if !autosize && capacity_w.is_none() && stage_capacities_w.is_none() {
             return Err(PyValueError::new_err(
@@ -1601,6 +1642,7 @@ impl PyMSHPCooler {
         reject_rating_conflict("MSHPCooler", &dx.rating, &[("seer", seer.is_some())])?;
         let secondary_pf = parse_secondary_pf("MSHPCooler", secondary_pf, SecondaryMotor::FanOnly)?;
         Ok(Self {
+            electrical_bus_id,
             name,
             autosize,
             capacity_w,
@@ -1672,6 +1714,11 @@ impl PyMSHPCooler {
 pub struct PyMSHPHeater {
     #[pyo3(get)]
     pub name: String,
+    /// The electrical bus this equipment is wired to. `None` (the default)
+    /// is the main utility service bus; a non-main id places the equipment
+    /// behind that sub-bus.
+    #[pyo3(get)]
+    pub electrical_bus_id: Option<u16>,
     #[pyo3(get)]
     pub autosize: bool,
     #[pyo3(get)]
@@ -1703,7 +1750,7 @@ pub struct PyMSHPHeater {
 #[pymethods]
 impl PyMSHPHeater {
     #[new]
-    #[pyo3(signature = (name, autosize=true, capacity_w=None, hspf=None, zone_id=None, backup_capacity_w=None, backup_fuel=None, fan_power_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, curves=None, rating=None, stage_capacities_w=None, stage_eirs=None, speed_control_mode=None, min_compressor_fraction=None, secondary_pf=None))]
+    #[pyo3(signature = (name, autosize=true, capacity_w=None, hspf=None, zone_id=None, backup_capacity_w=None, backup_fuel=None, fan_power_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, curves=None, rating=None, stage_capacities_w=None, stage_eirs=None, speed_control_mode=None, min_compressor_fraction=None, secondary_pf=None, electrical_bus_id=None))]
     // PyO3 #[new] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -1725,6 +1772,7 @@ impl PyMSHPHeater {
         speed_control_mode: Option<String>,
         min_compressor_fraction: Option<f64>,
         secondary_pf: Option<&Bound<'_, PyAny>>,
+        electrical_bus_id: Option<u16>,
     ) -> PyResult<Self> {
         if !autosize && capacity_w.is_none() && stage_capacities_w.is_none() {
             return Err(PyValueError::new_err(
@@ -1757,6 +1805,7 @@ impl PyMSHPHeater {
         reject_rating_conflict("MSHPHeater", &dx.rating, &[("hspf", hspf.is_some())])?;
         let secondary_pf = parse_secondary_pf("MSHPHeater", secondary_pf, SecondaryMotor::FanOnly)?;
         Ok(Self {
+            electrical_bus_id,
             name,
             autosize,
             capacity_w,
@@ -1865,6 +1914,11 @@ pub fn mshp_heater_spec_from_py(hp: &PyMSHPHeater) -> PyResult<EquipmentSpec> {
 pub struct PyElectricBaseboard {
     #[pyo3(get)]
     pub name: String,
+    /// The electrical bus this equipment is wired to. `None` (the default)
+    /// is the main utility service bus; a non-main id places the equipment
+    /// behind that sub-bus.
+    #[pyo3(get)]
+    pub electrical_bus_id: Option<u16>,
     #[pyo3(get)]
     pub autosize: bool,
     #[pyo3(get)]
@@ -1884,7 +1938,7 @@ pub struct PyElectricBaseboard {
 #[pymethods]
 impl PyElectricBaseboard {
     #[new]
-    #[pyo3(signature = (name, autosize=true, capacity_w=None, eir=None, zone_id=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None))]
+    #[pyo3(signature = (name, autosize=true, capacity_w=None, eir=None, zone_id=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, electrical_bus_id=None))]
     // PyO3 #[new] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -1896,6 +1950,7 @@ impl PyElectricBaseboard {
         heating_setpoint_c: Option<f64>,
         cooling_setpoint_c: Option<f64>,
         oversizing_factor: Option<f64>,
+        electrical_bus_id: Option<u16>,
     ) -> PyResult<Self> {
         if !autosize && capacity_w.is_none() {
             return Err(PyValueError::new_err(
@@ -1917,6 +1972,7 @@ impl PyElectricBaseboard {
             ));
         }
         Ok(Self {
+            electrical_bus_id,
             name,
             autosize,
             capacity_w,
@@ -1990,6 +2046,11 @@ pub fn baseboard_spec_from_py(bb: &PyElectricBaseboard) -> PyResult<EquipmentSpe
 pub struct PyIdealHVAC {
     #[pyo3(get)]
     pub name: String,
+    /// The electrical bus this equipment is wired to. `None` (the default)
+    /// is the main utility service bus; a non-main id places the equipment
+    /// behind that sub-bus.
+    #[pyo3(get)]
+    pub electrical_bus_id: Option<u16>,
     #[pyo3(get)]
     pub autosize: bool,
     #[pyo3(get)]
@@ -2011,7 +2072,7 @@ pub struct PyIdealHVAC {
 #[pymethods]
 impl PyIdealHVAC {
     #[new]
-    #[pyo3(signature = (name, autosize=false, zone_id=None, heating_capacity_w=None, cooling_capacity_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, deadband_c=None, oversizing_factor=None))]
+    #[pyo3(signature = (name, autosize=false, zone_id=None, heating_capacity_w=None, cooling_capacity_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, deadband_c=None, oversizing_factor=None, electrical_bus_id=None))]
     // PyO3 #[new] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -2024,6 +2085,7 @@ impl PyIdealHVAC {
         cooling_setpoint_c: Option<f64>,
         deadband_c: Option<f64>,
         oversizing_factor: Option<f64>,
+        electrical_bus_id: Option<u16>,
     ) -> PyResult<Self> {
         if !autosize && heating_capacity_w.is_none() && cooling_capacity_w.is_none() {
             return Err(PyValueError::new_err(
@@ -2031,6 +2093,7 @@ impl PyIdealHVAC {
             ));
         }
         Ok(Self {
+            electrical_bus_id,
             name,
             autosize,
             zone_id,
@@ -2104,6 +2167,11 @@ pub fn ideal_hvac_spec_from_py(ih: &PyIdealHVAC) -> PyResult<EquipmentSpec> {
 pub struct PyGasBoiler {
     #[pyo3(get)]
     pub name: String,
+    /// The electrical bus this equipment is wired to. `None` (the default)
+    /// is the main utility service bus; a non-main id places the equipment
+    /// behind that sub-bus.
+    #[pyo3(get)]
+    pub electrical_bus_id: Option<u16>,
     #[pyo3(get)]
     pub autosize: bool,
     #[pyo3(get)]
@@ -2123,7 +2191,7 @@ pub struct PyGasBoiler {
 #[pymethods]
 impl PyGasBoiler {
     #[new]
-    #[pyo3(signature = (name, autosize=true, capacity_w=None, afue=None, zone_id=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None))]
+    #[pyo3(signature = (name, autosize=true, capacity_w=None, afue=None, zone_id=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, electrical_bus_id=None))]
     // PyO3 #[new] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -2135,6 +2203,7 @@ impl PyGasBoiler {
         heating_setpoint_c: Option<f64>,
         cooling_setpoint_c: Option<f64>,
         oversizing_factor: Option<f64>,
+        electrical_bus_id: Option<u16>,
     ) -> PyResult<Self> {
         if !autosize && capacity_w.is_none() {
             return Err(PyValueError::new_err(
@@ -2156,6 +2225,7 @@ impl PyGasBoiler {
             ));
         }
         Ok(Self {
+            electrical_bus_id,
             name,
             autosize,
             capacity_w,
@@ -2221,6 +2291,11 @@ pub fn gas_boiler_spec_from_py(gb: &PyGasBoiler) -> PyResult<EquipmentSpec> {
 pub struct PyElectricBoiler {
     #[pyo3(get)]
     pub name: String,
+    /// The electrical bus this equipment is wired to. `None` (the default)
+    /// is the main utility service bus; a non-main id places the equipment
+    /// behind that sub-bus.
+    #[pyo3(get)]
+    pub electrical_bus_id: Option<u16>,
     #[pyo3(get)]
     pub autosize: bool,
     #[pyo3(get)]
@@ -2242,7 +2317,7 @@ pub struct PyElectricBoiler {
 #[pymethods]
 impl PyElectricBoiler {
     #[new]
-    #[pyo3(signature = (name, autosize=true, capacity_w=None, eir=None, zone_id=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, secondary_pf=None))]
+    #[pyo3(signature = (name, autosize=true, capacity_w=None, eir=None, zone_id=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, secondary_pf=None, electrical_bus_id=None))]
     // PyO3 #[new] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -2255,6 +2330,7 @@ impl PyElectricBoiler {
         cooling_setpoint_c: Option<f64>,
         oversizing_factor: Option<f64>,
         secondary_pf: Option<&Bound<'_, PyAny>>,
+        electrical_bus_id: Option<u16>,
     ) -> PyResult<Self> {
         if !autosize && capacity_w.is_none() {
             return Err(PyValueError::new_err(
@@ -2278,6 +2354,7 @@ impl PyElectricBoiler {
         let secondary_pf =
             parse_secondary_pf("ElectricBoiler", secondary_pf, SecondaryMotor::PumpOnly)?;
         Ok(Self {
+            electrical_bus_id,
             name,
             autosize,
             capacity_w,
@@ -2359,6 +2436,11 @@ pub fn electric_boiler_spec_from_py(eb: &PyElectricBoiler) -> PyResult<Equipment
 pub struct PyElectricFurnace {
     #[pyo3(get)]
     pub name: String,
+    /// The electrical bus this equipment is wired to. `None` (the default)
+    /// is the main utility service bus; a non-main id places the equipment
+    /// behind that sub-bus.
+    #[pyo3(get)]
+    pub electrical_bus_id: Option<u16>,
     #[pyo3(get)]
     pub autosize: bool,
     #[pyo3(get)]
@@ -2382,7 +2464,7 @@ pub struct PyElectricFurnace {
 #[pymethods]
 impl PyElectricFurnace {
     #[new]
-    #[pyo3(signature = (name, autosize=true, capacity_w=None, eir=None, zone_id=None, fan_power_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, secondary_pf=None))]
+    #[pyo3(signature = (name, autosize=true, capacity_w=None, eir=None, zone_id=None, fan_power_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, secondary_pf=None, electrical_bus_id=None))]
     // PyO3 #[new] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -2396,6 +2478,7 @@ impl PyElectricFurnace {
         cooling_setpoint_c: Option<f64>,
         oversizing_factor: Option<f64>,
         secondary_pf: Option<&Bound<'_, PyAny>>,
+        electrical_bus_id: Option<u16>,
     ) -> PyResult<Self> {
         if !autosize && capacity_w.is_none() {
             return Err(PyValueError::new_err(
@@ -2419,6 +2502,7 @@ impl PyElectricFurnace {
         let secondary_pf =
             parse_secondary_pf("ElectricFurnace", secondary_pf, SecondaryMotor::FanOnly)?;
         Ok(Self {
+            electrical_bus_id,
             name,
             autosize,
             capacity_w,
@@ -2519,6 +2603,7 @@ mod tests {
             oversizing_factor: None,
             dx: dx.clone(),
             secondary_pf: None,
+            electrical_bus_id: None,
         };
         let mut specs = vec![(ac_spec_from_py(&ac).expect("AC spec"), "eir")];
         for is_mini_split in [false, true] {

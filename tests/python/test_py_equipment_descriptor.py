@@ -257,3 +257,17 @@ class TestIdField:
             "descriptor ids must be unique so EquipmentId-keyed lookups "
             f"address the right equipment, got {ids}"
         )
+
+
+class TestEquipmentBusWiring:
+    def test_each_equipment_reports_its_resolved_bus(self, dwelling):
+        # Every runtime equipment carries the bus its electrical port is
+        # wired to; 0 is the main utility service bus.
+        equipment = dwelling.equipment()
+        assert equipment, "fixture must assemble equipment"
+        for eq in equipment:
+            assert isinstance(eq.electrical_bus_id, int), eq.name
+            assert eq.electrical_bus_id >= 0, eq.name
+        assert all(eq.electrical_bus_id == 0 for eq in equipment), (
+            "the base fixture wires every equipment to the main bus"
+        )

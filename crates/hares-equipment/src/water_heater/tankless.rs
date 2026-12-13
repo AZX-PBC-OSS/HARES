@@ -5,11 +5,12 @@ use std::borrow::Cow;
 use std::time::Duration;
 
 use hares_types::{
-    ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput, CorePerformance,
-    CoreState, DRLevel, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor, EquipmentId,
-    ExecutionStage, FluidType, FuelPower, FuelType, HaresError, OperatingMode, PortContribution,
-    PortDeclaration, PortSlots, ScheduleSource, ScheduleSourceState, Telemetry, TelemetryField,
-    TelemetrySlotCache, demand_response_command, telemetry_keys as tk,
+    BusAvailability, ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput,
+    CorePerformance, CoreState, DRLevel, ElectricPower, EndUse, EnvironmentState,
+    EquipmentDescriptor, EquipmentId, ExecutionStage, FluidType, FuelPower, FuelType, HaresError,
+    OperatingMode, PortContribution, PortDeclaration, PortSlots, ScheduleSource,
+    ScheduleSourceState, Telemetry, TelemetryField, TelemetrySlotCache, demand_response_command,
+    telemetry_keys as tk,
 };
 use serde::{Deserialize, Serialize};
 
@@ -415,7 +416,9 @@ impl Equipment for TanklessWH {
     }
 
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
-        self.init_typed(config, env)
+        self.init_typed(config, env)?;
+        crate::config::stamp_electrical_bus(&mut self.ports, config)?;
+        Ok(())
     }
 
     fn update_control(&mut self, env: &EnvironmentState) -> OperatingMode {
@@ -426,7 +429,8 @@ impl Equipment for TanklessWH {
         // water was still heated to setpoint. Gas-fired units keep firing
         // (fuel-side heat is unaffected); their electric ignition-controller
         // parasitic is zeroed separately in `step`.
-        if self.fuel_type == FuelType::Electric && !env.grid.bus_energized() {
+        if self.fuel_type == FuelType::Electric && !env.grid.bus_energized(self.electrical_bus_id())
+        {
             return OperatingMode::Off;
         }
 
@@ -536,6 +540,21 @@ impl Equipment for TanklessWH {
         let fuel_input_w = thermal_output_w / self.efficiency_factor;
         let mut fuel_w_for_core = None;
         let mut parasitic_electric_w_reported = 0.0_f64;
+        // An immediate island transfer energizes the bus for only part of
+        // the outage's first step: the electric element and the gas unit's
+        // ignition parasitic run for the energized fraction. The gas-side
+        // heat is not electric-dependent and is unaffected.
+        let availability = BusAvailability::of(&env.grid, self.electrical_bus_id());
+        let full_fuel_input_w = fuel_input_w;
+        let (thermal_output_w, fuel_input_w) = if self.fuel_type == FuelType::Electric {
+            (
+                availability.served(thermal_output_w),
+                availability.served(fuel_input_w),
+            )
+        } else {
+            (thermal_output_w, fuel_input_w)
+        };
+        let switchover_unserved_w;
         let (electric_w_for_core, reactive_var_for_core) = if self.fuel_type == FuelType::Electric {
             // Grid outage is gated at the root in `update_control` (electric
             // units are forced Off on a de-energized bus, making fuel_input_w zero),
@@ -546,17 +565,24 @@ impl Equipment for TanklessWH {
             // at every voltage: the uniform evaluation keeps the contract
             // total across the fleet). Q from the already-computed real
             // power.
-            let electric_w =
-                fuel_input_w * self.zip.deep_sag_real_multiplier(env.grid.bus_voltage_pu());
+            let electric_w = full_fuel_input_w
+                * self
+                    .zip
+                    .deep_sag_real_multiplier(env.grid.bus_voltage_pu(self.electrical_bus_id()));
             let reactive_var = self.zip.reactive_var_cached(
                 &self.zip_pf_cache,
                 electric_w,
-                env.grid.bus_voltage_pu(),
+                env.grid.bus_voltage_pu(self.electrical_bus_id()),
             );
+            switchover_unserved_w = availability.unserved(electric_w);
+            let electric_w = availability.served(electric_w);
+            let reactive_var = availability.served(reactive_var);
             if electric_w > 0.0 || reactive_var != 0.0 {
                 ports.accumulate(&PortContribution::Electrical {
                     active_power_w: electric_w,
                     reactive_power_var: reactive_var,
+                    bus_id: self.electrical_bus_id(),
+                    switchover_unserved_w,
                 })?;
             }
             ((electric_w).max(0.0), reactive_var)
@@ -576,7 +602,7 @@ impl Equipment for TanklessWH {
             // bedroom-indexed standby parasitic (ochre/utils/hpxml.py:1188-1190)
             // or a configured override.
             // Grid outage guard and Rule R1 Q as above.
-            let parasitic_w = if !env.grid.bus_energized() {
+            let parasitic_w = if !env.grid.bus_energized(self.electrical_bus_id()) {
                 0.0
             } else {
                 self.parasitic_power_w
@@ -584,11 +610,16 @@ impl Equipment for TanklessWH {
             let parasitic_var = self.zip.reactive_var_cached(
                 &self.zip_pf_cache,
                 parasitic_w,
-                env.grid.bus_voltage_pu(),
+                env.grid.bus_voltage_pu(self.electrical_bus_id()),
             );
+            switchover_unserved_w = availability.unserved(parasitic_w);
+            let parasitic_w = availability.served(parasitic_w);
+            let parasitic_var = availability.served(parasitic_var);
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: parasitic_w,
                 reactive_power_var: parasitic_var,
+                bus_id: self.electrical_bus_id(),
+                switchover_unserved_w,
             })?;
             parasitic_electric_w_reported = parasitic_w.max(0.0);
             ((parasitic_w).max(0.0), parasitic_var)
@@ -1032,6 +1063,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -1275,6 +1308,59 @@ mod tests {
             eq.telemetry().get(tk::OUTLET_TEMP_C),
             Some(50.0),
             "within capacity, restored unit delivers setpoint temperature"
+        );
+    }
+
+    #[test]
+    fn partial_bus_availability_scales_electric_heat_and_input_together() {
+        let mut typed = typed_config();
+        typed.fuel_type = FuelType::Electric;
+        typed.energy_factor = Some(0.95);
+        let config = config_from_typed(typed);
+        let run = |state: &EnvironmentState| {
+            let mut eq = TanklessWH::new(config.clone());
+            eq.init(&config, state).unwrap();
+            let mut ports = PortSlots::from_declarations(eq.ports());
+            eq.step(state, Duration::from_secs(60), &mut ports).unwrap();
+            (eq, ports)
+        };
+
+        let full = run(&env());
+        let mut transfer_env = env();
+        transfer_env.grid.voltage_pu = 0.0;
+        transfer_env.grid.island_bus_voltage_pu = Some(1.0);
+        transfer_env.grid.main_energized_fraction = 0.5;
+        let partial = run(&transfer_env);
+
+        let full_thermal = full.0.telemetry().get(tk::THERMAL_OUTPUT_W).unwrap();
+        let full_input = full.0.telemetry().get(tk::FUEL_INPUT_W).unwrap();
+        assert!(full_thermal > 0.0 && full_input > 0.0);
+        for (actual, expected, quantity) in [
+            (
+                partial.0.telemetry().get(tk::THERMAL_OUTPUT_W).unwrap(),
+                full_thermal * 0.5,
+                "thermal output",
+            ),
+            (
+                partial.0.telemetry().get(tk::FUEL_INPUT_W).unwrap(),
+                full_input * 0.5,
+                "electric input",
+            ),
+            (
+                partial.1.electrical.load_power_w,
+                full.1.electrical.load_power_w * 0.5,
+                "port draw",
+            ),
+        ] {
+            assert!(
+                (actual - expected).abs() < 1e-9 * expected.abs().max(1.0),
+                "{quantity} must follow the energized fraction: expected {expected}, got {actual}"
+            );
+        }
+        let expected_unserved = full.1.electrical.load_power_w - partial.1.electrical.load_power_w;
+        assert!(
+            (partial.1.electrical.switchover_unserved_w - expected_unserved).abs() < 1e-9,
+            "the unserved sideband must close the electrical split"
         );
     }
 

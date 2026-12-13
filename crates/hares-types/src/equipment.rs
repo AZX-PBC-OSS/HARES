@@ -4051,6 +4051,7 @@ mod tests {
                 load_power_w: load_w,
                 generation_power_w: generation_w,
                 reactive_power_var: reactive_var,
+                switchover_unserved_w: 0.0,
                 electrical_contribution_count: 0,
             }
         }
@@ -4060,6 +4061,7 @@ mod tests {
                 load_power_w: load_w,
                 generation_power_w: generation_w,
                 reactive_power_var: reactive_var,
+                switchover_unserved_w: 0.0,
             }
         }
     }
@@ -4092,6 +4094,19 @@ mod tests {
         let pre = accumulator(500.0, 0.0, 0.2);
         let post = accumulator(500.0, -3000.0, 0.2 - 0.5);
         assert!(validate_port_core_electrical_consistency(&desc, &co, pre, &post).is_ok());
+    }
+
+    #[test]
+    fn port_core_consistency_excludes_switchover_unserved_power() {
+        let desc = consistency_test_descriptor("Transfer Load");
+        let co = electric_core_output(ElectricPower::Consumption(1500.0), Some(0.0));
+        let pre = accumulator(0.0, 0.0, 0.0);
+        let mut post = accumulator(1500.0, 0.0, 0.0);
+        post.switchover_unserved_w = 30.0;
+        assert!(
+            validate_port_core_electrical_consistency(&desc, &co, pre, &post).is_ok(),
+            "unserved transfer power is not a served port/core contribution"
+        );
     }
 
     #[test]

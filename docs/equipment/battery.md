@@ -112,16 +112,29 @@ so the fade and the derate each apply exactly once.
 
 ### Declaring a Control
 
-An HPXML battery must have a declared control: HPXML has no
+A non-bypass HPXML battery must have a declared control: HPXML has no
 battery-control element, and OCHRE resolves a battery's control per step
 from a control signal or its schedule (`Equipment/Generator.py:27`,
-`Equipment/Battery.py:205`), never from HPXML. A battery built without a
-declared control would silently take the `Manual` default, seed no
+`Equipment/Battery.py:205`), never from HPXML. A non-bypass battery built
+without a declared control would silently take the `Manual` default, seed no
 management actor, and idle for the whole run while looking configured, so
 dwelling assembly fails with a construction error naming the battery and
 the input document when neither route below declares one.
 
-The two ways to declare a control:
+An inline bypass UPS (`bypass_mode = true`) is the exception: its control
+may be omitted or `Manual`, while automatic `bms_mode` values and automatic
+external `BatteryManagement` actors are rejected. Its live-input path must
+remain pass-through rather than discharging the pack under an automatic
+controller. While bypass is active (live AC input), manual charge-direction
+commands are honored: a non-negative `PowerSetpoint` acts as an upper bound on
+bypass recharge power (including `0.0 W` to pause recharge), and a
+charge-direction `SOCTarget` (`target_soc >= soc`) sets the effective SOC
+ceiling so recharge stops at `target_soc` rather than charging past it to
+`soc_target_max`. Discharge-direction commands (a negative `PowerSetpoint` or
+a `SOCTarget` below current SOC) fail closed with a control error while bypass
+is active.
+
+The two ways to declare a non-bypass control:
 
 1. **The battery override's `bms_mode`**, on the dwelling config's
    equipment override map (`overrides={"Battery": {"bms_mode": ...}}` in
@@ -262,6 +275,11 @@ It also declares the internal DC-bus channels `dc_available_kw`,
 `battery_to_grid_kw` and `grid_to_battery_kw`. The battery's own `cell_temp_c`
 is never overwritten with the PV module temperature.
 
+A bypass UPS (`bypass_mode = true`) additionally declares `bypass_active`
+(0/1) and `pass_through_power_kw` (W, the downstream load it passes through
+this step, zero while islanded). A non-bypass battery registers neither, so
+the channels never appear on a legacy battery.
+
 ## Grid Outage Behaviour
 
 The battery is the canonical island source: when the utility voltage is 0.0
@@ -273,11 +291,23 @@ home bus at nominal and serves the loads
 empty/cold/disconnected) charging, standby electronics, the cell heater, and
 vars are all gated.
 
+The declared `island_transfer` controls how the inverter transfers onto the
+island: `StepLag` (the default) keeps the documented one-step formation lag,
+while `Immediate { switchover_ms }` forms the island on the outage's first
+step after the declared delay, energizing the backed buses for
+`1 - switchover_ms / dt` of that step. The delay must be finite, non-negative,
+and complete within one timestep, checked fail-closed at dwelling assembly.
+
 While **islanded** (utility out, bus energized) charging is clamped to the
-visible on-site generation surplus — there is no grid to import from, so an
+visible on-site generation surplus: there is no grid to import from, so an
 explicit `PowerSetpoint` charge command beyond the PV/generator surplus is
 curtailed to that surplus; self-consumption charging is unaffected (it
-already charges only from surplus). Discharge is never clamped by the island
+already charges only from surplus). An inline bypass UPS (`bypass_mode = true`)
+is the exception: while its AC input bus is energized it passes its
+downstream load through with no pack discharge, and its outage recharge is
+bounded by the upstream island source's measured capability as well as the
+on-site generation surplus, so a whole-home source can supply it in the same
+step. Discharge is never clamped by the island
 state: downstream (thermal-stage) loads step after the battery, and any
 residual island imbalance is reported as `island_unserved_w` /
 `island_excess_w` in `DwellingTelemetry`. See

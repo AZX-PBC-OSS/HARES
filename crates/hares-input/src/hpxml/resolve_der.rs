@@ -7,7 +7,7 @@ use hares_equipment::ev::parse_charging_level;
 use hares_equipment::{
     BatteryConfig, EV_AC_MAX_CHARGING_POWER_W, EvConfig, GeneratorConfig, PvConfig,
 };
-use hares_types::{FuelType, Warning, parse_trimmed_f64};
+use hares_types::{FuelType, IslandTransfer, Warning, parse_trimmed_f64};
 
 use super::HpxmlError;
 use super::building::XmlNode;
@@ -203,6 +203,7 @@ pub(super) fn resolve_batteries(
             "nominal energy capacity (kWh) is required to size the pack; no silent default permitted",
         )?;
         let cfg = BatteryConfig {
+            backed_buses: None,
             equipment_id: None,
             zone_id: None,
             capacity_j,
@@ -243,6 +244,11 @@ pub(super) fn resolve_batteries(
             grid_forming: None,
             min_dwell_steps: 0,
             der_1547: None,
+            bypass_mode: false,
+            pass_through_limit_w: None,
+            bypass_efficiency: None,
+            bypass_charge_limit_w: None,
+            island_transfer: IslandTransfer::StepLag,
         };
         let mut spec = build_typed_spec("Battery".to_string(), FuelType::Electric, cfg, defaults)?;
         spec.system_id = battery_id_opt;

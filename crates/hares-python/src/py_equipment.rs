@@ -6,8 +6,9 @@ use hares_equipment::ndinterp::ExtrapolationStrategy;
 use hares_equipment::ndinterp::RegularGridInterpolator;
 use hares_equipment::{OcvTable, UNegTable};
 use hares_types::{
-    CoreOutput as RustCoreOutput, ElectricPower, EquipmentDescriptor as RustEquipmentDescriptor,
-    FuelType, OperatingMode, Telemetry as RustTelemetry, TelemetryField as RustTelemetryField,
+    BusId, CoreOutput as RustCoreOutput, ElectricPower,
+    EquipmentDescriptor as RustEquipmentDescriptor, FuelType, IslandTransfer, OperatingMode,
+    Telemetry as RustTelemetry, TelemetryField as RustTelemetryField,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -15,7 +16,7 @@ use pyo3::types::{PyDict, PyList};
 
 use crate::py_enums::{
     PyBatteryChemistry, PyBatteryProductId, PyChargingLevel, PyEvArchetypeId, PyEvConnectionState,
-    PyEvDriverMode, PyVehicleId,
+    PyEvDriverMode, PyIslandTransfer, PyVehicleId,
 };
 
 /// Extract a `RegularGridInterpolator` from a Python dict with numpy arrays or an NPZ path.
@@ -277,6 +278,36 @@ pub struct PyBattery {
     /// The declared grid-export rule, canonicalized to text (e.g.
     /// `"SolarOnly"`, `"Unrestricted"`, `"Disabled"`).
     pub grid_export_rule: Option<String>,
+    /// The electrical bus this battery is wired to. `None` (the default) is
+    /// the main utility service bus; a non-main id places the battery behind
+    /// that sub-bus.
+    #[pyo3(get)]
+    pub electrical_bus_id: Option<u16>,
+    /// The buses this battery's inverter backs during an outage, or `None`
+    /// for a whole-home source that backs every declared bus. A non-empty
+    /// list names one output component (all main or all non-main).
+    #[pyo3(get)]
+    pub backed_buses: Option<Vec<u16>>,
+    /// Whether this battery is an inline UPS in bypass mode: its downstream
+    /// backed loads pass through while its input is live, and it islands its
+    /// backed buses on stored energy when the input is lost.
+    #[pyo3(get)]
+    pub bypass_mode: bool,
+    /// The continuous active-power rating of the UPS bypass path `[W]`. A
+    /// downstream load above it fails the step closed. `None` leaves the
+    /// pass-through unbounded.
+    #[pyo3(get)]
+    pub pass_through_limit_w: Option<f64>,
+    /// The one-way efficiency of the UPS bypass path, in `(0, 1]`. `None`
+    /// models an ideal switch (zero pass-through loss).
+    #[pyo3(get)]
+    pub bypass_efficiency: Option<f64>,
+    /// The maximum utility AC recharge power while in bypass `[W]`. `None`
+    /// recharges up to `max_charge_w`; `Some(0.0)` disables AC recharge.
+    #[pyo3(get)]
+    pub bypass_charge_limit_w: Option<f64>,
+    /// How the inverter transfers onto an island when the utility drops.
+    pub island_transfer: IslandTransfer,
 }
 
 impl PyBattery {
@@ -284,6 +315,10 @@ impl PyBattery {
     /// and dwelling attachment so both boundaries enforce identical invariants.
     pub(crate) fn to_battery_config(&self) -> hares_equipment::BatteryConfig {
         hares_equipment::BatteryConfig {
+            backed_buses: self
+                .backed_buses
+                .as_ref()
+                .map(|buses| buses.iter().copied().map(BusId).collect::<Vec<BusId>>()),
             equipment_id: None,
             zone_id: None,
             capacity_j: self.capacity_j,
@@ -328,6 +363,11 @@ impl PyBattery {
             grid_forming: self.grid_forming,
             min_dwell_steps: 0,
             der_1547: self.der_1547.clone(),
+            bypass_mode: self.bypass_mode,
+            pass_through_limit_w: self.pass_through_limit_w,
+            bypass_efficiency: self.bypass_efficiency,
+            bypass_charge_limit_w: self.bypass_charge_limit_w,
+            island_transfer: self.island_transfer,
         }
     }
 
@@ -370,276 +410,47 @@ impl PyBattery {
             grid_forming: None,
             bms_mode: None,
             grid_export_rule: None,
+            electrical_bus_id: None,
+            backed_buses: None,
+            bypass_mode: false,
+            pass_through_limit_w: None,
+            bypass_efficiency: None,
+            bypass_charge_limit_w: None,
+            island_transfer: IslandTransfer::StepLag,
         }
     }
-}
 
-#[pymethods]
-impl PyBattery {
-    #[new]
-    #[pyo3(signature = (
-        name,
-        *,
-        capacity_j,
-        max_charge_w=None,
-        max_discharge_w=None,
-        chemistry=None,
-        initial_soc=None,
-        min_soc=None,
-        max_soc=None,
-        inverter_efficiency=None,
-        charge_efficiency=None,
-        discharge_efficiency=None,
-        power_factor=None,
-        inverter_capacity_va=None,
-        self_discharge_pct_per_day=None,
-        standby_power_w=None,
-        import_limit_w=None,
-        export_limit_w=None,
-        n_series=None,
-        n_parallel=None,
-        cell_resistance_ohm=None,
-        heater_power_w=None,
-        heater_threshold_c=None,
-        min_charge_temp_c=None,
-        full_power_temp_c=None,
-        cell_thermal_mass_j_per_k=None,
-        cell_ua_w_per_k=None,
-        charging_curve_lut=None,
-        ocv_table=None,
-        uneg_table=None,
-        der_1547=None,
-        dc_pv=None,
-        inverter_ac_limit_w=None,
-        dc_dc_efficiency=None,
-        grid_forming=None,
-        bms_mode=None,
-        grid_export_rule=None,
-        **unexpected,
-    ))]
-    // PyO3 #[new] constructor must match the Python API parameter list.
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        py: Python<'_>,
-        name: String,
-        capacity_j: f64,
-        max_charge_w: Option<f64>,
-        max_discharge_w: Option<f64>,
-        chemistry: Option<PyBatteryChemistry>,
-        initial_soc: Option<f64>,
-        min_soc: Option<f64>,
-        max_soc: Option<f64>,
-        inverter_efficiency: Option<f64>,
-        charge_efficiency: Option<f64>,
-        discharge_efficiency: Option<f64>,
-        power_factor: Option<f64>,
-        inverter_capacity_va: Option<f64>,
-        self_discharge_pct_per_day: Option<f64>,
-        standby_power_w: Option<f64>,
-        import_limit_w: Option<f64>,
-        export_limit_w: Option<f64>,
-        n_series: Option<u32>,
-        n_parallel: Option<u32>,
-        cell_resistance_ohm: Option<f64>,
-        heater_power_w: Option<f64>,
-        heater_threshold_c: Option<f64>,
-        min_charge_temp_c: Option<f64>,
-        full_power_temp_c: Option<f64>,
-        cell_thermal_mass_j_per_k: Option<f64>,
-        cell_ua_w_per_k: Option<f64>,
-        charging_curve_lut: Option<&Bound<'_, PyAny>>,
-        ocv_table: Option<&Bound<'_, PyAny>>,
-        uneg_table: Option<&Bound<'_, PyAny>>,
-        der_1547: Option<&Bound<'_, PyAny>>,
-        dc_pv: Option<&Bound<'_, PyAny>>,
-        inverter_ac_limit_w: Option<f64>,
-        dc_dc_efficiency: Option<f64>,
-        grid_forming: Option<bool>,
-        bms_mode: Option<&Bound<'_, PyAny>>,
-        grid_export_rule: Option<&Bound<'_, PyAny>>,
-        unexpected: Option<&Bound<'_, PyDict>>,
-    ) -> PyResult<Self> {
-        crate::utils::check_equipment_unexpected_kwargs("Battery", "BatteryConfig", unexpected)?;
-        // The nested DC-coupled block crosses the Python->JSON boundary with
-        // standalone `PvSoilingConfig` normalization so users can pass either
-        // the user-facing `PvSoilingConfig` spelling or SI `SoilingConfig`
-        // keys; all hybrid and battery invariants are enforced once via
-        // `BatteryConfig::validate` below.
-        let dc_pv = dc_pv.map(dc_pv_from_py).transpose()?;
-        let bms_mode = bms_mode
-            .map(|obj| battery_control_text(obj, "bms_mode", true))
-            .transpose()?;
-        let grid_export_rule = grid_export_rule
-            .map(|obj| battery_control_text(obj, "grid_export_rule", false))
-            .transpose()?;
-        let der_1547 = match der_1547 {
-            Some(obj) => {
-                let value = crate::utils::python_to_json_value(obj)?;
-                Some(
-                    serde_json::from_value::<hares_equipment::Der1547Settings>(value)
-                        .map_err(crate::py_dwelling::to_py_err_display)?,
-                )
-            }
-            None => None,
-        };
-        let lut = match charging_curve_lut {
-            Some(obj) => Some(extract_charging_lut(py, obj)?),
-            None => None,
-        };
-        let ocv = match ocv_table {
-            Some(obj) => Some(extract_ocv_table(py, obj)?),
-            None => None,
-        };
-        let u_neg = match uneg_table {
-            Some(obj) => Some(extract_u_neg_table(py, obj)?),
-            None => None,
-        };
-        let battery = Self {
-            der_1547,
-            dc_pv,
-            inverter_ac_limit_w,
-            dc_dc_efficiency,
-            grid_forming,
-            bms_mode,
-            grid_export_rule,
-            name,
-            capacity_j,
-            max_charge_w,
-            max_discharge_w,
-            chemistry,
-            initial_soc,
-            min_soc,
-            max_soc,
-            inverter_efficiency,
-            charge_efficiency,
-            discharge_efficiency,
-            power_factor,
-            inverter_capacity_va,
-            self_discharge_pct_per_day,
-            standby_power_w,
-            import_limit_w,
-            export_limit_w,
-            n_series,
-            n_parallel,
-            cell_resistance_ohm,
-            heater_power_w,
-            heater_threshold_c,
-            min_charge_temp_c,
-            full_power_temp_c,
-            cell_thermal_mass_j_per_k,
-            cell_ua_w_per_k,
-            charging_curve_lut: lut,
-            ocv_table: ocv,
-            u_neg_table: u_neg,
-        };
+    /// Builds a catalog preset with explicit sub-bus / inline-UPS wiring and
+    /// validates the combined config at construction, so a factory cannot
+    /// return an invalid combination (for example `pass_through_limit_w`
+    /// without `bypass_mode=True`).
+    fn from_spec_with_wiring(spec: &BatterySpec, wiring: BatteryWiring) -> PyResult<Self> {
+        let mut battery = Self::from_spec(spec);
+        battery.electrical_bus_id = wiring.electrical_bus_id;
+        battery.backed_buses = wiring.backed_buses;
+        battery.bypass_mode = wiring.bypass_mode;
+        battery.pass_through_limit_w = wiring.pass_through_limit_w;
+        battery.bypass_efficiency = wiring.bypass_efficiency;
+        battery.bypass_charge_limit_w = wiring.bypass_charge_limit_w;
+        battery.island_transfer = wiring
+            .island_transfer
+            .map(IslandTransfer::from)
+            .unwrap_or_default();
         battery
             .to_battery_config()
             .validate()
             .map_err(crate::py_dwelling::to_py_err_display)?;
         Ok(battery)
     }
-
-    #[staticmethod]
-    fn from_product(product_id: PyBatteryProductId) -> Self {
-        let rust_id: BatteryProductId = product_id.into();
-        Self::from_spec(rust_id.spec())
-    }
-
-    #[staticmethod]
-    fn by_product_id(id: &str) -> PyResult<Self> {
+    /// Builds a catalog preset by string id with explicit sub-bus / inline-UPS
+    /// wiring.
+    fn by_product_id_with_wiring(id: &str, wiring: BatteryWiring) -> PyResult<Self> {
         let spec = hares_equipment::battery::catalog::by_id(id)
             .ok_or_else(|| PyValueError::new_err(format!("unknown battery product: {id}")))?;
-        Ok(Self::from_spec(spec))
+        Self::from_spec_with_wiring(spec, wiring)
     }
 
-    #[staticmethod]
-    fn product_catalog() -> Vec<PyBatteryProductId> {
-        BatteryProductId::ALL
-            .iter()
-            .copied()
-            .map(PyBatteryProductId::from)
-            .collect()
-    }
-
-    #[staticmethod]
-    fn tesla_pw3() -> Self {
-        Self::from_spec(BatteryProductId::TeslaPw3.spec())
-    }
-    #[staticmethod]
-    fn tesla_pw2() -> Self {
-        Self::from_spec(BatteryProductId::TeslaPw2.spec())
-    }
-    #[staticmethod]
-    fn tesla_pw2_nca() -> Self {
-        Self::from_spec(BatteryProductId::TeslaPw2Nca.spec())
-    }
-    #[staticmethod]
-    fn tesla_pw3_x2() -> Self {
-        Self::from_spec(BatteryProductId::TeslaPw3X2.spec())
-    }
-    #[staticmethod]
-    fn enphase_iq5p() -> Self {
-        Self::from_spec(BatteryProductId::EnphaseIq5p.spec())
-    }
-    #[staticmethod]
-    fn enphase_iq5p_x2() -> Self {
-        Self::from_spec(BatteryProductId::EnphaseIq5pX2.spec())
-    }
-    #[staticmethod]
-    fn enphase_iq10c() -> Self {
-        Self::from_spec(BatteryProductId::EnphaseIq10c.spec())
-    }
-    #[staticmethod]
-    fn franklin_apower() -> Self {
-        Self::from_spec(BatteryProductId::FranklinApower.spec())
-    }
-    #[staticmethod]
-    fn franklin_apower2() -> Self {
-        Self::from_spec(BatteryProductId::FranklinApower2.spec())
-    }
-    #[staticmethod]
-    fn franklin_apower2_x2() -> Self {
-        Self::from_spec(BatteryProductId::FranklinApower2X2.spec())
-    }
-    #[staticmethod]
-    fn solaredge_home() -> Self {
-        Self::from_spec(BatteryProductId::SolaredgeHome.spec())
-    }
-    #[staticmethod]
-    fn lg_resu10h() -> Self {
-        Self::from_spec(BatteryProductId::LgResu10h.spec())
-    }
-
-    /// The nested DC-coupled PV block as its canonical SI-normalized dict
-    /// (for example user-unit soiling keys normalized to `cleaning_threshold_m`
-    /// and seconds), or `None` when the battery is AC-coupled. A fresh copy
-    /// each read.
-    #[getter]
-    fn dc_pv(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        optional_config_to_py(py, self.dc_pv.as_ref(), "dc_pv")
-    }
-
-    /// The declared BMS control as the string or dict it was built from, or
-    /// `None` when undeclared. A fresh copy each read.
-    #[getter]
-    fn bms_mode(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        self.bms_mode
-            .as_deref()
-            .map(|text| control_text_to_py(py, text))
-            .transpose()
-    }
-
-    /// The declared grid-export rule as its canonical string, or `None` when
-    /// undeclared.
-    #[getter]
-    fn grid_export_rule(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        self.grid_export_rule
-            .as_deref()
-            .map(|text| control_text_to_py(py, text))
-            .transpose()
-    }
-
-    fn __repr__(&self) -> String {
+    fn format_repr(&self) -> String {
         let mut parts = vec![
             format!("name={:?}", self.name),
             format!("capacity_j={}", self.capacity_j),
@@ -735,7 +546,364 @@ impl PyBattery {
         if let Some(v) = &self.grid_export_rule {
             parts.push(format!("grid_export_rule={v:?}"));
         }
+        if let Some(v) = self.electrical_bus_id {
+            parts.push(format!("electrical_bus_id={v}"));
+        }
+        if let Some(buses) = &self.backed_buses {
+            parts.push(format!("backed_buses={buses:?}"));
+        }
+        if self.bypass_mode {
+            parts.push("bypass_mode=True".to_string());
+        }
+        if let Some(v) = self.pass_through_limit_w {
+            parts.push(format!("pass_through_limit_w={v}"));
+        }
+        if let Some(v) = self.bypass_efficiency {
+            parts.push(format!("bypass_efficiency={v}"));
+        }
+        if let Some(v) = self.bypass_charge_limit_w {
+            parts.push(format!("bypass_charge_limit_w={v}"));
+        }
+        if let Some(switchover_ms) = self.island_transfer.switchover_ms() {
+            parts.push(format!("island_transfer={switchover_ms}"));
+        }
         format!("Battery({})", parts.join(", "))
+    }
+}
+
+/// The sub-bus and inline-UPS wiring a catalog battery factory accepts,
+/// mirroring the matching `PyBattery.__new__` keyword arguments.
+struct BatteryWiring {
+    electrical_bus_id: Option<u16>,
+    backed_buses: Option<Vec<u16>>,
+    bypass_mode: bool,
+    pass_through_limit_w: Option<f64>,
+    bypass_efficiency: Option<f64>,
+    bypass_charge_limit_w: Option<f64>,
+    island_transfer: Option<PyIslandTransfer>,
+}
+
+/// Emits the `#[pymethods]` block for [`PyBattery`], expanding all 14 catalog
+/// factories (`from_product`, `by_product_id`, and the 12 named presets) from
+/// one definition of the sub-bus and inline-UPS wiring signature.
+macro_rules! battery_product_factories {
+    (
+        factories: [
+            $(
+                $( #[$meta:meta] )*
+                fn $fn_name:ident ( $( $lead_name:ident : $lead_ty:ty ),* ) => $dispatch:expr;
+            )+
+        ],
+        methods: {
+            $( $methods:tt )*
+        }
+    ) => {
+        #[pymethods]
+        impl PyBattery {
+            $( $methods )*
+
+            $(
+                #[staticmethod]
+                #[pyo3(signature = (
+                    $( $lead_name, )*
+                    *,
+                    electrical_bus_id=None,
+                    backed_buses=None,
+                    bypass_mode=false,
+                    pass_through_limit_w=None,
+                    bypass_efficiency=None,
+                    bypass_charge_limit_w=None,
+                    island_transfer=None,
+                ))]
+                $( #[$meta] )*
+                fn $fn_name(
+                    $( $lead_name: $lead_ty, )*
+                    electrical_bus_id: Option<u16>,
+                    backed_buses: Option<Vec<u16>>,
+                    bypass_mode: bool,
+                    pass_through_limit_w: Option<f64>,
+                    bypass_efficiency: Option<f64>,
+                    bypass_charge_limit_w: Option<f64>,
+                    island_transfer: Option<PyIslandTransfer>,
+                ) -> PyResult<Self> {
+                    let wiring = BatteryWiring {
+                        electrical_bus_id,
+                        backed_buses,
+                        bypass_mode,
+                        pass_through_limit_w,
+                        bypass_efficiency,
+                        bypass_charge_limit_w,
+                        island_transfer,
+                    };
+                    ($dispatch)(wiring)
+                }
+            )+
+        }
+    };
+}
+
+battery_product_factories! {
+    factories: [
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "the factory mirrors the Python keyword wiring signature"
+        )]
+        fn from_product(product_id: PyBatteryProductId) => |wiring| {
+            let rust_id: BatteryProductId = product_id.into();
+            Self::from_spec_with_wiring(rust_id.spec(), wiring)
+        };
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "the factory mirrors the Python keyword wiring signature"
+        )]
+        fn by_product_id(id: &str) => |wiring| Self::by_product_id_with_wiring(id, wiring);
+        fn tesla_pw3() => |wiring| Self::from_spec_with_wiring(BatteryProductId::TeslaPw3.spec(), wiring);
+        fn tesla_pw2() => |wiring| Self::from_spec_with_wiring(BatteryProductId::TeslaPw2.spec(), wiring);
+        fn tesla_pw2_nca() => |wiring| Self::from_spec_with_wiring(BatteryProductId::TeslaPw2Nca.spec(), wiring);
+        fn tesla_pw3_x2() => |wiring| Self::from_spec_with_wiring(BatteryProductId::TeslaPw3X2.spec(), wiring);
+        fn enphase_iq5p() => |wiring| Self::from_spec_with_wiring(BatteryProductId::EnphaseIq5p.spec(), wiring);
+        fn enphase_iq5p_x2() => |wiring| Self::from_spec_with_wiring(BatteryProductId::EnphaseIq5pX2.spec(), wiring);
+        fn enphase_iq10c() => |wiring| Self::from_spec_with_wiring(BatteryProductId::EnphaseIq10c.spec(), wiring);
+        fn franklin_apower() => |wiring| Self::from_spec_with_wiring(BatteryProductId::FranklinApower.spec(), wiring);
+        fn franklin_apower2() => |wiring| Self::from_spec_with_wiring(BatteryProductId::FranklinApower2.spec(), wiring);
+        fn franklin_apower2_x2() => |wiring| Self::from_spec_with_wiring(BatteryProductId::FranklinApower2X2.spec(), wiring);
+        fn solaredge_home() => |wiring| Self::from_spec_with_wiring(BatteryProductId::SolaredgeHome.spec(), wiring);
+        fn lg_resu10h() => |wiring| Self::from_spec_with_wiring(BatteryProductId::LgResu10h.spec(), wiring);
+    ],
+    methods: {
+        #[new]
+        #[pyo3(signature = (
+            name,
+            *,
+            capacity_j,
+            max_charge_w=None,
+            max_discharge_w=None,
+            chemistry=None,
+            initial_soc=None,
+            min_soc=None,
+            max_soc=None,
+            inverter_efficiency=None,
+            charge_efficiency=None,
+            discharge_efficiency=None,
+            power_factor=None,
+            inverter_capacity_va=None,
+            self_discharge_pct_per_day=None,
+            standby_power_w=None,
+            import_limit_w=None,
+            export_limit_w=None,
+            n_series=None,
+            n_parallel=None,
+            cell_resistance_ohm=None,
+            heater_power_w=None,
+            heater_threshold_c=None,
+            min_charge_temp_c=None,
+            full_power_temp_c=None,
+            cell_thermal_mass_j_per_k=None,
+            cell_ua_w_per_k=None,
+            charging_curve_lut=None,
+            ocv_table=None,
+            uneg_table=None,
+            der_1547=None,
+            dc_pv=None,
+            inverter_ac_limit_w=None,
+            dc_dc_efficiency=None,
+            grid_forming=None,
+            bms_mode=None,
+            grid_export_rule=None,
+            electrical_bus_id=None,
+            backed_buses=None,
+            bypass_mode=false,
+            pass_through_limit_w=None,
+            bypass_efficiency=None,
+            bypass_charge_limit_w=None,
+            island_transfer=None,
+            **unexpected,
+        ))]
+        // PyO3 #[new] constructor must match the Python API parameter list.
+        #[allow(clippy::too_many_arguments)]
+        fn new(
+            py: Python<'_>,
+            name: String,
+            capacity_j: f64,
+            max_charge_w: Option<f64>,
+            max_discharge_w: Option<f64>,
+            chemistry: Option<PyBatteryChemistry>,
+            initial_soc: Option<f64>,
+            min_soc: Option<f64>,
+            max_soc: Option<f64>,
+            inverter_efficiency: Option<f64>,
+            charge_efficiency: Option<f64>,
+            discharge_efficiency: Option<f64>,
+            power_factor: Option<f64>,
+            inverter_capacity_va: Option<f64>,
+            self_discharge_pct_per_day: Option<f64>,
+            standby_power_w: Option<f64>,
+            import_limit_w: Option<f64>,
+            export_limit_w: Option<f64>,
+            n_series: Option<u32>,
+            n_parallel: Option<u32>,
+            cell_resistance_ohm: Option<f64>,
+            heater_power_w: Option<f64>,
+            heater_threshold_c: Option<f64>,
+            min_charge_temp_c: Option<f64>,
+            full_power_temp_c: Option<f64>,
+            cell_thermal_mass_j_per_k: Option<f64>,
+            cell_ua_w_per_k: Option<f64>,
+            charging_curve_lut: Option<&Bound<'_, PyAny>>,
+            ocv_table: Option<&Bound<'_, PyAny>>,
+            uneg_table: Option<&Bound<'_, PyAny>>,
+            der_1547: Option<&Bound<'_, PyAny>>,
+            dc_pv: Option<&Bound<'_, PyAny>>,
+            inverter_ac_limit_w: Option<f64>,
+            dc_dc_efficiency: Option<f64>,
+            grid_forming: Option<bool>,
+            bms_mode: Option<&Bound<'_, PyAny>>,
+            grid_export_rule: Option<&Bound<'_, PyAny>>,
+            electrical_bus_id: Option<u16>,
+            backed_buses: Option<Vec<u16>>,
+            bypass_mode: bool,
+            pass_through_limit_w: Option<f64>,
+            bypass_efficiency: Option<f64>,
+            bypass_charge_limit_w: Option<f64>,
+            island_transfer: Option<PyIslandTransfer>,
+            unexpected: Option<&Bound<'_, PyDict>>,
+        ) -> PyResult<Self> {
+            crate::utils::check_equipment_unexpected_kwargs("Battery", "BatteryConfig", unexpected)?;
+            // The nested DC-coupled block crosses the Python->JSON boundary with
+            // standalone `PvSoilingConfig` normalization so users can pass either
+            // the user-facing `PvSoilingConfig` spelling or SI `SoilingConfig`
+            // keys; all hybrid and battery invariants are enforced once via
+            // `BatteryConfig::validate` below.
+            let dc_pv = dc_pv.map(dc_pv_from_py).transpose()?;
+            let bms_mode = bms_mode
+                .map(|obj| battery_control_text(obj, "bms_mode", true))
+                .transpose()?;
+            let grid_export_rule = grid_export_rule
+                .map(|obj| battery_control_text(obj, "grid_export_rule", false))
+                .transpose()?;
+            let der_1547 = match der_1547 {
+                Some(obj) => {
+                    let value = crate::utils::python_to_json_value(obj)?;
+                    Some(
+                        serde_json::from_value::<hares_equipment::Der1547Settings>(value)
+                            .map_err(crate::py_dwelling::to_py_err_display)?,
+                    )
+                }
+                None => None,
+            };
+            let lut = match charging_curve_lut {
+                Some(obj) => Some(extract_charging_lut(py, obj)?),
+                None => None,
+            };
+            let ocv = match ocv_table {
+                Some(obj) => Some(extract_ocv_table(py, obj)?),
+                None => None,
+            };
+            let u_neg = match uneg_table {
+                Some(obj) => Some(extract_u_neg_table(py, obj)?),
+                None => None,
+            };
+            let battery = Self {
+                der_1547,
+                dc_pv,
+                inverter_ac_limit_w,
+                dc_dc_efficiency,
+                grid_forming,
+                bms_mode,
+                grid_export_rule,
+                electrical_bus_id,
+                backed_buses,
+                bypass_mode,
+                pass_through_limit_w,
+                bypass_efficiency,
+                bypass_charge_limit_w,
+                island_transfer: island_transfer
+                    .map(IslandTransfer::from)
+                    .unwrap_or_default(),
+                name,
+                capacity_j,
+                max_charge_w,
+                max_discharge_w,
+                chemistry,
+                initial_soc,
+                min_soc,
+                max_soc,
+                inverter_efficiency,
+                charge_efficiency,
+                discharge_efficiency,
+                power_factor,
+                inverter_capacity_va,
+                self_discharge_pct_per_day,
+                standby_power_w,
+                import_limit_w,
+                export_limit_w,
+                n_series,
+                n_parallel,
+                cell_resistance_ohm,
+                heater_power_w,
+                heater_threshold_c,
+                min_charge_temp_c,
+                full_power_temp_c,
+                cell_thermal_mass_j_per_k,
+                cell_ua_w_per_k,
+                charging_curve_lut: lut,
+                ocv_table: ocv,
+                u_neg_table: u_neg,
+            };
+            battery
+                .to_battery_config()
+                .validate()
+                .map_err(crate::py_dwelling::to_py_err_display)?;
+            Ok(battery)
+        }
+
+        #[staticmethod]
+        fn product_catalog() -> Vec<PyBatteryProductId> {
+            BatteryProductId::ALL
+                .iter()
+                .copied()
+                .map(PyBatteryProductId::from)
+                .collect()
+        }
+
+        /// The nested DC-coupled PV block as its canonical SI-normalized dict
+        /// (for example user-unit soiling keys normalized to `cleaning_threshold_m`
+        /// and seconds), or `None` when the battery is AC-coupled. A fresh copy
+        /// each read.
+        #[getter]
+        fn dc_pv(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+            optional_config_to_py(py, self.dc_pv.as_ref(), "dc_pv")
+        }
+
+        /// The declared BMS control as the string or dict it was built from, or
+        /// `None` when undeclared. A fresh copy each read.
+        #[getter]
+        fn bms_mode(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+            self.bms_mode
+                .as_deref()
+                .map(|text| control_text_to_py(py, text))
+                .transpose()
+        }
+
+        /// The declared grid-export rule as its canonical string, or `None` when
+        /// undeclared.
+        #[getter]
+        fn grid_export_rule(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+            self.grid_export_rule
+                .as_deref()
+                .map(|text| control_text_to_py(py, text))
+                .transpose()
+        }
+
+        /// How the inverter transfers onto an island when the utility drops.
+        #[getter]
+        fn island_transfer(&self) -> PyIslandTransfer {
+            PyIslandTransfer::from(self.island_transfer)
+        }
+
+        fn __repr__(&self) -> String {
+            self.format_repr()
+        }
     }
 }
 
@@ -1004,12 +1172,17 @@ pub struct PyPv {
     /// `overrides`, deserialized into the typed settings at the
     /// Python→JSON boundary. `None` leaves the layer unconfigured.
     pub der_1547: Option<hares_equipment::Der1547Settings>,
+    /// The electrical bus this array is wired to. `None` (the default) is
+    /// the main utility service bus; a non-main id places the array behind
+    /// that sub-bus.
+    #[pyo3(get)]
+    pub electrical_bus_id: Option<u16>,
 }
 
 #[pymethods]
 impl PyPv {
     #[new]
-    #[pyo3(signature = (name, *, capacity_w, tilt, azimuth, sam_lut_path=None, soiling=None, inverter_capacity_w=None, shading=None, iam=None, inverter_model=None, export_limit_w=None, bifacial=None, der_1547=None, **unexpected))]
+    #[pyo3(signature = (name, *, capacity_w, tilt, azimuth, sam_lut_path=None, soiling=None, inverter_capacity_w=None, shading=None, iam=None, inverter_model=None, export_limit_w=None, bifacial=None, der_1547=None, electrical_bus_id=None, **unexpected))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         name: String,
@@ -1025,6 +1198,7 @@ impl PyPv {
         export_limit_w: Option<&Bound<'_, PyAny>>,
         bifacial: Option<&Bound<'_, PyAny>>,
         der_1547: Option<&Bound<'_, PyAny>>,
+        electrical_bus_id: Option<u16>,
         unexpected: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         crate::utils::check_equipment_unexpected_kwargs("PV", "PvConfig", unexpected)?;
@@ -1134,6 +1308,7 @@ impl PyPv {
             export_limit_w,
             bifacial,
             der_1547,
+            electrical_bus_id,
         })
     }
 
@@ -1249,12 +1424,17 @@ pub struct PyEv {
     /// `overrides`, deserialized into the typed settings at the
     /// Python→JSON boundary. `None` leaves the layer unconfigured.
     pub der_1547: Option<hares_equipment::Der1547Settings>,
+    /// The electrical bus this vehicle's charger is wired to. `None` (the
+    /// default) is the main utility service bus; a non-main id places the
+    /// charger behind that sub-bus.
+    #[pyo3(get)]
+    pub electrical_bus_id: Option<u16>,
 }
 
 #[pymethods]
 impl PyEv {
     #[new]
-    #[pyo3(signature = (name, *, capacity_j=None, max_charging_power_w=None, charging_level=None, l1_current_a=None, l1_voltage_v=None, initial_soc=None, initial_connection_state=None, power_factor=None, charger_capacity_va=None, battery_temp_c=None, min_charge_temp_c=None, full_power_temp_c=None, heater_power_w=None, heater_threshold_c=None, thermal_mass_j_per_k=None, ua_w_per_k=None, n_series=None, n_parallel=None, cell_resistance_ohm=None, chemistry=None, fuel_economy_j_per_m=None, charging_curve_lut=None, der_1547=None, driver_mode=None, **unexpected))]
+    #[pyo3(signature = (name, *, capacity_j=None, max_charging_power_w=None, charging_level=None, l1_current_a=None, l1_voltage_v=None, initial_soc=None, initial_connection_state=None, power_factor=None, charger_capacity_va=None, battery_temp_c=None, min_charge_temp_c=None, full_power_temp_c=None, heater_power_w=None, heater_threshold_c=None, thermal_mass_j_per_k=None, ua_w_per_k=None, n_series=None, n_parallel=None, cell_resistance_ohm=None, chemistry=None, fuel_economy_j_per_m=None, charging_curve_lut=None, der_1547=None, driver_mode=None, electrical_bus_id=None, **unexpected))]
     // PyO3 #[new] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -1284,6 +1464,7 @@ impl PyEv {
         charging_curve_lut: Option<&Bound<'_, PyAny>>,
         der_1547: Option<&Bound<'_, PyAny>>,
         driver_mode: Option<PyEvDriverMode>,
+        electrical_bus_id: Option<u16>,
         unexpected: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         crate::utils::check_equipment_unexpected_kwargs("EV", "EvConfig", unexpected)?;
@@ -1327,23 +1508,29 @@ impl PyEv {
             charging_curve_lut: lut,
             der_1547,
             driver_mode,
+            electrical_bus_id,
         })
     }
 
     #[staticmethod]
-    #[pyo3(signature = (vehicle_id, *, driver_mode=None))]
-    fn from_vehicle(vehicle_id: PyVehicleId, driver_mode: Option<PyEvDriverMode>) -> Self {
+    #[pyo3(signature = (vehicle_id, *, driver_mode=None, electrical_bus_id=None))]
+    fn from_vehicle(
+        vehicle_id: PyVehicleId,
+        driver_mode: Option<PyEvDriverMode>,
+        electrical_bus_id: Option<u16>,
+    ) -> Self {
         let rust_id: VehicleId = vehicle_id.into();
-        Self::from_spec(rust_id.spec(), driver_mode)
+        Self::from_spec(rust_id.spec(), driver_mode, electrical_bus_id)
     }
 
     #[staticmethod]
-    #[pyo3(signature = (vehicle_id, archetype_id, *, max_charging_power_w=None, driver_mode=None))]
+    #[pyo3(signature = (vehicle_id, archetype_id, *, max_charging_power_w=None, driver_mode=None, electrical_bus_id=None))]
     fn from_vehicle_with_archetype(
         vehicle_id: PyVehicleId,
         archetype_id: PyEvArchetypeId,
         max_charging_power_w: Option<f64>,
         driver_mode: Option<PyEvDriverMode>,
+        electrical_bus_id: Option<u16>,
     ) -> Self {
         let rust_vid: VehicleId = vehicle_id.into();
         let rust_aid: EvArchetypeId = archetype_id.into();
@@ -1352,15 +1539,20 @@ impl PyEv {
             rust_aid.preset(),
             max_charging_power_w,
             driver_mode,
+            electrical_bus_id,
         )
     }
 
     #[staticmethod]
-    #[pyo3(signature = (id, *, driver_mode=None))]
-    fn by_vehicle_id(id: &str, driver_mode: Option<PyEvDriverMode>) -> PyResult<Self> {
+    #[pyo3(signature = (id, *, driver_mode=None, electrical_bus_id=None))]
+    fn by_vehicle_id(
+        id: &str,
+        driver_mode: Option<PyEvDriverMode>,
+        electrical_bus_id: Option<u16>,
+    ) -> PyResult<Self> {
         let spec = hares_equipment::ev::catalog::by_id(id)
             .ok_or_else(|| PyValueError::new_err(format!("unknown vehicle: {id}")))?;
-        Ok(Self::from_spec(spec, driver_mode))
+        Ok(Self::from_spec(spec, driver_mode, electrical_bus_id))
     }
 
     #[staticmethod]
@@ -1373,69 +1565,138 @@ impl PyEv {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (*, driver_mode=None))]
-    fn tesla_model_y_lr(driver_mode: Option<PyEvDriverMode>) -> Self {
-        Self::from_spec(VehicleId::TeslaModelYLr.spec(), driver_mode)
+    #[pyo3(signature = (*, driver_mode=None, electrical_bus_id=None))]
+    fn tesla_model_y_lr(
+        driver_mode: Option<PyEvDriverMode>,
+        electrical_bus_id: Option<u16>,
+    ) -> Self {
+        Self::from_spec(
+            VehicleId::TeslaModelYLr.spec(),
+            driver_mode,
+            electrical_bus_id,
+        )
     }
     #[staticmethod]
-    #[pyo3(signature = (*, driver_mode=None))]
-    fn tesla_model_y_sr(driver_mode: Option<PyEvDriverMode>) -> Self {
-        Self::from_spec(VehicleId::TeslaModelYSr.spec(), driver_mode)
+    #[pyo3(signature = (*, driver_mode=None, electrical_bus_id=None))]
+    fn tesla_model_y_sr(
+        driver_mode: Option<PyEvDriverMode>,
+        electrical_bus_id: Option<u16>,
+    ) -> Self {
+        Self::from_spec(
+            VehicleId::TeslaModelYSr.spec(),
+            driver_mode,
+            electrical_bus_id,
+        )
     }
     #[staticmethod]
-    #[pyo3(signature = (*, driver_mode=None))]
-    fn tesla_model_3_lr(driver_mode: Option<PyEvDriverMode>) -> Self {
-        Self::from_spec(VehicleId::TeslaModel3Lr.spec(), driver_mode)
+    #[pyo3(signature = (*, driver_mode=None, electrical_bus_id=None))]
+    fn tesla_model_3_lr(
+        driver_mode: Option<PyEvDriverMode>,
+        electrical_bus_id: Option<u16>,
+    ) -> Self {
+        Self::from_spec(
+            VehicleId::TeslaModel3Lr.spec(),
+            driver_mode,
+            electrical_bus_id,
+        )
     }
     #[staticmethod]
-    #[pyo3(signature = (*, driver_mode=None))]
-    fn chevy_bolt_ev(driver_mode: Option<PyEvDriverMode>) -> Self {
-        Self::from_spec(VehicleId::ChevyBoltEv.spec(), driver_mode)
+    #[pyo3(signature = (*, driver_mode=None, electrical_bus_id=None))]
+    fn chevy_bolt_ev(driver_mode: Option<PyEvDriverMode>, electrical_bus_id: Option<u16>) -> Self {
+        Self::from_spec(
+            VehicleId::ChevyBoltEv.spec(),
+            driver_mode,
+            electrical_bus_id,
+        )
     }
     #[staticmethod]
-    #[pyo3(signature = (*, driver_mode=None))]
-    fn chevy_bolt_euv(driver_mode: Option<PyEvDriverMode>) -> Self {
-        Self::from_spec(VehicleId::ChevyBoltEuv.spec(), driver_mode)
+    #[pyo3(signature = (*, driver_mode=None, electrical_bus_id=None))]
+    fn chevy_bolt_euv(driver_mode: Option<PyEvDriverMode>, electrical_bus_id: Option<u16>) -> Self {
+        Self::from_spec(
+            VehicleId::ChevyBoltEuv.spec(),
+            driver_mode,
+            electrical_bus_id,
+        )
     }
     #[staticmethod]
-    #[pyo3(signature = (*, driver_mode=None))]
-    fn ford_mache_sr(driver_mode: Option<PyEvDriverMode>) -> Self {
-        Self::from_spec(VehicleId::FordMacheSr.spec(), driver_mode)
+    #[pyo3(signature = (*, driver_mode=None, electrical_bus_id=None))]
+    fn ford_mache_sr(driver_mode: Option<PyEvDriverMode>, electrical_bus_id: Option<u16>) -> Self {
+        Self::from_spec(
+            VehicleId::FordMacheSr.spec(),
+            driver_mode,
+            electrical_bus_id,
+        )
     }
     #[staticmethod]
-    #[pyo3(signature = (*, driver_mode=None))]
-    fn ford_mache_er(driver_mode: Option<PyEvDriverMode>) -> Self {
-        Self::from_spec(VehicleId::FordMacheEr.spec(), driver_mode)
+    #[pyo3(signature = (*, driver_mode=None, electrical_bus_id=None))]
+    fn ford_mache_er(driver_mode: Option<PyEvDriverMode>, electrical_bus_id: Option<u16>) -> Self {
+        Self::from_spec(
+            VehicleId::FordMacheEr.spec(),
+            driver_mode,
+            electrical_bus_id,
+        )
     }
     #[staticmethod]
-    #[pyo3(signature = (*, driver_mode=None))]
-    fn ford_lightning_er(driver_mode: Option<PyEvDriverMode>) -> Self {
-        Self::from_spec(VehicleId::FordLightningEr.spec(), driver_mode)
+    #[pyo3(signature = (*, driver_mode=None, electrical_bus_id=None))]
+    fn ford_lightning_er(
+        driver_mode: Option<PyEvDriverMode>,
+        electrical_bus_id: Option<u16>,
+    ) -> Self {
+        Self::from_spec(
+            VehicleId::FordLightningEr.spec(),
+            driver_mode,
+            electrical_bus_id,
+        )
     }
     #[staticmethod]
-    #[pyo3(signature = (*, driver_mode=None))]
-    fn hyundai_ioniq5_lr(driver_mode: Option<PyEvDriverMode>) -> Self {
-        Self::from_spec(VehicleId::HyundaiIoniq5Lr.spec(), driver_mode)
+    #[pyo3(signature = (*, driver_mode=None, electrical_bus_id=None))]
+    fn hyundai_ioniq5_lr(
+        driver_mode: Option<PyEvDriverMode>,
+        electrical_bus_id: Option<u16>,
+    ) -> Self {
+        Self::from_spec(
+            VehicleId::HyundaiIoniq5Lr.spec(),
+            driver_mode,
+            electrical_bus_id,
+        )
     }
     #[staticmethod]
-    #[pyo3(signature = (*, driver_mode=None))]
-    fn nissan_leaf30(driver_mode: Option<PyEvDriverMode>) -> Self {
-        Self::from_spec(VehicleId::NissanLeaf30.spec(), driver_mode)
+    #[pyo3(signature = (*, driver_mode=None, electrical_bus_id=None))]
+    fn nissan_leaf30(driver_mode: Option<PyEvDriverMode>, electrical_bus_id: Option<u16>) -> Self {
+        Self::from_spec(
+            VehicleId::NissanLeaf30.spec(),
+            driver_mode,
+            electrical_bus_id,
+        )
     }
     #[staticmethod]
-    #[pyo3(signature = (*, driver_mode=None))]
-    fn jeep_4xe(driver_mode: Option<PyEvDriverMode>) -> Self {
-        Self::from_spec(VehicleId::Jeep4xe.spec(), driver_mode)
+    #[pyo3(signature = (*, driver_mode=None, electrical_bus_id=None))]
+    fn jeep_4xe(driver_mode: Option<PyEvDriverMode>, electrical_bus_id: Option<u16>) -> Self {
+        Self::from_spec(VehicleId::Jeep4xe.spec(), driver_mode, electrical_bus_id)
     }
     #[staticmethod]
-    #[pyo3(signature = (*, driver_mode=None))]
-    fn toyota_rav4_prime(driver_mode: Option<PyEvDriverMode>) -> Self {
-        Self::from_spec(VehicleId::ToyotaRav4Prime.spec(), driver_mode)
+    #[pyo3(signature = (*, driver_mode=None, electrical_bus_id=None))]
+    fn toyota_rav4_prime(
+        driver_mode: Option<PyEvDriverMode>,
+        electrical_bus_id: Option<u16>,
+    ) -> Self {
+        Self::from_spec(
+            VehicleId::ToyotaRav4Prime.spec(),
+            driver_mode,
+            electrical_bus_id,
+        )
     }
     #[staticmethod]
-    #[pyo3(signature = (*, driver_mode=None))]
-    fn chevy_volt_gen1(driver_mode: Option<PyEvDriverMode>) -> Self {
-        Self::from_spec(VehicleId::ChevyVoltGen1.spec(), driver_mode)
+    #[pyo3(signature = (*, driver_mode=None, electrical_bus_id=None))]
+    fn chevy_volt_gen1(
+        driver_mode: Option<PyEvDriverMode>,
+        electrical_bus_id: Option<u16>,
+    ) -> Self {
+        Self::from_spec(
+            VehicleId::ChevyVoltGen1.spec(),
+            driver_mode,
+            electrical_bus_id,
+        )
     }
 
     fn __repr__(&self) -> String {
@@ -1452,7 +1713,11 @@ impl PyEv {
 }
 
 impl PyEv {
-    fn from_spec(spec: &VehicleSpec, driver_mode: Option<PyEvDriverMode>) -> Self {
+    fn from_spec(
+        spec: &VehicleSpec,
+        driver_mode: Option<PyEvDriverMode>,
+        electrical_bus_id: Option<u16>,
+    ) -> Self {
         Self {
             name: spec.label.to_string(),
             capacity_j: Some(spec.capacity_j()),
@@ -1479,6 +1744,7 @@ impl PyEv {
             charging_curve_lut: None,
             der_1547: None,
             driver_mode,
+            electrical_bus_id,
         }
     }
 
@@ -1490,8 +1756,9 @@ impl PyEv {
         preset: &hares_equipment::ev::catalog::ArchetypePreset,
         max_charging_power_w: Option<f64>,
         driver_mode: Option<PyEvDriverMode>,
+        electrical_bus_id: Option<u16>,
     ) -> Self {
-        let mut ev = Self::from_spec(spec, driver_mode);
+        let mut ev = Self::from_spec(spec, driver_mode, electrical_bus_id);
         ev.max_charging_power_w =
             Some(max_charging_power_w.unwrap_or_else(|| preset.effective_charging_power_w(spec)));
         ev.charging_level = Some(PyChargingLevel::from(preset.charging_level));
@@ -1741,6 +2008,7 @@ pub struct PyEquipment {
     core_output: RustCoreOutput,
     telemetry: RustTelemetry,
     resolved_zip: Option<hares_physics::zip::ResolvedZip>,
+    electrical_bus_id: u16,
 }
 
 impl PyEquipment {
@@ -1749,12 +2017,14 @@ impl PyEquipment {
         core_output: RustCoreOutput,
         telemetry: RustTelemetry,
         resolved_zip: Option<hares_physics::zip::ResolvedZip>,
+        electrical_bus_id: u16,
     ) -> Self {
         Self {
             descriptor,
             core_output,
             telemetry,
             resolved_zip,
+            electrical_bus_id,
         }
     }
 }
@@ -1764,6 +2034,13 @@ impl PyEquipment {
     #[getter]
     fn name(&self) -> &str {
         &self.descriptor.name
+    }
+
+    /// The electrical bus this equipment is wired to: `0` is the main
+    /// utility service bus, a non-zero id is a backed sub-bus.
+    #[getter]
+    fn electrical_bus_id(&self) -> u16 {
+        self.electrical_bus_id
     }
 
     #[getter]

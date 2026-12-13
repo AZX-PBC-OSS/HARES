@@ -40,11 +40,11 @@ use std::time::Duration;
 
 use hares_physics::zip::{PowerFactorCache, ResolvedZip, ZipLoad};
 use hares_types::{
-    ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput, CorePerformance,
-    CoreState, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor, EquipmentId,
-    ExecutionStage, FuelType, HaresError, InverterPriority, OperatingMode, PortContribution,
-    PortDeclaration, PortSlots, Telemetry, TelemetryField, TelemetrySlotCache, Warning,
-    telemetry_keys as tk,
+    BusAvailability, ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput,
+    CorePerformance, CoreState, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor,
+    EquipmentId, ExecutionStage, FuelType, HaresError, InverterPriority, OperatingMode,
+    PortContribution, PortDeclaration, PortSlots, Telemetry, TelemetryField, TelemetrySlotCache,
+    Warning, telemetry_keys as tk,
 };
 use serde::{Deserialize, Serialize};
 
@@ -491,7 +491,7 @@ impl PV {
     /// this step (W, positive = producing): the plan's AC output, zero on a
     /// de-energized bus (no MPPT load, no export).
     fn site_availability_ac_w(&self, env: &EnvironmentState) -> f64 {
-        if !env.grid.bus_energized() {
+        if !env.grid.bus_energized(self.electrical_bus_id()) {
             return 0.0;
         }
         // The legacy scalar plan deliberately defers clipping to its final
@@ -859,7 +859,9 @@ impl Equipment for PV {
             return Err(e);
         }
         self.warnings.clear();
-        self.init_typed(config, env)
+        self.init_typed(config, env)?;
+        crate::config::stamp_electrical_bus(&mut self.ports, config)?;
+        Ok(())
     }
 
     fn drain_warnings(&mut self, out: &mut Vec<Warning>) {
@@ -917,7 +919,7 @@ impl Equipment for PV {
         // bus stays energized and the PV keeps producing alongside the
         // grid-forming source. Panel thermal/soiling states keep evolving
         // either way. See docs/outage-behavior.md.
-        let mut inverter_online = env.grid.bus_energized();
+        let mut inverter_online = env.grid.bus_energized(self.electrical_bus_id());
         if !inverter_online {
             total_ac_power_w = 0.0;
             total_dc_power_w = 0.0;
@@ -943,10 +945,11 @@ impl Equipment for PV {
         let mut der1547_ride_through_s = 0.0;
         let mut der1547_enter_service_s = 0.0;
         let mut der1547_fw_adj_pu = 0.0;
+        let bus_id = self.electrical_bus_id();
         match &mut self.der1547 {
             Some(controller) => {
                 let outcome = controller.step(
-                    env.grid.bus_voltage_pu(),
+                    env.grid.bus_voltage_pu(bus_id),
                     env.grid.frequency_hz,
                     dt.as_secs_f64(),
                     true,
@@ -988,9 +991,9 @@ impl Equipment for PV {
                 der1547_fw_adj_pu = outcome.fw_adj_pu;
             }
             None => {
-                let v = env.grid.bus_voltage_pu();
+                let v = env.grid.bus_voltage_pu(self.electrical_bus_id());
                 let f = env.grid.frequency_hz;
-                let excursion = env.grid.bus_energized()
+                let excursion = env.grid.bus_energized(self.electrical_bus_id())
                     && Der1547Controller::excursion_present(v, f, env.grid.nominal_frequency_hz);
                 if excursion && !self.der1547_unconfigured_in_excursion {
                     self.der1547_unconfigured_excursions += 1;
@@ -1103,6 +1106,31 @@ impl Equipment for PV {
             );
         }
 
+        // An immediate island transfer energizes the bus for only part of
+        // the outage's first step: the array generates for the energized
+        // fraction only.
+        let availability = BusAvailability::of(&env.grid, self.electrical_bus_id());
+        // The dead portion extracts none of the AC potential, including the
+        // potential that ordinary curtailment or inverter clipping would have
+        // removed while energized. Book that whole portion as curtailment.
+        let transfer_curtailment_w =
+            availability.unserved(final_p_w + curtailment_w + inverter_clipping_w);
+        // A dead bus keeps the legacy curtailment accounts; on a partial
+        // transfer step the ordinary limits and the transfer remainder are
+        // distinct contributions to the same step-average loss.
+        let curtailment_w = if availability.fraction() == 0.0 {
+            curtailment_w
+        } else {
+            availability.served(curtailment_w)
+        };
+        let inverter_clipping_w = if availability.fraction() == 0.0 {
+            inverter_clipping_w
+        } else {
+            availability.served(inverter_clipping_w)
+        };
+        let total_dc_power_w = availability.served(total_dc_power_w);
+        let final_p_w = availability.served(final_p_w);
+        let final_q_var = availability.served(final_q_var);
         // Port push: active power is negated (generation subtracts from the
         // load accumulator), but reactive power is pushed signed and
         // **un-negated** so the port reactive delta equals CoreOutput and
@@ -1112,6 +1140,8 @@ impl Equipment for PV {
         ports.accumulate(&PortContribution::Electrical {
             active_power_w: (-final_p_w),
             reactive_power_var: final_q_var,
+            bus_id: self.electrical_bus_id(),
+            switchover_unserved_w: 0.0,
         })?;
 
         let mean_irradiance_w_m2 = output.mean_irradiance_w_m2;
@@ -1163,7 +1193,7 @@ impl Equipment for PV {
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.curtailment_kw,
             tk::CURTAILMENT_KW,
-            curtailment_w,
+            curtailment_w + transfer_curtailment_w,
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.inverter_clipping_kw,
@@ -1693,6 +1723,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),

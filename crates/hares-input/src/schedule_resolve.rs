@@ -3245,6 +3245,7 @@ mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         }
     }
 
@@ -3273,6 +3274,7 @@ mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         }
     }
 
@@ -3303,6 +3305,7 @@ mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         }
     }
 
@@ -3939,6 +3942,7 @@ mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         }
     }
 
@@ -4270,6 +4274,7 @@ mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         }
     }
 
@@ -4314,6 +4319,7 @@ mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         }
     }
 
@@ -4656,6 +4662,7 @@ mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         };
 
         let mut schedule = make_schedule_with_water_heater_columns(
@@ -4699,6 +4706,7 @@ mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         };
 
         let result = super::water_heater_avg_daily_draw_l(&spec);
@@ -4793,6 +4801,7 @@ mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         };
 
         let result = determine_max_w(&spec, mean_fraction);
@@ -6239,6 +6248,7 @@ mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         }
     }
 
@@ -6439,6 +6449,7 @@ mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         };
         let mut specs = vec![spec];
 
@@ -6536,6 +6547,7 @@ mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         };
         let mut specs = vec![spec];
 
@@ -6665,6 +6677,7 @@ mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         }
     }
 
@@ -7007,6 +7020,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -7112,6 +7127,7 @@ mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         }];
 
         inject_schedule_into_specs(

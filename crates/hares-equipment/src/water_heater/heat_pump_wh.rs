@@ -7,12 +7,12 @@ use chrono::Timelike;
 use hares_physics::biquadratic::BiquadraticCurve;
 use hares_physics::water_density_kg_m3;
 use hares_types::{
-    ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput, CorePerformance,
-    CoreState, DRLevel, DutyCycleComponent, ElectricPower, EndUse, EnvironmentState,
-    EquipmentDescriptor, EquipmentId, ExecutionStage, FluidNodeId, FluidType, FuelType, HaresError,
-    HeatTransferDirection, LoopId, OperatingMode, PortContribution, PortDeclaration, PortSlots,
-    ScheduleSource, ScheduleSourceState, Telemetry, TelemetryField, TelemetrySlotCache,
-    ThermalCategory, demand_response_command, telemetry_keys as tk,
+    BusAvailability, ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput,
+    CorePerformance, CoreState, DRLevel, DutyCycleComponent, ElectricPower, EndUse,
+    EnvironmentState, EquipmentDescriptor, EquipmentId, ExecutionStage, FluidNodeId, FluidType,
+    FuelType, HaresError, HeatTransferDirection, LoopId, OperatingMode, PortContribution,
+    PortDeclaration, PortSlots, ScheduleSource, ScheduleSourceState, Telemetry, TelemetryField,
+    TelemetrySlotCache, ThermalCategory, demand_response_command, telemetry_keys as tk,
 };
 use serde::{Deserialize, Serialize};
 
@@ -852,7 +852,9 @@ impl Equipment for HeatPumpWH {
     }
 
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
-        self.init_typed(config, env)
+        self.init_typed(config, env)?;
+        crate::config::stamp_electrical_bus(&mut self.ports, config)?;
+        Ok(())
     }
 
     fn update_control(&mut self, env: &EnvironmentState) -> OperatingMode {
@@ -885,7 +887,7 @@ impl Equipment for HeatPumpWH {
         // while the tank still received full compressor/element heat.
         // On/off timers keep advancing in `step`, so min-off-time is honoured
         // naturally when the grid is restored.
-        if !env.grid.bus_energized() {
+        if !env.grid.bus_energized(self.electrical_bus_id()) {
             self.compressor_on = false;
             self.backup_on = false;
             return OperatingMode::Off;
@@ -1058,7 +1060,7 @@ impl Equipment for HeatPumpWH {
         // from these draws (draw × COP, draw × efficiency), so the
         // delivered heat follows the scaled draw and the energy balance
         // holds at every voltage.
-        let bus_voltage_pu = env.grid.bus_voltage_pu();
+        let bus_voltage_pu = env.grid.bus_voltage_pu(self.electrical_bus_id());
         let motor_multiplier = self.zip.deep_sag_real_multiplier(bus_voltage_pu);
         let v_norm = bus_voltage_pu / self.zip.v0;
         let resistive_multiplier = v_norm * v_norm;
@@ -1088,6 +1090,14 @@ impl Equipment for HeatPumpWH {
         } else {
             0.0
         };
+        // An immediate island transfer energizes the bus for only part of
+        // the outage's first step: the compressor, backup element, fan, and
+        // the heat they deliver to the tank run for the energized fraction.
+        let availability = BusAvailability::of(&env.grid, self.electrical_bus_id());
+        let mut switchover_unserved_w =
+            availability.unserved(compressor_power_w) + availability.unserved(backup_power_w);
+        let compressor_power_w = availability.served(compressor_power_w);
+        let backup_power_w = availability.served(backup_power_w);
 
         // OCHRE WaterHeater.py:660-664: delivered heat from HP and ER.
         // HP delivers capacity_actual_w * duty to tank; electrical draw is compressor_power_w.
@@ -1157,7 +1167,7 @@ impl Equipment for HeatPumpWH {
         // Grid outage (de-energized bus): the standby parasitic draw is also lost —
         // compressor/backup are already forced off at the root in
         // `update_control`.
-        let fan_parasitic_w = if !env.grid.bus_energized() {
+        let fan_parasitic_w = if !env.grid.bus_energized(self.electrical_bus_id()) {
             0.0
         } else if self.compressor_on {
             self.fan_power_w
@@ -1173,6 +1183,8 @@ impl Equipment for HeatPumpWH {
         // response, the scaled sum over it.
         let nominal_component_w = compressor_nominal_w + backup_nominal_w + fan_parasitic_w;
         let last_nominal_draw_w = (nominal_component_w > 0.0).then_some(nominal_component_w);
+        switchover_unserved_w += availability.unserved(fan_parasitic_w * motor_multiplier);
+        let fan_parasitic_w = availability.served(fan_parasitic_w);
         let electric_power_w =
             compressor_power_w + backup_power_w + fan_parasitic_w * motor_multiplier;
         // Q from the already-computed (voltage-scaled) real power.
@@ -1186,6 +1198,8 @@ impl Equipment for HeatPumpWH {
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: electric_power_w,
                 reactive_power_var,
+                bus_id: self.electrical_bus_id(),
+                switchover_unserved_w,
             })?;
         }
 
@@ -1834,6 +1848,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -2827,6 +2843,7 @@ mod tests {
             )],
             custom: vec![],
             humidity: vec![],
+            electrical_sub_buses: Vec::new(),
         }
     }
 
@@ -2866,6 +2883,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -4169,6 +4188,8 @@ mod mutual_exclusion_tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -4217,6 +4238,7 @@ mod mutual_exclusion_tests {
             )],
             custom: vec![],
             humidity: vec![],
+            electrical_sub_buses: Vec::new(),
         }
     }
 
@@ -4527,6 +4549,8 @@ mod dr_tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -4574,6 +4598,7 @@ mod dr_tests {
             )],
             custom: vec![],
             humidity: vec![],
+            electrical_sub_buses: Vec::new(),
         }
     }
 
@@ -4891,6 +4916,8 @@ mod new_feature_tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -4926,6 +4953,7 @@ mod new_feature_tests {
             )],
             custom: vec![],
             humidity: vec![],
+            electrical_sub_buses: Vec::new(),
         }
     }
 

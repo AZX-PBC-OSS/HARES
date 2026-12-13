@@ -13,6 +13,7 @@ extern crate uom;
 
 #[cfg(feature = "profiling")]
 pub mod alloc_count;
+pub mod bus;
 #[cfg(feature = "observe")]
 pub mod clamp_census;
 pub mod control_signal;
@@ -24,6 +25,7 @@ pub mod equipment;
 pub mod error;
 pub mod fluid;
 pub mod health;
+pub mod island_transfer;
 pub(crate) mod mode_flow_guard;
 pub mod output;
 pub mod panic_hook;
@@ -43,6 +45,7 @@ pub mod thermostat_band;
 pub mod warning;
 pub mod zone_map;
 
+pub use bus::*;
 pub use control_signal::*;
 pub use domain_solver::*;
 pub use electrical_service::*;
@@ -51,6 +54,7 @@ pub use equipment::*;
 pub use error::*;
 pub use fluid::*;
 pub use health::*;
+pub use island_transfer::IslandTransfer;
 pub use output::*;
 pub use resolved::*;
 pub use scenario::*;
@@ -133,6 +137,8 @@ pub mod test_utils {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: crate::environment::UnavailablePeriodState::default(),

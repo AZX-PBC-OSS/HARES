@@ -237,7 +237,7 @@ graph LR
 
 ## Grid Outage Behaviour
 
-Water heaters gate on a **de-energized bus** (`!env.grid.bus_energized()`),
+Water heaters gate on a **de-energized bus** (`!env.grid.bus_energized(bus_id)`),
 never on the raw utility voltage: a home islanded on a battery/generator
 keeps an energized bus and its water heating (see
 [outage-behavior.md](../outage-behavior.md) for the system-wide semantics

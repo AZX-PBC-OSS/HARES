@@ -104,6 +104,53 @@ fn a_part_load_inverter_publishes_the_realised_efficiency_and_conserves_energy()
 }
 
 #[test]
+fn partial_bus_availability_scales_dc_extraction_and_books_unextracted_ac() {
+    let cfg = part_load_config(sandia_model(), Some(1000.0));
+    let sid = front_surface_id(&cfg);
+    let sunny = very_sunny_front(sid);
+    let (mut full_pv, full_env) = initialized_pv(cfg.clone(), vec![sunny.clone()]);
+    step_once(&mut full_pv, &full_env);
+    let full_ac = full_pv.telemetry().get(tk::AC_POWER_KW).unwrap();
+    let full_dc = full_pv.telemetry().get(tk::DC_POWER_KW).unwrap();
+    assert!(full_ac > 0.0 && full_dc > 0.0);
+
+    let (mut partial_pv, mut transfer_env) = initialized_pv(cfg, vec![sunny]);
+    transfer_env.grid.voltage_pu = 0.0;
+    transfer_env.grid.island_bus_voltage_pu = Some(1.0);
+    transfer_env.grid.main_energized_fraction = 0.5;
+    step_once(&mut partial_pv, &transfer_env);
+    let partial_ac = partial_pv.telemetry().get(tk::AC_POWER_KW).unwrap();
+    let partial_dc = partial_pv.telemetry().get(tk::DC_POWER_KW).unwrap();
+    approx_eq(partial_ac, full_ac * 0.5);
+    approx_eq(partial_dc, full_dc * 0.5);
+    let full_curtailment = full_pv.telemetry().get(tk::CURTAILMENT_KW).unwrap();
+    let full_clipping = full_pv.telemetry().get(tk::INVERTER_CLIPPING_KW).unwrap();
+    assert!(full_curtailment > 0.0 && full_clipping > 0.0);
+    let full_potential = full_ac + full_curtailment + full_clipping;
+    approx_eq(
+        partial_pv.telemetry().get(tk::CURTAILMENT_KW).unwrap(),
+        full_curtailment * 0.5 + full_potential * 0.5,
+    );
+    approx_eq(
+        partial_pv
+            .telemetry()
+            .get(tk::INVERTER_CLIPPING_KW)
+            .unwrap(),
+        full_clipping * 0.5,
+    );
+    let partial_curtailment = partial_pv.telemetry().get(tk::CURTAILMENT_KW).unwrap();
+    let partial_clipping = partial_pv
+        .telemetry()
+        .get(tk::INVERTER_CLIPPING_KW)
+        .unwrap();
+    // Served, curtailed, and clipped potential account for the full-step resource.
+    approx_eq(
+        partial_ac + partial_curtailment + partial_clipping,
+        full_potential,
+    );
+}
+
+#[test]
 fn an_export_cap_books_the_reduction_as_curtailment() {
     for model in [sandia_model(), tabulated_model()] {
         let cfg = part_load_config(model, Some(1000.0));

@@ -8,11 +8,11 @@ use chrono::Datelike;
 use hares_physics::constants::SECONDS_PER_HOUR;
 use hares_types::rng::RngStream;
 use hares_types::{
-    BoundaryPolicy, ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput,
-    CorePerformance, CoreState, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor,
-    EquipmentId, ExecutionStage, FuelPower, FuelType, HaresError, OperatingMode, PortContribution,
-    PortDeclaration, PortSlots, ScheduleSource, Telemetry, TelemetryField, TelemetrySlotCache,
-    Warning, ZoneId, telemetry_keys as tk,
+    BoundaryPolicy, BusAvailability, ControlCapabilities, ControlSignal, CoreCapabilities,
+    CoreFlows, CoreOutput, CorePerformance, CoreState, ElectricPower, EndUse, EnvironmentState,
+    EquipmentDescriptor, EquipmentId, ExecutionStage, FuelPower, FuelType, HaresError,
+    OperatingMode, PortContribution, PortDeclaration, PortSlots, ScheduleSource, Telemetry,
+    TelemetryField, TelemetrySlotCache, Warning, ZoneId, telemetry_keys as tk,
 };
 use rand::RngExt;
 use rand_chacha::ChaCha8Rng;
@@ -805,6 +805,7 @@ impl EventBasedLoad {
         voltage_pu: f64,
         bus_energized: bool,
         powered_fraction: f64,
+        availability: BusAvailability,
     ) -> std::result::Result<(), HaresError> {
         let active_now = self.phase == EventPhase::Active && bus_energized;
         // PowerSetpoint overrides the configured active_power_w for this step,
@@ -843,6 +844,14 @@ impl EventBasedLoad {
             (0.0, 0.0)
         };
 
+        // An immediate island transfer energizes the bus for only part of
+        // the outage's first step: serve the energized fraction and book the
+        // remainder as switchover energy.
+        let switchover_unserved_w = availability.unserved(electric_power_w);
+        let electric_power_w = availability.served(electric_power_w);
+        let reactive_power_var = availability.served(reactive_power_var);
+        let fuel_consumption_w = availability.served(fuel_consumption_w);
+
         // Thermal gains come from all input energy regardless of fuel type.
         // Use the same W value sent to the electrical port to avoid a redundant
         // kW→W conversion at the electrical↔thermal boundary.
@@ -854,6 +863,8 @@ impl EventBasedLoad {
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w,
                 reactive_power_var,
+                bus_id: self.electrical_bus_id(),
+                switchover_unserved_w,
             })?;
         }
 
@@ -1097,6 +1108,7 @@ impl Equipment for EventBasedLoad {
         ));
 
         self.replay = EventReplay::from_config(config)?;
+        crate::config::stamp_electrical_bus(&mut self.ports, config)?;
         Ok(())
     }
 
@@ -1137,7 +1149,7 @@ impl Equipment for EventBasedLoad {
                  row: the load's outputs are zero for the step"
             );
         }
-        let bus_energized = env.grid.bus_energized() && !period_zeroed;
+        let bus_energized = env.grid.bus_energized(self.electrical_bus_id()) && !period_zeroed;
 
         let dt_s = dt.as_secs_f64();
         if self.delay_remaining_s > 0.0 {
@@ -1166,9 +1178,10 @@ impl Equipment for EventBasedLoad {
         self.update_outputs(
             ports,
             month_scale,
-            env.grid.bus_voltage_pu(),
+            env.grid.bus_voltage_pu(self.electrical_bus_id()),
             bus_energized,
             powered_fraction,
+            BusAvailability::of(&env.grid, self.electrical_bus_id()),
         )?;
 
         if !self.replay.is_active() {
@@ -1488,6 +1501,7 @@ impl WetAppliance {
         voltage_pu: f64,
         bus_energized: bool,
         phase_power_w: f64,
+        availability: BusAvailability,
     ) -> std::result::Result<(), HaresError> {
         let active_power_w = if self.active && bus_energized {
             // A replayed event draws its own power; a stochastic cycle draws
@@ -1519,6 +1533,11 @@ impl WetAppliance {
             (0.0, 0.0)
         };
 
+        let switchover_unserved_w = availability.unserved(electric_power_w);
+        let electric_power_w = availability.served(electric_power_w);
+        let reactive_power_var = availability.served(reactive_power_var);
+        let fuel_consumption_w = availability.served(fuel_consumption_w);
+
         let active_power_w = electric_power_w;
         let gain_source_w = active_power_w + fuel_consumption_w;
         let gain = self.gains.of(gain_source_w);
@@ -1527,6 +1546,8 @@ impl WetAppliance {
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w,
                 reactive_power_var,
+                bus_id: self.electrical_bus_id(),
+                switchover_unserved_w,
             })?;
         }
 
@@ -1754,6 +1775,7 @@ impl Equipment for WetAppliance {
         ));
 
         self.replay = EventReplay::from_config(config)?;
+        crate::config::stamp_electrical_bus(&mut self.ports, config)?;
         Ok(())
     }
 
@@ -1783,7 +1805,7 @@ impl Equipment for WetAppliance {
         // that fall during the outage are missed, not deferred. Islanded homes
         // keep an energized bus and are not affected. See
         // docs/outage-behavior.md.
-        let bus_energized = env.grid.bus_energized();
+        let bus_energized = env.grid.bus_energized(self.electrical_bus_id());
 
         let dt_s = dt.as_secs_f64();
         if self.delay_remaining_s > 0.0 {
@@ -1810,9 +1832,10 @@ impl Equipment for WetAppliance {
         self.update_outputs(
             ports,
             month_scale,
-            env.grid.bus_voltage_pu(),
+            env.grid.bus_voltage_pu(self.electrical_bus_id()),
             bus_energized,
             phase_power_w,
+            BusAvailability::of(&env.grid, self.electrical_bus_id()),
         )?;
         if !self.replay.is_active() {
             self.advance_cycle(dt_s);
@@ -2407,6 +2430,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),

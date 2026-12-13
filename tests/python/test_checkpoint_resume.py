@@ -196,3 +196,134 @@ class TestHybridBatteryCheckpointResume:
             resumed_step = resumed.step()
             assert resumed_step["net_electric_power_w"] == continuous_step["net_electric_power_w"]
             assert _hybrid_state(resumed) == _hybrid_state(continuous)
+
+
+def _build_sub_bus_dwelling():
+    """A multi-bus UPS dwelling: a whole-home battery, a charging EV on
+    bus 1, and an inline hybrid UPS backing bus 1 with an immediate
+    switchover. The checkpoint must carry the per-bus and switchover state
+    across the save/load boundary mid-outage."""
+    from conftest import make_dwelling, reports_for
+
+    from hares import EV, Battery, GridServiceConfig, IslandTransfer, SimulationConfig
+
+    cfg = SimulationConfig(
+        start_time="2019-07-01T12:00:00",
+        duration=900,
+        time_res=60,
+        master_seed=0,
+        metrics=True,
+        reports=reports_for(0),
+        grid=GridServiceConfig(service="north_america_split_phase"),
+    )
+    dw = make_dwelling(sim_config=cfg)
+    dw.add_ev(
+        EV(
+            "SubEv",
+            capacity_j=2.7e8,
+            max_charging_power_w=2000.0,
+            electrical_bus_id=1,
+            initial_soc=0.2,
+            battery_temp_c=20.0,
+        )
+    )
+    dw.add_battery(
+        Battery(
+            "WholeHome",
+            capacity_j=1.0e8,
+            max_charge_w=5000.0,
+            max_discharge_w=5000.0,
+            initial_soc=0.8,
+        )
+    )
+    dw.add_battery(
+        Battery(
+            "Ups",
+            capacity_j=5.0e7,
+            max_charge_w=5000.0,
+            max_discharge_w=5000.0,
+            initial_soc=0.8,
+            backed_buses=[1],
+            bypass_mode=True,
+            pass_through_limit_w=5000.0,
+            bypass_efficiency=0.95,
+            bypass_charge_limit_w=0.0,
+            island_transfer=IslandTransfer.immediate(20.0),
+            bms_mode="Manual",
+        )
+    )
+    return dw
+
+
+def _run_through_immediate_switchover(dw) -> None:
+    dw.step()  # utility up
+    dw.set_grid_voltage(0.0)
+    dw.step()  # the immediate switchover step
+
+
+class TestSubBusImmediateSwitchoverCheckpointResume:
+    def test_restore_preserves_the_committed_bus_view(self):
+        donor = _build_sub_bus_dwelling()
+        _run_through_immediate_switchover(donor)
+        checkpoint = bytes(donor.save_state())
+        buses_at_checkpoint = donor.latest_env()["grid_buses"]
+
+        resumed = _build_sub_bus_dwelling()
+        # The utility outage is run configuration, not checkpoint state.
+        resumed.set_grid_voltage(0.0)
+        resumed.load_state(checkpoint)
+
+        assert resumed.latest_env()["grid_buses"] == buses_at_checkpoint
+
+    def test_mid_outage_resume_matches_the_uninterrupted_run(self):
+        uninterrupted = _build_sub_bus_dwelling()
+        _run_through_immediate_switchover(uninterrupted)
+        checkpoint = bytes(uninterrupted.save_state())
+
+        uninterrupted_steps = [uninterrupted.step() for _ in range(4)]
+        uninterrupted_result = uninterrupted.finish()
+
+        resumed = _build_sub_bus_dwelling()
+        # The utility outage is run configuration, not checkpoint state: the
+        # scenario re-applies it before restoring, so the restored dwelling's
+        # environment reads the same grid the uninterrupted run stepped into.
+        resumed.set_grid_voltage(0.0)
+        resumed.load_state(checkpoint)
+        resumed_steps = [resumed.step() for _ in range(4)]
+        resumed_result = resumed.finish()
+
+        assert resumed_steps == uninterrupted_steps, (
+            "every post-resume step field must be bit-identical"
+        )
+
+        a = uninterrupted_result.reports[0].table()
+        b = resumed_result.reports[0].table()
+        assert a.columns == b.columns
+        assert "Bus 1 Switchover Unserved Energy (J)" in a.columns
+        for column in a.columns:
+            assert a[column].to_list() == b[column].to_list(), column
+
+    def test_mid_outage_resume_with_outage_applied_after_restore_matches(self):
+        uninterrupted = _build_sub_bus_dwelling()
+        _run_through_immediate_switchover(uninterrupted)
+        checkpoint = bytes(uninterrupted.save_state())
+
+        uninterrupted_steps = [uninterrupted.step() for _ in range(4)]
+        uninterrupted_result = uninterrupted.finish()
+
+        resumed = _build_sub_bus_dwelling()
+        resumed.load_state(checkpoint)
+        resumed.set_grid_voltage(0.0)
+        resumed_steps = [resumed.step() for _ in range(4)]
+        resumed_result = resumed.finish()
+
+        assert resumed_steps == uninterrupted_steps, (
+            "post-resume steps must be bit-identical when set_grid_voltage(0.0) "
+            "is called after load_state"
+        )
+
+        a = uninterrupted_result.reports[0].table()
+        b = resumed_result.reports[0].table()
+        assert a.columns == b.columns
+        for column in a.columns:
+            assert a[column].to_list() == b[column].to_list(), column

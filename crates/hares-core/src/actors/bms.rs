@@ -34,7 +34,7 @@ use hares_types::{
     TelemetrySlotCache,
 };
 
-use crate::{Actor, ActorTarget};
+use crate::{Actor, ActorEquipment, ActorTarget};
 
 /// BMS configuration parameters for the `BatteryManagementActor`
 /// constructors, grouped so the constructors read as identity + config.
@@ -1116,6 +1116,50 @@ impl Actor for BatteryManagementActor {
 
     fn dispatch_targets(&self) -> &[ActorTarget] {
         std::slice::from_ref(&self.battery)
+    }
+
+    fn validate_equipment(&self, equipment: &[ActorEquipment<'_>]) -> Result<(), HaresError> {
+        if matches!(self.bms_mode, BmsMode::Manual) {
+            return Ok(());
+        }
+        let touches_sub_bus = |equipment: &ActorEquipment<'_>| {
+            !equipment.electrical_bus_id.is_main()
+                || equipment
+                    .backed_buses
+                    .is_some_and(|scope| scope.iter().any(|bus| !bus.is_main()))
+        };
+        let battery_name = match &self.battery.target {
+            DispatchTarget::ByName(name) => name,
+            DispatchTarget::ByEndUse(_) => return Ok(()),
+        };
+        let battery = equipment
+            .iter()
+            .find(|equipment| equipment.descriptor.name.as_str() == battery_name.as_ref());
+        if battery.is_some_and(|battery| battery.bypass_mode) {
+            return Err(HaresError::Equipment(format!(
+                "battery '{battery_name}' is an inline bypass UPS with automatic BMS mode from \
+                 actor '{}': a pass-through UPS must use Manual control without an automatic \
+                 external BMS",
+                self.name,
+            )));
+        }
+        if !equipment.iter().any(touches_sub_bus) {
+            return Ok(());
+        }
+        let Some(battery) = battery else {
+            // An actor registered before its equipment retains the documented
+            // no-feedback mode. The joining roster change validates the target.
+            return Ok(());
+        };
+        if touches_sub_bus(battery) || battery.backed_buses.is_none() {
+            return Err(HaresError::Equipment(format!(
+                "battery '{battery_name}' serves a sub-bus with an automatic BMS mode from \
+                 actor '{}': a bus-scoped controller does not exist yet; use Manual control, \
+                 or explicitly scope the battery to MAIN before attaching automatic control",
+                self.name,
+            )));
+        }
+        Ok(())
     }
 
     fn resolve_equipment_id(&mut self, equipment_id_by_name: &HashMap<String, EquipmentId>) {

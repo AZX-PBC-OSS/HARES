@@ -26,8 +26,8 @@ use hares_equipment::battery::Battery;
 use hares_equipment::config::ConfigValue;
 use hares_equipment::scheduled_load::ScheduledLoad;
 use hares_equipment::{BatteryConfig, Equipment, EquipmentConfig};
-use hares_types::EndUse;
 use hares_types::telemetry_keys as tk;
+use hares_types::{EndUse, IslandTransfer};
 
 const BATTERY_CAPACITY_J: f64 = 10.0 * 3.6e6;
 
@@ -97,6 +97,7 @@ fn build_dwelling(scratch: &Path, tag: &str, time_res_s: u64) -> Dwelling {
     let _ = equipment_id;
 
     let battery_config = BatteryConfig {
+        backed_buses: None,
         equipment_id: None,
         zone_id: None,
         capacity_j: BATTERY_CAPACITY_J,
@@ -149,6 +150,11 @@ fn build_dwelling(scratch: &Path, tag: &str, time_res_s: u64) -> Dwelling {
         grid_forming: None,
         min_dwell_steps: 0,
         der_1547: None,
+        bypass_mode: false,
+        pass_through_limit_w: None,
+        bypass_efficiency: None,
+        bypass_charge_limit_w: None,
+        island_transfer: IslandTransfer::StepLag,
     };
     let config =
         EquipmentConfig::from_typed("Battery".to_string(), "Battery".to_string(), battery_config)

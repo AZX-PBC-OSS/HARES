@@ -630,11 +630,18 @@ pub fn autosize_equipment_capacities(
             // is also a supported construction path, so retain its override when
             // the bag does not duplicate it.
             preserve_typed_config_field(spec, "secondary_pf");
-            spec.typed_config = Some(
+            let electrical_bus_id = spec
+                .typed_config
+                .as_ref()
+                .map(|config| config.electrical_bus_id);
+            let mut rebuilt =
                 rebuild_hvac_typed_config(&spec.name, &spec.parameters, &ctx.duct_params).map_err(
                     |e| hares_types::HaresError::Dwelling(format!("autosize rebuild: {e}")),
-                )?,
-            );
+                )?;
+            if let Some(bus_id) = electrical_bus_id {
+                rebuilt.electrical_bus_id = bus_id;
+            }
+            spec.typed_config = Some(rebuilt);
         }
     }
 
@@ -891,10 +898,16 @@ pub fn autosize_water_heater_capacities(
         // A rebuild that fails is an error naming the water heater: silently
         // leaving the raw spec in place would run autosized parameters
         // through placeholder-capacity equipment.
-        spec.typed_config = Some(
-            rebuild_wh_typed_config(&spec.name, &spec.parameters)
-                .map_err(|e| hares_types::HaresError::Dwelling(format!("autosize rebuild: {e}")))?,
-        );
+        let electrical_bus_id = spec
+            .typed_config
+            .as_ref()
+            .map(|config| config.electrical_bus_id);
+        let mut rebuilt = rebuild_wh_typed_config(&spec.name, &spec.parameters)
+            .map_err(|e| hares_types::HaresError::Dwelling(format!("autosize rebuild: {e}")))?;
+        if let Some(bus_id) = electrical_bus_id {
+            rebuilt.electrical_bus_id = bus_id;
+        }
+        spec.typed_config = Some(rebuilt);
     }
     Ok(())
 }
@@ -1103,6 +1116,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -1264,6 +1279,7 @@ mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         };
         let mut specs = vec![spec];
 
@@ -1324,6 +1340,7 @@ mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         };
         let mut specs = vec![spec];
 
@@ -1392,6 +1409,7 @@ mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         };
         let mut specs = vec![spec];
 
@@ -1454,6 +1472,7 @@ mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         };
         let mut specs = vec![spec];
 
@@ -1522,6 +1541,7 @@ mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         };
         let mut specs = vec![spec];
 
@@ -1589,6 +1609,7 @@ mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         };
         let mut specs = vec![spec];
 
@@ -1687,6 +1708,7 @@ mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         };
 
         // The declared twin: an up-front resolve with a stated capacity.
@@ -1817,6 +1839,7 @@ mod tests {
                 primary_role: None,
                 heating_setpoint_source: None,
                 cooling_setpoint_source: None,
+                electrical_bus_id: None,
             }
         };
         let mut specs = vec![
@@ -1926,6 +1949,7 @@ mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         };
         let mut specs = vec![spec];
 
@@ -1975,6 +1999,7 @@ mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         };
         let mut specs = vec![spec];
 
@@ -2173,6 +2198,7 @@ mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         };
         let mut specs = vec![spec];
 
@@ -2236,6 +2262,7 @@ mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         };
         let mut specs = vec![spec];
 
@@ -2303,6 +2330,7 @@ mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         };
         let mut specs = vec![spec];
 
@@ -3384,6 +3412,7 @@ mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         }
     }
 
@@ -3401,14 +3430,14 @@ mod tests {
         let config: hares_equipment::ElectricResistanceWaterHeaterConfig =
             serde_json::from_value(json!({"branch_circuit": branch_circuit}))
                 .expect("the typed water-heater config deserializes");
-        spec.typed_config = Some(
-            hares_equipment::EquipmentConfig::from_typed(
-                "Electric Resistance Water Heater".to_string(),
-                "Electric Resistance Water Heater".to_string(),
-                config,
-            )
-            .expect("the typed water-heater config builds"),
-        );
+        let mut typed = hares_equipment::EquipmentConfig::from_typed(
+            "Electric Resistance Water Heater".to_string(),
+            "Electric Resistance Water Heater".to_string(),
+            config,
+        )
+        .expect("the typed water-heater config builds");
+        typed.electrical_bus_id = hares_types::BusId(1);
+        spec.typed_config = Some(typed);
 
         let mut specs = vec![spec];
         autosize_water_heater_capacities(&mut specs, Some(3.0), 10.0)
@@ -3423,6 +3452,15 @@ mod tests {
             rebuilt.branch_circuit,
             serde_json::from_value(branch_circuit).expect("the expected branch circuit"),
             "the rebuild must not drop the typed instance's branch circuit"
+        );
+        assert_eq!(
+            specs[0]
+                .typed_config
+                .as_ref()
+                .expect("autosizing rebuilds the typed config")
+                .electrical_bus_id,
+            hares_types::BusId(1),
+            "the rebuild must not drop the typed instance's electrical bus"
         );
     }
 
@@ -3580,6 +3618,7 @@ mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         };
         let mut specs = vec![spec];
 
@@ -3927,6 +3966,7 @@ mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         };
         let mut specs = vec![spec];
 

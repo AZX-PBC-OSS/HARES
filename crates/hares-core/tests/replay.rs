@@ -432,6 +432,8 @@ fn replay_manifest_round_trips_the_declared_grid_service() {
         frequency_hz: 50.0,
         nominal_frequency_hz: 50.0,
         island_bus_voltage_pu: None,
+        main_energized_fraction: 1.0,
+        sub_buses: Vec::new(),
     };
     assert_eq!(
         replayed_dwelling.latest_env().grid,

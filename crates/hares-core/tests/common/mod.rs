@@ -1,9 +1,180 @@
-//! Shared integration-test helpers for EV scenario runs.
+//! Shared integration-test helpers for the hares-core suites.
 //!
-//! One home for the charging-isolating charge-day metric so the EV
-//! regression suites (ev_thermal_regressions, equipment_id_regressions)
-//! cannot drift apart — the pre-fix copies were byte-identical and the
-//! metric itself counted heater-only days as charge-days.
+//! One home for the synthetic dwelling TOML, the constant-power scheduled
+//! load, the baseline [`BatteryConfig`], and the EV charge-day metric, so the
+//! suites that assemble synthetic dwellings cannot drift apart. Each
+//! integration test target compiles this module independently and uses a
+//! different subset of helpers, so the module allows `dead_code` rather
+//! than duplicating each helper per target.
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use hares_core::Dwelling;
+use hares_equipment::config::ConfigValue;
+use hares_equipment::scheduled_load::ScheduledLoad;
+use hares_equipment::{BatteryConfig, Equipment, EquipmentConfig};
+use hares_types::{BusId, EndUse, IslandTransfer};
+
+/// A synthetic single-bus dwelling TOML body with `building_id`,
+/// `duration_secs`, and an optional verbosity-`report_verbosity` `Memory`
+/// report whose recorded rows let a test assert output columns beside
+/// telemetry.
+pub fn synthetic_dwelling_toml(
+    building_id: u32,
+    duration_secs: u32,
+    report_verbosity: Option<u8>,
+) -> String {
+    let report = report_verbosity.map_or_else(String::new, |verbosity| {
+        format!(
+            "\n[[simulation.reports]]\nname = \"frame\"\nselection = {{ verbosity = {verbosity} }}\n\
+             destination = \"memory\"\n"
+        )
+    });
+    format!(
+        r#"building_id = {building_id}
+
+[simulation]
+start_time = "2024-06-15T12:00:00Z"
+time_res = 60
+duration = {duration_secs}
+output_chunk_size = 1000
+master_seed = 0
+{report}
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 120.0
+
+[materials]
+wall_r_value_m2_k_w = 2.8
+
+[hvac]
+equipment_name = "none"
+
+[weather]
+outdoor_temp_c = 20.0
+dew_point_c = 10.0
+rel_humidity_pct = 50.0
+pressure_kpa = 101.325
+
+[infiltration]
+ach = 0.0
+
+[schedule]
+occupancy = 0.0
+"#
+    )
+}
+
+/// Write [`synthetic_dwelling_toml`] to `path`.
+pub fn write_synthetic_dwelling_toml(
+    path: &Path,
+    building_id: u32,
+    duration_secs: u32,
+    report_verbosity: Option<u8>,
+) {
+    std::fs::write(
+        path,
+        synthetic_dwelling_toml(building_id, duration_secs, report_verbosity),
+    )
+    .expect("failed to write synthetic TOML");
+}
+
+/// A constant-power scheduled load of `watts` on `bus`. `equipment_type`
+/// selects the class whose default ZIP model the load uses (for example
+/// `"Lighting"`); pass `None` `zip` to keep that class default.
+pub fn add_scheduled_load(
+    dwelling: &mut Dwelling,
+    name: &str,
+    watts: f64,
+    bus: BusId,
+    equipment_type: &'static str,
+) {
+    add_scheduled_load_with_zip(dwelling, name, watts, bus, equipment_type, None);
+}
+
+/// A constant-power scheduled load with an optional reactive ZIP model
+/// override.
+pub fn add_scheduled_load_with_zip(
+    dwelling: &mut Dwelling,
+    name: &str,
+    watts: f64,
+    bus: BusId,
+    equipment_type: &'static str,
+    zip: Option<hares_physics::zip::ZipLoad>,
+) {
+    let env = dwelling.latest_env().clone();
+    let mut raw: HashMap<String, ConfigValue> = HashMap::new();
+    raw.insert("power_schedule_source".to_string(), "constant".into());
+    raw.insert("power_constant_w".to_string(), watts.into());
+    raw.insert("sensible_gain_fraction".to_string(), 0.5.into());
+    raw.insert("zone_id".to_string(), 1.0.into());
+    let mut config = EquipmentConfig::raw(name.to_string(), "ScheduledLoad".to_string(), raw);
+    config.electrical_bus_id = bus;
+    config.zip = zip;
+    let mut eq = ScheduledLoad::new(config.clone(), EndUse::LIGHTING, equipment_type);
+    eq.init(&config, &env).expect("init ScheduledLoad");
+    dwelling
+        .add_equipment(Box::new(eq))
+        .expect("add_equipment must succeed");
+}
+
+/// A baseline [`BatteryConfig`] for tests that vary only a few fields: a
+/// 10 kWh pack at 60% SOC with a 5 kW charge/discharge limit, no bypass,
+/// and a `StepLag` transfer. Callers use struct-update syntax
+/// (`BatteryConfig { max_discharge_w: ..., ..default_test_battery_config() }`).
+pub fn default_test_battery_config() -> BatteryConfig {
+    BatteryConfig {
+        backed_buses: None,
+        equipment_id: None,
+        zone_id: None,
+        capacity_j: 10.0 * 3.6e6,
+        max_charge_w: 5000.0,
+        max_discharge_w: 5000.0,
+        n_series: None,
+        n_parallel: None,
+        ah_cell: None,
+        v_cell: None,
+        cell_resistance_ohm: None,
+        pack_voltage_v: None,
+        chemistry: None,
+        standby_power_w: Some(0.0),
+        self_discharge_pct_per_day: None,
+        min_soc: Some(0.1),
+        max_soc: None,
+        initial_soc: Some(0.6),
+        initial_cell_temp_c: None,
+        import_limit_w: None,
+        export_limit_w: None,
+        dc_pv: None,
+        inverter_ac_limit_w: None,
+        dc_dc_efficiency: None,
+        heater_power_w: None,
+        heater_threshold_c: None,
+        min_discharge_temp_c: None,
+        full_power_temp_c: None,
+        min_charge_temp_c: None,
+        cell_thermal_mass_j_per_k: None,
+        cell_ua_w_per_k: None,
+        inverter_efficiency: None,
+        charge_efficiency: None,
+        discharge_efficiency: None,
+        bms_mode: None,
+        grid_export_rule: None,
+        power_factor: None,
+        inverter_capacity_va: None,
+        grid_forming: None,
+        min_dwell_steps: 0,
+        der_1547: None,
+        bypass_mode: false,
+        pass_through_limit_w: None,
+        bypass_efficiency: None,
+        bypass_charge_limit_w: None,
+        island_transfer: IslandTransfer::StepLag,
+    }
+}
 
 /// Inject a published-HPXML Level-2 EV (75 kWh pack, 11.5 kW charger) into
 /// `hpxml`'s `<Systems>` element, linking the vehicle to its charger by the

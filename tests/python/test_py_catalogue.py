@@ -302,3 +302,44 @@ def test_catalogues_from_different_dwellings_compare_equal(result) -> None:
     first = build(result_config()).catalogue()
     assert first == result.catalogue
     assert first.digest() == result.catalogue.digest()
+
+
+def test_multi_bus_dwelling_declares_conditional_bus_columns() -> None:
+    """A multi-bus dwelling declares the per-bus and switchover columns; a
+    legacy single-bus dwelling declares none of them."""
+    from hares import EV, Battery
+
+    dw = build(result_config())
+    dw.add_ev(
+        EV(
+            "SubEv",
+            capacity_j=2.7e8,
+            max_charging_power_w=1000.0,
+            electrical_bus_id=1,
+            initial_soc=0.2,
+            battery_temp_c=20.0,
+        )
+    )
+    dw.add_battery(
+        Battery(
+            "SubBattery",
+            capacity_j=5.0e7,
+            backed_buses=[1],
+            initial_soc=0.8,
+        )
+    )
+    catalogue = dw.catalogue()
+    switchover = catalogue["Bus 1 Switchover Unserved Energy (J)"]
+    assert switchover.unit == "J"
+    assert switchover.kind == "energy"
+    assert switchover.aggregation == "sum"
+    assert switchover.sampling == "interval-total"
+    names = [variable.name for variable in catalogue.variables()]
+    assert "Bus 1 Net Active Power (kW)" in names
+    assert "Bus 1 Energized (bool)" in names
+
+    single_bus = build(result_config()).catalogue()
+    assert not any(
+        variable.name.startswith(("Bus ", "Island Component "))
+        for variable in single_bus.variables()
+    )

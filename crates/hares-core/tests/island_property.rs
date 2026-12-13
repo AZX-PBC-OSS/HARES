@@ -27,8 +27,8 @@ use hares_equipment::battery::Battery;
 use hares_equipment::config::ConfigValue;
 use hares_equipment::scheduled_load::ScheduledLoad;
 use hares_equipment::{BatteryConfig, Equipment, EquipmentConfig};
-use hares_types::EndUse;
 use hares_types::telemetry_keys as tk;
+use hares_types::{EndUse, IslandTransfer};
 use rand::RngExt;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
@@ -134,6 +134,7 @@ fn build_case(scratch: &Path, case: (usize, IslandCase)) -> Dwelling {
         .expect("add_equipment must succeed");
 
     let battery_config = BatteryConfig {
+        backed_buses: None,
         equipment_id: None,
         zone_id: None,
         capacity_j: BATTERY_CAPACITY_J,
@@ -185,6 +186,11 @@ fn build_case(scratch: &Path, case: (usize, IslandCase)) -> Dwelling {
         } else {
             None
         },
+        bypass_mode: false,
+        pass_through_limit_w: None,
+        bypass_efficiency: None,
+        bypass_charge_limit_w: None,
+        island_transfer: IslandTransfer::StepLag,
     };
     let config =
         EquipmentConfig::from_typed("Battery".to_string(), "Battery".to_string(), battery_config)
@@ -274,7 +280,10 @@ fn the_island_properties_hold_over_the_random_ensemble() {
             dwelling.step().expect("the islanded step");
             if c.trip_1547 {
                 assert!(
-                    !dwelling.latest_env().grid.bus_energized(),
+                    !dwelling
+                        .latest_env()
+                        .grid
+                        .bus_energized(hares_types::BusId::MAIN),
                     "case {index} step {step}: a latched 1547 trip is no \
                      island source: the bus must stay dead"
                 );

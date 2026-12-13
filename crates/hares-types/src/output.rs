@@ -484,6 +484,12 @@ pub enum Sampling {
     /// The value at the step's end: the right reading for a state, stock,
     /// timer or running total.
     InstantAtEnd,
+    /// The total over the step's interval: the right reading for a quantity
+    /// the step accumulates rather than a rate. The step's value is already
+    /// the interval's total (an energy in joules), so a report's over-time
+    /// aggregation sums the per-step totals without re-weighting by the
+    /// step length.
+    IntervalTotal,
 }
 
 /// Describes one observable channel an equipment or actor produces, typed:

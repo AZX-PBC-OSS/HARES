@@ -7,8 +7,20 @@
 //! recomputed over the mutated payload) so the inner JSON and postcard
 //! decoders are the code that rejects the input.
 
-use hares_fuzz::checkpoint::{CheckpointProbe, PROBE_VERSION, crc_frame, versioned_crc_frame};
+use arbitrary::Arbitrary;
+use hares_fuzz::checkpoint::{
+    CheckpointFrame, CheckpointProbe, PROBE_VERSION, crc_frame, versioned_crc_frame,
+};
 use hares_types::{EquipmentId, HaresError};
+
+/// Split a committed corpus seed exactly as the `checkpoint_decode` target
+/// does: the leading bytes select the [`CheckpointFrame`] variant and the
+/// remainder is the payload handed to that variant's decoder.
+fn split_seed(seed: &[u8]) -> (CheckpointFrame, &[u8]) {
+    let mut input = arbitrary::Unstructured::new(seed);
+    let frame = CheckpointFrame::arbitrary(&mut input).expect("a seed selects a frame variant");
+    (frame, input.take_rest())
+}
 
 fn probe() -> CheckpointProbe {
     CheckpointProbe {
@@ -142,4 +154,48 @@ fn raw_json_bytes_never_panic_the_gated_decoder() {
             "arbitrary bytes cannot decode into a checkpoint: {payload:?}"
         );
     }
+}
+
+/// The committed `checkpoint_decode` seeds must reach their intended inner
+/// decoder rather than being rejected at a checksum gate or selecting the
+/// wrong variant. Each seed carries the 4-byte little-endian selector the
+/// locked `arbitrary` derive consumes, so the fuzzer starts from a payload
+/// that actually exercises the JSON, SHA-256, and postcard paths.
+#[test]
+fn committed_seeds_select_their_variant_and_reach_the_inner_decoder() {
+    // A raw SHA-256 frame: the selector names `RawSha256`, so the payload
+    // must verify its own checksum and yield the JSON content.
+    let (frame, payload) = split_seed(include_bytes!("../corpus/checkpoint_decode/sha256_json"));
+    assert!(matches!(frame, CheckpointFrame::RawSha256), "got {frame:?}");
+    let content = hares_core::checksum::verify_sha256(payload)
+        .expect("the committed SHA-256 seed must pass its own integrity gate");
+    assert_eq!(content, b"{\"format_version\":29}");
+
+    // Bare JSON: the selector names `FramedJson`, so the decoder frames it and
+    // then reaches the gated deserializer, which rejects the incomplete
+    // checkpoint with a deserializer error rather than a checksum error.
+    let (frame, payload) = split_seed(include_bytes!("../corpus/checkpoint_decode/raw_json"));
+    assert!(
+        matches!(frame, CheckpointFrame::FramedJson),
+        "got {frame:?}"
+    );
+    let framed = hares_core::checksum::write_with_sha256(payload);
+    let content = hares_core::checksum::verify_sha256(&framed)
+        .expect("the decoder's own SHA-256 frame must verify");
+    let err = hares_core::DwellingCheckpoint::deserialize_gated(content)
+        .expect_err("an incomplete checkpoint cannot deserialize");
+    assert!(matches!(err, HaresError::Io(_)), "got: {err:?}");
+
+    // A bare postcard payload: the selector names `FramedPostcard`, so the
+    // decoder wraps it in a CRC frame that the postcard decoder accepts.
+    let (frame, payload) = split_seed(include_bytes!("../corpus/checkpoint_decode/postcard"));
+    assert!(
+        matches!(frame, CheckpointFrame::FramedPostcard),
+        "got {frame:?}"
+    );
+    let decoded: CheckpointProbe = hares_equipment::load_postcard(&crc_frame(payload))
+        .expect("the committed postcard seed must pass the CRC gate and decode");
+    assert_eq!(decoded.id, 5);
+    assert!(decoded.values.is_empty());
+    assert!(decoded.label.is_empty());
 }

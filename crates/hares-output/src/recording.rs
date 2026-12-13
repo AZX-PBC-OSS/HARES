@@ -37,8 +37,10 @@ use crate::columns::{
     RETURN_TEMP_SUFFIX, RUNTIME_COOLING_SETPOINT_COL, RUNTIME_FRACTION_SUFFIX,
     RUNTIME_HEATING_SETPOINT_COL, SCHEDULE_SUFFIX, SCHEDULED_COOLING_SETPOINT_COL,
     SCHEDULED_HEATING_SETPOINT_COL, SETPOINT_SUFFIX, SHR_SUFFIX, SOC_SUFFIX, SPEED_SUFFIX,
-    SUPPLY_AIR_TEMP_SUFFIX, SUPPLY_TEMP_SUFFIX, end_use_electric_power_column,
-    is_reserved_output_column_name,
+    SUPPLY_AIR_TEMP_SUFFIX, SUPPLY_TEMP_SUFFIX, bus_energized_column, bus_net_active_power_column,
+    bus_net_reactive_power_column, bus_switchover_unserved_energy_column, bus_voltage_column,
+    end_use_electric_power_column, is_reserved_output_column_name,
+    island_component_excess_power_column, island_component_unserved_power_column,
 };
 
 /// The schema's value columns as a name-to-position map: the freeze-time
@@ -629,6 +631,26 @@ pub struct DwellingColumns {
     pub runtime_cooling_setpoint: Option<TelemetryColumn>,
 }
 
+/// The frozen producer slots of one bus's conditional output columns.
+/// `None` on a slot the frozen schema does not carry (a legacy single-bus
+/// schema, or a frozen schema that predates the bus).
+#[derive(Debug, Default, Clone)]
+pub struct BusColumns {
+    pub bus_id: hares_types::BusId,
+    pub net_active_w: Option<usize>,
+    pub net_reactive_var: Option<usize>,
+    pub voltage_pu: Option<usize>,
+    pub energized: Option<usize>,
+    pub switchover_unserved_energy_j: Option<usize>,
+}
+
+/// The frozen producer slots of one island component's imbalance columns.
+#[derive(Debug, Default, Clone)]
+pub struct IslandComponentColumns {
+    pub unserved_w: Option<usize>,
+    pub excess_w: Option<usize>,
+}
+
 /// Resolves the dwelling-level columns of the row plan against the
 /// freeze-time column index. Runs once per plan build, never per step.
 fn build_dwelling_columns(
@@ -694,6 +716,13 @@ pub struct OutputRowBindings {
     /// slot), and the not-nullable columns a roster change orphaned. The
     /// step marks them valid after the producers write.
     pub always_valid_slots: Vec<usize>,
+    /// The conditional per-bus columns, in the bus order the catalogue
+    /// emitted (main first, then ascending non-main). Every slot is `None`
+    /// on a legacy single-bus schema.
+    pub buses: Vec<BusColumns>,
+    /// The conditional per-island-component columns, in canonical component
+    /// order. Every slot is `None` on a single-component schema.
+    pub island_components: Vec<IslandComponentColumns>,
     /// The diagnostics block's slots, present only when the frozen schema
     /// carries the block (the run requested the diagnostics report). The
     /// per-step gate rides this `Option`: with `None` the step reads and
@@ -834,11 +863,15 @@ pub fn build_output_row_bindings(
     equipment: &[&dyn Equipment],
     actors: &[(&str, Option<&Telemetry>)],
     expected: &HashSet<String>,
+    buses: &[hares_types::BusId],
+    island_components: &[hares_types::BusId],
 ) -> Result<OutputRowBindings, HaresError> {
     let first_hvac = equipment
         .iter()
         .position(|eq| eq.descriptor().end_use.is_hvac_or_water_heating());
     let dwelling = build_dwelling_columns(column_index, first_hvac);
+    let bus_columns = build_bus_columns(column_index, buses);
+    let island_components = build_island_component_columns(column_index, island_components);
     let equipment_columns = plan_equipment_columns(equipment, column_index, expected)?;
     let end_use_aggregates = build_end_use_aggregate_indices(equipment, column_index);
     // A hybrid battery books the DC-PV-to-battery transfer to both the
@@ -907,8 +940,56 @@ pub fn build_output_row_bindings(
         pv_end_use_slot,
         actors: build_actor_column_map(actors, column_index),
         always_valid_slots,
+        buses: bus_columns,
+        island_components,
         diagnostics: build_diagnostics_bindings(schema),
     })
+}
+
+/// Resolves the conditional per-bus columns against the freeze-time column
+/// index, one entry per bus the catalogue emitted columns for. A name the
+/// frozen schema lacks resolves to `None` (a frozen schema that predates
+/// the bus), so the record path writes nothing for it.
+fn build_bus_columns(
+    column_index: &HashMap<String, usize>,
+    buses: &[hares_types::BusId],
+) -> Vec<BusColumns> {
+    buses
+        .iter()
+        .map(|&bus_id| BusColumns {
+            bus_id,
+            net_active_w: column_index
+                .get(&bus_net_active_power_column(bus_id))
+                .copied(),
+            net_reactive_var: column_index
+                .get(&bus_net_reactive_power_column(bus_id))
+                .copied(),
+            voltage_pu: column_index.get(&bus_voltage_column(bus_id)).copied(),
+            energized: column_index.get(&bus_energized_column(bus_id)).copied(),
+            switchover_unserved_energy_j: column_index
+                .get(&bus_switchover_unserved_energy_column(bus_id))
+                .copied(),
+        })
+        .collect()
+}
+
+/// Resolves the conditional per-island-component columns against the
+/// freeze-time column index, one entry per canonical component root bus id.
+fn build_island_component_columns(
+    column_index: &HashMap<String, usize>,
+    island_components: &[hares_types::BusId],
+) -> Vec<IslandComponentColumns> {
+    island_components
+        .iter()
+        .map(|&component| IslandComponentColumns {
+            unserved_w: column_index
+                .get(&island_component_unserved_power_column(component))
+                .copied(),
+            excess_w: column_index
+                .get(&island_component_excess_power_column(component))
+                .copied(),
+        })
+        .collect()
 }
 
 /// The producer slots the current bindings claim: the dwelling totals',
@@ -1291,6 +1372,7 @@ mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         }
     }
 
@@ -1330,6 +1412,8 @@ mod tests {
             ]
             .into_iter()
             .collect(),
+            &[],
+            &[],
         )
         .expect_err("schema drift for a known equipment must be a typed error");
         assert!(
@@ -1366,6 +1450,8 @@ mod tests {
             &["Total Electric Power (kW)".to_string()]
                 .into_iter()
                 .collect(),
+            &[],
+            &[],
         )
         .expect("reserved-aggregate shadowing must not error");
         let cols = &bindings.equipment[0];
@@ -1776,6 +1862,9 @@ mod tests {
                 .collect(),
             zones: Vec::new(),
             actors: Vec::new(),
+            buses: Vec::new(),
+            island_components: Vec::new(),
+            has_immediate_transfer: false,
         };
         crate::build_catalogue(&input).expect("the test catalogue builds")
     }
@@ -1868,6 +1957,9 @@ mod tests {
                 .collect(),
             zones,
             actors: Vec::new(),
+            buses: Vec::new(),
+            island_components: Vec::new(),
+            has_immediate_transfer: false,
         };
         let catalogue = crate::build_catalogue(&input).expect("the specs catalogue builds");
         let schema = crate::build_schema(&catalogue, 8, false);

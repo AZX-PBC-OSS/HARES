@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset};
 use hares_types::{
-    ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput, CorePerformance,
-    CoreState, DRLevel, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor,
-    EquipmentHealthCounts, EquipmentId, ExecutionStage, FuelType, HaresError, OperatingMode,
-    PortContribution, PortDeclaration, PortSlots, Telemetry, TelemetryField, TelemetrySlotCache,
-    ThermalCategory, Warning,
+    BusAvailability, ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput,
+    CorePerformance, CoreState, DRLevel, ElectricPower, EndUse, EnvironmentState,
+    EquipmentDescriptor, EquipmentHealthCounts, EquipmentId, ExecutionStage, FuelType, HaresError,
+    OperatingMode, PortContribution, PortDeclaration, PortSlots, Telemetry, TelemetryField,
+    TelemetrySlotCache, ThermalCategory, Warning,
 };
 use serde::{Deserialize, Serialize};
 
@@ -199,6 +199,7 @@ impl Equipment for ElectricBaseboard {
         self.telemetry = default_telemetry();
         register_ebm_telemetry_keys(&mut self.telemetry);
         self.core_output = CoreOutput::default();
+        crate::config::stamp_electrical_bus(&mut self.ports, config)?;
         Ok(())
     }
 
@@ -210,7 +211,8 @@ impl Equipment for ElectricBaseboard {
         // calls or overrides. Gated before override handling; islanded
         // (battery/generator-backed) homes keep an energized bus and are
         // not affected. See docs/outage-behavior.md.
-        if outage_forces_off(&mut self.hvac, env)
+        let bus_id = self.electrical_bus_id();
+        if outage_forces_off(&mut self.hvac, env, bus_id)
             || unavailable_period_forces_off(&mut self.hvac, env, true, false)
         {
             self.operating_mode = OperatingMode::Off;
@@ -253,18 +255,32 @@ impl Equipment for ElectricBaseboard {
         // voltage (the impedance share, P = V²/R, the row's declared
         // shares honored). The control composition (duty) acts on the
         // rated draw; the voltage response multiplies the result.
-        let voltage_multiplier = self.zip.deep_sag_real_multiplier(env.grid.bus_voltage_pu());
+        let voltage_multiplier = self
+            .zip
+            .deep_sag_real_multiplier(env.grid.bus_voltage_pu(self.electrical_bus_id()));
         let thermal_output_w = self.rated_capacity_w * duty * sf * voltage_multiplier;
         let electric_w = thermal_output_w * self.eir;
-        let reactive_power_var =
-            self.zip
-                .reactive_var_cached(&self.zip_pf_cache, electric_w, env.grid.bus_voltage_pu());
+        let reactive_power_var = self.zip.reactive_var_cached(
+            &self.zip_pf_cache,
+            electric_w,
+            env.grid.bus_voltage_pu(self.electrical_bus_id()),
+        );
+        // An immediate island transfer energizes the bus for only part of
+        // the outage's first step: the element draws and delivers heat for
+        // the energized fraction.
+        let availability = BusAvailability::of(&env.grid, self.electrical_bus_id());
+        let switchover_unserved_w = availability.unserved(electric_w);
+        let electric_w = availability.served(electric_w);
+        let reactive_power_var = availability.served(reactive_power_var);
+        let thermal_output_w = availability.served(thermal_output_w);
         let ebm_window = step_equivalent_battery(&self.hvac, env)?;
 
         if thermal_output_w > 0.0 {
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: (electric_w),
                 reactive_power_var,
+                bus_id: self.electrical_bus_id(),
+                switchover_unserved_w,
             })?;
             self.hvac.write_zone_thermal_contributions(
                 ports,
@@ -614,6 +630,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),

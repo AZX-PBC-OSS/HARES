@@ -258,6 +258,13 @@ pub(super) struct StepRecordInputs<'a> {
     /// The envelope solver's component gains for the step: the envelope
     /// gain columns' and the diagnostics block's producer values.
     pub(super) gains: &'a EnvelopeComponentGains,
+    /// The electrical solver, holding the step's per-bus solved state (the
+    /// net active/reactive power and the switchover-unserved energy the
+    /// per-bus columns read after the port accumulators are cleared).
+    pub(super) electrical: &'a hares_envelope::ElectricalSolver,
+    /// The step's per-island-component imbalance, in the topology's canonical
+    /// component order: the per-component columns' producer values.
+    pub(super) island_components: &'a [(f64, f64)],
 }
 
 /// The actor telemetry views the bindings' build reads: each actor's
@@ -648,6 +655,53 @@ impl RecordingLayer {
             writer.write(idx, inputs.env.grid.frequency_hz);
         }
 
+        // Conditional per-bus electrical columns: the solver's per-bus
+        // solved state, the bus voltage and energization, and the
+        // switchover-unserved energy. No slots are bound on a legacy
+        // single-bus schema.
+        for bus_cols in &self.bindings.buses {
+            let bus = bus_cols.bus_id;
+            if let Some(idx) = bus_cols.net_active_w {
+                writer.write(idx, inputs.electrical.bus_net_active_w(bus));
+            }
+            if let Some(idx) = bus_cols.net_reactive_var {
+                writer.write(idx, inputs.electrical.bus_net_reactive_var(bus));
+            }
+            if let Some(idx) = bus_cols.voltage_pu {
+                writer.write(idx, inputs.env.grid.bus_voltage_pu(bus));
+            }
+            if let Some(idx) = bus_cols.energized {
+                writer.write(
+                    idx,
+                    if inputs.env.grid.bus_energized(bus) {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                );
+            }
+            if let Some(idx) = bus_cols.switchover_unserved_energy_j {
+                writer.write(idx, inputs.electrical.bus_switchover_unserved_energy_j(bus));
+            }
+        }
+
+        // Conditional per-island-component imbalance columns, in canonical
+        // component order. A component with no retained entry records zero,
+        // so a utility-up step reports no island imbalance.
+        for (component, cols) in self.bindings.island_components.iter().enumerate() {
+            let (unserved_w, excess_w) = inputs
+                .island_components
+                .get(component)
+                .copied()
+                .unwrap_or((0.0, 0.0));
+            if let Some(idx) = cols.unserved_w {
+                writer.write(idx, unserved_w);
+            }
+            if let Some(idx) = cols.excess_w {
+                writer.write(idx, excess_w);
+            }
+        }
+
         // Setpoint chain: dwelling-level context columns for control auditing.
         // Read from the first HVAC equipment that publishes these keys; setpoint
         // reconciliation writes them to all HVAC equipment telemetry, so any
@@ -834,8 +888,14 @@ fn write_diagnostics_row(
         );
     }
     // The diagnostics CSV's reporting names convert once from SI here.
-    writer.write(diag.electrical_net_w, ports.electrical.net_active_w());
-    writer.write(diag.electrical_net_var, ports.electrical.reactive_power_var);
+    writer.write(
+        diag.electrical_net_w,
+        ports.electrical_totals().net_active_w(),
+    );
+    writer.write(
+        diag.electrical_net_var,
+        ports.electrical_totals().reactive_power_var,
+    );
     writer.write(diag.envelope.port_radiant_w, gains.port_radiant_w);
     writer.write(diag.envelope.port_shortwave_w, gains.port_shortwave_w);
     writer.write(diag.envelope.port_convective_w, gains.port_convective_w);

@@ -23,8 +23,8 @@ use hares_equipment::hvac::CentralAirConditionerConfig;
 use hares_equipment::hvac::HeatPumpCoolerConfig;
 use hares_equipment::hvac::RoomAcConfig;
 use hares_equipment::pv::PvArraySpec;
-use hares_types::BmsMode;
 use hares_types::ChargingStrategy;
+use hares_types::{BmsMode, IslandTransfer};
 
 /// Whether a key's segment is a non-SI unit segment: a whole `kw`, `kwh`,
 /// `kva`, `mi`, `miles` or `mph` token, at the segment's edges or alone
@@ -155,6 +155,7 @@ fn full_pv_config() -> PvConfig {
 
 fn full_battery_config(bms_mode: Option<String>) -> BatteryConfig {
     BatteryConfig {
+        backed_buses: None,
         equipment_id: Some(1),
         zone_id: Some(1),
         capacity_j: 13.5 * 3.6e6,
@@ -195,6 +196,11 @@ fn full_battery_config(bms_mode: Option<String>) -> BatteryConfig {
         grid_forming: Some(true),
         min_dwell_steps: 0,
         der_1547: None,
+        bypass_mode: false,
+        pass_through_limit_w: None,
+        bypass_efficiency: None,
+        bypass_charge_limit_w: None,
+        island_transfer: IslandTransfer::StepLag,
     }
 }
 

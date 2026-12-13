@@ -24,11 +24,11 @@ use std::borrow::Cow;
 use std::time::Duration;
 
 use hares_types::{
-    ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput, CorePerformance,
-    CoreState, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor, EquipmentId,
-    ExecutionStage, FluidNodeId, FluidType, FuelPower, FuelType, HaresError, HeatTransferDirection,
-    LoopId, OperatingMode, PortContribution, PortDeclaration, PortSlots, Telemetry, TelemetryField,
-    TelemetrySlotCache, ThermalCategory, ZoneId, telemetry_keys as tk,
+    BusAvailability, ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput,
+    CorePerformance, CoreState, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor,
+    EquipmentId, ExecutionStage, FluidNodeId, FluidType, FuelPower, FuelType, HaresError,
+    HeatTransferDirection, LoopId, OperatingMode, PortContribution, PortDeclaration, PortSlots,
+    Telemetry, TelemetryField, TelemetrySlotCache, ThermalCategory, ZoneId, telemetry_keys as tk,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1126,6 +1126,16 @@ impl Generator {
         }
     }
 
+    /// Convert a grid-visible net output target into the gross generator
+    /// output required after its parasitic electrical load.
+    fn gross_output_for_net_w(&self, net_w: f64) -> f64 {
+        if self.parasitic_fraction > 0.0 {
+            net_w / (1.0 - self.parasitic_fraction)
+        } else {
+            net_w
+        }
+    }
+
     /// Determine the unconstrained target power before ramp-rate limiting.
     ///
     /// Priority 1: standby suppression (standby_mode && no outage → 0).
@@ -1158,7 +1168,8 @@ impl Generator {
             let desired_import = net_load_w
                 .min(self.grid_import_limit_w)
                 .max(-self.export_limit_w);
-            (net_load_w - desired_import).clamp(0.0, max_ac)
+            self.gross_output_for_net_w((net_load_w - desired_import).clamp(0.0, max_ac))
+                .clamp(0.0, max_ac)
         };
 
         // Enforce minimum operating power regardless of control source.
@@ -1299,7 +1310,9 @@ impl Equipment for Generator {
     }
 
     fn init(&mut self, config: &EquipmentConfig, _env: &EnvironmentState) -> crate::Result<()> {
-        self.init_typed(config)
+        self.init_typed(config)?;
+        crate::config::stamp_electrical_bus(&mut self.ports, config)?;
+        Ok(())
     }
 
     fn set_site_export_allowances(
@@ -1322,6 +1335,30 @@ impl Equipment for Generator {
         self.site_export_allowance_w = budget_w;
         self.local_net_w = allowances.local_net_w;
         Ok(())
+    }
+
+    fn is_island_source_capable(&self) -> bool {
+        self.rated_power_w > 0.0 && self.grid_forming
+    }
+
+    fn available_island_discharge_w(
+        &self,
+        _env: &EnvironmentState,
+        dt: std::time::Duration,
+    ) -> Option<f64> {
+        // A self-consumption generator follows the island net, but this
+        // step's ramp and parasitic load narrow the AC power it can deliver.
+        // A generator has no bypass mode, so the environment does not
+        // change its capability.
+        if !self.island_source_available()
+            || !self.self_consumption_enabled
+            || self.power_setpoint_w.is_some()
+        {
+            return None;
+        }
+        let gross_w =
+            (self.current_power_w + self.delta_w_per_s * dt.as_secs_f64()).min(self.max_ac_w());
+        Some(gross_w * (1.0 - self.parasitic_fraction))
     }
 
     fn island_source_available(&self) -> bool {
@@ -1383,7 +1420,10 @@ impl Equipment for Generator {
         // allowance leaves the equipment's own control untouched. Taking the
         // fields above consumes the allowance after this one step.
         let unconstrained_w = if site_export_allowance_w.is_finite() {
-            unconstrained_w.min(site_export_allowance_w.max(0.0))
+            unconstrained_w.min(
+                self.gross_output_for_net_w(site_export_allowance_w.max(0.0))
+                    .min(self.max_ac_w()),
+            )
         } else {
             unconstrained_w
         };
@@ -1647,6 +1687,36 @@ impl Equipment for Generator {
                 }
             };
 
+        // An immediate island transfer energizes the bus for only part of
+        // the outage's first step: the genset runs, generates, and burns
+        // fuel for the energized fraction only. A StepLag source keeps its
+        // legacy ungated generation on a fully dead bus.
+        let availability = BusAvailability::of(&env.grid, self.electrical_bus_id());
+        let served = |full| {
+            if availability.fraction() == 0.0 {
+                full
+            } else {
+                availability.served(full)
+            }
+        };
+        let output_w = served(output_w);
+        let parasitic_w = served(parasitic_w);
+        let net_output_w = served(net_output_w);
+        let fuel_w = served(fuel_w);
+        let idle_fuel_w = served(idle_fuel_w);
+        let load_fuel_w = served(load_fuel_w);
+        let dc_w = served(dc_w);
+        let inverter_loss_w = served(inverter_loss_w);
+        let stack_cooling_w = served(stack_cooling_w);
+        let q_thermal_available_w = served(q_thermal_available_w);
+        let q_thermal_effective_w = served(q_thermal_effective_w);
+        let q_flue_eff_w = served(q_flue_eff_w);
+        let q_jacket_eff_w = served(q_jacket_eff_w);
+        let q_lube_eff_w = served(q_lube_eff_w);
+        let q_exhaust_eff_w = served(q_exhaust_eff_w);
+        let zone_jacket_loss_w = served(zone_jacket_loss_w);
+        let zone_internal_gain_w = served(zone_internal_gain_w);
+
         // Write electrical port (negative = generation).
         // Net output after deducting parasitic auxiliary loads. Generator reactive
         // power is held at zero. Detailed synchronous genset excitation / power-factor
@@ -1655,6 +1725,8 @@ impl Equipment for Generator {
         ports.accumulate(&PortContribution::Electrical {
             active_power_w: (-net_output_w),
             reactive_power_var: 0.0,
+            bus_id: self.electrical_bus_id(),
+            switchover_unserved_w: 0.0,
         })?;
 
         // Write fuel port.
@@ -1768,7 +1840,7 @@ impl Equipment for Generator {
             }
         }
 
-        let mode = if output_w > IDLE_W_THRESHOLD {
+        let mode = if is_running {
             OperatingMode::Standby
         } else {
             OperatingMode::Off
@@ -2637,6 +2709,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -3738,6 +3812,76 @@ mod tests {
     // =======================================================================
     // Parasitic load
     // =======================================================================
+
+    #[test]
+    fn partial_bus_availability_scales_generator_flows_and_component_telemetry() {
+        let cfg = gen_config(&[
+            (KEY_ETA_THERMAL, ConfigValue::Float(0.4)),
+            (KEY_LOOP_ID, ConfigValue::Float(1.0)),
+            (KEY_FLOW_RATE_KG_S, ConfigValue::Float(1.0)),
+            (KEY_SUPPLY_TEMP_C, ConfigValue::Float(80.0)),
+            (KEY_RETURN_TEMP_C, ConfigValue::Float(20.0)),
+            (KEY_PARASITIC_FRACTION, ConfigValue::Float(0.05)),
+            (KEY_ZONE_ID, ConfigValue::Float(1.0)),
+        ]);
+        let run = |state: &EnvironmentState| {
+            let mut generator = Generator::new(cfg.clone(), GeneratorKind::GasGenerator);
+            generator.init(&cfg, state).unwrap();
+            generator
+                .apply_control(&ControlSignal::PowerSetpoint {
+                    active_power_w: 5000.0,
+                    reactive_power_var: None,
+                    min_soc: None,
+                    max_soc: None,
+                })
+                .unwrap();
+            let mut ports = ports_for(&generator);
+            generator
+                .step(state, Duration::from_secs(1), &mut ports)
+                .unwrap();
+            (generator, ports)
+        };
+
+        let full = run(&base_env());
+        let mut transfer_env = base_env();
+        transfer_env.grid.voltage_pu = 0.0;
+        transfer_env.grid.island_bus_voltage_pu = Some(1.0);
+        transfer_env.grid.main_energized_fraction = 0.5;
+        let partial = run(&transfer_env);
+
+        for key in [
+            tk::ELECTRIC_OUTPUT_KW,
+            tk::PARASITIC_KW,
+            tk::FUEL_INPUT_W,
+            tk::FUEL_IDLE_W,
+            tk::FUEL_LOAD_W,
+            tk::THERMAL_AVAILABLE_W,
+            tk::THERMAL_OUTPUT_W,
+            tk::FLUE_LOSS_W,
+            tk::JACKET_WATER_W,
+            tk::LUBE_OIL_W,
+            tk::EXHAUST_WATER_W,
+        ] {
+            let full_value = full.0.telemetry().get(key).unwrap();
+            let partial_value = partial.0.telemetry().get(key).unwrap();
+            assert!(full_value > 0.0, "fixture: {key} must be active");
+            assert!(
+                (partial_value - full_value * 0.5).abs() < 1e-9 * full_value,
+                "{key} must follow the energized fraction: full {full_value}, partial {partial_value}"
+            );
+        }
+        assert!(
+            (partial.1.fluid[0].total_thermal_power_w
+                - full.1.fluid[0].total_thermal_power_w * 0.5)
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            (partial.1.electrical.generation_power_w - full.1.electrical.generation_power_w * 0.5)
+                .abs()
+                < 1e-9
+        );
+    }
 
     #[test]
     fn parasitic_fraction_deducts_from_net_output() {
@@ -5149,6 +5293,83 @@ mod tests {
         assert!(
             !generator.island_source_available(),
             "disabled generator cannot island the home"
+        );
+    }
+
+    #[test]
+    fn step_lag_dead_bus_keeps_the_legacy_generator_run() {
+        let config = gen_config(&[(KEY_DELTA_W_PER_S, 100000.0.into())]);
+        let run = |state: &EnvironmentState| {
+            let mut generator = Generator::new(config.clone(), GeneratorKind::GasGenerator);
+            generator.init(&config, state).unwrap();
+            generator
+                .apply_control(&ControlSignal::PowerSetpoint {
+                    active_power_w: 5000.0,
+                    reactive_power_var: None,
+                    min_soc: None,
+                    max_soc: None,
+                })
+                .unwrap();
+            let mut ports = ports_for(&generator);
+            generator
+                .step(state, Duration::from_secs(1), &mut ports)
+                .unwrap();
+            (generator, ports)
+        };
+
+        let full = run(&base_env());
+        let mut dead_env = base_env();
+        dead_env.grid.voltage_pu = 0.0;
+        dead_env.grid.island_bus_voltage_pu = None;
+        dead_env.grid.main_energized_fraction = 0.0;
+        let dead = run(&dead_env);
+
+        assert!(full.1.electrical.generation_power_w < 0.0);
+        assert_eq!(
+            dead.1.electrical.generation_power_w, full.1.electrical.generation_power_w,
+            "a source's StepLag dead-bus step must retain its legacy generation"
+        );
+        assert_eq!(
+            dead.0.telemetry().get(tk::FUEL_INPUT_W),
+            full.0.telemetry().get(tk::FUEL_INPUT_W),
+            "the legacy dead-bus generator run burns the same fuel"
+        );
+    }
+
+    /// Only load-following control can offer additional same-step discharge
+    /// to a downstream device; an explicit setpoint remains a fixed command.
+    #[test]
+    fn island_discharge_capability_requires_load_following_control() {
+        let config = gen_config(&[(KEY_DELTA_W_PER_S, 100000.0.into())]);
+        let env = base_env();
+        let mut generator = Generator::new(config.clone(), GeneratorKind::GasGenerator);
+        generator.init(&config, &env).unwrap();
+        assert_eq!(
+            generator.available_island_discharge_w(&env, Duration::from_secs(60)),
+            Some(10000.0)
+        );
+
+        generator
+            .apply_control(&ControlSignal::PowerSetpoint {
+                active_power_w: 1000.0,
+                reactive_power_var: None,
+                min_soc: None,
+                max_soc: None,
+            })
+            .expect("explicit generator setpoint");
+        assert_eq!(
+            generator.available_island_discharge_w(&env, Duration::from_secs(60)),
+            None,
+            "a fixed setpoint cannot follow a downstream recharge"
+        );
+
+        generator
+            .apply_control(&ControlSignal::ModeOverrideRelease)
+            .expect("release the fixed setpoint");
+        assert_eq!(
+            generator.available_island_discharge_w(&env, Duration::from_secs(60)),
+            Some(10000.0),
+            "releasing the command restores load-following capability"
         );
     }
 

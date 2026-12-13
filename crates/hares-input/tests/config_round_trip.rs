@@ -19,8 +19,8 @@ use hares_equipment::{
     PvConfig, PvIamConfig, PvInverterModelConfig, PvShadingConfig, VentilationConfig,
 };
 use hares_types::{
-    BoundaryPolicy, EnvironmentState, EvDriverMode, FuelType, GridState, ScheduleSourceConfig,
-    SurfaceIrradiance, WeatherState, ZoneId, ZoneState,
+    BoundaryPolicy, EnvironmentState, EvDriverMode, FuelType, GridState, IslandTransfer,
+    ScheduleSourceConfig, SurfaceIrradiance, WeatherState, ZoneId, ZoneState,
 };
 
 fn sample_duct_config() -> DuctConfig {
@@ -479,6 +479,7 @@ fn sample_heat_pump_water_heater_config() -> HeatPumpWaterHeaterConfig {
 
 fn sample_battery_config() -> BatteryConfig {
     BatteryConfig {
+        backed_buses: None,
         equipment_id: Some(15),
         zone_id: Some(1),
         capacity_j: 48600000.0,
@@ -519,6 +520,11 @@ fn sample_battery_config() -> BatteryConfig {
         grid_forming: Some(true),
         min_dwell_steps: 0,
         der_1547: None,
+        bypass_mode: false,
+        pass_through_limit_w: None,
+        bypass_efficiency: None,
+        bypass_charge_limit_w: None,
+        island_transfer: IslandTransfer::StepLag,
     }
 }
 
@@ -710,6 +716,8 @@ fn sample_env() -> EnvironmentState {
             frequency_hz: 60.0,
             nominal_frequency_hz: 60.0,
             island_bus_voltage_pu: None,
+            main_energized_fraction: 1.0,
+            sub_buses: Vec::new(),
         },
         schedule_row: None,
         unavailable_periods: hares_types::UnavailablePeriodState::default(),

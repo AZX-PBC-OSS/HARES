@@ -223,6 +223,70 @@ coordinated load-first pipeline: the pack charges from the shared DC bus,
 standalone arrays keep solar priority, and the premise net export stays at or
 below the limit.
 
+## Electrical sub-buses and inline UPS bypass
+
+Every electrical equipment constructor accepts `electrical_bus_id` (a
+non-negative integer, or `None` for the main utility service bus): the bus its
+electrical port is wired to. A non-main bus is a backed sub-bus behind an
+inline UPS or another island source. `Dwelling.equipment()` reports each runtime
+equipment's resolved bus as the read-only `Equipment.electrical_bus_id` (`0`
+is the main bus).
+
+A battery's `backed_buses` names the buses its inverter feeds during a
+utility outage (`None` backs every declared bus: a whole-home source), and
+`bypass_mode=True` makes it an inline UPS: while its input bus is live, its
+downstream backed loads pass through with zero AC pack discharge, and on
+input loss it islands its backed buses on stored energy. The bypass path
+declares its continuous active-power rating as `pass_through_limit_w` [W]: a
+downstream load above it fails the step closed with a typed invariant error
+before any state-of-charge mutation. `bypass_efficiency` (in `(0, 1]`) books
+the pass-through loss; `None` models an ideal switch. `bypass_charge_limit_w`
+caps the utility AC recharge (`None` recharges up to `max_charge_w`, `0.0`
+disables AC recharge). The UPS composes with a DC-coupled `dc_pv` array and
+the dwelling's resolved `ElectricalService`.
+
+```python
+from hares import Battery, IslandTransfer
+
+ups = Battery(
+    "InlineUps",
+    capacity_j=5.0e7,
+    max_charge_w=5_000.0,
+    max_discharge_w=5_000.0,
+    electrical_bus_id=None,          # the UPS input sits on the main bus
+    backed_buses=[1],                # its output feeds sub-bus 1
+    bypass_mode=True,
+    pass_through_limit_w=5_000.0,
+    bypass_efficiency=0.95,
+    bypass_charge_limit_w=0.0,       # no utility AC recharge
+    island_transfer=IslandTransfer.immediate(20.0),
+    dc_pv={"capacity_w": 4_000.0, "tilt_deg": 20.0, "azimuth_deg": 180.0},
+    inverter_ac_limit_w=5_000.0,
+)
+dw.add_battery(ups)
+```
+
+`island_transfer` controls how the inverter transfers onto an island when
+the utility drops. `IslandTransfer.step_lag()` (the default) forms the island
+one step after the outage, the documented legacy lag.
+`IslandTransfer.immediate(switchover_ms)` forms the island on the outage's
+own step, after the declared delay in milliseconds (finite and `>= 0`; the
+delay must fit within one timestep). The value is frozen and hashable:
+`step_lag()` and `immediate(...)` are the only constructors, and
+`switchover_ms` and `is_immediate` are read-only. A battery's
+`island_transfer` getter returns the declared value.
+
+`Dwelling.latest_env()` carries a `grid_buses` list on a multi-bus dwelling
+(absent on a single-bus dwelling, whose dict is unchanged): one entry per
+declared bus, main first, with `bus_id`, `voltage_pu`, `energized`,
+`islanded`, and `energized_fraction`. An `Immediate` transfer records the
+partial step as `energized_fraction < 1.0`, and the per-bus
+`Bus {id} Switchover Unserved Energy (J)` output column (with
+`Variable.sampling == "interval-total"`) records the active energy the bus's
+loads could not consume over the transfer delay. The outage accounting and
+the per-bus output columns are described in
+[outage-behavior.md](outage-behavior.md).
+
 ## Time
 
 Every output row's `Time` is an Arrow `Timestamp(Millisecond, None)`:

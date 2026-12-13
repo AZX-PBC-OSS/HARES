@@ -338,6 +338,9 @@ struct IdentityFixtureEquipment {
     /// requirement) and deposited as the matching port contribution in
     /// `step` — for tests that need a live end-use aggregate contribution.
     electric_load_kw: f64,
+    /// The bus the electrical port is declared on and the load is written
+    /// to. `BusId::MAIN` unless [`Self::with_electrical_bus`] sets it.
+    electrical_bus: hares_types::BusId,
     sabotage_setter: bool,
 }
 
@@ -362,6 +365,7 @@ impl IdentityFixtureEquipment {
             ports: Vec::new(),
             thermal_port_zone: None,
             electric_load_kw: 0.0,
+            electrical_bus: hares_types::BusId::MAIN,
             sabotage_setter: false,
         }
     }
@@ -375,6 +379,15 @@ impl IdentityFixtureEquipment {
     fn with_thermal_port(mut self, zone: hares_types::ZoneId) -> Self {
         self.ports.push(hares_types::PortDeclaration::thermal(zone));
         self.thermal_port_zone = Some(zone);
+        self
+    }
+
+    /// Declare the electrical port on `bus_id` and write the electric load
+    /// there. A non-main bus exercises the frozen table's bus-id guard.
+    fn with_electrical_bus(mut self, bus_id: hares_types::BusId) -> Self {
+        self.ports
+            .push(hares_types::PortDeclaration::electrical_on_bus(bus_id));
+        self.electrical_bus = bus_id;
         self
     }
 
@@ -470,6 +483,8 @@ impl Equipment for IdentityFixtureEquipment {
             ports.accumulate(&hares_types::PortContribution::Electrical {
                 active_power_w: self.electric_load_kw * 1000.0,
                 reactive_power_var: 0.0,
+                bus_id: self.electrical_bus,
+                switchover_unserved_w: 0.0,
             })?;
         }
         Ok(())
@@ -690,6 +705,7 @@ fn dehumidifier_spec(instance: &str, equipment_id: u32) -> hares_input::Equipmen
         primary_role: None,
         heating_setpoint_source: None,
         cooling_setpoint_source: None,
+        electrical_bus_id: None,
     }
 }
 
@@ -1569,6 +1585,42 @@ fn add_equipment_after_stepping_rejects_undeclared_port() {
             .equipment()
             .iter()
             .any(|eq| eq.descriptor().name == "FixtureLateThermal"),
+        "the rejected equipment must not join the vector"
+    );
+}
+
+/// The frozen table's bus-id guard, the electrical sibling of the
+/// undeclared-port test above: a post-step add whose electrical declaration
+/// names a bus the table does not carry is rejected at the entrance, before
+/// any step could deposit on a missing accumulator.
+#[test]
+fn add_equipment_after_stepping_rejects_undeclared_bus() {
+    let mut dwelling = build_fixture_dwelling(&fixture_dir_with_unserved_zones(), true, None);
+    dwelling.step().expect("first step succeeds");
+    let err = dwelling
+        .add_equipment(Box::new(
+            IdentityFixtureEquipment::new("FixtureLateBus", 0)
+                .with_electrical_bus(hares_types::BusId(1)),
+        ))
+        .expect_err("a post-step add on an undeclared bus must be rejected");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("FixtureLateBus"),
+        "the rejection must name the equipment, got: {msg}"
+    );
+    assert!(
+        msg.contains("no accumulator in the dwelling's port-slot table"),
+        "the rejection must name the orphaned declaration, got: {msg}"
+    );
+    assert!(
+        msg.contains("electrical_bus=Some(BusId(1))"),
+        "the rejection must name the undeclared bus, got: {msg}"
+    );
+    assert!(
+        !dwelling
+            .equipment()
+            .iter()
+            .any(|eq| eq.descriptor().name == "FixtureLateBus"),
         "the rejected equipment must not join the vector"
     );
 }

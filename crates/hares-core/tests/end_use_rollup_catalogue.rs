@@ -40,6 +40,9 @@ fn misleadingly_named_equipment_classifies_by_its_descriptor() {
         ],
         zones: vec![(hares_types::ZoneId(1), "Indoor".to_string())],
         actors: Vec::new(),
+        buses: Vec::new(),
+        island_components: Vec::new(),
+        has_immediate_transfer: false,
     })
     .expect("the catalogue builds");
 

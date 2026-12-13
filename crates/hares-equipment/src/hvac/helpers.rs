@@ -163,8 +163,12 @@ pub fn parse_fuel_type(raw: Option<&str>) -> Option<FuelType> {
 /// Timers and thermostat hysteresis resume normally once power returns;
 /// callers with compressor off-timers must advance them as for any forced
 /// off (mirroring the heat-pump water heater's outage behaviour).
-pub fn outage_forces_off(hvac: &mut HvacEquipment, env: &EnvironmentState) -> bool {
-    if env.grid.bus_energized() {
+pub fn outage_forces_off(
+    hvac: &mut HvacEquipment,
+    env: &EnvironmentState,
+    bus_id: hares_types::BusId,
+) -> bool {
+    if env.grid.bus_energized(bus_id) {
         return false;
     }
     hvac.runtime.duty_cycle = 0.0;

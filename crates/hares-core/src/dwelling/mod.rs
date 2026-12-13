@@ -2,6 +2,7 @@
 
 mod autosize;
 pub mod blueprint;
+mod bus_topology;
 mod checkpointing;
 pub(crate) mod conversions;
 mod dispatcher;
@@ -62,9 +63,9 @@ use hares_envelope::{
     ElectricalSolver, FluidSolver, FluidSolverConfig, HumiditySolver, ThermalSolver,
 };
 use hares_equipment::{
-    ActorSeed, BatteryLutType, ConfigPayload, Equipment, EquipmentConfig, EquipmentRegistry,
-    EquipmentSiteExportAllowances, OcvTable, RegularGridInterpolator, SetpointReconciliation,
-    UNegTable,
+    ActorSeed, BatteryLutType, BypassDownstreamLoad, ConfigPayload, Equipment, EquipmentConfig,
+    EquipmentRegistry, EquipmentSiteExportAllowances, OcvTable, RegularGridInterpolator,
+    SetpointReconciliation, UNegTable,
 };
 use hares_input::{
     Building, DefaultsSource, Destination, InputSource, PvPanelDefaults, SetpointSource,
@@ -90,11 +91,11 @@ use hares_tariff::{BillingPeriodSummary, TariffEvaluator};
 use hares_types::ElectricPower;
 use hares_types::rng::RngStream;
 use hares_types::{
-    ALL_FUEL_TYPES, BmsMode, ChargingStrategy, ControlSignal, DomainSolver, ElectricalService,
-    ElectricalSummary, EndUse, EnvironmentState, EquipmentId, ExecutionStage, GridState,
-    HaresError, HealthEvent, OperatingMode, PortContribution, PortDeclaration, PortSlots,
-    ScheduleSource, ThermalAccumulator, ThermalCategory, Warning, ZoneId, ZoneMap, ZoneRole,
-    ZoneState, telemetry_keys as tk, validate_core_contract,
+    ALL_FUEL_TYPES, BmsMode, BusId, ChargingStrategy, ControlSignal, DomainSolver,
+    ElectricalService, ElectricalSummary, EndUse, EnvironmentState, EquipmentId, ExecutionStage,
+    GridState, HaresError, HealthEvent, OperatingMode, PortContribution, PortDeclaration,
+    PortSlots, ScheduleSource, ThermalAccumulator, ThermalCategory, Warning, ZoneId, ZoneMap,
+    ZoneRole, ZoneState, telemetry_keys as tk, validate_core_contract,
 };
 use hares_types::{ControlCapabilities, CoreOutput, validate_port_core_electrical_consistency};
 #[cfg(test)]
@@ -123,7 +124,7 @@ use crate::result::{
 use crate::rng::SeededStream;
 use crate::rng::{advance_dwelling_rng, derive_sub_rng, ev_driver_stream};
 use crate::scheduler::{ExecutionPhase, StepScheduler};
-use crate::telemetry::{DwellingTelemetry, ObservationWarnOnce};
+use crate::telemetry::{BusTelemetry, DwellingTelemetry, ObservationWarnOnce};
 use crate::{Actor, ActorInterest, EnvironmentManager, SimClock};
 
 #[cfg(feature = "observe")]
@@ -229,7 +230,24 @@ fn initialize_equipment(
     env: &EnvironmentState,
 ) -> Result<()> {
     eq.set_electrical_service(service);
-    eq.init(config, env)
+    eq.init(config, env)?;
+    // Every equipment that declares an electrical port must stamp the
+    // configured bus onto it (see `stamp_electrical_bus`): a forgotten
+    // stamp would silently wire the equipment to the main bus and gate it
+    // on the wrong voltage. Development builds catch the omission here
+    // rather than at a step that gates on the wrong bus.
+    debug_assert!(
+        !eq.ports()
+            .iter()
+            .any(|decl| decl.port_type == hares_types::PortType::Electrical)
+            || eq.electrical_bus_id() == config.electrical_bus_id,
+        "equipment '{}' declares an electrical port on {} but its config wires it to {}: \
+         init did not stamp the configured bus",
+        config.name,
+        eq.electrical_bus_id(),
+        config.electrical_bus_id,
+    );
+    Ok(())
 }
 
 /// Entrance-1 unassigned-id rejection, diagnosing *why* the sentinel
@@ -586,6 +604,9 @@ fn actor_equipment<'a>(equipment: &[&'a dyn Equipment]) -> Vec<crate::ActorEquip
         .iter()
         .map(|eq| crate::ActorEquipment {
             descriptor: eq.descriptor(),
+            electrical_bus_id: eq.electrical_bus_id(),
+            backed_buses: eq.backed_buses(),
+            bypass_mode: eq.bypass_mode(),
             thermostat_axes: eq.thermostat_axes(),
             pack_preconditioning: eq.pack_preconditioning(),
         })
@@ -1747,6 +1768,13 @@ pub struct Dwelling {
     /// export, `(-net_active_w()).max(0.0)`); 0.0 when not islanded. Carried
     /// by the checkpoint beside `island_unserved_w`.
     island_excess_w: f64,
+    /// The per-island-component imbalance of the step, in the topology's
+    /// canonical component order: `(island_unserved_w, island_excess_w)` per
+    /// component. All zeros when the utility is up. The per-component
+    /// output columns and the checkpoint read it, so the aggregate
+    /// `island_unserved_w`/`island_excess_w` are their sum. Reused in place,
+    /// so a steady-state step allocates nothing.
+    island_component_imbalance: Vec<(f64, f64)>,
     /// Whether this run has already raised the islanded unserved-load
     /// warning. Per dwelling, so per run: the warning is a scenario signal
     /// whose first occurrence in a run is recorded in the run's warning
@@ -1756,6 +1784,11 @@ pub struct Dwelling {
     /// run may record the same warning once more (the record's content is
     /// unchanged beyond that duplicate, the `warned_discarded_state` bound).
     island_unserved_warned: bool,
+    /// Backed sub-buses the topology has already warned about for having no
+    /// loads attached. Per dwelling, so a bus warns at most once across the
+    /// roster changes of one run. Not checkpointed: a restored run may warn
+    /// once more, which is harmless.
+    warned_empty_backed_buses: Vec<BusId>,
     /// The run's grid-frequency override, the value `set_frequency`
     /// stored. Composed into the environment's grid state beside the
     /// voltage override: `set_grid_voltage` must never overwrite a set
@@ -3384,7 +3417,9 @@ fn assemble_from_blueprint_with_seed(
         },
         island_unserved_w: 0.0,
         island_excess_w: 0.0,
+        island_component_imbalance: Vec::new(),
         island_unserved_warned: false,
+        warned_empty_backed_buses: Vec::new(),
         grid_frequency_override_hz: None,
         grid_voltage_override_pu: None,
         observation_warn_once: ObservationWarnOnce::default(),
@@ -4023,7 +4058,9 @@ impl Dwelling {
             self.equipment(),
             self.environment.schedule(),
             self.environment.schedule_upsample_factor(),
-            self.latest_env.grid.bus_voltage_pu(),
+            self.latest_env
+                .grid
+                .bus_voltage_pu(hares_types::BusId::MAIN),
         )
     }
 
@@ -4199,6 +4236,17 @@ impl Dwelling {
         &self.latest_env
     }
 
+    /// The dwelling's declared electrical buses, ascending, the main bus
+    /// first. `[BusId::MAIN]` on a single-bus dwelling and every declared
+    /// sub-bus otherwise. The roster-frozen topology owns the list, so a
+    /// caller reads the same buses before the first step as after it (the
+    /// per-step environment view fills the sub-bus state in only once the
+    /// step runs).
+    #[must_use]
+    pub fn electrical_buses(&self) -> &[BusId] {
+        self.roster.bus_topology.buses()
+    }
+
     /// The dwelling's thermal (envelope) solver.
     #[must_use]
     pub fn thermal_solver(&self) -> &ThermalSolver {
@@ -4218,6 +4266,20 @@ impl Dwelling {
     #[must_use]
     pub fn island_excess_w(&self) -> f64 {
         self.island_excess_w
+    }
+
+    /// Whether the step runs the coordinated site equipment pipeline rather
+    /// than the legacy independent/electrical/thermal sequence. The two
+    /// branches are mutually exclusive and share one predicate, so the
+    /// equipment leg selection and the BMS PV-staleness diagnostic can never
+    /// disagree about which branch ran. A legacy single-bus, non-bypass,
+    /// step-lag dwelling runs the untouched legacy branch (bit-identical).
+    pub(super) fn uses_coordinated_equipment_pipeline(&self) -> bool {
+        self.sim_config.grid.site_export_limit_w.is_some()
+            || self.roster.has_dc_coupled_pv
+            || self.roster.has_sub_buses
+            || self.roster.has_bypass_battery
+            || self.roster.has_immediate_transfer
     }
 
     #[cfg(any(debug_assertions, feature = "observe_detailed"))]
@@ -4406,6 +4468,8 @@ impl Dwelling {
                 .unwrap_or(service.frequency_hz),
             nominal_frequency_hz: service.frequency_hz,
             island_bus_voltage_pu: None,
+            main_energized_fraction: 1.0,
+            sub_buses: Vec::new(),
         });
     }
 
@@ -4655,6 +4719,28 @@ impl Dwelling {
             }
         }
 
+        // Per-bus electrical breakdown: main bus first, then each declared
+        // sub-bus. Empty on a single-bus dwelling, so a legacy caller sees no
+        // new surface.
+        let bus_telemetry: Vec<BusTelemetry> = if self.roster.bus_topology.has_sub_buses() {
+            self.roster
+                .bus_topology
+                .buses()
+                .iter()
+                .map(|&bus| BusTelemetry {
+                    bus_id: bus,
+                    voltage_pu: self.latest_env.grid.bus_voltage_pu(bus),
+                    energized: self.latest_env.grid.bus_energized(bus),
+                    islanded: self.latest_env.grid.bus_islanded(bus),
+                    switchover_unserved_energy_j: self
+                        .electrical_solver
+                        .bus_switchover_unserved_energy_j(bus),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         let telem = DwellingTelemetry {
             timestep_index: self.clock.current_step(),
             current_time: self.latest_env.current_time,
@@ -4695,9 +4781,14 @@ impl Dwelling {
             } else {
                 self.electrical_solver.net_active_w()
             },
-            islanded: self.latest_env.grid.islanded(),
-            bus_voltage_pu: self.latest_env.grid.bus_voltage_pu(),
+            islanded: self.latest_env.grid.any_bus_islanded(),
+            bus_voltage_pu: self
+                .latest_env
+                .grid
+                .bus_voltage_pu(hares_types::BusId::MAIN),
             grid_frequency_hz: self.latest_env.grid.frequency_hz,
+            bus_telemetry,
+            switchover_unserved_energy_j: self.electrical_solver.switchover_unserved_energy_j(),
             nominal_frequency_hz: self.latest_env.grid.nominal_frequency_hz,
             island_unserved_w: self.island_unserved_w,
             island_excess_w: self.island_excess_w,
@@ -4823,7 +4914,10 @@ impl Dwelling {
                 }
             }
             ObservationKind::Islanded => self.latest_env.grid.islanded() as u8 as f64,
-            ObservationKind::BusVoltagePu => self.latest_env.grid.bus_voltage_pu(),
+            ObservationKind::BusVoltagePu => self
+                .latest_env
+                .grid
+                .bus_voltage_pu(hares_types::BusId::MAIN),
             ObservationKind::GridFrequencyHz => self.latest_env.grid.frequency_hz,
             ObservationKind::NominalFrequencyHz => self.latest_env.grid.nominal_frequency_hz,
             ObservationKind::ZoneTemperature { id, .. } => self.zone_temperature_c(*id)?,
@@ -5930,10 +6024,11 @@ impl Dwelling {
         let name = &self.equipment[idx].descriptor().name;
         let id = self.equipment[idx].descriptor().id;
         let discarded_thermal_w = discarded_thermal_w(&self.rollback_ports, &self.ports);
-        let discarded_electrical_w: f64 =
-            self.rollback_ports.electrical.net_active_w() - self.ports.electrical.net_active_w();
-        let discarded_electrical_kvar: f64 = self.rollback_ports.electrical.reactive_power_var
-            - self.ports.electrical.reactive_power_var;
+        let discarded_electrical_w: f64 = self.rollback_ports.electrical_totals().net_active_w()
+            - self.ports.electrical_totals().net_active_w();
+        let discarded_electrical_kvar: f64 =
+            self.rollback_ports.electrical_totals().reactive_power_var
+                - self.ports.electrical_totals().reactive_power_var;
         let discarded_fuel_w: f64 = ALL_FUEL_TYPES
             .iter()
             .map(|&ft| self.rollback_ports.fuel.get(ft))
@@ -6096,6 +6191,8 @@ impl Dwelling {
             equipment: &self.equipment,
             actors: &self.actors,
             gains: self.thermal_solver.component_gains(),
+            electrical: &self.electrical_solver,
+            island_components: &self.island_component_imbalance,
         };
         self.roster.recording.record_step(
             &mut writer,
@@ -6275,11 +6372,15 @@ impl Dwelling {
         // by the electrical_net_finite block earlier in run_timestep, so no
         // redundant NaN screen here.)
         let net_w = self.electrical_solver.net_active_w();
-        let scale = self
-            .electrical_solver
-            .effective_load_scale(&self.latest_env.grid);
-        let port_net =
-            self.ports.electrical.load_power_w * scale + self.ports.electrical.generation_power_w;
+        let grid = &self.latest_env.grid;
+        let main_scale = self.electrical_solver.effective_load_scale(grid);
+        let mut port_net = self.ports.electrical.load_power_w * main_scale
+            + self.ports.electrical.generation_power_w;
+        for sub in &self.ports.electrical_sub_buses {
+            port_net += sub.electrical.load_power_w
+                * self.electrical_solver.bus_load_scale(grid, sub.bus_id)
+                + sub.electrical.generation_power_w;
+        }
         checker.check_electrical(net_w, &[-port_net])?;
 
         // Reactive balance: solver net reactive must match port accumulation.
@@ -6287,7 +6388,7 @@ impl Dwelling {
         // the comparison is a simple difference against the port-side signed
         // reactive sum.
         let net_var = self.electrical_solver.net_reactive_var();
-        checker.check_reactive(net_var, self.ports.electrical.reactive_power_var)?;
+        checker.check_reactive(net_var, self.ports.electrical_totals().reactive_power_var)?;
 
         // Fuel accumulator must not contain electric contributions: electric
         // power routes through ElectricalAccumulator, never through the fuel
@@ -6917,6 +7018,7 @@ mod tests {
     use hares_equipment::config::ConfigValue;
     use hares_equipment::{Equipment, EquipmentConfig};
     use hares_tariff::ElectricTariff;
+    use hares_types::BusId;
     use hares_types::ports::{PortContribution, PortSlots};
     use hares_types::{
         ControlCapabilities, ControlSignal, CoreCapabilities, CoreOutput, DRLevel, EndUse,
@@ -7880,6 +7982,8 @@ destination = "memory"
             &equipment,
             &recording::actor_telemetry_views(&actor_refs),
             &expected,
+            dwelling.roster.bus_topology.buses(),
+            dwelling.roster.bus_topology.components(),
         )
         .expect("test helper: producer bindings must resolve against the frozen schema");
         dwelling
@@ -7988,6 +8092,8 @@ destination = "memory"
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: self.active_power_kw * 1000.0,
                 reactive_power_var: self.reactive_power_var,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })?;
             // Keep CoreOutput consistent with the port contribution above
             // (validate_port_core_electrical_consistency is unconditional).
@@ -8122,6 +8228,8 @@ destination = "memory"
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: 0.0000,
                 reactive_power_var: 0.0,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })?;
             self.core_output.flows.electric_w = Some(hares_types::ElectricPower::consumption(0.0)?);
             Ok(())
@@ -8339,6 +8447,8 @@ destination = "memory"
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: self.true_power_kw * 1000.0,
                 reactive_power_var: 0.0,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })?;
             Ok(())
         }
@@ -8460,6 +8570,8 @@ destination = "memory"
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: self.active_power_kw * 1000.0,
                 reactive_power_var: self.silent_reactive_kvar,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })?;
             Ok(())
         }
@@ -8580,6 +8692,8 @@ destination = "memory"
                 ports.accumulate(&PortContribution::Electrical {
                     active_power_w: 1.0000,
                     reactive_power_var: 0.0,
+                    bus_id: BusId::MAIN,
+                    switchover_unserved_w: 0.0,
                 })?;
             }
             Ok(())
@@ -12932,6 +13046,7 @@ occupancy = 1.0
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         };
 
         let base_cfg = equipment_config_from_spec(&spec).expect("raw spec conversion must succeed");
@@ -12978,6 +13093,9 @@ occupancy = 1.0
                     output_variables: a.output_variables().to_vec(),
                 })
                 .collect(),
+            buses: Vec::new(),
+            island_components: Vec::new(),
+            has_immediate_transfer: false,
         };
         let catalogue = hares_output::build_catalogue(&input).expect("the actor catalogue builds");
         let extended = hares_output::build_schema(&catalogue, 0, false);
@@ -13229,6 +13347,8 @@ occupancy = 1.0
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -13423,6 +13543,8 @@ occupancy = 1.0
                     frequency_hz: 60.0,
                     nominal_frequency_hz: 60.0,
                     island_bus_voltage_pu: None,
+                    main_energized_fraction: 1.0,
+                    sub_buses: Vec::new(),
                 },
                 schedule_row: None,
                 unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -14518,6 +14640,8 @@ occupancy = 0.0
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: 500.0000,
                 reactive_power_var: 0.1,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })?;
             ports.accumulate(&PortContribution::Thermal {
                 zone: ZoneId(1),
@@ -14634,6 +14758,8 @@ occupancy = 0.0
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: self.power_w,
                 reactive_power_var: 0.0,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })?;
             // Keep CoreOutput consistent with the port contribution above
             // (validate_port_core_electrical_consistency is unconditional).
@@ -15071,6 +15197,8 @@ occupancy = 0.0
             ports.accumulate(&PortContribution::Electrical {
                 active_power_w: self.power_w,
                 reactive_power_var: 0.0,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })?;
             if self.heats_zone {
                 ports.accumulate(&PortContribution::Thermal {
@@ -22274,6 +22402,8 @@ occupancy = 0.0
             &equipment,
             &recording::actor_telemetry_views(&actors),
             &expected,
+            dwelling.roster.bus_topology.buses(),
+            dwelling.roster.bus_topology.components(),
         )
         .expect("bindings resolve");
 
@@ -22388,6 +22518,8 @@ occupancy = 0.0
             &equipment,
             &recording::actor_telemetry_views(&actors),
             &golden_columns.keys().cloned().collect(),
+            dwelling.roster.bus_topology.buses(),
+            dwelling.roster.bus_topology.components(),
         )
         .expect("bindings resolve");
 

@@ -18,7 +18,7 @@ pub const KELVIN_OFFSET: f64 = 273.15;
 /// satellite-derived albedo via the `Surface Albedo` column.
 pub const DEFAULT_GROUND_ALBEDO: f64 = 0.2;
 
-use crate::{CoreOutput, EquipmentId};
+use crate::{BusId, CoreOutput, EquipmentId};
 
 /// Price-like external signals consumed by higher-level controllers.
 ///
@@ -354,6 +354,54 @@ impl WeatherState {
     }
 }
 
+/// Island/energization state of one non-main bus.
+///
+/// A sub-bus sits behind an inline UPS or another backed source. It follows
+/// the main bus while its input is coupled to the main bus, including
+/// pass-through from a main-coupled upstream island. Pass-through from an
+/// isolated upstream island keeps the sub-bus isolated too, reading its own
+/// `island_bus_voltage_pu` rather than the main bus's voltage.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SubBusGridState {
+    /// The sub-bus this state describes. Always non-main.
+    pub bus_id: BusId,
+    /// Island-formed voltage (pu) the sub-bus source holds while it is
+    /// isolated from the main bus. `None` means the sub-bus has no live
+    /// source of its own and is dead while isolated.
+    #[serde(default)]
+    pub island_bus_voltage_pu: Option<f64>,
+    /// Fraction of the step the sub-bus was energized. `1.0` on a normal
+    /// step; `0.0` de-energizes the sub-bus even when its voltage is live.
+    #[serde(default = "default_one")]
+    pub energized_fraction: f64,
+    /// True when the sub-bus source has opened its input and the sub-bus no
+    /// longer follows the main bus; it then reads `island_bus_voltage_pu`.
+    #[serde(default)]
+    pub isolated_from_main: bool,
+}
+
+impl SubBusGridState {
+    /// A sub-bus following the main bus at full energization.
+    pub fn new(bus_id: BusId) -> Self {
+        Self {
+            bus_id,
+            island_bus_voltage_pu: None,
+            energized_fraction: 1.0,
+            isolated_from_main: false,
+        }
+    }
+
+    /// A sub-bus isolated from the main bus, held at `island_bus_voltage_pu`.
+    pub fn islanded(bus_id: BusId, island_bus_voltage_pu: f64) -> Self {
+        Self {
+            bus_id,
+            island_bus_voltage_pu: Some(island_bus_voltage_pu),
+            energized_fraction: 1.0,
+            isolated_from_main: true,
+        }
+    }
+}
+
 /// Electrical grid state exposed to equipment.
 ///
 /// # Outage and islanding semantics
@@ -401,6 +449,15 @@ pub struct GridState {
     /// or frequency physics is modeled.
     #[serde(default)]
     pub island_bus_voltage_pu: Option<f64>,
+    /// Fraction of the step the main bus was energized. `1.0` on a normal
+    /// step; a value in `(0.0, 1.0)` models a mid-step transfer, and `0.0`
+    /// de-energizes the main bus even when its voltage is live.
+    #[serde(default = "default_one", skip_serializing_if = "is_one")]
+    pub main_energized_fraction: f64,
+    /// Non-main bus states, sorted ascending by [`BusId`]. Empty on a
+    /// single-bus dwelling, so the single-bus path never touches a `Vec`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sub_buses: Vec<SubBusGridState>,
 }
 
 /// The nominal grid service frequency a `GridState` carries when none is
@@ -410,6 +467,16 @@ fn default_nominal_frequency_hz() -> f64 {
     60.0
 }
 
+/// Serde default for a fraction that is fully energized when absent.
+fn default_one() -> f64 {
+    1.0
+}
+
+/// Serde `skip_serializing_if` predicate for a fully-energized `1.0`.
+fn is_one(value: &f64) -> bool {
+    *value == 1.0
+}
+
 impl Default for GridState {
     fn default() -> Self {
         Self {
@@ -417,6 +484,8 @@ impl Default for GridState {
             frequency_hz: 60.0,
             nominal_frequency_hz: 60.0,
             island_bus_voltage_pu: None,
+            main_energized_fraction: 1.0,
+            sub_buses: Vec::new(),
         }
     }
 }
@@ -432,12 +501,29 @@ impl GridState {
         self.voltage_pu == 0.0
     }
 
-    /// Voltage at the home's bus (pu): the utility voltage when the utility
-    /// is up, or the island-formed bus voltage (if any) during an outage.
-    /// `0.0` means the bus is de-energized.
+    /// Voltage at the given bus (pu). For [`BusId::MAIN`] this is the
+    /// utility voltage when the utility is up, or the island-formed main bus
+    /// voltage (if any) during an outage. A non-main bus follows the main
+    /// bus unless its source has isolated it, in which case it reads its own
+    /// island voltage. `0.0` means the bus is de-energized; an undeclared
+    /// bus is always de-energized.
     #[inline]
     #[must_use]
-    pub fn bus_voltage_pu(&self) -> f64 {
+    pub fn bus_voltage_pu(&self, bus_id: BusId) -> f64 {
+        if bus_id.is_main() {
+            return self.main_bus_voltage_pu();
+        }
+        match self.sub_bus(bus_id) {
+            Some(sub) if sub.isolated_from_main => sub.island_bus_voltage_pu.unwrap_or(0.0),
+            Some(_) => self.main_bus_voltage_pu(),
+            None => 0.0,
+        }
+    }
+
+    /// Voltage at the main utility service bus (pu).
+    #[inline]
+    #[must_use]
+    pub fn main_bus_voltage_pu(&self) -> f64 {
         if self.voltage_pu != 0.0 {
             self.voltage_pu
         } else {
@@ -445,28 +531,151 @@ impl GridState {
         }
     }
 
-    /// True when the home bus carries voltage (utility up, or islanded on a
-    /// backup source). Loads must force off at the control level when this is
-    /// false; source-type equipment (battery discharge, generator, V2G EV)
-    /// must NOT gate on this — they are what keeps it true.
+    /// Fraction of the step the given bus was energized: the main bus
+    /// fraction for [`BusId::MAIN`], the sub-bus's own fraction while it is
+    /// isolated, the main bus fraction while it follows the main bus, and
+    /// `0.0` for an undeclared bus.
+    #[inline]
+    #[must_use]
+    pub fn bus_energized_fraction(&self, bus_id: BusId) -> f64 {
+        if bus_id.is_main() {
+            return self.main_energized_fraction;
+        }
+        match self.sub_bus(bus_id) {
+            Some(sub) if sub.isolated_from_main => sub.energized_fraction,
+            Some(_) => self.main_energized_fraction,
+            None => 0.0,
+        }
+    }
+
+    /// True when the given bus carries voltage (utility up, or islanded on a
+    /// backup source) for a positive fraction of the step. Loads must force
+    /// off at the control level when this is false; source-type equipment
+    /// (battery discharge, generator, V2G EV) must NOT gate on this, they
+    /// are what keeps it true.
     ///
     /// NaN-robust by construction: a non-finite voltage compares false
     /// against `> 0.0`, so a poisoned state de-energizes the bus (every
-    /// load off) instead of un-gating it: a NaN override that passed
-    /// `NaN != 0.0` would run every load at full power on a bus whose
-    /// voltage is meaningless.
+    /// load off) instead of un-gating it.
     #[inline]
     #[must_use]
-    pub fn bus_energized(&self) -> bool {
-        self.bus_voltage_pu() > 0.0
+    pub fn bus_energized(&self, bus_id: BusId) -> bool {
+        let voltage = self.bus_voltage_pu(bus_id);
+        voltage.is_finite() && voltage > 0.0 && self.bus_energized_fraction(bus_id) > 0.0
     }
 
-    /// True when the home is islanded: the utility is out but a backup
+    /// True when the given bus is islanded: the utility is out but a backup
     /// source holds the bus energized.
     #[inline]
     #[must_use]
+    pub fn bus_islanded(&self, bus_id: BusId) -> bool {
+        self.grid_outage() && self.bus_energized(bus_id)
+    }
+
+    /// The state of one non-main bus, `None` when the bus is not declared.
+    #[inline]
+    #[must_use]
+    pub fn sub_bus(&self, bus_id: BusId) -> Option<&SubBusGridState> {
+        if bus_id.is_main() {
+            return None;
+        }
+        self.sub_buses
+            .binary_search_by_key(&bus_id, |s| s.bus_id)
+            .ok()
+            .map(|idx| &self.sub_buses[idx])
+    }
+
+    /// Insert or replace one non-main bus, keeping `sub_buses` sorted by
+    /// [`BusId`].
+    pub fn set_sub_bus(&mut self, sub: SubBusGridState) {
+        debug_assert!(
+            !sub.bus_id.is_main(),
+            "the main bus is inline, not a sub-bus"
+        );
+        match self
+            .sub_buses
+            .binary_search_by_key(&sub.bus_id, |s| s.bus_id)
+        {
+            Ok(idx) => self.sub_buses[idx] = sub,
+            Err(idx) => self.sub_buses.insert(idx, sub),
+        }
+    }
+
+    /// True when the home is islanded: the utility is out but a backup
+    /// source holds the main bus energized.
+    #[inline]
+    #[must_use]
     pub fn islanded(&self) -> bool {
-        self.grid_outage() && self.bus_energized()
+        self.grid_outage() && self.bus_energized(BusId::MAIN)
+    }
+
+    /// True when any bus (main or sub) is islanded.
+    #[inline]
+    #[must_use]
+    pub fn any_bus_islanded(&self) -> bool {
+        self.islanded()
+            || self
+                .sub_buses
+                .iter()
+                .any(|sub| self.bus_islanded(sub.bus_id))
+    }
+}
+
+/// The fraction of a step a bus is energized, with the cancellation-free
+/// served/unserved split of a full-step power draw.
+///
+/// An `Immediate` island transfer energizes its backed buses for
+/// `1 - switchover_ms / dt` of the outage's first step, so equipment on
+/// those buses serves only that fraction. The unserved remainder is booked
+/// as switchover energy, never as a dead bus's island imbalance.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BusAvailability {
+    fraction: f64,
+}
+
+impl BusAvailability {
+    /// The availability of `bus_id` in `grid`: its energized fraction for
+    /// this step.
+    #[inline]
+    #[must_use]
+    pub fn of(grid: &GridState, bus_id: BusId) -> Self {
+        Self {
+            fraction: grid.bus_energized_fraction(bus_id),
+        }
+    }
+
+    /// The energized fraction of the step (`1.0` on a normal step).
+    #[inline]
+    #[must_use]
+    pub fn fraction(self) -> f64 {
+        self.fraction
+    }
+
+    /// The served portion of a full-step quantity: `full * f`, or exactly
+    /// `full` when the bus is fully energized (the 0-ULP legacy path).
+    #[inline]
+    #[must_use]
+    pub fn served(self, full: f64) -> f64 {
+        if self.fraction == 1.0 {
+            full
+        } else {
+            full * self.fraction
+        }
+    }
+
+    /// The unserved portion of a full-step quantity: `full - served`,
+    /// computed without the `1.0 - f` mantissa cancellation. Exactly `0.0`
+    /// when the bus is fully energized, and also `0.0` on a dead bus
+    /// (where the unserved load is the island imbalance, not a mid-step
+    /// transfer loss).
+    #[inline]
+    #[must_use]
+    pub fn unserved(self, full: f64) -> f64 {
+        if self.fraction == 1.0 || self.fraction == 0.0 {
+            0.0
+        } else {
+            full - full * self.fraction
+        }
     }
 }
 
@@ -838,10 +1047,12 @@ mod tests {
             frequency_hz: 60.0,
             nominal_frequency_hz: 60.0,
             island_bus_voltage_pu: None,
+            main_energized_fraction: 1.0,
+            sub_buses: Vec::new(),
         };
         assert!(!up.grid_outage());
-        assert!(up.bus_energized());
-        assert_eq!(up.bus_voltage_pu(), 0.97);
+        assert!(up.bus_energized(BusId::MAIN));
+        assert_eq!(up.bus_voltage_pu(BusId::MAIN), 0.97);
         assert!(!up.islanded());
 
         // Utility outage, no island source: bus dead.
@@ -850,10 +1061,12 @@ mod tests {
             frequency_hz: 60.0,
             nominal_frequency_hz: 60.0,
             island_bus_voltage_pu: None,
+            main_energized_fraction: 1.0,
+            sub_buses: Vec::new(),
         };
         assert!(dead.grid_outage());
-        assert!(!dead.bus_energized());
-        assert_eq!(dead.bus_voltage_pu(), 0.0);
+        assert!(!dead.bus_energized(BusId::MAIN));
+        assert_eq!(dead.bus_voltage_pu(BusId::MAIN), 0.0);
         assert!(!dead.islanded());
 
         // Utility outage, islanded on a backup source: bus at nominal.
@@ -862,10 +1075,12 @@ mod tests {
             frequency_hz: 60.0,
             nominal_frequency_hz: 60.0,
             island_bus_voltage_pu: Some(1.0),
+            main_energized_fraction: 1.0,
+            sub_buses: Vec::new(),
         };
         assert!(islanded.grid_outage());
-        assert!(islanded.bus_energized());
-        assert_eq!(islanded.bus_voltage_pu(), 1.0);
+        assert!(islanded.bus_energized(BusId::MAIN));
+        assert_eq!(islanded.bus_voltage_pu(BusId::MAIN), 1.0);
         assert!(islanded.islanded());
 
         // Stale island value while the utility is up must not leak into the
@@ -875,8 +1090,10 @@ mod tests {
             frequency_hz: 60.0,
             nominal_frequency_hz: 60.0,
             island_bus_voltage_pu: Some(1.0),
+            main_energized_fraction: 1.0,
+            sub_buses: Vec::new(),
         };
-        assert_eq!(stale.bus_voltage_pu(), 1.02);
+        assert_eq!(stale.bus_voltage_pu(BusId::MAIN), 1.02);
         assert!(!stale.islanded());
     }
 
@@ -893,7 +1110,12 @@ mod tests {
             decoded.nominal_frequency_hz, 60.0,
             "a payload without the field keeps the legacy 60 Hz nominal"
         );
-        assert!(decoded.bus_energized());
+        assert_eq!(
+            decoded.main_energized_fraction, 1.0,
+            "a payload without the sub-bus fields keeps the main bus fully energized"
+        );
+        assert!(decoded.sub_buses.is_empty());
+        assert!(decoded.bus_energized(BusId::MAIN));
     }
 
     #[test]
@@ -905,6 +1127,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             }
         );
     }
@@ -920,9 +1144,11 @@ mod tests {
             frequency_hz: 60.0,
             nominal_frequency_hz: 60.0,
             island_bus_voltage_pu: None,
+            main_energized_fraction: 1.0,
+            sub_buses: Vec::new(),
         };
-        assert!(nan.bus_voltage_pu().is_nan());
-        assert!(!nan.bus_energized());
+        assert!(nan.bus_voltage_pu(BusId::MAIN).is_nan());
+        assert!(!nan.bus_energized(BusId::MAIN));
 
         // The same holds for a poisoned island value surfacing through the
         // outage path.
@@ -931,9 +1157,104 @@ mod tests {
             frequency_hz: 60.0,
             nominal_frequency_hz: 60.0,
             island_bus_voltage_pu: Some(f64::NAN),
+            main_energized_fraction: 1.0,
+            sub_buses: Vec::new(),
         };
-        assert!(!nan_island.bus_energized());
+        assert!(!nan_island.bus_energized(BusId::MAIN));
         assert!(!nan_island.islanded());
+    }
+
+    /// A single-bus dwelling keeps the main bus inline: the default state has
+    /// no sub-buses, and the main accessors read the inline fields.
+    #[test]
+    fn grid_state_single_bus_keeps_main_inline() {
+        let grid = GridState::default();
+        assert!(grid.sub_buses.is_empty());
+        assert_eq!(grid.bus_voltage_pu(BusId::MAIN), 1.0);
+        assert_eq!(grid.bus_energized_fraction(BusId::MAIN), 1.0);
+        assert!(grid.bus_energized(BusId::MAIN));
+        assert!(!grid.bus_energized(BusId(1)), "an undeclared bus is dead");
+        assert!(grid.sub_bus(BusId(1)).is_none());
+    }
+
+    /// `set_sub_bus` keeps the sub-buses sorted by id and replaces in place,
+    /// and each bus reads its own voltage and energization: an islanded
+    /// sub-bus stays live while the main bus is dead, and a sub-bus with no
+    /// island source stays dead while the main bus is live.
+    #[test]
+    fn grid_state_non_main_buses_lookup_and_isolation() {
+        let mut grid = GridState {
+            voltage_pu: 0.0,
+            island_bus_voltage_pu: None,
+            ..Default::default()
+        };
+        grid.set_sub_bus(SubBusGridState::islanded(BusId(2), 1.0));
+        grid.set_sub_bus(SubBusGridState::new(BusId(1)));
+        assert_eq!(
+            grid.sub_buses.iter().map(|s| s.bus_id).collect::<Vec<_>>(),
+            vec![BusId(1), BusId(2)],
+            "sub-buses stay sorted ascending by id"
+        );
+        assert!(!grid.bus_energized(BusId::MAIN), "the utility is out");
+        assert!(
+            !grid.bus_energized(BusId(1)),
+            "a sub-bus with no island source is dead while the main bus is dead"
+        );
+        assert!(
+            grid.bus_energized(BusId(2)),
+            "the islanded sub-bus stays live while the main bus is dead"
+        );
+        assert!(grid.any_bus_islanded());
+
+        // Replacing in place keeps the sorted order and the new state.
+        grid.set_sub_bus(SubBusGridState::new(BusId(1)));
+        assert_eq!(grid.sub_buses.len(), 2);
+        assert!(grid.sub_bus(BusId(1)).is_some());
+
+        // Utility up: the non-isolated sub-bus follows the main bus.
+        grid.voltage_pu = 0.98;
+        assert_eq!(grid.bus_voltage_pu(BusId(1)), 0.98);
+        assert!(grid.bus_energized(BusId(1)));
+    }
+
+    /// `bus_energized` requires a finite voltage above zero AND a positive
+    /// energized fraction: a zeroed fraction de-energizes a live bus, and a
+    /// NaN voltage or fraction never un-gates it.
+    #[test]
+    fn grid_state_bus_energized_requires_finite_voltage_and_positive_fraction() {
+        let zero_fraction = GridState {
+            main_energized_fraction: 0.0,
+            ..Default::default()
+        };
+        assert!(
+            !zero_fraction.bus_energized(BusId::MAIN),
+            "a zero energized fraction de-energizes the bus"
+        );
+        let nan_fraction = GridState {
+            main_energized_fraction: f64::NAN,
+            ..Default::default()
+        };
+        assert!(!nan_fraction.bus_energized(BusId::MAIN));
+
+        let mut sub = SubBusGridState::islanded(BusId(1), 1.0);
+        sub.energized_fraction = 0.0;
+        let mut grid = GridState {
+            voltage_pu: 0.0,
+            ..Default::default()
+        };
+        grid.set_sub_bus(sub);
+        assert!(
+            !grid.bus_energized(BusId(1)),
+            "a zeroed sub-bus fraction de-energizes it even at a live voltage"
+        );
+        let mut nan_island = SubBusGridState::islanded(BusId(1), f64::NAN);
+        nan_island.energized_fraction = 1.0;
+        let mut grid = GridState {
+            voltage_pu: 0.0,
+            ..Default::default()
+        };
+        grid.set_sub_bus(nan_island);
+        assert!(!grid.bus_energized(BusId(1)));
     }
 
     #[test]
@@ -981,6 +1302,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: crate::environment::UnavailablePeriodState::default(),
@@ -1032,6 +1355,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: crate::environment::UnavailablePeriodState::default(),

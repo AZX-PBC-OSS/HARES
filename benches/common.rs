@@ -630,6 +630,8 @@ impl hares_equipment::Equipment for WitnessEquipment {
         ports.accumulate(&hares_types::ports::PortContribution::Electrical {
             active_power_w: self.deposited_active_w,
             reactive_power_var: self.deposited_reactive_var,
+            bus_id: hares_types::BusId::MAIN,
+            switchover_unserved_w: 0.0,
         })?;
         match self.step_error {
             Some(message) => Err(hares_types::HaresError::Equipment(message.to_string())),

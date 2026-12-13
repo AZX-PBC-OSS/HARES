@@ -1805,7 +1805,7 @@ the knob says. The parameter table, the provenance tiers and the
 The brownout round's F8 finding: the PV at a sustained 0.5 pu sag held
 2569.856304378 W bitwise, the same output as the 1.0 pu run, because the
 only voltage dependence a DER inverter had was the de-energized bus
-(`inverter_online = bus_energized()`), and at restoration from an island
+(`inverter_online = bus_energized(bus_id)`), and at restoration from an island
 the PV was immediately back at full output with no reconnection timer.
 The frequency channel's own gap entry (above) records the load-side
 frequency-response gap. This entry records the DER response layer that

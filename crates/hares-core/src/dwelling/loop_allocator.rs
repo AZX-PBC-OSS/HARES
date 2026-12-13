@@ -115,7 +115,9 @@ fn replace_typed<T: EquipmentTypedConfig>(
     }
     let id = take_loop_id(next_id, spec_name)?;
     set(&mut typed, id);
+    let electrical_bus_id = cfg.electrical_bus_id;
     *cfg = EquipmentConfig::from_typed(cfg.name.clone(), cfg.ochre_class.clone(), typed)?;
+    cfg.electrical_bus_id = electrical_bus_id;
     Ok(id)
 }
 
@@ -296,6 +298,7 @@ mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         }
     }
 
@@ -316,6 +319,7 @@ mod tests {
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         }
     }
 
@@ -929,6 +933,12 @@ mod tests {
             ),
             typed_spec("Indirect Tank", indirect_tank_config(None)),
         ];
+        for spec in &mut specs {
+            spec.typed_config
+                .as_mut()
+                .expect("typed config")
+                .electrical_bus_id = hares_types::BusId(1);
+        }
 
         allocate_loop_ids(&mut specs).unwrap();
 
@@ -947,6 +957,15 @@ mod tests {
                 specs[idx].parameters.get(key),
                 Some(&serde_json::json!(id)),
                 "{name} must mirror its assigned id into '{key}' in the parameters"
+            );
+            assert_eq!(
+                specs[idx]
+                    .typed_config
+                    .as_ref()
+                    .expect("typed config")
+                    .electrical_bus_id,
+                hares_types::BusId(1),
+                "{name} must preserve its electrical bus when its payload is rewritten"
             );
         }
     }

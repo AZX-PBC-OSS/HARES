@@ -85,3 +85,33 @@ class TestIslandInterchangePublication:
         assert env["grid_bus_voltage_pu"] == t.bus_voltage_pu
         assert env["island_unserved_w"] == t.island_unserved_w
         assert env["island_excess_w"] == t.island_excess_w
+
+    def test_sub_bus_only_island_agrees_with_the_environment_view(self):
+        dw = make_dwelling(duration_s=600, time_res_s=60)
+        dw.add_battery(
+            Battery(
+                "SubBusUps",
+                capacity_j=10.0 * 3.6e6,
+                max_charge_w=5000.0,
+                max_discharge_w=500.0,
+                initial_soc=0.6,
+                electrical_bus_id=0,
+                backed_buses=[1],
+                bypass_mode=True,
+                bypass_charge_limit_w=0.0,
+            )
+        )
+        dw.step()
+        dw.set_grid_voltage(0.0)
+        dw.step()  # the outage's dead-bus step
+        dw.step()  # sub-bus 1 islands while MAIN stays dead
+        env = dw.latest_env()
+        t = dw.telemetry()
+        bus_islanded = [entry["islanded"] for entry in env["grid_buses"]]
+        assert bus_islanded == [False, True], (
+            f"expected only sub-bus 1 to island, got {bus_islanded}"
+        )
+        assert env["grid_bus_voltage_pu"] == 0.0
+        assert t.islanded is True
+        assert env["grid_islanded"] is True
+        assert env["grid_islanded"] == t.islanded

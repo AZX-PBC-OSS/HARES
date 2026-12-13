@@ -17,8 +17,8 @@ use hares_envelope::{
     ElectricalSolver, ElectricalSolverConfig, HumiditySolver, HumiditySolverConfig,
 };
 use hares_types::{
-    DomainSolver, EnvironmentState, GridState, PortContribution, PortSlots, ThermalAccumulator,
-    ThermalCategory, WeatherState, ZoneId, ZoneState,
+    BusId, DomainSolver, EnvironmentState, GridState, PortContribution, PortSlots,
+    ThermalAccumulator, ThermalCategory, WeatherState, ZoneId, ZoneState,
 };
 
 // ---------------------------------------------------------------------------
@@ -71,6 +71,8 @@ fn env_with_zone(zone_temp_c: f64, outdoor_temp_c: f64, humidity_ratio: f64) -> 
             frequency_hz: 60.0,
             nominal_frequency_hz: 60.0,
             island_bus_voltage_pu: None,
+            main_energized_fraction: 1.0,
+            sub_buses: Vec::new(),
         },
         schedule_row: None,
         unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -95,6 +97,8 @@ fn ports_with_electrical(load_w: f64, gen_w: f64) -> PortSlots {
             .accumulate(&PortContribution::Electrical {
                 active_power_w: load_w,
                 reactive_power_var: 0.0,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })
             .expect("accumulate load");
     }
@@ -103,6 +107,8 @@ fn ports_with_electrical(load_w: f64, gen_w: f64) -> PortSlots {
             .accumulate(&PortContribution::Electrical {
                 active_power_w: gen_w,
                 reactive_power_var: 0.0,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })
             .expect("accumulate generation");
     }
@@ -221,6 +227,8 @@ fn electrical_balance_invariant_holds_for_multiple_sources() {
             .accumulate(&PortContribution::Electrical {
                 active_power_w: w,
                 reactive_power_var: 0.0,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })
             .expect("load");
     }
@@ -229,6 +237,8 @@ fn electrical_balance_invariant_holds_for_multiple_sources() {
             .accumulate(&PortContribution::Electrical {
                 active_power_w: w,
                 reactive_power_var: 0.0,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
             })
             .expect("gen");
     }
@@ -379,6 +389,8 @@ fn electrical_and_humidity_resolvers_are_independent() {
         .accumulate(&PortContribution::Electrical {
             active_power_w: 1500.0,
             reactive_power_var: 0.0,
+            bus_id: BusId::MAIN,
+            switchover_unserved_w: 0.0,
         })
         .expect("electrical accumulate");
     ports

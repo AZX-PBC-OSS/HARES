@@ -47,6 +47,7 @@ fn dx_spec(name: &str, parameters: Map<String, Value>) -> EquipmentSpec {
         primary_role: None,
         heating_setpoint_source: None,
         cooling_setpoint_source: None,
+        electrical_bus_id: None,
     }
 }
 

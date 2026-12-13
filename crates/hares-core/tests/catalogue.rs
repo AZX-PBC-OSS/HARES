@@ -51,6 +51,7 @@ fn spec(name: &str, fuel: FuelType, instance_name: Option<String>) -> EquipmentS
         primary_role: None,
         heating_setpoint_source: None,
         cooling_setpoint_source: None,
+        electrical_bus_id: None,
     }
 }
 
@@ -170,6 +171,9 @@ fn all_classes_catalogue() -> hares_output::Catalogue {
                 output_variables: a.output_variables().to_vec(),
             })
             .collect(),
+        buses: Vec::new(),
+        island_components: Vec::new(),
+        has_immediate_transfer: false,
     };
     build_catalogue(&input).expect("the all-classes catalogue builds")
 }
@@ -474,6 +478,9 @@ fn duplicate_variable_name_is_an_assembly_error() {
                 output_variables: vec![TelemetryField::ratio("shared", "the same key")],
             },
         ],
+        buses: Vec::new(),
+        island_components: Vec::new(),
+        has_immediate_transfer: false,
     };
     let err = build_catalogue(&input).expect_err("a duplicate name is an assembly error");
     let message = err.to_string();
@@ -501,6 +508,9 @@ fn energy_variable_declared_mean_is_rejected() {
                 "the energy of the step, wrongly averaged",
             )],
         }],
+        buses: Vec::new(),
+        island_components: Vec::new(),
+        has_immediate_transfer: false,
     };
     let err = build_catalogue(&input).expect_err("Energy must aggregate as Sum");
     assert!(
@@ -528,6 +538,9 @@ fn last_aggregation_on_a_non_quantity_is_rejected() {
                 "a power, wrongly held to Last",
             )],
         }],
+        buses: Vec::new(),
+        island_components: Vec::new(),
+        has_immediate_transfer: false,
     };
     let err = build_catalogue(&input).expect_err("Last is legal only for a Quantity");
     assert!(
@@ -661,6 +674,7 @@ fn kind_entry(name: &str, def: &hares_output::VariableDef) -> Value {
                 Sampling::IntervalMean => "interval_mean",
                 Sampling::InstantAtStart => "instant_at_start",
                 Sampling::InstantAtEnd => "instant_at_end",
+                Sampling::IntervalTotal => "interval_total",
             }
             .to_string(),
         ),
@@ -889,6 +903,9 @@ fn contradicting_equipment_declarations_fail_assembly() {
         ],
         zones: Vec::new(),
         actors: Vec::new(),
+        buses: Vec::new(),
+        island_components: Vec::new(),
+        has_immediate_transfer: false,
     };
     let err = build_catalogue(&input).expect_err("a contradicted channel is an assembly error");
     let message = err.to_string();
@@ -921,6 +938,9 @@ fn static_column_contradicting_a_declared_channel_fails_assembly() {
         }],
         zones: Vec::new(),
         actors: Vec::new(),
+        buses: Vec::new(),
+        island_components: Vec::new(),
+        has_immediate_transfer: false,
     };
     let err = build_catalogue(&input).expect_err("a contradicted column is an assembly error");
     let message = err.to_string();

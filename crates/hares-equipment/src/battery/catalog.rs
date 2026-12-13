@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use hares_types::BatteryChemistry;
+use hares_types::{BatteryChemistry, IslandTransfer};
 use serde::{Deserialize, Serialize};
 #[cfg(debug_assertions)]
 use tracing;
@@ -210,6 +210,7 @@ impl BatterySpec {
             self.label.to_string(),
             "Battery".to_string(),
             BatteryConfig {
+                backed_buses: None,
                 equipment_id: None,
                 zone_id: None,
                 capacity_j: self.capacity_j(),
@@ -250,6 +251,11 @@ impl BatterySpec {
                 grid_forming: None,
                 min_dwell_steps: 0,
                 der_1547: None,
+                bypass_mode: false,
+                pass_through_limit_w: None,
+                bypass_efficiency: None,
+                bypass_charge_limit_w: None,
+                island_transfer: IslandTransfer::StepLag,
             },
         )
     }
@@ -743,6 +749,7 @@ mod tests {
         use chrono::TimeZone;
         // 48V LFP pack using ah_cell/v_cell derivation path: 50.4V / 3.2V = ~15.75 → 16S
         let cfg = BatteryConfig {
+            backed_buses: None,
             equipment_id: None,
             zone_id: None,
             capacity_j: 5.0 * 3.6e6,
@@ -783,6 +790,11 @@ mod tests {
             grid_forming: None,
             min_dwell_steps: 0,
             der_1547: None,
+            bypass_mode: false,
+            pass_through_limit_w: None,
+            bypass_efficiency: None,
+            bypass_charge_limit_w: None,
+            island_transfer: IslandTransfer::StepLag,
         };
         // n_series derived: round(50.4 / 3.2) = round(15.75) = 16
         // Verify through init: create battery, init, check n_series
@@ -822,6 +834,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -1268,6 +1282,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -1398,6 +1414,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -1427,6 +1445,7 @@ mod tests {
                 spec.label.to_string(),
                 "Battery".to_string(),
                 BatteryConfig {
+                    backed_buses: None,
                     equipment_id: None,
                     zone_id: None,
                     capacity_j: spec.capacity_j(),
@@ -1467,6 +1486,11 @@ mod tests {
                     grid_forming: None,
                     min_dwell_steps: 0,
                     der_1547: None,
+                    bypass_mode: false,
+                    pass_through_limit_w: None,
+                    bypass_efficiency: None,
+                    bypass_charge_limit_w: None,
+                    island_transfer: IslandTransfer::StepLag,
                 },
             )
             .unwrap()

@@ -21,8 +21,8 @@ use hares_types::{
     EvDriverMode as RustEvDriverMode, ExecutionStage as RustExecutionStage,
     FluidType as RustFluidType, FuelType as RustFuelType, GridExportRule as RustGridExportRule,
     IdealCapacityMode as RustIdealCapacityMode, InverterPriority as RustInverterPriority,
-    PlugInPolicy as RustPlugInPolicy, StormWatchTrigger as RustStormWatchTrigger,
-    VehicleType as RustVehicleType,
+    IslandTransfer as RustIslandTransfer, PlugInPolicy as RustPlugInPolicy,
+    StormWatchTrigger as RustStormWatchTrigger, VehicleType as RustVehicleType,
 };
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -2913,6 +2913,105 @@ impl PyExtrapolationStrategy {
 
     fn __eq__(&self, other: &Self) -> bool {
         self.inner == other.inner
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IslandTransfer
+// ---------------------------------------------------------------------------
+
+/// How a backup source transfers onto an island when the utility drops:
+/// a one-step lag (`IslandTransfer.step_lag()`, the documented legacy
+/// behavior) or an immediate transfer after a declared delay
+/// (`IslandTransfer.immediate()`).
+#[pyclass(name = "IslandTransfer", eq, hash, frozen, from_py_object)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PyIslandTransfer {
+    inner: RustIslandTransfer,
+}
+
+impl std::hash::Hash for PyIslandTransfer {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.inner
+            .switchover_ms()
+            .map(|ms| {
+                // Python requires equal values to hash equally, and IEEE
+                // equality treats positive and negative zero as equal.
+                if ms == 0.0 {
+                    0.0f64.to_bits()
+                } else {
+                    ms.to_bits()
+                }
+            })
+            .hash(state);
+    }
+}
+
+impl Eq for PyIslandTransfer {}
+
+#[pymethods]
+impl PyIslandTransfer {
+    /// The island forms one step after the outage (the documented legacy
+    /// lag): the outage's first step is a dead-bus step.
+    #[staticmethod]
+    fn step_lag() -> Self {
+        Self {
+            inner: RustIslandTransfer::StepLag,
+        }
+    }
+
+    /// The island forms on the outage's first step, after the declared
+    /// transfer delay `switchover_ms` (milliseconds, finite and `>= 0`).
+    ///
+    /// Raises `ValueError` when the delay is negative or not finite. The
+    /// delay must also fit within one timestep; the fit is checked when the
+    /// source joins a dwelling, where the timestep is known.
+    #[staticmethod]
+    fn immediate(switchover_ms: f64) -> PyResult<Self> {
+        let inner = RustIslandTransfer::immediate(switchover_ms)
+            .map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))?;
+        Ok(Self { inner })
+    }
+
+    /// The declared switchover delay (ms), or `None` for a step-lag
+    /// transfer.
+    #[getter]
+    fn switchover_ms(&self) -> Option<f64> {
+        self.inner.switchover_ms()
+    }
+
+    /// Whether the island forms on the outage's first step.
+    #[getter]
+    fn is_immediate(&self) -> bool {
+        self.inner.is_immediate()
+    }
+
+    fn __repr__(&self) -> String {
+        match self.inner {
+            RustIslandTransfer::StepLag => "IslandTransfer.StepLag".to_string(),
+            RustIslandTransfer::Immediate { switchover_ms } => {
+                format!("IslandTransfer.Immediate(switchover_ms={switchover_ms})")
+            }
+        }
+    }
+
+    fn __str__(&self) -> String {
+        match self.inner {
+            RustIslandTransfer::StepLag => "StepLag".to_string(),
+            RustIslandTransfer::Immediate { .. } => "Immediate".to_string(),
+        }
+    }
+}
+
+impl From<PyIslandTransfer> for RustIslandTransfer {
+    fn from(value: PyIslandTransfer) -> Self {
+        value.inner
+    }
+}
+
+impl From<RustIslandTransfer> for PyIslandTransfer {
+    fn from(inner: RustIslandTransfer) -> Self {
+        Self { inner }
     }
 }
 

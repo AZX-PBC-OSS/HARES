@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fmt;
 
 use hares_types::rng::RngStream;
-use hares_types::{HaresError, ZoneId};
+use hares_types::{BusId, HaresError, ZoneId};
 use serde::{Deserialize, Serialize};
 
 mod finite_walk;
@@ -490,9 +490,54 @@ pub struct EquipmentConfig {
     /// construction time; 0.0 means EBM is disabled for this equipment.
     #[serde(skip, default)]
     pub zone_capacitance_j_per_k: f64,
+    /// The electrical bus this equipment is wired to. `BusId::MAIN` (the
+    /// default) is the utility service bus; a non-main id places the
+    /// equipment behind that sub-bus. Carried outside the typed payload
+    /// like [`Self::zip`], populated from the reserved `"electrical_bus_id"`
+    /// override key (and a spec's own field) so `deny_unknown_fields`
+    /// payloads never see it. Equipment read it into their electrical
+    /// [`hares_types::PortDeclaration`].
+    #[serde(default)]
+    pub electrical_bus_id: BusId,
     #[cfg(test)]
     #[serde(skip, default)]
     test_extras: HashMap<String, ConfigValue>,
+}
+
+/// Stamp the configured electrical bus onto every electrical port declaration
+/// in `ports`.
+///
+/// Equipment call this from `init` after they build their inherent ports so
+/// the configured input declaration carries the configured bus. A scoped
+/// source adds any distinct output declarations after this stamp.
+/// [`crate::Equipment::electrical_bus_id`] reads the first electrical
+/// declaration as that input.
+///
+/// Fails closed when the equipment declares no electrical port but is wired
+/// to a non-main bus: the assignment would otherwise be silently discarded,
+/// hiding a misconfiguration on an equipment type that has no electrical
+/// connection (an indirect tank, a protocol bridge). A main-bus assignment
+/// on portless equipment is a no-op and accepted.
+pub(crate) fn stamp_electrical_bus(
+    ports: &mut [hares_types::PortDeclaration],
+    config: &EquipmentConfig,
+) -> crate::Result<()> {
+    let bus_id = config.electrical_bus_id;
+    let mut stamped = false;
+    for decl in ports.iter_mut() {
+        if decl.port_type == hares_types::PortType::Electrical {
+            decl.electrical_bus_id = if bus_id.is_main() { None } else { Some(bus_id) };
+            stamped = true;
+        }
+    }
+    if !stamped && !bus_id.is_main() {
+        return Err(HaresError::Equipment(format!(
+            "equipment '{}' has no electrical port and cannot be placed on sub-bus {bus_id}: \
+             remove the electrical_bus_id assignment or declare an electrical port",
+            config.name,
+        )));
+    }
+    Ok(())
 }
 
 impl EquipmentConfig {
@@ -507,6 +552,7 @@ impl EquipmentConfig {
             rng_stream: None,
             bldg_id: 0,
             zone_capacitance_j_per_k: 0.0,
+            electrical_bus_id: BusId::MAIN,
             #[cfg(test)]
             test_extras: HashMap::new(),
         }
@@ -743,6 +789,7 @@ impl EquipmentConfig {
             rng_stream: None,
             bldg_id: 0,
             zone_capacitance_j_per_k: 0.0,
+            electrical_bus_id: BusId::MAIN,
             #[cfg(test)]
             test_extras: HashMap::new(),
         })
@@ -761,6 +808,7 @@ impl EquipmentConfig {
             rng_stream: None,
             bldg_id: 0,
             zone_capacitance_j_per_k: 0.0,
+            electrical_bus_id: BusId::MAIN,
             #[cfg(test)]
             test_extras: HashMap::new(),
         }

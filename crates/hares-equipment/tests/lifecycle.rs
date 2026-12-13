@@ -38,9 +38,9 @@ use hares_equipment::{
 };
 use hares_types::rng::{RngStream, dwelling_seed};
 use hares_types::{
-    ControlSignal, CoreCapabilities, CoreOutput, EnvironmentState, EquipmentDescriptor, FuelType,
-    OperatingMode, PortSlots, SurfaceIrradiance, ThermostatAxes, ThermostatAxis,
-    ThermostatBandClass, ZoneId, telemetry_keys as tk, validate_core_contract,
+    BusId, ControlSignal, CoreCapabilities, CoreOutput, EnvironmentState, EquipmentDescriptor,
+    FuelType, IslandTransfer, OperatingMode, PortSlots, SurfaceIrradiance, ThermostatAxes,
+    ThermostatAxis, ThermostatBandClass, ZoneId, telemetry_keys as tk, validate_core_contract,
 };
 
 use common::{default_env, env_with_zone_temp};
@@ -361,6 +361,7 @@ fn lifecycle_battery() {
     let cfg = typed_alias_config(
         "Battery",
         BatteryConfig {
+            backed_buses: None,
             equipment_id: None,
             zone_id: None,
             capacity_j: 13.5 * 3.6e6,
@@ -401,6 +402,11 @@ fn lifecycle_battery() {
             grid_forming: None,
             min_dwell_steps: 0,
             der_1547: None,
+            bypass_mode: false,
+            pass_through_limit_w: None,
+            bypass_efficiency: None,
+            bypass_charge_limit_w: None,
+            island_transfer: IslandTransfer::StepLag,
         },
     );
 
@@ -1118,6 +1124,7 @@ fn typed_config_for_class(class: &str) -> EquipmentConfig {
         "Battery" => typed_alias_config(
             class,
             BatteryConfig {
+                backed_buses: None,
                 equipment_id: None,
                 zone_id: None,
                 capacity_j: 13.5 * 3.6e6,
@@ -1158,6 +1165,11 @@ fn typed_config_for_class(class: &str) -> EquipmentConfig {
                 grid_forming: None,
                 min_dwell_steps: 0,
                 der_1547: None,
+                bypass_mode: false,
+                pass_through_limit_w: None,
+                bypass_efficiency: None,
+                bypass_charge_limit_w: None,
+                island_transfer: IslandTransfer::StepLag,
             },
         ),
         "PV" => typed_alias_config(
@@ -1612,6 +1624,64 @@ fn all_registered_equipment_core_output_matches_capabilities_and_ports() {
             );
         }
     }
+}
+
+/// The common bus sidecar reaches every registered electrical declaration,
+/// including wrapper types whose inner core owns the declaration. A
+/// portless class (an indirect tank, a protocol bridge) declares no
+/// electrical bus and rejects a non-main assignment, so it is discovered on
+/// the default bus and skipped.
+#[test]
+fn all_registered_electrical_equipment_declares_the_configured_bus() {
+    let registry = EquipmentRegistry::new();
+    let mut electrical_classes = 0;
+    for class in registry.known_names() {
+        let env = env_for_class(class);
+        let default_cfg = config_for_class(class);
+        let mut default_equipment = registry
+            .create(class, default_cfg.clone())
+            .unwrap_or_else(|e| panic!("create failed for '{class}': {e}"));
+        default_equipment
+            .init(&default_cfg, &env)
+            .unwrap_or_else(|e| panic!("init failed for '{class}': {e}"));
+        if !default_equipment
+            .ports()
+            .iter()
+            .any(|decl| decl.port_type == hares_types::PortType::Electrical)
+        {
+            continue;
+        }
+
+        let mut cfg = config_for_class(class);
+        cfg.electrical_bus_id = BusId(1);
+        let mut eq = registry
+            .create(class, cfg.clone())
+            .unwrap_or_else(|e| panic!("create failed for '{class}': {e}"));
+        eq.init(&cfg, &env)
+            .unwrap_or_else(|e| panic!("init failed for '{class}': {e}"));
+
+        let electrical_ports: Vec<_> = eq
+            .ports()
+            .iter()
+            .filter(|decl| decl.port_type == hares_types::PortType::Electrical)
+            .collect();
+        electrical_classes += 1;
+        assert!(
+            electrical_ports
+                .iter()
+                .all(|decl| decl.electrical_bus_id == Some(BusId(1))),
+            "'{class}' did not stamp its configured bus onto every electrical declaration"
+        );
+        assert_eq!(
+            eq.electrical_bus_id(),
+            BusId(1),
+            "'{class}' must read the same bus back through the Equipment boundary"
+        );
+    }
+    assert!(
+        electrical_classes >= 20,
+        "the registry-wide check must exercise the electrical population"
+    );
 }
 
 /// Every registered type's thermostat band class and setpoint axes agree:

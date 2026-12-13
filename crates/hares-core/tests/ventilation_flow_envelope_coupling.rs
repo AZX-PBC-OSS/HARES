@@ -97,6 +97,7 @@ fn built_dwelling(hours_in_operation: Option<f64>, balanced: Option<bool>) -> Dw
             primary_role: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            electrical_bus_id: None,
         })
         .expect("the ventilation spec joins the assembly");
     builder

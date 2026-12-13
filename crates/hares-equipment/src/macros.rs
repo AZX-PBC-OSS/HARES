@@ -22,6 +22,10 @@ macro_rules! delegate_equipment {
                 self.$inner.ports()
             }
 
+            fn electrical_bus_id(&self) -> hares_types::BusId {
+                self.$inner.electrical_bus_id()
+            }
+
             fn init(
                 &mut self,
                 config: &$crate::EquipmentConfig,
@@ -112,6 +116,34 @@ macro_rules! delegate_equipment {
 
             fn island_source_available(&self) -> bool {
                 self.$inner.island_source_available()
+            }
+
+            fn backed_buses(&self) -> Option<&[hares_types::BusId]> {
+                self.$inner.backed_buses()
+            }
+
+            fn is_island_source_capable(&self) -> bool {
+                self.$inner.is_island_source_capable()
+            }
+
+            fn available_island_discharge_w(
+                &self,
+                env: &hares_types::EnvironmentState,
+                dt: std::time::Duration,
+            ) -> Option<f64> {
+                self.$inner.available_island_discharge_w(env, dt)
+            }
+
+            fn supports_bidirectional_power(&self) -> bool {
+                self.$inner.supports_bidirectional_power()
+            }
+
+            fn bypass_mode(&self) -> bool {
+                self.$inner.bypass_mode()
+            }
+
+            fn island_transfer(&self) -> hares_types::IslandTransfer {
+                self.$inner.island_transfer()
             }
 
             fn resolved_zip(&self) -> Option<hares_physics::zip::ResolvedZip> {

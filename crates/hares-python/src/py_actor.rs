@@ -335,10 +335,11 @@ impl PyOutputVariable {
             "interval_mean" => Sampling::IntervalMean,
             "instant_at_start" => Sampling::InstantAtStart,
             "instant_at_end" => Sampling::InstantAtEnd,
+            "interval_total" => Sampling::IntervalTotal,
             other => {
                 return Err(PyValueError::new_err(format!(
                     "output variable '{name}': unknown sampling '{other}'; the sampling is one \
-                     of 'interval_mean', 'instant_at_start', 'instant_at_end'"
+                     of 'interval_mean', 'instant_at_start', 'instant_at_end', 'interval_total'"
                 )));
             }
         };
@@ -659,7 +660,10 @@ fn environment_to_py_dict<'py>(py: Python<'py>, env: &EnvironmentState) -> Bound
     // the utility service voltage (0.0 = outage); `bus_voltage_pu` is what
     // equipment actually sees (nonzero when a backup source islands the
     // home). See GridState in hares-types.
-    let _ = grid.set_item("bus_voltage_pu", env.grid.bus_voltage_pu());
+    let _ = grid.set_item(
+        "bus_voltage_pu",
+        env.grid.bus_voltage_pu(hares_types::BusId::MAIN),
+    );
     let _ = grid.set_item("islanded", env.grid.islanded());
     let _ = dict.set_item("grid", grid);
 
@@ -2383,6 +2387,9 @@ mod tests {
                     name: Arc::from("probe"),
                     output_variables: wrapper.output_variables().to_vec(),
                 }],
+                buses: Vec::new(),
+                island_components: Vec::new(),
+                has_immediate_transfer: false,
             };
             let catalogue =
                 build_catalogue(&input).expect("the catalogue builds from the declarations");
@@ -2414,5 +2421,43 @@ mod tests {
             }
             assert_eq!(level.aggregation, Aggregation::Last);
         });
+    }
+
+    /// The `interval_total` sampling spelling parses to
+    /// `Sampling::IntervalTotal`, and an unknown spelling's error lists it.
+    #[test]
+    fn interval_total_sampling_round_trips_through_the_declaration() {
+        let variable = PyOutputVariable::new(
+            "step_energy_j".to_string(),
+            "J".to_string(),
+            "energy".to_string(),
+            None,
+            None,
+            Some("interval_total".to_string()),
+            false,
+            None,
+            None,
+        )
+        .expect("interval_total is a known sampling");
+        assert_eq!(variable.to_field().sampling, Sampling::IntervalTotal);
+
+        let err = match PyOutputVariable::new(
+            "bad".to_string(),
+            "J".to_string(),
+            "energy".to_string(),
+            None,
+            None,
+            Some("interval_totl".to_string()),
+            false,
+            None,
+            None,
+        ) {
+            Ok(_) => panic!("an unknown sampling is rejected"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("'interval_total'"),
+            "the error lists the accepted spellings: {err}"
+        );
     }
 }

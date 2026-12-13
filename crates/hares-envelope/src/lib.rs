@@ -24,7 +24,8 @@ pub use boundary_rc::{
     derive_zone_capacitances, parallel_path_conductivity, plan_material_layers, skin_rad_coupling,
 };
 pub use electrical_solver::{
-    ElectricalSolver, ElectricalSolverConfig, ElectricalSolverError, SolverZipCoefficients,
+    BusElectricalState, ElectricalSolver, ElectricalSolverConfig, ElectricalSolverError,
+    SolverZipCoefficients,
 };
 pub use fluid_solver::{FluidSolver, FluidSolverConfig};
 pub use humidity_solver::{

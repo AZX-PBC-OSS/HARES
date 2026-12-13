@@ -638,6 +638,20 @@ class GridExportRule:
     def __eq__(self, other: object) -> bool: ...
     def __hash__(self) -> int: ...
 
+class IslandTransfer:
+    @staticmethod
+    def step_lag() -> IslandTransfer: ...
+    @staticmethod
+    def immediate(switchover_ms: float) -> IslandTransfer: ...
+    @property
+    def switchover_ms(self) -> float | None: ...
+    @property
+    def is_immediate(self) -> bool: ...
+    def __repr__(self) -> str: ...
+    def __str__(self) -> str: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
 class StormWatchTrigger:
     @staticmethod
     def manual_enable() -> StormWatchTrigger: ...
@@ -1286,6 +1300,8 @@ class Equipment:
     @property
     def name(self) -> str: ...
     @property
+    def electrical_bus_id(self) -> int: ...
+    @property
     def descriptor(self) -> EquipmentDescriptor: ...
     @property
     def core_output(self) -> CoreOutput: ...
@@ -1397,6 +1413,20 @@ class Battery:
     def bms_mode(self) -> str | dict[str, Any] | None: ...
     @property
     def grid_export_rule(self) -> str | None: ...
+    @property
+    def electrical_bus_id(self) -> int | None: ...
+    @property
+    def backed_buses(self) -> list[int] | None: ...
+    @property
+    def bypass_mode(self) -> bool: ...
+    @property
+    def pass_through_limit_w(self) -> float | None: ...
+    @property
+    def bypass_efficiency(self) -> float | None: ...
+    @property
+    def bypass_charge_limit_w(self) -> float | None: ...
+    @property
+    def island_transfer(self) -> IslandTransfer: ...
     def __init__(
         self,
         name: str,
@@ -1436,37 +1466,172 @@ class Battery:
         grid_forming: bool | None = ...,
         bms_mode: str | dict[str, Any] | None = ...,
         grid_export_rule: str | None = ...,
+        electrical_bus_id: int | None = ...,
+        backed_buses: list[int] | None = ...,
+        bypass_mode: bool = ...,
+        pass_through_limit_w: float | None = ...,
+        bypass_efficiency: float | None = ...,
+        bypass_charge_limit_w: float | None = ...,
+        island_transfer: IslandTransfer | None = ...,
     ) -> None: ...
     @staticmethod
-    def from_product(product_id: BatteryProductId) -> Battery: ...
+    def from_product(
+        product_id: BatteryProductId,
+        *,
+        electrical_bus_id: int | None = ...,
+        backed_buses: list[int] | None = ...,
+        bypass_mode: bool = ...,
+        pass_through_limit_w: float | None = ...,
+        bypass_efficiency: float | None = ...,
+        bypass_charge_limit_w: float | None = ...,
+        island_transfer: IslandTransfer | None = ...,
+    ) -> Battery: ...
     @staticmethod
-    def by_product_id(id: str) -> Battery: ...
+    def by_product_id(
+        id: str,
+        *,
+        electrical_bus_id: int | None = ...,
+        backed_buses: list[int] | None = ...,
+        bypass_mode: bool = ...,
+        pass_through_limit_w: float | None = ...,
+        bypass_efficiency: float | None = ...,
+        bypass_charge_limit_w: float | None = ...,
+        island_transfer: IslandTransfer | None = ...,
+    ) -> Battery: ...
     @staticmethod
     def product_catalog() -> list[BatteryProductId]: ...
     @staticmethod
-    def tesla_pw3() -> Battery: ...
+    def tesla_pw3(
+        *,
+        electrical_bus_id: int | None = ...,
+        backed_buses: list[int] | None = ...,
+        bypass_mode: bool = ...,
+        pass_through_limit_w: float | None = ...,
+        bypass_efficiency: float | None = ...,
+        bypass_charge_limit_w: float | None = ...,
+        island_transfer: IslandTransfer | None = ...,
+    ) -> Battery: ...
     @staticmethod
-    def tesla_pw2() -> Battery: ...
+    def tesla_pw2(
+        *,
+        electrical_bus_id: int | None = ...,
+        backed_buses: list[int] | None = ...,
+        bypass_mode: bool = ...,
+        pass_through_limit_w: float | None = ...,
+        bypass_efficiency: float | None = ...,
+        bypass_charge_limit_w: float | None = ...,
+        island_transfer: IslandTransfer | None = ...,
+    ) -> Battery: ...
     @staticmethod
-    def tesla_pw2_nca() -> Battery: ...
+    def tesla_pw2_nca(
+        *,
+        electrical_bus_id: int | None = ...,
+        backed_buses: list[int] | None = ...,
+        bypass_mode: bool = ...,
+        pass_through_limit_w: float | None = ...,
+        bypass_efficiency: float | None = ...,
+        bypass_charge_limit_w: float | None = ...,
+        island_transfer: IslandTransfer | None = ...,
+    ) -> Battery: ...
     @staticmethod
-    def tesla_pw3_x2() -> Battery: ...
+    def tesla_pw3_x2(
+        *,
+        electrical_bus_id: int | None = ...,
+        backed_buses: list[int] | None = ...,
+        bypass_mode: bool = ...,
+        pass_through_limit_w: float | None = ...,
+        bypass_efficiency: float | None = ...,
+        bypass_charge_limit_w: float | None = ...,
+        island_transfer: IslandTransfer | None = ...,
+    ) -> Battery: ...
     @staticmethod
-    def enphase_iq5p() -> Battery: ...
+    def enphase_iq5p(
+        *,
+        electrical_bus_id: int | None = ...,
+        backed_buses: list[int] | None = ...,
+        bypass_mode: bool = ...,
+        pass_through_limit_w: float | None = ...,
+        bypass_efficiency: float | None = ...,
+        bypass_charge_limit_w: float | None = ...,
+        island_transfer: IslandTransfer | None = ...,
+    ) -> Battery: ...
     @staticmethod
-    def enphase_iq5p_x2() -> Battery: ...
+    def enphase_iq5p_x2(
+        *,
+        electrical_bus_id: int | None = ...,
+        backed_buses: list[int] | None = ...,
+        bypass_mode: bool = ...,
+        pass_through_limit_w: float | None = ...,
+        bypass_efficiency: float | None = ...,
+        bypass_charge_limit_w: float | None = ...,
+        island_transfer: IslandTransfer | None = ...,
+    ) -> Battery: ...
     @staticmethod
-    def enphase_iq10c() -> Battery: ...
+    def enphase_iq10c(
+        *,
+        electrical_bus_id: int | None = ...,
+        backed_buses: list[int] | None = ...,
+        bypass_mode: bool = ...,
+        pass_through_limit_w: float | None = ...,
+        bypass_efficiency: float | None = ...,
+        bypass_charge_limit_w: float | None = ...,
+        island_transfer: IslandTransfer | None = ...,
+    ) -> Battery: ...
     @staticmethod
-    def franklin_apower() -> Battery: ...
+    def franklin_apower(
+        *,
+        electrical_bus_id: int | None = ...,
+        backed_buses: list[int] | None = ...,
+        bypass_mode: bool = ...,
+        pass_through_limit_w: float | None = ...,
+        bypass_efficiency: float | None = ...,
+        bypass_charge_limit_w: float | None = ...,
+        island_transfer: IslandTransfer | None = ...,
+    ) -> Battery: ...
     @staticmethod
-    def franklin_apower2() -> Battery: ...
+    def franklin_apower2(
+        *,
+        electrical_bus_id: int | None = ...,
+        backed_buses: list[int] | None = ...,
+        bypass_mode: bool = ...,
+        pass_through_limit_w: float | None = ...,
+        bypass_efficiency: float | None = ...,
+        bypass_charge_limit_w: float | None = ...,
+        island_transfer: IslandTransfer | None = ...,
+    ) -> Battery: ...
     @staticmethod
-    def franklin_apower2_x2() -> Battery: ...
+    def franklin_apower2_x2(
+        *,
+        electrical_bus_id: int | None = ...,
+        backed_buses: list[int] | None = ...,
+        bypass_mode: bool = ...,
+        pass_through_limit_w: float | None = ...,
+        bypass_efficiency: float | None = ...,
+        bypass_charge_limit_w: float | None = ...,
+        island_transfer: IslandTransfer | None = ...,
+    ) -> Battery: ...
     @staticmethod
-    def solaredge_home() -> Battery: ...
+    def solaredge_home(
+        *,
+        electrical_bus_id: int | None = ...,
+        backed_buses: list[int] | None = ...,
+        bypass_mode: bool = ...,
+        pass_through_limit_w: float | None = ...,
+        bypass_efficiency: float | None = ...,
+        bypass_charge_limit_w: float | None = ...,
+        island_transfer: IslandTransfer | None = ...,
+    ) -> Battery: ...
     @staticmethod
-    def lg_resu10h() -> Battery: ...
+    def lg_resu10h(
+        *,
+        electrical_bus_id: int | None = ...,
+        backed_buses: list[int] | None = ...,
+        bypass_mode: bool = ...,
+        pass_through_limit_w: float | None = ...,
+        bypass_efficiency: float | None = ...,
+        bypass_charge_limit_w: float | None = ...,
+        island_transfer: IslandTransfer | None = ...,
+    ) -> Battery: ...
     def __repr__(self) -> str: ...
 
 class PvSoilingConfig:
@@ -1534,7 +1699,10 @@ class PV:
         export_limit_w: float | None = None,
         bifacial: dict[str, Any] | None = None,
         der_1547: Der1547Settings | None = ...,
+        electrical_bus_id: int | None = ...,
     ) -> None: ...
+    @property
+    def electrical_bus_id(self) -> int | None: ...
     def __repr__(self) -> str: ...
 
 class EvArchetypeId:
@@ -1705,10 +1873,16 @@ class EV:
         charging_curve_lut: str | dict[str, Any] | None = ...,
         der_1547: Der1547Settings | None = ...,
         driver_mode: EvDriverMode | None = ...,
+        electrical_bus_id: int | None = ...,
     ) -> None: ...
+    @property
+    def electrical_bus_id(self) -> int | None: ...
     @staticmethod
     def from_vehicle(
-        vehicle_id: VehicleId, *, driver_mode: EvDriverMode | None = ...
+        vehicle_id: VehicleId,
+        *,
+        driver_mode: EvDriverMode | None = ...,
+        electrical_bus_id: int | None = ...,
     ) -> EV: ...
     @staticmethod
     def from_vehicle_with_archetype(
@@ -1717,37 +1891,69 @@ class EV:
         *,
         max_charging_power_w: float | None = ...,
         driver_mode: EvDriverMode | None = ...,
+        electrical_bus_id: int | None = ...,
     ) -> EV: ...
     @staticmethod
-    def by_vehicle_id(id: str, *, driver_mode: EvDriverMode | None = ...) -> EV: ...
+    def by_vehicle_id(
+        id: str,
+        *,
+        driver_mode: EvDriverMode | None = ...,
+        electrical_bus_id: int | None = ...,
+    ) -> EV: ...
     @staticmethod
     def vehicle_catalog() -> list[VehicleId]: ...
     @staticmethod
-    def tesla_model_y_lr(*, driver_mode: EvDriverMode | None = ...) -> EV: ...
+    def tesla_model_y_lr(
+        *, driver_mode: EvDriverMode | None = ..., electrical_bus_id: int | None = ...
+    ) -> EV: ...
     @staticmethod
-    def tesla_model_y_sr(*, driver_mode: EvDriverMode | None = ...) -> EV: ...
+    def tesla_model_y_sr(
+        *, driver_mode: EvDriverMode | None = ..., electrical_bus_id: int | None = ...
+    ) -> EV: ...
     @staticmethod
-    def tesla_model_3_lr(*, driver_mode: EvDriverMode | None = ...) -> EV: ...
+    def tesla_model_3_lr(
+        *, driver_mode: EvDriverMode | None = ..., electrical_bus_id: int | None = ...
+    ) -> EV: ...
     @staticmethod
-    def chevy_bolt_ev(*, driver_mode: EvDriverMode | None = ...) -> EV: ...
+    def chevy_bolt_ev(
+        *, driver_mode: EvDriverMode | None = ..., electrical_bus_id: int | None = ...
+    ) -> EV: ...
     @staticmethod
-    def chevy_bolt_euv(*, driver_mode: EvDriverMode | None = ...) -> EV: ...
+    def chevy_bolt_euv(
+        *, driver_mode: EvDriverMode | None = ..., electrical_bus_id: int | None = ...
+    ) -> EV: ...
     @staticmethod
-    def ford_mache_sr(*, driver_mode: EvDriverMode | None = ...) -> EV: ...
+    def ford_mache_sr(
+        *, driver_mode: EvDriverMode | None = ..., electrical_bus_id: int | None = ...
+    ) -> EV: ...
     @staticmethod
-    def ford_mache_er(*, driver_mode: EvDriverMode | None = ...) -> EV: ...
+    def ford_mache_er(
+        *, driver_mode: EvDriverMode | None = ..., electrical_bus_id: int | None = ...
+    ) -> EV: ...
     @staticmethod
-    def ford_lightning_er(*, driver_mode: EvDriverMode | None = ...) -> EV: ...
+    def ford_lightning_er(
+        *, driver_mode: EvDriverMode | None = ..., electrical_bus_id: int | None = ...
+    ) -> EV: ...
     @staticmethod
-    def hyundai_ioniq5_lr(*, driver_mode: EvDriverMode | None = ...) -> EV: ...
+    def hyundai_ioniq5_lr(
+        *, driver_mode: EvDriverMode | None = ..., electrical_bus_id: int | None = ...
+    ) -> EV: ...
     @staticmethod
-    def nissan_leaf30(*, driver_mode: EvDriverMode | None = ...) -> EV: ...
+    def nissan_leaf30(
+        *, driver_mode: EvDriverMode | None = ..., electrical_bus_id: int | None = ...
+    ) -> EV: ...
     @staticmethod
-    def jeep_4xe(*, driver_mode: EvDriverMode | None = ...) -> EV: ...
+    def jeep_4xe(
+        *, driver_mode: EvDriverMode | None = ..., electrical_bus_id: int | None = ...
+    ) -> EV: ...
     @staticmethod
-    def toyota_rav4_prime(*, driver_mode: EvDriverMode | None = ...) -> EV: ...
+    def toyota_rav4_prime(
+        *, driver_mode: EvDriverMode | None = ..., electrical_bus_id: int | None = ...
+    ) -> EV: ...
     @staticmethod
-    def chevy_volt_gen1(*, driver_mode: EvDriverMode | None = ...) -> EV: ...
+    def chevy_volt_gen1(
+        *, driver_mode: EvDriverMode | None = ..., electrical_bus_id: int | None = ...
+    ) -> EV: ...
     def __repr__(self) -> str: ...
 
 class ProtocolBridge:
@@ -1795,7 +2001,10 @@ class GasFurnace:
         heating_setpoint_c: float | None = ...,
         cooling_setpoint_c: float | None = ...,
         oversizing_factor: float | None = ...,
+        electrical_bus_id: int | None = ...,
     ) -> None: ...
+    @property
+    def electrical_bus_id(self) -> int | None: ...
     @property
     def name(self) -> str: ...
     @property
@@ -1842,7 +2051,10 @@ class AirConditioner:
         speed_control_mode: SpeedControlModeName | None = ...,
         plf_cd: float | None = ...,
         secondary_pf: SecondaryMotorPf | None = ...,
+        electrical_bus_id: int | None = ...,
     ) -> None: ...
+    @property
+    def electrical_bus_id(self) -> int | None: ...
     @property
     def name(self) -> str: ...
     @property
@@ -1903,7 +2115,10 @@ class RoomAC:
         rating: HvacRating | None = ...,
         plf_cd: float | None = ...,
         secondary_pf: SecondaryMotorPf | None = ...,
+        electrical_bus_id: int | None = ...,
     ) -> None: ...
+    @property
+    def electrical_bus_id(self) -> int | None: ...
     @property
     def name(self) -> str: ...
     @property
@@ -1957,7 +2172,10 @@ class ASHPHeater:
         speed_control_mode: SpeedControlModeName | None = ...,
         min_compressor_fraction: float | None = ...,
         secondary_pf: SecondaryMotorPf | None = ...,
+        electrical_bus_id: int | None = ...,
     ) -> None: ...
+    @property
+    def electrical_bus_id(self) -> int | None: ...
     @property
     def name(self) -> str: ...
     @property
@@ -2021,7 +2239,10 @@ class ASHPCooler:
         speed_control_mode: SpeedControlModeName | None = ...,
         plf_cd: float | None = ...,
         secondary_pf: SecondaryMotorPf | None = ...,
+        electrical_bus_id: int | None = ...,
     ) -> None: ...
+    @property
+    def electrical_bus_id(self) -> int | None: ...
     @property
     def name(self) -> str: ...
     @property
@@ -2084,7 +2305,10 @@ class MSHPCooler:
         speed_control_mode: SpeedControlModeName | None = ...,
         plf_cd: float | None = ...,
         secondary_pf: SecondaryMotorPf | None = ...,
+        electrical_bus_id: int | None = ...,
     ) -> None: ...
+    @property
+    def electrical_bus_id(self) -> int | None: ...
     @property
     def name(self) -> str: ...
     @property
@@ -2145,7 +2369,10 @@ class MSHPHeater:
         speed_control_mode: SpeedControlModeName | None = ...,
         min_compressor_fraction: float | None = ...,
         secondary_pf: SecondaryMotorPf | None = ...,
+        electrical_bus_id: int | None = ...,
     ) -> None: ...
+    @property
+    def electrical_bus_id(self) -> int | None: ...
     @property
     def name(self) -> str: ...
     @property
@@ -2195,7 +2422,10 @@ class ElectricBaseboard:
         heating_setpoint_c: float | None = ...,
         cooling_setpoint_c: float | None = ...,
         oversizing_factor: float | None = ...,
+        electrical_bus_id: int | None = ...,
     ) -> None: ...
+    @property
+    def electrical_bus_id(self) -> int | None: ...
     @property
     def name(self) -> str: ...
     @property
@@ -2227,7 +2457,10 @@ class ElectricBoiler:
         oversizing_factor: float | None = ...,
         *,
         secondary_pf: SecondaryMotorPf | None = ...,
+        electrical_bus_id: int | None = ...,
     ) -> None: ...
+    @property
+    def electrical_bus_id(self) -> int | None: ...
     @property
     def name(self) -> str: ...
     @property
@@ -2262,7 +2495,10 @@ class ElectricFurnace:
         oversizing_factor: float | None = ...,
         *,
         secondary_pf: SecondaryMotorPf | None = ...,
+        electrical_bus_id: int | None = ...,
     ) -> None: ...
+    @property
+    def electrical_bus_id(self) -> int | None: ...
     @property
     def name(self) -> str: ...
     @property
@@ -2296,7 +2532,10 @@ class GasBoiler:
         heating_setpoint_c: float | None = ...,
         cooling_setpoint_c: float | None = ...,
         oversizing_factor: float | None = ...,
+        electrical_bus_id: int | None = ...,
     ) -> None: ...
+    @property
+    def electrical_bus_id(self) -> int | None: ...
     @property
     def name(self) -> str: ...
     @property
@@ -2327,7 +2566,10 @@ class IdealHVAC:
         cooling_setpoint_c: float | None = ...,
         deadband_c: float | None = ...,
         oversizing_factor: float | None = ...,
+        electrical_bus_id: int | None = ...,
     ) -> None: ...
+    @property
+    def electrical_bus_id(self) -> int | None: ...
     @property
     def name(self) -> str: ...
     @property
@@ -2367,7 +2609,10 @@ class GasWaterHeater:
         zone_id: int,
         avg_water_draw_l_per_day: float | None = ...,
         oversizing_factor: float | None = ...,
+        electrical_bus_id: int | None = ...,
     ) -> None: ...
+    @property
+    def electrical_bus_id(self) -> int | None: ...
     @property
     def name(self) -> str: ...
     @property
@@ -2404,7 +2649,10 @@ class ElectricResistanceWH:
         avg_water_draw_l_per_day: float | None = ...,
         oversizing_factor: float | None = ...,
         branch_circuit: BranchCircuit | None = ...,
+        electrical_bus_id: int | None = ...,
     ) -> None: ...
+    @property
+    def electrical_bus_id(self) -> int | None: ...
     @property
     def name(self) -> str: ...
     @property
@@ -2444,7 +2692,10 @@ class HeatPumpWH:
         zone_id: int,
         avg_water_draw_l_per_day: float | None = ...,
         oversizing_factor: float | None = ...,
+        electrical_bus_id: int | None = ...,
     ) -> None: ...
+    @property
+    def electrical_bus_id(self) -> int | None: ...
     @property
     def name(self) -> str: ...
     @property
@@ -2481,7 +2732,10 @@ class TanklessWaterHeater:
         zone_id: int,
         avg_water_draw_l_per_day: float | None = ...,
         oversizing_factor: float | None = ...,
+        electrical_bus_id: int | None = ...,
     ) -> None: ...
+    @property
+    def electrical_bus_id(self) -> int | None: ...
     @property
     def name(self) -> str: ...
     @property

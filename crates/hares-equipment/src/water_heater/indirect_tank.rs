@@ -451,7 +451,9 @@ impl Equipment for IndirectTank {
     }
 
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
-        self.init_typed(config, env)
+        self.init_typed(config, env)?;
+        crate::config::stamp_electrical_bus(&mut self.ports, config)?;
+        Ok(())
     }
 
     fn update_control(&mut self, env: &EnvironmentState) -> OperatingMode {
@@ -974,6 +976,8 @@ mod control_domain_tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
@@ -1052,6 +1056,21 @@ mod control_domain_tests {
         assert!(
             shown.contains("Indirect Tank") && shown.contains("no fluid loop id"),
             "the error names the equipment and the missing loop id: {shown}"
+        );
+    }
+
+    #[test]
+    fn init_with_non_main_electrical_bus_fails_closed() {
+        let mut cfg = config();
+        cfg.electrical_bus_id = hares_types::BusId(1);
+        let mut eq = IndirectTank::new(cfg.clone());
+        let err = eq
+            .init(&cfg, &env())
+            .expect_err("an indirect tank has no electrical port and must reject a non-main bus");
+        let shown = err.to_string();
+        assert!(
+            shown.contains("indirect") || shown.contains("Indirect"),
+            "the error names the equipment: {shown}"
         );
     }
 
@@ -1351,6 +1370,8 @@ mod tests {
                 frequency_hz: 60.0,
                 nominal_frequency_hz: 60.0,
                 island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
             },
             schedule_row: None,
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
