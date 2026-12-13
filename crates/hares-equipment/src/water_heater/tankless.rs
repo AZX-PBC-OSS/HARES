@@ -2685,7 +2685,7 @@ mod tests {
         let mut ports = PortSlots::from_declarations(eq.ports());
         eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
 
-        // The plan's first-law value: the hot-side flow is
+        // First-law value: the hot-side flow is
         // 0.1 * 20.6/30 + 0.02 = 0.088666... kg/s, delivering
         // 0.088666... * 4180 * 30 = 11,118.8 W.
         let thermal_w = eq.telemetry().get(tk::THERMAL_OUTPUT_W).unwrap();
