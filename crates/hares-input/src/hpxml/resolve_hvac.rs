@@ -1403,15 +1403,28 @@ fn compute_duct_config(
     let house_vol = duct_params.house_volume_m3;
     // Start with the static per-duct leakage fractions (fractional, dimensionless).
     // CFM25 values, if present, override these after fan flow becomes available.
-    let mut supply_leak = duct_params.supply_leakage_frac.clamp(0.0, 1.0);
+    // Out-of-range static leakage is not clamped: the validation below reports
+    // a typed physics error rather than silently biasing the DSE.
+    let mut supply_leak = duct_params.supply_leakage_frac;
     let supply_area = duct_params.supply_area_m2;
     let supply_r = duct_params.supply_r_m2_k_w;
-    let mut return_leak = duct_params.return_leakage_frac.clamp(0.0, 1.0);
+    let mut return_leak = duct_params.return_leakage_frac;
     let return_area = duct_params.return_area_m2;
     let return_r = duct_params.return_r_m2_k_w;
 
     if capacity_w <= 0.0 {
         return Ok(DuctConfig::default());
+    }
+
+    // The static aggregate follows the HPXML fraction domain. In particular,
+    // exactly one can arise from individually valid ducts and is a degenerate
+    // configuration, not a valid no-loss result.
+    for (label, leakage) in [("supply", supply_leak), ("return", return_leak)] {
+        if !(0.0..1.0).contains(&leakage) {
+            return Err(HpxmlError::from(HaresError::Physics(format!(
+                "static {label} leakage fraction must be in [0, 1), got {leakage}"
+            ))));
+        }
     }
 
     let cfm_per_ton = if is_heating { 350.0_f64 } else { 400.0_f64 };
@@ -1426,12 +1439,12 @@ fn compute_duct_config(
     if duct_params.supply_leakage_cfm25 > 0.0 && fan_flow_m3_s > 0.0 {
         let fan_flow_cfm = fan_flow_m3_s / CFM_TO_M3_S;
         let supply_frac_from_cfm25 = duct_params.supply_leakage_cfm25 / fan_flow_cfm;
-        // Leakage above fan flow is invalid input, so out-of-range is a
-        // typed error in every build profile (no silent clamp).
-        if !(0.0..=1.0).contains(&supply_frac_from_cfm25) {
+        // Leakage at or above fan flow is invalid input, so reject it with a
+        // typed error in every build profile.
+        if !(0.0..1.0).contains(&supply_frac_from_cfm25) {
             return Err(HpxmlError::from(HaresError::Physics(format!(
-                "supply CFM25 fraction {supply_frac_from_cfm25} outside [0,1]: \
-                 CFM25 leakage ({}) exceeds fan flow ({fan_flow_cfm} CFM)",
+                "supply CFM25 fraction {supply_frac_from_cfm25} outside [0,1): \
+                 CFM25 leakage ({}) meets or exceeds fan flow ({fan_flow_cfm} CFM)",
                 duct_params.supply_leakage_cfm25
             ))));
         }
@@ -1450,12 +1463,12 @@ fn compute_duct_config(
     if duct_params.return_leakage_cfm25 > 0.0 && fan_flow_m3_s > 0.0 {
         let fan_flow_cfm = fan_flow_m3_s / CFM_TO_M3_S;
         let return_frac_from_cfm25 = duct_params.return_leakage_cfm25 / fan_flow_cfm;
-        // Leakage above fan flow is invalid input, so out-of-range is a
-        // typed error in every build profile (no silent clamp).
-        if !(0.0..=1.0).contains(&return_frac_from_cfm25) {
+        // Leakage at or above fan flow is invalid input, so reject it with a
+        // typed error in every build profile.
+        if !(0.0..1.0).contains(&return_frac_from_cfm25) {
             return Err(HpxmlError::from(HaresError::Physics(format!(
-                "return CFM25 fraction {return_frac_from_cfm25} outside [0,1]: \
-                 CFM25 leakage ({}) exceeds fan flow ({fan_flow_cfm} CFM)",
+                "return CFM25 fraction {return_frac_from_cfm25} outside [0,1): \
+                 CFM25 leakage ({}) meets or exceeds fan flow ({fan_flow_cfm} CFM)",
                 duct_params.return_leakage_cfm25
             ))));
         }
@@ -8872,6 +8885,105 @@ mod tests {
         assert!(
             config.dse_heat.unwrap() < 1.0,
             "DSE must reflect duct losses for nonzero leakage fraction"
+        );
+    }
+
+    /// A static leakage fraction outside [0, 1) is a typed physics error, not
+    /// a silent clamp: a programmatic `Building` can carry one, and clamping
+    /// would quietly bias the ASHRAE 152 DSE.
+    #[test]
+    fn compute_duct_config_rejects_out_of_range_static_leakage() {
+        for (label, supply, return_leak) in [
+            ("supply above one", 1.5, 0.05),
+            ("return above one", 0.08, 1.5),
+            ("supply below zero", -0.1, 0.05),
+        ] {
+            let mut params = ducted_dse_params(2);
+            params.supply_leakage_frac = supply;
+            params.return_leakage_frac = return_leak;
+            let err = compute_duct_config(&params, 12_000.0, true, 1, false, None)
+                .expect_err(&format!("{label} must be a typed error"));
+            assert!(
+                matches!(err, HpxmlError::Equipment(HaresError::Physics(_))),
+                "{label}: expected HpxmlError::Equipment(HaresError::Physics), got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn near_unit_static_duct_leakage_still_produces_distribution_loss() {
+        for leakage in [0.99, 0.999, 0.999999, 1.0 - f64::EPSILON / 2.0] {
+            for (supply, return_leak) in [(leakage, 0.05), (0.08, leakage)] {
+                let mut params = ducted_dse_params(2);
+                params.supply_leakage_frac = supply;
+                params.return_leakage_frac = return_leak;
+
+                for is_heating in [true, false] {
+                    let config = compute_duct_config(&params, 12_000.0, is_heating, 1, false, None)
+                        .expect("the parser's accepted upper-boundary fraction must resolve");
+                    let dse = if is_heating {
+                        config.dse_heat
+                    } else {
+                        config.dse_cool
+                    }
+                    .expect("ducted equipment must have a DSE");
+                    assert!(
+                        dse < 1.0,
+                        "near-unit leakage must retain distribution loss \
+                         (supply={supply}, return={return_leak}, heating={is_heating})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cfm25_duct_leakage_equal_to_fan_flow_is_rejected() {
+        let capacity_w = 12_000.0;
+        let explicit_airflow = 400.0 * CFM_TO_M3_S / capacity_w;
+        let fan_flow_cfm = capacity_w * explicit_airflow / CFM_TO_M3_S;
+        for (supply_cfm25, return_cfm25) in [(fan_flow_cfm, 0.0), (0.0, fan_flow_cfm)] {
+            let mut params = ducted_dse_params(2);
+            params.supply_leakage_cfm25 = supply_cfm25;
+            params.return_leakage_cfm25 = return_cfm25;
+
+            for is_heating in [true, false] {
+                let err = compute_duct_config(
+                    &params,
+                    capacity_w,
+                    is_heating,
+                    1,
+                    false,
+                    Some(explicit_airflow),
+                )
+                .expect_err("leakage equal to the entire fan flow must fail closed");
+                assert!(
+                    matches!(err, HpxmlError::Equipment(HaresError::Physics(_))),
+                    "expected a typed physics error, got {err:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn aggregated_static_duct_leakage_at_one_is_rejected() {
+        let mut first = duct(DuctType::Supply, 10.0, 6.0);
+        first.leakage_fraction = Some(0.5);
+        let mut second = duct(DuctType::Supply, 10.0, 6.0);
+        second.leakage_fraction = Some(0.5);
+        let mut building = empty_building(vec![unconditioned_zone(vec![first, second])]);
+        building.site.latitude_deg = Some(40.0);
+        building.site.longitude_deg = Some(-105.0);
+
+        let params = compute_duct_dse_params(&building, None)
+            .expect("two individually valid duct fractions resolve");
+        assert_eq!(params.supply_leakage_frac, 1.0);
+
+        let err = compute_duct_config(&params, 12_000.0, true, 1, false, None)
+            .expect_err("an aggregate that leaks the entire fan flow must fail closed");
+        assert!(
+            matches!(err, HpxmlError::Equipment(HaresError::Physics(_))),
+            "expected a typed physics error, got {err:?}"
         );
     }
 

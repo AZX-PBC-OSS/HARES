@@ -613,9 +613,10 @@ pub fn design_temperatures_f(lat: f64, lon: f64) -> Option<(f64, f64)> {
 
 /// Calculate the ASHRAE 152 Duct Distribution System Efficiency.
 ///
-/// Returns a DSE clamped to `(0.0, 1.0]`.  All inputs must be in SI units;
+/// Returns a DSE clamped to `(0.0, 1.0]`. All inputs must be in SI units;
 /// see [`DuctDseInput`] for field documentation. Resolved leakage fractions
-/// outside [0, 1] are a typed error in every build profile.
+/// outside [0, 1] and degenerate configurations that produce a non-finite DSE
+/// are typed errors in every build profile.
 pub fn calculate_dse(input: &DuctDseInput) -> Result<f64, HaresError> {
     let hvac_mult = if input.is_heating { 1.0 } else { -1.0 };
 
@@ -805,28 +806,48 @@ pub fn calculate_dse(input: &DuctDseInput) -> Result<f64, HaresError> {
     // ------------------------------------------------------------------
     // 8. Resolve leakage fractions from leakage class when specified
     // ------------------------------------------------------------------
+    // Direct leakage fractions follow the HPXML [0, 1) domain; class-derived
+    // conversions may clamp to 1.0 and remain in [0, 1].
     let resolved_supply_leakage_frac = match input.supply_leakage_class {
-        Some(lc) => lc.to_leakage_fraction(supply_area_ft2, fan_flow_cfm),
-        None => input.supply_leakage_frac,
+        Some(lc) => {
+            let frac = lc.to_leakage_fraction(supply_area_ft2, fan_flow_cfm);
+            if !(0.0..=1.0).contains(&frac) {
+                return Err(HaresError::Physics(format!(
+                    "resolved supply leakage fraction must be in [0, 1], got {frac}"
+                )));
+            }
+            frac
+        }
+        None => {
+            if !(0.0..1.0).contains(&input.supply_leakage_frac) {
+                return Err(HaresError::Physics(format!(
+                    "supply leakage fraction must be in [0, 1), got {}",
+                    input.supply_leakage_frac
+                )));
+            }
+            input.supply_leakage_frac
+        }
     };
     let resolved_return_leakage_frac = match input.return_leakage_class {
-        Some(lc) => lc.to_leakage_fraction(return_area_ft2, fan_flow_cfm),
-        None => input.return_leakage_frac,
+        Some(lc) => {
+            let frac = lc.to_leakage_fraction(return_area_ft2, fan_flow_cfm);
+            if !(0.0..=1.0).contains(&frac) {
+                return Err(HaresError::Physics(format!(
+                    "resolved return leakage fraction must be in [0, 1], got {frac}"
+                )));
+            }
+            frac
+        }
+        None => {
+            if !(0.0..1.0).contains(&input.return_leakage_frac) {
+                return Err(HaresError::Physics(format!(
+                    "return leakage fraction must be in [0, 1), got {}",
+                    input.return_leakage_frac
+                )));
+            }
+            input.return_leakage_frac
+        }
     };
-
-    // ASHRAE 152-2014 §5: resolved leakage fractions must be in [0, 1].
-    // The fractions are user input (directly, or resolved from a leakage
-    // class), so a violation is a typed error in every build profile.
-    if !(0.0..=1.0).contains(&resolved_supply_leakage_frac) {
-        return Err(HaresError::Physics(format!(
-            "resolved supply leakage fraction must be in [0, 1], got {resolved_supply_leakage_frac}"
-        )));
-    }
-    if !(0.0..=1.0).contains(&resolved_return_leakage_frac) {
-        return Err(HaresError::Physics(format!(
-            "resolved return leakage fraction must be in [0, 1], got {resolved_return_leakage_frac}"
-        )));
-    }
 
     #[cfg(feature = "observe")]
     {
@@ -1009,9 +1030,13 @@ pub fn calculate_dse(input: &DuctDseInput) -> Result<f64, HaresError> {
     // ------------------------------------------------------------------
     let seas_dse = seas_de * seas_equip_factor * seas_load_factor * (1.0 - fcycloss);
     if !seas_dse.is_finite() {
-        // Degenerate duct config (e.g. extreme leakage) produced NaN/Inf.
-        // Fall back to no distribution loss rather than propagating poison.
-        return Ok(1.0);
+        // A degenerate duct configuration is invalid input, not evidence of
+        // perfect delivery. Never disguise NaN/Inf as no distribution loss.
+        return Err(HaresError::Physics(format!(
+            "ASHRAE 152 DSE is non-finite for supply leakage \
+             {resolved_supply_leakage_frac}, return leakage {resolved_return_leakage_frac}, \
+             fan flow {fan_flow_cfm} CFM"
+        )));
     }
     Ok(seas_dse.clamp(f64::MIN_POSITIVE, 1.0))
 }
@@ -1076,11 +1101,8 @@ mod tests {
         );
     }
 
-    /// Smoke test: calculate_dse returns a value in (0, 1] for a
-    /// representative single-speed heating scenario.
-    #[test]
-    fn dse_heating_single_speed_in_bounds() {
-        let input = DuctDseInput {
+    fn representative_heating_input() -> DuctDseInput {
+        DuctDseInput {
             zone_type: Ashrae152ZoneType::AtticVented,
             latitude_deg: 39.74,
             longitude_deg: -104.87,
@@ -1102,11 +1124,33 @@ mod tests {
             is_heat_pump: false,
             burial_depth_m: None,
             soil_conductivity_w_m_k: None,
-        };
-        let dse = calculate_dse(&input).unwrap();
+        }
+    }
+
+    /// Smoke test: calculate_dse returns a value in (0, 1] for a
+    /// representative single-speed heating scenario.
+    #[test]
+    fn dse_heating_single_speed_in_bounds() {
+        let dse = calculate_dse(&representative_heating_input()).unwrap();
         assert!(dse > 0.0 && dse <= 1.0, "DSE out of bounds: {dse}");
         // Typical ASHRAE 152 result for this configuration is 0.70–0.95
         assert!(dse > 0.6, "DSE unexpectedly low: {dse}");
+    }
+
+    #[test]
+    fn degenerate_dse_is_a_typed_error_not_no_loss() {
+        let class_saturated = DuctDseInput {
+            supply_leakage_class: Some(DuctLeakageClass::Unsealed),
+            supply_area_m2: 1_000.0,
+            fan_flow_m3_s: 0.001,
+            ..representative_heating_input()
+        };
+        let err = calculate_dse(&class_saturated)
+            .expect_err("class-derived full-flow leakage must not report no loss");
+        assert!(
+            matches!(err, HaresError::Physics(_)) && err.to_string().contains("non-finite"),
+            "expected a non-finite typed physics error, got {err:?}"
+        );
     }
 
     /// Smoke test for single-speed cooling.

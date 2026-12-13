@@ -750,6 +750,45 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-12: HPXML `<DuctLeakage><Units>Percent</Units>` is now read
+  as the dimensionless fraction the HPXML schema, OpenStudio-HPXML and
+  OCHRE define, instead of being divided by 100. Every
+  `Units="Percent"` building previously under-counted its supply and
+  return leakage 100 times, which raised the ASHRAE 152 duct
+  distribution efficiency toward unity, suppressed duct loss, and reduced
+  any section 9.3 duct-imbalance infiltration. The parser now
+  stores the declared fraction verbatim and fails closed on an
+  out-of-range value, a missing `<Units>`, `<Value>` or
+  `<TotalOrToOutside>`, an unrecognized unit, and a `"total"`-only
+  measurement with no paired `"to outside"` reading. Nine manifests are
+  re-captured. Eight default-feature manifests move the same way (lower
+  DSE, shifted unconditioned `duct_loss_kwh`, higher HVAC input, and the
+  conditioning load that follows): `consumer_shape_900s` moves
+  `envelope_loads_kwh.duct_loss_kwh` -189.74 to -296.75 kWh with
+  `envelope_loads_kwh.hvac_heating_kwh` 1680.96 to 1664.37 kWh and
+  `envelope_loads_kwh.hvac_cooling_kwh` 4130.82 to 4082.49 kWh;
+  `der_pv_battery_ev_900s` moves net `duct_loss_kwh` -0.25 to -0.15 kWh
+  with heating 12.02 to 11.76 kWh and cooling 15.02 to 14.77 kWh;
+  `economizer_shoulder_season` moves 32.15 to 59.63 kWh with heating
+  241.55 to 237.46 kWh and cooling 14.06 to 13.23 kWh;
+  `fleet_mixed_offset` moves home 2 `duct_loss_kwh` 10.34 to 12.96 kWh
+  with heating 68.51 to 67.54 kWh; `full_year_hourly` moves 1447.42 to
+  2653.79 kWh with heating 10868.75 to 10585.44 kWh and cooling 625.15
+  to 607.80 kWh; `leap_year_february_900s` moves 22.76 to 52.34 kWh with
+  heating 239.69 to 236.20 kWh; `month_boundary_billing_3600s` moves
+  124.40 to 226.76 kWh with heating 881.25 to 859.09 kWh; and
+  `weather_wrap_900s` moves 31.50 to 72.46 kWh with heating 331.70 to
+  327.02 kWh. The DST manifest `full_year_900s_dst` moves
+  `duct_loss_kwh` 1033.56 to 2395.23 kWh with heating 11539.59 to
+  11378.72 kWh and cooling 671.54 to 675.48 kWh. Three manifests stay
+  bitwise identical: `der_pv_battery_900s` declares `CFM25` leakage,
+  `fleet_same_offset_300s` models no ducts, and `resstock_2025_fleet`
+  has only one ok home (which has no ducts) while its ducted home is
+  degraded, so no ducted home reaches the fleet aggregate. The `cz4a_ashp_hpwh`
+  fixture's pinned per-step diagnostics snapshot
+  (`crates/hares-core/tests/fixtures/diagnostics_cz4a.csv`) is re-captured
+  with the same cause.
+
 - 2026-12-12: window absorbed-inward solar no longer applies the
   inward-flowing fraction `N_i` twice. Standard glazing optics give
   `SHGC = tau + N_i * alpha_sol`, so `SHGC - tau` is already the

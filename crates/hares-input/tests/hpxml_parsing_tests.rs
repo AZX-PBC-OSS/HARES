@@ -2016,6 +2016,7 @@ fn cfm25_duct_leakage_parse_resolve_pipeline_succeeds() {
                   <DuctLeakage>
                     <Value>100</Value>
                     <Units>CFM25</Units>
+                    <TotalOrToOutside>to outside</TotalOrToOutside>
                   </DuctLeakage>
                 </DuctLeakageMeasurement>
                 <Ducts>

@@ -1,6 +1,6 @@
 //! HPXML building envelope and geometry parsing.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
 
@@ -3853,165 +3853,298 @@ fn parse_duct_systems(
     details: &XmlNode,
     zones: &mut HashMap<String, Zone>,
 ) -> Result<(), HpxmlError> {
-    let mut ducts = Vec::new();
     let mut air_dist_nodes = Vec::new();
     details.descendants(&AIR_DISTRIBUTION, &mut air_dist_nodes);
-    let mut leakage_by_type: std::collections::HashMap<String, f64> =
-        std::collections::HashMap::new();
-    let mut leakage_cfm25_by_type: std::collections::HashMap<String, f64> =
-        std::collections::HashMap::new();
     for air_dist in &air_dist_nodes {
-        let mut measurements = Vec::new();
-        air_dist.descendants(&DUCT_LEAKAGE_MEASUREMENT, &mut measurements);
-        for meas in &measurements {
-            let dtype = meas
+        let leakage = parse_air_distribution_leakage(air_dist)?;
+        let mut child_ducts = Vec::new();
+        air_dist.descendants(&DUCTS, &mut child_ducts);
+        for duct_node in child_ducts {
+            let id = element_id(duct_node).unwrap_or_else(|| "unknown".to_string());
+            let duct_type_text = duct_node
                 .first_descendant(&DUCT_TYPE)
                 .map(|n| normalize_ascii(&n.text))
                 .unwrap_or_default();
-            if let Some(leak_node) = meas.first_descendant(&DUCT_LEAKAGE) {
-                let units = leak_node
-                    .first_descendant(&UNITS)
-                    .map(|n| normalize_ascii(&n.text))
-                    .unwrap_or_default();
-                if let Some(value) = leak_node
-                    .first_descendant(&VALUE)
-                    .map(XmlNode::text_as_f64)
-                    .transpose()?
-                {
-                    match units.as_str() {
-                        "percent" => {
-                            if let Some(existing) = leakage_by_type.get(&dtype) {
-                                tracing::warn!(
-                                    duct_type = %dtype,
-                                    existing_value = %existing,
-                                    new_value = value / 100.0,
-                                    "Duplicate DuctLeakageMeasurement for duct type; overwriting previous value"
-                                );
-                            }
-                            leakage_by_type.insert(dtype, value / 100.0);
-                        }
-                        "fraction" => {
-                            if let Some(existing) = leakage_by_type.get(&dtype) {
-                                tracing::warn!(
-                                    duct_type = %dtype,
-                                    existing_value = %existing,
-                                    new_value = %value,
-                                    "Duplicate DuctLeakageMeasurement for duct type; overwriting previous value"
-                                );
-                            }
-                            leakage_by_type.insert(dtype, value);
-                        }
-                        "cfm25" => {
-                            if let Some(existing) = leakage_cfm25_by_type.get(&dtype) {
-                                tracing::warn!(
-                                    duct_type = %dtype,
-                                    existing_cfm25 = %existing,
-                                    new_cfm25 = %value,
-                                    "Duplicate DuctLeakageMeasurement for duct type; overwriting previous value"
-                                );
-                            }
-                            leakage_cfm25_by_type.insert(dtype, value);
-                        }
-                        _ => {
-                            return Err(HpxmlError::UnrecognisedUnit {
-                                value,
-                                unit: units.clone(),
-                                context: format!(
-                                    "a DuctLeakageMeasurement on duct type '{dtype}' \
-                                     (a fraction, percent or cfm25 value is required; \
-                                     the measurement is dropped otherwise)"
-                                ),
-                            });
-                        }
+            let leakage_fraction = leakage.fraction_by_type.get(&duct_type_text).copied();
+            let leakage_cfm25 = leakage.cfm25_by_type.get(&duct_type_text).copied();
+
+            let insulation_primary = parse_value_with_units(
+                duct_node.first_descendant(&DUCT_INSULATION_R_VALUE),
+                ValueKind::RValue,
+            )?;
+            let insulation_fallback = parse_value_with_units(
+                duct_node.first_descendant(&INSULATION_R_VALUE),
+                ValueKind::RValue,
+            )?;
+            let insulation_r_value_m2_k_w = insulation_primary.or(insulation_fallback);
+
+            let surface_area_m2 = parse_value_with_units(
+                duct_node.first_descendant(&DUCT_SURFACE_AREA),
+                ValueKind::Area,
+            )?;
+
+            let location_text = duct_node
+                .first_descendant(&DUCT_LOCATION)
+                .map(|n| n.text.trim().to_string())
+                .or_else(|| {
+                    duct_node
+                        .first_descendant(&LOCATION)
+                        .map(|n| n.text.trim().to_string())
+                })
+                .unwrap_or_else(|| "outside".to_string());
+
+            let location = parse_duct_location(&location_text);
+
+            let duct_type = duct_node
+                .first_descendant(&DUCT_TYPE)
+                .map(|n| match normalize_ascii(&n.text).as_str() {
+                    "supply" => DuctType::Supply,
+                    "return" => DuctType::Return,
+                    other => {
+                        tracing::warn!(
+                            duct_type = other,
+                            "Unrecognized duct type; defaulting to Unknown"
+                        );
+                        DuctType::Unknown
                     }
-                }
+                })
+                .unwrap_or(DuctType::Unknown);
+
+            let zone_key = if location_text.to_ascii_lowercase().contains("condition") {
+                "conditioned"
+            } else if location_text.to_ascii_lowercase().contains("attic") {
+                "attic"
+            } else if location_text.to_ascii_lowercase().contains("garage") {
+                "garage"
+            } else if location_text.to_ascii_lowercase().contains("foundation")
+                || location_text.to_ascii_lowercase().contains("basement")
+                || location_text.to_ascii_lowercase().contains("crawl")
+            {
+                "foundation"
+            } else {
+                "outdoor"
             }
-        }
-        let mut child_ducts = Vec::new();
-        air_dist.descendants(&DUCTS, &mut child_ducts);
-        ducts.extend(child_ducts);
-    }
+            .to_string();
 
-    for duct_node in ducts {
-        let id = element_id(duct_node).unwrap_or_else(|| "unknown".to_string());
-        let duct_type_text = duct_node
-            .first_descendant(&DUCT_TYPE)
-            .map(|n| normalize_ascii(&n.text))
-            .unwrap_or_default();
-        let leakage_fraction = leakage_by_type.get(&duct_type_text).copied();
-        let leakage_cfm25 = leakage_cfm25_by_type.get(&duct_type_text).copied();
-
-        let insulation_primary = parse_value_with_units(
-            duct_node.first_descendant(&DUCT_INSULATION_R_VALUE),
-            ValueKind::RValue,
-        )?;
-        let insulation_fallback = parse_value_with_units(
-            duct_node.first_descendant(&INSULATION_R_VALUE),
-            ValueKind::RValue,
-        )?;
-        let insulation_r_value_m2_k_w = insulation_primary.or(insulation_fallback);
-
-        let surface_area_m2 = parse_value_with_units(
-            duct_node.first_descendant(&DUCT_SURFACE_AREA),
-            ValueKind::Area,
-        )?;
-
-        let location_text = duct_node
-            .first_descendant(&DUCT_LOCATION)
-            .map(|n| n.text.trim().to_string())
-            .or_else(|| {
-                duct_node
-                    .first_descendant(&LOCATION)
-                    .map(|n| n.text.trim().to_string())
-            })
-            .unwrap_or_else(|| "outside".to_string());
-
-        let location = parse_duct_location(&location_text);
-
-        let duct_type = duct_node
-            .first_descendant(&DUCT_TYPE)
-            .map(|n| match normalize_ascii(&n.text).as_str() {
-                "supply" => DuctType::Supply,
-                "return" => DuctType::Return,
-                other => {
-                    tracing::warn!(
-                        duct_type = other,
-                        "Unrecognized duct type; defaulting to Unknown"
-                    );
-                    DuctType::Unknown
-                }
-            })
-            .unwrap_or(DuctType::Unknown);
-
-        let zone_key = if location_text.to_ascii_lowercase().contains("condition") {
-            "conditioned"
-        } else if location_text.to_ascii_lowercase().contains("attic") {
-            "attic"
-        } else if location_text.to_ascii_lowercase().contains("garage") {
-            "garage"
-        } else if location_text.to_ascii_lowercase().contains("foundation")
-            || location_text.to_ascii_lowercase().contains("basement")
-            || location_text.to_ascii_lowercase().contains("crawl")
-        {
-            "foundation"
-        } else {
-            "outdoor"
-        }
-        .to_string();
-
-        if let Some(zone) = zones.get_mut(&zone_key) {
-            zone.duct_systems.push(DuctSystem {
-                id,
-                leakage_fraction,
-                leakage_cfm25,
-                insulation_r_value_m2_k_w,
-                surface_area_m2,
-                location,
-                duct_type,
-            });
+            if let Some(zone) = zones.get_mut(&zone_key) {
+                zone.duct_systems.push(DuctSystem {
+                    id,
+                    leakage_fraction,
+                    leakage_cfm25,
+                    insulation_r_value_m2_k_w,
+                    surface_area_m2,
+                    location,
+                    duct_type,
+                });
+            }
         }
     }
     Ok(())
+}
+
+/// One `<AirDistribution>`'s duct leakage, keyed by duct type: the
+/// dimensionless fraction and the raw `CFM25` measurements.
+struct DuctLeakageMaps {
+    fraction_by_type: HashMap<String, f64>,
+    cfm25_by_type: HashMap<String, f64>,
+}
+
+/// Parse one `<AirDistribution>`'s `<DuctLeakageMeasurement>` elements into
+/// its fractional and `CFM25` leakage maps, keyed by duct type.
+///
+/// The maps are local to the `<AirDistribution>` so a multi-system building's
+/// measurements attach only to that distribution's own child `<Ducts>`.
+///
+/// Every `<DuctLeakage>` fails closed: `<TotalOrToOutside>`, `<Units>`, and
+/// `<Value>` are required, the value must satisfy its unit's range, and a
+/// `"total"`-only measurement (no paired `"to outside"` for the same duct
+/// type) is rejected rather than silently degrading to the zone's default
+/// leakage class. Unit and range validation run before any map insertion so
+/// an invalid earlier duplicate cannot be masked by a valid later one.
+fn parse_air_distribution_leakage(air_dist: &XmlNode) -> Result<DuctLeakageMaps, HpxmlError> {
+    let mut measurements = Vec::new();
+    air_dist.descendants(&DUCT_LEAKAGE_MEASUREMENT, &mut measurements);
+    let mut leakage = DuctLeakageMaps {
+        fraction_by_type: HashMap::new(),
+        cfm25_by_type: HashMap::new(),
+    };
+    // The measurement id of each 'total' audit record. A BTreeMap keeps error
+    // reporting deterministic when multiple duct types are total-only.
+    let mut total_measurements: BTreeMap<String, String> = BTreeMap::new();
+    for meas in &measurements {
+        let dtype = meas
+            .first_descendant(&DUCT_TYPE)
+            .map(|n| normalize_ascii(&n.text))
+            .unwrap_or_default();
+        let Some(leak_node) = meas.first_descendant(&DUCT_LEAKAGE) else {
+            continue;
+        };
+        let meas_id = element_id(meas).unwrap_or_else(|| "unknown".to_string());
+
+        // TotalOrToOutside first: a paired 'total' audit record (for example
+        // with Units='CFM50') warns and skips without failing the parse or
+        // overwriting the 'to outside' measurement.
+        let Some(total_node) = leak_node.first_descendant(&TOTAL_OR_TO_OUTSIDE) else {
+            return Err(HpxmlError::MissingField {
+                path: "DuctLeakageMeasurement/DuctLeakage/TotalOrToOutside",
+                system_kind: "AirDistribution",
+                system_id: meas_id,
+                reason: "HPXML requires <TotalOrToOutside> on every <DuctLeakage>; \
+                         HARES models the 'to outside' measurement, so its absence \
+                         would leave the duct leakage class unstated",
+            });
+        };
+        match normalize_ascii(&total_node.text).as_str() {
+            "to outside" => {}
+            "total" => {
+                tracing::warn!(
+                    duct_type = %dtype,
+                    measurement_id = %meas_id,
+                    "DuctLeakageMeasurement is a 'total' audit record; HARES models \
+                     'to outside' duct leakage and ignores the 'total' measurement"
+                );
+                total_measurements.insert(dtype, meas_id);
+                continue;
+            }
+            other => {
+                return Err(HpxmlError::InvalidField {
+                    path: "DuctLeakageMeasurement/DuctLeakage/TotalOrToOutside",
+                    system_kind: "AirDistribution",
+                    system_id: meas_id,
+                    value_received: other.to_string(),
+                    reason: "must be 'to outside' or 'total' per the HPXML schema".into(),
+                });
+            }
+        }
+
+        let Some(units_node) = leak_node.first_descendant(&UNITS) else {
+            return Err(HpxmlError::MissingField {
+                path: "DuctLeakageMeasurement/DuctLeakage/Units",
+                system_kind: "AirDistribution",
+                system_id: meas_id,
+                reason: "HPXML requires <Units> on every <DuctLeakage>; without it the \
+                         measurement's scale is unknown",
+            });
+        };
+        let units = normalize_ascii(&units_node.text);
+        if units.is_empty() {
+            return Err(HpxmlError::MissingField {
+                path: "DuctLeakageMeasurement/DuctLeakage/Units",
+                system_kind: "AirDistribution",
+                system_id: meas_id,
+                reason: "HPXML requires a non-empty <Units> on every <DuctLeakage>",
+            });
+        }
+        let Some(value_node) = leak_node.first_descendant(&VALUE) else {
+            return Err(HpxmlError::MissingField {
+                path: "DuctLeakageMeasurement/DuctLeakage/Value",
+                system_kind: "AirDistribution",
+                system_id: meas_id,
+                reason: "HPXML requires <Value> on every <DuctLeakage>",
+            });
+        };
+        let value = value_node.text_as_f64()?;
+
+        match units.as_str() {
+            "percent" | "fraction" => {
+                let fraction = parse_duct_leakage_fraction(value, &units, &meas_id)?;
+                if let Some(existing) = leakage.fraction_by_type.get(&dtype) {
+                    tracing::warn!(
+                        duct_type = %dtype,
+                        existing_value = %existing,
+                        new_value = %fraction,
+                        "Duplicate DuctLeakageMeasurement for duct type; overwriting previous value"
+                    );
+                }
+                leakage.fraction_by_type.insert(dtype.clone(), fraction);
+                leakage.cfm25_by_type.remove(&dtype);
+            }
+            "cfm25" => {
+                if !(value.is_finite() && value >= 0.0) {
+                    return Err(HpxmlError::InvalidField {
+                        path: "DuctLeakageMeasurement/DuctLeakage/Value",
+                        system_kind: "AirDistribution",
+                        system_id: meas_id,
+                        value_received: format!("{value}"),
+                        reason: "DuctLeakage with Units='CFM25' must be a finite, \
+                                 non-negative airflow"
+                            .into(),
+                    });
+                }
+                if let Some(existing) = leakage.cfm25_by_type.get(&dtype) {
+                    tracing::warn!(
+                        duct_type = %dtype,
+                        existing_cfm25 = %existing,
+                        new_cfm25 = %value,
+                        "Duplicate DuctLeakageMeasurement for duct type; overwriting previous value"
+                    );
+                }
+                leakage.cfm25_by_type.insert(dtype.clone(), value);
+                leakage.fraction_by_type.remove(&dtype);
+            }
+            _ => {
+                return Err(HpxmlError::UnrecognisedUnit {
+                    value,
+                    unit: units.clone(),
+                    context: format!(
+                        "a DuctLeakageMeasurement on duct type '{dtype}' \
+                         requires a percent, fraction or cfm25 value"
+                    ),
+                });
+            }
+        }
+    }
+
+    // A 'total'-only measurement must fail closed: silently falling back to
+    // the zone's default leakage class would understate the duct losses.
+    for (dtype, meas_id) in total_measurements {
+        if !leakage.fraction_by_type.contains_key(&dtype)
+            && !leakage.cfm25_by_type.contains_key(&dtype)
+        {
+            return Err(HpxmlError::InvalidField {
+                path: "DuctLeakageMeasurement/DuctLeakage/TotalOrToOutside",
+                system_kind: "AirDistribution",
+                system_id: meas_id,
+                value_received: "total".to_string(),
+                reason: "a 'total' DuctLeakageMeasurement requires a paired 'to outside' \
+                         measurement for the same duct type; HARES does not model a \
+                         'total'-only leakage"
+                    .into(),
+            });
+        }
+    }
+    Ok(leakage)
+}
+
+/// Validate an HPXML `DuctLeakage` fractional value and return it verbatim.
+///
+/// HPXML `Units='Percent'` is already a dimensionless fraction in `[0, 1)`
+/// (HPXML.xsd `DuctLeakageMeasurementType`: "For Percent enter values as a
+/// fractional number, i.e. 30% = 0.3"), and OpenStudio-HPXML's Schematron
+/// asserts the same strict bound. `Fraction` is a HARES-only compatibility
+/// alias for the same unit. No scaling heuristic is applied: a value that
+/// does not fit the fraction range is rejected rather than reinterpreted.
+fn parse_duct_leakage_fraction(
+    value: f64,
+    units: &str,
+    system_id: &str,
+) -> Result<f64, HpxmlError> {
+    if value.is_finite() && (0.0..1.0).contains(&value) {
+        Ok(value)
+    } else {
+        Err(HpxmlError::InvalidField {
+            path: "DuctLeakageMeasurement/DuctLeakage/Value",
+            system_kind: "AirDistribution",
+            system_id: system_id.to_string(),
+            value_received: format!("{value}"),
+            reason: format!(
+                "DuctLeakage with Units='{units}' must be a dimensionless fraction in \
+                 [0, 1) per HPXML XSD and OpenStudio-HPXML Schematron (for example, \
+                 0.12 for 12% leakage, not 12)"
+            )
+            .into(),
+        })
+    }
 }
 
 fn parse_nominal_r_layers(node: &XmlNode) -> Result<Vec<f64>, HpxmlError> {
@@ -5229,16 +5362,18 @@ mod tests {
                   <SystemIdentifier id="Leak1"/>
                   <DuctType>supply</DuctType>
                   <DuctLeakage>
-                    <Value>12</Value>
+                    <Value>0.12</Value>
                     <Units>Percent</Units>
+                    <TotalOrToOutside>to outside</TotalOrToOutside>
                   </DuctLeakage>
                 </DuctLeakageMeasurement>
                 <DuctLeakageMeasurement>
                   <SystemIdentifier id="Leak2"/>
                   <DuctType>return</DuctType>
                   <DuctLeakage>
-                    <Value>5</Value>
+                    <Value>0.05</Value>
                     <Units>Percent</Units>
+                    <TotalOrToOutside>to outside</TotalOrToOutside>
                   </DuctLeakage>
                 </DuctLeakageMeasurement>
                 <Ducts>
@@ -8654,6 +8789,7 @@ mod tests {
                   <DuctLeakage>
                     <Value>100</Value>
                     <Units>CFM25</Units>
+                    <TotalOrToOutside>to outside</TotalOrToOutside>
                   </DuctLeakage>
                 </DuctLeakageMeasurement>
                 <Ducts>
@@ -9400,16 +9536,18 @@ mod tests {
                   <SystemIdentifier id="Leak1"/>
                   <DuctType>supply</DuctType>
                   <DuctLeakage>
-                    <Value>12</Value>
+                    <Value>0.12</Value>
                     <Units>Percent</Units>
+                    <TotalOrToOutside>to outside</TotalOrToOutside>
                   </DuctLeakage>
                 </DuctLeakageMeasurement>
                 <DuctLeakageMeasurement>
                   <SystemIdentifier id="Leak2"/>
                   <DuctType>supply</DuctType>
                   <DuctLeakage>
-                    <Value>8</Value>
+                    <Value>0.08</Value>
                     <Units>Percent</Units>
+                    <TotalOrToOutside>to outside</TotalOrToOutside>
                   </DuctLeakage>
                 </DuctLeakageMeasurement>
                 <Ducts>
@@ -9438,7 +9576,404 @@ mod tests {
         assert_eq!(
             supply.leakage_fraction,
             Some(0.08),
-            "duplicate supply DuctLeakageMeasurement: second value (8%% -> 0.08) must win"
+            "duplicate supply DuctLeakageMeasurement: second value 0.08 must win"
+        );
+    }
+
+    // -------------------------------------------------------------------
+    // Duct leakage measurement contracts: fractional Percent/Fraction
+    // passthrough, per-AirDistribution scoping, and fail-closed validation.
+    // -------------------------------------------------------------------
+
+    /// A minimal parseable HPXML document whose HVAC carries each given
+    /// `<AirDistribution>` in its own `<HVACDistribution>`. Every other
+    /// section is minimal but valid, so a duct-leakage failure is the parse's
+    /// only possible error.
+    fn duct_leakage_document(air_distributions: &[&str]) -> String {
+        let hvac_distributions = air_distributions
+            .iter()
+            .map(|air_distribution| {
+                format!(
+                    "<HVACDistribution><DistributionSystemType>\
+                     {air_distribution}</DistributionSystemType></HVACDistribution>"
+                )
+            })
+            .collect::<String>();
+        format!(
+            r#"<HPXML schemaVersion="4.0" xmlns="http://hpxmlonline.com/2019/10">
+  <Building>
+    <BuildingDetails>
+      <BuildingSummary>
+        <Site><SiteType>suburban</SiteType></Site>
+        <BuildingConstruction>
+          <ConditionedFloorArea>1000</ConditionedFloorArea>
+          <ConditionedBuildingVolume>8000</ConditionedBuildingVolume>
+          <NumberofConditionedFloorsAboveGrade>1</NumberofConditionedFloorsAboveGrade>
+        </BuildingConstruction>
+      </BuildingSummary>
+      <Enclosure/>
+      <Systems>
+        <HVAC>{hvac_distributions}</HVAC>
+      </Systems>
+    </BuildingDetails>
+  </Building>
+</HPXML>"#
+        )
+    }
+
+    /// One `<DuctLeakageMeasurement>` with the given `<DuctLeakage>` body, so
+    /// a test can shape its children (including omitting a required one).
+    fn measurement(id: &str, duct_type: &str, leakage_body: &str) -> String {
+        format!(
+            "<DuctLeakageMeasurement>\
+               <SystemIdentifier id=\"{id}\"/>\
+               <DuctType>{duct_type}</DuctType>\
+               <DuctLeakage>{leakage_body}</DuctLeakage>\
+             </DuctLeakageMeasurement>"
+        )
+    }
+
+    /// A `<DuctLeakage>` body with a `to outside` direction.
+    fn to_outside(units: &str, value: &str) -> String {
+        format!(
+            "<Value>{value}</Value><Units>{units}</Units>\
+             <TotalOrToOutside>to outside</TotalOrToOutside>"
+        )
+    }
+
+    /// A `<DuctLeakage>` body with a `total` direction.
+    fn total(units: &str, value: &str) -> String {
+        format!(
+            "<Value>{value}</Value><Units>{units}</Units>\
+             <TotalOrToOutside>total</TotalOrToOutside>"
+        )
+    }
+
+    fn duct(id: &str, duct_type: &str) -> String {
+        format!(
+            "<Ducts><SystemIdentifier id=\"{id}\"/>\
+             <DuctType>{duct_type}</DuctType><DuctSurfaceArea>50</DuctSurfaceArea>\
+             <DuctLocation>conditioned space</DuctLocation></Ducts>"
+        )
+    }
+
+    fn air_distribution(measurements: &[String]) -> String {
+        format!(
+            "<AirDistribution>{}{}</AirDistribution>",
+            measurements.concat(),
+            duct("SupplyDuct", "supply"),
+        )
+    }
+
+    fn parsed_duct(building: &super::Building, duct_type: DuctType) -> &super::DuctSystem {
+        building
+            .zones
+            .iter()
+            .flat_map(|z| &z.duct_systems)
+            .find(|d| d.duct_type == duct_type)
+            .unwrap_or_else(|| panic!("{duct_type:?} duct expected"))
+    }
+
+    fn duct_error(air_dist: &str) -> HpxmlError {
+        parse_building(&duct_leakage_document(&[air_dist])).expect_err("the parse must fail")
+    }
+
+    fn assert_error_variant(err: HpxmlError, expected: &str, label: &str) {
+        let actual = match &err {
+            HpxmlError::MissingField { .. } => "MissingField",
+            HpxmlError::InvalidField { .. } => "InvalidField",
+            HpxmlError::UnrecognisedUnit { .. } => "UnrecognisedUnit",
+            HpxmlError::Parse(_) => "Parse",
+            other => panic!("{label}: unexpected error {other:?}"),
+        };
+        assert_eq!(actual, expected, "{label}: wrong error variant: {err}");
+    }
+
+    /// HPXML `Percent` (and the HARES `Fraction` alias) is already a
+    /// dimensionless fraction in `[0, 1)`: the parser stores it verbatim and
+    /// never divides by 100.
+    #[test]
+    fn duct_leakage_percent_and_fraction_pass_through_verbatim() {
+        for units in ["Percent", "Fraction"] {
+            for value in ["0.0", "0.06", "0.067", "0.133", "0.2", "0.99"] {
+                let air_dist =
+                    air_distribution(&[measurement("Leak1", "supply", &to_outside(units, value))]);
+                let building = parse_building(&duct_leakage_document(&[&air_dist]))
+                    .unwrap_or_else(|err| panic!("{units} {value} must parse: {err}"));
+                let supply = parsed_duct(&building, DuctType::Supply);
+                assert_eq!(
+                    supply.leakage_fraction,
+                    Some(value.parse::<f64>().unwrap()),
+                    "{units} {value} must pass through verbatim"
+                );
+                assert_eq!(
+                    supply.leakage_cfm25, None,
+                    "{units} {value} must not set a CFM25 value"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn duct_leakage_fraction_out_of_range_is_rejected() {
+        for units in ["Percent", "Fraction"] {
+            for value in ["-0.01", "1.0", "1.01", "12.0", "100.0"] {
+                let air_dist =
+                    air_distribution(&[measurement("Leak1", "supply", &to_outside(units, value))]);
+                assert_error_variant(
+                    duct_error(&air_dist),
+                    "InvalidField",
+                    &format!("{units} {value}"),
+                );
+            }
+        }
+    }
+
+    /// Unit and range validation run before map insertion, so an invalid
+    /// earlier duplicate is never masked by a valid later one.
+    #[test]
+    fn duct_leakage_invalid_earlier_duplicate_is_not_masked() {
+        let air_dist = air_distribution(&[
+            measurement("Leak1", "supply", &to_outside("Percent", "1.5")),
+            measurement("Leak2", "supply", &to_outside("Percent", "0.08")),
+        ]);
+        assert_error_variant(
+            duct_error(&air_dist),
+            "InvalidField",
+            "invalid earlier duplicate",
+        );
+    }
+
+    #[test]
+    fn duct_leakage_missing_required_elements_fail_closed() {
+        let cases = [
+            (
+                "missing TotalOrToOutside",
+                "<Value>0.12</Value><Units>Percent</Units>",
+                "MissingField",
+            ),
+            (
+                "missing Units",
+                "<Value>0.12</Value><TotalOrToOutside>to outside</TotalOrToOutside>",
+                "MissingField",
+            ),
+            (
+                "empty Units",
+                "<Value>0.12</Value><Units></Units>\
+                 <TotalOrToOutside>to outside</TotalOrToOutside>",
+                "MissingField",
+            ),
+            (
+                "missing Value",
+                "<Units>Percent</Units><TotalOrToOutside>to outside</TotalOrToOutside>",
+                "MissingField",
+            ),
+            (
+                "non-numeric Value",
+                "<Value>abc</Value><Units>Percent</Units>\
+                 <TotalOrToOutside>to outside</TotalOrToOutside>",
+                "Parse",
+            ),
+            (
+                "NaN Value",
+                "<Value>NaN</Value><Units>Percent</Units>\
+                 <TotalOrToOutside>to outside</TotalOrToOutside>",
+                "Parse",
+            ),
+            (
+                "infinite Value",
+                "<Value>inf</Value><Units>Percent</Units>\
+                 <TotalOrToOutside>to outside</TotalOrToOutside>",
+                "Parse",
+            ),
+        ];
+        for (label, body, expected) in cases {
+            let air_dist = air_distribution(&[measurement("Leak1", "supply", body)]);
+            assert_error_variant(duct_error(&air_dist), expected, label);
+        }
+    }
+
+    #[test]
+    fn duct_leakage_cfm25_stores_raw_and_rejects_negative() {
+        for value in ["0", "100"] {
+            let valid =
+                air_distribution(&[measurement("Leak1", "supply", &to_outside("CFM25", value))]);
+            let building = parse_building(&duct_leakage_document(&[&valid]))
+                .unwrap_or_else(|err| panic!("CFM25 {value} must parse: {err}"));
+            let supply = parsed_duct(&building, DuctType::Supply);
+            assert_eq!(
+                supply.leakage_cfm25,
+                Some(value.parse::<f64>().unwrap()),
+                "CFM25 {value} must be stored raw"
+            );
+            assert_eq!(
+                supply.leakage_fraction, None,
+                "CFM25 {value} must not set a fractional leakage"
+            );
+        }
+
+        let negative =
+            air_distribution(&[measurement("Leak1", "supply", &to_outside("CFM25", "-1"))]);
+        assert_error_variant(duct_error(&negative), "InvalidField", "negative CFM25");
+    }
+
+    /// A paired `total` audit record (here with `CFM50`, which is not a
+    /// supported leakage unit) is warned about and skipped: it neither
+    /// overwrites the `to outside` measurement nor trips a unit error.
+    #[test]
+    fn duct_leakage_total_record_is_ignored_when_paired_with_to_outside() {
+        let total_then_outside = [
+            measurement("LeakTotal", "supply", &total("CFM50", "50")),
+            measurement("LeakOutside", "supply", &to_outside("Percent", "0.12")),
+        ];
+        let outside_then_total = [
+            measurement("LeakOutside", "supply", &to_outside("Percent", "0.12")),
+            measurement("LeakTotal", "supply", &total("CFM50", "50")),
+        ];
+        for (label, measurements) in [
+            ("total then to outside", total_then_outside),
+            ("to outside then total", outside_then_total),
+        ] {
+            let air_dist = air_distribution(&measurements);
+            let xml = duct_leakage_document(&[&air_dist]);
+            let mut parsed = None;
+            let logs = crate::hpxml::test_support::captured_warnings(|| {
+                parsed = Some(
+                    parse_building(&xml).unwrap_or_else(|err| panic!("{label} must parse: {err}")),
+                );
+            });
+            assert!(
+                logs.contains("LeakTotal"),
+                "{label}: the 'total' audit record must be reported, got: {logs}"
+            );
+            let building = parsed.expect("the parse ran under the capturing subscriber");
+            let supply = parsed_duct(&building, DuctType::Supply);
+            assert_eq!(
+                supply.leakage_fraction,
+                Some(0.12),
+                "{label}: the 'to outside' measurement must win"
+            );
+        }
+    }
+
+    #[test]
+    fn duct_leakage_total_only_or_unrecognized_fails_closed() {
+        let total_only = air_distribution(&[measurement(
+            "LeakTotal",
+            "supply",
+            &total("Percent", "0.12"),
+        )]);
+        assert_error_variant(duct_error(&total_only), "InvalidField", "total-only");
+
+        let total_distribution = format!(
+            "<AirDistribution>{}{}</AirDistribution>",
+            measurement("LeakTotal", "supply", &total("CFM50", "50")),
+            duct("TotalDuct", "supply")
+        );
+        let outside_distribution = format!(
+            "<AirDistribution>{}{}</AirDistribution>",
+            measurement("LeakOutside", "supply", &to_outside("Percent", "0.12")),
+            duct("OutsideDuct", "supply")
+        );
+        let err = parse_building(&duct_leakage_document(&[
+            &total_distribution,
+            &outside_distribution,
+        ]))
+        .expect_err("a total audit record cannot pair across distributions");
+        assert_error_variant(
+            err,
+            "InvalidField",
+            "a total audit record cannot pair with another distribution's measurement",
+        );
+
+        let unrecognized = air_distribution(&[measurement(
+            "Leak1",
+            "supply",
+            "<Value>0.12</Value><Units>Percent</Units>\
+             <TotalOrToOutside>somewhere</TotalOrToOutside>",
+        )]);
+        assert_error_variant(
+            duct_error(&unrecognized),
+            "InvalidField",
+            "unrecognized TotalOrToOutside",
+        );
+    }
+
+    #[test]
+    fn duct_leakage_unrecognized_unit_is_rejected() {
+        let air_dist =
+            air_distribution(&[measurement("Leak1", "supply", &to_outside("CFM50", "50"))]);
+        assert_error_variant(
+            duct_error(&air_dist),
+            "UnrecognisedUnit",
+            "CFM50 on 'to outside'",
+        );
+    }
+
+    /// Two `<AirDistribution>` systems in one building isolate their leakage
+    /// maps, so each measurement attaches only to its own child `<Ducts>`.
+    #[test]
+    fn air_distributions_scope_their_duct_leakage_independently() {
+        let first = format!(
+            "<AirDistribution>{}{}</AirDistribution>",
+            measurement("LeakA", "supply", &to_outside("Percent", "0.06")),
+            duct("SupplyDuctA", "supply"),
+        );
+        let second = format!(
+            "<AirDistribution>{}{}</AirDistribution>",
+            measurement("LeakB", "supply", &to_outside("Percent", "0.15")),
+            duct("SupplyDuctB", "supply"),
+        );
+        let building = parse_building(&duct_leakage_document(&[&first, &second]))
+            .expect("both distributions must parse");
+        let find = |id: &str| {
+            building
+                .zones
+                .iter()
+                .flat_map(|z| &z.duct_systems)
+                .find(|d| d.id == id)
+                .unwrap_or_else(|| panic!("{id} duct expected"))
+        };
+        assert_eq!(
+            find("SupplyDuctA").leakage_fraction,
+            Some(0.06),
+            "the first distribution's measurement must not leak into the second"
+        );
+        assert_eq!(
+            find("SupplyDuctB").leakage_fraction,
+            Some(0.15),
+            "the second distribution's measurement must not overwrite the first"
+        );
+    }
+
+    /// Overwriting a duct type with the opposite unit clears the stale
+    /// cross-unit entry, so a duct never carries both a fraction and a CFM25.
+    #[test]
+    fn duct_leakage_cross_unit_overwrite_clears_the_other_unit() {
+        let fraction_then_cfm25 = air_distribution(&[
+            measurement("LeakPercent", "supply", &to_outside("Percent", "0.12")),
+            measurement("LeakCfm25", "supply", &to_outside("CFM25", "100")),
+        ]);
+        let building = parse_building(&duct_leakage_document(&[&fraction_then_cfm25]))
+            .expect("fraction then CFM25 must parse");
+        let supply = parsed_duct(&building, DuctType::Supply);
+        assert_eq!(supply.leakage_cfm25, Some(100.0));
+        assert_eq!(
+            supply.leakage_fraction, None,
+            "a CFM25 overwrite must clear the stale fraction"
+        );
+
+        let cfm25_then_fraction = air_distribution(&[
+            measurement("LeakCfm25", "supply", &to_outside("CFM25", "100")),
+            measurement("LeakPercent", "supply", &to_outside("Percent", "0.12")),
+        ]);
+        let building = parse_building(&duct_leakage_document(&[&cfm25_then_fraction]))
+            .expect("CFM25 then fraction must parse");
+        let supply = parsed_duct(&building, DuctType::Supply);
+        assert_eq!(supply.leakage_fraction, Some(0.12));
+        assert_eq!(
+            supply.leakage_cfm25, None,
+            "a fraction overwrite must clear the stale CFM25"
         );
     }
 

@@ -528,16 +528,18 @@ fn duct_parameters_extracted_for_hvac_equipment() {
                   <SystemIdentifier id="supply-leak"/>
                   <DuctType>supply</DuctType>
                   <DuctLeakage>
-                    <Value>12</Value>
+                    <Value>0.12</Value>
                     <Units>Percent</Units>
+                    <TotalOrToOutside>to outside</TotalOrToOutside>
                   </DuctLeakage>
                 </DuctLeakageMeasurement>
                 <DuctLeakageMeasurement>
                   <SystemIdentifier id="return-leak"/>
                   <DuctType>return</DuctType>
                   <DuctLeakage>
-                    <Value>5</Value>
+                    <Value>0.05</Value>
                     <Units>Percent</Units>
+                    <TotalOrToOutside>to outside</TotalOrToOutside>
                   </DuctLeakage>
                 </DuctLeakageMeasurement>
                 <Ducts>

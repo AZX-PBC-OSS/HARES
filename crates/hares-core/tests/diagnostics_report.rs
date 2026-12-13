@@ -5,8 +5,9 @@
 //! nothing for the diagnostics: no schema columns, no per-step capture, no
 //! writer, no file. With it, the run's report carries the diagnostics
 //! columns, whose values equal, row for row and to the printed precision,
-//! the CSV the pre-change writer produced for the same fixture (pinned at
-//! `fixtures/diagnostics_cz4a.csv`).
+//! the fixture's pinned diagnostics snapshot (`fixtures/diagnostics_cz4a.csv`,
+//! captured from the pre-change CSV writer and re-baselined whenever a
+//! physics change moves the fixture).
 
 use hares_core::DwellingSettings;
 use hares_input::{DefaultsSource, InputSource, WeatherInput};
@@ -139,8 +140,8 @@ fn diagnostics_absent_without_a_diagnostics_report() {
 
 /// A `Verbosity(0)` report plus the diagnostics request yields the
 /// diagnostics columns, and their values equal, row for row and to the
-/// printed precision, the CSV the pre-change writer produced for the same
-/// fixture (pinned at `fixtures/diagnostics_cz4a.csv`).
+/// printed precision, the fixture's pinned diagnostics snapshot
+/// (`fixtures/diagnostics_cz4a.csv`).
 #[test]
 fn diagnostics_in_memory_with_verbosity_0_report() {
     let mut sim = cz4a_sim_config();

@@ -28,6 +28,21 @@ def test_input_schema_sections_are_present():
     assert schema["hpxml_elements"], "the HPXML elements are listed"
 
 
+def test_input_schema_publishes_the_duct_leakage_total_or_to_outside_element():
+    """The parser's duct-leakage read is declared in the element table."""
+    import hares
+
+    schema = hares.input_schema()
+    elements = {element["name"]: element for element in schema["hpxml_elements"]}
+    assert "TotalOrToOutside" in elements, (
+        "the HPXML element table must publish TotalOrToOutside so the parser's "
+        "duct-leakage read is declared"
+    )
+    assert "DuctLeakageMeasurement" in elements["TotalOrToOutside"]["context"], (
+        "TotalOrToOutside must be scoped under its DuctLeakageMeasurement context"
+    )
+
+
 def test_input_schema_config_fields_name_the_sim_config():
     import hares
 
