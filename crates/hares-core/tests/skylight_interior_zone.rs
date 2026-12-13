@@ -186,6 +186,7 @@ fn dwelling_config(hpxml_xml: &str) -> (DwellingConfig, tempfile::TempDir) {
         defaults: DefaultsSource::directory(hares_core::shipped_defaults_dir()),
         settings: DwellingSettings::new(
             SimulationConfig {
+                daylight_saving: hares_input::DaylightSavingMode::default(),
                 grid: Default::default(),
                 max_memory_rows: None,
                 scenario_seed: None,

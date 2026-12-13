@@ -84,6 +84,7 @@ fn write_fixture_hpxml(dir: &Path) -> PathBuf {
 
 fn sim_config(duration: Duration, csv_path: Option<PathBuf>, verbosity: u8) -> SimulationConfig {
     SimulationConfig {
+        daylight_saving: hares_input::DaylightSavingMode::default(),
         grid: Default::default(),
         max_memory_rows: None,
         scenario_seed: None,

@@ -363,6 +363,28 @@ impl GridServiceConfig {
     }
 }
 
+/// Whether the run honours the home's HPXML daylight-saving declaration.
+///
+/// The home's `<Site><DSTObserved>` element (and its date extension) is the
+/// model's own statement of whether its schedules follow the civil clock
+/// through daylight saving. `Hpxml` (the default) applies it unless an
+/// explicit [`SimulationConfig::civil_timezone`] supplies the civil clock;
+/// `Off` runs every schedule on local standard time whatever the file
+/// declares, the like-for-like setting for a comparison whose reference tool
+/// ignores `<DSTObserved>`. `Off` together with `civil_timezone` is a
+/// contradiction: that zone's civil clock already carries daylight saving,
+/// so `validate` refuses the pair rather than silently preferring one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DaylightSavingMode {
+    /// Apply the home's HPXML `<DSTObserved>` declaration (the default).
+    #[default]
+    Hpxml,
+    /// Ignore HPXML daylight saving: every schedule runs on local standard
+    /// time.
+    Off,
+}
+
 /// Simulation configuration controlling temporal loop, output, and RNG.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -455,10 +477,18 @@ pub struct SimulationConfig {
     /// IANA timezone for civil-time schedule indexing (e.g. "America/Denver").
     /// When set, occupancy schedules and utility rates are indexed by civil
     /// (wall-clock) time including DST transitions. Weather indexing is unaffected.
-    /// Requires the `dst` cargo feature on `hares-core`; without it, setting this
-    /// field will produce a runtime error.
+    /// The string is validated as an IANA zone name by [`Self::validate`], and
+    /// the runtime honours it only in a `dst`-feature build of `hares-core`;
+    /// without that feature, setting this field produces a runtime error.
     #[serde(default)]
     pub civil_timezone: Option<String>,
+    /// Whether the run applies the home's HPXML daylight-saving declaration
+    /// (`hpxml`, the default) or ignores it and runs every schedule on local
+    /// standard time (`off`). A run that sets both this to `off` and
+    /// [`Self::civil_timezone`] is refused by [`Self::validate`] as a
+    /// contradiction.
+    #[serde(default)]
+    pub daylight_saving: DaylightSavingMode,
     /// Explicit site-location override. Any field set here takes precedence
     /// over both the HPXML `Site` element and the weather file's embedded
     /// metadata during site-location resolution (see
@@ -566,6 +596,7 @@ impl hares_types::DescribeFields for SimulationConfig {
             scenario_seed: None,
             schedule_diversity: ScheduleDiversity::default(),
             civil_timezone: Some("America/Denver".to_string()),
+            daylight_saving: DaylightSavingMode::default(),
             site_location: SiteLocationOverride::sample(),
             max_consecutive_step_failures: DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
             health_policy: HealthPolicy::sample(),
@@ -684,6 +715,17 @@ impl hares_types::DescribeFields for SimulationConfig {
                     FieldMeta {
                         description: Some(
                             "the IANA timezone for civil-time schedule indexing (a dst-feature field)",
+                        ),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "daylight_saving",
+                    FieldMeta {
+                        description: Some(
+                            "whether the run applies the home's HPXML daylight-saving \
+                             declaration (\"hpxml\", the default) or ignores it and runs every \
+                             schedule on local standard time (\"off\")",
                         ),
                         ..Default::default()
                     },
@@ -1146,8 +1188,8 @@ impl SimulationConfig {
     /// A duration or resolution that is not positive, a resolution the
     /// duration is not a multiple of, a resolution outside the `u32` seconds
     /// range the metrics calculators require, an out-of-range verbosity or
-    /// deadband, an out-of-range site-location field, or an invalid declared
-    /// grid service.
+    /// deadband, an invalid or contradictory civil-time zone, an out-of-range
+    /// site-location field, or an invalid declared grid service.
     pub fn validate(&self) -> Result<(), ConfigError> {
         let duration_secs = self.duration.num_seconds();
         if duration_secs <= 0 {
@@ -1243,6 +1285,28 @@ impl SimulationConfig {
         }
 
         self.time_res_secs_u32()?;
+
+        // The civil-time zone: an explicit IANA name is validated eagerly so a
+        // typo fails at config validation, not at runtime construction. An
+        // explicit zone and `daylight_saving = "off"` contradict: the zone's
+        // civil clock already carries daylight saving, so the pair has no
+        // single meaning and is refused rather than silently preferring one.
+        if let Some(zone) = &self.civil_timezone {
+            if self.daylight_saving == DaylightSavingMode::Off {
+                return Err(ConfigError::Validation(format!(
+                    "civil_timezone ('{zone}') and daylight_saving = \"off\" contradict: \
+                     civil_timezone indexes schedules by that zone's civil clock, which \
+                     includes its daylight-saving transitions, while \"off\" disables \
+                     daylight saving; drop one setting"
+                )));
+            }
+            if zone.parse::<chrono_tz::Tz>().is_err() {
+                return Err(ConfigError::Validation(format!(
+                    "civil_timezone must be a valid IANA timezone name (e.g. \
+                     \"America/Denver\"), got '{zone}'"
+                )));
+            }
+        }
 
         self.site_location.validate()?;
 
@@ -1517,6 +1581,80 @@ max_consecutive_step_failures = 0
             .expect("the input schema describes the policy");
         assert_eq!(field.value_type, hares_types::ValueType::Boolean);
         assert_eq!(field.default, serde_json::Value::Bool(false));
+    }
+
+    #[test]
+    fn daylight_saving_defaults_to_hpxml_and_parses_both_modes() {
+        let head = "start_time = \"2024-01-01T00:00:00Z\"\nduration = 3600\n";
+        let defaulted = SimulationConfig::from_toml(head).expect("the omitted mode defaults");
+        assert_eq!(defaulted.daylight_saving, DaylightSavingMode::Hpxml);
+
+        let hpxml = SimulationConfig::from_toml(&format!("{head}daylight_saving = \"hpxml\"\n"))
+            .expect("the explicit hpxml mode parses");
+        assert_eq!(hpxml.daylight_saving, DaylightSavingMode::Hpxml);
+
+        let off = SimulationConfig::from_toml(&format!("{head}daylight_saving = \"off\"\n"))
+            .expect("the off mode parses");
+        assert_eq!(off.daylight_saving, DaylightSavingMode::Off);
+
+        let round_tripped = SimulationConfig::from_toml(&off.to_toml().expect("serialize"))
+            .expect("re-parse serialized config");
+        assert_eq!(round_tripped.daylight_saving, DaylightSavingMode::Off);
+    }
+
+    #[test]
+    fn daylight_saving_rejects_an_unknown_mode() {
+        let toml = "start_time = \"2024-01-01T00:00:00Z\"\nduration = 3600\n\
+                    daylight_saving = \"maybe\"\n";
+        let err = SimulationConfig::from_toml(toml).expect_err("an unknown mode is rejected");
+        assert!(
+            err.to_string().contains("daylight_saving"),
+            "the error names the field: {err}"
+        );
+    }
+
+    #[test]
+    fn daylight_saving_off_with_civil_timezone_is_a_contradiction() {
+        let toml = "start_time = \"2024-01-01T00:00:00Z\"\nduration = 3600\n\
+                    civil_timezone = \"America/Denver\"\ndaylight_saving = \"off\"\n";
+        let err = SimulationConfig::from_toml(toml)
+            .expect_err("an explicit zone and daylight_saving off cannot both hold");
+        let message = err.to_string();
+        assert!(
+            message.contains("civil_timezone") && message.contains("daylight_saving"),
+            "the error names both contradicting fields: {message}"
+        );
+        assert!(
+            message.contains("contradict"),
+            "the error names the contradiction: {message}"
+        );
+    }
+
+    #[test]
+    fn an_invalid_iana_civil_timezone_is_rejected_at_validation() {
+        let toml = "start_time = \"2024-01-01T00:00:00Z\"\nduration = 3600\n\
+                    civil_timezone = \"Mars/Olympus_Mons\"\n";
+        let err = SimulationConfig::from_toml(toml)
+            .expect_err("an unknown IANA zone is rejected eagerly, not at runtime");
+        assert!(
+            err.to_string().contains("Mars/Olympus_Mons"),
+            "the error names the rejected zone: {err}"
+        );
+        SimulationConfig::from_toml(
+            "start_time = \"2024-01-01T00:00:00Z\"\nduration = 3600\n\
+             civil_timezone = \"America/Denver\"\n",
+        )
+        .expect("a valid IANA zone validates");
+    }
+
+    #[test]
+    fn daylight_saving_schema_describes_the_default_and_its_type() {
+        let field = <SimulationConfig as hares_types::DescribeFields>::fields()
+            .into_iter()
+            .find(|field| field.name == "daylight_saving")
+            .expect("the input schema describes the daylight-saving mode");
+        assert_eq!(field.value_type, hares_types::ValueType::String);
+        assert_eq!(field.default, serde_json::json!("hpxml"));
     }
 
     #[test]
@@ -2207,6 +2345,7 @@ max_evictions = 0
     #[test]
     fn time_res_beyond_u32_seconds_is_an_error() {
         let cfg = SimulationConfig {
+            daylight_saving: DaylightSavingMode::default(),
             grid: Default::default(),
             max_memory_rows: None,
             scenario_seed: None,
@@ -2270,6 +2409,7 @@ destination = { csv = { path = "/tmp/sim_output.csv" } }
         let toml_err = SimulationConfig::from_toml(toml)
             .expect_err("a duplicate report path is a validate error on the TOML path too");
         let built = SimulationConfig {
+            daylight_saving: DaylightSavingMode::default(),
             grid: Default::default(),
             max_memory_rows: None,
             scenario_seed: None,
@@ -2321,6 +2461,7 @@ latitude_deg = 95.0
         let toml_err = SimulationConfig::from_toml(toml)
             .expect_err("an out-of-range site coordinate is a validate error on the TOML path too");
         let built = SimulationConfig {
+            daylight_saving: DaylightSavingMode::default(),
             grid: Default::default(),
             max_memory_rows: None,
             scenario_seed: None,
@@ -2588,6 +2729,7 @@ utc_offset_h = -7.0
             "setpoint_deadband_c",
             "master_seed",
             "civil_timezone",
+            "daylight_saving",
             "max_consecutive_step_failures",
             "site_location",
             "reports",
@@ -2761,6 +2903,7 @@ utc_offset_h = -7.0
         };
         fn config_for_warmup(warmup: WarmupConfig) -> SimulationConfig {
             SimulationConfig {
+                daylight_saving: DaylightSavingMode::default(),
                 grid: Default::default(),
                 max_memory_rows: None,
                 scenario_seed: None,

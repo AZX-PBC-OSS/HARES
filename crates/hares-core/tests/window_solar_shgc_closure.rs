@@ -32,6 +32,7 @@ fn start_at(rfc3339: &str) -> DateTime<chrono::FixedOffset> {
 
 fn sim_config(start_time: DateTime<chrono::FixedOffset>) -> SimulationConfig {
     SimulationConfig {
+        daylight_saving: hares_input::DaylightSavingMode::default(),
         grid: Default::default(),
         max_memory_rows: None,
         scenario_seed: None,

@@ -88,6 +88,7 @@ impl BatchFleet {
                 None,
                 "on",
                 None,
+                "hpxml",
                 None,
                 hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
                 None,

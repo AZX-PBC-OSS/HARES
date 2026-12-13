@@ -22,6 +22,7 @@ mod fixture_start;
 // ---------------------------------------------------------------------------
 fn test_config(deadband: Option<f64>) -> SimulationConfig {
     SimulationConfig {
+        daylight_saving: hares_input::DaylightSavingMode::default(),
         grid: Default::default(),
         max_memory_rows: None,
         scenario_seed: None,

@@ -29,6 +29,7 @@ fn config_with_defaults(defaults: PathBuf) -> DwellingConfig {
         defaults: DefaultsSource::directory(defaults),
         settings: DwellingSettings::new(
             SimulationConfig {
+                daylight_saving: hares_input::DaylightSavingMode::default(),
                 grid: Default::default(),
                 max_memory_rows: None,
                 start_time: DateTime::<FixedOffset>::parse_from_rfc3339(
@@ -159,6 +160,7 @@ fn dwelling_config(defaults: PathBuf) -> DwellingConfig {
         defaults: DefaultsSource::directory(defaults),
         settings: DwellingSettings::new(
             SimConfig {
+                daylight_saving: hares_input::DaylightSavingMode::default(),
                 grid: Default::default(),
                 start_time: DateTime::<FixedOffset>::parse_from_rfc3339(
                     "2023-01-01T00:00:00-07:00",

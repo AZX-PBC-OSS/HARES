@@ -40,6 +40,7 @@ fn config_with_chunk(csv_path: &Path, config_chunk_size: usize) -> DwellingConfi
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(
             SimulationConfig {
+                daylight_saving: hares_input::DaylightSavingMode::default(),
                 grid: Default::default(),
                 max_memory_rows: None,
                 scenario_seed: None,

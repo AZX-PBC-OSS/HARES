@@ -39,6 +39,7 @@ fn cz4a_sim_config() -> SimulationConfig {
         .single()
         .expect("start");
     SimulationConfig {
+        daylight_saving: hares_input::DaylightSavingMode::default(),
         grid: Default::default(),
         max_memory_rows: None,
         scenario_seed: None,

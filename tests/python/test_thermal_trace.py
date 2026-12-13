@@ -274,6 +274,9 @@ def hares_48h(tmp_path_factory: pytest.TempPathFactory) -> pl.DataFrame:
             time_res=TIME_RES_MIN * 60,
             duration=DURATION_H * 3600,
             master_seed=42,
+            # Vendored OCHRE ignores HPXML <DSTObserved>, so this like-for-like
+            # comparison runs HARES on standard time too.
+            daylight_saving="off",
             reports=[ReportSpec("frame", Selection.verbosity(8), Destination.memory())],
         ),
     )

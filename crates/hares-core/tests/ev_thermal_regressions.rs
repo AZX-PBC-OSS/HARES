@@ -131,6 +131,7 @@ fn write_constant_weather(dir: &std::path::Path, days: usize, temp_c: f64) -> Pa
 /// the tests never hand-assemble an equipment or actor graph.
 fn sim_config(duration: Duration, csv_path: PathBuf) -> SimulationConfig {
     SimulationConfig {
+        daylight_saving: hares_input::DaylightSavingMode::default(),
         grid: Default::default(),
         max_memory_rows: None,
         scenario_seed: None,

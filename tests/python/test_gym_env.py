@@ -1958,6 +1958,7 @@ def test_gym_forwards_every_sim_config_field(tmp_path: Path):
         output_chunk_size=1234,
         master_seed=7,
         setpoint_deadband_c=1.5,
+        daylight_saving="off",
         site_location=SiteLocationOverride(
             latitude_deg=40.0,
             longitude_deg=-105.0,
@@ -1981,6 +1982,7 @@ def test_gym_forwards_every_sim_config_field(tmp_path: Path):
         "output_chunk_size",
         "master_seed",
         "civil_timezone",
+        "daylight_saving",
         "setpoint_deadband_c",
         "max_consecutive_step_failures",
     ):

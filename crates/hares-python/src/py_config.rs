@@ -515,6 +515,7 @@ impl PySimulationConfig {
         scenario_seed = None,
         schedule_diversity = "on",
         civil_timezone = None,
+        daylight_saving = "hpxml",
         site_location = None,
         max_consecutive_step_failures = hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
         health_policy = None,
@@ -541,6 +542,7 @@ impl PySimulationConfig {
         scenario_seed: Option<u64>,
         schedule_diversity: &str,
         civil_timezone: Option<String>,
+        daylight_saving: &str,
         site_location: Option<PySiteLocationOverride>,
         max_consecutive_step_failures: u32,
         health_policy: Option<PyHealthPolicy>,
@@ -601,6 +603,16 @@ impl PySimulationConfig {
             }
         };
 
+        let daylight_saving = match daylight_saving {
+            "hpxml" => hares_input::DaylightSavingMode::Hpxml,
+            "off" => hares_input::DaylightSavingMode::Off,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "daylight_saving must be 'hpxml' or 'off', got '{other}'"
+                )));
+            }
+        };
+
         let inner = SimulationConfig {
             start_time: start,
             duration: Duration::try_seconds(duration.0).ok_or_else(|| {
@@ -629,6 +641,7 @@ impl PySimulationConfig {
             scenario_seed,
             schedule_diversity,
             civil_timezone,
+            daylight_saving,
             site_location: site_location.map(|s| s.0).unwrap_or_default(),
             max_consecutive_step_failures,
             health_policy: health_policy.map(|p| p.0).unwrap_or_default(),
@@ -844,6 +857,31 @@ impl PySimulationConfig {
         self.assign(|cfg| cfg.civil_timezone = value)
     }
 
+    /// Whether the run applies the home's HPXML daylight-saving declaration
+    /// ("hpxml", the default) or ignores it and runs every schedule on local
+    /// standard time ("off").
+    #[getter]
+    pub fn daylight_saving(&self) -> String {
+        match self.0.daylight_saving {
+            hares_input::DaylightSavingMode::Hpxml => "hpxml".to_string(),
+            hares_input::DaylightSavingMode::Off => "off".to_string(),
+        }
+    }
+
+    #[setter]
+    pub fn set_daylight_saving(&mut self, value: &str) -> PyResult<()> {
+        let mode = match value {
+            "hpxml" => hares_input::DaylightSavingMode::Hpxml,
+            "off" => hares_input::DaylightSavingMode::Off,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "daylight_saving must be 'hpxml' or 'off', got '{other}'"
+                )));
+            }
+        };
+        self.assign(|cfg| cfg.daylight_saving = mode)
+    }
+
     /// The weather-year rule: "typical" (the default, EnergyPlus's
     /// "Treat Weather as Actual" = No) or "actual".
     #[getter]
@@ -946,12 +984,13 @@ impl PySimulationConfig {
     pub fn __repr__(&self) -> String {
         format!(
             "SimulationConfig(start_time='{}', duration={}, time_res={}, reports={}, \
-             master_seed={}, strict_envelope_lut={})",
+             master_seed={}, daylight_saving='{}', strict_envelope_lut={})",
             self.0.start_time.to_rfc3339(),
             self.0.duration.num_seconds(),
             self.0.time_res.num_seconds(),
             self.0.reports.len(),
             self.0.master_seed,
+            self.daylight_saving(),
             self.0.strict_envelope_lut,
         )
     }
@@ -1274,6 +1313,7 @@ mod tests {
             None,
             "on",
             None,
+            "hpxml",
             None,
             hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
             None,
@@ -1344,6 +1384,7 @@ mod tests {
                     None,
                     "on",
                     None,
+                    "hpxml",
                     None,
                     hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
                     None,
@@ -1381,6 +1422,7 @@ mod tests {
                 None,
                 "on",
                 None,
+                "hpxml",
                 None,
                 hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
                 None,
@@ -1420,6 +1462,7 @@ mod tests {
                 None,
                 "on",
                 None,
+                "hpxml",
                 None,
                 hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
                 None,

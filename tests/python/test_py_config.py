@@ -54,6 +54,7 @@ class TestSimulationConfig:
         assert py_cfg.setpoint_deadband_c == toml_cfg.setpoint_deadband_c
         assert py_cfg.master_seed == toml_cfg.master_seed
         assert py_cfg.civil_timezone == toml_cfg.civil_timezone
+        assert py_cfg.daylight_saving == toml_cfg.daylight_saving
         assert py_cfg.max_consecutive_step_failures == toml_cfg.max_consecutive_step_failures
         assert py_cfg.site_location.latitude_deg == toml_cfg.site_location.latitude_deg
         assert py_cfg.site_location.longitude_deg == toml_cfg.site_location.longitude_deg
@@ -221,6 +222,87 @@ class TestSimulationConfig:
         assert SimulationConfig.from_toml(cfg.to_toml()).schedule_diversity == "off"
         with pytest.raises(ValueError, match="schedule_diversity must be 'on' or 'off'"):
             SimulationConfig(**required_kwargs(), schedule_diversity="maybe")
+
+    def test_daylight_saving_defaults_to_hpxml_and_round_trips(self):
+        """The daylight-saving mode defaults to `hpxml`, its getter and setter
+        round-trip both values, the TOML path carries the same default and
+        value, and a bad value is a ValueError naming the two modes."""
+        cfg = SimulationConfig(**required_kwargs())
+        assert cfg.daylight_saving == "hpxml"
+        assert "daylight_saving='hpxml'" in repr(cfg)
+
+        cfg.daylight_saving = "off"
+        assert cfg.daylight_saving == "off"
+        assert "daylight_saving='off'" in repr(cfg)
+        assert SimulationConfig.from_toml(cfg.to_toml()).daylight_saving == "off"
+        cfg.daylight_saving = "hpxml"
+        assert cfg.daylight_saving == "hpxml"
+        assert SimulationConfig.from_toml(cfg.to_toml()).daylight_saving == "hpxml"
+
+        parsed = SimulationConfig.from_toml(
+            f'start_time = "{START}"\nduration = 3600\ndaylight_saving = "off"\n'
+        )
+        assert parsed.daylight_saving == "off"
+        default = SimulationConfig.from_toml(f'start_time = "{START}"\nduration = 3600\n')
+        assert default.daylight_saving == "hpxml"
+
+        with pytest.raises(ValueError, match="daylight_saving"):
+            SimulationConfig.from_toml(
+                f'start_time = "{START}"\nduration = 3600\ndaylight_saving = "maybe"\n'
+            )
+        with pytest.raises(ValueError, match="daylight_saving must be 'hpxml' or 'off'"):
+            SimulationConfig(**required_kwargs(), daylight_saving=cast("Any", "maybe"))
+        with pytest.raises(ValueError, match="daylight_saving must be 'hpxml' or 'off'"):
+            cfg.daylight_saving = cast("Any", "maybe")
+        assert cfg.daylight_saving == "hpxml", "a refused mutation leaves the config unchanged"
+
+    def test_daylight_saving_off_with_civil_timezone_is_a_value_error(self):
+        """An explicit civil-time zone and `daylight_saving="off"` contradict:
+        the constructor and the setter both refuse the pair."""
+        with pytest.raises(ValueError, match="contradict"):
+            SimulationConfig(
+                **required_kwargs(), civil_timezone="America/Denver", daylight_saving="off"
+            )
+
+        cfg = SimulationConfig(**required_kwargs(), civil_timezone="America/Denver")
+        assert cfg.daylight_saving == "hpxml"
+        with pytest.raises(ValueError, match="contradict"):
+            cfg.daylight_saving = "off"
+        assert cfg.daylight_saving == "hpxml", "a refused mutation leaves the config unchanged"
+
+        off_cfg = SimulationConfig(**required_kwargs(), daylight_saving="off")
+        with pytest.raises(ValueError, match="contradict"):
+            off_cfg.civil_timezone = "America/Denver"
+        assert off_cfg.civil_timezone is None, "a refused mutation leaves the config unchanged"
+
+    def test_invalid_civil_timezone_is_a_value_error(self):
+        """An unknown IANA zone is rejected at construction, not deferred to
+        runtime construction."""
+        with pytest.raises(ValueError, match="Mars/Olympus_Mons"):
+            SimulationConfig(**required_kwargs(), civil_timezone="Mars/Olympus_Mons")
+
+        cfg = SimulationConfig(**required_kwargs())
+        with pytest.raises(ValueError, match="Mars/Olympus_Mons"):
+            cfg.civil_timezone = "Mars/Olympus_Mons"
+        assert cfg.civil_timezone is None, "a refused mutation leaves the config unchanged"
+
+    def test_daylight_saving_keyword_on_a_dwelling_names_the_typed_config(self):
+        """The daylight-saving mode is a config field, not a dwelling keyword:
+        the unexpected-keyword guidance names
+        ``SimulationConfig(daylight_saving=...)``."""
+        cfg = SimulationConfig(**required_kwargs())
+        for constructor in (Dwelling.from_hpxml, DwellingBlueprint.from_hpxml):
+            with pytest.raises(
+                TypeError, match=r"SimulationConfig\(daylight_saving=\.\.\.\)"
+            ) as exc:
+                constructor(
+                    HPXML,
+                    SCHEDULE,
+                    WEATHER,
+                    config=cfg,
+                    daylight_saving="off",
+                )
+            assert "daylight_saving" in str(exc.value)
 
     def test_step_failure_budget_is_configurable(self):
         cfg = SimulationConfig(start_time=START, duration=3600, max_consecutive_step_failures=0)

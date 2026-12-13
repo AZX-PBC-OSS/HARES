@@ -1974,6 +1974,7 @@ impl Dwelling {
             weather_path,
         } = inputs;
         let sim_config = SimulationConfig {
+            daylight_saving: hares_input::DaylightSavingMode::default(),
             grid: Default::default(),
             max_memory_rows: None,
             scenario_seed: None,
@@ -7565,6 +7566,7 @@ destination = "memory"
             defaults: DefaultsSource::directory(shipped_defaults_dir()),
             settings: DwellingSettings::new(
                 SimulationConfig {
+                    daylight_saving: hares_input::DaylightSavingMode::default(),
                     grid: Default::default(),
                     max_memory_rows: None,
                     scenario_seed: None,
@@ -20222,6 +20224,7 @@ latent_gain_fraction = 0.08
             ),
             settings: DwellingSettings::new(
                 SimulationConfig {
+                    daylight_saving: hares_input::DaylightSavingMode::default(),
                     grid: Default::default(),
                     max_memory_rows: None,
                     scenario_seed: None,

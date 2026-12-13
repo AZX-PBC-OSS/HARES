@@ -290,6 +290,7 @@ const SIMULATION_KEYS: &[&str] = &[
     "scenario_seed",
     "schedule_diversity",
     "civil_timezone",
+    "daylight_saving",
     "site_location",
     "max_consecutive_step_failures",
     "health_policy",
@@ -629,6 +630,7 @@ mod tests {
     #[test]
     fn simulation_keys_match_the_struct() {
         let cfg = hares_input::SimulationConfig {
+            daylight_saving: hares_input::DaylightSavingMode::default(),
             max_memory_rows: Some(100_000),
             start_time: chrono::DateTime::parse_from_rfc3339("2023-01-01T00:00:00-07:00")
                 .expect("parse start"),

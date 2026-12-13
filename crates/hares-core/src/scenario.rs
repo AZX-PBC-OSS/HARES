@@ -165,6 +165,7 @@ mod tests {
 
     fn test_sim_config() -> SimulationConfig {
         SimulationConfig {
+            daylight_saving: hares_input::DaylightSavingMode::default(),
             grid: Default::default(),
             max_memory_rows: None,
             scenario_seed: None,

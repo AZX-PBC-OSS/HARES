@@ -178,6 +178,7 @@ fn repo_defaults_path() -> PathBuf {
 
 fn simulation_config(csv_path: PathBuf) -> SimulationConfig {
     SimulationConfig {
+        daylight_saving: hares_input::DaylightSavingMode::default(),
         grid: Default::default(),
         max_memory_rows: None,
         scenario_seed: None,
@@ -321,6 +322,7 @@ fn golden_fleet_config(bldg_id: i64, weather: &str) -> DwellingConfig {
         defaults: DefaultsSource::directory(repo_defaults_path()),
         settings: DwellingSettings::new(
             SimulationConfig {
+                daylight_saving: hares_input::DaylightSavingMode::default(),
                 grid: Default::default(),
                 max_memory_rows: None,
                 scenario_seed: None,
