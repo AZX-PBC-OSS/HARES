@@ -802,7 +802,7 @@ pub struct HeatPumpWaterHeaterConfig {
     /// `inject_water_heater_schedule_columns` builds, drawn at the hot supply
     /// temperature (never mixed with cold mains).
     pub appliance_draw_flow_rate_source: Option<ScheduleSourceConfig>,
-    /// Rated compressor thermal heating output capacity [W_th] (not electrical
+    /// Rated compressor thermal heating output capacity (W_th, not electrical
     /// input). When omitted, init and autosizing derive it from
     /// `500 W * effective rated COP`.
     pub compressor_power_w: Option<f64>,

@@ -26,7 +26,7 @@ pub(super) const DEFAULT_DEADBAND_C: f64 = 8.166_666_667; // 14.7°F (OCHRE HPWH
 ///
 /// This matches the standard OCHRE HPWH default class used in parity tests.
 pub const DEFAULT_RATED_COP: f64 = 3.45;
-/// The heat pump compressor's rated electrical input [W_e] that scales a
+/// The heat pump compressor's rated electrical input (W_e) that scales a
 /// resolved rated COP into thermal capacity.
 ///
 /// `500 W * 3.45 = 1725 W` thermal, the OCHRE nominal input
