@@ -13,6 +13,23 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Changed: HPXML `<DuctLocation>` values are now classified by exact match
+  against the 29 HPXML `DuctLocation_simple` schema values rather than
+  substring checks. Unconditioned spaces such as `"basement - unconditioned"`,
+  `"crawlspace - unconditioned"`, `"attic - unconditioned"`, and
+  `"garage - unconditioned"` now route to their modeled unconditioned thermal
+  zone instead of being misclassified as conditioned, and `"living space"` now
+  routes to the conditioned zone instead of falling through to outdoor. An
+  unrecognized `<DuctLocation>` value or a duct targeting a modeled thermal
+  zone the building does not declare now fails parsing closed with a typed
+  error; a valid nonthermal location (such as `"under slab"` or `"outside"`)
+  or an omitted `<DuctLocation>` records a structured `"hpxml"` warning and
+  excludes the duct from ASHRAE 152 DSE and section 9.3 duct-leakage
+  infiltration instead of attaching it to a fabricated zone. Section 9.3
+  duct-leakage aggregation also skips `InsideConditionedSpace` ducts directly
+  for parity with `compute_duct_dse_params`. All twelve `frame_golden`
+  manifests remain bitwise identical.
+
 - Changed: a slab floor's ground coupling is now the ISO 13370:2017
   reduced annual-harmonic model instead of the legacy F-factor perimeter
   method with the convection-only film subtraction. The legacy path
