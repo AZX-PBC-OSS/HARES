@@ -625,6 +625,20 @@ impl DwellingBlueprintBuilder {
             experimental_interior_lwr_method,
         } = self;
 
+        let mut inputs = inputs;
+        if inputs.schedule.was_generated() {
+            let tail = generated_schedule_tail(
+                dst_rule,
+                local_start,
+                settings.sim_config.duration,
+                time_res,
+            );
+            if tail > Duration::hours(1) {
+                let generation = settings.schedule_generation()?;
+                inputs = inputs.regenerate_generated_schedule_with_tail(generation, tail)?;
+            }
+        }
+
         let step_secs = super::conversions::duration_to_u32_secs(settings.sim_config.time_res)?;
         // The schedule file's four unavailable-period flag columns must
         // match the HPXML periods on the file's own resolution, before
@@ -703,6 +717,33 @@ pub(crate) fn checked_offset(offset_hours: f64) -> Result<FixedOffset, HaresErro
     // A FixedOffset has no gaps or repeated hours; the value was checked
     // finite and within ±24 h after rounding.
     Ok(FixedOffset::east_opt(secs).expect("valid site offset"))
+}
+
+/// The generated table's tail must cover the largest positive civil offset
+/// the resolved rule can produce during the run. Fixed-date HPXML windows keep
+/// the one-hour tail; an IANA rule is evaluated at each configured step so a
+/// transition with a larger offset cannot wrap a final read to January.
+fn generated_schedule_tail(
+    dst_rule: DstRule,
+    local_start: DateTime<FixedOffset>,
+    duration: Duration,
+    time_res: std::time::Duration,
+) -> Duration {
+    const FIXED_DATE_TAIL_SECS: i64 = 3_600;
+    if !matches!(dst_rule, DstRule::Iana(_)) {
+        return Duration::seconds(FIXED_DATE_TAIL_SECS);
+    }
+
+    let step_secs = i64::try_from(time_res.as_secs())
+        .expect("the validated simulation resolution fits chrono's seconds");
+    debug_assert!(step_secs > 0);
+    let steps = duration.num_seconds() / step_secs;
+    let mut max_offset = FIXED_DATE_TAIL_SECS;
+    for step in 0..steps {
+        let at = local_start + Duration::seconds(step_secs * step);
+        max_offset = max_offset.max(i64::from(dst_rule.offset_seconds_at(at)));
+    }
+    Duration::seconds(max_offset)
 }
 
 /// Resolve the run's daylight-saving rule from the config, the home's HPXML

@@ -70,6 +70,33 @@ pub fn generate_default_schedule(
     interval: Duration,
     profiles: &DefaultProfiles,
 ) -> Result<ScheduleTimeSeries, HaresError> {
+    generate_default_schedule_with_tail(
+        start,
+        duration,
+        interval,
+        profiles,
+        Duration::seconds(DST_TAIL_SECS as i64),
+    )
+}
+
+/// Generate a default schedule with `tail` seconds beyond the run's end.
+///
+/// The ordinary entry point supplies the one-hour fixed-date DST tail. A
+/// caller with a resolved IANA rule can supply the larger positive offset its
+/// final civil-time reads need; the tail remains capped at the 365-day
+/// calendar's end.
+///
+/// # Errors
+///
+/// Returns an error when the interval or duration is invalid, a profile is
+/// missing, or the requested tail is negative.
+pub fn generate_default_schedule_with_tail(
+    start: DateTime<FixedOffset>,
+    duration: Duration,
+    interval: Duration,
+    profiles: &DefaultProfiles,
+    tail: Duration,
+) -> Result<ScheduleTimeSeries, HaresError> {
     let step_secs = u64::try_from(interval.num_seconds()).map_err(|_| {
         HaresError::Io(format!(
             "the generated schedule's interval must be a positive number of seconds, \
@@ -101,7 +128,13 @@ pub fn generate_default_schedule(
     // reaches the 365-day calendar's end has no room, so the tail shrinks to
     // zero there and a run longer than a year keeps its own span.
     let run_end_secs = start_offset_secs + duration_secs;
-    let tail_secs = DST_TAIL_SECS.min(GENERATED_YEAR_SECS.saturating_sub(run_end_secs));
+    let requested_tail_secs = u64::try_from(tail.num_seconds()).map_err(|_| {
+        HaresError::Io(format!(
+            "the generated schedule's tail must be non-negative, got {}s",
+            tail.num_seconds()
+        ))
+    })?;
+    let tail_secs = requested_tail_secs.min(GENERATED_YEAR_SECS.saturating_sub(run_end_secs));
     let n_steps = (run_end_secs + tail_secs).div_ceil(step_secs).max(1);
 
     // One real date per 365-day-calendar day of the table: Jan 1 of the

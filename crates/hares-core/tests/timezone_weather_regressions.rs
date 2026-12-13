@@ -571,6 +571,28 @@ mod simclock_civil_time_tests {
         assert_eq!(rule.offset_seconds_at(at), 3600);
     }
 
+    /// IANA rules carry their own offset, including a 30-minute transition,
+    /// rather than borrowing the fixed-date rule's whole hour.
+    #[test]
+    fn iana_half_hour_transition_preserves_the_zone_offset() {
+        let rule = DstRule::Iana("Australia/Lord_Howe".parse().expect("a valid IANA zone"));
+        let standard = FixedOffset::east_opt(10 * 3600 + 1800).expect("offset");
+        let before = standard
+            .with_ymd_and_hms(2024, 10, 6, 1, 59, 59)
+            .single()
+            .expect("valid instant");
+        let at = standard
+            .with_ymd_and_hms(2024, 10, 6, 2, 0, 0)
+            .single()
+            .expect("valid instant");
+
+        assert_eq!(rule.offset_seconds_at(before), 0);
+        assert_eq!(rule.offset_seconds_at(at), 1800);
+        let civil = rule.civil_time(at);
+        assert_eq!((civil.hour(), civil.minute()), (2, 30));
+        assert_eq!(civil.timestamp(), at.timestamp());
+    }
+
     /// A fixed-date window reproduces EnergyPlus's whole-day transition hours:
     /// the begin day's 00:00 LST reads civil 01:00, an active day's 23:00 LST
     /// reads the next day's civil 00:00, and the end day's 23:00 LST reads the
@@ -933,7 +955,7 @@ fn weather_with_named_dst_rule(dir: &tempfile::TempDir) -> PathBuf {
 /// The fixture weather with a numeric `month/day` daylight-saving rule in the
 /// EPW header, which the parser resolves to a fixed window.
 fn weather_with_numeric_dst_rule(dir: &tempfile::TempDir) -> PathBuf {
-    weather_with_dst_header(dir, "HOLIDAYS/DAYLIGHT SAVINGS,No,3/12,11/5,0")
+    weather_with_dst_header(dir, "HOLIDAYS/DAYLIGHT SAVINGS,No,6/1,6/2,0")
 }
 
 /// A DST-observing home's civil schedules shift by the daylight-saving hour
@@ -1256,18 +1278,204 @@ fn dst_observed_home_falls_back_to_a_numeric_weather_window() {
     let dir = tempfile::tempdir().expect("temp dir");
     let hpxml = hpxml_without_dst_dates(&dir);
     let weather = weather_with_numeric_dst_rule(&dir);
-    let mut dwelling = Dwelling::from_config(cz4a_config_paths(
-        hpxml,
-        weather,
+    let mut inside = Dwelling::from_config(cz4a_config_paths(
+        hpxml.clone(),
+        weather.clone(),
         "2024-06-01T00:00:00-07:00",
         DaylightSavingMode::Hpxml,
     ))
     .expect("the numeric weather window builds");
+    inside.step().expect("the run steps");
+    assert_eq!(
+        inside.latest_env().dst_offset_secs,
+        3600,
+        "June 1 is inside the weather header's 6/1..6/2 window"
+    );
+
+    let mut outside = Dwelling::from_config(cz4a_config_paths(
+        hpxml,
+        weather,
+        "2024-06-03T00:00:00-07:00",
+        DaylightSavingMode::Hpxml,
+    ))
+    .expect("the run outside the numeric weather window builds");
+    outside.step().expect("the run steps");
+    assert_eq!(
+        outside.latest_env().dst_offset_secs,
+        0,
+        "June 3 is outside 6/1..6/2 but inside the US default, so this proves \
+         the weather window rather than the default supplied the rule"
+    );
+}
+
+/// The off mode takes precedence over the HPXML declaration and never needs
+/// the unsupported weather fallback that the default mode must reject.
+#[test]
+fn daylight_saving_off_bypasses_an_unresolvable_weather_rule() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let hpxml = hpxml_without_dst_dates(&dir);
+    let weather = weather_with_named_dst_rule(&dir);
+    let mut dwelling = Dwelling::from_config(cz4a_config_paths(
+        hpxml,
+        weather,
+        "2024-06-01T00:00:00-07:00",
+        DaylightSavingMode::Off,
+    ))
+    .expect("off mode does not resolve the weather fallback");
 
     dwelling.step().expect("the run steps");
+    assert_eq!(dwelling.latest_env().dst_offset_secs, 0);
+}
+
+/// A generated partial-year table covers the final civil read through the real
+/// dwelling path instead of wrapping that read to January.
+#[test]
+fn generated_schedule_tail_covers_the_final_dst_step() {
+    let start = "2024-06-01T00:00:00-07:00";
+    let mut observing_config = cz4a_config(start, DaylightSavingMode::Hpxml);
+    observing_config.schedule = None;
+    observing_config.settings.sim_config.schedule_diversity = hares_input::ScheduleDiversity::Off;
+    let mut standard_config = cz4a_config(start, DaylightSavingMode::Off);
+    standard_config.schedule = None;
+    standard_config.settings.sim_config.schedule_diversity = hares_input::ScheduleDiversity::Off;
+    let mut observing =
+        Dwelling::from_config(observing_config).expect("the generated DST dwelling builds");
+    let mut standard =
+        Dwelling::from_config(standard_config).expect("the generated standard dwelling builds");
+    let mut observing_rows = Vec::new();
+    let mut standard_rows = Vec::new();
+
+    for _ in 0..24 {
+        observing.step().expect("the observing run steps");
+        standard.step().expect("the standard run steps");
+        observing_rows.push(observing.latest_env().schedule_row.expect("row"));
+        standard_rows.push(standard.latest_env().schedule_row.expect("row"));
+    }
+
+    assert_eq!(observing_rows[0], standard_rows[0] + 1);
+    assert_eq!(standard_rows[23], 151 * 24 + 23);
     assert_eq!(
-        dwelling.latest_env().dst_offset_secs,
-        3600,
-        "a June run inside the weather header's 3/12..11/5 window observes DST"
+        observing_rows[23],
+        152 * 24,
+        "the final standard step at June 1 23:00 reads civil June 2 00:00, \
+         whose tail row must exist rather than wrapping to row zero"
+    );
+
+    let mut reference_config = cz4a_config("2024-06-02T00:00:00-07:00", DaylightSavingMode::Off);
+    reference_config.schedule = None;
+    // Diversity is span-dependent, so disable it to compare the same calendar
+    // row's deterministic values across the one-day and 24-hour runs.
+    reference_config.settings.sim_config.schedule_diversity = hares_input::ScheduleDiversity::Off;
+    reference_config.settings.sim_config.duration = Duration::hours(1);
+    let mut reference =
+        Dwelling::from_config(reference_config).expect("the June 2 reference dwelling builds");
+    reference.step().expect("the reference run steps");
+    let observing_payload = schedule_payload(observing.latest_env());
+    let reference_payload = schedule_payload(reference.latest_env());
+    // The first 11 columns are the generated annual profiles. Later columns
+    // are injected equipment sources with independent stochastic state.
+    assert_eq!(
+        observing_payload[..11],
+        reference_payload[..11],
+        "the tail row must carry June 2's generated values, not January's"
+    );
+}
+
+/// Rebuilding for a checkpoint restore carries the fixed-date rule into the
+/// environment as well as the clock, so post-restore rows match the continuous
+/// run across civil midnight.
+#[test]
+fn checkpoint_resume_keeps_fixed_date_dst_rule_and_schedule_rows() {
+    let mut config = cz4a_config("2024-03-12T22:00:00-07:00", DaylightSavingMode::Hpxml);
+    config.settings.sim_config.duration = Duration::hours(4);
+    let mut continuous = Dwelling::from_config(config.clone()).expect("continuous dwelling");
+    let continuous_steps: Vec<_> = (0..4)
+        .map(|_| {
+            continuous.step().expect("continuous step");
+            let env = continuous.latest_env();
+            (env.dst_offset_secs, env.schedule_row, schedule_payload(env))
+        })
+        .collect();
+
+    let mut interrupted = Dwelling::from_config(config.clone()).expect("interrupted dwelling");
+    interrupted.step().expect("pre-checkpoint step");
+    let checkpoint = interrupted.save_checkpoint().expect("checkpoint saves");
+    let mut resumed = Dwelling::from_config(config).expect("restore target dwelling");
+    resumed
+        .load_checkpoint(checkpoint)
+        .expect("checkpoint loads");
+
+    for expected in continuous_steps.iter().skip(1) {
+        resumed.step().expect("post-restore step");
+        let env = resumed.latest_env();
+        let actual = (env.dst_offset_secs, env.schedule_row, schedule_payload(env));
+        assert_eq!(&actual, expected);
+    }
+}
+
+/// Build the same generated calendar row under a standard-time reference run.
+/// The seed and building identity match the IANA run, so its diversified
+/// profiles must survive any tail regeneration.
+fn generated_april1_reference_payload(seed: u64) -> Vec<f64> {
+    let mut config = cz4a_config("2024-04-01T01:00:00Z", DaylightSavingMode::Off);
+    config.schedule = None;
+    config.settings.sim_config.duration = Duration::hours(1);
+    config.settings.sim_config.master_seed = seed;
+    config.settings.sim_config.schedule_diversity = hares_input::ScheduleDiversity::On;
+    config.settings.sim_config.site_location.utc_offset_h = Some(0.0);
+    let mut dwelling = Dwelling::from_config(config).expect("the reference dwelling builds");
+    dwelling.step().expect("the reference run steps");
+    schedule_payload(dwelling.latest_env())
+}
+
+/// An explicit IANA rule can move the final generated-schedule read by more
+/// than the fixed HPXML rule's one hour; the table must still cover that read.
+#[test]
+fn generated_schedule_tail_covers_a_two_hour_iana_offset() {
+    let mut config = cz4a_config("2024-03-31T00:00:00Z", DaylightSavingMode::Hpxml);
+    config.schedule = None;
+    config.settings.sim_config.schedule_diversity = hares_input::ScheduleDiversity::On;
+    config.settings.sim_config.civil_timezone = Some("Antarctica/Troll".to_string());
+    config.settings.sim_config.site_location.utc_offset_h = Some(0.0);
+    let mut dwelling = Dwelling::from_config(config.clone()).expect("the IANA dwelling builds");
+
+    for _ in 0..24 {
+        dwelling.step().expect("the IANA run steps");
+    }
+
+    assert_eq!(dwelling.latest_env().dst_offset_secs, 7200);
+    let civil = dwelling.latest_env().civil_time();
+    let expected_row = (hares_types::schedule_day_ordinal(&civil) as usize - 1) * 24 + 1;
+    assert_eq!(
+        dwelling.latest_env().schedule_row,
+        Some(expected_row),
+        "March 31 23:00 standard time is April 1 01:00 in this zone; \
+         the final read must not wrap to January"
+    );
+    let expected_payload = generated_april1_reference_payload(0);
+    assert_eq!(
+        schedule_payload(dwelling.latest_env())[..11],
+        expected_payload[..11],
+        "tail regeneration must retain the diversified profile values"
+    );
+
+    let blueprint =
+        hares_core::DwellingBlueprint::from_config(config).expect("the seeded blueprint builds");
+    let mut seeded = blueprint
+        .build_with_seed(7)
+        .expect("the seeded dwelling builds");
+    for _ in 0..24 {
+        seeded.step().expect("the seeded run steps");
+    }
+    assert_eq!(
+        seeded.latest_env().schedule_row,
+        Some(expected_row),
+        "seeded regeneration must preserve the IANA coverage tail"
+    );
+    let expected_seeded_payload = generated_april1_reference_payload(7);
+    assert_eq!(
+        schedule_payload(seeded.latest_env())[..11],
+        expected_seeded_payload[..11],
+        "seeded tail regeneration must retain the new seed's diversified values"
     );
 }
