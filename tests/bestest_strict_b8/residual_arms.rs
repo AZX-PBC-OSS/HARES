@@ -68,6 +68,7 @@ const T_REF_K: f64 = 293.15;
 ///   `(0, 0, 73.2550654238394, -11.946045786503719)`.
 /// - 900FF: `(0, 0, 45.52845274667295, 2.3798816266459015)` ->
 ///   `(0, 0, 46.998742894712514, 2.764613023165971)`.
+///
 /// The windowless 195 and 395 controls are bitwise unchanged.
 fn pinned_control(case_id: &str) -> (f64, f64, f64, f64) {
     match case_id {
