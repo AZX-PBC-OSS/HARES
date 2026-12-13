@@ -264,6 +264,26 @@ impl Dwelling {
         self.latest_env.grid.island_bus_voltage_pu = cp.electrical.grid.island_bus_voltage_pu;
         self.latest_env.grid.main_energized_fraction = cp.electrical.grid.main_energized_fraction;
         self.latest_env.grid.sub_buses = cp.electrical.grid.sub_buses.clone();
+        // `voltage_pu` is a run input, not checkpoint state, but the
+        // between-steps outage view must agree with the checkpointed step:
+        // `grid_outage()` and the next step's `prior_step_outage` capture
+        // both read it. Restoring a mid-outage checkpoint after a caller's
+        // `set_grid_voltage(0.0)` leaves it at 0.0 (the override is applied
+        // by `environment_with_checkpoint_zones`); restoring a utility-up
+        // checkpoint onto a dwelling that already applied an outage override
+        // clears the stale outage so the next step re-enters it cleanly. The
+        // declared service voltage is the non-outage fallback, never a
+        // non-default donor override.
+        if cp.electrical.grid.was_utility_outage() {
+            self.latest_env.grid.voltage_pu = 0.0;
+        } else if self.latest_env.grid.voltage_pu == 0.0 {
+            let service_voltage_pu = self.sim_config.grid.voltage_pu;
+            self.latest_env.grid.voltage_pu = if service_voltage_pu == 0.0 {
+                1.0
+            } else {
+                service_voltage_pu
+            };
+        }
         self.apply_building_state(&cp)?;
         self.clock.current_step = cp.timestep_index;
         let mut restored_rng = ChaCha8Rng::from_seed(cp.rng_state);

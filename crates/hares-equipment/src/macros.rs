@@ -126,8 +126,12 @@ macro_rules! delegate_equipment {
                 self.$inner.is_island_source_capable()
             }
 
-            fn available_island_discharge_w(&self, dt: std::time::Duration) -> Option<f64> {
-                self.$inner.available_island_discharge_w(dt)
+            fn available_island_discharge_w(
+                &self,
+                env: &hares_types::EnvironmentState,
+                dt: std::time::Duration,
+            ) -> Option<f64> {
+                self.$inner.available_island_discharge_w(env, dt)
             }
 
             fn supports_bidirectional_power(&self) -> bool {

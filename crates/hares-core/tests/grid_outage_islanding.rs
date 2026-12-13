@@ -573,8 +573,10 @@ fn checkpoint_restores_the_island_imbalance_between_steps() {
 
     let mut restored = build_dwelling_with_base_load("island-checkpoint-target");
     add_battery_with_discharge_limit(&mut restored, 0.6, 0.5);
-    // The driving scenario re-applies the run's grid override after the
-    // restore: the override is run configuration, not checkpoint state.
+    // The driving scenario applies the run's grid override before the
+    // restore: the override is run configuration, not checkpoint state, and
+    // `load_checkpoint` reconciles the between-steps outage view with the
+    // checkpointed step.
     restored
         .set_grid_voltage(0.0)
         .expect("the override is in contract");

@@ -1024,7 +1024,7 @@ fn dead_main_does_not_contaminate_live_sub_bus_island() {
 /// totals sum the components without cancellation.
 #[test]
 fn disjoint_live_components_do_not_cancel() {
-    let mut dwelling = empty_dwelling("disjoint-islands");
+    let mut dwelling = empty_dwelling_with_report("disjoint-islands", 0);
     // BusId(1): a 600 W load behind a 100 W battery, a 500 W shortfall.
     add_load(&mut dwelling, "SubLoad1", 600.0, BusId(1));
     add_battery(
@@ -1075,6 +1075,38 @@ fn disjoint_live_components_do_not_cancel() {
         (telem.island_excess_w - 300.0).abs() < 10.0,
         "the long island reports 300 W excess (uncancelled), got {} W",
         telem.island_excess_w
+    );
+
+    // The recorded per-component columns must carry the same uncancelled
+    // values: the short island's unserved power and the long island's
+    // excess power, each zero on the non-matching column.
+    let result = dwelling.finish().expect("finish");
+    let batches = result.reports[0].batches();
+    let batch = arrow::compute::concat_batches(&batches[0].schema(), batches).expect("concat");
+    let component1_unserved = recorded_column(&batch, "Island Component 1 Unserved Power (W)");
+    let component1_excess = recorded_column(&batch, "Island Component 1 Excess Power (W)");
+    let component2_unserved = recorded_column(&batch, "Island Component 2 Unserved Power (W)");
+    let component2_excess = recorded_column(&batch, "Island Component 2 Excess Power (W)");
+    let island_step = component1_unserved.len() - 1;
+    assert!(
+        (component1_unserved[island_step] - 500.0).abs() < 10.0,
+        "the short island records its 500 W unserved, got {} W",
+        component1_unserved[island_step]
+    );
+    assert!(
+        component1_excess[island_step].abs() < 10.0,
+        "the short island records no excess, got {} W",
+        component1_excess[island_step]
+    );
+    assert!(
+        component2_unserved[island_step].abs() < 10.0,
+        "the long island records no unserved power, got {} W",
+        component2_unserved[island_step]
+    );
+    assert!(
+        (component2_excess[island_step] - 300.0).abs() < 10.0,
+        "the long island records its 300 W excess, got {} W",
+        component2_excess[island_step]
     );
 }
 
@@ -1517,6 +1549,87 @@ fn bidirectional_ev_on_sub_bus_is_rejected_but_a_plain_load_is_allowed() {
     dwelling
         .add_equipment(Box::new(ev))
         .expect("an ordinary EV load on a sub-bus must be accepted");
+}
+
+/// A V2L-only EV or an unscoped whole-home battery wired to a non-main
+/// sub-bus must be rejected with a clear placement error naming the
+/// equipment and bus, not a misleading topology-cycle diagnosis.
+#[test]
+fn unscoped_whole_home_sources_on_sub_bus_fail_with_placement_error_not_cycle() {
+    let mut dwelling = empty_dwelling("non-main-v2l-ev");
+    add_load(&mut dwelling, "SubLoad", 500.0, BusId(1));
+
+    let env = dwelling.latest_env().clone();
+    let v2l_cfg = hares_equipment::EvConfig {
+        equipment_id: None,
+        capacity_j: 8.0 * 3.6e6,
+        charging_level: None,
+        max_charging_power_w: 11_500.0,
+        charging_efficiency: None,
+        l1_current_a: None,
+        l1_voltage_v: None,
+        soc_max: None,
+        initial_soc: Some(0.6),
+        battery_temp_c: Some(20.0),
+        min_charge_temp_c: None,
+        full_power_temp_c: None,
+        heater_power_w: Some(0.0),
+        heater_threshold_c: None,
+        thermal_mass_j_per_k: None,
+        ua_w_per_k: None,
+        n_series: None,
+        n_parallel: None,
+        cell_resistance_ohm: None,
+        v2l_enabled: Some(true),
+        v2l_soc_reserve: None,
+        v2l_max_discharge_w: Some(3600.0),
+        v2g_enabled: Some(false),
+        v2g_soc_reserve: None,
+        v2g_max_discharge_w: None,
+        chemistry: None,
+        fuel_economy_j_per_m: None,
+        ready_soc: None,
+        charging_strategy: None,
+        plug_in_policy: None,
+        power_limit_w: None,
+        initial_connection_state: None,
+        driver_mode: None,
+        power_factor: None,
+        charger_capacity_va: None,
+        cc_cv_transition_soc: None,
+        charging_priority: None,
+        discharge_respects_deadline: true,
+        der_1547: None,
+    };
+    let mut ev_config =
+        EquipmentConfig::from_typed("V2lEv".to_string(), "EV".to_string(), v2l_cfg).unwrap();
+    ev_config.electrical_bus_id = BusId(1);
+    let mut ev = hares_equipment::ev::Ev::new(ev_config.clone());
+    ev.init(&ev_config, &env).expect("init V2L EV");
+    let ev_err = dwelling
+        .add_equipment(Box::new(ev))
+        .expect_err("a V2L-only EV on a sub-bus must be rejected");
+    let ev_msg = ev_err.to_string();
+    assert!(
+        ev_msg.contains("V2lEv") && ev_msg.contains('1') && !ev_msg.contains("cycle"),
+        "a V2L-only EV on a sub-bus must fail with a placement error, not a cycle error: {ev_msg}"
+    );
+
+    let bat_cfg = battery_config(None, 5000.0, 0.6, None);
+    let mut bat_config =
+        EquipmentConfig::from_typed("UnscopedSubBat".to_string(), "Battery".to_string(), bat_cfg)
+            .unwrap();
+    bat_config.electrical_bus_id = BusId(1);
+    let mut bat = Battery::new(bat_config.clone());
+    bat.init(&bat_config, &env).expect("init unscoped battery");
+    let bat_err = dwelling
+        .add_equipment(Box::new(bat))
+        .expect_err("an unscoped whole-home battery on a sub-bus must be rejected");
+    let bat_msg = bat_err.to_string();
+    assert!(
+        bat_msg.contains("UnscopedSubBat") && bat_msg.contains('1') && !bat_msg.contains("cycle"),
+        "an unscoped battery on a sub-bus must fail with a placement error, not a cycle error: {bat_msg}"
+    );
 }
 
 /// An automatically controlled battery on a sub-bus is rejected: there is
@@ -2336,6 +2449,193 @@ fn bypass_recharge_yields_to_bounded_upstream_headroom() {
     );
 }
 
+/// In a nested bypass chain (`WholeHome` -> `UpsA` -> `UpsB`), `UpsA` is
+/// passing through on the outage step and will not discharge its pack. The
+/// upstream-capability bound for `UpsB`'s recharge must exclude `UpsA` so
+/// `UpsB` yields to the real 1500 W upstream source and does not fabricate
+/// stored energy or shed island load.
+#[test]
+fn nested_bypass_recharge_excludes_passing_through_upstream_ups() {
+    let mut dwelling = empty_dwelling("nested-bypass-headroom");
+    add_battery(
+        &mut dwelling,
+        "WholeHome",
+        BusId::MAIN,
+        None,
+        1500.0,
+        0.9,
+        None,
+    );
+    add_load(&mut dwelling, "Load2", 100.0, BusId(2));
+    add_bypass_battery(
+        &mut dwelling,
+        "UpsA",
+        BusId::MAIN,
+        vec![BusId(1)],
+        0.5,
+        None,
+        Some(0.0),
+    );
+    add_bypass_battery(
+        &mut dwelling,
+        "UpsB",
+        BusId(1),
+        vec![BusId(2)],
+        0.4,
+        None,
+        Some(5000.0),
+    );
+
+    form_upstream_island(&mut dwelling);
+
+    let soc_before = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "UpsB")
+        .and_then(|eq| eq.telemetry().get("soc"))
+        .expect("UpsB soc");
+    let capacity_derate = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "UpsB")
+        .and_then(|eq| eq.telemetry().get("capacity_derate"))
+        .expect("UpsB capacity derate");
+    dwelling.step().expect("recharge step");
+    let soc_after = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "UpsB")
+        .and_then(|eq| eq.telemetry().get("soc"))
+        .expect("UpsB soc");
+    let ups_b_w = equipment_active_power_w(&dwelling, "UpsB");
+    let telem = dwelling.telemetry().expect("telemetry");
+    // SOC integrates against the temperature-derated capacity, so the cell
+    // energy the pack actually absorbed is the SOC delta times the effective
+    // capacity, not the nominal nameplate.
+    let effective_capacity_j = 10.0 * 3.6e6 * capacity_derate;
+    let stored_gain_j = (soc_after - soc_before) * effective_capacity_j;
+
+    assert!(
+        ups_b_w <= 1400.0 + 1.0,
+        "downstream UPS recharge must not exceed the real 1500 W upstream source \
+         minus the 100 W load, got {ups_b_w} W"
+    );
+    assert!(
+        telem.island_unserved_w.abs() < 1.0,
+        "bounded nested recharge must not shed island load, got {} W unserved",
+        telem.island_unserved_w
+    );
+    assert!(
+        stored_gain_j <= 1400.0 * 60.0 + 1.0,
+        "downstream UPS stored energy gain ({stored_gain_j} J) must not exceed \
+         real upstream headroom over the 60 s step"
+    );
+}
+
+/// An upstream bypass UPS whose input is dead is itself the island source,
+/// not a pass-through load. Its real discharge capability must remain
+/// available to a downstream UPS's recharge.
+#[test]
+fn nested_bypass_recharge_counts_islanding_upstream_ups() {
+    let mut dwelling = empty_dwelling("nested-bypass-islanding-source");
+    add_load(&mut dwelling, "Load2", 100.0, BusId(2));
+    add_bypass_battery(
+        &mut dwelling,
+        "UpsA",
+        BusId::MAIN,
+        vec![BusId(1)],
+        0.9,
+        None,
+        Some(0.0),
+    );
+    add_bypass_battery(
+        &mut dwelling,
+        "UpsB",
+        BusId(1),
+        vec![BusId(2)],
+        0.4,
+        None,
+        Some(5000.0),
+    );
+
+    form_upstream_island(&mut dwelling);
+
+    let ups_a_w = equipment_active_power_w(&dwelling, "UpsA");
+    let ups_b_w = equipment_active_power_w(&dwelling, "UpsB");
+    assert!(
+        ups_a_w < -4800.0,
+        "the islanding upstream UPS must supply the downstream recharge, got {ups_a_w} W"
+    );
+    assert!(
+        ups_b_w > 4800.0,
+        "the downstream UPS may recharge from the real 5000 W upstream pack, got {ups_b_w} W"
+    );
+    let telem = dwelling.telemetry().expect("telemetry");
+    assert!(
+        telem.island_unserved_w.abs() < 1.0,
+        "the islanding upstream pack must cover the recharge and load, got {} W unserved",
+        telem.island_unserved_w
+    );
+}
+
+/// Parallel bypass UPSes passing through the same upstream island cannot
+/// donate their idle packs to one another's recharge headroom. The first
+/// UPS may use the real source's remaining 1400 W; its sibling must then
+/// wait rather than overloading the island.
+#[test]
+fn parallel_bypass_recharge_excludes_passing_through_sibling_ups() {
+    let mut dwelling = empty_dwelling("parallel-bypass-headroom");
+    add_battery(
+        &mut dwelling,
+        "WholeHome",
+        BusId::MAIN,
+        None,
+        1500.0,
+        0.9,
+        None,
+    );
+    add_load(&mut dwelling, "Load1", 50.0, BusId(1));
+    add_load(&mut dwelling, "Load2", 50.0, BusId(2));
+    add_bypass_battery(
+        &mut dwelling,
+        "UpsA",
+        BusId::MAIN,
+        vec![BusId(1)],
+        0.5,
+        None,
+        Some(5000.0),
+    );
+    add_bypass_battery(
+        &mut dwelling,
+        "UpsB",
+        BusId::MAIN,
+        vec![BusId(2)],
+        0.4,
+        None,
+        Some(5000.0),
+    );
+
+    form_upstream_island(&mut dwelling);
+    dwelling.step().expect("recharge step");
+
+    let ups_a_w = equipment_active_power_w(&dwelling, "UpsA");
+    let ups_b_w = equipment_active_power_w(&dwelling, "UpsB");
+    assert!(
+        (ups_a_w - 1400.0).abs() < 1.0,
+        "the first UPS may use the real 1500 W source minus the 100 W load, got {ups_a_w} W"
+    );
+    assert!(
+        ups_b_w.abs() < 1.0,
+        "the sibling UPS must wait once the real upstream headroom is committed, got {ups_b_w} W"
+    );
+    let telem = dwelling.telemetry().expect("telemetry");
+    assert!(
+        telem.island_unserved_w.abs() < 1.0,
+        "parallel UPS recharge must not shed island load, got {} W unserved",
+        telem.island_unserved_w
+    );
+}
+
 #[test]
 fn immediate_hybrid_upstream_uses_scaled_solar_for_bypass_recharge() {
     let mut dwelling = empty_dwelling("immediate-hybrid-upstream-recharge");
@@ -3064,5 +3364,198 @@ fn nested_bypass_chain_keeps_every_bus_addressable() {
     assert!(
         env.grid.bus_energized(BusId(1)),
         "the bypass-fed bus stays addressable and energized"
+    );
+}
+
+/// A bypass UPS whose AC input is a live isolated sub-bus (while MAIN is
+/// unbacked and dead) must keep its downstream bus isolated from MAIN and
+/// energized through pass-through, delivering the full downstream load with
+/// zero unserved power.
+#[test]
+fn bypass_ups_on_isolated_sub_bus_keeps_downstream_bus_energized() {
+    let mut dwelling = empty_dwelling("bypass-on-isolated-sub-bus");
+    add_load(&mut dwelling, "Load1", 500.0, BusId(1));
+    add_load(&mut dwelling, "Load2", 500.0, BusId(2));
+    add_battery(
+        &mut dwelling,
+        "Bus1Battery",
+        BusId(1),
+        Some(vec![BusId(1)]),
+        5000.0,
+        0.6,
+        None,
+    );
+    add_bypass_battery(
+        &mut dwelling,
+        "Ups",
+        BusId(1),
+        vec![BusId(2)],
+        0.6,
+        None,
+        Some(0.0),
+    );
+
+    form_upstream_island(&mut dwelling);
+
+    let env = dwelling.latest_env();
+    let sub2 = env.grid.sub_bus(BusId(2)).copied().expect("bus 2 state");
+    assert!(
+        sub2.isolated_from_main,
+        "bus 2 is coupled to isolated bus 1, not dead MAIN: {sub2:?}"
+    );
+    assert!(
+        env.grid.bus_energized(BusId(2)),
+        "bus 2 must stay energized while bus 1 is live; state={sub2:?}, voltage={}",
+        env.grid.bus_voltage_pu(BusId(2))
+    );
+    assert!(
+        (env.grid.bus_voltage_pu(BusId(2)) - 1.0).abs() < 1e-9,
+        "bus 2 must publish nominal island voltage, got {}",
+        env.grid.bus_voltage_pu(BusId(2))
+    );
+    let telem = dwelling.telemetry().expect("telemetry");
+    let load2_idx = telem
+        .equipment_names
+        .iter()
+        .position(|n| n == "Load2")
+        .expect("Load2 in telemetry");
+    assert!(
+        (telem.equipment_power_w[load2_idx] - 500.0).abs() < 1.0,
+        "Load2 must be served through the live pass-through, got {} W",
+        telem.equipment_power_w[load2_idx]
+    );
+    assert!(
+        telem.island_unserved_w.abs() < 1.0,
+        "the 5000 W upstream battery must cover both 500 W loads with zero unserved, got {} W",
+        telem.island_unserved_w
+    );
+}
+
+/// An immediate upstream island's transfer fraction passes through a nested
+/// bypass even when that downstream UPS uses StepLag. The downstream bus is
+/// isolated from dead MAIN and serves exactly the same fraction as its input.
+#[test]
+fn nested_bypass_propagates_immediate_transfer_from_isolated_input() {
+    let mut dwelling = empty_dwelling("nested-bypass-immediate-transfer");
+    add_load(&mut dwelling, "Load1", 500.0, BusId(1));
+    add_load(&mut dwelling, "Load2", 500.0, BusId(2));
+    add_battery_with_island_transfer(
+        &mut dwelling,
+        "Bus1Battery",
+        BusId(1),
+        Some(vec![BusId(1)]),
+        5000.0,
+        0.6,
+        None,
+        IslandTransfer::immediate(20.0).expect("valid transfer"),
+    );
+    add_bypass_battery(
+        &mut dwelling,
+        "Ups",
+        BusId(1),
+        vec![BusId(2)],
+        0.6,
+        None,
+        Some(0.0),
+    );
+
+    dwelling.step().expect("utility up");
+    dwelling.set_grid_voltage(0.0).expect("outage");
+    dwelling.step().expect("immediate transfer step");
+
+    let expected_fraction = 1.0 - 20.0 / 60_000.0;
+    let env = dwelling.latest_env();
+    let input = env.grid.sub_bus(BusId(1)).expect("bus 1 state");
+    let output = env.grid.sub_bus(BusId(2)).expect("bus 2 state");
+    assert!(input.isolated_from_main && output.isolated_from_main);
+    assert!((input.energized_fraction - expected_fraction).abs() < 1e-12);
+    assert!(
+        (output.energized_fraction - expected_fraction).abs() < 1e-12,
+        "the output must inherit the isolated input's transfer fraction, got {output:?}"
+    );
+    assert!(env.grid.bus_energized(BusId(2)));
+    assert!((env.grid.bus_voltage_pu(BusId(2)) - 1.0).abs() < 1e-12);
+
+    let telem = dwelling.telemetry().expect("telemetry");
+    let load2_idx = telem
+        .equipment_names
+        .iter()
+        .position(|n| n == "Load2")
+        .expect("Load2 in telemetry");
+    assert!(
+        (telem.equipment_power_w[load2_idx] - 500.0 * expected_fraction).abs() < 1e-6,
+        "Load2 must be served for the inherited fraction, got {} W",
+        telem.equipment_power_w[load2_idx]
+    );
+    assert!(
+        (telem.switchover_unserved_energy_j - 20.0).abs() < 1e-6,
+        "two 500 W loads interrupted for 20 ms each book 10 J, got {} J",
+        telem.switchover_unserved_energy_j
+    );
+    assert!(telem.island_unserved_w.abs() < 1e-6);
+
+    dwelling.step().expect("formed island step");
+    assert_eq!(
+        dwelling.latest_env().grid.bus_energized_fraction(BusId(2)),
+        1.0
+    );
+    assert!((delivered_load_w(&dwelling, "Load2") - 500.0).abs() < 1e-6);
+}
+
+/// Descending-id variant of `bypass_ups_on_isolated_sub_bus_keeps_downstream_bus_energized`:
+/// `Bus2Battery` islands `BusId(2)` while `Ups` passes `BusId(2)` through to
+/// `BusId(1)` with MAIN dead.
+#[test]
+fn nested_bypass_descending_bus_ids_keeps_downstream_bus_energized() {
+    let mut dwelling = empty_dwelling("nested-bypass-descending-outage");
+    add_load(&mut dwelling, "Load1", 500.0, BusId(1));
+    add_load(&mut dwelling, "Load2", 500.0, BusId(2));
+    add_battery(
+        &mut dwelling,
+        "Bus2Battery",
+        BusId(2),
+        Some(vec![BusId(2)]),
+        5000.0,
+        0.6,
+        None,
+    );
+    add_bypass_battery(
+        &mut dwelling,
+        "Ups",
+        BusId(2),
+        vec![BusId(1)],
+        0.6,
+        None,
+        Some(0.0),
+    );
+
+    form_upstream_island(&mut dwelling);
+
+    let env = dwelling.latest_env();
+    let sub1 = env.grid.sub_bus(BusId(1)).copied().expect("bus 1 state");
+    assert!(
+        sub1.isolated_from_main,
+        "bus 1 is coupled to isolated bus 2, not dead MAIN: {sub1:?}"
+    );
+    assert!(
+        env.grid.bus_energized(BusId(1)),
+        "bus 1 must stay energized while bus 2 is live; state={sub1:?}, voltage={}",
+        env.grid.bus_voltage_pu(BusId(1))
+    );
+    let telem = dwelling.telemetry().expect("telemetry");
+    let load1_idx = telem
+        .equipment_names
+        .iter()
+        .position(|n| n == "Load1")
+        .expect("Load1 in telemetry");
+    assert!(
+        (telem.equipment_power_w[load1_idx] - 500.0).abs() < 1.0,
+        "Load1 must be served through the live pass-through, got {} W",
+        telem.equipment_power_w[load1_idx]
+    );
+    assert!(
+        telem.island_unserved_w.abs() < 1.0,
+        "the 5000 W upstream battery must cover both 500 W loads with zero unserved, got {} W",
+        telem.island_unserved_w
     );
 }

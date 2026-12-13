@@ -222,7 +222,7 @@ impl Equipment for ProtocolBridge {
 
     fn init(&mut self, config: &EquipmentConfig, _env: &EnvironmentState) -> crate::Result<()> {
         self.init_typed(config)?;
-        crate::config::stamp_electrical_bus(&mut self.ports, config.electrical_bus_id);
+        crate::config::stamp_electrical_bus(&mut self.ports, config)?;
         Ok(())
     }
 
@@ -551,6 +551,21 @@ mod tests {
         assert!(
             result.is_err(),
             "init without typed config must propagate require_typed error, not silently fall back"
+        );
+    }
+
+    #[test]
+    fn init_with_non_main_electrical_bus_fails_closed() {
+        let mut config = minimal_config();
+        config.electrical_bus_id = hares_types::BusId(1);
+        let mut bridge = ProtocolBridge::new(config.clone());
+        let env = empty_env();
+        let err = bridge
+            .init(&config, &env)
+            .expect_err("a protocol bridge has no electrical port and must reject a non-main bus");
+        assert!(
+            err.to_string().contains("test-bridge"),
+            "the error names the equipment: {err}"
         );
     }
 

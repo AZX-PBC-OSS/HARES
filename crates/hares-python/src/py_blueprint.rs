@@ -416,7 +416,9 @@ fn py_any_to_equipment_spec(obj: &Bound<'_, PyAny>) -> PyResult<hares_input::Equ
     } else if let Ok(wh) = obj.extract::<PyRef<'_, PyTanklessWaterHeater>>() {
         tankless_wh_spec_from_py(&wh)?
     } else if let Ok(it) = obj.extract::<PyRef<'_, PyIndirectTank>>() {
-        indirect_tank_spec_from_py(&it)?
+        // An indirect tank has no electrical port: its spec carries no bus,
+        // so the uniform electrical_bus_id read below does not apply.
+        return indirect_tank_spec_from_py(&it);
     } else {
         return Err(PyValueError::new_err(
             "equipment must be a typed HVAC or water heater config object",

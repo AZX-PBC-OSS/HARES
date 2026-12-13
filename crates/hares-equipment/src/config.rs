@@ -504,20 +504,40 @@ pub struct EquipmentConfig {
     test_extras: HashMap<String, ConfigValue>,
 }
 
-/// Stamp `bus_id` onto every electrical port declaration in `ports`.
+/// Stamp the configured electrical bus onto every electrical port declaration
+/// in `ports`.
 ///
 /// Equipment call this from `init` after they build their inherent ports so
 /// the configured input declaration carries the configured bus. A scoped
 /// source adds any distinct output declarations after this stamp.
 /// [`crate::Equipment::electrical_bus_id`] reads the first electrical
-/// declaration as that input. Inert when `ports` carries no electrical
-/// declaration.
-pub(crate) fn stamp_electrical_bus(ports: &mut [hares_types::PortDeclaration], bus_id: BusId) {
+/// declaration as that input.
+///
+/// Fails closed when the equipment declares no electrical port but is wired
+/// to a non-main bus: the assignment would otherwise be silently discarded,
+/// hiding a misconfiguration on an equipment type that has no electrical
+/// connection (an indirect tank, a protocol bridge). A main-bus assignment
+/// on portless equipment is a no-op and accepted.
+pub(crate) fn stamp_electrical_bus(
+    ports: &mut [hares_types::PortDeclaration],
+    config: &EquipmentConfig,
+) -> crate::Result<()> {
+    let bus_id = config.electrical_bus_id;
+    let mut stamped = false;
     for decl in ports.iter_mut() {
         if decl.port_type == hares_types::PortType::Electrical {
             decl.electrical_bus_id = if bus_id.is_main() { None } else { Some(bus_id) };
+            stamped = true;
         }
     }
+    if !stamped && !bus_id.is_main() {
+        return Err(HaresError::Equipment(format!(
+            "equipment '{}' has no electrical port and cannot be placed on sub-bus {bus_id}: \
+             remove the electrical_bus_id assignment or declare an electrical port",
+            config.name,
+        )));
+    }
+    Ok(())
 }
 
 impl EquipmentConfig {

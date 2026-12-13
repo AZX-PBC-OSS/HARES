@@ -1311,7 +1311,7 @@ impl Equipment for Generator {
 
     fn init(&mut self, config: &EquipmentConfig, _env: &EnvironmentState) -> crate::Result<()> {
         self.init_typed(config)?;
-        crate::config::stamp_electrical_bus(&mut self.ports, config.electrical_bus_id);
+        crate::config::stamp_electrical_bus(&mut self.ports, config)?;
         Ok(())
     }
 
@@ -1341,9 +1341,15 @@ impl Equipment for Generator {
         self.rated_power_w > 0.0 && self.grid_forming
     }
 
-    fn available_island_discharge_w(&self, dt: std::time::Duration) -> Option<f64> {
+    fn available_island_discharge_w(
+        &self,
+        _env: &EnvironmentState,
+        dt: std::time::Duration,
+    ) -> Option<f64> {
         // A self-consumption generator follows the island net, but this
         // step's ramp and parasitic load narrow the AC power it can deliver.
+        // A generator has no bypass mode, so the environment does not
+        // change its capability.
         if !self.island_source_available()
             || !self.self_consumption_enabled
             || self.power_setpoint_w.is_some()
@@ -5335,10 +5341,11 @@ mod tests {
     #[test]
     fn island_discharge_capability_requires_load_following_control() {
         let config = gen_config(&[(KEY_DELTA_W_PER_S, 100000.0.into())]);
+        let env = base_env();
         let mut generator = Generator::new(config.clone(), GeneratorKind::GasGenerator);
-        generator.init(&config, &base_env()).unwrap();
+        generator.init(&config, &env).unwrap();
         assert_eq!(
-            generator.available_island_discharge_w(Duration::from_secs(60)),
+            generator.available_island_discharge_w(&env, Duration::from_secs(60)),
             Some(10000.0)
         );
 
@@ -5351,7 +5358,7 @@ mod tests {
             })
             .expect("explicit generator setpoint");
         assert_eq!(
-            generator.available_island_discharge_w(Duration::from_secs(60)),
+            generator.available_island_discharge_w(&env, Duration::from_secs(60)),
             None,
             "a fixed setpoint cannot follow a downstream recharge"
         );
@@ -5360,7 +5367,7 @@ mod tests {
             .apply_control(&ControlSignal::ModeOverrideRelease)
             .expect("release the fixed setpoint");
         assert_eq!(
-            generator.available_island_discharge_w(Duration::from_secs(60)),
+            generator.available_island_discharge_w(&env, Duration::from_secs(60)),
             Some(10000.0),
             "releasing the command restores load-following capability"
         );

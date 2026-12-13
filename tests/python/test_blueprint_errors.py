@@ -434,6 +434,14 @@ def test_missing_tank_volume_indirect_tank_raises():
         IndirectTank("NoVol", autosize=False, zone_id=1)
 
 
+def test_indirect_tank_rejects_electrical_bus_id():
+    tank = IndirectTank("PlainTank", zone_id=1)
+    assert not hasattr(tank, "electrical_bus_id")
+    bad_kwargs: dict[str, object] = {"zone_id": 1, "electrical_bus_id": 1}
+    with pytest.raises(TypeError, match="electrical_bus_id"):
+        IndirectTank("NoBus", **bad_kwargs)  # pyright: ignore[reportArgumentType]  # runtime refusal check
+
+
 def test_afue_out_of_range_gas_boiler_raises():
     with pytest.raises(ValueError, match="afue must be between"):
         GasBoiler("bad", capacity_w=20000, afue=2.0)

@@ -1627,15 +1627,33 @@ fn all_registered_equipment_core_output_matches_capabilities_and_ports() {
 }
 
 /// The common bus sidecar reaches every registered electrical declaration,
-/// including wrapper types whose inner core owns the declaration.
+/// including wrapper types whose inner core owns the declaration. A
+/// portless class (an indirect tank, a protocol bridge) declares no
+/// electrical bus and rejects a non-main assignment, so it is discovered on
+/// the default bus and skipped.
 #[test]
 fn all_registered_electrical_equipment_declares_the_configured_bus() {
     let registry = EquipmentRegistry::new();
     let mut electrical_classes = 0;
     for class in registry.known_names() {
+        let env = env_for_class(class);
+        let default_cfg = config_for_class(class);
+        let mut default_equipment = registry
+            .create(class, default_cfg.clone())
+            .unwrap_or_else(|e| panic!("create failed for '{class}': {e}"));
+        default_equipment
+            .init(&default_cfg, &env)
+            .unwrap_or_else(|e| panic!("init failed for '{class}': {e}"));
+        if !default_equipment
+            .ports()
+            .iter()
+            .any(|decl| decl.port_type == hares_types::PortType::Electrical)
+        {
+            continue;
+        }
+
         let mut cfg = config_for_class(class);
         cfg.electrical_bus_id = BusId(1);
-        let env = env_for_class(class);
         let mut eq = registry
             .create(class, cfg.clone())
             .unwrap_or_else(|e| panic!("create failed for '{class}': {e}"));
@@ -1647,9 +1665,6 @@ fn all_registered_electrical_equipment_declares_the_configured_bus() {
             .iter()
             .filter(|decl| decl.port_type == hares_types::PortType::Electrical)
             .collect();
-        if electrical_ports.is_empty() {
-            continue;
-        }
         electrical_classes += 1;
         assert!(
             electrical_ports

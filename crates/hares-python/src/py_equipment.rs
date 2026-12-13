@@ -419,6 +419,41 @@ impl PyBattery {
             island_transfer: IslandTransfer::StepLag,
         }
     }
+
+    /// Builds a catalog preset with explicit sub-bus / inline-UPS wiring and
+    /// validates the combined config at construction, so a factory cannot
+    /// return an invalid combination (for example `pass_through_limit_w`
+    /// without `bypass_mode=True`).
+    fn from_spec_with_wiring(spec: &BatterySpec, wiring: BatteryWiring) -> PyResult<Self> {
+        let mut battery = Self::from_spec(spec);
+        battery.electrical_bus_id = wiring.electrical_bus_id;
+        battery.backed_buses = wiring.backed_buses;
+        battery.bypass_mode = wiring.bypass_mode;
+        battery.pass_through_limit_w = wiring.pass_through_limit_w;
+        battery.bypass_efficiency = wiring.bypass_efficiency;
+        battery.bypass_charge_limit_w = wiring.bypass_charge_limit_w;
+        battery.island_transfer = wiring
+            .island_transfer
+            .map(IslandTransfer::from)
+            .unwrap_or_default();
+        battery
+            .to_battery_config()
+            .validate()
+            .map_err(crate::py_dwelling::to_py_err_display)?;
+        Ok(battery)
+    }
+}
+
+/// The sub-bus and inline-UPS wiring a catalog battery factory accepts,
+/// mirroring the matching `PyBattery.__new__` keyword arguments.
+struct BatteryWiring {
+    electrical_bus_id: Option<u16>,
+    backed_buses: Option<Vec<u16>>,
+    bypass_mode: bool,
+    pass_through_limit_w: Option<f64>,
+    bypass_efficiency: Option<f64>,
+    bypass_charge_limit_w: Option<f64>,
+    island_transfer: Option<PyIslandTransfer>,
 }
 
 #[pymethods]
@@ -610,16 +645,86 @@ impl PyBattery {
     }
 
     #[staticmethod]
-    fn from_product(product_id: PyBatteryProductId) -> Self {
+    #[pyo3(signature = (
+        product_id,
+        *,
+        electrical_bus_id=None,
+        backed_buses=None,
+        bypass_mode=false,
+        pass_through_limit_w=None,
+        bypass_efficiency=None,
+        bypass_charge_limit_w=None,
+        island_transfer=None,
+    ))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the factory mirrors the Python keyword wiring signature"
+    )]
+    fn from_product(
+        product_id: PyBatteryProductId,
+        electrical_bus_id: Option<u16>,
+        backed_buses: Option<Vec<u16>>,
+        bypass_mode: bool,
+        pass_through_limit_w: Option<f64>,
+        bypass_efficiency: Option<f64>,
+        bypass_charge_limit_w: Option<f64>,
+        island_transfer: Option<PyIslandTransfer>,
+    ) -> PyResult<Self> {
         let rust_id: BatteryProductId = product_id.into();
-        Self::from_spec(rust_id.spec())
+        Self::from_spec_with_wiring(
+            rust_id.spec(),
+            BatteryWiring {
+                electrical_bus_id,
+                backed_buses,
+                bypass_mode,
+                pass_through_limit_w,
+                bypass_efficiency,
+                bypass_charge_limit_w,
+                island_transfer,
+            },
+        )
     }
 
     #[staticmethod]
-    fn by_product_id(id: &str) -> PyResult<Self> {
+    #[pyo3(signature = (
+        id,
+        *,
+        electrical_bus_id=None,
+        backed_buses=None,
+        bypass_mode=false,
+        pass_through_limit_w=None,
+        bypass_efficiency=None,
+        bypass_charge_limit_w=None,
+        island_transfer=None,
+    ))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the factory mirrors the Python keyword wiring signature"
+    )]
+    fn by_product_id(
+        id: &str,
+        electrical_bus_id: Option<u16>,
+        backed_buses: Option<Vec<u16>>,
+        bypass_mode: bool,
+        pass_through_limit_w: Option<f64>,
+        bypass_efficiency: Option<f64>,
+        bypass_charge_limit_w: Option<f64>,
+        island_transfer: Option<PyIslandTransfer>,
+    ) -> PyResult<Self> {
         let spec = hares_equipment::battery::catalog::by_id(id)
             .ok_or_else(|| PyValueError::new_err(format!("unknown battery product: {id}")))?;
-        Ok(Self::from_spec(spec))
+        Self::from_spec_with_wiring(
+            spec,
+            BatteryWiring {
+                electrical_bus_id,
+                backed_buses,
+                bypass_mode,
+                pass_through_limit_w,
+                bypass_efficiency,
+                bypass_charge_limit_w,
+                island_transfer,
+            },
+        )
     }
 
     #[staticmethod]
@@ -632,52 +737,411 @@ impl PyBattery {
     }
 
     #[staticmethod]
-    fn tesla_pw3() -> Self {
-        Self::from_spec(BatteryProductId::TeslaPw3.spec())
+    #[pyo3(signature = (
+        *,
+        electrical_bus_id=None,
+        backed_buses=None,
+        bypass_mode=false,
+        pass_through_limit_w=None,
+        bypass_efficiency=None,
+        bypass_charge_limit_w=None,
+        island_transfer=None,
+    ))]
+    fn tesla_pw3(
+        electrical_bus_id: Option<u16>,
+        backed_buses: Option<Vec<u16>>,
+        bypass_mode: bool,
+        pass_through_limit_w: Option<f64>,
+        bypass_efficiency: Option<f64>,
+        bypass_charge_limit_w: Option<f64>,
+        island_transfer: Option<PyIslandTransfer>,
+    ) -> PyResult<Self> {
+        Self::from_spec_with_wiring(
+            BatteryProductId::TeslaPw3.spec(),
+            BatteryWiring {
+                electrical_bus_id,
+                backed_buses,
+                bypass_mode,
+                pass_through_limit_w,
+                bypass_efficiency,
+                bypass_charge_limit_w,
+                island_transfer,
+            },
+        )
     }
+
     #[staticmethod]
-    fn tesla_pw2() -> Self {
-        Self::from_spec(BatteryProductId::TeslaPw2.spec())
+    #[pyo3(signature = (
+        *,
+        electrical_bus_id=None,
+        backed_buses=None,
+        bypass_mode=false,
+        pass_through_limit_w=None,
+        bypass_efficiency=None,
+        bypass_charge_limit_w=None,
+        island_transfer=None,
+    ))]
+    fn tesla_pw2(
+        electrical_bus_id: Option<u16>,
+        backed_buses: Option<Vec<u16>>,
+        bypass_mode: bool,
+        pass_through_limit_w: Option<f64>,
+        bypass_efficiency: Option<f64>,
+        bypass_charge_limit_w: Option<f64>,
+        island_transfer: Option<PyIslandTransfer>,
+    ) -> PyResult<Self> {
+        Self::from_spec_with_wiring(
+            BatteryProductId::TeslaPw2.spec(),
+            BatteryWiring {
+                electrical_bus_id,
+                backed_buses,
+                bypass_mode,
+                pass_through_limit_w,
+                bypass_efficiency,
+                bypass_charge_limit_w,
+                island_transfer,
+            },
+        )
     }
+
     #[staticmethod]
-    fn tesla_pw2_nca() -> Self {
-        Self::from_spec(BatteryProductId::TeslaPw2Nca.spec())
+    #[pyo3(signature = (
+        *,
+        electrical_bus_id=None,
+        backed_buses=None,
+        bypass_mode=false,
+        pass_through_limit_w=None,
+        bypass_efficiency=None,
+        bypass_charge_limit_w=None,
+        island_transfer=None,
+    ))]
+    fn tesla_pw2_nca(
+        electrical_bus_id: Option<u16>,
+        backed_buses: Option<Vec<u16>>,
+        bypass_mode: bool,
+        pass_through_limit_w: Option<f64>,
+        bypass_efficiency: Option<f64>,
+        bypass_charge_limit_w: Option<f64>,
+        island_transfer: Option<PyIslandTransfer>,
+    ) -> PyResult<Self> {
+        Self::from_spec_with_wiring(
+            BatteryProductId::TeslaPw2Nca.spec(),
+            BatteryWiring {
+                electrical_bus_id,
+                backed_buses,
+                bypass_mode,
+                pass_through_limit_w,
+                bypass_efficiency,
+                bypass_charge_limit_w,
+                island_transfer,
+            },
+        )
     }
+
     #[staticmethod]
-    fn tesla_pw3_x2() -> Self {
-        Self::from_spec(BatteryProductId::TeslaPw3X2.spec())
+    #[pyo3(signature = (
+        *,
+        electrical_bus_id=None,
+        backed_buses=None,
+        bypass_mode=false,
+        pass_through_limit_w=None,
+        bypass_efficiency=None,
+        bypass_charge_limit_w=None,
+        island_transfer=None,
+    ))]
+    fn tesla_pw3_x2(
+        electrical_bus_id: Option<u16>,
+        backed_buses: Option<Vec<u16>>,
+        bypass_mode: bool,
+        pass_through_limit_w: Option<f64>,
+        bypass_efficiency: Option<f64>,
+        bypass_charge_limit_w: Option<f64>,
+        island_transfer: Option<PyIslandTransfer>,
+    ) -> PyResult<Self> {
+        Self::from_spec_with_wiring(
+            BatteryProductId::TeslaPw3X2.spec(),
+            BatteryWiring {
+                electrical_bus_id,
+                backed_buses,
+                bypass_mode,
+                pass_through_limit_w,
+                bypass_efficiency,
+                bypass_charge_limit_w,
+                island_transfer,
+            },
+        )
     }
+
     #[staticmethod]
-    fn enphase_iq5p() -> Self {
-        Self::from_spec(BatteryProductId::EnphaseIq5p.spec())
+    #[pyo3(signature = (
+        *,
+        electrical_bus_id=None,
+        backed_buses=None,
+        bypass_mode=false,
+        pass_through_limit_w=None,
+        bypass_efficiency=None,
+        bypass_charge_limit_w=None,
+        island_transfer=None,
+    ))]
+    fn enphase_iq5p(
+        electrical_bus_id: Option<u16>,
+        backed_buses: Option<Vec<u16>>,
+        bypass_mode: bool,
+        pass_through_limit_w: Option<f64>,
+        bypass_efficiency: Option<f64>,
+        bypass_charge_limit_w: Option<f64>,
+        island_transfer: Option<PyIslandTransfer>,
+    ) -> PyResult<Self> {
+        Self::from_spec_with_wiring(
+            BatteryProductId::EnphaseIq5p.spec(),
+            BatteryWiring {
+                electrical_bus_id,
+                backed_buses,
+                bypass_mode,
+                pass_through_limit_w,
+                bypass_efficiency,
+                bypass_charge_limit_w,
+                island_transfer,
+            },
+        )
     }
+
     #[staticmethod]
-    fn enphase_iq5p_x2() -> Self {
-        Self::from_spec(BatteryProductId::EnphaseIq5pX2.spec())
+    #[pyo3(signature = (
+        *,
+        electrical_bus_id=None,
+        backed_buses=None,
+        bypass_mode=false,
+        pass_through_limit_w=None,
+        bypass_efficiency=None,
+        bypass_charge_limit_w=None,
+        island_transfer=None,
+    ))]
+    fn enphase_iq5p_x2(
+        electrical_bus_id: Option<u16>,
+        backed_buses: Option<Vec<u16>>,
+        bypass_mode: bool,
+        pass_through_limit_w: Option<f64>,
+        bypass_efficiency: Option<f64>,
+        bypass_charge_limit_w: Option<f64>,
+        island_transfer: Option<PyIslandTransfer>,
+    ) -> PyResult<Self> {
+        Self::from_spec_with_wiring(
+            BatteryProductId::EnphaseIq5pX2.spec(),
+            BatteryWiring {
+                electrical_bus_id,
+                backed_buses,
+                bypass_mode,
+                pass_through_limit_w,
+                bypass_efficiency,
+                bypass_charge_limit_w,
+                island_transfer,
+            },
+        )
     }
+
     #[staticmethod]
-    fn enphase_iq10c() -> Self {
-        Self::from_spec(BatteryProductId::EnphaseIq10c.spec())
+    #[pyo3(signature = (
+        *,
+        electrical_bus_id=None,
+        backed_buses=None,
+        bypass_mode=false,
+        pass_through_limit_w=None,
+        bypass_efficiency=None,
+        bypass_charge_limit_w=None,
+        island_transfer=None,
+    ))]
+    fn enphase_iq10c(
+        electrical_bus_id: Option<u16>,
+        backed_buses: Option<Vec<u16>>,
+        bypass_mode: bool,
+        pass_through_limit_w: Option<f64>,
+        bypass_efficiency: Option<f64>,
+        bypass_charge_limit_w: Option<f64>,
+        island_transfer: Option<PyIslandTransfer>,
+    ) -> PyResult<Self> {
+        Self::from_spec_with_wiring(
+            BatteryProductId::EnphaseIq10c.spec(),
+            BatteryWiring {
+                electrical_bus_id,
+                backed_buses,
+                bypass_mode,
+                pass_through_limit_w,
+                bypass_efficiency,
+                bypass_charge_limit_w,
+                island_transfer,
+            },
+        )
     }
+
     #[staticmethod]
-    fn franklin_apower() -> Self {
-        Self::from_spec(BatteryProductId::FranklinApower.spec())
+    #[pyo3(signature = (
+        *,
+        electrical_bus_id=None,
+        backed_buses=None,
+        bypass_mode=false,
+        pass_through_limit_w=None,
+        bypass_efficiency=None,
+        bypass_charge_limit_w=None,
+        island_transfer=None,
+    ))]
+    fn franklin_apower(
+        electrical_bus_id: Option<u16>,
+        backed_buses: Option<Vec<u16>>,
+        bypass_mode: bool,
+        pass_through_limit_w: Option<f64>,
+        bypass_efficiency: Option<f64>,
+        bypass_charge_limit_w: Option<f64>,
+        island_transfer: Option<PyIslandTransfer>,
+    ) -> PyResult<Self> {
+        Self::from_spec_with_wiring(
+            BatteryProductId::FranklinApower.spec(),
+            BatteryWiring {
+                electrical_bus_id,
+                backed_buses,
+                bypass_mode,
+                pass_through_limit_w,
+                bypass_efficiency,
+                bypass_charge_limit_w,
+                island_transfer,
+            },
+        )
     }
+
     #[staticmethod]
-    fn franklin_apower2() -> Self {
-        Self::from_spec(BatteryProductId::FranklinApower2.spec())
+    #[pyo3(signature = (
+        *,
+        electrical_bus_id=None,
+        backed_buses=None,
+        bypass_mode=false,
+        pass_through_limit_w=None,
+        bypass_efficiency=None,
+        bypass_charge_limit_w=None,
+        island_transfer=None,
+    ))]
+    fn franklin_apower2(
+        electrical_bus_id: Option<u16>,
+        backed_buses: Option<Vec<u16>>,
+        bypass_mode: bool,
+        pass_through_limit_w: Option<f64>,
+        bypass_efficiency: Option<f64>,
+        bypass_charge_limit_w: Option<f64>,
+        island_transfer: Option<PyIslandTransfer>,
+    ) -> PyResult<Self> {
+        Self::from_spec_with_wiring(
+            BatteryProductId::FranklinApower2.spec(),
+            BatteryWiring {
+                electrical_bus_id,
+                backed_buses,
+                bypass_mode,
+                pass_through_limit_w,
+                bypass_efficiency,
+                bypass_charge_limit_w,
+                island_transfer,
+            },
+        )
     }
+
     #[staticmethod]
-    fn franklin_apower2_x2() -> Self {
-        Self::from_spec(BatteryProductId::FranklinApower2X2.spec())
+    #[pyo3(signature = (
+        *,
+        electrical_bus_id=None,
+        backed_buses=None,
+        bypass_mode=false,
+        pass_through_limit_w=None,
+        bypass_efficiency=None,
+        bypass_charge_limit_w=None,
+        island_transfer=None,
+    ))]
+    fn franklin_apower2_x2(
+        electrical_bus_id: Option<u16>,
+        backed_buses: Option<Vec<u16>>,
+        bypass_mode: bool,
+        pass_through_limit_w: Option<f64>,
+        bypass_efficiency: Option<f64>,
+        bypass_charge_limit_w: Option<f64>,
+        island_transfer: Option<PyIslandTransfer>,
+    ) -> PyResult<Self> {
+        Self::from_spec_with_wiring(
+            BatteryProductId::FranklinApower2X2.spec(),
+            BatteryWiring {
+                electrical_bus_id,
+                backed_buses,
+                bypass_mode,
+                pass_through_limit_w,
+                bypass_efficiency,
+                bypass_charge_limit_w,
+                island_transfer,
+            },
+        )
     }
+
     #[staticmethod]
-    fn solaredge_home() -> Self {
-        Self::from_spec(BatteryProductId::SolaredgeHome.spec())
+    #[pyo3(signature = (
+        *,
+        electrical_bus_id=None,
+        backed_buses=None,
+        bypass_mode=false,
+        pass_through_limit_w=None,
+        bypass_efficiency=None,
+        bypass_charge_limit_w=None,
+        island_transfer=None,
+    ))]
+    fn solaredge_home(
+        electrical_bus_id: Option<u16>,
+        backed_buses: Option<Vec<u16>>,
+        bypass_mode: bool,
+        pass_through_limit_w: Option<f64>,
+        bypass_efficiency: Option<f64>,
+        bypass_charge_limit_w: Option<f64>,
+        island_transfer: Option<PyIslandTransfer>,
+    ) -> PyResult<Self> {
+        Self::from_spec_with_wiring(
+            BatteryProductId::SolaredgeHome.spec(),
+            BatteryWiring {
+                electrical_bus_id,
+                backed_buses,
+                bypass_mode,
+                pass_through_limit_w,
+                bypass_efficiency,
+                bypass_charge_limit_w,
+                island_transfer,
+            },
+        )
     }
+
     #[staticmethod]
-    fn lg_resu10h() -> Self {
-        Self::from_spec(BatteryProductId::LgResu10h.spec())
+    #[pyo3(signature = (
+        *,
+        electrical_bus_id=None,
+        backed_buses=None,
+        bypass_mode=false,
+        pass_through_limit_w=None,
+        bypass_efficiency=None,
+        bypass_charge_limit_w=None,
+        island_transfer=None,
+    ))]
+    fn lg_resu10h(
+        electrical_bus_id: Option<u16>,
+        backed_buses: Option<Vec<u16>>,
+        bypass_mode: bool,
+        pass_through_limit_w: Option<f64>,
+        bypass_efficiency: Option<f64>,
+        bypass_charge_limit_w: Option<f64>,
+        island_transfer: Option<PyIslandTransfer>,
+    ) -> PyResult<Self> {
+        Self::from_spec_with_wiring(
+            BatteryProductId::LgResu10h.spec(),
+            BatteryWiring {
+                electrical_bus_id,
+                backed_buses,
+                bypass_mode,
+                pass_through_limit_w,
+                bypass_efficiency,
+                bypass_charge_limit_w,
+                island_transfer,
+            },
+        )
     }
 
     /// The nested DC-coupled PV block as its canonical SI-normalized dict
@@ -1442,19 +1906,24 @@ impl PyEv {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (vehicle_id, *, driver_mode=None))]
-    fn from_vehicle(vehicle_id: PyVehicleId, driver_mode: Option<PyEvDriverMode>) -> Self {
+    #[pyo3(signature = (vehicle_id, *, driver_mode=None, electrical_bus_id=None))]
+    fn from_vehicle(
+        vehicle_id: PyVehicleId,
+        driver_mode: Option<PyEvDriverMode>,
+        electrical_bus_id: Option<u16>,
+    ) -> Self {
         let rust_id: VehicleId = vehicle_id.into();
-        Self::from_spec(rust_id.spec(), driver_mode)
+        Self::from_spec(rust_id.spec(), driver_mode, electrical_bus_id)
     }
 
     #[staticmethod]
-    #[pyo3(signature = (vehicle_id, archetype_id, *, max_charging_power_w=None, driver_mode=None))]
+    #[pyo3(signature = (vehicle_id, archetype_id, *, max_charging_power_w=None, driver_mode=None, electrical_bus_id=None))]
     fn from_vehicle_with_archetype(
         vehicle_id: PyVehicleId,
         archetype_id: PyEvArchetypeId,
         max_charging_power_w: Option<f64>,
         driver_mode: Option<PyEvDriverMode>,
+        electrical_bus_id: Option<u16>,
     ) -> Self {
         let rust_vid: VehicleId = vehicle_id.into();
         let rust_aid: EvArchetypeId = archetype_id.into();
@@ -1463,15 +1932,20 @@ impl PyEv {
             rust_aid.preset(),
             max_charging_power_w,
             driver_mode,
+            electrical_bus_id,
         )
     }
 
     #[staticmethod]
-    #[pyo3(signature = (id, *, driver_mode=None))]
-    fn by_vehicle_id(id: &str, driver_mode: Option<PyEvDriverMode>) -> PyResult<Self> {
+    #[pyo3(signature = (id, *, driver_mode=None, electrical_bus_id=None))]
+    fn by_vehicle_id(
+        id: &str,
+        driver_mode: Option<PyEvDriverMode>,
+        electrical_bus_id: Option<u16>,
+    ) -> PyResult<Self> {
         let spec = hares_equipment::ev::catalog::by_id(id)
             .ok_or_else(|| PyValueError::new_err(format!("unknown vehicle: {id}")))?;
-        Ok(Self::from_spec(spec, driver_mode))
+        Ok(Self::from_spec(spec, driver_mode, electrical_bus_id))
     }
 
     #[staticmethod]
@@ -1484,69 +1958,138 @@ impl PyEv {
     }
 
     #[staticmethod]
-    #[pyo3(signature = (*, driver_mode=None))]
-    fn tesla_model_y_lr(driver_mode: Option<PyEvDriverMode>) -> Self {
-        Self::from_spec(VehicleId::TeslaModelYLr.spec(), driver_mode)
+    #[pyo3(signature = (*, driver_mode=None, electrical_bus_id=None))]
+    fn tesla_model_y_lr(
+        driver_mode: Option<PyEvDriverMode>,
+        electrical_bus_id: Option<u16>,
+    ) -> Self {
+        Self::from_spec(
+            VehicleId::TeslaModelYLr.spec(),
+            driver_mode,
+            electrical_bus_id,
+        )
     }
     #[staticmethod]
-    #[pyo3(signature = (*, driver_mode=None))]
-    fn tesla_model_y_sr(driver_mode: Option<PyEvDriverMode>) -> Self {
-        Self::from_spec(VehicleId::TeslaModelYSr.spec(), driver_mode)
+    #[pyo3(signature = (*, driver_mode=None, electrical_bus_id=None))]
+    fn tesla_model_y_sr(
+        driver_mode: Option<PyEvDriverMode>,
+        electrical_bus_id: Option<u16>,
+    ) -> Self {
+        Self::from_spec(
+            VehicleId::TeslaModelYSr.spec(),
+            driver_mode,
+            electrical_bus_id,
+        )
     }
     #[staticmethod]
-    #[pyo3(signature = (*, driver_mode=None))]
-    fn tesla_model_3_lr(driver_mode: Option<PyEvDriverMode>) -> Self {
-        Self::from_spec(VehicleId::TeslaModel3Lr.spec(), driver_mode)
+    #[pyo3(signature = (*, driver_mode=None, electrical_bus_id=None))]
+    fn tesla_model_3_lr(
+        driver_mode: Option<PyEvDriverMode>,
+        electrical_bus_id: Option<u16>,
+    ) -> Self {
+        Self::from_spec(
+            VehicleId::TeslaModel3Lr.spec(),
+            driver_mode,
+            electrical_bus_id,
+        )
     }
     #[staticmethod]
-    #[pyo3(signature = (*, driver_mode=None))]
-    fn chevy_bolt_ev(driver_mode: Option<PyEvDriverMode>) -> Self {
-        Self::from_spec(VehicleId::ChevyBoltEv.spec(), driver_mode)
+    #[pyo3(signature = (*, driver_mode=None, electrical_bus_id=None))]
+    fn chevy_bolt_ev(driver_mode: Option<PyEvDriverMode>, electrical_bus_id: Option<u16>) -> Self {
+        Self::from_spec(
+            VehicleId::ChevyBoltEv.spec(),
+            driver_mode,
+            electrical_bus_id,
+        )
     }
     #[staticmethod]
-    #[pyo3(signature = (*, driver_mode=None))]
-    fn chevy_bolt_euv(driver_mode: Option<PyEvDriverMode>) -> Self {
-        Self::from_spec(VehicleId::ChevyBoltEuv.spec(), driver_mode)
+    #[pyo3(signature = (*, driver_mode=None, electrical_bus_id=None))]
+    fn chevy_bolt_euv(driver_mode: Option<PyEvDriverMode>, electrical_bus_id: Option<u16>) -> Self {
+        Self::from_spec(
+            VehicleId::ChevyBoltEuv.spec(),
+            driver_mode,
+            electrical_bus_id,
+        )
     }
     #[staticmethod]
-    #[pyo3(signature = (*, driver_mode=None))]
-    fn ford_mache_sr(driver_mode: Option<PyEvDriverMode>) -> Self {
-        Self::from_spec(VehicleId::FordMacheSr.spec(), driver_mode)
+    #[pyo3(signature = (*, driver_mode=None, electrical_bus_id=None))]
+    fn ford_mache_sr(driver_mode: Option<PyEvDriverMode>, electrical_bus_id: Option<u16>) -> Self {
+        Self::from_spec(
+            VehicleId::FordMacheSr.spec(),
+            driver_mode,
+            electrical_bus_id,
+        )
     }
     #[staticmethod]
-    #[pyo3(signature = (*, driver_mode=None))]
-    fn ford_mache_er(driver_mode: Option<PyEvDriverMode>) -> Self {
-        Self::from_spec(VehicleId::FordMacheEr.spec(), driver_mode)
+    #[pyo3(signature = (*, driver_mode=None, electrical_bus_id=None))]
+    fn ford_mache_er(driver_mode: Option<PyEvDriverMode>, electrical_bus_id: Option<u16>) -> Self {
+        Self::from_spec(
+            VehicleId::FordMacheEr.spec(),
+            driver_mode,
+            electrical_bus_id,
+        )
     }
     #[staticmethod]
-    #[pyo3(signature = (*, driver_mode=None))]
-    fn ford_lightning_er(driver_mode: Option<PyEvDriverMode>) -> Self {
-        Self::from_spec(VehicleId::FordLightningEr.spec(), driver_mode)
+    #[pyo3(signature = (*, driver_mode=None, electrical_bus_id=None))]
+    fn ford_lightning_er(
+        driver_mode: Option<PyEvDriverMode>,
+        electrical_bus_id: Option<u16>,
+    ) -> Self {
+        Self::from_spec(
+            VehicleId::FordLightningEr.spec(),
+            driver_mode,
+            electrical_bus_id,
+        )
     }
     #[staticmethod]
-    #[pyo3(signature = (*, driver_mode=None))]
-    fn hyundai_ioniq5_lr(driver_mode: Option<PyEvDriverMode>) -> Self {
-        Self::from_spec(VehicleId::HyundaiIoniq5Lr.spec(), driver_mode)
+    #[pyo3(signature = (*, driver_mode=None, electrical_bus_id=None))]
+    fn hyundai_ioniq5_lr(
+        driver_mode: Option<PyEvDriverMode>,
+        electrical_bus_id: Option<u16>,
+    ) -> Self {
+        Self::from_spec(
+            VehicleId::HyundaiIoniq5Lr.spec(),
+            driver_mode,
+            electrical_bus_id,
+        )
     }
     #[staticmethod]
-    #[pyo3(signature = (*, driver_mode=None))]
-    fn nissan_leaf30(driver_mode: Option<PyEvDriverMode>) -> Self {
-        Self::from_spec(VehicleId::NissanLeaf30.spec(), driver_mode)
+    #[pyo3(signature = (*, driver_mode=None, electrical_bus_id=None))]
+    fn nissan_leaf30(driver_mode: Option<PyEvDriverMode>, electrical_bus_id: Option<u16>) -> Self {
+        Self::from_spec(
+            VehicleId::NissanLeaf30.spec(),
+            driver_mode,
+            electrical_bus_id,
+        )
     }
     #[staticmethod]
-    #[pyo3(signature = (*, driver_mode=None))]
-    fn jeep_4xe(driver_mode: Option<PyEvDriverMode>) -> Self {
-        Self::from_spec(VehicleId::Jeep4xe.spec(), driver_mode)
+    #[pyo3(signature = (*, driver_mode=None, electrical_bus_id=None))]
+    fn jeep_4xe(driver_mode: Option<PyEvDriverMode>, electrical_bus_id: Option<u16>) -> Self {
+        Self::from_spec(VehicleId::Jeep4xe.spec(), driver_mode, electrical_bus_id)
     }
     #[staticmethod]
-    #[pyo3(signature = (*, driver_mode=None))]
-    fn toyota_rav4_prime(driver_mode: Option<PyEvDriverMode>) -> Self {
-        Self::from_spec(VehicleId::ToyotaRav4Prime.spec(), driver_mode)
+    #[pyo3(signature = (*, driver_mode=None, electrical_bus_id=None))]
+    fn toyota_rav4_prime(
+        driver_mode: Option<PyEvDriverMode>,
+        electrical_bus_id: Option<u16>,
+    ) -> Self {
+        Self::from_spec(
+            VehicleId::ToyotaRav4Prime.spec(),
+            driver_mode,
+            electrical_bus_id,
+        )
     }
     #[staticmethod]
-    #[pyo3(signature = (*, driver_mode=None))]
-    fn chevy_volt_gen1(driver_mode: Option<PyEvDriverMode>) -> Self {
-        Self::from_spec(VehicleId::ChevyVoltGen1.spec(), driver_mode)
+    #[pyo3(signature = (*, driver_mode=None, electrical_bus_id=None))]
+    fn chevy_volt_gen1(
+        driver_mode: Option<PyEvDriverMode>,
+        electrical_bus_id: Option<u16>,
+    ) -> Self {
+        Self::from_spec(
+            VehicleId::ChevyVoltGen1.spec(),
+            driver_mode,
+            electrical_bus_id,
+        )
     }
 
     fn __repr__(&self) -> String {
@@ -1563,7 +2106,11 @@ impl PyEv {
 }
 
 impl PyEv {
-    fn from_spec(spec: &VehicleSpec, driver_mode: Option<PyEvDriverMode>) -> Self {
+    fn from_spec(
+        spec: &VehicleSpec,
+        driver_mode: Option<PyEvDriverMode>,
+        electrical_bus_id: Option<u16>,
+    ) -> Self {
         Self {
             name: spec.label.to_string(),
             capacity_j: Some(spec.capacity_j()),
@@ -1590,7 +2137,7 @@ impl PyEv {
             charging_curve_lut: None,
             der_1547: None,
             driver_mode,
-            electrical_bus_id: None,
+            electrical_bus_id,
         }
     }
 
@@ -1602,8 +2149,9 @@ impl PyEv {
         preset: &hares_equipment::ev::catalog::ArchetypePreset,
         max_charging_power_w: Option<f64>,
         driver_mode: Option<PyEvDriverMode>,
+        electrical_bus_id: Option<u16>,
     ) -> Self {
-        let mut ev = Self::from_spec(spec, driver_mode);
+        let mut ev = Self::from_spec(spec, driver_mode, electrical_bus_id);
         ev.max_charging_power_w =
             Some(max_charging_power_w.unwrap_or_else(|| preset.effective_charging_power_w(spec)));
         ev.charging_level = Some(PyChargingLevel::from(preset.charging_level));

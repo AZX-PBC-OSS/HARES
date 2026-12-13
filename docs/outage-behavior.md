@@ -158,7 +158,9 @@ input-side loss; `None` models an ideal switch and warns at init.
 backing source, its pass-through coupling, and the island components are
 frozen in the dwelling's bus topology at roster assembly, which fails
 closed on a shape the model cannot represent (a non-main generator, V2G EV,
-or standalone PV; two sources on one sub-bus; a topology cycle).
+or standalone PV; an unscoped whole-home island source such as a V2L EV or
+unscoped grid-forming battery on a sub-bus; two sources on one sub-bus; a
+topology cycle).
 
 ## Utility restoration
 

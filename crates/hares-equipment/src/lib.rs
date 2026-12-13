@@ -556,13 +556,20 @@ pub trait Equipment: Send + Sync {
     /// its dispatch does not follow the island net. Read by the coordinator
     /// to bound a downstream inline bypass UPS's outage recharge so the UPS
     /// yields to the upstream source's actual capability rather than the
-    /// pre-source component net. `dt` is the step duration, used to convert
-    /// stored-energy headroom into a power bound. The default is `None`;
-    /// overridden by `Battery` and `Generator` (load-following island
-    /// sources). A commanded source such as a V2L/V2G EV reports `None`: it
-    /// does not increase its output to cover a downstream recharge.
-    fn available_island_discharge_w(&self, dt: std::time::Duration) -> Option<f64> {
-        let _ = dt;
+    /// pre-source component net. `env` is the resolved environment for the
+    /// step (an inline bypass source returns `None` while actively passing
+    /// through, see `bypass_active`). `dt` is the step duration, used to
+    /// convert stored-energy headroom into a power bound. The default is
+    /// `None`; overridden by `Battery` and `Generator` (load-following
+    /// island sources). A commanded source such as a V2L/V2G EV reports
+    /// `None`: it does not increase its output to cover a downstream
+    /// recharge.
+    fn available_island_discharge_w(
+        &self,
+        env: &EnvironmentState,
+        dt: std::time::Duration,
+    ) -> Option<f64> {
+        let _ = (env, dt);
         None
     }
 

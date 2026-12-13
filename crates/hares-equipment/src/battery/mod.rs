@@ -2957,7 +2957,7 @@ impl Equipment for Battery {
                 true
             }
         });
-        crate::config::stamp_electrical_bus(&mut self.ports, config.electrical_bus_id);
+        crate::config::stamp_electrical_bus(&mut self.ports, config)?;
         if let Some(scope) = &self.backed_buses {
             for &bus in scope {
                 if !bus.is_main()
@@ -3023,14 +3023,22 @@ impl Equipment for Battery {
                 .is_some_and(|controller| controller.state().tripped)
     }
 
-    fn available_island_discharge_w(&self, dt: std::time::Duration) -> Option<f64> {
+    fn available_island_discharge_w(
+        &self,
+        env: &EnvironmentState,
+        dt: std::time::Duration,
+    ) -> Option<f64> {
         // A grid-forming battery follows the island net: its nameplate,
         // stored-energy headroom, pack electrical ceiling and configured AC
         // delivery limits all bound a downstream recharge.
         // `island_source_available` already gates the SOC floor, temperature,
         // grid-forming state and grid-code trip, so a pack that cannot hold
-        // the bus contributes no headroom.
-        if !self.island_source_available()
+        // the bus contributes no headroom. An inline bypass UPS that is
+        // actively passing through this step delivers no pack discharge, so
+        // it must not be counted as an upstream island source by a
+        // downstream or parallel-sibling UPS.
+        if self.bypass_active(env)
+            || !self.island_source_available()
             || !self.self_consumption_enabled
             || self.power_setpoint_w.is_some()
             || self.soc_target.is_some()

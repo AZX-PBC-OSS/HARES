@@ -394,6 +394,23 @@ impl Default for GridStateCheckpoint {
     }
 }
 
+impl GridStateCheckpoint {
+    /// True when the checkpointed step ran with the utility out.
+    ///
+    /// Every step's grid resolution leaves a utility-up step with
+    /// `island_bus_voltage_pu == None` and `main_energized_fraction == 1.0`,
+    /// and a utility-out step with either an island-formed
+    /// `island_bus_voltage_pu == Some(_)` or a dead main bus
+    /// (`main_energized_fraction == 0.0`). The predicate is therefore a
+    /// lossless, order-independent read of the checkpointed step's outage
+    /// state, so a restore can reconcile the run input's `voltage_pu` with
+    /// the step it resumes without persisting an explicit outage flag.
+    #[must_use]
+    pub fn was_utility_outage(&self) -> bool {
+        self.island_bus_voltage_pu.is_some() || self.main_energized_fraction < 1.0
+    }
+}
+
 /// One bus's checkpointed electrical state.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ElectricalBusCheckpoint {

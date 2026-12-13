@@ -409,7 +409,7 @@ impl Equipment for ElectricBoiler {
         self.telemetry = electric_boiler_default_telemetry();
         register_ebm_telemetry_keys(&mut self.telemetry);
         self.core_output = CoreOutput::default();
-        crate::config::stamp_electrical_bus(&mut self.ports, config.electrical_bus_id);
+        crate::config::stamp_electrical_bus(&mut self.ports, config)?;
         Ok(())
     }
 
@@ -1058,7 +1058,7 @@ impl Equipment for GasBoiler {
         self.telemetry = gas_boiler_default_telemetry();
         register_ebm_telemetry_keys(&mut self.telemetry);
         self.core_output = CoreOutput::default();
-        crate::config::stamp_electrical_bus(&mut self.ports, config.electrical_bus_id);
+        crate::config::stamp_electrical_bus(&mut self.ports, config)?;
         Ok(())
     }
 

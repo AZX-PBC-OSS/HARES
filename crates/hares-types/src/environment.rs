@@ -356,10 +356,11 @@ impl WeatherState {
 
 /// Island/energization state of one non-main bus.
 ///
-/// A sub-bus sits behind an inline UPS or another backed source. When the
-/// source passes the upstream bus through (utility up, or an upstream
-/// island live) the sub-bus follows the main bus; when the source islands
-/// the sub-bus it carries its own `island_bus_voltage_pu`.
+/// A sub-bus sits behind an inline UPS or another backed source. It follows
+/// the main bus while its input is coupled to the main bus, including
+/// pass-through from a main-coupled upstream island. Pass-through from an
+/// isolated upstream island keeps the sub-bus isolated too, reading its own
+/// `island_bus_voltage_pu` rather than the main bus's voltage.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SubBusGridState {
     /// The sub-bus this state describes. Always non-main.

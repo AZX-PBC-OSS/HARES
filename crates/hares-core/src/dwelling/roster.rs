@@ -1674,12 +1674,6 @@ impl Dwelling {
                 })?;
         }
 
-        // The roster-frozen bus topology: every fallible placement rule is
-        // decided here, before the change commits, so a rejected topology
-        // leaves the dwelling exactly as it was.
-        // (Built above, before the catalogue: it decides the conditional
-        // per-bus columns.)
-
         Ok(RosterPlan {
             equipment_id_by_name,
             dispatch_targets: compute_equipment_dispatch_targets(equipment),

@@ -268,7 +268,7 @@ impl Equipment for HpCooler {
                 MSHP_CRANKCASE_HEATER_THRESHOLD_C,
             );
         }
-        crate::config::stamp_electrical_bus(&mut self.ports, config.electrical_bus_id);
+        crate::config::stamp_electrical_bus(&mut self.ports, config)?;
         Ok(())
     }
 
@@ -622,7 +622,7 @@ impl Equipment for GshpCooler {
             ),
         );
         self.pump_zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.pump_zip.pf);
-        crate::config::stamp_electrical_bus(&mut self.ports, config.electrical_bus_id);
+        crate::config::stamp_electrical_bus(&mut self.ports, config)?;
         Ok(())
     }
 
@@ -1082,7 +1082,7 @@ impl Equipment for WshpCooler {
             ),
         );
         self.pump_zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.pump_zip.pf);
-        crate::config::stamp_electrical_bus(&mut self.ports, config.electrical_bus_id);
+        crate::config::stamp_electrical_bus(&mut self.ports, config)?;
         Ok(())
     }
 

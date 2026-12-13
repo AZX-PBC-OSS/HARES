@@ -323,6 +323,92 @@ class TestBatteryInterface:
                 name="b", capacity_j=18000000, pass_through_limit_w=3000.0
             )
 
+    def test_catalog_factories_accept_sub_bus_and_ups_wiring(self) -> None:
+        transfer = hares.IslandTransfer.immediate(20.0)
+        from_prod = hares.Battery.from_product(
+            hares.BatteryProductId.tesla_pw3(),
+            electrical_bus_id=0,
+            backed_buses=[1],
+            bypass_mode=True,
+            pass_through_limit_w=5000.0,
+            bypass_efficiency=0.95,
+            bypass_charge_limit_w=1000.0,
+            island_transfer=transfer,
+        )
+        by_id = hares.Battery.by_product_id(
+            "tesla_pw3",
+            electrical_bus_id=0,
+            backed_buses=[1],
+            bypass_mode=True,
+            pass_through_limit_w=5000.0,
+            bypass_efficiency=0.95,
+            bypass_charge_limit_w=1000.0,
+            island_transfer=transfer,
+        )
+        named = hares.Battery.tesla_pw3(
+            electrical_bus_id=0,
+            backed_buses=[1],
+            bypass_mode=True,
+            pass_through_limit_w=5000.0,
+            bypass_efficiency=0.95,
+            bypass_charge_limit_w=1000.0,
+            island_transfer=transfer,
+        )
+        for bat in (from_prod, by_id, named):
+            assert_type(bat, hares.Battery)
+            assert bat.electrical_bus_id == 0
+            assert bat.backed_buses == [1]
+            assert bat.bypass_mode is True
+            assert bat.pass_through_limit_w == 5000.0
+            assert bat.bypass_efficiency == 0.95
+            assert bat.bypass_charge_limit_w == 1000.0
+            assert bat.island_transfer == transfer
+
+        with pytest.raises(ValueError, match="pass_through_limit_w"):
+            hares.Battery.tesla_pw3(pass_through_limit_w=5000.0)
+
+    @pytest.mark.parametrize(
+        "factory_name",
+        [
+            "tesla_pw3",
+            "tesla_pw2",
+            "tesla_pw2_nca",
+            "tesla_pw3_x2",
+            "enphase_iq5p",
+            "enphase_iq5p_x2",
+            "enphase_iq10c",
+            "franklin_apower",
+            "franklin_apower2",
+            "franklin_apower2_x2",
+            "solaredge_home",
+            "lg_resu10h",
+        ],
+    )
+    def test_every_named_battery_factory_forwards_sub_bus_and_ups_wiring(
+        self, factory_name: str
+    ) -> None:
+        transfer = hares.IslandTransfer.immediate(20.0)
+        factory = getattr(hares.Battery, factory_name)
+
+        battery = factory(
+            electrical_bus_id=0,
+            backed_buses=[1],
+            bypass_mode=True,
+            pass_through_limit_w=5000.0,
+            bypass_efficiency=0.95,
+            bypass_charge_limit_w=1000.0,
+            island_transfer=transfer,
+        )
+
+        assert isinstance(battery, hares.Battery)
+        assert battery.electrical_bus_id == 0
+        assert battery.backed_buses == [1]
+        assert battery.bypass_mode is True
+        assert battery.pass_through_limit_w == 5000.0
+        assert battery.bypass_efficiency == 0.95
+        assert battery.bypass_charge_limit_w == 1000.0
+        assert battery.island_transfer == transfer
+
     def test_dc_pv_rejects_ac_only_and_unknown_keys(self) -> None:
         with pytest.raises(ValueError, match="unknown field"):
             hares.Battery(
@@ -972,6 +1058,57 @@ class TestEvInterface:
         )
         assert ev.max_charging_power_w == 3680.0
         assert ev.charging_level == hares.ChargingLevel.L1
+
+    def test_catalog_factories_accept_electrical_bus_id(self) -> None:
+        from_veh = hares.EV.from_vehicle(
+            hares.VehicleId.tesla_model_y_lr(),
+            electrical_bus_id=1,
+        )
+        with_arch = hares.EV.from_vehicle_with_archetype(
+            hares.VehicleId.tesla_model_y_lr(),
+            hares.EvArchetypeId.daily_commuter_l1(),
+            electrical_bus_id=1,
+        )
+        by_id = hares.EV.by_vehicle_id(
+            "tesla_model_y_lr",
+            electrical_bus_id=1,
+        )
+        named = hares.EV.tesla_model_y_lr(electrical_bus_id=1)
+        for ev in (from_veh, with_arch, by_id, named):
+            assert_type(ev, hares.EV)
+            assert ev.electrical_bus_id == 1
+
+    @pytest.mark.parametrize(
+        "factory_name",
+        [
+            "tesla_model_y_lr",
+            "tesla_model_y_sr",
+            "tesla_model_3_lr",
+            "chevy_bolt_ev",
+            "chevy_bolt_euv",
+            "ford_mache_sr",
+            "ford_mache_er",
+            "ford_lightning_er",
+            "hyundai_ioniq5_lr",
+            "nissan_leaf30",
+            "jeep_4xe",
+            "toyota_rav4_prime",
+            "chevy_volt_gen1",
+        ],
+    )
+    def test_every_named_vehicle_factory_forwards_electrical_bus_id(
+        self, factory_name: str
+    ) -> None:
+        factory = getattr(hares.EV, factory_name)
+
+        ev = factory(
+            driver_mode=hares.EvDriverMode.Manual,
+            electrical_bus_id=1,
+        )
+
+        assert isinstance(ev, hares.EV)
+        assert ev.driver_mode == hares.EvDriverMode.Manual
+        assert ev.electrical_bus_id == 1
 
 
 # ---------------------------------------------------------------------------

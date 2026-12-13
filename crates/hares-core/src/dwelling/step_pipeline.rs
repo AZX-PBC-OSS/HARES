@@ -391,7 +391,11 @@ impl StepPipeline {
         // step, and the island forms on the step after. The capture is a
         // local over the environment, not checkpoint state: a checkpoint
         // carries no grid input (the same external rule as the voltage), so
-        // a resumed run's first step reads the grid it is restored into.
+        // a resumed run's step reads the grid it is restored into.
+        // `load_checkpoint` reconciles `latest_env.grid.voltage_pu` with the
+        // checkpointed step's resolved outage state, so this capture
+        // continues that step rather than the resuming dwelling's default
+        // before the next step re-resolves from the run input.
         let prior_step_outage = d.latest_env.grid.grid_outage();
         d.environment
             .update_in_place_preserving_zones(&mut d.latest_env, &d.clock)?;
@@ -534,11 +538,22 @@ impl StepPipeline {
                     (false, 1.0)
                 };
                 // A bypass bus is isolated whenever its input is dead (the
-                // switch opens); a plain bus follows the frozen component
-                // rule. An isolated bus reads its own island voltage.
+                // switch opens) or its input is itself an isolated non-main
+                // sub-bus (the pass-through inherits the upstream island, so
+                // the downstream bus is coupled to that island rather than to
+                // MAIN); a plain bus follows the frozen component rule. The
+                // top-down walk resolves the input bus first, so its
+                // `isolated_from_main` is already written. An isolated bus
+                // reads its own island voltage.
+                let input_isolated = input.is_some_and(|b| {
+                    d.latest_env
+                        .grid
+                        .sub_bus(b)
+                        .is_some_and(|s| s.isolated_from_main)
+                });
                 let isolated = utility_out
                     && match input {
-                        Some(_) => !input_live,
+                        Some(_) => !input_live || input_isolated,
                         None => !d.roster.bus_topology.follows_main(bus),
                     };
                 // Insert by bus id, not by the depth order this loop walks:
@@ -1894,7 +1909,8 @@ impl StepPipeline {
             .copied()
             .filter(|&other| Self::equipment_island_component(d, other) == component)
             .filter_map(|other| {
-                let capability_w = d.equipment[other].available_island_discharge_w(dt)?;
+                let capability_w =
+                    d.equipment[other].available_island_discharge_w(&d.latest_env, dt)?;
                 Some(Self::equipment_bus_availability(d, other).served(capability_w))
             })
             .sum()

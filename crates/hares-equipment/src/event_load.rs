@@ -1108,7 +1108,7 @@ impl Equipment for EventBasedLoad {
         ));
 
         self.replay = EventReplay::from_config(config)?;
-        crate::config::stamp_electrical_bus(&mut self.ports, config.electrical_bus_id);
+        crate::config::stamp_electrical_bus(&mut self.ports, config)?;
         Ok(())
     }
 
@@ -1775,7 +1775,7 @@ impl Equipment for WetAppliance {
         ));
 
         self.replay = EventReplay::from_config(config)?;
-        crate::config::stamp_electrical_bus(&mut self.ports, config.electrical_bus_id);
+        crate::config::stamp_electrical_bus(&mut self.ports, config)?;
         Ok(())
     }
 

@@ -744,11 +744,6 @@ pub fn tankless_wh_spec_from_py(wh: &PyTanklessWaterHeater) -> PyResult<Equipmen
 pub struct PyIndirectTank {
     #[pyo3(get)]
     pub name: String,
-    /// The electrical bus this equipment is wired to. `None` (the default)
-    /// is the main utility service bus; a non-main id places the equipment
-    /// behind that sub-bus.
-    #[pyo3(get)]
-    pub electrical_bus_id: Option<u16>,
     #[pyo3(get)]
     pub autosize: bool,
     #[pyo3(get)]
@@ -770,7 +765,7 @@ pub struct PyIndirectTank {
 #[pymethods]
 impl PyIndirectTank {
     #[new]
-    #[pyo3(signature = (name, autosize=true, tank_volume_m3=None, hx_ua_w_per_k=None, setpoint_c=None, *, zone_id, boiler_loop_id=None, avg_water_draw_l_per_day=None, oversizing_factor=None, electrical_bus_id=None))]
+    #[pyo3(signature = (name, autosize=true, tank_volume_m3=None, hx_ua_w_per_k=None, setpoint_c=None, *, zone_id, boiler_loop_id=None, avg_water_draw_l_per_day=None, oversizing_factor=None))]
     // PyO3 #[new] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -783,7 +778,6 @@ impl PyIndirectTank {
         boiler_loop_id: Option<u16>,
         avg_water_draw_l_per_day: Option<f64>,
         oversizing_factor: Option<f64>,
-        electrical_bus_id: Option<u16>,
     ) -> PyResult<Self> {
         if !autosize && tank_volume_m3.is_none() {
             return Err(PyValueError::new_err(
@@ -798,7 +792,6 @@ impl PyIndirectTank {
             ));
         }
         Ok(Self {
-            electrical_bus_id,
             name,
             autosize,
             tank_volume_m3,

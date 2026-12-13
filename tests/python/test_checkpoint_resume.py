@@ -302,3 +302,28 @@ class TestSubBusImmediateSwitchoverCheckpointResume:
         assert "Bus 1 Switchover Unserved Energy (J)" in a.columns
         for column in a.columns:
             assert a[column].to_list() == b[column].to_list(), column
+
+    def test_mid_outage_resume_with_outage_applied_after_restore_matches(self):
+        uninterrupted = _build_sub_bus_dwelling()
+        _run_through_immediate_switchover(uninterrupted)
+        checkpoint = bytes(uninterrupted.save_state())
+
+        uninterrupted_steps = [uninterrupted.step() for _ in range(4)]
+        uninterrupted_result = uninterrupted.finish()
+
+        resumed = _build_sub_bus_dwelling()
+        resumed.load_state(checkpoint)
+        resumed.set_grid_voltage(0.0)
+        resumed_steps = [resumed.step() for _ in range(4)]
+        resumed_result = resumed.finish()
+
+        assert resumed_steps == uninterrupted_steps, (
+            "post-resume steps must be bit-identical when set_grid_voltage(0.0) "
+            "is called after load_state"
+        )
+
+        a = uninterrupted_result.reports[0].table()
+        b = resumed_result.reports[0].table()
+        assert a.columns == b.columns
+        for column in a.columns:
+            assert a[column].to_list() == b[column].to_list(), column

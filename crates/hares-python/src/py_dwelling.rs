@@ -1881,6 +1881,7 @@ impl PyDwelling {
             preset,
             Some(max_power_w),
             None,
+            None,
         ))
         .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(e.to_string()))?;
 
@@ -5052,6 +5053,7 @@ mod tests {
             preset,
             Some(max_power_w),
             Some(crate::py_enums::PyEvDriverMode::Manual),
+            None,
         ))
         .expect("Manual EV config");
         let env = pv_env(30.0, 180.0);

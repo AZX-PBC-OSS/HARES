@@ -1752,6 +1752,147 @@ fn multi_bus_checkpoint_restores_per_bus_switchover_state() {
     );
 }
 
+/// Resuming a mid-outage multi-bus checkpoint when `set_grid_voltage(0.0)`
+/// is applied *after* `load_checkpoint` must match the uninterrupted run on
+/// bits rather than replaying the immediate-transfer leading edge.
+#[test]
+fn multi_bus_checkpoint_resume_matches_when_outage_applied_after_restore() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let transfer = IslandTransfer::immediate(20.0).expect("valid transfer");
+    let mut donor = build_multi_bus_dwelling(dir.path(), transfer);
+    donor.step().expect("utility-up step");
+    donor.set_grid_voltage(0.0).expect("outage");
+    donor.step().expect("outage transfer step");
+
+    let checkpoint = donor.save_checkpoint().expect("save checkpoint");
+
+    let mut restored = build_multi_bus_dwelling(dir.path(), transfer);
+    restored.load_checkpoint(checkpoint).expect("restore");
+    restored
+        .set_grid_voltage(0.0)
+        .expect("outage after restore");
+
+    donor.step().expect("donor island step");
+    restored.step().expect("restored island step");
+    assert_eq!(
+        restored.telemetry().expect("telemetry"),
+        donor.telemetry().expect("telemetry"),
+        "applying the outage after load_checkpoint must continue the formed island on bits"
+    );
+}
+
+/// A mid-outage checkpoint restored into a dwelling whose current run input
+/// is utility-up must keep the checkpointed outage view between steps, then
+/// collapse the island on the next step without another transfer edge.
+#[test]
+fn mid_outage_checkpoint_resume_with_utility_up_input_reconnects_cleanly() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let transfer = IslandTransfer::immediate(20.0).expect("valid transfer");
+    let mut donor = build_multi_bus_dwelling(dir.path(), transfer);
+    donor.step().expect("utility-up step");
+    donor.set_grid_voltage(0.0).expect("outage");
+    donor.step().expect("outage transfer step");
+
+    let checkpoint = donor.save_checkpoint().expect("save checkpoint");
+
+    let mut restored = build_multi_bus_dwelling(dir.path(), transfer);
+    restored.load_checkpoint(checkpoint).expect("restore");
+    assert!(restored.latest_env().grid.grid_outage());
+    assert!(restored.latest_env().grid.bus_islanded(BusId(1)));
+
+    donor.set_grid_voltage(1.0).expect("utility restoration");
+    donor.step().expect("donor restoration step");
+    restored.step().expect("restored utility-up step");
+    assert!(!restored.latest_env().grid.grid_outage());
+    assert!(!restored.latest_env().grid.any_bus_islanded());
+    assert_eq!(
+        restored.telemetry().expect("telemetry"),
+        donor.telemetry().expect("telemetry"),
+        "the current utility-up run input must reconnect the restored dwelling on bits"
+    );
+}
+
+/// A StepLag checkpoint taken on the outage's initial dead-bus step has no
+/// island voltage, so restore must infer the prior outage from the dead main
+/// fraction. Applying the same outage after restore must form the island on
+/// the next step rather than repeating the dead-bus leading edge.
+#[test]
+fn step_lag_checkpoint_resume_with_outage_applied_after_restore_forms_on_schedule() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut donor = build_multi_bus_dwelling(dir.path(), IslandTransfer::StepLag);
+    donor.step().expect("utility-up step");
+    donor.set_grid_voltage(0.0).expect("outage");
+    donor.step().expect("initial dead-bus step");
+    assert!(!donor.latest_env().grid.bus_energized(BusId::MAIN));
+
+    let checkpoint = donor.save_checkpoint().expect("save checkpoint");
+
+    let mut restored = build_multi_bus_dwelling(dir.path(), IslandTransfer::StepLag);
+    restored.load_checkpoint(checkpoint).expect("restore");
+    restored
+        .set_grid_voltage(0.0)
+        .expect("outage after restore");
+
+    donor.step().expect("donor island-forming step");
+    restored.step().expect("restored island-forming step");
+    assert!(
+        restored.latest_env().grid.bus_islanded(BusId(1)),
+        "the sub-bus island must form on this step; restored grid: {:?}; donor grid: {:?}",
+        restored.latest_env().grid,
+        donor.latest_env().grid
+    );
+    assert_eq!(
+        restored.telemetry().expect("telemetry"),
+        donor.telemetry().expect("telemetry"),
+        "a restored initial dead-bus step must continue into island formation on bits"
+    );
+}
+
+/// The symmetric reverse ordering: a utility-up checkpoint loaded onto a
+/// dwelling that already carries an outage override must restore the
+/// utility-up between-steps view and then enter the outage on the following
+/// step exactly as the uninterrupted run would.
+#[test]
+fn utility_up_checkpoint_restored_after_outage_override_enters_outage_cleanly() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let transfer = IslandTransfer::immediate(20.0).expect("valid transfer");
+    let mut donor = build_multi_bus_dwelling(dir.path(), transfer);
+    donor.step().expect("utility-up step");
+
+    let checkpoint = donor.save_checkpoint().expect("save checkpoint");
+
+    let mut restored = build_multi_bus_dwelling(dir.path(), transfer);
+    restored
+        .set_grid_voltage(0.0)
+        .expect("outage before restore");
+    restored.load_checkpoint(checkpoint).expect("restore");
+
+    assert!(
+        !restored.latest_env().grid.grid_outage(),
+        "a utility-up checkpoint must restore a utility-up between-steps view"
+    );
+    assert!(
+        !restored.latest_env().grid.bus_islanded(BusId(1)),
+        "no island is formed before the outage begins"
+    );
+    assert!(
+        !restored.telemetry().expect("telemetry").islanded,
+        "the restored utility-up step is not islanded"
+    );
+
+    // The outage then takes effect on the next step, exactly as it would
+    // have on the donor.
+    donor.set_grid_voltage(0.0).expect("outage");
+    donor.step().expect("donor outage step");
+    restored.step().expect("restored outage step");
+    assert_eq!(
+        restored.telemetry().expect("telemetry"),
+        donor.telemetry().expect("telemetry"),
+        "a utility-up checkpoint restored after an outage override must enter \
+         the outage on the same bits as the uninterrupted run"
+    );
+}
+
 /// A checkpoint taken after a roster change that removes a sub-bus carries
 /// the current topology's electrical state and restores before the next
 /// step, just as a checkpoint taken after an ordinary equipment removal

@@ -697,7 +697,7 @@ impl Equipment for Dehumidifier {
             parasitic_electric_w: 0.0,
             nominal_electric_w: 0.0,
         });
-        crate::config::stamp_electrical_bus(&mut self.ports, config.electrical_bus_id);
+        crate::config::stamp_electrical_bus(&mut self.ports, config)?;
         Ok(())
     }
 

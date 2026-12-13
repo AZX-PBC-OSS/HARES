@@ -3210,6 +3210,40 @@ fn single_bus_bypass_ups_islands_on_stored_energy() {
     );
 }
 
+/// A bypass UPS actively passing through its live input bus delivers no
+/// pack discharge, so it must not be counted as an upstream island source;
+/// once its input is dead it islands on stored energy and reports its
+/// capability.
+#[test]
+fn available_island_discharge_is_none_while_bypassing_and_some_on_input_loss() {
+    let bat = make_bypass_battery(
+        Some(5000.0),
+        Some(1.0),
+        Some(0.0),
+        Some(vec![BusId(1)]),
+        0.6,
+    );
+
+    // Utility up: MAIN is live, the UPS passes through, no pack discharge.
+    let pass_through_env = base_env();
+    assert_eq!(
+        bat.available_island_discharge_w(&pass_through_env, Duration::from_secs(60)),
+        None,
+        "a bypass UPS passing through a live input must contribute no island discharge"
+    );
+
+    // Utility out and MAIN dead: the UPS opens its switch and islands BusId(1).
+    let mut island_env = base_env();
+    island_env.grid.voltage_pu = 0.0;
+    island_env.grid.island_bus_voltage_pu = None;
+    island_env.grid.main_energized_fraction = 0.0;
+    assert_eq!(
+        bat.available_island_discharge_w(&island_env, Duration::from_secs(60)),
+        Some(5000.0),
+        "an islanding bypass UPS must still report its discharge capability"
+    );
+}
+
 /// A hybrid source's advertised delivery also respects its pack's electrical
 /// ceiling, independently of its shared-inverter and nameplate ratings.
 #[test]
@@ -3226,7 +3260,7 @@ fn available_island_discharge_reflects_hybrid_pack_electrical_limit() {
     let bat = make_hybrid_with_config(config, &env);
 
     let available = bat
-        .available_island_discharge_w(Duration::from_secs(60))
+        .available_island_discharge_w(&env, Duration::from_secs(60))
         .expect("a charged hybrid is an island source");
     let cell_ocv = hares_equipment::OcvTable::default_li_nmc().voltage_at_soc(0.9);
     let pack_ocv = 96.0 * cell_ocv;
@@ -3309,7 +3343,7 @@ fn available_island_discharge_reflects_nameplate_and_soc_headroom() {
     let mut bat = Battery::new(config.clone());
     bat.init(&config, &env).expect("init");
     assert_eq!(
-        bat.available_island_discharge_w(Duration::from_secs(60)),
+        bat.available_island_discharge_w(&env, Duration::from_secs(60)),
         Some(5000.0),
         "ample stored energy reports the nameplate discharge limit"
     );
@@ -3321,7 +3355,7 @@ fn available_island_discharge_reflects_nameplate_and_soc_headroom() {
     let mut bat = Battery::new(config.clone());
     bat.init(&config, &env).expect("init");
     let available = bat
-        .available_island_discharge_w(Duration::from_secs(60))
+        .available_island_discharge_w(&env, Duration::from_secs(60))
         .expect("an island source reports its capability");
     let expected = (0.151 - 0.15) * 13.5 * 3.6e6 / 60.0 * 0.97;
     assert!(

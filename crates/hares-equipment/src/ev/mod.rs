@@ -2331,7 +2331,7 @@ impl Equipment for Ev {
         self.ready_by_power_warned = false;
         self.warnings.clear();
         self.init_typed(config, env)?;
-        crate::config::stamp_electrical_bus(&mut self.ports, config.electrical_bus_id);
+        crate::config::stamp_electrical_bus(&mut self.ports, config)?;
         Ok(())
     }
 
@@ -2372,10 +2372,13 @@ impl Equipment for Ev {
     }
 
     fn supports_bidirectional_power(&self) -> bool {
-        // V2G (grid export) is the capability a sub-bus placement cannot
-        // model: a V2G-capable vehicle must island/feed the main bus under
-        // the dwelling's one V2G component. V2L (vehicle-to-load) only feeds
-        // the vehicle's own loads and is not a bus-export capability.
+        // V2G (grid export) is a bidirectional capability distinct from
+        // V2L: a V2G vehicle can export to the grid, while a V2L-only
+        // vehicle backs the home bus during an outage without exporting.
+        // `BusTopology` rejects a V2G vehicle here with the specific
+        // bidirectional message and rejects a V2L-only vehicle through
+        // `is_island_source_capable`, since neither can be modeled on a
+        // sub-bus.
         self.v2g_enabled
     }
 

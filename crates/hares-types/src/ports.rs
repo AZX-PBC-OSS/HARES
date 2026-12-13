@@ -2096,7 +2096,7 @@ mod tests {
     }
 
     // =======================================================================
-    // T-0084: Fluid accumulator thermal_power_w accumulation
+    // Fluid accumulator thermal_power_w accumulation
     // =======================================================================
 
     #[test]
@@ -2157,7 +2157,7 @@ mod tests {
     }
 
     // =======================================================================
-    // T-0132: PortContribution unit consistency — all power fields in W
+    // PortContribution unit consistency: all power fields in W
     // =======================================================================
 
     #[test]

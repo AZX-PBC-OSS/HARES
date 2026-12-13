@@ -10,13 +10,14 @@
 //!
 //! The topology fails closed at assembly on a shape the model cannot
 //! represent: a non-main generator, a non-main bidirectional (V2G) EV, a
-//! standalone PV on a sub-bus, two sources claiming one sub-bus, a
-//! multi-bus bypass UPS with no explicit scope, or a topology cycle. An
-//! inline bypass UPS may overlap an upstream source's scope when its input
-//! bus lies inside that scope: its output buses then join the input bus's
-//! island component. An empty backed sub-bus is a warning, not an error:
-//! loads may be added after the source, so incremental assembly stays
-//! possible.
+//! standalone PV on a sub-bus, an unscoped whole-home island source (a
+//! V2L EV or unscoped grid-forming battery) on a sub-bus, two sources
+//! claiming one sub-bus, a multi-bus bypass UPS with no explicit scope, or
+//! a topology cycle. An inline bypass UPS may overlap an upstream source's
+//! scope when its input bus lies inside that scope: its output buses then
+//! join the input bus's island component. An empty backed sub-bus is a
+//! warning, not an error: loads may be added after the source, so
+//! incremental assembly stays possible.
 
 use hares_equipment::Equipment;
 use hares_types::{BusId, EndUse, HaresError, Warning};
@@ -169,7 +170,8 @@ fn source_scope(eq: &dyn Equipment, all_buses: &[BusId]) -> Option<Vec<BusId>> {
 /// # Errors
 ///
 /// [`HaresError::Equipment`] naming the offending equipment and bus when a
-/// non-main generator, V2G EV, or standalone PV is declared, when a
+/// non-main generator, V2G EV, or standalone PV is declared, when an
+/// unscoped whole-home island source is wired to a sub-bus, when a
 /// multi-bus bypass UPS declares no output scope, when two sources claim
 /// one sub-bus without the bypass overlap rule, when the backing graph has
 /// a cycle, or when a source backs an undeclared bus.
@@ -236,6 +238,18 @@ pub(crate) fn build(
                 "equipment '{name}' is a bidirectional (V2G) source wired to \
                  sub-bus {own}: a V2G vehicle must feed the main bus, not a \
                  sub-bus"
+            )));
+        }
+        // An island-capable source with no explicit scope backs every
+        // declared bus, including MAIN. Wired to a non-main input it would
+        // assign itself `all_buses` in `source_scope` and then fail the
+        // MAIN-bus arm below with a misleading cycle diagnosis; reject it
+        // here as the placement error it is.
+        if eq.is_island_source_capable() && eq.backed_buses().is_none() {
+            return Err(HaresError::Equipment(format!(
+                "equipment '{name}' is an unscoped whole-home island source wired to \
+                 sub-bus {own}: a source that backs every bus cannot be placed on a \
+                 sub-bus; place it on MAIN or declare an explicit backed_buses scope"
             )));
         }
     }
