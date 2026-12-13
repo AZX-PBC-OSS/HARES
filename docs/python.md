@@ -817,6 +817,41 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-13: the DX cooling coil now evaluates its steady full-on SHR at
+  the stage bracket's full-on capacity and matching airflow instead of the
+  part-load-scaled delivered capacity, a fractional multi-speed bracket
+  blends the low and high stage SHRs linearly, and a zero delivered
+  capacity skips the coil solver. Humid coils now remove latent heat at
+  part load rather than collapsing to a dry coil, so cooling runs longer
+  and the cooling electric end use rises while the thermal cooling load
+  shifts. Seven cooling-active manifests are re-captured.
+  `consumer_shape_900s` moves `envelope_loads_kwh.hvac_cooling_kwh`
+  3827.38 to 3803.93 kWh and `envelope_loads_kwh.duct_loss_kwh` -285.38
+  to -281.84 kWh, with `total_energy_kwh.per_end_use.hvac_cooling`
+  1409.19 to 1564.56 kWh, `efficiency.hvac_cooling_cop` 2.716 to 2.431
+  and `total_energy_kwh.gross_consumption_kwh` 12169.07 to 12324.44 kWh.
+  `full_year_hourly` moves cooling 553.54 to 538.90 kWh and duct loss
+  1953.77 to 1957.06 kWh, with per-end-use cooling 453.53 to 464.25 kWh,
+  COP 1.221 to 1.161 and gross 9177.38 to 9187.98 kWh. The DST
+  `full_year_900s_dst` moves cooling 396.88 to 392.03 kWh and heating
+  9880.59 to 9884.35 kWh, with per-end-use cooling 382.32 to 389.44
+  kWh, COP 1.038 to 1.007, water heating 1080.49 to 1080.50 kWh and
+  gross 13526.16 to 13535.72 kWh. `der_pv_battery_ev_900s` moves cooling
+  19.00 to 18.84 kWh with per-end-use cooling 6.72 to 6.98 kWh and COP
+  2.827 to 2.698; `economizer_shoulder_season` moves cooling 16.324 to
+  16.291 kWh with per-end-use cooling 13.561 to 13.577 kWh and COP 1.204
+  to 1.200; `fleet_same_offset_300s` moves its three Room-AC homes'
+  per-end-use cooling 1.677 to 1.689, 8.861 to 8.862 and 4.592 to 4.621
+  kWh. `resstock_2025_fleet` carries no metrics rows; its aggregate
+  frame's `Total Electric Power (kW)`, `Total Reactive Power (kVAR)`,
+  `Temperature - Indoor (C)`, `Room AC Electric Power (kW)`, `Heat Pump
+  Water Heater Electric Power (kW)`, `HVAC Cooling End Use Electric Power
+  (kW)` and `Water Heating End Use Electric Power (kW)` columns move
+  while its `covered_weight`, `fleet_report` and `homes` products stay
+  bitwise identical. The other five manifests are bitwise identical:
+  `der_pv_battery_900s`, `fleet_mixed_offset`, `leap_year_february_900s`,
+  `month_boundary_billing_3600s` and `weather_wrap_900s`.
+
 - 2026-12-13: the heat pump water heater maps HPXML `<HeatingCapacity>`
   onto its compressor thermal output and `<BackupHeatingCapacity>` onto its
   backup element, autosizes an omitted compressor from the effective rated

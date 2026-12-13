@@ -13,6 +13,24 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Changed: DX cooling now evaluates its sensible heat ratio (SHR) at the
+  stage bracket's steady full-on capacity and matching airflow, at the
+  post-fan-shaft-heat entering air, instead of at the part-load-scaled
+  delivered capacity. A humid coil therefore keeps removing latent heat at
+  part load instead of collapsing toward a dry coil: the assembled
+  humid-climate mini-split cooler moves from the broken low-latent summer regime to about
+  17% of its coil cooling. A fractional multi-speed bracket evaluates the low and high
+  stages independently and blends the SHRs linearly, matching EnergyPlus
+  and OCHRE, and a zero delivered capacity (a latched hold or a full
+  economizer free-cooling credit) skips the coil solver and rests its
+  diagnostics on the entering air. The constant-fan Henderson-Rengarajan
+  (1996) latent-degradation correction is removed: it applied only to
+  continuous-fan operation, which the cycling-AUTO residential DX units
+  this codebase builds never reach, and the reported SHR already came from
+  the coil physics. Seven cooling-active golden manifests are re-captured
+  and the other five stay bitwise identical; the movement is recorded in
+  the numeric log under [docs/python.md](docs/python.md).
+
 - Changed: HPXML water heater resolution and the heat pump water heater's
   physics. `<HeatingCapacity>` (thermal output) now reaches
   `compressor_power_w` instead of `backup_element_power_w`,

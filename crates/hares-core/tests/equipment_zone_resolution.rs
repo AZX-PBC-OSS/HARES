@@ -80,7 +80,7 @@ fn bldg0000007_config() -> DwellingConfig {
     }
 }
 
-/// The supply loop of the fixture's own water heater, so a probe heater can
+/// The supply loop of the fixture's own water heater, so an added heater can
 /// join a frozen port table that already carries that loop's accumulator.
 fn fixture_water_heater_loop(dwelling: &Dwelling) -> LoopId {
     dwelling
@@ -93,7 +93,7 @@ fn fixture_water_heater_loop(dwelling: &Dwelling) -> LoopId {
         .expect("the fixture carries a storage water heater with a supply loop")
 }
 
-fn probe_water_heater(
+fn loop_water_heater(
     name: &str,
     loop_id: LoopId,
     zone_type: Option<&str>,
@@ -153,8 +153,8 @@ fn ambient_water_heater_joins_after_stepping_has_begun() {
             dwelling.step().expect("fixture steps");
         }
         let loop_id = fixture_water_heater_loop(&dwelling);
-        let heater = probe_water_heater("Probe WH", loop_id, Some(location), dwelling.latest_env())
-            .unwrap_or_else(|err| panic!("{location}: probe heater inits: {err}"));
+        let heater = loop_water_heater("Added WH", loop_id, Some(location), dwelling.latest_env())
+            .unwrap_or_else(|err| panic!("{location}: added heater inits: {err}"));
         dwelling
             .add_equipment(heater)
             .unwrap_or_else(|err| panic!("{location}: add after step 3 must succeed: {err}"));
@@ -170,7 +170,7 @@ fn ambient_water_heater_joins_after_stepping_has_begun() {
 fn water_heater_without_zone_or_location_fails_init() {
     let dwelling = Dwelling::from_config(bldg0000007_config()).expect("dwelling builds");
     let loop_id = fixture_water_heater_loop(&dwelling);
-    let err = probe_water_heater("Unplaced WH", loop_id, None, dwelling.latest_env())
+    let err = loop_water_heater("Unplaced WH", loop_id, None, dwelling.latest_env())
         .err()
         .expect("no zone_id and no location must fail init");
     assert!(
@@ -942,8 +942,8 @@ fn the_equivalent_battery_holds_the_multiplied_zone_capacitance() {
 /// A home whose HPXML has neither a ClimateZoneIECC nor a water heater
 /// location takes its IECC zone from the weather station, as OS-HPXML
 /// does, and the water heater default follows that zone: `base.xml` has a
-/// conditioned basement, which IECC 5B (Denver) picks, while IECC 1A
-/// (Miami) has only garage and conditioned space in its hierarchy.
+/// conditioned basement, which IECC 5B picks, while IECC 1A has only
+/// garage and conditioned space in its hierarchy.
 #[test]
 fn water_heater_default_follows_the_weather_station_climate_zone() {
     let sample = project_root().join("vendors/OCHRE/test/OS-HPXML Sample Files/base.xml");

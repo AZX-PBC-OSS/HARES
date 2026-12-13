@@ -1,7 +1,7 @@
-//! The assembled multi-speed mini-split cooler in summer.
+//! Assembled DX cooling in humid summer weather.
 //!
-//! The committed ResStock `bldg0000006` dwelling (Miami, a variable-speed
-//! mini-split cooler) is built through the real `Dwelling::from_config`
+//! The committed ResStock `bldg0000006` dwelling (a variable-speed
+//! mini-split cooler in a humid climate) is built through the real `Dwelling::from_config`
 //! entry point and stepped through a July window. The test reads the
 //! cooler's own published telemetry, not an internal config field, and
 //! pins these claims the assembled resolver-to-equipment path must hold:
@@ -18,6 +18,9 @@
 //!   curve lookup stays in bounds. A truncated multi-stage curve set
 //!   (more than the broadcast pair but fewer than the stage count) is
 //!   the regression this pins.
+//!
+//! A second single-speed central-AC dwelling proves the 20-30% latent
+//! cooling acceptance band with the same coil and zone energy balances.
 
 use chrono::{Duration, FixedOffset, TimeZone};
 use hares_core::{Dwelling, DwellingConfig, DwellingSettings};
@@ -150,17 +153,19 @@ fn project_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// The committed Miami mini-split dwelling at a July window, 900 s steps.
-///
-/// The weather station is the fixture's own (`G1200860`), so the run reads
-/// the same climate the HPXML declares; the schedule is the fixture's own.
-fn summer_mshp_dwelling() -> Dwelling {
-    let bldg_dir = project_root().join("tests/fixtures/resstock/2025.1/bldg0000006");
+/// A committed dwelling at a July window, 900 s steps, with its own
+/// weather station and schedule.
+fn summer_dwelling(bldg: &str, weather: &str, utc_offset_hours: i32) -> Dwelling {
+    let bldg_dir = project_root()
+        .join("tests/fixtures/resstock/2025.1")
+        .join(bldg);
     let config = DwellingConfig {
         hpxml: InputSource::Path(bldg_dir.join("home.xml")),
         schedule: Some(InputSource::Path(bldg_dir.join("in.schedules.csv"))),
         weather: WeatherInput::Path(
-            project_root().join("tests/fixtures/resstock/2025.1/weather/G1200860_2018.csv"),
+            project_root()
+                .join("tests/fixtures/resstock/2025.1/weather")
+                .join(weather),
         ),
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(
@@ -169,8 +174,8 @@ fn summer_mshp_dwelling() -> Dwelling {
                 max_memory_rows: None,
                 scenario_seed: None,
                 schedule_diversity: Default::default(),
-                start_time: FixedOffset::west_opt(5 * 3600)
-                    .expect("UTC-5 is a valid offset")
+                start_time: FixedOffset::west_opt(utc_offset_hours * 3600)
+                    .expect("the fixture's UTC offset is valid")
                     .with_ymd_and_hms(2018, 7, 15, 0, 0, 0)
                     .unwrap(),
                 duration: Duration::days(5),
@@ -195,7 +200,17 @@ fn summer_mshp_dwelling() -> Dwelling {
             None,
         ),
     };
-    Dwelling::from_config(config).expect("the committed bldg0000006 dwelling must build")
+    Dwelling::from_config(config).expect("the committed summer dwelling must build")
+}
+
+/// The committed humid-climate mini-split dwelling.
+fn summer_mshp_dwelling() -> Dwelling {
+    summer_dwelling("bldg0000006", "G1200860_2018.csv", 5)
+}
+
+/// The committed single-speed central-AC dwelling.
+fn summer_central_ac_dwelling() -> Dwelling {
+    summer_dwelling("bldg0000011", "G3901530_2018.csv", 5)
 }
 
 /// The dwelling's cooler telemetry on a cooling step, by its declared end
@@ -263,7 +278,7 @@ fn summer_mini_split_cooling_runs_restored_stage_curves_and_active_part_load() {
 
     assert!(
         cooling_steps >= 100,
-        "a July window in Miami must run the cooler on many steps, got {cooling_steps} of {total_steps}"
+        "a humid July window must run the cooler on many steps, got {cooling_steps} of {total_steps}"
     );
     assert!(
         total_cooling_wh > 1_000.0,
@@ -289,6 +304,127 @@ fn summer_mini_split_cooling_runs_restored_stage_curves_and_active_part_load() {
         "every per-stage curve lookup must stay in bounds: a truncated multi-stage \
          curve set (past the broadcast pair, short of the stage count) clamps"
     );
+}
+
+/// Assert that an assembled cooler dehumidifies as it cools: its latent
+/// removal is a substantial share of the coil's total cooling, the reported
+/// intensive SHR is exactly the delivered sensible share, and the coil's
+/// sensible and latent removal carry the same duct distribution efficiency
+/// into the served split, so the delivered energy balances close at both
+/// boundaries.
+fn assert_humid_cooling_balances(
+    mut dwelling: Dwelling,
+    expected_latent_fraction: std::ops::RangeInclusive<f64>,
+) {
+    let total_steps = dwelling.clock.total_steps();
+
+    let mut cooling_steps = 0u64;
+    let mut coil_sensible_wh = 0.0_f64;
+    let mut coil_latent_wh = 0.0_f64;
+
+    for step in 0..total_steps {
+        let result = dwelling
+            .step()
+            .unwrap_or_else(|err| panic!("summer step {step} must succeed: {err:?}"));
+        if result.hvac_cooling_w <= 1e-6 {
+            continue;
+        }
+        cooling_steps += 1;
+        let telemetry = cooler_telemetry(&dwelling, step);
+        let coil_sensible = telemetry
+            .get(tk::COIL_SENSIBLE_COOLING_W)
+            .unwrap_or_else(|| {
+                panic!("step {step}: a cooling step must publish its coil sensible output")
+            });
+        let coil_latent = telemetry.get(tk::COIL_LATENT_COOLING_W).unwrap_or_else(|| {
+            panic!("step {step}: a cooling step must publish its coil latent output")
+        });
+        let served_sensible = telemetry.get(tk::SENSIBLE_COOLING_W).unwrap_or_else(|| {
+            panic!("step {step}: a cooling step must publish its served sensible output")
+        });
+        let served_latent = telemetry.get(tk::LATENT_COOLING_W).unwrap_or_else(|| {
+            panic!("step {step}: a cooling step must publish its served latent output")
+        });
+        let shr = telemetry
+            .get(tk::SHR)
+            .unwrap_or_else(|| panic!("step {step}: a cooling step must publish its SHR"));
+
+        let coil_total = coil_sensible + coil_latent;
+        assert!(
+            coil_total > 0.0,
+            "step {step}: the coil must deliver positive total cooling, got {coil_total} W"
+        );
+        assert!(
+            (coil_sensible / coil_total - shr).abs() < 1e-9,
+            "step {step}: the reported intensive SHR {shr} must equal the coil's delivered \
+             sensible share {}",
+            coil_sensible / coil_total,
+        );
+        let fan_heat = telemetry
+            .get(tk::FAN_HEAT_W)
+            .unwrap_or_else(|| panic!("step {step}: a cooling step must publish its fan heat"));
+        // The zone's net sensible removal is the coil's served sensible output
+        // less the fan's zone heat, so the delivered energy closes at the zone
+        // boundary as well as at the coil split.
+        assert!(
+            (result.hvac_cooling_w - (served_sensible - fan_heat)).abs()
+                <= 1e-9 * served_sensible.abs().max(1.0),
+            "step {step}: the zone's net sensible removal {} W must be the served sensible \
+             output {served_sensible} W less the fan's zone heat {fan_heat} W",
+            result.hvac_cooling_w,
+        );
+        let served_total = served_sensible + served_latent;
+        assert!(
+            served_total > 0.0 && served_total <= coil_total + 1e-9 * coil_total,
+            "step {step}: the served total {served_total} W must be the duct-distributed share \
+             of the coil total {coil_total} W"
+        );
+        // One duct distribution efficiency applies to both the sensible and
+        // latent coil output, so the latent that reaches the zone is the coil
+        // latent scaled by the same fraction the sensible carries.
+        let dse = served_sensible / coil_sensible;
+        assert!(
+            (served_latent - coil_latent * dse).abs() <= 1e-9 * coil_latent.abs().max(1.0),
+            "step {step}: the served latent {served_latent} W must be the coil latent \
+             {coil_latent} W at the sensible's duct distribution efficiency {dse}"
+        );
+
+        coil_sensible_wh += coil_sensible * STEP_HOURS;
+        coil_latent_wh += coil_latent * STEP_HOURS;
+    }
+
+    assert!(
+        cooling_steps >= 100,
+        "a humid July window must run the cooler on many steps, got {cooling_steps} of {total_steps}"
+    );
+    let coil_total_wh = coil_sensible_wh + coil_latent_wh;
+    assert!(
+        coil_total_wh > 1_000.0,
+        "the summer window must deliver real coil cooling energy, got {coil_total_wh:.1} Wh"
+    );
+    let latent_fraction = coil_latent_wh / coil_total_wh;
+    assert!(
+        expected_latent_fraction.contains(&latent_fraction),
+        "humid-summer cooling must remove the expected latent share {expected_latent_fraction:?}, \
+         got {:.2}% ({coil_latent_wh:.1} Wh latent of {coil_total_wh:.1} Wh)",
+        latent_fraction * 100.0,
+    );
+}
+
+/// The committed mini-split's per-stage SHRs put its latent share below the
+/// single-speed central AC's band while remaining well above the broken
+/// low-latent regime.
+#[test]
+fn summer_mini_split_delivers_humid_latent_cooling_with_balanced_split() {
+    assert_humid_cooling_balances(summer_mshp_dwelling(), 0.15..=0.20);
+}
+
+/// The assembled central AC also closes the same coil and zone energy
+/// balances. Its rated SHR of 0.73 puts the humid-summer latent share in the
+/// 20-30% acceptance band, rather than the multi-speed mini-split's lower band.
+#[test]
+fn summer_central_ac_delivers_twenty_to_thirty_percent_latent_cooling() {
+    assert_humid_cooling_balances(summer_central_ac_dwelling(), 0.20..=0.30);
 }
 
 /// A small external capacity limit makes the restored capacity curve directly

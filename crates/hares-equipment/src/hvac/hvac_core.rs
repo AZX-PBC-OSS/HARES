@@ -2701,14 +2701,14 @@ mod tests {
     /// past the configured curve set clamps to the last same-type
     /// curve, and the firing is recorded at the site whose count the
     /// dwelling's census drains beside the equipment health counter.
-    /// A firing that went uncounted fails the probe.
+    /// A firing that went uncounted fails the test.
     #[cfg(feature = "observe")]
     #[test]
     fn clamp_census_counts_the_curve_index_clamp() {
         use hares_types::clamp_census::{self, ClampSite};
 
         // Drain whatever an earlier test left on this thread's tally:
-        // the probe asserts its own firing.
+        // the test asserts its own firing.
         let _ = clamp_census::take();
 
         let mut hvac = HvacEquipment::new(HvacEquipmentType::Other, ZoneId(1));
@@ -2721,20 +2721,20 @@ mod tests {
             1,
             "the out-of-bounds curve evaluation records its clamp"
         );
-        assert_eq!(census.total(), 1, "no other site fires in this probe");
+        assert_eq!(census.total(), 1, "no other site fires in this test");
     }
 
     /// The clamp census counts the part-load flow fraction's bounds: a
     /// flow fraction outside the configured `[ff_min, ff_max]` is held
     /// to the bounds before the ff quadratic evaluates, and the firing
-    /// is recorded. A firing that went uncounted fails the probe.
+    /// is recorded. A firing that went uncounted fails the test.
     #[cfg(feature = "observe")]
     #[test]
     fn clamp_census_counts_the_flow_fraction_bounds() {
         use hares_types::clamp_census::{self, ClampSite};
 
         // Drain whatever an earlier test left on this thread's tally:
-        // the probe asserts its own firing.
+        // the test asserts its own firing.
         let _ = clamp_census::take();
 
         let mut hvac = HvacEquipment::new(HvacEquipmentType::Other, ZoneId(1));
@@ -2748,7 +2748,7 @@ mod tests {
             1,
             "the out-of-bounds flow fraction records its clamp"
         );
-        assert_eq!(census.total(), 1, "no other site fires in this probe");
+        assert_eq!(census.total(), 1, "no other site fires in this test");
     }
 
     #[test]

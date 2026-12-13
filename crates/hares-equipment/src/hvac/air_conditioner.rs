@@ -3397,7 +3397,7 @@ mod tests {
         // hysteresis), IdealCapacity — while the water-heater arms reject
         // the same DutyCycle domain and the central validator rejects all
         // of these on the checked path. Negative IdealCapacity is
-        // legitimate here (cooling), so the probe is non-finite only.
+        // legitimate here (cooling), so the checked values are non-finite only.
         let cfg = ac_config();
         let mut eq = AirConditioner::new(cfg.clone());
         let e = env(24.0, 0.01, 18.0, 30.0);
@@ -5321,8 +5321,8 @@ mod tests {
         );
     }
 
-    /// Z4's witness: the `pf = 0.0` sentinel is a reactive-only switch.
-    /// The attack's scenario: a unit sidecar carrying the pump row's real
+    /// The `pf = 0.0` sentinel is a reactive-only switch.
+    /// The scenario: a unit sidecar carrying the pump row's real
     /// side with the sentinel (zp 0.72, ip -0.98, pp 1.26, pf 0.0) is
     /// accepted by validate_zip_sums (the real sum is 1.0; the reactive
     /// sum is unconstrained when pf = 0). At 0.5 pu the compressor follows
@@ -8205,9 +8205,8 @@ mod tests {
 
     /// When per-stage SHRs are provided on a multi-speed AC, `rated_shr`
     /// must be the full-load (last) stage value, not the lowest speed's.
-    /// (number_of_speeds validation permits 1, 2, or 4; ticket T-0436 uses
-    /// a 3-stage example for illustration but the test uses 4 stages for
-    /// compatibility with the existing validation constraint.)
+    /// The validation permits 1, 2, or 4 speeds, so the test uses 4 stages
+    /// while checking that the last stage supplies the rated value.
     #[test]
     fn rated_shr_is_full_load_stage_shr() {
         let cfg = ac_config_with(|typed| {
@@ -8278,6 +8277,11 @@ mod tests {
         assert!(
             actual_rated_latent_w > buggy_rated_latent_w,
             "fix produces larger rated_latent_w baseline (3_000 > 1_500)"
+        );
+        #[cfg(feature = "observe")]
+        assert!(
+            (eq.telemetry().get("rated_latent_w").unwrap() - 3_000.0).abs() < 1e-9,
+            "the published diagnostic must carry the same top-stage latent capacity"
         );
     }
 
@@ -9000,7 +9004,7 @@ mod tests {
             econ.damper.minimum_oa_flow_m3_s = 0.8;
         });
         // The init records the clamp on this thread's per-step tally; drain
-        // whatever an earlier test left so the probe asserts its own firing.
+        // whatever an earlier test left so this test asserts its own firing.
         #[cfg(feature = "observe")]
         let _ = hares_types::clamp_census::take();
         let mut eq = AirConditioner::new(cfg.clone());
@@ -9026,7 +9030,7 @@ mod tests {
             assert_eq!(
                 census.total(),
                 1,
-                "no other clamp fires in this probe, so the census names the damper limit alone"
+                "no other clamp fires in this test, so the census names the damper limit alone"
             );
         }
     }

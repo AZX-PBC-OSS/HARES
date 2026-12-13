@@ -4,6 +4,55 @@ Recorded decisions where HARES resolves an input the HPXML file does not
 state, or refuses to. Each entry names the rule, the source, and why the
 stricter behaviour is correct for this codebase.
 
+## DX cooling SHR is a full-on intensive property with a linear multi-speed blend
+
+The DX cooling coil's sensible heat ratio is evaluated once per step at the
+stage bracket's pre-startup, pre-part-load, pre-economizer,
+pre-space-fraction steady full-on capacity, paired with that stage's
+matching airflow, its own coil `Ao`, and the post-fan-shaft-heat entering
+dry-bulb and humidity ratio. It does not read the delivered part-load
+capacity, the startup ramp, the economizer free-cooling credit, or the
+space fraction: those scale the delivered capacity after the split, so
+`sensible = delivered_capacity * SHR` and
+`latent = delivered_capacity - sensible`. A fractional multi-speed bracket
+solves the low and high stages independently at their own full-on
+capacity, airflow, and `Ao` and blends linearly,
+`SHR = (1 - f) * SHR_lo + f * SHR_hi`. Zero delivered capacity (a latched
+hold or a full economizer free-cooling credit) skips the coil solver and
+rests `SHR`, the supply temperature, and the apparatus dew point on the
+entering air.
+
+Source: EnergyPlus evaluates the DX coil's steady-state SHR at the full-on
+stage capacity and airflow (`DXCoils.cc:9764-9788`) and blends the low and
+high stages linearly for a fractional multi-speed bracket
+(`DXCoils.cc:13286`); OCHRE's `update_shr` uses the same per-stage linear
+blend structure (`vendors/OCHRE/ochre/Equipment/HVAC.py:485-510`). The
+previous code passed
+the part-load-scaled delivered capacity with the full stage airflow into
+the coil solver, so the enthalpy drop across the coil shrank with part
+load, the apparatus dew point rose above the entering dew point, and the
+SHR collapsed toward one (roughly 4-5% latent in a humid summer). The
+AHRI 210/240 rated test point (`python/hares/defaults/HVAC Multispeed
+Parameters.csv` per-stage `SHR` columns) seeds each stage's `Ao` through
+`compute_coil_ao_by_stage`, so each stage's own SHR drives its own coil
+effectiveness.
+
+The constant-fan Henderson-Rengarajan (1996) latent-degradation model was
+removed. Residential DX cooling in HARES runs a cycling-AUTO fan (the
+blower's draw follows the part-load ratio), and EnergyPlus applies the
+Henderson-Rengarajan correction only to continuous-fan operation
+(`DXCoils.cc:9965-9972`); no cooling unit this codebase builds has that
+operating mode, and the reported SHR already comes from the coil physics.
+Continuous-fan operation, which would need off-step blower
+electricity, off-step fan heat, and a thermostat `FAN=ON` control with no
+HPXML source here, is not modeled.
+
+The direction of the delta: humid-climate latent removal rises to a
+realistic share (the assembled humid-climate mini-split cooler moves from
+the broken low-latent summer regime to about 17% of its coil cooling), and
+the seven cooling-active golden manifests move while the five manifests
+with zero delivered cooling stay bitwise identical.
+
 ## ConditionedBuildingVolume stays required
 
 `BuildingSummary/BuildingConstruction/ConditionedBuildingVolume` is
@@ -867,12 +916,12 @@ whole 60 s steps, 240 s over 210 s), 1.00 at 300 s, 900 s and 3600 s
 Defrosting-step fraction is 0 there because the tracker is dormant). The
 documented tolerance: the realized duty's multiple of the documented
 fraction sits within 1.0 plus or minus 0.25 at every grid step (the
-defrost probe's duty-bound test, RED at the 1.33x/2.66x/5.32x readings,
-GREEN after). The boundary is a behavior surface, tested one step each
-side: at exactly 210 s the event is one whole step and the duty holds;
-one step below it the event spans two whole steps and the quantization
-approaches 2x (the discrete regime's own documented edge, the red team's
-attack surface); one step above it the continuous model owns the
+defrost duty-bound test, failing at the 1.33x/2.66x/5.32x readings
+and passing after the repair). The boundary is a behavior surface, tested
+one step each side: at exactly 210 s the event is one whole step and the
+duty holds; one step below it the event spans two whole steps and the
+quantization approaches 2x (the discrete regime's own documented edge and
+boundary risk); one step above it the continuous model owns the
 multipliers and its metering is bit-identical to the continuous model
 alone. Direction of the delta: the ASHP-bearing goldens re-captured
 again (`fleet_mixed_offset`, `leap_year_february_900s`,
@@ -1100,9 +1149,9 @@ occupant energy on the flagged days, never a renormalized remainder.
 
 ## The run state is held in SI units
 
-The run state — billing accumulators, metrics totals and peaks, equipment
+The run state (billing accumulators, metrics totals and peaks, equipment
 state and checkpoints, the electrical ports and summary, the per-step
-results and the telemetry under every reporting key — is held and
+results and the telemetry under every reporting key) is held and
 computed in SI: watts, joules, VAR and joules per metre. Every quantity
 leaves the engine's objects in SI, and each reporting surface converts
 once at its own boundary: the output columns convert once in the row
@@ -1282,7 +1331,7 @@ a one-ULP difference in a solar-geometry cosine becomes a last-bit
 difference in the step's fluxes, and the step repeats tens of thousands
 of times in a run, so the drift surfaces in sparse rows as multi-ULP
 differences in the products. Two proofs fixed the mechanism. The
-six-leg bisect: the macOS leg of the golden-agreement workflow is red
+six-leg bisect: the macOS leg of the golden-agreement workflow fails
 at every tree it can test, back to the first commit that carries golden
 manifests, so the divergence predates every state the goldens could
 have pinned on a code change. The reactive path's causal proof: pinning
@@ -1290,8 +1339,8 @@ the single transcendental on `resstock_2025_fleet`'s only transcendental
 surface (the ZIP load's `tan_phi`, `c432d527`) made that fixture
 identical on the macOS leg while every Linux golden stayed bitwise.
 
-The scope: 162 runtime call sites across 44 files (the probe branch's
-census, `d1e56d9f`) plus the four ASHRAE 152 `f64::exp` sites in
+The scope: 162 runtime call sites across 44 files (the call-site census
+at `d1e56d9f`) plus the four ASHRAE 152 `f64::exp` sites in
 `calculate_dse` the census missed. Every substitution is
 argument-for-argument into the same function family: no algebraic
 rewrite, no fma introduction, no precomputation. A runtime scan after
@@ -1420,8 +1469,8 @@ solver's brownout vectors at 0.5/0.7/0.88 pu).
 
 ## The typed equipment's draw evaluates its declared row at the actual voltage (the deep-sag entry's completion)
 
-The brownout round's attack (the F1/F2/F3 findings) caught the two
-halves of the load model disagreeing: the ZIP table scores each class a
+The brownout analysis caught the two halves of the load model
+disagreeing: the ZIP table scores each class a
 voltage response, while every typed equipment's real draw was pinned to
 constant power: the reactive-only projection forced the real side to
 `(0, 0, 1)` and only the reactive side of the row was used, so the
@@ -1447,8 +1496,8 @@ the static row's response is the draw's, and the row's elevation at
 deep sag degrades the effective COP exactly as the measured families'
 elevation implies. The control composition (duty, load fraction, power
 limit) acts on the rated draw and the voltage response multiplies the
-result: the multiplications commute with the shed (the round's B4c
-finding), and the power limit's threshold sees the true, voltage-scaled
+result: the multiplications commute with the shed, and the power
+limit's threshold sees the true, voltage-scaled
 draw. At the reference voltage the multiplier is exactly 1.0 (the
 model's declared pure redistribution, the coefficient sums validated to
 1), so every row whose coefficient sum is exactly 1.0 in
@@ -1460,7 +1509,7 @@ golden's ceiling-fan column and the cascade's metrics moved by one ulp
 and were re-captured (twice-identical), every other fixture bitwise
 unchanged. The recorded direction of the delta above still holds.
 
-Shape constraint (the round's F3 finding, now stated and enforced): the
+Shape constraint, stated and enforced: the
 evaluated response is monotone non-decreasing in voltage across the
 admitted [0.5, 1.5] pu band for every load class whose physics is
 monotone. The resistive classes are monotone increasing through their
@@ -1476,7 +1525,7 @@ never rises as the voltage falls. The concrete witness is the
 refrigerator class: its Bokhari 2014 row (5.03, -8.48, 4.45) is a
 second-order fit around nominal voltage whose quadratic extrapolation
 turns at 8.48/(2·5.03) = 0.842942 pu inside the admitted band: the
-round measured the refrigerator drawing 80.170430 W at 0.5 pu against
+measurement recorded the refrigerator drawing 80.170430 W at 0.5 pu against
 53.466985 W at 0.7 pu (1.4675x nominal at half voltage), the
 stalled-draw class, while this record says no stall model exists. The
 held form answers 0.875924 at every voltage below the turn: monotone,
@@ -1614,7 +1663,7 @@ The grid-signal channel's frequency input is accepted, validated and
 stored: `set_frequency` admits a finite value in [40, 80] Hz, rejects
 and counts out-of-band values at the boundary, and stores it in
 `GridState::frequency_hz` for the step. No residential load model reads it.
-The brownout round's B4d probe held a 59 Hz excursion beside a 0.7 pu
+The frequency-response check held a 59 Hz excursion beside a 0.7 pu
 sag and a pure 58 Hz excursion: every state channel (per-equipment
 power, zone temperatures, SOC, modes, the meter total, the reactive
 flows) was bitwise identical to the sag-only run. No residential load
@@ -1846,7 +1895,7 @@ the knob says. The parameter table, the provenance tiers and the
 `SimulationConfig.schedule_diversity` knob are docs/schedule-sources.md.
 ## The DER inverters answer the grid signals per IEEE 1547 when configured
 
-The brownout round's F8 finding: the PV at a sustained 0.5 pu sag held
+The recorded defect: the PV at a sustained 0.5 pu sag held
 2569.856304378 W bitwise, the same output as the 1.0 pu run, because the
 only voltage dependence a DER inverter had was the de-energized bus
 (`inverter_online = bus_energized(bus_id)`), and at restoration from an island
@@ -2093,13 +2142,13 @@ dispatch and limits as the live twin does.
 The layer's scope per DER class: the PV's inverter is governed at every
 step (a de-energized bus is the extreme under-voltage: the trip it
 produces is latched, and the return to service follows the enter-service
-delay, which closes F8's "immediately back at full output" half); the
+delay, which closes the immediate-restoration defect's other half); the
 battery's and the EV export's layers govern **grid-connected operation
 only** - on a utility-outage step the outage model's contract governs
 instead (its timers reset and a latched trip waits on the enter-service
 windows), because those inverters can be their island's grid-forming
 source and the layer must never trip one off the island it is holding up
-(the brownout round's F7 lesson). The EV's charge leg is the vehicle's
+(the islanded-operation constraint). The EV's charge leg is the vehicle's
 load-side behavior and never trips, but a storage profile's frequency
 response still governs it; the layer's trip tables gate the export leg
 alone, while the battery's layer gates its inverter's both legs (one
@@ -2263,8 +2312,8 @@ therefore burned three timesteps of the event per step and the
 ventilation two. The battery and the EV (one control pass per step)
 decremented before the step's dispatch, releasing one named step early.
 All of them advance the timer in `step()` now. Measured on the
-`cz6b_pv_battery_ev` fixture at 900 s (the brownout attack's B3a
-scenario): the release step formerly delivered 14.06 MJ against a 3.48
+`cz6b_pv_battery_ev` fixture at 900 s (the event-release scenario):
+the release step formerly delivered 14.06 MJ against a 3.48
 MJ correction need plus 0.34 MJ of gains offset (2.5x the
 computed-need bound; 4.05x the bare correction), driving the zone 25.63
 to 20.09 C in one step, 4.35 C below the 24.44 C setpoint, then a
