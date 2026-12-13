@@ -300,6 +300,10 @@ All typed HVAC equipment is covered by the class-defaults table in [power-factor
 - Single-stage rated capacity
 - Gas: `thermal_output = fuel_input * AFUE` (flue losses implicit in AFUE)
 - Electric: `thermal_output = electrical_input * efficiency`
+- Fan power from `<FanPowerWattsPerCFM>` (converted to the SI
+  `fan_power_w_per_m3_s` field), then `<FanPowerWatts>`, then the average
+  watts from `<ElectricAuxiliaryEnergy>` over 2080 h, then the
+  `0.365 W/CFM` default
 - Fan power proportional to heating duty
 - **Reactive power**: Gas furnace blower fan PF 0.87 (FAN class in [power-factor.md](./power-factor.md)). Electric furnace is per-component: element PF 1.0 (Q≡0, resistive) + blower fan PF 0.87, Q equals the blower component alone
 

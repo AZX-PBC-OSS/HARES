@@ -817,6 +817,70 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-13: four heating-HVAC corrections re-baseline the furnaces,
+  boilers and electric resistance heaters. Electric resistance
+  efficiency now resolves to `eir = 1.0 / eta`; the three electric
+  builders had stored the efficiency itself as the EIR, so a unit with
+  `eta < 1.0` drew less electricity than the heat it delivered, and a
+  non-finite or out-of-domain value now fails closed. A Python
+  resistance spec carries the direct `eir` instead of rewriting it as
+  `heating_efficiency`, and an autosize rebuild preserves the caller's
+  `eir`. A furnace now carries its specific fan power in SI
+  (`fan_power_w_per_m3_s`), so HPXML `<extension><FanPowerWattsPerCFM>`
+  reaches the model instead of collapsing to the `0.365 W/CFM` default,
+  and an `<ElectricAuxiliaryEnergy>` average divides by `2080 h`
+  (ANSI/RESNET/ICC 301-2019 4.4.6) instead of `8760 h`, raising an
+  EAE-derived fan 4.21 times. A gas furnace and a gas boiler carry their
+  typed combustion `fuel_type` on the descriptor, the fuel port and
+  `CoreOutput` instead of hardcoding natural gas. In continuous mode,
+  both boilers scale the circulation pump by the step's duty (`duty` for
+  the electric boiler, `plr` for the gas boiler) instead of drawing the
+  full rated pump whenever heat flows; discrete cycling remains full-on
+  or off. Pump electricity therefore tracks the delivered heat in the
+  continuous regime without changing the contactor's discrete behavior.
+
+  Six manifests move. The three `cz2a` gas-furnace dwellings (a
+  `0.375 W/CFM` fan where the old code used the `0.365` default) raise
+  the furnace electric draw about 2.7 percent: `full_year_hourly` moves
+  `total_energy_kwh.per_end_use.hvac_heating` 468.98 to 481.46 kWh with
+  `efficiency.hvac_heating_cop` 22.571 to 21.991, delivered
+  `envelope_loads_kwh.hvac_heating_kwh` 10585.44 to 10587.57 kWh and
+  `total_energy_kwh.gross_consumption_kwh` 9318.41 to 9330.88 kWh;
+  `month_boundary_billing_3600s` moves the same column 38.06 to
+  39.07 kWh with the same COP and gross 365.42 to 366.44 kWh, and its
+  `billing` frame's `energy_charge_usd`, `net_bill_usd`,
+  `peak_demand_kw` and `total_import_kwh` follow;
+  `economizer_shoulder_season` moves 10.52 to 10.80 kWh with gross
+  346.17 to 346.45 kWh. `consumer_shape_900s` (a `0.5 W/CFM` furnace
+  fan, about 37 percent above the default) moves
+  `total_energy_kwh.per_end_use.hvac_heating` 43.98 to 59.78 kWh with
+  `efficiency.hvac_heating_cop` 37.846 to 27.854 and gross 12250.91 to
+  12266.72 kWh. `fleet_mixed_offset` moves its boiler home (bldg 2,
+  `ElectricAuxiliaryEnergy` 220 kWh/yr)
+  `total_energy_kwh.per_end_use.hvac_heating` 17.769 to 8.347 kWh with
+  `efficiency.hvac_heating_cop` 48.784 to 104.963, and its furnace home
+  (bldg 176227, `0.5 W/CFM`) 1.784 to 2.427 kWh with COP 37.846 to
+  27.854, while its air-source heat-pump home is unchanged.
+  `fleet_same_offset_300s` is three of the same boiler home: the three
+  homes move `total_energy_kwh.per_end_use.hvac_heating`
+  2.547/1.648/1.939 to 0.331/0.299/0.239 kWh and
+  `efficiency.hvac_heating_cop` 12.804/18.274/12.074 to 104.963.
+  Delivered heating rises slightly in every case: added furnace fan heat
+  reaches the zone directly, while reduced boiler pump heat changes the
+  thermostat's burner operation and the resulting delivered heat.
+
+  Six manifests stay bitwise identical: `resstock_2025_fleet` (only its
+  100 percent efficient electric-baseboard home reaches the fleet
+  aggregate, while its shared-heating boiler and gas-furnace homes are
+  degraded and fold no periods, so `eir = 1.0 / 1.0` leaves the
+  aggregate unchanged), `der_pv_battery_900s` (declares a gas furnace
+  with neither `FanPowerWattsPerCFM` nor `ElectricAuxiliaryEnergy`, so
+  its fan keeps the default specific power and its fuel stays natural
+  gas), and `der_pv_battery_ev_900s`, `full_year_900s_dst`,
+  `leap_year_february_900s` and `weather_wrap_900s` (air-source heat
+  pumps whose electric resistance backup is 100 percent efficient, so
+  `1.0 / 1.0` leaves their EIR unchanged).
+
 - 2026-12-13: the DX cooling coil now evaluates its steady full-on SHR at
   the stage bracket's full-on capacity and matching airflow instead of the
   part-load-scaled delivered capacity, a fractional multi-speed bracket
