@@ -561,6 +561,22 @@ pub static CAPACITY: HpxmlElement = HpxmlElement {
     description: "the <Capacity> element the parser reads under its parent",
 };
 
+/// the `<CarpetFraction>` element the parser reads under its parent
+pub static CARPET_FRACTION: HpxmlElement = HpxmlElement {
+    name: "CarpetFraction",
+    context: "BuildingDetails/Enclosure/Slabs/Slab/extension/CarpetFraction",
+    unit: None,
+    description: "the fraction of a slab covered by carpet in [0, 1]",
+};
+
+/// the `<CarpetRValue>` element the parser reads under its parent
+pub static CARPET_R_VALUE: HpxmlElement = HpxmlElement {
+    name: "CarpetRValue",
+    context: "BuildingDetails/Enclosure/Slabs/Slab/extension/CarpetRValue",
+    unit: None,
+    description: "the rated carpet thermal resistance in hr*ft2*F/Btu",
+};
+
 /// the `<CeilingFan>` element the parser reads under its parent
 pub static CEILING_FAN: HpxmlElement = HpxmlElement {
     name: "CeilingFan",
@@ -692,7 +708,7 @@ pub static CONDITIONED_FLOOR_AREA: HpxmlElement = HpxmlElement {
 /// the `<Conductivity>` element the parser reads under its parent
 pub static CONDUCTIVITY: HpxmlElement = HpxmlElement {
     name: "Conductivity",
-    context: "BuildingDetails/BuildingSummary/Site/Soil/Conductivity",
+    context: "BuildingDetails/BuildingSummary/Site/Soil/Conductivity | material Layer (insulation and mass layers)",
     unit: None,
     description: "the <Conductivity> element the parser reads under its parent",
 };
@@ -839,6 +855,14 @@ pub static DEPTH_BELOW_GRADE: HpxmlElement = HpxmlElement {
     context: "BuildingDetails/Enclosure/FoundationWalls/FoundationWall/DepthBelowGrade | BuildingDetails/Enclosure/Slabs/Slab/DepthBelowGrade",
     unit: None,
     description: "the <DepthBelowGrade> element the parser reads under its parent",
+};
+
+/// the `<Diffusivity>` element the parser reads under its parent
+pub static DIFFUSIVITY: HpxmlElement = HpxmlElement {
+    name: "Diffusivity",
+    context: "BuildingDetails/BuildingSummary/Site/Soil/extension/Diffusivity",
+    unit: None,
+    description: "the site soil thermal diffusivity in ft2/hr",
 };
 
 /// the `<Dishwasher>` element the parser reads under its parent
@@ -1148,6 +1172,14 @@ pub static EXTERIOR_ADJACENT_TO: HpxmlElement = HpxmlElement {
     context: "BuildingDetails/Enclosure/Floors/Floor/ExteriorAdjacentTo | BuildingDetails/Enclosure/FoundationWalls/FoundationWall/ExteriorAdjacentTo | BuildingDetails/Enclosure/RimJoists/RimJoist/ExteriorAdjacentTo | BuildingDetails/Enclosure/Walls/Wall/ExteriorAdjacentTo",
     unit: None,
     description: "the zone the element's exterior faces",
+};
+
+/// the `<ExteriorHorizontalInsulation>` element the parser reads under its parent
+pub static EXTERIOR_HORIZONTAL_INSULATION: HpxmlElement = HpxmlElement {
+    name: "ExteriorHorizontalInsulation",
+    context: "BuildingDetails/Enclosure/Slabs/Slab/ExteriorHorizontalInsulation",
+    unit: None,
+    description: "the horizontal insulation extending outward from a slab's perimeter",
 };
 
 /// the `<ExteriorShading>` element the parser reads under its parent
@@ -1516,6 +1548,14 @@ pub static GENERATORS: HpxmlElement = HpxmlElement {
     context: "Systems/extension (the generator container)",
     unit: None,
     description: "the <Generators> element the parser reads under its parent",
+};
+
+/// the `<GroundConductivity>` element the parser reads under its parent
+pub static GROUND_CONDUCTIVITY: HpxmlElement = HpxmlElement {
+    name: "GroundConductivity",
+    context: "BuildingDetails/BuildingSummary/Site/extension/GroundConductivity",
+    unit: None,
+    description: "the site soil thermal conductivity in Btu/(h*ft*F) (the legacy fallback form)",
 };
 
 /// the flue-in-conditioned-space flag (an xs:boolean)
@@ -2662,6 +2702,14 @@ pub static SLAB_ON_GRADE: HpxmlElement = HpxmlElement {
     description: "the <SlabOnGrade> element the parser reads under its parent",
 };
 
+/// the `<Soil>` element the parser reads under its parent
+pub static SOIL: HpxmlElement = HpxmlElement {
+    name: "Soil",
+    context: "BuildingDetails/BuildingSummary/Site/Soil",
+    unit: None,
+    description: "the site soil properties container",
+};
+
 /// the `<SoftwareInfo>` element the parser reads under its parent
 pub static SOFTWARE_INFO: HpxmlElement = HpxmlElement {
     name: "SoftwareInfo",
@@ -3323,6 +3371,8 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &BUILDING_OCCUPANCY,
     &BUILDING_SUMMARY,
     &CAPACITY,
+    &CARPET_FRACTION,
+    &CARPET_R_VALUE,
     &CATHEDRAL_CEILING,
     &CEILING_FAN,
     &CHARGE_DEFECT_RATIO,
@@ -3360,6 +3410,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &DEHUMIDISTAT_SETPOINT,
     &DENSITY,
     &DEPTH_BELOW_GRADE,
+    &DIFFUSIVITY,
     &DISHWASHER,
     &DISTANCE_TO_BOTTOM_OF_INSULATION,
     &DISTANCE_TO_BOTTOM_OF_WINDOW,
@@ -3398,6 +3449,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &EXPOSED_PERIMETER,
     &EXTENSION,
     &EXTERIOR_ADJACENT_TO,
+    &EXTERIOR_HORIZONTAL_INSULATION,
     &EXTERIOR_SHADING,
     &FAN_POWER,
     &FAN_POWER_WATTS,
@@ -3444,6 +3496,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &GARAGES,
     &GENERATOR,
     &GENERATORS,
+    &GROUND_CONDUCTIVITY,
     &HAS_FLUE_OR_CHIMNEY_IN_CONDITIONED_SPACE,
     &HEATER,
     &HEATING_AIRFLOW_CFM,
@@ -3587,6 +3640,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &SLAB,
     &SLABS,
     &SLAB_ON_GRADE,
+    &SOIL,
     &SOFTWARE_INFO,
     &SOLAR_ABSORPTANCE,
     &SPAS,

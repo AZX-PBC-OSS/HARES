@@ -2295,6 +2295,8 @@ mod tests {
             temperature_capacitance_multiplier: 7.0,
             hvac_deadband_c: None,
             climate_zone_iecc: None,
+            soil_conductivity_w_m_k: hares_physics::ground::DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             unavailable_periods: Vec::new(),
             details_xml: hares_input::hpxml::building::XmlNode {
                 name: "root".into(),
@@ -2745,6 +2747,7 @@ mod tests {
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: None,
+            slab_spec: None,
             subsurface_area_m2: 0.0,
         }
     }
@@ -2798,6 +2801,7 @@ mod tests {
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: None,
+            slab_spec: None,
             subsurface_area_m2: 0.0,
         };
         assert_eq!(
@@ -2835,6 +2839,7 @@ mod tests {
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: None,
+            slab_spec: None,
             subsurface_area_m2: 0.0,
         };
         assert_eq!(
@@ -2900,6 +2905,7 @@ mod tests {
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: None,
+            slab_spec: None,
             subsurface_area_m2: 0.0,
         };
         assert_eq!(
@@ -3553,6 +3559,7 @@ mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                slab_spec: None,
                 subsurface_area_m2: 0.0,
             }],
             windows: vec![],
@@ -3584,6 +3591,8 @@ mod tests {
             temperature_capacitance_multiplier: 7.0,
             hvac_deadband_c: None,
             climate_zone_iecc: None,
+            soil_conductivity_w_m_k: hares_physics::ground::DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             unavailable_periods: Vec::new(),
             details_xml: hares_input::hpxml::building::XmlNode {
                 name: String::new(),
@@ -3779,6 +3788,7 @@ mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                slab_spec: None,
                 subsurface_area_m2: 0.0,
             }],
             windows: vec![],
@@ -3810,6 +3820,8 @@ mod tests {
             temperature_capacitance_multiplier: 7.0,
             hvac_deadband_c: None,
             climate_zone_iecc: None,
+            soil_conductivity_w_m_k: hares_physics::ground::DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             unavailable_periods: Vec::new(),
             details_xml: hares_input::hpxml::building::XmlNode {
                 name: String::new(),
@@ -4033,6 +4045,7 @@ mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                slab_spec: None,
                 subsurface_area_m2: 0.0,
             }],
             windows: vec![],
@@ -4064,6 +4077,8 @@ mod tests {
             temperature_capacitance_multiplier: 7.0,
             hvac_deadband_c: None,
             climate_zone_iecc: None,
+            soil_conductivity_w_m_k: hares_physics::ground::DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             unavailable_periods: Vec::new(),
             details_xml: hares_input::hpxml::building::XmlNode {
                 name: String::new(),
@@ -4349,6 +4364,7 @@ occupancy = 1.0
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                slab_spec: None,
                 subsurface_area_m2: 0.0,
             }],
             windows: vec![],
@@ -4393,6 +4409,8 @@ occupancy = 1.0
             temperature_capacitance_multiplier: 7.0,
             hvac_deadband_c: None,
             climate_zone_iecc: None,
+            soil_conductivity_w_m_k: hares_physics::ground::DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             unavailable_periods: Vec::new(),
             details_xml: hares_input::hpxml::building::XmlNode {
                 name: String::new(),
@@ -4657,6 +4675,7 @@ occupancy = 1.0
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                slab_spec: None,
                 subsurface_area_m2: 0.0,
             }],
             windows: vec![Window {
@@ -4701,6 +4720,8 @@ occupancy = 1.0
             temperature_capacitance_multiplier: 7.0,
             hvac_deadband_c: None,
             climate_zone_iecc: None,
+            soil_conductivity_w_m_k: hares_physics::ground::DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             unavailable_periods: Vec::new(),
             details_xml: hares_input::hpxml::building::XmlNode {
                 name: String::new(),
@@ -4943,6 +4964,7 @@ occupancy = 1.0
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                slab_spec: None,
                 subsurface_area_m2: 0.0,
             }],
             windows: vec![Window {
@@ -4987,6 +5009,8 @@ occupancy = 1.0
             temperature_capacitance_multiplier: 7.0,
             hvac_deadband_c: None,
             climate_zone_iecc: None,
+            soil_conductivity_w_m_k: hares_physics::ground::DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             unavailable_periods: Vec::new(),
             details_xml: hares_input::hpxml::building::XmlNode {
                 name: String::new(),
@@ -5219,6 +5243,7 @@ occupancy = 1.0
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                slab_spec: None,
                 subsurface_area_m2: 0.0,
             }],
             windows: vec![Window {
@@ -5263,6 +5288,8 @@ occupancy = 1.0
             temperature_capacitance_multiplier: 7.0,
             hvac_deadband_c: None,
             climate_zone_iecc: None,
+            soil_conductivity_w_m_k: hares_physics::ground::DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             unavailable_periods: Vec::new(),
             details_xml: hares_input::hpxml::building::XmlNode {
                 name: String::new(),

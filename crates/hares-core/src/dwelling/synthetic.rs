@@ -1248,6 +1248,7 @@ pub(crate) fn build_synthetic_building(
                     perimeter_m: None,
                     perimeter_insulation_r_m2_k_w: None,
                     foundation_depth_m: None,
+                    slab_spec: None,
                     subsurface_area_m2: 0.0,
                 }
             })
@@ -1326,6 +1327,7 @@ pub(crate) fn build_synthetic_building(
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: None,
+            slab_spec: None,
             subsurface_area_m2: 0.0,
         };
 
@@ -1354,6 +1356,7 @@ pub(crate) fn build_synthetic_building(
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                slab_spec: None,
                 subsurface_area_m2: 0.0,
             };
 
@@ -1417,6 +1420,7 @@ pub(crate) fn build_synthetic_building(
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: None,
+            slab_spec: None,
             subsurface_area_m2: 0.0,
         });
     }
@@ -1697,6 +1701,8 @@ pub(crate) fn build_synthetic_building(
             .unwrap_or(hares_envelope::boundary_rc::TEMPERATURE_CAPACITANCE_MULTIPLIER_DEFAULT),
         hvac_deadband_c: config.hvac.deadband_c,
         climate_zone_iecc: None,
+        soil_conductivity_w_m_k: hares_physics::ground::DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
+        soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
         unavailable_periods: Vec::new(),
         details_xml,
         parse_warnings: Vec::new(),

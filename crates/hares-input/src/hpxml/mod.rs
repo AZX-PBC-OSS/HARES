@@ -19,6 +19,8 @@ pub mod resolve_hvac;
 mod resolve_loads;
 mod resolve_pool;
 mod resolve_water_heater;
+mod site_soil;
+mod slab_thermal;
 pub mod validation;
 mod ventilation;
 pub mod water_heater_ua;
@@ -49,6 +51,7 @@ pub use equipment::{
 pub use partition_wall_mass::PartitionWallFinish;
 pub(crate) use resolve_loads::MICROWAVE_DEFAULT_ANNUAL_KWH;
 pub use resolve_water_heater::{extract_bedroom_count, rebuild_wh_typed_config};
+pub use slab_thermal::SlabThermalSpec;
 pub use validation::{ValidationReport, ValidationWarning};
 
 /// Structured parse error carrying position and element context.

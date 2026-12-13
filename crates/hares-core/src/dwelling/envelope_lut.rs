@@ -860,6 +860,7 @@ mod tests {
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: None,
+            slab_spec: None,
             subsurface_area_m2: 0.0,
         }
     }

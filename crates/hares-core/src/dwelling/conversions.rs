@@ -2329,6 +2329,8 @@ pub(super) mod tests {
             temperature_capacitance_multiplier: 7.0,
             hvac_deadband_c: None,
             climate_zone_iecc: None,
+            soil_conductivity_w_m_k: hares_physics::ground::DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             details_xml: hares_input::hpxml::building::XmlNode {
                 name: "root".into(),
                 attrs: Default::default(),
@@ -2368,6 +2370,7 @@ pub(super) mod tests {
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: None,
+            slab_spec: None,
             subsurface_area_m2: 0.0,
         }
     }
@@ -4620,6 +4623,7 @@ pub(super) mod tests {
             perimeter_m,
             perimeter_insulation_r_m2_k_w: insulation_r,
             foundation_depth_m: None,
+            slab_spec: None,
             subsurface_area_m2: 0.0,
         }
     }
@@ -4913,6 +4917,7 @@ pub(super) mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                slab_spec: None,
                 subsurface_area_m2: 0.0,
             }],
             ..minimal_building(
@@ -4993,6 +4998,7 @@ pub(super) mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                slab_spec: None,
                 subsurface_area_m2: 0.0,
             }],
             ..minimal_building(
@@ -5101,6 +5107,7 @@ pub(super) mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                slab_spec: None,
                 subsurface_area_m2: 0.0,
             }],
             ..minimal_building(
@@ -5187,6 +5194,7 @@ pub(super) mod tests {
                     perimeter_m: None,
                     perimeter_insulation_r_m2_k_w: None,
                     foundation_depth_m: None,
+                    slab_spec: None,
                     subsurface_area_m2: 0.0,
                 },
                 Boundary {
@@ -5213,6 +5221,7 @@ pub(super) mod tests {
                     perimeter_m: None,
                     perimeter_insulation_r_m2_k_w: None,
                     foundation_depth_m: None,
+                    slab_spec: None,
                     subsurface_area_m2: 0.0,
                 },
             ],
@@ -5543,6 +5552,7 @@ pub(super) mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                slab_spec: None,
                 subsurface_area_m2: 0.0,
             }],
             windows: vec![Window {
@@ -5628,6 +5638,7 @@ pub(super) mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                slab_spec: None,
                 subsurface_area_m2: 0.0,
             }],
             windows: vec![Window {
@@ -5709,6 +5720,7 @@ pub(super) mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                slab_spec: None,
                 subsurface_area_m2: 0.0,
             }],
             windows: vec![Window {
@@ -5785,6 +5797,7 @@ pub(super) mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                slab_spec: None,
                 subsurface_area_m2: 0.0,
             }],
             skylights: vec![Window {
@@ -5882,6 +5895,7 @@ pub(super) mod tests {
                     perimeter_m: None,
                     perimeter_insulation_r_m2_k_w: None,
                     foundation_depth_m: None,
+                    slab_spec: None,
                     subsurface_area_m2: 0.0,
                 }],
                 windows: vec![Window {
@@ -5992,6 +6006,7 @@ pub(super) mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                slab_spec: None,
                 subsurface_area_m2: 0.0,
             }],
             ..minimal_building(
@@ -6062,6 +6077,7 @@ pub(super) mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                slab_spec: None,
                 subsurface_area_m2: 0.0,
             }],
             ..minimal_building(
@@ -6125,6 +6141,7 @@ pub(super) mod tests {
                 perimeter_m: Some(18.0),
                 perimeter_insulation_r_m2_k_w: Some(0.0),
                 foundation_depth_m: None,
+                slab_spec: None,
                 subsurface_area_m2: 0.0,
             };
         let building = hares_input::Building {
@@ -6241,6 +6258,7 @@ pub(super) mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                slab_spec: None,
                 subsurface_area_m2: 0.0,
             }],
             ..minimal_building(
@@ -6410,6 +6428,7 @@ pub(super) mod tests {
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: None,
+            slab_spec: None,
             subsurface_area_m2: 0.0,
         };
         let result = resolve_exterior(&building, &boundary, 1);
@@ -6464,6 +6483,7 @@ pub(super) mod tests {
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: None,
+            slab_spec: None,
             subsurface_area_m2: 0.0,
         };
         let result = resolve_exterior(&building, &boundary, 1);
@@ -7875,6 +7895,7 @@ pub(super) mod tests {
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: None,
+            slab_spec: None,
             subsurface_area_m2: 0.0,
         }
     }
@@ -8014,6 +8035,7 @@ pub(super) mod tests {
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
+                slab_spec: None,
                 subsurface_area_m2: 0.0,
             }],
             windows: vec![Window {
