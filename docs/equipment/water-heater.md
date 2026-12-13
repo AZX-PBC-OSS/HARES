@@ -48,6 +48,11 @@ graph LR
 - Two setpoints: `tempered_draw_temp_c` (~40.6C fixture) and `hot_draw_temp_c` (~51.7C dishwasher)
 - Unmet load tracked when outlet < fixture setpoint
 - Outlet temperature snapshotted pre-step to prevent same-step heat inflation
+- Every storage water heater, the heat pump unit included, resolves the
+  fixture draw and the mains temperature per step from its
+  `draw_flow_rate_source` and `mains_temp_c_source` schedule columns, so the
+  mains temperature tracks the weather (or the schedule) across the year
+  instead of freezing at initialization
 
 ## Reactive Power
 
@@ -160,6 +165,15 @@ Biquadratic functions of wet-bulb temperature and tank average temperature:
 COP(wb, T_tank) = c0 + c1*wb + c2*wb^2 + c3*T_tank + c4*T_tank^2 + c5*wb*T_tank
 ```
 
+The curves are direct: `cop_scale` multiplies the active curve with no
+midpoint re-normalization, so a unit rated `cop_rated` reports
+`COP = cop_rated * cop_curve(wb, T_tank)`, the OCHRE, EnergyPlus and
+OS-HPXML convention. The optional `cop_curve_is_normalized` field defaults
+to `false` (direct scaling); an explicit `true` re-anchors the active curve
+at the reference wet-bulb and tank temperature, including the linear blend
+when the low-power curve is cross-faded in. Capacity curves are never
+normalized.
+
 ### Condenser Heat Distribution
 
 12-node default: bottom-biased OCHRE-calibrated weights `[0,0,0,0,0,5,10,15,20,25,30,5] / 110`
@@ -176,6 +190,12 @@ COP(wb, T_tank) = c0 + c1*wb + c2*wb^2 + c3*T_tank + c4*T_tank^2 + c5*wb*T_tank
 - Ambient bounds: 7.2C-43.3C standard; 2.8C-62.8C low-power
 - Minimum on-time: 600s default (prevents short-cycling)
 - Backup element: fires at setpoint - offset (default 13C), 4500W default
+- Under `MutuallyExclusive`, the compressor runs the normal band
+  `(setpoint - offset, setpoint - deadband)`; at or below `setpoint - offset`
+  the backup element takes over once the compressor's minimum on-time has
+  elapsed, and then latches until the call for heat ends (the setpoint is
+  reached), matching EnergyPlus/OCHRE, rather than chattering back to the
+  compressor at the offset
 
 ### Composite Control Temperature
 

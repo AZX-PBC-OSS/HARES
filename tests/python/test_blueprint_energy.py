@@ -2,6 +2,7 @@
 
 from typing import Any
 
+import pytest
 from conftest import HARES_DEFAULTS, HPXML, SCHEDULE, WEATHER
 
 from hares import (
@@ -145,6 +146,35 @@ def test_swap_wh_to_hpwh_does_not_panic():
     max_elec = max(s["net_electric_power_w"] for s in steps)
     assert max_elec < 15000.0, \
         f"HPWH electric power {max_elec:.1f} W unreasonably high for residential unit"
+
+
+@pytest.mark.parametrize("autosize", [False, True], ids=["direct", "autosized"])
+def test_hpwh_fixture_schedule_reaches_direct_and_autosized_units(autosize: bool):
+    """The Python builder's HPWH receives the scheduled fixture draw."""
+    bp = _make_blueprint(duration_s=6 * 3600, time_res_s=3600)
+    bp.remove_equipment_by_end_use([EndUse.WATER_HEATING])
+    bp.add_equipment(
+        HeatPumpWH(
+            "HPWH",
+            autosize=autosize,
+            tank_volume_m3=None if autosize else 0.19,
+            cop=3.5,
+            backup_capacity_w=None if autosize else 4500.0,
+            zone_id=1,
+            avg_water_draw_l_per_day=200.0,
+        )
+    )
+    dw = bp.build()
+    dw.initialize()
+
+    draws = []
+    for _ in dw.timesteps():
+        dw.step()
+        equipment = next(eq for eq in dw.equipment() if eq.name == "HPWH")
+        draws.append(equipment.telemetry()["draw_flow_rate_kg_s"])
+
+    assert draws[:5] == [0.0] * 5
+    assert draws[5] > 0.0, "the 05:00 fixture schedule must reach the Python-built HPWH"
 
 
 def test_swap_wh_to_electric_resistance_does_not_panic():

@@ -13,6 +13,21 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Changed: the heat pump water heater now draws its domestic hot water
+  and reads its mains temperature from the same per-step schedule sources
+  as the other storage water heaters, so a home's fixture draw no longer
+  bypasses it and the mains temperature tracks the weather across the
+  year instead of freezing at initialization. It scales its COP curve
+  directly (the `cop_curve_is_normalized` default is now `false`), so a
+  unit rated `cop_rated` reports `cop_rated * cop_curve(wet_bulb,
+  tank)`, and its `MutuallyExclusive` backup element fires at
+  `setpoint - 13.0 C` (was `8.0 C`) and latches until the call for heat
+  ends. Four `frame_golden` manifests carry an HPWH and are re-captured;
+  the movements are recorded in the numeric log under
+  [docs/python.md](docs/python.md). The fixture-draw and
+  mains-temperature schedule wiring is recorded as D-017 in
+  [docs/alignment/DIVERGENCES.md](docs/alignment/DIVERGENCES.md).
+
 - Added: the electrical sub-bus and inline UPS surface. Every electrical
   equipment constructor accepts `electrical_bus_id` (a non-negative integer,
   `None` for the main utility service bus), and `Equipment.electrical_bus_id`

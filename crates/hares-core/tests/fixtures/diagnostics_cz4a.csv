@@ -10,8 +10,8 @@
 # eq zone_id: MELs -> ZoneId(1)
 # eq zone_id: TV -> ZoneId(1)
 # eq zone_id: Ventilation Fan -> ZoneId(1)
-# eq cop_curve_is_normalized: Heat Pump Water Heater -> true
-# eq cop_scale: Heat Pump Water Heater -> 3.9183
+# eq cop_curve_is_normalized: Heat Pump Water Heater -> false
+# eq cop_scale: Heat Pump Water Heater -> 4.4045
 step,timestamp_s,outdoor_temp_c,zone1_temp_c,zone1_thermal_gain_w,zone1_latent_gain_w,zone2_temp_c,zone2_thermal_gain_w,zone2_latent_gain_w,electrical_net_w,electrical_net_var,port_radiant_w,port_shortwave_w,port_convective_w,window_solar_w,opaque_solar_lwr_w,interior_lwr_w,internal_gain_w,air_density_kg_m3,ghi_w_m2
 0,1672556400.0,-5.22,17.9715,365.2,16.0,-3.7791,0.0,0.0,371.3598,0.1953,164.6,8.3,192.3,0.0,-10137.9,0.0,281.3,1.06264,0.0
 1,1672556460.0,-5.43,17.8639,365.5,16.0,-3.8013,0.0,0.0,371.3598,0.1953,164.6,8.3,192.6,0.0,-10085.4,0.0,281.3,1.06391,0.0

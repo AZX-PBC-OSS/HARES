@@ -901,6 +901,7 @@ pub fn autosize_water_heater_capacities(
         preserve_typed_config_field(spec, "branch_circuit");
         preserve_typed_config_field(spec, "fixture_delivery_temp_c");
         preserve_typed_config_field(spec, "cop_curve_is_normalized");
+        preserve_typed_config_field(spec, "low_power_hpwh");
         // A rebuild that fails is an error naming the water heater: silently
         // leaving the raw spec in place would run autosized parameters
         // through placeholder-capacity equipment.
@@ -3611,6 +3612,47 @@ mod tests {
             rebuilt.cop_curve_is_normalized,
             Some(true),
             "the rebuild must retain the explicit spec-level override over the resolver default"
+        );
+    }
+
+    /// An explicit low-power override wins over the resolver's automatic
+    /// cross-fade when an autosize rebuild constructs the typed config again.
+    #[test]
+    fn spec_low_power_override_survives_the_autosize_rebuild() {
+        let mut spec = wh_spec(
+            "Heat Pump Water Heater",
+            FuelType::Electric,
+            &[("uniform_energy_factor", json!(4.85))],
+        );
+        let cfg: hares_equipment::HeatPumpWaterHeaterConfig =
+            serde_json::from_value(json!({"uniform_energy_factor": 4.85}))
+                .expect("the typed heat pump water-heater config deserializes");
+        spec.typed_config = Some(
+            hares_equipment::EquipmentConfig::from_typed(
+                "Heat Pump Water Heater".to_string(),
+                "Heat Pump Water Heater".to_string(),
+                cfg,
+            )
+            .expect("the typed heat pump water-heater config builds"),
+        );
+        spec.typed_overrides
+            .insert("low_power_hpwh".to_string(), json!(false));
+        crate::dwelling::conversions::apply_spec_bag_to_typed_config(&mut spec)
+            .expect("the spec-level override lands on the typed payload");
+
+        let mut specs = vec![spec];
+        autosize_water_heater_capacities(&mut specs, Some(3.0), 10.0)
+            .expect("the typed heat pump water heater autosizes");
+        let rebuilt: hares_equipment::HeatPumpWaterHeaterConfig = specs[0]
+            .typed_config
+            .as_ref()
+            .expect("autosizing rebuilds the typed config")
+            .typed()
+            .expect("the rebuilt config deserializes");
+        assert_eq!(
+            rebuilt.low_power_hpwh,
+            Some(false),
+            "an explicit opt-out must not revert to automatic UEF cross-fade"
         );
     }
 

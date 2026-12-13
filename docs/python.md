@@ -814,6 +814,35 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-13: the heat pump water heater now draws its domestic hot
+  water and reads its mains temperature from the same per-step schedule
+  sources as the other storage water heaters, scales its COP curve
+  directly rather than re-normalizing it at the reference point, and
+  raises the `MutuallyExclusive` backup-element offset to `13.0 C` with a
+  latch-to-setpoint handover. Four manifests carry an HPWH and are
+  re-captured. `leap_year_february_900s` moves
+  `total_energy_kwh.per_end_use.water_heating` 3.21 to 21.20 kWh and
+  `total_energy_kwh.gross_consumption_kwh` 212.20 to 240.61 kWh, with
+  `peak_power_kw.per_end_use.water_heating` 509.46 to 2444.18 W and
+  `envelope_loads_kwh.hvac_heating_kwh` 239.69 to 257.64 kWh (the
+  evaporator's cooling effect and the added tank load couple into the
+  zone); `weather_wrap_900s` moves water heating 3.34 to 13.97 kWh,
+  gross 310.15 to 332.46 kWh and peak water heating 508.65 to 2371.22 W;
+  the DST `full_year_900s_dst` moves water heating 278.32 to 1295.12 kWh,
+  gross 13144.54 to 14767.24 kWh and peak water heating 580.30 to
+  2378.82 W, with cooling 671.54 to 481.87 kWh and heating 11539.59 to
+  12636.28 kWh; `resstock_2025_fleet` carries no metrics rows, and its
+  aggregate frame's `Total Electric Power (kW)`, `Total Reactive Power
+  (kVAR)`, `Heat Pump Water Heater Electric Power (kW)` and `Water
+  Heating End Use Electric Power (kW)` columns move while its `homes`,
+  `fleet_report` and `covered_weight` products stay bitwise identical.
+  The other eight manifests (`consumer_shape_900s`,
+  `der_pv_battery_900s`, `der_pv_battery_ev_900s`,
+  `economizer_shoulder_season`, `fleet_mixed_offset`,
+  `fleet_same_offset_300s`, `full_year_hourly` and
+  `month_boundary_billing_3600s`) compare bitwise identical: none models
+  a heat pump water heater.
+
 - 2026-12-12: HPXML `<DuctLeakage><Units>Percent</Units>` is now read
   as the dimensionless fraction the HPXML schema, OpenStudio-HPXML and
   OCHRE define, instead of being divided by 100. Every
