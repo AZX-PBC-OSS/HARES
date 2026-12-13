@@ -247,8 +247,10 @@ impl StepPipeline {
         // The site coordinator chooses one of two mutually exclusive
         // equipment pipelines. The coordinated branch runs whenever the run
         // declares a site export limit or the roster carries a DC-coupled
-        // hybrid battery or sub-buses; the legacy branch is the exact prior
-        // sequence and must stay bit-identical for every other run.
+        // hybrid battery, sub-buses, a bypass battery (`has_bypass_battery`),
+        // or immediate island transfer (`has_immediate_transfer`); the legacy
+        // branch is the exact prior sequence and must stay bit-identical for
+        // every other run.
         if d.uses_coordinated_equipment_pipeline() {
             self.leg_coordinated_equipment(d)?;
         } else {

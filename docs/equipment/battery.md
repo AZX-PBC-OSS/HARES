@@ -125,7 +125,14 @@ An inline bypass UPS (`bypass_mode = true`) is the exception: its control
 may be omitted or `Manual`, while automatic `bms_mode` values and automatic
 external `BatteryManagement` actors are rejected. Its live-input path must
 remain pass-through rather than discharging the pack under an automatic
-controller.
+controller. While bypass is active (live AC input), manual charge-direction
+commands are honored: a non-negative `PowerSetpoint` acts as an upper bound on
+bypass recharge power (including `0.0 W` to pause recharge), and a
+charge-direction `SOCTarget` (`target_soc >= soc`) sets the effective SOC
+ceiling so recharge stops at `target_soc` rather than charging past it to
+`soc_target_max`. Discharge-direction commands (a negative `PowerSetpoint` or
+a `SOCTarget` below current SOC) fail closed with a control error while bypass
+is active.
 
 The two ways to declare a non-bypass control:
 

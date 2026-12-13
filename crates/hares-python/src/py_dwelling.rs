@@ -2745,14 +2745,16 @@ impl PyDwelling {
         dict.set_item("export_price", env.price_signal.export_price)?;
         dict.set_item("ghg_intensity", env.price_signal.ghg_intensity)?;
         // Outage/islanding observability: `grid_voltage_pu` is the utility
-        // service voltage (0.0 = outage); `grid_bus_voltage_pu` is the bus
-        // voltage equipment actually sees (nonzero when a backup source
-        // islands the home).
+        // service voltage (0.0 = outage); `grid_bus_voltage_pu` is the main
+        // bus voltage (nonzero when a backup source islands MAIN; see
+        // `grid_buses` for per-bus voltages on a multi-bus dwelling);
+        // `grid_islanded` reports whether any declared bus is islanded,
+        // matching `Telemetry.islanded`.
         dict.set_item(
             "grid_bus_voltage_pu",
             env.grid.bus_voltage_pu(hares_types::BusId::MAIN),
         )?;
-        dict.set_item("grid_islanded", env.grid.islanded())?;
+        dict.set_item("grid_islanded", env.grid.any_bus_islanded())?;
         // Per-bus electrical state, main bus first then each backed sub-bus,
         // present only on a multi-bus dwelling so a single-bus env dict is
         // unchanged. The declared buses come from the roster-frozen topology,

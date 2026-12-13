@@ -2780,7 +2780,7 @@ fn ports_with_load(watts: f64, bus: BusId) -> PortSlots {
 /// and leaves SOC untouched because the check runs before any commit.
 #[test]
 fn bypass_pass_through_limit_fails_closed_before_soc_mutation() {
-    let mut bat = make_bypass_battery(Some(1000.0), Some(1.0), Some(0.0), None, 0.5);
+    let mut bat = make_bypass_battery(Some(1000.0), Some(1.0), Some(1000.0), None, 0.5);
     let env = base_env();
     let soc_before = bat.telemetry().get("soc").expect("soc");
     let mut ports = ports_with_load(1500.0, BusId::MAIN);
@@ -2949,6 +2949,110 @@ fn bypass_rejects_a_runtime_discharge_command() {
     );
 }
 
+/// While bypass is active, a non-negative `PowerSetpoint` caps AC recharge
+/// power below `bypass_charge_limit_w` (and `0.0 W` pauses recharge).
+#[test]
+fn bypass_manual_power_setpoint_caps_and_pauses_ac_recharge() {
+    let mut bat = make_bypass_battery(Some(5000.0), Some(1.0), Some(3000.0), None, 0.5);
+    let env = base_env();
+
+    bat.apply_control(&ControlSignal::PowerSetpoint {
+        active_power_w: 100.0,
+        reactive_power_var: None,
+        min_soc: None,
+        max_soc: None,
+    })
+    .expect("apply positive charge setpoint");
+    let soc_start = bat.telemetry().get("soc").expect("initial soc");
+    let mut ports = ports_with_load(500.0, BusId::MAIN);
+    bat.step(&env, Duration::from_secs(60), &mut ports)
+        .expect("bypass step with 100 W cap");
+    assert_eq!(bat.telemetry().get("bypass_active"), Some(1.0));
+    let capped_w = bat
+        .telemetry()
+        .get("active_power_kw")
+        .expect("active power");
+    assert!(
+        (capped_w - 100.0).abs() < 1e-3,
+        "PowerSetpoint(100 W) must cap bypass recharge at 100 W, got {capped_w} W"
+    );
+    let soc_after_100 = bat.telemetry().get("soc").expect("soc after 100 W");
+    assert!(
+        soc_after_100 > soc_start,
+        "100 W bypass recharge must raise SOC"
+    );
+
+    // Zero setpoint pauses bypass recharge completely.
+    bat.apply_control(&ControlSignal::PowerSetpoint {
+        active_power_w: 0.0,
+        reactive_power_var: None,
+        min_soc: None,
+        max_soc: None,
+    })
+    .expect("apply zero setpoint");
+    let mut ports = ports_with_load(500.0, BusId::MAIN);
+    bat.step(&env, Duration::from_secs(60), &mut ports)
+        .expect("bypass step with 0 W cap");
+    assert_eq!(bat.telemetry().get("bypass_active"), Some(1.0));
+    let paused_w = bat
+        .telemetry()
+        .get("active_power_kw")
+        .expect("active power");
+    assert!(
+        paused_w.abs() < 1e-9,
+        "PowerSetpoint(0 W) must yield 0 W bypass recharge, got {paused_w} W"
+    );
+    assert_eq!(
+        bat.telemetry().get("soc"),
+        Some(soc_after_100),
+        "PowerSetpoint(0 W) must leave SOC unchanged"
+    );
+}
+
+/// While bypass is active, a charge-direction `SOCTarget` acts as the
+/// effective SOC ceiling so recharge stops at `target_soc` instead of
+/// continuing to `soc_target_max`.
+#[test]
+fn bypass_manual_soc_target_stops_ac_recharge_at_target() {
+    let mut bat = make_bypass_battery(Some(5000.0), Some(1.0), Some(3000.0), None, 0.5);
+    let env = base_env();
+
+    bat.apply_control(&ControlSignal::SOCTarget {
+        target_soc: 0.52,
+        min_soc: Some(0.15),
+        max_soc: Some(0.95),
+    })
+    .expect("apply charge-direction SOCTarget");
+
+    // One hour at 3000 W would move SOC far past 0.52 on a 10 kWh pack;
+    // recharge must stop cleanly at 0.52.
+    let mut ports = ports_with_load(500.0, BusId::MAIN);
+    bat.step(&env, Duration::from_secs(3600), &mut ports)
+        .expect("bypass step charging to target");
+    let soc_after = bat.telemetry().get("soc").expect("soc after charge");
+    assert!(
+        (soc_after - 0.52).abs() < 1e-9,
+        "bypass recharge must stop at target_soc 0.52, got {soc_after}"
+    );
+
+    // On a subsequent step at target, recharge stays at 0 W.
+    let mut ports = ports_with_load(500.0, BusId::MAIN);
+    bat.step(&env, Duration::from_secs(3600), &mut ports)
+        .expect("bypass step holding at target");
+    let hold_w = bat
+        .telemetry()
+        .get("active_power_kw")
+        .expect("active power");
+    assert!(
+        hold_w.abs() < 1e-9,
+        "bypass recharge must idle once target_soc is reached, got {hold_w} W"
+    );
+    assert!(
+        (bat.telemetry().get("soc").expect("soc") - 0.52).abs() < 1e-9,
+        "SOC must remain at 0.52"
+    );
+}
+
 /// Grid-code frequency response may curtail bypass recharge, but it must not
 /// turn the pass-through unit into a source while its AC input is live.
 #[test]
@@ -3079,6 +3183,111 @@ fn hybrid_bypass_recharges_from_solar_before_ac_with_zero_backfeed() {
     assert!(
         bat.telemetry().get("pv_to_battery_dc_kw").unwrap() > 0.0,
         "solar still charges with the AC leg disabled"
+    );
+}
+
+/// On a hybrid bypass UPS, a manual non-negative `PowerSetpoint` caps bypass
+/// recharge power (including `0.0 W` pausing both AC and DC solar recharge).
+#[test]
+fn hybrid_bypass_manual_power_setpoint_caps_and_pauses_recharge() {
+    let dc_pv = dc_pv_config();
+    let dark_env = hybrid_env(&dc_pv, 0.0, false, None);
+
+    let mut config = base_battery_config();
+    config.bypass_mode = true;
+    config.bypass_efficiency = Some(1.0);
+    config.bypass_charge_limit_w = Some(3000.0);
+    config.dc_pv = Some(dc_pv.clone());
+    config.inverter_ac_limit_w = Some(5000.0);
+    config.standby_power_w = Some(0.0);
+    config.initial_soc = Some(0.5);
+    let mut bat = make_hybrid_with_config(config, &dark_env);
+
+    bat.apply_control(&ControlSignal::PowerSetpoint {
+        active_power_w: 100.0,
+        reactive_power_var: None,
+        min_soc: None,
+        max_soc: None,
+    })
+    .expect("apply 100 W setpoint");
+    let soc_start = bat.telemetry().get("soc").expect("soc");
+    let mut ports = ports_with_load(500.0, BusId::MAIN);
+    bat.step(&dark_env, Duration::from_secs(60), &mut ports)
+        .expect("hybrid bypass step with 100 W cap");
+    assert_eq!(bat.telemetry().get("bypass_active"), Some(1.0));
+    let grid_w = bat
+        .telemetry()
+        .get("grid_to_battery_kw")
+        .expect("grid_to_battery");
+    assert!(
+        (grid_w - 100.0).abs() < 1e-3,
+        "PowerSetpoint(100 W) must cap hybrid bypass AC recharge at 100 W, got {grid_w} W"
+    );
+    let soc_after_100 = bat.telemetry().get("soc").expect("soc");
+    assert!(soc_after_100 > soc_start);
+
+    // Zero setpoint pauses recharge even when DC solar irradiance is available.
+    let sunny_env = hybrid_env(&dc_pv, 800.0, false, None);
+    bat.apply_control(&ControlSignal::PowerSetpoint {
+        active_power_w: 0.0,
+        reactive_power_var: None,
+        min_soc: None,
+        max_soc: None,
+    })
+    .expect("apply 0 W setpoint");
+    let mut ports = ports_with_load(500.0, BusId::MAIN);
+    bat.step(&sunny_env, Duration::from_secs(60), &mut ports)
+        .expect("hybrid bypass step with 0 W cap");
+    assert_eq!(bat.telemetry().get("grid_to_battery_kw"), Some(0.0));
+    assert_eq!(bat.telemetry().get("pv_to_battery_dc_kw"), Some(0.0));
+    assert_eq!(
+        bat.telemetry().get("soc"),
+        Some(soc_after_100),
+        "PowerSetpoint(0 W) must leave hybrid SOC unchanged"
+    );
+}
+
+/// On a hybrid bypass UPS, a charge-direction `SOCTarget` sets the effective
+/// SOC ceiling so combined DC solar and AC recharge stops at `target_soc`.
+#[test]
+fn hybrid_bypass_manual_soc_target_stops_recharge_at_target() {
+    let dc_pv = dc_pv_config();
+    let sunny_env = hybrid_env(&dc_pv, 800.0, false, None);
+
+    let mut config = base_battery_config();
+    config.bypass_mode = true;
+    config.bypass_efficiency = Some(1.0);
+    config.bypass_charge_limit_w = Some(3000.0);
+    config.dc_pv = Some(dc_pv);
+    config.inverter_ac_limit_w = Some(5000.0);
+    config.standby_power_w = Some(0.0);
+    config.initial_soc = Some(0.5);
+    let mut bat = make_hybrid_with_config(config, &sunny_env);
+
+    bat.apply_control(&ControlSignal::SOCTarget {
+        target_soc: 0.52,
+        min_soc: Some(0.15),
+        max_soc: Some(0.95),
+    })
+    .expect("apply charge-direction SOCTarget");
+
+    let mut ports = ports_with_load(500.0, BusId::MAIN);
+    bat.step(&sunny_env, Duration::from_secs(3600), &mut ports)
+        .expect("hybrid bypass step charging to target");
+    let soc_after = bat.telemetry().get("soc").expect("soc after charge");
+    assert!(
+        (soc_after - 0.52).abs() < 1e-9,
+        "hybrid bypass recharge must stop at target_soc 0.52, got {soc_after}"
+    );
+
+    let mut ports = ports_with_load(500.0, BusId::MAIN);
+    bat.step(&sunny_env, Duration::from_secs(3600), &mut ports)
+        .expect("hybrid bypass step holding at target");
+    assert_eq!(bat.telemetry().get("grid_to_battery_kw"), Some(0.0));
+    assert_eq!(bat.telemetry().get("pv_to_battery_dc_kw"), Some(0.0));
+    assert!(
+        (bat.telemetry().get("soc").expect("soc") - 0.52).abs() < 1e-9,
+        "hybrid SOC must remain at 0.52"
     );
 }
 

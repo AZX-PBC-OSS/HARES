@@ -426,7 +426,8 @@ fn py_any_to_equipment_spec(obj: &Bound<'_, PyAny>) -> PyResult<hares_input::Equ
     };
     // The wrapper's declared bus reaches the spec here, one seam for every
     // typed HVAC and water heater class: the dwelling's topology then
-    // validates it (a non-main bus must be backed by a source).
+    // registers and validates it (an unbacked non-main bus defaults to
+    // BusId::MAIN as its parent).
     let mut spec = spec;
     let bus_id: Option<u16> = obj.getattr("electrical_bus_id")?.extract()?;
     spec.electrical_bus_id = bus_id.map(hares_types::BusId);

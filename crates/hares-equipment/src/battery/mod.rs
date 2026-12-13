@@ -335,6 +335,19 @@ struct DerTelemetry {
     fw_adj_pu: f64,
 }
 
+/// Resolved inline-bypass state for one step, shared by the AC-coupled and
+/// DC-coupled hybrid paths so overload, discharge-command, loss, and manual
+/// recharge-cap rules stay in one place.
+#[derive(Clone, Copy, Debug)]
+struct BypassStepPreflight {
+    active: bool,
+    downstream_adjusted_w: f64,
+    loss_w: f64,
+    loss_adjusted_w: f64,
+    loss_unserved_w: f64,
+    ac_recharge_cap_w: f64,
+}
+
 /// How the battery pack topology (n_series, n_parallel) was determined.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DerivationSource {
@@ -1655,30 +1668,16 @@ impl Battery {
         // reject a runtime discharge command, and let the shared DC bus
         // recharge the pack. The downstream load is not served by the
         // inverter, so the ladder balances no AC load.
-        let bypass = self.bypass_active(env);
-        let bypass_downstream = if bypass {
-            self.bypass_downstream_load(ports, site_export_allowances)
-        } else {
-            BypassDownstreamLoad {
-                raw_w: 0.0,
-                adjusted_w: 0.0,
-                unserved_w: 0.0,
-            }
-        };
-        if bypass {
-            self.check_bypass_pass_through(bypass_downstream.adjusted_w, availability)?;
-            self.reject_bypass_discharge_command()?;
+        let bypass = self.prepare_bypass_step(env, ports, site_export_allowances, availability)?;
+        if bypass.active {
             net_load_w = 0.0;
         }
         // A bypass UPS islanded on stored energy must serve its own standby
         // and cell heater from the pack; the port write adds them back. In
         // bypass the AC input supplies them, so they never enter the ladder.
-        if self.bypass_mode && !bypass && grid_outage && !bus_dead {
+        if self.bypass_mode && !bypass.active && grid_outage && !bus_dead {
             net_load_w += availability.served(self.standby_power_w + self.expected_heater_w(true));
         }
-        let bypass_loss_w = self.bypass_loss_w(bypass_downstream.raw_w);
-        let bypass_loss_adjusted_w = self.bypass_loss_w(bypass_downstream.adjusted_w);
-        let bypass_loss_unserved_w = self.bypass_loss_w(bypass_downstream.unserved_w);
 
         // Harvest the DC bus through the shared engine (advances soiling once,
         // fills the per-array scratch). A prior `prepare_site_pv` has already
@@ -1729,12 +1728,19 @@ impl Battery {
         } else {
             target_ac_w
         };
-        let intent = if bypass {
+        let intent = if bypass.active {
             // Bypass recharges the pack: solar first through the DC/DC
-            // converter, then utility AC up to the bypass charge cap. The
-            // shared inverter never backfeeds.
+            // converter, then utility AC up to the bypass charge cap. A manual
+            // non-negative PowerSetpoint caps total recharge power as well as
+            // the AC leg; the shared inverter never backfeeds.
+            let cell_w = match self.power_setpoint_w {
+                Some(setpoint_w) => (availability.served(setpoint_w.max(0.0))
+                    * self.charge_efficiency)
+                    .min(self.max_charge_w),
+                None => self.max_charge_w,
+            };
             BatteryIntent::Charge {
-                cell_w: self.max_charge_w,
+                cell_w,
                 allow_grid: true,
             }
         } else if period_idle {
@@ -1755,10 +1761,7 @@ impl Battery {
             .soc_target_min
             .map(|v| v.max(self.min_soc))
             .unwrap_or(self.min_soc);
-        let eff_max_soc = self
-            .soc_target_max
-            .map(|v| v.min(self.max_soc))
-            .unwrap_or(self.max_soc);
+        let eff_max_soc = self.effective_max_soc(bypass.active);
         let soc_before = self.soc;
         let charge_blocked = period_idle || !self.charge_allowed() || self.soc >= eff_max_soc;
         let discharge_blocked = period_idle || self.soc <= eff_min_soc;
@@ -1846,11 +1849,11 @@ impl Battery {
                 .map_or(f64::INFINITY, |pl| pl.max(0.0)),
         );
         let s_eff = s.min(operator_power_limit_w);
-        let allowances = if bypass {
+        let allowances = if bypass.active {
             // A bypass UPS never exports through the shared inverter; the
             // utility (or upstream island) supplies the AC recharge up to
-            // the bypass charge cap, the import limit, and the upstream
-            // island's measured surplus.
+            // the bypass charge cap, any manual PowerSetpoint cap, the import
+            // limit, and the upstream island's measured surplus.
             HybridAllowances {
                 pv_export_w: 0.0,
                 battery_export_w: 0.0,
@@ -1860,15 +1863,14 @@ impl Battery {
                 grid_charge_allowed: true,
                 grid_charge_ac_w: availability
                     .served(
-                        self.bypass_charge_limit_w
-                            .unwrap_or(self.max_charge_w)
-                            .min(self.max_charge_w)
+                        bypass
+                            .ac_recharge_cap_w
                             .min(self.import_limit_w.unwrap_or(f64::INFINITY)),
                     )
                     .min(if grid_outage {
                         self.bypass_ac_recharge_surplus_w(
                             upstream_island_surplus_w,
-                            bypass_loss_adjusted_w,
+                            bypass.loss_adjusted_w,
                             availability,
                         )
                     } else {
@@ -2097,8 +2099,8 @@ impl Battery {
             dt,
             ports,
             plan.p_inv_ac_w,
-            bypass_loss_w,
-            bypass_loss_unserved_w,
+            bypass.loss_w,
+            bypass.loss_unserved_w,
             !bus_dead && !anti_island && !der.tripped,
             ohmic_loss_w,
             terminal_v,
@@ -2106,7 +2108,7 @@ impl Battery {
             soc_before,
             der,
         );
-        self.write_bypass_telemetry(bypass, bypass_downstream.adjusted_w);
+        self.write_bypass_telemetry(bypass.active, bypass.downstream_adjusted_w);
         let standby_w = self
             .telemetry_caches
             .standby_power_w
@@ -2121,7 +2123,7 @@ impl Battery {
         let batt_ac_w =
             (plan.pack_to_load_dc_w + plan.pack_export_dc_w) * self.discharge_efficiency;
         self.power_attribution = Some(EquipmentPowerAttribution {
-            primary_ac_w: plan.ac_to_pack_ac_w() - batt_ac_w + standby_w + heater_w + bypass_loss_w,
+            primary_ac_w: plan.ac_to_pack_ac_w() - batt_ac_w + standby_w + heater_w + bypass.loss_w,
             dc_pv_ac_generation_w: pv_ac_w,
             dc_pv_to_battery_w: plan.pv_to_pack_dc_w,
         });
@@ -2669,6 +2671,64 @@ impl Battery {
         })
     }
 
+    /// Run the inline-bypass preflight shared by `Equipment::step` and
+    /// `step_hybrid`: resolve bypass activity, enforce pass-through rating and
+    /// no-discharge command guards before any storage commits, compute the
+    /// input-side conversion losses, and resolve the AC recharge ceiling
+    /// (honoring a manual non-negative `PowerSetpoint` as an upper bound).
+    fn prepare_bypass_step(
+        &self,
+        env: &EnvironmentState,
+        ports: &PortSlots,
+        allowances: EquipmentSiteExportAllowances,
+        availability: BusAvailability,
+    ) -> crate::Result<BypassStepPreflight> {
+        let active = self.bypass_active(env);
+        let downstream = if active {
+            self.bypass_downstream_load(ports, allowances)
+        } else {
+            BypassDownstreamLoad {
+                raw_w: 0.0,
+                adjusted_w: 0.0,
+                unserved_w: 0.0,
+            }
+        };
+        if active {
+            self.check_bypass_pass_through(downstream.adjusted_w, availability)?;
+            self.reject_bypass_discharge_command()?;
+        }
+        let mut ac_recharge_cap_w = self
+            .bypass_charge_limit_w
+            .unwrap_or(self.max_charge_w)
+            .min(self.max_charge_w);
+        if active && let Some(setpoint_w) = self.power_setpoint_w {
+            ac_recharge_cap_w = ac_recharge_cap_w.min(setpoint_w.max(0.0));
+        }
+        Ok(BypassStepPreflight {
+            active,
+            downstream_adjusted_w: downstream.adjusted_w,
+            loss_w: self.bypass_loss_w(downstream.raw_w),
+            loss_adjusted_w: self.bypass_loss_w(downstream.adjusted_w),
+            loss_unserved_w: self.bypass_loss_w(downstream.unserved_w),
+            ac_recharge_cap_w,
+        })
+    }
+
+    /// Effective SOC upper bound for the step: physical `max_soc` narrowed by
+    /// any active SOC-target window, and while in bypass also bounded by a
+    /// charge-direction `SOCTarget` so bypass recharge stops at the target.
+    fn effective_max_soc(&self, bypass_active: bool) -> f64 {
+        let max_soc = self
+            .soc_target_max
+            .map(|v| v.min(self.max_soc))
+            .unwrap_or(self.max_soc);
+        if bypass_active && let Some(target) = self.soc_target {
+            max_soc.min(target)
+        } else {
+            max_soc
+        }
+    }
+
     /// The raw input-side bypass loss (W) for the pass-through load: zero
     /// under the ideal-switch model, otherwise `D_pos * (1 / eta - 1)` so the
     /// solver applies the ZIP load model once.
@@ -3136,23 +3196,7 @@ impl Equipment for Battery {
         // commits, reject a runtime discharge command, and recharge the pack
         // toward its ceiling. `bus_id` is the input bus here (see
         // `dispatch_bus_id`).
-        let bypass = self.bypass_active(env);
-        let bypass_downstream = if bypass {
-            self.bypass_downstream_load(ports, site_export_allowances)
-        } else {
-            BypassDownstreamLoad {
-                raw_w: 0.0,
-                adjusted_w: 0.0,
-                unserved_w: 0.0,
-            }
-        };
-        if bypass {
-            self.check_bypass_pass_through(bypass_downstream.adjusted_w, availability)?;
-            self.reject_bypass_discharge_command()?;
-        }
-        let bypass_loss_w = self.bypass_loss_w(bypass_downstream.raw_w);
-        let bypass_loss_adjusted_w = self.bypass_loss_w(bypass_downstream.adjusted_w);
-        let bypass_loss_unserved_w = self.bypass_loss_w(bypass_downstream.unserved_w);
+        let bypass = self.prepare_bypass_step(env, ports, site_export_allowances, availability)?;
         // `battery_charging` and `battery_discharging`) leaves the battery
         // idle for the step, whatever the bus: an HPXML `Power Outage` is
         // OpenStudio-HPXML's end-use convention, not a bus state, and the
@@ -3177,21 +3221,19 @@ impl Equipment for Battery {
         // and cell heater from the pack, so its discharge target includes
         // them; the port write adds them back and the island's net is exactly
         // the load. A non-bypass battery keeps the legacy target.
-        let island_aux_w = if self.bypass_mode && !bypass && env.grid.grid_outage() && !bus_dead {
-            availability.served(self.standby_power_w + self.expected_heater_w(true))
-        } else {
-            0.0
-        };
+        let island_aux_w =
+            if self.bypass_mode && !bypass.active && env.grid.grid_outage() && !bus_dead {
+                availability.served(self.standby_power_w + self.expected_heater_w(true))
+            } else {
+                0.0
+            };
         let mut target_power_w = if self.grid_connected && !bus_dead && !period_idle {
-            if bypass {
+            if bypass.active {
                 // Recharge toward `eff_max_soc`, bounded by the bypass charge
-                // cap and the pack's own acceptance/import limits.
-                let cap_w = self
-                    .bypass_charge_limit_w
-                    .unwrap_or(self.max_charge_w)
-                    .min(self.max_charge_w);
+                // cap (and any manual non-negative PowerSetpoint) plus the
+                // pack's own acceptance and import limits.
                 self.clamp_power_with_delivery_limits(
-                    availability.served(cap_w),
+                    availability.served(bypass.ac_recharge_cap_w),
                     availability.fraction(),
                     availability,
                     true,
@@ -3211,7 +3253,7 @@ impl Equipment for Battery {
         // Grid-code response may reduce bypass recharge, but it can neither
         // reverse the pass-through unit into a source nor increase recharge
         // beyond the cap resolved above.
-        let bypass_charge_ceiling_w = bypass.then_some(target_power_w);
+        let bypass_charge_ceiling_w = bypass.active.then_some(target_power_w);
 
         // -- The configured grid-code layer (grid-connected surface) --
         // The abnormal-condition trip tables, the frequency-droop
@@ -3255,7 +3297,7 @@ impl Equipment for Battery {
             .external_power_limit_w
             .map_or(deliverable_w, |pl| deliverable_w.min(pl))
             .min(net_load_w.max(0.0) + site_export_allowances.max_ac_export_w);
-        let deliverable_w = if bypass { 0.0 } else { deliverable_w };
+        let deliverable_w = if bypass.active { 0.0 } else { deliverable_w };
         let charge_hw_max = self.max_charge_w * dr_fraction;
         let absorbable_w = self
             .import_limit_w
@@ -3375,10 +3417,10 @@ impl Equipment for Battery {
             // A bypass UPS recharges from the upstream island the coordinator
             // measures; a plain battery charges only from on-site surplus so
             // no phantom grid import appears during an outage.
-            let charge_surplus_w = if bypass {
+            let charge_surplus_w = if bypass.active {
                 self.bypass_ac_recharge_surplus_w(
                     upstream_island_surplus_w,
-                    bypass_loss_adjusted_w,
+                    bypass.loss_adjusted_w,
                     availability,
                 )
             } else {
@@ -3400,10 +3442,7 @@ impl Equipment for Battery {
             .soc_target_min
             .map(|v| v.max(self.min_soc))
             .unwrap_or(self.min_soc);
-        let eff_max_soc = self
-            .soc_target_max
-            .map(|v| v.min(self.max_soc))
-            .unwrap_or(self.max_soc);
+        let eff_max_soc = self.effective_max_soc(bypass.active);
 
         // -- SOC bounds check: can we actually charge/discharge? --
         if target_power_w > IDLE_POWER_THRESHOLD_W && self.soc >= eff_max_soc {
@@ -3453,8 +3492,8 @@ impl Equipment for Battery {
             dt,
             ports,
             actual_power_w,
-            bypass_loss_w,
-            bypass_loss_unserved_w,
+            bypass.loss_w,
+            bypass.loss_unserved_w,
             !bus_dead,
             ohmic_loss_w,
             terminal_v,
@@ -3468,7 +3507,7 @@ impl Equipment for Battery {
                 fw_adj_pu: der1547_fw_adj_pu,
             },
         );
-        self.write_bypass_telemetry(bypass, bypass_downstream.adjusted_w);
+        self.write_bypass_telemetry(bypass.active, bypass.downstream_adjusted_w);
         result
     }
 

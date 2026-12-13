@@ -131,9 +131,10 @@ booked as switchover-unserved energy (`switchover_unserved_energy_j` on
 `DwellingTelemetry`, per-bus on `bus_telemetry`), never as the island's
 `island_unserved_w`. The split is computed cancellation-free
 (`served = full * f`, `unserved = full - served`), and the electrical solver
-applies each bus's ZIP scale once to both parts, so the served and unserved
-energies close the First Law exactly
-(`served_J + unserved_J = z * D_raw * dt`). `switchover_ms = 0.0` serves the
+applies each bus's ZIP scale once to both parts, so the served load and
+unserved energies close the First Law exactly
+(`served_load_J + unserved_J = z * D_raw * dt`, where `served_load_J`
+excludes local generation). `switchover_ms = 0.0` serves the
 full step. A `StepLag` source keeps the legacy path bit-for-bit.
 
 Only `Battery` declares a transfer policy: a generator and a V2G vehicle

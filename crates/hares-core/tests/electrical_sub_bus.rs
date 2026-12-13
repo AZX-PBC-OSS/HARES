@@ -1359,6 +1359,99 @@ fn duplicate_sub_bus_owners_are_rejected_without_mutating_the_roster() {
     );
 }
 
+/// A non-main bypass UPS whose AC input bus is also in its `backed_buses`
+/// scope would create a `bypass_input` self-edge. Both the standalone form
+/// and the two-unit overlapping form (an upstream UPS on MAIN backing bus 1
+/// plus a downstream bypass UPS on bus 1 also backing bus 1) must fail closed
+/// at placement without mutating the roster.
+#[test]
+fn bypass_ups_backing_its_own_non_main_input_bus_is_rejected() {
+    let mut single = empty_dwelling("bypass-self-edge-single");
+    let before_single = single.equipment().len();
+
+    let mut cfg = battery_config(Some(vec![BusId(1)]), 5000.0, 0.5, None);
+    cfg.bypass_mode = true;
+    let mut config =
+        EquipmentConfig::from_typed("SelfLoop".to_string(), "Battery".to_string(), cfg).unwrap();
+    config.electrical_bus_id = BusId(1);
+    let env = single.latest_env().clone();
+    let mut bat = Battery::new(config.clone());
+    bat.init(&config, &env).expect("init bypass Battery");
+
+    let err = single
+        .add_equipment(Box::new(bat))
+        .expect_err("a bypass UPS backing its own non-main input bus must be rejected");
+    let msg = err.to_string();
+    let root_err = match &err {
+        hares_types::HaresError::RejectedEquipment { reason, .. } => reason.as_ref(),
+        other => other,
+    };
+    assert!(
+        matches!(root_err, hares_types::HaresError::Equipment(_)),
+        "expected Equipment placement error, got: {err:?}"
+    );
+    assert!(
+        msg.contains("SelfLoop") && msg.contains("bus 1") && !msg.contains("bus bus"),
+        "error must name equipment and bus without duplicated wording, got: {msg}"
+    );
+    assert_eq!(
+        single.equipment().len(),
+        before_single,
+        "rejected self-edge bypass UPS must not join the roster"
+    );
+
+    // Two-unit overlapping form: upstream UPS on MAIN backs bus 1, then a
+    // downstream bypass UPS wired to bus 1 also backs bus 1.
+    let mut two_unit = empty_dwelling("bypass-self-edge-two-unit");
+    add_bypass_battery(
+        &mut two_unit,
+        "UpstreamUps",
+        BusId::MAIN,
+        vec![BusId(1)],
+        0.5,
+        None,
+        Some(0.0),
+    );
+    let before_two = two_unit.equipment().len();
+
+    let mut down_cfg = battery_config(Some(vec![BusId(1)]), 5000.0, 0.5, None);
+    down_cfg.bypass_mode = true;
+    let mut down_config = EquipmentConfig::from_typed(
+        "DownstreamSelfLoop".to_string(),
+        "Battery".to_string(),
+        down_cfg,
+    )
+    .unwrap();
+    down_config.electrical_bus_id = BusId(1);
+    let env = two_unit.latest_env().clone();
+    let mut down_bat = Battery::new(down_config.clone());
+    down_bat
+        .init(&down_config, &env)
+        .expect("init downstream bypass Battery");
+
+    let err = two_unit
+        .add_equipment(Box::new(down_bat))
+        .expect_err("overlapping downstream bypass UPS backing its own input bus must be rejected");
+    let msg = err.to_string();
+    let root_err = match &err {
+        hares_types::HaresError::RejectedEquipment { reason, .. } => reason.as_ref(),
+        other => other,
+    };
+    assert!(
+        matches!(root_err, hares_types::HaresError::Equipment(_)),
+        "expected Equipment placement error, got: {err:?}"
+    );
+    assert!(
+        msg.contains("DownstreamSelfLoop") && msg.contains("bus 1") && !msg.contains("bus bus"),
+        "error must name equipment and bus without duplicated wording, got: {msg}"
+    );
+    assert_eq!(
+        two_unit.equipment().len(),
+        before_two,
+        "rejected overlapping self-edge bypass UPS must not join the roster"
+    );
+}
+
 /// A non-main generator is rejected: a generator is a main-bus source. The
 /// topology keys the rule on `descriptor().end_use`, so the test uses a
 /// scheduled load tagged with the generator end use to isolate the bus rule
@@ -2097,9 +2190,9 @@ fn bypass_overload_fails_the_dwelling_step_without_mutating_soc() {
         "InlineUps",
         BusId::MAIN,
         vec![BusId(1)],
-        0.6,
+        0.5,
         Some(1000.0),
-        Some(0.0),
+        Some(1000.0),
     );
     let soc_before = dwelling
         .equipment()
@@ -2154,9 +2247,9 @@ fn bypass_overload_uses_the_zip_adjusted_downstream_load() {
         "InlineUps",
         BusId::MAIN,
         vec![BusId(1)],
-        0.6,
+        0.5,
         Some(1000.0),
-        Some(0.0),
+        Some(1000.0),
     );
     dwelling
         .set_grid_voltage(1.2)
@@ -2238,9 +2331,9 @@ fn immediate_bypass_overload_fails_closed_against_the_scaled_rating() {
         "InlineUps",
         BusId::MAIN,
         vec![BusId(1)],
-        0.6,
+        0.5,
         Some(1000.0),
-        Some(0.0),
+        Some(1000.0),
         None,
         IslandTransfer::immediate(30_000.0).expect("valid transfer"),
     );
@@ -3575,7 +3668,7 @@ fn nested_bypass_chain_rates_outer_ups_on_transitive_downstream_load() {
         vec![BusId(1)],
         0.5,
         Some(1000.0),
-        Some(0.0),
+        Some(1000.0),
     );
     add_bypass_battery(
         &mut dwelling,

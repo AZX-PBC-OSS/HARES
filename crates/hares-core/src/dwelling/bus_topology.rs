@@ -196,6 +196,7 @@ impl BusTopology {
             .map(|&bus| {
                 let mut sources = Vec::new();
                 let mut cursor = Some(bus);
+                let mut steps = 0usize;
                 while let Some(current) = cursor {
                     if current.is_main() {
                         sources.extend(self.main_sources.iter().map(|&idx| equipment_ids[idx]));
@@ -206,6 +207,10 @@ impl BusTopology {
                     };
                     if let Some(idx) = node.backing_source {
                         sources.push(equipment_ids[idx]);
+                    }
+                    steps += 1;
+                    if steps >= self.nodes.len() {
+                        break;
                     }
                     cursor = node.bypass_input;
                 }
@@ -277,9 +282,10 @@ fn source_scope(eq: &dyn Equipment, all_buses: &[BusId]) -> Option<Vec<BusId>> {
 /// [`HaresError::Equipment`] naming the offending equipment and bus when a
 /// non-main generator, V2G EV, or standalone PV is declared, when an
 /// unscoped whole-home island source is wired to a sub-bus, when a
-/// multi-bus bypass UPS declares no output scope, when two sources claim
-/// one sub-bus without the bypass overlap rule, when the backing graph has
-/// a cycle, or when a source backs an undeclared bus.
+/// multi-bus bypass UPS declares no output scope, when a bypass UPS backs
+/// its own non-main input bus, when two sources claim one sub-bus without
+/// the bypass overlap rule, when the backing graph has a cycle, or when a
+/// source backs an undeclared bus.
 pub(crate) fn build(
     equipment: &[&dyn Equipment],
     warned: &[BusId],
@@ -355,6 +361,16 @@ pub(crate) fn build(
                 "equipment '{name}' is an unscoped whole-home island source wired to \
                  sub-bus {own}: a source that backs every bus cannot be placed on a \
                  sub-bus; place it on MAIN or declare an explicit backed_buses scope"
+            )));
+        }
+        // A non-main inline bypass UPS cannot back its own AC input bus: doing
+        // so creates a bypass_input self-edge on that bus instead of coupling
+        // an upstream input to a distinct downstream sub-bus.
+        if eq.bypass_mode() && eq.backed_buses().is_some_and(|scope| scope.contains(&own)) {
+            return Err(HaresError::Equipment(format!(
+                "equipment '{name}' is a bypass UPS wired to {own} that also backs \
+                 {own}: a non-main bypass UPS cannot back its own AC input bus; \
+                 wire its input upstream or back a distinct downstream sub-bus"
             )));
         }
     }
@@ -667,4 +683,37 @@ pub(crate) fn build(
         empty_backed_bus_warnings,
         warned_empty_backed_buses,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn energization_sources_terminates_on_malformed_bypass_cycle() {
+        let topology = BusTopology {
+            buses: vec![BusId::MAIN, BusId(1)],
+            nodes: vec![
+                BusNode {
+                    bus_id: BusId::MAIN,
+                    backing_source: None,
+                    bypass_input: None,
+                    own_component: BusId::MAIN,
+                },
+                BusNode {
+                    bus_id: BusId(1),
+                    backing_source: Some(0),
+                    bypass_input: Some(BusId(1)),
+                    own_component: BusId(1),
+                },
+            ],
+            ..BusTopology::default()
+        };
+
+        let sources = topology.energization_sources(&[EquipmentId(7)]);
+        assert_eq!(
+            sources,
+            vec![(BusId::MAIN, vec![]), (BusId(1), vec![EquipmentId(7)])]
+        );
+    }
 }
