@@ -1718,6 +1718,14 @@ pub static HOURS_IN_OPERATION: HpxmlElement = HpxmlElement {
     description: "the <HoursInOperation> element the parser reads under its parent",
 };
 
+/// the `<HPWHOperatingMode>` element the parser reads under its parent
+pub static HPWH_OPERATING_MODE: HpxmlElement = HpxmlElement {
+    name: "HPWHOperatingMode",
+    context: "BuildingDetails/Systems/WaterHeating/WaterHeatingSystem/HPWHOperatingMode",
+    unit: None,
+    description: "the <HPWHOperatingMode> element the parser reads under its parent",
+};
+
 /// the document root the parse requires
 pub static HPXML: HpxmlElement = HpxmlElement {
     name: "HPXML",
@@ -3517,6 +3525,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &HOT_WATER_TEMPERATURE,
     &HOURS_DRIVEN_PER_WEEK,
     &HOURS_IN_OPERATION,
+    &HPWH_OPERATING_MODE,
     &HPXML,
     &HSPF,
     &HSPF_2,

@@ -1581,7 +1581,7 @@ fn natural_gas_tankless_water_heater_resolves_and_inits_as_gas() {
 }
 
 #[test]
-fn hpwh_heating_capacity_populates_backup_element_power() {
+fn hpwh_heating_capacity_populates_compressor_power() {
     let xml = minimal_xml(
         r#"<Systems><WaterHeating>
             <WaterHeatingSystem>
@@ -1616,20 +1616,25 @@ fn hpwh_heating_capacity_populates_backup_element_power() {
         .expect("typed hpwh config")
         .typed()
         .expect("hpwh typed config");
-    // 4500 Btu/h converted to watts: 4500 * 0.29307107 ≈ 1318.82 W
+    // 4500 Btu/h converted to watts: 4500 * 0.29307107 ≈ 1318.82 W. The
+    // HPXML <HeatingCapacity> on an HPWH is the compressor's thermal output.
     let expected_w = 4500.0_f64 * 0.293_071_07_f64;
     let actual_w = typed_cfg
-        .backup_element_power_w
-        .expect("backup_element_power_w must be populated");
+        .compressor_power_w
+        .expect("compressor_power_w must be populated");
     assert!(
         (actual_w - expected_w).abs() < 1e-4,
         "expected {expected_w} W, got {actual_w} W"
     );
+    assert_eq!(
+        typed_cfg.backup_element_power_w, None,
+        "a declared HeatingCapacity must not populate the backup element field"
+    );
     let params_w = wh
         .parameters
-        .get("backup_element_power_w")
+        .get("compressor_power_w")
         .and_then(|v| v.as_f64())
-        .expect("backup_element_power_w must be in parameters");
+        .expect("compressor_power_w must be in parameters");
     assert!(
         (params_w - expected_w).abs() < 1e-4,
         "expected {expected_w} W in parameters, got {params_w} W"

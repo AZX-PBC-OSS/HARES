@@ -215,10 +215,8 @@ fn build_minimal_dwelling(hpxml_xml: &str) -> Dwelling {
         ),
     };
 
-    Dwelling::from_config(config).expect(
-        "Dwelling::from_config must succeed when HPXML omits HeatingCapacity \
-         and autosizing computes the required capacity from the building envelope",
-    )
+    Dwelling::from_config(config)
+        .expect("Dwelling::from_config must succeed after HPXML equipment autosizing")
 }
 
 #[test]
@@ -253,4 +251,67 @@ fn from_config_autosizing_populates_heating_capacity() {
         step_result.net_electric_power_w.is_finite(),
         "Step result net electric power should be finite"
     );
+}
+
+/// The committed cz4a HPWH fixture omits both capacities. Its compressor is
+/// sized from the effective rated COP, its declared 80 gal tank is preserved,
+/// and its backup element stays on the equipment model's default.
+#[test]
+fn from_config_autosizes_cz4a_hpwh_compressor_from_cop() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let home = root.join("tests/fixtures/parity/cz4a_ashp_hpwh");
+    let sim_config = SimulationConfig::from_toml(
+        r#"
+start_time = "2024-02-27T00:00:00-07:00"
+duration = 3600
+time_res = 900
+warmup = "disabled"
+"#,
+    )
+    .expect("the cz4a simulation config parses");
+    let config = DwellingConfig {
+        hpxml: InputSource::Path(home.join("building.xml")),
+        schedule: Some(InputSource::Path(home.join("schedule.csv"))),
+        weather: WeatherInput::Path(home.join("weather.epw")),
+        defaults: DefaultsSource::directory(hares_core::shipped_defaults_dir()),
+        settings: DwellingSettings::new(sim_config, None, 42, None),
+    };
+    let mut dwelling = Dwelling::from_config(config)
+        .expect("the committed cz4a HPWH fixture builds after compressor autosizing");
+
+    let hpwh = dwelling
+        .equipment()
+        .iter()
+        .find(|e| e.descriptor().equipment_type.as_ref() == "Heat Pump Water Heater")
+        .expect("the dwelling has a heat pump water heater");
+    let params = hpwh.resolved_parameters();
+    let capacity_w = params
+        .iter()
+        .find(|p| p.name == "heating_capacity_w")
+        .map(|p| p.value)
+        .expect("the heat pump water heater resolves a capacity");
+    // 500 W electrical input times the UEF-derived rated COP
+    // (1.174536058 * 3.75 = 4.40451), the OCHRE / OpenStudio-HPXML compressor
+    // sizing, never the electric-resistance first-hour rating.
+    let expected_w = 500.0 * 1.174_536_058 * 3.75;
+    assert!(
+        (capacity_w - expected_w).abs() < 0.01,
+        "expected {expected_w} W compressor capacity, got {capacity_w} W"
+    );
+
+    let volume_m3 = params
+        .iter()
+        .find(|p| p.name == "tank_volume_m3")
+        .map(|p| p.value)
+        .expect("the heat pump water heater resolves a tank volume");
+    let expected_volume_m3 = 80.0 * 0.9 * 0.003_785_411_784;
+    assert!(
+        (volume_m3 - expected_volume_m3).abs() < 1e-6,
+        "the declared 80 gal tank volume must be preserved, got {volume_m3} m3"
+    );
+
+    let step_result = dwelling
+        .step()
+        .expect("first step must succeed after autosizing");
+    assert!(step_result.net_electric_power_w.is_finite());
 }

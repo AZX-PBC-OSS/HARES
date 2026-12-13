@@ -2704,12 +2704,11 @@ fn assemble_from_blueprint_with_seed(
 
     // ── Autosize water heater capacities ────────────────────────────────
     //
-    // When HPXML water heaters omit HeatingCapacity or TankVolume,
-    // compute the required capacity and storage volume using a First-Hour
-    // Rating methodology (DOE 10 CFR Part 430 Subpart B Appendix E).
-    // Tank volume is sized by bedroom count; heating capacity is computed
-    // from the required FHR, usable tank volume, and design temperature
-    // rise (setpoint − mains temperature).
+    // When HPXML water heaters omit HeatingCapacity or TankVolume, size the
+    // missing values. Electric-resistance, gas, and indirect tanks use the
+    // First-Hour Rating methodology (DOE 10 CFR Part 430 Subpart B Appendix E);
+    // heat pump water heaters size the compressor from effective rated COP.
+    // Tank volume is sized by bedroom count when omitted.
     //
     // Runs after HVAC autosizing (no dependency between them) and before
     // equipment creation.

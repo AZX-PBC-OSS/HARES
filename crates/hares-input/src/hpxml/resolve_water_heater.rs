@@ -454,6 +454,36 @@ pub(super) fn resolve_water_heaters(
                 // not substitute manufacturer-specific preset values.
                 let cop = uef.map(|uef_val| HPWH_UEF_TO_COP * uef_val);
                 let tempering_valve_setpoint_c = setpoint_c;
+                // HPXML v3.x/v4.x `<HeatingCapacity>` on an HPWH is the
+                // compressor's thermal output [W_th] and maps directly onto
+                // `compressor_power_w`, never scaled by COP. HPXML v5.0 and
+                // OpenStudio-HPXML v1.13 switch the element to the compressor's
+                // electric input; a future schema gate must convert for those
+                // versions instead of reading the value as thermal output.
+                // A declared capacity must be strictly positive: zero sizes
+                // nothing and a negative is malformed, so both fail closed.
+                let compressor_power_w = parse_hpwh_capacity_child_w(
+                    wh,
+                    &HEATING_CAPACITY,
+                    "WaterHeatingSystem/HeatingCapacity",
+                    |watts| watts > 0.0,
+                    "the compressor's thermal capacity must be strictly positive; \
+                     zero sizes nothing and a negative value is malformed",
+                )?;
+                // `<BackupHeatingCapacity>` is the resistance element's electric
+                // capacity [W_e]. Exactly 0.0 is a real backup-less 120 V unit
+                // and is preserved; an omitted element stays None so the
+                // equipment model's 4500 W default applies; a negative fails
+                // closed.
+                let backup_element_power_w = parse_hpwh_capacity_child_w(
+                    wh,
+                    &BACKUP_HEATING_CAPACITY,
+                    "WaterHeatingSystem/BackupHeatingCapacity",
+                    |watts| watts >= 0.0,
+                    "the backup element's capacity cannot be negative; exactly \
+                     0.0 is a backup-less unit and is preserved",
+                )?;
+                let hp_only_mode = parse_hpwh_operating_mode(wh)?;
                 let cfg = HeatPumpWaterHeaterConfig {
                     equipment_id: None,
                     zone_id,
@@ -461,7 +491,7 @@ pub(super) fn resolve_water_heaters(
                     tank_volume_m3,
                     tank_height_m,
                     cop,
-                    backup_element_power_w: heating_capacity_w,
+                    backup_element_power_w,
                     ua_w_per_k,
                     setpoint_c,
                     deadband_c: None,
@@ -474,13 +504,13 @@ pub(super) fn resolve_water_heaters(
                     draw_flow_rate_source: None,
                     mains_temp_c_source: None,
                     appliance_draw_flow_rate_source: None,
-                    compressor_power_w: None,
+                    compressor_power_w,
                     backup_enable_offset_c: None,
                     min_ambient_temp_c: None,
                     max_ambient_temp_c: None,
                     min_on_time_s: None,
                     min_off_time_s: None,
-                    hp_only_mode: None,
+                    hp_only_mode,
                     element_hp_control_mode: None,
                     fan_power_w: None,
                     parasitic_power_w: None,
@@ -1210,6 +1240,67 @@ fn param_f64(params: &Map<String, Value>, key: &str) -> Option<f64> {
     params.get(key).and_then(Value::as_f64)
 }
 
+/// Parse an optional heat pump water heater capacity element into SI watts,
+/// failing closed when the value violates the element's sign contract.
+///
+/// [`parse_power_reading`] honours the declared unit and rejects non-finite
+/// text; this boundary adds the element-specific sign: `<HeatingCapacity>`
+/// sizes the compressor and must be strictly positive, while
+/// `<BackupHeatingCapacity>` may be exactly 0.0 for a backup-less 120 V unit
+/// and must not be negative. The diagnostic carries the value exactly as the
+/// file declares it.
+fn parse_hpwh_capacity_child_w(
+    wh: &XmlNode,
+    element: &'static super::elements::HpxmlElement,
+    path: &'static str,
+    valid: impl Fn(f64) -> bool,
+    reason: &'static str,
+) -> Result<Option<f64>, super::HpxmlError> {
+    let Some(child) = wh.child(element) else {
+        return Ok(None);
+    };
+    let value_received = child.text.trim().to_string();
+    let Some(reading) = parse_power_reading(Some(child))? else {
+        return Ok(None);
+    };
+    if !valid(reading.watts) {
+        return Err(super::HpxmlError::InvalidField {
+            path,
+            system_kind: "Water Heating System",
+            system_id: element_id(wh).unwrap_or_else(|| "unknown".to_string()),
+            value_received,
+            reason: reason.into(),
+        });
+    }
+    Ok(Some(reading.watts))
+}
+
+/// Parse `<HPWHOperatingMode>` into the equipment model's `hp_only_mode` flag.
+///
+/// Only the two modes the model implements map onto the flag; every other
+/// declared HPXML mode fails closed rather than silently selecting a control
+/// strategy the input did not ask for.
+fn parse_hpwh_operating_mode(wh: &XmlNode) -> Result<Option<bool>, super::HpxmlError> {
+    let Some(mode) = child_text(wh, &HPWH_OPERATING_MODE) else {
+        return Ok(None);
+    };
+    match mode.as_str() {
+        "hybrid/auto" => Ok(Some(false)),
+        "heat pump only" => Ok(Some(true)),
+        other => Err(super::HpxmlError::InvalidField {
+            path: "WaterHeatingSystem/HPWHOperatingMode",
+            system_kind: "Water Heating System",
+            system_id: element_id(wh).unwrap_or_else(|| "unknown".to_string()),
+            value_received: other.to_string(),
+            reason: "the operating mode must be 'hybrid/auto' or 'heat pump only'; \
+                     the other HPXML modes ('electric heater only', \
+                     'high demand/recovery', 'other') are not implemented and no \
+                     mode may be substituted for them"
+                .into(),
+        }),
+    }
+}
+
 fn param_u16(params: &Map<String, Value>, key: &str) -> Option<u16> {
     params.get(key).and_then(Value::as_f64).and_then(|v| {
         (v.is_finite() && v.fract() == 0.0 && (0.0..=u16::MAX as f64).contains(&v))
@@ -1393,8 +1484,11 @@ fn try_build_hpwh_config(
         tank_volume_m3: param_f64(params, "tank_volume_m3"),
         tank_height_m: param_f64(params, "tank_height_m"),
         cop: param_f64(params, "cop"),
-        backup_element_power_w: param_f64(params, "backup_element_power_w")
-            .or_else(|| param_f64(params, "heating_capacity_w")),
+        // The compressor's thermal capacity lives on its own field. The legacy
+        // generic `heating_capacity_w` key still routes here (the HPWH config
+        // never declared it), and `backup_element_power_w` is read strictly
+        // from its own key so the two capacities cannot cross-wire again.
+        backup_element_power_w: param_f64(params, "backup_element_power_w"),
         ua_w_per_k: param_f64(params, "ua_w_per_k"),
         setpoint_c: param_f64(params, "setpoint_c"),
         deadband_c: param_f64(params, "deadband_c"),
@@ -1406,7 +1500,8 @@ fn try_build_hpwh_config(
         draw_flow_rate_kg_s: param_f64(params, "draw_flow_rate_kg_s"),
         draw_flow_rate_source: None,
         mains_temp_c_source: None,
-        compressor_power_w: param_f64(params, "compressor_power_w"),
+        compressor_power_w: param_f64(params, "compressor_power_w")
+            .or_else(|| param_f64(params, "heating_capacity_w")),
         appliance_draw_flow_rate_source: None,
         backup_enable_offset_c: param_f64(params, "backup_enable_offset_c"),
         min_ambient_temp_c: param_f64(params, "min_ambient_temp_c"),
@@ -3594,7 +3689,7 @@ mod tests {
     }
 
     #[test]
-    fn hpwh_heating_capacity_converted_from_btu_h_to_watts() {
+    fn hpwh_heating_capacity_maps_to_compressor_power_from_btu_h() {
         let xml = r#"
             <HPXML schemaVersion="4.0" xmlns="http://hpxmlonline.com/2019/10">
               <Building>
@@ -3644,18 +3739,22 @@ mod tests {
 
         let expected_w = conv::power_btu_h_to_w(4500.0);
         let actual_w = cfg
-            .backup_element_power_w
-            .expect("backup_element_power_w must be populated");
+            .compressor_power_w
+            .expect("compressor_power_w must be populated");
         assert!(
             (actual_w - expected_w).abs() < 1e-6,
             "expected {expected_w} W, got {actual_w} W (HeatingCapacity must be converted from Btu/h)"
         );
+        assert_eq!(
+            cfg.backup_element_power_w, None,
+            "an omitted BackupHeatingCapacity leaves the equipment default in place"
+        );
     }
 
-    /// An explicit `units="W"` capacity must reach the resolved equipment as
+    /// An explicit `units="W"` capacity must reach the resolved compressor as
     /// 18000 W, not be mis-scaled as Btu/h (which would read it as ~5275 W).
     #[test]
-    fn hpwh_heating_capacity_with_watt_units_resolves_to_watts() {
+    fn hpwh_heating_capacity_with_watt_units_maps_to_compressor_power() {
         let xml = r#"
             <HPXML schemaVersion="4.0" xmlns="http://hpxmlonline.com/2019/10">
               <Building>
@@ -3703,9 +3802,303 @@ mod tests {
             .typed()
             .expect("typed HeatPumpWaterHeaterConfig");
         assert_eq!(
-            cfg.backup_element_power_w,
+            cfg.compressor_power_w,
             Some(18_000.0),
             "an explicit units=\"W\" capacity must not be re-scaled as Btu/h"
+        );
+        assert_eq!(
+            cfg.backup_element_power_w, None,
+            "the compressor capacity must not leak into the backup element field"
+        );
+    }
+
+    /// Resolve a heat pump water heater document into its typed config, or the
+    /// resolver's error.
+    fn parse_hpwh_result(xml: &str) -> Result<HeatPumpWaterHeaterConfig, crate::hpxml::HpxmlError> {
+        let root = parse_xml_document(xml).expect("xml must parse");
+        let building = building_for_test(&root);
+        let mut specs = Vec::new();
+        resolve_water_heaters(
+            &building,
+            building.climate_zone_iecc.as_deref(),
+            &DefaultsStore::empty(),
+            &mut specs,
+            None,
+            &mut Vec::new(),
+        )?;
+        let spec = specs
+            .iter()
+            .find(|s| s.name == "Heat Pump Water Heater")
+            .expect("HPWH spec must be emitted");
+        Ok(spec
+            .typed_config
+            .as_ref()
+            .expect("typed config expected")
+            .typed()
+            .expect("typed HeatPumpWaterHeaterConfig"))
+    }
+
+    /// A heat pump water heater document whose system carries `extra` child
+    /// elements beside the shared header.
+    fn hpwh_xml_with(extra: &str) -> String {
+        format!(
+            r#"
+            <HPXML schemaVersion="4.0" xmlns="http://hpxmlonline.com/2019/10">
+              <Building>
+                <BuildingDetails>
+                  <BuildingSummary>
+                    <BuildingConstruction>
+                      <NumberofBedrooms>3</NumberofBedrooms>
+                    </BuildingConstruction>
+                  </BuildingSummary>
+                  <WaterHeating>
+                    <WaterHeatingSystem>
+                      <SystemIdentifier id="wh1"/>
+                      <FuelType>electricity</FuelType>
+                      <WaterHeaterType>heat pump water heater</WaterHeaterType>
+                      <TankVolume>50</TankVolume>
+                      <HotWaterTemperature>125</HotWaterTemperature>
+                      <UniformEnergyFactor>3.75</UniformEnergyFactor>
+                      {extra}
+                    </WaterHeatingSystem>
+                  </WaterHeating>
+                </BuildingDetails>
+              </Building>
+            </HPXML>
+            "#
+        )
+    }
+
+    /// `<BackupHeatingCapacity>` is the resistance element's electric capacity,
+    /// converted from the HPXML-native Btu/h like every other power element,
+    /// and must not be confused with the compressor capacity.
+    #[test]
+    fn hpwh_backup_heating_capacity_maps_to_backup_element_power() {
+        let cfg = parse_hpwh_result(&hpwh_xml_with(
+            "<HeatingCapacity>4500</HeatingCapacity>\
+             <BackupHeatingCapacity>15355</BackupHeatingCapacity>",
+        ))
+        .expect("the heat pump water heater resolves");
+        let expected_backup_w = conv::power_btu_h_to_w(15355.0);
+        let actual_backup_w = cfg
+            .backup_element_power_w
+            .expect("backup_element_power_w must be populated");
+        assert!(
+            (actual_backup_w - expected_backup_w).abs() < 1e-6,
+            "expected {expected_backup_w} W backup, got {actual_backup_w} W"
+        );
+        let expected_compressor_w = conv::power_btu_h_to_w(4500.0);
+        let actual_compressor_w = cfg
+            .compressor_power_w
+            .expect("compressor_power_w must be populated");
+        assert!(
+            (actual_compressor_w - expected_compressor_w).abs() < 1e-6,
+            "the two capacities must not cross-wire: expected {expected_compressor_w} W \
+             compressor, got {actual_compressor_w} W"
+        );
+    }
+
+    /// An explicit `<BackupHeatingCapacity>0</BackupHeatingCapacity>` is a real
+    /// backup-less 120 V unit and must be preserved as `Some(0.0)` rather than
+    /// collapsing to the 4500 W default.
+    #[test]
+    fn hpwh_explicit_zero_backup_capacity_is_preserved() {
+        let cfg = parse_hpwh_result(&hpwh_xml_with(
+            "<HeatingCapacity>4500</HeatingCapacity>\
+             <BackupHeatingCapacity>0</BackupHeatingCapacity>",
+        ))
+        .expect("the heat pump water heater resolves");
+        assert_eq!(
+            cfg.backup_element_power_w,
+            Some(0.0),
+            "an explicit zero backup capacity must be preserved, not defaulted"
+        );
+    }
+
+    #[test]
+    fn hpwh_absent_backup_capacity_leaves_none() {
+        let cfg = parse_hpwh_result(&hpwh_xml_with("<HeatingCapacity>4500</HeatingCapacity>"))
+            .expect("the heat pump water heater resolves");
+        assert_eq!(
+            cfg.backup_element_power_w, None,
+            "an omitted BackupHeatingCapacity must stay None so the 4500 W default applies"
+        );
+    }
+
+    #[test]
+    fn hpwh_operating_mode_hybrid_auto_maps_to_hybrid() {
+        let cfg = parse_hpwh_result(&hpwh_xml_with(
+            "<HeatingCapacity>4500</HeatingCapacity>\
+             <HPWHOperatingMode>hybrid/auto</HPWHOperatingMode>",
+        ))
+        .expect("the heat pump water heater resolves");
+        assert_eq!(
+            cfg.hp_only_mode,
+            Some(false),
+            "hybrid/auto is the hybrid (not heat-pump-only) control strategy"
+        );
+    }
+
+    #[test]
+    fn hpwh_operating_mode_heat_pump_only_maps_to_hp_only() {
+        let cfg = parse_hpwh_result(&hpwh_xml_with(
+            "<HeatingCapacity>4500</HeatingCapacity>\
+             <HPWHOperatingMode>heat pump only</HPWHOperatingMode>",
+        ))
+        .expect("the heat pump water heater resolves");
+        assert_eq!(
+            cfg.hp_only_mode,
+            Some(true),
+            "heat pump only sets the heat-pump-only control strategy"
+        );
+    }
+
+    #[test]
+    fn hpwh_absent_operating_mode_leaves_none() {
+        let cfg = parse_hpwh_result(&hpwh_xml_with("<HeatingCapacity>4500</HeatingCapacity>"))
+            .expect("the heat pump water heater resolves");
+        assert_eq!(
+            cfg.hp_only_mode, None,
+            "an omitted operating mode must stay None"
+        );
+    }
+
+    /// Every HPXML operating mode the model does not implement fails closed
+    /// with a typed `InvalidField` naming the system and the received value,
+    /// rather than silently selecting a control strategy.
+    #[test]
+    fn hpwh_unsupported_operating_modes_fail_closed() {
+        for mode in [
+            "electric heater only",
+            "high demand/recovery",
+            "other",
+            "not a real mode",
+        ] {
+            let xml = hpwh_xml_with(&format!(
+                "<HeatingCapacity>4500</HeatingCapacity>\
+                 <HPWHOperatingMode>{mode}</HPWHOperatingMode>"
+            ));
+            let err = parse_hpwh_result(&xml)
+                .expect_err("an unsupported operating mode must fail closed");
+            match err {
+                crate::hpxml::HpxmlError::InvalidField {
+                    path,
+                    system_id,
+                    value_received,
+                    ..
+                } => {
+                    assert_eq!(path, "WaterHeatingSystem/HPWHOperatingMode");
+                    assert_eq!(system_id, "wh1");
+                    assert_eq!(value_received, mode);
+                }
+                other => panic!("expected InvalidField for mode {mode:?}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn hpwh_non_positive_heating_capacity_fails_closed() {
+        for capacity in ["0", "-1", "0.0"] {
+            let xml = hpwh_xml_with(&format!("<HeatingCapacity>{capacity}</HeatingCapacity>"));
+            let err = parse_hpwh_result(&xml)
+                .expect_err("a non-positive compressor capacity must fail closed");
+            match err {
+                crate::hpxml::HpxmlError::InvalidField {
+                    path,
+                    system_id,
+                    value_received,
+                    ..
+                } => {
+                    assert_eq!(path, "WaterHeatingSystem/HeatingCapacity");
+                    assert_eq!(system_id, "wh1");
+                    assert_eq!(
+                        value_received, capacity,
+                        "the diagnostic must report the value as the file declares it"
+                    );
+                }
+                other => panic!("expected InvalidField for capacity {capacity:?}, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn hpwh_negative_backup_capacity_fails_closed() {
+        let xml = hpwh_xml_with(
+            "<HeatingCapacity>4500</HeatingCapacity>\
+             <BackupHeatingCapacity>-1</BackupHeatingCapacity>",
+        );
+        let err = parse_hpwh_result(&xml).expect_err("a negative backup capacity must fail closed");
+        match err {
+            crate::hpxml::HpxmlError::InvalidField {
+                path,
+                value_received,
+                ..
+            } => {
+                assert_eq!(path, "WaterHeatingSystem/BackupHeatingCapacity");
+                assert_eq!(
+                    value_received, "-1",
+                    "the diagnostic must report the value as the file declares it"
+                );
+            }
+            other => panic!("expected InvalidField, got {other:?}"),
+        }
+    }
+
+    /// The post-autosize rebuild routes the legacy generic `heating_capacity_w`
+    /// key onto the compressor and reads `backup_element_power_w` strictly from
+    /// its own key, so the two capacities cannot cross-wire again.
+    #[test]
+    fn hpwh_rebuild_routes_legacy_capacity_to_compressor() {
+        let mut params = Map::new();
+        params.insert("heating_capacity_w".to_string(), json!(6_000.0));
+        params.insert("backup_element_power_w".to_string(), json!(4_500.0));
+        let cfg = rebuild_wh_typed_config("Heat Pump Water Heater", &params)
+            .expect("the heat pump water heater rebuilds from params");
+        let typed = cfg
+            .typed::<HeatPumpWaterHeaterConfig>()
+            .expect("heat pump water heater config");
+        assert_eq!(
+            typed.compressor_power_w,
+            Some(6_000.0),
+            "the legacy heating_capacity_w key routes onto the compressor"
+        );
+        assert_eq!(
+            typed.backup_element_power_w,
+            Some(4_500.0),
+            "the backup element capacity stays isolated on its own key"
+        );
+    }
+
+    #[test]
+    fn hpwh_rebuild_preserves_explicit_zero_backup_capacity() {
+        let mut params = Map::new();
+        params.insert("compressor_power_w".to_string(), json!(6_000.0));
+        params.insert("backup_element_power_w".to_string(), json!(0.0));
+        let cfg = rebuild_wh_typed_config("Heat Pump Water Heater", &params)
+            .expect("the heat pump water heater rebuilds from params");
+        let typed = cfg
+            .typed::<HeatPumpWaterHeaterConfig>()
+            .expect("heat pump water heater config");
+        assert_eq!(
+            typed.backup_element_power_w,
+            Some(0.0),
+            "an explicit zero backup capacity survives the rebuild"
+        );
+    }
+
+    #[test]
+    fn hpwh_rebuild_reads_backup_only_from_its_own_key() {
+        let mut params = Map::new();
+        params.insert("heating_capacity_w".to_string(), json!(6_000.0));
+        let cfg = rebuild_wh_typed_config("Heat Pump Water Heater", &params)
+            .expect("the heat pump water heater rebuilds from params");
+        let typed = cfg
+            .typed::<HeatPumpWaterHeaterConfig>()
+            .expect("heat pump water heater config");
+        assert_eq!(typed.compressor_power_w, Some(6_000.0));
+        assert_eq!(
+            typed.backup_element_power_w, None,
+            "the legacy capacity must not cross-wire into the backup element field"
         );
     }
 

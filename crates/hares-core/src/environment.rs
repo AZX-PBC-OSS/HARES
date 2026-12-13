@@ -42,7 +42,7 @@ use crate::ambient_air::{MoistAir, scheduled_space_air};
 
 #[cfg(test)]
 #[path = "../../../tests/support/tracing_capture.rs"]
-mod tracing_capture;
+pub(crate) mod tracing_capture;
 
 /// How many times this process computed the surface-independent forcing
 /// (the humidity ratio, wet bulb, enthalpy, day of year, solar position and
