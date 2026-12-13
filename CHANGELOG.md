@@ -13,6 +13,29 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Changed: a slab floor's ground coupling is now the ISO 13370:2017
+  reduced annual-harmonic model instead of the legacy F-factor perimeter
+  method with the convection-only film subtraction. The legacy path
+  over-coupled every slab to the ground (a 7 ft heated basement slab
+  resolved about `99 W/K`, while a 1,200 ft2 slab-on-grade reached about
+  `1.76x` its ASHRAE F-factor nominal) and drove it from the 0.5 m shallow
+  ground node; the new model resolves the floor's steady and periodic
+  conductance from the floor build-up and edge insulation and drives the
+  ground temperature at an equivalent Kusuda depth. Declaring both
+  exterior-horizontal and partial under-slab edge insulation is a
+  slab-scoped construction error because the reduced model has no rule for
+  composing two horizontal placements; whole-slab insulation remains
+  composable with an edge layer. A slab boundary's resolved read-back now
+  reports `r_source == "ISO 13370 slab"` with no LUT layers, replacing the
+  legacy `"F-factor slab"` source. Winter heating falls and cooling moves
+  in either direction by fixture; the eleven slab-bearing golden manifests
+  are re-captured and `fleet_same_offset_300s` (no slab) is bitwise
+  identical. The legacy scalar `f2_coefficient` is retained only for
+  backwards compatibility and delegates to the ASHRAE 90.1 Table A6.3.1-1
+  `24 in. vertical` row. `CHECKPOINT_VERSION` bumps from `29` to `30`. See
+  [docs/alignment/DIVERGENCES.md](docs/alignment/DIVERGENCES.md) D-043 and
+  [docs/PHYSICS_DECISIONS.md](docs/PHYSICS_DECISIONS.md).
+
 - Changed: HVAC equipment declared to serve a partial load fraction
   (`FractionHeatLoadServed` / `FractionCoolLoadServed`) now scales its
   served thermal and moisture delivery by the same fraction it scales its
