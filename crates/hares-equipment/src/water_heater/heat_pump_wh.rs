@@ -622,9 +622,16 @@ impl HeatPumpWH {
             c.cop.unwrap_or(DEFAULT_RATED_COP) * c.performance_adjustment.unwrap_or(1.0);
         self.rated_cop = cop_rated;
 
-        self.compressor_power_w = c
+        let compressor_power_w = c
             .compressor_power_w
             .unwrap_or(HPWH_COMPRESSOR_ELECTRICAL_INPUT_W * cop_rated);
+        if !compressor_power_w.is_finite() || compressor_power_w <= 0.0 {
+            return Err(HaresError::Equipment(format!(
+                "Heat Pump Water Heater: resolved compressor capacity {compressor_power_w} W \
+                 must be positive and finite (500 W * effective rated COP {cop_rated})"
+            )));
+        }
+        self.compressor_power_w = compressor_power_w;
         self.backup_element_power_w = c
             .backup_element_power_w
             .unwrap_or(DEFAULT_BACKUP_ELEMENT_POWER_W)
@@ -2421,6 +2428,26 @@ mod tests {
         assert_eq!(
             eq.backup_element_power_w, 0.0,
             "an explicit 0.0 backup element must survive init"
+        );
+    }
+
+    /// A zero performance adjustment cannot size an omitted compressor to
+    /// zero watts: direct construction fails closed just as autosizing and
+    /// explicit compressor validation do.
+    #[test]
+    fn typed_init_rejects_a_zero_sized_compressor() {
+        let mut typed = base_typed_config();
+        typed.compressor_power_w = None;
+        typed.cop = Some(2.5);
+        typed.performance_adjustment = Some(0.0);
+        let cfg = equipment_config(typed);
+        let mut eq = HeatPumpWH::new(cfg.clone());
+        let err = eq
+            .init(&cfg, &env(20.0))
+            .expect_err("a zero effective COP must not produce a zero-capacity compressor");
+        assert!(
+            err.to_string().contains("compressor capacity"),
+            "the error must name the invalid resolved capacity, got {err}"
         );
     }
 

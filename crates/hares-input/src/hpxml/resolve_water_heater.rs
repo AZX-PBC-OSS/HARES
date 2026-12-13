@@ -1312,6 +1312,12 @@ fn param_str(params: &Map<String, Value>, key: &str) -> Option<String> {
     params.get(key).and_then(Value::as_str).map(str::to_string)
 }
 
+fn param_biquadratic_coeffs(params: &Map<String, Value>, key: &str) -> Option<[f64; 6]> {
+    params
+        .get(key)
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+}
+
 /// Parse a `branch_circuit` payload from the raw parameters.
 ///
 /// The resolver writes the object as JSON; parsing is strict so a malformed
@@ -1494,7 +1500,7 @@ fn try_build_hpwh_config(
         deadband_c: param_f64(params, "deadband_c"),
         max_tank_temp_c: param_f64(params, "max_tank_temp_c"),
         initial_tank_temp_c: param_f64(params, "initial_tank_temp_c"),
-        tank_nodes: None,
+        tank_nodes: param_u16(params, "tank_nodes").and_then(|nodes| u8::try_from(nodes).ok()),
         tempering_valve_setpoint_c: param_f64(params, "tempering_valve_setpoint_c"),
         avg_water_draw_l_per_day: param_f64(params, "avg_water_draw_l_per_day"),
         draw_flow_rate_kg_s: param_f64(params, "draw_flow_rate_kg_s"),
@@ -1516,8 +1522,11 @@ fn try_build_hpwh_config(
         shr: param_f64(params, "shr"),
         lost_heat_fraction: param_f64(params, "lost_heat_fraction"),
         wall_heat_fraction: param_f64(params, "wall_heat_fraction"),
-        capacity_biquadratic_coeffs: None,
-        cop_biquadratic_coeffs: None,
+        capacity_biquadratic_coeffs: param_biquadratic_coeffs(
+            params,
+            "capacity_biquadratic_coeffs",
+        ),
+        cop_biquadratic_coeffs: param_biquadratic_coeffs(params, "cop_biquadratic_coeffs"),
         cop_curve_is_normalized: params
             .get("cop_curve_is_normalized")
             .and_then(Value::as_bool),

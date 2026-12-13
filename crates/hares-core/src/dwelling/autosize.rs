@@ -939,6 +939,9 @@ fn rebuild_autosized_wh_typed_config(spec: &mut EquipmentSpec) -> hares_types::R
     preserve_typed_config_field(spec, "fixture_delivery_temp_c");
     preserve_typed_config_field(spec, "cop_curve_is_normalized");
     preserve_typed_config_field(spec, "low_power_hpwh");
+    preserve_typed_config_field(spec, "tank_nodes");
+    preserve_typed_config_field(spec, "capacity_biquadratic_coeffs");
+    preserve_typed_config_field(spec, "cop_biquadratic_coeffs");
     preserve_typed_config_field(spec, "backup_element_power_w");
     preserve_typed_config_field(spec, "hp_only_mode");
     let electrical_bus_id = spec
@@ -979,6 +982,21 @@ fn autosize_hpwh_compressor(
     preserve_typed_config_field(spec, "compressor_power_w");
     preserve_typed_config_field(spec, "cop");
     preserve_typed_config_field(spec, "performance_adjustment");
+    // The raw legacy alias declares the compressor too. Normalize it before
+    // deciding whether capacity is absent, with the same fallback as the
+    // rebuild. Only a spec-level null suppresses the alias by unsetting the
+    // typed field; a raw null follows the rebuild's ordinary alias fallback.
+    if spec
+        .parameters
+        .get("compressor_power_w")
+        .and_then(|value| value.as_f64())
+        .is_none()
+        && !spec.typed_overrides.contains_key("compressor_power_w")
+        && let Some(capacity) = spec.parameters.get("heating_capacity_w").cloned()
+    {
+        spec.parameters
+            .insert("compressor_power_w".to_string(), capacity);
+    }
 
     // The tank volume is sized from the bedroom count only when the input
     // declares none; a declared volume is preserved.
@@ -4297,6 +4315,35 @@ mod tests {
         assert!((volume_m3 - expected_vol_m3).abs() < 1e-6);
     }
 
+    /// The legacy generic capacity key declares the same compressor capacity
+    /// as the typed field, so autosizing only a missing tank must preserve it.
+    #[test]
+    fn wh_autosize_hpwh_preserves_legacy_compressor_capacity() {
+        let mut specs = vec![wh_spec(
+            "Heat Pump Water Heater",
+            FuelType::Electric,
+            &[("heating_capacity_w", json!(6_000.0))],
+        )];
+        autosize_water_heater_capacities(&mut specs, Some(3.0), 10.0).expect("autosizes");
+        let rebuilt: hares_equipment::HeatPumpWaterHeaterConfig = specs[0]
+            .typed_config
+            .as_ref()
+            .expect("autosizing rebuilds the typed config")
+            .typed()
+            .expect("the rebuilt config deserializes");
+        assert_eq!(
+            rebuilt.compressor_power_w,
+            Some(6_000.0),
+            "the legacy heating_capacity_w alias is an explicit compressor capacity"
+        );
+        let expected_volume = hares_physics::units::volume_gal_to_m3(50.0);
+        assert_eq!(
+            rebuilt.tank_volume_m3,
+            Some(expected_volume),
+            "only the missing tank volume is autosized"
+        );
+    }
+
     /// Spec-level declarations landed on the typed payload before autosizing
     /// remain the caller's explicit compressor capacity and tank volume.
     #[test]
@@ -4353,6 +4400,34 @@ mod tests {
             Some(expected),
             "an unset tank volume is absent and must be sized from the three-bedroom home"
         );
+    }
+
+    /// Autosizing changes capacity and a missing volume, not the caller's
+    /// tank discretization or the curves evaluated at its condenser nodes.
+    #[test]
+    fn wh_autosize_hpwh_preserves_tank_layout_and_curve_coefficients() {
+        let capacity_coeffs = [0.6, 0.04, 0.00003, 0.005, -0.0001, -0.0002];
+        let cop_coeffs = [1.1, 0.05, 0.00002, -0.01, 0.00003, -0.0004];
+        let spec = hpwh_spec_with_typed_overrides(
+            &[],
+            json!({}),
+            &[
+                ("tank_nodes", json!(12)),
+                ("capacity_biquadratic_coeffs", json!(capacity_coeffs)),
+                ("cop_biquadratic_coeffs", json!(cop_coeffs)),
+            ],
+        );
+        let mut specs = vec![spec];
+        autosize_water_heater_capacities(&mut specs, Some(3.0), 10.0).expect("autosizes");
+        let rebuilt: hares_equipment::HeatPumpWaterHeaterConfig = specs[0]
+            .typed_config
+            .as_ref()
+            .expect("autosizing rebuilds the typed config")
+            .typed()
+            .expect("the rebuilt config deserializes");
+        assert_eq!(rebuilt.tank_nodes, Some(12));
+        assert_eq!(rebuilt.capacity_biquadratic_coeffs, Some(capacity_coeffs));
+        assert_eq!(rebuilt.cop_biquadratic_coeffs, Some(cop_coeffs));
     }
 
     /// Effective-COP inputs supplied through the spec override channel drive
