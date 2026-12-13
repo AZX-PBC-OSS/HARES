@@ -2190,15 +2190,15 @@ the references' differing scopes.
   moves from +11.9% to +8.0%); the thermal trace's 48 h heating falls
   39.211 to 31.081 kWh and its temperature divergence grows (worst 6 h
   1.892 to 2.199 C, overnight worst 0.784 to 1.001 C), because OCHRE's
-  floor model and the ISO 13370 floor respond differently. Eleven of the
+  floor model and the ISO 13370 floor respond differently. Ten of the
   twelve golden manifests are re-captured; the full-year hourly fixture's
   heating falls 10585.44 to 7885.91 kWh and its cooling 607.80 to 553.54
-  kWh, the DST full-year's heating 11378.72 to 8649.46 kWh and cooling
-  675.48 to 600.21 kWh, and the consumer shape's heating 1664.37 to
+  kWh, the DST full-year's heating 12462.73 to 9747.34 kWh and cooling
+  473.67 to 390.43 kWh, and the consumer shape's heating 1664.37 to
   1522.96 kWh with cooling 4082.49 to 3827.38 kWh. `resstock_2025_fleet`
   compares bitwise identical: its slab-bearing building finishes degraded
   on an unrelated attic warning, and a warned home enters no cell of the
-  fleet aggregate. `fleet_same_offset_300s` is bitwise identical: its one
+  fleet aggregate. `fleet_same_offset_300s` is bitwise identical: its
   building carries no slab and no ground-coupled wall.
 - **Pinning tests:** `crates/hares-physics` (the ISO 13370 analytical
   oracles and the Table A6.3.1-1 rows), `crates/hares-core/tests/

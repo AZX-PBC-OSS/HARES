@@ -28,9 +28,9 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   composable with an edge layer. A slab boundary's resolved read-back now
   reports `r_source == "ISO 13370 slab"` with no LUT layers, replacing the
   legacy `"F-factor slab"` source. Winter heating falls and cooling moves
-  in either direction by fixture; the eleven slab-bearing golden manifests
-  are re-captured and `fleet_same_offset_300s` (no slab) is bitwise
-  identical. The legacy scalar `f2_coefficient` is retained only for
+  in either direction by fixture; the ten moving slab-bearing golden
+  manifests are re-captured while `resstock_2025_fleet` and
+  `fleet_same_offset_300s` stay bitwise identical. The legacy scalar `f2_coefficient` is retained only for
   backwards compatibility and delegates to the ASHRAE 90.1 Table A6.3.1-1
   `24 in. vertical` row. `CHECKPOINT_VERSION` bumps from `29` to `30`. See
   [docs/alignment/DIVERGENCES.md](docs/alignment/DIVERGENCES.md) D-043 and

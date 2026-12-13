@@ -828,27 +828,28 @@ Maturin builds against the Python in the active virtualenv. Verify with
   the ground temperature at the equivalent Kusuda depth `z_eq` on the
   existing ground-temperature cache. The floor's ground conductance drops
   sharply, so the winter heating draw falls and cooling moves in either
-  direction by fixture. Eleven manifests are re-captured: the full-year
+  direction by fixture. Ten manifests are re-captured: the full-year
   hourly `full_year_hourly` moves `envelope_loads_kwh.hvac_heating_kwh`
   10585.44 to 7885.91 kWh and `hvac_cooling_kwh` 607.80 to 553.54 kWh;
-  the DST `full_year_900s_dst` moves heating 11378.72 to 8649.46 kWh and
-  cooling 675.48 to 600.21 kWh; `consumer_shape_900s` moves heating
+  the DST `full_year_900s_dst` moves heating 12462.73 to 9747.34 kWh and
+  cooling 473.67 to 390.43 kWh; `consumer_shape_900s` moves heating
   1664.37 to 1522.96 kWh and cooling 4082.49 to 3827.38 kWh;
   `der_pv_battery_900s` loses its remaining heating (17.00 to 0.00 kWh,
   `efficiency.hvac_heating_cop` becomes null); `der_pv_battery_ev_900s`
   moves heating 11.76 to 5.76 kWh and cooling 14.77 to 19.00 kWh;
   `economizer_shoulder_season` moves heating 237.46 to 209.73 kWh and
   cooling 13.23 to 16.32 kWh; `leap_year_february_900s` moves heating
-  236.20 to 170.27 kWh; `month_boundary_billing_3600s` moves heating
-  859.09 to 649.90 kWh; `weather_wrap_900s` moves heating 327.02 to
-  266.71 kWh; `fleet_mixed_offset` moves its `bldg0000004` home's heating
+  253.86 to 187.21 kWh; `month_boundary_billing_3600s` moves heating
+  859.09 to 649.90 kWh; `weather_wrap_900s` moves heating 342.73 to
+  282.67 kWh; `fleet_mixed_offset` moves its `bldg0000004` home's heating
   91.00 to 70.19 kWh and its `bldg0176227` home's heating 67.54 to 57.52
-  kWh (its `bldg0000002` home is unchanged); `resstock_2025_fleet`
-  compares bitwise identical: its slab-bearing building is degraded by an
-  unrelated attic warning, and a warned home enters no cell of the fleet
-  aggregate, so the aggregate's sole ok (slab-free) building (`bldg19694`;
-  the other two homes are degraded) is unchanged. `fleet_same_offset_300s` is bitwise identical: its one
-  building carries no slab and no ground-coupled wall. The `cz4a_ashp_hpwh`
+  kWh (its `bldg0000002` home is unchanged). Two manifests stay bitwise
+  identical: `resstock_2025_fleet` (its slab-bearing building is degraded
+  by an unrelated attic warning, and a warned home enters no cell of the
+  fleet aggregate, so the aggregate's sole ok slab-free building
+  `bldg19694`, with the other two homes degraded, is unchanged) and
+  `fleet_same_offset_300s` (its building carries no slab and no
+  ground-coupled wall). The `cz4a_ashp_hpwh`
   fixture's pinned per-step diagnostics snapshot
   (`crates/hares-core/tests/fixtures/diagnostics_cz4a.csv`) is re-captured
   with the same cause.

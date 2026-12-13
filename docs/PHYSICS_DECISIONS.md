@@ -3207,6 +3207,6 @@ Measured direction: the over-coupled legacy path is gone, so the floor
 exchanges less heat with the ground and the winter heating draw falls
 (the full-year hourly fixture's heating 10585.44 to 7885.91 kWh). Cooling
 moves downward on the full-year fixtures and upward on the shorter DER and
-economizer fixtures. The eleven slab-bearing golden manifests are
-re-captured; `fleet_same_offset_300s` (no slab) is bitwise identical. See
-`docs/alignment/DIVERGENCES.md` D-043 and D-018.
+economizer fixtures. The ten moving slab-bearing golden manifests are
+re-captured; `resstock_2025_fleet` and `fleet_same_offset_300s` are
+bitwise identical. See `docs/alignment/DIVERGENCES.md` D-043 and D-018.
