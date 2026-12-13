@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use chrono::{Datelike, Duration, NaiveDate, Timelike};
 use hares_core::{Dwelling, DwellingConfig};
 use hares_input::SimulationConfig;
+use hares_types::{ControlSignal, OperatingMode};
 
 #[path = "../../../tests/support/fixture_start.rs"]
 mod fixture_start;
@@ -491,4 +492,65 @@ fn from_config_autosizing_preserves_combustion_fuel() {
             "an autosized {label} furnace must keep its fuel through the capacity rebuild"
         );
     }
+}
+
+/// HPXML's 90 percent electric-resistance efficiency reaches both the
+/// assembled EIR and the equipment's metered input as its reciprocal.
+#[test]
+fn from_config_electric_resistance_efficiency_drives_reciprocal_runtime_eir() {
+    let hpxml = furnace_with_heating_capacity_hpxml("natural gas")
+        .replace(
+            "<HeatingSystemType><Furnace/></HeatingSystemType>",
+            "<HeatingSystemType><ElectricResistance/></HeatingSystemType>",
+        )
+        .replace(
+            "<HeatingSystemFuel>natural gas</HeatingSystemFuel>",
+            "<HeatingSystemFuel>electricity</HeatingSystemFuel>",
+        )
+        .replace("<Units>AFUE</Units>", "<Units>Percent</Units>")
+        .replace("<Value>0.80</Value>", "<Value>90.0</Value>");
+    let mut dwelling = build_minimal_dwelling(&hpxml);
+    let expected_eir = 1.0 / 0.90;
+    let baseboard = dwelling
+        .equipment()
+        .iter()
+        .find(|e| e.descriptor().name == "Electric Baseboard")
+        .expect("the dwelling assembles the electric-resistance heater");
+    let rated_eir = baseboard
+        .resolved_parameters()
+        .iter()
+        .find(|parameter| parameter.name == "rated_eir")
+        .expect("the assembled heater publishes its EIR")
+        .value;
+    assert!(
+        (rated_eir - expected_eir).abs() < 1e-12,
+        "90 percent efficiency must assemble as EIR {expected_eir}, got {rated_eir}"
+    );
+
+    dwelling.apply_control(
+        "Electric Baseboard",
+        ControlSignal::ModeOverride {
+            mode: OperatingMode::Heating,
+        },
+    );
+    dwelling
+        .step()
+        .expect("the electric-resistance dwelling steps");
+    let baseboard = dwelling
+        .equipment()
+        .iter()
+        .find(|e| e.descriptor().name == "Electric Baseboard")
+        .expect("the heater remains assembled");
+    let flows = &baseboard.core_output().flows;
+    let thermal_w = flows.thermal_output_w.unwrap_or(0.0);
+    assert!(thermal_w > 0.0, "the mode override must fire the heater");
+    let electric_w = flows
+        .electric_w
+        .expect("a firing resistance heater publishes electric input")
+        .net_consumption_w();
+    assert!(
+        (electric_w - thermal_w * expected_eir).abs() < 1e-9,
+        "electric input must be heat times the reciprocal efficiency: \
+         {electric_w} W != {thermal_w} W * {expected_eir}"
+    );
 }

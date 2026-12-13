@@ -24,10 +24,10 @@ use super::{
     core_config::require_typed_with_source_context,
     helpers::{
         HvacHelperTelemetryCaches, apply_simple_heating_ideal_capacity_control,
-        apply_simple_mode_override_and_dr, apply_simple_mode_override_in_control, lookup_zone,
-        loop_id_from_config, outage_forces_off, register_ebm_telemetry_keys, require_loop_id,
-        served_zone_ports, step_equivalent_battery, unavailable_period_forces_off,
-        update_heating_control, write_ebm_telemetry,
+        apply_simple_mode_override_and_dr, apply_simple_mode_override_in_control,
+        combustion_fuel_from_config, lookup_zone, loop_id_from_config, outage_forces_off,
+        register_ebm_telemetry_keys, require_loop_id, served_zone_ports, step_equivalent_battery,
+        unavailable_period_forces_off, update_heating_control, write_ebm_telemetry,
     },
 };
 use crate::config::{constructor_equipment_id, constructor_zone_id};
@@ -885,13 +885,14 @@ impl GasBoiler {
     pub fn new(config: EquipmentConfig) -> Self {
         let zone = constructor_zone_id(&config);
         let loop_id = loop_id_from_config(&config, &["loop_id", "hydronic_loop_id"]);
+        let fuel_type = combustion_fuel_from_config(&config);
         let descriptor = EquipmentDescriptor {
             id: EquipmentId(constructor_equipment_id(&config)),
             name: config.name,
             end_use: EndUse::HVAC_HEATING,
             equipment_type: Cow::Borrowed("Gas Boiler"),
             zone,
-            fuel: FuelType::Gas,
+            fuel: fuel_type,
             stage: ExecutionStage::Thermal,
             control_capabilities: ControlCapabilities::THERMAL_SETPOINT
                 | ControlCapabilities::THERMAL_SETPOINT_DELTA
@@ -928,7 +929,7 @@ impl GasBoiler {
             flow_rate_kg_s: 0.0,
             default_return_temp_c: DEFAULT_RETURN_TEMP_C,
             outlet_temp_c: DEFAULT_CONDENSING_OUTLET_TEMP_C,
-            fuel_type: FuelType::Gas,
+            fuel_type,
             eir_max: 1.0 / DEFAULT_GAS_BOILER_AFUE,
             pump_w: 0.0,
             condensing: false,
@@ -4247,6 +4248,11 @@ mod tests {
         .unwrap();
         let env = env(18.0);
         let mut eq = GasBoiler::new(cfg.clone());
+        assert_eq!(
+            eq.descriptor().fuel,
+            FuelType::Oil,
+            "construction exposes the configured fuel before initialization"
+        );
         eq.init(&cfg, &env).unwrap();
         assert_eq!(eq.descriptor().fuel, FuelType::Oil);
 

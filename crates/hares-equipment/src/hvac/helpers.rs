@@ -148,6 +148,20 @@ pub fn parse_fuel_type(raw: Option<&str>) -> Option<FuelType> {
     }
 }
 
+/// Read the combustion fuel for an infallible equipment constructor.
+///
+/// Constructors expose a descriptor before `init()` runs, so the descriptor
+/// must not retain the natural-gas placeholder when the config declares
+/// another fuel. An absent or malformed value still maps to that placeholder;
+/// the fallible typed `init()` boundary validates the config before stepping.
+pub fn combustion_fuel_from_config(config: &EquipmentConfig) -> FuelType {
+    let raw = match &config.payload {
+        ConfigPayload::Typed { data, .. } => data.get("fuel_type").and_then(|value| value.as_str()),
+        ConfigPayload::Raw { .. } => config.get_str("fuel_type"),
+    };
+    parse_fuel_type(raw).unwrap_or(FuelType::Gas)
+}
+
 /// Grid-outage gate shared by all HVAC `update_control` implementations
 /// (water-heater precedent: force off at the **root of dispatch**, never by
 /// zeroing only the reported draw).

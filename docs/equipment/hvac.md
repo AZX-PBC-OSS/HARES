@@ -290,7 +290,7 @@ All typed HVAC equipment is covered by the class-defaults table in [power-factor
 
 ### Variants
 
-- **ElectricFurnace**: 100% electrical heating
+- **ElectricFurnace**: Resistance heating with configurable EIR (unity EIR is 100% efficient)
 - **GasFurnace**: Combustion heating with AFUE efficiency. The burned fuel
   is configurable (`fuel_type`): natural gas, propane, oil, wood, coal, or
   wood pellets; the electric and no-fuel variants are rejected.
@@ -467,7 +467,7 @@ Minimum cycle time prevents rapid cycling via `last_mode_switch_at` timestamp.
 
 **Source**: `crates/hares-equipment/src/hvac/baseboard.rs`
 
-Simple resistive heating: efficiency = 1.0, no capacity curves, no duct losses (`duct_dse = 1.0` always). Direct zone heating with `space_fraction` for multi-zone splits.
+Simple resistive heating: `thermal_output = electrical_input / eir` (unity EIR is 100% efficient), no capacity curves, no duct losses (`duct_dse = 1.0` always). Direct zone heating with `space_fraction` for multi-zone splits.
 
 **Reactive power**: PF 1.0 (RESISTANCE class), Q=Some(0.0), pure resistive element per [power-factor.md](./power-factor.md).
 

@@ -24,8 +24,9 @@ use super::{
     helpers::{
         HvacHelperTelemetryCaches, apply_simple_heating_ideal_capacity_control,
         apply_simple_mode_override_and_dr, apply_simple_mode_override_in_control,
-        outage_forces_off, register_ebm_telemetry_keys, served_zone_ports, step_equivalent_battery,
-        unavailable_period_forces_off, update_heating_control, write_ebm_telemetry,
+        combustion_fuel_from_config, outage_forces_off, register_ebm_telemetry_keys,
+        served_zone_ports, step_equivalent_battery, unavailable_period_forces_off,
+        update_heating_control, write_ebm_telemetry,
     },
 };
 use crate::config::{constructor_equipment_id, constructor_zone_id};
@@ -778,13 +779,14 @@ impl GasFurnace {
     #[must_use]
     pub fn new(config: EquipmentConfig) -> Self {
         let zone = constructor_zone_id(&config);
+        let fuel_type = combustion_fuel_from_config(&config);
         let descriptor = EquipmentDescriptor {
             id: EquipmentId(constructor_equipment_id(&config)),
             name: config.name,
             end_use: EndUse::HVAC_HEATING,
             equipment_type: Cow::Borrowed("Gas Furnace"),
             zone,
-            fuel: FuelType::Gas,
+            fuel: fuel_type,
             stage: ExecutionStage::Thermal,
             control_capabilities: ControlCapabilities::THERMAL_SETPOINT
                 | ControlCapabilities::THERMAL_SETPOINT_DELTA
@@ -816,7 +818,7 @@ impl GasFurnace {
             rated_capacity_w: 0.0,
             fuel_efficiency: DEFAULT_GAS_AFUE,
             fan_power_w: 0.0,
-            fuel_type: FuelType::Gas,
+            fuel_type,
             operating_mode: OperatingMode::Off,
             run_time_s: 0.0,
             use_ideal: false,
@@ -3682,6 +3684,11 @@ mod tests {
         .unwrap();
         let env = env(18.0);
         let mut eq = GasFurnace::new(cfg.clone());
+        assert_eq!(
+            eq.descriptor().fuel,
+            FuelType::Propane,
+            "construction exposes the configured fuel before initialization"
+        );
         eq.init(&cfg, &env).unwrap();
         assert_eq!(eq.descriptor().fuel, FuelType::Propane);
 

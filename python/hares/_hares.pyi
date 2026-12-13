@@ -2004,7 +2004,7 @@ class GasFurnace:
         electrical_bus_id: int | None = ...,
         *,
         fan_power_w_per_m3_s: float | None = ...,
-        fuel_type: FuelType = ...,
+        fuel_type: FuelType | None = ...,
     ) -> None: ...
     @property
     def electrical_bus_id(self) -> int | None: ...
@@ -2544,7 +2544,7 @@ class GasBoiler:
         oversizing_factor: float | None = ...,
         electrical_bus_id: int | None = ...,
         *,
-        fuel_type: FuelType = ...,
+        fuel_type: FuelType | None = ...,
     ) -> None: ...
     @property
     def electrical_bus_id(self) -> int | None: ...

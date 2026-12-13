@@ -410,11 +410,19 @@ def test_combustion_boiler_fuel_reaches_the_dwelling(fuel, autosize):
 
 
 def test_combustion_heating_defaults_to_natural_gas():
-    """Omitting fuel_type defaults to natural gas, not the no-fuel sentinel."""
+    """Omitting fuel_type or passing None selects natural gas, not no-fuel."""
     furnace = GasFurnace("DefaultFuelFurnace", capacity_w=10000)
     boiler = GasBoiler("DefaultFuelBoiler", capacity_w=10000)
+    explicit_default_furnace = GasFurnace(
+        "ExplicitDefaultFuelFurnace", capacity_w=10000, fuel_type=None
+    )
+    explicit_default_boiler = GasBoiler(
+        "ExplicitDefaultFuelBoiler", capacity_w=10000, fuel_type=None
+    )
     assert furnace.fuel_type == FuelType.Gas
     assert boiler.fuel_type == FuelType.Gas
+    assert explicit_default_furnace.fuel_type == FuelType.Gas
+    assert explicit_default_boiler.fuel_type == FuelType.Gas
 
 
 def test_combustion_fuel_type_is_read_only():
