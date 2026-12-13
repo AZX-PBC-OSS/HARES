@@ -405,7 +405,14 @@ TRACE_HEATING_OCHRE_KWH = 47.052
 # 35.6011 kWh. The window transmitted-solar records are unchanged (the fix
 # moves only the absorbed-inward share), and the temperature-divergence
 # records hold inside their 2 percent bound.
-TRACE_HEATING_HARES_KWH = 35.6011
+# Re-captured 2026-12-12 for the HPXML Percent duct-leakage fix (the parser
+# stores the dimensionless fraction verbatim instead of dividing by 100, so
+# the ASHRAE 152 DSE and the section 9.3 infiltration use the true supply
+# and return leakage): the 48 h heating draw rose 35.6011 to 39.2108 kWh as
+# the larger duct loss re-couples the zone (the OCHRE side is the vendor's
+# own, unmoved at 47.052 kWh; the zone-temperature records held inside
+# their 2 percent bounds).
+TRACE_HEATING_HARES_KWH = 39.2108
 OVERNIGHT_WORST_C = 0.7844
 OVERNIGHT_MEAN_C = 0.3481
 SOLAR_MEAN_RATIO = 0.9885

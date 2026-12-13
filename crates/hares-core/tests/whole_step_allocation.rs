@@ -297,17 +297,17 @@ fn one_whole_step_between_the_reads_allocates_exactly_the_named_bound() {
     );
 }
 
-/// The June `SelfConsumption` window: after the warm-in, which now runs
+/// The June `SelfConsumption` window: after the warm-in, which runs
 /// 480 steps so the cooling run's first step (its SHR registration)
 /// stays behind it, the window's 96 steps
-/// allocate exactly eight, and each one is named.
+/// allocate exactly six, and each one is named.
 ///
-/// The eight are the BMS's `SelfConsumption` decision transitions across
+/// The six are the BMS's `SelfConsumption` decision transitions across
 /// the window (the decide/re-evaluation content-change writes; the
-/// count is this window's own, the days moved when the warm-in
-/// lengthened past the cooling run's first step). The window's cooling
-/// steps (the SHR telemetry write's steady state) allocate exactly zero
-/// each.
+/// count is value-dependent on the June load trajectory and re-pinned
+/// when physics changes move the transitions, never loosened). The
+/// window's cooling steps (the SHR telemetry write's steady state)
+/// allocate exactly zero each.
 #[test]
 fn the_june_selfconsumption_steps_pin_their_named_event_writes() {
     let mut dwelling = june_selfconsumption_dwelling();
@@ -318,7 +318,7 @@ fn the_june_selfconsumption_steps_pin_their_named_event_writes() {
     let after = thread_allocations().expect("the counting allocator is installed");
     assert_eq!(
         after - before,
-        8,
+        6,
         "the June SelfConsumption window allocated {} times over the 96 \
          steps after the warm-in: the named events are the BMS's decision \
          transitions (the window's decide/re-evaluation content-change \
