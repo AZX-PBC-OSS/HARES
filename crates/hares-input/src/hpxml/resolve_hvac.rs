@@ -22,7 +22,7 @@ use hares_types::{FuelType, HaresError, ScheduleSourceConfig, Warning};
 
 use super::HpxmlError;
 use super::building::{
-    Boundary, BoundaryType, Building, DuctLocation, ValueKind, XmlNode, Zone, ZoneType,
+    Boundary, BoundaryType, Building, DuctLocation, DuctSystem, ValueKind, XmlNode, Zone, ZoneType,
     parse_value_with_units,
 };
 use super::equipment::{EquipmentSpec, build_spec, fuel_type_label};
@@ -102,14 +102,23 @@ pub struct DuctDseParams {
     supply_leakage_frac: f64,
     /// Raw supply-side CFM25 leakage (volumetric flow at 25 Pa).
     /// Converted to fraction in `compute_duct_config` once fan airflow
-    /// is available. Overrides `supply_leakage_frac` when present.
+    /// is available, then added to `supply_leakage_frac` from independent
+    /// Percent/Fraction ducts.
     supply_leakage_cfm25: f64,
+    /// Whether any supply-side duct carried an explicit CFM25 measurement.
+    /// An explicit `Some(0.0)` (tight ducts) is present, not absent, so it
+    /// suppresses the zone type's default leakage class; the numeric total
+    /// alone cannot tell the two apart.
+    supply_cfm25_present: bool,
     supply_area_m2: f64,
     supply_r_m2_k_w: f64,
     return_leakage_frac: f64,
     /// Raw return-side CFM25 leakage (volumetric flow at 25 Pa).
     /// See `supply_leakage_cfm25` for conversion semantics.
     return_leakage_cfm25: f64,
+    /// Whether any return-side duct carried an explicit CFM25 measurement.
+    /// See `supply_cfm25_present`.
+    return_cfm25_present: bool,
     return_area_m2: f64,
     return_r_m2_k_w: f64,
     latitude_deg: f64,
@@ -163,6 +172,70 @@ impl DuctDseParams {
     }
 }
 
+/// Running totals for one side (supply or return) of the unconditioned duct
+/// systems.
+#[derive(Default)]
+struct DuctSideTotals {
+    leakage_fraction: f64,
+    leakage_cfm25: f64,
+    cfm25_present: bool,
+    area_m2: f64,
+    r_area_product: f64,
+    count: u32,
+}
+
+impl DuctSideTotals {
+    /// Fold one duct into this side, scaled by `weight` (0.5 for each half of
+    /// a duct whose supply/return type is unknown).
+    ///
+    /// A duct carrying an explicit CFM25 measurement contributes only that
+    /// measurement: its static `leakage_fraction`, when present, is a stale
+    /// nominal value for the same leak and is excluded so the two cannot
+    /// double-count.
+    fn add(&mut self, duct: &DuctSystem, weight: f64) {
+        let area = duct.surface_area_m2.unwrap_or(0.0) * weight;
+        self.area_m2 += area;
+        self.r_area_product += area * duct.insulation_r_value_m2_k_w.unwrap_or(0.0);
+        self.count += 1;
+        match duct.leakage_cfm25 {
+            Some(cfm25) => {
+                self.leakage_cfm25 += cfm25 * weight;
+                self.cfm25_present = true;
+            }
+            None => self.leakage_fraction += duct.leakage_fraction.unwrap_or(0.0) * weight,
+        }
+    }
+
+    /// Area-weighted mean R-value, or `0.0` when no area was recorded.
+    fn r_m2_k_w(&self) -> f64 {
+        if self.area_m2 > 0.0 {
+            self.r_area_product / self.area_m2
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Reject a programmatic `CFM25` measurement that no HPXML parse produces.
+/// Validation covers every duct, including one that does not participate in
+/// DSE, so invalid public `Building` input cannot be silently accepted.
+fn validate_duct_cfm25(duct: &DuctSystem, cfm25: f64) -> std::result::Result<(), HpxmlError> {
+    if cfm25.is_finite() && cfm25 >= 0.0 {
+        return Ok(());
+    }
+    Err(HpxmlError::InvalidField {
+        path: "Ducts/DuctLeakage",
+        system_kind: "Ducts",
+        system_id: if duct.id.is_empty() {
+            "unknown".to_string()
+        } else {
+            duct.id.clone()
+        },
+        value_received: cfm25.to_string(),
+        reason: "duct leakage CFM25 must be finite and non-negative".into(),
+    })
+}
+
 /// Extract raw duct parameters for ASHRAE 152 DSE calculation.
 ///
 /// Scans `building.zones` for non-conditioned duct systems and passes through
@@ -170,36 +243,32 @@ impl DuctDseParams {
 /// The HVAC equipment `init` function computes DSE from these at init time,
 /// when capacity and fan flow are known.
 ///
-/// Returns `Ok(DuctDseParams::default())` when there are no ducts outside
-/// conditioned space. Returns `Err(HpxmlError::MissingField)` when ducts do
-/// exist but the building lacks any of the three inputs that drive ASHRAE
-/// 152 DSE: conditioned volume, site latitude, site longitude.
+/// Returns `Ok(DuctDseParams::default())` when all measurements are valid and
+/// no ducts lie outside conditioned space. Returns `Err(HpxmlError::InvalidField)`
+/// for any invalid measurement. Returns `Err(HpxmlError::MissingField)` when
+/// ducts do exist outside conditioned space but the building lacks any of the
+/// three inputs that drive ASHRAE 152 DSE: conditioned volume, site latitude,
+/// site longitude.
 pub fn compute_duct_dse_params(
     building: &Building,
     site: Option<&crate::SiteLocation>,
 ) -> std::result::Result<DuctDseParams, HpxmlError> {
     use super::building::DuctType;
     // Aggregate supply vs return duct data from unconditioned zones.
-    let mut supply_leakage = 0.0_f64;
-    let mut supply_cfm25 = 0.0_f64;
-    let mut supply_area_m2 = 0.0_f64;
-    let mut supply_r_area_product = 0.0_f64;
-    let mut supply_count = 0u32;
-    let mut return_leakage = 0.0_f64;
-    let mut return_cfm25 = 0.0_f64;
-    let mut return_area_m2 = 0.0_f64;
-    let mut return_r_area_product = 0.0_f64;
-    let mut return_count = 0u32;
+    let mut supply = DuctSideTotals::default();
+    let mut return_side = DuctSideTotals::default();
     let mut duct_zone_idx: Option<usize> = None;
     let mut duct_zone_type_str: Option<String> = None;
 
     for (zone_idx, zone) in building.zones.iter().enumerate() {
-        if matches!(zone.zone_type, ZoneType::Conditioned) {
-            continue;
-        }
-
         for duct in &zone.duct_systems {
-            if matches!(duct.location, DuctLocation::InsideConditionedSpace) {
+            if let Some(cfm25) = duct.leakage_cfm25 {
+                validate_duct_cfm25(duct, cfm25)?;
+            }
+
+            if matches!(zone.zone_type, ZoneType::Conditioned)
+                || matches!(duct.location, DuctLocation::InsideConditionedSpace)
+            {
                 continue;
             }
 
@@ -208,51 +277,26 @@ pub fn compute_duct_dse_params(
                 duct_zone_type_str = Some(zone_type_to_ashrae152_str(zone, building)?);
             }
 
-            let leak = duct.leakage_fraction.unwrap_or(0.0);
-            let area = duct.surface_area_m2.unwrap_or(0.0);
-            let r_val = duct.insulation_r_value_m2_k_w.unwrap_or(0.0);
-            let cfm25 = duct.leakage_cfm25.unwrap_or(0.0);
-
             match duct.duct_type {
-                DuctType::Supply => {
-                    supply_leakage += leak;
-                    supply_cfm25 += cfm25;
-                    supply_area_m2 += area;
-                    supply_r_area_product += area * r_val;
-                    supply_count += 1;
-                }
-                DuctType::Return => {
-                    return_leakage += leak;
-                    return_cfm25 += cfm25;
-                    return_area_m2 += area;
-                    return_r_area_product += area * r_val;
-                    return_count += 1;
-                }
+                DuctType::Supply => supply.add(duct, 1.0),
+                DuctType::Return => return_side.add(duct, 1.0),
                 DuctType::Unknown => {
-                    // Unknown type: split evenly between supply and return
-                    supply_leakage += leak * 0.5;
-                    supply_cfm25 += cfm25 * 0.5;
-                    supply_area_m2 += area * 0.5;
-                    supply_r_area_product += area * 0.5 * r_val;
-                    supply_count += 1;
-                    return_leakage += leak * 0.5;
-                    return_cfm25 += cfm25 * 0.5;
-                    return_area_m2 += area * 0.5;
-                    return_r_area_product += area * 0.5 * r_val;
-                    return_count += 1;
+                    // Unknown type: split evenly between supply and return.
+                    supply.add(duct, 0.5);
+                    return_side.add(duct, 0.5);
                 }
             }
         }
     }
 
-    if supply_count == 0 && return_count == 0 {
+    if supply.count == 0 && return_side.count == 0 {
         return Ok(DuctDseParams::default());
     }
 
     let house_volume_m3 = building.conditioned_volume_m3;
     // The site latitude and longitude the duct lookup reads, in one form:
     // the caller's resolved site (the blueprint's resolution of the HPXML
-    // site, the weather header and the config's override — the pipeline's,
+    // site, the weather header and the config's override; the pipeline's,
     // never absent), or the building's own `Site` (a direct resolve's).
     // Neither carries one and the resolve is the strict error: no silent
     // default stands in for the site.
@@ -276,28 +320,20 @@ pub fn compute_duct_dse_params(
 
     let zone_idx = duct_zone_idx.unwrap_or(0);
     let zone_id = (zone_idx as u16) + 1;
-    let supply_r_m2_k_w = if supply_area_m2 > 0.0 {
-        supply_r_area_product / supply_area_m2
-    } else {
-        0.0
-    };
-    let return_r_m2_k_w = if return_area_m2 > 0.0 {
-        return_r_area_product / return_area_m2
-    } else {
-        0.0
-    };
     Ok(DuctDseParams {
         zone_id: Some(zone_id),
         zone_type: duct_zone_type_str,
         house_volume_m3,
-        supply_leakage_frac: supply_leakage,
-        supply_leakage_cfm25: supply_cfm25,
-        supply_area_m2,
-        supply_r_m2_k_w,
-        return_leakage_frac: return_leakage,
-        return_leakage_cfm25: return_cfm25,
-        return_area_m2,
-        return_r_m2_k_w,
+        supply_leakage_frac: supply.leakage_fraction,
+        supply_leakage_cfm25: supply.leakage_cfm25,
+        supply_cfm25_present: supply.cfm25_present,
+        supply_area_m2: supply.area_m2,
+        supply_r_m2_k_w: supply.r_m2_k_w(),
+        return_leakage_frac: return_side.leakage_fraction,
+        return_leakage_cfm25: return_side.leakage_cfm25,
+        return_cfm25_present: return_side.cfm25_present,
+        return_area_m2: return_side.area_m2,
+        return_r_m2_k_w: return_side.r_m2_k_w(),
         latitude_deg,
         longitude_deg,
     })
@@ -1341,6 +1377,56 @@ fn derive_eir_from_final_stage(
     true
 }
 
+/// Resolve one side's leakage fraction from its static component and any
+/// explicit `CFM25` measurement.
+///
+/// Independent Percent/Fraction and CFM25 ducts describe distinct leak paths,
+/// so their resolved fractions add. Each component is validated on its own
+/// first, then the sum: a programmatic `Building` can carry either out of
+/// range, and a CFM25 measurement at or above the fan flow is invalid input.
+/// Both fail closed with a typed physics error in every build profile rather
+/// than being clamped.
+fn resolve_side_leakage(
+    side: &str,
+    static_fraction: f64,
+    cfm25: f64,
+    cfm25_present: bool,
+    fan_flow_m3_s: f64,
+) -> std::result::Result<f64, HpxmlError> {
+    if !(0.0..1.0).contains(&static_fraction) {
+        return Err(HpxmlError::from(HaresError::Physics(format!(
+            "static {side} leakage fraction must be in [0, 1), got {static_fraction}"
+        ))));
+    }
+    if !cfm25_present {
+        return Ok(static_fraction);
+    }
+    let fan_flow_cfm = fan_flow_m3_s / CFM_TO_M3_S;
+    let cfm25_fraction = cfm25 / fan_flow_cfm;
+    let resolved = static_fraction + cfm25_fraction;
+    if !(0.0..1.0).contains(&resolved) {
+        return Err(HpxmlError::from(HaresError::Physics(format!(
+            "combined {side} leakage fraction {resolved} outside [0,1): \
+             CFM25 leakage ({cfm25}) over fan flow ({fan_flow_cfm} CFM) \
+             plus static fraction {static_fraction}"
+        ))));
+    }
+    #[cfg(feature = "observe")]
+    tracing::info!(
+        target: "observe",
+        column = "duct_cfm25_conversion",
+        side,
+        cfm25_raw = cfm25,
+        fan_flow_m3_s,
+        fan_flow_cfm,
+        cfm25_fraction,
+        static_fraction,
+        resolved_fraction = resolved,
+        "converted duct CFM25 to leakage fraction"
+    );
+    Ok(resolved)
+}
+
 /// Compute a `DuctConfig` from the duct parameter bundle produced by
 /// `compute_duct_dse_params`.
 ///
@@ -1403,14 +1489,8 @@ fn compute_duct_config(
     let lat = duct_params.latitude_deg;
     let lon = duct_params.longitude_deg;
     let house_vol = duct_params.house_volume_m3;
-    // Start with the static per-duct leakage fractions (fractional, dimensionless).
-    // CFM25 values, if present, override these after fan flow becomes available.
-    // Out-of-range static leakage is not clamped: the validation below reports
-    // a typed physics error rather than silently biasing the DSE.
-    let mut supply_leak = duct_params.supply_leakage_frac;
     let supply_area = duct_params.supply_area_m2;
     let supply_r = duct_params.supply_r_m2_k_w;
-    let mut return_leak = duct_params.return_leakage_frac;
     let return_area = duct_params.return_area_m2;
     let return_r = duct_params.return_r_m2_k_w;
 
@@ -1418,82 +1498,36 @@ fn compute_duct_config(
         return Ok(DuctConfig::default());
     }
 
-    // The static aggregate follows the HPXML fraction domain. In particular,
-    // exactly one can arise from individually valid ducts and is a degenerate
-    // configuration, not a valid no-loss result.
-    for (label, leakage) in [("supply", supply_leak), ("return", return_leak)] {
-        if !(0.0..1.0).contains(&leakage) {
-            return Err(HpxmlError::from(HaresError::Physics(format!(
-                "static {label} leakage fraction must be in [0, 1), got {leakage}"
-            ))));
-        }
-    }
-
     let cfm_per_ton = if is_heating { 350.0_f64 } else { 400.0_f64 };
     let fan_flow_m3_s = explicit_airflow_m3_s_per_w
         .map(|airflow| capacity_w * airflow)
         .unwrap_or_else(|| capacity_w * (cfm_per_ton * CFM_TO_M3_S / W_PER_TON));
 
-    // Convert CFM25 → fraction when fan flow is known.
-    // CFM25-derived fraction takes precedence over any static fraction
-    // because CFM25 is a direct measurement at 25 Pa; a static percent/fraction
-    // value may be a nominal input not tied to the actual system airflow.
-    if duct_params.supply_leakage_cfm25 > 0.0 && fan_flow_m3_s > 0.0 {
-        let fan_flow_cfm = fan_flow_m3_s / CFM_TO_M3_S;
-        let supply_frac_from_cfm25 = duct_params.supply_leakage_cfm25 / fan_flow_cfm;
-        // Leakage at or above fan flow is invalid input, so reject it with a
-        // typed error in every build profile.
-        if !(0.0..1.0).contains(&supply_frac_from_cfm25) {
-            return Err(HpxmlError::from(HaresError::Physics(format!(
-                "supply CFM25 fraction {supply_frac_from_cfm25} outside [0,1): \
-                 CFM25 leakage ({}) meets or exceeds fan flow ({fan_flow_cfm} CFM)",
-                duct_params.supply_leakage_cfm25
-            ))));
-        }
-        supply_leak = supply_frac_from_cfm25;
-        #[cfg(feature = "observe")]
-        tracing::info!(
-            target: "observe",
-            column = "duct_cfm25_conversion",
-            supply_cfm25_raw = duct_params.supply_leakage_cfm25,
-            fan_flow_m3_s,
-            fan_flow_cfm,
-            supply_frac_from_cfm25,
-            "converted supply CFM25 to leakage fraction"
-        );
-    }
-    if duct_params.return_leakage_cfm25 > 0.0 && fan_flow_m3_s > 0.0 {
-        let fan_flow_cfm = fan_flow_m3_s / CFM_TO_M3_S;
-        let return_frac_from_cfm25 = duct_params.return_leakage_cfm25 / fan_flow_cfm;
-        // Leakage at or above fan flow is invalid input, so reject it with a
-        // typed error in every build profile.
-        if !(0.0..1.0).contains(&return_frac_from_cfm25) {
-            return Err(HpxmlError::from(HaresError::Physics(format!(
-                "return CFM25 fraction {return_frac_from_cfm25} outside [0,1): \
-                 CFM25 leakage ({}) meets or exceeds fan flow ({fan_flow_cfm} CFM)",
-                duct_params.return_leakage_cfm25
-            ))));
-        }
-        return_leak = return_frac_from_cfm25;
-        #[cfg(feature = "observe")]
-        tracing::info!(
-            target: "observe",
-            column = "duct_cfm25_conversion",
-            return_cfm25_raw = duct_params.return_leakage_cfm25,
-            fan_flow_m3_s,
-            fan_flow_cfm,
-            return_frac_from_cfm25,
-            "converted return CFM25 to leakage fraction"
-        );
-    }
+    let supply_leak = resolve_side_leakage(
+        "supply",
+        duct_params.supply_leakage_frac,
+        duct_params.supply_leakage_cfm25,
+        duct_params.supply_cfm25_present,
+        fan_flow_m3_s,
+    )?;
+    let return_leak = resolve_side_leakage(
+        "return",
+        duct_params.return_leakage_frac,
+        duct_params.return_leakage_cfm25,
+        duct_params.return_cfm25_present,
+        fan_flow_m3_s,
+    )?;
 
+    // An explicit CFM25 measurement, including `Some(0.0)` for tight ducts,
+    // suppresses the zone type's default leakage class; only an absent
+    // measurement may fall back to it.
     let (supply_class, return_class) = zone_type.default_leakage_class(is_heating);
-    let supply_class = if supply_leak == 0.0 && duct_params.supply_leakage_cfm25 == 0.0 {
+    let supply_class = if !duct_params.supply_cfm25_present && supply_leak == 0.0 {
         Some(supply_class)
     } else {
         None
     };
-    let return_class = if return_leak == 0.0 && duct_params.return_leakage_cfm25 == 0.0 {
+    let return_class = if !duct_params.return_cfm25_present && return_leak == 0.0 {
         Some(return_class)
     } else {
         None
@@ -8938,10 +8972,12 @@ mod tests {
             house_volume_m3: 400.0,
             supply_leakage_frac: 0.08,
             supply_leakage_cfm25: 0.0,
+            supply_cfm25_present: false,
             supply_area_m2: 20.0,
             supply_r_m2_k_w: 0.5,
             return_leakage_frac: 0.05,
             return_leakage_cfm25: 0.0,
+            return_cfm25_present: false,
             return_area_m2: 12.0,
             return_r_m2_k_w: 0.5,
             latitude_deg: 40.0,
@@ -8984,10 +9020,12 @@ mod tests {
             house_volume_m3: 400.0,
             supply_leakage_frac: 0.0,
             supply_leakage_cfm25: cfm25,
+            supply_cfm25_present: true,
             supply_area_m2: 20.0,
             supply_r_m2_k_w: 0.5,
             return_leakage_frac: 0.0,
             return_leakage_cfm25: 0.0,
+            return_cfm25_present: false,
             return_area_m2: 12.0,
             return_r_m2_k_w: 0.5,
             latitude_deg: 40.0,
@@ -9001,10 +9039,12 @@ mod tests {
             house_volume_m3: 400.0,
             supply_leakage_frac: expected_fraction,
             supply_leakage_cfm25: 0.0,
+            supply_cfm25_present: false,
             supply_area_m2: 20.0,
             supply_r_m2_k_w: 0.5,
             return_leakage_frac: 0.0,
             return_leakage_cfm25: 0.0,
+            return_cfm25_present: false,
             return_area_m2: 12.0,
             return_r_m2_k_w: 0.5,
             latitude_deg: 40.0,
@@ -9064,10 +9104,12 @@ mod tests {
             house_volume_m3: 400.0,
             supply_leakage_frac: supply_leak,
             supply_leakage_cfm25: 0.0,
+            supply_cfm25_present: false,
             supply_area_m2: 20.0,
             supply_r_m2_k_w: 0.5,
             return_leakage_frac: return_leak,
             return_leakage_cfm25: 0.0,
+            return_cfm25_present: false,
             return_area_m2: 12.0,
             return_r_m2_k_w: 0.5,
             latitude_deg: 40.0,
@@ -9148,7 +9190,9 @@ mod tests {
         for (supply_cfm25, return_cfm25) in [(fan_flow_cfm, 0.0), (0.0, fan_flow_cfm)] {
             let mut params = ducted_dse_params(2);
             params.supply_leakage_cfm25 = supply_cfm25;
+            params.supply_cfm25_present = supply_cfm25 > 0.0;
             params.return_leakage_cfm25 = return_cfm25;
+            params.return_cfm25_present = return_cfm25 > 0.0;
 
             for is_heating in [true, false] {
                 let err = compute_duct_config(
@@ -9166,6 +9210,225 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A programmatic `Building` can carry a negative, `NaN`, or infinite
+    /// CFM25 that no HPXML parse produces; the resolve rejects each with a
+    /// typed error naming the offending duct instead of converting it.
+    #[test]
+    fn compute_duct_dse_params_rejects_invalid_programmatic_cfm25() {
+        for (label, cfm25) in [
+            ("negative", -1.0),
+            ("not a number", f64::NAN),
+            ("positive infinity", f64::INFINITY),
+            ("negative infinity", f64::NEG_INFINITY),
+        ] {
+            let mut measured = duct(DuctType::Supply, 10.0, 6.0);
+            measured.id = "SupplyDuct1".to_string();
+            measured.leakage_fraction = None;
+            measured.leakage_cfm25 = Some(cfm25);
+            let mut building = empty_building(vec![unconditioned_zone(vec![measured])]);
+            building.site.latitude_deg = Some(40.0);
+            building.site.longitude_deg = Some(-105.0);
+
+            let err = compute_duct_dse_params(&building, None)
+                .expect_err(&format!("{label} CFM25 must be rejected"));
+            match err {
+                HpxmlError::InvalidField { system_id, .. } => assert_eq!(
+                    system_id, "SupplyDuct1",
+                    "{label}: the error must name the offending duct"
+                ),
+                other => panic!("{label}: expected HpxmlError::InvalidField, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_cfm25_is_rejected_on_a_conditioned_duct() {
+        let mut measured = duct(DuctType::Supply, 10.0, 6.0);
+        measured.id = "ConditionedDuct1".to_string();
+        measured.location = DuctLocation::InsideConditionedSpace;
+        measured.leakage_fraction = None;
+        measured.leakage_cfm25 = Some(f64::NAN);
+        let mut conditioned = conditioned_zone();
+        conditioned.duct_systems = vec![measured];
+        let building = empty_building(vec![conditioned]);
+
+        let err = compute_duct_dse_params(&building, None)
+            .expect_err("every programmatic CFM25 measurement must be validated");
+        assert!(
+            matches!(
+                err,
+                HpxmlError::InvalidField { ref system_id, .. }
+                    if system_id == "ConditionedDuct1"
+            ),
+            "expected an InvalidField naming the conditioned duct, got {err:?}"
+        );
+    }
+
+    /// A duct that carries both a stale static fraction and an explicit CFM25
+    /// measurement resolves from the CFM25 alone: the same leak must not be
+    /// counted twice.
+    #[test]
+    fn explicit_cfm25_overrides_stale_fraction_on_the_same_duct() {
+        let cfm25 = 75.0;
+        let mut measured = duct(DuctType::Supply, 10.0, 6.0);
+        measured.leakage_fraction = Some(0.3);
+        measured.leakage_cfm25 = Some(cfm25);
+        let mut building = empty_building(vec![unconditioned_zone(vec![measured])]);
+        building.site.latitude_deg = Some(40.0);
+        building.site.longitude_deg = Some(-105.0);
+
+        let params = compute_duct_dse_params(&building, None).expect("CFM25 duct resolves");
+        assert_eq!(
+            params.supply_leakage_frac, 0.0,
+            "the stale static fraction must not join the CFM25 measurement"
+        );
+        assert_eq!(params.supply_leakage_cfm25, cfm25);
+        assert!(params.supply_cfm25_present);
+        assert!(!params.return_cfm25_present);
+        assert_eq!(params.return_leakage_frac, 0.0);
+    }
+
+    /// An explicit `Some(0.0)` CFM25 measurement describes tight ducts, so it
+    /// suppresses the zone type's nonzero default leakage class instead of
+    /// falling back to it.
+    #[test]
+    fn explicit_zero_cfm25_does_not_fall_back_to_zone_default_class() {
+        let capacity_w = 12_000.0;
+        let mut supply = duct(DuctType::Supply, 20.0, 0.5);
+        supply.leakage_fraction = Some(0.3);
+        supply.leakage_cfm25 = Some(0.0);
+        let mut return_duct = duct(DuctType::Return, 12.0, 0.5);
+        return_duct.leakage_fraction = Some(0.2);
+        return_duct.leakage_cfm25 = Some(0.0);
+        let mut building = empty_building(vec![unconditioned_zone(vec![supply, return_duct])]);
+        building.site.latitude_deg = Some(40.0);
+        building.site.longitude_deg = Some(-105.0);
+
+        let explicit_zero =
+            compute_duct_dse_params(&building, None).expect("explicit zero CFM25 resolves");
+        assert!(explicit_zero.supply_cfm25_present);
+        assert!(explicit_zero.return_cfm25_present);
+        assert_eq!(explicit_zero.supply_leakage_frac, 0.0);
+        assert_eq!(explicit_zero.return_leakage_frac, 0.0);
+
+        let absent = DuctDseParams {
+            supply_cfm25_present: false,
+            return_cfm25_present: false,
+            ..explicit_zero.clone()
+        };
+
+        let zero_dse = compute_duct_config(&explicit_zero, capacity_w, true, 1, false, None)
+            .expect("an explicit zero CFM25 measurement resolves")
+            .dse_heat
+            .expect("heating DSE");
+        let class_dse = compute_duct_config(&absent, capacity_w, true, 1, false, None)
+            .expect("an absent CFM25 falls back to the zone default class")
+            .dse_heat
+            .expect("heating DSE");
+
+        assert!(
+            zero_dse > class_dse,
+            "explicit zero leakage ({zero_dse}) must lose less than the attic's \
+             default Unsealed class ({class_dse})"
+        );
+        assert!(
+            (0.0..1.0).contains(&zero_dse),
+            "the explicit-zero DSE must remain a real loss factor, got {zero_dse}"
+        );
+    }
+
+    /// An unknown duct type with an explicit CFM25 splits the measurement
+    /// 50/50 across supply and return and marks both sides present.
+    #[test]
+    fn unknown_duct_cfm25_splits_across_supply_and_return() {
+        let mut unknown = duct(DuctType::Unknown, 10.0, 6.0);
+        unknown.leakage_fraction = Some(0.2);
+        unknown.leakage_cfm25 = Some(100.0);
+        let mut building = empty_building(vec![unconditioned_zone(vec![unknown])]);
+        building.site.latitude_deg = Some(40.0);
+        building.site.longitude_deg = Some(-105.0);
+
+        let params = compute_duct_dse_params(&building, None).expect("unknown duct resolves");
+        assert_eq!(params.supply_leakage_cfm25, 50.0);
+        assert_eq!(params.return_leakage_cfm25, 50.0);
+        assert!(params.supply_cfm25_present && params.return_cfm25_present);
+        assert_eq!(
+            params.supply_leakage_frac, 0.0,
+            "the stale fraction is excluded"
+        );
+        assert_eq!(
+            params.return_leakage_frac, 0.0,
+            "the stale fraction is excluded"
+        );
+    }
+
+    /// Independent Percent and CFM25 ducts on one side add their resolved
+    /// fractions rather than one overriding the whole side.
+    #[test]
+    fn independent_percent_and_cfm25_ducts_add_on_one_side() {
+        let capacity_w = 12_000.0;
+        let explicit_airflow = 400.0 * CFM_TO_M3_S / capacity_w;
+        let fan_flow_cfm = capacity_w * explicit_airflow / CFM_TO_M3_S;
+        let static_fraction = 0.1;
+        let cfm25 = 100.0;
+
+        let mut percent = duct(DuctType::Supply, 10.0, 6.0);
+        percent.leakage_fraction = Some(static_fraction);
+        let mut measured = duct(DuctType::Supply, 10.0, 6.0);
+        measured.leakage_fraction = None;
+        measured.leakage_cfm25 = Some(cfm25);
+        let mut building = empty_building(vec![unconditioned_zone(vec![percent, measured])]);
+        building.site.latitude_deg = Some(40.0);
+        building.site.longitude_deg = Some(-105.0);
+
+        let params = compute_duct_dse_params(&building, None).expect("mixed systems resolve");
+        assert_eq!(params.supply_leakage_frac, static_fraction);
+        assert_eq!(params.supply_leakage_cfm25, cfm25);
+        assert!(params.supply_cfm25_present);
+
+        // The same total expressed as one direct fraction must resolve to the
+        // same DSE.
+        let mut direct = params.clone();
+        direct.supply_leakage_frac = static_fraction + cfm25 / fan_flow_cfm;
+        direct.supply_leakage_cfm25 = 0.0;
+        direct.supply_cfm25_present = false;
+
+        let mixed =
+            compute_duct_config(&params, capacity_w, true, 1, false, Some(explicit_airflow))
+                .expect("mixed leakage resolves")
+                .dse_heat
+                .expect("heating DSE");
+        let direct_dse =
+            compute_duct_config(&direct, capacity_w, true, 1, false, Some(explicit_airflow))
+                .expect("direct fraction resolves")
+                .dse_heat
+                .expect("heating DSE");
+        assert!(
+            (mixed - direct_dse).abs() < 1e-12,
+            "additive mixed DSE ({mixed}) must match the equivalent direct fraction ({direct_dse})"
+        );
+    }
+
+    /// A static fraction plus a CFM25 measurement that together reach the fan
+    /// flow is invalid input, rejected fail-closed.
+    #[test]
+    fn combined_percent_and_cfm25_fraction_at_or_above_one_fails_closed() {
+        let capacity_w = 12_000.0;
+        let explicit_airflow = 400.0 * CFM_TO_M3_S / capacity_w;
+        let fan_flow_cfm = capacity_w * explicit_airflow / CFM_TO_M3_S;
+        let mut params = ducted_dse_params(2);
+        params.supply_leakage_frac = 0.5;
+        params.supply_leakage_cfm25 = fan_flow_cfm * 0.5;
+        params.supply_cfm25_present = true;
+
+        let err = compute_duct_config(&params, capacity_w, true, 1, false, Some(explicit_airflow))
+            .expect_err("a combined fraction of one must fail closed");
+        assert!(
+            matches!(err, HpxmlError::Equipment(HaresError::Physics(_))),
+            "expected a typed physics error, got {err:?}"
+        );
     }
 
     #[test]
@@ -9200,10 +9463,12 @@ mod tests {
                 house_volume_m3: 400.0,
                 supply_leakage_frac: 0.0,
                 supply_leakage_cfm25: 0.0,
+                supply_cfm25_present: false,
                 supply_area_m2: 20.0,
                 supply_r_m2_k_w: 0.5,
                 return_leakage_frac: 0.0,
                 return_leakage_cfm25: 0.0,
+                return_cfm25_present: false,
                 return_area_m2: 12.0,
                 return_r_m2_k_w: 0.5,
                 latitude_deg: 40.0,
@@ -9250,10 +9515,12 @@ mod tests {
             house_volume_m3: 400.0,
             supply_leakage_frac: 0.08,
             supply_leakage_cfm25: 0.0,
+            supply_cfm25_present: false,
             supply_area_m2: 20.0,
             supply_r_m2_k_w: 0.5,
             return_leakage_frac: 0.05,
             return_leakage_cfm25: 0.0,
+            return_cfm25_present: false,
             return_area_m2: 12.0,
             return_r_m2_k_w: 0.5,
             latitude_deg: 40.0,
