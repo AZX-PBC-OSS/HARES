@@ -1758,99 +1758,118 @@ the references' differing scopes.
   `cross_year_explicit_schedule_addresses_by_elapsed_seconds_and_warns_uncovered`
   (elapsed-seconds addressing across years with the warning).
 
-## D-035: The HVAC `space_fraction` scales the metering, not the zone gains
+## D-035: The HVAC `space_fraction` scales both the meter and the served zone delivery
 
 - **Quantity:** what the HVAC `space_fraction` multiplies: the unit's
-  metered electric/fuel powers and telemetry against the zone's thermal
-  gains - the two sides scale differently, and the asymmetry is the
-  OCHRE-faithful shape.
+  metered electric/fuel powers and telemetry against the zone's served
+  thermal and moisture delivery. HARES scales both sides together.
 - **Reference behavior:** OCHRE `HVAC.py:556-565` scales the RESULTS side
-  only - `delivered_heat`, `electric_kw`, `fan_power`,
+  only: `delivered_heat`, `electric_kw`, `fan_power`,
   `gas_therms_per_hour` each `*= self.space_fraction`, under the source's
   own note "reduce delivered heat (only for results) and power output
   based on space fraction / Note: sensible/latent gains to envelope are
   not updated". The zone's heat arrives through `add_gains_to_zone`
   (`HVAC.py:560-563`), which distributes `sensible_gain` /
-  `latent_gain` by the per-zone fractions - the space_fraction never
+  `latent_gain` by the per-zone fractions, and the space_fraction never
   touches the envelope's gains.
-- **HARES behavior:** the heat-pump heater and the air conditioner
-  reproduce the asymmetry exactly. The metering scales:
-  `heater.rs`'s `scaled_electric_w = step.electric_w * sf` (and the
-  fuel, reactive, fan, pump, ER-backup and pan-heater telemetry the same
-  way), `air_conditioner.rs`'s
-  `electric_w = (compressor_w + fan_w + crankcase) * sf` with each
-  sub-meter scaled. The zone gains do not:
-  `heater.rs`'s `write_zone_thermal_contributions(ports, sensible_gain_w
-  = step.thermal_output_w - latent, latent)` and the air conditioner's
-  cooling-side equivalent pass the unit's unscaled delivered heat to the
-  zone.
-- **Justification:** the space_fraction splits a shared unit's METERING
-  among the spaces it serves (a downstairs unit metered 70/30 across two
-  zones) - the bill and the end-use rollups read the scaled meter; the
-  zone's physical heat input is what the unit delivers to the air, and
-  OCHRE's own note keeps the gains unsplit. Re-aligning either side
-  (scaling the gains, or unscaling the meter) would break the OCHRE
-  parity fixtures' meter-vs-gains reconciliation in both directions.
-- **Class:** (a). OCHRE's asymmetry is the reference; HARES reproduces
-  it.
-- **Measured impact:** none - this is the convention the parity
-  fixtures already pin; entry records it so a re-alignment cannot "fix"
-  it silently.
-- **Pinning tests:** the OCHRE parity fixtures' per-equipment end-use
-  reconciliation (`meter kW` vs zone heat) across
-  `tests/fixtures/parity/` and `tests/fixtures/ochre_hold/`.
+- **HARES behavior (since this fix):** every HVAC class scales both sides
+  at the service boundary. `CoolingCore::step` (`air_conditioner.rs`)
+  computes the served sensible, latent, economizer-credit, outdoor-air
+  flow, fan, compressor, and crankcase terms once from
+  `let sf = self.hvac.config.space_fraction` and writes them to the
+  thermal and humidity ports, the extensive telemetry channels, the EBM
+  thermal input, and `CoreOutput`; `HeatPumpHeaterCore::step`
+  (`heater.rs`) does the same for the served thermal, latent, defrost,
+  capacity, and duct-loss terms; `GshpCooler` pairs its served coil terms
+  with the served compressor draw in the borehole balance, while
+  `WshpCooler` inherits the served inner-core outputs and scales its
+  water-loop pump separately. Intensive quantities (`COP`, `SHR`, `PLR`,
+  `PLF`, `RTF`, setpoints, ADP, bypass factor, curve ratios) stay unscaled, and
+  `sf = 0.0` resolves to `OperatingMode::Standby` with an undefined
+  `COP`.
+- **Justification:** a unit metered at `sf` of its draw while delivering
+  its whole output to the zone manufactures or destroys energy by
+  `1 / sf`: the old shape produced apparent COPs up to `12.74` at
+  `sf = 0.2` and perpetual-motion cooling at `sf = 0.0`. The First Law
+  admits no such asymmetry at the service boundary, so the served
+  delivery and the metered input carry the same fraction. The fraction
+  still splits a shared unit's output among the spaces it serves (a
+  downstairs unit metered 70/30 across two zones); the served zone gains
+  are the same split. OCHRE's results-only scaling is a reporting
+  convenience its own comment flags, and HARES follows the physics
+  rather than reproduce it.
+- **Class:** (a). OCHRE keeps the model simple; HARES follows the deeper
+  first-principles constraint (the First Law, as EnergyPlus's zone-load
+  accounting enforces). The earlier HARES meter-only asymmetry was the
+  defect this entry records the fix for.
+- **Measured impact:** `fleet_same_offset_300s` (three `bldg0000002`
+  homes, active Room AC cooling at `sf = 0.4`) is re-captured: cooling
+  end-use 0.90 to 1.68 kWh, 7.64 to 8.86 kWh, and 2.78 to 4.59 kWh, and
+  the run-level cooling COP falls 5.05 to 2.05, 4.79 to 2.00, and 4.93
+  to 1.99, retiring the `1 / 0.4` inflation. The other eleven golden
+  manifests run at `sf = 1.0` or with no active cooling and stay bitwise
+  identical.
+- **Pinning tests:** the per-class conservation sweeps in
+  `air_conditioner.rs`, `heat_pump/cooler.rs`, and `heat_pump/heater.rs`;
+  the off-nominal bus-voltage thermal-consistency test; and the
+  end-to-end `crates/hares-core/tests/hvac_load_fraction_assembly.rs`
+  tests over the partial-fraction ResStock Room AC and the multi-system
+  heat pumps.
 
-## D-036: The symmetric heating units scale their zone delivery by `space_fraction`
+## D-036: The symmetric heating units and the compressor classes share one First-Law `space_fraction` convention
 
-- **Quantity:** the same `space_fraction` applied on the ZONE side for the
-  gas furnace, electric furnace, gas boiler, electric boiler, and electric
-  baseboard - the opposite of D-035's meter-only asymmetry, and internally
-  consistent (both the meter and the delivery scale together).
-- **Source:** the HPXML `FractionHeatLoadServed` element. The resolver reads
-  it into the `fraction_load_served` field of each heating typed config and
-  the equipment init applies it as the runtime `space_fraction` (absent
-  means the whole load, 1.0; the value is validated fail-closed in
-  `[0.0, 1.0]`).
-- **Reference behavior:** none to cite. OCHRE's furnace is a resistance
-  element whose meter scales (`HVAC.py:556-565`, D-035) with the gains
-  arriving unscaled; OCHRE's gas boiler is a stub - there is no OCHRE
-  boiler convention to diverge from, and no OCHRE furnace delivers its
-  zone heat scaled.
-- **HARES behavior:** the furnace computes
+- **Quantity:** whether the furnace, boiler, and baseboard zone delivery
+  follows a different `space_fraction` convention than the air
+  conditioner and heat pump (it did: the symmetric heating units scaled
+  their zone delivery while the compressor classes did not).
+- **Source:** the HPXML `FractionHeatLoadServed` element. The resolver
+  reads it into `fraction_load_served` for the symmetric heating units or
+  `fraction_heating_load_served` for heat pumps, and equipment init applies
+  it as the runtime `space_fraction` (absent means the whole load, 1.0; the
+  value is validated fail-closed in `[0.0, 1.0]`).
+- **Reference behavior:** none to cite for the fuel units. OCHRE's
+  furnace is a resistance element whose meter scales (`HVAC.py:556-565`,
+  D-035) with the gains arriving unscaled; OCHRE's gas boiler is a stub.
+  There is no OCHRE boiler convention to diverge from, and no OCHRE
+  furnace delivers its zone heat scaled.
+- **HARES behavior (since this fix):** every HVAC class shares the D-035
+  convention. The furnace computes
   `gross_capacity_w = rated_capacity_w * duty * sf` (`furnace.rs`'s gas
-  and electric step paths), so the zone's delivered heat - and the
-  fan/electric meter and the fuel input derived from it - all scale by
-  sf together. The boilers do the same
-  (`thermal_output_w = rated_capacity_w * duty * sf` in `boiler.rs`),
-  with `element_w`, the fuel input, the pump draw, and the jacket loss
-  following it; the electric baseboard likewise.
+  and electric step paths), so the zone's delivered heat, the
+  fan/electric meter, and the fuel input derived from it all scale by sf
+  together; the boilers and the electric baseboard do the same. The
+  compressor classes scale their served thermal and moisture delivery at
+  the service boundary (D-035). The earlier split (symmetric heating
+  units scaled delivery, compressor classes did not) is retired: the
+  cooling and heat-pump side was the defective one, not the heating
+  units.
 - **Justification:** the symmetric heating units were never OCHRE parity
   targets for the gains side (the boiler stub carries no contract; the
-  furnace's OCHRE twin is the resistance element, not a fuel burner), so
-  there is no upstream convention to reproduce, and the symmetric scaling
-  is the internally consistent choice: a unit metered at `sf` of its draw
-  delivers `sf` of its heat, and the end-use rollups reconcile without
-  a special case. Unifying on D-035's asymmetric shape would be a
-  physics change (the units' zone gains would jump by `1/sf`) with
-  no parity contract behind it and no fixture asking for it; unifying
-  the HVAC units on THIS shape would break the OCHRE parity the review
-  verified. The two conventions are deliberate per unit class.
-- **Class:** (d). Comparison-artifact: the symmetric heating units'
-  convention exists because their reference implementations differ from
-  the OCHRE HVAC units'.
+  furnace's OCHRE twin is the resistance element), so there was no
+  upstream convention to reproduce and the symmetric scaling was the
+  internally consistent choice. Unifying on that choice for every class
+  gives one `space_fraction` rule with no per-class exception, and the
+  end-use rollups reconcile without a special case.
+- **Class:** (d). Comparison-artifact: the entry exists because the
+  references' scopes differ (OCHRE has no scaled-delivery unit to
+  compare against), and it now records that the unified HARES convention
+  supersedes the earlier per-class split.
 - **Measured impact:** the shipped single-system fixtures run at
-  `space_fraction` 1.0, where both conventions coincide; the multi-system
-  fixtures (for example `base-hvac-multiple.xml`) carry partial fractions
-  (0.1 to 0.2), where the symmetric shape delivers the stated share. Under
-  a coarse-timestep `IdealCapacity` signal
-  (`apply_simple_heating_ideal_capacity_control`) a single system's partial
-  fraction interacts with the solver's feedback: the solver asks for the
-  zone's whole load and the unit delivers `sf` of it, so the solver may
-  drive the request up across steps. EnergyPlus-style sequential load
-  allocation across the systems on one zone is tracked separately.
+  `space_fraction` 1.0, where the two conventions coincided, so no
+  single-system golden moved. The partial-fraction multi-system fixtures
+  (for example `base-hvac-multiple.xml`, fractions 0.1 to 0.2) now
+  deliver the stated share on both sides. Under a coarse-timestep
+  `IdealCapacity` signal
+  (`apply_simple_heating_ideal_capacity_control`) a single system's
+  partial fraction interacts with the solver's feedback: the solver asks
+  for the zone's whole load and the unit delivers `sf` of it, so the
+  solver may drive the request up across steps. EnergyPlus-style
+  sequential load allocation across the systems on one zone (Option S2)
+  is tracked separately.
 - **Pinning tests:** the parity fixtures' fuel-unit end-use
-  reconciliation (the same suite as D-035's), and the per-class step
-  scaling tests in `furnace.rs`, `boiler.rs`, and `baseboard.rs`.
+  reconciliation, and the per-class step scaling tests in `furnace.rs`,
+  `boiler.rs`, `baseboard.rs`, and the compressor classes' conservation
+  sweeps.
 
 ## D-037: `EER2` folds to `EER` by the RESNET 301-2022 Addendum C ducting-aware table
 

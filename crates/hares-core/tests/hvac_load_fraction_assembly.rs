@@ -9,6 +9,14 @@
 //! `Dwelling::from_config` merges and initializes the equipment. The
 //! assertions read the equipment's own published flows after a step, not
 //! an internal config field.
+//!
+//! The cooling and heat-pump heating classes enforce First-Law conservation
+//! at the service boundary: the served thermal and moisture delivery scales
+//! with the fraction exactly as the metered electric input does, so the
+//! delivered output per metered watt is not inflated by `1 / sf`. The
+//! end-to-end tests below drive the assembled dwellings through the
+//! production step pipeline, which validates every successful HVAC step with
+//! `verify_equipment_thermal_consistency`.
 
 use std::path::{Path, PathBuf};
 
@@ -17,7 +25,7 @@ use hares_core::{Dwelling, DwellingConfig, DwellingSettings};
 use hares_input::{
     DefaultsSource, InputSource, SimulationConfig, SiteLocationOverride, WeatherInput,
 };
-use hares_types::HaresError;
+use hares_types::{CoreOutput, HaresError};
 
 #[path = "../../../tests/support/denver_offset.rs"]
 mod denver_offset;
@@ -104,31 +112,21 @@ fn home_with_heating_fraction(value: &str) -> (tempfile::TempDir, PathBuf) {
     (dir, path)
 }
 
-/// The cooling fraction of `base.xml` replaced with `value`, and the
-/// cooling setpoint lowered so the assembled AC runs in the July window
-/// (the shipped 78 F setpoint leaves the zone just under the AC band, so
-/// the fraction would not be observable).
-fn home_with_cooling_fraction(value: &str) -> (tempfile::TempDir, PathBuf) {
-    let base = std::fs::read_to_string(fixture("base.xml")).expect("base.xml reads");
+/// The cooling fraction of the ResStock sample home replaced with `value`,
+/// written to a fresh temporary home. The anchor is the single
+/// `FractionCoolLoadServed` element the fixture carries (shipped at 0.4, the
+/// partial fraction the same home runs at in the golden fleet).
+fn resstock_home_with_cooling_fraction(value: &str) -> (tempfile::TempDir, PathBuf) {
+    let source = project_root().join("tests/fixtures/resstock/2025.1/bldg0000002/home.xml");
+    let base = std::fs::read_to_string(&source).expect("the ResStock home reads");
     assert_eq!(
-        base.matches("<FractionCoolLoadServed>1.0</FractionCoolLoadServed>")
+        base.matches("<FractionCoolLoadServed>0.4</FractionCoolLoadServed>")
             .count(),
         1,
-        "the cooling-fraction anchor must be unique in the fixture"
-    );
-    assert_eq!(
-        base.matches("<SetpointTempCoolingSeason>78.0</SetpointTempCoolingSeason>")
-            .count(),
-        1,
-        "the cooling-setpoint anchor must be unique in the fixture"
+        "the cooling-fraction anchor must be unique in the ResStock home"
     );
     let edited = base.replacen(
-        "<SetpointTempCoolingSeason>78.0</SetpointTempCoolingSeason>",
-        "<SetpointTempCoolingSeason>71.6</SetpointTempCoolingSeason>",
-        1,
-    );
-    let edited = edited.replacen(
-        "<FractionCoolLoadServed>1.0</FractionCoolLoadServed>",
+        "<FractionCoolLoadServed>0.4</FractionCoolLoadServed>",
         &format!("<FractionCoolLoadServed>{value}</FractionCoolLoadServed>"),
         1,
     );
@@ -138,29 +136,75 @@ fn home_with_cooling_fraction(value: &str) -> (tempfile::TempDir, PathBuf) {
     (dir, path)
 }
 
-fn thermal_output_w(dwelling: &Dwelling, name: &str) -> f64 {
+/// The published flows of the dwelling's equipment named `name`.
+fn core_output<'a>(dwelling: &'a Dwelling, name: &str) -> &'a CoreOutput {
     dwelling
         .equipment()
         .iter()
         .find(|eq| eq.descriptor().name == name)
         .unwrap_or_else(|| panic!("the dwelling carries '{name}'"))
         .core_output()
+}
+
+fn thermal_output_w(dwelling: &Dwelling, name: &str) -> f64 {
+    core_output(dwelling, name)
         .flows
         .thermal_output_w
         .unwrap_or_else(|| panic!("'{name}' publishes thermal output"))
 }
 
 fn electric_w(dwelling: &Dwelling, name: &str) -> f64 {
-    dwelling
-        .equipment()
-        .iter()
-        .find(|eq| eq.descriptor().name == name)
-        .unwrap_or_else(|| panic!("the dwelling carries '{name}'"))
-        .core_output()
+    core_output(dwelling, name)
         .flows
         .electric_w
         .unwrap_or_else(|| panic!("'{name}' publishes electric power"))
         .net_consumption_w()
+}
+
+/// Assert that `partial` is `fraction` of `full` on an extensive served
+/// surface, both read from the same step of two dwellings that started from
+/// the same state. `full` must be non-zero so a surface that never ran fails
+/// loudly instead of passing vacuously.
+fn assert_scales_by(partial: f64, full: f64, fraction: f64, surface: &str) {
+    assert!(
+        full.abs() > 0.0,
+        "the full-fraction run must exercise '{surface}' so the ratio is meaningful"
+    );
+    let ratio = partial / full;
+    assert!(
+        (ratio - fraction).abs() < 1e-9,
+        "the {fraction} space_fraction must scale '{surface}': \
+         full={full}, partial={partial}, ratio={ratio}"
+    );
+}
+
+/// Assert the intensive COP is invariant between the two runs and the
+/// delivered output per metered watt is invariant and no larger than the coil
+/// COP, so the delivered efficiency is not inflated by `1 / sf`. Each
+/// `delivered_cop` is the served output per metered watt as a positive
+/// magnitude (heating output over input, cooling magnitude over input).
+fn assert_cop_invariant(
+    full_cop: f64,
+    partial_cop: f64,
+    full_delivered_cop: f64,
+    partial_delivered_cop: f64,
+    surface: &str,
+) {
+    assert!(
+        (full_cop - partial_cop).abs() < 1e-9,
+        "the intensive COP must stay invariant under space_fraction for '{surface}': \
+         full={full_cop}, partial={partial_cop}"
+    );
+    assert!(
+        (full_delivered_cop - partial_delivered_cop).abs() < 1e-9,
+        "the delivered {surface} per metered watt must not be inflated by 1 / sf: \
+         full={full_delivered_cop}, partial={partial_delivered_cop}"
+    );
+    assert!(
+        partial_delivered_cop < full_cop,
+        "the delivered {surface} after duct loss cannot exceed the coil COP: \
+         delivered={partial_delivered_cop}, cop={full_cop}"
+    );
 }
 
 /// A January step built from a partial `FractionHeatLoadServed` delivers
@@ -233,52 +277,173 @@ fn fraction_load_served_override_scales_the_assembled_heater() {
     );
 }
 
-/// A July step built from a partial `FractionCoolLoadServed` draws the
-/// fraction of both the electricity and the served cooling the same step
-/// delivers at 1.0 (First-Law conservation): the HPXML cooling fraction
-/// reaches every extensive surface of the assembled air conditioner. The two
-/// dwellings start from the same state, so at the first cooling step the
-/// zone trajectories still agree and both ratios are the fraction.
+/// A partial `FractionCoolLoadServed` Room AC assembled from the real
+/// ResStock home conserves the First Law at its first cooling step: the
+/// served sensible cooling, served latent (moisture) cooling, delivered
+/// thermal output, and metered electricity all scale by the same fraction
+/// the step delivers at 1.0. The two dwellings start from the same state,
+/// so the control resolves the same gross coil output and the ratio isolates
+/// the fraction.
+///
+/// The step runs through the production pipeline, which validates each
+/// successful HVAC step with `verify_equipment_thermal_consistency`: a
+/// served thermal port that disagreed with the equipment's own
+/// `CoreOutput.flows.thermal_output_w` would fail the step. The intensive
+/// COP stays invariant and the delivered cooling per metered watt is not
+/// inflated by `1 / sf` (it stays at or below the coil COP).
 #[test]
-fn partial_hpxml_cooling_fraction_scales_the_assembled_air_conditioner() {
-    let (_full_dir, full_path) = home_with_cooling_fraction("1.0");
-    let (_partial_dir, partial_path) = home_with_cooling_fraction("0.5");
+fn partial_fraction_room_ac_conserves_served_cooling_and_moisture() {
+    let (_full_dir, full_path) = resstock_home_with_cooling_fraction("1.0");
+    let (_partial_dir, partial_path) = resstock_home_with_cooling_fraction("0.4");
 
-    let mut full = Dwelling::from_config(config(&full_path, 7, 28, 0, 24, None))
+    let mut full = Dwelling::from_config(config(&full_path, 7, 20, 0, 24, None))
         .expect("the full-fraction dwelling builds");
-    let mut partial = Dwelling::from_config(config(&partial_path, 7, 28, 0, 24, None))
+    let mut partial = Dwelling::from_config(config(&partial_path, 7, 20, 0, 24, None))
         .expect("the partial-fraction dwelling builds");
 
     for _ in 0..24 {
         full.step().expect("the full-fraction dwelling steps");
         partial.step().expect("the partial-fraction dwelling steps");
-        let full_electric = electric_w(&full, "Air Conditioner");
+        let full_electric = electric_w(&full, "Room AC");
         if full_electric == 0.0 {
             continue;
         }
-        // The first cooling step: the two dwellings share the zone state, so
-        // the served cooling ratio is the fraction too.
-        let electric_ratio = electric_w(&partial, "Air Conditioner") / full_electric;
+
+        let full_flows = core_output(&full, "Room AC");
+        let partial_flows = core_output(&partial, "Room AC");
+        let full_thermal = full_flows
+            .flows
+            .thermal_output_w
+            .expect("the Room AC publishes thermal output");
+        let full_sensible = full_flows
+            .flows
+            .sensible_cooling_w
+            .expect("the Room AC publishes sensible cooling");
+        let full_latent = full_flows
+            .flows
+            .latent_cooling_w
+            .expect("the Room AC publishes latent cooling");
         assert!(
-            (electric_ratio - 0.5).abs() < 1e-6,
-            "the 0.5 HPXML cooling fraction must halve the assembled air conditioner's meter: \
-             full={full_electric}, ratio={electric_ratio}"
+            full_thermal < 0.0 && full_latent < 0.0,
+            "the full-fraction Room AC must deliver cooling and condense moisture at its first \
+             cooling step: thermal={full_thermal}, latent={full_latent}"
         );
-        let full_thermal = thermal_output_w(&full, "Air Conditioner");
-        let partial_thermal = thermal_output_w(&partial, "Air Conditioner");
-        assert!(
-            full_thermal < 0.0,
-            "the full-fraction air conditioner must deliver cooling at its first cooling step"
+
+        assert_scales_by(
+            partial_flows.flows.thermal_output_w.unwrap(),
+            full_thermal,
+            0.4,
+            "delivered thermal output",
         );
-        let thermal_ratio = partial_thermal / full_thermal;
-        assert!(
-            (thermal_ratio - 0.5).abs() < 1e-6,
-            "the 0.5 HPXML cooling fraction must halve the assembled air conditioner's served \
-             cooling: full={full_thermal}, partial={partial_thermal}, ratio={thermal_ratio}"
+        assert_scales_by(
+            partial_flows.flows.sensible_cooling_w.unwrap(),
+            full_sensible,
+            0.4,
+            "served sensible cooling",
+        );
+        assert_scales_by(
+            partial_flows.flows.latent_cooling_w.unwrap(),
+            full_latent,
+            0.4,
+            "served latent cooling",
+        );
+        assert_scales_by(
+            electric_w(&partial, "Room AC"),
+            full_electric,
+            0.4,
+            "metered electricity",
+        );
+
+        let full_cop = full_flows
+            .performance
+            .cop
+            .expect("the Room AC publishes a COP while cooling");
+        let partial_cop = partial_flows
+            .performance
+            .cop
+            .expect("the partial Room AC publishes a COP while cooling");
+        assert_cop_invariant(
+            full_cop,
+            partial_cop,
+            -full_thermal / full_electric,
+            -partial_flows.flows.thermal_output_w.unwrap() / electric_w(&partial, "Room AC"),
+            "cooling",
         );
         return;
     }
-    panic!("the full-fraction air conditioner must draw power over the July day");
+    panic!("the full-fraction Room AC must draw power over the July day");
+}
+
+/// A partial `FractionHeatLoadServed` air-source heat pump assembled from the
+/// multi-system HPXML document conserves the First Law at its first heating
+/// step: the served heat and the metered electricity both scale by the same
+/// fraction the step delivers at 1.0, the intensive COP stays invariant, and
+/// the delivered heat per metered watt is not inflated by `1 / sf`.
+///
+/// The fixture declares every heat pump at `FractionHeatLoadServed = 0.1`; the
+/// full-fraction reference raises only the air-source heater to 1.0 through
+/// the dwelling override channel. Both dwellings start from the same state,
+/// so the control resolves the same gross heat-pump output and the ratio
+/// isolates the fraction. The step runs through the production pipeline, so
+/// `verify_equipment_thermal_consistency` validates the served thermal port
+/// against the equipment's own `CoreOutput`.
+#[test]
+fn partial_fraction_heat_pump_heating_conserves_served_heat() {
+    let hpxml = fixture("base-hvac-multiple.xml");
+    let mut partial = Dwelling::from_config(config(&hpxml, 1, 15, 10, 1, None))
+        .expect("the partial-fraction dwelling builds");
+    let mut full = Dwelling::from_config(config(
+        &hpxml,
+        1,
+        15,
+        10,
+        1,
+        Some(serde_json::json!({"ASHP Heater": {"fraction_heating_load_served": 1.0}})),
+    ))
+    .expect("the full-fraction dwelling builds");
+    partial.step().expect("the partial-fraction dwelling steps");
+    full.step().expect("the full-fraction dwelling steps");
+
+    let full_flows = core_output(&full, "ASHP Heater");
+    let partial_flows = core_output(&partial, "ASHP Heater");
+    let full_thermal = full_flows
+        .flows
+        .thermal_output_w
+        .expect("the ASHP heater publishes thermal output");
+    assert!(
+        full_thermal > 0.0,
+        "the full-fraction ASHP heater must deliver heat in the January window"
+    );
+
+    assert_scales_by(
+        partial_flows.flows.thermal_output_w.unwrap(),
+        full_thermal,
+        0.1,
+        "delivered thermal output",
+    );
+    let full_electric = electric_w(&full, "ASHP Heater");
+    assert_scales_by(
+        electric_w(&partial, "ASHP Heater"),
+        full_electric,
+        0.1,
+        "metered electricity",
+    );
+
+    let full_cop = full_flows
+        .performance
+        .cop
+        .expect("the ASHP heater publishes a COP while heating");
+    let partial_cop = partial_flows
+        .performance
+        .cop
+        .expect("the partial ASHP heater publishes a COP while heating");
+    assert_cop_invariant(
+        full_cop,
+        partial_cop,
+        full_thermal / full_electric,
+        partial_flows.flows.thermal_output_w.unwrap() / electric_w(&partial, "ASHP Heater"),
+        "heat",
+    );
 }
 
 /// An HPXML heating fraction outside `[0.0, 1.0]` (or non-finite) fails the

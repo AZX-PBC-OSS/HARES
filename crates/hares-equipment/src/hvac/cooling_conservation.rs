@@ -169,8 +169,26 @@ pub(crate) fn assert_cooling_conserves_first_law(
         "{label}: the full-fraction reference must serve coil cooling and draw power"
     );
     assert!(
-        reference.core_thermal_w < -1.0,
-        "{label}: the full-fraction reference must deliver cooling"
+        reference.core_thermal_w < -1.0
+            && reference.core_sensible_w < -1.0
+            && reference.core_latent_w < -1.0,
+        "{label}: the full-fraction reference must deliver sensible and latent cooling"
+    );
+    assert!(
+        !reference.thermal_ports.is_empty()
+            && reference
+                .thermal_ports
+                .iter()
+                .all(|(_, sensible, latent)| sensible.abs() > 1.0 && latent.abs() > 1.0),
+        "{label}: every declared thermal port must carry the reference's sensible and latent cooling"
+    );
+    assert!(
+        !reference.humidity_ports.is_empty()
+            && reference
+                .humidity_ports
+                .iter()
+                .all(|(_, flow)| flow.abs() > 1e-12),
+        "{label}: every declared humidity port must carry the reference's moisture removal"
     );
 
     for ((name, reference_value), (_, value)) in reference.channels.iter().zip(&sample.channels) {

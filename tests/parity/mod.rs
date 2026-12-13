@@ -385,9 +385,9 @@ const MODE_HEATING_HP_AND_ER: f64 = 9.0;
 ///   (kW)` column equals the sum of its instances' `<name> Electric
 ///   Power (kW)` columns, and the Total equals both sides (the meter
 ///   side of the `space_fraction` convention, DIVERGENCES D-035: the
-///   meter and its rollups scale, the zone gains do not). The gas
-///   meter's Total equals the sum of the instances' gas columns the
-///   same way.
+///   meter and its rollups scale together with the served zone gains).
+///   The gas meter's Total equals the sum of the instances' gas columns
+///   the same way.
 /// - Every heat-pump heater's metered electric decomposes exactly into
 ///   its declared sub-meters: Main + ER + Fan + Pan Heater (the
 ///   reverse-cycle defrost draw rides the compressor's Main; the

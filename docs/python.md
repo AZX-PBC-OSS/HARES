@@ -814,6 +814,24 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-13: HVAC equipment with a partial `space_fraction`
+  (`FractionHeatLoadServed` / `FractionCoolLoadServed`) now scales its
+  served thermal and moisture delivery by the same fraction as its metered
+  electric and fuel input (First-Law conservation). The air conditioner,
+  room AC, heat-pump coolers, and heat-pump heaters had scaled only the
+  meter, so at `sf` of the draw they delivered their whole output and the
+  delivered output per metered watt was inflated by `1 / sf`. One manifest
+  is re-captured: `fleet_same_offset_300s` (three `bldg0000002` homes with
+  active Room AC cooling at `sf = 0.4`) moves cooling end-use 0.90 to 1.68
+  kWh, 7.64 to 8.86 kWh, and 2.78 to 4.59 kWh, with the run-level cooling
+  COP 5.05 to 2.05, 4.79 to 2.00, and 4.93 to 1.99. The other eleven
+  manifests are bitwise identical: `consumer_shape_900s`,
+  `der_pv_battery_900s`, `der_pv_battery_ev_900s`,
+  `economizer_shoulder_season`, `fleet_mixed_offset`, `full_year_hourly`,
+  `full_year_900s_dst`, `leap_year_february_900s`,
+  `month_boundary_billing_3600s`, `resstock_2025_fleet`, and
+  `weather_wrap_900s`.
+
 - 2026-12-13: the heat pump water heater now draws its domestic hot
   water and reads its mains temperature from the same per-step schedule
   sources as the other storage water heaters, scales its COP curve

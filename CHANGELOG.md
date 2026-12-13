@@ -13,6 +13,25 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Changed: HVAC equipment declared to serve a partial load fraction
+  (`FractionHeatLoadServed` / `FractionCoolLoadServed`) now scales its
+  served thermal and moisture delivery by the same fraction it scales its
+  metered electric and fuel input. The air conditioner, room AC, heat-pump
+  coolers, and heat-pump heaters had scaled only the meter, so a unit at
+  `sf` of its draw delivered its whole output and the delivered cooling or
+  heating per metered watt was inflated by `1 / sf` (apparent cooling COPs
+  up to 12.74 at `sf = 0.2`, and cooling with no electric draw at
+  `sf = 0.0`). The served sensible, latent, defrost, capacity, duct-loss,
+  and GSHP borehole terms now carry the fraction, the intensive COP stays
+  invariant, and `sf = 0.0` resolves to standby. The gas furnace, electric
+  furnace, gas and electric boilers, and electric baseboard already scaled
+  both sides and are unchanged. The cooling and heat-pump heater
+  per-equipment checkpoint versions bump `5 -> 6` and refuse older blobs
+  (the global checkpoint version is unchanged); `fleet_same_offset_300s`
+  is re-captured and the other eleven golden manifests stay bitwise
+  identical. The movement is recorded in the numeric log under
+  [docs/python.md](docs/python.md).
+
 - Changed: the heat pump water heater now draws its domestic hot water
   and reads its mains temperature from the same per-step schedule sources
   as the other storage water heaters, so a home's fixture draw no longer

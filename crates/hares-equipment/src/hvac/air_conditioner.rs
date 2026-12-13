@@ -416,7 +416,7 @@ impl AirConditioner {
 
     /// The served (space-fraction scaled) coil sensible/latent cooling the
     /// most recent inner step published, read through the shared slot caches
-    /// (the GSHP/WSHP cooler's borehole heat-rejection balance).
+    /// (the GSHP cooler's borehole heat-rejection balance).
     pub(super) fn coil_cooling_w(&mut self) -> (f64, f64) {
         let sensible = self
             .core
