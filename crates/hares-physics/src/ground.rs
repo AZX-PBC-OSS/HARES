@@ -58,14 +58,12 @@ pub const DEFAULT_PHASE_DAY_NORTHERN: f64 = 35.0;
 /// 182.5-day offset from northern = average half-year (365/2).
 pub const DEFAULT_PHASE_DAY_SOUTHERN: f64 = 35.0 + 182.5;
 
-/// Minimum representative depth for slab-on-grade ground temperature (m).
+/// Legacy representative depth for slab-on-grade ground temperature (m).
 ///
 /// EPW Data Dictionary v9.6 specifies 0.5 m as the standard reference depth
-/// for GroundTemperatures:BuildingSurface. Slabs at grade have zero
-/// DepthBelowGrade but the ground temperature driving the thermal coupling
-/// should be evaluated at a subsurface depth where seasonal damping provides
-/// physically realistic attenuation, not at the ground surface (depth=0)
-/// where the Kusuda-Achenbach model degenerates to tracking outdoor air.
+/// for GroundTemperatures:BuildingSurface. New slab assembly uses the
+/// equivalent depth from [`iso13370_slab_ground`] instead of this constant;
+/// it remains available to callers of the legacy ground-temperature API.
 pub const DEFAULT_SLAB_GROUND_DEPTH_M: f64 = 0.5;
 
 /// Period `[days]` -- one year.
@@ -171,29 +169,45 @@ pub fn foundation_wall_loss_w(
 /// Perimeter loss coefficient F2 [W/(m·K)] per ASHRAE 90.1-2022 Table A6.3.1.
 ///
 /// Returns the F2 heat loss coefficient for slab-on-grade per unit length of
-/// exposed perimeter.  Values are derived from the ASHRAE 90.1-2022 F-factor
-/// table (Table A6.3.1) via the conversion `Btu/(h·ft·°F) × 1.73074 = W/(m·K)`.
+/// exposed perimeter. Retained as a public backwards-compatibility symbol:
+/// it maps the legacy uninsulated/R-5/R-10 R-value bands onto the tabulated
+/// 24 in. vertical insulation row of [`f2_ashrae_90_1`], whose values are
+/// `Btu/(h·ft·°F) × 1.730734666 = W/(m·K)`. New code should call
+/// [`f2_ashrae_90_1`] with an explicit [`SlabInsulationConfiguration`].
 ///
 /// # Arguments
 ///
 /// * `insulation_r_m2_k_w` -- Perimeter insulation nominal R-value [m²·K/W].
 ///   Domestic slabs are assumed uninsulated when this is missing/zero.
-/// * `heated` -- Whether the slab is heated (`true`) or unheated (`false`).
-///   Heated slabs have significantly higher perimeter loss because they
-///   maintain a higher temperature at the slab edge.  Typical residential
-///   slabs-on-grade are unheated.
+/// * `heated` -- Whether the slab has radiant heating elements (`true`) or is
+///   unheated (`false`). A conditioned basement is not a heated slab.
 #[must_use]
 pub fn f2_coefficient(insulation_r_m2_k_w: f64, heated: bool) -> f64 {
-    if insulation_r_m2_k_w >= 1.76 {
-        // R-10+ perimeter insulation
-        if heated { 2.250 } else { 1.229 }
+    // The legacy bands select one of the tabulated 0/5/10 `h*ft^2*F/Btu`
+    // columns; the 24 in. vertical row carries all three, so the delegation
+    // can never leave the tabulated range.
+    let anchor_r_ip = if !insulation_r_m2_k_w.is_finite() {
+        0.0
+    } else if insulation_r_m2_k_w >= 1.76 {
+        10.0
     } else if insulation_r_m2_k_w >= 0.88 {
-        // R-5 perimeter insulation
-        if heated { 2.267 } else { 1.246 }
+        5.0
     } else {
-        // Uninsulated slab
-        if heated { 2.336 } else { 1.263 }
-    }
+        0.0
+    };
+    let heating = if heated {
+        SlabHeating::Heated
+    } else {
+        SlabHeating::Unheated
+    };
+    f2_ashrae_90_1(
+        SlabInsulationConfiguration::Vertical {
+            depth_m: 24.0 * INCH_M,
+            r_m2_k_w: anchor_r_ip * R_IP_TO_SI_M2_K_W,
+        },
+        heating,
+    )
+    .expect("the tabulated 24 in. vertical anchor R-values are in range")
 }
 
 // ---------------------------------------------------------------------------
@@ -1140,5 +1154,25 @@ mod tests {
             q_r5 < q_unins,
             "R-5 perimeter insulation should reduce loss: unins={q_unins} W, R-5={q_r5} W"
         );
+    }
+
+    /// The retained legacy `f2_coefficient` delegates to the 24 in. vertical
+    /// ASHRAE 90.1-2022 row: R-0 -> 1.263436, R-5 -> 1.003826 and R-10 ->
+    /// 0.934597 W/(m*K), with the legacy R-value bands selecting the anchors.
+    #[test]
+    fn f2_coefficient_delegates_to_the_24_in_vertical_row() {
+        for (r_m2_k_w, expected) in [
+            (0.0, 1.263_436_306_18),
+            (0.88, 1.003_826_106_28),
+            (1.76, 0.934_596_719_64),
+        ] {
+            let got = f2_coefficient(r_m2_k_w, false);
+            assert!(
+                (got - expected).abs() < 1e-9,
+                "R={r_m2_k_w} m^2*K/W: got {got}, expected {expected}"
+            );
+        }
+        // The heated column stays above the unheated one on the same row.
+        assert!(f2_coefficient(0.0, true) > f2_coefficient(0.0, false));
     }
 }

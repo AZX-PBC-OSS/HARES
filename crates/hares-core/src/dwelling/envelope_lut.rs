@@ -9,6 +9,10 @@ use hares_input::{
     Building, DefaultsStore, EnvelopeLookup, EnvelopeLookupError, EnvelopeLutProvenance,
     FilterOutcome, LutFilterPolicy, RowSelection,
 };
+use hares_physics::ground::{
+    ISO13370_CONCRETE_CONDUCTIVITY_W_M_K, ISO13370_DEFAULT_WALL_THICKNESS_M, SlabEdgeInsulation,
+    SlabGroundInput, SlabGroundThermal, iso13370_slab_ground,
+};
 use hares_types::{HaresError, Warning};
 
 use super::Result;
@@ -86,10 +90,8 @@ pub fn convert_building_boundaries(
     avg_ground_c: f64,
     policy: LutFilterPolicy,
 ) -> Result<BoundaryConversion> {
-    use hares_envelope::PrecomputedRCLayer;
     use hares_input::hpxml::{BoundaryType, ZoneType};
     use hares_physics::film_coefficients::film_resistances;
-    use hares_physics::ground::f2_coefficient;
     use hares_physics::solar::window_u_factor_decomposition;
 
     let envelope_lut = defaults.envelope_lut();
@@ -165,81 +167,41 @@ pub fn convert_building_boundaries(
 
         let fallback_r = material_r.unwrap_or(DEFAULT_R_M2_K_W).max(1e-6);
 
-        // ASHRAE F-factor perimeter method for slab-on-grade boundaries.
-        // Replaces area-UA conduction with F2 × P × ΔT per ASHRAE HoF 2021
-        // Ch. 17. The F-factor method accounts for 3-D edge heat flow
-        // around the slab perimeter rather than 1-D conduction through the
-        // full floor area, which can overstate loss by 2 to 2.5 times.
-        // Ref: ANSI/ASHRAE 90.1-2022 Table A6.3.1;
-        // EnergyPlus Eng.Ref "Slab-on-grade and Underground Floors Defined
-        // with F-factors".
+        // ISO 13370:2017 reduced annual-harmonic ground model for slab
+        // boundaries. Replaces the unconditional slab-on-grade F-factor
+        // perimeter method, which over-coupled buried basement and crawlspace
+        // slabs to a shallow ground temperature and stole the StarMesh
+        // combined film from every slab. The slab's zone-to-ground resistance
+        // and equivalent Kusuda depth are computed once here; the equivalent
+        // depth drives the existing per-depth ground node through
+        // `foundation_depth_m`.
+        let mut slab_ground_depth_m: Option<f64> = None;
+        let mut reported_r_total_m2_k_w: Option<f64> = None;
         let (precomputed_rc, precomputed_lut, precomputed_warnings) = if bd.boundary_type
             == BoundaryType::Slab
         {
-            let perimeter_m = bd.perimeter_m.unwrap_or_else(|| {
-                // Square-plan approximation: P ≈ 4 × √(area).
-                // ASHRAE 90.1-2022 §A6.3 permits this as a fallback when
-                // exposed perimeter is not explicitly documented.
-                let derived = 4.0 * bd.area_m2.sqrt();
-                tracing::warn!(
-                    slab_id = %bd.id,
-                    area_m2 = bd.area_m2,
-                    derived_perimeter_m = derived,
-                    "slab <Perimeter> element not provided; using square-plan approximation P ≈ 4 × √(area)"
-                );
-                derived
-            });
-            let insulation_r = bd.perimeter_insulation_r_m2_k_w.unwrap_or(0.0);
-            let f2 = f2_coefficient(insulation_r, false); // unheated residential slab
-            let g_w_per_k = f2 * perimeter_m;
+            let (ground_input, thermal) = resolve_slab_ground(building, bd)
+                .map_err(|err| HaresError::Dwelling(format!("slab boundary '{}': {err}", bd.id)))?;
+            slab_ground_depth_m = Some(thermal.effective_ground_depth_m);
+            reported_r_total_m2_k_w = Some(thermal.r_total_m2_k_w);
+            let layers = slab_ground_layers(&ground_input, &thermal);
 
             tracing::trace!(
                 slab_id = %bd.id,
                 area_m2 = bd.area_m2,
-                perimeter_m,
-                insulation_r_m2_k_w = insulation_r,
-                f2_w_per_m_k = f2,
-                conductance_w_per_k = g_w_per_k,
-                r_film_int_m2_k_w = r_film_int,
-                "slab F-factor perimeter method: ASHRAE 90.1-2022 Table A6.3.1"
+                exposed_perimeter_m = ground_input.exposed_perimeter_m,
+                burial_depth_m = ground_input.burial_depth_m,
+                u_eff_w_m2_k = thermal.u_eff_w_m2_k,
+                h_ss_w_per_k = thermal.h_ss_w_per_k,
+                h_pe_w_per_k = thermal.h_pe_w_per_k,
+                r_fictitious_m2_k_w = thermal.r_fictitious_m2_k_w,
+                r_floor_m2_k_w = thermal.r_floor_m2_k_w,
+                r_total_m2_k_w = thermal.r_total_m2_k_w,
+                effective_ground_depth_m = thermal.effective_ground_depth_m,
+                "slab ISO 13370 reduced annual-harmonic ground model"
             );
 
-            // Q = F2 × P × (T_indoor - T_ground) → G = F2 × P [W/K].
-            // build_precomputed_boundary adds film_int to the interior-side
-            // resistor, so the layer resistance must be reduced by film_int
-            // to keep total R from interior → ground = 1/(F2×P).
-            let r_slab_m2_k_w = if g_w_per_k > 1e-9 && bd.area_m2 > 1e-9 {
-                (bd.area_m2 / g_w_per_k - r_film_int).max(1e-6)
-            } else {
-                DEFAULT_R_M2_K_W
-            };
-
-            // Concrete slab thermal mass capacitance per unit area [kJ/(m²·K)].
-            // Density 2400 kg/m³, Cp 880 J/(kg·K), thickness 0.1 m for typical
-            // 4-inch residential slab. Ref: ASHRAE HoF 2021 Ch. 33, Table 1.
-            // C = ρ × Cp × t / 1000 = 2400 × 880 × 0.1 / 1000 ≈ 211.2 kJ/(m²·K).
-            const TYPICAL_SLAB_THICKNESS_M: f64 = 0.1;
-            let slab_cap_kj_m2_k = hares_physics::constants::CONCRETE_DENSITY_KG_M3
-                * hares_physics::constants::CONCRETE_CP_J_KG_K
-                * TYPICAL_SLAB_THICKNESS_M
-                / 1000.0;
-
-            tracing::trace!(
-                slab_id = %bd.id,
-                r_slab_layer_m2_k_w = r_slab_m2_k_w,
-                r_total_m2_k_w = r_slab_m2_k_w + r_film_int,
-                slab_cap_kj_m2_k,
-                "slab precomputed RC layer: single resistor node via F-factor perimeter method"
-            );
-
-            (
-                vec![PrecomputedRCLayer {
-                    resistance_m2_k_w: r_slab_m2_k_w,
-                    capacitance_kj_m2_k: slab_cap_kj_m2_k,
-                }],
-                None,
-                Vec::new(),
-            )
+            (layers, None, Vec::new())
         } else if !bd.material_layers.is_empty() {
             // Skip LUT when the boundary has explicit material layers (BESTEST
             // synthetic configs define their own layer stack).
@@ -349,9 +311,9 @@ pub fn convert_building_boundaries(
 
         // For slab-on-grade boundaries, zero the exterior film resistance.
         // Ground is a fixed-temperature node: no convective exterior film
-        // applies. The F-factor perimeter conductance G = F2 × P captures
-        // the entire slab-to-ground pathway; adding an exterior film would
-        // over-resist it. Per ASHRAE HoF 2021 Ch. 17.
+        // applies. The ISO 13370 slab model's fictitious soil resistance
+        // captures the entire slab-to-ground pathway; adding an exterior film
+        // would over-resist it.
         let r_film_ext = if bd.boundary_type == BoundaryType::Slab {
             0.0
         } else {
@@ -408,8 +370,8 @@ pub fn convert_building_boundaries(
 
         // The default 2.5 m²·K/W resistance is wired only when no other
         // path supplies one: a fenestration boundary takes its U-factor
-        // decomposition, a slab its F-factor layer, and a LUT match its
-        // row's layers. Only a positive-area, non-same-zone boundary has a
+        // decomposition, a slab its ISO 13370 ground layers, and a LUT match
+        // its row's layers. Only a positive-area, non-same-zone boundary has a
         // lumped fallback branch; assembly skips zero-area boundaries and
         // rejects an unusable same-zone stack. Deciding after all three,
         // and after the fail-closed guards above, keeps the warning and the
@@ -467,7 +429,8 @@ pub fn convert_building_boundaries(
             r_film_exterior_m2_k_w: r_film_ext,
             framing_factor: bd.framing_factor,
             interior_emissivity,
-            foundation_depth_m: bd.foundation_depth_m.unwrap_or(0.0),
+            foundation_depth_m: slab_ground_depth_m.or(bd.foundation_depth_m).unwrap_or(0.0),
+            reported_r_total_m2_k_w,
             #[cfg(feature = "observe")]
             used_default_r,
         };
@@ -480,6 +443,159 @@ pub fn convert_building_boundaries(
         lut_provenance,
         warnings,
     })
+}
+
+/// Default concrete slab thickness `[m]` for a programmatic slab boundary
+/// that declares no `SlabThermalSpec`: 4 in., the OpenStudio-HPXML default.
+const DEFAULT_SLAB_THICKNESS_M: f64 = 0.1016;
+
+/// Resolve one slab boundary's pure-SI [`SlabGroundInput`] and its ISO
+/// thermal result from the parsed [`SlabThermalSpec`](hares_input::hpxml::SlabThermalSpec),
+/// or, for a programmatic/synthetic slab that carries none, from the
+/// boundary's flat fields with the OpenStudio-HPXML defaults.
+fn resolve_slab_ground(
+    building: &Building,
+    bd: &hares_input::hpxml::Boundary,
+) -> std::result::Result<(SlabGroundInput, SlabGroundThermal), hares_physics::ground::SlabGroundError>
+{
+    let soil_conductivity_w_m_k = building.soil_conductivity_w_m_k;
+    let soil_diffusivity_m2_per_day = building.soil_diffusivity_m2_per_day;
+    let mut input = match &bd.slab_spec {
+        Some(spec) => {
+            // Preserve every declared edge field for the kernel's fail-closed
+            // validation. Filtering on positive values here would turn a
+            // positive resistance with missing geometry, a negative value, or
+            // a non-finite value into an uninsulated slab without an error.
+            let vertical_edge_insulation = (spec.perimeter_insulation_r_m2_k_w != 0.0
+                || spec.perimeter_insulation_depth_m != 0.0)
+                .then_some(SlabEdgeInsulation {
+                    extent_m: spec.perimeter_insulation_depth_m,
+                    r_m2_k_w: spec.perimeter_insulation_r_m2_k_w,
+                });
+            let whole_slab_insulation_r_m2_k_w = if spec.under_slab_insulation_spans_entire_slab {
+                spec.under_slab_insulation_r_m2_k_w
+            } else {
+                0.0
+            };
+            SlabGroundInput {
+                area_m2: bd.area_m2,
+                exposed_perimeter_m: spec.exposed_perimeter_m,
+                burial_depth_m: spec.burial_depth_m,
+                soil_conductivity_w_m_k,
+                soil_diffusivity_m2_per_day,
+                wall_thickness_m: spec.wall_thickness_m,
+                slab_thickness_m: spec.thickness_m,
+                carpet_fraction: spec.carpet_fraction,
+                carpet_r_m2_k_w: spec.carpet_r_m2_k_w,
+                whole_slab_insulation_r_m2_k_w,
+                vertical_edge_insulation,
+                horizontal_edge_insulation: None,
+            }
+        }
+        None => SlabGroundInput {
+            area_m2: bd.area_m2,
+            exposed_perimeter_m: bd.perimeter_m.unwrap_or_else(|| 4.0 * bd.area_m2.sqrt()),
+            burial_depth_m: bd.foundation_depth_m.unwrap_or(0.0),
+            soil_conductivity_w_m_k,
+            soil_diffusivity_m2_per_day,
+            wall_thickness_m: ISO13370_DEFAULT_WALL_THICKNESS_M,
+            slab_thickness_m: DEFAULT_SLAB_THICKNESS_M,
+            carpet_fraction: 0.0,
+            carpet_r_m2_k_w: 0.0,
+            // A programmatic slab declares a rated perimeter insulation
+            // resistance but no edge depth, so the resistance is applied as a
+            // whole-slab layer rather than an edge extent the boundary does
+            // not carry.
+            whole_slab_insulation_r_m2_k_w: bd.perimeter_insulation_r_m2_k_w.unwrap_or(0.0),
+            vertical_edge_insulation: None,
+            horizontal_edge_insulation: None,
+        },
+    };
+
+    let (exterior, under_slab) = bd
+        .slab_spec
+        .as_ref()
+        .map_or((None, None), slab_horizontal_edge_insulation_candidates);
+    if let (Some(exterior), Some(under_slab)) = (exterior, under_slab) {
+        // Validate both declarations. The exterior placement remains the
+        // horizontal edge layer; the model does not invent a selection rule
+        // for two horizontal placements, but an invalid under-slab declaration
+        // must not disappear behind the exterior one.
+        let mut under_slab_input = input;
+        under_slab_input.horizontal_edge_insulation = Some(under_slab);
+        iso13370_slab_ground(&under_slab_input)?;
+        input.horizontal_edge_insulation = Some(exterior);
+        let thermal = iso13370_slab_ground(&input)?;
+        return Ok((input, thermal));
+    }
+    input.horizontal_edge_insulation = exterior.or(under_slab);
+    let thermal = iso13370_slab_ground(&input)?;
+    Ok((input, thermal))
+}
+
+/// The exterior and partial under-slab Annex D horizontal edge layers.
+/// Every nonzero declaration is preserved for validation, including an
+/// incomplete or negative one.
+fn slab_horizontal_edge_insulation_candidates(
+    spec: &hares_input::hpxml::SlabThermalSpec,
+) -> (Option<SlabEdgeInsulation>, Option<SlabEdgeInsulation>) {
+    let exterior = (spec.exterior_horizontal_insulation_r_m2_k_w != 0.0
+        || spec.exterior_horizontal_insulation_width_m != 0.0)
+        .then_some(SlabEdgeInsulation {
+            extent_m: spec.exterior_horizontal_insulation_width_m,
+            r_m2_k_w: spec.exterior_horizontal_insulation_r_m2_k_w,
+        });
+    let under_slab = (!spec.under_slab_insulation_spans_entire_slab
+        && (spec.under_slab_insulation_r_m2_k_w != 0.0
+            || spec.under_slab_insulation_width_m != 0.0))
+        .then_some(SlabEdgeInsulation {
+            extent_m: spec.under_slab_insulation_width_m,
+            r_m2_k_w: spec.under_slab_insulation_r_m2_k_w,
+        });
+    (exterior, under_slab)
+}
+
+/// The exterior-to-interior precomputed RC layers for a slab's ISO 13370
+/// ground model.
+///
+/// The fictitious soil resistance is massless outside the concrete, so the
+/// annual soil harmonic the equivalent Kusuda depth already carries is never
+/// double-counted as an active capacitor. A concrete slab yields one
+/// capacitor (`R_concrete`, `C = rho * cp * thickness`); a dirt crawlspace
+/// floor (`slab_thickness_m == 0`) yields none. The carpet and whole-slab
+/// insulation resistance rides a massless interior layer.
+fn slab_ground_layers(
+    input: &SlabGroundInput,
+    thermal: &SlabGroundThermal,
+) -> Vec<hares_envelope::PrecomputedRCLayer> {
+    let r_concrete = if input.slab_thickness_m > 0.0 {
+        input.slab_thickness_m / ISO13370_CONCRETE_CONDUCTIVITY_W_M_K
+    } else {
+        0.0
+    };
+    let mut layers = Vec::with_capacity(3);
+    layers.push(hares_envelope::PrecomputedRCLayer {
+        resistance_m2_k_w: thermal.r_fictitious_m2_k_w,
+        capacitance_kj_m2_k: 0.0,
+    });
+    if r_concrete > 0.0 {
+        let capacitance_kj_m2_k = hares_physics::constants::CONCRETE_DENSITY_KG_M3
+            * hares_physics::constants::CONCRETE_CP_J_KG_K
+            * input.slab_thickness_m
+            / 1000.0;
+        layers.push(hares_envelope::PrecomputedRCLayer {
+            resistance_m2_k_w: r_concrete,
+            capacitance_kj_m2_k,
+        });
+    }
+    let r_interior = thermal.r_floor_m2_k_w - r_concrete;
+    if r_interior > 0.0 {
+        layers.push(hares_envelope::PrecomputedRCLayer {
+            resistance_m2_k_w: r_interior,
+            capacitance_kj_m2_k: 0.0,
+        });
+    }
+    layers
 }
 
 /// Resolve one opaque boundary's precomputed RC layers from the envelope
@@ -1365,6 +1481,146 @@ mod tests {
             assert_eq!(
                 conversion.inputs[0].precomputed_rc[0].resistance_m2_k_w,
                 3.0
+            );
+        }
+    }
+
+    fn concrete_slab_spec() -> hares_input::hpxml::SlabThermalSpec {
+        hares_input::hpxml::SlabThermalSpec {
+            burial_depth_m: 2.13,
+            exposed_perimeter_m: 36.0,
+            thickness_m: 0.1016,
+            carpet_fraction: 0.0,
+            carpet_r_m2_k_w: 0.0,
+            perimeter_insulation_r_m2_k_w: 0.0,
+            perimeter_insulation_depth_m: 0.0,
+            under_slab_insulation_r_m2_k_w: 0.0,
+            under_slab_insulation_width_m: 0.0,
+            under_slab_insulation_spans_entire_slab: false,
+            exterior_horizontal_insulation_r_m2_k_w: 0.0,
+            exterior_horizontal_insulation_width_m: 0.0,
+            wall_thickness_m: 0.2032,
+        }
+    }
+
+    fn slab_building(spec: hares_input::hpxml::SlabThermalSpec) -> hares_input::Building {
+        let mut slab = lut_wall("slab-1", None);
+        slab.boundary_type = BoundaryType::Slab;
+        slab.exterior_zone = Some(ZoneType::Ground);
+        slab.area_m2 = 79.0;
+        slab.perimeter_m = Some(36.0);
+        slab.tilt_deg = Some(180.0);
+        slab.slab_spec = Some(spec);
+        minimal_building(vec![conditioned_zone()], vec![slab])
+    }
+
+    fn convert_slab(spec: hares_input::hpxml::SlabThermalSpec) -> Result<BoundaryConversion> {
+        convert_building_boundaries(
+            &slab_building(spec),
+            1,
+            &load_defaults_store(),
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+    }
+
+    /// A concrete slab assembles the ISO 13370 massless fictitious soil
+    /// outside a single concrete capacitor, and a dirt crawlspace floor
+    /// assembles no capacitor at all, with the equivalent Kusuda depth on the
+    /// ground node and the ISO zone-to-ground resistance as the reported
+    /// total.
+    #[test]
+    fn slab_iso13370_assembles_concrete_capacitance_and_massless_dirt() {
+        use hares_input::hpxml::SlabThermalSpec;
+        use hares_physics::ground::{SlabGroundInput, iso13370_slab_ground};
+
+        let concrete_spec = concrete_slab_spec();
+
+        // Concrete: the massless soil outside the concrete capacitor.
+        let conversion = convert_slab(concrete_spec.clone()).expect("the concrete slab converts");
+        let concrete = &conversion.inputs[0];
+        assert_eq!(concrete.precomputed_rc.len(), 2, "massless soil + concrete");
+        assert_eq!(concrete.precomputed_rc[0].capacitance_kj_m2_k, 0.0);
+        assert!(concrete.precomputed_rc[1].capacitance_kj_m2_k > 0.0);
+        assert_eq!(concrete.r_film_exterior_m2_k_w, 0.0);
+        let expected = iso13370_slab_ground(&SlabGroundInput {
+            area_m2: 79.0,
+            exposed_perimeter_m: 36.0,
+            burial_depth_m: 2.13,
+            soil_conductivity_w_m_k: hares_physics::ground::DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+            wall_thickness_m: 0.2032,
+            slab_thickness_m: 0.1016,
+            carpet_fraction: 0.0,
+            carpet_r_m2_k_w: 0.0,
+            whole_slab_insulation_r_m2_k_w: 0.0,
+            vertical_edge_insulation: None,
+            horizontal_edge_insulation: None,
+        })
+        .expect("the concrete slab input is valid");
+        assert_eq!(
+            concrete.reported_r_total_m2_k_w,
+            Some(expected.r_total_m2_k_w)
+        );
+        assert_eq!(
+            concrete.foundation_depth_m,
+            expected.effective_ground_depth_m
+        );
+
+        // Dirt: no capacitor at all.
+        let dirt = SlabThermalSpec {
+            thickness_m: 0.0,
+            ..concrete_spec
+        };
+        let conversion = convert_slab(dirt).expect("the dirt slab converts");
+        let dirt = &conversion.inputs[0];
+        assert_eq!(dirt.precomputed_rc.len(), 1, "the massless soil alone");
+        assert_eq!(dirt.precomputed_rc[0].capacitance_kj_m2_k, 0.0);
+        assert!(dirt.reported_r_total_m2_k_w.is_some());
+    }
+
+    /// Declared edge insulation must reach the ISO validator even when its
+    /// geometry is incomplete or its resistance is negative. Dropping such a
+    /// declaration during conversion would silently produce an uninsulated slab.
+    #[test]
+    fn slab_edge_insulation_with_invalid_geometry_or_resistance_is_rejected() {
+        type Mutation = fn(&mut hares_input::hpxml::SlabThermalSpec);
+        let cases: [(&str, Mutation); 5] = [
+            ("vertical_edge_insulation.extent_m", |spec| {
+                spec.perimeter_insulation_r_m2_k_w = 0.88;
+                spec.perimeter_insulation_depth_m = 0.0;
+            }),
+            ("horizontal_edge_insulation.extent_m", |spec| {
+                spec.under_slab_insulation_r_m2_k_w = 0.88;
+                spec.under_slab_insulation_width_m = 0.0;
+            }),
+            ("horizontal_edge_insulation.extent_m", |spec| {
+                spec.exterior_horizontal_insulation_r_m2_k_w = 0.88;
+                spec.exterior_horizontal_insulation_width_m = 0.0;
+            }),
+            ("vertical_edge_insulation.r_m2_k_w", |spec| {
+                spec.perimeter_insulation_r_m2_k_w = -0.1;
+                spec.perimeter_insulation_depth_m = 0.6096;
+            }),
+            ("horizontal_edge_insulation.extent_m", |spec| {
+                spec.exterior_horizontal_insulation_r_m2_k_w = 0.88;
+                spec.exterior_horizontal_insulation_width_m = 0.6096;
+                spec.under_slab_insulation_r_m2_k_w = 0.88;
+                spec.under_slab_insulation_width_m = 0.0;
+            }),
+        ];
+
+        for (field, mutate) in cases {
+            let mut spec = concrete_slab_spec();
+            mutate(&mut spec);
+            let err = convert_slab(spec)
+                .expect_err("invalid declared edge insulation must not become an uninsulated slab");
+            let message = err.to_string();
+            assert!(
+                message.contains("slab-1") && message.contains(field),
+                "the error must name the slab and {field}: {message}"
             );
         }
     }

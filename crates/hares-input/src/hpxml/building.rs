@@ -178,16 +178,17 @@ pub struct Boundary {
     /// `<Slab>/<Perimeter>` (HPXML 3.x), in feet; converted to meters via
     /// `ValueKind::Length`. `None` when the document declares none; the
     /// square-plan approximation `4 × sqrt(area_m2)` lives in the slab's
-    /// [`slab_spec`](Self::slab_spec). Required for the ASHRAE F-factor
-    /// perimeter heat loss method.
+    /// [`slab_spec`](Self::slab_spec). Read by the programmatic/synthetic
+    /// slab path when no [`slab_spec`](Self::slab_spec) is present.
     pub perimeter_m: Option<f64>,
     /// Perimeter insulation nominal R-value [m²·K/W] (SI) for slab boundaries.
     ///
     /// Parsed from HPXML `<Slab>/<PerimeterInsulation>/<Layer>/<NominalRValue>`
     /// (converted from IP ft²·°F·h/Btu); `None` when the document declares
-    /// none. Used to select the ASHRAE F2 perimeter heat loss coefficient via
-    /// [`hares_physics::ground::f2_coefficient`]; the resolved value the slab
-    /// ground model reads lives in [`slab_spec`](Self::slab_spec).
+    /// none. Read by the programmatic/synthetic slab path (as a whole-slab
+    /// layer) when no [`slab_spec`](Self::slab_spec) is present; the parsed
+    /// spec's `perimeter_insulation_r_m2_k_w` is what the ISO 13370 ground
+    /// model reads.
     pub perimeter_insulation_r_m2_k_w: Option<f64>,
     /// Foundation depth below grade (m) for ground temperature calculations.
     ///
@@ -1237,8 +1238,8 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
 
     // Post-process slab boundaries: resolve each slab's complete SI thermal
     // spec from its own <Slab> node and the connected <FoundationWall>s that
-    // share its space, and keep the flat perimeter fields the legacy F-factor
-    // path and programmatic builders still read.
+    // share its space, and keep the flat perimeter fields that programmatic
+    // builders without a thermal spec still read.
     //
     // OCHRE envelope.py:462-485 for insulation details.
     // OpenStudio-HPXML Slab.connected_foundation_walls and
@@ -1254,10 +1255,10 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
             .zip(slabs_group.children_named(&SLAB))
         {
             bd.insulation_details = extract_slab_insulation(slab_node)?;
-            // The flat legacy fields keep the document's declared values (an
-            // absent perimeter stays `None`) for the F-factor path and
-            // programmatic builders; the spec below carries the resolved
-            // values the slab ground model reads.
+            // The flat fields keep the document's declared values (an absent
+            // perimeter stays `None`) for programmatic builders without a
+            // thermal spec; the spec below carries the resolved values the
+            // slab ground model reads.
             bd.perimeter_m = parse_value_with_units(
                 slab_node
                     .child(&EXPOSED_PERIMETER)
@@ -6788,7 +6789,7 @@ mod tests {
         assert_eq!(slab.insulation_details.as_deref(), Some("Minimal"));
     }
 
-    // ── F-factor perimeter parsing regression tests ─────────────────────
+    // ── Slab perimeter parsing regression tests ─────────────────────────
 
     #[test]
     fn slab_exposed_perimeter_parsed_from_hpxml_4x() {

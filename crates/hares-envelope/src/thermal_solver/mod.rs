@@ -1512,6 +1512,18 @@ impl ThermalSolver {
                 config.indoor_zone_id.0
             )));
         }
+        for diag in &config.boundary_diagnostics {
+            if let config::BoundaryDiagnosticInfo::SteadyState { zone_id, .. } = diag
+                && !wiring.zone_output_indices.contains_key(zone_id)
+            {
+                return Err(ThermalSolverError::Configuration(format!(
+                    "zone {}: steady-state boundary diagnostics are configured but the \
+                     zone has no zone_output_indices entry; flux would be attributed \
+                     to the conditioned zone",
+                    zone_id.0
+                )));
+            }
+        }
         for zone_cfg in &config.interior_lwr_zones {
             if !env.zones.iter().any(|z| z.id == zone_cfg.zone_id) {
                 return Err(ThermalSolverError::Configuration(format!(
@@ -8852,6 +8864,7 @@ mod tests {
             tilt_deg,
             vec![
                 crate::thermal_solver::BoundaryDiagnosticInfo::SteadyState {
+                    zone_id: ZoneId(1),
                     ua_w_k: 0.0,
                     driving_temp: DrivingTemp::Outdoor,
                     category: BoundaryCategory::Floor,
@@ -11794,6 +11807,7 @@ mod tests {
             &env,
             vec![
                 crate::thermal_solver::config::BoundaryDiagnosticInfo::SteadyState {
+                    zone_id: ZoneId(1),
                     ua_w_k: 20.0,
                     driving_temp: DrivingTemp::Ground {
                         depth_m: diagnostic_depth_m,

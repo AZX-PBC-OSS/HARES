@@ -181,7 +181,16 @@ use serde::{Deserialize, Serialize};
 /// view, and a restore without it handed them the rebuild's override
 /// defaults until the next step re-resolved the grid. Checkpoints written
 /// by v28 builds are rejected by the version gate.
-pub const CHECKPOINT_VERSION: u32 = 29;
+///
+/// v30: the envelope's slab boundaries take the ISO 13370 reduced
+/// annual-harmonic ground model, so a dirt crawlspace floor assembles no
+/// concrete capacitor (1 -> 0) and every slab drives a ground node at its
+/// own equivalent Kusuda depth. A mixed dwelling therefore carries a
+/// different set of per-depth ground columns and a differently shaped
+/// last-step input vector, so a restored v29 thermal state would index
+/// the rebuilt network's columns wrongly. Checkpoints written by v29
+/// builds are rejected by the version gate.
+pub const CHECKPOINT_VERSION: u32 = 30;
 
 /// One equipment's checkpointed state, identity-keyed.
 ///
@@ -940,7 +949,7 @@ mod tests {
     /// The checkpoint schema `PINNED_VERSION` reads, as the SHA-256 of
     /// [`type_schema_with`] over `DwellingCheckpoint`, its nested enums
     /// traced before the root so every variant is recorded.
-    const PINNED_VERSION: u32 = 29;
+    const PINNED_VERSION: u32 = 30;
     const PINNED_SCHEMA_SHA256: &str =
         "f16416df4b8763501db96e14cfa83e1b82402c0ed501bdba13d46eda43ef9bc9";
 

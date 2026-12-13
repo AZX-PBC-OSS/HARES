@@ -2,7 +2,7 @@
 //! factors act on the selected LUT row's values, never on the selection
 //! itself. The resistance scale multiplies every opaque layer's resistance
 //! and the thermal-mass scale every such layer's capacitance, films
-//! unscaled and the F-factor slab outside both, so the resolved R is
+//! unscaled and the ISO 13370 slab outside both, so the resolved R is
 //! continuous in the scale where the row's capacitance never moves.
 
 use std::path::PathBuf;
@@ -99,7 +99,7 @@ fn resolved_for(config: DwellingConfig) -> ResolvedModel {
 }
 
 /// The opaque boundaries the scales act on: every boundary that is neither
-/// the F-factor slab nor fenestration.
+/// the ISO 13370 slab nor fenestration.
 fn scaled_boundaries(model: &ResolvedModel) -> Vec<&ResolvedBoundary> {
     model
         .boundaries
@@ -227,7 +227,7 @@ fn thermal_mass_scale_moves_capacitance_only() {
 /// The resolved R is continuous in the scale: across 200 scales from 0.5
 /// to 2.0, every opaque non-slab boundary's `r_effective_m2k_w` minus its
 /// films is proportional to the scale, with no step at a row boundary, and
-/// the boundaries the scales do not act on (the F-factor slab, the
+/// the boundaries the scales do not act on (the ISO 13370 slab, the
 /// fenestration) do not move at all.
 #[test]
 fn resolved_r_is_continuous_in_the_scale() {

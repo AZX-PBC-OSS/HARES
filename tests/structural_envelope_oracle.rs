@@ -14,7 +14,8 @@ mod tests {
 
     use hares_core::{building_to_boundary_inputs, building_to_zone_inputs};
     use hares_envelope::{
-        ExteriorTarget, InteriorLwrMethod, RCPath, assemble_building_rc, derive_zone_capacitances,
+        BuildingRC, ExteriorTarget, InteriorLwrMethod, RCPath, assemble_building_rc,
+        derive_zone_capacitances,
     };
     use hares_input::envelope_lut::resolve_boundary_name;
     use hares_input::hpxml::{BoundaryType, ZoneType};
@@ -104,6 +105,47 @@ mod tests {
             diff <= pct,
             "{label}: actual={actual:.4} expected={expected:.4} diff={diff:.2}% (tolerance={pct}%)"
         );
+    }
+
+    /// Steady-state conductance from the zone-air nodes, held at 0 K, to one
+    /// ground driving node, held at 1 K, with every other external node at 0 K.
+    /// This measures the assembled matrices rather than diagnostic bookkeeping.
+    fn dc_zone_air_to_ground_conductance_w_per_k(rc: &BuildingRC, ground_col: usize) -> f64 {
+        use nalgebra::{DMatrix, DVector};
+
+        let n = rc.a_c.nrows();
+        let unknowns: Vec<usize> = (0..n)
+            .filter(|row| !rc.zone_state_rows.contains(row))
+            .collect();
+        let k = unknowns.len();
+        let mut matrix = DMatrix::<f64>::zeros(k, k);
+        let mut rhs = DVector::<f64>::zeros(k);
+        for (r, &i) in unknowns.iter().enumerate() {
+            for (c, &j) in unknowns.iter().enumerate() {
+                matrix[(r, c)] = rc.a_c[(i, j)];
+            }
+            rhs[r] = -rc.b_ext[(i, ground_col)];
+        }
+        let solved = if k == 0 {
+            DVector::<f64>::zeros(0)
+        } else {
+            matrix
+                .lu()
+                .solve(&rhs)
+                .expect("the controlled-DC system is nonsingular")
+        };
+        let mut temperatures = DVector::<f64>::zeros(n);
+        for (r, &i) in unknowns.iter().enumerate() {
+            temperatures[i] = solved[r];
+        }
+
+        let mut heat_into_ground = 0.0;
+        for (i, node) in rc.internal_node_order.iter().enumerate() {
+            let capacitance = rc.node_capacitances[node];
+            let conductance = rc.b_ext[(i, ground_col)] * capacitance;
+            heat_into_ground += conductance * (temperatures[i] - 1.0);
+        }
+        -heat_into_ground
     }
 
     fn zone_index(building: &hares_input::Building, zone_type: ZoneType) -> usize {
@@ -1131,51 +1173,147 @@ mod tests {
         }
     }
 
-    // ── Test 6: Floor slab F-factor total R regression ─────────────
-    //
-    // Verifies that the slab-on-grade Floor boundary is built using the
-    // F-factor perimeter method (ASHRAE 90.1-2022 Table A6.3.1): UA = F2 × P,
-    // producing a single PrecomputedRCLayer. The total resistance from interior
-    // air to ground must equal area / (F2 × perimeter), where F2 is the
-    // perimeter heat loss coefficient determined by insulation level and
-    // whether the slab is heated.
-    //
-    // This locks in the convention against accidental regression to the old
-    // multi-layer ASHRAE Table 4 stack that produced structurally different
-    // thermal resistances (~0.97 vs ~2.07 m²·K/W for the BEopt example).
+    /// The real BEopt slab's assembled StarMesh network conducts through the
+    /// material series and the combined convection-plus-radiation interior film.
+    /// The measured matrix conductance and the ISO diagnostic total must agree
+    /// within the one-percent separation allowed between the two film conventions.
     #[test]
-    fn floor_slab_f_factor_total_r_hand_computed() {
-        use hares_physics::film_coefficients::{SurfaceRoughness, ZoneLabel, film_resistances};
-        use hares_physics::ground::f2_coefficient;
+    fn beopt_slab_star_mesh_conductance_matches_the_combined_interior_film() {
+        let building = parse_hpxml(&beopt_xml_path()).expect("parse BEopt HPXML");
+        let defaults = DefaultsStore::load(&project_root().join("python/hares/defaults"))
+            .expect("load defaults");
+        let n_zones = building.zones.len();
+        let zone_inputs = building_to_zone_inputs(&building, n_zones);
+        let boundary_inputs =
+            building_to_boundary_inputs(&building, n_zones, &defaults, 2.0, 10.0, 10.0)
+                .expect("building_to_boundary_inputs");
+        let zone_caps =
+            derive_zone_capacitances(&zone_inputs, site_pressure_for_building(&building)).unwrap();
+        let slab_idx = building
+            .boundaries
+            .iter()
+            .position(|boundary| boundary.id == "Slab1")
+            .expect("the fixture has Slab1");
+        // A large, thin guard surface stays near zone-air temperature, making
+        // the enclosure's combined-film approximation exact to the required
+        // tolerance. The slab under test still comes from the real HPXML parse
+        // and production boundary conversion.
+        let mut guard = boundary_inputs[slab_idx].clone();
+        guard.area_m2 = 1.0e5;
+        guard.exterior = ExteriorTarget::Outdoor;
+        guard.precomputed_rc.clear();
+        guard.material_layers = vec![hares_envelope::LayerInput {
+            thickness_m: 0.001,
+            conductivity_w_m_k: 10.0,
+            density_kg_m3: 1000.0,
+            specific_heat_j_kg_k: 800.0,
+            area_m2: guard.area_m2,
+        }];
+        let mut assembly_inputs = boundary_inputs.clone();
+        assembly_inputs.push(guard);
+        let (rc, diagnostics) = assemble_building_rc(
+            &assembly_inputs,
+            n_zones,
+            &zone_caps,
+            InteriorLwrMethod::StarMesh,
+        )
+        .expect("assemble_building_rc");
 
-        // BEopt_example slab: area = 111.48 m², perimeter = 42.67 m, uninsulated.
+        let slab = &boundary_inputs[slab_idx];
+        let diagnostic = &diagnostics.boundaries[slab_idx];
+        assert_eq!(diagnostic.exterior_target, ExteriorTarget::Ground);
+        assert_eq!(rc.ground_cols.len(), 1, "the fixture has one ground depth");
+
+        let material_r: f64 = slab
+            .precomputed_rc
+            .iter()
+            .map(|layer| layer.resistance_m2_k_w)
+            .sum();
+        let h_conv = 1.0 / slab.r_film_interior_m2_k_w;
+        let h_rad = hares_physics::constants::linearised_h_rad(slab.interior_emissivity, 293.15);
+        let combined_film_r = 1.0 / (h_conv + h_rad);
+        let expected_ua = slab.area_m2 / (material_r + combined_film_r);
+        let actual_ua = dc_zone_air_to_ground_conductance_w_per_k(&rc, rc.ground_cols[0].1);
+
+        assert_within_pct(
+            actual_ua,
+            expected_ua,
+            1.0,
+            "assembled slab StarMesh conductance",
+        );
+        assert_within_pct(
+            expected_ua,
+            diagnostic.ua_w_per_k,
+            1.0,
+            "combined-film and ISO slab conductances",
+        );
+    }
+
+    // ── Test 6: Floor slab ISO 13370 total R regression ────────────
+    //
+    // Verifies the slab-on-grade Floor boundary resolves the ISO 13370
+    // reduced annual-harmonic ground model: the zone-to-ground resistance is
+    // R_fictitious + R_floor + R_si (0.17), the reported interior film stays
+    // the convection-only StarMesh film, and the equivalent Kusuda depth is
+    // the standard's damped value rather than the old 0.5 m slab constant.
+    //
+    // This locks in the convention against accidental regression to the
+    // legacy F-factor perimeter method (~2.07 m²·K/W with a 0.5 m ground
+    // temperature for the BEopt example).
+    #[test]
+    fn floor_slab_iso13370_total_r_hand_computed() {
+        use hares_physics::film_coefficients::{SurfaceRoughness, ZoneLabel, film_resistances};
+        use hares_physics::ground::{
+            DEFAULT_SOIL_CONDUCTIVITY_W_M_K, DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+            ISO13370_DEFAULT_WALL_THICKNESS_M, ISO13370_R_SI_M2_K_W, SlabGroundInput,
+            iso13370_slab_ground,
+        };
+
+        // BEopt_example slab: area = 111.48 m², perimeter = 42.67 m, 4 in.
+        // concrete, 80% R-2 carpet, no perimeter or under-slab insulation.
         let slab_area_m2 = 111.483648;
         let perimeter_m = 42.672;
-        let insulation_r_m2_k_w = 0.0; // uninsulated
+        let input = SlabGroundInput {
+            area_m2: slab_area_m2,
+            exposed_perimeter_m: perimeter_m,
+            burial_depth_m: 0.0,
+            soil_conductivity_w_m_k: DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
+            soil_diffusivity_m2_per_day: DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+            wall_thickness_m: ISO13370_DEFAULT_WALL_THICKNESS_M,
+            slab_thickness_m: 0.1016,
+            carpet_fraction: 0.8,
+            carpet_r_m2_k_w: 2.08 * 0.17611018368230488,
+            whole_slab_insulation_r_m2_k_w: 0.0,
+            vertical_edge_insulation: None,
+            horizontal_edge_insulation: None,
+        };
+        let thermal = iso13370_slab_ground(&input).expect("the BEopt slab input is valid");
 
-        // F2 coefficient for uninsulated, unheated residential slab.
-        let f2 = f2_coefficient(insulation_r_m2_k_w, false);
+        // R_total is the fictitious soil, the floor build-up and the standard
+        // downward surface resistance.
+        let r_total = thermal.r_fictitious_m2_k_w + thermal.r_floor_m2_k_w + ISO13370_R_SI_M2_K_W;
         assert!(
-            (f2 - 1.263).abs() < 0.001,
-            "expected F2=1.263 for uninsulated unheated slab"
+            (r_total - thermal.r_total_m2_k_w).abs() < 1e-9,
+            "R_total must equal R_fictitious + R_floor + R_si"
+        );
+        // The independent reference fixture's Floor records the same total.
+        assert!(
+            (thermal.r_total_m2_k_w - 1.9622790144447055).abs() < 1e-9,
+            "the BEopt slab R_total moved: {}",
+            thermal.r_total_m2_k_w
+        );
+        let ua_w_per_k = slab_area_m2 / thermal.r_total_m2_k_w;
+        assert!(
+            (ua_w_per_k - 56.81335181151501).abs() < 1e-9,
+            "the BEopt slab UA moved: {ua_w_per_k}"
         );
 
-        // Conductance: G = F2 × P [W/K]
-        let g_w_per_k = f2 * perimeter_m;
-        let expected_g = 1.263 * perimeter_m;
-        assert!(
-            (g_w_per_k - expected_g).abs() < 0.01,
-            "slab conductance mismatch"
-        );
-
-        // Total R from interior air to ground: R_total = area / G
-        let r_total_slab = slab_area_m2 / g_w_per_k;
-        assert!(r_total_slab > 0.0, "total slab R must be positive");
-
-        // Interior film resistance for horizontal surface, heat flow down
-        // (Conditioned → Ground, ASHRAE Simple, above_hotter=false → reduced).
-        let (r_film_int, _r_film_ext) = film_resistances(
-            0.0,
+        // Interior film resistance for a horizontal downward-facing surface
+        // (tilt 180, Conditioned -> Ground, ASHRAE Simple reduced branch).
+        // The RC network keeps this convection-only film; the standard's 0.17
+        // rides the reported total, not the film.
+        let (r_film_int, r_film_ext) = film_resistances(
+            180.0,
             ZoneLabel::Conditioned,
             ZoneLabel::Ground,
             2.0,
@@ -1183,53 +1321,22 @@ mod tests {
             10.0,
             SurfaceRoughness::MediumRough,
         );
+        assert_eq!(r_film_ext, 0.0, "the ground exterior film must be zero");
         assert!(
-            r_film_int > 0.0,
-            "interior film R for slab must be positive"
+            (r_film_int - 1.054_852).abs() < 0.01,
+            "the slab interior film must stay the convection-only StarMesh film, got {r_film_int}"
+        );
+        assert!(
+            r_film_int > ISO13370_R_SI_M2_K_W,
+            "the reported standard surface resistance must not replace the StarMesh film"
         );
 
-        // Layer R = total R - film_int (film_ext = 0.0 for ground contact).
-        // r_film_exterior is zeroed for slabs in conversions.rs:308. This is correct
-        // per ASHRAE HoF 2021 Ch. 17 — ground is a fixed-temperature node.
-        let r_slab_layer = (r_total_slab - r_film_int).max(1e-6);
-        let r_total = r_slab_layer + r_film_int;
-
-        // Hand-computed check: R_total should be ~2.07 m²·K/W for BEopt geometry.
-        // R_layer should be ~1.82 m²·K/W.
+        // The equivalent Kusuda depth is the standard's damped value, not the
+        // old 0.5 m slab constant.
         assert!(
-            r_total > 1.5 && r_total < 3.0,
-            "total slab R={r_total:.4} outside expected range [1.5, 3.0] m²·K/W"
-        );
-        assert!(
-            r_slab_layer > 1.0 && r_slab_layer < 2.5,
-            "slab layer R={r_slab_layer:.4} outside expected range [1.0, 2.5] m²·K/W"
-        );
-
-        // Verify total R = area / (F2 × P) rounds correctly.
-        // For BEopt slab: 111.4836 / (1.263 × 42.672) ≈ 2.069 m²·K/W.
-        assert!(
-            (r_total - slab_area_m2 / (f2 * perimeter_m)).abs() < 1e-6,
-            "r_total must equal area / (F2 × P)"
-        );
-
-        // Verify computed values approximate known fixture values.
-        // Fixture: r_layer = 1.8210, r_film_int = 0.2475, r_total = 2.0685.
-        // Allow 0.5% tolerance for the Python/Rust R_film differences
-        // (both use ASHRAE Simple now, values should be very close).
-        let fixture_r_layer = 1.8210;
-        let fixture_r_film_int = 0.2475;
-        let fixture_r_total = 2.0685;
-        assert!(
-            (r_slab_layer - fixture_r_layer).abs() / fixture_r_layer < 0.005,
-            "slab layer R differs from fixture by >0.5%"
-        );
-        assert!(
-            (r_film_int - fixture_r_film_int).abs() / fixture_r_film_int < 0.05,
-            "slab r_film_int differs from fixture by >5% (acceptable within ASHRAE Simple tolerances)"
-        );
-        assert!(
-            (r_total - fixture_r_total).abs() / fixture_r_total < 0.005,
-            "slab total R differs from fixture by >0.5%"
+            (thermal.effective_ground_depth_m - 1.654_727_431_349_085_6).abs() < 1e-9,
+            "the equivalent ground depth moved: {}",
+            thermal.effective_ground_depth_m
         );
     }
 

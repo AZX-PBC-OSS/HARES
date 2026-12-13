@@ -20371,13 +20371,13 @@ latent_gain_fraction = 0.08
                     ..
                 } => {
                     assert!(converged);
-                    assert_eq!(*days_run, 2, "the leap candidate converges on day 2");
+                    assert_eq!(*days_run, 3, "the leap candidate converges on day 3");
                     *days_run
                 }
                 other => panic!("expected Ran, got {other:?}"),
             }
         };
-        assert_eq!(default_days, 2);
+        assert_eq!(default_days, 3);
 
         let config = parity_candidate(
             "cz4a_ashp_hpwh",

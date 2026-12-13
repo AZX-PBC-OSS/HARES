@@ -238,8 +238,9 @@ fn restored_run_matches_continuous_run_after_a_mid_run_roster_change() {
     step_n(&mut continuous, CHECKPOINT_STEP);
     let checkpoint = continuous.save_checkpoint().expect("the checkpoint saves");
     assert_eq!(
-        checkpoint.format_version, 29,
-        "the assembled run checkpoints at schema version 29"
+        checkpoint.format_version,
+        hares_core::CHECKPOINT_VERSION,
+        "the assembled run checkpoints at the live schema version"
     );
     apply_roster_change(&mut continuous);
     let continuous_tail = record(&mut continuous, TAIL_STEPS);

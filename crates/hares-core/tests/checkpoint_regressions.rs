@@ -1425,7 +1425,7 @@ fn hybrid_checkpoint_dwelling() -> Dwelling {
 }
 
 /// The hybrid battery's v5 state (soiling and SOC included) round-trips
-/// inside `DwellingCheckpoint` v29 bit-identically, and the resumed run
+/// inside the current `DwellingCheckpoint` format bit-identically, and the resumed run
 /// continues bit-for-bit with the interrupted one.
 #[test]
 fn hybrid_battery_checkpoint_round_trips_bit_identically() {

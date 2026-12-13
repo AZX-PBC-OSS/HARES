@@ -50,9 +50,12 @@ pub enum BoundaryDiagnosticInfo {
         radiation_frac: f64,
         category: BoundaryCategory,
     },
-    /// Boundary without RC node (window, fallback-R) -- uses steady-state UA.
+    /// Boundary without RC node (window, fallback-R, or massless ground
+    /// surface) -- uses steady-state UA against its own zone's air.
     /// `Q = UA × (T_driving - T_zone)` where T_driving is outdoor or ground.
     SteadyState {
+        /// Zone whose air temperature drives the boundary's interior side.
+        zone_id: ZoneId,
         ua_w_k: f64,
         driving_temp: DrivingTemp,
         category: BoundaryCategory,

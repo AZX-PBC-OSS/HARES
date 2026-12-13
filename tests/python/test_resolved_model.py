@@ -270,7 +270,7 @@ def test_resolved_model_lut_records_a_relaxed_filter_miss():
 
 def test_resolved_model_lut_is_none_for_non_lut_boundaries():
     """Boundaries that take no LUT row carry ``"lut": None``: fenestration
-    and the F-factor slab. At least one opaque boundary carries provenance,
+    and the ISO 13370 slab. At least one opaque boundary carries provenance,
     so the ``None`` assertions are not vacuous."""
     model = read_back()
     windows = [b for b in model["boundaries"] if b["kind"] == "window"]

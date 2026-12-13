@@ -1055,11 +1055,24 @@ pub struct BoundaryInput {
     /// 0.0 = grade surface. For above-grade boundaries (Outdoor, Zone), this
     /// field is unused but must be set to a valid value.
     ///
-    /// Typical values: slab-on-grade floor ≈ 0.1–0.5 m, basement wall centroid
-    /// ≈ 1.2 m for a 2.4 m basement, crawlspace floor ≈ 0.5–1.0 m.
+    /// Typical values: a slab's ISO 13370 equivalent Kusuda depth (about
+    /// 1.4-2.7 m), or a basement/crawlspace wall centroid such as 1.2 m for
+    /// a 2.4 m basement.
     ///
-    /// Default: 0.0 m (grade surface — matches pre-fix behaviour).
+    /// Default: 0.0 m (grade surface, matching pre-fix behaviour).
     pub foundation_depth_m: f64,
+    /// The total zone-to-ground resistance the diagnostics and the resolved
+    /// read-back report, when it differs from the assembled RC network's own
+    /// series.
+    ///
+    /// A slab reports the ISO 13370 `R_fictitious + R_floor + R_si` here: the
+    /// RC network keeps the convection-only StarMesh interior film (its
+    /// radiation rides the zone star), while the ISO 13370 standard fixes the
+    /// reported surface resistance at 0.17 m²·K/W. `None` for every boundary
+    /// whose reported total is the assembled layer series plus films, which is
+    /// every boundary but a slab. Set by `building_to_boundary_inputs` in
+    /// `hares-core`.
+    pub reported_r_total_m2_k_w: Option<f64>,
     /// Whether this positive-area boundary used the default 2.5 m²·K/W R-value
     /// fallback because no usable R-value data was specified: no
     /// `AssemblyEffectiveRValue`, no `NominalRValue` layers, and no material
@@ -1626,13 +1639,15 @@ pub fn assemble_building_rc(
             // surface_node (floating, no cap) must be excluded.
             let n_cap_nodes = (graph.next_layer_id - nodes_before) as usize
                 - if built.surface_node.is_some() { 1 } else { 0 };
-            let r_total = built.r_fin_m2_k_w
-                + bd.r_film_interior_m2_k_w
-                + if same_zone {
-                    0.0
-                } else {
-                    bd.r_film_exterior_m2_k_w
-                };
+            let r_total = bd.reported_r_total_m2_k_w.unwrap_or(
+                built.r_fin_m2_k_w
+                    + bd.r_film_interior_m2_k_w
+                    + if same_zone {
+                        0.0
+                    } else {
+                        bd.r_film_exterior_m2_k_w
+                    },
+            );
             assert!(
                 r_total > 0.0,
                 "boundary {bd_idx}: precomputed R_total must be > 0, got {r_total}"
@@ -3195,6 +3210,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             foundation_depth_m: 0.0,
+            reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
         }
@@ -4559,6 +4575,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             foundation_depth_m: 0.0,
+            reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
         }
@@ -5255,6 +5272,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             foundation_depth_m: 0.0,
+            reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
         };
@@ -5315,6 +5333,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             foundation_depth_m: 0.0,
+            reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
         }];
@@ -6711,6 +6730,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             foundation_depth_m: 0.0,
+            reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
         };
@@ -6730,6 +6750,7 @@ mod tests {
             framing_factor: Some(0.25),
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             foundation_depth_m: 0.0,
+            reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
         };
@@ -7000,6 +7021,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             foundation_depth_m: 0.0,
+            reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
         };
@@ -7050,6 +7072,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             foundation_depth_m: 0.0,
+            reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
         };
@@ -7100,6 +7123,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             foundation_depth_m: 0.0,
+            reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
         };
@@ -7149,6 +7173,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             foundation_depth_m: 0.0,
+            reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
         };
@@ -7197,6 +7222,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             foundation_depth_m: 0.0,
+            reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
         };
@@ -7240,6 +7266,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             foundation_depth_m: 0.0,
+            reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
         };
@@ -7306,6 +7333,7 @@ mod tests {
                 framing_factor: None,
                 interior_emissivity: emissivity,
                 foundation_depth_m: 0.0,
+                reported_r_total_m2_k_w: None,
                 #[cfg(feature = "observe")]
                 used_default_r: false,
             })

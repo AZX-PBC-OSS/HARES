@@ -31,7 +31,7 @@ top-level sources are:
 * EnergyPlus ConvectionCoefficients.cc — CalcASHRAESimpleIntConvCoeff
   (default interior convection algorithm using fixed h_conv by orientation,
   derived from ASHRAE 1985 Table 1).
-* ASHRAE HoF 2021 Ch. 17 (F-factor perimeter method for slab-on-grade).
+* ISO 13370:2017, clause 9.3.2 and Annex C (slab ground heat transfer).
 """
 
 from __future__ import annotations
@@ -378,34 +378,6 @@ _ATTIC_FLOOR_LAYERS: list[_Material] = [
 ]
 
 
-def f2_coefficient(insulation_r_m2_k_w: float, heated: bool) -> float:
-    """Perimeter loss coefficient F2 [W/(m·K)] per ASHRAE 90.1-2022 Table A6.3.1.
-
-    Returns the F2 heat loss coefficient for slab-on-grade per unit length of
-    exposed perimeter. Values are derived from the ASHRAE 90.1-2022 F-factor
-    table (Table A6.3.1) via the conversion Btu/(h·ft·°F) × 1.73074 = W/(m·K).
-
-    Mirrors ``crates/hares-physics/src/ground.rs::f2_coefficient``.
-
-    Args:
-        insulation_r_m2_k_w: Perimeter insulation nominal R-value [m²·K/W].
-            Domestic slabs are assumed uninsulated when this is zero.
-        heated: Whether the slab is heated (heating coils present).
-            Typical residential slabs-on-grade are unheated.
-
-    Returns:
-        F2 perimeter heat loss coefficient [W/(m·K)].
-    """
-    if insulation_r_m2_k_w >= 1.76:
-        # R-10+ perimeter insulation
-        return 2.250 if heated else 1.229
-    if insulation_r_m2_k_w >= 0.88:
-        # R-5 perimeter insulation
-        return 2.267 if heated else 1.246
-    # Uninsulated slab
-    return 2.336 if heated else 1.263
-
-
 # Pitched attic roof: asphalt/fibreglass shingles over OSB sheathing, with a
 # thin roof rigid-insulation layer per BEopt "Unfinished, Uninsulated,
 # Pitched" defaults.
@@ -529,7 +501,80 @@ class _Slab:
     id: str
     area_m2: float
     perimeter_m: float | None
-    perimeter_insulation_r_si: float
+    thickness_m: float
+    burial_depth_m: float
+    carpet_fraction: float
+    carpet_r_si: float
+
+
+# ISO 13370:2017 reduced annual-harmonic slab ground model constants (clause
+# 9.3.2, Annex C and Annex D), matching
+# `crates/hares-physics/src/ground.rs`.  The 0.17 m^2*K/W downward surface
+# resistance is the standard's fixed value, independent of the interior
+# longwave topology.
+ISO13370_R_SI_M2_K_W: float = 0.17
+ISO13370_R_SE_M2_K_W: float = 0.04
+ISO13370_CONCRETE_CONDUCTIVITY_W_M_K: float = 1.312675
+ISO13370_DEFAULT_WALL_THICKNESS_M: float = 0.30
+ISO13370_ANNUAL_PERIOD_DAYS: float = 365.0
+DEFAULT_SOIL_CONDUCTIVITY_W_M_K: float = 1.730734666
+DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY: float = 0.05
+
+
+def iso13370_slab_ground(
+    *,
+    area_m2: float,
+    exposed_perimeter_m: float,
+    burial_depth_m: float,
+    slab_thickness_m: float,
+    carpet_fraction: float,
+    carpet_r_m2_k_w: float,
+    whole_slab_insulation_r_m2_k_w: float,
+) -> dict[str, float]:
+    """ISO 13370:2017 slab ground model (clause 9.3.2, Annex C).
+
+    Returns the steady-state transmittance, fictitious soil resistance,
+    floor build-up resistance, total resistance and equivalent Kusuda depth.
+    Mirrors ``crates/hares-physics/src/ground.rs::iso13370_slab_ground`` for
+    the uninsulated-edge case the BEopt example exercises.
+    """
+
+    lambda_g = DEFAULT_SOIL_CONDUCTIVITY_W_M_K
+    r_concrete = (
+        slab_thickness_m / ISO13370_CONCRETE_CONDUCTIVITY_W_M_K
+        if slab_thickness_m > 0.0
+        else 0.0
+    )
+    r_f = r_concrete + carpet_fraction * carpet_r_m2_k_w + whole_slab_insulation_r_m2_k_w
+    b_prime = area_m2 / (0.5 * exposed_perimeter_m)
+    d_t = ISO13370_DEFAULT_WALL_THICKNESS_M + lambda_g * (
+        ISO13370_R_SI_M2_K_W + r_f + ISO13370_R_SE_M2_K_W
+    )
+    x = d_t + 0.5 * burial_depth_m
+    if x < b_prime:
+        u_bf = (2.0 * lambda_g / (math.pi * b_prime + x)) * math.log(
+            math.pi * b_prime / x + 1.0
+        )
+    else:
+        u_bf = lambda_g / (0.457 * b_prime + x)
+    delta = math.sqrt(DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY * ISO13370_ANNUAL_PERIOD_DAYS / math.pi)
+    h_ss = area_m2 * u_bf
+    u_eff = h_ss / area_m2
+    r_fictitious = 1.0 / u_eff - ISO13370_R_SI_M2_K_W - r_f
+    h_pe = (
+        0.37
+        * exposed_perimeter_m
+        * lambda_g
+        * math.exp(-burial_depth_m / delta)
+        * math.log(delta / d_t + 1.0)
+    )
+    return {
+        "r_concrete": r_concrete,
+        "r_f": r_f,
+        "r_fictitious": r_fictitious,
+        "r_total": 1.0 / u_eff,
+        "effective_ground_depth_m": -delta * math.log(h_pe / h_ss),
+    }
 
 
 @dataclass
@@ -612,17 +657,20 @@ def parse_hpxml(path: str) -> ParsedBuilding:
         perimeter_m: float | None = None
         if "ExposedPerimeter" in slab:
             perimeter_m = _float(slab["ExposedPerimeter"]) * FT_TO_M
-        insulation_r_ip: float = 0.0
-        pi = slab.get("PerimeterInsulation", {})
-        if pi:
-            for layer in _as_list(pi.get("Layer", [])):
-                insulation_r_ip += _float(layer.get("NominalRValue", 0.0))
+        thickness_in = _float(slab.get("Thickness", 4.0))
+        burial_depth_ft = _float(slab.get("DepthBelowGrade", 0.0))
+        extension = slab.get("extension", {})
+        carpet_fraction = _float(extension.get("CarpetFraction", 0.0))
+        carpet_r_ip = _float(extension.get("CarpetRValue", 0.0))
         slabs.append(
             _Slab(
                 id=str(slab["SystemIdentifier"]["@id"]),
                 area_m2=_float(slab["Area"]) * FT2_TO_M2,
                 perimeter_m=perimeter_m,
-                perimeter_insulation_r_si=insulation_r_ip * R_IP_TO_SI,
+                thickness_m=thickness_in * 0.0254,
+                burial_depth_m=burial_depth_ft * FT_TO_M,
+                carpet_fraction=carpet_fraction,
+                carpet_r_si=carpet_r_ip * R_IP_TO_SI,
             )
         )
 
@@ -803,58 +851,56 @@ def build_reference(b: ParsedBuilding) -> dict[str, Any]:
         }
     )
 
-    # ── Floor (slab-on-grade, F-factor perimeter method) ─────────────────
-    # ASHRAE F-factor perimeter method for slab-on-grade boundaries.
-    # Replaces area-UA conduction with F2 × P × ΔT per ASHRAE HoF 2021
-    # Ch. 17. The F-factor method accounts for 3-D edge heat flow
-    # around the slab perimeter rather than 1-D conduction through the
-    # full floor area.  Matches HARES conversions.rs:168-217.
-    # Ref: ANSI/ASHRAE 90.1-2022 Table A6.3.1;
-    # EnergyPlus Eng.Ref "Slab-on-grade and Underground Floors Defined
-    # with F-factors".
+    # ── Floor (slab-on-grade, ISO 13370 ground model) ───────────────────
+    # The slab's zone-to-ground resistance is the ISO 13370 reduced
+    # annual-harmonic model (clause 9.3.2, Annex C): the fictitious soil
+    # resistance outside the concrete capacitor, the floor build-up
+    # resistance, and the standard 0.17 m^2*K/W downward surface resistance.
+    # The reported interior film stays the convection-only StarMesh film;
+    # the standard's 0.17 rides the reported total.  Matches
+    # crates/hares-physics/src/ground.rs::iso13370_slab_ground.
     slab_area = sum(s.area_m2 for s in b.slabs)
     perimeter_m = sum(
         (s.perimeter_m if s.perimeter_m is not None else 4.0 * s.area_m2**0.5)
         for s in b.slabs
     )
-    insulation_r = sum(s.perimeter_insulation_r_si for s in b.slabs)
-    # F2 perimeter heat loss coefficient per ASHRAE 90.1-2022 Table A6.3.1.
-    # Unheated residential slab (heated=False). Matches
-    # crates/hares-physics/src/ground.rs::f2_coefficient.
-    f2 = f2_coefficient(insulation_r, heated=False)
-    g_w_per_k = f2 * perimeter_m
-    print(
-        f"  Slab F-factor: area={slab_area:.2f} m² perimeter={perimeter_m:.2f} m "
-        f"insulation_r={insulation_r:.2f} m²·K/W F2={f2:.4f} W/(m·K) G={g_w_per_k:.4f} W/K"
+    burial_depth_m = sum(s.burial_depth_m for s in b.slabs)
+    thickness_m = sum(s.thickness_m for s in b.slabs)
+    carpet_fraction = sum(s.carpet_fraction for s in b.slabs)
+    carpet_r_si = sum(s.carpet_r_si for s in b.slabs)
+    whole_slab_r = 0.0
+    iso = iso13370_slab_ground(
+        area_m2=slab_area,
+        exposed_perimeter_m=perimeter_m,
+        burial_depth_m=burial_depth_m,
+        slab_thickness_m=thickness_m,
+        carpet_fraction=carpet_fraction,
+        carpet_r_m2_k_w=carpet_r_si,
+        whole_slab_insulation_r_m2_k_w=whole_slab_r,
     )
-    # Q = F2 × P × (T_indoor - T_ground) → G = F2 × P [W/K].
-    # build_precomputed_boundary adds film_int to the interior-side
-    # resistor, so the layer resistance must be reduced by film_int
-    # to keep total R from interior → ground = area / (F2 × P).
+    print(
+        f"  Slab ISO 13370: area={slab_area:.2f} m² perimeter={perimeter_m:.2f} m "
+        f"z={burial_depth_m:.3f} m R_fict={iso['r_fictitious']:.6f} "
+        f"R_total={iso['r_total']:.6f} z_eq={iso['effective_ground_depth_m']:.4f} m"
+    )
     r_fi, r_fe = _film(180.0, "LIV", "GND")  # r_fe = 0.0 for Ground
     assert r_fe == 0.0, (
         f"Floor exterior film must be zero for ground-contact boundary, "
-        f"got {r_fe}. ASHRAE HoF 2021 Ch. 17: ground is a fixed-temperature "
+        f"got {r_fe}. The ISO 13370 ground node is a fixed-temperature "
         f"node; no convective exterior film applies."
     )
-    r_total_slab = slab_area / g_w_per_k if g_w_per_k > 1e-9 else 99.0
-    r_slab_layer = max(r_total_slab - r_fi, 1e-6)
-    print(
-        f"  Slab R: total_r={r_total_slab:.6f} m²·K/W layer_r={r_slab_layer:.6f} "
-        f"m²·K/W r_film_int={r_fi:.4f} m²·K/W"
-    )
-    r_total = r_slab_layer + r_fi + r_fe  # r_fe = 0.0
+    r_total = iso["r_total"]
     ua = slab_area / r_total
     # Concrete slab thermal mass capacitance per unit area [kJ/(m²·K)].
-    # Density 2400 kg/m³, Cp 880 J/(kg·K), thickness 0.1 m for typical
-    # 4-inch residential slab. Ref: ASHRAE HoF 2021 Ch. 33, Table 1.
-    slab_cap_kj_m2_k = 2400.0 * 880.0 * 0.1 / 1000.0  # ≈ 211.2 kJ/(m²·K)
+    # Density 2400 kg/m³, Cp 880 J/(kg·K), 4-inch residential slab.
+    # Ref: ASHRAE HoF 2021 Ch. 33, Table 1.
+    slab_cap_kj_m2_k = 2400.0 * 880.0 * thickness_m / 1000.0
     cap_kj = slab_cap_kj_m2_k * slab_area
     boundaries.append(
         {
             "name": "Floor",
             "area_m2": _round(slab_area, 4),
-            "r_layer_m2_k_w": _round(r_slab_layer, 6),
+            "r_layer_m2_k_w": _round(iso["r_fictitious"] + iso["r_f"], 6),
             "r_film_int_m2_k_w": _round(r_fi, 4),
             "r_film_ext_m2_k_w": _round(r_fe, 4),
             "r_total_m2_k_w": _round(r_total, 4),
@@ -1072,14 +1118,16 @@ def build_reference(b: ParsedBuilding) -> dict[str, Any]:
                     "App. C canonical build-ups."
                 ),
                 "slab_on_grade_build_up": (
-                    "ASHRAE F-factor perimeter method per ASHRAE HoF 2021 "
-                    "Ch. 17 and ANSI/ASHRAE 90.1-2022 Table A6.3.1. "
-                    "Q = F2 × P × (T_indoor − T_ground), F2 = 1.263 for "
-                    "uninsulated unheated residential slab.  Concrete "
-                    "thermal mass = 2400 kg/m³ × 880 J/(kg·K) × 0.1 m "
-                    "= 211 kJ/(m²·K) per ASHRAE HoF 2021 Ch. 33 Table 1.  "
-                    "Exterior film = 0.0 (ground is a fixed-temperature node).  "
-                    "Matches HARES conversions.rs F-factor slab path."
+                    "ISO 13370:2017 reduced annual-harmonic slab ground model "
+                    "(clause 9.3.2 floor transmittance, Annex C periodic "
+                    "conductance and equivalent Kusuda depth).  R_total = "
+                    "R_fictitious + R_floor + 0.17 m^2*K/W, with R_fictitious "
+                    "the massless soil resistance outside the concrete "
+                    "capacitor.  Concrete thermal mass = 2400 kg/m³ × "
+                    "880 J/(kg·K) × thickness per ASHRAE HoF 2021 Ch. 33 "
+                    "Table 1.  Exterior film = 0.0 (ground is a "
+                    "fixed-temperature node).  Matches "
+                    "hares-physics::ground::iso13370_slab_ground."
                 ),
                 "same_zone_zero_flux_cut": (
                     "EnergyPlus Adiabatic surfaces (Outside Boundary Condition "

@@ -390,6 +390,7 @@ fn rc_network_exposes_ground_column() {
         framing_factor: None,
         interior_emissivity: 0.9,
         foundation_depth_m: 0.0,
+        reported_r_total_m2_k_w: None,
         #[cfg(feature = "observe")]
         used_default_r: false,
     }];
@@ -969,6 +970,7 @@ fn ground_coupled_rc_steady_state_is_isothermal_at_kusuda_temperature() {
         framing_factor: None,
         interior_emissivity: 0.9,
         foundation_depth_m: 2.4,
+        reported_r_total_m2_k_w: None,
         #[cfg(feature = "observe")]
         used_default_r: false,
     }];

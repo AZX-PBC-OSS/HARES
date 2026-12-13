@@ -496,6 +496,7 @@ mod tests {
                     ua_w_k,
                     driving_temp,
                     category,
+                    ..
                 } => {
                     eprintln!(
                         "  bd_diag[{i}]: SS ua={ua_w_k:.2}W/K driving={driving_temp:?} cat={category:?}",

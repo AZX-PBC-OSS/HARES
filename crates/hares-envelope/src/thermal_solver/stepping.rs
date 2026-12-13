@@ -991,10 +991,21 @@ impl ThermalSolver {
                         (q_conv_w, *category)
                     }
                     BoundaryDiagnosticInfo::SteadyState {
+                        zone_id,
                         ua_w_k,
                         driving_temp,
                         category,
                     } => {
+                        let zone_output_idx = self
+                            .wiring
+                            .zone_output_indices
+                            .get(zone_id)
+                            .copied()
+                            .expect(
+                                "steady-state diagnostic zone output index must exist; \
+                                 validated at ThermalSolver construction",
+                            );
+                        let t_zone = y_next[zone_output_idx];
                         let t_driving = match driving_temp {
                             DrivingTemp::Outdoor => self.cached_outdoor_temp_c,
                             DrivingTemp::Ground { depth_m } => {

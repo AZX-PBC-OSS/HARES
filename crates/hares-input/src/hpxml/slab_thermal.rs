@@ -207,8 +207,11 @@ pub(super) fn resolve_slab_thermal_spec(
     walls: &[FoundationWallGeometry],
 ) -> Result<SlabThermalSpec, HpxmlError> {
     let location = normalize_ascii(interior_adjacent_to);
-    let conditioned_finished =
-        location == "conditioned space" || location == "basement - conditioned";
+    // `living space` is HPXML 3's spelling of the conditioned finished
+    // space; it takes the same defaults as HPXML 4's `conditioned space`.
+    let conditioned_finished = location == "conditioned space"
+        || location == "living space"
+        || location == "basement - conditioned";
     let crawlspace = location == "crawlspace - vented" || location == "crawlspace - unvented";
 
     let exposed_perimeter_m = match parse_value_with_units(
@@ -535,6 +538,22 @@ mod tests {
         assert!((spec.thickness_m - 0.1016).abs() < 1e-9);
         assert!((spec.carpet_fraction - 0.8).abs() < 1e-9);
         assert!((spec.carpet_r_m2_k_w - 0.352_220).abs() < 1e-9);
+    }
+
+    /// HPXML 3's `living space` label is the same conditioned finished space
+    /// as HPXML 4's `conditioned space`, so it takes the same carpet defaults.
+    #[test]
+    fn living_space_slab_uses_conditioned_finished_carpet_defaults() {
+        let slab = node(
+            "<Slab><SystemIdentifier id='Slab1'/>\
+             <InteriorAdjacentTo>living space</InteriorAdjacentTo>\
+             <Area units='ft2'>100</Area></Slab>",
+        );
+        let spec = resolve_slab_thermal_spec(&slab, "living space", 100.0 * 0.092_903_04, &[])
+            .expect("the living-space slab spec must resolve");
+        assert_eq!(spec.thickness_m, 0.1016);
+        assert_eq!(spec.carpet_fraction, 0.8);
+        assert_eq!(spec.carpet_r_m2_k_w, 0.352_220);
     }
 
     /// A vented or unvented crawlspace floor defaults to dirt: zero thickness

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use chrono::{DateTime, Duration, FixedOffset};
 use hares_core::dwelling::{DwellingBlueprint, DwellingBlueprintBuilder};
-use hares_core::{DwellingConfig, SimulationConfig};
+use hares_core::{Dwelling, DwellingConfig, SimulationConfig};
 use hares_types::{EndUse, FuelType};
 
 fn project_root() -> PathBuf {
@@ -171,5 +171,31 @@ fn an_extreme_negative_utc_offset_is_a_construction_error() {
     assert!(
         err.to_string().contains("-1000000"),
         "the error names the value, got: {err}"
+    );
+}
+
+/// Positive perimeter insulation with no declared depth is not an
+/// uninsulated slab: the real HPXML assembly rejects the incomplete edge
+/// declaration and names the slab and missing geometry.
+#[test]
+fn slab_edge_insulation_without_depth_fails_the_build() {
+    let hpxml = std::fs::read_to_string(
+        project_root().join("tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh/building.xml"),
+    )
+    .expect("the HPXML fixture reads")
+    .replace(
+        "<SystemIdentifier id='Slab1PerimeterInsulation'/>\n              <Layer>\n                <NominalRValue>0.0</NominalRValue>",
+        "<SystemIdentifier id='Slab1PerimeterInsulation'/>\n              <Layer>\n                <NominalRValue>10.0</NominalRValue>",
+    );
+    let mut config = cz2a_config(project_root().join("python/hares/defaults"));
+    config.hpxml = InputSource::Text(hpxml.into());
+
+    let err = Dwelling::from_config(config)
+        .err()
+        .expect("positive perimeter insulation without a depth must fail assembly");
+    let message = err.to_string();
+    assert!(
+        message.contains("Slab1") && message.contains("vertical_edge_insulation.extent_m"),
+        "the error names the slab and missing edge depth: {message}"
     );
 }
