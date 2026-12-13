@@ -211,9 +211,12 @@ graph LR
   power-limited) capacity fires at capacity and solves the coupled
   thermostatic-mixing-valve and heat-exchanger equilibrium in closed form.
   Thermal output stays capped while the outlet temperature falls below the
-  setpoint continuously as the valve moves between diluted and full-hot
-  operation.
-- Combustion (gas, propane, fuel-oil) tankless: fuel input =
+  setpoint. With an appliance draw, the outlet is continuous as the valve
+  moves between diluted and full-hot operation and at the setpoint-capacity
+  boundary. For a fixture-only draw with `T_mains < T_fix < T_set`, that
+  boundary has no unique outlet, so the within-capacity branch retains setpoint
+  priority.
+- Non-electric tankless: fuel input =
   `thermal_output / efficiency`, plus a continuous ignition-controller
   standby parasitic on the electrical port. HPXML resolution supplies OCHRE's
   bedroom-indexed `5 + 60 * on_time_frac` W default (`ochre/utils/hpxml.py`),

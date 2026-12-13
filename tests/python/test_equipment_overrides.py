@@ -347,7 +347,7 @@ class TestTypedSpecBuilderConstructions:
 
     BASE_SAMPLE = str(ROOT / "tests/fixtures/hpxml/ochre_samples/base.xml")
 
-    def make_blueprint(self, hpxml: str):
+    def make_blueprint(self, hpxml: str, overrides=None):
         bp = DwellingBlueprint.from_hpxml(
             hpxml,
             None,
@@ -359,6 +359,7 @@ class TestTypedSpecBuilderConstructions:
                 duration=timedelta(hours=24),
                 time_res=900,
             ),
+            overrides=overrides,
         )
         return bp
 
@@ -397,6 +398,53 @@ class TestTypedSpecBuilderConstructions:
                 avg_water_draw_l_per_day=200.0,
                 zone_id=1,
             ),
+        )
+
+    @pytest.mark.parametrize("autosize", [False, True], ids=["typed", "autosized"])
+    def test_tankless_fixture_delivery_override_reaches_typed_construction(
+        self, autosize
+    ):
+        name = "Tankless Water Heater"
+
+        def build(overrides):
+            bp = self.make_blueprint(self.BASE_SAMPLE, overrides=overrides)
+            bp.add_equipment(
+                TanklessWaterHeater(
+                    name=name,
+                    autosize=autosize,
+                    heating_capacity_w=30_000.0,
+                    setpoint_c=50.0,
+                    avg_water_draw_l_per_day=200.0,
+                    zone_id=1,
+                )
+            )
+            dw = bp.build()
+            dw.initialize()
+            return dw
+
+        tempered = build(None)
+        untempered = build({name: {"fixture_delivery_temp_c": 50.0}})
+        for _ in range(96):
+            tempered.step()
+            untempered.step()
+            tempered_w = next(
+                eq.telemetry()["thermal_output_w"]
+                for eq in tempered.equipment()
+                if eq.descriptor.name == name
+            )
+            untempered_w = next(
+                eq.telemetry()["thermal_output_w"]
+                for eq in untempered.equipment()
+                if eq.descriptor.name == name
+            )
+            if tempered_w > 0.0:
+                break
+        else:
+            pytest.fail("the typed tankless unit must fire during the test day")
+
+        assert untempered_w > tempered_w, (
+            "the direct Python constructor's fixture target override must change "
+            f"thermal output: tempered {tempered_w} W, untempered {untempered_w} W"
         )
 
     @pytest.mark.parametrize("spelling", ["gas", "Natural Gas", "electric"])

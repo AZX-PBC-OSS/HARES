@@ -528,7 +528,7 @@ pub struct TanklessWaterHeaterConfig {
     pub uniform_energy_factor: Option<f64>,
     pub heating_capacity_w: Option<f64>,
     pub setpoint_c: Option<f64>,
-    /// TMV fixture delivery temperature [C]. When set, the fixture draw is
+    /// TMV fixture delivery temperature [°C]. When set, the fixture draw is
     /// tempered to this temperature by mixing hot heat-exchanger outlet water
     /// with cold mains, while appliance draws stay untempered. Default: 40.6 C
     /// (about 105 F) per OCHRE.

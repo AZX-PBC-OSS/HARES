@@ -2062,8 +2062,8 @@ the references' differing scopes.
 ## D-042: HPXML resolves a combustion tankless water heater's bedroom-indexed standby parasitic, not the zero stub
 
 - **Quantity:** the continuous electric standby draw of an HPXML-resolved
-  combustion (gas, propane or fuel-oil) instantaneous water heater, present
-  whether or not the burner fires.
+  non-electric instantaneous water heater, present whether or not the burner
+  fires.
 - **Reference behavior:** OpenStudio-HPXML's EnergyPlus path models no
   standby electric draw for an instantaneous water heater; its source
   carries the explicit comment `# FUTURE: These are always zero right now;

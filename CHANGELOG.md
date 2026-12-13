@@ -25,10 +25,12 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   literal. A draw beyond the unit's capacity now caps thermal output at
   capacity and solves the coupled thermostatic-mixing-valve and
   heat-exchanger equilibrium in closed form, keeping the outlet temperature
-  continuous as the valve moves between diluted and full-hot operation. Every
-  non-firing step reports the inlet temperature rather than the setpoint.
-  Combustion (gas, propane, fuel-oil) tankless standby
-  parasitic electricity resolved from HPXML now uses OCHRE's bedroom-indexed
+  continuous across diluted and full-hot operation when appliance flow makes
+  that outlet unique. An ambiguous fixture-only capacity boundary retains
+  setpoint priority. Every non-firing step reports the inlet temperature rather than
+  the setpoint.
+  Non-electric tankless standby parasitic electricity resolved from HPXML
+  now uses OCHRE's bedroom-indexed
   `5 + 60 * on_time_frac` W default for every non-electric unit (previously
   gas only), overridable with `parasitic_power_w`; direct typed construction
   without that field uses `0.0 W`. `TANKLESS_WH_CHECKPOINT_VERSION`

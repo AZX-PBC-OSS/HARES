@@ -82,7 +82,7 @@ pub struct TanklessWH {
     duty_cycle: f64,
     mode_override: Option<OperatingMode>,
     inlet_temp_c: f64,
-    /// TMV fixture delivery temperature [C] the fixture draw is tempered to.
+    /// TMV fixture delivery temperature [°C] the fixture draw is tempered to.
     /// Appliance draws stay untempered. Defaults to 40.6 C.
     fixture_delivery_temp_c: f64,
     draw_flow_rate_kg_s: f64,
@@ -907,9 +907,14 @@ fn core_capabilities_for_fuel(fuel_type: FuelType) -> CoreCapabilities {
 /// The burner delivers exactly `effective_max_w`, so the outlet is the
 /// temperature that makes the hot-side flow carry that power. The fixture
 /// draw is tempered to `fixture_delivery_temp_c` by the thermostatic mixing
-/// valve; the appliance draw leaves the exchanger untempered. The solution is
-/// continuous at both `q_at_fix_w` (the power at which the valve first needs
-/// no cold dilution) and the within-capacity boundary at `setpoint_c`.
+/// valve; the appliance draw leaves the exchanger untempered. With an
+/// appliance draw, the solution is continuous at both `q_at_fix_w` (the power
+/// at which the valve first needs no cold dilution) and the within-capacity
+/// boundary at `setpoint_c`. For a fixture-only draw with
+/// `inlet_temp_c < fixture_delivery_temp_c < setpoint_c`, that boundary has no
+/// unique outlet: every temperature from the fixture target through the
+/// setpoint carries the same fixture heat, and the caller's `<=` branch chooses
+/// the setpoint.
 fn over_capacity_outlet_temp_c(
     inlet_temp_c: f64,
     setpoint_c: f64,
