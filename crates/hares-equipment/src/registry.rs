@@ -70,17 +70,23 @@ pub fn class_declared_surface(class: &str) -> Option<ClassDeclaredSurface> {
 }
 
 /// The default configuration a class constructs from: the raw default
-/// payload, except the two tankless classes, whose declared surface is
-/// read at the typed gas configuration their canonical resolvers write.
+/// payload, except the two tankless classes, whose declared surfaces are read
+/// at the typed electric and gas configurations their canonical resolvers
+/// write.
 fn default_construction_config(class: &str) -> EquipmentConfig {
     use crate::water_heater::wh_config::TanklessWaterHeaterConfig;
     match class {
         "Tankless Water Heater" | "Gas Tankless Water Heater" => {
+            let fuel_type = if class == "Gas Tankless Water Heater" {
+                hares_types::FuelType::Gas
+            } else {
+                hares_types::FuelType::Electric
+            };
             let mut config = EquipmentConfig::from_typed(
                 class.to_string(),
                 "Tankless Water Heater".to_string(),
                 TanklessWaterHeaterConfig {
-                    fuel_type: hares_types::FuelType::Gas,
+                    fuel_type,
                     ..tankless_field_defaults()
                 },
             )

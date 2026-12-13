@@ -816,7 +816,7 @@ class TestFurnaceSpecificFanPower:
                 1_000.0,  # pyright: ignore[reportCallIssue]  # positional is invalid
             )
 
-    @pytest.mark.parametrize("value", [-1.0, float("nan"), float("inf")])
+    @pytest.mark.parametrize("value", [-1.0, float("nan"), float("inf"), float("-inf")])
     def test_invalid_specific_fan_power_is_rejected(self, value: float) -> None:
         with pytest.raises(ValueError, match="fan_power_w_per_m3_s"):
             GasFurnace(
@@ -829,6 +829,28 @@ class TestFurnaceSpecificFanPower:
                 capacity_w=10_000.0,
                 fan_power_w_per_m3_s=value,
             )
+
+    @pytest.mark.parametrize("value", [-1.0, float("nan"), float("inf"), float("-inf")])
+    def test_invalid_absolute_fan_power_is_rejected(self, value: float) -> None:
+        with pytest.raises(ValueError, match="fan_power_w"):
+            GasFurnace("Gas", autosize=False, capacity_w=10_000.0, fan_power_w=value)
+        with pytest.raises(ValueError, match="fan_power_w"):
+            ElectricFurnace(
+                "Electric", autosize=False, capacity_w=10_000.0, fan_power_w=value
+            )
+
+    def test_zero_absolute_fan_power_is_accepted(self) -> None:
+        assert (
+            GasFurnace("Gas", autosize=False, capacity_w=10_000.0, fan_power_w=0.0)
+            .fan_power_w
+            == 0.0
+        )
+        assert (
+            ElectricFurnace(
+                "Electric", autosize=False, capacity_w=10_000.0, fan_power_w=0.0
+            ).fan_power_w
+            == 0.0
+        )
 
     @pytest.mark.parametrize(
         ("factory", "autosize"),

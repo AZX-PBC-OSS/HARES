@@ -402,6 +402,13 @@ impl PyGasFurnace {
                 "GasFurnace: afue must be between 0 and 1",
             ));
         }
+        if let Some(v) = fan_power_w
+            && (!v.is_finite() || v < 0.0)
+        {
+            return Err(PyValueError::new_err(
+                "GasFurnace: fan_power_w must be finite and non-negative",
+            ));
+        }
         if let Some(v) = fan_power_w_per_m3_s
             && (!v.is_finite() || v < 0.0)
         {
@@ -2550,6 +2557,13 @@ impl PyElectricFurnace {
         {
             return Err(PyValueError::new_err(
                 "ElectricFurnace: eir must be positive and finite",
+            ));
+        }
+        if let Some(v) = fan_power_w
+            && (!v.is_finite() || v < 0.0)
+        {
+            return Err(PyValueError::new_err(
+                "ElectricFurnace: fan_power_w must be finite and non-negative",
             ));
         }
         if let Some(v) = fan_power_w_per_m3_s

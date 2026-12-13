@@ -1924,6 +1924,26 @@ fn secondary_pf_from_params(
         })
 }
 
+/// Reject negative or non-finite HPXML fan/auxiliary power inputs fail-closed,
+/// preserving `0.0` (for gravity furnaces or equipment without auxiliary draw).
+fn validate_non_negative_hpxml_power(
+    value: f64,
+    path: &'static str,
+    system_kind: &'static str,
+    system_id: &str,
+) -> std::result::Result<(), HpxmlError> {
+    if !value.is_finite() || value < 0.0 {
+        return Err(HpxmlError::InvalidField {
+            path,
+            system_kind,
+            system_id: system_id.to_string(),
+            value_received: value.to_string(),
+            reason: "must be finite and non-negative".into(),
+        });
+    }
+    Ok(())
+}
+
 /// Extract fan power from params. Preference order within this function:
 /// 1. `fan_power_w` (from HPXML `<extension>/<FanPowerWatts>`)
 /// 2. `auxiliary_power_w` (from `ElectricAuxiliaryEnergy` divided by an
@@ -1983,7 +2003,10 @@ fn furnace_fan_power_from_params(
         return match key {
             "fan_power_w_per_m3_s" => Ok((None, Some(value))),
             "fan_power_w_per_cfm" => Ok((None, Some(value / CFM_TO_M3_S))),
-            _ => Ok((Some(value), None)),
+            _ => {
+                validate_non_negative_hpxml_power(value, key, system_kind, name)?;
+                Ok((Some(value), None))
+            }
         };
     }
     Ok((None, None))
@@ -3532,6 +3555,13 @@ pub(super) fn resolve_hvac(
             params.insert("fraction_load_served".to_string(), json!(frac));
         }
         if let Some(aux_kwh) = child_f64(heating, &ELECTRIC_AUXILIARY_ENERGY)? {
+            let heating_id = element_id(heating);
+            validate_non_negative_hpxml_power(
+                aux_kwh,
+                "HeatingSystem/ElectricAuxiliaryEnergy",
+                "HeatingSystem",
+                heating_id.as_deref().unwrap_or(&name),
+            )?;
             // ElectricAuxiliaryEnergy is an annual total (kWh/year per HPXML Data
             // Dictionary v4.2).
             //
@@ -3559,6 +3589,12 @@ pub(super) fn resolve_hvac(
             } else if let Some(w) =
                 child_f64_in_system(ext, &FAN_POWER_WATTS, heating_id.as_deref())?
             {
+                validate_non_negative_hpxml_power(
+                    w,
+                    "HeatingSystem/extension/FanPowerWatts",
+                    "HeatingSystem",
+                    heating_id.as_deref().unwrap_or(&name),
+                )?;
                 params.insert("fan_power_w".to_string(), json!(w));
             }
             if let Some(v) = child_f64_in_system(ext, &AIRFLOW_DEFECT_RATIO, heating_id.as_deref())?
@@ -3783,6 +3819,12 @@ pub(super) fn resolve_hvac(
             } else if let Some(w) =
                 child_f64_in_system(ext, &FAN_POWER_WATTS, cooling_id.as_deref())?
             {
+                validate_non_negative_hpxml_power(
+                    w,
+                    "CoolingSystem/extension/FanPowerWatts",
+                    "CoolingSystem",
+                    cooling_id.as_deref().unwrap_or(&name),
+                )?;
                 params.insert("fan_power_w".to_string(), json!(w));
             }
             if let Some(v) = child_f64_in_system(ext, &AIRFLOW_DEFECT_RATIO, cooling_id.as_deref())?
@@ -4057,6 +4099,12 @@ pub(super) fn resolve_hvac(
             {
                 params.insert("fan_power_w_per_cfm".to_string(), json!(w_per_cfm));
             } else if let Some(w) = child_f64_in_system(ext, &FAN_POWER_WATTS, hp_id.as_deref())? {
+                validate_non_negative_hpxml_power(
+                    w,
+                    "HeatPump/extension/FanPowerWatts",
+                    "HeatPump",
+                    hp_id.as_deref().unwrap_or(cooler_name),
+                )?;
                 params.insert("fan_power_w".to_string(), json!(w));
             }
             if let Some(v) = child_f64_in_system(ext, &AIRFLOW_DEFECT_RATIO, hp_id.as_deref())? {

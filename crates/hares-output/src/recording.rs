@@ -2474,5 +2474,16 @@ mod tests {
             families.has_soc,
             "the storage gate reads the typed capability"
         );
+
+        // Dual-fuel backup combustion declares CoreCapabilities::FUEL while
+        // keeping primary descriptor.fuel = Electric; gas column membership
+        // follows the declared capability without disturbing primary fuel.
+        assert_eq!(eq.descriptor.fuel, FuelType::Electric);
+        eq.descriptor.core_capabilities |= CoreCapabilities::FUEL;
+        let families = EquipmentColumnFamilies::of_descriptor(&eq.descriptor);
+        assert!(
+            families.has_gas,
+            "declared FUEL capability must enable the per-equipment gas column"
+        );
     }
 }

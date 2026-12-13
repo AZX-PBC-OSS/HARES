@@ -863,10 +863,10 @@ impl Equipment for GasFurnace {
 
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
         let typed = require_typed_with_source_context::<GasFurnaceConfig>(config, "Gas Furnace")?;
+        typed.validate()?;
         self.hvac.init(config, env)?;
         self.zip = crate::config::resolve_reactive_zip(config)?;
         self.zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.zip.pf);
-        typed.validate()?;
         self.rated_capacity_w = typed.capacity_w.max(0.0);
         self.fuel_efficiency = typed.afue;
         self.fuel_type = typed.fuel_type;
@@ -3757,5 +3757,76 @@ mod tests {
             assert!(err.to_string().contains("fuel_type"), "{err}");
             assert!(err.to_string().contains(&format!("{fuel:?}")), "{err}");
         }
+    }
+
+    /// Both furnace types reject a negative absolute `fan_power_w` at init so
+    /// a malformed blower power can never remove zone heat or credit electric
+    /// consumption, while preserving `0.0` (no blower).
+    #[test]
+    fn furnaces_reject_negative_absolute_fan_power_and_preserve_zero() {
+        let test_env = env(18.0);
+
+        let neg_gas = EquipmentConfig::from_typed(
+            "GF".to_string(),
+            "Gas Furnace".to_string(),
+            GasFurnaceConfig {
+                zone_id: Some(1),
+                capacity_w: 10_000.0,
+                afue: 0.80,
+                fan_power_w: Some(-100.0),
+                ..GasFurnaceConfig::default()
+            },
+        )
+        .unwrap();
+        let mut gas_furnace = GasFurnace::new(neg_gas.clone());
+        let err = gas_furnace
+            .init(&neg_gas, &test_env)
+            .expect_err("a negative absolute fan_power_w must fail gas furnace init");
+        assert!(err.to_string().contains("fan_power_w"), "{err}");
+
+        let neg_electric = EquipmentConfig::from_typed(
+            "EF".to_string(),
+            "Electric Furnace".to_string(),
+            ElectricFurnaceConfig {
+                zone_id: Some(1),
+                capacity_w: 10_000.0,
+                eir: 1.0,
+                fan_power_w: Some(-100.0),
+                ..ElectricFurnaceConfig::default()
+            },
+        )
+        .unwrap();
+        let mut electric_furnace = ElectricFurnace::new(neg_electric.clone());
+        let err = electric_furnace
+            .init(&neg_electric, &test_env)
+            .expect_err("a negative absolute fan_power_w must fail electric furnace init");
+        assert!(err.to_string().contains("fan_power_w"), "{err}");
+
+        let zero_gas = EquipmentConfig::from_typed(
+            "GF0".to_string(),
+            "Gas Furnace".to_string(),
+            GasFurnaceConfig {
+                zone_id: Some(1),
+                capacity_w: 10_000.0,
+                afue: 0.80,
+                fan_power_w: Some(0.0),
+                ..GasFurnaceConfig::default()
+            },
+        )
+        .unwrap();
+        let mut zero_furnace = GasFurnace::new(zero_gas.clone());
+        zero_furnace
+            .init(&zero_gas, &test_env)
+            .expect("zero fan_power_w must remain valid");
+        zero_furnace.update_control(&test_env);
+        let mut ports = PortSlots {
+            thermal: vec![hares_types::ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        zero_furnace
+            .step(&test_env, Duration::from_secs(60), &mut ports)
+            .expect("zero fan_power_w furnace steps");
+        assert_eq!(ports.electrical.net_active_w(), 0.0);
+        assert!(ports.thermal[0].sensible_gain_w > 0.0);
     }
 }

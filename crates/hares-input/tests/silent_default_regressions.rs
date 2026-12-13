@@ -1563,3 +1563,71 @@ fn known_compressor_types_resolve_cleanly() {
         );
     }
 }
+
+// --- Heating FanPowerWatts and ElectricAuxiliaryEnergy validation ------------
+
+fn gas_furnace_with_aux_xml(aux_xml: &str) -> String {
+    wrap_systems(&format!(
+        r#"<Systems>
+          <HVAC>
+            <HVACPlant>
+              <HeatingSystem>
+                <SystemIdentifier id="htg1"/>
+                <HeatingSystemType><Furnace/></HeatingSystemType>
+                <HeatingSystemFuel>natural gas</HeatingSystemFuel>
+                <HeatingCapacity>40000</HeatingCapacity>
+                <AnnualHeatingEfficiency><Units>AFUE</Units><Value>0.92</Value></AnnualHeatingEfficiency>
+                {aux_xml}
+              </HeatingSystem>
+            </HVACPlant>
+          </HVAC>
+        </Systems>"#
+    ))
+}
+
+#[test]
+fn heating_negative_fan_power_watts_errors_fail_closed() {
+    let xml =
+        gas_furnace_with_aux_xml("<extension><FanPowerWatts>-100</FanPowerWatts></extension>");
+    expect_invalid_field(
+        resolve(&xml),
+        "HeatingSystem/extension/FanPowerWatts",
+        "HeatingSystem",
+        "-100",
+    );
+}
+
+#[test]
+fn heating_negative_electric_auxiliary_energy_errors_fail_closed() {
+    let xml = gas_furnace_with_aux_xml("<ElectricAuxiliaryEnergy>-2080</ElectricAuxiliaryEnergy>");
+    expect_invalid_field(
+        resolve(&xml),
+        "HeatingSystem/ElectricAuxiliaryEnergy",
+        "HeatingSystem",
+        "-2080",
+    );
+}
+
+#[test]
+fn heating_zero_fan_power_watts_and_auxiliary_energy_resolve_cleanly() {
+    let xml_fan =
+        gas_furnace_with_aux_xml("<extension><FanPowerWatts>0</FanPowerWatts></extension>");
+    let specs_fan = resolve(&xml_fan).expect("zero FanPowerWatts must resolve");
+    let cfg_fan: hares_equipment::GasFurnaceConfig = specs_fan[0]
+        .typed_config
+        .as_ref()
+        .expect("typed furnace config")
+        .typed()
+        .expect("GasFurnaceConfig");
+    assert_eq!(cfg_fan.fan_power_w, Some(0.0));
+
+    let xml_eae = gas_furnace_with_aux_xml("<ElectricAuxiliaryEnergy>0</ElectricAuxiliaryEnergy>");
+    let specs_eae = resolve(&xml_eae).expect("zero ElectricAuxiliaryEnergy must resolve");
+    let cfg_eae: hares_equipment::GasFurnaceConfig = specs_eae[0]
+        .typed_config
+        .as_ref()
+        .expect("typed furnace config")
+        .typed()
+        .expect("GasFurnaceConfig");
+    assert_eq!(cfg_eae.fan_power_w, Some(0.0));
+}

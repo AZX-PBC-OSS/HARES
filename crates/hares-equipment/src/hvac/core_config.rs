@@ -522,6 +522,18 @@ pub(super) fn validate_eir(owner: &str, eir: f64) -> crate::Result<()> {
     Ok(())
 }
 
+/// Fail-closed validation of an optional non-negative physical quantity.
+fn validate_non_negative_opt(owner: &str, field: &str, value: Option<f64>) -> crate::Result<()> {
+    if let Some(v) = value
+        && (!v.is_finite() || v < 0.0)
+    {
+        return Err(HaresError::Equipment(format!(
+            "{owner}: {field} must be finite and non-negative, got {v}"
+        )));
+    }
+    Ok(())
+}
+
 /// Fail-closed validation of a blower's specific fan power [W/(m^3/s)].
 ///
 /// Specific fan power is a non-negative physical quantity, so a non-finite or
@@ -533,14 +545,21 @@ pub(crate) fn validate_specific_fan_power(
     field: &str,
     value: Option<f64>,
 ) -> crate::Result<()> {
-    if let Some(v) = value
-        && (!v.is_finite() || v < 0.0)
-    {
-        return Err(HaresError::Equipment(format!(
-            "{owner}: {field} must be finite and non-negative, got {v}"
-        )));
-    }
-    Ok(())
+    validate_non_negative_opt(owner, field, value)
+}
+
+/// Fail-closed validation of an absolute blower or circulation-pump power [W].
+///
+/// Auxiliary fan/pump power is a non-negative physical quantity, so a
+/// non-finite or negative value is rejected while `0.0` stays valid (no
+/// blower or pump draw). `owner` names the config and `field` the key so the
+/// error identifies the offending input.
+pub(crate) fn validate_fan_power_w(
+    owner: &str,
+    field: &str,
+    value: Option<f64>,
+) -> crate::Result<()> {
+    validate_non_negative_opt(owner, field, value)
 }
 
 /// Fail-closed validation that an explicit `speed_control_mode` agrees with

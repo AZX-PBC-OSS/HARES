@@ -4327,4 +4327,83 @@ mod tests {
             assert!(err.to_string().contains(&format!("{fuel:?}")), "{err}");
         }
     }
+
+    /// Both boiler types reject a negative circulation-pump `fan_power_w` at
+    /// init so pump telemetry cannot go negative or subtract zone jacket heat,
+    /// while preserving `0.0` (no pump draw).
+    #[test]
+    fn boilers_reject_negative_pump_power_and_preserve_zero() {
+        let test_env = env(18.0);
+
+        let neg_gas = EquipmentConfig::from_typed(
+            "GB".to_string(),
+            "Gas Boiler".to_string(),
+            GasBoilerConfig {
+                zone_id: Some(1),
+                loop_id: Some(1),
+                capacity_w: 20_000.0,
+                afue: 0.80,
+                fan_power_w: Some(-150.0),
+                ..GasBoilerConfig::default()
+            },
+        )
+        .unwrap();
+        let mut gas_boiler = GasBoiler::new(neg_gas.clone());
+        let err = gas_boiler
+            .init(&neg_gas, &test_env)
+            .expect_err("a negative pump fan_power_w must fail gas boiler init");
+        assert!(err.to_string().contains("fan_power_w"), "{err}");
+
+        let neg_electric = EquipmentConfig::from_typed(
+            "EB".to_string(),
+            "Electric Boiler".to_string(),
+            ElectricBoilerConfig {
+                zone_id: Some(1),
+                loop_id: Some(1),
+                capacity_w: 20_000.0,
+                eir: 1.0,
+                fan_power_w: Some(-150.0),
+                ..ElectricBoilerConfig::default()
+            },
+        )
+        .unwrap();
+        let mut electric_boiler = ElectricBoiler::new(neg_electric.clone());
+        let err = electric_boiler
+            .init(&neg_electric, &test_env)
+            .expect_err("a negative pump fan_power_w must fail electric boiler init");
+        assert!(err.to_string().contains("fan_power_w"), "{err}");
+
+        let zero_gas = EquipmentConfig::from_typed(
+            "GB0".to_string(),
+            "Gas Boiler".to_string(),
+            GasBoilerConfig {
+                zone_id: Some(1),
+                loop_id: Some(1),
+                capacity_w: 20_000.0,
+                afue: 0.80,
+                fan_power_w: Some(0.0),
+                ..GasBoilerConfig::default()
+            },
+        )
+        .unwrap();
+        let mut zero_boiler = GasBoiler::new(zero_gas.clone());
+        zero_boiler
+            .init(&zero_gas, &test_env)
+            .expect("zero pump fan_power_w must remain valid");
+        zero_boiler.update_control(&test_env);
+        let mut ports = PortSlots {
+            thermal: vec![hares_types::ThermalAccumulator::new(ZoneId(1))],
+            fluid: vec![hares_types::FluidAccumulator::new(
+                LoopId(1),
+                FluidType::Water,
+            )],
+            ..PortSlots::default()
+        };
+        zero_boiler
+            .step(&test_env, Duration::from_secs(60), &mut ports)
+            .expect("zero pump gas boiler steps");
+        assert_eq!(zero_boiler.telemetry().get(tk::ELECTRIC_KW).unwrap(), 0.0);
+        assert!(zero_boiler.telemetry().get(tk::JACKET_LOSS_W).unwrap() > 0.0);
+        assert_eq!(ports.electrical.net_active_w(), 0.0);
+    }
 }

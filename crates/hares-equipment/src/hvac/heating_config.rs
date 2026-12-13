@@ -10,6 +10,7 @@ use super::core_config::LOAD_FRACTION_BOUNDS;
 use super::core_config::default_one;
 use super::core_config::equipment_type_name;
 use super::core_config::validate_eir;
+use super::core_config::validate_fan_power_w;
 use super::core_config::validate_load_fraction;
 use super::core_config::validate_specific_fan_power;
 
@@ -128,6 +129,7 @@ impl GasFurnaceConfig {
             "fraction_load_served",
             self.fraction_load_served,
         )?;
+        validate_fan_power_w("GasFurnaceConfig", "fan_power_w", self.fan_power_w)?;
         validate_specific_fan_power(
             "GasFurnaceConfig",
             "fan_power_w_per_m3_s",
@@ -204,6 +206,7 @@ impl ElectricFurnaceConfig {
     /// override is refused (an electric furnace has no circulation pump).
     pub fn validate(&self) -> crate::Result<()> {
         validate_eir("ElectricFurnaceConfig", self.eir)?;
+        validate_fan_power_w("ElectricFurnaceConfig", "fan_power_w", self.fan_power_w)?;
         validate_specific_fan_power(
             "ElectricFurnaceConfig",
             "fan_power_w_per_m3_s",
@@ -363,6 +366,7 @@ impl GasBoilerConfig {
             "fraction_load_served",
             self.fraction_load_served,
         )?;
+        validate_fan_power_w("GasBoilerConfig", "fan_power_w", self.fan_power_w)?;
         Ok(())
     }
 }
@@ -446,6 +450,7 @@ impl ElectricBoilerConfig {
     /// and a `fan` override is refused (an electric boiler has no blower fan).
     pub fn validate(&self) -> crate::Result<()> {
         validate_eir("ElectricBoilerConfig", self.eir)?;
+        validate_fan_power_w("ElectricBoilerConfig", "fan_power_w", self.fan_power_w)?;
         if let Some(pf) = &self.secondary_pf {
             pf.validate_pump_only("ElectricBoilerConfig")?;
         }
@@ -1830,6 +1835,119 @@ mod tests {
                 err.to_string().contains("fan_power_w_per_m3_s"),
                 "the error names the field: {err}"
             );
+        }
+    }
+
+    /// All four heating configs carrying an absolute `fan_power_w` accept
+    /// absent, zero, and positive values (preserving `0.0` for no blower/pump)
+    /// and reject negative or non-finite values fail-closed, naming the field.
+    #[test]
+    fn heating_configs_validate_absolute_fan_power() {
+        use hares_types::HaresError;
+
+        for value in [None, Some(0.0), Some(0.5), Some(350.0)] {
+            GasFurnaceConfig {
+                capacity_w: 10_000.0,
+                afue: 0.80,
+                fan_power_w: value,
+                ..GasFurnaceConfig::default()
+            }
+            .validate()
+            .unwrap_or_else(|e| {
+                panic!("GasFurnaceConfig fan_power_w {value:?} must be valid: {e}")
+            });
+            ElectricFurnaceConfig {
+                capacity_w: 10_000.0,
+                eir: 1.0,
+                fan_power_w: value,
+                ..ElectricFurnaceConfig::default()
+            }
+            .validate()
+            .unwrap_or_else(|e| {
+                panic!("ElectricFurnaceConfig fan_power_w {value:?} must be valid: {e}")
+            });
+            GasBoilerConfig {
+                capacity_w: 20_000.0,
+                afue: 0.80,
+                fan_power_w: value,
+                ..GasBoilerConfig::default()
+            }
+            .validate()
+            .unwrap_or_else(|e| panic!("GasBoilerConfig fan_power_w {value:?} must be valid: {e}"));
+            ElectricBoilerConfig {
+                capacity_w: 20_000.0,
+                eir: 1.0,
+                fan_power_w: value,
+                ..ElectricBoilerConfig::default()
+            }
+            .validate()
+            .unwrap_or_else(|e| {
+                panic!("ElectricBoilerConfig fan_power_w {value:?} must be valid: {e}")
+            });
+        }
+
+        for value in [
+            Some(-0.1),
+            Some(-150.0),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+        ] {
+            for (label, res) in [
+                (
+                    "GasFurnaceConfig",
+                    GasFurnaceConfig {
+                        capacity_w: 10_000.0,
+                        afue: 0.80,
+                        fan_power_w: value,
+                        ..GasFurnaceConfig::default()
+                    }
+                    .validate(),
+                ),
+                (
+                    "ElectricFurnaceConfig",
+                    ElectricFurnaceConfig {
+                        capacity_w: 10_000.0,
+                        eir: 1.0,
+                        fan_power_w: value,
+                        ..ElectricFurnaceConfig::default()
+                    }
+                    .validate(),
+                ),
+                (
+                    "GasBoilerConfig",
+                    GasBoilerConfig {
+                        capacity_w: 20_000.0,
+                        afue: 0.80,
+                        fan_power_w: value,
+                        ..GasBoilerConfig::default()
+                    }
+                    .validate(),
+                ),
+                (
+                    "ElectricBoilerConfig",
+                    ElectricBoilerConfig {
+                        capacity_w: 20_000.0,
+                        eir: 1.0,
+                        fan_power_w: value,
+                        ..ElectricBoilerConfig::default()
+                    }
+                    .validate(),
+                ),
+            ] {
+                let err = res.expect_err(&format!(
+                    "an invalid {label} fan_power_w={value:?} must be rejected"
+                ));
+                assert!(matches!(err, HaresError::Equipment(_)), "{label}: {err}");
+                assert!(
+                    err.to_string().contains("fan_power_w"),
+                    "{label}: the error names the field: {err}"
+                );
+                assert!(
+                    err.to_string().contains(label),
+                    "{label}: the error names the config: {err}"
+                );
+            }
         }
     }
 

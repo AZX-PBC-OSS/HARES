@@ -299,7 +299,7 @@ All typed HVAC equipment is covered by the class-defaults table in [power-factor
 
 - Single-stage rated capacity
 - Gas: `thermal_output = fuel_input * AFUE` (flue losses implicit in AFUE)
-- Electric: `thermal_output = electrical_input * efficiency`
+- Electric: `thermal_output = electrical_input / eir`
 - Fan power from `<FanPowerWattsPerCFM>` (converted to the SI
   `fan_power_w_per_m3_s` field), then `<FanPowerWatts>`, then the average
   watts from `<ElectricAuxiliaryEnergy>` over 2080 h, then the

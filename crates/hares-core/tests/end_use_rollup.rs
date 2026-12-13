@@ -272,6 +272,145 @@ fn non_gas_combustion_furnace_closes_step_and_frame_gas_totals() {
     }
 }
 
+/// A dual-fuel heat pump keeps `FuelType::Electric` on its primary descriptor
+/// (so ZIP and end-use classification stay electric) while declaring
+/// `CoreCapabilities::FUEL` for its combustion backup. Both gas and non-gas
+/// combustion backups must emit a per-equipment gas column and reconcile
+/// exactly with `Total Gas Power (therms/hour)` on every row.
+#[test]
+fn dual_fuel_heat_pump_backup_reconciles_step_and_frame_gas_totals() {
+    for (fuel_label, expected_fuel) in [
+        ("Gas", hares_types::FuelType::Gas),
+        ("Propane", hares_types::FuelType::Propane),
+    ] {
+        let config = DwellingConfig {
+            hpxml: InputSource::Path(
+                project_root().join("tests/fixtures/parity/cz4a_ashp_hpwh/building.xml"),
+            ),
+            schedule: Some(InputSource::Path(
+                project_root().join("data/examples/BEopt_example_schedule.csv"),
+            )),
+            weather: WeatherInput::Path(
+                project_root().join("tests/fixtures/weather/test_location.epw"),
+            ),
+            defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
+            settings: DwellingSettings::new(
+                hares_input::SimulationConfig::from_toml(
+                    "start_time = \"2023-01-01T00:00:00-07:00\"\n\
+                     duration = 86400\n\
+                     time_res = 3600\n\
+                     warmup = \"disabled\"\n\
+                     output_chunk_size = 64\n\
+                     \n\
+                     [[reports]]\n\
+                     name = \"frame\"\n\
+                     selection = { verbosity = 8 }\n\
+                     destination = \"memory\"\n",
+                )
+                .expect("the dual-fuel config parses"),
+                Some(serde_json::json!({
+                    "ASHP Heater": {
+                        "backup_fuel": fuel_label,
+                        "hp_lockout_temp_c": 15.0,
+                        "er_lockout_temp_c": 20.0
+                    }
+                })),
+                100,
+                None,
+            ),
+        };
+        let mut dwelling = Dwelling::from_config(config)
+            .unwrap_or_else(|err| panic!("assemble dual-fuel ({fuel_label}): {err}"));
+
+        let heater_desc = dwelling
+            .equipment()
+            .iter()
+            .find(|eq| eq.descriptor().name == "ASHP Heater")
+            .expect("ASHP Heater must be present")
+            .descriptor();
+        assert_eq!(
+            heater_desc.fuel,
+            hares_types::FuelType::Electric,
+            "{fuel_label}: dual-fuel heat pump must keep primary Electric descriptor fuel"
+        );
+        assert!(
+            heater_desc
+                .core_capabilities
+                .contains(hares_types::CoreCapabilities::FUEL),
+            "{fuel_label}: dual-fuel heat pump must declare CoreCapabilities::FUEL"
+        );
+
+        let mut saw_backup_fuel = false;
+        for _ in 0..24 {
+            let step = dwelling.step().expect("the dual-fuel dwelling steps");
+            let heater_fuel_w = dwelling
+                .equipment()
+                .iter()
+                .find(|eq| eq.descriptor().name == "ASHP Heater")
+                .and_then(|eq| eq.core_output().flows.fuel_w)
+                .map_or(0.0, |fuel| {
+                    assert_eq!(fuel.fuel_type, expected_fuel);
+                    fuel.consumption_w
+                });
+            let equipment_fuel_w: f64 = dwelling
+                .equipment()
+                .iter()
+                .map(|eq| {
+                    eq.core_output()
+                        .flows
+                        .fuel_w
+                        .map_or(0.0, |fuel| fuel.consumption_w)
+                })
+                .sum();
+            assert!(
+                (step.gas_power_w - equipment_fuel_w).abs() < 1e-9,
+                "{fuel_label}: step total gas {} W must equal equipment fuel sum {equipment_fuel_w} W",
+                step.gas_power_w
+            );
+            if heater_fuel_w > 0.0 {
+                saw_backup_fuel = true;
+            }
+        }
+        assert!(
+            saw_backup_fuel,
+            "{fuel_label}: winter lockout must fire the dual-fuel combustion backup"
+        );
+
+        let result = dwelling.finish().expect("the dual-fuel run finishes");
+        let columns = report_columns(&result);
+        let total_name = "Total Gas Power (therms/hour)";
+        let heater_col_name = "ASHP Heater Gas Power (therms/hour)";
+        let total = columns
+            .iter()
+            .find(|(name, _)| name == total_name)
+            .expect("the frame carries the total gas meter")
+            .1
+            .as_slice();
+        let heater_gas = columns
+            .iter()
+            .find(|(name, _)| name == heater_col_name)
+            .unwrap_or_else(|| panic!("{fuel_label}: frame must emit '{heater_col_name}'"))
+            .1
+            .as_slice();
+        assert!(
+            heater_gas.iter().any(|value| *value > 0.0),
+            "{fuel_label}: '{heater_col_name}' must carry nonzero backup fuel draw"
+        );
+        let instance_columns: Vec<&[f64]> = columns
+            .iter()
+            .filter(|(name, _)| name.ends_with(" Gas Power (therms/hour)") && name != total_name)
+            .map(|(_, values)| values.as_slice())
+            .collect();
+        for (row, actual) in total.iter().copied().enumerate() {
+            let expected: f64 = instance_columns.iter().map(|values| values[row]).sum();
+            assert!(
+                (actual - expected).abs() < 1e-9 + 1e-9 * expected.abs(),
+                "{fuel_label} row {row}: total gas {actual} must equal equipment gas sum {expected}"
+            );
+        }
+    }
+}
+
 /// The hybrid battery override: a DC array that attaches to the sample's
 /// roof under self-consumption control.
 fn hybrid_battery_override() -> serde_json::Value {
