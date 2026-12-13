@@ -335,7 +335,7 @@ graph LR
 
 ### Circulation Pump
 
-Both boilers model a hydronic circulation-pump electric draw from the shared `fan_power_w` config field (0 W when unspecified; HPXML `<extension>/<FanPowerWatts>`). The pump is contactor-switched: rated draw whenever the boiler delivers heat, not modulated by PLR.
+Both boilers model a hydronic circulation-pump electric draw from the shared `fan_power_w` config field (0 W when unspecified; HPXML `<extension>/<FanPowerWatts>`). The pump runs whenever the boiler delivers heat, scaled by the step's duty cycle (the electric boiler's `duty`, the gas boiler's `plr`): full rated draw while firing in discrete cycling, a proportional share in continuous mode.
 
 ### Port Interactions
 

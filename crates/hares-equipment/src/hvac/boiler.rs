@@ -452,6 +452,16 @@ impl Equipment for ElectricBoiler {
             return Err(err);
         }
         let duty = self.hvac.runtime.duty_cycle.clamp(0.0, 1.0);
+        // Fine-step control modulates heat with a fractional duty, but the
+        // circulation pump remains contactor-switched for any nonzero call.
+        let pump_duty = if dt
+            < Duration::from_secs(super::hvac_core::IDEAL_CAPACITY_TIME_RES_THRESHOLD_S as u64)
+            && duty > 0.0
+        {
+            1.0
+        } else {
+            duty
+        };
         let sf = self.hvac.config.space_fraction;
         // The declared deep-sag response (docs/PHYSICS_DECISIONS.md, the
         // deep-sag entry): the resistive element's draw and its delivered
@@ -476,7 +486,7 @@ impl Equipment for ElectricBoiler {
         // by it and answers the assembled response, the scaled sum over it.
         let element_nominal_w = self.rated_capacity_w * duty * sf * self.eir;
         let pump_nominal_w = if self.rated_capacity_w * duty * sf > 0.0 {
-            self.pump_w * sf
+            self.pump_w * pump_duty * sf
         } else {
             0.0
         };
@@ -484,11 +494,11 @@ impl Equipment for ElectricBoiler {
         let last_nominal_draw_w = (nominal_component_w > 0.0).then_some(nominal_component_w);
         let thermal_output_w = self.rated_capacity_w * duty * sf * element_multiplier;
         let element_w = thermal_output_w * self.eir;
-        // Circulation pump runs whenever the boiler delivers heat (same
-        // modeling as the gas boiler: contactor-switched, rated draw, not
-        // modulated by PLR).
+        // Circulation pump runs whenever the boiler delivers heat: rated
+        // draw for a discrete call, the duty-cycle share in continuous mode.
+        // The pump-motor row's voltage response multiplies that nominal draw.
         let pump_w = if thermal_output_w > 0.0 {
-            self.pump_w * sf * pump_multiplier
+            pump_nominal_w * pump_multiplier
         } else {
             0.0
         };
@@ -1103,6 +1113,16 @@ impl Equipment for GasBoiler {
             return Err(err);
         }
         let plr = self.hvac.runtime.duty_cycle.clamp(0.0, 1.0);
+        // Fine-step control modulates heat with a fractional PLR, but the
+        // circulation pump remains contactor-switched for any nonzero call.
+        let pump_plr = if dt
+            < Duration::from_secs(super::hvac_core::IDEAL_CAPACITY_TIME_RES_THRESHOLD_S as u64)
+            && plr > 0.0
+        {
+            1.0
+        } else {
+            plr
+        };
         let sf = self.hvac.config.space_fraction;
         let thermal_output_w = self.rated_capacity_w * plr * sf;
         let loop_id = bound_loop_id(self.loop_id, "Gas Boiler", &self.descriptor.name)?;
@@ -1165,8 +1185,10 @@ impl Equipment for GasBoiler {
         // unit row (the pump-motor row) at the ACTUAL bus voltage. The
         // fuel-side heat is voltage invariant.
         let bus_voltage_pu = env.grid.bus_voltage_pu(self.electrical_bus_id());
+        // The pump draws its rated power for a discrete call and its PLR
+        // share in continuous mode; voltage response multiplies that draw.
         let electric_w = if thermal_output_w > 0.0 {
-            self.pump_w * sf * self.zip.deep_sag_real_multiplier(bus_voltage_pu)
+            self.pump_w * pump_plr * sf * self.zip.deep_sag_real_multiplier(bus_voltage_pu)
         } else {
             0.0
         };
@@ -1789,10 +1811,10 @@ mod tests {
     use chrono::{Duration as ChronoDuration, FixedOffset, TimeZone};
     use hares_physics::constants::cp_j_kg_k;
     use hares_types::{
-        ControlSignal, CoreCapabilities, DRLevel, DomainUpdate, EnvironmentState, ExecutionStage,
-        FLUID, FluidDomainPayload, FluidLoopState, FluidType, FuelType, GridState, LoopId,
-        OperatingMode, PortSlots, ThermalAccumulator, WeatherState, ZoneId, ZoneState,
-        telemetry_keys as tk,
+        BusId, ControlSignal, CoreCapabilities, DRLevel, DomainUpdate, EnvironmentState,
+        ExecutionStage, FLUID, FluidDomainPayload, FluidLoopState, FluidType, FuelType, GridState,
+        LoopId, OperatingMode, PortSlots, SubBusGridState, ThermalAccumulator, WeatherState,
+        ZoneId, ZoneState, telemetry_keys as tk,
     };
 
     use super::{
@@ -3609,6 +3631,415 @@ mod tests {
         assert_eq!(off_ports.electrical.load_power_w, 0.0);
         assert_eq!(eq.telemetry().get(tk::PUMP_POWER_KW), Some(0.0));
         assert_eq!(off_ports.electrical.reactive_power_var, 0.0);
+    }
+
+    /// A fired gas boiler (20 kW, AFUE 0.8, 150 W pump) stepped once in
+    /// discrete cycling (1 min steps), its duty driven by the thermostat
+    /// FSM through `update_control`: returns the electric draw and the
+    /// electrical port's reactive power [W / var].
+    fn stepped_discrete_gas_boiler(env: &EnvironmentState) -> (f64, f64) {
+        let cfg = gb_config_with_fraction(20_000.0, 0.8, None, Some(150.0));
+        let mut eq = GasBoiler::new(cfg.clone());
+        eq.init(&cfg, env).unwrap();
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.update_control(env);
+        eq.step(env, Duration::from_secs(60), &mut ports).unwrap();
+        (
+            eq.telemetry().get(tk::ELECTRIC_KW).unwrap(),
+            ports.electrical.reactive_power_var,
+        )
+    }
+
+    struct ElectricBoilerStep {
+        pump_w: f64,
+        total_w: f64,
+        reactive_var: f64,
+        unserved_w: f64,
+        nominal_w: Option<f64>,
+    }
+
+    /// A fired electric boiler (8 kW element, 200 W pump, eir 1.0) on
+    /// `bus`, stepped once at the continuous-mode boundary (300 s).
+    fn stepped_electric_boiler(
+        env: &EnvironmentState,
+        bus: BusId,
+        duty: f64,
+    ) -> ElectricBoilerStep {
+        let mut step_env = env.clone();
+        step_env.time_res = ChronoDuration::seconds(300);
+        let mut cfg = eb_config_with_fraction(8_000.0, 1.0, None, Some(200.0));
+        cfg.electrical_bus_id = bus;
+        let mut eq = ElectricBoiler::new(cfg.clone());
+        eq.init(&cfg, &step_env).unwrap();
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.hvac.runtime.duty_cycle = duty;
+        eq.step(&step_env, Duration::from_secs(300), &mut ports)
+            .unwrap();
+        let electrical = ports.electrical_on_bus(bus).unwrap();
+        ElectricBoilerStep {
+            pump_w: eq.telemetry().get(tk::PUMP_POWER_KW).unwrap(),
+            total_w: electrical.net_active_w(),
+            reactive_var: electrical.reactive_power_var,
+            unserved_w: electrical.switchover_unserved_w,
+            nominal_w: eq.nominal_electric_draw_w(),
+        }
+    }
+
+    struct GasBoilerStep {
+        electric_w: f64,
+        reactive_var: f64,
+        jacket_w: f64,
+        fuel_w: f64,
+        thermal_w: f64,
+        unserved_w: f64,
+    }
+
+    /// A fired gas boiler (20 kW, AFUE 0.8, 150 W pump) on `bus`, stepped
+    /// once at the continuous-mode boundary (300 s).
+    fn stepped_gas_boiler(env: &EnvironmentState, bus: BusId, plr: f64) -> GasBoilerStep {
+        let mut step_env = env.clone();
+        step_env.time_res = ChronoDuration::seconds(300);
+        let mut cfg = gb_config_with_fraction(20_000.0, 0.8, None, Some(150.0));
+        cfg.electrical_bus_id = bus;
+        let mut eq = GasBoiler::new(cfg.clone());
+        eq.init(&cfg, &step_env).unwrap();
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.hvac.runtime.duty_cycle = plr;
+        eq.step(&step_env, Duration::from_secs(300), &mut ports)
+            .unwrap();
+        let t = eq.telemetry();
+        let electrical = ports.electrical_on_bus(bus).unwrap();
+        GasBoilerStep {
+            electric_w: t.get(tk::ELECTRIC_KW).unwrap(),
+            reactive_var: electrical.reactive_power_var,
+            jacket_w: t.get(tk::JACKET_LOSS_W).unwrap(),
+            fuel_w: t.get(tk::FUEL_INPUT_W).unwrap(),
+            thermal_w: t.get(tk::THERMAL_OUTPUT_W).unwrap(),
+            unserved_w: electrical.switchover_unserved_w,
+        }
+    }
+
+    /// In continuous mode the electric boiler's circulation pump scales
+    /// linearly with duty: pump draw, reactive power, and the total
+    /// electrical draw are the duty share of the full-capacity values,
+    /// and an idle step draws nothing.
+    #[test]
+    fn electric_boiler_pump_scales_linearly_with_duty() {
+        const CAPACITY_W: f64 = 8_000.0;
+        const PUMP_W: f64 = 200.0;
+        let env = env(18.0);
+
+        let full = stepped_electric_boiler(&env, BusId::MAIN, 1.0);
+        assert!(
+            (full.pump_w - PUMP_W).abs() < 1e-9,
+            "full duty draws the rated pump: {} vs {PUMP_W}",
+            full.pump_w
+        );
+
+        let quarter = stepped_electric_boiler(&env, BusId::MAIN, 0.25);
+        assert!(
+            (quarter.pump_w - 0.25 * PUMP_W).abs() < 1e-9,
+            "the pump draw must scale with duty: {} vs {}",
+            quarter.pump_w,
+            0.25 * PUMP_W
+        );
+        assert!(
+            (quarter.total_w - (0.25 * CAPACITY_W + quarter.pump_w)).abs() < 1e-9,
+            "the total draw is the duty-scaled element plus the duty-scaled pump: \
+             {} vs {}",
+            quarter.total_w,
+            0.25 * CAPACITY_W + quarter.pump_w
+        );
+        let expected_q = quarter.pump_w * 0.84_f64.acos().tan();
+        assert!(
+            (quarter.reactive_var - expected_q).abs() < 1e-9,
+            "reactive power must ride the duty-scaled pump: {} vs {expected_q}",
+            quarter.reactive_var
+        );
+        assert!(
+            (quarter.nominal_w.unwrap() - 0.25 * (CAPACITY_W + PUMP_W)).abs() < 1e-9,
+            "the nominal component weight must scale with duty exactly once"
+        );
+
+        let off = stepped_electric_boiler(&env, BusId::MAIN, 0.0);
+        assert_eq!(off.pump_w, 0.0, "an idle step draws no pump power");
+        assert_eq!(off.total_w, 0.0);
+        assert_eq!(off.reactive_var, 0.0);
+        assert_eq!(off.nominal_w, None);
+    }
+
+    /// Duty, the pump-motor row's sub-nominal voltage response, and the
+    /// bus's energized fraction each scale the electric boiler's pump
+    /// exactly once: the draw is linear in duty and availability at a
+    /// fixed voltage, and a sagged bus strictly reduces it. The boiler
+    /// sits on a declared sub-bus following the main bus, the multi-bus
+    /// shape production steps.
+    #[test]
+    fn electric_boiler_pump_composes_duty_voltage_and_availability_exactly_once() {
+        let mut nominal_env = env(18.0);
+        nominal_env.grid.sub_buses = vec![SubBusGridState::new(BusId(1))];
+
+        let mut sagged_env = nominal_env.clone();
+        sagged_env.grid.voltage_pu = 0.9;
+
+        // An immediate island transfer energizes the bus for a quarter of
+        // the outage's first step at the same 0.9 pu voltage.
+        let mut partial_sagged_env = sagged_env.clone();
+        partial_sagged_env.grid.voltage_pu = 0.0;
+        partial_sagged_env.grid.island_bus_voltage_pu = Some(0.9);
+        partial_sagged_env.grid.main_energized_fraction = 0.25;
+
+        let nominal_full = stepped_electric_boiler(&nominal_env, BusId(1), 1.0);
+        let nominal_half = stepped_electric_boiler(&nominal_env, BusId(1), 0.5);
+        let sagged_full = stepped_electric_boiler(&sagged_env, BusId(1), 1.0);
+        let sagged_half = stepped_electric_boiler(&sagged_env, BusId(1), 0.5);
+        let partial = stepped_electric_boiler(&partial_sagged_env, BusId(1), 0.5);
+
+        assert!(
+            (nominal_half.pump_w - 0.5 * nominal_full.pump_w).abs() < 1e-9,
+            "duty scales the pump exactly once at nominal voltage"
+        );
+        assert!(
+            (nominal_half.nominal_w.unwrap() - 0.5 * nominal_full.nominal_w.unwrap()).abs() < 1e-9,
+            "duty scales the nominal component weight exactly once"
+        );
+        assert!(
+            (sagged_half.pump_w - 0.5 * sagged_full.pump_w).abs() < 1e-9,
+            "duty scales the pump exactly once on a sagged bus"
+        );
+        assert!(
+            (sagged_half.reactive_var - 0.5 * sagged_full.reactive_var).abs() < 1e-9,
+            "duty scales reactive power exactly once on a sagged bus"
+        );
+        assert!(
+            sagged_full.pump_w < nominal_full.pump_w,
+            "the deep-sag row must reduce the pump motor's draw: \
+             {} vs {}",
+            sagged_full.pump_w,
+            nominal_full.pump_w
+        );
+        assert!(
+            (partial.pump_w - 0.25 * sagged_half.pump_w).abs() < 1e-9,
+            "the energized fraction scales the pump exactly once: {} vs {}",
+            partial.pump_w,
+            0.25 * sagged_half.pump_w
+        );
+        assert!(
+            (partial.reactive_var - 0.25 * sagged_half.reactive_var).abs() < 1e-9,
+            "the energized fraction scales reactive power exactly once"
+        );
+        assert!(
+            (partial.unserved_w - (sagged_half.total_w - partial.total_w)).abs() < 1e-9,
+            "served and unserved active power partition the same duty- and voltage-scaled draw"
+        );
+        assert_eq!(
+            partial.nominal_w, sagged_half.nominal_w,
+            "availability must not rescale the nominal component weight"
+        );
+    }
+
+    /// In continuous mode the gas boiler's circulation pump scales
+    /// linearly with PLR: active draw, reactive power, and the jacket
+    /// loss (which absorbs the pump's electric dissipation) are the PLR
+    /// share of the full values, and an idle step loses nothing.
+    #[test]
+    fn gas_boiler_pump_scales_linearly_with_plr() {
+        const PUMP_W: f64 = 150.0;
+        let env = env(18.0);
+
+        let full = stepped_gas_boiler(&env, BusId::MAIN, 1.0);
+        assert!(
+            (full.electric_w - PUMP_W).abs() < 1e-9,
+            "full PLR draws the rated pump: {} vs {PUMP_W}",
+            full.electric_w
+        );
+
+        let quarter = stepped_gas_boiler(&env, BusId::MAIN, 0.25);
+        assert!(
+            (quarter.electric_w - 0.25 * PUMP_W).abs() < 1e-9,
+            "the pump draw must scale with PLR: {} vs {}",
+            quarter.electric_w,
+            0.25 * PUMP_W
+        );
+        let expected_q = quarter.electric_w * 0.84_f64.acos().tan();
+        assert!(
+            (quarter.reactive_var - expected_q).abs() < 1e-9,
+            "reactive power must ride the PLR-scaled pump: {} vs {expected_q}",
+            quarter.reactive_var
+        );
+        let expected_jacket = (quarter.fuel_w - quarter.thermal_w)
+            * (1.0 - DEFAULT_GAS_BOILER_FLUE_LOSS_FRACTION)
+            + quarter.electric_w;
+        assert!(
+            (quarter.jacket_w - expected_jacket).abs() < 1e-9,
+            "the jacket loss must carry the PLR-scaled pump draw: {} vs {expected_jacket}",
+            quarter.jacket_w
+        );
+
+        let off = stepped_gas_boiler(&env, BusId::MAIN, 0.0);
+        assert_eq!(off.electric_w, 0.0, "an idle step draws no pump power");
+        assert_eq!(off.reactive_var, 0.0);
+        assert_eq!(off.jacket_w, 0.0);
+    }
+
+    /// PLR, the pump-motor row's sub-nominal voltage response, and the
+    /// bus's energized fraction each scale the gas boiler's pump exactly
+    /// once, and the jacket loss rides the served pump draw.
+    #[test]
+    fn gas_boiler_pump_composes_plr_voltage_and_availability_exactly_once() {
+        let mut nominal_env = env(18.0);
+        nominal_env.grid.sub_buses = vec![SubBusGridState::new(BusId(1))];
+
+        let mut sagged_env = nominal_env.clone();
+        sagged_env.grid.voltage_pu = 0.9;
+
+        // The same immediate-transfer shape at 0.9 pu island voltage.
+        let mut partial_sagged_env = sagged_env.clone();
+        partial_sagged_env.grid.voltage_pu = 0.0;
+        partial_sagged_env.grid.island_bus_voltage_pu = Some(0.9);
+        partial_sagged_env.grid.main_energized_fraction = 0.25;
+
+        let nominal_full = stepped_gas_boiler(&nominal_env, BusId(1), 1.0);
+        let nominal_half = stepped_gas_boiler(&nominal_env, BusId(1), 0.5);
+        let sagged_full = stepped_gas_boiler(&sagged_env, BusId(1), 1.0);
+        let sagged_half = stepped_gas_boiler(&sagged_env, BusId(1), 0.5);
+        let partial = stepped_gas_boiler(&partial_sagged_env, BusId(1), 0.5);
+
+        assert!(
+            (nominal_half.electric_w - 0.5 * nominal_full.electric_w).abs() < 1e-9,
+            "PLR scales the pump exactly once at nominal voltage"
+        );
+        assert!(
+            (sagged_half.electric_w - 0.5 * sagged_full.electric_w).abs() < 1e-9,
+            "PLR scales the pump exactly once on a sagged bus: {} vs {} (full {})",
+            sagged_half.electric_w,
+            0.5 * sagged_full.electric_w,
+            sagged_full.electric_w
+        );
+        assert!(
+            (sagged_half.reactive_var - 0.5 * sagged_full.reactive_var).abs() < 1e-9,
+            "PLR scales reactive power exactly once on a sagged bus"
+        );
+        assert!(
+            sagged_full.electric_w < nominal_full.electric_w,
+            "the deep-sag row must reduce the pump motor's draw: {} vs {}",
+            sagged_full.electric_w,
+            nominal_full.electric_w
+        );
+        assert!(
+            (partial.electric_w - 0.25 * sagged_half.electric_w).abs() < 1e-9,
+            "the energized fraction scales the pump exactly once: {} vs {}",
+            partial.electric_w,
+            0.25 * sagged_half.electric_w
+        );
+        assert!(
+            (partial.reactive_var - 0.25 * sagged_half.reactive_var).abs() < 1e-9,
+            "the energized fraction scales reactive power exactly once"
+        );
+        assert!(
+            (partial.unserved_w - (sagged_half.electric_w - partial.electric_w)).abs() < 1e-9,
+            "served and unserved active power partition the same PLR- and voltage-scaled draw: \
+             unserved {} W, full {} W, served {} W",
+            partial.unserved_w,
+            sagged_half.electric_w,
+            partial.electric_w
+        );
+        let expected_jacket = (partial.fuel_w - partial.thermal_w)
+            * (1.0 - DEFAULT_GAS_BOILER_FLUE_LOSS_FRACTION)
+            + partial.electric_w;
+        assert!(
+            (partial.jacket_w - expected_jacket).abs() < 1e-9,
+            "the jacket loss must carry the served pump draw: {} vs {expected_jacket}",
+            partial.jacket_w
+        );
+    }
+
+    /// A fractional call within the thermostat's heating band still runs
+    /// the electric boiler's contactor-switched pump at rated draw for the
+    /// discrete step; only the element's delivered heat is modulated.
+    #[test]
+    fn electric_boiler_pump_is_full_on_during_fractional_discrete_cycling() {
+        const CAPACITY_W: f64 = 8_000.0;
+        const PUMP_W: f64 = 200.0;
+        let cfg = eb_config_with_fraction(CAPACITY_W, 1.0, None, Some(PUMP_W));
+        let cold_env = env(18.0);
+        let mut eq = ElectricBoiler::new(cfg.clone());
+        eq.init(&cfg, &cold_env).unwrap();
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.update_control(&cold_env);
+        eq.step(&cold_env, Duration::from_secs(60), &mut ports)
+            .unwrap();
+
+        let mut part_load_env = env(19.5);
+        part_load_env.current_time += ChronoDuration::minutes(1);
+        ports.zero();
+        assert_eq!(eq.update_control(&part_load_env), OperatingMode::Heating);
+        eq.step(&part_load_env, Duration::from_secs(60), &mut ports)
+            .unwrap();
+
+        let thermal_w = eq.telemetry().get(tk::THERMAL_OUTPUT_W).unwrap();
+        assert!(
+            thermal_w > 0.0 && thermal_w < CAPACITY_W,
+            "the fixture must exercise a fractional discrete heating call, got {thermal_w} W"
+        );
+        assert_eq!(eq.telemetry().get(tk::PUMP_POWER_KW), Some(PUMP_W));
+        let expected_q = PUMP_W * 0.84_f64.acos().tan();
+        assert!((ports.electrical.reactive_power_var - expected_q).abs() < 1e-9);
+    }
+
+    /// A fractional call within the thermostat's heating band still runs
+    /// the gas boiler's contactor-switched pump at rated draw for the
+    /// discrete step; only the burner's delivered heat is modulated.
+    #[test]
+    fn gas_boiler_pump_is_full_on_during_fractional_discrete_cycling() {
+        const CAPACITY_W: f64 = 20_000.0;
+        const PUMP_W: f64 = 150.0;
+        let cfg = gb_config_with_fraction(CAPACITY_W, 0.8, None, Some(PUMP_W));
+        let cold_env = env(18.0);
+        let mut eq = GasBoiler::new(cfg.clone());
+        eq.init(&cfg, &cold_env).unwrap();
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.update_control(&cold_env);
+        eq.step(&cold_env, Duration::from_secs(60), &mut ports)
+            .unwrap();
+
+        let mut part_load_env = env(19.5);
+        part_load_env.current_time += ChronoDuration::minutes(1);
+        ports.zero();
+        assert_eq!(eq.update_control(&part_load_env), OperatingMode::Heating);
+        eq.step(&part_load_env, Duration::from_secs(60), &mut ports)
+            .unwrap();
+
+        let thermal_w = eq.telemetry().get(tk::THERMAL_OUTPUT_W).unwrap();
+        assert!(
+            thermal_w > 0.0 && thermal_w < CAPACITY_W,
+            "the fixture must exercise a fractional discrete heating call, got {thermal_w} W"
+        );
+        assert_eq!(eq.telemetry().get(tk::ELECTRIC_KW), Some(PUMP_W));
+        let expected_q = PUMP_W * 0.84_f64.acos().tan();
+        assert!((ports.electrical.reactive_power_var - expected_q).abs() < 1e-9);
+    }
+
+    /// In discrete cycling (1 min steps) the gas boiler's pump is
+    /// contactor-switched: full rated draw while firing, nothing when
+    /// off.
+    #[test]
+    fn gas_boiler_pump_is_full_on_or_off_in_discrete_cycling() {
+        const PUMP_W: f64 = 150.0;
+        let cold_env = env(18.0);
+        let (electric_w, _) = stepped_discrete_gas_boiler(&cold_env);
+        assert!(
+            (electric_w - PUMP_W).abs() < 1e-9,
+            "a firing discrete step draws the rated pump: {electric_w} vs {PUMP_W}"
+        );
+
+        let warm_env = env(25.0);
+        let (electric_off, q_off) = stepped_discrete_gas_boiler(&warm_env);
+        assert_eq!(
+            electric_off, 0.0,
+            "an off discrete step draws no pump power"
+        );
+        assert_eq!(q_off, 0.0);
     }
 
     #[test]
