@@ -2742,8 +2742,9 @@ impl CoolingCore {
 
         self.hvac.config.shr = shr;
 
-        // Return gross (pre-DSE) sensible/latent. zone_heat_fractions (set from
-        // duct_dse during init) distributes gross output to conditioned and duct zones.
+        // Return gross (pre-DSE, pre-space-fraction) sensible/latent. The service
+        // boundary applies space_fraction before zone_heat_fractions distributes the
+        // served output to conditioned and duct zones.
         let (sensible_cooling_w, latent_cooling_w) =
             self.hvac.sensible_latent_from_shr(total_capacity_w);
 
@@ -4577,10 +4578,9 @@ mod tests {
         );
     }
 
-    /// A v6 checkpoint round-trips the served cooling telemetry at partial
-    /// space fractions: a restored unit's persisted sensible/latent cooling
-    /// matches the saved unit's served values. The pre-v6 blob persisted
-    /// gross values and is refused by the gate (see the version tests).
+    /// A v6 checkpoint round-trips the served cooling telemetry and core
+    /// sensible/latent flows at partial space fractions. The pre-v6 blob
+    /// persisted gross values and is refused by the gate (see the version tests).
     #[test]
     fn checkpoint_round_trip_preserves_served_cooling_at_partial_fractions() {
         for sf in [0.0, 0.4, 1.0] {
@@ -4619,6 +4619,22 @@ mod tests {
                 saved_latent,
                 "sf={sf}: restored latent cooling must match the saved served value"
             );
+            assert_eq!(
+                restored.core_output().flows.sensible_cooling_w,
+                Some(-saved_sensible),
+                "sf={sf}: the restored core flow must carry the saved served sensible cooling"
+            );
+            assert_eq!(
+                restored.core_output().flows.latent_cooling_w,
+                Some(-saved_latent),
+                "sf={sf}: the restored core flow must carry the saved served latent cooling"
+            );
+            hares_types::validate_core_contract(
+                restored.descriptor(),
+                restored.core_output(),
+                &mut Vec::new(),
+            )
+            .expect("the restored cooling output must satisfy the core contract");
         }
     }
 

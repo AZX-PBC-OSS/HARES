@@ -5741,17 +5741,29 @@ mod tests {
         // or the linear-scaling assertions would pass vacuously on all-zero
         // surfaces.
         assert!(
-            heater_channel(reference, "THERMAL_OUTPUT_W") > 1.0
-                && heater_channel(reference, "ELECTRIC_KW") > 0.0
-                && heater_channel(reference, "PORT_ELECTRIC_W") > 0.0
-                && heater_channel(reference, "PORT_REACTIVE_VAR") != 0.0
-                && heater_channel(reference, "CORE_ELECTRIC_W") > 0.0
-                && heater_channel(reference, "CORE_REACTIVE_VAR") != 0.0
-                && heater_channel(reference, "CORE_MAIN_POWER_W") > 0.0
-                && heater_channel(reference, "EBM_BASELINE_POWER_KW") > 0.0
-                && heater_channel(reference, "NOMINAL_ELECTRIC_DRAW_W") > 0.0,
-            "{label}: the full-fraction reference must serve heat and draw power"
+            heater_channel(reference, "THERMAL_OUTPUT_W") > 1.0,
+            "{label}: the full-fraction reference must serve heat"
         );
+        for name in [
+            "HP_CAPACITY_W",
+            "ELECTRIC_KW",
+            "COMPRESSOR_KW",
+            "FAN_KW",
+            "MAIN_POWER_KW",
+            "PORT_ELECTRIC_W",
+            "PORT_REACTIVE_VAR",
+            "CORE_ELECTRIC_W",
+            "CORE_REACTIVE_VAR",
+            "CORE_MAIN_POWER_W",
+            "EBM_BASELINE_POWER_KW",
+            "NOMINAL_ELECTRIC_DRAW_W",
+        ] {
+            let value = heater_channel(reference, name);
+            assert!(
+                value.abs() > 1e-6,
+                "{label}: the full-fraction reference must exercise {name}, got {value}"
+            );
+        }
         assert!(
             reference.core_thermal_w > 1.0,
             "{label}: the full-fraction reference must deliver heat"

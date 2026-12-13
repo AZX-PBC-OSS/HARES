@@ -160,14 +160,32 @@ pub(crate) fn assert_cooling_conserves_first_law(
     // linear-scaling assertions would pass vacuously on all-zero surfaces.
     assert!(
         channel(reference, "COIL_SENSIBLE_COOLING_W") > 1.0
-            && channel(reference, "COIL_LATENT_COOLING_W") > 1.0
-            && channel(reference, "ELECTRIC_KW") > 0.0
-            && channel(reference, "PORT_ELECTRIC_W") > 0.0
-            && channel(reference, "PORT_REACTIVE_VAR") != 0.0
-            && channel(reference, "EBM_BASELINE_POWER_KW") > 0.0
-            && channel(reference, "NOMINAL_ELECTRIC_DRAW_W") > 0.0,
-        "{label}: the full-fraction reference must serve coil cooling and draw power"
+            && channel(reference, "COIL_LATENT_COOLING_W") > 1.0,
+        "{label}: the full-fraction reference must serve coil cooling"
     );
+    for name in [
+        "SENSIBLE_COOLING_W",
+        "LATENT_COOLING_W",
+        "LATENT_GAINS_W",
+        "FAN_HEAT_W",
+        "ELECTRIC_KW",
+        "COMPRESSOR_KW",
+        "FAN_KW",
+        "MAIN_POWER_KW",
+        "PORT_ELECTRIC_W",
+        "PORT_REACTIVE_VAR",
+        "CORE_ELECTRIC_W",
+        "CORE_REACTIVE_VAR",
+        "CORE_MAIN_POWER_W",
+        "EBM_BASELINE_POWER_KW",
+        "NOMINAL_ELECTRIC_DRAW_W",
+    ] {
+        let value = channel(reference, name);
+        assert!(
+            value.abs() > 1e-6,
+            "{label}: the full-fraction reference must exercise {name}, got {value}"
+        );
+    }
     assert!(
         reference.core_thermal_w < -1.0
             && reference.core_sensible_w < -1.0

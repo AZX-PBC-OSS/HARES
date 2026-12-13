@@ -425,7 +425,7 @@ pub struct HvacConfig {
     pub supply_air_temp_c: f64,
     pub airflow_m3_s_per_w: f64,
     /// Absolute heat fraction per zone. Each entry is `(zone_id, fraction)` where
-    /// `fraction` is a direct multiplier on gross capacity (not normalized).
+    /// `fraction` is a direct multiplier on served pre-DSE capacity (not normalized).
     /// Fractions sum to `<= 1.0`; the remainder is unrecoverable duct loss.
     ///
     /// Set via `update_zone_heat_fractions()` after configuring `duct_dse` and
