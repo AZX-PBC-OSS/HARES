@@ -969,6 +969,14 @@ pub static DUCT_SURFACE_AREA: HpxmlElement = HpxmlElement {
     description: "the <DuctSurfaceArea> element the parser reads under its parent",
 };
 
+/// the `<DuctSurfaceAreaMultiplier>` extension element the parser reads under its parent
+pub static DUCT_SURFACE_AREA_MULTIPLIER: HpxmlElement = HpxmlElement {
+    name: "DuctSurfaceAreaMultiplier",
+    context: "BuildingDetails/Systems/HVAC/HVACDistribution/DistributionSystemType/AirDistribution/Ducts/extension/DuctSurfaceAreaMultiplier",
+    unit: None,
+    description: "the <DuctSurfaceAreaMultiplier> element the parser reads under its parent",
+};
+
 /// the `<DuctType>` element the parser reads under its parent
 pub static DUCT_TYPE: HpxmlElement = HpxmlElement {
     name: "DuctType",
@@ -1388,6 +1396,14 @@ pub static FRACTION_DHW_LOAD_SERVED: HpxmlElement = HpxmlElement {
     context: "BuildingDetails/Systems/WaterHeating/WaterHeatingSystem/FractionDHWLoadServed",
     unit: None,
     description: "the <FractionDHWLoadServed> element the parser reads under its parent",
+};
+
+/// the `<FractionDuctArea>` element the parser reads under its parent
+pub static FRACTION_DUCT_AREA: HpxmlElement = HpxmlElement {
+    name: "FractionDuctArea",
+    context: "BuildingDetails/Systems/HVAC/HVACDistribution/DistributionSystemType/AirDistribution/Ducts/FractionDuctArea",
+    unit: None,
+    description: "the <FractionDuctArea> element the parser reads under its parent",
 };
 
 /// the fraction of the heating load the equipment serves
@@ -3432,6 +3448,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &DUCT_LOCATION,
     &DUCTS,
     &DUCT_SURFACE_AREA,
+    &DUCT_SURFACE_AREA_MULTIPLIER,
     &DUCT_TYPE,
     &EER,
     &EER_2,
@@ -3484,6 +3501,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &FRACTION_COOL_LOAD_SERVED,
     &FRACTION_DEHUMIDIFICATION_LOAD_SERVED,
     &FRACTION_DHW_LOAD_SERVED,
+    &FRACTION_DUCT_AREA,
     &FRACTION_HEATING_LOAD_SERVED,
     &FRACTION_HEAT_LOAD_SERVED,
     &FRACTION_LOAD_SERVED,

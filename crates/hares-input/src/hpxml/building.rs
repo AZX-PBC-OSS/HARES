@@ -275,12 +275,22 @@ pub enum DuctType {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DuctSystem {
     pub id: String,
+    /// This duct's assigned share of its `<AirDistribution>`'s dimensionless
+    /// leakage fraction. When an `<AirDistribution>` declares several
+    /// same-side child `<Ducts>`, the measurement is apportioned across them
+    /// by effective duct area, or by `FractionDuctArea` when no sibling
+    /// declares an area; a conditioned sibling receives no share (`None`)
+    /// when an outside-conditioned sibling exists.
     pub leakage_fraction: Option<f64>,
-    /// Raw leakage in CFM25 units (volumetric flow at 25 Pa).
+    /// This duct's assigned share of its `<AirDistribution>`'s CFM25 leakage
+    /// (volumetric flow at 25 Pa), apportioned like `leakage_fraction`.
     /// Converted to fraction in `resolve_hvac::compute_duct_config` once
-    /// fan airflow is known — the parser cannot convert without fan flow.
+    /// fan airflow is known, because the parser cannot convert without fan flow.
     pub leakage_cfm25: Option<f64>,
     pub insulation_r_value_m2_k_w: Option<f64>,
+    /// The duct's effective surface area: `<DuctSurfaceArea>` scaled by an
+    /// explicit `extension/DuctSurfaceAreaMultiplier`, or the parsed area
+    /// bitwise unchanged when the multiplier is absent or `1.0`.
     pub surface_area_m2: Option<f64>,
     pub location: DuctLocation,
     pub duct_type: DuctType,
@@ -3864,6 +3874,49 @@ fn assign_walls_to_zones(boundaries: &[Boundary], zones: &mut HashMap<String, Zo
     }
 }
 
+/// One located child `<Ducts>` with the parsed metadata apportionment and
+/// insertion both read. Owned so no XML reference escapes the child loop.
+struct ParsedDuct {
+    id: String,
+    /// The normalized `<DuctType>` text the leakage maps are keyed by.
+    duct_type_text: String,
+    duct_type: DuctType,
+    insulation_r_value_m2_k_w: Option<f64>,
+    /// `<DuctSurfaceArea>` scaled by `surface_area_multiplier`, or the raw
+    /// parsed area bitwise when the multiplier is `1.0`.
+    effective_surface_area_m2: Option<f64>,
+    fraction_duct_area: Option<f64>,
+    surface_area_multiplier: f64,
+    /// The `<DuctLocation>` text as written, for the nonthermal warning.
+    raw_location: String,
+    classified: ClassifiedDuctLocation,
+}
+
+/// One child `<Ducts>` retained in document order: an omitted location
+/// (warned and skipped at emission) or a located duct. Retaining the omitted
+/// entries keeps the omitted-location and nonthermal warnings in exact
+/// document order.
+enum PreparedDuct {
+    OmittedLocation { id: String },
+    Located(ParsedDuct),
+}
+
+/// The `InvalidField` for a duct geometry value outside its validated range.
+fn invalid_duct_geometry(
+    duct_id: &str,
+    path: &'static str,
+    value: f64,
+    reason: &'static str,
+) -> HpxmlError {
+    HpxmlError::InvalidField {
+        path,
+        system_kind: "Ducts",
+        system_id: duct_id.to_string(),
+        value_received: format!("{value}"),
+        reason: std::borrow::Cow::Borrowed(reason),
+    }
+}
+
 fn parse_duct_systems(
     details: &XmlNode,
     zones: &mut HashMap<String, Zone>,
@@ -3873,16 +3926,19 @@ fn parse_duct_systems(
     details.descendants(&AIR_DISTRIBUTION, &mut air_dist_nodes);
     for air_dist in &air_dist_nodes {
         let leakage = parse_air_distribution_leakage(air_dist)?;
+        let air_distribution_id = element_id(air_dist).unwrap_or_else(|| "unknown".to_string());
         let mut child_ducts = Vec::new();
         air_dist.descendants(&DUCTS, &mut child_ducts);
+
+        // Pass 1: parse and validate every child in document order, retaining
+        // omitted-location entries so the later warnings stay ordered.
+        let mut prepared: Vec<PreparedDuct> = Vec::with_capacity(child_ducts.len());
         for duct_node in child_ducts {
             let id = element_id(duct_node).unwrap_or_else(|| "unknown".to_string());
             let duct_type_text = duct_node
                 .first_descendant(&DUCT_TYPE)
                 .map(|n| normalize_ascii(&n.text))
                 .unwrap_or_default();
-            let leakage_fraction = leakage.fraction_by_type.get(&duct_type_text).copied();
-            let leakage_cfm25 = leakage.cfm25_by_type.get(&duct_type_text).copied();
 
             let insulation_primary = parse_value_with_units(
                 duct_node.first_descendant(&DUCT_INSULATION_R_VALUE),
@@ -3898,6 +3954,67 @@ fn parse_duct_systems(
                 duct_node.first_descendant(&DUCT_SURFACE_AREA),
                 ValueKind::Area,
             )?;
+            if let Some(area) = surface_area_m2
+                && !(area.is_finite() && area >= 0.0)
+            {
+                return Err(invalid_duct_geometry(
+                    &id,
+                    "Ducts/DuctSurfaceArea",
+                    area,
+                    "DuctSurfaceArea must be a finite, non-negative area",
+                ));
+            }
+
+            let fraction_duct_area = parse_value_with_units(
+                duct_node.first_descendant(&FRACTION_DUCT_AREA),
+                ValueKind::Raw,
+            )?;
+            if let Some(fraction) = fraction_duct_area
+                && !(fraction.is_finite() && (0.0..=1.0).contains(&fraction))
+            {
+                return Err(invalid_duct_geometry(
+                    &id,
+                    "Ducts/FractionDuctArea",
+                    fraction,
+                    "FractionDuctArea must be a finite fraction in [0, 1]",
+                ));
+            }
+
+            let surface_area_multiplier = parse_value_with_units(
+                duct_node.first_descendant(&DUCT_SURFACE_AREA_MULTIPLIER),
+                ValueKind::Raw,
+            )?
+            .unwrap_or(1.0);
+            if !(surface_area_multiplier.is_finite() && surface_area_multiplier >= 0.0) {
+                return Err(invalid_duct_geometry(
+                    &id,
+                    "Ducts/extension/DuctSurfaceAreaMultiplier",
+                    surface_area_multiplier,
+                    "DuctSurfaceAreaMultiplier must be a finite, non-negative number",
+                ));
+            }
+
+            // The multiplier `1.0` branch is a bitwise passthrough: an absent
+            // or unit multiplier leaves every golden area exactly as the unit
+            // conversion produced it, with no extra multiply.
+            let effective_surface_area_m2 = surface_area_m2.map(|area| {
+                if surface_area_multiplier == 1.0 {
+                    area
+                } else {
+                    area * surface_area_multiplier
+                }
+            });
+            if let Some(effective) = effective_surface_area_m2
+                && !(effective.is_finite() && effective >= 0.0)
+            {
+                return Err(invalid_duct_geometry(
+                    &id,
+                    "Ducts/DuctSurfaceArea",
+                    effective,
+                    "the effective duct surface area (DuctSurfaceArea * \
+                     DuctSurfaceAreaMultiplier) must be finite and non-negative",
+                ));
+            }
 
             let duct_type = duct_node
                 .first_descendant(&DUCT_TYPE)
@@ -3923,64 +4040,269 @@ fn parse_duct_systems(
                 .or_else(|| duct_node.first_descendant(&LOCATION))
                 .map(|n| n.text.trim().to_string());
 
-            let Some(raw) = location_text else {
-                parse_warnings.push(Warning::new(
-                    "hpxml",
-                    format!(
-                        "duct '{id}' omits DuctLocation; no location default is applied, \
-                         so the duct is excluded from ASHRAE 152 DSE and section 9.3 \
-                         duct-leakage infiltration"
-                    ),
-                ));
+            let Some(raw_location) = location_text else {
+                prepared.push(PreparedDuct::OmittedLocation { id });
                 continue;
             };
 
-            let Some(classified) = classify_duct_location(&raw) else {
+            let Some(classified) = classify_duct_location(&raw_location) else {
                 return Err(HpxmlError::InvalidField {
                     path: "Ducts/DuctLocation",
                     system_kind: "Ducts",
                     system_id: id,
-                    value_received: raw,
+                    value_received: raw_location,
                     reason: std::borrow::Cow::Borrowed("unrecognized HPXML DuctLocation value"),
                 });
             };
 
-            if !is_modelled_thermal_zone(&classified.zone_type) {
+            prepared.push(PreparedDuct::Located(ParsedDuct {
+                id,
+                duct_type_text,
+                duct_type,
+                insulation_r_value_m2_k_w,
+                effective_surface_area_m2,
+                fraction_duct_area,
+                surface_area_multiplier,
+                raw_location,
+                classified,
+            }));
+        }
+
+        // Pass 2: apportion the distribution's per-side leakage across its
+        // participating children.
+        let shares = apportion_duct_leakage(&prepared, &leakage, &air_distribution_id)?;
+
+        // Pass 3: emit the omitted-location and nonthermal warnings in exact
+        // document order and insert each modeled duct with its apportioned
+        // share.
+        for (entry, (leakage_fraction, leakage_cfm25)) in prepared.iter().zip(shares) {
+            let duct = match entry {
+                PreparedDuct::OmittedLocation { id } => {
+                    parse_warnings.push(Warning::new(
+                        "hpxml",
+                        format!(
+                            "duct '{id}' omits DuctLocation; no location default is applied, \
+                             so the duct is excluded from ASHRAE 152 DSE and section 9.3 \
+                             duct-leakage infiltration"
+                        ),
+                    ));
+                    continue;
+                }
+                PreparedDuct::Located(duct) => duct,
+            };
+
+            if !is_modelled_thermal_zone(&duct.classified.zone_type) {
                 parse_warnings.push(Warning::new(
                     "hpxml",
                     format!(
-                        "duct '{id}' has DuctLocation '{raw}'; this location has no modeled \
+                        "duct '{}' has DuctLocation '{}'; this location has no modeled \
                          thermal zone, so the duct is excluded from ASHRAE 152 DSE and \
-                         section 9.3 duct-leakage infiltration"
+                         section 9.3 duct-leakage infiltration",
+                        duct.id, duct.raw_location
                     ),
                 ));
                 continue;
             }
 
-            let key = zone_key(&classified.zone_type);
+            // A modeled location must name a zone the building declares; a
+            // missing zone fails closed with the location and key named.
+            let key = zone_key(&duct.classified.zone_type);
             let Some(zone) = zones.get_mut(&key) else {
                 return Err(HpxmlError::InvalidField {
                     path: "Ducts/DuctLocation",
                     system_kind: "Ducts",
-                    system_id: id,
-                    value_received: raw,
+                    system_id: duct.id.clone(),
+                    value_received: duct.raw_location.clone(),
                     reason: std::borrow::Cow::Owned(format!(
                         "the building models no '{key}' thermal zone for this duct location"
                     )),
                 });
             };
             zone.duct_systems.push(DuctSystem {
-                id,
+                id: duct.id.clone(),
                 leakage_fraction,
                 leakage_cfm25,
-                insulation_r_value_m2_k_w,
-                surface_area_m2,
-                location: classified.location,
-                duct_type,
+                insulation_r_value_m2_k_w: duct.insulation_r_value_m2_k_w,
+                surface_area_m2: duct.effective_surface_area_m2,
+                location: duct.classified.location.clone(),
+                duct_type: duct.duct_type,
             });
         }
     }
     Ok(())
+}
+
+/// The participating `(index, duct)` pairs for one duct-type group: every
+/// outside-conditioned child when one exists (including nonthermal locations,
+/// which participate in the denominator before the nonthermal warn-and-skip),
+/// otherwise every inside-conditioned child. Conditioned siblings outside the
+/// pool keep `(None, None)`.
+fn select_duct_pool<'a>(group: &[(usize, &'a ParsedDuct)]) -> Vec<(usize, &'a ParsedDuct)> {
+    let mut outside = Vec::new();
+    let mut inside = Vec::new();
+    for &(index, duct) in group {
+        if duct.classified.location == DuctLocation::OutsideConditionedSpace {
+            outside.push((index, duct));
+        } else {
+            inside.push((index, duct));
+        }
+    }
+    if outside.is_empty() { inside } else { outside }
+}
+
+/// The path of the geometry field that makes a single duct's effective weight
+/// explicitly zero, or `None` when no present field is zero.
+fn explicit_zero_weight_path(duct: &ParsedDuct) -> Option<&'static str> {
+    if duct.surface_area_multiplier == 0.0 {
+        Some("Ducts/extension/DuctSurfaceAreaMultiplier")
+    } else if duct.effective_surface_area_m2 == Some(0.0) {
+        Some("Ducts/DuctSurfaceArea")
+    } else if duct.effective_surface_area_m2.is_none() && duct.fraction_duct_area == Some(0.0) {
+        Some("Ducts/FractionDuctArea")
+    } else {
+        None
+    }
+}
+
+/// The apportionment weights for a pool of two or more ducts, using strict
+/// one-way basis selection: if any pool member declares an explicit area,
+/// every member must, and the weights are effective areas; otherwise every
+/// member must declare a fraction, and the weights are `fraction * multiplier`.
+/// A missing basis fails closed rather than silently mixing the two.
+fn duct_apportionment_weights(pool: &[(usize, &ParsedDuct)]) -> Result<Vec<f64>, HpxmlError> {
+    let any_area = pool
+        .iter()
+        .any(|(_, duct)| duct.effective_surface_area_m2.is_some());
+    let mut weights = Vec::with_capacity(pool.len());
+    if any_area {
+        for (_, duct) in pool {
+            let Some(area) = duct.effective_surface_area_m2 else {
+                return Err(HpxmlError::MissingField {
+                    path: "Ducts/DuctSurfaceArea",
+                    system_kind: "Ducts",
+                    system_id: duct.id.clone(),
+                    reason: "an explicit <DuctSurfaceArea> on a sibling duct requires \
+                             <DuctSurfaceArea> on every sibling in the same \
+                             AirDistribution side, so leakage is apportioned by area and \
+                             never by rounded <FractionDuctArea>",
+                });
+            };
+            weights.push(area);
+        }
+    } else {
+        for (_, duct) in pool {
+            let Some(fraction) = duct.fraction_duct_area else {
+                return Err(HpxmlError::MissingField {
+                    path: "Ducts/FractionDuctArea",
+                    system_kind: "Ducts",
+                    system_id: duct.id.clone(),
+                    reason: "<FractionDuctArea> is required on every sibling duct when no \
+                             sibling in the same AirDistribution side declares \
+                             <DuctSurfaceArea>",
+                });
+            };
+            // `fraction` is validated in [0, 1] and the multiplier is
+            // validated finite and non-negative, so the product is finite and
+            // non-negative; only the sum can overflow, which the caller's
+            // total-weight check rejects.
+            weights.push(fraction * duct.surface_area_multiplier);
+        }
+    }
+    Ok(weights)
+}
+
+/// One duct's assigned `(leakage_fraction, leakage_cfm25)` share of its
+/// distribution's measurement.
+type DuctLeakageShare = (Option<f64>, Option<f64>);
+
+/// Apportion one `<AirDistribution>`'s leakage independently per normalized
+/// duct type (in deterministic `BTreeMap` order, so multi-side failures are
+/// order-independent) across each side's participating pool. The returned
+/// vector is index-aligned with `ducts`; omitted-location and nonparticipating
+/// conditioned entries retain `(None, None)`.
+///
+/// An explicit zero measurement short-circuits before any area requirement or
+/// division, preserving the `Some(0.0)` leakage presence invariant and
+/// avoiding `0 / 0`. A single participating duct with positive leakage takes the raw
+/// measurement verbatim (no `area / area`), failing closed only on an explicit
+/// zero weight. Two or more participants apportion by strict one-way basis
+/// selection and fail closed on a missing basis or a non-positive total.
+fn apportion_duct_leakage(
+    ducts: &[PreparedDuct],
+    leakage: &DuctLeakageMaps,
+    air_distribution_id: &str,
+) -> Result<Vec<DuctLeakageShare>, HpxmlError> {
+    let mut shares = vec![(None, None); ducts.len()];
+    let mut by_type: BTreeMap<&str, Vec<(usize, &ParsedDuct)>> = BTreeMap::new();
+    for (index, entry) in ducts.iter().enumerate() {
+        if let PreparedDuct::Located(duct) = entry {
+            by_type
+                .entry(duct.duct_type_text.as_str())
+                .or_default()
+                .push((index, duct));
+        }
+    }
+
+    for (duct_type_text, group) in by_type {
+        let raw_fraction = leakage.fraction_by_type.get(duct_type_text).copied();
+        let raw_cfm25 = leakage.cfm25_by_type.get(duct_type_text).copied();
+        if raw_fraction.is_none() && raw_cfm25.is_none() {
+            continue;
+        }
+
+        let pool = select_duct_pool(&group);
+
+        // Explicit zero (either unit, including both present as zero) is
+        // assigned verbatim to every participant, with no geometry
+        // requirement and no division.
+        if raw_fraction.unwrap_or(0.0) == 0.0 && raw_cfm25.unwrap_or(0.0) == 0.0 {
+            for &(index, _) in &pool {
+                shares[index] = (raw_fraction, raw_cfm25);
+            }
+            continue;
+        }
+
+        if pool.len() == 1 {
+            let (index, duct) = pool[0];
+            if let Some(path) = explicit_zero_weight_path(duct) {
+                return Err(HpxmlError::InvalidField {
+                    path,
+                    system_kind: "Ducts",
+                    system_id: duct.id.clone(),
+                    value_received: "0".to_string(),
+                    reason: "a single duct with positive leakage has an explicit zero duct \
+                             area, area fraction, or area multiplier, so its full leakage \
+                             cannot be assigned"
+                        .into(),
+                });
+            }
+            shares[index] = (raw_fraction, raw_cfm25);
+            continue;
+        }
+
+        let weights = duct_apportionment_weights(&pool)?;
+        let total_weight: f64 = weights.iter().sum();
+        if !total_weight.is_finite() || total_weight <= 0.0 {
+            return Err(HpxmlError::InvalidField {
+                path: "AirDistribution",
+                system_kind: "AirDistribution",
+                system_id: air_distribution_id.to_string(),
+                value_received: format!("{total_weight}"),
+                reason: "the duct apportionment weights for this AirDistribution side sum \
+                         to zero or a non-finite value, so no leakage share can be assigned"
+                    .into(),
+            });
+        }
+        for (&(index, _), weight) in pool.iter().zip(&weights) {
+            let share = weight / total_weight;
+            shares[index] = (
+                raw_fraction.map(|value| value * share),
+                raw_cfm25.map(|value| value * share),
+            );
+        }
+    }
+
+    Ok(shares)
 }
 
 /// One `<AirDistribution>`'s duct leakage, keyed by duct type: the
@@ -10251,6 +10573,989 @@ mod tests {
             supply.leakage_cfm25, None,
             "a fraction overwrite must clear the stale CFM25"
         );
+    }
+
+    // -------------------------------------------------------------------
+    // Per-AirDistribution multi-duct leakage apportionment.
+    // -------------------------------------------------------------------
+
+    /// One `<Ducts>` with optional geometry, so a test can shape a
+    /// distribution's children without repeating the element scaffolding.
+    /// Synthetic areas are `m2` so the expected values are exact.
+    fn duct_with(
+        id: &str,
+        duct_type: &str,
+        location: &str,
+        surface_area_m2: Option<&str>,
+        fraction_duct_area: Option<&str>,
+        multiplier: Option<&str>,
+    ) -> String {
+        let area = surface_area_m2
+            .map(|area| format!("<DuctSurfaceArea units=\"m2\">{area}</DuctSurfaceArea>"))
+            .unwrap_or_default();
+        let fraction = fraction_duct_area
+            .map(|fraction| format!("<FractionDuctArea>{fraction}</FractionDuctArea>"))
+            .unwrap_or_default();
+        let multiplier = multiplier
+            .map(|multiplier| {
+                format!(
+                    "<extension><DuctSurfaceAreaMultiplier>{multiplier}</DuctSurfaceAreaMultiplier></extension>"
+                )
+            })
+            .unwrap_or_default();
+        format!(
+            "<Ducts><SystemIdentifier id=\"{id}\"/><DuctType>{duct_type}</DuctType>\
+             <DuctLocation>{location}</DuctLocation>{area}{fraction}{multiplier}</Ducts>"
+        )
+    }
+
+    /// One `<AirDistribution>` from its measurements and child `<Ducts>`.
+    fn distribution_with(measurements: &[String], ducts: &[String]) -> String {
+        format!(
+            "<AirDistribution>{}{}</AirDistribution>",
+            measurements.concat(),
+            ducts.concat()
+        )
+    }
+
+    /// A minimal parseable HPXML whose `<Enclosure>` body is `enclosure` and
+    /// whose HVAC carries each given `<AirDistribution>` in its own
+    /// `<HVACDistribution>`.
+    fn duct_system_document(enclosure: &str, air_distributions: &[&str]) -> String {
+        let hvac_distributions = air_distributions
+            .iter()
+            .map(|air_distribution| {
+                format!(
+                    "<HVACDistribution><DistributionSystemType>\
+                     {air_distribution}</DistributionSystemType></HVACDistribution>"
+                )
+            })
+            .collect::<String>();
+        format!(
+            r#"<HPXML schemaVersion="4.0" xmlns="http://hpxmlonline.com/2019/10">
+  <Building>
+    <BuildingDetails>
+      <BuildingSummary>
+        <Site><SiteType>suburban</SiteType></Site>
+        <BuildingConstruction>
+          <ConditionedFloorArea>1000</ConditionedFloorArea>
+          <ConditionedBuildingVolume>8000</ConditionedBuildingVolume>
+          <NumberofConditionedFloorsAboveGrade>1</NumberofConditionedFloorsAboveGrade>
+        </BuildingConstruction>
+      </BuildingSummary>
+      <Enclosure>{enclosure}</Enclosure>
+      <Systems>
+        <HVAC>{hvac_distributions}</HVAC>
+      </Systems>
+    </BuildingDetails>
+  </Building>
+</HPXML>"#
+        )
+    }
+
+    fn duct_by_id<'a>(building: &'a super::Building, id: &str) -> &'a super::DuctSystem {
+        building
+            .zones
+            .iter()
+            .flat_map(|zone| &zone.duct_systems)
+            .find(|duct| duct.id == id)
+            .unwrap_or_else(|| panic!("duct '{id}' expected"))
+    }
+
+    /// The sum of every duct's assigned leakage for one side across all
+    /// zones: the parsed model's conservation check.
+    fn total_leakage(building: &super::Building, duct_type: DuctType) -> (f64, f64) {
+        let mut fraction = 0.0;
+        let mut cfm25 = 0.0;
+        for duct in building.zones.iter().flat_map(|zone| &zone.duct_systems) {
+            if duct.duct_type == duct_type {
+                fraction += duct.leakage_fraction.unwrap_or(0.0);
+                cfm25 += duct.leakage_cfm25.unwrap_or(0.0);
+            }
+        }
+        (fraction, cfm25)
+    }
+
+    fn assert_close(actual: f64, expected: f64) {
+        assert!(
+            (actual - expected).abs() <= 1e-12,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    /// Two unconditioned same-side ducts split both a `Percent` and a `CFM25`
+    /// measurement in proportion to effective area and conserve the raw
+    /// measurement across `building.zones`.
+    #[test]
+    fn duct_apportionment_splits_percent_and_cfm25_by_effective_area() {
+        let enclosure = format!("{ATTIC_ENCLOSURE}{FOUNDATION_ENCLOSURE}");
+        for (units, value) in [("Percent", "0.10"), ("CFM25", "100")] {
+            let dist = distribution_with(
+                &[measurement("Leak", "supply", &to_outside(units, value))],
+                &[
+                    duct_with(
+                        "AtticDuct",
+                        "supply",
+                        "attic - unvented",
+                        Some("60"),
+                        None,
+                        None,
+                    ),
+                    duct_with(
+                        "CrawlDuct",
+                        "supply",
+                        "crawlspace - vented",
+                        Some("40"),
+                        None,
+                        None,
+                    ),
+                ],
+            );
+            let building = parse_building(&duct_system_document(&enclosure, &[&dist]))
+                .unwrap_or_else(|err| panic!("{units}: {err:?}"));
+            let attic = duct_by_id(&building, "AtticDuct");
+            let crawl = duct_by_id(&building, "CrawlDuct");
+            assert_eq!(attic.surface_area_m2, Some(60.0), "{units}");
+            assert_eq!(crawl.surface_area_m2, Some(40.0), "{units}");
+            let (fraction, cfm25) = total_leakage(&building, DuctType::Supply);
+            if units == "Percent" {
+                assert_close(attic.leakage_fraction.unwrap(), 0.06);
+                assert_close(crawl.leakage_fraction.unwrap(), 0.04);
+                assert_eq!(attic.leakage_cfm25, None);
+                assert_close(fraction, 0.10);
+            } else {
+                assert_close(attic.leakage_cfm25.unwrap(), 60.0);
+                assert_close(crawl.leakage_cfm25.unwrap(), 40.0);
+                assert_eq!(attic.leakage_fraction, None);
+                assert_close(cfm25, 100.0);
+            }
+        }
+    }
+
+    /// Explicit areas determine the shares when rounded fractions declare a
+    /// different split on the same ducts.
+    #[test]
+    fn duct_apportionment_explicit_area_takes_precedence_over_fractions() {
+        let dist = distribution_with(
+            &[measurement("Leak", "supply", &to_outside("CFM25", "100"))],
+            &[
+                duct_with(
+                    "DuctA",
+                    "supply",
+                    "attic - unvented",
+                    Some("60"),
+                    Some("0.5"),
+                    None,
+                ),
+                duct_with(
+                    "DuctB",
+                    "supply",
+                    "attic - unvented",
+                    Some("40"),
+                    Some("0.5"),
+                    None,
+                ),
+            ],
+        );
+        let building = parse_building(&duct_system_document(ATTIC_ENCLOSURE, &[&dist]))
+            .expect("the parse must succeed");
+        assert_close(duct_by_id(&building, "DuctA").leakage_cfm25.unwrap(), 60.0);
+        assert_close(duct_by_id(&building, "DuctB").leakage_cfm25.unwrap(), 40.0);
+    }
+
+    /// A conditioned sibling receives no share when an outside-conditioned
+    /// sibling exists; the whole measurement stays in the outside pool.
+    #[test]
+    fn duct_apportionment_excludes_conditioned_siblings_when_outside_exists() {
+        let dist = distribution_with(
+            &[measurement(
+                "Leak",
+                "supply",
+                &to_outside("Percent", "0.10"),
+            )],
+            &[
+                duct_with(
+                    "AtticDuct",
+                    "supply",
+                    "attic - unvented",
+                    Some("60"),
+                    None,
+                    None,
+                ),
+                duct_with(
+                    "ConditionedDuct",
+                    "supply",
+                    "conditioned space",
+                    Some("40"),
+                    None,
+                    None,
+                ),
+            ],
+        );
+        let building = parse_building(&duct_system_document(ATTIC_ENCLOSURE, &[&dist]))
+            .expect("the parse must succeed");
+        assert_eq!(
+            duct_by_id(&building, "AtticDuct").leakage_fraction,
+            Some(0.10)
+        );
+        let conditioned = duct_by_id(&building, "ConditionedDuct");
+        assert_eq!(conditioned.leakage_fraction, None);
+        assert_eq!(conditioned.leakage_cfm25, None);
+        let (fraction, _) = total_leakage(&building, DuctType::Supply);
+        assert_close(fraction, 0.10);
+    }
+
+    /// An all-conditioned side conserves the measurement: a single duct keeps
+    /// it verbatim, and several split it by effective area.
+    #[test]
+    fn duct_apportionment_all_conditioned_pools_conserve_the_measurement() {
+        let single = distribution_with(
+            &[measurement(
+                "Leak",
+                "supply",
+                &to_outside("Percent", "0.10"),
+            )],
+            &[duct_with(
+                "ConditionedDuct",
+                "supply",
+                "conditioned space",
+                Some("50"),
+                None,
+                None,
+            )],
+        );
+        let building = parse_building(&duct_system_document("", &[&single]))
+            .expect("a single conditioned duct must parse");
+        assert_eq!(
+            duct_by_id(&building, "ConditionedDuct").leakage_fraction,
+            Some(0.10)
+        );
+
+        let pair = distribution_with(
+            &[measurement(
+                "Leak",
+                "supply",
+                &to_outside("Percent", "0.10"),
+            )],
+            &[
+                duct_with(
+                    "ConditionedA",
+                    "supply",
+                    "conditioned space",
+                    Some("75"),
+                    None,
+                    None,
+                ),
+                duct_with(
+                    "ConditionedB",
+                    "supply",
+                    "conditioned space",
+                    Some("75"),
+                    None,
+                    None,
+                ),
+            ],
+        );
+        let building = parse_building(&duct_system_document("", &[&pair]))
+            .expect("two conditioned ducts must parse");
+        assert_close(
+            duct_by_id(&building, "ConditionedA")
+                .leakage_fraction
+                .unwrap(),
+            0.05,
+        );
+        assert_close(
+            duct_by_id(&building, "ConditionedB")
+                .leakage_fraction
+                .unwrap(),
+            0.05,
+        );
+        let (fraction, _) = total_leakage(&building, DuctType::Supply);
+        assert_close(fraction, 0.10);
+    }
+
+    /// A nonthermal outside-conditioned sibling stays in the apportionment
+    /// denominator before the nonthermal warn-and-skip: the retained attic
+    /// duct keeps `0.75 * raw`, never renormalized to `1.0 * raw`.
+    #[test]
+    fn duct_apportionment_includes_nonthermal_sibling_in_the_denominator() {
+        let dist = distribution_with(
+            &[measurement("Leak", "supply", &to_outside("CFM25", "100"))],
+            &[
+                duct_with(
+                    "AtticDuct",
+                    "supply",
+                    "attic - unvented",
+                    Some("60"),
+                    None,
+                    None,
+                ),
+                duct_with(
+                    "WallDuct",
+                    "supply",
+                    "exterior wall",
+                    Some("20"),
+                    None,
+                    None,
+                ),
+            ],
+        );
+        let building = parse_building(&duct_system_document(ATTIC_ENCLOSURE, &[&dist]))
+            .expect("the parse must succeed");
+        assert_close(
+            duct_by_id(&building, "AtticDuct").leakage_cfm25.unwrap(),
+            75.0,
+        );
+        assert!(
+            building
+                .zones
+                .iter()
+                .flat_map(|zone| &zone.duct_systems)
+                .all(|duct| duct.id != "WallDuct"),
+            "the nonthermal duct must not be retained"
+        );
+        let warnings = duct_warnings(&building);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("duct 'WallDuct' has DuctLocation 'exterior wall'"),
+            "{}",
+            warnings[0]
+        );
+        let (_, cfm25) = total_leakage(&building, DuctType::Supply);
+        assert_close(cfm25, 75.0);
+    }
+
+    /// An interleaved nonthermal and omitted-location child warns in exact
+    /// document order, with the retained attic duct last.
+    #[test]
+    fn duct_apportionment_location_warnings_stay_in_document_order() {
+        let dist = distribution_with(
+            &[measurement("Leak", "supply", &to_outside("CFM25", "100"))],
+            &[
+                duct_with(
+                    "WallDuct",
+                    "supply",
+                    "exterior wall",
+                    Some("20"),
+                    None,
+                    None,
+                ),
+                "<Ducts><SystemIdentifier id=\"NoLocationDuct\"/><DuctType>supply</DuctType>\
+                 <DuctSurfaceArea units=\"m2\">20</DuctSurfaceArea></Ducts>"
+                    .to_string(),
+                duct_with(
+                    "AtticDuct",
+                    "supply",
+                    "attic - unvented",
+                    Some("60"),
+                    None,
+                    None,
+                ),
+            ],
+        );
+        let building = parse_building(&duct_system_document(ATTIC_ENCLOSURE, &[&dist]))
+            .expect("the parse must succeed");
+        let warnings = duct_warnings(&building);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("duct 'WallDuct' has DuctLocation 'exterior wall'"),
+            "{}",
+            warnings[0]
+        );
+        assert!(
+            warnings[1].starts_with("duct 'NoLocationDuct' omits DuctLocation"),
+            "{}",
+            warnings[1]
+        );
+    }
+
+    /// `DuctSurfaceAreaMultiplier` scales both the stored surface area and the
+    /// apportionment weight; a zero multiplier is an explicit zero weight and
+    /// a unit multiplier passes the parsed area through unchanged.
+    #[test]
+    fn duct_apportionment_multiplier_scales_weights_and_surface_area() {
+        let scaled = distribution_with(
+            &[measurement("Leak", "supply", &to_outside("CFM25", "100"))],
+            &[
+                duct_with(
+                    "DuctA",
+                    "supply",
+                    "attic - unvented",
+                    Some("150"),
+                    None,
+                    Some("0.5"),
+                ),
+                duct_with(
+                    "DuctB",
+                    "supply",
+                    "attic - unvented",
+                    Some("50"),
+                    None,
+                    Some("1.5"),
+                ),
+            ],
+        );
+        let building = parse_building(&duct_system_document(ATTIC_ENCLOSURE, &[&scaled]))
+            .expect("the parse must succeed");
+        assert_eq!(duct_by_id(&building, "DuctA").surface_area_m2, Some(75.0));
+        assert_eq!(duct_by_id(&building, "DuctB").surface_area_m2, Some(75.0));
+        assert_close(duct_by_id(&building, "DuctA").leakage_cfm25.unwrap(), 50.0);
+        assert_close(duct_by_id(&building, "DuctB").leakage_cfm25.unwrap(), 50.0);
+
+        let zero = distribution_with(
+            &[measurement("Leak", "supply", &to_outside("CFM25", "100"))],
+            &[
+                duct_with(
+                    "ZeroDuct",
+                    "supply",
+                    "attic - unvented",
+                    Some("50"),
+                    None,
+                    Some("0"),
+                ),
+                duct_with(
+                    "FullDuct",
+                    "supply",
+                    "attic - unvented",
+                    Some("50"),
+                    None,
+                    None,
+                ),
+            ],
+        );
+        let building = parse_building(&duct_system_document(ATTIC_ENCLOSURE, &[&zero]))
+            .expect("the parse must succeed");
+        assert_eq!(duct_by_id(&building, "ZeroDuct").surface_area_m2, Some(0.0));
+        assert_eq!(duct_by_id(&building, "ZeroDuct").leakage_cfm25, Some(0.0));
+        assert_eq!(duct_by_id(&building, "FullDuct").leakage_cfm25, Some(100.0));
+
+        let doubled = distribution_with(
+            &[measurement("Leak", "supply", &to_outside("CFM25", "100"))],
+            &[
+                duct_with(
+                    "DoubleDuct",
+                    "supply",
+                    "attic - unvented",
+                    Some("50"),
+                    None,
+                    Some("2.0"),
+                ),
+                duct_with(
+                    "UnitDuct",
+                    "supply",
+                    "attic - unvented",
+                    Some("50"),
+                    None,
+                    None,
+                ),
+            ],
+        );
+        let building = parse_building(&duct_system_document(ATTIC_ENCLOSURE, &[&doubled]))
+            .expect("the parse must succeed");
+        assert_eq!(
+            duct_by_id(&building, "DoubleDuct").surface_area_m2,
+            Some(100.0)
+        );
+        assert_eq!(
+            duct_by_id(&building, "UnitDuct").surface_area_m2,
+            Some(50.0)
+        );
+        assert_close(
+            duct_by_id(&building, "DoubleDuct").leakage_cfm25.unwrap(),
+            100.0 * (100.0 / 150.0),
+        );
+        assert_close(
+            duct_by_id(&building, "UnitDuct").leakage_cfm25.unwrap(),
+            100.0 * (50.0 / 150.0),
+        );
+
+        for multiplier in [None, Some("1.0")] {
+            let unit = distribution_with(
+                &[measurement("Leak", "supply", &to_outside("CFM25", "100"))],
+                &[duct_with(
+                    "DuctA",
+                    "supply",
+                    "attic - unvented",
+                    Some("33.333333333333336"),
+                    None,
+                    multiplier,
+                )],
+            );
+            let building = parse_building(&duct_system_document(ATTIC_ENCLOSURE, &[&unit]))
+                .expect("the parse must succeed");
+            assert_eq!(
+                duct_by_id(&building, "DuctA")
+                    .surface_area_m2
+                    .unwrap()
+                    .to_bits(),
+                33.333333333333336_f64.to_bits(),
+                "multiplier {multiplier:?} must pass the parsed area through bitwise"
+            );
+        }
+    }
+
+    /// A single duct with positive leakage and an explicit zero area, area
+    /// fraction, or multiplier fails closed.
+    #[test]
+    fn duct_apportionment_single_duct_with_explicit_zero_weight_fails_closed() {
+        let cases = [
+            ("zero area", Some("0"), None, None, "Ducts/DuctSurfaceArea"),
+            (
+                "zero fraction",
+                None,
+                Some("0"),
+                None,
+                "Ducts/FractionDuctArea",
+            ),
+            (
+                "zero multiplier",
+                Some("50"),
+                None,
+                Some("0"),
+                "Ducts/extension/DuctSurfaceAreaMultiplier",
+            ),
+        ];
+        for (label, area, fraction, multiplier, expected_path) in cases {
+            let dist = distribution_with(
+                &[measurement("Leak", "supply", &to_outside("CFM25", "100"))],
+                &[duct_with(
+                    "DuctA",
+                    "supply",
+                    "attic - unvented",
+                    area,
+                    fraction,
+                    multiplier,
+                )],
+            );
+            let err =
+                parse_building(&duct_system_document(ATTIC_ENCLOSURE, &[&dist])).expect_err(label);
+            match err {
+                HpxmlError::InvalidField {
+                    path, system_id, ..
+                } => {
+                    assert_eq!(path, expected_path, "{label}");
+                    assert_eq!(system_id, "DuctA", "{label}");
+                }
+                other => panic!("{label}: expected InvalidField, got {other:?}"),
+            }
+        }
+    }
+
+    /// An effective area that overflows finite range fails closed instead of
+    /// storing `inf`, including a single-duct configuration.
+    #[test]
+    fn duct_apportionment_rejects_effective_area_overflow() {
+        let dist = distribution_with(
+            &[measurement("Leak", "supply", &to_outside("CFM25", "100"))],
+            &[duct_with(
+                "DuctA",
+                "supply",
+                "attic - unvented",
+                Some("1e308"),
+                None,
+                Some("2"),
+            )],
+        );
+        let err = parse_building(&duct_system_document(ATTIC_ENCLOSURE, &[&dist]))
+            .expect_err("effective-area overflow must fail closed");
+        assert_error_variant(err, "InvalidField", "effective area overflow");
+    }
+
+    /// Finite individual weights whose sum overflows finite range fail closed
+    /// instead of producing zero shares from an infinite denominator.
+    #[test]
+    fn duct_apportionment_rejects_total_weight_overflow() {
+        let cases = [
+            ("effective areas", Some("1e308"), None, None),
+            (
+                "fraction multiplier weights",
+                None,
+                Some("1.0"),
+                Some("1e308"),
+            ),
+        ];
+        for (label, area, fraction, multiplier) in cases {
+            let dist = distribution_with(
+                &[measurement("Leak", "supply", &to_outside("CFM25", "100"))],
+                &[
+                    duct_with(
+                        "DuctA",
+                        "supply",
+                        "attic - unvented",
+                        area,
+                        fraction,
+                        multiplier,
+                    ),
+                    duct_with(
+                        "DuctB",
+                        "supply",
+                        "attic - unvented",
+                        area,
+                        fraction,
+                        multiplier,
+                    ),
+                ],
+            );
+            let err =
+                parse_building(&duct_system_document(ATTIC_ENCLOSURE, &[&dist])).expect_err(label);
+            assert_error_variant(err, "InvalidField", label);
+        }
+    }
+
+    /// A uniform `FractionDuctArea` pool apportions by `fraction * multiplier`
+    /// without synthesizing a conductive `surface_area_m2`.
+    #[test]
+    fn duct_apportionment_fraction_only_pool_uses_fraction_times_multiplier() {
+        let plain = distribution_with(
+            &[measurement("Leak", "supply", &to_outside("CFM25", "100"))],
+            &[
+                duct_with(
+                    "DuctA",
+                    "supply",
+                    "attic - unvented",
+                    None,
+                    Some("0.75"),
+                    None,
+                ),
+                duct_with(
+                    "DuctB",
+                    "supply",
+                    "attic - unvented",
+                    None,
+                    Some("0.25"),
+                    None,
+                ),
+            ],
+        );
+        let building = parse_building(&duct_system_document(ATTIC_ENCLOSURE, &[&plain]))
+            .expect("the parse must succeed");
+        let a = duct_by_id(&building, "DuctA");
+        let b = duct_by_id(&building, "DuctB");
+        assert_close(a.leakage_cfm25.unwrap(), 75.0);
+        assert_close(b.leakage_cfm25.unwrap(), 25.0);
+        assert_eq!(a.surface_area_m2, None, "no conductive area is synthesized");
+        assert_eq!(b.surface_area_m2, None, "no conductive area is synthesized");
+
+        let weighted = distribution_with(
+            &[measurement("Leak", "supply", &to_outside("CFM25", "100"))],
+            &[
+                duct_with(
+                    "DuctA",
+                    "supply",
+                    "attic - unvented",
+                    None,
+                    Some("0.5"),
+                    Some("2.0"),
+                ),
+                duct_with(
+                    "DuctB",
+                    "supply",
+                    "attic - unvented",
+                    None,
+                    Some("0.5"),
+                    Some("1.0"),
+                ),
+            ],
+        );
+        let building = parse_building(&duct_system_document(ATTIC_ENCLOSURE, &[&weighted]))
+            .expect("the parse must succeed");
+        assert_close(
+            duct_by_id(&building, "DuctA").leakage_cfm25.unwrap(),
+            100.0 * (1.0 / 1.5),
+        );
+        assert_close(
+            duct_by_id(&building, "DuctB").leakage_cfm25.unwrap(),
+            100.0 * (0.5 / 1.5),
+        );
+    }
+
+    /// A mixed explicit-area plus fraction-only pool fails closed: an explicit
+    /// area is never replaced by a rounded `FractionDuctArea`.
+    #[test]
+    fn duct_apportionment_rejects_mixed_area_and_fraction_basis() {
+        let area_only = distribution_with(
+            &[measurement("Leak", "supply", &to_outside("CFM25", "100"))],
+            &[
+                duct_with(
+                    "DuctA",
+                    "supply",
+                    "attic - unvented",
+                    Some("60"),
+                    None,
+                    None,
+                ),
+                duct_with(
+                    "DuctB",
+                    "supply",
+                    "attic - unvented",
+                    None,
+                    Some("0.4"),
+                    None,
+                ),
+            ],
+        );
+        assert_error_variant(
+            parse_building(&duct_system_document(ATTIC_ENCLOSURE, &[&area_only]))
+                .expect_err("area-only plus fraction-only"),
+            "MissingField",
+            "area-only plus fraction-only",
+        );
+
+        let area_and_fraction = distribution_with(
+            &[measurement("Leak", "supply", &to_outside("CFM25", "100"))],
+            &[
+                duct_with(
+                    "DuctA",
+                    "supply",
+                    "attic - unvented",
+                    Some("120"),
+                    Some("0.5"),
+                    None,
+                ),
+                duct_with(
+                    "DuctB",
+                    "supply",
+                    "attic - unvented",
+                    None,
+                    Some("0.5"),
+                    None,
+                ),
+            ],
+        );
+        assert_error_variant(
+            parse_building(&duct_system_document(
+                ATTIC_ENCLOSURE,
+                &[&area_and_fraction],
+            ))
+            .expect_err("area+fraction plus fraction-only"),
+            "MissingField",
+            "area+fraction plus fraction-only",
+        );
+    }
+
+    /// Two or more ducts with positive leakage and no area or fraction basis
+    /// fail closed, as does a basis whose weights sum to zero.
+    #[test]
+    fn duct_apportionment_missing_or_zero_basis_fails_closed() {
+        let no_basis = distribution_with(
+            &[measurement("Leak", "supply", &to_outside("CFM25", "100"))],
+            &[
+                duct_with("DuctA", "supply", "attic - unvented", None, None, None),
+                duct_with("DuctB", "supply", "attic - unvented", None, None, None),
+            ],
+        );
+        assert_error_variant(
+            parse_building(&duct_system_document(ATTIC_ENCLOSURE, &[&no_basis]))
+                .expect_err("no basis"),
+            "MissingField",
+            "two ducts with no area or fraction",
+        );
+
+        let zero_total = distribution_with(
+            &[measurement("Leak", "supply", &to_outside("CFM25", "100"))],
+            &[
+                duct_with("DuctA", "supply", "attic - unvented", Some("0"), None, None),
+                duct_with("DuctB", "supply", "attic - unvented", Some("0"), None, None),
+            ],
+        );
+        assert_error_variant(
+            parse_building(&duct_system_document(ATTIC_ENCLOSURE, &[&zero_total]))
+                .expect_err("zero total weight"),
+            "InvalidField",
+            "zero total weight",
+        );
+    }
+
+    /// An explicit zero measurement is assigned verbatim to every participant
+    /// across two or more ducts, including zero-area ducts, with no division
+    /// or geometry requirement.
+    #[test]
+    fn duct_apportionment_explicit_zero_leakage_preserves_presence() {
+        for (units, value, cfm25_units) in [("Percent", "0.0", false), ("CFM25", "0", true)] {
+            let dist = distribution_with(
+                &[measurement("Leak", "supply", &to_outside(units, value))],
+                &[
+                    duct_with("DuctA", "supply", "attic - unvented", Some("0"), None, None),
+                    duct_with("DuctB", "supply", "attic - unvented", None, None, None),
+                ],
+            );
+            let building = parse_building(&duct_system_document(ATTIC_ENCLOSURE, &[&dist]))
+                .unwrap_or_else(|err| panic!("{units}: {err:?}"));
+            let a = duct_by_id(&building, "DuctA");
+            let b = duct_by_id(&building, "DuctB");
+            if cfm25_units {
+                assert_eq!(a.leakage_cfm25, Some(0.0), "{units}");
+                assert_eq!(b.leakage_cfm25, Some(0.0), "{units}");
+                assert_eq!(a.leakage_fraction, None, "{units}");
+            } else {
+                assert_eq!(a.leakage_fraction, Some(0.0), "{units}");
+                assert_eq!(b.leakage_fraction, Some(0.0), "{units}");
+                assert_eq!(a.leakage_cfm25, None, "{units}");
+            }
+        }
+    }
+
+    /// A single duct with positive leakage and no geometry keeps the raw
+    /// measurement verbatim.
+    #[test]
+    fn duct_apportionment_single_duct_without_geometry_keeps_measurement() {
+        let dist = distribution_with(
+            &[measurement(
+                "Leak",
+                "supply",
+                &to_outside("Percent", "0.10"),
+            )],
+            &[duct_with(
+                "DuctA",
+                "supply",
+                "attic - unvented",
+                None,
+                None,
+                None,
+            )],
+        );
+        let building = parse_building(&duct_system_document(ATTIC_ENCLOSURE, &[&dist]))
+            .expect("the parse must succeed");
+        let a = duct_by_id(&building, "DuctA");
+        assert_eq!(a.leakage_fraction, Some(0.10));
+        assert_eq!(a.surface_area_m2, None);
+    }
+
+    /// Out-of-range geometry fails closed with a typed error.
+    #[test]
+    fn duct_apportionment_rejects_invalid_geometry() {
+        let cases = [
+            ("negative area", Some("-1"), None, None, "InvalidField"),
+            (
+                "out-of-range fraction",
+                None,
+                Some("1.5"),
+                None,
+                "InvalidField",
+            ),
+            (
+                "negative fraction",
+                None,
+                Some("-0.1"),
+                None,
+                "InvalidField",
+            ),
+            (
+                "negative multiplier",
+                Some("50"),
+                None,
+                Some("-1"),
+                "InvalidField",
+            ),
+            (
+                "non-finite multiplier",
+                Some("50"),
+                None,
+                Some("inf"),
+                "Parse",
+            ),
+        ];
+        for (label, area, fraction, multiplier, expected) in cases {
+            let dist = distribution_with(
+                &[measurement("Leak", "supply", &to_outside("CFM25", "100"))],
+                &[duct_with(
+                    "DuctA",
+                    "supply",
+                    "attic - unvented",
+                    area,
+                    fraction,
+                    multiplier,
+                )],
+            );
+            assert_error_variant(
+                parse_building(&duct_system_document(ATTIC_ENCLOSURE, &[&dist])).expect_err(label),
+                expected,
+                label,
+            );
+        }
+    }
+
+    /// Geometry is validated even when no leakage needs apportionment and the
+    /// child will later be warned and skipped as nonthermal or unlocated.
+    #[test]
+    fn duct_apportionment_validates_geometry_before_pool_selection() {
+        for (label, location) in [("nonthermal", "outside"), ("omitted", "")] {
+            let duct = if location.is_empty() {
+                "<Ducts><SystemIdentifier id=\"DuctA\"/><DuctType>supply</DuctType>\
+                 <DuctSurfaceArea units=\"m2\">-1</DuctSurfaceArea></Ducts>"
+                    .to_string()
+            } else {
+                duct_with("DuctA", "supply", location, Some("-1"), None, None)
+            };
+            let dist = distribution_with(&[], &[duct]);
+            let err =
+                parse_building(&duct_system_document(ATTIC_ENCLOSURE, &[&dist])).expect_err(label);
+            assert_error_variant(err, "InvalidField", label);
+        }
+    }
+
+    /// When both sides have an invalid basis, normalized return is reported
+    /// before supply regardless of their child document order.
+    #[test]
+    fn duct_apportionment_multi_side_errors_are_order_independent() {
+        let measurements = [
+            measurement("SupplyLeak", "supply", &to_outside("CFM25", "100")),
+            measurement("ReturnLeak", "return", &to_outside("CFM25", "50")),
+        ];
+        let supply_a = duct_with("SupplyA", "supply", "attic - unvented", None, None, None);
+        let supply_b = duct_with("SupplyB", "supply", "attic - unvented", None, None, None);
+        let return_a = duct_with("ReturnA", "return", "attic - unvented", None, None, None);
+        let return_b = duct_with("ReturnB", "return", "attic - unvented", None, None, None);
+        for ducts in [
+            vec![
+                supply_a.clone(),
+                supply_b.clone(),
+                return_a.clone(),
+                return_b.clone(),
+            ],
+            vec![return_a, supply_a, return_b, supply_b],
+        ] {
+            let dist = distribution_with(&measurements, &ducts);
+            let err = parse_building(&duct_system_document(ATTIC_ENCLOSURE, &[&dist]))
+                .expect_err("both sides lack an apportionment basis");
+            match err {
+                HpxmlError::MissingField {
+                    path, system_id, ..
+                } => {
+                    assert_eq!(path, "Ducts/FractionDuctArea");
+                    assert_eq!(system_id, "ReturnA");
+                }
+                other => panic!("expected MissingField, got {other:?}"),
+            }
+        }
+    }
+
+    /// Two `<AirDistribution>` systems apportion independently and sum
+    /// additively across systems.
+    #[test]
+    fn duct_apportionment_distributions_are_independent() {
+        let first = distribution_with(
+            &[measurement("LeakA", "supply", &to_outside("CFM25", "100"))],
+            &[
+                duct_with("A1", "supply", "attic - unvented", Some("60"), None, None),
+                duct_with("A2", "supply", "attic - unvented", Some("40"), None, None),
+            ],
+        );
+        let second = distribution_with(
+            &[measurement("LeakB", "supply", &to_outside("CFM25", "50"))],
+            &[
+                duct_with("B1", "supply", "attic - unvented", Some("10"), None, None),
+                duct_with("B2", "supply", "attic - unvented", Some("10"), None, None),
+            ],
+        );
+        let building = parse_building(&duct_system_document(ATTIC_ENCLOSURE, &[&first, &second]))
+            .expect("both distributions must parse");
+        assert_close(duct_by_id(&building, "A1").leakage_cfm25.unwrap(), 60.0);
+        assert_close(duct_by_id(&building, "A2").leakage_cfm25.unwrap(), 40.0);
+        assert_close(duct_by_id(&building, "B1").leakage_cfm25.unwrap(), 25.0);
+        assert_close(duct_by_id(&building, "B2").leakage_cfm25.unwrap(), 25.0);
+        let (_, cfm25) = total_leakage(&building, DuctType::Supply);
+        assert_close(cfm25, 150.0);
     }
 
     /// A garage with a declared floor area, no slab and no foundation walls

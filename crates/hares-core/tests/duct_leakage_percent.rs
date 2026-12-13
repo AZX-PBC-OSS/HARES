@@ -205,3 +205,85 @@ fn resstock_duct_leakage_lowers_dse_against_negligible_leakage_control() {
          the 0.00067/0.00033 control: got {real_dse} vs {control_dse}"
     );
 }
+
+/// Replaces the fixture's single crawlspace supply `<Ducts>` with two
+/// same-location ducts carrying 60% and 40% of its surface area, so the
+/// per-`<AirDistribution>` leakage apportionment is exercised end to end.
+fn split_crawlspace_supply(xml: &str) -> String {
+    let marker = "<SystemIdentifier id='Ducts1'/>";
+    let marker_start = xml.find(marker).expect("the fixture declares Ducts1");
+    let open = xml[..marker_start]
+        .rfind("<Ducts>")
+        .expect("Ducts1 has an opening tag");
+    let close = marker_start
+        + xml[marker_start..].find("</Ducts>").expect("Ducts1 closes")
+        + "</Ducts>".len();
+    let block = &xml[open..close];
+    let split = "<Ducts><SystemIdentifier id='Ducts1a'/><DuctType>supply</DuctType>\
+         <DuctInsulationRValue>6.0</DuctInsulationRValue>\
+         <DuctLocation>crawlspace - vented</DuctLocation>\
+         <DuctSurfaceArea>206.307</DuctSurfaceArea></Ducts>\
+         <Ducts><SystemIdentifier id='Ducts1b'/><DuctType>supply</DuctType>\
+         <DuctInsulationRValue>6.0</DuctInsulationRValue>\
+         <DuctLocation>crawlspace - vented</DuctLocation>\
+         <DuctSurfaceArea>137.538</DuctSurfaceArea></Ducts>";
+    xml.replacen(block, split, 1)
+}
+
+/// A 60/40 split of the fixture's single crawlspace supply duct and the
+/// unsplit control resolve to the same ASHRAE 152 DSE and the same section
+/// 9.3 duct-leakage infiltration: the parsed shares conserve the measurement
+/// instead of double-counting it on every same-side sibling.
+#[test]
+fn split_crawlspace_supply_conserves_dse_and_infiltration() {
+    let xml = std::fs::read_to_string(fixture_dir().join("building.xml"))
+        .expect("the fixture HPXML reads");
+    let temp = tempfile::tempdir().expect("a temporary directory");
+    let split_path = temp.path().join("building.xml");
+    std::fs::write(&split_path, split_crawlspace_supply(&xml)).expect("the split HPXML writes");
+
+    let mut unsplit = build(&fixture_dir().join("building.xml"));
+    let mut split = build(&split_path);
+
+    let (split_supply, split_return) = resolved_leakage(&split);
+    assert_eq!(
+        split_supply.len(),
+        2,
+        "the split must produce two crawlspace supply ducts"
+    );
+    assert_eq!(split_return, vec![RETURN_LEAKAGE]);
+    let split_supply_sum: f64 = split_supply.iter().sum();
+    assert!(
+        approx_eq(split_supply_sum, SUPPLY_LEAKAGE, 1e-12),
+        "the split supply shares must sum to {SUPPLY_LEAKAGE}, got {split_supply_sum}"
+    );
+
+    let unsplit_config = unsplit.thermal_solver().config();
+    let split_config = split.thermal_solver().config();
+    assert!(
+        approx_eq(
+            split_config.supply_duct_leakage_m3_s,
+            unsplit_config.supply_duct_leakage_m3_s,
+            1e-12
+        ),
+        "section 9.3 supply infiltration must be conserved: split {} vs unsplit {}",
+        split_config.supply_duct_leakage_m3_s,
+        unsplit_config.supply_duct_leakage_m3_s
+    );
+    assert!(
+        approx_eq(
+            split_config.return_duct_leakage_m3_s,
+            unsplit_config.return_duct_leakage_m3_s,
+            1e-12
+        ),
+        "section 9.3 return infiltration must be conserved"
+    );
+
+    let unsplit_dse = observed_duct_dse(&mut unsplit, 1440);
+    let split_dse = observed_duct_dse(&mut split, 1440);
+    assert!(
+        approx_eq(split_dse, unsplit_dse, 1e-9),
+        "the split and unsplit configurations must produce the same ASHRAE 152 \
+         DSE: split {split_dse} vs unsplit {unsplit_dse}"
+    );
+}

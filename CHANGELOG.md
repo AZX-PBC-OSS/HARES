@@ -13,6 +13,22 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Changed: an HPXML `<AirDistribution>` that declares several same-side child
+  `<Ducts>` elements now apportions its `<DuctLeakageMeasurement>` across them
+  instead of copying the full measurement onto each. Supply and return are
+  apportioned independently in proportion to effective duct area
+  (`DuctSurfaceArea` scaled by an explicit `extension/DuctSurfaceAreaMultiplier`),
+  or by `FractionDuctArea` scaled by the same multiplier when no sibling
+  declares an area. A conditioned sibling receives no share when an
+  outside-conditioned sibling exists, and a valid nonthermal outside-conditioned
+  location (such as `exterior wall`) stays in the denominator before its
+  existing excluded-duct warning, so excluded leakage is never renormalized
+  onto modeled zones. A missing, mixed, or zero-total apportionment basis now
+  fails parsing closed with a typed error instead of silently double-counting.
+  `DuctSystem.surface_area_m2` is now the effective area after the multiplier
+  (bitwise unchanged when the multiplier is absent or `1.0`). All twelve
+  `frame_golden` manifests remain bitwise identical.
+
 - Changed: DX cooling now evaluates its sensible heat ratio (SHR) at the
   stage bracket's steady full-on capacity and matching airflow, at the
   post-fan-shaft-heat entering air, instead of at the part-load-scaled
