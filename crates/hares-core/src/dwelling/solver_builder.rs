@@ -1880,9 +1880,9 @@ pub(crate) fn build_default_solvers(
     // Aggregate supply and return leakage fractions from all unconditioned zones,
     // then multiply by a rated fan flow estimate to get absolute leakage flows [m³/s].
     // Fan flow is estimated from hvac_capacity_w × standard 350 CFM/ton (midpoint
-    // of the 312–400 CFM/ton residential range).
+    // of the 312 to 400 CFM/ton residential range).
     {
-        use hares_input::hpxml::building::DuctType;
+        use hares_input::hpxml::{DuctLocation, building::DuctType};
         use hares_physics::constants::{CFM_TO_M3_S, W_PER_TON};
 
         const AIRFLOW_CFM_PER_TON: f64 = 350.0;
@@ -1895,6 +1895,15 @@ pub(crate) fn build_default_solvers(
                 continue;
             }
             for duct in &zone.duct_systems {
+                // A duct inside conditioned space leaks into the conditioned
+                // zone, not outside: it deposits no section 9.3 infiltration,
+                // matching `compute_duct_dse_params`'s DSE handling. The
+                // parser routes such ducts to the conditioned zone (already
+                // skipped above); the guard closes the asymmetry for
+                // programmatically built `Building` values.
+                if matches!(duct.location, DuctLocation::InsideConditionedSpace) {
+                    continue;
+                }
                 let leak = duct.leakage_fraction.unwrap_or(0.0);
                 match duct.duct_type {
                     DuctType::Supply => supply_leakage_frac += leak,
@@ -2242,7 +2251,9 @@ mod tests {
     use crate::resolved::SideRatioSource;
     use hares_envelope::INTERIOR_SOLAR_ABSORPTANCE_DEFAULT;
     use hares_envelope::InfiltrationMethod;
-    use hares_input::hpxml::{Boundary, BoundaryType, Window, Zone, ZoneType};
+    use hares_input::hpxml::{
+        Boundary, BoundaryType, DuctLocation, DuctSystem, DuctType, Window, Zone, ZoneType,
+    };
     use hares_physics::infiltration::{
         N_I_DEFAULT, ShieldingClass, TerrainClass, attic_ela_coefficients,
     };
@@ -2317,6 +2328,40 @@ mod tests {
             eri_calculation_version: None,
             ventilation_flow_schedule_col: None,
             ventilation_flow_schedule_values: Vec::new(),
+        }
+    }
+
+    /// One-hour simulation window at one-minute resolution: the assembly
+    /// tests' standard window.
+    fn hourly_sim_config() -> hares_input::SimulationConfig {
+        use chrono::TimeZone;
+
+        hares_input::SimulationConfig {
+            grid: Default::default(),
+            max_memory_rows: None,
+            scenario_seed: None,
+            schedule_diversity: Default::default(),
+            start_time: chrono::FixedOffset::east_opt(0)
+                .expect("UTC offset")
+                .with_ymd_and_hms(2026, 1, 1, 12, 0, 0)
+                .single()
+                .expect("timestamp"),
+            duration: chrono::Duration::hours(1),
+            time_res: chrono::Duration::minutes(1),
+            reports: Vec::new(),
+            diagnostics: false,
+            metrics: false,
+            output_chunk_size: 128,
+            setpoint_deadband_c: None,
+            master_seed: 0,
+            civil_timezone: None,
+            site_location: hares_input::SiteLocationOverride::default(),
+            max_consecutive_step_failures: hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
+            health_policy: hares_input::HealthPolicy::default(),
+            first_hour_interpolation: hares_input::FirstHour::default(),
+            weather_year: hares_input::WeatherYear::default(),
+            warmup: hares_input::Warmup::Disabled,
+            strict_envelope_lut: false,
         }
     }
 
@@ -2555,41 +2600,13 @@ mod tests {
     /// that silently wired the zone to a wrong id is gone.
     #[test]
     fn zone_without_environment_zone_is_an_assembly_error() {
-        use chrono::TimeZone;
-
         let building = building_with_zones(vec![
             zone_of_type(ZoneType::Conditioned),
             zone_of_type(ZoneType::Attic),
         ]);
         let env = env_with_zone_temps(&[21.0]);
 
-        let sim_config = hares_input::SimulationConfig {
-            grid: Default::default(),
-            max_memory_rows: None,
-            scenario_seed: None,
-            schedule_diversity: Default::default(),
-            start_time: chrono::FixedOffset::east_opt(0)
-                .expect("UTC offset")
-                .with_ymd_and_hms(2026, 1, 1, 12, 0, 0)
-                .single()
-                .expect("timestamp"),
-            duration: chrono::Duration::hours(1),
-            time_res: chrono::Duration::minutes(1),
-            reports: Vec::new(),
-            diagnostics: false,
-            metrics: false,
-            output_chunk_size: 128,
-            setpoint_deadband_c: None,
-            master_seed: 0,
-            civil_timezone: None,
-            site_location: hares_input::SiteLocationOverride::default(),
-            max_consecutive_step_failures: hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
-            health_policy: hares_input::HealthPolicy::default(),
-            first_hour_interpolation: hares_input::FirstHour::default(),
-            weather_year: hares_input::WeatherYear::default(),
-            warmup: hares_input::Warmup::Disabled,
-            strict_envelope_lut: false,
-        };
+        let sim_config = hourly_sim_config();
         let weather_avgs = super::WeatherAverages {
             avg_wind_m_s: 2.0,
             avg_ambient_c: 10.0,
@@ -2688,41 +2705,13 @@ mod tests {
     /// measurement."), it does not run the zone airtight.
     #[test]
     fn infiltration_with_no_measurement_and_no_constant_ach_is_a_build_error() {
-        use chrono::TimeZone;
-
         let mut building = building_with_zones(vec![zone_of_type(ZoneType::Conditioned)]);
         // The helper declares its own 0 ACH; the strict site needs the
         // un-declared building.
         building.infiltration_constant_ach = None;
         let env = env_with_zone_temps(&[21.0]);
 
-        let sim_config = hares_input::SimulationConfig {
-            grid: Default::default(),
-            max_memory_rows: None,
-            scenario_seed: None,
-            schedule_diversity: Default::default(),
-            start_time: chrono::FixedOffset::east_opt(0)
-                .expect("UTC offset")
-                .with_ymd_and_hms(2026, 1, 1, 12, 0, 0)
-                .single()
-                .expect("timestamp"),
-            duration: chrono::Duration::hours(1),
-            time_res: chrono::Duration::minutes(1),
-            reports: Vec::new(),
-            diagnostics: false,
-            metrics: false,
-            output_chunk_size: 128,
-            setpoint_deadband_c: None,
-            master_seed: 0,
-            civil_timezone: None,
-            site_location: hares_input::SiteLocationOverride::default(),
-            max_consecutive_step_failures: hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
-            health_policy: hares_input::HealthPolicy::default(),
-            first_hour_interpolation: hares_input::FirstHour::default(),
-            weather_year: hares_input::WeatherYear::default(),
-            warmup: hares_input::Warmup::Disabled,
-            strict_envelope_lut: false,
-        };
+        let sim_config = hourly_sim_config();
         let weather_avgs = super::WeatherAverages {
             avg_wind_m_s: 2.0,
             avg_ambient_c: 10.0,
@@ -5682,5 +5671,197 @@ occupancy = 1.0
             err_msg.contains("conflicting fluid types"),
             "error must mention conflicting fluid types, got: {err_msg}"
         );
+    }
+
+    fn duct_system(
+        id: &str,
+        duct_type: DuctType,
+        location: DuctLocation,
+        leakage_fraction: f64,
+    ) -> DuctSystem {
+        DuctSystem {
+            id: id.to_string(),
+            leakage_fraction: Some(leakage_fraction),
+            leakage_cfm25: None,
+            insulation_r_value_m2_k_w: None,
+            surface_area_m2: None,
+            location,
+            duct_type,
+        }
+    }
+
+    /// Builds the dwelling's solvers for `building` against an environment
+    /// with one zone per building zone at `temps_c`, and returns the thermal
+    /// solver's assembled config.
+    fn build_thermal_config(
+        building: &hares_input::Building,
+        temps_c: &[f64],
+    ) -> hares_envelope::ThermalSolverConfig {
+        let env = env_with_zone_temps(temps_c);
+        let weather_avgs = super::WeatherAverages {
+            avg_wind_m_s: 2.0,
+            avg_ambient_c: 10.0,
+            avg_ground_c: 12.0,
+            wsf: None,
+        };
+        let mut warnings = crate::dwelling::WarningLog::new();
+        let bundle = super::build_default_solvers(
+            &env,
+            &hourly_sim_config(),
+            super::SolverInputs {
+                building,
+                defaults: &hares_input::DefaultsStore::empty(),
+                weather_avgs: &weather_avgs,
+                equipment_specs: &[],
+                overrides: None,
+                site_elevation_m: 0.0,
+                envelope_scales: &hares_input::EnvelopeScales::default(),
+                interior_lwr_method: hares_envelope::InteriorLwrMethod::StarMesh,
+            },
+            &mut warnings,
+        )
+        .unwrap_or_else(|err| panic!("the dwelling's solvers assemble: {err}"));
+        bundle.thermal.config().clone()
+    }
+
+    /// The rated fan flow the section 9.3 adjustment multiplies: the
+    /// building's HVAC capacity at the standard 350 CFM/ton.
+    fn rated_fan_flow_m3_s(capacity_w: f64) -> f64 {
+        use hares_physics::constants::{CFM_TO_M3_S, W_PER_TON};
+
+        (capacity_w / W_PER_TON) * 350.0 * CFM_TO_M3_S
+    }
+
+    /// A duct declared inside conditioned space contributes no section 9.3
+    /// leakage infiltration even when its `Zone` is unconditioned, matching
+    /// `compute_duct_dse_params`'s treatment; an otherwise identical duct in
+    /// a location outside conditioned space does contribute.
+    #[test]
+    fn section_9_3_skips_inside_conditioned_space_ducts_in_unconditioned_zones() {
+        for duct_type in [DuctType::Supply, DuctType::Return, DuctType::Unknown] {
+            let mut building = building_with_zones(vec![
+                zone_of_type(ZoneType::Conditioned),
+                Zone {
+                    duct_systems: vec![
+                        duct_system(
+                            "DuctsInside",
+                            duct_type,
+                            DuctLocation::InsideConditionedSpace,
+                            0.3,
+                        ),
+                        duct_system(
+                            "DuctsOutside",
+                            duct_type,
+                            DuctLocation::OutsideConditionedSpace,
+                            0.2,
+                        ),
+                    ],
+                    ..zone_of_type(ZoneType::Attic)
+                },
+            ]);
+            building.hvac_capacity_w = Some(36_000.0);
+
+            let config = build_thermal_config(&building, &[21.0, 35.0]);
+            let (supply_fraction, return_fraction) = match duct_type {
+                DuctType::Supply => (0.2, 0.0),
+                DuctType::Return => (0.0, 0.2),
+                DuctType::Unknown => (0.1, 0.1),
+            };
+            let fan_flow_m3_s = rated_fan_flow_m3_s(36_000.0);
+            assert!(
+                (config.supply_duct_leakage_m3_s - supply_fraction * fan_flow_m3_s).abs() < 1e-12,
+                "{duct_type:?}: only the outside-conditioned-space duct may reach \
+                 supply leakage, got {}",
+                config.supply_duct_leakage_m3_s
+            );
+            assert!(
+                (config.return_duct_leakage_m3_s - return_fraction * fan_flow_m3_s).abs() < 1e-12,
+                "{duct_type:?}: only the outside-conditioned-space duct may reach \
+                 return leakage, got {}",
+                config.return_duct_leakage_m3_s
+            );
+        }
+    }
+
+    /// The sample's leakage XML with the two CFM25 measurements rewritten as
+    /// explicit Percent fractions (supply, return) and the ducts' location
+    /// replaced by `duct_location`.
+    fn unconditioned_basement_building(
+        leakage_supply: &str,
+        leakage_return: &str,
+        duct_location: &str,
+    ) -> hares_input::Building {
+        let xml = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../../vendors/OCHRE/test/OS-HPXML Sample Files/\
+             base-foundation-unconditioned-basement.xml",
+        ))
+        .expect("the unconditioned-basement sample reads");
+        let xml = xml
+            .replace("<Units>CFM25</Units>", "<Units>Percent</Units>")
+            .replace(
+                "<Value>75.0</Value>",
+                &format!("<Value>{leakage_supply}</Value>"),
+            )
+            .replace(
+                "<Value>25.0</Value>",
+                &format!("<Value>{leakage_return}</Value>"),
+            )
+            .replace(
+                "<DuctLocation>basement - unconditioned</DuctLocation>",
+                &format!("<DuctLocation>{duct_location}</DuctLocation>"),
+            );
+        hares_input::hpxml::parse_hpxml_str(&xml)
+            .unwrap_or_else(|err| panic!("the edited sample parses: {err}"))
+    }
+
+    /// Through the real HPXML parse and dwelling composition, the
+    /// unconditioned-basement sample's fractional duct leakage becomes the
+    /// section 9.3 infiltration flows in the thermal solver's config: each
+    /// side's fraction times the capacity-derived rated fan flow.
+    #[test]
+    fn unconditioned_basement_leakage_becomes_solver_infiltration() {
+        let building = unconditioned_basement_building("0.30", "0.20", "basement - unconditioned");
+        // The fixture declares 36000 Btu/hr of heating capacity, which the
+        // parser converts to watts.
+        let capacity_w = building
+            .hvac_capacity_w
+            .expect("the fixture declares a space-conditioning capacity");
+        assert!(
+            capacity_w > 0.0,
+            "the capacity must feed the fan-flow estimate"
+        );
+
+        // The parser sorts zones conditioned, attic, foundation.
+        let config = build_thermal_config(&building, &[21.0, 35.0, 15.0]);
+        let fan_flow_m3_s = rated_fan_flow_m3_s(capacity_w);
+        assert!(
+            (config.supply_duct_leakage_m3_s - 0.30 * fan_flow_m3_s).abs() < 1e-12,
+            "supply leakage must be 0.30 * rated fan flow, got {}",
+            config.supply_duct_leakage_m3_s
+        );
+        assert!(
+            (config.return_duct_leakage_m3_s - 0.20 * fan_flow_m3_s).abs() < 1e-12,
+            "return leakage must be 0.20 * rated fan flow, got {}",
+            config.return_duct_leakage_m3_s
+        );
+    }
+
+    /// The same dwelling with the ducts moved into conditioned space, via
+    /// either HPXML label that maps there, adds no leakage infiltration on
+    /// either side.
+    #[test]
+    fn ducts_in_conditioned_locations_add_no_leakage_infiltration() {
+        for location in ["living space", "basement - conditioned"] {
+            let building = unconditioned_basement_building("0.30", "0.20", location);
+            let config = build_thermal_config(&building, &[21.0, 35.0, 15.0]);
+            assert_eq!(
+                config.supply_duct_leakage_m3_s, 0.0,
+                "{location}: supply leakage must be zero"
+            );
+            assert_eq!(
+                config.return_duct_leakage_m3_s, 0.0,
+                "{location}: return leakage must be zero"
+            );
+        }
     }
 }

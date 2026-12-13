@@ -258,6 +258,10 @@ pub struct Window {
 pub enum DuctLocation {
     InsideConditionedSpace,
     OutsideConditionedSpace,
+    /// A location the parser does not classify into the other two. The HPXML
+    /// parser fails closed on an unrecognized `<DuctLocation>` rather than
+    /// producing this variant; it is retained for callers that build a
+    /// [`DuctSystem`] directly.
     Other(String),
 }
 
@@ -1355,9 +1359,11 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
     // area nor a surface touching it has no geometry and is no zone; its
     // dropping is reported below instead of passing silently. A zone ducts
     // run in stays, so their data is not dropped; with no geometry its
-    // volume is then an error.
+    // volume is then an error. A duct naming a modeled zone the building
+    // does not declare fails closed in `parse_duct_systems` rather than
+    // being dropped.
     assign_walls_to_zones(&boundaries, &mut zones);
-    parse_duct_systems(details, &mut zones)?;
+    parse_duct_systems(details, &mut zones, &mut parse_warnings)?;
     report_empty_declared_zones(
         &zones,
         &boundaries,
@@ -3861,6 +3867,7 @@ fn assign_walls_to_zones(boundaries: &[Boundary], zones: &mut HashMap<String, Zo
 fn parse_duct_systems(
     details: &XmlNode,
     zones: &mut HashMap<String, Zone>,
+    parse_warnings: &mut Vec<Warning>,
 ) -> Result<(), HpxmlError> {
     let mut air_dist_nodes = Vec::new();
     details.descendants(&AIR_DISTRIBUTION, &mut air_dist_nodes);
@@ -3892,18 +3899,6 @@ fn parse_duct_systems(
                 ValueKind::Area,
             )?;
 
-            let location_text = duct_node
-                .first_descendant(&DUCT_LOCATION)
-                .map(|n| n.text.trim().to_string())
-                .or_else(|| {
-                    duct_node
-                        .first_descendant(&LOCATION)
-                        .map(|n| n.text.trim().to_string())
-                })
-                .unwrap_or_else(|| "outside".to_string());
-
-            let location = parse_duct_location(&location_text);
-
             let duct_type = duct_node
                 .first_descendant(&DUCT_TYPE)
                 .map(|n| match normalize_ascii(&n.text).as_str() {
@@ -3919,33 +3914,70 @@ fn parse_duct_systems(
                 })
                 .unwrap_or(DuctType::Unknown);
 
-            let zone_key = if location_text.to_ascii_lowercase().contains("condition") {
-                "conditioned"
-            } else if location_text.to_ascii_lowercase().contains("attic") {
-                "attic"
-            } else if location_text.to_ascii_lowercase().contains("garage") {
-                "garage"
-            } else if location_text.to_ascii_lowercase().contains("foundation")
-                || location_text.to_ascii_lowercase().contains("basement")
-                || location_text.to_ascii_lowercase().contains("crawl")
-            {
-                "foundation"
-            } else {
-                "outdoor"
-            }
-            .to_string();
+            // `<DuctLocation>` is the current HPXML element; the legacy
+            // `<Location>` is read only when it is absent. A present but
+            // empty element is a value, not an absence, so the other element
+            // is never consulted once the first is found.
+            let location_text = duct_node
+                .first_descendant(&DUCT_LOCATION)
+                .or_else(|| duct_node.first_descendant(&LOCATION))
+                .map(|n| n.text.trim().to_string());
 
-            if let Some(zone) = zones.get_mut(&zone_key) {
-                zone.duct_systems.push(DuctSystem {
-                    id,
-                    leakage_fraction,
-                    leakage_cfm25,
-                    insulation_r_value_m2_k_w,
-                    surface_area_m2,
-                    location,
-                    duct_type,
+            let Some(raw) = location_text else {
+                parse_warnings.push(Warning::new(
+                    "hpxml",
+                    format!(
+                        "duct '{id}' omits DuctLocation; no location default is applied, \
+                         so the duct is excluded from ASHRAE 152 DSE and section 9.3 \
+                         duct-leakage infiltration"
+                    ),
+                ));
+                continue;
+            };
+
+            let Some(classified) = classify_duct_location(&raw) else {
+                return Err(HpxmlError::InvalidField {
+                    path: "Ducts/DuctLocation",
+                    system_kind: "Ducts",
+                    system_id: id,
+                    value_received: raw,
+                    reason: std::borrow::Cow::Borrowed("unrecognized HPXML DuctLocation value"),
                 });
+            };
+
+            if !is_modelled_thermal_zone(&classified.zone_type) {
+                parse_warnings.push(Warning::new(
+                    "hpxml",
+                    format!(
+                        "duct '{id}' has DuctLocation '{raw}'; this location has no modeled \
+                         thermal zone, so the duct is excluded from ASHRAE 152 DSE and \
+                         section 9.3 duct-leakage infiltration"
+                    ),
+                ));
+                continue;
             }
+
+            let key = zone_key(&classified.zone_type);
+            let Some(zone) = zones.get_mut(&key) else {
+                return Err(HpxmlError::InvalidField {
+                    path: "Ducts/DuctLocation",
+                    system_kind: "Ducts",
+                    system_id: id,
+                    value_received: raw,
+                    reason: std::borrow::Cow::Owned(format!(
+                        "the building models no '{key}' thermal zone for this duct location"
+                    )),
+                });
+            };
+            zone.duct_systems.push(DuctSystem {
+                id,
+                leakage_fraction,
+                leakage_cfm25,
+                insulation_r_value_m2_k_w,
+                surface_area_m2,
+                location: classified.location,
+                duct_type,
+            });
         }
     }
     Ok(())
@@ -4847,20 +4879,74 @@ fn rewrite_adjacent_zone_pair(
     }
 }
 
-fn parse_duct_location(text: &str) -> DuctLocation {
+/// One HPXML `<DuctLocation>` value resolved to the duct's loss class and
+/// the modeled thermal zone the duct runs in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClassifiedDuctLocation {
+    location: DuctLocation,
+    zone_type: ZoneType,
+}
+
+/// Classify one HPXML `DuctLocation_simple` value exactly, or `None` when
+/// the value is not one of the 29 the schema enumerates.
+///
+/// The match is exact after `normalize_ascii` (trim plus ASCII lowercase):
+/// the schema's `"basement - unconditioned"` must not collide with
+/// `"basement - conditioned"` the way a `contains("condition")` test does,
+/// and a value the schema does not enumerate is rejected rather than
+/// approximated. The returned zone type is the modeled zone the duct's
+/// losses deposit into; `is_modelled_thermal_zone` tells the caller whether
+/// that zone must exist and whether the duct participates in DSE and
+/// leakage infiltration.
+fn classify_duct_location(text: &str) -> Option<ClassifiedDuctLocation> {
     let norm = normalize_ascii(text);
-    if norm.contains("condition") {
-        DuctLocation::InsideConditionedSpace
-    } else if norm.contains("out")
-        || norm.contains("attic")
-        || norm.contains("garage")
-        || norm.contains("crawl")
-        || norm.contains("basement")
-    {
-        DuctLocation::OutsideConditionedSpace
-    } else {
-        DuctLocation::Other(text.trim().to_string())
-    }
+    let (location, zone_type) = match norm.as_str() {
+        // The conditioned space, including a conditioned foundation merged
+        // into it (OS-HPXML geometry.rb `create_or_get_space`).
+        "conditioned space"
+        | "living space"
+        | "basement - conditioned"
+        | "crawlspace - conditioned"
+        | "attic - conditioned"
+        | "garage - conditioned" => (DuctLocation::InsideConditionedSpace, ZoneType::Conditioned),
+
+        // Modeled unconditioned zones: the duct's losses deposit into the
+        // declared Attic, Garage or Foundation zone.
+        "attic" | "attic - unconditioned" | "attic - unvented" | "attic - vented" => {
+            (DuctLocation::OutsideConditionedSpace, ZoneType::Attic)
+        }
+        "garage" | "garage - unconditioned" => {
+            (DuctLocation::OutsideConditionedSpace, ZoneType::Garage)
+        }
+        "basement"
+        | "basement - unconditioned"
+        | "crawlspace"
+        | "crawlspace - unconditioned"
+        | "crawlspace - unvented"
+        | "crawlspace - vented" => (DuctLocation::OutsideConditionedSpace, ZoneType::Foundation),
+
+        // Valid nonthermal locations: no modeled thermal zone, so the duct
+        // is excluded from DSE and leakage infiltration with a warning.
+        "outside" | "roof deck" => (DuctLocation::OutsideConditionedSpace, ZoneType::Outdoor),
+        "under slab" => (DuctLocation::OutsideConditionedSpace, ZoneType::Ground),
+        "other heated space"
+        | "other housing unit"
+        | "other multifamily buffer space"
+        | "other non-freezing space" => (DuctLocation::OutsideConditionedSpace, ZoneType::Adjacent),
+        "exterior wall"
+        | "manufactured home belly"
+        | "interstitial space"
+        | "unconditioned space" => (
+            DuctLocation::OutsideConditionedSpace,
+            ZoneType::Other(norm.clone()),
+        ),
+
+        _ => return None,
+    };
+    Some(ClassifiedDuctLocation {
+        location,
+        zone_type,
+    })
 }
 
 pub(crate) fn zone_key(zone_type: &ZoneType) -> String {
@@ -5109,7 +5195,7 @@ fn declared_foundation_zone_ids(details: &XmlNode) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        BoundaryType, DuctType, HpxmlError, ZoneType, assembly_framing_factor,
+        BoundaryType, DuctLocation, DuctType, HpxmlError, ZoneType, assembly_framing_factor,
         check_foundation_zone_invariant, parse_building, parse_xml_document,
     };
     use crate::hpxml::elements::TEXT;
@@ -5390,14 +5476,14 @@ mod tests {
                   <DuctType>supply</DuctType>
                   <DuctInsulationRValue>8</DuctInsulationRValue>
                   <DuctSurfaceArea>50</DuctSurfaceArea>
-                  <DuctLocation>attic vented</DuctLocation>
+                  <DuctLocation>attic - vented</DuctLocation>
                 </Ducts>
                 <Ducts>
                   <SystemIdentifier id="ReturnDuct"/>
                   <DuctType>return</DuctType>
                   <DuctInsulationRValue>4</DuctInsulationRValue>
                   <DuctSurfaceArea>30</DuctSurfaceArea>
-                  <DuctLocation>attic vented</DuctLocation>
+                  <DuctLocation>attic - vented</DuctLocation>
                 </Ducts>
               </AirDistribution>
             </DistributionSystemType>
@@ -10911,5 +10997,499 @@ mod tests {
             )
             .map(|b| zone_vented(&b, ZoneType::Foundation))
         });
+    }
+
+    // -------------------------------------------------------------------
+    // HPXML DuctLocation classification and zone routing.
+    //
+    // Every HPXML XSD `DuctLocation_simple` value classifies through one
+    // exact-match helper; a value the schema does not enumerate, an empty
+    // value, or a modeled zone the building does not declare fails the
+    // parse rather than silently dropping the duct. A valid nonthermal
+    // location and an omitted location warn and exclude the duct.
+    // -------------------------------------------------------------------
+
+    /// A minimal parseable HPXML whose `<Enclosure>` body is `enclosure` and
+    /// whose single supply `<Ducts>` carries `location_element` (the raw
+    /// `<DuctLocation>`/`<Location>` markup, or nothing for an omitted
+    /// location).
+    fn duct_location_document(enclosure: &str, location_element: &str) -> String {
+        format!(
+            r#"<HPXML schemaVersion="4.0" xmlns="http://hpxmlonline.com/2019/10">
+  <Building>
+    <BuildingDetails>
+      <BuildingSummary>
+        <Site><SiteType>suburban</SiteType></Site>
+        <BuildingConstruction>
+          <ConditionedFloorArea>1000</ConditionedFloorArea>
+          <ConditionedBuildingVolume>8000</ConditionedBuildingVolume>
+          <NumberofConditionedFloorsAboveGrade>1</NumberofConditionedFloorsAboveGrade>
+        </BuildingConstruction>
+      </BuildingSummary>
+      <Enclosure>{enclosure}</Enclosure>
+      <Systems>
+        <HVAC>
+          <HVACDistribution>
+            <DistributionSystemType>
+              <AirDistribution>
+                <DuctLeakageMeasurement>
+                  <SystemIdentifier id="LeakSupply"/>
+                  <DuctType>supply</DuctType>
+                  <DuctLeakage>
+                    <Value>0.10</Value>
+                    <Units>Percent</Units>
+                    <TotalOrToOutside>to outside</TotalOrToOutside>
+                  </DuctLeakage>
+                </DuctLeakageMeasurement>
+                <Ducts>
+                  <SystemIdentifier id="Duct1"/>
+                  <DuctType>supply</DuctType>
+                  <DuctSurfaceArea units="ft2">50</DuctSurfaceArea>
+                  {location_element}
+                </Ducts>
+              </AirDistribution>
+            </DistributionSystemType>
+          </HVACDistribution>
+        </HVAC>
+      </Systems>
+    </BuildingDetails>
+  </Building>
+</HPXML>"#
+        )
+    }
+
+    const ATTIC_ENCLOSURE: &str =
+        "<Attics><Attic><FloorArea units=\"ft2\">500</FloorArea></Attic></Attics>";
+    const GARAGE_ENCLOSURE: &str =
+        "<Garages><Garage><FloorArea units=\"ft2\">400</FloorArea></Garage></Garages>";
+    const FOUNDATION_ENCLOSURE: &str = "<Foundations><Foundation><FloorArea units=\"ft2\">800</FloorArea></Foundation></Foundations>";
+
+    fn zone_of(building: &super::Building, zone_type: ZoneType) -> &super::Zone {
+        building
+            .zones
+            .iter()
+            .find(|zone| zone.zone_type == zone_type)
+            .unwrap_or_else(|| panic!("no {zone_type:?} zone"))
+    }
+
+    fn duct_warnings(building: &super::Building) -> Vec<&str> {
+        building
+            .parse_warnings
+            .iter()
+            .filter(|warning| warning.message.starts_with("duct '"))
+            .map(|warning| warning.message.as_str())
+            .collect()
+    }
+
+    fn assert_invalid_duct_location(err: HpxmlError, value: &str, reason: &str) {
+        match err {
+            HpxmlError::InvalidField {
+                path,
+                system_kind,
+                system_id,
+                value_received,
+                reason: actual_reason,
+            } => {
+                assert_eq!(path, "Ducts/DuctLocation");
+                assert_eq!(system_kind, "Ducts");
+                assert_eq!(system_id, "Duct1");
+                assert_eq!(value_received, value);
+                assert_eq!(actual_reason, reason);
+            }
+            other => panic!("expected InvalidField for '{value}', got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn all_29_hpxml_duct_locations_classify_exactly() {
+        use super::{classify_duct_location, is_modelled_thermal_zone};
+
+        // (labels, loss class, zone type, is a modeled thermal zone)
+        let groups: [(&[&str], DuctLocation, ZoneType, bool); 11] = [
+            (
+                &[
+                    "conditioned space",
+                    "living space",
+                    "basement - conditioned",
+                    "crawlspace - conditioned",
+                    "attic - conditioned",
+                    "garage - conditioned",
+                ],
+                DuctLocation::InsideConditionedSpace,
+                ZoneType::Conditioned,
+                true,
+            ),
+            (
+                &[
+                    "attic",
+                    "attic - unconditioned",
+                    "attic - unvented",
+                    "attic - vented",
+                ],
+                DuctLocation::OutsideConditionedSpace,
+                ZoneType::Attic,
+                true,
+            ),
+            (
+                &["garage", "garage - unconditioned"],
+                DuctLocation::OutsideConditionedSpace,
+                ZoneType::Garage,
+                true,
+            ),
+            (
+                &[
+                    "basement",
+                    "basement - unconditioned",
+                    "crawlspace",
+                    "crawlspace - unconditioned",
+                    "crawlspace - unvented",
+                    "crawlspace - vented",
+                ],
+                DuctLocation::OutsideConditionedSpace,
+                ZoneType::Foundation,
+                true,
+            ),
+            (
+                &["outside", "roof deck"],
+                DuctLocation::OutsideConditionedSpace,
+                ZoneType::Outdoor,
+                false,
+            ),
+            (
+                &["under slab"],
+                DuctLocation::OutsideConditionedSpace,
+                ZoneType::Ground,
+                false,
+            ),
+            (
+                &[
+                    "other heated space",
+                    "other housing unit",
+                    "other multifamily buffer space",
+                    "other non-freezing space",
+                ],
+                DuctLocation::OutsideConditionedSpace,
+                ZoneType::Adjacent,
+                false,
+            ),
+            (
+                &["exterior wall"],
+                DuctLocation::OutsideConditionedSpace,
+                ZoneType::Other("exterior wall".to_string()),
+                false,
+            ),
+            (
+                &["manufactured home belly"],
+                DuctLocation::OutsideConditionedSpace,
+                ZoneType::Other("manufactured home belly".to_string()),
+                false,
+            ),
+            (
+                &["interstitial space"],
+                DuctLocation::OutsideConditionedSpace,
+                ZoneType::Other("interstitial space".to_string()),
+                false,
+            ),
+            (
+                &["unconditioned space"],
+                DuctLocation::OutsideConditionedSpace,
+                ZoneType::Other("unconditioned space".to_string()),
+                false,
+            ),
+        ];
+
+        let mut count = 0;
+        for (labels, location, zone_type, modelled) in groups {
+            for &text in labels {
+                count += 1;
+                let classified = classify_duct_location(text)
+                    .unwrap_or_else(|| panic!("'{text}' must classify"));
+                assert_eq!(classified.location, location, "'{text}' location");
+                assert_eq!(classified.zone_type, zone_type, "'{text}' zone type");
+                assert_eq!(
+                    is_modelled_thermal_zone(&classified.zone_type),
+                    modelled,
+                    "'{text}' modelled"
+                );
+            }
+        }
+        assert_eq!(
+            count, 29,
+            "the HPXML DuctLocation_simple enumeration has 29 values"
+        );
+    }
+
+    #[test]
+    fn duct_location_classification_normalizes_trim_and_case() {
+        use super::classify_duct_location;
+        for (text, zone_type) in [
+            ("  ATTIC - VENTED  ", ZoneType::Attic),
+            ("Living Space", ZoneType::Conditioned),
+            ("\tBasement - Unconditioned\n", ZoneType::Foundation),
+            ("Under Slab", ZoneType::Ground),
+        ] {
+            let classified =
+                classify_duct_location(text).unwrap_or_else(|| panic!("'{text}' must classify"));
+            assert_eq!(classified.zone_type, zone_type, "'{text}'");
+        }
+    }
+
+    #[test]
+    fn unrecognized_or_empty_duct_locations_fail_closed() {
+        for value in [
+            "",
+            "   ",
+            "not conditioned",
+            "unknown_space",
+            "attic vented",
+        ] {
+            let err = parse_building(&duct_location_document(
+                "",
+                &format!("<DuctLocation>{value}</DuctLocation>"),
+            ))
+            .expect_err("the parse must fail closed");
+            assert_invalid_duct_location(
+                err,
+                value.trim(),
+                "unrecognized HPXML DuctLocation value",
+            );
+        }
+    }
+
+    #[test]
+    fn duct_targeting_an_undeclared_zone_fails_closed() {
+        for (location, key) in [
+            ("attic - unconditioned", "attic"),
+            ("basement - unconditioned", "foundation"),
+            ("garage - unconditioned", "garage"),
+        ] {
+            let err = parse_building(&duct_location_document(
+                "",
+                &format!("<DuctLocation>{location}</DuctLocation>"),
+            ))
+            .expect_err("the parse must fail closed");
+            assert_invalid_duct_location(
+                err,
+                location,
+                &format!("the building models no '{key}' thermal zone for this duct location"),
+            );
+        }
+    }
+
+    #[test]
+    fn unconditioned_basement_duct_on_slab_on_grade_fails_closed() {
+        let enclosure = "<Foundations><Foundation><FoundationType><SlabOnGrade/></FoundationType>\
+             <FloorArea units=\"ft2\">800</FloorArea></Foundation></Foundations>";
+        let err = parse_building(&duct_location_document(
+            enclosure,
+            "<DuctLocation>basement - unconditioned</DuctLocation>",
+        ))
+        .expect_err("a slab-on-grade foundation builds no foundation zone");
+        assert_invalid_duct_location(
+            err,
+            "basement - unconditioned",
+            "the building models no 'foundation' thermal zone for this duct location",
+        );
+    }
+
+    #[test]
+    fn unconditioned_duct_locations_attach_to_their_modeled_zone() {
+        for (location, enclosure, zone_type) in [
+            (
+                "basement - unconditioned",
+                FOUNDATION_ENCLOSURE,
+                ZoneType::Foundation,
+            ),
+            ("attic - unconditioned", ATTIC_ENCLOSURE, ZoneType::Attic),
+            ("garage - unconditioned", GARAGE_ENCLOSURE, ZoneType::Garage),
+        ] {
+            let building = parse_building(&duct_location_document(
+                enclosure,
+                &format!("<DuctLocation>{location}</DuctLocation>"),
+            ))
+            .unwrap_or_else(|e| panic!("{location}: {e:?}"));
+            let zone = zone_of(&building, zone_type);
+            assert_eq!(zone.duct_systems.len(), 1, "{location}");
+            assert_eq!(
+                zone.duct_systems[0].location,
+                DuctLocation::OutsideConditionedSpace,
+                "{location}"
+            );
+            assert!(
+                zone_of(&building, ZoneType::Conditioned)
+                    .duct_systems
+                    .is_empty(),
+                "{location}: an unconditioned duct must never attach to the conditioned zone"
+            );
+            assert!(duct_warnings(&building).is_empty(), "{location}");
+        }
+    }
+
+    #[test]
+    fn unconditioned_crawlspace_duct_keeps_the_vented_foundation_zone() {
+        let enclosure = "<Foundations><Foundation><FoundationType><Crawlspace><Vented>true</Vented>\
+             </Crawlspace></FoundationType><FloorArea units=\"ft2\">800</FloorArea></Foundation></Foundations>";
+        let building = parse_building(&duct_location_document(
+            enclosure,
+            "<DuctLocation>crawlspace - unconditioned</DuctLocation>",
+        ))
+        .expect("the parse must succeed");
+        let zone = zone_of(&building, ZoneType::Foundation);
+        assert!(
+            zone.vented,
+            "the crawlspace's declared Vented flag must survive"
+        );
+        assert_eq!(zone.duct_systems.len(), 1);
+        assert_eq!(
+            zone.duct_systems[0].location,
+            DuctLocation::OutsideConditionedSpace
+        );
+    }
+
+    #[test]
+    fn conditioned_duct_locations_attach_to_the_conditioned_zone() {
+        for location in [
+            "conditioned space",
+            "living space",
+            "basement - conditioned",
+            "crawlspace - conditioned",
+            "attic - conditioned",
+            "garage - conditioned",
+        ] {
+            let building = parse_building(&duct_location_document(
+                ATTIC_ENCLOSURE,
+                &format!("<DuctLocation>{location}</DuctLocation>"),
+            ))
+            .unwrap_or_else(|e| panic!("{location}: {e:?}"));
+            let zone = zone_of(&building, ZoneType::Conditioned);
+            assert_eq!(zone.duct_systems.len(), 1, "{location}");
+            assert_eq!(
+                zone.duct_systems[0].location,
+                DuctLocation::InsideConditionedSpace,
+                "{location}"
+            );
+            assert!(
+                duct_warnings(&building).is_empty(),
+                "{location}: {:?}",
+                duct_warnings(&building)
+            );
+        }
+    }
+
+    #[test]
+    fn nonthermal_duct_locations_warn_and_build_no_zone() {
+        for location in [
+            "outside",
+            "roof deck",
+            "under slab",
+            "other heated space",
+            "other housing unit",
+            "other multifamily buffer space",
+            "other non-freezing space",
+            "exterior wall",
+            "manufactured home belly",
+            "interstitial space",
+            "unconditioned space",
+        ] {
+            let building = parse_building(&duct_location_document(
+                "",
+                &format!("<DuctLocation>{location}</DuctLocation>"),
+            ))
+            .unwrap_or_else(|e| panic!("{location}: {e:?}"));
+            assert_eq!(
+                building.zones.len(),
+                1,
+                "{location}: only the conditioned zone may remain"
+            );
+            assert!(
+                building.zones.iter().all(|zone| {
+                    zone.zone_type == ZoneType::Conditioned && zone.duct_systems.is_empty()
+                }),
+                "{location}: no nonthermal zone may be fabricated to host the duct"
+            );
+            let warnings = duct_warnings(&building);
+            assert_eq!(warnings.len(), 1, "{location}: {warnings:?}");
+            let expected = format!(
+                "duct 'Duct1' has DuctLocation '{location}'; this location has no modeled \
+                 thermal zone, so the duct is excluded from ASHRAE 152 DSE and section 9.3 \
+                 duct-leakage infiltration"
+            );
+            assert_eq!(warnings[0], expected.as_str(), "{location}");
+            assert_eq!(
+                building
+                    .parse_warnings
+                    .iter()
+                    .find(|warning| warning.message.starts_with("duct '"))
+                    .map(|warning| warning.source.as_ref()),
+                Some("hpxml"),
+                "{location}: the duct warning must name the hpxml producer"
+            );
+        }
+    }
+
+    #[test]
+    fn omitted_duct_location_warns_and_is_excluded() {
+        let building = parse_building(&duct_location_document("", ""))
+            .expect("an omitted location must parse");
+        assert_eq!(
+            building.zones.len(),
+            1,
+            "only the conditioned zone may remain"
+        );
+        assert!(
+            building.zones.iter().all(|zone| {
+                zone.zone_type == ZoneType::Conditioned && zone.duct_systems.is_empty()
+            }),
+            "an omitted location must not fabricate a zone"
+        );
+        let warnings = duct_warnings(&building);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let expected = "duct 'Duct1' omits DuctLocation; no location default is applied, \
+             so the duct is excluded from ASHRAE 152 DSE and section 9.3 \
+             duct-leakage infiltration";
+        assert_eq!(warnings[0], expected);
+        assert_eq!(
+            building
+                .parse_warnings
+                .iter()
+                .find(|warning| warning.message == expected)
+                .map(|warning| warning.source.as_ref()),
+            Some("hpxml"),
+            "the omitted-location warning must name the hpxml producer"
+        );
+    }
+
+    #[test]
+    fn legacy_location_element_is_read_when_duct_location_is_absent() {
+        let building = parse_building(&duct_location_document(
+            ATTIC_ENCLOSURE,
+            "<Location>attic - unconditioned</Location>",
+        ))
+        .expect("a legacy Location must classify");
+        assert_eq!(zone_of(&building, ZoneType::Attic).duct_systems.len(), 1);
+        assert!(duct_warnings(&building).is_empty());
+    }
+
+    #[test]
+    fn duct_location_takes_precedence_over_the_legacy_location() {
+        let enclosure = format!("{ATTIC_ENCLOSURE}{GARAGE_ENCLOSURE}");
+        let building = parse_building(&duct_location_document(
+            &enclosure,
+            "<DuctLocation>attic - unconditioned</DuctLocation>\
+             <Location>garage - unconditioned</Location>",
+        ))
+        .expect("the parse must succeed");
+        assert_eq!(zone_of(&building, ZoneType::Attic).duct_systems.len(), 1);
+        assert!(zone_of(&building, ZoneType::Garage).duct_systems.is_empty());
+    }
+
+    #[test]
+    fn present_but_empty_duct_location_does_not_fall_through_to_location() {
+        let err = parse_building(&duct_location_document(
+            ATTIC_ENCLOSURE,
+            "<DuctLocation></DuctLocation><Location>attic - unconditioned</Location>",
+        ))
+        .expect_err("a present but empty DuctLocation must fail closed");
+        assert_invalid_duct_location(err, "", "unrecognized HPXML DuctLocation value");
     }
 }

@@ -1707,7 +1707,7 @@ mod tests {
                   <DuctType>supply</DuctType>
                   <DuctInsulationRValue units="hr-ft2-F/BTU">6</DuctInsulationRValue>
                   <DuctSurfaceArea units="ft2">150</DuctSurfaceArea>
-                  <DuctLocation>attic vented</DuctLocation>
+                  <DuctLocation>attic - vented</DuctLocation>
                 </Ducts>
               </AirDistribution>
             </DistributionSystemType>
