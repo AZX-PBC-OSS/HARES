@@ -1,20 +1,24 @@
 //! Ground heat transfer models.
 //!
 //! Implements the Kusuda-Achenbach undisturbed ground temperature model
-//! (EnergyPlus ERM 26.1 — Ground Heat Transfer: Undisturbed Ground Temperature Model — Kusuda-Achenbach), the ASHRAE 90.1-2022
-//! perimeter conduction factor (F2) method for slab-on-grade heat loss,
-//! and the `SourceTemperature` enum for heat pump source-side temperature
-//! selection (air-source, ground-source, water-source).
+//! (EnergyPlus ERM 26.1, Undisturbed Ground Temperature Model: Kusuda-Achenbach),
+//! the ISO 13370:2017 reduced annual-harmonic slab-on-grade and buried-slab
+//! ground heat transfer kernel, the ASHRAE 90.1-2022 perimeter conduction factor
+//! (F2) method for slab-on-grade heat loss, and the `SourceTemperature` enum for
+//! heat pump source-side temperature selection (air-source, ground-source,
+//! water-source).
 //!
 //! Reference:
 //! - Kusuda, T. and Achenbach, P.R. (1965), "Earth Temperatures and Thermal
 //!   Diffusivity at Selected Stations in the United States", ASHRAE Transactions,
 //!   Vol. 71(1), pp. 61-74.
+//! - ISO 13370:2017, *Thermal performance of buildings. Heat transfer via the
+//!   ground. Calculation methods*, clause 9.3.2 and Annexes C and D.
 //! - ASHRAE Handbook of Fundamentals 2021, Ch. 27 (Heat, Air, and Moisture Control
-//!   in Building Assemblies — Examples) — below-grade heat transfer boundary
+//!   in Building Assemblies: Examples): below-grade heat transfer boundary
 //!   conditions for basement walls, slab-on-grade, and crawlspace floors.
-//! - ASHRAE 90.1-2022, Table A6.3.1 — slab-on-grade F-factor perimeter heat loss
-//!   coefficients, converted Btu/(h·ft·°F) → W/(m·K) via factor 1.73074.
+//! - ASHRAE 90.1-2022, Table A6.3.1: slab-on-grade F-factor perimeter heat loss
+//!   coefficients, converted Btu/(h·ft·°F) -> W/(m·K) via factor 1.73074.
 //! - EnergyPlus Engineering Reference: Ground Heat Transfer, "Undisturbed Ground
 //!   Temperature Model: Kusuda-Achenbach".
 
@@ -64,7 +68,7 @@ pub const DEFAULT_PHASE_DAY_SOUTHERN: f64 = 35.0 + 182.5;
 /// where the Kusuda-Achenbach model degenerates to tracking outdoor air.
 pub const DEFAULT_SLAB_GROUND_DEPTH_M: f64 = 0.5;
 
-/// Period [days] -- one year.
+/// Period `[days]` -- one year.
 const TAU_DAYS: f64 = 365.0;
 
 /// Kusuda-Achenbach undisturbed ground temperature model.
@@ -190,6 +194,702 @@ pub fn f2_coefficient(insulation_r_m2_k_w: f64, heated: bool) -> f64 {
         // Uninsulated slab
         if heated { 2.336 } else { 1.263 }
     }
+}
+
+// ---------------------------------------------------------------------------
+// ISO 13370:2017 reduced annual-harmonic slab ground model
+// ---------------------------------------------------------------------------
+
+/// Default soil thermal conductivity [W/(m*K)].
+///
+/// One `Btu/(h*ft*F)`, the ANSI/RESNET/ICC 301-2022 Addendum C and
+/// OpenStudio-HPXML default for sites that do not declare soil properties.
+pub const DEFAULT_SOIL_CONDUCTIVITY_W_M_K: f64 = BTU_PER_H_FT_F_TO_W_PER_M_K;
+
+/// ISO 13370:2017 downward interior surface resistance [m^2*K/W].
+///
+/// The standard fixes this value independently of the interior long-wave
+/// radiation network, so a slab assembled with a different StarMesh film still
+/// uses 0.17 m^2*K/W here.
+pub const ISO13370_R_SI_M2_K_W: f64 = 0.17;
+
+/// ISO 13370:2017 exterior surface resistance [m^2*K/W].
+pub const ISO13370_R_SE_M2_K_W: f64 = 0.04;
+
+/// Concrete thermal conductivity [W/(m*K)] used for the slab build-up.
+pub const ISO13370_CONCRETE_CONDUCTIVITY_W_M_K: f64 = 1.312675;
+
+/// ISO 13370 annual period `[days]`.
+pub const ISO13370_ANNUAL_PERIOD_DAYS: f64 = TAU_DAYS;
+
+/// Default foundation wall thickness `[m]` when no connected wall is resolved.
+pub const ISO13370_DEFAULT_WALL_THICKNESS_M: f64 = 0.30;
+
+/// Default connected foundation wall thickness `[m]` (8 in.).
+pub const ISO13370_CONNECTED_WALL_THICKNESS_M: f64 = 0.2032;
+
+/// Thermal conductivity [W/(m*K)] of the edge insulation assumed by the
+/// ISO 13370 Annex D equivalent-thickness correction.
+const EDGE_INSULATION_CONDUCTIVITY_W_M_K: f64 = 0.029;
+
+/// One `Btu/(h*ft*F)` in W/(m*K); converts ASHRAE tabulated F-factors to SI.
+const BTU_PER_H_FT_F_TO_W_PER_M_K: f64 = 1.730734666;
+
+/// One `h*ft^2*F/Btu` in m^2*K/W; converts ASHRAE tabulated R-values to SI.
+const R_IP_TO_SI_M2_K_W: f64 = 0.17611018368;
+
+/// One inch in metres.
+const INCH_M: f64 = 0.0254;
+
+/// Perimeter (edge) insulation layer for the ISO 13370 slab kernel.
+///
+/// ISO 13370 Annex D distinguishes vertical insulation applied to the slab edge
+/// (`m = 2`) from horizontal insulation extending inward from the perimeter
+/// (`m = 1`). The placement is carried by which field of [`SlabGroundInput`]
+/// holds the layer, so the layer itself only carries its extent and resistance.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SlabEdgeInsulation {
+    /// Insulation extent `[m]`: vertical depth below the slab or horizontal width
+    /// inward from the perimeter.
+    pub extent_m: f64,
+    /// Rated thermal resistance of the insulation [m^2*K/W].
+    pub r_m2_k_w: f64,
+}
+
+/// Pure-SI inputs for the ISO 13370:2017 reduced annual-harmonic slab kernel.
+///
+/// Every field is SI. Use [`DEFAULT_SOIL_CONDUCTIVITY_W_M_K`] and
+/// [`DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY`] when the site does not declare soil
+/// properties, and [`ISO13370_DEFAULT_WALL_THICKNESS_M`] when no connected
+/// foundation wall is resolved.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SlabGroundInput {
+    /// Slab floor area [m^2].
+    pub area_m2: f64,
+    /// Exposed perimeter of the slab `[m]`.
+    pub exposed_perimeter_m: f64,
+    /// Depth of the floor below the ground surface `[m]`; 0 for slab-on-grade.
+    pub burial_depth_m: f64,
+    /// Soil thermal conductivity [W/(m*K)].
+    pub soil_conductivity_w_m_k: f64,
+    /// Soil thermal diffusivity [m^2/day].
+    pub soil_diffusivity_m2_per_day: f64,
+    /// Thickness of the surrounding foundation wall `[m]`.
+    pub wall_thickness_m: f64,
+    /// Slab thickness `[m]`; 0 for a dirt crawlspace floor.
+    pub slab_thickness_m: f64,
+    /// Fraction of the floor covered by carpet in `[0, 1]`.
+    pub carpet_fraction: f64,
+    /// Rated carpet thermal resistance [m^2*K/W].
+    pub carpet_r_m2_k_w: f64,
+    /// Whole-slab insulation resistance under the entire floor [m^2*K/W].
+    pub whole_slab_insulation_r_m2_k_w: f64,
+    /// Vertical edge insulation, if present.
+    pub vertical_edge_insulation: Option<SlabEdgeInsulation>,
+    /// Horizontal edge insulation, if present.
+    pub horizontal_edge_insulation: Option<SlabEdgeInsulation>,
+}
+
+/// Steady-state and reduced annual-harmonic results of [`iso13370_slab_ground`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SlabGroundThermal {
+    /// Steady-state thermal transmittance of the slab [W/(m^2*K)].
+    pub u_eff_w_m2_k: f64,
+    /// Steady-state ground-coupled conductance [W/K].
+    pub h_ss_w_per_k: f64,
+    /// Reduced annual-harmonic (periodic) ground-coupled conductance [W/K].
+    pub h_pe_w_per_k: f64,
+    /// Fictitious soil resistance outside the floor build-up [m^2*K/W].
+    pub r_fictitious_m2_k_w: f64,
+    /// Total resistance from zone air to undisturbed ground [m^2*K/W].
+    pub r_total_m2_k_w: f64,
+    /// Equivalent Kusuda ground depth matching the periodic conductance `[m]`.
+    pub effective_ground_depth_m: f64,
+    /// Floor build-up resistance (concrete plus carpet plus whole-slab
+    /// insulation) [m^2*K/W].
+    pub r_floor_m2_k_w: f64,
+}
+
+/// Failure to compute the ISO 13370 slab ground model from the supplied input.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SlabGroundError {
+    /// An input was not finite.
+    #[error("{field} must be finite, got {value}")]
+    NonFinite {
+        /// Name of the offending input.
+        field: &'static str,
+        /// The non-finite value.
+        value: f64,
+    },
+    /// An input that must be strictly positive was not.
+    #[error("{field} must be positive, got {value}")]
+    NotPositive {
+        /// Name of the offending input.
+        field: &'static str,
+        /// The non-positive value.
+        value: f64,
+    },
+    /// An input that must be non-negative was negative.
+    #[error("{field} must be non-negative, got {value}")]
+    Negative {
+        /// Name of the offending input.
+        field: &'static str,
+        /// The negative value.
+        value: f64,
+    },
+    /// An input fell outside its permitted range.
+    #[error("{field} must lie in [{min}, {max}], got {value}")]
+    OutOfRange {
+        /// Name of the offending input.
+        field: &'static str,
+        /// The out-of-range value.
+        value: f64,
+        /// Inclusive lower bound.
+        min: f64,
+        /// Inclusive upper bound.
+        max: f64,
+    },
+    /// The derived steady-state conductance was not positive.
+    #[error("steady-state slab conductance must be positive, got {h_ss_w_per_k} W/K")]
+    NonPositiveSteadyStateConductance {
+        /// The non-positive steady-state conductance.
+        h_ss_w_per_k: f64,
+    },
+    /// The derived periodic conductance was not positive.
+    #[error("periodic slab conductance must be positive, got {h_pe_w_per_k} W/K")]
+    NonPositivePeriodicConductance {
+        /// The non-positive periodic conductance.
+        h_pe_w_per_k: f64,
+    },
+    /// The derived periodic conductance exceeded the steady-state conductance.
+    #[error(
+        "periodic conductance {h_pe_w_per_k} W/K exceeds steady-state conductance \
+         {h_ss_w_per_k} W/K"
+    )]
+    PeriodicExceedsSteadyState {
+        /// The periodic conductance.
+        h_pe_w_per_k: f64,
+        /// The steady-state conductance.
+        h_ss_w_per_k: f64,
+    },
+    /// The derived fictitious soil resistance was not positive.
+    #[error("fictitious soil resistance must be positive, got {r_fictitious_m2_k_w} m^2*K/W")]
+    NonPositiveFictitiousResistance {
+        /// The non-positive fictitious soil resistance.
+        r_fictitious_m2_k_w: f64,
+    },
+}
+
+/// Steady-state and reduced annual-harmonic ground heat transfer for a slab.
+///
+/// Implements the ISO 13370:2017 characteristic dimension and floor transmittance
+/// (clause 9.3.2), the Annex D edge-insulation correction, and the Annex C
+/// periodic conductance that maps onto an equivalent Kusuda ground depth.
+///
+/// The model is pure SI and fail-closed: non-finite or out-of-domain inputs and
+/// non-physical derived states return a typed [`SlabGroundError`] rather than
+/// clamping or panicking.
+///
+/// # Errors
+///
+/// Returns [`SlabGroundError`] for non-finite or out-of-domain inputs, and for
+/// derived states with a non-positive steady-state or periodic conductance, a
+/// periodic conductance above the steady-state conductance, or a non-positive
+/// fictitious soil resistance.
+pub fn iso13370_slab_ground(input: &SlabGroundInput) -> Result<SlabGroundThermal, SlabGroundError> {
+    validate_slab_ground_input(input)?;
+
+    let lambda_g = input.soil_conductivity_w_m_k;
+    let r_concrete = if input.slab_thickness_m > 0.0 {
+        input.slab_thickness_m / ISO13370_CONCRETE_CONDUCTIVITY_W_M_K
+    } else {
+        0.0
+    };
+    let r_carpet = input.carpet_fraction * input.carpet_r_m2_k_w;
+    let r_f = r_concrete + r_carpet + input.whole_slab_insulation_r_m2_k_w;
+
+    let b_prime = input.area_m2 / (0.5 * input.exposed_perimeter_m);
+    let d_t =
+        input.wall_thickness_m + lambda_g * (ISO13370_R_SI_M2_K_W + r_f + ISO13370_R_SE_M2_K_W);
+    let x = d_t + 0.5 * input.burial_depth_m;
+
+    // ISO 13370:2017 clause 9.3.2 floor transmittance. The two branches are
+    // C^0-continuous at x = b_prime to within 0.014%.
+    let u_bf = if x < b_prime {
+        (2.0 * lambda_g / (PI * b_prime + x)) * libm::log(PI * b_prime / x + 1.0)
+    } else {
+        lambda_g / (0.457 * b_prime + x)
+    };
+
+    let delta = (input.soil_diffusivity_m2_per_day * ISO13370_ANNUAL_PERIOD_DAYS / PI).sqrt();
+    let edge = select_edge_effect(input, lambda_g, d_t, delta);
+
+    let h_ss = input.area_m2 * u_bf + input.exposed_perimeter_m * edge.psi_ge_w_per_m_k;
+    if !h_ss.is_finite() || h_ss <= 0.0 {
+        return Err(SlabGroundError::NonPositiveSteadyStateConductance { h_ss_w_per_k: h_ss });
+    }
+    let u_eff = h_ss / input.area_m2;
+
+    let h_pe = 0.37
+        * input.exposed_perimeter_m
+        * lambda_g
+        * libm::exp(-input.burial_depth_m / delta)
+        * edge.periodic_log_factor;
+    if !h_pe.is_finite() || h_pe <= 0.0 {
+        return Err(SlabGroundError::NonPositivePeriodicConductance { h_pe_w_per_k: h_pe });
+    }
+    if h_pe > h_ss {
+        return Err(SlabGroundError::PeriodicExceedsSteadyState {
+            h_pe_w_per_k: h_pe,
+            h_ss_w_per_k: h_ss,
+        });
+    }
+
+    let r_fictitious = 1.0 / u_eff - ISO13370_R_SI_M2_K_W - r_f;
+    if !r_fictitious.is_finite() || r_fictitious <= 0.0 {
+        return Err(SlabGroundError::NonPositiveFictitiousResistance {
+            r_fictitious_m2_k_w: r_fictitious,
+        });
+    }
+
+    Ok(SlabGroundThermal {
+        u_eff_w_m2_k: u_eff,
+        h_ss_w_per_k: h_ss,
+        h_pe_w_per_k: h_pe,
+        r_fictitious_m2_k_w: r_fictitious,
+        r_total_m2_k_w: 1.0 / u_eff,
+        effective_ground_depth_m: -delta * libm::log(h_pe / h_ss),
+        r_floor_m2_k_w: r_f,
+    })
+}
+
+/// The steady-state and periodic edge-insulation effect selected for a slab.
+struct SlabEdgeEffect {
+    /// Edge conductance per unit perimeter [W/(m*K)]; non-positive, it reduces
+    /// the steady-state conductance.
+    psi_ge_w_per_m_k: f64,
+    /// Periodic logarithmic factor multiplying `0.37 * P * lambda_g * exp(-z/delta)`.
+    periodic_log_factor: f64,
+}
+
+/// Select the Annex D edge-insulation effect, taking the larger reduction when
+/// both vertical and horizontal edge insulation are supplied.
+fn select_edge_effect(
+    input: &SlabGroundInput,
+    lambda_g: f64,
+    d_t: f64,
+    delta: f64,
+) -> SlabEdgeEffect {
+    let vertical = input
+        .vertical_edge_insulation
+        .map(|edge| slab_edge_effect(edge, 2.0, lambda_g, d_t, delta));
+    let horizontal = input
+        .horizontal_edge_insulation
+        .map(|edge| slab_edge_effect(edge, 1.0, lambda_g, d_t, delta));
+    match (vertical, horizontal) {
+        (None, None) => SlabEdgeEffect {
+            psi_ge_w_per_m_k: 0.0,
+            periodic_log_factor: libm::log(delta / d_t + 1.0),
+        },
+        (Some(vertical), None) => vertical,
+        (None, Some(horizontal)) => horizontal,
+        (Some(vertical), Some(horizontal)) => {
+            if vertical.psi_ge_w_per_m_k <= horizontal.psi_ge_w_per_m_k {
+                vertical
+            } else {
+                horizontal
+            }
+        }
+    }
+}
+
+/// ISO 13370 Annex D edge-insulation effect for one layer.
+fn slab_edge_effect(
+    edge: SlabEdgeInsulation,
+    placement_factor: f64,
+    lambda_g: f64,
+    d_t: f64,
+    delta: f64,
+) -> SlabEdgeEffect {
+    let d_n = edge.r_m2_k_w * EDGE_INSULATION_CONDUCTIVITY_W_M_K;
+    let d_prime = (lambda_g * (edge.r_m2_k_w - d_n / lambda_g)).max(0.0);
+    let m_d = placement_factor * edge.extent_m;
+    let psi_ge =
+        -(lambda_g / PI) * (libm::log(m_d / d_t + 1.0) - libm::log(m_d / (d_t + d_prime) + 1.0));
+    let decay = libm::exp(-m_d / delta);
+    let periodic_log_factor = (1.0 - decay) * libm::log(delta / (d_t + d_prime) + 1.0)
+        + decay * libm::log(delta / d_t + 1.0);
+    SlabEdgeEffect {
+        psi_ge_w_per_m_k: psi_ge,
+        periodic_log_factor,
+    }
+}
+
+/// Validate every [`SlabGroundInput`] field before the kernel runs.
+fn validate_slab_ground_input(input: &SlabGroundInput) -> Result<(), SlabGroundError> {
+    require_finite("area_m2", input.area_m2)?;
+    require_positive("area_m2", input.area_m2)?;
+    require_finite("exposed_perimeter_m", input.exposed_perimeter_m)?;
+    require_positive("exposed_perimeter_m", input.exposed_perimeter_m)?;
+    require_finite("burial_depth_m", input.burial_depth_m)?;
+    require_non_negative("burial_depth_m", input.burial_depth_m)?;
+    require_finite("soil_conductivity_w_m_k", input.soil_conductivity_w_m_k)?;
+    require_positive("soil_conductivity_w_m_k", input.soil_conductivity_w_m_k)?;
+    require_finite(
+        "soil_diffusivity_m2_per_day",
+        input.soil_diffusivity_m2_per_day,
+    )?;
+    require_positive(
+        "soil_diffusivity_m2_per_day",
+        input.soil_diffusivity_m2_per_day,
+    )?;
+    require_finite("wall_thickness_m", input.wall_thickness_m)?;
+    require_positive("wall_thickness_m", input.wall_thickness_m)?;
+    require_finite("slab_thickness_m", input.slab_thickness_m)?;
+    require_non_negative("slab_thickness_m", input.slab_thickness_m)?;
+    require_finite("carpet_fraction", input.carpet_fraction)?;
+    if !(0.0..=1.0).contains(&input.carpet_fraction) {
+        return Err(SlabGroundError::OutOfRange {
+            field: "carpet_fraction",
+            value: input.carpet_fraction,
+            min: 0.0,
+            max: 1.0,
+        });
+    }
+    require_finite("carpet_r_m2_k_w", input.carpet_r_m2_k_w)?;
+    require_non_negative("carpet_r_m2_k_w", input.carpet_r_m2_k_w)?;
+    require_finite(
+        "whole_slab_insulation_r_m2_k_w",
+        input.whole_slab_insulation_r_m2_k_w,
+    )?;
+    require_non_negative(
+        "whole_slab_insulation_r_m2_k_w",
+        input.whole_slab_insulation_r_m2_k_w,
+    )?;
+    for (extent_field, r_field, edge) in [
+        (
+            "vertical_edge_insulation.extent_m",
+            "vertical_edge_insulation.r_m2_k_w",
+            input.vertical_edge_insulation,
+        ),
+        (
+            "horizontal_edge_insulation.extent_m",
+            "horizontal_edge_insulation.r_m2_k_w",
+            input.horizontal_edge_insulation,
+        ),
+    ] {
+        let Some(edge) = edge else { continue };
+        require_finite(extent_field, edge.extent_m)?;
+        require_positive(extent_field, edge.extent_m)?;
+        require_finite(r_field, edge.r_m2_k_w)?;
+        require_non_negative(r_field, edge.r_m2_k_w)?;
+    }
+    Ok(())
+}
+
+/// Require a finite input value.
+fn require_finite(field: &'static str, value: f64) -> Result<(), SlabGroundError> {
+    if value.is_finite() {
+        Ok(())
+    } else {
+        Err(SlabGroundError::NonFinite { field, value })
+    }
+}
+
+/// Require a strictly positive input value.
+fn require_positive(field: &'static str, value: f64) -> Result<(), SlabGroundError> {
+    if value > 0.0 {
+        Ok(())
+    } else {
+        Err(SlabGroundError::NotPositive { field, value })
+    }
+}
+
+/// Require a non-negative input value.
+fn require_non_negative(field: &'static str, value: f64) -> Result<(), SlabGroundError> {
+    if value >= 0.0 {
+        Ok(())
+    } else {
+        Err(SlabGroundError::Negative { field, value })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ASHRAE 90.1-2022 Table A6.3.1-1 slab F-factor API
+// ---------------------------------------------------------------------------
+
+/// Whether a slab-on-grade floor carries heating elements.
+///
+/// ASHRAE 90.1 defines a *heated* slab as one with heating elements within or
+/// beneath the slab; it is not a conditioned basement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlabHeating {
+    /// Slab without heating elements.
+    Unheated,
+    /// Radiant slab with heating elements within or beneath it.
+    Heated,
+}
+
+/// Slab-on-grade insulation configuration for [`f2_ashrae_90_1`].
+///
+/// Widths and depths are the tabulated ASHRAE 90.1 configurations
+/// (12/24/36/48 in.). R-values are SI `[m^2*K/W]`; the tabulated R bounds differ
+/// by configuration and interpolation never extrapolates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SlabInsulationConfiguration {
+    /// No perimeter or under-slab insulation.
+    Uninsulated,
+    /// Horizontal perimeter insulation extending `width_m` inward.
+    Horizontal {
+        /// Insulation width `[m]`; one of 12/24/36/48 in.
+        width_m: f64,
+        /// Rated insulation resistance [m^2*K/W].
+        r_m2_k_w: f64,
+    },
+    /// Vertical perimeter insulation extending `depth_m` downward.
+    Vertical {
+        /// Insulation depth `[m]`; one of 12/24/36/48 in.
+        depth_m: f64,
+        /// Rated insulation resistance [m^2*K/W].
+        r_m2_k_w: f64,
+    },
+    /// Continuous insulation around the perimeter and under the whole slab.
+    FullyInsulated {
+        /// Rated insulation resistance [m^2*K/W].
+        r_m2_k_w: f64,
+    },
+    /// Under-slab insulation spanning the entire slab without perimeter
+    /// insulation. ASHRAE 90.1 Table A6.3.1-1 does not tabulate this
+    /// configuration, so [`f2_ashrae_90_1`] rejects it rather than substituting
+    /// a neighbouring row.
+    UnderSlabOnly {
+        /// Rated insulation resistance [m^2*K/W].
+        r_m2_k_w: f64,
+    },
+}
+
+/// Failure to evaluate an ASHRAE 90.1 slab F-factor.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SlabF2Error {
+    /// The rated R-value was not finite.
+    #[error("rated R-value must be finite, got {r_m2_k_w} m^2*K/W")]
+    NonFiniteRValue {
+        /// The non-finite R-value.
+        r_m2_k_w: f64,
+    },
+    /// The rated R-value was negative.
+    #[error("rated R-value must be non-negative, got {r_m2_k_w} m^2*K/W")]
+    NegativeRValue {
+        /// The negative R-value.
+        r_m2_k_w: f64,
+    },
+    /// The rated R-value fell outside the tabulated bounds for the
+    /// configuration.
+    #[error(
+        "rated R-value {r_m2_k_w} m^2*K/W is outside the tabulated range \
+         [{min_m2_k_w}, {max_m2_k_w}] m^2*K/W"
+    )]
+    RValueOutOfRange {
+        /// The out-of-range R-value.
+        r_m2_k_w: f64,
+        /// Tabulated lower bound [m^2*K/W].
+        min_m2_k_w: f64,
+        /// Tabulated upper bound [m^2*K/W].
+        max_m2_k_w: f64,
+    },
+    /// The horizontal insulation width was not a tabulated value.
+    #[error("horizontal insulation width {width_m} m is not one of 12/24/36/48 in.")]
+    UnsupportedWidth {
+        /// The unsupported width `[m]`.
+        width_m: f64,
+    },
+    /// The vertical insulation depth was not a tabulated value.
+    #[error("vertical insulation depth {depth_m} m is not one of 12/24/36/48 in.")]
+    UnsupportedDepth {
+        /// The unsupported depth `[m]`.
+        depth_m: f64,
+    },
+    /// The configuration has no ASHRAE 90.1 Table A6.3.1-1 row.
+    #[error("the insulation configuration is not populated in ASHRAE 90.1 Table A6.3.1-1")]
+    UnpopulatedConfiguration,
+}
+
+/// ASHRAE 90.1 Table A6.3.1-1 slab-on-grade F-factor [W/(m*K)].
+///
+/// Returns the perimeter heat-loss factor for the requested insulation
+/// configuration and slab heating state, converting the tabulated
+/// `Btu/(h*ft*F)` value to SI. R-values are linearly interpolated between the
+/// tabulated columns; values outside the tabulated range, unsupported widths or
+/// depths, and unpopulated configurations return a typed [`SlabF2Error`] rather
+/// than extrapolating.
+///
+/// # Errors
+///
+/// Returns [`SlabF2Error`] for non-finite or negative R-values, R-values
+/// outside the configuration's tabulated bounds, widths or depths that are not
+/// one of 12/24/36/48 in., and the unpopulated [`SlabInsulationConfiguration::UnderSlabOnly`]
+/// configuration.
+pub fn f2_ashrae_90_1(
+    config: SlabInsulationConfiguration,
+    heating: SlabHeating,
+) -> Result<f64, SlabF2Error> {
+    let r_si = match config {
+        SlabInsulationConfiguration::Uninsulated => 0.0,
+        SlabInsulationConfiguration::Horizontal { r_m2_k_w, .. }
+        | SlabInsulationConfiguration::Vertical { r_m2_k_w, .. }
+        | SlabInsulationConfiguration::FullyInsulated { r_m2_k_w }
+        | SlabInsulationConfiguration::UnderSlabOnly { r_m2_k_w } => r_m2_k_w,
+    };
+    if !r_si.is_finite() {
+        return Err(SlabF2Error::NonFiniteRValue { r_m2_k_w: r_si });
+    }
+    if r_si < 0.0 {
+        return Err(SlabF2Error::NegativeRValue { r_m2_k_w: r_si });
+    }
+
+    let row = match config {
+        SlabInsulationConfiguration::Uninsulated => &ASHRAE_UNINSULATED_ROW,
+        SlabInsulationConfiguration::Horizontal { width_m, .. } => {
+            let index =
+                slab_extent_index(width_m).ok_or(SlabF2Error::UnsupportedWidth { width_m })?;
+            &ASHRAE_HORIZONTAL_ROWS[index]
+        }
+        SlabInsulationConfiguration::Vertical { depth_m, .. } => {
+            let index =
+                slab_extent_index(depth_m).ok_or(SlabF2Error::UnsupportedDepth { depth_m })?;
+            &ASHRAE_VERTICAL_ROWS[index]
+        }
+        SlabInsulationConfiguration::FullyInsulated { .. } => &ASHRAE_FULLY_INSULATED_ROW,
+        SlabInsulationConfiguration::UnderSlabOnly { .. } => {
+            return Err(SlabF2Error::UnpopulatedConfiguration);
+        }
+    };
+
+    let f_ip = interpolate_slab_f(row, r_si / R_IP_TO_SI_M2_K_W, heating)?;
+    Ok(f_ip * BTU_PER_H_FT_F_TO_W_PER_M_K)
+}
+
+/// One ASHRAE 90.1 Table A6.3.1-1 row: tabulated R-values [h*ft^2*F/Btu] and
+/// the matching unheated and heated F-factors [Btu/(h*ft*F)].
+struct AshraeSlabFRow {
+    r_ip: &'static [f64],
+    unheated_ip: &'static [f64],
+    heated_ip: &'static [f64],
+}
+
+/// ASHRAE 90.1 Table A6.3.1-1 uninsulated slab row.
+const ASHRAE_UNINSULATED_ROW: AshraeSlabFRow = AshraeSlabFRow {
+    r_ip: &[0.0],
+    unheated_ip: &[0.73],
+    heated_ip: &[1.35],
+};
+
+/// Horizontal perimeter insulation rows, in 12/24/36/48 in. order.
+const ASHRAE_HORIZONTAL_ROWS: [AshraeSlabFRow; 4] = [
+    AshraeSlabFRow {
+        r_ip: &[0.0, 5.0, 7.5, 10.0, 15.0],
+        unheated_ip: &[0.73, 0.72, 0.71, 0.71, 0.71],
+        heated_ip: &[1.35, 1.31, 1.31, 1.30, 1.30],
+    },
+    AshraeSlabFRow {
+        r_ip: &[0.0, 5.0, 7.5, 10.0, 15.0],
+        unheated_ip: &[0.73, 0.70, 0.70, 0.70, 0.69],
+        heated_ip: &[1.35, 1.28, 1.27, 1.26, 1.25],
+    },
+    AshraeSlabFRow {
+        r_ip: &[0.0, 5.0, 7.5, 10.0, 15.0],
+        unheated_ip: &[0.73, 0.68, 0.67, 0.66, 0.66],
+        heated_ip: &[1.35, 1.24, 1.21, 1.20, 1.18],
+    },
+    AshraeSlabFRow {
+        r_ip: &[0.0, 5.0, 7.5, 10.0, 15.0],
+        unheated_ip: &[0.73, 0.67, 0.65, 0.64, 0.63],
+        heated_ip: &[1.35, 1.20, 1.17, 1.13, 1.11],
+    },
+];
+
+/// Vertical perimeter insulation rows, in 12/24/36/48 in. order.
+const ASHRAE_VERTICAL_ROWS: [AshraeSlabFRow; 4] = [
+    AshraeSlabFRow {
+        r_ip: &[0.0, 5.0, 7.5, 10.0, 15.0, 20.0, 25.0, 30.0],
+        unheated_ip: &[0.73, 0.61, 0.60, 0.58, 0.57, 0.567, 0.565, 0.564],
+        heated_ip: &[1.35, 1.06, 1.02, 1.00, 0.98, 0.968, 0.964, 0.961],
+    },
+    AshraeSlabFRow {
+        r_ip: &[0.0, 5.0, 7.5, 10.0, 15.0, 20.0, 25.0, 30.0],
+        unheated_ip: &[0.73, 0.58, 0.56, 0.54, 0.52, 0.510, 0.505, 0.502],
+        heated_ip: &[1.35, 0.99, 0.95, 0.90, 0.86, 0.843, 0.832, 0.827],
+    },
+    AshraeSlabFRow {
+        r_ip: &[0.0, 5.0, 7.5, 10.0, 15.0, 20.0, 25.0, 30.0],
+        unheated_ip: &[0.73, 0.56, 0.53, 0.51, 0.48, 0.472, 0.464, 0.460],
+        heated_ip: &[1.35, 0.95, 0.89, 0.84, 0.79, 0.762, 0.747, 0.740],
+    },
+    AshraeSlabFRow {
+        r_ip: &[0.0, 5.0, 7.5, 10.0, 15.0, 20.0, 25.0, 30.0],
+        unheated_ip: &[0.73, 0.54, 0.51, 0.48, 0.45, 0.434, 0.424, 0.419],
+        heated_ip: &[1.35, 0.91, 0.85, 0.78, 0.72, 0.688, 0.671, 0.659],
+    },
+];
+
+/// ASHRAE 90.1 Table A6.3.1-1 fully insulated slab row.
+const ASHRAE_FULLY_INSULATED_ROW: AshraeSlabFRow = AshraeSlabFRow {
+    r_ip: &[
+        0.0, 5.0, 7.5, 10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0, 50.0, 55.0,
+    ],
+    unheated_ip: &[
+        0.73, 0.46, 0.41, 0.36, 0.30, 0.261, 0.233, 0.213, 0.198, 0.186, 0.176, 0.168, 0.161,
+    ],
+    heated_ip: &[
+        1.35, 0.74, 0.64, 0.55, 0.44, 0.373, 0.326, 0.296, 0.273, 0.255, 0.239, 0.227, 0.217,
+    ],
+};
+
+/// Match a tabulated 12/24/36/48 in. insulation extent to its row index.
+fn slab_extent_index(extent_m: f64) -> Option<usize> {
+    const EXTENT_TOLERANCE_M: f64 = 1e-6;
+    [12.0, 24.0, 36.0, 48.0]
+        .iter()
+        .position(|inches| (extent_m - inches * INCH_M).abs() <= EXTENT_TOLERANCE_M)
+}
+
+/// Linearly interpolate a tabulated F-factor row at an IP R-value.
+fn interpolate_slab_f(
+    row: &AshraeSlabFRow,
+    r_ip: f64,
+    heating: SlabHeating,
+) -> Result<f64, SlabF2Error> {
+    let values = match heating {
+        SlabHeating::Unheated => row.unheated_ip,
+        SlabHeating::Heated => row.heated_ip,
+    };
+    debug_assert_eq!(row.r_ip.len(), values.len());
+    let first = row.r_ip[0];
+    let last = row.r_ip[row.r_ip.len() - 1];
+    const R_TOLERANCE_IP: f64 = 1e-9;
+    if r_ip < first - R_TOLERANCE_IP || r_ip > last + R_TOLERANCE_IP {
+        return Err(SlabF2Error::RValueOutOfRange {
+            r_m2_k_w: r_ip * R_IP_TO_SI_M2_K_W,
+            min_m2_k_w: first * R_IP_TO_SI_M2_K_W,
+            max_m2_k_w: last * R_IP_TO_SI_M2_K_W,
+        });
+    }
+    let r_ip = r_ip.clamp(first, last);
+    for window in 1..row.r_ip.len() {
+        let lower = window - 1;
+        if r_ip <= row.r_ip[window] {
+            let span = row.r_ip[window] - row.r_ip[lower];
+            let fraction = if span > 0.0 {
+                (r_ip - row.r_ip[lower]) / span
+            } else {
+                0.0
+            };
+            return Ok(values[lower] + fraction * (values[window] - values[lower]));
+        }
+    }
+    Ok(values[values.len() - 1])
 }
 
 // ---------------------------------------------------------------------------
