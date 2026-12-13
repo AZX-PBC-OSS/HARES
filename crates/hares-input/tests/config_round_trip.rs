@@ -427,6 +427,7 @@ fn sample_tankless_water_heater_config() -> TanklessWaterHeaterConfig {
         zone_type: None,
         min_flow_kg_s: None,
         min_flow_gpm: None,
+        fixture_delivery_temp_c: None,
     }
 }
 
@@ -972,6 +973,32 @@ typed_config_tests!(
     HeatPumpWaterHeaterConfig,
     sample_heat_pump_water_heater_config
 );
+
+/// The tankless fixture target is an additive optional config field: an
+/// explicit value round-trips, while an unset value preserves the old
+/// serialized shape and deserializes as absent.
+#[test]
+fn tankless_fixture_delivery_temp_c_round_trips_and_is_omitted_when_unset() {
+    let configured = TanklessWaterHeaterConfig {
+        fixture_delivery_temp_c: Some(43.5),
+        ..sample_tankless_water_heater_config()
+    };
+    assert_round_trip(configured.clone());
+    assert_toml_round_trip(configured);
+
+    let unset = sample_tankless_water_heater_config();
+    let json = serde_json::to_value(&unset).unwrap();
+    assert!(json.get("fixture_delivery_temp_c").is_none());
+    let toml_text = toml::to_string(&unset).unwrap();
+    assert!(!toml_text.contains("fixture_delivery_temp_c"));
+
+    let legacy: TanklessWaterHeaterConfig = serde_json::from_value(serde_json::json!({
+        "fuel_type": "Gas"
+    }))
+    .unwrap();
+    assert_eq!(legacy.fixture_delivery_temp_c, None);
+}
+
 typed_config_tests!(
     round_trip_battery_config,
     deny_unknown_field_battery_config,

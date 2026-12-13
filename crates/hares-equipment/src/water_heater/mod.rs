@@ -34,8 +34,6 @@ impl DrawVolumeTracker {
 
     /// Register `draw_volume_l` for the given simulation hour (0-23).
     ///
-    /// Register `draw_volume_l` for the given simulation hour (0-23).
-    ///
     /// At hour boundaries the `observe` feature logs the completed hour's
     /// draw volume.
     pub(crate) fn accumulate(&mut self, draw_volume_l: f64, hour: u32) {
@@ -67,6 +65,37 @@ pub(crate) const DEFAULT_CONDUCTIVITY_W_M_K: f64 = 0.6;
 /// 50 US gallons in m³ (50 × 0.003785411784).
 pub(crate) const DEFAULT_TANK_VOLUME_M3: f64 = 0.189_270_589_2;
 pub(crate) const DEFAULT_MAX_TANK_TEMP_C: f64 = 60.0;
+/// Default fixture delivery temperature [deg C] (~105 F per OCHRE
+/// `Water.py:225` and OpenStudio-HPXML `hotwater_appliances.rb:356`).
+pub(crate) const DEFAULT_FIXTURE_DELIVERY_TEMP_C: f64 = 40.6;
+
+/// Thermostatic mixing valve (TMV) hot-water mass/volume fraction in `[0.0, 1.0]`.
+///
+/// Fraction of a mixed draw at `target_temp_c` supplied from the hot stream at
+/// `supply_temp_c` when blended with cold mains at `mains_temp_c`:
+/// - `target_temp_c <= mains_temp_c` -> `0.0` (cold mains already satisfies target;
+///   EnergyPlus `WaterUse.cc:1028-1030`).
+/// - `supply_temp_c <= target_temp_c` -> `1.0` (100% hot, no cold dilution;
+///   EnergyPlus `WaterUse.cc:1059-1061`, OCHRE `Water.py:315-316`).
+/// - `mains_temp_c < target_temp_c < supply_temp_c` ->
+///   `((target_temp_c - mains_temp_c) / (supply_temp_c - mains_temp_c).max(1e-9)).clamp(0.0, 1.0)`.
+#[inline]
+#[must_use]
+pub(crate) fn tmv_hot_fraction(target_temp_c: f64, supply_temp_c: f64, mains_temp_c: f64) -> f64 {
+    if target_temp_c <= mains_temp_c {
+        // Equal temperatures retain the legacy subtraction's signed zero for
+        // bitwise storage-tank parity; unequal values clamp to positive zero.
+        if target_temp_c == mains_temp_c {
+            target_temp_c - mains_temp_c
+        } else {
+            0.0
+        }
+    } else if supply_temp_c <= target_temp_c {
+        1.0
+    } else {
+        ((target_temp_c - mains_temp_c) / (supply_temp_c - mains_temp_c).max(1e-9)).clamp(0.0, 1.0)
+    }
+}
 
 /// The freeze-protection setpoint an unavailable period holds a water
 /// heater's tank at: OpenStudio-HPXML sets the water heater's setpoint to
@@ -453,8 +482,8 @@ mod tests {
     };
 
     use super::{
-        apply_jacket_r_value, draw_schedule_source, hysteresis_call, mains_temp_schedule_source,
-        resolve_storage_step_inputs,
+        DEFAULT_FIXTURE_DELIVERY_TEMP_C, apply_jacket_r_value, draw_schedule_source,
+        hysteresis_call, mains_temp_schedule_source, resolve_storage_step_inputs, tmv_hot_fraction,
     };
     use crate::EquipmentConfig;
     use crate::config::resolve_reactive_zip;
@@ -484,6 +513,117 @@ mod tests {
         assert!(hysteresis_call(boundary, setpoint, deadband, true));
         // Active heater exactly at setpoint: on → off (not < setpoint)
         assert!(!hysteresis_call(setpoint, setpoint, deadband, true));
+    }
+
+    /// Legacy inline TMV ratio the storage sites used before the shared
+    /// primitive existed: the outer guards in `step_tempered` leave the raw
+    /// volume untouched (ratio 1.0) when the tank outlet is at or below the
+    /// delivery target, and otherwise blend by the open-coded ratio.
+    fn legacy_storage_tmv_ratio(target_temp_c: f64, supply_temp_c: f64, mains_temp_c: f64) -> f64 {
+        if supply_temp_c <= target_temp_c {
+            1.0
+        } else {
+            ((target_temp_c - mains_temp_c) / (supply_temp_c - mains_temp_c).max(1e-9))
+                .clamp(0.0, 1.0)
+        }
+    }
+
+    #[test]
+    fn tmv_hot_fraction_regimes_match_specification() {
+        // Cold mains already at or above the target: no hot water needed.
+        assert_eq!(tmv_hot_fraction(40.6, 51.666_7, 40.6), 0.0);
+        assert_eq!(tmv_hot_fraction(35.0, 51.666_7, 40.0), 0.0);
+
+        // Supply at or below the target: 100% hot, no cold dilution.
+        assert_eq!(tmv_hot_fraction(40.6, 40.6, 10.0), 1.0);
+        assert_eq!(tmv_hot_fraction(40.6, 35.0, 10.0), 1.0);
+
+        // Interior mixing: linear blend between mains and supply.
+        let fraction = tmv_hot_fraction(40.6, 51.666_666_7, 10.0);
+        assert_eq!(fraction, (40.6 - 10.0) / (51.666_666_7 - 10.0));
+        assert!(fraction > 0.0 && fraction < 1.0);
+
+        // Degenerate supply == mains: the regime branches, not the blend.
+        assert_eq!(tmv_hot_fraction(30.0, 20.0, 20.0), 1.0);
+        assert_eq!(tmv_hot_fraction(20.0, 20.0, 20.0), 0.0);
+
+        // The clamp is defensive: with target < supply the blend is always
+        // inside [0, 1], including the guarded tiny-denominator case.
+        let tiny_gap = 1e-12_f64;
+        let target = 20.0 + tiny_gap / 2.0;
+        let clamped = tmv_hot_fraction(target, 20.0 + tiny_gap, 20.0);
+        assert_eq!(clamped, (target - 20.0) / 1e-9);
+        assert!(clamped > 0.0 && clamped < 1.0);
+    }
+
+    #[test]
+    fn tmv_hot_fraction_is_bitwise_identical_to_legacy_storage_ratio() {
+        let targets = [
+            2.0,
+            10.0,
+            17.05,
+            22.06,
+            28.08,
+            35.5,
+            DEFAULT_FIXTURE_DELIVERY_TEMP_C,
+            43.0,
+            51.666_666_7,
+            60.0,
+            65.0_f64.next_up(),
+        ];
+        let supplies = [
+            0.0,
+            10.0,
+            17.05,
+            22.06,
+            28.08,
+            40.0,
+            DEFAULT_FIXTURE_DELIVERY_TEMP_C,
+            43.0,
+            51.666_666_7,
+            60.0,
+            60.0_f64.next_up(),
+        ];
+        let mains_temps = [
+            0.0,
+            4.4,
+            10.0,
+            17.05,
+            22.06,
+            28.08,
+            40.0,
+            DEFAULT_FIXTURE_DELIVERY_TEMP_C,
+            51.666_666_7,
+        ];
+
+        for &target in &targets {
+            for &supply in &supplies {
+                for &mains in &mains_temps {
+                    // The storage sites only multiply by the ratio when the
+                    // outer guards guarantee the tank outlet (supply) is above
+                    // the delivery target; below that the raw volume flows
+                    // untouched, so the equivalence domain is supply > target.
+                    if supply <= target {
+                        continue;
+                    }
+                    let shared = tmv_hot_fraction(target, supply, mains);
+                    let legacy = legacy_storage_tmv_ratio(target, supply, mains);
+                    assert_eq!(
+                        shared.to_bits(),
+                        legacy.to_bits(),
+                        "tmv_hot_fraction({target}, {supply}, {mains}) diverged from the \
+                         legacy storage-tank ratio"
+                    );
+                    assert!((0.0..=1.0).contains(&shared));
+                }
+            }
+        }
+
+        // Zero Celsius is valid configuration and weather input. Preserve the
+        // legacy subtraction's sign when equal temperatures have unlike zero signs.
+        let shared = tmv_hot_fraction(-0.0, 60.0, 0.0);
+        let legacy = legacy_storage_tmv_ratio(-0.0, 60.0, 0.0);
+        assert_eq!(shared.to_bits(), legacy.to_bits());
     }
 
     fn base_config() -> EquipmentConfig {

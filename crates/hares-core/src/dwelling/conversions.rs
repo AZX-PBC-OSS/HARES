@@ -7240,6 +7240,7 @@ pub(super) mod tests {
             zone_type: None,
             min_flow_kg_s: None,
             min_flow_gpm: None,
+            fixture_delivery_temp_c: None,
         };
         let typed = hares_equipment::EquipmentConfig::from_typed(
             "Tankless Water Heater".to_string(),

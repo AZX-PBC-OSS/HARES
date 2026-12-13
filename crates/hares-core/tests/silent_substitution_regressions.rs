@@ -369,6 +369,7 @@ fn tankless_config(loop_id: Option<u16>) -> TanklessWaterHeaterConfig {
         zone_type: None,
         min_flow_kg_s: None,
         min_flow_gpm: None,
+        fixture_delivery_temp_c: None,
     }
 }
 

@@ -205,7 +205,7 @@ impl IndirectTank {
             mains_temp_c_source: None,
             appliance_draw_source: None,
             target_setpoint_c: DEFAULT_SETPOINT_C,
-            fixture_delivery_temp_c: 40.6,
+            fixture_delivery_temp_c: super::DEFAULT_FIXTURE_DELIVERY_TEMP_C,
             hot_draw_temp_c: None,
             dr_setpoint_offset_c: 0.0,
             dr_load_fraction: 1.0,
@@ -330,7 +330,9 @@ impl IndirectTank {
         });
 
         self.target_setpoint_c = self.setpoint_c;
-        self.fixture_delivery_temp_c = c.fixture_delivery_temp_c.unwrap_or(40.6);
+        self.fixture_delivery_temp_c = c
+            .fixture_delivery_temp_c
+            .unwrap_or(super::DEFAULT_FIXTURE_DELIVERY_TEMP_C);
         self.hot_draw_temp_c = c.hot_draw_temp_c;
         self.boiler_loop_flow_rate_kg_s = c
             .boiler_loop_flow_rate_kg_s

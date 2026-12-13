@@ -120,6 +120,7 @@ fn tankless_field_defaults() -> TanklessWaterHeaterConfig {
         min_flow_gpm: None,
         min_flow_kg_s: None,
         zone_type: None,
+        fixture_delivery_temp_c: None,
     }
 }
 
@@ -456,6 +457,7 @@ mod tests {
             zone_type: None,
             min_flow_kg_s: None,
             min_flow_gpm: None,
+            fixture_delivery_temp_c: None,
         };
         let ec = crate::config::EquipmentConfig::from_typed(
             "Gas Tankless Water Heater".to_string(),

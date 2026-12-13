@@ -674,6 +674,7 @@ pub fn tankless_wh_spec_from_py(wh: &PyTanklessWaterHeater) -> PyResult<Equipmen
             heating_capacity_w: wh.heating_capacity_w,
             setpoint_c: wh.setpoint_c,
             zone_id: Some(wh.zone_id),
+            fixture_delivery_temp_c: None,
             avg_water_draw_l_per_day: wh.avg_water_draw_l_per_day,
             equipment_id: None,
             loop_id: None,

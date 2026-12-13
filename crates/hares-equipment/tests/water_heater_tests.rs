@@ -200,6 +200,7 @@ fn tankless_config(
             zone_type: None,
             min_flow_kg_s: None,
             min_flow_gpm: None,
+            fixture_delivery_temp_c: None,
         },
     )
     .unwrap()
@@ -600,8 +601,10 @@ fn tankless_wh_uses_schedule_draw_and_mains_inputs() {
         "schedule draw must override config draw; got {draw_kg_s:.6} kg/s"
     );
     assert!(
-        (thermal_w - (0.05 * hares_physics::constants::CP_LIQUID_WATER_J_KG_K * 50.0)).abs() < 1e-6,
-        "tankless thermal output must use schedule draw and mains temp; got {thermal_w:.3} W"
+        (thermal_w - (0.05 * hares_physics::constants::CP_LIQUID_WATER_J_KG_K * (40.6 - 10.0)))
+            .abs()
+            < 1e-6,
+        "tankless thermal output must use the tempered fixture load (schedule draw and mains temp); got {thermal_w:.3} W"
     );
     assert!(
         (outlet_c - 60.0).abs() < 1e-12,

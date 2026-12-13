@@ -468,9 +468,8 @@ impl StratifiedTank {
             if outlet_est_c <= tmv.hot_draw_temp_c {
                 raw_hot_draw_m3
             } else {
-                let vol_ratio =
-                    (tmv.hot_draw_temp_c - mains_temp_c) / (outlet_est_c - mains_temp_c).max(1e-9);
-                raw_hot_draw_m3 * vol_ratio.clamp(0.0, 1.0)
+                raw_hot_draw_m3
+                    * super::tmv_hot_fraction(tmv.hot_draw_temp_c, outlet_est_c, mains_temp_c)
             }
         } else {
             raw_hot_draw_m3
@@ -498,9 +497,9 @@ impl StratifiedTank {
             if outlet_est_c <= tmv.tempered_draw_temp_c {
                 tempered_flow_m3_s * dt.as_secs_f64()
             } else {
-                let vol_ratio = (tmv.tempered_draw_temp_c - mains_temp_c)
-                    / (outlet_est_c - mains_temp_c).max(1e-9);
-                tempered_flow_m3_s * dt.as_secs_f64() * vol_ratio.clamp(0.0, 1.0)
+                tempered_flow_m3_s
+                    * dt.as_secs_f64()
+                    * super::tmv_hot_fraction(tmv.tempered_draw_temp_c, outlet_est_c, mains_temp_c)
             }
         } else {
             0.0

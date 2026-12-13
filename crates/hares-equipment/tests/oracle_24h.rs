@@ -839,6 +839,7 @@ fn oracle_tankless_wh_24h_constant_draw() {
             zone_type: None,
             min_flow_kg_s: None,
             min_flow_gpm: None,
+            fixture_delivery_temp_c: Some(40.6),
         },
     )
     .unwrap();
@@ -859,9 +860,9 @@ fn oracle_tankless_wh_24h_constant_draw() {
 
     let total_fuel_kwh = total_fuel_w_s / 3_600_000.0;
 
-    // Analytical: thermal = m_dot * cp * dT, fuel = thermal / efficiency
+    // Analytical: thermal = m_dot * cp * (T_fix - T_in), fuel = thermal / efficiency
     let cp_j_kg_k = 4183.0;
-    let delta_t = setpoint_c - inlet_temp_c;
+    let delta_t = 40.6 - inlet_temp_c;
     let thermal_demand_w = draw_kg_s * cp_j_kg_k * delta_t;
     let fuel_demand_w = thermal_demand_w / efficiency;
     let expected_fuel_kwh = fuel_demand_w * HOURS_24 / 1_000.0;

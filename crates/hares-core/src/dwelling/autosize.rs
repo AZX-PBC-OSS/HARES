@@ -884,9 +884,10 @@ pub fn autosize_water_heater_capacities(
 
         // Rebuild typed config from the (now updated) parameters so
         // downstream consumers see the autosized capacity and volume. A
-        // caller-supplied typed config carries its branch circuit on the
-        // payload; retain it when the parameter bag does not duplicate it.
+        // caller-supplied typed config may carry instance settings on its
+        // payload; retain them when the parameter bag does not duplicate them.
         preserve_typed_config_field(spec, "branch_circuit");
+        preserve_typed_config_field(spec, "fixture_delivery_temp_c");
         // A rebuild that fails is an error naming the water heater: silently
         // leaving the raw spec in place would run autosized parameters
         // through placeholder-capacity equipment.
@@ -3422,6 +3423,73 @@ mod tests {
             rebuilt.branch_circuit,
             serde_json::from_value(branch_circuit).expect("the expected branch circuit"),
             "the rebuild must not drop the typed instance's branch circuit"
+        );
+    }
+
+    /// A typed, autosized water heater spec keeps its `fixture_delivery_temp_c`
+    /// when the parameter bag does not duplicate that field (covering both
+    /// tankless and storage water heaters).
+    #[test]
+    fn typed_fixture_delivery_target_survives_the_water_heater_autosize_rebuild() {
+        let mut tankless_spec = wh_spec(
+            "Tankless Water Heater",
+            FuelType::Gas,
+            &[("autosize_water_heater_min_w", json!(50_000.0))],
+        );
+        let tankless_cfg: hares_equipment::TanklessWaterHeaterConfig =
+            serde_json::from_value(json!({
+                "fuel_type": "Gas",
+                "fixture_delivery_temp_c": 45.0
+            }))
+            .expect("the typed tankless config deserializes");
+        tankless_spec.typed_config = Some(
+            hares_equipment::EquipmentConfig::from_typed(
+                "Tankless Water Heater".to_string(),
+                "Tankless Water Heater".to_string(),
+                tankless_cfg,
+            )
+            .expect("the typed tankless config builds"),
+        );
+
+        let mut storage_spec = wh_spec("Electric Resistance Water Heater", FuelType::Electric, &[]);
+        let storage_cfg: hares_equipment::ElectricResistanceWaterHeaterConfig =
+            serde_json::from_value(json!({"fixture_delivery_temp_c": 43.5}))
+                .expect("the typed storage water-heater config deserializes");
+        storage_spec.typed_config = Some(
+            hares_equipment::EquipmentConfig::from_typed(
+                "Electric Resistance Water Heater".to_string(),
+                "Electric Resistance Water Heater".to_string(),
+                storage_cfg,
+            )
+            .expect("the typed storage water-heater config builds"),
+        );
+
+        let mut specs = vec![tankless_spec, storage_spec];
+        autosize_water_heater_capacities(&mut specs, Some(3.0), 10.0)
+            .expect("the typed water heaters autosize");
+
+        let rebuilt_tankless: hares_equipment::TanklessWaterHeaterConfig = specs[0]
+            .typed_config
+            .as_ref()
+            .expect("autosizing rebuilds the typed tankless config")
+            .typed()
+            .expect("the rebuilt tankless config deserializes");
+        assert_eq!(
+            rebuilt_tankless.fixture_delivery_temp_c,
+            Some(45.0),
+            "the rebuild must not drop the typed tankless fixture delivery target"
+        );
+
+        let rebuilt_storage: hares_equipment::ElectricResistanceWaterHeaterConfig = specs[1]
+            .typed_config
+            .as_ref()
+            .expect("autosizing rebuilds the typed storage config")
+            .typed()
+            .expect("the rebuilt storage config deserializes");
+        assert_eq!(
+            rebuilt_storage.fixture_delivery_temp_c,
+            Some(43.5),
+            "the rebuild must not drop the typed storage fixture delivery target"
         );
     }
 

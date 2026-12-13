@@ -347,7 +347,7 @@ class TestTypedSpecBuilderConstructions:
 
     BASE_SAMPLE = str(ROOT / "tests/fixtures/hpxml/ochre_samples/base.xml")
 
-    def make_blueprint(self, hpxml: str):
+    def make_blueprint(self, hpxml: str, overrides=None):
         bp = DwellingBlueprint.from_hpxml(
             hpxml,
             None,
@@ -359,6 +359,7 @@ class TestTypedSpecBuilderConstructions:
                 duration=timedelta(hours=24),
                 time_res=900,
             ),
+            overrides=overrides,
         )
         return bp
 
@@ -399,6 +400,53 @@ class TestTypedSpecBuilderConstructions:
             ),
         )
 
+    @pytest.mark.parametrize("autosize", [False, True], ids=["typed", "autosized"])
+    def test_tankless_fixture_delivery_override_reaches_typed_construction(
+        self, autosize
+    ):
+        name = "Tankless Water Heater"
+
+        def build(overrides):
+            bp = self.make_blueprint(self.BASE_SAMPLE, overrides=overrides)
+            bp.add_equipment(
+                TanklessWaterHeater(
+                    name=name,
+                    autosize=autosize,
+                    heating_capacity_w=30_000.0,
+                    setpoint_c=50.0,
+                    avg_water_draw_l_per_day=200.0,
+                    zone_id=1,
+                )
+            )
+            dw = bp.build()
+            dw.initialize()
+            return dw
+
+        tempered = build(None)
+        untempered = build({name: {"fixture_delivery_temp_c": 50.0}})
+        for _ in range(96):
+            tempered.step()
+            untempered.step()
+            tempered_w = next(
+                eq.telemetry()["thermal_output_w"]
+                for eq in tempered.equipment()
+                if eq.descriptor.name == name
+            )
+            untempered_w = next(
+                eq.telemetry()["thermal_output_w"]
+                for eq in untempered.equipment()
+                if eq.descriptor.name == name
+            )
+            if tempered_w > 0.0:
+                break
+        else:
+            pytest.fail("the typed tankless unit must fire during the test day")
+
+        assert untempered_w > tempered_w, (
+            "the direct Python constructor's fixture target override must change "
+            f"thermal output: tempered {tempered_w} W, untempered {untempered_w} W"
+        )
+
     @pytest.mark.parametrize("spelling", ["gas", "Natural Gas", "electric"])
     def test_ashp_backup_fuel_spellings_build(self, spelling):
         self.build_and_step(
@@ -421,4 +469,74 @@ class TestTypedSpecBuilderConstructions:
                 autosize=False,
                 capacity_w=10000.0,
                 backup_fuel="banana",
+            )
+
+
+class TestTanklessWaterHeaterOverrides:
+    """The override channel reaches the tankless water heater's tempered
+    fixture delivery and standby parasitic through the compiled extension:
+    the untempered delivery burns measurably more fuel than the default
+    40.6 C delivery, the parasitic override lands on the assembled unit, and
+    a negative delivery temperature fails closed at init."""
+
+    SAMPLE = str(SAMPLES / "base-dhw-tankless-gas.xml")
+    NAME = "Gas Tankless Water Heater"
+    # The sample's 125 F setpoint.
+    SETPOINT_C = 51.666666666666664
+    # OCHRE's bedroom-indexed standby parasitic for the sample's three
+    # bedrooms: 5.0 + 60.0 * 0.0397.
+    OCHRE_STANDBY_PARASITIC_W = 7.382
+    STEP_S = 900.0
+
+    def dhw_fuel_joules(self, overrides) -> float:
+        dw = make_sample_dwelling(self.SAMPLE, overrides=overrides)
+        total = 0.0
+        for _ in range(24 * 3600 // int(self.STEP_S)):
+            dw.step()
+            for eq in dw.equipment():
+                if eq.descriptor.equipment_type == "Tankless Water Heater":
+                    total += eq.telemetry()["fuel_input_w"] * self.STEP_S
+        return total
+
+    def standby_parasitic_w(self, overrides) -> float:
+        dw = make_sample_dwelling(self.SAMPLE, overrides=overrides)
+        dw.step()
+        return next(
+            eq.telemetry()["parasitic_electric_w"]
+            for eq in dw.equipment()
+            if eq.descriptor.equipment_type == "Tankless Water Heater"
+        )
+
+    def test_untempered_delivery_burns_more_fuel_than_the_default(self):
+        tempered = self.dhw_fuel_joules(None)
+        untempered = self.dhw_fuel_joules(
+            {self.NAME: {"fixture_delivery_temp_c": self.SETPOINT_C}}
+        )
+        ratio = untempered / tempered
+        # The fixture-only ratio at ~9 C January mains is ~1.35; the wet
+        # appliances draw untempered in both runs and pull the observed ratio
+        # toward 1, landing near 1.31. The band confirms a material reduction
+        # without pinning the appliance split.
+        assert 1.2 < ratio < 1.45, (
+            f"an untempered {self.SETPOINT_C} C delivery must burn materially more "
+            f"fuel than the 40.6 C default; tempered {tempered} J, untempered "
+            f"{untempered} J, ratio {ratio}"
+        )
+
+    def test_standby_parasitic_override_reaches_the_unit(self):
+        assert self.standby_parasitic_w(None) == pytest.approx(
+            self.OCHRE_STANDBY_PARASITIC_W
+        )
+        assert (
+            self.standby_parasitic_w(
+                {self.NAME: {"parasitic_power_w": 0.0}}
+            )
+            == 0.0
+        )
+
+    def test_negative_fixture_delivery_temp_raises(self):
+        with pytest.raises(HaresEquipmentError, match="fixture_delivery_temp_c"):
+            make_sample_dwelling(
+                self.SAMPLE,
+                overrides={self.NAME: {"fixture_delivery_temp_c": -1.0}},
             )

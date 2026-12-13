@@ -528,6 +528,12 @@ pub struct TanklessWaterHeaterConfig {
     pub uniform_energy_factor: Option<f64>,
     pub heating_capacity_w: Option<f64>,
     pub setpoint_c: Option<f64>,
+    /// TMV fixture delivery temperature [°C]. When set, the fixture draw is
+    /// tempered to this temperature by mixing hot heat-exchanger outlet water
+    /// with cold mains, while appliance draws stay untempered. Default: 40.6 C
+    /// (about 105 F) per OCHRE.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixture_delivery_temp_c: Option<f64>,
     pub parasitic_power_w: Option<f64>,
     pub performance_adjustment: Option<f64>,
     pub inlet_temp_c: Option<f64>,
@@ -579,6 +585,12 @@ impl TanklessWaterHeaterConfig {
             "tankless_wh: setpoint_c",
             self.setpoint_c,
             f64::NEG_INFINITY,
+            false,
+        )?;
+        check_finite(
+            "tankless_wh: fixture_delivery_temp_c",
+            self.fixture_delivery_temp_c,
+            0.0,
             false,
         )?;
         check_finite(
@@ -1506,6 +1518,13 @@ impl hares_types::DescribeFields for TanklessWaterHeaterConfig {
                 },
             ),
             (
+                "fixture_delivery_temp_c",
+                hares_types::FieldMeta {
+                    description: Some("the fixture delivery temperature, Celsius"),
+                    ..Default::default()
+                },
+            ),
+            (
                 "parasitic_power_w",
                 hares_types::FieldMeta {
                     description: Some("the parasitic power, watts"),
@@ -2204,6 +2223,7 @@ mod tests {
             zone_type: None,
             min_flow_kg_s: None,
             min_flow_gpm: None,
+            fixture_delivery_temp_c: None,
         };
         let ec = EquipmentConfig::from_typed(
             "tankless".to_string(),
