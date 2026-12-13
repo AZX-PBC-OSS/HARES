@@ -10,7 +10,10 @@ use hares_equipment::{
 };
 use hares_types::{FuelType, Warning, parse_trimmed_f64};
 
-use super::building::{Building, XmlNode, convert_power_to_w, parse_power_reading, units_attr};
+use super::building::{
+    Building, XmlNode, convert_power_to_w, parse_power_reading, parse_power_reading_node,
+    units_attr,
+};
 use super::data_patches::HpxmlDataPatches;
 use super::equipment::EquipmentSpec;
 use super::water_heater_ua::{UaInputs, WhCategory, ua_from_energy_factor};
@@ -1243,12 +1246,12 @@ fn param_f64(params: &Map<String, Value>, key: &str) -> Option<f64> {
 /// Parse an optional heat pump water heater capacity element into SI watts,
 /// failing closed when the value violates the element's sign contract.
 ///
-/// [`parse_power_reading`] honours the declared unit and rejects non-finite
-/// text; this boundary adds the element-specific sign: `<HeatingCapacity>`
-/// sizes the compressor and must be strictly positive, while
-/// `<BackupHeatingCapacity>` may be exactly 0.0 for a backup-less 120 V unit
-/// and must not be negative. The diagnostic carries the value exactly as the
-/// file declares it.
+/// [`parse_power_reading_node`] honours the declared unit and rejects
+/// non-finite text; this boundary adds the element-specific sign:
+/// `<HeatingCapacity>` sizes the compressor and must be strictly positive,
+/// while `<BackupHeatingCapacity>` may be exactly 0.0 for a backup-less 120 V
+/// unit and must not be negative. The diagnostic carries the value exactly as
+/// the file declares it.
 fn parse_hpwh_capacity_child_w(
     wh: &XmlNode,
     element: &'static super::elements::HpxmlElement,
@@ -1259,16 +1262,13 @@ fn parse_hpwh_capacity_child_w(
     let Some(child) = wh.child(element) else {
         return Ok(None);
     };
-    let value_received = child.text.trim().to_string();
-    let Some(reading) = parse_power_reading(Some(child))? else {
-        return Ok(None);
-    };
+    let reading = parse_power_reading_node(child)?;
     if !valid(reading.watts) {
         return Err(super::HpxmlError::InvalidField {
             path,
             system_kind: "Water Heating System",
             system_id: element_id(wh).unwrap_or_else(|| "unknown".to_string()),
-            value_received,
+            value_received: child.text.trim().to_string(),
             reason: reason.into(),
         });
     }

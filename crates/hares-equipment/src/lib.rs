@@ -160,10 +160,12 @@ pub use registry::{
     unavailable_period_rows_for_equipment,
 };
 pub use ventilation::VentilationConfig;
-pub use water_heater::DHW_DEMAND_LOOP;
 pub use water_heater::wh_config::{
     BranchCircuitConfig, ElectricResistanceWaterHeaterConfig, GasWaterHeaterConfig,
     HeatPumpWaterHeaterConfig, IndirectTankConfig, TanklessWaterHeaterConfig,
+};
+pub use water_heater::{
+    DEFAULT_HPWH_RATED_COP, DHW_DEMAND_LOOP, HPWH_COMPRESSOR_ELECTRICAL_INPUT_W,
 };
 
 /// Equipment-layer result type.

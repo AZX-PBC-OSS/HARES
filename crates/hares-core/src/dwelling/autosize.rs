@@ -35,6 +35,7 @@
 
 use hares_envelope::ThermalSolver;
 use hares_envelope::thermal_solver::SiteLocation;
+use hares_equipment::{DEFAULT_HPWH_RATED_COP, HPWH_COMPRESSOR_ELECTRICAL_INPUT_W};
 use hares_input::{
     Building, DesignConditions, EquipmentSpec,
     hpxml::{
@@ -102,17 +103,6 @@ const DEFAULT_TANK_VOLUME_GAL: f64 = 50.0;
 /// Typical residential electric water heater: 4500 W at 240 V.
 /// ASHRAE 90.2-2018 Table 7.5.1.
 const DEFAULT_ELEMENT_CAPACITY_W: f64 = 4_500.0;
-
-/// Default rated COP of a heat pump water heater whose input declares none:
-/// the equipment model's own rated default (`500 W * 3.45 = 1725 W` thermal).
-const DEFAULT_HPWH_RATED_COP: f64 = 3.45;
-
-/// The heat pump compressor's rated electrical input [W_e] that the OCHRE /
-/// OpenStudio-HPXML v1.12 sizing multiplies by the effective rated COP:
-/// `hp_power_nominal` defaults to 500 W
-/// (`vendors/OCHRE/ochre/Equipment/WaterHeater.py:455`), the same 500 W that
-/// underlies the model's 1725 W thermal default.
-const HPWH_COMPRESSOR_ELECTRICAL_INPUT_W: f64 = 500.0;
 
 /// Default hot water setpoint [°C] for sizing when not specified.
 /// ASHRAE 90.2-2018 §7.5: storage water heater setpoint 125 °F (51.67 °C).
@@ -4495,6 +4485,29 @@ mod tests {
             Some(1_725.0),
             "with no declared COP, autosizing uses the rated default 500 W * 3.45"
         );
+    }
+
+    /// A zero or negative autosizing factor on a heat pump water heater fails
+    /// closed rather than substituting a default compressor capacity.
+    #[test]
+    fn wh_autosize_hpwh_rejects_non_positive_sizing_factor() {
+        for bad_factor in [0.0, -0.5] {
+            let mut specs = vec![wh_spec(
+                "Heat Pump Water Heater",
+                FuelType::Electric,
+                &[
+                    ("cop", json!(3.5)),
+                    ("autosize_water_heater_factor", json!(bad_factor)),
+                ],
+            )];
+            let err = autosize_water_heater_capacities(&mut specs, Some(3.0), 10.0)
+                .expect_err("a non-positive HPWH sizing factor must fail autosizing");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("Heat Pump Water Heater") && msg.contains("not positive and finite"),
+                "expected error naming the HPWH and non-positive capacity for factor {bad_factor}, got: {msg}"
+            );
+        }
     }
 
     /// The declared autosizing limits clamp the sized compressor capacity.

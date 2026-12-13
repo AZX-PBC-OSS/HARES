@@ -25,14 +25,14 @@ pub(super) const DEFAULT_DEADBAND_C: f64 = 8.166_666_667; // 14.7°F (OCHRE HPWH
 /// explicit COP/UEF is provided in config.
 ///
 /// This matches the standard OCHRE HPWH default class used in parity tests.
-pub(super) const DEFAULT_RATED_COP: f64 = 3.45;
+pub const DEFAULT_RATED_COP: f64 = 3.45;
 /// The heat pump compressor's rated electrical input [W_e] that scales a
 /// resolved rated COP into thermal capacity.
 ///
 /// `500 W * 3.45 = 1725 W` thermal, the OCHRE nominal input
 /// (`vendors/OCHRE/ochre/Equipment/WaterHeater.py:455`). An omitted compressor
 /// capacity at init uses this same 500 W.
-pub(super) const HPWH_COMPRESSOR_ELECTRICAL_INPUT_W: f64 = 500.0;
+pub const HPWH_COMPRESSOR_ELECTRICAL_INPUT_W: f64 = 500.0;
 /// Default compressor thermal capacity (W) before init resolves the rated COP.
 pub(super) const DEFAULT_COMPRESSOR_POWER_W: f64 =
     HPWH_COMPRESSOR_ELECTRICAL_INPUT_W * DEFAULT_RATED_COP;

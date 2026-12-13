@@ -847,7 +847,9 @@ Maturin builds against the Python in the active virtualenv. Verify with
   `full_year_900s_dst` move the resolved HPWH compressor capacity from the
   fixed 1725 W default to the autosized `500 * cop_eff` value. The ResStock
   fleet instead carries its explicit HPXML capacity to the compressor as
-  1838.4348 W, replacing the same fixed default. The other eight manifests
+  1838.4348 W, replacing the same fixed default. The listed values are
+  representative principal movements; other HVAC and envelope metrics also
+  shift as second-order conditioned-zone coupling effects. The other eight manifests
   (`consumer_shape_900s`,
   `der_pv_battery_900s`, `der_pv_battery_ev_900s`,
   `economizer_shoulder_season`, `fleet_mixed_offset`,

@@ -253,13 +253,15 @@ fn from_config_autosizing_populates_heating_capacity() {
     );
 }
 
-/// The committed cz4a HPWH fixture omits both capacities. Its compressor is
-/// sized from the effective rated COP, its declared 80 gal tank is preserved,
-/// and its backup element stays on the equipment model's default.
-#[test]
-fn from_config_autosizes_cz4a_hpwh_compressor_from_cop() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let home = root.join("tests/fixtures/parity/cz4a_ashp_hpwh");
+fn cz4a_hpwh_fixture_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/parity/cz4a_ashp_hpwh")
+}
+
+fn build_cz4a_hpwh_dwelling(
+    hpxml_path: Option<PathBuf>,
+    overrides: Option<serde_json::Value>,
+) -> Dwelling {
+    let home = cz4a_hpwh_fixture_dir();
     let sim_config = SimulationConfig::from_toml(
         r#"
 start_time = "2024-02-27T00:00:00-07:00"
@@ -270,14 +272,21 @@ warmup = "disabled"
     )
     .expect("the cz4a simulation config parses");
     let config = DwellingConfig {
-        hpxml: InputSource::Path(home.join("building.xml")),
+        hpxml: InputSource::Path(hpxml_path.unwrap_or_else(|| home.join("building.xml"))),
         schedule: Some(InputSource::Path(home.join("schedule.csv"))),
         weather: WeatherInput::Path(home.join("weather.epw")),
         defaults: DefaultsSource::directory(hares_core::shipped_defaults_dir()),
-        settings: DwellingSettings::new(sim_config, None, 42, None),
+        settings: DwellingSettings::new(sim_config, overrides, 42, None),
     };
-    let mut dwelling = Dwelling::from_config(config)
-        .expect("the committed cz4a HPWH fixture builds after compressor autosizing");
+    Dwelling::from_config(config).expect("the cz4a HPWH fixture builds after compressor autosizing")
+}
+
+/// The committed cz4a HPWH fixture omits both capacities. Its compressor is
+/// sized from the effective rated COP, its declared 80 gal tank is preserved,
+/// and its backup element stays on the equipment model's default.
+#[test]
+fn from_config_autosizes_cz4a_hpwh_compressor_from_cop() {
+    let mut dwelling = build_cz4a_hpwh_dwelling(None, None);
 
     let hpwh = dwelling
         .equipment()
@@ -314,4 +323,108 @@ warmup = "disabled"
         .step()
         .expect("first step must succeed after autosizing");
     assert!(step_result.net_electric_power_w.is_finite());
+}
+
+/// A non-default `<WaterHeaterAutosizingFactor>` on an HPWH whose capacity is
+/// omitted must scale the assembled compressor capacity end to end through
+/// `Dwelling::from_config`. Because `HeatPumpWH::init` falls back to
+/// `500 * cop` (factor 1.0) on its own, this test fails if the autosizing pass
+/// is skipped or removed.
+#[test]
+fn from_config_applies_hpwh_autosizing_factor_end_to_end() {
+    let xml = fs::read_to_string(cz4a_hpwh_fixture_dir().join("building.xml"))
+        .expect("the committed cz4a HPWH fixture XML reads");
+    let factor = 1.25_f64;
+    let scaled_xml = xml.replacen(
+        "</WaterHeatingSystem>",
+        &format!(
+            "  <extension><WaterHeaterAutosizingFactor>{factor}</WaterHeaterAutosizingFactor></extension>\n          </WaterHeatingSystem>"
+        ),
+        1,
+    );
+    assert_ne!(
+        scaled_xml, xml,
+        "test fixture must contain a WaterHeatingSystem closing tag"
+    );
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let hpxml_path = write_file(dir.path(), "building.xml", &scaled_xml);
+    let dwelling = build_cz4a_hpwh_dwelling(Some(hpxml_path), None);
+
+    let hpwh = dwelling
+        .equipment()
+        .iter()
+        .find(|e| e.descriptor().equipment_type.as_ref() == "Heat Pump Water Heater")
+        .expect("the dwelling has a heat pump water heater");
+    let capacity_w = hpwh
+        .resolved_parameters()
+        .iter()
+        .find(|p| p.name == "heating_capacity_w")
+        .map(|p| p.value)
+        .expect("the heat pump water heater resolves a capacity");
+
+    let unscaled_w = 500.0 * 1.174_536_058 * 3.75;
+    let expected_w = unscaled_w * factor;
+    assert!(
+        (capacity_w - expected_w).abs() < 0.01,
+        "expected factor-scaled compressor capacity {expected_w} W (not unscaled {unscaled_w} W), \
+         got {capacity_w} W"
+    );
+}
+
+/// Declared HPWH `tank_nodes`, `capacity_biquadratic_coeffs`, and
+/// `cop_biquadratic_coeffs` overrides must survive the autosizing rebuild inside
+/// `Dwelling::from_config` and govern the assembled equipment's stepped state.
+#[test]
+fn from_config_preserves_hpwh_tank_nodes_and_curves_through_autosizing() {
+    let overrides = serde_json::json!({
+        "Heat Pump Water Heater": {
+            "tank_nodes": 12,
+            "capacity_biquadratic_coeffs": [1.75, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "cop_biquadratic_coeffs": [1.5, 0.0, 0.0, 0.0, 0.0, 0.0],
+        }
+    });
+    let mut dwelling = build_cz4a_hpwh_dwelling(None, Some(overrides));
+
+    dwelling
+        .step()
+        .expect("first step must succeed with overridden HPWH tank layout and curves");
+
+    let hpwh = dwelling
+        .equipment()
+        .iter()
+        .find(|e| e.descriptor().equipment_type.as_ref() == "Heat Pump Water Heater")
+        .expect("the dwelling has a heat pump water heater");
+
+    let capacity_w = hpwh
+        .resolved_parameters()
+        .iter()
+        .find(|p| p.name == "heating_capacity_w")
+        .map(|p| p.value)
+        .expect("the heat pump water heater resolves an autosized capacity");
+    let expected_w = 500.0 * 1.174_536_058 * 3.75;
+    assert!(
+        (capacity_w - expected_w).abs() < 0.01,
+        "expected autosized compressor capacity {expected_w} W, got {capacity_w} W"
+    );
+
+    let telemetry = hpwh.telemetry();
+    assert!(
+        telemetry.get("tank_node_11_c").is_some() && telemetry.get("tank_node_12_c").is_none(),
+        "declared tank_nodes = 12 must survive autosizing into the assembled tank"
+    );
+    let cap_mult = telemetry
+        .get("cap_mult")
+        .expect("HPWH telemetry publishes cap_mult");
+    assert!(
+        (cap_mult - 1.75).abs() < 1e-9,
+        "declared capacity_biquadratic_coeffs constant 1.75 must survive autosizing, got {cap_mult}"
+    );
+    let cop = telemetry.get("cop").expect("HPWH telemetry publishes cop");
+    let expected_cop = 1.5 * 1.174_536_058 * 3.75;
+    assert!(
+        (cop - expected_cop).abs() < 1e-6,
+        "declared cop_biquadratic_coeffs constant 1.5 must scale rated COP to {expected_cop}, \
+         got {cop}"
+    );
 }

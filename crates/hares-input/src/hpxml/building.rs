@@ -4336,9 +4336,15 @@ pub(super) struct PowerReading {
 pub(super) fn parse_power_reading(
     node: Option<&XmlNode>,
 ) -> Result<Option<PowerReading>, HpxmlError> {
-    let Some(node) = node else { return Ok(None) };
+    node.map(parse_power_reading_node).transpose()
+}
+
+/// Parse a present power element into SI watts and Btu/h, honouring its
+/// `units` attribute (or legacy `unit` alias) and failing closed on
+/// unparseable text, non-finite values, or unrecognised units.
+pub(super) fn parse_power_reading_node(node: &XmlNode) -> Result<PowerReading, HpxmlError> {
     let value = node.text_as_f64()?;
-    convert_power_to_w(value, units_attr(node).as_deref()).map(Some)
+    convert_power_to_w(value, units_attr(node).as_deref())
 }
 
 /// The `units` attribute of an element (or its legacy `unit` alias),

@@ -10,6 +10,9 @@ pub mod tank;
 pub mod tankless;
 pub mod wh_config;
 
+pub use hpwh_compressor::{
+    DEFAULT_RATED_COP as DEFAULT_HPWH_RATED_COP, HPWH_COMPRESSOR_ELECTRICAL_INPUT_W,
+};
 pub use tank::{DrawResult, StratifiedTank, StratifiedTankConfig, TemperedDrawConfig};
 
 /// Tracks hourly draw volumes for observer capture.

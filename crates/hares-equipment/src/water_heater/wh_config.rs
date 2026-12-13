@@ -802,12 +802,19 @@ pub struct HeatPumpWaterHeaterConfig {
     /// `inject_water_heater_schedule_columns` builds, drawn at the hot supply
     /// temperature (never mixed with cold mains).
     pub appliance_draw_flow_rate_source: Option<ScheduleSourceConfig>,
+    /// Rated compressor thermal heating output capacity [W_th] (not electrical
+    /// input). When omitted, init and autosizing derive it from
+    /// `500 W * effective rated COP`.
     pub compressor_power_w: Option<f64>,
     pub backup_enable_offset_c: Option<f64>,
     pub min_ambient_temp_c: Option<f64>,
     pub max_ambient_temp_c: Option<f64>,
     pub min_on_time_s: Option<f64>,
     pub min_off_time_s: Option<f64>,
+    /// Disables the backup resistance element while the compressor is available
+    /// and during explicit `BackupElement`, `HeatingER`, or `HeatingHPAndER`
+    /// mode overrides. Outside the compressor's ambient lockout bounds, backup
+    /// remains allowed when a backup element is installed.
     pub hp_only_mode: Option<bool>,
     pub element_hp_control_mode: Option<String>,
     pub fan_power_w: Option<f64>,
@@ -1931,7 +1938,10 @@ impl hares_types::DescribeFields for HeatPumpWaterHeaterConfig {
             (
                 "compressor_power_w",
                 hares_types::FieldMeta {
-                    description: Some("the compressor's power, watts"),
+                    description: Some(
+                        "the compressor's rated thermal heating output capacity, watts \
+                         (not electrical input)",
+                    ),
                     ..Default::default()
                 },
             ),
@@ -1974,7 +1984,9 @@ impl hares_types::DescribeFields for HeatPumpWaterHeaterConfig {
                 "hp_only_mode",
                 hares_types::FieldMeta {
                     description: Some(
-                        "whether backup is disabled while the compressor is available",
+                        "whether backup is disabled while the compressor is available and \
+                         during explicit BackupElement, HeatingER, or HeatingHPAndER mode \
+                         overrides (backup remains allowed during ambient lockout when present)",
                     ),
                     ..Default::default()
                 },
