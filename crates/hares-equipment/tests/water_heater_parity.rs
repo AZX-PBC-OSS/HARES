@@ -699,8 +699,8 @@ fn hpwh_cop_at_multiple_ambient_temps() {
             cop > 1.0,
             "HPWH COP must exceed 1.0 at ambient {ambient_c}°C; got {cop:.3}"
         );
-        // At 20°C ambient, OCHRE reference HPWH gives COP ≈ 3.0–4.0
-        // At 40°C ambient, COP ≈ 4.5–5.5 (better source of heat)
+        // At 20°C ambient, OCHRE reference HPWH gives COP ≈ 3.0-4.0
+        // At 40°C ambient, COP ≈ 4.5-5.5 (better source of heat)
         assert!(
             cop < 7.0,
             "HPWH COP {cop:.3} unrealistically high at {ambient_c}°C"
@@ -1051,6 +1051,40 @@ fn hpwh_control_mode_matrix_matches_configured_coordination_rules() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 9b. hp_only_mode still runs an available backup element on ambient lockout
+//
+// In ambient range hp_only_mode denies the backup element, but outside the
+// operating envelope the compressor is locked out and the available element
+// is the only heat source (OCHRE WaterHeater.py:617-620).
+// ---------------------------------------------------------------------------
+#[test]
+fn hpwh_hp_only_lockout_runs_an_available_backup_element() {
+    use hares_equipment::water_heater::heat_pump_wh::HeatPumpWH;
+
+    let cfg = hpwh_cfg_with(35.0, 2.0, 13.0, 0.0, 0.0, true, None);
+    // Below the standard 7.2 C ambient lockout: the compressor cannot run.
+    let env = make_env(5.0);
+    let mut wh = HeatPumpWH::new(cfg.clone());
+    wh.init(&cfg, &env).unwrap();
+    let mut ports = PortSlots::from_declarations(wh.ports());
+    let snap = hpwh_step_snapshot(&mut wh, &env, &mut ports);
+
+    assert_eq!(
+        snap.mode,
+        hares_types::OperatingMode::BackupElement,
+        "an ambient lockout must run the backup element even in hp_only_mode"
+    );
+    assert!(
+        snap.backup_power_w > 0.0,
+        "the available backup element must draw power on ambient lockout"
+    );
+    assert_eq!(
+        snap.compressor_power_w, 0.0,
+        "the compressor must stay locked out"
+    );
+}
+
 #[test]
 fn hpwh_wall_heat_fraction_splits_sensible_gain_by_category() {
     use hares_equipment::water_heater::heat_pump_wh::HeatPumpWH;
@@ -1175,7 +1209,7 @@ fn hpwh_wall_heat_fraction_splits_sensible_gain_by_category() {
 // effects (evaporator extraction, compressor waste heat) are mechanical
 // equipment interactions, not passive occupant/appliance gains.
 // EnergyPlus Engineering Reference "Heat Pump Water Heater": the HP
-// evaporator extracts sensible + latent heat from zone air — same physics
+// evaporator extracts sensible + latent heat from zone air: the same physics
 // as a standalone dehumidifier.
 // ---------------------------------------------------------------------------
 #[test]
@@ -1254,7 +1288,7 @@ fn hpwh_compressor_zone_heat_not_reported_as_internal_gain() {
     );
     // Sensible sign can be positive (compressor waste heat dominates) or negative
     // (evaporator extraction dominates). Both are mechanical equipment effects, not
-    // passive internal gains — HvacDehumidification is the correct category.
+    // passive internal gains: HvacDehumidification is the correct category.
     assert!(
         dehumid_w.abs() > 1.0,
         "HvacDehumidification must carry zone sensible heat when HP is running (got {dehumid_w:.2} W)"

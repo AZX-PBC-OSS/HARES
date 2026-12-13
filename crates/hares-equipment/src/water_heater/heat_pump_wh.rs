@@ -27,8 +27,9 @@ use super::hpwh_compressor::{
     DEFAULT_LOW_POWER_COP_CURVE, DEFAULT_LOW_POWER_MAX_AMBIENT_TEMP_C,
     DEFAULT_LOW_POWER_MIN_AMBIENT_TEMP_C, DEFAULT_MAX_AMBIENT_TEMP_C, DEFAULT_MIN_AMBIENT_TEMP_C,
     DEFAULT_MIN_ON_TIME_S, DEFAULT_PARASITIC_POWER_W, DEFAULT_RATED_COP, DEFAULT_SHR,
-    DEFAULT_TANK_TEMP_BOUNDS_C, DEFAULT_ZONE_TEMP_BOUNDS_C, default_condenser_weights,
-    fill_heat_injections,
+    DEFAULT_TANK_TEMP_BOUNDS_C, DEFAULT_ZONE_TEMP_BOUNDS_C, HPWH_COMPRESSOR_ELECTRICAL_INPUT_W,
+    LEGACY_COP_REF_TANK_TEMP_C, LEGACY_COP_REF_ZONE_TEMP_C, condenser_weighted_tank_temp,
+    default_condenser_weights, fill_heat_injections,
 };
 use super::siting::{self, Siting};
 use super::tank::{StratifiedTank, StratifiedTankConfig, TemperedDrawConfig, TemperedDrawInputs};
@@ -151,8 +152,8 @@ pub struct HeatPumpWH {
     /// When `false` (the default), the curve coefficients are an OCHRE-format
     /// direct multiplier on `cop_rated`: `cop_scale` is `cop_rated` with no
     /// re-normalisation. When `true`, `cop_scale` anchors the active curve
-    /// (including the low-power cross-fade) to `cop_rated` at the domain
-    /// midpoint.
+    /// (including the low-power cross-fade) to `cop_rated` at the legacy
+    /// reference conditions.
     /// Source: vendors/OCHRE/ochre/Equipment/WaterHeater.py:637-640.
     cop_curve_is_normalized: bool,
     /// Tempering valve delivery temperature (°C) for hot draws (e.g. dishwasher).
@@ -198,7 +199,9 @@ pub struct HeatPumpWH {
     /// Minimum compressor off-time (s) before a restart is allowed.
     /// OCHRE does not implement this; added for realistic compressor cycling.
     min_off_time_s: f64,
-    /// When true, the backup resistance element is permanently disabled.
+    /// When true, the backup resistance element is disabled while the
+    /// compressor is available. Ambient lockout can still use an installed
+    /// backup element.
     /// OCHRE WaterHeater.py:521: `if not self.hp_only_mode`.
     hp_only_mode: bool,
     /// Fraction of sensible zone heat gain that goes to interior wall surfaces
@@ -548,7 +551,7 @@ impl HeatPumpWH {
 
         // Preserve-when-absent: an absent `equipment_id` key keeps the
         // descriptor's existing (assembly-injected) identity instead of
-        // clobbering it — `None` from the tri-state reader means "not
+        // clobbering it: `None` from the tri-state reader means "not
         // configured here", not "unassigned".
         if let Some(id) = equipment_id_from_config(config)? {
             self.descriptor.id = EquipmentId(id);
@@ -611,7 +614,17 @@ impl HeatPumpWH {
         self.compressor_on = false;
         self.backup_on = false;
 
-        self.compressor_power_w = c.compressor_power_w.unwrap_or(DEFAULT_COMPRESSOR_POWER_W);
+        // The rated COP is the config's COP times its performance adjustment.
+        // An omitted compressor capacity is sized from it at the OCHRE nominal
+        // electrical input, matching the dwelling autosizer; a default COP and
+        // adjustment yield the 1725 W thermal default.
+        let cop_rated =
+            c.cop.unwrap_or(DEFAULT_RATED_COP) * c.performance_adjustment.unwrap_or(1.0);
+        self.rated_cop = cop_rated;
+
+        self.compressor_power_w = c
+            .compressor_power_w
+            .unwrap_or(HPWH_COMPRESSOR_ELECTRICAL_INPUT_W * cop_rated);
         self.backup_element_power_w = c
             .backup_element_power_w
             .unwrap_or(DEFAULT_BACKUP_ELEMENT_POWER_W)
@@ -619,10 +632,6 @@ impl HeatPumpWH {
         self.backup_enable_offset_c = c
             .backup_enable_offset_c
             .unwrap_or(DEFAULT_BACKUP_ENABLE_OFFSET_C);
-
-        let cop_rated =
-            c.cop.unwrap_or(DEFAULT_RATED_COP) * c.performance_adjustment.unwrap_or(1.0);
-        self.rated_cop = cop_rated;
 
         self.cop_curve_is_normalized = c.cop_curve_is_normalized.unwrap_or(false);
 
@@ -654,7 +663,7 @@ impl HeatPumpWH {
         //
         // HARES divergence from OCHRE: OCHRE's HPXML import layer
         // (ochre/utils/hpxml.py:1174-1181) triggers low-power mode via an
-        // exact-equality UEF == 4.9 sentinel — a "temporary flag for
+        // exact-equality UEF == 4.9 sentinel: a "temporary flag for
         // designating 120V HPWHs in [the] panels branch of ResStock."
         // HARES generalizes to a continuous UEF-based compressor-class
         // transition: UEF >= 4.8 activates blending, UEF >= 4.9 identifies
@@ -741,12 +750,12 @@ impl HeatPumpWH {
         // Resolve `cop_scale` once, after the final curve selection: the
         // default (`false`) multiplies the curve output directly by
         // `cop_rated`, while explicit `Some(true)` anchors the active curve
-        // (including the low-power cross-fade) to `cop_rated` at the domain
-        // midpoint. Capacity curves stay unnormalized.
-        let ref_zone_temp = (self.cop_curve.x1_bounds.0 + self.cop_curve.x1_bounds.1) * 0.5;
-        let ref_tank_temp = (self.cop_curve.x2_bounds.0 + self.cop_curve.x2_bounds.1) * 0.5;
+        // (including the low-power cross-fade) to `cop_rated` at the legacy
+        // reference conditions. Capacity curves stay unnormalized.
         self.cop_scale = if self.cop_curve_is_normalized {
-            let cop_at_ref = self.active_cop_at(ref_zone_temp, ref_tank_temp).max(1e-6);
+            let cop_at_ref = self
+                .active_cop_at(LEGACY_COP_REF_ZONE_TEMP_C, LEGACY_COP_REF_TANK_TEMP_C)
+                .max(1e-6);
             (cop_rated / cop_at_ref).max(0.1)
         } else {
             cop_rated
@@ -1011,9 +1020,17 @@ impl Equipment for HeatPumpWH {
             .compressor_off_since_s
             .is_none_or(|t| t >= self.min_off_time_s);
 
-        // hp_only_mode: backup element is permanently disabled.
-        // OCHRE WaterHeater.py:521: `if not self.hp_only_mode`.
-        let backup_allowed = !self.hp_only_mode;
+        // The backup element is usable only when the unit has one. A
+        // backup-less unit (`backup_element_power_w == 0.0`, e.g. a 120 V
+        // heat-pump-only model) must never enter phantom BackupElement mode.
+        let has_backup_element = self.backup_element_power_w > 0.0;
+        // hp_only_mode disables the backup element while the compressor is
+        // available. OCHRE WaterHeater.py:521: `if not self.hp_only_mode`.
+        let backup_allowed = !self.hp_only_mode && has_backup_element;
+        // Outside the ambient operating range the compressor is locked out, so
+        // an available backup element is the only heat source (OCHRE
+        // WaterHeater.py:617-620). hp_only_mode does not deny it here.
+        let backup_allowed_lockout = has_backup_element;
 
         match self.mode_override {
             Some(OperatingMode::Off) => {
@@ -1035,10 +1052,10 @@ impl Equipment for HeatPumpWH {
             }
             _ => {
                 if !ambient_in_range {
-                    // Outside operating envelope: compressor locked out, backup only.
-                    // OCHRE WaterHeater.py:617-620: er_only_mode when outside bounds.
+                    // Outside the operating envelope: compressor locked out,
+                    // backup element only.
                     self.compressor_on = false;
-                    self.backup_on = call_for_heat && backup_allowed;
+                    self.backup_on = call_for_heat && backup_allowed_lockout;
                 } else {
                     let below_backup_threshold = self.control_temp_c()
                         <= self.effective_setpoint_c(env) - self.backup_enable_offset_c;
@@ -1146,12 +1163,16 @@ impl Equipment for HeatPumpWH {
             *off_elapsed += dt.as_secs_f64();
         }
 
-        let tank_avg_temp_c =
-            weighted_average_tank_temp(self.tank.node_temps(), self.tank.node_volumes_m3());
+        // COP and capacity are sensed at the condenser-weighted tank
+        // temperature: the lower-tank water the condenser actually heats, not
+        // the whole-tank average. A stratified post-draw tank therefore keeps
+        // its cold-water COP gain.
+        let condenser_temp_c =
+            condenser_weighted_tank_temp(self.tank.node_temps(), &self.condenser_node_weights);
         // Use wet-bulb temperature for COP/capacity curves: HPWH performance depends
         // on available enthalpy in the ambient air, not dry-bulb temperature alone.
         let wet_bulb_c = inlet.wet_bulb_c;
-        let cop_raw = self.active_cop_at(wet_bulb_c, tank_avg_temp_c) * self.cop_scale;
+        let cop_raw = self.active_cop_at(wet_bulb_c, condenser_temp_c) * self.cop_scale;
         // Divisor floor: when the biquadratic COP curve evaluates to ≤ 0
         // within valid input bounds, the raw COP would be zero or negative,
         // producing divide-by-zero (Inf) in the compressor power calculation
@@ -1164,7 +1185,7 @@ impl Equipment for HeatPumpWH {
         // Capacity multiplier modulates the rated delivered heat based on ambient
         // wet-bulb and tank temperature, matching EnergyPlus/OCHRE HPWH model.
         let cap_mult = self
-            .active_capacity_at(wet_bulb_c, tank_avg_temp_c)
+            .active_capacity_at(wet_bulb_c, condenser_temp_c)
             .max(0.0);
         // capacity_actual_w = rated compressor input * cap_mult (rated capacity delivered).
         // power_input_w = capacity_actual_w / cop_actual (electrical input required).
@@ -1225,9 +1246,8 @@ impl Equipment for HeatPumpWH {
         // The step's heat injections, built in the equipment's persistent
         // scratch (cleared, refilled): the condenser's per-node shares are
         // known up front, so the buffer allocates once and the step's steady
-        // state pays nothing. Each node's share divides by the weights' sum
-        // inline, keeping the division order (and therefore the physics)
-        // unchanged.
+        // state pays nothing. Each node's share multiplies the heat by its
+        // init-normalized weight.
         fill_heat_injections(
             &mut self.heat_injections_scratch,
             &self.condenser_node_weights,
@@ -1295,7 +1315,7 @@ impl Equipment for HeatPumpWH {
             .accumulate(draw_volume_l, env.current_time.hour());
 
         // OCHRE WaterHeater.py:662: fan runs when compressor is on; parasitic when off.
-        // Grid outage (de-energized bus): the standby parasitic draw is also lost —
+        // Grid outage (de-energized bus): the standby parasitic draw is also lost:
         // compressor/backup are already forced off at the root in
         // `update_control`.
         let fan_parasitic_w = if !env.grid.bus_energized(self.electrical_bus_id()) {
@@ -1367,7 +1387,7 @@ impl Equipment for HeatPumpWH {
                     // HPWH compressor waste heat and evaporator moisture removal
                     // are mechanical equipment effects, not passive internal gains.
                     // EnergyPlus Engineering Reference: the HP evaporator extracts
-                    // sensible + latent heat from zone air — the same physics as a
+                    // sensible + latent heat from zone air: the same physics as a
                     // standalone dehumidifier. OCHRE WaterHeater.py folds this into
                     // internal_sens_gain but HARES separates it for per-category
                     // diagnostics (mechanical conditioning vs occupant/appliance heat).
@@ -1700,7 +1720,7 @@ impl Equipment for HeatPumpWH {
             },
         );
         // Rebuild the restore-instant output from the persisted step
-        // values — mirroring the step's own literal. The mode is the same
+        // values: mirroring the step's own literal. The mode is the same
         // pure function of the persisted `(compressor_on, backup_on)`
         // dispatch that `update_control` returns, resolved against the
         // persisted flow (`resolve_idle`, as the step does); the flows are
@@ -1708,7 +1728,7 @@ impl Equipment for HeatPumpWH {
         // the step published was guard-valid, and the checkpoint carries
         // both faces. `CoreOutput::default()` (all fields `None`) violates
         // the capability-presence rules for every declared capability
-        // (ELECTRIC/REACTIVE/HAS_MODE) — the restore contract is that a
+        // (ELECTRIC/REACTIVE/HAS_MODE): the restore contract is that a
         // checkpoint restores a state `validate_core_contract` accepts.
         let restored_mode = match (decoded.compressor_on, decoded.backup_on) {
             (true, true) => OperatingMode::HeatingHPAndER,
@@ -1932,14 +1952,18 @@ fn telemetry_fields(n_nodes: usize) -> Vec<TelemetryField> {
     fields
 }
 
-/// The condenser layout for an `n_nodes` tank: the distribution weights and
-/// a scratch buffer sized to the injection bound (at most one entry per tank
-/// node).
+/// The condenser layout for an `n_nodes` tank: the normalized distribution
+/// weights and a scratch buffer sized to the injection bound (at most one
+/// entry per tank node).
 fn condenser_layout(n_nodes: usize) -> (Vec<f64>, Vec<(usize, f64)>) {
-    (
-        default_condenser_weights(n_nodes),
-        Vec::with_capacity(n_nodes),
-    )
+    let mut weights = default_condenser_weights(n_nodes);
+    let sum: f64 = weights.iter().sum();
+    if sum > 0.0 {
+        for weight in &mut weights {
+            *weight /= sum;
+        }
+    }
+    (weights, Vec::with_capacity(n_nodes))
 }
 
 #[cfg(test)]
@@ -1952,12 +1976,14 @@ mod tests {
         ZoneState, telemetry_keys as tk,
     };
 
-    use super::{CopCurveSelection, HeatPumpWH, weighted_average_tank_temp};
+    use super::{CopCurveSelection, HeatPumpWH, condenser_layout, weighted_average_tank_temp};
     use crate::water_heater::hpwh_compressor::{
         DEFAULT_CAPACITY_CURVE, DEFAULT_COP_CURVE, DEFAULT_LOW_POWER_CAPACITY_CURVE,
         DEFAULT_LOW_POWER_COP_CURVE, DEFAULT_LOW_POWER_MAX_AMBIENT_TEMP_C,
         DEFAULT_LOW_POWER_MIN_AMBIENT_TEMP_C, DEFAULT_MIN_AMBIENT_TEMP_C, DEFAULT_RATED_COP,
-        DEFAULT_TANK_TEMP_BOUNDS_C, DEFAULT_ZONE_TEMP_BOUNDS_C, fill_heat_injections,
+        DEFAULT_TANK_TEMP_BOUNDS_C, DEFAULT_ZONE_TEMP_BOUNDS_C, LEGACY_COP_REF_TANK_TEMP_C,
+        LEGACY_COP_REF_ZONE_TEMP_C, OCHRE_12NODE_CONDENSER_WEIGHTS, condenser_weighted_tank_temp,
+        default_condenser_weights, fill_heat_injections,
     };
     use crate::{Equipment, EquipmentConfig, EquipmentTypedConfig, HeatPumpWaterHeaterConfig};
 
@@ -2219,8 +2245,10 @@ mod tests {
         }
     }
 
+    /// An explicit backup element capacity survives init unchanged; the field
+    /// is not derived from any other capacity.
     #[test]
-    fn typed_init_uses_hpxml_heating_capacity_for_backup_element_power() {
+    fn typed_init_preserves_explicit_backup_element_power() {
         let typed = HeatPumpWaterHeaterConfig {
             draw_flow_rate_source: None,
             mains_temp_c_source: None,
@@ -2366,6 +2394,33 @@ mod tests {
             (eq.compressor_power_w - 1_725.0).abs() < 1e-9,
             "default thermal capacity must be 500 W × 3.45 COP = 1725 W; got {}",
             eq.compressor_power_w
+        );
+    }
+
+    /// An omitted compressor capacity scales from the effective rated COP at
+    /// the OCHRE nominal electrical input, not a fixed 1725 W thermal, and an
+    /// explicit backup element value survives.
+    #[test]
+    fn typed_init_scales_an_omitted_compressor_from_the_rated_cop() {
+        let mut typed = base_typed_config();
+        typed.compressor_power_w = None;
+        typed.cop = Some(2.5);
+        typed.performance_adjustment = Some(0.8);
+        typed.backup_element_power_w = Some(0.0);
+        let cfg = equipment_config(typed);
+        let e = env(20.0);
+
+        let mut eq = HeatPumpWH::new(cfg.clone());
+        eq.init(&cfg, &e).expect("init should succeed");
+
+        assert!(
+            (eq.compressor_power_w - 1_000.0).abs() < 1e-9,
+            "500 W * 2.5 COP * 0.8 adjustment = 1000 W thermal, got {}",
+            eq.compressor_power_w
+        );
+        assert_eq!(
+            eq.backup_element_power_w, 0.0,
+            "an explicit 0.0 backup element must survive init"
         );
     }
 
@@ -2544,7 +2599,7 @@ mod tests {
         let mut eq = HeatPumpWH::new(cfg.clone());
         eq.init(&cfg, &env(2.8)).expect("init should succeed");
         // At 2.8°C (within low-power bounds but below standard min), compressor
-        // must be allowed to run — standard HPWH would be locked out at this temp.
+        // must be allowed to run: standard HPWH would be locked out at this temp.
         let mut ports = ports();
         eq.step(&env(2.8), Duration::from_secs(60), &mut ports)
             .expect("step should succeed");
@@ -2734,26 +2789,26 @@ mod tests {
         );
     }
 
-    /// The heat-injection fill's edge contracts, unchanged from the
-    /// vector-returning builder it replaced: zero heat yields an empty
-    /// scratch, a non-positive weight sum concentrates all heat at the
-    /// bottom node, out-of-tank weights are filtered, and each share divides
-    /// by the weight sum (the exact expression the physics parity requires).
+    /// The heat-injection fill's edge contracts: zero heat yields an empty
+    /// scratch, a non-positive weight sum concentrates all heat at the bottom
+    /// node, out-of-tank weights are filtered, and each share is the
+    /// normalized weight times the heat (the exact apportionment the physics
+    /// parity requires).
     #[test]
     fn heat_injection_fill_preserves_empty_zero_and_bottom_node_fallbacks() {
-        let weights = [0.0, 0.0, 1.0, 2.0, 0.0, 4.0];
-        let weight_sum: f64 = weights.iter().sum();
+        // Normalized shares, as `condenser_layout` stores them.
+        let weights = [0.0, 0.0, 1.0 / 7.0, 2.0 / 7.0, 0.0, 4.0 / 7.0];
         let q_w = 1_234.567;
         let mut scratch = Vec::with_capacity(weights.len());
 
         fill_heat_injections(&mut scratch, &weights, q_w, 6);
         assert_eq!(scratch.len(), 3, "only the weighted nodes receive heat");
         for &(node, q) in &scratch {
-            let expected = q_w * weights[node] / weight_sum;
+            let expected = q_w * weights[node];
             assert_eq!(
                 q.to_bits(),
                 expected.to_bits(),
-                "node {node}'s share must divide by the weight sum in place"
+                "node {node}'s share is the normalized weight times the heat"
             );
         }
 
@@ -2771,8 +2826,8 @@ mod tests {
         assert_eq!(scratch[0].0, 2);
         assert_eq!(
             scratch[0].1.to_bits(),
-            (q_w * weights[2] / weight_sum).to_bits(),
-            "the remaining in-tank share must retain its exact arithmetic"
+            (q_w * weights[2]).to_bits(),
+            "the remaining in-tank share keeps the exact apportionment"
         );
 
         fill_heat_injections(&mut scratch, &weights, 0.0, 6);
@@ -2782,11 +2837,212 @@ mod tests {
         );
     }
 
+    /// The condenser weight layouts are the single OCHRE 12-node calibration,
+    /// exact at 1, 2 and 12 nodes and projected by top-down interval overlap
+    /// elsewhere, so a 6-node tank coarsens 12-to-6 exactly.
+    #[test]
+    fn default_condenser_weights_project_the_ochre_calibration() {
+        assert!(
+            default_condenser_weights(0).is_empty(),
+            "a zero-node tank has no layout"
+        );
+        assert_eq!(default_condenser_weights(1), vec![1.0]);
+        assert_eq!(default_condenser_weights(2), vec![0.0, 1.0]);
+        assert_eq!(
+            default_condenser_weights(6),
+            vec![0.0, 0.0, 5.0, 25.0, 45.0, 35.0],
+            "the 6-node layout is the exact 12-to-6 coarsening of the OCHRE calibration"
+        );
+        let reference_12 = [
+            0.0, 0.0, 0.0, 0.0, 0.0, 5.0, 10.0, 15.0, 20.0, 25.0, 30.0, 5.0,
+        ];
+        assert_eq!(
+            default_condenser_weights(12),
+            reference_12.to_vec(),
+            "the 12-node layout must preserve the literal OCHRE calibration"
+        );
+        let (normalized_6, _) = condenser_layout(6);
+        assert_eq!(
+            normalized_6,
+            vec![
+                0.0,
+                0.0,
+                5.0 / 110.0,
+                25.0 / 110.0,
+                45.0 / 110.0,
+                35.0 / 110.0,
+            ],
+            "the 6-node layout must normalize the exact coarsened weights"
+        );
+        let (normalized_12, _) = condenser_layout(12);
+        assert_eq!(
+            normalized_12,
+            reference_12.map(|weight| weight / 110.0).to_vec(),
+            "the 12-node layout must normalize the literal calibration"
+        );
+
+        // The coarsening identity: each 6-node weight is the sum of the two
+        // 12-node weights it covers.
+        for (i, &weight) in default_condenser_weights(6).iter().enumerate() {
+            let pair =
+                OCHRE_12NODE_CONDENSER_WEIGHTS[2 * i] + OCHRE_12NODE_CONDENSER_WEIGHTS[2 * i + 1];
+            assert_eq!(
+                weight, pair,
+                "coarse node {i} must coarsen its 12-node pair"
+            );
+        }
+
+        // Every other valid layout matches the real-valued interval-overlap
+        // definition, not only the exact 6-node coarsening pinned above.
+        for n in 3..=12 {
+            let weights = default_condenser_weights(n);
+            for (i, &actual) in weights.iter().enumerate() {
+                let expected = 12.0
+                    * OCHRE_12NODE_CONDENSER_WEIGHTS
+                        .iter()
+                        .enumerate()
+                        .map(|(j, &reference)| {
+                            let coarse = (i as f64 / n as f64, (i + 1) as f64 / n as f64);
+                            let fine = (j as f64 / 12.0, (j + 1) as f64 / 12.0);
+                            let overlap = (coarse.1.min(fine.1) - coarse.0.max(fine.0)).max(0.0);
+                            reference * overlap
+                        })
+                        .sum::<f64>();
+                assert!(
+                    (actual - expected).abs() < 1e-12,
+                    "node {i} of the {n}-node layout must match interval overlap: \
+                     expected {expected}, got {actual}"
+                );
+            }
+            assert!(
+                (weights.iter().sum::<f64>() - 110.0).abs() < 1e-12,
+                "the {n}-node projection must conserve the reference weight sum"
+            );
+        }
+
+        // `condenser_layout` normalizes once; every valid layout sums to 1.
+        for n_nodes in 1..=12 {
+            let (weights, _) = condenser_layout(n_nodes);
+            let sum: f64 = weights.iter().sum();
+            assert!(
+                (sum - 1.0).abs() < 1e-12,
+                "the {n_nodes}-node normalized layout must sum to 1, got {sum}"
+            );
+        }
+    }
+
+    /// `condenser_weighted_tank_temp` weights each node by the condenser's
+    /// normalized share, so it tracks the lower tank rather than the whole-tank
+    /// average.
+    #[test]
+    fn condenser_weighted_tank_temp_weights_the_injecting_nodes() {
+        let (weights, _) = condenser_layout(6);
+        let node_temps = [50.0, 50.0, 45.0, 20.0, 10.0, 10.0];
+        let weighted = condenser_weighted_tank_temp(&node_temps, &weights);
+        let expected = node_temps
+            .iter()
+            .zip(weights.iter())
+            .map(|(temp, weight)| temp * weight)
+            .sum::<f64>();
+        assert!(
+            (weighted - expected).abs() < 1e-12,
+            "the condenser-weighted temperature must be the share-weighted mean"
+        );
+        assert!(
+            weighted < weighted_average_tank_temp(&node_temps, &[1.0; 6]),
+            "the condenser-weighted temperature must sit below the whole-tank average"
+        );
+        assert_eq!(
+            condenser_weighted_tank_temp(&node_temps, &[]),
+            0.0,
+            "an empty layout has no weighted temperature"
+        );
+    }
+
+    /// A stratified post-draw tank whose lower nodes sit below 20 C senses its
+    /// condenser-weighted temperature, so COP and capacity match the
+    /// biquadratic evaluated there rather than clamped up to 20 C, while
+    /// `TANK_AVG_TEMP_C` stays the volume-weighted whole-tank average.
+    #[test]
+    fn condenser_weighted_sensing_avoids_the_twenty_degree_clamp() {
+        let e = env_with_wet_bulb(30.0, 25.0);
+
+        for tank_nodes in [6u8, 12] {
+            let n_nodes = tank_nodes as usize;
+            let mut typed = base_typed_config();
+            typed.tank_nodes = Some(tank_nodes);
+            typed.initial_tank_temp_c = Some(45.0);
+            typed.setpoint_c = Some(55.0);
+            typed.draw_flow_rate_kg_s = Some(0.0);
+            typed.cop_curve_is_normalized = Some(false);
+            typed.cop = Some(DEFAULT_RATED_COP);
+            let cfg = equipment_config(typed);
+
+            let mut eq = HeatPumpWH::new(cfg.clone());
+            eq.init(&cfg, &e).expect("init should succeed");
+
+            // Warm top half, cold bottom half well below the old 20 C clamp.
+            for (i, temp) in eq.tank.node_temps_mut().iter_mut().enumerate() {
+                *temp = if i < n_nodes / 2 { 45.0 } else { 12.0 };
+            }
+            let pre_step_temps = eq.tank.node_temps().to_vec();
+            let sensing = condenser_weighted_tank_temp(&pre_step_temps, &eq.condenser_node_weights);
+            assert!(
+                sensing < 20.0,
+                "the {tank_nodes}-node condenser temperature must be below the old clamp, got {sensing}"
+            );
+
+            // Reconstruct the step's exact inlet wet-bulb to evaluate the
+            // analytical expectation the telemetry must match.
+            let wet_bulb_c = hares_physics::psychrometrics::zone_wet_bulb_c(
+                &e.zones[0],
+                e.weather.pressure_pa(),
+            );
+            let expected_cop =
+                (eq.active_cop_at(wet_bulb_c, sensing) * eq.cop_scale).clamp(0.0, 8.0);
+            let expected_cap = eq.active_capacity_at(wet_bulb_c, sensing).max(0.0);
+            // The old (20, 70) domain would have sensed 20 C instead.
+            let clamped_cop = (eq.active_cop_at(wet_bulb_c, 20.0) * eq.cop_scale).clamp(0.0, 8.0);
+            assert!(
+                (expected_cop - clamped_cop).abs() > 0.1,
+                "the sub-20 C sensing must move COP enough to prove the clamp is gone"
+            );
+
+            let mut p = ports();
+            eq.step(&e, Duration::from_secs(60), &mut p).unwrap();
+
+            let cop = eq.telemetry().get(tk::COP).unwrap();
+            let cap = eq.telemetry().get(tk::CAP_MULT).unwrap();
+            assert!(
+                (cop - expected_cop).abs() < 1e-9,
+                "{tank_nodes}-node COP {cop} must match the condenser-weighted evaluation {expected_cop}"
+            );
+            assert!(
+                (cap - expected_cap).abs() < 1e-9,
+                "{tank_nodes}-node capacity {cap} must match the condenser-weighted evaluation {expected_cap}"
+            );
+
+            // The whole-tank telemetry stays the volume-weighted average, which
+            // sits above the condenser-weighted sensing on this stratified tank.
+            let tank_avg = eq.telemetry().get(tk::TANK_AVG_TEMP_C).unwrap();
+            let expected_avg =
+                weighted_average_tank_temp(eq.tank.node_temps(), eq.tank.node_volumes_m3());
+            assert!(
+                (tank_avg - expected_avg).abs() < 1e-12,
+                "{tank_nodes}-node TANK_AVG_TEMP_C {tank_avg} must stay the whole-tank average {expected_avg}"
+            );
+            assert!(
+                tank_avg > sensing,
+                "the whole-tank average must sit above the condenser-weighted sensing"
+            );
+        }
+    }
+
     /// Initialization preallocates the heat-injection scratch, so every active
     /// step, including the first, allocates nothing across the complete step.
     #[test]
     fn hpwh_active_steps_are_allocation_free() {
-        for tank_nodes in [1, 6, 12] {
+        for tank_nodes in [1, 2, 6, 12] {
             let mut typed = base_typed_config();
             typed.tank_nodes = Some(tank_nodes);
             let config = equipment_config(typed);
@@ -3267,9 +3523,9 @@ mod tests {
         );
     }
 
-    /// Rule R1 regression: the power factor affects only Q. Twin instances —
+    /// Rule R1 regression: the power factor affects only Q. Twin instances:
     /// one with the class pf 0.97, one with a constant-power sidecar
-    /// override (pf 0 sentinel) — must produce bit-identical real power at
+    /// override (pf 0 sentinel): must produce bit-identical real power at
     /// every step and voltage.
     #[test]
     fn real_power_follows_the_row_and_reactive_follows_pf() {
@@ -3756,7 +4012,7 @@ mod tests {
     /// HPWH with a zero-output biquadratic COP curve produces a near-zero
     /// raw COP at every evaluation point. The divisor floor (1e-6) must prevent
     /// divide-by-zero / NaN in the per-step energy balance and delivered heat.
-    /// Regression for the lower-bound path — without the fix, `cop == 0.0` is
+    /// Regression for the lower-bound path: without the fix, `cop == 0.0` is
     /// used as a divisor, producing Inf → NaN that corrupts tank thermal state.
     #[test]
     fn hpwh_cop_zero_curve_prevents_nan_in_energy_balance() {
@@ -3829,7 +4085,7 @@ mod tests {
             .filter(|(before, after)| *after > *before)
             .count();
 
-        // The OCHRE 12-node distribution has non-zero weights for 7 nodes (indices 5–11).
+        // The OCHRE 12-node distribution has non-zero weights for 7 nodes (indices 5-11).
         // After inversion mixing, at least 2 nodes must have been directly heated.
         assert!(
             nodes_heated >= 2,
@@ -3916,8 +4172,8 @@ mod tests {
         // With composite: control_temp = 0.75 * hot_upper + 0.25 * cold_lower (> setpoint → off).
         // With single (lower only): reads cold_lower → still calling for heat.
         let setpoint = 52.0_f64;
-        let hot = setpoint + 5.0; // 57°C – well above setpoint
-        let cold = setpoint - 10.0; // 42°C – well below setpoint - deadband
+        let hot = setpoint + 5.0; // 57°C, well above setpoint
+        let cold = setpoint - 10.0; // 42°C, well below setpoint - deadband
 
         for tank in [&mut eq_composite.tank, &mut eq_single.tank] {
             let n = tank.n_nodes();
@@ -4475,8 +4731,8 @@ mod tests {
     // --- cop_curve_is_normalized tests ---
 
     /// When `cop_curve_is_normalized = false`, the COP should equal
-    /// `cop_rated * cop_curve_eval` — i.e. `cop_scale == cop_rated` and no
-    /// re-normalisation to the domain midpoint occurs. This matches OCHRE's
+    /// `cop_rated * cop_curve_eval`: i.e. `cop_scale == cop_rated` and no
+    /// re-normalisation to the legacy reference occurs. This matches OCHRE's
     /// `cop_nominal * cop_curve()` convention.
     /// Source: vendors/OCHRE/ochre/Equipment/WaterHeater.py:637-640.
     #[test]
@@ -4490,7 +4746,7 @@ mod tests {
         let cfg = equipment_config(typed);
 
         let ref_wb = (DEFAULT_ZONE_TEMP_BOUNDS_C.0 + DEFAULT_ZONE_TEMP_BOUNDS_C.1) * 0.5;
-        let ref_tank = (DEFAULT_TANK_TEMP_BOUNDS_C.0 + DEFAULT_TANK_TEMP_BOUNDS_C.1) * 0.5;
+        let ref_tank = LEGACY_COP_REF_TANK_TEMP_C;
         let e = env_with_wet_bulb(30.0, ref_wb);
 
         let mut eq = HeatPumpWH::new(cfg.clone());
@@ -4520,7 +4776,7 @@ mod tests {
 
     /// When `cop_curve_is_normalized = false` with a low-power HPWH, the COP
     /// should use the low-power curve after full replacement (blend_factor == 1.0)
-    /// multiplied directly by `cop_rated` — no re-normalisation. This exercises
+    /// multiplied directly by `cop_rated`: no re-normalisation. This exercises
     /// the duplicated `cop_scale` recomputation in the low-power recalibration path.
     #[test]
     fn cop_curve_not_normalized_low_power_uses_direct_cop_rated_multiplier() {
@@ -4535,7 +4791,7 @@ mod tests {
         let cfg = equipment_config(typed);
 
         let ref_wb = (DEFAULT_ZONE_TEMP_BOUNDS_C.0 + DEFAULT_ZONE_TEMP_BOUNDS_C.1) * 0.5;
-        let ref_tank = (DEFAULT_TANK_TEMP_BOUNDS_C.0 + DEFAULT_TANK_TEMP_BOUNDS_C.1) * 0.5;
+        let ref_tank = LEGACY_COP_REF_TANK_TEMP_C;
         let e = env_with_wet_bulb(30.0, ref_wb);
 
         let mut eq = HeatPumpWH::new(cfg.clone());
@@ -4581,10 +4837,10 @@ mod tests {
     }
 
     /// Explicit `cop_curve_is_normalized: Some(true)` anchors COP to
-    /// `cop_rated` at the domain midpoint. The curve output is re-normalised
-    /// via `cop_scale`.
+    /// `cop_rated` at the legacy reference conditions. The curve output is
+    /// re-normalised via `cop_scale`.
     #[test]
-    fn cop_curve_normalized_anchors_cop_to_rated_at_midpoint() {
+    fn cop_curve_normalized_anchors_cop_to_rated_at_legacy_reference() {
         let mut typed = base_typed_config();
         typed.cop = Some(DEFAULT_RATED_COP);
         typed.cop_curve_is_normalized = Some(true);
@@ -4606,8 +4862,37 @@ mod tests {
         let cop = eq.telemetry().get(tk::COP).expect("COP telemetry");
         assert!(
             (cop - DEFAULT_RATED_COP).abs() < 1e-2,
-            "normalized COP ({cop:.4}) should equal cop_rated ({}) at domain midpoint",
+            "normalized COP ({cop:.4}) should equal cop_rated ({}) at the legacy reference",
             DEFAULT_RATED_COP
+        );
+    }
+
+    /// The tank curve domain widens to `(0.0, 100.0)` while the zone domain
+    /// stays `(5.0, 45.0)`, and an opt-in normalized COP curve still anchors at
+    /// the legacy `(25.0, 45.0)` reference.
+    #[test]
+    fn tank_curve_bounds_widen_without_moving_the_legacy_cop_anchor() {
+        assert_eq!(DEFAULT_TANK_TEMP_BOUNDS_C, (0.0, 100.0));
+        assert_eq!(DEFAULT_ZONE_TEMP_BOUNDS_C, (5.0, 45.0));
+        assert_eq!(LEGACY_COP_REF_ZONE_TEMP_C, 25.0);
+        assert_eq!(LEGACY_COP_REF_TANK_TEMP_C, 45.0);
+
+        let mut typed = base_typed_config();
+        typed.cop = Some(DEFAULT_RATED_COP);
+        typed.cop_curve_is_normalized = Some(true);
+        let cfg = equipment_config(typed);
+        let e = env(24.0);
+
+        let mut eq = HeatPumpWH::new(cfg.clone());
+        eq.init(&cfg, &e).expect("init should succeed");
+
+        let cop_at_ref = eq
+            .active_cop_at(LEGACY_COP_REF_ZONE_TEMP_C, LEGACY_COP_REF_TANK_TEMP_C)
+            .max(1e-6);
+        assert!(
+            (eq.cop_scale - DEFAULT_RATED_COP / cop_at_ref).abs() < 1e-9,
+            "the normalized anchor must stay at the legacy reference, got cop_scale {}",
+            eq.cop_scale
         );
     }
 
@@ -4618,7 +4903,7 @@ mod tests {
     #[test]
     fn cop_curve_default_uses_direct_ochre_scaling() {
         let ref_wb = (DEFAULT_ZONE_TEMP_BOUNDS_C.0 + DEFAULT_ZONE_TEMP_BOUNDS_C.1) * 0.5;
-        let ref_tank = (DEFAULT_TANK_TEMP_BOUNDS_C.0 + DEFAULT_TANK_TEMP_BOUNDS_C.1) * 0.5;
+        let ref_tank = LEGACY_COP_REF_TANK_TEMP_C;
         let e = env_with_wet_bulb(30.0, ref_wb);
 
         for low_power in [false, true] {
@@ -4656,9 +4941,9 @@ mod tests {
     }
 
     /// Explicit `cop_curve_is_normalized: Some(true)` on a pure low-power unit
-    /// anchors the low-power curve to `cop_rated` at the domain midpoint.
+    /// anchors the low-power curve to `cop_rated` at the legacy reference.
     #[test]
-    fn cop_curve_normalized_low_power_anchors_cop_to_rated_at_midpoint() {
+    fn cop_curve_normalized_low_power_anchors_cop_to_rated_at_legacy_reference() {
         let ref_wb = (DEFAULT_ZONE_TEMP_BOUNDS_C.0 + DEFAULT_ZONE_TEMP_BOUNDS_C.1) * 0.5;
         let e = env_with_wet_bulb(30.0, ref_wb);
 
@@ -4681,17 +4966,17 @@ mod tests {
         assert!(
             (cop - DEFAULT_RATED_COP).abs() < 1e-2,
             "low-power normalized COP ({cop:.4}) must equal cop_rated ({DEFAULT_RATED_COP}) \
-             at the midpoint"
+             at the legacy reference"
         );
     }
 
     /// Explicit `cop_curve_is_normalized: Some(true)` anchors the blended
-    /// standard/low-power cross-fade to `cop_rated` at the domain midpoint:
+    /// standard/low-power cross-fade to `cop_rated` at the legacy reference:
     /// `cop_scale = cop_rated / ((1 - w) * std(ref) + w * lp(ref))`.
     #[test]
-    fn cop_curve_normalized_blended_anchors_cop_to_rated_at_midpoint() {
+    fn cop_curve_normalized_blended_anchors_cop_to_rated_at_legacy_reference() {
         let ref_wb = (DEFAULT_ZONE_TEMP_BOUNDS_C.0 + DEFAULT_ZONE_TEMP_BOUNDS_C.1) * 0.5;
-        let ref_tank = (DEFAULT_TANK_TEMP_BOUNDS_C.0 + DEFAULT_TANK_TEMP_BOUNDS_C.1) * 0.5;
+        let ref_tank = LEGACY_COP_REF_TANK_TEMP_C;
         let e = env_with_wet_bulb(30.0, ref_wb);
 
         let mut typed = base_typed_config();
@@ -4745,7 +5030,7 @@ mod tests {
         assert!(
             (cop - DEFAULT_RATED_COP).abs() < 1e-2,
             "blended normalized COP ({cop:.4}) must equal cop_rated ({DEFAULT_RATED_COP}) \
-             at the midpoint"
+             at the legacy reference"
         );
     }
 
@@ -4754,7 +5039,7 @@ mod tests {
     #[test]
     fn blended_cop_scaling_uses_the_active_curve_without_normalizing_capacity() {
         let ref_wb = (DEFAULT_ZONE_TEMP_BOUNDS_C.0 + DEFAULT_ZONE_TEMP_BOUNDS_C.1) * 0.5;
-        let ref_tank = (DEFAULT_TANK_TEMP_BOUNDS_C.0 + DEFAULT_TANK_TEMP_BOUNDS_C.1) * 0.5;
+        let ref_tank = LEGACY_COP_REF_TANK_TEMP_C;
         let mut e = env(30.0);
         e.weather.outdoor_temp_c = 30.0;
         e.weather.outdoor_wet_bulb_c = ref_wb;
@@ -4818,7 +5103,7 @@ mod tests {
     #[test]
     fn reinitialization_clears_the_previous_blended_curve_pair() {
         let ref_wb = (DEFAULT_ZONE_TEMP_BOUNDS_C.0 + DEFAULT_ZONE_TEMP_BOUNDS_C.1) * 0.5;
-        let ref_tank = (DEFAULT_TANK_TEMP_BOUNDS_C.0 + DEFAULT_TANK_TEMP_BOUNDS_C.1) * 0.5;
+        let ref_tank = LEGACY_COP_REF_TANK_TEMP_C;
         let e = env_with_wet_bulb(30.0, ref_wb);
 
         let mut blended = base_typed_config();
@@ -4903,11 +5188,11 @@ mod tests {
     /// COP = cop_rated = 3.45.
     /// With DEFAULT_COP_CURVE: cop_curve(25, 45) ≈ 1.124.
     /// - OCHRE convention: COP = 3.45 * 1.124 ≈ 3.88
-    /// - HARES anchoring:   COP = 3.45 (anchored to rated at midpoint)
+    /// - HARES anchoring:   COP = 3.45 (anchored to rated at the legacy reference)
     #[test]
     fn non_normalized_cop_matches_ochre_convention_at_reference_conditions() {
         let ref_wb = (DEFAULT_ZONE_TEMP_BOUNDS_C.0 + DEFAULT_ZONE_TEMP_BOUNDS_C.1) * 0.5;
-        let ref_tank = (DEFAULT_TANK_TEMP_BOUNDS_C.0 + DEFAULT_TANK_TEMP_BOUNDS_C.1) * 0.5;
+        let ref_tank = LEGACY_COP_REF_TANK_TEMP_C;
         let cop_at_ref = DEFAULT_COP_CURVE[0]
             + DEFAULT_COP_CURVE[1] * ref_wb
             + DEFAULT_COP_CURVE[2] * ref_wb * ref_wb
@@ -4960,7 +5245,7 @@ mod tests {
         assert!(
             (cop_anchored - expected_anchored_cop).abs() < 1e-2,
             "normalized COP ({cop_anchored:.4}) should equal cop_rated ({expected_anchored_cop}) \
-             at domain midpoint"
+             at the legacy reference"
         );
     }
 
@@ -4998,7 +5283,7 @@ mod mutual_exclusion_tests {
     use chrono::{Duration as ChronoDuration, FixedOffset, TimeZone};
     use hares_types::{
         ControlSignal, EnvironmentState, GridState, OperatingMode, PortSlots, ThermalAccumulator,
-        WeatherState, ZoneId, ZoneState,
+        WeatherState, ZoneId, ZoneState, telemetry_keys as tk,
     };
 
     use super::{ElementHpControlMode, HeatPumpWH};
@@ -5292,6 +5577,107 @@ mod mutual_exclusion_tests {
         assert_eq!(mode, OperatingMode::HeatPumpWH);
     }
 
+    /// MutuallyExclusive: hp_only_mode suppresses backup in ambient range, but
+    /// an ambient lockout (compressor unavailable) still runs an available
+    /// backup element, matching OCHRE and OpenStudio-HPXML.
+    #[test]
+    fn mutually_exclusive_hp_only_mode_allows_backup_on_ambient_lockout() {
+        let mut typed = base_typed_config();
+        typed.setpoint_c = Some(SETPOINT_C);
+        typed.deadband_c = Some(DEADBAND_C);
+        typed.backup_enable_offset_c = Some(BACKUP_OFFSET_C);
+        typed.min_on_time_s = Some(0.0);
+        typed.min_off_time_s = Some(0.0);
+        typed.hp_only_mode = Some(true);
+        // Above every ambient the fixture can present: the compressor locks out.
+        typed.min_ambient_temp_c = Some(40.0);
+        let cfg = equipment_config(typed);
+
+        let mut wh = heater_in_state(&cfg, BACKUP_THRESHOLD_C - 1.0, false, false, None, None);
+        let mode = wh.update_control(&env_state());
+        assert!(
+            wh.backup_on && !wh.compressor_on,
+            "ambient lockout must run the backup element even in hp_only_mode"
+        );
+        assert_eq!(mode, OperatingMode::BackupElement);
+    }
+
+    /// A unit without a backup element (`backup_element_power_w == 0.0`) never
+    /// enters phantom BackupElement mode: an in-range call, an explicit backup
+    /// override and an ambient lockout all keep the element off.
+    #[test]
+    fn absent_backup_element_never_enters_backup_mode() {
+        let assert_step_has_no_backup = |wh: &mut HeatPumpWH| {
+            let mut p = ports();
+            wh.step(&env_state(), Duration::from_secs(60), &mut p)
+                .unwrap();
+            assert!(!wh.backup_on, "the stepped backup element must stay off");
+            assert_eq!(
+                wh.telemetry().get(tk::BACKUP_ELEMENT_POWER_W),
+                Some(0.0),
+                "a backup-less unit must report zero backup power"
+            );
+            assert_ne!(
+                wh.core_output().state.operating_mode,
+                Some(OperatingMode::BackupElement),
+                "the stepped core mode must not conjure a backup element"
+            );
+        };
+
+        let mut typed = base_typed_config();
+        typed.setpoint_c = Some(SETPOINT_C);
+        typed.deadband_c = Some(DEADBAND_C);
+        typed.backup_enable_offset_c = Some(BACKUP_OFFSET_C);
+        typed.min_on_time_s = Some(0.0);
+        typed.min_off_time_s = Some(0.0);
+        typed.backup_element_power_w = Some(0.0);
+        let cfg = equipment_config(typed);
+
+        // An in-range call at the backup threshold must run the compressor only.
+        let mut wh = heater_in_state(&cfg, BACKUP_THRESHOLD_C - 1.0, false, false, None, None);
+        let mode = wh.update_control(&env_state());
+        assert!(
+            !wh.backup_on,
+            "a backup-less unit must never run the backup element"
+        );
+        assert_eq!(mode, OperatingMode::HeatPumpWH);
+        assert_step_has_no_backup(&mut wh);
+
+        // An explicit BackupElement override is denied as well.
+        let mut wh = heater_in_state(&cfg, 45.0, false, false, None, None);
+        wh.apply_control(&ControlSignal::ModeOverride {
+            mode: OperatingMode::BackupElement,
+        })
+        .unwrap();
+        assert_eq!(wh.update_control(&env_state()), OperatingMode::Off);
+        assert!(!wh.backup_on);
+        assert_step_has_no_backup(&mut wh);
+
+        // Ambient lockout must not conjure a phantom backup element.
+        let mut lockout_typed = base_typed_config();
+        lockout_typed.setpoint_c = Some(SETPOINT_C);
+        lockout_typed.deadband_c = Some(DEADBAND_C);
+        lockout_typed.backup_enable_offset_c = Some(BACKUP_OFFSET_C);
+        lockout_typed.min_ambient_temp_c = Some(40.0);
+        lockout_typed.backup_element_power_w = Some(0.0);
+        let lockout_cfg = equipment_config(lockout_typed);
+        let mut wh = heater_in_state(
+            &lockout_cfg,
+            BACKUP_THRESHOLD_C - 1.0,
+            false,
+            false,
+            None,
+            None,
+        );
+        let mode = wh.update_control(&env_state());
+        assert!(
+            !wh.backup_on,
+            "ambient lockout must not run an absent backup element"
+        );
+        assert_eq!(mode, OperatingMode::Off);
+        assert_step_has_no_backup(&mut wh);
+    }
+
     /// Releasing the combined override resolves to one element, preferring
     /// backup when the tank is at or below the threshold.
     #[test]
@@ -5443,7 +5829,7 @@ mod mutual_exclusion_tests {
     #[test]
     fn out_of_domain_control_values_rejected_on_unchecked_path() {
         // The arm silently clamps an out-of-domain LoadFraction into [0, 1]
-        // and accepts any finite setpoint — the DutyCycle arm in this same
+        // and accepts any finite setpoint: the DutyCycle arm in this same
         // file rejects out-of-domain values, and the central validator
         // rejects both signals on the checked path, so the same garbage must
         // not silently become a different constraint here.
