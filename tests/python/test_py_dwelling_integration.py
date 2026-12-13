@@ -1888,11 +1888,15 @@ class TestHybridBatterySimulation:
                 make_hybrid_battery(
                     initial_soc=0.8,
                     min_soc=0.0,
+                    # Clear the fixture's home load so the unrestricted arm
+                    # exercises export rather than only partial load coverage.
+                    max_discharge_w=10_000.0,
+                    inverter_ac_limit_w=10_000.0,
                     grid_export_rule=rule,
                 )
             )
             dw.apply_control(
-                "Hybrid", ControlSignal.power_setpoint(active_power_w=-5000.0)
+                "Hybrid", ControlSignal.power_setpoint(active_power_w=-10_000.0)
             )
             return dw.step()["net_electric_power_w"]
 

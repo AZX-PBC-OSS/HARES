@@ -281,6 +281,21 @@ def test_resolved_model_lut_is_none_for_non_lut_boundaries():
     assert any(b["lut"] is not None for b in model["boundaries"])
 
 
+def test_resolved_model_slab_reports_the_iso13370_r_source():
+    """A slab's read-back names the ISO 13370 ground model as its resistance
+    source with no LUT layers, and carries the concrete slab's own
+    capacitance (the base dwelling's slab is concrete, so exactly one
+    capacitor survives the massless ISO soil outside it)."""
+    model = read_back()
+    slabs = [b for b in model["boundaries"] if b["kind"] == "slab"]
+    assert slabs, "the fixture has a slab"
+    for slab in slabs:
+        assert slab["r_source"] == "ISO 13370 slab"
+        assert slab["lut"] is None
+        assert slab["layers"] == []
+        assert slab["c_j_k"] > 0.0, "the concrete slab carries its own capacitance"
+
+
 def test_resolved_model_lut_is_none_for_explicit_material_layers(tmp_path: Path) -> None:
     """A boundary whose resistance comes from explicit HPXML material layers
     takes the material path, not the LUT, and carries no LUT provenance."""

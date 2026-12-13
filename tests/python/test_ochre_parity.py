@@ -372,14 +372,15 @@ def test_parity(
 #   40.6 C delivery temperature is 8.1 kWh of delivered enthalpy, plus the
 #   tank's standby and the appliances' draws (whose daily volumes follow
 #   OpenStudio-HPXML's cycles rule, not OCHRE's older equations).
-# - HVAC Heating: HARES 34.677 kWh against OCHRE's 30.997 kWh (+11.9%). The
+# - HVAC Heating: HARES 33.477 kWh against OCHRE's 30.997 kWh (+8.0%). The
 #   defrost penalty is applied by one model (the discrete cycle resolves
 #   the continuous average into events, and the defrost draw replaces the
 #   heating draw during the events instead of stacking under it), the two
 #   envelope models put the same constructions' capacitance in different
-#   places (DIVERGENCES D-012's class), and the corrected duct-leakage
-#   fraction re-couples the zone, so the thermostat's duty integrates
-#   differently over a day.
+#   places (DIVERGENCES D-012's class), the corrected duct-leakage fraction
+#   re-couples the zone, and the slab floor's ISO 13370 ground model
+#   (DIVERGENCES D-043) replaces the legacy F-factor path, so the
+#   thermostat's duty integrates differently over a day.
 # - Other Electric: HARES 7.356 kWh against OCHRE's 7.409 kWh (-0.7%). The
 #   wet appliances' annual energy and hot water follow OpenStudio-HPXML's
 #   cycles rule (operational in residents, Addendum 81 asset otherwise)
@@ -420,22 +421,29 @@ def test_parity(
 # supply and return leakage): the 24 h heating draw rose 31.5040 to
 # 34.6766 kWh and the total 54.0448 to 57.2174 kWh as the larger duct loss
 # re-couples the zone (the OCHRE side is the vendor's own, unmoved).
+# Re-captured 2026-12-13 for the slab floor's ISO 13370 ground model (the
+# legacy F-factor plus convection-film path replaced, so the floor's
+# ground conductance drops and the zone draws less winter heating): the
+# 24 h heating draw fell 34.6766 to 33.4769 kWh and the total 57.2174 to
+# 56.0176 kWh; the OCHRE side and the water heating record are unchanged.
 PARITY_24H_HEATING_OCHRE_KWH = 30.9974
-PARITY_24H_HEATING_HARES_KWH = 34.6766
+PARITY_24H_HEATING_HARES_KWH = 33.4769
 PARITY_24H_WATER_HEATING_OCHRE_KWH = 1.0083
 PARITY_24H_WATER_HEATING_HARES_KWH = 11.5501
 PARITY_24H_TOTAL_OCHRE_KWH = 43.0500
-PARITY_24H_TOTAL_HARES_KWH = 57.2174
+PARITY_24H_TOTAL_HARES_KWH = 56.0176
 
 PARITY_24H_XFAILS: dict[str, str] = {
     "HVAC Heating Electric Power (kW)": (
-        "OCHRE 30.997 kWh against HARES 34.677 kWh over 24 h (+11.9%): the "
+        "OCHRE 30.997 kWh against HARES 33.477 kWh over 24 h (+8.0%): the "
         "defrost consolidation applied the penalty by one model (the discrete "
         "cycle's events concentrate the continuous average and the defrost "
         "draw replaces the heating draw during the events instead of stacking "
         "under it), the two envelope models' capacitance placement differs "
-        "(DIVERGENCES D-012's class), and the HPXML Percent duct leakage now "
-        "resolves to its true fraction so the duct loss re-couples the zone"
+        "(DIVERGENCES D-012's class), the HPXML Percent duct leakage resolves "
+        "to its true fraction so the duct loss re-couples the zone, and the "
+        "slab floor's ISO 13370 ground model (DIVERGENCES D-043) differs from "
+        "OCHRE's floor"
     ),
     "Water Heating Electric Power (kW)": (
         "OCHRE 1.008 kWh against HARES 11.550 kWh over 24 h (11.5x): OCHRE's tank "
@@ -450,7 +458,7 @@ PARITY_24H_XFAILS: dict[str, str] = {
         "adjusted bedroom count"
     ),
     "Total Electric Power (kW)": (
-        "OCHRE 43.050 kWh against HARES 57.217 kWh over 24 h: the sum of the "
+        "OCHRE 43.050 kWh against HARES 56.018 kWh over 24 h: the sum of the "
         "three declared end-use divergences above"
     ),
 }
