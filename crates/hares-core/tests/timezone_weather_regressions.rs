@@ -1479,3 +1479,145 @@ fn generated_schedule_tail_covers_a_two_hour_iana_offset() {
         "seeded tail regeneration must retain the new seed's diversified values"
     );
 }
+
+fn hpxml_with_utc_offset(dir: &tempfile::TempDir, name: &str, offset: &str) -> PathBuf {
+    let original =
+        std::fs::read_to_string(cz4a_dir().join("building.xml")).expect("the fixture HPXML reads");
+    let modified = original.replacen(
+        "<UTCOffset dataSource='software'>-7.0</UTCOffset>",
+        &format!("<UTCOffset dataSource='software'>{offset}</UTCOffset>"),
+        1,
+    );
+    assert_ne!(original, modified, "the fixture declares the UTC offset");
+    let path = dir.path().join(name);
+    std::fs::write(&path, modified).expect("the modified HPXML writes");
+    path
+}
+
+/// External HPXML site UTC offsets outside the physical [-14, 14] h range fail
+/// closed during dwelling construction instead of reaching `civil_time` and
+/// panicking when an active fixed-date DST shift pushes the offset past 24 h.
+#[test]
+fn out_of_range_hpxml_utc_offset_with_dst_fails_closed() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for bad_offset in ["23.5", "14.5", "-14.5"] {
+        let hpxml = hpxml_with_utc_offset(&dir, &format!("bldg_{bad_offset}.xml"), bad_offset);
+        let config = cz4a_config_paths(
+            hpxml,
+            cz4a_dir().join("weather.epw"),
+            "2024-06-01T00:00:00-07:00",
+            DaylightSavingMode::Hpxml,
+        );
+        let err = Dwelling::from_config(config)
+            .err()
+            .unwrap_or_else(|| panic!("UTC offset {bad_offset} h must fail closed"));
+        assert!(
+            err.to_string().contains(bad_offset),
+            "error for {bad_offset} h must name the invalid value, got: {err}"
+        );
+    }
+}
+
+/// Physical boundary UTC offsets (-14.0 h and +14.0 h) build and step cleanly
+/// under an active fixed-date DST window without panicking.
+#[test]
+fn boundary_hpxml_utc_offsets_succeed_under_active_dst() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for (offset_str, expected_civil_offset_secs) in [("-14.0", -13 * 3600), ("14.0", 15 * 3600)] {
+        let hpxml = hpxml_with_utc_offset(&dir, &format!("bldg_{offset_str}.xml"), offset_str);
+        let mut config = cz4a_config_paths(
+            hpxml,
+            cz4a_dir().join("weather.epw"),
+            "2024-06-01T00:00:00-07:00",
+            DaylightSavingMode::Hpxml,
+        );
+        config.settings.sim_config.duration = Duration::hours(1);
+        let mut dwelling = Dwelling::from_config(config)
+            .unwrap_or_else(|err| panic!("valid boundary offset {offset_str} h failed: {err}"));
+        dwelling
+            .step()
+            .unwrap_or_else(|err| panic!("step failed at boundary offset {offset_str} h: {err}"));
+        let env = dwelling.latest_env();
+        assert_eq!(env.dst_offset_secs, 3600);
+        assert_eq!(
+            env.civil_time().offset().local_minus_utc(),
+            expected_civil_offset_secs
+        );
+    }
+}
+
+/// An out-of-range EPW LOCATION timezone offset fails closed during dwelling
+/// construction when the HPXML omits `<UTCOffset>`.
+#[test]
+fn out_of_range_epw_timezone_offset_fails_closed() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let hpxml_raw =
+        std::fs::read_to_string(cz4a_dir().join("building.xml")).expect("the fixture HPXML reads");
+    let hpxml_no_utc =
+        hpxml_raw.replacen("<UTCOffset dataSource='software'>-7.0</UTCOffset>", "", 1);
+    assert_ne!(hpxml_raw, hpxml_no_utc);
+    let hpxml = dir.path().join("building_no_utc.xml");
+    std::fs::write(&hpxml, hpxml_no_utc).expect("write HPXML");
+
+    let epw_raw =
+        std::fs::read_to_string(cz4a_dir().join("weather.epw")).expect("the fixture EPW reads");
+    let mut lines = epw_raw.lines();
+    let header = lines.next().expect("EPW LOCATION line");
+    let mut fields: Vec<&str> = header.split(',').collect();
+    fields[8] = "23.5";
+    let mut modified_epw = fields.join(",");
+    for line in lines {
+        modified_epw.push('\n');
+        modified_epw.push_str(line);
+    }
+    let weather = dir.path().join("weather_bad_tz.epw");
+    std::fs::write(&weather, modified_epw).expect("write EPW");
+
+    let config = cz4a_config_paths(
+        hpxml,
+        weather,
+        "2024-06-01T00:00:00-07:00",
+        DaylightSavingMode::Hpxml,
+    );
+    let err = Dwelling::from_config(config)
+        .err()
+        .expect("out-of-range EPW timezone offset must fail closed");
+    assert!(
+        err.to_string().contains("23.5"),
+        "error must name the invalid EPW timezone offset, got: {err}"
+    );
+}
+
+/// Direct `EnvironmentManager` callers passing a base offset whose fixed-date
+/// DST shift leaves `(-86_400, 86_400)` receive `InvalidCivilOffset` instead
+/// of panicking inside `DstRule::civil_time`.
+#[test]
+fn environment_manager_rejects_base_offset_overflowing_under_fixed_date_dst() {
+    let start = offset_east(84_600)
+        .with_ymd_and_hms(2024, 6, 1, 0, 0, 0)
+        .single()
+        .expect("valid +23:30 start");
+    let err = EnvironmentManager::new_with_options(
+        sequential_weather(0.0, 24, 0.0),
+        hourly_schedule(start),
+        &minimal_building(),
+        StdDuration::from_secs(3600),
+        start,
+        hares_core::EnvironmentInitOptions {
+            dst_rule: hares_core::DstRule::FixedDateWindow(hares_types::DstWindow::US_DEFAULT),
+            ..hares_core::EnvironmentInitOptions::default()
+        },
+    )
+    .expect_err("+23:30 with fixed-date DST must return InvalidCivilOffset");
+
+    assert!(
+        matches!(
+            err,
+            hares_core::environment::EnvironmentManagerError::InvalidCivilOffset {
+                base_offset_secs: 84_600,
+                shifted_offset_secs: 88_200,
+            }
+        ),
+        "expected InvalidCivilOffset(84_600 -> 88_200), got {err:?}"
+    );
+}

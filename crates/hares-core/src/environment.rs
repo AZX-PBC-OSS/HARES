@@ -727,6 +727,14 @@ pub enum EnvironmentManagerError {
     #[error("invalid IANA timezone: {0}")]
     InvalidTimezone(String),
     #[error(
+        "base UTC offset {base_offset_secs} s plus daylight-saving shift produces \
+         {shifted_offset_secs} s, outside the representable +-24 h range"
+    )]
+    InvalidCivilOffset {
+        base_offset_secs: i32,
+        shifted_offset_secs: i64,
+    },
+    #[error(
         "surface {surface_type} at boundary index {boundary_idx} is missing azimuth; orientation is required for solar-receiving surfaces"
     )]
     MissingAzimuth {
@@ -1060,6 +1068,14 @@ impl EnvironmentManager {
         }
         if schedule.is_empty() {
             return Err(EnvironmentManagerError::EmptySchedule);
+        }
+        if let Err(shifted_offset_secs) =
+            options.dst_rule.validate_base_offset(*start_time.offset())
+        {
+            return Err(EnvironmentManagerError::InvalidCivilOffset {
+                base_offset_secs: start_time.offset().local_minus_utc(),
+                shifted_offset_secs,
+            });
         }
 
         // The per-step weather evaluation: the same construction the

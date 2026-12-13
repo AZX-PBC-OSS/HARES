@@ -249,6 +249,7 @@ fn parse_station_header(line: &str) -> Result<WeatherMeta, WeatherError> {
 
     let location = fields[1].trim().to_string();
     let timezone_offset_h = parse_meta_f64(fields[3], "TZ offset")?;
+    crate::weather::validate_timezone_offset_h(timezone_offset_h, "TZ offset")?;
     let latitude = parse_meta_f64(fields[4], "Latitude")?;
     let longitude = parse_meta_f64(fields[5], "Longitude")?;
     let elevation_m = parse_meta_f64(fields[6], "Elevation")?;

@@ -547,6 +547,7 @@ fn parse_location_header(line: &str) -> Result<WeatherMeta, WeatherError> {
     let latitude = parse_f64_field(fields[6], "location latitude")?;
     let longitude = parse_f64_field(fields[7], "location longitude")?;
     let timezone_offset_h = parse_f64_field(fields[8], "location timezone")?;
+    crate::weather::validate_timezone_offset_h(timezone_offset_h, "location timezone")?;
     let elevation_m = parse_f64_field(fields[9], "location elevation")?;
     let station_wmo = Some(fields[5].trim())
         .filter(|wmo| !wmo.is_empty())

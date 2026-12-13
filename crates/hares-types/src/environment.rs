@@ -1035,6 +1035,9 @@ impl EnvironmentState {
     /// programming error, not a silent fallback.
     #[must_use]
     pub fn civil_time(&self) -> DateTime<FixedOffset> {
+        if self.dst_offset_secs == 0 {
+            return self.current_time;
+        }
         let offset_secs = self
             .current_time
             .offset()

@@ -392,6 +392,15 @@ impl DwellingBlueprintBuilder {
         // a construction error naming the value (the checked conversion
         // the fleet's alignment pre-pass shares).
         let tz_offset = checked_offset(site_location.utc_offset_h)?;
+        dst_rule
+            .validate_base_offset(tz_offset)
+            .map_err(|shifted| {
+                HaresError::Dwelling(format!(
+                    "site UTC offset {} h plus daylight-saving shift produces {} s, \
+                 outside the representable +-24 h range",
+                    site_location.utc_offset_h, shifted
+                ))
+            })?;
         let naive_utc = settings.sim_config.start_time.naive_local() - tz_offset;
         let local_start = DateTime::<FixedOffset>::from_naive_utc_and_offset(naive_utc, tz_offset);
 
@@ -698,24 +707,25 @@ impl DwellingBlueprintBuilder {
 /// the blueprint reinterprets the naive start at: the offset is a physical
 /// site input, so an offset the fixed-offset type cannot represent, or a
 /// non-finite one (whose float→int cast would round to zero and silently
-/// become UTC), is an error naming the value. The representability check
-/// reads the rounded whole seconds, the value `FixedOffset::east_opt`
-/// consumes: a pre-rounding guard would let an offset inside ±24 h whose
-/// seconds round to exactly ±86 400 through to the type's own rejection.
+/// become UTC), is an error naming the value. The physical range
+/// `[-14.0, 14.0]` hours matches `SiteLocationOverride::validate` and keeps
+/// both standard time and any fixed-date daylight-saving shift well inside
+/// chrono's `(-86_400, 86_400)` s representable `FixedOffset` range.
 /// The fleet's alignment pre-pass runs the same conversion, so the pre-pass
 /// and the built dwelling cannot disagree except through their inputs.
 pub(crate) fn checked_offset(offset_hours: f64) -> Result<FixedOffset, HaresError> {
-    let offset_secs = offset_hours * 3600.0;
-    let secs = offset_secs.round() as i32;
-    if !offset_secs.is_finite() || secs.unsigned_abs() >= 86_400 {
+    if !hares_input::is_valid_utc_offset_h(offset_hours) {
         return Err(HaresError::Dwelling(format!(
             "site UTC offset {offset_hours} h is not a finite offset within \
-             ±24 h; the site's offset is a physical input and no UTC \
-             fallback may stand in for it"
+             [{}, {}] h; the site's offset is a physical input and no UTC \
+             fallback may stand in for it",
+            hares_input::UTC_OFFSET_MIN_H,
+            hares_input::UTC_OFFSET_MAX_H,
         )));
     }
-    // A FixedOffset has no gaps or repeated hours; the value was checked
-    // finite and within ±24 h after rounding.
+    let secs = (offset_hours * 3600.0).round() as i32;
+    // A FixedOffset has no gaps or repeated hours; a value in [-14, 14] h
+    // rounds to [-50 400, 50 400] s, strictly inside +-86 400 s.
     Ok(FixedOffset::east_opt(secs).expect("valid site offset"))
 }
 
@@ -811,7 +821,7 @@ fn resolve_dst_rule(
 /// # Errors
 ///
 /// [`HaresError`] when the site or the weather header cannot be read, or
-/// the resolved offset is not a finite offset within ±24 h.
+/// the resolved offset is not a finite offset within [-14, 14] h.
 pub fn site_offset(config: &DwellingConfig) -> Result<FixedOffset, HaresError> {
     site_offset_from_inputs(
         &config.hpxml,
@@ -829,7 +839,7 @@ pub fn site_offset(config: &DwellingConfig) -> Result<FixedOffset, HaresError> {
 /// # Errors
 ///
 /// [`HaresError`] when the site or the weather header cannot be read, or
-/// the resolved offset is not a finite offset within ±24 h.
+/// the resolved offset is not a finite offset within [-14, 14] h.
 pub fn site_offset_from_inputs(
     hpxml: &InputSource,
     weather: &WeatherInput,
@@ -886,7 +896,7 @@ fn resolve_offset_from_headers(
 ///
 /// The returned resolution's `offset` is `Err` when the site or the weather
 /// header cannot be read, or the resolved offset is not a finite offset
-/// within ±24 h.
+/// within [-14, 14] h.
 pub fn site_offset_cached_with_diagnostics(
     cache: &hares_input::SiteMetaCache,
     hpxml: &InputSource,

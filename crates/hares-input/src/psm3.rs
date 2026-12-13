@@ -116,6 +116,7 @@ fn parse_header_meta(names_line: &str, values_line: &str) -> Result<WeatherMeta,
     let latitude = parse_meta_f64(lookup_meta("Latitude")?, "Latitude")?;
     let longitude = parse_meta_f64(lookup_meta("Longitude")?, "Longitude")?;
     let timezone_offset_h = parse_meta_f64(lookup_meta("Time Zone")?, "Time Zone")?;
+    crate::weather::validate_timezone_offset_h(timezone_offset_h, "Time Zone")?;
     let elevation_m = parse_meta_f64(lookup_meta("Elevation")?, "Elevation")?;
 
     // Location label: use City if available and non-empty/non-placeholder, else "PSM3".

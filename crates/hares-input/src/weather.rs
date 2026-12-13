@@ -491,6 +491,20 @@ pub fn parse_weather_with_location(
 /// Parses the file via [`parse_weather`] (auto-detecting format), then
 /// replaces `meta.latitude`, `meta.longitude`, `meta.elevation_m`, and
 /// `meta.timezone_offset_h` with the caller-provided values.
+pub(crate) fn validate_timezone_offset_h(
+    timezone_offset_h: f64,
+    field_name: &str,
+) -> Result<(), WeatherError> {
+    if !crate::site_location::is_valid_utc_offset_h(timezone_offset_h) {
+        return Err(WeatherError::Validation(format!(
+            "{field_name} must be finite and within [{}, {}] hours, got {timezone_offset_h}",
+            crate::site_location::UTC_OFFSET_MIN_H,
+            crate::site_location::UTC_OFFSET_MAX_H,
+        )));
+    }
+    Ok(())
+}
+
 pub fn parse_weather_override_location(
     path: impl AsRef<Path>,
     latitude: f64,
@@ -498,6 +512,7 @@ pub fn parse_weather_override_location(
     elevation_m: f64,
     timezone_offset_h: f64,
 ) -> Result<WeatherTimeSeries, WeatherError> {
+    validate_timezone_offset_h(timezone_offset_h, "timezone_offset_h")?;
     let mut weather = parse_weather(path)?;
     weather.meta.latitude = latitude;
     weather.meta.longitude = longitude;

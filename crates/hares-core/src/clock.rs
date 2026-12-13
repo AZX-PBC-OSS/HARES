@@ -52,6 +52,36 @@ pub enum DstRule {
 }
 
 impl DstRule {
+    /// Fixed-date daylight-saving shift in seconds (1 hour).
+    pub const FIXED_DATE_SHIFT_SECS: i32 = 3_600;
+
+    /// Check that applying this rule's maximum daylight-saving shift to
+    /// `base_offset` stays inside chrono's representable `FixedOffset`
+    /// range `(-86_400, 86_400)` seconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns the out-of-range combined offset in seconds when a fixed-date
+    /// window shift would push `base_offset` outside `(-86_400, 86_400)`.
+    pub fn validate_base_offset(&self, base_offset: FixedOffset) -> Result<(), i64> {
+        match self {
+            DstRule::None | DstRule::Iana(_) => Ok(()),
+            DstRule::FixedDateWindow(_) => {
+                let shifted = i64::from(base_offset.local_minus_utc())
+                    + i64::from(Self::FIXED_DATE_SHIFT_SECS);
+                if i32::try_from(shifted)
+                    .ok()
+                    .and_then(FixedOffset::east_opt)
+                    .is_some()
+                {
+                    Ok(())
+                } else {
+                    Err(shifted)
+                }
+            }
+        }
+    }
+
     /// The daylight-saving offset in seconds at local standard-time
     /// `standard_time`: `0` when daylight saving is not in effect, `3600`
     /// inside a fixed-date window, and the IANA zone's own difference
@@ -65,7 +95,7 @@ impl DstRule {
                 // offset, matching EnergyPlus's fixed-date rule: a day is
                 // wholly in or out of daylight saving.
                 if window.is_dst_active_on(standard_time.date_naive()) {
-                    3600
+                    Self::FIXED_DATE_SHIFT_SECS
                 } else {
                     0
                 }

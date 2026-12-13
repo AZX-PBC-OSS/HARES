@@ -895,6 +895,22 @@ fn extract_site(root: &XmlNode) -> Result<Site, HpxmlError> {
         .transpose()?;
     let utc_offset_fallback = find_descendant_f64(root, &UTC_OFFSET, ValueKind::Raw)?;
     let utc_offset_h = utc_offset_primary.or(utc_offset_fallback);
+    if let Some(offset_h) = utc_offset_h
+        && !crate::site_location::is_valid_utc_offset_h(offset_h)
+    {
+        return Err(HpxmlError::InvalidField {
+            path: "Building/Site/TimeZone/UTCOffset",
+            system_kind: "Site",
+            system_id: "site".to_string(),
+            value_received: offset_h.to_string(),
+            reason: format!(
+                "must be finite and within [{}, {}] hours",
+                crate::site_location::UTC_OFFSET_MIN_H,
+                crate::site_location::UTC_OFFSET_MAX_H
+            )
+            .into(),
+        });
+    }
 
     // <DSTObserved> is a direct child of TimeZone; the explicit window dates
     // live under its <extension>. A malformed boolean fails the parse.

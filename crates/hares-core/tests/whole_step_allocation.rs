@@ -142,6 +142,9 @@ fn window_config(
         sim_config.start_time =
             chrono::DateTime::parse_from_rfc3339(start).expect("window start time parses");
     }
+    // Parity fixtures opt out of DST to match OCHRE; these allocation windows
+    // exercise HARES's production default HPXML daylight-saving mode.
+    sim_config.daylight_saving = hares_input::DaylightSavingMode::Hpxml;
     sim_config.time_res = chrono::Duration::seconds(900);
     sim_config.duration = chrono::Duration::seconds(900 * steps as i64);
     sim_config.reports = reports;

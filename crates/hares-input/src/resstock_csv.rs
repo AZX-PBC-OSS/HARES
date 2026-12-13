@@ -109,6 +109,7 @@ pub fn parse_resstock_csv_str(
     timezone_offset_h: f64,
 ) -> Result<WeatherTimeSeries, WeatherError> {
     crate::parse_counts::bump_weather();
+    crate::weather::validate_timezone_offset_h(timezone_offset_h, "timezone_offset_h")?;
     let mut lines = contents.lines();
 
     // Parse header row to find column indices.

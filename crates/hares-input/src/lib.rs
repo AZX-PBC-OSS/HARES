@@ -112,8 +112,9 @@ pub use schedule_resolve::{
 };
 pub use setpoint_source::SetpointSource;
 pub use site_location::{
-    FieldSource, SiteDiagnostic, SiteLocation, SiteLocationOverride, emit_site_diagnostics,
-    resolve_site_location, resolve_site_location_with_diagnostics,
+    FieldSource, SiteDiagnostic, SiteLocation, SiteLocationOverride, UTC_OFFSET_MAX_H,
+    UTC_OFFSET_MIN_H, emit_site_diagnostics, is_valid_utc_offset_h, resolve_site_location,
+    resolve_site_location_with_diagnostics,
 };
 pub use tmy3::parse_tmy3;
 pub use unavailable_periods::{

@@ -850,8 +850,8 @@ Maturin builds against the Python in the active virtualenv. Verify with
   other seven manifests (`der_pv_battery_900s`, `fleet_mixed_offset`,
   `fleet_same_offset_300s`, `leap_year_february_900s`,
   `month_boundary_billing_3600s`, `resstock_2025_fleet` and
-  `weather_wrap_900s`) compare bitwise identical: none crosses a
-  daylight-saving window.
+  `weather_wrap_900s`) compare bitwise identical: none has an active
+  daylight-saving rule crossing its simulation window.
 
 - 2026-12-13: four heating-HVAC corrections re-baseline the furnaces,
   boilers and electric resistance heaters. Electric resistance
