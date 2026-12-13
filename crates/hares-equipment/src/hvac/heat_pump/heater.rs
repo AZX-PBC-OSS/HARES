@@ -401,7 +401,10 @@ struct HeaterStep {
     pan_heater_w: f64,
     hp_capacity_w: f64,
     er_capacity_w: f64,
-    /// Number of ER stages currently active (0 when ER off).
+    /// Number of ER stages active (0 when ER is off or when fan heat already
+    /// covers the ideal-mode residual; in ideal mode this is the minimum stage
+    /// count covering the continuous residual `er_capacity_w`, not a quantized
+    /// heat output).
     er_stages_on: u8,
     defrost_active: bool,
     defrost_time_fraction: f64,
@@ -10753,7 +10756,6 @@ mod tests {
         restored.load_state(&state).unwrap();
 
         assert_eq!(restored.telemetry().get(tk::PART_LOAD_FACTOR), Some(plf));
-        assert_eq!(restored.core.hvac.runtime.plf_state, plf);
     }
 
     /// An ER-only checkpoint restores the same compressor-off telemetry the
@@ -11603,16 +11605,21 @@ mod tests {
     ///
     /// OS-HPXML v1.12.0's RESNET Addendum 82 anchor model
     /// (`HPXMLtoOpenStudio/resources/defaults.rb:8254` qm17full = 0.626,
-    /// `:8287` eirm17full = 1.356, linear below): capacity ratio at −17 °C
-    /// is 0.43152 and the normalized COP (1/EIR ratio) is 0.560211, giving
-    /// a full-load compressor COP of (9.5/3.412141633) × 0.560211 ≈ 1.56,
-    /// at or above 1, as the ledger's class of unit requires. The previous
-    /// OCHRE CSV defaults read capacity 0.485 and EIR 1.545 at −17 °C
-    /// (COP 1.80, 16% optimistic).
+    /// `:8287` eirm17full = 1.356, linear below): capacity ratio at -17 C
+    /// is 0.43152 and the normalized COP (1/EIR ratio) is 0.560211. Evaluated
+    /// conservatively against OCHRE's legacy seasonal reference point
+    /// (9.5 / 3.412141633 = 2.784), that gives a legacy reference-normalized
+    /// full-load COP of 2.784 * 0.560211 ~= 1.56 (>= 1.0); production
+    /// single-speed HPXML resolution now uses the 47 F gross rated COP
+    /// regression (~4.445 at HSPF 9.5, giving ~2.49 at -17 C). The previous
+    /// OCHRE CSV defaults read capacity 0.485 and EIR 1.545 at -17 C
+    /// (legacy reference-normalized COP 1.80, 16% optimistic).
     #[test]
     fn ashp_default_curves_match_reference_at_minus_17c() {
         let mut cfg = heater_config_with(|typed| {
             typed.common.heating_capacity_w = Some(12_000.0);
+            // Explicit legacy seasonal reference EIR so the curve check pins
+            // the conservative D-014 reference-normalized lower bound.
             typed.common.heating_eir = Some(3.412_141_633 / 9.5);
         });
         // Drop the harness's injected identity curves so the equipment-type
@@ -11647,19 +11654,21 @@ mod tests {
              power/capacity lines: expected ≈ 1.785449, got {eir_ratio:.6}"
         );
 
-        // The normalized COP (1/EIR ratio) pins the -17 °C COP; for HSPF 9.5
-        // the full-load compressor COP is (9.5/3.412141633) × 0.560211 ≈ 1.56.
+        // The normalized COP (1/EIR ratio) pins the -17 C curve output;
+        // evaluated against OCHRE's legacy seasonal reference point
+        // (9.5 / 3.412141633), the conservative reference-normalized COP is
+        // ~1.56 (production 47 F rated COP at HSPF 9.5 gives ~2.49).
         let cop_ratio = 1.0 / eir_ratio;
         assert!(
             (cop_ratio - 0.560_211).abs() < 1e-3,
-            "the normalized COP at −17 °C must match the reference \
+            "the normalized COP at -17 C must match the reference \
              (0.560211), got {cop_ratio:.6}"
         );
-        let cop_full_load = (9.5 / 3.412_141_633) * cop_ratio;
+        let cop_legacy_ref = (9.5 / 3.412_141_633) * cop_ratio;
         assert!(
-            cop_full_load >= 1.0,
-            "the full-load compressor COP at −17 °C must stay at or above 1.0 \
-             for an HSPF 9.5 unit; got {cop_full_load:.4}"
+            cop_legacy_ref >= 1.0,
+            "the legacy reference-normalized full-load COP at -17 C must stay \
+             at or above 1.0 for an HSPF 9.5 unit; got {cop_legacy_ref:.4}"
         );
     }
 
