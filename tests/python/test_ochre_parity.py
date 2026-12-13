@@ -372,7 +372,7 @@ def test_parity(
 #   40.6 C delivery temperature is 8.1 kWh of delivered enthalpy, plus the
 #   tank's standby and the appliances' draws (whose daily volumes follow
 #   OpenStudio-HPXML's cycles rule, not OCHRE's older equations).
-# - HVAC Heating: HARES 32.434 kWh against OCHRE's 30.997 kWh (+4.6%). The
+# - HVAC Heating: HARES 31.504 kWh against OCHRE's 30.997 kWh (+1.6%). The
 #   defrost penalty is applied by one model (the discrete cycle resolves
 #   the continuous average into events, and the defrost draw replaces the
 #   heating draw during the events instead of stacking under it), and the
@@ -408,16 +408,21 @@ def test_parity(
 # adiabatic zero-flux cut and ISO diurnal subdivision: the 24 h heating
 # draw measures 32.7454 kWh and the total 55.2862 kWh, inside the 2 percent
 # record bound, so the records stay unchanged and the reasons quote them.
+# Re-captured 2026-12-12 for the window absorbed-inward solar fix (the
+# incident absorbed gain and the window's interior back-absorption rise,
+# so the zone draws less heating): the 24 h heating draw fell 32.4336 to
+# 31.5040 kWh and the total 54.9743 to 54.0448 kWh; the water heating
+# record is unchanged.
 PARITY_24H_HEATING_OCHRE_KWH = 30.9974
-PARITY_24H_HEATING_HARES_KWH = 32.4336
+PARITY_24H_HEATING_HARES_KWH = 31.5040
 PARITY_24H_WATER_HEATING_OCHRE_KWH = 1.0083
 PARITY_24H_WATER_HEATING_HARES_KWH = 11.5501
 PARITY_24H_TOTAL_OCHRE_KWH = 43.0500
-PARITY_24H_TOTAL_HARES_KWH = 54.9743
+PARITY_24H_TOTAL_HARES_KWH = 54.0448
 
 PARITY_24H_XFAILS: dict[str, str] = {
     "HVAC Heating Electric Power (kW)": (
-        "OCHRE 30.997 kWh against HARES 32.434 kWh over 24 h (+4.6%): the "
+        "OCHRE 30.997 kWh against HARES 31.504 kWh over 24 h (+1.6%): the "
         "defrost consolidation applied the penalty by one model (the discrete "
         "cycle's events concentrate the continuous average and the defrost "
         "draw replaces the heating draw during the events instead of stacking "
@@ -437,7 +442,7 @@ PARITY_24H_XFAILS: dict[str, str] = {
         "adjusted bedroom count"
     ),
     "Total Electric Power (kW)": (
-        "OCHRE 43.050 kWh against HARES 54.974 kWh over 24 h: the sum of the "
+        "OCHRE 43.050 kWh against HARES 54.045 kWh over 24 h: the sum of the "
         "three declared end-use divergences above"
     ),
 }

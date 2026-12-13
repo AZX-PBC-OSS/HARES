@@ -355,7 +355,7 @@ let rad_frac = (res_int / r_total).clamp(0.0, 1.0);
 Window solar properties stored in `ThermalSolverConfig::window_properties` (`WindowSolarProperties`, populated from `solver_builder::WindowSolarData`):
 - `shgc` / `winter_shgc`: effective SHGC after interior and exterior shading (`base_shgc * interior_shading_fraction * exterior_shading_summer` and `base_shgc * winter_shading_fraction * exterior_shading_winter`)
 - `transmittance` / `winter_transmittance`: fraction of solar transmitted through glazing (`calculate_window_parameters`)
-- `radiation_frac`: fraction of absorbed solar reaching interior
+- `radiation_frac`: the inward-flowing fraction `N_i` of the true glass absorptance. The incident inward absorbed fraction is `SHGC - transmittance = N_i * alpha_sol`, and the glass absorptance is `alpha_sol = (SHGC - transmittance) / radiation_frac`
 - Solar gain routing uses EnergyPlus IAM (incident angle modifier) correction per glazing
 
 ---

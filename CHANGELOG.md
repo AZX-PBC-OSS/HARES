@@ -13,6 +13,22 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Changed: window absorbed-inward solar is no longer multiplied by the
+  inward-flowing fraction twice. Standard glazing optics give `SHGC = tau
+  + N_i * alpha_sol`, so `SHGC - tau` is already the inward-flowing
+  absorbed fraction and the true glass absorptance is `(SHGC - tau) /
+  N_i`; HARES had treated `SHGC - tau` as the raw absorptance and applied
+  `N_i` again, dropping the `1 - N_i` share of every window's absorbed
+  solar and under-weighting the window's share of the interior diffuse
+  and lighting pool. The solver now delivers `through_glass_w +
+  absorbed_zone_w == area * SHGC * poa` for both seasons, and invalid
+  glazing optics (a non-positive or out-of-range inward fraction, or a
+  diffuse transmittance plus recovered absorptance above 1.0) fail closed
+  at construction instead of reaching a silent clamp. Windowed dwellings
+  gain solar: cooling rises and heating falls. All twelve golden
+  manifests are re-captured; the movements are recorded in the numeric
+  log under [docs/python.md](docs/python.md).
+
 - Added: first-principles ERV latent recovery for HPXML mechanical
   ventilation. A whole-building `VentilationFan` declaring recovery ratings
   now gets its core effectiveness from the HVI Publication 920 / CAN-CSA
