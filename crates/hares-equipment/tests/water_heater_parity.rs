@@ -175,6 +175,8 @@ fn hpwh_cfg_with(
         "HPWH".to_string(),
         "Heat Pump Water Heater".to_string(),
         HeatPumpWaterHeaterConfig {
+            draw_flow_rate_source: None,
+            mains_temp_c_source: None,
             equipment_id: None,
             zone_id: Some(1),
             loop_id: Some(1),
@@ -627,6 +629,8 @@ fn hpwh_cop_at_multiple_ambient_temps() {
             "HPWH".to_string(),
             "Heat Pump Water Heater".to_string(),
             HeatPumpWaterHeaterConfig {
+                draw_flow_rate_source: None,
+                mains_temp_c_source: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 loop_id: Some(1),
@@ -953,41 +957,80 @@ fn hpwh_compressor_lockout_matrix_respects_min_on_and_min_off_times() {
 // ---------------------------------------------------------------------------
 // 9. HPWH control matrix covers compressor/backup coordination modes
 //
-// For a very cold tank below the backup threshold:
-//   - MutuallyExclusive gives compressor priority
-//   - Simultaneous allows both compressor and backup
+// With setpoint 52 C, deadband 2 C and the 13 C backup offset:
+//   - MutuallyExclusive in the HP-only band (39 C, 50 C) runs the compressor
+//   - MutuallyExclusive at or below 39 C runs the backup element
+//   - Simultaneous allows both compressor and backup on a cold tank
 //   - hp_only_mode suppresses backup even if Simultaneous is configured
 // ---------------------------------------------------------------------------
 #[test]
 fn hpwh_control_mode_matrix_matches_configured_coordination_rules() {
     use hares_equipment::water_heater::heat_pump_wh::HeatPumpWH;
 
+    // (label, tank C, backup offset C, mode, hp_only, expected mode, expect compressor, expect backup)
     let cases = [
         (
-            "mutually-exclusive",
+            "mutually-exclusive-hp-band",
+            45.0,
+            13.0,
             None,
             false,
             hares_types::OperatingMode::HeatPumpWH,
+            true,
             false,
         ),
         (
+            "mutually-exclusive-backup-band",
+            35.0,
+            13.0,
+            None,
+            false,
+            hares_types::OperatingMode::BackupElement,
+            false,
+            true,
+        ),
+        (
             "simultaneous",
+            40.0,
+            8.0,
             Some("Simultaneous"),
             false,
             hares_types::OperatingMode::HeatingHPAndER,
             true,
+            true,
         ),
         (
             "hp-only",
+            40.0,
+            8.0,
             Some("Simultaneous"),
             true,
             hares_types::OperatingMode::HeatPumpWH,
+            true,
             false,
         ),
     ];
 
-    for (label, mode_str, hp_only_mode, expected_mode, expect_backup) in cases {
-        let cfg = hpwh_cfg_with(40.0, 2.0, 8.0, 0.0, 0.0, hp_only_mode, mode_str);
+    for (
+        label,
+        tank_c,
+        backup_offset_c,
+        mode_str,
+        hp_only_mode,
+        expected_mode,
+        expect_compressor,
+        expect_backup,
+    ) in cases
+    {
+        let cfg = hpwh_cfg_with(
+            tank_c,
+            2.0,
+            backup_offset_c,
+            0.0,
+            0.0,
+            hp_only_mode,
+            mode_str,
+        );
         let env = make_env(21.0);
         let mut wh = HeatPumpWH::new(cfg.clone());
         wh.init(&cfg, &env).unwrap();
@@ -995,9 +1038,10 @@ fn hpwh_control_mode_matrix_matches_configured_coordination_rules() {
         let snap = hpwh_step_snapshot(&mut wh, &env, &mut ports);
 
         assert_eq!(snap.mode, expected_mode, "{label} mode mismatch");
-        assert!(
+        assert_eq!(
             snap.compressor_power_w > 0.0,
-            "{label} should keep the compressor active for a cold tank"
+            expect_compressor,
+            "{label} compressor expectation mismatch"
         );
         assert_eq!(
             snap.backup_power_w > 0.0,
@@ -1013,6 +1057,8 @@ fn hpwh_wall_heat_fraction_splits_sensible_gain_by_category() {
 
     let env = make_env(24.0);
     let base = HeatPumpWaterHeaterConfig {
+        draw_flow_rate_source: None,
+        mains_temp_c_source: None,
         equipment_id: None,
         zone_id: Some(1),
         loop_id: Some(1),
@@ -1142,6 +1188,8 @@ fn hpwh_compressor_zone_heat_not_reported_as_internal_gain() {
         "HPWH".to_string(),
         "Heat Pump Water Heater".to_string(),
         HeatPumpWaterHeaterConfig {
+            draw_flow_rate_source: None,
+            mains_temp_c_source: None,
             equipment_id: None,
             zone_id: Some(1),
             loop_id: Some(1),

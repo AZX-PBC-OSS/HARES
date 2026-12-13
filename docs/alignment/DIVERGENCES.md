@@ -859,10 +859,14 @@ the references' differing scopes.
   washer's draw is 0 that day) and the water heater draws 1.01 kWh.
 - **HARES behavior:** the fixtures' normalized draw reaches the tank:
   `normalize_draw_profile` scales the schedule fractions to the RESNET
-  daily volume (`crates/hares-input/src/draw_profile.rs`), and the storage
-  water heaters pull it through the tempered-draw path
-  (`crates/hares-equipment/src/water_heater/tank.rs` `step_tempered`,
-  the TMV volume ratio of OCHRE Water.py:303-325). The tank draws
+  daily volume (`crates/hares-input/src/draw_profile.rs`), and every
+  storage water heater, the heat pump unit included, pulls it through the
+  tempered-draw path (`crates/hares-equipment/src/water_heater/tank.rs`
+  `step_tempered`, the TMV volume ratio of OCHRE Water.py:303-325). The
+  heat pump water heater receives the fixture draw and the dynamic mains
+  temperature from the same schedule sources as the resistance, gas and
+  indirect tanks, so its tank load and energy follow the same normalized
+  volume. The tank draws
   259 L over the measured day and the element delivers the closed form:
   draw enthalpy 9.14 kWh + standby 1.16 kWh + storage 0.00 kWh =
   10.27 kWh, measured to 0.3 %.
@@ -889,7 +893,12 @@ the references' differing scopes.
   (`element_energy_matches_the_draw_enthalpy_closed_form`: the 24 h
   element energy equals draw enthalpy + standby + storage and dominates
   the standby-only floor a lost draw would leave, so re-aligning with
-  OCHRE's dropped column fails the test); `tests/python/
+  OCHRE's dropped column fails the test);
+  `crates/hares-core/tests/wet_appliance_hot_water.rs`
+  (`hpwh_draw_is_fixture_plus_wet_appliances_independent_of_step`: the
+  heat pump water heater's scheduled draw equals the fixture plus clothes
+  washer plus dishwasher mass at 60, 900 and 3600 s, so dropping the
+  fixture column fails the test); `tests/python/
   test_ochre_parity.py` (the 24 h Water Heating case: a strict xfail
   whose reason quotes the measured pair and this register entry).
 
@@ -1133,7 +1142,7 @@ the references' differing scopes.
   (`low_power_hpwh_auto_detected_from_uef_without_hardcoded_presets`),
   and the low-power transition is continuous, a linear cross-fade of the
   COP and capacity curve outputs over UEF in [4.8, 5.0]
-  (`low_power_blend_factor`, `heat_pump_wh.rs`), with the widened
+  (`cop_curve_selection`, `heat_pump_wh.rs`), with the widened
   ambient lockout bounds applied with the blend.
 - **Justification:** class (a). The reference triggers the low-power
   coefficients by an exact-equality sentinel (its source's temporary

@@ -787,6 +787,16 @@ pub struct HeatPumpWaterHeaterConfig {
     pub tempering_valve_setpoint_c: Option<f64>,
     pub avg_water_draw_l_per_day: Option<f64>,
     pub draw_flow_rate_kg_s: Option<f64>,
+    /// The tempered fixture draw's flow-rate source [kg/s], the normalized
+    /// `hot_water_fixtures` schedule column `inject_water_heater_schedule_columns`
+    /// builds.
+    #[serde(default)]
+    pub draw_flow_rate_source: Option<ScheduleSourceConfig>,
+    /// The mains water temperature's source: the schedule column when the
+    /// weather carries no mains temperature, resolved per step alongside the
+    /// draw.
+    #[serde(default)]
+    pub mains_temp_c_source: Option<ScheduleSourceConfig>,
     /// The wet appliances' untempered hot-water draw [kg/s]: the normalized
     /// `hot_water_clothes_washer` and `hot_water_dishwasher` schedule columns
     /// `inject_water_heater_schedule_columns` builds, drawn at the hot supply
@@ -808,17 +818,16 @@ pub struct HeatPumpWaterHeaterConfig {
     pub wall_heat_fraction: Option<f64>,
     pub capacity_biquadratic_coeffs: Option<[f64; 6]>,
     pub cop_biquadratic_coeffs: Option<[f64; 6]>,
-    /// Controls whether the COP biquadratic curve coefficients are already
-    /// normalized for the OCHRE `cop_nominal * curve()` convention.
+    /// Controls whether the COP biquadratic curve output is re-normalised
+    /// against `cop` at the domain midpoint.
     ///
-    /// - `true` (or `None`, the default): HARES computes a `cop_scale` that anchors
-    ///   the curve output to `cop` (typically a UEF-derived rated COP) at the domain
-    ///   midpoint — the existing behaviour.  COP = cop_curve(T_wb, T_tank) * cop_scale.
-    /// - `false`: the curve is treated as a direct multiplier on `cop` with no
-    ///   re-normalisation — matching OCHRE's `cop_nominal * cop_curve()` convention.
-    ///   COP = cop_curve(T_wb, T_tank) * cop.  Set this when providing custom
-    ///   coefficients from EnergyPlus, BEopt, or other tools that follow the OCHRE
-    ///   convention.
+    /// - `false` (or `None`, the default): the curve is a direct multiplier on
+    ///   `cop` with no re-normalisation, matching OCHRE's
+    ///   `cop_nominal * cop_curve()` convention.  COP = cop_curve(T_wb, T_tank) * cop.
+    ///   EnergyPlus, OCHRE, and OS-HPXML COP curves all follow this convention.
+    /// - `true`: HARES computes a `cop_scale` that anchors the active curve
+    ///   output to `cop` (typically a UEF-derived rated COP) at the domain
+    ///   midpoint.  COP = cop_curve(T_wb, T_tank) * cop_scale.
     ///
     /// Source: vendors/OCHRE/ochre/Equipment/WaterHeater.py:637-640.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1898,6 +1907,20 @@ impl hares_types::DescribeFields for HeatPumpWaterHeaterConfig {
                 },
             ),
             (
+                "draw_flow_rate_source",
+                hares_types::FieldMeta {
+                    description: Some("the draw flow rate's source"),
+                    ..Default::default()
+                },
+            ),
+            (
+                "mains_temp_c_source",
+                hares_types::FieldMeta {
+                    description: Some("the mains temperature's source"),
+                    ..Default::default()
+                },
+            ),
+            (
                 "appliance_draw_flow_rate_source",
                 hares_types::FieldMeta {
                     description: Some("the appliance draw's flow-rate source"),
@@ -2253,6 +2276,8 @@ mod tests {
     #[test]
     fn hpwh_round_trips_and_rejects_unknown_fields() {
         let cfg = HeatPumpWaterHeaterConfig {
+            draw_flow_rate_source: None,
+            mains_temp_c_source: None,
             equipment_id: Some(7),
             zone_id: Some(2),
             loop_id: Some(3),
@@ -2318,6 +2343,27 @@ mod tests {
         let result: crate::Result<HeatPumpWaterHeaterConfig> = ec.typed();
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("unknown field"));
+    }
+
+    /// The heat pump water heater's schema publishes the fixture-draw and
+    /// mains-temperature sources, and a payload that omits both decodes to
+    /// `None` rather than failing.
+    #[test]
+    fn hpwh_schema_publishes_the_draw_and_mains_sources() {
+        use hares_types::DescribeFields;
+        let fields = <HeatPumpWaterHeaterConfig as DescribeFields>::fields();
+        for name in ["draw_flow_rate_source", "mains_temp_c_source"] {
+            assert!(
+                fields.iter().any(|field| field.name == name),
+                "the HPWH schema must publish {name}"
+            );
+        }
+
+        let cfg: HeatPumpWaterHeaterConfig =
+            serde_json::from_value(serde_json::json!({"cop": 3.5, "setpoint_c": 51.67}))
+                .expect("a payload omitting both schedule sources decodes");
+        assert!(cfg.draw_flow_rate_source.is_none());
+        assert!(cfg.mains_temp_c_source.is_none());
     }
 
     #[test]
@@ -2450,6 +2496,8 @@ mod tests {
 
     fn hpwh_with_deadband(deadband_c: Option<f64>) -> HeatPumpWaterHeaterConfig {
         HeatPumpWaterHeaterConfig {
+            draw_flow_rate_source: None,
+            mains_temp_c_source: None,
             deadband_c,
             equipment_id: None,
             zone_id: Some(1),
@@ -2652,6 +2700,8 @@ mod tests {
 
     fn hpwh_with_ua(ua_w_per_k: Option<f64>) -> HeatPumpWaterHeaterConfig {
         HeatPumpWaterHeaterConfig {
+            draw_flow_rate_source: None,
+            mains_temp_c_source: None,
             ua_w_per_k,
             equipment_id: None,
             zone_id: Some(1),
@@ -2861,6 +2911,8 @@ mod tests {
 
     fn hpwh_with_setpoint(setpoint_c: Option<f64>) -> HeatPumpWaterHeaterConfig {
         HeatPumpWaterHeaterConfig {
+            draw_flow_rate_source: None,
+            mains_temp_c_source: None,
             setpoint_c,
             equipment_id: None,
             zone_id: Some(1),
@@ -3076,6 +3128,8 @@ mod tests {
         deadband_c: Option<f64>,
     ) -> HeatPumpWaterHeaterConfig {
         HeatPumpWaterHeaterConfig {
+            draw_flow_rate_source: None,
+            mains_temp_c_source: None,
             setpoint_c,
             deadband_c,
             max_tank_temp_c,

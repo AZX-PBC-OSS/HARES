@@ -1,6 +1,7 @@
-//! Wet-appliance hot water drawn through the water heater's scheduled draw:
-//! the realised draw is the OpenStudio-HPXML daily volume at every step, so
-//! it does not depend on the step length, and a vacant home draws nothing.
+//! Wet-appliance and fixture hot water drawn through the water heater's
+//! scheduled draw: the realised draw is the OpenStudio-HPXML daily volume at
+//! every step, so it does not depend on the step length, and a vacant home
+//! draws nothing.
 
 use hares_core::DwellingSettings;
 use hares_input::{DefaultsSource, InputSource, WeatherInput};
@@ -70,7 +71,7 @@ fn wh_draw_kg_s(dwelling: &Dwelling, wh_name: &str) -> Option<f64> {
 }
 
 #[test]
-fn wet_appliance_hot_water_is_independent_of_the_step() {
+fn hpwh_draw_is_fixture_plus_wet_appliances_independent_of_step() {
     use hares_physics::water_density_kg_m3;
 
     let start = FixedOffset::east_opt(-7 * 3600)
@@ -110,6 +111,13 @@ fn wet_appliance_hot_water_is_independent_of_the_step() {
     let washer_daily_m3 = spec_f64("Clothes Washer", "daily_hot_water_m3");
     let dw_daily_m3 = spec_f64("Dishwasher", "daily_hot_water_m3");
     let setpoint_c = spec_f64("Heat Pump Water Heater", "setpoint_c");
+    let fixture_daily_l = spec_f64("Heat Pump Water Heater", "avg_water_draw_l_per_day");
+    let fixture_share = specs
+        .iter()
+        .find(|s| s.name == "Heat Pump Water Heater")
+        .and_then(|s| s.parameters.get("fraction_dhw_load_served"))
+        .and_then(serde_json::Value::as_f64)
+        .unwrap_or(1.0);
 
     // The run window's share of each schedule column: the normalization is
     // the annual mean, so the window's drawn volume is the daily volume
@@ -127,8 +135,10 @@ fn wet_appliance_hot_water_is_independent_of_the_step() {
         .map(|c| c.trim().to_string())
         .collect();
     let col = |name: &str| header.iter().position(|c| c == name).expect("column");
+    let mut hwfx_sums = vec![0.0_f64; 7];
     let mut hwcw_sums = vec![0.0_f64; 7];
     let mut hwdw_sums = vec![0.0_f64; 7];
+    let mut annual_hwfx = 0.0_f64;
     let mut annual_hwcw = 0.0_f64;
     let mut annual_hwdw = 0.0_f64;
     for (i, line) in rows.enumerate() {
@@ -138,11 +148,14 @@ fn wet_appliance_hot_water_is_independent_of_the_step() {
                 .and_then(|v| v.trim().parse::<f64>().ok())
                 .expect("schedule value")
         };
+        let hwfx = value(col("hot_water_fixtures"));
         let hwcw = value(col("hot_water_clothes_washer"));
         let hwdw = value(col("hot_water_dishwasher"));
+        annual_hwfx += hwfx;
         annual_hwcw += hwcw;
         annual_hwdw += hwdw;
         if i < 168 {
+            hwfx_sums[i / 24] += hwfx;
             hwcw_sums[i / 24] += hwcw;
             hwdw_sums[i / 24] += hwdw;
         }
@@ -152,13 +165,18 @@ fn wet_appliance_hot_water_is_independent_of_the_step() {
         sums.iter().sum::<f64>() / mean_daily
     };
     let rho_kg_per_l = water_density_kg_m3(setpoint_c) / 1000.0;
+    let fixture_mass =
+        fixture_daily_l * fixture_share * rho_kg_per_l * weight(&hwfx_sums, annual_hwfx);
     let washer_mass = washer_daily_m3 * 1000.0 * rho_kg_per_l * weight(&hwcw_sums, annual_hwcw);
     let dw_mass = dw_daily_m3 * 1000.0 * rho_kg_per_l * weight(&hwdw_sums, annual_hwdw);
-    // The appliance part of the water heater's scheduled draw. (The heat
-    // pump water heater's tempered fixture draw is not wired to the schedule
-    // today, a separate gap this row does not touch, so the telemetry draw
-    // here is the appliance part alone.)
-    let expected_mass = washer_mass + dw_mass;
+    // The water heater's whole scheduled draw: the tempered fixture draw
+    // plus the wet appliances' untempered draws. A zero fixture mass would
+    // make the total assertion vacuous, so it is checked here.
+    assert!(
+        fixture_mass > 0.0,
+        "the fixture draw must be nonzero for the total-draw assertion to prove the wiring"
+    );
+    let expected_mass = fixture_mass + washer_mass + dw_mass;
 
     // The runs: identical daily water mass at 60 s, 900 s and 3600 s.
     let mut masses = Vec::new();
@@ -188,8 +206,8 @@ fn wet_appliance_hot_water_is_independent_of_the_step() {
     let relative_to_expected = (masses[2] - expected_mass).abs() / expected_mass;
     assert!(
         relative_to_expected < 1e-9,
-        "the 7-day draw {} must equal the daily volumes weighted by the \
-         columns' daily sums ({expected_mass}); relative {relative_to_expected}",
+        "the 7-day draw {} must equal the fixture plus appliance daily volumes \
+         weighted by the columns' daily sums ({expected_mass}); relative {relative_to_expected}",
         masses[2]
     );
 }

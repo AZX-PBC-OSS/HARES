@@ -33,6 +33,7 @@ proptest = { workspace = true }
 regex = { workspace = true }
 syn = { version = "3", features = ["full", "visit"] }
 tempfile = { workspace = true }
+tracing-subscriber = { version = "0.3", features = ["fmt"] }
 # The unit tests' global counting allocator reads the leaf's
 # profiling-gated module: this dev-dependency turns the feature on for
 # the test targets alone.

@@ -416,6 +416,8 @@ pub fn sample_config_for_class(class: &str) -> Option<EquipmentConfig> {
         "Heat Pump Water Heater" | "HPWH" => typed_alias_config(
             class,
             HeatPumpWaterHeaterConfig {
+                draw_flow_rate_source: None,
+                mains_temp_c_source: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 loop_id: Some(1),
