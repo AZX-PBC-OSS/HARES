@@ -517,16 +517,18 @@ fn resolve_slab_ground(
         .as_ref()
         .map_or((None, None), slab_horizontal_edge_insulation_candidates);
     if let (Some(exterior), Some(under_slab)) = (exterior, under_slab) {
-        // Validate both declarations. The exterior placement remains the
-        // horizontal edge layer; the model does not invent a selection rule
-        // for two horizontal placements, but an invalid under-slab declaration
-        // must not disappear behind the exterior one.
+        // Validate both declarations so malformed geometry keeps its precise
+        // field error. The reduced model has no composition rule for two
+        // horizontal placements, so reject the combination rather than
+        // silently discarding one of the declared layers.
         let mut under_slab_input = input;
         under_slab_input.horizontal_edge_insulation = Some(under_slab);
         iso13370_slab_ground(&under_slab_input)?;
         input.horizontal_edge_insulation = Some(exterior);
-        let thermal = iso13370_slab_ground(&input)?;
-        return Ok((input, thermal));
+        iso13370_slab_ground(&input)?;
+        return Err(
+            hares_physics::ground::SlabGroundError::UnsupportedHorizontalEdgeInsulationCombination,
+        );
     }
     input.horizontal_edge_insulation = exterior.or(under_slab);
     let thermal = iso13370_slab_ground(&input)?;
@@ -1579,6 +1581,128 @@ mod tests {
         assert_eq!(dirt.precomputed_rc.len(), 1, "the massless soil alone");
         assert_eq!(dirt.precomputed_rc[0].capacitance_kj_m2_k, 0.0);
         assert!(dirt.reported_r_total_m2_k_w.is_some());
+    }
+
+    /// Valid thermal declarations reach the ISO kernel with their intended
+    /// placement, rather than merely surviving parsing as unused fields.
+    #[test]
+    fn slab_thermal_spec_reaches_the_ground_kernel() {
+        use hares_input::hpxml::SlabThermalSpec;
+        use hares_physics::ground::{SlabEdgeInsulation, SlabGroundInput, iso13370_slab_ground};
+
+        type Mutation = fn(&mut SlabThermalSpec, &mut SlabGroundInput);
+        let cases: [(&str, Mutation); 6] = [
+            ("vertical edge", |spec, input| {
+                spec.perimeter_insulation_r_m2_k_w = 0.88;
+                spec.perimeter_insulation_depth_m = 0.6096;
+                input.vertical_edge_insulation = Some(SlabEdgeInsulation {
+                    extent_m: 0.6096,
+                    r_m2_k_w: 0.88,
+                });
+            }),
+            ("partial under-slab", |spec, input| {
+                spec.under_slab_insulation_r_m2_k_w = 0.88;
+                spec.under_slab_insulation_width_m = 0.6096;
+                input.horizontal_edge_insulation = Some(SlabEdgeInsulation {
+                    extent_m: 0.6096,
+                    r_m2_k_w: 0.88,
+                });
+            }),
+            ("exterior horizontal", |spec, input| {
+                spec.exterior_horizontal_insulation_r_m2_k_w = 1.32;
+                spec.exterior_horizontal_insulation_width_m = 0.6096;
+                input.horizontal_edge_insulation = Some(SlabEdgeInsulation {
+                    extent_m: 0.6096,
+                    r_m2_k_w: 1.32,
+                });
+            }),
+            ("whole slab", |spec, input| {
+                spec.under_slab_insulation_r_m2_k_w = 1.76;
+                spec.under_slab_insulation_spans_entire_slab = true;
+                input.whole_slab_insulation_r_m2_k_w = 1.76;
+            }),
+            ("whole slab plus exterior horizontal", |spec, input| {
+                spec.under_slab_insulation_r_m2_k_w = 1.76;
+                spec.under_slab_insulation_spans_entire_slab = true;
+                spec.exterior_horizontal_insulation_r_m2_k_w = 1.32;
+                spec.exterior_horizontal_insulation_width_m = 0.6096;
+                input.whole_slab_insulation_r_m2_k_w = 1.76;
+                input.horizontal_edge_insulation = Some(SlabEdgeInsulation {
+                    extent_m: 0.6096,
+                    r_m2_k_w: 1.32,
+                });
+            }),
+            ("carpet", |spec, input| {
+                spec.carpet_fraction = 0.65;
+                spec.carpet_r_m2_k_w = 0.4;
+                input.carpet_fraction = 0.65;
+                input.carpet_r_m2_k_w = 0.4;
+            }),
+        ];
+
+        for (name, mutate) in cases {
+            let mut spec = concrete_slab_spec();
+            let mut input = SlabGroundInput {
+                area_m2: 79.0,
+                exposed_perimeter_m: 36.0,
+                burial_depth_m: 2.13,
+                soil_conductivity_w_m_k: hares_physics::ground::DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
+                soil_diffusivity_m2_per_day:
+                    hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+                wall_thickness_m: 0.2032,
+                slab_thickness_m: 0.1016,
+                carpet_fraction: 0.0,
+                carpet_r_m2_k_w: 0.0,
+                whole_slab_insulation_r_m2_k_w: 0.0,
+                vertical_edge_insulation: None,
+                horizontal_edge_insulation: None,
+            };
+            mutate(&mut spec, &mut input);
+            let expected = iso13370_slab_ground(&input).expect("the case input is valid");
+            let conversion = convert_slab(spec).unwrap_or_else(|err| panic!("{name}: {err}"));
+            let actual = &conversion.inputs[0];
+
+            assert_eq!(
+                actual.reported_r_total_m2_k_w,
+                Some(expected.r_total_m2_k_w),
+                "{name}: reported ISO resistance"
+            );
+            assert_eq!(
+                actual.foundation_depth_m, expected.effective_ground_depth_m,
+                "{name}: equivalent ground depth"
+            );
+            let layer_sum: f64 = actual
+                .precomputed_rc
+                .iter()
+                .map(|layer| layer.resistance_m2_k_w)
+                .sum();
+            assert!(
+                (layer_sum - (expected.r_fictitious_m2_k_w + expected.r_floor_m2_k_w)).abs()
+                    < 1e-12,
+                "{name}: assembled layer resistance {layer_sum} does not match the ISO build-up"
+            );
+        }
+    }
+
+    /// The reduced model has no composition rule for exterior horizontal and
+    /// partial under-slab edge insulation, so the combination fails explicitly
+    /// rather than silently dropping either declared layer.
+    #[test]
+    fn dual_horizontal_edge_insulation_is_rejected() {
+        let spec = hares_input::hpxml::SlabThermalSpec {
+            exterior_horizontal_insulation_r_m2_k_w: 1.32,
+            exterior_horizontal_insulation_width_m: 0.6096,
+            under_slab_insulation_r_m2_k_w: 2.64,
+            under_slab_insulation_width_m: 0.6096,
+            ..concrete_slab_spec()
+        };
+
+        let err = convert_slab(spec).expect_err("unsupported dual horizontal insulation must fail");
+        let message = err.to_string();
+        assert!(
+            message.contains("slab-1") && message.contains("cannot be combined"),
+            "the error must name the slab and unsupported combination: {message}"
+        );
     }
 
     /// Declared edge insulation must reach the ISO validator even when its

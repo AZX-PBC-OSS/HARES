@@ -393,6 +393,13 @@ pub enum SlabGroundError {
         /// The non-positive fictitious soil resistance.
         r_fictitious_m2_k_w: f64,
     },
+    /// The slab declared two horizontal edge-insulation placements, whose
+    /// combined effect this reduced model does not define.
+    #[error(
+        "exterior horizontal and partial under-slab edge insulation cannot be combined \
+         by this reduced ground model"
+    )]
+    UnsupportedHorizontalEdgeInsulationCombination,
 }
 
 /// Steady-state and reduced annual-harmonic ground heat transfer for a slab.

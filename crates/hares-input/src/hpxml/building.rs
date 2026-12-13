@@ -3062,13 +3062,12 @@ fn extract_foundation_wall_insulation(
     let geometry = super::slab_thermal::FoundationWallGeometry::parse(node)?;
     let height_for_scale = geometry.effective_height_m;
     let depth_below_grade = geometry.depth_below_grade_m;
-    let area_scale = match geometry.height_m {
-        Some(height_m) if height_m > 0.0 && (depth_below_grade - height_m).abs() > 0.01 => {
-            (depth_below_grade / height_m).clamp(0.0, 1.0)
-        }
-        _ => 1.0,
-    };
-    let height_m = geometry.height_m.filter(|h| *h > 0.0);
+    let area_scale =
+        if height_for_scale > 0.0 && (depth_below_grade - height_for_scale).abs() > 0.01 {
+            (depth_below_grade / height_for_scale).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
 
     // Sum nominal R-values from insulation layers.
     // Read raw IP values (no unit conversion) for the LUT insulation details string,
@@ -3108,7 +3107,7 @@ fn extract_foundation_wall_insulation(
             .unwrap_or(height_for_scale);
 
         let r_int = r_ip.round() as i32;
-        if insulation_height > 0.0 && height_m.is_some_and(|h| insulation_height <= h / 2.0) {
+        if insulation_height > 0.0 && insulation_height <= height_for_scale / 2.0 {
             format!("Half R{r_int}")
         } else {
             format!("R{r_int}")
@@ -6172,6 +6171,53 @@ mod tests {
             fnd_wall.foundation_depth_m,
             expected_foundation_depth_m
         );
+    }
+
+    /// A missing wall height defaults to one foot for the below-grade area
+    /// ratio as well as for depth validation.
+    #[test]
+    fn foundation_wall_missing_height_scales_area_by_default_height() {
+        let xml = SAMPLE_XML.replace(
+            "<FoundationWall>\n            <SystemIdentifier id=\"FoundationWall1\"/>\n            <InteriorAdjacentTo>basement - conditioned</InteriorAdjacentTo>\n            <ExteriorAdjacentTo>ground</ExteriorAdjacentTo>\n            <Area units=\"ft2\">60</Area>\n          </FoundationWall>",
+            "<FoundationWall>\n            <SystemIdentifier id=\"FoundationWall1\"/>\n            <InteriorAdjacentTo>basement - conditioned</InteriorAdjacentTo>\n            <ExteriorAdjacentTo>ground</ExteriorAdjacentTo>\n            <Area units=\"ft2\">60</Area>\n            <DepthBelowGrade units=\"ft\">0.5</DepthBelowGrade>\n          </FoundationWall>",
+        );
+        let building =
+            parse_building(&xml).expect("the one-foot default accepts a half-foot depth");
+        let wall = building
+            .boundaries
+            .iter()
+            .find(|boundary| boundary.boundary_type == BoundaryType::FoundationWall)
+            .expect("foundation wall expected");
+
+        let declared_area_m2 = 60.0 * 0.092_903_04;
+        assert!(
+            (wall.area_m2 - declared_area_m2 * 0.5).abs() < 1e-9,
+            "a half-foot burial in the defaulted one-foot wall keeps half the area: got {}, expected {}",
+            wall.area_m2,
+            declared_area_m2 * 0.5
+        );
+        assert!(
+            (wall.foundation_depth_m.unwrap_or(0.0) - 0.25 * 0.3048).abs() < 1e-12,
+            "the ground temperature uses the below-grade centroid"
+        );
+    }
+
+    /// Insulation covering half of the defaulted one-foot wall is half-wall
+    /// insulation, just as it is when the height is declared explicitly.
+    #[test]
+    fn foundation_wall_missing_height_classifies_half_wall_insulation() {
+        let xml = SAMPLE_XML.replace(
+            "<FoundationWall>\n            <SystemIdentifier id=\"FoundationWall1\"/>\n            <InteriorAdjacentTo>basement - conditioned</InteriorAdjacentTo>\n            <ExteriorAdjacentTo>ground</ExteriorAdjacentTo>\n            <Area units=\"ft2\">60</Area>\n          </FoundationWall>",
+            "<FoundationWall>\n            <SystemIdentifier id=\"FoundationWall1\"/>\n            <InteriorAdjacentTo>basement - conditioned</InteriorAdjacentTo>\n            <ExteriorAdjacentTo>ground</ExteriorAdjacentTo>\n            <Area units=\"ft2\">60</Area>\n            <DepthBelowGrade units=\"ft\">0.5</DepthBelowGrade>\n            <Insulation><Layer><NominalRValue>10</NominalRValue>\n              <DistanceToTopOfInsulation units=\"ft\">0</DistanceToTopOfInsulation>\n              <DistanceToBottomOfInsulation units=\"ft\">0.5</DistanceToBottomOfInsulation>\n            </Layer></Insulation>\n          </FoundationWall>",
+        );
+        let building = parse_building(&xml).expect("the one-foot default accepts the wall");
+        let wall = building
+            .boundaries
+            .iter()
+            .find(|boundary| boundary.boundary_type == BoundaryType::FoundationWall)
+            .expect("foundation wall expected");
+
+        assert_eq!(wall.insulation_details.as_deref(), Some("Half R10"));
     }
 
     /// The foundation is as tall as its tallest foundation wall, not its

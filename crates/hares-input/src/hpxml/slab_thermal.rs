@@ -84,8 +84,6 @@ pub(super) struct FoundationWallGeometry {
     pub exterior_adjacent_to: String,
     /// Gross wall area `[m^2]`: `<Area>`, else `Length * Height`.
     pub gross_area_m2: f64,
-    /// Declared `<Height>` `[m]`, when present.
-    pub height_m: Option<f64>,
     /// The height the area scale and weighting use: the declared height, else
     /// one foot.
     pub effective_height_m: f64,
@@ -130,7 +128,6 @@ impl FoundationWallGeometry {
             interior_adjacent_to,
             exterior_adjacent_to,
             gross_area_m2,
-            height_m,
             effective_height_m,
             depth_below_grade_m,
             thickness_m,
