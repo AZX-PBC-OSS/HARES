@@ -15,9 +15,11 @@
 //!
 //! ## Water heater autosizing
 //!
-//! For storage water heaters with `autosize_water_heater = true`, the
-//! module computes tank volume and heating capacity using a First-Hour
-//! Rating methodology per DOE 10 CFR Part 430 Subpart B Appendix E:
+//! For electric-resistance, gas and indirect storage water heaters with
+//! `autosize_water_heater = true`, the module computes tank volume and heating
+//! capacity using a First-Hour Rating methodology per DOE 10 CFR Part 430
+//! Subpart B Appendix E. Heat pump water heaters instead size the compressor
+//! from effective rated COP while sharing the bedroom-derived tank sizing:
 //!
 //! 1. Required FHR [GPH] is derived from bedroom count; no single standard
 //!    tabulates these values — they are engineering convention values derived
@@ -33,6 +35,7 @@
 
 use hares_envelope::ThermalSolver;
 use hares_envelope::thermal_solver::SiteLocation;
+use hares_equipment::{DEFAULT_HPWH_RATED_COP, HPWH_COMPRESSOR_ELECTRICAL_INPUT_W};
 use hares_input::{
     Building, DesignConditions, EquipmentSpec,
     hpxml::{
@@ -656,7 +659,9 @@ pub fn autosize_equipment_capacities(
 // ── Water heater autosizing ────────────────────────────────────────────
 
 /// Autosize water heater tank volume and heating capacity for storage
-/// water heater specs flagged with `autosize_water_heater = true`.
+/// water heater specs flagged with `autosize_water_heater = true`. Heat pump
+/// water heaters use effective-COP compressor sizing rather than this FHR
+/// capacity calculation.
 ///
 /// ## Sizing methodology
 ///
@@ -721,16 +726,6 @@ pub fn autosize_water_heater_capacities(
             continue;
         }
 
-        // Determine setpoint: prefer spec parameter, fall back to default.
-        let setpoint_c = spec
-            .parameters
-            .get("setpoint_c")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(DEFAULT_WH_SETPOINT_C);
-
-        // Temperature rise: setpoint − mains.
-        let delta_t_c = (setpoint_c - mains_temp_c).max(1.0);
-
         // Resolve bedroom count. NumberofBedrooms is required input (the
         // HPXML schema requires it; OS-HPXML applies no default,
         // defaults.rb apply_water_heaters reads it directly, :3303), so an
@@ -762,6 +757,24 @@ pub fn autosize_water_heater_capacities(
         } else {
             DEFAULT_TANK_VOLUME_GAL
         };
+
+        // A heat pump water heater sizes its compressor from the effective
+        // rated COP, not from the electric-resistance first-hour rating; its
+        // backup element capacity and declared tank volume are preserved.
+        if spec.name == "Heat Pump Water Heater" {
+            autosize_hpwh_compressor(spec, tank_volume_gal)?;
+            continue;
+        }
+
+        // Determine setpoint: prefer spec parameter, fall back to default.
+        let setpoint_c = spec
+            .parameters
+            .get("setpoint_c")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(DEFAULT_WH_SETPOINT_C);
+
+        // Temperature rise: setpoint − mains.
+        let delta_t_c = (setpoint_c - mains_temp_c).max(1.0);
 
         // Size required FHR from bedrooms (or default).
         let fhr_gph = if n_bedrooms > 0.0 {
@@ -897,26 +910,192 @@ pub fn autosize_water_heater_capacities(
         // Rebuild typed config from the (now updated) parameters so
         // downstream consumers see the autosized capacity and volume. A
         // caller-supplied typed config may carry instance settings on its
-        // payload; retain them, with spec-level overrides ahead of stale bag entries.
-        preserve_typed_config_field(spec, "branch_circuit");
-        preserve_typed_config_field(spec, "fixture_delivery_temp_c");
-        preserve_typed_config_field(spec, "cop_curve_is_normalized");
-        preserve_typed_config_field(spec, "low_power_hpwh");
-        // A rebuild that fails is an error naming the water heater: silently
-        // leaving the raw spec in place would run autosized parameters
-        // through placeholder-capacity equipment.
-        let electrical_bus_id = spec
-            .typed_config
-            .as_ref()
-            .map(|config| config.electrical_bus_id);
-        let mut rebuilt = rebuild_wh_typed_config(&spec.name, &spec.parameters)
-            .map_err(|e| hares_types::HaresError::Dwelling(format!("autosize rebuild: {e}")))?;
-        if let Some(bus_id) = electrical_bus_id {
-            rebuilt.electrical_bus_id = bus_id;
-        }
-        spec.typed_config = Some(rebuilt);
+        // payload; retain them, with spec-level overrides ahead of stale bag
+        // entries.
+        rebuild_autosized_wh_typed_config(spec)?;
     }
     Ok(())
+}
+
+/// Rebuild a water-heater spec's typed config from its (updated) parameter
+/// bag after autosizing, retaining the caller-supplied typed instance settings
+/// the bag does not carry.
+///
+/// A rebuild that fails is an error naming the water heater: silently leaving
+/// the raw spec in place would run autosized parameters through
+/// placeholder-capacity equipment.
+fn rebuild_autosized_wh_typed_config(spec: &mut EquipmentSpec) -> hares_types::Result<()> {
+    preserve_typed_config_field(spec, "branch_circuit");
+    preserve_typed_config_field(spec, "fixture_delivery_temp_c");
+    preserve_typed_config_field(spec, "cop_curve_is_normalized");
+    preserve_typed_config_field(spec, "low_power_hpwh");
+    preserve_typed_config_field(spec, "tank_nodes");
+    preserve_typed_config_field(spec, "capacity_biquadratic_coeffs");
+    preserve_typed_config_field(spec, "cop_biquadratic_coeffs");
+    preserve_typed_config_field(spec, "backup_element_power_w");
+    preserve_typed_config_field(spec, "hp_only_mode");
+    let electrical_bus_id = spec
+        .typed_config
+        .as_ref()
+        .map(|config| config.electrical_bus_id);
+    let mut rebuilt = rebuild_wh_typed_config(&spec.name, &spec.parameters)
+        .map_err(|e| hares_types::HaresError::Dwelling(format!("autosize rebuild: {e}")))?;
+    if let Some(bus_id) = electrical_bus_id {
+        rebuilt.electrical_bus_id = bus_id;
+    }
+    spec.typed_config = Some(rebuilt);
+    Ok(())
+}
+
+/// Size a heat pump water heater's compressor capacity, preserving its backup
+/// element capacity and declared tank volume.
+///
+/// The compressor's thermal output is `500 W * cop_eff * factor`, where
+/// `cop_eff = cop * performance_adjustment` is the effective rated COP (OCHRE's
+/// `hp_capacity_nominal = hp_power_nominal * cop_nominal`,
+/// `vendors/OCHRE/ochre/Equipment/WaterHeater.py:455-457`, matching
+/// OpenStudio-HPXML v1.12's compressor sizing) and `factor` is the HPXML
+/// autosizing factor (default 1.0). An explicit compressor capacity is the
+/// caller's and is preserved; only a missing tank volume is then sized. The
+/// backup element capacity is never touched: `None` stays `None` so the
+/// model's 4500 W default applies, and an explicit value including 0.0 is
+/// preserved.
+fn autosize_hpwh_compressor(
+    spec: &mut EquipmentSpec,
+    tank_volume_gal: f64,
+) -> hares_types::Result<()> {
+    // Blueprint entry lands spec-level declarations on the typed payload.
+    // Carry every compressor-sizing input back into the parameter bag before
+    // deciding what is absent, with the explicit override ahead of stale bag
+    // entries, so the calculation and rebuild read the same configuration.
+    preserve_typed_config_field(spec, "tank_volume_m3");
+    preserve_typed_config_field(spec, "compressor_power_w");
+    preserve_typed_config_field(spec, "cop");
+    preserve_typed_config_field(spec, "performance_adjustment");
+    // The raw legacy alias declares the compressor too. Normalize it before
+    // deciding whether capacity is absent, with the same fallback as the
+    // rebuild. Only a spec-level null suppresses the alias by unsetting the
+    // typed field; a raw null follows the rebuild's ordinary alias fallback.
+    if spec
+        .parameters
+        .get("compressor_power_w")
+        .and_then(|value| value.as_f64())
+        .is_none()
+        && !spec.typed_overrides.contains_key("compressor_power_w")
+        && let Some(capacity) = spec.parameters.get("heating_capacity_w").cloned()
+    {
+        spec.parameters
+            .insert("compressor_power_w".to_string(), capacity);
+    }
+
+    // The tank volume is sized from the bedroom count only when the input
+    // declares none; a declared volume is preserved.
+    if !tank_volume_gal.is_finite() || tank_volume_gal <= 0.0 {
+        return Err(hares_types::HaresError::Dwelling(format!(
+            "water heater autosizing invariant: tank volume must be positive \
+             and finite, got {tank_volume_gal} for {}",
+            spec.name
+        )));
+    }
+    let tank_volume_m3 = hares_physics::units::volume_gal_to_m3(tank_volume_gal);
+    if spec
+        .parameters
+        .get("tank_volume_m3")
+        .and_then(|value| value.as_f64())
+        .is_none()
+    {
+        spec.parameters
+            .insert("tank_volume_m3".to_string(), json!(tank_volume_m3));
+    }
+
+    // The sizing factor and limits belong to this autosizing pass and are
+    // consumed whichever branch sizes the compressor.
+    let factor = spec
+        .parameters
+        .get("autosize_water_heater_factor")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(WATER_HEATER_SIZING_FACTOR);
+    spec.parameters.remove("autosize_water_heater_factor");
+    let min_w = spec
+        .parameters
+        .remove("autosize_water_heater_min_w")
+        .and_then(|v| v.as_f64());
+    let max_w = spec
+        .parameters
+        .remove("autosize_water_heater_max_w")
+        .and_then(|v| v.as_f64());
+
+    match spec
+        .parameters
+        .get("compressor_power_w")
+        .and_then(|v| v.as_f64())
+    {
+        Some(explicit) => {
+            tracing::info!(
+                equipment = %spec.name,
+                compressor_power_w = explicit,
+                "preserved explicit heat pump water heater compressor capacity"
+            );
+        }
+        None => {
+            let cop = spec
+                .parameters
+                .get("cop")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(DEFAULT_HPWH_RATED_COP);
+            let performance_adjustment = spec
+                .parameters
+                .get("performance_adjustment")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1.0);
+            let cop_eff = cop * performance_adjustment;
+            let mut sized_compressor_w = HPWH_COMPRESSOR_ELECTRICAL_INPUT_W * cop_eff * factor;
+            if let Some(min_w) = min_w {
+                sized_compressor_w = sized_compressor_w.max(min_w);
+            }
+            if let Some(max_w) = max_w {
+                sized_compressor_w = sized_compressor_w.min(max_w);
+            }
+            if !sized_compressor_w.is_finite() || sized_compressor_w <= 0.0 {
+                return Err(hares_types::HaresError::Dwelling(format!(
+                    "water heater autosizing for '{}': the sized compressor \
+                     capacity {sized_compressor_w} W is not positive and finite \
+                     (COP {cop}, performance adjustment {performance_adjustment}, \
+                     sizing factor {factor}); no capacity may be substituted \
+                     for it",
+                    spec.name
+                )));
+            }
+            spec.parameters
+                .insert("compressor_power_w".to_string(), json!(sized_compressor_w));
+
+            #[cfg(feature = "observe")]
+            {
+                tracing::info!(
+                    equipment = %spec.name,
+                    sizing.water_heater.hpwh_compressor_w = sized_compressor_w,
+                    sizing.water_heater.cop = cop,
+                    sizing.water_heater.performance_adjustment = performance_adjustment,
+                    sizing.water_heater.sizing_factor = factor,
+                    "autosized heat pump water heater compressor capacity"
+                );
+            }
+            #[cfg(not(feature = "observe"))]
+            {
+                tracing::info!(
+                    equipment = %spec.name,
+                    compressor_power_w = sized_compressor_w,
+                    cop,
+                    performance_adjustment,
+                    factor,
+                    "autosized heat pump water heater compressor capacity"
+                );
+            }
+        }
+    }
+
+    spec.parameters.remove("autosize_water_heater");
+    rebuild_autosized_wh_typed_config(spec)
 }
 
 /// Required First-Hour Rating [GPH] from bedroom count.
@@ -3400,7 +3579,7 @@ mod tests {
         assert!(with_gains.is_finite(), "with-gains peak must be finite");
     }
 
-    // ── Water heater autosizing tests (T-0194) ─────────────────────────
+    // ── Water heater autosizing tests ─────────────────────────
 
     fn wh_spec(name: &str, fuel: FuelType, extra_params: &[(&str, Value)]) -> EquipmentSpec {
         let mut params = Map::new();
@@ -3423,6 +3602,30 @@ mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
         }
+    }
+
+    fn hpwh_spec_with_typed_overrides(
+        extra_params: &[(&str, Value)],
+        config: Value,
+        overrides: &[(&str, Value)],
+    ) -> EquipmentSpec {
+        let mut spec = wh_spec("Heat Pump Water Heater", FuelType::Electric, extra_params);
+        let cfg: hares_equipment::HeatPumpWaterHeaterConfig =
+            serde_json::from_value(config).expect("the typed HPWH config deserializes");
+        spec.typed_config = Some(
+            hares_equipment::EquipmentConfig::from_typed(
+                "Heat Pump Water Heater".to_string(),
+                "Heat Pump Water Heater".to_string(),
+                cfg,
+            )
+            .expect("the typed HPWH config builds"),
+        );
+        for (key, value) in overrides {
+            spec.typed_overrides.insert(key.to_string(), value.clone());
+        }
+        crate::dwelling::conversions::apply_spec_bag_to_typed_config(&mut spec)
+            .expect("the spec overrides land on the typed payload");
+        spec
     }
 
     /// A typed, autosized spec keeps its branch circuit when the parameter bag
@@ -4019,30 +4222,394 @@ mod tests {
         assert!((tank_volume_from_bedrooms_gal(0.0) - DEFAULT_TANK_VOLUME_GAL).abs() < 1e-6);
     }
 
+    /// A heat pump water heater sizes its compressor from the effective rated
+    /// COP (`500 W * cop * factor`) and leaves the backup element capacity
+    /// untouched, so the equipment model's 4500 W default applies.
     #[test]
-    fn wh_autosize_hpwh_uses_backup_element_power_w_field() {
-        // Heat Pump Water Heater uses `backup_element_power_w` as the
-        // capacity field name, not `heating_capacity_w`.
-        let mut specs = vec![wh_spec("Heat Pump Water Heater", FuelType::Electric, &[])];
+    fn wh_autosize_hpwh_sizes_compressor_from_cop() {
+        let cop = 1.174_536_058 * 3.75;
+        let mut specs = vec![wh_spec(
+            "Heat Pump Water Heater",
+            FuelType::Electric,
+            &[("cop", json!(cop))],
+        )];
         autosize_water_heater_capacities(&mut specs, Some(3.0), 10.0).unwrap();
 
         let result = &specs[0];
-        // The autosizer writes `heating_capacity_w` to params (generic key)
-        // but patches the typed_config with `backup_element_power_w`.
-        let capacity_w = result
+        let compressor_w = result
             .parameters
-            .get("heating_capacity_w")
+            .get("compressor_power_w")
             .and_then(|v| v.as_f64())
-            .expect("params must have heating_capacity_w");
+            .expect("params must have compressor_power_w");
+        let expected_w = 500.0 * cop;
+        assert!(
+            (compressor_w - expected_w).abs() < 1e-6,
+            "expected {expected_w} W, got {compressor_w} W"
+        );
+        assert!(
+            !result.parameters.contains_key("heating_capacity_w"),
+            "the HPWH compressor capacity must not be written to the generic key"
+        );
+        assert!(
+            result.parameters.get("backup_element_power_w").is_none(),
+            "an omitted backup element capacity must stay absent so the 4500 W default applies"
+        );
         let volume_m3 = result
             .parameters
             .get("tank_volume_m3")
             .and_then(|v| v.as_f64())
             .expect("params must have tank_volume_m3");
-
-        assert!(capacity_w > 0.0);
         assert!(volume_m3 > 0.0);
         assert!(!result.parameters.contains_key("autosize_water_heater"));
+
+        let rebuilt: hares_equipment::HeatPumpWaterHeaterConfig = result
+            .typed_config
+            .as_ref()
+            .expect("autosizing rebuilds the typed config")
+            .typed()
+            .expect("the rebuilt config deserializes");
+        assert!(
+            (rebuilt.compressor_power_w.expect("compressor capacity") - expected_w).abs() < 1e-6
+        );
+        assert_eq!(
+            rebuilt.backup_element_power_w, None,
+            "the rebuilt config must leave the backup element capacity absent"
+        );
+    }
+
+    /// An explicit compressor capacity is the caller's: autosizing sizes only
+    /// the missing tank volume and never overwrites the declared compressor.
+    #[test]
+    fn wh_autosize_hpwh_preserves_explicit_compressor_and_sizes_missing_volume() {
+        let mut specs = vec![wh_spec(
+            "Heat Pump Water Heater",
+            FuelType::Electric,
+            &[("compressor_power_w", json!(3_200.0))],
+        )];
+        autosize_water_heater_capacities(&mut specs, Some(3.0), 10.0).unwrap();
+        let result = &specs[0];
+        assert_eq!(
+            result
+                .parameters
+                .get("compressor_power_w")
+                .and_then(|v| v.as_f64()),
+            Some(3_200.0),
+            "an explicit compressor capacity is preserved"
+        );
+        let volume_m3 = result
+            .parameters
+            .get("tank_volume_m3")
+            .and_then(|v| v.as_f64())
+            .expect("the missing tank volume is sized");
+        let expected_vol_m3 = hares_physics::units::volume_gal_to_m3(50.0);
+        assert!((volume_m3 - expected_vol_m3).abs() < 1e-6);
+    }
+
+    /// The legacy generic capacity key declares the same compressor capacity
+    /// as the typed field, so autosizing only a missing tank must preserve it.
+    #[test]
+    fn wh_autosize_hpwh_preserves_legacy_compressor_capacity() {
+        let mut specs = vec![wh_spec(
+            "Heat Pump Water Heater",
+            FuelType::Electric,
+            &[("heating_capacity_w", json!(6_000.0))],
+        )];
+        autosize_water_heater_capacities(&mut specs, Some(3.0), 10.0).expect("autosizes");
+        let rebuilt: hares_equipment::HeatPumpWaterHeaterConfig = specs[0]
+            .typed_config
+            .as_ref()
+            .expect("autosizing rebuilds the typed config")
+            .typed()
+            .expect("the rebuilt config deserializes");
+        assert_eq!(
+            rebuilt.compressor_power_w,
+            Some(6_000.0),
+            "the legacy heating_capacity_w alias is an explicit compressor capacity"
+        );
+        let expected_volume = hares_physics::units::volume_gal_to_m3(50.0);
+        assert_eq!(
+            rebuilt.tank_volume_m3,
+            Some(expected_volume),
+            "only the missing tank volume is autosized"
+        );
+    }
+
+    /// Spec-level declarations landed on the typed payload before autosizing
+    /// remain the caller's explicit compressor capacity and tank volume.
+    #[test]
+    fn wh_autosize_hpwh_preserves_spec_compressor_and_volume_overrides() {
+        let spec = hpwh_spec_with_typed_overrides(
+            &[],
+            json!({}),
+            &[
+                ("compressor_power_w", json!(3_200.0)),
+                ("tank_volume_m3", json!(0.2)),
+            ],
+        );
+        let mut specs = vec![spec];
+        autosize_water_heater_capacities(&mut specs, Some(3.0), 10.0).expect("autosizes");
+        let rebuilt: hares_equipment::HeatPumpWaterHeaterConfig = specs[0]
+            .typed_config
+            .as_ref()
+            .expect("autosizing rebuilds the typed config")
+            .typed()
+            .expect("the rebuilt config deserializes");
+        assert_eq!(
+            rebuilt.compressor_power_w,
+            Some(3_200.0),
+            "the explicit spec-level compressor capacity must not be autosized away"
+        );
+        assert_eq!(
+            rebuilt.tank_volume_m3,
+            Some(0.2),
+            "the explicit spec-level tank volume must not be replaced by bedroom sizing"
+        );
+    }
+
+    /// Unsetting a typed tank volume through the spec override channel makes
+    /// it absent for autosizing rather than suppressing the bedroom-derived
+    /// volume with a null parameter-bag entry.
+    #[test]
+    fn wh_autosize_hpwh_sizes_a_spec_unset_volume() {
+        let spec = hpwh_spec_with_typed_overrides(
+            &[],
+            json!({"tank_volume_m3": 0.2}),
+            &[("tank_volume_m3", Value::Null)],
+        );
+        let mut specs = vec![spec];
+        autosize_water_heater_capacities(&mut specs, Some(3.0), 10.0).expect("autosizes");
+        let rebuilt: hares_equipment::HeatPumpWaterHeaterConfig = specs[0]
+            .typed_config
+            .as_ref()
+            .expect("autosizing rebuilds the typed config")
+            .typed()
+            .expect("the rebuilt config deserializes");
+        let expected = hares_physics::units::volume_gal_to_m3(50.0);
+        assert_eq!(
+            rebuilt.tank_volume_m3,
+            Some(expected),
+            "an unset tank volume is absent and must be sized from the three-bedroom home"
+        );
+    }
+
+    /// Autosizing changes capacity and a missing volume, not the caller's
+    /// tank discretization or the curves evaluated at its condenser nodes.
+    #[test]
+    fn wh_autosize_hpwh_preserves_tank_layout_and_curve_coefficients() {
+        let capacity_coeffs = [0.6, 0.04, 0.00003, 0.005, -0.0001, -0.0002];
+        let cop_coeffs = [1.1, 0.05, 0.00002, -0.01, 0.00003, -0.0004];
+        let spec = hpwh_spec_with_typed_overrides(
+            &[],
+            json!({}),
+            &[
+                ("tank_nodes", json!(12)),
+                ("capacity_biquadratic_coeffs", json!(capacity_coeffs)),
+                ("cop_biquadratic_coeffs", json!(cop_coeffs)),
+            ],
+        );
+        let mut specs = vec![spec];
+        autosize_water_heater_capacities(&mut specs, Some(3.0), 10.0).expect("autosizes");
+        let rebuilt: hares_equipment::HeatPumpWaterHeaterConfig = specs[0]
+            .typed_config
+            .as_ref()
+            .expect("autosizing rebuilds the typed config")
+            .typed()
+            .expect("the rebuilt config deserializes");
+        assert_eq!(rebuilt.tank_nodes, Some(12));
+        assert_eq!(rebuilt.capacity_biquadratic_coeffs, Some(capacity_coeffs));
+        assert_eq!(rebuilt.cop_biquadratic_coeffs, Some(cop_coeffs));
+    }
+
+    /// Effective-COP inputs supplied through the spec override channel drive
+    /// both the compressor calculation and the rebuilt typed configuration.
+    #[test]
+    fn wh_autosize_hpwh_uses_spec_cop_and_performance_overrides() {
+        let spec = hpwh_spec_with_typed_overrides(
+            &[
+                ("cop", json!(3.0)),
+                ("performance_adjustment", json!(1.0)),
+                ("autosize_water_heater_factor", json!(1.25)),
+            ],
+            json!({"cop": 3.0, "performance_adjustment": 1.0}),
+            &[("cop", json!(4.0)), ("performance_adjustment", json!(0.8))],
+        );
+        let mut specs = vec![spec];
+        autosize_water_heater_capacities(&mut specs, Some(3.0), 10.0).expect("autosizes");
+        let rebuilt: hares_equipment::HeatPumpWaterHeaterConfig = specs[0]
+            .typed_config
+            .as_ref()
+            .expect("autosizing rebuilds the typed config")
+            .typed()
+            .expect("the rebuilt config deserializes");
+        assert_eq!(rebuilt.cop, Some(4.0));
+        assert_eq!(rebuilt.performance_adjustment, Some(0.8));
+        assert_eq!(
+            rebuilt.compressor_power_w,
+            Some(2_000.0),
+            "500 W * COP 4.0 * performance adjustment 0.8 * factor 1.25"
+        );
+    }
+
+    /// An explicit zero backup element capacity (a backup-less 120 V unit)
+    /// survives autosizing and its rebuild.
+    #[test]
+    fn wh_autosize_hpwh_preserves_explicit_zero_backup() {
+        let mut specs = vec![wh_spec(
+            "Heat Pump Water Heater",
+            FuelType::Electric,
+            &[("backup_element_power_w", json!(0.0))],
+        )];
+        autosize_water_heater_capacities(&mut specs, Some(3.0), 10.0).unwrap();
+        let result = &specs[0];
+        assert_eq!(
+            result
+                .parameters
+                .get("backup_element_power_w")
+                .and_then(|v| v.as_f64()),
+            Some(0.0),
+            "an explicit zero backup capacity survives autosizing"
+        );
+        let rebuilt: hares_equipment::HeatPumpWaterHeaterConfig = result
+            .typed_config
+            .as_ref()
+            .expect("autosizing rebuilds the typed config")
+            .typed()
+            .expect("the rebuilt config deserializes");
+        assert_eq!(
+            rebuilt.backup_element_power_w,
+            Some(0.0),
+            "the rebuild must preserve the explicit zero backup capacity"
+        );
+        assert_eq!(
+            rebuilt.compressor_power_w,
+            Some(1_725.0),
+            "with no declared COP, autosizing uses the rated default 500 W * 3.45"
+        );
+    }
+
+    /// A zero or negative autosizing factor on a heat pump water heater fails
+    /// closed rather than substituting a default compressor capacity.
+    #[test]
+    fn wh_autosize_hpwh_rejects_non_positive_sizing_factor() {
+        for bad_factor in [0.0, -0.5] {
+            let mut specs = vec![wh_spec(
+                "Heat Pump Water Heater",
+                FuelType::Electric,
+                &[
+                    ("cop", json!(3.5)),
+                    ("autosize_water_heater_factor", json!(bad_factor)),
+                ],
+            )];
+            let err = autosize_water_heater_capacities(&mut specs, Some(3.0), 10.0)
+                .expect_err("a non-positive HPWH sizing factor must fail autosizing");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("Heat Pump Water Heater") && msg.contains("not positive and finite"),
+                "expected error naming the HPWH and non-positive capacity for factor {bad_factor}, got: {msg}"
+            );
+        }
+    }
+
+    /// The declared autosizing limits clamp the sized compressor capacity.
+    #[test]
+    fn wh_autosize_hpwh_respects_limits() {
+        for (limit, bound, expected) in [
+            ("autosize_water_heater_max_w", 1_000.0, 1_000.0),
+            ("autosize_water_heater_min_w", 2_000.0, 2_000.0),
+        ] {
+            let mut specs = vec![wh_spec(
+                "Heat Pump Water Heater",
+                FuelType::Electric,
+                &[("cop", json!(3.0)), (limit, json!(bound))],
+            )];
+            autosize_water_heater_capacities(&mut specs, Some(3.0), 10.0).unwrap();
+            assert_eq!(
+                specs[0]
+                    .parameters
+                    .get("compressor_power_w")
+                    .and_then(|v| v.as_f64()),
+                Some(expected),
+                "the declared {limit} clamps the sized compressor capacity"
+            );
+            assert!(
+                !specs[0].parameters.contains_key(limit),
+                "the consumed {limit} does not leak into the rebuilt parameters"
+            );
+        }
+    }
+
+    /// The rebuild must not drop the caller's operating mode when the parameter
+    /// bag does not duplicate it.
+    #[test]
+    fn wh_autosize_hpwh_preserves_hp_only_mode() {
+        let mut spec = wh_spec(
+            "Heat Pump Water Heater",
+            FuelType::Electric,
+            &[("cop", json!(3.0))],
+        );
+        let cfg: hares_equipment::HeatPumpWaterHeaterConfig =
+            serde_json::from_value(json!({"hp_only_mode": true}))
+                .expect("the typed heat pump water-heater config deserializes");
+        spec.typed_config = Some(
+            hares_equipment::EquipmentConfig::from_typed(
+                "Heat Pump Water Heater".to_string(),
+                "Heat Pump Water Heater".to_string(),
+                cfg,
+            )
+            .expect("the typed heat pump water-heater config builds"),
+        );
+        let mut specs = vec![spec];
+        autosize_water_heater_capacities(&mut specs, Some(3.0), 10.0).expect("autosizes");
+        let rebuilt: hares_equipment::HeatPumpWaterHeaterConfig = specs[0]
+            .typed_config
+            .as_ref()
+            .expect("autosizing rebuilds the typed config")
+            .typed()
+            .expect("the rebuilt config deserializes");
+        assert_eq!(
+            rebuilt.hp_only_mode,
+            Some(true),
+            "the rebuild must not drop the operating mode"
+        );
+    }
+
+    /// The autosized HPWH path emits its own event, distinct from the
+    /// preserved-capacity path, so an operator can tell a sized compressor from
+    /// one the input declared.
+    #[test]
+    fn wh_autosize_hpwh_emits_a_distinct_autosize_event() {
+        let subscriber = crate::environment::tracing_capture::WarningCapture::new(
+            "autosized heat pump water heater compressor capacity",
+        );
+        let _guard = tracing::subscriber::set_default(subscriber.clone());
+        let mut specs = vec![wh_spec(
+            "Heat Pump Water Heater",
+            FuelType::Electric,
+            &[("cop", json!(3.45))],
+        )];
+        autosize_water_heater_capacities(&mut specs, Some(3.0), 10.0).unwrap();
+        assert!(
+            subscriber.count() > 0,
+            "the autosized path must emit its own event"
+        );
+    }
+
+    #[test]
+    fn wh_autosize_hpwh_emits_a_distinct_preserve_event() {
+        let subscriber = crate::environment::tracing_capture::WarningCapture::new(
+            "preserved explicit heat pump water heater compressor capacity",
+        );
+        let _guard = tracing::subscriber::set_default(subscriber.clone());
+        let mut specs = vec![wh_spec(
+            "Heat Pump Water Heater",
+            FuelType::Electric,
+            &[("compressor_power_w", json!(3_200.0))],
+        )];
+        autosize_water_heater_capacities(&mut specs, Some(3.0), 10.0).unwrap();
+        assert!(
+            subscriber.count() > 0,
+            "the preserved path must emit its own event"
+        );
     }
 
     #[test]

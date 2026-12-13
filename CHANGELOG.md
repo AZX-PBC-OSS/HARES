@@ -13,6 +13,28 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Changed: HPXML water heater resolution and the heat pump water heater's
+  physics. `<HeatingCapacity>` (thermal output) now reaches
+  `compressor_power_w` instead of `backup_element_power_w`,
+  `<BackupHeatingCapacity>` reaches `backup_element_power_w` (an explicit
+  `0` is preserved for a backup-less 120 V unit, and an omitted element keeps
+  the `4500 W` default), and `<HPWHOperatingMode>` reaches the hybrid /
+  heat-pump-only control mode; non-positive compressor capacities, negative
+  backup capacities, non-finite capacities, and unsupported modes fail closed.
+  An omitted compressor capacity autosizes from the effective rated COP as
+  `500 * cop_eff * autosize_factor` rather than the electric-resistance
+  first-hour rating. The unit now senses its COP
+  and capacity curves at the condenser-weighted lower-tank temperature from
+  the OCHRE 12-node calibration projected onto its node count (the 6-node
+  layout is `[0,0,5,25,45,35] / 110`) instead of the whole-tank average, and
+  its tank-temperature curve domain widens to `(0.0, 100.0) C` so cold
+  post-draw water is no longer clamped at `20 C`. `hp_only_mode` suppresses
+  the backup element while the compressor is available, ambient lockout runs
+  an available backup element even in heat-pump-only mode, and a unit with a
+  zero backup element never enters `BackupElement` mode. Four `frame_golden`
+  manifests carry an HPWH and are re-captured; the movements are recorded in
+  the numeric log under [docs/python.md](docs/python.md).
+
 - Changed: HPXML `<DuctLocation>` values are now classified by exact match
   against the 29 HPXML `DuctLocation_simple` schema values rather than
   substring checks. Unconditioned spaces such as `"basement - unconditioned"`,

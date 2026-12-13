@@ -127,8 +127,8 @@ pub struct GasWaterHeaterConfig {
     /// Draft-inducer / power-vent blower electrical power (W), drawn while the
     /// burner fires. Default: `None` → 0 W, matching an atmospheric-vent unit
     /// with no blower (the OCHRE reference model carries no electric fan for
-    /// gas storage water heaters — vendors/OCHRE/ochre/Equipment/WaterHeater.py).
-    /// Typical power-vent draft-inducer blowers draw roughly 30–100 W while
+    /// gas storage water heaters: vendors/OCHRE/ochre/Equipment/WaterHeater.py).
+    /// Typical power-vent draft-inducer blowers draw roughly 30-100 W while
     /// firing; OCHRE's gas-tankless reference hardcode uses 65 W on-cycle
     /// (vendors/OCHRE/ochre/Equipment/WaterHeater.py:800-804), and EnergyPlus
     /// models the same draw as WaterHeater:Mixed "On Cycle Parasitic Fuel
@@ -663,7 +663,7 @@ pub struct IndirectTankConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hot_draw_temp_c: Option<f64>,
     /// Boiler loop assumed flow rate [kg/s] for computing return temperature.
-    /// When `None`, defaults to 0.1 kg/s — a typical residential hydronic
+    /// When `None`, defaults to 0.1 kg/s, a typical residential hydronic
     /// loop with a Grundfos UPS15-58 on speed 1 (~6 GPM for a 10 ft head).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boiler_loop_flow_rate_kg_s: Option<f64>,
@@ -802,12 +802,19 @@ pub struct HeatPumpWaterHeaterConfig {
     /// `inject_water_heater_schedule_columns` builds, drawn at the hot supply
     /// temperature (never mixed with cold mains).
     pub appliance_draw_flow_rate_source: Option<ScheduleSourceConfig>,
+    /// Rated compressor thermal heating output capacity (W_th, not electrical
+    /// input). When omitted, init and autosizing derive it from
+    /// `500 W * effective rated COP`.
     pub compressor_power_w: Option<f64>,
     pub backup_enable_offset_c: Option<f64>,
     pub min_ambient_temp_c: Option<f64>,
     pub max_ambient_temp_c: Option<f64>,
     pub min_on_time_s: Option<f64>,
     pub min_off_time_s: Option<f64>,
+    /// Disables the backup resistance element while the compressor is available
+    /// and during explicit `BackupElement`, `HeatingER`, or `HeatingHPAndER`
+    /// mode overrides. Outside the compressor's ambient lockout bounds, backup
+    /// remains allowed when a backup element is installed.
     pub hp_only_mode: Option<bool>,
     pub element_hp_control_mode: Option<String>,
     pub fan_power_w: Option<f64>,
@@ -819,15 +826,16 @@ pub struct HeatPumpWaterHeaterConfig {
     pub capacity_biquadratic_coeffs: Option<[f64; 6]>,
     pub cop_biquadratic_coeffs: Option<[f64; 6]>,
     /// Controls whether the COP biquadratic curve output is re-normalised
-    /// against `cop` at the domain midpoint.
+    /// against `cop` at the legacy reference conditions (25 C wet-bulb, 45 C
+    /// condenser-weighted tank temperature).
     ///
     /// - `false` (or `None`, the default): the curve is a direct multiplier on
     ///   `cop` with no re-normalisation, matching OCHRE's
     ///   `cop_nominal * cop_curve()` convention.  COP = cop_curve(T_wb, T_tank) * cop.
     ///   EnergyPlus, OCHRE, and OS-HPXML COP curves all follow this convention.
     /// - `true`: HARES computes a `cop_scale` that anchors the active curve
-    ///   output to `cop` (typically a UEF-derived rated COP) at the domain
-    ///   midpoint.  COP = cop_curve(T_wb, T_tank) * cop_scale.
+    ///   output to `cop` (typically a UEF-derived rated COP) at those legacy
+    ///   reference conditions. COP = cop_curve(T_wb, T_tank) * cop_scale.
     ///
     /// Source: vendors/OCHRE/ochre/Equipment/WaterHeater.py:637-640.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -841,8 +849,8 @@ pub struct HeatPumpWaterHeaterConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fixture_delivery_temp_c: Option<f64>,
     /// Set to true for low-power HPWH. Uses distinct COP/capacity biquadratic
-    /// coefficients and widened ambient lockout bounds (2.778–62.778°C instead
-    /// of 7.222–43.333°C). When `None`, HARES auto-detects from
+    /// coefficients and widened ambient lockout bounds (2.778-62.778°C instead
+    /// of 7.222-43.333°C). When `None`, HARES auto-detects from
     /// `uniform_energy_factor` if provided (UEF >= 4.8 triggers blending,
     /// UEF >= 4.9 identifies the unit as the low-power compressor class).
     ///
@@ -1930,7 +1938,10 @@ impl hares_types::DescribeFields for HeatPumpWaterHeaterConfig {
             (
                 "compressor_power_w",
                 hares_types::FieldMeta {
-                    description: Some("the compressor's power, watts"),
+                    description: Some(
+                        "the compressor's rated thermal heating output capacity, watts \
+                         (not electrical input)",
+                    ),
                     ..Default::default()
                 },
             ),
@@ -1972,7 +1983,11 @@ impl hares_types::DescribeFields for HeatPumpWaterHeaterConfig {
             (
                 "hp_only_mode",
                 hares_types::FieldMeta {
-                    description: Some("whether the unit runs heat-pump-only"),
+                    description: Some(
+                        "whether backup is disabled while the compressor is available and \
+                         during explicit BackupElement, HeatingER, or HeatingHPAndER mode \
+                         overrides (backup remains allowed during ambient lockout when present)",
+                    ),
                     ..Default::default()
                 },
             ),
@@ -2990,8 +3005,8 @@ mod tests {
 
     #[test]
     fn setpoint_within_range_accepted() {
-        // Residential safe zone: 49–60°C (120–140°F).
-        // Extended range 40–85°C accommodates commercial/industrial WHs.
+        // Residential safe zone: 49-60°C (120-140°F).
+        // Extended range 40-85°C accommodates commercial/industrial WHs.
         for sp in [40.0, 51.67, 60.0, 85.0] {
             assert!(gas_wh_with_setpoint(Some(sp)).validate().is_ok());
             assert!(resistance_wh_with_setpoint(Some(sp)).validate().is_ok());

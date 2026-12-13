@@ -245,6 +245,68 @@ fn checkpoint_path(name: &str) -> std::path::PathBuf {
     dir.join(format!("{name}-{}-{seq}.json", std::process::id()))
 }
 
+/// The cz4a dwelling's heat pump water heater round-trips its own v6 state
+/// blob inside the v30 dwelling checkpoint: the saved blob carries the pinned
+/// v6 version token, and a restored twin's next step is bitwise the
+/// uninterrupted run's, tank temperature and element power included.
+#[test]
+fn heat_pump_water_heater_checkpoint_round_trips_at_v6() {
+    use hares_types::telemetry_keys as tk;
+
+    let checkpoint_step = steps_until(MID_BILLING_CHECKPOINT);
+    let mut interrupted = dwelling();
+    for _ in 0..checkpoint_step {
+        interrupted.step().expect("the interrupted run steps");
+    }
+    let checkpoint = interrupted.save_checkpoint().expect("checkpoint saves");
+
+    let hpwh = checkpoint
+        .equipment_states
+        .iter()
+        .find(|state| state.name == "Heat Pump Water Heater")
+        .expect("the checkpoint carries the heat pump water heater state");
+    assert!(
+        hpwh.blob.len() >= 4,
+        "the versioned state blob carries its four-byte version token"
+    );
+    let version = u32::from_le_bytes(
+        hpwh.blob[..4]
+            .try_into()
+            .expect("the version token is four bytes"),
+    );
+    assert_eq!(
+        version, 6,
+        "the heat pump water heater checkpoint version is pinned at 6"
+    );
+
+    let mut resumed = dwelling();
+    resumed
+        .load_checkpoint(checkpoint)
+        .expect("the checkpoint restores");
+    let continuous = interrupted.step().expect("the interrupted run steps on");
+    let restored = resumed.step().expect("the restored run steps");
+    assert_eq!(
+        continuous.net_electric_power_w.to_bits(),
+        restored.net_electric_power_w.to_bits(),
+        "the restored twin's next step draws the uninterrupted run's power"
+    );
+    let tank_temp = |dwelling: &Dwelling| {
+        dwelling
+            .equipment()
+            .iter()
+            .find(|e| e.descriptor().equipment_type.as_ref() == "Heat Pump Water Heater")
+            .expect("the dwelling has a heat pump water heater")
+            .telemetry()
+            .get(tk::TANK_AVG_TEMP_C)
+            .expect("the unit reports its tank temperature")
+    };
+    assert_eq!(
+        tank_temp(&interrupted).to_bits(),
+        tank_temp(&resumed).to_bits(),
+        "the restored twin's tank temperature is the uninterrupted run's"
+    );
+}
+
 /// A run checkpointed mid-billing-period and resumed equals the
 /// uninterrupted run bitwise in every output surface: the metrics, the
 /// billing summaries, the health totals, the warning record and the

@@ -549,8 +549,11 @@ bigger frame.
 
 Every dwelling warms up by default: the warm-up repeats the run's
 first day until the EnergyPlus warm-up convergence criteria are met
-(at most 25 days), so the recorded run starts from a periodic initial
-state, and warm-up steps are never reported (the first report row is
+(at most 25 days). When they are met, the recorded run starts from a
+periodic initial state. If the cap is reached first, health records the
+non-convergence and a warning: the default policy proceeds from the current
+thermal state, while a policy requiring warm-up convergence fails the run.
+Warm-up steps are never reported (the first report row is
 `start_time`). The criteria are the EnergyPlus defaults: the daily
 maximum and minimum zone air temperature against
 `temperature_tolerance_c` (0.4 delta C) and the daily peak HVAC
@@ -559,7 +562,7 @@ the 100 W floor), for every zone, with at least `min_days` (1) and at
 most `max_days` (25) warm-up days.
 
 The `warmup` keyword on `SimulationConfig` has three cases: an omitted
-keyword converges with the Rust defaults; an explicit `warmup=None`
+keyword runs the convergence loop with the Rust defaults; an explicit `warmup=None`
 disables the warm-up (the run starts from the construction's initial
 state, the outcome reads `disabled`); a `WarmupConfig(...)` sets the
 criteria. The outcome is read from `RunResult.health.warmup` (or
@@ -813,6 +816,46 @@ Maturin builds against the Python in the active virtualenv. Verify with
 `uv run python --version`: it should be 3.12.x or 3.13.x.
 
 ## Numeric changes
+
+- 2026-12-13: the heat pump water heater maps HPXML `<HeatingCapacity>`
+  onto its compressor thermal output and `<BackupHeatingCapacity>` onto its
+  backup element, autosizes an omitted compressor from the effective rated
+  COP (`500 * cop_eff`), senses its COP and capacity curves at the
+  condenser-weighted lower-tank temperature from the OCHRE 12-node
+  calibration, widens its tank curve domain to `(0.0, 100.0) C`, and gates
+  the backup element on the unit having one. Four manifests carry an HPWH
+  and are re-captured. `leap_year_february_900s` moves
+  `total_energy_kwh.per_end_use.water_heating` 21.19 to 13.89 kWh,
+  `total_energy_kwh.gross_consumption_kwh` 211.05 to 205.61 kWh,
+  `peak_power_kw.per_end_use.water_heating` 2444.18 to 592.99 W and
+  `envelope_loads_kwh.hvac_heating_kwh` 187.21 to 190.21 kWh;
+  `weather_wrap_900s` moves water heating 15.47 to 12.89 kWh, gross 311.08
+  to 308.29 kWh and peak water heating 2371.22 to 581.83 W with heating
+  282.67 to 283.59 kWh. Its warm-up now reaches the 25-day cap without
+  converging (a 0.42079 delta C maximum-temperature residual against the
+  0.4 tolerance), so the health product records the non-convergence and the
+  run proceeds with the documented warning; the DST `full_year_900s_dst`
+  moves water heating
+  1253.00 to 1080.49 kWh, gross 13607.09 to 13526.16 kWh and peak water
+  heating 2378.82 to 4501.00 W, with envelope heating 9747.34 to 9880.59
+  kWh and cooling 390.43 to 396.88 kWh; `resstock_2025_fleet` carries no
+  metrics rows, and its aggregate frame's `Total Electric Power (kW)`,
+  `Total Reactive Power (kVAR)`, `Heat Pump Water Heater Electric Power
+  (kW)` and `Water Heating End Use Electric Power (kW)` columns move while
+  its `homes`, `fleet_report` and `covered_weight` products stay bitwise
+  identical. `leap_year_february_900s`, `weather_wrap_900s` and
+  `full_year_900s_dst` move the resolved HPWH compressor capacity from the
+  fixed 1725 W default to the autosized `500 * cop_eff` value. The ResStock
+  fleet instead carries its explicit HPXML capacity to the compressor as
+  1838.4348 W, replacing the same fixed default. The listed values are
+  representative principal movements; other HVAC and envelope metrics also
+  shift as second-order conditioned-zone coupling effects. The other eight manifests
+  (`consumer_shape_900s`,
+  `der_pv_battery_900s`, `der_pv_battery_ev_900s`,
+  `economizer_shoulder_season`, `fleet_mixed_offset`,
+  `fleet_same_offset_300s`, `full_year_hourly` and
+  `month_boundary_billing_3600s`) compare bitwise identical: none models a
+  heat pump water heater.
 
 - 2026-12-13: a slab floor's ground coupling is the ISO 13370:2017
   reduced annual-harmonic model, replacing the legacy F-factor perimeter

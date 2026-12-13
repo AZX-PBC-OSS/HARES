@@ -2551,6 +2551,53 @@ fn resstock_2025_1_failing_buildings_parse_and_resolve() {
     }
 }
 
+/// The committed ResStock fixture whose HPWH declares both capacities and a
+/// hybrid operating mode maps each onto its true field: the compressor's
+/// thermal output, the backup element's electric capacity, and the hybrid
+/// control strategy. The file declares `<HeatingCapacity>6273</HeatingCapacity>`
+/// and `<BackupHeatingCapacity>15355</BackupHeatingCapacity>` in the
+/// HPXML-native Btu/h, so the resolved watts are the converted values.
+#[test]
+fn resstock_hpwh_capacities_and_operating_mode_map_to_their_fields() {
+    let hpxml_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/resstock/2025.1/bldg0019694/home.xml");
+    let building = parse_hpxml(&hpxml_path).expect("the fixture parses");
+    let specs = resolve_equipment(
+        &building,
+        building.climate_zone_iecc.as_deref(),
+        None,
+        &DefaultsStore::empty(),
+        None,
+        &mut Vec::new(),
+    )
+    .expect("the fixture resolves");
+    let hpwh = specs
+        .iter()
+        .find(|s| s.name == "Heat Pump Water Heater")
+        .expect("the fixture has a heat pump water heater");
+    let cfg: hares_equipment::HeatPumpWaterHeaterConfig = hpwh
+        .typed_config
+        .as_ref()
+        .expect("typed config")
+        .typed()
+        .expect("heat pump water heater config");
+    assert!(
+        (cfg.compressor_power_w.expect("compressor capacity") - 1838.4348).abs() < 1e-3,
+        "compressor capacity: {:?}",
+        cfg.compressor_power_w
+    );
+    assert!(
+        (cfg.backup_element_power_w.expect("backup capacity") - 4500.1063).abs() < 1e-3,
+        "backup element capacity: {:?}",
+        cfg.backup_element_power_w
+    );
+    assert_eq!(
+        cfg.hp_only_mode,
+        Some(false),
+        "hybrid/auto must resolve to the hybrid control strategy"
+    );
+}
+
 #[test]
 fn gable_roof_without_pitch_not_classified_as_flat() {
     // When <Pitch> is absent for a gable roof with attic gable walls,
