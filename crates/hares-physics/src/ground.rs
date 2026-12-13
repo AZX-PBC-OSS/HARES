@@ -61,9 +61,9 @@ pub const DEFAULT_PHASE_DAY_SOUTHERN: f64 = 35.0 + 182.5;
 /// Legacy representative depth for slab-on-grade ground temperature (m).
 ///
 /// EPW Data Dictionary v9.6 specifies 0.5 m as the standard reference depth
-/// for GroundTemperatures:BuildingSurface. New slab assembly uses the
-/// equivalent depth from [`iso13370_slab_ground`] instead of this constant;
-/// it remains available to callers of the legacy ground-temperature API.
+/// for GroundTemperatures:BuildingSurface. Slab assembly uses the equivalent
+/// depth from [`iso13370_slab_ground`] instead of this constant; it is
+/// retained as a public symbol for external callers.
 pub const DEFAULT_SLAB_GROUND_DEPTH_M: f64 = 0.5;
 
 /// Period `[days]` -- one year.
@@ -202,7 +202,7 @@ pub fn f2_coefficient(insulation_r_m2_k_w: f64, heated: bool) -> f64 {
     };
     f2_ashrae_90_1(
         SlabInsulationConfiguration::Vertical {
-            depth_m: 24.0 * INCH_M,
+            depth_m: crate::units::length_in_to_m(24.0),
             r_m2_k_w: anchor_r_ip * R_IP_TO_SI_M2_K_W,
         },
         heating,
@@ -218,7 +218,7 @@ pub fn f2_coefficient(insulation_r_m2_k_w: f64, heated: bool) -> f64 {
 ///
 /// One `Btu/(h*ft*F)`, the ANSI/RESNET/ICC 301-2022 Addendum C and
 /// OpenStudio-HPXML default for sites that do not declare soil properties.
-pub const DEFAULT_SOIL_CONDUCTIVITY_W_M_K: f64 = BTU_PER_H_FT_F_TO_W_PER_M_K;
+pub const DEFAULT_SOIL_CONDUCTIVITY_W_M_K: f64 = crate::units::CONDUCTIVITY_BTU_HR_FT_F_TO_W_M_K;
 
 /// ISO 13370:2017 downward interior surface resistance [m^2*K/W].
 ///
@@ -242,18 +242,16 @@ pub const ISO13370_DEFAULT_WALL_THICKNESS_M: f64 = 0.30;
 /// Default connected foundation wall thickness `[m]` (8 in.).
 pub const ISO13370_CONNECTED_WALL_THICKNESS_M: f64 = 0.2032;
 
+/// Default concrete slab thickness `[m]` (4 in.), matching OpenStudio-HPXML
+/// `Defaults.apply_slabs`.
+pub const ISO13370_DEFAULT_SLAB_THICKNESS_M: f64 = 0.1016;
+
 /// Thermal conductivity [W/(m*K)] of the edge insulation assumed by the
 /// ISO 13370 Annex D equivalent-thickness correction.
 const EDGE_INSULATION_CONDUCTIVITY_W_M_K: f64 = 0.029;
 
-/// One `Btu/(h*ft*F)` in W/(m*K); converts ASHRAE tabulated F-factors to SI.
-const BTU_PER_H_FT_F_TO_W_PER_M_K: f64 = 1.730734666;
-
 /// One `h*ft^2*F/Btu` in m^2*K/W; converts ASHRAE tabulated R-values to SI.
 const R_IP_TO_SI_M2_K_W: f64 = 0.17611018368;
-
-/// One inch in metres.
-const INCH_M: f64 = 0.0254;
 
 /// Perimeter (edge) insulation layer for the ISO 13370 slab kernel.
 ///
@@ -789,7 +787,7 @@ pub fn f2_ashrae_90_1(
     };
 
     let f_ip = interpolate_slab_f(row, r_si / R_IP_TO_SI_M2_K_W, heating)?;
-    Ok(f_ip * BTU_PER_H_FT_F_TO_W_PER_M_K)
+    Ok(crate::units::conductivity_btu_h_ft_f_to_w_m_k(f_ip))
 }
 
 /// One ASHRAE 90.1 Table A6.3.1-1 row: tabulated R-values [h*ft^2*F/Btu] and
@@ -871,9 +869,9 @@ const ASHRAE_FULLY_INSULATED_ROW: AshraeSlabFRow = AshraeSlabFRow {
 /// Match a tabulated 12/24/36/48 in. insulation extent to its row index.
 fn slab_extent_index(extent_m: f64) -> Option<usize> {
     const EXTENT_TOLERANCE_M: f64 = 1e-6;
-    [12.0, 24.0, 36.0, 48.0]
-        .iter()
-        .position(|inches| (extent_m - inches * INCH_M).abs() <= EXTENT_TOLERANCE_M)
+    [12.0, 24.0, 36.0, 48.0].iter().position(|&inches| {
+        (extent_m - crate::units::length_in_to_m(inches)).abs() <= EXTENT_TOLERANCE_M
+    })
 }
 
 /// Linearly interpolate a tabulated F-factor row at an IP R-value.

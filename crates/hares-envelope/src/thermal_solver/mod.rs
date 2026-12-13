@@ -21,12 +21,13 @@
 //!
 //! - **Below-grade boundaries** (basement walls, slab-on-grade floors,
 //!   crawlspace floors): receive Kusuda-Achenbach depth-corrected ground
-//!   temperature at their centroid foundation depth.
-//! - **Grade-surface boundaries** (slab perimeter F2 method, ground-facing
-//!   windows): receive Kusuda-Achenbach temperature at depth 0.0 m, which
-//!   includes the correct phase lag but no depth attenuation.
+//!   temperature at their foundation depth (centroid depth for foundation
+//!   walls; ISO 13370 equivalent depth `z_eq` for slabs).
+//! - **Grade-surface boundaries** (ground-facing windows): receive
+//!   Kusuda-Achenbach temperature at depth 0.0 m, which includes the
+//!   correct phase lag but no depth attenuation.
 //! - **Above-grade boundaries** (walls, roofs, windows facing outdoor):
-//!   driven by `outdoor_temp_c` — unaffected by ground temperature.
+//!   driven by `outdoor_temp_c`, unaffected by ground temperature.
 
 mod config;
 mod infiltration;

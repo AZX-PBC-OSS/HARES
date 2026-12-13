@@ -190,15 +190,16 @@ pub struct Boundary {
     /// spec's `perimeter_insulation_r_m2_k_w` is what the ISO 13370 ground
     /// model reads.
     pub perimeter_insulation_r_m2_k_w: Option<f64>,
-    /// Foundation depth below grade (m) for ground temperature calculations.
+    /// Foundation depth below grade (m).
     ///
     /// For foundation walls: the centroid depth of the below-grade portion
-    /// (typically `DepthBelowGrade / 2.0`). For slabs: the resolved burial
-    /// depth, from the connected ground-coupled foundation walls' weighted
-    /// mean or the slab's own `<DepthBelowGrade>` (see [`SlabThermalSpec`]).
-    ///
-    /// This depth is used by the Kusuda-Achenbach ground temperature model
-    /// in the thermal solver for `DrivingTemp::Ground` boundaries.
+    /// (typically `DepthBelowGrade / 2.0`), passed directly to the
+    /// Kusuda-Achenbach ground temperature model for `DrivingTemp::Ground`
+    /// boundaries. For parsed slabs: the resolved burial depth from the
+    /// connected ground-coupled foundation walls' weighted mean or the slab's
+    /// own `<DepthBelowGrade>` (see [`SlabThermalSpec`]); assembly
+    /// (`convert_building_boundaries`) drives Kusuda-Achenbach with the
+    /// ISO 13370 equivalent depth `z_eq` instead of this burial depth.
     /// `None` for above-grade boundaries. Populated during HPXML post-processing.
     pub foundation_depth_m: Option<f64>,
     /// The complete SI thermal spec of a slab boundary, populated only for

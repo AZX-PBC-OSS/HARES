@@ -10,8 +10,9 @@ use hares_input::{
     FilterOutcome, LutFilterPolicy, RowSelection,
 };
 use hares_physics::ground::{
-    ISO13370_CONCRETE_CONDUCTIVITY_W_M_K, ISO13370_DEFAULT_WALL_THICKNESS_M, SlabEdgeInsulation,
-    SlabGroundInput, SlabGroundThermal, iso13370_slab_ground,
+    ISO13370_CONCRETE_CONDUCTIVITY_W_M_K, ISO13370_DEFAULT_SLAB_THICKNESS_M,
+    ISO13370_DEFAULT_WALL_THICKNESS_M, SlabEdgeInsulation, SlabGroundInput, SlabGroundThermal,
+    iso13370_slab_ground,
 };
 use hares_types::{HaresError, Warning};
 
@@ -445,10 +446,6 @@ pub fn convert_building_boundaries(
     })
 }
 
-/// Default concrete slab thickness `[m]` for a programmatic slab boundary
-/// that declares no `SlabThermalSpec`: 4 in., the OpenStudio-HPXML default.
-const DEFAULT_SLAB_THICKNESS_M: f64 = 0.1016;
-
 /// Resolve one slab boundary's pure-SI [`SlabGroundInput`] and its ISO
 /// thermal result from the parsed [`SlabThermalSpec`](hares_input::hpxml::SlabThermalSpec),
 /// or, for a programmatic/synthetic slab that carries none, from the
@@ -499,7 +496,7 @@ fn resolve_slab_ground(
             soil_conductivity_w_m_k,
             soil_diffusivity_m2_per_day,
             wall_thickness_m: ISO13370_DEFAULT_WALL_THICKNESS_M,
-            slab_thickness_m: DEFAULT_SLAB_THICKNESS_M,
+            slab_thickness_m: ISO13370_DEFAULT_SLAB_THICKNESS_M,
             carpet_fraction: 0.0,
             carpet_r_m2_k_w: 0.0,
             // A programmatic slab declares a rated perimeter insulation

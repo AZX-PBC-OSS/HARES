@@ -1,13 +1,16 @@
 //! Site soil thermal property parsing.
 //!
 //! HPXML fixes the site's soil conductivity to `Btu/(h*ft*F)`, so the reader
-//! converts it with the same one-`Btu/(h*ft*F)` factor the ISO 13370 default
-//! uses rather than routing it through [`ValueKind::Conductivity`], whose
-//! absent-unit default assumes `Btu*in/(h*ft^2*F)` and would understate the
-//! value twelvefold. The site diffusivity is in `ft^2/hr` and is converted to
-//! `m^2/day` for the Kusuda-Achenbach ground temperature model.
+//! converts declared values through
+//! [`hares_physics::units::conductivity_btu_h_ft_f_to_w_m_k`] rather than
+//! routing them through [`ValueKind::Conductivity`], whose absent-unit default
+//! assumes `Btu*in/(h*ft^2*F)` and would understate the value twelvefold.
+//! Absent declarations fall back to [`DEFAULT_SOIL_CONDUCTIVITY_W_M_K`]. The
+//! site diffusivity is in `ft^2/hr` and is converted to `m^2/day` for the
+//! Kusuda-Achenbach ground temperature model.
 
 use hares_physics::ground::{DEFAULT_SOIL_CONDUCTIVITY_W_M_K, DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY};
+use hares_physics::units::conductivity_btu_h_ft_f_to_w_m_k;
 
 use super::HpxmlError;
 use super::building::XmlNode;
@@ -38,13 +41,13 @@ pub(super) fn extract_site_soil(root: &XmlNode) -> Result<SiteSoil, HpxmlError> 
     let soil = site.and_then(|site| site.child(&SOIL));
 
     let conductivity_w_m_k = if let Some(node) = soil.and_then(|soil| soil.child(&CONDUCTIVITY)) {
-        let value = node.text_as_f64()? * DEFAULT_SOIL_CONDUCTIVITY_W_M_K;
+        let value = conductivity_btu_h_ft_f_to_w_m_k(node.text_as_f64()?);
         require_positive_soil(value, "Site/Soil/Conductivity", CONDUCTIVITY.name)?
     } else if let Some(node) = site
         .and_then(|site| site.child(&EXTENSION))
         .and_then(|extension| extension.child(&GROUND_CONDUCTIVITY))
     {
-        let value = node.text_as_f64()? * DEFAULT_SOIL_CONDUCTIVITY_W_M_K;
+        let value = conductivity_btu_h_ft_f_to_w_m_k(node.text_as_f64()?);
         require_positive_soil(
             value,
             "Site/extension/GroundConductivity",
@@ -134,7 +137,7 @@ mod tests {
              <extension><GroundConductivity>9.0</GroundConductivity></extension>",
         )
         .expect("the soil conductivity must parse");
-        assert!((soil.conductivity_w_m_k - 2.0 * DEFAULT_SOIL_CONDUCTIVITY_W_M_K).abs() < 1e-9);
+        assert!((soil.conductivity_w_m_k - conductivity_btu_h_ft_f_to_w_m_k(2.0)).abs() < 1e-9);
     }
 
     /// The legacy `<extension><GroundConductivity>` fallback is read when no

@@ -1,8 +1,9 @@
 //! Structural envelope tests: verify the *structure* of the RC model built
-//! from BEopt_example.xml. UA parity is checked against the independently
-//! derived ASHRAE/EnergyPlus reference at
-//! `tests/fixtures/parity/ashrae_rc_reference.json` (see its `_provenance`
-//! block for citations). OCHRE values are quoted alongside for ballpark
+//! from BEopt_example.xml. UA parity is checked against the ASHRAE/EnergyPlus
+//! reference fixture at `tests/fixtures/parity/ashrae_rc_reference.json`
+//! (above-grade assemblies from published formulas; the Floor slab row is a
+//! differential Python transcription of the ISO 13370 equations; see its
+//! `_provenance` block). OCHRE values are quoted alongside for ballpark
 //! comparison only -- OCHRE is NOT a correctness oracle for HARES.
 //!
 //! Unlike `envelope_oracle.rs` (which runs a dynamic simulation and compares
@@ -1162,7 +1163,7 @@ mod tests {
 
         // Report all failures at the end for visibility.  The per-boundary
         // checks above accumulate every divergence; any nonzero count means
-        // HARES disagrees with the independent ASHRAE reference beyond the
+        // HARES disagrees with the ASHRAE reference fixture beyond the
         // documented tolerance.
         if !failures.is_empty() {
             eprintln!("\n  RC PARITY FAILURES ({}):", failures.len());
@@ -1296,7 +1297,7 @@ mod tests {
             (r_total - thermal.r_total_m2_k_w).abs() < 1e-9,
             "R_total must equal R_fictitious + R_floor + R_si"
         );
-        // The independent reference fixture's Floor records the same total.
+        // The differential reference fixture's Floor row records the same total.
         assert!(
             (thermal.r_total_m2_k_w - 1.9622790144447055).abs() < 1e-9,
             "the BEopt slab R_total moved: {}",

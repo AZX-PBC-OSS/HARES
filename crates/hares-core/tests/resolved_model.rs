@@ -266,8 +266,10 @@ fn resolved_model_reports_autosized_capacity() {
 /// same-zone fin's is the EnergyPlus adiabatic zero-flux cut's kept-layer
 /// series (the cut layer scaled by its kept fraction), which the read-back
 /// reports. The diagnostic's total is that same series plus the films, so
-/// `sum(layers) + films == r_effective` uniformly. Slabs (the ISO 13370
-/// ground model) report no layers.
+/// `sum(layers) + films == r_effective` holds for every non-slab opaque
+/// boundary. Slabs (the ISO 13370 ground model) report no layers and are
+/// excluded because their ISO reported total and StarMesh film use
+/// different interior film conventions.
 #[test]
 fn resolved_layers_sum_to_the_boundary_resistance() {
     let dwelling =

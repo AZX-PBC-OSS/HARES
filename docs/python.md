@@ -846,8 +846,8 @@ Maturin builds against the Python in the active virtualenv. Verify with
   kWh (its `bldg0000002` home is unchanged); `resstock_2025_fleet`
   compares bitwise identical: its slab-bearing building is degraded by an
   unrelated attic warning, and a warned home enters no cell of the fleet
-  aggregate, so the aggregate's other two (slab-free) buildings are
-  unchanged. `fleet_same_offset_300s` is bitwise identical: its one
+  aggregate, so the aggregate's sole ok (slab-free) building (`bldg19694`;
+  the other two homes are degraded) is unchanged. `fleet_same_offset_300s` is bitwise identical: its one
   building carries no slab and no ground-coupled wall. The `cz4a_ashp_hpwh`
   fixture's pinned per-step diagnostics snapshot
   (`crates/hares-core/tests/fixtures/diagnostics_cz4a.csv`) is re-captured

@@ -12,8 +12,10 @@
 //! wall's depth.
 
 use hares_physics::ground::{
-    ISO13370_CONNECTED_WALL_THICKNESS_M, ISO13370_DEFAULT_WALL_THICKNESS_M,
+    ISO13370_CONNECTED_WALL_THICKNESS_M, ISO13370_DEFAULT_SLAB_THICKNESS_M,
+    ISO13370_DEFAULT_WALL_THICKNESS_M,
 };
+use hares_physics::units::length_in_to_m;
 use hares_types::normalize_ascii;
 
 use super::HpxmlError;
@@ -21,16 +23,9 @@ use super::building::{ValueKind, XmlNode, parse_value_with_units, units_attr};
 use super::elements::*;
 use super::xml_helpers::{element_id, xs_boolean};
 
-/// One inch in metres.
-const INCH_M: f64 = 0.0254;
-
 /// The fallback foundation wall height when `<Height>` is absent: one foot,
 /// HPXML's length unit for the element.
 const DEFAULT_FOUNDATION_WALL_HEIGHT_M: f64 = 0.3048;
-
-/// The default slab thickness, 4 in. of concrete, matching OpenStudio-HPXML
-/// `Defaults.apply_slabs`.
-const DEFAULT_SLAB_THICKNESS_M: f64 = 0.1016;
 
 /// The default carpet fraction of a conditioned finished slab.
 const DEFAULT_CONDITIONED_CARPET_FRACTION: f64 = 0.8;
@@ -178,7 +173,7 @@ fn parse_inch_length(node: Option<&XmlNode>) -> Result<Option<f64>, HpxmlError> 
     if units_attr(node).is_some() {
         parse_value_with_units(Some(node), ValueKind::Length)
     } else {
-        parse_value_with_units(Some(node), ValueKind::Raw).map(|value| value.map(|v| v * INCH_M))
+        parse_value_with_units(Some(node), ValueKind::Raw).map(|value| value.map(length_in_to_m))
     }
 }
 
@@ -224,7 +219,7 @@ pub(super) fn resolve_slab_thermal_spec(
     let thickness_m = parse_inch_length(slab_node.child(&THICKNESS))?.unwrap_or(if crawlspace {
         0.0
     } else {
-        DEFAULT_SLAB_THICKNESS_M
+        ISO13370_DEFAULT_SLAB_THICKNESS_M
     });
 
     let carpet_fraction = parse_value_with_units(
@@ -395,8 +390,11 @@ mod tests {
         area_ft2: f64,
         height_ft: f64,
         depth_ft: f64,
-        thickness_in: f64,
+        thickness_in: Option<f64>,
     ) -> String {
+        let thickness = thickness_in
+            .map(|value| format!("<Thickness>{value}</Thickness>"))
+            .unwrap_or_default();
         format!(
             "<FoundationWall><SystemIdentifier id='{id}'/>\
              <InteriorAdjacentTo>basement - conditioned</InteriorAdjacentTo>\
@@ -404,7 +402,7 @@ mod tests {
              <Area units='ft2'>{area_ft2}</Area>\
              <Height units='ft'>{height_ft}</Height>\
              <DepthBelowGrade units='ft'>{depth_ft}</DepthBelowGrade>\
-             <Thickness>{thickness_in}</Thickness></FoundationWall>"
+             {thickness}</FoundationWall>"
         )
     }
 
@@ -426,7 +424,7 @@ mod tests {
             &basement_slab(950.0, 110.0),
             "basement - conditioned",
             950.0 * 0.092_903_04,
-            &[wall(&basement_wall("W1", 1200.0, 8.0, 7.0, 8.0))],
+            &[wall(&basement_wall("W1", 1200.0, 8.0, 7.0, Some(8.0)))],
         )
         .expect("the slab spec must resolve");
         assert!((spec.burial_depth_m - 7.0 * 0.3048).abs() < 1e-9);
@@ -446,10 +444,14 @@ mod tests {
              <ExposedPerimeter>120</ExposedPerimeter>\
              <DepthBelowGrade>1</DepthBelowGrade></Slab>",
         );
-        let first = wall(&basement_wall("W1", 1200.0, 8.0, 7.0, 10.0));
-        let second = wall(
-            &basement_wall("W2", 400.0, 8.0, 3.0, 8.0).replace("<Thickness>8.0</Thickness>", ""),
+        let first = wall(&basement_wall("W1", 1200.0, 8.0, 7.0, Some(10.0)));
+        let second_xml = basement_wall("W2", 400.0, 8.0, 3.0, None);
+        assert!(
+            !second_xml.contains("<Thickness>"),
+            "W2 must omit <Thickness> to exercise the connected-wall thickness default"
         );
+        let second = wall(&second_xml);
+        assert_eq!(second.thickness_m, ISO13370_CONNECTED_WALL_THICKNESS_M);
         let spec = resolve_slab_thermal_spec(
             &slab,
             "basement - conditioned",
@@ -459,8 +461,11 @@ mod tests {
         .expect("the slab spec must resolve");
 
         // Lengths are 150 ft and 50 ft, so the 120 ft perimeter apportions
-        // 90 ft to W1 and 30 ft to W2.
+        // 90 ft to W1 (10 in.) and 30 ft to W2 (default 8 in.).
+        let expected_thickness_m =
+            (90.0 * length_in_to_m(10.0) + 30.0 * ISO13370_CONNECTED_WALL_THICKNESS_M) / 120.0;
         assert!((spec.burial_depth_m - 6.0 * 0.3048).abs() < 1e-9);
+        assert!((spec.wall_thickness_m - expected_thickness_m).abs() < 1e-9);
         assert!((spec.wall_thickness_m - 9.5 * 0.0254).abs() < 1e-9);
     }
 
@@ -473,7 +478,7 @@ mod tests {
             &basement_slab(950.0, 200.0),
             "basement - conditioned",
             950.0 * 0.092_903_04,
-            &[wall(&basement_wall("W1", 1200.0, 8.0, 7.0, 8.0))],
+            &[wall(&basement_wall("W1", 1200.0, 8.0, 7.0, Some(8.0)))],
         )
         .expect("the slab spec must resolve");
         // z = 150/200 * 7 ft = 5.25 ft; t = 150/200 * 8 in.
@@ -486,7 +491,7 @@ mod tests {
     /// default, so a garage slab never inherits a basement wall.
     #[test]
     fn slab_without_a_connected_wall_keeps_its_declared_depth() {
-        let walls = [wall(&basement_wall("W1", 1200.0, 8.0, 7.0, 8.0))];
+        let walls = [wall(&basement_wall("W1", 1200.0, 8.0, 7.0, Some(8.0)))];
         let garage_slab = node(
             "<Slab><SystemIdentifier id='Slab2'/>\
              <InteriorAdjacentTo>garage</InteriorAdjacentTo>\
@@ -653,7 +658,7 @@ mod tests {
             &basement_slab(950.0, 0.0),
             "basement - conditioned",
             950.0 * 0.092_903_04,
-            &[wall(&basement_wall("W1", 1200.0, 8.0, 7.0, 8.0))],
+            &[wall(&basement_wall("W1", 1200.0, 8.0, 7.0, Some(8.0)))],
         )
         .expect("the slab spec must resolve");
         assert!(spec.burial_depth_m.is_finite());
@@ -664,7 +669,7 @@ mod tests {
     /// type: a basement wall is not connected to a garage slab.
     #[test]
     fn a_basement_wall_is_not_connected_to_a_garage_slab() {
-        let walls = [wall(&basement_wall("W1", 1200.0, 8.0, 7.0, 8.0))];
+        let walls = [wall(&basement_wall("W1", 1200.0, 8.0, 7.0, Some(8.0)))];
         let garage_slab = node(
             "<Slab><SystemIdentifier id='Slab2'/>\
              <InteriorAdjacentTo>garage</InteriorAdjacentTo>\

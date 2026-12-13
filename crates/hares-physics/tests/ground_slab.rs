@@ -1,10 +1,13 @@
 //! Behavioural tests for the ISO 13370:2017 slab ground kernel and the
 //! ASHRAE 90.1-2022 Table A6.3.1-1 F-factor API.
 //!
-//! The ISO 13370 reference values are transcribed from the standard's clause
-//! 9.3.2 floor transmittance, Annex D edge-insulation correction, and Annex C
-//! periodic conductance, independently of the production kernel, and checked
-//! against fixed expected values computed from those equations.
+//! External numerical anchors are taken verbatim from ISO/TR 52019-2:2017,
+//! Annex F ("ISO 13370: Worked examples", carried from ISO 13370:2007, Annex K),
+//! covering the clause 9.3.2 transmittance branches, buried basement floors,
+//! Annex D vertical and horizontal edge-insulation corrections and selection
+//! rule, and Annex C periodic conductance. Additional regression pins below
+//! lock the exact double-precision values of the kernel on representative
+//! residential geometries.
 //!
 //! The ASHRAE 90.1 reference values are the tabulated `Btu/(h*ft*F)` factors
 //! converted to SI, checked against every populated row.
@@ -60,6 +63,178 @@ fn base_input() -> SlabGroundInput {
         vertical_edge_insulation: None,
         horizontal_edge_insulation: None,
     }
+}
+
+// ---------------------------------------------------------------------------
+// ISO/TR 52019-2:2017 Annex F (ISO 13370:2007 Annex K) published worked examples
+// ---------------------------------------------------------------------------
+
+/// External numerical anchors taken verbatim from ISO/TR 52019-2:2017, Annex F
+/// ("ISO 13370: Worked examples", identical to ISO 13370:2007, Annex K).
+///
+/// Exercises both clause 9.3.2 transmittance branches (`x < B'` and `x >= B'`),
+/// buried basement floors (`z > 0`), Annex D vertical and horizontal edge
+/// insulation plus the greater-reduction selection rule, and Annex C external
+/// periodic conductance `H_pe`.
+#[test]
+fn matches_iso_tr_52019_2_annex_f_worked_examples() {
+    // Example 1 (F.1.2): uninsulated rectangular terrace floor on clay.
+    // A = 7 m * 30 m = 210 m^2, P = 74 m (B' = 5.676 m), w = 0.3 m,
+    // lambda = 1.5 W/(m*K), R_f = 0 (dense concrete neglected per standard).
+    // Published: d_t = 0.615 m (< B'), U_g = 0.553 W/(m^2*K).
+    let f1_2 = iso13370_slab_ground(&SlabGroundInput {
+        area_m2: 210.0,
+        exposed_perimeter_m: 74.0,
+        burial_depth_m: 0.0,
+        soil_conductivity_w_m_k: 1.5,
+        soil_diffusivity_m2_per_day: DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+        wall_thickness_m: 0.3,
+        slab_thickness_m: 0.0,
+        carpet_fraction: 0.0,
+        carpet_r_m2_k_w: 0.0,
+        whole_slab_insulation_r_m2_k_w: 0.0,
+        vertical_edge_insulation: None,
+        horizontal_edge_insulation: None,
+    })
+    .expect("F.1.2 input is valid");
+    assert_close(f1_2.u_eff_w_m2_k, 0.553, 5e-4);
+
+    // Example 2 (F.2.1): L-shaped building on sand/gravel (category 2).
+    // A = (10 * 6) + (3 * 4) = 72 m^2, P = 10 + 6 + 6 + 3 + 4 + 9 = 38 m
+    // (B' = 72/19 = 3.789 m), w = 0.3 m, lambda = 2.0 W/(m*K), slab resistance
+    // neglected.
+    let f2_base = SlabGroundInput {
+        area_m2: 72.0,
+        exposed_perimeter_m: 38.0,
+        burial_depth_m: 0.0,
+        soil_conductivity_w_m_k: 2.0,
+        soil_diffusivity_m2_per_day: DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+        wall_thickness_m: 0.3,
+        slab_thickness_m: 0.0,
+        carpet_fraction: 0.0,
+        carpet_r_m2_k_w: 0.0,
+        whole_slab_insulation_r_m2_k_w: 0.0,
+        vertical_edge_insulation: None,
+        horizontal_edge_insulation: None,
+    };
+
+    // F.2.2: uninsulated floor (d_t = 0.72 m < B'). Published: U_g = 0.91 W/(m^2*K).
+    let f2_2 = iso13370_slab_ground(&f2_base).expect("F.2.2 input is valid");
+    assert_close(f2_2.u_eff_w_m2_k, 0.91, 5e-3);
+
+    // F.2.4: 25 mm all-over insulation at lambda = 0.04 W/(m*K) -> R_f = 0.625 m^2*K/W
+    // (d_t = 1.97 m < B'). Published: U_g = 0.56 W/(m^2*K).
+    let f2_4 = iso13370_slab_ground(&SlabGroundInput {
+        whole_slab_insulation_r_m2_k_w: 0.025 / 0.04,
+        ..f2_base
+    })
+    .expect("F.2.4 input is valid");
+    assert_close(f2_4.u_eff_w_m2_k, 0.56, 5e-3);
+
+    // F.2.5: 100 mm all-over insulation at lambda = 0.04 W/(m*K) -> R_f = 2.5 m^2*K/W
+    // (d_t = 5.72 m >= B', upper branch). Published: U_g = 0.27 W/(m^2*K).
+    let f2_5_input = SlabGroundInput {
+        whole_slab_insulation_r_m2_k_w: 0.1 / 0.04,
+        ..f2_base
+    };
+    let f2_5 = iso13370_slab_ground(&f2_5_input).expect("F.2.5 input is valid");
+    assert_close(f2_5.u_eff_w_m2_k, 0.27, 5e-3);
+
+    // F.2.6 (Annex D edge insulation on F.2.5): vertical edge insulation
+    // D = 0.5 m deep and horizontal ground insulation D = 0.6 m wide, both
+    // 75 mm thick at lambda = 0.05 W/(m*K) (R_n = 1.5 m^2*K/W).
+    // Published:
+    //   vertical psi_g,e = -0.033 W/(m*K)
+    //   horizontal psi_g,e = -0.021 W/(m*K)
+    //   combined selects vertical (larger reduction) -> U_g = 0.25 W/(m^2*K).
+    // Note: HARES approximates d_n from R_n using fixed 0.029 W/(m*K) foam
+    // conductivity (0.0435 m vs 0.075 m), shifting d' by 0.0315 m on d_t = 5.72 m;
+    // both psi values and the combined U_g still match all published digits.
+    let f2_6_vert = iso13370_slab_ground(&SlabGroundInput {
+        vertical_edge_insulation: Some(SlabEdgeInsulation {
+            extent_m: 0.5,
+            r_m2_k_w: 1.5,
+        }),
+        ..f2_5_input
+    })
+    .expect("F.2.6 vertical input is valid");
+    let psi_vert = (f2_6_vert.h_ss_w_per_k - f2_5.h_ss_w_per_k) / f2_5_input.exposed_perimeter_m;
+    assert_close(psi_vert, -0.033, 5e-4);
+
+    let f2_6_horiz = iso13370_slab_ground(&SlabGroundInput {
+        horizontal_edge_insulation: Some(SlabEdgeInsulation {
+            extent_m: 0.6,
+            r_m2_k_w: 1.5,
+        }),
+        ..f2_5_input
+    })
+    .expect("F.2.6 horizontal input is valid");
+    let psi_horiz = (f2_6_horiz.h_ss_w_per_k - f2_5.h_ss_w_per_k) / f2_5_input.exposed_perimeter_m;
+    assert_close(psi_horiz, -0.021, 5e-4);
+
+    let f2_6_combined = iso13370_slab_ground(&SlabGroundInput {
+        vertical_edge_insulation: Some(SlabEdgeInsulation {
+            extent_m: 0.5,
+            r_m2_k_w: 1.5,
+        }),
+        horizontal_edge_insulation: Some(SlabEdgeInsulation {
+            extent_m: 0.6,
+            r_m2_k_w: 1.5,
+        }),
+        ..f2_5_input
+    })
+    .expect("F.2.6 combined input is valid");
+    assert_eq!(
+        f2_6_combined, f2_6_vert,
+        "F.2.6 must select vertical edge insulation over horizontal"
+    );
+    assert_close(f2_6_combined.u_eff_w_m2_k, 0.25, 5e-3);
+
+    // Example 4 (F.4): heated basement floor, A = 75 m^2, P = 35 m
+    // (B' = 4.286 m), z = 2.5 m, w = 0.3 m, lambda = 2.0 W/(m*K), R_f = 0.
+    // Published: d_t = 0.72 m, U_bf = 0.533 W/(m^2*K).
+    let f4 = iso13370_slab_ground(&SlabGroundInput {
+        area_m2: 75.0,
+        exposed_perimeter_m: 35.0,
+        burial_depth_m: 2.5,
+        soil_conductivity_w_m_k: 2.0,
+        soil_diffusivity_m2_per_day: DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+        wall_thickness_m: 0.3,
+        slab_thickness_m: 0.0,
+        carpet_fraction: 0.0,
+        carpet_r_m2_k_w: 0.0,
+        whole_slab_insulation_r_m2_k_w: 0.0,
+        vertical_edge_insulation: None,
+        horizontal_edge_insulation: None,
+    })
+    .expect("F.4 input is valid");
+    assert_close(f4.u_eff_w_m2_k, 0.533, 1e-3);
+
+    // Example 5 (F.5): monthly periodic external heat transfer coefficient H_pe
+    // for house 1 of Example 1 with all-over insulation R_f = 1.25 m^2*K/W on
+    // clay soil (lambda = 1.5 W/(m*K), Table E.1 periodic penetration depth
+    // delta = 2.2 m -> alpha = pi * delta^2 / 365 m^2/day).
+    // A = 42 m^2, P = 19 m (B' = 4.421 m), w = 0.3 m, d_t = 2.49 m.
+    // Published: U_0 = 0.345 W/(m^2*K), H_g = 14.49 W/K, H_pe = 6.68 W/K.
+    let alpha_for_delta_2_2 = std::f64::consts::PI * 2.2 * 2.2 / 365.0;
+    let f5 = iso13370_slab_ground(&SlabGroundInput {
+        area_m2: 42.0,
+        exposed_perimeter_m: 19.0,
+        burial_depth_m: 0.0,
+        soil_conductivity_w_m_k: 1.5,
+        soil_diffusivity_m2_per_day: alpha_for_delta_2_2,
+        wall_thickness_m: 0.3,
+        slab_thickness_m: 0.0,
+        carpet_fraction: 0.0,
+        carpet_r_m2_k_w: 0.0,
+        whole_slab_insulation_r_m2_k_w: 1.25,
+        vertical_edge_insulation: None,
+        horizontal_edge_insulation: None,
+    })
+    .expect("F.5 input is valid");
+    assert_close(f5.u_eff_w_m2_k, 0.345, 5e-4);
+    assert_close(f5.h_ss_w_per_k, 14.49, 1e-2);
+    assert_close(f5.h_pe_w_per_k, 6.68, 1e-2);
 }
 
 // ---------------------------------------------------------------------------

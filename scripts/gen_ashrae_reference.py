@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Generate an ASHRAE/EnergyPlus-first-principles RC reference for HARES parity.
+"""Generate an ASHRAE/EnergyPlus RC reference fixture for HARES parity.
 
-This script is INDEPENDENT of HARES: it imports no HARES crate or Python
-binding.  It parses ``data/examples/BEopt_example.xml`` with ``xmltodict`` and
-derives every reference value (film resistances, layer R, window U, assembly
-capacitance, node count) from published ASHRAE/EnergyPlus formulas hard-coded
-below with inline citations.
+This script imports no HARES crate or Python binding.  It parses
+``data/examples/BEopt_example.xml`` with ``xmltodict`` and derives above-grade
+reference values (film resistances, layer R, window U, assembly capacitance,
+node count) from published ASHRAE/EnergyPlus formulas hard-coded below with
+inline citations.  The Floor slab row transcribes the ISO 13370:2017 equations
+as a differential Python check against ``crates/hares-physics/src/ground.rs``
+rather than an independent oracle (external ISO/TR 52019-2:2017 worked-example
+anchors live in ``crates/hares-physics/tests/ground_slab.rs``).
 
 Run it with::
 
@@ -535,8 +538,11 @@ def iso13370_slab_ground(
 
     Returns the steady-state transmittance, fictitious soil resistance,
     floor build-up resistance, total resistance and equivalent Kusuda depth.
-    Mirrors ``crates/hares-physics/src/ground.rs::iso13370_slab_ground`` for
-    the uninsulated-edge case the BEopt example exercises.
+    Differential transcription check mirroring
+    ``crates/hares-physics/src/ground.rs::iso13370_slab_ground`` for the
+    uninsulated-edge case the BEopt example exercises (not an independent
+    oracle; external ISO/TR 52019-2:2017 worked examples are pinned in
+    ``crates/hares-physics/tests/ground_slab.rs``).
     """
 
     lambda_g = DEFAULT_SOIL_CONDUCTIVITY_W_M_K
@@ -1081,7 +1087,10 @@ def build_reference(b: ParsedBuilding) -> dict[str, Any]:
         "_provenance": {
             "script": "scripts/gen_ashrae_reference.py",
             "hpxml_input": "data/examples/BEopt_example.xml",
-            "independent_from_hares": True,
+            "independent_from_hares": False,
+            "floor_slab_provenance": (
+                "differential_transcription_of_hares_iso13370_kernel"
+            ),
             "citations": {
                 "interior_film_r": (
                     "ASHRAE 'Simple' interior convection algorithm — "
@@ -1118,16 +1127,20 @@ def build_reference(b: ParsedBuilding) -> dict[str, Any]:
                     "App. C canonical build-ups."
                 ),
                 "slab_on_grade_build_up": (
-                    "ISO 13370:2017 reduced annual-harmonic slab ground model "
-                    "(clause 9.3.2 floor transmittance, Annex C periodic "
-                    "conductance and equivalent Kusuda depth).  R_total = "
+                    "Differential Python transcription of the ISO 13370:2017 "
+                    "reduced annual-harmonic slab ground model (clause 9.3.2 "
+                    "floor transmittance, Annex C periodic conductance and "
+                    "equivalent Kusuda depth) mirroring "
+                    "hares-physics::ground::iso13370_slab_ground (not an "
+                    "independent oracle; external ISO/TR 52019-2:2017 Annex F "
+                    "worked-example anchors live in "
+                    "crates/hares-physics/tests/ground_slab.rs).  R_total = "
                     "R_fictitious + R_floor + 0.17 m^2*K/W, with R_fictitious "
                     "the massless soil resistance outside the concrete "
                     "capacitor.  Concrete thermal mass = 2400 kg/m³ × "
                     "880 J/(kg·K) × thickness per ASHRAE HoF 2021 Ch. 33 "
                     "Table 1.  Exterior film = 0.0 (ground is a "
-                    "fixed-temperature node).  Matches "
-                    "hares-physics::ground::iso13370_slab_ground."
+                    "fixed-temperature node)."
                 ),
                 "same_zone_zero_flux_cut": (
                     "EnergyPlus Adiabatic surfaces (Outside Boundary Condition "
