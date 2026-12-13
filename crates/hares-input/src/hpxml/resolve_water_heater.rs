@@ -1663,6 +1663,8 @@ mod tests {
                 latitude_deg: None,
                 longitude_deg: None,
                 utc_offset_h: None,
+                dst_observed: None,
+                dst_window: None,
             },
             // Every HPXML building has its conditioned zone.
             zones: vec![Zone {
@@ -4518,6 +4520,8 @@ mod tests {
                 latitude_deg: None,
                 longitude_deg: None,
                 utc_offset_h: None,
+                dst_observed: None,
+                dst_window: None,
             },
             zones: vec![
                 Zone {

@@ -121,8 +121,8 @@ pub use unavailable_periods::{
     check_schedule_flag_columns, row_zeroed_by, rows_zeroed_by_kind, unavailable_period_flags,
 };
 pub use weather::{
-    DataPeriod, FirstHour, RecordLabel, RecordStamp, WeatherAddressing, WeatherField, WeatherMeta,
-    WeatherTimeSeries, WeatherYear,
+    DataPeriod, FirstHour, RecordLabel, RecordStamp, WeatherAddressing, WeatherDstDates,
+    WeatherField, WeatherMeta, WeatherTimeSeries, WeatherYear,
 };
 pub use weather::{
     WeatherFormat, detect_weather_format, parse_weather, parse_weather_with_elevation,

@@ -1390,6 +1390,8 @@ mod tests {
                 latitude_deg: Some(39.74),
                 longitude_deg: Some(-104.87),
                 utc_offset_h: None,
+                dst_observed: None,
+                dst_window: None,
             },
             zones: vec![],
             boundaries: vec![],

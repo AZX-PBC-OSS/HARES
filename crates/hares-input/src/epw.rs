@@ -16,11 +16,13 @@ use chrono::NaiveDate;
 use hares_physics::constants::{
     CELSIUS_TO_KELVIN as KELVIN_OFFSET_C, HOURS_PER_YEAR, STEFAN_BOLTZMANN,
 };
+use hares_types::DstWindow;
 use hares_types::parse_trimmed_f64;
 use tracing::{debug, warn};
 
 use crate::weather::{
-    DataPeriod, RecordLabel, RecordStamp, WeatherError, WeatherMeta, WeatherTimeSeries,
+    DataPeriod, RecordLabel, RecordStamp, WeatherDstDates, WeatherError, WeatherMeta,
+    WeatherTimeSeries,
 };
 
 const EXPECTED_RECORDS_STANDARD: usize = 8760;
@@ -170,14 +172,16 @@ pub(crate) fn parse_epw_str(contents: &str) -> Result<WeatherTimeSeries, Weather
     let design_conditions = parse_design_conditions(design_conditions_line);
     let _ = typical_extreme_line;
 
-    // Parse the HOLIDAYS/DAYLIGHT SAVINGS header to extract field A1
-    // (Leap Year Observed) in order to gate Feb 29 data processing.
-    // EnergyPlus stores this in `WFAllowsLeapYears` (WeatherManager.cc:7889).
-    let wf_allows_leap_years = parse_holidays_daylight_header(holidays_daylight_line)?;
+    // Parse the HOLIDAYS/DAYLIGHT SAVINGS header: field A1 (Leap Year
+    // Observed) gates Feb 29 processing, and fields A2/A3 carry the daylight
+    // saving window a home without explicit HPXML dates falls back to.
+    // EnergyPlus stores A1 in `WFAllowsLeapYears` (WeatherManager.cc:7889).
+    let (wf_allows_leap_years, dst_dates) = parse_holidays_daylight_header(holidays_daylight_line)?;
     let _ = comments_1_line;
     let _ = comments_2_line;
 
     let mut meta = parse_location_header(location_line)?;
+    meta.dst_dates = dst_dates;
     let (records_per_hour, data_period) = parse_data_period(data_period_line)?;
     // A sub-hourly file (N records per hour) is read in order at its own
     // interval: source step 3600/N. Every record's stamp labels its
@@ -564,6 +568,7 @@ fn parse_location_header(line: &str) -> Result<WeatherMeta, WeatherError> {
         data_period: crate::weather::DataPeriod::complete_year(),
         has_embedded_location: true,
         station_wmo,
+        dst_dates: WeatherDstDates::Absent,
     })
 }
 
@@ -602,15 +607,24 @@ pub(crate) fn read_first_line(path: &Path) -> Result<String, WeatherError> {
 
 /// Parse the EPW HOLIDAYS/DAYLIGHT SAVINGS header (line 5).
 ///
-/// Extracts field A1 (`Leap Year Observed`) which controls whether Feb 29
-/// weather data should be honoured. EnergyPlus stores this in
-/// `WFAllowsLeapYears` (WeatherManager.cc:7889) and uses it to gate
-/// Feb 29 processing at WeatherManager.cc:2816-2827.
+/// Returns field A1 (`Leap Year Observed`) and the daylight saving window
+/// fields A2 and A3 declare. A1 controls whether Feb 29 weather data should be
+/// honoured: EnergyPlus stores it in `WFAllowsLeapYears`
+/// (WeatherManager.cc:7889) and uses it to gate Feb 29 processing at
+/// WeatherManager.cc:2816-2827. EPW Data Dictionary values for A1 are "Yes"
+/// or "No".
 ///
-/// EPW Data Dictionary values for field A1 are "Yes" or "No".
-/// Returns `Ok(true)` for "Yes", `Ok(false)` for "No".
-/// Returns an error if the header is malformed or the value is unrecognised.
-fn parse_holidays_daylight_header(line: &str) -> Result<bool, WeatherError> {
+/// The A2/A3 window is numeric `month/day` in the common case; a named rule
+/// (for example `2nd Sunday in March`) is kept as [`WeatherDstDates::Unsupported`]
+/// rather than rejected here, so a run whose HPXML declares its own dates is
+/// unaffected. A pair that looks numeric but does not form a valid calendar
+/// window fails closed, since it names no window HARES could apply.
+///
+/// # Errors
+///
+/// [`WeatherError::Parse`] when the header is malformed, A1 is unrecognised,
+/// or a numeric A2/A3 pair is not a valid calendar window.
+fn parse_holidays_daylight_header(line: &str) -> Result<(bool, WeatherDstDates), WeatherError> {
     let mut fields = line.split(',');
     let header_name = fields
         .next()
@@ -625,13 +639,74 @@ fn parse_holidays_daylight_header(line: &str) -> Result<bool, WeatherError> {
             "HOLIDAYS/DAYLIGHT SAVINGS header missing field A1 (Leap Year Observed)".to_string(),
         )
     })?;
-    match a1.trim() {
-        "Yes" => Ok(true),
-        "No" => Ok(false),
-        unrecognised => Err(WeatherError::Parse(format!(
-            "HOLIDAYS/DAYLIGHT SAVINGS field A1 must be 'Yes' or 'No', got `{unrecognised}`"
-        ))),
+    let wf_allows_leap_years = match a1.trim() {
+        "Yes" => true,
+        "No" => false,
+        unrecognised => {
+            return Err(WeatherError::Parse(format!(
+                "HOLIDAYS/DAYLIGHT SAVINGS field A1 must be 'Yes' or 'No', got `{unrecognised}`"
+            )));
+        }
+    };
+    // Fields A2 and A3 are the daylight saving start and end. A header that
+    // stops after A1, or carries `0` for both, declares no daylight saving.
+    let dst_start = fields.next().unwrap_or("").trim();
+    let dst_end = fields.next().unwrap_or("").trim();
+    Ok((
+        wf_allows_leap_years,
+        parse_epw_dst_dates(dst_start, dst_end)?,
+    ))
+}
+
+/// Resolve the EPW HOLIDAYS/DAYLIGHT SAVINGS A2/A3 fields to a typed window.
+///
+/// An absent header tail or `0,0` is [`WeatherDstDates::Absent`]. A numeric
+/// `month/day` pair is validated against the non-leap calendar and returned as
+/// [`WeatherDstDates::Fixed`]; a pair that does not form a valid window fails
+/// closed. Any non-numeric form (a named rule such as `2nd Sunday in March`, or
+/// a malformed pair) is kept as text in [`WeatherDstDates::Unsupported`].
+fn parse_epw_dst_dates(start: &str, end: &str) -> Result<WeatherDstDates, WeatherError> {
+    let is_absent = |raw: &str| raw.is_empty() || raw == "0";
+    if is_absent(start) && is_absent(end) {
+        return Ok(WeatherDstDates::Absent);
     }
+    let is_numeric_month_day = |raw: &str| {
+        raw.split_once('/').is_some_and(|(month, day)| {
+            month.trim().parse::<f64>().is_ok() && day.trim().parse::<f64>().is_ok()
+        })
+    };
+    if !is_numeric_month_day(start) || !is_numeric_month_day(end) {
+        return Ok(WeatherDstDates::Unsupported(format!("{start}, {end}")));
+    }
+    let parse_month_day = |raw: &str, field: &str| -> Result<(u8, u8), WeatherError> {
+        let (month, day) = raw.split_once('/').ok_or_else(|| {
+            WeatherError::Parse(format!(
+                "HOLIDAYS/DAYLIGHT SAVINGS daylight saving {field} `{raw}` is not a month/day date"
+            ))
+        })?;
+        let month = month.trim().parse::<u8>().map_err(|_| {
+            WeatherError::Parse(format!(
+                "HOLIDAYS/DAYLIGHT SAVINGS daylight saving {field} month `{}` is not a number",
+                month.trim()
+            ))
+        })?;
+        let day = day.trim().parse::<u8>().map_err(|_| {
+            WeatherError::Parse(format!(
+                "HOLIDAYS/DAYLIGHT SAVINGS daylight saving {field} day `{}` is not a number",
+                day.trim()
+            ))
+        })?;
+        Ok((month, day))
+    };
+    let (begin_month, begin_day) = parse_month_day(start, "start")?;
+    let (end_month, end_day) = parse_month_day(end, "end")?;
+    let window = DstWindow::new(begin_month, begin_day, end_month, end_day).map_err(|reason| {
+        WeatherError::Parse(format!(
+            "HOLIDAYS/DAYLIGHT SAVINGS daylight saving dates `{start}`, `{end}` are not a valid \
+             calendar window: {reason}"
+        ))
+    })?;
+    Ok(WeatherDstDates::Fixed(window))
 }
 
 /// Parse the EPW DATA PERIODS header (line 8): the records per hour and
@@ -1459,10 +1534,11 @@ mod tests {
     use super::{
         DOE2_GROUND_DAYS_PER_YEAR, DOE2_GROUND_DIFFUSIVITY, DOE2_GROUND_HOURS_PER_YEAR,
         DOE2_GROUND_PHASE_OFFSET_RAD, DOE2_GROUND_REFERENCE_DEPTH_M, DOE2_MID_MONTH_DAYS,
-        STEFAN_BOLTZMANN, SkyTempModel, WeatherError, berdahl_martin_sky_emissivity,
-        brunt_sky_emissivity, clark_allen_sky_temp_c, compute_sky_temp_c, doe2_ground_temp_monthly,
-        idso_sky_emissivity, monthly_day_counts, parse_design_conditions, parse_epw, parse_epw_str,
-        sky_temp_from_emissivity, walton_cloud_correction,
+        DstWindow, STEFAN_BOLTZMANN, SkyTempModel, WeatherDstDates, WeatherError,
+        berdahl_martin_sky_emissivity, brunt_sky_emissivity, clark_allen_sky_temp_c,
+        compute_sky_temp_c, doe2_ground_temp_monthly, idso_sky_emissivity, monthly_day_counts,
+        parse_design_conditions, parse_epw, parse_epw_str, sky_temp_from_emissivity,
+        walton_cloud_correction,
     };
 
     /// Writes the EPW into a directory removed when the returned `TempDir`
@@ -2823,8 +2899,8 @@ mod tests {
 
     #[test]
     fn parse_holidays_daylight_header_yes_with_dst_dates() {
-        // Real EPW files may include DST fields after A1; the parser should
-        // correctly extract just the first value field (A1).
+        // Real EPW files may include DST fields after A1; the parser reads them
+        // as a validated fixed-date window rather than discarding them.
         let epw = build_synthetic_epw_with_holidays(
             8760,
             "HOLIDAYS/DAYLIGHT SAVINGS,Yes,3/8,11/1",
@@ -2832,6 +2908,66 @@ mod tests {
         );
         let parsed = parse_epw_str(&epw).expect("header with DST dates should parse");
         assert!(parsed.meta.wf_allows_leap_years);
+        assert_eq!(
+            parsed.meta.dst_dates,
+            WeatherDstDates::Fixed(DstWindow::new(3, 8, 11, 1).expect("a valid window"))
+        );
+    }
+
+    #[test]
+    fn parse_holidays_daylight_header_zero_dates_are_absent() {
+        let epw = build_synthetic_epw_with_holidays(
+            8760,
+            "HOLIDAYS/DAYLIGHT SAVINGS,Yes,0,0,0",
+            |_, _| {},
+        );
+        let parsed = parse_epw_str(&epw).expect("a header without DST dates should parse");
+        assert_eq!(parsed.meta.dst_dates, WeatherDstDates::Absent);
+    }
+
+    #[test]
+    fn parse_holidays_daylight_header_named_rule_is_unsupported() {
+        let epw = build_synthetic_epw_with_holidays(
+            8760,
+            "HOLIDAYS/DAYLIGHT SAVINGS,Yes,2nd Sunday in March,1st Sunday in November",
+            |_, _| {},
+        );
+        let parsed = parse_epw_str(&epw).expect("a named DST rule is kept, not rejected");
+        assert_eq!(
+            parsed.meta.dst_dates,
+            WeatherDstDates::Unsupported("2nd Sunday in March, 1st Sunday in November".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_holidays_daylight_header_non_numeric_month_day_rule_is_unsupported() {
+        let epw = build_synthetic_epw_with_holidays(
+            8760,
+            "HOLIDAYS/DAYLIGHT SAVINGS,Yes,March/12,November/5",
+            |_, _| {},
+        );
+        let parsed = parse_epw_str(&epw).expect("a non-numeric rule is kept, not rejected");
+        assert_eq!(
+            parsed.meta.dst_dates,
+            WeatherDstDates::Unsupported("March/12, November/5".to_string())
+        );
+    }
+
+    #[test]
+    fn parse_holidays_daylight_header_invalid_numeric_dates_fail_closed() {
+        // 2/29 is not a recurring annual boundary, so a numeric pair that is
+        // not a valid non-leap calendar window fails the parse rather than
+        // silently yielding a window HARES would apply.
+        let epw = build_synthetic_epw_with_holidays(
+            8760,
+            "HOLIDAYS/DAYLIGHT SAVINGS,Yes,3/12,2/29",
+            |_, _| {},
+        );
+        let err = parse_epw_str(&epw).expect_err("an invalid numeric window should fail");
+        assert!(
+            err.to_string().contains("2/29"),
+            "the error names the offending date: {err}"
+        );
     }
 
     #[test]

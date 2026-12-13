@@ -17,7 +17,7 @@ use crate::epw::{
     SkyTempModel, compute_sky_temp_c, doe2_ground_temp_from_monthly_avg, doe2_ground_temp_monthly,
     interpolate_ground_temp_c,
 };
-use crate::weather::{RecordLabel, WeatherError, WeatherMeta, WeatherTimeSeries};
+use crate::weather::{RecordLabel, WeatherDstDates, WeatherError, WeatherMeta, WeatherTimeSeries};
 
 /// Valid PSM3 timestep intervals in seconds.
 const VALID_STEP_SECS: [u32; 4] = [300, 900, 1800, 3600];
@@ -141,6 +141,7 @@ fn parse_header_meta(names_line: &str, values_line: &str) -> Result<WeatherMeta,
         data_period: crate::weather::DataPeriod::complete_year(),
         has_embedded_location: true,
         station_wmo: None,
+        dst_dates: WeatherDstDates::Absent,
     })
 }
 
@@ -682,6 +683,7 @@ mod tests {
         assert!((ts.meta.latitude - 39.74).abs() < 1e-6);
         assert!((ts.meta.longitude - (-104.99)).abs() < 1e-6);
         assert_eq!(ts.meta.location, "TestCity");
+        assert_eq!(ts.meta.dst_dates, WeatherDstDates::Absent);
         // PSM3 headers embed location: resolver must honour the file's coords.
         assert!(
             ts.meta.has_embedded_location,

@@ -7,7 +7,8 @@ use hares_input::hpxml::building::XmlNode;
 use hares_input::hpxml::{Boundary, BoundaryType, Site, Window, Zone, ZoneType};
 use hares_input::schedule::ColumnAggregation;
 use hares_input::{
-    ScheduleColumn, ScheduleTimeSeries, ScheduleTimestampOrigin, WeatherMeta, WeatherTimeSeries,
+    ScheduleColumn, ScheduleTimeSeries, ScheduleTimestampOrigin, WeatherDstDates, WeatherMeta,
+    WeatherTimeSeries,
 };
 
 fn offset_east(seconds: i32) -> FixedOffset {
@@ -39,6 +40,8 @@ fn minimal_building() -> hares_input::Building {
             latitude_deg: Some(40.7128),
             longitude_deg: Some(-74.0060),
             utc_offset_h: None,
+            dst_observed: None,
+            dst_window: None,
         },
         zones: vec![Zone {
             zone_type: ZoneType::Conditioned,
@@ -152,6 +155,7 @@ fn sequential_weather(start_temp_c: f64, rows: usize, timezone_offset_h: f64) ->
             data_period: hares_input::DataPeriod::complete_year(),
             has_embedded_location: true,
             station_wmo: None,
+            dst_dates: WeatherDstDates::Absent,
         },
         design_conditions: None,
         stamps: Vec::new(),

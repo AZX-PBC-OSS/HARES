@@ -921,6 +921,46 @@ pub static DOORS: HpxmlElement = HpxmlElement {
     description: "the <Doors> element the parser reads under its parent",
 };
 
+/// the `<DSTBeginDayOfMonth>` element the parser reads under its parent
+pub static DST_BEGIN_DAY_OF_MONTH: HpxmlElement = HpxmlElement {
+    name: "DSTBeginDayOfMonth",
+    context: "Building/Site/TimeZone/extension",
+    unit: None,
+    description: "the <DSTBeginDayOfMonth> element the parser reads under its parent",
+};
+
+/// the `<DSTBeginMonth>` element the parser reads under its parent
+pub static DST_BEGIN_MONTH: HpxmlElement = HpxmlElement {
+    name: "DSTBeginMonth",
+    context: "Building/Site/TimeZone/extension",
+    unit: None,
+    description: "the <DSTBeginMonth> element the parser reads under its parent",
+};
+
+/// the `<DSTEndDayOfMonth>` element the parser reads under its parent
+pub static DST_END_DAY_OF_MONTH: HpxmlElement = HpxmlElement {
+    name: "DSTEndDayOfMonth",
+    context: "Building/Site/TimeZone/extension",
+    unit: None,
+    description: "the <DSTEndDayOfMonth> element the parser reads under its parent",
+};
+
+/// the `<DSTEndMonth>` element the parser reads under its parent
+pub static DST_END_MONTH: HpxmlElement = HpxmlElement {
+    name: "DSTEndMonth",
+    context: "Building/Site/TimeZone/extension",
+    unit: None,
+    description: "the <DSTEndMonth> element the parser reads under its parent",
+};
+
+/// the `<DSTObserved>` element the parser reads under its parent
+pub static DST_OBSERVED: HpxmlElement = HpxmlElement {
+    name: "DSTObserved",
+    context: "Building/Site/TimeZone",
+    unit: None,
+    description: "the <DSTObserved> element the parser reads under its parent",
+};
+
 /// the `<DuctInsulationRValue>` element the parser reads under its parent
 pub static DUCT_INSULATION_R_VALUE: HpxmlElement = HpxmlElement {
     name: "DuctInsulationRValue",
@@ -3450,6 +3490,11 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &DISTANCE_TO_TOP_OF_WINDOW,
     &DOOR,
     &DOORS,
+    &DST_BEGIN_DAY_OF_MONTH,
+    &DST_BEGIN_MONTH,
+    &DST_END_DAY_OF_MONTH,
+    &DST_END_MONTH,
+    &DST_OBSERVED,
     &DUCT_INSULATION_R_VALUE,
     &DUCT_LEAKAGE,
     &DUCT_LEAKAGE_MEASUREMENT,

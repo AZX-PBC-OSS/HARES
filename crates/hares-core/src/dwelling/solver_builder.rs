@@ -2283,6 +2283,8 @@ mod tests {
                 latitude_deg: None,
                 longitude_deg: None,
                 utc_offset_h: None,
+                dst_observed: None,
+                dst_window: None,
             },
             zones,
             boundaries: vec![],
@@ -3706,6 +3708,8 @@ mod tests {
                 latitude_deg: None,
                 longitude_deg: None,
                 utc_offset_h: None,
+                dst_observed: None,
+                dst_window: None,
             },
             zones: vec![Zone {
                 zone_type: ZoneType::Conditioned,
@@ -3936,6 +3940,8 @@ mod tests {
                 latitude_deg: None,
                 longitude_deg: None,
                 utc_offset_h: None,
+                dst_observed: None,
+                dst_window: None,
             },
             zones: vec![Zone {
                 zone_type: ZoneType::Conditioned,
@@ -4177,6 +4183,8 @@ mod tests {
                 latitude_deg: None,
                 longitude_deg: None,
                 utc_offset_h: None,
+                dst_observed: None,
+                dst_window: None,
             },
             zones: vec![
                 Zone {
@@ -4514,6 +4522,8 @@ occupancy = 1.0
                 latitude_deg: None,
                 longitude_deg: None,
                 utc_offset_h: None,
+                dst_observed: None,
+                dst_window: None,
             },
             zones: vec![Zone {
                 zone_type: ZoneType::Conditioned,
@@ -4826,6 +4836,8 @@ occupancy = 1.0
                 latitude_deg: None,
                 longitude_deg: None,
                 utc_offset_h: None,
+                dst_observed: None,
+                dst_window: None,
             },
             zones: vec![Zone {
                 zone_type: ZoneType::Conditioned,
@@ -5116,6 +5128,8 @@ occupancy = 1.0
                 latitude_deg: None,
                 longitude_deg: None,
                 utc_offset_h: None,
+                dst_observed: None,
+                dst_window: None,
             },
             zones: vec![Zone {
                 zone_type: ZoneType::Conditioned,
@@ -5395,6 +5409,8 @@ occupancy = 1.0
                 latitude_deg: None,
                 longitude_deg: None,
                 utc_offset_h: None,
+                dst_observed: None,
+                dst_window: None,
             },
             zones: vec![Zone {
                 zone_type: ZoneType::Conditioned,

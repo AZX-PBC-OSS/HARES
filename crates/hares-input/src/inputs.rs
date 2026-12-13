@@ -18,7 +18,7 @@ use crate::hpxml::Building;
 use crate::input::{InputRecord, InputRecordSource};
 use crate::schedule::ScheduleTimeSeries;
 use crate::schedule_resolve::{DEFAULT_SCHEDULES_CSV, DefaultProfiles};
-use crate::weather::{WeatherFormat, WeatherMeta, WeatherTimeSeries};
+use crate::weather::{WeatherDstDates, WeatherFormat, WeatherMeta, WeatherTimeSeries};
 use hares_physics::zip::{ZipOverride, validate_zip_load};
 use hares_types::HaresError;
 use serde::{Deserialize, Serialize};
@@ -782,6 +782,7 @@ fn weather_meta_from_lines(
             data_period: crate::weather::DataPeriod::complete_year(),
             has_embedded_location: false,
             station_wmo: None,
+            dst_dates: WeatherDstDates::Absent,
         }),
     }
     .map_err(|err| HaresError::Io(format!("weather header read failed: {err}")))

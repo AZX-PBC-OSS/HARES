@@ -31,6 +31,13 @@ pub(crate) const COLUMN_TO_PROFILE: &[(&str, &str)] = &[
     ("hot_water_fixtures", "Water Heating"),
 ];
 
+/// Seconds in the generated table's 365-day calendar.
+const GENERATED_YEAR_SECS: u64 = 365 * 86_400;
+
+/// Extra table time past the run's end, covering the `+1 h` a fixed-date
+/// daylight saving rule shifts the run's final civil step onto.
+const DST_TAIL_SECS: u64 = 3_600;
+
 /// Generate a complete schedule from the default profiles.
 ///
 /// Columns are generated in the same order and with the same names as a standard
@@ -53,7 +60,10 @@ pub(crate) const COLUMN_TO_PROFILE: &[(&str, &str)] = &[
 /// weekday pattern, Feb 29 skipped) and runs to the run's end: the start's
 /// ordinal plus `duration`. A run starting mid-year reads the profile
 /// generated for its own calendar dates, never a rotated copy anchored at
-/// the run start.
+/// the run start. One extra hour past the run's end covers the `+1 h` a
+/// fixed-date daylight saving rule shifts the run's final civil step onto,
+/// so that step never wraps its final hour back to January; the tail is
+/// capped at the generated calendar's 365-day end.
 pub fn generate_default_schedule(
     start: DateTime<FixedOffset>,
     duration: Duration,
@@ -85,7 +95,14 @@ pub fn generate_default_schedule(
             duration.num_seconds()
         ))
     })?;
-    let n_steps = ((start_offset_secs + duration_secs).div_ceil(step_secs)).max(1);
+    // One extra hour past the run's end, so a civil-time read at the run's
+    // final step (a fixed-date daylight saving rule's `+1 h`) addresses a row
+    // inside the table instead of wrapping to January. A run that already
+    // reaches the 365-day calendar's end has no room, so the tail shrinks to
+    // zero there and a run longer than a year keeps its own span.
+    let run_end_secs = start_offset_secs + duration_secs;
+    let tail_secs = DST_TAIL_SECS.min(GENERATED_YEAR_SECS.saturating_sub(run_end_secs));
+    let n_steps = (run_end_secs + tail_secs).div_ceil(step_secs).max(1);
 
     // One real date per 365-day-calendar day of the table: Jan 1 of the
     // start's year on, any Feb 29 skipped, so a row's date is the calendar
@@ -224,15 +241,16 @@ mod tests {
         )
         .expect("the shipped profiles generate the schedule");
 
-        // Jan 1 00:00 through the run's last step: the start's ordinal is
-        // 181 days past Jan 1 plus 7 days of duration, 96 steps a day.
-        assert_eq!(schedule.timestamps.len(), (181 + 7) * 96);
+        // Jan 1 00:00 through the run's last step plus the one-hour DST
+        // tail: the start's ordinal is 181 days past Jan 1 plus 7 days of
+        // duration and 1 h of tail, 96 steps a day.
+        assert_eq!(schedule.timestamps.len(), (181 + 7) * 96 + 4);
         assert_eq!(schedule.timestamps[0], at(2023, 1, 1, 0));
         assert_eq!(schedule.timestamps[181 * 96], start);
         assert_eq!(
             schedule.timestamps[schedule.timestamps.len() - 1],
             utc()
-                .with_ymd_and_hms(2023, 7, 7, 23, 45, 0)
+                .with_ymd_and_hms(2023, 7, 8, 0, 45, 0)
                 .single()
                 .expect("time")
         );
@@ -285,7 +303,9 @@ mod tests {
         )
         .expect("the shipped profiles generate the schedule");
 
-        // doy0(Dec 31) is 364 days past Jan 1, plus 2 days of duration.
+        // doy0(Dec 31) is 364 days past Jan 1, plus 2 days of duration. The
+        // run already reaches past the 365-day calendar's end, so the DST
+        // tail adds nothing.
         assert_eq!(schedule.timestamps.len(), (364 + 2) * 96);
         assert_eq!(schedule.timestamps[364 * 96], at(2023, 12, 31, 0));
         assert_eq!(schedule.timestamps[365 * 96], at(2024, 1, 1, 0));
@@ -295,6 +315,50 @@ mod tests {
                 .with_ymd_and_hms(2024, 1, 1, 23, 45, 0)
                 .single()
                 .expect("time")
+        );
+    }
+
+    /// A partial-year run's table carries one extra hour past the run's end,
+    /// so a fixed-date daylight saving rule's `+1 h` shift of the run's final
+    /// civil step still lands on a row of the table instead of wrapping to
+    /// January.
+    #[test]
+    fn generated_schedule_adds_a_one_hour_tail_to_a_partial_year_run() {
+        let start = at(2023, 6, 1, 0);
+        let schedule = generate_default_schedule(
+            start,
+            Duration::hours(24 * 30),
+            Duration::seconds(3600),
+            &shipped_profiles(),
+        )
+        .expect("the shipped profiles generate the schedule");
+
+        // June 1 is 151 days past Jan 1; the 30-day run ends July 1 00:00, and
+        // the tail's hour is the final row's interval [00:00, 01:00).
+        assert_eq!(schedule.timestamps.len(), 181 * 24 + 1);
+        assert_eq!(
+            schedule.timestamps[schedule.timestamps.len() - 1],
+            at(2023, 7, 1, 0)
+        );
+    }
+
+    /// A full-year run already ends at the generated calendar's 365-day end,
+    /// so the DST tail adds nothing and the table stays 365 days long.
+    #[test]
+    fn generated_schedule_full_year_is_capped_at_365_days() {
+        let start = at(2023, 1, 1, 0);
+        let schedule = generate_default_schedule(
+            start,
+            Duration::hours(24 * 365),
+            Duration::seconds(3600),
+            &shipped_profiles(),
+        )
+        .expect("the shipped profiles generate the schedule");
+
+        assert_eq!(schedule.timestamps.len(), 365 * 24);
+        assert_eq!(
+            schedule.timestamps[schedule.timestamps.len() - 1],
+            at(2023, 12, 31, 23)
         );
     }
 }

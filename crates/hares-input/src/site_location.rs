@@ -46,8 +46,8 @@ use std::sync::OnceLock;
 
 use chrono::{NaiveDate, Offset, TimeZone};
 
-use crate::WeatherMeta;
 use crate::hpxml::Site;
+use crate::{WeatherDstDates, WeatherMeta};
 
 /// Process-wide [`tzf_rs::EmbeddedFinder`]. The embedded finder queries the
 /// bundled dataset in place instead of decoding polygons onto the heap, so
@@ -297,6 +297,7 @@ impl SiteLocation {
             data_period: crate::weather::DataPeriod::complete_year(),
             has_embedded_location: false,
             station_wmo: None,
+            dst_dates: WeatherDstDates::Absent,
         };
         resolve_site_location(site, &weather, &SiteLocationOverride::default())
     }
@@ -673,6 +674,8 @@ mod tests {
             latitude_deg: lat,
             longitude_deg: lon,
             utc_offset_h: tz,
+            dst_observed: None,
+            dst_window: None,
         }
     }
 
@@ -690,6 +693,7 @@ mod tests {
             data_period: crate::weather::DataPeriod::complete_year(),
             has_embedded_location: true,
             station_wmo: None,
+            dst_dates: WeatherDstDates::Absent,
         }
     }
 

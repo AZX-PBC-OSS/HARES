@@ -19,7 +19,7 @@ use hares_core::{EnvironmentInitOptions, EnvironmentManager};
 use hares_input::{
     ColumnAggregation, DataPeriod, FirstHour, NaturalVentilation, ParsedWeather, RecordLabel,
     ScheduleColumn, ScheduleTimeSeries, ScheduleTimestampOrigin, UnavailableKind,
-    UnavailablePeriod, WeatherInput, WeatherMeta, WeatherTimeSeries, WeatherYear,
+    UnavailablePeriod, WeatherDstDates, WeatherInput, WeatherMeta, WeatherTimeSeries, WeatherYear,
     parse_schedule_csv,
 };
 use hares_types::UnavailablePeriodState;
@@ -276,6 +276,7 @@ fn minute_weather() -> WeatherTimeSeries {
             data_period: DataPeriod::complete_year(),
             has_embedded_location: true,
             station_wmo: None,
+            dst_dates: WeatherDstDates::Absent,
         },
         design_conditions: None,
         stamps: Vec::new(),

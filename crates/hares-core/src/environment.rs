@@ -2900,6 +2900,7 @@ pub fn resample_weather(
 mod tests {
     use super::*;
     use chrono::{DateTime, FixedOffset, TimeZone};
+    use hares_input::WeatherDstDates;
     use hares_input::WeatherYear;
     use hares_input::hpxml::building::XmlNode;
     use hares_input::hpxml::{Boundary, BoundaryType, Site, Window, Zone, ZoneType};
@@ -3532,6 +3533,7 @@ mod tests {
                 data_period: hares_input::DataPeriod::complete_year(),
                 has_embedded_location: true,
                 station_wmo: None,
+                dst_dates: WeatherDstDates::Absent,
             },
             design_conditions: None,
             stamps: Vec::new(),
@@ -3646,6 +3648,8 @@ mod tests {
                 latitude_deg: Some(40.0),
                 longitude_deg: Some(0.0),
                 utc_offset_h: None,
+                dst_observed: None,
+                dst_window: None,
             },
             zones: vec![Zone {
                 zone_type: ZoneType::Conditioned,
@@ -5207,6 +5211,7 @@ mod tests {
                 data_period: hares_input::DataPeriod::complete_year(),
                 has_embedded_location: true,
                 station_wmo: None,
+                dst_dates: WeatherDstDates::Absent,
             },
             design_conditions: None,
             stamps: Vec::new(),
@@ -6232,6 +6237,7 @@ mod tests {
                 data_period: hares_input::DataPeriod::complete_year(),
                 has_embedded_location: true,
                 station_wmo: None,
+                dst_dates: WeatherDstDates::Absent,
             },
             design_conditions: None,
             stamps: Vec::new(),
@@ -6298,6 +6304,7 @@ mod tests {
                 data_period: hares_input::DataPeriod::complete_year(),
                 has_embedded_location: true,
                 station_wmo: None,
+                dst_dates: WeatherDstDates::Absent,
             },
             design_conditions: None,
             stamps: Vec::new(),
@@ -6376,6 +6383,7 @@ mod tests {
                 data_period: hares_input::DataPeriod::complete_year(),
                 has_embedded_location: true,
                 station_wmo: None,
+                dst_dates: WeatherDstDates::Absent,
             },
             design_conditions: None,
             stamps: Vec::new(),
@@ -6457,6 +6465,7 @@ mod tests {
                     data_period: hares_input::DataPeriod::complete_year(),
                     has_embedded_location: true,
                     station_wmo: None,
+                    dst_dates: WeatherDstDates::Absent,
                 },
                 design_conditions: None,
                 stamps: Vec::new(),

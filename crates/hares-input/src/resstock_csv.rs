@@ -36,7 +36,7 @@ use crate::epw::{
     SkyTempModel, compute_sky_temp_c, doe2_ground_temp_from_monthly_avg, interpolate_ground_temp_c,
     monthly_average_dry_bulb,
 };
-use crate::weather::{RecordLabel, WeatherError, WeatherMeta, WeatherTimeSeries};
+use crate::weather::{RecordLabel, WeatherDstDates, WeatherError, WeatherMeta, WeatherTimeSeries};
 
 /// ISA standard atmosphere: pressure [kPa] at a given elevation [m].
 ///
@@ -341,6 +341,7 @@ pub fn parse_resstock_csv_str(
         data_period: crate::weather::DataPeriod::complete_year(),
         has_embedded_location: false,
         station_wmo: None,
+        dst_dates: WeatherDstDates::Absent,
     };
 
     Ok(WeatherTimeSeries {
@@ -514,6 +515,7 @@ mod tests {
         assert_eq!(result.len(), 8760);
         assert_eq!(result.meta.source_step_secs, 3600);
         assert_eq!(result.meta.elevation_m, 0.0);
+        assert_eq!(result.meta.dst_dates, WeatherDstDates::Absent);
 
         // ResStock CSV carries no embedded location; the resolver must treat
         // its lat/lon/timezone as caller-supplied, not file-authoritative.

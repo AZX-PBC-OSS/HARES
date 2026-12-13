@@ -10,7 +10,7 @@ use quick_xml::events::BytesStart;
 use quick_xml::events::Event;
 use quick_xml::events::attributes::AttrError;
 
-use hares_types::{Warning, normalize_ascii, parse_trimmed_f64};
+use hares_types::{DstWindow, Warning, normalize_ascii, parse_trimmed_f64};
 
 use hares_physics::check_specific_heat_plausible;
 use hares_physics::infiltration::{NATURAL_TO_50PA_EXPONENT, ach_nat_to_ach50};
@@ -57,12 +57,24 @@ pub struct Site {
     pub shielding_of_home: Option<ShieldingOfHome>,
     pub latitude_deg: Option<f64>,
     pub longitude_deg: Option<f64>,
-    /// HPXML `<Site>/<TimeZone>/<UTCOffset>` — the site's offset from UTC in
-    /// **Standard Time** (no DST), e.g. `-5.0` for US Eastern. Optional in the
-    /// HPXML schema; `None` when the element is absent, in which case the
-    /// site-location resolver derives the offset from the weather file or
-    /// longitude. See HPXML Data Dictionary `Building/Site/TimeZone/UTCOffset`.
+    /// HPXML `<Building/Site/TimeZone>/<UTCOffset>` (canonical, with the
+    /// `BuildingSummary/Site/TimeZone` copy as fallback): the site's offset
+    /// from UTC in **Standard Time** (no DST), e.g. `-5.0` for US Eastern.
+    /// Optional in the HPXML schema; `None` when the element is absent, in
+    /// which case the site-location resolver derives the offset from the
+    /// weather file or longitude. See HPXML Data Dictionary
+    /// `Building/Site/TimeZone/UTCOffset`.
     pub utc_offset_h: Option<f64>,
+    /// HPXML `<Building/Site/TimeZone>/<DSTObserved>`: `Some(true)` when the
+    /// site observes daylight saving, `Some(false)` when it does not, `None`
+    /// when the element is absent. A run resolves a daylight saving rule from
+    /// it (an explicit window, or the weather-file/US fallback).
+    pub dst_observed: Option<bool>,
+    /// The explicit `DST{Begin,End}{Month,DayOfMonth}` window under
+    /// `<TimeZone>/<extension>`, present only when `<DSTObserved>true</DSTObserved>`
+    /// declares all four dates. `None` when the dates are absent (the
+    /// weather-file/US fallback applies) or daylight saving is not observed.
+    pub dst_window: Option<DstWindow>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -817,11 +829,13 @@ pub fn parse_building(xml: &str) -> Result<Building, HpxmlError> {
 }
 
 /// Extracts one HPXML document's `Building/BuildingDetails/BuildingSummary/Site`:
-/// the elevation, the site type, the shielding, the latitude, the longitude
-/// and the `TimeZone/UTCOffset`, with the document-level fallbacks the
-/// element's fields read. `parse_building_from_node` runs it as part of the
-/// building parse, and `read_site` runs it alone, so both read the site the
-/// same way.
+/// the elevation, the site type, the shielding, the latitude, the longitude,
+/// the `TimeZone/UTCOffset` (canonical at `Building/Site/TimeZone`, with the
+/// BuildingSummary copy as fallback), and the daylight saving declaration
+/// (`DSTObserved` and its explicit window dates), with the document-level
+/// fallbacks the element's fields read. `parse_building_from_node` runs it as
+/// part of the building parse, and `read_site` runs it alone, so both read the
+/// site the same way.
 fn extract_site(root: &XmlNode) -> Result<Site, HpxmlError> {
     let details = root
         .path(&[&BUILDING, &BUILDING_DETAILS])
@@ -867,16 +881,31 @@ fn extract_site(root: &XmlNode) -> Result<Site, HpxmlError> {
     let longitude_fallback = find_descendant_f64(root, &LONGITUDE, ValueKind::Raw)?;
     let longitude_deg = longitude_primary.or(longitude_fallback);
 
-    // HPXML Site/TimeZone/UTCOffset — standard-time offset from UTC (no DST).
-    // Optional; the site-location resolver falls back to the weather file's
-    // timezone or a longitude-derived estimate when this is absent.
-    let utc_offset_primary = site_node
-        .child(&TIME_ZONE)
+    // HPXML Building/Site/TimeZone is the canonical location (ResStock and
+    // OpenStudio-HPXML place it as a direct child of Building/Site); the
+    // BuildingSummary/Site/TimeZone copy is the fallback for older synthetic
+    // documents. Both carry the standard-time UTCOffset and the DST
+    // declaration.
+    let tz_node = root
+        .path(&[&BUILDING, &SITE, &TIME_ZONE])
+        .or_else(|| site_node.child(&TIME_ZONE));
+    let utc_offset_primary = tz_node
         .and_then(|tz| tz.child(&UTC_OFFSET))
         .map(XmlNode::text_as_f64)
         .transpose()?;
     let utc_offset_fallback = find_descendant_f64(root, &UTC_OFFSET, ValueKind::Raw)?;
     let utc_offset_h = utc_offset_primary.or(utc_offset_fallback);
+
+    // <DSTObserved> is a direct child of TimeZone; the explicit window dates
+    // live under its <extension>. A malformed boolean fails the parse.
+    let dst_observed = tz_node
+        .and_then(|tz| tz.child(&DST_OBSERVED))
+        .map(|n| xs_boolean(n, "Building/Site/TimeZone/DSTObserved", "Site", "site"))
+        .transpose()?;
+    let dst_window = match dst_observed {
+        Some(true) => parse_dst_window(tz_node)?,
+        _ => None,
+    };
 
     Ok(Site {
         elevation_m,
@@ -885,12 +914,72 @@ fn extract_site(root: &XmlNode) -> Result<Site, HpxmlError> {
         latitude_deg,
         longitude_deg,
         utc_offset_h,
+        dst_observed,
+        dst_window,
     })
 }
 
+/// The explicit daylight saving window under a `<TimeZone>`'s `<extension>`,
+/// or `None` when no date is declared.
+///
+/// When `<DSTObserved>` is true, the four `DST{Begin,End}{Month,DayOfMonth}`
+/// dates must be declared together and form a valid non-leap calendar window;
+/// a partial or invalid set fails the parse (matching the HPXML validator's
+/// all-or-nothing rule). A declared date that is not a whole number fails the
+/// parse naming the element and value.
+fn parse_dst_window(tz_node: Option<&XmlNode>) -> Result<Option<DstWindow>, HpxmlError> {
+    let extension = tz_node.and_then(|tz| tz.child(&EXTENSION));
+    let read = |element: &'static HpxmlElement| -> Result<Option<u8>, HpxmlError> {
+        extension
+            .and_then(|ext| ext.child(element))
+            .map(|node| {
+                node.text.trim().parse::<u8>().map_err(|_| {
+                    HpxmlError::Parse(ParseError::from(format!(
+                        "element <{}> must be a whole number, got '{}'",
+                        element.name,
+                        node.text.trim()
+                    )))
+                })
+            })
+            .transpose()
+    };
+    let begin_month = read(&DST_BEGIN_MONTH)?;
+    let begin_day = read(&DST_BEGIN_DAY_OF_MONTH)?;
+    let end_month = read(&DST_END_MONTH)?;
+    let end_day = read(&DST_END_DAY_OF_MONTH)?;
+    match (begin_month, begin_day, end_month, end_day) {
+        (None, None, None, None) => Ok(None),
+        (Some(bm), Some(bd), Some(em), Some(ed)) => {
+            DstWindow::new(bm, bd, em, ed).map(Some).map_err(|reason| {
+                HpxmlError::Parse(ParseError::from(format!(
+                    "Building/Site/TimeZone/extension declares an invalid daylight saving window: \
+                     {reason}"
+                )))
+            })
+        }
+        (bm, bd, em, ed) => {
+            let missing: Vec<&str> = [
+                (bm, DST_BEGIN_MONTH.name),
+                (bd, DST_BEGIN_DAY_OF_MONTH.name),
+                (em, DST_END_MONTH.name),
+                (ed, DST_END_DAY_OF_MONTH.name),
+            ]
+            .into_iter()
+            .filter_map(|(value, name)| value.is_none().then_some(name))
+            .collect();
+            Err(HpxmlError::Parse(ParseError::from(format!(
+                "Building/Site/TimeZone/extension declares a partial daylight saving window: \
+                 missing {}",
+                missing.join(", ")
+            ))))
+        }
+    }
+}
+
 /// Reads one HPXML document's `Site` alone: the elevation, the latitude,
-/// the longitude and the `TimeZone/UTCOffset` the site-location resolution
-/// reads, with no `Building` built. The fleet's alignment pre-pass reads a
+/// the longitude, the `TimeZone/UTCOffset`, and the daylight saving
+/// declaration the site-location resolution and the daylight saving rule
+/// read, with no `Building` built. The fleet's alignment pre-pass reads a
 /// home's site through [`read_site_input`](crate::read_site_input), which
 /// shares this extraction from either a path or in-memory content.
 pub fn read_site(path: &Path) -> Result<Site, HpxmlError> {
@@ -5534,8 +5623,9 @@ fn declared_foundation_zone_ids(details: &XmlNode) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        BoundaryType, DuctLocation, DuctType, HpxmlError, ZoneType, assembly_framing_factor,
-        check_foundation_zone_invariant, parse_building, parse_xml_document,
+        BoundaryType, DstWindow, DuctLocation, DuctType, HpxmlError, ZoneType,
+        assembly_framing_factor, check_foundation_zone_invariant, parse_building,
+        parse_xml_document, read_site_str,
     };
     use crate::hpxml::elements::TEXT;
     use crate::hpxml::xml_helpers::assert_reads_xs_boolean;
@@ -5952,6 +6042,49 @@ mod tests {
         assert!(attic_vol.volume_m3.is_none());
     }
 
+    /// A minimal HPXML document whose `BuildingSummary/Site` carries
+    /// `summary` as its `<TimeZone>` body (an empty string for no TimeZone)
+    /// and whose canonical `Building/Site` carries `canonical` when given.
+    fn site_document(canonical: Option<&str>, summary: &str) -> String {
+        let canonical = canonical
+            .map(|tz| format!("<Site><TimeZone>{tz}</TimeZone></Site>"))
+            .unwrap_or_default();
+        let summary = if summary.is_empty() {
+            "<Site/>".to_string()
+        } else {
+            format!("<Site><TimeZone>{summary}</TimeZone></Site>")
+        };
+        format!(
+            "<HPXML schemaVersion=\"4.0\"><Building>{canonical}<BuildingDetails>\
+             <BuildingSummary>{summary}</BuildingSummary>\
+             </BuildingDetails></Building></HPXML>"
+        )
+    }
+
+    /// A `<TimeZone>` body: the standard-time offset, the optional
+    /// `<DSTObserved>`, and the optional `<extension>` date block.
+    fn time_zone(utc_offset: &str, observed: Option<&str>, dates: &str) -> String {
+        let observed = observed
+            .map(|value| format!("<DSTObserved>{value}</DSTObserved>"))
+            .unwrap_or_default();
+        let extension = if dates.is_empty() {
+            String::new()
+        } else {
+            format!("<extension>{dates}</extension>")
+        };
+        format!("<UTCOffset>{utc_offset}</UTCOffset>{observed}{extension}")
+    }
+
+    /// The four `<extension>` daylight saving date elements.
+    fn dst_dates(begin_month: &str, begin_day: &str, end_month: &str, end_day: &str) -> String {
+        format!(
+            "<DSTBeginMonth>{begin_month}</DSTBeginMonth>\
+             <DSTBeginDayOfMonth>{begin_day}</DSTBeginDayOfMonth>\
+             <DSTEndMonth>{end_month}</DSTEndMonth>\
+             <DSTEndDayOfMonth>{end_day}</DSTEndDayOfMonth>"
+        )
+    }
+
     /// A Site with explicit Latitude, Longitude, and TimeZone/UTCOffset is
     /// parsed into the corresponding `Site` fields. These feed the
     /// site-location resolver and ultimately the solar-position calculation.
@@ -6003,6 +6136,134 @@ mod tests {
         assert_eq!(building.site.latitude_deg, Some(33.52));
         assert_eq!(building.site.longitude_deg, Some(-86.81));
         assert_eq!(building.site.utc_offset_h, Some(-6.0));
+        assert_eq!(building.site.dst_observed, Some(true));
+        assert_eq!(building.site.dst_window, None);
+    }
+
+    /// The canonical `/HPXML/Building/Site/TimeZone` is read when the
+    /// BuildingSummary/Site copy is absent.
+    #[test]
+    fn canonical_building_site_time_zone_is_read() {
+        let xml = site_document(Some(&time_zone("-7.0", Some("true"), "")), "");
+        let site = read_site_str(&xml).expect("the canonical site parses");
+        assert_eq!(site.utc_offset_h, Some(-7.0));
+        assert_eq!(site.dst_observed, Some(true));
+    }
+
+    /// The `BuildingSummary/Site/TimeZone` copy remains the fallback for a
+    /// document that does not carry the canonical path.
+    #[test]
+    fn building_summary_site_time_zone_is_the_fallback() {
+        let xml = site_document(None, &time_zone("-5.0", Some("false"), ""));
+        let site = read_site_str(&xml).expect("the fallback site parses");
+        assert_eq!(site.utc_offset_h, Some(-5.0));
+        assert_eq!(site.dst_observed, Some(false));
+    }
+
+    /// When both paths declare a TimeZone, the canonical one wins.
+    #[test]
+    fn canonical_time_zone_wins_over_building_summary() {
+        let xml = site_document(
+            Some(&time_zone("-7.0", Some("true"), "")),
+            &time_zone("-5.0", Some("false"), ""),
+        );
+        let site = read_site_str(&xml).expect("the site parses");
+        assert_eq!(site.utc_offset_h, Some(-7.0));
+        assert_eq!(site.dst_observed, Some(true));
+    }
+
+    /// `<DSTObserved>true</DSTObserved>` with all four extension dates parses
+    /// the window through `DstWindow::new`.
+    #[test]
+    fn dst_observed_true_with_complete_dates_parses_a_window() {
+        let dates = dst_dates("3", "12", "11", "5");
+        let xml = site_document(Some(&time_zone("-7.0", Some("true"), &dates)), "");
+        let site = read_site_str(&xml).expect("the window parses");
+        assert_eq!(site.dst_observed, Some(true));
+        assert_eq!(site.dst_window, DstWindow::new(3, 12, 11, 5).ok());
+    }
+
+    /// `<DSTObserved>true</DSTObserved>` without any extension date leaves the
+    /// window `None`, so the resolver can fall back to the weather file or the
+    /// US default.
+    #[test]
+    fn dst_observed_true_without_dates_leaves_the_window_none() {
+        let xml = site_document(Some(&time_zone("-7.0", Some("true"), "")), "");
+        let site = read_site_str(&xml).expect("the site parses");
+        assert_eq!(site.dst_observed, Some(true));
+        assert_eq!(site.dst_window, None);
+    }
+
+    /// A partial date quadruple fails closed, naming the missing fields.
+    #[test]
+    fn dst_observed_true_with_partial_dates_fails_closed() {
+        let dates = dst_dates("3", "12", "11", "");
+        let xml = site_document(Some(&time_zone("-7.0", Some("true"), &dates)), "");
+        let err = read_site_str(&xml).expect_err("a partial window must fail the parse");
+        let message = err.to_string();
+        assert!(
+            message.contains("DSTEndDayOfMonth"),
+            "the error names the missing date: {message}"
+        );
+    }
+
+    /// A non-leap-invalid boundary such as February 29 fails closed.
+    #[test]
+    fn dst_observed_true_with_feb29_fails_closed() {
+        let dates = dst_dates("3", "12", "2", "29");
+        let xml = site_document(Some(&time_zone("-7.0", Some("true"), &dates)), "");
+        let err = read_site_str(&xml).expect_err("February 29 must fail the parse");
+        assert!(
+            err.to_string().contains("29"),
+            "the error names the offending date: {err}"
+        );
+    }
+
+    /// A date that is not a whole number fails closed, naming the element.
+    #[test]
+    fn dst_observed_true_with_a_non_numeric_date_fails_closed() {
+        let dates = dst_dates("March", "12", "11", "5");
+        let xml = site_document(Some(&time_zone("-7.0", Some("true"), &dates)), "");
+        let err = read_site_str(&xml).expect_err("a non-numeric date must fail the parse");
+        let message = err.to_string();
+        assert!(
+            message.contains("DSTBeginMonth") && message.contains("March"),
+            "the error names the element and value: {message}"
+        );
+    }
+
+    /// `<DSTObserved>false</DSTObserved>` ignores extension dates without
+    /// validating them, including a stale invalid window.
+    #[test]
+    fn dst_observed_false_ignores_extension_dates() {
+        for dates in [
+            dst_dates("3", "12", "11", "5"),
+            dst_dates("3", "12", "2", "29"),
+        ] {
+            let xml = site_document(Some(&time_zone("-7.0", Some("false"), &dates)), "");
+            let site = read_site_str(&xml).expect("the site parses");
+            assert_eq!(site.dst_observed, Some(false));
+            assert_eq!(site.dst_window, None);
+        }
+    }
+
+    /// An absent `<DSTObserved>` leaves both fields `None`.
+    #[test]
+    fn dst_observed_absent_leaves_both_fields_none() {
+        let xml = site_document(Some(&time_zone("-7.0", None, "")), "");
+        let site = read_site_str(&xml).expect("the site parses");
+        assert_eq!(site.dst_observed, None);
+        assert_eq!(site.dst_window, None);
+    }
+
+    /// `<DSTObserved>` reads as an `xs:boolean` (true/false and 1/0), and a
+    /// malformed value fails closed naming the element path.
+    #[test]
+    fn dst_observed_is_an_xs_boolean() {
+        assert_reads_xs_boolean("Building/Site/TimeZone/DSTObserved", |v| {
+            let xml = site_document(Some(&time_zone("-7.0", Some(v), "")), "");
+            read_site_str(&xml).map(|site| site.dst_observed)
+        });
     }
 
     /// When the Site omits TimeZone/UTCOffset (and lat/lon), those fields parse

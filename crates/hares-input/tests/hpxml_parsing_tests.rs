@@ -30,7 +30,7 @@ use hares_input::hpxml::validation::{
     validate_building_ranges, validate_cross_inputs, validate_epw_time_gaps, validate_hpxml_schema,
     validate_schedule_required_columns,
 };
-use hares_input::weather::{WeatherMeta, WeatherTimeSeries};
+use hares_input::weather::{WeatherDstDates, WeatherMeta, WeatherTimeSeries};
 use hares_input::{ScheduleColumn, ScheduleTimeSeries, ScheduleTimestampOrigin};
 use hares_types::AmbientLocation;
 
@@ -75,6 +75,7 @@ fn empty_weather_meta() -> WeatherMeta {
         data_period: hares_input::DataPeriod::complete_year(),
         has_embedded_location: false,
         station_wmo: None,
+        dst_dates: WeatherDstDates::Absent,
     }
 }
 
