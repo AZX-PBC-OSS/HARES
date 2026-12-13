@@ -251,6 +251,22 @@ fn is_heat_pump_equipment(spec: &EquipmentSpec) -> bool {
         || (name_lower.contains("heat pump") && !name_lower.contains("water"))
 }
 
+/// Returns `true` when the equipment spec name indicates an electric
+/// resistance heating class.
+///
+/// These are the classes whose `eir` is the authoritative efficiency channel:
+/// the resolver reads a direct `eir` ahead of any appliance efficiency, and the
+/// config has no rating to resolve it against. The DX classes instead resolve
+/// `eir` against their rating inside the DX parameter materializer, so their
+/// parameter bag already carries it by autosize time and must not have a
+/// caller-supplied scalar placeholder re-inserted over it.
+fn is_electric_resistance_heating(spec: &EquipmentSpec) -> bool {
+    matches!(
+        spec.name.as_str(),
+        "Electric Furnace" | "Electric Boiler" | "Electric Baseboard"
+    )
+}
+
 /// Carry one field from a caller-supplied typed config into the parameter
 /// bag used for its rebuild. A spec-level override replaces a stale bag
 /// entry; otherwise the bag keeps its existing precedence.
@@ -636,7 +652,15 @@ pub fn autosize_equipment_capacities(
             // The parameter bag normally carries this override from the Python
             // constructor or typed-spec builder. A caller-supplied typed config
             // is also a supported construction path, so retain its override when
-            // the bag does not duplicate it.
+            // the bag does not duplicate it. `eir` is the resistance heater's
+            // direct energy input ratio, which the resolver reads ahead of the
+            // appliance efficiency, so a caller-declared value survives the
+            // capacity rebuild without an efficiency round-trip. It is carried
+            // only for the resistance classes; the DX classes resolve `eir`
+            // against their rating in the DX parameter materializer.
+            if is_electric_resistance_heating(spec) {
+                preserve_typed_config_field(spec, "eir");
+            }
             preserve_typed_config_field(spec, "secondary_pf");
             let electrical_bus_id = spec
                 .typed_config
@@ -2110,6 +2134,175 @@ mod tests {
                 spec.name
             );
         }
+    }
+
+    /// A direct `eir` carried only by a typed, autosized resistance-heating
+    /// spec survives the capacity rebuild rather than being re-derived from the
+    /// appliance-efficiency parameter, so an explicit override is not inverted.
+    #[test]
+    fn autosize_rebuild_preserves_typed_eir() {
+        let declared_eir = 1.15_f64;
+        let spec = |name: &str, data: Value| {
+            let mut params = Map::new();
+            params.insert("autosize_heating".to_string(), json!(true));
+            params.insert("heating_efficiency".to_string(), json!(0.5));
+            EquipmentSpec {
+                name: name.to_string(),
+                instance_name: Some(name.to_string()),
+                fuel_type: FuelType::Electric,
+                parameters: params,
+                zip_params: None,
+                typed_overrides: Map::new(),
+                typed_config: Some(hares_equipment::EquipmentConfig::with_payload(
+                    name.to_string(),
+                    name.to_string(),
+                    hares_equipment::ConfigPayload::Typed {
+                        type_name: name.to_string(),
+                        version: 1,
+                        data,
+                    },
+                )),
+                system_id: None,
+                related_hvac_idref: None,
+                primary_role: None,
+                heating_setpoint_source: None,
+                cooling_setpoint_source: None,
+                electrical_bus_id: None,
+            }
+        };
+        let mut specs = vec![
+            spec(
+                "Electric Furnace",
+                json!({"capacity_w": 10_000.0, "eir": declared_eir, "zone_id": 1, "setpoint": {}}),
+            ),
+            spec(
+                "Electric Boiler",
+                json!({"capacity_w": 10_000.0, "eir": declared_eir, "zone_id": 1, "loop_id": 1, "setpoint": {}}),
+            ),
+            spec(
+                "Electric Baseboard",
+                json!({"capacity_w": 5_000.0, "eir": declared_eir, "zone_id": 1, "setpoint": {}}),
+            ),
+        ];
+        let defaults = hares_input::DefaultsStore::load(&crate::dwelling::shipped_defaults_dir())
+            .expect("the shipped defaults tree loads");
+        for spec in &mut specs {
+            hares_input::resolve_dx_spec_with_defaults(spec, &defaults, &mut Vec::new())
+                .expect("the typed autosized spec resolves");
+        }
+
+        let env = one_zone_env(20.0, 10.0);
+        let thermal = build_1r1c_solver(&env, 20.0);
+        let ctx = AutosizeContext {
+            design_conditions: Some(DesignConditions {
+                heating_design_db_c: -10.0,
+                cooling_design_db_c: 35.0,
+            }),
+            weather_lat: 0.0,
+            weather_lon: 0.0,
+            weather_elevation_m: 0.0,
+            duct_params: DuctDseParams::default(),
+            internal_gains_w: 0.0,
+            internal_gains_latent_w: 0.0,
+        };
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &minimal_building(), ZONE)
+            .expect("the typed equipment autosizes");
+
+        for spec in &specs {
+            let hares_equipment::ConfigPayload::Typed { data, .. } = &spec
+                .typed_config
+                .as_ref()
+                .expect("autosizing produces a typed config")
+                .payload
+            else {
+                panic!("the autosized config stays typed")
+            };
+            let eir = data
+                .get("eir")
+                .and_then(serde_json::Value::as_f64)
+                .expect("the rebuilt config carries eir");
+            assert!(
+                (eir - declared_eir).abs() < 1e-12,
+                "{} must preserve declared eir={declared_eir}, got {eir}",
+                spec.name
+            );
+        }
+    }
+
+    /// An autosized DX spec whose typed config carries a placeholder scalar
+    /// EIR still resolves that ratio from its declared rating. The carry
+    /// scoped to resistance heaters must not re-insert the placeholder.
+    #[test]
+    fn autosize_rebuild_keeps_dx_rating_ahead_of_typed_placeholder_eir() {
+        let placeholder_eir = 0.22_f64;
+        let seer = 16.0_f64;
+        let mut params = Map::new();
+        params.insert("autosize_cooling".to_string(), json!(true));
+        params.insert("efficiency_seer".to_string(), json!(seer));
+        params.insert("number_of_speeds".to_string(), json!(1));
+        let mut specs = vec![EquipmentSpec {
+            name: "Air Conditioner".to_string(),
+            instance_name: Some("Air Conditioner".to_string()),
+            fuel_type: FuelType::Electric,
+            parameters: params,
+            zip_params: None,
+            typed_overrides: Map::new(),
+            typed_config: Some(hares_equipment::EquipmentConfig::with_payload(
+                "Air Conditioner".to_string(),
+                "Air Conditioner".to_string(),
+                hares_equipment::ConfigPayload::Typed {
+                    type_name: "Air Conditioner".to_string(),
+                    version: 1,
+                    data: json!({
+                        "capacity_w": 24_000.0,
+                        "eir": placeholder_eir,
+                        "zone_id": 1,
+                        "setpoint": {}
+                    }),
+                },
+            )),
+            system_id: None,
+            related_hvac_idref: None,
+            primary_role: None,
+            heating_setpoint_source: None,
+            cooling_setpoint_source: None,
+            electrical_bus_id: None,
+        }];
+        let defaults = hares_input::DefaultsStore::load(&crate::dwelling::shipped_defaults_dir())
+            .expect("the shipped defaults tree loads");
+        hares_input::resolve_dx_spec_with_defaults(&mut specs[0], &defaults, &mut Vec::new())
+            .expect("the typed autosized spec resolves");
+
+        let env = one_zone_env(20.0, 10.0);
+        let thermal = build_1r1c_solver(&env, 20.0);
+        let ctx = AutosizeContext {
+            design_conditions: Some(DesignConditions {
+                heating_design_db_c: -10.0,
+                cooling_design_db_c: 35.0,
+            }),
+            weather_lat: 0.0,
+            weather_lon: 0.0,
+            weather_elevation_m: 0.0,
+            duct_params: DuctDseParams::default(),
+            internal_gains_w: 0.0,
+            internal_gains_latent_w: 0.0,
+        };
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &minimal_building(), ZONE)
+            .expect("the typed equipment autosizes");
+
+        let config: hares_equipment::CentralAirConditionerConfig = specs[0]
+            .typed_config
+            .as_ref()
+            .expect("autosizing produces a typed config")
+            .typed()
+            .expect("the rebuilt config deserializes");
+        let expected_eir = BTU_PER_HR_PER_W / seer;
+        assert!(
+            (config.eir - expected_eir).abs() < 1e-12,
+            "the DX rating must supply eir={expected_eir}, not the typed placeholder \
+             {placeholder_eir}; got {}",
+            config.eir
+        );
     }
 
     /// A malformed `curves` payload in an autosize spec must fail the

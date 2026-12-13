@@ -1586,22 +1586,42 @@ fn afue_from_params(
     Ok(value)
 }
 
-/// Extract COP/efficiency for resistance heaters from the params map.
+/// Resolve the electric resistance energy input ratio (EIR) from the params map.
 ///
-/// Electric resistance heating is by definition 100% efficient at the appliance
-/// (all electrical input becomes heat). This conventional value is documented in
-/// ASHRAE Handbook — HVAC Systems and Equipment 2020, Ch. 33 "Furnaces".
-/// HARES requires the input file to state the efficiency explicitly rather than
-/// silently defaulting — a misspelled key or absent field must fail loudly.
-fn resistance_efficiency_from_params(
+/// An explicit `eir` is authoritative and passes through verbatim: a direct EIR
+/// already states electric input divided by delivered thermal output. Otherwise
+/// the stated appliance efficiency (`heating_efficiency`, else `efficiency_cop`)
+/// is inverted, `eir = 1.0 / eta`. Electric resistance heating converts all
+/// electrical input to heat at the appliance, so the conventional efficiency is
+/// 1.0 (EIR 1.0) per ASHRAE Handbook, HVAC Systems and Equipment 2020, Ch. 33
+/// "Furnaces". HARES requires the input to state the efficiency explicitly
+/// rather than silently defaulting: a misspelled key or absent field must fail
+/// loudly. Every branch fails closed on a non-finite or out-of-domain value.
+fn resistance_eir_from_params(
     params: &Map<String, Value>,
     name: &str,
     system_kind: &'static str,
 ) -> std::result::Result<f64, HpxmlError> {
-    let value = params
+    if let Some(raw) = params.get("eir") {
+        let Some(value) = raw
+            .as_f64()
+            .filter(|value| value.is_finite() && *value > 0.0)
+        else {
+            return Err(HpxmlError::InvalidField {
+                path: "HeatingSystem/AnnualHeatingEfficiency",
+                system_kind,
+                system_id: name.to_string(),
+                value_received: raw.to_string(),
+                reason: "EIR must be a finite number greater than 0.0 (electric input \
+                         divided by delivered thermal output)"
+                    .into(),
+            });
+        };
+        return Ok(value);
+    }
+    let raw = params
         .get("heating_efficiency")
-        .and_then(Value::as_f64)
-        .or_else(|| params.get("efficiency_cop").and_then(Value::as_f64))
+        .or_else(|| params.get("efficiency_cop"))
         .ok_or_else(|| HpxmlError::MissingField {
             path: "HeatingSystem/AnnualHeatingEfficiency",
             system_kind,
@@ -1610,18 +1630,22 @@ fn resistance_efficiency_from_params(
                      value 1.0 (100% appliance efficiency) per ASHRAE HVAC Systems \
                      & Equipment 2020 Ch. 33 is the conventional choice",
         })?;
-    if value <= 0.0 || value > 1.0 {
-        return Err(HpxmlError::InvalidField {
-            path: "HeatingSystem/AnnualHeatingEfficiency",
-            system_kind,
-            system_id: name.to_string(),
-            value_received: format!("{value}"),
-            reason: "Electric resistance efficiency must be in range (0.0, 1.0]; \
-                     value 1.0 (100%) is the conventional choice"
-                .into(),
-        });
+    let invalid = |value_received: String| HpxmlError::InvalidField {
+        path: "HeatingSystem/AnnualHeatingEfficiency",
+        system_kind,
+        system_id: name.to_string(),
+        value_received,
+        reason: "Electric resistance efficiency must be finite and in range (0.0, 1.0]; \
+                 value 1.0 (100%) is the conventional choice"
+            .into(),
+    };
+    let Some(value) = raw.as_f64() else {
+        return Err(invalid(raw.to_string()));
+    };
+    if !value.is_finite() || value <= 0.0 || value > 1.0 {
+        return Err(invalid(format!("{value}")));
     }
-    Ok(value)
+    Ok(1.0 / value)
 }
 
 /// Extract SEER from the params map.
@@ -2056,7 +2080,7 @@ fn try_build_electric_furnace_config(
     duct_params: &DuctDseParams,
 ) -> std::result::Result<EquipmentConfig, HpxmlError> {
     let capacity_w = heating_capacity_w_from_params(params, name, "Electric Furnace")?;
-    let heating_efficiency = resistance_efficiency_from_params(params, name, "Electric Furnace")?;
+    let eir = resistance_eir_from_params(params, name, "Electric Furnace")?;
     let n_speeds = n_speeds_from_params(name, params)?;
     let fan_power_w = fan_power_from_params(params);
     let airflow_m3_s_per_w =
@@ -2081,7 +2105,7 @@ fn try_build_electric_furnace_config(
     let cfg = ElectricFurnaceConfig {
         equipment_id: None,
         zone_id,
-        eir: heating_efficiency,
+        eir,
         fraction_load_served: params.get("fraction_load_served").and_then(Value::as_f64),
         capacity_w,
         number_of_speeds: n_speeds,
@@ -2202,7 +2226,7 @@ fn try_build_electric_boiler_config(
     params: &Map<String, Value>,
 ) -> std::result::Result<EquipmentConfig, HpxmlError> {
     let capacity_w = heating_capacity_w_from_params(params, name, "Electric Boiler")?;
-    let heating_efficiency = resistance_efficiency_from_params(params, name, "Electric Boiler")?;
+    let eir = resistance_eir_from_params(params, name, "Electric Boiler")?;
     let n_speeds = n_speeds_from_params(name, params)?;
     let fan_power_w = fan_power_from_params(params);
 
@@ -2247,7 +2271,7 @@ fn try_build_electric_boiler_config(
         equipment_id: None,
         zone_id,
         loop_id: loop_id_from_params(params),
-        eir: heating_efficiency,
+        eir,
         fraction_load_served: params.get("fraction_load_served").and_then(Value::as_f64),
         capacity_w,
         number_of_speeds: n_speeds,
@@ -2273,7 +2297,7 @@ fn try_build_electric_boiler_config(
 ///
 /// Electric resistance heating is by definition 100% efficient at the appliance
 /// (all electrical input becomes heat). This conventional value is documented in
-/// ASHRAE Handbook — HVAC Systems and Equipment 2020, Ch. 33 "Furnaces".
+/// ASHRAE Handbook, HVAC Systems and Equipment 2020, Ch. 33 "Furnaces".
 ///
 /// # Errors
 ///
@@ -2286,7 +2310,7 @@ fn try_build_electric_baseboard_config(
 ) -> std::result::Result<EquipmentConfig, HpxmlError> {
     let capacity_w = heating_capacity_w_from_params(params, name, "Electric Baseboard")?;
     let zone_id = zone_id_from_params(params);
-    let heating_efficiency = resistance_efficiency_from_params(params, name, "Electric Baseboard")?;
+    let eir = resistance_eir_from_params(params, name, "Electric Baseboard")?;
 
     let heating_setpoint_source = schedule_source_from_params(name, params, "heating")?;
     let cooling_setpoint_source = schedule_source_from_params(name, params, "cooling")?;
@@ -2295,7 +2319,7 @@ fn try_build_electric_baseboard_config(
         equipment_id: None,
         zone_id,
         capacity_w,
-        eir: heating_efficiency,
+        eir,
         fraction_load_served: params.get("fraction_load_served").and_then(Value::as_f64),
         setpoint: HvacSetpointConfig {
             heating_setpoint_c: static_setpoint_from_source(&heating_setpoint_source),
@@ -9972,6 +9996,308 @@ mod tests {
             cfg.zone_id, None,
             "zone_id must be None when param is absent"
         );
+    }
+
+    /// A stated appliance efficiency below unity resolves to `eir = 1.0 / eta`
+    /// on every electric resistance builder, so the equipment draws more
+    /// electrical input than it delivers as heat (conservation of energy).
+    #[test]
+    fn electric_resistance_efficiency_resolves_to_reciprocal_eir() {
+        let eta = 0.90_f64;
+        let expected_eir = 1.0 / eta;
+        let duct_params = DuctDseParams::default();
+
+        let furnace_params = Map::from_iter([
+            ("heating_capacity_w".to_string(), json!(10_000.0)),
+            ("heating_efficiency".to_string(), json!(eta)),
+        ]);
+        let furnace =
+            try_build_electric_furnace_config("Electric Furnace", &furnace_params, &duct_params)
+                .expect("electric furnace builds");
+        use hares_equipment::hvac::heating_config::ElectricFurnaceConfig;
+        let furnace: ElectricFurnaceConfig = furnace.typed().expect("typed electric furnace");
+        assert!(
+            (furnace.eir - expected_eir).abs() < 1e-12,
+            "electric furnace eir must be 1/eta={expected_eir}, got {}",
+            furnace.eir
+        );
+
+        let boiler_params = Map::from_iter([
+            ("heating_capacity_w".to_string(), json!(10_000.0)),
+            ("heating_efficiency".to_string(), json!(eta)),
+        ]);
+        let boiler = try_build_electric_boiler_config("Electric Boiler", &boiler_params)
+            .expect("electric boiler builds");
+        use hares_equipment::hvac::heating_config::ElectricBoilerConfig;
+        let boiler: ElectricBoilerConfig = boiler.typed().expect("typed electric boiler");
+        assert!(
+            (boiler.eir - expected_eir).abs() < 1e-12,
+            "electric boiler eir must be 1/eta={expected_eir}, got {}",
+            boiler.eir
+        );
+
+        let baseboard_params = Map::from_iter([
+            ("heating_capacity_w".to_string(), json!(3_000.0)),
+            ("heating_efficiency".to_string(), json!(eta)),
+        ]);
+        let baseboard =
+            try_build_electric_baseboard_config("Electric Baseboard", &baseboard_params)
+                .expect("electric baseboard builds");
+        use hares_equipment::hvac::heating_config::ElectricBaseboardConfig;
+        let baseboard: ElectricBaseboardConfig =
+            baseboard.typed().expect("typed electric baseboard");
+        assert!(
+            (baseboard.eir - expected_eir).abs() < 1e-12,
+            "electric baseboard eir must be 1/eta={expected_eir}, got {}",
+            baseboard.eir
+        );
+    }
+
+    /// A caller-declared direct `eir` is authoritative and passes through
+    /// without an efficiency round-trip, so an explicit override survives both
+    /// the direct build and the autosize rebuild that reads the parameter bag.
+    #[test]
+    fn explicit_eir_param_passes_through_without_inversion() {
+        let eir = 1.15_f64;
+        let duct_params = DuctDseParams::default();
+
+        let furnace_params = Map::from_iter([
+            ("heating_capacity_w".to_string(), json!(10_000.0)),
+            ("heating_efficiency".to_string(), json!(0.5)),
+            ("eir".to_string(), json!(eir)),
+        ]);
+        let furnace =
+            try_build_electric_furnace_config("Electric Furnace", &furnace_params, &duct_params)
+                .expect("electric furnace builds");
+        use hares_equipment::hvac::heating_config::ElectricFurnaceConfig;
+        let furnace: ElectricFurnaceConfig = furnace.typed().expect("typed electric furnace");
+        assert!(
+            (furnace.eir - eir).abs() < 1e-12,
+            "explicit eir must pass through verbatim, got {}",
+            furnace.eir
+        );
+
+        let boiler_params = Map::from_iter([
+            ("heating_capacity_w".to_string(), json!(10_000.0)),
+            ("heating_efficiency".to_string(), json!(0.5)),
+            ("eir".to_string(), json!(eir)),
+        ]);
+        let boiler = try_build_electric_boiler_config("Electric Boiler", &boiler_params)
+            .expect("electric boiler builds");
+        use hares_equipment::hvac::heating_config::ElectricBoilerConfig;
+        let boiler: ElectricBoilerConfig = boiler.typed().expect("typed electric boiler");
+        assert!(
+            (boiler.eir - eir).abs() < 1e-12,
+            "explicit eir must pass through verbatim, got {}",
+            boiler.eir
+        );
+
+        let baseboard_params = Map::from_iter([
+            ("heating_capacity_w".to_string(), json!(3_000.0)),
+            ("heating_efficiency".to_string(), json!(0.5)),
+            ("eir".to_string(), json!(eir)),
+        ]);
+        let baseboard =
+            try_build_electric_baseboard_config("Electric Baseboard", &baseboard_params)
+                .expect("electric baseboard builds");
+        use hares_equipment::hvac::heating_config::ElectricBaseboardConfig;
+        let baseboard: ElectricBaseboardConfig =
+            baseboard.typed().expect("typed electric baseboard");
+        assert!(
+            (baseboard.eir - eir).abs() < 1e-12,
+            "explicit eir must pass through verbatim, got {}",
+            baseboard.eir
+        );
+    }
+
+    /// The alternate COP efficiency channel has the same reciprocal semantics
+    /// as `heating_efficiency` on every electric resistance builder.
+    #[test]
+    fn electric_resistance_cop_efficiency_resolves_to_reciprocal_eir() {
+        for name in ["Electric Furnace", "Electric Boiler", "Electric Baseboard"] {
+            let params = Map::from_iter([
+                ("heating_capacity_w".to_string(), json!(10_000.0)),
+                ("efficiency_cop".to_string(), json!(0.90)),
+            ]);
+            let config = rebuild_hvac_typed_config(name, &params, &DuctDseParams::default())
+                .expect("electric resistance equipment builds from COP efficiency");
+            let hares_equipment::ConfigPayload::Typed { data, .. } = config.payload else {
+                panic!("electric resistance equipment produces a typed config")
+            };
+            let eir = data
+                .get("eir")
+                .and_then(Value::as_f64)
+                .expect("the typed config carries eir");
+            assert!(
+                (eir - 1.0 / 0.90).abs() < 1e-12,
+                "{name} COP efficiency must resolve to reciprocal eir, got {eir}"
+            );
+        }
+    }
+
+    /// An out-of-domain appliance efficiency fails closed with a structured
+    /// `InvalidField` naming the equipment, for every electric resistance
+    /// builder, rather than resolving to a physically impossible EIR.
+    #[test]
+    fn electric_resistance_efficiency_out_of_domain_fails_closed() {
+        let duct_params = DuctDseParams::default();
+        for bad in [0.0_f64, -0.5, 1.5] {
+            let furnace_params = Map::from_iter([
+                ("heating_capacity_w".to_string(), json!(10_000.0)),
+                ("heating_efficiency".to_string(), json!(bad)),
+            ]);
+            let err = try_build_electric_furnace_config(
+                "Electric Furnace",
+                &furnace_params,
+                &duct_params,
+            )
+            .expect_err("out-of-domain efficiency must fail closed");
+            assert!(
+                matches!(&err, HpxmlError::InvalidField { path, system_id, .. }
+                    if *path == "HeatingSystem/AnnualHeatingEfficiency"
+                        && system_id == "Electric Furnace"),
+                "efficiency={bad} must produce an InvalidField naming the equipment, got {err}"
+            );
+
+            let boiler_params = Map::from_iter([
+                ("heating_capacity_w".to_string(), json!(10_000.0)),
+                ("heating_efficiency".to_string(), json!(bad)),
+            ]);
+            let err = try_build_electric_boiler_config("Electric Boiler", &boiler_params)
+                .expect_err("out-of-domain efficiency must fail closed");
+            assert!(
+                matches!(&err, HpxmlError::InvalidField { path, system_id, .. }
+                    if *path == "HeatingSystem/AnnualHeatingEfficiency"
+                        && system_id == "Electric Boiler"),
+                "efficiency={bad} must produce an InvalidField naming the equipment, got {err}"
+            );
+
+            let baseboard_params = Map::from_iter([
+                ("heating_capacity_w".to_string(), json!(3_000.0)),
+                ("heating_efficiency".to_string(), json!(bad)),
+            ]);
+            let err = try_build_electric_baseboard_config("Electric Baseboard", &baseboard_params)
+                .expect_err("out-of-domain efficiency must fail closed");
+            assert!(
+                matches!(&err, HpxmlError::InvalidField { path, system_id, .. }
+                    if *path == "HeatingSystem/AnnualHeatingEfficiency"
+                        && system_id == "Electric Baseboard"),
+                "efficiency={bad} must produce an InvalidField naming the equipment, got {err}"
+            );
+        }
+    }
+
+    /// A non-positive direct `eir` fails closed with a structured `InvalidField`
+    /// naming the equipment, for every electric resistance builder.
+    #[test]
+    fn explicit_eir_non_positive_fails_closed() {
+        let duct_params = DuctDseParams::default();
+        for bad in [0.0_f64, -1.0] {
+            let furnace_params = Map::from_iter([
+                ("heating_capacity_w".to_string(), json!(10_000.0)),
+                ("eir".to_string(), json!(bad)),
+            ]);
+            let err = try_build_electric_furnace_config(
+                "Electric Furnace",
+                &furnace_params,
+                &duct_params,
+            )
+            .expect_err("non-positive eir must fail closed");
+            assert!(
+                matches!(&err, HpxmlError::InvalidField { path, system_id, .. }
+                    if *path == "HeatingSystem/AnnualHeatingEfficiency"
+                        && system_id == "Electric Furnace"),
+                "eir={bad} must produce an InvalidField naming the equipment, got {err}"
+            );
+
+            let boiler_params = Map::from_iter([
+                ("heating_capacity_w".to_string(), json!(10_000.0)),
+                ("eir".to_string(), json!(bad)),
+            ]);
+            let err = try_build_electric_boiler_config("Electric Boiler", &boiler_params)
+                .expect_err("non-positive eir must fail closed");
+            assert!(
+                matches!(&err, HpxmlError::InvalidField { path, system_id, .. }
+                    if *path == "HeatingSystem/AnnualHeatingEfficiency"
+                        && system_id == "Electric Boiler"),
+                "eir={bad} must produce an InvalidField naming the equipment, got {err}"
+            );
+
+            let baseboard_params = Map::from_iter([
+                ("heating_capacity_w".to_string(), json!(3_000.0)),
+                ("eir".to_string(), json!(bad)),
+            ]);
+            let err = try_build_electric_baseboard_config("Electric Baseboard", &baseboard_params)
+                .expect_err("non-positive eir must fail closed");
+            assert!(
+                matches!(&err, HpxmlError::InvalidField { path, system_id, .. }
+                    if *path == "HeatingSystem/AnnualHeatingEfficiency"
+                        && system_id == "Electric Baseboard"),
+                "eir={bad} must produce an InvalidField naming the equipment, got {err}"
+            );
+        }
+    }
+
+    /// A direct `eir` that is present but not a finite JSON number is invalid,
+    /// not absent. In particular, it must not fall through to a valid appliance
+    /// efficiency and silently replace the caller's authoritative declaration.
+    #[test]
+    fn explicit_eir_with_invalid_json_type_fails_closed() {
+        for bad in [Value::Null, json!("1.15"), json!(true)] {
+            for name in ["Electric Furnace", "Electric Boiler", "Electric Baseboard"] {
+                let params = Map::from_iter([
+                    ("heating_capacity_w".to_string(), json!(10_000.0)),
+                    ("heating_efficiency".to_string(), json!(0.90)),
+                    ("eir".to_string(), bad.clone()),
+                ]);
+                let err = rebuild_hvac_typed_config(name, &params, &DuctDseParams::default())
+                    .expect_err("a present malformed eir must not fall back to efficiency");
+                assert!(
+                    matches!(&err, HpxmlError::InvalidField { system_kind, system_id, .. }
+                        if *system_kind == name && system_id == name),
+                    "eir={bad} on {name} must produce an InvalidField naming the equipment, got {err}"
+                );
+                assert!(
+                    err.to_string().contains("EIR"),
+                    "the error names eir as the invalid field: {err}"
+                );
+            }
+        }
+    }
+
+    /// A malformed efficiency declaration is invalid rather than absent. In
+    /// particular, a malformed `heating_efficiency` must not fall through to
+    /// a valid `efficiency_cop` and silently replace the primary declaration.
+    #[test]
+    fn malformed_efficiency_param_fails_closed_without_fallback() {
+        for bad in [Value::Null, json!("0.90"), json!(true)] {
+            for name in ["Electric Furnace", "Electric Boiler", "Electric Baseboard"] {
+                let primary = Map::from_iter([
+                    ("heating_capacity_w".to_string(), json!(10_000.0)),
+                    ("heating_efficiency".to_string(), bad.clone()),
+                    ("efficiency_cop".to_string(), json!(0.90)),
+                ]);
+                let err = rebuild_hvac_typed_config(name, &primary, &DuctDseParams::default())
+                    .expect_err("a malformed primary efficiency must not use the COP fallback");
+                assert!(
+                    matches!(&err, HpxmlError::InvalidField { system_kind, system_id, .. }
+                        if *system_kind == name && system_id == name),
+                    "heating_efficiency={bad} on {name} must produce an InvalidField, got {err}"
+                );
+
+                let alternate = Map::from_iter([
+                    ("heating_capacity_w".to_string(), json!(10_000.0)),
+                    ("efficiency_cop".to_string(), bad.clone()),
+                ]);
+                let err = rebuild_hvac_typed_config(name, &alternate, &DuctDseParams::default())
+                    .expect_err("a malformed COP efficiency must be invalid, not missing");
+                assert!(
+                    matches!(&err, HpxmlError::InvalidField { system_kind, system_id, .. }
+                        if *system_kind == name && system_id == name),
+                    "efficiency_cop={bad} on {name} must produce an InvalidField, got {err}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -447,6 +447,29 @@ def test_afue_out_of_range_gas_boiler_raises():
         GasBoiler("bad", capacity_w=20000, afue=2.0)
 
 
+@pytest.mark.parametrize(
+    "factory",
+    [ElectricBaseboard, ElectricBoiler, ElectricFurnace],
+    ids=["baseboard", "boiler", "furnace"],
+)
+@pytest.mark.parametrize(
+    "bad_eir",
+    [0.0, -1.0, float("nan"), float("inf"), float("-inf")],
+    ids=["zero", "negative", "nan", "infinite", "neg-infinite"],
+)
+def test_electric_resistance_rejects_non_positive_or_non_finite_eir(
+    factory, bad_eir: float
+) -> None:
+    with pytest.raises(ValueError, match="eir must be positive and finite"):
+        factory("Bad", autosize=False, capacity_w=10_000.0, eir=bad_eir)
+
+
+def test_electric_resistance_accepts_positive_finite_eir() -> None:
+    for factory in (ElectricBaseboard, ElectricBoiler, ElectricFurnace):
+        unit = factory("Ok", autosize=False, capacity_w=10_000.0, eir=1.15)
+        assert unit.eir == pytest.approx(1.15)
+
+
 def test_uef_out_of_range_tankless_raises():
     with pytest.raises(ValueError, match="uniform_energy_factor must be between"):
         TanklessWaterHeater(

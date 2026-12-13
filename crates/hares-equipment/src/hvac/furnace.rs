@@ -274,12 +274,6 @@ impl Equipment for ElectricFurnace {
         typed.ducts.validate("Electric Furnace")?;
         self.hvac.config.duct_dse = typed.ducts.dse_heat.unwrap_or(1.0).clamp(0.0, 1.0);
         self.hvac.config.duct_zone_id = typed.ducts.duct_zone_id.map(ZoneId);
-        if self.eir <= 0.0 || !self.eir.is_finite() {
-            return Err(HaresError::Equipment(format!(
-                "invalid Electric Furnace eir: {}",
-                self.eir
-            )));
-        }
         self.hvac.update_zone_heat_fractions()?;
         self.hvac.rebuild_thermal_ports(&mut self.ports, false);
         self.descriptor.zone = self.hvac.config.zone_id;
@@ -1778,6 +1772,23 @@ mod tests {
         }
         assert_malformed_source!("GF", gf_config(10_000.0, 0.8), GasFurnace::new);
         assert_malformed_source!("EF", ef_config(10_000.0, 1.0), ElectricFurnace::new);
+    }
+
+    /// A non-positive `eir` fails the electric furnace init closed through the
+    /// typed config validator, naming the field, rather than reaching physics.
+    #[test]
+    fn electric_furnace_init_rejects_non_positive_eir() {
+        for eir in [0.0_f64, -1.0] {
+            let cfg = ef_config(10_000.0, eir);
+            let mut eq = ElectricFurnace::new(cfg.clone());
+            let err = eq
+                .init(&cfg, &env(18.0))
+                .expect_err("a non-positive eir must fail init");
+            assert!(
+                err.to_string().contains("eir"),
+                "the error names eir: {err}"
+            );
+        }
     }
 
     /// Run one minute-long step of a gas furnace configured with the given

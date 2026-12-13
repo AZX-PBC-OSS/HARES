@@ -1965,10 +1965,10 @@ impl PyElectricBaseboard {
             ));
         }
         if let Some(v) = eir
-            && v <= 0.0
+            && (v <= 0.0 || !v.is_finite())
         {
             return Err(PyValueError::new_err(
-                "ElectricBaseboard: eir must be positive",
+                "ElectricBaseboard: eir must be positive and finite",
             ));
         }
         Ok(Self {
@@ -2001,7 +2001,6 @@ pub fn baseboard_spec_from_py(bb: &PyElectricBaseboard) -> PyResult<EquipmentSpe
     }
     insert_opt(&mut params, "heating_capacity_w", bb.capacity_w);
     params.insert("eir".into(), json!(eir));
-    params.insert("heating_efficiency".into(), json!(eir));
     insert_opt(&mut params, "zone_id", bb.zone_id);
     insert_opt(&mut params, "heating_setpoint_c", bb.heating_setpoint_c);
     insert_opt(&mut params, "cooling_setpoint_c", bb.cooling_setpoint_c);
@@ -2345,10 +2344,10 @@ impl PyElectricBoiler {
             ));
         }
         if let Some(v) = eir
-            && v <= 0.0
+            && (v <= 0.0 || !v.is_finite())
         {
             return Err(PyValueError::new_err(
-                "ElectricBoiler: eir must be positive",
+                "ElectricBoiler: eir must be positive and finite",
             ));
         }
         let secondary_pf =
@@ -2389,7 +2388,6 @@ pub fn electric_boiler_spec_from_py(eb: &PyElectricBoiler) -> PyResult<Equipment
     }
     insert_opt(&mut params, "heating_capacity_w", eb.capacity_w);
     params.insert("eir".into(), json!(eir));
-    params.insert("heating_efficiency".into(), json!(eir));
     insert_opt(&mut params, "zone_id", eb.zone_id);
     insert_opt(&mut params, "heating_setpoint_c", eb.heating_setpoint_c);
     insert_opt(&mut params, "cooling_setpoint_c", eb.cooling_setpoint_c);
@@ -2493,10 +2491,10 @@ impl PyElectricFurnace {
             ));
         }
         if let Some(v) = eir
-            && v <= 0.0
+            && (v <= 0.0 || !v.is_finite())
         {
             return Err(PyValueError::new_err(
-                "ElectricFurnace: eir must be positive",
+                "ElectricFurnace: eir must be positive and finite",
             ));
         }
         let secondary_pf =
@@ -2538,7 +2536,6 @@ pub fn electric_furnace_spec_from_py(ef: &PyElectricFurnace) -> PyResult<Equipme
     }
     insert_opt(&mut params, "heating_capacity_w", ef.capacity_w);
     params.insert("eir".into(), json!(eir));
-    params.insert("heating_efficiency".into(), json!(eir));
     insert_opt(&mut params, "zone_id", ef.zone_id);
     insert_opt(&mut params, "fan_power_w", ef.fan_power_w);
     insert_opt(&mut params, "heating_setpoint_c", ef.heating_setpoint_c);

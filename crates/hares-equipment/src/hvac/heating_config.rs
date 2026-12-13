@@ -9,6 +9,7 @@ pub use super::core_config::DuctConfig;
 use super::core_config::LOAD_FRACTION_BOUNDS;
 use super::core_config::default_one;
 use super::core_config::equipment_type_name;
+use super::core_config::validate_eir;
 use super::core_config::validate_load_fraction;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -167,10 +168,12 @@ impl Default for ElectricFurnaceConfig {
 }
 
 impl ElectricFurnaceConfig {
-    /// Validate the blower fan's optional `secondary_pf` override: every
-    /// present power factor is finite and in `(0.0, 1.0]`, and a `pump`
+    /// Validate the resistance element's energy input ratio and the blower
+    /// fan's optional `secondary_pf` override: `eir` is finite and positive,
+    /// every present power factor is finite and in `(0.0, 1.0]`, and a `pump`
     /// override is refused (an electric furnace has no circulation pump).
     pub fn validate(&self) -> crate::Result<()> {
+        validate_eir("ElectricFurnaceConfig", self.eir)?;
         if let Some(pf) = &self.secondary_pf {
             pf.validate_fan_only("ElectricFurnaceConfig")?;
         }
@@ -394,10 +397,12 @@ impl Default for ElectricBoilerConfig {
 }
 
 impl ElectricBoilerConfig {
-    /// Validate the circulation pump's optional `secondary_pf` override:
-    /// every present power factor is finite and in `(0.0, 1.0]`, and a `fan`
-    /// override is refused (an electric boiler has no blower fan).
+    /// Validate the resistance element's energy input ratio and the
+    /// circulation pump's optional `secondary_pf` override: `eir` is finite
+    /// and positive, every present power factor is finite and in `(0.0, 1.0]`,
+    /// and a `fan` override is refused (an electric boiler has no blower fan).
     pub fn validate(&self) -> crate::Result<()> {
+        validate_eir("ElectricBoilerConfig", self.eir)?;
         if let Some(pf) = &self.secondary_pf {
             pf.validate_pump_only("ElectricBoilerConfig")?;
         }
@@ -428,6 +433,15 @@ pub struct ElectricBaseboardConfig {
 impl EquipmentTypedConfig for ElectricBaseboardConfig {
     fn equipment_type_name() -> &'static str {
         equipment_type_name::ELECTRIC_BASEBOARD
+    }
+}
+
+impl ElectricBaseboardConfig {
+    /// Validate the resistance element's energy input ratio: `eir` is finite
+    /// and positive so the equipment cannot draw a non-finite or reversed
+    /// power.
+    pub fn validate(&self) -> crate::Result<()> {
+        validate_eir("ElectricBaseboardConfig", self.eir)
     }
 }
 
@@ -1452,6 +1466,79 @@ mod tests {
             "ElectricBoilerConfig default return temp must be >= 70 °C, got {}",
             cfg.return_temp_c
         );
+    }
+
+    /// Every electric resistance config rejects a non-finite or non-positive
+    /// `eir` fail-closed and names the field, while a finite positive ratio
+    /// stays valid.
+    #[test]
+    fn electric_resistance_configs_validate_eir() {
+        use hares_types::HaresError;
+
+        for eir in [1e-9_f64, 0.90, 1.0, 1.15] {
+            ElectricFurnaceConfig {
+                capacity_w: 10_000.0,
+                eir,
+                ..ElectricFurnaceConfig::default()
+            }
+            .validate()
+            .unwrap_or_else(|e| panic!("ElectricFurnaceConfig eir={eir} must be valid: {e}"));
+            ElectricBoilerConfig {
+                capacity_w: 10_000.0,
+                eir,
+                ..ElectricBoilerConfig::default()
+            }
+            .validate()
+            .unwrap_or_else(|e| panic!("ElectricBoilerConfig eir={eir} must be valid: {e}"));
+            ElectricBaseboardConfig {
+                capacity_w: 5_000.0,
+                eir,
+                ..ElectricBaseboardConfig::default()
+            }
+            .validate()
+            .unwrap_or_else(|e| panic!("ElectricBaseboardConfig eir={eir} must be valid: {e}"));
+        }
+
+        for eir in [0.0_f64, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let err = ElectricFurnaceConfig {
+                capacity_w: 10_000.0,
+                eir,
+                ..ElectricFurnaceConfig::default()
+            }
+            .validate()
+            .expect_err("an invalid ElectricFurnaceConfig eir is rejected");
+            assert!(matches!(err, HaresError::Equipment(_)), "{err}");
+            assert!(
+                err.to_string().contains("eir"),
+                "the error names eir: {err}"
+            );
+
+            let err = ElectricBoilerConfig {
+                capacity_w: 10_000.0,
+                eir,
+                ..ElectricBoilerConfig::default()
+            }
+            .validate()
+            .expect_err("an invalid ElectricBoilerConfig eir is rejected");
+            assert!(matches!(err, HaresError::Equipment(_)), "{err}");
+            assert!(
+                err.to_string().contains("eir"),
+                "the error names eir: {err}"
+            );
+
+            let err = ElectricBaseboardConfig {
+                capacity_w: 5_000.0,
+                eir,
+                ..ElectricBaseboardConfig::default()
+            }
+            .validate()
+            .expect_err("an invalid ElectricBaseboardConfig eir is rejected");
+            assert!(matches!(err, HaresError::Equipment(_)), "{err}");
+            assert!(
+                err.to_string().contains("eir"),
+                "the error names eir: {err}"
+            );
+        }
     }
 
     /// The two combustion heating configs with a `validate()` method reject a

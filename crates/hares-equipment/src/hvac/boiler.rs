@@ -378,12 +378,6 @@ impl Equipment for ElectricBoiler {
         self.fluid_type = typed.fluid_type;
         self.flow_rate_kg_s = typed.flow_rate_kg_s.max(0.0);
         self.default_return_temp_c = typed.return_temp_c;
-        if self.eir <= 0.0 || !self.eir.is_finite() {
-            return Err(HaresError::Equipment(format!(
-                "invalid Electric Boiler eir: {}",
-                self.eir
-            )));
-        }
         self.hvac.config.eir_by_stage = vec![self.eir];
         self.hvac.config.heating_capacities_w = vec![self.rated_capacity_w];
         self.hvac.update_zone_heat_fractions()?;
@@ -1957,6 +1951,23 @@ mod tests {
         }
         assert_malformed_source!("EB", eb_config(5_000.0, 1.0), ElectricBoiler::new);
         assert_malformed_source!("GB", gb_config(5_000.0, 0.9), GasBoiler::new);
+    }
+
+    /// A non-positive `eir` fails the electric boiler init closed through the
+    /// typed config validator, naming the field, rather than reaching physics.
+    #[test]
+    fn electric_boiler_init_rejects_non_positive_eir() {
+        for eir in [0.0_f64, -1.0] {
+            let cfg = eb_config(5_000.0, eir);
+            let mut eq = ElectricBoiler::new(cfg.clone());
+            let err = eq
+                .init(&cfg, &env(18.0))
+                .expect_err("a non-positive eir must fail init");
+            assert!(
+                err.to_string().contains("eir"),
+                "the error names eir: {err}"
+            );
+        }
     }
 
     /// Boilers are heating-side equipment, so their construction classifies

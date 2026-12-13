@@ -1197,13 +1197,11 @@ fn autosizing_factor_absent_when_not_in_hpxml() {
     );
 }
 
-// --- Ticket 111: resistance_efficiency_from_params silent 1.0 default --------
+// --- resistance_eir_from_params: no silent 1.0 default -----------------------
 //
 // When AnnualHeatingEfficiency is absent from an electric resistance heating
 // system (ElectricResistance, Electric Furnace, Electric Boiler), the parser
-// currently silently returns 1.0.  The ticket requires either a loud error or
-// a debug-logged, cited default.  These tests are FAILING until the fix is
-// applied: they verify Option B (loud error) as the recommended path.
+// rejects the input rather than silently returning 1.0.
 
 /// Electric Furnace without AnnualHeatingEfficiency must produce
 /// MissingField, not silently assume EIR = 1.0.
@@ -1296,6 +1294,44 @@ fn electric_resistance_baseboard_with_explicit_efficiency_resolves() {
         specs.iter().any(|s| s.name == "Electric Baseboard"),
         "expected Electric Baseboard spec in {:?}",
         specs.iter().map(|s| &s.name).collect::<Vec<_>>()
+    );
+}
+
+/// An HPXML electric resistance system stating 90% efficiency resolves to
+/// `eir = 1 / 0.90`, so the runtime draws more electrical input than it
+/// delivers as heat.
+#[test]
+fn electric_resistance_efficiency_resolves_to_reciprocal_eir() {
+    use hares_equipment::hvac::heating_config::ElectricBaseboardConfig;
+
+    let xml = wrap_systems(
+        r#"<Systems>
+          <HVAC>
+            <HeatingSystem>
+              <SystemIdentifier id="er1"/>
+              <HeatingSystemFuel>electricity</HeatingSystemFuel>
+              <HeatingSystemType><ElectricResistance/></HeatingSystemType>
+              <HeatingCapacity>5000</HeatingCapacity>
+              <AnnualHeatingEfficiency><Units>Percent</Units><Value>90.0</Value></AnnualHeatingEfficiency>
+            </HeatingSystem>
+          </HVAC>
+        </Systems>"#,
+    );
+    let specs = resolve(&xml).expect("Electric Baseboard with 90% efficiency must resolve");
+    let baseboard = specs
+        .iter()
+        .find(|s| s.name == "Electric Baseboard")
+        .expect("must emit Electric Baseboard");
+    let cfg: ElectricBaseboardConfig = baseboard
+        .typed_config
+        .as_ref()
+        .expect("typed config must be present")
+        .typed()
+        .expect("must deserialize to ElectricBaseboardConfig");
+    assert!(
+        (cfg.eir - 1.0 / 0.90).abs() < 1e-12,
+        "eir must be 1/0.90, got {}",
+        cfg.eir
     );
 }
 

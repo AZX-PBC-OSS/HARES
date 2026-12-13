@@ -507,6 +507,21 @@ pub(crate) const LOAD_FRACTION_BOUNDS: Option<hares_types::Bounds> = Some(hares_
     max_exclusive: false,
 });
 
+/// Fail-closed validation of a resistance heater's energy input ratio.
+///
+/// EIR is electric input power divided by delivered thermal output, so a
+/// non-finite or non-positive value is meaningless and, for a `NaN`, silently
+/// disables the comparisons that guard the equipment's power draw. `owner`
+/// names the config so the error identifies the offending input.
+pub(super) fn validate_eir(owner: &str, eir: f64) -> crate::Result<()> {
+    if !eir.is_finite() || eir <= 0.0 {
+        return Err(HaresError::Equipment(format!(
+            "{owner}: eir must be finite and greater than 0, got {eir}"
+        )));
+    }
+    Ok(())
+}
+
 /// Fail-closed validation that an explicit `speed_control_mode` agrees with
 /// the declared stage count and any per-stage tables.
 ///

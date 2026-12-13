@@ -26,6 +26,7 @@ from hares import (
     ASHPCooler,
     ASHPHeater,
     DwellingBlueprint,
+    ElectricBaseboard,
     ElectricBoiler,
     ElectricFurnace,
     EndUse,
@@ -706,6 +707,55 @@ class TestEndToEnd:
         post_table = dw.hvac_stage_table("MSHP Cooler")
         assert post_table is not None
         assert post_table.get("curves") == custom
+
+
+def _resolved_parameters(dwelling, name: str) -> dict[str, object]:
+    """The named equipment's resolved parameter map from ``resolved_model``."""
+    for entry in dwelling.resolved_model()["equipment"]:
+        if entry["name"] == name:
+            return {
+                parameter["name"]: parameter["value"]
+                for parameter in entry["parameters"]
+            }
+    raise AssertionError(f"equipment {name!r} is absent from the resolved model")
+
+
+class TestElectricResistanceEir:
+    """An explicit ``eir`` on the three electric resistance classes survives
+    real Dwelling assembly without double-inversion, on both the fixed-capacity
+    and autosized paths, and the resolved model reads the exact ratio back."""
+
+    @pytest.mark.parametrize(
+        "factory",
+        [ElectricBaseboard, ElectricBoiler, ElectricFurnace],
+        ids=["baseboard", "boiler", "furnace"],
+    )
+    def test_explicit_eir_survives_fixed_capacity_assembly(self, factory) -> None:
+        bp = _blueprint()
+        bp.remove_equipment_by_end_use([EndUse.HVAC_HEATING])
+        bp.add_equipment(
+            factory("Resistive", autosize=False, capacity_w=10_000.0, eir=1.15)
+        )
+
+        resolved = _resolved_parameters(bp.build(), "Resistive")
+
+        assert resolved["rated_eir"] == pytest.approx(1.15)
+        assert resolved["efficiency"] == pytest.approx(1.0 / 1.15)
+
+    @pytest.mark.parametrize(
+        "factory",
+        [ElectricBaseboard, ElectricBoiler, ElectricFurnace],
+        ids=["baseboard", "boiler", "furnace"],
+    )
+    def test_explicit_eir_survives_autosized_assembly(self, factory) -> None:
+        bp = _blueprint()
+        bp.remove_equipment_by_end_use([EndUse.HVAC_HEATING])
+        bp.add_equipment(factory("Resistive", autosize=True, eir=1.15))
+
+        resolved = _resolved_parameters(bp.build(), "Resistive")
+
+        assert resolved["rated_eir"] == pytest.approx(1.15)
+        assert resolved["efficiency"] == pytest.approx(1.0 / 1.15)
 
 
 class TestSecondaryMotorPf:

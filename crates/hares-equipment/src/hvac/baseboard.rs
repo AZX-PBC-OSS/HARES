@@ -174,6 +174,7 @@ impl Equipment for ElectricBaseboard {
             config,
             "Electric Baseboard",
         )?;
+        typed.validate()?;
         self.hvac.init(config, env)?;
         self.zip = crate::config::resolve_reactive_zip(config)?;
         self.zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.zip.pf);
@@ -186,12 +187,6 @@ impl Equipment for ElectricBaseboard {
         self.descriptor.zone = self.hvac.config.zone_id;
         self.rated_capacity_w = typed.capacity_w.max(0.0);
         self.eir = typed.eir;
-        if self.eir <= 0.0 || !self.eir.is_finite() {
-            return Err(HaresError::Equipment(format!(
-                "invalid Electric Baseboard eir: {}",
-                self.eir
-            )));
-        }
         self.hvac.config.eir_by_stage = vec![self.eir];
         self.hvac.config.heating_capacities_w = vec![self.rated_capacity_w];
         self.operating_mode = OperatingMode::Off;
@@ -1201,6 +1196,42 @@ mod tests {
             .expect("validate_core_contract");
     }
 
+    /// A resistance element with `eir > 1` draws more electrical input than the
+    /// heat it delivers: the step's electrical load is exactly the delivered
+    /// thermal output times the configured EIR.
+    #[test]
+    fn electric_baseboard_electrical_input_is_thermal_output_times_eir() {
+        let eir = 1.5_f64;
+        let cfg = EquipmentConfig::from_typed(
+            "Baseboard".to_string(),
+            "Electric Baseboard".to_string(),
+            ElectricBaseboardConfig {
+                zone_id: Some(1),
+                capacity_w: 3_000.0,
+                eir,
+                ..ElectricBaseboardConfig::default()
+            },
+        )
+        .unwrap();
+        let mut eq = ElectricBaseboard::new(cfg.clone());
+        let env = env(18.0);
+        eq.init(&cfg, &env).unwrap();
+        eq.update_control(&env);
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+
+        let thermal = ports.thermal[0].sensible_gain_w;
+        let electric = ports.electrical.load_power_w;
+        assert!(thermal > 0.0, "the unit must deliver heat");
+        assert!(
+            (electric - thermal * eir).abs() < 1e-9,
+            "electrical input must be thermal output times eir: {electric} != {thermal} * {eir}"
+        );
+    }
+
     #[test]
     fn zero_capacity_dispatch_reconciles_heating_to_standby() {
         let cfg = config(3_000.0);
@@ -1337,5 +1368,33 @@ mod tests {
             (actual - expected_efficiency).abs() < 1e-9,
             "ElectricBaseboard EBM efficiency should be 1/1.5 = {expected_efficiency}, got {actual}"
         );
+    }
+
+    /// A non-positive `eir` fails the electric baseboard init closed through
+    /// the typed config validator, naming the field, rather than reaching
+    /// physics.
+    #[test]
+    fn electric_baseboard_init_rejects_non_positive_eir() {
+        for eir in [0.0_f64, -1.0] {
+            let cfg = EquipmentConfig::from_typed(
+                "BB".to_string(),
+                "Electric Baseboard".to_string(),
+                ElectricBaseboardConfig {
+                    zone_id: Some(1),
+                    capacity_w: 3_000.0,
+                    eir,
+                    ..ElectricBaseboardConfig::default()
+                },
+            )
+            .unwrap();
+            let mut eq = ElectricBaseboard::new(cfg.clone());
+            let err = eq
+                .init(&cfg, &env(18.0))
+                .expect_err("a non-positive eir must fail init");
+            assert!(
+                err.to_string().contains("eir"),
+                "the error names eir: {err}"
+            );
+        }
     }
 }
