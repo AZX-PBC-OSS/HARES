@@ -528,6 +528,8 @@ pub fn hpwh_spec_from_py(wh: &PyHeatPumpWH) -> PyResult<EquipmentSpec> {
         );
         let cop = Some(wh.cop.unwrap_or(3.5));
         let cfg = HeatPumpWaterHeaterConfig {
+            draw_flow_rate_source: None,
+            mains_temp_c_source: None,
             tank_volume_m3: volume,
             cop,
             backup_element_power_w: backup,

@@ -433,6 +433,8 @@ fn sample_tankless_water_heater_config() -> TanklessWaterHeaterConfig {
 
 fn sample_heat_pump_water_heater_config() -> HeatPumpWaterHeaterConfig {
     HeatPumpWaterHeaterConfig {
+        draw_flow_rate_source: None,
+        mains_temp_c_source: None,
         equipment_id: Some(14),
         zone_id: Some(1),
         loop_id: Some(1),

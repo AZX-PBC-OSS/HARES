@@ -175,6 +175,8 @@ fn hpwh_cfg_with(
         "HPWH".to_string(),
         "Heat Pump Water Heater".to_string(),
         HeatPumpWaterHeaterConfig {
+            draw_flow_rate_source: None,
+            mains_temp_c_source: None,
             equipment_id: None,
             zone_id: Some(1),
             loop_id: Some(1),
@@ -627,6 +629,8 @@ fn hpwh_cop_at_multiple_ambient_temps() {
             "HPWH".to_string(),
             "Heat Pump Water Heater".to_string(),
             HeatPumpWaterHeaterConfig {
+                draw_flow_rate_source: None,
+                mains_temp_c_source: None,
                 equipment_id: None,
                 zone_id: Some(1),
                 loop_id: Some(1),
@@ -1013,6 +1017,8 @@ fn hpwh_wall_heat_fraction_splits_sensible_gain_by_category() {
 
     let env = make_env(24.0);
     let base = HeatPumpWaterHeaterConfig {
+        draw_flow_rate_source: None,
+        mains_temp_c_source: None,
         equipment_id: None,
         zone_id: Some(1),
         loop_id: Some(1),
@@ -1142,6 +1148,8 @@ fn hpwh_compressor_zone_heat_not_reported_as_internal_gain() {
         "HPWH".to_string(),
         "Heat Pump Water Heater".to_string(),
         HeatPumpWaterHeaterConfig {
+            draw_flow_rate_source: None,
+            mains_temp_c_source: None,
             equipment_id: None,
             zone_id: Some(1),
             loop_id: Some(1),

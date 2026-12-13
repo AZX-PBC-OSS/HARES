@@ -1551,10 +1551,6 @@ fn inject_water_heater_schedule_columns(
         if !WATER_HEATER_EQUIPMENT.contains(&spec.name.as_str()) {
             continue;
         }
-        // The heat pump water heater's typed config carries no fixture-draw
-        // or mains source field: its tempered fixture draw is not wired (a
-        // separate gap), so only the appliance draw reaches it here.
-        let supports_fixture_draw = spec.name.as_str() != "Heat Pump Water Heater";
         // The system's share of the home's hot-water load
         // (hotwater_appliances.rb:383): its fixture draw scales by
         // FractionDHWLoadServed, and a system serving none of the load
@@ -1596,9 +1592,7 @@ fn inject_water_heater_schedule_columns(
                     tracing::error!(equipment = %spec.name, error = %err, "{msg}");
                     HaresError::Io(msg)
                 })?;
-            if supports_fixture_draw {
-                set_typed_schedule_source(spec, "draw_flow_rate_source", derived_col_idx);
-            }
+            set_typed_schedule_source(spec, "draw_flow_rate_source", derived_col_idx);
         }
         // The wet appliances' untempered draw beside the tempered fixture
         // draw: each appliance's column normalized to this system's share
@@ -1652,9 +1646,7 @@ fn inject_water_heater_schedule_columns(
                 );
             }
         }
-        if let Some(col_idx) = mains_col
-            && supports_fixture_draw
-        {
+        if let Some(col_idx) = mains_col {
             set_typed_schedule_source(spec, "mains_temp_c_source", col_idx);
         }
     }
@@ -4211,6 +4203,8 @@ mod tests {
                 "hpwh".to_string(),
                 "Heat Pump Water Heater".to_string(),
                 HeatPumpWaterHeaterConfig {
+                    draw_flow_rate_source: None,
+                    mains_temp_c_source: None,
                     equipment_id: None,
                     zone_id: None,
                     loop_id: None,
@@ -4355,7 +4349,22 @@ mod tests {
                 let cfg = typed
                     .typed::<HeatPumpWaterHeaterConfig>()
                     .expect("typed HPWH config should decode");
-                assert_eq!(cfg.draw_flow_rate_kg_s, None);
+                assert!(
+                    matches!(
+                        cfg.draw_flow_rate_source,
+                        Some(ScheduleSourceConfig::ColumnRef { col_idx, .. }) if col_idx >= 2
+                    ),
+                    "the heat pump water heater receives the fixture draw column like \
+                     the storage water heaters"
+                );
+                assert!(
+                    matches!(
+                        cfg.mains_temp_c_source,
+                        Some(ScheduleSourceConfig::ColumnRef { col_idx: 1, .. })
+                    ),
+                    "the heat pump water heater receives the mains temperature column like \
+                     the storage water heaters"
+                );
                 assert_eq!(cfg.avg_water_draw_l_per_day, Some(200.0));
             } else if spec.name == "Electric Resistance Water Heater" {
                 let cfg = typed

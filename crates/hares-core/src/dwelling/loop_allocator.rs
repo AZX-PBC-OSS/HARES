@@ -463,6 +463,8 @@ mod tests {
 
     fn heat_pump_water_heater_config(loop_id: Option<u16>) -> HeatPumpWaterHeaterConfig {
         HeatPumpWaterHeaterConfig {
+            draw_flow_rate_source: None,
+            mains_temp_c_source: None,
             loop_id,
             equipment_id: None,
             zone_id: None,
@@ -1103,6 +1105,8 @@ mod tests {
             typed_spec(
                 "Heat Pump Water Heater",
                 HeatPumpWaterHeaterConfig {
+                    draw_flow_rate_source: None,
+                    mains_temp_c_source: None,
                     loop_id: None,
                     equipment_id: None,
                     zone_id: None,

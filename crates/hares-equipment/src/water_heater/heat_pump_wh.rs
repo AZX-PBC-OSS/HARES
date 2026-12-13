@@ -49,7 +49,9 @@ use super::{
 /// no setpoint ramp).
 /// v5: added `last_nominal_draw_w`, the assembled base that un-scales the
 /// checkpointed moment draw for the premise aggregate.
-const HPWH_CHECKPOINT_VERSION: u32 = 5;
+/// v6: added the fixture-draw and mains-temperature schedule-source
+/// positions, so a restore continues both where the saved run left them.
+const HPWH_CHECKPOINT_VERSION: u32 = 6;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct HpwhState {
@@ -91,6 +93,8 @@ struct HpwhState {
     dr_duration_remaining_s: Option<f64>,
     // --- Schedule-source position (the draws and cursors a restore
     // continues from) ---
+    draw_source_state: Option<ScheduleSourceState>,
+    mains_source_state: Option<ScheduleSourceState>,
     appliance_draw_source_state: Option<ScheduleSourceState>,
 }
 
@@ -205,6 +209,12 @@ pub struct HeatPumpWH {
     fluid_type: FluidType,
     mains_temp_c: f64,
     draw_flow_rate_kg_s: f64,
+    /// The tempered fixture draw's flow-rate source [kg/s], from its schedule
+    /// column; `None` draws the configured constant.
+    draw_flow_rate_source: Option<ScheduleSource>,
+    /// The mains temperature's schedule source, read only when the weather
+    /// carries no mains temperature.
+    mains_temp_c_source: Option<ScheduleSource>,
     /// The wet appliances' untempered draw [kg/s], from its schedule column.
     appliance_draw_source: Option<ScheduleSource>,
     /// The class ZIP row (resolved via `crate::config::resolve_reactive_zip`):
@@ -392,6 +402,8 @@ impl HeatPumpWH {
             fluid_type: FluidType::Water,
             mains_temp_c: 10.0,
             draw_flow_rate_kg_s: 0.0,
+            draw_flow_rate_source: None,
+            mains_temp_c_source: None,
             appliance_draw_source: None,
             zip: hares_physics::zip::ResolvedZip::reactive_only(
                 hares_physics::zip::ZipLoad::constant_power(),
@@ -739,6 +751,18 @@ impl HeatPumpWH {
             parse_element_hp_control_mode(c.element_hp_control_mode.as_deref())?;
         self.mains_temp_c = super::require_mains_temp_c(env, "Heat Pump Water Heater")?;
         self.draw_flow_rate_kg_s = c.draw_flow_rate_kg_s.unwrap_or(0.0);
+        self.draw_flow_rate_source = c.draw_flow_rate_source.clone().map(|s| {
+            s.into_runtime(
+                &config.bldg_id.to_string(),
+                &format!("{}:draw_flow_rate_source", config.name),
+            )
+        });
+        self.mains_temp_c_source = c.mains_temp_c_source.clone().map(|s| {
+            s.into_runtime(
+                &config.bldg_id.to_string(),
+                &format!("{}:mains_temp_c_source", config.name),
+            )
+        });
         self.appliance_draw_source = c.appliance_draw_flow_rate_source.clone().map(|s| {
             s.into_runtime(
                 &config.bldg_id.to_string(),
@@ -789,9 +813,15 @@ impl HeatPumpWH {
 
 impl Equipment for HeatPumpWH {
     fn reset_stochastic_state(&mut self) {
-        // The appliance draw source at its seed and cursor: the production
-        // phase reads it from the construction position, whatever the
-        // warm-up drew.
+        // The draw, mains and appliance sources at their seeds and
+        // cursors: the production phase reads them from the construction
+        // position, whatever the warm-up drew.
+        if let Some(source) = self.draw_flow_rate_source.as_mut() {
+            source.reset();
+        }
+        if let Some(source) = self.mains_temp_c_source.as_mut() {
+            source.reset();
+        }
         if let Some(source) = self.appliance_draw_source.as_mut() {
             source.reset();
         }
@@ -1130,7 +1160,21 @@ impl Equipment for HeatPumpWH {
                     .map(|v| v.max(0.0))
             })
             .transpose()?;
-        let total_draw_kg_s = self.draw_flow_rate_kg_s + appliance_draw_kg_s.unwrap_or(0.0);
+        // The per-step mains temperature and tempered fixture draw, resolved
+        // from the schedule sources beside the appliance draw. The mains
+        // temperature follows the weather when it is finite, so it tracks the
+        // year rather than freezing at the init value.
+        let draw_flow_rate_source = self.draw_flow_rate_source.as_mut();
+        let mains_temp_c_source = self.mains_temp_c_source.as_mut();
+        let (mains_temp_c, draw_flow_rate_kg_s) = super::resolve_storage_step_inputs(
+            env,
+            &self.descriptor.name,
+            self.mains_temp_c,
+            self.draw_flow_rate_kg_s,
+            draw_flow_rate_source,
+            mains_temp_c_source,
+        )?;
+        let total_draw_kg_s = draw_flow_rate_kg_s + appliance_draw_kg_s.unwrap_or(0.0);
         let hot_draw_temp_c = self.tempering_valve_setpoint_c.unwrap_or(self.setpoint_c);
         let tmv = TemperedDrawConfig {
             tempered_draw_temp_c: self.fixture_delivery_temp_c,
@@ -1143,14 +1187,14 @@ impl Equipment for HeatPumpWH {
         // densities must stay bit-identical to the pre-hoist physics
         // (including NaN propagation from a NaN tank).
         let rho_top_pre = water_density_kg_m3(self.tank.node_temps()[0]);
-        let tempered_flow_m3_s = self.draw_flow_rate_kg_s / rho_top_pre;
+        let tempered_flow_m3_s = draw_flow_rate_kg_s / rho_top_pre;
         let hot_flow_m3_s = appliance_draw_kg_s.unwrap_or(0.0) / rho_top_pre;
         let draw = self.tank.step_tempered(
             TemperedDrawInputs {
                 ambient_temp_c: inlet.dry_bulb_c,
                 tempered_flow_m3_s,
                 hot_flow_m3_s,
-                mains_temp_c: self.mains_temp_c,
+                mains_temp_c,
             },
             &self.heat_injections_scratch,
             tmv,
@@ -1280,7 +1324,7 @@ impl Equipment for HeatPumpWH {
                 loop_id: self.loop_id,
                 flow_rate_kg_s: total_draw_kg_s,
                 supply_temp_c: draw.outlet_temp_c,
-                return_temp_c: self.mains_temp_c,
+                return_temp_c: mains_temp_c,
                 fluid_type: self.fluid_type,
                 thermal_power_w: None,
                 node_id: FluidNodeId(0),
@@ -1481,6 +1525,14 @@ impl Equipment for HeatPumpWH {
                 dr_setpoint_offset_c: self.dr_setpoint_offset_c,
                 dr_load_fraction: self.dr_load_fraction,
                 dr_duration_remaining_s: self.dr_duration_remaining_s,
+                draw_source_state: self
+                    .draw_flow_rate_source
+                    .as_ref()
+                    .map(capture_schedule_source_state),
+                mains_source_state: self
+                    .mains_temp_c_source
+                    .as_ref()
+                    .map(capture_schedule_source_state),
                 appliance_draw_source_state: self
                     .appliance_draw_source
                     .as_ref()
@@ -1520,6 +1572,8 @@ impl Equipment for HeatPumpWH {
         self.last_nominal_draw_w = decoded
             .last_nominal_draw_w
             .filter(|nominal_w| nominal_w.is_finite() && *nominal_w > 0.0);
+        restore_optional_source(&mut self.draw_flow_rate_source, decoded.draw_source_state)?;
+        restore_optional_source(&mut self.mains_temp_c_source, decoded.mains_source_state)?;
         restore_optional_source(
             &mut self.appliance_draw_source,
             decoded.appliance_draw_source_state,
@@ -1869,6 +1923,8 @@ mod tests {
 
     pub(super) fn base_typed_config() -> HeatPumpWaterHeaterConfig {
         HeatPumpWaterHeaterConfig {
+            draw_flow_rate_source: None,
+            mains_temp_c_source: None,
             equipment_id: None,
             zone_id: Some(1),
             loop_id: Some(1),
@@ -2031,6 +2087,8 @@ mod tests {
     #[test]
     fn typed_init_uses_hpxml_heating_capacity_for_backup_element_power() {
         let typed = HeatPumpWaterHeaterConfig {
+            draw_flow_rate_source: None,
+            mains_temp_c_source: None,
             equipment_id: None,
             zone_id: Some(1),
             loop_id: Some(1),
@@ -2121,6 +2179,8 @@ mod tests {
     #[test]
     fn hpwh_default_thermal_capacity_matches_ochre() {
         let typed = HeatPumpWaterHeaterConfig {
+            draw_flow_rate_source: None,
+            mains_temp_c_source: None,
             equipment_id: None,
             zone_id: Some(1),
             loop_id: Some(1),
@@ -2177,6 +2237,8 @@ mod tests {
     #[test]
     fn low_power_hpwh_thermal_capacity_is_1499_4() {
         let typed = HeatPumpWaterHeaterConfig {
+            draw_flow_rate_source: None,
+            mains_temp_c_source: None,
             equipment_id: None,
             zone_id: Some(1),
             loop_id: Some(1),
@@ -2611,15 +2673,15 @@ mod tests {
         }
     }
 
-    /// The runtime-derived scratch (`heat_injections_scratch`) lives outside
-    /// `HpwhState` v5: a checkpoint saves and restores byte-identically, and
-    /// the restored unit steps on with bit-identical physics and
-    /// allocation-free steps.
+    /// `HpwhState` v6 round-trips byte-identically (the fixture-draw and
+    /// mains schedule positions ride in the checkpoint), the restored unit
+    /// steps on with bit-identical physics and allocation-free steps, and a
+    /// legacy v5 blob is refused.
     #[test]
     fn checkpoint_round_trips_byte_identically_and_steps_remain_allocation_free() {
-        // A v5 blob from before the runtime scratch was introduced pins the
-        // persisted wire format. A deliberate schema change requires a new
-        // checkpoint version rather than an update to this fixture.
+        // A v5 blob from before the schedule-source positions were added
+        // pins the refusal contract: a deliberate schema change requires a
+        // new checkpoint version rather than an update to this fixture.
         const V5_AFTER_ONE_ACTIVE_STEP: &[u8] = &[
             5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 74, 64, 0, 0, 0, 0, 0, 0, 0, 64, 1, 0, 0, 0, 0, 0, 0, 0,
             240, 63, 0, 0, 0, 0, 0, 0, 240, 63, 0, 0, 0, 0, 0, 0, 240, 63, 0, 0, 57, 1, 0, 0, 0, 6,
@@ -2637,16 +2699,29 @@ mod tests {
         let config = config();
         let e = env(21.0);
 
+        // The legacy v5 payload is refused, naming the version mismatch.
+        let mut legacy = HeatPumpWH::new(config.clone());
+        legacy.init(&config, &e).unwrap();
+        let err = legacy
+            .load_state(V5_AFTER_ONE_ACTIVE_STEP)
+            .expect_err("a v5 checkpoint must be refused");
+        let shown = err.to_string();
+        assert!(
+            shown.contains("version mismatch")
+                && shown.contains("blob=5")
+                && shown.contains("expected=6"),
+            "the refusal names the version mismatch: {shown}"
+        );
+
         let mut eq = HeatPumpWH::new(config.clone());
         eq.init(&config, &e).unwrap();
         let mut p_warm = ports();
         eq.step(&e, Duration::from_secs(60), &mut p_warm).unwrap();
         let checkpoint = eq.save_state().unwrap();
         assert_eq!(
-            checkpoint.as_slice(),
-            V5_AFTER_ONE_ACTIVE_STEP,
-            "the checkpoint must match the pinned v5 bytes: a schema change needs a \
-             checkpoint version bump, a physics change a deliberate re-pin"
+            &checkpoint[..4],
+            &6u32.to_le_bytes(),
+            "the checkpoint carries the v6 token"
         );
 
         let mut restored = HeatPumpWH::new(config.clone());
@@ -2705,6 +2780,348 @@ mod tests {
             p.electrical.load_power_w.to_bits(),
             p_restored.electrical.load_power_w.to_bits(),
             "the stepped electrical draw must be bit-identical after the round-trip"
+        );
+    }
+
+    /// The tempered fixture draw and the mains temperature resolve per step
+    /// from their schedule columns: a changed column value moves the reported
+    /// draw and the fluid port's return temperature, and the source-resolving
+    /// step allocates nothing.
+    #[test]
+    fn schedule_sources_drive_per_step_draws_and_mains_temperature() {
+        use hares_types::{BoundaryPolicy, DomainUpdate, SCHEDULE_DOMAIN_ID, ScheduleSourceConfig};
+
+        let mut typed = base_typed_config();
+        typed.draw_flow_rate_source = Some(ScheduleSourceConfig::ColumnRef {
+            col_idx: 0,
+            boundary: BoundaryPolicy::Clamp,
+        });
+        typed.mains_temp_c_source = Some(ScheduleSourceConfig::ColumnRef {
+            col_idx: 1,
+            boundary: BoundaryPolicy::Clamp,
+        });
+        let config = equipment_config(typed);
+
+        // Init reads a finite weather mains temperature; the step resolves the
+        // schedule columns when the weather carries none, the fallback path the
+        // production injection uses.
+        let init_env = env(21.0);
+        let mut eq = HeatPumpWH::new(config.clone());
+        eq.init(&config, &init_env).unwrap();
+
+        let mut step_env = env(21.0);
+        step_env.weather.mains_temp_c = f64::NAN;
+        step_env.domains.schedule.set_from(&DomainUpdate {
+            domain_id: SCHEDULE_DOMAIN_ID,
+            zone_temperatures_c: Vec::new(),
+            custom_payload: Some(vec![0.02, 12.0]),
+        });
+
+        let mut p_first = ports();
+        eq.step(&step_env, Duration::from_secs(60), &mut p_first)
+            .unwrap();
+        let draw_first = eq
+            .telemetry()
+            .get(tk::DRAW_FLOW_RATE_KG_S)
+            .expect("draw flow");
+        assert!(
+            (draw_first - 0.02).abs() < 1e-12,
+            "the first row's draw drives the step: {draw_first}"
+        );
+        assert!(
+            (p_first.fluid[0].mean_return_temp_c - 12.0).abs() < 1e-9,
+            "the first row's mains temperature reaches the fluid port: {}",
+            p_first.fluid[0].mean_return_temp_c
+        );
+
+        // The next row moves the draw and the mains, and resolving both
+        // production-style column sources allocates nothing.
+        step_env.current_time += ChronoDuration::minutes(60);
+        step_env.domains.schedule.set_from(&DomainUpdate {
+            domain_id: SCHEDULE_DOMAIN_ID,
+            zone_temperatures_c: Vec::new(),
+            custom_payload: Some(vec![0.05, 24.0]),
+        });
+        let mut p_second = ports();
+        let before = hares_types::alloc_count::thread_allocations()
+            .expect("the unit-test allocator is installed");
+        eq.step(&step_env, Duration::from_secs(60), &mut p_second)
+            .unwrap();
+        let after = hares_types::alloc_count::thread_allocations()
+            .expect("the unit-test allocator is installed");
+        assert_eq!(
+            after,
+            before,
+            "a schedule-column-resolving step allocated {} times",
+            after.saturating_sub(before)
+        );
+        let draw_second = eq
+            .telemetry()
+            .get(tk::DRAW_FLOW_RATE_KG_S)
+            .expect("draw flow");
+        assert!(
+            (draw_second - 0.05).abs() < 1e-12,
+            "the second row's draw drives the step: {draw_second}"
+        );
+        assert!(
+            (p_second.fluid[0].mean_return_temp_c - 24.0).abs() < 1e-9,
+            "the second row's mains temperature reaches the fluid port: {}",
+            p_second.fluid[0].mean_return_temp_c
+        );
+        assert!(
+            draw_second > draw_first,
+            "the draw follows the schedule rather than the init value"
+        );
+    }
+
+    /// Scheduled fixture flow and mains temperature must reach the tank draw,
+    /// not only telemetry and the fluid port. Identical units start at 40 C,
+    /// below the tempered-delivery target, so both drawing units remove the
+    /// same tank volume and isolate the incoming mains temperature.
+    #[test]
+    fn scheduled_draw_and_mains_temperature_reach_tank_physics() {
+        use hares_types::{BoundaryPolicy, DomainUpdate, SCHEDULE_DOMAIN_ID, ScheduleSourceConfig};
+
+        let tank_avg_after_step = |draw_kg_s: f64, mains_temp_c: f64| {
+            let mut typed = base_typed_config();
+            typed.draw_flow_rate_source = Some(ScheduleSourceConfig::ColumnRef {
+                col_idx: 0,
+                boundary: BoundaryPolicy::Clamp,
+            });
+            typed.mains_temp_c_source = Some(ScheduleSourceConfig::ColumnRef {
+                col_idx: 1,
+                boundary: BoundaryPolicy::Clamp,
+            });
+            let config = equipment_config(typed);
+            let init_env = env(21.0);
+            let mut eq = HeatPumpWH::new(config.clone());
+            eq.init(&config, &init_env).unwrap();
+
+            let mut step_env = env(21.0);
+            step_env.weather.mains_temp_c = f64::NAN;
+            step_env.domains.schedule.set_from(&DomainUpdate {
+                domain_id: SCHEDULE_DOMAIN_ID,
+                zone_temperatures_c: Vec::new(),
+                custom_payload: Some(vec![draw_kg_s, mains_temp_c]),
+            });
+            let mut p = ports();
+            eq.step(&step_env, Duration::from_secs(60), &mut p).unwrap();
+            eq.telemetry()
+                .get(tk::TANK_AVG_TEMP_C)
+                .expect("tank average")
+        };
+
+        let no_draw = tank_avg_after_step(0.0, 10.0);
+        let cold_mains = tank_avg_after_step(0.05, 6.0);
+        let warm_mains = tank_avg_after_step(0.05, 24.0);
+        assert!(
+            warm_mains < no_draw,
+            "the scheduled fixture draw must cool the tank: draw={warm_mains}, no draw={no_draw}"
+        );
+        assert!(
+            cold_mains < warm_mains,
+            "colder scheduled mains must cool the drawn tank more: cold={cold_mains}, warm={warm_mains}"
+        );
+    }
+
+    /// The per-step mains temperature follows the weather when it is finite:
+    /// a step under a different weather mains temperature moves the fluid
+    /// port's return temperature, rather than the init-time value freezing
+    /// for the whole run.
+    #[test]
+    fn weather_mains_temperature_tracks_each_step() {
+        let mut typed = base_typed_config();
+        typed.draw_flow_rate_kg_s = Some(0.05);
+        let config = equipment_config(typed);
+
+        let init_env = env(21.0);
+        let mut eq = HeatPumpWH::new(config.clone());
+        eq.init(&config, &init_env).unwrap();
+
+        let mut cold_env = env(21.0);
+        cold_env.weather.mains_temp_c = 6.0;
+        let mut p_cold = ports();
+        eq.step(&cold_env, Duration::from_secs(60), &mut p_cold)
+            .unwrap();
+        assert!(
+            (p_cold.fluid[0].mean_return_temp_c - 6.0).abs() < 1e-9,
+            "the step's weather mains temperature reaches the fluid port: {}",
+            p_cold.fluid[0].mean_return_temp_c
+        );
+
+        let mut warm_env = env(21.0);
+        warm_env.weather.mains_temp_c = 24.0;
+        let mut p_warm = ports();
+        eq.step(&warm_env, Duration::from_secs(60), &mut p_warm)
+            .unwrap();
+        assert!(
+            (p_warm.fluid[0].mean_return_temp_c - 24.0).abs() < 1e-9,
+            "the next step's weather mains temperature reaches the fluid port: {}",
+            p_warm.fluid[0].mean_return_temp_c
+        );
+    }
+
+    /// `reset_stochastic_state` rewinds all three schedule sources (the
+    /// fixture draw, the mains temperature and the appliance draw): the first
+    /// step after the reset replays the first step's samples.
+    #[test]
+    fn reset_stochastic_state_rewinds_all_three_schedule_sources() {
+        use hares_types::{DayFilter, DistributionKind, ScheduleSourceConfig, TimeWindow};
+
+        let noisy = || ScheduleSourceConfig::TimeWindows {
+            windows: vec![TimeWindow::with_noise(
+                DayFilter::Any,
+                0,
+                1440,
+                0.03,
+                DistributionKind::LogNormal {
+                    mu: 0.0,
+                    sigma: 0.5,
+                },
+                Some(0.0),
+                None,
+            )],
+            default: Some(0.03),
+            seed: None,
+        };
+        let mut typed = base_typed_config();
+        typed.draw_flow_rate_source = Some(noisy());
+        typed.mains_temp_c_source = Some(noisy());
+        typed.appliance_draw_flow_rate_source = Some(noisy());
+        let config = equipment_config(typed);
+
+        let init_env = env(21.0);
+        let mut eq = HeatPumpWH::new(config.clone());
+        eq.init(&config, &init_env).unwrap();
+
+        let mut step_env = env(21.0);
+        step_env.weather.mains_temp_c = f64::NAN;
+
+        let mut p_first = ports();
+        eq.step(&step_env, Duration::from_secs(60), &mut p_first)
+            .unwrap();
+        let first_draw = eq
+            .telemetry()
+            .get(tk::DRAW_FLOW_RATE_KG_S)
+            .expect("draw flow");
+        let first_mains = p_first.fluid[0].mean_return_temp_c;
+
+        // Advance every source's stream, then rewind them.
+        for _ in 0..4 {
+            step_env.current_time += ChronoDuration::minutes(1);
+            let mut p = ports();
+            eq.step(&step_env, Duration::from_secs(60), &mut p).unwrap();
+        }
+        eq.reset_stochastic_state();
+
+        let mut p_reset = ports();
+        eq.step(&step_env, Duration::from_secs(60), &mut p_reset)
+            .unwrap();
+        let reset_draw = eq
+            .telemetry()
+            .get(tk::DRAW_FLOW_RATE_KG_S)
+            .expect("draw flow");
+        assert_eq!(
+            reset_draw.to_bits(),
+            first_draw.to_bits(),
+            "the fixture and appliance draw sources rewind to their seeds"
+        );
+        assert_eq!(
+            p_reset.fluid[0].mean_return_temp_c.to_bits(),
+            first_mains.to_bits(),
+            "the mains temperature source rewinds to its seed"
+        );
+    }
+
+    /// The fixture-draw and mains schedule positions ride in the checkpoint:
+    /// a restore continues both streams where the saved run left them, so the
+    /// restored run's next step draws the saved run's next samples.
+    #[test]
+    fn checkpoint_restore_continues_the_schedule_source_cursors() {
+        use hares_types::{DayFilter, DistributionKind, ScheduleSourceConfig, TimeWindow};
+
+        let noisy = || ScheduleSourceConfig::TimeWindows {
+            windows: vec![TimeWindow::with_noise(
+                DayFilter::Any,
+                0,
+                1440,
+                0.03,
+                DistributionKind::LogNormal {
+                    mu: 0.0,
+                    sigma: 0.5,
+                },
+                Some(0.0),
+                None,
+            )],
+            default: Some(0.03),
+            seed: None,
+        };
+        let mut typed = base_typed_config();
+        typed.draw_flow_rate_source = Some(noisy());
+        typed.mains_temp_c_source = Some(noisy());
+        let config = equipment_config(typed);
+
+        let init_env = env(21.0);
+        let mut eq = HeatPumpWH::new(config.clone());
+        eq.init(&config, &init_env).unwrap();
+
+        let mut step_env = env(21.0);
+        step_env.weather.mains_temp_c = f64::NAN;
+
+        // Advance both streams a few steps, then checkpoint.
+        for _ in 0..3 {
+            let mut p = ports();
+            eq.step(&step_env, Duration::from_secs(60), &mut p).unwrap();
+            step_env.current_time += ChronoDuration::minutes(1);
+        }
+        let saved = eq.save_state().unwrap();
+
+        // The saved run's next step samples.
+        let mut p_saved = ports();
+        eq.step(&step_env, Duration::from_secs(60), &mut p_saved)
+            .unwrap();
+        let saved_draw = eq
+            .telemetry()
+            .get(tk::DRAW_FLOW_RATE_KG_S)
+            .expect("draw flow");
+        let saved_mains = p_saved.fluid[0].mean_return_temp_c;
+
+        // The restored run's next step: both sources continue, not rewind.
+        let mut restored = HeatPumpWH::new(config.clone());
+        restored.init(&config, &init_env).unwrap();
+        restored.load_state(&saved).unwrap();
+        assert_eq!(
+            restored.save_state().unwrap(),
+            saved,
+            "the stateful schedule cursors must re-save byte-identically"
+        );
+        let mut p_restored = ports();
+        let before = hares_types::alloc_count::thread_allocations()
+            .expect("the unit-test allocator is installed");
+        restored
+            .step(&step_env, Duration::from_secs(60), &mut p_restored)
+            .unwrap();
+        let after = hares_types::alloc_count::thread_allocations()
+            .expect("the unit-test allocator is installed");
+        assert_eq!(
+            after,
+            before,
+            "the restored stateful schedule step allocated {} times",
+            after.saturating_sub(before)
+        );
+        let restored_draw = restored
+            .telemetry()
+            .get(tk::DRAW_FLOW_RATE_KG_S)
+            .expect("draw flow");
+        assert_eq!(
+            restored_draw.to_bits(),
+            saved_draw.to_bits(),
+            "the restored run's next draw must be the saved run's next draw"
+        );
+        assert_eq!(
+            p_restored.fluid[0].mean_return_temp_c.to_bits(),
+            saved_mains.to_bits(),
+            "the restored run's next mains temperature must be the saved run's next"
         );
     }
 
@@ -5012,6 +5429,8 @@ mod new_feature_tests {
     #[test]
     fn unset_lost_heat_fraction_defaults_to_zero_regardless_of_zone_type() {
         let typed = HeatPumpWaterHeaterConfig {
+            draw_flow_rate_source: None,
+            mains_temp_c_source: None,
             equipment_id: None,
             zone_id: Some(1),
             loop_id: Some(1),

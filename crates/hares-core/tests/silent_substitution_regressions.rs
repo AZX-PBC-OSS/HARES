@@ -169,6 +169,8 @@ fn hpwh_config(loop_id: Option<u16>) -> EquipmentConfig {
         "HPWH".to_string(),
         "Heat Pump Water Heater".to_string(),
         HeatPumpWaterHeaterConfig {
+            draw_flow_rate_source: None,
+            mains_temp_c_source: None,
             equipment_id: None,
             zone_id: Some(1),
             loop_id,
