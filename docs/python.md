@@ -825,20 +825,20 @@ Maturin builds against the Python in the active virtualenv. Verify with
   calibration, widens its tank curve domain to `(0.0, 100.0) C`, and gates
   the backup element on the unit having one. Four manifests carry an HPWH
   and are re-captured. `leap_year_february_900s` moves
-  `total_energy_kwh.per_end_use.water_heating` 21.19 to 13.90 kWh,
-  `total_energy_kwh.gross_consumption_kwh` 255.77 to 250.44 kWh,
-  `peak_power_kw.per_end_use.water_heating` 2444.18 to 593.90 W and
-  `envelope_loads_kwh.hvac_heating_kwh` 253.86 to 257.14 kWh;
-  `weather_wrap_900s` moves water heating 15.47 to 12.88 kWh, gross 358.09
-  to 357.28 kWh and peak water heating 2371.22 to 581.64 W with heating
-  342.73 to 345.75 kWh. Its warm-up now reaches the 25-day cap without
-  converging (a 0.41657 delta C maximum-temperature residual against the
+  `total_energy_kwh.per_end_use.water_heating` 21.19 to 13.89 kWh,
+  `total_energy_kwh.gross_consumption_kwh` 211.05 to 205.61 kWh,
+  `peak_power_kw.per_end_use.water_heating` 2444.18 to 592.99 W and
+  `envelope_loads_kwh.hvac_heating_kwh` 187.21 to 190.21 kWh;
+  `weather_wrap_900s` moves water heating 15.47 to 12.89 kWh, gross 311.08
+  to 308.29 kWh and peak water heating 2371.22 to 581.83 W with heating
+  282.67 to 283.59 kWh. Its warm-up now reaches the 25-day cap without
+  converging (a 0.42079 delta C maximum-temperature residual against the
   0.4 tolerance), so the health product records the non-convergence and the
   run proceeds with the documented warning; the DST `full_year_900s_dst`
   moves water heating
-  1285.01 to 1071.11 kWh, gross 15551.71 to 15452.26 kWh and peak water
-  heating 2378.82 to 662.43 W, with envelope heating 12462.73 to 12635.83
-  kWh and cooling 473.67 to 476.03 kWh; `resstock_2025_fleet` carries no
+  1253.00 to 1080.49 kWh, gross 13607.09 to 13526.16 kWh and peak water
+  heating 2378.82 to 4501.00 W, with envelope heating 9747.34 to 9880.59
+  kWh and cooling 390.43 to 396.88 kWh; `resstock_2025_fleet` carries no
   metrics rows, and its aggregate frame's `Total Electric Power (kW)`,
   `Total Reactive Power (kVAR)`, `Heat Pump Water Heater Electric Power
   (kW)` and `Water Heating End Use Electric Power (kW)` columns move while

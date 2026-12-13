@@ -3,7 +3,7 @@
   "features": [],
   "defaults_dir": "python/hares/defaults",
   "defaults_digest": "0c7f6220071c254765a5c7c43451833d289a8a51039fd36232587635fa2f21a8",
-  "git_head": "3ab5d65dbef8f8b7ee2168fd630b3ac7de48b702",
+  "git_head": "f8a03c09cd9b04545c5a3671d717939fb9181400",
   "git_dirty": false,
   "metrics": [],
   "products": {
@@ -156,9 +156,9 @@
         },
         {
           "name": "Total Electric Power (kW)",
-          "digest": "6fe6fd3357f1e2476229842458a9ebe2cba6d545ab934a4de832b7b81c31e383",
+          "digest": "ec6d81c7cb54a4b6410a8a905e8b613f52fedd3b75bd0a5516ab1de2bc00adbe",
           "blocks": [
-            "6fe6fd3357f1e2476229842458a9ebe2cba6d545ab934a4de832b7b81c31e383"
+            "ec6d81c7cb54a4b6410a8a905e8b613f52fedd3b75bd0a5516ab1de2bc00adbe"
           ]
         },
         {
@@ -170,9 +170,9 @@
         },
         {
           "name": "Total Reactive Power (kVAR)",
-          "digest": "89bc5156f1c6c559b1ee9474badc08e55d3aa56c6ac9c94a1e14683813b78b17",
+          "digest": "b3515377a071a5b6354800b78c2070b80d44a002a3af69dfaf651e7bfb22f3b9",
           "blocks": [
-            "89bc5156f1c6c559b1ee9474badc08e55d3aa56c6ac9c94a1e14683813b78b17"
+            "b3515377a071a5b6354800b78c2070b80d44a002a3af69dfaf651e7bfb22f3b9"
           ]
         },
         {
@@ -205,9 +205,9 @@
         },
         {
           "name": "Heat Pump Water Heater Electric Power (kW)",
-          "digest": "d255d54c64b5e6973f0008695836420f2872606711bc2ae4ce1511a4e832f7d8",
+          "digest": "ecb2d0c8a97a3f7d922fcfdd6bfe327157289d3dc50c710f892c99a458d7d578",
           "blocks": [
-            "d255d54c64b5e6973f0008695836420f2872606711bc2ae4ce1511a4e832f7d8"
+            "ecb2d0c8a97a3f7d922fcfdd6bfe327157289d3dc50c710f892c99a458d7d578"
           ]
         },
         {
@@ -289,9 +289,9 @@
         },
         {
           "name": "Water Heating End Use Electric Power (kW)",
-          "digest": "d255d54c64b5e6973f0008695836420f2872606711bc2ae4ce1511a4e832f7d8",
+          "digest": "ecb2d0c8a97a3f7d922fcfdd6bfe327157289d3dc50c710f892c99a458d7d578",
           "blocks": [
-            "d255d54c64b5e6973f0008695836420f2872606711bc2ae4ce1511a4e832f7d8"
+            "ecb2d0c8a97a3f7d922fcfdd6bfe327157289d3dc50c710f892c99a458d7d578"
           ]
         },
         {
@@ -960,7 +960,7 @@
           {
             "name": "heating_capacity_w",
             "unit": "W",
-            "bits": "0x409af40000000000"
+            "bits": "0x409cb9bd4201d81c"
           },
           {
             "name": "setpoint_c",
