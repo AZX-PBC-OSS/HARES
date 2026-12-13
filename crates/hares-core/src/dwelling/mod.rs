@@ -561,6 +561,17 @@ impl DwellingProfilingSummary {
     }
 }
 
+/// Total combustion input across every fuel the output schema's historical
+/// gas meters carry. Electric port contributions use the electric total.
+fn total_combustion_fuel_w(ports: &PortSlots) -> f64 {
+    ALL_FUEL_TYPES
+        .iter()
+        .copied()
+        .filter(|fuel| hares_output::fuel_reports_gas_power_column(*fuel))
+        .map(|fuel| ports.fuel.get(fuel))
+        .sum()
+}
+
 /// Single-step observable output.
 ///
 /// A caller that steps in a loop reuses one result and lets the step
@@ -580,7 +591,8 @@ pub struct StepResult {
     pub hvac_heating_w: f64,
     /// Thermal energy removed from the zone by HVAC cooling equipment (W, positive = heat removed).
     pub hvac_cooling_w: f64,
-    /// Total gas fuel consumption across all equipment (W).
+    /// Total combustion fuel consumption across all equipment (W), carried
+    /// by the public API's historical gas channel.
     pub gas_power_w: f64,
 }
 

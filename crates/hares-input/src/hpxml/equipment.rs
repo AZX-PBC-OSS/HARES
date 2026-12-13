@@ -286,7 +286,7 @@ where
     })
 }
 
-fn fuel_type_label(fuel_type: FuelType) -> String {
+pub(crate) fn fuel_type_label(fuel_type: FuelType) -> String {
     match fuel_type {
         FuelType::Electric => "electricity",
         FuelType::Gas => "natural gas",

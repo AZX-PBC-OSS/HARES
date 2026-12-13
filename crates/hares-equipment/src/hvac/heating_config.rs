@@ -35,6 +35,12 @@ pub struct GasFurnaceConfig {
     pub capacity_w: f64,
     /// Required; resolver errors if absent.
     pub afue: f64,
+    /// The fuel the furnace burns. A combustion furnace accepts `Gas`,
+    /// `Propane`, `Oil`, `Wood`, `Coal`, and `WoodPellet`; the electric and
+    /// no-fuel variants are rejected fail-closed by [`Self::validate`].
+    /// Defaults to natural gas.
+    #[serde(default = "default_combustion_fuel_type")]
+    pub fuel_type: FuelType,
     /// Fraction of the heating load this unit serves, sourced from HPXML
     /// `FractionHeatLoadServed`; absent means the whole load. Equipment
     /// initialization validates it fail-closed and applies it as the runtime
@@ -83,6 +89,7 @@ impl Default for GasFurnaceConfig {
             zone_id: None,
             capacity_w: 0.0,
             afue: 0.80,
+            fuel_type: default_combustion_fuel_type(),
             fraction_load_served: None,
             fan_power_w: None,
             fan_power_w_per_m3_s: None,
@@ -115,6 +122,7 @@ impl GasFurnaceConfig {
                 self.afue
             )));
         }
+        validate_combustion_fuel("GasFurnaceConfig", self.fuel_type)?;
         validate_load_fraction(
             "GasFurnaceConfig",
             "fraction_load_served",
@@ -218,6 +226,12 @@ pub struct GasBoilerConfig {
     pub capacity_w: f64,
     /// Required; resolver errors if absent.
     pub afue: f64,
+    /// The fuel the boiler burns. A combustion boiler accepts `Gas`,
+    /// `Propane`, `Oil`, `Wood`, `Coal`, and `WoodPellet`; the electric and
+    /// no-fuel variants are rejected fail-closed by [`Self::validate`].
+    /// Defaults to natural gas.
+    #[serde(default = "default_combustion_fuel_type")]
+    pub fuel_type: FuelType,
     /// Fraction of the heating load this unit serves, sourced from HPXML
     /// `FractionHeatLoadServed`; absent means the whole load. Equipment
     /// initialization validates it fail-closed and applies it as the runtime
@@ -285,6 +299,7 @@ impl Default for GasBoilerConfig {
             loop_id: None,
             capacity_w: 0.0,
             afue: 0.80,
+            fuel_type: default_combustion_fuel_type(),
             fraction_load_served: None,
             flow_rate_kg_s: default_flow_rate_kg_s(),
             return_temp_c: default_return_temp_c(),
@@ -342,6 +357,7 @@ impl GasBoilerConfig {
                 self.flue_loss_fraction
             )));
         }
+        validate_combustion_fuel("GasBoilerConfig", self.fuel_type)?;
         validate_load_fraction(
             "GasBoilerConfig",
             "fraction_load_served",
@@ -576,6 +592,33 @@ fn default_fluid_type() -> FluidType {
     FluidType::Water
 }
 
+/// The default fuel for a combustion furnace or boiler: natural gas.
+fn default_combustion_fuel_type() -> FuelType {
+    FuelType::Gas
+}
+
+/// Reject a fuel that a combustion furnace or boiler cannot burn, naming
+/// the equipment and the rejected fuel.
+///
+/// The shared contract between the typed configs' `validate()` and the HPXML
+/// boundary: `Gas`, `Propane`, `Oil`, `Wood`, `Coal`, and `WoodPellet` are
+/// combustion fuels; `Electric` and `None` fail closed.
+pub fn validate_combustion_fuel(equipment: &str, fuel: FuelType) -> crate::Result<()> {
+    use hares_types::HaresError;
+    match fuel {
+        FuelType::Gas
+        | FuelType::Propane
+        | FuelType::Oil
+        | FuelType::Wood
+        | FuelType::Coal
+        | FuelType::WoodPellet => Ok(()),
+        FuelType::Electric | FuelType::None => Err(HaresError::Equipment(format!(
+            "{equipment}: fuel_type must be a combustion fuel \
+             (Gas, Propane, Oil, Wood, Coal, WoodPellet), got {fuel:?}"
+        ))),
+    }
+}
+
 /// The the gas furnace's config's fields as the input schema publishes them.
 impl hares_types::DescribeFields for GasFurnaceConfig {
     fn fields() -> Vec<hares_types::FieldSchema> {
@@ -615,6 +658,13 @@ impl hares_types::DescribeFields for GasFurnaceConfig {
                     description: Some(
                         "the furnace's or boiler's annual fuel utilisation efficiency",
                     ),
+                    ..Default::default()
+                },
+            ),
+            (
+                "fuel_type",
+                hares_types::FieldMeta {
+                    description: Some("the equipment's combustion fuel"),
                     ..Default::default()
                 },
             ),
@@ -807,6 +857,13 @@ impl hares_types::DescribeFields for GasBoilerConfig {
                     description: Some(
                         "the furnace's or boiler's annual fuel utilisation efficiency",
                     ),
+                    ..Default::default()
+                },
+            ),
+            (
+                "fuel_type",
+                hares_types::FieldMeta {
+                    description: Some("the equipment's combustion fuel"),
                     ..Default::default()
                 },
             ),
@@ -1773,6 +1830,121 @@ mod tests {
                 err.to_string().contains("fan_power_w_per_m3_s"),
                 "the error names the field: {err}"
             );
+        }
+    }
+
+    /// Both combustion heating configs accept every combustion fuel and
+    /// reject the electric and no-fuel variants fail-closed, naming the
+    /// equipment and the rejected fuel.
+    #[test]
+    fn combustion_heating_configs_validate_fuel() {
+        use hares_types::HaresError;
+
+        for fuel in [
+            FuelType::Gas,
+            FuelType::Propane,
+            FuelType::Oil,
+            FuelType::Wood,
+            FuelType::Coal,
+            FuelType::WoodPellet,
+        ] {
+            GasFurnaceConfig {
+                capacity_w: 10_000.0,
+                afue: 0.80,
+                fuel_type: fuel,
+                ..GasFurnaceConfig::default()
+            }
+            .validate()
+            .unwrap_or_else(|e| panic!("GasFurnaceConfig fuel {fuel:?} must be valid: {e}"));
+            GasBoilerConfig {
+                capacity_w: 10_000.0,
+                afue: 0.80,
+                fuel_type: fuel,
+                ..GasBoilerConfig::default()
+            }
+            .validate()
+            .unwrap_or_else(|e| panic!("GasBoilerConfig fuel {fuel:?} must be valid: {e}"));
+        }
+
+        for fuel in [FuelType::Electric, FuelType::None] {
+            let err = GasFurnaceConfig {
+                capacity_w: 10_000.0,
+                afue: 0.80,
+                fuel_type: fuel,
+                ..GasFurnaceConfig::default()
+            }
+            .validate()
+            .expect_err("an electric GasFurnaceConfig is rejected");
+            assert!(matches!(err, HaresError::Equipment(_)), "{err}");
+            assert!(err.to_string().contains("GasFurnaceConfig"), "{err}");
+            assert!(err.to_string().contains(&format!("{fuel:?}")), "{err}");
+
+            let err = GasBoilerConfig {
+                capacity_w: 10_000.0,
+                afue: 0.80,
+                fuel_type: fuel,
+                ..GasBoilerConfig::default()
+            }
+            .validate()
+            .expect_err("an electric GasBoilerConfig is rejected");
+            assert!(matches!(err, HaresError::Equipment(_)), "{err}");
+            assert!(err.to_string().contains("GasBoilerConfig"), "{err}");
+            assert!(err.to_string().contains(&format!("{fuel:?}")), "{err}");
+        }
+    }
+
+    /// An absent `fuel_type` defaults to natural gas and a present one
+    /// round-trips through serde, so the HPXML/Python boundaries carry the
+    /// combustion fuel without a spurious default.
+    #[test]
+    fn combustion_configs_default_and_round_trip_the_fuel_type() {
+        let absent: GasFurnaceConfig =
+            serde_json::from_value(serde_json::json!({"capacity_w": 1000.0, "afue": 0.8}))
+                .expect("an absent fuel_type deserializes");
+        assert_eq!(absent.fuel_type, FuelType::Gas);
+        let absent: GasBoilerConfig =
+            serde_json::from_value(serde_json::json!({"capacity_w": 1000.0, "afue": 0.8}))
+                .expect("an absent fuel_type deserializes");
+        assert_eq!(absent.fuel_type, FuelType::Gas);
+
+        for fuel in [
+            FuelType::Gas,
+            FuelType::Propane,
+            FuelType::Oil,
+            FuelType::Wood,
+            FuelType::Coal,
+            FuelType::WoodPellet,
+        ] {
+            let gf = GasFurnaceConfig {
+                capacity_w: 1000.0,
+                afue: 0.8,
+                fuel_type: fuel,
+                ..GasFurnaceConfig::default()
+            };
+            let expected = serde_json::to_value(fuel).expect("fuel serializes");
+            let value = serde_json::to_value(&gf).expect("serialize");
+            assert_eq!(
+                value.get("fuel_type"),
+                Some(&expected),
+                "the furnace's fuel is serialized"
+            );
+            let recovered: GasFurnaceConfig = serde_json::from_value(value).expect("deserialize");
+            assert_eq!(recovered.fuel_type, fuel);
+
+            let gb = GasBoilerConfig {
+                capacity_w: 1000.0,
+                afue: 0.8,
+                fuel_type: fuel,
+                ..GasBoilerConfig::default()
+            };
+            let value = serde_json::to_value(&gb).expect("serialize");
+            assert_eq!(
+                value.get("fuel_type"),
+                Some(&expected),
+                "the boiler's fuel is serialized"
+            );
+            let recovered: GasBoilerConfig = serde_json::from_value(value).expect("deserialize");
+            assert_eq!(recovered.fuel_type, fuel);
         }
     }
 }

@@ -130,6 +130,7 @@ fn oracle_gas_furnace_24h_constant_heating() {
             zone_id: Some(1),
             capacity_w,
             afue,
+            fuel_type: FuelType::Gas,
             fraction_load_served: None,
             fan_power_w: Some(0.0),
             fan_power_w_per_m3_s: None,

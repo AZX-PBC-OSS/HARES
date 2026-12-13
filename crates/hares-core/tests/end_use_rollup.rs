@@ -195,6 +195,83 @@ fn pool_and_hot_tub_heaters_are_not_hvac() {
 // input's fields, so it is a compile RED at the parent); this file's
 // tests run at the parent.
 
+/// A propane furnace's fuel joins the same totals as every other combustion
+/// device on both the public step result and the recorded gas meters.
+#[test]
+fn non_gas_combustion_furnace_closes_step_and_frame_gas_totals() {
+    let mut dwelling = build_dwelling_with_overrides(
+        "base.xml",
+        serde_json::json!({"Gas Furnace": {"fuel_type": "Propane"}}),
+        false,
+        "verbosity = 8",
+    );
+    let mut saw_furnace_fuel = false;
+    for _ in 0..12 {
+        let step = dwelling.step().expect("the propane dwelling steps");
+        let furnace_fuel_w = dwelling
+            .equipment()
+            .iter()
+            .find(|eq| eq.descriptor().name == "Gas Furnace")
+            .and_then(|eq| eq.core_output().flows.fuel_w)
+            .map_or(0.0, |fuel| {
+                assert_eq!(fuel.fuel_type, hares_types::FuelType::Propane);
+                fuel.consumption_w
+            });
+        if furnace_fuel_w > 0.0 {
+            saw_furnace_fuel = true;
+            let equipment_fuel_w: f64 = dwelling
+                .equipment()
+                .iter()
+                .map(|eq| {
+                    eq.core_output()
+                        .flows
+                        .fuel_w
+                        .map_or(0.0, |fuel| fuel.consumption_w)
+                })
+                .sum();
+            assert!(
+                (step.gas_power_w - equipment_fuel_w).abs() < 1e-9,
+                "the step's total gas power {} W must include the propane furnace \
+                 and equal all equipment fuel input {equipment_fuel_w} W",
+                step.gas_power_w
+            );
+            break;
+        }
+    }
+    assert!(
+        saw_furnace_fuel,
+        "the winter fixture must fire its propane furnace"
+    );
+
+    let result = dwelling.finish().expect("the propane run finishes");
+    let columns = report_columns(&result);
+    let total_name = "Total Gas Power (therms/hour)";
+    let total = columns
+        .iter()
+        .find(|(name, _)| name == total_name)
+        .expect("the frame carries the total gas meter")
+        .1
+        .as_slice();
+    let instance_columns: Vec<&[f64]> = columns
+        .iter()
+        .filter(|(name, _)| name.ends_with(" Gas Power (therms/hour)") && name != total_name)
+        .map(|(_, values)| values.as_slice())
+        .collect();
+    assert!(
+        instance_columns
+            .iter()
+            .any(|values| values.iter().any(|value| *value > 0.0)),
+        "the frame must exercise a firing combustion device"
+    );
+    for (row, actual) in total.iter().copied().enumerate() {
+        let expected: f64 = instance_columns.iter().map(|values| values[row]).sum();
+        assert!(
+            (actual - expected).abs() < 1e-9 + 1e-9 * expected.abs(),
+            "row {row}: total gas {actual} must equal the combustion-instance sum {expected}"
+        );
+    }
+}
+
 /// The hybrid battery override: a DC array that attaches to the sample's
 /// roof under self-consumption control.
 fn hybrid_battery_override() -> serde_json::Value {

@@ -867,6 +867,8 @@ impl Equipment for GasFurnace {
         typed.validate()?;
         self.rated_capacity_w = typed.capacity_w.max(0.0);
         self.fuel_efficiency = typed.afue;
+        self.fuel_type = typed.fuel_type;
+        self.descriptor.fuel = self.fuel_type;
         let airflow_m3_s = self.rated_capacity_w * self.hvac.config.airflow_m3_s_per_w;
         // The SI specific fan power wins over the absolute `fan_power_w`.
         // The core carries that specific value, or its default when neither
@@ -1654,8 +1656,8 @@ mod tests {
     use chrono::{Duration as ChronoDuration, FixedOffset, TimeZone};
     use hares_physics::constants::W_PER_TON;
     use hares_types::{
-        ControlSignal, CoreCapabilities, DRLevel, EnvironmentState, ExecutionStage, GridState,
-        OperatingMode, PortSlots, ThermalAccumulator, WeatherState, ZoneId, ZoneState,
+        ControlSignal, CoreCapabilities, DRLevel, EnvironmentState, ExecutionStage, FuelType,
+        GridState, OperatingMode, PortSlots, ThermalAccumulator, WeatherState, ZoneId, ZoneState,
         telemetry_keys as tk,
     };
 
@@ -3658,5 +3660,95 @@ mod tests {
             assert_eq!(ports_nopf.electrical.reactive_power_var, 0.0);
         }
         assert!(any_reactive, "the pf 0.87 twin must produce reactive power");
+    }
+
+    /// A gas furnace carries its configured combustion fuel onto its
+    /// descriptor, its fuel port, and its `CoreOutput`, and restores the
+    /// same fuel from a checkpoint.
+    #[test]
+    fn gas_furnace_carries_configured_combustion_fuel() {
+        let cfg = EquipmentConfig::from_typed(
+            "GF".to_string(),
+            "Gas Furnace".to_string(),
+            GasFurnaceConfig {
+                afue: 0.8,
+                capacity_w: 10_000.0,
+                fan_power_w: Some(0.0),
+                fuel_type: FuelType::Propane,
+                zone_id: Some(1),
+                ..GasFurnaceConfig::default()
+            },
+        )
+        .unwrap();
+        let env = env(18.0);
+        let mut eq = GasFurnace::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        assert_eq!(eq.descriptor().fuel, FuelType::Propane);
+
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.update_control(&env);
+        eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+        assert!(
+            ports.fuel.get(FuelType::Propane) > 0.0,
+            "the burner's fuel port carries the configured propane"
+        );
+        assert_eq!(
+            ports.fuel.get(FuelType::Gas),
+            0.0,
+            "the burner must not report gas when it burns propane"
+        );
+        assert_eq!(
+            eq.core_output()
+                .flows
+                .fuel_w
+                .expect("a firing furnace publishes a fuel flow")
+                .fuel_type,
+            FuelType::Propane
+        );
+
+        let state = eq.save_state().unwrap();
+        let mut restored = GasFurnace::new(cfg.clone());
+        restored.init(&cfg, &env).unwrap();
+        restored.load_state(&state).unwrap();
+        assert_eq!(restored.descriptor().fuel, FuelType::Propane);
+        assert_eq!(
+            restored
+                .core_output()
+                .flows
+                .fuel_w
+                .expect("the restored output carries a fuel flow")
+                .fuel_type,
+            FuelType::Propane,
+            "a checkpoint restore keeps the configured combustion fuel"
+        );
+    }
+
+    /// The combustion config refuses the electric and no-fuel variants at
+    /// init, naming the rejected fuel.
+    #[test]
+    fn gas_furnace_rejects_electric_and_no_fuel() {
+        for fuel in [FuelType::Electric, FuelType::None] {
+            let cfg = EquipmentConfig::from_typed(
+                "GF".to_string(),
+                "Gas Furnace".to_string(),
+                GasFurnaceConfig {
+                    afue: 0.8,
+                    capacity_w: 10_000.0,
+                    fuel_type: fuel,
+                    zone_id: Some(1),
+                    ..GasFurnaceConfig::default()
+                },
+            )
+            .unwrap();
+            let mut eq = GasFurnace::new(cfg.clone());
+            let err = eq
+                .init(&cfg, &env(18.0))
+                .expect_err("a non-combustion fuel is rejected at init");
+            assert!(err.to_string().contains("fuel_type"), "{err}");
+            assert!(err.to_string().contains(&format!("{fuel:?}")), "{err}");
+        }
     }
 }

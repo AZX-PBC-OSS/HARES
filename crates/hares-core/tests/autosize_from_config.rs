@@ -428,3 +428,67 @@ fn from_config_preserves_hpwh_tank_nodes_and_curves_through_autosizing() {
          got {cop}"
     );
 }
+
+/// Every HPXML heating-system fuel label paired with the enum it must
+/// resolve to.
+const COMBUSTION_FUELS: &[(&str, hares_types::FuelType)] = &[
+    ("natural gas", hares_types::FuelType::Gas),
+    ("propane", hares_types::FuelType::Propane),
+    ("fuel oil", hares_types::FuelType::Oil),
+    ("wood", hares_types::FuelType::Wood),
+    ("coal", hares_types::FuelType::Coal),
+    ("wood pellets", hares_types::FuelType::WoodPellet),
+];
+
+/// The minimal single-furnace HPXML with an explicit heating capacity, so
+/// the direct (non-autosized) resolution path builds the typed config.
+fn furnace_with_heating_capacity_hpxml(fuel: &str) -> String {
+    furnace_without_heating_capacity_hpxml().replace(
+        "<HeatingSystemFuel>natural gas</HeatingSystemFuel>",
+        &format!(
+            "<HeatingSystemFuel>{fuel}</HeatingSystemFuel>\
+             <HeatingCapacity units=\"Btu/h\">60000</HeatingCapacity>"
+        ),
+    )
+}
+
+/// The direct (non-autosized) HPXML path keeps the declared combustion fuel
+/// on the assembled equipment's descriptor.
+#[test]
+fn from_config_direct_hpxml_preserves_combustion_fuel() {
+    for (label, expected) in COMBUSTION_FUELS {
+        let hpxml = furnace_with_heating_capacity_hpxml(label);
+        let dwelling = build_minimal_dwelling(&hpxml);
+        let furnace = dwelling
+            .equipment()
+            .iter()
+            .find(|e| e.descriptor().name == "Gas Furnace")
+            .expect("the direct dwelling assembles a combustion furnace");
+        assert_eq!(
+            furnace.descriptor().fuel,
+            *expected,
+            "a directly resolved {label} furnace must keep its fuel"
+        );
+    }
+}
+
+/// An autosized combustion furnace keeps the fuel its HPXML declared: the
+/// capacity rebuild reads `fuel_type` from the spec's parameter bag rather
+/// than falling back to the natural-gas default.
+#[test]
+fn from_config_autosizing_preserves_combustion_fuel() {
+    for (label, expected) in COMBUSTION_FUELS {
+        let hpxml = furnace_without_heating_capacity_hpxml().replace("natural gas", label);
+        let dwelling = build_minimal_dwelling(&hpxml);
+        let furnace = dwelling
+            .equipment()
+            .iter()
+            .find(|e| e.descriptor().name == "Gas Furnace")
+            .expect("the autosized dwelling assembles a combustion furnace");
+        assert_eq!(
+            furnace.descriptor().fuel,
+            *expected,
+            "an autosized {label} furnace must keep its fuel through the capacity rebuild"
+        );
+    }
+}

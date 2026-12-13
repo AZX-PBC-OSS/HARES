@@ -1008,6 +1008,8 @@ impl Equipment for GasBoiler {
         self.zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.zip.pf);
         typed.validate()?;
         self.rated_capacity_w = typed.capacity_w.max(0.0);
+        self.fuel_type = typed.fuel_type;
+        self.descriptor.fuel = self.fuel_type;
         self.fluid_type = typed.fluid_type;
         self.flow_rate_kg_s = typed.flow_rate_kg_s.max(0.0);
         self.default_return_temp_c = typed.return_temp_c;
@@ -1788,8 +1790,9 @@ mod tests {
     use hares_physics::constants::cp_j_kg_k;
     use hares_types::{
         ControlSignal, CoreCapabilities, DRLevel, DomainUpdate, EnvironmentState, ExecutionStage,
-        FLUID, FluidDomainPayload, FluidLoopState, FluidType, GridState, LoopId, OperatingMode,
-        PortSlots, ThermalAccumulator, WeatherState, ZoneId, ZoneState, telemetry_keys as tk,
+        FLUID, FluidDomainPayload, FluidLoopState, FluidType, FuelType, GridState, LoopId,
+        OperatingMode, PortSlots, ThermalAccumulator, WeatherState, ZoneId, ZoneState,
+        telemetry_keys as tk,
     };
 
     use super::{
@@ -3791,5 +3794,100 @@ mod tests {
             .filter(|p| p.port_type == hares_types::PortType::Fluid)
             .collect();
         assert_eq!(fluid_ports[0].fluid_type, Some(FluidType::Water));
+    }
+
+    /// A gas boiler carries its configured combustion fuel onto its
+    /// descriptor, its fuel port, and its `CoreOutput`, and restores the
+    /// same fuel from a checkpoint.
+    #[test]
+    fn gas_boiler_carries_configured_combustion_fuel() {
+        let cfg = EquipmentConfig::from_typed(
+            "GB".to_string(),
+            "Gas Boiler".to_string(),
+            GasBoilerConfig {
+                zone_id: Some(1),
+                loop_id: Some(1),
+                afue: 0.88,
+                capacity_w: 15_000.0,
+                fuel_type: FuelType::Oil,
+                ..GasBoilerConfig::default()
+            },
+        )
+        .unwrap();
+        let env = env(18.0);
+        let mut eq = GasBoiler::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        assert_eq!(eq.descriptor().fuel, FuelType::Oil);
+
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            fluid: vec![hares_types::FluidAccumulator::new(
+                LoopId(1),
+                FluidType::Water,
+            )],
+            ..PortSlots::default()
+        };
+        eq.update_control(&env);
+        eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+        assert!(
+            ports.fuel.get(FuelType::Oil) > 0.0,
+            "the burner's fuel port carries the configured oil"
+        );
+        assert_eq!(
+            ports.fuel.get(FuelType::Gas),
+            0.0,
+            "the burner must not report gas when it burns oil"
+        );
+        assert_eq!(
+            eq.core_output()
+                .flows
+                .fuel_w
+                .expect("a firing boiler publishes a fuel flow")
+                .fuel_type,
+            FuelType::Oil
+        );
+
+        let state = eq.save_state().unwrap();
+        let mut restored = GasBoiler::new(cfg.clone());
+        restored.init(&cfg, &env).unwrap();
+        restored.load_state(&state).unwrap();
+        assert_eq!(restored.descriptor().fuel, FuelType::Oil);
+        assert_eq!(
+            restored
+                .core_output()
+                .flows
+                .fuel_w
+                .expect("the restored output carries a fuel flow")
+                .fuel_type,
+            FuelType::Oil,
+            "a checkpoint restore keeps the configured combustion fuel"
+        );
+    }
+
+    /// The combustion config refuses the electric and no-fuel variants at
+    /// init, naming the rejected fuel.
+    #[test]
+    fn gas_boiler_rejects_electric_and_no_fuel() {
+        for fuel in [FuelType::Electric, FuelType::None] {
+            let cfg = EquipmentConfig::from_typed(
+                "GB".to_string(),
+                "Gas Boiler".to_string(),
+                GasBoilerConfig {
+                    zone_id: Some(1),
+                    loop_id: Some(1),
+                    afue: 0.88,
+                    capacity_w: 15_000.0,
+                    fuel_type: fuel,
+                    ..GasBoilerConfig::default()
+                },
+            )
+            .unwrap();
+            let mut eq = GasBoiler::new(cfg.clone());
+            let err = eq
+                .init(&cfg, &env(18.0))
+                .expect_err("a non-combustion fuel is rejected at init");
+            assert!(err.to_string().contains("fuel_type"), "{err}");
+            assert!(err.to_string().contains(&format!("{fuel:?}")), "{err}");
+        }
     }
 }

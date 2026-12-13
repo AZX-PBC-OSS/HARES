@@ -15,6 +15,7 @@ use hares_equipment::hvac::heat_pump_config::{
 use hares_equipment::hvac::heating_config::{
     DuctConfig, ElectricBaseboardConfig, ElectricBoilerConfig, ElectricFurnaceConfig,
     GasBoilerConfig, GasFurnaceConfig, HvacSetpointConfig, IdealHvacConfig,
+    validate_combustion_fuel,
 };
 use hares_equipment::{ConfigPayload, EquipmentConfig, SetpointReconciliation};
 use hares_types::{FuelType, HaresError, ScheduleSourceConfig, Warning};
@@ -24,11 +25,11 @@ use super::building::{
     Boundary, BoundaryType, Building, DuctLocation, ValueKind, XmlNode, Zone, ZoneType,
     parse_value_with_units,
 };
-use super::equipment::{EquipmentSpec, build_spec};
+use super::equipment::{EquipmentSpec, build_spec, fuel_type_label};
 use super::hvac_values::{EfficiencyChannel, HvacEfficiency, HvacSystem, HvacSystemKind};
 use super::validation::ValidationError;
 use super::xml_helpers::{
-    child_f64, child_f64_in_system, child_text, descendants_named, element_id,
+    child_f64, child_f64_in_system, child_text, descendants_named, element_id, param_fuel,
 };
 use hares_physics::constants::{
     BOILER_AUXILIARY_HOURS_PER_YEAR, BTU_PER_HR_PER_W, CFM_TO_M3_S,
@@ -2066,6 +2067,8 @@ fn try_build_gas_furnace_config(
 ) -> std::result::Result<EquipmentConfig, HpxmlError> {
     let capacity_w = heating_capacity_w_from_params(params, name, "Gas Furnace")?;
     let afue = afue_from_params(params, name, "Gas Furnace")?;
+    let fuel_type = param_fuel(name, params)?;
+    validate_combustion_fuel("Gas Furnace", fuel_type)?;
     let n_speeds = n_speeds_from_params(name, params)?;
     let (fan_power_w, fan_power_w_per_m3_s) =
         furnace_fan_power_from_params(params, name, "Gas Furnace")?;
@@ -2092,6 +2095,7 @@ fn try_build_gas_furnace_config(
         equipment_id: None,
         zone_id,
         afue,
+        fuel_type,
         fraction_load_served: params.get("fraction_load_served").and_then(Value::as_f64),
         capacity_w,
         number_of_speeds: n_speeds,
@@ -2190,6 +2194,8 @@ fn try_build_gas_boiler_config(
 ) -> std::result::Result<EquipmentConfig, HpxmlError> {
     let capacity_w = heating_capacity_w_from_params(params, name, "Gas Boiler")?;
     let afue = afue_from_params(params, name, "Gas Boiler")?;
+    let fuel_type = param_fuel(name, params)?;
+    validate_combustion_fuel("Gas Boiler", fuel_type)?;
     let n_speeds = n_speeds_from_params(name, params)?;
     let fan_power_w = fan_power_from_params(params);
 
@@ -2236,6 +2242,7 @@ fn try_build_gas_boiler_config(
         zone_id,
         loop_id: loop_id_from_params(params),
         afue,
+        fuel_type,
         fraction_load_served: params.get("fraction_load_served").and_then(Value::as_f64),
         capacity_w,
         number_of_speeds: n_speeds,
@@ -3597,6 +3604,14 @@ pub(super) fn resolve_hvac(
         params.insert(
             "zone_id".to_string(),
             json!(conditioned_zone_id(building, &name)?),
+        );
+        // The canonical name only fixes the class; the fuel is a distinct
+        // axis that non-electric combustion systems (oil, propane, wood,
+        // coal, wood pellets) carry onto the typed config, so the builders
+        // read it from the same parameter bag the autosize rebuild uses.
+        params.insert(
+            "fuel_type".to_string(),
+            Value::String(fuel_type_label(fuel)),
         );
         let typed_config = match name.as_str() {
             "Gas Furnace" => match try_build_gas_furnace_config(&name, &params, &duct_params) {
@@ -14324,5 +14339,80 @@ mod tests {
             (backup_eir - expected).abs() < 1e-9,
             "Percent 95 must normalize to 0.95 before inversion: expected {expected}, got {backup_eir}"
         );
+    }
+
+    /// Every combustion fuel reaches the spec, the parameter bag, and the
+    /// typed config on the real HPXML resolution path for both furnace and
+    /// boiler classes.
+    #[test]
+    fn combustion_heating_systems_resolve_their_fuel() {
+        for (fuel_label, expected) in [
+            ("natural gas", FuelType::Gas),
+            ("propane", FuelType::Propane),
+            ("fuel oil", FuelType::Oil),
+            ("wood", FuelType::Wood),
+            ("coal", FuelType::Coal),
+            ("wood pellets", FuelType::WoodPellet),
+        ] {
+            let expected_variant = serde_json::to_value(expected).expect("fuel serializes");
+            for (expected_name, system_type) in
+                [("Gas Furnace", "Furnace"), ("Gas Boiler", "Boiler")]
+            {
+                let systems = heating_system_systems(
+                    system_type,
+                    fuel_label,
+                    "<AnnualHeatingEfficiency><Units>AFUE</Units><Value>0.85</Value></AnnualHeatingEfficiency>",
+                    "",
+                );
+                let specs = resolve_systems(&systems)
+                    .unwrap_or_else(|err| panic!("{expected_name} {fuel_label}: {err}"));
+                assert_eq!(specs.len(), 1, "{expected_name} {fuel_label}: one spec");
+                let spec = &specs[0];
+                assert_eq!(spec.name, expected_name);
+                assert_eq!(
+                    spec.fuel_type, expected,
+                    "{expected_name} {fuel_label}: spec fuel"
+                );
+                assert_eq!(
+                    spec.parameters.get("fuel_type").and_then(Value::as_str),
+                    Some(fuel_label),
+                    "{expected_name} {fuel_label}: parameter bag fuel"
+                );
+                let typed = spec.typed_config.as_ref().expect("typed config");
+                let hares_equipment::ConfigPayload::Typed { data, .. } = &typed.payload else {
+                    panic!("{expected_name} {fuel_label} must carry a typed payload");
+                };
+                assert_eq!(
+                    data.get("fuel_type"),
+                    Some(&expected_variant),
+                    "{expected_name} {fuel_label}: typed payload fuel"
+                );
+            }
+        }
+    }
+
+    /// The gas furnace and boiler builders reject the electric and no-fuel
+    /// variants fail-closed, naming the rejected fuel.
+    #[test]
+    fn gas_builders_reject_electric_and_no_fuel() {
+        for (fuel, rejected) in [("electricity", "Electric"), ("none", "None")] {
+            let mut params = Map::new();
+            params.insert("heating_capacity_w".to_string(), json!(10_000.0));
+            params.insert("efficiency_afue".to_string(), json!(0.80));
+            params.insert("fuel_type".to_string(), json!(fuel));
+
+            let err =
+                try_build_gas_furnace_config("Gas Furnace", &params, &DuctDseParams::default())
+                    .expect_err("the furnace builder rejects a non-combustion fuel");
+            assert!(err.to_string().contains("Gas Furnace"), "{fuel}: {err}");
+            assert!(err.to_string().contains("fuel_type"), "{fuel}: {err}");
+            assert!(err.to_string().contains(rejected), "{fuel}: {err}");
+
+            let err = try_build_gas_boiler_config("Gas Boiler", &params)
+                .expect_err("the boiler builder rejects a non-combustion fuel");
+            assert!(err.to_string().contains("Gas Boiler"), "{fuel}: {err}");
+            assert!(err.to_string().contains("fuel_type"), "{fuel}: {err}");
+            assert!(err.to_string().contains(rejected), "{fuel}: {err}");
+        }
     }
 }

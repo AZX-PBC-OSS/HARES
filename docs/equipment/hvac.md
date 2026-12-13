@@ -291,7 +291,9 @@ All typed HVAC equipment is covered by the class-defaults table in [power-factor
 ### Variants
 
 - **ElectricFurnace**: 100% electrical heating
-- **GasFurnace**: Combustion heating with AFUE efficiency
+- **GasFurnace**: Combustion heating with AFUE efficiency. The burned fuel
+  is configurable (`fuel_type`): natural gas, propane, oil, wood, coal, or
+  wood pellets; the electric and no-fuel variants are rejected.
 
 ### Internal Model
 
@@ -308,7 +310,7 @@ graph LR
     F["Furnace"]
     F -->|"capacity × duty × duct_dse"| TH["Thermal Port<br/>(Zone)"]
     F -->|"rated × EIR × duty + reactive"| EL["Electrical Port"]
-    F -->|"gas consumption"| FU["Fuel Port<br/>(Gas only)"]
+    F -->|"fuel consumption"| FU["Fuel Port<br/>(configured combustion fuel)"]
 ```
 
 **Telemetry**: `electric_kw`, `thermal_output_w`, `operating_mode`, `supply_air_temp_c`
@@ -322,7 +324,9 @@ graph LR
 ### Variants
 
 - **ElectricBoiler**: Resistance heating
-- **GasBoiler**: Combustion with optional condensing mode
+- **GasBoiler**: Combustion with optional condensing mode. The burned fuel
+  is configurable (`fuel_type`): natural gas, propane, oil, wood, coal, or
+  wood pellets; the electric and no-fuel variants are rejected.
 
 ### Combustion Model (Gas)
 
@@ -337,6 +341,7 @@ Both boilers model a hydronic circulation-pump electric draw from the shared `fa
 
 - **Hydronic loop**: supply/return temperatures, mass flow rate, FluidType (Water/Glycol)
 - **Electrical**: element (electric boiler) plus pump power, reactive per [power-factor.md](./power-factor.md)
+- **Fuel**: the gas boiler's combustion fuel input, carrying the configured `fuel_type`
 - **Thermal**: parasitic losses to zone
 
 **Reactive power**: Gas boiler circulation pump PF 0.84 (PUMPS class, primary component). Electric boiler is per-component: element PF 1.0 (Q ≡ 0, primary) + circulation pump PF 0.84 (`LOOP_PUMP_ZIP` secondary component).

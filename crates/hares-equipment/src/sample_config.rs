@@ -58,6 +58,7 @@ pub fn sample_config_for_class(class: &str) -> Option<EquipmentConfig> {
                 equipment_id: None,
                 zone_id: None,
                 afue: 0.8,
+                fuel_type: FuelType::Gas,
                 fraction_load_served: Some(1.0),
                 capacity_w: 8_000.0,
                 number_of_speeds: 1,

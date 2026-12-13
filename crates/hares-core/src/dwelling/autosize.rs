@@ -663,6 +663,13 @@ pub fn autosize_equipment_capacities(
             }
             preserve_typed_config_field(spec, "fan_power_w_per_m3_s");
             preserve_typed_config_field(spec, "secondary_pf");
+            // A combustion furnace or boiler carries its fuel through the
+            // capacity rebuild. Other typed configs also have fuel fields
+            // with different rebuild semantics, so scope the carry to the
+            // classes whose builders consume it.
+            if matches!(spec.name.as_str(), "Gas Furnace" | "Gas Boiler") {
+                preserve_typed_config_field(spec, "fuel_type");
+            }
             let electrical_bus_id = spec
                 .typed_config
                 .as_ref()
@@ -2345,6 +2352,79 @@ mod tests {
             (hpxml_specific - expected_hpxml).abs() < 1e-9,
             "the HPXML rebuild must convert 0.5 W/CFM to {expected_hpxml}, \
              not fall back to EAE or the default; got {hpxml_specific}"
+        );
+    }
+
+    /// A combustion furnace's declared fuel survives autosizing when it
+    /// lives only on the caller's typed config: the capacity rebuild carries
+    /// `fuel_type` into the parameter bag rather than falling back to the
+    /// natural-gas default.
+    #[test]
+    fn autosize_rebuild_preserves_combustion_fuel() {
+        let mut params = Map::new();
+        params.insert("autosize_heating".to_string(), json!(true));
+        params.insert("efficiency_afue".to_string(), json!(0.92));
+        let mut specs = vec![EquipmentSpec {
+            name: "Gas Furnace".to_string(),
+            instance_name: Some("Gas Furnace".to_string()),
+            fuel_type: FuelType::Oil,
+            parameters: params,
+            zip_params: None,
+            typed_overrides: Map::new(),
+            typed_config: Some(hares_equipment::EquipmentConfig::with_payload(
+                "Gas Furnace".to_string(),
+                "Gas Furnace".to_string(),
+                hares_equipment::ConfigPayload::Typed {
+                    type_name: "Gas Furnace".to_string(),
+                    version: 1,
+                    data: json!({
+                        "capacity_w": 10_000.0,
+                        "afue": 0.92,
+                        "fuel_type": "Oil",
+                        "zone_id": 1,
+                        "setpoint": {}
+                    }),
+                },
+            )),
+            system_id: None,
+            related_hvac_idref: None,
+            primary_role: None,
+            heating_setpoint_source: None,
+            cooling_setpoint_source: None,
+            electrical_bus_id: None,
+        }];
+        let defaults = hares_input::DefaultsStore::load(&crate::dwelling::shipped_defaults_dir())
+            .expect("the shipped defaults tree loads");
+        hares_input::resolve_dx_spec_with_defaults(&mut specs[0], &defaults, &mut Vec::new())
+            .expect("the autosized spec resolves");
+
+        let env = one_zone_env(20.0, 10.0);
+        let thermal = build_1r1c_solver(&env, 20.0);
+        let ctx = AutosizeContext {
+            design_conditions: Some(DesignConditions {
+                heating_design_db_c: -10.0,
+                cooling_design_db_c: 35.0,
+            }),
+            weather_lat: 0.0,
+            weather_lon: 0.0,
+            weather_elevation_m: 0.0,
+            duct_params: DuctDseParams::default(),
+            internal_gains_w: 0.0,
+            internal_gains_latent_w: 0.0,
+        };
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &minimal_building(), ZONE)
+            .expect("the furnace spec autosizes");
+
+        let rebuilt: hares_equipment::GasFurnaceConfig = specs[0]
+            .typed_config
+            .as_ref()
+            .expect("autosizing produces a typed config")
+            .typed()
+            .expect("the rebuilt furnace config deserializes");
+        assert_eq!(
+            rebuilt.fuel_type,
+            FuelType::Oil,
+            "the rebuild must preserve the declared combustion fuel"
         );
     }
 
