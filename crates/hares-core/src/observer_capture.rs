@@ -813,6 +813,7 @@ mod tests {
                 .map(|&(id, _, _)| (format!("equipment-{id}"), hares_types::Telemetry::default()))
                 .collect(),
             equipment_core: Default::default(),
+            dst_offset_secs: 0,
             current_time: chrono::DateTime::parse_from_rfc3339("2024-06-15T12:00:00Z")
                 .expect("a valid timestamp"),
             time_res: chrono::Duration::minutes(1),

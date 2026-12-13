@@ -499,7 +499,7 @@ impl Equipment for TanklessWH {
         let draw_volume_l =
             total_draw_kg_s * dt.as_secs_f64() / water_density_kg_m3(inlet_temp_c) * 1000.0;
         self.draw_tracker
-            .accumulate(draw_volume_l, env.current_time.hour());
+            .accumulate(draw_volume_l, env.civil_time().hour());
 
         // The heat exchanger can only fire on real hot-side flow; every
         // non-firing branch adds no heat and passes water through at inlet.
@@ -1071,6 +1071,7 @@ mod tests {
             domains: hares_types::DomainSlots::default(),
             equipment_telemetry: std::collections::HashMap::new(),
             equipment_core: std::collections::HashMap::new(),
+            dst_offset_secs: 0,
             current_time: FixedOffset::east_opt(0)
                 .expect("UTC offset")
                 .with_ymd_and_hms(2026, 1, 1, 0, 0, 0)
@@ -1269,6 +1270,35 @@ mod tests {
         assert_eq!(eq.setpoint_c, 55.0);
         eq.apply_signal(&ControlSignal::thermal_release()).unwrap();
         assert_eq!(eq.setpoint_c, 50.0);
+    }
+
+    /// The draw-volume observer bins by the civil hour: at 2026-01-31 23:30
+    /// standard the bin is hour 23; with a +1 h DST offset the civil clock
+    /// rolls to hour 0.
+    #[test]
+    fn civil_time_shifts_draw_volume_hour_bin() {
+        let config = config();
+        let mut eq = TanklessWH::new(config.clone());
+        let mut env = env();
+        env.current_time = FixedOffset::east_opt(0)
+            .expect("UTC offset")
+            .with_ymd_and_hms(2026, 1, 31, 23, 30, 0)
+            .single()
+            .expect("valid");
+        eq.init(&config, &env).unwrap();
+
+        let mut ports = PortSlots::default();
+        env.dst_offset_secs = 0;
+        eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+        assert_eq!(eq.draw_tracker.last_hour, Some(23));
+
+        env.dst_offset_secs = 3600;
+        eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+        assert_eq!(
+            eq.draw_tracker.last_hour,
+            Some(0),
+            "the draw-volume bin must follow the civil hour"
+        );
     }
 
     /// Grid outage: an electric tankless heater cannot fire — cold water

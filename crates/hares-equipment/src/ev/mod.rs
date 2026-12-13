@@ -2070,7 +2070,7 @@ impl Ev {
 
         let (charge_demand_w, deadline_raise_active, charge_capability_w) = self
             .compute_charging_power_w(
-                env.current_time,
+                env.civil_time(),
                 dt,
                 charge_derate,
                 evse_rating_w,

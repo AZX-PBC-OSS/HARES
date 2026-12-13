@@ -392,7 +392,7 @@ impl BatteryManagementActor {
                 price_deadband,
                 min_duration_steps,
             } => {
-                let day_ordinal0 = env.current_time.ordinal0();
+                let day_ordinal0 = env.civil_time().ordinal0();
                 if day_ordinal0 != self.current_day_ordinal0 {
                     self.recompute_tou_thresholds(
                         env,
@@ -621,9 +621,9 @@ impl BatteryManagementActor {
             }
 
             BmsMode::Scheduled { windows } => {
-                let weekday = env.current_time.weekday();
-                let minute_of_day =
-                    (env.current_time.hour() * 60 + env.current_time.minute()) as u16;
+                let now = env.civil_time();
+                let weekday = now.weekday();
+                let minute_of_day = (now.hour() * 60 + now.minute()) as u16;
 
                 if let Some(window) = find_matching_window(windows, weekday, minute_of_day) {
                     match &window.action {
@@ -737,7 +737,7 @@ impl BatteryManagementActor {
     }
 
     fn ensure_daily_prices(&mut self, env: &EnvironmentState) {
-        let day_ordinal0 = env.current_time.ordinal0();
+        let day_ordinal0 = env.civil_time().ordinal0();
         if day_ordinal0 == self.current_day_ordinal0 {
             return;
         }
@@ -772,7 +772,7 @@ impl BatteryManagementActor {
             return;
         };
 
-        let day_of_year = env.current_time.ordinal0() as usize;
+        let day_of_year = env.civil_time().ordinal0() as usize;
         let start = day_of_year * self.steps_per_day;
         let end = (start + self.steps_per_day).min(prices.len());
 
@@ -1778,6 +1778,54 @@ mod tests {
         }
     }
 
+    /// The scheduled-window lookup reads the civil clock: at 23:00 standard
+    /// the 23:00-24:00 window matches; a +1 h DST offset makes the civil
+    /// hour 0, so the 00:00-01:00 window matches instead.
+    #[test]
+    fn bms_scheduled_window_follows_the_civil_clock() {
+        let mut actor = bms(BmsMode::Scheduled {
+            windows: vec![
+                BmsScheduleWindow {
+                    time_window: BmsTimeWindow {
+                        day: DayFilter::Weekdays,
+                        start_minute: 23 * 60,
+                        end_minute: 24 * 60,
+                    },
+                    action: BmsAction::Charge { rate_fraction: 0.5 },
+                },
+                BmsScheduleWindow {
+                    time_window: BmsTimeWindow {
+                        day: DayFilter::Weekends,
+                        start_minute: 0,
+                        end_minute: 60,
+                    },
+                    action: BmsAction::Charge {
+                        rate_fraction: 0.25,
+                    },
+                },
+            ],
+        });
+
+        let mut env = TestEnvBuilder::new().date(2026, 1, 30).hour(23).build();
+        let charge_w =
+            |actor: &mut BatteryManagementActor, env: &EnvironmentState| -> Option<f64> {
+                let mut out = Vec::new();
+                actor.decide(env, &mut out);
+                out.first().and_then(|req| match &req.signal {
+                    ControlSignal::PowerSetpoint { active_power_w, .. } => Some(*active_power_w),
+                    _ => None,
+                })
+            };
+
+        assert_eq!(charge_w(&mut actor, &env), Some(2500.0));
+        env.dst_offset_secs = 3600;
+        assert_eq!(
+            charge_w(&mut actor, &env),
+            Some(1250.0),
+            "the civil hour 0 window must drive the dispatch"
+        );
+    }
+
     #[test]
     fn bms_scheduled_no_matching_window() {
         let mut actor = bms(BmsMode::Scheduled {
@@ -1922,6 +1970,44 @@ mod tests {
 
         assert!((actor.charge_price_threshold - charge_threshold_after_first).abs() < 1e-15,);
         assert!((actor.discharge_price_threshold - discharge_threshold_after_first).abs() < 1e-15,);
+    }
+
+    /// The TOU day lookup reads the civil clock: at 23:00 standard on
+    /// 2026-01-01 the day's prices drive the thresholds; a +1 h DST offset
+    /// makes the civil date 2026-01-02, whose prices drive them instead.
+    #[test]
+    fn bms_tou_day_lookup_follows_the_civil_clock() {
+        let tou = || BmsMode::TimeOfUseOptimization {
+            reserve_soc: 0.2,
+            charge_threshold_percentile: 0.25,
+            discharge_threshold_percentile: 0.75,
+            solar_only_charging: false,
+            price_deadband: 0.0,
+            min_duration_steps: None,
+        };
+        let mut prices = vec![0.05_f64; 24];
+        prices.extend(std::iter::repeat_n(0.30, 24));
+        let prices: Arc<[f64]> = prices.into();
+
+        let mut standard = bms_priced(tou(), Some(Arc::clone(&prices)));
+        let mut env = TestEnvBuilder::new().date(2026, 1, 1).hour(23).build();
+        set_soc(&mut standard, &mut env, "bat1", 0.5);
+        standard.decide(&env, &mut Vec::new());
+        assert_eq!(standard.charge_price_threshold, 0.05);
+        assert!((standard.daily_avg_price - 0.05).abs() < 1e-15);
+
+        let mut civil = bms_priced(tou(), Some(prices));
+        set_soc(&mut civil, &mut env, "bat1", 0.5);
+        env.dst_offset_secs = 3600;
+        civil.decide(&env, &mut Vec::new());
+        assert_eq!(
+            civil.charge_price_threshold, 0.30,
+            "the civil 2026-01-02 prices must drive the thresholds"
+        );
+        assert!(
+            (civil.daily_avg_price - 0.30).abs() < 1e-15,
+            "the civil 2026-01-02 prices must drive the daily average"
+        );
     }
 
     /// A manager rebuilt with new prices takes over its predecessor's state

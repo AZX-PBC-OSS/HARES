@@ -634,6 +634,7 @@ mod tests {
             ambient_other_space_c: hares_types::AmbientOtherSpaceTemps::default(),
             equipment_telemetry: std::collections::HashMap::new(),
             equipment_core: std::collections::HashMap::new(),
+            dst_offset_secs: 0,
             current_time: chrono::DateTime::parse_from_rfc3339("2026-03-18T00:00:00+00:00")
                 .expect("valid time"),
             time_res: chrono::Duration::minutes(15),

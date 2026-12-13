@@ -954,9 +954,10 @@ impl ScheduleSource {
                 month_multipliers,
                 max_value,
             } => {
-                let hour = env.current_time.hour() as usize;
-                let month_idx = env.current_time.month0() as usize;
-                let is_weekend = env.current_time.weekday().num_days_from_monday() >= 5;
+                let now = env.civil_time();
+                let hour = now.hour() as usize;
+                let month_idx = now.month0() as usize;
+                let is_weekend = now.weekday().num_days_from_monday() >= 5;
                 let frac = if is_weekend {
                     weekend[hour]
                 } else {
@@ -976,7 +977,7 @@ impl ScheduleSource {
                 dusk_altitude_threshold_deg,
                 dawn_altitude_threshold_deg,
             } => {
-                let month_idx = env.current_time.month0() as usize;
+                let month_idx = env.civil_time().month0() as usize;
                 let sun_alt = env.weather.solar_altitude_deg;
 
                 let frac = if sun_alt > *dusk_altitude_threshold_deg {
@@ -1018,9 +1019,9 @@ impl ScheduleSource {
                 default,
                 rng_state,
             } => {
-                let weekday = env.current_time.weekday();
-                let minute_of_day =
-                    env.current_time.hour() as u16 * 60 + env.current_time.minute() as u16;
+                let now = env.civil_time();
+                let weekday = now.weekday();
+                let minute_of_day = now.hour() as u16 * 60 + now.minute() as u16;
                 for w in windows.iter() {
                     if w.contains(weekday, minute_of_day) {
                         return resolve_window_value(w, rng_state);
@@ -1030,8 +1031,8 @@ impl ScheduleSource {
                     HaresError::Equipment(format!(
                         "no time window matches {} {:02}:{:02} and no default is set",
                         weekday,
-                        env.current_time.hour(),
-                        env.current_time.minute(),
+                        now.hour(),
+                        now.minute(),
                     ))
                 })
             }
@@ -1586,6 +1587,171 @@ mod tests {
             .single()
             .expect("valid timestamp");
         assert_eq!(source.value_at(&env).expect("month value"), 7.5);
+    }
+
+    #[test]
+    fn civil_time_shifts_daily_profile_hour_and_month() {
+        let mut env = default_env();
+        let mut weekday = [0.0; 24];
+        weekday[22] = 1.0;
+        weekday[23] = 4.0;
+        weekday[0] = 1.0;
+        let mut month = [1.0; 12];
+        month[0] = 2.0; // January
+        month[1] = 7.0; // February
+        let mut source = ScheduleSource::DailyProfile {
+            weekday,
+            weekend: weekday,
+            month_multipliers: month,
+            max_value: 1.0,
+        };
+        let utc = FixedOffset::east_opt(0).expect("offset");
+
+        // Friday 2026-01-30 22:30 standard: hour 22, January.
+        env.current_time = utc
+            .with_ymd_and_hms(2026, 1, 30, 22, 30, 0)
+            .single()
+            .expect("valid timestamp");
+        env.dst_offset_secs = 0;
+        assert_eq!(source.value_at(&env).unwrap(), 2.0);
+
+        // Civil 23:30 the same day reads hour 23.
+        env.dst_offset_secs = 3600;
+        assert_eq!(source.value_at(&env).unwrap(), 8.0);
+
+        // 2026-01-31 23:30 standard: the civil clock rolls into February at
+        // hour 0, so the month multiplier changes with the hour bucket.
+        env.current_time = utc
+            .with_ymd_and_hms(2026, 1, 31, 23, 30, 0)
+            .single()
+            .expect("valid timestamp");
+        env.dst_offset_secs = 0;
+        assert_eq!(source.value_at(&env).unwrap(), 8.0);
+        env.dst_offset_secs = 3600;
+        assert_eq!(source.value_at(&env).unwrap(), 7.0);
+    }
+
+    #[test]
+    fn civil_time_shifts_daily_profile_weekday() {
+        let mut env = default_env();
+        let weekday = [2.0; 24];
+        let weekend = [5.0; 24];
+        let mut source = ScheduleSource::DailyProfile {
+            weekday,
+            weekend,
+            month_multipliers: [1.0; 12],
+            max_value: 1.0,
+        };
+        env.current_time = FixedOffset::east_opt(0)
+            .expect("offset")
+            .with_ymd_and_hms(2026, 1, 30, 23, 30, 0)
+            .single()
+            .expect("valid timestamp");
+
+        env.dst_offset_secs = 0;
+        assert_eq!(source.value_at(&env).unwrap(), 2.0);
+        env.dst_offset_secs = 3600;
+        assert_eq!(source.value_at(&env).unwrap(), 5.0);
+    }
+
+    #[test]
+    fn civil_time_shifts_solar_aware_month_multiplier() {
+        let mut env = default_env();
+        env.weather.solar_altitude_deg = 30.0; // daytime
+        let mut month_mults = [1.0; 12];
+        month_mults[0] = 2.0; // January
+        month_mults[1] = 5.0; // February
+        let mut source = ScheduleSource::SolarAware {
+            daytime_fraction: 1.0,
+            evening_fraction: 0.5,
+            overnight_fraction: 0.1,
+            month_multipliers: month_mults,
+            max_value: 10.0,
+            dusk_altitude_threshold_deg: 0.0,
+            dawn_altitude_threshold_deg: -6.0,
+        };
+        let utc = FixedOffset::east_opt(0).expect("offset");
+        env.current_time = utc
+            .with_ymd_and_hms(2026, 1, 31, 23, 30, 0)
+            .single()
+            .expect("valid timestamp");
+
+        env.dst_offset_secs = 0;
+        assert_eq!(source.value_at(&env).unwrap(), 20.0);
+        env.dst_offset_secs = 3600;
+        assert_eq!(source.value_at(&env).unwrap(), 50.0);
+    }
+
+    #[test]
+    fn civil_time_shifts_time_window_match() {
+        let mut env = default_env();
+        let mut source = ScheduleSource::TimeWindows {
+            windows: vec![TimeWindow::new(
+                DayFilter::Any,
+                22 * 60 + 30,
+                23 * 60 + 30,
+                3.0,
+            )],
+            default: Some(0.0),
+            rng_state: None,
+        };
+        let utc = FixedOffset::east_opt(0).expect("offset");
+        env.current_time = utc
+            .with_ymd_and_hms(2026, 1, 30, 22, 0, 0)
+            .single()
+            .expect("valid timestamp");
+
+        env.dst_offset_secs = 0;
+        assert_eq!(source.value_at(&env).unwrap(), 0.0);
+        env.dst_offset_secs = 3600;
+        assert_eq!(source.value_at(&env).unwrap(), 3.0);
+    }
+
+    #[test]
+    fn civil_time_shifts_time_window_weekday() {
+        let mut env = default_env();
+        // A full-day weekend window: only the civil weekday can match it.
+        let mut source = ScheduleSource::TimeWindows {
+            windows: vec![TimeWindow::new(DayFilter::Weekends, 0, 1440, 3.0)],
+            default: Some(0.0),
+            rng_state: None,
+        };
+        let utc = FixedOffset::east_opt(0).expect("offset");
+        // Friday 2026-01-30 23:30 standard is a weekday.
+        env.current_time = utc
+            .with_ymd_and_hms(2026, 1, 30, 23, 30, 0)
+            .single()
+            .expect("valid timestamp");
+
+        env.dst_offset_secs = 0;
+        assert_eq!(source.value_at(&env).unwrap(), 0.0);
+        // The +1 h civil clock lands on Saturday 00:30.
+        env.dst_offset_secs = 3600;
+        assert_eq!(source.value_at(&env).unwrap(), 3.0);
+    }
+
+    #[test]
+    fn civil_time_shifts_time_window_error_formatting() {
+        let mut env = default_env();
+        let mut source = ScheduleSource::TimeWindows {
+            windows: vec![TimeWindow::new(DayFilter::Any, 60, 120, 1.0)],
+            default: None,
+            rng_state: None,
+        };
+        let utc = FixedOffset::east_opt(0).expect("offset");
+        env.current_time = utc
+            .with_ymd_and_hms(2026, 1, 30, 23, 30, 0)
+            .single()
+            .expect("valid timestamp");
+        env.dst_offset_secs = 3600;
+
+        let err = source
+            .value_at(&env)
+            .expect_err("no window matches the civil minute");
+        assert!(
+            err.to_string().contains("00:30"),
+            "the unmatched-window error must name the civil time, got: {err}"
+        );
     }
 
     // ── SolarAware tests ──────────────────────────────────────────

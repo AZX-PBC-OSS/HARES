@@ -35,7 +35,7 @@ impl PriceOptimizer {
     }
 
     fn ensure_thresholds(&mut self, ctx: &DecisionContext) {
-        let day = ctx.env.current_time.ordinal0();
+        let day = ctx.env.civil_time().ordinal0();
         if day == self.current_day {
             return;
         }
@@ -344,6 +344,31 @@ mod tests {
         // All day-1 prices are 0.50, so charge_threshold = 0.50.
         // price 0.50 <= 0.50 → charge
         assert_eq!(vote_day1.label, "price:charge");
+    }
+
+    #[test]
+    fn price_threshold_day_follows_the_civil_clock() {
+        let mut prices = vec![0.05; 24];
+        prices.extend(vec![0.30; 24]);
+        let prices: Arc<[f64]> = prices.into();
+        let mut standard = PriceOptimizer::new(0.25, 0.75, Some(Arc::clone(&prices)), 24);
+        let mut civil = PriceOptimizer::new(0.25, 0.75, Some(prices), 24);
+        let mut env = TestEnvBuilder::new()
+            .date(2026, 1, 1)
+            .hour(23)
+            .with_price_signal(PriceSignal {
+                electricity_price: Some(0.10),
+                ..Default::default()
+            })
+            .build();
+
+        let standard_vote = standard.score(&make_ctx_with_price(&env));
+        assert_eq!(standard_vote.label, "price:neutral");
+
+        env.dst_offset_secs = 3600;
+        let civil_vote = civil.score(&make_ctx_with_price(&env));
+        assert_eq!(civil_vote.label, "price:charge");
+        assert_eq!(civil.current_day, 1);
     }
 
     #[test]

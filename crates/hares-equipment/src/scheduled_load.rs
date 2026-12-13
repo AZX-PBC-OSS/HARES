@@ -539,7 +539,7 @@ impl Equipment for ScheduledLoad {
                 // values are silently clamped to zero -- OCHRE treats them as "no load" rather
                 // than generation; this is intentional for e.g. CSV schedules with placeholder
                 // fill values.
-                let month_idx = env.current_time.month0() as usize;
+                let month_idx = env.civil_time().month0() as usize;
                 let month_scale = self.month_multipliers.map(|m| m[month_idx]).unwrap_or(1.0);
                 // The schedule is evaluated even when the multiplier is 0:
                 // corrupt (non-finite) schedule values must still surface as
@@ -1220,6 +1220,7 @@ mod tests {
             domains: hares_types::DomainSlots::default(),
             equipment_telemetry: std::collections::HashMap::new(),
             equipment_core: std::collections::HashMap::new(),
+            dst_offset_secs: 0,
             current_time: FixedOffset::east_opt(0)
                 .expect("UTC offset")
                 .with_ymd_and_hms(2026, 3, 18, 0, 0, 0)
@@ -2900,6 +2901,54 @@ mod tests {
         assert!(
             ports.electrical.net_active_w() > 0.0,
             "March output should be non-zero"
+        );
+    }
+
+    #[test]
+    fn civil_time_shifts_month_multiplier_lookup() {
+        let config = config_with_extras(
+            "Ceiling Fan",
+            "Ceiling Fan",
+            &[2.0],
+            &[
+                (KEY_SENSIBLE_GAIN_FRACTION, 0.0.into()),
+                (&format!("{KEY_MONTH_MULTIPLIER_PREFIX}1"), 0.0.into()),
+            ],
+        );
+        let mut eq = ScheduledLoad::new(
+            config.clone(),
+            hares_types::EndUse::CEILING_FAN,
+            "Ceiling Fan",
+        );
+        let mut env = base_env();
+        // 2026-01-31 23:30 standard is January; its civil clock rolls into
+        // February, whose multiplier is zero.
+        env.current_time = FixedOffset::east_opt(0)
+            .expect("UTC offset")
+            .with_ymd_and_hms(2026, 1, 31, 23, 30, 0)
+            .single()
+            .expect("valid UTC timestamp");
+        eq.init(&config, &env).unwrap();
+
+        let mut ports = PortSlots {
+            thermal: vec![hares_types::ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        env.dst_offset_secs = 0;
+        ports.zero();
+        eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+        assert!(
+            ports.electrical.net_active_w() > 0.0,
+            "January standard-time output should be non-zero"
+        );
+
+        env.dst_offset_secs = 3600;
+        ports.zero();
+        eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+        assert_eq!(
+            ports.electrical.net_active_w(),
+            0.0,
+            "the civil February multiplier must zero the load"
         );
     }
 

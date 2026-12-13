@@ -163,6 +163,37 @@ fn ev_q_li1_independent_of_steps_per_day_across_midnight_boundaries() {
     );
 }
 
+/// The degradation day boundary keys on standard time: a +1 h DST offset
+/// that pushes the civil clock past midnight must not roll the day while
+/// the standard date is unchanged.
+#[test]
+fn degradation_day_boundary_ignores_the_civil_dst_offset() {
+    let mut raw = base_raw();
+    raw.insert(KEY_INITIAL_SOC.to_string(), 0.5.into());
+    let config = ev_config(raw);
+    let mut env = sample_env();
+    let mut ev = Ev::new(config.clone());
+
+    // Standard 23:30 with a +1 h DST offset reads as civil 00:30 the next
+    // day; initialization and stepping must stay on the standard date.
+    env.current_time = dt(2026, 1, 1, 23, 30, 0);
+    env.dst_offset_secs = 3600;
+    ev.init(&config, &env).unwrap();
+    let standard_day = {
+        use chrono::Datelike;
+        env.current_time.date_naive().num_days_from_ce()
+    };
+    assert_eq!(ev.last_daily_update_day, standard_day);
+
+    let mut ports = PortSlots::default();
+    ev.step(&env, Duration::minutes(1), &mut ports).unwrap();
+
+    assert_eq!(
+        ev.last_daily_update_day, standard_day,
+        "the degradation day boundary must key on the standard date"
+    );
+}
+
 #[test]
 fn no_lut_charges_at_full_rated_power() {
     let mut raw = base_raw();

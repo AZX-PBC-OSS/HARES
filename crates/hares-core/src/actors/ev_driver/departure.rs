@@ -21,7 +21,7 @@ pub struct DepartureDeadline {
 impl DepartureDeadline {
     /// Find the matching departure constraint for today.
     fn find_today(&self, ctx: &DecisionContext) -> Option<&DepartureConstraint> {
-        let weekday = ctx.env.current_time.weekday();
+        let weekday = ctx.env.civil_time().weekday();
         self.schedule
             .iter()
             .find(|dc| dc.day_filter.matches(weekday))
@@ -271,6 +271,29 @@ mod tests {
             vote.score > 0.0,
             "should have positive urgency across midnight wrap"
         );
+    }
+
+    #[test]
+    fn departure_weekday_follows_the_civil_clock() {
+        let mut env = TestEnvBuilder::new().date(2026, 1, 1).hour(23).build();
+        let mut pref = DepartureDeadline {
+            schedule: vec![DepartureConstraint {
+                day_filter: DayFilter::Day(chrono::Weekday::Fri),
+                departure_minute: 420,
+                target_soc: 0.9,
+            }],
+            target_soc: 0.9,
+            efficiency: 0.9,
+            buffer_hours: 0.0,
+        };
+
+        let standard_vote = pref.score(&make_ctx(&env, 0.5, 23 * 60));
+        assert_eq!(standard_vote.label, "departure:no_schedule");
+
+        env.dst_offset_secs = 3600;
+        let civil_vote = pref.score(&make_ctx(&env, 0.5, 0));
+        assert_eq!(civil_vote.label, "departure:planned");
+        assert_eq!(civil_vote.target_soc, Some(0.9));
     }
 
     #[test]

@@ -2124,6 +2124,7 @@ impl EnvironmentManager {
             domains: hares_types::DomainSlots::default(),
             equipment_telemetry: std::collections::HashMap::new(),
             equipment_core: std::collections::HashMap::new(),
+            dst_offset_secs: 0,
             current_time: clock.current_time(),
             time_res: clock.time_res,
             price_signal: Default::default(),

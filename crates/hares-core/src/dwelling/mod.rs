@@ -5837,7 +5837,7 @@ impl Dwelling {
                     _ => false,
                 }
             }
-            ActorInterest::TimeOfDay { hour } => env.current_time.hour() as u8 == *hour,
+            ActorInterest::TimeOfDay { hour } => env.civil_time().hour() as u8 == *hour,
             ActorInterest::EquipmentModeChange { target } => Self::equipment_mode_changed(
                 target,
                 env,
@@ -13372,6 +13372,7 @@ occupancy = 1.0
             domains: hares_types::DomainSlots::default(),
             equipment_telemetry: HashMap::new(),
             equipment_core: HashMap::new(),
+            dst_offset_secs: 0,
             current_time: chrono::FixedOffset::east_opt(0)
                 .expect("UTC offset")
                 .with_ymd_and_hms(2026, 1, 1, 0, 0, 0)
@@ -13568,6 +13569,7 @@ occupancy = 1.0
                 domains: hares_types::DomainSlots::default(),
                 equipment_telemetry: Default::default(),
                 equipment_core: Default::default(),
+                dst_offset_secs: 0,
                 current_time: FixedOffset::east_opt(0)
                     .expect("UTC")
                     .with_ymd_and_hms(2024, 6, 15, 12, 0, 0)
@@ -13722,6 +13724,76 @@ occupancy = 1.0
                 "zone not present in env must never trigger"
             );
         }
+    }
+
+    /// `ActorInterest::TimeOfDay` reads the civil clock: at 23:00 standard
+    /// the hour-23 interest fires; a +1 h DST offset makes the civil hour 0,
+    /// so the hour-0 interest fires instead.
+    #[test]
+    fn time_of_day_interest_follows_the_civil_clock() {
+        use chrono::{Duration, FixedOffset, TimeZone};
+        use hares_types::{ElectricalSummary, GridState, WeatherState};
+        use std::collections::HashMap;
+
+        let prev_zone_temps: HashMap<ZoneId, f64> = HashMap::new();
+        let prior_zone_temps: HashMap<ZoneId, f64> = HashMap::new();
+        let prev_price = PriceSignal::default();
+        let prev_modes: HashMap<EquipmentId, Option<OperatingMode>> = HashMap::new();
+        let id_by_name: HashMap<String, EquipmentId> = HashMap::new();
+        let equipment: Vec<Box<dyn Equipment>> = vec![];
+        let filter = InterestFilterState {
+            prev_zone_temps: &prev_zone_temps,
+            prior_zone_temps: &prior_zone_temps,
+            prev_price_signal: &prev_price,
+            prev_equipment_modes: &prev_modes,
+            equipment_id_by_name: &id_by_name,
+            equipment: &equipment,
+        };
+
+        let mut env = EnvironmentState {
+            ambient_other_space_c: hares_types::AmbientOtherSpaceTemps::default(),
+            zones: vec![],
+            weather: WeatherState::default(),
+            grid: GridState {
+                voltage_pu: 1.0,
+                frequency_hz: 60.0,
+                nominal_frequency_hz: 60.0,
+                island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
+            },
+            schedule_row: None,
+            unavailable_periods: hares_types::UnavailablePeriodState::default(),
+            domains: hares_types::DomainSlots::default(),
+            equipment_telemetry: Default::default(),
+            equipment_core: Default::default(),
+            dst_offset_secs: 0,
+            current_time: FixedOffset::east_opt(0)
+                .expect("UTC")
+                .with_ymd_and_hms(2026, 1, 31, 23, 0, 0)
+                .single()
+                .expect("valid timestamp"),
+            time_res: Duration::minutes(1),
+            price_signal: PriceSignal::default(),
+            electrical: ElectricalSummary::default(),
+        };
+
+        let at_hour = |env: &EnvironmentState, hour: u8| {
+            Dwelling::interest_triggered(&ActorInterest::TimeOfDay { hour }, env, &filter)
+        };
+
+        assert!(
+            at_hour(&env, 23),
+            "23:00 standard fires the hour-23 interest"
+        );
+        assert!(!at_hour(&env, 0));
+
+        env.dst_offset_secs = 3600;
+        assert!(
+            !at_hour(&env, 23),
+            "the civil hour is 0, so the hour-23 interest must not fire"
+        );
+        assert!(at_hour(&env, 0), "the civil hour 0 interest must fire");
     }
 
     /// Verify that `validate_equipment_zones` rejects a declaration targeting a zone

@@ -1172,7 +1172,7 @@ impl Equipment for EventBasedLoad {
 
         let month_scale = self
             .month_multipliers
-            .map(|m| m[env.current_time.month0() as usize])
+            .map(|m| m[env.civil_time().month0() as usize])
             .unwrap_or(1.0);
         let powered_fraction = self.step_powered_fraction(dt_s);
         self.update_outputs(
@@ -1826,7 +1826,7 @@ impl Equipment for WetAppliance {
 
         let month_scale = self
             .month_multipliers
-            .map(|m| m[env.current_time.month0() as usize])
+            .map(|m| m[env.civil_time().month0() as usize])
             .unwrap_or(1.0);
         let phase_power_w = self.step_phase_power_w(dt_s);
         self.update_outputs(
@@ -2438,6 +2438,7 @@ mod tests {
             domains: hares_types::DomainSlots::default(),
             equipment_telemetry: std::collections::HashMap::new(),
             equipment_core: std::collections::HashMap::new(),
+            dst_offset_secs: 0,
             current_time: FixedOffset::east_opt(0)
                 .expect("UTC offset")
                 .with_ymd_and_hms(2026, 3, 18, 0, 0, 0)
@@ -3715,6 +3716,87 @@ mod tests {
         assert_eq!(
             power, 0.0,
             "month_multiplier=0 should zero wet appliance power"
+        );
+    }
+
+    #[test]
+    fn civil_time_shifts_event_load_month_multiplier() {
+        // February (index 1) is zeroed; standard time is 2026-01-31 23:30,
+        // so only the civil clock reaches the February multiplier.
+        let config = event_config_with_month_multiplier(1, 0.0);
+        let mut env = base_env();
+        env.current_time = FixedOffset::east_opt(0)
+            .expect("UTC offset")
+            .with_ymd_and_hms(2026, 1, 31, 23, 30, 0)
+            .single()
+            .expect("valid UTC timestamp");
+
+        let draw = |env: &EnvironmentState| {
+            let mut eq = EventBasedLoad::new(config.clone());
+            eq.init(&config, env).unwrap();
+            eq.apply_control_unchecked(&ControlSignal::ModeOverride {
+                mode: hares_types::OperatingMode::Standby,
+            })
+            .unwrap();
+            let mut step_env = env.clone();
+            set_schedule_payload(&mut step_env, vec![1.0, 1.0]);
+            let mut slots = PortSlots::from_declarations(eq.ports());
+            eq.step(&step_env, Duration::from_secs(60), &mut slots)
+                .unwrap();
+            eq.telemetry().get(tk::ACTIVE_POWER_KW).unwrap()
+        };
+
+        env.dst_offset_secs = 0;
+        assert!(
+            draw(&env) > 0.0,
+            "January standard-time output must be non-zero"
+        );
+        env.dst_offset_secs = 3600;
+        assert_eq!(
+            draw(&env),
+            0.0,
+            "the civil February multiplier must zero the load"
+        );
+    }
+
+    #[test]
+    fn civil_time_shifts_wet_appliance_month_multiplier() {
+        let mut config = wet_config("Washer", "Clothes Washer", 1.0);
+        config
+            .test_extras_mut()
+            .insert("month_multiplier_1".to_string(), 0.0.into());
+        let mut env = base_env();
+        env.current_time = FixedOffset::east_opt(0)
+            .expect("UTC offset")
+            .with_ymd_and_hms(2026, 1, 31, 23, 30, 0)
+            .single()
+            .expect("valid UTC timestamp");
+
+        let draw = |env: &EnvironmentState| {
+            let mut eq = WetAppliance::new(config.clone(), "Clothes Washer");
+            eq.init(&config, env).unwrap();
+            eq.apply_control_unchecked(&ControlSignal::ModeOverride {
+                mode: hares_types::OperatingMode::Standby,
+            })
+            .unwrap();
+            let mut step_env = env.clone();
+            set_schedule_payload(&mut step_env, vec![1.0, 1.0]);
+            let mut slots = PortSlots::from_declarations(eq.ports());
+            eq.step(&step_env, Duration::from_secs(60), &mut slots)
+                .unwrap();
+            eq.telemetry().get(tk::ACTIVE_POWER_KW).unwrap()
+        };
+
+        env.dst_offset_secs = 0;
+        assert!(
+            draw(&env) > 0.0,
+            "January standard-time output must be non-zero"
+        );
+        env.dst_offset_secs = 3600;
+        assert_eq!(
+            draw(&env),
+            0.0,
+            "the civil February multiplier must zero the load"
         );
     }
 

@@ -105,6 +105,7 @@ fn env_with_irradiance(irradiance: Vec<SurfaceIrradiance>) -> EnvironmentState {
         domains: hares_types::DomainSlots::default(),
         equipment_telemetry: HashMap::new(),
         equipment_core: Default::default(),
+        dst_offset_secs: 0,
         current_time: denver_offset::denver_offset()
             .with_ymd_and_hms(2026, 7, 19, 14, 0, 0)
             .single()
