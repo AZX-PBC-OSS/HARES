@@ -4260,8 +4260,7 @@ fn conditioned_and_nonthermal_duct_fixtures_resolve_with_no_duct_zone() {
 }
 
 /// The unconditioned-basement fixture's ducts deposit their ASHRAE 152 DSE
-/// losses into the foundation zone. Before the fix `basement - unconditioned`
-/// was misread as conditioned, so the DSE was silently dropped.
+/// losses into the foundation zone, never the conditioned zone.
 #[test]
 fn unconditioned_basement_ducts_resolve_to_the_foundation_dse_zone() {
     use hares_equipment::hvac::cooling_config::CentralAirConditionerConfig;

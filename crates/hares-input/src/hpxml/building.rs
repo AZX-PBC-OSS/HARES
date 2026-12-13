@@ -11396,12 +11396,16 @@ mod tests {
                 &format!("<DuctLocation>{location}</DuctLocation>"),
             ))
             .unwrap_or_else(|e| panic!("{location}: {e:?}"));
+            assert_eq!(
+                building.zones.len(),
+                1,
+                "{location}: only the conditioned zone may remain"
+            );
             assert!(
-                building
-                    .zones
-                    .iter()
-                    .all(|zone| zone.duct_systems.is_empty()),
-                "{location}: no zone may host the duct"
+                building.zones.iter().all(|zone| {
+                    zone.zone_type == ZoneType::Conditioned && zone.duct_systems.is_empty()
+                }),
+                "{location}: no nonthermal zone may be fabricated to host the duct"
             );
             let warnings = duct_warnings(&building);
             assert_eq!(warnings.len(), 1, "{location}: {warnings:?}");
@@ -11427,11 +11431,15 @@ mod tests {
     fn omitted_duct_location_warns_and_is_excluded() {
         let building = parse_building(&duct_location_document("", ""))
             .expect("an omitted location must parse");
+        assert_eq!(
+            building.zones.len(),
+            1,
+            "only the conditioned zone may remain"
+        );
         assert!(
-            building
-                .zones
-                .iter()
-                .all(|zone| zone.duct_systems.is_empty()),
+            building.zones.iter().all(|zone| {
+                zone.zone_type == ZoneType::Conditioned && zone.duct_systems.is_empty()
+            }),
             "an omitted location must not fabricate a zone"
         );
         let warnings = duct_warnings(&building);
@@ -11440,6 +11448,15 @@ mod tests {
              so the duct is excluded from ASHRAE 152 DSE and section 9.3 \
              duct-leakage infiltration";
         assert_eq!(warnings[0], expected);
+        assert_eq!(
+            building
+                .parse_warnings
+                .iter()
+                .find(|warning| warning.message == expected)
+                .map(|warning| warning.source.as_ref()),
+            Some("hpxml"),
+            "the omitted-location warning must name the hpxml producer"
+        );
     }
 
     #[test]

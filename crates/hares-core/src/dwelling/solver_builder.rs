@@ -5738,37 +5738,49 @@ occupancy = 1.0
     /// a location outside conditioned space does contribute.
     #[test]
     fn section_9_3_skips_inside_conditioned_space_ducts_in_unconditioned_zones() {
-        let mut building = building_with_zones(vec![
-            zone_of_type(ZoneType::Conditioned),
-            Zone {
-                duct_systems: vec![
-                    duct_system(
-                        "DuctsInside",
-                        DuctType::Supply,
-                        DuctLocation::InsideConditionedSpace,
-                        0.3,
-                    ),
-                    duct_system(
-                        "DuctsOutside",
-                        DuctType::Supply,
-                        DuctLocation::OutsideConditionedSpace,
-                        0.2,
-                    ),
-                ],
-                ..zone_of_type(ZoneType::Attic)
-            },
-        ]);
-        building.hvac_capacity_w = Some(36_000.0);
+        for duct_type in [DuctType::Supply, DuctType::Return, DuctType::Unknown] {
+            let mut building = building_with_zones(vec![
+                zone_of_type(ZoneType::Conditioned),
+                Zone {
+                    duct_systems: vec![
+                        duct_system(
+                            "DuctsInside",
+                            duct_type,
+                            DuctLocation::InsideConditionedSpace,
+                            0.3,
+                        ),
+                        duct_system(
+                            "DuctsOutside",
+                            duct_type,
+                            DuctLocation::OutsideConditionedSpace,
+                            0.2,
+                        ),
+                    ],
+                    ..zone_of_type(ZoneType::Attic)
+                },
+            ]);
+            building.hvac_capacity_w = Some(36_000.0);
 
-        let config = build_thermal_config(&building, &[21.0, 35.0]);
-        let expected_m3_s = 0.2 * rated_fan_flow_m3_s(36_000.0);
-        assert!(
-            (config.supply_duct_leakage_m3_s - expected_m3_s).abs() < 1e-12,
-            "only the outside-conditioned-space duct's 0.2 fraction may reach \
-             the supply leakage, got {}",
-            config.supply_duct_leakage_m3_s
-        );
-        assert_eq!(config.return_duct_leakage_m3_s, 0.0);
+            let config = build_thermal_config(&building, &[21.0, 35.0]);
+            let (supply_fraction, return_fraction) = match duct_type {
+                DuctType::Supply => (0.2, 0.0),
+                DuctType::Return => (0.0, 0.2),
+                DuctType::Unknown => (0.1, 0.1),
+            };
+            let fan_flow_m3_s = rated_fan_flow_m3_s(36_000.0);
+            assert!(
+                (config.supply_duct_leakage_m3_s - supply_fraction * fan_flow_m3_s).abs() < 1e-12,
+                "{duct_type:?}: only the outside-conditioned-space duct may reach \
+                 supply leakage, got {}",
+                config.supply_duct_leakage_m3_s
+            );
+            assert!(
+                (config.return_duct_leakage_m3_s - return_fraction * fan_flow_m3_s).abs() < 1e-12,
+                "{duct_type:?}: only the outside-conditioned-space duct may reach \
+                 return leakage, got {}",
+                config.return_duct_leakage_m3_s
+            );
+        }
     }
 
     /// The sample's leakage XML with the two CFM25 measurements rewritten as
