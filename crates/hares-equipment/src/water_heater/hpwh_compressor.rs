@@ -6,8 +6,14 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ElementHpControlMode {
     /// Compressor and backup elements cannot run simultaneously.
-    /// When the compressor is on, the backup element is locked out, and vice versa.
-    /// Compressor gets priority when neither is currently running.
+    ///
+    /// The compressor runs while the control temperature is in the normal
+    /// band above the backup threshold (`setpoint - backup_enable_offset_c`).
+    /// Once it falls to or below that threshold the backup element takes over
+    /// (after the compressor's minimum on-time elapses) and then latches to
+    /// the setpoint, running until the call for heat clears or backup becomes
+    /// disallowed. A compressor that is already running hands over only once
+    /// its minimum on-time has elapsed; otherwise it holds.
     #[default]
     MutuallyExclusive,
     /// Both compressor and backup elements can operate at the same time.
@@ -22,7 +28,11 @@ pub(super) const DEFAULT_COMPRESSOR_POWER_W: f64 = 1_725.0; // 500 W electrical 
 /// This matches the standard OCHRE HPWH default class used in parity tests.
 pub(super) const DEFAULT_RATED_COP: f64 = 3.45;
 pub(super) const DEFAULT_BACKUP_ELEMENT_POWER_W: f64 = 4_500.0;
-pub(super) const DEFAULT_BACKUP_ENABLE_OFFSET_C: f64 = 8.0;
+/// Tank temperature below the setpoint at which MutuallyExclusive hands over
+/// to the backup element.
+///
+/// Source: vendors/OCHRE/ochre/Equipment/WaterHeater.py line 596.
+pub(super) const DEFAULT_BACKUP_ENABLE_OFFSET_C: f64 = 13.0;
 /// Standard EnergyPlus/OCHRE HPWH COP biquadratic curve (GE GeoSpring class).
 /// Inputs: wet-bulb temperature (°C), tank average temperature (°C).
 /// Source: vendors/OCHRE/ochre/Equipment/WaterHeater.py line 474.

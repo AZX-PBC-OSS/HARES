@@ -175,7 +175,7 @@ COP(wb, T_tank) = c0 + c1*wb + c2*wb^2 + c3*T_tank + c4*T_tank^2 + c5*wb*T_tank
 - Mutual exclusion (default) vs. simultaneous with backup element
 - Ambient bounds: 7.2C-43.3C standard; 2.8C-62.8C low-power
 - Minimum on-time: 600s default (prevents short-cycling)
-- Backup element: fires at setpoint - offset (default 8C), 4500W default
+- Backup element: fires at setpoint - offset (default 13C), 4500W default
 
 ### Composite Control Temperature
 

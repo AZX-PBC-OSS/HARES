@@ -1040,26 +1040,60 @@ impl Equipment for HeatPumpWH {
                 } else {
                     let below_backup_threshold = self.control_temp_c()
                         <= self.effective_setpoint_c(env) - self.backup_enable_offset_c;
+                    // Backup is wanted only while the tank is at or below the
+                    // backup threshold; once it starts it latches to the
+                    // setpoint (see the `(false, true)` arm below).
+                    let want_backup = call_for_heat && below_backup_threshold && backup_allowed;
                     match self.element_hp_control {
                         ElementHpControlMode::MutuallyExclusive => {
-                            if self.compressor_on {
-                                // Compressor already running: keep it, lock out backup.
-                                // Enforce min-on-time: only allow turning off when
-                                // call_for_heat is false and the timer has expired.
-                                let min_on_elapsed = self
-                                    .compressor_on_since_s
-                                    .is_none_or(|t| t >= self.min_on_time_s);
-                                self.compressor_on = call_for_heat || !min_on_elapsed;
-                                self.backup_on = false;
-                            } else if self.backup_on {
-                                // Backup already running: keep it, lock out compressor.
-                                self.compressor_on = false;
-                                self.backup_on =
-                                    call_for_heat && below_backup_threshold && backup_allowed;
-                            } else {
-                                // Neither running: compressor gets priority (unless min-off active).
-                                self.compressor_on = call_for_heat && min_off_elapsed;
-                                self.backup_on = false;
+                            // Idempotent transition table over the current
+                            // (compressor, backup) state. It is evaluated once
+                            // per control pass and must settle to the same
+                            // state on repeated calls with unchanged inputs.
+                            match (self.compressor_on, self.backup_on) {
+                                (true, true) => {
+                                    // Both forced on (e.g. releasing an
+                                    // override): enforce mutual exclusion,
+                                    // preferring backup when it is wanted.
+                                    self.backup_on = want_backup;
+                                    self.compressor_on = !self.backup_on && call_for_heat;
+                                }
+                                (true, false) => {
+                                    // Compressor running: hand over to backup at
+                                    // the threshold once its minimum on-time has
+                                    // elapsed, else hold through the minimum
+                                    // on-time.
+                                    let min_on_elapsed = self
+                                        .compressor_on_since_s
+                                        .is_none_or(|t| t >= self.min_on_time_s);
+                                    if want_backup && min_on_elapsed {
+                                        self.compressor_on = false;
+                                        self.backup_on = true;
+                                    } else {
+                                        self.compressor_on = call_for_heat || !min_on_elapsed;
+                                        self.backup_on = false;
+                                    }
+                                }
+                                (false, true) => {
+                                    // Backup running: latch to the setpoint,
+                                    // running until the call for heat clears or
+                                    // backup becomes disallowed.
+                                    self.compressor_on = false;
+                                    self.backup_on = call_for_heat && backup_allowed;
+                                }
+                                (false, false) => {
+                                    // Neither running: start backup directly at
+                                    // or below the threshold, else start the
+                                    // compressor once its minimum off-time has
+                                    // elapsed.
+                                    if want_backup {
+                                        self.compressor_on = false;
+                                        self.backup_on = true;
+                                    } else {
+                                        self.compressor_on = call_for_heat && min_off_elapsed;
+                                        self.backup_on = false;
+                                    }
+                                }
                             }
                         }
                         ElementHpControlMode::Simultaneous => {
@@ -1994,7 +2028,7 @@ mod tests {
             draw_flow_rate_kg_s: Some(0.0),
             appliance_draw_flow_rate_source: None,
             compressor_power_w: Some(1200.0),
-            backup_enable_offset_c: Some(3.0),
+            backup_enable_offset_c: Some(13.0),
             min_ambient_temp_c: None,
             max_ambient_temp_c: None,
             min_on_time_s: Some(0.0),
@@ -4987,67 +5021,336 @@ mod mutual_exclusion_tests {
         }
     }
 
-    /// MutuallyExclusive: once compressor is running, backup element cannot start.
-    #[test]
-    fn mutually_exclusive_compressor_running_prevents_backup() {
-        let cfg = very_cold_config("MutuallyExclusive");
-        let mut wh = HeatPumpWH::new(cfg.clone());
-        wh.init(&cfg, &env_state()).unwrap();
+    /// Setpoint and deadband shared by the transition-table tests. With the
+    /// 13 C default offset the backup threshold is 39.0 C and the compressor
+    /// cut-in is 50.0 C, giving the HP-only band (39.0 C, 50.0 C).
+    const SETPOINT_C: f64 = 52.0;
+    const DEADBAND_C: f64 = 2.0;
+    const BACKUP_OFFSET_C: f64 = 13.0;
+    const BACKUP_THRESHOLD_C: f64 = SETPOINT_C - BACKUP_OFFSET_C;
 
-        // Force compressor_on = true before calling update_control.
-        wh.compressor_on = true;
-        wh.backup_on = false;
-
-        let mode = wh.update_control(&env_state());
-        assert!(wh.compressor_on, "compressor must stay on");
-        assert!(
-            !wh.backup_on,
-            "backup must be locked out while compressor is running"
-        );
-        assert_eq!(mode, OperatingMode::HeatPumpWH);
+    /// A MutuallyExclusive config with the given compressor timers and backup
+    /// enablement. Tank temperature is set per test after `init`.
+    fn control_config(
+        min_on_time_s: f64,
+        min_off_time_s: f64,
+        hp_only_mode: bool,
+    ) -> EquipmentConfig {
+        let mut typed = base_typed_config();
+        typed.setpoint_c = Some(SETPOINT_C);
+        typed.deadband_c = Some(DEADBAND_C);
+        typed.backup_enable_offset_c = Some(BACKUP_OFFSET_C);
+        typed.min_on_time_s = Some(min_on_time_s);
+        typed.min_off_time_s = Some(min_off_time_s);
+        typed.hp_only_mode = Some(hp_only_mode);
+        equipment_config(typed)
     }
 
-    /// MutuallyExclusive: once backup element is running, compressor cannot start.
-    #[test]
-    fn mutually_exclusive_backup_running_prevents_compressor() {
-        let cfg = very_cold_config("MutuallyExclusive");
+    /// A heater at a uniform tank temperature with the compressor/backup state
+    /// and timer readings forced to the given values, ready for one
+    /// `update_control` call.
+    fn heater_in_state(
+        cfg: &EquipmentConfig,
+        tank_temp_c: f64,
+        compressor_on: bool,
+        backup_on: bool,
+        on_since_s: Option<f64>,
+        off_since_s: Option<f64>,
+    ) -> HeatPumpWH {
         let mut wh = HeatPumpWH::new(cfg.clone());
-        wh.init(&cfg, &env_state()).unwrap();
+        wh.init(cfg, &env_state()).unwrap();
+        for node in wh.tank.node_temps_mut() {
+            *node = tank_temp_c;
+        }
+        wh.compressor_on = compressor_on;
+        wh.backup_on = backup_on;
+        wh.compressor_on_since_s = on_since_s;
+        wh.compressor_off_since_s = off_since_s;
+        wh
+    }
 
-        // Force backup_on = true, compressor_on = false before calling update_control.
-        wh.compressor_on = false;
-        wh.backup_on = true;
+    /// MutuallyExclusive: from rest, a tank at or below the backup threshold
+    /// starts the backup element directly, while one in the compressor-only
+    /// band above the threshold starts the compressor.
+    #[test]
+    fn mutually_exclusive_selects_backup_below_threshold_and_compressor_above() {
+        let cfg = control_config(0.0, 0.0, false);
 
-        let mode = wh.update_control(&env_state());
+        // The threshold comparison is inclusive.
+        for tank_c in [BACKUP_THRESHOLD_C, 30.0] {
+            let mut wh = heater_in_state(&cfg, tank_c, false, false, None, None);
+            let mode = wh.update_control(&env_state());
+            assert!(
+                wh.backup_on && !wh.compressor_on,
+                "tank at {tank_c} C (<= {BACKUP_THRESHOLD_C} C) must start backup directly"
+            );
+            assert_eq!(mode, OperatingMode::BackupElement, "tank at {tank_c} C");
+        }
+
+        for tank_c in [
+            BACKUP_THRESHOLD_C + 0.1,
+            45.0,
+            SETPOINT_C - DEADBAND_C - 0.1,
+        ] {
+            let mut wh = heater_in_state(&cfg, tank_c, false, false, None, None);
+            let mode = wh.update_control(&env_state());
+            assert!(
+                wh.compressor_on && !wh.backup_on,
+                "tank at {tank_c} C must run the compressor only"
+            );
+            assert_eq!(mode, OperatingMode::HeatPumpWH, "tank at {tank_c} C");
+        }
+    }
+
+    /// With both offset and deadband left at their defaults, the 13 C backup
+    /// threshold sits below the normal compressor cut-in rather than making
+    /// every ordinary heating cycle a backup cycle.
+    #[test]
+    fn mutually_exclusive_default_offset_preserves_the_normal_heat_pump_band() {
+        let mut typed = base_typed_config();
+        typed.setpoint_c = Some(SETPOINT_C);
+        typed.deadband_c = None;
+        typed.backup_enable_offset_c = None;
+        typed.min_on_time_s = Some(0.0);
+        typed.min_off_time_s = Some(0.0);
+        let cfg = equipment_config(typed);
+        let compressor_cut_in_c = SETPOINT_C - 8.166_666_667;
+
+        for (tank_c, expected) in [
+            (SETPOINT_C - 13.0, OperatingMode::BackupElement),
+            (SETPOINT_C - 13.0 + 0.1, OperatingMode::HeatPumpWH),
+            (compressor_cut_in_c - 0.1, OperatingMode::HeatPumpWH),
+            (compressor_cut_in_c, OperatingMode::Off),
+        ] {
+            let mut wh = heater_in_state(&cfg, tank_c, false, false, None, None);
+            assert_eq!(
+                wh.update_control(&env_state()),
+                expected,
+                "default control at {tank_c} C"
+            );
+        }
+    }
+
+    /// MutuallyExclusive: starting the compressor from rest honours the
+    /// minimum off-time, and backup still starts directly below the threshold.
+    #[test]
+    fn mutually_exclusive_compressor_start_respects_min_off_time() {
+        let cfg = control_config(0.0, 120.0, false);
+
+        let mut wh = heater_in_state(&cfg, 45.0, false, false, None, Some(60.0));
+        assert_eq!(wh.update_control(&env_state()), OperatingMode::Off);
         assert!(
             !wh.compressor_on,
-            "compressor must be locked out while backup is running"
+            "compressor must wait out the minimum off-time"
         );
-        assert!(wh.backup_on, "backup element must continue running");
+
+        let mut wh = heater_in_state(&cfg, 45.0, false, false, None, Some(120.0));
+        assert_eq!(wh.update_control(&env_state()), OperatingMode::HeatPumpWH);
+        assert!(
+            wh.compressor_on,
+            "compressor starts once the minimum off-time elapses"
+        );
+
+        let mut wh = heater_in_state(&cfg, BACKUP_THRESHOLD_C, false, false, None, Some(60.0));
+        assert_eq!(
+            wh.update_control(&env_state()),
+            OperatingMode::BackupElement
+        );
+        assert!(
+            wh.backup_on && !wh.compressor_on,
+            "backup starts directly even while compressor restart is locked out"
+        );
+    }
+
+    /// MutuallyExclusive: a running compressor holds through its minimum
+    /// on-time, then hands over to backup once the tank is at or below the
+    /// threshold.
+    #[test]
+    fn mutually_exclusive_compressor_hands_over_to_backup_after_min_on_time() {
+        let cfg = control_config(120.0, 0.0, false);
+        let tank_c = BACKUP_THRESHOLD_C - 2.0;
+
+        let mut wh = heater_in_state(&cfg, tank_c, true, false, Some(60.0), None);
+        let mode = wh.update_control(&env_state());
+        assert!(
+            wh.compressor_on && !wh.backup_on,
+            "compressor must hold until its minimum on-time elapses"
+        );
+        assert_eq!(mode, OperatingMode::HeatPumpWH);
+
+        let mut wh = heater_in_state(&cfg, tank_c, true, false, Some(120.0), None);
+        let mode = wh.update_control(&env_state());
+        assert!(
+            !wh.compressor_on && wh.backup_on,
+            "compressor must hand over to backup once the minimum on-time elapses"
+        );
         assert_eq!(mode, OperatingMode::BackupElement);
     }
 
-    /// MutuallyExclusive: when neither is running, compressor gets priority over backup.
+    /// MutuallyExclusive: a running backup element latches to the setpoint,
+    /// staying on across the whole band above the threshold until the call for
+    /// heat clears, and never yields to the compressor.
     #[test]
-    fn mutually_exclusive_neither_running_compressor_gets_priority() {
-        let cfg = very_cold_config("MutuallyExclusive");
-        let mut wh = HeatPumpWH::new(cfg.clone());
-        wh.init(&cfg, &env_state()).unwrap();
+    fn mutually_exclusive_backup_latches_to_setpoint() {
+        let cfg = control_config(0.0, 0.0, false);
 
-        wh.compressor_on = false;
-        wh.backup_on = false;
+        for tank_c in [BACKUP_THRESHOLD_C, 45.0, SETPOINT_C - 0.1] {
+            let mut wh = heater_in_state(&cfg, tank_c, false, true, None, None);
+            let mode = wh.update_control(&env_state());
+            assert!(
+                wh.backup_on && !wh.compressor_on,
+                "backup must stay latched at {tank_c} C until the setpoint is reached"
+            );
+            assert_eq!(mode, OperatingMode::BackupElement, "tank at {tank_c} C");
+        }
 
-        let mode = wh.update_control(&env_state());
-        // Compressor should start; backup stays off even though tank is very cold.
-        assert!(
-            wh.compressor_on,
-            "compressor should start when neither is running"
-        );
+        let mut wh = heater_in_state(&cfg, SETPOINT_C, false, true, None, None);
+        assert_eq!(wh.update_control(&env_state()), OperatingMode::Off);
         assert!(
             !wh.backup_on,
-            "backup must not start (compressor has priority)"
+            "backup must release once the setpoint is reached"
+        );
+    }
+
+    /// MutuallyExclusive: hp_only_mode suppresses backup at the threshold, so
+    /// a cold tank runs the compressor instead of the element.
+    #[test]
+    fn mutually_exclusive_hp_only_mode_runs_compressor_not_backup() {
+        let cfg = control_config(0.0, 0.0, true);
+        let mut wh = heater_in_state(&cfg, BACKUP_THRESHOLD_C - 1.0, false, false, None, None);
+        let mode = wh.update_control(&env_state());
+        assert!(
+            wh.compressor_on && !wh.backup_on,
+            "hp_only_mode must start the compressor, not the backup element"
         );
         assert_eq!(mode, OperatingMode::HeatPumpWH);
+    }
+
+    /// Releasing the combined override resolves to one element, preferring
+    /// backup when the tank is at or below the threshold.
+    #[test]
+    fn mutually_exclusive_override_release_resolves_both_on_to_one_element() {
+        let cfg = control_config(0.0, 0.0, false);
+
+        for (tank_c, expected_mode, expected_state) in [
+            (45.0, OperatingMode::HeatPumpWH, (true, false)),
+            (
+                BACKUP_THRESHOLD_C - 1.0,
+                OperatingMode::BackupElement,
+                (false, true),
+            ),
+        ] {
+            let mut wh = heater_in_state(&cfg, tank_c, false, false, None, None);
+            wh.apply_control(&ControlSignal::ModeOverride {
+                mode: OperatingMode::HeatingHPAndER,
+            })
+            .unwrap();
+            assert_eq!(
+                wh.update_control(&env_state()),
+                OperatingMode::HeatingHPAndER
+            );
+            assert!(wh.compressor_on && wh.backup_on);
+
+            wh.apply_control(&ControlSignal::ModeOverrideRelease)
+                .unwrap();
+            assert_eq!(wh.update_control(&env_state()), expected_mode);
+            assert_eq!(
+                (wh.compressor_on, wh.backup_on),
+                expected_state,
+                "override release at {tank_c} C"
+            );
+        }
+    }
+
+    /// MutuallyExclusive: repeated `update_control` calls with unchanged
+    /// external inputs settle on the same (compressor, backup, mode) result
+    /// for every reachable transition-table arm and boundary state.
+    #[test]
+    fn mutually_exclusive_is_idempotent_across_repeated_control_calls() {
+        // (tank C, compressor_on, backup_on, on_since_s, off_since_s, min_on, min_off, hp_only)
+        let cases = [
+            // (false, false)
+            (
+                BACKUP_THRESHOLD_C,
+                false,
+                false,
+                None,
+                None,
+                0.0,
+                0.0,
+                false,
+            ),
+            (45.0, false, false, None, None, 0.0, 0.0, false),
+            (45.0, false, false, None, Some(60.0), 0.0, 120.0, false),
+            (SETPOINT_C - 1.0, false, false, None, None, 0.0, 0.0, false),
+            (SETPOINT_C, false, false, None, None, 0.0, 0.0, false),
+            (30.0, false, false, None, None, 0.0, 0.0, true),
+            // (true, false)
+            (
+                BACKUP_THRESHOLD_C - 1.0,
+                true,
+                false,
+                Some(60.0),
+                None,
+                120.0,
+                0.0,
+                false,
+            ),
+            (
+                BACKUP_THRESHOLD_C - 1.0,
+                true,
+                false,
+                Some(120.0),
+                None,
+                120.0,
+                0.0,
+                false,
+            ),
+            (45.0, true, false, Some(60.0), None, 120.0, 0.0, false),
+            (SETPOINT_C, true, false, Some(60.0), None, 120.0, 0.0, false),
+            // (false, true)
+            (45.0, false, true, None, None, 0.0, 0.0, false),
+            (SETPOINT_C - 0.1, false, true, None, None, 0.0, 0.0, false),
+            (SETPOINT_C, false, true, None, None, 0.0, 0.0, false),
+            // (true, true)
+            (45.0, true, true, None, None, 0.0, 0.0, false),
+            (
+                BACKUP_THRESHOLD_C - 1.0,
+                true,
+                true,
+                None,
+                None,
+                0.0,
+                0.0,
+                false,
+            ),
+        ];
+
+        for (tank_c, compressor_on, backup_on, on_since, off_since, min_on, min_off, hp_only) in
+            cases
+        {
+            let cfg = control_config(min_on, min_off, hp_only);
+            let mut wh =
+                heater_in_state(&cfg, tank_c, compressor_on, backup_on, on_since, off_since);
+            let first = wh.update_control(&env_state());
+            let settled = (wh.compressor_on, wh.backup_on);
+            for call in 2..=3 {
+                let mode = wh.update_control(&env_state());
+                assert_eq!(
+                    (wh.compressor_on, wh.backup_on),
+                    settled,
+                    "call {call} changed the element state for tank={tank_c}, \
+                     start=({compressor_on}, {backup_on}), min_on={min_on}, \
+                     min_off={min_off}, hp_only={hp_only}"
+                );
+                assert_eq!(
+                    mode, first,
+                    "call {call} changed the operating mode for tank={tank_c}, \
+                     start=({compressor_on}, {backup_on}), min_on={min_on}, \
+                     min_off={min_off}, hp_only={hp_only}"
+                );
+            }
+        }
     }
 
     /// Simultaneous: both compressor and backup can run when conditions are met.
@@ -5105,6 +5408,37 @@ mod mutual_exclusion_tests {
                 "error must name the field for {bad_setpoint}, got {err:?}"
             );
         }
+    }
+
+    /// Both backup-only override spellings select the element without the
+    /// compressor, while hp_only_mode still denies the requested element.
+    #[test]
+    fn mode_override_backup_element_respects_backup_enablement() {
+        for override_mode in [OperatingMode::BackupElement, OperatingMode::HeatingER] {
+            let cfg = control_config(0.0, 0.0, false);
+            let mut wh = heater_in_state(&cfg, 45.0, false, false, None, None);
+            wh.apply_control(&ControlSignal::ModeOverride {
+                mode: override_mode,
+            })
+            .unwrap();
+            assert_eq!(
+                wh.update_control(&env_state()),
+                OperatingMode::BackupElement
+            );
+            assert!(
+                wh.backup_on && !wh.compressor_on,
+                "{override_mode:?} must run only the backup element"
+            );
+        }
+
+        let cfg = control_config(0.0, 0.0, true);
+        let mut wh = heater_in_state(&cfg, 45.0, false, false, None, None);
+        wh.apply_control(&ControlSignal::ModeOverride {
+            mode: OperatingMode::BackupElement,
+        })
+        .unwrap();
+        assert_eq!(wh.update_control(&env_state()), OperatingMode::Off);
+        assert!(!wh.backup_on && !wh.compressor_on);
     }
 
     /// ModeOverride::HeatingHPAndER forces both on, overriding mutual exclusion.
@@ -5682,7 +6016,6 @@ mod new_feature_tests {
 
     fn base_config() -> EquipmentConfig {
         let mut typed = base_typed_config();
-        typed.backup_enable_offset_c = Some(8.0);
         typed.min_on_time_s = Some(0.0);
         equipment_config(typed)
     }
@@ -5935,7 +6268,9 @@ mod new_feature_tests {
             "compressor_off_since_s must start counting after shutdown"
         );
 
-        eq.setpoint_c = 80.0;
+        // 50 C keeps the roughly 40 C tank above the 37 C backup threshold,
+        // so the restart decision belongs to the compressor, not the element.
+        eq.setpoint_c = 50.0;
         let mode = eq.update_control(&e);
         assert!(
             !eq.compressor_on,
