@@ -72,7 +72,7 @@ Dwelling construction uses the unified entry point: `parse_weather(&config.weath
 | DHI                     | `dhi_w_m2`            | W/m²    | ≥ 0              |
 | Wind speed              | `wind_speed_m_s`      | m/s     | [0, 60]          |
 | Wind direction          | `wind_dir_deg`        | °       | [0, 360)         |
-| Opaque sky cover        | `opaque_sky_cover`    | 0–10    | [0, 10]          |
+| Opaque sky cover        | `opaque_sky_cover`    | 0-10    | [0, 10]          |
 | Horizontal infrared     | `horizontal_infrared_w_m2` | W/m² | [0, 700]    |
 | Liquid precipitation    | `liquid_precip_m`     | m       | ≥ 0              |
 
@@ -81,12 +81,12 @@ mm → m. Record count must be exactly 8760 (standard year) or 8784 (leap year).
 
 ### Computed at Parse Time
 
-**Sky temperature** — derived from horizontal infrared radiation:
+**Sky temperature**: derived from horizontal infrared radiation:
 - Primary: Stefan-Boltzmann inversion: `T_sky_K = (IR / σ)^0.25`
 - Fallback (IR < 50 W/m²): Clark-Allen empirical model:
   `T_sky_K = T_db_K × [0.787 + 0.764 × ln(T_dp_K / 273.15)]^0.25`
 
-**Ground temperature** — hybrid approach:
+**Ground temperature**: hybrid approach:
 - Preferred: Monthly values from EPW header (GROUND TEMPERATURES), interpolated
   to each hour
 - Fallback: DOE-2 sinusoidal damped model from monthly dry-bulb averages:
@@ -100,7 +100,7 @@ mm → m. Record count must be exactly 8760 (standard year) or 8784 (leap year).
 **Entry point**: `hares-input::psm3::parse_psm3()`
 
 Parses NREL's Physical Solar Model v3 (PSM3/NSRDB) CSV format, which provides
-native sub-hourly solar data at 5, 15, 30, or 60-minute intervals — eliminating
+native sub-hourly solar data at 5, 15, 30, or 60-minute intervals, eliminating
 interpolation artifacts for solar fields.
 
 ### Key Differences from EPW
@@ -122,22 +122,22 @@ Record counts validated for the detected interval (e.g., 105120 records for
 
 Sky temperature and ground temperature models are `pub(crate)` functions in
 `epw.rs`, shared by both parsers:
-- `clark_allen_sky_temp_c()` — empirical sky temp from dry-bulb and dew-point
-- `doe2_ground_temp_monthly()` — DOE-2 sinusoidal model from hourly dry-bulb
-- `doe2_ground_temp_from_monthly_avg()` — DOE-2 from pre-computed monthly means
+- `clark_allen_sky_temp_c()`: empirical sky temp from dry-bulb and dew-point
+- `doe2_ground_temp_monthly()`: DOE-2 sinusoidal model from hourly dry-bulb
+- `doe2_ground_temp_from_monthly_avg()`: DOE-2 from pre-computed monthly means
   (used by PSM3 via `compute_monthly_means_sub_hourly()`)
 
 ### WeatherMeta
 
 Both parsers produce `WeatherMeta` with a `source_step_secs` field indicating
 the native timestep (3600 for EPW, 300/900/1800/3600 for PSM3). This controls
-resampling behavior — native-resolution data is not resampled unnecessarily.
+resampling behavior: native-resolution data is not resampled unnecessarily.
 
 ---
 
 ## Storage Format
 
-`WeatherTimeSeries` stores data column-major — one `Vec<f64>` per field.
+`WeatherTimeSeries` stores data column-major: one `Vec<f64>` per field.
 Access is O(1) by field and timestep index:
 
 ```rust
@@ -222,7 +222,7 @@ w = (M_v / M_a) × p_ws(T_dp) / (P − p_ws(T_dp))
 ```
 where `p_ws` is ASHRAE saturation pressure (piecewise polynomial, split at 0°C).
 
-**Wet-bulb** — bisection solve on [T_dp, T_db]:
+**Wet-bulb**: bisection solve on [T_dp, T_db]:
 - Convergence: ±0.01°C bracket, ±1e-7 humidity ratio tolerance
 - Inverts `humidity_ratio_from_twb(T_db, T_wb, P)` iteratively
 
@@ -234,7 +234,7 @@ Constants: c_pa = 1.006 kJ/(kg·K), c_pv = 1.86 kJ/(kg·K), L_v = 2501.0 kJ/kg.
 
 ### Step 2: Per-Surface Solar Irradiance
 
-**Solar position** (Spencer 1971 — Fourier declination/EOT):
+**Solar position** (Spencer 1971, Fourier declination/EOT):
 
 1. Day-of-year fraction: `γ = 2π(day − 1 + (minutes_utc − 720)/1440) / 365`
 2. Declination (3-harmonic Fourier):
@@ -287,10 +287,15 @@ step lands on Feb 29 and an explicit table's Feb 29 rows are unread.
 - **`ExplicitLocalNaive`**: elapsed local standard-time seconds from the
   table's first timestamp, divided the same way.
 
-**DST-aware indexing** (optional, behind `dst` cargo feature): When a civil
-timezone is configured via `EnvironmentManager::new(civil_timezone: Some("America/New_York"))`,
-the `SyntheticAnnual` origin converts simulation time to civil time using
-`chrono-tz` before computing the calendar address. This correctly handles:
+**DST-aware indexing** (always available): the run resolves a daylight-
+saving rule by precedence. An explicit `civil_timezone` supplies that
+zone's IANA rule; `daylight_saving = "off"` forces standard time;
+otherwise a home declaring `<DSTObserved>true</DSTObserved>` supplies a
+fixed-date window from its HPXML extension dates, else the weather
+file's numeric window, else the US default (`3/12` to `11/5`), and any
+other home runs on standard time. When a rule is active, the
+`SyntheticAnnual` origin converts simulation time to civil time before
+computing the calendar address. This correctly handles:
 - Spring forward: civil time jumps, schedule address skips one hour
 - Fall back: civil time repeats, schedule address reuses one hour
 
@@ -299,9 +304,6 @@ seconds from their own first timestamp, so the file's timestamps already fix
 the mapping. Weather indexing is also never affected by DST: it stays on the
 fixed UTC offset, which is physically correct for outdoor conditions. Only
 synthetic annual schedules follow civil time.
-
-When the `dst` feature is not compiled, supplying a timezone returns
-`EnvironmentManagerError::DstNotEnabled`.
 
 ### Step 4: Zone State Feedback
 

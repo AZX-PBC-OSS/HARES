@@ -308,12 +308,16 @@ counting the steps that contributed a value.
 `step()`'s dict carries `"timestamp"` as a naive `datetime` equal to the
 row's `Time`. A schedule row maps to a step by the step's local time of
 year divided by the step length, over a 365-day year: dates after
-February 28 in a leap year take their non-leap ordinal. With
-`civil_timezone` set in a `dst`-feature build of the engine, the local
-time is the step's civil time in that zone, so the schedule follows the
-wall clock through daylight saving; the extension this repository builds
-carries no `dst` feature, so a dwelling built with the setting fails at
-construction naming the feature.
+February 28 in a leap year take their non-leap ordinal. The local time
+is the step's civil time under the run's resolved daylight-saving rule:
+an explicit `civil_timezone` (a validated IANA zone) reads the schedule
+through that zone's civil clock, `daylight_saving = "off"` keeps the
+standard-time ordinal all year, and otherwise a home declaring
+`<DSTObserved>true</DSTObserved>` in its HPXML shifts the schedule by
+one hour inside its daylight-saving window. The config's
+`daylight_saving` field selects between the default `"hpxml"` mode (the
+home's declaration decides) and `"off"`; setting `civil_timezone`
+together with `daylight_saving = "off"` is rejected at construction.
 The annual addressing above is what an index-only or generated schedule
 gets. A schedule CSV with a `timestamp` or `time` column is addressed
 differently: its rows are addressed by the seconds elapsed from the
@@ -816,6 +820,38 @@ Maturin builds against the Python in the active virtualenv. Verify with
 `uv run python --version`: it should be 3.12.x or 3.13.x.
 
 ## Numeric changes
+
+- 2026-12-13: the engine now honors HPXML `<DSTObserved>` and the
+  `daylight_saving` config mode unconditionally: a home declaring
+  `<DSTObserved>true</DSTObserved>` reads its synthetic annual schedules,
+  thermostats, time windows, monthly multipliers, time-of-day actors,
+  battery management, EV charging and water-heater draw tracking through
+  local civil time, shifted one hour inside its daylight-saving window,
+  while weather, solar, water mains, report timestamps and the RL clock
+  stay on standard time (the legacy `-F dst` civil-ordinal shift of solar
+  and mains is repaired to standard time and the forcing table is shared
+  across daylight-saving rules). Five manifests whose runs cross a
+  daylight-saving window are re-captured: `consumer_shape_900s` moves
+  `total_energy_kwh.per_end_use.hvac_cooling` 1564.56 to 1577.95 kWh,
+  `hvac_heating` 54.70 to 54.92 kWh and `gross_consumption_kwh` 12338.90
+  to 12352.20 kWh, with `peak_power_kw.per_end_use.hvac_cooling` 2208.28
+  to 2351.86 W; `full_year_hourly` moves cooling 464.25 to 468.31 kWh,
+  heating 358.65 to 360.17 kWh, water heating 3564.46 to 3563.13 kWh and
+  gross 9197.26 to 9201.51 kWh, with peak cooling 890.28 to 855.49 W;
+  `der_pv_battery_ev_900s` moves cooling 6.98 to 7.25 kWh, heating 3.84
+  to 4.63 kWh, water heating 55.56 to 55.46 kWh, the EV 82.17 to 81.75
+  kWh and gross 232.85 to 233.28 kWh, with peak import 12.89 to 12.75 kW;
+  `economizer_shoulder_season` moves cooling 13.58 to 14.53 kWh, heating
+  9.54 to 9.83 kWh, water heating 126.26 to 126.40 kWh and gross
+  345.66 to 347.04 kWh, with peak cooling 1063.93 to 1395.75 W; the DST
+  `full_year_900s_dst` moves cooling 389.44 to 393.33 kWh, heating
+  7255.88 to 7275.75 kWh, water heating 1080.50 to 1081.86 kWh and gross
+  13535.72 to 13560.83 kWh, with peak cooling 1225.09 to 1054.11 W. The
+  other seven manifests (`der_pv_battery_900s`, `fleet_mixed_offset`,
+  `fleet_same_offset_300s`, `leap_year_february_900s`,
+  `month_boundary_billing_3600s`, `resstock_2025_fleet` and
+  `weather_wrap_900s`) compare bitwise identical: none crosses a
+  daylight-saving window.
 
 - 2026-12-13: four heating-HVAC corrections re-baseline the furnaces,
   boilers and electric resistance heaters. Electric resistance

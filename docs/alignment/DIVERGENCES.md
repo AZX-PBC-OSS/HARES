@@ -4,7 +4,7 @@ Every entry is a place where HARES knowingly differs from OCHRE (or another
 reference) on physics. Each divergence exists because the first-principles
 derivation or a more authoritative reference (EnergyPlus Engineering
 Reference, ASHRAE) demands it. Anyone re-aligning with the reference
-implementation will "fix" these back — this ledger is what stops that.
+implementation will "fix" these back; this ledger is what stops that.
 
 The two references are framed by their design goals. OCHRE is a
 controls-first residential co-simulation tool: its physics models are
@@ -37,7 +37,7 @@ the references' differing scopes.
 - **HARES behavior:** `skin_rad_coupling` (solver_builder.rs) emits the exact
   parallel (Thévenin) form `R_film·R_half/(R_film + R_half)/area`.
 - **Justification:** Eliminating the skin node from the outside-face heat
-  balance (outdoor —R_film— skin —R_half— mass node) gives the exact skin
+  balance (outdoor, R_film, skin, R_half, mass node) gives the exact skin
   equation `T_skin = t_init + (solar + q_lwr)·R_parallel` with
   `R_parallel = R_film·R_half/(R_film+R_half)`; the divider injection
   `rad_frac = R_film/(R_film+R_half)` plus the series A-matrix edge is then
@@ -46,7 +46,7 @@ the references' differing scopes.
   the outermost half-layer conducts comparably to the film (wood siding,
   stucco, metal skins; the ASHRAE 140 case-600 wall). EnergyPlus
   `CalcOutsideSurfTemp` solves the outside face with every path carrying its
-  own parallel conductance — no film-split approximation at all.
+  own parallel conductance, with no film-split approximation at all.
 - **Class:** (a). The reference's divider uses the bare film, exact when
   `res_material >> res_film` (the condition its source's comment states);
   HARES follows the exact parallel form, the deeper upstream physics.
@@ -65,13 +65,14 @@ the references' differing scopes.
 - **Quantity:** what the exterior-skin diagnostics report: the skin-level
   absorbed flux against the rad_frac-scaled injection.
 - **Reference behavior:** OCHRE reports `surface.solar_gain` (absorbed at the
-  skin, W — `Irradiance (W) × absorptivity`, Envelope.py:1133) and
+  skin, W (`Irradiance (W) × absorptivity`, Envelope.py:1133) and
   `surface.lwr_gain` (net skin LWR); the rad_frac-scaled injection into the
   RC node is internal and unreported.
-- **HARES behavior (since I-02):** `opaque_solar_w`, `exterior_lwr_w`, and
-  `opaque_solar_lwr_w` report the skin-level quantities across BOTH
+- **HARES behavior (since the diagnostic correction):** `opaque_solar_w`,
+  `exterior_lwr_w`, and `opaque_solar_lwr_w` report the skin-level quantities
+  across BOTH
   application paths (iterative + linearized), accumulated where the physics
-  computes them — not `u`-vector deltas at module boundaries, which mixed
+  computes them, not `u`-vector deltas at module boundaries, which mixed
   injected and absorbed semantics and read `opaque_solar_w` as 0.0 on any
   fully iterative-routed building.
 - **Justification:** like-for-like parity with OCHRE's
@@ -80,11 +81,11 @@ the references' differing scopes.
 - **Class:** (b) in HARES (the mixed semantics were HARES's own error),
   recorded as the contract of record.
 - **Measured impact:** the freefloat oracle's opaque comparison became
-  like-for-like (see D-001); the I-02 gross/net confusion becomes
+  like-for-like (see D-001); the earlier gross/net confusion becomes
   unprovable: the gross is the absorbed skin flux, the zone load is the
   inside-face convection (`wall/floor/roof_heat_gain_w`).
 - **Pinning tests:** `exterior_skin_balance.rs`
-  (`assert_exterior_diagnostics_split_honestly` — absorbed solar exact, net
+  (`assert_exterior_diagnostics_split_honestly`: absorbed solar exact, net
   skin LWR at the converged skin temperature, sum identity).
 
 ## D-003: Per-step TARP interior convection (diagnostic and injection)
@@ -94,10 +95,10 @@ the references' differing scopes.
 - **Reference behavior:** OCHRE's interior film conductance is frozen at
   init-time in the A-matrix.
 - **HARES behavior:** the per-boundary net-convection accumulation uses the
-  ΔT-dependent TARP model (Walton 1983, Eqs. 90–92 — the EnergyPlus default
+  ΔT-dependent TARP model (Walton 1983, Eqs. 90-92, the EnergyPlus default
   interior convection algorithm) per step; the A-matrix discretization
-  remains frozen (tracked limitation, tickets T-0082/T-1922).
-- **Justification:** EnergyPlus ERM 26.1 — "Inside Heat Balance": Interior
+  remains frozen (a tracked limitation).
+- **Justification:** EnergyPlus ERM 26.1 ("Inside Heat Balance"): Interior
   Convection; the reported zone loads are the physically correct convective
   flux, not the discretization's artifact.
 - **Class:** (a). The per-step TARP model is the EnergyPlus default interior
@@ -118,8 +119,8 @@ the references' differing scopes.
 - **Reference behavior:** none (OCHRE reports net-column positive parts);
   this was HARES's own semantic error, recorded here because the fix is a
   deliberate contract.
-- **HARES behavior (since I-02):** `gross_consumption_kwh` = net total plus
-  self-consumed PV generation (the load actually served), so
+- **HARES behavior (since the metric correction):** `gross_consumption_kwh`
+  = net total plus self-consumed PV generation (the load actually served), so
   `net == gross_consumption − gross_pv` holds exactly for PV-only export;
   `renewable_energy_fraction` = PV / gross load, unclamped (a net-positive
   home honestly reports > 1.0).
@@ -1456,7 +1457,7 @@ the references' differing scopes.
   `FilmCoefficientModel::AshraeSimple`
   (`crates/hares-core/src/dwelling/solver_builder.rs:1248`), so the
   per-step TARP correction is wired but not enabled in production
-  (`solver_builder.rs:1249-1252`, under T-0034/T-1922) and nothing adds
+  (`solver_builder.rs:1249-1252`) and nothing adds
   `delta_h = h_tarp - h_static` today; when the model is enabled, the
   correction adds it on top wherever TARP at the actual difference
   exceeds the frozen value (stepping.rs `apply_convection_forcing`).
@@ -1506,8 +1507,8 @@ the references' differing scopes.
   (the hot bias +0.51 to +0.34 °C) with the MAE 0.899 to 0.563, and on
   the spring oracle the MAE 0.791 to 0.589. Enabling the per-step TARP
   model instead (the OS-HPXML-literal form, disabled in production)
-  moves the attic 0.03 °C and no further (the 2026-10-08 triage entry in
-  `.shipwright/initiatives/I-08/ledger/02-measurement.md`). The floor
+  moves the attic 0.03 °C and no further (the 2026-10-08 triage
+  measurement). The floor
   coupling's frozen films therefore contribute at most about 0.14 °C of
   the conditioned-attic winter cold bias on the two boundaries probed
   (the deck's attic face and the attic floor; the slab's conditioned
@@ -2209,3 +2210,52 @@ the references' differing scopes.
   `frame_golden compare-all` (default and `-F dst`), and the OCHRE parity
   suite (`tests/python/test_ochre_parity.py`,
   `tests/python/test_thermal_trace.py`).
+
+## D-044: HARES honors HPXML `<DSTObserved>` civil-clock schedule shifting; OCHRE keeps schedules on standard time
+
+- **Quantity:** the civil-clock rule that addresses synthetic annual
+  schedules, HPXML `DailyProfile` thermostats, time windows, monthly
+  schedule multipliers, time-of-day actors, battery management, EV
+  charging, and the water-heater draw tracker: whether the run reads those
+  consumers through local daylight-saving civil time or through local
+  standard time.
+- **Reference behavior:** vendored OCHRE never reads
+  `<DSTObserved>` from the HPXML file. Its building schedule keeps the
+  weather file's fixed standard-time UTC offset unless a caller passes a
+  `time_zone` argument, and its own schedule assembly
+  (`vendors/OCHRE/ochre/utils/schedule.py`) maps rows through that fixed
+  offset, so a DST-observing home's setpoints, appliance draws and EV
+  charging stay on standard-time wall-clock addresses all year.
+- **HARES behavior (since daylight saving became unconditional):** daylight saving is compiled in
+  unconditionally and resolved by precedence: an explicit
+  `civil_timezone` supplies its IANA rule; `daylight_saving = "off"`
+  forces standard time whatever the files declare; otherwise a home
+  declaring `<DSTObserved>true</DSTObserved>` reads its civil-clock
+  consumers through a fixed-date window taken from the HPXML extension
+  dates, else a numeric EPW window, else the US default (`3/12` to
+  `11/5`), and every other home runs on standard time. Solar position,
+  irradiance, weather rows, water mains temperature, report timestamps
+  and the RL clock stay on standard time either way; only schedule
+  consumers shift, by one hour inside the window.
+- **Justification:** class (a). EnergyPlus applies the weather file's
+  daylight-saving period to schedule-driven loads
+  (`ScheduleManager.cc:2888-2915`) and OpenStudio-HPXML writes
+  `<DSTObserved>` and its extension dates into every home it produces,
+  so the deeper upstream references treat the declaration as binding.
+  OCHRE's fixed-offset default is consistent with its
+  controls-first design goal, and its behavior is recovered exactly by
+  `daylight_saving = "off"` (or a home that declares
+  `<DSTObserved>false</DSTObserved>`), which is what the OCHRE parity
+  suites and oracle tests run under.
+- **Measured impact:** the five golden manifests whose runs cross a
+  daylight-saving window move and are re-captured:
+  `consumer_shape_900s`, `full_year_hourly`,
+  `der_pv_battery_ev_900s`, `economizer_shoulder_season` and
+  `full_year_900s_dst`. The other seven compare bitwise identical.
+- **Pinning tests:** `crates/hares-core/tests/timezone_weather_regressions.rs`
+  (the EnergyPlus `FixedDateWindow` transition-hour tests and the
+  standard-time invariance of solar, weather and mains),
+  `crates/hares-core/tests/forcing_table.rs` (dwellings with different
+  daylight-saving rules share one forcing table), and the end-to-end
+  `Dwelling` shift tests in
+  `crates/hares-core/tests/timezone_weather_regressions.rs`.
