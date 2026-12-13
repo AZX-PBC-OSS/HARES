@@ -722,12 +722,12 @@ fn assert_production_step_injects_shortwave_gain(mode: InteriorMode) {
 /// Verifies that the thermal solver uses Kusuda-Achenbach depth-corrected
 /// ground temperature rather than the DOE-2 surface temperature.
 ///
-/// Minneapolis climate (annual mean 7°C, amplitude 14°C), January 15,
+/// A cold-climate fixture (annual mean 7°C, amplitude 14°C), January 15,
 /// foundation depth 2.4 m. The Kusuda temperature at 2.4 m is ~5.9°C;
 /// the DOE-2 surface temperature is ~-6.2°C. The solver must produce
 /// a driving ground temperature within 1°C of the Kusuda value.
 #[test]
-fn kusuda_depth_corrected_ground_temp_used_at_2_4m_minneapolis_january() {
+fn kusuda_ground_temperature_uses_depth_and_configured_diffusivity() {
     use hares_physics::ground::{
         self, DEFAULT_PHASE_DAY_NORTHERN, DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
     };
@@ -831,7 +831,8 @@ fn kusuda_depth_corrected_ground_temp_used_at_2_4m_minneapolis_january() {
         equipment_core: Default::default(),
     };
 
-    let mut solver = ThermalSolver::new(model, wiring, config, DT_S, &env, 20.0).unwrap();
+    let mut solver =
+        ThermalSolver::new(model.clone(), wiring.clone(), config, DT_S, &env, 20.0).unwrap();
 
     let ports = PortSlots {
         thermal: vec![ThermalAccumulator::new(ZONE)],
@@ -873,6 +874,49 @@ fn kusuda_depth_corrected_ground_temp_used_at_2_4m_minneapolis_january() {
          the solver may be using the surface temperature instead of Kusuda",
         gains.driving_ground_temp_c,
         ground_temp_c,
+    );
+
+    // The runtime cache must inherit the solver config, not construct itself
+    // with the default. Check the actual prepare/integrate path bitwise.
+    let configured_diffusivity = 0.10;
+    let configured = ThermalSolverConfig {
+        indoor_zone_id: ZONE,
+        soil_diffusivity_m2_per_day: configured_diffusivity,
+        ..ThermalSolverConfig::new(ZONE)
+    };
+    let configured_expected = ground::kusuda_achenbach_temp(
+        depth_m,
+        day_of_year,
+        t_mean_c,
+        t_amplitude_c,
+        phase_day,
+        configured_diffusivity,
+    );
+    let expected_zone = model.step(
+        &nalgebra::DVector::from_element(1, 20.0),
+        &nalgebra::DVector::from_row_slice(&[configured_expected, 0.0]),
+    )[0];
+    let mut configured_solver =
+        ThermalSolver::new(model, wiring, configured, DT_S, &env, 20.0).unwrap();
+    let configured_update = configured_solver.resolve_new(&ports, &env, dt).unwrap();
+    assert_ne!(
+        configured_expected.to_bits(),
+        t_expected.to_bits(),
+        "the fixture must distinguish the configured and default diffusivities"
+    );
+    assert_eq!(
+        configured_solver
+            .component_gains()
+            .driving_ground_temp_c
+            .to_bits(),
+        configured_expected.to_bits(),
+        "the per-step ground input must use the configured soil diffusivity"
+    );
+    assert!(
+        (zone_temp(&configured_update) - expected_zone).abs() < 1e-12,
+        "the configured ground temperature must drive the actual zone heat flow: \
+         expected {expected_zone}, got {}",
+        zone_temp(&configured_update)
     );
 }
 

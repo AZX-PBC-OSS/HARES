@@ -248,6 +248,7 @@ fn make_solver(
     infiltration: Vec<(ZoneId, InfiltrationMethod)>,
 ) -> ThermalSolver {
     let config = ThermalSolverConfig {
+        soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
         indoor_zone_id: ZoneId(1),
         window_properties: HashMap::new(),
         window_zone_ids: HashMap::new(),
@@ -350,6 +351,7 @@ fn make_daytime_solver(env: &EnvironmentState) -> ThermalSolver {
     wiring.solar_input_indices = HashMap::from([(10, 2), (20, 3)]);
 
     let config = ThermalSolverConfig {
+        soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
         indoor_zone_id: ZoneId(1),
         window_properties: HashMap::from([
             (10, window_props(4.0, 0.4, 0.35)),
@@ -445,6 +447,7 @@ fn make_ground_airflow_solver(env: &EnvironmentState) -> ThermalSolver {
     wiring.ground_temp_input_depths_m = vec![0.5];
 
     let config = ThermalSolverConfig {
+        soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
         indoor_zone_id: ZoneId(1),
         window_properties: HashMap::new(),
         window_zone_ids: HashMap::new(),

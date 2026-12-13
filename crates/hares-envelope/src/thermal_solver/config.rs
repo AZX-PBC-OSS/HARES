@@ -788,6 +788,14 @@ pub struct ThermalSolverConfig {
     /// the solver is unable to reach the setpoint under current conditions
     /// (extreme weather, sizing mismatch, or numerical ill-conditioning).
     pub ideal_capacity_degraded_threshold: usize,
+    /// Site soil thermal diffusivity [m^2/day] used by every
+    /// Kusuda-Achenbach ground-temperature evaluation the solver performs:
+    /// the per-depth ground-temperature cache, the steady-state initialization,
+    /// and the interior-LWR ground surface warm start. Defaults to
+    /// [`hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY`]; a
+    /// non-finite or non-positive value is rejected by
+    /// [`crate::ThermalSolver::new`].
+    pub soil_diffusivity_m2_per_day: f64,
 }
 
 impl ThermalSolverConfig {
@@ -900,6 +908,7 @@ impl ThermalSolverConfig {
             film_coefficient_model: FilmCoefficientModel::default(),
             interior_convection_injections: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
         }
     }
 }

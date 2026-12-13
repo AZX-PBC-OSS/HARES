@@ -1163,6 +1163,21 @@ impl ThermalSolver {
             .validate(model.state_dim(), model.input_dim())
             .map_err(ThermalSolverError::Configuration)?;
 
+        // Site soil diffusivity is threaded into every Kusuda-Achenbach
+        // evaluation (the ground-temperature cache, the steady-state
+        // initialization, and the interior-LWR ground warm start). A
+        // non-finite or non-positive value silently degenerates Kusuda to the
+        // annual mean, hiding a bad site-soil parse; reject it at construction
+        // instead of falling back.
+        if !(config.soil_diffusivity_m2_per_day.is_finite()
+            && config.soil_diffusivity_m2_per_day > 0.0)
+        {
+            return Err(ThermalSolverError::Configuration(format!(
+                "soil_diffusivity_m2_per_day must be finite and positive, got {}",
+                config.soil_diffusivity_m2_per_day
+            )));
+        }
+
         // The scheduled-flow variants' contract: every variant must match the
         // base model's dimensions, carry a positive finite flow and conductance,
         // and be distinct from every other variant (the per-step selection is an
@@ -1522,6 +1537,7 @@ impl ThermalSolver {
             env,
             indoor_temp_c,
             &[config.indoor_zone_id],
+            config.soil_diffusivity_m2_per_day,
         )?;
         let n_inputs = model.input_dim();
         let n_states = model.state_dim();
@@ -1595,7 +1611,7 @@ impl ThermalSolver {
                                 env.weather.ground_t_mean_c,
                                 env.weather.ground_t_amplitude_c,
                                 env.weather.ground_phase_day,
-                                hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+                                config.soil_diffusivity_m2_per_day,
                             )
                         }
                     }
@@ -1728,6 +1744,7 @@ impl ThermalSolver {
                         })
                 }))
                 .chain(std::iter::once(0.0)),
+            config.soil_diffusivity_m2_per_day,
         );
 
         Ok(Self {
@@ -2821,6 +2838,7 @@ mod tests {
             node_index: HashMap::new(),
         };
         let config = ThermalSolverConfig {
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             indoor_zone_id: ZoneId(1),
             window_properties: HashMap::new(),
             window_zone_ids: HashMap::new(),
@@ -3160,6 +3178,55 @@ mod tests {
         build(vec![variant(flow_m3_s)], true).expect("a well-formed variant constructs");
     }
 
+    /// The site soil diffusivity is threaded into every Kusuda evaluation, so a
+    /// non-finite or non-positive value would silently collapse the ground
+    /// temperature to the annual mean. Construction must reject it, naming the
+    /// field, and the default must still assemble.
+    #[test]
+    fn non_positive_or_non_finite_soil_diffusivity_fails_construction() {
+        let env = env_for_temp(30.0, 10.0);
+        let make_model = || {
+            let a_c = DMatrix::<f64>::zeros(2, 2);
+            let b_c = DMatrix::<f64>::zeros(2, 2);
+            let mapping = OutputMapping {
+                output_count: 1,
+                node_to_output: vec![(0, 0, 1.0)],
+                input_to_output: vec![],
+            };
+            StateSpaceModel::from_continuous(&a_c, &b_c, 60.0, &mapping).unwrap()
+        };
+        let wiring = StateSpaceWiring {
+            zone_state_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_output_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
+            outdoor_temp_input_indices: vec![0],
+            ground_temp_input_indices: vec![],
+            ground_temp_input_depths_m: vec![],
+            indoor_temp_input_indices: vec![],
+            solar_input_indices: HashMap::new(),
+            c_zone_j_k: HashMap::new(),
+            node_capacitances: HashMap::new(),
+            node_index: HashMap::new(),
+        };
+
+        for bad in [0.0, -0.05, f64::NAN, f64::INFINITY] {
+            let mut config = ThermalSolverConfig::new(ZoneId(1));
+            config.soil_diffusivity_m2_per_day = bad;
+            let err = ThermalSolver::new(make_model(), wiring.clone(), config, 60.0, &env, 20.0)
+                .expect_err("a non-positive or non-finite soil diffusivity must fail construction");
+            assert!(
+                err.to_string().contains("soil_diffusivity_m2_per_day"),
+                "the error must name the field: {err}"
+            );
+        }
+
+        let config = ThermalSolverConfig::new(ZoneId(1));
+        assert!(
+            ThermalSolver::new(make_model(), wiring, config, 60.0, &env, 20.0).is_ok(),
+            "the default soil diffusivity assembles"
+        );
+    }
+
     fn one_zone_solver(env: &EnvironmentState) -> ThermalSolver {
         let r = 2.0;
         let c = 50_000.0;
@@ -3186,6 +3253,7 @@ mod tests {
             node_index: HashMap::new(),
         };
         let config = ThermalSolverConfig {
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             indoor_zone_id: ZoneId(1),
             window_properties: HashMap::new(),
             window_zone_ids: HashMap::new(),
@@ -3294,6 +3362,7 @@ mod tests {
         };
         interior_lwr_zone.compute_scriptf();
         let config = ThermalSolverConfig {
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             indoor_zone_id: ZoneId(1),
             window_properties: HashMap::new(),
             window_zone_ids: HashMap::new(),
@@ -3345,6 +3414,7 @@ mod tests {
             },
         ];
         let config = ThermalSolverConfig {
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             indoor_zone_id: ZoneId(1),
             window_properties: HashMap::new(),
             window_zone_ids: HashMap::new(),
@@ -3492,6 +3562,7 @@ mod tests {
             node_index: HashMap::new(),
         };
         let config = ThermalSolverConfig {
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             indoor_zone_id: ZoneId(1),
             window_properties: HashMap::new(),
             window_zone_ids: HashMap::new(),
@@ -3590,6 +3661,7 @@ mod tests {
             node_index: HashMap::new(),
         };
         let config = ThermalSolverConfig {
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             indoor_zone_id: ZoneId(1),
             window_properties: HashMap::new(),
             window_zone_ids: HashMap::new(),
@@ -4086,6 +4158,7 @@ mod tests {
             node_index: HashMap::new(),
         };
         let config = ThermalSolverConfig {
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             indoor_zone_id: ZoneId(1),
             window_properties: HashMap::new(),
             window_zone_ids: HashMap::new(),
@@ -4142,6 +4215,7 @@ mod tests {
             node_index: HashMap::new(),
         };
         let config = ThermalSolverConfig {
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             indoor_zone_id: ZoneId(1),
             window_properties: HashMap::new(),
             window_zone_ids: HashMap::new(),
@@ -4432,6 +4506,7 @@ mod tests {
             node_index: HashMap::new(),
         };
         let config = ThermalSolverConfig {
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             indoor_zone_id: ZoneId(1),
             window_properties: HashMap::new(),
             window_zone_ids: HashMap::new(),
@@ -4507,6 +4582,7 @@ mod tests {
             node_index: HashMap::new(),
         };
         let config = ThermalSolverConfig {
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             indoor_zone_id: ZoneId(1),
             window_properties: HashMap::new(),
             window_zone_ids: HashMap::new(),
@@ -4564,6 +4640,7 @@ mod tests {
             node_index: HashMap::new(),
         };
         let config = ThermalSolverConfig {
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             indoor_zone_id: ZoneId(1),
             window_properties: HashMap::new(),
             window_zone_ids: HashMap::new(),
@@ -4625,6 +4702,7 @@ mod tests {
             node_index: HashMap::new(),
         };
         let config = ThermalSolverConfig {
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             indoor_zone_id: ZoneId(1),
             window_properties: HashMap::new(),
             window_zone_ids: HashMap::new(),
@@ -4708,6 +4786,7 @@ mod tests {
             node_index: HashMap::new(),
         };
         let config = ThermalSolverConfig {
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             indoor_zone_id: ZoneId(1),
             window_properties: HashMap::new(),
             window_zone_ids: HashMap::new(),
@@ -4772,6 +4851,7 @@ mod tests {
             node_index: HashMap::new(),
         };
         let config = ThermalSolverConfig {
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             indoor_zone_id: ZoneId(1),
             window_properties: HashMap::new(),
             window_zone_ids: HashMap::new(),
@@ -4846,6 +4926,7 @@ mod tests {
             node_index: HashMap::new(),
         };
         let config = ThermalSolverConfig {
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             indoor_zone_id: ZoneId(1),
             window_properties: HashMap::new(),
             window_zone_ids: HashMap::new(),
@@ -4923,6 +5004,7 @@ mod tests {
             node_index: HashMap::new(),
         };
         let config = ThermalSolverConfig {
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             indoor_zone_id: ZoneId(1),
             window_properties: HashMap::new(),
             window_zone_ids: HashMap::new(),
@@ -5005,6 +5087,7 @@ mod tests {
             node_index: HashMap::new(),
         };
         let config = ThermalSolverConfig {
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             indoor_zone_id: ZoneId(1),
             window_properties: HashMap::new(),
             window_zone_ids: HashMap::new(),
@@ -5139,6 +5222,8 @@ mod tests {
                 node_index: HashMap::new(),
             };
             let cfg = ThermalSolverConfig {
+                soil_diffusivity_m2_per_day:
+                    hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
                 indoor_zone_id: ZoneId(1),
                 window_properties: HashMap::new(),
                 window_zone_ids: HashMap::new(),
@@ -5308,6 +5393,8 @@ mod tests {
                 node_index: HashMap::new(),
             };
             let cfg = ThermalSolverConfig {
+                soil_diffusivity_m2_per_day:
+                    hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
                 indoor_zone_id: ZoneId(1),
                 window_properties: HashMap::new(),
                 window_zone_ids: HashMap::new(),
@@ -5488,6 +5575,8 @@ mod tests {
                 node_index: HashMap::new(),
             };
             let cfg = ThermalSolverConfig {
+                soil_diffusivity_m2_per_day:
+                    hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
                 indoor_zone_id: ZoneId(1),
                 window_properties: HashMap::new(),
                 window_zone_ids: HashMap::new(),
@@ -5858,6 +5947,8 @@ mod tests {
                 node_index: HashMap::new(),
             };
             let cfg = ThermalSolverConfig {
+                soil_diffusivity_m2_per_day:
+                    hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
                 indoor_zone_id: ZoneId(1),
                 window_properties: HashMap::new(),
                 window_zone_ids: HashMap::new(),
@@ -5993,6 +6084,7 @@ mod tests {
             node_index: HashMap::new(),
         };
         let config = ThermalSolverConfig {
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             indoor_zone_id: ZoneId(1),
             window_properties: HashMap::new(),
             window_zone_ids: HashMap::new(),
@@ -6082,6 +6174,7 @@ mod tests {
             node_index: HashMap::new(),
         };
         let config = ThermalSolverConfig {
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             indoor_zone_id: ZoneId(1),
             window_properties: HashMap::new(),
             window_zone_ids: HashMap::new(),
@@ -6186,6 +6279,8 @@ mod tests {
                 node_index: HashMap::new(),
             };
             let cfg = ThermalSolverConfig {
+                soil_diffusivity_m2_per_day:
+                    hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
                 indoor_zone_id: ZoneId(1),
                 window_properties: HashMap::new(),
                 window_zone_ids: HashMap::new(),
@@ -6355,6 +6450,8 @@ mod tests {
                 node_index: HashMap::new(),
             };
             let cfg = ThermalSolverConfig {
+                soil_diffusivity_m2_per_day:
+                    hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
                 indoor_zone_id: ZoneId(1),
                 window_properties: HashMap::from([(window_surface_id, win_props)]),
                 window_zone_ids: HashMap::new(),
@@ -6522,6 +6619,7 @@ mod tests {
             node_index: HashMap::new(),
         };
         let cfg = ThermalSolverConfig {
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             indoor_zone_id: ZoneId(1),
             window_properties: HashMap::from([(window_surface_id, win_props)]),
             window_zone_ids: HashMap::new(),
@@ -6631,6 +6729,8 @@ mod tests {
                 azimuth_deg: 180.0,
             };
             let cfg = ThermalSolverConfig {
+                soil_diffusivity_m2_per_day:
+                    hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
                 indoor_zone_id: ZoneId(1),
                 window_properties: HashMap::from([(window_surface_id, win_props)]),
                 window_zone_ids: HashMap::new(),
@@ -6754,6 +6854,8 @@ mod tests {
                     node_index: HashMap::new(),
                 };
                 let cfg = ThermalSolverConfig {
+                    soil_diffusivity_m2_per_day:
+                        hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
                     indoor_zone_id: ZoneId(1),
                     window_properties: HashMap::new(),
                     window_zone_ids: HashMap::new(),
@@ -7111,6 +7213,7 @@ mod tests {
             node_index: HashMap::new(),
         };
         let config = ThermalSolverConfig {
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             indoor_zone_id: ZoneId(1),
             window_properties: HashMap::new(),
             window_zone_ids: HashMap::new(),
@@ -7182,6 +7285,7 @@ mod tests {
             node_index: HashMap::new(),
         };
         let config = ThermalSolverConfig {
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             indoor_zone_id: ZoneId(1),
             window_properties: HashMap::new(),
             window_zone_ids: HashMap::new(),
@@ -7378,6 +7482,7 @@ mod tests {
             node_index: HashMap::new(),
         };
         let config = ThermalSolverConfig {
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             indoor_zone_id: ZoneId(1),
             window_properties: HashMap::new(),
             window_zone_ids: HashMap::new(),
@@ -7558,6 +7663,8 @@ mod tests {
                 node_index: HashMap::new(),
             };
             let cfg = ThermalSolverConfig {
+                soil_diffusivity_m2_per_day:
+                    hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
                 indoor_zone_id: ZoneId(1),
                 window_properties: HashMap::from([(window_surface_id, win_props)]),
                 window_zone_ids: HashMap::new(),
@@ -8041,6 +8148,7 @@ mod tests {
         };
         interior_lwr_zone.compute_scriptf();
         let config = ThermalSolverConfig {
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             indoor_zone_id: ZoneId(1),
             window_properties: HashMap::new(),
             window_zone_ids: HashMap::new(),
@@ -8186,6 +8294,7 @@ mod tests {
         };
         interior_lwr_zone.compute_scriptf();
         let config = ThermalSolverConfig {
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             indoor_zone_id: zone,
             window_properties: HashMap::new(),
             window_zone_ids: HashMap::new(),
@@ -8457,6 +8566,7 @@ mod tests {
         };
 
         let config = ThermalSolverConfig {
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             indoor_zone_id: ZoneId(1),
             window_properties: HashMap::new(),
             window_zone_ids: HashMap::new(),
@@ -8591,6 +8701,7 @@ mod tests {
         let tilt_deg = 90.0; // vertical wall
 
         let config = ThermalSolverConfig {
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             indoor_zone_id: ZoneId(1),
             window_properties: HashMap::new(),
             window_zone_ids: HashMap::new(),
@@ -8973,6 +9084,7 @@ mod tests {
             node_index: HashMap::new(),
         };
         let config = ThermalSolverConfig {
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             indoor_zone_id: indoor,
             window_properties: HashMap::new(),
             window_zone_ids: HashMap::new(),
@@ -9179,6 +9291,7 @@ mod tests {
             node_index: HashMap::new(),
         };
         let config = ThermalSolverConfig {
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             indoor_zone_id: indoor,
             window_properties: HashMap::new(),
             window_zone_ids: HashMap::new(),
@@ -9300,6 +9413,7 @@ mod tests {
             node_index: HashMap::new(),
         };
         let config = ThermalSolverConfig {
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             indoor_zone_id: ZoneId(1),
             window_properties: HashMap::new(),
             window_zone_ids: HashMap::new(),
@@ -11746,7 +11860,11 @@ mod tests {
     /// pass must resolve the surface's depth from the construction-time
     /// registry (an unregistered depth would panic) and match a direct
     /// evaluation.
-    fn interior_lwr_ground_solver(env: &EnvironmentState, depth_m: f64) -> ThermalSolver {
+    fn interior_lwr_ground_solver(
+        env: &EnvironmentState,
+        depth_m: f64,
+        soil_diffusivity_m2_per_day: f64,
+    ) -> ThermalSolver {
         let (model, wiring) = interior_lwr_model_and_wiring();
         let mut interior_lwr_zone = InteriorLwrZoneConfig {
             zone_id: ZoneId(1),
@@ -11785,6 +11903,7 @@ mod tests {
             indoor_zone_id: ZoneId(1),
             interior_lwr_zones: vec![interior_lwr_zone],
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::ScriptF,
+            soil_diffusivity_m2_per_day,
             ..ThermalSolverConfig::new(ZoneId(1))
         };
         ThermalSolver::new(model, wiring, config, 60.0, env, env.zones[0].temperature_c).unwrap()
@@ -11794,7 +11913,11 @@ mod tests {
     fn ground_temperature_cache_serves_interior_lwr_ground_surfaces() {
         let env = env_cache_env();
         let depth_m = 2.4;
-        let mut solver = interior_lwr_ground_solver(&env, depth_m);
+        let mut solver = interior_lwr_ground_solver(
+            &env,
+            depth_m,
+            hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+        );
         let run_lwr = |solver: &mut ThermalSolver, env: &EnvironmentState| {
             // Equal fixed warm starts isolate the ground-driven base
             // temperature from the iterative solver's persistent state.
@@ -11826,6 +11949,48 @@ mod tests {
             solver.ground_temp_cache.temp_at(depth_m).to_bits(),
             direct_ground_temp(&changed, depth_m).to_bits(),
             "a direct LWR caller must refresh the registry for changed weather"
+        );
+    }
+
+    /// The interior-LWR ground surface warm start is set from the Kusuda
+    /// temperature at the config's soil diffusivity, so two diffusivities give
+    /// two distinct warm starts at the same depth and weather.
+    #[test]
+    fn interior_lwr_ground_warm_start_uses_the_config_soil_diffusivity() {
+        let mut env = env_cache_env();
+        // A non-zero amplitude makes the diffusivity observable.
+        env.weather.ground_t_amplitude_c = 8.0;
+        let depth_m = 2.4;
+
+        let slow = interior_lwr_ground_solver(&env, depth_m, 0.02);
+        let fast = interior_lwr_ground_solver(&env, depth_m, 0.10);
+
+        let direct = |diffusivity_m2_per_day: f64| {
+            hares_physics::ground::kusuda_achenbach_temp(
+                depth_m,
+                env.weather.day_of_year,
+                env.weather.ground_t_mean_c,
+                env.weather.ground_t_amplitude_c,
+                env.weather.ground_phase_day,
+                diffusivity_m2_per_day,
+            )
+        };
+        // The ground-driven surface's radiation_frac is 1.0, so its warm start
+        // is exactly the Kusuda ground temperature.
+        assert_eq!(
+            slow.interior_surface_temps[0][0].to_bits(),
+            direct(0.02).to_bits(),
+            "the warm start must use the config's soil diffusivity"
+        );
+        assert_eq!(
+            fast.interior_surface_temps[0][0].to_bits(),
+            direct(0.10).to_bits(),
+            "the warm start must use the config's soil diffusivity"
+        );
+        assert_ne!(
+            slow.interior_surface_temps[0][0].to_bits(),
+            fast.interior_surface_temps[0][0].to_bits(),
+            "a diffusivity change must change the interior-LWR ground warm start"
         );
     }
 

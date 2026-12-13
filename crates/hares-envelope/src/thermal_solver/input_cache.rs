@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 
-use hares_physics::ground::{DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY, kusuda_achenbach_temp};
+use hares_physics::ground::kusuda_achenbach_temp;
 use hares_types::{EnvironmentState, SurfaceIrradiance, ZoneId};
 
 use super::config::ThermalSolverConfig;
@@ -74,13 +74,20 @@ pub(crate) struct GroundTemperatureCache {
     ground_t_mean_c: f64,
     ground_t_amplitude_c: f64,
     ground_phase_day: f64,
+    /// Site soil thermal diffusivity [m^2/day] the temperatures are evaluated
+    /// with. Construction-fixed, so it is not part of the weather identity.
+    soil_diffusivity_m2_per_day: f64,
     valid: bool,
 }
 
 impl GroundTemperatureCache {
     /// Builds the registry from every depth the solver evaluates, keeping the
-    /// first occurrence of each distinct bit pattern.
-    pub(crate) fn new(depths: impl IntoIterator<Item = f64>) -> Self {
+    /// first occurrence of each distinct bit pattern, and the site soil
+    /// diffusivity every evaluation uses.
+    pub(crate) fn new(
+        depths: impl IntoIterator<Item = f64>,
+        soil_diffusivity_m2_per_day: f64,
+    ) -> Self {
         let mut depths_m: Vec<f64> = Vec::new();
         for depth_m in depths {
             if !depths_m.iter().any(|d| d.to_bits() == depth_m.to_bits()) {
@@ -95,6 +102,7 @@ impl GroundTemperatureCache {
             ground_t_mean_c: f64::NAN,
             ground_t_amplitude_c: f64::NAN,
             ground_phase_day: f64::NAN,
+            soil_diffusivity_m2_per_day,
             valid: false,
         }
     }
@@ -117,7 +125,7 @@ impl GroundTemperatureCache {
                 env.weather.ground_t_mean_c,
                 env.weather.ground_t_amplitude_c,
                 env.weather.ground_phase_day,
-                DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+                self.soil_diffusivity_m2_per_day,
             );
         }
         self.day_of_year = env.weather.day_of_year;
@@ -371,6 +379,7 @@ mod tests {
     use chrono::TimeZone as _;
 
     use super::*;
+    use hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY;
     use hares_types::{EnvironmentState, GridState, WeatherState, ZoneState};
 
     use crate::thermal_solver::config::MechanicalVentilationParams;
@@ -445,13 +454,21 @@ mod tests {
     }
 
     fn direct_ground_temp(env: &EnvironmentState, depth_m: f64) -> f64 {
+        direct_ground_temp_with(env, depth_m, DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY)
+    }
+
+    fn direct_ground_temp_with(
+        env: &EnvironmentState,
+        depth_m: f64,
+        diffusivity_m2_per_day: f64,
+    ) -> f64 {
         kusuda_achenbach_temp(
             depth_m,
             env.weather.day_of_year,
             env.weather.ground_t_mean_c,
             env.weather.ground_t_amplitude_c,
             env.weather.ground_phase_day,
-            DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+            diffusivity_m2_per_day,
         )
     }
 
@@ -489,7 +506,10 @@ mod tests {
 
     #[test]
     fn ground_cache_deduplicates_depths_by_bits() {
-        let cache = GroundTemperatureCache::new([2.0, 0.5, 2.0, 0.0, 0.5, -0.0]);
+        let cache = GroundTemperatureCache::new(
+            [2.0, 0.5, 2.0, 0.0, 0.5, -0.0],
+            DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+        );
         assert_eq!(cache.depths_m.len(), 4);
         assert_eq!(cache.depths_m[..3], [2.0, 0.5, 0.0]);
         assert_eq!(
@@ -502,7 +522,8 @@ mod tests {
     #[test]
     fn ground_cache_matches_direct_evaluation_and_recomputes_on_each_weather_input() {
         let env = env(1.0);
-        let mut cache = GroundTemperatureCache::new([0.0, 0.5, 2.4]);
+        let mut cache =
+            GroundTemperatureCache::new([0.0, 0.5, 2.4], DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY);
         cache.refresh(&env);
         for &depth_m in &[0.0, 0.5, 2.4] {
             assert_eq!(
@@ -563,7 +584,7 @@ mod tests {
         let mut env = env(1.0);
         env.weather.ground_t_mean_c = 0.0;
         env.weather.ground_t_amplitude_c = 0.0;
-        let mut cache = GroundTemperatureCache::new([0.0]);
+        let mut cache = GroundTemperatureCache::new([0.0], DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY);
         cache.refresh(&env);
         let positive_zero = cache.temp_at(0.0);
 
@@ -582,7 +603,7 @@ mod tests {
     #[test]
     fn ground_cache_nan_weather_input_forces_recompute() {
         let env = env(1.0);
-        let mut cache = GroundTemperatureCache::new([0.0]);
+        let mut cache = GroundTemperatureCache::new([0.0], DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY);
         cache.refresh(&env);
         assert!(cache.temp_at(0.0).is_finite());
         // A NaN weather parameter must never alias the cached finite weather:
@@ -593,6 +614,70 @@ mod tests {
         assert!(
             cache.temp_at(0.0).is_nan(),
             "a NaN weather input must recompute, never hit"
+        );
+    }
+
+    /// The registry evaluates every depth with the site diffusivity it was
+    /// built with, so two caches over the same weather and depth disagree
+    /// exactly as their diffusivities do.
+    #[test]
+    fn ground_cache_temperature_tracks_the_configured_soil_diffusivity() {
+        let env = env(1.0);
+        let mut slow = GroundTemperatureCache::new([1.0], 0.02);
+        let mut fast = GroundTemperatureCache::new([1.0], 0.10);
+        slow.refresh(&env);
+        fast.refresh(&env);
+
+        assert_eq!(
+            slow.temp_at(1.0).to_bits(),
+            direct_ground_temp_with(&env, 1.0, 0.02).to_bits(),
+            "the slow cache must match the Kusuda evaluation at its own diffusivity"
+        );
+        assert_eq!(
+            fast.temp_at(1.0).to_bits(),
+            direct_ground_temp_with(&env, 1.0, 0.10).to_bits(),
+            "the fast cache must match the Kusuda evaluation at its own diffusivity"
+        );
+        assert_ne!(
+            slow.temp_at(1.0).to_bits(),
+            fast.temp_at(1.0).to_bits(),
+            "a diffusivity change must change the evaluated ground temperature"
+        );
+    }
+
+    /// `refresh` and `temp_at` reuse their buffers, so repeated calls in
+    /// steady state touch the heap zero times. The unit-test binary installs
+    /// the counting allocator (`lib.rs`), so the per-thread delta is real.
+    #[test]
+    fn ground_cache_refresh_and_temp_at_allocate_nothing() {
+        let mut env = env(1.0);
+        // A non-zero amplitude makes a day-of-year move change the evaluated
+        // temperature, so the bracket below exercises the recompute path as
+        // well as the cache-hit path.
+        env.weather.ground_t_amplitude_c = 8.0;
+        let mut cache =
+            GroundTemperatureCache::new([0.0, 0.5, 2.4], DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY);
+        // Warm-up: establish a valid cached weather identity. `new` allocated
+        // `temps_c`; the steady-state bracket below must not grow it.
+        cache.refresh(&env);
+
+        let before = hares_types::alloc_count::thread_allocations()
+            .expect("the unit-test binary installs the counting allocator");
+        for step in 0..100 {
+            env.weather.day_of_year = 1.0 + (step / 10) as f64;
+            cache.refresh(&env);
+            for depth_m in [0.0, 0.5, 2.4] {
+                std::hint::black_box(cache.temp_at(depth_m));
+            }
+        }
+        let after = hares_types::alloc_count::thread_allocations()
+            .expect("the unit-test binary installs the counting allocator");
+        assert_eq!(
+            after - before,
+            0,
+            "100 refresh and temp_at rounds allocated {} times; the ground \
+             temperature cache must reuse its buffers",
+            after - before
         );
     }
 
