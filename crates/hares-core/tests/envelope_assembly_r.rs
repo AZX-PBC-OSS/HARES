@@ -415,11 +415,25 @@ fn deep_basement_slab_has_realistic_ground_conductance() {
     assert_eq!(spec.carpet_fraction, 0.8);
     assert_eq!(spec.carpet_r_m2_k_w, 0.352_220);
 
-    let ua = dwelling.envelope_diagnostics().boundaries[slab_idx].ua_w_per_k;
+    let resolved_slab = dwelling
+        .resolved_model()
+        .boundaries
+        .iter()
+        .find(|boundary| boundary.id == "Slab1")
+        .expect("resolved model exposes Slab1");
+    let resolved_ua = resolved_slab.area_m2 / resolved_slab.r_effective_m2k_w;
     assert!(
-        (30.0..=34.0).contains(&ua),
-        "the deep basement slab's conductance must be 30-34 W/K, got {ua}"
+        (30.0..=34.0).contains(&resolved_ua),
+        "the deep basement slab's conductance must be 30-34 W/K, got {resolved_ua}"
     );
+    #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+    {
+        let ua = dwelling.envelope_diagnostics().boundaries[slab_idx].ua_w_per_k;
+        assert!(
+            (30.0..=34.0).contains(&ua),
+            "the deep basement slab's conductance must be 30-34 W/K, got {ua}"
+        );
+    }
     drop(dir);
 }
 
@@ -479,17 +493,31 @@ fn site_soil_reaches_the_slab_kernel_and_solver_config() {
     let mut config = base_xml_config(24 * 3600, None);
     config.hpxml = InputSource::Path(path);
     let dwelling = Dwelling::from_config(config).expect("the site-soil dwelling builds");
-    let diagnostic = &dwelling.envelope_diagnostics().boundaries[slab_idx];
+    let resolved_slab = dwelling
+        .resolved_model()
+        .boundaries
+        .iter()
+        .find(|boundary| boundary.id == "Slab1")
+        .expect("resolved model exposes Slab1");
     assert_eq!(
-        diagnostic.r_total_m2_k_w.to_bits(),
+        resolved_slab.r_effective_m2k_w.to_bits(),
         expected.r_total_m2_k_w.to_bits(),
         "the assembled slab uses the HPXML site conductivity"
     );
-    assert_eq!(
-        diagnostic.foundation_depth_m.to_bits(),
-        expected.effective_ground_depth_m.to_bits(),
-        "the assembled slab uses the HPXML site diffusivity for its equivalent depth"
-    );
+    #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+    {
+        let diagnostic = &dwelling.envelope_diagnostics().boundaries[slab_idx];
+        assert_eq!(
+            diagnostic.r_total_m2_k_w.to_bits(),
+            expected.r_total_m2_k_w.to_bits(),
+            "the assembled slab uses the HPXML site conductivity"
+        );
+        assert_eq!(
+            diagnostic.foundation_depth_m.to_bits(),
+            expected.effective_ground_depth_m.to_bits(),
+            "the assembled slab uses the HPXML site diffusivity for its equivalent depth"
+        );
+    }
     assert_eq!(
         dwelling
             .thermal_solver()

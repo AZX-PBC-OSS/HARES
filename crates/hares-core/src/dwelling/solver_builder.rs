@@ -2434,18 +2434,32 @@ mod tests {
             0.07,
             "the site's soil diffusivity reaches the thermal solver config"
         );
-        // The dirt floor is massless: the envelope reports no RC node.
-        let floor_diag = bundle
-            .envelope_diagnostics
-            .boundaries
-            .iter()
-            .find(|d| d.boundary_idx == 0)
-            .expect("the dirt floor has an envelope diagnostic");
-        assert_eq!(floor_diag.n_rc_nodes, 0, "the dirt floor is massless");
+        let resolved_floor = &bundle.resolved_envelope.boundaries[0];
         assert!(
-            floor_diag.r_total_m2_k_w > 0.0,
+            resolved_floor.r_effective_m2k_w > 0.0,
             "the ISO ground model reports a positive total resistance"
         );
+        let ua_w_per_k = resolved_floor.area_m2 / resolved_floor.r_effective_m2k_w;
+        // The dirt floor is massless: the envelope reports no RC node.
+        #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+        {
+            let floor_diag = bundle
+                .envelope_diagnostics
+                .boundaries
+                .iter()
+                .find(|d| d.boundary_idx == 0)
+                .expect("the dirt floor has an envelope diagnostic");
+            assert_eq!(floor_diag.n_rc_nodes, 0, "the dirt floor is massless");
+            assert!(
+                floor_diag.r_total_m2_k_w > 0.0,
+                "the ISO ground model reports a positive total resistance"
+            );
+            assert_eq!(
+                floor_diag.ua_w_per_k.to_bits(),
+                ua_w_per_k.to_bits(),
+                "diagnostic UA matches resolved envelope area / R"
+            );
+        }
         // The solver carries a ground-driven SteadyState diagnostic for it.
         let ground_depths: Vec<f64> = bundle
             .thermal
@@ -2474,7 +2488,6 @@ mod tests {
         // With only this floor in the component ledger, the expected gain is
         // its diagnostic UA times ground minus the crawlspace's solved air.
         use hares_types::{DomainSolver, DomainUpdate, PortSlots, ThermalAccumulator};
-        let ua_w_per_k = floor_diag.ua_w_per_k;
         let mut thermal = bundle.thermal;
         let ports = PortSlots {
             thermal: env
