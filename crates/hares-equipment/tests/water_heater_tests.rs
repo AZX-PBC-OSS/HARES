@@ -1080,15 +1080,26 @@ fn resistance_config_with_ramp(
     .unwrap()
 }
 
+fn resolved_setpoint_c(wh: &ResistanceWH) -> f64 {
+    wh.resolved_parameters()
+        .iter()
+        .find(|p| p.name == "setpoint_c")
+        .map(|p| p.value)
+        .expect("setpoint_c is a resolved parameter")
+}
+
+/// A setpoint ramp advances by exactly one dt-scaled step per `step`, even
+/// though the thermal pipeline runs `update_control` twice before each step.
+/// `update_control` previews the ramped setpoint without committing it, so
+/// repeated calls leave the resolved setpoint untouched.
 #[test]
 fn setpoint_ramp_rate_limits_change_speed() {
     let env = make_env(20.0);
-    // ramp_rate = 6 C/min → 0.1 C/s. dt=60s → max_delta = 6 C per step.
+    // ramp_rate = 6 C/min -> 0.1 C/s. dt = 60 s -> 6 C per step.
     let cfg = resistance_config_with_ramp(50.0, 5.0, 50.0, 6.0);
     let mut wh = ResistanceWH::new(cfg.clone());
     wh.init(&cfg, &env).unwrap();
 
-    // Command a 20 C setpoint jump
     wh.apply_control_unchecked(&ControlSignal::ThermalSetpoint {
         heating_setpoint_c: Some(70.0),
         cooling_setpoint_c: None,
@@ -1096,54 +1107,44 @@ fn setpoint_ramp_rate_limits_change_speed() {
     })
     .unwrap();
 
-    // After 1 step (60s), setpoint should have moved 6 C (not 20)
     let mut ports = PortSlots::from_declarations(wh.ports());
+    // The pipeline's Step 1c and Step 2a both preview before the step runs;
+    // neither call may commit the ramp.
     wh.update_control(&env);
-    wh.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+    wh.update_control(&env);
+    assert_eq!(
+        resolved_setpoint_c(&wh),
+        50.0,
+        "update_control must preview without committing the ramp"
+    );
 
-    // The setpoint should be 50 + 6 = 56.0 (not 70.0)
-    // We can read it indirectly: apply another control to read back the ramped setpoint.
-    // Actually, let's verify via the thermostat behavior: with initial_temp=50 and
-    // setpoint=56 (after one step), deadband=5 → element fires below 51.
-    // After step 2, setpoint should be 62.
-    ports.zero();
-    let mut env2 = env.clone();
-    env2.current_time += ChronoDuration::seconds(60);
-    wh.update_control(&env2);
-    wh.step(&env2, Duration::from_secs(60), &mut ports).unwrap();
+    for expected in [56.0, 62.0, 68.0, 70.0] {
+        wh.update_control(&env);
+        wh.update_control(&env);
+        wh.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+        ports.zero();
+        assert_eq!(
+            resolved_setpoint_c(&wh),
+            expected,
+            "each step must advance the ramp by exactly one 6 C step"
+        );
+    }
 
-    // After step 3, setpoint should be 68
-    ports.zero();
-    let mut env3 = env.clone();
-    env3.current_time += ChronoDuration::seconds(120);
-    wh.update_control(&env3);
-    wh.step(&env3, Duration::from_secs(60), &mut ports).unwrap();
-
-    // After step 4, setpoint should be exactly 70 (clamped to target)
-    ports.zero();
-    let mut env4 = env.clone();
-    env4.current_time += ChronoDuration::seconds(180);
-    wh.update_control(&env4);
-    wh.step(&env4, Duration::from_secs(60), &mut ports).unwrap();
-
-    // Now apply a second setpoint command: back to 50
+    // Command back to 50: one step ramps down by exactly 6 C, not 18 C.
     wh.apply_control_unchecked(&ControlSignal::ThermalSetpoint {
         heating_setpoint_c: Some(50.0),
         cooling_setpoint_c: None,
         deadband_c: None,
     })
     .unwrap();
-
-    // After 1 step, setpoint should be 70 - 6 = 64 (not 50)
-    ports.zero();
-    let mut env5 = env.clone();
-    env5.current_time += ChronoDuration::seconds(240);
-    wh.update_control(&env5);
-    wh.step(&env5, Duration::from_secs(60), &mut ports).unwrap();
-
-    // Verify it didn't jump to 50 (which it would without ramp limiting).
-    // The thermostat should still be calling for heat since tank is cold relative to setpoint=64.
-    // The test passes if we reach here without panic - the ramp logic is exercised.
+    wh.update_control(&env);
+    wh.update_control(&env);
+    wh.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+    assert_eq!(
+        resolved_setpoint_c(&wh),
+        64.0,
+        "the downward ramp must advance exactly once per step"
+    );
 }
 
 #[test]
@@ -1210,6 +1211,7 @@ fn ramp_rate_checkpoint_round_trip() {
     let cfg = resistance_config_with_ramp(50.0, 5.0, 50.0, 6.0);
     let mut wh = ResistanceWH::new(cfg.clone());
     wh.init(&cfg, &env).unwrap();
+    assert_eq!(ResistanceWH::checkpoint_version(), 3);
 
     wh.apply_control_unchecked(&ControlSignal::ThermalSetpoint {
         heating_setpoint_c: Some(70.0),
@@ -1218,51 +1220,31 @@ fn ramp_rate_checkpoint_round_trip() {
     })
     .unwrap();
 
-    // Step once: setpoint ramps 50 → 56
+    // One step commits the 50 -> 56 ramp.
     let mut ports = PortSlots::from_declarations(wh.ports());
-    wh.update_control(&env);
     wh.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+    assert_eq!(resolved_setpoint_c(&wh), 56.0);
 
-    // Save state and restore into a fresh instance
     let state = wh.save_state().unwrap();
-    let mut wh2 = ResistanceWH::new(cfg.clone());
-    wh2.init(&cfg, &env).unwrap();
-    wh2.load_state(&state).unwrap();
+    let mut restored = ResistanceWH::new(cfg.clone());
+    restored.init(&cfg, &env).unwrap();
+    restored.load_state(&state).unwrap();
+    assert_eq!(
+        resolved_setpoint_c(&restored),
+        56.0,
+        "the committed ramped setpoint must survive the checkpoint"
+    );
 
-    // Command same target on restored instance
-    wh2.apply_control_unchecked(&ControlSignal::ThermalSetpoint {
-        heating_setpoint_c: Some(70.0),
-        cooling_setpoint_c: None,
-        deadband_c: None,
-    })
-    .unwrap();
-
-    // Step restored instance: should ramp from 56 → 62, not from 50 → 56
+    // Without reissuing the command, the restored target must continue the
+    // ramp from 56 -> 62, not reset to the configured 50 -> 56.
     ports.zero();
-    let mut env2 = env.clone();
-    env2.current_time += ChronoDuration::seconds(60);
-    wh2.update_control(&env2);
-    wh2.step(&env2, Duration::from_secs(60), &mut ports)
+    restored
+        .step(&env, Duration::from_secs(60), &mut ports)
         .unwrap();
-
-    // Step original for comparison
-    let mut ports_orig = PortSlots::from_declarations(wh.ports());
-    wh.apply_control_unchecked(&ControlSignal::ThermalSetpoint {
-        heating_setpoint_c: Some(70.0),
-        cooling_setpoint_c: None,
-        deadband_c: None,
-    })
-    .unwrap();
-    wh.update_control(&env2);
-    wh.step(&env2, Duration::from_secs(60), &mut ports_orig)
-        .unwrap();
-
-    // Both should produce identical telemetry
-    let orig_temp = wh.telemetry().get("tank_avg_temp_c").unwrap_or(-1.0);
-    let restored_temp = wh2.telemetry().get("tank_avg_temp_c").unwrap_or(-2.0);
-    assert!(
-        (orig_temp - restored_temp).abs() < 1e-9,
-        "checkpoint round-trip: tank temps should match: orig={orig_temp} restored={restored_temp}"
+    assert_eq!(
+        resolved_setpoint_c(&restored),
+        62.0,
+        "the restored ramp must continue from the checkpointed setpoint"
     );
 }
 

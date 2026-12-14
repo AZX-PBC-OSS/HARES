@@ -3453,3 +3453,43 @@ to `converged: true, days_run: 5`), `weather_wrap_900s` (`converged: false,
 days_run: 25` to `converged: true, days_run: 2`), and `full_year_900s_dst`
 (`days_run` 4 to 2). All twelve golden manifests move and are re-captured;
 none stays bitwise identical.
+
+## The resistance water heater's setpoint ramp advances once per step
+
+`ResistanceWH::update_control` used to write the ramp-limited setpoint back
+onto `self.setpoint_c`. The dwelling thermal pipeline runs `update_control`
+at Step 1c (before actor decisions) and again at Step 2a (after control
+dispatch), and `ResistanceWH::step` ran it a third time, so every ramped
+`Dwelling::step` advanced the setpoint by `3 * max_rate * dt` instead of
+`1 * max_rate * dt`. `update_control` is now a repeatable, non-mutating
+preview: it evaluates the safety cutout, DR/override/duty gate, grid-outage
+gate, thermostat hysteresis, and element-priority dispatch against
+`ramped_setpoint_c(env.time_step_secs())` and leaves `self.setpoint_c` (and
+therefore `resolved_parameters()["setpoint_c"]`) untouched. `step` owns the
+single commit, computing `step_sp = ramped_setpoint_c(dt.as_secs_f64())`
+once, assigning `self.setpoint_c = step_sp`, and evaluating the same
+`evaluate_control(env, step_sp)` the preview used. Because both paths read
+one committed base setpoint, repeated `update_control` calls are idempotent,
+a ramp that crosses the thermostat deadband previews the same mode the step
+commits, a mid-ramp tank that overshot the prior setpoint keeps its element
+on, and a target reversal between two passes ramps from the committed
+setpoint rather than from a preview that was never committed.
+
+The demand-response setback and the `UnavailablePeriods` 2 C freeze
+protection ride on the effective setpoint, so they continue to bypass the
+ramp; `ThermalSetpoint` and `thermal_release()` still move
+`target_setpoint_c` immediately (and `setpoint_c` immediately only when no
+ramp rate is configured), with the release ramping `setpoint_c` back at the
+configured rate during subsequent steps. The coarse-step (`dt >= 300 s`)
+ideal-capacity sizing and the tempered-draw mixing read the committed ramped
+setpoint, preserving the effective-setpoint coarse-step sizing documented
+above. When `setpoint_ramp_rate_c_per_s` is `None`, `ramped_setpoint_c`
+returns `self.setpoint_c` bit for bit, so no-ramp runs keep exact 0-ULP
+parity.
+
+Measured direction: a ramped run now advances the setpoint by exactly one
+`max_rate * dt` step per timestep. The previous triple advance made a
+`6 C/min` ramp with `60 s` steps move `18 C` on the first step instead of
+`6 C`; the owning unit tests and the dwelling-level integration test pin the
+corrected single-step progression, the release ramp, the deadband-crossing
+preview, mid-ramp hysteresis, target reversal, and the checkpoint round-trip.

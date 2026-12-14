@@ -91,6 +91,18 @@ Each water heater type carries its own checkpoint version, and
   and `UnavailablePeriods` freeze protection bound it; the tempered draw
   mixing keeps the raw setpoint
 
+### Setpoint Ramp
+
+`max_setpoint_ramp_rate_c_per_min` bounds how fast the tank setpoint follows
+a commanded change. `update_control` is a repeatable, non-mutating preview of
+the ramped setpoint, so the thermal pipeline's two `update_control` passes per
+step do not advance it; `step` commits exactly one `rate * dt` step. A
+`ThermalSetpoint` (and `thermal_release()`) moves the target immediately and
+the setpoint ramps toward it, while demand-response setbacks and
+`UnavailablePeriods` freeze protection act on the effective setpoint and
+bypass the ramp. Coarse-step ideal-capacity sizing and the tempered-draw
+mixing read the committed ramped setpoint.
+
 ### Branch-Circuit Adequacy
 
 The optional `branch_circuit` config declares the dedicated circuit feeding the

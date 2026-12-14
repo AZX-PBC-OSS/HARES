@@ -107,6 +107,16 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   `CHECKPOINT_VERSION` remains `30` and the movements are recorded in the
   numeric log under [docs/python.md](docs/python.md).
 
+- Fixed: the electric resistance water heater's setpoint ramp advanced
+  three times per timestep. `update_control` now previews the ramped setpoint
+  without mutating committed state and `step` commits exactly one
+  `rate * dt` step, so `max_setpoint_ramp_rate_c_per_min` bounds a ramped run
+  at its configured rate instead of three times it. Demand-response setbacks,
+  `UnavailablePeriods` freeze protection, `thermal_release()` behavior, and
+  the coarse-step ideal-capacity and tempered-draw setpoints are unchanged.
+  `CHECKPOINT_VERSION` remains `30`, no checkpoint schema or version changes,
+  and no golden manifest moves.
+
 - Changed: HPXML duct leakage is now charged exactly once. The ASHRAE 152
   duct distribution efficiency path already folds the fan-on infiltration
   interaction into its load factor for both `Percent` and `CFM25` ducts,

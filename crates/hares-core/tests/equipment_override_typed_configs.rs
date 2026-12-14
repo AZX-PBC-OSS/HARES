@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use chrono::{Duration, TimeZone};
 use hares_core::actors::{BatteryManagementActor, BmsParams};
 use hares_core::{Dwelling, DwellingConfig};
-use hares_types::{BmsMode, GridExportRule};
+use hares_types::{BmsMode, ControlSignal, GridExportRule};
 use serde_json::{Value, json};
 
 #[path = "../../../tests/support/denver_offset.rs"]
@@ -605,6 +605,82 @@ fn water_heater_setpoint_override_changes_behaviour() {
         "a water-heater setpoint override of 60 C must change the run \
          against the default setpoint; baseline {baseline:?} vs override {hotter:?}"
     );
+}
+
+/// The live resolved `setpoint_c` of the named dwelling equipment.
+fn live_setpoint_c(dwelling: &Dwelling, name: &str) -> f64 {
+    dwelling
+        .equipment()
+        .iter()
+        .find(|e| e.descriptor().name == name)
+        .expect("the named equipment is in the dwelling")
+        .resolved_parameters()
+        .iter()
+        .find(|p| p.name == "setpoint_c")
+        .map(|p| p.value)
+        .expect("setpoint_c is a resolved parameter")
+}
+
+/// The live dwelling thermal pipeline runs `update_control` twice per step
+/// (Step 1c and Step 2a); the setpoint ramp must still advance exactly once
+/// per `Dwelling::step`, and a `thermal_release()` must ramp back once per
+/// step. The test reads the live equipment, not the build-time resolved
+/// model.
+#[test]
+fn water_heater_setpoint_ramp_rate_advances_once_per_dwelling_step() {
+    let overrides = json!({
+        "Electric Resistance Water Heater": {
+            "setpoint_c": 50.0,
+            "max_setpoint_ramp_rate_c_per_min": 6.0,
+        }
+    });
+    let mut cfg = config(&fixture("base.xml"), Some(overrides), 10);
+    cfg.settings.sim_config.time_res = Duration::seconds(60);
+    let mut dwelling = Dwelling::from_config(cfg).expect("the dwelling must build");
+
+    let name = "Electric Resistance Water Heater";
+    assert_eq!(live_setpoint_c(&dwelling, name), 50.0);
+
+    dwelling.apply_control(
+        name,
+        ControlSignal::ThermalSetpoint {
+            heating_setpoint_c: Some(70.0),
+            cooling_setpoint_c: None,
+            deadband_c: None,
+        },
+    );
+    for expected in [56.0, 62.0, 68.0, 70.0] {
+        dwelling.step().expect("the run must step");
+        assert_eq!(
+            live_setpoint_c(&dwelling, name),
+            expected,
+            "the ramp must advance exactly one 6 C step per dwelling step"
+        );
+    }
+
+    // Start another upward ramp, then release before reaching its target.
+    dwelling.apply_control(
+        name,
+        ControlSignal::ThermalSetpoint {
+            heating_setpoint_c: Some(80.0),
+            cooling_setpoint_c: None,
+            deadband_c: None,
+        },
+    );
+    dwelling.step().expect("the run must step");
+    assert_eq!(live_setpoint_c(&dwelling, name), 76.0);
+
+    // Releasing mid-ramp returns the target at once and ramps the setpoint
+    // back down one step at a time.
+    dwelling.apply_control(name, ControlSignal::thermal_release());
+    for expected in [70.0, 64.0, 58.0, 52.0, 50.0] {
+        dwelling.step().expect("the run must step");
+        assert_eq!(
+            live_setpoint_c(&dwelling, name),
+            expected,
+            "the release must ramp back exactly one 6 C step per dwelling step"
+        );
+    }
 }
 
 /// The maximum SOC the BMS actor's telemetry reports over a full-day run

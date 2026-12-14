@@ -310,18 +310,26 @@ impl ResistanceWH {
         }
     }
 
-    fn effective_setpoint_c(&self, env: &EnvironmentState) -> f64 {
+    /// The control setpoint for a candidate base setpoint: the freeze
+    /// protection can hold the tank at 2 C, and the DR setback rides on top.
+    fn effective_setpoint_for(&self, env: &EnvironmentState, base_setpoint_c: f64) -> f64 {
         // The freeze protection: a period zeroing the water_heater row
         // holds the tank at 2 C, not off, so standby losses continue.
-        step_setpoint_c(env, self.setpoint_c + self.dr_setpoint_offset_c)
+        step_setpoint_c(env, base_setpoint_c + self.dr_setpoint_offset_c)
     }
 
-    fn thermostat_calls(&self, env: &EnvironmentState) -> (bool, bool) {
+    fn effective_setpoint_c(&self, env: &EnvironmentState) -> f64 {
+        self.effective_setpoint_for(env, self.setpoint_c)
+    }
+
+    /// The thermostat's calls evaluated against a candidate base setpoint,
+    /// so a ramp preview and the committed step agree on the mode.
+    fn thermostat_calls_at(&self, env: &EnvironmentState, base_setpoint_c: f64) -> (bool, bool) {
         let upper_temp = self.tank.node_temps()[self.upper_node];
         // OCHRE averages the lower node with the node directly above it (when n_nodes >= 3)
         // to reduce sensitivity to single-node temperature spikes.
         let lower_temp = self.lower_sensor_temp();
-        let effective_sp = self.effective_setpoint_c(env);
+        let effective_sp = self.effective_setpoint_for(env, base_setpoint_c);
         let upper_call = hysteresis_call(
             upper_temp,
             effective_sp,
@@ -353,6 +361,82 @@ impl ResistanceWH {
 }
 
 impl ResistanceWH {
+    /// The setpoint the upcoming step will commit, previewed without
+    /// mutating `self.setpoint_c`. With no ramp rate configured this is the
+    /// committed setpoint, bit for bit.
+    fn ramped_setpoint_c(&self, dt_s: f64) -> f64 {
+        match self.setpoint_ramp_rate_c_per_s {
+            Some(rate) => {
+                super::ramp_limited_setpoint(self.setpoint_c, self.target_setpoint_c, rate, dt_s)
+            }
+            None => self.setpoint_c,
+        }
+    }
+
+    /// Evaluate the safety cutout, DR/override/duty gate, grid-outage gate,
+    /// thermostat, and element-priority dispatch against a candidate base
+    /// setpoint, updating the element flags and returning the operating mode.
+    /// Mutates no setpoint state.
+    fn evaluate_control(&mut self, env: &EnvironmentState, base_setpoint_c: f64) -> OperatingMode {
+        // Safety cutout: force off if ANY node exceeds max tank temperature.
+        // A high-limit aquastat/thermal fuse responds to the hottest point in the tank.
+        let max_node_temp = self
+            .tank
+            .node_temps()
+            .iter()
+            .copied()
+            .reduce(f64::max)
+            .expect("node_temps is never empty");
+        if !max_node_temp.is_finite() || max_node_temp > self.max_tank_temp_c {
+            self.upper_element_on = false;
+            self.lower_element_on = false;
+            return OperatingMode::Off;
+        }
+
+        // DR GridEmergency full shed or explicit Off override.
+        if self.dr_load_fraction <= 0.0
+            || matches!(self.mode_override, Some(OperatingMode::Off))
+            || self.duty_cycle <= 0.0
+        {
+            self.upper_element_on = false;
+            self.lower_element_on = false;
+            return OperatingMode::Off;
+        }
+
+        // Grid outage (de-energized bus): the heating elements have no supply
+        // power, so no electrical heat can enter the tank. Gating here (the
+        // root of element dispatch) keeps the energy balance consistent:
+        // previously only the *reported* electric draw was zeroed while the
+        // tank still received full element heat. Thermostat hysteresis
+        // resumes normally once power returns. Islanded (battery/generator-
+        // backed) homes keep an energized bus and are not affected; see
+        // `GridState::bus_energized` and docs/outage-behavior.md.
+        if !env.grid.bus_energized(self.electrical_bus_id()) {
+            self.upper_element_on = false;
+            self.lower_element_on = false;
+            return OperatingMode::Off;
+        }
+
+        let (upper_call, lower_call) = self.thermostat_calls_at(env, base_setpoint_c);
+        match self.element_priority {
+            ElementPriorityMode::MasterSlave => {
+                self.upper_element_on = upper_call;
+                // Slave lockout: lower cannot fire while upper is firing.
+                self.lower_element_on = !self.upper_element_on && lower_call;
+            }
+            ElementPriorityMode::Simultaneous => {
+                self.upper_element_on = upper_call;
+                self.lower_element_on = lower_call;
+            }
+        }
+
+        if self.upper_element_on || self.lower_element_on {
+            OperatingMode::Heating
+        } else {
+            OperatingMode::Off
+        }
+    }
+
     fn init_typed(
         &mut self,
         config: &EquipmentConfig,
@@ -761,71 +845,12 @@ impl Equipment for ResistanceWH {
     }
 
     fn update_control(&mut self, env: &EnvironmentState) -> OperatingMode {
-        let dt_s = env.time_res.num_milliseconds().max(0) as f64 / 1000.0;
-
-        // Ramp setpoint toward target.
-        if let Some(rate) = self.setpoint_ramp_rate_c_per_s {
-            self.setpoint_c =
-                super::ramp_limited_setpoint(self.setpoint_c, self.target_setpoint_c, rate, dt_s);
-        }
-
-        // Safety cutout: force off if ANY node exceeds max tank temperature.
-        // A high-limit aquastat/thermal fuse responds to the hottest point in the tank.
-        let max_node_temp = self
-            .tank
-            .node_temps()
-            .iter()
-            .copied()
-            .reduce(f64::max)
-            .expect("node_temps is never empty");
-        if !max_node_temp.is_finite() || max_node_temp > self.max_tank_temp_c {
-            self.upper_element_on = false;
-            self.lower_element_on = false;
-            return OperatingMode::Off;
-        }
-
-        // DR GridEmergency full shed or explicit Off override.
-        if self.dr_load_fraction <= 0.0
-            || matches!(self.mode_override, Some(OperatingMode::Off))
-            || self.duty_cycle <= 0.0
-        {
-            self.upper_element_on = false;
-            self.lower_element_on = false;
-            return OperatingMode::Off;
-        }
-
-        // Grid outage (de-energized bus): the heating elements have no supply
-        // power, so no electrical heat can enter the tank. Gating here (the
-        // root of element dispatch) keeps the energy balance consistent:
-        // previously only the *reported* electric draw was zeroed while the
-        // tank still received full element heat. Thermostat hysteresis
-        // resumes normally once power returns. Islanded (battery/generator-
-        // backed) homes keep an energized bus and are not affected — see
-        // `GridState::bus_energized` and docs/outage-behavior.md.
-        if !env.grid.bus_energized(self.electrical_bus_id()) {
-            self.upper_element_on = false;
-            self.lower_element_on = false;
-            return OperatingMode::Off;
-        }
-
-        let (upper_call, lower_call) = self.thermostat_calls(env);
-        match self.element_priority {
-            ElementPriorityMode::MasterSlave => {
-                self.upper_element_on = upper_call;
-                // Slave lockout: lower cannot fire while upper is firing.
-                self.lower_element_on = !self.upper_element_on && lower_call;
-            }
-            ElementPriorityMode::Simultaneous => {
-                self.upper_element_on = upper_call;
-                self.lower_element_on = lower_call;
-            }
-        }
-
-        if self.upper_element_on || self.lower_element_on {
-            OperatingMode::Heating
-        } else {
-            OperatingMode::Off
-        }
+        // The thermal pipeline invokes update_control multiple times per
+        // timestep (Step 1c and Step 2a); preview the ramped setpoint the
+        // upcoming step commits without advancing committed state. `step`
+        // owns the single dt-driven commit.
+        let preview_sp = self.ramped_setpoint_c(env.time_step_secs());
+        self.evaluate_control(env, preview_sp)
     }
 
     fn step(
@@ -835,7 +860,14 @@ impl Equipment for ResistanceWH {
         ports: &mut PortSlots,
     ) -> std::result::Result<(), HaresError> {
         let ambient_c = self.siting.dry_bulb_c(env, &self.descriptor.name)?;
-        let mode = self.update_control(env);
+        // The thermal pipeline runs `update_control` twice before this step
+        // (Step 1c and Step 2a), so the single dt-driven ramp commit lives
+        // here: committing once advances the setpoint by exactly one
+        // dt-scaled ramp step per timestep, and the preview in
+        // `update_control` keeps repeated calls idempotent.
+        let step_sp = self.ramped_setpoint_c(dt.as_secs_f64());
+        self.setpoint_c = step_sp;
+        let mode = self.evaluate_control(env, step_sp);
         let ctrl_duty =
             (self.duty_cycle * self.dr_load_fraction * self.ctrl_load_fraction).clamp(0.0, 1.0);
         // The control setpoint for the step, after the ramp-rate limit and the
@@ -1002,7 +1034,7 @@ impl Equipment for ResistanceWH {
         self.draw_tracker
             .accumulate(draw_volume_l, env.civil_time().hour());
 
-        // Grid outage is gated at the root in `update_control` (elements are
+        // Grid outage is gated at the root in `evaluate_control` (elements are
         // forced off when the bus is de-energized), so delivered tank heat and metered draw
         // are always consistent here.
         let electric_power_w = upper_power_w + lower_power_w;
@@ -1139,9 +1171,8 @@ impl Equipment for ResistanceWH {
         self.core_output = core_output;
 
         // Advance the DR duration once per step, at the step's end: the
-        // thermal pipeline calls `update_control` before the control
-        // dispatch and again after it, and this unit's `step` re-runs it a
-        // third time, so a countdown that lived there burned several
+        // thermal pipeline calls `update_control` before and after control
+        // dispatch, so a countdown that lived there would burn several
         // timesteps of the event per step. The step whose interval the
         // event covers stays shed, and the release lands on the next
         // step's control pass.
@@ -1274,7 +1305,7 @@ impl Equipment for ResistanceWH {
         // published was guard-valid, and the checkpoint carries both
         // faces): the flows from the checkpointed `electric_w`/
         // `reactive_power_var`, the mode re-derived by the step's own
-        // rule (`update_control`'s element dispatch → `resolve_idle` on
+        // rule (`evaluate_control`'s element dispatch -> `resolve_idle` on
         // the restored flow). `CoreOutput::default()` (all fields `None`)
         // violates the capability-presence rules for every field the
         // descriptor declares (ELECTRIC/REACTIVE/HAS_MODE) — the restore
@@ -2092,11 +2123,19 @@ mod tests {
         );
     }
 
+    fn resolved_setpoint_c(wh: &ResistanceWH) -> f64 {
+        wh.resolved_parameters()
+            .iter()
+            .find(|p| p.name == "setpoint_c")
+            .map(|p| p.value)
+            .expect("setpoint_c is a resolved parameter")
+    }
+
     /// Under a setpoint ramp the release returns the target to the
-    /// configured setpoint at once, and the setpoint ramps back to it.
+    /// configured setpoint at once, and each `step` ramps the setpoint back
+    /// toward it by exactly one dt-scaled step.
     #[test]
     fn a_release_ramps_the_setpoint_back_to_the_configured_one() {
-        use hares_types::ControlSignal;
         let mut typed = typed_config();
         typed.max_setpoint_ramp_rate_c_per_min = Some(1.0);
         let cfg = config_from_typed(typed);
@@ -2110,22 +2149,153 @@ mod tests {
             deadband_c: None,
         })
         .unwrap();
+        let mut p = ports();
         for _ in 0..3 {
-            eq.update_control(&env);
+            eq.step(&env, Duration::from_secs(60), &mut p).unwrap();
         }
-        let raised = eq.setpoint_c;
-        assert!(raised > configured && raised < configured + 5.0, "{raised}");
+        assert_eq!(resolved_setpoint_c(&eq), configured + 3.0);
 
         eq.apply_signal(&ControlSignal::thermal_release()).unwrap();
         assert_eq!(eq.target_setpoint_c, configured);
         assert_eq!(
-            eq.setpoint_c, raised,
-            "the setpoint ramps, it does not jump"
+            resolved_setpoint_c(&eq),
+            configured + 3.0,
+            "the release moves the target at once; the setpoint ramps, it does not jump"
         );
-        for _ in 0..10 {
-            eq.update_control(&env);
+        for _ in 0..3 {
+            eq.step(&env, Duration::from_secs(60), &mut p).unwrap();
         }
-        assert_eq!(eq.setpoint_c, configured);
+        assert_eq!(resolved_setpoint_c(&eq), configured);
+    }
+
+    /// Repeated `update_control` calls preview the ramped setpoint the
+    /// upcoming step commits without moving the committed setpoint. The
+    /// preview must decide the thermostat against the ramped setpoint, so a
+    /// ramp that crosses the deadband reports Heating before the commit.
+    #[test]
+    fn update_control_previews_the_ramp_without_committing_the_setpoint() {
+        let mut typed = typed_config();
+        typed.setpoint_c = Some(52.0);
+        typed.initial_tank_temp_c = Some(53.0);
+        typed.max_setpoint_ramp_rate_c_per_min = Some(6.0);
+        let cfg = config_from_typed(typed);
+        let mut eq = ResistanceWH::new(cfg.clone());
+        let env = env(21.0);
+        eq.init(&cfg, &env).unwrap();
+
+        eq.apply_signal(&ControlSignal::ThermalSetpoint {
+            heating_setpoint_c: Some(70.0),
+            cooling_setpoint_c: None,
+            deadband_c: None,
+        })
+        .unwrap();
+
+        // The committed setpoint stays 52; the preview ramps it to 58, and
+        // the 53 C tank is below 58, so the thermostat calls for heat even
+        // though it sits above the committed 52 C.
+        for _ in 0..5 {
+            assert_eq!(
+                eq.update_control(&env),
+                hares_types::OperatingMode::Heating,
+                "the preview must evaluate the ramped setpoint, not the committed one"
+            );
+            assert_eq!(resolved_setpoint_c(&eq), 52.0);
+        }
+
+        let mut p = ports();
+        eq.step(&env, Duration::from_secs(60), &mut p).unwrap();
+        assert_eq!(
+            resolved_setpoint_c(&eq),
+            58.0,
+            "the step commits exactly one 6 C ramp step"
+        );
+        assert_eq!(
+            eq.telemetry().get(tk::OPERATING_MODE),
+            Some(1.0),
+            "the committed step must agree with the previewed Heating mode"
+        );
+    }
+
+    /// A tank that overshot the committed setpoint but is still below the
+    /// ramped preview setpoint must keep its element on: evaluating the
+    /// stale committed setpoint would shut it off mid-ramp.
+    #[test]
+    fn ramp_preview_keeps_a_mid_ramp_element_on_when_the_tank_overshoots_the_prior_setpoint() {
+        let mut typed = typed_config();
+        typed.setpoint_c = Some(52.0);
+        typed.initial_tank_temp_c = Some(53.0);
+        typed.max_setpoint_ramp_rate_c_per_min = Some(6.0);
+        let cfg = config_from_typed(typed);
+        let mut eq = ResistanceWH::new(cfg.clone());
+        let env = env(21.0);
+        eq.init(&cfg, &env).unwrap();
+        // The element is already firing from the prior step.
+        eq.upper_element_on = true;
+
+        eq.apply_signal(&ControlSignal::ThermalSetpoint {
+            heating_setpoint_c: Some(70.0),
+            cooling_setpoint_c: None,
+            deadband_c: None,
+        })
+        .unwrap();
+
+        assert_eq!(
+            eq.update_control(&env),
+            hares_types::OperatingMode::Heating,
+            "53 C is above the committed 52 C but below the ramped 58 C preview"
+        );
+        assert!(
+            eq.upper_element_on,
+            "the element must stay on through the ramp"
+        );
+    }
+
+    /// A target reversal between two `update_control` passes previews from
+    /// the same committed setpoint: the first pass must not advance state
+    /// the second pass reads.
+    #[test]
+    fn ramp_target_reversal_previews_from_the_committed_setpoint() {
+        let mut typed = typed_config();
+        typed.setpoint_c = Some(52.0);
+        typed.initial_tank_temp_c = Some(49.0);
+        typed.max_setpoint_ramp_rate_c_per_min = Some(6.0);
+        let cfg = config_from_typed(typed);
+        let mut eq = ResistanceWH::new(cfg.clone());
+        let env = env(21.0);
+        eq.init(&cfg, &env).unwrap();
+
+        eq.apply_signal(&ControlSignal::ThermalSetpoint {
+            heating_setpoint_c: Some(70.0),
+            cooling_setpoint_c: None,
+            deadband_c: None,
+        })
+        .unwrap();
+        eq.update_control(&env);
+        assert_eq!(resolved_setpoint_c(&eq), 52.0);
+
+        // Reverse the target before the step commits: the reversal ramps
+        // down from the committed 52 C (toward 40), not from the previewed
+        // 58 C, which would land at 52 C after one 6 C step.
+        eq.apply_signal(&ControlSignal::ThermalSetpoint {
+            heating_setpoint_c: Some(40.0),
+            cooling_setpoint_c: None,
+            deadband_c: None,
+        })
+        .unwrap();
+        assert_eq!(
+            eq.update_control(&env),
+            hares_types::OperatingMode::Off,
+            "49 C is above the correct 46 C preview but below a stale 52 C preview"
+        );
+        assert_eq!(resolved_setpoint_c(&eq), 52.0);
+
+        let mut p = ports();
+        eq.step(&env, Duration::from_secs(60), &mut p).unwrap();
+        assert_eq!(
+            resolved_setpoint_c(&eq),
+            46.0,
+            "the reversal must ramp from the committed 52 C, not the previewed 58 C"
+        );
     }
 
     #[test]
@@ -3339,9 +3509,9 @@ mod element_priority_tests {
         );
     }
 
-    /// Coarse-step sizing reads the setpoint after the control update, so a
-    /// ramp-limited change bounds this step rather than heating to the old or
-    /// eventual target setpoint.
+    /// Coarse-step sizing reads the setpoint after `step` commits the ramp,
+    /// so a ramp-limited change bounds this step rather than heating to the
+    /// old or eventual target setpoint.
     #[test]
     fn coarse_step_ideal_capacity_uses_the_ramp_limited_setpoint() {
         let base = cold_config("MasterSlave");
