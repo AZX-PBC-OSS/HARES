@@ -348,30 +348,34 @@ pub trait Equipment: Send + Sync {
     /// model the service ignores it.
     fn set_electrical_service(&mut self, _service: ElectricalService) {}
 
-    /// Idempotent pre-solver preparation for the current timestep.
+    /// Pre-solver preparation for the current timestep.
     ///
     /// Called once before thermal solver input preparation and actor execution
-    /// for `ExecutionStage::Thermal` equipment. Implementations resolve
-    /// current-step schedule setpoints and populate any solver target or dynamic
-    /// end-use routing needed prior to actor dispatch, without committing
-    /// thermostat mode transitions, cycle timestamps, deadband counters/warnings,
-    /// ER lockout clocks, speed staging history, or humidistat latches.
+    /// for `ExecutionStage::Thermal` equipment. HVAC implementations are
+    /// idempotent: they resolve current-step schedule setpoints and populate any
+    /// solver target or dynamic end-use routing needed prior to actor dispatch,
+    /// without committing thermostat mode transitions, cycle timestamps,
+    /// deadband counters/warnings, ER lockout clocks, speed staging history, or
+    /// humidistat latches.
     ///
     /// The default delegates to [`Self::update_control`] to preserve existing
-    /// behaviour for non-HVAC thermal equipment and custom implementations.
+    /// behaviour for non-HVAC thermal equipment and custom implementations, so
+    /// it need not be idempotent or non-committing.
     fn prepare_control(&mut self, env: &EnvironmentState) {
         let _ = self.update_control(env);
     }
 
     /// The single authoritative control transition per timestep.
     ///
-    /// For `ExecutionStage::Thermal` equipment the dwelling calls this once in
+    /// For `ExecutionStage::Thermal` equipment the dwelling calls this in
     /// Step 2a, after control dispatch, so the step's control signals take
-    /// effect on the current timestep; [`Self::prepare_control`] (Step 1c) is
-    /// the non-committing preparation pass that precedes it. Non-thermal
-    /// equipment calls this pre-step. A direct caller that invokes
-    /// `update_control` without `prepare_control` retains exact single-call
-    /// semantics.
+    /// effect on the current timestep. HVAC implementations make this the sole
+    /// committing call through their non-committing [`Self::prepare_control`]
+    /// (Step 1c). Non-HVAC thermal equipment and custom implementations that
+    /// retain the default preparation hook also call this in Step 1c, preserving
+    /// their legacy two-call behavior. Non-thermal equipment calls this pre-step.
+    /// A direct caller that invokes `update_control` without `prepare_control`
+    /// retains exact single-call semantics.
     fn update_control(&mut self, env: &EnvironmentState) -> OperatingMode;
     fn step(
         &mut self,

@@ -404,9 +404,9 @@ struct ModeEvaluation {
     cool_turn_on: f64,
 }
 
-/// Thermostat finite-state machine owning the 11 fields and 5 methods that
-/// were previously duplicated between [`HvacEquipment`](super::HvacEquipment)
-/// and [`IdealHvac`](super::ideal_hvac::IdealHvac).
+/// Thermostat finite-state machine shared by
+/// [`HvacEquipment`](super::HvacEquipment) and
+/// [`IdealHvac`](super::ideal_hvac::IdealHvac).
 ///
 /// Both structs embed `pub thermostat_fsm: ThermostatFsm` and delegate to it.
 /// Equipment-specific side-effects (e.g. `IdealHvac` clearing

@@ -587,8 +587,8 @@ pub struct HvacEquipment {
     pub runtime: HvacRuntimeState,
     pub control: HvacControlState,
     /// A control error the dwelling loop cannot see (`update_control`
-    /// returns a mode): the following step fails with it before changing
-    /// any state, the IdealHvac contract.
+    /// returns a mode): the committing control pass fails closed, then the
+    /// following step returns the error before running equipment physics.
     control_error: Option<HaresError>,
     /// Run warnings the unit raised (the cross-tier deadband collision's
     /// warning among them), drained into the run's log through the

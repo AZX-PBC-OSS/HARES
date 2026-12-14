@@ -1572,6 +1572,21 @@ impl HeatPumpHeaterCore {
         dt: Duration,
         ports: &mut PortSlots,
     ) -> std::result::Result<(), HaresError> {
+        let result = self.step_inner(env, dt, ports);
+        // Solver capacity and LoadFraction belong to this attempted step only.
+        // Clear them on failure too, so a tolerated failure cannot extend a
+        // transient curtailment into the next step.
+        self.ideal_capacity_w = 0.0;
+        self.ctrl_load_fraction = 1.0;
+        result
+    }
+
+    fn step_inner(
+        &mut self,
+        env: &EnvironmentState,
+        dt: Duration,
+        ports: &mut PortSlots,
+    ) -> std::result::Result<(), HaresError> {
         if let Some(err) = self.hvac.take_control_error() {
             return Err(err);
         }
@@ -2129,14 +2144,7 @@ impl HeatPumpHeaterCore {
             },
         };
 
-        // Clear solver-provided capacity and the transient load fraction so
-        // the next step starts fresh. Both are consumed by this step's solve;
-        // resetting at the tail preserves a LoadFraction dispatched between
-        // Step 1c preparation and this step.
-        self.ideal_capacity_w = 0.0;
-        self.ctrl_load_fraction = 1.0;
-
-        // Advance the DR duration once per step, at the step's end. The
+        // Advance the DR duration once per successful step, at the step's end. The
         // thermal pipeline used to run `update_control` twice per step, so a
         // countdown there burned twice the event's wall time and the
         // post-event release landed after the solver-feedback phase.
@@ -3305,9 +3313,11 @@ impl HeatPumpHeaterCore {
             self.descriptor.id,
         )?;
         // Transient control state is not checkpointed: a restored unit must
-        // resolve its own current-step schedules without retaining a signal
-        // or parked error from the replaced run's unfinished step.
+        // resolve its own current-step schedules and solver dispatch without
+        // retaining a capacity request, load fraction, or parked error from
+        // the replaced run's unfinished step.
         self.hvac.clear_control_preparation();
+        self.ideal_capacity_w = 0.0;
         self.ctrl_load_fraction = 1.0;
         let _ = self.hvac.take_control_error();
         self.hvac.thermostat_fsm.mode = decoded.mode;
@@ -8212,9 +8222,10 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_restore_drops_an_unconsumed_load_fraction() {
+    fn checkpoint_restore_drops_unconsumed_transient_dispatch() {
         let cfg = heater_config();
-        let e = env(18.0, 5.0, 0.005);
+        let mut e = env(18.0, 5.0, 0.005);
+        e.time_res = ChronoDuration::seconds(900);
         let mut restored = ASHPHeater::new(cfg.clone());
         restored.init(&cfg, &e).unwrap();
         let checkpoint = restored.save_state().unwrap();
@@ -8223,6 +8234,12 @@ mod tests {
         // transient signal but before a failed step reached the reset tail.
         restored
             .apply_control(&ControlSignal::LoadFraction { fraction: 0.0 })
+            .unwrap();
+        restored
+            .apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: 500.0,
+                degraded: false,
+            })
             .unwrap();
         restored.load_state(&checkpoint).unwrap();
 
@@ -8235,7 +8252,7 @@ mod tests {
         assert!(reference_kw > 0.0);
         assert_eq!(
             restored_kw, reference_kw,
-            "restoring a checkpoint must not retain the replaced run's transient load fraction"
+            "restoring a checkpoint must not retain the replaced run's transient dispatch"
         );
     }
 
@@ -8275,6 +8292,62 @@ mod tests {
         restored
             .step(&e, Duration::from_secs(60), &mut ports)
             .expect("the restored run must reach its first step without a stale control error");
+    }
+
+    #[test]
+    fn transient_dispatch_does_not_leak_past_a_failed_step() {
+        let cfg = heater_config();
+        let mut initial = make_env(18.0, 5.0, 0);
+        initial.time_res = ChronoDuration::seconds(900);
+        let mut controlled = ASHPHeater::new(cfg.clone());
+        let mut reference = ASHPHeater::new(cfg.clone());
+        controlled.init(&cfg, &initial).unwrap();
+        reference.init(&cfg, &initial).unwrap();
+
+        // A real schedule can be absent for one instant and present at the
+        // next. The failed step consumes its control error and the run can
+        // then continue under the tolerated-failure contract.
+        let recovering_schedule = || ScheduleSource::TimeWindows {
+            windows: vec![
+                hares_types::TimeWindow::new(hares_types::DayFilter::Any, 0, 1, 21.0),
+                hares_types::TimeWindow::new(hares_types::DayFilter::Any, 2, 3, 21.0),
+            ],
+            default: None,
+            rng_state: None,
+        };
+        controlled.core.hvac.thermostat_fsm.heating_setpoint_source = Some(recovering_schedule());
+        reference.core.hvac.thermostat_fsm.heating_setpoint_source = Some(recovering_schedule());
+
+        controlled
+            .apply_control(&ControlSignal::LoadFraction { fraction: 0.0 })
+            .unwrap();
+        controlled
+            .apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: 500.0,
+                degraded: false,
+            })
+            .unwrap();
+        let mut failed_env = make_env(18.0, 5.0, 60);
+        failed_env.time_res = ChronoDuration::seconds(900);
+        controlled.prepare_control(&failed_env);
+        assert_eq!(controlled.update_control(&failed_env), OperatingMode::Off);
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        controlled
+            .step(&failed_env, Duration::from_secs(60), &mut ports)
+            .expect_err("the absent schedule fails this step");
+
+        let mut recovered_env = make_env(18.0, 5.0, 120);
+        recovered_env.time_res = ChronoDuration::seconds(900);
+        let controlled_kw = prepare_commit_step_kw(&mut controlled, &recovered_env);
+        let reference_kw = prepare_commit_step_kw(&mut reference, &recovered_env);
+        assert!(reference_kw > 0.0);
+        assert_eq!(
+            controlled_kw, reference_kw,
+            "one-step dispatch must not curtail the step after a failure"
+        );
     }
 
     // --- DR and control signal tests ---

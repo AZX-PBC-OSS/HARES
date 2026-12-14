@@ -643,13 +643,11 @@ impl StepPipeline {
         d.control_dispatcher.begin_step();
 
         // Step 1a': dispatch any externally queued control signals (e.g. from
-        // `apply_control_validated`) before thermal equipment `update_control`
+        // `apply_control_validated`) before thermal equipment `prepare_control`
         // runs. Without this, setpoint/mode overrides queued for the current
-        // step would be serviced at Step 2 (after the thermostat FSM has
-        // already advanced in Step 1c), and short-cycle protection in
-        // `is_cycle_change_allowed` would block the re-evaluation at Step 2a
-        // until the next step. Dispatching first lets setpoint and mode
-        // overrides take effect on the same step.
+        // step would be serviced at Step 2, after the solver had prepared its
+        // targets from the previous step's controls. Dispatching first lets
+        // setpoint and mode overrides take effect on the same step.
         #[cfg(feature = "observe")]
         // The dispatch capture's buffers, taken from the recycled slot's
         // post-dispatch capture (its Vecs retained) or fresh: the signals
@@ -699,10 +697,11 @@ impl StepPipeline {
         d.step_failed.fill(false);
 
         // Step 1c: thermal equipment prepare_control() resolves the current-step
-        // schedule setpoints and ideal targets for the solver and actors. It is
-        // the non-committing pass; the sole committing update_control() runs in
-        // Step 2a after control dispatch. Must run BEFORE solver feedback actor
-        // collects targets.
+        // schedule setpoints and ideal targets for the solver and actors. HVAC
+        // implementations do not commit control here; their sole committing
+        // update_control() runs in Step 2a after control dispatch. The default
+        // hook preserves legacy non-HVAC and custom-equipment behavior. Must run
+        // BEFORE solver feedback actor collects targets.
         for &idx in &d.roster.equipment_execution_order {
             if d.equipment[idx].descriptor().stage == ExecutionStage::Thermal {
                 d.equipment[idx].prepare_control(&d.latest_env);

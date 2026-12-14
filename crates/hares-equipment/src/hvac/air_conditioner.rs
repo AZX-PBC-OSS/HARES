@@ -1717,6 +1717,22 @@ impl CoolingCore {
         dt: Duration,
         ports: &mut PortSlots,
     ) -> std::result::Result<(), HaresError> {
+        let result = self.step_inner(env, dt, ports);
+        // Solver capacity, its arrival flag, and LoadFraction belong to this
+        // attempted step only. Clear them on failure too, so a tolerated
+        // failure cannot extend transient control into the next step.
+        self.ideal_capacity_w = 0.0;
+        self.ideal_capacity_signal_arrived = false;
+        self.ctrl_load_fraction = 1.0;
+        result
+    }
+
+    fn step_inner(
+        &mut self,
+        env: &EnvironmentState,
+        dt: Duration,
+        ports: &mut PortSlots,
+    ) -> std::result::Result<(), HaresError> {
         if let Some(err) = self.hvac.take_control_error() {
             return Err(err);
         }
@@ -2352,15 +2368,7 @@ impl CoolingCore {
             },
         };
 
-        // Clear solver-provided capacity so next step starts fresh. The
-        // arrival flag clears with it: both carry this step's solve, and
-        // a stale one must neither deliver nor mask a starvation.
-        self.ideal_capacity_w = 0.0;
-        self.ideal_capacity_signal_arrived = false;
-        // LoadFraction is a one-step post-thermostat multiplier.
-        self.ctrl_load_fraction = 1.0;
-
-        // Advance the DR duration once per step, at the step's end. The
+        // Advance the DR duration once per successful step, at the step's end. The
         // thermal pipeline calls a control pass before the solver-feedback
         // phase and again after the control dispatch, so a countdown in the
         // committing pass would land the post-event release after the solve,
@@ -2919,9 +2927,13 @@ impl CoolingCore {
             self.descriptor.id,
         )?;
         // Transient control state is not checkpointed: a restored unit must
-        // resolve its own current-step schedules without retaining a preview
-        // or parked error from the replaced run's unfinished step.
+        // resolve its own current-step schedules and solver dispatch without
+        // retaining a preview, capacity request, load fraction, or parked error
+        // from the replaced run's unfinished step.
         self.preview_thermostat_mode = None;
+        self.ideal_capacity_w = 0.0;
+        self.ideal_capacity_signal_arrived = false;
+        self.ctrl_load_fraction = 1.0;
         self.hvac.clear_control_preparation();
         let _ = self.hvac.take_control_error();
         self.hvac.thermostat_fsm.mode = decoded.mode;
@@ -6651,6 +6663,71 @@ mod tests {
         );
     }
 
+    #[test]
+    fn transient_dispatch_does_not_leak_past_a_failed_step() {
+        let cfg = ac_config();
+        let mut initial = env(30.0, 0.010, 18.0, 35.0);
+        initial.time_res = ChronoDuration::seconds(900);
+        let mut controlled = AirConditioner::new(cfg.clone());
+        let mut reference = AirConditioner::new(cfg.clone());
+        controlled.init(&cfg, &initial).unwrap();
+        reference.init(&cfg, &initial).unwrap();
+
+        let recovering_schedule = || ScheduleSource::TimeWindows {
+            windows: vec![
+                hares_types::TimeWindow::new(hares_types::DayFilter::Any, 0, 1, 24.0),
+                hares_types::TimeWindow::new(hares_types::DayFilter::Any, 2, 3, 24.0),
+            ],
+            default: None,
+            rng_state: None,
+        };
+        controlled.core.hvac.thermostat_fsm.cooling_setpoint_source = Some(recovering_schedule());
+        reference.core.hvac.thermostat_fsm.cooling_setpoint_source = Some(recovering_schedule());
+
+        controlled
+            .apply_control(&ControlSignal::LoadFraction { fraction: 0.0 })
+            .unwrap();
+        controlled
+            .apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: -500.0,
+                degraded: false,
+            })
+            .unwrap();
+        let mut failed_env = initial.clone();
+        failed_env.current_time += ChronoDuration::minutes(1);
+        controlled.prepare_control(&failed_env);
+        assert_eq!(controlled.update_control(&failed_env), OperatingMode::Off);
+        controlled
+            .step(&failed_env, Duration::from_secs(60), &mut cooling_ports())
+            .expect_err("the absent schedule fails this step");
+
+        let mut recovered_env = initial.clone();
+        recovered_env.current_time += ChronoDuration::minutes(2);
+        for eq in [&mut controlled, &mut reference] {
+            eq.prepare_control(&recovered_env);
+            eq.update_control(&recovered_env);
+            eq.step(
+                &recovered_env,
+                Duration::from_secs(60),
+                &mut cooling_ports(),
+            )
+            .unwrap();
+        }
+
+        let reference_kw = reference.telemetry().get(tk::ELECTRIC_KW).unwrap_or(0.0);
+        assert!(reference_kw > 0.0);
+        assert_eq!(
+            controlled.telemetry().get(tk::ELECTRIC_KW).unwrap_or(0.0),
+            reference_kw,
+            "one-step dispatch must not curtail the step after a failure"
+        );
+        assert_eq!(
+            controlled.take_health_counts(),
+            reference.take_health_counts(),
+            "the recovered step must rebuild its solver-arrival state too"
+        );
+    }
+
     /// The `TwoSpeedTime` wrong-way check compares the current zone
     /// temperature against the previous step's, never against itself. A unit
     /// that commits the current temperature before selecting its speed can
@@ -7135,6 +7212,52 @@ mod tests {
             shared_source_cursor(&restored.core.hvac.thermostat_fsm.cooling_setpoint_source),
             2,
             "restore must invalidate the replaced run's prepared schedule marker"
+        );
+    }
+
+    #[test]
+    fn checkpoint_restore_drops_unconsumed_transient_dispatch() {
+        let cfg = ac_config();
+        let mut e = env(30.0, 0.010, 18.0, 35.0);
+        e.time_res = ChronoDuration::seconds(900);
+        let mut restored = AirConditioner::new(cfg.clone());
+        restored.init(&cfg, &e).unwrap();
+        let checkpoint = restored.save_state().unwrap();
+
+        // A restore can replace a half-stepped unit after dispatch applied its
+        // transient signal but before the step reached its reset tail.
+        restored
+            .apply_control(&ControlSignal::LoadFraction { fraction: 0.0 })
+            .unwrap();
+        restored
+            .apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: -500.0,
+                degraded: false,
+            })
+            .unwrap();
+        restored.load_state(&checkpoint).unwrap();
+
+        let mut reference = AirConditioner::new(cfg.clone());
+        reference.init(&cfg, &e).unwrap();
+        reference.load_state(&checkpoint).unwrap();
+        for eq in [&mut restored, &mut reference] {
+            eq.prepare_control(&e);
+            eq.update_control(&e);
+            eq.step(&e, Duration::from_secs(900), &mut cooling_ports())
+                .unwrap();
+        }
+
+        let reference_kw = reference.telemetry().get(tk::ELECTRIC_KW).unwrap_or(0.0);
+        assert!(reference_kw > 0.0);
+        assert_eq!(
+            restored.telemetry().get(tk::ELECTRIC_KW).unwrap_or(0.0),
+            reference_kw,
+            "restoring a checkpoint must not retain the replaced run's transient dispatch"
+        );
+        assert_eq!(
+            restored.take_health_counts(),
+            reference.take_health_counts(),
+            "restoring a checkpoint must reset the solver-arrival flag too"
         );
     }
 
