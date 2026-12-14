@@ -238,7 +238,6 @@ struct GasWhTelemetryCaches {
     pilot_kw: TelemetrySlotCache,
     fuel_input_kw: TelemetrySlotCache,
     flue_loss_w: TelemetrySlotCache,
-    skin_loss_w: TelemetrySlotCache,
     fan_electric_w: TelemetrySlotCache,
     reactive_power_kvar: TelemetrySlotCache,
     draw_flow_rate_kg_s: TelemetrySlotCache,
@@ -559,9 +558,23 @@ impl GasWH {
         self.fuel_type = c.fuel_type;
         self.descriptor.fuel = self.fuel_type;
 
+        // The skin-loss classification keys off the water heater's raw EF/UEF
+        // test-procedure value, not the burner's conversion efficiency: OCHRE
+        // WaterHeater.py:712-718 classifies atmospheric gas tanks by Energy
+        // Factor. A raw UEF converts through the same RESNET EF relation the
+        // burner uses; the fallback is the burner efficiency when the config
+        // carries neither EF nor UEF (a conversion-efficiency-only
+        // calibration).
+        let ef_for_skin_loss = c
+            .energy_factor
+            .or_else(|| {
+                c.uniform_energy_factor
+                    .map(|uef| UEF_TO_EF_GAS_SLOPE * uef + UEF_TO_EF_GAS_INTERCEPT)
+            })
+            .unwrap_or(self.burner_efficiency_constant);
         self.skin_loss_fraction = c
             .skin_loss_fraction
-            .unwrap_or_else(|| default_skin_loss_fraction(self.burner_efficiency_constant));
+            .unwrap_or_else(|| default_skin_loss_fraction(ef_for_skin_loss));
         // Default the pilot's tank share to the main burner's net conversion
         // efficiency to the tank. With HPXML resolving flue_loss_fraction to
         // 0.0 this equals the UA fit's conversion efficiency, so an explicit
@@ -793,15 +806,6 @@ impl Equipment for GasWH {
             );
         }
 
-        // Standby skin loss to the tank's surroundings, computed before
-        // tank.step() updates temperatures. OCHRE WaterHeater.py:712-723:
-        // fraction of tank UA losses that reach the surrounding air. The
-        // pilot's uncaptured heat leaves through the central flue, not here.
-        let avg_temp_before =
-            weighted_average_tank_temp(self.tank.node_temps(), self.tank.node_volumes_m3());
-        let standby_loss_w = self.tank.ua_w_per_k() * (avg_temp_before - ambient_c).max(0.0);
-        let skin_loss_to_surroundings_w = standby_loss_w * self.skin_loss_fraction;
-
         let draw_l_per_min_source = self.draw_l_per_min_source.as_mut();
         let mains_temp_c_source = self.mains_temp_c_source.as_mut();
         let (mains_temp_c, draw_flow_rate_kg_s) = resolve_storage_step_inputs(
@@ -921,11 +925,16 @@ impl Equipment for GasWH {
             })?;
         }
 
-        // Skin losses go to the heater's zone thermal port; a heater in a
-        // location with no modeled zone loses them to that ambient. Flue
-        // losses exit the building and are not reported here.
+        // Jacket loss: the post-step tank skin heat delivered to the zone.
+        // `tank.skin_loss_w()` is signed (positive out of the tank) and is
+        // computed from the post-mixing profile; `skin_loss_fraction` is the
+        // share reaching the conditioned space, with the remainder leaving
+        // through the off-cycle central-flue draft. Signed, so a tank cooler
+        // than its ambient draws heat from the zone. Flue losses exit the
+        // building and are not reported here.
+        let skin_loss_to_surroundings_w = self.tank.skin_loss_w() * self.skin_loss_fraction;
         if let Some(zone) = self.descriptor.zone
-            && skin_loss_to_surroundings_w > 0.0
+            && skin_loss_to_surroundings_w.abs() > 1e-3
         {
             ports.accumulate(&PortContribution::Thermal {
                 zone,
@@ -989,11 +998,6 @@ impl Equipment for GasWH {
             flue_loss_w,
         );
         self.telemetry.set_existing_cached(
-            &mut self.telemetry_caches.skin_loss_w,
-            tk::SKIN_LOSS_W,
-            skin_loss_to_surroundings_w,
-        );
-        self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.fan_electric_w,
             tk::FAN_ELECTRIC_W,
             fan_electric_w,
@@ -1029,7 +1033,8 @@ impl Equipment for GasWH {
                 0.0
             },
         );
-        self.tank.update_node_telemetry(&mut self.telemetry);
+        self.tank
+            .update_node_telemetry_with_skin_loss(&mut self.telemetry, skin_loss_to_surroundings_w);
         let core_output = CoreOutput {
             flows: CoreFlows {
                 electric_w: Some(ElectricPower::Consumption((fan_electric_w).max(0.0))),
@@ -1419,13 +1424,13 @@ fn telemetry_fields(n_nodes: usize) -> Vec<TelemetryField> {
     fields
 }
 
-/// Compute skin loss fraction from burner efficiency (Energy Factor proxy).
+/// Compute skin loss fraction from the water heater's Energy Factor.
 ///
 /// OCHRE WaterHeater.py:712-723: EF < 0.7 → 0.64, EF < 0.8 → 0.91, else 0.96.
-fn default_skin_loss_fraction(burner_efficiency: f64) -> f64 {
-    if burner_efficiency < 0.7 {
+fn default_skin_loss_fraction(energy_factor: f64) -> f64 {
+    if energy_factor < 0.7 {
         0.64
-    } else if burner_efficiency < 0.8 {
+    } else if energy_factor < 0.8 {
         0.91
     } else {
         0.96
@@ -1870,6 +1875,8 @@ mod tests {
 
     #[test]
     fn flue_loss_is_not_written_to_zone_thermal_port_but_skin_loss_is() {
+        use hares_types::ThermalCategory;
+
         let mut eq = GasWH::new(config());
         eq.init(&config(), &env(21.0)).unwrap();
 
@@ -1877,17 +1884,26 @@ mod tests {
         eq.step(&env(21.0), Duration::from_secs(60), &mut p)
             .unwrap();
 
-        // Flue loss exits the building; it must NOT be part of the zone thermal gain.
-        // However, skin losses (jacket losses) should produce a positive sensible gain.
-        // The tank starts at 40°C and ambient is 21°C, so standby loss is positive.
-        let flue_loss = eq.telemetry().get(tk::FLUE_LOSS_W).unwrap_or(0.0);
-        assert!(flue_loss >= 0.0);
-        // Skin loss is the sensible gain from jacket UA; must be non-negative.
+        // The main burner and standing pilot are both active. The main
+        // burner's flue share exits outdoors and is not a zone gain; the
+        // pilot's separate flue share must not be folded into this channel.
+        let burner_power_w = eq.telemetry().get(tk::BURNER_POWER_W).unwrap();
+        assert!(burner_power_w > 0.0);
+        assert!(eq.telemetry().get(tk::PILOT_POWER_W).unwrap() > 0.0);
+        let expected_flue_w = burner_power_w * DEFAULT_BURNER_EFFICIENCY * 0.2;
+        let flue_loss_w = eq.telemetry().get(tk::FLUE_LOSS_W).unwrap();
         assert!(
-            p.thermal[0].sensible_gain_w >= 0.0,
-            "Skin loss to zone must be non-negative (got {})",
-            p.thermal[0].sensible_gain_w
+            (flue_loss_w - expected_flue_w).abs() < 1e-9,
+            "FLUE_LOSS_W must be main-burner-only: expected {expected_flue_w}, got {flue_loss_w}"
         );
+
+        let expected_jacket_w = eq.tank.skin_loss_w() * eq.skin_loss_fraction;
+        let jacket_w = p.thermal[0].sensible_for_category(ThermalCategory::JacketLoss);
+        assert!(
+            (jacket_w - expected_jacket_w).abs() < 1e-9,
+            "zone gain must be jacket loss {expected_jacket_w}, not flue heat; got {jacket_w}"
+        );
+        assert!((p.thermal[0].sensible_gain_w - jacket_w).abs() < 1e-9);
         assert!(p.fuel.get(hares_types::FuelType::Gas) > 0.0);
     }
 
@@ -2437,7 +2453,8 @@ mod tests {
     }
 
     /// The pilot's uncaptured heat leaves through the central flue: the zone's
-    /// JacketLoss thermal port equals the standby skin loss alone, with no
+    /// JacketLoss thermal port and the `tk::SKIN_LOSS_W` channel both equal the
+    /// signed post-step standby skin loss times the skin-loss fraction, with no
     /// pilot ambient leakage added.
     #[test]
     fn pilot_flue_heat_does_not_leak_into_the_zone_jacket_loss() {
@@ -2457,18 +2474,19 @@ mod tests {
         let mut eq = GasWH::new(cfg.clone());
         eq.init(&cfg, &e).unwrap();
 
-        let avg_temp_c =
-            super::weighted_average_tank_temp(eq.tank.node_temps(), eq.tank.node_volumes_m3());
-        let expected_jacket_w = eq.tank.ua_w_per_k() * (avg_temp_c - 20.0) * 0.5;
-
         let mut p = ports();
         eq.step(&e, Duration::from_secs(60), &mut p).unwrap();
 
+        let expected_jacket_w = eq.tank.skin_loss_w() * 0.5;
         let jacket_w = p.thermal[0].sensible_for_category(ThermalCategory::JacketLoss);
         assert!(
-            (jacket_w - expected_jacket_w).abs() < 1e-6,
-            "the zone jacket loss must be standby * skin fraction ({expected_jacket_w}), \
-             got {jacket_w}"
+            (jacket_w - expected_jacket_w).abs() < 1e-9,
+            "the zone jacket loss must be post-step tank skin loss * skin fraction \
+             ({expected_jacket_w}), got {jacket_w}"
+        );
+        assert!(
+            (eq.telemetry().get(tk::SKIN_LOSS_W).unwrap() - expected_jacket_w).abs() < 1e-9,
+            "tk::SKIN_LOSS_W must publish the same scaled skin loss as the JacketLoss port"
         );
         assert_eq!(
             eq.telemetry().get(tk::PILOT_HEAT_TO_FLUE_W),
@@ -3743,43 +3761,220 @@ mod tests {
         );
     }
 
+    /// The skin-loss classification reads the raw EF/UEF test-procedure value,
+    /// not the burner's conversion efficiency. OCHRE WaterHeater.py:712-718
+    /// keys the jacket-loss fraction off Energy Factor, so a tank calibrated
+    /// with `conversion_efficiency` alongside `energy_factor` or
+    /// `uniform_energy_factor` (the normal HPXML path) still classifies by EF.
     #[test]
-    fn skin_loss_fraction_uses_converted_uef() {
-        // UEF 0.58 → EF = 0.59693. Since 0.59693 < 0.7, skin_loss_fraction should be 0.64.
-        // Without UEF→EF conversion, raw UEF 0.58 would also produce 0.64 (coincidence here),
-        // but UEF 0.70 → EF = 0.70572 ≥ 0.7 → skin_loss_fraction = 0.91.
-        // Without conversion, raw UEF 0.70 would also be ≥ 0.7 → also 0.91 (coincidence).
-        // The meaningful test: UEF 0.7 would be the same either way, but we can test via
-        // skin_loss_fraction with the explicit value.
-        //
-        // Instead test: UEF 0.65 → EF = 0.9066*0.65 + 0.0711 = 0.66039.
-        // 0.66039 < 0.7 → skin_loss_fraction = 0.64.
-        // Without conversion: raw UEF 0.65 < 0.7 → also 0.64 (same).
-        //
-        // Test UEF 0.68 → EF = 0.9066*0.68 + 0.0711 = 0.68759.
-        // 0.68759 < 0.7 → skin_loss_fraction = 0.64.
-        // Without conversion: raw UEF 0.68 < 0.7 → also 0.64 (same).
-        //
-        // Test UEF 0.80 → EF = 0.9066*0.80 + 0.0711 = 0.79638.
-        // 0.79638 < 0.8 → skin_loss_fraction = 0.91.
-        // Without conversion: raw UEF 0.80 ≥ 0.8 → skin_loss_fraction = 0.96. DIFFERENT!
-        //
-        // UEF 0.80 is the clearest differentiator.
-        let cfg = config_with_extras(&[
-            ("uniform_energy_factor", Some(0.80.into())),
-            ("energy_factor", None),
-            ("conversion_efficiency", None),
-        ]);
-        let mut eq = GasWH::new(cfg.clone());
-        eq.init(&cfg, &env(21.0)).unwrap();
+    fn skin_loss_fraction_reads_raw_ef_or_converted_uef_not_conversion_efficiency() {
+        let init_with = |extras: &[(&str, Option<crate::config::ConfigValue>)]| {
+            let cfg = config_with_extras(extras);
+            let mut eq = GasWH::new(cfg.clone());
+            eq.init(&cfg, &env(21.0)).unwrap();
+            eq
+        };
 
-        // With conversion: burner_efficiency_constant = 0.79638 → skin_loss = 0.91
-        // Without conversion: burner_efficiency_constant = 0.80 → skin_loss = 0.96
-        assert_eq!(
-            eq.skin_loss_fraction, 0.91,
-            "UEF 0.80 → EF=0.796 < 0.8 → skin_loss_fraction=0.91, got {}",
-            eq.skin_loss_fraction
-        );
+        // EF 0.59 and 0.67 are the atmospheric-tank range: both classify 0.64
+        // even though conversion_efficiency 0.80 would classify 0.91.
+        for ef in [0.59, 0.67] {
+            let eq = init_with(&[
+                ("energy_factor", Some(ef.into())),
+                ("conversion_efficiency", Some(0.80.into())),
+            ]);
+            assert_eq!(
+                eq.skin_loss_fraction, 0.64,
+                "EF {ef} with conversion_efficiency 0.80 must classify 0.64, got {}",
+                eq.skin_loss_fraction
+            );
+        }
+
+        // A raw UEF converts through EF = 0.9066 * UEF + 0.0711 before the
+        // (0.70, 0.80) cutoffs, even when conversion_efficiency is present.
+        for (uef, expected) in [(0.60, 0.64), (0.72, 0.91), (0.82, 0.96)] {
+            let eq = init_with(&[
+                ("uniform_energy_factor", Some(uef.into())),
+                ("energy_factor", None),
+                ("conversion_efficiency", Some(0.80.into())),
+            ]);
+            assert_eq!(
+                eq.skin_loss_fraction,
+                expected,
+                "UEF {uef} (EF {}) with conversion_efficiency 0.80 must classify {expected}, got {}",
+                super::UEF_TO_EF_GAS_SLOPE * uef + super::UEF_TO_EF_GAS_INTERCEPT,
+                eq.skin_loss_fraction
+            );
+        }
+
+        // The OCHRE bands are EF < 0.70, EF < 0.80, and EF >= 0.80.
+        for (ef, expected) in [(0.69, 0.64), (0.70, 0.91), (0.79, 0.91), (0.80, 0.96)] {
+            let eq = init_with(&[
+                ("energy_factor", Some(ef.into())),
+                ("uniform_energy_factor", None),
+                ("conversion_efficiency", None),
+            ]);
+            assert_eq!(
+                eq.skin_loss_fraction, expected,
+                "EF cutoff {ef} must classify {expected}, got {}",
+                eq.skin_loss_fraction
+            );
+        }
+
+        // Performance adjustment calibrates the burner, not the raw EF/UEF
+        // test-procedure value used for skin-loss classification. Each raw
+        // value is in the 0.91 band while its adjusted burner efficiency is
+        // in the 0.64 band.
+        for (field, value) in [("energy_factor", 0.75), ("uniform_energy_factor", 0.80)] {
+            let eq = init_with(&[
+                ("conversion_efficiency", None),
+                ("energy_factor", None),
+                ("uniform_energy_factor", None),
+                (field, Some(value.into())),
+                ("performance_adjustment", Some(0.80.into())),
+            ]);
+            assert!(
+                eq.burner_efficiency_constant < 0.70,
+                "{field} test setup must put the adjusted burner efficiency below 0.70"
+            );
+            assert_eq!(
+                eq.skin_loss_fraction, 0.91,
+                "{field} skin-loss classification must not use performance_adjustment"
+            );
+        }
+
+        // Raw EF takes precedence when both test-procedure fields are present.
+        let eq = init_with(&[
+            ("energy_factor", Some(0.67.into())),
+            ("uniform_energy_factor", Some(0.82.into())),
+            ("conversion_efficiency", Some(0.80.into())),
+        ]);
+        assert_eq!(eq.skin_loss_fraction, 0.64);
+
+        // The fallback to the burner efficiency applies only when the config
+        // carries neither EF nor UEF.
+        for (ce, expected) in [(0.65, 0.64), (0.75, 0.91), (0.90, 0.96)] {
+            let eq = init_with(&[
+                ("conversion_efficiency", Some(ce.into())),
+                ("energy_factor", None),
+                ("uniform_energy_factor", None),
+            ]);
+            assert_eq!(
+                eq.skin_loss_fraction, expected,
+                "conversion_efficiency {ce} with no EF/UEF must classify {expected}, got {}",
+                eq.skin_loss_fraction
+            );
+        }
+    }
+
+    /// The zone JacketLoss port and the `tk::SKIN_LOSS_W` channel publish the
+    /// signed post-step tank skin loss scaled by the skin-loss fraction. A tank
+    /// hotter than its ambient loses heat to the zone (positive); a tank cooler
+    /// than its ambient draws heat from the zone (negative). Both writers agree
+    /// with `tank.skin_loss_w() * skin_loss_fraction`, and the First-Law split
+    /// `tank.skin_loss_w() == jacket + (1 - f) * tank.skin_loss_w()` holds.
+    #[test]
+    fn jacket_loss_matches_signed_post_step_skin_loss_in_port_and_telemetry() {
+        use hares_types::ThermalCategory;
+
+        let cases = [
+            ("tank hotter than zone", 55.0_f64, 20.0_f64, 1.0_f64),
+            ("tank cooler than zone", 40.0_f64, 60.0_f64, -1.0_f64),
+        ];
+        for (label, tank_c, ambient_c, sign) in cases {
+            // The tank sits at its setpoint, so the thermostat holds the burner
+            // off and the jacket reflects standby conduction alone.
+            let cfg = config_with_extras(&[
+                ("initial_tank_temp_c", Some(tank_c.into())),
+                ("setpoint_c", Some(tank_c.into())),
+                ("skin_loss_fraction", Some(0.5.into())),
+                ("flue_loss_fraction", Some(0.0.into())),
+                ("pilot_power_w", Some(0.0.into())),
+                ("draw_flow_rate_kg_s", Some(0.0.into())),
+                ("max_tank_temp_c", Some(300.0.into())),
+            ]);
+            let e = env(ambient_c);
+            let mut eq = GasWH::new(cfg.clone());
+            eq.init(&cfg, &e).unwrap();
+
+            let mut p = ports();
+            eq.step(&e, Duration::from_secs(60), &mut p).unwrap();
+
+            let tank_skin_loss_w = eq.tank.skin_loss_w();
+            let expected_jacket_w = tank_skin_loss_w * 0.5;
+            assert!(
+                tank_skin_loss_w.signum() == sign,
+                "{label}: tank skin loss must be signed {sign}, got {tank_skin_loss_w}"
+            );
+
+            let jacket_w = p.thermal[0].sensible_for_category(ThermalCategory::JacketLoss);
+            assert!(
+                (jacket_w - expected_jacket_w).abs() < 1e-9,
+                "{label}: JacketLoss port ({jacket_w}) must equal tank skin loss * fraction \
+                 ({expected_jacket_w})"
+            );
+            let telemetry_w = eq.telemetry().get(tk::SKIN_LOSS_W).unwrap();
+            assert!(
+                (telemetry_w - expected_jacket_w).abs() < 1e-9,
+                "{label}: tk::SKIN_LOSS_W ({telemetry_w}) must equal the JacketLoss port \
+                 ({expected_jacket_w})"
+            );
+
+            // First-Law split: the zone share plus the flue-routed remainder
+            // reconstruct the tank's total skin loss.
+            let flue_routed_w = (1.0 - 0.5) * tank_skin_loss_w;
+            assert!(
+                (tank_skin_loss_w - (jacket_w + flue_routed_w)).abs() < 1e-9,
+                "{label}: tank skin loss must split into the zone jacket share and the \
+                 flue-routed remainder"
+            );
+        }
+    }
+
+    /// The zone port suppresses jacket power below 1 mW in either direction,
+    /// while telemetry continues to publish the signed value.
+    #[test]
+    fn jacket_loss_port_threshold_applies_to_both_heat_transfer_directions() {
+        use hares_types::ThermalCategory;
+
+        for (label, ambient_c, should_emit) in [
+            ("positive below threshold", 49.9995, false),
+            ("negative below threshold", 50.0005, false),
+            ("positive above threshold", 49.998, true),
+            ("negative above threshold", 50.002, true),
+        ] {
+            let cfg = config_with_extras(&[
+                ("initial_tank_temp_c", Some(50.0.into())),
+                ("setpoint_c", Some(50.0.into())),
+                ("ua_w_per_k", Some(2.0.into())),
+                ("skin_loss_fraction", Some(0.5.into())),
+                ("pilot_power_w", Some(0.0.into())),
+                ("draw_flow_rate_kg_s", Some(0.0.into())),
+                ("max_tank_temp_c", Some(300.0.into())),
+            ]);
+            let e = env(ambient_c);
+            let mut eq = GasWH::new(cfg.clone());
+            eq.init(&cfg, &e).unwrap();
+
+            let mut p = ports();
+            eq.step(&e, Duration::from_secs(60), &mut p).unwrap();
+
+            let expected_w = eq.tank.skin_loss_w() * 0.5;
+            assert_eq!(
+                expected_w.abs() > 1e-3,
+                should_emit,
+                "{label}: test setup must land on the intended side of the threshold"
+            );
+            assert_eq!(eq.telemetry().get(tk::SKIN_LOSS_W), Some(expected_w));
+            let jacket_w = p.thermal[0].sensible_for_category(ThermalCategory::JacketLoss);
+            if should_emit {
+                assert!(
+                    (jacket_w - expected_w).abs() < 1e-12,
+                    "{label}: expected {expected_w} W, got {jacket_w} W"
+                );
+            } else {
+                assert_eq!(jacket_w, 0.0, "{label}: sub-threshold power must not emit");
+            }
+        }
     }
 
     #[test]

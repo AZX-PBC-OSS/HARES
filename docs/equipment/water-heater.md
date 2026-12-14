@@ -24,8 +24,15 @@ Temperature inversions (upper node < lower node) are corrected via PAV (piecewis
 ### Conduction & End-Cap Losses
 
 - Inter-node vertical conduction: `Q = k * A / dx * dT`
-- Per-node skin loss to ambient: UA distributed proportionally to node volume
-- End-cap correction: top/bottom nodes get additional UA (default 10% of total each)
+- Per-node skin loss to ambient: `ua_w_per_k` is partitioned into a side-wall
+  share and two end-cap shares whose sum is exactly `ua_w_per_k`; the side-wall
+  share is spread across the nodes in proportion to node volume
+- End-cap UA: with `ua_end_cap_w_per_k` unset, the area-weighted cylinder split
+  gives `u_overall = ua_w_per_k / (2*a_top + a_side)` and
+  `ua_end = u_overall*a_top`; with an explicit value it must be non-negative,
+  finite and `2*cap <= ua_w_per_k` or construction fails closed. Both physical
+  end caps attach to the top and bottom nodes, so a single-node tank carries
+  `2*ua_end`
 
 ### Draw Effect on Stratification
 
@@ -79,6 +86,10 @@ Each water heater type carries its own checkpoint version, and
 - Upper element (node 0) + lower element (node n-1)
 - **MasterSlave** mode (default): upper locks out lower while firing
 - **Simultaneous** mode: both can fire concurrently
+- Coarse-step (`dt >= 300 s`) ideal-capacity sizing targets
+  `effective_setpoint_c(env)` for both elements, so demand-response setbacks
+  and `UnavailablePeriods` freeze protection bound it; the tempered draw
+  mixing keeps the raw setpoint
 
 ### Branch-Circuit Adequacy
 
@@ -116,8 +127,11 @@ graph LR
 - Burner input: configurable thermal capacity (default 11 kW)
 - Efficiency: constant AFUE or polynomial `eta(PLR) = c0 + c1*PLR + c2*PLR^2`
 - Flue losses: `flue_loss = gross_heat * flue_loss_fraction` (exits building, default 10%)
-- Tank heat: `gross - flue_loss`; jacket losses are reported separately through
-  `skin_loss_fraction`
+- Tank heat: `gross - flue_loss`; the jacket portion is reported separately as
+  `tank.skin_loss_w() * skin_loss_fraction`, where `skin_loss_fraction` is
+  classified from the raw EF/UEF (OCHRE cutoffs: `< 0.7` gives `0.64`,
+  `< 0.8` gives `0.91`, otherwise `0.96`), falling back to the burner
+  conversion efficiency only when neither is present
 - Standing pilot: opt-in. An unconfigured unit (neither `pilot_power_w` nor
   `ignition_type`) burns no pilot, and electronic-ignition spellings select
   0 W; an explicit `ignition_type = "standing pilot"` (or `"pilot"`) selects
@@ -151,7 +165,9 @@ leaving existing simulations unchanged.
 - **Fuel**: `burner_input_w + active_pilot_power_w` (the pilot is zero while
   the high-limit cutout is tripped)
 - **Electrical**: draft-fan power only, while the burner fires (real + Rule R1 reactive)
-- **Thermal**: `standby_loss * skin_loss_fraction` (jacket portion, not flue)
+- **Thermal**: `tank.skin_loss_w() * skin_loss_fraction` (signed post-step
+  jacket portion, positive out of the tank; the remainder leaves through the
+  off-cycle central-flue draft, not into the zone)
 - **Fluid**: DHW loop
 
 ## Heat Pump Water Heater (HPWH)

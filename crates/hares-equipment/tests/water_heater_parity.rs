@@ -516,13 +516,12 @@ fn tank_temp_never_below_mains_during_draw() {
 //
 // OCHRE WaterHeater.py: skin_loss = UA × (T_tank - T_ambient)
 // With UA=5.0 W/K and ΔT=30 K → expected ~150 W standby loss.
-// We cannot observe the skin loss directly on the thermal port, but we can
-// verify the temperature drop rate
-// is consistent with the expected UA×ΔT.
+// Estimate the loss from the one-step temperature drop and the approximate
+// 50-gal thermal mass.
 //
 // Check: over one 60-second step, ΔT ≈ UA×ΔT_ambient / (m×Cp) = 5.0×30 / 791_900 ≈ 1.9 mK.
-// Single-step forward-Euler integration is exact to machine precision for a
-// linear ODE (no nonlinear draw or switching); 1% tolerance is appropriate.
+// The tolerance below covers the difference between that approximate mass and
+// the model's temperature-dependent water density.
 // ---------------------------------------------------------------------------
 #[test]
 fn standby_loss_ua_magnitude() {
@@ -587,10 +586,10 @@ fn standby_loss_ua_magnitude() {
     let tank_mass_kg = tank_volume_l;
     let actual_loss_w = (tank_temp_c - temp_after) * (tank_mass_kg * 4183.0) / dt_s;
 
-    // Typed storage-heater configs do not expose the tank-model end-cap override.
-    // For a single-node tank the model adds one extra 10% end-cap UA in parallel.
-    let effective_ua_w_per_k = ua_w_per_k * 1.1;
-    let expected_loss_w = effective_ua_w_per_k * (tank_temp_c - ambient_c);
+    // The tank model conserves the configured `ua_w_per_k` exactly: a
+    // single-node tank attaches both physical end caps but carves their UA out
+    // of `ua_w_per_k` rather than adding it on top.
+    let expected_loss_w = ua_w_per_k * (tank_temp_c - ambient_c);
 
     eprintln!(
         "[wh_parity] ua_magnitude: expected UA×ΔT={expected_loss_w:.1} W, \
@@ -598,13 +597,14 @@ fn standby_loss_ua_magnitude() {
          tank after={temp_after:.4}°C"
     );
 
-    // Forward-Euler is exact for a linear ODE, but the thermal-mass estimate
-    // (50 gal × 3.78541 kg/gal × Cp) may differ from the actual tank mass used
-    // internally (default volume, node discretization). 10% tolerance covers this.
-    let tol = expected_loss_w * 0.10;
+    // The thermal-mass estimate (50 gal × 3.78541 kg/gal × Cp) differs
+    // slightly from the temperature-dependent density used internally. A 5%
+    // tolerance covers that approximation while rejecting the removed 10%
+    // single-node end-cap inflation.
+    let tol = expected_loss_w * 0.05;
     assert!(
         (actual_loss_w - expected_loss_w).abs() < tol,
-        "standby loss must match effective UA×ΔT={expected_loss_w:.1} W within 10%; \
+        "standby loss must match effective UA×ΔT={expected_loss_w:.1} W within 5%; \
          actual={actual_loss_w:.1} W"
     );
 }

@@ -13,6 +13,26 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Fixed: storage water heater tank heat loss and gas water heater jacket
+  accounting. `StratifiedTank` now partitions its configured `ua_w_per_k`
+  into the side walls and the two end caps, so the per-node conductances sum
+  to exactly `ua_w_per_k` (previously each end cap added a further 10 percent,
+  over-counting every storage water heater's jacket conductance by 20 percent
+  at two or more nodes); an explicit `ua_end_cap_w_per_k` is validated
+  fail-closed. The gas water heater's `skin_loss_fraction` is classified from
+  the raw EF/UEF (OCHRE's `0.70`/`0.80` cutoffs giving
+  `0.64`/`0.91`/`0.96`) rather than the burner
+  conversion efficiency, its zone jacket heat is the signed post-step
+  `tank.skin_loss_w() * skin_loss_fraction`, and `tk::SKIN_LOSS_W` is
+  published once through the same writer so it can no longer disagree with
+  the `JacketLoss` thermal port. Coarse-step (`dt >= 300 s`) resistance water
+  heater ideal-capacity sizing now targets the effective setpoint, so
+  demand-response setbacks and `UnavailablePeriods` freeze protection apply at
+  coarse timesteps as they already did at fine ones. All twelve `frame_golden`
+  manifests and the CZ4A diagnostics snapshot are re-captured;
+  `CHECKPOINT_VERSION` remains `30` and the movements are recorded in the
+  numeric log under [docs/python.md](docs/python.md).
+
 - Changed: HPXML duct leakage is now charged exactly once. The ASHRAE 152
   duct distribution efficiency path already folds the fan-on infiltration
   interaction into its load factor for both `Percent` and `CFM25` ducts,
