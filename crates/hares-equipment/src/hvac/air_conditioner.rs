@@ -2536,10 +2536,11 @@ impl CoolingCore {
         // entering dry-bulb the solve is the same call `zone_wb_c` already
         // made: the coil path's pre-clamp (`humidity_ratio.max(0.0)`) is
         // absorbed by the solver's own `max(MIN_HUMIDITY_RATIO)` for every
-        // input, including negatives, signed zero, and NaN, and both paths
-        // convert the pressure as `pressure_kpa * 1000.0`. So the guarded
-        // zone wet-bulb stands in for the iterative solve exactly, bit for
-        // bit; any other dry-bulb re-solves.
+        // finite input, including negatives and signed zero (a non-finite
+        // zone wet-bulb fails the guard above), and both paths convert the
+        // pressure as `pressure_kpa * 1000.0`. So the guarded zone wet-bulb
+        // stands in for the iterative solve exactly, bit for bit; any other
+        // dry-bulb re-solves.
         fn coil_entering_wb(
             coil_entering_db_c: f64,
             zone_wb_c: f64,

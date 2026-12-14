@@ -55,10 +55,6 @@ use crate::units::{temperature_c_to_f, temperature_delta_c_to_f, temperature_f_t
 
 use tracing::warn;
 
-#[cfg(test)]
-#[path = "../../../tests/support/tracing_capture.rs"]
-mod tracing_capture;
-
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
@@ -501,7 +497,7 @@ mod tests {
     /// above 104 F, a comparison that NaN does not satisfy.
     #[test]
     fn non_finite_input_keeps_the_clamp_without_a_calibration_warning() {
-        let capture = tracing_capture::WarningCapture::new("outside calibrated range");
+        let capture = crate::tracing_capture::WarningCapture::new("outside calibrated range");
         let result;
         {
             let _guard = tracing::subscriber::set_default(capture.clone());

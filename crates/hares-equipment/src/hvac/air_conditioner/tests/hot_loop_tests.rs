@@ -342,61 +342,61 @@ fn assert_step_matches_golden(
 const DUCTED_FIXED_GOLDEN: [u64; STEP_SNAPSHOT_LEN] = [
     0x0000000000000000,
     0x0000000000000000,
-    0x400743331e1d484a,
+    0x400742cbd3d9edb9,
     0x3ff0000000000000,
-    0x40a4d31265ea597c,
+    0x40a4d30cd8a6bcb9,
     0x4074c1d78bfe7498,
-    0x402c2227eea91749,
-    0x4028260ae213df02,
-    0x3fc17b7ed28ed3d1,
+    0x402c23cb0eba34ae,
+    0x402824b67240a398,
+    0x3fc187b6a92ccdfa,
     0x0000000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
-    0xc0bcfac35ec842b2,
-    0xc0b90701e66e4e6b,
-    0xc094ff7bc4676e40,
-    0x40a76b4d576a280f,
-    0x408e2d54927cf89b,
-    0xc0b7bae46dae6722,
-    0xc094ff7bc4676e40,
-    0xbf419b7ab7e6f32b,
+    0xc0bcfa34dd1b51bc,
+    0xc0b9055cf291e6b7,
+    0xc09503d58d25493c,
+    0x40a76b47ca268b4c,
+    0x408e2d4e1858c1b8,
+    0xc0b7b93f79d1ff6e,
+    0xc09503d58d25493c,
+    0xbf419f20a7976436,
 ];
 
 const DUCTLESS_FIXED_GOLDEN: [u64; STEP_SNAPSHOT_LEN] = [
     0x0000000000000000,
     0x0000000000000000,
-    0x400724c20863a90f,
+    0x400724706b9100ce,
     0x3ff0000000000000,
-    0x40a4d135a8f65a27,
+    0x40a4d1300703d168,
     0x0000000000000000,
-    0x402b962d5000b4c2,
-    0x4027b47d95164b72,
-    0x3fc18f3683e991b9,
+    0x402b97affb341748,
+    0x4027b31a78591398,
+    0x3fc19b752ff6ac4b,
     0x0000000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
-    0xc0be1c904f3331d4,
-    0xc0b84d99bd027267,
-    0xc0973bda48c2fdb4,
-    0x40a4d135a8f65a27,
-    0x40884969451f6931,
-    0xc0b84d99bd027267,
-    0xc0973bda48c2fdb4,
-    0xbf437b6cec5546c2,
+    0xc0be1c1dfa6910b5,
+    0xc0b84c1445ee2990,
+    0xc0974026d1eb9c94,
+    0x40a4d1300703d168,
+    0x40884962b2d9c9a7,
+    0xc0b84c1445ee2990,
+    0xc0974026d1eb9c94,
+    0xbf437f07c0180b43,
 ];
 
 const DUCTED_NEGATIVE_HUMIDITY_GOLDEN: [u64; STEP_SNAPSHOT_LEN] = [
     0x0000000000000000,
     0x0000000000000000,
-    0x4020000000000000,
+    0x4008ea2f9e9148ab,
     0x3ff0000000000000,
-    0x3f7e1c94cff50f26,
+    0x40a452018d2d6924,
     0x4074c1d78bfe7498,
     0x403aa6cc3abefee2,
     0x403aa6cc3abefee2,
@@ -407,12 +407,12 @@ const DUCTED_NEGATIVE_HUMIDITY_GOLDEN: [u64; STEP_SNAPSHOT_LEN] = [
     0x3ff0000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
-    0xc0d56e456e9cd2fc,
-    0xc0d5c14cccccccce,
+    0xc0be5850abfbd00e,
+    0xc0bfa46e24bbb758,
     0x8000000000000000,
-    0x4074c1f5a893448d,
-    0x4067870dff050f6d,
-    0xc0d56e456e9cd2fc,
+    0x40a6ea3c7ead37b7,
+    0x408d96c0eaf5e035,
+    0xc0be5850abfbd00e,
     0x0000000000000000,
     0x0000000000000000,
 ];
@@ -420,9 +420,9 @@ const DUCTED_NEGATIVE_HUMIDITY_GOLDEN: [u64; STEP_SNAPSHOT_LEN] = [
 const DUCTLESS_NEGATIVE_HUMIDITY_GOLDEN: [u64; STEP_SNAPSHOT_LEN] = [
     0x0000000000000000,
     0x0000000000000000,
-    0x4020000000000000,
+    0x40093b51da1a9dfb,
     0x3ff0000000000000,
-    0x3f7e1c94cff50f26,
+    0x40a445d5e1270353,
     0x0000000000000000,
     0x403a000000000000,
     0x403a000000000000,
@@ -433,12 +433,12 @@ const DUCTLESS_NEGATIVE_HUMIDITY_GOLDEN: [u64; STEP_SNAPSHOT_LEN] = [
     0x3ff0000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
-    0xc0d5c14cccccccce,
-    0xc0d5c14cccccccce,
+    0xc0bff8476a5f34a6,
+    0xc0bff8476a5f34a6,
     0x8000000000000000,
-    0x3f7e1c94cff50f26,
-    0x3f6190ac23f99e2e,
-    0xc0d5c14cccccccce,
+    0x40a445d5e1270353,
+    0x4087a6cedc02d939,
+    0xc0bff8476a5f34a6,
     0x0000000000000000,
     0x0000000000000000,
 ];
@@ -446,9 +446,9 @@ const DUCTLESS_NEGATIVE_HUMIDITY_GOLDEN: [u64; STEP_SNAPSHOT_LEN] = [
 const DUCTED_SIGNED_ZERO_HUMIDITY_GOLDEN: [u64; STEP_SNAPSHOT_LEN] = [
     0x0000000000000000,
     0x0000000000000000,
-    0x4020000000000000,
+    0x4008ea2f9e9148ab,
     0x3ff0000000000000,
-    0x3f7e1c94cff50f26,
+    0x40a452018d2d6924,
     0x4074c1d78bfe7498,
     0x403aa6cc3abefee2,
     0x403aa6cc3abefee2,
@@ -459,12 +459,12 @@ const DUCTED_SIGNED_ZERO_HUMIDITY_GOLDEN: [u64; STEP_SNAPSHOT_LEN] = [
     0x3ff0000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
-    0xc0d56e456e9cd2fc,
-    0xc0d5c14cccccccce,
+    0xc0be5850abfbd00e,
+    0xc0bfa46e24bbb758,
     0x8000000000000000,
-    0x4074c1f5a893448d,
-    0x4067870dff050f6d,
-    0xc0d56e456e9cd2fc,
+    0x40a6ea3c7ead37b7,
+    0x408d96c0eaf5e035,
+    0xc0be5850abfbd00e,
     0x0000000000000000,
     0x0000000000000000,
 ];
@@ -472,9 +472,9 @@ const DUCTED_SIGNED_ZERO_HUMIDITY_GOLDEN: [u64; STEP_SNAPSHOT_LEN] = [
 const DUCTLESS_SIGNED_ZERO_HUMIDITY_GOLDEN: [u64; STEP_SNAPSHOT_LEN] = [
     0x0000000000000000,
     0x0000000000000000,
-    0x4020000000000000,
+    0x40093b51da1a9dfb,
     0x3ff0000000000000,
-    0x3f7e1c94cff50f26,
+    0x40a445d5e1270353,
     0x0000000000000000,
     0x403a000000000000,
     0x403a000000000000,
@@ -485,12 +485,12 @@ const DUCTLESS_SIGNED_ZERO_HUMIDITY_GOLDEN: [u64; STEP_SNAPSHOT_LEN] = [
     0x3ff0000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
-    0xc0d5c14cccccccce,
-    0xc0d5c14cccccccce,
+    0xc0bff8476a5f34a6,
+    0xc0bff8476a5f34a6,
     0x8000000000000000,
-    0x3f7e1c94cff50f26,
-    0x3f6190ac23f99e2e,
-    0xc0d5c14cccccccce,
+    0x40a445d5e1270353,
+    0x4087a6cedc02d939,
+    0xc0bff8476a5f34a6,
     0x0000000000000000,
     0x0000000000000000,
 ];
@@ -550,157 +550,157 @@ fn cooling_step_golden_parity_across_fan_heat_and_humidity_edges() {
 const SINGLE_SPEED_GOLDEN: [u64; STEP_SNAPSHOT_LEN] = [
     0x0000000000000000,
     0x0000000000000000,
-    0x400743331e1d484a,
+    0x400742cbd3d9edb9,
     0x3ff0000000000000,
-    0x4094d31265ea597c,
+    0x4094d30cd8a6bcb9,
     0x4064c1d78bfe7498,
-    0x402c2227eea91749,
-    0x4028260ae213df02,
-    0x3fc17b7ed28ed3d1,
+    0x402c23cb0eba34ae,
+    0x402824b67240a398,
+    0x3fc187b6a92ccdfa,
     0x0000000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
-    0xc0acfac35ec842b2,
-    0xc0a90701e66e4e6b,
-    0xc084ff7bc4676e40,
-    0x40976b4d576a280f,
-    0x407e2d54927cf89b,
-    0xc0a7bae46dae6722,
-    0xc084ff7bc4676e40,
-    0xbf319b7ab7e6f32b,
+    0xc0acfa34dd1b51bc,
+    0xc0a9055cf291e6b7,
+    0xc08503d58d25493c,
+    0x40976b47ca268b4c,
+    0x407e2d4e1858c1b8,
+    0xc0a7b93f79d1ff6e,
+    0xc08503d58d25493c,
+    0xbf319f20a7976436,
 ];
 
 const TWO_SPEED_SETPOINT_GOLDEN: [u64; STEP_SNAPSHOT_LEN] = [
     0x0000000000000000,
     0x0000000000000000,
-    0x400743331e1d484a,
+    0x400742cbd3d9edb9,
     0x3ff0000000000000,
-    0x40a4d31265ea597c,
+    0x40a4d30cd8a6bcb9,
     0x4074c1d78bfe7498,
-    0x402c2227eea91749,
-    0x4028260ae213df02,
-    0x3fc17b7ed28ed3d1,
+    0x402c23cb0eba34ae,
+    0x402824b67240a398,
+    0x3fc187b6a92ccdfa,
     0x3ff0000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
-    0xc0bcfac35ec842b2,
-    0xc0b90701e66e4e6b,
-    0xc094ff7bc4676e40,
-    0x40a76b4d576a280f,
-    0x408e2d54927cf89b,
-    0xc0b7bae46dae6722,
-    0xc094ff7bc4676e40,
-    0xbf419b7ab7e6f32b,
+    0xc0bcfa34dd1b51bc,
+    0xc0b9055cf291e6b7,
+    0xc09503d58d25493c,
+    0x40a76b47ca268b4c,
+    0x408e2d4e1858c1b8,
+    0xc0b7b93f79d1ff6e,
+    0xc09503d58d25493c,
+    0xbf419f20a7976436,
 ];
 
 const TWO_SPEED_TIME_GOLDEN: [u64; STEP_SNAPSHOT_LEN] = [
     0x0000000000000000,
     0x0000000000000000,
-    0x400743331e1d484a,
+    0x400742cbd3d9edb9,
     0x3ff0000000000000,
-    0x4094d31265ea597c,
+    0x4094d30cd8a6bcb9,
     0x4064c1d78bfe7498,
-    0x402c2227eea91749,
-    0x4028260ae213df02,
-    0x3fc17b7ed28ed3d1,
+    0x402c23cb0eba34ae,
+    0x402824b67240a398,
+    0x3fc187b6a92ccdfa,
     0x0000000000000000,
     0x3fe70a3d70a3d70a,
     0x3ff0000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
-    0xc0acfac35ec842b2,
-    0xc0a90701e66e4e6b,
-    0xc084ff7bc4676e40,
-    0x40976b4d576a280f,
-    0x407e2d54927cf89b,
-    0xc0a7bae46dae6722,
-    0xc084ff7bc4676e40,
-    0xbf319b7ab7e6f32b,
+    0xc0acfa34dd1b51bc,
+    0xc0a9055cf291e6b7,
+    0xc08503d58d25493c,
+    0x40976b47ca268b4c,
+    0x407e2d4e1858c1b8,
+    0xc0a7b93f79d1ff6e,
+    0xc08503d58d25493c,
+    0xbf319f20a7976436,
 ];
 
 const TWO_SPEED_ALTERNATING_GOLDEN: [u64; STEP_SNAPSHOT_LEN] = [
     0x0000000000000000,
     0x0000000000000000,
-    0x400743331e1d484a,
+    0x400742cbd3d9edb9,
     0x3ff0000000000000,
-    0x40a4d31265ea597c,
+    0x40a4d30cd8a6bcb9,
     0x4074c1d78bfe7498,
-    0x402c2227eea91749,
-    0x4028260ae213df02,
-    0x3fc17b7ed28ed3d1,
+    0x402c23cb0eba34ae,
+    0x402824b67240a398,
+    0x3fc187b6a92ccdfa,
     0x3ff0000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
-    0xc0bcfac35ec842b2,
-    0xc0b90701e66e4e6b,
-    0xc094ff7bc4676e40,
-    0x40a76b4d576a280f,
-    0x408e2d54927cf89b,
-    0xc0b7bae46dae6722,
-    0xc094ff7bc4676e40,
-    0xbf419b7ab7e6f32b,
+    0xc0bcfa34dd1b51bc,
+    0xc0b9055cf291e6b7,
+    0xc09503d58d25493c,
+    0x40a76b47ca268b4c,
+    0x408e2d4e1858c1b8,
+    0xc0b7b93f79d1ff6e,
+    0xc09503d58d25493c,
+    0xbf419f20a7976436,
 ];
 
 const MULTI_SPEED_INTERPOLATED_GOLDEN: [u64; STEP_SNAPSHOT_LEN] = [
     0x0000000000000000,
     0x0000000000000000,
-    0x4006fb79ef88d5e3,
+    0x4006fb8a5ea599f9,
     0x3ff0000000000000,
-    0x409f34d6dfb25df9,
+    0x409f34d92673dd57,
     0x406f22c351fdaee4,
-    0x402ac671a56959d4,
-    0x40270b54cbad2288,
-    0x3fc1ac2854d8812b,
+    0x402ac79c4613f905,
+    0x402709acda580090,
+    0x3fc1b870faed9f33,
     0x0000000000000000,
     0x3fe0000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
-    0xc0b5707afe09e60d,
-    0xc0b170b30dfc5f7a,
-    0xc093e3782a75d028,
-    0x40a18c97a4f909eb,
-    0x40869d77572e0da4,
-    0xc0b0779cf36c7203,
-    0xc093e3782a75d028,
-    0xbf40ad538c71818d,
+    0xc0b5708ca75a89e1,
+    0xc0b16fcfa20d869e,
+    0xc093e74c7f73c2e8,
+    0x40a18c98c859c99a,
+    0x40869d78ab1eed46,
+    0xc0b076b9877d9927,
+    0xc093e74c7f73c2e8,
+    0xbf40b08994f60c46,
 ];
 
 const VARIABLE_IDEAL_RESELECT_MOVES_CAPACITY_GOLDEN: [u64; STEP_SNAPSHOT_LEN] = [
     0x0000000000000000,
     0x0000000000000000,
-    0x400eb4dd13455f6d,
+    0x400eb454bb7bd367,
     0x3ff0000000000000,
-    0x40945a9f99bac52e,
-    0x406ac7cb18bbc0b9,
-    0x402c2227eea91748,
-    0x4028260ae213df02,
-    0x3fc17b7ed28ed3d0,
+    0x40945af9fb7ea4c1,
+    0x406ac84927c25703,
+    0x402c23cb0eba34ae,
+    0x402824b67240a398,
+    0x3fc187b6a92ccdfa,
     0x3ff0000000000000,
-    0x3fe2923fe6bdd7cc,
-    0x3ff0000000000000,
-    0x3ff0000000000000,
+    0x3fe293c492f8113a,
     0x3ff0000000000000,
     0x3ff0000000000000,
-    0xc0b2b1c1a73a21fa,
-    0xc0b02515b45a256c,
-    0xc08b17525d2ed4a0,
-    0x4097b398fcd23d45,
-    0x407f55bd3f6b7df5,
-    0xc0ae9daeb7288ecc,
-    0xc08b17525d2ed4a0,
-    0xbf36b771801b36fe,
+    0x3ff0000000000000,
+    0x3ff0000000000000,
+    0xc0b2b1bdb6c1ed48,
+    0xc0b024522114fa93,
+    0xc08b1d6ef7582b68,
+    0x4097b4032076efa1,
+    0x407f564a69e5502b,
+    0xc0ae9c1fafadcfb6,
+    0xc08b1d6ef7582b68,
+    0xbf36bc9175863939,
 ];
 
 /// Every discrete speed-control mode must stay bit-for-bit on the
@@ -779,9 +779,9 @@ const VARIABLE_IDEAL_RESELECT_PRESERVES_GOLDEN: [u64; STEP_SNAPSHOT_LEN] = [
     0x3ff0000000000000,
     0x408f400000000000,
     0x4064c1d78bfe7498,
-    0x402a1037dd159bcd,
-    0x402642bec19858da,
-    0x3fc1b0867c3f6068,
+    0x402a1163311dcbbf,
+    0x40264109212fdaac,
+    0x3fc1bcd0a24a3e3c,
     0x0000000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
@@ -789,39 +789,39 @@ const VARIABLE_IDEAL_RESELECT_PRESERVES_GOLDEN: [u64; STEP_SNAPSHOT_LEN] = [
     0x3ff0000000000000,
     0x3ff0000000000000,
     0xc0adf3e2874018b6,
-    0xc0a7ad1bc5ed9df4,
-    0xc08e4b90e8498830,
+    0xc0a7abebae71ce51,
+    0xc08e50514638c6bc,
     0x4092383af17fce93,
     0x40781c69c640e58a,
-    0xc0a660fe4d2db6aa,
-    0xc08e4b90e8498830,
-    0xbf39673d31c82534,
+    0xc0a65fce35b1e708,
+    0xc08e50514638c6bc,
+    0xbf396b392625e873,
 ];
 
 const VARIABLE_IDEAL_RESELECT_MOVES_DB_GOLDEN: [u64; STEP_SNAPSHOT_LEN] = [
     0x0000000000000000,
     0x0000000000000000,
-    0x400eeaaff9464986,
+    0x400eea5a79a8cbb1,
     0x3ff0000000000000,
-    0x4080fb288e88d962,
-    0x40693815bf45f193,
-    0x402ccfbb37926966,
-    0x4028b2607da08b86,
-    0x3fc162cefde7b729,
+    0x4086a474b1257a9d,
+    0x4070d03ed55dbae0,
+    0x402cd16217b263a6,
+    0x4028b0f36d5eaa42,
+    0x3fc16efe3b2ded77,
     0x0000000000000000,
-    0x3fb375a9f3f73140,
+    0x3fdbd2eb4b0b7ef8,
     0x3ff0000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
-    0xc09da8fd481741ce,
-    0xc09beaa9abfd8b19,
-    0xc07395595009d39c,
-    0x4087492dfe5a55c7,
-    0x40710d4225e130ed,
-    0xc098c3a6f414cce7,
-    0xc07395595009d39c,
-    0xbf206bd2009ec152,
+    0xc0a3c5f8255448a4,
+    0xc0a29b764a5ed5bc,
+    0xc07a244dad095220,
+    0x408f0c941bd4580d,
+    0x4076bc981dc9b63e,
+    0xc0a0816e6fb31e60,
+    0xc07a244dad095220,
+    0xbf25ebaa94f7255c,
 ];
 
 /// The ideal variable-speed path reselects its bracket from the solver's
@@ -879,7 +879,7 @@ fn variable_speed_ideal_reselection_golden_parity() {
             false,
             26.0,
             None,
-            Some(-2_100.0),
+            Some(-2_800.0),
             &VARIABLE_IDEAL_RESELECT_MOVES_DB_GOLDEN,
         ),
     ];
@@ -906,13 +906,13 @@ fn variable_speed_ideal_reselection_golden_parity() {
     }
 }
 
-/// Non-finite zone inputs keep their exact outcomes: a non-finite zone
-/// temperature (the only input that can make the guarded zone wet-bulb
-/// non-finite) fails with the original wet-bulb error before any solve,
-/// while non-finite humidity and pressure fail or succeed downstream in
-/// `calculate_shr` exactly as before the reuse.
+/// Non-finite zone inputs fail closed at the zone wet-bulb guard before any
+/// coil solve, identically for the fan-heated solve and the zero-fan-heat
+/// reuse.
 #[test]
 fn non_finite_zone_inputs_keep_the_wet_bulb_error_contract() {
+    const GUARD_ERROR: &str =
+        "equipment error: zone ZoneId(1) wet_bulb_c must be finite before HVAC cooling step";
     let run_direct =
         |zero_fan_heat: bool, zone_temp_c: f64, humidity_ratio: f64, pressure_kpa: f64| {
             let cfg = ac_config_with(|typed| {
@@ -929,47 +929,37 @@ fn non_finite_zone_inputs_keep_the_wet_bulb_error_contract() {
             core.calculate_performance(&environment, 15.0)
         };
 
-    // Exercise both the fan-heated solve and the zero-fan-heat reuse. The
-    // latter must preserve the same outcomes without calling the coil
-    // wet-bulb solver at the zone dry-bulb.
+    let non_finite = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
     for zero_fan_heat in [false, true] {
-        for &zone_temp_c in &[f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for &zone_temp_c in &non_finite {
             let err = run_direct(zero_fan_heat, zone_temp_c, 0.010, 101.325)
                 .err()
                 .expect("a non-finite zone temperature must fail the wet-bulb guard");
             assert_eq!(
                 err.to_string(),
-                "equipment error: zone ZoneId(1) wet_bulb_c must be finite before HVAC \
-                 cooling step",
+                GUARD_ERROR,
                 "zero_fan_heat={zero_fan_heat}, zone temperature {zone_temp_c}"
             );
         }
-        // Non-finite humidity clamps to the solver's minimum, so the step
-        // succeeds, except a saturated +inf humidity, which fails the coil
-        // solve. Non-finite pressure fails the coil solve only at +inf (the
-        // -inf and NaN degenerate solves stay finite), never at the wet-bulb
-        // guard. Every outcome below is the always-solve baseline's.
-        assert!(run_direct(zero_fan_heat, 26.0, f64::NAN, 101.325).is_ok());
-        assert!(run_direct(zero_fan_heat, 26.0, f64::NEG_INFINITY, 101.325).is_ok());
-        assert!(run_direct(zero_fan_heat, 26.0, 0.010, f64::NAN).is_ok());
-        assert!(run_direct(zero_fan_heat, 26.0, 0.010, f64::NEG_INFINITY).is_ok());
-        let err = run_direct(zero_fan_heat, 26.0, f64::INFINITY, 101.325)
-            .err()
-            .expect("a saturated +inf humidity must fail the coil solve");
-        assert_eq!(
-            err.to_string(),
-            "equipment error: calculate_shr failed to converge after 50 iterations \
-             (err=NaN)",
-            "zero_fan_heat={zero_fan_heat}, +inf humidity"
-        );
-        let err = run_direct(zero_fan_heat, 26.0, 0.010, f64::INFINITY)
-            .err()
-            .expect("a +inf pressure must fail the coil solve");
-        assert_eq!(
-            err.to_string(),
-            "equipment error: calculate_shr failed to converge after 50 iterations \
-             (err=NaN)",
-            "zero_fan_heat={zero_fan_heat}, +inf pressure"
-        );
+        for &humidity_ratio in &non_finite {
+            let err = run_direct(zero_fan_heat, 26.0, humidity_ratio, 101.325)
+                .err()
+                .expect("a non-finite humidity ratio must fail the wet-bulb guard");
+            assert_eq!(
+                err.to_string(),
+                GUARD_ERROR,
+                "zero_fan_heat={zero_fan_heat}, humidity ratio {humidity_ratio}"
+            );
+        }
+        for &pressure_kpa in &non_finite {
+            let err = run_direct(zero_fan_heat, 26.0, 0.010, pressure_kpa)
+                .err()
+                .expect("a non-finite pressure must fail the wet-bulb guard");
+            assert_eq!(
+                err.to_string(),
+                GUARD_ERROR,
+                "zero_fan_heat={zero_fan_heat}, pressure {pressure_kpa} kPa"
+            );
+        }
     }
 }

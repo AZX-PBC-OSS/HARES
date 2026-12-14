@@ -1597,7 +1597,7 @@ impl HeatPumpHeaterCore {
             self.operating_mode,
             OperatingMode::HeatingHP | OperatingMode::HeatingHPAndER
         );
-        // The inlet wet-bulb is a nested bisection, so compute it at most once
+        // The inlet wet-bulb is an iterative solve, so compute it at most once
         // per step and only when the defrost model actually reads it. The
         // pre-step FSM check and compute_step share this one value; only their
         // DefrostResults differ, because their capacity and runtime inputs do.

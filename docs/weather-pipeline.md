@@ -220,11 +220,11 @@ computed from dry-bulb, dew-point, and pressure:
 ```
 w = (M_v / M_a) × p_ws(T_dp) / (P − p_ws(T_dp))
 ```
-where `p_ws` is ASHRAE saturation pressure (piecewise polynomial, split at 0°C).
+where `p_ws` is ASHRAE saturation pressure (piecewise polynomial, split at 0.01°C).
 
-**Wet-bulb**: bisection solve on [T_dp, T_db]:
-- Convergence: ±0.01°C bracket, ±1e-7 humidity ratio tolerance
-- Inverts `humidity_ratio_from_twb(T_db, T_wb, P)` iteratively
+**Wet-bulb** (safeguarded Newton solve): inverts
+`humidity_ratio_from_twb(T_db, T_wb, P)` on the branch-explicit psychrometer
+equation to 1e-10 C, with no nested dew-point solve.
 
 **Enthalpy** (moist air):
 ```

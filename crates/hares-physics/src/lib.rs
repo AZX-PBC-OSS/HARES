@@ -15,6 +15,7 @@ pub mod natural_ventilation;
 pub mod psychrometrics;
 pub mod pump;
 pub mod pv_sizing;
+pub mod scalar_solver;
 pub mod solar;
 pub mod units;
 pub mod ventilation;
@@ -23,6 +24,10 @@ pub mod zip;
 
 #[cfg(test)]
 pub mod test_utils;
+
+#[cfg(test)]
+#[path = "../../../tests/support/tracing_capture.rs"]
+mod tracing_capture;
 
 pub use constants::*;
 pub use hvac_ratings::*;

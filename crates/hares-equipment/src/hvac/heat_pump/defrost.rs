@@ -163,7 +163,7 @@ impl DefrostConfig {
     /// coefficients configured, below `max_oat_defrost_c`, and with a positive
     /// defrost time fraction. Callers use this predicate to compute the inlet
     /// wet-bulb lazily: when it is `false` the defrost model never reads it, so
-    /// the nested-bisection psychrometrics call would be wasted work.
+    /// the iterative psychrometrics call would be wasted work.
     #[must_use]
     pub fn uses_inlet_wet_bulb(&self, outdoor_db_c: f64) -> bool {
         matches!(self.control, DefrostControl::Timed)
