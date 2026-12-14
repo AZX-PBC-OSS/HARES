@@ -14,6 +14,14 @@ use crate::weather::{WeatherMeta, WeatherTimeSeries};
 
 const MAX_LOCATION_DISTANCE_KM: f64 = 200.0;
 
+/// The `<Overhangs>/<Depth>` sanity bound from `EPvalidator.sch`: 72 ft.
+/// The multiplication matches length parsing, so exactly 72 ft stays at the bound.
+const MAX_OVERHANG_DEPTH_M: f64 = 72.0 * 0.3048;
+
+/// The `<Overhangs>/<DistanceToTopOfWindow>` sanity bound from
+/// `EPvalidator.sch`: 12 ft, converted exactly as the parser converts it.
+const MAX_OVERHANG_TOP_OFFSET_M: f64 = 12.0 * 0.3048;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidationError {
     pub field: String,
@@ -610,7 +618,7 @@ impl FenestrationKind {
     }
 }
 
-/// Validate one window or skylight's U-factor and SHGC.
+/// Validate one window or skylight's U-factor, SHGC, and overhang dimensions.
 ///
 /// U-factor errors on a missing, non-finite, non-positive, or above-ceiling
 /// value; a value in `(ENERGYPLUS_SIMPLE_WINDOW_MAX_U_W_M2_K,
@@ -675,6 +683,34 @@ fn validate_fenestration(report: &mut ValidationReport, kind: FenestrationKind, 
             ));
         }
         Some(_) => {}
+    }
+
+    // Extreme overhang dimensions are representable but implausible, matching
+    // the EPvalidator.sch bounds; warn rather than reject so an unusual but
+    // intentional eave still parses.
+    if let Some(overhang) = win.overhang {
+        if overhang.depth_m() > MAX_OVERHANG_DEPTH_M {
+            report.warnings.push(ValidationWarning::new(
+                "WindowOverhang",
+                format!(
+                    "{fen_type} '{}': <Overhangs>/<Depth> {:.4} m exceeds the 72 ft \
+                     sanity bound {MAX_OVERHANG_DEPTH_M} m",
+                    win.id,
+                    overhang.depth_m()
+                ),
+            ));
+        }
+        if overhang.top_offset_m() > MAX_OVERHANG_TOP_OFFSET_M {
+            report.warnings.push(ValidationWarning::new(
+                "WindowOverhang",
+                format!(
+                    "{fen_type} '{}': <Overhangs>/<DistanceToTopOfWindow> {:.4} m exceeds \
+                     the 12 ft sanity bound {MAX_OVERHANG_TOP_OFFSET_M} m",
+                    win.id,
+                    overhang.top_offset_m()
+                ),
+            ));
+        }
     }
 }
 
@@ -1302,6 +1338,27 @@ mod tests {
         report.errors.iter().any(|e| e.field == field)
     }
 
+    /// One window carrying an overhang with the given dimensions in feet.
+    fn overhang_window_xml(depth_ft: f64, top_ft: f64, bottom_ft: f64) -> String {
+        format!(
+            r#"<Windows>
+             <Window>
+               <SystemIdentifier id="Window1"/>
+               <InteriorAdjacentTo>conditioned space</InteriorAdjacentTo>
+               <ExteriorAdjacentTo>outside</ExteriorAdjacentTo>
+               <Area units="ft2">35</Area>
+               <UFactor units="w/m2-k">2.5</UFactor>
+               <SHGC>0.25</SHGC>
+               <Overhangs>
+                 <Depth>{depth_ft}</Depth>
+                 <DistanceToTopOfWindow>{top_ft}</DistanceToTopOfWindow>
+                 <DistanceToBottomOfWindow>{bottom_ft}</DistanceToBottomOfWindow>
+               </Overhangs>
+             </Window>
+           </Windows>"#
+        )
+    }
+
     /// U = 12 W/(m²·K) is outside the EnergyPlus Simple Window Model Step 1
     /// correlation and must fail domain validation rather than surfacing later
     /// as a negative `r_glass` physics error during dwelling construction.
@@ -1455,6 +1512,62 @@ mod tests {
             shgc_error.message.contains("skylight 'Sky1'"),
             "the SHGC error must name the skylight: {}",
             shgc_error.message
+        );
+    }
+
+    /// Extreme overhang dimensions are representable but implausible, so they
+    /// warn with the `WindowOverhang` field rather than rejecting the parse.
+    #[test]
+    fn extreme_overhang_dimensions_warn_without_rejecting() {
+        // 73 ft depth and 13 ft top offset exceed the EPvalidator.sch 72 ft
+        // and 12 ft bounds; the 20 ft bottom keeps a positive aperture within
+        // the 8 ft ceiling.
+        let xml = fenestration_document(&overhang_window_xml(73.0, 13.0, 20.0));
+        let building = parse_building(&xml).expect("an extreme but representable overhang parses");
+        let report = validate_building_ranges(&building);
+        assert!(
+            !has_field_error(&report, "WindowOverhang"),
+            "extreme overhangs warn, not error: {report:?}"
+        );
+        let overhang_warnings: Vec<&ValidationWarning> = report
+            .warnings
+            .iter()
+            .filter(|w| w.field == "WindowOverhang")
+            .collect();
+        assert_eq!(overhang_warnings.len(), 2, "{overhang_warnings:?}");
+        assert!(
+            overhang_warnings
+                .iter()
+                .any(|w| w.message.contains("Depth")),
+            "one warning names the depth: {overhang_warnings:?}"
+        );
+        assert!(
+            overhang_warnings
+                .iter()
+                .any(|w| w.message.contains("DistanceToTopOfWindow")),
+            "one warning names the top offset: {overhang_warnings:?}"
+        );
+    }
+
+    #[test]
+    fn normal_overhang_dimensions_do_not_warn() {
+        let xml = fenestration_document(&overhang_window_xml(2.0, 1.0, 4.0));
+        let building = parse_building(&xml).expect("a normal overhang parses");
+        let report = validate_building_ranges(&building);
+        assert!(
+            !report.warnings.iter().any(|w| w.field == "WindowOverhang"),
+            "a normal overhang must not warn: {report:?}"
+        );
+    }
+
+    #[test]
+    fn overhang_dimensions_at_sanity_bounds_do_not_warn() {
+        let xml = fenestration_document(&overhang_window_xml(72.0, 12.0, 19.0));
+        let building = parse_building(&xml).expect("an overhang at both sanity bounds parses");
+        let report = validate_building_ranges(&building);
+        assert!(
+            !report.warnings.iter().any(|w| w.field == "WindowOverhang"),
+            "the bounds are exclusive warning thresholds: {report:?}"
         );
     }
 

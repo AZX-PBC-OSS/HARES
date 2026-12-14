@@ -14,6 +14,7 @@ use hares_types::{DstWindow, Warning, normalize_ascii, parse_trimmed_f64};
 
 use hares_physics::check_specific_heat_plausible;
 use hares_physics::infiltration::{NATURAL_TO_50PA_EXPONENT, ach_nat_to_ach50};
+use hares_physics::solar::OverhangGeometry;
 use hares_physics::units as conv;
 
 use super::HpxmlError;
@@ -261,9 +262,18 @@ pub struct Window {
     /// The window's aperture height (m) from its exterior overhang's
     /// declared distances: `<DistanceToBottomOfWindow>` minus
     /// `<DistanceToTopOfWindow>`, converted to metres. `None` when the
-    /// window declares no `<Overhangs>`, or one whose two optional
-    /// distances are both absent (no warning either way).
+    /// window declares no `<Overhangs>`, or a declaration whose distances
+    /// give no usable aperture (both absent, or a zero-depth degenerate
+    /// pair). A positive-depth declaration with both distances absent
+    /// yields no height and a shading-degraded warning.
     pub height_m: Option<f64>,
+    /// The window's exterior overhang geometry, when its `<Overhangs>`
+    /// declares a positive depth and a usable aperture. `None` when there
+    /// is no overhang, the depth is zero (the OS-HPXML "no overhang"
+    /// encoding), or the declaration degrades (a missing or invalid depth,
+    /// a negative top distance, or no distances at all); every degradation
+    /// warns naming the window and the offending field.
+    pub overhang: Option<OverhangGeometry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -494,6 +504,32 @@ impl Building {
         self.zones
             .iter()
             .any(|z| matches!(z.zone_type, ZoneType::Garage))
+    }
+
+    /// The fenestration record a boundary resolves to, by its boundary type
+    /// and id: a `Window` boundary reads `windows`, a `Skylight` reads
+    /// `skylights`, and any other boundary type has no fenestration record.
+    ///
+    /// Windows and skylights share the [`Window`] record (both extend
+    /// HPXML's `WindowInfo` group), so a join that scans both lists by id
+    /// alone can pair a boundary with the wrong record when the two lists
+    /// carry the same id. Dispatching on the boundary type first keeps the
+    /// join exact.
+    #[must_use]
+    pub fn fenestration(&self, boundary_type: &BoundaryType, id: &str) -> Option<&Window> {
+        let records = match boundary_type {
+            BoundaryType::Window => &self.windows,
+            BoundaryType::Skylight => &self.skylights,
+            BoundaryType::Wall
+            | BoundaryType::Roof
+            | BoundaryType::Floor
+            | BoundaryType::Door
+            | BoundaryType::FoundationWall
+            | BoundaryType::RimJoist
+            | BoundaryType::Slab
+            | BoundaryType::Other(_) => return None,
+        };
+        records.iter().find(|window| window.id == id)
     }
 }
 
@@ -1278,8 +1314,13 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
     let mut boundaries = parsed.boundaries;
     let door_attachments = parsed.door_attachments;
     let pitch_absent_ids = parsed.pitch_absent_ids;
-    let windows = parse_windows(details, &mut boundaries, ceiling_height_m)?;
-    let skylights = parse_skylights(details, &mut boundaries)?;
+    let windows = parse_windows(
+        details,
+        &mut boundaries,
+        ceiling_height_m,
+        &mut parse_warnings,
+    )?;
+    let skylights = parse_skylights(details, &mut boundaries, &mut parse_warnings)?;
 
     // Subtract window, skylight, and door areas from their attached boundaries.
     // OCHRE hpxml.py:118-126: ext_walls[wall]["Area"] -= boundary["Area"]
@@ -2048,6 +2089,7 @@ fn parse_windows(
     details: &XmlNode,
     boundaries: &mut Vec<Boundary>,
     ceiling_height_m: f64,
+    warnings: &mut Vec<Warning>,
 ) -> Result<Vec<Window>, HpxmlError> {
     let mut windows = Vec::new();
     let Some(enclosure) = details.child(&ENCLOSURE) else {
@@ -2128,7 +2170,24 @@ fn parse_windows(
             .child(&ATTACHED_TO_WALL)
             .and_then(|n| n.attrs.get("idref").cloned());
 
-        let height_m = parse_overhang_window_height(window, &id, ceiling_height_m)?;
+        let (height_m, overhang) = parse_window_overhang(window, &id, ceiling_height_m, warnings)?;
+
+        // A geometric overhang already shades the window. When the window
+        // also declares an exterior overhang/awning multiplier, applying both
+        // would shade it twice, so reset the multiplier to unobstructed and
+        // report the suppression. Trees, screens, and shutters are not the
+        // same obstruction and compose multiplicatively with the geometry.
+        let (exterior_shading_summer, exterior_shading_winter) = if overhang.is_some() {
+            suppress_geometric_overhang_shading(
+                window,
+                &id,
+                exterior_shading_summer,
+                exterior_shading_winter,
+                warnings,
+            )
+        } else {
+            (exterior_shading_summer, exterior_shading_winter)
+        };
 
         let window_interior = parse_zone_ref(window.child(&INTERIOR_ADJACENT_TO));
         let window_exterior = parse_zone_ref(window.child(&EXTERIOR_ADJACENT_TO))
@@ -2191,6 +2250,7 @@ fn parse_windows(
             exterior_shading_winter,
             attached_to_wall_id,
             height_m,
+            overhang,
         });
 
         boundaries.push(Boundary {
@@ -2225,34 +2285,77 @@ fn parse_windows(
     Ok(windows)
 }
 
-/// Parse a window's aperture height from its exterior overhang's declared
-/// distances: `<DistanceToBottomOfWindow>` minus `<DistanceToTopOfWindow>`,
-/// in metres. `None` when the window declares no `<Overhangs>`, or one whose
-/// two optional distances are both absent (HPXML v4's `Overhangs` requires
-/// only `<Depth>`); neither case warns. An `<Overhangs>` that declares one
-/// distance without the other, names a non-finite one, inverts the pair, or
-/// yields a height taller than the building's ceiling height fails the parse
-/// naming the window and the element.
-fn parse_overhang_window_height(
+/// Parse a window's `<Overhangs>` into its AFN aperture height and its
+/// geometric overhang.
+///
+/// Returns `(height_m, overhang)`. The aperture height feeds the AFN
+/// natural-ventilation model; the geometry feeds solar and longwave
+/// shading. A window with no `<Overhangs>` yields `(None, None)` with no
+/// warning, and so does a zero-depth declaration (the OS-HPXML encoding for
+/// "no overhang") that carries no usable aperture.
+///
+/// The distances keep the fail-closed contract the AFN height depends on:
+/// a present but malformed or non-finite distance, one distance without the
+/// other, an inverted pair, or an aperture taller than the building fails
+/// the parse naming the window and the element. Every non-fatal path that
+/// degrades the geometry to `None` (a missing, malformed, non-finite, or
+/// negative depth, a negative top distance, or a positive depth with no
+/// distances) emits one structured warning naming the window and the
+/// offending field.
+fn parse_window_overhang(
     window: &XmlNode,
     window_id: &str,
     ceiling_height_m: f64,
-) -> Result<Option<f64>, HpxmlError> {
+    warnings: &mut Vec<Warning>,
+) -> Result<(Option<f64>, Option<OverhangGeometry>), HpxmlError> {
     let Some(overhangs) = window.child(&OVERHANGS) else {
-        return Ok(None);
+        return Ok((None, None));
     };
     let top_node = overhangs.child(&DISTANCE_TO_TOP_OF_WINDOW);
     let bottom_node = overhangs.child(&DISTANCE_TO_BOTTOM_OF_WINDOW);
     let top = overhang_distance(top_node, "DistanceToTopOfWindow", window_id)?;
     let bottom = overhang_distance(bottom_node, "DistanceToBottomOfWindow", window_id)?;
+
+    let depth = overhang_depth_m(overhangs.child(&OVERHANG_DEPTH))?;
+    if depth.is_none() {
+        warnings.push(Warning::new(
+            "hpxml",
+            format!(
+                "window '{window_id}': its <Overhangs>/<Depth> is missing, malformed, \
+                 non-finite, or negative; the overhang is ignored"
+            ),
+        ));
+    }
+
+    // A zero-depth overhang shades nothing. An absent pair or the degenerate
+    // 0/0 pair carries no aperture either, so it resolves to no geometry with
+    // no warning, short-circuiting before the positive-height check.
+    if depth == Some(0.0) && matches!((top, bottom), (None, None) | (Some(0.0), Some(0.0))) {
+        return Ok((None, None));
+    }
+
     let (top, bottom) = match (top, bottom) {
         (Some(top), Some(bottom)) => (top, bottom),
-        // Both distances are optional in the schema's Overhangs group, so an
-        // overhang declaring neither is valid input that simply gives no
-        // aperture height. One distance alone gives no height and is a data
-        // error: fail naming the element the declaration lacks.
-        (None, None) => return Ok(None),
+        (None, None) => {
+            // A positive depth with no distances cannot be placed. A depth
+            // that already degraded to `None` already warned, so this path
+            // does not warn a second time.
+            if depth.is_some() {
+                warnings.push(Warning::new(
+                    "hpxml",
+                    format!(
+                        "window '{window_id}': its <Overhangs> declares a positive <Depth> \
+                         but neither <DistanceToTopOfWindow> nor \
+                         <DistanceToBottomOfWindow>; without the window's aperture the \
+                         overhang cannot be placed, so it is ignored"
+                    ),
+                ));
+            }
+            return Ok((None, None));
+        }
         (present, _) => {
+            // One distance alone gives no aperture height: fail naming the
+            // element the declaration lacks.
             let missing = if present.is_some() {
                 "<DistanceToBottomOfWindow>"
             } else {
@@ -2267,20 +2370,8 @@ fn parse_overhang_window_height(
             ));
         }
     };
-    let top_units = top_node.and_then(units_attr);
-    let bottom_units = bottom_node.and_then(units_attr);
-    // The two distances share one measuring stick when their unit
-    // attributes agree (the usual case, and the ResStock/OS-HPXML default
-    // of feet): subtract in the declared unit and convert once, so the
-    // aperture is one converted difference rather than a difference of two
-    // converted values. Mismatched units convert each side.
-    let height_m = if top_units == bottom_units {
-        convert_length_to_m(bottom - top, top_units.as_deref())?
-    } else {
-        let top_m = convert_length_to_m(top, top_units.as_deref())?;
-        let bottom_m = convert_length_to_m(bottom, bottom_units.as_deref())?;
-        bottom_m - top_m
-    };
+
+    let height_m = overhang_height_m(top, bottom, top_node, bottom_node)?;
     if !height_m.is_finite() {
         return Err(HpxmlError::Parse(
             format!(
@@ -2311,13 +2402,175 @@ fn parse_overhang_window_height(
             .into(),
         ));
     }
-    Ok(Some(height_m))
+
+    // A zero-depth overhang keeps the aperture height but has no geometry.
+    if depth == Some(0.0) {
+        return Ok((Some(height_m), None));
+    }
+    // A depth that degraded to `None` already warned and yields no geometry.
+    let Some(depth) = depth else {
+        return Ok((Some(height_m), None));
+    };
+    if top < 0.0 {
+        warnings.push(Warning::new(
+            "hpxml",
+            format!(
+                "window '{window_id}': its <Overhangs>/<DistanceToTopOfWindow> is negative \
+                 ({top}); the overhang geometry is ignored"
+            ),
+        ));
+        return Ok((Some(height_m), None));
+    }
+    let top_offset_m = convert_length_to_m(top, top_node.and_then(units_attr).as_deref())?;
+    match OverhangGeometry::new(depth, top_offset_m, height_m) {
+        Some(overhang) => Ok((Some(height_m), Some(overhang))),
+        None => {
+            // Depth, top offset, and height are each finite and in range here,
+            // so only a non-finite top-plus-height sum can reject the geometry.
+            warnings.push(Warning::new(
+                "hpxml",
+                format!(
+                    "window '{window_id}': its <Overhangs> dimensions do not form a \
+                     representable overhang (depth {depth} m, top offset {top_offset_m} m, \
+                     height {height_m} m); the overhang geometry is ignored"
+                ),
+            ));
+            Ok((Some(height_m), None))
+        }
+    }
+}
+
+/// A skylight's `<Overhangs>`: always no geometry.
+///
+/// A skylight is non-vertical and receives no geometric overhang shading, so
+/// this reads the declaration only to report it. A zero depth is the inert
+/// "no overhang" encoding and needs no warning; any other declaration emits
+/// one structured warning naming the skylight. An unknown `units` attribute
+/// on `<Depth>` still fails the parse, like any other length.
+fn parse_skylight_overhang(
+    skylight: &XmlNode,
+    skylight_id: &str,
+    warnings: &mut Vec<Warning>,
+) -> Result<Option<OverhangGeometry>, HpxmlError> {
+    let Some(overhangs) = skylight.child(&OVERHANGS) else {
+        return Ok(None);
+    };
+    let depth = overhang_depth_m(overhangs.child(&OVERHANG_DEPTH))?;
+    // The distances are ignored for a skylight, but an unknown unit on one
+    // is still bad input and fails closed like every other length.
+    validate_length_unit(overhangs.child(&DISTANCE_TO_TOP_OF_WINDOW))?;
+    validate_length_unit(overhangs.child(&DISTANCE_TO_BOTTOM_OF_WINDOW))?;
+    if depth != Some(0.0) {
+        warnings.push(Warning::new(
+            "hpxml",
+            format!(
+                "skylight '{skylight_id}': its <Overhangs> is ignored; skylights are \
+                 non-vertical and receive no geometric overhang shading"
+            ),
+        ));
+    }
+    Ok(None)
+}
+
+/// The `<Overhangs>/<Depth>` in metres, or `None` when it is absent or
+/// unusable. An unknown `units` attribute fails the parse (the caller cannot
+/// interpret the length); a missing, empty, malformed, non-finite, or
+/// negative value degrades to `None` so the caller can warn and drop the
+/// geometry.
+fn overhang_depth_m(node: Option<&XmlNode>) -> Result<Option<f64>, HpxmlError> {
+    let Some(node) = node else {
+        return Ok(None);
+    };
+    let text = node.text.trim();
+    let units = units_attr(node);
+    let Some(value) = parse_trimmed_f64(text) else {
+        // Validate an explicit unit before discarding the value so an unknown
+        // unit still fails closed on a malformed depth.
+        validate_length_unit(Some(node))?;
+        return Ok(None);
+    };
+    let depth_m = convert_length_to_m(value, units.as_deref())?;
+    if !depth_m.is_finite() || depth_m < 0.0 {
+        return Ok(None);
+    }
+    Ok(Some(depth_m))
+}
+
+/// Reject an unrecognised `units` attribute on a length element. A length the
+/// parser never interprets (a skylight's overhang distances) still fails
+/// closed on an unknown unit, like every other length.
+fn validate_length_unit(node: Option<&XmlNode>) -> Result<(), HpxmlError> {
+    if let Some(unit) = node.and_then(units_attr).as_deref() {
+        convert_length_to_m(0.0, Some(unit))?;
+    }
+    Ok(())
+}
+
+/// The window aperture height in metres from both declared distances. When
+/// the unit attributes agree (the usual case, and the ResStock/OS-HPXML
+/// default of feet) the pair subtracts in the declared unit and converts
+/// once, so the aperture is one converted difference rather than a
+/// difference of two converted values; mismatched units convert each side.
+fn overhang_height_m(
+    top: f64,
+    bottom: f64,
+    top_node: Option<&XmlNode>,
+    bottom_node: Option<&XmlNode>,
+) -> Result<f64, HpxmlError> {
+    let top_units = top_node.and_then(units_attr);
+    let bottom_units = bottom_node.and_then(units_attr);
+    if top_units == bottom_units {
+        convert_length_to_m(bottom - top, top_units.as_deref())
+    } else {
+        let top_m = convert_length_to_m(top, top_units.as_deref())?;
+        let bottom_m = convert_length_to_m(bottom, bottom_units.as_deref())?;
+        Ok(bottom_m - top_m)
+    }
+}
+
+/// Reset a window's exterior overhang/awning shading multiplier when a valid
+/// geometric overhang already shades it.
+///
+/// An `<ExteriorShading>/<Type>` of "external overhangs" or "awnings"
+/// (ASCII case-insensitive, trimmed) describes the same obstruction the
+/// geometry models, so applying both would shade the window twice. The pair
+/// resets to unobstructed with one structured warning; every other type
+/// (trees, screens, shutters, absent, "none") is a different obstruction
+/// that composes multiplicatively and is returned unchanged.
+fn suppress_geometric_overhang_shading(
+    window: &XmlNode,
+    window_id: &str,
+    summer: f64,
+    winter: f64,
+    warnings: &mut Vec<Warning>,
+) -> (f64, f64) {
+    let Some(shading) = window.child(&EXTERIOR_SHADING) else {
+        return (summer, winter);
+    };
+    let Some(type_node) = shading.child(&TYPE) else {
+        return (summer, winter);
+    };
+    let shading_type = normalize_ascii(&type_node.text);
+    if matches!(shading_type.as_str(), "external overhangs" | "awnings") {
+        warnings.push(Warning::new(
+            "hpxml",
+            format!(
+                "window '{window_id}': suppressing <ExteriorShading>/<Type> '{shading_type}' \
+                 because a geometric <Overhangs> already shades the window; applying both \
+                 would double-count the shade"
+            ),
+        ));
+        (1.0, 1.0)
+    } else {
+        (summer, winter)
+    }
 }
 
 /// One window edge's distance below the overhang, in the element's declared
 /// unit (feet when none is stated, as HPXML assumes). A present element whose
 /// text is not a finite number fails the parse naming the window and the
-/// element; an absent element is `None`.
+/// element; an unknown unit also fails before any zero-depth normalization.
+/// An absent element is `None`.
 fn overhang_distance(
     node: Option<&XmlNode>,
     element: &'static str,
@@ -2326,6 +2579,7 @@ fn overhang_distance(
     let Some(node) = node else {
         return Ok(None);
     };
+    validate_length_unit(Some(node))?;
     let text = node.text.trim();
     let Some(value) = parse_trimmed_f64(text) else {
         return Err(HpxmlError::Parse(
@@ -2354,6 +2608,7 @@ fn overhang_distance(
 fn parse_skylights(
     details: &XmlNode,
     boundaries: &mut Vec<Boundary>,
+    warnings: &mut Vec<Warning>,
 ) -> Result<Vec<Window>, HpxmlError> {
     let mut skylights = Vec::new();
     let Some(enclosure) = details.child(&ENCLOSURE) else {
@@ -2466,10 +2721,11 @@ fn parse_skylights(
             // schema's required parent reference, whose area the skylight
             // comes off).
             attached_to_wall_id: attached_to_roof_id,
-            // <Overhangs> sits in the shared WindowInfo group, but only a
-            // <Window>'s aperture height feeds the facade model, so the
-            // parser reads the distances under <Window> alone.
+            // A skylight is non-vertical and receives no geometric overhang
+            // shading, so its <Overhangs> never yields geometry; the parse
+            // reads it only to report it.
             height_m: None,
+            overhang: parse_skylight_overhang(skylight, &id, warnings)?,
         });
 
         // Skylight tilt defaults to 0° (horizontal, roof-mounted).
@@ -5637,7 +5893,7 @@ fn declared_foundation_zone_ids(details: &XmlNode) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        BoundaryType, DstWindow, DuctLocation, DuctType, HpxmlError, ZoneType,
+        BoundaryType, Building, DstWindow, DuctLocation, DuctType, HpxmlError, ZoneType,
         assembly_framing_factor, check_foundation_zone_invariant, parse_building,
         parse_xml_document, read_site_str,
     };
@@ -8221,21 +8477,25 @@ mod tests {
     #[test]
     fn overhang_declaring_no_window_distances_leaves_the_height_unset() {
         // HPXML v4's Overhangs requires only Depth: both window distances
-        // are optional, so a depth-only overhang is valid input that gives
-        // no aperture height. It must neither fail the parse nor warn.
+        // are optional, so a depth-only overhang is valid input. It cannot
+        // shade the window without the aperture, so the geometry degrades to
+        // none with a structured warning naming the missing distance.
         let xml = SAMPLE_XML.replace(
             "<AttachedToWall idref=\"Wall1\"/>\n          </Window>",
             "<Overhangs>\n              <Depth>2.0</Depth>\n            </Overhangs>\n            <AttachedToWall idref=\"Wall1\"/>\n          </Window>",
         );
         let building = parse_building(&xml).expect("a depth-only overhang is valid HPXML");
         assert_eq!(building.windows[0].height_m, None);
+        assert_eq!(building.windows[0].overhang, None);
+        let warnings = overhang_warnings(&building);
+        assert_eq!(
+            warnings.len(),
+            1,
+            "exactly one shading-degraded warning: {warnings:?}"
+        );
         assert!(
-            building
-                .parse_warnings
-                .iter()
-                .all(|warning| !warning.message.to_ascii_lowercase().contains("overhang")),
-            "a depth-only overhang must not warn: {:?}",
-            building.parse_warnings
+            warnings[0].contains("Window1") && warnings[0].contains("DistanceToBottomOfWindow"),
+            "the warning names the window and the missing distance: {warnings:?}"
         );
     }
 
@@ -8340,6 +8600,487 @@ mod tests {
                 && msg.contains("DistanceToTopOfWindow")
                 && msg.contains("ceiling height"),
             "error must name the window, both distance elements and the ceiling bound, got: {msg}"
+        );
+    }
+
+    // ── Overhang geometry, shading dedup, and fenestration lookup tests ──
+
+    /// A minimal window document whose single `<Window>` carries `children`
+    /// verbatim. The document's conditioned volume over floor area gives a
+    /// 2.5 m ceiling.
+    fn overhang_window(children: &str) -> String {
+        xml_with_window(&format!(
+            "<Window>\n                <SystemIdentifier id=\"W1\"/>\n                <Area>10</Area>\n                <UFactor>0.31</UFactor>\n                <SHGC>0.25</SHGC>\n                {children}\n              </Window>"
+        ))
+    }
+
+    /// An `<Overhangs>` block with `children` verbatim.
+    fn overhangs_block(children: &str) -> String {
+        format!("<Overhangs>{children}</Overhangs>")
+    }
+
+    /// An `<ExteriorShading>` block declaring `shading_type` and the given
+    /// summer/winter coefficients.
+    fn exterior_shading_block(shading_type: &str, summer: f64, winter: f64) -> String {
+        format!(
+            "<ExteriorShading><SystemIdentifier id=\"ES1\"/><Type>{shading_type}</Type>\
+             <SummerShadingCoefficient>{summer}</SummerShadingCoefficient>\
+             <WinterShadingCoefficient>{winter}</WinterShadingCoefficient></ExteriorShading>"
+        )
+    }
+
+    /// The parse warnings whose message mentions an overhang, in order.
+    fn overhang_warnings(building: &Building) -> Vec<&str> {
+        building
+            .parse_warnings
+            .iter()
+            .filter(|warning| warning.message.to_ascii_lowercase().contains("overhang"))
+            .map(|warning| warning.message.as_str())
+            .collect()
+    }
+
+    fn collect_xml(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_xml(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "xml") {
+                out.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn positive_overhang_builds_geometry_from_depth_and_aperture() {
+        let xml = overhang_window(&overhangs_block(
+            "<Depth>2.0</Depth><DistanceToTopOfWindow>1.0</DistanceToTopOfWindow>\
+             <DistanceToBottomOfWindow>4.0</DistanceToBottomOfWindow>",
+        ));
+        let building = parse_building(&xml).expect("a valid overhang parses");
+        let window = &building.windows[0];
+        assert_eq!(window.height_m, Some(3.0 * 0.3048));
+        let overhang = window
+            .overhang
+            .expect("a positive overhang with both distances is geometry");
+        assert!((overhang.depth_m() - 2.0 * 0.3048).abs() < 1e-9);
+        assert!((overhang.top_offset_m() - 0.3048).abs() < 1e-9);
+        assert!((overhang.height_m() - 3.0 * 0.3048).abs() < 1e-9);
+        assert!(overhang.sky_dome_factor() > 0.0 && overhang.sky_dome_factor() <= 1.0);
+        assert!(overhang_warnings(&building).is_empty());
+    }
+
+    #[test]
+    fn overhang_depth_parses_feet_metres_and_inches() {
+        let distances = "<DistanceToTopOfWindow>1.0</DistanceToTopOfWindow>\
+                         <DistanceToBottomOfWindow>4.0</DistanceToBottomOfWindow>";
+        let cases = [
+            ("<Depth>2.0</Depth>", 2.0 * 0.3048),
+            ("<Depth units=\"ft\">2.0</Depth>", 2.0 * 0.3048),
+            ("<Depth units=\"m\">2.0</Depth>", 2.0),
+            ("<Depth units=\"in\">24</Depth>", 24.0 * 0.0254),
+        ];
+        for (depth, expected_m) in cases {
+            let xml = overhang_window(&overhangs_block(&format!("{depth}{distances}")));
+            let building = parse_building(&xml).expect("a supported unit parses");
+            let overhang = building.windows[0]
+                .overhang
+                .unwrap_or_else(|| panic!("{depth} must yield geometry"));
+            assert!(
+                (overhang.depth_m() - expected_m).abs() < 1e-9,
+                "{depth}: got {} m, expected {expected_m} m",
+                overhang.depth_m()
+            );
+        }
+    }
+
+    #[test]
+    fn zero_depth_overhang_without_distances_is_ignored() {
+        let xml = overhang_window(&overhangs_block("<Depth>0.0</Depth>"));
+        let building = parse_building(&xml).expect("a zero-depth overhang is valid");
+        assert_eq!(building.windows[0].height_m, None);
+        assert_eq!(building.windows[0].overhang, None);
+        assert!(overhang_warnings(&building).is_empty());
+    }
+
+    #[test]
+    fn zero_depth_overhang_with_degenerate_distances_is_ignored() {
+        let xml = overhang_window(&overhangs_block(
+            "<Depth>0.0</Depth><DistanceToTopOfWindow>0.0</DistanceToTopOfWindow>\
+             <DistanceToBottomOfWindow>0.0</DistanceToBottomOfWindow>",
+        ));
+        let building = parse_building(&xml).expect("a degenerate zero-depth overhang is valid");
+        assert_eq!(building.windows[0].height_m, None);
+        assert_eq!(building.windows[0].overhang, None);
+        assert!(overhang_warnings(&building).is_empty());
+    }
+
+    #[test]
+    fn zero_depth_overhang_keeps_the_aperture_height() {
+        let xml = overhang_window(&overhangs_block(
+            "<Depth>0.0</Depth><DistanceToTopOfWindow>1.0</DistanceToTopOfWindow>\
+             <DistanceToBottomOfWindow>4.0</DistanceToBottomOfWindow>",
+        ));
+        let building = parse_building(&xml).expect("a zero-depth overhang with an aperture parses");
+        assert_eq!(building.windows[0].height_m, Some(3.0 * 0.3048));
+        assert_eq!(building.windows[0].overhang, None);
+        assert!(overhang_warnings(&building).is_empty());
+    }
+
+    #[test]
+    fn zero_depth_overhang_with_invalid_distances_still_fails_closed() {
+        // Zero-depth normalization is only for the inert pairs the contract
+        // names (both absent, or 0/0). A partial, inverted, or above-ceiling
+        // pair is still a data error even at zero depth.
+        let inverted = overhang_window(&overhangs_block(
+            "<Depth>0.0</Depth><DistanceToTopOfWindow>5.0</DistanceToTopOfWindow>\
+             <DistanceToBottomOfWindow>3.0</DistanceToBottomOfWindow>",
+        ));
+        assert!(
+            parse_building(&inverted).is_err(),
+            "an inverted pair must fail even at zero depth"
+        );
+        let partial = overhang_window(&overhangs_block(
+            "<Depth>0.0</Depth><DistanceToTopOfWindow>1.0</DistanceToTopOfWindow>",
+        ));
+        assert!(
+            parse_building(&partial).is_err(),
+            "a one-sided pair must fail even at zero depth"
+        );
+    }
+
+    #[test]
+    fn unusable_depth_degrades_the_overhang_with_a_warning() {
+        let distances = "<DistanceToTopOfWindow>1.0</DistanceToTopOfWindow>\
+                         <DistanceToBottomOfWindow>4.0</DistanceToBottomOfWindow>";
+        let cases = [
+            ("", "missing"),
+            ("<Depth>abc</Depth>", "malformed"),
+            ("<Depth>inf</Depth>", "non-finite"),
+            ("<Depth>-1.0</Depth>", "negative"),
+        ];
+        for (depth, label) in cases {
+            let xml = overhang_window(&overhangs_block(&format!("{depth}{distances}")));
+            let building = parse_building(&xml)
+                .unwrap_or_else(|err| panic!("{label} depth must degrade, not fail: {err}"));
+            assert_eq!(building.windows[0].height_m, Some(3.0 * 0.3048), "{label}");
+            assert_eq!(building.windows[0].overhang, None, "{label}");
+            let warnings = overhang_warnings(&building);
+            assert_eq!(warnings.len(), 1, "{label}: {warnings:?}");
+            assert!(
+                warnings[0].contains("W1") && warnings[0].contains("Depth"),
+                "{label}: {warnings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn negative_top_distance_degrades_the_overhang_with_a_warning() {
+        let xml = overhang_window(&overhangs_block(
+            "<Depth>2.0</Depth><DistanceToTopOfWindow>-1.0</DistanceToTopOfWindow>\
+             <DistanceToBottomOfWindow>4.0</DistanceToBottomOfWindow>",
+        ));
+        let building = parse_building(&xml).expect("a negative top distance degrades, not fails");
+        assert_eq!(building.windows[0].height_m, Some(5.0 * 0.3048));
+        assert_eq!(building.windows[0].overhang, None);
+        let warnings = overhang_warnings(&building);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("W1") && warnings[0].contains("DistanceToTopOfWindow"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn unknown_overhang_units_fail_the_parse() {
+        let cases = [
+            "<Depth units=\"furlongs\">2.0</Depth><DistanceToTopOfWindow>1</DistanceToTopOfWindow>\
+             <DistanceToBottomOfWindow>4</DistanceToBottomOfWindow>",
+            "<Depth>2.0</Depth><DistanceToTopOfWindow units=\"furlongs\">1</DistanceToTopOfWindow>\
+             <DistanceToBottomOfWindow>4</DistanceToBottomOfWindow>",
+            "<Depth>2.0</Depth><DistanceToTopOfWindow>1</DistanceToTopOfWindow>\
+             <DistanceToBottomOfWindow units=\"furlongs\">4</DistanceToBottomOfWindow>",
+            "<Depth units=\"furlongs\">abc</Depth><DistanceToTopOfWindow>1</DistanceToTopOfWindow>\
+             <DistanceToBottomOfWindow>4</DistanceToBottomOfWindow>",
+            "<Depth>0.0</Depth><DistanceToTopOfWindow units=\"furlongs\">0.0</DistanceToTopOfWindow>\
+             <DistanceToBottomOfWindow>0.0</DistanceToBottomOfWindow>",
+            "<Depth>0.0</Depth><DistanceToTopOfWindow>0.0</DistanceToTopOfWindow>\
+             <DistanceToBottomOfWindow units=\"furlongs\">0.0</DistanceToBottomOfWindow>",
+        ];
+        for overhang in cases {
+            let xml = overhang_window(&overhangs_block(overhang));
+            let err = parse_building(&xml).expect_err("an unknown unit must fail the parse");
+            assert!(
+                matches!(err, HpxmlError::UnrecognisedUnit { .. }),
+                "expected UnrecognisedUnit, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn exterior_shading_external_overhangs_is_suppressed_with_geometric_overhang() {
+        let xml = overhang_window(&format!(
+            "{}{}",
+            overhangs_block(
+                "<Depth>2.0</Depth><DistanceToTopOfWindow>1.0</DistanceToTopOfWindow>\
+                 <DistanceToBottomOfWindow>4.0</DistanceToBottomOfWindow>"
+            ),
+            exterior_shading_block("external overhangs", 0.3, 0.4)
+        ));
+        let building = parse_building(&xml).expect("a shaded overhang parses");
+        let window = &building.windows[0];
+        assert!(window.overhang.is_some());
+        assert_eq!(window.exterior_shading_summer, 1.0);
+        assert_eq!(window.exterior_shading_winter, 1.0);
+        let warnings = overhang_warnings(&building);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("W1") && warnings[0].contains("external overhangs"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn exterior_shading_awnings_is_suppressed_case_insensitively() {
+        let xml = overhang_window(&format!(
+            "{}{}",
+            overhangs_block(
+                "<Depth>2.0</Depth><DistanceToTopOfWindow>1.0</DistanceToTopOfWindow>\
+                 <DistanceToBottomOfWindow>4.0</DistanceToBottomOfWindow>"
+            ),
+            exterior_shading_block("  AWNINGS  ", 0.3, 0.4)
+        ));
+        let building = parse_building(&xml).expect("a shaded overhang parses");
+        let window = &building.windows[0];
+        assert_eq!(window.exterior_shading_summer, 1.0);
+        assert_eq!(window.exterior_shading_winter, 1.0);
+        assert_eq!(overhang_warnings(&building).len(), 1);
+    }
+
+    #[test]
+    fn exterior_shading_other_types_compose_with_geometric_overhang() {
+        for shading_type in ["trees", "screens", "shutters", "none"] {
+            let xml = overhang_window(&format!(
+                "{}{}",
+                overhangs_block(
+                    "<Depth>2.0</Depth><DistanceToTopOfWindow>1.0</DistanceToTopOfWindow>\
+                     <DistanceToBottomOfWindow>4.0</DistanceToBottomOfWindow>"
+                ),
+                exterior_shading_block(shading_type, 0.3, 0.4)
+            ));
+            let building = parse_building(&xml).expect("a shaded overhang parses");
+            let window = &building.windows[0];
+            assert_eq!(window.exterior_shading_summer, 0.3, "{shading_type}");
+            assert_eq!(window.exterior_shading_winter, 0.4, "{shading_type}");
+            assert!(overhang_warnings(&building).is_empty(), "{shading_type}");
+        }
+    }
+
+    #[test]
+    fn exterior_shading_is_preserved_when_overhang_geometry_degrades() {
+        // A missing depth degrades the geometry, so the exterior shading is
+        // not the same obstruction and must not be suppressed.
+        let xml = overhang_window(&format!(
+            "{}{}",
+            overhangs_block(
+                "<DistanceToTopOfWindow>1.0</DistanceToTopOfWindow>\
+                 <DistanceToBottomOfWindow>4.0</DistanceToBottomOfWindow>"
+            ),
+            exterior_shading_block("external overhangs", 0.3, 0.4)
+        ));
+        let building = parse_building(&xml).expect("a degraded overhang parses");
+        let window = &building.windows[0];
+        assert_eq!(window.overhang, None);
+        assert_eq!(window.exterior_shading_summer, 0.3);
+        assert_eq!(window.exterior_shading_winter, 0.4);
+        let warnings = overhang_warnings(&building);
+        assert_eq!(warnings.len(), 1, "only the depth warning: {warnings:?}");
+        assert!(warnings[0].contains("Depth"), "{warnings:?}");
+    }
+
+    #[test]
+    fn skylight_overhang_warns_without_suppressing_exterior_shading() {
+        let xml = xml_with_skylight(
+            r#"<Skylight>
+                <SystemIdentifier id="SK1"/>
+                <AttachedToRoof idref="Roof1"/>
+                <Area units="m2">5.0</Area>
+                <UFactor>0.35</UFactor>
+                <SHGC>0.30</SHGC>
+                <Overhangs>
+                    <Depth>2.0</Depth>
+                    <DistanceToTopOfWindow>1.0</DistanceToTopOfWindow>
+                    <DistanceToBottomOfWindow>4.0</DistanceToBottomOfWindow>
+                </Overhangs>
+                <ExteriorShading>
+                    <SystemIdentifier id="ES1"/>
+                    <Type>external overhangs</Type>
+                    <SummerShadingCoefficient>0.3</SummerShadingCoefficient>
+                    <WinterShadingCoefficient>0.4</WinterShadingCoefficient>
+                </ExteriorShading>
+            </Skylight>"#,
+        );
+        let building = parse_building(&xml).expect("a skylight overhang parses");
+        let skylight = &building.skylights[0];
+        assert_eq!(skylight.overhang, None);
+        assert_eq!(skylight.exterior_shading_summer, 0.3);
+        assert_eq!(skylight.exterior_shading_winter, 0.4);
+        let warnings = overhang_warnings(&building);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("SK1") && warnings[0].contains("skylight"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn skylight_with_zero_depth_overhang_is_silent() {
+        let xml = xml_with_skylight(
+            r#"<Skylight>
+                <SystemIdentifier id="SK1"/>
+                <AttachedToRoof idref="Roof1"/>
+                <Area units="m2">5.0</Area>
+                <UFactor>0.35</UFactor>
+                <SHGC>0.30</SHGC>
+                <Overhangs><Depth>0.0</Depth></Overhangs>
+            </Skylight>"#,
+        );
+        let building = parse_building(&xml).expect("a zero-depth skylight overhang parses");
+        assert_eq!(building.skylights[0].overhang, None);
+        assert!(overhang_warnings(&building).is_empty());
+    }
+
+    #[test]
+    fn skylight_with_unknown_overhang_units_fails_the_parse() {
+        let cases = [
+            "<Depth units=\"furlongs\">2.0</Depth>",
+            "<Depth>2.0</Depth><DistanceToTopOfWindow units=\"furlongs\">1.0</DistanceToTopOfWindow>",
+            "<Depth>2.0</Depth><DistanceToBottomOfWindow units=\"furlongs\">4.0</DistanceToBottomOfWindow>",
+        ];
+        for overhang in cases {
+            let xml = xml_with_skylight(&format!(
+                r#"<Skylight>
+                    <SystemIdentifier id="SK1"/>
+                    <AttachedToRoof idref="Roof1"/>
+                    <Area units="m2">5.0</Area>
+                    <UFactor>0.35</UFactor>
+                    <SHGC>0.30</SHGC>
+                    <Overhangs>{overhang}</Overhangs>
+                </Skylight>"#
+            ));
+            let err = parse_building(&xml).expect_err("an unknown unit must fail the parse");
+            assert!(
+                matches!(err, HpxmlError::UnrecognisedUnit { .. }),
+                "expected UnrecognisedUnit, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fenestration_lookup_dispatches_on_boundary_type() {
+        let building = parse_building(SAMPLE_XML).expect("parse should succeed");
+        assert!(
+            building
+                .fenestration(&BoundaryType::Window, "Window1")
+                .is_some()
+        );
+        assert!(
+            building
+                .fenestration(&BoundaryType::Skylight, "Window1")
+                .is_none(),
+            "a window id must not resolve as a skylight"
+        );
+        assert!(
+            building
+                .fenestration(&BoundaryType::Wall, "Window1")
+                .is_none()
+        );
+        assert!(
+            building
+                .fenestration(&BoundaryType::Window, "missing")
+                .is_none()
+        );
+
+        let sky_xml = xml_with_skylight(
+            r#"<Skylight>
+                <SystemIdentifier id="SK1"/>
+                <AttachedToRoof idref="Roof1"/>
+                <Area units="m2">5.0</Area>
+                <UFactor>0.35</UFactor>
+                <SHGC>0.30</SHGC>
+            </Skylight>"#,
+        );
+        let sky = parse_building(&sky_xml).expect("parse should succeed");
+        assert!(sky.fenestration(&BoundaryType::Skylight, "SK1").is_some());
+        assert!(sky.fenestration(&BoundaryType::Window, "SK1").is_none());
+
+        let mut colliding = parse_building(SAMPLE_XML).expect("parse should succeed");
+        let mut same_id_skylight = sky.skylights[0].clone();
+        same_id_skylight.id = "Window1".to_string();
+        colliding.skylights.push(same_id_skylight);
+        assert_eq!(
+            colliding
+                .fenestration(&BoundaryType::Window, "Window1")
+                .map(|window| window.area_m2),
+            Some(colliding.windows[0].area_m2)
+        );
+        assert_eq!(
+            colliding
+                .fenestration(&BoundaryType::Skylight, "Window1")
+                .map(|skylight| skylight.area_m2),
+            Some(5.0)
+        );
+    }
+
+    #[test]
+    fn every_committed_overhang_parses_to_valid_geometry() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut files = Vec::new();
+        for dir in ["tests/fixtures", "data/examples"] {
+            collect_xml(&root.join(dir), &mut files);
+        }
+        files.sort();
+        let mut files_with_overhangs = 0;
+        let mut overhang_blocks = 0;
+        for path in &files {
+            let xml = std::fs::read_to_string(path).expect("fixture reads");
+            if !xml.contains("<Overhangs>") {
+                continue;
+            }
+            files_with_overhangs += 1;
+            let building = parse_building(&xml)
+                .unwrap_or_else(|err| panic!("{} must parse: {err}", path.display()));
+            for window in building.windows.iter().chain(building.skylights.iter()) {
+                if let Some(overhang) = window.overhang {
+                    overhang_blocks += 1;
+                    assert!(overhang.depth_m() > 0.0 && overhang.depth_m().is_finite());
+                    assert!(overhang.height_m() > 0.0 && overhang.height_m().is_finite());
+                    assert!(overhang.top_offset_m() >= 0.0 && overhang.top_offset_m().is_finite());
+                    assert!(overhang.sky_dome_factor() > 0.0 && overhang.sky_dome_factor() <= 1.0);
+                }
+            }
+            let warnings = overhang_warnings(&building);
+            assert!(
+                warnings.is_empty(),
+                "{} parses with overhang warnings: {warnings:?}",
+                path.display()
+            );
+            let report = crate::hpxml::validation::validate_building_ranges(&building);
+            assert!(
+                report.warnings.iter().all(|w| w.field != "WindowOverhang"),
+                "{} validates with overhang warnings",
+                path.display()
+            );
+        }
+        assert!(
+            files_with_overhangs >= 50,
+            "the overhang corpus shrank below the committed 50 files: {files_with_overhangs}"
+        );
+        assert!(
+            overhang_blocks >= 234,
+            "the overhang block count shrank below the committed 234: {overhang_blocks}"
         );
     }
 
