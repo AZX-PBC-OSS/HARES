@@ -12,7 +12,7 @@ fn check_finite(name: &str, value: Option<f64>, min: f64, strict: bool) -> crate
         let valid = v.is_finite() && if strict { v > min } else { v >= min };
         if !valid {
             return Err(HaresError::Equipment(format!(
-                "{name} must be finite and {} {min}",
+                "{name} must be finite and {} {min}, got {v}",
                 if strict { ">" } else { ">=" }
             )));
         }

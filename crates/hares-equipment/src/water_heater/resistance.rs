@@ -491,7 +491,8 @@ impl ResistanceWH {
                 height_m,
                 diameter_m,
                 c.jacket_r_value_m2_k_w,
-            ),
+                super::FactorySkinInsulation::Standard,
+            )?,
             conductivity_w_m_k: DEFAULT_CONDUCTIVITY_W_M_K,
             initial_temp_c: c
                 .initial_tank_temp_c
@@ -2876,6 +2877,62 @@ mod tests {
             loss_with_jacket < loss_no_jacket,
             "jacket insulation must reduce standby skin loss: \
              with_jacket={loss_with_jacket:.4} W must be < no_jacket={loss_no_jacket:.4} W"
+        );
+    }
+
+    /// The configured jacket reaches the resistance tank as the
+    /// OpenStudio-HPXML side-wall conductance: with a fixed geometry and a
+    /// base UA low enough that the high-EF cap does not bind, the resolved
+    /// `ua_w_k` equals the independent side-wall subtraction oracle and the
+    /// per-node conductances sum back to it.
+    #[test]
+    fn jacket_r_value_reaches_the_tank_as_openstudio_side_wall_ua() {
+        let ua_base = 4.0_f64;
+        let volume_m3 = 0.2_f64;
+        let height_m = 1.0_f64;
+        let jacket_r_m2_k_w = hares_physics::units::r_value_ip_to_si(10.0);
+
+        let build = |jacket: Option<f64>| {
+            let mut typed = typed_config();
+            typed.tank_volume_m3 = Some(volume_m3);
+            typed.tank_height_m = Some(height_m);
+            typed.ua_w_per_k = Some(ua_base);
+            typed.jacket_r_value_m2_k_w = jacket;
+            let cfg = config_from_typed(typed);
+            let mut wh = ResistanceWH::new(cfg.clone());
+            wh.init(&cfg, &env(21.0)).unwrap();
+            wh
+        };
+        let resolved_ua = |wh: &ResistanceWH| {
+            wh.resolved_parameters()
+                .iter()
+                .find(|p| p.name == "ua_w_k")
+                .expect("the resistance tank reports ua_w_k")
+                .value
+        };
+
+        let unjacketed = build(None);
+        assert_eq!(resolved_ua(&unjacketed), ua_base);
+
+        let jacketed = build(Some(jacket_r_m2_k_w));
+        let diameter_m = (4.0 * volume_m3 / (std::f64::consts::PI * height_m)).sqrt();
+        let expected = super::super::openstudio_uncapped_side_wall_ua(
+            ua_base,
+            height_m,
+            diameter_m,
+            jacket_r_m2_k_w,
+            super::super::FactorySkinInsulation::Standard.pre_skin_r_m2_k_w(),
+        );
+        let ua = resolved_ua(&jacketed);
+        assert!(
+            (ua - expected).abs() <= 1e-12,
+            "the resistance tank jacket must match the OpenStudio-HPXML side-wall oracle \
+             {expected}, got {ua}"
+        );
+        let sum: f64 = jacketed.tank.ua_per_node().iter().sum();
+        assert!(
+            (sum - ua).abs() <= 1e-12 * ua.abs().max(1.0),
+            "the per-node UAs must sum to the resolved ua_w_k: sum={sum}, ua_w_k={ua}"
         );
     }
 

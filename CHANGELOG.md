@@ -117,6 +117,25 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   `CHECKPOINT_VERSION` remains `30`, no checkpoint schema or version changes,
   and no golden manifest moves.
 
+- Fixed: the storage water heater tank jacket R-value. `apply_jacket_r_value`
+  now applies the exterior blanket to the cylindrical side wall only, in
+  parallel with the unjacketed end caps, fittings, and flue paths, replacing
+  the previous formula that put the blanket in series with the entire tank
+  `1 / ua_w_per_k` (incorrectly wrapping the end caps and the gas central flue
+  loss). The pre-jacket side-wall resistance is the factory foam (2-inch
+  standard, or 1-inch on fuel-fired tanks below EF 0.7, classified from the
+  same raw EF/UEF authority the gas `skin_loss_fraction` uses) plus the
+  interior and exterior surface films. A high-EF tank whose effective
+  whole-tank resistance exceeds that factory skin resistance has its pre-jacket
+  side-wall conductance capped at its area-weighted share, keeping the adjusted
+  UA positive instead of going negative or unphysical.
+  Invalid jacket inputs (non-finite or negative UA or jacket R, or non-finite
+  or non-positive dimensions or derived areas) fail closed naming the
+  offending field and value, and a missing or zero jacket stays a bitwise
+  no-op. `CHECKPOINT_VERSION` remains `30`, no
+  checkpoint schema or version changes, and no golden manifest moves. See
+  [docs/PHYSICS_DECISIONS.md](docs/PHYSICS_DECISIONS.md).
+
 - Changed: HPXML duct leakage is now charged exactly once. The ASHRAE 152
   duct distribution efficiency path already folds the fan-on infiltration
   interaction into its load factor for both `Percent` and `CFM25` ducts,

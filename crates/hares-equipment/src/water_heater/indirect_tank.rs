@@ -288,7 +288,8 @@ impl IndirectTank {
                 height_m,
                 diameter_m,
                 c.jacket_r_value_m2_k_w,
-            ),
+                super::FactorySkinInsulation::Standard,
+            )?,
             conductivity_w_m_k: DEFAULT_CONDUCTIVITY_W_M_K,
             initial_temp_c: c
                 .initial_tank_temp_c
@@ -1460,6 +1461,85 @@ mod tests {
         e.weather.outdoor_temp_c = outdoor_temp_c;
         e.ambient_other_space_c = super::super::siting::test_ambient_air();
         e
+    }
+
+    /// The configured jacket reaches the indirect tank as the
+    /// OpenStudio-HPXML side-wall conductance, and the per-node conductances
+    /// sum back to the resolved `ua_w_k`.
+    #[test]
+    fn jacket_r_value_reaches_the_tank_as_openstudio_side_wall_ua() {
+        let ua_base = 4.0_f64;
+        let volume_m3 = 0.2_f64;
+        let height_m = 1.0_f64;
+        let jacket_r_m2_k_w = hares_physics::units::r_value_ip_to_si(10.0);
+
+        let build = |jacket: Option<f64>| {
+            let cfg = EquipmentConfig::from_typed(
+                "IT Jacket".to_string(),
+                "Indirect Tank".to_string(),
+                crate::IndirectTankConfig {
+                    equipment_id: None,
+                    zone_id: Some(1),
+                    boiler_loop_id: Some(1),
+                    tank_volume_m3: Some(volume_m3),
+                    tank_height_m: Some(height_m),
+                    ua_w_per_k: Some(ua_base),
+                    hx_ua_w_per_k: None,
+                    setpoint_c: Some(52.0),
+                    deadband_c: Some(2.0),
+                    max_tank_temp_c: None,
+                    initial_tank_temp_c: Some(40.0),
+                    tank_nodes: None,
+                    draw_flow_rate_kg_s: Some(0.0),
+                    avg_water_draw_l_per_day: None,
+                    draw_flow_rate_source: None,
+                    mains_temp_c_source: None,
+                    appliance_draw_flow_rate_source: None,
+                    performance_adjustment: None,
+                    zone_type: Some("conditioned".to_string()),
+                    first_hour_rating_m3: None,
+                    jacket_r_value_m2_k_w: jacket,
+                    fixture_delivery_temp_c: None,
+                    hot_draw_temp_c: None,
+                    boiler_loop_flow_rate_kg_s: None,
+                },
+            )
+            .expect("typed config");
+            let mut eq = IndirectTank::new(cfg.clone());
+            eq.init(&cfg, &env(21.0)).expect("init should succeed");
+            eq
+        };
+        let resolved_ua = |eq: &IndirectTank| {
+            eq.resolved_parameters()
+                .iter()
+                .find(|p| p.name == "ua_w_k")
+                .expect("the indirect tank reports ua_w_k")
+                .value
+        };
+
+        let unjacketed = build(None);
+        assert_eq!(resolved_ua(&unjacketed), ua_base);
+
+        let jacketed = build(Some(jacket_r_m2_k_w));
+        let diameter_m = (4.0 * volume_m3 / (std::f64::consts::PI * height_m)).sqrt();
+        let expected = super::super::openstudio_uncapped_side_wall_ua(
+            ua_base,
+            height_m,
+            diameter_m,
+            jacket_r_m2_k_w,
+            super::super::FactorySkinInsulation::Standard.pre_skin_r_m2_k_w(),
+        );
+        let ua = resolved_ua(&jacketed);
+        assert!(
+            (ua - expected).abs() <= 1e-12,
+            "the indirect tank jacket must match the OpenStudio-HPXML side-wall oracle \
+             {expected}, got {ua}"
+        );
+        let sum: f64 = jacketed.tank.ua_per_node().iter().sum();
+        assert!(
+            (sum - ua).abs() <= 1e-12 * ua.abs().max(1.0),
+            "the per-node UAs must sum to the resolved ua_w_k: sum={sum}, ua_w_k={ua}"
+        );
     }
 
     /// An indirect tank in an HPXML location with no modeled zone runs

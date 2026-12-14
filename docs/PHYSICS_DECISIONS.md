@@ -3429,12 +3429,13 @@ main-burner flue share stays in `tk::FLUE_LOSS_W` and the standing pilot's uncap
 `pilot_heat_to_flue_w`, so neither leaks into the jacket.
 
 `ResistanceWH`'s coarse-step (`dt >= 300 s`) ideal-capacity sizing now
-evaluates `effective_setpoint_c(env)` once after `update_control` and passes
-it to both the upper and lower element `ideal_capacity_for_node` calls,
-instead of the raw configured setpoint. Demand-response setbacks and the
-`UnavailablePeriods` `2.0 C` freeze protection therefore bound coarse-step
-heating exactly as the fine-step hysteresis already did, while the tempered
-draw mixing keeps the raw setpoint.
+evaluates `effective_setpoint_c(env)` once after `step` commits the
+ramp-limited setpoint and passes it to both the upper and lower element
+`ideal_capacity_for_node` calls, instead of the raw configured setpoint.
+Demand-response setbacks and the `UnavailablePeriods` `2.0 C` freeze
+protection therefore bound coarse-step heating exactly as the fine-step
+hysteresis already did, and tempered-draw mixing reads that same committed
+setpoint.
 
 Measured direction: the end-cap over-count is gone, so each tank's
 configured conductance to its surroundings is lower, and the corrected gas
@@ -3493,3 +3494,80 @@ Measured direction: a ramped run now advances the setpoint by exactly one
 `6 C`; the owning unit tests and the dwelling-level integration test pin the
 corrected single-step progression, the release ramp, the deadband-crossing
 preview, mid-ramp hysteresis, target reversal, and the checkpoint round-trip.
+
+## The storage tank jacket insulates the side wall only, with a high-EF positivity bound
+
+`apply_jacket_r_value` used to place the exterior blanket in series with the
+whole tank `1 / ua_w_per_k`: `1 / (1 / ua_w_per_k + R_jacket / A_side)`. That
+wrapped the flat end caps, the fittings, and the gas burner's central flue
+path in insulation they do not have, and it silently returned `ua_w_per_k`
+for a non-positive or non-finite jacket. The model is now Bounded Model B',
+the Polly & Burch / OpenStudio-HPXML side-wall subtraction. The blanket
+insulates the cylindrical side wall only, in parallel with the unjacketed end
+caps and everything else:
+
+```text
+radius        = 0.5 * diameter
+A_cap         = pi * radius^2
+A_side        = pi * diameter * height
+A_total       = A_side + 2 * A_cap
+UA_side_cap   = ua_w_per_k * (A_side / A_total)
+UA_side_pre   = min(A_side / R_pre, UA_side_cap)
+UA_unjacketed = ua_w_per_k - UA_side_pre
+UA_side_post  = UA_side_pre / (1 + (UA_side_pre / A_side) * R_jacket)
+ua_adj        = UA_unjacketed + UA_side_post
+```
+
+`R_pre` is the pre-jacket side-wall resistance: the factory foam plus the
+interior and exterior surface films. `FactorySkinInsulation::Standard` is
+2-inch foam (`R_pre = (2 * 5 + 1 / 1.3 + 1 / 52.8)` in IP units, converted
+through `r_value_ip_to_si`), and `ThinFuel` is 1-inch foam for fuel-fired
+storage tanks below the OpenStudio-HPXML `EF < 0.7` threshold. The
+classification follows OpenStudio-HPXML's fuel-tank rule, not vendored
+OCHRE's inverted electric check. `GasWH` resolves `ef_for_skin_loss` once,
+from the raw `energy_factor` or the UEF-converted EF (falling back to the
+burner conversion efficiency only when the config carries neither), and uses
+that single authority for both the jacket's factory-foam class and the gas
+skin-loss fraction, so the two cannot disagree.
+
+The last line is algebraically the OpenStudio-HPXML
+`UA_adj = ua_w_per_k - (R_jacket / (R_pre + R_jacket)) * (A_side / R_pre)`,
+rewritten with `R_side_pre = A_side / UA_side_pre` so that `UA_side_post`
+stays finite as `R_jacket` approaches `f64::MAX` instead of becoming
+`Inf / Inf = NaN`. Whenever `R_eff_tank = A_total / ua_w_per_k <= R_pre` the
+`.min(UA_side_cap)` bound is inactive and the result matches OpenStudio-HPXML
+to within a floating-point rounding step. That covers every gas tank, heat
+pump, indirect tank, and electric tank up to roughly `EF 0.93`.
+
+On modern high-EF electric tanks the bound is deliberately active. When
+`R_eff_tank > R_pre`, raw OpenStudio-HPXML subtraction implies a negative
+unjacketed residual conductance and an unphysical UA: the shipped ResStock
+`tests/fixtures/resstock/2025.1/bldg0000007/home.xml` (30 gal electric,
+`EF 0.97`, `R-6.2`) resolves a pre-jacket `ua_w_per_k` of
+`0.4138463385892128 W/K` with `A_side = 1.2414636683726912 m^2` and
+`A_total = 1.4118072083726911 m^2`, so `R_eff_tank = 3.41 m^2 K/W >
+R_pre = 1.90 m^2 K/W`. Raw subtraction gives
+`0.17536911658560664 W/K` (a `-57.6%` drop, exceeding even the `-24.2%`
+full-tank wrap limit), and at `R-20` it goes negative
+(`-0.010624573449138863 W/K`). HARES caps the pre-jacket side conductance at
+its area-weighted share instead, giving `0.3256111446132093 W/K` at `R-6.2`
+and `0.22898275332020515 W/K` at `R-20`, both strictly positive and below
+`ua_w_per_k`. As the jacket R grows without bound the adjusted UA converges
+smoothly to the unjacketed end-cap conductance `ua_w_per_k * 2 * A_cap /
+A_total = 0.049933199032594446 W/K`, never overflowing or returning NaN. This
+area-weighted cap is a deliberate HARES thermodynamic-consistency bound, not
+a verbatim OpenStudio-HPXML line, and the divergence is intentional for the
+high-EF tanks OpenStudio-HPXML's fixed-foam subtraction cannot represent.
+
+Every invalid boundary (non-finite or negative `ua_w_per_k` or `R_jacket`,
+non-finite or non-positive `height`, `diameter`, or derived area, or a
+non-positive adjusted conductance or one outside
+`[UA_unjacketed, ua_w_per_k]`) fails closed with
+`HaresError::Equipment` naming the offending field and value rather than
+clamping a defective result.
+An absent, zero, or zero-`ua_w_per_k` jacket returns `ua_w_per_k` bit for bit,
+so no-jacket runs keep exact 0-ULP parity and no golden manifest moves. The
+adjustment runs once at construction, before `StratifiedTank` partitions the
+total conductance area-proportionally across the side nodes and both end caps
+with `ua_end_cap_w_per_k: None`, so `sum(ua_per_node) == ua_w_per_k` still
+holds identically.

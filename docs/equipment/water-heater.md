@@ -33,6 +33,19 @@ Temperature inversions (upper node < lower node) are corrected via PAV (piecewis
   finite and `2*cap <= ua_w_per_k` or construction fails closed. Both physical
   end caps attach to the top and bottom nodes, so a single-node tank carries
   `2*ua_end`
+- Exterior side-wall jacket: `jacket_r_value_m2_k_w` (HPXML
+  `<WaterHeaterInsulation><Jacket><JacketRValue>`) insulates the cylindrical
+  side wall only, in parallel with the unjacketed end caps, fittings, and flue
+  paths. The pre-jacket side-wall resistance is the factory foam (2-inch
+  `Standard`, or 1-inch `ThinFuel` on fuel-fired tanks below EF 0.7) plus the
+  interior and exterior surface films. On a tank whose effective whole-tank
+  resistance exceeds that factory skin resistance (modern high-EF electric
+  tanks), the pre-jacket side-wall conductance is capped at its area-weighted
+  share of `ua_w_per_k`, so the adjusted UA stays strictly positive and below
+  `ua_w_per_k` instead of going negative. A non-finite or negative UA or jacket
+  R-value, or a non-finite or non-positive dimension or derived area, fails
+  construction closed naming the offending field and value; a missing or zero
+  jacket leaves `ua_w_per_k` bit for bit unchanged.
 
 ### Draw Effect on Stratification
 
@@ -88,8 +101,8 @@ Each water heater type carries its own checkpoint version, and
 - **Simultaneous** mode: both can fire concurrently
 - Coarse-step (`dt >= 300 s`) ideal-capacity sizing targets
   `effective_setpoint_c(env)` for both elements, so demand-response setbacks
-  and `UnavailablePeriods` freeze protection bound it; the tempered draw
-  mixing keeps the raw setpoint
+  and `UnavailablePeriods` freeze protection bound it; tempered-draw mixing
+  reads the same committed setpoint
 
 ### Setpoint Ramp
 
