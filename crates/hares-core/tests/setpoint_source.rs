@@ -69,6 +69,38 @@ fn schedule_with_appended_column(
     path
 }
 
+/// The same appended schedule with one hourly row changed, so a step that
+/// bypasses ordinary thermostat control must still resolve the new tier.
+fn schedule_with_appended_column_change(
+    dir: &tempfile::TempDir,
+    column: &str,
+    before: f64,
+    after: f64,
+    changed_row: usize,
+) -> std::path::PathBuf {
+    let path = schedule_with_appended_column(dir, column, before);
+    let original = std::fs::read_to_string(&path).expect("the schedule reads");
+    let before = before.to_string();
+    let after = after.to_string();
+    let suffix = format!(",{before}");
+    let mut lines = original.lines();
+    let mut changed = format!("{}\n", lines.next().expect("the schedule has a header"));
+    for (row, line) in lines.filter(|line| !line.is_empty()).enumerate() {
+        let stem = line.strip_suffix(&suffix).expect("the appended value");
+        let value = if row == changed_row { &after } else { &before };
+        changed.push_str(&format!("{stem},{value}\n"));
+    }
+    assert!(
+        changed
+            .lines()
+            .nth(changed_row + 1)
+            .is_some_and(|line| line.ends_with(&format!(",{after}"))),
+        "the changed hourly schedule row carries the new setpoint"
+    );
+    std::fs::write(&path, changed).expect("the varying schedule writes");
+    path
+}
+
 /// The generated-schedule run's config: the ResStock home, no schedule file
 /// (the schedule generated from the defaults' profiles), the home's county
 /// weather, a Friday start, 3 d at 3600 s, no warm-up.
@@ -346,6 +378,101 @@ fn setpoint_column_is_read_in_fahrenheit() {
              got {value}"
         );
     }
+}
+
+/// A utility outage suppresses delivery, not thermostat schedule resolution:
+/// the schedule column still wins over the HPXML tier on the outage step, so
+/// the recorded chain and the unmet-load column use the current band.
+#[test]
+fn an_outage_step_still_resolves_the_schedule_setpoints() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let schedule_path =
+        schedule_with_appended_column_change(&dir, "heating_setpoint", 68.0, 70.0, 1);
+
+    let mut dwelling = dwelling_with_schedule(schedule_path);
+    for _ in 0..4 {
+        dwelling.step().expect("the served step completes");
+    }
+    dwelling.set_grid_voltage(0.0).expect("utility outage");
+    dwelling.step().expect("the outage step completes");
+    dwelling.finish().expect("finish flushes the frame");
+    let batches: Vec<RecordBatch> = dwelling.flushed_batches().to_vec();
+
+    let scheduled = column_cells(&batches, "Scheduled Heating Setpoint (C)");
+    assert_eq!(scheduled.len(), 5, "four served steps and one outage step");
+    let expected: Vec<Option<f64>> = [68.0, 68.0, 68.0, 68.0, 70.0]
+        .into_iter()
+        .map(|value| Some(temperature_f_to_c(value)))
+        .collect();
+    assert_eq!(
+        scheduled, expected,
+        "the outage step must not reuse the preceding step's schedule tier"
+    );
+
+    let indoor = column_cells(&batches, "Temperature - Indoor (C)")[4]
+        .expect("the outage row records its indoor temperature");
+    let cooling = column_cells(&batches, "Scheduled Cooling Setpoint (C)")[4]
+        .expect("the outage row records its cooling tier");
+    let heating = temperature_f_to_c(70.0);
+    let expected_load = (indoor - (cooling + 0.5)).max(0.0) + (indoor - (heating - 0.5)).min(0.0);
+    let load = column_cells(&batches, "Unmet HVAC Load (C)")[4]
+        .expect("the outage row evaluates the current band");
+    assert_eq!(
+        load.to_bits(),
+        expected_load.to_bits(),
+        "the unmet load must use the outage row's 70 F heating tier, not the prior 68 F tier"
+    );
+}
+
+/// A compressor OAT lockout also bypasses the thermostat's ordinary mode
+/// update. The cooling chain and unmet load still resolve the current row.
+#[test]
+fn a_cooling_lockout_step_still_resolves_the_schedule_setpoints() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let schedule_path =
+        schedule_with_appended_column_change(&dir, "cooling_setpoint", 75.0, 77.0, 1);
+
+    let mut dwelling = dwelling_with_schedule(schedule_path);
+    for _ in 0..5 {
+        dwelling.step().expect("the lockout step completes");
+    }
+    assert!(
+        dwelling.equipment().iter().any(|equipment| {
+            equipment.descriptor().name == "ASHP Cooler"
+                && equipment
+                    .telemetry()
+                    .get(hares_types::telemetry_keys::COOLING_OAT_LOCKOUT)
+                    == Some(1.0)
+        }),
+        "the fixture must exercise the compressor OAT-lockout path"
+    );
+    dwelling.finish().expect("finish flushes the frame");
+    let batches: Vec<RecordBatch> = dwelling.flushed_batches().to_vec();
+
+    let scheduled = column_cells(&batches, "Scheduled Cooling Setpoint (C)");
+    assert_eq!(scheduled.len(), 5, "five cooling-lockout steps");
+    let expected: Vec<Option<f64>> = [75.0, 75.0, 75.0, 75.0, 77.0]
+        .into_iter()
+        .map(|value| Some(temperature_f_to_c(value)))
+        .collect();
+    assert_eq!(
+        scheduled, expected,
+        "the lockout step must not reuse the preceding step's cooling tier"
+    );
+
+    let indoor = column_cells(&batches, "Temperature - Indoor (C)")[4]
+        .expect("the lockout row records its indoor temperature");
+    let heating = column_cells(&batches, "Scheduled Heating Setpoint (C)")[4]
+        .expect("the lockout row records its heating tier");
+    let cooling = temperature_f_to_c(77.0);
+    let expected_load = (indoor - (cooling + 0.5)).max(0.0) + (indoor - (heating - 0.5)).min(0.0);
+    let load = column_cells(&batches, "Unmet HVAC Load (C)")[4]
+        .expect("the lockout row evaluates the current band");
+    assert_eq!(
+        load.to_bits(),
+        expected_load.to_bits(),
+        "the unmet load must use the lockout row's 77 F cooling tier, not the prior 75 F tier"
+    );
 }
 
 /// Without a setpoint column the run's setpoints are the HPXML's: the

@@ -670,6 +670,9 @@ impl Equipment for IdealHvac {
                      forced to 0 with the setpoints unchanged"
                 );
             }
+            if let Err(err) = self.thermostat_fsm.resolve_profile_setpoints(env) {
+                self.control_error = Some(err);
+            }
             self.cached_ideal_target = None;
             self.ideal_capacity_w = 0.0;
             self.ideal_capacity_degraded = false;

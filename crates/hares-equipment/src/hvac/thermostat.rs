@@ -844,6 +844,17 @@ impl ThermostatFsm {
         zone_temp: f64,
     ) -> crate::Result<ThermostatMode> {
         self.resolve_profile_setpoints(env)?;
+        self.update_mode_at_current_schedule(env, zone_temp)
+    }
+
+    /// Evaluates the thermostat against the schedule tier already resolved
+    /// for this step. Callers resolving sources themselves use this to avoid
+    /// advancing a stateful source twice.
+    pub(crate) fn update_mode_at_current_schedule(
+        &mut self,
+        env: &EnvironmentState,
+        zone_temp: f64,
+    ) -> crate::Result<ThermostatMode> {
         let setpoints = self.effective_setpoints();
         self.note_cross_tier_deadband(&setpoints);
 
@@ -1737,7 +1748,7 @@ pub(super) mod tests {
         });
         fsm.thermostat = ThermostatConfig::default();
         // Simulate inverted setpoints that bypassed deadband validation
-        // (e.g. through a bug in the dispatch chain as described in T-0156/T-0157).
+        // through a defect in the dispatch chain.
         fsm.runtime_setpoints = Some(RuntimeSetpointOverride {
             heating_c: Some(25.0),
             cooling_c: Some(21.0),

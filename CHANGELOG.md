@@ -26,8 +26,11 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   override wins over the schedule, a valid `0.0 C` override is a real bound,
   the disabled `-999.0`/`+999.0` sentinels switch an axis off, a null
   unserved axis beside a valid one is not partial data, and a non-finite
-  runtime marks the row partial without falling back. The metrics read the
-  exact `"Temperature - Indoor (C)"` zone and apply the config's
+  runtime marks the row partial without falling back. Control shortcuts
+  that suppress delivery still resolve the current schedule row rather than
+  reusing the preceding step's tier, and schedule-based demand response
+  composes its offset only after that current row is resolved. The metrics
+  read the exact `"Temperature - Indoor (C)"` zone and apply the config's
   `setpoint_deadband_c` or its `1.0 C` default; a negative or non-finite
   deadband fails closed, and the rated-capacity gate is gone, so a home that
   cannot meet its band reports the full gap.

@@ -27,9 +27,9 @@ use super::{
     helpers::{
         HvacHelperTelemetryCaches, apply_simple_heating_ideal_capacity_control,
         apply_simple_mode_override_and_dr, apply_simple_mode_override_in_control,
-        outage_forces_off, register_ebm_telemetry_keys, served_zone_ports,
-        simple_heating_setpoint_state, step_equivalent_battery, unavailable_period_forces_off,
-        update_heating_control, write_ebm_telemetry,
+        outage_forces_off, register_ebm_telemetry_keys, resolve_setpoints_for_control_shortcut,
+        served_zone_ports, simple_heating_setpoint_state, step_equivalent_battery,
+        unavailable_period_forces_off, update_heating_control, write_ebm_telemetry,
     },
 };
 use crate::config::{constructor_equipment_id, constructor_zone_id};
@@ -223,6 +223,7 @@ impl Equipment for ElectricBaseboard {
             self.dr_level,
             "Electric Baseboard",
         ) {
+            resolve_setpoints_for_control_shortcut(&mut self.hvac, env);
             self.operating_mode = mode;
             return mode;
         }

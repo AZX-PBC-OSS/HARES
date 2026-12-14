@@ -849,7 +849,7 @@ Maturin builds against the Python in the active virtualenv. Verify with
   `economizer_shoulder_season` 97.75 and 238.25 h, `leap_year_february_900s`
   93.5 and 2.5 h, `weather_wrap_900s` 93.25 and 2.75 h, `der_pv_battery_900s`
   168.0 and 0.0 h, `der_pv_battery_ev_900s` 162.0 and 6.0 h, and
-  `fleet_mixed_offset` 168.0/164.0/168.0 and 0.0/4.0/0.0 h across its three
+  `fleet_mixed_offset` 168.0/165.0/168.0 and 0.0/3.0/0.0 h across its three
   homes and `fleet_same_offset_300s` 44.5833/24.9167/35.5 and
   3.4167/23.0833/12.5 h. Every dwelling manifest's frame product and every
   fleet manifest's `aggregate` and `covered_weight` products gain the
@@ -858,8 +858,16 @@ Maturin builds against the Python in the active virtualenv. Verify with
   `"Scheduled Cooling Setpoint (C)"`, `"Runtime Heating Setpoint (C)"` and
   `"Runtime Cooling Setpoint (C)"` cells, because each axis now binds to its
   own thermostat's setpoint state (the AC override's cooling setpoint)
-  instead of reading all four from one unit's telemetry. The
-  `resstock_2025_fleet` manifest keeps `metrics = []` while its `aggregate`
+  instead of reading all four from one unit's telemetry. Control shortcuts
+  that suppress delivery still resolve the current schedule row rather than
+  reusing the preceding step's tier, and schedule-based demand response
+  composes its offset only after that current row is resolved. In
+  `fleet_mixed_offset`, this moves the `bldg0000004` home from 164.0/4.0 to
+  165.0/3.0 comfort/unmet hours and its
+  aggregate unmet-load cell at row 165 from 0.07003325113402248 to 0.0 C:
+  the weekend cooling schedule rises from 75 to 77 F during the compressor's
+  outdoor-temperature lockout. The `resstock_2025_fleet` manifest keeps
+  `metrics = []` while its `aggregate`
   and `covered_weight` products gain the `"Unmet HVAC Load (C)"` column.
   No physics, energy, power, or health column moves on any manifest.
 

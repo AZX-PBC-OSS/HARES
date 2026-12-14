@@ -256,8 +256,8 @@ impl RowPlan {
         self.local_timestamp
     }
 
-    /// Marks a slot produced. The nullability that reads this arrives with
-    /// the batch builders; the producers write every slot today.
+    /// Marks a slot produced. The batch builders and metrics feed read this
+    /// nullability; a slot no producer writes stays invalid.
     pub fn set_valid(&mut self, slot: usize) {
         mark_validity_bit(&mut self.validity, slot);
     }

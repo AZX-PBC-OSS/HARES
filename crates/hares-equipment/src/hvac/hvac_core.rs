@@ -1307,6 +1307,23 @@ impl HvacEquipment {
         })
     }
 
+    /// Evaluates the thermostat against the schedule row its caller has
+    /// already resolved for this step, without advancing the sources again.
+    pub(crate) fn update_mode_at_current_schedule(
+        &mut self,
+        env: &EnvironmentState,
+    ) -> crate::Result<ThermostatMode> {
+        let zone = self.config.served_zone()?;
+        lookup_zone_temp(env, zone)
+            .and_then(|zone_temp| {
+                self.thermostat_fsm
+                    .update_mode_at_current_schedule(env, zone_temp)
+            })
+            .map_err(|err| {
+                HaresError::Equipment(format!("{:?}: {err}", self.config.equipment_type))
+            })
+    }
+
     pub fn use_ideal_capacity(&self, env: &EnvironmentState) -> bool {
         let variable_speed_mode = matches!(
             self.config.speed_control_mode,

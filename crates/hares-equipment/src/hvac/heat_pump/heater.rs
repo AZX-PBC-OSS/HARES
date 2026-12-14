@@ -26,8 +26,8 @@ use super::super::{
     helpers::{
         HvacHelperTelemetryCaches, cycling_load_fraction, lookup_zone, netted_cycling_duty,
         outage_forces_off, publish_high_side_curve_clamp, register_ebm_telemetry_keys,
-        served_zone_ports, step_equivalent_battery, unavailable_period_forces_off,
-        write_ebm_telemetry,
+        resolve_setpoints_for_control_shortcut, served_zone_ports, step_equivalent_battery,
+        unavailable_period_forces_off, write_ebm_telemetry,
     },
     thermostat::DrSetpoint,
 };
@@ -1463,6 +1463,7 @@ impl HeatPumpHeaterCore {
         if matches!(self.ctrl_mode_override, Some(OperatingMode::Off))
             || self.dr_load_fraction <= 0.0
         {
+            resolve_setpoints_for_control_shortcut(&mut self.hvac, env);
             self.hvac.runtime.last_speed_index = 0;
             self.hvac.runtime.duty_cycle = 0.0;
             self.operating_mode = OperatingMode::Off;
@@ -1471,6 +1472,7 @@ impl HeatPumpHeaterCore {
 
         // ModeOverride can also force specific HP modes.
         if let Some(forced_mode) = self.ctrl_mode_override {
+            resolve_setpoints_for_control_shortcut(&mut self.hvac, env);
             let control = self.forced_control(forced_mode);
             self.hvac.runtime.last_speed_index = control.speed_index;
             self.hvac.runtime.duty_cycle = control.duty_cycle;

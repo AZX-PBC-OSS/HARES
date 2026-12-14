@@ -1,12 +1,6 @@
 // The run metrics are computed only when requested, from one path: a
 // fixed metrics input plan built from the catalogue at freeze, fed per
 // step from the row plan's producer slots.
-//
-// These are the RED tests: they are written against the surface before it
-// exists. At the parent commit the configuration rejects the `metrics`
-// key (unknown key) and the run result's metrics are not an `Option`, so
-// every test here fails at the config parse or does not compile until the
-// row's change lands.
 
 use hares_core::DwellingSettings;
 use hares_input::{DefaultsSource, InputSource, WeatherInput};
@@ -172,10 +166,9 @@ fn metrics_request_does_not_change_the_frame() {
     }
 }
 
-/// The r38 coupling dies here: a run whose first report is a narrow named
-/// selection that lacks the power column builds and runs when no metrics
-/// are requested. At the parent this config is refused at freeze, because
-/// the metrics calculator rode the first recorder unconditionally.
+/// A run whose first report is a narrow named selection that lacks the
+/// power column builds and runs when no metrics are requested: no metrics
+/// calculator rides the recorder in that configuration.
 #[test]
 fn narrow_first_report_builds_and_runs_without_the_metrics_request() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -248,15 +241,10 @@ destination = "memory"
     );
 }
 
-/// `metrics_equal_at_every_verbosity_and_with_no_report`. The same
-/// dwelling, `metrics = true`, at verbosity 0, 4 and 8 and with no report
-/// at all: the four `RunMetrics` are equal. At the parent they are not:
-/// the envelope-component metrics compute only when the recorded schema
-/// carries the verbosity-4 delivered columns and the verbosity-6 envelope
-/// gain columns, and the per-end-use maps and the renewable fraction
-/// collapse at verbosity 0, where no aggregate column is selected. The
-/// fix resolves the metrics' inputs from the producer surface (the row
-/// plan's full declared surface), not from the reports' selected columns.
+/// The same dwelling with `metrics = true`, at verbosity 0, 4 and 8 and
+/// with no report at all, produces four equal `RunMetrics`: the inputs
+/// resolve from the row plan's full declared producer surface, not from
+/// the reports' selected columns.
 #[test]
 fn metrics_equal_at_every_verbosity_and_with_no_report() {
     let engine = SimulationEngine::new();

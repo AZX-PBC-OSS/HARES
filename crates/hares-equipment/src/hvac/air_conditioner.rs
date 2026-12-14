@@ -61,8 +61,8 @@ use super::{
     helpers::{
         HvacHelperTelemetryCaches, cycling_load_fraction, lookup_zone, netted_cycling_duty,
         outage_forces_off, publish_high_side_curve_clamp, register_ebm_telemetry_keys,
-        resolve_served_zone, served_zone_ports, step_equivalent_battery,
-        unavailable_period_forces_off, write_ebm_telemetry,
+        resolve_served_zone, resolve_setpoints_for_control_shortcut, served_zone_ports,
+        step_equivalent_battery, unavailable_period_forces_off, write_ebm_telemetry,
     },
     thermostat::DrSetpoint,
 };
@@ -1485,6 +1485,7 @@ impl CoolingCore {
 
         // Short-circuit: GridEmergency or explicit Off override.
         if self.dr_load_fraction <= 0.0 || self.ctrl_mode_override == Some(OperatingMode::Off) {
+            resolve_setpoints_for_control_shortcut(&mut self.hvac, env);
             self.hvac.runtime.duty_cycle = 0.0;
             self.operating_mode = OperatingMode::Off;
             return OperatingMode::Off;
@@ -1501,6 +1502,7 @@ impl CoolingCore {
                 min_oat_cooling_c = self.min_oat_cooling_c,
                 "Cooling OAT lockout active"
             );
+            resolve_setpoints_for_control_shortcut(&mut self.hvac, env);
             self.hvac.runtime.duty_cycle = 0.0;
             self.operating_mode = OperatingMode::Off;
             self.hvac.update_prev_zone_temp(None);
