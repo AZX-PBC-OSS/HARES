@@ -1739,7 +1739,7 @@ Direction of the delta: no committed golden fixture moves (the pan
 heater exists only on the `Minisplit` variant and no committed golden
 home declares a mini-split heat pump). The reference-corpus parity
 comparison's peak-minute residual for `cz5a_minisplit_gas_wh` measures
-8.88 percent, inside the default 20 percent band with no override: the
+12.56 percent, inside the default 20 percent band with no override: the
 ER-only design-temperature minute now fills its ideal load continuously
 on both sides (OCHRE's 0.15 kW pan draw is already in its reference
 peak, `HVAC.py:1482-1497`), so the earlier full-rated-backup divergence

@@ -1121,7 +1121,7 @@ the references' differing scopes.
   compressor lockout both sides default to (`hpxml.py:947-951`), so the
   window never operates the compressor and the stage table's only vote
   there is the fan's capacity-proportional flow (`staging.rs:466`); the
-  peak residual measures 8.88 %, inside the default 20 % band, because
+  peak residual measures 12.56 %, inside the default 20 % band, because
   both sides now fill the ideal load continuously.
 - **Pinning tests:** `crates/hares-input/tests/hvac_csv_tests.rs`
   (`shipped_multispeed_rows_match_ochre_verbatim` fails when any row

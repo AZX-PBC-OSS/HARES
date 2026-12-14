@@ -427,8 +427,10 @@ TRACE_HEATING_OCHRE_KWH = 47.052
 # Re-captured 2026-12-14 for the single-speed air-source rated-COP fix
 # (HARES converts HSPF through the OpenStudio-HPXML 47 F gross COP
 # regression while OCHRE keeps the seasonal HSPF/3.412141633 conversion):
-# numbers pending live measurement after rebase.
-TRACE_HEATING_HARES_KWH = 31.0806
+# the 48 h heating draw fell 31.0806 to 21.5018 kWh (the OCHRE side is the
+# vendor's own, unmoved at 47.052 kWh; the zone-temperature records held
+# inside their 2 percent bounds).
+TRACE_HEATING_HARES_KWH = 21.5018
 OVERNIGHT_WORST_C = 1.0007
 OVERNIGHT_MEAN_C = 0.4127
 SOLAR_MEAN_RATIO = 0.9885

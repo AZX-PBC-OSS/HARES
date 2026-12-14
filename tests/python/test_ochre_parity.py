@@ -378,7 +378,7 @@ def test_parity(
 #   40.6 C delivery temperature is 8.1 kWh of delivered enthalpy, plus the
 #   tank's standby and the appliances' draws (whose daily volumes follow
 #   OpenStudio-HPXML's cycles rule, not OCHRE's older equations).
-# - HVAC Heating: HARES 24.346 kWh against OCHRE's 30.997 kWh (-21.5%).
+# - HVAC Heating: HARES 23.516 kWh against OCHRE's 30.997 kWh (-24.1%).
 #   HARES resolves the single-speed HSPF to its 47 F gross rated compressor
 #   COP through the OpenStudio-HPXML regression, while OCHRE 0.9.2 keeps the
 #   seasonal HSPF/3.412141633 conversion, so HARES's compressor COP is
@@ -439,18 +439,19 @@ def test_parity(
 # Re-captured 2026-12-14 for the single-speed air-source rated-COP fix (HARES
 # converts HSPF through the OpenStudio-HPXML 47 F gross COP regression while
 # OCHRE 0.9.2 keeps the seasonal HSPF/3.412141633 conversion, and the
-# ideal-mode backup element now fills the exact thermal residual): numbers
-# pending live measurement after rebase.
+# ideal-mode backup element now fills the exact thermal residual): the 24 h
+# heating draw fell 33.4769 to 23.5162 kWh and the total 56.0176 to 46.0570
+# kWh (the OCHRE side and the water heating record are unchanged).
 PARITY_24H_HEATING_OCHRE_KWH = 30.9974
-PARITY_24H_HEATING_HARES_KWH = 24.3456
+PARITY_24H_HEATING_HARES_KWH = 23.5162
 PARITY_24H_WATER_HEATING_OCHRE_KWH = 1.0083
 PARITY_24H_WATER_HEATING_HARES_KWH = 11.5501
 PARITY_24H_TOTAL_OCHRE_KWH = 43.0500
-PARITY_24H_TOTAL_HARES_KWH = 46.8864
+PARITY_24H_TOTAL_HARES_KWH = 46.0570
 
 PARITY_24H_XFAILS: dict[str, str] = {
     "HVAC Heating Electric Power (kW)": (
-        "OCHRE 30.997 kWh against HARES 24.346 kWh over 24 h (-21.5%): HARES "
+        "OCHRE 30.997 kWh against HARES 23.516 kWh over 24 h (-24.1%): HARES "
         "converts the single-speed HSPF to its 47 F gross rated compressor COP "
         "through the OpenStudio-HPXML regression while OCHRE 0.9.2 keeps the "
         "seasonal HSPF/3.412141633 conversion, so HARES's compressor COP is "
@@ -472,7 +473,7 @@ PARITY_24H_XFAILS: dict[str, str] = {
         "adjusted bedroom count"
     ),
     "Total Electric Power (kW)": (
-        "OCHRE 43.050 kWh against HARES 46.886 kWh over 24 h: the sum of the "
+        "OCHRE 43.050 kWh against HARES 46.057 kWh over 24 h: the sum of the "
         "three declared end-use divergences above"
     ),
 }
