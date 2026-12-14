@@ -364,7 +364,7 @@ occupancy = 0.0
     let requested = tempfile::tempdir().expect("temp dir");
     let subscriber = WarningCapture::new("diagnostic:");
     {
-        let guard = tracing::subscriber::set_default(subscriber.clone());
+        let guard = subscriber.install();
         let dwelling = run(true, &requested);
         let columns = dwelling
             .output_column_names()
@@ -386,7 +386,7 @@ occupancy = 0.0
     let plain = tempfile::tempdir().expect("temp dir");
     let subscriber = WarningCapture::new("diagnostic:");
     {
-        let guard = tracing::subscriber::set_default(subscriber.clone());
+        let guard = subscriber.install();
         let dwelling = run(false, &plain);
         let columns = dwelling
             .output_column_names()

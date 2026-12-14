@@ -1,9 +1,9 @@
 //! A minimal `tracing` subscriber that counts events whose formatted message
 //! contains a needle: a test that asserts a warning is emitted through
-//! `tracing` installs it as the thread default for the call under test.
+//! `tracing` installs it as the thread default via [`WarningCapture::install`].
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// Counts the `tracing` events whose message contains `needle`.
 pub struct WarningCapture {
@@ -12,14 +12,30 @@ pub struct WarningCapture {
 }
 
 impl WarningCapture {
-    /// A capture watching for `needle`, wrapped for
-    /// [`tracing::subscriber::set_default`].
+    /// A capture watching for `needle`, wrapped for [`Self::install`].
     #[must_use]
     pub fn new(needle: impl Into<String>) -> Arc<Self> {
         Arc::new(Self {
             needle: needle.into(),
             count: AtomicUsize::new(0),
         })
+    }
+
+    /// Install this capture as the current thread's default `tracing`
+    /// subscriber and rebuild the process-global callsite interest cache.
+    ///
+    /// Keeps a process-wide no-op anchor `Dispatch` alive so `tracing-core`
+    /// leaves its single-dispatcher fast path and checks all active
+    /// dispatchers even when another thread hits an unregistered callsite
+    /// without a subscriber installed.
+    #[must_use]
+    pub fn install(self: &Arc<Self>) -> tracing::subscriber::DefaultGuard {
+        static ANCHOR: OnceLock<tracing::Dispatch> = OnceLock::new();
+        let _ = ANCHOR
+            .get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+        let guard = tracing::subscriber::set_default(Arc::clone(self));
+        tracing::callsite::rebuild_interest_cache();
+        guard
     }
 
     /// The number of matching events seen so far.

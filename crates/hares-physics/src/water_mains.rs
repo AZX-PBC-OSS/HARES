@@ -500,7 +500,7 @@ mod tests {
         let capture = crate::tracing_capture::WarningCapture::new("outside calibrated range");
         let result;
         {
-            let _guard = tracing::subscriber::set_default(capture.clone());
+            let _guard = capture.install();
             result = water_mains_temperature_c(f64::NAN, 25.0, 1, Hemisphere::Northern);
         }
         assert_eq!(

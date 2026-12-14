@@ -3380,7 +3380,7 @@ mod tests {
         let manager;
         let build_count;
         {
-            let _guard = tracing::subscriber::set_default(build_capture.clone());
+            let _guard = build_capture.install();
             manager = hourly_environment(
                 weather,
                 horizon_steps,
@@ -3393,7 +3393,7 @@ mod tests {
         let step_capture = WarningCapture::new(NEEDLE);
         let step_count;
         {
-            let _guard = tracing::subscriber::set_default(step_capture.clone());
+            let _guard = step_capture.install();
             let evaluator = &manager.weather_evaluator;
             let mut per_step = evaluator.clone();
             per_step.forcing = None;

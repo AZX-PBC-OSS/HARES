@@ -24,7 +24,7 @@ pub struct ScalarSample {
 #[non_exhaustive]
 pub enum ScalarSolveError {
     /// The bracket or tolerance is malformed: non-finite or `lo > hi`
-    /// bounds, or a non-positive `x_tol`.
+    /// bounds, or a non-positive or `NaN` `x_tol`.
     InvalidBracket,
     /// An evaluation returned a non-finite residual.
     NonFiniteEvaluation,
@@ -58,21 +58,34 @@ fn bracket_midpoint(lo: f64, hi: f64) -> f64 {
     }
 }
 
+fn smaller_residual_endpoint(lo: f64, f_lo: f64, hi: f64, f_hi: f64) -> f64 {
+    if f_lo.abs() <= f_hi.abs() { lo } else { hi }
+}
+
+/// Maximum consecutive iterations without halving the bracket before forcing
+/// bisection to guarantee geometric progress.
+const MAX_NON_HALVING_ITERS: u32 = 10;
+
 /// Solve `f(x) = 0` on the bracket `[lo, hi]` with a safeguarded Newton
 /// iteration.
 ///
 /// `initial` seeds the first Newton step when it lies strictly inside the
 /// bracket; otherwise the midpoint is used. Each iteration evaluates the
 /// current estimate, narrows the sign-change bracket to the side that still
-/// straddles the root, and then takes a Newton step when it lands strictly
-/// inside the updated bracket, falling back to the midpoint otherwise. The
-/// solve stops when the bracket is narrower than `x_tol` (so the returned
-/// endpoint is within `x_tol` of the root), when the two endpoints become
-/// adjacent floats (returning the endpoint with the smaller residual
-/// magnitude), or on an exact zero. A residual whose iterates stay on one
-/// side of a multiple root never narrows the bracket, so the solve fails
-/// closed with [`ScalarSolveError::IterationLimit`] rather than returning an
-/// out-of-tolerance estimate.
+/// straddles the root, and takes a Newton step when it lands strictly inside
+/// the updated bracket and continues to contract. When a Newton step is
+/// already within `0.5 * x_tol` (or sub-ULP), the kernel takes a certification
+/// step of `0.5 * x_tol` (or one ULP) across the root to enclose it within
+/// `x_tol` in a single extra evaluation on one-sided convex or concave curves.
+/// When a Newton step is unusable, fails to contract, fails a certification
+/// step, or leaves the bracket un-halved across consecutive iterations, the
+/// kernel falls back to bisection with backoff so worst-case progress remains
+/// geometric even on multiple roots or noisy residuals. The solve stops only
+/// on a certified condition: an exact zero, `hi - lo <= x_tol`, or adjacent
+/// representable floats (returning the endpoint with the smaller residual
+/// magnitude). If `max_iter` is too small to certify the bracket, the solve
+/// fails closed with [`ScalarSolveError::IterationLimit`] rather than
+/// returning an uncertified iterate.
 ///
 /// # Errors
 ///
@@ -110,7 +123,7 @@ where
         return Ok(hi);
     }
     // Compare signs directly rather than the product: `f_lo * f_hi` can
-    // overflow to infinity or NaN for large endpoint residuals.
+    // overflow to infinity or underflow to zero for extreme residuals.
     if (f_lo.residual < 0.0) == (f_hi.residual < 0.0) {
         return Err(ScalarSolveError::NoSignChange);
     }
@@ -120,16 +133,24 @@ where
     } else {
         bracket_midpoint(lo, hi)
     };
+    let mut prev_step = f64::INFINITY;
+    let mut prev_prev_step = f64::INFINITY;
+    let mut slow_steps: u32 = 0;
+    let mut last_was_cert_step = false;
+    let mut last_was_forced_bisect = false;
+    let mut stagnations: u32 = 0;
+    let mut bisect_remaining: u32 = 0;
+    let mut ref_width = hi - lo;
+    let mut iters_since_halving: u32 = 0;
 
     for _ in 0..max_iter {
-        // Bracket-width and adjacent-float termination. The endpoint with the
-        // smaller residual magnitude is the better root estimate.
         if hi - lo <= x_tol || hi <= lo.next_up() {
-            return Ok(if f_lo.residual.abs() <= f_hi.residual.abs() {
-                lo
-            } else {
-                hi
-            });
+            return Ok(smaller_residual_endpoint(
+                lo,
+                f_lo.residual,
+                hi,
+                f_hi.residual,
+            ));
         }
 
         let f_x = eval(x);
@@ -139,7 +160,9 @@ where
         if f_x.residual == 0.0 {
             return Ok(x);
         }
-        if (f_x.residual < 0.0) == (f_lo.residual < 0.0) {
+
+        let updated_lo = (f_x.residual < 0.0) == (f_lo.residual < 0.0);
+        if updated_lo {
             lo = x;
             f_lo = f_x;
         } else {
@@ -147,16 +170,119 @@ where
             f_hi = f_x;
         }
 
-        let newton = if f_x.derivative.is_finite() && f_x.derivative != 0.0 {
-            x - f_x.residual / f_x.derivative
+        let width = hi - lo;
+        if width <= x_tol || hi <= lo.next_up() {
+            return Ok(smaller_residual_endpoint(
+                lo,
+                f_lo.residual,
+                hi,
+                f_hi.residual,
+            ));
+        }
+
+        if width <= 0.5 * ref_width {
+            ref_width = width;
+            iters_since_halving = 0;
+            if !last_was_forced_bisect {
+                stagnations = 0;
+            }
+        } else {
+            iters_since_halving += 1;
+        }
+
+        if bisect_remaining > 0 {
+            bisect_remaining -= 1;
+            last_was_cert_step = false;
+            last_was_forced_bisect = true;
+            prev_prev_step = f64::INFINITY;
+            prev_step = f64::INFINITY;
+            slow_steps = 0;
+            x = bracket_midpoint(lo, hi);
+            continue;
+        }
+
+        // A certification step that did not cross the root means the step
+        // estimate was optimistic (for example near a multiple root); force
+        // bisection rather than creeping by half-tolerance increments.
+        if last_was_cert_step {
+            last_was_cert_step = false;
+            last_was_forced_bisect = true;
+            stagnations = stagnations.saturating_add(1);
+            bisect_remaining = 1_u32 << (stagnations + 1).min(4);
+            prev_prev_step = f64::INFINITY;
+            prev_step = f64::INFINITY;
+            slow_steps = 0;
+            x = bracket_midpoint(lo, hi);
+            continue;
+        }
+
+        let step = if f_x.derivative.is_finite() && f_x.derivative != 0.0 {
+            f_x.residual / f_x.derivative
         } else {
             f64::NAN
         };
-        x = if newton.is_finite() && newton > lo && newton < hi {
-            newton
+        let newton = x - step;
+        let abs_step = step.abs();
+        let half_tol = 0.5 * x_tol;
+        let points_inward = step.is_finite() && if updated_lo { step <= 0.0 } else { step >= 0.0 };
+        if abs_step > 0.5 * prev_prev_step {
+            slow_steps += 1;
         } else {
-            bracket_midpoint(lo, hi)
-        };
+            slow_steps = 0;
+        }
+        let stalled = slow_steps >= 3 || iters_since_halving >= MAX_NON_HALVING_ITERS;
+
+        // One-step interior bracket certification: once the Newton step reaches
+        // machine precision (`newton == x`) or stalls while inside `0.5 * x_tol`
+        // (residual noise floor), step `0.5 * x_tol` (at least 1 ULP) across
+        // the root to certify a `<= x_tol` bracket in one evaluation without
+        // stalling on one-sided curves or cutting off a polishing Newton step.
+        if points_inward && (newton == x || (abs_step <= half_tol && stalled)) {
+            let cert_x = if updated_lo {
+                (lo + half_tol).max(lo.next_up())
+            } else {
+                (hi - half_tol).min(hi.next_down())
+            };
+            if cert_x > lo && cert_x < hi {
+                last_was_cert_step = true;
+                last_was_forced_bisect = false;
+                prev_prev_step = prev_step;
+                prev_step = abs_step;
+                x = cert_x;
+            } else {
+                last_was_cert_step = false;
+                last_was_forced_bisect = false;
+                prev_prev_step = f64::INFINITY;
+                prev_step = f64::INFINITY;
+                slow_steps = 0;
+                x = bracket_midpoint(lo, hi);
+            }
+            continue;
+        }
+
+        if !newton.is_finite() || newton <= lo || newton >= hi {
+            last_was_cert_step = false;
+            last_was_forced_bisect = false;
+            prev_prev_step = f64::INFINITY;
+            prev_step = f64::INFINITY;
+            slow_steps = 0;
+            x = bracket_midpoint(lo, hi);
+        } else if stalled {
+            last_was_cert_step = false;
+            last_was_forced_bisect = true;
+            stagnations = stagnations.saturating_add(1);
+            bisect_remaining = 1_u32 << (stagnations + 1).min(4);
+            prev_prev_step = f64::INFINITY;
+            prev_step = f64::INFINITY;
+            slow_steps = 0;
+            x = bracket_midpoint(lo, hi);
+        } else {
+            last_was_cert_step = false;
+            last_was_forced_bisect = false;
+            prev_prev_step = prev_step;
+            prev_step = abs_step;
+            x = newton;
+        }
     }
 
     Err(ScalarSolveError::IterationLimit)
@@ -234,17 +360,24 @@ mod tests {
 
     #[test]
     fn rejects_a_bracket_without_a_sign_change() {
-        // A residual whose endpoints share a sign is not bracketed. The
-        // values are large enough that their product would overflow, so the
-        // sign check must not form the product.
-        let sample = |_: f64| ScalarSample {
-            residual: 1e200,
-            derivative: 1.0,
+        for residual in [1e200, -1e200] {
+            let sample = |_: f64| ScalarSample {
+                residual,
+                derivative: 1.0,
+            };
+            assert_eq!(
+                safeguarded_newton(0.0, 1.0, 0.5, 1e-10, 64, sample),
+                Err(ScalarSolveError::NoSignChange)
+            );
+        }
+        // Opposite-sign residuals whose product underflows to zero must still
+        // be recognized as bracketing a root.
+        let tiny_opposite_signs = |x: f64| ScalarSample {
+            residual: (x - 0.25) * 1e-200,
+            derivative: 1e-200,
         };
-        assert_eq!(
-            safeguarded_newton(0.0, 1.0, 0.5, 1e-10, 64, sample),
-            Err(ScalarSolveError::NoSignChange)
-        );
+        let root = safeguarded_newton(0.0, 1.0, 0.75, 1e-10, 64, tiny_opposite_signs).unwrap();
+        assert!((root - 0.25).abs() <= 1e-10, "got {root}");
     }
 
     #[test]
@@ -361,17 +494,83 @@ mod tests {
     }
 
     #[test]
-    fn slow_convergence_to_a_multiple_root_fails_closed() {
-        // x^5 has a multiple root at 0, so Newton converges linearly and every
-        // iterate stays on the positive side: the bracket's lower endpoint
-        // never moves and its width never reaches x_tol. The solve must fail
-        // closed with an explicit error rather than certify a step as a root
-        // outside the requested tolerance.
-        let result = safeguarded_newton(-1.0, 1.0, 0.0002, 1e-10, 64, |x| ScalarSample {
+    fn multiple_root_recovers_via_stagnation_bisection_and_never_returns_uncertified() {
+        // x^5 has a multiple root at 0 where Newton steps stay on one side and
+        // contract linearly (by 0.8x). Stagnation bisection must shrink the
+        // opposite endpoint so a normal budget certifies the root within x_tol.
+        let sample = |x: f64| ScalarSample {
             residual: x.powi(5),
             derivative: 5.0 * x.powi(4),
-        });
-        assert_eq!(result, Err(ScalarSolveError::IterationLimit));
+        };
+        let root = safeguarded_newton(-1.0, 1.0, 0.0002, 1e-10, 64, sample)
+            .expect("stagnation bisection must certify a bracketed multiple root");
+        assert!(root.abs() <= 1e-10, "expected |root| <= 1e-10, got {root}");
+
+        // Even when |dx| <= 0.5 * x_tol at the seed (2e-10 has |dx| = 4e-11),
+        // the certification step fails to cross 0 and an insufficient budget
+        // must fail closed rather than return an out-of-tolerance iterate.
+        let insufficient = safeguarded_newton(-1.0, 1.0, 2e-10, 1e-10, 5, sample);
+        assert_eq!(insufficient, Err(ScalarSolveError::IterationLimit));
+    }
+
+    #[test]
+    fn one_sided_ulp_creep_at_residual_noise_floor_certifies_and_terminates() {
+        // Models a monotone curve whose residual hits a tiny rounding floor
+        // just below zero while its analytic derivative keeps pushing Newton
+        // forward by a few ULPs without crossing the root. Both the one-step
+        // certification (at 1e-10) and stagnation bisection (at MIN_POSITIVE)
+        // must converge within max_iter = 64.
+        let expected = 1.0_f64;
+        let sample = |x: f64| {
+            let raw = x - expected;
+            // Artificially hold a tiny negative floor for 50 ULPs below the root
+            // so naive safeguarded Newton creeps a few ULPs per iteration.
+            let residual = if raw < 0.0 && raw > -1e-13 {
+                -5e-15
+            } else {
+                raw
+            };
+            ScalarSample {
+                residual,
+                derivative: 1.0,
+            }
+        };
+
+        let evals = std::cell::Cell::new(0_u32);
+        let root_tol = safeguarded_newton(0.0, 10.0, expected - 5e-14, 1e-10, 64, |x| {
+            evals.set(evals.get() + 1);
+            sample(x)
+        })
+        .expect("one-step certification must terminate on noise-floor creep");
+        assert!((root_tol - expected).abs() <= 1e-10, "got {root_tol}");
+        assert!(
+            evals.get() <= 10,
+            "certification step should terminate in few evaluations, used {}",
+            evals.get()
+        );
+
+        let root_tight =
+            safeguarded_newton(0.0, 10.0, expected - 5e-14, f64::MIN_POSITIVE, 64, sample).expect(
+                "stagnation bisection must converge to adjacent floats within 64 iterations",
+            );
+        assert!((root_tight - expected).abs() <= 1e-12, "got {root_tight}");
+    }
+
+    #[test]
+    fn overestimated_derivative_stagnation_converges_within_budget() {
+        // An overestimated derivative makes each Newton step advance only 1%
+        // toward the root on a wide bracket; exponential bisection backoff
+        // must still certify the root within 64 iterations.
+        let sample = |x: f64| ScalarSample {
+            residual: x - 0.123_456_789,
+            derivative: 100.0,
+        };
+        let root = safeguarded_newton(-100.0, 200.0, 10.0, 1e-10, 64, sample)
+            .expect("worst-case stagnation must still converge within 64 iterations");
+        assert!(
+            (root - 0.123_456_789).abs() <= 1e-10,
+            "expected root near 0.123456789, got {root}"
+        );
     }
 
     #[test]

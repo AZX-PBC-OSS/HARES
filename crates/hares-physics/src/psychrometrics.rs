@@ -22,7 +22,7 @@ pub const SPECIFIC_HEAT_WATER_VAPOUR_KJ_KG_K: f64 = CP_WATER_VAPOUR_KJ_KG_K;
 const MIN_HUMIDITY_RATIO: f64 = 1e-7;
 /// The `0.01 C` triple point separating the ice and liquid saturation
 /// branches.
-const TRIPLE_POINT_C: f64 = 0.01;
+pub const TRIPLE_POINT_C: f64 = 0.01;
 const DEW_POINT_SEARCH_LOW_C: f64 = -100.0;
 const DEW_POINT_SEARCH_HIGH_C: f64 = 200.0;
 /// Root tolerance in degrees C for the exact psychrometric inversions.
@@ -68,11 +68,55 @@ pub struct SaturationPressureDerivatives {
     pub d2_ln_p_dt2_per_c2: f64,
 }
 
-fn saturation_branch(t_c: f64) -> SaturationBranch {
-    if t_c <= TRIPLE_POINT_C {
-        SaturationBranch::Ice
-    } else {
-        SaturationBranch::Liquid
+/// ASHRAE HOF saturation-pressure polynomial coefficients for
+/// `ln(p) = a/T + b + c*T + d*T^2 + e*T^3 + f*T^4 + g*ln(T)` with `T` in K.
+struct SaturationPressureCoeffs {
+    a: f64,
+    b: f64,
+    c: f64,
+    d: f64,
+    e: f64,
+    f: f64,
+    g: f64,
+}
+
+const ICE_SATURATION_COEFFS: SaturationPressureCoeffs = SaturationPressureCoeffs {
+    a: -5.674_535_9e3,
+    b: 6.392_524_7,
+    c: -9.677_843e-3,
+    d: 6.221_570_1e-7,
+    e: 2.074_782_5e-9,
+    f: -9.484_024e-13,
+    g: 4.163_501_9,
+};
+
+const LIQUID_SATURATION_COEFFS: SaturationPressureCoeffs = SaturationPressureCoeffs {
+    a: -5.800_220_6e3,
+    b: 1.391_499_3,
+    c: -4.864_023_9e-2,
+    d: 4.176_476_8e-5,
+    e: -1.445_209_3e-8,
+    f: 0.0,
+    g: 6.545_967_3,
+};
+
+impl SaturationBranch {
+    /// Select the saturation branch for `t_c` in degrees C: ice at or below
+    /// [`TRIPLE_POINT_C`], liquid above it.
+    #[must_use]
+    pub fn for_temp_c(t_c: f64) -> Self {
+        if t_c <= TRIPLE_POINT_C {
+            Self::Ice
+        } else {
+            Self::Liquid
+        }
+    }
+
+    const fn coeffs(self) -> &'static SaturationPressureCoeffs {
+        match self {
+            Self::Ice => &ICE_SATURATION_COEFFS,
+            Self::Liquid => &LIQUID_SATURATION_COEFFS,
+        }
     }
 }
 
@@ -80,20 +124,14 @@ fn saturation_branch(t_c: f64) -> SaturationBranch {
 /// one explicit branch.
 fn ln_saturation_pressure_on_branch(t_c: f64, branch: SaturationBranch) -> f64 {
     let t_k = t_c + 273.15;
-    match branch {
-        SaturationBranch::Ice => {
-            -5.674_535_9e3 / t_k + 6.392_524_7 - 9.677_843e-3 * t_k
-                + 6.221_570_1e-7 * t_k * t_k
-                + 2.074_782_5e-9 * t_k * t_k * t_k
-                - 9.484_024e-13 * t_k * t_k * t_k * t_k
-                + 4.163_501_9 * libm::log(t_k)
-        }
-        SaturationBranch::Liquid => {
-            -5.800_220_6e3 / t_k + 1.391_499_3 - 4.864_023_9e-2 * t_k + 4.176_476_8e-5 * t_k * t_k
-                - 1.445_209_3e-8 * t_k * t_k * t_k
-                + 6.545_967_3 * libm::log(t_k)
-        }
-    }
+    let c = branch.coeffs();
+    c.a / t_k
+        + c.b
+        + c.c * t_k
+        + c.d * t_k * t_k
+        + c.e * t_k * t_k * t_k
+        + c.f * t_k * t_k * t_k * t_k
+        + c.g * libm::log(t_k)
 }
 
 /// Saturation vapor pressure for water (Pa) at temperature `t_c` [°C].
@@ -102,7 +140,7 @@ fn ln_saturation_pressure_on_branch(t_c: f64, branch: SaturationBranch) -> f64 {
 pub fn saturation_pressure_pa(t_c: f64) -> f64 {
     libm::exp(ln_saturation_pressure_on_branch(
         t_c,
-        saturation_branch(t_c),
+        SaturationBranch::for_temp_c(t_c),
     ))
 }
 
@@ -117,32 +155,19 @@ pub fn saturation_pressure_derivatives_on_branch(
     branch: SaturationBranch,
 ) -> SaturationPressureDerivatives {
     let t_k = t_c + 273.15;
-    // `ln p = a/t + b + c*t + d*t^2 + e*t^3 + f*t^4 + g*ln t`; `b` is a
-    // constant and drops out of both derivatives.
-    let (a, c, d, e, f, g) = match branch {
-        SaturationBranch::Ice => (
-            -5.674_535_9e3,
-            -9.677_843e-3,
-            6.221_570_1e-7,
-            2.074_782_5e-9,
-            -9.484_024e-13,
-            4.163_501_9,
-        ),
-        SaturationBranch::Liquid => (
-            -5.800_220_6e3,
-            -4.864_023_9e-2,
-            4.176_476_8e-5,
-            -1.445_209_3e-8,
-            0.0,
-            6.545_967_3,
-        ),
-    };
+    let c = branch.coeffs();
     let t2 = t_k * t_k;
     let t3 = t2 * t_k;
     SaturationPressureDerivatives {
         ln_p_pa: ln_saturation_pressure_on_branch(t_c, branch),
-        d_ln_p_dt_per_c: -a / t2 + c + 2.0 * d * t_k + 3.0 * e * t2 + 4.0 * f * t3 + g / t_k,
-        d2_ln_p_dt2_per_c2: 2.0 * a / t3 + 2.0 * d + 6.0 * e * t_k + 12.0 * f * t2 - g / t2,
+        d_ln_p_dt_per_c: -c.a / t2
+            + c.c
+            + 2.0 * c.d * t_k
+            + 3.0 * c.e * t2
+            + 4.0 * c.f * t3
+            + c.g / t_k,
+        d2_ln_p_dt2_per_c2: 2.0 * c.a / t3 + 2.0 * c.d + 6.0 * c.e * t_k + 12.0 * c.f * t2
+            - c.g / t2,
     }
 }
 
@@ -151,7 +176,8 @@ pub fn saturation_pressure_derivatives_on_branch(
 ///
 /// The pressure is bit-identical to [`saturation_pressure_pa`].
 pub fn saturation_pressure_and_dln_dp_dt(t_c: f64) -> (f64, f64) {
-    let derivatives = saturation_pressure_derivatives_on_branch(t_c, saturation_branch(t_c));
+    let derivatives =
+        saturation_pressure_derivatives_on_branch(t_c, SaturationBranch::for_temp_c(t_c));
     (libm::exp(derivatives.ln_p_pa), derivatives.d_ln_p_dt_per_c)
 }
 
@@ -1317,7 +1343,7 @@ mod tests {
         let capture = crate::tracing_capture::WarningCapture::new(
             "humidity_ratio_from_twb: sub-freezing wet-bulb coefficient applied",
         );
-        let _guard = tracing::subscriber::set_default(capture.clone());
+        let _guard = capture.install();
 
         let forward = humidity_ratio_from_twb(-2.0, -5.0, 101_325.0);
         assert!(forward.is_finite());
@@ -1329,6 +1355,31 @@ mod tests {
             capture.count(),
             1,
             "the inverse solve must not emit the forward function's event"
+        );
+    }
+
+    /// A subscriber-less thread hitting the sub-freezing callsite first must
+    /// not poison the process-global interest cache for a thread that has
+    /// installed `WarningCapture`.
+    #[cfg(feature = "observe")]
+    #[test]
+    fn sub_freezing_diagnostic_survives_cross_thread_callsite_registration() {
+        let capture = crate::tracing_capture::WarningCapture::new(
+            "humidity_ratio_from_twb: sub-freezing wet-bulb coefficient applied",
+        );
+        let _guard = capture.install();
+
+        std::thread::spawn(|| {
+            let _ = humidity_ratio_from_twb(-2.0, -5.0, 101_325.0);
+        })
+        .join()
+        .expect("worker thread must complete");
+
+        let _ = humidity_ratio_from_twb(-2.0, -5.0, 101_325.0);
+        assert_eq!(
+            capture.count(),
+            1,
+            "the capture thread must see its event after another thread hits the callsite"
         );
     }
 
@@ -1380,9 +1431,12 @@ mod tests {
 
     #[test]
     fn saturation_branch_is_ice_at_the_triple_point() {
-        assert_eq!(saturation_branch(TRIPLE_POINT_C), SaturationBranch::Ice);
         assert_eq!(
-            saturation_branch(TRIPLE_POINT_C.next_up()),
+            SaturationBranch::for_temp_c(TRIPLE_POINT_C),
+            SaturationBranch::Ice
+        );
+        assert_eq!(
+            SaturationBranch::for_temp_c(TRIPLE_POINT_C.next_up()),
             SaturationBranch::Liquid
         );
         let ice = saturation_pressure_derivatives_on_branch(TRIPLE_POINT_C, SaturationBranch::Ice);
@@ -1743,6 +1797,59 @@ mod tests {
                 (w_back - MIN_HUMIDITY_RATIO).abs() <= 1e-15,
                 "the plateau must round-trip at dry-bulb {t_db} C, got {w_back}"
             );
+        }
+    }
+
+    #[test]
+    fn wet_bulb_is_finite_and_accurate_across_sparse_dry_cold_and_hot_humid_states() {
+        // Explicit dry-warm near-freezing state where naive safeguarded Newton
+        // previously stalled in ULP creep and returned NaN.
+        let explicit_cases = [
+            (9.4_f64, 1.455_061e-4_f64, 101_325.0_f64),
+            (-35.0, 2.0e-5, 70_000.0),
+            (55.0, 0.000_5, 110_000.0),
+            (55.0, 0.11, 101_325.0),
+        ];
+        for (t_db, w, p) in explicit_cases {
+            let t_wb = wet_bulb_from_humidity_ratio(t_db, w, p);
+            assert!(
+                t_wb.is_finite() && t_wb <= t_db,
+                "valid input ({t_db} C, w={w}, {p} Pa) produced invalid wet-bulb {t_wb}"
+            );
+            let w_back = humidity_ratio_from_twb(t_db, t_wb, p);
+            let expected_w = w.max(MIN_HUMIDITY_RATIO);
+            assert!(
+                (w_back - expected_w).abs() <= 1e-10 + 1e-8 * expected_w,
+                "round trip failed at ({t_db} C, w={w}, {p} Pa): expected {expected_w}, got {w_back}"
+            );
+        }
+
+        // Dense sweep across cold-dry, temperate, and hot-humid regimes to
+        // verify zero valid states exhaust the iteration budget or return NaN.
+        let rhs = [0.001, 0.005, 0.01, 0.02, 0.05, 0.2, 0.5, 0.85, 0.99, 1.0];
+        let pressures = [70_000.0, 85_000.0, 101_325.0, 105_000.0, 110_000.0];
+        for p in pressures {
+            for t_int in (-40..=60).step_by(2) {
+                let t_db = f64::from(t_int);
+                let p_sat = saturation_pressure_pa(t_db);
+                for rh in rhs {
+                    let p_v = rh * p_sat;
+                    let w = EPSILON * p_v / (p - p_v);
+                    let t_wb = wet_bulb_from_humidity_ratio(t_db, w, p);
+                    assert!(
+                        t_wb.is_finite() && t_wb <= t_db,
+                        "wet-bulb {t_wb} invalid at ({t_db} C, RH={rh}, {p} Pa)"
+                    );
+                    if rh < 1.0 {
+                        let w_back = humidity_ratio_from_twb(t_db, t_wb, p);
+                        let expected_w = w.max(MIN_HUMIDITY_RATIO);
+                        assert!(
+                            (w_back - expected_w).abs() <= 1e-10 + 1e-8 * expected_w,
+                            "round trip failed at ({t_db} C, RH={rh}, {p} Pa): expected {expected_w}, got {w_back}"
+                        );
+                    }
+                }
+            }
         }
     }
 }

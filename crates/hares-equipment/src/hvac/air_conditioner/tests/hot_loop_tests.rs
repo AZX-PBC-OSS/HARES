@@ -801,27 +801,27 @@ const VARIABLE_IDEAL_RESELECT_PRESERVES_GOLDEN: [u64; STEP_SNAPSHOT_LEN] = [
 const VARIABLE_IDEAL_RESELECT_MOVES_DB_GOLDEN: [u64; STEP_SNAPSHOT_LEN] = [
     0x0000000000000000,
     0x0000000000000000,
-    0x400eea5a79a8cbb1,
+    0x400eea5a79a8cbae,
     0x3ff0000000000000,
-    0x4086a474b1257a9d,
-    0x4070d03ed55dbae0,
-    0x402ccfe55dfcf70c,
-    0x4028b2833df7f1d2,
+    0x408aaf8987a30760,
+    0x4073d0dc56e55319,
+    0x402ccfe55dfcf6e0,
+    0x4028b2833df7f1a0,
     0x3fc16302331b732a,
     0x0000000000000000,
-    0x3fdbd2eb4b0b7ef8,
+    0x3fe61c4aa7a6c640,
     0x3ff0000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
-    0xc0a3c5f8255448a4,
-    0xc0a29c8900f32759,
-    0xc07a1bb7f866c538,
-    0x408f0c941bd4580d,
-    0x4076bc981dc9b63e,
-    0xc0a0828126476ffd,
-    0xc07a1bb7f866c538,
-    0xbf25e477bffc817a,
+    0xc0a74de47523559d,
+    0xc0a5ef585367b786,
+    0xc07ec53d64c243d0,
+    0x40924bfbd98ad876,
+    0x407acbfc6c400480,
+    0xc0a3753cc88b0d23,
+    0xc07ec53d64c243d0,
+    0xbf29cd43fdb2bd20,
 ];
 
 /// The ideal variable-speed path reselects its bracket from the solver's
@@ -862,6 +862,7 @@ fn variable_speed_ideal_reselection_golden_parity() {
             26.0,
             None,
             Some(-5_000.0),
+            false,
             &VARIABLE_IDEAL_RESELECT_MOVES_CAPACITY_GOLDEN,
         ),
         (
@@ -871,6 +872,7 @@ fn variable_speed_ideal_reselection_golden_parity() {
             preserve_zone_c,
             Some((0, 1.0)),
             Some(-4_000.0),
+            false,
             &VARIABLE_IDEAL_RESELECT_PRESERVES_GOLDEN,
         ),
         (
@@ -879,7 +881,8 @@ fn variable_speed_ideal_reselection_golden_parity() {
             false,
             26.0,
             None,
-            Some(-2_800.0),
+            Some(-3_300.0),
+            true,
             &VARIABLE_IDEAL_RESELECT_MOVES_DB_GOLDEN,
         ),
     ];
@@ -890,18 +893,83 @@ fn variable_speed_ideal_reselection_golden_parity() {
         zone_temp_c,
         expected_initial_selection,
         ideal_capacity_w,
+        expect_moved_dry_bulb,
         golden,
     ) in reselects
     {
+        let environment = env(zone_temp_c, 0.010, 19.0, 35.0);
         let snapshot = run_cooling_step(
             cfg,
-            &env(zone_temp_c, 0.010, 19.0, 35.0),
+            &environment,
             SpeedControlMode::VariableSpeedIdeal,
             identity_curves,
             expected_initial_selection,
             ideal_capacity_w,
         )
         .expect("cooling step must succeed");
+
+        // Verify directly whether the reselected stage moved the fan-warmed
+        // coil entering dry-bulb relative to the initial control selection so
+        // a future re-baseline cannot silently fold the moving branch back
+        // into the preserving branch.
+        let mut eq = AirConditioner::new(cfg.clone());
+        eq.init(cfg, &environment).unwrap();
+        eq.core.hvac.config.speed_control_mode = SpeedControlMode::VariableSpeedIdeal;
+        if identity_curves {
+            eq.core.hvac.config.biquadratic_coeffs = vec![[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]; 8];
+        }
+        eq.core.hvac.runtime.duty_cycle = 1.0;
+        if let Some((speed_index, speed_frac)) = expected_initial_selection {
+            eq.core.hvac.runtime.last_speed_index = speed_index;
+            eq.core.hvac.runtime.last_speed_frac = speed_frac;
+        }
+        eq.update_control(&environment);
+        let initial_cap = eq
+            .core
+            .variable_speed_point(crate::hvac::SpeedSelection {
+                speed_index: eq.core.hvac.runtime.last_speed_index,
+                speed_frac: eq.core.hvac.runtime.last_speed_frac,
+                part_load_ratio: 1.0,
+            })
+            .0;
+        let airflow_m3_s_per_w = eq.core.hvac.config.airflow_m3_s_per_w;
+        let fan_power_w_per_m3_s = eq.core.hvac.config.fan_power_w_per_m3_s;
+        let entering_db = |stage_cap_w: f64| {
+            let flow = stage_cap_w.max(0.0) * airflow_m3_s_per_w;
+            let fan_w = fan_power_w_per_m3_s * flow;
+            let rho = hares_physics::air_properties::moist_air_density_kg_m3(
+                environment.weather.pressure_kpa * 1000.0,
+                zone_temp_c,
+                0.010,
+            );
+            let mfr = flow * rho;
+            zone_temp_c
+                + fan_w
+                    / (mfr * hares_physics::psychrometrics::SPECIFIC_HEAT_DRY_AIR_KJ_KG_K * 1000.0)
+        };
+        let initial_db = entering_db(initial_cap);
+        let initial_wb = hares_physics::psychrometrics::wet_bulb_from_humidity_ratio(
+            initial_db,
+            0.010,
+            environment.weather.pressure_kpa * 1000.0,
+        );
+        let (reselection, _) = eq.core.select_curve_corrected_cooling_bracket(
+            ideal_capacity_w.expect("reselection scenarios supply an ideal capacity"),
+            initial_wb,
+            35.0,
+        );
+        let reselected_cap = eq.core.variable_speed_point(reselection).0;
+        let reselected_db = entering_db(reselected_cap);
+        let moved_dry_bulb = reselected_db.to_bits() != initial_db.to_bits();
+        assert_eq!(
+            moved_dry_bulb,
+            expect_moved_dry_bulb,
+            "{label}: expected reselected coil entering dry-bulb moved={expect_moved_dry_bulb} \
+             (initial_cap={initial_cap}, initial_db={:#018x}, reselected_cap={reselected_cap}, reselected_db={:#018x})",
+            initial_db.to_bits(),
+            reselected_db.to_bits()
+        );
+
         assert_step_matches_golden(&snapshot, golden, label);
     }
 }

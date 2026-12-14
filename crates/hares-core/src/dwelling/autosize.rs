@@ -5003,7 +5003,7 @@ mod tests {
         let subscriber = crate::environment::tracing_capture::WarningCapture::new(
             "autosized heat pump water heater compressor capacity",
         );
-        let _guard = tracing::subscriber::set_default(subscriber.clone());
+        let _guard = subscriber.install();
         let mut specs = vec![wh_spec(
             "Heat Pump Water Heater",
             FuelType::Electric,
@@ -5021,7 +5021,7 @@ mod tests {
         let subscriber = crate::environment::tracing_capture::WarningCapture::new(
             "preserved explicit heat pump water heater compressor capacity",
         );
-        let _guard = tracing::subscriber::set_default(subscriber.clone());
+        let _guard = subscriber.install();
         let mut specs = vec![wh_spec(
             "Heat Pump Water Heater",
             FuelType::Electric,

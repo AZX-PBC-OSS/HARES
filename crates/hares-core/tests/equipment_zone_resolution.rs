@@ -378,7 +378,7 @@ fn equipment_constructors_warn_on_malformed_zone_ids_before_init_rejects() {
         .clone();
     let registry = EquipmentRegistry::new();
     let subscriber = WarningCapture::new("malformed zone_id");
-    let _guard = tracing::subscriber::set_default(subscriber.clone());
+    let _guard = subscriber.install();
     let config = |class: &str, zone: Option<hares_equipment::config::ConfigValue>| {
         let data = zone
             .into_iter()

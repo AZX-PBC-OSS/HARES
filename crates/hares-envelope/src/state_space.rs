@@ -2084,9 +2084,10 @@ mod tests {
         );
     }
 
-    /// A subnormal pivot overflows the triangular back-substitution to
+    /// A subnormal or tiny pivot overflows the triangular back-substitution to
     /// infinity without the factorization reporting singularity, so the
-    /// finite filter is the only guard against a non-finite steady state.
+    /// finite filter is the only guard against a non-finite steady state on
+    /// both the continuous and discrete paths.
     #[test]
     fn steady_state_rejects_non_finite_solution_from_subnormal_pivot() {
         let a_c = DMatrix::from_row_slice(2, 2, &[-1.0, 0.0, 0.0, -1e-320]);
@@ -2101,7 +2102,22 @@ mod tests {
         let x = model.steady_state(&DVector::from_row_slice(&[1.0]));
         assert!(
             x.is_none(),
-            "a non-finite LU solution must be rejected, got {x:?}"
+            "a non-finite continuous LU solution must be rejected, got {x:?}"
+        );
+
+        // Discrete path: I - A_d has a tiny non-zero pivot (~1e-15) that is
+        // non-singular to LU, while B_d * u = 1e300 overflows back-substitution
+        // to +inf; the discrete finite filter must reject it.
+        let a_d = DMatrix::from_row_slice(2, 2, &[0.5, 0.0, 0.0, 1.0 - 1e-15]);
+        let b_d = DMatrix::from_row_slice(2, 1, &[0.0, 1e300]);
+        let c = DMatrix::from_row_slice(1, 2, &[1.0, 0.0]);
+        let d = DMatrix::zeros(1, 1);
+        let discrete = StateSpaceModel::from_discrete(a_d, b_d, c, d)
+            .expect("from_discrete accepts the near-unity eigenvalue");
+        let x_d = discrete.steady_state(&DVector::from_row_slice(&[1.0]));
+        assert!(
+            x_d.is_none(),
+            "a non-finite discrete LU solution must be rejected, got {x_d:?}"
         );
     }
 

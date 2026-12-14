@@ -7,8 +7,8 @@ use hares_physics::{
         EPSILON as PSYCHROMETRIC_PRESSURE_RATIO,
         LATENT_HEAT_VAPORISATION_KJ_KG as VAPOR_LATENT_HEAT_KJ_PER_KG,
         SPECIFIC_HEAT_DRY_AIR_KJ_KG_K as DRY_AIR_CP_KJ_PER_KG_K,
-        SPECIFIC_HEAT_WATER_VAPOUR_KJ_KG_K as VAPOR_CP_KJ_PER_KG_K, SaturationBranch, dew_point,
-        humidity_ratio_from_enthalpy, moist_air_enthalpy,
+        SPECIFIC_HEAT_WATER_VAPOUR_KJ_KG_K as VAPOR_CP_KJ_PER_KG_K, SaturationBranch,
+        TRIPLE_POINT_C, dew_point, humidity_ratio_from_enthalpy, moist_air_enthalpy,
         saturation_pressure_derivatives_on_branch, saturation_pressure_pa,
     },
     scalar_solver::{ScalarSample, ScalarSolveError, safeguarded_newton},
@@ -27,8 +27,6 @@ const ADP_SOLVER_MAX_ITER: u32 = 64;
 const ADP_COLD_LIMIT_C: f64 = -100.0;
 /// Warmest dry-bulb the coil solver accepts [°C].
 const ADP_HOT_LIMIT_C: f64 = 200.0;
-/// Triple point separating the ice and liquid saturation branches [°C].
-const ADP_TRIPLE_POINT_C: f64 = 0.01;
 
 /// Result of the SHR coil calculation, carrying all psychrometric coil state.
 #[derive(Debug)]
@@ -119,7 +117,7 @@ pub(super) fn calculate_shr(
     // a fully dry coil (SHR = 1.0), matching the guard in `coil_bypass_factor`
     // and EnergyPlus WaterCoils.cc:383.
     let (h_sat_db, _) =
-        saturated_enthalpy_and_derivative(db_in_c, p_pa, saturation_branch(db_in_c));
+        saturated_enthalpy_and_derivative(db_in_c, p_pa, SaturationBranch::for_temp_c(db_in_c));
     let adp_exceeds_dbt = h_adp >= h_sat_db;
     let t_adp = if adp_exceeds_dbt {
         db_in_c
@@ -239,7 +237,7 @@ pub(super) fn coil_bypass_factor(
     // surface to sit below: the apparatus dew point would collapse onto the
     // entering state, so the bypass factor takes its floor.
     let (w_sat_db, _, _) =
-        saturation_humidity_ratio_derivatives(db_in_c, p_pa, saturation_branch(db_in_c));
+        saturation_humidity_ratio_derivatives(db_in_c, p_pa, SaturationBranch::for_temp_c(db_in_c));
     if w_in >= w_sat_db {
         return Ok(BYPASS_FACTOR_FLOOR);
     }
@@ -318,16 +316,6 @@ fn calculate_mass_flow_rate(db_in_c: f64, w_in: f64, p_kpa: f64, flow_m3_s: f64)
     flow_m3_s * rho_da
 }
 
-/// The saturation branch a temperature selects: ice at or below the triple
-/// point, liquid above it.
-fn saturation_branch(t_c: f64) -> SaturationBranch {
-    if t_c <= ADP_TRIPLE_POINT_C {
-        SaturationBranch::Ice
-    } else {
-        SaturationBranch::Liquid
-    }
-}
-
 /// Saturation humidity ratio `W_s(T)` and its first two temperature
 /// derivatives on an explicit saturation branch.
 fn saturation_humidity_ratio_derivatives(
@@ -379,22 +367,22 @@ fn saturated_enthalpy_and_derivative(t_c: f64, p_pa: f64, branch: SaturationBran
 /// solved to `1e-10 C`.
 fn solve_enthalpy_adp(h_adp: f64, db_in_c: f64, p_pa: f64) -> crate::Result<f64> {
     let (h_ice_triple, _) =
-        saturated_enthalpy_and_derivative(ADP_TRIPLE_POINT_C, p_pa, SaturationBranch::Ice);
+        saturated_enthalpy_and_derivative(TRIPLE_POINT_C, p_pa, SaturationBranch::Ice);
     let (h_liquid_triple, _) =
-        saturated_enthalpy_and_derivative(ADP_TRIPLE_POINT_C, p_pa, SaturationBranch::Liquid);
+        saturated_enthalpy_and_derivative(TRIPLE_POINT_C, p_pa, SaturationBranch::Liquid);
     let (gap_lo, gap_hi) = if h_ice_triple <= h_liquid_triple {
         (h_ice_triple, h_liquid_triple)
     } else {
         (h_liquid_triple, h_ice_triple)
     };
     if (gap_lo..=gap_hi).contains(&h_adp) {
-        return Ok(ADP_TRIPLE_POINT_C);
+        return Ok(TRIPLE_POINT_C);
     }
 
     let (branch, lo, hi) = if h_adp < gap_lo {
-        (SaturationBranch::Ice, ADP_COLD_LIMIT_C, ADP_TRIPLE_POINT_C)
+        (SaturationBranch::Ice, ADP_COLD_LIMIT_C, TRIPLE_POINT_C)
     } else {
-        (SaturationBranch::Liquid, ADP_TRIPLE_POINT_C, db_in_c)
+        (SaturationBranch::Liquid, TRIPLE_POINT_C, db_in_c)
     };
     let sample = |t_c: f64| {
         let (h_sat, d_h_sat_dt) = saturated_enthalpy_and_derivative(t_c, p_pa, branch);
@@ -519,20 +507,20 @@ fn certified_adp_root(
 /// falls in the uncertified triple-point slit fails closed with a typed error
 /// rather than guessing a branch.
 fn solve_process_line_adp(w_in: f64, db_in_c: f64, m_c: f64, p_pa: f64) -> crate::Result<f64> {
-    if db_in_c > ADP_TRIPLE_POINT_C
+    if db_in_c > TRIPLE_POINT_C
         && let Some(t_adp) = certified_adp_root(
             w_in,
             db_in_c,
             m_c,
             p_pa,
             SaturationBranch::Liquid,
-            ADP_TRIPLE_POINT_C,
+            TRIPLE_POINT_C,
             db_in_c,
         )
     {
         return Ok(t_adp);
     }
-    let ice_hi = db_in_c.min(ADP_TRIPLE_POINT_C);
+    let ice_hi = db_in_c.min(TRIPLE_POINT_C);
     if let Some(t_adp) = certified_adp_root(
         w_in,
         db_in_c,
@@ -791,7 +779,7 @@ mod coil_psychrometric_tests {
         // below freezing; the enthalpy bypass factor stays in range.
         let (bf, t_adp) = bypass_factor_with_adp(10.0, 0.003, P_KPA, 2_000.0, 0.3, 0.9);
         assert!(
-            t_adp < ADP_TRIPLE_POINT_C,
+            t_adp < TRIPLE_POINT_C,
             "the ice branch must return a sub-freezing apparatus dew point, got {t_adp:.6} C"
         );
         assert!(
@@ -961,7 +949,7 @@ mod coil_psychrometric_tests {
         let capture = crate::tracing_capture::WarningCapture::new(
             "ADP exceeds entering dry-bulb - clamped to entering temperature",
         );
-        let _guard = tracing::subscriber::set_default(capture.clone());
+        let _guard = capture.install();
         let (db_c, w_in, p_kpa, q_w, flow_m3_s, ao) = adp_exceeds_dbt_inputs();
 
         let result = calculate_shr(db_c, w_in, p_kpa, q_w, flow_m3_s, ao).unwrap();
@@ -1039,9 +1027,9 @@ mod coil_psychrometric_tests {
         let p_pa = P_KPA * 1000.0;
         let db_in_c = 30.0;
         let (h_ice, _) =
-            saturated_enthalpy_and_derivative(ADP_TRIPLE_POINT_C, p_pa, SaturationBranch::Ice);
+            saturated_enthalpy_and_derivative(TRIPLE_POINT_C, p_pa, SaturationBranch::Ice);
         let (h_liquid, _) =
-            saturated_enthalpy_and_derivative(ADP_TRIPLE_POINT_C, p_pa, SaturationBranch::Liquid);
+            saturated_enthalpy_and_derivative(TRIPLE_POINT_C, p_pa, SaturationBranch::Liquid);
         assert_ne!(
             h_ice, h_liquid,
             "fixture: the two branches must not meet exactly at the triple point"
@@ -1049,7 +1037,7 @@ mod coil_psychrometric_tests {
         let h_adp = 0.5 * (h_ice + h_liquid);
         let t_adp = solve_enthalpy_adp(h_adp, db_in_c, p_pa).unwrap();
         assert_eq!(
-            t_adp, ADP_TRIPLE_POINT_C,
+            t_adp, TRIPLE_POINT_C,
             "an enthalpy target inside the branch jump must pin to the triple point"
         );
     }
@@ -1137,11 +1125,8 @@ mod coil_psychrometric_tests {
         let expected = 20.0;
         let (w_sat, _, _) =
             saturation_humidity_ratio_derivatives(expected, p_pa, SaturationBranch::Liquid);
-        let (_, d_w_sat_cold, _) = saturation_humidity_ratio_derivatives(
-            ADP_TRIPLE_POINT_C,
-            p_pa,
-            SaturationBranch::Liquid,
-        );
+        let (_, d_w_sat_cold, _) =
+            saturation_humidity_ratio_derivatives(TRIPLE_POINT_C, p_pa, SaturationBranch::Liquid);
         let m_c = 0.5 * d_w_sat_cold;
         let w_in = w_sat + m_c * (db_in_c - expected);
         let (q_w, shr) = cooling_load_and_shr_for_process_line(db_in_c, m_c, P_KPA, 0.3, w_in, 5.0);
@@ -1154,7 +1139,7 @@ mod coil_psychrometric_tests {
     #[test]
     fn coil_adp_solves_at_and_below_the_triple_point() {
         let p_pa = P_KPA * 1000.0;
-        for db_in_c in [-10.0, 0.0, ADP_TRIPLE_POINT_C] {
+        for db_in_c in [-10.0, 0.0, TRIPLE_POINT_C] {
             let expected = db_in_c - 5.0;
             let (w_sat, d_w_sat, _) =
                 saturation_humidity_ratio_derivatives(expected, p_pa, SaturationBranch::Ice);
@@ -1178,14 +1163,11 @@ mod coil_psychrometric_tests {
         let db_in_c = 30.0;
         let w_in = 0.010;
         let (w_ice, _, _) =
-            saturation_humidity_ratio_derivatives(ADP_TRIPLE_POINT_C, p_pa, SaturationBranch::Ice);
-        let (w_liquid, _, _) = saturation_humidity_ratio_derivatives(
-            ADP_TRIPLE_POINT_C,
-            p_pa,
-            SaturationBranch::Liquid,
-        );
-        let m_ice = (w_in - w_ice) / (db_in_c - ADP_TRIPLE_POINT_C);
-        let m_liquid = (w_in - w_liquid) / (db_in_c - ADP_TRIPLE_POINT_C);
+            saturation_humidity_ratio_derivatives(TRIPLE_POINT_C, p_pa, SaturationBranch::Ice);
+        let (w_liquid, _, _) =
+            saturation_humidity_ratio_derivatives(TRIPLE_POINT_C, p_pa, SaturationBranch::Liquid);
+        let m_ice = (w_in - w_ice) / (db_in_c - TRIPLE_POINT_C);
+        let m_liquid = (w_in - w_liquid) / (db_in_c - TRIPLE_POINT_C);
         assert!(
             m_ice > m_liquid,
             "fixture: the ice branch must sit above the liquid branch at the triple point"
