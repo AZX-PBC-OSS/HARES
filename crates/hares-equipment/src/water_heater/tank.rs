@@ -28,12 +28,20 @@ pub struct StratifiedTankConfig {
     pub initial_temp_c: f64,
     pub element_nodes: [Option<usize>; 2],
     pub node_volumes_m3: Option<Vec<f64>>,
-    /// Additional UA (W/K) added to the top and bottom boundary nodes to account
-    /// for flat end-cap heat losses. When `None`, defaults to `ua_w_per_k * 0.1`
-    /// (approximately 10% of total UA for typical cylindrical aspect ratios).
+    /// UA (W/K) applied to each flat end cap (top and bottom), so the two caps
+    /// carry `2 * ua_end_cap_w_per_k` in total. The remaining UA is spread over
+    /// the side walls in proportion to node volume, so the per-node UA always
+    /// sums to exactly `ua_w_per_k`.
     ///
-    /// OCHRE Water.py:250-258: top and bottom nodes get additional parallel UA
-    /// for flat end caps. Reference: EnergyPlus ERM 26.1 — Water Thermal Tanks (includes Water Heaters): Stratified Water Thermal Tank.
+    /// When `None`, the end-cap and side-wall shares are derived from the
+    /// cylinder geometry (`a_top = pi*r^2`, `a_side = 2*pi*r*h`) instead, which
+    /// also conserves `ua_w_per_k` exactly.
+    ///
+    /// In OCHRE (`Water.py:250-258`) and EnergyPlus ERM 26.1 (Stratified Water
+    /// Thermal Tank), top and bottom nodes carry separate parallel end-cap
+    /// branches derived from the overall U-value (`UA / A_total`); here those
+    /// branches are represented as a partition of `ua_w_per_k`, never added on
+    /// top of it.
     pub ua_end_cap_w_per_k: Option<f64>,
 }
 
@@ -181,20 +189,54 @@ impl StratifiedTank {
         let node_height_m = config.height_m / config.n_nodes as f64;
         validate_positive("node_height_m", node_height_m)?;
 
-        // Build per-node UA values from the uniform volume-fraction allocation,
-        // then add end-cap UA to the top (index 0) and bottom (last index) nodes.
-        // OCHRE Water.py:250-258: top/bottom nodes get additional parallel UA for
-        // flat end caps. Reference: EnergyPlus ERM 26.1 — Water Thermal Tanks (includes Water Heaters): Stratified Water Thermal Tank.
-        let ua_end = config.ua_end_cap_w_per_k.unwrap_or(config.ua_w_per_k * 0.1);
+        // Split the total UA into end-cap and side-wall shares, then spread the
+        // side-wall share across nodes in proportion to node volume. The
+        // per-node UA therefore always sums to exactly `ua_w_per_k`.
+        //
+        // OCHRE Water.py:250-258 and EnergyPlus ERM 26.1 (Stratified Water
+        // Thermal Tank) model separate parallel end-cap branches from the
+        // overall U-value (`ua_w_per_k / A_total`), which is represented here
+        // as an area-weighted partition of `ua_w_per_k` rather than an additive
+        // surcharge on top of it.
+        let (ua_end, ua_side_total) = match config.ua_end_cap_w_per_k {
+            None => {
+                // Area-weighted cylindrical split so the side-wall and end-cap
+                // conductances recover the configured whole-tank UA.
+                let radius_m = config.diameter_m * 0.5;
+                let a_top = PI * radius_m * radius_m;
+                let a_side = 2.0 * PI * radius_m * config.height_m;
+                let u_overall = config.ua_w_per_k / (2.0 * a_top + a_side);
+                (u_overall * a_top, u_overall * a_side)
+            }
+            Some(explicit_end) => {
+                validate_nonnegative("ua_end_cap_w_per_k", explicit_end)?;
+                let total_end_cap_ua = 2.0 * explicit_end;
+                if !total_end_cap_ua.is_finite() || total_end_cap_ua > config.ua_w_per_k {
+                    return Err(HaresError::Equipment(format!(
+                        "ua_end_cap_w_per_k {explicit_end} gives 2 * ua_end_cap_w_per_k = \
+                         {total_end_cap_ua}, exceeding ua_w_per_k {}",
+                        config.ua_w_per_k
+                    )));
+                }
+                (explicit_end, config.ua_w_per_k - total_end_cap_ua)
+            }
+        };
         let mut ua_per_node: Vec<f64> = node_volumes_m3
             .iter()
-            .map(|&v| config.ua_w_per_k * v / total_volume_m3)
+            .map(|&v| ua_side_total * v / total_volume_m3)
             .collect();
+        // Both physical end caps attach even when `n_nodes == 1`, where top and
+        // bottom share the single node, so `ua_per_node[0]` gets `2 * ua_end`.
         ua_per_node[0] += ua_end;
         let last = config.n_nodes - 1;
-        if last != 0 {
-            ua_per_node[last] += ua_end;
-        }
+        ua_per_node[last] += ua_end;
+        debug_assert!(
+            (ua_per_node.iter().sum::<f64>() - config.ua_w_per_k).abs()
+                <= 1.0e-9 * config.ua_w_per_k.abs().max(1.0),
+            "StratifiedTank UA must be conserved: sum={} ua_w_per_k={}",
+            ua_per_node.iter().sum::<f64>(),
+            config.ua_w_per_k
+        );
 
         Ok(Self {
             height_m: config.height_m,
@@ -275,14 +317,29 @@ impl StratifiedTank {
         telemetry.insert(tk::SKIN_LOSS_W, self.last_skin_loss_w);
     }
 
-    /// Updates per-node temperature values in the telemetry map. Steady-state updates
-    /// perform no allocations; a cache miss or rejected value uses the keyed fallback.
-    ///
-    /// The steady-state write resolves each key's dense slot from the
-    /// per-node caches, so it hashes nothing; a stale cache (a structural
-    /// change to the map) or an absent key falls back through the key,
-    /// which re-registers it.
+    /// Updates per-node temperature values and the `skin_loss_w` channel with
+    /// the tank's own `last_skin_loss_w`. Steady-state updates perform no
+    /// allocations; a cache miss or rejected value uses the keyed fallback.
     pub fn update_node_telemetry(&mut self, telemetry: &mut hares_types::Telemetry) {
+        self.update_node_telemetry_with_skin_loss(telemetry, self.last_skin_loss_w);
+    }
+
+    /// Updates per-node temperatures and the `skin_loss_w` channel with a
+    /// caller-supplied skin loss (W). This is the single writer of the
+    /// `skin_loss_w` channel after registration: a heater whose zone gains only
+    /// a fraction of the tank skin loss (for example a gas burner that routes
+    /// the remainder outdoors) publishes the scaled value here instead of
+    /// writing the channel itself.
+    ///
+    /// The steady-state write resolves each key's dense slot from the per-node
+    /// and skin-loss caches, so it hashes nothing; a stale cache (a structural
+    /// change to the map) or an absent key falls back through the key, which
+    /// re-registers it.
+    pub fn update_node_telemetry_with_skin_loss(
+        &mut self,
+        telemetry: &mut hares_types::Telemetry,
+        skin_loss_w: f64,
+    ) {
         for (idx, (&temp, cache)) in self
             .node_temps_c
             .iter()
@@ -293,11 +350,11 @@ impl StratifiedTank {
                 telemetry.set_cached(cache, &self.telemetry_keys[idx], temp);
             }
         }
-        if !telemetry.try_set_cached(&self.skin_loss_telemetry_cache, self.last_skin_loss_w) {
+        if !telemetry.try_set_cached(&self.skin_loss_telemetry_cache, skin_loss_w) {
             telemetry.set_cached(
                 &mut self.skin_loss_telemetry_cache,
                 tk::SKIN_LOSS_W,
-                self.last_skin_loss_w,
+                skin_loss_w,
             );
         }
     }
@@ -1014,6 +1071,7 @@ mod tests {
 
     use hares_physics::constants::CP_LIQUID_WATER_J_KG_K;
     use hares_physics::water_density_kg_m3;
+    use hares_types::HaresError;
     use hares_types::telemetry_keys as tk;
 
     use super::{StratifiedTank, StratifiedTankConfig, TemperedDrawInputs};
@@ -1472,17 +1530,260 @@ mod tests {
         }
     }
 
-    /// Single-node tank: end-cap is only added once (same index for top and bottom).
+    /// Single-node tank: the single node carries both physical end caps, and
+    /// their UA is carved out of `ua_w_per_k` rather than added on top, so the
+    /// per-node UA equals the whole-tank UA exactly.
     #[test]
-    fn end_cap_ua_single_node_added_once() {
+    fn single_node_tank_carries_both_end_caps_and_conserves_total_ua() {
         let tank = test_tank_with_ua(1, 2.0);
-        // Single node UA = base_portion + 1x end_cap (top == bottom, only one addition).
-        let expected = 2.0 + 2.0 * 0.1; // ua_w_per_k + ua_end_cap_w_per_k (applied once via "if last != 0" guard)
+        let sum: f64 = tank.ua_per_node().iter().sum();
         assert!(
-            (tank.ua_per_node[0] - expected).abs() < 1e-12,
-            "single-node UA should be {} (base + 1×end_cap), got {}",
-            expected,
-            tank.ua_per_node[0]
+            (sum - 2.0).abs() < 1e-12,
+            "single-node sum(ua_per_node)={sum} must equal ua_w_per_k=2.0"
+        );
+        assert!(
+            (tank.ua_per_node()[0] - 2.0).abs() < 1e-12,
+            "the single node carries both end caps, got {}",
+            tank.ua_per_node()[0]
+        );
+    }
+
+    /// The cylindrical end-cap and side-wall UA shares a tank derives from a
+    /// cylinder of `height_m`/`diameter_m` for a whole-tank `ua_w_per_k`.
+    fn cylindrical_ua_split(height_m: f64, diameter_m: f64, ua_w_per_k: f64) -> (f64, f64) {
+        let radius_m = diameter_m * 0.5;
+        let a_top = std::f64::consts::PI * radius_m * radius_m;
+        let a_side = 2.0 * std::f64::consts::PI * radius_m * height_m;
+        let u_overall = ua_w_per_k / (2.0 * a_top + a_side);
+        (u_overall * a_top, u_overall * a_side)
+    }
+
+    /// The default cylindrical partition conserves `ua_w_per_k` for one-, two-,
+    /// six-, and twelve-node tanks and attaches the area-weighted end-cap share
+    /// to the top and bottom nodes.
+    #[test]
+    fn cylindrical_ua_partition_conserves_total_and_weights_end_caps_by_area() {
+        let ua_w_per_k = 4.0;
+        let (ua_end, ua_side_total) = cylindrical_ua_split(1.2, 0.5, ua_w_per_k);
+
+        for n in [1usize, 2, 6, 12] {
+            let tank = test_tank_with_ua(n, ua_w_per_k);
+            let sum: f64 = tank.ua_per_node().iter().sum();
+            assert!(
+                (sum - ua_w_per_k).abs() < 1e-12,
+                "n={n}: sum(ua_per_node)={sum} must equal ua_w_per_k={ua_w_per_k}"
+            );
+        }
+
+        // Uniform 6-node tank: interior nodes carry the equal side-wall share,
+        // boundary nodes carry that share plus one end cap each.
+        let tank = test_tank_with_ua(6, ua_w_per_k);
+        let side_share = ua_side_total / 6.0;
+        for idx in 1..5 {
+            assert!(
+                (tank.ua_per_node()[idx] - side_share).abs() < 1e-12,
+                "interior node {idx} UA should equal the side-wall share"
+            );
+        }
+        assert!((tank.ua_per_node()[0] - (side_share + ua_end)).abs() < 1e-12);
+        assert!((tank.ua_per_node()[5] - (side_share + ua_end)).abs() < 1e-12);
+
+        // Single node: both physical end caps attach to the one node.
+        let single = test_tank_with_ua(1, ua_w_per_k);
+        assert!(
+            (single.ua_per_node()[0] - (ua_side_total + 2.0 * ua_end)).abs() < 1e-12,
+            "n=1 must carry both end caps: got {}",
+            single.ua_per_node()[0]
+        );
+    }
+
+    /// Side-wall UA follows node volume: the unequal 2-node `[1/3, 2/3]` split
+    /// and explicit `node_volumes_m3` both conserve the total and weight each
+    /// node by its volume share.
+    #[test]
+    fn side_wall_ua_is_volume_proportional_for_unequal_nodes() {
+        let ua_w_per_k = 6.0;
+        let (ua_end, ua_side_total) = cylindrical_ua_split(1.2, 0.5, ua_w_per_k);
+
+        let tank = test_tank_with_ua(2, ua_w_per_k);
+        let sum: f64 = tank.ua_per_node().iter().sum();
+        assert!((sum - ua_w_per_k).abs() < 1e-12, "2-node sum={sum}");
+        assert!(
+            (tank.ua_per_node()[0] - (ua_side_total / 3.0 + ua_end)).abs() < 1e-12,
+            "top node gets a third of the side-wall UA plus an end cap"
+        );
+        assert!(
+            (tank.ua_per_node()[1] - (2.0 * ua_side_total / 3.0 + ua_end)).abs() < 1e-12,
+            "bottom node gets two thirds of the side-wall UA plus an end cap"
+        );
+
+        let custom = StratifiedTank::new(StratifiedTankConfig {
+            n_nodes: 3,
+            height_m: 1.2,
+            diameter_m: 0.5,
+            ua_w_per_k,
+            conductivity_w_m_k: 0.0,
+            initial_temp_c: 50.0,
+            element_nodes: [Some(0), Some(2)],
+            node_volumes_m3: Some(vec![0.02, 0.06, 0.02]),
+            ua_end_cap_w_per_k: None,
+        })
+        .expect("custom node volumes");
+        let total_volume_m3 = 0.1;
+        let expected = [
+            ua_side_total * 0.02 / total_volume_m3 + ua_end,
+            ua_side_total * 0.06 / total_volume_m3,
+            ua_side_total * 0.02 / total_volume_m3 + ua_end,
+        ];
+        for (idx, &value) in expected.iter().enumerate() {
+            assert!(
+                (custom.ua_per_node()[idx] - value).abs() < 1e-12,
+                "custom node {idx}: got {}, expected {value}",
+                custom.ua_per_node()[idx]
+            );
+        }
+        let custom_sum: f64 = custom.ua_per_node().iter().sum();
+        assert!(
+            (custom_sum - ua_w_per_k).abs() < 1e-12,
+            "custom sum={custom_sum}"
+        );
+    }
+
+    /// Explicit end-cap UA is accepted at the bounds and carves the side-wall
+    /// UA out of the total, so the per-node UA still sums to `ua_w_per_k`.
+    #[test]
+    fn explicit_end_cap_ua_is_accepted_and_conserves_total() {
+        for n_nodes in [1, 2] {
+            for (explicit_end, ua_side_total) in [(0.0, 5.0), (2.5, 0.0)] {
+                let tank = StratifiedTank::new(StratifiedTankConfig {
+                    n_nodes,
+                    height_m: 1.2,
+                    diameter_m: 0.5,
+                    ua_w_per_k: 5.0,
+                    conductivity_w_m_k: 0.0,
+                    initial_temp_c: 50.0,
+                    element_nodes: [Some(0), Some(n_nodes - 1)],
+                    node_volumes_m3: None,
+                    ua_end_cap_w_per_k: Some(explicit_end),
+                })
+                .expect("explicit end cap at the bound");
+                let sum: f64 = tank.ua_per_node().iter().sum();
+                assert!(
+                    (sum - 5.0).abs() < 1e-12,
+                    "n={n_nodes}, explicit_end={explicit_end}: sum(ua_per_node)={sum}"
+                );
+                if n_nodes == 1 {
+                    assert!(
+                        (tank.ua_per_node()[0] - (ua_side_total + 2.0 * explicit_end)).abs()
+                            < 1e-12,
+                        "the single node carries both explicit end caps"
+                    );
+                } else {
+                    // Default 2-node volumes are [1/3, 2/3].
+                    assert!(
+                        (tank.ua_per_node()[0] - (ua_side_total / 3.0 + explicit_end)).abs()
+                            < 1e-12
+                    );
+                    assert!(
+                        (tank.ua_per_node()[1] - (2.0 * ua_side_total / 3.0 + explicit_end)).abs()
+                            < 1e-12
+                    );
+                }
+            }
+        }
+    }
+
+    /// Invalid explicit end-cap UA fails closed instead of silently producing
+    /// an unconserved or non-physical tank.
+    #[test]
+    fn explicit_end_cap_ua_rejects_invalid_values() {
+        for explicit_end in [
+            -1.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::MAX,
+            2.6, // 2 * 2.6 = 5.2 > 5.0
+        ] {
+            let result = StratifiedTank::new(StratifiedTankConfig {
+                n_nodes: 2,
+                height_m: 1.2,
+                diameter_m: 0.5,
+                ua_w_per_k: 5.0,
+                conductivity_w_m_k: 0.0,
+                initial_temp_c: 50.0,
+                element_nodes: [Some(0), Some(1)],
+                node_volumes_m3: None,
+                ua_end_cap_w_per_k: Some(explicit_end),
+            });
+            assert!(
+                matches!(result, Err(HaresError::Equipment(_))),
+                "ua_end_cap_w_per_k={explicit_end} must fail closed"
+            );
+        }
+    }
+
+    /// A uniform-temperature standby step loses exactly `ua_w_per_k * (T - ambient)`
+    /// to the surroundings, with no end-cap UA added on top.
+    #[test]
+    fn standby_skin_loss_matches_conserved_ua_times_delta_t() {
+        let mut tank = test_tank_with_ua(6, 5.0);
+        let ambient_c = 20.0;
+        tank.step(ambient_c, 0.0, 15.0, &[], Duration::from_secs(60))
+            .expect("standby step");
+
+        let initial_loss_w = 5.0 * (50.0 - ambient_c);
+        assert!(
+            (tank.skin_loss_w() - initial_loss_w).abs() < 0.1,
+            "standby skin loss {:.3} W must match ua_w_per_k * ΔT = {initial_loss_w} W \
+             (the +20% end-cap inflation would give {:.1} W)",
+            tank.skin_loss_w(),
+            1.2 * initial_loss_w
+        );
+    }
+
+    /// `update_node_telemetry_with_skin_loss` writes the caller's value on the
+    /// unregistered, warm, and re-registering fallback paths.
+    #[test]
+    fn update_node_telemetry_with_skin_loss_writes_the_caller_value() {
+        let mut tank = test_tank(2, 50.0);
+        let mut telemetry = hares_types::Telemetry::new();
+
+        tank.update_node_telemetry_with_skin_loss(&mut telemetry, 12.5);
+        assert_eq!(telemetry.get(tk::SKIN_LOSS_W), Some(12.5));
+
+        tank.update_node_telemetry_with_skin_loss(&mut telemetry, -3.25);
+        assert_eq!(telemetry.get(tk::SKIN_LOSS_W), Some(-3.25));
+
+        telemetry.unregister(tk::SKIN_LOSS_W);
+        tank.update_node_telemetry_with_skin_loss(&mut telemetry, 7.0);
+        assert_eq!(
+            telemetry.get(tk::SKIN_LOSS_W),
+            Some(7.0),
+            "the withdrawn channel is re-registered with the caller value"
+        );
+    }
+
+    /// `update_node_telemetry` delegates to the single-writer seam with the
+    /// tank's own post-step skin loss.
+    #[test]
+    fn update_node_telemetry_delegates_to_the_skin_loss_writer() {
+        let mut tank = test_tank_with_ua(2, 5.0);
+        let mut telemetry = hares_types::Telemetry::new();
+        tank.register_node_telemetry(&mut telemetry);
+        tank.step(20.0, 0.0, 15.0, &[], Duration::from_secs(60))
+            .expect("standby step");
+        let skin_loss_w = tank.skin_loss_w();
+        assert!(skin_loss_w > 0.0, "the hot tank loses heat: {skin_loss_w}");
+
+        tank.update_node_telemetry_with_skin_loss(&mut telemetry, 999.0);
+        assert_eq!(telemetry.get(tk::SKIN_LOSS_W), Some(999.0));
+
+        tank.update_node_telemetry(&mut telemetry);
+        assert_eq!(
+            telemetry.get(tk::SKIN_LOSS_W),
+            Some(skin_loss_w),
+            "delegation writes the tank's own skin loss"
         );
     }
 

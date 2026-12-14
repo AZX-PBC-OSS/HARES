@@ -2514,16 +2514,17 @@ mod tests {
     /// Tank at 50°C in a 20°C zone with explicit UA=5 W/K should produce a
     /// positive jacket loss in the thermal port after one step.
     ///
-    /// Total UA including end-caps = 5.0 + 2×(5.0×0.1) = 6.0 W/K.
-    /// Expected loss ≈ 6.0 × (50 - 20) = 180 W (pre-step estimate; exact value
-    /// depends on the Euler step cooling the tank slightly).
+    /// The tank model conserves the configured `ua_w_per_k` exactly, so the
+    /// expected loss is ~5.0 × (50 - 20) = 150 W (the Euler step cools the tank
+    /// marginally, so the post-step loss lands a hair below 150 W).
     #[test]
     fn jacket_loss_appears_in_thermal_port_when_tank_above_zone_temp() {
         use hares_types::ThermalCategory;
 
         let mut typed = typed_config();
-        typed.setpoint_c = Some(55.0);
-        // Start the tank at 50°C -- below setpoint so elements don't interfere with the loss signal.
+        // Hold the tank at its setpoint so the elements stay off and the
+        // thermal port carries only the jacket loss.
+        typed.setpoint_c = Some(50.0);
         typed.initial_tank_temp_c = Some(50.0);
         typed.ua_w_per_k = Some(5.0);
         typed.draw_flow_rate_kg_s = Some(0.0);
@@ -2551,12 +2552,13 @@ mod tests {
             "thermal port jacket ({jacket:.3} W) must match telemetry skin_loss_w ({telem:.3} W)"
         );
 
-        // Rough sanity: loss must be in the range [100, 300] W for UA=5 W/K, ΔT=30 K.
-        // Total UA with end-caps ≈ 6 W/K → ~180 W.  Allow ±50% for step dynamics.
+        // The whole-tank conductance is the configured UA, so the jacket loss
+        // is ~5 W/K × 30 K = 150 W, not the pre-fix ~180 W from the added
+        // end-cap UA. The Euler step cools the tank marginally, so allow a
+        // fraction of a watt.
         assert!(
-            jacket > 100.0 && jacket < 300.0,
-            "jacket loss {jacket:.1} W is outside plausible range [100, 300] W \
-             (UA≈6 W/K × ΔT=30 K ≈ 180 W)"
+            (jacket - 150.0).abs() < 0.5,
+            "jacket loss {jacket:.2} W must match conserved UA x ΔT = 150 W"
         );
     }
 
