@@ -3459,10 +3459,10 @@ none stays bitwise identical.
 
 `ResistanceWH::update_control` used to write the ramp-limited setpoint back
 onto `self.setpoint_c`. The dwelling thermal pipeline runs `update_control`
-at Step 1c (before actor decisions) and again at Step 2a (after control
-dispatch), and `ResistanceWH::step` ran it a third time, so every ramped
-`Dwelling::step` advanced the setpoint by `3 * max_rate * dt` instead of
-`1 * max_rate * dt`. `update_control` now previews against
+at Step 1c (via `prepare_control`'s default delegation before actor decisions)
+and again at Step 2a (after control dispatch), and `ResistanceWH::step` ran it
+a third time, so every ramped `Dwelling::step` advanced the setpoint by
+`3 * max_rate * dt` instead of `1 * max_rate * dt`. `update_control` now previews against
 `ramped_setpoint_c(env.time_step_secs())` without mutating `self.setpoint_c`
 (or `resolved_parameters()["setpoint_c"]`): it evaluates the safety cutout,
 DR/override/duty gate, grid-outage gate, thermostat hysteresis, and

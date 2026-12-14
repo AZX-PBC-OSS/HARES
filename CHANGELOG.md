@@ -13,6 +13,35 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Fixed: the electric resistance water heater's setpoint ramp advanced
+  three times per timestep. `update_control` now previews the ramped setpoint
+  without mutating committed state and `step` commits exactly one
+  `rate * dt` step, so `max_setpoint_ramp_rate_c_per_min` bounds a ramped run
+  at its configured rate instead of three times it. Demand-response setbacks,
+  `UnavailablePeriods` freeze protection, `thermal_release()` behavior, and
+  the coarse-step ideal-capacity and tempered-draw setpoints are unchanged.
+  `CHECKPOINT_VERSION` remains `31`, no checkpoint schema or version changes,
+  and no golden manifest moves.
+
+- Fixed: the storage water heater tank jacket R-value. `apply_jacket_r_value`
+  now applies the exterior blanket to the cylindrical side wall only, in
+  parallel with the unjacketed end caps, fittings, and flue paths, replacing
+  the previous formula that put the blanket in series with the entire tank
+  `1 / ua_w_per_k` (incorrectly wrapping the end caps and the gas central flue
+  loss). The pre-jacket side-wall resistance is the factory foam (2-inch
+  standard, or 1-inch on fuel-fired tanks below EF 0.7, classified from the
+  same raw EF/UEF authority the gas `skin_loss_fraction` uses) plus the
+  interior and exterior surface films. A high-EF tank whose effective
+  whole-tank resistance exceeds that factory skin resistance has its pre-jacket
+  side-wall conductance capped at its area-weighted share, keeping the adjusted
+  UA positive instead of going negative or unphysical.
+  Invalid jacket inputs (non-finite or negative UA or jacket R, or non-finite
+  or non-positive dimensions or derived areas) fail closed naming the
+  offending field and value, and a missing or zero jacket stays a bitwise
+  no-op. `CHECKPOINT_VERSION` remains `31`, no
+  checkpoint schema or version changes, and no golden manifest moves. See
+  [docs/PHYSICS_DECISIONS.md](docs/PHYSICS_DECISIONS.md).
+
 - Changed: the psychrometric inversions and the DX cooling coil's
   apparatus dew point solves are exact. Dew point, wet bulb from humidity
   ratio, the coil SHR's saturated-enthalpy residual and the coil bypass
@@ -106,35 +135,6 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   manifests and the CZ4A diagnostics snapshot are re-captured;
   `CHECKPOINT_VERSION` remains `30` and the movements are recorded in the
   numeric log under [docs/python.md](docs/python.md).
-
-- Fixed: the electric resistance water heater's setpoint ramp advanced
-  three times per timestep. `update_control` now previews the ramped setpoint
-  without mutating committed state and `step` commits exactly one
-  `rate * dt` step, so `max_setpoint_ramp_rate_c_per_min` bounds a ramped run
-  at its configured rate instead of three times it. Demand-response setbacks,
-  `UnavailablePeriods` freeze protection, `thermal_release()` behavior, and
-  the coarse-step ideal-capacity and tempered-draw setpoints are unchanged.
-  `CHECKPOINT_VERSION` remains `30`, no checkpoint schema or version changes,
-  and no golden manifest moves.
-
-- Fixed: the storage water heater tank jacket R-value. `apply_jacket_r_value`
-  now applies the exterior blanket to the cylindrical side wall only, in
-  parallel with the unjacketed end caps, fittings, and flue paths, replacing
-  the previous formula that put the blanket in series with the entire tank
-  `1 / ua_w_per_k` (incorrectly wrapping the end caps and the gas central flue
-  loss). The pre-jacket side-wall resistance is the factory foam (2-inch
-  standard, or 1-inch on fuel-fired tanks below EF 0.7, classified from the
-  same raw EF/UEF authority the gas `skin_loss_fraction` uses) plus the
-  interior and exterior surface films. A high-EF tank whose effective
-  whole-tank resistance exceeds that factory skin resistance has its pre-jacket
-  side-wall conductance capped at its area-weighted share, keeping the adjusted
-  UA positive instead of going negative or unphysical.
-  Invalid jacket inputs (non-finite or negative UA or jacket R, or non-finite
-  or non-positive dimensions or derived areas) fail closed naming the
-  offending field and value, and a missing or zero jacket stays a bitwise
-  no-op. `CHECKPOINT_VERSION` remains `30`, no
-  checkpoint schema or version changes, and no golden manifest moves. See
-  [docs/PHYSICS_DECISIONS.md](docs/PHYSICS_DECISIONS.md).
 
 - Changed: HPXML duct leakage is now charged exactly once. The ASHRAE 152
   duct distribution efficiency path already folds the fan-on infiltration
