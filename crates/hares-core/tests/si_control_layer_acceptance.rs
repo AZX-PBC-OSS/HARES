@@ -60,11 +60,25 @@ fn sim_config() -> SimulationConfig {
 }
 
 fn der_pv_battery_900s() -> Dwelling {
+    let cfg = sim_config();
+    der_pv_battery_with(BATTERY_OVERRIDE, cfg.start_time, cfg.duration)
+}
+
+/// Build a PV + battery dwelling over a caller-chosen BMS override and
+/// simulation window, sharing the golden fixtures' inputs.
+fn der_pv_battery_with(
+    bms_override: &str,
+    start_time: chrono::DateTime<chrono::FixedOffset>,
+    duration: Duration,
+) -> Dwelling {
     let root = project_root();
+    let mut cfg = sim_config();
+    cfg.start_time = start_time;
+    cfg.duration = duration;
     let mut overrides = serde_json::Map::new();
     overrides.insert(
         "Battery".to_string(),
-        serde_json::json!({ "bms_mode": BATTERY_OVERRIDE }),
+        serde_json::json!({ "bms_mode": bms_override }),
     );
     Dwelling::from_config(DwellingConfig {
         hpxml: InputSource::Path(
@@ -77,14 +91,9 @@ fn der_pv_battery_900s() -> Dwelling {
             root.join("data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
         ),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
-        settings: DwellingSettings::new(
-            sim_config(),
-            Some(serde_json::Value::Object(overrides)),
-            1,
-            None,
-        ),
+        settings: DwellingSettings::new(cfg, Some(serde_json::Value::Object(overrides)), 1, None),
     })
-    .expect("the der_pv_battery_900s dwelling builds")
+    .expect("the der_pv_battery dwelling builds")
 }
 
 /// Every `ActorParameter` row the SI move adds: the old parameter name
@@ -364,4 +373,103 @@ fn actor_columns_keep_their_reporting_unit() {
         compared += 1;
     }
     assert!(compared > 0, "the column carried at least one written cell");
+}
+
+fn der_pv_battery_midday(surplus_deadband_w: f64) -> Dwelling {
+    let bms_override = serde_json::json!({
+        "SelfConsumption": {
+            "min_soc": 0.1,
+            "max_soc": 0.95,
+            "solar_only_charging": false,
+            "surplus_deadband_w": surplus_deadband_w,
+        }
+    })
+    .to_string();
+    let start_time = chrono::DateTime::parse_from_rfc3339("2023-06-01T12:00:00-07:00")
+        .expect("the midday start time parses");
+    der_pv_battery_with(&bms_override, start_time, Duration::seconds(7200))
+}
+
+fn last_row_f64(dwelling: &Dwelling, column: &str, step_index: usize) -> f64 {
+    let batches = dwelling.flushed_batches();
+    let last = batches.last().expect("a row is flushed per step");
+    let col = last
+        .column_by_name(column)
+        .unwrap_or_else(|| panic!("missing column {column} at step {step_index}"));
+    let arr = col
+        .as_any()
+        .downcast_ref::<arrow::array::Float64Array>()
+        .expect("float64 column");
+    let last_row = arr.len() - 1;
+    assert!(
+        !arr.is_null(last_row),
+        "column {column} was null at step {step_index}"
+    );
+    arr.value(last_row)
+}
+
+/// On an assembled PV+battery dwelling running `BmsMode::SelfConsumption`,
+/// `surplus_deadband_w` must be evaluated in SI watts by both `decide()` and
+/// `adjust_for_pv()`. A 10,000 W deadband exceeds residential PV surplus and
+/// deficit on every midday step and must hold the BMS idle throughout, while a
+/// 0 W deadband actively charges or discharges on the same steps.
+#[test]
+fn bms_surplus_deadband_w_suppresses_charging_within_deadband_on_assembled_dwelling() {
+    let mut baseline = der_pv_battery_midday(0.0);
+    let mut deadband = der_pv_battery_midday(10_000.0);
+
+    let action_col = "actor:BatteryManagementActor:Battery:bms_action";
+    let toggled_col = "actor:BatteryManagementActor:Battery:bms_toggled";
+    let pv_col = "actor:BatteryManagementActor:Battery:pv_kw";
+    let load_col = "actor:BatteryManagementActor:Battery:load_kw";
+
+    let mut baseline_active = false;
+    let mut surplus_above_10w = false;
+
+    for step_index in 0..8 {
+        baseline.step().expect("baseline dwelling steps");
+        deadband.step().expect("deadband dwelling steps");
+
+        let base_action = last_row_f64(&baseline, action_col, step_index);
+        let base_pv_kw = last_row_f64(&baseline, pv_col, step_index);
+        let base_load_kw = last_row_f64(&baseline, load_col, step_index);
+        let abs_surplus_w = ((base_pv_kw - base_load_kw) * 1000.0).abs();
+
+        if base_action != 0.0 {
+            baseline_active = true;
+        }
+        if abs_surplus_w > 10.0 {
+            surplus_above_10w = true;
+        }
+        assert!(
+            abs_surplus_w < 10_000.0,
+            "precondition: step {step_index} |surplus| = {abs_surplus_w} W must stay below 10,000 W"
+        );
+
+        let db_action = last_row_f64(&deadband, action_col, step_index);
+        assert_eq!(
+            db_action, 0.0,
+            "step {step_index}: 10,000 W deadband must keep BMS idle (action 0.0), got {db_action}"
+        );
+        // Step 0 has no SOC reading yet (`idle:no_soc`); step 1 is the
+        // one-time transition to `idle:self_consumption` once SOC is
+        // available. From step 2 the action string is settled, so any toggle
+        // is a real direction change the deadband must prevent.
+        if step_index >= 2 {
+            let db_toggled = last_row_f64(&deadband, toggled_col, step_index);
+            assert_eq!(
+                db_toggled, 0.0,
+                "step {step_index}: 10,000 W deadband must not toggle after initial idle, got {db_toggled}"
+            );
+        }
+    }
+
+    assert!(
+        baseline_active,
+        "precondition: 0 W deadband baseline must enter charge or discharge during midday window"
+    );
+    assert!(
+        surplus_above_10w,
+        "precondition: midday window must have |surplus| > 10 W so a 1000x-shrunk deadband trips"
+    );
 }
