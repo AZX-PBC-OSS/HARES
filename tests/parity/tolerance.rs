@@ -301,10 +301,11 @@ mod tests {
     }
 
     #[test]
-    fn mae_fails_closed_on_non_finite_cells() {
+    fn mae_fails_closed_on_non_finite_inputs() {
         assert_eq!(mae(&[f64::NAN], &[0.0]), f64::INFINITY);
         assert_eq!(mae(&[0.0], &[f64::INFINITY]), f64::INFINITY);
         assert!(!check_absolute_mae("m", &[f64::NAN], &[0.0], 1.0).passed);
+        assert!(!check_absolute_mae("m", &[0.0], &[0.0], f64::INFINITY).passed);
     }
 
     #[test]
@@ -315,6 +316,7 @@ mod tests {
             f64::INFINITY
         );
         assert!(!check_relative_percent("m", f64::NAN, 1.0, 1.0).passed);
+        assert!(!check_relative_percent("m", 1.0, 1.0, f64::INFINITY).passed);
     }
 
     #[test]
@@ -371,6 +373,7 @@ mod tests {
         assert!(!check_recorded_divergence("m", 10.0, 10.0, f64::NAN, 10.0, 2.0).passed);
         assert!(!check_recorded_divergence("m", 10.0, 10.0, 10.0, f64::INFINITY, 2.0).passed);
         assert!(!check_recorded_divergence("m", 10.0, 10.0, 10.0, 10.0, f64::NAN).passed);
+        assert!(!check_recorded_divergence("m", 10.0, 10.0, 10.0, 10.0, f64::INFINITY).passed);
     }
 
     #[test]

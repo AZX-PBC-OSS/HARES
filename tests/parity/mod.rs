@@ -3513,7 +3513,7 @@ mod water_heater_policy_tests {
     #[test]
     fn active_fixture_passes_and_reports_both_sides() {
         let observation = require_active_compressor(
-            &policy(30, false),
+            &policy(ROWS, false),
             &hpwh_roster(),
             &actual(compressor_modes(&[])),
             &active_reference(),
@@ -3562,17 +3562,23 @@ mod water_heater_policy_tests {
     }
 
     #[test]
-    fn hares_backup_takeover_is_allowed_when_the_policy_permits_it() {
+    fn backup_takeover_is_allowed_on_both_sides_when_the_policy_permits_it() {
+        let mut reference = active_reference();
+        let mut delivered = vec![Some(1500.0); ROWS];
+        delivered[7] = Some(3000.0);
+        reference.insert(OCHRE_HPWH_DELIVERED_COLUMN.to_string(), delivered);
+
         let observation = require_active_compressor(
             &policy(30, true),
             &hpwh_roster(),
             &actual(compressor_modes(&[(5, OperatingMode::BackupElement)])),
-            &active_reference(),
+            &reference,
             ROWS,
             "fixture-permitted",
         )
-        .expect("a permitted backup takeover does not fail the compressor gate");
+        .expect("a permitted backup takeover does not fail either side's compressor gate");
         assert_eq!(observation.actual_steps, ROWS - 1);
+        assert_eq!(observation.reference_steps, ROWS);
     }
 
     #[test]
@@ -3664,6 +3670,25 @@ mod water_heater_policy_tests {
     }
 
     #[test]
+    fn ochre_missing_backup_gate_columns_fail_closed() {
+        for column in [OCHRE_HPWH_MAX_CAPACITY_COLUMN, OCHRE_HPWH_DELIVERED_COLUMN] {
+            let mut reference = active_reference();
+            reference.remove(column);
+            let err = require_active_compressor(
+                &policy(30, false),
+                &hpwh_roster(),
+                &actual(compressor_modes(&[])),
+                &reference,
+                ROWS,
+                "fixture-incomplete-ref",
+            )
+            .expect_err("the no-backup gate must require both capacity and delivered heat");
+            assert!(err.contains(column), "{err}");
+            assert!(err.contains("side=reference"), "{err}");
+        }
+    }
+
+    #[test]
     fn ochre_backup_takeover_above_capacity_fails_when_disallowed() {
         let mut reference = active_reference();
         let mut delivered = vec![Some(1500.0); ROWS];
@@ -3684,32 +3709,28 @@ mod water_heater_policy_tests {
     }
 
     #[test]
-    fn non_hpwh_roster_fails_authoring() {
-        let roster = vec![
-            ReconciledInstance {
-                name: "Gas Water Heater".to_string(),
-                end_use: "Water Heating".to_string(),
-                fuel: FuelType::Gas,
-                is_hp_heater: false,
-            },
-            ReconciledInstance {
-                name: "Gas Water Heater".to_string(),
-                end_use: "Water Heating".to_string(),
-                fuel: FuelType::Gas,
-                is_hp_heater: false,
-            },
-        ];
-        let err = require_active_compressor(
-            &policy(30, false),
-            &roster,
-            &actual(compressor_modes(&[])),
-            &active_reference(),
-            ROWS,
-            "fixture-not-hpwh",
-        )
-        .expect_err("a fixture without a single Heat Pump Water Heater must fail authoring");
-        assert!(err.contains("fixture-not-hpwh"), "{err}");
-        assert!(err.contains("exactly one"), "{err}");
+    fn invalid_water_heater_rosters_fail_authoring() {
+        let gas_only = vec![ReconciledInstance {
+            name: "Gas Water Heater".to_string(),
+            end_use: "Water Heating".to_string(),
+            fuel: FuelType::Gas,
+            is_hp_heater: false,
+        }];
+        let mut duplicate_hpwh = hpwh_roster();
+        duplicate_hpwh.extend(hpwh_roster());
+        for roster in [gas_only, duplicate_hpwh] {
+            let err = require_active_compressor(
+                &policy(30, false),
+                &roster,
+                &actual(compressor_modes(&[])),
+                &active_reference(),
+                ROWS,
+                "fixture-invalid-roster",
+            )
+            .expect_err("a fixture without exactly one Heat Pump Water Heater must fail authoring");
+            assert!(err.contains("fixture-invalid-roster"), "{err}");
+            assert!(err.contains("exactly one"), "{err}");
+        }
     }
 
     #[test]
@@ -3778,6 +3799,18 @@ mod parity_metric_contract_tests {
     }
 
     #[test]
+    fn required_metrics_include_hvac_for_a_cooling_only_roster() {
+        let roster = vec![instance(
+            "Air Conditioner",
+            "HVAC Cooling",
+            FuelType::Electric,
+        )];
+        let metrics = required_metrics(&roster, 3, false);
+        assert!(metrics.contains(&ParityMetric::ShortWindowHvacEnergy));
+        assert!(metrics.contains(&ParityMetric::PeakHvacPower));
+    }
+
+    #[test]
     fn required_metrics_add_attic_temperature_only_at_verbosity_five() {
         let roster = vec![instance("Ideal HVAC", "HVAC Heating", FuelType::Electric)];
         let unconditioned = ParityMetric::ZoneTempUnconditioned {
@@ -3785,6 +3818,7 @@ mod parity_metric_contract_tests {
         };
         assert!(!required_metrics(&roster, 3, true).contains(&unconditioned));
         assert!(!required_metrics(&roster, 7, false).contains(&unconditioned));
+        assert!(required_metrics(&roster, 5, true).contains(&unconditioned));
         assert!(required_metrics(&roster, 7, true).contains(&unconditioned));
     }
 
@@ -3899,6 +3933,11 @@ mod parity_metric_contract_tests {
 
     #[test]
     fn active_hpwh_keeps_one_narrow_attributed_relative_band() {
+        assert_eq!(
+            default_band(ParityMetric::WaterHeaterEnergy),
+            ToleranceBand::RelativePercent { max_percent: 0.5 },
+            "the global water-heater band stays at 0.5 %"
+        );
         let rule = fixture_rule("cz4a_ashp_hpwh_active", ParityMetric::WaterHeaterEnergy);
         assert_eq!(
             rule,
