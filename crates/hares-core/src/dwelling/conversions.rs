@@ -1837,7 +1837,7 @@ pub(crate) fn validate_equipment_override_keys(
 ) -> Result<()> {
     use std::collections::{BTreeMap, BTreeSet};
 
-    // A non-object payload (a bare string, array, or number — reachable
+    // A non-object payload (a bare string, array, or number, reachable
     // from the Python surface, which converts any Python object into the
     // `overrides` field) can never name an equipment, so it would silently
     // no-op the entire override channel: `overrides = "ReproEV1"` is the
@@ -2281,29 +2281,30 @@ pub(crate) fn flue_or_chimney_in_conditioned_space(
     Ok(false)
 }
 
-/// The `zone_id` a spec's typed payload or raw parameters carry.
-fn spec_zone_id(spec: &hares_input::EquipmentSpec) -> Option<usize> {
+/// A value from a spec's typed payload or raw parameters. A present typed
+/// value is authoritative, including an explicit null landed by the
+/// spec-level override channel. Only an omitted field falls back to the raw
+/// bag a spec pending autosizing carries.
+fn spec_payload_value<'a>(spec: &'a hares_input::EquipmentSpec, key: &str) -> Option<&'a Value> {
     if let Some(typed) = &spec.typed_config
         && let ConfigPayload::Typed { data, .. } = &typed.payload
-        && let Some(zone_id) = data.get("zone_id").and_then(Value::as_u64)
+        && let Some(value) = data.get(key)
     {
-        return usize::try_from(zone_id).ok();
+        return Some(value);
     }
-    spec.parameters
-        .get("zone_id")
+    spec.parameters.get(key)
+}
+
+/// The `zone_id` a spec's typed payload or raw parameters carry.
+fn spec_zone_id(spec: &hares_input::EquipmentSpec) -> Option<usize> {
+    spec_payload_value(spec, "zone_id")
         .and_then(Value::as_u64)
-        .map(|zone_id| zone_id as usize)
+        .and_then(|zone_id| usize::try_from(zone_id).ok())
 }
 
 /// The `f64` a spec's typed payload or raw parameters carry at `key`.
 fn spec_payload_f64(spec: &hares_input::EquipmentSpec, key: &str) -> Option<f64> {
-    if let Some(typed) = &spec.typed_config
-        && let ConfigPayload::Typed { data, .. } = &typed.payload
-        && let Some(value) = data.get(key).and_then(Value::as_f64)
-    {
-        return Some(value);
-    }
-    spec.parameters.get(key).and_then(Value::as_f64)
+    spec_payload_value(spec, key).and_then(Value::as_f64)
 }
 
 /// The energy factor equivalent of a uniform energy factor
@@ -8641,12 +8642,8 @@ pub(super) mod tests {
     /// identity instead of being normalized into a valid mode.
     #[test]
     fn malformed_instance_bms_mode_fails_battery_validation() {
-        let spec = named(battery_spec(), "Battery #2");
-        let overrides = json!({
-            "Battery": {"bms_mode": {"SelfConsumption": {
-                "min_soc": 0.1, "max_soc": 0.9, "solar_only_charging": false
-            }}},
-            "Battery #2": {"bms_mode": {
+        for malformed in [
+            json!({
                 "SelfConsumption": {
                     "min_soc": 0.2, "max_soc": 0.9, "solar_only_charging": false
                 },
@@ -8654,13 +8651,22 @@ pub(super) mod tests {
                     "target_soc": 0.5, "charge_from_grid": true,
                     "charge_rate_fraction": 0.3
                 }
-            }}
-        });
-        let err = super::validate_battery_controls(&[spec], &overrides, "battery.xml")
-            .expect_err("an externally tagged enum cannot have two variants");
-        let message = err.to_string();
-        assert!(message.contains("Battery #2"), "{message}");
-        assert!(message.contains("bms_mode"), "{message}");
+            }),
+            json!({}),
+        ] {
+            let spec = named(battery_spec(), "Battery #2");
+            let overrides = json!({
+                "Battery": {"bms_mode": {"SelfConsumption": {
+                    "min_soc": 0.1, "max_soc": 0.9, "solar_only_charging": false
+                }}},
+                "Battery #2": {"bms_mode": malformed}
+            });
+            let err = super::validate_battery_controls(&[spec], &overrides, "battery.xml")
+                .expect_err("an externally tagged enum must have exactly one variant");
+            let message = err.to_string();
+            assert!(message.contains("Battery #2"), "{message}");
+            assert!(message.contains("bms_mode"), "{message}");
+        }
     }
 
     /// Raw-load instance layers compose numbered parameters with the cycle
@@ -8822,6 +8828,88 @@ pub(super) mod tests {
             )
             .expect("the sibling's flue rule resolves"),
             "the sibling takes the class's high efficiency"
+        );
+
+        // The spec-level channel lands the same terminal null on an optional
+        // efficiency while its raw bag retains the pre-override value. The
+        // flue rule must not resurrect that stale value.
+        let mut spec_level = typed_gas_water_heater_spec(None);
+        spec_level
+            .parameters
+            .insert("energy_factor".to_string(), json!(0.9));
+        spec_level
+            .parameters
+            .insert("uniform_energy_factor".to_string(), json!(0.5));
+        let ConfigPayload::Typed { data, .. } = &mut spec_level
+            .typed_config
+            .as_mut()
+            .expect("typed water heater")
+            .payload
+        else {
+            unreachable!()
+        };
+        data["energy_factor"] = json!(0.9);
+        data["uniform_energy_factor"] = json!(0.5);
+        spec_level
+            .typed_overrides
+            .insert("energy_factor".to_string(), Value::Null);
+        apply_spec_bag_to_typed_config(&mut spec_level).expect("the spec-level null lands");
+        let merged = merged_equipment_config(&spec_level, &json!({})).expect("the config merges");
+        let cfg = merged
+            .require_typed::<hares_equipment::GasWaterHeaterConfig>("Gas Water Heater")
+            .expect("the typed water heater reads");
+        assert_eq!(
+            cfg.energy_factor, None,
+            "the spec-level null unsets the efficiency the equipment reads"
+        );
+        assert_eq!(
+            cfg.uniform_energy_factor,
+            Some(0.5),
+            "a valid UEF remains for equipment initialization"
+        );
+        assert!(
+            super::flue_or_chimney_in_conditioned_space(
+                &env,
+                &building,
+                &[spec_level],
+                &json!({}),
+            )
+            .expect("the spec-level flue rule resolves"),
+            "the spec-level null exposes the low UEF, so the default is true"
+        );
+    }
+
+    /// A spec-level null zone follows the same conditioned-space default as
+    /// equipment initialization instead of resurrecting the raw bag's zone.
+    #[test]
+    fn spec_level_null_zone_uses_conditioned_default_for_flue() {
+        let mut spec = gas_furnace_spec();
+        spec.parameters.insert("zone_id".to_string(), json!(2));
+        let ConfigPayload::Typed { data, .. } =
+            &mut spec.typed_config.as_mut().expect("typed furnace").payload
+        else {
+            unreachable!()
+        };
+        data["zone_id"] = json!(2);
+        spec.typed_overrides
+            .insert("zone_id".to_string(), Value::Null);
+        apply_spec_bag_to_typed_config(&mut spec).expect("the spec-level null lands");
+
+        let building = minimal_building(
+            vec![test_zone(ZoneType::Conditioned), test_zone(ZoneType::Attic)],
+            Vec::new(),
+        );
+        let mut env = env_with_humidity_zone(1, 0.008);
+        env.zones.push(hares_types::ZoneState {
+            id: hares_types::ZoneId(2),
+            temperature_c: 5.0,
+            humidity_ratio: 0.005,
+            volume_m3: 100.0,
+        });
+        assert!(
+            super::flue_or_chimney_in_conditioned_space(&env, &building, &[spec], &json!({}))
+                .expect("the flue rule resolves"),
+            "the null zone takes the conditioned default, so the low AFUE sets the flag"
         );
     }
 

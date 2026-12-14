@@ -148,8 +148,9 @@ const EXTERNAL_ENUM_OBJECT_KEYS: [&str; 2] = ["bms_mode", "base_mode"];
 /// Whether merging `over` over `base` switches a tagged enum variant and so
 /// must replace the object wholesale instead of deep-merging it. Covers the
 /// internal tags (`model`, `kind`, `type`) and the externally tagged object
-/// fields (`bms_mode`, `base_mode`). A malformed external object (more than
-/// one key) is never collapsed: it is left for typed validation to reject.
+/// fields (`bms_mode`, `base_mode`). A malformed override object (zero or
+/// multiple keys) replaces the lower value so it cannot disappear into that
+/// variant; a malformed multi-key lower object is never collapsed.
 fn tagged_variant_changed(key: &str, base: &Map<String, Value>, over: &Map<String, Value>) -> bool {
     if INTERNAL_ENUM_TAG_KEYS.iter().any(|tag| {
         matches!(
@@ -159,8 +160,13 @@ fn tagged_variant_changed(key: &str, base: &Map<String, Value>, over: &Map<Strin
     }) {
         return true;
     }
-    if EXTERNAL_ENUM_OBJECT_KEYS.contains(&key) && base.len() == 1 && over.len() == 1 {
-        return base.keys().next() != over.keys().next();
+    if EXTERNAL_ENUM_OBJECT_KEYS.contains(&key) {
+        if over.len() != 1 {
+            return true;
+        }
+        if base.len() == 1 {
+            return base.keys().next() != over.keys().next();
+        }
     }
     false
 }
@@ -954,6 +960,12 @@ mod tests {
                 json!({"bms_mode": {"SelfConsumption": {"min_soc": 0.1}}}),
                 json!({"bms_mode": {"SelfConsumption": {"min_soc": 0.2}, "BackupReserve": {"reserve_soc": 0.3}}}),
                 json!({"bms_mode": {"SelfConsumption": {"min_soc": 0.2}, "BackupReserve": {"reserve_soc": 0.3}}}),
+            ),
+            (
+                "empty external object does not disappear into the lower variant",
+                json!({"bms_mode": {"SelfConsumption": {"min_soc": 0.1}}}),
+                json!({"bms_mode": {}}),
+                json!({"bms_mode": {}}),
             ),
         ];
 
