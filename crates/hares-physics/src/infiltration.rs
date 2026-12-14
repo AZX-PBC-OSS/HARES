@@ -27,6 +27,7 @@
 //! - ASHRAE Handbook of Fundamentals 2021, Chapter 16.
 //! - EnergyPlus ERM 26.1 — AirflowNetwork Model: AIM-2 Enhanced Model.
 
+use crate::constants::CFM_PER_M3_S;
 use crate::units::*;
 use hares_types::HaresError;
 
@@ -234,18 +235,20 @@ pub fn wind_incidence_angle_deg(opening_azimuth_deg: f64, wind_direction_deg: f6
     }
 }
 
-/// ASHRAE 152 duct-leakage/infiltration interaction -- superposition formula.
+/// ASHRAE 152 duct-leakage/infiltration interaction, superposition formula.
 ///
 /// When the HVAC fan is running, unbalanced duct leakage pressurises or
-/// depressurises the house, shifting the natural infiltration rate.  ASHRAE
-/// Standard 152 §9.3 gives the adjusted infiltration flow:
+/// depressurises the house, shifting the natural infiltration rate. ASHRAE
+/// Standard 152 defines this empirical interaction in IP units (house volume
+/// in ft^3, leakage flows in CFM); evaluating its 1.5 and 0.67 exponents
+/// directly in SI would not reproduce the standard:
 ///
 /// ```text
-/// infil_fan_off  = 0.35 × house_volume_m3 / 60          [m³/s]  (ASHRAE 152 baseline)
-/// imb            = |supply_leakage_m3_s - return_leakage_m3_s|   [m³/s]
+/// infil_fan_off  = 0.35 * house_volume_ft3 / 60                   [CFM] (ASHRAE 152 baseline)
+/// imb            = |supply_leakage_cfm - return_leakage_cfm|      [CFM]
 ///
-/// if supply > return:  adjusted = (baseline^1.5 + imb^1.5)^0.67  (pressurisation → more infiltration)
-/// elif imb > baseline: adjusted = 0                               (large depressurisation dominates)
+/// if supply > return:  adjusted = (baseline^1.5 + imb^1.5)^0.67  (pressurisation: more infiltration)
+/// elif imb > baseline: adjusted = 0                              (large depressurisation dominates)
 /// else:                adjusted = (baseline^1.5 - imb^1.5)^0.67  (partial depressurisation)
 /// ```
 ///
@@ -255,11 +258,16 @@ pub fn wind_incidence_angle_deg(opening_azimuth_deg: f64, wind_direction_deg: f6
 /// - `return_leakage_m3_s`: return duct leakage flow during fan operation [m³/s]
 /// - `house_volume_m3`: conditioned zone volume (m³)
 ///
-/// Returns the adjusted infiltration flow [m³/s].  When both leakage flows are
-/// zero the function is a no-op (returns `base_infil_m3_s` unchanged).
+/// Returns the adjusted infiltration flow [m³/s]: the caller's base rate scaled
+/// by the dimensionless `adjusted / infil_fan_off` ratio, so stack and wind
+/// effects in `base_infil_m3_s` carry through. When both leakage flows are zero
+/// the function is a no-op (returns `base_infil_m3_s` unchanged). Otherwise,
+/// a zero base rate or a zero house volume yields `0.0` rather than an
+/// undefined ratio.
 ///
 /// # References
-/// - ASHRAE Standard 152-2004 §9.3, Eq. 9.3 (infiltration interaction).
+/// - ASHRAE Standard 152-2004, duct system efficiency method (duct leakage and
+///   envelope infiltration interaction).
 /// - Infiltration in ASHRAE's Residential Ventilation Standards (Sherman, 2008).
 pub fn duct_leakage_infiltration_m3_s(
     base_infil_m3_s: f64,
@@ -271,27 +279,40 @@ pub fn duct_leakage_infiltration_m3_s(
         return base_infil_m3_s;
     }
 
-    // ASHRAE 152 §9.3 baseline: 0.35 × V / 60  [m³/s]
-    let infil_fan_off = 0.35 * house_volume_m3 / 60.0;
-    let imb = (supply_leakage_m3_s - return_leakage_m3_s).abs();
+    // ASHRAE 152 defines this empirical interaction in IP units: house volume
+    // in ft^3, leakage flows in CFM. Evaluating the 1.5 / 0.67 expression
+    // directly in SI does not reproduce the standard's result.
+    let house_volume_ft3 = volume_m3_to_ft3(house_volume_m3);
+    let supply_cfm = supply_leakage_m3_s * CFM_PER_M3_S;
+    let return_cfm = return_leakage_m3_s * CFM_PER_M3_S;
 
-    let adjusted = if supply_leakage_m3_s > return_leakage_m3_s {
+    let infil_fan_off_cfm = 0.35 * house_volume_ft3 / 60.0;
+    let imb_cfm = (supply_cfm - return_cfm).abs();
+
+    let adjusted_cfm = if supply_cfm > return_cfm {
         // Pressurisation: infiltration increases above baseline.
-        libm::pow(libm::pow(infil_fan_off, 1.5) + libm::pow(imb, 1.5), 0.67)
-    } else if imb > infil_fan_off {
+        libm::pow(
+            libm::pow(infil_fan_off_cfm, 1.5) + libm::pow(imb_cfm, 1.5),
+            0.67,
+        )
+    } else if imb_cfm > infil_fan_off_cfm {
         // Large depressurisation dominates: all envelope leakage becomes exfiltration.
         0.0
     } else {
         // Partial depressurisation: baseline partially suppressed.
-        libm::pow(libm::pow(infil_fan_off, 1.5) - libm::pow(imb, 1.5), 0.67)
+        libm::pow(
+            libm::pow(infil_fan_off_cfm, 1.5) - libm::pow(imb_cfm, 1.5),
+            0.67,
+        )
     };
 
-    // The ASHRAE 152 formula replaces the `infil_fan_off` term.  We scale the
-    // caller's base rate by the same ratio so it also captures stack/wind effects.
-    if infil_fan_off > 0.0 {
-        base_infil_m3_s * (adjusted / infil_fan_off)
+    // The ASHRAE 152 formula replaces the `infil_fan_off` term. We scale the
+    // caller's base rate by the same dimensionless ratio so it also captures
+    // stack/wind effects. A zero base or zero-volume baseline has no ratio.
+    if base_infil_m3_s == 0.0 || infil_fan_off_cfm <= 0.0 {
+        0.0
     } else {
-        adjusted
+        base_infil_m3_s * (adjusted_cfm / infil_fan_off_cfm)
     }
 }
 
@@ -1664,70 +1685,88 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // duct_leakage_infiltration_m3_s -- ASHRAE 152 §9.3 superposition
+    // duct_leakage_infiltration_m3_s -- ASHRAE 152 IP superposition
     // -----------------------------------------------------------------------
 
-    #[test]
-    fn duct_leakage_zero_is_noop() {
-        // When both leakage flows are zero the function must return the base rate unchanged.
-        let base = 0.05;
-        let result = duct_leakage_infiltration_m3_s(base, 0.0, 0.0, 300.0);
-        approx_eq(result, base, 1e-15);
+    /// The SI inputs for a `house_volume_ft3` house with the given supply and
+    /// return leakage in CFM, plus a fixed natural base infiltration rate.
+    fn ip_duct_case(
+        house_volume_ft3: f64,
+        supply_cfm: f64,
+        return_cfm: f64,
+    ) -> (f64, f64, f64, f64) {
+        (
+            0.05,
+            supply_cfm / CFM_PER_M3_S,
+            return_cfm / CFM_PER_M3_S,
+            volume_ft3_to_m3(house_volume_ft3),
+        )
     }
 
+    /// The pressurisation ratio on the real CFM25 sample: 75/25 CFM25 in a
+    /// 21,600 ft^3 house reproduces ASHRAE 152's adjusted/baseline ratio.
+    /// The same ratio `ashrae152::calculate_dse` evaluates, so the standalone
+    /// path and the DSE owner agree.
     #[test]
-    fn supply_greater_than_return_increases_infiltration() {
-        // Supply > return pressurises house → adjusted > base.
-        let volume_m3 = 300.0;
-        let base = 0.35 * volume_m3 / 60.0; // set base equal to infil_fan_off for clean ratio
-        let supply = 0.04; // m³/s supply leakage
-        let result = duct_leakage_infiltration_m3_s(base, supply, 0.0, volume_m3);
+    fn duct_leakage_pressurisation_matches_ashrae_152_ip_ratio() {
+        let (base, supply, ret, volume) = ip_duct_case(21_600.0, 75.0, 25.0);
+        let result = duct_leakage_infiltration_m3_s(base, supply, ret, volume);
+        approx_eq(result / base, 1.189_668_9, 1e-6);
+    }
+
+    /// Partial depressurisation: the mirrored 25/75 CFM25 imbalance suppresses
+    /// infiltration below baseline without driving it to zero.
+    #[test]
+    fn duct_leakage_partial_depressurisation_suppresses_below_baseline() {
+        let (base, supply, ret, volume) = ip_duct_case(21_600.0, 25.0, 75.0);
+        let result = duct_leakage_infiltration_m3_s(base, supply, ret, volume);
+        let infil_fan_off_cfm = 0.35 * 21_600.0 / 60.0;
+        let expected_ratio = libm::pow(
+            libm::pow(infil_fan_off_cfm, 1.5) - libm::pow(50.0_f64, 1.5),
+            0.67,
+        ) / infil_fan_off_cfm;
         assert!(
-            result > base,
-            "supply > return must increase infiltration: base={base:.4}, result={result:.4}"
+            result > 0.0 && result < base,
+            "partial depressurisation must suppress but not zero infiltration: \
+             base={base:.6}, result={result:.6}"
+        );
+        approx_eq(result / base, expected_ratio, 1e-9);
+    }
+
+    /// Depressurisation dominance: an imbalance larger than the fan-off
+    /// baseline (126 CFM here) drives the result to exactly zero.
+    #[test]
+    fn duct_leakage_depressurisation_dominance_drives_infiltration_to_zero() {
+        let (base, supply, ret, volume) = ip_duct_case(21_600.0, 0.0, 200.0);
+        let result = duct_leakage_infiltration_m3_s(base, supply, ret, volume);
+        assert_eq!(result, 0.0);
+    }
+
+    /// Balanced leakage (imb = 0) leaves the ASHRAE 152 baseline in place up to
+    /// the exponent pair's small non-linearity (1.5 * 0.67 = 1.005, so the
+    /// ratio is `infil_fan_off^0.005`, a few percent at residential CFM).
+    #[test]
+    fn duct_leakage_balanced_tracks_the_baseline_non_linearity() {
+        let (base, supply, ret, volume) = ip_duct_case(21_600.0, 40.0, 40.0);
+        let result = duct_leakage_infiltration_m3_s(base, supply, ret, volume);
+        let infil_fan_off_cfm = 0.35_f64 * 21_600.0 / 60.0;
+        approx_eq(result / base, infil_fan_off_cfm.powf(0.005), 1e-9);
+        assert!(
+            (result - base).abs() / base < 0.03,
+            "balanced leakage must stay within 3% of base: base={base}, result={result}"
         );
     }
 
+    /// A zero base rate or a zero house volume yields zero, never a NaN from
+    /// dividing by an undefined fan-off baseline.
     #[test]
-    fn return_greater_than_supply_decreases_infiltration() {
-        // Return > supply depressurises house → adjusted substantially < base.
-        // Use a large return leakage (50% of infil_fan_off) to ensure the
-        // depressurisation effect exceeds the formula's ~0.5% non-linearity.
-        let volume_m3 = 300.0;
-        let infil_fan_off = 0.35 * volume_m3 / 60.0; // 1.75 m³/s
-        let base = infil_fan_off;
-        let ret = infil_fan_off * 0.5; // 0.875 m³/s -- well above the 1% threshold
-        let result = duct_leakage_infiltration_m3_s(base, 0.0, ret, volume_m3);
-        assert!(
-            result < base * 0.99,
-            "significant return > supply must decrease infiltration by >1%: base={base:.4}, result={result:.4}"
+    fn duct_leakage_zero_base_or_zero_volume_is_zero() {
+        let (_, supply, ret, volume) = ip_duct_case(21_600.0, 75.0, 25.0);
+        assert_eq!(
+            duct_leakage_infiltration_m3_s(0.0, supply, ret, volume),
+            0.0
         );
-    }
-
-    #[test]
-    fn large_return_dominance_drives_infiltration_to_zero() {
-        // When return leakage imbalance exceeds infil_fan_off, the result must be zero.
-        let volume_m3 = 300.0;
-        let base = 0.35 * volume_m3 / 60.0; // infil_fan_off = 0.35 * 300 / 60 = 1.75 m³/s
-        // imb = 100 m³/s >> infil_fan_off → exfiltration dominates
-        let result = duct_leakage_infiltration_m3_s(base, 0.0, 100.0, volume_m3);
-        approx_eq(result, 0.0, 1e-15);
-    }
-
-    #[test]
-    fn balanced_duct_leakage_is_noop() {
-        // Equal supply and return leakage → imb = 0 → no pressurisation effect.
-        // The ASHRAE 152 formula uses exponents 1.5 and 0.67 (not exact inverses:
-        // 1.5 × 0.67 = 1.005), so the ratio adjusted/infil_fan_off ≈ 1.005 when
-        // imb = 0.  The result should be within 1% of the base rate.
-        let volume_m3 = 300.0;
-        let base = 0.05;
-        let leak = 0.03;
-        let result = duct_leakage_infiltration_m3_s(base, leak, leak, volume_m3);
-        assert!(
-            (result - base).abs() / base < 0.01,
-            "balanced leakage must not change infiltration by more than 1%: base={base}, result={result}"
-        );
+        assert_eq!(duct_leakage_infiltration_m3_s(0.05, supply, ret, 0.0), 0.0);
     }
 
     // -----------------------------------------------------------------------
@@ -1785,28 +1824,6 @@ mod tests {
     fn duct_leakage_no_leakage_identity() {
         let q = duct_leakage_infiltration_m3_s(0.050, 0.0, 0.0, 400.0);
         assert_eq!(q, 0.050);
-    }
-
-    /// Pressurisation (supply > return) increases infiltration per ASHRAE 152 S9.3.
-    #[test]
-    fn duct_leakage_pressurisation_increases_infiltration() {
-        let q = duct_leakage_infiltration_m3_s(0.050, 0.010, 0.005, 400.0);
-        assert!(
-            q > 0.050,
-            "pressurisation must increase infiltration: got {q}"
-        );
-    }
-
-    /// Depressurisation (return > supply) yields less infiltration than pressurisation.
-    #[test]
-    fn duct_leakage_depressurisation_less_than_pressurisation() {
-        let q_press = duct_leakage_infiltration_m3_s(0.050, 0.010, 0.005, 400.0);
-        let q_depress = duct_leakage_infiltration_m3_s(0.050, 0.005, 0.010, 400.0);
-        assert!(
-            q_depress < q_press,
-            "depressurisation must produce less infiltration than pressurisation: \
-             depress={q_depress}, press={q_press}"
-        );
     }
 
     /// Cross-validate HARES AIM-2 against OCHRE `calculate_ashrae_infiltration_params`

@@ -105,7 +105,8 @@ pub(crate) fn selected_scheduled_flow_m3_s(
 ///
 /// `hvac_active` indicates whether the HVAC fan is running this timestep.  When
 /// true and the config carries non-zero duct leakage flows, the conditioned-zone
-/// infiltration rate is adjusted per ASHRAE 152 §9.3.
+/// infiltration rate is adjusted by the ASHRAE 152 duct-leakage/infiltration
+/// superposition.
 ///
 /// Returns per-zone `InfiltrationCoupling` structs for semi-implicit treatment
 /// and the validated air density `rho` (kg_da/m³) the screen approved, so a
@@ -184,7 +185,7 @@ pub(crate) fn apply_infiltration_and_ventilation(
             InfiltrationMethod::Ach { ach } => ach_infiltration(ach, zone.volume_m3),
         };
 
-        // ASHRAE 152 §9.3: duct leakage imbalance adjusts infiltration when the
+        // ASHRAE 152: duct leakage imbalance adjusts infiltration when the
         // HVAC fan is running.  Only applied to the conditioned zone (duct leakage
         // does not directly pressurise unconditioned zones).
         if hvac_active
@@ -707,19 +708,19 @@ mod tests {
         );
     }
 
-    /// Duct leakage interaction with HVAC active: supply > return pressurises the house.
-    ///
-    /// ASHRAE 152 §9.3 (pressurisation branch):
-    ///   infil_fan_off = 0.35 × V / 60 = 0.35 × 300 / 60 = 1.75 m³/s
-    ///   imb           = |supply − return| = |0.02 − 0.01| = 0.01 m³/s
-    ///   adjusted      = (1.75^1.5 + 0.01^1.5)^0.67
-    ///   result        = base × (adjusted / infil_fan_off)
+    /// Duct leakage interaction with HVAC active: the real CFM25 sample's
+    /// 75/25 CFM25 imbalance in a 21,600 ft^3 house reproduces ASHRAE 152's
+    /// IP adjusted/baseline ratio through `apply_infiltration_and_ventilation`.
     #[test]
     fn infiltration_duct_leakage_interaction_hvac_on() {
-        let volume_m3 = 300.0_f64;
+        use hares_physics::constants::CFM_TO_M3_S;
+        use hares_physics::units::volume_ft3_to_m3;
+
+        let house_volume_ft3 = 21_600.0_f64;
+        let volume_m3 = volume_ft3_to_m3(house_volume_ft3);
         let ach = 0.5_f64;
-        let supply = 0.02_f64;
-        let ret = 0.01_f64;
+        let supply = 75.0 * CFM_TO_M3_S;
+        let ret = 25.0 * CFM_TO_M3_S;
 
         let config = ThermalSolverConfig {
             indoor_zone_id: ZoneId(1),
@@ -736,16 +737,22 @@ mod tests {
             .unwrap();
         let adjusted_flow = couplings[0].raw_inf_m3_s;
 
-        // Hand-calculated expected value from ASHRAE 152 §9.3 pressurisation formula.
+        // ASHRAE 152 pressurisation evaluated in IP units (CFM). The
+        // adjusted/baseline ratio is dimensionless and scales the base flow.
         let base_infil = ach * volume_m3 / 3600.0;
-        let infil_fan_off = 0.35 * volume_m3 / 60.0;
-        let imb = (supply - ret).abs();
-        let adjusted = (infil_fan_off.powf(1.5) + imb.powf(1.5)).powf(0.67);
-        let expected = base_infil * (adjusted / infil_fan_off);
+        let infil_fan_off_cfm = 0.35 * house_volume_ft3 / 60.0;
+        let imb_cfm = 75.0_f64 - 25.0;
+        let adjusted_cfm = (infil_fan_off_cfm.powf(1.5) + imb_cfm.powf(1.5)).powf(0.67);
+        let expected = base_infil * (adjusted_cfm / infil_fan_off_cfm);
 
         assert!(
             (adjusted_flow - expected).abs() < 1e-9,
             "ASHRAE 152 pressurisation: expected {expected:.9} m³/s, got {adjusted_flow:.9} m³/s"
+        );
+        assert!(
+            (adjusted_flow / base_infil - 1.189_668_9).abs() < 1e-6,
+            "the IP superposition ratio must be ~1.1896689, got {}",
+            adjusted_flow / base_infil
         );
     }
 

@@ -1876,56 +1876,6 @@ pub(crate) fn build_default_solvers(
         }
     }
 
-    // --- Duct leakage → infiltration adjustment (ASHRAE 152 §9.3) ---
-    // Aggregate supply and return leakage fractions from all unconditioned zones,
-    // then multiply by a rated fan flow estimate to get absolute leakage flows [m³/s].
-    // Fan flow is estimated from hvac_capacity_w × standard 350 CFM/ton (midpoint
-    // of the 312 to 400 CFM/ton residential range).
-    {
-        use hares_input::hpxml::{DuctLocation, building::DuctType};
-        use hares_physics::constants::{CFM_TO_M3_S, W_PER_TON};
-
-        const AIRFLOW_CFM_PER_TON: f64 = 350.0;
-
-        let mut supply_leakage_frac = 0.0_f64;
-        let mut return_leakage_frac = 0.0_f64;
-
-        for zone in &building.zones {
-            if matches!(zone.zone_type, hares_input::hpxml::ZoneType::Conditioned) {
-                continue;
-            }
-            for duct in &zone.duct_systems {
-                // A duct inside conditioned space leaks into the conditioned
-                // zone, not outside: it deposits no section 9.3 infiltration,
-                // matching `compute_duct_dse_params`'s DSE handling. The
-                // parser routes such ducts to the conditioned zone (already
-                // skipped above); the guard closes the asymmetry for
-                // programmatically built `Building` values.
-                if matches!(duct.location, DuctLocation::InsideConditionedSpace) {
-                    continue;
-                }
-                let leak = duct.leakage_fraction.unwrap_or(0.0);
-                match duct.duct_type {
-                    DuctType::Supply => supply_leakage_frac += leak,
-                    DuctType::Return => return_leakage_frac += leak,
-                    DuctType::Unknown => {
-                        supply_leakage_frac += leak * 0.5;
-                        return_leakage_frac += leak * 0.5;
-                    }
-                }
-            }
-        }
-
-        if supply_leakage_frac > 0.0 || return_leakage_frac > 0.0 {
-            let capacity_w = building.hvac_capacity_w.unwrap_or(0.0);
-            if capacity_w > 0.0 {
-                let fan_flow_m3_s = (capacity_w / W_PER_TON) * AIRFLOW_CFM_PER_TON * CFM_TO_M3_S;
-                thermal_cfg.supply_duct_leakage_m3_s = supply_leakage_frac * fan_flow_m3_s;
-                thermal_cfg.return_duct_leakage_m3_s = return_leakage_frac * fan_flow_m3_s;
-            }
-        }
-    }
-
     // --- Natural ventilation through operable windows ---
     // Per-facade, per-storey AFN apertures from the parsed window and wall
     // geometry. The openable area is the window area times its operable
@@ -5748,20 +5698,11 @@ occupancy = 1.0
         bundle.thermal.config().clone()
     }
 
-    /// The rated fan flow the section 9.3 adjustment multiplies: the
-    /// building's HVAC capacity at the standard 350 CFM/ton.
-    fn rated_fan_flow_m3_s(capacity_w: f64) -> f64 {
-        use hares_physics::constants::{CFM_TO_M3_S, W_PER_TON};
-
-        (capacity_w / W_PER_TON) * 350.0 * CFM_TO_M3_S
-    }
-
-    /// A duct declared inside conditioned space contributes no section 9.3
-    /// leakage infiltration even when its `Zone` is unconditioned, matching
-    /// `compute_duct_dse_params`'s treatment; an otherwise identical duct in
-    /// a location outside conditioned space does contribute.
+    /// A programmatic `Building` with unconditioned ducts and an HVAC capacity
+    /// no longer populates the standalone dynamic duct-leakage fields: HPXML
+    /// duct leakage is owned solely by the ASHRAE 152 DSE path.
     #[test]
-    fn section_9_3_skips_inside_conditioned_space_ducts_in_unconditioned_zones() {
+    fn programmatic_unconditioned_duct_leakage_stays_out_of_dynamic_infiltration() {
         for duct_type in [DuctType::Supply, DuctType::Return, DuctType::Unknown] {
             let mut building = building_with_zones(vec![
                 zone_of_type(ZoneType::Conditioned),
@@ -5786,23 +5727,13 @@ occupancy = 1.0
             building.hvac_capacity_w = Some(36_000.0);
 
             let config = build_thermal_config(&building, &[21.0, 35.0]);
-            let (supply_fraction, return_fraction) = match duct_type {
-                DuctType::Supply => (0.2, 0.0),
-                DuctType::Return => (0.0, 0.2),
-                DuctType::Unknown => (0.1, 0.1),
-            };
-            let fan_flow_m3_s = rated_fan_flow_m3_s(36_000.0);
-            assert!(
-                (config.supply_duct_leakage_m3_s - supply_fraction * fan_flow_m3_s).abs() < 1e-12,
-                "{duct_type:?}: only the outside-conditioned-space duct may reach \
-                 supply leakage, got {}",
-                config.supply_duct_leakage_m3_s
+            assert_eq!(
+                config.supply_duct_leakage_m3_s, 0.0,
+                "{duct_type:?}: HPXML ducts must not reach the standalone supply field"
             );
-            assert!(
-                (config.return_duct_leakage_m3_s - return_fraction * fan_flow_m3_s).abs() < 1e-12,
-                "{duct_type:?}: only the outside-conditioned-space duct may reach \
-                 return leakage, got {}",
-                config.return_duct_leakage_m3_s
+            assert_eq!(
+                config.return_duct_leakage_m3_s, 0.0,
+                "{duct_type:?}: HPXML ducts must not reach the standalone return field"
             );
         }
     }
@@ -5839,34 +5770,21 @@ occupancy = 1.0
     }
 
     /// Through the real HPXML parse and dwelling composition, the
-    /// unconditioned-basement sample's fractional duct leakage becomes the
-    /// section 9.3 infiltration flows in the thermal solver's config: each
-    /// side's fraction times the capacity-derived rated fan flow.
+    /// unconditioned-basement sample's fractional duct leakage is owned solely
+    /// by the ASHRAE 152 DSE path: the thermal solver's standalone dynamic
+    /// duct-leakage fields stay at zero.
     #[test]
-    fn unconditioned_basement_leakage_becomes_solver_infiltration() {
+    fn unconditioned_basement_duct_leakage_stays_out_of_dynamic_infiltration() {
         let building = unconditioned_basement_building("0.30", "0.20", "basement - unconditioned");
-        // The fixture declares 36000 Btu/hr of heating capacity, which the
-        // parser converts to watts.
-        let capacity_w = building
-            .hvac_capacity_w
-            .expect("the fixture declares a space-conditioning capacity");
-        assert!(
-            capacity_w > 0.0,
-            "the capacity must feed the fan-flow estimate"
-        );
-
         // The parser sorts zones conditioned, attic, foundation.
         let config = build_thermal_config(&building, &[21.0, 35.0, 15.0]);
-        let fan_flow_m3_s = rated_fan_flow_m3_s(capacity_w);
-        assert!(
-            (config.supply_duct_leakage_m3_s - 0.30 * fan_flow_m3_s).abs() < 1e-12,
-            "supply leakage must be 0.30 * rated fan flow, got {}",
-            config.supply_duct_leakage_m3_s
+        assert_eq!(
+            config.supply_duct_leakage_m3_s, 0.0,
+            "HPXML supply duct leakage must not reach the standalone field"
         );
-        assert!(
-            (config.return_duct_leakage_m3_s - 0.20 * fan_flow_m3_s).abs() < 1e-12,
-            "return leakage must be 0.20 * rated fan flow, got {}",
-            config.return_duct_leakage_m3_s
+        assert_eq!(
+            config.return_duct_leakage_m3_s, 0.0,
+            "HPXML return duct leakage must not reach the standalone field"
         );
     }
 

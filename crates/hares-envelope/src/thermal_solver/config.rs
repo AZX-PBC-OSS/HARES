@@ -748,13 +748,17 @@ pub struct ThermalSolverConfig {
     pub infiltration: Vec<(ZoneId, InfiltrationMethod)>,
     /// Supply duct leakage during fan operation [m³/s].
     ///
-    /// Pre-computed as `supply_leakage_frac × rated_fan_flow_m3_s`.  Zero means
-    /// no duct adjustment is applied.  Set from HPXML duct data in solver_builder.
+    /// Standalone, non-DSE models only. The ASHRAE 152 duct distribution
+    /// efficiency path already folds duct-leakage infiltration into its load
+    /// factor, so HPXML-built dwellings leave this at `0.0` to avoid
+    /// double-counting. A programmatic `ThermalSolver` caller that models
+    /// ducts without DSE sets the absolute supply leakage flow here; zero
+    /// means no adjustment is applied.
     pub supply_duct_leakage_m3_s: f64,
     /// Return duct leakage during fan operation [m³/s].
     ///
-    /// Pre-computed as `return_leakage_frac × rated_fan_flow_m3_s`.  Zero means
-    /// no duct adjustment is applied.
+    /// See [`Self::supply_duct_leakage_m3_s`]: standalone non-DSE models only,
+    /// `0.0` for HPXML-built dwellings. Zero means no adjustment is applied.
     pub return_duct_leakage_m3_s: f64,
     pub ventilation_flow_m3_s: f64,
     pub ventilation: MechanicalVentilationParams,
