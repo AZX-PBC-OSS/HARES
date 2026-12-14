@@ -72,6 +72,38 @@ fn run_products(manifest_path: &std::path::Path) -> frame_golden::RunProducts {
     .unwrap()
 }
 
+/// The one-day manifest with `metrics = true`, so the run flattens a
+/// metrics row the seasonal-efficiency keys can be asserted against.
+fn one_day_manifest_with_metrics() -> String {
+    one_day_manifest().replace("master_seed = 0\n", "master_seed = 0\nmetrics = true\n")
+}
+
+/// The flattened metrics row carries the seasonal-efficiency keys the
+/// golden re-capture relies on: removing any of them would silently drop
+/// the field from every re-captured golden.
+#[test]
+fn flattened_metrics_row_carries_seasonal_efficiency_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("one_day_metrics.toml");
+    std::fs::write(&path, one_day_manifest_with_metrics()).unwrap();
+
+    let products = run_products(&path);
+    let row = products
+        .metrics_rows
+        .first()
+        .expect("the run requested metrics and flattened one row");
+    for key in [
+        "efficiency.hvac_cooling_seasonal_eer",
+        "efficiency.hvac_heating_runtime_fraction",
+        "efficiency.hvac_cooling_runtime_fraction",
+    ] {
+        assert!(
+            row.contains_key(key),
+            "the flattened metrics row must carry {key}"
+        );
+    }
+}
+
 #[test]
 fn golden_json_is_byte_stable() {
     let dir = tempfile::tempdir().unwrap();

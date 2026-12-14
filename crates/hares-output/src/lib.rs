@@ -43,9 +43,9 @@ pub use columns::{
 };
 pub use metrics::{
     AxisSetpointSnapshot, EfficiencyMetrics, EnvelopeComponentLoadsKwh, FullSimulationMetrics,
-    MetricsAccumulatorsSnapshot, MetricsCalculator, MetricsInputPlan, MetricsPlanSnapshot,
-    MetricsRollingPeakSnapshot, MetricsSetpointSnapshot, MetricsSnapshot, SimulationMetrics,
-    metrics_from_table,
+    HvacCopGuards, MetricsAccumulatorsSnapshot, MetricsCalculator, MetricsInputPlan,
+    MetricsPlanSnapshot, MetricsRollingPeakSnapshot, MetricsSetpointSnapshot, MetricsSnapshot,
+    SimulationMetrics, metrics_from_table, metrics_from_table_with_guards,
 };
 pub use reduce::{PeriodCalendar, PeriodReducer, PeriodRow, ReduceError, TimeRule};
 pub use report::{

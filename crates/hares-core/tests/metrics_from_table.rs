@@ -19,7 +19,9 @@ use hares_core::{Dwelling, DwellingConfig, RunMetrics};
 use hares_input::Frequency;
 use hares_output::Catalogue;
 use hares_output::columns::RUNTIME_HEATING_SETPOINT_COL;
-use hares_output::metrics::{Reliability, metrics_from_table};
+use hares_output::metrics::{
+    HvacCopGuards, MetricsError, Reliability, metrics_from_table, metrics_from_table_with_guards,
+};
 use hares_output::reduce::{PeriodCalendar, PeriodReducer, TimeRule};
 
 fn repo_root() -> PathBuf {
@@ -90,6 +92,28 @@ fn run_with_memory_report_deadband(
         .unwrap_or_default();
     let toml = sim_toml(&format!(
         "{deadband_line}{}",
+        memory_report("frame", verbosity)
+    ));
+    let mut dwelling = Dwelling::from_config(dwelling_config(&toml)).expect("dwelling builds");
+    let catalogue = dwelling.catalogue();
+    let result = dwelling.simulate().expect("run completes");
+    let batches = result.reports[0].batches().to_vec();
+    assert!(!batches.is_empty(), "the memory report retains batches");
+    (result, catalogue, batches)
+}
+
+/// The same run with the config's seasonal COP guard thresholds set.
+fn run_with_memory_report_guards(
+    verbosity: u8,
+    min_runtime_fraction: f64,
+    min_delivered_j: f64,
+) -> (Arc<hares_core::RunResult>, Arc<Catalogue>, Vec<RecordBatch>) {
+    let guard_lines = format!(
+        "metrics_min_hvac_runtime_fraction = {min_runtime_fraction}\n\
+         metrics_min_hvac_delivered_j = {min_delivered_j}\n"
+    );
+    let toml = sim_toml(&format!(
+        "{guard_lines}{}",
         memory_report("frame", verbosity)
     ));
     let mut dwelling = Dwelling::from_config(dwelling_config(&toml)).expect("dwelling builds");
@@ -236,6 +260,21 @@ fn assert_run_metrics_bitwise_equal(a: &RunMetrics, b: &RunMetrics, context: &st
         opt(x.hvac_cooling_cop),
         opt(y.hvac_cooling_cop),
         "{context}: hvac_cooling_cop"
+    );
+    assert_eq!(
+        opt(x.hvac_cooling_seasonal_eer),
+        opt(y.hvac_cooling_seasonal_eer),
+        "{context}: hvac_cooling_seasonal_eer"
+    );
+    assert_eq!(
+        opt(x.hvac_heating_runtime_fraction),
+        opt(y.hvac_heating_runtime_fraction),
+        "{context}: hvac_heating_runtime_fraction"
+    );
+    assert_eq!(
+        opt(x.hvac_cooling_runtime_fraction),
+        opt(y.hvac_cooling_runtime_fraction),
+        "{context}: hvac_cooling_runtime_fraction"
     );
     assert_eq!(
         opt(x.water_heater_cop),
@@ -659,6 +698,119 @@ fn metrics_from_table_rejects_inconsistent_batches() {
     assert!(
         message.contains(&dropped),
         "the error names the first differing column: {message}"
+    );
+}
+
+/// `metrics_from_table_with_guards_matches_in_run_custom_guard_metrics`:
+/// the run's own feed and the table feed both carry the same custom guard
+/// thresholds, so the seasonal efficiency scores agree on bits even when
+/// the thresholds suppress the default COP.
+#[test]
+fn metrics_from_table_with_guards_matches_in_run_custom_guard_metrics() {
+    let guards = HvacCopGuards {
+        min_runtime_fraction: 1.0,
+        min_delivered_j: 0.0,
+    };
+    let (result, catalogue, batches) = run_with_memory_report_guards(8, 1.0, 0.0);
+    let in_run = result.metrics.as_ref().expect("the run requested metrics");
+
+    let from_table =
+        metrics_from_table_with_guards(&batches, &catalogue, Duration::seconds(900), None, guards)
+            .expect("the run's own table scores");
+    assert_run_metrics_bitwise_equal(
+        &RunMetrics::from(from_table),
+        in_run,
+        "the table feed carries the run's custom guards",
+    );
+
+    // The guard is discriminating: the default thresholds report a heating
+    // COP the runtime-fraction guard suppresses.
+    let default = metrics_from_table(&batches, &catalogue, Duration::seconds(900), None)
+        .expect("the default table scores");
+    assert!(
+        default.efficiency.hvac_heating_cop.is_some(),
+        "the fixture's default heating season clears the default guards"
+    );
+    assert_eq!(
+        in_run.efficiency.hvac_heating_cop, None,
+        "a runtime fraction below 1.0 suppresses the heating COP"
+    );
+}
+
+/// `metrics_from_table_with_guards_rejects_invalid_guards`: a guard
+/// threshold outside its bound is a typed refusal before any batch is
+/// scanned, including when the table itself is otherwise invalid.
+#[test]
+fn metrics_from_table_with_guards_rejects_invalid_guards() {
+    let (_result, catalogue, batches) = run_with_memory_report(2);
+    for guards in [
+        HvacCopGuards {
+            min_runtime_fraction: 1.5,
+            min_delivered_j: 0.0,
+        },
+        HvacCopGuards {
+            min_runtime_fraction: -0.1,
+            min_delivered_j: 0.0,
+        },
+        HvacCopGuards {
+            min_runtime_fraction: f64::NAN,
+            min_delivered_j: 0.0,
+        },
+        HvacCopGuards {
+            min_runtime_fraction: f64::INFINITY,
+            min_delivered_j: 0.0,
+        },
+        HvacCopGuards {
+            min_runtime_fraction: f64::NEG_INFINITY,
+            min_delivered_j: 0.0,
+        },
+        HvacCopGuards {
+            min_runtime_fraction: 0.0,
+            min_delivered_j: -1.0,
+        },
+        HvacCopGuards {
+            min_runtime_fraction: 0.0,
+            min_delivered_j: f64::NAN,
+        },
+        HvacCopGuards {
+            min_runtime_fraction: 0.0,
+            min_delivered_j: f64::INFINITY,
+        },
+        HvacCopGuards {
+            min_runtime_fraction: 0.0,
+            min_delivered_j: f64::NEG_INFINITY,
+        },
+    ] {
+        let err = metrics_from_table_with_guards(
+            &batches,
+            &catalogue,
+            Duration::seconds(900),
+            None,
+            guards,
+        )
+        .expect_err("an invalid guard is a typed refusal");
+        assert!(
+            matches!(err, MetricsError::InvalidCopGuards(_)),
+            "got {err:?}"
+        );
+    }
+
+    // The guard validates before the table is scanned: an empty table still
+    // reports the guard error rather than the empty-table error.
+    let err = metrics_from_table_with_guards(
+        &[],
+        &catalogue,
+        Duration::seconds(900),
+        None,
+        HvacCopGuards {
+            min_runtime_fraction: 2.0,
+            min_delivered_j: 0.0,
+        },
+    )
+    .expect_err("the guard error precedes the empty-table error");
+    assert!(
+        matches!(err, MetricsError::InvalidCopGuards(_)),
+        "got {err:?}"
     );
 }
 

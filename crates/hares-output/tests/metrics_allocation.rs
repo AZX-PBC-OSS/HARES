@@ -51,9 +51,9 @@ fn test_config() -> SimulationConfig {
 }
 
 /// The producer surface the measured calculator reads: two end-use columns
-/// fold into `hvac_heating`, a third is `battery`, and the real emitted
-/// setpoint chain is present so the row walks the comfort and unmet-hour
-/// branches too.
+/// fold into `hvac_heating`, a third is `battery`, active HVAC delivery feeds
+/// both active-step counters, and the real emitted setpoint chain is present
+/// so the row walks the comfort and unmet-hour branches too.
 fn surface() -> Vec<String> {
     [
         "Total Electric Power (kW)",
@@ -67,6 +67,9 @@ fn surface() -> Vec<String> {
         SCHEDULED_COOLING_SETPOINT_COL,
         RUNTIME_COOLING_SETPOINT_COL,
         "Window Transmitted Solar Gain (W)",
+        "HVAC Cooling End Use Electric Power (kW)",
+        "HVAC Heating Delivered (W)",
+        "HVAC Cooling Delivered (W)",
     ]
     .iter()
     .map(|name| (*name).to_string())
@@ -78,17 +81,20 @@ fn surface() -> Vec<String> {
 /// tier), and a window gain is present.
 fn row() -> Vec<f64> {
     vec![
-        5.0,   // Total Electric Power (kW)
-        4.0,   // Grid Electric Power (kW)
-        1.0,   // HVAC Heating End Use Electric Power (kW)
-        2.0,   // Battery End Use Electric Power (kW)
-        0.5,   // HVAC Heating End Use Electric Power (kW) (folded)
-        30.0,  // Temperature - Indoor (C), above the cooling bound
-        20.0,  // Scheduled Heating Setpoint (C)
-        0.0,   // Runtime Heating Setpoint (C), unwritten (null)
-        24.0,  // Scheduled Cooling Setpoint (C)
-        26.0,  // Runtime Cooling Setpoint (C), valid, wins
-        100.0, // Window Transmitted Solar Gain (W)
+        5.0,    // Total Electric Power (kW)
+        4.0,    // Grid Electric Power (kW)
+        1.0,    // HVAC Heating End Use Electric Power (kW)
+        2.0,    // Battery End Use Electric Power (kW)
+        0.5,    // HVAC Heating End Use Electric Power (kW) (folded)
+        30.0,   // Temperature - Indoor (C), above the cooling bound
+        20.0,   // Scheduled Heating Setpoint (C)
+        0.0,    // Runtime Heating Setpoint (C), unwritten (null)
+        24.0,   // Scheduled Cooling Setpoint (C)
+        26.0,   // Runtime Cooling Setpoint (C), valid, wins
+        100.0,  // Window Transmitted Solar Gain (W)
+        0.5,    // HVAC Cooling End Use Electric Power (kW)
+        1000.0, // HVAC Heating Delivered (W), active
+        2000.0, // HVAC Cooling Delivered (W), active
     ]
 }
 
@@ -137,4 +143,7 @@ fn accumulate_row_allocates_nothing_in_steady_state() {
         allocated, 0,
         "the steady-state row fold must reuse the pre-sized slots and ring"
     );
+    let snapshot = calc.snapshot();
+    assert_eq!(snapshot.accumulators.hvac_heating_active_steps, 101);
+    assert_eq!(snapshot.accumulators.hvac_cooling_active_steps, 101);
 }

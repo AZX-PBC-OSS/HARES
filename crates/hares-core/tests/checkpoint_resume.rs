@@ -249,7 +249,7 @@ fn checkpoint_path(name: &str) -> std::path::PathBuf {
 }
 
 /// The cz4a dwelling's heat pump water heater round-trips its own v6 state
-/// blob inside the v31 dwelling checkpoint: the saved blob carries the pinned
+/// blob inside the current dwelling checkpoint: the saved blob carries the pinned
 /// v6 version token, and a restored twin's next step is bitwise the
 /// uninterrupted run's, tank temperature and element power included.
 #[test]
@@ -342,6 +342,26 @@ fn restore_mid_billing_period_then_finish_matches_uninterrupted_run() {
         (
             "rows_with_partial_setpoint_data_fraction",
             continuous_metrics.rows_with_partial_setpoint_data_fraction,
+        ),
+    ] {
+        assert!(value.is_some(), "the fixture must exercise {name}");
+    }
+    // The seasonal efficiency digest must be non-vacuous too: the fixture's
+    // January heat-pump season clears the default guards, so the digest
+    // above covers the active-step counters, the runtime fractions, and the
+    // guarded COP rather than two `None`s.
+    for (name, value) in [
+        (
+            "hvac_heating_cop",
+            continuous_metrics.efficiency.hvac_heating_cop,
+        ),
+        (
+            "hvac_heating_runtime_fraction",
+            continuous_metrics.efficiency.hvac_heating_runtime_fraction,
+        ),
+        (
+            "hvac_cooling_runtime_fraction",
+            continuous_metrics.efficiency.hvac_cooling_runtime_fraction,
         ),
     ] {
         assert!(value.is_some(), "the fixture must exercise {name}");
