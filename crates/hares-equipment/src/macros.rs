@@ -158,6 +158,10 @@ macro_rules! delegate_equipment {
                 self.$inner.thermostat_axes()
             }
 
+            fn thermostat_setpoint_state(&self) -> Option<$crate::ThermostatSetpointState> {
+                self.$inner.thermostat_setpoint_state()
+            }
+
             fn nominal_electric_draw_w(&self) -> Option<f64> {
                 self.$inner.nominal_electric_draw_w()
             }

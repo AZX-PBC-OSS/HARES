@@ -3,11 +3,12 @@
 
 use std::borrow::Cow;
 
-use hares_equipment::{Equipment, EquipmentConfig};
+use hares_equipment::{Equipment, EquipmentConfig, ThermostatSetpointState};
 use hares_types::{
     ControlCapabilities, ControlSignal, CoreCapabilities, CoreOutput, DRLevel, ElectricalService,
     EndUse, EquipmentDescriptor, EquipmentId, ExecutionStage, FuelType, OperatingMode,
-    PortDeclaration, PortSlots, Telemetry, TelemetryField, ZoneId, telemetry_keys as tk,
+    PortDeclaration, PortSlots, Telemetry, TelemetryField, ThermostatAxes, ZoneId,
+    telemetry_keys as tk,
 };
 
 pub(super) struct TestEquipment {
@@ -23,6 +24,11 @@ pub(super) struct TestEquipment {
     /// the equipment before initialization.
     pub(super) electrical_service: Option<ElectricalService>,
     pub(super) service_at_init: Option<ElectricalService>,
+    /// The thermostat axes this stub serves (its binding test's input), and
+    /// the setpoint state it reports: the stub's stand-in for a real HVAC
+    /// unit's typed inspection surface.
+    pub(super) thermostat_axes: Option<ThermostatAxes>,
+    pub(super) thermostat_setpoint_state: Option<ThermostatSetpointState>,
 }
 
 impl TestEquipment {
@@ -59,6 +65,8 @@ impl TestEquipment {
             initialized: false,
             electrical_service: None,
             service_at_init: None,
+            thermostat_axes: None,
+            thermostat_setpoint_state: None,
         }
     }
 }
@@ -103,6 +111,14 @@ impl Equipment for TestEquipment {
 
     fn set_electrical_service(&mut self, service: ElectricalService) {
         self.electrical_service = Some(service);
+    }
+
+    fn thermostat_axes(&self) -> Option<ThermostatAxes> {
+        self.thermostat_axes
+    }
+
+    fn thermostat_setpoint_state(&self) -> Option<ThermostatSetpointState> {
+        self.thermostat_setpoint_state
     }
 
     fn update_control(&mut self, _env: &hares_types::EnvironmentState) -> OperatingMode {

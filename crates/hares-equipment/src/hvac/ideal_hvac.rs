@@ -18,10 +18,13 @@ use serde::{Deserialize, Serialize};
 use hares_types::telemetry_keys as tk;
 
 use crate::hvac::heating_config::{IdealCapacityModeConfig, IdealHvacConfig};
-use crate::{Equipment, EquipmentConfig, EquipmentRegistry, load_versioned, try_save_versioned};
+use crate::{
+    Equipment, EquipmentConfig, EquipmentRegistry, ThermostatSetpointState, load_versioned,
+    try_save_versioned,
+};
 
 use super::hvac_core::{DEFAULT_BIQUADRATIC_COEFFS, IDEAL_CAPACITY_TIME_RES_THRESHOLD_S};
-use super::thermostat::{ThermostatFsm, ThermostatMode, lookup_zone_temp};
+use super::thermostat::{DrSetpoint, ThermostatFsm, ThermostatMode, lookup_zone_temp};
 use super::{
     RuntimeSetpointOverride, ThermalSetpoints,
     core_config::{
@@ -667,6 +670,9 @@ impl Equipment for IdealHvac {
                      forced to 0 with the setpoints unchanged"
                 );
             }
+            if let Err(err) = self.thermostat_fsm.resolve_profile_setpoints(env) {
+                self.control_error = Some(err);
+            }
             self.cached_ideal_target = None;
             self.ideal_capacity_w = 0.0;
             self.ideal_capacity_degraded = false;
@@ -1137,6 +1143,13 @@ impl Equipment for IdealHvac {
 
     fn thermostat_axes(&self) -> Option<hares_types::ThermostatAxes> {
         Some(hares_types::ThermostatAxes::Both)
+    }
+
+    fn thermostat_setpoint_state(&self) -> Option<ThermostatSetpointState> {
+        Some(
+            self.thermostat_fsm
+                .setpoint_state(hares_types::ThermostatAxes::Both, DrSetpoint::Inactive),
+        )
     }
 
     fn resolved_zip(&self) -> Option<hares_physics::zip::ResolvedZip> {

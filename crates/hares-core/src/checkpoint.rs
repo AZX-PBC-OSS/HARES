@@ -190,7 +190,14 @@ use serde::{Deserialize, Serialize};
 /// last-step input vector, so a restored v29 thermal state would index
 /// the rebuilt network's columns wrongly. Checkpoints written by v29
 /// builds are rejected by the version gate.
-pub const CHECKPOINT_VERSION: u32 = 30;
+///
+/// v31: the metrics plan carries independent scheduled and runtime setpoint
+/// tiers for each thermostat axis, the exact indoor-temperature slot and the
+/// resolved deadband. The accumulator records whether any finite setpoint was
+/// written and renames the partial-setpoint row counter to match its per-axis
+/// semantics. Checkpoints written by v30 builds are rejected by the version
+/// gate.
+pub const CHECKPOINT_VERSION: u32 = 31;
 
 /// One equipment's checkpointed state, identity-keyed.
 ///
@@ -798,7 +805,6 @@ mod tests {
                     pv_power_slot: None,
                     end_use_columns: vec![("HVAC".to_string(), 2)],
                     setpoints: None,
-                    hvac_capacity_pairs: vec![(3, 4)],
                     window_solar_w_slot: None,
                     infiltration_w_slot: None,
                     interior_lwr_w_slot: None,
@@ -853,7 +859,8 @@ mod tests {
                     battery_energy_in_j: 14.5,
                     battery_energy_out_j: 15.5,
                     total_row_count: 96,
-                    setpoint_missing_row_count: 3,
+                    setpoint_partial_row_count: 3,
+                    saw_setpoint_value: true,
                     nan_step_count: 1,
                 },
             }),
@@ -949,9 +956,9 @@ mod tests {
     /// The checkpoint schema `PINNED_VERSION` reads, as the SHA-256 of
     /// [`type_schema_with`] over `DwellingCheckpoint`, its nested enums
     /// traced before the root so every variant is recorded.
-    const PINNED_VERSION: u32 = 30;
+    const PINNED_VERSION: u32 = 31;
     const PINNED_SCHEMA_SHA256: &str =
-        "f16416df4b8763501db96e14cfa83e1b82402c0ed501bdba13d46eda43ef9bc9";
+        "650e6a646b0aac245124d102f81e5ce032998cbb8920e66ba9380b5ecbe6294b";
 
     /// The checkpoint's serde schema, including the embedded
     /// `ThermalSnapshot` and every type it nests, is the one pinned for the
@@ -964,9 +971,6 @@ mod tests {
         let schema = type_schema_with(|tracer| {
             tracer
                 .trace_simple_type::<crate::health::WarmupOutcome>()
-                .map(|_| ())?;
-            tracer
-                .trace_simple_type::<hares_output::MetricsDeadbandSnapshot>()
                 .map(|_| ())?;
             // The actor-facing environment maps' nested enums: the
             // equipment telemetry's and core outputs' power, fuel and

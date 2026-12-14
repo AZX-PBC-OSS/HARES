@@ -71,6 +71,7 @@ use hares_input::{
     Building, DefaultsSource, Destination, InputSource, PvPanelDefaults, SetpointSource,
     SimulationConfig, WeatherInput,
 };
+use hares_output::DEFAULT_SETPOINT_DEADBAND_C;
 use hares_output::callback::{BatchCallback, CallbackAttachment};
 #[cfg(test)]
 use hares_output::{
@@ -6187,6 +6188,10 @@ impl Dwelling {
             env: &self.latest_env,
             ports: &self.ports,
             step_number: self.clock.current_step(),
+            setpoint_deadband_c: self
+                .sim_config
+                .setpoint_deadband_c
+                .unwrap_or(DEFAULT_SETPOINT_DEADBAND_C),
             net_reactive_var: self.electrical_solver.net_reactive_var(),
             zone_temps: &self.roster.zone_temp_scratch,
             step_failed: &self.step_failed,
@@ -7961,12 +7966,12 @@ destination = "memory"
             super::roster::build_invariant_read_caches(&equipment, dwelling.tank_node_keys.len());
         // The full producer bindings, rebuilt from the recorder's frozen
         // schema exactly as the roster-change plan rebuilds them: the
-        // dwelling-level half follows the roster too (the setpoint chain's
-        // first-HVAC equipment position among it), so a shorter roster
-        // degrades to unbound columns instead of leaving a stale equipment
-        // position the step indexes out of bounds. With output off there is
-        // no frozen schema, so the bindings resolve against an empty one
-        // (every column unbound, the plan's writes a no-op).
+        // dwelling-level half follows the roster too (the axis-specific
+        // setpoint sources among it), so a shorter roster degrades to
+        // unbound columns instead of leaving a stale equipment position the
+        // step indexes out of bounds. With output off there is no frozen
+        // schema, so the bindings resolve against an empty one (every
+        // column unbound, the plan's writes a no-op).
         let bindings_schema = dwelling
             .recorders
             .first()
@@ -22687,11 +22692,11 @@ occupancy = 0.0
     }
 
     /// Swapping in a shorter roster rebuilds the whole producer bindings
-    /// against the frozen schema: the setpoint chain's first-HVAC equipment
-    /// position follows the new roster (unbound when it carries none), so
-    /// the step after the swap neither indexes a stale position out of
-    /// bounds nor reads the wrong equipment's telemetry. The row the step
-    /// places is checked at its rebuilt slots.
+    /// against the frozen schema: the axis-specific setpoint sources follow
+    /// the new roster (unbound when it carries no thermostat), so the step
+    /// after the swap neither indexes a stale position out of bounds nor
+    /// reads the wrong equipment's setpoint state. The row the step places
+    /// is checked at its rebuilt slots.
     #[test]
     fn replace_with_shorter_roster_rebuilds_the_bindings_and_steps() {
         let mut dwelling = bestest_dwelling();
@@ -22716,8 +22721,9 @@ occupancy = 0.0
             .add_equipment(Box::new(warmup))
             .expect("the warmup load registers");
 
-        // First swap: two stubs, the second named so the bindings freeze
-        // its equipment position (1) as the setpoint chain's first HVAC.
+        // First swap: two stubs, the second serving the heating axis so the
+        // bindings freeze its equipment position (1) as the heating setpoint
+        // source and leave cooling unbound.
         let mut load = TestEquipment::new("Interference Load", ControlCapabilities::empty());
         load.init(&EquipmentConfig::default(), &dwelling.latest_env)
             .expect("init load stub");
@@ -22725,19 +22731,37 @@ occupancy = 0.0
         heater
             .init(&EquipmentConfig::default(), &dwelling.latest_env)
             .expect("init heater stub");
-        // The setpoint chain's first-HVAC position follows the TYPED end
-        // use: the stub poses as HVAC heating, as the real equipment's
-        // descriptor declares it.
+        // The setpoint source follows the TYPED thermostat axes, not the
+        // descriptor's end use: the stub declares a heating thermostat, as
+        // a real heating unit's `thermostat_axes` does.
         heater.descriptor.end_use = EndUse::HVAC_HEATING;
+        heater.thermostat_axes = Some(hares_types::ThermostatAxes::One(
+            hares_types::ThermostatAxis::Heating,
+        ));
         replace_equipment_for_test(&mut dwelling, vec![Box::new(load), Box::new(heater)]);
         assert_eq!(
-            dwelling.roster.recording.bindings.dwelling.first_hvac,
+            dwelling
+                .roster
+                .recording
+                .bindings
+                .dwelling
+                .heating_setpoint_source,
             Some(1),
-            "the rebuilt bindings must freeze the new roster's first HVAC position"
+            "the rebuilt bindings must freeze the new roster's heating source"
+        );
+        assert_eq!(
+            dwelling
+                .roster
+                .recording
+                .bindings
+                .dwelling
+                .cooling_setpoint_source,
+            None,
+            "no unit serves the cooling axis"
         );
 
-        // Second swap: one stub, no HVAC, a roster shorter than the frozen
-        // position. The rebuilt bindings unbind the setpoint chain; a stale
+        // Second swap: one stub, no thermostat, a roster shorter than the
+        // frozen position. The rebuilt bindings unbind both axes; a stale
         // position 1 would index the swapped roster out of bounds.
         let mut load2 = TestEquipment::new("Sole Load", ControlCapabilities::empty());
         load2
@@ -22745,8 +22769,24 @@ occupancy = 0.0
             .expect("init sole load stub");
         replace_equipment_for_test(&mut dwelling, vec![Box::new(load2)]);
         assert_eq!(
-            dwelling.roster.recording.bindings.dwelling.first_hvac, None,
-            "the shorter roster carries no HVAC, so the setpoint chain must unbind"
+            dwelling
+                .roster
+                .recording
+                .bindings
+                .dwelling
+                .heating_setpoint_source,
+            None,
+            "the shorter roster carries no heating thermostat, so the axis must unbind"
+        );
+        assert_eq!(
+            dwelling
+                .roster
+                .recording
+                .bindings
+                .dwelling
+                .cooling_setpoint_source,
+            None,
+            "the shorter roster carries no cooling thermostat, so the axis must unbind"
         );
 
         // The step lands, and the row is correct at the rebuilt bindings:

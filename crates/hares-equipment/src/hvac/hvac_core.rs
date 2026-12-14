@@ -507,12 +507,17 @@ pub struct HvacRuntimeState {
     /// whether the temperature is still moving away from setpoint.
     /// Updated each timestep by `update_prev_zone_temp`.
     pub prev_zone_temp_c: Option<f64>,
-    /// DemandResponse heating setpoint offset [°C]. Set by
-    /// `apply_simple_mode_override_in_control` each timestep; cleared
-    /// when DR reverts to Normal. Applied by `update_heating_control`
-    /// as a temporary override on top of the thermostat's effective
-    /// setpoints without mutating `runtime_setpoints` (which is reserved
-    /// for `ThermalSetpoint`/`ThermalSetpointDelta` signals).
+    /// DemandResponse heating setpoint offset [°C], used as dispatch scratch
+    /// state on simple heating units. `apply_simple_mode_override_in_control`
+    /// refreshes it during ordinary control, but an early-return shed or mode
+    /// override can leave it stale, so simple-heating inspection
+    /// (`simple_heating_setpoint_state`) derives the current offset from
+    /// `dr_level` instead. `CoolingCore` and `HeatPumpHeaterCore` maintain
+    /// their own `dr_setpoint_offset_c` atomically with `dr_level` in
+    /// `apply_dr_level`. `update_heating_control` applies this offset on the
+    /// scheduled tier, replacing any explicit runtime heating override for the
+    /// step without mutating `runtime_setpoints` (which is reserved for
+    /// `ThermalSetpoint`/`ThermalSetpointDelta` signals).
     pub dr_setpoint_offset_c: f64,
     /// The served zone's non-HVAC share of the sensible input column (W),
     /// dispatched every step by the solver-feedback actor. The cycling duty
@@ -1303,6 +1308,23 @@ impl HvacEquipment {
         self.thermostat_fsm.update_mode(env, zone).map_err(|err| {
             HaresError::Equipment(format!("{:?}: {err}", self.config.equipment_type))
         })
+    }
+
+    /// Evaluates the thermostat against the schedule row its caller has
+    /// already resolved for this step, without advancing the sources again.
+    pub(crate) fn update_mode_at_current_schedule(
+        &mut self,
+        env: &EnvironmentState,
+    ) -> crate::Result<ThermostatMode> {
+        let zone = self.config.served_zone()?;
+        lookup_zone_temp(env, zone)
+            .and_then(|zone_temp| {
+                self.thermostat_fsm
+                    .update_mode_at_current_schedule(env, zone_temp)
+            })
+            .map_err(|err| {
+                HaresError::Equipment(format!("{:?}: {err}", self.config.equipment_type))
+            })
     }
 
     pub fn use_ideal_capacity(&self, env: &EnvironmentState) -> bool {

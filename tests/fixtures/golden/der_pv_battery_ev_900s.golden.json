@@ -3,13 +3,13 @@
   "features": [],
   "defaults_dir": "python/hares/defaults",
   "defaults_digest": "0c7f6220071c254765a5c7c43451833d289a8a51039fd36232587635fa2f21a8",
-  "git_head": "18e8cd86463be50d300ec86e38d54177d3442fc5",
+  "git_head": "6c0c51e0ae1f4c1f6f311c05653002dcf5a63bcc",
   "git_dirty": false,
   "metrics": [
     {
       "comfort_hours": {
-        "bits": null,
-        "value": null
+        "bits": "0x4064380000000000",
+        "value": 161.75
       },
       "coverage": "PartialYear",
       "efficiency.battery_round_trip_efficiency": {
@@ -147,8 +147,8 @@
         "value": 0.6720370239127581
       },
       "rows_with_partial_setpoint_data_fraction": {
-        "bits": null,
-        "value": null
+        "bits": "0x0000000000000000",
+        "value": 0.0
       },
       "simulation_duration_hours": {
         "bits": "0x4065000000000000",
@@ -217,8 +217,8 @@
         }
       },
       "unmet_load_hours": {
-        "bits": null,
-        "value": null
+        "bits": "0x4019000000000000",
+        "value": 6.25
       }
     }
   ],
@@ -937,15 +937,15 @@
         },
         {
           "name": "Unmet HVAC Load (C)",
-          "digest": "614dae589262eac6de6348891ff95fcc5887159ea946c6705de47d23ab88b545",
+          "digest": "7916debe7ddf75091578b096ea2df8ac1278062beda01f49af782b1eba8e01a3",
           "blocks": [
-            "679879a045a4fc0469906f91b6410cc32496e53b24d8e743d4b954826b25a6d1",
-            "679879a045a4fc0469906f91b6410cc32496e53b24d8e743d4b954826b25a6d1",
-            "679879a045a4fc0469906f91b6410cc32496e53b24d8e743d4b954826b25a6d1",
-            "679879a045a4fc0469906f91b6410cc32496e53b24d8e743d4b954826b25a6d1",
-            "679879a045a4fc0469906f91b6410cc32496e53b24d8e743d4b954826b25a6d1",
-            "679879a045a4fc0469906f91b6410cc32496e53b24d8e743d4b954826b25a6d1",
-            "679879a045a4fc0469906f91b6410cc32496e53b24d8e743d4b954826b25a6d1"
+            "78e6739b2590c2736eaf5128ad784faa294bad67a21dd30cd308bc5d440f512a",
+            "763d04c917dc9f2a90c82e705c1b24f8d940704f276a568012c3df1e1d088286",
+            "763d04c917dc9f2a90c82e705c1b24f8d940704f276a568012c3df1e1d088286",
+            "f1391a282ff2209af3f799f1d4cc7d3328b1b386263dbb4df4f75ccff5c0b3fb",
+            "7179edd3ab9b3b99b1e3e70af7192d9d9b48fb8746858c9e39d550e26564daca",
+            "5b7fcf195db913765f8139e9b4f485ec2a7b319ac133b0762b77f7f3523350a0",
+            "5daeeea0c766a530ddd4392ad7bf9799c10e1eb599cee855ab21952d280efb13"
           ]
         },
         {

@@ -3,13 +3,13 @@
   "features": [],
   "defaults_dir": "python/hares/defaults",
   "defaults_digest": "0c7f6220071c254765a5c7c43451833d289a8a51039fd36232587635fa2f21a8",
-  "git_head": "18e8cd86463be50d300ec86e38d54177d3442fc5",
+  "git_head": "6c0c51e0ae1f4c1f6f311c05653002dcf5a63bcc",
   "git_dirty": false,
   "metrics": [
     {
       "comfort_hours": {
-        "bits": null,
-        "value": null
+        "bits": "0x4057700000000000",
+        "value": 93.75
       },
       "coverage": "PartialYear",
       "efficiency.battery_round_trip_efficiency": {
@@ -135,8 +135,8 @@
         "value": null
       },
       "rows_with_partial_setpoint_data_fraction": {
-        "bits": null,
-        "value": null
+        "bits": "0x0000000000000000",
+        "value": 0.0
       },
       "simulation_duration_hours": {
         "bits": "0x4058000000000000",
@@ -193,8 +193,8 @@
         }
       },
       "unmet_load_hours": {
-        "bits": null,
-        "value": null
+        "bits": "0x4002000000000000",
+        "value": 2.25
       }
     }
   ],
@@ -636,12 +636,12 @@
         },
         {
           "name": "Unmet HVAC Load (C)",
-          "digest": "863648b07f6bb668f8963d175e3594d49d502583517155c9ea8156b4bb5f0b00",
+          "digest": "f29c4c288c99abcdd685585e4f8e7c8eb7986adc08e59893f86c8ec39abd44c6",
           "blocks": [
-            "679879a045a4fc0469906f91b6410cc32496e53b24d8e743d4b954826b25a6d1",
-            "679879a045a4fc0469906f91b6410cc32496e53b24d8e743d4b954826b25a6d1",
-            "679879a045a4fc0469906f91b6410cc32496e53b24d8e743d4b954826b25a6d1",
-            "679879a045a4fc0469906f91b6410cc32496e53b24d8e743d4b954826b25a6d1"
+            "fc9855dd5e4d3179cd7e624589ca7c4e30905c0ac7a4a6fb364695a9fff2252b",
+            "763d04c917dc9f2a90c82e705c1b24f8d940704f276a568012c3df1e1d088286",
+            "096525ca33bcbbf94c11aa52b25afb06a9076cf46b5bdfe8d29845cf7a25cf81",
+            "3cd47796746fc3df94b5ddf716ba74c86025cec79e02c171394066c341dabcce"
           ]
         },
         {

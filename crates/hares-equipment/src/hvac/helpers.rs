@@ -10,14 +10,14 @@
 use hares_types::normalize_ascii;
 use hares_types::{
     ControlSignal, EnvironmentState, FuelType, HaresError, LoopId, OperatingMode, PortDeclaration,
-    Telemetry, TelemetrySlotCache, ZoneId,
+    Telemetry, TelemetrySlotCache, ThermostatAxes, ThermostatAxis, ZoneId,
 };
 
 use crate::{ConfigPayload, EquipmentConfig};
 
 use super::equivalent_battery::EquivalentBatteryWindow;
 use super::hvac_core::MAX_CONDITIONED_ZONE_TEMP_C;
-use super::thermostat::lookup_zone_temp;
+use super::thermostat::{DrSetpoint, ThermostatSetpointState, lookup_zone_temp};
 
 use crate::HvacEquipment;
 
@@ -162,6 +162,20 @@ pub fn combustion_fuel_from_config(config: &EquipmentConfig) -> FuelType {
     parse_fuel_type(raw).unwrap_or(FuelType::Gas)
 }
 
+/// Resolves the current thermostat schedule on a control path that returns
+/// before `update_mode`. The ordinary thermostat path resolves in
+/// `update_mode`; calling this there as well would advance stateful schedule
+/// sources twice within a control pass. A shortcut resolves once per control
+/// pass, so typed setpoint inspection never exposes the preceding step's tier.
+/// A read failure follows the ordinary path: the following equipment step fails
+/// with its cause.
+pub fn resolve_setpoints_for_control_shortcut(hvac: &mut HvacEquipment, env: &EnvironmentState) {
+    if let Err(err) = hvac.thermostat_fsm.resolve_profile_setpoints(env) {
+        let err = HaresError::Equipment(format!("{:?}: {err}", hvac.config.equipment_type));
+        hvac.record_control_error(err);
+    }
+}
+
 /// Grid-outage gate shared by all HVAC `update_control` implementations
 /// (water-heater precedent: force off at the **root of dispatch**, never by
 /// zeroing only the reported draw).
@@ -185,6 +199,7 @@ pub fn outage_forces_off(
     if env.grid.bus_energized(bus_id) {
         return false;
     }
+    resolve_setpoints_for_control_shortcut(hvac, env);
     hvac.runtime.duty_cycle = 0.0;
     true
 }
@@ -213,6 +228,7 @@ pub fn unavailable_period_forces_off(
     if !period_off {
         return false;
     }
+    resolve_setpoints_for_control_shortcut(hvac, env);
     hvac.runtime.duty_cycle = 0.0;
     true
 }
@@ -285,6 +301,34 @@ pub fn netted_cycling_duty(
     (band_fraction - non_hvac_input_w / rated_capacity_w).clamp(0.0, 1.0)
 }
 
+fn simple_heating_dr_setpoint_offset_c(level: hares_types::DRLevel) -> f64 {
+    match level {
+        hares_types::DRLevel::Normal | hares_types::DRLevel::GridEmergency => 0.0,
+        hares_types::DRLevel::Moderate => -1.0,
+        hares_types::DRLevel::High => -2.0,
+        hares_types::DRLevel::Critical => -3.0,
+    }
+}
+
+/// The setpoint tiers a simple heating unit reports through
+/// [`crate::Equipment::thermostat_setpoint_state`]: one heating axis, with
+/// the current demand-response level's offset composed onto the scheduled
+/// tier, mirroring [`update_heating_control`]. Reading the level rather than
+/// the dispatch scratch offset keeps an early-return shed or mode override
+/// from exposing a previous event's adjustment.
+pub(crate) fn simple_heating_setpoint_state(
+    hvac: &HvacEquipment,
+    dr_level: hares_types::DRLevel,
+) -> ThermostatSetpointState {
+    hvac.thermostat_fsm.setpoint_state(
+        ThermostatAxes::One(ThermostatAxis::Heating),
+        DrSetpoint::on_scheduled_tier(
+            ThermostatAxis::Heating,
+            simple_heating_dr_setpoint_offset_c(dr_level),
+        ),
+    )
+}
+
 /// Shared `update_control` logic for simple heating equipment.
 ///
 /// Runs the thermostat FSM and returns the resulting `OperatingMode`.
@@ -317,28 +361,38 @@ pub fn update_heating_control(
             max_safe_temp = MAX_CONDITIONED_ZONE_TEMP_C,
             "Safety cutoff: conditioned zone temperature exceeds max safe limit; forcing heating equipment Off"
         );
+        resolve_setpoints_for_control_shortcut(hvac, env);
         hvac.runtime.duty_cycle = 0.0;
         return Ok(OperatingMode::Off);
     }
 
-    // Apply DR setpoint offset (set by apply_simple_mode_override_in_control)
-    // as a temporary override so the thermostat FSM sees the lowered setpoint.
-    // runtime_setpoints is saved and restored because it is also used by
-    // ThermalSetpoint/ThermalSetpointDelta signals; this avoids cross-talk
-    // where a DR Normal would otherwise clear an active ThermalSetpoint.
+    // Resolve the current schedule before composing DR onto it. The shared
+    // tier resolver preserves a disabled sentinel rather than offsetting it.
+    hvac.thermostat_fsm
+        .resolve_profile_setpoints(env)
+        .map_err(|err| HaresError::Equipment(format!("{equipment_name}: {err}")))?;
     let saved_runtime_setpoints = hvac.thermostat_fsm.runtime_setpoints;
     if hvac.runtime.dr_setpoint_offset_c != 0.0 {
-        let base = hvac
+        let runtime_heating_c = hvac
             .thermostat_fsm
-            .static_setpoints
-            .with_schedule_override(hvac.thermostat_fsm.schedule_setpoints);
+            .setpoint_state(
+                ThermostatAxes::One(ThermostatAxis::Heating),
+                DrSetpoint::on_scheduled_tier(
+                    ThermostatAxis::Heating,
+                    hvac.runtime.dr_setpoint_offset_c,
+                ),
+            )
+            .runtime_heating_c;
         hvac.thermostat_fsm.runtime_setpoints = Some(super::RuntimeSetpointOverride {
-            heating_c: Some(base.heating_c + hvac.runtime.dr_setpoint_offset_c),
+            heating_c: runtime_heating_c,
             cooling_c: None,
         });
     }
 
-    let result = match hvac.update_mode(env) {
+    // Keep the temporary tier in force through both mode and duty-band
+    // evaluation. Restore the explicit ThermalSetpoint/ThermalSetpointDelta
+    // override only after all control reads are complete.
+    let result = match hvac.update_mode_at_current_schedule(env) {
         Ok(super::thermostat::ThermostatMode::Heating) => {
             if !hvac.use_ideal_capacity(env) {
                 // Cycling (on/off) mode: deliver the runtime fraction the
@@ -485,15 +539,7 @@ pub fn apply_simple_mode_override_in_control(
     }
 
     // DR setpoint offset: lower the effective heating setpoint to curtail.
-    let dr_offset_c = match dr_level {
-        hares_types::DRLevel::Normal => 0.0,
-        hares_types::DRLevel::Moderate => -1.0,
-        hares_types::DRLevel::High => -2.0,
-        hares_types::DRLevel::Critical => -3.0,
-        hares_types::DRLevel::GridEmergency => 0.0, // handled above
-    };
-
-    hvac.runtime.dr_setpoint_offset_c = dr_offset_c;
+    hvac.runtime.dr_setpoint_offset_c = simple_heating_dr_setpoint_offset_c(dr_level);
 
     None
 }

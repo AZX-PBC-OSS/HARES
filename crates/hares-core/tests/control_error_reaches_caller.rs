@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::{Duration, TimeZone};
 use hares_core::{Dwelling, DwellingConfig};
+use hares_types::{ControlSignal, OperatingMode};
 use serde_json::json;
 
 #[path = "../../../tests/support/denver_offset.rs"]
@@ -128,4 +129,49 @@ fn the_unbroken_setpoint_source_steps_through_the_window() {
             .step()
             .expect("the unbroken source steps without error");
     }
+}
+
+/// A failing setpoint-source read on a control shortcut (a forced-off mode
+/// override that returns before `update_mode`) still records its control
+/// error, fails the step, and ends the run under the failure budget.
+#[test]
+fn a_control_shortcut_error_fails_the_step_and_ends_the_run() {
+    let broken_source = json!({"Gas Furnace": {"setpoint": {"heating_setpoint_source": {
+        "kind": "column_ref",
+        "col_idx": 9999,
+        "boundary": "Error",
+    }}}});
+    let mut dwelling = Dwelling::from_config(config(&fixture("base.xml"), Some(broken_source)))
+        .expect("the dwelling builds");
+
+    let mut first_failure = None;
+    for step in 0..4 {
+        dwelling
+            .apply_control_validated(
+                "Gas Furnace",
+                ControlSignal::ModeOverride {
+                    mode: OperatingMode::Off,
+                },
+                None,
+            )
+            .expect("mode override validates");
+        match dwelling.step() {
+            Ok(_) => {}
+            Err(err) => {
+                first_failure = Some((step, err.to_string()));
+                break;
+            }
+        }
+    }
+    let (step, shown) = first_failure
+        .expect("a failing schedule read on a mode-override shortcut must end the run");
+    assert!(
+        shown.contains("Gas Furnace") || shown.contains("failed"),
+        "the error names the equipment or the failure budget: {shown}"
+    );
+    assert!(
+        step <= 2,
+        "the failure budget (default 1) ends the run by the second failed \
+         step; the failure surfaced at step {step}: {shown}"
+    );
 }

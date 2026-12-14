@@ -728,6 +728,53 @@ fn the_whole_step_with_memory_reports_allocates_nothing_in_steady_state() {
     }
 }
 
+/// The verbosity-7 recording-enabled steady-state allocation witness: the
+/// same window and warm-in as the verbosity-2 witness, with the setpoint
+/// chain columns present, so the axis-specific setpoint reads, the
+/// setpoint-column writes, and the unmet-load evaluation are all on the
+/// asserted path. The steady-state step still allocates nothing.
+#[test]
+fn the_whole_step_with_setpoint_chain_reports_allocates_nothing_in_steady_state() {
+    let reports = vec![ReportSpec {
+        name: "full".to_string(),
+        selection: Selection::Verbosity(7),
+        frequency: Frequency::Timestep,
+        destination: Destination::Memory,
+    }];
+    let mut dwelling =
+        window_dwelling_with_reports("cz6b_pv_battery_ev", None, None, 192, reports, Some(256));
+    let mut step_result = StepResult::default();
+
+    step_n(
+        &mut dwelling,
+        &mut step_result,
+        96,
+        "setpoint-chain warm-in",
+    );
+    let before = thread_allocations().expect("the counting allocator is installed");
+    step_n(
+        &mut dwelling,
+        &mut step_result,
+        96,
+        "setpoint-chain asserted",
+    );
+    let after = thread_allocations().expect("the counting allocator is installed");
+
+    assert_eq!(
+        after - before,
+        0,
+        "the setpoint-chain recording step allocated {} times over 96 steps",
+        after - before,
+    );
+
+    let result = dwelling.finish().expect("finish runs");
+    assert_eq!(result.reports.len(), 1, "the configured report finishes");
+    assert_eq!(
+        result.reports[0].rows, 192,
+        "the report records all 192 steps"
+    );
+}
+
 /// A hybrid (DC-coupled PV behind the battery's own inverter) plus standalone
 /// PV on a declared site export limit at 900 s steps: the coordinated site
 /// pipeline's allocation fixture, including both PV scratch vectors.

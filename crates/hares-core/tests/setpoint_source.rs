@@ -24,7 +24,7 @@
 
 use std::path::PathBuf;
 
-use arrow::array::{Float64Array, RecordBatch};
+use arrow::array::{Array, Float64Array, RecordBatch};
 use hares_core::{Dwelling, DwellingConfig, DwellingSettings};
 use hares_physics::units::temperature_f_to_c;
 
@@ -66,6 +66,38 @@ fn schedule_with_appended_column(
     }
     let path = dir.path().join("schedule.csv");
     std::fs::write(&path, out).expect("the appended schedule writes");
+    path
+}
+
+/// The same appended schedule with one hourly row changed, so a step that
+/// bypasses ordinary thermostat control must still resolve the new tier.
+fn schedule_with_appended_column_change(
+    dir: &tempfile::TempDir,
+    column: &str,
+    before: f64,
+    after: f64,
+    changed_row: usize,
+) -> std::path::PathBuf {
+    let path = schedule_with_appended_column(dir, column, before);
+    let original = std::fs::read_to_string(&path).expect("the schedule reads");
+    let before = before.to_string();
+    let after = after.to_string();
+    let suffix = format!(",{before}");
+    let mut lines = original.lines();
+    let mut changed = format!("{}\n", lines.next().expect("the schedule has a header"));
+    for (row, line) in lines.filter(|line| !line.is_empty()).enumerate() {
+        let stem = line.strip_suffix(&suffix).expect("the appended value");
+        let value = if row == changed_row { &after } else { &before };
+        changed.push_str(&format!("{stem},{value}\n"));
+    }
+    assert!(
+        changed
+            .lines()
+            .nth(changed_row + 1)
+            .is_some_and(|line| line.ends_with(&format!(",{after}"))),
+        "the changed hourly schedule row carries the new setpoint"
+    );
+    std::fs::write(&path, changed).expect("the varying schedule writes");
     path
 }
 
@@ -225,6 +257,28 @@ fn column_values(batches: &[RecordBatch], name: &str) -> Vec<f64> {
         .unwrap_or_default()
 }
 
+/// The named column's cells as `Option<f64>`, nulls preserved.
+fn column_cells(batches: &[RecordBatch], name: &str) -> Vec<Option<f64>> {
+    let mut values = Vec::new();
+    for batch in batches {
+        let Some(position) = batch
+            .schema()
+            .fields()
+            .iter()
+            .position(|field| field.name() == name)
+        else {
+            continue;
+        };
+        let column = batch
+            .column(position)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap_or_else(|| panic!("'{name}' is a float64 column"));
+        values.extend((0..column.len()).map(|row| column.is_valid(row).then(|| column.value(row))));
+    }
+    values
+}
+
 /// With a heating setpoint column and HPXML heating setpoints both given,
 /// the run's heating setpoint is the column's value on every step and one
 /// warning names the column and the ignored HPXML heating elements: the
@@ -278,10 +332,8 @@ fn schedule_column_wins_over_hpxml_and_warns() {
 /// conversion of 70 F to Celsius pinned below as a literal (the
 /// production conversion is never called to compute the expectation, so
 /// a changed or dropped conversion fails the pin), and with a 75 F
-/// cooling column the same for the cooler's active setpoint (the cooling
-/// side's own column: the dwelling-level scheduled-cooling read reports
-/// the first HVAC unit's telemetry, and the heating-only unit carries no
-/// cooling source). The cooling leg runs from a July start so the
+/// cooling column the same for the cooler's active setpoint (the cooler's
+/// own per-equipment column). The cooling leg runs from a July start so the
 /// compressor's outdoor lockout (a January run never evaluates the
 /// cooler's control) leaves the column's value the one the cooler acts
 /// on. Written for Fahrenheit, the same files previously drove the
@@ -326,6 +378,101 @@ fn setpoint_column_is_read_in_fahrenheit() {
              got {value}"
         );
     }
+}
+
+/// A utility outage suppresses delivery, not thermostat schedule resolution:
+/// the schedule column still wins over the HPXML tier on the outage step, so
+/// the recorded chain and the unmet-load column use the current band.
+#[test]
+fn an_outage_step_still_resolves_the_schedule_setpoints() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let schedule_path =
+        schedule_with_appended_column_change(&dir, "heating_setpoint", 68.0, 70.0, 1);
+
+    let mut dwelling = dwelling_with_schedule(schedule_path);
+    for _ in 0..4 {
+        dwelling.step().expect("the served step completes");
+    }
+    dwelling.set_grid_voltage(0.0).expect("utility outage");
+    dwelling.step().expect("the outage step completes");
+    dwelling.finish().expect("finish flushes the frame");
+    let batches: Vec<RecordBatch> = dwelling.flushed_batches().to_vec();
+
+    let scheduled = column_cells(&batches, "Scheduled Heating Setpoint (C)");
+    assert_eq!(scheduled.len(), 5, "four served steps and one outage step");
+    let expected: Vec<Option<f64>> = [68.0, 68.0, 68.0, 68.0, 70.0]
+        .into_iter()
+        .map(|value| Some(temperature_f_to_c(value)))
+        .collect();
+    assert_eq!(
+        scheduled, expected,
+        "the outage step must not reuse the preceding step's schedule tier"
+    );
+
+    let indoor = column_cells(&batches, "Temperature - Indoor (C)")[4]
+        .expect("the outage row records its indoor temperature");
+    let cooling = column_cells(&batches, "Scheduled Cooling Setpoint (C)")[4]
+        .expect("the outage row records its cooling tier");
+    let heating = temperature_f_to_c(70.0);
+    let expected_load = (indoor - (cooling + 0.5)).max(0.0) + (indoor - (heating - 0.5)).min(0.0);
+    let load = column_cells(&batches, "Unmet HVAC Load (C)")[4]
+        .expect("the outage row evaluates the current band");
+    assert_eq!(
+        load.to_bits(),
+        expected_load.to_bits(),
+        "the unmet load must use the outage row's 70 F heating tier, not the prior 68 F tier"
+    );
+}
+
+/// A compressor OAT lockout also bypasses the thermostat's ordinary mode
+/// update. The cooling chain and unmet load still resolve the current row.
+#[test]
+fn a_cooling_lockout_step_still_resolves_the_schedule_setpoints() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let schedule_path =
+        schedule_with_appended_column_change(&dir, "cooling_setpoint", 75.0, 77.0, 1);
+
+    let mut dwelling = dwelling_with_schedule(schedule_path);
+    for _ in 0..5 {
+        dwelling.step().expect("the lockout step completes");
+    }
+    assert!(
+        dwelling.equipment().iter().any(|equipment| {
+            equipment.descriptor().name == "ASHP Cooler"
+                && equipment
+                    .telemetry()
+                    .get(hares_types::telemetry_keys::COOLING_OAT_LOCKOUT)
+                    == Some(1.0)
+        }),
+        "the fixture must exercise the compressor OAT-lockout path"
+    );
+    dwelling.finish().expect("finish flushes the frame");
+    let batches: Vec<RecordBatch> = dwelling.flushed_batches().to_vec();
+
+    let scheduled = column_cells(&batches, "Scheduled Cooling Setpoint (C)");
+    assert_eq!(scheduled.len(), 5, "five cooling-lockout steps");
+    let expected: Vec<Option<f64>> = [75.0, 75.0, 75.0, 75.0, 77.0]
+        .into_iter()
+        .map(|value| Some(temperature_f_to_c(value)))
+        .collect();
+    assert_eq!(
+        scheduled, expected,
+        "the lockout step must not reuse the preceding step's cooling tier"
+    );
+
+    let indoor = column_cells(&batches, "Temperature - Indoor (C)")[4]
+        .expect("the lockout row records its indoor temperature");
+    let heating = column_cells(&batches, "Scheduled Heating Setpoint (C)")[4]
+        .expect("the lockout row records its heating tier");
+    let cooling = temperature_f_to_c(77.0);
+    let expected_load = (indoor - (cooling + 0.5)).max(0.0) + (indoor - (heating - 0.5)).min(0.0);
+    let load = column_cells(&batches, "Unmet HVAC Load (C)")[4]
+        .expect("the lockout row evaluates the current band");
+    assert_eq!(
+        load.to_bits(),
+        expected_load.to_bits(),
+        "the unmet load must use the lockout row's 77 F cooling tier, not the prior 75 F tier"
+    );
 }
 
 /// Without a setpoint column the run's setpoints are the HPXML's: the
@@ -486,4 +633,181 @@ fn generated_schedule_without_thermostat_uses_the_default_profile() {
     };
     heating_source_is(&dwelling, "Gas Boiler", &default_source);
     cooling_source_is(&dwelling, "Room AC", &default_source);
+}
+
+/// A parity fixture's dwelling: the fixture's own building, schedule and
+/// weather, a 12 h run at 900 s, one full-verbosity frame report.
+fn parity_dwelling(fixture: &str) -> Dwelling {
+    let root = repo_root().join("tests/fixtures/parity").join(fixture);
+    let sim_toml = r#"
+start_time = "2023-01-01T00:00:00-07:00"
+duration = 43200
+time_res = 900
+warmup = "disabled"
+master_seed = 0
+
+[[reports]]
+name = "frame"
+selection = { verbosity = 8 }
+destination = "memory"
+"#;
+    let config = DwellingConfig {
+        hpxml: hares_input::InputSource::Path(root.join("building.xml")),
+        schedule: Some(hares_input::InputSource::Path(root.join("schedule.csv"))),
+        weather: hares_input::WeatherInput::Path(root.join("weather.epw")),
+        defaults: hares_input::DefaultsSource::directory(repo_root().join("python/hares/defaults")),
+        settings: DwellingSettings::new(
+            hares_input::SimulationConfig::from_toml(sim_toml).expect("the config parses"),
+            None,
+            1,
+            None,
+        ),
+    };
+    Dwelling::from_config(config).expect("the dwelling builds")
+}
+
+/// A synthetic dwelling from a TOML body written to a temporary directory.
+fn synthetic_dwelling(toml_body: &str) -> Dwelling {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("synthetic.toml");
+    std::fs::write(&path, toml_body).expect("the TOML writes");
+    Dwelling::from_toml_config(&path).expect("the dwelling builds")
+}
+
+/// A gas boiler and a room AC on one conditioned zone bind the dwelling
+/// setpoint chain per axis: the boiler (which publishes no setpoint-chain
+/// telemetry) records its own heating tiers, the room AC its cooling
+/// tiers, so the chain no longer depends on a single unit's telemetry.
+#[test]
+fn boiler_and_room_ac_record_their_own_setpoint_chains() {
+    let mut dwelling =
+        dwelling_generated(repo_root().join("tests/fixtures/resstock/2025.1/bldg0000002/home.xml"));
+    dwelling.simulate().expect("the run completes");
+    let batches: Vec<RecordBatch> = dwelling.flushed_batches().to_vec();
+
+    let heating = column_cells(&batches, "Scheduled Heating Setpoint (C)");
+    let cooling = column_cells(&batches, "Scheduled Cooling Setpoint (C)");
+    let boiler = column_cells(&batches, "Gas Boiler Setpoint (C)");
+    let room_ac = column_cells(&batches, "Room AC Setpoint (C)");
+    assert_eq!(heating.len(), 72, "3 d at 3600 s");
+    assert_eq!(cooling.len(), 72, "3 d at 3600 s");
+    for step in 0..heating.len() {
+        assert!(
+            heating[step].is_some() && cooling[step].is_some(),
+            "step {step}: both chains are recorded, got {:?} and {:?}",
+            heating[step],
+            cooling[step]
+        );
+        assert_eq!(
+            heating[step].map(f64::to_bits),
+            boiler[step].map(f64::to_bits),
+            "step {step}: the heating chain is the boiler's own setpoint"
+        );
+        assert_eq!(
+            cooling[step].map(f64::to_bits),
+            room_ac[step].map(f64::to_bits),
+            "step {step}: the cooling chain is the room AC's own setpoint"
+        );
+    }
+}
+
+/// An electric baseboard (which publishes no setpoint-chain telemetry)
+/// records its own heating tiers, and the shared central AC its cooling
+/// tiers.
+#[test]
+fn baseboard_and_ac_record_their_own_setpoint_chains() {
+    let mut dwelling = parity_dwelling("cz6b_resistance_res_wh");
+    dwelling.simulate().expect("the run completes");
+    let batches: Vec<RecordBatch> = dwelling.flushed_batches().to_vec();
+
+    let heating = column_cells(&batches, "Scheduled Heating Setpoint (C)");
+    let cooling = column_cells(&batches, "Scheduled Cooling Setpoint (C)");
+    let baseboard = column_cells(&batches, "Electric Baseboard Setpoint (C)");
+    let ac = column_cells(&batches, "Air Conditioner Setpoint (C)");
+    assert_eq!(heating.len(), 48, "12 h at 900 s");
+    for step in 0..heating.len() {
+        assert!(
+            heating[step].is_some() && cooling[step].is_some(),
+            "step {step}: both chains are recorded, got {:?} and {:?}",
+            heating[step],
+            cooling[step]
+        );
+        assert_eq!(
+            heating[step].map(f64::to_bits),
+            baseboard[step].map(f64::to_bits),
+            "step {step}: the heating chain is the baseboard's own setpoint"
+        );
+        assert_eq!(
+            cooling[step].map(f64::to_bits),
+            ac[step].map(f64::to_bits),
+            "step {step}: the cooling chain is the AC's own setpoint"
+        );
+    }
+}
+
+/// A dual-axis ideal HVAC binds both axes to its one position: the heating
+/// and cooling chains both carry its setpoint tiers.
+#[test]
+fn ideal_hvac_records_both_setpoint_chains() {
+    let mut dwelling = synthetic_dwelling(
+        r#"building_id = 1
+
+[simulation]
+start_time = "2024-01-15T00:00:00Z"
+time_res = 900
+duration = 7200
+output_chunk_size = 16
+master_seed = 0
+
+[[simulation.reports]]
+name = "frame"
+selection = { verbosity = 8 }
+destination = "memory"
+
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 129.6
+
+[materials]
+wall_r_value_m2_k_w = 2.0
+
+[hvac]
+equipment_name = "IdealHvac"
+
+[setpoints]
+heating_c = 20.0
+cooling_c = 24.0
+
+[weather]
+outdoor_temp_c = 0.0
+dew_point_c = -5.0
+rel_humidity_pct = 50.0
+pressure_kpa = 101.325
+
+[infiltration]
+ach = 0.0
+
+[schedule]
+occupancy = 0.0
+"#,
+    );
+    dwelling.simulate().expect("the run completes");
+    let batches: Vec<RecordBatch> = dwelling.flushed_batches().to_vec();
+
+    let heating = column_cells(&batches, "Scheduled Heating Setpoint (C)");
+    let cooling = column_cells(&batches, "Scheduled Cooling Setpoint (C)");
+    assert_eq!(heating.len(), 8, "2 h at 900 s");
+    for step in 0..heating.len() {
+        assert_eq!(
+            heating[step],
+            Some(20.0),
+            "step {step}: the ideal unit serves the heating axis at the configured setpoint"
+        );
+        assert_eq!(
+            cooling[step],
+            Some(24.0),
+            "step {step}: the ideal unit serves the cooling axis at the configured setpoint"
+        );
+    }
 }

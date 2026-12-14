@@ -16,7 +16,10 @@ use serde::{Deserialize, Serialize};
 use hares_types::telemetry_keys as tk;
 
 use crate::hvac::heating_config::{ElectricFurnaceConfig, GasFurnaceConfig};
-use crate::{Equipment, EquipmentConfig, EquipmentRegistry, load_versioned, try_save_versioned};
+use crate::{
+    Equipment, EquipmentConfig, EquipmentRegistry, ThermostatSetpointState, load_versioned,
+    try_save_versioned,
+};
 
 use super::{
     HvacEquipment, HvacEquipmentType, RuntimeSetpointOverride, ThermostatMode,
@@ -25,8 +28,9 @@ use super::{
         HvacHelperTelemetryCaches, apply_simple_heating_ideal_capacity_control,
         apply_simple_mode_override_and_dr, apply_simple_mode_override_in_control,
         combustion_fuel_from_config, outage_forces_off, register_ebm_telemetry_keys,
-        served_zone_ports, step_equivalent_battery, unavailable_period_forces_off,
-        update_heating_control, write_ebm_telemetry,
+        resolve_setpoints_for_control_shortcut, served_zone_ports, simple_heating_setpoint_state,
+        step_equivalent_battery, unavailable_period_forces_off, update_heating_control,
+        write_ebm_telemetry,
     },
 };
 use crate::config::{constructor_equipment_id, constructor_zone_id};
@@ -315,6 +319,7 @@ impl Equipment for ElectricFurnace {
             self.dr_level,
             "Electric Furnace",
         ) {
+            resolve_setpoints_for_control_shortcut(&mut self.hvac, env);
             self.operating_mode = mode;
             return mode;
         }
@@ -614,6 +619,10 @@ impl Equipment for ElectricFurnace {
         Some(hares_types::ThermostatAxes::One(
             hares_types::ThermostatAxis::Heating,
         ))
+    }
+
+    fn thermostat_setpoint_state(&self) -> Option<ThermostatSetpointState> {
+        Some(simple_heating_setpoint_state(&self.hvac, self.dr_level))
     }
 
     fn resolved_zip(&self) -> Option<hares_physics::zip::ResolvedZip> {
@@ -933,6 +942,7 @@ impl Equipment for GasFurnace {
             self.dr_level,
             "Gas Furnace",
         ) {
+            resolve_setpoints_for_control_shortcut(&mut self.hvac, env);
             self.operating_mode = mode;
             return mode;
         }
@@ -1220,6 +1230,10 @@ impl Equipment for GasFurnace {
         Some(hares_types::ThermostatAxes::One(
             hares_types::ThermostatAxis::Heating,
         ))
+    }
+
+    fn thermostat_setpoint_state(&self) -> Option<ThermostatSetpointState> {
+        Some(simple_heating_setpoint_state(&self.hvac, self.dr_level))
     }
 
     fn resolved_zip(&self) -> Option<hares_physics::zip::ResolvedZip> {
@@ -1658,9 +1672,9 @@ mod tests {
     use chrono::{Duration as ChronoDuration, FixedOffset, TimeZone};
     use hares_physics::constants::W_PER_TON;
     use hares_types::{
-        ControlSignal, CoreCapabilities, DRLevel, EnvironmentState, ExecutionStage, FuelType,
-        GridState, OperatingMode, PortSlots, ThermalAccumulator, WeatherState, ZoneId, ZoneState,
-        telemetry_keys as tk,
+        BoundaryPolicy, ControlSignal, CoreCapabilities, DRLevel, EnvironmentState, ExecutionStage,
+        FuelType, GridState, OperatingMode, PortSlots, ScheduleSource, ThermalAccumulator,
+        WeatherState, ZoneId, ZoneState, telemetry_keys as tk,
     };
 
     use super::{ElectricFurnace, GasFurnace};
@@ -3254,6 +3268,47 @@ mod tests {
             "electric furnace main_power must equal electric_w - fan_w ({expected}), got {main_w}"
         );
         assert!(main_w > 0.0, "main_power must be positive during heating");
+    }
+
+    #[test]
+    fn simple_heating_demand_response_uses_the_current_schedule_tier() {
+        let cfg = ef_config(8_000.0, 1.0);
+        let initial_env = env(18.0);
+        let mut eq = ElectricFurnace::new(cfg.clone());
+        eq.init(&cfg, &initial_env).unwrap();
+        eq.hvac.thermostat_fsm.static_setpoints.heating_c = 20.0;
+        eq.hvac.thermostat_fsm.static_setpoints.cooling_c = 30.0;
+        eq.hvac.thermostat_fsm.heating_setpoint_source = Some(ScheduleSource::Shared {
+            data: std::sync::Arc::from(vec![20.0, 22.0]),
+            cursor: 0,
+            boundary: BoundaryPolicy::Error,
+        });
+        eq.apply_control(&ControlSignal::DemandResponse {
+            level: DRLevel::Moderate,
+            duration_s: None,
+        })
+        .unwrap();
+
+        assert_eq!(eq.update_control(&initial_env), OperatingMode::Heating);
+        let mut next_env = initial_env;
+        next_env.current_time += ChronoDuration::hours(1);
+        next_env.zones[0].temperature_c = 20.5;
+        let mode = eq.update_control(&next_env);
+
+        let state = eq.thermostat_setpoint_state().unwrap();
+        assert_eq!(state.scheduled_heating_c, Some(22.0));
+        assert_eq!(state.runtime_heating_c, Some(21.0));
+        assert_eq!(
+            mode,
+            OperatingMode::Heating,
+            "20.5 C remains below the current 21.0 C DR tier's 21.2 C release threshold"
+        );
+        assert!(
+            (eq.hvac.runtime.duty_cycle - 0.625).abs() < 1e-12,
+            "the duty band must use the same current DR tier as the mode: \
+             (20.5 - 21.0) / (20.2 - 21.0), got {}",
+            eq.hvac.runtime.duty_cycle
+        );
     }
 
     #[test]

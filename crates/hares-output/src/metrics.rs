@@ -27,23 +27,28 @@ use chrono::{DateTime, Datelike, Duration};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use hares_physics::constants::HOURS_PER_YEAR;
+use hares_physics::constants::{
+    COOLING_DISABLED_SETPOINT_C, HEATING_DISABLED_SETPOINT_C, HOURS_PER_YEAR,
+};
 use hares_types::EndUse;
 use hares_types::Unit;
 use hares_types::si_units::energy::therm as therm_marker;
-use hares_types::telemetry_keys as tk;
 use uom::si::energy::{joule as joule_marker, kilowatt_hour as kilowatt_hour_marker};
 use uom::si::f64::Energy;
 
 use crate::catalogue::{Catalogue, time_field, variable_field};
-use crate::columns::ELECTRIC_POWER_SUFFIX;
+use crate::columns::{
+    ELECTRIC_POWER_SUFFIX, RUNTIME_COOLING_SETPOINT_COL, RUNTIME_HEATING_SETPOINT_COL,
+    SCHEDULED_COOLING_SETPOINT_COL, SCHEDULED_HEATING_SETPOINT_COL,
+};
+use crate::report::{mark_validity_bit, validity_word_count};
+use crate::setpoint_band::{DEFAULT_SETPOINT_DEADBAND_C, evaluate_setpoint_band};
 use hares_input::SimulationConfig;
 
 const TOTAL_ELECTRIC_POWER_KW: &str = "Total Electric Power (kW)";
 const TOTAL_GAS_POWER_THERMS: &str = "Total Gas Power (therms/hour)";
 const GRID_ELECTRIC_POWER_KW: &str = "Grid Electric Power (kW)";
-const SETPOINT_DEADBAND_C: &str = "Setpoint Deadband (C)";
-const DEADBAND_C: &str = "Deadband (C)";
+const INDOOR_TEMPERATURE_C: &str = "Temperature - Indoor (C)";
 
 /// The reduced tables' step-count column: a period row's step count. The
 /// catalogue declares no such variable, so the Timestep table check names
@@ -76,6 +81,8 @@ pub enum MetricsError {
     NonTimestepTable(String),
     #[error("the table is empty: the metrics are computed from a Timestep results table's rows")]
     EmptyTable,
+    #[error("setpoint_deadband_c must be finite and non-negative, got {0}")]
+    InvalidSetpointDeadband(String),
     #[error(
         "table batches do not share one schema: batch {batch} differs from the first at column `{column}`"
     )]
@@ -231,11 +238,12 @@ pub enum SimulationCoverage {
 /// Whether the simulation metrics are fully reliable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Reliability {
-    /// All power timesteps were finite — no accumulators were poisoned.
+    /// All power timesteps were present and finite; no accumulators were
+    /// poisoned or skipped.
     Reliable,
-    /// One or more power timesteps contained non-finite values that were
-    /// skipped; downstream consumers should check `nan_step_count` before
-    /// trusting aggregate totals.
+    /// One or more power timesteps contained missing (null) or non-finite
+    /// values that were skipped; downstream consumers should check
+    /// `nan_step_count` before trusting aggregate totals.
     Degraded,
 }
 
@@ -252,7 +260,14 @@ impl Reliability {
 pub struct SimulationMetrics {
     pub total_energy_kwh: TotalEnergyKwh,
     pub peak_power_kw: PeakPowerKw,
+    /// Hours the indoor temperature stayed inside every active setpoint
+    /// band. `None` until the run writes a finite setpoint value (a
+    /// free-floating home with no HVAC never does); `Some(0.0)` when every
+    /// setpoint axis is disabled.
     pub comfort_hours: Option<f64>,
+    /// Hours the indoor temperature sat outside an active setpoint band.
+    /// `None` under the same rule as [`Self::comfort_hours`]; the band
+    /// evaluation carries no capacity, power, or delivery gate.
     pub unmet_load_hours: Option<f64>,
     /// Fraction of the gross load (consumption behind the meter) covered by
     /// PV generation. Can exceed 1.0 when generation exceeds load (net-positive
@@ -263,15 +278,17 @@ pub struct SimulationMetrics {
     pub envelope_loads_kwh: Option<EnvelopeComponentLoadsKwh>,
     /// Per-equipment efficiency metrics. Always present (fields are Option).
     pub efficiency: EfficiencyMetrics,
-    /// Fraction of rows that lacked valid setpoint data but still
-    /// accumulated envelope/HVAC/battery energy. `None` if setpoints
-    /// are not configured.
+    /// Fraction of rows that carried a valid but non-finite (NaN or
+    /// infinite) setpoint value, so one axis could not be resolved and was
+    /// scored on the remaining axes only. `None` if setpoints are not
+    /// configured.
     pub rows_with_partial_setpoint_data_fraction: Option<f64>,
     /// Actual simulation duration in hours as computed from accumulated rows.
     pub simulation_duration_hours: f64,
     /// Whether the simulation period is a full calendar year.
     pub coverage: SimulationCoverage,
-    /// Number of power-value timesteps skipped due to non-finite (NaN/Inf) values.
+    /// Number of power-value timesteps skipped due to missing (null) or
+    /// non-finite (NaN/Inf) values.
     pub nan_step_count: u64,
     /// Reliability status: `Degraded` if any power timesteps were skipped.
     pub metrics_reliability: Reliability,
@@ -478,7 +495,6 @@ pub struct MetricsInputPlan {
     pv_power_slot: Option<usize>,
     end_use_columns: Vec<(String, usize)>,
     setpoints: Option<SetpointInputs>,
-    hvac_capacity_pairs: Vec<(usize, usize)>,
 
     // Envelope component gain slots (optional -- verbosity >= 6)
     window_solar_w_slot: Option<usize>,
@@ -514,7 +530,8 @@ impl MetricsInputPlan {
     /// total electric power column (the metrics' one required input), and
     /// when an HVAC aggregate column is missing while per-equipment columns
     /// for that end use exist (schema drift: the aggregate metric would
-    /// silently read zero).
+    /// silently read zero); [`MetricsError::InvalidSetpointDeadband`] when
+    /// the config's deadband is negative or non-finite.
     pub fn build(
         available: &[String],
         config: &SimulationConfig,
@@ -525,15 +542,17 @@ impl MetricsInputPlan {
 
     /// Builds the plan from column names, with the thermostat deadband
     /// given directly: the table feed's constructor, carrying the config
-    /// field's value the caller read (`None` leaves the deadband column
-    /// the one source, as-in-run). The equipment end-use table is the
-    /// catalogue's (`Catalogue::equipment_end_uses`): the classification
-    /// of the per-equipment columns into end uses is the declaration's,
-    /// never the column name's.
+    /// field's value the caller read (`None` resolves to
+    /// [`DEFAULT_SETPOINT_DEADBAND_C`], as-in-run). The equipment end-use
+    /// table is the catalogue's (`Catalogue::equipment_end_uses`): the
+    /// classification of the per-equipment columns into end uses is the
+    /// declaration's, never the column name's.
     ///
     /// # Errors
     ///
-    /// The same errors [`Self::build`] documents.
+    /// [`MetricsError::InvalidSetpointDeadband`] when the deadband is
+    /// negative or non-finite (the plan fails closed rather than evaluating
+    /// a band it cannot trust), and the errors [`Self::build`] documents.
     pub fn build_from_names(
         available: &[String],
         setpoint_deadband_c: Option<f64>,
@@ -547,8 +566,14 @@ impl MetricsInputPlan {
 
         let end_use_columns =
             discover_end_use_slots(available, total_electric_power_slot, grid_power_slot)?;
+        if let Some(deadband_c) = setpoint_deadband_c
+            && (!deadband_c.is_finite() || deadband_c < 0.0)
+        {
+            return Err(MetricsError::InvalidSetpointDeadband(
+                deadband_c.to_string(),
+            ));
+        }
         let setpoints = discover_setpoint_inputs(available, setpoint_deadband_c)?;
-        let hvac_capacity_pairs = discover_hvac_capacity_pairs(available)?;
 
         // Optional envelope component gain columns (verbosity >= 6).
         let window_solar_w_slot = optional_slot(available, &["Window Transmitted Solar Gain (W)"])?;
@@ -617,7 +642,6 @@ impl MetricsInputPlan {
             pv_power_slot,
             end_use_columns,
             setpoints,
-            hvac_capacity_pairs,
             window_solar_w_slot,
             infiltration_w_slot,
             interior_lwr_w_slot,
@@ -652,17 +676,17 @@ impl MetricsInputPlan {
                 .setpoints
                 .as_ref()
                 .map(|setpoints| MetricsSetpointSnapshot {
-                    heating_setpoint_slot: setpoints.heating_setpoint_slot,
-                    cooling_setpoint_slot: setpoints.cooling_setpoint_slot,
-                    zone_temperature_slots: setpoints.zone_temperature_slots.clone(),
-                    deadband: match &setpoints.deadband {
-                        DeadbandSource::Constant(value) => {
-                            MetricsDeadbandSnapshot::Constant(*value)
-                        }
-                        DeadbandSource::Column(slot) => MetricsDeadbandSnapshot::Column(*slot),
+                    heating: AxisSetpointSnapshot {
+                        scheduled_slot: setpoints.heating.scheduled_slot,
+                        runtime_slot: setpoints.heating.runtime_slot,
                     },
+                    cooling: AxisSetpointSnapshot {
+                        scheduled_slot: setpoints.cooling.scheduled_slot,
+                        runtime_slot: setpoints.cooling.runtime_slot,
+                    },
+                    zone_temperature_slot: setpoints.zone_temperature_slot,
+                    deadband_c: setpoints.deadband_c,
                 }),
-            hvac_capacity_pairs: self.hvac_capacity_pairs.clone(),
             window_solar_w_slot: self.window_solar_w_slot,
             infiltration_w_slot: self.infiltration_w_slot,
             interior_lwr_w_slot: self.interior_lwr_w_slot,
@@ -719,7 +743,6 @@ pub struct MetricsPlanSnapshot {
     pub pv_power_slot: Option<usize>,
     pub end_use_columns: Vec<(String, usize)>,
     pub setpoints: Option<MetricsSetpointSnapshot>,
-    pub hvac_capacity_pairs: Vec<(usize, usize)>,
     pub window_solar_w_slot: Option<usize>,
     pub infiltration_w_slot: Option<usize>,
     pub interior_lwr_w_slot: Option<usize>,
@@ -740,17 +763,19 @@ pub struct MetricsPlanSnapshot {
 /// The setpoint inputs' resolved slots, as part of [`MetricsPlanSnapshot`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MetricsSetpointSnapshot {
-    pub heating_setpoint_slot: usize,
-    pub cooling_setpoint_slot: usize,
-    pub zone_temperature_slots: Vec<usize>,
-    pub deadband: MetricsDeadbandSnapshot,
+    pub heating: AxisSetpointSnapshot,
+    pub cooling: AxisSetpointSnapshot,
+    pub zone_temperature_slot: usize,
+    pub deadband_c: f64,
 }
 
-/// The deadband's source, as part of [`MetricsSetpointSnapshot`].
+/// One thermostat axis's scheduled and runtime setpoint slots, as part of
+/// [`MetricsSetpointSnapshot`]. A slot is `None` when the producer surface
+/// carries no column for that tier.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub enum MetricsDeadbandSnapshot {
-    Constant(f64),
-    Column(usize),
+pub struct AxisSetpointSnapshot {
+    pub scheduled_slot: Option<usize>,
+    pub runtime_slot: Option<usize>,
 }
 
 /// The metrics accumulator's mutable state, exact at the checkpoint step:
@@ -792,7 +817,8 @@ pub struct MetricsAccumulatorsSnapshot {
     pub battery_energy_in_j: f64,
     pub battery_energy_out_j: f64,
     pub total_row_count: u64,
-    pub setpoint_missing_row_count: u64,
+    pub setpoint_partial_row_count: u64,
+    pub saw_setpoint_value: bool,
     pub nan_step_count: u64,
 }
 
@@ -866,7 +892,8 @@ pub struct MetricsCalculator {
 
     // Row counters for partial-setpoint diagnostics
     total_row_count: u64,
-    setpoint_missing_row_count: u64,
+    setpoint_partial_row_count: u64,
+    saw_setpoint_value: bool,
 
     // The calendar year the coverage reads: the run's start time in-run,
     // the table's first Time value for the table feed.
@@ -878,16 +905,72 @@ pub struct MetricsCalculator {
 
 #[derive(Debug, Clone)]
 struct SetpointInputs {
-    heating_setpoint_slot: usize,
-    cooling_setpoint_slot: usize,
-    zone_temperature_slots: Vec<usize>,
-    deadband: DeadbandSource,
+    heating: AxisSetpointInputs,
+    cooling: AxisSetpointInputs,
+    zone_temperature_slot: usize,
+    deadband_c: f64,
 }
 
-#[derive(Debug, Clone)]
-enum DeadbandSource {
-    Constant(f64),
-    Column(usize),
+#[derive(Debug, Clone, Copy)]
+struct AxisSetpointInputs {
+    scheduled_slot: Option<usize>,
+    runtime_slot: Option<usize>,
+}
+
+/// One producer slot's reading, with the validity bit that says whether the
+/// producer wrote it at all: the three states a raw `f64` cannot carry on
+/// its own. `Null` is a cell the producer left unwritten (an inactive runtime
+/// setpoint, an absent quantity); `Finite` is a real reading; `NonFinite` is
+/// a written NaN or infinity, a sensor dropout distinct from a missing cell.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SlotValue {
+    Null,
+    Finite(f64),
+    NonFinite,
+}
+
+impl SlotValue {
+    /// The finite reading, or `None` for a null or non-finite slot: the
+    /// read every accumulator branch that only wants a usable value takes.
+    fn finite(self) -> Option<f64> {
+        match self {
+            SlotValue::Finite(value) => Some(value),
+            SlotValue::Null | SlotValue::NonFinite => None,
+        }
+    }
+}
+
+/// One producer row with its validity, the accumulator's read surface.
+/// `validity` is `None` when the caller carries no validity (the
+/// compatibility `accumulate_row`, which treats every slot as written), or
+/// the packed one-bit-per-slot words the row plan's writer hands over.
+#[derive(Debug, Clone, Copy)]
+struct RowView<'a> {
+    row: &'a [f64],
+    validity: Option<&'a [u64]>,
+}
+
+impl RowView<'_> {
+    /// The slot's three-state reading.
+    fn slot(&self, slot: usize) -> SlotValue {
+        if let Some(validity) = self.validity {
+            let word = validity[slot / u64::BITS as usize];
+            if word & (1 << (slot % u64::BITS as usize)) == 0 {
+                return SlotValue::Null;
+            }
+        }
+        let value = self.row[slot];
+        if value.is_finite() {
+            SlotValue::Finite(value)
+        } else {
+            SlotValue::NonFinite
+        }
+    }
+
+    /// The slot's finite reading, or `None` for a null or non-finite slot.
+    fn finite(&self, slot: usize) -> Option<f64> {
+        self.slot(slot).finite()
+    }
 }
 
 impl MetricsCalculator {
@@ -977,7 +1060,8 @@ impl MetricsCalculator {
             battery_energy_in_j: 0.0,
             battery_energy_out_j: 0.0,
             total_row_count: 0,
-            setpoint_missing_row_count: 0,
+            setpoint_partial_row_count: 0,
+            saw_setpoint_value: false,
             coverage_year,
             nan_step_count: 0,
         })
@@ -987,6 +1071,15 @@ impl MetricsCalculator {
     #[must_use]
     pub fn rows_fed(&self) -> u64 {
         self.total_row_count
+    }
+
+    /// One comfort or unmet-hour total as the run reports it: `None` until
+    /// the run wrote a finite setpoint value (a free-floating home with no
+    /// HVAC never does), and `Some(hours)` from then on, including `Some(0.0)`
+    /// for an all-disabled run whose steps have no active band.
+    fn setpoint_metric(&self, step_count: f64) -> Option<f64> {
+        (self.plan.setpoints.is_some() && self.saw_setpoint_value)
+            .then_some(step_count * self.timestep_h)
     }
 
     /// The accumulator's full mutable state, exact at the current step,
@@ -1035,19 +1128,20 @@ impl MetricsCalculator {
                 battery_energy_in_j: self.battery_energy_in_j,
                 battery_energy_out_j: self.battery_energy_out_j,
                 total_row_count: self.total_row_count,
-                setpoint_missing_row_count: self.setpoint_missing_row_count,
+                setpoint_partial_row_count: self.setpoint_partial_row_count,
+                saw_setpoint_value: self.saw_setpoint_value,
                 nan_step_count: self.nan_step_count,
             },
         }
     }
 
     /// Validates a checkpoint's metrics section against this calculator
-    /// before any state changes: the input plan resolves the same producer
-    /// slots, the time resolution is this run's, the rolling peak's ring is
-    /// the length this resolution produces with a position and count inside
-    /// it, and both end-use maps carry exactly this run's keys. Any mismatch
-    /// is a typed refusal, so a caller can gate a restore on it and leave
-    /// the calculator untouched.
+    /// before any state changes: the input plan matches this run's resolved
+    /// producer slots and setpoint deadband, the time resolution is this run's,
+    /// the rolling peak's ring is the length this resolution produces with a
+    /// position and count inside it, and both end-use maps carry exactly this
+    /// run's keys. Any mismatch is a typed refusal, so a caller can gate a
+    /// restore on it and leave the calculator untouched.
     ///
     /// # Errors
     ///
@@ -1055,8 +1149,8 @@ impl MetricsCalculator {
     pub fn validate_snapshot(&self, snapshot: &MetricsSnapshot) -> Result<(), MetricsError> {
         if snapshot.plan != self.plan.snapshot() {
             return Err(MetricsError::Snapshot(
-                "the checkpoint's metrics input plan does not resolve the same \
-                 producer slots this run's does"
+                "the checkpoint's metrics input plan does not match this run's \
+                 resolved producer slots or setpoint deadband"
                     .to_string(),
             ));
         }
@@ -1159,51 +1253,68 @@ impl MetricsCalculator {
         self.battery_energy_in_j = restored.battery_energy_in_j;
         self.battery_energy_out_j = restored.battery_energy_out_j;
         self.total_row_count = restored.total_row_count;
-        self.setpoint_missing_row_count = restored.setpoint_missing_row_count;
+        self.setpoint_partial_row_count = restored.setpoint_partial_row_count;
+        self.saw_setpoint_value = restored.saw_setpoint_value;
         self.nan_step_count = restored.nan_step_count;
         Ok(())
     }
 
-    /// Read the total electric power slot's value, returning `Some` for
-    /// finite values and `None` for non-finite (NaN/Inf) values,
-    /// incrementing [`nan_step_count`](Self::nan_step_count) on each skip.
-    fn guarded_power_value(&mut self, row: &[f64]) -> Option<f64> {
-        let v = row[self.plan.total_electric_power_slot];
-        if v.is_finite() {
-            Some(v)
-        } else {
-            self.nan_step_count += 1;
-            None
+    /// Read the total electric power slot's value from the row view,
+    /// returning `Some` for finite values and `None` for missing (null) or
+    /// non-finite (NaN/Inf) values, incrementing
+    /// [`nan_step_count`](Self::nan_step_count) on each skip. Total electric
+    /// power is non-nullable in the catalogue, so an unwritten or null cell
+    /// omits timestep energy and degrades reliability just as a written NaN
+    /// does.
+    fn guarded_power_value(&mut self, values: &RowView<'_>) -> Option<f64> {
+        match values.slot(self.plan.total_electric_power_slot) {
+            SlotValue::Finite(value) => Some(value),
+            SlotValue::NonFinite | SlotValue::Null => {
+                self.nan_step_count += 1;
+                None
+            }
         }
     }
 
-    /// Whether any HVAC capacity pair reads at capacity in this row: the
-    /// delivered output within the relative tolerance of the capacity.
-    /// Column units are watts (e.g. "HVAC Heating Delivered (W)").
-    fn hvac_at_capacity(&self, row: &[f64]) -> bool {
-        self.plan
-            .hvac_capacity_pairs
-            .iter()
-            .any(|(output_slot, capacity_slot)| {
-                match (
-                    value_at_slot(row, *output_slot),
-                    value_at_slot(row, *capacity_slot),
-                ) {
-                    (Some(output_w), Some(capacity_w)) if capacity_w.abs() > EPSILON => {
-                        let diff = (output_w.abs() - capacity_w.abs()).abs();
-                        diff / capacity_w.abs().max(1.0) < HVAC_CAPACITY_REL_TOL
-                    }
-                    _ => false,
-                }
-            })
-    }
-
-    /// Update metrics from one step's producer row.
+    /// Update metrics from one step's producer row, treating every slot as
+    /// written: the compatibility feed for callers that carry no validity
+    /// mask. A NaN or infinity is still a non-finite reading.
     ///
     /// # Errors
     /// A non-finite accumulator after the row is a typed error in every
     /// build profile: a NaN power value contaminated the totals.
     pub fn accumulate_row(&mut self, row: &[f64]) -> Result<(), MetricsError> {
+        self.accumulate(&RowView {
+            row,
+            validity: None,
+        })
+    }
+
+    /// Update metrics from one step's producer row and its packed validity
+    /// words, one bit per slot: an unwritten slot reads as null, distinct
+    /// from a written non-finite value. The run feed's entry (the row
+    /// plan's writer hands both over); the table feed builds the same
+    /// words from Arrow nullability.
+    ///
+    /// # Errors
+    /// The same errors [`Self::accumulate_row`] documents.
+    pub fn accumulate_row_with_validity(
+        &mut self,
+        row: &[f64],
+        validity_words: &[u64],
+    ) -> Result<(), MetricsError> {
+        self.accumulate(&RowView {
+            row,
+            validity: Some(validity_words),
+        })
+    }
+
+    /// Update metrics from one step's row view.
+    ///
+    /// # Errors
+    /// A non-finite accumulator after the row is a typed error in every
+    /// build profile: a NaN power value contaminated the totals.
+    fn accumulate(&mut self, values: &RowView<'_>) -> Result<(), MetricsError> {
         self.total_row_count += 1;
 
         // The row plan's producer slots hold the reporting unit of their
@@ -1217,13 +1328,13 @@ impl MetricsCalculator {
         let pv_gen_w = self
             .plan
             .pv_power_slot
-            .and_then(|slot| value_at_slot(row, slot))
+            .and_then(|slot| values.finite(slot))
             .map(|v| Unit::Kilowatt.to_si(v))
             .filter(|pv| *pv < 0.0)
             .map_or(0.0, f64::abs);
 
         if let Some(total_w) = self
-            .guarded_power_value(row)
+            .guarded_power_value(values)
             .map(|v| Unit::Kilowatt.to_si(v))
         {
             self.total_electric_energy_j += total_w * self.timestep_s;
@@ -1250,14 +1361,15 @@ impl MetricsCalculator {
         if let Some(gas_w) = self
             .plan
             .total_gas_power_slot
-            .and_then(|slot| value_at_slot(row, slot))
+            .and_then(|slot| values.finite(slot))
             .map(|v| Unit::ThermPerHour.to_si(v))
         {
             self.total_gas_energy_j += gas_w * self.timestep_s;
         }
 
-        if let Some(grid_w) =
-            value_at_slot(row, self.plan.grid_power_slot).map(|v| Unit::Kilowatt.to_si(v))
+        if let Some(grid_w) = values
+            .finite(self.plan.grid_power_slot)
+            .map(|v| Unit::Kilowatt.to_si(v))
         {
             if grid_w > self.peak_import_w {
                 self.peak_import_w = grid_w;
@@ -1270,128 +1382,128 @@ impl MetricsCalculator {
         }
 
         for &(slot, index) in &self.end_use_bindings {
-            if let Some(value_w) = value_at_slot(row, slot).map(|v| Unit::Kilowatt.to_si(v)) {
-                self.energy_by_end_use_j[index] += value_w * self.timestep_s;
-                if value_w > self.peak_by_end_use_w[index] {
-                    self.peak_by_end_use_w[index] = value_w;
+            match values.slot(slot) {
+                SlotValue::Finite(value_kw) => {
+                    let value_w = Unit::Kilowatt.to_si(value_kw);
+                    self.energy_by_end_use_j[index] += value_w * self.timestep_s;
+                    if value_w > self.peak_by_end_use_w[index] {
+                        self.peak_by_end_use_w[index] = value_w;
+                    }
                 }
-            } else {
-                self.nan_step_count += 1;
+                SlotValue::NonFinite | SlotValue::Null => self.nan_step_count += 1,
             }
         }
 
         if let Some(inputs) = &self.plan.setpoints {
-            let heating_c = value_at_slot(row, inputs.heating_setpoint_slot);
-            let cooling_c = value_at_slot(row, inputs.cooling_setpoint_slot);
-            let deadband_c = match &inputs.deadband {
-                DeadbandSource::Constant(value) => *value,
-                DeadbandSource::Column(slot) => value_at_slot(row, *slot).unwrap_or(0.0),
-            };
+            let heating_runtime = read_axis_slot(values, inputs.heating.runtime_slot);
+            let heating_scheduled = read_axis_slot(values, inputs.heating.scheduled_slot);
+            let cooling_runtime = read_axis_slot(values, inputs.cooling.runtime_slot);
+            let cooling_scheduled = read_axis_slot(values, inputs.cooling.scheduled_slot);
+            self.saw_setpoint_value |= is_finite_slot(heating_runtime)
+                || is_finite_slot(heating_scheduled)
+                || is_finite_slot(cooling_runtime)
+                || is_finite_slot(cooling_scheduled);
 
-            if let (Some(heating_c), Some(cooling_c)) = (heating_c, cooling_c) {
-                if deadband_c.is_finite() && deadband_c >= 0.0 {
-                    let lower_bound_c = heating_c - deadband_c / 2.0;
-                    let upper_bound_c = cooling_c + deadband_c / 2.0;
-                    let mut all_inside = true;
-                    let mut any_outside = false;
-                    for &zone_slot in &inputs.zone_temperature_slots {
-                        let Some(zone_c) = value_at_slot(row, zone_slot) else {
-                            all_inside = false;
-                            continue;
-                        };
-                        if zone_c < lower_bound_c || zone_c > upper_bound_c {
-                            all_inside = false;
-                            any_outside = true;
-                        }
-                    }
-                    if all_inside {
+            let (heating_c, heating_partial) = effective_axis_setpoint(
+                heating_runtime,
+                heating_scheduled,
+                HEATING_DISABLED_SETPOINT_C,
+            );
+            let (cooling_c, cooling_partial) = effective_axis_setpoint(
+                cooling_runtime,
+                cooling_scheduled,
+                COOLING_DISABLED_SETPOINT_C,
+            );
+            if heating_partial || cooling_partial {
+                self.setpoint_partial_row_count += 1;
+            }
+
+            if let SlotValue::Finite(indoor_c) = values.slot(inputs.zone_temperature_slot) {
+                let evaluation =
+                    evaluate_setpoint_band(indoor_c, inputs.deadband_c, heating_c, cooling_c);
+                if evaluation.unmet_load_c.is_some() {
+                    if evaluation.is_comfortable {
                         self.comfort_step_count += 1.0;
-                    }
-
-                    if any_outside && self.hvac_at_capacity(row) {
+                    } else {
                         self.unmet_step_count += 1.0;
                     }
-                } else {
-                    self.setpoint_missing_row_count += 1;
                 }
-            } else {
-                self.setpoint_missing_row_count += 1;
             }
         }
 
         // Envelope component loads [W → J over the step].
         if let Some(slot) = self.plan.window_solar_w_slot
-            && let Some(v) = value_at_slot(row, slot)
+            && let Some(v) = values.finite(slot)
         {
             self.envelope_window_solar_j += v * self.timestep_s;
         }
         if let Some(slot) = self.plan.infiltration_w_slot
-            && let Some(v) = value_at_slot(row, slot)
+            && let Some(v) = values.finite(slot)
         {
             self.envelope_infiltration_j += v * self.timestep_s;
         }
         if let Some(slot) = self.plan.interior_lwr_w_slot
-            && let Some(v) = value_at_slot(row, slot)
+            && let Some(v) = values.finite(slot)
         {
             self.envelope_interior_lwr_j += v * self.timestep_s;
         }
         if let Some(slot) = self.plan.internal_gains_w_slot
-            && let Some(v) = value_at_slot(row, slot)
+            && let Some(v) = values.finite(slot)
         {
             self.envelope_internal_gains_j += v * self.timestep_s;
         }
         if let Some(slot) = self.plan.opaque_conduction_w_slot
-            && let Some(v) = value_at_slot(row, slot)
+            && let Some(v) = values.finite(slot)
         {
             self.envelope_opaque_conduction_j += v * self.timestep_s;
         }
         if let Some(slot) = self.plan.window_conduction_w_slot
-            && let Some(v) = value_at_slot(row, slot)
+            && let Some(v) = values.finite(slot)
         {
             self.envelope_window_conduction_j += v * self.timestep_s;
         }
         if let Some(slot) = self.plan.internal_mass_w_slot
-            && let Some(v) = value_at_slot(row, slot)
+            && let Some(v) = values.finite(slot)
         {
             self.envelope_internal_mass_j += v * self.timestep_s;
         }
         if let Some(slot) = self.plan.forced_ventilation_w_slot
-            && let Some(v) = value_at_slot(row, slot)
+            && let Some(v) = values.finite(slot)
         {
             self.envelope_ventilation_j += v * self.timestep_s;
         }
         if let Some(slot) = self.plan.natural_ventilation_w_slot
-            && let Some(v) = value_at_slot(row, slot)
+            && let Some(v) = values.finite(slot)
         {
             self.envelope_ventilation_j += v * self.timestep_s;
         }
         if let Some(slot) = self.plan.duct_loss_w_slot
-            && let Some(v) = value_at_slot(row, slot)
+            && let Some(v) = values.finite(slot)
         {
             self.envelope_duct_loss_j += v * self.timestep_s;
         }
 
         // HVAC thermal delivered accumulation for COP and envelope loads.
         if let Some(slot) = self.plan.hvac_heating_delivered_w_slot
-            && let Some(v) = value_at_slot(row, slot)
+            && let Some(v) = values.finite(slot)
         {
             self.envelope_hvac_heating_j += v * self.timestep_s;
         }
         if let Some(slot) = self.plan.hvac_cooling_delivered_w_slot
-            && let Some(v) = value_at_slot(row, slot)
+            && let Some(v) = values.finite(slot)
         {
             self.envelope_hvac_cooling_j += v * self.timestep_s;
         }
 
         // HVAC electric power accumulation for COP.
         if let Some(slot) = self.plan.hvac_heating_kw_slot
-            && let Some(w) = value_at_slot(row, slot).map(|v| Unit::Kilowatt.to_si(v))
+            && let Some(w) = values.finite(slot).map(|v| Unit::Kilowatt.to_si(v))
             && w > 0.0
         {
             self.hvac_heating_electric_j += w * self.timestep_s;
         }
         if let Some(slot) = self.plan.hvac_cooling_kw_slot
-            && let Some(w) = value_at_slot(row, slot).map(|v| Unit::Kilowatt.to_si(v))
+            && let Some(w) = values.finite(slot).map(|v| Unit::Kilowatt.to_si(v))
             && w > 0.0
         {
             self.hvac_cooling_electric_j += w * self.timestep_s;
@@ -1399,7 +1511,7 @@ impl MetricsCalculator {
 
         // Battery energy tracking for round-trip efficiency.
         if let Some(slot) = self.plan.battery_kw_slot
-            && let Some(w) = value_at_slot(row, slot).map(|v| Unit::Kilowatt.to_si(v))
+            && let Some(w) = values.finite(slot).map(|v| Unit::Kilowatt.to_si(v))
         {
             if w > 0.0 {
                 self.battery_energy_in_j += w * self.timestep_s;
@@ -1488,7 +1600,7 @@ impl MetricsCalculator {
 
         let rows_with_partial_setpoint_data_fraction = self.plan.setpoints.as_ref().map(|_| {
             if self.total_row_count > 0 {
-                self.setpoint_missing_row_count as f64 / self.total_row_count as f64
+                self.setpoint_partial_row_count as f64 / self.total_row_count as f64
             } else {
                 0.0
             }
@@ -1624,8 +1736,8 @@ impl MetricsCalculator {
         if nan_step_count > 0 {
             tracing::warn!(
                 nan_step_count,
-                "non-finite power values were detected and skipped during metric accumulation; \
-                 check source simulation output for NaN/Inf telemetry"
+                "missing or non-finite power values were detected and skipped during metric \
+                 accumulation; check source simulation output for null or NaN/Inf telemetry"
             );
         }
 
@@ -1653,16 +1765,8 @@ impl MetricsCalculator {
                     per_end_use: peak_by_end_use,
                     rolling: self.rolling_peak.finish(),
                 },
-                comfort_hours: self
-                    .plan
-                    .setpoints
-                    .as_ref()
-                    .map(|_| self.comfort_step_count * self.timestep_h),
-                unmet_load_hours: self
-                    .plan
-                    .setpoints
-                    .as_ref()
-                    .map(|_| self.unmet_step_count * self.timestep_h),
+                comfort_hours: self.setpoint_metric(self.comfort_step_count),
+                unmet_load_hours: self.setpoint_metric(self.unmet_step_count),
                 renewable_energy_fraction,
                 grid_interaction_metrics: GridInteractionMetrics {
                     peak_import_kw: Unit::Kilowatt.from_si(self.peak_import_w.max(0.0)),
@@ -1971,8 +2075,12 @@ pub fn metrics_from_table(
     let mut calculator = MetricsCalculator::for_coverage_year(plan, time_res_secs, coverage_year)?;
 
     // Every row, in table order, through the accumulator the run feeds
-    // per step: the same aggregation, the same values.
+    // per step: the same aggregation, the same values. The validity buffer
+    // is the in-run row's writer's packed words, rebuilt from the table's
+    // Arrow nullability: a null cell reads as null, exactly as an unwritten
+    // slot does in-run, so the two feeds score one table on bits.
     let mut row_buf: Vec<f64> = Vec::with_capacity(names.len());
+    let mut validity_buf: Vec<u64> = vec![0; validity_word_count(names.len())];
     for batch in table {
         let mut value_columns = Vec::with_capacity(value_indices.len());
         for (slot, &index) in value_indices.iter().enumerate() {
@@ -1989,18 +2097,19 @@ pub fn metrics_from_table(
         }
         for row in 0..batch.num_rows() {
             row_buf.clear();
-            for column in &value_columns {
-                // A null carries no value: NaN routes it through the
-                // accumulator's non-finite guard, the skip a non-finite
-                // power value gets in-run. The engine's own tables carry
-                // no nulls.
-                row_buf.push(if column.is_null(row) {
-                    f64::NAN
+            validity_buf.fill(0);
+            for (slot, column) in value_columns.iter().enumerate() {
+                // A null carries no value: the slot stays unwritten, the
+                // value buffer's 0.0 ignored, matching the row plan's
+                // zero-filled row.
+                if column.is_null(row) {
+                    row_buf.push(0.0);
                 } else {
-                    column.value(row)
-                });
+                    row_buf.push(column.value(row));
+                    mark_validity_bit(&mut validity_buf, slot);
+                }
             }
-            calculator.accumulate_row(&row_buf)?;
+            calculator.accumulate_row_with_validity(&row_buf, &validity_buf)?;
         }
     }
     calculator.finish()
@@ -2080,95 +2189,79 @@ fn optional_slot(available: &[String], candidates: &[&str]) -> Result<Option<usi
     Ok(None)
 }
 
+/// Resolves the setpoint inputs the metrics read: the exact indoor
+/// temperature column and the heating and cooling setpoint chains, each
+/// tier optional. `None` when the surface carries no indoor temperature
+/// column or no setpoint chain at all: the comfort and unmet-hour metrics
+/// report their own absence rather than a fabricated band. The deadband is
+/// the config's value, or the shared default when the run declared none.
 fn discover_setpoint_inputs(
     available: &[String],
     config_deadband: Option<f64>,
 ) -> Result<Option<SetpointInputs>, MetricsError> {
-    let heating_setpoint_slot = optional_slot(available, &["HVAC Heating Setpoint (C)"])?;
-    let cooling_setpoint_slot = optional_slot(available, &["HVAC Cooling Setpoint (C)"])?;
-
-    let (Some(heating_setpoint_slot), Some(cooling_setpoint_slot)) =
-        (heating_setpoint_slot, cooling_setpoint_slot)
-    else {
+    let heating = AxisSetpointInputs {
+        scheduled_slot: optional_slot(available, &[SCHEDULED_HEATING_SETPOINT_COL])?,
+        runtime_slot: optional_slot(available, &[RUNTIME_HEATING_SETPOINT_COL])?,
+    };
+    let cooling = AxisSetpointInputs {
+        scheduled_slot: optional_slot(available, &[SCHEDULED_COOLING_SETPOINT_COL])?,
+        runtime_slot: optional_slot(available, &[RUNTIME_COOLING_SETPOINT_COL])?,
+    };
+    let has_axis = heating.scheduled_slot.is_some()
+        || heating.runtime_slot.is_some()
+        || cooling.scheduled_slot.is_some()
+        || cooling.runtime_slot.is_some();
+    let Some(zone_temperature_slot) = optional_slot(available, &[INDOOR_TEMPERATURE_C])? else {
         return Ok(None);
     };
-
-    let zone_temperature_slots = discover_conditioned_zone_temperatures(available)?;
-    if zone_temperature_slots.is_empty() {
+    if !has_axis {
         return Ok(None);
     }
 
-    let deadband = if let Some(deadband_c) = config_deadband {
-        DeadbandSource::Constant(deadband_c)
-    } else if let Some(slot) = optional_slot(available, &[SETPOINT_DEADBAND_C, DEADBAND_C])? {
-        DeadbandSource::Column(slot)
-    } else {
-        return Ok(None);
-    };
-
     Ok(Some(SetpointInputs {
-        heating_setpoint_slot,
-        cooling_setpoint_slot,
-        zone_temperature_slots,
-        deadband,
+        heating,
+        cooling,
+        zone_temperature_slot,
+        deadband_c: config_deadband.unwrap_or(DEFAULT_SETPOINT_DEADBAND_C),
     }))
 }
 
-fn discover_conditioned_zone_temperatures(
-    available: &[String],
-) -> Result<Vec<usize>, MetricsError> {
-    // OCHRE convention: "Temperature - Indoor (C)", "Temperature - {zone} (C)"
-    let mut conditioned = Vec::new();
-    for (slot, name) in available.iter().enumerate() {
-        if name == "Temperature - Indoor (C)" {
-            conditioned.push(slot);
-        }
-    }
-    if !conditioned.is_empty() {
-        return Ok(conditioned);
-    }
-
-    // Fallback: any "Temperature - {zone} (C)" column.
-    let mut generic = Vec::new();
-    for (slot, name) in available.iter().enumerate() {
-        if name.starts_with("Temperature - ") && name.ends_with(" (C)") {
-            generic.push(slot);
-        }
-    }
-    Ok(generic)
+/// Reads one axis's setpoint slot, `Null` when the surface carries no such
+/// column.
+fn read_axis_slot(values: &RowView<'_>, slot: Option<usize>) -> SlotValue {
+    slot.map_or(SlotValue::Null, |slot| values.slot(slot))
 }
 
-fn discover_hvac_capacity_pairs(available: &[String]) -> Result<Vec<(usize, usize)>, MetricsError> {
-    let mut pairs = Vec::new();
-    // Try heating pair.
-    if let (Some(output_slot), Some(capacity_slot)) = (
-        optional_slot(available, &["HVAC Heating Delivered (W)"])?,
-        optional_slot(available, &[tk::HVAC_HEATING_CAPACITY_W])?,
-    ) {
-        pairs.push((output_slot, capacity_slot));
-    }
-    // Try cooling pair.
-    if let (Some(output_slot), Some(capacity_slot)) = (
-        optional_slot(available, &["HVAC Cooling Delivered (W)"])?,
-        optional_slot(available, &[tk::HVAC_COOLING_CAPACITY_W])?,
-    ) {
-        pairs.push((output_slot, capacity_slot));
-    }
-    Ok(pairs)
+/// Whether a slot carries a finite reading (including the disabled
+/// sentinels): the evidence that a run ever wrote setpoint data.
+fn is_finite_slot(value: SlotValue) -> bool {
+    matches!(value, SlotValue::Finite(_))
 }
 
-/// Relative tolerance for HVAC capacity comparison. Avoids false negatives
-/// at high wattages where the absolute difference may exceed a tiny epsilon.
-/// The `max(1.0)` denominator clamp means this transitions to a near-absolute
-/// tolerance (~1e-6 W) below 1 W capacity, which is acceptable since sub-1W
-/// HVAC capacities are unphysical.
-const HVAC_CAPACITY_REL_TOL: f64 = 1e-6;
-
-/// Read a value from the producer row, returning `Some` for finite values
-/// and `None` for non-finite (NaN/Inf) values.
-fn value_at_slot(row: &[f64], slot: usize) -> Option<f64> {
-    let v = row[slot];
-    v.is_finite().then_some(v)
+/// Resolves one axis's effective setpoint for a step from its two tiers,
+/// and whether the row carried partial (non-finite) data that blocked
+/// resolution.
+///
+/// A finite runtime value wins, including a valid `0.0` override. A null
+/// runtime falls back to the scheduled tier. A non-finite runtime is
+/// partial data and never falls back. A disabled sentinel in either tier
+/// disables the axis (`None`), not partial: the axis is deliberately off,
+/// not missing. An axis with no data in either tier is unserved, not
+/// partial.
+fn effective_axis_setpoint(
+    runtime: SlotValue,
+    scheduled: SlotValue,
+    disabled_c: f64,
+) -> (Option<f64>, bool) {
+    match runtime {
+        SlotValue::Finite(value) => ((value != disabled_c).then_some(value), false),
+        SlotValue::NonFinite => (None, true),
+        SlotValue::Null => match scheduled {
+            SlotValue::Finite(value) => ((value != disabled_c).then_some(value), false),
+            SlotValue::NonFinite => (None, true),
+            SlotValue::Null => (None, false),
+        },
+    }
 }
 
 /// A peak value as its snapshot form: `None` for a non-finite value (the
@@ -2246,6 +2339,24 @@ mod tests {
             calc.accumulate_row(&row)?;
         }
         Ok(())
+    }
+
+    /// Feeds one row whose slots may be unwritten: the values and the packed
+    /// validity the row plan's writer would hand over. A `None` slot stays
+    /// unwritten (null); a written value, including a non-finite one, is
+    /// valid.
+    fn accumulate_row_opt(
+        calc: &mut MetricsCalculator,
+        row: &[Option<f64>],
+    ) -> Result<(), MetricsError> {
+        let values: Vec<f64> = row.iter().map(|value| value.unwrap_or(0.0)).collect();
+        let mut validity = vec![0u64; validity_word_count(row.len())];
+        for (slot, value) in row.iter().enumerate() {
+            if value.is_some() {
+                mark_validity_bit(&mut validity, slot);
+            }
+        }
+        calc.accumulate_row_with_validity(&values, &validity)
     }
 
     fn test_config(deadband: Option<f64>) -> SimulationConfig {
@@ -2389,20 +2500,16 @@ mod tests {
         let schema = schema_from_columns(&[
             TOTAL_ELECTRIC_POWER_KW,
             "Temperature - Indoor (C)",
-            "HVAC Heating Setpoint (C)",
-            "HVAC Cooling Setpoint (C)",
-            "HVAC Heating Delivered (W)",
-            tk::HVAC_HEATING_CAPACITY_W,
+            SCHEDULED_HEATING_SETPOINT_COL,
+            SCHEDULED_COOLING_SETPOINT_COL,
         ]);
         let mut calc = calc_for(&schema, 3600, &test_config(Some(1.0)));
 
         let batch = build_batch(vec![
             (TOTAL_ELECTRIC_POWER_KW, vec![1.0, 1.0, 1.0]),
             ("Temperature - Indoor (C)", vec![21.0, 21.4, 22.0]),
-            ("HVAC Heating Setpoint (C)", vec![21.0, 21.0, 21.0]),
-            ("HVAC Cooling Setpoint (C)", vec![22.0, 22.0, 22.0]),
-            ("HVAC Heating Delivered (W)", vec![0.0, 0.0, 0.0]),
-            (tk::HVAC_HEATING_CAPACITY_W, vec![4.0, 4.0, 4.0]),
+            (SCHEDULED_HEATING_SETPOINT_COL, vec![21.0, 21.0, 21.0]),
+            (SCHEDULED_COOLING_SETPOINT_COL, vec![22.0, 22.0, 22.0]),
         ]);
         accumulate(&mut calc, &batch).unwrap();
         let metrics = calc.finish().unwrap();
@@ -2627,35 +2734,34 @@ mod tests {
         assert_eq!(metrics.grid_interaction_metrics.peak_import_kw, 2.0);
     }
 
+    /// Unmet hours count every step outside the active band, with no
+    /// capacity, power, or delivery gate: a home that cannot hold its band
+    /// reports the gap even when no capacity column exists at all.
     #[test]
-    fn unmet_load_hours_count_rows_at_capacity_and_outside_setpoint() {
+    fn unmet_load_hours_count_rows_outside_the_band_without_a_capacity_gate() {
         let schema = schema_from_columns(&[
             TOTAL_ELECTRIC_POWER_KW,
             "Temperature - Indoor (C)",
-            "HVAC Heating Setpoint (C)",
-            "HVAC Cooling Setpoint (C)",
-            "Setpoint Deadband (C)",
-            "HVAC Heating Delivered (W)",
-            tk::HVAC_HEATING_CAPACITY_W,
+            SCHEDULED_HEATING_SETPOINT_COL,
+            SCHEDULED_COOLING_SETPOINT_COL,
         ]);
-        let mut calc = calc_for(&schema, 3600, &test_config(None));
+        let mut calc = calc_for(&schema, 3600, &test_config(Some(1.0)));
 
         accumulate(
             &mut calc,
             &build_batch(vec![
                 (TOTAL_ELECTRIC_POWER_KW, vec![1.0, 1.0, 1.0]),
                 ("Temperature - Indoor (C)", vec![24.0, 22.0, 24.0]),
-                ("HVAC Heating Setpoint (C)", vec![21.0, 21.0, 21.0]),
-                ("HVAC Cooling Setpoint (C)", vec![22.0, 22.0, 22.0]),
-                ("Setpoint Deadband (C)", vec![1.0, 1.0, 1.0]),
-                ("HVAC Heating Delivered (W)", vec![3.0, 2.0, 3.0]),
-                (tk::HVAC_HEATING_CAPACITY_W, vec![3.0, 3.0, 3.0]),
+                (SCHEDULED_HEATING_SETPOINT_COL, vec![21.0, 21.0, 21.0]),
+                (SCHEDULED_COOLING_SETPOINT_COL, vec![22.0, 22.0, 22.0]),
             ]),
         )
         .unwrap();
         let metrics = calc.finish().unwrap();
 
+        // Bounds [20.5, 22.5]: rows 0 and 2 sit above the cooling bound.
         assert_eq!(metrics.unmet_load_hours, Some(2.0));
+        assert_eq!(metrics.comfort_hours, Some(1.0));
     }
 
     #[test]
@@ -2736,10 +2842,8 @@ mod tests {
             TOTAL_ELECTRIC_POWER_KW,
             TOTAL_GAS_POWER_THERMS,
             "Temperature - Indoor (C)",
-            "HVAC Heating Setpoint (C)",
-            "HVAC Cooling Setpoint (C)",
-            "HVAC Heating Delivered (W)",
-            tk::HVAC_HEATING_CAPACITY_W,
+            SCHEDULED_HEATING_SETPOINT_COL,
+            SCHEDULED_COOLING_SETPOINT_COL,
         ]);
         let mut calc = calc_for(&schema, 3600, &test_config(Some(1.0)));
 
@@ -2750,10 +2854,8 @@ mod tests {
                 (TOTAL_ELECTRIC_POWER_KW, vec![2.0; rows]),
                 (TOTAL_GAS_POWER_THERMS, vec![0.5; rows]),
                 ("Temperature - Indoor (C)", vec![21.5; rows]),
-                ("HVAC Heating Setpoint (C)", vec![21.0; rows]),
-                ("HVAC Cooling Setpoint (C)", vec![23.0; rows]),
-                ("HVAC Heating Delivered (W)", vec![1.0; rows]),
-                (tk::HVAC_HEATING_CAPACITY_W, vec![5.0; rows]),
+                (SCHEDULED_HEATING_SETPOINT_COL, vec![21.0; rows]),
+                (SCHEDULED_COOLING_SETPOINT_COL, vec![23.0; rows]),
             ]),
         )
         .unwrap();
@@ -2776,33 +2878,54 @@ mod tests {
         assert!(gas.total_kwh_equivalent > 0.0, "gas kWh must be > 0");
     }
 
+    /// Crossed runtime bounds can put the zone below heating and above
+    /// cooling at once. Their signed gaps cancel in the unmet-load column,
+    /// but the step is still outside both active bounds and must be unmet.
     #[test]
-    fn hvac_at_capacity_uses_relative_tolerance() {
-        // At high wattages, absolute 1e-9 tolerance would produce false negatives.
-        // The relative tolerance should correctly detect capacity saturation.
+    fn crossed_setpoint_bands_are_unmet_when_the_signed_gaps_cancel() {
         let schema = schema_from_columns(&[
             TOTAL_ELECTRIC_POWER_KW,
-            "Temperature - Indoor (C)",
-            "HVAC Heating Setpoint (C)",
-            "HVAC Cooling Setpoint (C)",
-            "HVAC Heating Delivered (W)",
-            tk::HVAC_HEATING_CAPACITY_W,
+            INDOOR_TEMPERATURE_C,
+            SCHEDULED_HEATING_SETPOINT_COL,
+            SCHEDULED_COOLING_SETPOINT_COL,
         ]);
         let mut calc = calc_for(&schema, 3600, &test_config(Some(1.0)));
-
-        // Row with output nearly equal to capacity at high wattage (50,000 W = 50 kW).
-        // Difference = 0.00005 W → relative = 0.00005 / 50000 = 1e-9, well within 1e-6.
-        let capacity = 50_000.0;
-        let output = capacity - 0.00005;
         accumulate(
             &mut calc,
             &build_batch(vec![
                 (TOTAL_ELECTRIC_POWER_KW, vec![1.0]),
-                ("Temperature - Indoor (C)", vec![25.0]), // outside cooling setpoint
-                ("HVAC Heating Setpoint (C)", vec![21.0]),
-                ("HVAC Cooling Setpoint (C)", vec![22.0]),
-                ("HVAC Heating Delivered (W)", vec![output]),
-                (tk::HVAC_HEATING_CAPACITY_W, vec![capacity]),
+                (INDOOR_TEMPERATURE_C, vec![21.0]),
+                (SCHEDULED_HEATING_SETPOINT_COL, vec![22.0]),
+                (SCHEDULED_COOLING_SETPOINT_COL, vec![20.0]),
+            ]),
+        )
+        .unwrap();
+        let metrics = calc.finish().unwrap();
+
+        assert_eq!(metrics.comfort_hours, Some(0.0));
+        assert_eq!(metrics.unmet_load_hours, Some(1.0));
+    }
+
+    /// A row far outside the band is unmet with no capacity, power, or
+    /// delivery input at all: the old capacity gate is gone, and the
+    /// metric reports the full temperature gap regardless of equipment.
+    #[test]
+    fn unmet_hours_are_not_gated_on_hvac_capacity() {
+        let schema = schema_from_columns(&[
+            TOTAL_ELECTRIC_POWER_KW,
+            "Temperature - Indoor (C)",
+            SCHEDULED_HEATING_SETPOINT_COL,
+            SCHEDULED_COOLING_SETPOINT_COL,
+        ]);
+        let mut calc = calc_for(&schema, 3600, &test_config(Some(1.0)));
+
+        accumulate(
+            &mut calc,
+            &build_batch(vec![
+                (TOTAL_ELECTRIC_POWER_KW, vec![1.0]),
+                ("Temperature - Indoor (C)", vec![25.0]),
+                (SCHEDULED_HEATING_SETPOINT_COL, vec![21.0]),
+                (SCHEDULED_COOLING_SETPOINT_COL, vec![22.0]),
             ]),
         )
         .unwrap();
@@ -2811,7 +2934,7 @@ mod tests {
         assert_eq!(
             metrics.unmet_load_hours,
             Some(1.0),
-            "should detect capacity saturation at high wattage"
+            "an outside-band step is unmet even with no HVAC delivery columns"
         );
     }
 
@@ -3320,16 +3443,43 @@ mod tests {
     // ── Non-finite value tests ─────────────────────────────────────
 
     #[test]
-    fn value_at_slot_returns_none_for_non_finite() {
+    fn row_view_reads_non_finite_as_non_finite() {
         let row = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
-        assert_eq!(value_at_slot(&row, 0), None);
-        assert_eq!(value_at_slot(&row, 1), None);
-        assert_eq!(value_at_slot(&row, 2), None);
+        let view = RowView {
+            row: &row,
+            validity: None,
+        };
+        for slot in 0..row.len() {
+            assert_eq!(view.slot(slot), SlotValue::NonFinite);
+            assert_eq!(view.finite(slot), None);
+        }
     }
 
     #[test]
-    fn value_at_slot_returns_value_for_normal_finite_value() {
-        assert_eq!(value_at_slot(&[42.0], 0), Some(42.0));
+    fn row_view_reads_a_finite_value() {
+        let row = [42.0];
+        let view = RowView {
+            row: &row,
+            validity: None,
+        };
+        assert_eq!(view.slot(0), SlotValue::Finite(42.0));
+        assert_eq!(view.finite(0), Some(42.0));
+    }
+
+    /// A clear validity bit reads as null regardless of the value buffer's
+    /// zero, and a set bit on a non-finite value reads as non-finite: the
+    /// three states a raw `f64` cannot carry.
+    #[test]
+    fn row_view_distinguishes_null_from_non_finite() {
+        let row = [0.0, f64::NAN, 3.5];
+        let validity = [0b101u64];
+        let view = RowView {
+            row: &row,
+            validity: Some(&validity),
+        };
+        assert_eq!(view.slot(0), SlotValue::Finite(0.0));
+        assert_eq!(view.slot(1), SlotValue::Null);
+        assert_eq!(view.slot(2), SlotValue::Finite(3.5));
     }
 
     #[test]
@@ -3573,215 +3723,125 @@ mod tests {
         assert!(metrics.metrics_reliability.is_reliable());
     }
 
-    // ── Non-finite-setpoint regression tests ────────────────────────────
-    // These tests pin the contract that a missing setpoint value (a
-    // non-finite reading in the producer row) skips only the comfort and
-    // unmet-hours accumulation, not the envelope, HVAC or battery
-    // accumulation.
-
     #[test]
-    fn envelope_loads_accumulate_when_heating_setpoint_is_non_finite() {
+    fn null_total_and_end_use_power_degrade_reliability_while_null_setpoints_stay_reliable() {
+        // Null total-power and null end-use cells skip that step's energy and
+        // degrade reliability, matching a written-NaN power control, while an
+        // unwritten runtime setpoint remains a valid fallback (Reliable).
+        let schema = schema_from_columns(&[
+            TOTAL_ELECTRIC_POWER_KW,
+            "HVAC Heating End Use Electric Power (kW)",
+            INDOOR_TEMPERATURE_C,
+            SCHEDULED_HEATING_SETPOINT_COL,
+            RUNTIME_HEATING_SETPOINT_COL,
+        ]);
+
+        // Unwritten total power degrades reliability.
+        let mut null_total_calc = calc_for(&schema, 3600, &test_config(None));
+        accumulate_row_opt(
+            &mut null_total_calc,
+            &[None, Some(1.0), Some(21.0), Some(21.0), None],
+        )
+        .unwrap();
+        accumulate_row_opt(
+            &mut null_total_calc,
+            &[Some(2.0), Some(1.0), Some(21.0), Some(21.0), None],
+        )
+        .unwrap();
+        let null_total = null_total_calc.finish().unwrap();
+        assert!((null_total.total_energy_kwh.net_energy_kwh - 2.0).abs() < 1e-9);
+        assert!((null_total.simulation_duration_hours - 2.0).abs() < 1e-9);
+        assert_eq!(null_total.nan_step_count, 1);
+        assert_eq!(null_total.metrics_reliability, Reliability::Degraded);
+        assert_eq!(
+            null_total.rows_with_partial_setpoint_data_fraction,
+            Some(0.0)
+        );
+
+        // Written-NaN control on total power matches the null case.
+        let mut nan_total_calc = calc_for(&schema, 3600, &test_config(None));
+        accumulate_row_opt(
+            &mut nan_total_calc,
+            &[Some(f64::NAN), Some(1.0), Some(21.0), Some(21.0), None],
+        )
+        .unwrap();
+        accumulate_row_opt(
+            &mut nan_total_calc,
+            &[Some(2.0), Some(1.0), Some(21.0), Some(21.0), None],
+        )
+        .unwrap();
+        let nan_total = nan_total_calc.finish().unwrap();
+        assert_eq!(
+            null_total.total_energy_kwh.net_energy_kwh.to_bits(),
+            nan_total.total_energy_kwh.net_energy_kwh.to_bits()
+        );
+        assert_eq!(nan_total.nan_step_count, 1);
+        assert_eq!(nan_total.metrics_reliability, Reliability::Degraded);
+
+        // Unwritten end-use power degrades reliability without altering total energy.
+        let mut null_end_use_calc = calc_for(&schema, 3600, &test_config(None));
+        accumulate_row_opt(
+            &mut null_end_use_calc,
+            &[Some(3.0), None, Some(21.0), Some(21.0), None],
+        )
+        .unwrap();
+        accumulate_row_opt(
+            &mut null_end_use_calc,
+            &[Some(3.0), Some(1.5), Some(21.0), Some(21.0), None],
+        )
+        .unwrap();
+        let null_end_use = null_end_use_calc.finish().unwrap();
+        assert!((null_end_use.total_energy_kwh.net_energy_kwh - 6.0).abs() < 1e-9);
+        assert!((null_end_use.total_energy_kwh.per_end_use["hvac_heating"] - 1.5).abs() < 1e-9);
+        assert_eq!(null_end_use.nan_step_count, 1);
+        assert_eq!(null_end_use.metrics_reliability, Reliability::Degraded);
+
+        // Null runtime setpoint with valid power stays Reliable and non-partial.
+        let mut null_sp_calc = calc_for(&schema, 3600, &test_config(None));
+        accumulate_row_opt(
+            &mut null_sp_calc,
+            &[Some(2.0), Some(1.0), Some(21.0), Some(21.0), None],
+        )
+        .unwrap();
+        let null_sp = null_sp_calc.finish().unwrap();
+        assert_eq!(null_sp.nan_step_count, 0);
+        assert_eq!(null_sp.metrics_reliability, Reliability::Reliable);
+        assert_eq!(null_sp.rows_with_partial_setpoint_data_fraction, Some(0.0));
+        assert_eq!(null_sp.comfort_hours, Some(1.0));
+    }
+
+    // ── Setpoint resolution and partial-data tests ─────────────────────
+
+    /// The energy accumulators are independent of partial setpoint data: a
+    /// non-finite setpoint never suppresses envelope, HVAC thermal, or
+    /// battery accumulation, and the resolvable axis still scores the step.
+    #[test]
+    fn energy_accumulators_are_independent_of_partial_setpoint_data() {
         let schema = schema_from_columns(&[
             TOTAL_ELECTRIC_POWER_KW,
             "Window Transmitted Solar Gain (W)",
             "Infiltration Heat Gain - Indoor (W)",
-            "Temperature - Indoor (C)",
-            "HVAC Heating Setpoint (C)",
-            "HVAC Cooling Setpoint (C)",
-            "Setpoint Deadband (C)",
-        ]);
-        let mut calc = calc_for(&schema, 3600, &test_config(None));
-
-        // Row 0: heating setpoint is non-finite → comfort/unmet skipped,
-        //         envelope still accumulates.
-        // Row 1: valid setpoints → comfort counted, envelope accumulates.
-        accumulate(
-            &mut calc,
-            &build_batch(vec![
-                (TOTAL_ELECTRIC_POWER_KW, vec![1.0, 1.0]),
-                ("Window Transmitted Solar Gain (W)", vec![1000.0, 500.0]),
-                ("Infiltration Heat Gain - Indoor (W)", vec![200.0, 300.0]),
-                ("Temperature - Indoor (C)", vec![21.5, 21.5]),
-                // Row 0 heating setpoint = NaN
-                ("HVAC Heating Setpoint (C)", vec![f64::NAN, 21.0]),
-                ("HVAC Cooling Setpoint (C)", vec![23.0, 23.0]),
-                ("Setpoint Deadband (C)", vec![1.0, 1.0]),
-            ]),
-        )
-        .unwrap();
-        let metrics = calc.finish().unwrap();
-
-        let loads = metrics
-            .metrics
-            .envelope_loads_kwh
-            .as_ref()
-            .expect("envelope loads present");
-
-        // Row 0: 1000W × 1h = 1.0 kWh; Row 1: 500W × 1h = 0.5 kWh
-        assert!(
-            (loads.window_solar_kwh - 1.5).abs() < 1e-9,
-            "window solar should be 1.5 kWh, got {}",
-            loads.window_solar_kwh
-        );
-        // Row 0: 200W × 1h = 0.2 kWh; Row 1: 300W × 1h = 0.3 kWh
-        assert!(
-            (loads.infiltration_kwh - 0.5).abs() < 1e-9,
-            "infiltration should be 0.5 kWh, got {}",
-            loads.infiltration_kwh
-        );
-
-        // Only row 1 should contribute to comfort (1 row × 1h)
-        assert_eq!(metrics.comfort_hours, Some(1.0));
-        assert_eq!(metrics.unmet_load_hours, Some(0.0));
-
-        // 1 of 2 rows lacked valid setpoint data
-        let fraction = metrics
-            .rows_with_partial_setpoint_data_fraction
-            .expect("fraction present when setpoints configured");
-        assert!(
-            (fraction - 0.5).abs() < 1e-9,
-            "fraction should be 0.5, got {}",
-            fraction
-        );
-    }
-
-    #[test]
-    fn hvac_thermal_accumulates_when_cooling_setpoint_is_non_finite() {
-        let schema = schema_from_columns(&[
-            TOTAL_ELECTRIC_POWER_KW,
             "HVAC Heating Delivered (W)",
-            "HVAC Cooling Delivered (W)",
-            "Temperature - Indoor (C)",
-            "HVAC Heating Setpoint (C)",
-            "HVAC Cooling Setpoint (C)",
-        ]);
-        let mut calc = calc_for(&schema, 3600, &test_config(Some(1.0)));
-
-        // Row 0: cooling setpoint is non-finite → comfort/unmet skipped,
-        //         HVAC thermal delivered still accumulates.
-        // Row 1: valid setpoints → comfort counted, accumulates.
-        accumulate(
-            &mut calc,
-            &build_batch(vec![
-                (TOTAL_ELECTRIC_POWER_KW, vec![1.0, 1.0]),
-                ("HVAC Heating Delivered (W)", vec![4000.0, 3000.0]),
-                ("HVAC Cooling Delivered (W)", vec![-2000.0, -1000.0]),
-                ("Temperature - Indoor (C)", vec![21.5, 21.5]),
-                ("HVAC Heating Setpoint (C)", vec![21.0, 21.0]),
-                // Row 0 cooling setpoint = NaN
-                ("HVAC Cooling Setpoint (C)", vec![f64::NAN, 23.0]),
-            ]),
-        )
-        .unwrap();
-        let metrics = calc.finish().unwrap();
-
-        let loads = metrics
-            .metrics
-            .envelope_loads_kwh
-            .as_ref()
-            .expect("envelope loads present");
-
-        // Row 0: 4000W × 1h = 4 kWh; Row 1: 3000W × 1h = 3 kWh
-        assert!(
-            (loads.hvac_heating_kwh - 7.0).abs() < 1e-9,
-            "hvac heating should be 7.0 kWh, got {}",
-            loads.hvac_heating_kwh
-        );
-        // Row 0: -2000W × 1h = -2 kWh; Row 1: -1000W × 1h = -1 kWh
-        assert!(
-            (loads.hvac_cooling_kwh - (-3.0)).abs() < 1e-9,
-            "hvac cooling should be -3.0 kWh, got {}",
-            loads.hvac_cooling_kwh
-        );
-
-        // Only row 1 should contribute to comfort
-        assert_eq!(metrics.comfort_hours, Some(1.0));
-        assert_eq!(metrics.unmet_load_hours, Some(0.0));
-
-        let fraction = metrics
-            .rows_with_partial_setpoint_data_fraction
-            .expect("fraction present");
-        assert!((fraction - 0.5).abs() < 1e-9);
-    }
-
-    #[test]
-    fn battery_energy_accumulates_when_setpoints_are_non_finite() {
-        let schema = schema_from_columns(&[
-            TOTAL_ELECTRIC_POWER_KW,
             "Battery End Use Electric Power (kW)",
-            "Temperature - Indoor (C)",
-            "HVAC Heating Setpoint (C)",
-            "HVAC Cooling Setpoint (C)",
-        ]);
-        let mut calc = calc_for(&schema, 3600, &test_config(Some(1.0)));
-
-        // Row 0: both setpoints are non-finite → comfort/unmet skipped,
-        //         battery energy still accumulated.
-        // Row 1: valid setpoints → comfort counted, battery accumulates.
-        accumulate(
-            &mut calc,
-            &build_batch(vec![
-                (TOTAL_ELECTRIC_POWER_KW, vec![10.0, 5.0]),
-                ("Battery End Use Electric Power (kW)", vec![10.0, -5.0]),
-                ("Temperature - Indoor (C)", vec![21.5, 21.5]),
-                // Both setpoints NaN for row 0
-                ("HVAC Heating Setpoint (C)", vec![f64::NAN, 21.0]),
-                ("HVAC Cooling Setpoint (C)", vec![f64::NAN, 23.0]),
-            ]),
-        )
-        .unwrap();
-        let metrics = calc.finish().unwrap();
-
-        // Row 0: 10 kW × 1h = 10 kWh in
-        // Row 1: -5 kW × 1h = 5 kWh out
-        let rte = metrics
-            .efficiency
-            .battery_round_trip_efficiency
-            .expect("RTE should be present");
-        assert!(
-            (rte - 0.5).abs() < 1e-9,
-            "RTE should be 5/10 = 0.5, got {}",
-            rte
-        );
-
-        // Only row 1 comfort
-        assert_eq!(metrics.comfort_hours, Some(1.0));
-        assert_eq!(metrics.unmet_load_hours, Some(0.0));
-
-        let fraction = metrics
-            .rows_with_partial_setpoint_data_fraction
-            .expect("fraction present");
-        assert!((fraction - 0.5).abs() < 1e-9);
-    }
-
-    #[test]
-    fn deadband_invalid_does_not_skip_envelope() {
-        let schema = schema_from_columns(&[
-            TOTAL_ELECTRIC_POWER_KW,
-            "Window Transmitted Solar Gain (W)",
-            "HVAC Heating Delivered (W)",
-            "Temperature - Indoor (C)",
-            "HVAC Heating Setpoint (C)",
-            "HVAC Cooling Setpoint (C)",
-            "Setpoint Deadband (C)",
+            INDOOR_TEMPERATURE_C,
+            SCHEDULED_HEATING_SETPOINT_COL,
+            SCHEDULED_COOLING_SETPOINT_COL,
         ]);
         let mut calc = calc_for(&schema, 3600, &test_config(None));
-
-        // Row 0: deadband is negative → invalid, comfort/unmet skipped,
-        //         envelope and HVAC thermal still accumulate.
-        // Row 1: deadband = 0.0 → valid (zero deadband), comfort counted.
-        accumulate(
+        // Heating partial (non-finite), cooling finite: the cooling axis
+        // still scores the 21.5 C step inside its 23.5 C bound.
+        accumulate_row_opt(
             &mut calc,
-            &build_batch(vec![
-                (TOTAL_ELECTRIC_POWER_KW, vec![1.0, 1.0]),
-                ("Window Transmitted Solar Gain (W)", vec![800.0, 400.0]),
-                ("HVAC Heating Delivered (W)", vec![2000.0, 1000.0]),
-                ("Temperature - Indoor (C)", vec![21.5, 21.5]),
-                ("HVAC Heating Setpoint (C)", vec![21.0, 21.0]),
-                ("HVAC Cooling Setpoint (C)", vec![23.0, 23.0]),
-                // Row 0: negative deadband (invalid); Row 1: zero (valid)
-                ("Setpoint Deadband (C)", vec![-1.0, 0.0]),
-            ]),
+            &[
+                Some(1.0),
+                Some(1000.0),
+                Some(200.0),
+                Some(4000.0),
+                Some(10.0),
+                Some(21.5),
+                Some(f64::NAN),
+                Some(23.0),
+            ],
         )
         .unwrap();
         let metrics = calc.finish().unwrap();
@@ -3791,28 +3851,276 @@ mod tests {
             .envelope_loads_kwh
             .as_ref()
             .expect("envelope loads present");
-
-        // Row 0: 800W × 1h = 0.8 kWh; Row 1: 400W × 1h = 0.4 kWh
-        assert!(
-            (loads.window_solar_kwh - 1.2).abs() < 1e-9,
-            "window solar should be 1.2 kWh, got {}",
-            loads.window_solar_kwh
-        );
-        // Row 0: 2000W × 1h = 2 kWh; Row 1: 1000W × 1h = 1 kWh
-        assert!(
-            (loads.hvac_heating_kwh - 3.0).abs() < 1e-9,
-            "hvac heating should be 3.0 kWh, got {}",
-            loads.hvac_heating_kwh
-        );
-
-        // Only row 1 comfort (deadband is zero, temp inside)
+        assert!((loads.window_solar_kwh - 1.0).abs() < 1e-9);
+        assert!((loads.infiltration_kwh - 0.2).abs() < 1e-9);
+        assert!((loads.hvac_heating_kwh - 4.0).abs() < 1e-9);
+        assert_eq!(metrics.efficiency.battery_round_trip_efficiency, Some(0.0));
         assert_eq!(metrics.comfort_hours, Some(1.0));
+        assert_eq!(metrics.unmet_load_hours, Some(0.0));
+        assert_eq!(metrics.rows_with_partial_setpoint_data_fraction, Some(1.0));
+    }
 
-        // 1 of 2 rows had invalid deadband
-        let fraction = metrics
-            .rows_with_partial_setpoint_data_fraction
-            .expect("fraction present");
-        assert!((fraction - 0.5).abs() < 1e-9);
+    /// A non-finite runtime setpoint marks the row partial and leaves that
+    /// axis unresolved: it never falls back to the scheduled tier. Here the
+    /// scheduled heating value would put the 19 C step below its 20.5 C
+    /// bound, but the non-finite runtime keeps heating unresolved, so only
+    /// the cooling axis scores it.
+    #[test]
+    fn partial_runtime_setpoint_does_not_fall_back_to_the_scheduled_tier() {
+        let schema = schema_from_columns(&[
+            TOTAL_ELECTRIC_POWER_KW,
+            INDOOR_TEMPERATURE_C,
+            SCHEDULED_HEATING_SETPOINT_COL,
+            RUNTIME_HEATING_SETPOINT_COL,
+            SCHEDULED_COOLING_SETPOINT_COL,
+        ]);
+        let mut calc = calc_for(&schema, 3600, &test_config(None));
+        accumulate_row_opt(
+            &mut calc,
+            &[
+                Some(1.0),
+                Some(19.0),
+                Some(21.0),
+                Some(f64::NAN),
+                Some(23.0),
+            ],
+        )
+        .unwrap();
+        let metrics = calc.finish().unwrap();
+
+        assert_eq!(metrics.comfort_hours, Some(1.0));
+        assert_eq!(metrics.unmet_load_hours, Some(0.0));
+        assert_eq!(metrics.rows_with_partial_setpoint_data_fraction, Some(1.0));
+    }
+
+    /// A null runtime setpoint falls back to the scheduled tier: the
+    /// scheduled heating bound scores each step.
+    #[test]
+    fn null_runtime_setpoint_falls_back_to_the_scheduled_tier() {
+        let schema = schema_from_columns(&[
+            TOTAL_ELECTRIC_POWER_KW,
+            INDOOR_TEMPERATURE_C,
+            SCHEDULED_HEATING_SETPOINT_COL,
+            RUNTIME_HEATING_SETPOINT_COL,
+        ]);
+        let mut calc = calc_for(&schema, 3600, &test_config(None));
+        accumulate_row_opt(&mut calc, &[Some(1.0), Some(21.5), Some(21.0), None]).unwrap();
+        accumulate_row_opt(&mut calc, &[Some(1.0), Some(19.0), Some(21.0), None]).unwrap();
+        let metrics = calc.finish().unwrap();
+
+        assert_eq!(metrics.comfort_hours, Some(1.0));
+        assert_eq!(metrics.unmet_load_hours, Some(1.0));
+        assert_eq!(metrics.rows_with_partial_setpoint_data_fraction, Some(0.0));
+    }
+
+    /// A valid `0.0 C` runtime setpoint is a real bound, not an inactive
+    /// one: it wins over the scheduled tier. A 10 C step is below the
+    /// scheduled 21 C heating bound but above the 0 C runtime bound.
+    #[test]
+    fn a_valid_zero_runtime_setpoint_wins_over_the_scheduled_tier() {
+        let schema = schema_from_columns(&[
+            TOTAL_ELECTRIC_POWER_KW,
+            INDOOR_TEMPERATURE_C,
+            SCHEDULED_HEATING_SETPOINT_COL,
+            RUNTIME_HEATING_SETPOINT_COL,
+        ]);
+        let mut calc = calc_for(&schema, 3600, &test_config(None));
+        accumulate_row_opt(&mut calc, &[Some(1.0), Some(10.0), Some(21.0), Some(0.0)]).unwrap();
+        let metrics = calc.finish().unwrap();
+
+        assert_eq!(metrics.comfort_hours, Some(1.0));
+        assert_eq!(metrics.unmet_load_hours, Some(0.0));
+        assert_eq!(metrics.rows_with_partial_setpoint_data_fraction, Some(0.0));
+    }
+
+    /// A disabled sentinel disables its axis without marking the row
+    /// partial. An all-disabled run reports `Some(0.0)` comfort and unmet
+    /// hours, distinct from a no-HVAC free-float run's `None`.
+    #[test]
+    fn disabled_sentinels_disable_the_axis_without_partial_data() {
+        let schema = schema_from_columns(&[
+            TOTAL_ELECTRIC_POWER_KW,
+            INDOOR_TEMPERATURE_C,
+            SCHEDULED_HEATING_SETPOINT_COL,
+            SCHEDULED_COOLING_SETPOINT_COL,
+        ]);
+        let mut calc = calc_for(&schema, 3600, &test_config(None));
+        accumulate_row_opt(
+            &mut calc,
+            &[
+                Some(1.0),
+                Some(25.0),
+                Some(HEATING_DISABLED_SETPOINT_C),
+                Some(COOLING_DISABLED_SETPOINT_C),
+            ],
+        )
+        .unwrap();
+        let metrics = calc.finish().unwrap();
+
+        assert_eq!(metrics.comfort_hours, Some(0.0));
+        assert_eq!(metrics.unmet_load_hours, Some(0.0));
+        assert_eq!(metrics.rows_with_partial_setpoint_data_fraction, Some(0.0));
+    }
+
+    /// A run that never writes a setpoint value reports `None` comfort and
+    /// unmet hours: a free-floating home has no band to score, even though
+    /// the setpoint columns exist.
+    #[test]
+    fn no_setpoint_value_reports_none() {
+        let schema = schema_from_columns(&[
+            TOTAL_ELECTRIC_POWER_KW,
+            INDOOR_TEMPERATURE_C,
+            SCHEDULED_HEATING_SETPOINT_COL,
+            SCHEDULED_COOLING_SETPOINT_COL,
+        ]);
+        let mut calc = calc_for(&schema, 3600, &test_config(None));
+        accumulate_row_opt(&mut calc, &[Some(1.0), Some(25.0), None, None]).unwrap();
+        let metrics = calc.finish().unwrap();
+
+        assert_eq!(metrics.comfort_hours, None);
+        assert_eq!(metrics.unmet_load_hours, None);
+        assert_eq!(metrics.rows_with_partial_setpoint_data_fraction, Some(0.0));
+    }
+
+    /// A null unserved axis beside a valid axis is not partial: a
+    /// heating-only home scores its heating band and reports no partial
+    /// data.
+    #[test]
+    fn a_null_unserved_axis_beside_a_valid_axis_is_not_partial() {
+        let schema = schema_from_columns(&[
+            TOTAL_ELECTRIC_POWER_KW,
+            INDOOR_TEMPERATURE_C,
+            SCHEDULED_HEATING_SETPOINT_COL,
+            SCHEDULED_COOLING_SETPOINT_COL,
+        ]);
+        let mut calc = calc_for(&schema, 3600, &test_config(None));
+        accumulate_row_opt(&mut calc, &[Some(1.0), Some(21.0), Some(21.0), None]).unwrap();
+        let metrics = calc.finish().unwrap();
+
+        assert_eq!(metrics.comfort_hours, Some(1.0));
+        assert_eq!(metrics.unmet_load_hours, Some(0.0));
+        assert_eq!(metrics.rows_with_partial_setpoint_data_fraction, Some(0.0));
+    }
+
+    /// A single active cooling axis scores alone: a cooling-only home's
+    /// heating column is null, and a step above the cooling bound is unmet.
+    #[test]
+    fn a_single_cooling_axis_scores_alone() {
+        let schema = schema_from_columns(&[
+            TOTAL_ELECTRIC_POWER_KW,
+            INDOOR_TEMPERATURE_C,
+            SCHEDULED_HEATING_SETPOINT_COL,
+            SCHEDULED_COOLING_SETPOINT_COL,
+        ]);
+        let mut calc = calc_for(&schema, 3600, &test_config(None));
+        // 26 C is above the 24.5 C cooling bound (default 1 C deadband).
+        accumulate_row_opt(&mut calc, &[Some(1.0), Some(26.0), None, Some(24.0)]).unwrap();
+        accumulate_row_opt(&mut calc, &[Some(1.0), Some(23.0), None, Some(24.0)]).unwrap();
+        let metrics = calc.finish().unwrap();
+
+        assert_eq!(metrics.comfort_hours, Some(1.0));
+        assert_eq!(metrics.unmet_load_hours, Some(1.0));
+    }
+
+    /// A negative or non-finite deadband is rejected at plan build, not
+    /// silently evaluated. Zero stays valid: an exact-setpoint band.
+    #[test]
+    fn negative_or_non_finite_deadband_is_rejected_at_build() {
+        let schema = schema_from_columns(&[
+            TOTAL_ELECTRIC_POWER_KW,
+            INDOOR_TEMPERATURE_C,
+            SCHEDULED_HEATING_SETPOINT_COL,
+        ]);
+        let names: Vec<String> = schema.fields().iter().map(|f| f.name().clone()).collect();
+        for bad in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let err = MetricsInputPlan::build(&names, &test_config(Some(bad)), &[]).unwrap_err();
+            assert!(
+                matches!(err, MetricsError::InvalidSetpointDeadband(_)),
+                "deadband {bad} must fail closed, got {err}"
+            );
+        }
+        assert!(
+            MetricsInputPlan::build(&names, &test_config(Some(0.0)), &[]).is_ok(),
+            "a zero deadband is a valid exact-setpoint band"
+        );
+    }
+
+    /// The default deadband is the shared constant the recording path uses:
+    /// with no config value the band widens by 1.0 C.
+    #[test]
+    fn the_default_deadband_is_the_shared_constant() {
+        let schema = schema_from_columns(&[
+            TOTAL_ELECTRIC_POWER_KW,
+            INDOOR_TEMPERATURE_C,
+            SCHEDULED_HEATING_SETPOINT_COL,
+        ]);
+        let plan = plan_for(&schema, &test_config(None));
+        assert_eq!(
+            plan.setpoints
+                .as_ref()
+                .expect("setpoints resolve")
+                .deadband_c,
+            DEFAULT_SETPOINT_DEADBAND_C
+        );
+    }
+
+    /// A `Some(0.0)` deadband evaluates the bare setpoints: the 21.0 C
+    /// heating bound is exactly inclusive, so 21.0 C is comfortable and
+    /// 20.9 C is unmet.
+    #[test]
+    fn a_zero_deadband_evaluates_the_bare_setpoints() {
+        let schema = schema_from_columns(&[
+            TOTAL_ELECTRIC_POWER_KW,
+            INDOOR_TEMPERATURE_C,
+            SCHEDULED_HEATING_SETPOINT_COL,
+            SCHEDULED_COOLING_SETPOINT_COL,
+        ]);
+        let mut calc = calc_for(&schema, 3600, &test_config(Some(0.0)));
+        accumulate(
+            &mut calc,
+            &build_batch(vec![
+                (TOTAL_ELECTRIC_POWER_KW, vec![1.0, 1.0]),
+                (INDOOR_TEMPERATURE_C, vec![21.0, 20.9]),
+                (SCHEDULED_HEATING_SETPOINT_COL, vec![21.0, 21.0]),
+                (SCHEDULED_COOLING_SETPOINT_COL, vec![24.0, 24.0]),
+            ]),
+        )
+        .unwrap();
+        let metrics = calc.finish().unwrap();
+
+        assert_eq!(metrics.comfort_hours, Some(1.0));
+        assert_eq!(metrics.unmet_load_hours, Some(1.0));
+    }
+
+    /// The exact indoor temperature binding: a schema whose only temperature
+    /// columns are Ground and Attic resolves no setpoints, so the comfort
+    /// and unmet metrics stay `None` rather than scoring a ground or attic
+    /// temperature.
+    #[test]
+    fn a_schema_without_the_indoor_temperature_column_reports_none() {
+        let schema = schema_from_columns(&[
+            TOTAL_ELECTRIC_POWER_KW,
+            "Temperature - Ground (C)",
+            "Temperature - Attic (C)",
+            SCHEDULED_HEATING_SETPOINT_COL,
+            SCHEDULED_COOLING_SETPOINT_COL,
+        ]);
+        let mut calc = calc_for(&schema, 3600, &test_config(None));
+        accumulate(
+            &mut calc,
+            &build_batch(vec![
+                (TOTAL_ELECTRIC_POWER_KW, vec![1.0]),
+                ("Temperature - Ground (C)", vec![25.0]),
+                ("Temperature - Attic (C)", vec![30.0]),
+                (SCHEDULED_HEATING_SETPOINT_COL, vec![21.0]),
+                (SCHEDULED_COOLING_SETPOINT_COL, vec![22.0]),
+            ]),
+        )
+        .unwrap();
+        let metrics = calc.finish().unwrap();
+
+        assert_eq!(metrics.comfort_hours, None);
+        assert_eq!(metrics.unmet_load_hours, None);
     }
 
     // ── Duration coverage and leap-year normalization tests ────────────
@@ -4138,6 +4446,37 @@ mod tests {
             bits(&b),
             "the resumed accumulator's metrics are bitwise the continuous run's"
         );
+    }
+
+    /// The accumulator snapshot carries the setpoint state: a calculator
+    /// that wrote a finite setpoint and a partial row before the checkpoint
+    /// resumes with both the presence flag and nonzero partial-row count.
+    #[test]
+    fn metrics_snapshot_carries_setpoint_accumulators() {
+        let schema = schema_from_columns(&[
+            TOTAL_ELECTRIC_POWER_KW,
+            INDOOR_TEMPERATURE_C,
+            SCHEDULED_HEATING_SETPOINT_COL,
+        ]);
+        let config = test_config(None);
+        let mut source = calc_for(&schema, 3600, &config);
+        accumulate_row_opt(&mut source, &[Some(1.0), Some(21.5), Some(21.0)]).unwrap();
+        accumulate_row_opt(&mut source, &[Some(1.0), Some(21.5), Some(f64::NAN)]).unwrap();
+
+        let snapshot = source.snapshot();
+        assert!(snapshot.accumulators.saw_setpoint_value);
+        assert_eq!(snapshot.accumulators.setpoint_partial_row_count, 1);
+        let json = serde_json::to_string(&snapshot).expect("serialize the snapshot");
+        let decoded: MetricsSnapshot = serde_json::from_str(&json).expect("decode the snapshot");
+
+        let mut resumed = calc_for(&schema, 3600, &config);
+        resumed
+            .apply_snapshot(&decoded)
+            .expect("the snapshot applies");
+        let metrics = resumed.finish().unwrap();
+        assert_eq!(metrics.comfort_hours, Some(1.0));
+        assert_eq!(metrics.unmet_load_hours, Some(0.0));
+        assert_eq!(metrics.rows_with_partial_setpoint_data_fraction, Some(0.5));
     }
 
     /// A snapshot whose input plan was built against a different producer

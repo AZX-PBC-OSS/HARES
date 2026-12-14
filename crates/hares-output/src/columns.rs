@@ -63,7 +63,7 @@ pub fn equipment_reports_gas_power_column(
 /// OCHRE convention: `"Temperature - {zone} (C)"` with zone name between dashes.
 const ZONE_TEMP_PREFIX: &str = "Temperature -";
 const ZONE_TEMP_UNIT: &str = "(C)";
-const ZONE_UNMET_LOAD_COL: &str = "Unmet HVAC Load (C)";
+pub const UNMET_HVAC_LOAD_COL: &str = "Unmet HVAC Load (C)";
 const OUTDOOR_TEMP_COL: &str = "Outdoor Dry Bulb (C)";
 const GROUND_TEMP_COL: &str = "Temperature - Ground (C)";
 const NET_SENSIBLE_HEAT_GAIN_COL: &str = "Net Sensible Heat Gain - Indoor (W)";
@@ -263,7 +263,7 @@ pub fn expected_columns_at_verbosity(
                 cols.push(format!("{ZONE_TEMP_PREFIX} {zone_name} {ZONE_TEMP_UNIT}"));
             }
         }
-        cols.push(ZONE_UNMET_LOAD_COL.to_string());
+        cols.push(UNMET_HVAC_LOAD_COL.to_string());
         cols.push(GROUND_TEMP_COL.to_string());
     }
 

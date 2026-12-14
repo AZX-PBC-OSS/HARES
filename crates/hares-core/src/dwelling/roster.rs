@@ -2302,6 +2302,10 @@ impl Dwelling {
             .scheduled_heating_setpoint
             .is_some()
         {
+            // The setpoint-chain telemetry keys are no longer the columns'
+            // producer (the typed setpoint state is), but they remain
+            // output-scoped telemetry a run at this verbosity surfaces
+            // through the chain, so they count as covered.
             covered.insert(tk::SCHEDULE_HEATING_SETPOINT_C);
             covered.insert(tk::SCHEDULE_COOLING_SETPOINT_C);
             covered.insert(tk::RUNTIME_HEATING_SETPOINT_C);
