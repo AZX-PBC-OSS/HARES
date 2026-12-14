@@ -14,6 +14,7 @@ use hares_input::{
     monthly_day_counts,
 };
 use hares_input::{schedule::ScheduleError, weather::WeatherError, weather::WeatherField};
+use hares_output::DEFAULT_SETPOINT_DEADBAND_C;
 use hares_physics::{
     constants::{COOLING_DISABLED_SETPOINT_C, HEATING_DISABLED_SETPOINT_C},
     psychrometrics::{humidity_ratio_from_tdp, moist_air_enthalpy, wet_bulb_from_humidity_ratio},
@@ -2649,7 +2650,7 @@ fn determine_initial_indoor_temp_c(
         )
     };
 
-    let deadband_c = setpoint_deadband_c.unwrap_or(1.0);
+    let deadband_c = setpoint_deadband_c.unwrap_or(DEFAULT_SETPOINT_DEADBAND_C);
 
     let select_with_noise = |setpoint_c: f64, rng: &mut ChaCha8Rng| {
         let random_delta = (rng.random::<f64>() - 0.5) * deadband_c;

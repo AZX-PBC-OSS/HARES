@@ -26,7 +26,9 @@ use std::collections::HashMap;
 use hares_envelope::EnvelopeComponentGains;
 use hares_equipment::Equipment;
 use hares_output::recording::{DiagnosticsBindings, OutputRowBindings, ZoneColumnCaches};
-use hares_output::{MetricsCalculator, OutputError, RowPlan, RowWriter, StreamingRecorder};
+use hares_output::{
+    MetricsCalculator, OutputError, RowPlan, RowWriter, StreamingRecorder, unmet_hvac_load_c,
+};
 use hares_types::{EnvironmentState, HaresError, PortSlots, ZoneId};
 
 use crate::Actor;
@@ -240,6 +242,10 @@ pub(super) struct StepRecordInputs<'a> {
     pub(super) ports: &'a PortSlots,
     /// The step's number, the diagnostics row's `step` column.
     pub(super) step_number: u64,
+    /// The thermostat setpoint deadband (C) the run resolved: the config's
+    /// value when given, else the shared default. The unmet-load band
+    /// widens each active bound by half this value.
+    pub(super) setpoint_deadband_c: f64,
     /// The solver's net reactive power, the `Total Reactive Power (kVAR)`
     /// column's value.
     pub(super) net_reactive_var: f64,
@@ -701,44 +707,61 @@ impl RecordingLayer {
             }
         }
 
-        // Setpoint chain: dwelling-level context columns for control auditing.
-        // Read from the first HVAC equipment that publishes these keys; setpoint
-        // reconciliation writes them to all HVAC equipment telemetry, so any
-        // one carries the correct value. The equipment position is frozen
-        // with the plan (every roster change rebuilds it). Before the first
-        // reconcile the keys are absent and the cells stay unwritten, null.
-        if let Some(first_hvac_pos) = dwelling_columns.first_hvac {
-            let first_hvac = &inputs.equipment[first_hvac_pos];
-            if let Some(col) = &mut dwelling_columns.scheduled_heating_setpoint {
-                writer.write_opt(
-                    col.column,
-                    // allowed: setpoint telemetry keys are populated by HVAC
-                    // equipment reconcile logic after the first timestep; before
-                    // that the cell stays unwritten, null.
-                    col.get(first_hvac.telemetry()),
-                );
+        // Dwelling-level setpoint chains: the axis-specific HVAC unit's
+        // typed setpoint state, read once per axis per step. Each axis binds
+        // the first roster unit whose thermostat serves it, so a split
+        // furnace and AC home reads heating from the furnace and cooling
+        // from the AC, while a dual-axis unit serves both. A unit removed
+        // mid-run re-resolves the bindings with the roster, and a roster
+        // with no unit for an axis leaves that chain's cells null. The
+        // inactive runtime tier stays unwritten (null); a valid `0.0 C`
+        // override writes valid `0.0`, and a disabled schedule writes its
+        // `-999.0`/`+999.0` sentinel verbatim.
+        let heating_state = dwelling_columns
+            .heating_setpoint_source
+            .and_then(|source| inputs.equipment.get(source))
+            .and_then(|eq| eq.thermostat_setpoint_state());
+        let cooling_state = dwelling_columns
+            .cooling_setpoint_source
+            .and_then(|source| inputs.equipment.get(source))
+            .and_then(|eq| eq.thermostat_setpoint_state());
+        if let Some(state) = heating_state {
+            if let Some(idx) = dwelling_columns.scheduled_heating_setpoint {
+                writer.write_opt(idx, state.scheduled_heating_c);
             }
-            if let Some(col) = &mut dwelling_columns.scheduled_cooling_setpoint {
-                writer.write_opt(
-                    col.column,
-                    // allowed: see the scheduled heating setpoint read above.
-                    col.get(first_hvac.telemetry()),
-                );
+            if let Some(idx) = dwelling_columns.runtime_heating_setpoint {
+                writer.write_opt(idx, state.runtime_heating_c);
             }
-            if let Some(col) = &mut dwelling_columns.runtime_heating_setpoint {
-                writer.write_opt(
-                    col.column,
-                    // allowed: see the scheduled heating setpoint read above.
-                    col.get(first_hvac.telemetry()),
-                );
+        }
+        if let Some(state) = cooling_state {
+            if let Some(idx) = dwelling_columns.scheduled_cooling_setpoint {
+                writer.write_opt(idx, state.scheduled_cooling_c);
             }
-            if let Some(col) = &mut dwelling_columns.runtime_cooling_setpoint {
-                writer.write_opt(
-                    col.column,
-                    // allowed: see the scheduled heating setpoint read above.
-                    col.get(first_hvac.telemetry()),
-                );
+            if let Some(idx) = dwelling_columns.runtime_cooling_setpoint {
+                writer.write_opt(idx, state.runtime_cooling_c);
             }
+        }
+
+        // The signed unmet HVAC load: the indoor temperature against the
+        // active band, from the shared evaluator. The indoor temperature
+        // is the roster's own indoor zone (never a ground or attic
+        // temperature); a step with no indoor zone, no active bound (a
+        // free-floating home or every axis disabled), or a non-finite
+        // input leaves the cell null.
+        if let Some(idx) = dwelling_columns.unmet_hvac_load
+            && let Some(indoor_temp_c) = self
+                .zones
+                .indoor_zone_index
+                .and_then(|i| inputs.zone_temps.get(i))
+                .map(|&(_, temp_c)| temp_c)
+            && let Some(value) = unmet_hvac_load_c(
+                indoor_temp_c,
+                inputs.setpoint_deadband_c,
+                heating_state.and_then(|state| state.effective_heating_c()),
+                cooling_state.and_then(|state| state.effective_cooling_c()),
+            )
+        {
+            writer.write(idx, value);
         }
 
         for &(zone, value) in &gains.infiltration_by_zone {

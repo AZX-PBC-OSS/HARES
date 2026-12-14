@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 use arrow::datatypes::Schema;
 use hares_equipment::Equipment;
 use hares_types::{
-    EndUse, HaresError, Telemetry, TelemetrySlotCache, ZoneId, telemetry_keys as tk,
+    EndUse, HaresError, Telemetry, TelemetrySlotCache, ThermostatAxis, ZoneId, telemetry_keys as tk,
 };
 
 use crate::Catalogue;
@@ -37,10 +37,11 @@ use crate::columns::{
     RETURN_TEMP_SUFFIX, RUNTIME_COOLING_SETPOINT_COL, RUNTIME_FRACTION_SUFFIX,
     RUNTIME_HEATING_SETPOINT_COL, SCHEDULE_SUFFIX, SCHEDULED_COOLING_SETPOINT_COL,
     SCHEDULED_HEATING_SETPOINT_COL, SETPOINT_SUFFIX, SHR_SUFFIX, SOC_SUFFIX, SPEED_SUFFIX,
-    SUPPLY_AIR_TEMP_SUFFIX, SUPPLY_TEMP_SUFFIX, bus_energized_column, bus_net_active_power_column,
-    bus_net_reactive_power_column, bus_switchover_unserved_energy_column, bus_voltage_column,
-    end_use_electric_power_column, is_reserved_output_column_name,
-    island_component_excess_power_column, island_component_unserved_power_column,
+    SUPPLY_AIR_TEMP_SUFFIX, SUPPLY_TEMP_SUFFIX, UNMET_HVAC_LOAD_COL, bus_energized_column,
+    bus_net_active_power_column, bus_net_reactive_power_column,
+    bus_switchover_unserved_energy_column, bus_voltage_column, end_use_electric_power_column,
+    is_reserved_output_column_name, island_component_excess_power_column,
+    island_component_unserved_power_column,
 };
 
 /// The schema's value columns as a name-to-position map: the freeze-time
@@ -622,13 +623,23 @@ pub struct DwellingColumns {
     pub dhi_w_m2: Option<usize>,
     /// The grid service's instantaneous frequency (Hz), written every step.
     pub grid_frequency_hz: Option<usize>,
-    /// Position of the first HVAC or water-heater equipment, whose
-    /// telemetry feeds the setpoint chain columns.
-    pub first_hvac: Option<usize>,
-    pub scheduled_heating_setpoint: Option<TelemetryColumn>,
-    pub scheduled_cooling_setpoint: Option<TelemetryColumn>,
-    pub runtime_heating_setpoint: Option<TelemetryColumn>,
-    pub runtime_cooling_setpoint: Option<TelemetryColumn>,
+    /// The first equipment whose thermostat serves the heating axis: the
+    /// scheduled and runtime heating setpoint columns and the heating half
+    /// of the unmet-load band read this unit's typed setpoint state. `None`
+    /// when no roster unit serves heating. A water heater never binds (its
+    /// `thermostat_axes` is `None`).
+    pub heating_setpoint_source: Option<usize>,
+    /// The cooling twin of [`Self::heating_setpoint_source`].
+    pub cooling_setpoint_source: Option<usize>,
+    /// The dwelling-level setpoint-chain columns: the scheduled and runtime
+    /// setpoint of each axis, written from the axis source's typed state.
+    pub scheduled_heating_setpoint: Option<usize>,
+    pub scheduled_cooling_setpoint: Option<usize>,
+    pub runtime_heating_setpoint: Option<usize>,
+    pub runtime_cooling_setpoint: Option<usize>,
+    /// The signed unmet HVAC load column (C), evaluated once per step from
+    /// the indoor temperature and the active band.
+    pub unmet_hvac_load: Option<usize>,
 }
 
 /// The frozen producer slots of one bus's conditional output columns.
@@ -655,7 +666,8 @@ pub struct IslandComponentColumns {
 /// freeze-time column index. Runs once per plan build, never per step.
 fn build_dwelling_columns(
     column_index: &HashMap<String, usize>,
-    first_hvac: Option<usize>,
+    heating_setpoint_source: Option<usize>,
+    cooling_setpoint_source: Option<usize>,
 ) -> DwellingColumns {
     let resolve = |col_name: &str| column_index.get(col_name).copied();
     DwellingColumns {
@@ -674,23 +686,13 @@ fn build_dwelling_columns(
         dni_w_m2: resolve("DNI (W/m2)"),
         dhi_w_m2: resolve("DHI (W/m2)"),
         grid_frequency_hz: resolve("Grid Frequency (Hz)"),
-        first_hvac,
-        scheduled_heating_setpoint: telemetry_column(
-            tk::SCHEDULE_HEATING_SETPOINT_C,
-            resolve(SCHEDULED_HEATING_SETPOINT_COL),
-        ),
-        scheduled_cooling_setpoint: telemetry_column(
-            tk::SCHEDULE_COOLING_SETPOINT_C,
-            resolve(SCHEDULED_COOLING_SETPOINT_COL),
-        ),
-        runtime_heating_setpoint: telemetry_column(
-            tk::RUNTIME_HEATING_SETPOINT_C,
-            resolve(RUNTIME_HEATING_SETPOINT_COL),
-        ),
-        runtime_cooling_setpoint: telemetry_column(
-            tk::RUNTIME_COOLING_SETPOINT_C,
-            resolve(RUNTIME_COOLING_SETPOINT_COL),
-        ),
+        heating_setpoint_source,
+        cooling_setpoint_source,
+        scheduled_heating_setpoint: resolve(SCHEDULED_HEATING_SETPOINT_COL),
+        scheduled_cooling_setpoint: resolve(SCHEDULED_COOLING_SETPOINT_COL),
+        runtime_heating_setpoint: resolve(RUNTIME_HEATING_SETPOINT_COL),
+        runtime_cooling_setpoint: resolve(RUNTIME_COOLING_SETPOINT_COL),
+        unmet_hvac_load: resolve(UNMET_HVAC_LOAD_COL),
     }
 }
 
@@ -850,6 +852,15 @@ fn build_diagnostics_bindings(schema: &Schema) -> Option<DiagnosticsBindings> {
     })
 }
 
+/// Whether `equipment`'s thermostat serves `axis`. A unit with no
+/// thermostat (water heaters, dehumidifiers, DERs, loads) serves neither
+/// axis, so the setpoint chain never binds a tank or a dehumidifier.
+fn serves_axis(equipment: &dyn Equipment, axis: ThermostatAxis) -> bool {
+    equipment
+        .thermostat_axes()
+        .is_some_and(|axes| axes.serves(axis))
+}
+
 /// Constructs the row plan's producer bindings from the frozen schema: the
 /// dwelling-level columns, the per-equipment columns (an expected variable
 /// the schema cannot place is a typed drift error), the end-use aggregates
@@ -866,10 +877,17 @@ pub fn build_output_row_bindings(
     buses: &[hares_types::BusId],
     island_components: &[hares_types::BusId],
 ) -> Result<OutputRowBindings, HaresError> {
-    let first_hvac = equipment
+    let heating_setpoint_source = equipment
         .iter()
-        .position(|eq| eq.descriptor().end_use.is_hvac_or_water_heating());
-    let dwelling = build_dwelling_columns(column_index, first_hvac);
+        .position(|eq| serves_axis(*eq, ThermostatAxis::Heating));
+    let cooling_setpoint_source = equipment
+        .iter()
+        .position(|eq| serves_axis(*eq, ThermostatAxis::Cooling));
+    let dwelling = build_dwelling_columns(
+        column_index,
+        heating_setpoint_source,
+        cooling_setpoint_source,
+    );
     let bus_columns = build_bus_columns(column_index, buses);
     let island_components = build_island_component_columns(column_index, island_components);
     let equipment_columns = plan_equipment_columns(equipment, column_index, expected)?;
@@ -1112,6 +1130,12 @@ pub struct ZoneColumnCaches {
     /// For each entry in sorted_zone_ids, the output column index for zone temperature,
     /// or None if no temperature column exists for that zone.
     pub zone_temp_col_indices: Vec<Option<usize>>,
+    /// The indoor zone's position in `sorted_zone_ids` (and thus in the
+    /// step's zone-temperature scratch and `zone_temp_col_indices`), or
+    /// `None` when the roster carries no indoor zone. The unmet-load
+    /// evaluation reads the indoor temperature through this position, so
+    /// it never falls back to a ground or attic temperature.
+    pub indoor_zone_index: Option<usize>,
 }
 
 impl ZoneColumnCaches {
@@ -1172,6 +1196,7 @@ pub fn build_zone_column_caches(
     let mut hvac_columns = Vec::new();
     let mut zone_env_indices = Vec::with_capacity(sorted_zone_ids.len());
     let mut zone_temp_col_indices = Vec::with_capacity(sorted_zone_ids.len());
+    let indoor_zone_index = sorted_zone_ids.iter().position(|&id| id == indoor_zone);
 
     // `sorted_zone_ids` is sorted, so each table is built in ascending
     // zone-id order: the lookup helpers' binary search precondition.
@@ -1210,6 +1235,7 @@ pub fn build_zone_column_caches(
         sorted_zone_ids,
         zone_env_indices,
         zone_temp_col_indices,
+        indoor_zone_index,
     }
 }
 
@@ -1223,8 +1249,8 @@ mod tests {
     use hares_types::control_signal::ControlSignal;
     use hares_types::{
         CoreCapabilities, CoreOutput, EndUse, EnvironmentState, EquipmentDescriptor, EquipmentId,
-        FuelType, PortDeclaration, PortSlots, Telemetry, TelemetryField, ZoneId, ZoneState,
-        telemetry_keys as tk,
+        FuelType, PortDeclaration, PortSlots, Telemetry, TelemetryField, ThermostatAxes,
+        ThermostatAxis, ZoneId, ZoneState, telemetry_keys as tk,
     };
     use serde_json::Map;
 
@@ -1249,6 +1275,9 @@ mod tests {
         telemetry: Telemetry,
         core_output: CoreOutput,
         initialized: bool,
+        /// The thermostat axes this stub serves, the setpoint-source
+        /// binding test's input.
+        thermostat_axes: Option<ThermostatAxes>,
     }
 
     impl TestEquipment {
@@ -1270,7 +1299,14 @@ mod tests {
                 telemetry: Telemetry::with_capacity(0),
                 core_output: CoreOutput::default(),
                 initialized: false,
+                thermostat_axes: None,
             }
+        }
+
+        /// The same stub serving `axes`.
+        fn serving(mut self, axes: ThermostatAxes) -> Self {
+            self.thermostat_axes = Some(axes);
+            self
         }
     }
 
@@ -1321,6 +1357,10 @@ mod tests {
 
         fn telemetry(&self) -> &Telemetry {
             &self.telemetry
+        }
+
+        fn thermostat_axes(&self) -> Option<ThermostatAxes> {
+            self.thermostat_axes
         }
 
         fn core_output(&self) -> &CoreOutput {
@@ -1465,6 +1505,65 @@ mod tests {
             "the aggregate's presence must not be read as schema membership — \
              the absent Mode column must not panic"
         );
+    }
+
+    /// The setpoint chain's axis sources bind the first roster unit whose
+    /// thermostat serves each axis: a split furnace and AC bind heating and
+    /// cooling to different units, a dual-axis unit binds both, a
+    /// single-axis unit binds one, and a roster of units with no thermostat
+    /// (a water heater) binds neither.
+    #[test]
+    fn setpoint_sources_bind_the_first_unit_serving_each_axis() {
+        use std::collections::HashSet;
+
+        use ThermostatAxes::{Both, One};
+        use ThermostatAxis::{Cooling, Heating};
+
+        let schema = Schema::new(vec![
+            Field::new("Time", DataType::Utf8, false),
+            Field::new("Total Electric Power (kW)", DataType::Float64, true),
+        ]);
+        let column_index = build_output_column_index(&schema);
+        let expected = HashSet::new();
+        let bind = |equipment: Vec<Box<dyn Equipment>>| {
+            build_output_row_bindings(
+                &schema,
+                &column_index,
+                &equipment_refs(&equipment),
+                &[],
+                &expected,
+                &[],
+                &[],
+            )
+            .expect("the roster binds")
+            .dwelling
+        };
+
+        // A split roster: the furnace serves heating, the AC cooling.
+        let split = bind(vec![
+            Box::new(TestEquipment::new("Furnace").serving(One(Heating))),
+            Box::new(TestEquipment::new("AC").serving(One(Cooling))),
+        ]);
+        assert_eq!(split.heating_setpoint_source, Some(0));
+        assert_eq!(split.cooling_setpoint_source, Some(1));
+
+        // A dual-axis unit serves both axes at its one position.
+        let dual = bind(vec![Box::new(TestEquipment::new("Ideal").serving(Both))]);
+        assert_eq!(dual.heating_setpoint_source, Some(0));
+        assert_eq!(dual.cooling_setpoint_source, Some(0));
+
+        // A cooling-only roster leaves the heating axis unbound.
+        let cooling_only = bind(vec![Box::new(
+            TestEquipment::new("AC").serving(One(Cooling)),
+        )]);
+        assert_eq!(cooling_only.heating_setpoint_source, None);
+        assert_eq!(cooling_only.cooling_setpoint_source, Some(0));
+
+        // A water heater serves no thermostat axis: it never binds a
+        // setpoint source, even as the roster's only unit.
+        let water_heater_only = bind(vec![Box::new(TestEquipment::new("Water Heater"))]);
+        assert_eq!(water_heater_only.heating_setpoint_source, None);
+        assert_eq!(water_heater_only.cooling_setpoint_source, None);
     }
 
     /// At verbosity 7, all per-equipment column indices for applicable equipment
@@ -2059,6 +2158,11 @@ mod tests {
         let column_index = build_output_column_index(&schema);
         let caches = build_zone_column_caches(&zones, &zone_types, ZoneId(10), &column_index);
 
+        assert_eq!(
+            caches.indoor_zone_index,
+            Some(1),
+            "the conditioned zone follows the attic in sorted zone order"
+        );
         let attic_idx = column_index
             .get("Temperature - Attic (C)")
             .copied()

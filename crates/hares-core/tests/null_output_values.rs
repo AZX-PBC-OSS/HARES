@@ -542,10 +542,10 @@ occupancy = 0.0
 
 /// A dwelling lacking an equipment class whose column exists: the cell is
 /// null. The dwelling has no HVAC equipment, so no producer claims the
-/// setpoint-chain columns (bound to the first HVAC equipment) or the duct
-/// losses aggregate (no HVAC contributor); the unmet-load column has no
-/// producer in any dwelling. Every one of them reads null in every step,
-/// never the row's zero.
+/// setpoint-chain columns (bound to the axis units) or the duct losses
+/// aggregate (no HVAC contributor); the unmet-load column has no active
+/// bound to evaluate, so it too reads null in every step, never the row's
+/// zero.
 #[test]
 fn lacking_equipment_class_columns_are_null() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -612,5 +612,110 @@ occupancy = 0.0
                  the cell is null, not the row's zero"
             );
         }
+    }
+}
+
+/// The unmet-load column is null when no axis has an active bound, and the
+/// scheduled setpoint columns preserve a disabled schedule's sentinel
+/// verbatim: a home whose heating and cooling schedules are both disabled
+/// resolves every axis to its disabled sentinel, so the effective band is
+/// empty and the unmet load is null, while the scheduled cells stay
+/// distinct from missing data.
+#[test]
+fn unmet_load_is_null_when_every_setpoint_axis_is_disabled() {
+    use hares_physics::constants::{COOLING_DISABLED_SETPOINT_C, HEATING_DISABLED_SETPOINT_C};
+
+    let heating_schedule: Vec<String> = vec![format!("{HEATING_DISABLED_SETPOINT_C}"); 24];
+    let cooling_schedule: Vec<String> = vec![format!("{COOLING_DISABLED_SETPOINT_C}"); 24];
+    let dir = tempfile::tempdir().expect("temp dir");
+    let toml_path = dir.path().join("disabled_schedule.toml");
+    std::fs::write(
+        &toml_path,
+        format!(
+            r#"building_id = 9004
+
+[simulation]
+start_time = "2024-06-15T12:00:00Z"
+time_res = 900
+duration = 14400
+output_chunk_size = 16
+master_seed = 0
+
+[[simulation.reports]]
+name = "frame"
+selection = {{ verbosity = 7 }}
+destination = "memory"
+
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 120.0
+
+[materials]
+wall_r_value_m2_k_w = 2.8
+
+[hvac]
+equipment_name = "IdealHvac"
+
+[setpoints]
+heating_c = 20.0
+cooling_c = 24.0
+heating_schedule_c = [{}]
+cooling_schedule_c = [{}]
+
+[weather]
+outdoor_temp_c = 20.0
+dew_point_c = 10.0
+rel_humidity_pct = 50.0
+pressure_kpa = 101.325
+
+[infiltration]
+ach = 0.0
+
+[schedule]
+occupancy = 0.0
+"#,
+            heating_schedule.join(", "),
+            cooling_schedule.join(", "),
+        ),
+    )
+    .expect("write TOML");
+    let mut dwelling = Dwelling::from_toml_config(&toml_path).expect("build dwelling");
+    dwelling.simulate().expect("the run completes");
+
+    for (name, sentinel) in [
+        (
+            "Scheduled Heating Setpoint (C)",
+            HEATING_DISABLED_SETPOINT_C,
+        ),
+        (
+            "Scheduled Cooling Setpoint (C)",
+            COOLING_DISABLED_SETPOINT_C,
+        ),
+    ] {
+        let cells = column(&dwelling, name);
+        assert!(!cells.is_empty(), "'{name}' exists in the schema");
+        for (row, (value, valid)) in cells.iter().enumerate() {
+            assert!(
+                valid,
+                "'{name}' row {row}: the disabled sentinel is a real value"
+            );
+            assert_eq!(
+                *value, sentinel,
+                "'{name}' row {row}: the disabled schedule is preserved verbatim"
+            );
+        }
+    }
+
+    let cells = column(&dwelling, "Unmet HVAC Load (C)");
+    assert!(
+        !cells.is_empty(),
+        "'Unmet HVAC Load (C)' exists in the schema"
+    );
+    for (row, (_, valid)) in cells.iter().enumerate() {
+        assert!(
+            !valid,
+            "'Unmet HVAC Load (C)' row {row}: every axis is disabled, so the cell is null"
+        );
     }
 }

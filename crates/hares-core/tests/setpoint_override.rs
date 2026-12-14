@@ -1,5 +1,7 @@
 //! A constant setpoint override replaces the schedule and HPXML setpoint
-//! sources (the OD-2 site 6 acceptance).
+//! sources (the OD-2 site 6 acceptance), and the dwelling-level setpoint
+//! chain records the override in the runtime tier beside the band the
+//! unmet load evaluates.
 //!
 //! The thermostat reads a schedule column, then the HPXML profile, then the
 //! config's constant setpoint (`hvac_core.rs` init's "Build setpoint
@@ -17,9 +19,10 @@
 
 use std::path::PathBuf;
 
-use arrow::array::{Float64Array, RecordBatch};
+use arrow::array::{Array, Float64Array, RecordBatch};
 use hares_core::{Dwelling, DwellingConfig, DwellingSettings};
 use hares_input::{DefaultsSource, InputSource, WeatherInput};
+use hares_types::{ControlSignal, DRLevel};
 use serde_json::json;
 
 fn project_root() -> PathBuf {
@@ -35,19 +38,29 @@ fn project_root() -> PathBuf {
 /// at 900 s starting 2023-01-15 00:00 UTC-7, no warm-up, one full-verbosity
 /// frame report to memory, the dwelling-level overrides as given.
 fn dwelling(overrides: Option<serde_json::Value>) -> Dwelling {
-    let sim_toml = r#"
+    dwelling_with_deadband(overrides, None)
+}
+
+/// The same dwelling with the config's `setpoint_deadband_c` set when given.
+fn dwelling_with_deadband(
+    overrides: Option<serde_json::Value>,
+    deadband_c: Option<f64>,
+) -> Dwelling {
+    let deadband = deadband_c.map_or_else(String::new, |d| format!("setpoint_deadband_c = {d}\n"));
+    let sim_toml = format!(
+        r#"
 start_time = "2023-01-15T00:00:00-07:00"
 duration = 86400
 time_res = 900
 warmup = "disabled"
 master_seed = 0
-
+{deadband}
 [[reports]]
 name = "frame"
-selection = { verbosity = 8 }
+selection = {{ verbosity = 8 }}
 destination = "memory"
 "#
-    .to_string();
+    );
     let config = DwellingConfig {
         hpxml: InputSource::Path(
             project_root().join("tests/fixtures/hpxml/ochre_samples/base.xml"),
@@ -84,6 +97,28 @@ fn column_values(batches: &[RecordBatch], name: &str) -> Vec<f64> {
             .downcast_ref::<Float64Array>()
             .unwrap_or_else(|| panic!("'{name}' is a float64 column"));
         values.extend(column.iter().map(|v| v.unwrap_or(f64::NAN)));
+    }
+    values
+}
+
+/// The named column's cells as `Option<f64>`, nulls preserved.
+fn column_cells(batches: &[RecordBatch], name: &str) -> Vec<Option<f64>> {
+    let mut values = Vec::new();
+    for batch in batches {
+        let Some(position) = batch
+            .schema()
+            .fields()
+            .iter()
+            .position(|field| field.name() == name)
+        else {
+            continue;
+        };
+        let column = batch
+            .column(position)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap_or_else(|| panic!("'{name}' is a float64 column"));
+        values.extend((0..column.len()).map(|row| column.is_valid(row).then(|| column.value(row))));
     }
     values
 }
@@ -415,4 +450,273 @@ destination = "memory"
             "step {step}: the override must replace the schedule column"
         );
     }
+}
+
+/// A split gas furnace and central AC bind the dwelling-level setpoint
+/// chain per axis: the heating chain carries the furnace's own setpoint
+/// tiers, the cooling chain the AC's. With no override the runtime cells
+/// are Arrow null while the scheduled cells carry each unit's resolved
+/// setpoint, so a split home records both chains rather than one unit's.
+#[test]
+fn split_furnace_and_ac_record_their_own_setpoint_chains() {
+    let mut dwelling = dwelling(None);
+    dwelling.simulate().expect("the run completes");
+    let batches: Vec<RecordBatch> = dwelling.flushed_batches().to_vec();
+
+    let scheduled_heating = column_cells(&batches, "Scheduled Heating Setpoint (C)");
+    let scheduled_cooling = column_cells(&batches, "Scheduled Cooling Setpoint (C)");
+    let furnace = column_cells(&batches, "Gas Furnace Setpoint (C)");
+    let ac = column_cells(&batches, "Air Conditioner Setpoint (C)");
+    assert_eq!(scheduled_heating.len(), 96, "one row per step");
+    assert_eq!(scheduled_cooling.len(), 96, "one row per step");
+
+    for (step, ((heating, cooling), (furnace, ac))) in scheduled_heating
+        .iter()
+        .zip(&scheduled_cooling)
+        .zip(furnace.iter().zip(&ac))
+        .enumerate()
+    {
+        assert!(
+            heating.is_some() && cooling.is_some(),
+            "step {step}: both chains are recorded, got {heating:?} and {cooling:?}"
+        );
+        assert_eq!(
+            heating.map(f64::to_bits),
+            furnace.map(f64::to_bits),
+            "step {step}: the heating chain is the furnace's own setpoint"
+        );
+        assert_eq!(
+            cooling.map(f64::to_bits),
+            ac.map(f64::to_bits),
+            "step {step}: the cooling chain is the AC's own setpoint"
+        );
+    }
+
+    for (step, cell) in column_cells(&batches, "Runtime Heating Setpoint (C)")
+        .iter()
+        .enumerate()
+    {
+        assert!(
+            cell.is_none(),
+            "step {step}: no heating override is active, so the runtime cell is null"
+        );
+    }
+    for (step, cell) in column_cells(&batches, "Runtime Cooling Setpoint (C)")
+        .iter()
+        .enumerate()
+    {
+        assert!(
+            cell.is_none(),
+            "step {step}: no cooling override is active, so the runtime cell is null"
+        );
+    }
+}
+
+/// An active runtime override is recorded in the runtime column: the
+/// steps before the override are null, the steps after carry the valid
+/// `0.0 C` the signal set. A `0.0` override is a real value, distinct from
+/// the inactive null.
+#[test]
+fn an_active_control_override_writes_the_runtime_setpoint() {
+    let mut dwelling = dwelling(None);
+    dwelling.step().expect("step before the override");
+    dwelling.step().expect("second step before the override");
+    dwelling
+        .apply_control_validated(
+            "Gas Furnace",
+            ControlSignal::ThermalSetpoint {
+                heating_setpoint_c: Some(0.0),
+                cooling_setpoint_c: None,
+                deadband_c: None,
+            },
+            None,
+        )
+        .expect("the 0.0 C heating override is valid");
+    for _ in 0..4 {
+        dwelling.step().expect("step after the override");
+    }
+    dwelling.finish().expect("finish flushes the frame");
+    let batches: Vec<RecordBatch> = dwelling.flushed_batches().to_vec();
+
+    let runtime = column_cells(&batches, "Runtime Heating Setpoint (C)");
+    assert_eq!(runtime.len(), 6, "six recorded steps");
+    assert!(
+        runtime[0].is_none() && runtime[1].is_none(),
+        "the steps before the override carry no runtime value, got {runtime:?}"
+    );
+    for (step, cell) in runtime.iter().enumerate().skip(2) {
+        assert_eq!(
+            *cell,
+            Some(0.0),
+            "step {step}: the active 0.0 C override is a valid 0.0, not null"
+        );
+    }
+}
+
+/// A demand-response offset is recorded in the runtime column: the simple
+/// heating rule composes the offset onto the scheduled tier, so a
+/// `Moderate` event sheds 1 C and the runtime cell is the scheduled
+/// setpoint minus the offset.
+#[test]
+fn a_demand_response_offset_appears_in_the_runtime_setpoint() {
+    let mut dwelling = dwelling(None);
+    dwelling.step().expect("step before the event");
+    dwelling
+        .apply_control_validated(
+            "Gas Furnace",
+            ControlSignal::DemandResponse {
+                level: DRLevel::Moderate,
+                duration_s: None,
+            },
+            None,
+        )
+        .expect("the moderate event is valid");
+    dwelling.step().expect("step with the event");
+    dwelling.finish().expect("finish flushes the frame");
+    let batches: Vec<RecordBatch> = dwelling.flushed_batches().to_vec();
+
+    let scheduled = column_cells(&batches, "Scheduled Heating Setpoint (C)");
+    let runtime = column_cells(&batches, "Runtime Heating Setpoint (C)");
+    assert!(runtime[0].is_none(), "no offset before the event");
+    assert!(
+        runtime[1].is_some(),
+        "the event composes a runtime offset, got {:?}",
+        runtime[1]
+    );
+    assert_eq!(
+        runtime[1],
+        scheduled[1].map(|scheduled| scheduled - 1.0),
+        "the runtime tier is the scheduled setpoint minus the moderate offset"
+    );
+}
+
+/// The signed unmet load is `0.0` inside the active band and the exact
+/// signed gap outside it: an override that lifts the heating bound above
+/// the indoor temperature records a negative gap, and one that drops the
+/// cooling bound below it records a positive gap.
+#[test]
+fn the_unmet_load_is_zero_inside_the_band_and_signed_outside_it() {
+    let indoor_of = |batches: &[RecordBatch]| column_cells(batches, "Temperature - Indoor (C)");
+
+    // Inside the band: the furnace holds the zone inside its resolved band.
+    let mut inside = dwelling(None);
+    inside.simulate().expect("the run completes");
+    let inside_batches: Vec<RecordBatch> = inside.flushed_batches().to_vec();
+    let inside_load = column_cells(&inside_batches, "Unmet HVAC Load (C)");
+    assert_eq!(inside_load.len(), 96, "one row per step");
+    assert!(
+        inside_load.contains(&Some(0.0)),
+        "a served step inside the band records an exact 0.0"
+    );
+
+    // Below the heating bound: the override lifts the bound to 29.5 C, above
+    // the zone, so the gap is the zone temperature minus the bound.
+    let mut cold = dwelling(None);
+    cold.step().expect("step before the override");
+    cold.apply_control_validated(
+        "Gas Furnace",
+        ControlSignal::ThermalSetpoint {
+            heating_setpoint_c: Some(30.0),
+            cooling_setpoint_c: None,
+            deadband_c: None,
+        },
+        None,
+    )
+    .expect("the 30 C heating override is valid");
+    cold.step().expect("step with the override");
+    cold.finish().expect("finish flushes the frame");
+    let cold_batches: Vec<RecordBatch> = cold.flushed_batches().to_vec();
+    let cold_indoor = indoor_of(&cold_batches);
+    let cold_load = column_cells(&cold_batches, "Unmet HVAC Load (C)");
+    let expected = cold_indoor[1].expect("the indoor temperature is recorded") - (30.0 - 0.5);
+    assert_eq!(
+        cold_load[1].map(f64::to_bits),
+        Some(expected.to_bits()),
+        "the heating breach is the zone temperature minus the widened bound"
+    );
+    assert!(cold_load[1].expect("a heating breach records a value") < 0.0);
+
+    // Above the cooling bound: the override drops the bound to 5.5 C, below
+    // the zone, so the gap is the zone temperature minus the bound. A second
+    // override drops the heating bound to 9.5 C so the zone stays inside it
+    // and only the cooling gap contributes.
+    let mut hot = dwelling(None);
+    hot.step().expect("step before the override");
+    hot.apply_control_validated(
+        "Gas Furnace",
+        ControlSignal::ThermalSetpoint {
+            heating_setpoint_c: Some(10.0),
+            cooling_setpoint_c: None,
+            deadband_c: None,
+        },
+        None,
+    )
+    .expect("the 10 C heating override is valid");
+    hot.apply_control_validated(
+        "Air Conditioner",
+        ControlSignal::ThermalSetpoint {
+            heating_setpoint_c: None,
+            cooling_setpoint_c: Some(5.0),
+            deadband_c: None,
+        },
+        None,
+    )
+    .expect("the 5 C cooling override is valid");
+    hot.step().expect("step with the override");
+    hot.finish().expect("finish flushes the frame");
+    let hot_batches: Vec<RecordBatch> = hot.flushed_batches().to_vec();
+    let hot_indoor = indoor_of(&hot_batches);
+    let hot_load = column_cells(&hot_batches, "Unmet HVAC Load (C)");
+    let expected = hot_indoor[1].expect("the indoor temperature is recorded") - (5.0 + 0.5);
+    assert_eq!(
+        hot_load[1].map(f64::to_bits),
+        Some(expected.to_bits()),
+        "the cooling breach is the zone temperature minus the widened bound"
+    );
+    assert!(hot_load[1].expect("a cooling breach records a value") > 0.0);
+}
+
+/// The unmet load reads `SimulationConfig.setpoint_deadband_c`, defaulting
+/// to `1.0 C`: the same heating breach widens with a wider configured
+/// deadband, so the recorded gap moves by exactly half the deadband's
+/// increase.
+#[test]
+fn the_unmet_load_respects_the_configured_deadband() {
+    let load_with_deadband = |deadband_c: Option<f64>| -> (f64, f64) {
+        let mut dwelling = dwelling_with_deadband(None, deadband_c);
+        dwelling.step().expect("step before the override");
+        dwelling
+            .apply_control_validated(
+                "Gas Furnace",
+                ControlSignal::ThermalSetpoint {
+                    heating_setpoint_c: Some(30.0),
+                    cooling_setpoint_c: None,
+                    deadband_c: None,
+                },
+                None,
+            )
+            .expect("the 30 C heating override is valid");
+        dwelling.step().expect("step with the override");
+        dwelling.finish().expect("finish flushes the frame");
+        let batches: Vec<RecordBatch> = dwelling.flushed_batches().to_vec();
+        let indoor = column_cells(&batches, "Temperature - Indoor (C)")[1]
+            .expect("the indoor temperature is recorded");
+        let load = column_cells(&batches, "Unmet HVAC Load (C)")[1]
+            .expect("the heating breach records a value");
+        (indoor, load)
+    };
+
+    let (default_indoor, default_load) = load_with_deadband(None);
+    assert_eq!(
+        default_load.to_bits(),
+        (default_indoor - (30.0 - 0.5)).to_bits(),
+        "the default deadband is 1.0 C"
+    );
+
+    let (wide_indoor, wide_load) = load_with_deadband(Some(4.0));
+    assert_eq!(
+        wide_load.to_bits(),
+        (wide_indoor - (30.0 - 2.0)).to_bits(),
+        "the configured deadband widens the band"
+    );
 }

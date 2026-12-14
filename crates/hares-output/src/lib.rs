@@ -13,6 +13,7 @@ pub mod metrics;
 pub mod recording;
 pub mod reduce;
 pub mod report;
+pub mod setpoint_band;
 pub mod writer;
 
 use std::path::PathBuf;
@@ -35,7 +36,7 @@ pub use columns::{
     RETURN_TEMP_SUFFIX, RUNTIME_COOLING_SETPOINT_COL, RUNTIME_FRACTION_SUFFIX,
     RUNTIME_HEATING_SETPOINT_COL, SCHEDULE_SUFFIX, SCHEDULED_COOLING_SETPOINT_COL,
     SCHEDULED_HEATING_SETPOINT_COL, SETPOINT_SUFFIX, SHR_SUFFIX, SOC_SUFFIX, SPEED_SUFFIX,
-    SUPPLY_AIR_TEMP_SUFFIX, SUPPLY_TEMP_SUFFIX, end_use_electric_power_column,
+    SUPPLY_AIR_TEMP_SUFFIX, SUPPLY_TEMP_SUFFIX, UNMET_HVAC_LOAD_COL, end_use_electric_power_column,
     equipment_reports_gas_power_column, expected_columns_at_verbosity,
     fuel_reports_gas_power_column, is_reserved_output_column_name,
     parse_end_use_electric_power_column_key,
@@ -50,6 +51,7 @@ pub use reduce::{PeriodCalendar, PeriodReducer, PeriodRow, ReduceError, TimeRule
 pub use report::{
     RowPlan, RowPlanError, RowWriter, SchemaSurface, VariableSurface, resolve_selection,
 };
+pub use setpoint_band::{DEFAULT_SETPOINT_DEADBAND_C, unmet_hvac_load_c};
 pub use writer::{OutputError, ReportRowsSnapshot, StreamingRecorder};
 
 /// Summary returned by [`StreamingRecorder::finish`].
