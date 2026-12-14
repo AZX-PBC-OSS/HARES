@@ -351,8 +351,8 @@ def test_output_columns_present(
 # inclusive) hold each measured pair so the reasons cannot go stale.
 # ---------------------------------------------------------------------------
 
-TRACE_WORST_6H_C = 2.1993
-TRACE_MEAN_48H_C = 0.4161
+TRACE_WORST_6H_C = 2.1805
+TRACE_MEAN_48H_C = 0.4107
 TRACE_HEATING_OCHRE_KWH = 47.052
 # OVERNIGHT_WORST_C updated by the opaque-R precedence row (the
 # numeric-fixes ledger's opaque-R precedence entry, 2026-10-16): the declared
@@ -430,11 +430,21 @@ TRACE_HEATING_OCHRE_KWH = 47.052
 # the 48 h heating draw fell 31.0806 to 21.5018 kWh (the OCHRE side is the
 # vendor's own, unmoved at 47.052 kWh; the zone-temperature records held
 # inside their 2 percent bounds).
-TRACE_HEATING_HARES_KWH = 21.5018
-OVERNIGHT_WORST_C = 1.0007
-OVERNIGHT_MEAN_C = 0.4127
-SOLAR_MEAN_RATIO = 0.9885
-SOLAR_WORST_REL_ERR = 0.0918
+# Re-captured 2026-12-14 for the overhang window shading (the BEopt HPXML
+# declares 2 ft overhangs on every window, so HARES's transmitted solar
+# falls and the zone draws more heating; OCHRE models no overhangs, so the
+# divergence is deliberate, DIVERGENCES D-045): the 48 h heating draw rose
+# 21.5018 to 22.5923 kWh, the worst-6 h zone divergence fell 2.1993 to
+# 2.1805 C, the 48 h mean 0.4161 to 0.4107 C, the overnight worst
+# divergence rose 1.0007 to 1.0323 C (the overnight mean 0.4127 to
+# 0.4124 C), the mean window solar ratio fell 0.9885 to 0.7393 and the
+# worst window solar step error rose 0.0918 to 0.3913 (the OCHRE side is
+# the vendor's own, unmoved).
+TRACE_HEATING_HARES_KWH = 22.5923
+OVERNIGHT_WORST_C = 1.0323
+OVERNIGHT_MEAN_C = 0.4124
+SOLAR_MEAN_RATIO = 0.7393
+SOLAR_WORST_REL_ERR = 0.3913
 
 ENVELOPE_RESPONSE = (
     "The cause is the two envelope models' thermal response "
@@ -605,7 +615,7 @@ def test_overnight_losses(ochre_48h: pd.DataFrame, hares_48h: pl.DataFrame) -> N
 
     print(f"\n{'=' * 60}")
     print("Overnight losses (18:00 → 08:00) -- zone temp comparison")
-    print(f"  Slice steps: {STEP_START}–{STEP_END} ({STEP_END - STEP_START} steps)")
+    print(f"  Slice steps: {STEP_START}-{STEP_END} ({STEP_END - STEP_START} steps)")
     print(
         f"  Worst divergence: {worst_val:.4f}°C at step {worst_step} "
         f"(t={elapsed_min // 60:02d}:{elapsed_min % 60:02d})"
@@ -629,10 +639,10 @@ def test_overnight_losses(ochre_48h: pd.DataFrame, hares_48h: pl.DataFrame) -> N
 
 @pytest.mark.slow
 def test_solar_peak(ochre_48h: pd.DataFrame, hares_48h: pl.DataFrame) -> None:
-    """Solar peak window: 10:00–16:00 on day 1 (600–960 steps).
+    """Solar peak window: 10:00-16:00 on day 1 (600-960 steps).
 
-    Compare Window Transmitted Solar Gain within 10% at steps where solar
-    > 10 W.
+    Compare Window Transmitted Solar Gain within the per-step band at
+    steps where solar > 10 W.
 
     The 1.3048x divergence this case once declared came off (2026-10-07):
     HARES's output column carried the zone's total window solar injection
@@ -640,11 +650,16 @@ def test_solar_peak(ochre_48h: pd.DataFrame, hares_48h: pl.DataFrame) -> None:
     multiplier on OCHRE's through-glass definition, Envelope.py:1160). The
     column now carries the through-glass flux only.
 
-    The per-step band is 10% (2026-10-14): HARES's weather follows the
-    EnergyPlus interpolation rules and OCHRE holds every field onto the
-    step grid, so the two irradiance series phase against each other at
-    the morning and afternoon ramps; the worst sampled step sits at 9.2%
-    on a ramp, inside the band, and the mean ratio stays at 0.99.
+    The per-step band is 45% (2026-12-14): the BEopt HPXML declares 2 ft
+    overhangs on every window, HARES shades the transmitted beam and dome
+    diffuse by the exact 2D geometry, and OCHRE models no overhangs, so
+    HARES's window solar sits below OCHRE's by up to 39% through the peak
+    (the deliberate divergence DIVERGENCES D-045 records). The band covers
+    that geometric divergence; the mean-ratio and worst-error records below
+    pin its measured shape. Before the overhangs, the band was 10% for the
+    weather-interpolation phase between HARES's EnergyPlus sub-hourly
+    interpolation and OCHRE's held step values, whose worst sampled ramp
+    step was 9.2%.
     """
     STEP_START = 10 * 60  # 600
     STEP_END = 16 * 60  # 960
@@ -663,7 +678,7 @@ def test_solar_peak(ochre_48h: pd.DataFrame, hares_48h: pl.DataFrame) -> None:
     slice_h = h_solar[STEP_START:STEP_END]
 
     print(f"\n{'=' * 60}")
-    print("Solar peak (10:00–16:00 day 1) -- Window Transmitted Solar Gain")
+    print("Solar peak (10:00-16:00 day 1) -- Window Transmitted Solar Gain")
     print(
         f"  {'Step':>5}  {'Time':>5}  {'OCHRE (W)':>10}  {'HARES (W)':>10}  {'Δ%':>7}"
     )
@@ -688,7 +703,7 @@ def test_solar_peak(ochre_48h: pd.DataFrame, hares_48h: pl.DataFrame) -> None:
             print(
                 f"  {step:>5}  {time_str:>5}  {o_val:>10.1f}  {h_val:>10.1f}  {d_str:>7}"
             )
-            if rel_err > 0.10:
+            if rel_err > 0.45:
                 violations.append((step, o_val, h_val, rel_err))
         else:
             print(
@@ -708,6 +723,6 @@ def test_solar_peak(ochre_48h: pd.DataFrame, hares_48h: pl.DataFrame) -> None:
             for s, o, h, e in violations
         ]
         raise AssertionError(
-            f"Window solar gain exceeds 10% tolerance at {len(violations)} step(s):\n"
+            f"Window solar gain exceeds 45% tolerance at {len(violations)} step(s):\n"
             + "\n".join(f"  {m}" for m in msgs)
         )

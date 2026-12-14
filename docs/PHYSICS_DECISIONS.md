@@ -3576,3 +3576,130 @@ adjustment runs once at construction, before `StratifiedTank` partitions the
 total conductance area-proportionally across the side nodes and both end caps
 with `ua_end_cap_w_per_k: None`, so `sum(ua_per_node) == ua_w_per_k` still
 holds identically.
+
+## Window overhang shading is the exact 2D infinite-width model, composed in one hoisted POA pass
+
+HPXML `<Overhangs>` on an exterior vertical window declares only a depth
+`D` and the distances from the wall top to the window top and bottom
+(`h_top`, `h_bot`, with window height `H = h_bot - h_top`). It carries no
+window width and no lateral eave extension, so HARES resolves the
+overhang as an infinite-width horizontal plane above the window and
+applies the exact closed-form 2D model:
+
+- **Beam sunlit fraction `f_beam`.** ASHRAE Handbook of Fundamentals Ch. 15
+  vertical profile-angle projection. For a sun at altitude `alt` and a
+  surface-sun azimuth difference `delta`, the cross-multiplied test is
+  `D sin(alt)` against `h_bot cos(alt) cos(delta)` and
+  `h_top cos(alt) cos(delta)`, so the beam is fully shaded (`f_beam = 0`),
+  fully sunlit (`f_beam = 1`), or partially shaded by
+  `(h_bot - D sin(alt) / (cos(alt) cos(delta))) / H`, clamped to `[0, 1]`.
+  The cross-multiplication avoids both `tan(alt)`'s zenith singularity and
+  division by `cos(delta)` at grazing incidence, and a sun at or below the
+  horizon, or at zenith, is handled in its continuous limit.
+- **Sky-dome view factor `R_dome`.** The exact 2D Hottel crossed-strings
+  ratio in cancellation-resistant rationalized form,
+  `R_dome = (h_top + h_bot) / (hypot(D, h_top) + hypot(D, h_bot))`. The
+  `1/2` in the vertical-wall sky view factor (`F_sky = 0.5`) cancels
+  identically, leaving `R_dome` in `(0, 1]`; the factor is precomputed once
+  in `OverhangGeometry::new`.
+- **Horizon band and ground reflection.** `R_horiz = 1.0`: an infinite
+  horizontal plane at the window head does not occlude the 0 deg horizon
+  band. Ground-reflected irradiance and the angle-of-incidence and glazing
+  IAM are unchanged, because an overhead overhang obstructs neither the
+  ground hemisphere nor the incidence angle of an unshaded ray.
+
+The shaded beam scales the direct and circumsolar terms by `f_beam` and
+the isotropic and Perez dome terms by `R_dome`; the composition lives in
+the single hoisted `PerezStepSky` / `PrecomputedOrientation` path that
+`EnvironmentManager`'s `SolarProjectionPlan` and the standalone
+`perez_tilted_irradiance_with_overhang` both evaluate, so a shaded
+orientation is projected once per step and scattered to every surface
+that shares its `(tilt, azimuth, overhang)` key with zero inner-loop
+allocations. The solver consumes the shaded plane-of-array irradiance
+directly and keeps the `SHGC - tau` absorbed-inward split linear
+(`through_glass_w + absorbed_zone_w == area * SHGC * poa_iam_weighted`),
+so the shading is applied exactly once. Exterior longwave radiation is
+shaded on windows only: `PreparedExteriorSurface::new` scales
+`window_sky_coeff` by `sky_dome_factor`, leaving the opaque `f_sky`,
+`beta` and `beta_f_sky` untouched. This follows EnergyPlus's C++
+implementation (`SolarShading.cc`, `WindowManager.cc`), which uses the
+`sigma T_out^4` sky term rather than the Engineering Reference's prose
+`0.9` overhang emissivity multiplier; the difference is noted here so a
+future re-alignment does not "fix" the C++ behavior back.
+
+### Three-way comparison against a real continuous eave and OpenStudio `addOverhang`
+
+OpenStudio-HPXML's translator derives a synthetic single-rectangle width
+`W = Area / H` and calls `SubSurface::addOverhang(D, h_top)`, which
+hardcodes lateral extensions equal to `h_top` on each side
+(`W_ov = W + 2 h_top`). Hourly clear-sky IAM-weighted Perez simulations
+across 18.4 deg N (San Juan), 26 deg N (Miami) and 40 deg N (Denver)
+compare the exact 2D infinite-width model against a real 10 m continuous
+residential roof eave and against OpenStudio `addOverhang`:
+
+| Scenario | Inf (kWh/m^2) | Real 10 m eave | OS `addOverhang` | `(Inf - 10m)/10m` | `(OS - 10m)/10m` |
+|---|---:|---:|---:|---:|---:|
+| Denver 40N, W1 (S, 1.35 m) | 950 | 950 | 994 | 0.0% | +4.6% |
+| Miami 26N, W1 (S, 1.35 m) | 723 | 724 | 766 | -0.1% | +5.8% |
+| San Juan 18N, W1 (S, 1.35 m) | 586 | 587 | 631 | -0.1% | +7.6% |
+| San Juan 18N, single West (1.2 m) | 963 | 963 | 976 | 0.0% | +1.3% |
+| Denver 40N, flush head (`h_top = 0`, S, 1.2 m) | 864 | 862 | 967 | +0.2% | +12.2% (+32.6% summer) |
+| Denver 40N, aggregated facade (`W = 6.0 m`, S) | 1019 | 1020 | 1029 | -0.1% | +0.9% |
+| Denver 40N, W3 (S, 10 ft porch) | 226 | 230 | 320 | -1.9% | +39.1% |
+| Denver 40N, W3 (N, 10 ft porch) | 202 | 206 | 246 | -1.7% | +19.7% (`R_dome` +93%) |
+
+The exact 2D infinite-width model matches a real 10 m continuous roof eave
+to `0.0%` to `0.2%` annually (`1.7%` to `1.9%` on the 10 ft porches),
+while OpenStudio's CAD heuristic fabricates lateral extensions: it
+collapses to zero extension at `h_top = 0` (`+12.2%` annual, `+32.6%`
+summer), invents 18 ft lateral extensions on first-floor windows with
+`h_top = 9 ft`, narrows 10 ft porch roofs into strips (`+19.7%` to
+`+39.1%`, with a `+93%` `R_dome` bias), and derives unphysical widths from
+`Area / H` on aggregated facades. The closed-form Hottel factor also
+carries no sky-discretization error, so the exact analytical acceptance
+oracles hold without a contract mutation. A future finite-width feature
+(such as ASHRAE 140 BESTEST Case 610/910 with explicit width and left and
+right lateral extensions) can add a constructor beside `OverhangGeometry`
+without carrying dead fields today.
+
+### The HPXML parse contract
+
+`<Overhangs>` is read once per window through `units_attr` and
+`convert_length_to_m`, and resolved into one of three states:
+
+- A positive, finite depth with both window distances present, finite and
+  ordered (`0 <= h_top < h_bot`) and a window height within the ceiling
+  height yields `Some(OverhangGeometry)` and preserves `Window.height_m`
+  exactly for the AFN natural-ventilation aperture.
+- A zero depth with no distances, a degenerate `0/0` distance pair, or a
+  valid ordered pair resolves to no overhang with zero warnings, so an
+  HPXML exporter that emits `Depth = 0` is not warned on. Malformed,
+  partial, inverted, or above-ceiling distance declarations still fail
+  closed.
+- A missing, empty, malformed, non-finite or negative depth, a negative
+  top distance, or a positive depth with both distances absent degrades to
+  no overhang with one structured warning naming the window; a
+  positive-depth overhang that declares only one of the two distances is a
+  hard parse error, because the AFN aperture height requires both
+  explicitly. Skylights resolve to no overhang with one warning, since
+  they are non-vertical, and a programmatic non-vertical window or
+  skylight carrying geometry is warned on once at blueprint construction
+  and resolves to no effective overhang across the environment, solver,
+  longwave, autosizing and resolved model.
+
+When a valid geometric overhang is active, an `<ExteriorShading>/<Type>`
+of `"external overhangs"` or `"awnings"` is suppressed to `1.0` with one
+warning, matching OpenStudio-HPXML's `constructions.rb` and
+`EPvalidator.sch`; every other shading type composes multiplicatively and
+is left alone when the geometry degraded to no overhang. Synthetic TOML
+construction sets `overhang: None` and gains no new schema key.
+
+Measured direction: the shading removes summer beam and dome solar, so
+every metrics-bearing overhung golden home's window transmitted solar
+falls (by roughly `3%` to `18%` on the committed fixtures), its cooling
+load falls or stays zero, and its heating load rises as the zone loses
+passive solar. The `der_pv_battery_900s` manifest declares no overhangs and stays
+bitwise identical. The OCHRE parity and free-float and conditioned oracle
+suites still pass inside their bands; the OCHRE 48 h thermal trace records
+move with the deliberate divergence (window-solar mean ratio `0.9885` to
+`0.7393`) and are re-measured. See `docs/alignment/DIVERGENCES.md` D-045.

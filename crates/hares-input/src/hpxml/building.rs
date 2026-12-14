@@ -2403,14 +2403,6 @@ fn parse_window_overhang(
         ));
     }
 
-    // A zero-depth overhang keeps the aperture height but has no geometry.
-    if depth == Some(0.0) {
-        return Ok((Some(height_m), None));
-    }
-    // A depth that degraded to `None` already warned and yields no geometry.
-    let Some(depth) = depth else {
-        return Ok((Some(height_m), None));
-    };
     if top < 0.0 {
         warnings.push(Warning::new(
             "hpxml",
@@ -2421,6 +2413,14 @@ fn parse_window_overhang(
         ));
         return Ok((Some(height_m), None));
     }
+    // A zero-depth overhang keeps the aperture height but has no geometry.
+    if depth == Some(0.0) {
+        return Ok((Some(height_m), None));
+    }
+    // A depth that degraded to `None` already warned and yields no geometry.
+    let Some(depth) = depth else {
+        return Ok((Some(height_m), None));
+    };
     let top_offset_m = convert_length_to_m(top, top_node.and_then(units_attr).as_deref())?;
     match OverhangGeometry::new(depth, top_offset_m, height_m) {
         Some(overhang) => Ok((Some(height_m), Some(overhang))),
@@ -8778,19 +8778,22 @@ mod tests {
 
     #[test]
     fn negative_top_distance_degrades_the_overhang_with_a_warning() {
-        let xml = overhang_window(&overhangs_block(
-            "<Depth>2.0</Depth><DistanceToTopOfWindow>-1.0</DistanceToTopOfWindow>\
-             <DistanceToBottomOfWindow>4.0</DistanceToBottomOfWindow>",
-        ));
-        let building = parse_building(&xml).expect("a negative top distance degrades, not fails");
-        assert_eq!(building.windows[0].height_m, Some(5.0 * 0.3048));
-        assert_eq!(building.windows[0].overhang, None);
-        let warnings = overhang_warnings(&building);
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(
-            warnings[0].contains("W1") && warnings[0].contains("DistanceToTopOfWindow"),
-            "{warnings:?}"
-        );
+        for depth in ["2.0", "0.0"] {
+            let xml = overhang_window(&overhangs_block(&format!(
+                "<Depth>{depth}</Depth><DistanceToTopOfWindow>-1.0</DistanceToTopOfWindow>\
+                 <DistanceToBottomOfWindow>4.0</DistanceToBottomOfWindow>"
+            )));
+            let building =
+                parse_building(&xml).expect("a negative top distance degrades, not fails");
+            assert_eq!(building.windows[0].height_m, Some(5.0 * 0.3048));
+            assert_eq!(building.windows[0].overhang, None);
+            let warnings = overhang_warnings(&building);
+            assert_eq!(warnings.len(), 1, "depth {depth}: {warnings:?}");
+            assert!(
+                warnings[0].contains("W1") && warnings[0].contains("DistanceToTopOfWindow"),
+                "depth {depth}: {warnings:?}"
+            );
+        }
     }
 
     #[test]

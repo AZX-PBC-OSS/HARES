@@ -862,6 +862,33 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-14: HPXML `<Overhangs>` on vertical windows now shade the
+  plane-of-array shortwave irradiance and the window exterior longwave sky
+  view (the exact 2D infinite-width beam fraction and the rationalized
+  Hottel sky-dome factor), composed in the single hoisted solar projection
+  pass and consumed directly by the thermal solver and both cooling
+  design-day autosizing loops. OCHRE models no overhangs, so the eleven
+  overhung golden manifests are re-captured and the overhang-free
+  `der_pv_battery_900s` stays bitwise identical to the pre-initiative
+  commit. Window transmitted solar falls in every metrics-bearing overhung
+  home (`consumer_shape_900s` 3162.75 to 2594.27 kWh, `full_year_hourly`
+  1492.07 to 1347.02 kWh, `full_year_900s_dst` 1493.27 to 1345.83 kWh,
+  `der_pv_battery_ev_900s` 32.13 to 28.71 kWh,
+  `economizer_shoulder_season` 68.74 to 62.67 kWh,
+  `leap_year_february_900s` 11.86 to 10.57 kWh,
+  `month_boundary_billing_3600s` 52.94 to 51.17 kWh, `weather_wrap_900s`
+  9.92 to 9.63 kWh, `fleet_mixed_offset` 81.42/42.46/36.41 to
+  74.27/39.80/34.00 kWh, `fleet_same_offset_300s` 13.95/23.17/15.49 to
+  12.16/20.86/13.53 kWh, `resstock_2025_fleet` aggregate digest), cooling
+  loads fall or stay zero and heating loads rise as the zones lose passive
+  solar (`consumer_shape_900s` cooling 3822.50 to 3497.44 kWh and
+  heating 1529.00 to 1611.42 kWh; `full_year_hourly` cooling 548.90 to
+  492.90 kWh and heating 7921.04 to 8003.63 kWh; `full_year_900s_dst`
+  cooling 402.58 to 347.78 kWh and heating 9944.15 to 10053.14 kWh). The
+  OCHRE parity corpus passes unchanged, and the OCHRE 48 h thermal trace
+  records move with the deliberate divergence (window-solar mean ratio
+  0.9885 to 0.7393). See `docs/alignment/DIVERGENCES.md` D-045.
+
 - 2026-12-14: seasonal HVAC COP metrics gain low-load and minimum-runtime
   guards. The metrics calculator now counts the timesteps on which each
   HVAC side actually delivered thermal power, and `finish()` reports
