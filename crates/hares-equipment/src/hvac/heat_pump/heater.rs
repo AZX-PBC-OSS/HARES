@@ -513,6 +513,10 @@ impl Equipment for HeatPumpHeaterCore {
         self.init(config, env)
     }
 
+    fn prepare_control(&mut self, env: &EnvironmentState) {
+        self.prepare_control(env)
+    }
+
     fn update_control(&mut self, env: &EnvironmentState) -> OperatingMode {
         self.update_control(env)
     }
@@ -872,6 +876,7 @@ impl HeatPumpHeaterCore {
         self.ctrl_duty_cycle = 1.0;
         self.ctrl_power_limit_w = f64::INFINITY;
         self.ctrl_mode_override = None;
+        self.hvac.clear_control_preparation();
         self.ctrl_load_fraction = 1.0;
         self.dr_setpoint_offset_c = 0.0;
         self.dr_load_fraction = 1.0;
@@ -1434,9 +1439,48 @@ impl HeatPumpHeaterCore {
         Ok(())
     }
 
+    /// Resolves the current-step schedule setpoints the solver's pre-dispatch
+    /// `ideal_target()` reads, without committing any control state.
+    ///
+    /// The committing pass ([`Self::update_control`]) runs after actor
+    /// dispatch; this preparation pass runs before it. It never advances the
+    /// ER lockout clocks, selects a speed stage, or updates HP availability,
+    /// so the pair commits each of those exactly once per timestep.
+    fn prepare_control(&mut self, env: &EnvironmentState) {
+        self.use_ideal = self.hvac.use_ideal_capacity(env);
+
+        // A de-energized bus, an unavailable heating period, a forced mode, or
+        // a load shed bypasses thermostat resolution in the committing pass,
+        // so preparation has no schedule work to do.
+        let bus_id = self.electrical_bus_id();
+        if !env.grid.bus_energized(bus_id)
+            || env.unavailable_periods.zeroes_space_heating()
+            || self.ctrl_mode_override.is_some()
+            || self.dr_load_fraction <= 0.0
+        {
+            return;
+        }
+
+        if let Err(err) = self.hvac.prepare_schedule_setpoints(env) {
+            self.hvac
+                .record_control_error(HaresError::Equipment(format!(
+                    "{}: {err}",
+                    self.descriptor.name
+                )));
+        }
+    }
+
     fn update_control(&mut self, env: &EnvironmentState) -> OperatingMode {
-        // Reset transient signals before each control step.
-        self.ctrl_load_fraction = 1.0;
+        // A failed preparation pass fails this control pass closed: the error
+        // stays parked for `step()` to take, and no schedule, ER lockout, or
+        // staging state moves.
+        if self.hvac.has_control_error() {
+            self.hvac.clear_control_preparation();
+            self.hvac.runtime.duty_cycle = 0.0;
+            self.operating_mode = OperatingMode::Off;
+            return OperatingMode::Off;
+        }
+
         self.use_ideal = self.hvac.use_ideal_capacity(env);
 
         // Grid outage: a de-energized bus removes supply power for the
@@ -1450,6 +1494,7 @@ impl HeatPumpHeaterCore {
         if outage_forces_off(&mut self.hvac, env, bus_id)
             || unavailable_period_forces_off(&mut self.hvac, env, true, false)
         {
+            self.hvac.clear_control_preparation();
             self.hvac.runtime.last_speed_index = 0;
             if self.er_was_on {
                 self.last_er_off_at = Some(env.current_time);
@@ -2084,13 +2129,17 @@ impl HeatPumpHeaterCore {
             },
         };
 
-        // Clear solver-provided capacity so next step starts fresh.
+        // Clear solver-provided capacity and the transient load fraction so
+        // the next step starts fresh. Both are consumed by this step's solve;
+        // resetting at the tail preserves a LoadFraction dispatched between
+        // Step 1c preparation and this step.
         self.ideal_capacity_w = 0.0;
+        self.ctrl_load_fraction = 1.0;
 
         // Advance the DR duration once per step, at the step's end. The
-        // thermal pipeline runs `update_control` twice per step, so the
-        // countdown lived there it burned twice the event's wall time and
-        // the post-event release landed after the solver-feedback phase.
+        // thermal pipeline used to run `update_control` twice per step, so a
+        // countdown there burned twice the event's wall time and the
+        // post-event release landed after the solver-feedback phase.
         // Advancing here puts the release on the next step's first control
         // pass, ahead of the solve, and the step whose interval the event
         // covers keeps the event's own dispatch level. (Mirrors the
@@ -3255,6 +3304,12 @@ impl HeatPumpHeaterCore {
             "Heater",
             self.descriptor.id,
         )?;
+        // Transient control state is not checkpointed: a restored unit must
+        // resolve its own current-step schedules without retaining a signal
+        // or parked error from the replaced run's unfinished step.
+        self.hvac.clear_control_preparation();
+        self.ctrl_load_fraction = 1.0;
+        let _ = self.hvac.take_control_error();
         self.hvac.thermostat_fsm.mode = decoded.mode;
         self.hvac.runtime.duty_cycle = decoded.duty_cycle;
         self.hvac.thermostat_fsm.last_mode_switch_at = decoded.last_mode_switch_at;
@@ -3442,9 +3497,9 @@ mod tests {
 
     use chrono::{Duration as ChronoDuration, FixedOffset, TimeZone};
     use hares_types::{
-        ControlSignal, DRLevel, EnvironmentState, FuelType, GridState, OperatingMode, PortSlots,
-        ScheduleSourceConfig, ThermalAccumulator, WeatherState, ZoneId, ZoneState,
-        telemetry_keys as tk,
+        BoundaryPolicy, ControlSignal, DRLevel, EnvironmentState, FuelType, GridState,
+        OperatingMode, PortSlots, ScheduleSource, ScheduleSourceConfig, ThermalAccumulator,
+        WeatherState, ZoneId, ZoneState, telemetry_keys as tk,
     };
 
     use super::super::constants::{DEFROST_CAPACITY_MULTIPLIER_BASE, MSHP_DEFAULT_STAGE_RATIOS};
@@ -7983,9 +8038,9 @@ mod tests {
 
     // DR with duration_s: the duration names the steps it covers, and the
     // timer advances once per step, at the step's end (the thermal
-    // pipeline runs update_control twice per step, so a countdown that
-    // lived there burned two timesteps per step). The release lands on
-    // the next step's control pass.
+    // pipeline used to run update_control twice per step, so a countdown
+    // there burned two timesteps per step). The release lands on the next
+    // step's control pass.
     #[test]
     fn dr_duration_auto_reverts() {
         let cfg = heater_config();
@@ -8050,42 +8105,176 @@ mod tests {
         );
     }
 
-    // LoadFraction is transient: update_control resets ctrl_load_fraction=1.0 at its start.
-    // Signals must be applied AFTER update_control but BEFORE step to take effect that step.
-    // The next update_control call restores the default -- no re-apply needed.
+    /// Runs one step and returns its electric draw in kW.
+    fn step_electric_kw(eq: &mut ASHPHeater, e: &EnvironmentState) -> f64 {
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.step(e, Duration::from_secs(60), &mut ports).unwrap();
+        eq.telemetry().get(tk::ELECTRIC_KW).unwrap_or(0.0)
+    }
+
+    /// Runs one full control cycle (prepare, commit, step) and returns the
+    /// step's electric draw in kW.
+    fn prepare_commit_step_kw(eq: &mut ASHPHeater, e: &EnvironmentState) -> f64 {
+        eq.prepare_control(e);
+        eq.update_control(e);
+        step_electric_kw(eq, e)
+    }
+
+    /// The cursor of a shared schedule source, which advances on every read.
+    fn shared_source_cursor(source: &Option<ScheduleSource>) -> usize {
+        match source {
+            Some(ScheduleSource::Shared { cursor, .. }) => *cursor,
+            other => panic!("expected a shared schedule source, got {other:?}"),
+        }
+    }
+
+    // LoadFraction is transient: it scales the step it is applied to, whichever
+    // side of the preparation/commit split it arrives on, and resets at the
+    // step's tail. A signal dispatched by a Step 2 actor between Step 1c
+    // preparation and the committing pass must survive into the step, and the
+    // next step runs at full load without re-applying.
     #[test]
-    fn load_fraction_resets_each_step() {
+    fn load_fraction_survives_preparation_and_resets_after_step() {
         let cfg = heater_config();
-        // Zone well below setpoint so heating is clearly needed.
+        // OAT 5 C keeps ER out (above its 4.44 C lockout), so the draw is HP only.
         let e = env(18.0, 5.0, 0.005);
 
-        let mut eq = ASHPHeater::new(cfg.clone());
-        eq.init(&cfg, &e).unwrap();
+        let cases = [
+            ("zero before prepare_control", 0.0_f64, true),
+            (
+                "zero between prepare_control and update_control",
+                0.0,
+                false,
+            ),
+            ("half before prepare_control", 0.5, true),
+            (
+                "half between prepare_control and update_control",
+                0.5,
+                false,
+            ),
+        ];
 
-        // Step 1: update_control (sets mode), then apply LoadFraction=0, then step → off.
-        eq.update_control(&e);
-        eq.apply_control(&ControlSignal::LoadFraction { fraction: 0.0 })
+        for (label, fraction, before_prepare) in cases {
+            // Two instances driven in lockstep: the controlled one takes the
+            // transient signal, the reference none. Their committed state
+            // stays identical apart from the signal, so the delivered draw
+            // ratio is the signal.
+            let mut controlled = ASHPHeater::new(cfg.clone());
+            let mut reference = ASHPHeater::new(cfg.clone());
+            controlled.init(&cfg, &e).unwrap();
+            reference.init(&cfg, &e).unwrap();
+
+            let controlled_full = prepare_commit_step_kw(&mut controlled, &e);
+            let reference_full = prepare_commit_step_kw(&mut reference, &e);
+            assert!(
+                controlled_full > 0.0,
+                "{label}: the reference step must draw power"
+            );
+            assert_eq!(
+                controlled_full, reference_full,
+                "{label}: the lockstep baseline must match"
+            );
+
+            if before_prepare {
+                controlled
+                    .apply_control(&ControlSignal::LoadFraction { fraction })
+                    .unwrap();
+                controlled.prepare_control(&e);
+            } else {
+                controlled.prepare_control(&e);
+                controlled
+                    .apply_control(&ControlSignal::LoadFraction { fraction })
+                    .unwrap();
+            }
+            reference.prepare_control(&e);
+            controlled.update_control(&e);
+            reference.update_control(&e);
+            let controlled_scaled = step_electric_kw(&mut controlled, &e);
+            let reference_scaled = step_electric_kw(&mut reference, &e);
+            assert!(
+                (controlled_scaled - fraction * reference_scaled).abs()
+                    <= 1e-9_f64.max(reference_scaled * 1e-9),
+                "{label}: LoadFraction {fraction} must scale the step; \
+                 controlled={controlled_scaled}, reference={reference_scaled}"
+            );
+
+            let controlled_reset = prepare_commit_step_kw(&mut controlled, &e);
+            let reference_reset = prepare_commit_step_kw(&mut reference, &e);
+            assert!(
+                (controlled_reset - reference_reset).abs() <= 1e-9_f64.max(reference_reset * 1e-9),
+                "{label}: the next step must run at full load without re-applying; \
+                 controlled={controlled_reset}, reference={reference_reset}"
+            );
+        }
+    }
+
+    #[test]
+    fn checkpoint_restore_drops_an_unconsumed_load_fraction() {
+        let cfg = heater_config();
+        let e = env(18.0, 5.0, 0.005);
+        let mut restored = ASHPHeater::new(cfg.clone());
+        restored.init(&cfg, &e).unwrap();
+        let checkpoint = restored.save_state().unwrap();
+
+        // A restore can replace a half-stepped unit after dispatch applied its
+        // transient signal but before a failed step reached the reset tail.
+        restored
+            .apply_control(&ControlSignal::LoadFraction { fraction: 0.0 })
             .unwrap();
-        let mut ports1 = PortSlots {
-            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
-            ..PortSlots::default()
-        };
-        eq.step(&e, Duration::from_secs(60), &mut ports1).unwrap();
-        let kw_step1 = eq.telemetry().get(tk::ELECTRIC_KW).unwrap_or(0.0);
-        assert_eq!(kw_step1, 0.0, "step 1 with LoadFraction=0 must be off");
+        restored.load_state(&checkpoint).unwrap();
 
-        // Step 2: update_control resets ctrl_load_fraction=1.0; no signal reapplied → must heat.
-        eq.update_control(&e);
-        let mut ports2 = PortSlots {
+        let mut reference = ASHPHeater::new(cfg.clone());
+        reference.init(&cfg, &e).unwrap();
+        reference.load_state(&checkpoint).unwrap();
+        let restored_kw = prepare_commit_step_kw(&mut restored, &e);
+        let reference_kw = prepare_commit_step_kw(&mut reference, &e);
+
+        assert!(reference_kw > 0.0);
+        assert_eq!(
+            restored_kw, reference_kw,
+            "restoring a checkpoint must not retain the replaced run's transient load fraction"
+        );
+    }
+
+    #[test]
+    fn checkpoint_restore_drops_an_unconsumed_control_error() {
+        let cfg = heater_config();
+        let e = env(18.0, 5.0, 0.005);
+        let mut restored = ASHPHeater::new(cfg.clone());
+        restored.init(&cfg, &e).unwrap();
+        let checkpoint = restored.save_state().unwrap();
+
+        restored.core.hvac.thermostat_fsm.cooling_setpoint_source =
+            Some(ScheduleSource::TimeWindows {
+                windows: vec![hares_types::TimeWindow::new(
+                    hares_types::DayFilter::Any,
+                    0,
+                    1,
+                    25.0,
+                )],
+                default: None,
+                rng_state: None,
+            });
+        let mut failing_env = e.clone();
+        failing_env.current_time += ChronoDuration::minutes(1);
+        restored.prepare_control(&failing_env);
+        assert!(restored.core.hvac.has_control_error());
+
+        // The checkpoint's instant has a matching schedule window. The
+        // restored run must not inherit the replaced run's parked error.
+        restored.load_state(&checkpoint).unwrap();
+        restored.prepare_control(&e);
+        assert_eq!(restored.update_control(&e), OperatingMode::HeatingHP);
+        let mut ports = PortSlots {
             thermal: vec![ThermalAccumulator::new(ZoneId(1))],
             ..PortSlots::default()
         };
-        eq.step(&e, Duration::from_secs(60), &mut ports2).unwrap();
-        let kw_step2 = eq.telemetry().get(tk::ELECTRIC_KW).unwrap_or(0.0);
-        assert!(
-            kw_step2 > 0.0,
-            "step 2 must draw power after transient LoadFraction resets; got {kw_step2}"
-        );
+        restored
+            .step(&e, Duration::from_secs(60), &mut ports)
+            .expect("the restored run must reach its first step without a stale control error");
     }
 
     // --- DR and control signal tests ---
@@ -9330,6 +9519,426 @@ mod tests {
                 OperatingMode::HeatingER | OperatingMode::HeatingHPAndER
             ),
             "ER must be allowed once zone temp declines, got {mode_release:?}"
+        );
+    }
+
+    /// Runs one full control cycle (prepare then commit) and returns the mode.
+    fn prepare_and_commit(eq: &mut ASHPHeater, e: &EnvironmentState) -> OperatingMode {
+        eq.prepare_control(e);
+        eq.update_control(e)
+    }
+
+    /// A heater whose heat pump is locked out (so ER is the only heat source),
+    /// with the given ER hard/soft lockout times and a heating setpoint of 18 C.
+    fn er_lockout_heater_config(hard_lockout_s: f64, soft_lockout_s: f64) -> EquipmentConfig {
+        heater_config_with(|typed| {
+            typed.er_hard_lockout_time_s = Some(hard_lockout_s);
+            typed.er_soft_lockout_time_s = Some(soft_lockout_s);
+            typed.er_lockout_temp_c = Some(100.0);
+            typed.hp_lockout_temp_c = Some(100.0);
+            typed.er_setpoint_offset_c = Some(0.0);
+            typed.common.setpoint.heating_setpoint_c = Some(18.0);
+        })
+    }
+
+    /// Raises the base heating setpoint, arming the ER hard lockout.
+    fn raise_heating_setpoint(eq: &mut ASHPHeater, heating_c: f64) {
+        eq.core
+            .hvac
+            .apply_control_signal(&ControlSignal::ThermalSetpoint {
+                heating_setpoint_c: Some(heating_c),
+                cooling_setpoint_c: Some(26.0),
+                deadband_c: None,
+            })
+            .expect("the test setpoint raise must be accepted");
+    }
+
+    // The preparation pass must not touch the ER lockout clocks: the pair of
+    // passes runs once per timestep, so a committing preparation would burn
+    // two timesteps of lockout per step and make the soft release unreachable.
+    #[test]
+    fn er_lockout_clocks_advance_once_per_prepare_and_commit_cycle() {
+        // Keep the timeout beyond the declining step so the final assertion
+        // isolates natural release rather than accepting a simultaneous timeout.
+        let cfg = er_lockout_heater_config(120.0, 300.0);
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &make_env(16.0, 0.0, 0)).unwrap();
+
+        // Raise the setpoint to arm the 120 s hard lockout.
+        raise_heating_setpoint(&mut eq, 21.0);
+
+        // Cycle 1 (t=0, plateau 16 C): the committing pass arms the 120 s
+        // lockout and advances it exactly once, to 60 s. A preparation pass
+        // that committed would arm and advance it in Step 1c instead.
+        eq.prepare_control(&make_env(16.0, 0.0, 0));
+        assert_eq!(
+            eq.core.er_lockout_remaining_s, 0.0,
+            "prepare_control must not arm or advance the hard lockout clock"
+        );
+        assert_eq!(eq.core.soft_lockout_elapsed_s, 0.0);
+        let mode_hard = eq.update_control(&make_env(16.0, 0.0, 0));
+        assert!(
+            !matches!(
+                mode_hard,
+                OperatingMode::HeatingER | OperatingMode::HeatingHPAndER
+            ),
+            "ER must be blocked during hard lockout, got {mode_hard:?}"
+        );
+        assert_eq!(
+            eq.core.er_lockout_remaining_s, 60.0,
+            "one commit must advance the hard clock exactly once"
+        );
+        assert_eq!(
+            eq.core.soft_lockout_elapsed_s, 60.0,
+            "the soft clock mirrors the hard stage once per cycle"
+        );
+
+        // Cycle 2 (t=60, plateau): preparation must leave both clocks where
+        // the commit left them; the commit then advances them once.
+        eq.prepare_control(&make_env(16.0, 0.0, 60));
+        assert_eq!(
+            eq.core.er_lockout_remaining_s, 60.0,
+            "prepare_control must not advance the hard lockout clock"
+        );
+        assert_eq!(
+            eq.core.soft_lockout_elapsed_s, 60.0,
+            "prepare_control must not advance the soft lockout clock"
+        );
+        let mode_plateau = eq.update_control(&make_env(16.0, 0.0, 60));
+        assert!(
+            !matches!(
+                mode_plateau,
+                OperatingMode::HeatingER | OperatingMode::HeatingHPAndER
+            ),
+            "a plateau must hold the soft lockout, got {mode_plateau:?}"
+        );
+        assert_eq!(eq.core.er_lockout_remaining_s, 0.0);
+        assert_eq!(eq.core.soft_lockout_elapsed_s, 120.0);
+
+        // Cycle 3 (t=120, still plateau): the soft timeout has not arrived.
+        let mode_plateau2 = prepare_and_commit(&mut eq, &make_env(16.0, 0.0, 120));
+        assert!(
+            !matches!(
+                mode_plateau2,
+                OperatingMode::HeatingER | OperatingMode::HeatingHPAndER
+            ),
+            "a plateau must hold the soft lockout until its timeout, got {mode_plateau2:?}"
+        );
+        assert_eq!(eq.core.soft_lockout_elapsed_s, 180.0);
+
+        // Cycle 4 (t=180, declining): the first declining step releases the
+        // soft lockout naturally.
+        let mode_release = prepare_and_commit(&mut eq, &make_env(15.5, 0.0, 180));
+        assert!(
+            matches!(
+                mode_release,
+                OperatingMode::HeatingER | OperatingMode::HeatingHPAndER
+            ),
+            "the first declining step must release the soft lockout, got {mode_release:?}"
+        );
+    }
+
+    // `er_was_on` and `last_er_off_at` are committed control state: the
+    // preparation pass must not latch them, so an interleaved Step 2 actor
+    // signal is evaluated against the committed pre-step state.
+    #[test]
+    fn er_was_on_and_last_er_off_at_commit_only_in_update_control() {
+        let cfg = heater_config_with(|typed| {
+            typed.er_hard_lockout_time_s = Some(0.0);
+            typed.er_lockout_temp_c = Some(100.0);
+            typed.hp_lockout_temp_c = Some(100.0);
+            typed.er_setpoint_offset_c = Some(1.6);
+        });
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &make_env(18.0, 0.0, 0)).unwrap();
+
+        // ER turns on: zone 18 C is below er_turn_on = 21 - 1.6 = 19.4 C.
+        eq.prepare_control(&make_env(18.0, 0.0, 0));
+        assert!(
+            !eq.core.er_was_on,
+            "prepare_control must not latch er_was_on"
+        );
+        let mode_on = eq.update_control(&make_env(18.0, 0.0, 0));
+        assert!(matches!(
+            mode_on,
+            OperatingMode::HeatingER | OperatingMode::HeatingHPAndER
+        ));
+        assert!(eq.core.er_was_on, "update_control commits er_was_on");
+
+        // ER turns off: zone 21 C is above er_turn_off = 20.4 C.
+        eq.prepare_control(&make_env(21.0, 0.0, 60));
+        assert!(
+            eq.core.er_was_on,
+            "prepare_control must not clear er_was_on"
+        );
+        assert!(eq.core.last_er_off_at.is_none());
+        let mode_off = eq.update_control(&make_env(21.0, 0.0, 60));
+        assert!(!matches!(
+            mode_off,
+            OperatingMode::HeatingER | OperatingMode::HeatingHPAndER
+        ));
+        assert!(!eq.core.er_was_on, "update_control commits er_was_on off");
+        assert_eq!(
+            eq.core.last_er_off_at,
+            Some(make_env(21.0, 0.0, 60).current_time),
+            "update_control stamps the ER off time"
+        );
+    }
+
+    // An active soft lockout must survive a checkpoint round-trip exactly as a
+    // continuous run does. The preparation marker is transient, so no
+    // checkpoint version changes.
+    #[test]
+    fn active_soft_lockout_survives_checkpoint_restore_like_a_continuous_run() {
+        let cfg = er_lockout_heater_config(60.0, 240.0);
+
+        let mut continuous = ASHPHeater::new(cfg.clone());
+        continuous.init(&cfg, &make_env(16.0, 0.0, 0)).unwrap();
+        raise_heating_setpoint(&mut continuous, 21.0);
+
+        // Two cycles bring the unit into an active soft lockout.
+        prepare_and_commit(&mut continuous, &make_env(16.0, 0.0, 0));
+        prepare_and_commit(&mut continuous, &make_env(16.0, 0.0, 60));
+        assert!(
+            continuous.core.er_soft_lockout,
+            "the unit must be in an active soft lockout before the checkpoint"
+        );
+
+        let saved = continuous.save_state().unwrap();
+        let mut restored = ASHPHeater::new(cfg.clone());
+        restored.init(&cfg, &make_env(16.0, 0.0, 60)).unwrap();
+        restored.load_state(&saved).unwrap();
+
+        // Both continue through the same plateau then a declining step.
+        let envs = [
+            make_env(16.0, 0.0, 120),
+            make_env(16.0, 0.0, 180),
+            make_env(15.0, 0.0, 240),
+            make_env(15.0, 0.0, 300),
+        ];
+        for e in envs {
+            let continuous_mode = prepare_and_commit(&mut continuous, &e);
+            let restored_mode = prepare_and_commit(&mut restored, &e);
+            assert_eq!(
+                continuous_mode, restored_mode,
+                "the restored soft lockout must match the continuous run at {}",
+                e.current_time
+            );
+            assert_eq!(
+                continuous.core.soft_lockout_elapsed_s, restored.core.soft_lockout_elapsed_s,
+                "the soft clock must match at {}",
+                e.current_time
+            );
+            assert_eq!(
+                continuous.core.er_soft_lockout, restored.core.er_soft_lockout,
+                "the soft latch must match at {}",
+                e.current_time
+            );
+            assert_eq!(
+                continuous.core.er_was_on, restored.core.er_was_on,
+                "the ER latch must match at {}",
+                e.current_time
+            );
+        }
+
+        assert_eq!(
+            super::HEATER_CHECKPOINT_VERSION,
+            6,
+            "the transient preparation marker needs no checkpoint version bump"
+        );
+    }
+
+    // Preparation is idempotent within a timestep: a repeated pass at the
+    // same instant must not re-read a stateful schedule source.
+    #[test]
+    fn prepare_control_resolves_the_schedule_once_per_timestep() {
+        let cfg = heater_config();
+        let e = env(18.0, 5.0, 0.005);
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &e).unwrap();
+
+        eq.core.hvac.thermostat_fsm.heating_setpoint_source = Some(ScheduleSource::Shared {
+            data: std::sync::Arc::from(vec![21.0, 21.5]),
+            cursor: 0,
+            boundary: BoundaryPolicy::Clamp,
+        });
+
+        eq.prepare_control(&e);
+        eq.prepare_control(&e);
+        assert_eq!(
+            shared_source_cursor(&eq.core.hvac.thermostat_fsm.heating_setpoint_source),
+            1,
+            "a repeated preparation at the same timestep must not re-read the schedule"
+        );
+        assert!(!eq.core.hvac.has_control_error());
+
+        eq.update_control(&e);
+        assert_eq!(
+            shared_source_cursor(&eq.core.hvac.thermostat_fsm.heating_setpoint_source),
+            1,
+            "the committing pass must consume the prepared schedule without reading it again"
+        );
+    }
+
+    #[test]
+    fn checkpoint_restore_requires_fresh_schedule_preparation() {
+        let cfg = heater_config();
+        let e = env(18.0, 5.0, 0.005);
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &e).unwrap();
+        eq.core.hvac.thermostat_fsm.heating_setpoint_source = Some(ScheduleSource::Shared {
+            data: std::sync::Arc::from(vec![21.0, 21.5]),
+            cursor: 0,
+            boundary: BoundaryPolicy::Clamp,
+        });
+        let checkpoint = eq.save_state().unwrap();
+
+        eq.prepare_control(&e);
+        assert_eq!(
+            shared_source_cursor(&eq.core.hvac.thermostat_fsm.heating_setpoint_source),
+            1
+        );
+        eq.load_state(&checkpoint).unwrap();
+        eq.prepare_control(&e);
+
+        assert_eq!(
+            shared_source_cursor(&eq.core.hvac.thermostat_fsm.heating_setpoint_source),
+            2,
+            "a restore must clear the replaced run's preparation marker"
+        );
+    }
+
+    #[test]
+    fn prepare_control_defers_hp_availability_and_speed_staging_to_commit() {
+        let cfg = heater_config_with(|typed| {
+            typed.common.number_of_speeds = 2;
+            typed.common.stage_heating_capacities_w = Some(vec![4_000.0, 8_000.0]);
+            typed.common.stage_heating_eirs = Some(vec![0.33, 0.33]);
+            typed.common.backup_capacity_w = Some(0.0);
+            typed.hp_lockout_temp_c = Some(0.0);
+        });
+        let e = make_env(17.9, 5.0, 60);
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &make_env(18.0, -5.0, 0)).unwrap();
+        eq.core.hvac.runtime.prev_zone_temp_c = Some(18.0);
+        eq.core.hvac.runtime.time_at_current_speed_s = eq.core.hvac.config.min_time_per_speed_s;
+        assert!(!eq.core.hp_available);
+
+        eq.prepare_control(&e);
+
+        assert!(
+            !eq.core.hp_available,
+            "preparation must leave the HP availability transition for the commit"
+        );
+        assert_eq!(eq.core.hvac.runtime.last_speed_index, 0);
+        assert_eq!(
+            eq.core.hvac.runtime.time_at_current_speed_s, eq.core.hvac.config.min_time_per_speed_s,
+            "preparation must not reset the committed speed dwell timer"
+        );
+        assert_eq!(eq.core.hvac.runtime.prev_zone_temp_c, Some(18.0));
+
+        eq.update_control(&e);
+        assert!(eq.core.hp_available);
+        assert_eq!(
+            eq.core.hvac.runtime.last_speed_index, 1,
+            "the committing pass escalates after the dwell with the zone still declining"
+        );
+        assert_eq!(eq.core.hvac.runtime.time_at_current_speed_s, 0.0);
+    }
+
+    // A schedule error recorded during preparation fails the committing pass
+    // closed: it returns Off without re-reading the schedule or moving any ER,
+    // staging, or FSM state, and `step()` surfaces the error.
+    #[test]
+    fn partial_schedule_failure_in_prepare_control_fails_closed_in_update_control() {
+        let cfg = heater_config();
+        let e = env(18.0, 5.0, 0.005);
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &e).unwrap();
+
+        // A healthy cycle commits live control state to compare against.
+        prepare_and_commit(&mut eq, &e);
+
+        // Heating resolves but cooling fails: the pair is partial, so
+        // preparation stays incomplete and the error is parked for step().
+        eq.core.hvac.thermostat_fsm.heating_setpoint_source = Some(ScheduleSource::Shared {
+            data: std::sync::Arc::from(vec![21.0, 21.5]),
+            cursor: 0,
+            boundary: BoundaryPolicy::Clamp,
+        });
+        eq.core.hvac.thermostat_fsm.cooling_setpoint_source = Some(ScheduleSource::Shared {
+            data: std::sync::Arc::from(Vec::<f64>::new()),
+            cursor: 0,
+            boundary: BoundaryPolicy::Error,
+        });
+
+        eq.prepare_control(&e);
+        assert!(
+            eq.core.hvac.has_control_error(),
+            "prepare_control must record the cooling read failure"
+        );
+        assert_eq!(
+            shared_source_cursor(&eq.core.hvac.thermostat_fsm.heating_setpoint_source),
+            1,
+            "preparation reads the heating source once"
+        );
+
+        let er_lockout = eq.core.er_lockout_remaining_s;
+        let soft_elapsed = eq.core.soft_lockout_elapsed_s;
+        let er_was_on = eq.core.er_was_on;
+        let last_er_off = eq.core.last_er_off_at;
+        let prev_zone = eq.core.prev_zone_temp_c;
+        let prev_base = eq.core.prev_base_setpoint;
+        let hp_available = eq.core.hp_available;
+        let last_speed = eq.core.hvac.runtime.last_speed_index;
+
+        let mode = eq.update_control(&e);
+        assert_eq!(
+            mode,
+            OperatingMode::Off,
+            "a recorded preparation error must fail the commit closed"
+        );
+        assert_eq!(eq.core.operating_mode, OperatingMode::Off);
+        assert_eq!(eq.core.hvac.runtime.duty_cycle, 0.0);
+        assert_eq!(
+            shared_source_cursor(&eq.core.hvac.thermostat_fsm.heating_setpoint_source),
+            1,
+            "update_control must not re-read the schedule after a failed preparation"
+        );
+        assert_eq!(
+            eq.core.er_lockout_remaining_s, er_lockout,
+            "no ER lockout clock moves"
+        );
+        assert_eq!(
+            eq.core.soft_lockout_elapsed_s, soft_elapsed,
+            "no soft lockout clock moves"
+        );
+        assert_eq!(eq.core.er_was_on, er_was_on, "no ER latch moves");
+        assert_eq!(eq.core.last_er_off_at, last_er_off, "no ER off-time moves");
+        assert_eq!(eq.core.prev_zone_temp_c, prev_zone, "no zone history moves");
+        assert_eq!(
+            eq.core.prev_base_setpoint, prev_base,
+            "no setpoint history moves"
+        );
+        assert_eq!(
+            eq.core.hp_available, hp_available,
+            "no HP availability moves"
+        );
+        assert_eq!(
+            eq.core.hvac.runtime.last_speed_index, last_speed,
+            "no speed stage moves"
+        );
+
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        let err = eq
+            .step(&e, Duration::from_secs(60), &mut ports)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("schedule source data is empty"),
+            "step must surface the recorded schedule error, got: {err}"
         );
     }
 
@@ -11830,6 +12439,54 @@ mod tests {
                  thermostat's noisy setpoint source rewinds to its construction position",
             );
         }
+    }
+
+    /// Every wrapper newtype must forward `prepare_control` to its core. A
+    /// wrapper that silently kept the trait's default (which delegates to
+    /// `update_control`) would commit the whole control transition in Step 1c.
+    #[test]
+    fn the_wrapper_newtypes_forward_prepare_control_to_their_core() {
+        macro_rules! forwarding_case {
+            ($class:literal, $ctor:expr) => {{
+                let cfg = EquipmentConfig::from_typed(
+                    "hp1".to_string(),
+                    $class.to_string(),
+                    noisy_setpoint_heater_config(),
+                )
+                .expect("typed config");
+                let mut w = $ctor(cfg.clone());
+                w.init(&cfg, &step_env_at(0)).expect("init");
+
+                // A shared source advances its cursor on every read, so the
+                // cursor proves the wrapper reached the core's preparation.
+                w.core.hvac.thermostat_fsm.heating_setpoint_source = Some(ScheduleSource::Shared {
+                    data: std::sync::Arc::from(vec![21.0, 21.5]),
+                    cursor: 0,
+                    boundary: BoundaryPolicy::Clamp,
+                });
+                w.prepare_control(&step_env_at(0));
+                assert_eq!(
+                    shared_source_cursor(&w.core.hvac.thermostat_fsm.heating_setpoint_source),
+                    1,
+                    "{}: the wrapper must forward prepare_control to its core",
+                    $class,
+                );
+                // The forwarding target is the non-committing preparation, not
+                // the trait's default delegating to `update_control`: the zone
+                // is below setpoint, yet no control transition was committed.
+                assert_eq!(
+                    w.core.operating_mode,
+                    OperatingMode::Off,
+                    "{}: prepare_control must not commit a control transition",
+                    $class,
+                );
+            }};
+        }
+
+        forwarding_case!("ASHP Heater", ASHPHeater::new);
+        forwarding_case!("MSHP Heater", MinisplitHeater::new);
+        forwarding_case!("GSHP Heater", GshpHeater::new);
+        forwarding_case!("WSHP Heater", WshpHeater::new);
     }
 
     /// The warm-up boundary's neutrality on a registry-built heater: after
