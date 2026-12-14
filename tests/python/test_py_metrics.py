@@ -354,7 +354,7 @@ class TestMetrics:
     def test_pv_equipped_dwelling_metrics_show_consumption_net_split(self):
         """PV dwelling: gross consumption > net because PV offsets load.
 
-        Verifies the primary regression from the ticket: net_energy_kwh (which
+        Verifies that net_energy_kwh (which
         sums all total_kw including PV export) is meaningfully less than
         gross_consumption_kwh (which counts only positive total_kw) when PV
         is present.
@@ -588,3 +588,60 @@ class TestComfortAndUnmetHours:
             )
         ]
         assert load == expected
+
+    def test_metrics_from_table_degrades_reliability_on_null_and_nan_power_cells(
+        self, comfort_run: RunResult
+    ) -> None:
+        """Null total-power and end-use power cells skip energy and degrade
+        metrics_reliability just as a written NaN power cell does."""
+        import polars as pl
+
+        frame = comfort_run.reports[0].table()
+        baseline = metrics_from_table(frame, comfort_run.catalogue, 60)
+        assert baseline.metrics_reliability == "Reliable"
+        assert baseline.nan_step_count == 0
+
+        def _replace_cell(
+            src: pl.DataFrame, col_name: str, row_idx: int, replacement: float | None
+        ) -> pl.DataFrame:
+            values: list[float | None] = list(src[col_name].to_list())
+            values[row_idx] = replacement
+            return src.with_columns(pl.Series(col_name, values, dtype=pl.Float64))
+
+        total_col = "Total Electric Power (kW)"
+        end_use_col = next(
+            name
+            for name in frame.columns
+            if name.endswith(" End Use Electric Power (kW)")
+        )
+
+        null_total = metrics_from_table(
+            _replace_cell(frame, total_col, 0, None), comfort_run.catalogue, 60
+        )
+        assert null_total.metrics_reliability == "Degraded"
+        assert null_total.nan_step_count == 1
+        assert (
+            null_total.simulation_duration_hours == baseline.simulation_duration_hours
+        )
+
+        nan_total = metrics_from_table(
+            _replace_cell(frame, total_col, 0, float("nan")),
+            comfort_run.catalogue,
+            60,
+        )
+        assert nan_total.metrics_reliability == "Degraded"
+        assert nan_total.nan_step_count == 1
+        assert (
+            null_total.total_energy_kwh.net_energy_kwh
+            == nan_total.total_energy_kwh.net_energy_kwh
+        )
+
+        null_end_use = metrics_from_table(
+            _replace_cell(frame, end_use_col, 0, None), comfort_run.catalogue, 60
+        )
+        assert null_end_use.metrics_reliability == "Degraded"
+        assert null_end_use.nan_step_count == 1
+        assert (
+            null_end_use.total_energy_kwh.net_energy_kwh
+            == baseline.total_energy_kwh.net_energy_kwh
+        )

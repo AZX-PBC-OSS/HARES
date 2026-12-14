@@ -244,7 +244,7 @@ destination = "memory"
     let run = dwelling.simulate().expect("the run completes");
     let batches: Vec<RecordBatch> = dwelling.flushed_batches().to_vec();
 
-    // The probe's premise: the crossed tiers deliver heating and cooling
+    // The scenario's premise: the crossed tiers deliver heating and cooling
     // on the same steps of the January day.
     let heating = column_values(&batches, "HVAC Heating Delivered (W)");
     let cooling = column_values(&batches, "HVAC Cooling Delivered (W)");
@@ -256,7 +256,7 @@ destination = "memory"
         .count();
     assert!(
         simultaneous > 0,
-        "the probe's premise: the January day delivers heating and cooling on the \
+        "the scenario's premise: the January day delivers heating and cooling on the \
          same steps, got none"
     );
 

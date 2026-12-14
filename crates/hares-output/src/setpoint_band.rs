@@ -30,6 +30,7 @@ pub(crate) fn evaluate_setpoint_band(
 ) -> SetpointBandEvaluation {
     if !indoor_temp_c.is_finite()
         || !deadband_c.is_finite()
+        || deadband_c < 0.0
         || heating_c.is_some_and(|c| !c.is_finite())
         || cooling_c.is_some_and(|c| !c.is_finite())
         || (heating_c.is_none() && cooling_c.is_none())
@@ -60,8 +61,9 @@ pub(crate) fn evaluate_setpoint_band(
 /// (`heating_c - deadband_c / 2.0`), positive when it is above the cooling
 /// bound (`cooling_c + deadband_c / 2.0`), and exactly `0.0` inside every
 /// active bound. `None` when no bound is active (a free-floating home, or
-/// every axis disabled) or when any input is non-finite, so the caller
-/// writes a null cell rather than a value it cannot trust.
+/// every axis disabled), when any input is non-finite, or when `deadband_c`
+/// is negative, so the caller writes a null cell rather than a value it
+/// cannot trust.
 ///
 /// The active bounds are the thermostat's effective setpoints; a disabled
 /// axis reaches this function as `None`, never as its `-999.0`/`+999.0`
@@ -194,5 +196,13 @@ mod tests {
                 "deadband {deadband}"
             );
         }
+    }
+
+    #[test]
+    fn negative_deadband_is_none() {
+        let evaluation = evaluate_setpoint_band(21.0, -0.5, Some(20.0), Some(24.0));
+        assert_eq!(evaluation.unmet_load_c, None);
+        assert!(!evaluation.is_comfortable);
+        assert_eq!(unmet_hvac_load_c(21.0, -1.0, Some(20.0), Some(24.0)), None);
     }
 }

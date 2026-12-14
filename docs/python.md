@@ -852,7 +852,7 @@ Maturin builds against the Python in the active virtualenv. Verify with
   `fleet_mixed_offset` 168.0/165.0/168.0 and 0.0/3.0/0.0 h across its three
   homes and `fleet_same_offset_300s` 44.5833/24.9167/35.5 and
   3.4167/23.0833/12.5 h. Every dwelling manifest's frame product and every
-  fleet manifest's `aggregate` and `covered_weight` products gain the
+  fleet manifest's `aggregate` and `covered_weight` products gain values in the
   `"Unmet HVAC Load (C)"` column, and
   `economizer_shoulder_season`'s verbosity-8 frame additionally moves its
   `"Scheduled Cooling Setpoint (C)"`, `"Runtime Heating Setpoint (C)"` and
@@ -868,7 +868,8 @@ Maturin builds against the Python in the active virtualenv. Verify with
   the weekend cooling schedule rises from 75 to 77 F during the compressor's
   outdoor-temperature lockout. The `resstock_2025_fleet` manifest keeps
   `metrics = []` while its `aggregate`
-  and `covered_weight` products gain the `"Unmet HVAC Load (C)"` column.
+  and `covered_weight` products gain values in the `"Unmet HVAC Load (C)"`
+  column.
   No physics, energy, power, or health column moves on any manifest.
 
 - 2026-12-14: storage water heaters partition the configured `ua_w_per_k`

@@ -490,7 +490,7 @@ fn lifecycle_gas_furnace() {
 //
 // NOTE: The full equipment → PortSlots → ElectricalSolver/ThermalSolver
 // pipeline requires hares-envelope as a dev-dependency of hares-equipment.
-// That Cargo.toml change is out of scope for this ticket. Those tests live
+// To avoid adding hares-envelope as a dev-dependency here, those tests live
 // in crates/hares-core/tests/ where hares-envelope is already a dependency.
 // ---------------------------------------------------------------------------
 

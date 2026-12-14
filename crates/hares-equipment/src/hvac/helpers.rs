@@ -165,9 +165,10 @@ pub fn combustion_fuel_from_config(config: &EquipmentConfig) -> FuelType {
 /// Resolves the current thermostat schedule on a control path that returns
 /// before `update_mode`. The ordinary thermostat path resolves in
 /// `update_mode`; calling this there as well would advance stateful schedule
-/// sources twice. A shortcut resolves exactly once, so typed setpoint
-/// inspection never exposes the preceding step's tier. A read failure follows
-/// the ordinary path: the following equipment step fails with its cause.
+/// sources twice within a control pass. A shortcut resolves once per control
+/// pass, so typed setpoint inspection never exposes the preceding step's tier.
+/// A read failure follows the ordinary path: the following equipment step fails
+/// with its cause.
 pub fn resolve_setpoints_for_control_shortcut(hvac: &mut HvacEquipment, env: &EnvironmentState) {
     if let Err(err) = hvac.thermostat_fsm.resolve_profile_setpoints(env) {
         let err = HaresError::Equipment(format!("{:?}: {err}", hvac.config.equipment_type));

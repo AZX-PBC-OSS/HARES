@@ -357,7 +357,7 @@ use hares_equipment::EquipmentConfig;
 #[test]
 fn missing_non_nullable_value_fails_the_run() {
     // The no-HVAC TOML dwelling (the same shape the failed-step tests
-    // build), with the probe added.
+    // build), with the test equipment added.
     let dir = tempfile::tempdir().expect("temp dir");
     let toml_path = dir.path().join("missing_non_nullable.toml");
     let csv_path = dir.path().join("missing_non_nullable.csv");
@@ -407,7 +407,7 @@ occupancy = 0.0
     let mut dwelling = Dwelling::from_toml_config(&toml_path).expect("build dwelling");
     dwelling
         .add_equipment(Box::new(NeverWritesElectric::new("Never Writes Electric")))
-        .expect("the probe registers");
+        .expect("the test equipment registers");
     let err = dwelling
         .step()
         .expect_err("a declared channel with no value fails the run");
@@ -441,7 +441,7 @@ fn even_emitter_fields() -> &'static [TelemetryField] {
             aggregation: hares_types::Aggregation::Mean,
             sampling: hares_types::Sampling::InstantAtEnd,
             nullable: true,
-            description: std::borrow::Cow::Borrowed("the even-step probe key"),
+            description: std::borrow::Cow::Borrowed("the even-step telemetry key"),
         }]
     })
 }

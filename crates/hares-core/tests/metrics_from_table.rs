@@ -19,7 +19,7 @@ use hares_core::{Dwelling, DwellingConfig, RunMetrics};
 use hares_input::Frequency;
 use hares_output::Catalogue;
 use hares_output::columns::RUNTIME_HEATING_SETPOINT_COL;
-use hares_output::metrics::metrics_from_table;
+use hares_output::metrics::{Reliability, metrics_from_table};
 use hares_output::reduce::{PeriodCalendar, PeriodReducer, TimeRule};
 
 fn repo_root() -> PathBuf {
@@ -697,5 +697,125 @@ fn metrics_from_table_rejects_an_empty_table() {
     assert!(
         !err.to_string().is_empty(),
         "the error names the empty table: {err}"
+    );
+}
+
+/// Rebuilds the table's batches with one `Float64` cell replaced by `None`
+/// (Arrow null) or a given `Some(value)` (such as `f64::NAN`), marking that
+/// field nullable when needed.
+fn with_float_cell(
+    batches: &[RecordBatch],
+    column: &str,
+    row: usize,
+    replacement: Option<f64>,
+) -> Vec<RecordBatch> {
+    let mut rows_before = 0usize;
+    batches
+        .iter()
+        .map(|batch| {
+            let schema = batch.schema();
+            let index = schema
+                .fields()
+                .iter()
+                .position(|field| field.name() == column)
+                .unwrap_or_else(|| panic!("{column} is in the table"));
+            let array = batch
+                .column(index)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .expect("the replaced column is Float64");
+            let mut fields: Vec<FieldRef> = schema.fields().to_vec();
+            fields[index] = Arc::new(Field::new(column, DataType::Float64, true));
+            let target = row
+                .checked_sub(rows_before)
+                .filter(|offset| *offset < batch.num_rows());
+            let values: Vec<Option<f64>> = (0..batch.num_rows())
+                .map(|r| {
+                    if Some(r) == target {
+                        replacement
+                    } else if array.is_null(r) {
+                        None
+                    } else {
+                        Some(array.value(r))
+                    }
+                })
+                .collect();
+            let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
+            columns[index] = Arc::new(Float64Array::from(values));
+            rows_before += batch.num_rows();
+            RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).expect("rebuilt batch")
+        })
+        .collect()
+}
+
+/// Null total-power and end-use power cells skip that timestep's energy and
+/// degrade `metrics_reliability` through `metrics_from_table`, matching the
+/// written-NaN control rather than presenting `Reliable` on under-reported
+/// energy totals.
+#[test]
+fn metrics_from_table_degrades_reliability_on_null_and_nan_power_cells() {
+    let (_result, catalogue, batches) = run_with_memory_report(2);
+    let baseline = metrics_from_table(&batches, &catalogue, Duration::seconds(900), None)
+        .expect("baseline table scores cleanly");
+    assert_eq!(baseline.metrics_reliability, Reliability::Reliable);
+    assert_eq!(baseline.nan_step_count, 0);
+
+    let total_col = "Total Electric Power (kW)";
+    let end_use_col = batches[0]
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| field.name().as_str())
+        .find(|name| name.ends_with(" End Use Electric Power (kW)"))
+        .expect("verbosity 2 table carries an end-use electric power column")
+        .to_string();
+
+    // Null total-power cell: skips that row's energy and degrades reliability.
+    let null_total_batches = with_float_cell(&batches, total_col, 0, None);
+    let null_total = metrics_from_table(
+        &null_total_batches,
+        &catalogue,
+        Duration::seconds(900),
+        None,
+    )
+    .expect("null total-power cell degrades instead of failing");
+    assert_eq!(null_total.metrics_reliability, Reliability::Degraded);
+    assert_eq!(null_total.nan_step_count, 1);
+    assert_eq!(
+        null_total.simulation_duration_hours.to_bits(),
+        baseline.simulation_duration_hours.to_bits(),
+        "duration covers every table row even when one power cell is null"
+    );
+
+    // Written-NaN control on the same total-power cell: matches the null
+    // case on reliability, skip count, and net energy bits.
+    let nan_total_batches = with_float_cell(&batches, total_col, 0, Some(f64::NAN));
+    let nan_total =
+        metrics_from_table(&nan_total_batches, &catalogue, Duration::seconds(900), None)
+            .expect("written NaN total-power cell degrades instead of failing");
+    assert_eq!(nan_total.metrics_reliability, Reliability::Degraded);
+    assert_eq!(nan_total.nan_step_count, 1);
+    assert_eq!(
+        null_total.total_energy_kwh.net_energy_kwh.to_bits(),
+        nan_total.total_energy_kwh.net_energy_kwh.to_bits(),
+        "null and NaN total-power cells skip the exact same row's energy"
+    );
+
+    // Null end-use power cell: skips that end-use row and degrades reliability
+    // while leaving the premise total intact.
+    let null_end_use_batches = with_float_cell(&batches, &end_use_col, 0, None);
+    let null_end_use = metrics_from_table(
+        &null_end_use_batches,
+        &catalogue,
+        Duration::seconds(900),
+        None,
+    )
+    .expect("null end-use cell degrades instead of failing");
+    assert_eq!(null_end_use.metrics_reliability, Reliability::Degraded);
+    assert_eq!(null_end_use.nan_step_count, 1);
+    assert_eq!(
+        null_end_use.total_energy_kwh.net_energy_kwh.to_bits(),
+        baseline.total_energy_kwh.net_energy_kwh.to_bits(),
+        "null end-use cell does not alter premise net energy"
     );
 }

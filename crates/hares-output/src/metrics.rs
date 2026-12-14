@@ -238,11 +238,12 @@ pub enum SimulationCoverage {
 /// Whether the simulation metrics are fully reliable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Reliability {
-    /// All power timesteps were finite — no accumulators were poisoned.
+    /// All power timesteps were present and finite; no accumulators were
+    /// poisoned or skipped.
     Reliable,
-    /// One or more power timesteps contained non-finite values that were
-    /// skipped; downstream consumers should check `nan_step_count` before
-    /// trusting aggregate totals.
+    /// One or more power timesteps contained missing (null) or non-finite
+    /// values that were skipped; downstream consumers should check
+    /// `nan_step_count` before trusting aggregate totals.
     Degraded,
 }
 
@@ -286,7 +287,8 @@ pub struct SimulationMetrics {
     pub simulation_duration_hours: f64,
     /// Whether the simulation period is a full calendar year.
     pub coverage: SimulationCoverage,
-    /// Number of power-value timesteps skipped due to non-finite (NaN/Inf) values.
+    /// Number of power-value timesteps skipped due to missing (null) or
+    /// non-finite (NaN/Inf) values.
     pub nan_step_count: u64,
     /// Reliability status: `Degraded` if any power timesteps were skipped.
     pub metrics_reliability: Reliability,
@@ -1134,12 +1136,12 @@ impl MetricsCalculator {
     }
 
     /// Validates a checkpoint's metrics section against this calculator
-    /// before any state changes: the input plan resolves the same producer
-    /// slots, the time resolution is this run's, the rolling peak's ring is
-    /// the length this resolution produces with a position and count inside
-    /// it, and both end-use maps carry exactly this run's keys. Any mismatch
-    /// is a typed refusal, so a caller can gate a restore on it and leave
-    /// the calculator untouched.
+    /// before any state changes: the input plan matches this run's resolved
+    /// producer slots and setpoint deadband, the time resolution is this run's,
+    /// the rolling peak's ring is the length this resolution produces with a
+    /// position and count inside it, and both end-use maps carry exactly this
+    /// run's keys. Any mismatch is a typed refusal, so a caller can gate a
+    /// restore on it and leave the calculator untouched.
     ///
     /// # Errors
     ///
@@ -1147,8 +1149,8 @@ impl MetricsCalculator {
     pub fn validate_snapshot(&self, snapshot: &MetricsSnapshot) -> Result<(), MetricsError> {
         if snapshot.plan != self.plan.snapshot() {
             return Err(MetricsError::Snapshot(
-                "the checkpoint's metrics input plan does not resolve the same \
-                 producer slots this run's does"
+                "the checkpoint's metrics input plan does not match this run's \
+                 resolved producer slots or setpoint deadband"
                     .to_string(),
             ));
         }
@@ -1258,18 +1260,19 @@ impl MetricsCalculator {
     }
 
     /// Read the total electric power slot's value from the row view,
-    /// returning `Some` for finite values and `None` for null or non-finite
-    /// (NaN/Inf) values, incrementing [`nan_step_count`](Self::nan_step_count)
-    /// on each non-finite skip. A null cell is a missing reading, not a
-    /// non-finite one, so it does not count as a NaN step.
+    /// returning `Some` for finite values and `None` for missing (null) or
+    /// non-finite (NaN/Inf) values, incrementing
+    /// [`nan_step_count`](Self::nan_step_count) on each skip. Total electric
+    /// power is non-nullable in the catalogue, so an unwritten or null cell
+    /// omits timestep energy and degrades reliability just as a written NaN
+    /// does.
     fn guarded_power_value(&mut self, values: &RowView<'_>) -> Option<f64> {
         match values.slot(self.plan.total_electric_power_slot) {
             SlotValue::Finite(value) => Some(value),
-            SlotValue::NonFinite => {
+            SlotValue::NonFinite | SlotValue::Null => {
                 self.nan_step_count += 1;
                 None
             }
-            SlotValue::Null => None,
         }
     }
 
@@ -1387,8 +1390,7 @@ impl MetricsCalculator {
                         self.peak_by_end_use_w[index] = value_w;
                     }
                 }
-                SlotValue::NonFinite => self.nan_step_count += 1,
-                SlotValue::Null => {}
+                SlotValue::NonFinite | SlotValue::Null => self.nan_step_count += 1,
             }
         }
 
@@ -1734,8 +1736,8 @@ impl MetricsCalculator {
         if nan_step_count > 0 {
             tracing::warn!(
                 nan_step_count,
-                "non-finite power values were detected and skipped during metric accumulation; \
-                 check source simulation output for NaN/Inf telemetry"
+                "missing or non-finite power values were detected and skipped during metric \
+                 accumulation; check source simulation output for null or NaN/Inf telemetry"
             );
         }
 
@@ -3719,6 +3721,93 @@ mod tests {
         assert_eq!(metrics.nan_step_count, 0);
         assert_eq!(metrics.metrics_reliability, Reliability::Reliable);
         assert!(metrics.metrics_reliability.is_reliable());
+    }
+
+    #[test]
+    fn null_total_and_end_use_power_degrade_reliability_while_null_setpoints_stay_reliable() {
+        // Null total-power and null end-use cells skip that step's energy and
+        // degrade reliability, matching a written-NaN power control, while an
+        // unwritten runtime setpoint remains a valid fallback (Reliable).
+        let schema = schema_from_columns(&[
+            TOTAL_ELECTRIC_POWER_KW,
+            "HVAC Heating End Use Electric Power (kW)",
+            INDOOR_TEMPERATURE_C,
+            SCHEDULED_HEATING_SETPOINT_COL,
+            RUNTIME_HEATING_SETPOINT_COL,
+        ]);
+
+        // Unwritten total power degrades reliability.
+        let mut null_total_calc = calc_for(&schema, 3600, &test_config(None));
+        accumulate_row_opt(
+            &mut null_total_calc,
+            &[None, Some(1.0), Some(21.0), Some(21.0), None],
+        )
+        .unwrap();
+        accumulate_row_opt(
+            &mut null_total_calc,
+            &[Some(2.0), Some(1.0), Some(21.0), Some(21.0), None],
+        )
+        .unwrap();
+        let null_total = null_total_calc.finish().unwrap();
+        assert!((null_total.total_energy_kwh.net_energy_kwh - 2.0).abs() < 1e-9);
+        assert!((null_total.simulation_duration_hours - 2.0).abs() < 1e-9);
+        assert_eq!(null_total.nan_step_count, 1);
+        assert_eq!(null_total.metrics_reliability, Reliability::Degraded);
+        assert_eq!(
+            null_total.rows_with_partial_setpoint_data_fraction,
+            Some(0.0)
+        );
+
+        // Written-NaN control on total power matches the null case.
+        let mut nan_total_calc = calc_for(&schema, 3600, &test_config(None));
+        accumulate_row_opt(
+            &mut nan_total_calc,
+            &[Some(f64::NAN), Some(1.0), Some(21.0), Some(21.0), None],
+        )
+        .unwrap();
+        accumulate_row_opt(
+            &mut nan_total_calc,
+            &[Some(2.0), Some(1.0), Some(21.0), Some(21.0), None],
+        )
+        .unwrap();
+        let nan_total = nan_total_calc.finish().unwrap();
+        assert_eq!(
+            null_total.total_energy_kwh.net_energy_kwh.to_bits(),
+            nan_total.total_energy_kwh.net_energy_kwh.to_bits()
+        );
+        assert_eq!(nan_total.nan_step_count, 1);
+        assert_eq!(nan_total.metrics_reliability, Reliability::Degraded);
+
+        // Unwritten end-use power degrades reliability without altering total energy.
+        let mut null_end_use_calc = calc_for(&schema, 3600, &test_config(None));
+        accumulate_row_opt(
+            &mut null_end_use_calc,
+            &[Some(3.0), None, Some(21.0), Some(21.0), None],
+        )
+        .unwrap();
+        accumulate_row_opt(
+            &mut null_end_use_calc,
+            &[Some(3.0), Some(1.5), Some(21.0), Some(21.0), None],
+        )
+        .unwrap();
+        let null_end_use = null_end_use_calc.finish().unwrap();
+        assert!((null_end_use.total_energy_kwh.net_energy_kwh - 6.0).abs() < 1e-9);
+        assert!((null_end_use.total_energy_kwh.per_end_use["hvac_heating"] - 1.5).abs() < 1e-9);
+        assert_eq!(null_end_use.nan_step_count, 1);
+        assert_eq!(null_end_use.metrics_reliability, Reliability::Degraded);
+
+        // Null runtime setpoint with valid power stays Reliable and non-partial.
+        let mut null_sp_calc = calc_for(&schema, 3600, &test_config(None));
+        accumulate_row_opt(
+            &mut null_sp_calc,
+            &[Some(2.0), Some(1.0), Some(21.0), Some(21.0), None],
+        )
+        .unwrap();
+        let null_sp = null_sp_calc.finish().unwrap();
+        assert_eq!(null_sp.nan_step_count, 0);
+        assert_eq!(null_sp.metrics_reliability, Reliability::Reliable);
+        assert_eq!(null_sp.rows_with_partial_setpoint_data_fraction, Some(0.0));
+        assert_eq!(null_sp.comfort_hours, Some(1.0));
     }
 
     // ── Setpoint resolution and partial-data tests ─────────────────────

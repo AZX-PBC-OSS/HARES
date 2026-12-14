@@ -44,7 +44,8 @@ pub struct RunMetrics {
     pub simulation_duration_hours: f64,
     /// Whether the simulation period is a full calendar year.
     pub coverage: SimulationCoverage,
-    /// Number of power-value timesteps skipped due to non-finite (NaN/Inf) values.
+    /// Number of power-value timesteps skipped due to missing (null) or
+    /// non-finite (NaN/Inf) values.
     pub nan_step_count: u64,
     /// Reliability status: `Degraded` if any power timesteps were skipped.
     pub metrics_reliability: Reliability,
