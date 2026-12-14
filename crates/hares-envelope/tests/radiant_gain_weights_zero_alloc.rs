@@ -28,6 +28,7 @@ use hares_envelope::{
     NaturalVentilationConfig, OutputMapping, StateSpaceModel, StateSpaceWiring, ThermalSolver,
     ThermalSolverConfig, WindowSolarProperties,
 };
+use hares_physics::solar::OverhangGeometry;
 use hares_types::alloc_count::{CountingAllocator, thread_allocations};
 use hares_types::{
     DomainSolver, DomainUpdate, EnvironmentState, GridState, PortSlots, SurfaceIrradiance,
@@ -340,6 +341,7 @@ fn window_props(area_m2: f64, shgc: f64, winter_shgc: f64) -> WindowSolarPropert
         glazing_curve: hares_physics::solar::GlazingCurve::from_u_shgc(1.8, shgc),
         tilt_deg: 90.0,
         azimuth_deg: 180.0,
+        overhang: None,
     }
 }
 
@@ -355,7 +357,13 @@ fn make_daytime_solver(env: &EnvironmentState) -> ThermalSolver {
         soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
         indoor_zone_id: ZoneId(1),
         window_properties: HashMap::from([
-            (10, window_props(4.0, 0.4, 0.35)),
+            (
+                10,
+                WindowSolarProperties {
+                    overhang: OverhangGeometry::new(1.5, 0.5, 2.0),
+                    ..window_props(4.0, 0.4, 0.35)
+                },
+            ),
             (20, window_props(3.0, 0.5, 0.45)),
         ]),
         window_zone_ids: HashMap::from([(10, ZoneId(1)), (20, ZoneId(1))]),
@@ -376,6 +384,7 @@ fn make_daytime_solver(env: &EnvironmentState) -> ThermalSolver {
                 boundary_category: Some(BoundaryCategory::Window),
                 u_factor_w_m2_k: 1.8,
                 h_out_w_m2_k: 20.0,
+                sky_dome_factor: 1.0,
             },
             ExteriorSurfaceInfo {
                 surface_id: 11,
@@ -392,6 +401,7 @@ fn make_daytime_solver(env: &EnvironmentState) -> ThermalSolver {
                 boundary_category: Some(BoundaryCategory::Wall),
                 u_factor_w_m2_k: 0.0,
                 h_out_w_m2_k: 0.0,
+                sky_dome_factor: 1.0,
             },
             ExteriorSurfaceInfo {
                 surface_id: 12,
@@ -408,6 +418,7 @@ fn make_daytime_solver(env: &EnvironmentState) -> ThermalSolver {
                 boundary_category: Some(BoundaryCategory::Roof),
                 u_factor_w_m2_k: 0.0,
                 h_out_w_m2_k: 0.0,
+                sky_dome_factor: 1.0,
             },
         ],
         interior_lwr_zones: vec![two_surface_lwr_zone()],

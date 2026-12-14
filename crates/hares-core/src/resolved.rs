@@ -200,6 +200,25 @@ pub struct ResolvedWindow {
     pub area_m2: f64,
     pub u_w_m2k: f64,
     pub shgc: f64,
+    /// The effective geometric overhang the solar, autosizing and exterior
+    /// longwave models applied, or `None` when the window is unshaded. A
+    /// skylight or a non-vertical window is always `None`.
+    pub overhang: Option<ResolvedOverhang>,
+}
+
+/// One window's resolved geometric overhang: the effective geometry the
+/// physics used, in SI units. The sky-dome factor is the window's exact 2D
+/// diffuse view factor the exterior LWR correction scales by.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedOverhang {
+    /// The overhang depth in front of the window, in metres.
+    pub depth_m: f64,
+    /// The overhang underside height above the window head, in metres.
+    pub top_offset_m: f64,
+    /// The vertical window height, in metres.
+    pub height_m: f64,
+    /// The sky-dome diffuse view factor in `(0, 1]`.
+    pub sky_dome_factor: f64,
 }
 
 /// The dwelling's infiltration inputs as the assembly resolved them: the
@@ -456,6 +475,12 @@ pub(crate) fn resolved_envelope(
             area_m2: properties.area_m2,
             u_w_m2k: properties.u_factor_w_m2_k,
             shgc: properties.shgc,
+            overhang: properties.overhang.map(|overhang| ResolvedOverhang {
+                depth_m: overhang.depth_m(),
+                top_offset_m: overhang.top_offset_m(),
+                height_m: overhang.height_m(),
+                sky_dome_factor: overhang.sky_dome_factor(),
+            }),
         });
     }
     Ok(ResolvedEnvelope {

@@ -7,7 +7,7 @@ use std::time::Duration as StdDuration;
 use chrono::Duration;
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDateTime, Timelike};
 use hares_input::forcing::{ForcingKey, ForcingRow, ForcingTable};
-use hares_input::hpxml::building::{BoundaryType, ZoneType};
+use hares_input::hpxml::building::{Boundary, BoundaryType, ZoneType};
 use hares_input::{
     Building, GridServiceConfig, ParsedWeather, ScheduleTimeSeries, ScheduleTimestampOrigin,
     SiteLocation, WeatherAddressing, WeatherInput, WeatherMeta, WeatherTimeSeries,
@@ -19,9 +19,9 @@ use hares_physics::{
     constants::{COOLING_DISABLED_SETPOINT_C, HEATING_DISABLED_SETPOINT_C},
     psychrometrics::{humidity_ratio_from_tdp, moist_air_enthalpy, wet_bulb_from_humidity_ratio},
     solar::{
-        OMNI_AZIMUTH_SAMPLES, PerezStepSky, PrecomputedOrientation, RawPoa, SkyIrradiance,
-        SolarPosition, SolarSiteGeometry, extraterrestrial_irradiance, solar_position,
-        solar_position_precomputed,
+        OMNI_AZIMUTH_SAMPLES, OverhangGeometry, PerezStepSky, PrecomputedOrientation, RawPoa,
+        SkyIrradiance, SolarPosition, SolarSiteGeometry, extraterrestrial_irradiance,
+        solar_position, solar_position_precomputed,
     },
     water_mains::{
         Hemisphere, water_mains_temperature_c, water_mains_temperature_c_with_calibration,
@@ -615,7 +615,52 @@ pub struct SurfaceGeometry {
     /// Solar irradiance is computed via azimuth-sampled Perez averaging
     /// rather than a single-azimuth projection.
     pub omni_directional: bool,
+    /// The geometric overhang shading this surface, or `None` when it carries
+    /// none. Building-derived geometry carries one only for a vertical window;
+    /// opaque surfaces, PV orientations, skylights and non-vertical windows
+    /// receive `None` from the builder.
+    pub overhang: Option<OverhangGeometry>,
 }
+
+/// The tilt tolerance, in degrees, within which a window counts as vertical.
+/// HPXML windows are vertical by construction; a programmatically built
+/// window outside this band is treated as non-vertical and carries no
+/// geometric overhang anywhere.
+const VERTICAL_WINDOW_TILT_TOLERANCE_DEG: f64 = 1e-3;
+
+/// The geometric overhang shading `boundary`, or `None` when it carries none.
+///
+/// Only a vertical [`BoundaryType::Window`] is shaded. A skylight or a
+/// non-vertical window resolves to `None` everywhere (solar projection, the
+/// thermal solver, autosizing, exterior LWR and the resolved model), so a
+/// programmatically attached overhang on either never silently shades as if
+/// it were a vertical window.
+#[must_use]
+pub(crate) fn effective_overhang(
+    building: &Building,
+    boundary: &Boundary,
+) -> Option<OverhangGeometry> {
+    if boundary.boundary_type != BoundaryType::Window {
+        return None;
+    }
+    let tilt_deg = boundary.tilt_deg.unwrap_or(90.0);
+    if (tilt_deg - 90.0).abs() > VERTICAL_WINDOW_TILT_TOLERANCE_DEG {
+        return None;
+    }
+    building
+        .fenestration(&boundary.boundary_type, &boundary.id)
+        .and_then(|window| window.overhang)
+}
+
+/// The exact overhang-dimension bits (depth, top offset, height) that
+/// distinguish one shaded orientation from another. `sky_dome_factor` is a
+/// deterministic function of these three, so it adds nothing to the key.
+type OverhangKey = (u64, u64, u64);
+
+/// The exact bit key deduplicating projection orientations: tilt, azimuth, the
+/// omnidirectional flag, the sample count, and the overhang dimensions (or
+/// `None` for an omnidirectional or unshaded surface).
+type OrientationKey = (u64, u64, bool, usize, Option<OverhangKey>);
 
 /// The compact per-manager solar projection plan.
 ///
@@ -656,7 +701,7 @@ impl SolarProjectionPlan {
         pv_roof_coverage: &std::collections::HashMap<u32, f64>,
     ) -> Self {
         let mut unique_orientations: Vec<PrecomputedOrientation> = Vec::new();
-        let mut orientation_index: std::collections::HashMap<(u64, u64, bool, usize), usize> =
+        let mut orientation_index: std::collections::HashMap<OrientationKey, usize> =
             std::collections::HashMap::new();
         let mut surface_to_orient = Vec::with_capacity(surfaces.len());
         for surface in surfaces {
@@ -666,17 +711,39 @@ impl SolarProjectionPlan {
             } else {
                 surface.azimuth_deg.to_bits()
             };
+            // The overhang dimensions join the key on non-omnidirectional
+            // surfaces so a shaded window and an unshaded wall sharing a tilt
+            // and azimuth never alias, while two windows with identical
+            // `(tilt, azimuth, overhang)` share one zero-allocation
+            // evaluation. `sky_dome_factor` is a deterministic function of the
+            // three bits, so it adds nothing to the key.
+            let overhang_key: Option<OverhangKey> = if surface.omni_directional {
+                None
+            } else {
+                surface.overhang.map(|overhang| {
+                    (
+                        overhang.depth_m().to_bits(),
+                        overhang.top_offset_m().to_bits(),
+                        overhang.height_m().to_bits(),
+                    )
+                })
+            };
             let key = (
                 surface.tilt_deg.to_bits(),
                 azimuth_bits,
                 surface.omni_directional,
                 sample_count,
+                overhang_key,
             );
             let orientation_idx = *orientation_index.entry(key).or_insert_with(|| {
                 let orientation = if surface.omni_directional {
                     PrecomputedOrientation::omnidirectional(surface.tilt_deg, sample_count)
                 } else {
-                    PrecomputedOrientation::single_azimuth(surface.tilt_deg, surface.azimuth_deg)
+                    PrecomputedOrientation::single_azimuth_with_overhang(
+                        surface.tilt_deg,
+                        surface.azimuth_deg,
+                        surface.overhang,
+                    )
                 };
                 unique_orientations.push(orientation);
                 unique_orientations.len() - 1
@@ -1325,6 +1392,7 @@ impl EnvironmentManager {
             tilt_deg: orientation.tilt_deg,
             area_m2: 1.0, // area irrelevant for Perez -- only orientation matters
             omni_directional: false,
+            overhang: None,
         })
     }
 
@@ -2459,6 +2527,7 @@ fn build_surface_geometry(
                 tilt_deg,
                 area_m2: boundary.area_m2,
                 omni_directional,
+                overhang: effective_overhang(building, boundary),
             })
         })
         .collect()
@@ -3707,6 +3776,32 @@ mod tests {
             ventilation_flow_schedule_col: None,
             ventilation_flow_schedule_values: Vec::new(),
         }
+    }
+
+    fn building_with_overhung_window() -> Building {
+        let mut building = building(Some(21.0));
+        let overhang = OverhangGeometry::new(1.5, 0.5, 2.0).expect("valid overhang");
+        building.windows.push(Window {
+            id: "south-window".to_string(),
+            area_m2: 4.0,
+            azimuth_deg: Some(180.0),
+            u_factor_w_m2_k: Some(1.8),
+            shgc: Some(0.4),
+            interior_shading_fraction: 1.0,
+            winter_shading_fraction: 1.0,
+            fraction_operable: 0.67,
+            exterior_shading_summer: 1.0,
+            exterior_shading_winter: 1.0,
+            attached_to_wall_id: Some("south-wall".to_string()),
+            height_m: Some(2.0),
+            overhang: Some(overhang),
+        });
+        let mut boundary = building.boundaries[0].clone();
+        boundary.id = "south-window".to_string();
+        boundary.boundary_type = BoundaryType::Window;
+        boundary.area_m2 = 4.0;
+        building.boundaries.push(boundary);
+        building
     }
 
     fn building_with_missing_attic_volume() -> Building {
@@ -5552,7 +5647,38 @@ mod tests {
             tilt_deg: 30.0,
             area_m2: 1.0,
             omni_directional: false,
+            overhang: None,
         }
+    }
+
+    #[test]
+    fn projection_plan_deduplicates_only_identical_overhang_orientations() {
+        let deep = OverhangGeometry::new(1.5, 0.5, 2.0).expect("valid overhang");
+        let shallow = OverhangGeometry::new(0.6, 0.2, 2.0).expect("valid overhang");
+        let surfaces: Vec<_> = [None, Some(deep), Some(shallow), Some(deep)]
+            .into_iter()
+            .enumerate()
+            .map(|(index, overhang)| SurfaceGeometry {
+                surface_id: index as u32,
+                tilt_deg: 90.0,
+                overhang,
+                ..pv_surface(index as u32)
+            })
+            .collect();
+
+        let plan = SolarProjectionPlan::build(&surfaces, &std::collections::HashMap::new());
+
+        assert_eq!(
+            plan.unique_orientations.len(),
+            3,
+            "unshaded, deep and shallow orientations each evaluate once"
+        );
+        assert_ne!(plan.surface_to_orient[0].1, plan.surface_to_orient[1].1);
+        assert_ne!(plan.surface_to_orient[1].1, plan.surface_to_orient[2].1);
+        assert_eq!(
+            plan.surface_to_orient[1].1, plan.surface_to_orient[3].1,
+            "identical overhang geometry shares one orientation slot"
+        );
     }
 
     fn override_for(env: &EnvironmentManager, skip: u32) -> Vec<Vec<SurfaceIrradiance>> {
@@ -5883,7 +6009,7 @@ mod tests {
         let mut env = EnvironmentManager::new(
             weather_series(),
             schedule_series(),
-            &building(Some(21.0)),
+            &building_with_overhung_window(),
             StdDuration::from_secs(3600),
             start,
             None,

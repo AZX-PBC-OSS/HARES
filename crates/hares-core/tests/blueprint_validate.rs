@@ -19,13 +19,15 @@ static STEP_COUNT_EXCLUSIVITY: Mutex<()> = Mutex::new(());
 
 use chrono::{DateTime, Duration, FixedOffset, TimeZone};
 use hares_core::{
-    DwellingBlueprint, DwellingConfig, DwellingSettings, ResolvedBoundary, ResolvedClock,
-    ResolvedLayer, ResolvedModel,
+    DwellingBlueprint, DwellingBlueprintBuilder, DwellingConfig, DwellingSettings,
+    ResolvedBoundary, ResolvedClock, ResolvedLayer, ResolvedModel,
 };
+use hares_input::Building;
 use hares_input::hpxml::BoundaryType;
 use hares_input::{
-    DefaultsSource, Destination, Frequency, InputSource, ReportSpec, Selection, SimulationConfig,
-    SiteLocationOverride, WeatherInput,
+    DefaultsSource, Destination, Frequency, InputSource, ParsedDefaults, ParsedHpxml, ParsedInputs,
+    ParsedSchedule, ParsedWeather, ReportSpec, Selection, SimulationConfig, SiteLocationOverride,
+    WeatherInput,
 };
 use hares_output::Catalogue;
 
@@ -251,4 +253,270 @@ fn resolved_boundaries_carry_identity_and_layers() {
         assert!(boundary.r_effective_m2k_w.is_finite() && boundary.r_effective_m2k_w > 0.0);
         assert!(boundary.c_j_k.is_finite());
     }
+}
+
+/// Assemble a blueprint from a programmatic mutation of the overhung fixture:
+/// the mutation runs on a clone of the parsed building, and the handles reuse
+/// the fixture's own weather, schedule and defaults. Returns the blueprint and
+/// the boundary index the mutation returned (the surface id the wiring uses).
+fn blueprint_from_mutated_building(
+    mutate: impl FnOnce(&mut Building) -> usize,
+) -> (Arc<DwellingBlueprint>, usize) {
+    let fixture = project_root().join("tests/fixtures/parity/cz4a_ashp_hpwh");
+    let parsed = ParsedHpxml::parse(&InputSource::Path(fixture.join("building.xml")))
+        .expect("the fixture parses");
+    let mut building = (*parsed.building()).clone();
+    let index = mutate(&mut building);
+
+    let weather = Arc::new(
+        ParsedWeather::parse(&WeatherInput::Path(fixture.join("weather.epw")))
+            .expect("the weather parses"),
+    );
+    let schedule = Arc::new(
+        ParsedSchedule::parse(
+            &InputSource::Path(fixture.join("schedule.csv")),
+            Some(weather.meta()),
+        )
+        .expect("the schedule parses"),
+    );
+    let defaults = Arc::new(
+        ParsedDefaults::parse(&DefaultsSource::directory(
+            project_root().join("python/hares/defaults"),
+        ))
+        .expect("the defaults load"),
+    );
+    let inputs = ParsedInputs::from_handles(
+        Arc::new(ParsedHpxml::from_building(building)),
+        Some(schedule),
+        weather,
+        defaults,
+        None,
+    )
+    .expect("the inputs assemble");
+    let blueprint = DwellingBlueprintBuilder::new(
+        inputs,
+        DwellingSettings {
+            sim_config: sim_config(3600, 900),
+            overrides: None,
+            bldg_id: 1,
+            patches: None,
+        },
+    )
+    .expect("the blueprint builds")
+    .freeze()
+    .expect("the blueprint freezes");
+    (blueprint, index)
+}
+
+/// The fixture's Window1 boundary index.
+fn window1_index(building: &Building) -> usize {
+    building
+        .boundaries
+        .iter()
+        .position(|boundary| {
+            boundary.boundary_type == BoundaryType::Window && boundary.id == "Window1"
+        })
+        .expect("the fixture declares the Window1 boundary")
+}
+
+/// The fixture's Window1 record carries an overhang, so the mutation that
+/// drops it is not vacuous.
+fn window1_declares_an_overhang(building: &Building) -> bool {
+    let index = window1_index(building);
+    building
+        .fenestration(
+            &building.boundaries[index].boundary_type,
+            &building.boundaries[index].id,
+        )
+        .and_then(|window| window.overhang)
+        .is_some()
+}
+
+/// A programmatic building can attach an overhang to a non-vertical window.
+/// The effective-overhang filter drops it across the environment, the solver,
+/// the exterior LWR and the resolved read-back, and the assembly warns exactly
+/// once naming the boundary.
+#[test]
+fn a_non_vertical_window_overhang_warns_once_and_resolves_to_none() {
+    let _step_count_exclusive = STEP_COUNT_EXCLUSIVITY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let (blueprint, index) = blueprint_from_mutated_building(|building| {
+        assert!(
+            window1_declares_an_overhang(building),
+            "Window1 must declare an overhang, or the drop is vacuous"
+        );
+        let index = window1_index(building);
+        building.boundaries[index].tilt_deg = Some(45.0);
+        index
+    });
+
+    let dwelling = blueprint.build().expect("the dwelling builds");
+    let model = dwelling.resolved_model();
+    let warnings: Vec<&str> = model
+        .warnings
+        .iter()
+        .filter(|warning| warning.message.contains("non-vertical"))
+        .map(|warning| warning.message.as_str())
+        .collect();
+    assert_eq!(
+        warnings.len(),
+        1,
+        "exactly one non-vertical overhang warning, got {warnings:?}"
+    );
+    assert!(
+        warnings[0].contains("Window1"),
+        "the warning names the boundary: {}",
+        warnings[0]
+    );
+    let window1 = model
+        .windows
+        .iter()
+        .find(|window| window.id == "Window1")
+        .expect("Window1 resolves");
+    assert!(
+        window1.overhang.is_none(),
+        "a non-vertical window must resolve to no effective overhang"
+    );
+
+    let surface_id = u32::try_from(index).expect("the index fits u32");
+    let surface = dwelling
+        .environment
+        .surface_geometry()
+        .iter()
+        .find(|surface| surface.surface_id == surface_id)
+        .expect("Window1 registers an environment surface");
+    assert!(
+        surface.overhang.is_none(),
+        "the environment drops the non-vertical window's overhang"
+    );
+    let config = dwelling.thermal_solver().config();
+    assert!(
+        config
+            .window_properties
+            .get(&surface_id)
+            .expect("Window1 has window properties")
+            .overhang
+            .is_none(),
+        "the solver drops the non-vertical window's overhang"
+    );
+    let exterior = config
+        .exterior_surfaces
+        .iter()
+        .find(|surface| surface.surface_id == surface_id)
+        .expect("Window1 has an exterior surface");
+    assert_eq!(
+        exterior.sky_dome_factor, 1.0,
+        "the exterior LWR correction reads no overhang for a non-vertical window"
+    );
+}
+
+/// A programmatic building can attach an overhang to a skylight. The skylight
+/// is non-vertical, so the filter drops it and the assembly warns exactly once;
+/// an HPXML skylight never reaches this branch (its parser resolves the
+/// overhang to `None` with its own warning), so it cannot double-warn.
+#[test]
+fn a_programmatic_skylight_overhang_warns_once_and_resolves_to_none() {
+    let _step_count_exclusive = STEP_COUNT_EXCLUSIVITY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let (blueprint, _) = blueprint_from_mutated_building(|building| {
+        assert!(
+            window1_declares_an_overhang(building),
+            "Window1 must declare an overhang, or the drop is vacuous"
+        );
+        let record = building
+            .windows
+            .iter()
+            .position(|window| window.id == "Window1")
+            .expect("Window1 has a fenestration record");
+        let window = building.windows.remove(record);
+        building.skylights.push(window);
+        let index = window1_index(building);
+        building.boundaries[index].boundary_type = BoundaryType::Skylight;
+        index
+    });
+
+    let model = blueprint.validate().expect("the blueprint validates");
+    let warnings: Vec<&str> = model
+        .warnings
+        .iter()
+        .filter(|warning| warning.message.contains("Window1"))
+        .map(|warning| warning.message.as_str())
+        .collect();
+    assert_eq!(
+        warnings.len(),
+        1,
+        "exactly one overhang warning for the skylight, got {warnings:?}"
+    );
+    let window1 = model
+        .windows
+        .iter()
+        .find(|window| window.id == "Window1")
+        .expect("the skylight resolves as a window record");
+    assert!(
+        window1.overhang.is_none(),
+        "a skylight must resolve to no effective overhang"
+    );
+}
+
+/// An HPXML skylight's overhang is rejected by the parser, before the
+/// programmatic-boundary scan runs. Assembly forwards that one parse warning
+/// without adding a second warning for the same declaration.
+#[test]
+fn an_hpxml_skylight_overhang_warns_only_during_parsing() {
+    let _step_count_exclusive = STEP_COUNT_EXCLUSIVITY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let path = project_root().join("tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh/building.xml");
+    let xml = std::fs::read_to_string(path)
+        .expect("the fixture reads")
+        .replace(
+            "</Enclosure>",
+            r#"<Skylights>
+  <Skylight>
+    <SystemIdentifier id='SkylightOverhang'/>
+    <AttachedToRoof idref='Roof1'/>
+    <AttachedToFloor idref='Floor1'/>
+    <Area>12.0</Area>
+    <Azimuth>180</Azimuth>
+    <UFactor>0.37</UFactor>
+    <SHGC>0.3</SHGC>
+    <Overhangs>
+      <Depth>2.0</Depth>
+      <DistanceToTopOfWindow>1.0</DistanceToTopOfWindow>
+      <DistanceToBottomOfWindow>5.0</DistanceToBottomOfWindow>
+    </Overhangs>
+  </Skylight>
+</Skylights>
+</Enclosure>"#,
+        );
+    let mut config = cz2a_config(3600, 900, None);
+    config.hpxml = InputSource::Text(xml.into());
+
+    let model = DwellingBlueprint::from_config(config)
+        .expect("the blueprint builds")
+        .validate()
+        .expect("the skylight dwelling validates");
+
+    let warnings: Vec<_> = model
+        .warnings
+        .iter()
+        .filter(|warning| warning.message.contains("SkylightOverhang"))
+        .collect();
+    assert_eq!(
+        warnings.len(),
+        1,
+        "the parser's skylight warning is not repeated by assembly: {warnings:?}"
+    );
+    assert!(warnings[0].message.contains("non-vertical"));
+    assert!(
+        model
+            .windows
+            .iter()
+            .find(|window| window.id == "SkylightOverhang")
+            .expect("the skylight resolves")
+            .overhang
+            .is_none()
+    );
 }

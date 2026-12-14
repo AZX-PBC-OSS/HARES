@@ -19,6 +19,7 @@ use hares_physics::constants::CP_DRY_AIR_J_KG_K;
 use hares_physics::film_coefficients::{SurfaceRoughness, film_resistances};
 use hares_physics::infiltration::{ShieldingClass, TerrainClass};
 use hares_physics::natural_ventilation::{DEFAULT_DISCHARGE_COEFFICIENT, OpeningSpec};
+use hares_physics::solar::OverhangGeometry;
 use hares_types::{EnvironmentState, HaresError, ZoneId};
 
 use serde_json::Value;
@@ -31,6 +32,7 @@ use super::conversions::{
     shielding_to_class, site_type_to_terrain,
 };
 use super::envelope_lut::convert_building_boundaries;
+use crate::environment::effective_overhang;
 use crate::resolved::{AssembledOpening, SideRatioSource, WindowHeightSource};
 
 // ── Intermediate representation ─────────────────────────────────────────────
@@ -57,6 +59,11 @@ struct WindowSolarData {
     transmittance_summer: f64,
     transmittance_winter: f64,
     radiation_frac: f64,
+    /// The effective geometric overhang shading this window, already gated to
+    /// vertical windows. Carried into [`WindowSolarProperties`] for the
+    /// autosizing loops and the resolved read-back, and its sky-dome factor
+    /// into [`ExteriorSurfaceInfo`] for the window exterior LWR correction.
+    overhang: Option<OverhangGeometry>,
 }
 
 struct SolverBoundary {
@@ -405,13 +412,9 @@ fn build_solver_boundaries(
             hares_input::hpxml::BoundaryType::Window | hares_input::hpxml::BoundaryType::Skylight
         );
         let window_solar = if is_exterior && is_fenestration {
-            // Look up the fenestration in both windows and skylights (they share
-            // the same Window struct because both extend HPXML's Window base type).
-            let fen = building
-                .windows
-                .iter()
-                .chain(building.skylights.iter())
-                .find(|w| w.id == boundary.id);
+            // Look up the fenestration by boundary type and id so a cross-type
+            // id collision cannot pair the boundary with the wrong record.
+            let fen = building.fenestration(&boundary.boundary_type, &boundary.id);
             if let Some(win) = fen {
                 let fen_type = match boundary.boundary_type {
                     hares_input::hpxml::BoundaryType::Skylight => "skylight",
@@ -572,6 +575,7 @@ fn build_solver_boundaries(
                     transmittance_summer,
                     transmittance_winter,
                     radiation_frac,
+                    overhang: effective_overhang(building, boundary),
                 })
             } else {
                 None
@@ -1251,6 +1255,11 @@ pub(crate) fn build_default_solvers(
                 n_iter,
                 absorptance: sb.exterior_solar_absorptance,
                 boundary_category: sb.boundary_category,
+                sky_dome_factor: sb
+                    .window_solar
+                    .as_ref()
+                    .and_then(|ws| ws.overhang)
+                    .map_or(1.0, OverhangGeometry::sky_dome_factor),
                 u_factor_w_m2_k: sb
                     .window_solar
                     .as_ref()
@@ -1283,6 +1292,7 @@ pub(crate) fn build_default_solvers(
                         ),
                         tilt_deg: sb.tilt_deg,
                         azimuth_deg: sb.azimuth_deg,
+                        overhang: ws.overhang,
                     },
                 );
                 thermal_cfg
@@ -4450,13 +4460,10 @@ occupancy = 1.0
         );
     }
 
-    /// Skylight solar data is populated in `build_solver_boundaries` when the
-    /// fenestration is found in `building.skylights`.  This is the regression
-    /// test for the finding: the `.chain(building.skylights.iter())` path in the
-    /// `window_solar` lookup must resolve correctly for `BoundaryType::Skylight`,
-    /// matching the same behaviour as `BoundaryType::Window`.  If the lookup
-    /// returned `None` (ID mismatch, missing `skylights` entry, etc.) the
-    /// skylight would silently contribute zero solar gain.
+    /// Skylight solar data comes from `building.skylights`, not from a
+    /// same-ID record in `building.windows`. The colliding window has different
+    /// optics, so an ID-only scan across both collections fails the assertions
+    /// below instead of silently attributing the wrong solar gain.
     #[test]
     fn skylight_window_solar_populated_in_solver_boundaries() {
         use super::{RCContext, WeatherAverages, build_solver_boundaries};
@@ -4471,7 +4478,7 @@ occupancy = 1.0
 
         let skylight_id = "SK1";
 
-        let building = hares_input::Building {
+        let mut building = hares_input::Building {
             site: Site {
                 elevation_m: None,
                 site_type: None,
@@ -4578,6 +4585,13 @@ occupancy = 1.0
             ventilation_flow_schedule_col: None,
             ventilation_flow_schedule_values: Vec::new(),
         };
+
+        building.windows.push(Window {
+            area_m2: 99.0,
+            u_factor_w_m2_k: Some(6.0),
+            shgc: Some(0.9),
+            ..building.skylights[0].clone()
+        });
 
         let (r_glass, r_film_int, r_film_ext) =
             hares_physics::solar::window_u_factor_decomposition(2.0)

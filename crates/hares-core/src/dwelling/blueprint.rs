@@ -16,6 +16,7 @@ use super::solver_builder::{WeatherAverages, compute_weather_averages};
 use crate::clock::DstRule;
 use crate::derive_dwelling_rng_scenario;
 use crate::dwelling::{DwellingConfig, DwellingSettings, WarningLog};
+use crate::environment::effective_overhang;
 use crate::resolved::ResolvedModel;
 
 /// The dwelling's pre-build state, immutable and shared as
@@ -369,6 +370,28 @@ impl DwellingBlueprintBuilder {
         let mut equipment_warnings: Vec<Warning> = building.parse_warnings.clone();
         if let Some(warning) = &inputs.climate_zone_warning {
             equipment_warnings.push(warning.clone());
+        }
+        // A programmatic Building can attach an overhang to a skylight or a
+        // non-vertical window. The effective-overhang filter drops it
+        // everywhere, so warn once per boundary that carries one to keep the
+        // dropped geometry visible. HPXML skylights already resolved their
+        // overhang to `None` with their own parse warning, so this scan never
+        // double-warns them.
+        for boundary in &building.boundaries {
+            let declared = building
+                .fenestration(&boundary.boundary_type, &boundary.id)
+                .and_then(|window| window.overhang);
+            if declared.is_some() && effective_overhang(&building, boundary).is_none() {
+                equipment_warnings.push(Warning::new(
+                    "hpxml",
+                    format!(
+                        "boundary '{}': an overhang is attached to a skylight or a \
+                         non-vertical window; geometric overhang shading applies only to \
+                         vertical windows, so the overhang is ignored",
+                        boundary.id,
+                    ),
+                ));
+            }
         }
         let effective_zone = inputs.effective_climate_zone.clone();
 

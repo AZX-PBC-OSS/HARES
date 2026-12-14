@@ -188,6 +188,20 @@ class ResolvedOpeningDict(TypedDict):
     side_ratio_source: Literal["gross_wall_area", "fallback"]
     discharge_coefficient: float
 
+class ResolvedOverhangDict(TypedDict):
+    """One resolved window's geometric overhang, in SI units.
+
+    Read from ``Dwelling.resolved_model()["windows"][i]["overhang"]``, or
+    ``None`` when the window is unshaded. ``sky_dome_factor`` is the exact 2D
+    diffuse sky-dome view factor in ``(0, 1]`` that the window's exterior
+    longwave correction scales by.
+    """
+
+    depth_m: float
+    top_offset_m: float
+    height_m: float
+    sky_dome_factor: float
+
 class ResolvedNaturalVentilationDict(TypedDict):
     """The resolved AFN natural-ventilation configuration and apertures.
 

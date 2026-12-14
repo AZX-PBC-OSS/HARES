@@ -1285,6 +1285,7 @@ mod tests {
     use chrono::TimeZone;
     use hares_envelope::thermal_solver::SiteLocation;
     use hares_envelope::{OutputMapping, StateSpaceModel, StateSpaceWiring, ThermalSolverConfig};
+    use hares_physics::solar::OverhangGeometry;
     use hares_types::{EnvironmentState, FuelType, GridState, WeatherState, ZoneId, ZoneState};
     use nalgebra::DMatrix;
     use serde_json::{Map, Value};
@@ -2648,6 +2649,7 @@ mod tests {
         env: &EnvironmentState,
         indoor_temp_c: f64,
         azimuth_deg: f64,
+        overhang: Option<OverhangGeometry>,
     ) -> (ThermalSolver, u32) {
         let ua = UA;
         let c = C;
@@ -2690,6 +2692,7 @@ mod tests {
                     glazing_curve: hares_physics::solar::GlazingCurve::from_u_shgc(2.0, 0.5),
                     tilt_deg: 90.0,
                     azimuth_deg,
+                    overhang,
                 },
             )]),
             ..ThermalSolverConfig::new(ZONE)
@@ -2706,7 +2709,7 @@ mod tests {
         // With outdoor at 35 °C and a south-facing window adding solar gain,
         // more cooling capacity is required than the zero-solar case.
         let env = one_zone_env(26.0, 35.0);
-        let (thermal, _win_id) = build_1r1c_solver_with_window(&env, 26.0, 180.0);
+        let (thermal, _win_id) = build_1r1c_solver_with_window(&env, 26.0, 180.0, None);
 
         let zero_solar_capacity = thermal
             .autosize_capacity(ZONE, DEFAULT_COOLING_SETPOINT_C, 35.0)
@@ -2744,6 +2747,44 @@ mod tests {
         );
     }
 
+    /// Both cooling design-day autosizing loops shade their design-day POA
+    /// with the window's effective overhang, so an overhung south window sizes
+    /// a smaller cooling capacity than its unshaded twin on the steady DC-gain
+    /// loop and the hourly design-day loop alike.
+    #[test]
+    fn cooling_autosize_reduces_load_with_an_overhang_on_both_design_day_loops() {
+        let env = one_zone_env(26.0, 35.0);
+        let overhang = OverhangGeometry::new(1.5, 0.5, 2.0).expect("valid overhang");
+        let (unshaded, _) = build_1r1c_solver_with_window(&env, 26.0, 180.0, None);
+        let (shaded, _) = build_1r1c_solver_with_window(&env, 26.0, 180.0, Some(overhang));
+
+        let steady_unshaded = unshaded
+            .autosize_capacity_cooling(ZONE, DEFAULT_COOLING_SETPOINT_C, 35.0, denver_site(), 0.0)
+            .unwrap()
+            .abs();
+        let steady_shaded = shaded
+            .autosize_capacity_cooling(ZONE, DEFAULT_COOLING_SETPOINT_C, 35.0, denver_site(), 0.0)
+            .unwrap()
+            .abs();
+        assert!(
+            steady_shaded < steady_unshaded,
+            "the steady cooling design-day loop must size less with an overhang: \
+             shaded {steady_shaded} W, unshaded {steady_unshaded} W"
+        );
+
+        let hourly_unshaded = unshaded
+            .autosize_design_day_cooling(ZONE, DEFAULT_COOLING_SETPOINT_C, 35.0, denver_site(), 0.0)
+            .unwrap();
+        let hourly_shaded = shaded
+            .autosize_design_day_cooling(ZONE, DEFAULT_COOLING_SETPOINT_C, 35.0, denver_site(), 0.0)
+            .unwrap();
+        assert!(
+            hourly_shaded < hourly_unshaded,
+            "the hourly cooling design-day loop must size less with an overhang: \
+             shaded {hourly_shaded} W, unshaded {hourly_unshaded} W"
+        );
+    }
+
     #[test]
     fn heating_design_day_uses_zero_solar() {
         // Verify that the production heating design-day path uses zero solar
@@ -2752,7 +2793,7 @@ mod tests {
         // within a tolerance that accounts for thermal mass lag across warmup
         // and recording days.
         let env = one_zone_env(18.0, -10.0);
-        let (thermal, _win_id) = build_1r1c_solver_with_window(&env, 18.0, 180.0);
+        let (thermal, _win_id) = build_1r1c_solver_with_window(&env, 18.0, 180.0, None);
 
         let heating_design_day = thermal
             .autosize_design_day_heating(ZONE, DEFAULT_HEATING_SETPOINT_C, -10.0)
@@ -3661,7 +3702,8 @@ mod tests {
         let design_outdoor = 35.0;
 
         let env_west = one_zone_env(target + 2.0, design_outdoor);
-        let (thermal, _win_id) = build_1r1c_solver_with_window(&env_west, target + 2.0, 270.0);
+        let (thermal, _win_id) =
+            build_1r1c_solver_with_window(&env_west, target + 2.0, 270.0, None);
 
         let noon_only = thermal
             .autosize_capacity_cooling(ZONE, target, design_outdoor, denver_site(), 0.0)
@@ -3710,7 +3752,8 @@ mod tests {
         let design_outdoor = 35.0;
 
         let env_south = one_zone_env(target + 2.0, design_outdoor);
-        let (thermal, _win_id) = build_1r1c_solver_with_window(&env_south, target + 2.0, 180.0);
+        let (thermal, _win_id) =
+            build_1r1c_solver_with_window(&env_south, target + 2.0, 180.0, None);
 
         let noon_only = thermal
             .autosize_capacity_cooling(ZONE, target, design_outdoor, denver_site(), 0.0)
@@ -3753,7 +3796,7 @@ mod tests {
         // With non-zero internal gains, the cooling capacity should increase
         // because the HVAC must remove additional heat generated inside the zone.
         let env = one_zone_env(26.0, 35.0);
-        let (thermal, _win_id) = build_1r1c_solver_with_window(&env, 26.0, 180.0);
+        let (thermal, _win_id) = build_1r1c_solver_with_window(&env, 26.0, 180.0, None);
 
         let zero_gains_capacity = thermal
             .autosize_capacity_cooling(ZONE, DEFAULT_COOLING_SETPOINT_C, 35.0, denver_site(), 0.0)

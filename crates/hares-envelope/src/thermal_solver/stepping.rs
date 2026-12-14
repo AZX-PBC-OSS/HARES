@@ -14,7 +14,10 @@
 #[cfg(any(test, debug_assertions))]
 use chrono::Datelike as _;
 use hares_physics::film_coefficients::tarp_h_natural_with_abs_cos;
-use hares_physics::solar::{clear_sky_irradiance, perez_tilted_irradiance, solar_position};
+use hares_physics::solar::{
+    clear_sky_irradiance, perez_tilted_irradiance, perez_tilted_irradiance_with_overhang,
+    solar_position,
+};
 use hares_types::{
     DEFAULT_GROUND_ALBEDO, DomainUpdate, EnvironmentState, HaresError, PortSlots, ZoneId,
 };
@@ -294,7 +297,7 @@ impl ThermalSolver {
                 continue;
             }
 
-            let irr = perez_tilted_irradiance(
+            let irr = perez_tilted_irradiance_with_overhang(
                 *surface_id,
                 hares_physics::solar::SkyIrradiance {
                     ghi: ghi_clear,
@@ -312,6 +315,7 @@ impl ThermalSolver {
                 },
                 DEFAULT_GROUND_ALBEDO,
                 site_elevation_m,
+                win_props.overhang,
             );
 
             // Design-day approximation: total window solar gain = POA × SHGC × area.
@@ -1640,7 +1644,7 @@ impl ThermalSolver {
                             if solar_idx >= n_inputs {
                                 continue;
                             }
-                            let irr = perez_tilted_irradiance(
+                            let irr = perez_tilted_irradiance_with_overhang(
                                 *surface_id,
                                 hares_physics::solar::SkyIrradiance { ghi, dni, dhi },
                                 hares_physics::solar::SunPosition {
@@ -1654,6 +1658,7 @@ impl ThermalSolver {
                                 },
                                 DEFAULT_GROUND_ALBEDO,
                                 site_elevation_m,
+                                win_props.overhang,
                             );
                             let poa_w_m2 = irr.direct_w_m2 + irr.diffuse_w_m2 + irr.reflected_w_m2;
                             u[solar_idx] += poa_w_m2 * win_props.shgc * win_props.area_m2;

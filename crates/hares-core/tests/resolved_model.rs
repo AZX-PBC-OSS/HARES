@@ -15,6 +15,7 @@ use hares_input::{
     DefaultsSource, InputSource, RowSelection, SetpointSource, SimulationConfig,
     SiteLocationOverride, WeatherInput,
 };
+use hares_physics::solar::OverhangGeometry;
 
 #[path = "../../../tests/support/denver_offset.rs"]
 mod denver_offset;
@@ -27,6 +28,17 @@ fn fixture(name: &str) -> PathBuf {
     project_root()
         .join("tests/fixtures/hpxml/ochre_samples")
         .join(name)
+}
+
+/// The overhung parity fixture's own weather and schedule, over the same
+/// settings the base fixture uses: the assembly-time read-back is independent
+/// of the run, so only the HPXML's overhangs matter here.
+fn cz4a_config() -> DwellingConfig {
+    let home = project_root().join("tests/fixtures/parity/cz4a_ashp_hpwh");
+    let mut config = config(&home.join("building.xml"));
+    config.schedule = Some(InputSource::Path(home.join("schedule.csv")));
+    config.weather = WeatherInput::Path(home.join("weather.epw"));
+    config
 }
 
 fn config(hpxml: &Path) -> DwellingConfig {
@@ -2910,5 +2922,88 @@ fn omitted_backup_element_defaults_to_4500_w_and_fires_on_lockout() {
         (peak_element_w - 4500.0).abs() < 1.0,
         "an omitted backup element must default to 4500 W and fire under lockout, peak \
          {peak_element_w} W"
+    );
+}
+
+/// The resolved window read-back carries each window's effective geometric
+/// overhang: the SI geometry and its sky-dome factor on a shaded window, and
+/// `None` on a window with no `<Overhangs>`.
+#[test]
+fn resolved_model_reports_each_windows_geometric_overhang() {
+    let shaded = Dwelling::from_config(cz4a_config()).expect("the overhung dwelling builds");
+    let model = shaded.resolved_model();
+    assert!(
+        !model.windows.is_empty(),
+        "the fixture must declare windows, or the read-back is vacuous"
+    );
+    let mut shaded_windows = 0;
+    for window in &model.windows {
+        let Some(overhang) = window.overhang else {
+            continue;
+        };
+        shaded_windows += 1;
+        assert!(overhang.depth_m > 0.0, "{}: depth is positive", window.id);
+        assert!(overhang.top_offset_m >= 0.0, "{}: top offset", window.id);
+        assert!(overhang.height_m > 0.0, "{}: height is positive", window.id);
+        assert!(
+            overhang.sky_dome_factor > 0.0 && overhang.sky_dome_factor <= 1.0,
+            "{}: sky-dome factor {} is a view factor in (0, 1]",
+            window.id,
+            overhang.sky_dome_factor
+        );
+        let recomputed =
+            OverhangGeometry::new(overhang.depth_m, overhang.top_offset_m, overhang.height_m)
+                .expect("the read-back geometry is valid")
+                .sky_dome_factor();
+        assert_eq!(
+            overhang.sky_dome_factor.to_bits(),
+            recomputed.to_bits(),
+            "{}: the read-back's sky-dome factor must derive from its own geometry",
+            window.id
+        );
+    }
+    assert_eq!(
+        shaded_windows, 6,
+        "the fixture declares six overhung windows"
+    );
+
+    let thermal_config = shaded.thermal_solver().config();
+    let mut shaded_lwr_windows = 0;
+    for (&surface_id, properties) in &thermal_config.window_properties {
+        let exterior = thermal_config
+            .exterior_surfaces
+            .iter()
+            .find(|surface| surface.surface_id == surface_id)
+            .unwrap_or_else(|| panic!("window {surface_id} has an exterior LWR surface"));
+        let expected = properties
+            .overhang
+            .map_or(1.0, OverhangGeometry::sky_dome_factor);
+        assert_eq!(
+            exterior.sky_dome_factor.to_bits(),
+            expected.to_bits(),
+            "window {surface_id}: the real builder wires its overhang into exterior LWR"
+        );
+        if properties.overhang.is_some() {
+            shaded_lwr_windows += 1;
+        }
+    }
+    assert_eq!(
+        shaded_lwr_windows, 6,
+        "the LWR wiring check covers every overhung window"
+    );
+
+    let unshaded =
+        Dwelling::from_config(config(&fixture("base.xml"))).expect("the base dwelling builds");
+    let unshaded_model = unshaded.resolved_model();
+    assert!(
+        !unshaded_model.windows.is_empty(),
+        "the base fixture must declare windows"
+    );
+    assert!(
+        unshaded_model
+            .windows
+            .iter()
+            .all(|window| window.overhang.is_none()),
+        "a window with no <Overhangs> reports no overhang"
     );
 }

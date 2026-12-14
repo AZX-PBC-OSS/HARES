@@ -319,6 +319,17 @@ fn restore_mid_billing_period_then_finish_matches_uninterrupted_run() {
     let (continuous_result, continuous, resumed_result, resumed) =
         continuous_and_resumed(MID_BILLING_CHECKPOINT);
 
+    // The fixture carries geometric overhangs, so the bitwise resume below
+    // covers the shaded solar path rather than an unshaded twin.
+    assert!(
+        continuous
+            .resolved_model()
+            .windows
+            .iter()
+            .any(|window| window.overhang.is_some()),
+        "the resumed fixture must shade at least one window, or the resume is vacuous"
+    );
+
     assert_eq!(
         metrics_digest(&continuous_result),
         metrics_digest(&resumed_result),

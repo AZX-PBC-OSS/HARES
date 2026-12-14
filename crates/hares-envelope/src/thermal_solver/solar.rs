@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 
 use chrono::Datelike;
+#[cfg(any(debug_assertions, feature = "observe_detailed"))]
+use hares_physics::solar::OverhangGeometry;
 use hares_physics::solar::{GlazingCurve, window_iam};
 use hares_types::{EnvironmentState, ZoneId};
 use nalgebra::DVector;
@@ -158,6 +160,14 @@ impl ThermalSolver {
                     } else {
                         win.shgc_summer
                     },
+                    f_beam: win.overhang.map_or(1.0, |overhang| {
+                        overhang.beam_sunlit_fraction(
+                            env.weather.solar_altitude_deg,
+                            win.azimuth_deg,
+                            env.weather.solar_azimuth_deg,
+                        )
+                    }),
+                    f_sky_dome: win.overhang.map_or(1.0, OverhangGeometry::sky_dome_factor),
                 });
         }
         super::config::WindowSolarTotals {
@@ -328,6 +338,14 @@ pub(super) struct ResolvedSolarWindow {
     shgc_summer: f64,
     #[cfg(any(debug_assertions, feature = "observe_detailed"))]
     shgc_winter: f64,
+    /// Surface azimuth [°] clockwise from north, retained for the diagnostic's
+    /// declared beam sunlit fraction.
+    #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+    azimuth_deg: f64,
+    /// The effective geometric overhang, retained for the diagnostic's declared
+    /// beam and sky-dome factors.
+    #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+    overhang: Option<OverhangGeometry>,
     glazing_curve: GlazingCurve,
 }
 
@@ -707,6 +725,10 @@ impl ThermalSolver {
             shgc_summer: win.shgc,
             #[cfg(any(debug_assertions, feature = "observe_detailed"))]
             shgc_winter: win.winter_shgc,
+            #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+            azimuth_deg: win.azimuth_deg,
+            #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+            overhang: win.overhang,
             glazing_curve: win.glazing_curve,
         })
     }
@@ -2110,6 +2132,7 @@ mod tests {
             glazing_curve: hares_physics::solar::GlazingCurve::from_u_shgc(1.8, shgc),
             tilt_deg: 90.0,
             azimuth_deg: 180.0,
+            overhang: None,
         }
     }
 }

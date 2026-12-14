@@ -24,20 +24,24 @@ use super::ThermalSolver;
 const SKIN_LAG_WARN_THRESHOLD_K: f64 = 1.0;
 
 /// Solver-owned, construction-time preparation of one exterior surface's
-/// longwave view factors. The view factors depend only on the surface tilt;
-/// `irr_slot` is refreshed with the solar slot map by
+/// longwave view factors. Surface tilt and any window overhang fix these at
+/// construction; `irr_slot` is refreshed with the solar slot map by
 /// [`super::ThermalSolver::resolve_solar_windows`].
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PreparedExteriorSurface {
     /// Unshaded sky view factor from tilt, consumed by the iterative exterior
-    /// longwave full-flux diagnostic and retained for future overhang work.
+    /// longwave full-flux diagnostic. The window sky correction folds the
+    /// overhang's sky-dome factor into `window_sky_coeff` instead, so this stays
+    /// the tilt-only factor.
     f_sky: f64,
     beta: f64,
     /// `β · F_sky`, the air/sky blend weight.
     beta_f_sky: f64,
     /// `ε · σ · A` for the opaque LWR branches.
     e_factor: f64,
-    /// `ε · σ · β · F_sky` for the window sky-correction branch.
+    /// `ε · σ · β · (F_sky · sky_dome_factor)` for the window sky-correction
+    /// branch: the overhang shrinks the sky dome the window sees, leaving the
+    /// opaque branches' `f_sky`, `beta` and `beta_f_sky` untouched.
     window_sky_coeff: f64,
     /// Pre-resolved irradiance slot for the iterative branch; `None` when the
     /// weather vector has no entry for this surface.
@@ -51,12 +55,13 @@ impl PreparedExteriorSurface {
     pub(super) fn new(info: &super::config::ExteriorSurfaceInfo, is_window: bool) -> Self {
         let f_sky = sky_view_factor(info.tilt_deg);
         let beta = beta_factor(info.tilt_deg);
+        let f_sky_window = f_sky * info.sky_dome_factor;
         Self {
             f_sky,
             beta,
             beta_f_sky: beta * f_sky,
             e_factor: info.emissivity * STEFAN_BOLTZMANN * info.area_m2,
-            window_sky_coeff: info.emissivity * STEFAN_BOLTZMANN * beta * f_sky,
+            window_sky_coeff: info.emissivity * STEFAN_BOLTZMANN * beta * f_sky_window,
             irr_slot: None,
             is_window,
         }
@@ -1081,12 +1086,129 @@ mod tests {
                 boundary_category: Some(BoundaryCategory::Window),
                 u_factor_w_m2_k: 3.0,
                 h_out_w_m2_k,
+                sky_dome_factor: 1.0,
             }],
             ..ThermalSolverConfig::new(ZoneId(1))
         };
 
         crate::thermal_solver::ThermalSolver::new(model, wiring, window_config, 60.0, env, 22.0)
             .unwrap()
+    }
+
+    /// Build a one-zone solver carrying both a window and an opaque wall on
+    /// the exterior LWR path, so one call exercises the window sky correction
+    /// and the opaque coupling. The caller picks both surfaces'
+    /// `sky_dome_factor`.
+    fn mixed_lwr_solver(
+        sky_dome_factor: f64,
+        env: &EnvironmentState,
+    ) -> crate::thermal_solver::ThermalSolver {
+        use std::collections::HashMap;
+
+        use crate::state_space::{OutputMapping, StateSpaceModel};
+        use crate::thermal_solver::{
+            BoundaryCategory, ExteriorSurfaceInfo, StateSpaceWiring, ThermalSolverConfig,
+        };
+        use hares_types::ZoneId;
+        use nalgebra::DMatrix;
+
+        let r = 2.0;
+        let c = 50_000.0;
+        let a_c = DMatrix::from_row_slice(1, 1, &[-1.0 / (r * c)]);
+        let b_c = DMatrix::from_row_slice(1, 3, &[1.0 / (r * c), 1.0 / c, 1.0 / c]);
+        let mapping = OutputMapping {
+            output_count: 1,
+            node_to_output: vec![(0, 0, 1.0)],
+            input_to_output: vec![],
+        };
+        let model = StateSpaceModel::from_continuous(&a_c, &b_c, 60.0, &mapping).unwrap();
+
+        let wiring = StateSpaceWiring {
+            zone_state_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_output_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
+            outdoor_temp_input_indices: vec![0],
+            ..Default::default()
+        };
+
+        let config = ThermalSolverConfig {
+            indoor_zone_id: ZoneId(1),
+            window_zone_ids: HashMap::from([(100, ZoneId(1))]),
+            exterior_surfaces: vec![
+                ExteriorSurfaceInfo {
+                    surface_id: 100,
+                    state_index: 0,
+                    input_index: 1,
+                    area_m2: 12.0,
+                    emissivity: 0.84,
+                    tilt_deg: 90.0,
+                    azimuth_deg: 180.0,
+                    rad_frac: 0.0,
+                    rad_res_k_w: 0.0,
+                    n_iter: 1,
+                    absorptance: 0.0,
+                    boundary_category: Some(BoundaryCategory::Window),
+                    u_factor_w_m2_k: 3.0,
+                    h_out_w_m2_k: 25.0,
+                    sky_dome_factor,
+                },
+                ExteriorSurfaceInfo {
+                    surface_id: 200,
+                    state_index: 0,
+                    input_index: 2,
+                    area_m2: 20.0,
+                    emissivity: 0.9,
+                    tilt_deg: 90.0,
+                    azimuth_deg: 180.0,
+                    rad_frac: 0.0,
+                    rad_res_k_w: 0.0,
+                    n_iter: 1,
+                    absorptance: 0.0,
+                    boundary_category: Some(BoundaryCategory::Wall),
+                    u_factor_w_m2_k: 0.0,
+                    h_out_w_m2_k: 0.0,
+                    sky_dome_factor,
+                },
+            ],
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+
+        crate::thermal_solver::ThermalSolver::new(model, wiring, config, 60.0, env, 22.0).unwrap()
+    }
+
+    /// A geometric overhang shrinks the sky dome a window sees, so the
+    /// window's exterior LWR correction scales by exactly its sky-dome factor
+    /// while the opaque surface's LWR exchange is bit-for-bit unchanged.
+    #[test]
+    fn window_exterior_lwr_scales_by_sky_dome_factor_and_leaves_opaque_unchanged() {
+        let env = window_lwr_env();
+        let mut unshaded = mixed_lwr_solver(1.0, &env);
+        let mut shaded = mixed_lwr_solver(0.5, &env);
+        let mut u_unshaded = DVector::zeros(unshaded.model.input_dim());
+        let mut u_shaded = DVector::zeros(shaded.model.input_dim());
+        unshaded
+            .apply_exterior_longwave_inputs_iterative(&mut u_unshaded, &env)
+            .unwrap();
+        shaded
+            .apply_exterior_longwave_inputs_iterative(&mut u_shaded, &env)
+            .unwrap();
+
+        let window_unshaded = u_unshaded[1];
+        let window_shaded = u_shaded[1];
+        assert!(
+            window_unshaded.abs() > 1.0,
+            "the clear-night window correction must be nonzero, or the scaling is vacuous"
+        );
+        assert!(
+            (window_shaded / window_unshaded - 0.5).abs() < 1e-12,
+            "the window LWR correction must scale by the sky-dome factor: \
+             unshaded {window_unshaded}, shaded {window_shaded}"
+        );
+        assert_eq!(
+            unshaded.opaque_exterior_lwr_w.to_bits(),
+            shaded.opaque_exterior_lwr_w.to_bits(),
+            "an overhang on a window must not change the opaque surface's LWR exchange"
+        );
     }
 
     /// Build an `EnvironmentState` for clear-winter-night window LWR testing.
@@ -1286,6 +1408,7 @@ mod tests {
                 boundary_category: Some(BoundaryCategory::Wall),
                 u_factor_w_m2_k: 0.0,
                 h_out_w_m2_k: 0.0,
+                sky_dome_factor: 1.0,
             }],
             ..ThermalSolverConfig::new(ZoneId(1))
         };
@@ -1571,6 +1694,7 @@ mod tests {
                 boundary_category: Some(BoundaryCategory::Wall),
                 u_factor_w_m2_k: 0.0,
                 h_out_w_m2_k: 5.0,
+                sky_dome_factor: 1.0,
             }],
             ..ThermalSolverConfig::new(ZoneId(1))
         };
@@ -1813,6 +1937,7 @@ mod tests {
                 boundary_category: Some(BoundaryCategory::Roof),
                 u_factor_w_m2_k: 0.0,
                 h_out_w_m2_k: 1.0 / r_film,
+                sky_dome_factor: 1.0,
             }],
             ..ThermalSolverConfig::new(ZoneId(1))
         };
@@ -2331,6 +2456,7 @@ mod tests {
             boundary_category: Some(BoundaryCategory::Wall),
             u_factor_w_m2_k: 0.0,
             h_out_w_m2_k: 33.0,
+            sky_dome_factor: 1.0,
         };
 
         let a_c = DMatrix::from_row_slice(1, 1, &[-1e-4]);
@@ -2389,6 +2515,7 @@ mod tests {
                 boundary_category: Some(BoundaryCategory::Wall),
                 u_factor_w_m2_k: 0.0,
                 h_out_w_m2_k: 5.0,
+                sky_dome_factor: 1.0,
             };
             let prep = PreparedExteriorSurface::new(&info, false);
             let f_sky = sky_view_factor(tilt_deg);
