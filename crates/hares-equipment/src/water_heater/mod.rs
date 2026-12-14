@@ -597,11 +597,13 @@ pub(super) fn parse_usize(raw: Option<f64>) -> Option<usize> {
     Some(value as usize)
 }
 
-/// The uncapped OpenStudio-HPXML `apply_tank_jacket` side-wall subtraction,
-/// the independent reference the storage water heaters' jacket tests compare
-/// against for a tank whose pre-jacket side-wall conductance stays below its
-/// area-weighted share of the base UA:
+/// The uncapped OpenStudio-HPXML `apply_tank_jacket` side-wall subtraction:
 /// `UA_adj = UA_base - (R_jacket / (R_pre + R_jacket)) * (A_side / R_pre)`.
+///
+/// Shared formula helper used by the storage water heaters' uncapped jacket
+/// tests alongside externally reproduced numeric pins for tanks whose
+/// pre-jacket side-wall conductance stays below its area-weighted share of the
+/// base UA.
 #[cfg(test)]
 pub(super) fn openstudio_uncapped_side_wall_ua(
     ua_base: f64,
@@ -911,23 +913,106 @@ mod tests {
         let cap_area_m2 = std::f64::consts::PI * radius_m * radius_m;
         let side_area_m2 = std::f64::consts::PI * diameter_m * height_m;
         let total_area_m2 = side_area_m2 + 2.0 * cap_area_m2;
+        let capped_formula = |ua_base: f64| {
+            let r_eff_tank = total_area_m2 / ua_base;
+            ua_base * (2.0 * cap_area_m2 / total_area_m2) + side_area_m2 / (r_eff_tank + jacket_r)
+        };
 
         for factory in [
             FactorySkinInsulation::Standard,
             FactorySkinInsulation::ThinFuel,
         ] {
             let r_pre = factory.pre_skin_r_m2_k_w();
-            let ua_base = total_area_m2 / r_pre;
-            let adjusted =
-                apply_jacket_r_value(ua_base, height_m, diameter_m, Some(jacket_r), factory)
+            let boundary = total_area_m2 / r_pre;
+            let below_step = boundary * (1.0 - 1.0e-6);
+            let below_ulp = boundary.next_down();
+            let above_ulp = boundary.next_up();
+            let above_step = boundary * (1.0 + 1.0e-6);
+
+            let adjusted_below_step =
+                apply_jacket_r_value(below_step, height_m, diameter_m, Some(jacket_r), factory)
+                    .expect("a small step below the cap transition is valid");
+            let adjusted_below_ulp =
+                apply_jacket_r_value(below_ulp, height_m, diameter_m, Some(jacket_r), factory)
+                    .expect("one ULP below the cap transition is valid");
+            let adjusted_at_boundary =
+                apply_jacket_r_value(boundary, height_m, diameter_m, Some(jacket_r), factory)
                     .expect("the cap transition is a valid jacket adjustment");
-            let oracle =
-                openstudio_uncapped_side_wall_ua(ua_base, height_m, diameter_m, jacket_r, r_pre);
-            let ulp_difference = adjusted.to_bits().abs_diff(oracle.to_bits());
+            let adjusted_above_ulp =
+                apply_jacket_r_value(above_ulp, height_m, diameter_m, Some(jacket_r), factory)
+                    .expect("one ULP above the cap transition is valid");
+            let adjusted_above_step =
+                apply_jacket_r_value(above_step, height_m, diameter_m, Some(jacket_r), factory)
+                    .expect("a small step above the cap transition is valid");
+
+            // Below the boundary the capped branch runs and stays strictly
+            // above the uncapped subtraction.
+            let expected_below_step = capped_formula(below_step);
+            let uncapped_below_step =
+                openstudio_uncapped_side_wall_ua(below_step, height_m, diameter_m, jacket_r, r_pre);
             assert!(
-                ulp_difference <= 1,
-                "the {factory:?} cap transition must match OpenStudio within one ULP: \
-                 adjusted={adjusted}, oracle={oracle}, difference={ulp_difference} ULP"
+                (adjusted_below_step - expected_below_step).abs() <= 1e-12,
+                "the {factory:?} capped branch below the transition must match {expected_below_step}, \
+                 got {adjusted_below_step}"
+            );
+            assert!(
+                adjusted_below_step > uncapped_below_step + 1e-8,
+                "below the {factory:?} boundary the capped branch ({adjusted_below_step}) must \
+                 separate from the uncapped subtraction ({uncapped_below_step})"
+            );
+
+            let expected_below_ulp = capped_formula(below_ulp);
+            assert!(
+                adjusted_below_ulp
+                    .to_bits()
+                    .abs_diff(expected_below_ulp.to_bits())
+                    <= 4,
+                "one ULP below the {factory:?} boundary must match the capped formula within 4 ULP: \
+                 adjusted={adjusted_below_ulp}, expected={expected_below_ulp}"
+            );
+
+            // At and above the boundary the uncapped branch matches the
+            // OpenStudio-HPXML formula within 1 ULP.
+            for (label, ua_base, adjusted) in [
+                ("at boundary", boundary, adjusted_at_boundary),
+                ("one ULP above", above_ulp, adjusted_above_ulp),
+                ("step above", above_step, adjusted_above_step),
+            ] {
+                let oracle = openstudio_uncapped_side_wall_ua(
+                    ua_base, height_m, diameter_m, jacket_r, r_pre,
+                );
+                let ulp_difference = adjusted.to_bits().abs_diff(oracle.to_bits());
+                assert!(
+                    ulp_difference <= 1,
+                    "the {factory:?} {label} must match OpenStudio within one ULP: \
+                     adjusted={adjusted}, oracle={oracle}, difference={ulp_difference} ULP"
+                );
+            }
+
+            // Monotonicity across the transition (both branches increase with
+            // ua_base) and tight ULP continuity across the 1-ULP branch switch,
+            // where the capped parallel-sum form and the OpenStudio-HPXML
+            // subtraction form may differ by rounding at the last bit.
+            assert!(
+                adjusted_below_step < adjusted_below_ulp
+                    && adjusted_below_step < adjusted_at_boundary
+                    && adjusted_at_boundary <= adjusted_above_ulp
+                    && adjusted_above_ulp < adjusted_above_step,
+                "the {factory:?} cap transition must be monotone across the boundary: \
+                 below_step={adjusted_below_step}, below_ulp={adjusted_below_ulp}, \
+                 at_boundary={adjusted_at_boundary}, above_ulp={adjusted_above_ulp}, \
+                 above_step={adjusted_above_step}"
+            );
+            let across_below_ulp = adjusted_at_boundary
+                .to_bits()
+                .abs_diff(adjusted_below_ulp.to_bits());
+            let across_above_ulp = adjusted_above_ulp
+                .to_bits()
+                .abs_diff(adjusted_at_boundary.to_bits());
+            assert!(
+                across_below_ulp <= 2 && across_above_ulp <= 2,
+                "the {factory:?} cap transition must be continuous within 2 ULP: \
+                 below_to_boundary={across_below_ulp} ULP, boundary_to_above={across_above_ulp} ULP"
             );
         }
     }

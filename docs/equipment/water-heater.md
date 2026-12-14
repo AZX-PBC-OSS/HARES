@@ -107,9 +107,12 @@ Each water heater type carries its own checkpoint version, and
 ### Setpoint Ramp
 
 `max_setpoint_ramp_rate_c_per_min` bounds how fast the tank setpoint follows
-a commanded change. `update_control` is a repeatable, non-mutating preview of
-the ramped setpoint, so the thermal pipeline's two `update_control` passes per
-step do not advance it; `step` commits exactly one `rate * dt` step. A
+a commanded change. `update_control` previews the ramped setpoint without
+mutating `setpoint_c` and, when a ramp rate is configured, restores the
+element-on flags after evaluation so the thermal pipeline's two
+`update_control` passes per step neither advance the setpoint nor alter prior
+hysteresis state (with no ramp rate configured, `update_control` still updates
+the element flags in place); `step` commits exactly one `rate * dt` step. A
 `ThermalSetpoint` (and `thermal_release()`) moves the target immediately and
 the setpoint ramps toward it, while demand-response setbacks and
 `UnavailablePeriods` freeze protection act on the effective setpoint and

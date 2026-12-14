@@ -3462,19 +3462,24 @@ onto `self.setpoint_c`. The dwelling thermal pipeline runs `update_control`
 at Step 1c (before actor decisions) and again at Step 2a (after control
 dispatch), and `ResistanceWH::step` ran it a third time, so every ramped
 `Dwelling::step` advanced the setpoint by `3 * max_rate * dt` instead of
-`1 * max_rate * dt`. `update_control` is now a repeatable, non-mutating
-preview: it evaluates the safety cutout, DR/override/duty gate, grid-outage
-gate, thermostat hysteresis, and element-priority dispatch against
-`ramped_setpoint_c(env.time_step_secs())` and leaves `self.setpoint_c` (and
-therefore `resolved_parameters()["setpoint_c"]`) untouched. `step` owns the
-single commit, computing `step_sp = ramped_setpoint_c(dt.as_secs_f64())`
-once, assigning `self.setpoint_c = step_sp`, and evaluating the same
-`evaluate_control(env, step_sp)` the preview used. Because both paths read
-one committed base setpoint, repeated `update_control` calls are idempotent,
-a ramp that crosses the thermostat deadband previews the same mode the step
-commits, a mid-ramp tank that overshot the prior setpoint keeps its element
-on, and a target reversal between two passes ramps from the committed
-setpoint rather than from a preview that was never committed.
+`1 * max_rate * dt`. `update_control` now previews against
+`ramped_setpoint_c(env.time_step_secs())` without mutating `self.setpoint_c`
+(or `resolved_parameters()["setpoint_c"]`): it evaluates the safety cutout,
+DR/override/duty gate, grid-outage gate, thermostat hysteresis, and
+element-priority dispatch, and when a ramp rate is configured it also restores
+`upper_element_on` and `lower_element_on` after the preview so an uncommitted
+pass does not alter prior hysteresis state (when no ramp rate is configured,
+`update_control` still updates the element flags in place to preserve the
+existing no-ramp path). `step` owns the single commit, computing
+`step_sp = ramped_setpoint_c(dt.as_secs_f64())` once, assigning
+`self.setpoint_c = step_sp`, and evaluating the same
+`evaluate_control(env, step_sp)` the preview used. Because both paths read one
+committed base setpoint and ramped previews preserve the element flags,
+repeated `update_control` calls under a ramp are idempotent, a ramp that
+crosses the thermostat deadband previews the same mode the step commits, a
+mid-ramp tank that overshot the prior setpoint keeps its element on, and a
+target reversal between two passes ramps from the committed setpoint rather
+than from a preview that was never committed.
 
 The demand-response setback and the `UnavailablePeriods` 2 C freeze
 protection ride on the effective setpoint, so they continue to bypass the

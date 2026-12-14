@@ -3019,6 +3019,108 @@ mod tests {
         );
     }
 
+    /// Under a configured setpoint ramp, early returns during `update_control`
+    /// previews (high-limit safety cutout and grid outage) must not leak
+    /// cleared element flags or an advanced setpoint into the committed
+    /// `step()`.
+    #[test]
+    fn ramp_preview_cutout_and_outage_do_not_leak_into_committed_step() {
+        // Place the tank strictly inside the ramped hysteresis band (49..54 C)
+        // with the upper element already firing from the prior step: if a
+        // preview clears `upper_element_on` without restoring it, the later
+        // energized normal pass will fall below the off-to-on threshold (49 C)
+        // and shut off instead of continuing to heat.
+        let build_firing_ramped_wh = || {
+            let mut typed = typed_config();
+            typed.setpoint_c = Some(52.0);
+            typed.deadband_c = Some(5.0);
+            typed.max_tank_temp_c = Some(60.0);
+            typed.initial_tank_temp_c = Some(50.0);
+            typed.max_setpoint_ramp_rate_c_per_min = Some(2.0);
+            let cfg = config_from_typed(typed);
+            let mut eq = ResistanceWH::new(cfg.clone());
+            eq.init(&cfg, &env(21.0)).unwrap();
+            eq.upper_element_on = true;
+            eq.apply_signal(&ControlSignal::ThermalSetpoint {
+                heating_setpoint_c: Some(60.0),
+                cooling_setpoint_c: None,
+                deadband_c: None,
+            })
+            .unwrap();
+            eq
+        };
+
+        let normal_env = env(21.0);
+
+        // Case 1: high-limit safety cutout tripped during a preview pass.
+        let mut eq_cutout = build_firing_ramped_wh();
+        eq_cutout.set_max_tank_temp_c(45.0);
+        assert_eq!(
+            eq_cutout.update_control(&normal_env),
+            hares_types::OperatingMode::Off,
+            "the 50 C tank exceeds the 45 C high-limit cutout during preview"
+        );
+        assert_eq!(resolved_setpoint_c(&eq_cutout), 52.0);
+        assert!(
+            eq_cutout.upper_element_on,
+            "a cutout preview must restore the prior element hysteresis flag"
+        );
+
+        eq_cutout.set_max_tank_temp_c(60.0);
+        assert_eq!(
+            eq_cutout.update_control(&normal_env),
+            hares_types::OperatingMode::Heating,
+            "once the cutout clears, the restored hysteresis keeps the element on"
+        );
+        let mut p = ports();
+        eq_cutout
+            .step(&normal_env, Duration::from_secs(60), &mut p)
+            .unwrap();
+        assert_eq!(resolved_setpoint_c(&eq_cutout), 54.0);
+        assert!(
+            eq_cutout
+                .telemetry()
+                .get(tk::ELECTRIC_POWER_W)
+                .unwrap_or(0.0)
+                > 0.0,
+            "the committed step must keep heating after a transient cutout preview"
+        );
+
+        // Case 2: grid outage during a preview pass.
+        let mut eq_outage = build_firing_ramped_wh();
+        let mut outage_env = env(21.0);
+        outage_env.grid.voltage_pu = 0.0;
+        assert_eq!(
+            eq_outage.update_control(&outage_env),
+            hares_types::OperatingMode::Off,
+            "a de-energized bus forces Off during preview"
+        );
+        assert_eq!(resolved_setpoint_c(&eq_outage), 52.0);
+        assert!(
+            eq_outage.upper_element_on,
+            "an outage preview must restore the prior element hysteresis flag"
+        );
+
+        assert_eq!(
+            eq_outage.update_control(&normal_env),
+            hares_types::OperatingMode::Heating,
+            "once power is present, the restored hysteresis keeps the element on"
+        );
+        let mut p = ports();
+        eq_outage
+            .step(&normal_env, Duration::from_secs(60), &mut p)
+            .unwrap();
+        assert_eq!(resolved_setpoint_c(&eq_outage), 54.0);
+        assert!(
+            eq_outage
+                .telemetry()
+                .get(tk::ELECTRIC_POWER_W)
+                .unwrap_or(0.0)
+                > 0.0,
+            "the committed step must keep heating after a transient outage preview"
+        );
+    }
+
     #[test]
     fn element_kw_present_and_equals_electric_kw_when_heating() {
         let mut eq = ResistanceWH::new(config());
