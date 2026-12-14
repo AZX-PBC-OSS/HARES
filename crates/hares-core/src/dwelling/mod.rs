@@ -762,19 +762,16 @@ fn object_path_names_attachment(object: &Map<String, Value>, path: &[&str]) -> b
 /// explicit `null` merges to `None`, indistinguishable from an absent key.
 fn override_sets_attached_boundary_id(
     overrides: &Value,
-    name: &str,
+    spec: &hares_input::EquipmentSpec,
     path: &[&str],
 ) -> Result<bool> {
     let Value::Object(root) = overrides else {
         return Ok(false);
     };
-    let layers = hares_input::hpxml::override_layers(root, name)?;
+    let layers = hares_input::hpxml::override_layers_for_spec(root, spec)?;
     Ok(layers
-        .wildcard
-        .is_some_and(|(_, layer)| object_path_names_attachment(layer, path))
-        || layers
-            .own
-            .is_some_and(|layer| object_path_names_attachment(layer, path)))
+        .all_ascending()
+        .any(|(_, layer)| object_path_names_attachment(layer, path)))
 }
 
 /// Whether the spec's typed overrides name the owner's
@@ -941,7 +938,7 @@ fn attach_pv_to_roofs(
         // warn that no roof matched.
         if owner.attached_boundary_id().is_some()
             || typed_overrides_name_attachment(spec, path)
-            || override_sets_attached_boundary_id(overrides, &spec.name, path)?
+            || override_sets_attached_boundary_id(overrides, spec, path)?
         {
             continue;
         }
@@ -2782,19 +2779,17 @@ fn assemble_from_blueprint_with_seed(
             bp.building.foundation_name.as_deref(),
         )?;
     }
+    // Equipment names whose loads are handled outside the registry (e.g. directly in the
+    // simulation loop) -- silently skip them rather than emitting a warning. One
+    // declaration serves both the override-key validation and the construction loop.
+    const HANDLED_OUTSIDE_REGISTRY: &[&str] = &["Occupancy"];
+
     // Loud override validation at the assembly boundary where the
     // population is known: an overrides key that matches no equipment name
     // (e.g. an HPXML SystemIdentifier) was previously a silent no-op. Runs
     // before any equipment is constructed so the build fails before
     // side effects, not partway through the population.
-    {
-        let overridable: Vec<&str> = equipment_specs
-            .iter()
-            .map(|s| s.name.as_str())
-            .filter(|n| !HANDLED_OUTSIDE_REGISTRY.contains(n))
-            .collect();
-        validate_equipment_override_keys(&override_root, &overridable, HANDLED_OUTSIDE_REGISTRY)?;
-    }
+    validate_equipment_override_keys(&override_root, &equipment_specs, HANDLED_OUTSIDE_REGISTRY)?;
 
     // Read number_of_occupants from the Occupancy spec to scale the raw
     // schedule fraction (0–1) into a person count for internal heat gains.
@@ -2957,10 +2952,6 @@ fn assemble_from_blueprint_with_seed(
     // parse, so the population is not final until here.
     hares_input::hpxml::equipment::assign_equipment_ids(&mut equipment_specs);
 
-    // Equipment names whose loads are handled outside the registry (e.g. directly in the
-    // simulation loop) -- silently skip them rather than emitting a warning.
-    const HANDLED_OUTSIDE_REGISTRY: &[&str] = &["Occupancy"];
-
     let mut setpoints_reconciled_by_equipment: HashMap<
         String,
         Option<Vec<SetpointReconciliation>>,
@@ -3011,7 +3002,7 @@ fn assemble_from_blueprint_with_seed(
             &merged_cfg,
             autosize,
         )? {
-            let display = spec.instance_name.as_deref().unwrap_or(&spec.name);
+            let display = spec.effective_instance_name();
             hvac_stage_tables.insert(display.to_string(), table);
         }
         // The dwelling identity the schedule-source key derivations key
@@ -3178,14 +3169,14 @@ fn assemble_from_blueprint_with_seed(
         let mut spec_setpoints: HashMap<&str, (Option<SetpointSource>, Option<SetpointSource>)> =
             HashMap::with_capacity(equipment_specs.len());
         for spec in &equipment_specs {
-            let display = spec.instance_name.as_deref().unwrap_or(&spec.name);
+            let display = spec.effective_instance_name();
             // The read-back names the tier the engine reads: where the
             // override layers set a constant setpoint on a side, the merge
             // removed the resolution's source for that side and the
             // constant replaces it in the record.
-            let layers = hares_input::hpxml::override_layers(
+            let layers = hares_input::hpxml::override_layers_for_spec(
                 override_root.as_object().unwrap_or(&override_root_empty),
-                &spec.name,
+                spec,
             )?;
             let heating = match conversions::override_constant_setpoint_value(layers, "heating") {
                 Some(setpoint_c) => Some(SetpointSource::OverrideConstant { setpoint_c }),
@@ -15918,6 +15909,26 @@ occupancy = 0.0
             &hares_input::DefaultsStore::empty(),
         )
         .expect("PV spec")
+    }
+
+    /// The roof-attachment guard sees an explicit null on the instance
+    /// layer without treating it as a class-wide detachment.
+    #[test]
+    fn instance_null_attachment_is_visible_to_the_roof_guard() {
+        let mut targeted = pv_spec(Some(27.0), None);
+        targeted.instance_name = Some("PV #2".to_string());
+        let mut sibling = pv_spec(Some(27.0), None);
+        sibling.instance_name = Some("PV #1".to_string());
+        let overrides = serde_json::json!({"PV #2": {"attached_boundary_id": null}});
+
+        assert!(
+            override_sets_attached_boundary_id(&overrides, &targeted, &[])
+                .expect("the instance layer resolves")
+        );
+        assert!(
+            !override_sets_attached_boundary_id(&overrides, &sibling, &[])
+                .expect("the sibling's layers resolve")
+        );
     }
 
     /// A PV without a tilt has none to register: before, it silently became

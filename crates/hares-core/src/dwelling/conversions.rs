@@ -5,8 +5,8 @@
 //!
 //! | the channel | absent | `null` | a value |
 //! |---|---|---|---|
-//! | The equipment-override layers on a typed config (the wildcard, the equipment's own entry, the spec's parameter bag) | falls through to the layer beneath, else the resolution's value | the field's unset: it lands as the JSON `null` the init's `Option` reads as absent; it never shadows another field and is never refused | the value, schema-validated at the merge that lands it |
-//! | The shadow readers (the setpoint-source removal, the ideal-fraction removal, the efficiency reject, the stage-scalar reject) | nothing to remove or refuse | removes nothing, refuses nothing: each reads the layers' effective value (the own layer's last word, a null included, then the wildcard's, then the resolution's value), not a layer's key presence or the walk's intermediate state | removes the shadowed channel, refuses the shadowed override naming both fields |
+//! | The equipment-override layers on a typed config (the wildcard, the equipment's class entry, its instance-qualified entry, the spec's parameter bag) | falls through to the layer beneath, else the resolution's value | the field's unset: it lands as the JSON `null` the init's `Option` reads as absent; it never shadows another field and is never refused | the value, schema-validated at the merge that lands it |
+//! | The shadow readers (the setpoint-source removal, the ideal-fraction removal, the efficiency reject, the stage-scalar reject) | nothing to remove or refuse | removes nothing, refuses nothing: each reads the layers' effective value (the highest layer's last word, a null included, then the layer beneath, then the resolution's value), not a layer's key presence or the walk's intermediate state | removes the shadowed channel, refuses the shadowed override naming both fields |
 //! | The same layers on a raw-parameter load | falls through | refused: a `null` holds no kind a load reads, and a mistyped value may not run the load's default silently | the value, kind-checked |
 //! | The reserved override objects (`zip`, `envelope`) | the base stands (the sidecar, the class defaults, the unit scales) | refused: a `null` is not a value those structs deserialize from | field-wise merged, bounds-validated |
 //! | The scenario record's two channels (the sampled overrides, the patches) | the settings pass through | unreachable: a sampled value is a finite f64 (the sampler refuses the rest) | the value |
@@ -595,10 +595,11 @@ fn land_spec_parameters(
     spec: &hares_input::EquipmentSpec,
     type_name: &str,
 ) -> Result<()> {
-    let display_name = spec.instance_name.as_ref().unwrap_or(&spec.name);
+    let display_name = spec.effective_instance_name();
     let bag_layers = hares_input::hpxml::OverrideLayers {
         wildcard: None,
-        own: Some(&spec.typed_overrides),
+        class: None,
+        instance: Some((display_name, &spec.typed_overrides)),
     };
     for (key, value) in &spec.typed_overrides {
         if key.as_str() == hares_equipment::config::KEY_EQUIPMENT_ID {
@@ -615,7 +616,7 @@ fn land_spec_parameters(
             })?;
         if !reads {
             return Err(HaresError::InvalidEquipmentParameter {
-                equipment: display_name.clone(),
+                equipment: display_name.to_string(),
                 key: key.clone(),
                 reason: format!(
                     "no field of the equipment's typed config '{type_name}' reads \
@@ -706,18 +707,18 @@ fn spec_config_from_typed(
         // the caller's raw branch handles it.
         return Err(HaresError::Equipment(format!(
             "equipment '{}': the spec's typed config does not carry a typed payload",
-            spec.name
+            spec.effective_instance_name()
         )));
     };
+    let display_name = spec.effective_instance_name();
     let Value::Object(mut merged) = data.clone() else {
         return Err(HaresError::Equipment(format!(
-            "equipment '{}': its typed payload's data is not a JSON object and \
-             cannot be override-merged",
-            spec.name
+            "equipment '{display_name}': its typed payload's data is not a JSON object and \
+             cannot be override-merged"
         )));
     };
     let before_overrides = merged.clone();
-    apply_typed_overrides(&mut merged, layers, type_name, &spec.name)?;
+    apply_typed_overrides(&mut merged, layers, type_name, display_name)?;
     // Validation rides the override delta: a value the schema rejects must
     // error at the merge that applied it, but a payload that carried its
     // defect before any override reached it keeps the init-time semantics
@@ -733,24 +734,19 @@ fn spec_config_from_typed(
         base_zip,
         zip_override.as_ref(),
         &typed.ochre_class,
-        &spec.name,
+        display_name,
     )?;
     let merged_data = Value::Object(merged);
     if overrides_landed {
         hares_equipment::validate_typed_payload(type_name, &merged_data).map_err(|err| {
             HaresError::Equipment(format!(
-                "equipment '{}': its typed config rejected the merged \
-                 parameters: {err}",
-                spec.instance_name.as_ref().unwrap_or(&spec.name)
+                "equipment '{display_name}': its typed config rejected the merged \
+                 parameters: {err}"
             ))
         })?;
     }
-    let display_name = spec
-        .instance_name
-        .clone()
-        .unwrap_or_else(|| typed.name.clone());
     let mut eq_cfg = EquipmentConfig::with_payload(
-        display_name,
+        display_name.to_string(),
         typed.ochre_class.clone(),
         ConfigPayload::Typed {
             type_name: type_name.clone(),
@@ -763,7 +759,7 @@ fn spec_config_from_typed(
     eq_cfg.electrical_bus_id = resolve_electrical_bus_id(
         bus_override.as_ref(),
         spec.electrical_bus_id.or(Some(typed.electrical_bus_id)),
-        &spec.name,
+        display_name,
     )?;
     Ok(eq_cfg)
 }
@@ -847,11 +843,12 @@ fn merge_zip_override(
 }
 
 /// The config of `spec` with the dwelling's equipment overrides applied:
-/// the wildcard's parameters the equipment reads, then its own entry.
+/// the wildcard's parameters the equipment reads, then its class entry,
+/// then its instance-qualified entry.
 ///
 /// # Errors
 ///
-/// A malformed override map ([`hares_input::hpxml::override_layers`]), the
+/// A malformed override map ([`hares_input::hpxml::override_layers_for_spec`]), the
 /// reserved `equipment_id` in a layer, a parameter the equipment cannot take
 /// (a typed config's schema or a load's parameter list rejects it), or a
 /// malformed `zip` override.
@@ -862,17 +859,17 @@ pub(crate) fn merged_equipment_config(
     let Value::Object(root) = overrides else {
         return Err(non_object_overrides(overrides));
     };
-    let layers = hares_input::hpxml::override_layers(root, &spec.name)?;
+    let layers = hares_input::hpxml::override_layers_for_spec(root, spec)?;
+    let display_name = spec.effective_instance_name();
     // Every key the override merge receives is checked against the
     // removed-keys table before anything merges, the wildcard ("all"/"*")
     // payload included: the raw path accepts any key, so without the walk
     // an old key would be silently ignored, and a typed payload's own
-    // unknown-key error names no replacement.
-    if let Some((source, layer)) = layers.wildcard {
-        check_layer_removed_keys(&spec.name, source, layer)?;
-    }
-    if let Some(layer) = layers.own {
-        check_layer_removed_keys(&spec.name, "its own override", layer)?;
+    // unknown-key error names no replacement. The class key drives the
+    // config-type lookup; the display name and source key drive the
+    // message.
+    for (source, layer) in layers.all_ascending() {
+        check_layer_removed_keys(&spec.name, display_name, source, layer)?;
     }
     if let Some(typed) = &spec.typed_config
         && matches!(typed.payload, ConfigPayload::Typed { .. })
@@ -881,7 +878,7 @@ pub(crate) fn merged_equipment_config(
     }
 
     let mut merged = raw_load_parameters(spec, layers)?;
-    remove_override_shadowed_setpoint_sources(&mut merged, layers, &spec.name);
+    remove_override_shadowed_setpoint_sources(&mut merged, layers, display_name);
     // Raw equipment honor the reserved "zip" override object too, for
     // consistency with typed equipment: it is merged field-wise over the
     // spec's zip_params base and folded back into `zip_params`, which
@@ -893,7 +890,7 @@ pub(crate) fn merged_equipment_config(
         spec.zip_params,
         zip_override.as_ref(),
         &spec.name,
-        &spec.name,
+        display_name,
     )?;
     let merged_spec = hares_input::EquipmentSpec {
         instance_name: spec.instance_name.clone(),
@@ -911,7 +908,7 @@ pub(crate) fn merged_equipment_config(
         electrical_bus_id: Some(resolve_electrical_bus_id(
             bus_override.as_ref(),
             spec.electrical_bus_id,
-            &spec.name,
+            display_name,
         )?),
     };
     equipment_config_from_spec(&merged_spec)
@@ -964,7 +961,13 @@ fn resolve_electrical_bus_id(
 /// have their JSON-string variant keys pathed under the variant (and
 /// `bms_mode` typed JSON objects are walked the same way); an array
 /// field's element objects are walked under the `[]` row.
-fn check_override_removed_key(class: &str, source: &str, key: &str, value: &Value) -> Result<()> {
+fn check_override_removed_key(
+    class: &str,
+    display_name: &str,
+    source: &str,
+    key: &str,
+    value: &Value,
+) -> Result<()> {
     let Some(config_type) = hares_equipment::config_type_for_class(class) else {
         return Ok(());
     };
@@ -973,7 +976,7 @@ fn check_override_removed_key(class: &str, source: &str, key: &str, value: &Valu
             hares_input::removed_key(hares_input::KeyScope::EquipmentConfig, &row_key)
         {
             return Err(HaresError::Dwelling(format!(
-                "equipment '{class}' ({source}): configuration key '{row_key}' \
+                "equipment '{display_name}' ({source}): configuration key '{row_key}' \
                  was removed: {replacement}"
             )));
         }
@@ -1014,9 +1017,14 @@ fn check_override_removed_key(class: &str, source: &str, key: &str, value: &Valu
 }
 
 /// The layer walk: every key of the layer's payload, the value beside it.
-fn check_layer_removed_keys(class: &str, source: &str, layer: &Map<String, Value>) -> Result<()> {
+fn check_layer_removed_keys(
+    class: &str,
+    display_name: &str,
+    source: &str,
+    layer: &Map<String, Value>,
+) -> Result<()> {
     for (key, value) in layer {
-        check_override_removed_key(class, source, key, value)?;
+        check_override_removed_key(class, display_name, source, key, value)?;
     }
     Ok(())
 }
@@ -1119,11 +1127,7 @@ pub(crate) fn validate_battery_controls(
             continue;
         }
         let merged = merged_equipment_config(spec, overrides)?;
-        let display = spec
-            .instance_name
-            .as_deref()
-            .unwrap_or(&typed.name)
-            .to_string();
+        let display = spec.effective_instance_name().to_string();
         let system = spec.system_id.as_deref().unwrap_or("unknown");
         let battery: hares_equipment::BatteryConfig = merged.typed().map_err(|err| {
             HaresError::Equipment(format!(
@@ -1193,18 +1197,14 @@ fn reject_reserved_key(source: &str, key: &str, equipment: &str) -> Result<()> {
 }
 
 /// The value a load's parameter `key` has once the override layers that
-/// reach it are applied: its own entry's, else the wildcard's, else its
-/// resolved value.
+/// reach it are applied: the highest-precedence layer that names it, else
+/// its resolved value.
 fn layered_value<'v>(
     resolved: &'v Map<String, Value>,
     layers: hares_input::hpxml::OverrideLayers<'v>,
     key: &str,
 ) -> Option<&'v Value> {
-    layers
-        .own
-        .and_then(|own| own.get(key))
-        .or_else(|| layers.wildcard.and_then(|(_, wildcard)| wildcard.get(key)))
-        .or_else(|| resolved.get(key))
+    override_layer_value(layers, key).or_else(|| resolved.get(key))
 }
 
 /// Whether the typed config `type_name` with payload `data` has the field
@@ -1216,6 +1216,21 @@ fn typed_reads(
     value: &Value,
     equipment: &str,
 ) -> Result<bool> {
+    // Reserved sidecars share the override map with typed fields but are
+    // peeled before typed validation. Ignore them in this schema check too:
+    // once a wildcard sidecar has landed, its unknown-field error otherwise
+    // looks like evidence that an unrelated key is readable.
+    let mut sanitized;
+    let data = if data.contains_key(RESERVED_ZIP_OVERRIDE)
+        || data.contains_key(RESERVED_ELECTRICAL_BUS_ID_OVERRIDE)
+    {
+        sanitized = data.clone();
+        sanitized.remove(RESERVED_ZIP_OVERRIDE);
+        sanitized.remove(RESERVED_ELECTRICAL_BUS_ID_OVERRIDE);
+        &sanitized
+    } else {
+        data
+    };
     hares_equipment::typed_payload_reads(type_name, data, key, value)
         .map_err(|err| HaresError::Equipment(format!("equipment '{equipment}': {err}")))
 }
@@ -1239,14 +1254,14 @@ fn spec_reads(
     }) = &spec.typed_config
     {
         return match data.as_object() {
-            Some(data) => typed_reads(type_name, data, key, value, &spec.name),
+            Some(data) => typed_reads(type_name, data, key, value, spec.effective_instance_name()),
             None => Ok(false),
         };
     }
     let Some(params) = hares_equipment::raw_params_for_class(&spec.name) else {
         return Ok(false);
     };
-    let layers = hares_input::hpxml::override_layers(root, &spec.name)?;
+    let layers = hares_input::hpxml::override_layers_for_spec(root, spec)?;
     Ok(params.reads(key, &|name| layered_value(&spec.parameters, layers, name)))
 }
 
@@ -1300,16 +1315,17 @@ pub(crate) fn validate_wildcard_override(
 /// The parameters of a raw-parameter load with the overrides that reach it
 /// applied: the wildcard's parameters the load reads once every layer is
 /// applied (the rest are other equipment's, checked by
-/// [`validate_wildcard_override`]), then its own entry, each HPXML gain
-/// spelling rewritten to the parameter it stands for so that it replaces
-/// the resolved value.
+/// [`validate_wildcard_override`]), then its class and instance entries in
+/// ascending order, each HPXML gain spelling rewritten to the parameter it
+/// stands for so that it replaces the resolved value.
 ///
 /// # Errors
 ///
 /// The reserved `equipment_id`; a fraction under both spellings in one
-/// layer; a parameter of its own entry the load does not read (named in the
-/// error with the list it reads). A raw spec of a class no list declares
-/// takes the whole wildcard and its own entry unchecked, and vouches for no
+/// layer; a parameter of a targeted layer the load does not read (named in
+/// the error with the list it reads and the layer's source). A raw spec of a
+/// class no list declares takes the whole wildcard and its targeted entries
+/// unchecked, and vouches for no
 /// wildcard parameter.
 fn raw_load_parameters(
     spec: &hares_input::EquipmentSpec,
@@ -1319,13 +1335,14 @@ fn raw_load_parameters(
     use hares_input::hpxml::nested_insert;
 
     let params = hares_equipment::raw_params_for_class(&spec.name);
+    let display_name = spec.effective_instance_name();
     let mut merged = spec.parameters.clone();
     hares_equipment::canonicalize_gain_params(&mut merged, &spec.name)?;
     if let Some((source, wildcard)) = layers.wildcard {
-        hares_equipment::check_one_gain_spelling(wildcard, &spec.name)?;
+        hares_equipment::check_one_gain_spelling(wildcard, display_name)?;
         let lookup = |name: &str| layered_value(&spec.parameters, layers, name);
         for (key, value) in wildcard {
-            reject_reserved_key(source, key, &spec.name)?;
+            reject_reserved_key(source, key, display_name)?;
             let key = canonical_gain_key(key);
             if key == RESERVED_ZIP_OVERRIDE
                 || key == RESERVED_ELECTRICAL_BUS_ID_OVERRIDE
@@ -1335,39 +1352,45 @@ fn raw_load_parameters(
             }
         }
     }
-    let Some(own) = layers.own else {
-        return Ok(merged);
-    };
-    hares_equipment::check_one_gain_spelling(own, &spec.name)?;
-    for (key, value) in own {
-        reject_reserved_key(&spec.name, key, &spec.name)?;
-        nested_insert(&mut merged, canonical_gain_key(key), value);
+    // The class entry and the instance-qualified entry apply in ascending
+    // order, so an instance value is the last word on its key. Every
+    // targeted layer is validated against the merged result, so a numbered
+    // parameter (`phase_4_power_w`) composes with a `phase_len` a different
+    // layer set, in either direction.
+    for (source, layer) in layers.targeted() {
+        hares_equipment::check_one_gain_spelling(layer, display_name)?;
+        for (key, value) in layer {
+            reject_reserved_key(source, key, display_name)?;
+            nested_insert(&mut merged, canonical_gain_key(key), value);
+        }
     }
-    if let Some(params) = params
-        && let Some(key) = own.keys().map(|key| canonical_gain_key(key)).find(|key| {
-            *key != RESERVED_ZIP_OVERRIDE
-                && *key != RESERVED_ELECTRICAL_BUS_ID_OVERRIDE
-                && !params.reads(key, &|name| merged.get(name))
-        })
-    {
-        return Err(HaresError::InvalidEquipmentParameter {
-            equipment: spec.name.clone(),
-            key: key.to_string(),
-            reason: format!(
-                "in the '{}' override is not a parameter a {} reads; it reads: {}",
-                spec.name,
-                params.kind,
-                params.describe()
-            ),
-        });
+    if let Some(params) = params {
+        for (source, layer) in layers.targeted() {
+            if let Some(key) = layer.keys().map(|key| canonical_gain_key(key)).find(|key| {
+                *key != RESERVED_ZIP_OVERRIDE
+                    && *key != RESERVED_ELECTRICAL_BUS_ID_OVERRIDE
+                    && !params.reads(key, &|name| merged.get(name))
+            }) {
+                return Err(HaresError::InvalidEquipmentParameter {
+                    equipment: display_name.to_string(),
+                    key: key.to_string(),
+                    reason: format!(
+                        "in the '{source}' override is not a parameter a {} reads; it reads: {}",
+                        params.kind,
+                        params.describe()
+                    ),
+                });
+            }
+        }
     }
     Ok(merged)
 }
 
 /// Applies the overrides that reach a typed config to its payload: the
 /// wildcard's parameters its schema has (the rest are other equipment's,
-/// checked by [`validate_wildcard_override`]), then its own entry, which
-/// the schema validates after the merge.
+/// checked by [`validate_wildcard_override`]), then its class and
+/// instance-qualified entries in ascending order, which the schema
+/// validates after the merge.
 fn apply_typed_overrides(
     merged: &mut Map<String, Value>,
     layers: hares_input::hpxml::OverrideLayers<'_>,
@@ -1392,13 +1415,15 @@ fn apply_typed_overrides(
             }
         }
     }
-    for (key, value) in layers.own.into_iter().flatten() {
-        reject_reserved_key(equipment, key, equipment)?;
-        reject_shadowed_wh_efficiency(type_name, merged, layers, key, value, equipment)?;
-        reject_shadowed_stage_scalar(type_name, merged, layers, key, value, equipment)?;
-        nested_insert(merged, key, value);
-        if key == SETPOINT_OBJECT_KEY {
-            replace_named_setpoint_sources(merged, value);
+    for (source, layer) in layers.targeted() {
+        for (key, value) in layer {
+            reject_reserved_key(source, key, equipment)?;
+            reject_shadowed_wh_efficiency(type_name, merged, layers, key, value, equipment)?;
+            reject_shadowed_stage_scalar(type_name, merged, layers, key, value, equipment)?;
+            nested_insert(merged, key, value);
+            if key == SETPOINT_OBJECT_KEY {
+                replace_named_setpoint_sources(merged, value);
+            }
         }
     }
     remove_override_shadowed_ideal_fractions(merged, layers, type_name, equipment);
@@ -1406,20 +1431,19 @@ fn apply_typed_overrides(
     Ok(())
 }
 
-/// The value a key's override layers give it, by the merge's own layer
-/// order: the equipment's own entry when it names the key, else the
-/// wildcard's. `None` when no layer names it. A layer that names the key
-/// with a `null` returns that null: the merge applies the own layer after
-/// the wildcard, so a null is the last word on the key (an unset), not a
-/// fall-through to the layer beneath.
+/// The value a key's override layers give it, by the merge's layer
+/// order (highest precedence first): the instance entry when it names the
+/// key, else the class entry, else the wildcard. `None` when no layer names
+/// it. A layer that names the key with a `null` returns that null: the
+/// merge applies the higher layer last, so a null is the last word on the
+/// key (an unset), not a fall-through to the layer beneath.
 fn override_layer_value<'a>(
     layers: hares_input::hpxml::OverrideLayers<'a>,
     key: &str,
 ) -> Option<&'a Value> {
     layers
-        .own
-        .and_then(|own| own.get(key))
-        .or_else(|| layers.wildcard.and_then(|(_, wildcard)| wildcard.get(key)))
+        .all_descending()
+        .find_map(|(_, layer)| layer.get(key))
 }
 
 /// The ideal HVAC's fraction fields are two channels for ONE load-fraction
@@ -1509,30 +1533,32 @@ fn replace_named_setpoint_sources(merged: &mut Map<String, Value>, override_setp
 }
 
 /// The constant setpoint, in Celsius, that the override layers set on one
-/// thermostat side, when they set one: the equipment's own entry's
-/// `setpoint` object first, then the wildcard's. The merge applies the own
-/// layer after the wildcard, so the own layer's entry is the last word on
-/// the key: a `null` there unsets the constant and does not re-expose the
-/// wildcard's replaced value, and a non-numeric value fails the merged
-/// payload's schema at the validation that follows the merge.
+/// thermostat side, when they set one. The layers are walked highest
+/// precedence first (instance, class, wildcard), so a higher layer's entry
+/// is the last word on the key: a `null` there unsets the constant and does
+/// not re-expose the layer beneath. A layer that sets a non-null
+/// `{prefix}_setpoint_source` without a same-layer constant supersedes the
+/// lower layers' constants: the walk returns `None` rather than descending
+/// into a constant the new source replaces. A non-numeric value fails the
+/// merged payload's schema at the validation that follows the merge.
 pub(crate) fn override_constant_setpoint_value(
     layers: hares_input::hpxml::OverrideLayers<'_>,
     prefix: &str,
 ) -> Option<f64> {
-    let key = format!("{prefix}_setpoint_c");
-    let value = layers
-        .own
-        .and_then(|own| own.get(SETPOINT_OBJECT_KEY))
-        .and_then(Value::as_object)
-        .and_then(|sp| sp.get(&key))
-        .or_else(|| {
-            layers
-                .wildcard
-                .and_then(|(_, wildcard)| wildcard.get(SETPOINT_OBJECT_KEY))
-                .and_then(Value::as_object)
-                .and_then(|sp| sp.get(&key))
-        })?;
-    value.as_f64()
+    let constant_key = format!("{prefix}_setpoint_c");
+    let source_key = format!("{prefix}_setpoint_source");
+    for (_, layer) in layers.all_descending() {
+        let Some(sp) = layer.get(SETPOINT_OBJECT_KEY).and_then(Value::as_object) else {
+            continue;
+        };
+        if let Some(value) = sp.get(&constant_key) {
+            return value.as_f64();
+        }
+        if sp.get(&source_key).is_some_and(|value| !value.is_null()) {
+            return None;
+        }
+    }
+    None
 }
 
 /// Remove the merged config's per-side schedule sources that a constant
@@ -1697,9 +1723,9 @@ pub(crate) fn cross_tier_setpoint_warnings(
 /// (it unsets the field), so it is never shadowed.
 ///
 /// The winner's value is the layers' effective one, the read the shadow
-/// removals run: the own layer's last word (a null included), then the
-/// wildcard's, then the resolution's carried in the merged payload. An
-/// own-layer null on the winner unsets it, so the shadowed field's
+/// removals run: the highest layer's last word (a null included), then the
+/// layer beneath, then the resolution's carried in the merged payload. A
+/// higher-layer null on the winner unsets it, so the shadowed field's
 /// override beside it is the control's value and is not refused by the
 /// value the null replaced.
 fn reject_shadowed_wh_efficiency(
@@ -1788,23 +1814,29 @@ fn reject_shadowed_stage_scalar(
 /// Validate equipment-override keys against the equipment population at
 /// the assembly boundary where the population is known.
 ///
-/// Every key must be the `"all"`/`"*"` wildcard or the name of an
-/// equipment whose config is built through the override merge. An unknown
-/// key — e.g. an HPXML `SystemIdentifier` like `"ReproEV1"`, which never
-/// matches a spec name (overrides are matched by `spec.name`, and the EV
-/// resolver names every EV spec `"EV"` regardless of its
-/// SystemIdentifier) — was previously a silent no-op: the override quietly
-/// missed and the equipment ran its defaults, exactly the
-/// silent-substitution failure mode the loud-error rule forbids at parse
-/// and assembly boundaries. `unhandled_names` are spec names that exist in
-/// the population but are consumed outside the registry (no override
-/// channel) — an override keyed by one of those is the same silent no-op
-/// and is rejected with the reason.
+/// Every key must be the `"all"`/`"*"` wildcard, the reserved `envelope`
+/// key, an equipment class name, or an instance-qualified name of a unit
+/// whose config is built through the override merge. An unknown key (for
+/// example an HPXML `SystemIdentifier` like `"ReproEV1"`, which never
+/// matches a spec name, because overrides are matched by class or instance
+/// name, and the EV resolver names every EV spec `"EV"` regardless of its
+/// SystemIdentifier) was previously a silent no-op: the override quietly
+/// missed and the equipment ran its defaults, exactly the silent-
+/// substitution failure mode the loud-error rule forbids at parse and
+/// assembly boundaries. `unhandled_names` are spec names that exist in the
+/// population but are consumed outside the registry (no override channel);
+/// an override keyed by one of those is the same silent no-op and is
+/// rejected with the reason. A key that collides with a reserved key,
+/// names more than one target, or names a class and an instance at once is
+/// ambiguous and is rejected rather than silently applied to the wrong
+/// unit. Every rejection lists the valid targets, sorted and deduplicated.
 pub(crate) fn validate_equipment_override_keys(
     overrides: &Value,
-    overridable_names: &[&str],
+    population: &[hares_input::EquipmentSpec],
     unhandled_names: &[&str],
 ) -> Result<()> {
+    use std::collections::{BTreeMap, BTreeSet};
+
     // A non-object payload (a bare string, array, or number — reachable
     // from the Python surface, which converts any Python object into the
     // `overrides` field) can never name an equipment, so it would silently
@@ -1818,32 +1850,85 @@ pub(crate) fn validate_equipment_override_keys(
     let Value::Object(root) = overrides else {
         return Err(non_object_overrides(overrides));
     };
+
+    // Deterministic indices over the final population, built once. A spec
+    // is a valid class target unless its class is handled outside the
+    // override channel; an instance-qualified key is valid only for a spec
+    // whose instance name differs from its class name.
+    let unhandled_classes: BTreeSet<&str> = unhandled_names.iter().copied().collect();
+    let mut unhandled_targets: BTreeSet<&str> = unhandled_classes.clone();
+    let mut overridable_classes: BTreeSet<&str> = BTreeSet::new();
+    let mut instance_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for spec in population {
+        if unhandled_classes.contains(spec.name.as_str()) {
+            if let Some(instance) = spec.distinct_instance_name() {
+                unhandled_targets.insert(instance);
+            }
+            continue;
+        }
+        overridable_classes.insert(spec.name.as_str());
+        if let Some(instance) = spec.distinct_instance_name() {
+            *instance_counts.entry(instance).or_insert(0) += 1;
+        }
+    }
+    let overridable_display: BTreeSet<&str> = overridable_classes
+        .iter()
+        .copied()
+        .chain(instance_counts.keys().copied())
+        .collect();
+    let names = overridable_display
+        .iter()
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ");
+
     for key in root.keys() {
-        if hares_input::hpxml::WILDCARD_OVERRIDE_KEYS.contains(&key.as_str()) {
+        let key = key.as_str();
+        // The reserved keys (`all`/`*` and `envelope`) are not equipment
+        // names. An equipment that happens to share one of those names can
+        // never be targeted: the key is the reserved channel, so the
+        // collision is rejected.
+        if hares_input::hpxml::WILDCARD_OVERRIDE_KEYS.contains(&key)
+            || key == hares_input::ENVELOPE_OVERRIDE_KEY
+        {
+            if overridable_classes.contains(key)
+                || instance_counts.contains_key(key)
+                || unhandled_targets.contains(key)
+            {
+                return Err(HaresError::Equipment(format!(
+                    "equipment override key '{key}' collides with the reserved override key of \
+                     the same name; give the equipment a distinct name: {names}"
+                )));
+            }
             continue;
         }
-        // The reserved `envelope` key is not an equipment name: the
-        // envelope scales it names are extracted and validated at the
-        // assembly boundary, and the boundary construction applies them.
-        if key == hares_input::ENVELOPE_OVERRIDE_KEY {
+        // A key that names more than one target applies to whichever unit
+        // the map iteration reaches first: reject it as ambiguous.
+        let duplicate_instance = instance_counts.get(key).copied().unwrap_or(0) > 1;
+        let class_and_instance =
+            overridable_classes.contains(key) && instance_counts.contains_key(key);
+        let unhandled_and_overridable = unhandled_targets.contains(key)
+            && (overridable_classes.contains(key) || instance_counts.contains_key(key));
+        if duplicate_instance || class_and_instance || unhandled_and_overridable {
+            return Err(HaresError::Equipment(format!(
+                "equipment override key '{key}' is ambiguous across multiple targets; give the \
+                 equipment a distinct instance name: {names}"
+            )));
+        }
+        if overridable_classes.contains(key) || instance_counts.contains_key(key) {
             continue;
         }
-        if overridable_names.contains(&key.as_str()) {
-            continue;
-        }
-        if unhandled_names.contains(&key.as_str()) {
+        if unhandled_targets.contains(key) {
             return Err(HaresError::Equipment(format!(
                 "equipment override key '{key}' names a spec handled outside \
                  the equipment override path and cannot be overridden; \
-                 overridable equipment names: {}",
-                overridable_names.join(", ")
+                 overridable equipment names: {names}"
             )));
         }
         return Err(HaresError::Equipment(format!(
             "unknown equipment override key '{key}': overrides are matched by \
-             equipment name, not SystemIdentifier; overridable equipment \
-             names: {}",
-            overridable_names.join(", ")
+             equipment class or instance name, not SystemIdentifier; overridable \
+             equipment names: {names}"
         )));
     }
     Ok(())
@@ -2108,8 +2193,9 @@ pub(crate) fn shielding_to_class(
 /// part of it); a system serving no declared zone is resolved to the
 /// conditioned zone at init and reads conditioned here. The efficiency
 /// each system's arm reads is the POST-merge one: the value an override
-/// layer's own entry, else the wildcard's, sets over the spec's resolved
-/// payload, so the flag follows the efficiency the engine runs (an
+/// layer's instance entry, else its class entry, else the wildcard, sets
+/// over the spec's resolved payload, so the flag follows the efficiency the
+/// engine runs (an
 /// `afue` override on a furnace whose resolved AFUE sits below 0.89 can
 /// lift the system out of the flue, and one above 0.89 can drop a
 /// system into it).
@@ -2163,15 +2249,15 @@ pub(crate) fn flue_or_chimney_in_conditioned_space(
         // The efficiency the merged config carries: the override layers'
         // value when one reaches the spec (the merge writes it over the
         // payload), else the resolved payload's.
-        let layers =
-            hares_input::hpxml::override_layers(override_root.unwrap_or(&empty_root), &spec.name)?;
+        let layers = hares_input::hpxml::override_layers_for_spec(
+            override_root.unwrap_or(&empty_root),
+            spec,
+        )?;
         let effective_value = |key: &str| -> Option<f64> {
-            layers
-                .own
-                .and_then(|own| own.get(key))
-                .or_else(|| layers.wildcard.and_then(|(_, wildcard)| wildcard.get(key)))
-                .and_then(Value::as_f64)
-                .or_else(|| spec_payload_f64(spec, key))
+            match override_layer_value(layers, key) {
+                Some(value) => value.as_f64(),
+                None => spec_payload_f64(spec, key),
+            }
         };
         if atmospheric_heating {
             // The AFUE or percent efficiency, typed payload first, then
@@ -2278,7 +2364,8 @@ pub(super) mod tests {
     use super::{
         apply_spec_bag_to_typed_config, building_to_boundary_inputs, building_to_zone_inputs,
         chrono_to_std_duration, derive_partition_finish_layers, duration_to_u32_secs,
-        equipment_config_from_spec, find_zone_idx, merged_equipment_config, resolve_exterior,
+        equipment_config_from_spec, find_zone_idx, merged_equipment_config,
+        override_constant_setpoint_value, resolve_exterior, validate_equipment_override_keys,
         validate_wildcard_override, zone_type_to_label,
     };
     use hares_types::HaresError;
@@ -6802,6 +6889,23 @@ pub(super) mod tests {
         assert!((cfg.afue - 0.9).abs() < 1e-12);
     }
 
+    /// Reserved wildcard sidecars are not typed-payload fields and must not
+    /// make a later class-specific wildcard key look readable to every typed
+    /// config. A furnace skips PV's tilt while still taking the bus sidecar.
+    #[test]
+    fn wildcard_sidecars_do_not_widen_typed_parameter_reads() {
+        let merged = merged_equipment_config(
+            &gas_furnace_spec(),
+            &json!({"all": {"electrical_bus_id": 2, "tilt_deg": 45.0}}),
+        )
+        .expect("the furnace takes the bus and skips the PV-only field");
+        assert_eq!(merged.electrical_bus_id, hares_types::BusId(2));
+        assert!(
+            typed_payload(&merged).get("tilt_deg").is_none(),
+            "PV's tilt must not leak into the furnace payload"
+        );
+    }
+
     /// The reserved `zip` object reaches a load from its own entry and from
     /// a wildcard; `equipment_id` is rejected from either.
     #[test]
@@ -8330,5 +8434,588 @@ pub(super) mod tests {
             matches!(err, HaresError::Dwelling(msg) if msg.contains("interior_wall")),
             "the error must name the boundary"
         );
+    }
+
+    // ── instance-qualified override layers ─────────────────────────────
+
+    /// Give a spec an instance-qualified name, the key an instance layer
+    /// targets.
+    fn named(mut spec: hares_input::EquipmentSpec, instance: &str) -> hares_input::EquipmentSpec {
+        spec.instance_name = Some(instance.to_string());
+        spec
+    }
+
+    fn pv_spec() -> hares_input::EquipmentSpec {
+        override_test_spec("PV")
+    }
+
+    fn battery_spec() -> hares_input::EquipmentSpec {
+        override_test_spec("Battery")
+    }
+
+    /// The class and instance layers compose over the wildcard for scalar
+    /// fields and the reserved sidecars, and the reserved equipment id is
+    /// rejected citing the effective instance name and the instance source.
+    #[test]
+    fn typed_instance_precedence_and_reserved_sidecars() {
+        let spec = named(pv_spec(), "PV #2");
+        let overrides = json!({
+            "all": {"capacity_w": 1000.0},
+            "PV": {"capacity_w": 2000.0, "zip": {"pf": 0.9}},
+            "PV #2": {"capacity_w": 3000.0, "electrical_bus_id": 3}
+        });
+        let merged = merged_equipment_config(&spec, &overrides).expect("the instance layer wins");
+        let cfg = merged
+            .require_typed::<hares_equipment::PvConfig>("PV")
+            .expect("PV");
+        assert_eq!(
+            cfg.capacity_w, 3000.0,
+            "instance beats class beats wildcard"
+        );
+        assert_eq!(merged.electrical_bus_id, hares_types::BusId(3));
+        assert_eq!(
+            merged.zip.as_ref().map(|zip| zip.pf),
+            Some(0.9),
+            "the class zip reaches the instance that does not override it"
+        );
+
+        // A sibling with no instance layer takes the class value.
+        let sibling = named(pv_spec(), "PV #1");
+        let merged = merged_equipment_config(&sibling, &overrides).expect("the class wins");
+        let cfg = merged
+            .require_typed::<hares_equipment::PvConfig>("PV")
+            .expect("PV");
+        assert_eq!(cfg.capacity_w, 2000.0);
+        assert_eq!(merged.electrical_bus_id, hares_types::BusId::MAIN);
+
+        // Field-wise zip: the instance overrides one coefficient and keeps
+        // the class's others.
+        let overrides = json!({
+            "PV": {"zip": {"pf": 0.9, "zp": 1.0}},
+            "PV #2": {"zip": {"pf": 0.95}}
+        });
+        let merged = merged_equipment_config(&spec, &overrides).expect("field-wise zip");
+        let zip = merged.zip.expect("a zip row");
+        assert_eq!(zip.pf, 0.95);
+        assert_eq!(zip.zp, 1.0);
+
+        let err = merged_equipment_config(&spec, &json!({"PV #2": {"equipment_id": 99}}))
+            .expect_err("ids are the dwelling's");
+        assert!(
+            matches!(
+                &err,
+                HaresError::InvalidEquipmentParameter { equipment, key, .. }
+                    if equipment == "PV #2" && key == "equipment_id"
+            ),
+            "{err}"
+        );
+        assert!(err.to_string().contains("'PV #2' override"), "{err}");
+    }
+
+    /// A tagged enum variant change across layers replaces the object whole
+    /// and the merged payload still deserializes; a same-variant patch
+    /// deep-merges; a nested external variant switches without disturbing
+    /// its surrounding fields.
+    #[test]
+    fn typed_instance_tagged_variants_switch_and_patch() {
+        // PV shading: internally tagged `model`.
+        let overrides = json!({
+            "PV": {"shading": {"model": "fixed", "annual_fraction": 0.1}},
+            "PV #2": {"shading": {"model": "none"}}
+        });
+        let merged = merged_equipment_config(&named(pv_spec(), "PV #2"), &overrides)
+            .expect("the variant switch validates");
+        let cfg = merged
+            .require_typed::<hares_equipment::PvConfig>("PV")
+            .expect("PV");
+        assert_eq!(cfg.shading, Some(hares_equipment::PvShadingConfig::None {}));
+
+        let merged = merged_equipment_config(&named(pv_spec(), "PV #1"), &overrides)
+            .expect("the sibling keeps the class variant");
+        let cfg = merged
+            .require_typed::<hares_equipment::PvConfig>("PV")
+            .expect("PV");
+        assert_eq!(
+            cfg.shading,
+            Some(hares_equipment::PvShadingConfig::Fixed {
+                annual_fraction: 0.1
+            })
+        );
+
+        // A same-variant patch deep-merges over the class's fields.
+        let overrides = json!({
+            "PV": {"shading": {"model": "fixed", "annual_fraction": 0.1}},
+            "PV #2": {"shading": {"annual_fraction": 0.4}}
+        });
+        let merged = merged_equipment_config(&named(pv_spec(), "PV #2"), &overrides)
+            .expect("the same-variant patch validates");
+        let cfg = merged
+            .require_typed::<hares_equipment::PvConfig>("PV")
+            .expect("PV");
+        assert_eq!(
+            cfg.shading,
+            Some(hares_equipment::PvShadingConfig::Fixed {
+                annual_fraction: 0.4
+            })
+        );
+
+        // Battery bms_mode: externally tagged object.
+        let overrides = json!({
+            "Battery": {"bms_mode": {"SelfConsumption": {
+                "min_soc": 0.1, "max_soc": 0.9, "solar_only_charging": false
+            }}},
+            "Battery #2": {"bms_mode": {"BackupReserve": {
+                "target_soc": 0.5, "charge_from_grid": true, "charge_rate_fraction": 0.3
+            }}}
+        });
+        let mode = battery_mode(&named(battery_spec(), "Battery #2"), &overrides);
+        assert!(
+            matches!(mode, hares_types::BmsMode::BackupReserve { .. }),
+            "{mode:?}"
+        );
+
+        // A same-variant patch keeps the class's sibling fields.
+        let overrides = json!({
+            "Battery": {"bms_mode": {"SelfConsumption": {
+                "min_soc": 0.1, "max_soc": 0.9, "solar_only_charging": false
+            }}},
+            "Battery #2": {"bms_mode": {"SelfConsumption": {"min_soc": 0.3}}}
+        });
+        let mode = battery_mode(&named(battery_spec(), "Battery #2"), &overrides);
+        match mode {
+            hares_types::BmsMode::SelfConsumption {
+                min_soc, max_soc, ..
+            } => {
+                assert_eq!(min_soc, 0.3);
+                assert_eq!(max_soc, 0.9);
+            }
+            other => panic!("expected SelfConsumption, got {other:?}"),
+        }
+
+        // Nested base_mode switches whole while the surrounding
+        // DemandResponse fields survive.
+        let overrides = json!({
+            "Battery": {"bms_mode": {"DemandResponse": {
+                "base_mode": {"SelfConsumption": {
+                    "min_soc": 0.1, "max_soc": 0.9, "solar_only_charging": false
+                }},
+                "dr_discharge_rate": 0.8,
+                "min_soc_during_dr": 0.2
+            }}},
+            "Battery #2": {"bms_mode": {"DemandResponse": {
+                "base_mode": {"BackupReserve": {
+                    "target_soc": 0.5, "charge_from_grid": true, "charge_rate_fraction": 0.3
+                }}
+            }}}
+        });
+        let mode = battery_mode(&named(battery_spec(), "Battery #2"), &overrides);
+        match mode {
+            hares_types::BmsMode::DemandResponse {
+                base_mode,
+                dr_discharge_rate,
+                min_soc_during_dr,
+                ..
+            } => {
+                assert!(matches!(
+                    *base_mode,
+                    hares_types::BmsMode::BackupReserve { .. }
+                ));
+                assert_eq!(dr_discharge_rate, 0.8);
+                assert_eq!(min_soc_during_dr, 0.2);
+            }
+            other => panic!("expected DemandResponse, got {other:?}"),
+        }
+    }
+
+    fn battery_mode(spec: &hares_input::EquipmentSpec, overrides: &Value) -> hares_types::BmsMode {
+        let merged = merged_equipment_config(spec, overrides).expect("the battery merge");
+        let cfg = merged
+            .require_typed::<hares_equipment::BatteryConfig>("Battery")
+            .expect("Battery");
+        serde_json::from_str(cfg.bms_mode.as_deref().expect("a mode"))
+            .expect("the canonical mode JSON decodes")
+    }
+
+    /// A malformed externally tagged instance control remains malformed
+    /// through the merge and fails real battery validation with the unit's
+    /// identity instead of being normalized into a valid mode.
+    #[test]
+    fn malformed_instance_bms_mode_fails_battery_validation() {
+        let spec = named(battery_spec(), "Battery #2");
+        let overrides = json!({
+            "Battery": {"bms_mode": {"SelfConsumption": {
+                "min_soc": 0.1, "max_soc": 0.9, "solar_only_charging": false
+            }}},
+            "Battery #2": {"bms_mode": {
+                "SelfConsumption": {
+                    "min_soc": 0.2, "max_soc": 0.9, "solar_only_charging": false
+                },
+                "BackupReserve": {
+                    "target_soc": 0.5, "charge_from_grid": true,
+                    "charge_rate_fraction": 0.3
+                }
+            }}
+        });
+        let err = super::validate_battery_controls(&[spec], &overrides, "battery.xml")
+            .expect_err("an externally tagged enum cannot have two variants");
+        let message = err.to_string();
+        assert!(message.contains("Battery #2"), "{message}");
+        assert!(message.contains("bms_mode"), "{message}");
+    }
+
+    /// Raw-load instance layers compose numbered parameters with the cycle
+    /// count in either direction and from the wildcard, an instance-only
+    /// override applies with no class layer, and an unknown raw key is
+    /// rejected citing the instance name and source.
+    #[test]
+    fn raw_instance_layers_compose_numbered_parameters() {
+        let spec = named(raw_load_spec("Dishwasher"), "Dishwasher #2");
+
+        // An instance-only override applies with no class layer present.
+        let merged = merged_equipment_config(
+            &spec,
+            &json!({"Dishwasher #2": {"phase_len": 5, "phase_4_power_w": 500.0}}),
+        )
+        .expect("an instance-only override applies");
+        assert_eq!(merged.get_f64("phase_4_power_w"), Some(500.0));
+
+        // The numbered parameter and the count compose across layers in
+        // either direction.
+        let class_count = json!({
+            "Dishwasher": {"phase_len": 5},
+            "Dishwasher #2": {"phase_4_power_w": 500.0}
+        });
+        let merged = merged_equipment_config(&spec, &class_count)
+            .expect("the class count and instance phase compose");
+        assert_eq!(merged.get_f64("phase_4_power_w"), Some(500.0));
+        let instance_count = json!({
+            "Dishwasher": {"phase_4_power_w": 500.0},
+            "Dishwasher #2": {"phase_len": 5}
+        });
+        let merged = merged_equipment_config(&spec, &instance_count)
+            .expect("the instance count and class phase compose");
+        assert_eq!(merged.get_f64("phase_4_power_w"), Some(500.0));
+
+        // A wildcard numbered parameter is admitted when the instance layer
+        // gives the load a long enough cycle.
+        let wildcard = json!({
+            "all": {"phase_4_power_w": 700.0},
+            "Dishwasher #2": {"phase_len": 5}
+        });
+        let merged =
+            merged_equipment_config(&spec, &wildcard).expect("the instance lengthens the cycle");
+        assert_eq!(merged.get_f64("phase_4_power_w"), Some(700.0));
+        validate_wildcard_override(&wildcard, &[&spec])
+            .expect("the instance's phase_len vouches for the wildcard key");
+
+        // An unknown raw key is rejected citing the effective instance name
+        // and the actual source layer.
+        let err =
+            merged_equipment_config(&spec, &json!({"Dishwasher #2": {"phase_9_power_w": 1.0}}))
+                .expect_err("no such parameter");
+        assert!(
+            matches!(
+                &err,
+                HaresError::InvalidEquipmentParameter { equipment, key, .. }
+                    if equipment == "Dishwasher #2" && key == "phase_9_power_w"
+            ),
+            "{err}"
+        );
+        assert!(
+            err.to_string().contains("'Dishwasher #2' override"),
+            "{err}"
+        );
+    }
+
+    /// A higher-layer setpoint source supersedes a lower-layer constant, an
+    /// unrelated instance key inherits the class constant, and an instance
+    /// null unsets the constant without falling through.
+    #[test]
+    fn instance_setpoint_source_supersedes_class_constant() {
+        let spec = named(gas_furnace_spec(), "Gas Furnace #2");
+        let overrides = json!({
+            "Gas Furnace": {"setpoint": {"heating_setpoint_c": 21.0}},
+            "Gas Furnace #2": {"setpoint": {"heating_setpoint_source": {
+                "kind": "column_ref", "col_idx": 5, "boundary": "Clamp"
+            }}}
+        });
+        let root = overrides.as_object().expect("object");
+        let layers = hares_input::hpxml::override_layers_for_spec(root, &spec).expect("layers");
+        assert_eq!(
+            override_constant_setpoint_value(layers, "heating"),
+            None,
+            "the instance source supersedes the class constant"
+        );
+        let merged = merged_equipment_config(&spec, &overrides).expect("the merge");
+        let cfg = merged
+            .require_typed::<GasFurnaceConfig>("Gas Furnace")
+            .expect("furnace");
+        assert!(cfg.setpoint.heating_setpoint_source.is_some());
+        assert_eq!(cfg.setpoint.heating_setpoint_c, None);
+
+        // An instance override of an unrelated setpoint key inherits the
+        // class constant.
+        let inherit = json!({
+            "Gas Furnace": {"setpoint": {"heating_setpoint_c": 21.0}},
+            "Gas Furnace #2": {"setpoint": {"cooling_setpoint_c": 24.0}}
+        });
+        let root = inherit.as_object().expect("object");
+        let layers = hares_input::hpxml::override_layers_for_spec(root, &spec).expect("layers");
+        assert_eq!(
+            override_constant_setpoint_value(layers, "heating"),
+            Some(21.0)
+        );
+
+        // An instance null unsets the constant without falling through.
+        let unset = json!({
+            "Gas Furnace": {"setpoint": {"heating_setpoint_c": 21.0}},
+            "Gas Furnace #2": {"setpoint": {"heating_setpoint_c": null}}
+        });
+        let root = unset.as_object().expect("object");
+        let layers = hares_input::hpxml::override_layers_for_spec(root, &spec).expect("layers");
+        assert_eq!(override_constant_setpoint_value(layers, "heating"), None);
+        let merged = merged_equipment_config(&spec, &unset).expect("the merge");
+        let cfg = merged
+            .require_typed::<GasFurnaceConfig>("Gas Furnace")
+            .expect("furnace");
+        assert_eq!(cfg.setpoint.heating_setpoint_c, None);
+    }
+
+    /// An instance null unsets the efficiency used by the flue rule rather
+    /// than exposing the class override or the high-efficiency base payload.
+    /// Its sibling still takes the class value.
+    #[test]
+    fn instance_null_efficiency_is_terminal_for_flue_default() {
+        let high_efficiency_spec = |instance: &str| {
+            let mut spec = named(gas_furnace_spec(), instance);
+            spec.parameters.insert("afue".to_string(), json!(0.95));
+            let typed = spec.typed_config.as_mut().expect("typed furnace");
+            let ConfigPayload::Typed { data, .. } = &mut typed.payload else {
+                unreachable!()
+            };
+            data["afue"] = json!(0.95);
+            spec
+        };
+        let building = minimal_building(vec![test_zone(ZoneType::Conditioned)], Vec::new());
+        let env = env_with_humidity_zone(1, 0.008);
+        let overrides = json!({
+            "Gas Furnace": {"afue": 0.96},
+            "Gas Furnace #2": {"afue": null}
+        });
+
+        assert!(
+            super::flue_or_chimney_in_conditioned_space(
+                &env,
+                &building,
+                &[high_efficiency_spec("Gas Furnace #2")],
+                &overrides,
+            )
+            .expect("the flue rule resolves"),
+            "the instance null leaves no effective efficiency, so the default is true"
+        );
+        assert!(
+            !super::flue_or_chimney_in_conditioned_space(
+                &env,
+                &building,
+                &[high_efficiency_spec("Gas Furnace #1")],
+                &overrides,
+            )
+            .expect("the sibling's flue rule resolves"),
+            "the sibling takes the class's high efficiency"
+        );
+    }
+
+    /// Removed-key and shadow rules read the final three-tier layers: an
+    /// instance-keyed removed key resolves the class's config type and cites
+    /// the instance source, and a higher layer's null frees an override the
+    /// shadowing field would otherwise refuse.
+    #[test]
+    fn instance_removed_keys_and_shadow_rules_use_final_layers() {
+        let err = merged_equipment_config(
+            &named(pv_spec(), "PV #2"),
+            &json!({"PV #2": {"capacity_kw": 5.0}}),
+        )
+        .expect_err("a removed key fails");
+        let msg = err.to_string();
+        assert!(msg.contains("PV #2"), "{msg}");
+        assert!(msg.contains("PvConfig.capacity_w"), "{msg}");
+        assert!(msg.contains("(PV #2)"), "{msg}");
+
+        // The water-heater efficiency shadow reads the final layers.
+        let spec = named(
+            typed_gas_water_heater_spec(Some(0.78)),
+            "Gas Water Heater #2",
+        );
+        let err = merged_equipment_config(
+            &spec,
+            &json!({"Gas Water Heater #2": {"energy_factor": 0.95}}),
+        )
+        .expect_err("the shadowed efficiency fails");
+        assert!(err.to_string().contains("conversion_efficiency"), "{err}");
+
+        let merged = merged_equipment_config(
+            &spec,
+            &json!({
+                "Gas Water Heater": {"conversion_efficiency": null},
+                "Gas Water Heater #2": {"energy_factor": 0.95}
+            }),
+        )
+        .expect("the class null frees the instance override");
+        assert_eq!(
+            typed_payload(&merged).get("energy_factor"),
+            Some(&json!(0.95))
+        );
+
+        // The multi-speed stage table shadows the rated scalar across
+        // layers too, and a higher layer's null frees the scalar.
+        let ac = named(
+            multi_speed_spec(
+                "Central AC",
+                &[("capacity_w", 8_000.0)],
+                Some(("stage_capacities_w", json!([4_000.0, 8_000.0]))),
+            ),
+            "Central AC #2",
+        );
+        let err = merged_equipment_config(&ac, &json!({"Central AC #2": {"capacity_w": 12_000.0}}))
+            .expect_err("the stage table shadows the scalar");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("stage_capacities_w") && msg.contains("capacity_w"),
+            "{msg}"
+        );
+
+        let merged = merged_equipment_config(
+            &ac,
+            &json!({
+                "Central AC": {"stage_capacities_w": null},
+                "Central AC #2": {"capacity_w": 12_000.0}
+            }),
+        )
+        .expect("the class null frees the scalar");
+        assert_eq!(
+            typed_payload(&merged).get("capacity_w"),
+            Some(&json!(12_000.0))
+        );
+    }
+
+    /// Target validation accepts class, instance, and custom names, and
+    /// fails closed with a sorted, deduplicated target list on unknown,
+    /// unhandled, ambiguous, duplicate, and reserved-key collisions.
+    #[test]
+    fn override_target_validation_is_sorted_deduplicated_and_unambiguous() {
+        let population = |entries: &[(&str, Option<&str>)]| -> Vec<hares_input::EquipmentSpec> {
+            entries
+                .iter()
+                .map(|(class, instance)| match instance {
+                    Some(instance) => named(raw_load_spec(class), instance),
+                    None => raw_load_spec(class),
+                })
+                .collect()
+        };
+        let two_pv = population(&[("PV", Some("PV #1")), ("PV", Some("PV #2"))]);
+
+        validate_equipment_override_keys(&json!({"PV": {}, "PV #2": {}}), &two_pv, &["Occupancy"])
+            .expect("class and instance keys are valid");
+
+        let custom = population(&[("Battery", Some("Garage Battery"))]);
+        validate_equipment_override_keys(
+            &json!({"Battery": {}, "Garage Battery": {}}),
+            &custom,
+            &["Occupancy"],
+        )
+        .expect("a custom instance name is a target");
+
+        // A single-instance spec's `Name #1` is not a target: it has no
+        // distinct instance name.
+        let single_pv = population(&[("PV", None)]);
+        let err =
+            validate_equipment_override_keys(&json!({"PV #1": {}}), &single_pv, &["Occupancy"])
+                .expect_err("PV #1 is not a target on a single-PV home");
+        assert!(
+            err.to_string()
+                .contains("unknown equipment override key 'PV #1'"),
+            "{err}"
+        );
+
+        // An unknown ordinal lists the valid targets sorted and deduplicated.
+        let err = validate_equipment_override_keys(&json!({"PV #3": {}}), &two_pv, &["Occupancy"])
+            .expect_err("PV #3 is not a target");
+        assert!(err.to_string().contains("PV, PV #1, PV #2"), "{err}");
+
+        // A SystemIdentifier-shaped key is unknown.
+        let err =
+            validate_equipment_override_keys(&json!({"ReproEV1": {}}), &two_pv, &["Occupancy"])
+                .expect_err("a SystemIdentifier is not a target");
+        assert!(err.to_string().contains("SystemIdentifier"), "{err}");
+
+        // A spec handled outside the override path is rejected with the
+        // reason, for the class and for its instance.
+        let with_occupancy = population(&[("PV", None), ("Occupancy", None)]);
+        let err = validate_equipment_override_keys(
+            &json!({"Occupancy": {}}),
+            &with_occupancy,
+            &["Occupancy"],
+        )
+        .expect_err("Occupancy is handled outside the registry");
+        assert!(err.to_string().contains("cannot be overridden"), "{err}");
+        let occupancy_instance = population(&[("Occupancy", Some("Occupancy #1"))]);
+        let err = validate_equipment_override_keys(
+            &json!({"Occupancy #1": {}}),
+            &occupancy_instance,
+            &["Occupancy"],
+        )
+        .expect_err("an Occupancy instance is handled outside too");
+        assert!(err.to_string().contains("cannot be overridden"), "{err}");
+
+        // A class and an instance that share a name are ambiguous.
+        let collided = population(&[
+            ("PV", Some("PV #1")),
+            ("PV", Some("PV #2")),
+            ("Battery", Some("PV")),
+        ]);
+        let err = validate_equipment_override_keys(&json!({"PV": {}}), &collided, &["Occupancy"])
+            .expect_err("the class name and an instance name collide");
+        assert!(err.to_string().contains("ambiguous"), "{err}");
+
+        // Duplicate instance names are ambiguous.
+        let duplicated = population(&[("PV", Some("PV #1")), ("PV", Some("PV #1"))]);
+        let err =
+            validate_equipment_override_keys(&json!({"PV #1": {}}), &duplicated, &["Occupancy"])
+                .expect_err("a duplicate instance name is ambiguous");
+        assert!(err.to_string().contains("ambiguous"), "{err}");
+
+        // Reserved keys colliding with class or instance names are ambiguous.
+        for reserved in ["all", "*", "envelope"] {
+            for reserved_name in [
+                population(&[(reserved, None)]),
+                population(&[("PV", Some(reserved))]),
+            ] {
+                let err = validate_equipment_override_keys(
+                    &json!({reserved: {}}),
+                    &reserved_name,
+                    &["Occupancy"],
+                )
+                .expect_err("a reserved key collides with the equipment name");
+                assert!(err.to_string().contains("reserved"), "{err}");
+            }
+        }
+
+        // An instance may not take a name reserved for the unhandled channel.
+        let unhandled_collision = population(&[("PV", Some("Occupancy"))]);
+        let err = validate_equipment_override_keys(
+            &json!({"Occupancy": {}}),
+            &unhandled_collision,
+            &["Occupancy"],
+        )
+        .expect_err("the instance name collides with the unhandled class");
+        assert!(err.to_string().contains("ambiguous"), "{err}");
+
+        // Reserved keys with no colliding equipment pass.
+        validate_equipment_override_keys(
+            &json!({"all": {}, "envelope": {}}),
+            &two_pv,
+            &["Occupancy"],
+        )
+        .expect("reserved keys without collisions pass");
     }
 }

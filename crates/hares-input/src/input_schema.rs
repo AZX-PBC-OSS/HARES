@@ -83,7 +83,9 @@ pub struct InputSchema {
     /// is built with.
     pub settings_fields: Vec<FieldSchema>,
     /// The override targets: every equipment class and the fields its
-    /// config accepts, so an override key not listed here is rejected.
+    /// config accepts, so an override key not listed here is rejected. An
+    /// instance-qualified override key (`"PV #2"`) validates against its
+    /// equipment class's schema.
     pub override_classes: Vec<OverrideClassSchema>,
     /// Every removed key with its scope, from the `REMOVED_KEYS` table.
     pub removed_keys: Vec<RemovedKeySchema>,
