@@ -402,14 +402,16 @@ then the instance name (`"PV #2"`), each later layer winning field by field.
 An instance key reuses its class's schema: it validates against the same
 typed fields the class entry accepts.
 
-`Dwelling.equipment_names()` lists the names the assembled dwelling accepts
-as keys. A class with several units is canonically numbered (`"PV #1"`,
-`"PV #2"`, ...), and a single-instance unit added through a blueprint may
-carry a custom instance name instead (the equipment object's `name`
-argument, which becomes the spec's `instance_name`). Keys match class and
-instance names, never a `SystemIdentifier`. An unknown key (a numbered name
-on a single-unit home, an ordinal past the last unit, a removed unit) raises
-`HaresEquipmentError` naming the key and the names the dwelling accepts.
+`Dwelling.equipment_names()` lists the assembled instance names beside the
+separately accepted class names. A class with several units is canonically
+numbered (`"PV #1"`, `"PV #2"`, ...), and a single-instance unit added
+through a blueprint may carry a custom instance name instead (the equipment
+object's `name` argument, which becomes the spec's `instance_name`). Keys
+match class and instance names, never a `SystemIdentifier`. An unknown key
+(a numbered name on a single-unit home, an ordinal past the last unit, a
+removed unit) or a key that collides with a reserved override key (`all`,
+`*`, `envelope`) or matches multiple ambiguous targets fails closed with
+`HaresEquipmentError` naming the key.
 
 ```python
 from datetime import timedelta

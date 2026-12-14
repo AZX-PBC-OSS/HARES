@@ -19,9 +19,11 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   name keys. Layers apply in ascending precedence: wildcard, then class,
   then instance, each later layer winning field by field, and an
   instance key validates against its class's schema.
-  `Dwelling.equipment_names()` lists the names the assembled dwelling
-  accepts as keys, and an unknown key (a numbered name on a single-unit
-  home, an ordinal past the last unit) fails the build naming the key.
+  `Dwelling.equipment_names()` lists the assembled instance names beside
+  the separately accepted class names; an unknown key (a numbered name on
+  a single-unit home, an ordinal past the last unit) or a key colliding
+  with a reserved override key (`all`, `*`, `envelope`) or matching
+  multiple ambiguous targets fails the build closed naming the key.
 
 - Changed: `RunMetrics.comfort_hours` and `RunMetrics.unmet_load_hours`
   now measure the run's real thermostat band, and the v2 `"Unmet HVAC Load

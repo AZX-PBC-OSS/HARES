@@ -423,10 +423,11 @@ impl hares_types::DescribeFields for DwellingSettings {
                 bounds: None,
                 description: Some(
                     "the equipment override map keyed by the wildcard ('all' or '*'), \
-                     an equipment class name, or a canonical instance name from \
-                     equipment_names(); the three layers apply over the resolved spec \
-                     in the order wildcard < class < instance, each layer an object of \
-                     fields from the input schema's override_classes entry for that class"
+                     an equipment class name, or an assembled instance name (listed by \
+                     equipment_names(), beside the separately accepted class names); \
+                     the three layers apply over the resolved spec in the order \
+                     wildcard < class < instance, each layer an object of fields from \
+                     the input schema's override_classes entry for that class"
                         .to_string(),
                 ),
             },

@@ -4261,12 +4261,13 @@ class Dwelling:
     # precedence: the wildcard (``"all"`` or ``"*"``), the class name
     # (``"PV"``), then the instance name (``"PV #2"``), each later layer
     # winning field by field, and an instance key reuses its class's
-    # schema. ``Dwelling.equipment_names()`` lists the accepted keys: a
-    # multi-instance class is canonically numbered (``"PV #1"``,
-    # ``"PV #2"``, ...) and a single-instance blueprint spec may carry a
-    # custom instance name (the equipment object's ``name`` argument).
-    # Keys never match a ``SystemIdentifier``; an unknown key raises
-    # ``HaresEquipmentError`` naming it.
+    # schema. ``Dwelling.equipment_names()`` lists the assembled instance
+    # names (beside the separately accepted class names): a multi-instance
+    # class is canonically numbered (``"PV #1"``, ``"PV #2"``, ...) and a
+    # single-instance blueprint spec may carry a custom instance name (the
+    # equipment object's ``name`` argument). Keys never match a
+    # ``SystemIdentifier``; an unknown, reserved-colliding, or ambiguous key
+    # raises ``HaresEquipmentError`` naming it.
     # ``scenario_sample`` is the pairing handle ``ScenarioSpec.sample_record``
     # returns: its overrides apply after the draw-key check, and a
     # mismatched (master seed, scenario id, building id) is refused before
