@@ -6889,8 +6889,9 @@ mod tests {
     }
 
     /// A forced-off or locked-out preparation pass neither reads the schedule
-    /// nor leaves an earlier preview behind, and the committing pass stays off
-    /// without surfacing a schedule error.
+    /// nor leaves an earlier preview behind, while the committing pass lands
+    /// off and resolves the shortcut schedule tier once (parking a broken
+    /// source's error for `step()`).
     #[test]
     fn prepare_control_early_exits_skip_schedule_reads_and_clear_the_preview() {
         let normal = env(28.0, 0.010, 19.0, 35.0);
@@ -6957,8 +6958,8 @@ mod tests {
                 "{label}: the committing pass must remain off"
             );
             assert!(
-                !eq.core.hvac.has_control_error(),
-                "{label}: the committing pass must not read the broken schedule"
+                eq.core.hvac.has_control_error(),
+                "{label}: the committing shortcut resolves the current schedule tier and parks its read error for step()"
             );
         }
     }

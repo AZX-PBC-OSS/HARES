@@ -793,8 +793,9 @@ impl HvacEquipment {
         self.control_error.is_some()
     }
 
-    /// Drops the transient schedule-resolution marker so a Step 1c
-    /// preparation never leaks into step `k+1`.
+    /// Drops the transient schedule-resolution marker so a direct
+    /// same-instant retry or restored run does not reuse a preparation from an
+    /// abandoned attempt.
     ///
     /// Never clears `self.control_error`: an early-exit `update_control`
     /// branch keeps the recorded error for `step()` to take and fail on.

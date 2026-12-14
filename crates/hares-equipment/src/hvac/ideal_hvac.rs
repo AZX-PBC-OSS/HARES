@@ -1263,10 +1263,12 @@ impl Equipment for IdealHvac {
         self.load_fraction = decoded.load_fraction;
         self.last_sim_time = decoded.last_sim_time;
         // Transient control state is not checkpointed: a restored unit must
-        // resolve its own current-step schedules without retaining a preview
-        // or parked error from the replaced run's unfinished step.
+        // resolve its own current-step schedules without retaining a preview,
+        // degraded-capacity flag, or parked error from the replaced run's
+        // unfinished step.
         self.thermostat_fsm.clear_control_preparation();
         self.cached_ideal_target = None;
+        self.ideal_capacity_degraded = false;
         let _ = self.control_error.take();
         self.thermostat_fsm
             .restore_hysteresis(decoded.thermostat_hysteresis_c)?;

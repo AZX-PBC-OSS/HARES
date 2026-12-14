@@ -1727,7 +1727,6 @@ mod tests {
 
     use chrono::{Duration as ChronoDuration, FixedOffset, TimeZone};
     use hares_physics::constants::W_PER_TON;
-    use hares_types::{BoundaryPolicy, ScheduleSource};
     use hares_types::{
         BoundaryPolicy, ControlSignal, CoreCapabilities, DRLevel, EnvironmentState, ExecutionStage,
         FuelType, GridState, OperatingMode, PortSlots, ScheduleSource, ThermalAccumulator,
@@ -4030,9 +4029,10 @@ mod tests {
 
     /// Preparation skips the schedule read on every branch the committing
     /// pass forces off: a de-energized bus, an unavailable heating period, a
-    /// forced mode override, a `GridEmergency` shed, and the safety cutoff. A
-    /// broken source that would error if read stays unread, and the commit
-    /// lands on the branch's mode without surfacing an error.
+    /// forced mode override, a `GridEmergency` shed, and the safety cutoff.
+    /// Preparation leaves a broken source unread, while the committing
+    /// shortcut resolves the current schedule tier once (parking the read
+    /// error for `step()`).
     #[test]
     fn electric_furnace_prepare_control_skips_schedule_reads_on_every_early_exit() {
         let normal = env(18.0);
@@ -4107,13 +4107,13 @@ mod tests {
                 "{label}: the committing pass lands on the branch's mode"
             );
             assert!(
-                !eq.hvac.has_control_error(),
-                "{label}: the committing pass must not read the broken schedule"
+                eq.hvac.has_control_error(),
+                "{label}: the committing shortcut resolves the current schedule tier and parks its read error for step()"
             );
             assert_eq!(
                 shared_source_cursor(&eq.hvac.thermostat_fsm.heating_setpoint_source),
                 0,
-                "{label}: the committing pass must leave the schedule source unread"
+                "{label}: an empty source cursor does not advance on read error"
             );
         }
     }

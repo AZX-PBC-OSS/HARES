@@ -770,9 +770,10 @@ impl ThermostatFsm {
     /// Drops the transient schedule-resolution marker without touching the
     /// resolved `schedule_setpoints` themselves.
     ///
-    /// Owners call this on every early-exit branch of a committing
-    /// `update_control` so a Step 1c preparation marker never leaks into step
-    /// `k+1`.
+    /// Because the marker is keyed by monotonic `env.current_time`, a marker
+    /// from step `k` cannot match step `k+1`; owners clear it on early-exit
+    /// and restore paths so a direct same-instant retry or restored run does
+    /// not reuse a preparation from an abandoned attempt.
     pub fn clear_control_preparation(&mut self) {
         self.profile_setpoints_resolved_at = None;
     }

@@ -375,7 +375,7 @@ pub trait Equipment: Send + Sync {
     /// retain the default preparation hook also call this in Step 1c, preserving
     /// their legacy two-call behavior. Non-thermal equipment calls this pre-step.
     /// A direct caller that invokes `update_control` without `prepare_control`
-    /// retains exact single-call semantics.
+    /// still resolves schedules and commits the FSM in a single call.
     fn update_control(&mut self, env: &EnvironmentState) -> OperatingMode;
     fn step(
         &mut self,

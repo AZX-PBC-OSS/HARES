@@ -1474,8 +1474,9 @@ mod tests {
         );
         assert_eq!(eq.ideal_target().map(|(_, sp)| sp), Some(21.0));
 
-        // The safety cutoff skips the read: a broken source stays unread and
-        // the commit lands off without surfacing an error.
+        // Preparation skips the schedule read on the safety cutoff, while the
+        // committing shortcut resolves the current schedule tier once (parking
+        // the read error for `step()`).
         let hot = env(36.0);
         let mut cutoff_eq = ElectricBaseboard::new(cfg.clone());
         cutoff_eq.init(&cfg, &normal).unwrap();
@@ -1489,9 +1490,10 @@ mod tests {
         assert_eq!(
             shared_source_cursor(&cutoff_eq.hvac.thermostat_fsm.heating_setpoint_source),
             0,
-            "the safety cutoff must leave the schedule source unread"
+            "preparation must leave the schedule source unread on the safety cutoff"
         );
         assert_eq!(cutoff_eq.update_control(&hot), OperatingMode::Off);
+        assert!(cutoff_eq.hvac.has_control_error());
         assert_eq!(
             shared_source_cursor(&cutoff_eq.hvac.thermostat_fsm.heating_setpoint_source),
             0

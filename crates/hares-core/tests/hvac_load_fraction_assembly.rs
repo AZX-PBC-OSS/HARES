@@ -611,6 +611,10 @@ fn actor_load_fraction_scales_the_assembled_heat_pump_and_recovers_next_step() {
     let controlled_thermal = thermal_output_w(&controlled, "ASHP Heater");
     let released_thermal = thermal_output_w(&released, "ASHP Heater");
     assert!(
+        released_thermal > 0.0,
+        "the explicitly released reference heat pump must run on the recovery step"
+    );
+    assert!(
         (controlled_thermal - released_thermal).abs() <= 1e-9_f64.max(released_thermal * 1e-9),
         "the next step must recover to full load without a second signal: \
          controlled={controlled_thermal}, explicitly released={released_thermal}"
