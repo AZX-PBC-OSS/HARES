@@ -499,6 +499,147 @@ fn perez_bin(epsilon: f64) -> usize {
     7
 }
 
+/// Exact 2D infinite-width geometric shading for a vertical window overhang.
+///
+/// The overhang is an infinite horizontal plane `depth_m` in front of the
+/// window, its underside `top_offset_m` above the window head. The window
+/// spans `height_m` downward from the head. This is the geometry an HPXML
+/// `<Overhangs>` declaration describes for a continuous eave or porch roof:
+/// no lateral extent is declared, so the shading is uniform along the
+/// window width.
+///
+/// [`OverhangGeometry::beam_sunlit_fraction`] is the ASHRAE Handbook of
+/// Fundamentals Ch. 15 vertical profile-angle projection for direct and
+/// circumsolar beam. [`OverhangGeometry::sky_dome_factor`] is the exact 2D
+/// Hottel crossed-strings ratio for the sky dome. Both are pure scalar
+/// functions of the sun and surface angles and allocate nothing; the
+/// sky-dome factor is precomputed once in [`OverhangGeometry::new`].
+///
+/// Build one through [`OverhangGeometry::new`], which validates the
+/// dimensions and rejects an unrepresentable ratio with `None`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OverhangGeometry {
+    depth_m: f64,
+    top_offset_m: f64,
+    height_m: f64,
+    sky_dome_factor: f64,
+}
+
+impl OverhangGeometry {
+    /// Builds a validated overhang, or `None` for dimensions outside the
+    /// domain.
+    ///
+    /// `depth_m` and `height_m` must be finite and positive and
+    /// `top_offset_m` finite and non-negative; a flush head
+    /// (`top_offset_m == 0.0`) is valid. A non-finite, zero, or negative
+    /// dimension, a non-finite bottom edge, or a sky-dome factor outside
+    /// `(0, 1]` returns `None`.
+    #[must_use]
+    pub fn new(depth_m: f64, top_offset_m: f64, height_m: f64) -> Option<Self> {
+        if !depth_m.is_finite() || !top_offset_m.is_finite() || !height_m.is_finite() {
+            return None;
+        }
+        if depth_m <= 0.0 || top_offset_m < 0.0 || height_m <= 0.0 {
+            return None;
+        }
+        let h_bot = top_offset_m + height_m;
+        if !h_bot.is_finite() {
+            return None;
+        }
+        // Rationalized Hottel crossed-strings ratio. The factor of 1/2 in
+        // the vertical-wall sky view factor cancels, leaving the ratio in
+        // (0, 1]. `hypot` keeps it accurate for very large and very small
+        // depths without catastrophic cancellation.
+        let denominator = libm::hypot(depth_m, top_offset_m) + libm::hypot(depth_m, h_bot);
+        let sky_dome_factor = (top_offset_m + h_bot) / denominator;
+        if !sky_dome_factor.is_finite() || sky_dome_factor <= 0.0 || sky_dome_factor > 1.0 {
+            return None;
+        }
+        Some(Self {
+            depth_m,
+            top_offset_m,
+            height_m,
+            sky_dome_factor,
+        })
+    }
+
+    /// The overhang depth in front of the window [m].
+    #[must_use]
+    pub fn depth_m(self) -> f64 {
+        self.depth_m
+    }
+
+    /// The height of the overhang underside above the window head [m].
+    #[must_use]
+    pub fn top_offset_m(self) -> f64 {
+        self.top_offset_m
+    }
+
+    /// The vertical window height [m].
+    #[must_use]
+    pub fn height_m(self) -> f64 {
+        self.height_m
+    }
+
+    /// The sky-dome diffuse view factor in `(0, 1]`, precomputed once in
+    /// [`OverhangGeometry::new`].
+    #[must_use]
+    pub fn sky_dome_factor(self) -> f64 {
+        self.sky_dome_factor
+    }
+
+    /// The fraction of the window's vertical beam profile the sun reaches,
+    /// in `[0, 1]`.
+    ///
+    /// `solar_altitude_deg` is the sun's altitude above the horizon,
+    /// `surface_azimuth_deg` the window's outward azimuth, and
+    /// `solar_azimuth_deg` the sun's azimuth, all in degrees with north as
+    /// zero. Returns `1.0` when the sun is at or below the horizon or any
+    /// angle is non-finite (the continuous limit: no shadow is cast), `0.0`
+    /// when the sun is overhead, at grazing incidence, or behind the
+    /// facade, and the linear profile fraction otherwise.
+    #[must_use]
+    pub fn beam_sunlit_fraction(
+        self,
+        solar_altitude_deg: f64,
+        surface_azimuth_deg: f64,
+        solar_azimuth_deg: f64,
+    ) -> f64 {
+        if !solar_altitude_deg.is_finite()
+            || !surface_azimuth_deg.is_finite()
+            || !solar_azimuth_deg.is_finite()
+            || solar_altitude_deg <= 0.0
+        {
+            return 1.0;
+        }
+        let cos_delta = libm::cos((solar_azimuth_deg - surface_azimuth_deg).to_radians());
+        if cos_delta <= 1e-12 {
+            // Grazing incidence (delta = 90 deg, where cos(pi/2) is ~6.12e-17)
+            // or behind the facade: the overhang shadow covers the window.
+            return 0.0;
+        }
+        if solar_altitude_deg >= 90.0 {
+            return 0.0;
+        }
+        // Cross-multiplied profile-angle test. Comparing `D * sin(alt)`
+        // against `h * cos(alt) * cos(delta)` keeps the comparison finite at
+        // zenith, where the naive `D * tan(alt) / cos(delta)` divides by
+        // `cos(90 deg)`. `cos_inc` is the incident ray's cosine along the
+        // facade normal, positive because `cos_delta > 0`.
+        let alt_rad = solar_altitude_deg.to_radians();
+        let cos_inc = libm::cos(alt_rad) * cos_delta;
+        let d_sin_alt = self.depth_m * libm::sin(alt_rad);
+        let h_bot = self.top_offset_m + self.height_m;
+        if d_sin_alt >= h_bot * cos_inc {
+            return 0.0;
+        }
+        if d_sin_alt <= self.top_offset_m * cos_inc {
+            return 1.0;
+        }
+        ((h_bot - d_sin_alt / cos_inc) / self.height_m).clamp(0.0, 1.0)
+    }
+}
+
 /// Plane-of-array irradiance for one surface orientation, without the
 /// surface identity.
 ///
@@ -525,9 +666,24 @@ pub struct RawPoa {
 /// of the per-surface loop cannot change a result.
 #[derive(Clone, Copy, Debug)]
 struct SunGeometry {
+    altitude_deg: f64,
     sin_alt: f64,
     cos_alt: f64,
     azimuth_deg: f64,
+}
+
+impl SunGeometry {
+    /// Hoists the sun's altitude trigonometry from a zenith angle.
+    fn new(solar_zenith_deg: f64, solar_azimuth_deg: f64) -> Self {
+        let altitude_deg = 90.0 - solar_zenith_deg;
+        let altitude_rad = altitude_deg.to_radians();
+        Self {
+            altitude_deg,
+            sin_alt: libm::sin(altitude_rad),
+            cos_alt: libm::cos(altitude_rad),
+            azimuth_deg: solar_azimuth_deg,
+        }
+    }
 }
 
 /// The isotropic (Liu & Jordan 1963) sky terms for one step.
@@ -591,10 +747,14 @@ pub struct PrecomputedOrientation {
 /// How an orientation samples the sky model.
 #[derive(Clone, Copy, Debug)]
 enum OrientationSampling {
-    /// A surface with a known azimuth: evaluate once at `azimuth_deg`.
-    SingleAzimuth { azimuth_deg: f64 },
+    /// A surface with a known azimuth: evaluate once at `azimuth_deg`,
+    /// optionally attenuated by a geometric overhang.
+    SingleAzimuth {
+        azimuth_deg: f64,
+        overhang: Option<OverhangGeometry>,
+    },
     /// A surface with unknown azimuth: average over uniformly spaced
-    /// azimuths.
+    /// azimuths. Overhangs require a known azimuth, so this carries none.
     Omnidirectional { num_samples: usize },
 }
 
@@ -602,11 +762,25 @@ impl PrecomputedOrientation {
     /// A surface with a known azimuth.
     #[must_use]
     pub fn single_azimuth(tilt_deg: f64, azimuth_deg: f64) -> Self {
+        Self::single_azimuth_with_overhang(tilt_deg, azimuth_deg, None)
+    }
+
+    /// A surface with a known azimuth and an optional geometric overhang
+    /// that attenuates its beam and sky-dome irradiance.
+    #[must_use]
+    pub fn single_azimuth_with_overhang(
+        tilt_deg: f64,
+        azimuth_deg: f64,
+        overhang: Option<OverhangGeometry>,
+    ) -> Self {
         let tilt_rad = tilt_deg.to_radians();
         Self {
             cos_tilt: libm::cos(tilt_rad),
             sin_tilt: libm::sin(tilt_rad),
-            sampling: OrientationSampling::SingleAzimuth { azimuth_deg },
+            sampling: OrientationSampling::SingleAzimuth {
+                azimuth_deg,
+                overhang,
+            },
             night: RawPoa {
                 direct_w_m2: 0.0,
                 diffuse_w_m2: 0.0,
@@ -631,6 +805,25 @@ impl PrecomputedOrientation {
                 reflected_w_m2: 0.0,
                 angle_of_incidence_rad: night_aoi_rad(num_samples),
             },
+        }
+    }
+
+    /// The overhang's beam and sky-dome attenuation for this orientation
+    /// against `sun`, or `None` when the orientation carries no overhang.
+    fn overhang_shading(&self, sun: &SunGeometry) -> Option<OverhangShading> {
+        match self.sampling {
+            OrientationSampling::SingleAzimuth {
+                azimuth_deg,
+                overhang,
+            } => overhang.map(|overhang| OverhangShading {
+                beam_sunlit_fraction: overhang.beam_sunlit_fraction(
+                    sun.altitude_deg,
+                    azimuth_deg,
+                    sun.azimuth_deg,
+                ),
+                sky_dome_factor: overhang.sky_dome_factor(),
+            }),
+            OrientationSampling::Omnidirectional { .. } => None,
         }
     }
 }
@@ -671,21 +864,10 @@ impl PerezStepSky {
         if ghi <= 0.0 && dni <= 0.0 && dhi <= 0.0 {
             return Self::Night;
         }
-        let solar_alt_deg = 90.0 - solar_zenith_deg;
-        let sun = SunGeometry {
-            sin_alt: libm::sin(solar_alt_deg.to_radians()),
-            cos_alt: libm::cos(solar_alt_deg.to_radians()),
-            azimuth_deg: solar_azimuth_deg,
-        };
         if dhi < PEREZ_MIN_DHI || solar_zenith_deg > PEREZ_ZENITH_LIMIT_DEG {
-            return Self::Isotropic(IsotropicSkyTerms {
-                ghi,
-                dni,
-                dhi,
-                ground_albedo,
-                sun,
-            });
+            return Self::isotropic(sky, solar_zenith_deg, solar_azimuth_deg, ground_albedo);
         }
+        let sun = SunGeometry::new(solar_zenith_deg, solar_azimuth_deg);
         let zenith_rad = solar_zenith_deg.to_radians();
         let am = perez_airmass(solar_zenith_deg, elevation_m);
         let zenith_rad_cubed = zenith_rad * zenith_rad * zenith_rad;
@@ -709,6 +891,32 @@ impl PerezStepSky {
         })
     }
 
+    /// Builds the isotropic fallback for a step, checking the night
+    /// predicate first, without applying the Perez model selection.
+    ///
+    /// [`PerezStepSky::new`] uses this for its low-DHI / high-zenith
+    /// fallback, and the standalone isotropic entry point uses it to force
+    /// the isotropic model, so the isotropic state and its overhang scaling
+    /// have a single implementation.
+    fn isotropic(
+        sky: SkyIrradiance,
+        solar_zenith_deg: f64,
+        solar_azimuth_deg: f64,
+        ground_albedo: f64,
+    ) -> Self {
+        let SkyIrradiance { ghi, dni, dhi } = sky;
+        if ghi <= 0.0 && dni <= 0.0 && dhi <= 0.0 {
+            return Self::Night;
+        }
+        Self::Isotropic(IsotropicSkyTerms {
+            ghi,
+            dni,
+            dhi,
+            ground_albedo,
+            sun: SunGeometry::new(solar_zenith_deg, solar_azimuth_deg),
+        })
+    }
+
     /// Evaluates the step's sky against one precomputed orientation.
     #[must_use]
     pub fn evaluate(&self, orientation: &PrecomputedOrientation) -> RawPoa {
@@ -718,7 +926,7 @@ impl PerezStepSky {
             Self::Perez(terms) => terms.factors(orientation),
         };
         match orientation.sampling {
-            OrientationSampling::SingleAzimuth { azimuth_deg } => factors.sample(azimuth_deg),
+            OrientationSampling::SingleAzimuth { azimuth_deg, .. } => factors.sample(azimuth_deg),
             OrientationSampling::Omnidirectional { num_samples } => {
                 average_samples(num_samples, |azimuth_deg| factors.sample(azimuth_deg))
             }
@@ -736,6 +944,7 @@ impl IsotropicSkyTerms {
             sin_tilt: orientation.sin_tilt,
             direct_dni: self.dni,
             reflected: reflected_component(self.ghi, self.ground_albedo, cos_tilt),
+            shading: orientation.overhang_shading(&self.sun),
             model: DiffuseModel::Isotropic {
                 diffuse: (self.dhi * (1.0 + cos_tilt) * ISOTROPIC_VIEW_FACTOR).max(0.0),
             },
@@ -753,6 +962,7 @@ impl PerezSkyTerms {
             sin_tilt: orientation.sin_tilt,
             direct_dni: self.dni,
             reflected: reflected_component(self.ghi, self.ground_albedo, cos_tilt),
+            shading: orientation.overhang_shading(&self.sun),
             model: DiffuseModel::Perez {
                 dhi: self.dhi,
                 term_iso: (1.0 - self.f1) * (1.0 + cos_tilt) * ISOTROPIC_VIEW_FACTOR,
@@ -762,6 +972,16 @@ impl PerezSkyTerms {
             },
         }
     }
+}
+
+/// An overhang's attenuation for one orientation: the beam sunlit fraction
+/// applied to the direct and circumsolar irradiance, and the sky-dome factor
+/// applied to the isotropic sky-diffuse component. Both are `1.0` when the
+/// orientation carries no overhang.
+#[derive(Clone, Copy, Debug)]
+struct OverhangShading {
+    beam_sunlit_fraction: f64,
+    sky_dome_factor: f64,
 }
 
 /// The step's irradiance factors after the orientation's tilt is applied.
@@ -775,6 +995,7 @@ struct OrientationFactors {
     sin_tilt: f64,
     direct_dni: f64,
     reflected: f64,
+    shading: Option<OverhangShading>,
     model: DiffuseModel,
 }
 
@@ -798,8 +1019,12 @@ impl OrientationFactors {
     fn sample(&self, azimuth_deg: f64) -> RawPoa {
         let aoi_rad = self.angle_of_incidence_rad(azimuth_deg);
         let cos_aoi = libm::cos(aoi_rad);
+        let (beam_sunlit_fraction, sky_dome_factor) = match self.shading {
+            None => (1.0, 1.0),
+            Some(shading) => (shading.beam_sunlit_fraction, shading.sky_dome_factor),
+        };
         let diffuse = match self.model {
-            DiffuseModel::Isotropic { diffuse } => diffuse,
+            DiffuseModel::Isotropic { diffuse } => sky_dome_factor * diffuse,
             DiffuseModel::Perez {
                 dhi,
                 term_iso,
@@ -808,12 +1033,12 @@ impl OrientationFactors {
                 term_hz,
             } => {
                 let a = cos_aoi.max(0.0);
-                (dhi * (term_iso + f1 * a / b + term_hz)).max(0.0)
+                dhi * (sky_dome_factor * term_iso + beam_sunlit_fraction * f1 * a / b + term_hz)
             }
         };
         RawPoa {
-            direct_w_m2: (self.direct_dni * cos_aoi).max(0.0),
-            diffuse_w_m2: diffuse,
+            direct_w_m2: (beam_sunlit_fraction * self.direct_dni * cos_aoi).max(0.0),
+            diffuse_w_m2: diffuse.max(0.0),
             reflected_w_m2: self.reflected,
             angle_of_incidence_rad: aoi_rad,
         }
@@ -983,6 +1208,46 @@ pub fn perez_tilted_irradiance(
     into_surface_irradiance(surface_id, step.evaluate(&orientation))
 }
 
+/// Perez (1990) tilted irradiance with an optional geometric overhang.
+///
+/// With `overhang == None` this is exactly [`perez_tilted_irradiance`], bit
+/// for bit. With `Some`, the overhang scales the direct and circumsolar beam
+/// by its sunlit fraction and the isotropic sky-dome component by its
+/// sky-dome factor, leaving the horizon band, ground reflection, and angle
+/// of incidence unchanged.
+///
+/// The shaded path evaluates the same hoisted [`PerezStepSky`] and
+/// [`PrecomputedOrientation`] engine that `EnvironmentManager` drives, so a
+/// standalone caller and the runtime projection agree bit for bit.
+#[must_use]
+pub fn perez_tilted_irradiance_with_overhang(
+    surface_id: u32,
+    sky: SkyIrradiance,
+    sun: SunPosition,
+    surface: SurfaceOrientation,
+    ground_albedo: f64,
+    elevation_m: f64,
+    overhang: Option<OverhangGeometry>,
+) -> SurfaceIrradiance {
+    if overhang.is_none() {
+        return perez_tilted_irradiance(surface_id, sky, sun, surface, ground_albedo, elevation_m);
+    }
+    let step = PerezStepSky::new(
+        sky,
+        sun.zenith_deg,
+        sun.azimuth_deg,
+        ground_albedo,
+        extraterrestrial_irradiance(sun.day_of_year),
+        elevation_m,
+    );
+    let orientation = PrecomputedOrientation::single_azimuth_with_overhang(
+        surface.tilt_deg,
+        surface.azimuth_deg,
+        overhang,
+    );
+    into_surface_irradiance(surface_id, step.evaluate(&orientation))
+}
+
 /// Isotropic (Liu & Jordan 1963) diffuse sky model.
 ///
 /// The public isotropic entry point. [`perez_tilted_irradiance`] evaluates
@@ -1022,6 +1287,50 @@ pub fn isotropic_tilted_irradiance(
         reflected_w_m2: reflected,
         angle_of_incidence_rad: aoi_rad,
     }
+}
+
+/// Isotropic (Liu & Jordan 1963) diffuse sky model with an optional geometric
+/// overhang.
+///
+/// With `overhang == None` this is exactly [`isotropic_tilted_irradiance`],
+/// bit for bit. With `Some`, the overhang scales the beam by its sunlit
+/// fraction and the sky-dome diffuse by its sky-dome factor, leaving ground
+/// reflection and angle of incidence unchanged. It forces the isotropic
+/// model regardless of DHI or solar zenith, so a caller that has already
+/// chosen isotropic gets exactly that model.
+#[must_use]
+pub fn isotropic_tilted_irradiance_with_overhang(
+    surface_id: u32,
+    sky: SkyIrradiance,
+    sun: SunPosition,
+    surface: SurfaceOrientation,
+    ground_albedo: f64,
+    overhang: Option<OverhangGeometry>,
+) -> SurfaceIrradiance {
+    if overhang.is_none() {
+        let aoi = angle_of_incidence(
+            surface.tilt_deg,
+            surface.azimuth_deg,
+            90.0 - sun.zenith_deg,
+            sun.azimuth_deg,
+        );
+        return isotropic_tilted_irradiance(
+            surface_id,
+            sky.ghi,
+            sky.dni,
+            sky.dhi,
+            aoi,
+            surface.tilt_deg,
+            ground_albedo,
+        );
+    }
+    let step = PerezStepSky::isotropic(sky, sun.zenith_deg, sun.azimuth_deg, ground_albedo);
+    let orientation = PrecomputedOrientation::single_azimuth_with_overhang(
+        surface.tilt_deg,
+        surface.azimuth_deg,
+        overhang,
+    );
+    into_surface_irradiance(surface_id, step.evaluate(&orientation))
 }
 
 /// Window transmitted solar gain (W).
@@ -1679,6 +1988,395 @@ mod tests {
             snow.reflected_w_m2,
             bare.reflected_w_m2
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Overhang geometry and shaded plane-of-array irradiance
+    //
+    // `OverhangGeometry` carries the exact 2D infinite-width beam and
+    // sky-dome factors, and the hoisted engine applies them to direct and
+    // circumsolar beam and to isotropic sky-diffuse while leaving the
+    // horizon band, ground reflection, and angle of incidence untouched.
+    // -----------------------------------------------------------------------
+
+    fn overhang() -> OverhangGeometry {
+        OverhangGeometry::new(1.5, 0.5, 2.0).expect("valid overhang")
+    }
+
+    #[test]
+    fn overhang_beam_sunlit_fraction_matches_profile_angle_oracles() {
+        let overhang = overhang();
+        let direct = overhang.beam_sunlit_fraction(45.0, 180.0, 180.0);
+        assert!((direct - 0.5).abs() < 1e-12, "alt 45 delta 0: {direct}");
+
+        let low_sun = overhang.beam_sunlit_fraction(20.0, 180.0, 180.0);
+        assert!(
+            (low_sun - 0.977_022).abs() < 1e-5,
+            "alt 20 delta 0: {low_sun}"
+        );
+        assert_eq!(overhang.beam_sunlit_fraction(10.0, 180.0, 180.0), 1.0);
+
+        // At 30 deg altitude and 30 deg azimuth offset, the vertical
+        // profile projection is exactly 1 m, leaving 1.5 m of the 2 m
+        // window sunlit.
+        let off_normal = overhang.beam_sunlit_fraction(30.0, 180.0, 210.0);
+        assert!(
+            (off_normal - 0.75).abs() < 1e-12,
+            "alt 30 delta 30: {off_normal}"
+        );
+
+        assert_eq!(overhang.beam_sunlit_fraction(45.0, 180.0, 240.0), 0.0);
+        assert_eq!(overhang.beam_sunlit_fraction(0.0, 180.0, 180.0), 1.0);
+        assert_eq!(overhang.beam_sunlit_fraction(-10.0, 180.0, 180.0), 1.0);
+        assert_eq!(overhang.beam_sunlit_fraction(45.0, 180.0, 270.0), 0.0);
+        assert_eq!(overhang.beam_sunlit_fraction(45.0, 180.0, 300.0), 0.0);
+        let zenith = overhang.beam_sunlit_fraction(90.0, 180.0, 180.0);
+        assert!(zenith.is_finite() && zenith == 0.0, "zenith: {zenith}");
+
+        // Azimuth wraparound: 350 deg solar on a 10 deg surface is the same
+        // 20 deg offset as 20 deg solar on a 0 deg surface.
+        let wrapped = overhang.beam_sunlit_fraction(45.0, 10.0, 350.0);
+        let direct_offset = overhang.beam_sunlit_fraction(45.0, 0.0, 20.0);
+        assert!(
+            (wrapped - direct_offset).abs() < 1e-12,
+            "wraparound: {wrapped} vs {direct_offset}"
+        );
+    }
+
+    #[test]
+    fn overhang_beam_sunlit_fraction_decreases_with_depth_and_altitude() {
+        let mut previous = f64::INFINITY;
+        for depth in [0.05, 0.1, 0.25, 0.5, 1.0, 1.5, 3.0, 6.0, 12.0] {
+            let overhang = OverhangGeometry::new(depth, 0.5, 2.0).expect("valid");
+            let fraction = overhang.beam_sunlit_fraction(30.0, 180.0, 180.0);
+            assert!((0.0..=1.0).contains(&fraction), "depth {depth}: {fraction}");
+            assert!(
+                fraction <= previous,
+                "depth {depth}: {fraction} > {previous}"
+            );
+            previous = fraction;
+        }
+
+        let overhang = overhang();
+        let mut previous = f64::INFINITY;
+        for altitude in [1.0, 5.0, 10.0, 20.0, 30.0, 45.0, 60.0, 75.0, 85.0] {
+            let fraction = overhang.beam_sunlit_fraction(altitude, 180.0, 180.0);
+            assert!(
+                (0.0..=1.0).contains(&fraction),
+                "altitude {altitude}: {fraction}"
+            );
+            assert!(
+                fraction <= previous,
+                "altitude {altitude}: {fraction} > {previous}"
+            );
+            previous = fraction;
+        }
+    }
+
+    #[test]
+    fn overhang_sky_dome_factor_matches_hottel_oracles() {
+        let flush = OverhangGeometry::new(1.0, 0.0, 1.0).expect("valid");
+        let expected = 1.0 / (1.0 + 2.0_f64.sqrt());
+        assert!(
+            (flush.sky_dome_factor() - expected).abs() < 1e-9,
+            "flush: {}",
+            flush.sky_dome_factor()
+        );
+
+        let raised = overhang();
+        assert!(
+            (raised.sky_dome_factor() - 0.667_168_558_669_230_2).abs() < 1e-15,
+            "raised head: {}",
+            raised.sky_dome_factor()
+        );
+
+        let deep = OverhangGeometry::new(1e6, 0.5, 2.0).expect("valid");
+        let deep_factor = deep.sky_dome_factor();
+        assert!(
+            deep_factor.is_finite() && deep_factor > 0.0 && deep_factor < 1e-5,
+            "deep: {deep_factor}"
+        );
+
+        let shallow = OverhangGeometry::new(1e-9, 0.5, 2.0).expect("valid");
+        let shallow_factor = shallow.sky_dome_factor();
+        assert!(
+            shallow_factor.is_finite()
+                && shallow_factor <= 1.0
+                && (1.0 - shallow_factor).abs() < 1e-6,
+            "shallow: {shallow_factor}"
+        );
+    }
+
+    #[test]
+    fn overhang_constructor_rejects_invalid_dimensions() {
+        for (depth, top, height) in [
+            (0.0, 0.5, 2.0),
+            (-1.0, 0.5, 2.0),
+            (1.0, -0.5, 2.0),
+            (1.0, 0.5, 0.0),
+            (1.0, 0.5, -2.0),
+            (f64::NAN, 0.5, 2.0),
+            (1.0, f64::NAN, 2.0),
+            (1.0, 0.5, f64::NAN),
+            (f64::INFINITY, 0.5, 2.0),
+            (1.0, f64::INFINITY, 2.0),
+            (1.0, 0.5, f64::INFINITY),
+            (1.0, f64::NEG_INFINITY, 2.0),
+            (1.0, f64::MAX, f64::MAX),
+        ] {
+            assert!(
+                OverhangGeometry::new(depth, top, height).is_none(),
+                "accepted ({depth}, {top}, {height})"
+            );
+        }
+        assert!(OverhangGeometry::new(1.0, 0.0, 2.0).is_some());
+        let valid = overhang();
+        assert_eq!(valid.depth_m(), 1.5);
+        assert_eq!(valid.top_offset_m(), 0.5);
+        assert_eq!(valid.height_m(), 2.0);
+    }
+
+    #[test]
+    fn overhang_none_paths_are_bit_identical_to_the_unshaded_functions() {
+        let sky = sky(500.0, 400.0, 100.0);
+        let sun = sun(45.0, 180.0, 172);
+        let surface = orient(90.0, 180.0);
+
+        let unshaded = perez_tilted_irradiance(7, sky, sun, surface, 0.2, 120.0);
+        let with_none =
+            perez_tilted_irradiance_with_overhang(7, sky, sun, surface, 0.2, 120.0, None);
+        assert_surface_bits_eq(&with_none, &unshaded, "perez with overhang None");
+
+        let step = PerezStepSky::new(
+            sky,
+            sun.zenith_deg,
+            sun.azimuth_deg,
+            0.2,
+            extraterrestrial_irradiance(sun.day_of_year),
+            120.0,
+        );
+        let orientation =
+            PrecomputedOrientation::single_azimuth(surface.tilt_deg, surface.azimuth_deg);
+        let evaluated = into_surface_irradiance(7, step.evaluate(&orientation));
+        assert_surface_bits_eq(&evaluated, &unshaded, "engine single azimuth");
+
+        let aoi = angle_of_incidence(90.0, 180.0, 90.0 - sun.zenith_deg, sun.azimuth_deg);
+        let unshaded_iso =
+            isotropic_tilted_irradiance(7, sky.ghi, sky.dni, sky.dhi, aoi, 90.0, 0.2);
+        let iso_none = isotropic_tilted_irradiance_with_overhang(7, sky, sun, surface, 0.2, None);
+        assert_surface_bits_eq(&iso_none, &unshaded_iso, "isotropic with overhang None");
+    }
+
+    #[test]
+    fn perez_with_overhang_matches_the_hoisted_engine_bit_for_bit() {
+        let overhang = overhang();
+        let sky = sky(600.0, 450.0, 120.0);
+        let sun = sun(40.0, 200.0, 172);
+        let surface = orient(90.0, 180.0);
+
+        let standalone =
+            perez_tilted_irradiance_with_overhang(7, sky, sun, surface, 0.2, 120.0, Some(overhang));
+        let step = PerezStepSky::new(
+            sky,
+            sun.zenith_deg,
+            sun.azimuth_deg,
+            0.2,
+            extraterrestrial_irradiance(sun.day_of_year),
+            120.0,
+        );
+        let orientation = PrecomputedOrientation::single_azimuth_with_overhang(
+            surface.tilt_deg,
+            surface.azimuth_deg,
+            Some(overhang),
+        );
+        let engine = into_surface_irradiance(7, step.evaluate(&orientation));
+        assert_surface_bits_eq(&standalone, &engine, "perez with overhang engine unity");
+    }
+
+    #[test]
+    fn overhang_scales_beam_and_dome_on_the_isotropic_path() {
+        let overhang = overhang();
+        let sky = sky(300.0, 200.0, 150.0);
+        let sun = sun(50.0, 200.0, 172);
+        let surface = orient(90.0, 180.0);
+
+        let unshaded = isotropic_tilted_irradiance_with_overhang(7, sky, sun, surface, 0.2, None);
+        let shaded =
+            isotropic_tilted_irradiance_with_overhang(7, sky, sun, surface, 0.2, Some(overhang));
+
+        let f_beam = overhang.beam_sunlit_fraction(
+            90.0 - sun.zenith_deg,
+            surface.azimuth_deg,
+            sun.azimuth_deg,
+        );
+        let r_dome = overhang.sky_dome_factor();
+
+        assert_eq!(
+            shaded.angle_of_incidence_rad.to_bits(),
+            unshaded.angle_of_incidence_rad.to_bits(),
+            "aoi unchanged"
+        );
+        assert_eq!(
+            shaded.reflected_w_m2.to_bits(),
+            unshaded.reflected_w_m2.to_bits(),
+            "reflected unchanged"
+        );
+
+        let expected_direct =
+            (f_beam * sky.dni * libm::cos(unshaded.angle_of_incidence_rad)).max(0.0);
+        assert_eq!(
+            shaded.direct_w_m2.to_bits(),
+            expected_direct.to_bits(),
+            "beam scales by f_beam"
+        );
+
+        let expected_diffuse = (r_dome * unshaded.diffuse_w_m2).max(0.0);
+        assert_eq!(
+            shaded.diffuse_w_m2.to_bits(),
+            expected_diffuse.to_bits(),
+            "dome scales by R_dome"
+        );
+    }
+
+    /// The documented shaded Perez composition, written independently from
+    /// the production engine so the component scaling is pinned. The
+    /// overhang factors come from the public `OverhangGeometry` methods,
+    /// which the analytical tests above verify separately.
+    fn reference_shaded_perez_poa(
+        sky: SkyIrradiance,
+        sun: SunPosition,
+        surface: SurfaceOrientation,
+        ground_albedo: f64,
+        elevation_m: f64,
+        overhang: OverhangGeometry,
+    ) -> RawPoa {
+        let SkyIrradiance { ghi, dni, dhi } = sky;
+        let solar_alt_deg = 90.0 - sun.zenith_deg;
+        let aoi = angle_of_incidence(
+            surface.tilt_deg,
+            surface.azimuth_deg,
+            solar_alt_deg,
+            sun.azimuth_deg,
+        );
+        let aoi_rad = aoi.to_radians();
+        let zenith_rad = sun.zenith_deg.to_radians();
+        let tilt_rad = surface.tilt_deg.to_radians();
+        let i0 = extraterrestrial_irradiance(sun.day_of_year);
+        let am = perez_airmass(sun.zenith_deg, elevation_m);
+        let zenith_rad_cubed = zenith_rad * zenith_rad * zenith_rad;
+        let epsilon = ((dhi + dni) / dhi + PEREZ_KAPPA * zenith_rad_cubed)
+            / (1.0 + PEREZ_KAPPA * zenith_rad_cubed);
+        let delta = dhi * am / i0;
+        let c = &PEREZ_COEFFICIENTS[perez_bin(epsilon)];
+        let f1 = (c[0] + c[1] * delta + c[2] * zenith_rad).max(0.0);
+        let f2 = c[3] + c[4] * delta + c[5] * zenith_rad;
+        let a = libm::cos(aoi_rad).max(0.0);
+        let b = libm::cos(zenith_rad).max(COS_85_DEG);
+        let f_beam =
+            overhang.beam_sunlit_fraction(solar_alt_deg, surface.azimuth_deg, sun.azimuth_deg);
+        let r_dome = overhang.sky_dome_factor();
+        let term_iso = (1.0 - f1) * (1.0 + libm::cos(tilt_rad)) * ISOTROPIC_VIEW_FACTOR;
+        RawPoa {
+            direct_w_m2: (f_beam * dni * libm::cos(aoi_rad)).max(0.0),
+            diffuse_w_m2: (dhi
+                * (r_dome * term_iso + f_beam * f1 * a / b + f2 * libm::sin(tilt_rad)))
+            .max(0.0),
+            reflected_w_m2: (ghi
+                * ground_albedo
+                * (1.0 - libm::cos(tilt_rad))
+                * ISOTROPIC_VIEW_FACTOR)
+                .max(0.0),
+            angle_of_incidence_rad: aoi_rad,
+        }
+    }
+
+    #[test]
+    fn overhang_scales_perez_beam_circumsolar_and_dome_components() {
+        let overhang = overhang();
+        for (sky, sun, surface) in [
+            (
+                sky(700.0, 600.0, 120.0),
+                sun(30.0, 190.0, 172),
+                orient(90.0, 180.0),
+            ),
+            (
+                sky(400.0, 250.0, 180.0),
+                sun(60.0, 240.0, 80),
+                orient(90.0, 200.0),
+            ),
+            (
+                sky(900.0, 800.0, 90.0),
+                sun(15.0, 150.0, 355),
+                orient(90.0, 160.0),
+            ),
+        ] {
+            let shaded = perez_tilted_irradiance_with_overhang(
+                7,
+                sky,
+                sun,
+                surface,
+                0.2,
+                120.0,
+                Some(overhang),
+            );
+            let expected = into_surface_irradiance(
+                7,
+                reference_shaded_perez_poa(sky, sun, surface, 0.2, 120.0, overhang),
+            );
+            assert_surface_bits_eq(&shaded, &expected, "shaded perez composition");
+        }
+    }
+
+    #[test]
+    fn overhang_applies_identically_under_the_isotropic_fallback() {
+        let overhang = overhang();
+        let surface = orient(90.0, 180.0);
+        // A DHI below the Perez minimum forces the isotropic fallback.
+        let low_dhi = sky(80.0, 60.0, 0.5);
+        let low_sun = sun(40.0, 180.0, 172);
+        // A solar zenith beyond the Perez limit forces it too.
+        let high_zenith = sky(200.0, 100.0, 60.0);
+        let high_sun = sun(88.0, 180.0, 172);
+
+        for (sky, sun) in [(low_dhi, low_sun), (high_zenith, high_sun)] {
+            let via_perez = perez_tilted_irradiance_with_overhang(
+                7,
+                sky,
+                sun,
+                surface,
+                0.2,
+                0.0,
+                Some(overhang),
+            );
+            let via_isotropic = isotropic_tilted_irradiance_with_overhang(
+                7,
+                sky,
+                sun,
+                surface,
+                0.2,
+                Some(overhang),
+            );
+            assert_surface_bits_eq(&via_perez, &via_isotropic, "isotropic fallback unity");
+
+            let unshaded = perez_tilted_irradiance(7, sky, sun, surface, 0.2, 0.0);
+            assert!(
+                via_isotropic.direct_w_m2 <= unshaded.direct_w_m2,
+                "beam not attenuated: {} vs {}",
+                via_isotropic.direct_w_m2,
+                unshaded.direct_w_m2
+            );
+            assert!(
+                via_isotropic.diffuse_w_m2 <= unshaded.diffuse_w_m2,
+                "dome not attenuated: {} vs {}",
+                via_isotropic.diffuse_w_m2,
+                unshaded.diffuse_w_m2
+            );
+        }
+    }
+
+    #[test]
+    fn surface_irradiance_stays_forty_bytes() {
+        assert_eq!(std::mem::size_of::<SurfaceIrradiance>(), 40);
     }
 
     #[test]
