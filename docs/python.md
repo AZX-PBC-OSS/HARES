@@ -392,6 +392,45 @@ name; a unit that names none fails when the dwelling is built.
   `hpwh_winter_cop_under_the_vapour_conserving_blend_against_the_rh_average`
   test in `hares-equipment`).
 
+## Equipment overrides
+
+The `overrides` keyword on `Dwelling.from_hpxml`, `DwellingBlueprint.from_hpxml`
+and `DwellingConfig` retypes equipment parameters at assembly, after defaults
+and autosizing. A key targets an equipment by class or instance name, applied
+in ascending precedence: the wildcard (`all` or `*`), the class name (`"PV"`),
+then the instance name (`"PV #2"`), each later layer winning field by field.
+An instance key reuses its class's schema: it validates against the same
+typed fields the class entry accepts.
+
+`Dwelling.equipment_names()` lists the names the assembled dwelling accepts
+as keys. A class with several units is canonically numbered (`"PV #1"`,
+`"PV #2"`, ...), and a single-instance unit added through a blueprint may
+carry a custom instance name instead (the equipment object's `name`
+argument, which becomes the spec's `instance_name`). Keys match class and
+instance names, never a `SystemIdentifier`. An unknown key (a numbered name
+on a single-unit home, an ordinal past the last unit, a removed unit) raises
+`HaresEquipmentError` naming the key and the names the dwelling accepts.
+
+```python
+from datetime import timedelta
+from hares import Dwelling, SimulationConfig
+
+dw = Dwelling.from_hpxml(
+    "building.xml",
+    None,
+    "weather.epw",
+    config=SimulationConfig(start_time="2023-06-01", duration=timedelta(days=1)),
+    overrides={
+        # Reaches both arrays.
+        "PV": {"capacity_w": 6000.0, "export_limit_w": 2000.0},
+        # Replaces the capacity and export cap of the second array alone.
+        "PV #2": {"capacity_w": 4000.0, "export_limit_w": 500.0},
+    },
+)
+dw.initialize()
+# PV #1: 6000 W nameplate, capped at 2000 W. PV #2: 4000 W, capped at 500 W.
+```
+
 ## EV driver mode
 
 `EV` takes a keyword-only `driver_mode` and reports the configured value
