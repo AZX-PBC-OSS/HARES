@@ -13,6 +13,7 @@ from hares import (
     ElectricFurnace,
     ElectricResistanceWH,
     EndUse,
+    FuelType,
     GasBoiler,
     GasFurnace,
     GasWaterHeater,
@@ -332,6 +333,109 @@ def test_gas_boiler_explicit_capacity():
         dw.step()
 
 
+COMBUSTION_FUELS = [
+    FuelType.Gas,
+    FuelType.Propane,
+    FuelType.Oil,
+    FuelType.Wood,
+    FuelType.Coal,
+    FuelType.WoodPellet,
+]
+
+
+def test_combustion_furnace_rejects_electric_and_no_fuel():
+    """A combustion furnace refuses the electric and no-fuel variants."""
+    for bad in (FuelType.Electric, FuelType.NoFuel):
+        with pytest.raises(ValueError, match="combustion fuel") as exc_info:
+            GasFurnace("BadFuel", capacity_w=10000, fuel_type=bad)
+        assert "GasFurnace" in str(exc_info.value)
+        assert str(bad) in str(exc_info.value)
+
+
+def test_combustion_boiler_rejects_electric_and_no_fuel():
+    """A combustion boiler refuses the electric and no-fuel variants."""
+    for bad in (FuelType.Electric, FuelType.NoFuel):
+        with pytest.raises(ValueError, match="combustion fuel") as exc_info:
+            GasBoiler("BadFuel", capacity_w=10000, fuel_type=bad)
+        assert "GasBoiler" in str(exc_info.value)
+        assert str(bad) in str(exc_info.value)
+
+
+@pytest.mark.parametrize("fuel", COMBUSTION_FUELS)
+@pytest.mark.parametrize("autosize", [True, False])
+def test_combustion_furnace_fuel_reaches_the_dwelling(fuel, autosize):
+    """The fuel a Python GasFurnace declares reaches the assembled
+    equipment's descriptor, for both the autosized and explicit-capacity
+    construction paths."""
+    bp = _make_blueprint()
+    bp.remove_equipment_by_end_use([EndUse.HVAC_HEATING])
+    if autosize:
+        furnace = GasFurnace("FuelFurnace", autosize=True, afue=0.9, fuel_type=fuel)
+    else:
+        furnace = GasFurnace(
+            "FuelFurnace", autosize=False, capacity_w=15000, afue=0.9, fuel_type=fuel
+        )
+    bp.add_equipment(furnace)
+    dw = bp.build()
+    dw.initialize()
+    assert furnace.fuel_type == fuel
+    descriptors = {d.name: d for d in dw.equipment_descriptors()}
+    assert descriptors["FuelFurnace"].fuel_type == fuel
+    for _ in range(3):
+        dw.step()
+
+
+@pytest.mark.parametrize("fuel", COMBUSTION_FUELS)
+@pytest.mark.parametrize("autosize", [True, False])
+def test_combustion_boiler_fuel_reaches_the_dwelling(fuel, autosize):
+    """The fuel a Python GasBoiler declares reaches the assembled
+    equipment's descriptor, for both the autosized and explicit-capacity
+    construction paths."""
+    bp = _make_blueprint()
+    bp.remove_equipment_by_end_use([EndUse.HVAC_HEATING])
+    if autosize:
+        boiler = GasBoiler("FuelBoiler", autosize=True, afue=0.9, fuel_type=fuel)
+    else:
+        boiler = GasBoiler(
+            "FuelBoiler", autosize=False, capacity_w=15000, afue=0.9, fuel_type=fuel
+        )
+    bp.add_equipment(boiler)
+    dw = bp.build()
+    dw.initialize()
+    assert boiler.fuel_type == fuel
+    descriptors = {d.name: d for d in dw.equipment_descriptors()}
+    assert descriptors["FuelBoiler"].fuel_type == fuel
+    for _ in range(3):
+        dw.step()
+
+
+def test_combustion_heating_defaults_to_natural_gas():
+    """Omitting fuel_type or passing None selects natural gas, not no-fuel."""
+    furnace = GasFurnace("DefaultFuelFurnace", capacity_w=10000)
+    boiler = GasBoiler("DefaultFuelBoiler", capacity_w=10000)
+    explicit_default_furnace = GasFurnace(
+        "ExplicitDefaultFuelFurnace", capacity_w=10000, fuel_type=None
+    )
+    explicit_default_boiler = GasBoiler(
+        "ExplicitDefaultFuelBoiler", capacity_w=10000, fuel_type=None
+    )
+    assert furnace.fuel_type == FuelType.Gas
+    assert boiler.fuel_type == FuelType.Gas
+    assert explicit_default_furnace.fuel_type == FuelType.Gas
+    assert explicit_default_boiler.fuel_type == FuelType.Gas
+
+
+def test_combustion_fuel_type_is_read_only():
+    """The declared fuel cannot drift from the assembled equipment config."""
+    furnace = GasFurnace("ReadOnlyFuelFurnace", capacity_w=10000)
+    boiler = GasBoiler("ReadOnlyFuelBoiler", capacity_w=10000)
+    for equipment in (furnace, boiler):
+        with pytest.raises(AttributeError):
+            setattr(  # noqa: B010  # deliberate write to verify the read-only contract
+                equipment, "fuel_type", FuelType.Oil
+            )
+
+
 def test_electric_furnace_replaces_gas_furnace():
     """ElectricFurnace can replace GasFurnace in a blueprint."""
     bp = _make_blueprint()
@@ -445,6 +549,29 @@ def test_indirect_tank_rejects_electrical_bus_id():
 def test_afue_out_of_range_gas_boiler_raises():
     with pytest.raises(ValueError, match="afue must be between"):
         GasBoiler("bad", capacity_w=20000, afue=2.0)
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [ElectricBaseboard, ElectricBoiler, ElectricFurnace],
+    ids=["baseboard", "boiler", "furnace"],
+)
+@pytest.mark.parametrize(
+    "bad_eir",
+    [0.0, -1.0, float("nan"), float("inf"), float("-inf")],
+    ids=["zero", "negative", "nan", "infinite", "neg-infinite"],
+)
+def test_electric_resistance_rejects_non_positive_or_non_finite_eir(
+    factory, bad_eir: float
+) -> None:
+    with pytest.raises(ValueError, match="eir must be positive and finite"):
+        factory("Bad", autosize=False, capacity_w=10_000.0, eir=bad_eir)
+
+
+def test_electric_resistance_accepts_positive_finite_eir() -> None:
+    for factory in (ElectricBaseboard, ElectricBoiler, ElectricFurnace):
+        unit = factory("Ok", autosize=False, capacity_w=10_000.0, eir=1.15)
+        assert unit.eir == pytest.approx(1.15)
 
 
 def test_uef_out_of_range_tankless_raises():

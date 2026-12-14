@@ -39,7 +39,7 @@ use hares_types::{
 use crate::columns::{
     bus_energized_column, bus_net_active_power_column, bus_net_reactive_power_column,
     bus_switchover_unserved_energy_column, bus_voltage_column, end_use_electric_power_column,
-    fuel_reports_gas_power_column, is_reserved_output_column_name,
+    equipment_reports_gas_power_column, is_reserved_output_column_name,
     island_component_excess_power_column, island_component_unserved_power_column,
 };
 use hares_input::hpxml::EquipmentSpec;
@@ -201,7 +201,9 @@ impl VariableDef {
 /// resolution cannot drift.
 #[derive(Debug, Clone)]
 pub struct EquipmentColumnFamilies {
-    /// Whether the equipment burns a fuel that reports a gas power column.
+    /// Whether the equipment burns a combustion fuel (either as its primary
+    /// fuel or via declared [`CoreCapabilities::FUEL`], such as dual-fuel
+    /// backup combustion) and reports a gas power column.
     pub has_gas: bool,
     /// Whether the typed end use carries the HVAC-or-water-heating column
     /// family (setpoint, capacity, COP, speed, fan, main power, runtime
@@ -252,7 +254,7 @@ impl EquipmentColumnFamilies {
         core_capabilities: hares_types::CoreCapabilities,
     ) -> Self {
         Self {
-            has_gas: fuel_reports_gas_power_column(fuel),
+            has_gas: equipment_reports_gas_power_column(fuel, core_capabilities),
             is_hvac: end_use.is_hvac_or_water_heating(),
             is_cooling: end_use.is_cooling_family(),
             is_hp_heater: *end_use == EndUse::HVAC_HEATING

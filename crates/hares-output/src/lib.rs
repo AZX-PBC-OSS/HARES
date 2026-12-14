@@ -36,7 +36,8 @@ pub use columns::{
     RUNTIME_HEATING_SETPOINT_COL, SCHEDULE_SUFFIX, SCHEDULED_COOLING_SETPOINT_COL,
     SCHEDULED_HEATING_SETPOINT_COL, SETPOINT_SUFFIX, SHR_SUFFIX, SOC_SUFFIX, SPEED_SUFFIX,
     SUPPLY_AIR_TEMP_SUFFIX, SUPPLY_TEMP_SUFFIX, end_use_electric_power_column,
-    expected_columns_at_verbosity, fuel_reports_gas_power_column, is_reserved_output_column_name,
+    equipment_reports_gas_power_column, expected_columns_at_verbosity,
+    fuel_reports_gas_power_column, is_reserved_output_column_name,
     parse_end_use_electric_power_column_key,
 };
 pub use metrics::{

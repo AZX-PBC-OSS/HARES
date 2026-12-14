@@ -874,6 +874,11 @@ impl HvacEquipment {
             self.config.fan_power_w_per_m3_s = w_per_m3_s.max(0.0);
         } else if let Some(w_per_cfm) = extract_numeric(config, "fan_power_w_per_cfm") {
             self.config.fan_power_w_per_m3_s = w_per_cfm.max(0.0) * CFM_PER_M3_S;
+        } else {
+            // Re-init without either fan-power channel resets to the default
+            // rather than keeping the previous init's value, so repeated init
+            // calls on one equipment object are idempotent.
+            self.config.fan_power_w_per_m3_s = DEFAULT_FAN_POWER_W_PER_M3_S;
         }
 
         self.config.supply_air_temp_c = extract_numeric(config, "supply_air_temp_c")

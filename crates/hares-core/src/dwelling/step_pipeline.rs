@@ -2822,7 +2822,7 @@ impl StepPipeline {
             );
         }
 
-        let gas_power_w = d.ports.fuel.get(hares_types::FuelType::Gas);
+        let gas_power_w = total_combustion_fuel_w(&d.ports);
 
         // The step result written in place: the zone temperatures copy
         // through `clone_from`, which reuses the buffer's allocation

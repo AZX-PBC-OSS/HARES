@@ -19,7 +19,7 @@ use super::equipment::EquipmentSpec;
 use super::water_heater_ua::{UaInputs, WhCategory, ua_from_energy_factor};
 use super::xml_helpers::{
     child_bool, child_f64, child_f64_in_system, child_temperature_c, child_text, descendants_named,
-    element_id, parse_usage_multiplier,
+    element_id, param_fuel, parse_usage_multiplier,
 };
 use hares_physics::units as conv;
 
@@ -1342,31 +1342,6 @@ fn branch_circuit_from_params(
                     .into(),
             )
         })
-}
-
-/// The water heater's fuel from its rebuild parameters.
-///
-/// An absent or JSON-null parameter is the `Gas` default. A present value
-/// must be a string naming a supported fuel; a non-string or an unrecognized
-/// fuel is a parse error naming the equipment, key, received value, and the
-/// underlying fuel-parser failure.
-fn param_fuel(name: &str, params: &Map<String, Value>) -> Result<FuelType, super::HpxmlError> {
-    let Some(value) = params.get("fuel_type") else {
-        return Ok(FuelType::Gas);
-    };
-    if value.is_null() {
-        return Ok(FuelType::Gas);
-    }
-    let raw = value.as_str().ok_or_else(|| {
-        super::xml_helpers::malformed_rebuild_param(
-            name,
-            "fuel_type",
-            value,
-            "expected a string fuel name",
-        )
-    })?;
-    super::xml_helpers::parse_fuel(Some(raw))
-        .map_err(|err| super::xml_helpers::malformed_rebuild_param(name, "fuel_type", value, err))
 }
 
 /// Build a `GasWaterHeaterConfig` typed config.

@@ -51,6 +51,28 @@ pub(crate) fn malformed_rebuild_param(
     )
 }
 
+/// The equipment's fuel from its rebuild parameters.
+///
+/// An absent or JSON-null parameter is the `Gas` default. A present value
+/// must be a string naming a supported fuel; a non-string or an unrecognized
+/// fuel is a parse error naming the equipment, key, received value, and the
+/// underlying fuel-parser failure.
+pub(crate) fn param_fuel(
+    name: &str,
+    params: &Map<String, Value>,
+) -> Result<FuelType, super::HpxmlError> {
+    let Some(value) = params.get("fuel_type") else {
+        return Ok(FuelType::Gas);
+    };
+    if value.is_null() {
+        return Ok(FuelType::Gas);
+    }
+    let raw = value.as_str().ok_or_else(|| {
+        malformed_rebuild_param(name, "fuel_type", value, "expected a string fuel name")
+    })?;
+    parse_fuel(Some(raw)).map_err(|err| malformed_rebuild_param(name, "fuel_type", value, err))
+}
+
 /// Validate a rebuild's original zone parameter before the typed builders'
 /// `u16` conversions can truncate it or read a wrong type as absent.
 pub(crate) fn validate_rebuild_zone_id(

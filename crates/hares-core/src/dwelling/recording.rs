@@ -319,8 +319,7 @@ impl RecordingLayer {
         if let Some(idx) = dwelling_columns.total_gas {
             // The value is W (SI); the column's declared therms/hour unit
             // converts once in the writer.
-            let gas_w = inputs.ports.fuel.get(hares_types::FuelType::Gas);
-            writer.write(idx, gas_w);
+            writer.write(idx, inputs.step.gas_power_w);
         }
         if let Some(idx) = dwelling_columns.total_reactive {
             writer.write(idx, inputs.net_reactive_var);

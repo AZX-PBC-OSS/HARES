@@ -720,6 +720,70 @@ fn gas_water_heater_pilot_removal_moves_energy_toward_reference() {
     );
 }
 
+/// The committed `cz2a_gas_furnace_ac_res_wh` fixture declares
+/// `<FanPowerWattsPerCFM>0.375</FanPowerWattsPerCFM>`. This drives the real
+/// fixture through the engine and pins that the declared specific fan power
+/// reaches the furnace model end to end: the run draws more heating
+/// electricity than the same fixture with the pre-fix `0.365 W/CFM` fallback
+/// restored through the public equipment override, in the ratio of the two
+/// specific fan powers (within the blower heat's small feedback on the
+/// burner runtime). OCHRE's committed reference draws the same declared
+/// `0.375` fan, so the residual heating-electricity gap is the control and
+/// envelope divergence the parity bands already measure, not a fan-power
+/// question.
+#[test]
+fn furnace_declared_specific_fan_power_reaches_the_parity_run() {
+    const DECLARED_W_PER_CFM: f64 = 0.375;
+    const PRE_FIX_DEFAULT_W_PER_CFM: f64 = 0.365;
+
+    let fixture = discover_fixtures()
+        .expect("failed to discover parity fixtures")
+        .into_iter()
+        .find_map(|fixture| match fixture {
+            DiscoveredFixture::Complete(complete)
+                if complete.id == "cz2a_gas_furnace_ac_res_wh" =>
+            {
+                Some(complete)
+            }
+            _ => None,
+        })
+        .expect("the cz2a gas-furnace parity fixture is committed");
+
+    let actual = run_fixture_columns(&fixture, None).expect("the declared fan-power run");
+    let pre_fix_default = run_fixture_columns(
+        &fixture,
+        Some(serde_json::json!({
+            "Gas Furnace": {
+                "fan_power_w_per_m3_s":
+                    PRE_FIX_DEFAULT_W_PER_CFM / hares_physics::constants::CFM_TO_M3_S
+            }
+        })),
+    )
+    .expect("the pre-fix-default fan-power run");
+    let energy = |columns: &BTreeMap<String, Vec<Option<f64>>>| {
+        integrate_kw_series(&option_series(
+            columns
+                .get("Gas Furnace Electric Power (kW)")
+                .expect("the frame carries the furnace's heating electricity"),
+        ))
+    };
+    let declared_kwh = energy(&actual);
+    let pre_fix_default_kwh = energy(&pre_fix_default);
+    assert!(
+        pre_fix_default_kwh > 0.0,
+        "the pre-fix-default run must draw furnace electricity, got {pre_fix_default_kwh} kWh"
+    );
+    let measured_ratio = declared_kwh / pre_fix_default_kwh;
+    let expected_ratio = DECLARED_W_PER_CFM / PRE_FIX_DEFAULT_W_PER_CFM;
+    assert!(
+        (measured_ratio - expected_ratio).abs() <= 0.01 * expected_ratio,
+        "the fixture's declared {DECLARED_W_PER_CFM} W/CFM fan must scale the furnace draw over \
+         the pre-fix {PRE_FIX_DEFAULT_W_PER_CFM} W/CFM fallback by the declared-to-fallback ratio \
+         (within the blower heat's feedback on the burner runtime): declared {declared_kwh:.6} kWh \
+         against {pre_fix_default_kwh:.6} kWh is {measured_ratio:.6}, not {expected_ratio:.6}"
+    );
+}
+
 /// Runs one fixture at a verbosity-8 frame and reconciles it. All
 /// failures come back as strings so one fixture's violations report
 /// beside the others instead of stopping the corpus at the first.

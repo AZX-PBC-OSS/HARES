@@ -290,14 +290,20 @@ All typed HVAC equipment is covered by the class-defaults table in [power-factor
 
 ### Variants
 
-- **ElectricFurnace**: 100% electrical heating
-- **GasFurnace**: Combustion heating with AFUE efficiency
+- **ElectricFurnace**: Resistance heating with configurable EIR (unity EIR is 100% efficient)
+- **GasFurnace**: Combustion heating with AFUE efficiency. The burned fuel
+  is configurable (`fuel_type`): natural gas, propane, oil, wood, coal, or
+  wood pellets; the electric and no-fuel variants are rejected.
 
 ### Internal Model
 
 - Single-stage rated capacity
 - Gas: `thermal_output = fuel_input * AFUE` (flue losses implicit in AFUE)
-- Electric: `thermal_output = electrical_input * efficiency`
+- Electric: `thermal_output = electrical_input / eir`
+- Fan power from `<FanPowerWattsPerCFM>` (converted to the SI
+  `fan_power_w_per_m3_s` field), then `<FanPowerWatts>`, then the average
+  watts from `<ElectricAuxiliaryEnergy>` over 2080 h, then the
+  `0.365 W/CFM` default
 - Fan power proportional to heating duty
 - **Reactive power**: Gas furnace blower fan PF 0.87 (FAN class in [power-factor.md](./power-factor.md)). Electric furnace is per-component: element PF 1.0 (Q≡0, resistive) + blower fan PF 0.87, Q equals the blower component alone
 
@@ -308,7 +314,7 @@ graph LR
     F["Furnace"]
     F -->|"capacity × duty × duct_dse"| TH["Thermal Port<br/>(Zone)"]
     F -->|"rated × EIR × duty + reactive"| EL["Electrical Port"]
-    F -->|"gas consumption"| FU["Fuel Port<br/>(Gas only)"]
+    F -->|"fuel consumption"| FU["Fuel Port<br/>(configured combustion fuel)"]
 ```
 
 **Telemetry**: `electric_kw`, `thermal_output_w`, `operating_mode`, `supply_air_temp_c`
@@ -322,7 +328,9 @@ graph LR
 ### Variants
 
 - **ElectricBoiler**: Resistance heating
-- **GasBoiler**: Combustion with optional condensing mode
+- **GasBoiler**: Combustion with optional condensing mode. The burned fuel
+  is configurable (`fuel_type`): natural gas, propane, oil, wood, coal, or
+  wood pellets; the electric and no-fuel variants are rejected.
 
 ### Combustion Model (Gas)
 
@@ -331,12 +339,13 @@ graph LR
 
 ### Circulation Pump
 
-Both boilers model a hydronic circulation-pump electric draw from the shared `fan_power_w` config field (0 W when unspecified; HPXML `<extension>/<FanPowerWatts>`). The pump is contactor-switched: rated draw whenever the boiler delivers heat, not modulated by PLR.
+Both boilers model a hydronic circulation-pump electric draw from the shared `fan_power_w` config field (0 W when unspecified; HPXML `<extension>/<FanPowerWatts>`). The pump runs whenever the boiler delivers heat, scaled by the step's duty cycle (the electric boiler's `duty`, the gas boiler's `plr`): full rated draw while firing in discrete cycling, a proportional share in continuous mode.
 
 ### Port Interactions
 
 - **Hydronic loop**: supply/return temperatures, mass flow rate, FluidType (Water/Glycol)
 - **Electrical**: element (electric boiler) plus pump power, reactive per [power-factor.md](./power-factor.md)
+- **Fuel**: the gas boiler's combustion fuel input, carrying the configured `fuel_type`
 - **Thermal**: parasitic losses to zone
 
 **Reactive power**: Gas boiler circulation pump PF 0.84 (PUMPS class, primary component). Electric boiler is per-component: element PF 1.0 (Q ≡ 0, primary) + circulation pump PF 0.84 (`LOOP_PUMP_ZIP` secondary component).
@@ -458,7 +467,7 @@ Minimum cycle time prevents rapid cycling via `last_mode_switch_at` timestamp.
 
 **Source**: `crates/hares-equipment/src/hvac/baseboard.rs`
 
-Simple resistive heating: efficiency = 1.0, no capacity curves, no duct losses (`duct_dse = 1.0` always). Direct zone heating with `space_fraction` for multi-zone splits.
+Simple resistive heating: `thermal_output = electrical_input / eir` (unity EIR is 100% efficient), no capacity curves, no duct losses (`duct_dse = 1.0` always). Direct zone heating with `space_fraction` for multi-zone splits.
 
 **Reactive power**: PF 1.0 (RESISTANCE class), Q=Some(0.0), pure resistive element per [power-factor.md](./power-factor.md).
 

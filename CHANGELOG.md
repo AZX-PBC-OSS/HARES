@@ -13,6 +13,56 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Changed: electric resistance heating now derives its energy input from
+  the reciprocal of the rated efficiency. `ElectricFurnace`,
+  `ElectricBoiler` and `ElectricBaseboard` had stored the efficiency
+  itself as the EIR, so a unit rated below 100 percent drew less
+  electricity than the heat it delivered; the EIR is now `1 / eta`, a
+  non-finite or out-of-domain efficiency or EIR fails closed at
+  construction, at `validate()` and at `init()`, and a Python resistance
+  constructor carries the direct `eir` so an autosized rebuild preserves
+  it instead of re-reading it as `heating_efficiency`.
+
+- Changed: `GasFurnace` and `ElectricFurnace` now model the specific fan
+  power their HPXML `<extension><FanPowerWattsPerCFM>` states. The
+  parser converts the value to the SI `fan_power_w_per_m3_s` field at the
+  input boundary and gives it precedence over `<FanPowerWatts>` and over
+  the average watts from `<ElectricAuxiliaryEnergy>`, which now divides
+  by `2080 h` (ANSI/RESNET/ICC 301-2019 4.4.6) instead of `8760 h`. A
+  furnace that declared `FanPowerWattsPerCFM` previously fell back to the
+  `0.365 W/CFM` default, understating a `0.5 W/CFM` fan's electricity by
+  27 percent (and reporting a nonzero fan for a `0.0 W/CFM` gravity
+  furnace); the declared value now reaches the model, and `0.0` is
+  preserved.
+
+- Changed: `GasFurnace` and `GasBoiler` carry their typed combustion
+  fuel. HPXML oil, propane, wood, coal and wood-pellet heating systems
+  previously mapped onto the gas classes with `FuelType::Gas` hardcoded
+  on the descriptor, the fuel port and `CoreOutput`; the resolved
+  `fuel_type` now follows the input on all three, the electric and
+  no-fuel variants fail closed, and an autosized rebuild preserves the
+  declared fuel. The step result's historical `gas_power_w` channel and
+  the recorded `Total Gas Power (therms/hour)` column now sum every
+  combustion fuel, matching the per-equipment columns.
+
+- Changed: the boilers scale their circulation pump by the step's duty.
+  `ElectricBoiler` and `GasBoiler` drew the full rated pump whenever they
+  delivered heat; the draw now follows the duty cycle (`duty` for the
+  electric boiler, `plr` for the gas boiler), so the pump electricity,
+  its reactive power and the gas boiler's jacket heat track the delivered
+  heat, while discrete cycling at sub-five-minute steps still draws the
+  full rated pump or nothing.
+
+- Added: the keyword-only `fuel_type` on `GasFurnace` and `GasBoiler`
+  (a `FuelType`, defaulting to natural gas, rejecting `FuelType.Electric`
+  and `FuelType.NoFuel`), and the keyword-only `fan_power_w_per_m3_s` on
+  `GasFurnace` and `ElectricFurnace` (a finite non-negative
+  `W/(m^3/s)` specific fan power). Both are exposed as read-only
+  properties beside the existing `fan_power_w`. The equipment reference in
+  [docs/equipment/hvac.md](docs/equipment/hvac.md) describes the
+  resolved physics, and the numeric movements are recorded under
+  "Numeric changes" in [docs/python.md](docs/python.md).
+
 - Changed: an HPXML `<AirDistribution>` that declares several same-side child
   `<Ducts>` elements now apportions its `<DuctLeakageMeasurement>` across them
   instead of copying the full measurement onto each. Supply and return are

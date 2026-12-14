@@ -3,7 +3,7 @@
 //! Column naming follows OCHRE conventions: `"{Name} {Metric} ({Unit})"`.
 //! Multi-instance equipment includes an instance qualifier: `"Battery #1 SOC (-)"`.
 
-use hares_types::{EndUse, FuelType, ZoneId};
+use hares_types::{CoreCapabilities, EndUse, FuelType, ZoneId};
 
 /// Timestamp column included at every verbosity level.
 const TIMESTAMP_COL: &str = "Time";
@@ -39,6 +39,24 @@ pub fn fuel_reports_gas_power_column(fuel: FuelType) -> bool {
         | FuelType::WoodPellet => true,
         FuelType::Electric | FuelType::None => false,
     }
+}
+
+/// Whether an equipment instance reports a `"{name} Gas Power (therms/hour)"`
+/// column.
+///
+/// True when either the descriptor's primary `fuel` is a combustion fuel or
+/// the equipment declares [`CoreCapabilities::FUEL`] (for example, a dual-fuel
+/// heat pump whose primary fuel stays `Electric` for ZIP and end-use
+/// classification while its combustion backup emits fuel flows).
+///
+/// Shared by [`crate::catalogue::EquipmentColumnFamilies`] for both schema
+/// emission and recorder column binding.
+#[must_use]
+pub fn equipment_reports_gas_power_column(
+    fuel: FuelType,
+    core_capabilities: CoreCapabilities,
+) -> bool {
+    fuel_reports_gas_power_column(fuel) || core_capabilities.contains(CoreCapabilities::FUEL)
 }
 
 /// Zone-level column templates for verbosity 2.

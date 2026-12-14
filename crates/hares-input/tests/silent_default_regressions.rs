@@ -1197,13 +1197,11 @@ fn autosizing_factor_absent_when_not_in_hpxml() {
     );
 }
 
-// --- Ticket 111: resistance_efficiency_from_params silent 1.0 default --------
+// --- resistance_eir_from_params: no silent 1.0 default -----------------------
 //
 // When AnnualHeatingEfficiency is absent from an electric resistance heating
 // system (ElectricResistance, Electric Furnace, Electric Boiler), the parser
-// currently silently returns 1.0.  The ticket requires either a loud error or
-// a debug-logged, cited default.  These tests are FAILING until the fix is
-// applied: they verify Option B (loud error) as the recommended path.
+// rejects the input rather than silently returning 1.0.
 
 /// Electric Furnace without AnnualHeatingEfficiency must produce
 /// MissingField, not silently assume EIR = 1.0.
@@ -1296,6 +1294,44 @@ fn electric_resistance_baseboard_with_explicit_efficiency_resolves() {
         specs.iter().any(|s| s.name == "Electric Baseboard"),
         "expected Electric Baseboard spec in {:?}",
         specs.iter().map(|s| &s.name).collect::<Vec<_>>()
+    );
+}
+
+/// An HPXML electric resistance system stating 90% efficiency resolves to
+/// `eir = 1 / 0.90`, so the runtime draws more electrical input than it
+/// delivers as heat.
+#[test]
+fn electric_resistance_efficiency_resolves_to_reciprocal_eir() {
+    use hares_equipment::hvac::heating_config::ElectricBaseboardConfig;
+
+    let xml = wrap_systems(
+        r#"<Systems>
+          <HVAC>
+            <HeatingSystem>
+              <SystemIdentifier id="er1"/>
+              <HeatingSystemFuel>electricity</HeatingSystemFuel>
+              <HeatingSystemType><ElectricResistance/></HeatingSystemType>
+              <HeatingCapacity>5000</HeatingCapacity>
+              <AnnualHeatingEfficiency><Units>Percent</Units><Value>90.0</Value></AnnualHeatingEfficiency>
+            </HeatingSystem>
+          </HVAC>
+        </Systems>"#,
+    );
+    let specs = resolve(&xml).expect("Electric Baseboard with 90% efficiency must resolve");
+    let baseboard = specs
+        .iter()
+        .find(|s| s.name == "Electric Baseboard")
+        .expect("must emit Electric Baseboard");
+    let cfg: ElectricBaseboardConfig = baseboard
+        .typed_config
+        .as_ref()
+        .expect("typed config must be present")
+        .typed()
+        .expect("must deserialize to ElectricBaseboardConfig");
+    assert!(
+        (cfg.eir - 1.0 / 0.90).abs() < 1e-12,
+        "eir must be 1/0.90, got {}",
+        cfg.eir
     );
 }
 
@@ -1526,4 +1562,72 @@ fn known_compressor_types_resolve_cleanly() {
             "CompressorType={compressor_type:?} must map to number_of_speeds={expected_speeds}"
         );
     }
+}
+
+// --- Heating FanPowerWatts and ElectricAuxiliaryEnergy validation ------------
+
+fn gas_furnace_with_aux_xml(aux_xml: &str) -> String {
+    wrap_systems(&format!(
+        r#"<Systems>
+          <HVAC>
+            <HVACPlant>
+              <HeatingSystem>
+                <SystemIdentifier id="htg1"/>
+                <HeatingSystemType><Furnace/></HeatingSystemType>
+                <HeatingSystemFuel>natural gas</HeatingSystemFuel>
+                <HeatingCapacity>40000</HeatingCapacity>
+                <AnnualHeatingEfficiency><Units>AFUE</Units><Value>0.92</Value></AnnualHeatingEfficiency>
+                {aux_xml}
+              </HeatingSystem>
+            </HVACPlant>
+          </HVAC>
+        </Systems>"#
+    ))
+}
+
+#[test]
+fn heating_negative_fan_power_watts_errors_fail_closed() {
+    let xml =
+        gas_furnace_with_aux_xml("<extension><FanPowerWatts>-100</FanPowerWatts></extension>");
+    expect_invalid_field(
+        resolve(&xml),
+        "HeatingSystem/extension/FanPowerWatts",
+        "HeatingSystem",
+        "-100",
+    );
+}
+
+#[test]
+fn heating_negative_electric_auxiliary_energy_errors_fail_closed() {
+    let xml = gas_furnace_with_aux_xml("<ElectricAuxiliaryEnergy>-2080</ElectricAuxiliaryEnergy>");
+    expect_invalid_field(
+        resolve(&xml),
+        "HeatingSystem/ElectricAuxiliaryEnergy",
+        "HeatingSystem",
+        "-2080",
+    );
+}
+
+#[test]
+fn heating_zero_fan_power_watts_and_auxiliary_energy_resolve_cleanly() {
+    let xml_fan =
+        gas_furnace_with_aux_xml("<extension><FanPowerWatts>0</FanPowerWatts></extension>");
+    let specs_fan = resolve(&xml_fan).expect("zero FanPowerWatts must resolve");
+    let cfg_fan: hares_equipment::GasFurnaceConfig = specs_fan[0]
+        .typed_config
+        .as_ref()
+        .expect("typed furnace config")
+        .typed()
+        .expect("GasFurnaceConfig");
+    assert_eq!(cfg_fan.fan_power_w, Some(0.0));
+
+    let xml_eae = gas_furnace_with_aux_xml("<ElectricAuxiliaryEnergy>0</ElectricAuxiliaryEnergy>");
+    let specs_eae = resolve(&xml_eae).expect("zero ElectricAuxiliaryEnergy must resolve");
+    let cfg_eae: hares_equipment::GasFurnaceConfig = specs_eae[0]
+        .typed_config
+        .as_ref()
+        .expect("typed furnace config")
+        .typed()
+        .expect("GasFurnaceConfig");
+    assert_eq!(cfg_eae.fan_power_w, Some(0.0));
 }

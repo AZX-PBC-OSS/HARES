@@ -227,14 +227,22 @@ pub const HOURS_PER_YEAR: f64 = 8_760.0;
 /// The non-leap year's seconds: 8760 h x 3600 s/h.
 pub const SECONDS_PER_YEAR: f64 = 31_536_000.0;
 
+/// Heating auxiliary operating hours per year [h/year].
+///
+/// ANSI/RESNET/ICC 301-2019 Equation 4.4-5/4.4-6 and DOE 10 CFR 430
+/// Appendix N use 2080 h/yr when converting a heating system's annual
+/// `ElectricAuxiliaryEnergy` (kWh/yr) to average auxiliary watts (fans,
+/// pumps, controls), reflecting heating-season operation rather than
+/// year-round continuous duty. OCHRE hvac.rb:1754 `get_default_boiler_eae`
+/// applies this same divisor when converting boiler `ElectricAuxiliaryEnergy`
+/// to watts.
+pub const HEATING_AUXILIARY_HOURS_PER_YEAR: f64 = 2_080.0;
+
 /// Boiler auxiliary operating hours per year [h/year].
 ///
-/// ANSI/RESNET/ICC 301-2019 Equation 4.4-5 and the ResStock convention
-/// use 2080 h/yr for boiler auxiliary loads (pumps, controls), reflecting
-/// heating-season operation rather than year-round continuous duty.
-/// OCHRE hvac.rb:1754 `get_default_boiler_eae` applies this same divisor
-/// when converting `ElectricAuxiliaryEnergy` (kWh/yr) to watts for boilers.
-pub const BOILER_AUXILIARY_HOURS_PER_YEAR: f64 = 2_080.0;
+/// Alias of [`HEATING_AUXILIARY_HOURS_PER_YEAR`], kept for callers that
+/// name the boiler-specific case.
+pub const BOILER_AUXILIARY_HOURS_PER_YEAR: f64 = HEATING_AUXILIARY_HOURS_PER_YEAR;
 
 // --- Water Heater Performance Coefficients ---
 

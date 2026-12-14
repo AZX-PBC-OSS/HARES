@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use chrono::{Datelike, Duration, NaiveDate, Timelike};
 use hares_core::{Dwelling, DwellingConfig};
 use hares_input::SimulationConfig;
+use hares_types::{ControlSignal, OperatingMode};
 
 #[path = "../../../tests/support/fixture_start.rs"]
 mod fixture_start;
@@ -426,5 +427,130 @@ fn from_config_preserves_hpwh_tank_nodes_and_curves_through_autosizing() {
         (cop - expected_cop).abs() < 1e-6,
         "declared cop_biquadratic_coeffs constant 1.5 must scale rated COP to {expected_cop}, \
          got {cop}"
+    );
+}
+
+/// Every HPXML heating-system fuel label paired with the enum it must
+/// resolve to.
+const COMBUSTION_FUELS: &[(&str, hares_types::FuelType)] = &[
+    ("natural gas", hares_types::FuelType::Gas),
+    ("propane", hares_types::FuelType::Propane),
+    ("fuel oil", hares_types::FuelType::Oil),
+    ("wood", hares_types::FuelType::Wood),
+    ("coal", hares_types::FuelType::Coal),
+    ("wood pellets", hares_types::FuelType::WoodPellet),
+];
+
+/// The minimal single-furnace HPXML with an explicit heating capacity, so
+/// the direct (non-autosized) resolution path builds the typed config.
+fn furnace_with_heating_capacity_hpxml(fuel: &str) -> String {
+    furnace_without_heating_capacity_hpxml().replace(
+        "<HeatingSystemFuel>natural gas</HeatingSystemFuel>",
+        &format!(
+            "<HeatingSystemFuel>{fuel}</HeatingSystemFuel>\
+             <HeatingCapacity units=\"Btu/h\">60000</HeatingCapacity>"
+        ),
+    )
+}
+
+/// The direct (non-autosized) HPXML path keeps the declared combustion fuel
+/// on the assembled equipment's descriptor.
+#[test]
+fn from_config_direct_hpxml_preserves_combustion_fuel() {
+    for (label, expected) in COMBUSTION_FUELS {
+        let hpxml = furnace_with_heating_capacity_hpxml(label);
+        let dwelling = build_minimal_dwelling(&hpxml);
+        let furnace = dwelling
+            .equipment()
+            .iter()
+            .find(|e| e.descriptor().name == "Gas Furnace")
+            .expect("the direct dwelling assembles a combustion furnace");
+        assert_eq!(
+            furnace.descriptor().fuel,
+            *expected,
+            "a directly resolved {label} furnace must keep its fuel"
+        );
+    }
+}
+
+/// An autosized combustion furnace keeps the fuel its HPXML declared: the
+/// capacity rebuild reads `fuel_type` from the spec's parameter bag rather
+/// than falling back to the natural-gas default.
+#[test]
+fn from_config_autosizing_preserves_combustion_fuel() {
+    for (label, expected) in COMBUSTION_FUELS {
+        let hpxml = furnace_without_heating_capacity_hpxml().replace("natural gas", label);
+        let dwelling = build_minimal_dwelling(&hpxml);
+        let furnace = dwelling
+            .equipment()
+            .iter()
+            .find(|e| e.descriptor().name == "Gas Furnace")
+            .expect("the autosized dwelling assembles a combustion furnace");
+        assert_eq!(
+            furnace.descriptor().fuel,
+            *expected,
+            "an autosized {label} furnace must keep its fuel through the capacity rebuild"
+        );
+    }
+}
+
+/// HPXML's 90 percent electric-resistance efficiency reaches both the
+/// assembled EIR and the equipment's metered input as its reciprocal.
+#[test]
+fn from_config_electric_resistance_efficiency_drives_reciprocal_runtime_eir() {
+    let hpxml = furnace_with_heating_capacity_hpxml("natural gas")
+        .replace(
+            "<HeatingSystemType><Furnace/></HeatingSystemType>",
+            "<HeatingSystemType><ElectricResistance/></HeatingSystemType>",
+        )
+        .replace(
+            "<HeatingSystemFuel>natural gas</HeatingSystemFuel>",
+            "<HeatingSystemFuel>electricity</HeatingSystemFuel>",
+        )
+        .replace("<Units>AFUE</Units>", "<Units>Percent</Units>")
+        .replace("<Value>0.80</Value>", "<Value>90.0</Value>");
+    let mut dwelling = build_minimal_dwelling(&hpxml);
+    let expected_eir = 1.0 / 0.90;
+    let baseboard = dwelling
+        .equipment()
+        .iter()
+        .find(|e| e.descriptor().name == "Electric Baseboard")
+        .expect("the dwelling assembles the electric-resistance heater");
+    let rated_eir = baseboard
+        .resolved_parameters()
+        .iter()
+        .find(|parameter| parameter.name == "rated_eir")
+        .expect("the assembled heater publishes its EIR")
+        .value;
+    assert!(
+        (rated_eir - expected_eir).abs() < 1e-12,
+        "90 percent efficiency must assemble as EIR {expected_eir}, got {rated_eir}"
+    );
+
+    dwelling.apply_control(
+        "Electric Baseboard",
+        ControlSignal::ModeOverride {
+            mode: OperatingMode::Heating,
+        },
+    );
+    dwelling
+        .step()
+        .expect("the electric-resistance dwelling steps");
+    let baseboard = dwelling
+        .equipment()
+        .iter()
+        .find(|e| e.descriptor().name == "Electric Baseboard")
+        .expect("the heater remains assembled");
+    let flows = &baseboard.core_output().flows;
+    let thermal_w = flows.thermal_output_w.unwrap_or(0.0);
+    assert!(thermal_w > 0.0, "the mode override must fire the heater");
+    let electric_w = flows
+        .electric_w
+        .expect("a firing resistance heater publishes electric input")
+        .net_consumption_w();
+    assert!(
+        (electric_w - thermal_w * expected_eir).abs() < 1e-9,
+        "electric input must be heat times the reciprocal efficiency: \
+         {electric_w} W != {thermal_w} W * {expected_eir}"
     );
 }

@@ -9,7 +9,10 @@ pub use super::core_config::DuctConfig;
 use super::core_config::LOAD_FRACTION_BOUNDS;
 use super::core_config::default_one;
 use super::core_config::equipment_type_name;
+use super::core_config::validate_eir;
+use super::core_config::validate_fan_power_w;
 use super::core_config::validate_load_fraction;
+use super::core_config::validate_specific_fan_power;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,6 +36,12 @@ pub struct GasFurnaceConfig {
     pub capacity_w: f64,
     /// Required; resolver errors if absent.
     pub afue: f64,
+    /// The fuel the furnace burns. A combustion furnace accepts `Gas`,
+    /// `Propane`, `Oil`, `Wood`, `Coal`, and `WoodPellet`; the electric and
+    /// no-fuel variants are rejected fail-closed by [`Self::validate`].
+    /// Defaults to natural gas.
+    #[serde(default = "default_combustion_fuel_type")]
+    pub fuel_type: FuelType,
     /// Fraction of the heating load this unit serves, sourced from HPXML
     /// `FractionHeatLoadServed`; absent means the whole load. Equipment
     /// initialization validates it fail-closed and applies it as the runtime
@@ -41,6 +50,13 @@ pub struct GasFurnaceConfig {
     pub fraction_load_served: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fan_power_w: Option<f64>,
+    /// Specific fan power [W/(m^3/s)]: the blower's rated watts per unit
+    /// supply airflow. HPXML's `<extension><FanPowerWattsPerCFM>` is
+    /// converted to this SI value at the input boundary. `0.0` is a valid
+    /// value (a gravity furnace has no blower); when set it takes precedence
+    /// over [`Self::fan_power_w`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fan_power_w_per_m3_s: Option<f64>,
     #[serde(default = "default_one")]
     pub number_of_speeds: u8,
     /// Per-stage heating capacities (W): the stage ladder the control's
@@ -74,8 +90,10 @@ impl Default for GasFurnaceConfig {
             zone_id: None,
             capacity_w: 0.0,
             afue: 0.80,
+            fuel_type: default_combustion_fuel_type(),
             fraction_load_served: None,
             fan_power_w: None,
+            fan_power_w_per_m3_s: None,
             number_of_speeds: 1,
             stage_heating_capacities_w: None,
             stage_heating_eirs: None,
@@ -105,10 +123,17 @@ impl GasFurnaceConfig {
                 self.afue
             )));
         }
+        validate_combustion_fuel("GasFurnaceConfig", self.fuel_type)?;
         validate_load_fraction(
             "GasFurnaceConfig",
             "fraction_load_served",
             self.fraction_load_served,
+        )?;
+        validate_fan_power_w("GasFurnaceConfig", "fan_power_w", self.fan_power_w)?;
+        validate_specific_fan_power(
+            "GasFurnaceConfig",
+            "fan_power_w_per_m3_s",
+            self.fan_power_w_per_m3_s,
         )?;
         self.ducts.validate("GasFurnaceConfig")?;
         Ok(())
@@ -133,6 +158,13 @@ pub struct ElectricFurnaceConfig {
     pub fraction_load_served: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fan_power_w: Option<f64>,
+    /// Specific fan power [W/(m^3/s)]: the blower's rated watts per unit
+    /// supply airflow. HPXML's `<extension><FanPowerWattsPerCFM>` is
+    /// converted to this SI value at the input boundary. `0.0` is a valid
+    /// value (a gravity furnace has no blower); when set it takes precedence
+    /// over [`Self::fan_power_w`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fan_power_w_per_m3_s: Option<f64>,
     #[serde(default = "default_one")]
     pub number_of_speeds: u8,
     pub setpoint: HvacSetpointConfig,
@@ -158,6 +190,7 @@ impl Default for ElectricFurnaceConfig {
             eir: 1.0,
             fraction_load_served: None,
             fan_power_w: None,
+            fan_power_w_per_m3_s: None,
             number_of_speeds: 1,
             setpoint: HvacSetpointConfig::default(),
             ducts: DuctConfig::default(),
@@ -167,10 +200,18 @@ impl Default for ElectricFurnaceConfig {
 }
 
 impl ElectricFurnaceConfig {
-    /// Validate the blower fan's optional `secondary_pf` override: every
-    /// present power factor is finite and in `(0.0, 1.0]`, and a `pump`
+    /// Validate the resistance element's energy input ratio and the blower
+    /// fan's optional `secondary_pf` override: `eir` is finite and positive,
+    /// every present power factor is finite and in `(0.0, 1.0]`, and a `pump`
     /// override is refused (an electric furnace has no circulation pump).
     pub fn validate(&self) -> crate::Result<()> {
+        validate_eir("ElectricFurnaceConfig", self.eir)?;
+        validate_fan_power_w("ElectricFurnaceConfig", "fan_power_w", self.fan_power_w)?;
+        validate_specific_fan_power(
+            "ElectricFurnaceConfig",
+            "fan_power_w_per_m3_s",
+            self.fan_power_w_per_m3_s,
+        )?;
         if let Some(pf) = &self.secondary_pf {
             pf.validate_fan_only("ElectricFurnaceConfig")?;
         }
@@ -188,6 +229,12 @@ pub struct GasBoilerConfig {
     pub capacity_w: f64,
     /// Required; resolver errors if absent.
     pub afue: f64,
+    /// The fuel the boiler burns. A combustion boiler accepts `Gas`,
+    /// `Propane`, `Oil`, `Wood`, `Coal`, and `WoodPellet`; the electric and
+    /// no-fuel variants are rejected fail-closed by [`Self::validate`].
+    /// Defaults to natural gas.
+    #[serde(default = "default_combustion_fuel_type")]
+    pub fuel_type: FuelType,
     /// Fraction of the heating load this unit serves, sourced from HPXML
     /// `FractionHeatLoadServed`; absent means the whole load. Equipment
     /// initialization validates it fail-closed and applies it as the runtime
@@ -255,6 +302,7 @@ impl Default for GasBoilerConfig {
             loop_id: None,
             capacity_w: 0.0,
             afue: 0.80,
+            fuel_type: default_combustion_fuel_type(),
             fraction_load_served: None,
             flow_rate_kg_s: default_flow_rate_kg_s(),
             return_temp_c: default_return_temp_c(),
@@ -312,11 +360,13 @@ impl GasBoilerConfig {
                 self.flue_loss_fraction
             )));
         }
+        validate_combustion_fuel("GasBoilerConfig", self.fuel_type)?;
         validate_load_fraction(
             "GasBoilerConfig",
             "fraction_load_served",
             self.fraction_load_served,
         )?;
+        validate_fan_power_w("GasBoilerConfig", "fan_power_w", self.fan_power_w)?;
         Ok(())
     }
 }
@@ -394,10 +444,13 @@ impl Default for ElectricBoilerConfig {
 }
 
 impl ElectricBoilerConfig {
-    /// Validate the circulation pump's optional `secondary_pf` override:
-    /// every present power factor is finite and in `(0.0, 1.0]`, and a `fan`
-    /// override is refused (an electric boiler has no blower fan).
+    /// Validate the resistance element's energy input ratio and the
+    /// circulation pump's optional `secondary_pf` override: `eir` is finite
+    /// and positive, every present power factor is finite and in `(0.0, 1.0]`,
+    /// and a `fan` override is refused (an electric boiler has no blower fan).
     pub fn validate(&self) -> crate::Result<()> {
+        validate_eir("ElectricBoilerConfig", self.eir)?;
+        validate_fan_power_w("ElectricBoilerConfig", "fan_power_w", self.fan_power_w)?;
         if let Some(pf) = &self.secondary_pf {
             pf.validate_pump_only("ElectricBoilerConfig")?;
         }
@@ -428,6 +481,15 @@ pub struct ElectricBaseboardConfig {
 impl EquipmentTypedConfig for ElectricBaseboardConfig {
     fn equipment_type_name() -> &'static str {
         equipment_type_name::ELECTRIC_BASEBOARD
+    }
+}
+
+impl ElectricBaseboardConfig {
+    /// Validate the resistance element's energy input ratio: `eir` is finite
+    /// and positive so the equipment cannot draw a non-finite or reversed
+    /// power.
+    pub fn validate(&self) -> crate::Result<()> {
+        validate_eir("ElectricBaseboardConfig", self.eir)
     }
 }
 
@@ -535,6 +597,33 @@ fn default_fluid_type() -> FluidType {
     FluidType::Water
 }
 
+/// The default fuel for a combustion furnace or boiler: natural gas.
+fn default_combustion_fuel_type() -> FuelType {
+    FuelType::Gas
+}
+
+/// Reject a fuel that a combustion furnace or boiler cannot burn, naming
+/// the equipment and the rejected fuel.
+///
+/// The shared contract between the typed configs' `validate()` and the HPXML
+/// boundary: `Gas`, `Propane`, `Oil`, `Wood`, `Coal`, and `WoodPellet` are
+/// combustion fuels; `Electric` and `None` fail closed.
+pub fn validate_combustion_fuel(equipment: &str, fuel: FuelType) -> crate::Result<()> {
+    use hares_types::HaresError;
+    match fuel {
+        FuelType::Gas
+        | FuelType::Propane
+        | FuelType::Oil
+        | FuelType::Wood
+        | FuelType::Coal
+        | FuelType::WoodPellet => Ok(()),
+        FuelType::Electric | FuelType::None => Err(HaresError::Equipment(format!(
+            "{equipment}: fuel_type must be a combustion fuel \
+             (Gas, Propane, Oil, Wood, Coal, WoodPellet), got {fuel:?}"
+        ))),
+    }
+}
+
 /// The the gas furnace's config's fields as the input schema publishes them.
 impl hares_types::DescribeFields for GasFurnaceConfig {
     fn fields() -> Vec<hares_types::FieldSchema> {
@@ -578,9 +667,23 @@ impl hares_types::DescribeFields for GasFurnaceConfig {
                 },
             ),
             (
+                "fuel_type",
+                hares_types::FieldMeta {
+                    description: Some("the equipment's combustion fuel"),
+                    ..Default::default()
+                },
+            ),
+            (
                 "fan_power_w",
                 hares_types::FieldMeta {
                     description: Some("the fan's rated power, watts"),
+                    ..Default::default()
+                },
+            ),
+            (
+                "fan_power_w_per_m3_s",
+                hares_types::FieldMeta {
+                    description: Some("the blower's specific fan power, W/(m^3/s)"),
                     ..Default::default()
                 },
             ),
@@ -671,6 +774,13 @@ impl hares_types::DescribeFields for ElectricFurnaceConfig {
                 },
             ),
             (
+                "fan_power_w_per_m3_s",
+                hares_types::FieldMeta {
+                    description: Some("the blower's specific fan power, W/(m^3/s)"),
+                    ..Default::default()
+                },
+            ),
+            (
                 "number_of_speeds",
                 hares_types::FieldMeta {
                     description: Some("the number of speed stages"),
@@ -752,6 +862,13 @@ impl hares_types::DescribeFields for GasBoilerConfig {
                     description: Some(
                         "the furnace's or boiler's annual fuel utilisation efficiency",
                     ),
+                    ..Default::default()
+                },
+            ),
+            (
+                "fuel_type",
+                hares_types::FieldMeta {
+                    description: Some("the equipment's combustion fuel"),
                     ..Default::default()
                 },
             ),
@@ -1454,6 +1571,79 @@ mod tests {
         );
     }
 
+    /// Every electric resistance config rejects a non-finite or non-positive
+    /// `eir` fail-closed and names the field, while a finite positive ratio
+    /// stays valid.
+    #[test]
+    fn electric_resistance_configs_validate_eir() {
+        use hares_types::HaresError;
+
+        for eir in [1e-9_f64, 0.90, 1.0, 1.15] {
+            ElectricFurnaceConfig {
+                capacity_w: 10_000.0,
+                eir,
+                ..ElectricFurnaceConfig::default()
+            }
+            .validate()
+            .unwrap_or_else(|e| panic!("ElectricFurnaceConfig eir={eir} must be valid: {e}"));
+            ElectricBoilerConfig {
+                capacity_w: 10_000.0,
+                eir,
+                ..ElectricBoilerConfig::default()
+            }
+            .validate()
+            .unwrap_or_else(|e| panic!("ElectricBoilerConfig eir={eir} must be valid: {e}"));
+            ElectricBaseboardConfig {
+                capacity_w: 5_000.0,
+                eir,
+                ..ElectricBaseboardConfig::default()
+            }
+            .validate()
+            .unwrap_or_else(|e| panic!("ElectricBaseboardConfig eir={eir} must be valid: {e}"));
+        }
+
+        for eir in [0.0_f64, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let err = ElectricFurnaceConfig {
+                capacity_w: 10_000.0,
+                eir,
+                ..ElectricFurnaceConfig::default()
+            }
+            .validate()
+            .expect_err("an invalid ElectricFurnaceConfig eir is rejected");
+            assert!(matches!(err, HaresError::Equipment(_)), "{err}");
+            assert!(
+                err.to_string().contains("eir"),
+                "the error names eir: {err}"
+            );
+
+            let err = ElectricBoilerConfig {
+                capacity_w: 10_000.0,
+                eir,
+                ..ElectricBoilerConfig::default()
+            }
+            .validate()
+            .expect_err("an invalid ElectricBoilerConfig eir is rejected");
+            assert!(matches!(err, HaresError::Equipment(_)), "{err}");
+            assert!(
+                err.to_string().contains("eir"),
+                "the error names eir: {err}"
+            );
+
+            let err = ElectricBaseboardConfig {
+                capacity_w: 5_000.0,
+                eir,
+                ..ElectricBaseboardConfig::default()
+            }
+            .validate()
+            .expect_err("an invalid ElectricBaseboardConfig eir is rejected");
+            assert!(matches!(err, HaresError::Equipment(_)), "{err}");
+            assert!(
+                err.to_string().contains("eir"),
+                "the error names eir: {err}"
+            );
+        }
+    }
+
     /// The two combustion heating configs with a `validate()` method reject a
     /// non-finite or out-of-range load fraction fail-closed and name the
     /// field, while absent and the inclusive endpoints stay valid.
@@ -1582,5 +1772,297 @@ mod tests {
                 ..ElectricBaseboardConfig::default()
             },
         );
+    }
+
+    /// Both furnace configs accept an absent, zero, or positive specific fan
+    /// power (a gravity furnace's `0.0` must stay valid) and reject a negative
+    /// or non-finite one fail-closed, naming the field.
+    #[test]
+    fn furnace_configs_validate_specific_fan_power() {
+        use hares_types::HaresError;
+
+        for value in [None, Some(0.0), Some(0.5), Some(1_059.44)] {
+            GasFurnaceConfig {
+                capacity_w: 10_000.0,
+                afue: 0.80,
+                fan_power_w_per_m3_s: value,
+                ..GasFurnaceConfig::default()
+            }
+            .validate()
+            .unwrap_or_else(|e| panic!("GasFurnaceConfig fan power {value:?} must be valid: {e}"));
+            ElectricFurnaceConfig {
+                capacity_w: 10_000.0,
+                eir: 1.0,
+                fan_power_w_per_m3_s: value,
+                ..ElectricFurnaceConfig::default()
+            }
+            .validate()
+            .unwrap_or_else(|e| {
+                panic!("ElectricFurnaceConfig fan power {value:?} must be valid: {e}")
+            });
+        }
+
+        for value in [
+            Some(-0.1),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+        ] {
+            let err = GasFurnaceConfig {
+                capacity_w: 10_000.0,
+                afue: 0.80,
+                fan_power_w_per_m3_s: value,
+                ..GasFurnaceConfig::default()
+            }
+            .validate()
+            .expect_err("an invalid GasFurnaceConfig specific fan power is rejected");
+            assert!(matches!(err, HaresError::Equipment(_)), "{err}");
+            assert!(
+                err.to_string().contains("fan_power_w_per_m3_s"),
+                "the error names the field: {err}"
+            );
+
+            let err = ElectricFurnaceConfig {
+                capacity_w: 10_000.0,
+                eir: 1.0,
+                fan_power_w_per_m3_s: value,
+                ..ElectricFurnaceConfig::default()
+            }
+            .validate()
+            .expect_err("an invalid ElectricFurnaceConfig specific fan power is rejected");
+            assert!(matches!(err, HaresError::Equipment(_)), "{err}");
+            assert!(
+                err.to_string().contains("fan_power_w_per_m3_s"),
+                "the error names the field: {err}"
+            );
+        }
+    }
+
+    /// All four heating configs carrying an absolute `fan_power_w` accept
+    /// absent, zero, and positive values (preserving `0.0` for no blower/pump)
+    /// and reject negative or non-finite values fail-closed, naming the field.
+    #[test]
+    fn heating_configs_validate_absolute_fan_power() {
+        use hares_types::HaresError;
+
+        for value in [None, Some(0.0), Some(0.5), Some(350.0)] {
+            GasFurnaceConfig {
+                capacity_w: 10_000.0,
+                afue: 0.80,
+                fan_power_w: value,
+                ..GasFurnaceConfig::default()
+            }
+            .validate()
+            .unwrap_or_else(|e| {
+                panic!("GasFurnaceConfig fan_power_w {value:?} must be valid: {e}")
+            });
+            ElectricFurnaceConfig {
+                capacity_w: 10_000.0,
+                eir: 1.0,
+                fan_power_w: value,
+                ..ElectricFurnaceConfig::default()
+            }
+            .validate()
+            .unwrap_or_else(|e| {
+                panic!("ElectricFurnaceConfig fan_power_w {value:?} must be valid: {e}")
+            });
+            GasBoilerConfig {
+                capacity_w: 20_000.0,
+                afue: 0.80,
+                fan_power_w: value,
+                ..GasBoilerConfig::default()
+            }
+            .validate()
+            .unwrap_or_else(|e| panic!("GasBoilerConfig fan_power_w {value:?} must be valid: {e}"));
+            ElectricBoilerConfig {
+                capacity_w: 20_000.0,
+                eir: 1.0,
+                fan_power_w: value,
+                ..ElectricBoilerConfig::default()
+            }
+            .validate()
+            .unwrap_or_else(|e| {
+                panic!("ElectricBoilerConfig fan_power_w {value:?} must be valid: {e}")
+            });
+        }
+
+        for value in [
+            Some(-0.1),
+            Some(-150.0),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(f64::NEG_INFINITY),
+        ] {
+            for (label, res) in [
+                (
+                    "GasFurnaceConfig",
+                    GasFurnaceConfig {
+                        capacity_w: 10_000.0,
+                        afue: 0.80,
+                        fan_power_w: value,
+                        ..GasFurnaceConfig::default()
+                    }
+                    .validate(),
+                ),
+                (
+                    "ElectricFurnaceConfig",
+                    ElectricFurnaceConfig {
+                        capacity_w: 10_000.0,
+                        eir: 1.0,
+                        fan_power_w: value,
+                        ..ElectricFurnaceConfig::default()
+                    }
+                    .validate(),
+                ),
+                (
+                    "GasBoilerConfig",
+                    GasBoilerConfig {
+                        capacity_w: 20_000.0,
+                        afue: 0.80,
+                        fan_power_w: value,
+                        ..GasBoilerConfig::default()
+                    }
+                    .validate(),
+                ),
+                (
+                    "ElectricBoilerConfig",
+                    ElectricBoilerConfig {
+                        capacity_w: 20_000.0,
+                        eir: 1.0,
+                        fan_power_w: value,
+                        ..ElectricBoilerConfig::default()
+                    }
+                    .validate(),
+                ),
+            ] {
+                let err = res.expect_err(&format!(
+                    "an invalid {label} fan_power_w={value:?} must be rejected"
+                ));
+                assert!(matches!(err, HaresError::Equipment(_)), "{label}: {err}");
+                assert!(
+                    err.to_string().contains("fan_power_w"),
+                    "{label}: the error names the field: {err}"
+                );
+                assert!(
+                    err.to_string().contains(label),
+                    "{label}: the error names the config: {err}"
+                );
+            }
+        }
+    }
+
+    /// Both combustion heating configs accept every combustion fuel and
+    /// reject the electric and no-fuel variants fail-closed, naming the
+    /// equipment and the rejected fuel.
+    #[test]
+    fn combustion_heating_configs_validate_fuel() {
+        use hares_types::HaresError;
+
+        for fuel in [
+            FuelType::Gas,
+            FuelType::Propane,
+            FuelType::Oil,
+            FuelType::Wood,
+            FuelType::Coal,
+            FuelType::WoodPellet,
+        ] {
+            GasFurnaceConfig {
+                capacity_w: 10_000.0,
+                afue: 0.80,
+                fuel_type: fuel,
+                ..GasFurnaceConfig::default()
+            }
+            .validate()
+            .unwrap_or_else(|e| panic!("GasFurnaceConfig fuel {fuel:?} must be valid: {e}"));
+            GasBoilerConfig {
+                capacity_w: 10_000.0,
+                afue: 0.80,
+                fuel_type: fuel,
+                ..GasBoilerConfig::default()
+            }
+            .validate()
+            .unwrap_or_else(|e| panic!("GasBoilerConfig fuel {fuel:?} must be valid: {e}"));
+        }
+
+        for fuel in [FuelType::Electric, FuelType::None] {
+            let err = GasFurnaceConfig {
+                capacity_w: 10_000.0,
+                afue: 0.80,
+                fuel_type: fuel,
+                ..GasFurnaceConfig::default()
+            }
+            .validate()
+            .expect_err("an electric GasFurnaceConfig is rejected");
+            assert!(matches!(err, HaresError::Equipment(_)), "{err}");
+            assert!(err.to_string().contains("GasFurnaceConfig"), "{err}");
+            assert!(err.to_string().contains(&format!("{fuel:?}")), "{err}");
+
+            let err = GasBoilerConfig {
+                capacity_w: 10_000.0,
+                afue: 0.80,
+                fuel_type: fuel,
+                ..GasBoilerConfig::default()
+            }
+            .validate()
+            .expect_err("an electric GasBoilerConfig is rejected");
+            assert!(matches!(err, HaresError::Equipment(_)), "{err}");
+            assert!(err.to_string().contains("GasBoilerConfig"), "{err}");
+            assert!(err.to_string().contains(&format!("{fuel:?}")), "{err}");
+        }
+    }
+
+    /// An absent `fuel_type` defaults to natural gas and a present one
+    /// round-trips through serde, so the HPXML/Python boundaries carry the
+    /// combustion fuel without a spurious default.
+    #[test]
+    fn combustion_configs_default_and_round_trip_the_fuel_type() {
+        let absent: GasFurnaceConfig =
+            serde_json::from_value(serde_json::json!({"capacity_w": 1000.0, "afue": 0.8}))
+                .expect("an absent fuel_type deserializes");
+        assert_eq!(absent.fuel_type, FuelType::Gas);
+        let absent: GasBoilerConfig =
+            serde_json::from_value(serde_json::json!({"capacity_w": 1000.0, "afue": 0.8}))
+                .expect("an absent fuel_type deserializes");
+        assert_eq!(absent.fuel_type, FuelType::Gas);
+
+        for fuel in [
+            FuelType::Gas,
+            FuelType::Propane,
+            FuelType::Oil,
+            FuelType::Wood,
+            FuelType::Coal,
+            FuelType::WoodPellet,
+        ] {
+            let gf = GasFurnaceConfig {
+                capacity_w: 1000.0,
+                afue: 0.8,
+                fuel_type: fuel,
+                ..GasFurnaceConfig::default()
+            };
+            let expected = serde_json::to_value(fuel).expect("fuel serializes");
+            let value = serde_json::to_value(&gf).expect("serialize");
+            assert_eq!(
+                value.get("fuel_type"),
+                Some(&expected),
+                "the furnace's fuel is serialized"
+            );
+            let recovered: GasFurnaceConfig = serde_json::from_value(value).expect("deserialize");
+            assert_eq!(recovered.fuel_type, fuel);
+
+            let gb = GasBoilerConfig {
+                capacity_w: 1000.0,
+                afue: 0.8,
+                fuel_type: fuel,
+                ..GasBoilerConfig::default()
+            };
+            let value = serde_json::to_value(&gb).expect("serialize");
+            assert_eq!(
+                value.get("fuel_type"),
+                Some(&expected),
+                "the boiler's fuel is serialized"
+            );
+            let recovered: GasBoilerConfig = serde_json::from_value(value).expect("deserialize");
+            assert_eq!(recovered.fuel_type, fuel);
+        }
     }
 }
