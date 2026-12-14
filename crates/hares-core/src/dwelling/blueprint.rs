@@ -540,6 +540,24 @@ impl DwellingBlueprintBuilder {
             .collect()
     }
 
+    /// Set (or clear, with `None`) the dwelling's operable-window
+    /// natural-ventilation override on the builder's settings, before freeze.
+    ///
+    /// Unlike the equipment mutators this does not set `blueprint_edited`:
+    /// the override travels in `overrides.json`, so a replay reproduces it
+    /// without the equipment-mutation blocker.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError::Dwelling`] when the key is already present, the override
+    /// map is not an object, or the config does not serialize.
+    pub fn set_natural_ventilation(
+        &mut self,
+        config: Option<&hares_input::NaturalVentilationControlConfig>,
+    ) -> Result<(), HaresError> {
+        self.settings.set_natural_ventilation_override(config)
+    }
+
     /// Remove equipment by name, returning the removed spec: the caller
     /// that re-adds it (the reorder probe) needs the whole spec.
     /// Returns an error naming the name when not found.
@@ -989,6 +1007,85 @@ mod tests {
             settings: DwellingSettings::new(sim_config, None, 1, None),
         })
         .expect("the blueprint builds")
+    }
+
+    fn natural_ventilation_control() -> hares_input::NaturalVentilationControlConfig {
+        hares_input::NaturalVentilationOverride {
+            mode: hares_input::NaturalVentilationMode::ForcedOpen,
+            ..Default::default()
+        }
+        .resolve()
+        .expect("the forced-open override resolves")
+    }
+
+    /// `DwellingBlueprintBuilder::set_natural_ventilation` inserts and clears
+    /// the override without marking the blueprint edited: the override
+    /// travels in `overrides.json`, so it is not an equipment mutation.
+    #[test]
+    fn set_natural_ventilation_inserts_and_clears_without_marking_edited() {
+        let mut builder = builder();
+        assert!(!builder.blueprint_edited);
+        let control = natural_ventilation_control();
+        builder
+            .set_natural_ventilation(Some(&control))
+            .expect("the override inserts");
+        assert!(
+            !builder.blueprint_edited,
+            "the override is not an equipment mutation"
+        );
+        let overrides = builder
+            .settings
+            .overrides
+            .as_ref()
+            .expect("the override map exists");
+        assert_eq!(
+            overrides.get(hares_input::NATURAL_VENTILATION_OVERRIDE_KEY),
+            Some(&serde_json::to_value(&control).expect("the config serializes")),
+        );
+        builder
+            .set_natural_ventilation(None)
+            .expect("the override clears");
+        assert!(
+            builder.settings.overrides.is_none(),
+            "clearing the only override returns the map to its canonical absent state"
+        );
+    }
+
+    /// `DwellingSettings::with_natural_ventilation` inserts the override and
+    /// fails closed when the key is already present.
+    #[test]
+    fn with_natural_ventilation_rejects_a_duplicate_key() {
+        let settings = builder().settings;
+        let control = natural_ventilation_control();
+        let settings = settings
+            .with_natural_ventilation(&control)
+            .expect("the override inserts");
+        let err = settings
+            .with_natural_ventilation(&control)
+            .expect_err("a duplicate key is rejected");
+        assert!(err.to_string().contains("already set"), "{err}");
+    }
+
+    /// A rejected update leaves the builder's previously declared overrides
+    /// intact so the caller can handle the error and continue editing.
+    #[test]
+    fn rejected_natural_ventilation_update_preserves_existing_overrides() {
+        let mut builder = builder();
+        let control = natural_ventilation_control();
+        builder
+            .set_natural_ventilation(Some(&control))
+            .expect("the initial override inserts");
+        let before = builder.settings.overrides.clone();
+        let invalid = hares_input::NaturalVentilationControlConfig {
+            schedule: Some(hares_types::ScheduleSourceConfig::Constant(0.5)),
+            ..control
+        };
+
+        let err = builder
+            .set_natural_ventilation(Some(&invalid))
+            .expect_err("an unserializable schedule is rejected");
+        assert!(err.to_string().contains("does not serialize"), "{err}");
+        assert_eq!(builder.settings.overrides, before);
     }
 
     fn dx_spec(name: &str, instance: &str, params: Map<String, Value>) -> EquipmentSpec {

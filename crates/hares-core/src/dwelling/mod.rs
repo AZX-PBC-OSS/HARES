@@ -157,7 +157,7 @@ use solver_builder::build_default_solvers;
 use synthetic::current_process_hwm_kb;
 use synthetic::{
     SyntheticTomlConfig, build_synthetic_building, build_synthetic_schedule,
-    build_synthetic_weather,
+    build_synthetic_weather, synthetic_natural_ventilation_control,
 };
 
 /// The admitted grid-frequency override band, in Hz.
@@ -422,12 +422,11 @@ impl hares_types::DescribeFields for DwellingSettings {
                 default: serde_json::Value::Null,
                 bounds: None,
                 description: Some(
-                    "the equipment override map keyed by the wildcard ('all' or '*'), \
-                     an equipment class name, or an assembled instance name (listed by \
-                     equipment_names(), beside the separately accepted class names); \
-                     the three layers apply over the resolved spec in the order \
-                     wildcard < class < instance, each layer an object of fields from \
-                     the input schema's override_classes entry for that class"
+                    "the override map keyed by the wildcard ('all' or '*'), an equipment \
+                     class or assembled instance name, or a reserved 'envelope' or \
+                     'natural_ventilation' key; equipment layers apply in the order \
+                     wildcard < class < instance, and every entry's fields come from the \
+                     input schema's override_classes entry for that key"
                         .to_string(),
                 ),
             },
@@ -472,6 +471,76 @@ impl DwellingSettings {
             bldg_id,
             patches,
         }
+    }
+
+    /// Insert a validated natural-ventilation override into this settings'
+    /// override map under [`hares_input::NATURAL_VENTILATION_OVERRIDE_KEY`].
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError::Dwelling`] when the key is already present (a caller
+    /// must not silently overwrite a declared policy), the override map is
+    /// not an object, or the config does not serialize.
+    pub fn with_natural_ventilation(
+        mut self,
+        config: &hares_input::NaturalVentilationControlConfig,
+    ) -> Result<Self> {
+        self.set_natural_ventilation_override(Some(config))?;
+        Ok(self)
+    }
+
+    /// Insert (or clear, with `None`) the natural-ventilation override in
+    /// place. The single insertion mechanism shared by
+    /// [`Self::with_natural_ventilation`] and
+    /// `DwellingBlueprintBuilder::set_natural_ventilation`.
+    pub(crate) fn set_natural_ventilation_override(
+        &mut self,
+        config: Option<&hares_input::NaturalVentilationControlConfig>,
+    ) -> Result<()> {
+        // Build the new map without taking the old one: a rejected edit must
+        // leave the caller's existing overrides intact.
+        let mut root = match self.overrides.as_ref() {
+            Some(serde_json::Value::Object(map)) => map.clone(),
+            Some(other) => {
+                return Err(HaresError::Dwelling(format!(
+                    "the override map must be an object to set the '{}' override, got {other}",
+                    hares_input::NATURAL_VENTILATION_OVERRIDE_KEY
+                )));
+            }
+            None => serde_json::Map::new(),
+        };
+        match config {
+            Some(config) => {
+                let value = serde_json::to_value(config).map_err(|err| {
+                    HaresError::Dwelling(format!(
+                        "the '{}' override does not serialize: {err}",
+                        hares_input::NATURAL_VENTILATION_OVERRIDE_KEY
+                    ))
+                })?;
+                if root.contains_key(hares_input::NATURAL_VENTILATION_OVERRIDE_KEY) {
+                    return Err(HaresError::Dwelling(format!(
+                        "the '{}' override is already set on these settings",
+                        hares_input::NATURAL_VENTILATION_OVERRIDE_KEY
+                    )));
+                }
+                root.insert(
+                    hares_input::NATURAL_VENTILATION_OVERRIDE_KEY.to_string(),
+                    value,
+                );
+            }
+            None => {
+                root.remove(hares_input::NATURAL_VENTILATION_OVERRIDE_KEY);
+            }
+        }
+        // Clearing the last key returns the map to its canonical absent
+        // state, so a settings that never carried an override stays
+        // `None` and an old export round-trips bitwise.
+        self.overrides = if root.is_empty() {
+            None
+        } else {
+            Some(serde_json::Value::Object(root))
+        };
+        Ok(())
     }
 
     /// The generated-schedule span these settings request: the sim
@@ -2143,6 +2212,37 @@ impl Dwelling {
             schedule_result.ventilation_flow_schedule_col,
         )?;
         let weather = build_synthetic_weather(&config, path)?;
+        // The `[natural_ventilation]` table, resolved into the canonical
+        // control config and stored under the reserved override key so the
+        // synthetic path shares the HPXML assembly and read-back exactly. A
+        // canonical `overrides.natural_ventilation` beside the table is a
+        // conflicting declaration, rejected rather than silently overridden.
+        let natural_ventilation = synthetic_natural_ventilation_control(
+            &config,
+            schedule_result.natural_ventilation_schedule_col,
+        )?;
+        if natural_ventilation.is_some()
+            && config
+                .overrides
+                .as_ref()
+                .and_then(|root| root.get(hares_input::NATURAL_VENTILATION_OVERRIDE_KEY))
+                .is_some()
+        {
+            return Err(HaresError::Dwelling(format!(
+                "the synthetic [natural_ventilation] table and overrides.{} are mutually \
+                 exclusive; declare one",
+                hares_input::NATURAL_VENTILATION_OVERRIDE_KEY
+            )));
+        }
+        let mut settings = DwellingSettings::new(
+            config.simulation.clone(),
+            config.overrides.clone(),
+            config.building_id.unwrap_or(0),
+            None,
+        );
+        if let Some(control) = &natural_ventilation {
+            settings.set_natural_ventilation_override(Some(control))?;
+        }
         let dwelling_config = DwellingConfig {
             hpxml: hares_input::InputSource::Path(path.to_path_buf()),
             // The synthetic schedule is built below from the TOML definition
@@ -2154,12 +2254,7 @@ impl Dwelling {
             // below are assembled from parts around the empty handle, so
             // the field records the empty base no file is read from.
             defaults: hares_input::DefaultsSource::directory(PathBuf::new()),
-            settings: DwellingSettings::new(
-                config.simulation.clone(),
-                config.overrides.clone(),
-                config.building_id.unwrap_or(0),
-                None,
-            ),
+            settings,
         };
 
         // The synthetic dwelling's inputs are fully explicit: its envelope
@@ -2643,6 +2738,11 @@ fn assemble_from_blueprint_with_seed(
     // boundary: the reserved `envelope` override's two factors, unit until
     // a caller names them.
     let envelope_scales = conversions::extract_envelope_scales(config.overrides.as_ref())?;
+    // The natural-ventilation override, extracted and validated at the same
+    // assembly boundary: the operable-window control policy the solver's
+    // apertures are built under.
+    let natural_ventilation =
+        conversions::extract_natural_ventilation_control(config.overrides.as_ref())?;
     // The interior-LWR method: the production selection is the
     // solver-builder's StarMesh constant. The residual-attribution study's
     // explicit construction (the `experimental-scriptf` feature) may name
@@ -2661,6 +2761,7 @@ fn assemble_from_blueprint_with_seed(
             weather_avgs: &bp.weather_avgs,
             equipment_specs: &equipment_specs,
             overrides: config.overrides.as_ref(),
+            natural_ventilation: natural_ventilation.as_ref(),
             site_elevation_m: site_location.elevation_m,
             envelope_scales: &envelope_scales,
             interior_lwr_method,

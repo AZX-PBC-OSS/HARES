@@ -5,7 +5,7 @@ use crate::state_space::VentilationFlowModel;
 use hares_physics::infiltration::TerrainClass;
 use hares_physics::natural_ventilation::{DEFAULT_DISCHARGE_COEFFICIENT, OpeningSpec};
 use hares_physics::solar::{GlazingCurve, OverhangGeometry};
-use hares_types::ZoneId;
+use hares_types::{ScheduleSource, ZoneId};
 use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -191,20 +191,170 @@ pub struct MechanicalVentilationParams {
     pub flow_models: Vec<VentilationFlowModel>,
 }
 
+/// The validated control policy for natural ventilation through operable
+/// windows.
+///
+/// The mode-dependent variants carry only the fields that mode reads, so an
+/// illegal combination (a comfort base on a scheduled policy, a schedule on
+/// a disabled one) is unrepresentable in the solver hot loop. The assembly
+/// boundary converts the input layer's DTO into this enum once, after
+/// validation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum NaturalVentilationPolicy {
+    /// The OCHRE comfort gate: flow is suppressed unless the zone is warmer
+    /// than both the outdoors and `t_base_c`, with optional outdoor humidity
+    /// and temperature cutoffs and an optional stateless schedule that
+    /// multiplies the opening fraction.
+    AutomaticComfort {
+        /// Comfort base temperature [°C]. Flow is suppressed at or below it.
+        t_base_c: f64,
+        /// Maximum outdoor specific humidity [kg/kg] at or above which flow is
+        /// suppressed; `None` disables the humidity gate.
+        max_outdoor_humidity_ratio: Option<f64>,
+        /// Outdoor temperature below which flow is suppressed.
+        min_outdoor_temp_c: Option<f64>,
+        /// Outdoor temperature above which flow is suppressed.
+        max_outdoor_temp_c: Option<f64>,
+        /// Stateless schedule multiplying the opening fraction.
+        schedule: Option<ScheduleSource>,
+    },
+    /// A stateless schedule drives the opening fraction. The comfort gate,
+    /// base temperature and adjustment factor are bypassed so reverse-stack
+    /// and night-flush schedules work; the outdoor cutoffs still apply.
+    Scheduled {
+        /// Stateless schedule driving the opening fraction.
+        schedule: ScheduleSource,
+        /// Maximum outdoor specific humidity [kg/kg] at or above which flow is
+        /// suppressed; `None` disables the humidity gate.
+        max_outdoor_humidity_ratio: Option<f64>,
+        /// Outdoor temperature below which flow is suppressed.
+        min_outdoor_temp_c: Option<f64>,
+        /// Outdoor temperature above which flow is suppressed.
+        max_outdoor_temp_c: Option<f64>,
+    },
+    /// A constant scheduled multiplier of one: the windows open to
+    /// `open_fraction` whenever the step is available, bypassing the comfort
+    /// gate. The outdoor cutoffs, `UnavailablePeriod`, `close_on_hvac` and
+    /// `max_ach` still apply.
+    ForcedOpen {
+        /// Maximum outdoor specific humidity [kg/kg] at or above which flow is
+        /// suppressed; `None` disables the humidity gate.
+        max_outdoor_humidity_ratio: Option<f64>,
+        /// Outdoor temperature below which flow is suppressed.
+        min_outdoor_temp_c: Option<f64>,
+        /// Outdoor temperature above which flow is suppressed.
+        max_outdoor_temp_c: Option<f64>,
+    },
+    /// Natural ventilation is disabled: the effective open fraction is
+    /// always zero and the AFN solve never runs.
+    NoVent,
+}
+
+impl NaturalVentilationPolicy {
+    /// The stateless schedule this policy reads, or `None` for the constant
+    /// and disabled modes.
+    #[must_use]
+    pub fn schedule(&self) -> Option<&ScheduleSource> {
+        match self {
+            Self::AutomaticComfort { schedule, .. } => schedule.as_ref(),
+            Self::Scheduled { schedule, .. } => Some(schedule),
+            Self::ForcedOpen { .. } | Self::NoVent => None,
+        }
+    }
+
+    /// The comfort base temperature when the policy gates on it.
+    #[must_use]
+    pub fn t_base_c(&self) -> Option<f64> {
+        match self {
+            Self::AutomaticComfort { t_base_c, .. } => Some(*t_base_c),
+            Self::Scheduled { .. } | Self::ForcedOpen { .. } | Self::NoVent => None,
+        }
+    }
+
+    /// The outdoor humidity cutoff when the policy declares one.
+    #[must_use]
+    pub fn max_outdoor_humidity_ratio(&self) -> Option<f64> {
+        match self {
+            Self::AutomaticComfort {
+                max_outdoor_humidity_ratio,
+                ..
+            }
+            | Self::Scheduled {
+                max_outdoor_humidity_ratio,
+                ..
+            }
+            | Self::ForcedOpen {
+                max_outdoor_humidity_ratio,
+                ..
+            } => *max_outdoor_humidity_ratio,
+            Self::NoVent => None,
+        }
+    }
+
+    /// The lower outdoor temperature cutoff when the policy declares one.
+    #[must_use]
+    pub fn min_outdoor_temp_c(&self) -> Option<f64> {
+        match self {
+            Self::AutomaticComfort {
+                min_outdoor_temp_c, ..
+            }
+            | Self::Scheduled {
+                min_outdoor_temp_c, ..
+            }
+            | Self::ForcedOpen {
+                min_outdoor_temp_c, ..
+            } => *min_outdoor_temp_c,
+            Self::NoVent => None,
+        }
+    }
+
+    /// The upper outdoor temperature cutoff when the policy declares one.
+    #[must_use]
+    pub fn max_outdoor_temp_c(&self) -> Option<f64> {
+        match self {
+            Self::AutomaticComfort {
+                max_outdoor_temp_c, ..
+            }
+            | Self::Scheduled {
+                max_outdoor_temp_c, ..
+            }
+            | Self::ForcedOpen {
+                max_outdoor_temp_c, ..
+            } => *max_outdoor_temp_c,
+            Self::NoVent => None,
+        }
+    }
+}
+
+/// Per-step airflow control the dwelling pipeline supplies to the thermal
+/// solver's prepare and integrate phases.
+///
+/// `close_windows_for_hvac` is the pipeline's predictive interlock decision:
+/// true when a space-conditioning HVAC unit is calling or will deliver this
+/// step and the dwelling's policy closes on HVAC. The dwelling pipeline owns
+/// the actual-port fail-safe that closes the windows when a fan is running
+/// despite the predictive bit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AirflowControl {
+    /// True when the pipeline decided to close operable windows because an
+    /// indoor space-conditioning unit is active or will deliver.
+    pub close_windows_for_hvac: bool,
+}
+
 /// Configuration for natural ventilation through operable windows.
 ///
 /// Each entry in [`Self::openings`] is one facade/storey aperture fed to the
 /// EnergyPlus AirflowNetwork solver in
 /// [`hares_physics::natural_ventilation`]. The solver integrates the vertical
 /// buoyancy and wind pressure across every aperture, solves the zone reference
-/// pressure that balances their mass flows, and applies the OCHRE comfort gate
-/// and the air-change cap outside the pressure solve.
+/// pressure that balances their mass flows, and applies the control policy's
+/// comfort gate, outdoor cutoffs, adjustment factor and air-change cap outside
+/// the pressure solve.
 ///
 /// # Defaults
-/// - `t_base_c`: 22.778 °C (73 °F) -- OCHRE default comfort base temperature
-/// - `max_outdoor_humidity_ratio`: 0.0115 kg/kg -- Building America HSP threshold
-/// - `open_fraction`: 0.20 -- OpenStudio-HPXML runtime open fraction
-/// - `max_ach`: 20.0 -- OCHRE air-change cap
+/// The assembled default policy is [`NaturalVentilationPolicy::AutomaticComfort`]
+/// with `t_base_c` 22.778 °C (73 °F), `max_outdoor_humidity_ratio`
+/// 0.0115 kg/kg, `open_fraction` 0.20 and `max_ach` 20.0.
 ///
 /// # References
 /// - EnergyPlus `AirflowNetwork` `Solver.cpp` and `Elements.cpp`.
@@ -218,12 +368,12 @@ pub struct NaturalVentilationConfig {
     pub terrain: TerrainClass,
     /// Runtime fraction of each aperture's openable area that is open.
     pub open_fraction: f64,
-    /// Comfort base temperature [°C]. Flow is suppressed when `T_zone <= t_base_c`.
-    pub t_base_c: f64,
-    /// Maximum outdoor specific humidity [kg/kg] above which nat vent is suppressed.
-    pub max_outdoor_humidity_ratio: f64,
     /// Air-change cap [1/h] applied outside the pressure solve.
     pub max_ach: f64,
+    /// Whether an active indoor space-conditioning unit closes the windows.
+    pub close_on_hvac: bool,
+    /// The validated control policy this config evaluates each step.
+    pub policy: NaturalVentilationPolicy,
 }
 
 impl NaturalVentilationConfig {
@@ -269,9 +419,15 @@ impl NaturalVentilationConfig {
             }],
             terrain: TerrainClass::Suburban,
             open_fraction: Self::DEFAULT_OPEN_FRACTION,
-            t_base_c: Self::DEFAULT_T_BASE_C,
-            max_outdoor_humidity_ratio: Self::DEFAULT_MAX_OUTDOOR_HUMIDITY_RATIO,
             max_ach: Self::DEFAULT_MAX_ACH,
+            close_on_hvac: true,
+            policy: NaturalVentilationPolicy::AutomaticComfort {
+                t_base_c: Self::DEFAULT_T_BASE_C,
+                max_outdoor_humidity_ratio: Some(Self::DEFAULT_MAX_OUTDOOR_HUMIDITY_RATIO),
+                min_outdoor_temp_c: None,
+                max_outdoor_temp_c: None,
+                schedule: None,
+            },
         }
     }
 }

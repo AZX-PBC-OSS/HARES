@@ -8,10 +8,10 @@ use hares_envelope::{
     ElectricalSolver, ElectricalSolverConfig, EnvelopeDiagnostics, ExteriorSurfaceInfo,
     ExteriorTarget, FilmCoefficientModel, HumiditySolver, HumiditySolverConfig,
     INTERIOR_SOLAR_ABSORPTANCE_DEFAULT, InteriorConvectionInjection, InteriorSolarSurfaceInfo,
-    InteriorSolarZoneConfig, NaturalVentilationConfig, NodeId, SOLAR_ABSORPTANCE_DEFAULT,
-    SOLAR_ABSORPTANCE_RADIANT_BARRIER, StateSpaceWiring, SurfaceLayerInfo, ThermalSolver,
-    ThermalSolverConfig, VentilationFlowModel, WindowSolarProperties, assemble_building_rc,
-    derive_zone_capacitances, skin_rad_coupling,
+    InteriorSolarZoneConfig, NaturalVentilationConfig, NaturalVentilationPolicy, NodeId,
+    SOLAR_ABSORPTANCE_DEFAULT, SOLAR_ABSORPTANCE_RADIANT_BARRIER, StateSpaceWiring,
+    SurfaceLayerInfo, ThermalSolver, ThermalSolverConfig, VentilationFlowModel,
+    WindowSolarProperties, assemble_building_rc, derive_zone_capacitances, skin_rad_coupling,
 };
 use hares_input::{Building, DefaultsStore, EquipmentSpec, SimulationConfig, WeatherTimeSeries};
 use hares_physics::constants::CP_DRY_AIR_J_KG_K;
@@ -874,6 +874,56 @@ fn facade_side_ratio(facade_azimuth_deg: f64, walls: &[(f64, f64)]) -> (f64, Sid
     }
 }
 
+/// Convert the validated natural-ventilation override into the envelope's
+/// typed policy, resolving every stateless schedule into its runtime form.
+///
+/// The schedule's derivation identity is fixed because the override admits
+/// only stateless schedules: a noisy `TimeWindows` source (the one shape that
+/// reads the identity) is rejected at validation, so the derivation never
+/// runs. `NoVent` carries no fields.
+fn natural_ventilation_policy(
+    control: &hares_input::NaturalVentilationControlConfig,
+) -> Result<NaturalVentilationPolicy> {
+    use hares_input::NaturalVentilationMode;
+    let runtime_schedule = |source: &hares_types::ScheduleSourceConfig| {
+        source
+            .clone()
+            .into_runtime("", "natural_ventilation:schedule")
+    };
+    Ok(match control.mode {
+        NaturalVentilationMode::AutomaticComfort => NaturalVentilationPolicy::AutomaticComfort {
+            t_base_c: control
+                .t_base_c
+                .unwrap_or(NaturalVentilationConfig::DEFAULT_T_BASE_C),
+            max_outdoor_humidity_ratio: control.max_outdoor_humidity_ratio,
+            min_outdoor_temp_c: control.min_outdoor_temp_c,
+            max_outdoor_temp_c: control.max_outdoor_temp_c,
+            schedule: control.schedule.as_ref().map(runtime_schedule),
+        },
+        NaturalVentilationMode::Scheduled => NaturalVentilationPolicy::Scheduled {
+            schedule: control
+                .schedule
+                .as_ref()
+                .map(runtime_schedule)
+                .ok_or_else(|| {
+                    HaresError::Dwelling(format!(
+                        "the '{}' override's scheduled mode has no schedule",
+                        hares_input::NATURAL_VENTILATION_OVERRIDE_KEY
+                    ))
+                })?,
+            max_outdoor_humidity_ratio: control.max_outdoor_humidity_ratio,
+            min_outdoor_temp_c: control.min_outdoor_temp_c,
+            max_outdoor_temp_c: control.max_outdoor_temp_c,
+        },
+        NaturalVentilationMode::ForcedOpen => NaturalVentilationPolicy::ForcedOpen {
+            max_outdoor_humidity_ratio: control.max_outdoor_humidity_ratio,
+            min_outdoor_temp_c: control.min_outdoor_temp_c,
+            max_outdoor_temp_c: control.max_outdoor_temp_c,
+        },
+        NaturalVentilationMode::NoVent => NaturalVentilationPolicy::NoVent,
+    })
+}
+
 /// Annual weather averages needed for film coefficient computation.
 #[derive(Clone)]
 pub(crate) struct WeatherAverages {
@@ -936,7 +986,7 @@ pub(crate) struct SolverBundle {
     pub resolved_infiltration: crate::resolved::ResolvedInfiltration,
     /// The natural-ventilation read-back: the assembled AFN configuration
     /// and per-aperture geometry/provenance, `None` on a dwelling with no
-    /// operable windows.
+    /// operable windows unless it declares an explicit `NoVent` policy.
     pub resolved_natural_ventilation: Option<crate::resolved::ResolvedNaturalVentilation>,
     #[cfg(any(debug_assertions, feature = "observe_detailed"))]
     pub envelope_diagnostics: EnvelopeDiagnostics,
@@ -983,6 +1033,9 @@ pub(crate) struct SolverInputs<'a> {
     /// the systems' post-merge efficiencies through (`None` is the empty
     /// map).
     pub overrides: Option<&'a Value>,
+    /// The validated natural-ventilation override, when the dwelling declares
+    /// one; `None` keeps the assembled default `AutomaticComfort` policy.
+    pub natural_ventilation: Option<&'a hares_input::NaturalVentilationControlConfig>,
     pub site_elevation_m: f64,
     pub envelope_scales: &'a hares_input::EnvelopeScales,
     /// The interior-LWR method the assembly bakes in. The production
@@ -1009,6 +1062,7 @@ pub(crate) fn build_default_solvers(
         weather_avgs,
         equipment_specs,
         overrides,
+        natural_ventilation,
         site_elevation_m,
         envelope_scales,
         interior_lwr_method,
@@ -1890,20 +1944,55 @@ pub(crate) fn build_default_solvers(
     // Per-facade, per-storey AFN apertures from the parsed window and wall
     // geometry. The openable area is the window area times its operable
     // fraction times the sash share; the solver's AFN model applies the
-    // runtime open fraction (0.20), yielding OpenStudio-HPXML's
+    // runtime open fraction, yielding OpenStudio-HPXML's
     // `area * fraction_operable * 0.5 * 0.2`.
     {
         let ceiling_height_m = building_ceiling_height_m(building)?;
         let assembled = build_natural_ventilation_openings(building, ceiling_height_m)?;
-        if !assembled.is_empty() {
+        // The policy: the validated override when the dwelling declares one,
+        // else the assembled default `AutomaticComfort` policy.
+        let (policy, open_fraction, close_on_hvac, max_ach) = match natural_ventilation {
+            Some(control) => (
+                natural_ventilation_policy(control)?,
+                control.open_fraction,
+                control.close_on_hvac,
+                control.max_ach,
+            ),
+            None => (
+                NaturalVentilationPolicy::AutomaticComfort {
+                    t_base_c: NaturalVentilationConfig::DEFAULT_T_BASE_C,
+                    max_outdoor_humidity_ratio: Some(
+                        NaturalVentilationConfig::DEFAULT_MAX_OUTDOOR_HUMIDITY_RATIO,
+                    ),
+                    min_outdoor_temp_c: None,
+                    max_outdoor_temp_c: None,
+                    schedule: None,
+                },
+                NaturalVentilationConfig::DEFAULT_OPEN_FRACTION,
+                true,
+                NaturalVentilationConfig::DEFAULT_MAX_ACH,
+            ),
+        };
+        // An active mode needs operable area to open; `NoVent` is legal with
+        // none, and still reports a resolved `no_vent` entry.
+        if assembled.is_empty()
+            && !matches!(policy, NaturalVentilationPolicy::NoVent)
+            && natural_ventilation.is_some()
+        {
+            return Err(HaresError::Dwelling(format!(
+                "the '{}' override requests an active mode but the dwelling has no \
+                 operable window area",
+                hares_input::NATURAL_VENTILATION_OVERRIDE_KEY
+            )));
+        }
+        if !assembled.is_empty() || natural_ventilation.is_some() {
             let config = NaturalVentilationConfig {
                 openings: assembled.iter().map(|opening| opening.spec).collect(),
                 terrain,
-                open_fraction: NaturalVentilationConfig::DEFAULT_OPEN_FRACTION,
-                t_base_c: NaturalVentilationConfig::DEFAULT_T_BASE_C,
-                max_outdoor_humidity_ratio:
-                    NaturalVentilationConfig::DEFAULT_MAX_OUTDOOR_HUMIDITY_RATIO,
-                max_ach: NaturalVentilationConfig::DEFAULT_MAX_ACH,
+                open_fraction,
+                max_ach,
+                close_on_hvac,
+                policy,
             };
             resolved_natural_ventilation = Some(crate::resolved::resolved_natural_ventilation(
                 &config, &assembled,
@@ -2432,6 +2521,7 @@ mod tests {
                 weather_avgs: &weather_avgs,
                 equipment_specs: &[],
                 overrides: None,
+                natural_ventilation: None,
                 site_elevation_m: 0.0,
                 envelope_scales: &hares_input::EnvelopeScales::default(),
                 interior_lwr_method: hares_envelope::InteriorLwrMethod::StarMesh,
@@ -2590,6 +2680,7 @@ mod tests {
                 weather_avgs: &weather_avgs,
                 equipment_specs: &[],
                 overrides: None,
+                natural_ventilation: None,
                 site_elevation_m: 0.0,
                 envelope_scales: &hares_input::EnvelopeScales::default(),
                 interior_lwr_method: hares_envelope::InteriorLwrMethod::StarMesh,
@@ -2644,6 +2735,7 @@ mod tests {
                 weather_avgs: &weather_avgs,
                 equipment_specs: &[],
                 overrides: None,
+                natural_ventilation: None,
                 site_elevation_m: 0.0,
                 envelope_scales: &hares_input::EnvelopeScales::default(),
                 interior_lwr_method: hares_envelope::InteriorLwrMethod::StarMesh,
@@ -2695,6 +2787,7 @@ mod tests {
                 weather_avgs: &weather_avgs,
                 equipment_specs: &[],
                 overrides: None,
+                natural_ventilation: None,
                 site_elevation_m: 0.0,
                 envelope_scales: &hares_input::EnvelopeScales::default(),
                 interior_lwr_method: hares_envelope::InteriorLwrMethod::StarMesh,
@@ -5706,6 +5799,7 @@ occupancy = 1.0
                 weather_avgs: &weather_avgs,
                 equipment_specs: &[],
                 overrides: None,
+                natural_ventilation: None,
                 site_elevation_m: 0.0,
                 envelope_scales: &hares_input::EnvelopeScales::default(),
                 interior_lwr_method: hares_envelope::InteriorLwrMethod::StarMesh,

@@ -481,6 +481,42 @@ fn replay_overrides_null_round_trips() {
     assert_runs_bitwise_equal(&original, &result, "null-override replay vs original");
 }
 
+/// `replay_natural_ventilation_override_round_trips`: the reserved
+/// `natural_ventilation` override, including explicit JSON `null` cutoffs,
+/// exports into `overrides.json` and replays bitwise equal.
+#[test]
+fn replay_natural_ventilation_override_round_trips() {
+    let inputs = tempfile::tempdir().expect("the inputs directory");
+    let mut config = consumer_shape_config(inputs.path(), 4 * 3600, false);
+    config.settings.overrides = Some(json!({
+        "natural_ventilation": {
+            "mode": "automatic_comfort",
+            "max_outdoor_humidity_ratio": null,
+            "min_outdoor_temp_c": null,
+            "max_outdoor_temp_c": null,
+        },
+    }));
+    let original = run(config);
+
+    let export = tempfile::tempdir().expect("the export directory");
+    original
+        .export_replay(export.path())
+        .expect("the export writes");
+
+    let replayed = replay::load(export.path(), &repo_root().join("python/hares/defaults"))
+        .expect("the export loads");
+    let result = replayed
+        .build()
+        .expect("the replay builds")
+        .simulate()
+        .expect("the replay runs");
+    assert_eq!(
+        replayed.config.settings.overrides, original.provenance.settings.overrides,
+        "the natural-ventilation override round trips"
+    );
+    assert_runs_bitwise_equal(&original, &result, "natural-ventilation replay vs original");
+}
+
 /// `replay_of_text_weather_round_trips`: the cz4a EPW passed as
 /// `InputSource::Text` with format EPW exports `weather_format = "epw"`,
 /// and the replay's frame equals the original on bits.

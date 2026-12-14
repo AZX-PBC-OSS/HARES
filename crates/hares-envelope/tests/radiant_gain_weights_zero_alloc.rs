@@ -23,10 +23,10 @@ use std::time::Duration;
 
 use chrono::{FixedOffset, TimeZone};
 use hares_envelope::{
-    BoundaryCategory, ExteriorSurfaceInfo, FilmCoefficientModel, InfiltrationMethod,
-    InteriorLwrZoneConfig, InteriorSurfaceInfo, MechanicalVentilationParams,
-    NaturalVentilationConfig, OutputMapping, StateSpaceModel, StateSpaceWiring, ThermalSolver,
-    ThermalSolverConfig, WindowSolarProperties,
+    AirflowControl, BoundaryCategory, ExteriorSurfaceInfo, FilmCoefficientModel,
+    InfiltrationMethod, InteriorLwrZoneConfig, InteriorSurfaceInfo, MechanicalVentilationParams,
+    NaturalVentilationConfig, NaturalVentilationPolicy, OutputMapping, StateSpaceModel,
+    StateSpaceWiring, ThermalSolver, ThermalSolverConfig, WindowSolarProperties,
 };
 use hares_physics::solar::OverhangGeometry;
 use hares_types::alloc_count::{CountingAllocator, thread_allocations};
@@ -452,13 +452,20 @@ fn make_daytime_solver(env: &EnvironmentState) -> ThermalSolver {
 /// infiltration, and balanced mechanical ventilation: every step exercises
 /// the ground-temperature registry, the airflow solve's cache, and the
 /// HRV/ERV recovery/flow setters the dwelling writes each step.
-fn make_ground_airflow_solver(env: &EnvironmentState) -> ThermalSolver {
+fn make_ground_airflow_solver(
+    env: &EnvironmentState,
+    policy: Option<NaturalVentilationPolicy>,
+) -> ThermalSolver {
     let mut wiring = step_wiring();
     // A ground column (input 2, the wall-1 surface column): the witness only
     // needs the per-step Kusuda write to run.
     wiring.ground_temp_input_indices = vec![2];
     wiring.ground_temp_input_depths_m = vec![0.5];
 
+    let mut natural_ventilation = NaturalVentilationConfig::from_window_area(2.0);
+    if let Some(policy) = policy {
+        natural_ventilation.policy = policy;
+    }
     let config = ThermalSolverConfig {
         soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
         indoor_zone_id: ZoneId(1),
@@ -478,7 +485,7 @@ fn make_ground_airflow_solver(env: &EnvironmentState) -> ThermalSolver {
             latent_recovery_efficiency: 0.5,
             ..MechanicalVentilationParams::default()
         },
-        natural_ventilation: Some(NaturalVentilationConfig::from_window_area(2.0)),
+        natural_ventilation: Some(natural_ventilation),
         supply_duct_leakage_m3_s: 0.0,
         return_duct_leakage_m3_s: 0.0,
         interior_lwr_method: hares_envelope::InteriorLwrMethod::ScriptF,
@@ -708,7 +715,7 @@ fn ground_and_airflow_caches_allocate_nothing_in_steady_state() {
     // A non-zero amplitude makes a day-of-year move change the ground
     // temperatures, so the registry's recompute path is exercised.
     env.weather.ground_t_amplitude_c = 8.0;
-    let mut solver = make_ground_airflow_solver(&env);
+    let mut solver = make_ground_airflow_solver(&env, None);
     let mut out = DomainUpdate::empty(hares_types::THERMAL);
     let sensible_zones: Vec<ZoneId> = solver
         .wiring()
@@ -783,5 +790,81 @@ fn ground_and_airflow_caches_allocate_nothing_in_steady_state() {
         "the per-step sequence with ground and airflow caches active (both \
          hit and miss paths, with per-step HRV/ERV setter writes) allocated \
          {step_allocs} times over 100 steps after the first; expected zero."
+    );
+}
+
+/// Repeated open and closed prepares with a stateless schedule reuse their
+/// environment, airflow and output buffers without steady-state allocation.
+#[test]
+fn natural_ventilation_reprepare_allocation_free_after_warmup() {
+    let env = make_env(26.0, 15.0);
+    let policy = NaturalVentilationPolicy::Scheduled {
+        schedule: hares_types::ScheduleSource::DailyProfile {
+            weekday: [0.5; 24],
+            weekend: [0.5; 24],
+            month_multipliers: [1.0; 12],
+            max_value: 1.0,
+        },
+        max_outdoor_humidity_ratio: None,
+        min_outdoor_temp_c: None,
+        max_outdoor_temp_c: None,
+    };
+    let mut solver = make_ground_airflow_solver(&env, Some(policy));
+    let ports = PortSlots {
+        thermal: vec![
+            ThermalAccumulator::new(ZoneId(1)),
+            ThermalAccumulator::new(ZoneId(2)),
+        ],
+        ..Default::default()
+    };
+    let mut out = DomainUpdate::empty(hares_types::THERMAL);
+    let open = AirflowControl::default();
+    let closed = AirflowControl {
+        close_windows_for_hvac: true,
+    };
+
+    // Grow both control states' cache and output buffers before measuring.
+    for _ in 0..3 {
+        solver
+            .prepare_inputs_with_control(&ports, &env, open)
+            .unwrap();
+        solver
+            .prepare_inputs_with_control(&ports, &env, closed)
+            .unwrap();
+        solver
+            .integrate_with_control(&ports, &env, &mut out, closed)
+            .unwrap();
+    }
+    solver
+        .prepare_inputs_with_control(&ports, &env, open)
+        .unwrap();
+    assert!(
+        solver.last_prepared_natural_vent_flow_m3_s() > 0.0,
+        "the fixture must exercise an active scheduled AFN solve"
+    );
+    solver
+        .prepare_inputs_with_control(&ports, &env, closed)
+        .unwrap();
+    solver
+        .integrate_with_control(&ports, &env, &mut out, closed)
+        .unwrap();
+
+    let before = thread_allocations().expect("the test installs the counting allocator");
+    for _ in 0..100 {
+        solver
+            .prepare_inputs_with_control(&ports, &env, open)
+            .unwrap();
+        solver
+            .prepare_inputs_with_control(&ports, &env, closed)
+            .unwrap();
+        solver
+            .integrate_with_control(&ports, &env, &mut out, closed)
+            .unwrap();
+    }
+    let after = thread_allocations().expect("the test installs the counting allocator");
+    assert_eq!(
+        after - before,
+        0,
+        "open prepare, closed re-prepare and closed integrate must not allocate in steady state"
     );
 }

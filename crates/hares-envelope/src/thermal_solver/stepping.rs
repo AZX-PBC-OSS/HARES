@@ -25,7 +25,7 @@ use nalgebra::DVector;
 
 use super::ActiveModelToken;
 use super::ThermalSolver;
-use super::config::{FilmCoefficientModel, StateSpaceWiring, ThermalSolverError};
+use super::config::{AirflowControl, FilmCoefficientModel, StateSpaceWiring, ThermalSolverError};
 #[cfg(any(test, debug_assertions))]
 use super::solar::resnet_is_winter;
 use crate::boundary_rc::depth_mm_key;
@@ -802,6 +802,7 @@ impl ThermalSolver {
         &mut self,
         ports: &PortSlots,
         env: &EnvironmentState,
+        control: AirflowControl,
     ) -> Result<(), HaresError> {
         // Clear per-step degradation tracking: a new step starts fresh.
         self.ideal_capacity_degraded_zones.clear();
@@ -812,7 +813,7 @@ impl ThermalSolver {
 
         self.ext_temps_save_buf
             .copy_from_slice(&self.exterior_surface_temps);
-        let (u, latent) = self.build_input_vector(ports, env, true)?;
+        let (u, latent) = self.build_input_vector(ports, env, true, control)?;
         self.exterior_surface_temps
             .copy_from_slice(&self.ext_temps_save_buf);
 
@@ -842,6 +843,7 @@ impl ThermalSolver {
         ports: &PortSlots,
         env: &EnvironmentState,
         out: &mut DomainUpdate,
+        control: AirflowControl,
     ) -> Result<(), HaresError> {
         // last_u (rebuilt here) changes on this path, so the u-dependent
         // ideal-capacity prefix is stale. `x` does not change until the swap
@@ -849,7 +851,7 @@ impl ThermalSolver {
         // step's token check guards a model switch from `build_input_vector`.
         self.invalidate_solve_prefix();
 
-        let (u, latent_by_zone) = self.build_input_vector(ports, env, false)?;
+        let (u, latent_by_zone) = self.build_input_vector(ports, env, false, control)?;
 
         self.build_coupling();
 
@@ -1441,8 +1443,14 @@ impl ThermalSolver {
         env: &EnvironmentState,
         out: &mut DomainUpdate,
     ) -> Result<(), HaresError> {
-        self.prepare_inputs_inner(ports, env)?;
-        self.integrate_inner(ports, env, out)
+        // A non-dwelling caller drives both phases with the same ports. The
+        // predictive interlock bit stays false because this path has no
+        // dwelling pipeline to set it; the dwelling pipeline's
+        // integration-phase actual-port fail-safe is not part of this entry
+        // point.
+        let control = AirflowControl::default();
+        self.prepare_inputs_inner(ports, env, control)?;
+        self.integrate_inner(ports, env, out, control)
     }
 
     // ── Design-day autosizing (T-0192) ──────────────────────────────────────────

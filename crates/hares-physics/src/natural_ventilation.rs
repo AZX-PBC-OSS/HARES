@@ -997,15 +997,26 @@ pub fn apply_comfort_gating_and_cap(
         );
     }
     let adj = adj_raw.clamp(0.0, 1.0);
-    let gated = adj * physical_q_m3_s;
+    apply_ach_cap(adj * physical_q_m3_s, zone_volume_m3, max_ach)
+}
+
+/// Cap a physical ventilation flow at `max_ach` air changes per hour for
+/// the zone.
+///
+/// Split out of [`apply_comfort_gating_and_cap`] because the scheduled and
+/// forced-open operable-window policies apply the cap without the
+/// `AutomaticComfort` adjustment factor, and the cap's clamp-census site
+/// must be recorded exactly once on every path.
+#[must_use]
+pub fn apply_ach_cap(physical_q_m3_s: f64, zone_volume_m3: f64, max_ach: f64) -> f64 {
     let max_flow = max_ach * zone_volume_m3 / SECONDS_PER_HOUR;
     #[cfg(feature = "observe")]
-    if gated > max_flow {
+    if physical_q_m3_s > max_flow {
         hares_types::clamp_census::record(
             hares_types::clamp_census::ClampSite::NaturalVentilationAchCap,
         );
     }
-    gated.min(max_flow)
+    physical_q_m3_s.min(max_flow)
 }
 
 /// Validate one opening specification, naming its index in the error.

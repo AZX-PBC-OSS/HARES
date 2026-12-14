@@ -246,22 +246,35 @@ pub struct ResolvedInfiltration {
     pub shielding: Option<hares_physics::infiltration::ShieldingClass>,
 }
 
-/// The resolved natural-ventilation read-back: the AFN configuration the
+/// The resolved natural-ventilation read-back: the control policy the
 /// physics received plus, per aperture, the geometry it was built from and
 /// where that geometry came from. Read through [`ResolvedModel::natural_ventilation`],
-/// which is `None` when the dwelling has no operable windows.
+/// which is `None` when the dwelling has no operable windows and no explicit
+/// `no_vent` override.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedNaturalVentilation {
+    /// The resolved control mode.
+    pub mode: hares_input::NaturalVentilationMode,
+    /// Whether an active indoor space-conditioning unit closes the windows.
+    pub close_on_hvac: bool,
     /// Terrain class driving the local wind profile.
     pub terrain: hares_physics::infiltration::TerrainClass,
     /// Runtime fraction of each aperture's openable area that is open.
     pub open_fraction: f64,
-    /// Comfort base temperature, in degrees C.
-    pub t_base_c: f64,
-    /// Maximum outdoor specific humidity [kg/kg] above which flow is suppressed.
-    pub max_outdoor_humidity_ratio: f64,
+    /// Comfort base temperature [°C], `Some` only in `automatic_comfort`.
+    pub t_base_c: Option<f64>,
+    /// Maximum outdoor specific humidity [kg/kg] at or above which flow is
+    /// suppressed, when the policy declares one.
+    pub max_outdoor_humidity_ratio: Option<f64>,
+    /// Outdoor temperature below which flow is suppressed, when declared.
+    pub min_outdoor_temp_c: Option<f64>,
+    /// Outdoor temperature above which flow is suppressed, when declared.
+    pub max_outdoor_temp_c: Option<f64>,
     /// Air-change cap [1/h] applied outside the pressure solve.
     pub max_ach: f64,
+    /// The stateless schedule's kind name, or `None` when the policy reads
+    /// no schedule.
+    pub schedule_kind: Option<&'static str>,
     /// The resolved apertures, one per operable window and storey band.
     pub openings: Vec<ResolvedOpening>,
 }
@@ -376,12 +389,40 @@ pub(crate) fn resolved_natural_ventilation(
         })
         .collect();
     ResolvedNaturalVentilation {
+        mode: natural_ventilation_mode(&config.policy),
+        close_on_hvac: config.close_on_hvac,
         terrain: config.terrain,
         open_fraction: config.open_fraction,
-        t_base_c: config.t_base_c,
-        max_outdoor_humidity_ratio: config.max_outdoor_humidity_ratio,
+        t_base_c: config.policy.t_base_c(),
+        max_outdoor_humidity_ratio: config.policy.max_outdoor_humidity_ratio(),
+        min_outdoor_temp_c: config.policy.min_outdoor_temp_c(),
+        max_outdoor_temp_c: config.policy.max_outdoor_temp_c(),
         max_ach: config.max_ach,
+        schedule_kind: config
+            .policy
+            .schedule()
+            .map(hares_types::ScheduleSource::kind_name),
         openings,
+    }
+}
+
+/// The resolved mode of an assembled control policy. The envelope owns the
+/// typed policy; the read-back reports the input layer's mode enum.
+fn natural_ventilation_mode(
+    policy: &hares_envelope::NaturalVentilationPolicy,
+) -> hares_input::NaturalVentilationMode {
+    use hares_envelope::NaturalVentilationPolicy;
+    match policy {
+        NaturalVentilationPolicy::AutomaticComfort { .. } => {
+            hares_input::NaturalVentilationMode::AutomaticComfort
+        }
+        NaturalVentilationPolicy::Scheduled { .. } => {
+            hares_input::NaturalVentilationMode::Scheduled
+        }
+        NaturalVentilationPolicy::ForcedOpen { .. } => {
+            hares_input::NaturalVentilationMode::ForcedOpen
+        }
+        NaturalVentilationPolicy::NoVent => hares_input::NaturalVentilationMode::NoVent,
     }
 }
 

@@ -51,6 +51,12 @@ pub(crate) struct SyntheticTomlConfig {
     /// spec's constants (the HPXML path's ventilation surface).
     #[serde(default)]
     pub(crate) ventilation: Option<SyntheticVentilationConfig>,
+    /// Operable-window natural ventilation: the fixture's `[natural_ventilation]`
+    /// table. Serialised into the override map under the canonical
+    /// `natural_ventilation` key so the synthetic path shares the HPXML
+    /// assembly, provenance and resolved read-back exactly.
+    #[serde(default)]
+    pub(crate) natural_ventilation: Option<SyntheticNaturalVentilationConfig>,
     #[serde(default)]
     pub(crate) internal_gains_w: Option<f64>,
     #[serde(default)]
@@ -363,6 +369,16 @@ pub(crate) struct SyntheticWindowConfig {
     pub(crate) shgc: f64,
     #[serde(default)]
     pub(crate) attached_to_wall_id: Option<String>,
+    /// The ANSI/RESNET/ICC 301 operable fraction of the window's area that
+    /// can open. Defaults to `0.0`, keeping every existing synthetic fixture
+    /// a fixed window with no natural-ventilation aperture.
+    #[serde(default)]
+    pub(crate) fraction_operable: f64,
+    /// The aperture height [m]. Defaults to `None`, which the solver resolves
+    /// to the OpenStudio-HPXML 4 ft default. Must not exceed the ceiling
+    /// height.
+    #[serde(default)]
+    pub(crate) height_m: Option<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -416,6 +432,49 @@ pub(crate) struct SyntheticVentilationConfig {
     /// solver's configuration reads the column's value every step; the
     /// equipment-spec constants are the default when the table is absent.
     pub(crate) flow_schedule_m3_s: Vec<f64>,
+}
+
+/// The synthetic `[natural_ventilation]` table: the operable-window control
+/// policy. The fields mirror the canonical `natural_ventilation` override;
+/// `open_fraction_schedule` is a synthetic convenience that expands a 24-hour
+/// table into a schedule column, and is mutually exclusive with the canonical
+/// `schedule`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SyntheticNaturalVentilationConfig {
+    /// The control mode; defaults to `automatic_comfort`.
+    #[serde(default)]
+    pub(crate) mode: Option<hares_input::NaturalVentilationMode>,
+    /// Runtime fraction of each aperture's openable area that is open.
+    #[serde(default)]
+    pub(crate) open_fraction: Option<f64>,
+    /// A 24-hour opening-fraction schedule, where index h is civil hour
+    /// `[h:00, h+1:00)`, expanded to a schedule column and wired as a
+    /// `ColumnRef`.
+    #[serde(default)]
+    pub(crate) open_fraction_schedule: Option<Vec<f64>>,
+    /// The canonical stateless schedule representation.
+    #[serde(default)]
+    pub(crate) schedule: Option<hares_types::ScheduleSourceConfig>,
+    /// Whether an active indoor space-conditioning unit closes the windows.
+    #[serde(default)]
+    pub(crate) close_on_hvac: Option<bool>,
+    /// Comfort base temperature [°C], `automatic_comfort` only.
+    #[serde(default)]
+    pub(crate) t_base_c: Option<f64>,
+    /// Outdoor temperature below which flow is suppressed.
+    #[serde(default)]
+    pub(crate) min_outdoor_temp_c: Option<f64>,
+    /// Outdoor temperature above which flow is suppressed.
+    #[serde(default)]
+    pub(crate) max_outdoor_temp_c: Option<f64>,
+    /// Maximum outdoor specific humidity [kg/kg] at or above which flow is
+    /// suppressed.
+    #[serde(default)]
+    pub(crate) max_outdoor_humidity_ratio: Option<f64>,
+    /// Air-change cap [1/h] applied outside the pressure solve.
+    #[serde(default)]
+    pub(crate) max_ach: Option<f64>,
 }
 
 fn default_interior_zone() -> String {
@@ -473,9 +532,10 @@ fn parse_boundary_type(s: &str) -> hares_input::hpxml::BoundaryType {
     }
 }
 
-/// The synthetic fixture's hour-of-day tables: the two setpoint profiles and
-/// the mechanical-ventilation flow schedule. Each carries exactly 24 elements
-/// (one per hour of day), every element finite, and a fan rate non-negative.
+/// The synthetic fixture's validated hour-of-day tables: the two setpoint
+/// profiles, the mechanical-ventilation flow schedule and the operable-window
+/// opening-fraction schedule. Each carries exactly 24 elements (one per hour
+/// of day), every element finite, and a fan rate non-negative.
 /// Validated before any consumer reads an hour index, so a malformed table
 /// fails the construction naming the TOML field instead of panicking past its
 /// end in the schedule expansion or the 24-element setpoint copy. The
@@ -504,6 +564,13 @@ fn validate_hourly_schedules(config: &SyntheticTomlConfig) -> Result<()> {
                 .as_ref()
                 .map(|vent| &vent.flow_schedule_m3_s),
         ),
+        (
+            "natural_ventilation.open_fraction_schedule",
+            config
+                .natural_ventilation
+                .as_ref()
+                .and_then(|nv| nv.open_fraction_schedule.as_ref()),
+        ),
     ] {
         let Some(schedule) = schedule else {
             continue;
@@ -530,8 +597,71 @@ fn validate_hourly_schedules(config: &SyntheticTomlConfig) -> Result<()> {
                 "ventilation.flow_schedule_m3_s must carry non-negative flow rates, got {rate}"
             )));
         }
+        // The operable-window schedule is a fraction: every value must lie in
+        // [0, 1].
+        if field == "natural_ventilation.open_fraction_schedule"
+            && let Some(&value) = schedule.iter().find(|&v| !(0.0..=1.0).contains(v))
+        {
+            return Err(HaresError::Dwelling(format!(
+                "natural_ventilation.open_fraction_schedule must carry fractions in [0, 1], \
+                 got {value}"
+            )));
+        }
     }
     Ok(())
+}
+
+/// Resolve the synthetic `[natural_ventilation]` table into the canonical
+/// control config, expanding a 24-hour `open_fraction_schedule` into a
+/// schedule column reference.
+///
+/// # Errors
+///
+/// [`HaresError::Dwelling`] when both schedule declarations are supplied, the
+/// expanded column is missing, or the resolved policy is invalid.
+pub(crate) fn synthetic_natural_ventilation_control(
+    config: &SyntheticTomlConfig,
+    schedule_col: Option<usize>,
+) -> Result<Option<hares_input::NaturalVentilationControlConfig>> {
+    use hares_types::{BoundaryPolicy, ScheduleSourceConfig};
+    let Some(nv) = config.natural_ventilation.as_ref() else {
+        return Ok(None);
+    };
+    if nv.open_fraction_schedule.is_some() && nv.schedule.is_some() {
+        return Err(HaresError::Dwelling(
+            "natural_ventilation.open_fraction_schedule and natural_ventilation.schedule \
+             are mutually exclusive; declare one"
+                .to_string(),
+        ));
+    }
+    let schedule = match (&nv.open_fraction_schedule, &nv.schedule) {
+        (Some(_), _) => Some(ScheduleSourceConfig::ColumnRef {
+            col_idx: schedule_col.ok_or_else(|| {
+                HaresError::Dwelling(
+                    "natural_ventilation.open_fraction_schedule has no expanded schedule \
+                     column"
+                        .to_string(),
+                )
+            })?,
+            boundary: BoundaryPolicy::Wrap,
+        }),
+        (None, Some(source)) => Some(source.clone()),
+        (None, None) => None,
+    };
+    let raw = hares_input::NaturalVentilationOverride {
+        mode: nv.mode.unwrap_or_default(),
+        open_fraction: nv.open_fraction,
+        schedule,
+        close_on_hvac: nv.close_on_hvac,
+        t_base_c: nv.t_base_c,
+        min_outdoor_temp_c: nv.min_outdoor_temp_c,
+        max_outdoor_temp_c: nv.max_outdoor_temp_c,
+        // TOML cannot express an explicit null, so an absent humidity cutoff
+        // takes the mode default and a present one is a value.
+        max_outdoor_humidity_ratio: nv.max_outdoor_humidity_ratio.map(Some),
+        max_ach: nv.max_ach,
+    };
+    raw.resolve().map(Some)
 }
 
 pub(crate) fn build_synthetic_building(
@@ -1370,6 +1500,30 @@ pub(crate) fn build_synthetic_building(
         ]
     };
 
+    // Validate the operable-window geometry before building the windows: a
+    // declared operable fraction must be a fraction and a declared aperture
+    // height must fit inside the storey.
+    {
+        let ceiling_height_m = config.geometry.zone_volume_m3 / config.geometry.floor_area_m2;
+        for wc in config.windows.as_deref().unwrap_or(&[]) {
+            if !wc.fraction_operable.is_finite() || !(0.0..=1.0).contains(&wc.fraction_operable) {
+                return Err(HaresError::Dwelling(format!(
+                    "window '{}': fraction_operable must be finite and in [0, 1], got {}",
+                    wc.id, wc.fraction_operable
+                )));
+            }
+            if let Some(height_m) = wc.height_m
+                && (!height_m.is_finite() || height_m <= 0.0 || height_m > ceiling_height_m)
+            {
+                return Err(HaresError::Dwelling(format!(
+                    "window '{}': height_m must be finite, positive and no greater than the \
+                     ceiling height {ceiling_height_m}, got {height_m}",
+                    wc.id
+                )));
+            }
+        }
+    }
+
     let windows: Vec<Window> = config
         .windows
         .as_deref()
@@ -1383,13 +1537,14 @@ pub(crate) fn build_synthetic_building(
             shgc: Some(wc.shgc),
             interior_shading_fraction: 1.0,
             winter_shading_fraction: 1.0,
-            fraction_operable: 0.0,
+            fraction_operable: wc.fraction_operable,
             exterior_shading_summer: 1.0,
             exterior_shading_winter: 1.0,
             attached_to_wall_id: wc.attached_to_wall_id.clone(),
-            // Synthetic windows declare no overhang, so no aperture height
-            // and no geometric overhang.
-            height_m: None,
+            // The fixture's declared aperture height, else the solver's
+            // OpenStudio-HPXML 4 ft default; synthetic windows declare no
+            // geometric overhang.
+            height_m: wc.height_m,
             overhang: None,
         })
         .collect();
@@ -2153,6 +2308,57 @@ pub(crate) struct SyntheticScheduleResult {
     /// Column index for the mechanical ventilation fan's flow schedule in
     /// the per-step columns, if the `[ventilation]` table was provided.
     pub(crate) ventilation_flow_schedule_col: Option<usize>,
+    /// Column index for the operable-window opening-fraction schedule in the
+    /// per-step columns, if `[natural_ventilation] open_fraction_schedule`
+    /// was provided.
+    pub(crate) natural_ventilation_schedule_col: Option<usize>,
+}
+
+/// The number of timestep rows after which both the civil-day calendar and
+/// the timestep grid repeat. This is `86400 / gcd(86400, step_secs)`.
+fn civil_hour_cycle_rows(step_secs: u64) -> usize {
+    let mut a = 86_400_u64;
+    let mut b = step_secs;
+    while b != 0 {
+        let remainder = a % b;
+        a = b;
+        b = remainder;
+    }
+    (86_400 / a) as usize
+}
+
+/// Map every materialised row to its civil hour for `SyntheticAnnual`
+/// addressing. Whole cycles bound the table's span; assigning every
+/// materialised step handles the configured start phase and calendar ordinals.
+fn civil_hour_indices(
+    start: chrono::DateTime<chrono::FixedOffset>,
+    step_secs: u32,
+    total_steps: usize,
+) -> Result<Vec<usize>> {
+    use chrono::Timelike as _;
+
+    let step = u64::from(step_secs);
+    let table_span = step * total_steps as u64;
+    let mut hours: Vec<usize> = (0..total_steps)
+        .map(|row| (((row as u64 * step) % 86_400) / 3600) as usize)
+        .collect();
+    for index in 0..total_steps {
+        let time = start
+            .checked_add_signed(chrono::TimeDelta::seconds((index as u64 * step) as i64))
+            .ok_or_else(|| {
+                HaresError::Dwelling(
+                    "the synthetic hourly schedule exceeds the supported calendar range"
+                        .to_string(),
+                )
+            })?;
+        let calendar_secs = (u64::from(hares_types::schedule_day_ordinal(&time)) - 1) * 86_400
+            + u64::from(time.hour()) * 3600
+            + u64::from(time.minute()) * 60
+            + u64::from(time.second());
+        let row = ((calendar_secs % table_span) / step) as usize;
+        hours[row] = time.hour() as usize;
+    }
+    Ok(hours)
 }
 
 pub(crate) fn build_synthetic_schedule(
@@ -2160,16 +2366,36 @@ pub(crate) fn build_synthetic_schedule(
 ) -> Result<SyntheticScheduleResult> {
     use chrono::TimeDelta;
 
-    // The schedule build is the fan table's first consumer (the building's
-    // column index comes from this result), so the hour-of-day tables are
-    // validated here, before any expansion indexes them.
+    // The schedule build is the hourly tables' first consumer (the building's
+    // column indices come from this result), so they are validated here,
+    // before any expansion indexes them.
     validate_hourly_schedules(config)?;
 
     let step_secs = duration_to_u32_secs(config.simulation.time_res)?;
-    let total_steps = (config.simulation.duration.num_seconds()
+    let mut total_steps = (config.simulation.duration.num_seconds()
         / config.simulation.time_res.num_seconds())
     .max(1) as usize;
+    let has_hourly_column = config.ventilation.is_some()
+        || config.event_load.as_ref().is_some_and(|event| {
+            event.event_window_schedule.is_some() || event.event_probability_schedule.is_some()
+        })
+        || config
+            .natural_ventilation
+            .as_ref()
+            .and_then(|nv| nv.open_fraction_schedule.as_ref())
+            .is_some();
     let start = config.simulation.start_time;
+    let civil_hours = if has_hourly_column {
+        // SyntheticAnnual rows are addressed by civil date and time. Whole
+        // cycles prevent short or partial-day tables from wrapping onto a
+        // different civil hour, including when a timestep does not divide a
+        // day or the run starts between absolute timestep rows.
+        let cycle_rows = civil_hour_cycle_rows(u64::from(step_secs));
+        total_steps = total_steps.div_ceil(cycle_rows).max(1) * cycle_rows;
+        civil_hour_indices(start, step_secs, total_steps)?
+    } else {
+        Vec::new()
+    };
 
     let mut timestamps = Vec::with_capacity(total_steps);
     for i in 0..total_steps {
@@ -2196,17 +2422,16 @@ pub(crate) fn build_synthetic_schedule(
     let event_window_schedule_col: Option<usize>;
     let event_probability_schedule_col: Option<usize>;
     let ventilation_flow_schedule_col: Option<usize>;
+    let natural_ventilation_schedule_col: Option<usize>;
 
     if let Some(el) = &config.event_load {
         // Expand the 24-hour event window schedule to per-step values when
         // provided.  Each step's hour-of-day index selects the corresponding
         // schedule fraction.
         if let Some(ref window_sched) = el.event_window_schedule {
-            let expanded: Vec<f64> = (0..total_steps)
-                .map(|i| {
-                    let hour_of_day = ((i as u64 * u64::from(step_secs)) / 3600 % 24) as usize;
-                    window_sched[hour_of_day]
-                })
+            let expanded: Vec<f64> = civil_hours
+                .iter()
+                .map(|&hour_of_day| window_sched[hour_of_day])
                 .collect();
             let col_idx = columns.len();
             column_names.push("event_load_window".to_string());
@@ -2219,11 +2444,9 @@ pub(crate) fn build_synthetic_schedule(
         }
 
         if let Some(ref prob_sched) = el.event_probability_schedule {
-            let expanded: Vec<f64> = (0..total_steps)
-                .map(|i| {
-                    let hour_of_day = ((i as u64 * u64::from(step_secs)) / 3600 % 24) as usize;
-                    prob_sched[hour_of_day]
-                })
+            let expanded: Vec<f64> = civil_hours
+                .iter()
+                .map(|&hour_of_day| prob_sched[hour_of_day])
                 .collect();
             let col_idx = columns.len();
             column_names.push("event_load_probability".to_string());
@@ -2245,11 +2468,9 @@ pub(crate) fn build_synthetic_schedule(
     // fan's rate is the hour's value held across the hour's steps at any
     // timestep.
     if let Some(vent) = &config.ventilation {
-        let expanded: Vec<f64> = (0..total_steps)
-            .map(|i| {
-                let hour_of_day = ((i as u64 * u64::from(step_secs)) / 3600 % 24) as usize;
-                vent.flow_schedule_m3_s[hour_of_day]
-            })
+        let expanded: Vec<f64> = civil_hours
+            .iter()
+            .map(|&hour_of_day| vent.flow_schedule_m3_s[hour_of_day])
             .collect();
         let col_idx = columns.len();
         column_names.push("ventilation_flow_m3_s".to_string());
@@ -2259,6 +2480,27 @@ pub(crate) fn build_synthetic_schedule(
         ventilation_flow_schedule_col = Some(col_idx);
     } else {
         ventilation_flow_schedule_col = None;
+    }
+
+    // The operable-window opening-fraction schedule expands by the same
+    // hour-of-day rule.
+    if let Some(schedule) = config
+        .natural_ventilation
+        .as_ref()
+        .and_then(|nv| nv.open_fraction_schedule.as_ref())
+    {
+        let expanded: Vec<f64> = civil_hours
+            .iter()
+            .map(|&hour_of_day| schedule[hour_of_day])
+            .collect();
+        let col_idx = columns.len();
+        column_names.push("natural_ventilation_open_fraction".to_string());
+        column_index.insert("natural_ventilation_open_fraction".to_string(), col_idx);
+        columns.push(expanded);
+        column_aggregations.push(ColumnAggregation::Mean);
+        natural_ventilation_schedule_col = Some(col_idx);
+    } else {
+        natural_ventilation_schedule_col = None;
     }
 
     Ok(SyntheticScheduleResult {
@@ -2277,6 +2519,7 @@ pub(crate) fn build_synthetic_schedule(
         event_window_schedule_col,
         event_probability_schedule_col,
         ventilation_flow_schedule_col,
+        natural_ventilation_schedule_col,
     })
 }
 
@@ -3371,6 +3614,60 @@ flow_schedule_m3_s = {schedule}
                 "hour {hour} must read its own schedule entry"
             );
         }
+    }
+
+    /// A short run after midnight still has the full civil-day table its
+    /// SyntheticAnnual row addressing reads.
+    #[test]
+    fn synthetic_hourly_columns_cover_whole_civil_cycles() {
+        let schedule = format!(
+            "[{}]",
+            (0..24)
+                .map(|hour| hour.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let toml = format!(
+            r#"
+[simulation]
+start_time = "2024-01-01T05:00:00Z"
+time_res = 3600
+duration = 3600
+
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 129.6
+
+[materials]
+wall_r_value_m2_k_w = 2.0
+
+[hvac]
+equipment_name = "None"
+
+[ventilation]
+flow_schedule_m3_s = {schedule}
+"#
+        );
+        let config: SyntheticTomlConfig = toml::from_str(&toml).expect("the config parses");
+        let result = build_synthetic_schedule(&config).expect("the schedule builds");
+        let col = result
+            .ventilation_flow_schedule_col
+            .expect("the fan schedule's column exists");
+        let expanded = &result.schedule.columns[col];
+        assert_eq!(expanded.len(), 24, "the table covers every civil hour");
+        assert_eq!(expanded.get(5), 5.0, "05:00 reads its own entry");
+
+        // A 30-hour table also needs whole-day cycles: at 11:00 on day two,
+        // SyntheticAnnual addresses row 35, which must carry hour 11 rather
+        // than wrapping a 30-row table onto hour 5.
+        let long_config: SyntheticTomlConfig =
+            toml::from_str(&toml.replace("duration = 3600", "duration = 108000"))
+                .expect("the 30-hour config parses");
+        let long_result = build_synthetic_schedule(&long_config).expect("the schedule builds");
+        let long_expanded = &long_result.schedule.columns[col];
+        assert_eq!(long_expanded.len(), 48, "the table covers whole days");
+        assert_eq!(long_expanded.get(35), 11.0, "day two keeps its civil hour");
     }
 
     /// The production ordering builds the schedule before the building (the
@@ -5946,6 +6243,309 @@ x = 1.0
         assert!(
             err.to_string().contains("unknown field `x`"),
             "the error must name the key, got: {err}"
+        );
+    }
+
+    // ── Operable-window natural ventilation ─────────────────────────
+
+    /// A synthetic TOML base with one operable south window, parameterised by
+    /// the operable fraction and the `[natural_ventilation]` table body (an
+    /// empty body omits the table entirely).
+    fn nv_toml(fraction_operable: f64, nv_body: &str) -> String {
+        let nv_section = if nv_body.is_empty() {
+            String::new()
+        } else {
+            format!("\n[natural_ventilation]\n{nv_body}\n")
+        };
+        format!(
+            r#"
+building_id = 1
+
+[simulation]
+start_time = "2024-01-01T00:00:00Z"
+time_res = 3600
+duration = 3600
+
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 120.0
+
+[materials]
+wall_r_value_m2_k_w = 2.0
+
+[hvac]
+equipment_name = "IdealHVAC"
+fuel = "electricity"
+heating_capacity_kbtu_h = 30.0
+deadband_c = 0.0
+
+[setpoints]
+heating_c = 20.0
+cooling_c = 27.0
+
+[infiltration]
+ach = 0.5
+
+[schedule]
+occupancy = 0.0
+occupants_present = false
+
+[[windows]]
+id = "win-1"
+area_m2 = 6.0
+azimuth_deg = 180.0
+u_factor_w_m2_k = 3.0
+shgc = 0.7
+attached_to_wall_id = "wall-south"
+fraction_operable = {fraction_operable}
+{nv_section}"#
+        )
+    }
+
+    fn write_and_build(toml: &str) -> Result<crate::dwelling::Dwelling> {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let toml_path = dir.path().join("nv.toml");
+        std::fs::write(&toml_path, toml).expect("write temp TOML");
+        crate::dwelling::Dwelling::from_toml_config(&toml_path)
+    }
+
+    /// The build error of a TOML that must fail closed. `Dwelling` is not
+    /// `Debug`, so `expect_err` is unavailable.
+    fn build_error(toml: &str) -> HaresError {
+        match write_and_build(toml) {
+            Ok(_) => panic!("the synthetic dwelling must fail to build"),
+            Err(err) => err,
+        }
+    }
+
+    /// The `[natural_ventilation]` table's 24-hour schedule expands to a
+    /// column, reaches the resolved read-back, and drives the assembled solver.
+    #[test]
+    fn synthetic_natural_ventilation_schedule_reaches_the_dwelling() {
+        let schedule = format!(
+            "[{}]",
+            std::iter::repeat_n("0.5", 24)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let toml = nv_toml(
+            0.67,
+            &format!("mode = \"scheduled\"\nopen_fraction_schedule = {schedule}"),
+        );
+        let mut dwelling = write_and_build(&toml).expect("the scheduled NV dwelling builds");
+        let nv = dwelling
+            .resolved_model()
+            .natural_ventilation
+            .as_ref()
+            .expect("the dwelling reports natural ventilation");
+        assert_eq!(nv.mode, hares_input::NaturalVentilationMode::Scheduled);
+        assert_eq!(nv.schedule_kind, Some("column reference"));
+        assert_eq!(nv.openings.len(), 1, "one aperture for the operable window");
+
+        dwelling
+            .step()
+            .expect("the scheduled synthetic dwelling steps");
+        assert!(
+            dwelling
+                .thermal_solver()
+                .component_gains()
+                .natural_vent_m3_s
+                > 0.0,
+            "the expanded schedule column drives a real AFN solve"
+        );
+    }
+
+    /// The 24-hour convenience schedule follows the run's civil hour even
+    /// when a short run starts after midnight.
+    #[test]
+    fn synthetic_natural_ventilation_schedule_uses_the_civil_hour() {
+        let mut hours = [0.0; 24];
+        hours[5] = 1.0;
+        let schedule = format!(
+            "[{}]",
+            hours
+                .iter()
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let toml = nv_toml(
+            0.67,
+            &format!(
+                "mode = \"scheduled\"\nclose_on_hvac = false\n\
+                 open_fraction_schedule = {schedule}"
+            ),
+        )
+        .replace(
+            "start_time = \"2024-01-01T00:00:00Z\"",
+            "start_time = \"2024-01-01T05:00:00Z\"",
+        );
+        let mut dwelling = write_and_build(&toml).expect("the scheduled dwelling builds");
+        dwelling.step().expect("the 05:00 step runs");
+        assert!(
+            dwelling
+                .thermal_solver()
+                .component_gains()
+                .natural_vent_m3_s
+                > 0.0,
+            "the 05:00 step reads the open 05:00 schedule entry"
+        );
+    }
+
+    /// Hourly schedules retain the civil hour when the timestep does not
+    /// divide a day and the run starts between absolute timestep rows.
+    #[test]
+    fn synthetic_natural_ventilation_schedule_supports_non_day_dividing_steps() {
+        let mut hours = [0.0; 24];
+        hours[22] = 1.0;
+        let schedule = format!(
+            "[{}]",
+            hours
+                .iter()
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let toml = nv_toml(
+            0.67,
+            &format!(
+                "mode = \"scheduled\"\nclose_on_hvac = false\n\
+                 open_fraction_schedule = {schedule}"
+            ),
+        )
+        .replace(
+            "start_time = \"2024-01-01T00:00:00Z\"",
+            "start_time = \"2024-01-01T22:00:00Z\"",
+        )
+        .replace("time_res = 3600", "time_res = 18000")
+        .replace("duration = 3600", "duration = 18000");
+        let mut dwelling = write_and_build(&toml).expect("the five-hour-step dwelling builds");
+        dwelling.step().expect("the 22:00 step runs");
+        assert!(
+            dwelling
+                .thermal_solver()
+                .component_gains()
+                .natural_vent_m3_s
+                > 0.0,
+            "the 22:00 step reads the open 22:00 schedule entry"
+        );
+    }
+
+    /// A fixed window (the default `fraction_operable = 0.0`) leaves the
+    /// dwelling without natural ventilation, preserving the existing
+    /// synthetic fixtures bitwise.
+    #[test]
+    fn synthetic_fixed_window_has_no_natural_ventilation() {
+        let toml = nv_toml(0.0, "");
+        let dwelling = write_and_build(&toml).expect("the fixed-window dwelling builds");
+        assert!(
+            dwelling.resolved_model().natural_ventilation.is_none(),
+            "a zero operable fraction reports no natural ventilation"
+        );
+    }
+
+    /// An active mode with no operable window area fails closed; `no_vent` is
+    /// accepted and reports a distinct entry.
+    #[test]
+    fn synthetic_active_mode_without_operable_area_fails_closed() {
+        let toml = nv_toml(0.0, "mode = \"forced_open\"");
+        let err = build_error(&toml);
+        assert!(
+            err.to_string().contains("operable window area"),
+            "the error names the missing area: {err}"
+        );
+
+        let toml = nv_toml(0.0, "mode = \"no_vent\"");
+        let dwelling = write_and_build(&toml).expect("no_vent builds without operable area");
+        let nv = dwelling
+            .resolved_model()
+            .natural_ventilation
+            .as_ref()
+            .expect("no_vent reports an entry");
+        assert_eq!(nv.mode, hares_input::NaturalVentilationMode::NoVent);
+    }
+
+    /// The two schedule declarations are mutually exclusive.
+    #[test]
+    fn synthetic_natural_ventilation_rejects_conflicting_schedules() {
+        let schedule = format!(
+            "[{}]",
+            std::iter::repeat_n("0.5", 24)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let toml = nv_toml(
+            0.67,
+            &format!(
+                "mode = \"scheduled\"\nopen_fraction_schedule = {schedule}\n\
+                 schedule = {{ kind = \"daily_profile\", weekday = {schedule}, weekend = {schedule} }}"
+            ),
+        );
+        let err = build_error(&toml);
+        assert!(
+            err.to_string().contains("mutually exclusive"),
+            "the error names the conflict: {err}"
+        );
+    }
+
+    /// The synthetic `[natural_ventilation]` table and a canonical
+    /// `overrides.natural_ventilation` cannot both be declared.
+    #[test]
+    fn synthetic_natural_ventilation_rejects_the_override_duplicate() {
+        let toml = format!(
+            "{}\n[overrides.natural_ventilation]\nmode = \"no_vent\"\n",
+            nv_toml(0.67, "mode = \"forced_open\"")
+        );
+        let err = build_error(&toml);
+        assert!(
+            err.to_string().contains("mutually exclusive"),
+            "the error names the conflict: {err}"
+        );
+    }
+
+    /// Operable-window fractions and their hourly schedules fail closed at
+    /// the TOML boundary when they leave their declared shape or band.
+    #[test]
+    fn synthetic_natural_ventilation_fraction_inputs_fail_closed() {
+        let hours = |count, value| {
+            format!(
+                "[{}]",
+                std::iter::repeat_n(value, count)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        let scheduled = |schedule: String| {
+            nv_toml(
+                0.67,
+                &format!("mode = \"scheduled\"\nopen_fraction_schedule = {schedule}"),
+            )
+        };
+        for (toml, field) in [
+            (nv_toml(1.5, "mode = \"forced_open\""), "fraction_operable"),
+            (scheduled(hours(23, "0.5")), "open_fraction_schedule"),
+            (scheduled(hours(24, "1.5")), "open_fraction_schedule"),
+        ] {
+            let err = build_error(&toml);
+            assert!(
+                err.to_string().contains(field),
+                "the error names {field}: {err}"
+            );
+        }
+    }
+
+    /// A window height above the storey ceiling fails the synthetic build.
+    #[test]
+    fn synthetic_window_height_above_the_ceiling_fails() {
+        let toml = nv_toml(0.67, "mode = \"forced_open\"").replace(
+            "fraction_operable = 0.67",
+            "fraction_operable = 0.67\nheight_m = 10.0",
+        );
+        let err = build_error(&toml);
+        assert!(
+            err.to_string().contains("height_m"),
+            "the error names the field: {err}"
         );
     }
 }

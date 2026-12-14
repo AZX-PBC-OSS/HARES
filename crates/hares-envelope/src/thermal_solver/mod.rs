@@ -34,6 +34,7 @@ mod infiltration;
 mod initialization;
 mod input_cache;
 mod longwave;
+mod natural_ventilation_control;
 mod ports;
 mod snapshot;
 mod solar;
@@ -44,11 +45,12 @@ pub use stepping::SiteLocation;
 
 pub(crate) use config::Result;
 pub use config::{
-    BoundaryCategory, BoundaryDiagnosticInfo, DrivingTemp, EnvelopeComponentGains,
+    AirflowControl, BoundaryCategory, BoundaryDiagnosticInfo, DrivingTemp, EnvelopeComponentGains,
     ExteriorSurfaceInfo, FilmCoefficientModel, InfiltrationMethod, InteriorConvectionInjection,
     InteriorLwrZoneConfig, InteriorSolarSurfaceInfo, InteriorSolarZoneConfig, InteriorSurfaceInfo,
-    MechanicalVentilationParams, NaturalVentilationConfig, StateSpaceWiring, ThermalSolverConfig,
-    ThermalSolverError, WindowDiffuseShare, WindowSolarProperties,
+    MechanicalVentilationParams, NaturalVentilationConfig, NaturalVentilationPolicy,
+    StateSpaceWiring, ThermalSolverConfig, ThermalSolverError, WindowDiffuseShare,
+    WindowSolarProperties,
 };
 use hares_physics::natural_ventilation::NaturalVentilationModel;
 
@@ -515,6 +517,12 @@ pub struct ThermalSolver {
     /// deduplication. Read through
     /// [`ThermalSolver::environment_evaluations`].
     environment_evaluations: u64,
+    /// The natural-ventilation flow [m3/s] the most recent prepare build
+    /// solved for the indoor zone, after gating and cap. The dwelling
+    /// pipeline reads it after its open-window prepare to decide whether that
+    /// solve produced flow worth closing the windows for. Zero until the
+    /// first build.
+    last_prepared_natural_vent_flow_m3_s: f64,
 }
 
 /// The environment identity the input-build reuse check re-verifies: every
@@ -1729,10 +1737,14 @@ impl ThermalSolver {
         // The AFN natural-ventilation model: validated once here from the
         // config's apertures, so the per-step solve allocates nothing and
         // evaluates no transcendental. A malformed aperture is a
-        // construction-time error, not a per-step one.
+        // construction-time error, not a per-step one. An empty aperture set
+        // (an explicit `NoVent` policy on a dwelling with no operable windows)
+        // builds no model: there is nothing to solve, and the policy yields
+        // zero flow regardless.
         let natural_ventilation_model = config
             .natural_ventilation
             .as_ref()
+            .filter(|nv| !nv.openings.is_empty())
             .map(|nv| NaturalVentilationModel::new(nv.openings.clone(), nv.terrain))
             .transpose()
             .map_err(|err| {
@@ -1836,6 +1848,7 @@ impl ThermalSolver {
             },
             env_cache_valid: false,
             environment_evaluations: 0,
+            last_prepared_natural_vent_flow_m3_s: 0.0,
             // Pre-allocate the observe-gated per-zone jacket-loss buffer at
             // init (hot-path discipline: no per-timestep heap allocation).
             // `prepare_inputs` refills it in place each step, reusing the
@@ -2061,6 +2074,7 @@ impl ThermalSolver {
         ports: &PortSlots,
         env: &EnvironmentState,
         capture_env: bool,
+        control: AirflowControl,
     ) -> std::result::Result<(DVector<f64>, HashMap<ZoneId, f64>), HaresError> {
         let mut u = std::mem::replace(&mut self.u_buf, DVector::zeros(0));
         let n = self.model.input_dim();
@@ -2120,7 +2134,7 @@ impl ThermalSolver {
                 self.window_solar_diag_buf
                     .clone_from(&self.env_cache.window_solar_diag);
             }
-            self.env_cache_valid = false;
+            self.env_cache_valid = capture_env;
         } else {
             self.env_cache_valid = false;
             // Counted once per evaluation: an ordinary step evaluates the
@@ -2214,10 +2228,28 @@ impl ThermalSolver {
             })
             .unwrap_or(false);
 
+        // The natural-ventilation interlock: the caller's predictive decision,
+        // carried through to the airflow solve. The legacy `prepare_inputs` /
+        // `integrate` entry points pass the default control (no closure), so a
+        // caller that does not opt in keeps the pre-interlock behaviour. The
+        // actual-port fail-safe close is added by the dwelling pipeline.
+        let close_windows = control.close_windows_for_hvac;
+
         // The airflow solve, or its cached result when every runtime-mutable
         // input is bitwise unchanged. `rho` is the validated air density the solve
         // already computed, so the diagnostic below never recomputes it.
-        let rho = self.apply_airflow(env, hvac_active, &mut latent_by_zone)?;
+        let rho = self.apply_airflow(env, hvac_active, close_windows, &mut latent_by_zone)?;
+        if capture_env {
+            // The prepare build's natural-ventilation flow, read by the
+            // dwelling pipeline after its open-window prepare to decide
+            // whether that solve produced flow worth closing the windows for.
+            self.last_prepared_natural_vent_flow_m3_s = self
+                .infiltration_buf
+                .iter()
+                .find(|c| c.zone == indoor_zone)
+                .map(|c| c.nat_flow_m3_s)
+                .unwrap_or(0.0);
+        }
 
         // The step's model variant: the scheduled flow's read selects the
         // discretization the surfaces' within-step dynamics discharge through
@@ -2598,13 +2630,21 @@ impl ThermalSolver {
         &mut self,
         env: &EnvironmentState,
         hvac_active: bool,
+        close_windows: bool,
         latent_by_zone: &mut HashMap<ZoneId, f64>,
     ) -> std::result::Result<f64, HaresError> {
         let scheduled_flow = selected_scheduled_flow_m3_s(&self.config, env);
-        if let Ok(flow) = &scheduled_flow
-            && self
-                .airflow_cache
-                .matches(&self.config, env, hvac_active, *flow)
+        let nv_schedule_fraction =
+            natural_ventilation_control::selected_nv_schedule_fraction(&self.config, env);
+        if let (Ok(flow), Ok(nv_fraction)) = (&scheduled_flow, &nv_schedule_fraction)
+            && self.airflow_cache.matches(
+                &self.config,
+                env,
+                hvac_active,
+                *flow,
+                close_windows,
+                *nv_fraction,
+            )
         {
             self.infiltration_buf.clear();
             self.infiltration_buf
@@ -2618,6 +2658,7 @@ impl ThermalSolver {
             env,
             self.natural_ventilation_model.as_ref(),
             hvac_active,
+            close_windows,
             latent_by_zone,
             &mut self.infiltration_buf,
         )?;
@@ -2625,12 +2666,14 @@ impl ThermalSolver {
         {
             self.airflow_computations += 1;
         }
-        if let Ok(flow) = scheduled_flow {
+        if let (Ok(flow), Ok(nv_fraction)) = (scheduled_flow, nv_schedule_fraction) {
             self.airflow_cache.store(
                 &self.config,
                 env,
                 hvac_active,
                 flow,
+                close_windows,
+                nv_fraction,
                 rho,
                 &self.infiltration_buf,
                 latent_by_zone,
@@ -2644,13 +2687,32 @@ impl ThermalSolver {
         ports: &PortSlots,
         env: &EnvironmentState,
     ) -> std::result::Result<(), HaresError> {
+        self.prepare_inputs_with_control(ports, env, AirflowControl::default())
+    }
+
+    /// Prepare the step's inputs with an explicit airflow control.
+    ///
+    /// The dwelling pipeline supplies the predictive HVAC interlock bit here
+    /// (see [`AirflowControl`]); the legacy [`Self::prepare_inputs`] delegates
+    /// with the default control, so a caller that does not opt in keeps the
+    /// pre-interlock behaviour bit for bit.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError`] from the environment, airflow or coupling build.
+    pub fn prepare_inputs_with_control(
+        &mut self,
+        ports: &PortSlots,
+        env: &EnvironmentState,
+        control: AirflowControl,
+    ) -> std::result::Result<(), HaresError> {
         debug_assert!(
             (env.time_step_secs() - self.dt_s).abs() < 1e-6,
             "ThermalSolver: runtime dt ({:.3}s) != configured dt ({:.3}s); re-discretize or use constant timestep",
             env.time_step_secs(),
             self.dt_s
         );
-        self.prepare_inputs_inner(ports, env)
+        self.prepare_inputs_inner(ports, env, control)
     }
 
     pub fn integrate(
@@ -2659,13 +2721,50 @@ impl ThermalSolver {
         env: &EnvironmentState,
         out: &mut DomainUpdate,
     ) -> std::result::Result<(), HaresError> {
+        self.integrate_with_control(ports, env, out, AirflowControl::default())
+    }
+
+    /// Integrate the step with an explicit airflow control, mirroring
+    /// [`Self::prepare_inputs_with_control`].
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError`] from the input, coupling or integration build.
+    pub fn integrate_with_control(
+        &mut self,
+        ports: &PortSlots,
+        env: &EnvironmentState,
+        out: &mut DomainUpdate,
+        control: AirflowControl,
+    ) -> std::result::Result<(), HaresError> {
         debug_assert!(
             (env.time_step_secs() - self.dt_s).abs() < 1e-6,
             "ThermalSolver: runtime dt ({:.3}s) != configured dt ({:.3}s); re-discretize or use constant timestep",
             env.time_step_secs(),
             self.dt_s
         );
-        self.integrate_inner(ports, env, out)
+        self.integrate_inner(ports, env, out, control)
+    }
+
+    /// True when operable natural ventilation closes on active indoor
+    /// space-conditioning. False without apertures, for `NoVent`, without a
+    /// natural-ventilation config, or with `close_on_hvac = false`.
+    #[must_use]
+    pub fn natural_ventilation_closes_on_hvac(&self) -> bool {
+        self.config.natural_ventilation.as_ref().is_some_and(|nv| {
+            nv.close_on_hvac
+                && !nv.openings.is_empty()
+                && !matches!(&nv.policy, NaturalVentilationPolicy::NoVent)
+        })
+    }
+
+    /// The natural-ventilation flow [m3/s] the most recent prepare build
+    /// solved for the indoor zone, after gating and cap. The dwelling
+    /// pipeline reads it after its open-window prepare to decide whether that
+    /// solve produced flow worth closing the windows for.
+    #[must_use]
+    pub fn last_prepared_natural_vent_flow_m3_s(&self) -> f64 {
+        self.last_prepared_natural_vent_flow_m3_s
     }
 }
 
@@ -2708,11 +2807,12 @@ mod tests {
     use crate::longwave_radiation::{SOLAR_ABSORPTANCE_DEFAULT, beta_factor};
     use crate::state_space::{OutputMapping, StateSpaceModel, VentilationFlowModel};
     use crate::thermal_solver::{
-        BoundaryCategory, DrivingTemp, ExteriorSurfaceInfo, FilmCoefficientModel,
+        AirflowControl, BoundaryCategory, DrivingTemp, ExteriorSurfaceInfo, FilmCoefficientModel,
         InfiltrationMethod, InteriorConvectionInjection, InteriorLwrZoneConfig,
         InteriorSolarSurfaceInfo, InteriorSolarZoneConfig, InteriorSurfaceInfo,
-        MechanicalVentilationParams, NaturalVentilationConfig, StateSpaceWiring, ThermalSolver,
-        ThermalSolverConfig, ThermalSolverError, WindowDiffuseShare, WindowSolarProperties,
+        MechanicalVentilationParams, NaturalVentilationConfig, NaturalVentilationPolicy,
+        StateSpaceWiring, ThermalSolver, ThermalSolverConfig, ThermalSolverError,
+        WindowDiffuseShare, WindowSolarProperties,
     };
 
     fn env_for_temp(zone_temp: f64, outdoor_temp: f64) -> EnvironmentState {
@@ -11181,6 +11281,174 @@ mod tests {
             solver.environment_evaluations() - before,
             1,
             "an ordinary step evaluates the environment half once"
+        );
+    }
+
+    /// The interlock re-prepare reuses the environment capture: a prepare
+    /// with the windows open followed by a prepare with them closed evaluates
+    /// the environment half exactly once, and the natural-ventilation flow
+    /// tracks the control bit. The closed prepare misses the airflow cache
+    /// (the control bit is part of its key) and the integrate reuses the
+    /// environment capture.
+    #[test]
+    fn repeated_prepare_with_control_reuses_the_environment_capture_once() {
+        let env = env_cache_env();
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        let mut natural_ventilation = NaturalVentilationConfig::from_window_area(12.0);
+        natural_ventilation.policy = NaturalVentilationPolicy::ForcedOpen {
+            max_outdoor_humidity_ratio: None,
+            min_outdoor_temp_c: None,
+            max_outdoor_temp_c: None,
+        };
+        let mut solver =
+            env_cache_solver_with_boundary_diagnostics(&env, Vec::new(), Some(natural_ventilation));
+        for _ in 0..3 {
+            solver
+                .resolve_new(&ports, &env, std::time::Duration::from_secs(60))
+                .unwrap();
+        }
+        let before = solver.environment_evaluations();
+
+        solver
+            .prepare_inputs_with_control(&ports, &env, AirflowControl::default())
+            .unwrap();
+        let open_flow = solver.last_prepared_natural_vent_flow_m3_s();
+        solver
+            .prepare_inputs_with_control(
+                &ports,
+                &env,
+                AirflowControl {
+                    close_windows_for_hvac: true,
+                },
+            )
+            .unwrap();
+        let closed_flow = solver.last_prepared_natural_vent_flow_m3_s();
+        let mut out = DomainUpdate::empty(hares_types::THERMAL);
+        solver
+            .integrate_with_control(
+                &ports,
+                &env,
+                &mut out,
+                AirflowControl {
+                    close_windows_for_hvac: true,
+                },
+            )
+            .unwrap();
+
+        assert_eq!(
+            solver.environment_evaluations() - before,
+            1,
+            "repeated prepares and an integrate evaluate the environment half once"
+        );
+        assert!(
+            open_flow > 0.0,
+            "the open prepare solves natural ventilation, got {open_flow}"
+        );
+        assert_eq!(closed_flow, 0.0, "the closed prepare latches the interlock");
+    }
+
+    /// A changed stateless schedule value reaches the AFN solve instead of
+    /// reusing the prior fraction's airflow, while unchanged prepare and
+    /// integrate builds share one computation.
+    #[test]
+    fn natural_ventilation_schedule_change_invalidates_the_airflow_result() {
+        let mut env = env_cache_env();
+        env.domains.schedule.set_from(&DomainUpdate {
+            domain_id: hares_types::SCHEDULE_DOMAIN_ID,
+            zone_temperatures_c: vec![(ZoneId(1), 24.0)],
+            custom_payload: Some(vec![1.0]),
+        });
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        let mut natural_ventilation = NaturalVentilationConfig::from_window_area(12.0);
+        natural_ventilation.policy = NaturalVentilationPolicy::Scheduled {
+            schedule: hares_types::ScheduleSource::ColumnRef {
+                col_idx: 0,
+                boundary: hares_types::BoundaryPolicy::Wrap,
+            },
+            max_outdoor_humidity_ratio: None,
+            min_outdoor_temp_c: None,
+            max_outdoor_temp_c: None,
+        };
+        let mut solver =
+            env_cache_solver_with_boundary_diagnostics(&env, Vec::new(), Some(natural_ventilation));
+        let mut out = DomainUpdate::empty(hares_types::THERMAL);
+
+        solver.prepare_inputs(&ports, &env).unwrap();
+        let full_flow = solver.last_prepared_natural_vent_flow_m3_s();
+        solver.integrate(&ports, &env, &mut out).unwrap();
+        let computations = solver.airflow_computations;
+        assert_eq!(computations, 1, "integrate reuses the prepare airflow");
+        assert!(full_flow > 0.0);
+
+        solver.prepare_inputs(&ports, &env).unwrap();
+        assert_eq!(
+            solver.airflow_computations, computations,
+            "an unchanged schedule fraction hits the airflow cache"
+        );
+
+        env.domains.schedule.set_from(&DomainUpdate {
+            domain_id: hares_types::SCHEDULE_DOMAIN_ID,
+            zone_temperatures_c: vec![(ZoneId(1), 24.0)],
+            custom_payload: Some(vec![0.5]),
+        });
+        solver.prepare_inputs(&ports, &env).unwrap();
+        let half_flow = solver.last_prepared_natural_vent_flow_m3_s();
+        assert_eq!(
+            solver.airflow_computations,
+            computations + 1,
+            "the changed schedule fraction forces a fresh AFN solve"
+        );
+        assert!(
+            half_flow > 0.0 && half_flow < full_flow,
+            "the fresh solve uses the new fraction: half {half_flow}, full {full_flow}"
+        );
+        solver.integrate(&ports, &env, &mut out).unwrap();
+        assert_eq!(
+            solver.airflow_computations,
+            computations + 1,
+            "integrate reuses the changed schedule's prepare airflow"
+        );
+    }
+
+    /// The assembled default policy reports `close_on_hvac = true`, and a
+    /// dwelling whose config opts out reports false.
+    #[test]
+    fn natural_ventilation_closes_on_hvac_reads_the_policy() {
+        let env = env_cache_env();
+        let closing = env_cache_solver_with_boundary_diagnostics(
+            &env,
+            Vec::new(),
+            Some(NaturalVentilationConfig::from_window_area(2.0)),
+        );
+        assert!(closing.natural_ventilation_closes_on_hvac());
+        let mut open = NaturalVentilationConfig::from_window_area(2.0);
+        open.close_on_hvac = false;
+        let never_closes = env_cache_solver_with_boundary_diagnostics(&env, Vec::new(), Some(open));
+        assert!(!never_closes.natural_ventilation_closes_on_hvac());
+        let none = env_cache_solver_with_boundary_diagnostics(&env, Vec::new(), None);
+        assert!(!none.natural_ventilation_closes_on_hvac());
+
+        let mut disabled = NaturalVentilationConfig::from_window_area(2.0);
+        disabled.policy = NaturalVentilationPolicy::NoVent;
+        let disabled = env_cache_solver_with_boundary_diagnostics(&env, Vec::new(), Some(disabled));
+        assert!(
+            !disabled.natural_ventilation_closes_on_hvac(),
+            "a disabled policy needs no HVAC reconciliation"
+        );
+
+        let mut aperture_free = NaturalVentilationConfig::from_window_area(2.0);
+        aperture_free.openings.clear();
+        let aperture_free =
+            env_cache_solver_with_boundary_diagnostics(&env, Vec::new(), Some(aperture_free));
+        assert!(
+            !aperture_free.natural_ventilation_closes_on_hvac(),
+            "an aperture-free policy needs no HVAC reconciliation"
         );
     }
 

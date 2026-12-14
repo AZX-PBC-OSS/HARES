@@ -30,18 +30,7 @@ fn fixture_dir(name: &str) -> PathBuf {
 }
 
 fn build(hpxml: &Path, schedule: &Path, weather: &Path) -> Dwelling {
-    Dwelling::from_hpxml(
-        hpxml,
-        schedule,
-        weather,
-        chrono::DateTime::parse_from_rfc3339("2023-01-01T00:00:00-07:00")
-            .expect("the fixture start time parses"),
-        chrono::Duration::minutes(60),
-        chrono::Duration::hours(1),
-        None,
-        &project_root().join("python/hares/defaults"),
-    )
-    .unwrap_or_else(|err| panic!("{}: dwelling builds: {err}", hpxml.display()))
+    build_with_overrides(hpxml, schedule, weather, None)
 }
 
 fn build_cz4a() -> Dwelling {
@@ -377,5 +366,149 @@ fn absent_overhangs_use_the_default_and_raise_no_warning() {
                 || warning.message.to_lowercase().contains("ventilation")
         }),
         "a standard dwelling must raise no natural-ventilation warning: {warnings:?}"
+    );
+}
+
+/// Build a dwelling from the fixture with an explicit override map, so the
+/// natural-ventilation override reaches the assembly exactly as a caller's
+/// would.
+fn build_with_overrides(
+    hpxml: &Path,
+    schedule: &Path,
+    weather: &Path,
+    overrides: Option<serde_json::Value>,
+) -> Dwelling {
+    Dwelling::from_hpxml(
+        hpxml,
+        schedule,
+        weather,
+        chrono::DateTime::parse_from_rfc3339("2023-01-01T00:00:00-07:00")
+            .expect("the fixture start time parses"),
+        chrono::Duration::minutes(60),
+        chrono::Duration::hours(1),
+        overrides,
+        &project_root().join("python/hares/defaults"),
+    )
+    .unwrap_or_else(|err| panic!("{}: dwelling builds: {err}", hpxml.display()))
+}
+
+fn daily_profile(fraction: f64) -> serde_json::Value {
+    let hours: Vec<f64> = vec![fraction; 24];
+    let months: Vec<f64> = vec![1.0; 12];
+    serde_json::json!({
+        "kind": "daily_profile",
+        "weekday": hours,
+        "weekend": hours,
+        "month_multipliers": months,
+        "max_value": 1.0,
+    })
+}
+
+fn cz4a_with_overrides(overrides: serde_json::Value) -> Dwelling {
+    let dir = fixture_dir("parity/cz4a_ashp_hpwh");
+    build_with_overrides(
+        &dir.join("building.xml"),
+        &dir.join("schedule.csv"),
+        &dir.join("weather.epw"),
+        Some(overrides),
+    )
+}
+
+/// The resolved read-back reports the override's mode, cutoffs and schedule
+/// provenance, and the solver's assembled policy mirrors it.
+#[test]
+fn scheduled_natural_ventilation_reports_and_applies_the_override() {
+    use hares_input::NaturalVentilationMode;
+
+    let mut dwelling = cz4a_with_overrides(serde_json::json!({
+        "natural_ventilation": {
+            "mode": "scheduled",
+            "schedule": daily_profile(0.5),
+            "min_outdoor_temp_c": 10.0,
+            "max_outdoor_temp_c": 30.0,
+        }
+    }));
+    let nv = dwelling
+        .resolved_model()
+        .natural_ventilation
+        .as_ref()
+        .expect("the dwelling reports a natural-ventilation entry");
+    assert_eq!(nv.mode, NaturalVentilationMode::Scheduled);
+    assert_eq!(nv.min_outdoor_temp_c, Some(10.0));
+    assert_eq!(nv.max_outdoor_temp_c, Some(30.0));
+    assert_eq!(nv.max_outdoor_humidity_ratio, None);
+    assert_eq!(nv.t_base_c, None);
+    assert_eq!(nv.schedule_kind, Some("daily profile"));
+
+    let policy = &natural_ventilation(&dwelling).policy;
+    assert_eq!(policy.min_outdoor_temp_c(), Some(10.0));
+
+    dwelling.step().expect("the scheduled dwelling steps");
+    assert_eq!(
+        dwelling
+            .thermal_solver()
+            .component_gains()
+            .natural_vent_m3_s,
+        0.0,
+        "the January fixture's -18 C outdoor temperature crosses the 10 C cutoff"
+    );
+}
+
+#[test]
+fn forced_open_and_no_vent_execute_through_the_dwelling() {
+    use hares_input::NaturalVentilationMode;
+
+    let mut forced = cz4a_with_overrides(serde_json::json!({
+        "natural_ventilation": {"mode": "forced_open", "open_fraction": 1.0}
+    }));
+    let nv = forced
+        .resolved_model()
+        .natural_ventilation
+        .as_ref()
+        .expect("forced_open reports an entry");
+    assert_eq!(nv.mode, NaturalVentilationMode::ForcedOpen);
+    assert_eq!(nv.open_fraction, 1.0);
+    forced.step().expect("the forced-open dwelling steps");
+    assert!(
+        forced.thermal_solver().component_gains().natural_vent_m3_s > 0.0,
+        "forced open bypasses the comfort gate and produces AFN flow"
+    );
+
+    let mut no_vent = cz4a_with_overrides(serde_json::json!({
+        "natural_ventilation": {"mode": "no_vent"}
+    }));
+    let nv = no_vent
+        .resolved_model()
+        .natural_ventilation
+        .as_ref()
+        .expect("no_vent reports a distinct entry");
+    assert_eq!(nv.mode, NaturalVentilationMode::NoVent);
+    no_vent.step().expect("the no-vent dwelling steps");
+    assert_eq!(
+        no_vent.thermal_solver().component_gains().natural_vent_m3_s,
+        0.0,
+        "no_vent suppresses the same dwelling's AFN flow"
+    );
+}
+
+/// `close_on_hvac` defaults true and can be opted out.
+#[test]
+fn close_on_hvac_reaches_the_solver() {
+    let default = cz4a_with_overrides(serde_json::json!({
+        "natural_ventilation": {"mode": "forced_open"}
+    }));
+    assert!(
+        default
+            .thermal_solver()
+            .natural_ventilation_closes_on_hvac()
+    );
+
+    let opted_out = cz4a_with_overrides(serde_json::json!({
+        "natural_ventilation": {"mode": "forced_open", "close_on_hvac": false}
+    }));
+    assert!(
+        !opted_out
+            .thermal_solver()
+            .natural_ventilation_closes_on_hvac()
     );
 }

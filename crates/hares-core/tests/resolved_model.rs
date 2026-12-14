@@ -2345,10 +2345,11 @@ fn assert_natural_ventilation_mirrors_solver(dwelling: &Dwelling) {
         .expect("the solver assembled a natural-ventilation config");
     assert_eq!(read_back.terrain, config.terrain);
     assert_eq!(read_back.open_fraction, config.open_fraction);
-    assert_eq!(read_back.t_base_c, config.t_base_c);
+    assert_eq!(read_back.close_on_hvac, config.close_on_hvac);
+    assert_eq!(read_back.t_base_c, config.policy.t_base_c());
     assert_eq!(
         read_back.max_outdoor_humidity_ratio,
-        config.max_outdoor_humidity_ratio
+        config.policy.max_outdoor_humidity_ratio()
     );
     assert_eq!(read_back.max_ach, config.max_ach);
     assert_eq!(
@@ -2382,12 +2383,17 @@ fn resolved_model_reports_single_storey_natural_ventilation() {
         .as_ref()
         .expect("the base dwelling declares operable windows");
     assert_eq!(
+        nv.mode,
+        hares_input::NaturalVentilationMode::AutomaticComfort
+    );
+    assert!(nv.close_on_hvac, "the assembled default closes on HVAC");
+    assert_eq!(
         nv.terrain,
         hares_physics::infiltration::TerrainClass::Suburban
     );
     assert_eq!(nv.open_fraction, 0.20);
-    assert_eq!(nv.t_base_c, 22.778);
-    assert_eq!(nv.max_outdoor_humidity_ratio, 0.0115);
+    assert_eq!(nv.t_base_c, Some(22.778));
+    assert_eq!(nv.max_outdoor_humidity_ratio, Some(0.0115));
     assert_eq!(nv.max_ach, 20.0);
     assert_eq!(nv.openings.len(), 4, "one aperture per operable window");
 
@@ -2597,6 +2603,58 @@ fn resolved_model_reports_no_natural_ventilation_without_operable_windows() {
             .natural_ventilation
             .is_none(),
         "the solver assembles no natural-ventilation config either"
+    );
+}
+
+/// An active natural-ventilation mode on a dwelling with no operable window
+/// area fails closed at assembly, while an explicit `no_vent` override still
+/// reports a distinct entry (so `NoVent` is distinguishable from `None`).
+#[test]
+fn natural_ventilation_override_without_operable_windows() {
+    let xml = std::fs::read_to_string(fixture("base.xml")).expect("base.xml reads");
+    let closed = xml.replace(
+        "<FractionOperable>0.67</FractionOperable>",
+        "<FractionOperable>0.0</FractionOperable>",
+    );
+    let (_dir, hpxml_path) = write_hpxml(&closed);
+
+    let mut active = config(&hpxml_path);
+    active.settings.overrides = Some(serde_json::json!({
+        "natural_ventilation": {"mode": "forced_open"}
+    }));
+    let Err(err) = Dwelling::from_config(active) else {
+        panic!("an active mode without operable window area must fail closed");
+    };
+    assert!(
+        err.to_string().contains("operable window area"),
+        "the error names the missing area: {err}"
+    );
+
+    let mut no_vent = config(&hpxml_path);
+    no_vent.settings.overrides = Some(serde_json::json!({
+        "natural_ventilation": {"mode": "no_vent"}
+    }));
+    let mut dwelling = Dwelling::from_config(no_vent).expect("the no_vent override builds");
+    let nv = dwelling
+        .resolved_model()
+        .natural_ventilation
+        .as_ref()
+        .expect("no_vent reports a distinct entry");
+    assert_eq!(nv.mode, hares_input::NaturalVentilationMode::NoVent);
+    assert!(
+        nv.openings.is_empty(),
+        "the windowless dwelling has no apertures"
+    );
+    dwelling
+        .step()
+        .expect("the aperture-free no_vent dwelling steps");
+    assert_eq!(
+        dwelling
+            .thermal_solver()
+            .component_gains()
+            .natural_vent_m3_s,
+        0.0,
+        "the empty AFN model remains disabled at runtime"
     );
 }
 

@@ -16,6 +16,7 @@ pub mod hvac_rating;
 pub mod input;
 pub mod input_schema;
 pub mod inputs;
+pub mod natural_ventilation;
 pub mod parse_counts;
 pub mod psm3;
 pub mod pv_sizing;
@@ -74,6 +75,10 @@ pub use hvac_rating::{
     HvacMultispeedParameters, HvacRating, HvacRatingKind, MultispeedMatch, MultispeedQuery,
     MultispeedResolveError, RatingConversion, RatingMatch, ResolvedMultispeed, SpeedMatch,
     canonicalize_cspf_ductless_vsd, canonicalize_rating,
+};
+pub use natural_ventilation::{
+    NATURAL_VENTILATION_OVERRIDE_KEY, NaturalVentilationControlConfig, NaturalVentilationMode,
+    NaturalVentilationOverride,
 };
 // Re-export canonical physical constants from hares-physics (preserving public API names).
 pub use forcing::{
