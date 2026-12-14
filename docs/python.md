@@ -842,29 +842,29 @@ Maturin builds against the Python in the active virtualenv. Verify with
   Six manifests move. The three `cz2a` gas-furnace dwellings (a
   `0.375 W/CFM` fan where the old code used the `0.365` default) raise
   the furnace electric draw about 2.7 percent: `full_year_hourly` moves
-  `total_energy_kwh.per_end_use.hvac_heating` 468.98 to 481.46 kWh with
+  `total_energy_kwh.per_end_use.hvac_heating` 349.36 to 358.65 kWh with
   `efficiency.hvac_heating_cop` 22.571 to 21.991, delivered
-  `envelope_loads_kwh.hvac_heating_kwh` 10585.44 to 10587.57 kWh and
-  `total_energy_kwh.gross_consumption_kwh` 9318.41 to 9330.88 kWh;
-  `month_boundary_billing_3600s` moves the same column 38.06 to
-  39.07 kWh with the same COP and gross 365.42 to 366.44 kWh, and its
+  `envelope_loads_kwh.hvac_heating_kwh` 7885.56 to 7886.96 kWh and
+  `total_energy_kwh.gross_consumption_kwh` 9187.98 to 9197.26 kWh;
+  `month_boundary_billing_3600s` moves the same column 28.79 to
+  29.56 kWh with the same COP and gross 356.10 to 356.86 kWh, and its
   `billing` frame's `energy_charge_usd`, `net_bill_usd`,
   `peak_demand_kw` and `total_import_kwh` follow;
-  `economizer_shoulder_season` moves 10.52 to 10.80 kWh with gross
-  346.17 to 346.45 kWh. `consumer_shape_900s` (a `0.5 W/CFM` furnace
+  `economizer_shoulder_season` moves 9.29 to 9.54 kWh with gross
+  345.41 to 345.66 kWh. `consumer_shape_900s` (a `0.5 W/CFM` furnace
   fan, about 37 percent above the default) moves
-  `total_energy_kwh.per_end_use.hvac_heating` 43.98 to 59.78 kWh with
-  `efficiency.hvac_heating_cop` 37.846 to 27.854 and gross 12250.91 to
-  12266.72 kWh. `fleet_mixed_offset` moves its boiler home (bldg 2,
+  `total_energy_kwh.per_end_use.hvac_heating` 40.24 to 54.70 kWh with
+  `efficiency.hvac_heating_cop` 37.846 to 27.854 and gross 12324.44 to
+  12338.90 kWh. `fleet_mixed_offset` moves its boiler home (bldg 2,
   `ElectricAuxiliaryEnergy` 220 kWh/yr)
   `total_energy_kwh.per_end_use.hvac_heating` 17.769 to 8.347 kWh with
   `efficiency.hvac_heating_cop` 48.784 to 104.963, and its furnace home
-  (bldg 176227, `0.5 W/CFM`) 1.784 to 2.427 kWh with COP 37.846 to
+  (bldg 176227, `0.5 W/CFM`) 1.520 to 2.067 kWh with COP 37.846 to
   27.854, while its air-source heat-pump home is unchanged.
   `fleet_same_offset_300s` is three of the same boiler home: the three
   homes move `total_energy_kwh.per_end_use.hvac_heating`
-  2.547/1.648/1.939 to 0.331/0.299/0.239 kWh and
-  `efficiency.hvac_heating_cop` 12.804/18.274/12.074 to 104.963.
+  2.521/1.534/1.895 to 0.327/0.281/0.232 kWh and
+  `efficiency.hvac_heating_cop` 12.771/18.461/12.038 to 104.963.
   Delivered heating rises slightly in every case: added furnace fan heat
   reaches the zone directly, while reduced boiler pump heat changes the
   thermostat's burner operation and the resulting delivered heat.
