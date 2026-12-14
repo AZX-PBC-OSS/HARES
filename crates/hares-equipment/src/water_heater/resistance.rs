@@ -838,6 +838,10 @@ impl Equipment for ResistanceWH {
         let mode = self.update_control(env);
         let ctrl_duty =
             (self.duty_cycle * self.dr_load_fraction * self.ctrl_load_fraction).clamp(0.0, 1.0);
+        // The control setpoint for the step, after the ramp-rate limit and the
+        // DR setback plus the `UnavailablePeriods` freeze protection:
+        // ideal-capacity sizing must target it, not the raw configured one.
+        let effective_sp = self.effective_setpoint_c(env);
 
         // Ideal capacity mode (coarse timesteps >= 5 min): compute the fraction
         // of rated power needed to maintain tank temperature at setpoint, matching
@@ -850,7 +854,7 @@ impl Equipment for ResistanceWH {
             let up = if self.upper_element_on && self.upper_element_power_w > 0.0 {
                 let ideal_w = self.tank.ideal_capacity_for_node(
                     self.upper_node,
-                    self.setpoint_c,
+                    effective_sp,
                     ambient_c,
                     dt_s,
                 );
@@ -863,7 +867,7 @@ impl Equipment for ResistanceWH {
             let lo = if self.lower_element_on && self.lower_element_power_w > 0.0 {
                 let ideal_w = self.tank.ideal_capacity_for_node(
                     self.lower_node,
-                    self.setpoint_c,
+                    effective_sp,
                     ambient_c,
                     dt_s,
                 );
@@ -3236,6 +3240,302 @@ mod element_priority_tests {
             lower_w > upper_w,
             "lower element (cold node) must have higher duty than upper (near setpoint): \
              upper={upper_w:.1} W, lower={lower_w:.1} W"
+        );
+    }
+
+    // --- Coarse-step ideal capacity targets the effective setpoint ---
+
+    /// Coarse-step (dt >= 5 min) ideal-capacity sizing must target the
+    /// control setpoint of the step, not the raw configured one. Under a
+    /// High DR event (a -6 C setback with a 0.8 load fraction) an element
+    /// that fires must drive its node toward 46 C and never past it, for
+    /// the master upper and slave lower elements alike, and one 900 s
+    /// step must land where fifteen 60 s steps land.
+    #[test]
+    fn coarse_step_ideal_capacity_targets_the_dr_setback_setpoint() {
+        let mut env = env_state();
+        env.time_res = ChronoDuration::seconds(900);
+        let cfg = cold_config("MasterSlave");
+        let dr = || ControlSignal::DemandResponse {
+            level: hares_types::DRLevel::High,
+            duration_s: None,
+        };
+
+        let step_900 = |temps: &[f64]| -> Vec<f64> {
+            let mut wh = ResistanceWH::new(cfg.clone());
+            wh.init(&cfg, &env).unwrap();
+            wh.apply_control(&dr()).unwrap();
+            wh.tank.node_temps_mut().copy_from_slice(temps);
+            let mut p = ports();
+            wh.step(&env, Duration::from_secs(900), &mut p).unwrap();
+            wh.tank.node_temps().to_vec()
+        };
+        let steps_60 = |temps: &[f64]| -> Vec<f64> {
+            let mut fine = env_state();
+            fine.time_res = ChronoDuration::seconds(60);
+            let mut wh = ResistanceWH::new(cfg.clone());
+            wh.init(&cfg, &fine).unwrap();
+            wh.apply_control(&dr()).unwrap();
+            wh.tank.node_temps_mut().copy_from_slice(temps);
+            let mut p = ports();
+            for _ in 0..15 {
+                wh.step(&fine, Duration::from_secs(60), &mut p).unwrap();
+            }
+            wh.tank.node_temps().to_vec()
+        };
+
+        // Six nodes by default: node 0 is the master upper element, node 5
+        // the slave lower.
+        let element_layout = ResistanceWH::new(cfg.clone());
+        let (upper, lower) = (element_layout.upper_node, element_layout.lower_node);
+        assert_eq!(upper, 0);
+        assert_eq!(lower, 5);
+
+        // Upper (master) fires: the whole tank at 43 C sits below the
+        // setback's deadband floor (46 - 2 = 44), so the upper element
+        // heats and the slave lower stays locked out.
+        let start_upper = [43.0; 6];
+        let coarse_upper = step_900(&start_upper);
+        assert!(
+            coarse_upper[upper] > 43.0,
+            "the upper element must keep heating toward the setback setpoint, got {}",
+            coarse_upper[upper]
+        );
+        assert!(
+            coarse_upper[upper] <= 46.0,
+            "ideal-capacity sizing must not heat past the 46 C setback setpoint, got {}",
+            coarse_upper[upper]
+        );
+        let fine_upper = steps_60(&start_upper);
+        assert!(
+            (coarse_upper[upper] - fine_upper[upper]).abs() <= 1.5,
+            "one 900 s step must match fifteen 60 s steps at the setback \
+             setpoint: coarse {}, fine {}",
+            coarse_upper[upper],
+            fine_upper[upper]
+        );
+
+        // Lower (slave) fires: a warm upper stack leaves the lower sensor
+        // (nodes 4 and 5 averaged) as the only one below the floor.
+        let start_lower = [47.0, 47.0, 47.0, 47.0, 43.0, 43.0];
+        let coarse_lower = step_900(&start_lower);
+        assert!(
+            coarse_lower[lower] > 43.0,
+            "the lower element must keep heating toward the setback setpoint, got {}",
+            coarse_lower[lower]
+        );
+        assert!(
+            coarse_lower[lower] <= 46.0,
+            "ideal-capacity sizing must not heat past the 46 C setback setpoint, got {}",
+            coarse_lower[lower]
+        );
+        let fine_lower = steps_60(&start_lower);
+        assert!(
+            (coarse_lower[lower] - fine_lower[lower]).abs() <= 2.5,
+            "one 900 s step must match fifteen 60 s steps at the setback \
+             setpoint: coarse {}, fine {}",
+            coarse_lower[lower],
+            fine_lower[lower]
+        );
+    }
+
+    /// Coarse-step sizing reads the setpoint after the control update, so a
+    /// ramp-limited change bounds this step rather than heating to the old or
+    /// eventual target setpoint.
+    #[test]
+    fn coarse_step_ideal_capacity_uses_the_ramp_limited_setpoint() {
+        let base = cold_config("MasterSlave");
+        let mut typed = base
+            .typed::<crate::ElectricResistanceWaterHeaterConfig>()
+            .expect("the cold config is typed");
+        typed.initial_tank_temp_c = Some(46.0);
+        typed.max_setpoint_ramp_rate_c_per_min = Some(0.2);
+        let cfg = EquipmentConfig::from_typed(
+            "WH".to_string(),
+            "Resistance Water Heater".to_string(),
+            typed,
+        )
+        .unwrap();
+        let mut env = env_state();
+        env.time_res = ChronoDuration::seconds(900);
+        let mut wh = ResistanceWH::new(cfg.clone());
+        wh.init(&cfg, &env).unwrap();
+        wh.apply_control(&ControlSignal::ThermalSetpoint {
+            heating_setpoint_c: Some(40.0),
+            cooling_setpoint_c: None,
+            deadband_c: None,
+        })
+        .unwrap();
+
+        let mut p = ports();
+        wh.step(&env, Duration::from_secs(900), &mut p).unwrap();
+
+        // Fifteen minutes at 0.2 C/min lower the 52 C setpoint to 49 C.
+        // The cold upper node calls below the 47 C deadband floor and ideal
+        // sizing lands at 49 C, not the old 52 C or eventual 40 C target.
+        // Inter-node conduction leaves a small deficit below the target.
+        let upper = wh.tank.node_temps()[wh.upper_node];
+        assert!(
+            (upper - 49.0).abs() < 0.01,
+            "the upper node must follow this step's ramp-limited 49 C setpoint, got {upper}"
+        );
+    }
+
+    /// Coarse-step ideal-capacity sizing must also honor the
+    /// `UnavailablePeriods` freeze-protection setpoint: with the
+    /// `water_heater` row zeroed but the bus still energized, an element
+    /// caught mid-heat must top out at 2 C, not the raw 52 C, and land
+    /// where fifteen 60 s steps land, while a warm tank never fires
+    /// through the window.
+    #[test]
+    fn coarse_step_ideal_capacity_targets_the_freeze_protection_setpoint() {
+        let mut outage = env_state();
+        outage.time_res = ChronoDuration::seconds(900);
+        outage.unavailable_periods.power_outage = true;
+        let cfg = cold_config("MasterSlave");
+
+        let step_900 = |temps: &[f64]| -> Vec<f64> {
+            let mut wh = ResistanceWH::new(cfg.clone());
+            wh.init(&cfg, &outage).unwrap();
+            // The element is on when the window opens: the hysteresis
+            // holds it against the 2 C freeze setpoint, not the 0 C
+            // deadband floor a cold start would use.
+            wh.upper_element_on = true;
+            wh.tank.node_temps_mut().copy_from_slice(temps);
+            let mut p = ports();
+            wh.step(&outage, Duration::from_secs(900), &mut p).unwrap();
+            wh.tank.node_temps().to_vec()
+        };
+        let steps_60 = |temps: &[f64]| -> Vec<f64> {
+            let mut fine = env_state();
+            fine.time_res = ChronoDuration::seconds(60);
+            fine.unavailable_periods.power_outage = true;
+            let mut wh = ResistanceWH::new(cfg.clone());
+            wh.init(&cfg, &fine).unwrap();
+            wh.upper_element_on = true;
+            wh.tank.node_temps_mut().copy_from_slice(temps);
+            let mut p = ports();
+            for _ in 0..15 {
+                wh.step(&fine, Duration::from_secs(60), &mut p).unwrap();
+            }
+            wh.tank.node_temps().to_vec()
+        };
+        let element_layout = ResistanceWH::new(cfg.clone());
+        let upper = element_layout.upper_node;
+
+        // Caught mid-heat just below the freeze setpoint: the element
+        // tops the node out at 2 C, where sizing to the raw 52 C
+        // setpoint would drive it past 30 C in one step.
+        let start = [1.0; 6];
+        let coarse = step_900(&start);
+        assert!(
+            coarse[upper] > 1.0,
+            "the element caught mid-heat must keep warming toward the freeze \
+             setpoint, got {}",
+            coarse[upper]
+        );
+        assert!(
+            coarse[upper] <= 2.0 + 1e-9,
+            "ideal-capacity sizing must not heat past the 2 C freeze setpoint, got {}",
+            coarse[upper]
+        );
+        let fine = steps_60(&start);
+        assert!(
+            (coarse[upper] - fine[upper]).abs() <= 2.5,
+            "one 900 s step must match fifteen 60 s steps at the freeze \
+             setpoint: coarse {}, fine {}",
+            coarse[upper],
+            fine[upper]
+        );
+
+        // A warm tank never fires through the window: only standby cooling.
+        let warm = step_900(&[40.0; 6]);
+        assert!(
+            warm[upper] < 40.0,
+            "a tank above the freeze setpoint must not heat through the window, got {}",
+            warm[upper]
+        );
+    }
+
+    /// Tempered-draw mixing keeps deciding against the raw configured
+    /// setpoint even while a freeze-protection window holds the control
+    /// setpoint at 2 C: an appliance hot draw tempers identically with
+    /// and without the window, and the mixing valve's withdrawal
+    /// reduction actually shows in the tank.
+    #[test]
+    fn tempered_draw_mixing_keeps_the_raw_setpoint_during_freeze_protection() {
+        let base = cold_config("MasterSlave");
+        let mut typed = crate::ElectricResistanceWaterHeaterConfig {
+            initial_tank_temp_c: Some(52.0),
+            hot_draw_temp_c: Some(45.0),
+            // A flat 24 h profile: the constant-source config variant is
+            // not a valid serialized payload, so the profile carries the
+            // fixed appliance draw.
+            appliance_draw_flow_rate_source: Some(
+                hares_types::ScheduleSourceConfig::DailyProfile {
+                    weekday: [0.05; 24],
+                    weekend: [0.05; 24],
+                    month_multipliers: [1.0; 12],
+                    max_value: 1.0,
+                },
+            ),
+            ..base
+                .typed::<crate::ElectricResistanceWaterHeaterConfig>()
+                .expect("the cold config is typed")
+        };
+        let tempered_cfg = EquipmentConfig::from_typed(
+            "WH".to_string(),
+            "Resistance Water Heater".to_string(),
+            typed.clone(),
+        )
+        .unwrap();
+        // A hot delivery target at the tank temperature defeats the TMV's
+        // withdrawal reduction: the counterfactual the tempered run needs
+        // to beat.
+        typed.hot_draw_temp_c = Some(52.0);
+        let untempered_cfg = EquipmentConfig::from_typed(
+            "WH".to_string(),
+            "Resistance Water Heater".to_string(),
+            typed,
+        )
+        .unwrap();
+
+        let draw_step = |cfg: &EquipmentConfig, outage: bool| -> f64 {
+            let mut env = env_state();
+            env.time_res = ChronoDuration::seconds(900);
+            env.unavailable_periods.power_outage = outage;
+            let mut wh = ResistanceWH::new(cfg.clone());
+            wh.init(cfg, &env).unwrap();
+            let mut p = ports();
+            wh.step(&env, Duration::from_secs(900), &mut p).unwrap();
+            wh.tank.stored_energy_j()
+        };
+
+        // The 52 C tank sits above the 45 C hot delivery target, so the
+        // mixing valve (raw setpoint 52 > 40.6 tempered target) tempers
+        // the draw: the tank must retain identical energy whether the
+        // freeze-protection window is in force or not, because the TMV
+        // guard reads the raw setpoint either way.
+        let without_window_j = draw_step(&tempered_cfg, false);
+        let with_window_j = draw_step(&tempered_cfg, true);
+        assert!(
+            (without_window_j - with_window_j).abs() < 1.0,
+            "the freeze-protection window must not change tempered mixing: \
+             stored energy {} J without the window vs {} J with it",
+            without_window_j,
+            with_window_j
+        );
+
+        // And the reduction is real: the same draw untempered (a hot
+        // delivery target at the tank temperature) drains strictly more
+        // heat from the tank.
+        let untempered_j = draw_step(&untempered_cfg, false);
+        assert!(
+            untempered_j < without_window_j,
+            "tempered mixing must reduce the tank withdrawal: tempered stored energy {} J \
+             must sit above the untempered {} J",
+            without_window_j,
+            untempered_j
         );
     }
 
