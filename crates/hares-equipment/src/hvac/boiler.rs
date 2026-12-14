@@ -29,9 +29,10 @@ use super::{
         HvacHelperTelemetryCaches, apply_simple_heating_ideal_capacity_control,
         apply_simple_mode_override_and_dr, apply_simple_mode_override_in_control,
         combustion_fuel_from_config, lookup_zone, loop_id_from_config, outage_forces_off,
-        register_ebm_telemetry_keys, require_loop_id, resolve_setpoints_for_control_shortcut,
-        served_zone_ports, simple_heating_setpoint_state, step_equivalent_battery,
-        unavailable_period_forces_off, update_heating_control, write_ebm_telemetry,
+        prepare_heating_control, register_ebm_telemetry_keys, require_loop_id,
+        resolve_setpoints_for_control_shortcut, served_zone_ports, simple_heating_setpoint_state,
+        step_equivalent_battery, unavailable_period_forces_off, update_heating_control,
+        write_ebm_telemetry,
     },
 };
 use crate::config::{constructor_equipment_id, constructor_zone_id};
@@ -103,7 +104,7 @@ pub struct ElectricBoiler {
     pump_w: f64,
     operating_mode: OperatingMode,
     run_time_s: f64,
-    /// Cached from last update_control; true when timestep >= 5 min
+    /// Cached by the current control pair; true when timestep >= 5 min
     /// so ideal_target() can participate in the solver feedback loop.
     use_ideal: bool,
     /// External ModeOverride control (sticky).
@@ -175,7 +176,7 @@ pub struct GasBoiler {
     non_condensing_eir_coeffs: [f64; 10],
     operating_mode: OperatingMode,
     run_time_s: f64,
-    /// Cached from last update_control; true when timestep >= 5 min
+    /// Cached by the current control pair; true when timestep >= 5 min
     /// so ideal_target() can participate in the solver feedback loop.
     use_ideal: bool,
     /// External ModeOverride control (sticky).
@@ -411,7 +412,29 @@ impl Equipment for ElectricBoiler {
         Ok(())
     }
 
+    fn prepare_control(&mut self, env: &EnvironmentState) {
+        self.use_ideal = self.hvac.use_ideal_capacity(env);
+        let bus_id = self.electrical_bus_id();
+        prepare_heating_control(
+            &mut self.hvac,
+            env,
+            bus_id,
+            self.mode_override,
+            self.dr_level,
+            &self.descriptor.name,
+        );
+    }
+
     fn update_control(&mut self, env: &EnvironmentState) -> OperatingMode {
+        // A failed preparation pass fails this control pass closed: the error
+        // stays parked for `step()` to take, and no schedule or FSM state
+        // moves.
+        if self.hvac.has_control_error() {
+            self.hvac.clear_control_preparation();
+            self.hvac.runtime.duty_cycle = 0.0;
+            self.operating_mode = OperatingMode::Off;
+            return OperatingMode::Off;
+        }
         self.use_ideal = self.hvac.use_ideal_capacity(env);
         // Grid outage: a de-energized bus removes supply power for the
         // elements/burner controls and the blower/circulator, so the unit
@@ -423,6 +446,7 @@ impl Equipment for ElectricBoiler {
         if outage_forces_off(&mut self.hvac, env, bus_id)
             || unavailable_period_forces_off(&mut self.hvac, env, true, false)
         {
+            self.hvac.clear_control_preparation();
             self.operating_mode = OperatingMode::Off;
             return OperatingMode::Off;
         }
@@ -797,6 +821,11 @@ impl Equipment for ElectricBoiler {
         self.mode_override = decoded.mode_override;
         self.dr_level = decoded.dr_level;
         self.fluid_payload_seen = decoded.fluid_payload_seen;
+        // Transient control state is not checkpointed: a restored unit must
+        // resolve its own current-step schedules without retaining the
+        // replaced run's preparation marker or parked error.
+        self.hvac.clear_control_preparation();
+        let _ = self.hvac.take_control_error();
         // The moment's assembled base restores with the draw it un-scales;
         // a non-finite or non-positive report is no base.
         self.last_nominal_draw_w = decoded
@@ -1078,7 +1107,29 @@ impl Equipment for GasBoiler {
         Ok(())
     }
 
+    fn prepare_control(&mut self, env: &EnvironmentState) {
+        self.use_ideal = self.hvac.use_ideal_capacity(env);
+        let bus_id = self.electrical_bus_id();
+        prepare_heating_control(
+            &mut self.hvac,
+            env,
+            bus_id,
+            self.mode_override,
+            self.dr_level,
+            &self.descriptor.name,
+        );
+    }
+
     fn update_control(&mut self, env: &EnvironmentState) -> OperatingMode {
+        // A failed preparation pass fails this control pass closed: the error
+        // stays parked for `step()` to take, and no schedule or FSM state
+        // moves.
+        if self.hvac.has_control_error() {
+            self.hvac.clear_control_preparation();
+            self.hvac.runtime.duty_cycle = 0.0;
+            self.operating_mode = OperatingMode::Off;
+            return OperatingMode::Off;
+        }
         self.use_ideal = self.hvac.use_ideal_capacity(env);
         // Grid outage: a de-energized bus removes supply power for the
         // elements/burner controls and the blower/circulator, so the unit
@@ -1090,6 +1141,7 @@ impl Equipment for GasBoiler {
         if outage_forces_off(&mut self.hvac, env, bus_id)
             || unavailable_period_forces_off(&mut self.hvac, env, true, false)
         {
+            self.hvac.clear_control_preparation();
             self.operating_mode = OperatingMode::Off;
             return OperatingMode::Off;
         }
@@ -1476,6 +1528,11 @@ impl Equipment for GasBoiler {
         self.mode_override = decoded.mode_override;
         self.dr_level = decoded.dr_level;
         self.fluid_payload_seen = decoded.fluid_payload_seen;
+        // Transient control state is not checkpointed: a restored unit must
+        // resolve its own current-step schedules without retaining the
+        // replaced run's preparation marker or parked error.
+        self.hvac.clear_control_preparation();
+        let _ = self.hvac.take_control_error();
 
         self.telemetry.insert(tk::ELECTRIC_KW, decoded.electric_w);
         self.telemetry
@@ -1825,6 +1882,7 @@ mod tests {
 
     use chrono::{Duration as ChronoDuration, FixedOffset, TimeZone};
     use hares_physics::constants::cp_j_kg_k;
+    use hares_types::{BoundaryPolicy, ScheduleSource};
     use hares_types::{
         BusId, ControlSignal, CoreCapabilities, DRLevel, DomainUpdate, EnvironmentState,
         ExecutionStage, FLUID, FluidDomainPayload, FluidLoopState, FluidType, FuelType, GridState,
@@ -4420,5 +4478,194 @@ mod tests {
         assert_eq!(zero_boiler.telemetry().get(tk::ELECTRIC_KW).unwrap(), 0.0);
         assert!(zero_boiler.telemetry().get(tk::JACKET_LOSS_W).unwrap() > 0.0);
         assert_eq!(ports.electrical.net_active_w(), 0.0);
+    }
+
+    /// A shared schedule source's cursor: the position a resolved read left
+    /// it at, observed behaviourally rather than through the source's
+    /// internals.
+    fn shared_source_cursor(source: &Option<ScheduleSource>) -> usize {
+        match source {
+            Some(ScheduleSource::Shared { cursor, .. }) => *cursor,
+            other => panic!("expected a shared schedule source, got {other:?}"),
+        }
+    }
+
+    /// Both boiler types route `Equipment::prepare_control` through the shared
+    /// heating preparation: each resolves its schedule pair once through trait
+    /// dispatch so the pre-dispatch `ideal_target()` reads the fresh setpoint.
+    #[test]
+    fn boiler_types_prepare_control_resolve_the_schedule_once_through_trait_dispatch() {
+        let mut e = env(18.0);
+        e.time_res = ChronoDuration::seconds(900);
+
+        let eb_cfg = eb_config(10_000.0, 1.0);
+        let mut eb = ElectricBoiler::new(eb_cfg.clone());
+        eb.init(&eb_cfg, &e).unwrap();
+        let gb_cfg = gb_config(10_000.0, 0.8);
+        let mut gb = GasBoiler::new(gb_cfg.clone());
+        gb.init(&gb_cfg, &e).unwrap();
+
+        eb.hvac.thermostat_fsm.heating_setpoint_source = Some(ScheduleSource::Shared {
+            data: std::sync::Arc::from(vec![21.0, 21.5]),
+            cursor: 0,
+            boundary: BoundaryPolicy::Clamp,
+        });
+        gb.hvac.thermostat_fsm.heating_setpoint_source = Some(ScheduleSource::Shared {
+            data: std::sync::Arc::from(vec![22.0, 22.5]),
+            cursor: 0,
+            boundary: BoundaryPolicy::Clamp,
+        });
+
+        Equipment::prepare_control(&mut eb, &e);
+        Equipment::prepare_control(&mut eb, &e);
+        Equipment::prepare_control(&mut gb, &e);
+        Equipment::prepare_control(&mut gb, &e);
+
+        assert_eq!(
+            shared_source_cursor(&eb.hvac.thermostat_fsm.heating_setpoint_source),
+            1,
+            "ElectricBoiler must resolve its schedule once per timestep"
+        );
+        assert_eq!(eb.ideal_target().map(|(_, sp)| sp), Some(21.0));
+        assert_eq!(
+            shared_source_cursor(&gb.hvac.thermostat_fsm.heating_setpoint_source),
+            1,
+            "GasBoiler must resolve its schedule once per timestep"
+        );
+        assert_eq!(gb.ideal_target().map(|(_, sp)| sp), Some(22.0));
+    }
+
+    /// A schedule read error in preparation fails the committing pass closed:
+    /// it returns Off without re-reading the schedule or moving the FSM.
+    #[test]
+    fn electric_boiler_control_error_in_prepare_control_fails_the_commit_closed() {
+        let cfg = eb_config(10_000.0, 1.0);
+        let e = env(18.0);
+        let mut eq = ElectricBoiler::new(cfg.clone());
+        eq.init(&cfg, &e).unwrap();
+        // Heating resolves but cooling errors: the pair is partial, so
+        // preparation records the error and leaves its marker unset.
+        eq.hvac.thermostat_fsm.heating_setpoint_source = Some(ScheduleSource::Shared {
+            data: std::sync::Arc::from(vec![21.0, 21.5]),
+            cursor: 0,
+            boundary: BoundaryPolicy::Clamp,
+        });
+        eq.hvac.thermostat_fsm.cooling_setpoint_source = Some(ScheduleSource::Shared {
+            data: std::sync::Arc::from(Vec::<f64>::new()),
+            cursor: 0,
+            boundary: BoundaryPolicy::Error,
+        });
+
+        eq.prepare_control(&e);
+        assert!(
+            eq.hvac.has_control_error(),
+            "preparation must park the cooling schedule read failure"
+        );
+        let mode_before = eq.hvac.thermostat_fsm.mode;
+
+        assert_eq!(
+            eq.update_control(&e),
+            OperatingMode::Off,
+            "a recorded preparation error must fail the commit closed"
+        );
+        assert_eq!(eq.operating_mode, OperatingMode::Off);
+        assert_eq!(eq.hvac.runtime.duty_cycle, 0.0);
+        assert_eq!(eq.hvac.thermostat_fsm.mode, mode_before);
+        assert_eq!(
+            shared_source_cursor(&eq.hvac.thermostat_fsm.heating_setpoint_source),
+            1,
+            "update_control must not re-read the schedule after a failed preparation"
+        );
+    }
+
+    /// A forced-off commit clears the schedule marker preparation left, so a
+    /// direct commit at the same instant re-reads the source rather than
+    /// reusing the stale resolution.
+    #[test]
+    fn forced_off_commit_clears_the_prepared_schedule_before_the_next_commit() {
+        macro_rules! assert_forced_off_clears {
+            ($label:literal, $new:expr, $cfg:expr) => {{
+                let cfg = $cfg;
+                let e = env(18.0);
+                let mut eq = $new(cfg.clone());
+                eq.init(&cfg, &e).unwrap();
+                eq.hvac.thermostat_fsm.heating_setpoint_source = Some(ScheduleSource::Shared {
+                    data: std::sync::Arc::from(vec![21.0, 21.5, 22.0]),
+                    cursor: 0,
+                    boundary: BoundaryPolicy::Clamp,
+                });
+                eq.prepare_control(&e);
+                assert_eq!(
+                    shared_source_cursor(&eq.hvac.thermostat_fsm.heating_setpoint_source),
+                    1,
+                    "{}: fixture must resolve the initial schedule",
+                    $label
+                );
+
+                eq.apply_control(&ControlSignal::ModeOverride {
+                    mode: OperatingMode::Off,
+                })
+                .unwrap();
+                assert_eq!(eq.update_control(&e), OperatingMode::Off);
+                eq.apply_control(&ControlSignal::ModeOverrideRelease)
+                    .unwrap();
+                assert_eq!(eq.update_control(&e), OperatingMode::Heating);
+                assert_eq!(
+                    shared_source_cursor(&eq.hvac.thermostat_fsm.heating_setpoint_source),
+                    2,
+                    "{}: the forced-off commit must not leave a reusable marker",
+                    $label
+                );
+            }};
+        }
+        assert_forced_off_clears!("electric", ElectricBoiler::new, eb_config(10_000.0, 1.0));
+        assert_forced_off_clears!("gas", GasBoiler::new, gb_config(10_000.0, 0.8));
+    }
+
+    /// Restoring a checkpoint replaces the run's transient control state, so
+    /// an unconsumed preparation error from the replaced run must not force
+    /// the restored boiler off.
+    #[test]
+    fn checkpoint_restore_drops_a_parked_preparation_error() {
+        macro_rules! assert_restore_drops_error {
+            ($label:literal, $new:expr, $cfg:expr) => {{
+                let cfg = $cfg;
+                let e = env(18.0);
+                let mut eq = $new(cfg.clone());
+                eq.init(&cfg, &e).unwrap();
+                let checkpoint = eq.save_state().unwrap();
+                eq.hvac.thermostat_fsm.heating_setpoint_source = Some(ScheduleSource::Shared {
+                    data: std::sync::Arc::from(Vec::<f64>::new()),
+                    cursor: 0,
+                    boundary: BoundaryPolicy::Error,
+                });
+                eq.prepare_control(&e);
+                assert!(
+                    eq.hvac.has_control_error(),
+                    "{}: fixture must park a preparation error",
+                    $label
+                );
+
+                eq.load_state(&checkpoint).unwrap();
+                eq.hvac.thermostat_fsm.heating_setpoint_source = Some(ScheduleSource::Shared {
+                    data: std::sync::Arc::from(vec![21.0]),
+                    cursor: 0,
+                    boundary: BoundaryPolicy::Clamp,
+                });
+                assert!(
+                    !eq.hvac.has_control_error(),
+                    "{}: restore must drop the replaced run's error",
+                    $label
+                );
+                assert_eq!(
+                    eq.update_control(&e),
+                    OperatingMode::Heating,
+                    "{}: the restored unit resumes ordinary control",
+                    $label
+                );
+            }};
+        }
+        assert_restore_drops_error!("electric", ElectricBoiler::new, eb_config(10_000.0, 1.0));
+        assert_restore_drops_error!("gas", GasBoiler::new, gb_config(10_000.0, 0.8));
     }
 }

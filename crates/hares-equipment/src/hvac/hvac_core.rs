@@ -4418,6 +4418,45 @@ mod tests {
     }
 
     #[test]
+    fn failed_zone_read_clears_prepared_schedule_for_a_direct_retry() {
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::GasFurnace, ZoneId(1));
+        hvac.thermostat_fsm.heating_setpoint_source = Some(ScheduleSource::Shared {
+            data: std::sync::Arc::from(vec![21.0, 21.5]),
+            cursor: 0,
+            boundary: BoundaryPolicy::Clamp,
+        });
+        let environment = env(19.0, 60, 0);
+        hvac.prepare_schedule_setpoints(&environment)
+            .expect("preparation resolves the first schedule value");
+        let mut missing_zone = environment.clone();
+        missing_zone.zones.clear();
+
+        hvac.update_mode(&missing_zone)
+            .expect_err("a missing served zone fails the committing read");
+        assert_eq!(
+            hvac.update_mode(&environment)
+                .expect("the direct retry has its zone back"),
+            ThermostatMode::Heating
+        );
+
+        let Some(ScheduleSource::Shared { cursor, .. }) =
+            hvac.thermostat_fsm.heating_setpoint_source.as_ref()
+        else {
+            panic!("the shared source remains installed");
+        };
+        assert_eq!(
+            *cursor, 2,
+            "a direct retry without new preparation must resolve the schedule again"
+        );
+        assert_eq!(
+            hvac.thermostat_fsm
+                .schedule_setpoints
+                .and_then(|sp| sp.heating_c),
+            Some(21.5)
+        );
+    }
+
+    #[test]
     fn clearing_preparation_preserves_the_recorded_control_error() {
         let mut hvac = HvacEquipment::new(HvacEquipmentType::GasFurnace, ZoneId(1));
         hvac.thermostat_fsm.heating_setpoint_source = Some(ScheduleSource::Shared {

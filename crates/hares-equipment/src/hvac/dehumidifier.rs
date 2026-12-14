@@ -701,6 +701,13 @@ impl Equipment for Dehumidifier {
         Ok(())
     }
 
+    /// A dehumidifier has no pre-solver preparation: its humidistat state is
+    /// committed once per timestep by [`Self::update_control`] in the
+    /// post-dispatch control pass, so an explicit no-op keeps the unit out of
+    /// the Step 1c preparation work and preserves the direct-call hysteresis
+    /// contract.
+    fn prepare_control(&mut self, _env: &EnvironmentState) {}
+
     fn update_control(&mut self, env: &EnvironmentState) -> OperatingMode {
         // Grid outage: a de-energized bus removes the compressor/fan supply —
         // force off before humidistat control (WH precedent). Humidistat
@@ -3019,6 +3026,40 @@ mod tests {
             (response - row_multiplier).abs() > 1e-3,
             "the response must not be the compressor row alone: the parasitic \
              share it never scaled flattens the blend"
+        );
+    }
+
+    /// The dehumidifier has no preparation pass: a forced override active
+    /// during preparation must not latch the humidistat state, so a release
+    /// before the committing pass evaluates hysteresis against the committed
+    /// pre-step `is_on` rather than a Step 1c latch.
+    #[test]
+    fn prepare_control_does_not_latch_the_override_hysteresis_state() {
+        let cfg = config();
+        let mut eq = Dehumidifier::new(cfg.clone());
+        eq.init(&cfg, &env(0.40)).unwrap();
+        assert!(!eq.is_on, "the unit starts off below the deadband");
+
+        // A forced-on override is active during the preparation pass.
+        eq.apply_control(&ControlSignal::ModeOverride {
+            mode: OperatingMode::Cooling,
+        })
+        .unwrap();
+        eq.prepare_control(&env(0.50));
+        assert!(
+            !eq.is_on,
+            "preparation must not latch the override's forced-on state"
+        );
+
+        // The override releases before the committing pass, with RH inside
+        // the deadband. Hysteresis must read the committed pre-step `is_on`
+        // (off), so the unit stays off rather than latching on.
+        eq.apply_control(&ControlSignal::ModeOverrideRelease)
+            .unwrap();
+        assert_eq!(eq.update_control(&env(0.50)), OperatingMode::Off);
+        assert!(
+            !eq.is_on,
+            "hysteresis must hold the committed pre-step off state inside the band"
         );
     }
 }

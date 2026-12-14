@@ -783,8 +783,9 @@ impl ThermostatFsm {
     /// `env.current_time`: the second call returns `Ok(())` without reading
     /// the sources again. The marker is set only after the whole pair
     /// resolves, so a partial failure (the heating source succeeds and the
-    /// cooling source errors) leaves it unset and the committing step re-reads
-    /// rather than treating preparation as complete.
+    /// cooling source errors) leaves it unset. Equipment owners park that error
+    /// and fail the committing pass closed without re-reading; a direct FSM
+    /// commit resolves again rather than treating the partial pair as complete.
     ///
     /// # Errors
     ///
@@ -908,7 +909,15 @@ impl ThermostatFsm {
         env: &EnvironmentState,
         zone_id: ZoneId,
     ) -> crate::Result<ThermostatMode> {
-        let zone_temp = lookup_zone_temp(env, zone_id)?;
+        let zone_temp = match lookup_zone_temp(env, zone_id) {
+            Ok(zone_temp) => zone_temp,
+            Err(err) => {
+                // The failed commit must not leave preparation for a direct
+                // retry at the same instant to mistake for a fresh resolution.
+                self.clear_control_preparation();
+                return Err(err);
+            }
+        };
         self.update_mode_at(env, zone_temp)
     }
 
