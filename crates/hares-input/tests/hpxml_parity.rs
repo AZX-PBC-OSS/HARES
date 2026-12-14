@@ -1481,7 +1481,7 @@ fn cz4a_ashp_fixture_preserves_single_stage_compressor_intent() {
 }
 
 #[test]
-fn propane_storage_water_heater_resolves_and_inits_as_propane() {
+fn propane_storage_water_heater_resolves_fuel_and_ef_skin_loss() {
     let xml = minimal_xml(
         r#"<Systems><WaterHeating>
             <WaterHeatingSystem>
@@ -1524,20 +1524,70 @@ fn propane_storage_water_heater_resolves_and_inits_as_propane() {
     // would assign before init.
     let with_loop = GasWaterHeaterConfig {
         loop_id: Some(1),
+        draw_flow_rate_kg_s: Some(0.0),
+        draw_flow_rate_source: None,
+        appliance_draw_flow_rate_source: None,
+        pilot_power_w: Some(0.0),
         ..typed_cfg
     };
     let looped = hares_equipment::EquipmentConfig::from_typed(
         wh.name.clone(),
         "Gas Water Heater".to_string(),
-        with_loop,
+        with_loop.clone(),
     )
     .expect("the looped config builds");
+    let unscaled = hares_equipment::EquipmentConfig::from_typed(
+        wh.name.clone(),
+        "Gas Water Heater".to_string(),
+        GasWaterHeaterConfig {
+            skin_loss_fraction: Some(1.0),
+            ..with_loop
+        },
+    )
+    .expect("the unscaled comparison config builds");
     let registry = EquipmentRegistry::new();
     let mut eq = registry
         .create(&wh.name, looped.clone())
         .expect("equipment should create");
     eq.init(&looped, &env).expect("equipment should init");
     assert_eq!(eq.descriptor().fuel, FuelType::Propane);
+    let mut unscaled_eq = registry
+        .create(&wh.name, unscaled.clone())
+        .expect("comparison equipment should create");
+    unscaled_eq
+        .init(&unscaled, &env)
+        .expect("comparison equipment should init");
+
+    // The explicit 100% comparison exposes the same post-step tank loss
+    // without scaling. The HPXML EF 0.59 default must deliver exactly 64% of
+    // it, not the 91% implied by the derived conversion efficiency. Both the
+    // telemetry and zone port must carry that classified value.
+    let mut ports = PortSlots::from_declarations(eq.ports());
+    eq.step(&env, std::time::Duration::from_secs(60), &mut ports)
+        .expect("the resolved gas water heater steps");
+    let mut unscaled_ports = PortSlots::from_declarations(unscaled_eq.ports());
+    unscaled_eq
+        .step(
+            &env,
+            std::time::Duration::from_secs(60),
+            &mut unscaled_ports,
+        )
+        .expect("the unscaled comparison steps");
+    assert_eq!(eq.telemetry().get(tk::BURNER_POWER_W), Some(0.0));
+    let unscaled_loss_w = unscaled_eq
+        .telemetry()
+        .get(tk::SKIN_LOSS_W)
+        .expect("unscaled skin-loss telemetry");
+    assert!(unscaled_loss_w > 0.0);
+    let expected_jacket_w = unscaled_loss_w * 0.64;
+    let telemetry_jacket_w = eq
+        .telemetry()
+        .get(tk::SKIN_LOSS_W)
+        .expect("skin-loss telemetry");
+    assert!((telemetry_jacket_w - expected_jacket_w).abs() < 1e-9);
+    let port_jacket_w =
+        ports.thermal[0].sensible_for_category(hares_types::ThermalCategory::JacketLoss);
+    assert!((port_jacket_w - expected_jacket_w).abs() < 1e-9);
 }
 
 #[test]
