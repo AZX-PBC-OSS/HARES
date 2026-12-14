@@ -12,6 +12,46 @@
 /// `setpoint_deadband_c` default and OCHRE's envelope band.
 pub const DEFAULT_SETPOINT_DEADBAND_C: f64 = 1.0;
 
+/// One step's signed unmet load and whether every active bound holds.
+/// Crossed heating and cooling bounds can produce equal and opposite gaps:
+/// their signed sum is zero, but the step is not comfortable.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct SetpointBandEvaluation {
+    pub unmet_load_c: Option<f64>,
+    pub is_comfortable: bool,
+}
+
+/// Evaluates the active setpoint band once for both output consumers.
+pub(crate) fn evaluate_setpoint_band(
+    indoor_temp_c: f64,
+    deadband_c: f64,
+    heating_c: Option<f64>,
+    cooling_c: Option<f64>,
+) -> SetpointBandEvaluation {
+    if !indoor_temp_c.is_finite()
+        || !deadband_c.is_finite()
+        || heating_c.is_some_and(|c| !c.is_finite())
+        || cooling_c.is_some_and(|c| !c.is_finite())
+        || (heating_c.is_none() && cooling_c.is_none())
+    {
+        return SetpointBandEvaluation {
+            unmet_load_c: None,
+            is_comfortable: false,
+        };
+    }
+    let half_band_c = deadband_c / 2.0;
+    let cooling_gap_c = cooling_c.map_or(0.0, |cooling_c| {
+        (indoor_temp_c - (cooling_c + half_band_c)).max(0.0)
+    });
+    let heating_gap_c = heating_c.map_or(0.0, |heating_c| {
+        -((heating_c - half_band_c) - indoor_temp_c).max(0.0)
+    });
+    SetpointBandEvaluation {
+        unmet_load_c: Some(cooling_gap_c + heating_gap_c),
+        is_comfortable: cooling_gap_c == 0.0 && heating_gap_c == 0.0,
+    }
+}
+
 /// The signed unmet HVAC load (C) for one step: how far the indoor
 /// temperature sits outside the active heating and cooling setpoint band,
 /// widened by half `deadband_c` on each side.
@@ -35,24 +75,7 @@ pub fn unmet_hvac_load_c(
     heating_c: Option<f64>,
     cooling_c: Option<f64>,
 ) -> Option<f64> {
-    if !indoor_temp_c.is_finite()
-        || !deadband_c.is_finite()
-        || heating_c.is_some_and(|c| !c.is_finite())
-        || cooling_c.is_some_and(|c| !c.is_finite())
-    {
-        return None;
-    }
-    if heating_c.is_none() && cooling_c.is_none() {
-        return None;
-    }
-    let half_band_c = deadband_c / 2.0;
-    let cooling_gap_c = cooling_c.map_or(0.0, |cooling_c| {
-        (indoor_temp_c - (cooling_c + half_band_c)).max(0.0)
-    });
-    let heating_gap_c = heating_c.map_or(0.0, |heating_c| {
-        -((heating_c - half_band_c) - indoor_temp_c).max(0.0)
-    });
-    Some(cooling_gap_c + heating_gap_c)
+    evaluate_setpoint_band(indoor_temp_c, deadband_c, heating_c, cooling_c).unmet_load_c
 }
 
 #[cfg(test)]
@@ -124,6 +147,18 @@ mod tests {
         assert_eq!(unmet_hvac_load_c(15.0, 2.0, Some(20.0), None), Some(-4.0));
         // Cooling only.
         assert_eq!(unmet_hvac_load_c(30.0, 2.0, None, Some(26.0)), Some(3.0));
+    }
+
+    #[test]
+    fn crossed_bands_distinguish_the_signed_load_from_comfort() {
+        let evaluation = evaluate_setpoint_band(21.0, 1.0, Some(22.0), Some(20.0));
+        assert_eq!(evaluation.unmet_load_c, Some(0.0));
+        assert!(!evaluation.is_comfortable);
+        assert_eq!(
+            unmet_hvac_load_c(21.0, 1.0, Some(22.0), Some(20.0)),
+            Some(0.0),
+            "the signed gaps cancel without making either bound satisfied"
+        );
     }
 
     #[test]

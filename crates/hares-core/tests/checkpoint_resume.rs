@@ -247,7 +247,7 @@ fn checkpoint_path(name: &str) -> std::path::PathBuf {
 }
 
 /// The cz4a dwelling's heat pump water heater round-trips its own v6 state
-/// blob inside the v30 dwelling checkpoint: the saved blob carries the pinned
+/// blob inside the v31 dwelling checkpoint: the saved blob carries the pinned
 /// v6 version token, and a restored twin's next step is bitwise the
 /// uninterrupted run's, tank temperature and element power included.
 #[test]
@@ -321,6 +321,41 @@ fn restore_mid_billing_period_then_finish_matches_uninterrupted_run() {
         metrics_digest(&continuous_result),
         metrics_digest(&resumed_result),
         "the resumed run's metrics are bitwise the uninterrupted run's"
+    );
+    // The three setpoint-derived fields must be non-vacuous here: the
+    // fixture carries an HVAC roster, so the digest above actually covers
+    // the comfort, unmet-hour, and partial-setpoint accumulators rather
+    // than two `None`s.
+    let continuous_metrics = continuous_result
+        .metrics
+        .as_ref()
+        .expect("the run requested metrics");
+    let resumed_metrics = resumed_result
+        .metrics
+        .as_ref()
+        .expect("the run requested metrics");
+    for (name, value) in [
+        ("comfort_hours", continuous_metrics.comfort_hours),
+        ("unmet_load_hours", continuous_metrics.unmet_load_hours),
+        (
+            "rows_with_partial_setpoint_data_fraction",
+            continuous_metrics.rows_with_partial_setpoint_data_fraction,
+        ),
+    ] {
+        assert!(value.is_some(), "the fixture must exercise {name}");
+    }
+    assert_eq!(
+        continuous_metrics.comfort_hours, resumed_metrics.comfort_hours,
+        "the resumed run's comfort hours are the uninterrupted run's"
+    );
+    assert_eq!(
+        continuous_metrics.unmet_load_hours, resumed_metrics.unmet_load_hours,
+        "the resumed run's unmet hours are the uninterrupted run's"
+    );
+    assert_eq!(
+        continuous_metrics.rows_with_partial_setpoint_data_fraction,
+        resumed_metrics.rows_with_partial_setpoint_data_fraction,
+        "the resumed run's partial-setpoint fraction is the uninterrupted run's"
     );
     assert_eq!(
         summaries_digest(&continuous),

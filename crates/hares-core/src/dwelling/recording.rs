@@ -822,9 +822,11 @@ impl RecordingLayer {
         // onward. `None` when the run did not request metrics: the step
         // pays one branch and nothing else.
         if let Some(calculator) = metrics {
-            calculator.accumulate_row(writer.row()).map_err(|err| {
-                HaresError::InvalidState(format!("metrics accumulation failed: {err}"))
-            })?;
+            calculator
+                .accumulate_row_with_validity(writer.row(), writer.validity_words())
+                .map_err(|err| {
+                    HaresError::InvalidState(format!("metrics accumulation failed: {err}"))
+                })?;
         }
         for (recorder, projection) in recorders.iter_mut().zip(self.projections.iter()) {
             push_report_row(

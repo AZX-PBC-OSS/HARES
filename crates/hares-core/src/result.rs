@@ -36,9 +36,9 @@ pub struct RunMetrics {
     pub envelope_loads_kwh: Option<EnvelopeComponentLoadsKwh>,
     /// Per-equipment efficiency metrics. Always present (fields are Option).
     pub efficiency: EfficiencyMetrics,
-    /// Fraction of rows that lacked valid setpoint data but still
-    /// accumulated envelope/HVAC/battery energy. `None` if setpoints
-    /// are not configured.
+    /// Fraction of rows that carried a valid but non-finite (NaN or
+    /// infinite) setpoint value. Each unresolved axis is excluded from
+    /// that row's band evaluation. `None` if setpoints are not configured.
     pub rows_with_partial_setpoint_data_fraction: Option<f64>,
     /// Actual simulation duration in hours as computed from accumulated rows.
     pub simulation_duration_hours: f64,

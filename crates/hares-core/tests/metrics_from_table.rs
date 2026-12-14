@@ -4,11 +4,6 @@
 // same aggregations the run's own feed runs, so a run's own table scores
 // the run's metrics on bits.
 //
-// These are the RED tests: they are written against the surface before
-// it exists, so this file does not even compile against the parent
-// commit, and every test here fails while the metrics-from-table
-// function is missing.
-
 use hares_core::DwellingSettings;
 use hares_input::{DefaultsSource, InputSource, WeatherInput};
 use std::collections::BTreeMap;
@@ -23,6 +18,7 @@ use chrono::Duration;
 use hares_core::{Dwelling, DwellingConfig, RunMetrics};
 use hares_input::Frequency;
 use hares_output::Catalogue;
+use hares_output::columns::RUNTIME_HEATING_SETPOINT_COL;
 use hares_output::metrics::metrics_from_table;
 use hares_output::reduce::{PeriodCalendar, PeriodReducer, TimeRule};
 
@@ -419,6 +415,26 @@ fn hourly_table(batches: &[RecordBatch], catalogue: &Catalogue) -> Vec<RecordBat
 fn metrics_from_table_matches_in_run_metrics() {
     let (result, catalogue, batches) = run_with_memory_report(8);
     let in_run = result.metrics.as_ref().expect("the run requested metrics");
+    assert!(in_run.comfort_hours.is_some());
+    assert!(in_run.unmet_load_hours.is_some());
+    let has_null_runtime_setpoint = batches.iter().any(|batch| {
+        let index = batch
+            .schema()
+            .fields()
+            .iter()
+            .position(|field| field.name() == RUNTIME_HEATING_SETPOINT_COL)
+            .expect("the verbosity-8 table carries the runtime heating chain");
+        let values = batch
+            .column(index)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("the runtime heating chain is f64");
+        (0..batch.num_rows()).any(|row| values.is_null(row))
+    });
+    assert!(
+        has_null_runtime_setpoint,
+        "the parity fixture must exercise null runtime setpoints"
+    );
 
     let from_table = metrics_from_table(&batches, &catalogue, Duration::seconds(900), None)
         .expect("the run's own table scores");
@@ -454,9 +470,9 @@ fn metrics_from_parquet_file_matches_in_run_metrics() {
 /// `metrics_from_table_matches_in_run_metrics_with_deadband`: the
 /// differential with the config's `setpoint_deadband_c` set: the run's
 /// own feed and the table feed both carry the constant, and the scores
-/// still agree on bits. The engine's dwelling surface carries no
-/// setpoint columns today, so the pin guards the pairing: a surface
-/// that gains them makes a table feed without the config's value fail
+/// still agree on bits. The run's surface carries the emitted setpoint
+/// chain, so the pin also covers the deadband's effect on the comfort and
+/// unmet-hour metrics: a table feed without the config's value would fail
 /// here.
 #[test]
 fn metrics_from_table_matches_in_run_metrics_with_deadband() {

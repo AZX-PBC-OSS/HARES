@@ -259,7 +259,7 @@ impl RowPlan {
     /// Marks a slot produced. The nullability that reads this arrives with
     /// the batch builders; the producers write every slot today.
     pub fn set_valid(&mut self, slot: usize) {
-        self.validity[slot / u64::BITS as usize] |= 1 << (slot % u64::BITS as usize);
+        mark_validity_bit(&mut self.validity, slot);
     }
 
     /// Whether a slot was marked produced.
@@ -347,7 +347,7 @@ impl RowWriter<'_> {
     /// Marks a slot produced without writing it: the summed cells' zeroed
     /// accumulator is the value.
     pub fn mark_valid(&mut self, slot: usize) {
-        self.validity[slot / u64::BITS as usize] |= 1 << (slot % u64::BITS as usize);
+        mark_validity_bit(self.validity, slot);
     }
 
     /// Whether a slot was marked produced.
@@ -393,8 +393,15 @@ impl RowWriter<'_> {
 }
 
 /// The number of `u64` validity words a row of `slots` slots needs.
-fn validity_word_count(slots: usize) -> usize {
+pub(crate) fn validity_word_count(slots: usize) -> usize {
     slots.div_ceil(u64::BITS as usize)
+}
+
+/// Marks `slot` valid in a packed validity word slice: bit `slot % 64` of
+/// word `slot / 64`. The one packing convention the row plan's producers and
+/// the table feed's Arrow-nullability buffer share.
+pub(crate) fn mark_validity_bit(words: &mut [u64], slot: usize) {
+    words[slot / u64::BITS as usize] |= 1 << (slot % u64::BITS as usize);
 }
 
 /// Resolves one report's selection against the catalogue: the variable

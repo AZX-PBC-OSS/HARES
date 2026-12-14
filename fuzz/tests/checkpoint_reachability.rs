@@ -148,7 +148,7 @@ fn corrupt_and_truncated_sha256_frames_are_rejected() {
 
 #[test]
 fn raw_json_bytes_never_panic_the_gated_decoder() {
-    for payload in [&b""[..], b"{}", b"{\"format_version\":30}", b"\x00\xff\xfe"] {
+    for payload in [&b""[..], b"{}", b"{\"format_version\":31}", b"\x00\xff\xfe"] {
         assert!(
             hares_core::DwellingCheckpoint::deserialize_gated(payload).is_err(),
             "arbitrary bytes cannot decode into a checkpoint: {payload:?}"
@@ -169,7 +169,7 @@ fn committed_seeds_select_their_variant_and_reach_the_inner_decoder() {
     assert!(matches!(frame, CheckpointFrame::RawSha256), "got {frame:?}");
     let content = hares_core::checksum::verify_sha256(payload)
         .expect("the committed SHA-256 seed must pass its own integrity gate");
-    assert_eq!(content, b"{\"format_version\":30}");
+    assert_eq!(content, b"{\"format_version\":31}");
 
     // Bare JSON: the selector names `FramedJson`, so the decoder frames it and
     // then reaches the gated deserializer, which rejects the incomplete
