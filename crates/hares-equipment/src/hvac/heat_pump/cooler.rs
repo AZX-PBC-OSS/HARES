@@ -208,7 +208,11 @@ impl Equipment for HpCooler {
         // The thermostat's schedule setpoint sources at their seeds and
         // cursors: the warm-up boundary's call, so production reads them
         // from the construction position.
-        self.inner.core.hvac.reset_stochastic_state();
+        self.inner.core.reset_stochastic_state();
+    }
+
+    fn prepare_control(&mut self, env: &EnvironmentState) {
+        self.inner.prepare_control(env)
     }
 
     fn descriptor(&self) -> &hares_types::EquipmentDescriptor {
@@ -547,7 +551,11 @@ impl Equipment for GshpCooler {
         // The thermostat's schedule setpoint sources at their seeds and
         // cursors: the warm-up boundary's call, so production reads them
         // from the construction position.
-        self.inner.core.hvac.reset_stochastic_state();
+        self.inner.core.reset_stochastic_state();
+    }
+
+    fn prepare_control(&mut self, env: &EnvironmentState) {
+        self.inner.prepare_control(env)
     }
 
     fn descriptor(&self) -> &hares_types::EquipmentDescriptor {
@@ -1022,7 +1030,11 @@ impl Equipment for WshpCooler {
         // The thermostat's schedule setpoint sources at their seeds and
         // cursors: the warm-up boundary's call, so production reads them
         // from the construction position.
-        self.inner.core.hvac.reset_stochastic_state();
+        self.inner.core.reset_stochastic_state();
+    }
+
+    fn prepare_control(&mut self, env: &EnvironmentState) {
+        self.inner.prepare_control(env)
     }
 
     fn descriptor(&self) -> &hares_types::EquipmentDescriptor {
@@ -1411,25 +1423,8 @@ mod tests {
     /// battery model reads it, for every cooler wrapper.
     #[test]
     fn heat_pump_coolers_pass_zone_capacitance_to_the_inner_air_conditioner() {
-        let hp_common = || crate::HeatPumpCommonConfig {
-            plf_cd: None,
-            speed_control_mode: None,
-            zone_id: Some(1),
-            cooling_capacity_w: Some(8_000.0),
-            cooling_eir: Some(0.33),
-            enter_water_temp_c: Some(20.0),
-            ..Default::default()
-        };
         let config_for = |class: &str| {
-            let mut cfg = EquipmentConfig::from_typed(
-                class.to_string(),
-                class.to_string(),
-                crate::HeatPumpCoolerConfig {
-                    common: hp_common(),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
+            let mut cfg = single_stage_cooler_config(class);
             cfg.zone_capacitance_j_per_k = 2.5 * 3.6e6;
             cfg
         };
@@ -1455,6 +1450,73 @@ mod tests {
                 "{class} cooler dropped the zone capacitance"
             );
         }
+    }
+
+    /// A typed heat-pump cooler config with one cooling stage.
+    fn single_stage_cooler_config(equipment_type: &str) -> EquipmentConfig {
+        EquipmentConfig::from_typed(
+            equipment_type.to_string(),
+            equipment_type.to_string(),
+            crate::HeatPumpCoolerConfig {
+                common: crate::HeatPumpCommonConfig {
+                    cooling_capacity_w: Some(8_000.0),
+                    cooling_eir: Some(0.33),
+                    enter_water_temp_c: Some(20.0),
+                    zone_id: Some(1),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    /// Every heat-pump cooler wrapper forwards `Equipment::prepare_control`
+    /// to its inner air conditioner and routes `reset_stochastic_state`
+    /// through the core, so the transient preview is dropped across trait
+    /// dispatch.
+    #[test]
+    fn heat_pump_coolers_forward_prepare_control_and_clear_preview_on_reset() {
+        // Init at a zone inside the deadband leaves the committed latch
+        // Deadband; the hot step then previews a cooling call the reset must
+        // drop, falling back to the still-Deadband latch.
+        let mut cool_env = cooling_env(21.0, 35.0);
+        cool_env.time_res = ChronoDuration::seconds(900);
+        let mut hot_env = cooling_env(28.0, 35.0);
+        hot_env.time_res = ChronoDuration::seconds(900);
+
+        // The ground- and water-source types are outside the coarse-timestep
+        // auto-ideal list, so enable the supported thermostat flag on each
+        // wrapper after init; all three then take the ideal path the solver
+        // reads and the preview becomes observable.
+        macro_rules! check {
+            ($equipment_type:expr, $constructor:expr) => {{
+                let cfg = single_stage_cooler_config($equipment_type);
+                let mut eq = $constructor(cfg.clone());
+                eq.init(&cfg, &cool_env).unwrap();
+                eq.inner
+                    .core
+                    .hvac
+                    .thermostat_fsm
+                    .thermostat
+                    .use_ideal_capacity = true;
+                eq.prepare_control(&hot_env);
+                assert!(
+                    eq.ideal_target().is_some(),
+                    "{}: prepare_control must publish the previewed cooling target",
+                    $equipment_type
+                );
+                eq.reset_stochastic_state();
+                assert!(
+                    eq.ideal_target().is_none(),
+                    "{}: reset must drop the preview so the solver reads the committed latch",
+                    $equipment_type
+                );
+            }};
+        }
+        check!("ASHP Cooler", HpCooler::ashp_cooler);
+        check!("GSHP Cooler", GshpCooler::new);
+        check!("WSHP Cooler", WshpCooler::new);
     }
 
     /// Zone above cooling setpoint -- cooler must remove heat (negative thermal
