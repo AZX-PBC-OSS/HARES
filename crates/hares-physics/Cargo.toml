@@ -34,5 +34,10 @@ name = "borehole"
 path = "benches/borehole.rs"
 harness = false
 
+[[bench]]
+name = "psychrometrics"
+path = "benches/psychrometrics.rs"
+harness = false
+
 [lints]
 workspace = true

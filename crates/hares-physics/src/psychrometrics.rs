@@ -4,6 +4,7 @@ use crate::constants::{
     CP_DRY_AIR_KJ_KG_K, CP_WATER_VAPOUR_KJ_KG_K, KJ_TO_J, LATENT_HEAT_SUBLIMATION_KJ_KG,
     LATENT_HEAT_VAPORISATION_0C_KJ_KG, MOLECULAR_WEIGHT_RATIO_WATER_AIR,
 };
+use crate::scalar_solver::{ScalarSample, ScalarSolveError, safeguarded_newton};
 use crate::units::{
     Pressure, Temperature, pressure_from_pascal, pressure_to_pascal, temperature_from_celsius,
     temperature_to_celsius,
@@ -19,13 +20,15 @@ pub const SPECIFIC_HEAT_DRY_AIR_KJ_KG_K: f64 = CP_DRY_AIR_KJ_KG_K;
 pub const SPECIFIC_HEAT_WATER_VAPOUR_KJ_KG_K: f64 = CP_WATER_VAPOUR_KJ_KG_K;
 
 const MIN_HUMIDITY_RATIO: f64 = 1e-7;
-const PSYCHRO_TOLERANCE_C: f64 = 0.01;
-const MAX_BISECTION_ITERS: u32 = 100;
-
-const WET_BULB_HUMIDITY_TOLERANCE: f64 = 1e-7;
-const DEW_POINT_PRESSURE_TOLERANCE_PA: f64 = 0.05;
+/// The `0.01 C` triple point separating the ice and liquid saturation
+/// branches.
+pub const TRIPLE_POINT_C: f64 = 0.01;
 const DEW_POINT_SEARCH_LOW_C: f64 = -100.0;
 const DEW_POINT_SEARCH_HIGH_C: f64 = 200.0;
+/// Root tolerance in degrees C for the exact psychrometric inversions.
+const SOLVER_X_TOL_C: f64 = 1e-10;
+/// Iteration budget shared by the exact psychrometric inversions.
+const SOLVER_MAX_ITER: u32 = 64;
 
 const SPECIFIC_HEAT_LIQUID_WATER_KJ_KG_K: f64 = 4.186;
 /// Specific heat of water vapour used in the above-freezing wet-bulb formula [kJ/(kg·K)].
@@ -39,24 +42,143 @@ const SPECIFIC_HEAT_ICE_KJ_KG_K: f64 = 2.1;
 /// ASHRAE HOF 2017 Ch.1 Eq. 37: c_s_wb = c_p_ice − c_p_v = 2.1 − 1.86 = 0.24.
 const SPECIFIC_HEAT_WET_BULB_BELOW_FREEZE: f64 = 0.24;
 
+/// Saturation branch: ice at or below the `0.01 C` triple point, liquid
+/// water above it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaturationBranch {
+    /// Ice saturation, used at or below the `0.01 C` triple point.
+    Ice,
+    /// Liquid-water saturation, used above the `0.01 C` triple point.
+    Liquid,
+}
+
+/// Saturation pressure in natural-log space and its first two temperature
+/// derivatives on one branch.
+///
+/// Callers that need the pressure itself take `exp(ln_p_pa)`; callers that
+/// need a Newton derivative take `d_ln_p_dt_per_c` directly, which avoids an
+/// `exp()` inside a root loop.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SaturationPressureDerivatives {
+    /// Natural log of the saturation pressure in Pa.
+    pub ln_p_pa: f64,
+    /// First derivative `d(ln p)/dt` per K.
+    pub d_ln_p_dt_per_c: f64,
+    /// Second derivative `d2(ln p)/dt2` per K^2.
+    pub d2_ln_p_dt2_per_c2: f64,
+}
+
+/// ASHRAE HOF saturation-pressure polynomial coefficients for
+/// `ln(p) = a/T + b + c*T + d*T^2 + e*T^3 + f*T^4 + g*ln(T)` with `T` in K.
+struct SaturationPressureCoeffs {
+    a: f64,
+    b: f64,
+    c: f64,
+    d: f64,
+    e: f64,
+    f: f64,
+    g: f64,
+}
+
+const ICE_SATURATION_COEFFS: SaturationPressureCoeffs = SaturationPressureCoeffs {
+    a: -5.674_535_9e3,
+    b: 6.392_524_7,
+    c: -9.677_843e-3,
+    d: 6.221_570_1e-7,
+    e: 2.074_782_5e-9,
+    f: -9.484_024e-13,
+    g: 4.163_501_9,
+};
+
+const LIQUID_SATURATION_COEFFS: SaturationPressureCoeffs = SaturationPressureCoeffs {
+    a: -5.800_220_6e3,
+    b: 1.391_499_3,
+    c: -4.864_023_9e-2,
+    d: 4.176_476_8e-5,
+    e: -1.445_209_3e-8,
+    f: 0.0,
+    g: 6.545_967_3,
+};
+
+impl SaturationBranch {
+    /// Select the saturation branch for `t_c` in degrees C: ice at or below
+    /// [`TRIPLE_POINT_C`], liquid above it.
+    #[must_use]
+    pub fn for_temp_c(t_c: f64) -> Self {
+        if t_c <= TRIPLE_POINT_C {
+            Self::Ice
+        } else {
+            Self::Liquid
+        }
+    }
+
+    const fn coeffs(self) -> &'static SaturationPressureCoeffs {
+        match self {
+            Self::Ice => &ICE_SATURATION_COEFFS,
+            Self::Liquid => &LIQUID_SATURATION_COEFFS,
+        }
+    }
+}
+
+/// Natural log of the ASHRAE piecewise saturation-pressure polynomial on
+/// one explicit branch.
+fn ln_saturation_pressure_on_branch(t_c: f64, branch: SaturationBranch) -> f64 {
+    let t_k = t_c + 273.15;
+    let c = branch.coeffs();
+    c.a / t_k
+        + c.b
+        + c.c * t_k
+        + c.d * t_k * t_k
+        + c.e * t_k * t_k * t_k
+        + c.f * t_k * t_k * t_k * t_k
+        + c.g * libm::log(t_k)
+}
+
 /// Saturation vapor pressure for water (Pa) at temperature `t_c` [°C].
 ///
 /// Uses the ASHRAE piecewise polynomial form used by PsychroLib.
 pub fn saturation_pressure_pa(t_c: f64) -> f64 {
-    let t_k = t_c + 273.15;
-    let ln_p_ws = if t_c <= 0.01 {
-        -5.674_535_9e3 / t_k + 6.392_524_7 - 9.677_843e-3 * t_k
-            + 6.221_570_1e-7 * t_k * t_k
-            + 2.074_782_5e-9 * t_k * t_k * t_k
-            - 9.484_024e-13 * t_k * t_k * t_k * t_k
-            + 4.163_501_9 * libm::log(t_k)
-    } else {
-        -5.800_220_6e3 / t_k + 1.391_499_3 - 4.864_023_9e-2 * t_k + 4.176_476_8e-5 * t_k * t_k
-            - 1.445_209_3e-8 * t_k * t_k * t_k
-            + 6.545_967_3 * libm::log(t_k)
-    };
+    libm::exp(ln_saturation_pressure_on_branch(
+        t_c,
+        SaturationBranch::for_temp_c(t_c),
+    ))
+}
 
-    libm::exp(ln_p_ws)
+/// Saturation pressure and its analytic temperature derivatives on one
+/// explicit branch.
+///
+/// The `Ice`/`Liquid` choice is the caller's: the value agrees with
+/// [`saturation_pressure_pa`] whenever the branch matches the temperature's
+/// own `t_c <= 0.01` classification.
+pub fn saturation_pressure_derivatives_on_branch(
+    t_c: f64,
+    branch: SaturationBranch,
+) -> SaturationPressureDerivatives {
+    let t_k = t_c + 273.15;
+    let c = branch.coeffs();
+    let t2 = t_k * t_k;
+    let t3 = t2 * t_k;
+    SaturationPressureDerivatives {
+        ln_p_pa: ln_saturation_pressure_on_branch(t_c, branch),
+        d_ln_p_dt_per_c: -c.a / t2
+            + c.c
+            + 2.0 * c.d * t_k
+            + 3.0 * c.e * t2
+            + 4.0 * c.f * t3
+            + c.g / t_k,
+        d2_ln_p_dt2_per_c2: 2.0 * c.a / t3 + 2.0 * c.d + 6.0 * c.e * t_k + 12.0 * c.f * t2
+            - c.g / t2,
+    }
+}
+
+/// Saturation pressure in Pa and `d(ln p)/dt` per K at `t_c` in degrees C, using the
+/// branch the temperature itself selects (`t_c <= 0.01` is ice).
+///
+/// The pressure is bit-identical to [`saturation_pressure_pa`].
+pub fn saturation_pressure_and_dln_dp_dt(t_c: f64) -> (f64, f64) {
+    let derivatives =
+        saturation_pressure_derivatives_on_branch(t_c, SaturationBranch::for_temp_c(t_c));
+    (libm::exp(derivatives.ln_p_pa), derivatives.d_ln_p_dt_per_c)
 }
 
 /// Typed `uom` boundary variant of [`saturation_pressure_pa`].
@@ -77,33 +199,71 @@ pub fn humidity_ratio_from_tdp_typed(t_dp: Temperature, p: Pressure) -> f64 {
     humidity_ratio_from_tdp(temperature_to_celsius(t_dp), pressure_to_pascal(p))
 }
 
-/// Humidity ratio from dry-bulb [°C], wet-bulb [°C], and pressure (Pa).
-pub fn humidity_ratio_from_twb(t_db_c: f64, t_wb_c: f64, p_pa: f64) -> f64 {
-    let w_sat = humidity_ratio_from_tdp(t_wb_c, p_pa);
-
-    let w = if t_wb_c >= 0.0 {
-        ((LATENT_HEAT_VAPORISATION_KJ_KG - SPECIFIC_HEAT_WET_BULB_ABOVE_FREEZE * t_wb_c) * w_sat
-            - SPECIFIC_HEAT_DRY_AIR_KJ_KG_K * (t_db_c - t_wb_c))
-            / (LATENT_HEAT_VAPORISATION_KJ_KG + SPECIFIC_HEAT_WATER_VAPOUR_KJ_KG_K * t_db_c
-                - SPECIFIC_HEAT_LIQUID_WATER_KJ_KG_K * t_wb_c)
+/// Raw psychrometer humidity ratio and its derivative with respect to the
+/// wet-bulb temperature, sharing one branch-explicit equation between the
+/// forward [`humidity_ratio_from_twb`] and the inverse
+/// [`wet_bulb_from_humidity_ratio`].
+///
+/// The liquid-wick branch (`t_wb_c >= 0`) uses `(2501, 2.381, 4.186)` and the
+/// ice-wick branch `(2830, 0.24, 2.1)`. The saturation humidity ratio is
+/// floored at [`MIN_HUMIDITY_RATIO`] to match the forward equation exactly;
+/// the returned ratio is not floored, so the inverse sees the unclamped
+/// residual.
+fn wet_bulb_humidity_ratio_and_derivative(t_db_c: f64, t_wb_c: f64, p_pa: f64) -> (f64, f64) {
+    let (latent_heat, wick_specific_heat, water_specific_heat) = if t_wb_c >= 0.0 {
+        (
+            LATENT_HEAT_VAPORISATION_KJ_KG,
+            SPECIFIC_HEAT_WET_BULB_ABOVE_FREEZE,
+            SPECIFIC_HEAT_LIQUID_WATER_KJ_KG_K,
+        )
     } else {
-        #[cfg(feature = "observe")]
-        {
-            tracing::debug!(
-                target: "observe",
-                t_db_c,
-                t_wb_c,
-                coefficient = SPECIFIC_HEAT_WET_BULB_BELOW_FREEZE,
-                "humidity_ratio_from_twb: sub-freezing wet-bulb coefficient applied"
-            );
-        }
-        ((LATENT_HEAT_SUBLIMATION_KJ_KG - SPECIFIC_HEAT_WET_BULB_BELOW_FREEZE * t_wb_c) * w_sat
-            - SPECIFIC_HEAT_DRY_AIR_KJ_KG_K * (t_db_c - t_wb_c))
-            / (LATENT_HEAT_SUBLIMATION_KJ_KG + SPECIFIC_HEAT_WATER_VAPOUR_KJ_KG_K * t_db_c
-                - SPECIFIC_HEAT_ICE_KJ_KG_K * t_wb_c)
+        (
+            LATENT_HEAT_SUBLIMATION_KJ_KG,
+            SPECIFIC_HEAT_WET_BULB_BELOW_FREEZE,
+            SPECIFIC_HEAT_ICE_KJ_KG_K,
+        )
     };
 
-    w.max(MIN_HUMIDITY_RATIO)
+    let (p_ws, d_ln_p_dt) = saturation_pressure_and_dln_dp_dt(t_wb_c);
+    let p_denominator = p_pa - p_ws;
+    let w_sat_unclamped = EPSILON * p_ws / p_denominator;
+    // The forward equation floors the saturation ratio; the derivative of a
+    // floored constant is zero, so the inverse residual keeps a finite slope.
+    let (w_sat, d_w_sat_dt) = if w_sat_unclamped < MIN_HUMIDITY_RATIO {
+        (MIN_HUMIDITY_RATIO, 0.0)
+    } else {
+        let d = EPSILON * p_pa * p_ws * d_ln_p_dt / (p_denominator * p_denominator);
+        (w_sat_unclamped, d)
+    };
+
+    let numerator = (latent_heat - wick_specific_heat * t_wb_c) * w_sat
+        - SPECIFIC_HEAT_DRY_AIR_KJ_KG_K * (t_db_c - t_wb_c);
+    let denominator =
+        latent_heat + SPECIFIC_HEAT_WATER_VAPOUR_KJ_KG_K * t_db_c - water_specific_heat * t_wb_c;
+    let d_numerator = -wick_specific_heat * w_sat
+        + (latent_heat - wick_specific_heat * t_wb_c) * d_w_sat_dt
+        + SPECIFIC_HEAT_DRY_AIR_KJ_KG_K;
+    let d_denominator = -water_specific_heat;
+    let w_raw = numerator / denominator;
+    let d_w_raw_dt =
+        (d_numerator * denominator - numerator * d_denominator) / (denominator * denominator);
+    (w_raw, d_w_raw_dt)
+}
+
+/// Humidity ratio from dry-bulb [°C], wet-bulb [°C], and pressure (Pa).
+pub fn humidity_ratio_from_twb(t_db_c: f64, t_wb_c: f64, p_pa: f64) -> f64 {
+    #[cfg(feature = "observe")]
+    if t_wb_c < 0.0 {
+        tracing::debug!(
+            target: "observe",
+            t_db_c,
+            t_wb_c,
+            coefficient = SPECIFIC_HEAT_WET_BULB_BELOW_FREEZE,
+            "humidity_ratio_from_twb: sub-freezing wet-bulb coefficient applied"
+        );
+    }
+    let (w_raw, _) = wet_bulb_humidity_ratio_and_derivative(t_db_c, t_wb_c, p_pa);
+    w_raw.max(MIN_HUMIDITY_RATIO)
 }
 
 /// Typed `uom` boundary variant of [`humidity_ratio_from_twb`].
@@ -137,25 +297,120 @@ pub fn relative_humidity_typed(t_db: Temperature, w: f64, p: Pressure) -> f64 {
 
 /// Wet-bulb [°C] from dry-bulb [°C], humidity ratio, and pressure (Pa).
 ///
-/// Solves by bisection between dew-point and dry-bulb.
+/// Solves the branch-explicit psychrometer equation exactly, without a
+/// nested dew-point solve. The wet-bulb cannot exceed the dry-bulb, so a
+/// saturated or supersaturated input returns the dry-bulb; a dry-bulb at or
+/// above the pressure's boiling point caps the wet-bulb just below the
+/// saturation temperature. Returns `NaN` for non-finite inputs, a
+/// non-positive pressure, or a dry-bulb outside `[-100, 200] C`.
 pub fn wet_bulb_from_humidity_ratio(t_db_c: f64, w: f64, p_pa: f64) -> f64 {
-    let w_eff = w.max(MIN_HUMIDITY_RATIO);
-    let w_sat = humidity_ratio_from_tdp(t_db_c, p_pa);
-    if w_eff >= w_sat {
-        return t_db_c;
+    if !t_db_c.is_finite()
+        || !w.is_finite()
+        || !p_pa.is_finite()
+        || p_pa <= 0.0
+        || !(DEW_POINT_SEARCH_LOW_C..=DEW_POINT_SEARCH_HIGH_C).contains(&t_db_c)
+    {
+        return f64::NAN;
     }
-    let t_dp = dew_point(w_eff, p_pa);
 
-    // The saturation guard above guarantees w_eff < w_sat, so t_dp < t_db_c
-    // and the bracket [t_dp, t_db_c] is always well-ordered.
-    bisect(
-        t_dp,
-        t_db_c,
-        |mid| humidity_ratio_from_twb(t_db_c, mid, p_pa) - w_eff,
-        PSYCHRO_TOLERANCE_C,
-        WET_BULB_HUMIDITY_TOLERANCE,
-        MAX_BISECTION_ITERS,
-    )
+    let w_eff = w.max(MIN_HUMIDITY_RATIO);
+
+    // Below the pressure's boiling point a saturated or supersaturated
+    // dry-bulb is its own wet-bulb. At or above boiling the dry-bulb cannot
+    // be saturated at this pressure, so the wet-bulb is capped just below
+    // the saturation temperature there.
+    let t_upper = if saturation_pressure_pa(t_db_c) < p_pa {
+        if w_eff >= humidity_ratio_from_tdp(t_db_c, p_pa) {
+            return t_db_c;
+        }
+        t_db_c
+    } else {
+        match saturation_temperature_from_ln_pressure(libm::log(p_pa), f64::MIN_POSITIVE) {
+            Some(t_boil) => {
+                // Refine the boiling estimate to adjacent floats: at the
+                // ordinary root tolerance, one ULP need not put a high-side
+                // estimate below the actual boiling point. Rounded pressure
+                // can then plateau at p_pa for several floats, so advance to
+                // an evaluated state strictly below the pole.
+                let mut t_upper = t_boil.next_down();
+                for _ in 0..SOLVER_MAX_ITER {
+                    if saturation_pressure_pa(t_upper) < p_pa {
+                        break;
+                    }
+                    t_upper = t_upper.next_down();
+                }
+                if saturation_pressure_pa(t_upper) >= p_pa {
+                    return f64::NAN;
+                }
+                t_db_c.min(t_upper)
+            }
+            None => return f64::NAN,
+        }
+    };
+
+    // The liquid wick applies at or above `0 C` and the ice wick below it;
+    // the wick equation jumps downward at `0 C`, so a target inside the
+    // overlap has both a negative ice root and a positive liquid root. The
+    // liquid branch is tried first whenever the target is reachable there,
+    // which selects the upper (liquid-wick) root.
+    let (lo, hi) = if t_upper < 0.0 {
+        (DEW_POINT_SEARCH_LOW_C, t_upper)
+    } else {
+        let (w_at_zero_liquid, _) = wet_bulb_humidity_ratio_and_derivative(t_db_c, 0.0, p_pa);
+        if w_eff >= w_at_zero_liquid {
+            (0.0, t_upper)
+        } else {
+            (DEW_POINT_SEARCH_LOW_C, 0.0_f64.next_down())
+        }
+    };
+
+    let sample = |t: f64| {
+        let (w_raw, d_w_raw_dt) = wet_bulb_humidity_ratio_and_derivative(t_db_c, t, p_pa);
+        ScalarSample {
+            residual: w_raw - w_eff,
+            derivative: d_w_raw_dt,
+        }
+    };
+
+    let initial = 0.5 * (lo + hi);
+    match safeguarded_newton(lo, hi, initial, SOLVER_X_TOL_C, SOLVER_MAX_ITER, sample) {
+        Ok(t) => {
+            // The saturation polynomials have a small discontinuity at the
+            // triple point. A target inside that jump has no exact root, so
+            // pin it rather than returning whichever adjacent float the
+            // bracket happened to reach.
+            if (t - TRIPLE_POINT_C).abs() <= SOLVER_X_TOL_C {
+                let (w_ice, _) =
+                    wet_bulb_humidity_ratio_and_derivative(t_db_c, TRIPLE_POINT_C, p_pa);
+                let (w_liquid, _) =
+                    wet_bulb_humidity_ratio_and_derivative(t_db_c, TRIPLE_POINT_C.next_up(), p_pa);
+                let (gap_lo, gap_hi) = if w_ice <= w_liquid {
+                    (w_ice, w_liquid)
+                } else {
+                    (w_liquid, w_ice)
+                };
+                if (gap_lo..=gap_hi).contains(&w_eff) {
+                    TRIPLE_POINT_C
+                } else {
+                    t
+                }
+            } else {
+                t
+            }
+        }
+        // A monotone residual that shares a sign at both endpoints is still
+        // short of the target at one end: clamp to the nearer endpoint. This
+        // covers the narrow window between the dry-bulb saturation ratio and
+        // the forward equation's value at the dry-bulb.
+        Err(ScalarSolveError::NoSignChange) => {
+            if sample(lo).residual >= 0.0 {
+                lo
+            } else {
+                hi
+            }
+        }
+        Err(_) => f64::NAN,
+    }
 }
 
 /// Typed `uom` boundary variant of [`wet_bulb_from_humidity_ratio`].
@@ -188,18 +443,19 @@ pub fn zone_wet_bulb_c(zone: &hares_types::ZoneState, pressure_pa: f64) -> f64 {
 }
 
 /// Dew-point [°C] from humidity ratio and pressure (Pa).
+///
+/// Inverts the saturation-pressure curve in natural-log space, so no `exp()`
+/// runs inside the root loop. Clamps to the `-100 C` and `200 C` search
+/// endpoints and returns the `0.01 C` triple point for a target inside the
+/// branch gap. Returns `NaN` for non-finite inputs or a non-positive
+/// pressure.
 pub fn dew_point(w: f64, p_pa: f64) -> f64 {
+    if !w.is_finite() || !p_pa.is_finite() || p_pa <= 0.0 {
+        return f64::NAN;
+    }
     let w_eff = w.max(MIN_HUMIDITY_RATIO);
     let p_v = p_pa * w_eff / (EPSILON + w_eff);
-
-    bisect(
-        DEW_POINT_SEARCH_LOW_C,
-        DEW_POINT_SEARCH_HIGH_C,
-        |mid| saturation_pressure_pa(mid) - p_v,
-        PSYCHRO_TOLERANCE_C,
-        DEW_POINT_PRESSURE_TOLERANCE_PA,
-        MAX_BISECTION_ITERS,
-    )
+    saturation_temperature_from_ln_pressure(libm::log(p_v), SOLVER_X_TOL_C).unwrap_or(f64::NAN)
 }
 
 /// Typed `uom` boundary variant of [`dew_point`].
@@ -233,31 +489,78 @@ pub fn humidity_ratio_from_enthalpy(temp_c: f64, enthalpy_j_per_kg: f64) -> f64 
         / (LATENT_HEAT_VAPORISATION_KJ_KG + CP_WATER_VAPOUR_KJ_KG_K * temp_c)
 }
 
-/// Generic bisection root-finder.
+/// Invert the saturation-pressure curve: the temperature in degrees C whose
+/// saturation pressure has natural log `ln_p_pa`.
 ///
-/// Finds `x` in `[lo, hi]` such that `f(x) ≈ 0`, converging when the bracket
-/// width drops below `bracket_tol` or `|f(mid)|` drops below `value_tol`.
-fn bisect<F: Fn(f64) -> f64>(
-    mut lo: f64,
-    mut hi: f64,
-    f: F,
-    bracket_tol: f64,
-    value_tol: f64,
-    max_iter: u32,
-) -> f64 {
-    for _ in 0..max_iter {
-        let mid = 0.5 * (lo + hi);
-        let f_mid = f(mid);
-        if f_mid.abs() <= value_tol || (hi - lo) <= bracket_tol {
-            return mid;
-        }
-        if f_mid > 0.0 {
-            hi = mid;
-        } else {
-            lo = mid;
-        }
+/// Clamps to the `-100 C` and `200 C` search endpoints and returns the
+/// `0.01 C` triple point when the target falls inside the two branches'
+/// boundary gap. Otherwise it solves the branch-exact logarithmic residual
+/// with the safeguarded Newton kernel to `x_tol`; `f64::MIN_POSITIVE` drives
+/// the kernel to its adjacent-float termination. `None` when the target is
+/// non-finite or the solve cannot complete.
+fn saturation_temperature_from_ln_pressure(ln_p_pa: f64, x_tol: f64) -> Option<f64> {
+    if !ln_p_pa.is_finite() {
+        return None;
     }
-    0.5 * (lo + hi)
+
+    let ln_ice_low =
+        ln_saturation_pressure_on_branch(DEW_POINT_SEARCH_LOW_C, SaturationBranch::Ice);
+    if ln_p_pa <= ln_ice_low {
+        return Some(DEW_POINT_SEARCH_LOW_C);
+    }
+    let ln_liquid_high =
+        ln_saturation_pressure_on_branch(DEW_POINT_SEARCH_HIGH_C, SaturationBranch::Liquid);
+    if ln_p_pa >= ln_liquid_high {
+        return Some(DEW_POINT_SEARCH_HIGH_C);
+    }
+
+    // The two polynomials do not meet exactly at `0.01 C`; a target inside
+    // that narrow gap belongs to neither branch, so pin it to the triple
+    // point.
+    let ln_ice_triple = ln_saturation_pressure_on_branch(TRIPLE_POINT_C, SaturationBranch::Ice);
+    let ln_liquid_triple =
+        ln_saturation_pressure_on_branch(TRIPLE_POINT_C, SaturationBranch::Liquid);
+    let (ln_gap_lo, ln_gap_hi) = if ln_ice_triple <= ln_liquid_triple {
+        (ln_ice_triple, ln_liquid_triple)
+    } else {
+        (ln_liquid_triple, ln_ice_triple)
+    };
+    if (ln_gap_lo..=ln_gap_hi).contains(&ln_p_pa) {
+        return Some(TRIPLE_POINT_C);
+    }
+
+    let (branch, lo, hi) = if ln_p_pa < ln_gap_lo {
+        (
+            SaturationBranch::Ice,
+            DEW_POINT_SEARCH_LOW_C,
+            TRIPLE_POINT_C,
+        )
+    } else {
+        (
+            SaturationBranch::Liquid,
+            TRIPLE_POINT_C,
+            DEW_POINT_SEARCH_HIGH_C,
+        )
+    };
+    let sample = |t: f64| {
+        let derivatives = saturation_pressure_derivatives_on_branch(t, branch);
+        ScalarSample {
+            residual: derivatives.ln_p_pa - ln_p_pa,
+            derivative: derivatives.d_ln_p_dt_per_c,
+        }
+    };
+    let initial = magnus_dew_point_seed(ln_p_pa);
+    safeguarded_newton(lo, hi, initial, x_tol, SOLVER_MAX_ITER, sample).ok()
+}
+
+/// Magnus-form dew-point estimate in degrees C referenced at `0 C`, used only as a
+/// Newton seed. The safeguarded kernel falls back to the midpoint when it
+/// lands outside the bracket.
+fn magnus_dew_point_seed(ln_p_pa: f64) -> f64 {
+    const MAGNUS_A: f64 = 17.625;
+    const MAGNUS_B: f64 = 243.04;
+    let gamma = ln_p_pa - libm::log(611.2);
+    MAGNUS_B * gamma / (MAGNUS_A - gamma)
 }
 
 #[cfg(test)]
@@ -480,6 +783,21 @@ mod tests {
     }
 
     #[test]
+    fn unsaturated_humidity_above_the_dry_bulb_psychrometer_value_clamps_to_dry_bulb() {
+        let p = 101_325.0;
+        let t_db = 20.0;
+        let at_dry_bulb = humidity_ratio_from_twb(t_db, t_db, p);
+        let saturation = humidity_ratio_from_tdp(t_db, p);
+        assert!(
+            at_dry_bulb < saturation,
+            "the liquid-wick constants must leave an unsaturated clamp window"
+        );
+
+        let w = 0.5 * (at_dry_bulb + saturation);
+        assert_eq!(wet_bulb_from_humidity_ratio(t_db, w, p), t_db);
+    }
+
+    #[test]
     fn wet_bulb_clamps_to_dry_bulb_on_supersaturated_input() {
         let p = 101_325.0;
         // (t_db_c, w_multiplier) -- multiplier applied to w_sat at that dry-bulb
@@ -620,19 +938,6 @@ mod tests {
         );
     }
 
-    /// Unit test: the sub-freezing psychrometer coefficient satisfies
-    /// c_s_wb = c_p_ice − c_p_v = 2.1 − 1.86 = 0.24 within 1e-6 tolerance.
-    #[test]
-    fn sub_freezing_psychrometer_coefficient_satisfies_derivation() {
-        let c_s_wb = SPECIFIC_HEAT_WET_BULB_BELOW_FREEZE;
-        let derived = SPECIFIC_HEAT_ICE_KJ_KG_K - SPECIFIC_HEAT_WATER_VAPOUR_KJ_KG_K;
-        assert!(
-            (c_s_wb - derived).abs() < 1e-6,
-            "SPECIFIC_HEAT_WET_BULB_BELOW_FREEZE ({c_s_wb}) does not satisfy \
-             c_p_ice − c_p_v = {derived}"
-        );
-    }
-
     /// Cross-vendor validation: HARES sub-freezing humidity_ratio_from_twb matches
     /// PsychroLib reference values within 0.1% across a grid of sub-freezing
     /// conditions (−20°C ≤ Tdb ≤ 0°C, −20°C ≤ Twb ≤ 0°C, Twb ≤ Tdb).
@@ -699,10 +1004,10 @@ mod tests {
         );
     }
 
-    /// Regression: bisection refactor. Verifies round-trip convergence across the full
-    /// above-freezing operating range after the helper was extracted.
+    /// Verifies round-trip convergence across the full above-freezing
+    /// operating range.
     #[test]
-    fn wet_bulb_bisection_converges_across_full_range() {
+    fn wet_bulb_solve_converges_across_full_range() {
         let test_cases = [
             (0.0, 0.002),
             (20.0, 0.007),
@@ -825,7 +1130,7 @@ mod tests {
     /// Unit test: after updating `temperature_c` on a ZoneState, the computed
     /// accessors `zone_relative_humidity` and `zone_wet_bulb_c` return values
     /// consistent with the psychrometric library, reflecting the current
-    /// temperature, not a stale stored value (T-0170).
+    /// temperature, not a stale stored value.
     #[test]
     fn zone_state_accessors_reflect_temperature_change() {
         let p = 101_325.0; // standard sea-level pressure [Pa]
@@ -869,7 +1174,7 @@ mod tests {
     /// Regression test: simulate a multi-pass equipment iteration within a
     /// timestep where temperature is adjusted between humidity updates.
     /// RH and wet-bulb must reflect the current temperature, never stale
-    /// values from the last humidity solver pass (T-0170).
+    /// values from the last humidity solver pass.
     ///
     /// Scenario: humidity solver updates humidity_ratio at 23°C; equipment
     /// step moves temperature to 27°C. The computed accessors must return
@@ -984,14 +1289,14 @@ mod tests {
     /// The clamp census counts the relative-humidity clamp: a humidity
     /// ratio above saturation at the local pressure drives the ratio
     /// past one, and the clamp holds it there. A firing that went
-    /// uncounted fails the probe.
+    /// uncounted fails the test.
     #[cfg(feature = "observe")]
     #[test]
     fn clamp_census_counts_the_relative_humidity_clamp() {
         use hares_types::clamp_census::{self, ClampSite};
 
         // Drain whatever an earlier test left on this thread's tally:
-        // the probe asserts its own firing.
+        // the test asserts its own firing.
         let _ = clamp_census::take();
 
         // 25 °C saturates near 0.0196 kg/kg; double it and the ratio
@@ -1005,6 +1310,546 @@ mod tests {
             1,
             "the supersaturated evaluation records its clamp"
         );
-        assert_eq!(census.total(), 1, "no other site fires in this probe");
+        assert_eq!(census.total(), 1, "no other site fires in this test");
+    }
+
+    // --- Exact safeguarded Newton psychrometrics ---
+
+    /// A hermetic bisection used only to locate the alternate branch root
+    /// when pinning which root the production solver selects.
+    fn bisect_root(f: impl Fn(f64) -> f64, mut lo: f64, mut hi: f64) -> f64 {
+        let mut f_lo = f(lo);
+        for _ in 0..200 {
+            let mid = 0.5 * (lo + hi);
+            let f_mid = f(mid);
+            if f_mid == 0.0 {
+                return mid;
+            }
+            if (f_mid < 0.0) == (f_lo < 0.0) {
+                lo = mid;
+                f_lo = f_mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    }
+
+    /// The sub-freezing event belongs to the forward psychrometer only;
+    /// inverse iterations must not emit repeated events naming that function.
+    #[cfg(feature = "observe")]
+    #[test]
+    fn sub_freezing_diagnostic_is_emitted_only_by_the_forward_psychrometer() {
+        let capture = crate::tracing_capture::WarningCapture::new(
+            "humidity_ratio_from_twb: sub-freezing wet-bulb coefficient applied",
+        );
+        let _guard = capture.install();
+
+        let forward = humidity_ratio_from_twb(-2.0, -5.0, 101_325.0);
+        assert!(forward.is_finite());
+        assert_eq!(capture.count(), 1, "the forward call emits its event");
+
+        let inverse = wet_bulb_from_humidity_ratio(-10.0, 0.001, 101_325.0);
+        assert!(inverse.is_finite());
+        assert_eq!(
+            capture.count(),
+            1,
+            "the inverse solve must not emit the forward function's event"
+        );
+    }
+
+    /// A subscriber-less thread hitting the sub-freezing callsite first must
+    /// not poison the process-global interest cache for a thread that has
+    /// installed `WarningCapture`.
+    #[cfg(feature = "observe")]
+    #[test]
+    fn sub_freezing_diagnostic_survives_cross_thread_callsite_registration() {
+        let capture = crate::tracing_capture::WarningCapture::new(
+            "humidity_ratio_from_twb: sub-freezing wet-bulb coefficient applied",
+        );
+        let _guard = capture.install();
+
+        std::thread::spawn(|| {
+            let _ = humidity_ratio_from_twb(-2.0, -5.0, 101_325.0);
+        })
+        .join()
+        .expect("worker thread must complete");
+
+        let _ = humidity_ratio_from_twb(-2.0, -5.0, 101_325.0);
+        assert_eq!(
+            capture.count(),
+            1,
+            "the capture thread must see its event after another thread hits the callsite"
+        );
+    }
+
+    #[test]
+    fn saturation_pressure_and_derivative_match_the_public_pressure() {
+        for &t_c in &[-100.0, -50.0, 0.0, 0.01, 0.02, 25.0, 100.0, 200.0] {
+            let (p, _) = saturation_pressure_and_dln_dp_dt(t_c);
+            assert_eq!(
+                p.to_bits(),
+                saturation_pressure_pa(t_c).to_bits(),
+                "the derivative helper must share the public pressure bit for bit at {t_c} C"
+            );
+        }
+    }
+
+    #[test]
+    fn saturation_pressure_derivatives_match_finite_differences() {
+        let first_step = 1e-6;
+        let second_step = 1e-3;
+        let cases: &[(f64, SaturationBranch)] = &[
+            (-50.0, SaturationBranch::Ice),
+            (-10.0, SaturationBranch::Ice),
+            (0.0, SaturationBranch::Ice),
+            (TRIPLE_POINT_C, SaturationBranch::Ice),
+            (TRIPLE_POINT_C, SaturationBranch::Liquid),
+            (25.0, SaturationBranch::Liquid),
+            (100.0, SaturationBranch::Liquid),
+        ];
+        for &(t_c, branch) in cases {
+            let d = saturation_pressure_derivatives_on_branch(t_c, branch);
+            let plus = ln_saturation_pressure_on_branch(t_c + first_step, branch);
+            let minus = ln_saturation_pressure_on_branch(t_c - first_step, branch);
+            let first = (plus - minus) / (2.0 * first_step);
+            assert!(
+                (d.d_ln_p_dt_per_c - first).abs() < 1e-8,
+                "d(ln p)/dt at {t_c} C on {branch:?}: analytic {}, finite difference {first}",
+                d.d_ln_p_dt_per_c
+            );
+            let plus = ln_saturation_pressure_on_branch(t_c + second_step, branch);
+            let minus = ln_saturation_pressure_on_branch(t_c - second_step, branch);
+            let second = (plus - 2.0 * d.ln_p_pa + minus) / (second_step * second_step);
+            assert!(
+                (d.d2_ln_p_dt2_per_c2 - second).abs() < 1e-7,
+                "d2(ln p)/dt2 at {t_c} C on {branch:?}: analytic {}, finite difference {second}",
+                d.d2_ln_p_dt2_per_c2
+            );
+        }
+    }
+
+    #[test]
+    fn saturation_branch_is_ice_at_the_triple_point() {
+        assert_eq!(
+            SaturationBranch::for_temp_c(TRIPLE_POINT_C),
+            SaturationBranch::Ice
+        );
+        assert_eq!(
+            SaturationBranch::for_temp_c(TRIPLE_POINT_C.next_up()),
+            SaturationBranch::Liquid
+        );
+        let ice = saturation_pressure_derivatives_on_branch(TRIPLE_POINT_C, SaturationBranch::Ice);
+        let liquid =
+            saturation_pressure_derivatives_on_branch(TRIPLE_POINT_C, SaturationBranch::Liquid);
+        assert_ne!(ice.ln_p_pa, liquid.ln_p_pa);
+    }
+
+    #[test]
+    fn dew_point_solves_to_exact_roots() {
+        for p in [60_000.0, 101_325.0, 110_000.0] {
+            for t_dp in [
+                -40.0,
+                -20.0,
+                -10.0,
+                -1.0,
+                0.0,
+                0.005,
+                TRIPLE_POINT_C,
+                0.02,
+                1.0,
+                5.0,
+                12.0,
+                18.0,
+                25.0,
+                40.0,
+                50.0,
+                60.0,
+                70.0,
+                80.0,
+            ] {
+                let w = humidity_ratio_from_tdp(t_dp, p);
+                let back = dew_point(w, p);
+                assert!(
+                    (back - t_dp).abs() <= SOLVER_X_TOL_C,
+                    "dew-point round trip at {t_dp} C and {p} Pa: {back}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dew_point_clamps_search_endpoints() {
+        // A tiny pressure drives the vapour pressure below the ice branch's
+        // -100 C endpoint.
+        assert_eq!(dew_point(0.0, 1.0), DEW_POINT_SEARCH_LOW_C);
+        // A high pressure with a large ratio drives it past 200 C.
+        assert_eq!(dew_point(100.0, 2.0e6), DEW_POINT_SEARCH_HIGH_C);
+    }
+
+    #[test]
+    fn dew_point_pins_the_triple_point_gap() {
+        let ln_ice = ln_saturation_pressure_on_branch(TRIPLE_POINT_C, SaturationBranch::Ice);
+        let ln_liquid = ln_saturation_pressure_on_branch(TRIPLE_POINT_C, SaturationBranch::Liquid);
+        let mid = 0.5 * (ln_ice + ln_liquid);
+        for target in [ln_ice, mid, ln_liquid] {
+            assert_eq!(
+                saturation_temperature_from_ln_pressure(target, SOLVER_X_TOL_C),
+                Some(TRIPLE_POINT_C)
+            );
+        }
+        let below =
+            saturation_temperature_from_ln_pressure(ln_ice.min(ln_liquid) - 1e-6, SOLVER_X_TOL_C)
+                .unwrap();
+        assert!(below < TRIPLE_POINT_C);
+        let above =
+            saturation_temperature_from_ln_pressure(ln_ice.max(ln_liquid) + 1e-6, SOLVER_X_TOL_C)
+                .unwrap();
+        assert!(above > TRIPLE_POINT_C);
+    }
+
+    #[test]
+    fn dew_point_fails_closed_on_invalid_input() {
+        for &(w, p) in &[
+            (f64::NAN, 101_325.0),
+            (0.01, f64::NAN),
+            (f64::INFINITY, 101_325.0),
+            (f64::NEG_INFINITY, 101_325.0),
+            (0.01, f64::INFINITY),
+            (0.01, f64::NEG_INFINITY),
+            (0.01, 0.0),
+            (0.01, -1.0),
+        ] {
+            assert!(
+                dew_point(w, p).is_nan(),
+                "dew_point({w}, {p}) must fail closed as NaN"
+            );
+        }
+    }
+
+    #[test]
+    fn wet_bulb_ratio_derivative_matches_finite_differences() {
+        let p = 101_325.0;
+        let step = 1e-6;
+        // Above the minimum-humidity floor, so the forward value is the raw
+        // ratio the helper differentiates.
+        for &(t_db, t_wb) in &[
+            (25.0, 20.0),
+            (30.0, 25.0),
+            (40.0, 35.0),
+            (5.0, 3.0),
+            (-5.0, -8.0),
+        ] {
+            let (_, derivative) = wet_bulb_humidity_ratio_and_derivative(t_db, t_wb, p);
+            let plus = humidity_ratio_from_twb(t_db, t_wb + step, p);
+            let minus = humidity_ratio_from_twb(t_db, t_wb - step, p);
+            let finite = (plus - minus) / (2.0 * step);
+            assert!(
+                (derivative - finite).abs() < 1e-8,
+                "d(w_raw)/dt at ({t_db}, {t_wb}): analytic {derivative}, finite difference {finite}"
+            );
+        }
+    }
+
+    #[test]
+    fn wet_bulb_selects_upper_liquid_root_in_the_freezing_overlap() {
+        let p = 101_325.0;
+        let t_db = 1.0;
+        // A target inside the 0 C wick-equation overlap: both an ice-wick
+        // root and a liquid-wick root satisfy the forward equation.
+        let w = 0.003_392_864_151_995_8;
+        let ice_root = bisect_root(
+            |t| humidity_ratio_from_twb(t_db, t, p) - w,
+            DEW_POINT_SEARCH_LOW_C,
+            0.0_f64.next_down(),
+        );
+        let liquid_root = bisect_root(|t| humidity_ratio_from_twb(t_db, t, p) - w, 0.0, t_db);
+        assert!(ice_root < 0.0, "the ice root must be below freezing");
+        assert!(liquid_root > 0.0, "the liquid root must be above freezing");
+        let wb = wet_bulb_from_humidity_ratio(t_db, w, p);
+        assert!(
+            wb > 0.0,
+            "the upper liquid-wick root must be selected, got {wb}"
+        );
+        assert!(
+            (wb - liquid_root).abs() <= SOLVER_X_TOL_C,
+            "expected the liquid-wick root {liquid_root}, got {wb}"
+        );
+        assert!(
+            (wb - ice_root).abs() > 0.01,
+            "must not return the ice root {ice_root}"
+        );
+        assert!(
+            (wb - 0.034_035_094_453_160_83).abs() <= SOLVER_X_TOL_C,
+            "expected the exact upper root 0.03403509445316083, got {wb}"
+        );
+    }
+
+    #[test]
+    fn wet_bulb_solves_to_exact_roots() {
+        let p = 101_325.0;
+        for &(t_db, w) in &[
+            (25.0, 0.010),
+            (30.0, 0.015),
+            (40.0, 0.0065),
+            (0.0, 0.002),
+            (-10.0, 0.001),
+        ] {
+            let wb = wet_bulb_from_humidity_ratio(t_db, w, p);
+            assert!(wb <= t_db, "wet-bulb {wb} must not exceed dry-bulb {t_db}");
+            let w_back = humidity_ratio_from_twb(t_db, wb, p);
+            assert!(
+                (w_back - w).abs() <= 1e-9,
+                "round trip at ({t_db}, {w}): {w_back}"
+            );
+        }
+    }
+
+    #[test]
+    fn wet_bulb_exact_inversion_spans_freezing_pressure_and_boiling_boundaries() {
+        let cases = [
+            (101_325.0, -40.0, -40.0),
+            (101_325.0, -10.0, -12.0),
+            (101_325.0, 0.0, -5.0),
+            (101_325.0, 1.0, -2.0),
+            (101_325.0, 1.0, 0.005),
+            (101_325.0, 20.0, 10.0),
+            (101_325.0, 20.0, 19.999),
+            (101_325.0, 40.0, 15.0),
+            (101_325.0, 40.0, 20.0),
+            (101_325.0, 40.0, 39.999),
+            (101_325.0, 100.0, 50.0),
+            (101_325.0, 100.0, 99.9),
+            (101_325.0, 105.0, 50.0),
+            (101_325.0, 105.0, 99.9),
+            (101_325.0, 200.0, 50.0),
+            (101_325.0, 200.0, 99.9),
+            (60_000.0, -10.0, -12.0),
+            (60_000.0, 20.0, 10.0),
+            (60_000.0, 90.0, 50.0),
+            (60_000.0, 90.0, 85.0),
+        ];
+        for &(p, t_db, expected) in &cases {
+            let w = humidity_ratio_from_twb(t_db, expected, p);
+            assert!(
+                w > MIN_HUMIDITY_RATIO,
+                "fixture at ({t_db}, {expected}, {p}) must stay above the humidity floor"
+            );
+            let actual = wet_bulb_from_humidity_ratio(t_db, w, p);
+            assert!(
+                (actual - expected).abs() <= SOLVER_X_TOL_C,
+                "wet-bulb inversion at dry-bulb {t_db} C and pressure {p} Pa: \
+                 expected {expected}, got {actual}, humidity ratio {w}"
+            );
+        }
+    }
+
+    #[test]
+    fn wet_bulb_round_trips_across_the_weather_input_domain() {
+        for p in [60_000.0, 101_325.0, 110_000.0] {
+            for t_db in [-60.0, -40.0, -20.0, -5.0, 0.0, 1.0, 20.0, 35.0, 55.0] {
+                for rh in [0.05, 0.5, 0.95] {
+                    let p_v = rh * saturation_pressure_pa(t_db);
+                    let w = EPSILON * p_v / (p - p_v);
+                    let wb = wet_bulb_from_humidity_ratio(t_db, w, p);
+                    assert!(
+                        wb.is_finite() && wb <= t_db,
+                        "wet-bulb {wb} at dry-bulb {t_db} C, RH {rh}, and {p} Pa"
+                    );
+                    let w_back = humidity_ratio_from_twb(t_db, wb, p);
+                    assert!(
+                        (w_back - w).abs() <= 1e-12 + 1e-9 * w,
+                        "humidity round trip at dry-bulb {t_db} C, RH {rh}, and {p} Pa: \
+                         expected {w}, got {w_back}"
+                    );
+                    let dp = dew_point(w, p);
+                    assert!(
+                        dp.is_finite() && dp <= wb + SOLVER_X_TOL_C,
+                        "dew-point {dp} must not exceed wet-bulb {wb} at \
+                         dry-bulb {t_db} C, RH {rh}, and {p} Pa"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wet_bulb_fails_closed_on_invalid_input() {
+        let p = 101_325.0;
+        for &(t_db, w, p_pa) in &[
+            (f64::NAN, 0.01, p),
+            (26.0, f64::NAN, p),
+            (26.0, 0.01, f64::NAN),
+            (26.0, 0.01, 0.0),
+            (26.0, 0.01, -1.0),
+            (-100.1, 0.01, p),
+            (200.1, 0.01, p),
+            (f64::INFINITY, 0.01, p),
+        ] {
+            assert!(
+                wet_bulb_from_humidity_ratio(t_db, w, p_pa).is_nan(),
+                "wet_bulb_from_humidity_ratio({t_db}, {w}, {p_pa}) must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn wet_bulb_caps_below_the_boiling_point() {
+        let p = 101_325.0;
+        let wb = wet_bulb_from_humidity_ratio(105.0, 0.01, p);
+        assert!(wb.is_finite(), "boiling-capped wet-bulb must be finite");
+        assert!(
+            wb < 100.0,
+            "wet-bulb {wb} must stay below the boiling point"
+        );
+        assert!(wb <= 105.0);
+    }
+
+    #[test]
+    fn wet_bulb_boiling_cap_stays_below_saturation_across_atmospheric_pressures() {
+        for pressure_pa in (60_000..=110_000).step_by(250) {
+            let p = pressure_pa as f64;
+            let t_boil =
+                saturation_temperature_from_ln_pressure(libm::log(p), SOLVER_X_TOL_C).unwrap();
+            let t_db = (t_boil + 1.0).min(DEW_POINT_SEARCH_HIGH_C);
+            let wb = wet_bulb_from_humidity_ratio(t_db, 1.0, p);
+            assert!(
+                wb.is_finite(),
+                "wet-bulb must remain finite at dry-bulb {t_db} C and pressure {p} Pa"
+            );
+            assert!(
+                saturation_pressure_pa(wb) < p,
+                "wet-bulb {wb} C must remain below boiling at {p} Pa; \
+                 saturation pressure is {}, inverted boiling point is {t_boil}, \
+                 its saturation pressure is {}",
+                saturation_pressure_pa(wb),
+                saturation_pressure_pa(t_boil)
+            );
+            let w_back = humidity_ratio_from_twb(t_db, wb, p);
+            assert!(
+                (w_back - 1.0).abs() <= 1e-6,
+                "wet-bulb round trip at dry-bulb {t_db} C and pressure {p} Pa: \
+                 expected humidity ratio 1.0, got {w_back}"
+            );
+        }
+    }
+
+    #[test]
+    fn wet_bulb_near_boiling_preserves_the_exact_root_tolerance() {
+        for p in [60_250.0, 61_750.0, 101_325.0] {
+            let t_boil =
+                saturation_temperature_from_ln_pressure(libm::log(p), f64::MIN_POSITIVE).unwrap();
+            let t_db = t_boil + 1.0;
+            let expected = t_boil - 0.25 * SOLVER_X_TOL_C;
+            let w = humidity_ratio_from_twb(t_db, expected, p);
+            let actual = wet_bulb_from_humidity_ratio(t_db, w, p);
+            assert!(
+                (actual - expected).abs() <= SOLVER_X_TOL_C,
+                "near-boiling inversion at {p} Pa: expected {expected}, got {actual}"
+            );
+        }
+    }
+
+    #[test]
+    fn wet_bulb_pins_the_triple_point_gap() {
+        // The liquid-wick equation jumps at the 0.01 C saturation branch
+        // boundary. A target inside that jump has no exact root, so the solve
+        // pins it to the triple point across dry-bulb and pressure boundaries.
+        for p in [60_000.0, 101_325.0, 110_000.0] {
+            for t_db in [
+                TRIPLE_POINT_C,
+                TRIPLE_POINT_C.next_up(),
+                0.02,
+                0.1,
+                1.0,
+                5.0,
+            ] {
+                let (w_ice, _) = wet_bulb_humidity_ratio_and_derivative(t_db, TRIPLE_POINT_C, p);
+                let (w_liquid, _) =
+                    wet_bulb_humidity_ratio_and_derivative(t_db, TRIPLE_POINT_C.next_up(), p);
+                let w_gap = 0.5 * (w_ice + w_liquid);
+                assert!(
+                    w_gap > MIN_HUMIDITY_RATIO,
+                    "fixture at dry-bulb {t_db} C and {p} Pa must exceed the humidity floor"
+                );
+                let wb = wet_bulb_from_humidity_ratio(t_db, w_gap, p);
+                assert_eq!(
+                    wb, TRIPLE_POINT_C,
+                    "target inside the triple-point gap at dry-bulb {t_db} C and {p} Pa"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wet_bulb_handles_the_minimum_humidity_plateau() {
+        let p = 101_325.0;
+        for t_db in [-100.0, -40.0, 0.0, 20.0, 40.0, 100.0, 105.0, 200.0] {
+            let at_floor = wet_bulb_from_humidity_ratio(t_db, MIN_HUMIDITY_RATIO, p);
+            let below_floor = wet_bulb_from_humidity_ratio(t_db, 0.0, p);
+            let negative = wet_bulb_from_humidity_ratio(t_db, -0.005, p);
+            assert_eq!(at_floor, below_floor, "dry-bulb {t_db} C");
+            assert_eq!(at_floor, negative, "dry-bulb {t_db} C");
+            assert!(at_floor.is_finite(), "dry-bulb {t_db} C");
+            assert!(at_floor <= t_db, "dry-bulb {t_db} C");
+            let w_back = humidity_ratio_from_twb(t_db, at_floor, p);
+            assert!(
+                (w_back - MIN_HUMIDITY_RATIO).abs() <= 1e-15,
+                "the plateau must round-trip at dry-bulb {t_db} C, got {w_back}"
+            );
+        }
+    }
+
+    #[test]
+    fn wet_bulb_is_finite_and_accurate_across_sparse_dry_cold_and_hot_humid_states() {
+        // Explicit dry-warm near-freezing state where naive safeguarded Newton
+        // previously stalled in ULP creep and returned NaN.
+        let explicit_cases = [
+            (9.4_f64, 1.455_061e-4_f64, 101_325.0_f64),
+            (-35.0, 2.0e-5, 70_000.0),
+            (55.0, 0.000_5, 110_000.0),
+            (55.0, 0.11, 101_325.0),
+        ];
+        for (t_db, w, p) in explicit_cases {
+            let t_wb = wet_bulb_from_humidity_ratio(t_db, w, p);
+            assert!(
+                t_wb.is_finite() && t_wb <= t_db,
+                "valid input ({t_db} C, w={w}, {p} Pa) produced invalid wet-bulb {t_wb}"
+            );
+            let w_back = humidity_ratio_from_twb(t_db, t_wb, p);
+            let expected_w = w.max(MIN_HUMIDITY_RATIO);
+            assert!(
+                (w_back - expected_w).abs() <= 1e-10 + 1e-8 * expected_w,
+                "round trip failed at ({t_db} C, w={w}, {p} Pa): expected {expected_w}, got {w_back}"
+            );
+        }
+
+        // Dense sweep across cold-dry, temperate, and hot-humid regimes to
+        // verify zero valid states exhaust the iteration budget or return NaN.
+        let rhs = [0.001, 0.005, 0.01, 0.02, 0.05, 0.2, 0.5, 0.85, 0.99, 1.0];
+        let pressures = [70_000.0, 85_000.0, 101_325.0, 105_000.0, 110_000.0];
+        for p in pressures {
+            for t_int in (-40..=60).step_by(2) {
+                let t_db = f64::from(t_int);
+                let p_sat = saturation_pressure_pa(t_db);
+                for rh in rhs {
+                    let p_v = rh * p_sat;
+                    let w = EPSILON * p_v / (p - p_v);
+                    let t_wb = wet_bulb_from_humidity_ratio(t_db, w, p);
+                    assert!(
+                        t_wb.is_finite() && t_wb <= t_db,
+                        "wet-bulb {t_wb} invalid at ({t_db} C, RH={rh}, {p} Pa)"
+                    );
+                    if rh < 1.0 {
+                        let w_back = humidity_ratio_from_twb(t_db, t_wb, p);
+                        let expected_w = w.max(MIN_HUMIDITY_RATIO);
+                        assert!(
+                            (w_back - expected_w).abs() <= 1e-10 + 1e-8 * expected_w,
+                            "round trip failed at ({t_db} C, RH={rh}, {p} Pa): expected {expected_w}, got {w_back}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

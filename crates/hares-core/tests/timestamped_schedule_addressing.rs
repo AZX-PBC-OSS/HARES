@@ -442,7 +442,7 @@ fn uncovered_explicit_schedule_surfaces_the_warning_in_every_channel() {
     let blueprint = DwellingBlueprint::from_config(config).expect("the blueprint builds");
     let subscriber = WarningCapture::new("the schedule covers");
     {
-        let guard = tracing::subscriber::set_default(subscriber.clone());
+        let guard = subscriber.install();
         let model = blueprint.validate().expect("the blueprint validates");
         drop(model);
         drop(guard);

@@ -2501,7 +2501,7 @@ mod tests {
         // A DEBUG subscriber enables the gate: the pass records the current
         // committed zone temperature and emits the lag event.
         let subscriber = WarningCapture::new("lag observable");
-        let guard = tracing::subscriber::set_default(subscriber.clone());
+        let guard = subscriber.install();
         solver.apply_interior_longwave_inputs(&mut u, &changed);
         drop(guard);
         assert_eq!(
