@@ -347,6 +347,31 @@ pub trait Equipment: Send + Sync {
     /// shared grid state. The default is a no-op: equipment that does not
     /// model the service ignores it.
     fn set_electrical_service(&mut self, _service: ElectricalService) {}
+
+    /// Idempotent pre-solver preparation for the current timestep.
+    ///
+    /// Called once before thermal solver input preparation and actor execution
+    /// for `ExecutionStage::Thermal` equipment. Implementations resolve
+    /// current-step schedule setpoints and populate any solver target or dynamic
+    /// end-use routing needed prior to actor dispatch, without committing
+    /// thermostat mode transitions, cycle timestamps, deadband counters/warnings,
+    /// ER lockout clocks, speed staging history, or humidistat latches.
+    ///
+    /// The default delegates to [`Self::update_control`] to preserve existing
+    /// behaviour for non-HVAC thermal equipment and custom implementations.
+    fn prepare_control(&mut self, env: &EnvironmentState) {
+        let _ = self.update_control(env);
+    }
+
+    /// The single authoritative control transition per timestep.
+    ///
+    /// For `ExecutionStage::Thermal` equipment the dwelling calls this once in
+    /// Step 2a, after control dispatch, so the step's control signals take
+    /// effect on the current timestep; [`Self::prepare_control`] (Step 1c) is
+    /// the non-committing preparation pass that precedes it. Non-thermal
+    /// equipment calls this pre-step. A direct caller that invokes
+    /// `update_control` without `prepare_control` retains exact single-call
+    /// semantics.
     fn update_control(&mut self, env: &EnvironmentState) -> OperatingMode;
     fn step(
         &mut self,
@@ -1102,6 +1127,7 @@ mod tests {
         electrical_service: Option<ElectricalService>,
         pv_orientations: Vec<crate::pv::PvOrientation>,
         pv_roof_attachments: Vec<(u32, f64)>,
+        prepare_control_calls: usize,
     }
 
     impl MockEquipment {
@@ -1129,6 +1155,7 @@ mod tests {
                 electrical_service: None,
                 pv_orientations: Vec::new(),
                 pv_roof_attachments: Vec::new(),
+                prepare_control_calls: 0,
             }
         }
     }
@@ -1165,6 +1192,10 @@ mod tests {
 
         fn set_electrical_service(&mut self, service: ElectricalService) {
             self.electrical_service = Some(service);
+        }
+
+        fn prepare_control(&mut self, _env: &EnvironmentState) {
+            self.prepare_control_calls += 1;
         }
 
         fn update_control(&mut self, _env: &EnvironmentState) -> OperatingMode {
@@ -1362,6 +1393,20 @@ mod tests {
             wrapper.pv_roof_attachments(),
             expected_attachments,
             "pv_roof_attachments through the wrapper must reach the inner equipment"
+        );
+    }
+
+    #[test]
+    fn delegate_equipment_forwards_prepare_control_to_inner() {
+        let mut wrapper = WrappedMock {
+            inner: MockEquipment::new(ControlCapabilities::empty()),
+        };
+
+        wrapper.prepare_control(&sample_env());
+
+        assert_eq!(
+            wrapper.inner.prepare_control_calls, 1,
+            "prepare_control through the wrapper must reach the inner equipment"
         );
     }
 

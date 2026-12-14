@@ -787,7 +787,46 @@ impl HvacEquipment {
         self.control_error.take()
     }
 
+    /// Whether a preparation pass recorded an error the following step must
+    /// fail closed on.
+    pub fn has_control_error(&self) -> bool {
+        self.control_error.is_some()
+    }
+
+    /// Drops the transient schedule-resolution marker so a Step 1c
+    /// preparation never leaks into step `k+1`.
+    ///
+    /// Never clears `self.control_error`: an early-exit `update_control`
+    /// branch keeps the recorded error for `step()` to take and fail on.
+    pub fn clear_control_preparation(&mut self) {
+        self.thermostat_fsm.clear_control_preparation();
+    }
+
+    /// Resolves the current-step schedule setpoints at most once, the
+    /// preparation half of the single-commit control split.
+    ///
+    /// # Errors
+    ///
+    /// The first failing schedule source's error, unchanged.
+    pub fn prepare_schedule_setpoints(&mut self, env: &EnvironmentState) -> crate::Result<()> {
+        self.thermostat_fsm.ensure_profile_setpoints(env)
+    }
+
+    /// The thermostat mode the committing pass would land on this step,
+    /// resolved without committing it.
+    ///
+    /// # Errors
+    ///
+    /// A schedule source read failure, or a zone this unit's environment does
+    /// not carry.
+    pub fn preview_mode(&mut self, env: &EnvironmentState) -> crate::Result<ThermostatMode> {
+        let zone = self.config.served_zone()?;
+        let zone_temp = lookup_zone_temp(env, zone)?;
+        self.thermostat_fsm.preview_mode_at(env, zone_temp)
+    }
+
     pub fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
+        self.thermostat_fsm.clear_control_preparation();
         self.config.name.clone_from(&config.name);
         self.config.zone_id = Some(resolve_served_zone(config, self.config.zone_id)?);
         self.update_zone_heat_fractions()?;
@@ -4361,6 +4400,54 @@ mod tests {
             (l - 0.0).abs() < 1e-9,
             "shr=1.5 clamped to 1.0 → latent=0; got {l}"
         );
+    }
+
+    #[test]
+    fn preview_mode_uses_the_served_zone_without_committing_mode() {
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::GasFurnace, ZoneId(1));
+        let env = env(19.0, 60, 0);
+
+        let preview = hvac.preview_mode(&env).expect("preview resolves");
+
+        assert_eq!(preview, ThermostatMode::Heating);
+        assert_eq!(hvac.thermostat_fsm.mode, ThermostatMode::Deadband);
+        assert_eq!(
+            hvac.update_mode(&env).expect("commit resolves"),
+            ThermostatMode::Heating
+        );
+    }
+
+    #[test]
+    fn clearing_preparation_preserves_the_recorded_control_error() {
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::GasFurnace, ZoneId(1));
+        hvac.thermostat_fsm.heating_setpoint_source = Some(ScheduleSource::Shared {
+            data: std::sync::Arc::from(vec![21.0, 21.5]),
+            cursor: 0,
+            boundary: BoundaryPolicy::Clamp,
+        });
+        let env = env(19.0, 60, 0);
+        hvac.prepare_schedule_setpoints(&env)
+            .expect("the first preparation resolves");
+        hvac.record_control_error(HaresError::Equipment("schedule failed".to_string()));
+
+        hvac.clear_control_preparation();
+
+        assert!(
+            hvac.has_control_error(),
+            "clearing transient preparation must retain the error for step()"
+        );
+        hvac.prepare_schedule_setpoints(&env)
+            .expect("clearing preparation forces a fresh read");
+        let Some(ScheduleSource::Shared { cursor, .. }) =
+            hvac.thermostat_fsm.heating_setpoint_source.as_ref()
+        else {
+            panic!("the shared source remains installed");
+        };
+        assert_eq!(*cursor, 2);
+        assert!(matches!(
+            hvac.take_control_error(),
+            Some(HaresError::Equipment(message)) if message == "schedule failed"
+        ));
     }
 
     #[test]

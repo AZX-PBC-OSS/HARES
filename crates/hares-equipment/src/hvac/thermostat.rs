@@ -386,6 +386,24 @@ pub(super) fn is_cycle_change_allowed(
     elapsed_ms as f64 / 1000.0 >= thermostat.min_cycle_time_s
 }
 
+/// The pure result of [`ThermostatFsm::evaluate_mode_at`].
+struct ModeEvaluation {
+    /// The mode a commit would land on after the cycle and on/off gates.
+    next_mode: ThermostatMode,
+    /// The hysteresis candidate before the on/off gate, for the debug log.
+    proposed_mode: ThermostatMode,
+    /// True when the collapsed-band branch was taken.
+    deadband_collision: bool,
+    /// True when `min_cycle_time_s` blocked the evaluation.
+    cycle_blocked: bool,
+    /// True when the minimum on/off time blocked the candidate transition.
+    transition_blocked: bool,
+    offset: f64,
+    hysteresis_c: f64,
+    heat_turn_on: f64,
+    cool_turn_on: f64,
+}
+
 /// Thermostat finite-state machine owning the 11 fields and 5 methods that
 /// were previously duplicated between [`HvacEquipment`](super::HvacEquipment)
 /// and [`IdealHvac`](super::ideal_hvac::IdealHvac).
@@ -405,6 +423,15 @@ pub struct ThermostatFsm {
     pub runtime_setpoints: Option<RuntimeSetpointOverride>,
     pub heating_setpoint_source: Option<ScheduleSource>,
     pub cooling_setpoint_source: Option<ScheduleSource>,
+    /// The monotonic instant `schedule_setpoints` was last resolved at.
+    ///
+    /// Transient preparation state, never checkpointed: `prepare_control`
+    /// resolves the pair once per timestep and parks the instant here so the
+    /// committing `update_mode_at` at the same step consumes it instead of
+    /// reading the sources twice. Keyed on `env.current_time` (the monotonic
+    /// fixed-offset instant), never `env.civil_time()`, which repeats an hour
+    /// across a fall-back transition.
+    profile_setpoints_resolved_at: Option<DateTime<FixedOffset>>,
     /// Minimum time (s) compressor must remain On before an Off transition is
     /// allowed. Prevents short-cycle wear. 0.0 = disabled (default).
     pub min_on_time_s: f64,
@@ -445,6 +472,7 @@ impl ThermostatFsm {
     /// and cursors: the warm-up boundary's call, so production reads them
     /// from the construction position, whatever the warm-up drew.
     pub fn reset_schedule_sources(&mut self) {
+        self.profile_setpoints_resolved_at = None;
         if let Some(source) = self.heating_setpoint_source.as_mut() {
             source.reset();
         }
@@ -506,6 +534,7 @@ impl ThermostatFsm {
             runtime_setpoints: None,
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            profile_setpoints_resolved_at: None,
             min_on_time_s: 0.0,
             min_off_time_s: 0.0,
             setpoint_violation_count: 0,
@@ -738,6 +767,55 @@ impl ThermostatFsm {
         std::mem::take(&mut self.cross_tier_deadband_events)
     }
 
+    /// Drops the transient schedule-resolution marker without touching the
+    /// resolved `schedule_setpoints` themselves.
+    ///
+    /// Owners call this on every early-exit branch of a committing
+    /// `update_control` so a Step 1c preparation marker never leaks into step
+    /// `k+1`.
+    pub fn clear_control_preparation(&mut self) {
+        self.profile_setpoints_resolved_at = None;
+    }
+
+    /// Resolves `schedule_setpoints` at most once per timestep.
+    ///
+    /// Idempotent across repeated `prepare_control` calls at the same
+    /// `env.current_time`: the second call returns `Ok(())` without reading
+    /// the sources again. The marker is set only after the whole pair
+    /// resolves, so a partial failure (the heating source succeeds and the
+    /// cooling source errors) leaves it unset and the committing step re-reads
+    /// rather than treating preparation as complete.
+    ///
+    /// # Errors
+    ///
+    /// The first failing schedule source's error, unchanged.
+    pub fn ensure_profile_setpoints(&mut self, env: &EnvironmentState) -> crate::Result<()> {
+        if self.profile_setpoints_resolved_at == Some(env.current_time) {
+            return Ok(());
+        }
+        self.resolve_profile_setpoints(env)?;
+        self.profile_setpoints_resolved_at = Some(env.current_time);
+        Ok(())
+    }
+
+    /// Consumes a matching preparation marker or resolves `schedule_setpoints`
+    /// now.
+    ///
+    /// When [`Self::ensure_profile_setpoints`] already resolved the schedule
+    /// pair at this `env.current_time`, the marker is cleared and the prepared
+    /// setpoints are reused without advancing stateful schedule sources again.
+    /// Otherwise any stale marker is cleared and the sources are read now.
+    pub(crate) fn consume_or_resolve_profile_setpoints(
+        &mut self,
+        env: &EnvironmentState,
+    ) -> crate::Result<()> {
+        let already_resolved = self.profile_setpoints_resolved_at.take() == Some(env.current_time);
+        if !already_resolved {
+            self.resolve_profile_setpoints(env)?;
+        }
+        Ok(())
+    }
+
     /// Resolve the current setpoint from config-owned schedule data and inject
     /// as `schedule_setpoints`. Priority:
     ///   1. Per-timestep schedule array (from CSV column)
@@ -836,6 +914,14 @@ impl ThermostatFsm {
 
     /// [`Self::update_mode`] at a zone temperature the caller already read.
     ///
+    /// Consumes the preparation marker unconditionally on entry: when
+    /// [`Self::ensure_profile_setpoints`] already resolved the schedule pair at
+    /// this `env.current_time` the resolved setpoints are reused, otherwise the
+    /// sources are read here. Consuming rather than leaving the marker sticky
+    /// keeps a direct caller that invokes this method twice at a constant
+    /// timestamp advancing `Shared` / `Stochastic` sources exactly as it did
+    /// before the preparation split.
+    ///
     /// A setpoint source whose read fails is an error; the caller names the
     /// equipment that owns the source.
     pub fn update_mode_at(
@@ -843,7 +929,7 @@ impl ThermostatFsm {
         env: &EnvironmentState,
         zone_temp: f64,
     ) -> crate::Result<ThermostatMode> {
-        self.resolve_profile_setpoints(env)?;
+        self.consume_or_resolve_profile_setpoints(env)?;
         self.update_mode_at_current_schedule(env, zone_temp)
     }
 
@@ -866,7 +952,9 @@ impl ThermostatFsm {
             "update_mode: evaluating mode transition"
         );
 
-        if !is_cycle_change_allowed(&self.thermostat, self.last_mode_switch_at, env.current_time) {
+        let eval = self.evaluate_mode_at(env.current_time, zone_temp, &setpoints);
+
+        if eval.cycle_blocked {
             tracing::debug!(
                 elapsed_s = self
                     .last_mode_switch_at
@@ -878,125 +966,38 @@ impl ThermostatFsm {
             return Ok(self.mode);
         }
 
-        let hysteresis = self.thermostat.hysteresis_c;
-        let offset = self.thermostat.deadband_offset.clamp(0.0, 1.0);
-        let cutout = self.thermostat.cutout_ratio;
-        let heat_turn_on = setpoints.heating_c - hysteresis * (1.0 - offset);
-        let cool_turn_on = setpoints.cooling_c + hysteresis * (1.0 - offset);
-        let next_mode = if offset > 0.0 {
-            match self.mode {
-                ThermostatMode::Heating => {
-                    let turn_off = setpoints.heating_c + hysteresis * offset;
-                    if zone_temp > turn_off {
-                        ThermostatMode::Deadband
-                    } else {
-                        ThermostatMode::Heating
-                    }
-                }
-                ThermostatMode::Cooling => {
-                    let turn_off = setpoints.cooling_c - hysteresis * offset;
-                    if zone_temp < turn_off {
-                        ThermostatMode::Deadband
-                    } else {
-                        ThermostatMode::Cooling
-                    }
-                }
-                ThermostatMode::Deadband => {
-                    if heat_turn_on >= cool_turn_on {
-                        #[cfg(feature = "observe")]
-                        {
-                            self.deadband_collision_count =
-                                self.deadband_collision_count.saturating_add(1);
-                        }
-                        // Warn once per run: a zero-width band (the ASHRAE
-                        // 140 cases' declared "20,20" clamp) sits in this
-                        // branch every step by construction, the ideal
-                        // delivery resolves the shared bound by the solve's
-                        // sign, and a per-step warn would flood the run log.
-                        if !self.deadband_collision_warned {
-                            self.deadband_collision_warned = true;
-                            tracing::warn!(
-                                heat_turn_on,
-                                cool_turn_on,
-                                zone_temp,
-                                "deadband collision: heat_turn_on >= cool_turn_on; returning Deadband as safe default"
-                            );
-                        }
-                        ThermostatMode::Deadband
-                    } else {
-                        if zone_temp < heat_turn_on {
-                            ThermostatMode::Heating
-                        } else if zone_temp > cool_turn_on {
-                            ThermostatMode::Cooling
-                        } else {
-                            ThermostatMode::Deadband
-                        }
-                    }
-                }
+        if eval.deadband_collision {
+            #[cfg(feature = "observe")]
+            {
+                self.deadband_collision_count = self.deadband_collision_count.saturating_add(1);
             }
-        } else {
-            match self.mode {
-                ThermostatMode::Heating => {
-                    if zone_temp > setpoints.heating_c + hysteresis * cutout {
-                        ThermostatMode::Deadband
-                    } else {
-                        ThermostatMode::Heating
-                    }
-                }
-                ThermostatMode::Cooling => {
-                    if zone_temp < setpoints.cooling_c - hysteresis * cutout {
-                        ThermostatMode::Deadband
-                    } else {
-                        ThermostatMode::Cooling
-                    }
-                }
-                ThermostatMode::Deadband => {
-                    if heat_turn_on >= cool_turn_on {
-                        #[cfg(feature = "observe")]
-                        {
-                            self.deadband_collision_count =
-                                self.deadband_collision_count.saturating_add(1);
-                        }
-                        // Warn once per run: a zero-width band (the ASHRAE
-                        // 140 cases' declared "20,20" clamp) sits in this
-                        // branch every step by construction, the ideal
-                        // delivery resolves the shared bound by the solve's
-                        // sign, and a per-step warn would flood the run log.
-                        if !self.deadband_collision_warned {
-                            self.deadband_collision_warned = true;
-                            tracing::warn!(
-                                heat_turn_on,
-                                cool_turn_on,
-                                zone_temp,
-                                "deadband collision: heat_turn_on >= cool_turn_on; returning Deadband as safe default"
-                            );
-                        }
-                        ThermostatMode::Deadband
-                    } else {
-                        if zone_temp < heat_turn_on {
-                            ThermostatMode::Heating
-                        } else if zone_temp > cool_turn_on {
-                            ThermostatMode::Cooling
-                        } else {
-                            ThermostatMode::Deadband
-                        }
-                    }
-                }
+            // Warn once per run: a zero-width band (the ASHRAE 140 cases'
+            // declared "20,20" clamp) sits in this branch every step by
+            // construction, the ideal delivery resolves the shared bound by
+            // the solve's sign, and a per-step warn would flood the run log.
+            if !self.deadband_collision_warned {
+                self.deadband_collision_warned = true;
+                tracing::warn!(
+                    heat_turn_on = eval.heat_turn_on,
+                    cool_turn_on = eval.cool_turn_on,
+                    zone_temp,
+                    "deadband collision: heat_turn_on >= cool_turn_on; returning Deadband as safe default"
+                );
             }
-        };
+        }
 
         tracing::debug!(
             current_mode = ?self.mode,
-            next_mode = ?next_mode,
-            offset,
-            hysteresis_c = hysteresis,
+            next_mode = ?eval.proposed_mode,
+            offset = eval.offset,
+            hysteresis_c = eval.hysteresis_c,
             "update_mode: computed next_mode"
         );
 
-        if !self.can_transition_mode(next_mode, env.current_time) {
+        if eval.transition_blocked {
             tracing::debug!(
                 current_mode = ?self.mode,
-                proposed_mode = ?next_mode,
+                proposed_mode = ?eval.proposed_mode,
                 elapsed_s = self
                     .mode_start_at
                     .map(|t| (env.current_time - t).num_milliseconds().max(0) as f64 / 1000.0)
@@ -1008,8 +1009,145 @@ impl ThermostatFsm {
             return Ok(self.mode);
         }
 
-        self.set_mode(next_mode, env.current_time);
+        self.set_mode(eval.next_mode, env.current_time);
         Ok(self.mode)
+    }
+
+    /// The pure hysteresis and gate evaluation behind [`Self::update_mode_at`].
+    ///
+    /// Reads only `&self` and the caller-resolved setpoints: no state is
+    /// committed, no counter advanced, and no warning emitted, so
+    /// [`Self::preview_mode_at`] shares the exact decision the committing pass
+    /// will take. `next_mode` is the mode the commit would land on after the
+    /// minimum-cycle and minimum on/off gates; `proposed_mode` is the
+    /// hysteresis candidate before the on/off gate; `deadband_collision`
+    /// reports the collapsed-band branch (the caller owns its counter and
+    /// warn-once).
+    fn evaluate_mode_at(
+        &self,
+        now: DateTime<FixedOffset>,
+        zone_temp: f64,
+        setpoints: &ThermalSetpoints,
+    ) -> ModeEvaluation {
+        let hysteresis_c = self.thermostat.hysteresis_c;
+        let offset = self.thermostat.deadband_offset.clamp(0.0, 1.0);
+        let cutout = self.thermostat.cutout_ratio;
+        let heat_turn_on = setpoints.heating_c - hysteresis_c * (1.0 - offset);
+        let cool_turn_on = setpoints.cooling_c + hysteresis_c * (1.0 - offset);
+
+        if !is_cycle_change_allowed(&self.thermostat, self.last_mode_switch_at, now) {
+            return ModeEvaluation {
+                next_mode: self.mode,
+                proposed_mode: self.mode,
+                deadband_collision: false,
+                cycle_blocked: true,
+                transition_blocked: false,
+                offset,
+                hysteresis_c,
+                heat_turn_on,
+                cool_turn_on,
+            };
+        }
+
+        let (proposed_mode, deadband_collision) = if offset > 0.0 {
+            match self.mode {
+                ThermostatMode::Heating => {
+                    if zone_temp > setpoints.heating_c + hysteresis_c * offset {
+                        (ThermostatMode::Deadband, false)
+                    } else {
+                        (ThermostatMode::Heating, false)
+                    }
+                }
+                ThermostatMode::Cooling => {
+                    if zone_temp < setpoints.cooling_c - hysteresis_c * offset {
+                        (ThermostatMode::Deadband, false)
+                    } else {
+                        (ThermostatMode::Cooling, false)
+                    }
+                }
+                ThermostatMode::Deadband => {
+                    if heat_turn_on >= cool_turn_on {
+                        (ThermostatMode::Deadband, true)
+                    } else if zone_temp < heat_turn_on {
+                        (ThermostatMode::Heating, false)
+                    } else if zone_temp > cool_turn_on {
+                        (ThermostatMode::Cooling, false)
+                    } else {
+                        (ThermostatMode::Deadband, false)
+                    }
+                }
+            }
+        } else {
+            match self.mode {
+                ThermostatMode::Heating => {
+                    if zone_temp > setpoints.heating_c + hysteresis_c * cutout {
+                        (ThermostatMode::Deadband, false)
+                    } else {
+                        (ThermostatMode::Heating, false)
+                    }
+                }
+                ThermostatMode::Cooling => {
+                    if zone_temp < setpoints.cooling_c - hysteresis_c * cutout {
+                        (ThermostatMode::Deadband, false)
+                    } else {
+                        (ThermostatMode::Cooling, false)
+                    }
+                }
+                ThermostatMode::Deadband => {
+                    if heat_turn_on >= cool_turn_on {
+                        (ThermostatMode::Deadband, true)
+                    } else if zone_temp < heat_turn_on {
+                        (ThermostatMode::Heating, false)
+                    } else if zone_temp > cool_turn_on {
+                        (ThermostatMode::Cooling, false)
+                    } else {
+                        (ThermostatMode::Deadband, false)
+                    }
+                }
+            }
+        };
+
+        let transition_blocked = !self.can_transition_mode(proposed_mode, now);
+        ModeEvaluation {
+            next_mode: if transition_blocked {
+                self.mode
+            } else {
+                proposed_mode
+            },
+            proposed_mode,
+            deadband_collision,
+            cycle_blocked: false,
+            transition_blocked,
+            offset,
+            hysteresis_c,
+            heat_turn_on,
+            cool_turn_on,
+        }
+    }
+
+    /// The mode [`Self::update_mode_at`] would commit this step, without
+    /// committing it.
+    ///
+    /// Resolves the schedule pair at most once (through
+    /// [`Self::ensure_profile_setpoints`]) and evaluates the shared pure
+    /// decision. Never mutates `mode`, `mode_start_at`, `last_mode_switch_at`,
+    /// the deadband counters, or the parked cross-tier warning, and emits no
+    /// warnings: Step 1c uses it to publish the solver's ideal target and the
+    /// dynamic end-use route before the committing Step 2a pass.
+    ///
+    /// # Errors
+    ///
+    /// The first failing schedule source's error, unchanged.
+    pub fn preview_mode_at(
+        &mut self,
+        env: &EnvironmentState,
+        zone_temp: f64,
+    ) -> crate::Result<ThermostatMode> {
+        self.ensure_profile_setpoints(env)?;
+        let setpoints = self.effective_setpoints();
+        Ok(self
+            .evaluate_mode_at(env.current_time, zone_temp, &setpoints)
+            .next_mode)
     }
 
     /// Apply `ThermalSetpoint` and `ThermalSetpointDelta` control signals.
@@ -1122,6 +1260,8 @@ impl ThermostatFsm {
 #[cfg(test)]
 pub(super) mod tests {
     use chrono::{Duration as ChronoDuration, FixedOffset, TimeZone};
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
 
     use super::*;
     use hares_types::{GridState, WeatherState, ZoneState};
@@ -1903,6 +2043,266 @@ pub(super) mod tests {
         assert_eq!(
             DrSetpoint::on_effective_tier(ThermostatAxis::Cooling, 0.0),
             DrSetpoint::Inactive
+        );
+    }
+
+    /// The reads a stateful source has drawn, so a test can prove the schedule
+    /// pair resolves once per preparation rather than once per read.
+    fn source_read_count(source: &ScheduleSource) -> u64 {
+        match source {
+            ScheduleSource::Shared { cursor, .. } => *cursor as u64,
+            ScheduleSource::Stochastic { draw_count, .. } => *draw_count,
+            ScheduleSource::TimeWindows { rng_state, .. } => rng_state
+                .as_ref()
+                .map(|state| state.draw_count)
+                .unwrap_or(0),
+            // `ScheduleSource` is `#[non_exhaustive]`: a source shape added
+            // upstream draws no stateful read this helper counts.
+            _ => 0,
+        }
+    }
+
+    fn shared_setpoint_source(value: f64) -> ScheduleSource {
+        ScheduleSource::Shared {
+            data: std::sync::Arc::from(vec![value, value + 0.5, value + 1.0, value + 1.5]),
+            cursor: 0,
+            boundary: hares_types::BoundaryPolicy::Clamp,
+        }
+    }
+
+    fn stochastic_setpoint_source(mean: f64) -> ScheduleSource {
+        ScheduleSource::Stochastic {
+            kind: hares_types::DistributionKind::Gaussian { mean, std_dev: 0.1 },
+            seed: [7_u8; 32],
+            draw_count: 0,
+            rng: ChaCha8Rng::from_seed([7_u8; 32]),
+            clamp_min: None,
+            clamp_max: None,
+        }
+    }
+
+    fn noisy_time_windows_setpoint_source(value: f64) -> ScheduleSource {
+        ScheduleSource::noisy_time_windows(
+            vec![hares_types::TimeWindow::with_noise(
+                hares_types::DayFilter::Any,
+                0,
+                1440,
+                value,
+                hares_types::DistributionKind::Gaussian {
+                    mean: 0.0,
+                    std_dev: 0.1,
+                },
+                None,
+                None,
+            )],
+            None,
+            [3_u8; 32],
+        )
+    }
+
+    /// A prepared schedule source is read once for the pair preview and commit
+    /// share at one timestamp, and again only when the committing pass runs
+    /// without an intervening preparation (the consume-on-commit contract).
+    #[test]
+    fn prepared_sources_are_read_once_across_preview_and_commit() {
+        let cases = [
+            (
+                "Shared",
+                shared_setpoint_source(21.0),
+                shared_setpoint_source(24.0),
+            ),
+            (
+                "Stochastic",
+                stochastic_setpoint_source(21.0),
+                stochastic_setpoint_source(24.0),
+            ),
+            (
+                "noisy TimeWindows",
+                noisy_time_windows_setpoint_source(21.0),
+                noisy_time_windows_setpoint_source(24.0),
+            ),
+        ];
+        for (name, heating_source, cooling_source) in cases {
+            let mut fsm = fsm_20_24();
+            fsm.heating_setpoint_source = Some(heating_source);
+            fsm.cooling_setpoint_source = Some(cooling_source);
+            let env = env_with_zone_temp(19.0);
+
+            let preview = fsm.preview_mode_at(&env, 19.0).expect("preview resolves");
+            assert_eq!(preview, ThermostatMode::Heating, "{name}");
+            assert_eq!(
+                source_read_count(fsm.heating_setpoint_source.as_ref().expect("source")),
+                1,
+                "{name}: the preview resolves the heating schedule once"
+            );
+            assert_eq!(
+                source_read_count(fsm.cooling_setpoint_source.as_ref().expect("source")),
+                1,
+                "{name}: the preview resolves the cooling schedule once"
+            );
+
+            let committed = fsm.update_mode_at(&env, 19.0).expect("commit resolves");
+            assert_eq!(committed, ThermostatMode::Heating, "{name}");
+            assert_eq!(
+                source_read_count(fsm.heating_setpoint_source.as_ref().expect("source")),
+                1,
+                "{name}: the commit reuses the prepared heating schedule"
+            );
+            assert_eq!(
+                source_read_count(fsm.cooling_setpoint_source.as_ref().expect("source")),
+                1,
+                "{name}: the commit reuses the prepared cooling schedule"
+            );
+
+            fsm.update_mode_at(&env, 19.0)
+                .expect("a second direct commit resolves");
+            assert_eq!(
+                source_read_count(fsm.heating_setpoint_source.as_ref().expect("source")),
+                2,
+                "{name}: consuming the marker re-reads heating on the next direct commit"
+            );
+            assert_eq!(
+                source_read_count(fsm.cooling_setpoint_source.as_ref().expect("source")),
+                2,
+                "{name}: consuming the marker re-reads cooling on the next direct commit"
+            );
+        }
+    }
+
+    #[test]
+    fn preparation_rereads_when_monotonic_time_advances_through_repeated_civil_time() {
+        let mut fsm = fsm_20_24();
+        fsm.heating_setpoint_source = Some(shared_setpoint_source(21.0));
+        let mut env = env_with_zone_temp(19.0);
+        env.current_time = FixedOffset::east_opt(0)
+            .expect("UTC offset")
+            .with_ymd_and_hms(2026, 11, 1, 1, 30, 0)
+            .single()
+            .expect("valid");
+        env.dst_offset_secs = 3600;
+        let repeated_civil_time = env.civil_time().naive_local();
+
+        fsm.ensure_profile_setpoints(&env)
+            .expect("the first preparation resolves");
+        env.current_time += ChronoDuration::hours(1);
+        env.dst_offset_secs = 0;
+        assert_eq!(env.civil_time().naive_local(), repeated_civil_time);
+
+        fsm.ensure_profile_setpoints(&env)
+            .expect("a new monotonic instant prepares again");
+
+        assert_eq!(
+            source_read_count(fsm.heating_setpoint_source.as_ref().expect("source")),
+            2,
+            "the repeated civil hour must not suppress the next monotonic step's read"
+        );
+    }
+
+    /// The preview shares the pure decision the commit takes and leaves every
+    /// committed field and warning latch untouched.
+    #[test]
+    fn preview_matches_the_pure_evaluation_without_committing_state() {
+        let mut fsm = ThermostatFsm::new(ThermalSetpoints {
+            heating_c: 25.0,
+            cooling_c: 21.0,
+        });
+        fsm.thermostat = ThermostatConfig::default();
+        fsm.cross_tier_deadband_events = 3;
+        let env = env_with_zone_temp(23.0);
+
+        let before = fsm.clone();
+        let setpoints = fsm.effective_setpoints();
+        let evaluated = fsm.evaluate_mode_at(env.current_time, 23.0, &setpoints);
+        let preview = fsm.preview_mode_at(&env, 23.0).expect("preview resolves");
+
+        assert_eq!(preview, evaluated.next_mode);
+        assert_eq!(preview, ThermostatMode::Deadband);
+        assert_eq!(fsm.mode, before.mode);
+        assert_eq!(fsm.mode_start_at, before.mode_start_at);
+        assert_eq!(fsm.last_mode_switch_at, before.last_mode_switch_at);
+        assert_eq!(
+            fsm.cross_tier_deadband_events,
+            before.cross_tier_deadband_events
+        );
+        assert_eq!(fsm.cross_tier_warned, before.cross_tier_warned);
+        assert_eq!(
+            fsm.pending_cross_tier_warning,
+            before.pending_cross_tier_warning
+        );
+        assert_eq!(
+            fsm.deadband_collision_warned,
+            before.deadband_collision_warned
+        );
+        #[cfg(feature = "observe")]
+        assert_eq!(
+            fsm.deadband_collision_count,
+            before.deadband_collision_count
+        );
+    }
+
+    /// A pair whose heating source succeeds and cooling source fails is not
+    /// preparation: the marker stays unset and the committing pass re-reads.
+    #[test]
+    fn a_partial_schedule_failure_leaves_preparation_incomplete() {
+        let mut fsm = fsm_20_24();
+        fsm.heating_setpoint_source = Some(ScheduleSource::Constant(21.0));
+        fsm.cooling_setpoint_source = Some(ScheduleSource::Shared {
+            data: std::sync::Arc::from(Vec::<f64>::new()),
+            cursor: 0,
+            boundary: hares_types::BoundaryPolicy::Clamp,
+        });
+        let env = env_with_zone_temp(19.0);
+
+        fsm.ensure_profile_setpoints(&env)
+            .expect_err("the cooling source fails after the heating source succeeds");
+        assert!(
+            fsm.profile_setpoints_resolved_at.is_none(),
+            "a partial pair is not preparation"
+        );
+
+        fsm.update_mode_at(&env, 19.0)
+            .expect_err("the committing pass re-reads rather than trusting the failed pair");
+    }
+
+    /// Repeated preparation at one timestamp is idempotent, and both the
+    /// explicit clear and the schedule-source reset drop the marker.
+    #[test]
+    fn repeated_preparation_is_idempotent_and_clearable() {
+        let mut fsm = fsm_20_24();
+        fsm.heating_setpoint_source = Some(shared_setpoint_source(21.0));
+        let env = env_with_zone_temp(19.0);
+
+        fsm.ensure_profile_setpoints(&env)
+            .expect("the first preparation resolves");
+        assert_eq!(
+            source_read_count(fsm.heating_setpoint_source.as_ref().expect("source")),
+            1
+        );
+        assert_eq!(fsm.profile_setpoints_resolved_at, Some(env.current_time));
+
+        fsm.ensure_profile_setpoints(&env)
+            .expect("the repeated preparation is idempotent");
+        assert_eq!(
+            source_read_count(fsm.heating_setpoint_source.as_ref().expect("source")),
+            1,
+            "the same timestamp is not re-read"
+        );
+
+        fsm.clear_control_preparation();
+        assert!(fsm.profile_setpoints_resolved_at.is_none());
+        fsm.ensure_profile_setpoints(&env)
+            .expect("clearing forces a fresh resolution");
+        assert_eq!(
+            source_read_count(fsm.heating_setpoint_source.as_ref().expect("source")),
+            2
+        );
+
+        fsm.reset_schedule_sources();
+        assert!(fsm.profile_setpoints_resolved_at.is_none());
+        assert_eq!(
+            source_read_count(fsm.heating_setpoint_source.as_ref().expect("source")),
+            0,
+            "the reset rewinds the source and drops the marker"
         );
     }
 }

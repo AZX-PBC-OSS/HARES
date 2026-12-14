@@ -685,7 +685,7 @@ impl StepPipeline {
         Ok(())
     }
     /// The scheduled actor decisions: the occupancy gains' deposit, the
-    /// thermal equipment's pre-actor `update_control`, the thermal
+    /// thermal equipment's pre-actor `prepare_control`, the thermal
     /// solver's input preparation, and the scheduler plan's phase-ordered
     /// execution (the solver-feedback entry, then every actor's decide
     /// behind its interest filter).
@@ -698,11 +698,14 @@ impl StepPipeline {
 
         d.step_failed.fill(false);
 
-        // Step 1c: thermal equipment update_control() to determine mode and ideal targets.
-        // Must run BEFORE solver feedback actor collects targets.
+        // Step 1c: thermal equipment prepare_control() resolves the current-step
+        // schedule setpoints and ideal targets for the solver and actors. It is
+        // the non-committing pass; the sole committing update_control() runs in
+        // Step 2a after control dispatch. Must run BEFORE solver feedback actor
+        // collects targets.
         for &idx in &d.roster.equipment_execution_order {
             if d.equipment[idx].descriptor().stage == ExecutionStage::Thermal {
-                d.equipment[idx].update_control(&d.latest_env);
+                d.equipment[idx].prepare_control(&d.latest_env);
             }
         }
 
