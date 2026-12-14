@@ -103,3 +103,26 @@ fn hpxml_pv_capacity_enters_in_watts() {
     nameplates.sort_by(|a, b| a.cmp(b).then(std::cmp::Ordering::Equal));
     assert_eq!(nameplates, vec![1500.0f64.to_bits(), 4000.0f64.to_bits()]);
 }
+
+/// The removed-key walk runs on the instance layer too: `PV #2` with the
+/// removed `capacity_kw` spelling fails construction naming the replacement,
+/// the instance, and the instance layer as the source.
+#[test]
+fn pv_instance_removed_capacity_key_names_replacement_and_source() {
+    let config = pv_battery_config(json!({
+        "PV #2": {"capacity_kw": 5.0},
+        "Battery": {"bms_mode": "\"Manual\""},
+    }));
+    let error = Dwelling::from_config(config)
+        .map(|_| ())
+        .expect_err("the removed key fails construction");
+    let message = error.to_string();
+    assert!(
+        message.contains("PvConfig.capacity_w (W)"),
+        "the error must name the replacement, got: {message}"
+    );
+    assert!(
+        message.contains("equipment 'PV #2' (PV #2)"),
+        "the error must name the instance and its source layer, got: {message}"
+    );
+}

@@ -422,9 +422,11 @@ impl hares_types::DescribeFields for DwellingSettings {
                 default: serde_json::Value::Null,
                 bounds: None,
                 description: Some(
-                    "the equipment override map: an equipment name, the wildcard \
-                     ('all' or '*'), or both, each layer an object of the fields the \
-                     input schema's override_classes list for the class"
+                    "the equipment override map keyed by the wildcard ('all' or '*'), \
+                     an equipment class name, or a canonical instance name from \
+                     equipment_names(); the three layers apply over the resolved spec \
+                     in the order wildcard < class < instance, each layer an object of \
+                     fields from the input schema's override_classes entry for that class"
                         .to_string(),
                 ),
             },
@@ -712,7 +714,7 @@ fn resolve_pv_owner(
 /// The owner name a spec's surfaces, attachments and warnings name: its
 /// instance name when it has one, else its class name.
 fn pv_owner_name(spec: &hares_input::EquipmentSpec) -> &str {
-    spec.instance_name.as_deref().unwrap_or(&spec.name)
+    spec.effective_instance_name()
 }
 
 /// Register each PV owner's irradiance orientations as environment surfaces
@@ -2427,12 +2429,22 @@ fn assemble_from_blueprint_with_seed(
     let inputs = bp.input_records.clone();
 
     let mut equipment_specs = bp.equipment_specs.clone();
+    // The random-stream identity is captured before instance naming, which
+    // numbers same-class specs by their order and so is not a stable
+    // identity for a random stream.
+    let mut rng_identities: Vec<String> = equipment_specs.iter().map(rng_identity).collect();
+    // Canonical instance names are assigned before the battery-control,
+    // PV surface/roof and flue passes below, so a blueprint-added duplicate
+    // spec (a second Battery) already reads as "Battery #2" when those
+    // passes and the override-target validation inspect it.
+    hares_input::hpxml::equipment::assign_instance_names(&mut equipment_specs);
     // The DX equipment's autosize deferral, captured index-aligned before
     // the autosizing below removes the flags: the built dwelling's stage
-    // tables still report that the capacity was deferred. The specs are
-    // mutated in place from here to construction, never reordered or
-    // resized, so the index alignment holds.
-    let hvac_autosize: Vec<bool> = equipment_specs
+    // tables still report that the capacity was deferred. Schedule injection
+    // below may append a spec, so both aligned vectors are extended over the
+    // appended specs before construction; the specs are otherwise mutated in
+    // place, never reordered, so the index alignment holds.
+    let mut hvac_autosize: Vec<bool> = equipment_specs
         .iter()
         .map(hares_input::declares_autosize)
         .collect();
@@ -2747,6 +2759,7 @@ fn assemble_from_blueprint_with_seed(
         &bp.building.unavailable_periods,
     )?;
     let schedule_upsample_factor = environment.schedule_upsample_factor();
+    let pre_injection_len = equipment_specs.len();
     hares_input::inject_schedule_into_specs_with_pre_period(
         &mut equipment_specs,
         environment.schedule_mut(),
@@ -2756,6 +2769,13 @@ fn assemble_from_blueprint_with_seed(
         &defaults,
         &mut schedule_warnings,
     )?;
+    // Schedule injection appends a spec (for example a Microwave column on a
+    // home that declared none), so extend both vectors captured before it to
+    // stay index-aligned with the final population.
+    for spec in &equipment_specs[pre_injection_len..] {
+        rng_identities.push(rng_identity(spec));
+        hvac_autosize.push(hares_input::declares_autosize(spec));
+    }
     for warning in schedule_warnings.drain(..) {
         warnings.push_warning(warning);
     }
@@ -2933,16 +2953,6 @@ fn assemble_from_blueprint_with_seed(
         }
     }
 
-    // Captured before instance naming, which numbers same-class specs by
-    // their order and so is not a stable identity for a random stream.
-    let rng_identities: Vec<String> = equipment_specs.iter().map(rng_identity).collect();
-
-    // Deduplicate equipment instance names before the uniqueness check.
-    // Blueprint callers may add specs with the same name (e.g. two "PV"
-    // arrays) via add_equipment_spec(); assign canonical "Name #N" instance
-    // names so the duplicate-detection pass below sees distinct names.
-    hares_input::hpxml::equipment::assign_instance_names(&mut equipment_specs);
-
     // Dwelling-assigned equipment identity: inject a unique id into each
     // spec's config channel (raw parameters / typed payload) before
     // construction, so every `EquipmentId`-keyed structure in the dwelling
@@ -2973,6 +2983,11 @@ fn assemble_from_blueprint_with_seed(
         equipment_specs.len(),
         hvac_autosize.len(),
         "the autosize flags are index-aligned with the specs"
+    );
+    debug_assert_eq!(
+        equipment_specs.len(),
+        rng_identities.len(),
+        "the rng identities are index-aligned with the specs"
     );
     let registry = EquipmentRegistry::new();
     let mut equipment: Vec<Box<dyn Equipment>> = Vec::new();

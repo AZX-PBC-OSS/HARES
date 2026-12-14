@@ -470,3 +470,37 @@ fn missing_shielding_follows_facility_type() {
         "the error names the facility type: {err}"
     );
 }
+
+/// The flue rule reads each numbered gas furnace's post-merge efficiency
+/// independently: lifting the two atmospheric instances clears the flag,
+/// while lifting one leaves the other's atmospheric system setting it.
+#[test]
+fn instance_efficiency_overrides_drive_flue_default() {
+    use serde_json::json;
+
+    let base = project_root().join("tests/fixtures/hpxml/ochre_samples/base-hvac-multiple.xml");
+    let (_, has_flue, _) = infiltration_record(&dwelling(base.clone()));
+    assert!(
+        has_flue,
+        "the fuel-oil and propane furnaces are atmospheric: flue"
+    );
+
+    let lifted = build_with_overrides(
+        base.clone(),
+        json!({"Gas Furnace #2": {"afue": 0.95}, "Gas Furnace #3": {"afue": 0.95}}),
+    )
+    .expect("the per-instance efficiency overrides build");
+    let (_, has_flue, _) = infiltration_record(&lifted);
+    assert!(
+        !has_flue,
+        "every atmospheric furnace is lifted above 0.89: no flue"
+    );
+
+    let one = build_with_overrides(base, json!({"Gas Furnace #2": {"afue": 0.95}}))
+        .expect("the single-instance efficiency override builds");
+    let (_, has_flue, _) = infiltration_record(&one);
+    assert!(
+        has_flue,
+        "the un-overridden Gas Furnace #3 is still atmospheric: flue"
+    );
+}
