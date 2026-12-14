@@ -76,8 +76,6 @@ def runs():
     continuous_result = continuous.simulate()
 
     interrupted = _build_dwelling()
-    for _ in range(CHECKPOINT_STEP):
-        interrupted.step()
     interrupted.load_state(state)
     resumed_result = interrupted.simulate()
     return continuous, continuous_result, interrupted, resumed_result

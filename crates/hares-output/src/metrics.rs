@@ -3275,20 +3275,27 @@ mod tests {
     }
 
     #[test]
-    fn cop_none_when_no_electric_draw() {
-        let schema = schema_from_columns(&[TOTAL_ELECTRIC_POWER_KW, "HVAC Heating Delivered (W)"]);
-        let mut calc = calc_for(&schema, 3600, &test_config(None));
+    fn active_delivery_without_electric_draw_reports_runtime_but_no_cop() {
+        let schema = schema_from_columns(&[
+            TOTAL_ELECTRIC_POWER_KW,
+            "HVAC Heating End Use Electric Power (kW)",
+            "HVAC Heating Delivered (W)",
+        ]);
+        let mut calc = calc_for(&schema, 3600, &test_config_with_guards(0.0, 0.0));
         accumulate(
             &mut calc,
             &build_batch(vec![
                 (TOTAL_ELECTRIC_POWER_KW, vec![0.0]),
+                ("HVAC Heating End Use Electric Power (kW)", vec![0.0]),
                 ("HVAC Heating Delivered (W)", vec![5000.0]),
             ]),
         )
         .unwrap();
         let metrics = calc.finish().unwrap();
+        let eff = &metrics.metrics.efficiency;
 
-        assert!(metrics.metrics.efficiency.hvac_heating_cop.is_none());
+        assert_eq!(eff.hvac_heating_runtime_fraction, Some(1.0));
+        assert!(eff.hvac_heating_cop.is_none());
     }
 
     /// Standby draw (positive electric, zero delivered thermal) reports a
@@ -3616,7 +3623,6 @@ mod tests {
             ),
         ]);
         accumulate(&mut continuous, &pre).unwrap();
-        accumulate(&mut interrupted, &pre).unwrap();
 
         let snapshot = continuous.snapshot();
         assert_eq!(snapshot.accumulators.hvac_heating_active_steps, 2);
