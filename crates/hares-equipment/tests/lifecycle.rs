@@ -24,8 +24,8 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use hares_equipment::{
-    BatteryConfig, CentralAirConditionerConfig, DefrostConfig, DehumidifierConfig, DuctConfig,
-    ElectricBaseboardConfig, ElectricBoilerConfig, ElectricFurnaceConfig, Equipment,
+    BatteryConfig, CentralAirConditionerConfig, ConfigPayload, DefrostConfig, DehumidifierConfig,
+    DuctConfig, ElectricBaseboardConfig, ElectricBoilerConfig, ElectricFurnaceConfig, Equipment,
     EquipmentConfig, EquipmentRegistry, EquipmentTypedConfig, EvConfig, GasBoilerConfig,
     GasFurnaceConfig, GeneratorConfig, HeatPumpCommonConfig, HeatPumpCoolerConfig,
     HeatPumpHeaterConfig, HvacSetpointConfig, IdealHvacConfig, IndirectTankConfig,
@@ -38,9 +38,10 @@ use hares_equipment::{
 };
 use hares_types::rng::{RngStream, dwelling_seed};
 use hares_types::{
-    BusId, ControlSignal, CoreCapabilities, CoreOutput, EnvironmentState, EquipmentDescriptor,
-    FuelType, IslandTransfer, OperatingMode, PortSlots, SurfaceIrradiance, ThermostatAxes,
-    ThermostatAxis, ThermostatBandClass, ZoneId, telemetry_keys as tk, validate_core_contract,
+    BusId, ControlCapabilities, ControlSignal, CoreCapabilities, CoreOutput, DRLevel,
+    EnvironmentState, EquipmentDescriptor, FuelType, IslandTransfer, OperatingMode, PortSlots,
+    SurfaceIrradiance, ThermostatAxes, ThermostatAxis, ThermostatBandClass, ZoneId,
+    telemetry_keys as tk, validate_core_contract,
 };
 
 use common::{default_env, env_with_zone_temp};
@@ -631,6 +632,24 @@ fn config_for_class(class: &str) -> EquipmentConfig {
     zone_map.insert(hares_types::ZoneRole::Indoor, hares_types::ZoneId(1));
     cfg.zone_map = Some(zone_map);
     cfg
+}
+
+/// Gives every HVAC config a known static pair without changing the other
+/// equipment families' fixtures. Heat-pump flattening still exposes the
+/// shared `setpoint` object at the typed payload's top level.
+fn set_hvac_static_setpoints(config: &mut EquipmentConfig, heating_c: f64, cooling_c: f64) -> bool {
+    let ConfigPayload::Typed { data, .. } = &mut config.payload else {
+        return false;
+    };
+    let Some(setpoint) = data
+        .get_mut("setpoint")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return false;
+    };
+    setpoint.insert("heating_setpoint_c".to_string(), heating_c.into());
+    setpoint.insert("cooling_setpoint_c".to_string(), cooling_c.into());
+    true
 }
 
 fn typed_config_for_class(class: &str) -> EquipmentConfig {
@@ -1729,6 +1748,332 @@ fn every_registered_thermostat_declares_the_setpoints_it_serves() {
     assert!(
         with_axes.len() >= 10,
         "the registry must build its HVAC thermostats: {with_axes:?}"
+    );
+}
+
+/// Every HVAC thermostat reports a setpoint state through the `Equipment`
+/// boundary, and no non-HVAC equipment does: the inspection surface is
+/// reachable exactly where a thermostat exists, with the axes the unit
+/// declares served and the others `None`.
+#[test]
+fn every_hvac_thermostat_reports_a_setpoint_state() {
+    let registry = EquipmentRegistry::new();
+    let mut with_state = Vec::new();
+    for class in registry.known_names() {
+        let mut cfg = config_for_class(class);
+        let configured = set_hvac_static_setpoints(&mut cfg, 19.25, 26.75);
+        let env = env_for_class(class);
+        let mut eq = registry
+            .create(class, cfg.clone())
+            .unwrap_or_else(|e| panic!("create failed for '{class}': {e}"));
+        eq.init(&cfg, &env)
+            .unwrap_or_else(|e| panic!("init failed for '{class}': {e}"));
+
+        let axes = eq.thermostat_axes();
+        let state = eq.thermostat_setpoint_state();
+        assert_eq!(
+            state.is_some(),
+            axes.is_some(),
+            "'{class}': axes {axes:?}, setpoint state {state:?}"
+        );
+        let Some(axes) = axes else { continue };
+        assert!(
+            configured,
+            "'{class}': the fixture must set its static pair"
+        );
+        let state = state.expect("an HVAC thermostat reports a setpoint state");
+        let expected_heating = axes.serves(ThermostatAxis::Heating).then_some(19.25);
+        let expected_cooling = axes.serves(ThermostatAxis::Cooling).then_some(26.75);
+        assert_eq!(
+            state.scheduled_heating_c, expected_heating,
+            "'{class}': scheduled heating must preserve its configured value and axis mask"
+        );
+        assert_eq!(
+            state.scheduled_cooling_c, expected_cooling,
+            "'{class}': scheduled cooling must preserve its configured value and axis mask"
+        );
+        assert_eq!(
+            state.runtime_heating_c, None,
+            "'{class}': no heating override"
+        );
+        assert_eq!(
+            state.runtime_cooling_c, None,
+            "'{class}': no cooling override"
+        );
+        assert_eq!(state.effective_heating_c(), expected_heating);
+        assert_eq!(state.effective_cooling_c(), expected_cooling);
+
+        let (heating_setpoint_c, cooling_setpoint_c) = match axes {
+            ThermostatAxes::One(ThermostatAxis::Heating) | ThermostatAxes::Both => {
+                (Some(0.0), None)
+            }
+            ThermostatAxes::One(ThermostatAxis::Cooling) => (None, Some(0.0)),
+        };
+        eq.apply_control(&ControlSignal::ThermalSetpoint {
+            heating_setpoint_c,
+            cooling_setpoint_c,
+            deadband_c: None,
+        })
+        .unwrap_or_else(|e| panic!("'{class}': zero setpoint rejected: {e}"));
+        let zero_state = eq
+            .thermostat_setpoint_state()
+            .expect("an HVAC thermostat reports a setpoint state");
+        assert_eq!(
+            zero_state.runtime_heating_c, heating_setpoint_c,
+            "'{class}'"
+        );
+        assert_eq!(
+            zero_state.runtime_cooling_c, cooling_setpoint_c,
+            "'{class}'"
+        );
+        if heating_setpoint_c.is_some() {
+            assert_eq!(zero_state.effective_heating_c(), Some(0.0), "'{class}'");
+        }
+        if cooling_setpoint_c.is_some() {
+            assert_eq!(zero_state.effective_cooling_c(), Some(0.0), "'{class}'");
+        }
+
+        if axes == ThermostatAxes::Both {
+            eq.apply_control(&ControlSignal::ThermalSetpoint {
+                heating_setpoint_c: None,
+                cooling_setpoint_c: None,
+                deadband_c: None,
+            })
+            .expect("release the heating override");
+            eq.apply_control(&ControlSignal::ThermalSetpoint {
+                heating_setpoint_c: None,
+                cooling_setpoint_c: Some(0.0),
+                deadband_c: None,
+            })
+            .expect("a zero cooling override is valid");
+            let cooling_state = eq
+                .thermostat_setpoint_state()
+                .expect("an HVAC thermostat reports a setpoint state");
+            assert_eq!(cooling_state.runtime_cooling_c, Some(0.0));
+            assert_eq!(cooling_state.effective_cooling_c(), Some(0.0));
+        }
+        with_state.push(class.to_string());
+    }
+    assert!(
+        with_state.len() >= 15,
+        "the registry must build its HVAC thermostats: {with_state:?}"
+    );
+}
+
+/// Each HVAC class wires its demand-response offset into the inspection
+/// surface, composed per the class's own rule: a Moderate event moves the
+/// runtime tier on the served axis by the class's offset, and Normal
+/// releases it. The offset composes onto the class's own base tier, which
+/// an explicit override tells apart: the simple heating units compose onto
+/// the scheduled tier, every other class onto the current effective tier.
+#[test]
+fn every_hvac_class_reports_its_active_demand_response_offset() {
+    // The classes whose dispatch composes the DR offset onto the scheduled
+    // tier (`helpers::update_heating_control`); every other DR-capable HVAC
+    // class composes it onto the current effective tier.
+    const SCHEDULED_TIER_DR_CLASSES: &[&str] = &[
+        "Gas Furnace",
+        "Electric Furnace",
+        "Electric Baseboard",
+        "Gas Boiler",
+        "Electric Boiler",
+    ];
+    let registry = EquipmentRegistry::new();
+    let mut with_dr = Vec::new();
+    for class in registry.known_names() {
+        let cfg = config_for_class(class);
+        let env = env_for_class(class);
+        let mut eq = registry
+            .create(class, cfg.clone())
+            .unwrap_or_else(|e| panic!("create failed for '{class}': {e}"));
+        eq.init(&cfg, &env)
+            .unwrap_or_else(|e| panic!("init failed for '{class}': {e}"));
+        let Some(axes) = eq.thermostat_axes() else {
+            continue;
+        };
+        if !eq
+            .descriptor()
+            .control_capabilities
+            .contains(ControlCapabilities::DEMAND_RESPONSE)
+        {
+            continue;
+        }
+        let axis = match axes {
+            ThermostatAxes::One(axis) => axis,
+            ThermostatAxes::Both => panic!("'{class}': a dual-axis unit has no single DR rule"),
+        };
+        let (scheduled, offset_c, explicit_c) = match axis {
+            ThermostatAxis::Heating => (
+                eq.thermostat_setpoint_state()
+                    .expect("hvac state")
+                    .scheduled_heating_c
+                    .expect("served heating axis"),
+                -1.0,
+                18.0,
+            ),
+            ThermostatAxis::Cooling => (
+                eq.thermostat_setpoint_state()
+                    .expect("hvac state")
+                    .scheduled_cooling_c
+                    .expect("served cooling axis"),
+                1.0,
+                30.0,
+            ),
+        };
+        let runtime_of = |eq: &dyn Equipment, axis: ThermostatAxis| -> Option<f64> {
+            let state = eq.thermostat_setpoint_state().expect("hvac state");
+            match axis {
+                ThermostatAxis::Heating => state.runtime_heating_c,
+                ThermostatAxis::Cooling => state.runtime_cooling_c,
+            }
+        };
+        let apply_dr = |eq: &mut dyn Equipment, level: DRLevel| {
+            eq.apply_control(&ControlSignal::DemandResponse {
+                level,
+                duration_s: None,
+            })
+            .unwrap_or_else(|e| panic!("'{class}': {level:?} DR rejected: {e}"));
+            // The simple heating units install their offset in update_control;
+            // run the dispatch so every class has applied its rule.
+            eq.update_control(&env);
+        };
+
+        // Moderate moves the runtime tier off the scheduled one.
+        apply_dr(eq.as_mut(), DRLevel::Moderate);
+        assert_eq!(
+            runtime_of(eq.as_ref(), axis),
+            Some(scheduled + offset_c),
+            "'{class}': Moderate DR must move the runtime tier by {offset_c} C"
+        );
+
+        // GridEmergency sheds the unit without a setpoint offset. Entering
+        // it from an offset event must not report the previous event's tier.
+        apply_dr(eq.as_mut(), DRLevel::GridEmergency);
+        assert_eq!(
+            runtime_of(eq.as_ref(), axis),
+            None,
+            "'{class}': GridEmergency must not retain the previous DR offset"
+        );
+
+        // Normal releases it.
+        apply_dr(eq.as_mut(), DRLevel::Normal);
+        assert_eq!(
+            runtime_of(eq.as_ref(), axis),
+            None,
+            "'{class}': Normal DR must release the runtime tier"
+        );
+
+        // An explicit override alone is the runtime tier.
+        eq.apply_control(&ControlSignal::ThermalSetpoint {
+            heating_setpoint_c: Some(18.0),
+            cooling_setpoint_c: Some(30.0),
+            deadband_c: None,
+        })
+        .unwrap_or_else(|e| panic!("'{class}': ThermalSetpoint rejected: {e}"));
+        assert_eq!(
+            runtime_of(eq.as_ref(), axis),
+            Some(explicit_c),
+            "'{class}': an explicit override is the runtime tier"
+        );
+
+        // DR composes onto the class's own base tier: the explicit override
+        // distinguishes the two rules.
+        apply_dr(eq.as_mut(), DRLevel::Moderate);
+        let base = if SCHEDULED_TIER_DR_CLASSES.contains(&class) {
+            scheduled
+        } else {
+            explicit_c
+        };
+        assert_eq!(
+            runtime_of(eq.as_ref(), axis),
+            Some(base + offset_c),
+            "'{class}': Moderate DR must compose onto its own base tier"
+        );
+        with_dr.push(class.to_string());
+    }
+    assert!(
+        with_dr.len() >= 14,
+        "the registry must exercise every DR-capable HVAC class: {with_dr:?}"
+    );
+}
+
+/// A disabled axis stays disabled through the public equipment boundary,
+/// including while DR is active. In particular, the effective-tier DR classes
+/// must not turn the disabled sentinel into an ordinary shifted temperature.
+#[test]
+fn every_hvac_class_preserves_disabled_setpoints_during_demand_response() {
+    let registry = EquipmentRegistry::new();
+    let mut with_disabled_state = Vec::new();
+    let mut with_dr = Vec::new();
+    for class in registry.known_names() {
+        let mut cfg = config_for_class(class);
+        let configured = set_hvac_static_setpoints(&mut cfg, -999.0, 999.0);
+        let env = env_for_class(class);
+        let mut eq = registry
+            .create(class, cfg.clone())
+            .unwrap_or_else(|e| panic!("create failed for '{class}': {e}"));
+        eq.init(&cfg, &env)
+            .unwrap_or_else(|e| panic!("init failed for '{class}': {e}"));
+        let Some(axes) = eq.thermostat_axes() else {
+            continue;
+        };
+        assert!(configured, "'{class}': the fixture must disable its axes");
+
+        let assert_disabled = |eq: &dyn Equipment, runtime_disabled: bool| {
+            let state = eq
+                .thermostat_setpoint_state()
+                .expect("an HVAC thermostat reports a setpoint state");
+            if axes.serves(ThermostatAxis::Heating) {
+                assert_eq!(state.scheduled_heating_c, Some(-999.0), "'{class}'");
+                assert_eq!(state.effective_heating_c(), None, "'{class}'");
+                assert_eq!(
+                    state.runtime_heating_c,
+                    runtime_disabled.then_some(-999.0),
+                    "'{class}'"
+                );
+            } else {
+                assert_eq!(state.scheduled_heating_c, None, "'{class}'");
+                assert_eq!(state.runtime_heating_c, None, "'{class}'");
+            }
+            if axes.serves(ThermostatAxis::Cooling) {
+                assert_eq!(state.scheduled_cooling_c, Some(999.0), "'{class}'");
+                assert_eq!(state.effective_cooling_c(), None, "'{class}'");
+                assert_eq!(
+                    state.runtime_cooling_c,
+                    runtime_disabled.then_some(999.0),
+                    "'{class}'"
+                );
+            } else {
+                assert_eq!(state.scheduled_cooling_c, None, "'{class}'");
+                assert_eq!(state.runtime_cooling_c, None, "'{class}'");
+            }
+        };
+
+        assert_disabled(eq.as_ref(), false);
+        with_disabled_state.push(class.to_string());
+        if !eq
+            .descriptor()
+            .control_capabilities
+            .contains(ControlCapabilities::DEMAND_RESPONSE)
+        {
+            continue;
+        }
+        eq.apply_control(&ControlSignal::DemandResponse {
+            level: DRLevel::Moderate,
+            duration_s: None,
+        })
+        .unwrap_or_else(|e| panic!("'{class}': Moderate DR rejected: {e}"));
+        eq.update_control(&env);
+        assert_disabled(eq.as_ref(), true);
+        with_dr.push(class.to_string());
+    }
+    assert!(
+        with_disabled_state.len() >= 15,
+        "the registry must exercise every HVAC class: {with_disabled_state:?}"
+    );
+    assert!(
+        with_dr.len() >= 14,
+        "the registry must exercise every DR-capable HVAC class: {with_dr:?}"
     );
 }
 

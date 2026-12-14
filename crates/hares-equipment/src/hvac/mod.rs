@@ -51,5 +51,5 @@ pub use speed_control::{
 };
 pub use thermostat::{
     RuntimeSetpointOverride, ScheduleSetpoints, ThermalSetpoints, ThermostatConfig, ThermostatFsm,
-    ThermostatMode,
+    ThermostatMode, ThermostatSetpointState,
 };

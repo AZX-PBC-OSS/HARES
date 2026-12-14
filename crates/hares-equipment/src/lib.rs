@@ -140,7 +140,7 @@ pub use hvac::{
     AIRFLOW_CENTRAL_AC_M3_S_PER_W, AIRFLOW_HEATING_M3_S_PER_W, AIRFLOW_MSHP_COOLING_M3_S_PER_W,
     AIRFLOW_ROOM_AC_M3_S_PER_W, EquivalentBatteryModel, HvacConfig, HvacControlState,
     HvacEquipment, HvacEquipmentType, HvacRuntimeState, MAX_SPEEDS, RuntimeSetpointOverride,
-    SecondaryMotorPfConfig,
+    SecondaryMotorPfConfig, ThermostatSetpointState,
 };
 pub use hvac::{DefrostConfig, DefrostControl, DefrostStrategy};
 pub use ndinterp::RegularGridInterpolator;
@@ -752,6 +752,24 @@ pub trait Equipment: Send + Sync {
     /// heater declares none: its tank setpoint is moved by an absolute
     /// `ThermalSetpoint`, never by a delta.
     fn thermostat_axes(&self) -> Option<hares_types::ThermostatAxes> {
+        None
+    }
+
+    /// The setpoint tiers this equipment's HVAC thermostat currently holds:
+    /// the scheduled tier (static with the schedule override), the runtime
+    /// tier (an active control-signal override or demand-response offset),
+    /// and the effective pair derived from them. `None` when the equipment
+    /// has no HVAC thermostat (water heaters, dehumidifiers, DERs,
+    /// ventilation, generators, and loads keep the default), so a caller
+    /// reading a dwelling's setpoints never mistakes a tank for a space
+    /// conditioner.
+    ///
+    /// An unserved axis is `None` in every tier. A disabled axis keeps its
+    /// `-999.0`/`+999.0` sentinel in the scheduled and runtime tiers, and
+    /// [`ThermostatSetpointState::effective_heating_c`] /
+    /// [`ThermostatSetpointState::effective_cooling_c`] map those sentinels
+    /// to `None`. A pure inspection surface: it never influences stepping.
+    fn thermostat_setpoint_state(&self) -> Option<ThermostatSetpointState> {
         None
     }
 

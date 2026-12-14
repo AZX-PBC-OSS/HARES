@@ -3,8 +3,8 @@
 use chrono::{DateTime, FixedOffset};
 use hares_physics::constants::{SETPOINT_PLAUSIBILITY_MAX_C, SETPOINT_PLAUSIBILITY_MIN_C};
 use hares_types::{
-    ControlSignal, EnvironmentState, HaresError, ScheduleSource, ThermostatBandClass, ZoneId,
-    thermal_setpoint_band_c, validate_thermostat_band_c,
+    ControlSignal, EnvironmentState, HaresError, ScheduleSource, ThermostatAxes, ThermostatAxis,
+    ThermostatBandClass, ZoneId, thermal_setpoint_band_c, validate_thermostat_band_c,
 };
 use serde::{Deserialize, Serialize};
 
@@ -265,6 +265,99 @@ pub struct ScheduleSetpoints {
 pub struct RuntimeSetpointOverride {
     pub heating_c: Option<f64>,
     pub cooling_c: Option<f64>,
+}
+
+/// A unit's setpoint tiers, read without touching the step path: the
+/// scheduled tier (static with the schedule override), the runtime tier (an
+/// active control-signal override or demand-response offset), and the
+/// effective pair the thermostat holds. Stack-only and `Copy`, so a reader
+/// may carry it out of a hot loop without allocating.
+///
+/// An unserved axis reports `None` in every tier. A disabled axis keeps its
+/// disabled sentinel in the scheduled and runtime tiers, so a disabled row
+/// stays distinct from a missing one; [`Self::effective_heating_c`] and
+/// [`Self::effective_cooling_c`] map those sentinels to `None`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ThermostatSetpointState {
+    /// The static setpoint with the schedule override applied, before any
+    /// runtime or demand-response adjustment, or `None` on an unserved axis.
+    pub scheduled_heating_c: Option<f64>,
+    /// The cooling twin of [`Self::scheduled_heating_c`].
+    pub scheduled_cooling_c: Option<f64>,
+    /// The runtime override in force (a control signal or a demand-response
+    /// offset), or `None` when no adjustment is active. A valid `0.0 C`
+    /// override is `Some(0.0)`, distinct from the inactive `None`.
+    pub runtime_heating_c: Option<f64>,
+    /// The cooling twin of [`Self::runtime_heating_c`].
+    pub runtime_cooling_c: Option<f64>,
+}
+
+impl ThermostatSetpointState {
+    /// The heating setpoint the thermostat actually holds: the runtime tier
+    /// over the scheduled one, with the heating disabled sentinel mapped to
+    /// `None`. A disabled runtime value never falls back to the schedule.
+    #[must_use]
+    pub fn effective_heating_c(self) -> Option<f64> {
+        Self::effective(
+            self.runtime_heating_c,
+            self.scheduled_heating_c,
+            HEATING_DISABLED_SETPOINT_C,
+        )
+    }
+
+    /// The cooling twin of [`Self::effective_heating_c`].
+    #[must_use]
+    pub fn effective_cooling_c(self) -> Option<f64> {
+        Self::effective(
+            self.runtime_cooling_c,
+            self.scheduled_cooling_c,
+            COOLING_DISABLED_SETPOINT_C,
+        )
+    }
+
+    fn effective(runtime_c: Option<f64>, scheduled_c: Option<f64>, disabled_c: f64) -> Option<f64> {
+        let value = runtime_c.or(scheduled_c)?;
+        (value != disabled_c).then_some(value)
+    }
+}
+
+/// An active demand-response setpoint adjustment and the tier it composes
+/// onto, mirroring the owning unit's dispatch rule. Constructed by the unit
+/// that owns the DR state; [`ThermostatFsm::setpoint_state`] applies it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum DrSetpoint {
+    /// No demand-response offset is active.
+    Inactive,
+    /// The offset composes onto the scheduled tier: the simple heating
+    /// units' rule (`helpers::update_heating_control`), where an active DR
+    /// event replaces any control-signal override for the step.
+    OnScheduledTier { axis: ThermostatAxis, offset_c: f64 },
+    /// The offset composes onto the current effective tier: the cooling
+    /// core's and heat-pump heater's rule, where the offset is added to the
+    /// setpoint the thermostat would otherwise hold.
+    OnEffectiveTier { axis: ThermostatAxis, offset_c: f64 },
+}
+
+impl DrSetpoint {
+    /// A demand-response offset that composes onto the scheduled tier; a
+    /// zero offset is [`Self::Inactive`].
+    pub(crate) fn on_scheduled_tier(axis: ThermostatAxis, offset_c: f64) -> Self {
+        if offset_c == 0.0 {
+            Self::Inactive
+        } else {
+            Self::OnScheduledTier { axis, offset_c }
+        }
+    }
+
+    /// A demand-response offset that composes onto the current effective
+    /// tier; a zero offset is [`Self::Inactive`].
+    pub(crate) fn on_effective_tier(axis: ThermostatAxis, offset_c: f64) -> Self {
+        if offset_c == 0.0 {
+            Self::Inactive
+        } else {
+            Self::OnEffectiveTier { axis, offset_c }
+        }
+    }
 }
 
 pub(super) fn lookup_zone_temp(env: &EnvironmentState, zone: ZoneId) -> crate::Result<f64> {
@@ -529,6 +622,78 @@ impl ThermostatFsm {
         self.static_setpoints
             .with_schedule_override(self.schedule_setpoints)
             .with_control_override(self.runtime_setpoints)
+    }
+
+    /// The setpoint tiers this thermostat resolves for a unit serving
+    /// `axes`, with `dr` naming any active demand-response adjustment. The
+    /// pure read behind [`crate::Equipment::thermostat_setpoint_state`].
+    pub(crate) fn setpoint_state(
+        &self,
+        axes: ThermostatAxes,
+        dr: DrSetpoint,
+    ) -> ThermostatSetpointState {
+        let scheduled = self
+            .static_setpoints
+            .with_schedule_override(self.schedule_setpoints);
+        let explicit = self.runtime_setpoints.unwrap_or_default();
+        ThermostatSetpointState {
+            scheduled_heating_c: axes
+                .serves(ThermostatAxis::Heating)
+                .then_some(scheduled.heating_c),
+            scheduled_cooling_c: axes
+                .serves(ThermostatAxis::Cooling)
+                .then_some(scheduled.cooling_c),
+            runtime_heating_c: Self::runtime_axis(
+                axes.serves(ThermostatAxis::Heating),
+                explicit.heating_c,
+                scheduled.heating_c,
+                HEATING_DISABLED_SETPOINT_C,
+                ThermostatAxis::Heating,
+                dr,
+            ),
+            runtime_cooling_c: Self::runtime_axis(
+                axes.serves(ThermostatAxis::Cooling),
+                explicit.cooling_c,
+                scheduled.cooling_c,
+                COOLING_DISABLED_SETPOINT_C,
+                ThermostatAxis::Cooling,
+                dr,
+            ),
+        }
+    }
+
+    /// One axis's runtime tier. An active demand-response offset wins,
+    /// composed onto the tier its owning rule names, else the explicit
+    /// control-signal override. A disabled base stays disabled: the offset
+    /// is never added to the sentinel, so a disabled axis reports its own
+    /// sentinel rather than a shifted nonsense value.
+    fn runtime_axis(
+        served: bool,
+        explicit_c: Option<f64>,
+        scheduled_c: f64,
+        disabled_c: f64,
+        axis: ThermostatAxis,
+        dr: DrSetpoint,
+    ) -> Option<f64> {
+        if !served {
+            return None;
+        }
+        let dr_base = match dr {
+            DrSetpoint::Inactive => None,
+            DrSetpoint::OnScheduledTier {
+                axis: dr_axis,
+                offset_c,
+            } => (dr_axis == axis).then_some((scheduled_c, offset_c)),
+            DrSetpoint::OnEffectiveTier {
+                axis: dr_axis,
+                offset_c,
+            } => (dr_axis == axis).then_some((explicit_c.unwrap_or(scheduled_c), offset_c)),
+        };
+        match dr_base {
+            Some((base_c, offset_c)) if base_c != disabled_c => Some(base_c + offset_c),
+            Some((base_c, _)) => Some(base_c),
+            None => explicit_c,
+        }
     }
 
     /// The runtime cross-tier deadband check: the resolved pair (the
@@ -1603,5 +1768,130 @@ pub(super) mod tests {
         let env = env_with_zone_temp(23.0);
         let mode = fsm.update_mode(&env, ZoneId(1)).unwrap();
         assert_eq!(mode, ThermostatMode::Deadband);
+    }
+
+    // -- ThermostatSetpointState tiers ------------------------------------
+
+    fn heating_axes() -> ThermostatAxes {
+        ThermostatAxes::One(ThermostatAxis::Heating)
+    }
+
+    #[test]
+    fn setpoint_state_reports_the_scheduled_tier_before_runtime_and_dr() {
+        let mut fsm = fsm_20_24();
+        fsm.schedule_setpoints = Some(ScheduleSetpoints {
+            heating_c: Some(19.0),
+            cooling_c: Some(26.0),
+            ..ScheduleSetpoints::default()
+        });
+        let state = fsm.setpoint_state(ThermostatAxes::Both, DrSetpoint::Inactive);
+        assert_eq!(state.scheduled_heating_c, Some(19.0));
+        assert_eq!(state.scheduled_cooling_c, Some(26.0));
+        assert_eq!(state.runtime_heating_c, None);
+        assert_eq!(state.runtime_cooling_c, None);
+        assert_eq!(state.effective_heating_c(), Some(19.0));
+        assert_eq!(state.effective_cooling_c(), Some(26.0));
+    }
+
+    #[test]
+    fn setpoint_state_reports_none_on_unserved_axes() {
+        let state = fsm_20_24().setpoint_state(heating_axes(), DrSetpoint::Inactive);
+        assert_eq!(state.scheduled_heating_c, Some(20.0));
+        assert_eq!(state.scheduled_cooling_c, None);
+        assert_eq!(state.runtime_cooling_c, None);
+        assert_eq!(state.effective_cooling_c(), None);
+    }
+
+    #[test]
+    fn setpoint_state_reports_a_valid_zero_runtime_override() {
+        let mut fsm = fsm_20_24();
+        fsm.apply_thermal_setpoint_signal(&thermal_setpoint(Some(0.0), None, None))
+            .unwrap();
+        let state = fsm.setpoint_state(heating_axes(), DrSetpoint::Inactive);
+        assert_eq!(state.runtime_heating_c, Some(0.0));
+        assert_eq!(state.effective_heating_c(), Some(0.0));
+    }
+
+    #[test]
+    fn setpoint_state_preserves_disabled_sentinels_and_maps_them_to_none() {
+        let mut fsm = fsm_20_24();
+        fsm.schedule_setpoints = Some(ScheduleSetpoints {
+            no_space_heating: true,
+            no_space_cooling: true,
+            ..ScheduleSetpoints::default()
+        });
+        let state = fsm.setpoint_state(ThermostatAxes::Both, DrSetpoint::Inactive);
+        assert_eq!(state.scheduled_heating_c, Some(HEATING_DISABLED_SETPOINT_C));
+        assert_eq!(state.scheduled_cooling_c, Some(COOLING_DISABLED_SETPOINT_C));
+        assert_eq!(state.effective_heating_c(), None);
+        assert_eq!(state.effective_cooling_c(), None);
+
+        let runtime_disabled = ThermostatSetpointState {
+            scheduled_heating_c: Some(20.0),
+            scheduled_cooling_c: Some(24.0),
+            runtime_heating_c: Some(HEATING_DISABLED_SETPOINT_C),
+            runtime_cooling_c: Some(COOLING_DISABLED_SETPOINT_C),
+        };
+        assert_eq!(runtime_disabled.effective_heating_c(), None);
+        assert_eq!(runtime_disabled.effective_cooling_c(), None);
+    }
+
+    #[test]
+    fn a_scheduled_dr_offset_composes_onto_the_scheduled_tier() {
+        let mut fsm = fsm_20_24();
+        // The explicit override the schedule-based rule ignores for the step.
+        fsm.runtime_setpoints = Some(RuntimeSetpointOverride {
+            heating_c: Some(18.0),
+            cooling_c: None,
+        });
+        let state = fsm.setpoint_state(
+            heating_axes(),
+            DrSetpoint::on_scheduled_tier(ThermostatAxis::Heating, -2.0),
+        );
+        assert_eq!(state.scheduled_heating_c, Some(20.0));
+        assert_eq!(state.runtime_heating_c, Some(18.0));
+        assert_eq!(state.effective_heating_c(), Some(18.0));
+    }
+
+    #[test]
+    fn an_effective_dr_offset_composes_onto_the_effective_tier() {
+        let mut fsm = fsm_20_24();
+        fsm.runtime_setpoints = Some(RuntimeSetpointOverride {
+            heating_c: Some(18.0),
+            cooling_c: None,
+        });
+        let state = fsm.setpoint_state(
+            heating_axes(),
+            DrSetpoint::on_effective_tier(ThermostatAxis::Heating, -2.0),
+        );
+        assert_eq!(state.runtime_heating_c, Some(16.0));
+        assert_eq!(state.effective_heating_c(), Some(16.0));
+    }
+
+    #[test]
+    fn a_dr_offset_never_shifts_a_disabled_sentinel() {
+        let mut fsm = fsm_20_24();
+        fsm.schedule_setpoints = Some(ScheduleSetpoints {
+            no_space_heating: true,
+            ..ScheduleSetpoints::default()
+        });
+        let state = fsm.setpoint_state(
+            heating_axes(),
+            DrSetpoint::on_scheduled_tier(ThermostatAxis::Heating, -2.0),
+        );
+        assert_eq!(state.runtime_heating_c, Some(HEATING_DISABLED_SETPOINT_C));
+        assert_eq!(state.effective_heating_c(), None);
+    }
+
+    #[test]
+    fn a_zero_dr_offset_is_inactive() {
+        assert_eq!(
+            DrSetpoint::on_scheduled_tier(ThermostatAxis::Heating, 0.0),
+            DrSetpoint::Inactive
+        );
+        assert_eq!(
+            DrSetpoint::on_effective_tier(ThermostatAxis::Cooling, 0.0),
+            DrSetpoint::Inactive
+        );
     }
 }

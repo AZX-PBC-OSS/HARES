@@ -16,7 +16,10 @@ use serde::{Deserialize, Serialize};
 use hares_types::telemetry_keys as tk;
 
 use crate::hvac::heating_config::{ElectricFurnaceConfig, GasFurnaceConfig};
-use crate::{Equipment, EquipmentConfig, EquipmentRegistry, load_versioned, try_save_versioned};
+use crate::{
+    Equipment, EquipmentConfig, EquipmentRegistry, ThermostatSetpointState, load_versioned,
+    try_save_versioned,
+};
 
 use super::{
     HvacEquipment, HvacEquipmentType, RuntimeSetpointOverride, ThermostatMode,
@@ -25,7 +28,8 @@ use super::{
         HvacHelperTelemetryCaches, apply_simple_heating_ideal_capacity_control,
         apply_simple_mode_override_and_dr, apply_simple_mode_override_in_control,
         combustion_fuel_from_config, outage_forces_off, register_ebm_telemetry_keys,
-        served_zone_ports, step_equivalent_battery, unavailable_period_forces_off,
+        served_zone_ports, simple_heating_setpoint_state, step_equivalent_battery,
+        unavailable_period_forces_off,
         update_heating_control, write_ebm_telemetry,
     },
 };
@@ -614,6 +618,10 @@ impl Equipment for ElectricFurnace {
         Some(hares_types::ThermostatAxes::One(
             hares_types::ThermostatAxis::Heating,
         ))
+    }
+
+    fn thermostat_setpoint_state(&self) -> Option<ThermostatSetpointState> {
+        Some(simple_heating_setpoint_state(&self.hvac, self.dr_level))
     }
 
     fn resolved_zip(&self) -> Option<hares_physics::zip::ResolvedZip> {
@@ -1220,6 +1228,10 @@ impl Equipment for GasFurnace {
         Some(hares_types::ThermostatAxes::One(
             hares_types::ThermostatAxis::Heating,
         ))
+    }
+
+    fn thermostat_setpoint_state(&self) -> Option<ThermostatSetpointState> {
+        Some(simple_heating_setpoint_state(&self.hvac, self.dr_level))
     }
 
     fn resolved_zip(&self) -> Option<hares_physics::zip::ResolvedZip> {

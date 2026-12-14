@@ -40,7 +40,10 @@ use hares_types::telemetry_keys as tk;
 
 #[cfg(test)]
 use crate::HvacSetpointConfig;
-use crate::{Equipment, EquipmentConfig, EquipmentRegistry, load_versioned, try_save_versioned};
+use crate::{
+    Equipment, EquipmentConfig, EquipmentRegistry, ThermostatSetpointState, load_versioned,
+    try_save_versioned,
+};
 
 use super::ac_config::{
     CentralAirConditionerConfig, DEFAULT_MIN_OAT_COMPRESSOR_COOLING_C, RoomAcConfig,
@@ -61,6 +64,7 @@ use super::{
         resolve_served_zone, served_zone_ports, step_equivalent_battery,
         unavailable_period_forces_off, write_ebm_telemetry,
     },
+    thermostat::DrSetpoint,
 };
 use crate::config::{constructor_equipment_id, constructor_zone_id};
 
@@ -539,6 +543,10 @@ impl Equipment for AirConditioner {
         ))
     }
 
+    fn thermostat_setpoint_state(&self) -> Option<ThermostatSetpointState> {
+        Some(self.core.thermostat_setpoint_state())
+    }
+
     fn resolved_zip(&self) -> Option<hares_physics::zip::ResolvedZip> {
         // Primary component: the compressor (class default pf 0.96, or a user
         // "zip" override). The fan component ZIP is secondary.
@@ -648,6 +656,10 @@ impl Equipment for RoomAC {
         ))
     }
 
+    fn thermostat_setpoint_state(&self) -> Option<ThermostatSetpointState> {
+        Some(self.core.thermostat_setpoint_state())
+    }
+
     fn resolved_zip(&self) -> Option<hares_physics::zip::ResolvedZip> {
         // Primary component: the compressor (class default pf 0.96, or a user
         // "zip" override). The fan component ZIP is secondary.
@@ -704,6 +716,22 @@ impl CoolingCore {
             .iter()
             .find_map(|decl| decl.electrical_bus_id)
             .unwrap_or(hares_types::BusId::MAIN)
+    }
+
+    /// The cooling setpoint tiers this core's thermostat holds, with its
+    /// demand-response offset composed onto the current effective tier,
+    /// mirroring the dispatch path's `effective_setpoints().cooling_c +
+    /// dr_setpoint_offset_c`. Mirrors
+    /// [`crate::Equipment::thermostat_setpoint_state`] for the inner core,
+    /// which is not itself an `Equipment`.
+    pub(super) fn thermostat_setpoint_state(&self) -> ThermostatSetpointState {
+        self.hvac.thermostat_fsm.setpoint_state(
+            hares_types::ThermostatAxes::One(hares_types::ThermostatAxis::Cooling),
+            DrSetpoint::on_effective_tier(
+                hares_types::ThermostatAxis::Cooling,
+                self.dr_setpoint_offset_c,
+            ),
+        )
     }
 
     /// The resolved cooling parameters the physics steps with: the rated

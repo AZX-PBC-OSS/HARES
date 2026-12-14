@@ -10,14 +10,14 @@
 use hares_types::normalize_ascii;
 use hares_types::{
     ControlSignal, EnvironmentState, FuelType, HaresError, LoopId, OperatingMode, PortDeclaration,
-    Telemetry, TelemetrySlotCache, ZoneId,
+    Telemetry, TelemetrySlotCache, ThermostatAxes, ThermostatAxis, ZoneId,
 };
 
 use crate::{ConfigPayload, EquipmentConfig};
 
 use super::equivalent_battery::EquivalentBatteryWindow;
 use super::hvac_core::MAX_CONDITIONED_ZONE_TEMP_C;
-use super::thermostat::lookup_zone_temp;
+use super::thermostat::{DrSetpoint, ThermostatSetpointState, lookup_zone_temp};
 
 use crate::HvacEquipment;
 
@@ -285,6 +285,34 @@ pub fn netted_cycling_duty(
     (band_fraction - non_hvac_input_w / rated_capacity_w).clamp(0.0, 1.0)
 }
 
+fn simple_heating_dr_setpoint_offset_c(level: hares_types::DRLevel) -> f64 {
+    match level {
+        hares_types::DRLevel::Normal | hares_types::DRLevel::GridEmergency => 0.0,
+        hares_types::DRLevel::Moderate => -1.0,
+        hares_types::DRLevel::High => -2.0,
+        hares_types::DRLevel::Critical => -3.0,
+    }
+}
+
+/// The setpoint tiers a simple heating unit reports through
+/// [`crate::Equipment::thermostat_setpoint_state`]: one heating axis, with
+/// the current demand-response level's offset composed onto the scheduled
+/// tier, mirroring [`update_heating_control`]. Reading the level rather than
+/// the dispatch scratch offset keeps an early-return shed or mode override
+/// from exposing a previous event's adjustment.
+pub(crate) fn simple_heating_setpoint_state(
+    hvac: &HvacEquipment,
+    dr_level: hares_types::DRLevel,
+) -> ThermostatSetpointState {
+    hvac.thermostat_fsm.setpoint_state(
+        ThermostatAxes::One(ThermostatAxis::Heating),
+        DrSetpoint::on_scheduled_tier(
+            ThermostatAxis::Heating,
+            simple_heating_dr_setpoint_offset_c(dr_level),
+        ),
+    )
+}
+
 /// Shared `update_control` logic for simple heating equipment.
 ///
 /// Runs the thermostat FSM and returns the resulting `OperatingMode`.
@@ -485,15 +513,7 @@ pub fn apply_simple_mode_override_in_control(
     }
 
     // DR setpoint offset: lower the effective heating setpoint to curtail.
-    let dr_offset_c = match dr_level {
-        hares_types::DRLevel::Normal => 0.0,
-        hares_types::DRLevel::Moderate => -1.0,
-        hares_types::DRLevel::High => -2.0,
-        hares_types::DRLevel::Critical => -3.0,
-        hares_types::DRLevel::GridEmergency => 0.0, // handled above
-    };
-
-    hvac.runtime.dr_setpoint_offset_c = dr_offset_c;
+    hvac.runtime.dr_setpoint_offset_c = simple_heating_dr_setpoint_offset_c(dr_level);
 
     None
 }

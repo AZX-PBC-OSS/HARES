@@ -10,7 +10,7 @@ use hares_types::{
     OperatingMode, PortContribution, PortDeclaration, PortSlots, Telemetry,
 };
 
-use crate::{Equipment, EquipmentConfig};
+use crate::{Equipment, EquipmentConfig, ThermostatSetpointState};
 
 use super::super::ac_config::{CentralAirConditionerConfig, HeatPumpCoolerConfig};
 use super::super::air_conditioner::AirConditioner;
@@ -299,6 +299,10 @@ impl Equipment for HpCooler {
 
     fn thermostat_axes(&self) -> Option<hares_types::ThermostatAxes> {
         self.inner.thermostat_axes()
+    }
+
+    fn thermostat_setpoint_state(&self) -> Option<ThermostatSetpointState> {
+        self.inner.thermostat_setpoint_state()
     }
 
     fn resolved_zip(&self) -> Option<hares_physics::zip::ResolvedZip> {
@@ -766,6 +770,10 @@ impl Equipment for GshpCooler {
         self.inner.thermostat_axes()
     }
 
+    fn thermostat_setpoint_state(&self) -> Option<ThermostatSetpointState> {
+        self.inner.thermostat_setpoint_state()
+    }
+
     fn resolved_zip(&self) -> Option<hares_physics::zip::ResolvedZip> {
         // Primary component: the compressor ZIP resolved by the inner
         // AirConditioner (the user "zip" sidecar is propagated to it); the
@@ -1201,6 +1209,10 @@ impl Equipment for WshpCooler {
 
     fn thermostat_axes(&self) -> Option<hares_types::ThermostatAxes> {
         self.inner.thermostat_axes()
+    }
+
+    fn thermostat_setpoint_state(&self) -> Option<ThermostatSetpointState> {
+        self.inner.thermostat_setpoint_state()
     }
 
     fn resolved_zip(&self) -> Option<hares_physics::zip::ResolvedZip> {

@@ -16,7 +16,9 @@ use serde::{Deserialize, Serialize};
 
 use hares_types::telemetry_keys as tk;
 
-use crate::{Equipment, EquipmentConfig, load_versioned, try_save_versioned};
+use crate::{
+    Equipment, EquipmentConfig, ThermostatSetpointState, load_versioned, try_save_versioned,
+};
 
 use super::super::{
     HvacEquipment, HvacEquipmentType, RuntimeSetpointOverride, SpeedControlMode, ThermostatMode,
@@ -27,6 +29,7 @@ use super::super::{
         served_zone_ports, step_equivalent_battery, unavailable_period_forces_off,
         write_ebm_telemetry,
     },
+    thermostat::DrSetpoint,
 };
 use super::constants::{
     DEFAULT_BACKUP_CAPACITY_W, DEFAULT_BACKUP_EIR, DEFAULT_ER_HARD_LOCKOUT_TIME_S,
@@ -538,6 +541,16 @@ impl Equipment for HeatPumpHeaterCore {
     fn thermostat_axes(&self) -> Option<hares_types::ThermostatAxes> {
         Some(hares_types::ThermostatAxes::One(
             hares_types::ThermostatAxis::Heating,
+        ))
+    }
+
+    fn thermostat_setpoint_state(&self) -> Option<ThermostatSetpointState> {
+        Some(self.hvac.thermostat_fsm.setpoint_state(
+            hares_types::ThermostatAxes::One(hares_types::ThermostatAxis::Heating),
+            DrSetpoint::on_effective_tier(
+                hares_types::ThermostatAxis::Heating,
+                self.dr_setpoint_offset_c,
+            ),
         ))
     }
 

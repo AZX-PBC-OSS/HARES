@@ -507,12 +507,14 @@ pub struct HvacRuntimeState {
     /// whether the temperature is still moving away from setpoint.
     /// Updated each timestep by `update_prev_zone_temp`.
     pub prev_zone_temp_c: Option<f64>,
-    /// DemandResponse heating setpoint offset [°C]. Set by
-    /// `apply_simple_mode_override_in_control` each timestep; cleared
-    /// when DR reverts to Normal. Applied by `update_heating_control`
-    /// as a temporary override on top of the thermostat's effective
-    /// setpoints without mutating `runtime_setpoints` (which is reserved
-    /// for `ThermalSetpoint`/`ThermalSetpointDelta` signals).
+    /// DemandResponse heating setpoint offset [°C], used as dispatch scratch
+    /// state. `apply_simple_mode_override_in_control` refreshes it during
+    /// ordinary control, but an early-return shed or mode override can leave it
+    /// stale, so inspection derives the current offset from `dr_level` instead.
+    /// `update_heating_control` applies it on the scheduled tier, replacing any
+    /// explicit runtime heating override for the step without mutating
+    /// `runtime_setpoints` (which is reserved for
+    /// `ThermalSetpoint`/`ThermalSetpointDelta` signals).
     pub dr_setpoint_offset_c: f64,
     /// The served zone's non-HVAC share of the sensible input column (W),
     /// dispatched every step by the solver-feedback actor. The cycling duty
