@@ -3,7 +3,7 @@
   "features": [],
   "defaults_dir": "python/hares/defaults",
   "defaults_digest": "0c7f6220071c254765a5c7c43451833d289a8a51039fd36232587635fa2f21a8",
-  "git_head": "ebd097148594af0c7f446364c8e0a57be34d0992",
+  "git_head": "18d3e24152293c532446a18b8e8e76641d1e06d8",
   "git_dirty": false,
   "metrics": [
     {
