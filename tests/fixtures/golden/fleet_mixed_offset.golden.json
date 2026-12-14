@@ -3,13 +3,13 @@
   "features": [],
   "defaults_dir": "python/hares/defaults",
   "defaults_digest": "0c7f6220071c254765a5c7c43451833d289a8a51039fd36232587635fa2f21a8",
-  "git_head": "18e8cd86463be50d300ec86e38d54177d3442fc5",
+  "git_head": "6c0c51e0ae1f4c1f6f311c05653002dcf5a63bcc",
   "git_dirty": false,
   "metrics": [
     {
       "comfort_hours": {
-        "bits": null,
-        "value": null
+        "bits": "0x4065000000000000",
+        "value": 168.0
       },
       "coverage": "PartialYear",
       "efficiency.battery_round_trip_efficiency": {
@@ -135,8 +135,8 @@
         "value": null
       },
       "rows_with_partial_setpoint_data_fraction": {
-        "bits": null,
-        "value": null
+        "bits": "0x0000000000000000",
+        "value": 0.0
       },
       "simulation_duration_hours": {
         "bits": "0x4065000000000000",
@@ -193,14 +193,14 @@
         }
       },
       "unmet_load_hours": {
-        "bits": null,
-        "value": null
+        "bits": "0x0000000000000000",
+        "value": 0.0
       }
     },
     {
       "comfort_hours": {
-        "bits": null,
-        "value": null
+        "bits": "0x4064a00000000000",
+        "value": 165.0
       },
       "coverage": "PartialYear",
       "efficiency.battery_round_trip_efficiency": {
@@ -326,8 +326,8 @@
         "value": null
       },
       "rows_with_partial_setpoint_data_fraction": {
-        "bits": null,
-        "value": null
+        "bits": "0x0000000000000000",
+        "value": 0.0
       },
       "simulation_duration_hours": {
         "bits": "0x4065000000000000",
@@ -384,14 +384,14 @@
         }
       },
       "unmet_load_hours": {
-        "bits": null,
-        "value": null
+        "bits": "0x4008000000000000",
+        "value": 3.0
       }
     },
     {
       "comfort_hours": {
-        "bits": null,
-        "value": null
+        "bits": "0x4065000000000000",
+        "value": 168.0
       },
       "coverage": "PartialYear",
       "efficiency.battery_round_trip_efficiency": {
@@ -517,8 +517,8 @@
         "value": 0.2679670128525426
       },
       "rows_with_partial_setpoint_data_fraction": {
-        "bits": null,
-        "value": null
+        "bits": "0x0000000000000000",
+        "value": 0.0
       },
       "simulation_duration_hours": {
         "bits": "0x4065000000000000",
@@ -575,8 +575,8 @@
         }
       },
       "unmet_load_hours": {
-        "bits": null,
-        "value": null
+        "bits": "0x0000000000000000",
+        "value": 0.0
       }
     }
   ],
@@ -982,10 +982,10 @@
         },
         {
           "name": "Unmet HVAC Load (C)",
-          "digest": "f7d4a7a24961c7cfdbe9557c6b22895bc006b4617c8034815b907f3fa9b521ac",
+          "digest": "166b8fe32121ce22fedf05470ce9005c735d38b8acfdc2615720103c40be4ce2",
           "blocks": [
-            "679879a045a4fc0469906f91b6410cc32496e53b24d8e743d4b954826b25a6d1",
-            "ca691ef6d7096e99f2e593dfe1fadd6e1ec7c808ee629ada6a4cb9f972090143"
+            "763d04c917dc9f2a90c82e705c1b24f8d940704f276a568012c3df1e1d088286",
+            "69eb356965acb9de7b7c5f9c5412b827d9be130833a48796794d2f39d033f2e6"
           ]
         },
         {
@@ -1431,10 +1431,10 @@
         },
         {
           "name": "Unmet HVAC Load (C)",
-          "digest": "870d531202267c40a02b378a18dc62e48e29e3ff841694b7f885cb708e0d56d1",
+          "digest": "bbe64fce1a83643e86b9bbf5d89f0f42f17d491bbcaf6726264dcc1dee3fcfac",
           "blocks": [
-            "763d04c917dc9f2a90c82e705c1b24f8d940704f276a568012c3df1e1d088286",
-            "7f7c38f81a92a28e5c541f3178c9389eaad3bcd739c623a8b10c693d27ae22e6"
+            "ff705172bbff391f52d4ba586c52446fd0ce4cc14b4d06671de2f485efa8e5cd",
+            "3c0f9545751c33dbac31af11d40e07341558b7a56f1008d7cec43494d00ad812"
           ]
         },
         {

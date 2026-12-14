@@ -3,7 +3,7 @@
   "features": [],
   "defaults_dir": "python/hares/defaults",
   "defaults_digest": "0c7f6220071c254765a5c7c43451833d289a8a51039fd36232587635fa2f21a8",
-  "git_head": "18e8cd86463be50d300ec86e38d54177d3442fc5",
+  "git_head": "6c0c51e0ae1f4c1f6f311c05653002dcf5a63bcc",
   "git_dirty": false,
   "metrics": [],
   "products": {
@@ -324,9 +324,9 @@
         },
         {
           "name": "Unmet HVAC Load (C)",
-          "digest": "aa5d4a93a18a877fd1839669095f0f8b7946d0198a40e16b66c7f60c73dc7538",
+          "digest": "39216e6a29450023ec01adc3f17923e2f26d7f91a3aad94176fc0b5fb275f5d8",
           "blocks": [
-            "aa5d4a93a18a877fd1839669095f0f8b7946d0198a40e16b66c7f60c73dc7538"
+            "39216e6a29450023ec01adc3f17923e2f26d7f91a3aad94176fc0b5fb275f5d8"
           ]
         },
         {
@@ -655,9 +655,9 @@
         },
         {
           "name": "Unmet HVAC Load (C)",
-          "digest": "2d92eb70ef48df623e0505f4be6e84c47599b9a59f102af237e9c5e8bba2086e",
+          "digest": "954f02c9ce4096c938abdd2906a33088073d4327a17c3a3644bf49fbff7b012a",
           "blocks": [
-            "2d92eb70ef48df623e0505f4be6e84c47599b9a59f102af237e9c5e8bba2086e"
+            "954f02c9ce4096c938abdd2906a33088073d4327a17c3a3644bf49fbff7b012a"
           ]
         },
         {
