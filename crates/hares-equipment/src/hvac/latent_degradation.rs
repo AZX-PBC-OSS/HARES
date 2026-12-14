@@ -1,6 +1,10 @@
-//! Henderson-Rengarajan latent degradation model and coil Ao computation.
+//! Per-stage coil Ao computation from the AHRI rated test point.
 //!
-//! Extracted from `air_conditioner.rs` -- pure structural refactor, no logic changes.
+//! The coil's apparent UA/cp (`Ao`) is derived from the bypass-factor
+//! solution at the AHRI 80 degF/67 degF indoor test point, per stage, so each
+//! speed's own SHR (its declared per-stage value, or the rated SHR fallback)
+//! seeds its own Ao. The per-stage SHR/Ao invariant that guards against a
+//! silently ignored per-stage SHR lives here.
 
 use hares_physics::psychrometrics::humidity_ratio_from_twb;
 use hares_types::HaresError;

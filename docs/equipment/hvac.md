@@ -266,11 +266,11 @@ Q_total = Σ_c  P_c · tan(acos(pf_c)) · reactive_base_c(V)
 | Compressor (cooling) | 0.96 | Unit ZIP: class default (Hajagos & Danai 1998) or `"zip"` override |
 | Indoor blower / outdoor fan | 0.87 | `FAN_MOTOR_ZIP` (OCHRE fans row), or a `secondary_pf.fan` override |
 | Ground/water-loop pump (GSHP/WSHP) | 0.84 | `LOOP_PUMP_ZIP` (PUMPS row), or a `secondary_pf.pump` override |
-| ER backup, crankcase / base-pan heater, resistive defrost | 1.0 | Resistive — Q ≡ 0 by construction |
+| ER backup, crankcase / base-pan heater, resistive defrost | 1.0 | Resistive, Q ≡ 0 by construction |
 
 GSHP/WSHP heaters and coolers use the same compressor PF as their air-source counterparts (identical compressor motor class). Compressor PF is physics, not a control surface.
 
-The per-component split eliminates the former ER-backup phantom-kvar artifact: with a folded whole-unit pf 0.84, a 10 kW resistive ER element was wrongly assigned `0.646 · P_ER` (~6.5 kvar) of reactive power during backup events. Now ER-active timesteps carry only the compressor + fan Q, compressor-only rows are unchanged (`Q/P = tan(acos(0.84))`), ER-only rows carry just the blower Q, and crankcase-only standby draws zero vars — matching real AMI signatures.
+The per-component split eliminates the former ER-backup phantom-kvar artifact: with a folded whole-unit pf 0.84, a 10 kW resistive ER element was wrongly assigned `0.646 · P_ER` (~6.5 kvar) of reactive power during backup events. Now ER-active timesteps carry only the compressor + fan Q, compressor-only rows are unchanged (`Q/P = tan(acos(0.84))`), ER-only rows carry just the blower Q, and crankcase-only standby draws zero vars, matching real AMI signatures.
 
 **Config semantics**: a user `"zip"` sidecar override (`pf`/`zq`/`iq`/`pq`) retargets the **compressor component only** (the component the class row describes); resistive components are always Q ≡ 0. A per-equipment `secondary_pf` override (`fan`/`pump`) instead retargets the matching secondary component's reactive row (only its `pf` changes; its real deep-sag response stays on the physical component row). Exception: the `pf = 0.0` sentinel (e.g. `ZipLoad::constant_power()`) disables reactive power for the whole unit, secondary components included. See [power-factor.md](./power-factor.md#hvac-all-types).
 
@@ -299,7 +299,7 @@ All typed HVAC equipment is covered by the class-defaults table in [power-factor
 - Gas: `thermal_output = fuel_input * AFUE` (flue losses implicit in AFUE)
 - Electric: `thermal_output = electrical_input * efficiency`
 - Fan power proportional to heating duty
-- **Reactive power**: Gas furnace blower fan PF 0.87 (FAN class in [power-factor.md](./power-factor.md)). Electric furnace is per-component: element PF 1.0 (Q≡0, resistive) + blower fan PF 0.87 — Q equals the blower component alone
+- **Reactive power**: Gas furnace blower fan PF 0.87 (FAN class in [power-factor.md](./power-factor.md)). Electric furnace is per-component: element PF 1.0 (Q≡0, resistive) + blower fan PF 0.87, Q equals the blower component alone
 
 ### Port Interactions
 
@@ -362,12 +362,39 @@ Uses the Apparatus Dew Point (ADP) method:
 3. Supply air: `T_supply = T_adp + BF * (T_entering - T_adp)`
 4. SHR from enthalpy comparison at inlet, ADP, and outlet conditions
 
-### Latent Degradation (Henderson-Rengarajan 1996)
+### Steady-State SHR and Multi-Speed Blending
 
-At part load, condensate re-evaporates on off-cycles:
-- `effective_SHR = 1 - (1 - steady_state_SHR) * lhr_multiplier`
-- Parameters: `twet_rated_s` (~1000s), `gamma_rated` (~1.5), `max_cycling_rate` (~3/hr)
-- Fixed-point solver for moisture removal resumption time (20 iterations max)
+SHR is an intensive coil property evaluated once per step at the bracket's
+pre-startup, pre-part-load, pre-economizer, pre-space-fraction steady
+full-on stage capacity, paired with that stage's matching airflow, its own
+coil `Ao`, and the post-fan-shaft-heat entering dry-bulb and humidity
+ratio. It is independent of the delivered part-load capacity, startup
+ramp, economizer free-cooling credit, and space fraction, all of which
+scale the delivered sensible and latent split afterwards:
+
+- Delivered split: `sensible = delivered_capacity * SHR`,
+  `latent = delivered_capacity - sensible`.
+- Discrete stage: the selected stage is solved at its own full-on
+  capacity and airflow.
+- Fractional multi-speed bracket (`speed_frac > 0` between two distinct
+  stages): the low and high stages are solved independently at their own
+  full-on capacity, airflow, and `Ao`, and the SHRs blend linearly,
+  `SHR = (1 - f) * SHR_lo + f * SHR_hi` (EnergyPlus `DXCoils.cc:13286`,
+  OCHRE `HVAC.py:485-510`). The diagnostic supply temperature, apparatus
+  dew point, and bypass factor blend the same way, preserving endpoint
+  continuity while delivered cooling depends solely on the blended SHR.
+  The already-evaluated per-stage curve multipliers are reused, so the
+  blend makes no extra curve calls and allocates nothing.
+- Zero delivered capacity (a latched hold or a full economizer
+  free-cooling credit): the coil solver is skipped, `SHR = 1.0`, the
+  supply temperature, apparatus dew point, and entering dry-bulb coincide,
+  and `bypass_factor` is set to `1.0`.
+
+Residential DX cooling in HARES runs a cycling-AUTO fan: the blower runs
+with the compressor, so no constant-fan latent-degradation correction
+applies. The constant-fan Henderson-Rengarajan (1996) model, which
+EnergyPlus applies only to continuous-fan operation
+(`DXCoils.cc:9965-9972`), was removed as unreachable here.
 
 ### Port Interactions
 
@@ -423,7 +450,7 @@ Minimum cycle time prevents rapid cycling via `last_mode_switch_at` timestamp.
 
 **Telemetry**: `water_removal_l_day`, `electric_power_w`, `latent_removal_w`, `reactive_power_kvar`
 
-**Reactive power**: PF 0.96 (HVAC_COOLING class — compressor behaves like a cooling compressor per [power-factor.md](./power-factor.md)). Deliberately whole-unit, not per-component: the dehumidifier is a sealed appliance whose energy-factor model never splits the small internal fan from the compressor.
+**Reactive power**: PF 0.96 (HVAC_COOLING class; compressor behaves like a cooling compressor per [power-factor.md](./power-factor.md)). Deliberately whole-unit, not per-component: the dehumidifier is a sealed appliance whose energy-factor model never splits the small internal fan from the compressor.
 
 ---
 
@@ -433,7 +460,7 @@ Minimum cycle time prevents rapid cycling via `last_mode_switch_at` timestamp.
 
 Simple resistive heating: efficiency = 1.0, no capacity curves, no duct losses (`duct_dse = 1.0` always). Direct zone heating with `space_fraction` for multi-zone splits.
 
-**Reactive power**: PF 1.0 (RESISTANCE class), Q=Some(0.0) — pure resistive element per [power-factor.md](./power-factor.md).
+**Reactive power**: PF 1.0 (RESISTANCE class), Q=Some(0.0), pure resistive element per [power-factor.md](./power-factor.md).
 
 **Telemetry**: `electric_kw`, `thermal_output_w`, `operating_mode`, `reactive_power_kvar`
 
@@ -448,7 +475,6 @@ Shared psychrometric cooling coil solver used by AC and heat pump cooler:
 2. Bypass factor from coil Ao effectiveness
 3. Iterative ADP solution via enthalpy balance
 4. SHR calculation from inlet/outlet/ADP enthalpies
-5. Henderson-Rengarajan latent degradation for part-load cycling
 
 ---
 
@@ -466,7 +492,7 @@ Shared psychrometric cooling coil solver used by AC and heat pump cooler:
 
 All HVAC families force off at the control level when the home bus is
 de-energized (`!env.grid.bus_energized(bus_id)`): compressors, ER backup,
-blowers/circulators, crankcase heaters — and gas furnaces/boilers cannot
+blowers/circulators, crankcase heaters, and gas furnaces/boilers cannot
 fire either (their blowers, pumps, and burner controls are electric).
 Islanded (battery/generator-backed) homes keep an energized bus and keep
 conditioning. See [outage-behavior.md](../outage-behavior.md).

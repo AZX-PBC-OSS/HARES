@@ -48,7 +48,7 @@ acceptance ranges:
 |--------|-----------|-----------|
 | Total Electric Power | 10% | Tolerates unimplemented equipment differences |
 | HVAC Heating Electric Power | 15% | ASHRAE 140 acceptance range for annual heating |
-| HVAC Cooling Electric Power | 5% | Tighter — cooling is well-characterised |
+| HVAC Cooling Electric Power | 5% | Tighter: cooling is well-characterised |
 | Ventilation Fan Electric Power | 2% | Schedule-driven, expects close match |
 | MELs / TV / Refrigerator | 2% | Schedule-driven, expects close match |
 | Indoor Lighting Electric Power | 5% | Schedule-driven |
@@ -78,14 +78,14 @@ controlled scenarios:
 
 | Test file | Scenario |
 |-----------|----------|
-| `tests/freefloat_oracle.rs` | No equipment — envelope response only |
-| `tests/conditioned_oracle.rs` | Conditioned envelope — ideal HVAC and dynamic ASHP modes |
+| `tests/freefloat_oracle.rs` | No equipment: envelope response only |
+| `tests/conditioned_oracle.rs` | Conditioned envelope: ideal HVAC and dynamic ASHP modes |
 | `tests/envelope_oracle.rs` | Zone temperature evolution |
 | `tests/structural_envelope_oracle.rs` | Structural element validation |
 
 Fixture data is stored in `tests/fixtures/` under scenario directories
 (`freefloat/`, `conditioned_ideal/`, `conditioned_dynamic/`), each with
-spring, summer, and winter runs at 48–72 hour durations.
+spring, summer, and winter runs at 48-72 hour durations.
 
 ---
 
@@ -105,7 +105,7 @@ Location: `tests/bestest/`
 | 600FF | Free-float (no HVAC, high solar) | Peak and minimum zone temperature |
 | 900FF | Free-float (no HVAC, low solar) | Peak and minimum zone temperature |
 | 640 | Heating-only with supplemental resistance | Annual heating energy |
-| 650 | Night ventilation (a 1703.16 m³/h fan, 1800–0700) | Annual heating and cooling loads |
+| 650 | Night ventilation (a 1703.16 m³/h fan, 1800-0700) | Annual heating and cooling loads |
 | 950 | Night ventilation, high mass | Annual heating and cooling loads |
 
 Case 650 and Case 950 both run against their bands. The fan schedule both
@@ -121,9 +121,9 @@ Each case has acceptance bounds from ASHRAE 140-2023 Informative Annex
 B8: Table B8-1 (annual heating loads), Table B8-2 (annual sensible
 cooling loads) and Table B8-5 (free-float temperatures). For example:
 
-- Case 600 heating: 3,993–4,504 kWh/year
-- Case 600 cooling: 5,432–6,162 kWh/year
-- Case 600FF peak zone temp: 62.4–68.4 °C
+- Case 600 heating: 3,993-4,504 kWh/year
+- Case 600 cooling: 5,432-6,162 kWh/year
+- Case 600FF peak zone temp: 62.4-68.4 °C
 
 These bands represent the range of results from validated simulation
 engines (the report's example-results programs: BSIMAC, CSE, DeST,
@@ -166,8 +166,8 @@ the engine runs.
 
 Reconciliation evidence: the engine's case 600 cooling drift baseline
 (5,506.8 kWh, a drift lock rather than a conformance claim) sits inside
-the current band (5,432–6,162) while outside the previously pinned
-140-2017 band (6,137–7,964). All nine previously pinned bands differed
+the current band (5,432-6,162) while outside the previously pinned
+140-2017 band (6,137-7,964). All nine previously pinned bands differed
 from the current edition's; none is shared.
 
 ### The normative A3 acceptance mode
@@ -186,8 +186,8 @@ The pinned contract (in `tests/bestest/a3/`):
 
 - **Single-value ranges** (Tables A3-1 and A3-4, the addendum's
   MWh/yr converted to kWh, both bounds inclusive per A3.1): Case 600
-  heating 3,750–4,980 kWh and cooling 5,000–6,830 kWh; Case 900
-  heating 1,040–2,280 kWh and cooling 2,350–2,600 kWh; and the
+  heating 3,750-4,980 kWh and cooling 5,000-6,830 kWh; Case 900
+  heating 1,040-2,280 kWh and cooling 2,350-2,600 kWh; and the
   sensitivity rows (Case 610 - Case 600 through Case 995 - Case 985).
 - **Time-series ranges** (Tables A3-2, A3-3, A3-5, A3-6): the
   February 1 and July 14 hourly zone loads compared to the
@@ -399,9 +399,9 @@ PsychroLib:
 ### Convection and film coefficients
 
 - **TARP natural convection**: h = 1.31 × ΔT^(1/3) verified at multiple
-  ΔT values (EnergyPlus ERM 26.1 — Inside Surface Heat Balance: TARP Algorithm; ASHRAE HOF 2021 Ch. 4)
+  ΔT values (EnergyPlus ERM 26.1, Inside Surface Heat Balance: TARP Algorithm; ASHRAE HOF 2021 Ch. 4)
 - **DOE-2 exterior film**: monotonically decreasing exterior film
-  resistance with increasing wind speed (EnergyPlus ERM 26.1 — Outside Surface Heat Balance: DOE-2 Exterior Convection)
+  resistance with increasing wind speed (EnergyPlus ERM 26.1, Outside Surface Heat Balance: DOE-2 Exterior Convection)
 
 ### Infiltration
 
@@ -468,7 +468,7 @@ Key checks:
 - **Humidity payload**: all values finite
 
 Violations halt the simulation with a descriptive
-`HaresError::InvariantViolation` error — no silent corruption.
+`HaresError::InvariantViolation` error, no silent corruption.
 
 ---
 
@@ -479,8 +479,8 @@ Different validation layers use different tolerance strategies:
 | Context | Pattern | Example |
 |---------|---------|---------|
 | Algebraic identity | Machine precision | Polynomial evaluation: ±1e-9 |
-| Published table values | Table rounding + interpolation | ASHRAE psychrometric table: ±0.1–2% |
-| Model-to-model (OCHRE) | Per-column relative error | HVAC power: ±5–15% |
+| Published table values | Table rounding + interpolation | ASHRAE psychrometric table: ±0.1-2% |
+| Model-to-model (OCHRE) | Per-column relative error | HVAC power: ±5-15% |
 | Near-zero reference | Absolute bound | If OCHRE value < 1e-9, check HARES < 1e-3 |
 | Conservation law | Relative residual | Energy balance: < 0.1% |
 | Physical bounds | Hard limits | Zone temp ∈ [−50, 80] °C |
@@ -498,13 +498,12 @@ Different validation layers use different tolerance strategies:
 | ASHRAE HOF 2021 Ch. 16 | Infiltration (AIM-2 wind-stack model) |
 | ASHRAE HOF 2021 Ch. 4 | Natural convection (TARP h formula) |
 | ASHRAE 152-2019 | Duct distribution system efficiency |
-| EnergyPlus Engineering Reference | Film coefficients, water mains, performance curves, defrost, latent degradation |
+| EnergyPlus Engineering Reference | Film coefficients, water mains, performance curves, defrost |
 | OCHRE (NREL) | Primary reference oracle for equipment and whole-building parity testing |
 | PsychroLib | Cross-validation of psychrometric functions |
 | ISA 1976 / ICAO Doc 7488 | Standard atmosphere for altitude corrections |
 | Walker & Wilson 1998 | AIM-2 infiltration model |
 | Burch & Christensen 2007 | Water mains temperature model |
-| Henderson & Rengarajan (ASHRAE RP-1120) | Latent degradation model for cooling coils |
 | AHRI 210/240 | HVAC rating conditions for performance curves |
 
 ### OCHRE Reference

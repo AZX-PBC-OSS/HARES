@@ -80,7 +80,7 @@ fn bldg0000007_config() -> DwellingConfig {
     }
 }
 
-/// The supply loop of the fixture's own water heater, so a probe heater can
+/// The supply loop of the fixture's own water heater, so an added heater can
 /// join a frozen port table that already carries that loop's accumulator.
 fn fixture_water_heater_loop(dwelling: &Dwelling) -> LoopId {
     dwelling
@@ -93,7 +93,7 @@ fn fixture_water_heater_loop(dwelling: &Dwelling) -> LoopId {
         .expect("the fixture carries a storage water heater with a supply loop")
 }
 
-fn probe_water_heater(
+fn loop_water_heater(
     name: &str,
     loop_id: LoopId,
     zone_type: Option<&str>,
@@ -153,8 +153,8 @@ fn ambient_water_heater_joins_after_stepping_has_begun() {
             dwelling.step().expect("fixture steps");
         }
         let loop_id = fixture_water_heater_loop(&dwelling);
-        let heater = probe_water_heater("Probe WH", loop_id, Some(location), dwelling.latest_env())
-            .unwrap_or_else(|err| panic!("{location}: probe heater inits: {err}"));
+        let heater = loop_water_heater("Added WH", loop_id, Some(location), dwelling.latest_env())
+            .unwrap_or_else(|err| panic!("{location}: added heater inits: {err}"));
         dwelling
             .add_equipment(heater)
             .unwrap_or_else(|err| panic!("{location}: add after step 3 must succeed: {err}"));
@@ -170,7 +170,7 @@ fn ambient_water_heater_joins_after_stepping_has_begun() {
 fn water_heater_without_zone_or_location_fails_init() {
     let dwelling = Dwelling::from_config(bldg0000007_config()).expect("dwelling builds");
     let loop_id = fixture_water_heater_loop(&dwelling);
-    let err = probe_water_heater("Unplaced WH", loop_id, None, dwelling.latest_env())
+    let err = loop_water_heater("Unplaced WH", loop_id, None, dwelling.latest_env())
         .err()
         .expect("no zone_id and no location must fail init");
     assert!(
@@ -942,8 +942,8 @@ fn the_equivalent_battery_holds_the_multiplied_zone_capacitance() {
 /// A home whose HPXML has neither a ClimateZoneIECC nor a water heater
 /// location takes its IECC zone from the weather station, as OS-HPXML
 /// does, and the water heater default follows that zone: `base.xml` has a
-/// conditioned basement, which IECC 5B (Denver) picks, while IECC 1A
-/// (Miami) has only garage and conditioned space in its hierarchy.
+/// conditioned basement, which IECC 5B picks, while IECC 1A has only
+/// garage and conditioned space in its hierarchy.
 #[test]
 fn water_heater_default_follows_the_weather_station_climate_zone() {
     let sample = project_root().join("vendors/OCHRE/test/OS-HPXML Sample Files/base.xml");
@@ -1004,11 +1004,18 @@ struct DuctZoneObservations {
     /// unconditioned duct zones (the `DuctLoss` category) each step.
     duct_loss_w: Vec<f64>,
     /// The served conditioned zone's delivered heating (`HvacHeating`) and
-    /// cooling (`HvacCooling`, negative) each step.
+    /// cooling (`HvacCooling`, negative) each step. `served_cooling_w` is the
+    /// sensible net the zone receives; the coil's latent removal reaches the
+    /// zone through the humidity port and is carried by
+    /// `equipment_latent_cooling_w` below.
     served_heating_w: Vec<f64>,
     served_cooling_w: Vec<f64>,
     /// The ducted HVAC equipment's reported post-DSE thermal output each step.
     equipment_output_w: Vec<f64>,
+    /// The ducted HVAC equipment's reported post-DSE latent cooling each step
+    /// (negative when cooling). This is the conditioned delivery after the
+    /// duct zone's latent share, complementing the sensible-only solver gain.
+    equipment_latent_cooling_w: Vec<f64>,
     /// The run's `envelope_loads_kwh.duct_loss_kwh` (metrics were requested).
     envelope_duct_loss_kwh: f64,
     /// The unconditioned thermal port the built ducted HVAC declares.
@@ -1099,6 +1106,7 @@ fn observe_duct_zone_run(
         served_heating_w: Vec::with_capacity(hours as usize),
         served_cooling_w: Vec::with_capacity(hours as usize),
         equipment_output_w: Vec::with_capacity(hours as usize),
+        equipment_latent_cooling_w: Vec::with_capacity(hours as usize),
         envelope_duct_loss_kwh: 0.0,
         duct_zone_id,
         zone_delivered_wh: Vec::new(),
@@ -1132,6 +1140,17 @@ fn observe_duct_zone_run(
                     *end_use == EndUse::HVAC_HEATING || *end_use == EndUse::HVAC_COOLING
                 })
                 .filter_map(|eq| eq.core_output().flows.thermal_output_w)
+                .sum(),
+        );
+        observations.equipment_latent_cooling_w.push(
+            dwelling
+                .equipment()
+                .iter()
+                .filter(|eq| {
+                    let end_use = &eq.descriptor().end_use;
+                    *end_use == EndUse::HVAC_COOLING
+                })
+                .filter_map(|eq| eq.core_output().flows.latent_cooling_w)
                 .sum(),
         );
     }
@@ -1279,29 +1298,39 @@ fn served_zone_receives_only_the_dse_share() {
     );
 
     // The heat pump's cooling split into the conditioned zone and the
-    // crawlspace: the served zone's cooling is the post-DSE delivery, the
-    // duct zone the remainder.
+    // crawlspace: the served zone's sensible net plus the coil's latent
+    // removal is the post-DSE delivery, and the duct zone carries the remainder.
     let summer = observe_duct_zone_run("bldg0442669", "G4100510_2018.csv", -8, 7, 15, 24, None);
     let mut cooling_steps = 0;
-    for ((duct, served), output) in summer
-        .duct_loss_w
-        .iter()
-        .zip(&summer.served_cooling_w)
-        .zip(&summer.equipment_output_w)
+    let mut latent_cooling_steps = 0;
+    for ((duct, served), (output, latent)) in
+        summer.duct_loss_w.iter().zip(&summer.served_cooling_w).zip(
+            summer
+                .equipment_output_w
+                .iter()
+                .zip(&summer.equipment_latent_cooling_w),
+        )
     {
         if *duct >= -1.0 || *output >= -1.0 {
             continue;
         }
+        let delivered = served + latent;
         assert!(
-            (served - output).abs() <= 1e-6 * output.abs(),
-            "the served zone's cooling {served} W must equal the unit's post-DSE \
-             output {output} W, not the full gross"
+            (delivered - output).abs() <= 1e-6 * output.abs(),
+            "the served zone's cooling {served} W plus the coil's latent {latent} W \
+             must equal the unit's post-DSE output {output} W, not the full gross"
         );
         cooling_steps += 1;
+        latent_cooling_steps += usize::from(*latent < -1.0);
     }
     assert!(
         cooling_steps > 0,
         "the cooling run must carry a duct-loss step"
+    );
+    assert!(
+        latent_cooling_steps > 0,
+        "the compared cooling steps must exercise the latent term, not reduce to the old \
+         sensible-only assertion"
     );
 }
 

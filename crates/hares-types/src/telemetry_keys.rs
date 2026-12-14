@@ -403,20 +403,6 @@ pub const BIQUADRATIC_CURVE_SOURCE: &str = "biquadratic_curve_source";
 /// scope: internal
 pub const HIGH_SIDE_CURVE_CLAMPED_SPEED_FRAC: &str = "high_side_curve_clamped_speed_frac";
 
-/// 1.0 when the Henderson-Rengarajan latent degradation model is active for
-/// the current cooling step, 0.0 otherwise. Observe-only diagnostic.
-///
-/// scope: internal
-pub const LATENT_DEGRADATION_ACTIVE: &str = "latent_degradation_active";
-
-/// Steady-state SHR from the coil bypass-factor solution before the
-/// Henderson-Rengarajan part-load latent degradation is applied. Paired with
-/// the always-set `SHR` (post-degradation) to quantify the degradation
-/// magnitude offline. Observe-only diagnostic.
-///
-/// scope: internal
-pub const SHR_BEFORE_DEGRADATION: &str = "shr_before_degradation";
-
 // ── Battery / EV / storage ──────────────────────────────────────────────────
 
 /// scope: internal — SOC output comes from CoreOutput, not telemetry key
@@ -1332,8 +1318,6 @@ mod tests {
             EIR_RATIO,
             BIQUADRATIC_CURVE_SOURCE,
             HIGH_SIDE_CURVE_CLAMPED_SPEED_FRAC,
-            LATENT_DEGRADATION_ACTIVE,
-            SHR_BEFORE_DEGRADATION,
             // Battery / storage
             SOC,
             OHMIC_LOSS_W,
@@ -1609,8 +1593,6 @@ mod tests {
             EIR_RATIO,
             BIQUADRATIC_CURVE_SOURCE,
             HIGH_SIDE_CURVE_CLAMPED_SPEED_FRAC,
-            LATENT_DEGRADATION_ACTIVE,
-            SHR_BEFORE_DEGRADATION,
             // Battery / storage
             SOC,
             OHMIC_LOSS_W,

@@ -73,8 +73,6 @@
   ├─────────────────────────────────────────┼──────────────────┼────────────────────────┤
   │ SHR / latent cooling                    │ Yes              │ Yes                    │
   ├─────────────────────────────────────────┼──────────────────┼────────────────────────┤
-  │ Henderson-Rengarajan latent degradation │ Yes              │ Yes                    │
-  ├─────────────────────────────────────────┼──────────────────┼────────────────────────┤
   │ Crankcase heater                        │ Yes              │ Yes                    │
   ├─────────────────────────────────────────┼──────────────────┼────────────────────────┤
   │ Duct DSE losses                         │ Yes (ASHRAE 152) │ Yes (multiplier-based) │
@@ -126,7 +124,7 @@
   │ HPWH evaporator zone cooling │ Yes   │ Yes (SHR=0.88)    │
   └──────────────────────────────┴───────┴───────────────────┘
 
-  Gap: Inversion mixing (preventing unphysical temperature inversions in tank) — present in OCHRE, not confirmed in HARES.
+  Gap: Inversion mixing (preventing unphysical temperature inversions in tank): present in OCHRE, not confirmed in HARES.
 
   Humidity / Latent
 
@@ -146,7 +144,7 @@
 
   Key Gaps Summary
 
-  1. Dynamic film coefficients — OCHRE uses TARP (wind/tilt-dependent convection); HARES uses fixed values
-  2. Dynamic duct DSE — OCHRE computes from duct properties per ASHRAE 152; HARES uses a static multiplier
-  3. Tank inversion mixing — confirmed in OCHRE, needs verification in HARES
+  1. Dynamic film coefficients: OCHRE uses TARP (wind/tilt-dependent convection); HARES uses fixed values
+  2. Dynamic duct DSE: OCHRE computes from duct properties per ASHRAE 152; HARES uses a static multiplier
+  3. Tank inversion mixing: confirmed in OCHRE, needs verification in HARES
 

@@ -558,12 +558,19 @@ pub struct HvacControlState {
 /// `raw` is the output-unclamped curve value (capacity curves keep their
 /// pre-clamp sign for the raw-ratio diagnostic); `flow_adjusted` is the
 /// flow-fraction-corrected, output-clamped value the physics uses;
-/// `high_side_clamped` reports that the blend reused the last speed stage's
-/// curve because the low stage was already the last one.
+/// `flow_adjusted_low` and `flow_adjusted_high` are the two un-blended stage
+/// values the linear blend interpolates, carried on the stack so a caller
+/// that must reason per stage (the multi-speed coil SHR blend) reuses them
+/// without a second curve evaluation; `high_side_clamped` reports that the
+/// blend reused the last speed stage's curve because the low stage was
+/// already the last one. A discrete read (`speed_frac <= 0.0`) evaluates only
+/// the low stage, so both stage fields carry its value.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BiquadraticStageEvaluation {
     pub raw: f64,
     pub flow_adjusted: f64,
+    pub flow_adjusted_low: f64,
+    pub flow_adjusted_high: f64,
     pub high_side_clamped: bool,
 }
 
@@ -1721,7 +1728,7 @@ impl HvacEquipment {
             _ => curve_index,
         };
         let raw = self.evaluate_biquadratic_raw(temperature_curve_index, t_indoor_c, t_outdoor_c);
-        let (_, flow_adjusted) = self.evaluate_biquadratic_with_flow_at_stage(
+        let (_, flow_adjusted_low) = self.evaluate_biquadratic_with_flow_at_stage(
             temperature_curve_index,
             curve_index,
             t_indoor_c,
@@ -1731,7 +1738,9 @@ impl HvacEquipment {
         if speed_frac <= 0.0 {
             return BiquadraticStageEvaluation {
                 raw,
-                flow_adjusted,
+                flow_adjusted: flow_adjusted_low,
+                flow_adjusted_low,
+                flow_adjusted_high: flow_adjusted_low,
                 high_side_clamped: false,
             };
         }
@@ -1756,7 +1765,9 @@ impl HvacEquipment {
         );
         BiquadraticStageEvaluation {
             raw: raw * (1.0 - speed_frac) + raw_high * speed_frac,
-            flow_adjusted: flow_adjusted * (1.0 - speed_frac) + flow_adjusted_high * speed_frac,
+            flow_adjusted: flow_adjusted_low * (1.0 - speed_frac) + flow_adjusted_high * speed_frac,
+            flow_adjusted_low,
+            flow_adjusted_high,
             high_side_clamped,
         }
     }
@@ -2236,8 +2247,9 @@ mod tests {
     }
 
     /// `interpolated_biquadratic` returns the exact linear blend of the low and
-    /// high stage curves at a fractional bracket weight, and reads only the low
-    /// curve at a zero weight.
+    /// high stage curves at a fractional bracket weight, reads only the low
+    /// curve at a zero weight, and exposes both un-blended stage values for a
+    /// caller that reasons per stage.
     #[test]
     fn interpolated_biquadratic_blends_stage_curves_linearly() {
         let mut hvac = HvacEquipment::new(HvacEquipmentType::Other, ZoneId(1));
@@ -2255,6 +2267,16 @@ mod tests {
             cap.flow_adjusted
         );
         assert!((cap.raw - 1.5).abs() < 1e-12);
+        assert!(
+            (cap.flow_adjusted_low - 1.0).abs() < 1e-12,
+            "the low stage value must be the un-blended stage-0 curve, got {}",
+            cap.flow_adjusted_low
+        );
+        assert!(
+            (cap.flow_adjusted_high - 3.0).abs() < 1e-12,
+            "the high stage value must be the un-blended stage-1 curve, got {}",
+            cap.flow_adjusted_high
+        );
         assert!(!cap.high_side_clamped);
 
         let eir = hvac.interpolated_biquadratic(1, 0.25, 2, 19.0, 35.0, 1.0);
@@ -2269,6 +2291,14 @@ mod tests {
             (low.flow_adjusted - 1.0).abs() < 1e-12,
             "a zero weight must read the low stage alone, got {}",
             low.flow_adjusted
+        );
+        assert!(
+            (low.flow_adjusted_low - 1.0).abs() < 1e-12
+                && (low.flow_adjusted_high - 1.0).abs() < 1e-12,
+            "a discrete read evaluates only the low stage, so both stage \
+             values carry it; got low={} high={}",
+            low.flow_adjusted_low,
+            low.flow_adjusted_high
         );
     }
 
@@ -2671,14 +2701,14 @@ mod tests {
     /// past the configured curve set clamps to the last same-type
     /// curve, and the firing is recorded at the site whose count the
     /// dwelling's census drains beside the equipment health counter.
-    /// A firing that went uncounted fails the probe.
+    /// A firing that went uncounted fails the test.
     #[cfg(feature = "observe")]
     #[test]
     fn clamp_census_counts_the_curve_index_clamp() {
         use hares_types::clamp_census::{self, ClampSite};
 
         // Drain whatever an earlier test left on this thread's tally:
-        // the probe asserts its own firing.
+        // the test asserts its own firing.
         let _ = clamp_census::take();
 
         let mut hvac = HvacEquipment::new(HvacEquipmentType::Other, ZoneId(1));
@@ -2691,20 +2721,20 @@ mod tests {
             1,
             "the out-of-bounds curve evaluation records its clamp"
         );
-        assert_eq!(census.total(), 1, "no other site fires in this probe");
+        assert_eq!(census.total(), 1, "no other site fires in this test");
     }
 
     /// The clamp census counts the part-load flow fraction's bounds: a
     /// flow fraction outside the configured `[ff_min, ff_max]` is held
     /// to the bounds before the ff quadratic evaluates, and the firing
-    /// is recorded. A firing that went uncounted fails the probe.
+    /// is recorded. A firing that went uncounted fails the test.
     #[cfg(feature = "observe")]
     #[test]
     fn clamp_census_counts_the_flow_fraction_bounds() {
         use hares_types::clamp_census::{self, ClampSite};
 
         // Drain whatever an earlier test left on this thread's tally:
-        // the probe asserts its own firing.
+        // the test asserts its own firing.
         let _ = clamp_census::take();
 
         let mut hvac = HvacEquipment::new(HvacEquipmentType::Other, ZoneId(1));
@@ -2718,7 +2748,7 @@ mod tests {
             1,
             "the out-of-bounds flow fraction records its clamp"
         );
-        assert_eq!(census.total(), 1, "no other site fires in this probe");
+        assert_eq!(census.total(), 1, "no other site fires in this test");
     }
 
     #[test]
