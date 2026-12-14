@@ -11,37 +11,127 @@ For published-tool-validated correctness testing, see:
 - `tests/bestest/`: ANSI/ASHRAE 140-2023 Cases 600, 600FF, 640, 900,
   900FF against the Annex B8 published bands (Tables B8-1, B8-2 and
   B8-5).
-- `tests/fixtures/parity/ashrae_rc_reference.json` — independently derived RC
+- `tests/fixtures/parity/ashrae_rc_reference.json`: independently derived RC
   reference (ASHRAE HoF + EnergyPlus Eng. Ref.) for static envelope checks.
 
 ## Fixture layout
 
-Each fixture directory is identified by climate/equipment mix and is expected
-to contain:
+Each fixture directory is identified by climate/equipment mix and holds:
 
 - `building.xml`
 - `schedule.csv`
 - `weather.epw`
-- `reference_output.parquet` — OCHRE output (ballpark reference only)
+- `weather_ochre_hold_<time_res>s.epw`: the Python adapter's zero-order hold
+  of `weather.epw` onto the fixture's step; HARES reads this held file to
+  match the stepped weather in OCHRE's reference
+- `reference_output.parquet`: OCHRE output (ballpark reference only)
 - `config.toml`
 
-Current scaffold includes 10 fixture directories with `building.xml` +
-`config.toml` baselines:
+The 13 complete fixtures are:
 
 - `cz2a_gas_furnace_ac_res_wh`
+- `cz2a_pv_ev`
 - `cz4a_ashp_hpwh`
-- `cz5a_minisplit_gas_wh`
-- `cz6b_resistance_res_wh`
-- `cz4a_pv_only`
+- `cz4a_ashp_hpwh_active`
 - `cz4a_battery_only`
 - `cz4a_pv_battery`
+- `cz4a_pv_only`
+- `cz5a_ev_charging`
 - `cz5a_ev_only`
-- `cz2a_pv_ev`
+- `cz5a_minisplit_gas_wh`
 - `cz6b_pv_battery_ev`
+- `cz6b_resistance_res_wh`
+- `resstock_bldg0112631_24h`
 
-To activate a fixture for numeric ballpark checks, add `schedule.csv`,
-`weather.epw`, and `reference_output.parquet` generated from OCHRE with
-matching inputs.
+## Metric contract
+
+The harness derives each fixture's required metric set from a single
+`Dwelling::from_config` preparation: the equipment roster, the report
+verbosity, and whether the building declares an attic zone. No fixture
+config lists its metrics, so a metric cannot be dropped from a run by a
+stale hand-maintained list, and every derived metric must produce a check or
+fail closed naming the fixture, metric, side, and expected column. The
+assembled corpus executes 70 checks across the 13 fixtures with zero skips.
+
+The per-metric checks are:
+
+- `zone_temperature_conditioned_mae_c`: the indoor temperature, exact
+  `"Temperature - Indoor (C)"` on both sides.
+- `zone_temperature_unconditioned_mae_c`: at verbosity 5 and above, an
+  unconditioned zone temperature paired by exact column name, so an Attic is
+  never compared against a Foundation.
+- `short_window_hvac_energy_relative_percent`: HVAC energy per fuel, once,
+  from the end-use totals where a frame carries them and the unit columns
+  otherwise.
+- `annual_water_heater_energy_relative_percent`: see "Water-heating
+  resolution" below.
+- `short_window_total_site_energy_relative_percent`: the whole-site electric
+  total.
+- `peak_hvac_power_relative_percent`: the maximum HVAC electric power.
+- `ev_soc_mae_absolute`: the EV state of charge on the four EV fixtures.
+
+## Water-heating resolution
+
+HARES reads its water-heating electric end-use aggregate
+(`"Water Heating End Use Electric Power (kW)"`) and never the unit-level
+columns the aggregate already sums, so a unit column cannot double-count.
+Combustion water heating sums each roster instance's own gas column once,
+converted with kWh per therm. OCHRE reads its single
+`"Water Heating Electric Power (kW)"` and `"Water Heating Gas Power
+(therms/hour)"` columns. A missing or wrong-length column fails closed with
+its fixture, metric, side, and expected column; a null or non-finite cell
+also names its row.
+
+## EV state-of-charge resolution
+
+The four EV fixtures pair HARES' exact `"Electric Vehicle SOC (-)"` against
+OCHRE's exact `"EV SOC (-)"`, checked with the `0.01` absolute-MAE band.
+
+## The active-compressor HPWH fixture
+
+`cz4a_ashp_hpwh` runs one hour on Jan 1 with a default hot tank and zero
+draws, holding the HPWH in standby. `cz4a_ashp_hpwh_active` is its sibling:
+the same building, schedule, and weather, at `verbosity = 7`, with
+`[overrides]."Heat Pump Water Heater".initial_tank_temp_c = 40.0`. That one
+`[overrides]` entry is the single source of truth for the cold start, and
+`tests/python/generate_parity_reference.py` passes the same value to OCHRE's
+native `Water Tank = {"Initial Temperature (C)": val}` kwarg.
+
+The fixture declares a `[water_heater]` active-compressor precondition the
+harness enforces on both sides before accepting its water-heating
+comparison: the roster declares exactly one Heat Pump Water Heater; HARES
+runs at least 30 steps in `OperatingMode::HeatPumpWH` with no
+`BackupElement` or `HeatingHPAndER` takeover; OCHRE carries a finite
+`[0, 1]` heat-pump on-fraction with at least 30 positive steps and never
+delivers more heat than the running compressor's capacity. The fixture
+prints its observed counts on the `hpwh_active_steps` line.
+
+Its water-heating residual is about `+2.0 %`, held by one narrow `3.0 %`
+override. HARES evaluates the compressor's wet-bulb input at the zone wet
+bulb, which the CZ4A Jan 1 midnight window puts at 3.84-4.45 C (mean
+4.06 C), and clamps it up to `DEFAULT_ZONE_TEMP_BOUNDS_C.0 = 5.0 C` in
+`crates/hares-equipment/src/water_heater/hpwh_compressor.rs`; OCHRE
+evaluates unclamped. A separate physics follow-up to widen the clamp drops
+the override inside the global `0.5 %` band.
+
+## Recorded divergence
+
+`resstock_bldg0112631_24h` locks its water-heating comparison with a
+two-sided `RecordedDivergence` band rather than ordinary parity. OCHRE's
+reference drops the fixture's `Water Fixtures (L/min)` draw (see
+`docs/alignment/DIVERGENCES.md` D-017), so HARES' gas draw sits far above the
+reference by design. The lock holds each side within `2.0 %` of its recorded
+value independently, so a drift of either side fails even as the raw
+divergence moves. The recorded anchors live in the `fixture_rule` table in
+`tests/parity/metrics.rs`.
+
+## Unsupported surfaces
+
+- Stationary battery state of charge: OCHRE v0.9.2 does not parse HPXML
+  `<Battery>`, so there is no comparable reference series.
+- String equipment-mode cycles: OCHRE omits mode strings below verbosity 7
+  and the generator's parquet writer drops non-numeric columns, so no cycle
+  count is comparable.
 
 ## Starting temperature
 
@@ -52,14 +142,16 @@ seeded; a 1-hour window then measures the two draws. A fixture's
 and `tests/python/generate_parity_reference.py` pins OCHRE to it. The
 harness fails when HARES no longer starts there or the reference does
 not, so a changed draw forces a re-pin and a regenerated reference. The
-generator seeds numpy with the fixture's `master_seed`, so a regenerated
-reference is reproducible.
+generator seeds numpy with the fixture's `master_seed` and pins
+`PYTHONHASHSEED=0` before importing OCHRE so dict and set iteration order
+stays deterministic during generation, making a regenerated reference
+byte-reproducible.
 
 ## Tolerance bands
 
 The driver at `tests/parity/mod.rs` enforces tolerances configured in
 `tests/parity/tolerance.rs`. These bands are sized relative to ASHRAE 140
-published residuals (±1 °C annual-mean zone temperature), not OCHRE-exact
-parity. Short-window (≤1 h) bands are intentionally looser than the 24–72 h
-conditioned-oracle suite to accommodate single-cycle phase offsets between
-HARES and OCHRE.
+published residuals (+/- 1 C annual-mean zone temperature), not OCHRE-exact
+parity. Short-window (1 h or less) bands are intentionally looser than the
+24-72 h conditioned-oracle suite to accommodate single-cycle phase offsets
+between HARES and OCHRE.

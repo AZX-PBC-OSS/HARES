@@ -769,7 +769,7 @@ the references' differing scopes.
   identical). On the Denver July day the merged ground-coupled basement
   holds the zone under the defaulted 78 °F cooling setpoint where the
   separate-zone model called for cooling. The committed goldens and the
-  twelve parity fixtures carry no conditioned basement and are unchanged.
+  thirteen parity fixtures carry no conditioned basement and are unchanged.
 - **Pinning tests:** `tests/conditioned_basement.rs`
   (`conditioned_basement_is_held_at_the_setpoint`,
   `conditioned_basement_loads_reach_the_hvac`),

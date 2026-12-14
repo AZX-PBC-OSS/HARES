@@ -16,12 +16,12 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import math
+import os
 import sys
 import tomllib
 from pathlib import Path
 from typing import TYPE_CHECKING
-
-from ochre_units import register_removed_units
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -32,14 +32,31 @@ VENDOR_OCHRE = ROOT / "vendors" / "OCHRE"
 
 REQUIRED_FILES = ("building.xml", "schedule.csv", "weather.epw", "config.toml")
 
+# Pin Python's string hash seed before importing OCHRE so dict and set
+# iteration order stays deterministic across generation runs. Python reads
+# PYTHONHASHSEED only at interpreter start, so re-exec once when unset or
+# different.
+DETERMINISTIC_HASH_SEED = "0"
+
+
+def _pin_hash_seed() -> None:
+    if os.environ.get("PYTHONHASHSEED") == DETERMINISTIC_HASH_SEED:
+        return
+    os.environ["PYTHONHASHSEED"] = DETERMINISTIC_HASH_SEED
+    os.execv(sys.executable, [sys.executable, *sys.argv])
+
 
 def _ensure_ochre_importable() -> None:
     vendor_str = str(VENDOR_OCHRE)
     if vendor_str not in sys.path:
         sys.path.insert(0, vendor_str)
     try:
+        # Imported inside the try block so running without the optional
+        # ochre dependency group (which provides pint for ochre_units) fails
+        # with the actionable uv command below instead of a raw ImportError.
         import ochre
         import ochre.utils.units
+        from ochre_units import register_removed_units
     except ImportError as exc:
         raise SystemExit(
             f"OCHRE is not importable from {VENDOR_OCHRE}. "
@@ -86,10 +103,52 @@ def _discover_fixtures() -> list[Path]:
 
 def _load_ev_config(config_path: Path) -> dict:
     """Load the fixture's optional [ev] section (the parity harness's EV
-    policy; only `ochre_event_file` is consumed here — the override keys
+    policy; only `ochre_event_file` is consumed here; the override keys
     pin the HARES side, handled by the Rust harness)."""
     cfg = tomllib.loads(config_path.read_text())
     return cfg.get("ev", {})
+
+
+def _hpwh_initial_tank_temp_c(overrides: dict, fixture_name: str) -> float | None:
+    """The fixture's validated cold-start tank temperature, or None.
+
+    Reads `[overrides."Heat Pump Water Heater"].initial_tank_temp_c`, the same
+    entry HARES applies, and returns it as a float to hand to OCHRE's native
+    `Water Tank` `Initial Temperature (C)` kwarg, so both sides start the
+    tank from one source of truth. Rejects a boolean, non-number, non-finite
+    value, or `initial_tank_temp_c` declared under another override key rather
+    than silently leaving OCHRE at its default hot tank.
+    """
+    for equipment_name, entry in overrides.items():
+        if (
+            equipment_name != "Heat Pump Water Heater"
+            and isinstance(entry, dict)
+            and "initial_tank_temp_c" in entry
+        ):
+            raise ValueError(
+                f'[{fixture_name}] [overrides."{equipment_name}"].initial_tank_temp_c is not '
+                'passed through to OCHRE; only [overrides."Heat Pump Water Heater"] is supported'
+            )
+
+    hpwh_overrides = overrides.get("Heat Pump Water Heater", {})
+    if not isinstance(hpwh_overrides, dict):
+        raise ValueError(
+            f'[{fixture_name}] [overrides."Heat Pump Water Heater"] must be a table, '
+            f"got {hpwh_overrides!r}"
+        )
+    if "initial_tank_temp_c" not in hpwh_overrides:
+        return None
+    tank_temp_c = hpwh_overrides["initial_tank_temp_c"]
+    if (
+        isinstance(tank_temp_c, bool)
+        or not isinstance(tank_temp_c, (int, float))
+        or not math.isfinite(tank_temp_c)
+    ):
+        raise ValueError(
+            f'[{fixture_name}] [overrides."Heat Pump Water Heater"]'
+            f".initial_tank_temp_c must be a finite number, got {tank_temp_c!r}"
+        )
+    return float(tank_temp_c)
 
 
 def _run_ochre_for_fixture(fixture_dir: Path) -> pd.DataFrame:
@@ -100,7 +159,9 @@ def _run_ochre_for_fixture(fixture_dir: Path) -> pd.DataFrame:
     config_path = fixture_dir / "config.toml"
     sim_cfg = _load_sim_config(config_path)
     ev_cfg = _load_ev_config(config_path)
-    ochre_cfg = tomllib.loads(config_path.read_text()).get("ochre", {})
+    fixture_cfg = tomllib.loads(config_path.read_text())
+    ochre_cfg = fixture_cfg.get("ochre", {})
+    overrides_cfg = fixture_cfg.get("overrides", {})
 
     # OCHRE draws random inputs (its starting indoor temperature,
     # Envelope.py:997-1008) through numpy's global generator, unseeded; a
@@ -120,12 +181,18 @@ def _run_ochre_for_fixture(fixture_dir: Path) -> pd.DataFrame:
     # A charging-EV fixture pins OCHRE's event-driven EV with a fixed
     # event list (see the fixture's config.toml [ev] section). The kwarg
     # propagates to every EventBasedLoad, but only event loads WITHOUT a
-    # schedule column consume it — exactly the EV (the fixture's other
+    # schedule column consume it, exactly the EV (the fixture's other
     # event loads are schedule-driven).
     if ev_cfg.get("ochre_event_file"):
         extra["equipment_event_file"] = str(
             (fixture_dir / ev_cfg["ochre_event_file"]).resolve()
         )
+    # The cold-start water heater's tank temperature: the same `[overrides]`
+    # entry HARES reads, passed natively to OCHRE's `Water Tank`
+    # `Initial Temperature (C)` kwarg (WaterHeater.py, Water.py).
+    tank_temp_c = _hpwh_initial_tank_temp_c(overrides_cfg, fixture_dir.name)
+    if tank_temp_c is not None:
+        extra["Water Tank"] = {"Initial Temperature (C)": tank_temp_c}
 
     dwelling = OchreDwelling(
         name=f"parity_ref_{fixture_dir.name}",
@@ -202,6 +269,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
+    _pin_hash_seed()
     args = parse_args()
     _ensure_ochre_importable()
 

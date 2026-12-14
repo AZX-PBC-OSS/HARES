@@ -1,5 +1,7 @@
 mod corpus;
+mod metrics;
 mod tolerance;
+mod water_heater_policy;
 
 use hares_core::DwellingSettings;
 use hares_input::{DefaultsSource, InputSource, WeatherInput};
@@ -13,77 +15,22 @@ use corpus::{
     parity_fixture_root,
 };
 use hares_core::{DwellingConfig, SimulationEngine};
-use hares_input::{SimulationConfig, parse_hpxml, resolve_equipment};
+use hares_input::{Selection, SimulationConfig, parse_hpxml, resolve_equipment};
 use hares_input::{defaults::DefaultsStore, hpxml::ZoneType};
-use hares_types::telemetry_keys as tk;
+use hares_types::{EndUse, telemetry_keys as tk};
+use metrics::{
+    INDOOR_TEMPERATURE_COLUMN, ReconciledInstance, compare_metrics, integrate_kw_series,
+    required_metrics,
+};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde::Deserialize;
-use tolerance::{
-    ANNUAL_WATER_HEATER_ENERGY_REL_PCT_MAX, BATTERY_SOC_MAE_ABS_MAX,
-    EQUIPMENT_MODE_CYCLE_COUNT_REL_PCT_MAX, MetricCheck, PEAK_HVAC_POWER_REL_PCT_MAX,
-    SHORT_WINDOW_HVAC_ENERGY_REL_PCT_MAX, SHORT_WINDOW_TOTAL_SITE_ENERGY_REL_PCT_MAX,
-    ZONE_TEMP_CONDITIONED_C_MAE_MAX, ZONE_TEMP_UNCONDITIONED_C_MAE_MAX, check_absolute_mae,
-    check_relative_percent,
+use tolerance::MetricCheck;
+use water_heater_policy::{
+    WaterHeaterFixturePolicy, require_active_compressor, validate_active_compressor_authoring,
 };
 
-const METRIC_ZONE_TEMP_CONDITIONED: &str = "zone_temperature_conditioned_mae_c";
-const METRIC_ZONE_TEMP_UNCONDITIONED: &str = "zone_temperature_unconditioned_mae_c";
-const METRIC_SHORT_WINDOW_HVAC_ENERGY: &str = "short_window_hvac_energy_relative_percent";
-const METRIC_ANNUAL_WATER_HEATER_ENERGY: &str = "annual_water_heater_energy_relative_percent";
-const METRIC_SHORT_WINDOW_TOTAL_SITE_ENERGY: &str =
-    "short_window_total_site_energy_relative_percent";
-const METRIC_PEAK_HVAC_POWER: &str = "peak_hvac_power_relative_percent";
-const METRIC_BATTERY_SOC: &str = "battery_soc_mae_absolute";
-const METRIC_EQUIPMENT_MODE_CYCLES: &str = "equipment_mode_cycle_count_relative_percent";
-
-/// Per-fixture tolerance override for a metric whose residual exceeds the
-/// default band of `tolerance.rs` for a cause established with evidence.
-/// OCHRE is a comparison point, not a correctness oracle
-/// (tests/fixtures/parity/README.md); an override stands only on a
-/// measured cause, written beside it.
-///
-/// The comparison itself is fair first: both sides start each window from
-/// the same indoor temperature (each fixture's `[ochre]
-/// initial_temp_setpoint_c`, the generator's pin on OCHRE's unseeded
-/// draw), and HVAC energy counts each fuel once, from the end-use totals
-/// where a frame has them.
-fn fixture_override(fixture_id: &str, metric: &'static str) -> Option<f64> {
-    match (fixture_id, metric) {
-        // cz6b_resistance_res_wh: both models cycle the resistance element
-        // at its rating from the same pinned start, but the two envelope
-        // models put the same total capacitance in different places, the
-        // cycling phase differs, and the one-hour window ends mid-cycle:
-        // HARES delivers 22.06 % less HVAC energy and 20.89 % less total
-        // site than OCHRE over the window (24 on-minutes against 30, plus
-        // the blower power OCHRE's end-use column carries and HARES puts
-        // outside it). The indoor temperatures agree to 0.41 C, inside the
-        // 0.6 C band. Class (a): OCHRE's fitted RC network is its own
-        // simplification of the constructions HARES follows
-        // (DIVERGENCES D-012); the bands are the measured residuals plus
-        // margin.
-        ("cz6b_resistance_res_wh", METRIC_SHORT_WINDOW_HVAC_ENERGY) => Some(23.1),
-        ("cz6b_resistance_res_wh", METRIC_SHORT_WINDOW_TOTAL_SITE_ENERGY) => Some(21.9),
-        // resstock_bldg0112631_24h: a lock on a 24 h window that predates
-        // this triage, measured 25.4 %; its cause is not yet established;
-        // the defect ledger carries the open question.
-        ("resstock_bldg0112631_24h", METRIC_PEAK_HVAC_POWER) => Some(25.7),
-        // resstock_bldg0112631_24h: the zone temperature band is re-sized to
-        // the observed residual plus margin. The fixture's
-        // SimulationControl/TemperatureCapacitanceMultiplier (1.0) is the
-        // pre-v1.11 element OS-HPXML v1.12 no longer reads, so the zone
-        // takes the default multiplier 7 (OCHRE applies 7 to every zone
-        // too), and the appliance, plug-load and lighting radiant split
-        // (D-005, D-006, D-007) enters with it: the residual moved 0.441 to
-        // 0.616 C. The attic's non-gable roofs take OS-HPXML's square hip.
-        // The floor geometry's outward tilt (a FloorOrCeiling "floor" faces
-        // down, taking the reduced interior film and the beam distribution)
-        // re-measured the residual at 0.310 C; the band keeps its margin.
-        ("resstock_bldg0112631_24h", METRIC_ZONE_TEMP_CONDITIONED) => Some(0.63),
-        _ => None,
-    }
-}
-
 #[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct FixtureConfig {
     #[serde(default)]
     simulation: Option<toml::Table>,
@@ -92,8 +39,8 @@ struct FixtureConfig {
     #[serde(default)]
     property_parity: Option<PropertyParityExpectations>,
     /// EV fixture policy (see `ev_override`): models the vehicle the
-    /// heaterless, thermally-unmodeled OCHRE reference models, and — for
-    /// charging fixtures — the discharged vehicle both simulators charge
+    /// heaterless, thermally-unmodeled OCHRE reference models, and, for
+    /// charging fixtures, the discharged vehicle both simulators charge
     /// deterministically in-window.
     #[serde(default)]
     ev: Option<EvFixturePolicy>,
@@ -108,27 +55,34 @@ struct FixtureConfig {
     /// owns the `"Electric Vehicle"` key.
     #[serde(default)]
     overrides: Option<toml::Table>,
+    /// The optional `[water_heater]` active-compressor precondition: declaring
+    /// this section enables the dual-sided HPWH gate enforced by
+    /// `require_active_compressor` before the fixture's water-heating
+    /// comparison is accepted.
+    #[serde(default)]
+    water_heater: Option<WaterHeaterFixturePolicy>,
 }
 
 /// The generator's pins on OCHRE. `initial_temp_setpoint_c` is the indoor
 /// temperature HARES starts the window from, to which OCHRE's unseeded
 /// starting draw is pinned; the harness checks both still hold it.
 #[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct OchrePins {
     initial_temp_setpoint_c: Option<f64>,
 }
 
 /// The per-fixture `[ev]` section: keys merged into the `"Electric
 /// Vehicle"` equipment override. `heater_power_w = 0` is forced for every
-/// EV fixture (OCHRE's EV model has no pack thermal state at all — running
+/// EV fixture (OCHRE's EV model has no pack thermal state at all: running
 /// HARES's preconditioning heater against the reference would be a
 /// one-sided divergence blowing the bands by design). `initial_soc`,
 /// `battery_temp_c`, and `charging_strategy` pin the deterministic
-/// charging scenario on the HARES side; the OCHRE side is pinned by the
-/// event file named in the section's `ochre_event_file` key, which the
-/// Python reference generator consumes and this harness deliberately
-/// ignores (it is not an equipment-override key).
+/// charging scenario on the HARES side; `ochre_event_file` pins the OCHRE
+/// side in `tests/python/generate_parity_reference.py` and is declared here
+/// so unknown `[ev]` fields still fail closed.
 #[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct EvFixturePolicy {
     #[serde(default)]
     initial_soc: Option<f64>,
@@ -138,9 +92,16 @@ struct EvFixturePolicy {
     charging_strategy: Option<String>,
     #[serde(default)]
     heater_power_w: Option<f64>,
+    #[serde(default)]
+    #[expect(
+        dead_code,
+        reason = "consumed by tests/python/generate_parity_reference.py; declared here so unknown [ev] fields fail closed"
+    )]
+    ochre_event_file: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct PropertyParityExpectations {
     #[serde(default)]
     equipment_names: Vec<String>,
@@ -152,18 +113,9 @@ struct PropertyParityExpectations {
     conditioned_zone_count: Option<usize>,
 }
 
-#[derive(Debug)]
-struct FixtureRunResult {
-    fixture_id: String,
-    checks: Vec<MetricCheck>,
-    skipped_metrics: Vec<&'static str>,
-}
-
+/// Every complete parity fixture must satisfy its derived metric contract
+/// against the committed OCHRE reference within the configured tolerance bands.
 #[test]
-// Real gate: the corpus is drift-locked at measured baselines (overrides in
-// this file), so any band violation fails with the fixture and metric named.
-// The previous known-open xfail marker came off when the drift locks made
-// every fixture pass within band.
 fn parity_outputs_against_reference_corpus() {
     let discovered = discover_fixtures().expect("failed to discover parity fixtures");
     let mut complete = Vec::new();
@@ -189,34 +141,21 @@ fn parity_outputs_against_reference_corpus() {
     }
 
     let mut failures = Vec::new();
+    let mut total_checks = 0usize;
     for fixture in &complete {
         match run_and_compare_fixture(fixture) {
-            Ok(result) => {
-                eprintln!(
-                    "[parity] fixture={} checks={}",
-                    result.fixture_id,
-                    result.checks.len()
-                );
-                for check in &result.checks {
+            Ok(checks) => {
+                total_checks += checks.len();
+                eprintln!("[parity] fixture={} checks={}", fixture.id, checks.len());
+                for check in &checks {
                     eprintln!("  {}", check.summary_line());
                 }
-                if !result.skipped_metrics.is_empty() {
-                    eprintln!(
-                        "  SKIP {}",
-                        result
-                            .skipped_metrics
-                            .iter()
-                            .map(|m| m.to_string())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    );
-                }
 
-                for check in result.checks {
+                for check in checks {
                     if !check.passed {
                         failures.push(format!(
                             "fixture={} metric={} expected={} actual_deviation={:.6}",
-                            result.fixture_id, check.metric, check.band, check.actual
+                            fixture.id, check.metric, check.band, check.deviation
                         ));
                     }
                 }
@@ -230,6 +169,22 @@ fn parity_outputs_against_reference_corpus() {
         "parity tolerance violations:\n{}",
         failures.join("\n")
     );
+    assert!(
+        total_checks > 0,
+        "parity corpus executed zero checks across {} fixtures",
+        complete.len()
+    );
+    if std::env::var_os("HARES_PARITY_FIXTURE_ROOT").is_none() {
+        assert!(
+            complete.len() >= 13,
+            "the committed parity corpus holds at least 13 complete fixtures; found {}",
+            complete.len()
+        );
+        assert!(
+            total_checks >= 70,
+            "the committed parity corpus must execute at least 70 derived checks; executed {total_checks}"
+        );
+    }
 }
 
 /// The row-aligned column reader: every column a `Vec<Option<f64>>` over
@@ -273,40 +228,47 @@ fn read_parquet_option_columns(path: &Path) -> Result<BTreeMap<String, Vec<Optio
     Ok(columns)
 }
 
-/// One instance's side of the reconciliation, from the dwelling's own
-/// roster: the column prefix (the instance name the columns are written
-/// under) and the end use the rollup groups it by.
-struct ReconciledInstance {
-    name: String,
-    end_use: String,
-    /// The heat-pump-heater column family's gate: the instance declares
-    /// the pan heater power, and no other heating equipment does.
-    is_hp_heater: bool,
+/// The one prepared dwelling every per-fixture derivation reads: the roster
+/// the metric contract and the water-heating resolver share, and the initial
+/// indoor temperature the pinned-start check compares against. Built once,
+/// before the engine consumes the config, so the roster and the run cannot
+/// disagree about what the fixture declares.
+struct PreparedFixture {
+    roster: Vec<ReconciledInstance>,
+    start_c: Option<f64>,
 }
 
-/// Reads the roster the run will record: one entry per equipment
-/// instance, in construction order. The dwelling is dropped after the
-/// read; the run rebuilds from the same config.
-fn roster_for(dwelling_config: &DwellingConfig) -> Result<Vec<ReconciledInstance>, String> {
+fn prepare_fixture(dwelling_config: &DwellingConfig) -> Result<PreparedFixture, String> {
     let dwelling = hares_core::Dwelling::from_config(dwelling_config.clone())
-        .map_err(|err| format!("dwelling for the roster: {err}"))?;
-    let roster = dwelling
+        .map_err(|err| format!("dwelling for the fixture preparation: {err}"))?;
+    let roster = roster_for(&dwelling);
+    let start_c = dwelling
+        .latest_env()
+        .zones
+        .first()
+        .map(|zone| zone.temperature_c);
+    Ok(PreparedFixture { roster, start_c })
+}
+
+/// Reads the roster the run will record: one entry per equipment instance,
+/// in construction order.
+fn roster_for(dwelling: &hares_core::Dwelling) -> Vec<ReconciledInstance> {
+    dwelling
         .equipment()
         .iter()
         .map(|eq| {
             let d = eq.descriptor();
             ReconciledInstance {
                 name: d.name.clone(),
-                end_use: d.end_use.display_name().to_string(),
+                end_use: d.end_use.clone(),
+                fuel: d.fuel,
                 is_hp_heater: d
                     .telemetry_fields
                     .iter()
                     .any(|field| field.name.as_ref() == tk::PAN_HEATER_KW),
             }
         })
-        .collect();
-    drop(dwelling);
-    Ok(roster)
+        .collect()
 }
 
 /// The hybrid sum tolerance: an absolute floor plus a share of the
@@ -390,8 +352,8 @@ fn ochre_fixtures_reconcile_every_end_use() {
         }
     }
     assert!(
-        complete.len() >= 12,
-        "the OCHRE parity corpus holds 12 complete fixtures; found {} (incomplete: {:?})",
+        complete.len() >= 13,
+        "the OCHRE parity corpus holds 13 complete fixtures; found {} (incomplete: {:?})",
         complete.len(),
         incomplete
     );
@@ -435,12 +397,18 @@ const OCHRE_OTHER_EQUIPMENT: &[&str] = &[
 /// electric power columns for the members OCHRE aggregates, integrated over
 /// the window in kWh. Null cells (a member's documented pre-reconcile
 /// absence) contribute nothing.
-fn ochre_other_kwh(columns: &BTreeMap<String, Vec<Option<f64>>>) -> f64 {
-    OCHRE_OTHER_EQUIPMENT
-        .iter()
-        .filter_map(|name| columns.get(&format!("{name} Electric Power (kW)")))
-        .map(|series| integrate_kw_series(&option_series(series)))
-        .sum()
+fn ochre_other_kwh(
+    columns: &BTreeMap<String, Vec<Option<f64>>>,
+    time_res_s: f64,
+) -> Result<f64, String> {
+    let mut total = 0.0;
+    for name in OCHRE_OTHER_EQUIPMENT {
+        if let Some(series) = columns.get(&format!("{name} Electric Power (kW)")) {
+            total += integrate_kw_series(&option_series(series), time_res_s)
+                .map_err(|err| format!("{name} Electric Power (kW): {err}"))?;
+        }
+    }
+    Ok(total)
 }
 
 /// One run's per-equipment column as a plain series, nulls read as zero.
@@ -463,11 +431,12 @@ fn run_fixture_columns(
         )
     })?;
     let config = parse_fixture_config(&config_contents)?;
+    let sim_config = parse_simulation_config(&config_contents, &config)?;
     let output_dir =
         tempfile::tempdir().map_err(|err| format!("failed to create output directory: {err}"))?;
     let frame_path = output_dir.path().join(format!("{}.parquet", fixture.id));
     let dwelling_config =
-        fixture_dwelling_config(fixture, &config, &config_contents, &frame_path, extra)?;
+        fixture_dwelling_config(fixture, &config, sim_config, &frame_path, extra)?;
     let engine = SimulationEngine::new();
     let outcome = engine
         .run(dwelling_config)
@@ -504,6 +473,7 @@ fn resstock_mels_usage_multiplier_improves_other_parity() {
         })
         .expect("the resstock_bldg0112631_24h parity fixture is committed");
 
+    let time_res_s = fixture_time_res_s(&fixture).expect("the fixture's time resolution");
     let scaled = run_fixture_columns(&fixture, None).expect("the declared-multiplier run");
     let unscaled = run_fixture_columns(
         &fixture,
@@ -515,7 +485,7 @@ fn resstock_mels_usage_multiplier_improves_other_parity() {
         let series = columns
             .get("MELs Electric Power (kW)")
             .unwrap_or_else(|| panic!("the run carries 'MELs Electric Power (kW)'"));
-        integrate_kw_series(&option_series(series))
+        integrate_kw_series(&option_series(series), time_res_s).expect("the MELs series integrates")
     };
     let scaled_mels_kwh = mels(&scaled);
     let unscaled_mels_kwh = mels(&unscaled);
@@ -556,14 +526,16 @@ fn resstock_mels_usage_multiplier_improves_other_parity() {
         let series = reference
             .get("Other Electric Power (kW)")
             .expect("the reference carries 'Other Electric Power (kW)'");
-        integrate_kw_series(&option_series(series))
+        integrate_kw_series(&option_series(series), time_res_s)
+            .expect("the reference Other series integrates")
     };
     assert!(
         reference_other_kwh > 0.0,
         "the reference Other bucket must be non-zero, got {reference_other_kwh} kWh"
     );
-    let scaled_other_kwh = ochre_other_kwh(&scaled);
-    let unscaled_other_kwh = ochre_other_kwh(&unscaled);
+    let scaled_other_kwh = ochre_other_kwh(&scaled, time_res_s).expect("the scaled Other bucket");
+    let unscaled_other_kwh =
+        ochre_other_kwh(&unscaled, time_res_s).expect("the unscaled Other bucket");
     let scaled_error = (scaled_other_kwh - reference_other_kwh).abs() / reference_other_kwh;
     let unscaled_error = (unscaled_other_kwh - reference_other_kwh).abs() / reference_other_kwh;
     eprintln!(
@@ -665,19 +637,28 @@ fn gas_water_heater_pilot_removal_moves_energy_toward_reference() {
         })
         .expect("the cz5a_minisplit_gas_wh parity fixture is committed");
 
+    let time_res_s = fixture_time_res_s(&fixture).expect("the fixture's time resolution");
     let actual = run_fixture_columns(&fixture, None).expect("the current fixture run");
     let reference = read_parquet_option_columns(&fixture.reference_output_parquet)
         .expect("the committed reference reads");
-    let actual_therms = integrate_kw_series(&option_series(
-        actual
-            .get("Gas Water Heater Gas Power (therms/hour)")
-            .expect("the run carries the gas water heater's gas column"),
-    ));
-    let reference_therms = integrate_kw_series(&option_series(
-        reference
-            .get("Water Heating Gas Power (therms/hour)")
-            .expect("the reference carries the water heating gas column"),
-    ));
+    let actual_therms = integrate_kw_series(
+        &option_series(
+            actual
+                .get("Gas Water Heater Gas Power (therms/hour)")
+                .expect("the run carries the gas water heater's gas column"),
+        ),
+        time_res_s,
+    )
+    .expect("the actual gas series integrates");
+    let reference_therms = integrate_kw_series(
+        &option_series(
+            reference
+                .get("Water Heating Gas Power (therms/hour)")
+                .expect("the reference carries the water heating gas column"),
+        ),
+        time_res_s,
+    )
+    .expect("the reference gas series integrates");
 
     // The fixture's integrated gas-WH energy before the pilot change.
     const PREVIOUS_THERMS: f64 = 0.005118;
@@ -722,6 +703,7 @@ fn furnace_declared_specific_fan_power_reaches_the_parity_run() {
         })
         .expect("the cz2a gas-furnace parity fixture is committed");
 
+    let time_res_s = fixture_time_res_s(&fixture).expect("the fixture's time resolution");
     let actual = run_fixture_columns(&fixture, None).expect("the declared fan-power run");
     let pre_fix_default = run_fixture_columns(
         &fixture,
@@ -734,11 +716,15 @@ fn furnace_declared_specific_fan_power_reaches_the_parity_run() {
     )
     .expect("the pre-fix-default fan-power run");
     let energy = |columns: &BTreeMap<String, Vec<Option<f64>>>| {
-        integrate_kw_series(&option_series(
-            columns
-                .get("Gas Furnace Electric Power (kW)")
-                .expect("the frame carries the furnace's heating electricity"),
-        ))
+        integrate_kw_series(
+            &option_series(
+                columns
+                    .get("Gas Furnace Electric Power (kW)")
+                    .expect("the frame carries the furnace's heating electricity"),
+            ),
+            time_res_s,
+        )
+        .expect("the furnace electricity series integrates")
     };
     let declared_kwh = energy(&actual);
     let pre_fix_default_kwh = energy(&pre_fix_default);
@@ -803,7 +789,9 @@ fn reconcile_fixture(fixture: &ParityFixture) -> Result<(), Vec<String>> {
         ),
     };
 
-    let roster = roster_for(&dwelling_config).map_err(|err| vec![err])?;
+    let roster = prepare_fixture(&dwelling_config)
+        .map_err(|err| vec![err])?
+        .roster;
 
     // The heat-pump-heater families below iterate the roster's
     // pan-heater telemetry gate: the meter decomposition for every
@@ -845,11 +833,11 @@ fn reconcile_fixture(fixture: &ParityFixture) -> Result<(), Vec<String>> {
     let total = columns
         .get("Total Electric Power (kW)")
         .ok_or_else(|| vec![format!("{}: no Total Electric Power column", fixture.id)])?;
-    let mut end_use_names: Vec<(String, Vec<&ReconciledInstance>)> = Vec::new();
+    let mut end_use_names: Vec<(EndUse, Vec<&ReconciledInstance>)> = Vec::new();
     for instance in &roster {
         let group = end_use_names
             .iter_mut()
-            .find(|(name, _)| *name == instance.end_use)
+            .find(|(end_use, _)| *end_use == instance.end_use)
             .map(|(_, members)| members);
         match group {
             Some(members) => members.push(instance),
@@ -859,7 +847,8 @@ fn reconcile_fixture(fixture: &ParityFixture) -> Result<(), Vec<String>> {
     let mut all_instances: Vec<&ReconciledInstance> = Vec::new();
     let mut all_aggregates: Vec<String> = Vec::new();
     for (end_use, members) in &end_use_names {
-        let aggregate_name = format!("{end_use} End Use Electric Power (kW)");
+        let end_use_label = end_use.display_name();
+        let aggregate_name = format!("{end_use_label} End Use Electric Power (kW)");
         let Some(aggregate) = columns.get(&aggregate_name) else {
             failures.push(format!(
                 "{}: no aggregate column '{aggregate_name}' for {} instance(s)",
@@ -900,7 +889,7 @@ fn reconcile_fixture(fixture: &ParityFixture) -> Result<(), Vec<String>> {
                 Some(sum) => sum_close(
                     sum,
                     &terms,
-                    &format!("{}: row {row}: {end_use} end use", fixture.id),
+                    &format!("{}: row {row}: {end_use_label} end use", fixture.id),
                     &mut failures,
                 ),
                 None => failures.push(format!(
@@ -1049,11 +1038,14 @@ fn reconcile_fixture(fixture: &ParityFixture) -> Result<(), Vec<String>> {
     // fixture's furnace carries the Mode column only).
     if matches!(
         fixture.id.as_str(),
-        "cz4a_ashp_hpwh" | "cz6b_pv_battery_ev" | "cz6b_resistance_res_wh"
+        "cz4a_ashp_hpwh"
+            | "cz4a_ashp_hpwh_active"
+            | "cz6b_pv_battery_ev"
+            | "cz6b_resistance_res_wh"
     ) {
         for instance in roster
             .iter()
-            .filter(|instance| instance.end_use == "HVAC Heating")
+            .filter(|instance| instance.end_use == EndUse::HVAC_HEATING)
         {
             let prefix = &instance.name;
             let mode = required_column(
@@ -1529,7 +1521,7 @@ fn fixture_property_inputs(fixture: &DiscoveredFixture) -> Option<(String, PathB
 }
 
 /// The per-fixture EV equipment override (see `EvFixturePolicy`):
-/// `None` — a behavior-preserving no-op — for fixtures whose building
+/// `None`, a behavior-preserving no-op, for fixtures whose building
 /// carries no EV plug load. Detection reads the same element the HPXML
 /// resolver keys on (`PlugLoadType` = "electric vehicle charging"), so a
 /// future EV fixture picks the policy up automatically instead of
@@ -1562,7 +1554,7 @@ fn ev_override(
 
     let mut fields = serde_json::Map::new();
     // Forced for every EV fixture: the heaterless vehicle the OCHRE
-    // reference models (OCHRE's EV has no pack thermal state — running
+    // reference models (OCHRE's EV has no pack thermal state: running
     // HARES's preconditioning heater against it is a one-sided divergence
     // that blows the drift-locked bands by design). The divergence HARES
     // does carry (real preconditioning, beyond the OCHRE floor) is
@@ -1643,11 +1635,11 @@ fn copy_kept_output(src: &Path, dst: &Path) -> Result<(), String> {
 fn fixture_dwelling_config(
     fixture: &ParityFixture,
     config: &FixtureConfig,
-    config_contents: &str,
+    sim_config: SimulationConfig,
     frame_path: &Path,
     extra: Option<serde_json::Value>,
 ) -> Result<DwellingConfig, String> {
-    let mut sim_config = parse_simulation_config(config_contents, config)?;
+    let mut sim_config = sim_config;
     sim_config.reports = match sim_config.reports.first().cloned() {
         Some(report) => vec![hares_input::ReportSpec {
             destination: hares_input::Destination::Parquet {
@@ -1715,7 +1707,44 @@ fn merge_override_maps(
     }
 }
 
-fn run_and_compare_fixture(fixture: &ParityFixture) -> Result<FixtureRunResult, String> {
+/// The fixture's declared report verbosity, the tier its report selection
+/// names. A fixture whose report carries no verbosity selection is a
+/// harness-authoring error, not a fixture that compares nothing.
+fn report_verbosity(sim_config: &SimulationConfig) -> Result<u8, String> {
+    sim_config
+        .reports
+        .iter()
+        .find_map(|report| match report.selection {
+            Selection::Verbosity(verbosity) => Some(verbosity),
+            _ => None,
+        })
+        .ok_or_else(|| "the fixture's report declares no verbosity selection".to_string())
+}
+
+/// The fixture's validated time grid: the step in seconds and the row count
+/// the run and its reference must both span. The comparison integrates with
+/// this step and refuses any series of another length, so the grid is
+/// derived once from the single `[simulation]` source of truth.
+fn fixture_time_grid(sim_config: &SimulationConfig) -> Result<(f64, usize), String> {
+    let time_res_s = sim_config.time_res.num_seconds();
+    let duration_s = sim_config.duration.num_seconds();
+    if time_res_s <= 0 {
+        return Err(format!(
+            "[simulation] time_res must be positive, got {time_res_s} s"
+        ));
+    }
+    if duration_s % time_res_s != 0 {
+        return Err(format!(
+            "[simulation] duration ({duration_s} s) is not a whole multiple of time_res \
+             ({time_res_s} s)"
+        ));
+    }
+    let expected_rows = usize::try_from(duration_s / time_res_s)
+        .map_err(|err| format!("[simulation] timestep count: {err}"))?;
+    Ok((time_res_s as f64, expected_rows))
+}
+
+fn fixture_time_res_s(fixture: &ParityFixture) -> Result<f64, String> {
     let config_contents = fs::read_to_string(&fixture.config_toml).map_err(|err| {
         format!(
             "failed to read fixture config '{}': {err}",
@@ -1723,14 +1752,55 @@ fn run_and_compare_fixture(fixture: &ParityFixture) -> Result<FixtureRunResult, 
         )
     })?;
     let config = parse_fixture_config(&config_contents)?;
+    let sim_config = parse_simulation_config(&config_contents, &config)?;
+    fixture_time_grid(&sim_config).map(|(time_res_s, _)| time_res_s)
+}
+
+/// Whether the building declares an attic zone, the precondition for the
+/// `verbosity >= 5` unconditioned temperature comparison.
+fn building_has_attic_zone(building_xml: &Path) -> Result<bool, String> {
+    let building =
+        parse_hpxml(building_xml).map_err(|err| format!("HPXML parse for the zone set: {err}"))?;
+    Ok(building
+        .zones
+        .iter()
+        .any(|zone| matches!(zone.zone_type, ZoneType::Attic)))
+}
+
+fn run_and_compare_fixture(fixture: &ParityFixture) -> Result<Vec<MetricCheck>, String> {
+    let config_contents = fs::read_to_string(&fixture.config_toml).map_err(|err| {
+        format!(
+            "failed to read fixture config '{}': {err}",
+            fixture.config_toml.display()
+        )
+    })?;
+    let config = parse_fixture_config(&config_contents)?;
+    let sim_config = parse_simulation_config(&config_contents, &config)?;
+    let (time_res_s, expected_rows) = fixture_time_grid(&sim_config)?;
+    let verbosity = report_verbosity(&sim_config)?;
 
     let output_dir =
         tempfile::tempdir().map_err(|err| format!("failed to create output directory: {err}"))?;
     let csv_path = output_dir.path().join(format!("{}.parquet", fixture.id));
     // The harness reads the run's parquet file: the fixture's report (its
     // verbosity selection) redirected to the harness's own destination.
-    let dwelling_config =
-        fixture_dwelling_config(fixture, &config, &config_contents, &csv_path, None)?;
+    let dwelling_config = fixture_dwelling_config(fixture, &config, sim_config, &csv_path, None)?;
+
+    // One prepared dwelling per fixture, before the engine consumes the
+    // config: the roster the metric contract and the water-heating resolver
+    // share, and the start temperature the pinned-start check reads.
+    let prepared = prepare_fixture(&dwelling_config)?;
+    let roster = prepared.roster;
+    let has_attic_zone = if verbosity >= 5 {
+        building_has_attic_zone(&fixture.building_xml)?
+    } else {
+        false
+    };
+    let metrics = required_metrics(&roster, verbosity, has_attic_zone);
+    let active_compressor_policy = config.water_heater.as_ref();
+    if let Some(policy) = active_compressor_policy {
+        validate_active_compressor_authoring(policy, &roster, expected_rows, &fixture.id)?;
+    }
 
     // A pinned start must still be the temperature HARES starts from, or the
     // reference no longer starts where HARES does.
@@ -1739,14 +1809,7 @@ fn run_and_compare_fixture(fixture: &ParityFixture) -> Result<FixtureRunResult, 
         .as_ref()
         .and_then(|o| o.initial_temp_setpoint_c);
     if let Some(pinned_c) = pinned_start_c {
-        let dwelling = hares_core::Dwelling::from_config(dwelling_config.clone())
-            .map_err(|err| format!("dwelling for the start check: {err}"))?;
-        let start_c = dwelling
-            .latest_env()
-            .zones
-            .first()
-            .map(|zone| zone.temperature_c)
-            .ok_or("the dwelling has no zone")?;
+        let start_c = prepared.start_c.ok_or("the dwelling has no zone")?;
         if (start_c - pinned_c).abs() > 1e-9 {
             return Err(format!(
                 "HARES starts the window at {start_c} C, but the reference is pinned to \
@@ -1766,19 +1829,20 @@ fn run_and_compare_fixture(fixture: &ParityFixture) -> Result<FixtureRunResult, 
     );
 
     // The run's published file report, in `reports` order: the parity
-    // comparison reads the CSV the manifest's report wrote.
+    // comparison reads the parquet the fixture's report wrote.
     let timeseries_path = outcome
         .reports
         .iter()
         .find_map(|report| report.path().cloned());
 
     let actual_columns =
-        read_parquet_columns(timeseries_path.as_deref().unwrap_or(csv_path.as_path()))?;
-    let reference_columns = read_parquet_columns(&fixture.reference_output_parquet)?;
+        read_parquet_option_columns(timeseries_path.as_deref().unwrap_or(csv_path.as_path()))?;
+    let reference_columns = read_parquet_option_columns(&fixture.reference_output_parquet)?;
     if let Some(pinned_c) = pinned_start_c {
         let reference_start_c = reference_columns
-            .get("Temperature - Indoor (C)")
+            .get(INDOOR_TEMPERATURE_COLUMN)
             .and_then(|series| series.first().copied())
+            .flatten()
             .ok_or("the reference has no indoor temperature")?;
         if (reference_start_c - pinned_c).abs() > 1e-9 {
             return Err(format!(
@@ -1788,7 +1852,38 @@ fn run_and_compare_fixture(fixture: &ParityFixture) -> Result<FixtureRunResult, 
         }
     }
 
-    let checks = compare_metrics(&actual_columns, &reference_columns, &fixture.id);
+    // The dual-sided active-compressor precondition, when the fixture
+    // declares one: enforced before any water-heating comparison is accepted,
+    // with the observed step counts on the fixture's observability line.
+    if let Some(policy) = active_compressor_policy {
+        let observation = require_active_compressor(
+            policy,
+            &roster,
+            &actual_columns,
+            &reference_columns,
+            expected_rows,
+            &fixture.id,
+        )?;
+        eprintln!(
+            "[parity] fixture={} hpwh_active_steps actual={}/{} reference={}/{}",
+            fixture.id,
+            observation.actual_steps,
+            observation.total,
+            observation.reference_steps,
+            observation.total
+        );
+    }
+
+    let checks = compare_metrics(
+        &actual_columns,
+        &reference_columns,
+        &metrics,
+        &roster,
+        expected_rows,
+        time_res_s,
+        &fixture.id,
+    )
+    .map_err(|errors| errors.join("\n"))?;
 
     // Keep the harness's HARES output for inspection and for the paired
     // baseline-vs-candidate bitwise comparison. A failed copy must fail the
@@ -1801,16 +1896,7 @@ fn run_and_compare_fixture(fixture: &ParityFixture) -> Result<FixtureRunResult, 
         }
     }
 
-    let skipped_metrics = expected_metrics()
-        .into_iter()
-        .filter(|metric| !checks.iter().any(|check| check.metric == *metric))
-        .collect::<Vec<_>>();
-
-    Ok(FixtureRunResult {
-        fixture_id: fixture.id.clone(),
-        checks,
-        skipped_metrics,
-    })
+    Ok(checks)
 }
 
 fn parse_fixture_config(contents: &str) -> Result<FixtureConfig, String> {
@@ -1829,333 +1915,6 @@ fn parse_simulation_config(
     }
 
     SimulationConfig::from_toml(contents).map_err(|err| format!("simulation config invalid: {err}"))
-}
-
-fn read_parquet_columns(path: &Path) -> Result<BTreeMap<String, Vec<f64>>, String> {
-    // The corpus comparison historically drops null cells; the row-aligned
-    // reader owns the Parquet traversal shared with the per-equipment checks.
-    Ok(read_parquet_option_columns(path)?
-        .into_iter()
-        .map(|(name, values)| (name, values.into_iter().flatten().collect()))
-        .collect())
-}
-
-fn compare_metrics(
-    actual: &BTreeMap<String, Vec<f64>>,
-    reference: &BTreeMap<String, Vec<f64>>,
-    fixture_id: &str,
-) -> Vec<MetricCheck> {
-    let mut checks = Vec::new();
-
-    if let (Some(a), Some(r)) = (
-        first_matching_column(actual, &["Temperature - Indoor (C)"]),
-        first_matching_column(reference, &["Temperature - Indoor (C)"]),
-    ) {
-        let tolerance = fixture_override(fixture_id, METRIC_ZONE_TEMP_CONDITIONED)
-            .unwrap_or(ZONE_TEMP_CONDITIONED_C_MAE_MAX);
-        checks.push(check_absolute_mae(
-            METRIC_ZONE_TEMP_CONDITIONED,
-            a,
-            r,
-            tolerance,
-        ));
-    }
-
-    let a_unconditioned = first_matching_column(
-        actual,
-        &[
-            "Temperature - Attic (C)",
-            "Temperature - Garage (C)",
-            "Temperature - Basement (C)",
-            "Temperature - Foundation (C)",
-        ],
-    );
-    let r_unconditioned = first_matching_column(
-        reference,
-        &[
-            "Temperature - Attic (C)",
-            "Temperature - Garage (C)",
-            "Temperature - Basement (C)",
-            "Temperature - Foundation (C)",
-        ],
-    );
-    if let (Some(a), Some(r)) = (a_unconditioned, r_unconditioned) {
-        let tolerance = fixture_override(fixture_id, METRIC_ZONE_TEMP_UNCONDITIONED)
-            .unwrap_or(ZONE_TEMP_UNCONDITIONED_C_MAE_MAX);
-        checks.push(check_absolute_mae(
-            METRIC_ZONE_TEMP_UNCONDITIONED,
-            a,
-            r,
-            tolerance,
-        ));
-    }
-
-    if let (Some(a_hvac), Some(r_hvac)) = (
-        annual_energy_for_prefixes(
-            actual,
-            &[
-                "hvac",
-                "air conditioner",
-                "heat pump",
-                "furnace",
-                "ashp",
-                "mshp",
-                "baseboard",
-            ],
-        ),
-        annual_energy_for_prefixes(
-            reference,
-            &[
-                "hvac",
-                "air conditioner",
-                "heat pump",
-                "furnace",
-                "ashp",
-                "mshp",
-                "baseboard",
-            ],
-        ),
-    ) {
-        let tolerance = fixture_override(fixture_id, METRIC_SHORT_WINDOW_HVAC_ENERGY)
-            .unwrap_or(SHORT_WINDOW_HVAC_ENERGY_REL_PCT_MAX);
-        checks.push(check_relative_percent(
-            METRIC_SHORT_WINDOW_HVAC_ENERGY,
-            a_hvac,
-            r_hvac,
-            tolerance,
-        ));
-    }
-
-    if let (Some(a_wh), Some(r_wh)) = (
-        annual_energy_for_prefixes(actual, &["water heater", "hpwh"]),
-        annual_energy_for_prefixes(reference, &["water heater", "hpwh"]),
-    ) {
-        let tolerance = fixture_override(fixture_id, METRIC_ANNUAL_WATER_HEATER_ENERGY)
-            .unwrap_or(ANNUAL_WATER_HEATER_ENERGY_REL_PCT_MAX);
-        checks.push(check_relative_percent(
-            METRIC_ANNUAL_WATER_HEATER_ENERGY,
-            a_wh,
-            r_wh,
-            tolerance,
-        ));
-    }
-
-    if let (Some(a_site), Some(r_site)) = (
-        first_matching_column(actual, &["Total Electric Power (kW)"]).map(integrate_kw_series),
-        first_matching_column(reference, &["Total Electric Power (kW)"]).map(integrate_kw_series),
-    ) {
-        let tolerance = fixture_override(fixture_id, METRIC_SHORT_WINDOW_TOTAL_SITE_ENERGY)
-            .unwrap_or(SHORT_WINDOW_TOTAL_SITE_ENERGY_REL_PCT_MAX);
-        checks.push(check_relative_percent(
-            METRIC_SHORT_WINDOW_TOTAL_SITE_ENERGY,
-            a_site,
-            r_site,
-            tolerance,
-        ));
-    }
-
-    if let (Some(a_peak), Some(r_peak)) = (peak_hvac_power(actual), peak_hvac_power(reference)) {
-        let tolerance = fixture_override(fixture_id, METRIC_PEAK_HVAC_POWER)
-            .unwrap_or(PEAK_HVAC_POWER_REL_PCT_MAX);
-        checks.push(check_relative_percent(
-            METRIC_PEAK_HVAC_POWER,
-            a_peak,
-            r_peak,
-            tolerance,
-        ));
-    }
-
-    if let (Some(a_soc), Some(r_soc)) = (
-        first_prefixed_soc_series(actual),
-        first_prefixed_soc_series(reference),
-    ) {
-        let tolerance =
-            fixture_override(fixture_id, METRIC_BATTERY_SOC).unwrap_or(BATTERY_SOC_MAE_ABS_MAX);
-        checks.push(check_absolute_mae(
-            METRIC_BATTERY_SOC,
-            a_soc,
-            r_soc,
-            tolerance,
-        ));
-    }
-
-    if let (Some(a_cycles), Some(r_cycles)) = (
-        aggregate_mode_cycle_count(actual),
-        aggregate_mode_cycle_count(reference),
-    ) {
-        let tolerance = fixture_override(fixture_id, METRIC_EQUIPMENT_MODE_CYCLES)
-            .unwrap_or(EQUIPMENT_MODE_CYCLE_COUNT_REL_PCT_MAX);
-        checks.push(check_relative_percent(
-            METRIC_EQUIPMENT_MODE_CYCLES,
-            a_cycles as f64,
-            r_cycles as f64,
-            tolerance,
-        ));
-    }
-
-    if checks.is_empty() {
-        eprintln!(
-            "[parity] fixture={} produced zero comparable metrics (schema mismatch or low verbosity)",
-            fixture_id
-        );
-    }
-
-    checks
-}
-
-fn expected_metrics() -> Vec<&'static str> {
-    vec![
-        METRIC_ZONE_TEMP_CONDITIONED,
-        METRIC_ZONE_TEMP_UNCONDITIONED,
-        METRIC_SHORT_WINDOW_HVAC_ENERGY,
-        METRIC_ANNUAL_WATER_HEATER_ENERGY,
-        METRIC_SHORT_WINDOW_TOTAL_SITE_ENERGY,
-        METRIC_PEAK_HVAC_POWER,
-        METRIC_BATTERY_SOC,
-        METRIC_EQUIPMENT_MODE_CYCLES,
-    ]
-}
-
-fn first_matching_column<'a>(
-    columns: &'a BTreeMap<String, Vec<f64>>,
-    exact_names: &[&str],
-) -> Option<&'a [f64]> {
-    for name in exact_names {
-        if let Some(series) = columns.get(*name)
-            && !series.is_empty()
-        {
-            return Some(series.as_slice());
-        }
-    }
-    None
-}
-
-/// HVAC prefix matcher. Rejects columns that also mention water-heater tokens
-/// so the HPWH (Heat Pump Water Heater) electric power is not double-counted as
-/// an HVAC load when the HVAC needle list contains `"heat pump"`.
-fn matches_hvac_prefix(lowered: &str, prefixes: &[&str]) -> bool {
-    if lowered.contains("water heater") || lowered.contains("hpwh") {
-        return false;
-    }
-    prefixes.iter().any(|prefix| lowered.contains(prefix))
-}
-
-fn annual_energy_for_prefixes(
-    columns: &BTreeMap<String, Vec<f64>>,
-    prefixes: &[&str],
-) -> Option<f64> {
-    /// kWh in a therm (ASHRAE HoF 2021 Ch. 38: 100 000 Btu).
-    const KWH_PER_THERM: f64 = 29.307_107;
-
-    let is_hvac_query = prefixes.contains(&"heat pump");
-    let mut total_kwh = 0.0;
-    let mut found = false;
-    // Each fuel on its own, in its own unit: electric power in kW, gas in
-    // therms/hour converted to kW. A frame that reports a fuel's HVAC
-    // end-use totals ("HVAC Heating ...", "HVAC Cooling ...") also reports
-    // each HVAC unit's own columns of that fuel, which the totals already
-    // sum, so it counts the totals only, as OCHRE's frame, which has only the
-    // totals, does; a fuel with no total counts the unit columns.
-    let is_end_use_total =
-        |name: &str| name.starts_with("hvac heating ") || name.starts_with("hvac cooling ");
-    for (suffix, kw_per_column_unit) in [
-        ("electric power (kw)", 1.0),
-        ("gas power (therms/hour)", KWH_PER_THERM),
-    ] {
-        let matched: Vec<(String, &Vec<f64>)> = columns
-            .iter()
-            .filter_map(|(name, series)| {
-                let lowered = name.to_ascii_lowercase();
-                let matched = lowered.ends_with(suffix)
-                    && if is_hvac_query {
-                        matches_hvac_prefix(&lowered, prefixes)
-                    } else {
-                        prefixes.iter().any(|prefix| lowered.contains(prefix))
-                    };
-                matched.then_some((lowered, series))
-            })
-            .collect();
-        let has_end_use_totals =
-            is_hvac_query && matched.iter().any(|(name, _)| is_end_use_total(name));
-        for (name, series) in matched {
-            if has_end_use_totals && !is_end_use_total(&name) {
-                continue;
-            }
-            total_kwh += integrate_kw_series(series) * kw_per_column_unit;
-            found = true;
-        }
-    }
-
-    if found { Some(total_kwh) } else { None }
-}
-
-fn peak_hvac_power(columns: &BTreeMap<String, Vec<f64>>) -> Option<f64> {
-    let mut peak = None::<f64>;
-    let needles = [
-        "hvac",
-        "air conditioner",
-        "heat pump",
-        "furnace",
-        "ashp",
-        "mshp",
-        "baseboard",
-    ];
-
-    for (name, series) in columns {
-        let lowered = name.to_ascii_lowercase();
-        if !lowered.ends_with("electric power (kw)") {
-            continue;
-        }
-        if !matches_hvac_prefix(&lowered, &needles) {
-            continue;
-        }
-
-        for value in series {
-            peak = Some(peak.map_or(*value, |curr| curr.max(*value)));
-        }
-    }
-
-    peak
-}
-
-fn first_prefixed_soc_series(columns: &BTreeMap<String, Vec<f64>>) -> Option<&[f64]> {
-    for (name, series) in columns {
-        let lowered = name.to_ascii_lowercase();
-        if lowered.contains("battery") && lowered.ends_with("soc (-)") && !series.is_empty() {
-            return Some(series.as_slice());
-        }
-    }
-    None
-}
-
-fn aggregate_mode_cycle_count(columns: &BTreeMap<String, Vec<f64>>) -> Option<u64> {
-    let mut cycles = 0_u64;
-    let mut found = false;
-
-    for (name, series) in columns {
-        if !name.to_ascii_lowercase().ends_with("mode (-)") || series.len() < 2 {
-            continue;
-        }
-        found = true;
-        cycles += count_mode_cycles(series);
-    }
-
-    if found { Some(cycles) } else { None }
-}
-
-fn count_mode_cycles(series: &[f64]) -> u64 {
-    let mut cycles = 0_u64;
-    for pair in series.windows(2) {
-        if pair[0] == 0.0 && pair[1] != 0.0 {
-            cycles += 1;
-        }
-    }
-    cycles
-}
-
-fn integrate_kw_series(series: &[f64]) -> f64 {
-    const MINUTE_STEP_HOURS: f64 = 1.0 / 60.0;
-    series.iter().sum::<f64>() * MINUTE_STEP_HOURS
 }
 
 #[cfg(test)]
@@ -2243,141 +2002,29 @@ mod dwelling_overrides_tests {
             "the error must name both override sources, got: {err}"
         );
     }
-}
-
-#[cfg(test)]
-mod hvac_prefix_matcher_tests {
-    use super::{annual_energy_for_prefixes, matches_hvac_prefix};
-    use std::collections::BTreeMap;
-
-    const HVAC_PREFIXES: &[&str] = &[
-        "hvac",
-        "air conditioner",
-        "heat pump",
-        "furnace",
-        "ashp",
-        "mshp",
-        "baseboard",
-    ];
 
     #[test]
-    fn hpwh_column_is_rejected_as_hvac_load() {
-        // "Heat Pump Water Heater Electric Power (kW)" must not match the
-        // "heat pump" HVAC prefix -- otherwise HPWH energy is double-counted.
-        let hpwh = "heat pump water heater electric power (kw)";
-        let hvac_hp = "heat pump heater electric power (kw)";
-
-        assert!(
-            !matches_hvac_prefix(hpwh, HVAC_PREFIXES),
-            "HPWH electric power column must not match HVAC prefixes"
-        );
-        assert!(
-            matches_hvac_prefix(hvac_hp, HVAC_PREFIXES),
-            "HVAC heat-pump electric power column must match HVAC prefixes"
-        );
+    fn fixture_config_rejects_unknown_fields_in_top_level_and_policy_sections() {
+        for (label, toml_text) in [
+            ("top-level", "bldg_id = 1\nunknown_section = true\n"),
+            ("ochre", "[ochre]\ninitial_temp_setpoint = 18.0\n"),
+            ("ev", "[ev]\ninital_soc = 0.5\n"),
+            ("property_parity", "[property_parity]\nequipment_cnt = 14\n"),
+        ] {
+            let err = parse_fixture_config(toml_text)
+                .expect_err(&format!("{label} unknown field must fail closed"));
+            assert!(err.contains("unknown field"), "{label}: {err}");
+        }
     }
 
     #[test]
-    fn annual_energy_excludes_hpwh_from_hvac_total() {
-        // One minute-resolution series for each column; value is held across
-        // every minute so the integrated kWh equals (kW * hours_in_year).
-        let hours = 24 * 365;
-        let minutes = hours * 60;
-
-        let mut columns: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-        columns.insert(
-            "Heat Pump Heater Electric Power (kW)".to_string(),
-            vec![1.0; minutes],
-        );
-        columns.insert(
-            "Heat Pump Water Heater Electric Power (kW)".to_string(),
-            vec![2.0; minutes],
-        );
-
-        let hvac_total =
-            annual_energy_for_prefixes(&columns, HVAC_PREFIXES).expect("HVAC total must exist");
-
-        // Only the 1.0 kW HVAC heat pump should contribute (1 kW * 8760 h).
-        let expected = 1.0 * hours as f64;
-        assert!(
-            (hvac_total - expected).abs() < 1.0,
-            "HVAC total {hvac_total} should equal {expected} (HPWH excluded)"
-        );
-    }
-
-    /// A frame with both a unit's own column and the HVAC end-use total that
-    /// sums it counts the energy once, from the total, as a frame with only
-    /// the total does.
-    #[test]
-    fn hvac_energy_counts_end_use_totals_once() {
-        let minutes = 60;
-        let mut both: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-        both.insert(
-            "MSHP Heater Electric Power (kW)".to_string(),
-            vec![3.0; minutes],
-        );
-        both.insert(
-            "HVAC Heating End Use Electric Power (kW)".to_string(),
-            vec![3.0; minutes],
-        );
-        let mut totals_only: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-        totals_only.insert(
-            "HVAC Heating Electric Power (kW)".to_string(),
-            vec![3.0; minutes],
-        );
-        let with_units = annual_energy_for_prefixes(&both, HVAC_PREFIXES).expect("total");
-        let reference = annual_energy_for_prefixes(&totals_only, HVAC_PREFIXES).expect("total");
-        assert!(
-            (with_units - reference).abs() < 1e-9 && (reference - 3.0).abs() < 1e-9,
-            "{with_units} kWh against {reference} kWh"
-        );
-
-        // A gas furnace: HARES reports the electric end-use total and the
-        // unit's gas, OCHRE the electric and gas totals. Each fuel counts
-        // once, gas in kWh.
-        let mut hares: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-        hares.insert("Gas Furnace Electric Power (kW)".into(), vec![0.2; minutes]);
-        hares.insert(
-            "Gas Furnace Gas Power (therms/hour)".into(),
-            vec![1.0; minutes],
-        );
-        hares.insert(
-            "HVAC Heating End Use Electric Power (kW)".into(),
-            vec![0.2; minutes],
-        );
-        let mut ochre: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-        ochre.insert(
-            "HVAC Heating Electric Power (kW)".into(),
-            vec![0.2; minutes],
-        );
-        ochre.insert(
-            "HVAC Heating Gas Power (therms/hour)".into(),
-            vec![1.0; minutes],
-        );
-        let hares_kwh = annual_energy_for_prefixes(&hares, HVAC_PREFIXES).expect("total");
-        let ochre_kwh = annual_energy_for_prefixes(&ochre, HVAC_PREFIXES).expect("total");
-        assert!(
-            (hares_kwh - ochre_kwh).abs() < 1e-9 && (ochre_kwh - (0.2 + 29.307_107)).abs() < 1e-6,
-            "{hares_kwh} kWh against {ochre_kwh} kWh"
-        );
-    }
-
-    #[test]
-    fn water_heater_query_still_sees_hpwh() {
-        // Sanity: water-heater prefix lookup is not affected by the HVAC
-        // exclusion (it runs the generic contains() path, not the matcher).
-        let hours = 24 * 365;
-        let minutes = hours * 60;
-
-        let mut columns: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-        columns.insert(
-            "Heat Pump Water Heater Electric Power (kW)".to_string(),
-            vec![2.0; minutes],
-        );
-
-        let water_heater_total = annual_energy_for_prefixes(&columns, &["water heater"])
-            .expect("water heater total must exist");
-        let expected = 2.0 * hours as f64;
-        assert!((water_heater_total - expected).abs() < 1.0);
+    fn ev_section_accepts_ochre_event_file_alongside_hares_overrides() {
+        let config = parse_fixture_config(
+            "[ev]\n\
+             initial_soc = 0.5\n\
+             ochre_event_file = \"ev_events.csv\"\n",
+        )
+        .expect("declared [ev] fields including ochre_event_file must parse");
+        assert!(config.ev.is_some());
     }
 }

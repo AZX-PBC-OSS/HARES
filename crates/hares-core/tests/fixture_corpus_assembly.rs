@@ -90,7 +90,7 @@ fn committed_fixtures_resolve_their_envelope_boundary_inputs() {
 /// relaxed policy raises exactly the documented LUT warnings: 15 unmatched
 /// filters, 12 of them the `Foundation Wall` / `Finished Basement` / `R9`
 /// miss and 3 the `Garage Roof` / `Flat` miss. Every other construction
-/// warning is unexpected. The 12 `tests/fixtures/parity` fixtures raise none,
+/// warning is unexpected. The 13 `tests/fixtures/parity` fixtures raise none,
 /// the one fixture with physically equivalent nearest-R ties
 /// (`bldg0000022`) raises none, and no fenestration boundary ever carries
 /// LUT provenance.
@@ -185,8 +185,8 @@ fn committed_corpus_raises_only_the_documented_envelope_lut_warnings() {
         }
     }
 
-    assert_eq!(accepted, 67, "the accepted corpus size is pinned");
-    assert_eq!(parity_fixtures, 12, "the parity fixture count is pinned");
+    assert_eq!(accepted, 68, "the accepted corpus size is pinned");
+    assert_eq!(parity_fixtures, 13, "the parity fixture count is pinned");
     assert_eq!(
         unmatched_filter, 15,
         "the unmatched-filter total is pinned: {unexpected:?}"
