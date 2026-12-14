@@ -103,6 +103,25 @@ class TestCheckpointResume:
         )
         assert a.nan_step_count == b.nan_step_count
         assert a.simulation_duration_hours == b.simulation_duration_hours
+        # The checkpoint carries the HVAC active-step counters, so the
+        # seasonal efficiency surface resumes bit for bit. The cooling
+        # season is active in this July run, so the seasonal EER (and with
+        # it the guarded COP and both runtime fractions) is present,
+        # keeping the comparison non-vacuous.
+        assert a.efficiency.hvac_cooling_seasonal_eer is not None
+        assert (
+            a.efficiency.hvac_cooling_seasonal_eer
+            == b.efficiency.hvac_cooling_seasonal_eer
+        )
+        assert (
+            a.efficiency.hvac_heating_runtime_fraction
+            == b.efficiency.hvac_heating_runtime_fraction
+        )
+        assert (
+            a.efficiency.hvac_cooling_runtime_fraction
+            == b.efficiency.hvac_cooling_runtime_fraction
+        )
+        assert a.efficiency.hvac_cooling_runtime_fraction is not None
 
     def test_billing_summaries_match(self, runs):
         continuous, _continuous_result, interrupted, _resumed_result = runs

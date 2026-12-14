@@ -9,30 +9,16 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 use serde_json::{Map, Value, json};
 
-/// The `SimulationConfig` field names: a keyword spelling one of these,
-/// passed beside a typed `config`, names the config it belongs in.
-const SIM_CONFIG_FIELD_KEYWORDS: &[&str] = &[
-    "start_time",
-    "duration",
-    "time_res",
-    "reports",
-    "diagnostics",
-    "output_chunk_size",
-    "setpoint_deadband_c",
-    "master_seed",
-    "civil_timezone",
-    "daylight_saving",
-    "site_location",
-    "grid",
-    "max_consecutive_step_failures",
-    "warmup",
-    "strict_envelope_lut",
-];
-
 /// Whether the keyword names a `SimulationConfig` field: the error names
-/// the typed config it belongs in.
+/// the typed config it belongs in. The field set derives from the config's
+/// own `DescribeFields` schema (pinned against the accepted keys by
+/// `input_schema_config_fields_equal_accepted_keys`), so a new field is
+/// covered without a parallel list to forget. The lookup runs only on the
+/// unexpected-keyword error path.
 pub(crate) fn is_sim_config_field_keyword(key: &str) -> bool {
-    SIM_CONFIG_FIELD_KEYWORDS.contains(&key)
+    <hares_input::SimulationConfig as hares_types::DescribeFields>::fields()
+        .iter()
+        .any(|field| field.name == key)
 }
 
 /// The error for one keyword a surface's signature does not carry, in the
@@ -52,7 +38,7 @@ pub(crate) fn unexpected_keyword_error(surface: &str, key: &str) -> PyErr {
             ));
         }
     }
-    if SIM_CONFIG_FIELD_KEYWORDS.contains(&key) {
+    if is_sim_config_field_keyword(key) {
         return PyTypeError::new_err(format!(
             "{surface}() got an unexpected keyword argument '{key}': \
              the field lives on the typed config: config=SimulationConfig({key}=...)"

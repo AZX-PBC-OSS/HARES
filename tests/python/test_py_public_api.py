@@ -101,6 +101,25 @@ class TestTypedHandles:
         assert_type(d, dict[str, Any])
         assert d["active_power_w"] == 3000.0
 
+    def test_simulation_config_guard_handle(self) -> None:
+        cfg = hares.SimulationConfig(start_time="2024-01-01T00:00:00Z", duration=3600)
+        assert_type(cfg.metrics_min_hvac_runtime_fraction, float)
+        assert_type(cfg.metrics_min_hvac_delivered_j, float)
+        assert cfg.metrics_min_hvac_runtime_fraction == 0.01
+        assert cfg.metrics_min_hvac_delivered_j == 3_600_000.0
+
+    def test_efficiency_metrics_handle(self) -> None:
+        from conftest import make_dwelling
+
+        result = make_dwelling().simulate()
+        metrics = result.metrics
+        assert metrics is not None
+        eff = metrics.efficiency
+        assert_type(eff, hares.EfficiencyMetrics)
+        assert_type(eff.hvac_cooling_seasonal_eer, float | None)
+        assert_type(eff.hvac_heating_runtime_fraction, float | None)
+        assert_type(eff.hvac_cooling_runtime_fraction, float | None)
+
 
 # ---------------------------------------------------------------------------
 # Spot-check: Dwelling interface

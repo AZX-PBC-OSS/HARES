@@ -3381,6 +3381,8 @@ class SimulationConfig:
         output_chunk_size: int = ...,
         max_memory_rows: int | None = ...,
         setpoint_deadband_c: float | None = ...,
+        metrics_min_hvac_runtime_fraction: float = ...,
+        metrics_min_hvac_delivered_j: float = ...,
         master_seed: int = ...,
         scenario_seed: int | None = ...,
         schedule_diversity: str = ...,
@@ -3432,6 +3434,14 @@ class SimulationConfig:
     def setpoint_deadband_c(self) -> float | None: ...
     @setpoint_deadband_c.setter
     def setpoint_deadband_c(self, value: float | None) -> None: ...
+    @property
+    def metrics_min_hvac_runtime_fraction(self) -> float: ...
+    @metrics_min_hvac_runtime_fraction.setter
+    def metrics_min_hvac_runtime_fraction(self, value: float) -> None: ...
+    @property
+    def metrics_min_hvac_delivered_j(self) -> float: ...
+    @metrics_min_hvac_delivered_j.setter
+    def metrics_min_hvac_delivered_j(self, value: float) -> None: ...
     @property
     def master_seed(self) -> int: ...
     @master_seed.setter
@@ -3608,6 +3618,12 @@ class EfficiencyMetrics:
     def hvac_heating_cop(self) -> float | None: ...
     @property
     def hvac_cooling_cop(self) -> float | None: ...
+    @property
+    def hvac_cooling_seasonal_eer(self) -> float | None: ...
+    @property
+    def hvac_heating_runtime_fraction(self) -> float | None: ...
+    @property
+    def hvac_cooling_runtime_fraction(self) -> float | None: ...
     @property
     def water_heater_cop(self) -> float | None: ...
     @property
@@ -4680,6 +4696,9 @@ def metrics_from_table(
     catalogue: Catalogue,
     time_res: int | timedelta,
     setpoint_deadband_c: float | None = None,
+    *,
+    metrics_min_hvac_runtime_fraction: float = ...,
+    metrics_min_hvac_delivered_j: float = ...,
 ) -> RunMetrics: ...
 
 # Build identity

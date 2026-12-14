@@ -229,6 +229,27 @@ impl PyEfficiencyMetrics {
         self.inner.hvac_cooling_cop
     }
 
+    /// Seasonal cooling energy efficiency ratio: the cooling COP converted
+    /// to BTU/h per W. `None` exactly when `hvac_cooling_cop` is `None`.
+    #[getter]
+    fn hvac_cooling_seasonal_eer(&self) -> Option<f64> {
+        self.inner.hvac_cooling_seasonal_eer
+    }
+
+    /// The heating season's active steps as a fraction of the run's steps,
+    /// or `None` when the heating plant or its delivered column is absent.
+    #[getter]
+    fn hvac_heating_runtime_fraction(&self) -> Option<f64> {
+        self.inner.hvac_heating_runtime_fraction
+    }
+
+    /// The cooling season's active steps as a fraction of the run's steps,
+    /// or `None` when the cooling plant or its delivered column is absent.
+    #[getter]
+    fn hvac_cooling_runtime_fraction(&self) -> Option<f64> {
+        self.inner.hvac_cooling_runtime_fraction
+    }
+
     #[getter]
     fn water_heater_cop(&self) -> Option<f64> {
         self.inner.water_heater_cop
@@ -241,9 +262,14 @@ impl PyEfficiencyMetrics {
 
     fn __repr__(&self) -> String {
         format!(
-            "EfficiencyMetrics(heating_cop={:?}, cooling_cop={:?}, battery_eff={:?})",
+            "EfficiencyMetrics(heating_cop={:?}, cooling_cop={:?}, \
+             cooling_seasonal_eer={:?}, heating_runtime_fraction={:?}, \
+             cooling_runtime_fraction={:?}, battery_eff={:?})",
             self.inner.hvac_heating_cop,
             self.inner.hvac_cooling_cop,
+            self.inner.hvac_cooling_seasonal_eer,
+            self.inner.hvac_heating_runtime_fraction,
+            self.inner.hvac_cooling_runtime_fraction,
             self.inner.battery_round_trip_efficiency
         )
     }

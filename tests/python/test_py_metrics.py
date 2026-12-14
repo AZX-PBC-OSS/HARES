@@ -115,13 +115,16 @@ class TestMetrics:
         assert eff.hvac_heating_cop is not None
         assert math.isfinite(eff.hvac_heating_cop)
         assert eff.hvac_heating_cop > 0.0
-        # A January window delivers no cooling: the COP's numerator is the
-        # zero thermal, the denominator the AC's standing draw, so the
-        # ratio reads 0.0 (Some now: both inputs resolve from the
-        # producer surface at every verbosity).
-        assert eff.hvac_cooling_cop is None or (
-            math.isfinite(eff.hvac_cooling_cop) and eff.hvac_cooling_cop >= 0.0
-        )
+        # A January window delivers no cooling: the low-load guard
+        # suppresses the standby-dominated seasonal COP and its EER, while
+        # the runtime fractions still report the observed activity (the
+        # cooling fraction is an exact zero, the heating fraction the
+        # season's active share).
+        assert eff.hvac_cooling_cop is None
+        assert eff.hvac_cooling_seasonal_eer is None
+        assert eff.hvac_cooling_runtime_fraction == 0.0
+        assert eff.hvac_heating_runtime_fraction is not None
+        assert eff.hvac_heating_runtime_fraction > 0.0
         assert eff.water_heater_cop is None or eff.water_heater_cop > 0
         assert (
             eff.battery_round_trip_efficiency is None
@@ -146,7 +149,10 @@ class TestMetrics:
         assert isinstance(repr(metrics.total_energy_kwh), str)
         assert isinstance(repr(metrics.peak_power_kw), str)
         assert isinstance(repr(metrics.grid_interaction), str)
-        assert isinstance(repr(metrics.efficiency), str)
+        efficiency_repr = repr(metrics.efficiency)
+        assert "cooling_seasonal_eer=" in efficiency_repr
+        assert "heating_runtime_fraction=" in efficiency_repr
+        assert "cooling_runtime_fraction=" in efficiency_repr
 
     def test_metrics_none_without_the_request(self, tmp_path):
         """A run that did not request metrics carries none: RunResult.metrics
@@ -434,6 +440,47 @@ def comfort_run() -> RunResult:
 
 
 @pytest.fixture(scope="module")
+def summer_cooling_run() -> RunResult:
+    """A July day whose AC runs: the cooling season's COP and seasonal EER
+    are reported under the default guards."""
+    dw = Dwelling.from_hpxml(
+        HPXML,
+        SCHEDULE,
+        WEATHER,
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=42,
+        config=_base_config(
+            verbosity=0, start_time="2019-07-15T00:00:00", duration=86400
+        ),
+    )
+    dw.initialize()
+    return dw.simulate()
+
+
+@pytest.fixture(scope="module")
+def guarded_summer_cooling_run() -> RunResult:
+    """The same July day under a runtime guard above the observed fraction:
+    the seasonal COP and EER are suppressed while the runtime fraction is
+    still reported. Verbosity 8 so the table feed carries the comfort and
+    setpoint columns the full-metrics parity check reads."""
+    dw = Dwelling.from_hpxml(
+        HPXML,
+        SCHEDULE,
+        WEATHER,
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=42,
+        config=_base_config(
+            verbosity=8,
+            start_time="2019-07-15T00:00:00",
+            duration=86400,
+            metrics_min_hvac_runtime_fraction=1.0,
+        ),
+    )
+    dw.initialize()
+    return dw.simulate()
+
+
+@pytest.fixture(scope="module")
 def exact_setpoint_run() -> RunResult:
     """The same run at a zero deadband: the bare setpoints, so the base
     home's sub-band indoor temperature scores unmet."""
@@ -645,3 +692,49 @@ class TestComfortAndUnmetHours:
             null_end_use.total_energy_kwh.net_energy_kwh
             == baseline.total_energy_kwh.net_energy_kwh
         )
+
+
+class TestSeasonalCopGuards:
+    """The seasonal COP guard thresholds flow from SimulationConfig into a
+    real run: an active cooling season reports its COP and seasonal EER, and
+    a guard above the observed runtime fraction suppresses them while the
+    runtime fraction still reports the exact observed value."""
+
+    def test_summer_cooling_seasonal_eer_is_the_cop_times_btu_per_hour_per_watt(
+        self, summer_cooling_run: RunResult
+    ) -> None:
+        eff = _run_metrics(summer_cooling_run).efficiency
+        assert eff.hvac_cooling_cop is not None
+        assert eff.hvac_cooling_runtime_fraction is not None
+        assert 0.0 < eff.hvac_cooling_runtime_fraction < 1.0
+        assert eff.hvac_cooling_seasonal_eer == pytest.approx(
+            eff.hvac_cooling_cop * 3.412141633
+        )
+
+    def test_runtime_guard_suppresses_the_cop_but_reports_the_fraction(
+        self, summer_cooling_run: RunResult, guarded_summer_cooling_run: RunResult
+    ) -> None:
+        default_eff = _run_metrics(summer_cooling_run).efficiency
+        guarded_eff = _run_metrics(guarded_summer_cooling_run).efficiency
+        assert default_eff.hvac_cooling_cop is not None
+        assert guarded_eff.hvac_cooling_cop is None
+        assert guarded_eff.hvac_cooling_seasonal_eer is None
+        assert (
+            guarded_eff.hvac_cooling_runtime_fraction
+            == default_eff.hvac_cooling_runtime_fraction
+        )
+
+    def test_table_feed_matches_the_custom_guard_run(
+        self, guarded_summer_cooling_run: RunResult
+    ) -> None:
+        """The table feed with the same custom guard scores the run's own
+        metrics field for field, the seasonal efficiency surface
+        included."""
+        metrics = _run_metrics(guarded_summer_cooling_run)
+        from_table = metrics_from_table(
+            guarded_summer_cooling_run.reports[0].arrow(),
+            guarded_summer_cooling_run.catalogue,
+            60,
+            metrics_min_hvac_runtime_fraction=1.0,
+        )
+        assert from_table == metrics
