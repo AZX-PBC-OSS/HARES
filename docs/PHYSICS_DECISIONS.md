@@ -3326,3 +3326,79 @@ sole ok home has no ducts. The `cz4a_ashp_hpwh` fixture's pinned
 per-step diagnostics snapshot
 (`crates/hares-core/tests/fixtures/diagnostics_cz4a.csv`) is re-captured
 with the same cause.
+
+## Storage water heaters partition tank UA, classify gas skin loss by EF, and target the effective setpoint in coarse steps
+
+`StratifiedTank` now partitions its configured `ua_w_per_k` instead of
+adding end-cap conductance on top of it. With `ua_end_cap_w_per_k` unset,
+the cylindrical geometry sets the split: `a_top = pi r^2`,
+`a_side = 2 pi r h`, `u_overall = ua_w_per_k / (2 a_top + a_side)`,
+`ua_end = u_overall a_top` and `ua_side_total = u_overall a_side`. The side
+share is spread across the nodes in proportion to node volume, and `ua_end`
+is attached to both the top and bottom nodes, so a single-node tank carries
+both physical end caps. An explicit `ua_end_cap_w_per_k` is validated
+fail-closed: it must be non-negative and finite, and `2 cap` may not exceed
+`ua_w_per_k`; the side share is then `ua_w_per_k - 2 cap`. Either way the
+per-node UAs sum to exactly `ua_w_per_k` for every `n >= 1`, including the
+unequal 2-node `[1/3, 2/3]` split and custom `node_volumes_m3`, guarded by a
+debug assertion. Before, the side walls carried the full `ua_w_per_k` and
+each end cap added a further 10 percent, so every storage water heater
+(`GasWH`, `ResistanceWH`, `HeatPumpWH`, `IndirectTank`) over-counted jacket
+conductance by 20 percent (`n >= 2`) or 10 percent (`n = 1`); the whole-tank
+UA the DOE EF/UEF energy balance already fixes in `water_heater_ua.rs` was
+inflated rather than partitioned. The OCHRE `Water.py:250-258` and
+EnergyPlus ERM 26.1 cylindrical split is the reference.
+
+`GasWH`'s `skin_loss_fraction` is classified from the water heater's raw
+`energy_factor`, or from `uniform_energy_factor` through the RESNET gas
+relation `0.9066 uef + 0.0711`, falling back to the burner conversion
+efficiency only when the config carries neither. The cutoffs are OCHRE's:
+`< 0.70` gives `0.64`, `< 0.80` gives `0.91`, otherwise `0.96`.
+OpenStudio-HPXML v1.12 uses `(0.64, 0.77)` instead; OCHRE's boundaries are
+kept because the gas tank's UA and pilot split are calibrated against OCHRE
+and the parity fixtures pin OCHRE's classification (the `bldg0176227` EF
+`0.67` home resolves to `0.64`, while the UEF conversion tests pin all three
+bands).
+Before, the burner conversion efficiency (`0.773` to `0.82`) fed the
+classifier, so an atmospheric tank carrying `conversion_efficiency` beside
+`energy_factor` or `uniform_energy_factor` classified as `0.91` or `0.96`
+and pushed 42 to 50 percent more jacket heat into the zone.
+
+The zone jacket heat is now the signed post-step
+`tank.skin_loss_w() * skin_loss_fraction`, emitted as a `JacketLoss` thermal
+port contribution whenever its magnitude exceeds `1e-3 W`, so a tank cooler
+than its ambient draws heat from the zone. This matches `ResistanceWH`,
+`HeatPumpWH` and `IndirectTank`, and replaces the pre-step clamped
+`ua_w_per_k * (avg_temp_before - ambient).max(0)` estimate. The same scaled
+value reaches `tk::SKIN_LOSS_W` through the single writer
+`StratifiedTank::update_node_telemetry_with_skin_loss`, which `GasWH::step`
+calls once; previously the separate scaled write was immediately overwritten
+by the later `update_node_telemetry` call with the tank's unscaled value. The
+main-burner flue share stays in `tk::FLUE_LOSS_W` and the standing pilot's uncaptured heat stays in
+`pilot_heat_to_flue_w`, so neither leaks into the jacket.
+
+`ResistanceWH`'s coarse-step (`dt >= 300 s`) ideal-capacity sizing now
+evaluates `effective_setpoint_c(env)` once after `update_control` and passes
+it to both the upper and lower element `ideal_capacity_for_node` calls,
+instead of the raw configured setpoint. Demand-response setbacks and the
+`UnavailablePeriods` `2.0 C` freeze protection therefore bound coarse-step
+heating exactly as the fine-step hysteresis already did, while the tempered
+draw mixing keeps the raw setpoint.
+
+Measured direction: the end-cap over-count is gone, so each tank's
+configured conductance to its surroundings is lower, and the corrected gas
+fraction (0.64 for the atmospheric EF band in the corpus, replacing the
+inflated 0.91 or 0.96) delivers less jacket heat to conditioned space. On
+the CZ4A fixture the zone-1 sensible gain falls from `365.2` to `351.4 W` at
+the first step, and the re-pinned per-step diagnostics snapshot records the
+whole trace. The changed coupling moves each fixture's water-heating draw
+and HVAC and envelope loads: the full-year hourly fixture's water heating
+falls `3563.13` to `3560.87 kWh` while its heating electric draw rises
+`360.15` to `360.20 kWh` (heating load `7919.91` to `7921.04 kWh`), and the
+fleet's electric-resistance home's water heating rises `23.26` to `27.22
+kWh` from a mid-week coarse-step draw-recovery shift. Warm-up convergence
+also improves on `der_pv_battery_ev_900s` (`converged: false, days_run: 25`
+to `converged: true, days_run: 5`), `weather_wrap_900s` (`converged: false,
+days_run: 25` to `converged: true, days_run: 2`), and `full_year_900s_dst`
+(`days_run` 4 to 2). All twelve golden manifests move and are re-captured;
+none stays bitwise identical.

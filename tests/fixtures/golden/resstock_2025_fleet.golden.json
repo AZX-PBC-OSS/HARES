@@ -3,7 +3,7 @@
   "features": [],
   "defaults_dir": "python/hares/defaults",
   "defaults_digest": "0c7f6220071c254765a5c7c43451833d289a8a51039fd36232587635fa2f21a8",
-  "git_head": "22f6ab951f13899ce3f0a22e898b226b9256c9fc",
+  "git_head": "18e8cd86463be50d300ec86e38d54177d3442fc5",
   "git_dirty": false,
   "metrics": [],
   "products": {
@@ -156,9 +156,9 @@
         },
         {
           "name": "Total Electric Power (kW)",
-          "digest": "f75f97b0f76bd619776095347264addc0e5788f4b74a6edb70a6d51392a171db",
+          "digest": "25b4bc2ab552f0094d9480417c3a97e668a6a40cdb578b5f8cb0e07cfe440750",
           "blocks": [
-            "f75f97b0f76bd619776095347264addc0e5788f4b74a6edb70a6d51392a171db"
+            "25b4bc2ab552f0094d9480417c3a97e668a6a40cdb578b5f8cb0e07cfe440750"
           ]
         },
         {
@@ -170,9 +170,9 @@
         },
         {
           "name": "Total Reactive Power (kVAR)",
-          "digest": "f29cfb4ada91e8f21cbac3c923c6ef85dcf2cfaa594684a8b3e88cde9d257a83",
+          "digest": "8fc3e93ecbe1770d264e4f46add16c059160cd756f921c19b870aebbd0ad5b69",
           "blocks": [
-            "f29cfb4ada91e8f21cbac3c923c6ef85dcf2cfaa594684a8b3e88cde9d257a83"
+            "8fc3e93ecbe1770d264e4f46add16c059160cd756f921c19b870aebbd0ad5b69"
           ]
         },
         {
@@ -205,9 +205,9 @@
         },
         {
           "name": "Heat Pump Water Heater Electric Power (kW)",
-          "digest": "8ce8d633d0567a4ad39fb4c5e33a28f24545036d917c67a602076f354b900c38",
+          "digest": "2cd96715ca3455cbe0d460ca2e1741e1771495805b0318b662ce02a15d5ef451",
           "blocks": [
-            "8ce8d633d0567a4ad39fb4c5e33a28f24545036d917c67a602076f354b900c38"
+            "2cd96715ca3455cbe0d460ca2e1741e1771495805b0318b662ce02a15d5ef451"
           ]
         },
         {
@@ -289,9 +289,9 @@
         },
         {
           "name": "Water Heating End Use Electric Power (kW)",
-          "digest": "8ce8d633d0567a4ad39fb4c5e33a28f24545036d917c67a602076f354b900c38",
+          "digest": "2cd96715ca3455cbe0d460ca2e1741e1771495805b0318b662ce02a15d5ef451",
           "blocks": [
-            "8ce8d633d0567a4ad39fb4c5e33a28f24545036d917c67a602076f354b900c38"
+            "2cd96715ca3455cbe0d460ca2e1741e1771495805b0318b662ce02a15d5ef451"
           ]
         },
         {

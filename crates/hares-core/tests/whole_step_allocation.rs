@@ -53,8 +53,8 @@
 //!   equipment's SHR write runs in the window's steady state (twenty
 //!   cooling steps, zero each);
 //! - the June gas-water-heater window (the cz5a minisplit with its gas
-//!   water heater, a 70-step warm-in then the asserted window) pins
-//!   the gas water heater's steady state (the burner and pilot fire
+//!   water heater, a 72-step warm-in then the asserted window) pins
+//!   the gas water heater's steady state (the burner fires
 //!   every window step, zero each) and the minisplit's first cooling
 //!   step's SHR registration, schema adoption and capacity-cache fill
 //!   (7 allocations, named in the test below; with zero curve-index
@@ -224,7 +224,7 @@ fn june_selfconsumption_dwelling() -> Dwelling {
 
 /// The June gas-water-heater window's dwelling: the cz5a minisplit
 /// fixture (the gas water heater, the draft-inducer fan), six days
-/// configured (70 warm-in steps, then 96 asserted).
+/// configured (72 warm-in steps, then 96 asserted).
 fn june_gas_water_heater_dwelling() -> Dwelling {
     window_dwelling(
         "cz5a_minisplit_gas_wh",
@@ -387,12 +387,13 @@ fn the_june_selfconsumption_steps_pin_their_named_event_writes() {
     );
 }
 
-/// The June gas-water-heater window: after the warm-in (70 steps, landing
+/// The June gas-water-heater window: after the warm-in (72 steps, landing
 /// on the first cooling step), the window's 96 steps allocate exactly 7, all
 /// on that first cooling step. The fixture declares
 /// `<DSTObserved>true</DSTObserved>` and the window runs inside the US
 /// window, so the civil clock shifts the schedule an hour and the first
-/// cooling step lands two steps earlier than it would on standard time.
+/// cooling step lands on the shifted schedule (two steps later than before
+/// the water-heater skin-loss fix lowered indoor jacket heat).
 /// The dense `Telemetry` storage makes that step's SHR registration and
 /// snapshot adoption explicit, with the resolved per-stage curves keeping
 /// the curve-index clamp at zero (so no clamp-source record is written):
@@ -406,20 +407,29 @@ fn the_june_selfconsumption_steps_pin_their_named_event_writes() {
 /// 5. the HVAC speed selections' config-frozen capacity-fraction cache
 ///    filling at the first cooling selection.
 ///
-/// The gas water heater fires every window step (the pilot's standby draw,
-/// the morning burner) and allocates exactly zero each: the heat-injection
-/// scratch is the equipment's persistent buffer. The remaining minisplit
-/// cooling steps (the SHR write's steady state and the now-filled capacity
-/// cache) allocate exactly zero each.
+/// The gas water heater fires every window step (modulating standby and draw
+/// recovery on the coarse timestep) and allocates exactly zero each: the
+/// heat-injection scratch is the equipment's persistent buffer. The remaining
+/// minisplit cooling steps (the SHR write's steady state and the now-filled
+/// capacity cache) allocate exactly zero each.
 #[test]
 fn the_june_gas_water_heater_steps_pin_their_named_event_writes() {
     let mut dwelling = june_gas_water_heater_dwelling();
     let mut step_result = StepResult::default();
-    step_n(&mut dwelling, &mut step_result, 70, "warm-in");
+    step_n(&mut dwelling, &mut step_result, 72, "warm-in");
     let clamps_before = dwelling.health().curve_index_clamps;
     let before = thread_allocations().expect("the counting allocator is installed");
     step_n(&mut dwelling, &mut step_result, 1, "first cooling");
     let after_first_cooling = thread_allocations().expect("the counting allocator is installed");
+    assert!(
+        step_result.hvac_cooling_w > 0.0,
+        "the re-pinned warm-in must land on a cooling-active step, got {} W",
+        step_result.hvac_cooling_w
+    );
+    assert!(
+        step_result.gas_power_w > 0.0,
+        "the gas water heater must be active in the asserted window"
+    );
     assert_eq!(
         after_first_cooling - before,
         7,
@@ -430,7 +440,13 @@ fn the_june_gas_water_heater_steps_pin_their_named_event_writes() {
         after_first_cooling - before,
     );
 
-    step_n(&mut dwelling, &mut step_result, 95, "remaining asserted");
+    for step in 0..95 {
+        step_n(&mut dwelling, &mut step_result, 1, "remaining asserted");
+        assert!(
+            step_result.gas_power_w > 0.0,
+            "the gas water heater must remain active at asserted step {step}"
+        );
+    }
     let after = thread_allocations().expect("the counting allocator is installed");
     assert_eq!(
         dwelling.health().curve_index_clamps - clamps_before,

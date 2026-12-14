@@ -821,6 +821,62 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-14: storage water heaters partition the configured `ua_w_per_k`
+  between the side walls and the two end caps instead of adding end-cap
+  conductance on top, `GasWH` classifies `skin_loss_fraction` from the raw
+  EF/UEF and emits signed post-step jacket heat through a single
+  `tk::SKIN_LOSS_W` writer, and coarse-step `ResistanceWH` sizes its ideal
+  capacity against `effective_setpoint_c`. Every storage water heater now
+  conducts less heat to its surroundings, and the corrected gas fraction
+  delivers less jacket heat to the zone, so the tank coupling shifts every
+  fixture. All twelve manifests move and are re-captured; none stays bitwise
+  identical. `consumer_shape_900s` moves
+  `envelope_loads_kwh.hvac_cooling_kwh` 3825.81 to 3822.50 kWh and
+  `hvac_heating_kwh` 1527.13 to 1529.00 kWh with gross consumption 12351.92
+  to 12351.06 kWh; `der_pv_battery_900s` moves water heating 42.22 to 41.59
+  kWh, gross 159.07 to 158.45 kWh and peak water heating 1297.37 to 1295.06
+  W; `der_pv_battery_ev_900s` moves water heating 55.46 to 54.29 kWh, gross
+  231.76 to 230.70 kWh and peak water heating 1601.63 to 1597.15 W, while
+  its `health.warmup.Ran` state improves from `converged: false, days_run:
+  25` to `converged: true, days_run: 5`; `economizer_shoulder_season` moves
+  water heating 126.40 to 123.99 kWh, gross 347.03 to 344.66 kWh and peak
+  water heating 2218.86 to 2214.40 W; `full_year_900s_dst` moves water
+  heating 1075.26 to 1043.16 kWh, heating load 9904.34 to 9944.15 kWh
+  (electric heating 4924.97 to 4942.16 kWh) and gross 11203.45 to 11189.13
+  kWh, while its `health.warmup.Ran` converges faster (`days_run` 4 to 2,
+  `converged: true`); `full_year_hourly` moves water heating 3563.13 to
+  3560.87 kWh, heating load 7919.91 to 7921.04 kWh (electric heating 360.15
+  to 360.20 kWh) and gross 9201.48 to 9199.17 kWh;
+  `leap_year_february_900s` moves water heating 13.89 to 13.74 kWh, heating
+  load 190.20 to 190.53 kWh (electric heating 90.95 to 91.30 kWh), gross
+  162.58 to 162.78 kWh and peak water heating 592.97 to 591.72 W;
+  `month_boundary_billing_3600s` moves water heating 135.88 to 135.42 kWh,
+  heating load 649.96 to 650.36 kWh and gross 356.86 to 356.42 kWh with its
+  `energy_charge_usd`, `net_bill_usd`, `peak_demand_kw` and
+  `total_import_kwh` billing columns; `weather_wrap_900s` moves water
+  heating 12.89 to 12.60 kWh, heating load 282.62 to 284.41 kWh (electric
+  heating 162.60 to 163.75 kWh), gross 231.93 to 232.80 kWh and peak water
+  heating 581.83 to 581.81 W, while its `health.warmup.Ran` state improves
+  from `converged: false, days_run: 25` to `converged: true, days_run: 2`;
+  `fleet_mixed_offset` moves its electric-water-heater `bldg0000004` home's
+  water heating 23.26 to 27.22 kWh with gross 189.88 to 193.84 kWh (a
+  mid-week coarse-step draw-recovery timing shift from the lower tank UA),
+  its `bldg0000002` home heating load 876.09 to 880.78 kWh and its
+  `bldg0176227` home heating load 57.52 to 57.59 kWh, with 10 `aggregate`
+  columns and both `homes` columns (`total_energy_kwh`, `peak_power_kw`);
+  `fleet_same_offset_300s` moves all three homes' heating and cooling with
+  10 `aggregate` columns and both `homes` columns; `resstock_2025_fleet`
+  moves only four `aggregate` columns (`Total Electric Power (kW)`,
+  `Total Reactive Power (kVAR)`, `Heat Pump Water Heater Electric Power
+  (kW)` and `Water Heating End Use Electric Power (kW)`) while its `homes`,
+  `fleet_report` and `covered_weight` products stay bitwise identical. The
+  `cz4a_ashp_hpwh` per-step diagnostics snapshot
+  (`crates/hares-core/tests/fixtures/diagnostics_cz4a.csv`) is re-captured
+  with the same cause (zone-1 sensible gain falls 365.2 to 351.4 W at step
+  0). The listed values are representative principal movements; other HVAC
+  and envelope metrics also shift as second-order conditioned-zone coupling
+  effects.
+
 - 2026-12-14: HPXML duct leakage is now charged exactly once. The
   ASHRAE 152 DSE path already folds the fan-on infiltration interaction
   into its load factor for both `Percent` and `CFM25` ducts, so
