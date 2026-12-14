@@ -378,16 +378,15 @@ impl ResistanceWH {
     /// setpoint, updating the element flags and returning the operating mode.
     /// Mutates no setpoint state.
     fn evaluate_control(&mut self, env: &EnvironmentState, base_setpoint_c: f64) -> OperatingMode {
-        // Safety cutout: force off if ANY node exceeds max tank temperature.
-        // A high-limit aquastat/thermal fuse responds to the hottest point in the tank.
-        let max_node_temp = self
+        // Safety cutout: force off if ANY node is non-finite or exceeds the
+        // maximum tank temperature. A high-limit aquastat/thermal fuse responds
+        // to the hottest point in the tank.
+        let high_limit_tripped = self
             .tank
             .node_temps()
             .iter()
-            .copied()
-            .reduce(f64::max)
-            .expect("node_temps is never empty");
-        if !max_node_temp.is_finite() || max_node_temp > self.max_tank_temp_c {
+            .any(|&temp| !temp.is_finite() || temp > self.max_tank_temp_c);
+        if high_limit_tripped {
             self.upper_element_on = false;
             self.lower_element_on = false;
             return OperatingMode::Off;
@@ -851,7 +850,18 @@ impl Equipment for ResistanceWH {
         // upcoming step commits without advancing committed state. `step`
         // owns the single dt-driven commit.
         let preview_sp = self.ramped_setpoint_c(env.time_step_secs());
-        self.evaluate_control(env, preview_sp)
+        if self.setpoint_ramp_rate_c_per_s.is_none() {
+            return self.evaluate_control(env, preview_sp);
+        }
+        // A preview must not become the prior hysteresis state for a later
+        // control pass or target reversal. `step` commits the element flags
+        // with the setpoint; until then they remain at the last stepped state.
+        let upper_element_on = self.upper_element_on;
+        let lower_element_on = self.lower_element_on;
+        let mode = self.evaluate_control(env, preview_sp);
+        self.upper_element_on = upper_element_on;
+        self.lower_element_on = lower_element_on;
+        mode
     }
 
     fn step(
@@ -2635,6 +2645,27 @@ mod tests {
         );
     }
 
+    /// A non-finite reading at any node trips the same high-limit cutout as
+    /// an over-temperature reading, even when every other node is below the
+    /// limit.
+    #[test]
+    fn max_tank_temp_safety_trips_on_any_non_finite_node() {
+        let mut typed = typed_config();
+        typed.max_tank_temp_c = Some(60.0);
+        let cfg = config_from_typed(typed);
+        let mut eq = ResistanceWH::new(cfg.clone());
+        eq.init(&cfg, &env(21.0)).unwrap();
+        eq.upper_element_on = true;
+        eq.tank.node_temps_mut()[0] = f64::NAN;
+
+        assert_eq!(
+            eq.update_control(&env(21.0)),
+            hares_types::OperatingMode::Off,
+            "a NaN beside numeric nodes must trip the high-limit cutout"
+        );
+        assert!(!eq.upper_element_on && !eq.lower_element_on);
+    }
+
     /// Stratified tank: lower node exceeds max_tank_temp_c but upper node is cool.
     /// Safety cutout must still trigger (checks max of all nodes).
     #[test]
@@ -2933,6 +2964,58 @@ mod tests {
         assert!(
             (sum - ua).abs() <= 1e-12 * ua.abs().max(1.0),
             "the per-node UAs must sum to the resolved ua_w_k: sum={sum}, ua_w_k={ua}"
+        );
+    }
+
+    /// A target reversal back to the committed setpoint must not inherit an
+    /// element-on state created only by the first preview. Between the
+    /// committed setpoint's deadband floor and setpoint, an off heater stays
+    /// off; treating the discarded preview as prior hysteresis state would
+    /// incorrectly heat without any net setpoint command.
+    #[test]
+    fn ramp_target_reversal_does_not_commit_preview_hysteresis() {
+        let mut typed = typed_config();
+        typed.setpoint_c = Some(52.0);
+        typed.deadband_c = Some(5.0);
+        typed.initial_tank_temp_c = Some(50.0);
+        typed.max_setpoint_ramp_rate_c_per_min = Some(6.0);
+        let cfg = config_from_typed(typed);
+        let mut eq = ResistanceWH::new(cfg.clone());
+        let env = env(21.0);
+        eq.init(&cfg, &env).unwrap();
+        assert!(!eq.upper_element_on && !eq.lower_element_on);
+
+        eq.apply_signal(&ControlSignal::ThermalSetpoint {
+            heating_setpoint_c: Some(70.0),
+            cooling_setpoint_c: None,
+            deadband_c: None,
+        })
+        .unwrap();
+        assert_eq!(
+            eq.update_control(&env),
+            hares_types::OperatingMode::Heating,
+            "the 58 C preview calls for heat at 50 C"
+        );
+
+        eq.apply_signal(&ControlSignal::ThermalSetpoint {
+            heating_setpoint_c: Some(52.0),
+            cooling_setpoint_c: None,
+            deadband_c: None,
+        })
+        .unwrap();
+        assert_eq!(
+            eq.update_control(&env),
+            hares_types::OperatingMode::Off,
+            "50 C is above the off thermostat's 47 C floor at the original 52 C setpoint"
+        );
+
+        let mut p = ports();
+        eq.step(&env, Duration::from_secs(60), &mut p).unwrap();
+        assert_eq!(resolved_setpoint_c(&eq), 52.0);
+        assert_eq!(
+            eq.telemetry().get(tk::ELECTRIC_POWER_W),
+            Some(0.0),
+            "a discarded preview must not energize the elements"
         );
     }
 

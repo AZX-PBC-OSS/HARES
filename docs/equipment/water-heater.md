@@ -390,5 +390,5 @@ Duration auto-revert: timer decrements each step, reverts to Normal on expiratio
 
 Safety cutout: if any node exceeds `max_tank_temp_c`, all heating is forced
 off until the tank cools back to the limit. The cutout auto-resets; it does
-not latch. The gas water heater additionally treats any non-finite node as
-tripped (a per-node check, so a NaN beside numeric nodes is not missed).
+not latch. Storage water heaters also treat any non-finite node as tripped,
+using a per-node check so a NaN beside numeric nodes is not missed.

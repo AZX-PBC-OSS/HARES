@@ -458,14 +458,14 @@ impl Equipment for IndirectTank {
     }
 
     fn update_control(&mut self, env: &EnvironmentState) -> OperatingMode {
-        let max_node_temp = self
+        // Safety cutout: force off if ANY node is non-finite or exceeds the
+        // maximum tank temperature.
+        let high_limit_tripped = self
             .tank
             .node_temps()
             .iter()
-            .copied()
-            .reduce(f64::max)
-            .expect("node_temps is never empty");
-        if !max_node_temp.is_finite() || max_node_temp > self.max_tank_temp_c {
+            .any(|&temp| !temp.is_finite() || temp > self.max_tank_temp_c);
+        if high_limit_tripped {
             self.heating_on = false;
             return OperatingMode::Off;
         }
@@ -1115,6 +1115,32 @@ mod control_domain_tests {
             |e| (e.setpoint_c, e.deadband_c),
             |e, db| e.deadband_c = db,
         );
+    }
+
+    /// A non-finite reading at any node trips the high-limit cutout even
+    /// when every other node is below the limit.
+    #[test]
+    fn max_tank_temp_safety_trips_on_any_non_finite_node() {
+        let mut typed = config().typed::<IndirectTankConfig>().unwrap();
+        typed.initial_tank_temp_c = Some(40.0);
+        typed.max_tank_temp_c = Some(60.0);
+        let cfg = crate::EquipmentConfig::from_typed(
+            "indirect".to_string(),
+            "Indirect Tank".to_string(),
+            typed,
+        )
+        .expect("typed config");
+        let mut eq = IndirectTank::new(cfg.clone());
+        eq.init(&cfg, &env()).unwrap();
+        eq.heating_on = true;
+        eq.tank.node_temps_mut()[0] = f64::NAN;
+
+        assert_eq!(
+            eq.update_control(&env()),
+            OperatingMode::Off,
+            "a NaN beside numeric nodes must trip the high-limit cutout"
+        );
+        assert!(!eq.heating_on);
     }
 
     /// A DR event's turn-off releases at the event's end: the mode release

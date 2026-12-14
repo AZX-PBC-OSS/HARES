@@ -978,16 +978,15 @@ impl Equipment for HeatPumpWH {
     }
 
     fn update_control(&mut self, env: &EnvironmentState) -> OperatingMode {
-        // Safety cutout: force off if ANY node exceeds max tank temperature.
-        // A high-limit aquastat/thermal fuse responds to the hottest point in the tank.
-        let max_node_temp = self
+        // Safety cutout: force off if ANY node is non-finite or exceeds the
+        // maximum tank temperature. A high-limit aquastat/thermal fuse responds
+        // to the hottest point in the tank.
+        let high_limit_tripped = self
             .tank
             .node_temps()
             .iter()
-            .copied()
-            .reduce(f64::max)
-            .expect("node_temps is never empty");
-        if !max_node_temp.is_finite() || max_node_temp > self.max_tank_temp_c {
+            .any(|&temp| !temp.is_finite() || temp > self.max_tank_temp_c);
+        if high_limit_tripped {
             self.compressor_on = false;
             self.backup_on = false;
             return OperatingMode::Off;
@@ -4253,6 +4252,26 @@ mod tests {
         );
         assert!(!eq.compressor_on);
         assert!(!eq.backup_on);
+    }
+
+    /// A non-finite reading at any node trips the high-limit cutout even
+    /// when the thermostat nodes and every other reading are below the limit.
+    #[test]
+    fn max_tank_temp_safety_trips_on_any_non_finite_node() {
+        let mut typed = base_typed_config();
+        typed.max_tank_temp_c = Some(60.0);
+        let cfg = equipment_config(typed);
+        let mut eq = HeatPumpWH::new(cfg.clone());
+        eq.init(&cfg, &env(24.0)).unwrap();
+        eq.compressor_on = true;
+        eq.tank.node_temps_mut()[2] = f64::NAN;
+
+        assert_eq!(
+            eq.update_control(&env(24.0)),
+            hares_types::OperatingMode::Off,
+            "a NaN beside numeric nodes must trip the high-limit cutout"
+        );
+        assert!(!eq.compressor_on && !eq.backup_on);
     }
 
     /// Composite thermostat (3/4 upper + 1/4 lower) shuts compressor off earlier

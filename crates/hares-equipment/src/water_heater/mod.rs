@@ -367,13 +367,24 @@ pub(super) fn apply_jacket_r_value(
 
     let r_pre_m2_k_w = factory_insulation.pre_skin_r_m2_k_w();
     let ua_side_cap = ua_base * (side_area_m2 / total_area_m2);
-    let ua_side_pre = (side_area_m2 / r_pre_m2_k_w).min(ua_side_cap);
+    let uncapped = ua_base >= total_area_m2 / r_pre_m2_k_w;
+    let ua_side_pre = if uncapped {
+        side_area_m2 / r_pre_m2_k_w
+    } else {
+        ua_side_cap
+    };
     let ua_unjacketed = ua_base - ua_side_pre;
     // Rearranged `side_area / (R_side_pre + jacket_r)` with
     // `R_side_pre = side_area / ua_side_pre`: it avoids `Inf / Inf = NaN`
     // as `jacket_r` approaches `f64::MAX`.
     let ua_side_post = ua_side_pre / (1.0 + (ua_side_pre / side_area_m2) * jacket_r);
-    let ua_adjusted = ua_unjacketed + ua_side_post;
+    let ua_adjusted = if uncapped && (r_pre_m2_k_w + jacket_r).is_finite() {
+        // Preserve OpenStudio-HPXML's operation order where it is finite, so
+        // uncapped equivalence holds to the reference's own rounding.
+        ua_base - (jacket_r / (r_pre_m2_k_w + jacket_r)) * ua_side_pre
+    } else {
+        ua_unjacketed + ua_side_post
+    };
 
     if !ua_adjusted.is_finite()
         || ua_adjusted <= 0.0
@@ -859,9 +870,9 @@ mod tests {
             standard.pre_skin_r_m2_k_w(),
         );
         assert!(
-            (standard_ua - standard_oracle).abs() <= 1e-12,
-            "Standard jacket must match the OpenStudio-HPXML oracle {standard_oracle}, \
-             got {standard_ua}"
+            standard_ua.to_bits().abs_diff(standard_oracle.to_bits()) <= 1,
+            "Standard jacket must match the OpenStudio-HPXML oracle {standard_oracle} \
+             within one ULP, got {standard_ua}"
         );
         assert!(
             (standard_ua - 1.403_428_261_540_032_6).abs() < 1e-12,
@@ -881,14 +892,69 @@ mod tests {
             thin.pre_skin_r_m2_k_w(),
         );
         assert!(
-            (thin_ua - thin_oracle).abs() <= 1e-12,
-            "ThinFuel jacket must match the OpenStudio-HPXML oracle {thin_oracle}, \
-             got {thin_ua}"
+            thin_ua.to_bits().abs_diff(thin_oracle.to_bits()) <= 1,
+            "ThinFuel jacket must match the OpenStudio-HPXML oracle {thin_oracle} \
+             within one ULP, got {thin_ua}"
         );
         assert!(
             (thin_ua - 2.535_957_655_632_764).abs() < 1e-12,
             "the OpenStudio-HPXML ThinFuel oracle moved: got {thin_ua}"
         );
+    }
+
+    #[test]
+    fn jacket_r_value_matches_openstudio_within_one_ulp_at_the_cap_transition() {
+        let height_m = 1.5;
+        let diameter_m = 0.5;
+        let jacket_r = hares_physics::units::r_value_ip_to_si(10.0);
+        let radius_m = 0.5 * diameter_m;
+        let cap_area_m2 = std::f64::consts::PI * radius_m * radius_m;
+        let side_area_m2 = std::f64::consts::PI * diameter_m * height_m;
+        let total_area_m2 = side_area_m2 + 2.0 * cap_area_m2;
+
+        for factory in [
+            FactorySkinInsulation::Standard,
+            FactorySkinInsulation::ThinFuel,
+        ] {
+            let r_pre = factory.pre_skin_r_m2_k_w();
+            let ua_base = total_area_m2 / r_pre;
+            let adjusted =
+                apply_jacket_r_value(ua_base, height_m, diameter_m, Some(jacket_r), factory)
+                    .expect("the cap transition is a valid jacket adjustment");
+            let oracle =
+                openstudio_uncapped_side_wall_ua(ua_base, height_m, diameter_m, jacket_r, r_pre);
+            let ulp_difference = adjusted.to_bits().abs_diff(oracle.to_bits());
+            assert!(
+                ulp_difference <= 1,
+                "the {factory:?} cap transition must match OpenStudio within one ULP: \
+                 adjusted={adjusted}, oracle={oracle}, difference={ulp_difference} ULP"
+            );
+        }
+    }
+
+    #[test]
+    fn jacket_r_value_extreme_resistance_stays_finite_when_uncapped() {
+        let height_m = 1.5;
+        let diameter_m = 0.5;
+        let side_area_m2 = std::f64::consts::PI * diameter_m * height_m;
+
+        for (factory, ua_base) in [
+            (FactorySkinInsulation::Standard, 2.0),
+            (FactorySkinInsulation::ThinFuel, 4.0),
+        ] {
+            let adjusted =
+                apply_jacket_r_value(ua_base, height_m, diameter_m, Some(f64::MAX), factory)
+                    .expect("an uncapped extreme jacket uses the overflow-safe asymptote");
+            let unjacketed = ua_base - side_area_m2 / factory.pre_skin_r_m2_k_w();
+            assert!(
+                adjusted.is_finite() && adjusted > 0.0 && adjusted <= ua_base,
+                "the {factory:?} asymptote must be finite, positive, and bounded: {adjusted}"
+            );
+            assert!(
+                (adjusted - unjacketed).abs() <= 1e-12,
+                "the {factory:?} asymptote must converge to {unjacketed}, got {adjusted}"
+            );
+        }
     }
 
     #[test]
