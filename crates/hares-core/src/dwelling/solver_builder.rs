@@ -4469,8 +4469,7 @@ occupancy = 1.0
         use super::{RCContext, WeatherAverages, build_solver_boundaries};
         use chrono::TimeZone;
         use hares_envelope::{
-            BoundaryCategory, BoundaryDiagnostic, BoundaryInput, EnvelopeDiagnostics,
-            ExteriorTarget,
+            BoundaryCategory, BoundaryDiagnostic, EnvelopeDiagnostics, ExteriorTarget,
         };
         use hares_input::hpxml::{Boundary, BoundaryType, Site};
         use hares_types::{EnvironmentState, GridState, PriceSignal, ZoneId, ZoneState};
@@ -4597,22 +4596,20 @@ occupancy = 1.0
             hares_physics::solar::window_u_factor_decomposition(2.0)
                 .expect("U=2.0 is a valid window U-factor");
 
-        let boundary_inputs = vec![BoundaryInput {
-            area_m2: 2.0,
-            interior_zone_idx: 0,
-            exterior: ExteriorTarget::Outdoor,
-            material_layers: vec![],
-            precomputed_rc: vec![],
-            fallback_r_m2_k_w: r_glass,
-            r_film_interior_m2_k_w: r_film_int,
-            r_film_exterior_m2_k_w: r_film_ext,
-            framing_factor: None,
-            interior_emissivity: 0.84,
-            foundation_depth_m: 0.0,
-            reported_r_total_m2_k_w: None,
-            #[cfg(feature = "observe")]
-            used_default_r: false,
-        }];
+        let boundary_inputs = crate::dwelling::building_to_boundary_inputs(
+            &building,
+            1,
+            &hares_input::DefaultsStore::empty(),
+            2.0,
+            10.0,
+            10.0,
+        )
+        .expect("the real boundary conversion resolves the skylight");
+        assert_eq!(
+            boundary_inputs[0].fallback_r_m2_k_w.to_bits(),
+            r_glass.to_bits(),
+            "the boundary conversion must use the skylight's U-factor, not the same-ID window's"
+        );
 
         let layer_info: HashMap<usize, hares_envelope::SurfaceLayerInfo> = HashMap::new();
         let node_index: HashMap<hares_envelope::NodeId, usize> = HashMap::new();

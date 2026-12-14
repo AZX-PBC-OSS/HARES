@@ -563,19 +563,19 @@ impl OverhangGeometry {
         })
     }
 
-    /// The overhang depth in front of the window [m].
+    /// The overhang depth in front of the window `[m]`.
     #[must_use]
     pub fn depth_m(self) -> f64 {
         self.depth_m
     }
 
-    /// The height of the overhang underside above the window head [m].
+    /// The height of the overhang underside above the window head `[m]`.
     #[must_use]
     pub fn top_offset_m(self) -> f64 {
         self.top_offset_m
     }
 
-    /// The vertical window height [m].
+    /// The vertical window height `[m]`.
     #[must_use]
     pub fn height_m(self) -> f64 {
         self.height_m

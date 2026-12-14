@@ -291,10 +291,7 @@ pub fn convert_building_boundaries(
         );
         let (fallback_r, r_film_int, r_film_ext) = if is_fenestration {
             let u_factor = building
-                .windows
-                .iter()
-                .chain(building.skylights.iter())
-                .find(|w| w.id == bd.id)
+                .fenestration(&bd.boundary_type, &bd.id)
                 .and_then(|w| w.u_factor_w_m2_k);
             if let Some(u) = u_factor.filter(|&u| u > 0.0) {
                 let (r_glass, r_int, r_ext) = window_u_factor_decomposition(u)?;

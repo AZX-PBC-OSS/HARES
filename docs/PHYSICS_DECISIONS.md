@@ -3633,20 +3633,20 @@ OpenStudio-HPXML's translator derives a synthetic single-rectangle width
 `W = Area / H` and calls `SubSurface::addOverhang(D, h_top)`, which
 hardcodes lateral extensions equal to `h_top` on each side
 (`W_ov = W + 2 h_top`). Hourly clear-sky IAM-weighted Perez simulations
-across 18.4 deg N (San Juan), 26 deg N (Miami) and 40 deg N (Denver)
-compare the exact 2D infinite-width model against a real 10 m continuous
-residential roof eave and against OpenStudio `addOverhang`:
+across latitudes 18.4 deg N, 26 deg N and 40 deg N compare the exact 2D
+infinite-width model against a real 10 m continuous residential roof eave
+and against OpenStudio `addOverhang`:
 
 | Scenario | Inf (kWh/m^2) | Real 10 m eave | OS `addOverhang` | `(Inf - 10m)/10m` | `(OS - 10m)/10m` |
 |---|---:|---:|---:|---:|---:|
-| Denver 40N, W1 (S, 1.35 m) | 950 | 950 | 994 | 0.0% | +4.6% |
-| Miami 26N, W1 (S, 1.35 m) | 723 | 724 | 766 | -0.1% | +5.8% |
-| San Juan 18N, W1 (S, 1.35 m) | 586 | 587 | 631 | -0.1% | +7.6% |
-| San Juan 18N, single West (1.2 m) | 963 | 963 | 976 | 0.0% | +1.3% |
-| Denver 40N, flush head (`h_top = 0`, S, 1.2 m) | 864 | 862 | 967 | +0.2% | +12.2% (+32.6% summer) |
-| Denver 40N, aggregated facade (`W = 6.0 m`, S) | 1019 | 1020 | 1029 | -0.1% | +0.9% |
-| Denver 40N, W3 (S, 10 ft porch) | 226 | 230 | 320 | -1.9% | +39.1% |
-| Denver 40N, W3 (N, 10 ft porch) | 202 | 206 | 246 | -1.7% | +19.7% (`R_dome` +93%) |
+| 40N, W1 (S, 1.35 m) | 950 | 950 | 994 | 0.0% | +4.6% |
+| 26N, W1 (S, 1.35 m) | 723 | 724 | 766 | -0.1% | +5.8% |
+| 18.4N, W1 (S, 1.35 m) | 586 | 587 | 631 | -0.1% | +7.6% |
+| 18.4N, single West (1.2 m) | 963 | 963 | 976 | 0.0% | +1.3% |
+| 40N, flush head (`h_top = 0`, S, 1.2 m) | 864 | 862 | 967 | +0.2% | +12.2% (+32.6% summer) |
+| 40N, aggregated facade (`W = 6.0 m`, S) | 1019 | 1020 | 1029 | -0.1% | +0.9% |
+| 40N, W3 (S, 10 ft porch) | 226 | 230 | 320 | -1.9% | +39.1% |
+| 40N, W3 (N, 10 ft porch) | 202 | 206 | 246 | -1.7% | +19.7% (`R_dome` +93%) |
 
 The exact 2D infinite-width model matches a real 10 m continuous roof eave
 to `0.0%` to `0.2%` annually (`1.7%` to `1.9%` on the 10 ft porches),
@@ -3698,8 +3698,15 @@ Measured direction: the shading removes summer beam and dome solar, so
 every metrics-bearing overhung golden home's window transmitted solar
 falls (by roughly `3%` to `18%` on the committed fixtures), its cooling
 load falls or stays zero, and its heating load rises as the zone loses
-passive solar. The `der_pv_battery_900s` manifest declares no overhangs and stays
-bitwise identical. The OCHRE parity and free-float and conditioned oracle
-suites still pass inside their bands; the OCHRE 48 h thermal trace records
-move with the deliberate divergence (window-solar mean ratio `0.9885` to
-`0.7393`) and are re-measured. See `docs/alignment/DIVERGENCES.md` D-045.
+passive solar. The `der_pv_battery_900s` manifest declares no overhangs
+and stays bitwise identical. The `cz4a_ashp_hpwh` fixture's pinned
+per-step diagnostics snapshot
+(`crates/hares-core/tests/fixtures/diagnostics_cz4a.csv`) is re-captured
+with the same cause: all 60 rows of the midnight hour move as the window
+exterior longwave sees less sky, zone 1 warming by `0.0001` to `0.0007` C
+and, on the 52 rows whose printed gain changes, its sensible gain falling
+by `2.4` to `9.2` W. The OCHRE parity and
+free-float and conditioned oracle suites still pass inside their bands;
+the OCHRE 48 h thermal trace records move with the deliberate divergence
+(window-solar mean ratio `0.9885` to `0.7393`) and are re-measured. See
+`docs/alignment/DIVERGENCES.md` D-045.

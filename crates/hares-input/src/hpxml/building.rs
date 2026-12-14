@@ -8732,23 +8732,41 @@ mod tests {
     #[test]
     fn zero_depth_overhang_with_invalid_distances_still_fails_closed() {
         // Zero-depth normalization is only for the inert pairs the contract
-        // names (both absent, or 0/0). A partial, inverted, or above-ceiling
-        // pair is still a data error even at zero depth.
-        let inverted = overhang_window(&overhangs_block(
-            "<Depth>0.0</Depth><DistanceToTopOfWindow>5.0</DistanceToTopOfWindow>\
-             <DistanceToBottomOfWindow>3.0</DistanceToBottomOfWindow>",
-        ));
-        assert!(
-            parse_building(&inverted).is_err(),
-            "an inverted pair must fail even at zero depth"
-        );
-        let partial = overhang_window(&overhangs_block(
-            "<Depth>0.0</Depth><DistanceToTopOfWindow>1.0</DistanceToTopOfWindow>",
-        ));
-        assert!(
-            parse_building(&partial).is_err(),
-            "a one-sided pair must fail even at zero depth"
-        );
+        // names (both absent, or 0/0). Every other malformed distance
+        // declaration remains a data error even when the depth is zero.
+        let cases = [
+            (
+                "inverted",
+                "<DistanceToTopOfWindow>5.0</DistanceToTopOfWindow>\
+                 <DistanceToBottomOfWindow>3.0</DistanceToBottomOfWindow>",
+            ),
+            (
+                "partial",
+                "<DistanceToTopOfWindow>1.0</DistanceToTopOfWindow>",
+            ),
+            (
+                "malformed",
+                "<DistanceToTopOfWindow>abc</DistanceToTopOfWindow>\
+                 <DistanceToBottomOfWindow>4.0</DistanceToBottomOfWindow>",
+            ),
+            (
+                "non-finite",
+                "<DistanceToTopOfWindow>1.0</DistanceToTopOfWindow>\
+                 <DistanceToBottomOfWindow>inf</DistanceToBottomOfWindow>",
+            ),
+            (
+                "above ceiling",
+                "<DistanceToTopOfWindow>1.0</DistanceToTopOfWindow>\
+                 <DistanceToBottomOfWindow>20.0</DistanceToBottomOfWindow>",
+            ),
+        ];
+        for (label, distances) in cases {
+            let xml = overhang_window(&overhangs_block(&format!("<Depth>0.0</Depth>{distances}")));
+            assert!(
+                parse_building(&xml).is_err(),
+                "a {label} distance declaration must fail even at zero depth"
+            );
+        }
     }
 
     #[test]

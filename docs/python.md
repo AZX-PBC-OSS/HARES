@@ -887,7 +887,13 @@ Maturin builds against the Python in the active virtualenv. Verify with
   cooling 402.58 to 347.78 kWh and heating 9944.15 to 10053.14 kWh). The
   OCHRE parity corpus passes unchanged, and the OCHRE 48 h thermal trace
   records move with the deliberate divergence (window-solar mean ratio
-  0.9885 to 0.7393). See `docs/alignment/DIVERGENCES.md` D-045.
+  0.9885 to 0.7393). The `cz4a_ashp_hpwh` fixture's pinned per-step
+  diagnostics snapshot
+  (`crates/hares-core/tests/fixtures/diagnostics_cz4a.csv`) is re-captured
+  with the same cause: all 60 rows of the midnight hour move as the window
+  exterior longwave sees less sky, zone 1 warming by `0.0001` to `0.0007` C
+  and, on the 52 rows whose printed gain changes, its sensible gain falling
+  by `2.4` to `9.2` W. See `docs/alignment/DIVERGENCES.md` D-045.
 
 - 2026-12-14: seasonal HVAC COP metrics gain low-load and minimum-runtime
   guards. The metrics calculator now counts the timesteps on which each
