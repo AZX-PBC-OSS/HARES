@@ -821,6 +821,43 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-14: HPXML duct leakage is now charged exactly once. The
+  ASHRAE 152 DSE path already folds the fan-on infiltration interaction
+  into its load factor for both `Percent` and `CFM25` ducts, so
+  `build_default_solvers` no longer aggregates `Percent` leakage into the
+  thermal solver's dynamic `supply_duct_leakage_m3_s` and
+  `return_duct_leakage_m3_s` fields; an HPXML-built dwelling leaves both
+  at `0.0`. The duplicate dynamic term was a second, fan-gated
+  infiltration charge. All nine `Percent`-ducted manifests' heating draw
+  falls, while their net infiltration load shifts by fixture:
+  `consumer_shape_900s` moves heating 1529.75 to 1527.13 kWh, cooling
+  3826.13 to 3825.81 kWh, `duct_loss_kwh` -283.89 to -284.35 kWh and
+  `infiltration_kwh` -2311.63 to -2308.49 kWh; `full_year_hourly` moves
+  heating 7920.46 to 7919.91 kWh, cooling 549.072 to 549.067 kWh and
+  `infiltration_kwh` -313.21 to -311.92 kWh; `full_year_900s_dst` moves
+  heating 9908.08 to 9904.34 kWh, cooling 403.605 to 403.596 kWh and
+  `infiltration_kwh` -300.55 to -298.93 kWh;
+  `month_boundary_billing_3600s` moves heating 650.01 to 649.96 kWh and
+  `infiltration_kwh` -27.51 to -27.38 kWh, and its `billing` product's
+  `energy_charge_usd`, `net_bill_usd`, `peak_demand_kw` and
+  `total_import_kwh` columns move with it; `weather_wrap_900s` moves
+  heating 282.66 to 282.62 kWh and `infiltration_kwh` -10.54 to -10.48
+  kWh; `leap_year_february_900s` moves heating 190.21 to 190.20 kWh and
+  `infiltration_kwh` -4.16 to -4.13 kWh; `economizer_shoulder_season`
+  moves heating 216.14 to 216.12 kWh, cooling 20.492 to 20.494 kWh and
+  `infiltration_kwh` -8.24 to -8.21 kWh; `der_pv_battery_ev_900s` moves
+  heating 7.0318 to 7.0316 kWh, cooling 19.5596 to 19.5589 kWh and
+  `infiltration_kwh` -0.5431 to -0.5438 kWh; `fleet_mixed_offset` moves
+  its `bldg0176227` home's heating 57.58 to 57.52 kWh, `duct_loss_kwh`
+  11.05 to 11.04 kWh and `infiltration_kwh` -61.12 to -61.00 kWh (its
+  `bldg0000002` and `bldg0000004` homes are unchanged). Three manifests
+  are bitwise identical: `der_pv_battery_900s` declares `CFM25` leakage,
+  `fleet_same_offset_300s` models no ducts, and `resstock_2025_fleet`'s
+  sole ok home has no ducts. The `cz4a_ashp_hpwh` fixture's pinned
+  per-step diagnostics snapshot
+  (`crates/hares-core/tests/fixtures/diagnostics_cz4a.csv`) is
+  re-captured with the same cause (53 of its 60 data rows move).
+
 - 2026-12-14: single-speed air-source heat pumps now convert their
   seasonal `HSPF` to the 47 F gross rated compressor `COP` through the
   OpenStudio-HPXML regression (`COP_47 = 0.0353*HSPF^2 + 0.0331*HSPF +
@@ -1120,7 +1157,7 @@ Maturin builds against the Python in the active virtualenv. Verify with
   `Units="Percent"` building previously under-counted its supply and
   return leakage 100 times, which raised the ASHRAE 152 duct
   distribution efficiency toward unity, suppressed duct loss, and reduced
-  any section 9.3 duct-imbalance infiltration. The parser now
+  the duct-imbalance infiltration term. The parser now
   stores the declared fraction verbatim and fails closed on an
   out-of-range value, a missing `<Units>`, `<Value>` or
   `<TotalOrToOutside>`, an unrecognized unit, and a `"total"`-only
