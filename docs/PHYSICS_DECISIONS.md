@@ -1738,13 +1738,12 @@ winter standby under-count the pan-heater column exists to catch.
 Direction of the delta: no committed golden fixture moves (the pan
 heater exists only on the `Minisplit` variant and no committed golden
 home declares a mini-split heat pump). The reference-corpus parity
-comparison's peak-minute tolerance for `cz5a_minisplit_gas_wh` re-pins
-21.5 to 22.5 percent with the measured pair (HARES 18.04 kW against
-OCHRE's 14.8094 kW in the ER-only design-temperature minute: OCHRE's
-reference peak already carried its 0.15 kW pan draw, 14.41 ER plus
-0.25 fan plus 0.15 pan (HVAC.py:1482-1497), and only HARES moved,
-17.89 to 18.04 kW, so the residual is the documented ER dispatch
-divergence measured at the peak).
+comparison's peak-minute residual for `cz5a_minisplit_gas_wh` measures
+12.56 percent, inside the default 20 percent band with no override: the
+ER-only design-temperature minute now fills its ideal load continuously
+on both sides (OCHRE's 0.15 kW pan draw is already in its reference
+peak, `HVAC.py:1482-1497`), so the earlier full-rated-backup divergence
+at the peak is closed.
 ## The run-level energy closure identity
 
 The run reports its own energy closure. On `RunHealth::energy_closure`

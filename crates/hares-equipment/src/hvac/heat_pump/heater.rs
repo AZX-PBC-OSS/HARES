@@ -401,7 +401,10 @@ struct HeaterStep {
     pan_heater_w: f64,
     hp_capacity_w: f64,
     er_capacity_w: f64,
-    /// Number of ER stages currently active (0 when ER off).
+    /// Number of ER stages active (0 when ER is off or when fan heat already
+    /// covers the ideal-mode residual; in ideal mode this is the minimum stage
+    /// count covering the continuous residual `er_capacity_w`, not a quantized
+    /// heat output).
     er_stages_on: u8,
     defrost_active: bool,
     defrost_time_fraction: f64,
@@ -1756,7 +1759,8 @@ impl HeatPumpHeaterCore {
         // papering over the largest cases). A step with no compressor
         // input has no COP to report (None, the null cell).
         let hp_gross_thermal_w = step.hp_capacity_w + step.fan_w;
-        let cop = if step.compressor_w * sf > 1e-6 {
+        let compressor_running = step.compressor_w * sf > 1e-6;
+        let cop = if compressor_running {
             Some(
                 (hp_gross_thermal_w / step.compressor_w)
                     // AHRI 210/240-2023: ASHP heating COP ~1.5–5.0; clamp to [0.0, 10.0]
@@ -1785,8 +1789,14 @@ impl HeatPumpHeaterCore {
         );
         // Runtime fraction = PLR / PLF (EnergyPlus DXCoils.cc:9859): the
         // compressor runs that fraction of the step at full draw, which the
-        // PLF-penalised power above already prices in.
-        let rtf = if self.operating_mode != OperatingMode::Off {
+        // PLF-penalised power above already prices in. Only a step that runs
+        // the compressor has a runtime fraction; ER-only, idle, and fully
+        // curtailed steps report 0.0 even when ER heat keeps the mode active.
+        let rtf = if compressor_running
+            && matches!(
+                self.operating_mode,
+                OperatingMode::HeatingHP | OperatingMode::HeatingHPAndER
+            ) {
             let plf = self.hvac.runtime.plf_state;
             if plf > 0.0 {
                 (self.hvac.runtime.duty_cycle / plf).clamp(0.0, 1.0)
@@ -2226,7 +2236,16 @@ impl HeatPumpHeaterCore {
         } else {
             self.hvac.runtime.duty_cycle.clamp(0.0, 1.0)
         };
-        let plf = self.hvac.part_load_factor(plr);
+        // Part-load cycling degradation applies only while the compressor runs.
+        // With the compressor off (ER-only or idle) the neutral PLF = 1.0 keeps
+        // the cycling factor out of the step's telemetry instead of degrading a
+        // machine that is not running.
+        let plf = if hp_on_control {
+            self.hvac.part_load_factor(plr)
+        } else {
+            self.hvac.runtime.plf_state = 1.0;
+            1.0
+        };
 
         // EIR curve: divide by PLF -- cycling reduces efficiency.
         let eir_ratio_base = eir_eval.flow_adjusted;
@@ -2477,37 +2496,33 @@ impl HeatPumpHeaterCore {
             fan_power_w = 0.0;
         }
 
-        // ER is a discrete resistive element: each stage is either fully on or off.
-        // PLR modulation (backup_capacity_w * plr) is physically incorrect — resistive
-        // elements cannot draw fractional power. In non-ideal mode, ER runs at full
-        // rated capacity when the thermostat calls for it; cycling provides time-averaged
-        // part-load behavior. In ideal mode, the minimum number of stages needed to
-        // cover the residual is activated (ceil rounding), potentially over-delivering
-        // so the thermostat cycles down on subsequent steps.
-        // OCHRE HVAC.py:1404-1405 (ASHPHeater.update_er_capacity): in non-ideal mode
-        // OCHRE uses `er_capacity = self.er_capacity_rated` (full rated, no PLR),
-        // matching this implementation. In ideal mode OCHRE uses continuous residual
-        // fill; HARES rounds up to the nearest stage boundary instead.
+        // Ideal mode treats the solver's request as a continuous thermal target:
+        // the element fills the exact residual after HP capacity and indoor fan
+        // heat (both delivered to the zone), clamped to the rated backup capacity.
+        // `er_stages_on` reports the minimum stages whose combined rating covers
+        // that residual; it does not quantize the thermal fill to a stage boundary.
+        // In non-ideal mode the thermostat's on/off cycling provides the
+        // time-averaged part-load, so the element runs at full rated capacity when
+        // it is called.
+        // OCHRE HVAC.py:1404-1405 (ASHPHeater.update_er_capacity): non-ideal mode uses
+        // `er_capacity = self.er_capacity_rated` (full rated, no PLR), matching this
+        // implementation, and ideal mode uses continuous residual fill, which this
+        // branch matches.
         let mut er_capacity_w;
         let mut er_stages_on: u8 = 0;
         if er_on && self.use_ideal {
-            let residual = (self.ideal_capacity_w - hp_capacity_w).max(0.0);
-            if self.er_stages <= 1 {
-                // Single-stage (binary): full rated if any residual exists, else off.
-                if residual > 0.0 {
-                    er_capacity_w = self.backup_capacity_w;
-                    er_stages_on = 1;
-                } else {
-                    er_capacity_w = 0.0;
-                }
+            let residual_w =
+                (self.ideal_capacity_w.max(0.0) - hp_capacity_w - fan_power_w).max(0.0);
+            er_capacity_w = residual_w.min(self.backup_capacity_w);
+            // `er_stage_capacity_w` is strictly positive whenever `er_capacity_w`
+            // is (it is derived from the same positive `backup_capacity_w` and
+            // `er_stages`), so the ratio never divides by zero.
+            er_stages_on = if er_capacity_w <= 0.0 {
+                0
             } else {
-                // Multi-stage: activate minimum stages to cover residual.
-                let n_stages_on = (residual / self.er_stage_capacity_w)
-                    .ceil()
-                    .min(self.er_stages as f64) as u32;
-                er_capacity_w = n_stages_on as f64 * self.er_stage_capacity_w;
-                er_stages_on = n_stages_on as u8;
-            }
+                ((er_capacity_w / self.er_stage_capacity_w).ceil() as u8)
+                    .clamp(1, self.er_stages.max(1))
+            };
         } else if er_on {
             // Non-ideal mode: binary — all stages energize together at full rated capacity.
             // Per-stage activation would require separate thermostats or time delays,
@@ -3277,6 +3292,22 @@ impl HeatPumpHeaterCore {
         self.telemetry.insert(tk::SPEED_INDEX, decoded.speed_index);
         self.telemetry
             .insert(tk::OPERATING_MODE, decoded.operating_mode.as_code());
+        let compressor_mode = matches!(
+            decoded.operating_mode,
+            OperatingMode::HeatingHP | OperatingMode::HeatingHPAndER
+        );
+        // PLF is derived from the checkpointed duty and speed; a mode with no
+        // compressor call restores the neutral value. Runtime stays zero at the
+        // restore instant because compressor draw is not checkpointed. The next
+        // step recomputes both from actual operation.
+        let plf = if compressor_mode {
+            self.hvac.part_load_factor(decoded.duty_cycle)
+        } else {
+            1.0
+        };
+        self.hvac.runtime.plf_state = plf;
+        self.telemetry.insert(tk::PART_LOAD_FACTOR, plf);
+        self.telemetry.insert(tk::RUNTIME_FRACTION, 0.0);
         self.telemetry.insert(
             tk::DEFROST_ACTIVE,
             if decoded.defrost_active { 1.0 } else { 0.0 },
@@ -3299,10 +3330,9 @@ impl HeatPumpHeaterCore {
         // (the pair the step published was guard-valid), speed from the
         // restored `last_speed_index`, setpoint from the restored
         // thermostat state (mode-keyed with the restored DR offset, as
-        // the step keys it). COP and main power are not checkpointed:
-        // COP publishes as None while the restored mode is idle (the
-        // output cell null, recomputed on the next step) and as the
-        // guard-allowed 0.0 while it is active; main power stays None.
+        // the step keys it). COP and main power are not checkpointed: both
+        // stay None at the restore instant and are recomputed on the next step,
+        // rather than inventing a zero COP from the operating-mode label alone.
         // `CoreOutput::default()` (all fields `None`) violates the
         // presence rules for every
         // declared capability
@@ -3337,11 +3367,7 @@ impl HeatPumpHeaterCore {
                 setpoint_c: Some(active_setpoint_c),
             },
             performance: CorePerformance {
-                // The restore instant's COP: None while the restored mode is
-                // idle (the next step recomputes it), the guard-allowed 0.0
-                // while it is active, so the restored output stays one
-                // `validate_core_contract` accepts.
-                cop: decoded.operating_mode.is_active().then_some(0.0),
+                cop: None,
                 main_power_w: None,
             },
         };
@@ -3401,7 +3427,7 @@ mod tests {
 
     use chrono::{Duration as ChronoDuration, FixedOffset, TimeZone};
     use hares_types::{
-        ControlSignal, DRLevel, EnvironmentState, GridState, OperatingMode, PortSlots,
+        ControlSignal, DRLevel, EnvironmentState, FuelType, GridState, OperatingMode, PortSlots,
         ScheduleSourceConfig, ThermalAccumulator, WeatherState, ZoneId, ZoneState,
         telemetry_keys as tk,
     };
@@ -5731,7 +5757,9 @@ mod tests {
 
     /// Assert every served extensive surface in `sample` equals its
     /// `space_fraction = 1.0` reference value times `sf` within 1e-6 W, and
-    /// that COP and the other intensive channels stay invariant.
+    /// that COP and the other intensive channels stay invariant. Compressor
+    /// RUNTIME_FRACTION is the reference value while the compressor runs and
+    /// zero once a zero fraction resolves the step to Standby.
     fn assert_heating_conserves_first_law(
         reference: &HeaterStepSample,
         sample: &HeaterStepSample,
@@ -5817,6 +5845,27 @@ mod tests {
             .iter()
             .zip(&sample.intensive_channels)
         {
+            // RUNTIME_FRACTION is gated on the compressor's operating mode: a
+            // zero service fraction leaves no flow, so the step resolves to
+            // Standby and the compressor has no runtime to report even though
+            // the reference ran it.
+            if *name == tk::RUNTIME_FRACTION {
+                let expected = if matches!(
+                    sample.mode,
+                    Some(OperatingMode::HeatingHP) | Some(OperatingMode::HeatingHPAndER)
+                ) {
+                    *reference_value
+                } else {
+                    0.0
+                };
+                assert_eq!(
+                    value.to_bits(),
+                    expected.to_bits(),
+                    "{label}: RUNTIME_FRACTION must follow the compressor mode at \
+                     space_fraction {sf}: expected={expected}, got={value}"
+                );
+                continue;
+            }
             assert_eq!(
                 value.to_bits(),
                 reference_value.to_bits(),
@@ -6592,18 +6641,17 @@ mod tests {
         );
     }
 
-    // Regression: ER backup is binary on/off — a resistive element cannot draw
-    // fractional power. When the ideal-capacity controller requests a partial load
-    // below full rated ER capacity with er_stages=1, the ER element still fires at
-    // full rated capacity because it has no intermediate modulation capability.
-    // The thermostat handles time-averaged part-load output through cycling, not
-    // through per-timestep power modulation.
+    // Regression: in ideal mode the ER element fills the continuous thermal
+    // residual rather than firing at full rated capacity. A coarse solver step
+    // requests a continuous thermal target, so a 2 kW request with er_stages=1
+    // and a 4 kW rated element delivers exactly 2 kW. Firing the full 4 kW would
+    // overshoot the zone by the difference on every step (the square-wave
+    // oscillation this branch replaces).
     #[test]
-    fn er_ideal_mode_single_stage_fires_at_full_rated_when_on() {
+    fn er_ideal_mode_single_stage_fills_the_thermal_residual() {
         // Lock HP out so only ER runs; this isolates ER draw in electric_w.
-        // Use ideal-capacity control to request PLR=0.5 on ER:
-        // ideal_capacity_w / backup_capacity_w = 2000 / 4000 = 0.5.
-        // With er_stages=1 (binary), ER must fire at full 4.0 kW, not 2.0 kW.
+        // Use ideal-capacity control to request a 2000 W residual on ER:
+        // ideal_capacity_w = 2000 W, fan = 0 W, HP off.
         let mut cfg = heater_config_with(|typed| {
             typed.hp_lockout_temp_c = Some(10.0);
             typed.er_setpoint_offset_c = Some(0.0);
@@ -6614,6 +6662,7 @@ mod tests {
         cfg.test_extras_mut()
             .insert("use_ideal_capacity".to_string(), true.into());
         let backup_capacity_w = 4_000.0_f64;
+        let requested_w = 2_000.0_f64;
         // OAT=0°C is below ER lockout (4.44°C) so ER is temperature-permitted
         let env_cold = env(18.0, 0.0, 0.003);
 
@@ -6624,11 +6673,11 @@ mod tests {
         };
         eq.init(&cfg, &env_cold).unwrap();
 
-        // Trigger thermostat into Heating mode, then request part-load ER.
+        // Trigger thermostat into Heating mode, then request the partial residual.
         let mode = eq.update_control(&env_cold);
         assert_eq!(mode, OperatingMode::HeatingER, "HP must be locked out");
         eq.apply_control(&ControlSignal::IdealCapacity {
-            capacity_w: backup_capacity_w * 0.5,
+            capacity_w: requested_w,
             degraded: false,
         })
         .expect("ideal-capacity control accepted");
@@ -6638,13 +6687,14 @@ mod tests {
         let er_capacity_w = eq.telemetry().get(tk::ER_CAPACITY_W).unwrap_or(0.0);
         let er_stages_on = eq.telemetry().get(tk::ER_STAGES_ON).unwrap_or(0.0);
         assert!(
-            (er_capacity_w - backup_capacity_w).abs() < 1e-6,
-            "single-stage ER must fire at full rated capacity ({backup_capacity_w} W) \
-             even when ideal capacity requests half, got {er_capacity_w:.1} W",
+            (er_capacity_w - requested_w).abs() < 1e-6,
+            "single-stage ER must fill the {requested_w} W residual exactly, \
+             got {er_capacity_w:.1} W",
         );
         assert!(
             (er_stages_on - 1.0).abs() < 1e-6,
-            "single-stage ER must report 1 stage on, got {er_stages_on}",
+            "a positive residual under one stage's {backup_capacity_w} W rating \
+             must report 1 stage on, got {er_stages_on}",
         );
         assert!(er_capacity_w > 0.0, "ER must produce some thermal output");
     }
@@ -6720,15 +6770,15 @@ mod tests {
     }
 
     // Multi-stage ER in ideal mode: with er_stages=2, backup_capacity_w=10_000 W,
-    // each stage = 5000 W. When the residual (ideal - hp) is 3 kW, the minimum
-    // number of stages to cover it is ceil(3000/5000) = 1, so er_capacity_w = 5000 W.
-    // When the residual is 7 kW, ceil(7000/5000) = 2 stages, er_capacity_w = 10_000 W.
+    // each stage = 5000 W. The element fills the continuous residual exactly, so a
+    // 3 kW residual delivers 3 kW; `er_stages_on` reports the minimum stages that
+    // cover it, ceil(3000/5000) = 1. A 7 kW residual delivers 7 kW with
+    // ceil(7000/5000) = 2 stages on.
     #[test]
-    fn er_multi_stage_ideal_mode_activates_minimum_stages() {
+    fn er_multi_stage_ideal_mode_fills_residual_and_reports_minimum_stages() {
         let backup_capacity_w = 10_000.0_f64;
-        let stage_capacity_w = 5_000.0_f64;
 
-        // Scenario 1: residual = 3 kW → 1 stage (5 kW, over-delivers by 2 kW)
+        // Scenario 1: residual = 3 kW → continuous fill of 3 kW, 1 stage reported
         let mut cfg = heater_config_with(|typed| {
             typed.hp_lockout_temp_c = Some(10.0);
             typed.er_setpoint_offset_c = Some(0.0);
@@ -6750,7 +6800,7 @@ mod tests {
 
         let mode = eq.update_control(&env_cold);
         assert_eq!(mode, OperatingMode::HeatingER, "HP must be locked out");
-        // Request 3 kW — only 1 stage (5 kW) needed
+        // Request 3 kW, filled exactly and reported as 1 stage
         eq.apply_control(&ControlSignal::IdealCapacity {
             capacity_w: 3_000.0,
             degraded: false,
@@ -6762,8 +6812,8 @@ mod tests {
         let er_capacity_w = eq.telemetry().get(tk::ER_CAPACITY_W).unwrap_or(0.0);
         let er_stages_on = eq.telemetry().get(tk::ER_STAGES_ON).unwrap_or(0.0);
         assert!(
-            (er_capacity_w - stage_capacity_w).abs() < 1e-6,
-            "2-stage ER with 3 kW residual must activate 1 stage ({stage_capacity_w} W), \
+            (er_capacity_w - 3_000.0).abs() < 1e-6,
+            "2-stage ER with a 3 kW residual must fill it exactly (3000 W), \
              got {er_capacity_w:.1} W",
         );
         assert!(
@@ -6771,7 +6821,7 @@ mod tests {
             "2-stage ER with 3 kW residual must report 1 stage on, got {er_stages_on}",
         );
 
-        // Scenario 2: residual = 7 kW → 2 stages (10 kW)
+        // Scenario 2: residual = 7 kW → continuous fill of 7 kW, 2 stages reported
         let mut eq2 = ASHPHeater::new(cfg.clone());
         let mut ports2 = PortSlots {
             thermal: vec![ThermalAccumulator::new(ZoneId(1))],
@@ -6790,13 +6840,18 @@ mod tests {
         let er_capacity_w2 = eq2.telemetry().get(tk::ER_CAPACITY_W).unwrap_or(0.0);
         let er_stages_on2 = eq2.telemetry().get(tk::ER_STAGES_ON).unwrap_or(0.0);
         assert!(
-            (er_capacity_w2 - backup_capacity_w).abs() < 1e-6,
-            "2-stage ER with 7 kW residual must activate 2 stages ({backup_capacity_w} W), \
+            (er_capacity_w2 - 7_000.0).abs() < 1e-6,
+            "2-stage ER with a 7 kW residual must fill it exactly (7000 W), \
              got {er_capacity_w2:.1} W",
         );
         assert!(
             (er_stages_on2 - 2.0).abs() < 1e-6,
             "2-stage ER with 7 kW residual must report 2 stages on, got {er_stages_on2}",
+        );
+        assert!(
+            er_capacity_w2 <= backup_capacity_w + 1e-6,
+            "ER must not exceed the {backup_capacity_w:.0} W rated capacity, \
+             got {er_capacity_w2:.1} W",
         );
     }
 
@@ -6844,14 +6899,111 @@ mod tests {
         );
     }
 
-    /// The ER-only fan follows the delivered load, not the compressor's
-    /// bracket duty. When the compressor is locked out, the ideal
-    /// variable-speed control still brackets the request against the
-    /// compressor ladder; the fan's part-load factor must remain the ER
-    /// load fraction (`ideal / backup`) so the fan does not run at the
-    /// compressor's bracket duty while the compressor is off.
+    /// The ideal-mode ER residual and its minimum-stage report are owned by one
+    /// shared `compute_step` branch, so every heat-pump class and both backup
+    /// energy carriers must produce the same fan-heat-balanced residual when
+    /// backup runs. A `ModeOverride` isolates that branch from each class's own
+    /// compressor and thermostat mode selection.
     #[test]
-    fn er_only_variable_speed_fan_follows_the_delivered_load() {
+    fn ideal_er_residual_modulation_is_uniform_across_classes_and_fuel() {
+        const BACKUP_W: f64 = 6_000.0;
+        const FAN_W: f64 = 300.0;
+        const REQUEST_W: f64 = 3_000.0;
+        let registry = EquipmentRegistry::new();
+        let environment = env(18.0, 7.0, 0.002);
+        for class in ["ASHP Heater", "MSHP Heater", "GSHP Heater", "WSHP Heater"] {
+            for fuel in [None, Some(FuelType::Gas)] {
+                let mut cfg = heat_pump_heater_at(class, 1.0, |typed| {
+                    typed.common.backup_capacity_w = Some(BACKUP_W);
+                    typed.common.backup_eir = Some(1.0);
+                    typed.common.backup_fuel = fuel;
+                    typed.common.fan_power_w = Some(FAN_W);
+                    typed.common.er_stages = 2;
+                });
+                cfg.test_extras_mut()
+                    .insert("use_ideal_capacity".to_string(), true.into());
+                let label = format!("{class} with {fuel:?} backup");
+
+                let mut eq = registry.create(class, cfg.clone()).unwrap();
+                eq.init(&cfg, &environment).unwrap();
+                eq.apply_control(&ControlSignal::ModeOverride {
+                    mode: OperatingMode::HeatingER,
+                })
+                .unwrap();
+                eq.apply_control(&ControlSignal::IdealCapacity {
+                    capacity_w: REQUEST_W,
+                    degraded: false,
+                })
+                .unwrap();
+                assert_eq!(
+                    eq.update_control(&environment),
+                    OperatingMode::HeatingER,
+                    "{label}: the override must force ER-only operation"
+                );
+                let mut ports = PortSlots::from_declarations(eq.ports());
+                eq.step(&environment, Duration::from_secs(900), &mut ports)
+                    .unwrap();
+
+                let hp_w = eq.telemetry().get(tk::HP_CAPACITY_W).unwrap_or(f64::NAN);
+                let er_w = eq.telemetry().get(tk::ER_CAPACITY_W).unwrap_or(f64::NAN);
+                let fan_w = eq.telemetry().get(tk::FAN_KW).unwrap_or(f64::NAN);
+                assert!(hp_w.abs() < 1e-6, "{label}: the compressor is off");
+                // The fan's magnitude is each class's own policy; the invariant is
+                // that the element fills the residual after whatever fan heat the
+                // step delivers, so the gross output lands on the request.
+                assert!(
+                    (hp_w + er_w + fan_w - REQUEST_W).abs() < 1e-6,
+                    "{label}: hp + er + fan must land on the {REQUEST_W:.0} W request, \
+                     got {:.1} W",
+                    hp_w + er_w + fan_w
+                );
+                assert!(
+                    (er_w - (REQUEST_W - fan_w)).abs() < 1e-6,
+                    "{label}: ER must fill the residual after fan heat ({:.1} W), \
+                     got {er_w:.1} W",
+                    REQUEST_W - fan_w
+                );
+                assert!(
+                    er_w < BACKUP_W - 1.0,
+                    "{label}: ER must modulate below the {BACKUP_W:.0} W rating, got {er_w:.1} W"
+                );
+                assert_eq!(
+                    eq.telemetry().get(tk::ER_STAGES_ON),
+                    Some(1.0),
+                    "{label}: a residual under one 3000 W stage reports 1 stage on"
+                );
+                // The carrier differs, the thermal fill does not: a combustion
+                // backup reports fuel flow and no electric resistance draw.
+                if fuel.is_some() {
+                    assert!(
+                        eq.telemetry().get(tk::FUEL_INPUT_W).unwrap_or(0.0) > 0.0,
+                        "{label}: a combustion backup must report its fuel flow"
+                    );
+                    assert_eq!(
+                        eq.telemetry().get(tk::BACKUP_ER_KW),
+                        Some(0.0),
+                        "{label}: a combustion backup draws no electric resistance power"
+                    );
+                } else {
+                    assert!(
+                        eq.telemetry().get(tk::BACKUP_ER_KW).unwrap_or(0.0) > 0.0,
+                        "{label}: electric resistance backup must report its draw"
+                    );
+                }
+            }
+        }
+    }
+
+    /// An ER-only ideal step balances fan heat against the compressor-off
+    /// telemetry. When the compressor is locked out, the ideal variable-speed
+    /// control still brackets the request against the compressor ladder; the
+    /// fan's part-load factor must remain the ER load fraction
+    /// (`ideal / backup`) so the fan does not run at the compressor's bracket
+    /// duty while the compressor is off. Fan heat is delivered into the zone,
+    /// so the ER element fills only the residual after it, and the step reports
+    /// a neutral part-load factor with zero compressor runtime and no COP.
+    #[test]
+    fn er_only_ideal_step_balances_fan_heat_and_reports_compressor_off_telemetry() {
         const BACKUP_W: f64 = 6_000.0;
         const FAN_W: f64 = 300.0;
         const AIRFLOW_M3_S_PER_W: f64 = 4.0e-5;
@@ -6907,6 +7059,43 @@ mod tests {
             "the ER-only fan must follow the delivered load ({expected_fan_w:.1} W), \
              got {fan_w:.3} W (the compressor bracket duty would give {} W)",
             FAN_W * (REQUEST_W / STAGE_W),
+        );
+
+        // Fan heat lands in the zone, so the element fills only the residual
+        // after it: gross = hp + er + fan = REQUEST, with er = REQUEST - fan.
+        let expected_er_w = REQUEST_W - expected_fan_w;
+        let er_capacity_w = eq.telemetry().get(tk::ER_CAPACITY_W).unwrap_or(0.0);
+        assert!(
+            (er_capacity_w - expected_er_w).abs() < 1e-6,
+            "the ER-only element must fill the {expected_er_w:.1} W residual after fan heat, \
+             got {er_capacity_w:.1} W",
+        );
+        assert_eq!(
+            eq.telemetry().get(tk::ER_STAGES_ON),
+            Some(1.0),
+            "a positive residual below the single stage's rating must report 1 stage on",
+        );
+        let gross_w = eq.telemetry().get(tk::THERMAL_OUTPUT_W).unwrap_or(0.0);
+        assert!(
+            (gross_w - REQUEST_W).abs() < 1e-6,
+            "hp + er + fan must land on the {REQUEST_W:.0} W ideal request, got {gross_w:.1} W",
+        );
+
+        // The compressor never ran: its cycling degradation is neutral, its
+        // runtime fraction is zero, and there is no COP to report.
+        assert_eq!(
+            eq.telemetry().get(tk::PART_LOAD_FACTOR),
+            Some(1.0),
+            "a compressor-off step must report a neutral part-load factor",
+        );
+        assert_eq!(
+            eq.telemetry().get(tk::RUNTIME_FRACTION),
+            Some(0.0),
+            "a compressor-off step must report zero compressor runtime",
+        );
+        assert!(
+            eq.core_output().performance.cop.is_none(),
+            "a compressor-off step has no COP to report",
         );
     }
 
@@ -8666,6 +8855,16 @@ mod tests {
             Some(0.0),
             "the telemetry channel's historical zero"
         );
+        assert_eq!(
+            eq.telemetry().get(tk::PART_LOAD_FACTOR),
+            Some(1.0),
+            "an idle step must clear any compressor part-load degradation"
+        );
+        assert_eq!(
+            eq.telemetry().get(tk::RUNTIME_FRACTION),
+            Some(0.0),
+            "an idle step must report zero compressor runtime"
+        );
     }
 
     #[test]
@@ -9164,6 +9363,74 @@ mod tests {
         );
     }
 
+    /// A zero duty cycle curtails the compressor and blower but not the on/off
+    /// ER element. The combined mode stays active on ER heat alone, so its
+    /// compressor runtime and COP must reflect the absent compressor draw rather
+    /// than the selected mode or the pre-curtailment duty.
+    #[test]
+    fn fully_curtailed_combined_mode_reports_zero_compressor_runtime() {
+        let cfg = heater_config_with(|typed| {
+            typed.common.backup_capacity_w = Some(4_000.0);
+            typed.common.backup_eir = Some(1.0);
+            typed.common.fan_power_w = Some(0.0);
+        });
+        let environment = env(18.0, 5.0, 0.003);
+        let mut eq = ASHPHeater::new(cfg.clone());
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.init(&cfg, &environment).unwrap();
+        eq.apply_control(&ControlSignal::ModeOverride {
+            mode: OperatingMode::HeatingHPAndER,
+        })
+        .unwrap();
+        eq.apply_control(&ControlSignal::DutyCycle {
+            on_fraction: 0.0,
+            period_s: None,
+            component: None,
+        })
+        .unwrap();
+        assert_eq!(
+            eq.update_control(&environment),
+            OperatingMode::HeatingHPAndER
+        );
+        eq.step(&environment, Duration::from_secs(60), &mut ports)
+            .unwrap();
+
+        assert_eq!(eq.telemetry().get(tk::COMPRESSOR_KW), Some(0.0));
+        assert_eq!(eq.telemetry().get(tk::HP_CAPACITY_W), Some(0.0));
+        assert!(
+            eq.telemetry().get(tk::ER_CAPACITY_W).unwrap_or(0.0) > 0.0,
+            "the on/off ER element must remain active under compressor curtailment"
+        );
+        assert_eq!(
+            eq.core_output().state.operating_mode,
+            Some(OperatingMode::HeatingHPAndER),
+            "ER heat keeps the combined mode active even with the compressor off"
+        );
+        assert!(eq.core_output().performance.cop.is_none());
+        assert_eq!(
+            eq.telemetry().get(tk::RUNTIME_FRACTION),
+            Some(0.0),
+            "a fully curtailed compressor has no runtime even while ER heat continues"
+        );
+
+        // Restore has no compressor-draw field to reconstruct COP from. The
+        // combined mode must not manufacture a zero COP for this curtailed step.
+        let state = eq.save_state().unwrap();
+        let mut restored = ASHPHeater::new(cfg.clone());
+        restored.init(&cfg, &environment).unwrap();
+        restored.load_state(&state).unwrap();
+        assert_eq!(
+            restored.core_output().state.operating_mode,
+            Some(OperatingMode::HeatingHPAndER)
+        );
+        assert_eq!(restored.core_output().performance.cop, None);
+        assert_eq!(restored.telemetry().get(tk::PART_LOAD_FACTOR), Some(1.0));
+        assert_eq!(restored.telemetry().get(tk::RUNTIME_FRACTION), Some(0.0));
+    }
+
     // Resistive defrost is a protective, deterministic draw: like ER it must
     // NOT be scaled by duty-cycle curtailment. With a DutyCycle=0.5 control and
     // discrete resistive defrost active (compressor+fan+ER all zero), the unit
@@ -9397,6 +9664,58 @@ mod tests {
             "electric_w must not exceed limit after ER shed; \
              electric={limited_electric_w:.4}, limit={limit_w:.4}"
         );
+    }
+
+    /// A zero power limit sheds ER and scales the compressor to zero, but the
+    /// ground-loop pump remains energized by the compressor call. That pump draw
+    /// keeps the combined mode active, so compressor telemetry must come from the
+    /// actual compressor draw rather than the mode label.
+    #[test]
+    fn power_limited_combined_mode_with_loop_pump_reports_zero_compressor_runtime() {
+        let mut typed = gshp_typed_config();
+        typed.common.backup_capacity_w = Some(4_000.0);
+        typed.common.backup_eir = Some(1.0);
+        typed.common.fan_power_w = Some(0.0);
+        let cfg = EquipmentConfig::from_typed(
+            "gshp_power_limited".to_string(),
+            "GSHP Heater".to_string(),
+            typed,
+        )
+        .unwrap();
+        let environment = env(18.0, 5.0, 0.003);
+        let mut eq = GshpHeater::new(cfg.clone());
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.init(&cfg, &environment).unwrap();
+        eq.apply_control(&ControlSignal::ModeOverride {
+            mode: OperatingMode::HeatingHPAndER,
+        })
+        .unwrap();
+        eq.apply_control(&ControlSignal::PowerLimit {
+            max_power_w: 0.0,
+            ramp_rate_w_per_s: None,
+        })
+        .unwrap();
+        assert_eq!(
+            eq.update_control(&environment),
+            OperatingMode::HeatingHPAndER
+        );
+
+        eq.step(&environment, Duration::from_secs(60), &mut ports)
+            .unwrap();
+
+        assert_eq!(eq.telemetry().get(tk::COMPRESSOR_KW), Some(0.0));
+        assert_eq!(eq.telemetry().get(tk::HP_CAPACITY_W), Some(0.0));
+        assert_eq!(eq.telemetry().get(tk::ER_CAPACITY_W), Some(0.0));
+        assert!(
+            eq.telemetry().get(tk::PUMP_POWER_KW).unwrap_or(0.0) > 0.0,
+            "the loop pump must keep the combined mode active after the compressor is shed"
+        );
+        assert_eq!(
+            eq.core_output().state.operating_mode,
+            Some(OperatingMode::HeatingHPAndER)
+        );
+        assert_eq!(eq.core_output().performance.cop, None);
+        assert_eq!(eq.telemetry().get(tk::RUNTIME_FRACTION), Some(0.0));
     }
 
     // After the soft lockout timeout fires, ER must remain available even if
@@ -10400,6 +10719,87 @@ mod tests {
         }
     }
 
+    /// A compressor-mode checkpoint reconstructs PLF from the persisted duty
+    /// and speed instead of leaving the fresh telemetry placeholder.
+    #[test]
+    fn checkpoint_restores_compressor_plf_from_duty_and_speed() {
+        let mut cfg = heater_config();
+        cfg.test_extras_mut()
+            .insert("use_ideal_capacity".to_string(), true.into());
+        let mut environment = env(18.0, 5.0, 0.003);
+        environment.time_res = ChronoDuration::minutes(15);
+        let mut source = ASHPHeater::new(cfg.clone());
+        source.init(&cfg, &environment).unwrap();
+        source
+            .apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: 4_000.0,
+                degraded: false,
+            })
+            .unwrap();
+        assert_eq!(
+            source.update_control(&environment),
+            OperatingMode::HeatingHP
+        );
+        source
+            .step(
+                &environment,
+                Duration::from_secs(900),
+                &mut PortSlots::from_declarations(source.ports()),
+            )
+            .unwrap();
+        let plf = source.telemetry().get(tk::PART_LOAD_FACTOR).unwrap();
+        assert!((0.0..1.0).contains(&plf), "fixture must be part-load");
+        let state = source.save_state().unwrap();
+
+        let mut restored = ASHPHeater::new(cfg.clone());
+        restored.init(&cfg, &environment).unwrap();
+        restored.load_state(&state).unwrap();
+
+        assert_eq!(restored.telemetry().get(tk::PART_LOAD_FACTOR), Some(plf));
+    }
+
+    /// An ER-only checkpoint restores the same compressor-off telemetry the
+    /// stepped state published, rather than reconstructing a placeholder COP
+    /// and a degraded part-load factor for a compressor that did not run.
+    #[test]
+    fn checkpoint_restores_compressor_off_telemetry_for_er_only() {
+        let cfg = heater_config_with(|typed| {
+            typed.hp_lockout_temp_c = Some(10.0);
+            typed.er_lockout_temp_c = Some(5.0);
+            typed.er_setpoint_offset_c = Some(0.0);
+        });
+        let environment = env(18.0, 0.0, 0.003);
+        let mut source = ASHPHeater::new(cfg.clone());
+        source.init(&cfg, &environment).unwrap();
+        assert_eq!(
+            source.update_control(&environment),
+            OperatingMode::HeatingER
+        );
+        source
+            .step(
+                &environment,
+                Duration::from_secs(60),
+                &mut PortSlots::from_declarations(source.ports()),
+            )
+            .unwrap();
+        assert_eq!(source.core_output().performance.cop, None);
+        assert_eq!(source.telemetry().get(tk::PART_LOAD_FACTOR), Some(1.0));
+        assert_eq!(source.telemetry().get(tk::RUNTIME_FRACTION), Some(0.0));
+        let state = source.save_state().unwrap();
+
+        let mut restored = ASHPHeater::new(cfg.clone());
+        restored.init(&cfg, &environment).unwrap();
+        restored.load_state(&state).unwrap();
+
+        assert_eq!(
+            restored.core_output().state.operating_mode,
+            Some(OperatingMode::HeatingER)
+        );
+        assert_eq!(restored.core_output().performance.cop, None);
+        assert_eq!(restored.telemetry().get(tk::PART_LOAD_FACTOR), Some(1.0));
+        assert_eq!(restored.telemetry().get(tk::RUNTIME_FRACTION), Some(0.0));
+    }
+
     /// The checkpoint gate refuses the previous schema by name and by both
     /// versions. A version-5 blob persisted gross (unscaled) post-DSE thermal
     /// output, so its magnitudes are not the served value this build writes;
@@ -11205,16 +11605,21 @@ mod tests {
     ///
     /// OS-HPXML v1.12.0's RESNET Addendum 82 anchor model
     /// (`HPXMLtoOpenStudio/resources/defaults.rb:8254` qm17full = 0.626,
-    /// `:8287` eirm17full = 1.356, linear below): capacity ratio at −17 °C
-    /// is 0.43152 and the normalized COP (1/EIR ratio) is 0.560211, giving
-    /// a full-load compressor COP of (9.5/3.412141633) × 0.560211 ≈ 1.56,
-    /// at or above 1, as the ledger's class of unit requires. The previous
-    /// OCHRE CSV defaults read capacity 0.485 and EIR 1.545 at −17 °C
-    /// (COP 1.80, 16% optimistic).
+    /// `:8287` eirm17full = 1.356, linear below): capacity ratio at -17 C
+    /// is 0.43152 and the normalized COP (1/EIR ratio) is 0.560211. Evaluated
+    /// conservatively against OCHRE's legacy seasonal reference point
+    /// (9.5 / 3.412141633 = 2.784), that gives a legacy reference-normalized
+    /// full-load COP of 2.784 * 0.560211 ~= 1.56 (>= 1.0); production
+    /// single-speed HPXML resolution now uses the 47 F gross rated COP
+    /// regression (~4.445 at HSPF 9.5, giving ~2.49 at -17 C). The previous
+    /// OCHRE CSV defaults read capacity 0.485 and EIR 1.545 at -17 C
+    /// (legacy reference-normalized COP 1.80, 16% optimistic).
     #[test]
     fn ashp_default_curves_match_reference_at_minus_17c() {
         let mut cfg = heater_config_with(|typed| {
             typed.common.heating_capacity_w = Some(12_000.0);
+            // Explicit legacy seasonal reference EIR so the curve check pins
+            // the conservative D-014 reference-normalized lower bound.
             typed.common.heating_eir = Some(3.412_141_633 / 9.5);
         });
         // Drop the harness's injected identity curves so the equipment-type
@@ -11249,19 +11654,21 @@ mod tests {
              power/capacity lines: expected ≈ 1.785449, got {eir_ratio:.6}"
         );
 
-        // The normalized COP (1/EIR ratio) pins the -17 °C COP; for HSPF 9.5
-        // the full-load compressor COP is (9.5/3.412141633) × 0.560211 ≈ 1.56.
+        // The normalized COP (1/EIR ratio) pins the -17 C curve output;
+        // evaluated against OCHRE's legacy seasonal reference point
+        // (9.5 / 3.412141633), the conservative reference-normalized COP is
+        // ~1.56 (production 47 F rated COP at HSPF 9.5 gives ~2.49).
         let cop_ratio = 1.0 / eir_ratio;
         assert!(
             (cop_ratio - 0.560_211).abs() < 1e-3,
-            "the normalized COP at −17 °C must match the reference \
+            "the normalized COP at -17 C must match the reference \
              (0.560211), got {cop_ratio:.6}"
         );
-        let cop_full_load = (9.5 / 3.412_141_633) * cop_ratio;
+        let cop_legacy_ref = (9.5 / 3.412_141_633) * cop_ratio;
         assert!(
-            cop_full_load >= 1.0,
-            "the full-load compressor COP at −17 °C must stay at or above 1.0 \
-             for an HSPF 9.5 unit; got {cop_full_load:.4}"
+            cop_legacy_ref >= 1.0,
+            "the legacy reference-normalized full-load COP at -17 C must stay \
+             at or above 1.0 for an HSPF 9.5 unit; got {cop_legacy_ref:.4}"
         );
     }
 
@@ -11507,8 +11914,8 @@ mod ideal_capacity_tests {
 
     use chrono::{Duration as ChronoDuration, FixedOffset, TimeZone};
     use hares_types::{
-        ControlSignal, EnvironmentState, GridState, OperatingMode, PortSlots, ThermalAccumulator,
-        WeatherState, ZoneId, ZoneState, telemetry_keys as tk,
+        ControlSignal, EnvironmentState, FuelType, GridState, OperatingMode, PortSlots,
+        ThermalAccumulator, WeatherState, ZoneId, ZoneState, telemetry_keys as tk,
     };
 
     use super::ASHPHeater;
@@ -11791,6 +12198,19 @@ mod ideal_capacity_tests {
     // Build a config with backup ER and OAT below the ER lockout threshold.
     // Identity biquadratic curves (cap_ratio = 1.0) so capacity is exactly rated.
     fn heater_config_with_er() -> EquipmentConfig {
+        ideal_er_ashp_config(4_000.0, 0.0, 1, None)
+    }
+
+    /// ASHP heater with backup at OAT below its 10 C ER lockout. HP rated 6000 W
+    /// with identity curves; `backup_w` is the element rating, `fan_w` the rated
+    /// blower draw, `er_stages` the discrete element stages, and `backup_fuel`
+    /// selects dual-fuel (gas) instead of electric resistance.
+    fn ideal_er_ashp_config(
+        backup_w: f64,
+        fan_w: f64,
+        er_stages: u8,
+        backup_fuel: Option<FuelType>,
+    ) -> EquipmentConfig {
         let mut cfg = EquipmentConfig::from_typed(
             "HP Heater ER".to_string(),
             "ASHP Heater".to_string(),
@@ -11805,8 +12225,8 @@ mod ideal_capacity_tests {
                     heating_eir: Some(0.33),
                     stage_heating_capacities_w: None,
                     stage_heating_eirs: None,
-                    backup_fuel: None,
-                    backup_capacity_w: Some(4_000.0),
+                    backup_fuel,
+                    backup_capacity_w: Some(backup_w),
                     backup_eir: Some(1.0),
                     fraction_heating_load_served: None,
                     cooling_capacity_w: None,
@@ -11817,7 +12237,7 @@ mod ideal_capacity_tests {
                     number_of_speeds: 1,
                     is_mini_split: false,
                     shr: None,
-                    fan_power_w: Some(0.0),
+                    fan_power_w: Some(fan_w),
                     fan_power_w_per_cfm: None,
                     airflow_m3_s_per_w: None,
                     setpoint: HvacSetpointConfig {
@@ -11837,7 +12257,7 @@ mod ideal_capacity_tests {
                     plf_max: None,
                     min_compressor_fraction: None,
                     eir_part_load_benefit: None,
-                    er_stages: 1,
+                    er_stages,
                     charge_defect_ratio: None,
                     ..Default::default()
                 },
@@ -11866,11 +12286,10 @@ mod ideal_capacity_tests {
     // In ideal mode with HP partially covering the load, ER provides only the
     // residual gap (ideal_w - hp_w), not a proportional share of the full request.
     //
-    // Setup: HP rated=6000 W, ER rated=4000 W, OAT=0°C (below er_lockout 10°C).
-    // Solver injects 8000 W ideal. HP available = 6000 W (identity curve).
-    // Bug A: er_demand = 8000 > 6000 → er_on = true.
-    // Bug B: er_capacity = (8000 - hp_actual).min(4000) = ideal - hp (residual fill).
-    // The total delivered (hp + er) must equal ideal_w, and er = ideal - hp exactly.
+    // Setup: HP rated=6000 W, ER rated=4000 W, OAT=0°C (below er_lockout 10°C),
+    // fan=0 W. Solver injects 8000 W ideal. HP available = 6000 W (identity curve),
+    // so ER must fill exactly 2000 W. The total delivered (hp + er) must equal
+    // ideal_w, and er = ideal - hp exactly.
     #[test]
     fn ideal_mode_er_fills_residual_not_proportional() {
         const ER_RATED_W: f64 = 4_000.0;
@@ -11902,13 +12321,18 @@ mod ideal_capacity_tests {
             er_w > 0.0,
             "ER must be active when ideal demand exceeds HP capacity"
         );
-        // With er_stages=1 (binary), ER fires at full rated capacity when any residual > 0.
-        // This covers the residual but may over-deliver; thermostat cycling handles
-        // time-averaging on subsequent steps. The key guarantee: er >= residual.
+        // ER fills the residual exactly: the delivered total equals the ideal
+        // request, and the residual never exceeds the rated element.
         let residual = (IDEAL_W - hp_w).clamp(0.0, ER_RATED_W);
         assert!(
-            er_w >= residual - 1e-6,
-            "ER must cover at least the residual gap ({residual:.1} W); got {er_w:.1} W"
+            (er_w - residual).abs() < 1e-6,
+            "ER must fill the residual gap exactly ({residual:.1} W); got {er_w:.1} W"
+        );
+        assert!(
+            (hp_w + er_w - IDEAL_W).abs() < 1e-6,
+            "the delivered total (hp + er) must equal the {IDEAL_W:.0} W ideal request; \
+             got {:.1} W",
+            hp_w + er_w
         );
         assert!(
             er_w <= ER_RATED_W + 1e-6,
@@ -11950,6 +12374,38 @@ mod ideal_capacity_tests {
             "ER must stay off when HP can cover the full ideal demand ({IDEAL_W:.0} W < HP rated 6000 W); \
              got er_capacity_w={er_w:.1} W"
         );
+    }
+
+    /// A zero-capacity backup configuration stays disabled in ideal mode: the
+    /// heat pump serves what it can, no phantom ER heat or stages appear, and
+    /// every published capacity remains finite.
+    #[test]
+    fn ideal_mode_without_backup_leaves_er_disabled() {
+        let cfg = ideal_er_ashp_config(0.0, 300.0, 1, None);
+        let mut eq = ASHPHeater::new(cfg.clone());
+        let env = {
+            let mut e = make_env(18.0, 900);
+            e.weather.outdoor_temp_c = 7.0;
+            e.weather.outdoor_humidity_ratio = 0.002;
+            e
+        };
+        eq.init(&cfg, &env).unwrap();
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 8_000.0,
+            degraded: false,
+        })
+        .unwrap();
+        assert_eq!(eq.update_control(&env), OperatingMode::HeatingHP);
+        eq.step(&env, Duration::from_secs(900), &mut make_ports())
+            .unwrap();
+
+        assert_eq!(eq.telemetry().get(tk::ER_CAPACITY_W), Some(0.0));
+        assert_eq!(eq.telemetry().get(tk::ER_STAGES_ON), Some(0.0));
+        assert_eq!(eq.telemetry().get(tk::BACKUP_ER_KW), Some(0.0));
+        for key in [tk::HP_CAPACITY_W, tk::FAN_KW, tk::THERMAL_OUTPUT_W] {
+            let value = eq.telemetry().get(key).unwrap_or(f64::NAN);
+            assert!(value.is_finite(), "{key} must stay finite, got {value}");
+        }
     }
 
     // In bang-bang mode (use_ideal=false, 60 s timestep), ER is binary on/off.
@@ -12050,6 +12506,37 @@ mod ideal_capacity_tests {
             (er_w - ER_RATED_W).abs() < 1.0,
             "bang-bang ER must run at full rated capacity ({ER_RATED_W:.0} W) when on; \
              got {er_w:.1} W"
+        );
+
+        // Hold the thermostat in heating at a partial duty with the compressor
+        // still locked out. PLR 1 would make even the legacy cycling calculation
+        // return PLF 1, so the neutral-telemetry check must run at PLR < 1.
+        let partial_env = {
+            let mut e = make_env(20.9, 60);
+            e.weather.outdoor_temp_c = 0.0;
+            e
+        };
+        assert_eq!(eq.update_control(&partial_env), OperatingMode::HeatingER);
+        eq.step(&partial_env, Duration::from_secs(60), &mut make_ports())
+            .unwrap();
+        let plr = eq.telemetry().get(tk::PART_LOAD_RATIO).unwrap_or(-1.0);
+        assert!(
+            (0.0..1.0).contains(&plr),
+            "the ER-only fixture must be part-load for the PLF check, got PLR {plr}"
+        );
+        assert_eq!(
+            eq.telemetry().get(tk::PART_LOAD_FACTOR),
+            Some(1.0),
+            "non-ideal part-load ER-only operation must hold compressor cycling degradation neutral"
+        );
+        assert_eq!(
+            eq.telemetry().get(tk::RUNTIME_FRACTION),
+            Some(0.0),
+            "non-ideal ER-only operation must report zero compressor runtime"
+        );
+        assert!(
+            eq.core_output().performance.cop.is_none(),
+            "non-ideal ER-only operation has no compressor COP"
         );
     }
 
@@ -12492,15 +12979,318 @@ mod ideal_capacity_tests {
             "HP must run at full capacity ({HP_RATED_W:.0} W); got {hp_w:.1} W -- \
              Bug 2 fix: HP PLR denominator must not include ER capacity"
         );
-        // With er_stages=1 (binary), ER fires at full rated capacity (4000 W) when
-        // residual > 0, rather than filling exactly the residual (2000 W).
-        // Multi-stage ER tests verify precise residual fill; this test's primary
-        // purpose is verifying HP PLR (assertion above).
+        // ER fills the 2000 W residual exactly (fan = 0 in this fixture), which is
+        // within the 4000 W element rating. The primary purpose of this test is the
+        // HP PLR assertion above; fan-heat balance is covered by the dedicated tests.
         const ER_RATED_W: f64 = 4_000.0;
         assert!(
             er_w > 0.0 && er_w <= ER_RATED_W + 1.0,
             "ER must be active (≤{ER_RATED_W:.0} W rated) when residual > 0; got {er_w:.1} W"
         );
+    }
+
+    /// The ideal-mode ER element fills the residual after HP capacity and indoor
+    /// fan heat, both of which are delivered to the zone. With HP rated 6000 W,
+    /// fan 300 W and an 8000 W request, HP runs at full 6000 W, the fan draws
+    /// 300 W, and the element fills the remaining 1700 W so the gross output lands
+    /// exactly on the request.
+    #[test]
+    fn ideal_hp_and_er_subtract_fan_heat_from_the_residual() {
+        const HP_RATED_W: f64 = 6_000.0;
+        const FAN_W: f64 = 300.0;
+        const REQUEST_W: f64 = 8_000.0;
+
+        let cfg = ideal_er_ashp_config(4_000.0, FAN_W, 1, None);
+        let mut eq = ASHPHeater::new(cfg.clone());
+        // OAT=7 C: above defrost, below the 10 C ER lockout, so HP and ER both run.
+        let env = {
+            let mut e = make_env(18.0, 900);
+            e.weather.outdoor_temp_c = 7.0;
+            e.weather.outdoor_humidity_ratio = 0.002;
+            e
+        };
+        eq.init(&cfg, &env).unwrap();
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: REQUEST_W,
+            degraded: false,
+        })
+        .unwrap();
+        assert_eq!(
+            eq.update_control(&env),
+            OperatingMode::HeatingHPAndER,
+            "a request above the HP rating must run HP and ER together"
+        );
+        eq.step(&env, Duration::from_secs(900), &mut make_ports())
+            .unwrap();
+
+        let hp_w = eq.telemetry().get(tk::HP_CAPACITY_W).unwrap_or(0.0);
+        let er_w = eq.telemetry().get(tk::ER_CAPACITY_W).unwrap_or(0.0);
+        let fan_w = eq.telemetry().get(tk::FAN_KW).unwrap_or(0.0);
+        assert!(
+            hp_w >= HP_RATED_W * 0.99,
+            "HP must run at full capacity ({HP_RATED_W:.0} W), got {hp_w:.1} W"
+        );
+        assert!(
+            (fan_w - FAN_W).abs() < 1e-6,
+            "the fan must draw its rated {FAN_W:.0} W at full HP load, got {fan_w:.1} W"
+        );
+        assert!(
+            (er_w - (REQUEST_W - HP_RATED_W - FAN_W)).abs() < 1e-6,
+            "ER must fill the {:.0} W residual after HP and fan heat, got {er_w:.1} W",
+            REQUEST_W - HP_RATED_W - FAN_W
+        );
+        assert!(
+            (hp_w + er_w + fan_w - REQUEST_W).abs() < 1e-6,
+            "hp + er + fan must land on the {REQUEST_W:.0} W request, got {:.1} W",
+            hp_w + er_w + fan_w
+        );
+        assert_eq!(eq.telemetry().get(tk::ER_STAGES_ON), Some(1.0));
+    }
+
+    /// Above the combined capacity the ER element clamps to its rating and every
+    /// element stage reports on; the shortfall beyond HP + ER + fan is real unmet
+    /// load, not a control artifact.
+    #[test]
+    fn ideal_hp_and_er_clamp_er_to_backup_at_saturation() {
+        const BACKUP_W: f64 = 4_000.0;
+        const FAN_W: f64 = 300.0;
+        const REQUEST_W: f64 = 12_000.0;
+
+        let cfg = ideal_er_ashp_config(BACKUP_W, FAN_W, 2, None);
+        let mut eq = ASHPHeater::new(cfg.clone());
+        let env = {
+            let mut e = make_env(18.0, 900);
+            e.weather.outdoor_temp_c = 7.0;
+            e.weather.outdoor_humidity_ratio = 0.002;
+            e
+        };
+        eq.init(&cfg, &env).unwrap();
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: REQUEST_W,
+            degraded: false,
+        })
+        .unwrap();
+        assert_eq!(eq.update_control(&env), OperatingMode::HeatingHPAndER);
+        eq.step(&env, Duration::from_secs(900), &mut make_ports())
+            .unwrap();
+
+        let er_w = eq.telemetry().get(tk::ER_CAPACITY_W).unwrap_or(0.0);
+        assert!(
+            (er_w - BACKUP_W).abs() < 1e-6,
+            "ER must clamp to its {BACKUP_W:.0} W rating at saturation, got {er_w:.1} W"
+        );
+        assert_eq!(
+            eq.telemetry().get(tk::ER_STAGES_ON),
+            Some(2.0),
+            "at saturation every element stage must report on"
+        );
+        let hp_w = eq.telemetry().get(tk::HP_CAPACITY_W).unwrap_or(0.0);
+        let fan_w = eq.telemetry().get(tk::FAN_KW).unwrap_or(0.0);
+        assert!(
+            hp_w + er_w + fan_w < REQUEST_W,
+            "a request beyond combined capacity must leave a real shortfall, got {:.1} W",
+            hp_w + er_w + fan_w
+        );
+    }
+
+    /// When HP capacity plus fan heat already covers the request, ER stays off and
+    /// reports zero stages even though the request exceeded the HP rating and so
+    /// called for backup.
+    #[test]
+    fn ideal_hp_and_er_leave_er_off_when_hp_and_fan_cover_the_request() {
+        const REQUEST_W: f64 = 6_100.0;
+
+        let cfg = ideal_er_ashp_config(4_000.0, 300.0, 1, None);
+        let mut eq = ASHPHeater::new(cfg.clone());
+        let env = {
+            let mut e = make_env(18.0, 900);
+            e.weather.outdoor_temp_c = 7.0;
+            e.weather.outdoor_humidity_ratio = 0.002;
+            e
+        };
+        eq.init(&cfg, &env).unwrap();
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: REQUEST_W,
+            degraded: false,
+        })
+        .unwrap();
+        assert_eq!(
+            eq.update_control(&env),
+            OperatingMode::HeatingHPAndER,
+            "the request still exceeds the HP rating, so backup is called"
+        );
+        eq.step(&env, Duration::from_secs(900), &mut make_ports())
+            .unwrap();
+
+        let er_w = eq.telemetry().get(tk::ER_CAPACITY_W).unwrap_or(f64::NAN);
+        assert!(
+            er_w.abs() < 1e-6,
+            "ER must stay off when HP plus fan cover the request, got {er_w:.1} W"
+        );
+        assert_eq!(eq.telemetry().get(tk::ER_STAGES_ON), Some(0.0));
+    }
+
+    /// With the compressor off, the step reports a neutral part-load factor and
+    /// zero compressor runtime instead of applying cycling degradation to a
+    /// machine that is not running. The single-speed ASHP's Cd = 0.25 makes the
+    /// neutral PLF distinguishable from the compressor-on cycling factor.
+    #[test]
+    fn er_only_step_reports_neutral_part_load_factor_and_zero_runtime() {
+        const REQUEST_W: f64 = 3_000.0;
+
+        let cfg = ideal_er_ashp_config(4_000.0, 0.0, 1, None);
+        let mut eq = ASHPHeater::new(cfg.clone());
+        let env = {
+            let mut e = make_env(18.0, 900);
+            e.weather.outdoor_temp_c = -20.0;
+            e
+        };
+        eq.init(&cfg, &env).unwrap();
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: REQUEST_W,
+            degraded: false,
+        })
+        .unwrap();
+        assert_eq!(eq.update_control(&env), OperatingMode::HeatingER);
+        eq.step(&env, Duration::from_secs(900), &mut make_ports())
+            .unwrap();
+
+        assert_eq!(
+            eq.telemetry().get(tk::PART_LOAD_FACTOR),
+            Some(1.0),
+            "a compressor-off step must report a neutral part-load factor"
+        );
+        assert_eq!(
+            eq.telemetry().get(tk::RUNTIME_FRACTION),
+            Some(0.0),
+            "a compressor-off step must report zero compressor runtime"
+        );
+        assert!(
+            eq.core_output().performance.cop.is_none(),
+            "a compressor-off step has no COP to report"
+        );
+    }
+
+    /// The minimum-stage report follows one uniform formula for every valid stage
+    /// count: the element fills the residual continuously and reports
+    /// `ceil(residual / (backup / er_stages))`, clamped to `[1, er_stages]`.
+    #[test]
+    fn ideal_er_stage_report_follows_the_uniform_stage_formula() {
+        const BACKUP_W: f64 = 8_000.0;
+        const REQUEST_W: f64 = 5_000.0;
+
+        // HP locked out at -20 C (below the default -17.78 C lockout), fan off, so
+        // the residual is the whole request. ceil(5000 / (8000 / er_stages)) is
+        // 1, 2, 2, 3 for er_stages 1..=4.
+        for (er_stages, expected_stages) in [(1u8, 1.0), (2, 2.0), (3, 2.0), (4, 3.0)] {
+            let cfg = ideal_er_ashp_config(BACKUP_W, 0.0, er_stages, None);
+            let mut eq = ASHPHeater::new(cfg.clone());
+            let env = {
+                let mut e = make_env(18.0, 900);
+                e.weather.outdoor_temp_c = -20.0;
+                e
+            };
+            eq.init(&cfg, &env).unwrap();
+            eq.apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: REQUEST_W,
+                degraded: false,
+            })
+            .unwrap();
+            assert_eq!(
+                eq.update_control(&env),
+                OperatingMode::HeatingER,
+                "er_stages={er_stages}: the compressor is locked out at -20 C"
+            );
+            eq.step(&env, Duration::from_secs(900), &mut make_ports())
+                .unwrap();
+
+            let er_w = eq.telemetry().get(tk::ER_CAPACITY_W).unwrap_or(0.0);
+            assert!(
+                (er_w - REQUEST_W).abs() < 1e-6,
+                "er_stages={er_stages}: continuous fill must be the whole {REQUEST_W:.0} W \
+                 residual, got {er_w:.1} W"
+            );
+            let stages = eq.telemetry().get(tk::ER_STAGES_ON).unwrap_or(-1.0);
+            assert!(
+                (stages - expected_stages).abs() < 1e-6,
+                "er_stages={er_stages}: expected {expected_stages} stages on, got {stages}"
+            );
+        }
+    }
+
+    /// A coarse 900 s cold-climate ASHP step with a 33.4 kW backup element must
+    /// modulate continuously instead of firing the full element whenever any
+    /// residual exists (the 33.4 kW / 0 kW square wave this branch replaces).
+    #[test]
+    fn coarse_cold_climate_backup_modulates_without_full_rated_square_waves() {
+        const BACKUP_W: f64 = 33_400.0;
+        const FAN_W: f64 = 300.0;
+
+        let cfg = ideal_er_ashp_config(BACKUP_W, FAN_W, 1, None);
+        let mut eq = ASHPHeater::new(cfg.clone());
+        let env = {
+            let mut e = make_env(18.0, 900);
+            e.weather.outdoor_temp_c = -20.0;
+            e
+        };
+        eq.init(&cfg, &env).unwrap();
+
+        for request_w in [
+            2_000.0, 5_000.0, 9_000.0, 14_000.0, 20_000.0, 26_000.0, 30_000.0,
+        ] {
+            eq.apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: request_w,
+                degraded: false,
+            })
+            .unwrap();
+            assert_eq!(
+                eq.update_control(&env),
+                OperatingMode::HeatingER,
+                "request {request_w:.0} W"
+            );
+            eq.step(&env, Duration::from_secs(900), &mut make_ports())
+                .unwrap();
+
+            let hp_w = eq.telemetry().get(tk::HP_CAPACITY_W).unwrap_or(0.0);
+            let er_w = eq.telemetry().get(tk::ER_CAPACITY_W).unwrap_or(0.0);
+            let fan_w = eq.telemetry().get(tk::FAN_KW).unwrap_or(0.0);
+            assert!(hp_w.abs() < 1e-6, "the compressor is locked out at -20 C");
+            assert!(
+                (er_w - (request_w - fan_w)).abs() < 1e-6,
+                "request {request_w:.0} W: ER must fill the residual after fan heat \
+                 ({:.1} W), got {er_w:.1} W",
+                request_w - fan_w
+            );
+            assert!(
+                (hp_w + er_w + fan_w - request_w).abs() < 1e-6,
+                "request {request_w:.0} W: gross output must land on the request, got {:.1} W",
+                hp_w + er_w + fan_w
+            );
+            assert!(
+                er_w < BACKUP_W - 1.0,
+                "request {request_w:.0} W: ER must modulate below the {BACKUP_W:.0} W \
+                 rating, got {er_w:.1} W (a full-rated square wave would be {BACKUP_W:.0} W)"
+            );
+            assert_eq!(eq.telemetry().get(tk::ER_STAGES_ON), Some(1.0));
+        }
+
+        // Beyond the element rating the request saturates: the element clamps to
+        // full rated and the remainder is real unmet load.
+        let saturated_w = BACKUP_W + 6_000.0;
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: saturated_w,
+            degraded: false,
+        })
+        .unwrap();
+        eq.update_control(&env);
+        eq.step(&env, Duration::from_secs(900), &mut make_ports())
+            .unwrap();
+        let er_w = eq.telemetry().get(tk::ER_CAPACITY_W).unwrap_or(0.0);
+        assert!(
+            (er_w - BACKUP_W).abs() < 1e-6,
+            "at saturation ER must clamp to {BACKUP_W:.0} W, got {er_w:.1} W"
+        );
+        assert_eq!(eq.telemetry().get(tk::ER_STAGES_ON), Some(1.0));
     }
 
     /// Build a heater config with the given speed count and biquadratic coeff JSON.

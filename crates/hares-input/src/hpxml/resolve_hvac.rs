@@ -37,7 +37,7 @@ use hares_physics::constants::{
 };
 use hares_physics::hvac_ratings::{
     ISO16358_FSD_CD, PARK_2020_MARKET_ENVELOPE_MAX_SEER_SI, PARK_2020_MARKET_ENVELOPE_MIN_SEER_SI,
-    park_2020_ductless_vsd_cspf_to_seer_si,
+    ashp_single_speed_hspf_to_eir_47, park_2020_ductless_vsd_cspf_to_seer_si,
 };
 use hares_physics::units as conv;
 
@@ -2798,6 +2798,50 @@ fn try_build_dehumidifier_config(
     )
 }
 
+/// Resolve a heat pump's heating `EIR` from its combined params, shared by
+/// the heater and paired cooler builders so both typed configs carry one
+/// heating efficiency.
+///
+/// Precedence: an explicit scalar `heating_eir` wins unchanged; otherwise a
+/// stated `HSPF` converts to the AHRI 210/240 47 F gross rated `EIR` for
+/// air-source units (`ASHP`/`MSHP`) and keeps the legacy `BTU_PER_HR_PER_W /
+/// HSPF` for ground/water-source units; otherwise a direct `COP` rating
+/// inverts.
+///
+/// # Errors
+///
+/// A present-but-invalid `HSPF` (non-finite or `<= 0.0`) is rejected with
+/// [`HpxmlError::InvalidField`] rather than silently replaced, so the 47 F
+/// regression never fabricates a rated point from an out-of-domain rating.
+fn resolve_heat_pump_heating_eir(
+    name: &str,
+    params: &Map<String, Value>,
+) -> Result<Option<f64>, HpxmlError> {
+    if let Some(eir) = params.get("heating_eir").and_then(Value::as_f64) {
+        return Ok(Some(eir));
+    }
+    if let Some(hspf) = hspf_from_params(params) {
+        let eir = if matches!(
+            name,
+            "ASHP Heater" | "MSHP Heater" | "ASHP Cooler" | "MSHP Cooler"
+        ) {
+            ashp_single_speed_hspf_to_eir_47(hspf)
+        } else if hspf.is_finite() && hspf > 0.0 {
+            Some(BTU_PER_HR_PER_W / hspf)
+        } else {
+            None
+        };
+        return eir.map(Some).ok_or_else(|| HpxmlError::InvalidField {
+            path: "HeatPump/AnnualHeatingEfficiency",
+            system_kind: "heat pump",
+            system_id: name.to_string(),
+            value_received: format!("{hspf} HSPF"),
+            reason: "HSPF must be finite and greater than 0".into(),
+        });
+    }
+    Ok(heating_cop_from_params(params).map(|cop| 1.0 / cop.max(1e-6)))
+}
+
 /// Build a `HeatPumpHeaterConfig` typed config from combined heat-pump params.
 fn try_build_heat_pump_heater_config(
     name: &str,
@@ -2808,11 +2852,7 @@ fn try_build_heat_pump_heater_config(
     let heating_capacity_w = params.get("heating_capacity_w").and_then(Value::as_f64);
     let cooling_capacity_w = params.get("cooling_capacity_w").and_then(Value::as_f64);
     let n_speeds = n_speeds_from_params(name, params)?;
-    let heating_eir = params
-        .get("heating_eir")
-        .and_then(Value::as_f64)
-        .or_else(|| hspf_from_params(params).map(|hspf| BTU_PER_HR_PER_W / hspf.max(1e-6)))
-        .or_else(|| heating_cop_from_params(params).map(|cop| 1.0 / cop.max(1e-6)));
+    let heating_eir = resolve_heat_pump_heating_eir(name, params)?;
     let cooling_eir = seer_from_params(params).map(|seer| BTU_PER_HR_PER_W / seer.max(1e-6));
     let shr = params.get("shr").and_then(Value::as_f64);
     let fan_power_w = fan_power_from_params(params);
@@ -3033,11 +3073,7 @@ fn try_build_heat_pump_cooler_config(
     let heating_capacity_w = params.get("heating_capacity_w").and_then(Value::as_f64);
     let cooling_capacity_w = params.get("cooling_capacity_w").and_then(Value::as_f64);
     let n_speeds = n_speeds_from_params(name, params)?;
-    let heating_eir = params
-        .get("heating_eir")
-        .and_then(Value::as_f64)
-        .or_else(|| hspf_from_params(params).map(|hspf| BTU_PER_HR_PER_W / hspf.max(1e-6)))
-        .or_else(|| heating_cop_from_params(params).map(|cop| 1.0 / cop.max(1e-6)));
+    let heating_eir = resolve_heat_pump_heating_eir(name, params)?;
     let stage_cooling_eirs = extract_stage_values(params, "cooling_eir_stage");
     let cooling_eir = params
         .get("cooling_eir")
@@ -4615,8 +4651,18 @@ fn insert_efficiency_params(
                 }
                 kw_per_ton = Some(value);
             }
-            HvacRatingKind::Hspf => hspf = Some(value),
-            HvacRatingKind::Hspf2 => hspf2 = Some(value),
+            HvacRatingKind::Hspf => {
+                if !value.is_finite() || value <= 0.0 {
+                    return Err(invalid_hspf_field(system, "HSPF", rating.value));
+                }
+                hspf = Some(value);
+            }
+            HvacRatingKind::Hspf2 => {
+                if !value.is_finite() || value <= 0.0 {
+                    return Err(invalid_hspf_field(system, "HSPF2", rating.value));
+                }
+                hspf2 = Some(value);
+            }
             HvacRatingKind::Afue => afue = Some(value),
             HvacRatingKind::Percent => percent = Some(value),
             HvacRatingKind::Cop => {
@@ -4748,6 +4794,21 @@ fn insert_efficiency_params(
         }
     }
     Ok(())
+}
+
+/// The invalid-HSPF error shared by the two seasonal heating ratings,
+/// matching the existing `kW/ton` and `CSPF` guard shape.
+fn invalid_hspf_field(system: &HvacSystem, label: &str, value: f64) -> HpxmlError {
+    HpxmlError::InvalidField {
+        path: match system.kind {
+            HvacSystemKind::HeatPump => "HeatPump/AnnualHeatingEfficiency",
+            _ => "HeatingSystem/AnnualHeatingEfficiency",
+        },
+        system_kind: system.kind.label(),
+        system_id: system.id.clone().unwrap_or_else(|| "unknown".to_string()),
+        value_received: format!("{value} {label}"),
+        reason: format!("{label} must be finite and greater than 0").into(),
+    }
 }
 
 /// Compute the backup heating EIR from the extracted
@@ -12911,30 +12972,6 @@ mod tests {
         );
     }
 
-    // The EIR derived from the converted HSPF must match
-    // 3.412 / (HSPF2 / 0.85), not 3.412 / (HSPF2 / 0.95).
-    #[test]
-    fn hspf2_conversion_eir_matches_correct_factor() {
-        let hspf2 = 9.0_f64;
-        let hspf = canonicalize_rating(HvacRatingKind::Hspf2, hspf2, false).value;
-
-        // EIR = BTU_PER_WH / HSPF  (3.412 Btu/Wh)
-        const BTU_PER_WH: f64 = 3.412_141_633;
-        let eir = BTU_PER_WH / hspf;
-
-        let correct_eir = BTU_PER_WH / (hspf2 / 0.85);
-        let wrong_eir = BTU_PER_WH / (hspf2 / 0.95);
-
-        assert!(
-            (eir - correct_eir).abs() < 1e-6,
-            "EIR must be {correct_eir:.6} (1/0.85 factor), got {eir:.6}"
-        );
-        assert!(
-            (eir - wrong_eir).abs() > 0.01,
-            "EIR must NOT equal the wrong value {wrong_eir:.6} produced by 1/0.95 factor"
-        );
-    }
-
     // Sanity check: SEER2→SEER factor for ducted systems must remain 1/0.95, independent of
     // the HSPF2→HSPF correction. The two conversion factors are distinct (0.85 vs. 0.95).
     #[test]
@@ -13055,34 +13092,6 @@ mod tests {
             (canonical.value - ducted).abs() > 0.5,
             "SEER2=14.0 ductless must NOT equal ducted conversion {ducted:.2}, got {}",
             canonical.value
-        );
-    }
-
-    // Ductless HSPF2 EIR sanity check: derive EIR from HSPF2=9.0 ductless
-    // and verify it matches 3.412 / (9.0 / 0.90), not the ducted 1/0.85 or 1/0.95.
-    #[test]
-    fn hspf2_ductless_eir_matches_correct_factor() {
-        let hspf2 = 9.0_f64;
-        let hspf = canonicalize_rating(HvacRatingKind::Hspf2, hspf2, true).value;
-
-        const BTU_PER_WH: f64 = 3.412_141_633;
-        let eir = BTU_PER_WH / hspf;
-
-        let correct_eir = BTU_PER_WH / (hspf2 / 0.90);
-        let ducted_eir = BTU_PER_WH / (hspf2 / 0.85);
-        let wrong_eir = BTU_PER_WH / (hspf2 / 0.95);
-
-        assert!(
-            (eir - correct_eir).abs() < 1e-6,
-            "ductless EIR must be {correct_eir:.6} (HSPF2/0.90), got {eir:.6}"
-        );
-        assert!(
-            (eir - ducted_eir).abs() > 1e-6,
-            "ductless EIR must NOT equal ducted EIR {ducted_eir:.6}"
-        );
-        assert!(
-            (eir - wrong_eir).abs() > 0.01,
-            "ductless EIR must NOT equal wrong (1/0.95) EIR {wrong_eir:.6}"
         );
     }
 
@@ -14284,6 +14293,326 @@ mod tests {
             (cooling_eir - 1.0 / 3.5).abs() < 1e-12,
             "cooling COP 3.5 must produce EIR 1/3.5, got {cooling_eir}"
         );
+    }
+
+    /// A single-speed air-source heat pump converts its seasonal `HSPF` to the
+    /// AHRI 210/240 47 F gross rated `EIR` on both the heater and the paired
+    /// cooler typed config, rather than the seasonal `3.412 / HSPF`
+    /// reciprocal.
+    #[test]
+    fn single_speed_ashp_hspf_resolves_the_47f_rated_eir_on_both_sides() {
+        let expected = ashp_single_speed_hspf_to_eir_47(8.5).expect("8.5 HSPF converts");
+        assert!(
+            (expected - BTU_PER_HR_PER_W / 8.5).abs() > 0.05,
+            "the 47 F EIR {expected} must differ from the seasonal 3.412/HSPF reciprocal"
+        );
+        for name in ["ASHP Heater", "MSHP Heater"] {
+            let mut params = Map::new();
+            params.insert("heating_capacity_w".to_string(), json!(12_000.0));
+            params.insert("cooling_capacity_w".to_string(), json!(12_000.0));
+            params.insert("efficiency_hspf".to_string(), json!(8.5));
+            params.insert("number_of_speeds".to_string(), json!(1));
+            params.insert("backup_capacity_w".to_string(), json!(5_000.0));
+            let duct_params = DuctDseParams::default();
+            let is_mini_split = name.starts_with("MSHP");
+
+            let heater =
+                try_build_heat_pump_heater_config(name, &params, &duct_params, is_mini_split)
+                    .expect("the single-speed heater builds");
+            let heater: HeatPumpHeaterConfig = heater.typed().expect("typed heater");
+            assert_eq!(
+                heater.common.heating_eir,
+                Some(expected),
+                "{name} heater must carry the 47 F rated EIR"
+            );
+
+            let cooler_name = name.replace("Heater", "Cooler");
+            let cooler = try_build_heat_pump_cooler_config(
+                &cooler_name,
+                &params,
+                &duct_params,
+                is_mini_split,
+            )
+            .expect("the paired cooler builds");
+            let cooler: HeatPumpCoolerConfig = cooler.typed().expect("typed cooler");
+            assert_eq!(
+                cooler.common.heating_eir,
+                Some(expected),
+                "{name} cooler must carry the same 47 F heating EIR"
+            );
+        }
+    }
+
+    /// An explicit measured scalar EIR remains authoritative over a seasonal
+    /// rating on both sides of the heat-pump pair.
+    #[test]
+    fn explicit_heating_eir_wins_over_hspf_on_both_sides() {
+        let params = Map::from_iter([
+            ("heating_capacity_w".to_string(), json!(12_000.0)),
+            ("cooling_capacity_w".to_string(), json!(12_000.0)),
+            ("backup_capacity_w".to_string(), json!(5_000.0)),
+            ("efficiency_hspf".to_string(), json!(8.5)),
+            ("heating_eir".to_string(), json!(0.3)),
+        ]);
+        let duct_params = DuctDseParams::default();
+
+        let heater = try_build_heat_pump_heater_config("ASHP Heater", &params, &duct_params, false)
+            .expect("the heater builds");
+        let heater: HeatPumpHeaterConfig = heater.typed().expect("typed heater");
+        assert_eq!(heater.common.heating_eir, Some(0.3));
+
+        let cooler = try_build_heat_pump_cooler_config("ASHP Cooler", &params, &duct_params, false)
+            .expect("the cooler builds");
+        let cooler: HeatPumpCoolerConfig = cooler.typed().expect("typed cooler");
+        assert_eq!(cooler.common.heating_eir, Some(0.3));
+    }
+
+    /// A single-speed air-source heat pump resolves its 47 F rated EIR with no
+    /// multi-speed stage lookup, so no `RatingMatch::Extrapolated` warning is
+    /// emitted.
+    #[test]
+    fn single_speed_ashp_hspf_resolution_emits_no_warnings() {
+        let systems = heat_pump_systems("<CompressorType>single stage</CompressorType>");
+        let (specs, warnings) =
+            resolve_systems_with_warnings(&systems).expect("the single-speed ASHP resolves");
+        assert!(
+            warnings.is_empty(),
+            "single-speed HSPF must not trigger a multi-speed lookup: {warnings:?}"
+        );
+        let expected = ashp_single_speed_hspf_to_eir_47(8.5).expect("8.5 HSPF converts");
+        assert_eq!(
+            heat_pump_heater_config(&specs).common.heating_eir,
+            Some(expected)
+        );
+    }
+
+    /// The post-autosize rebuild reproduces the direct single-speed resolve
+    /// on both paired configs when no multi-speed defaults are available.
+    #[test]
+    fn single_speed_ashp_hspf_survives_autosize_rebuild_on_both_sides() {
+        let systems = heat_pump_systems("<CompressorType>single stage</CompressorType>");
+        let (direct_specs, direct_warnings) =
+            resolve_systems_with_warnings(&systems).expect("the sized ASHP resolves");
+        assert!(direct_warnings.is_empty(), "{direct_warnings:?}");
+        let rated_capacity_w = spec_params(&direct_specs, "ASHP Heater")["heating_capacity_w"]
+            .as_f64()
+            .expect("the rated heating capacity");
+
+        let autosized_systems = systems.replace("<HeatingCapacity>36000</HeatingCapacity>", "");
+        let (autosized_specs, autosized_warnings) =
+            resolve_systems_with_warnings(&autosized_systems).expect("the autosized ASHP resolves");
+        assert!(autosized_warnings.is_empty(), "{autosized_warnings:?}");
+        assert!(
+            spec_params(&autosized_specs, "ASHP Heater").contains_key("autosize_heating"),
+            "the omitted capacity must defer heating sizing"
+        );
+
+        for name in ["ASHP Heater", "ASHP Cooler"] {
+            let direct_config = direct_specs
+                .iter()
+                .find(|spec| spec.name == name)
+                .and_then(|spec| spec.typed_config.as_ref())
+                .unwrap_or_else(|| panic!("the direct {name} carries a typed config"));
+            let mut rebuilt_params = spec_params(&autosized_specs, name).clone();
+            rebuilt_params.insert("heating_capacity_w".to_string(), json!(rated_capacity_w));
+            let rebuilt =
+                rebuild_hvac_typed_config(name, &rebuilt_params, &DuctDseParams::default())
+                    .unwrap_or_else(|err| panic!("the autosized {name} rebuilds: {err}"));
+
+            assert_eq!(
+                typed_data(&rebuilt),
+                typed_data(direct_config),
+                "the {name} autosize rebuild must match the direct resolve bit-for-bit"
+            );
+        }
+    }
+
+    /// An `HSPF2` rating canonicalizes to `HSPF` through the RESNET transition
+    /// factor before the 47 F regression, so a ducted `HSPF2 = 7.5` unit
+    /// carries the `HSPF = 8.8235` rated EIR.
+    #[test]
+    fn hspf2_canonicalizes_before_the_47f_rated_eir() {
+        let systems = heat_pump_systems(
+            "<CompressorType>single stage</CompressorType>\
+             <AnnualHeatingEfficiency><Units>HSPF2</Units><Value>7.5</Value></AnnualHeatingEfficiency>",
+        );
+        let specs = resolve_systems(&systems).expect("the HSPF2 heat pump resolves");
+        let hspf = spec_params(&specs, "ASHP Heater")["efficiency_hspf"]
+            .as_f64()
+            .expect("canonical HSPF");
+        assert!(
+            (hspf - 7.5 / 0.85).abs() < 1e-9,
+            "HSPF2 7.5 must canonicalize to HSPF 8.8235, got {hspf}"
+        );
+        let expected = ashp_single_speed_hspf_to_eir_47(7.5 / 0.85).expect("8.8235 HSPF converts");
+        assert_eq!(
+            heat_pump_heater_config(&specs).common.heating_eir,
+            Some(expected),
+            "the canonical HSPF must feed the 47 F regression"
+        );
+    }
+
+    /// A ductless `HSPF2` rating canonicalizes with the 0.90 factor before
+    /// the same single-speed 47 F regression on both paired configs.
+    #[test]
+    fn single_speed_ductless_hspf2_canonicalizes_before_the_47f_rated_eir() {
+        let systems = heat_pump_of_type(
+            "mini-split",
+            "<CompressorType>single stage</CompressorType>",
+        )
+        .replace("HSPF</Units><Value>8.5", "HSPF2</Units><Value>9.0");
+        let specs = resolve_systems(&systems).expect("the ductless HSPF2 heat pump resolves");
+        let expected = ashp_single_speed_hspf_to_eir_47(9.0 / 0.90).expect("HSPF 10 converts");
+
+        assert_eq!(
+            heat_pump_heater_config(&specs).common.heating_eir,
+            Some(expected)
+        );
+        assert_eq!(
+            heat_pump_cooler_config(&specs, "MSHP Cooler")
+                .common
+                .heating_eir,
+            Some(expected)
+        );
+    }
+
+    /// A ground/water-source heat pump keeps the legacy seasonal
+    /// `BTU_PER_HR_PER_W / HSPF` heating EIR rather than the air-source 47 F
+    /// regression.
+    #[test]
+    fn ground_and_water_source_hspf_keeps_the_seasonal_reciprocal() {
+        for name in ["GSHP Heater", "WSHP Heater"] {
+            let params = Map::from_iter([
+                ("heating_capacity_w".to_string(), json!(12_000.0)),
+                ("efficiency_hspf".to_string(), json!(8.5)),
+                ("backup_capacity_w".to_string(), json!(5_000.0)),
+            ]);
+            let duct_params = DuctDseParams::default();
+            let heater = try_build_heat_pump_heater_config(name, &params, &duct_params, false)
+                .unwrap_or_else(|err| panic!("{name} builds: {err}"));
+            let heater: HeatPumpHeaterConfig = heater.typed().expect("typed heater");
+            assert_eq!(
+                heater.common.heating_eir,
+                Some(BTU_PER_HR_PER_W / 8.5),
+                "{name} must keep the seasonal HSPF reciprocal"
+            );
+
+            let cooler_name = name.replace("Heater", "Cooler");
+            let cooler =
+                try_build_heat_pump_cooler_config(&cooler_name, &params, &duct_params, false)
+                    .unwrap_or_else(|err| panic!("{cooler_name} builds: {err}"));
+            let cooler: HeatPumpCoolerConfig = cooler.typed().expect("typed cooler");
+            assert_eq!(
+                cooler.common.heating_eir,
+                Some(BTU_PER_HR_PER_W / 8.5),
+                "{cooler_name} must keep the seasonal HSPF reciprocal"
+            );
+        }
+    }
+
+    /// A multi-speed air-source heater keeps its rating-derived stage EIRs;
+    /// the single-speed regression does not replace them.
+    #[test]
+    fn multi_speed_ashp_hspf_keeps_the_stage_eirs() {
+        let systems = heat_pump_systems("<CompressorType>two stage</CompressorType>")
+            .replace("HSPF</Units><Value>8.5", "HSPF</Units><Value>9.0");
+        let (specs, warnings) =
+            resolve_systems_with_defaults_and_warnings(&systems, &repo_defaults())
+                .expect("the two-speed ASHP resolves");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let expected = Some(vec![1.0 / 4.31947, 1.0 / 3.81925]);
+
+        assert_eq!(
+            heat_pump_heater_config(&specs).common.stage_heating_eirs,
+            expected
+        );
+    }
+
+    /// A zero or negative `HSPF` reaching the shared heating-EIR resolver
+    /// fails closed with `HpxmlError::InvalidField` rather than silently
+    /// dropping the rated EIR.
+    #[test]
+    fn invalid_hspf_fails_closed_in_the_heating_eir_resolver() {
+        for hspf in [0.0, -5.0] {
+            let mut params = Map::new();
+            params.insert("heating_capacity_w".to_string(), json!(12_000.0));
+            params.insert("efficiency_hspf".to_string(), json!(hspf));
+            let err = try_build_heat_pump_heater_config(
+                "ASHP Heater",
+                &params,
+                &DuctDseParams::default(),
+                false,
+            )
+            .expect_err("an invalid HSPF must fail closed");
+            assert!(
+                matches!(err, HpxmlError::InvalidField { .. }),
+                "HSPF {hspf} must be an InvalidField, got {err:?}"
+            );
+        }
+    }
+
+    /// A non-finite or `<= 0.0` `HSPF`/`HSPF2` rating fails closed at the
+    /// efficiency-insertion boundary instead of silently dropping the rated
+    /// point.
+    #[test]
+    fn invalid_hspf_and_hspf2_ratings_fail_closed_at_the_reader_boundary() {
+        for (metric, label) in [
+            (HvacRatingKind::Hspf, "HSPF"),
+            (HvacRatingKind::Hspf2, "HSPF2"),
+        ] {
+            for value in [0.0, -5.0, f64::NAN, f64::INFINITY] {
+                let system = HvacSystem {
+                    id: Some("hp1".to_string()),
+                    kind: HvacSystemKind::HeatPump,
+                    heating_capacity_w: Some(12_000.0),
+                    cooling_capacity_w: Some(12_000.0),
+                    backup_heating_capacity_w: None,
+                    fraction_heat_load_served: None,
+                    fraction_cool_load_served: None,
+                    efficiencies: vec![HvacEfficiency {
+                        channel: EfficiencyChannel::Heating,
+                        metric,
+                        value,
+                        is_legacy_direct: false,
+                    }],
+                };
+                let mut params = Map::new();
+                let err = insert_efficiency_params(
+                    &mut params,
+                    &system,
+                    EfficiencyChannel::Heating,
+                    false,
+                    "ASHP Heater",
+                    &mut Vec::new(),
+                )
+                .expect_err("an invalid seasonal rating must fail closed");
+                assert!(
+                    matches!(err, HpxmlError::InvalidField { .. }),
+                    "{label} {value} must be an InvalidField, got {err:?}"
+                );
+                assert!(
+                    err.to_string().contains(label),
+                    "the error must name {label}, got {err}"
+                );
+            }
+        }
+    }
+
+    /// An HPXML `HSPF`/`HSPF2` rating that is zero or negative fails the whole
+    /// resolution with `HpxmlError::InvalidField`.
+    #[test]
+    fn invalid_hpxml_hspf_ratings_fail_resolution() {
+        for (units, value) in [("HSPF", "0.0"), ("HSPF", "-5.0"), ("HSPF2", "0.0")] {
+            let systems = heat_pump_systems("").replace(
+                "HSPF</Units><Value>8.5",
+                &format!("{units}</Units><Value>{value}"),
+            );
+            let err = resolve_systems(&systems).expect_err("an invalid HSPF must fail");
+            assert!(
+                matches!(err, HpxmlError::InvalidField { .. }),
+                "{units}={value} must be an InvalidField, got {err:?}"
+            );
+        }
     }
 
     /// A duplicate identical metric on the same axis is rejected with

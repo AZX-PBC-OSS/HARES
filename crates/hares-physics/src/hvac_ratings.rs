@@ -1,9 +1,10 @@
-//! Seasonal cooling-efficiency rating conversions.
+//! Seasonal and air-source heat-pump efficiency rating conversions.
 //!
 //! Primary-source conversions between the ISO 16358-1:2013 cooling seasonal
-//! performance factor (`CSPF`) and rated-condition efficiencies, plus the
-//! scoped Park et al. (2020) ductless variable-speed `CSPF` to U.S. `SEER`
-//! bridge.
+//! performance factor (`CSPF`) and rated-condition efficiencies, the scoped
+//! Park et al. (2020) ductless variable-speed `CSPF` to U.S. `SEER` bridge,
+//! and the OpenStudio-HPXML / ResStock 2025.1 regression from single-speed
+//! air-source seasonal `HSPF` to the AHRI 210/240 47 F gross rated `COP`.
 //!
 //! The fixed-capacity conversion follows ISO 16358-1:2013 Clause 6.4: the
 //! seasonal load and energy are summed over the 15-bin T1 temperature
@@ -16,8 +17,8 @@
 //! analytically.
 //!
 //! This module lives in `hares-physics` rather than `hares-equipment` so the
-//! imperial `SEER`/`EER` conversion factor stays outside the SI-only
-//! equipment simulation source.
+//! imperial rating conversion constants stay outside the SI-only equipment
+//! simulation source.
 
 use crate::constants::BTU_PER_HR_PER_W;
 
@@ -174,6 +175,52 @@ pub fn park_2020_ductless_vsd_cspf_to_seer_ip(cspf: f64) -> f64 {
     park_2020_ductless_vsd_cspf_to_seer_si(cspf) * BTU_PER_HR_PER_W
 }
 
+/// The OpenStudio-HPXML quadratic coefficient `A` of the single-speed
+/// air-source heat-pump 47 F gross rated `COP` regression
+/// (`COP_47 = A * HSPF^2 + B * HSPF + C`).
+const ASHP_SINGLE_SPEED_HSPF_COP47_A: f64 = 0.0353;
+
+/// The quadratic coefficient `B` (see [`ASHP_SINGLE_SPEED_HSPF_COP47_A`]).
+const ASHP_SINGLE_SPEED_HSPF_COP47_B: f64 = 0.0331;
+
+/// The quadratic coefficient `C` (see [`ASHP_SINGLE_SPEED_HSPF_COP47_A`]).
+const ASHP_SINGLE_SPEED_HSPF_COP47_C: f64 = 0.9447;
+
+/// Convert a single-speed air-source heat pump's seasonal `HSPF` (Btu/Wh) to
+/// its AHRI 210/240 47 F gross rated compressor `COP` through the
+/// OpenStudio-HPXML / ResStock 2025.1 quadratic regression.
+///
+/// Seasonal `HSPF` already folds in cold-weather capacity and `COP`
+/// degradation, defrost, indoor fan power, and cycling losses, so using it
+/// directly as the 47 F gross compressor `COP` double-counts those losses. The
+/// regression maps the seasonal rating back onto the 47 F gross rated point
+/// (`HSPF = 7.7 -> 3.2925`, `HSPF = 10.0 -> 4.8057`).
+///
+/// Returns `None` for a non-finite or `<= 0.0` `HSPF` rather than fabricating
+/// a positive `COP` from invalid input.
+#[must_use]
+pub fn ashp_single_speed_hspf_to_cop_47(hspf: f64) -> Option<f64> {
+    if !hspf.is_finite() || hspf <= 0.0 {
+        return None;
+    }
+    let cop = ASHP_SINGLE_SPEED_HSPF_COP47_A * hspf * hspf
+        + ASHP_SINGLE_SPEED_HSPF_COP47_B * hspf
+        + ASHP_SINGLE_SPEED_HSPF_COP47_C;
+    cop.is_finite().then_some(cop)
+}
+
+/// Convert a single-speed air-source heat pump's seasonal `HSPF` (Btu/Wh) to
+/// its AHRI 210/240 47 F gross rated compressor `EIR` (`1 / COP_47`).
+///
+/// See [`ashp_single_speed_hspf_to_cop_47`] for the regression and its
+/// fail-closed domain. Returns `None` for a non-finite or `<= 0.0` `HSPF`.
+#[must_use]
+pub fn ashp_single_speed_hspf_to_eir_47(hspf: f64) -> Option<f64> {
+    let cop = ashp_single_speed_hspf_to_cop_47(hspf)?;
+    let eir = 1.0 / cop;
+    (eir.is_finite() && eir > 0.0).then_some(eir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,6 +287,56 @@ mod tests {
     fn park_market_envelope_is_ordered() {
         const {
             assert!(PARK_2020_MARKET_ENVELOPE_MIN_SEER_SI < PARK_2020_MARKET_ENVELOPE_MAX_SEER_SI);
+        }
+    }
+
+    /// The regression reproduces the OpenStudio-HPXML / ResStock 2025.1 47 F
+    /// gross rated `COP` table across the single-speed `HSPF` range.
+    #[test]
+    fn ashp_single_speed_hspf_to_cop_47_matches_the_regression_table() {
+        for (hspf, expected_cop) in [
+            (7.7, 3.292_507),
+            (8.2, 3.589_692),
+            (8.5, 3.776_475),
+            (8.82, 3.982_713_72),
+            (9.0, 4.101_9),
+            (9.5, 4.444_975),
+            (10.0, 4.805_7),
+        ] {
+            let cop = ashp_single_speed_hspf_to_cop_47(hspf).expect("valid HSPF converts");
+            assert!(
+                (cop - expected_cop).abs() < 1e-9,
+                "HSPF {hspf} must yield COP_47 {expected_cop}, got {cop}"
+            );
+            let eir = ashp_single_speed_hspf_to_eir_47(hspf).expect("valid HSPF converts");
+            assert!(
+                (cop * eir - 1.0).abs() < 1e-12,
+                "COP {cop} and EIR {eir} must be reciprocals"
+            );
+        }
+    }
+
+    /// The 47 F gross rated `COP` is strictly monotone in `HSPF > 0`.
+    #[test]
+    fn ashp_single_speed_hspf_to_cop_47_is_strictly_monotone() {
+        let mut previous = f64::NEG_INFINITY;
+        for hspf in [0.5, 1.0, 5.0, 7.7, 8.2, 9.0, 10.0, 12.0, 20.0] {
+            let cop = ashp_single_speed_hspf_to_cop_47(hspf).expect("valid HSPF converts");
+            assert!(
+                cop > previous,
+                "COP must increase with HSPF: HSPF {hspf} gave {cop} after {previous}"
+            );
+            previous = cop;
+        }
+    }
+
+    /// A non-finite or `<= 0.0` `HSPF` yields no rated point rather than a
+    /// fabricated positive `COP`/`EIR`.
+    #[test]
+    fn ashp_single_speed_hspf_to_cop_47_fails_closed_on_invalid_input() {
+        for hspf in [0.0, -5.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(ashp_single_speed_hspf_to_cop_47(hspf), None, "HSPF {hspf}");
+            assert_eq!(ashp_single_speed_hspf_to_eir_47(hspf), None, "HSPF {hspf}");
         }
     }
 }

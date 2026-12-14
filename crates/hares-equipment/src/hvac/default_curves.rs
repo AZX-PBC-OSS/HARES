@@ -643,10 +643,12 @@ mod tests {
     /// 12 kW, HSPF 9.5 class of unit stays above 1 and matches the
     /// reference's normalized COP.
     ///
-    /// COP = COP_rated / eir_ratio(-17 °C); COP_rated = HSPF / 3.412141633
-    /// (the HSPF-to-rated-EIR conversion both HARES and OCHRE use,
-    /// `vendors/OCHRE/ochre/utils/hpxml.py:855-856`). The reference's
-    /// normalized COP at -17 °C is capacity/power on its extrapolated lines.
+    /// COP = COP_rated / eir_ratio(-17 °C). This reference calculation uses
+    /// OCHRE's legacy COP_rated = HSPF / 3.412141633
+    /// (`vendors/OCHRE/ochre/utils/hpxml.py:855-856`). HARES resolves the
+    /// single-speed air-source rated COP through the OpenStudio-HPXML 47 F
+    /// regression; this test pins the curve's normalized COP ratio and the
+    /// reference's cold-weather lower bound.
     #[test]
     fn ashp_single_compressor_cop_at_minus_17c_stays_above_one() {
         // The curve is flat in indoor temperature: c0 + c3·To + c4·To².
@@ -654,15 +656,15 @@ mod tests {
         let eir_minus_17 = c0 + c3 * -17.0 + c4 * (-17.0) * (-17.0);
 
         let hspf = 9.5;
-        let cop_rated = hspf / 3.412_141_633;
-        let cop_minus_17 = cop_rated / eir_minus_17;
+        let reference_cop_rated = hspf / 3.412_141_633;
+        let cop_minus_17 = reference_cop_rated / eir_minus_17;
 
         let reference_cop_ratio = (0.813 + 0.022_44 * -17.0) / (0.924_428 + 0.009_068_64 * -17.0);
         assert!(
-            (cop_minus_17 / cop_rated - reference_cop_ratio).abs() < 1e-3,
+            (cop_minus_17 / reference_cop_rated - reference_cop_ratio).abs() < 1e-3,
             "the normalized COP at -17 °C must match the reference \
              ({reference_cop_ratio:.6}), got {}",
-            cop_minus_17 / cop_rated
+            cop_minus_17 / reference_cop_rated
         );
         assert!(
             cop_minus_17 >= 1.0,

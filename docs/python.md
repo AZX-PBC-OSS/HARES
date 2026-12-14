@@ -821,6 +821,41 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-14: single-speed air-source heat pumps now convert their
+  seasonal `HSPF` to the 47 F gross rated compressor `COP` through the
+  OpenStudio-HPXML regression (`COP_47 = 0.0353*HSPF^2 + 0.0331*HSPF +
+  0.9447`, fail-closed on a non-finite or non-positive `HSPF`/`HSPF2`),
+  and in coarse-timestep ideal mode the backup electric resistance fills
+  the exact residual after heat-pump capacity and indoor fan heat instead
+  of firing its full rated capacity. The first fix lowers the compressor
+  electric draw of every single-speed air-source heat pump; the second
+  removes the ideal-mode 15-minute square-wave backup spikes (the peak
+  HVAC draw falls with it) and holds neutral `runtime_fraction = 0.0` and
+  `cop = None` in ER-only operation. Five manifests carry a single-speed
+  air-source heat pump and are re-captured. `full_year_900s_dst` moves
+  `efficiency.hvac_heating_cop` 1.36 to 2.01,
+  `total_energy_kwh.gross_consumption_kwh` 13560.83 to 11206.67 kWh and
+  `total_energy_kwh.per_end_use.hvac_heating` 7275.75 to 4927.15 kWh,
+  with `peak_power_kw.per_end_use.hvac_heating` 19357.14 to 7669.86 W;
+  `weather_wrap_900s` moves the run COP 1.19 to 1.74, gross 308.29 to
+  231.95 kWh and heating 238.96 to 162.62 kWh, peak heating 19272.07 to
+  5676.54 W; `leap_year_february_900s` moves the run COP 1.42 to 2.09,
+  gross 205.61 to 162.59 kWh and heating 133.99 to 90.96 kWh, peak
+  heating 7143.68 to 4899.39 W; `der_pv_battery_ev_900s` moves the run
+  COP 1.52 to 2.26, gross 233.28 to 231.76 kWh and heating 4.63 to 3.10
+  kWh, peak heating 1955.18 to 1314.98 W; `fleet_mixed_offset` home 1
+  (the only home with a heat pump) moves the run COP 1.38 to 1.97,
+  gross 205.05 to 189.88 kWh and heating 50.83 to 35.67 kWh, peak
+  heating 4730.00 to 2502.89 W. The other seven manifests are bitwise
+  identical: `consumer_shape_900s`, `der_pv_battery_900s`,
+  `economizer_shoulder_season`, `fleet_same_offset_300s`,
+  `full_year_hourly`, `month_boundary_billing_3600s`, and
+  `resstock_2025_fleet`. The `cz4a_ashp_hpwh` per-step diagnostics snapshot
+  (`crates/hares-core/tests/fixtures/diagnostics_cz4a.csv`) is also
+  re-captured: rows 7-59 move only `electrical_net_w` and
+  `electrical_net_var` with the lower compressor draw; every other cell is
+  unchanged.
+
 - 2026-12-13: the engine now honors HPXML `<DSTObserved>` and the
   `daylight_saving` config mode unconditionally: a home declaring
   `<DSTObserved>true</DSTObserved>` reads its synthetic annual schedules,

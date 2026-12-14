@@ -422,14 +422,9 @@ fn ochre_minisplit_fixture_total_shape_and_timing_aligns() {
         .expect("MSHP Heater Electric Power channel must be present");
     let actual_center =
         activity_center_index(&actual_heat).expect("actual heating series must not be empty");
-    // Regression anchor: timing center shifts as physics corrections accumulate.
-    // Updated after: eta_c fix, HPWH capacity, ER threshold, ideal-mode ER residual,
-    // two-phase resolve (current-step inputs for ideal capacity),
-    // ER binary on/off fix: resistive elements cannot draw fractional power;
-    // thermostat cycling handles time-averaging; OS-HPXML's temperature
-    // capacitance multiplier of 7 on every zone (step 28 then; OCHRE's own
-    // reference centre is step 23.9).
-    let expected_center: usize = 29;
+    // Continuous ideal-mode ER fill removes the late full-rated backup peaks,
+    // moving the heating activity centre to step 8.
+    let expected_center: usize = 8;
     assert!(
         actual_center.abs_diff(expected_center) <= 2,
         "minisplit HVAC electric power timing center must stay near step {expected_center}: actual={actual_center}"
