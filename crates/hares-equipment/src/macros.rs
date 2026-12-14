@@ -38,6 +38,10 @@ macro_rules! delegate_equipment {
                 self.$inner.set_electrical_service(service)
             }
 
+            fn prepare_control(&mut self, env: &hares_types::EnvironmentState) {
+                self.$inner.prepare_control(env)
+            }
+
             fn update_control(
                 &mut self,
                 env: &hares_types::EnvironmentState,

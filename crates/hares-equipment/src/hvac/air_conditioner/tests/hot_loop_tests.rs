@@ -604,25 +604,25 @@ const TWO_SPEED_TIME_GOLDEN: [u64; STEP_SNAPSHOT_LEN] = [
     0x0000000000000000,
     0x400743331e1d484a,
     0x3ff0000000000000,
-    0x40a4d31265ea597c,
-    0x4074c1d78bfe7498,
+    0x4094d31265ea597c,
+    0x4064c1d78bfe7498,
     0x402c2227eea91749,
     0x4028260ae213df02,
     0x3fc17b7ed28ed3d1,
+    0x0000000000000000,
+    0x3fe70a3d70a3d70a,
     0x3ff0000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
-    0x3ff0000000000000,
-    0x3ff0000000000000,
-    0xc0bcfac35ec842b2,
-    0xc0b90701e66e4e6b,
-    0xc094ff7bc4676e40,
-    0x40a76b4d576a280f,
-    0x408e2d54927cf89b,
-    0xc0b7bae46dae6722,
-    0xc094ff7bc4676e40,
-    0xbf419b7ab7e6f32b,
+    0xc0acfac35ec842b2,
+    0xc0a90701e66e4e6b,
+    0xc084ff7bc4676e40,
+    0x40976b4d576a280f,
+    0x407e2d54927cf89b,
+    0xc0a7bae46dae6722,
+    0xc084ff7bc4676e40,
+    0xbf319b7ab7e6f32b,
 ];
 
 const TWO_SPEED_ALTERNATING_GOLDEN: [u64; STEP_SNAPSHOT_LEN] = [
@@ -743,9 +743,12 @@ fn cooling_step_golden_parity_across_speed_control_modes() {
     ] {
         let expected_initial_selection = match mode {
             SpeedControlMode::SingleSpeed => Some((0, 1.0)),
-            SpeedControlMode::TwoSpeedSetpoint
-            | SpeedControlMode::TwoSpeedTime
-            | SpeedControlMode::TwoSpeedAlternating => Some((1, 1.0)),
+            // A fresh `TwoSpeedTime` cycle has no previous zone temperature,
+            // so the wrong-way check starts it at low speed.
+            SpeedControlMode::TwoSpeedTime => Some((0, 0.72)),
+            SpeedControlMode::TwoSpeedSetpoint | SpeedControlMode::TwoSpeedAlternating => {
+                Some((1, 1.0))
+            }
             SpeedControlMode::MultiSpeedInterpolated => Some((0, 0.5)),
             SpeedControlMode::VariableSpeedIdeal => None,
         };

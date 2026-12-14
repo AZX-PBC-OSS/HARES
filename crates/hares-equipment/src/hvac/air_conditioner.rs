@@ -172,6 +172,11 @@ pub(super) struct CoolingCore {
     /// so it needs no checkpoint section. The run's own total rides the
     /// checkpoint's health section.
     ideal_capacity_unsolved_steps: u64,
+    /// Transient preview of the thermostat mode the committing pass would
+    /// land on this step, resolved by `prepare_control` for the solver's
+    /// pre-dispatch `ideal_target()`. Never checkpointed: cleared on init,
+    /// restore, reset, and at the entry of both control passes.
+    preview_thermostat_mode: Option<ThermostatMode>,
 
     // --- External control signals (sticky) ---
     ctrl_duty_cycle: f64,
@@ -485,7 +490,7 @@ impl Equipment for AirConditioner {
         // The thermostat's schedule setpoint sources at their seeds and
         // cursors: the warm-up boundary's call, so production reads them
         // from the construction position.
-        self.core.hvac.reset_stochastic_state();
+        self.core.reset_stochastic_state();
     }
 
     fn checkpoint_version() -> u32 {
@@ -510,6 +515,10 @@ impl Equipment for AirConditioner {
 
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
         self.core.init(config, env)
+    }
+
+    fn prepare_control(&mut self, env: &EnvironmentState) {
+        self.core.prepare_control(env)
     }
 
     fn update_control(&mut self, env: &EnvironmentState) -> OperatingMode {
@@ -598,7 +607,7 @@ impl Equipment for RoomAC {
         // The thermostat's schedule setpoint sources at their seeds and
         // cursors: the warm-up boundary's call, so production reads them
         // from the construction position.
-        self.core.hvac.reset_stochastic_state();
+        self.core.reset_stochastic_state();
     }
 
     fn checkpoint_version() -> u32 {
@@ -623,6 +632,10 @@ impl Equipment for RoomAC {
 
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
         self.core.init(config, env)
+    }
+
+    fn prepare_control(&mut self, env: &EnvironmentState) {
+        self.core.prepare_control(env)
     }
 
     fn update_control(&mut self, env: &EnvironmentState) -> OperatingMode {
@@ -935,6 +948,7 @@ impl CoolingCore {
             ideal_capacity_w: 0.0,
             ideal_capacity_signal_arrived: false,
             ideal_capacity_unsolved_steps: 0,
+            preview_thermostat_mode: None,
             ctrl_duty_cycle: 1.0,
             ctrl_power_limit_w: f64::INFINITY,
             ctrl_mode_override: None,
@@ -973,6 +987,7 @@ impl CoolingCore {
 
         self.init_from_typed(config, env)?;
 
+        self.preview_thermostat_mode = None;
         crate::config::stamp_electrical_bus(&mut self.ports, config)?;
         Ok(())
     }
@@ -1454,7 +1469,64 @@ impl CoolingCore {
         Ok(())
     }
 
+    /// Rewinds the thermostat's schedule setpoint sources to their seeds and
+    /// drops the transient mode preview: the warm-up boundary's call, so a
+    /// warm-up run leaves no preparation state behind.
+    pub(super) fn reset_stochastic_state(&mut self) {
+        self.preview_thermostat_mode = None;
+        self.hvac.reset_stochastic_state();
+    }
+
+    /// Resolves the current-step thermostat preview the solver's pre-dispatch
+    /// `ideal_target()` reads, without committing any control state.
+    ///
+    /// The committing pass ([`Self::update_control`]) runs after actor
+    /// dispatch; this preparation pass runs before it. It never touches the
+    /// economizer's damper or credit accounts, selects a speed stage, or
+    /// records `prev_zone_temp_c`, so the pair commits each of those exactly
+    /// once per timestep.
+    fn prepare_control(&mut self, env: &EnvironmentState) {
+        self.preview_thermostat_mode = None;
+        self.use_ideal = self.hvac.use_ideal_capacity(env);
+
+        // A de-energized bus, an unavailable cooling period, a load shed, a
+        // forced-off override, or an OAT lockout bypasses thermostat
+        // resolution in the committing pass, so preparation has no preview
+        // work to do.
+        let bus_id = self.electrical_bus_id();
+        if !env.grid.bus_energized(bus_id)
+            || env.unavailable_periods.zeroes_space_cooling()
+            || self.dr_load_fraction <= 0.0
+            || self.ctrl_mode_override == Some(OperatingMode::Off)
+            || env.weather.outdoor_temp_c < self.min_oat_cooling_c
+        {
+            return;
+        }
+
+        match self.hvac.preview_mode(env) {
+            Ok(mode) => self.preview_thermostat_mode = Some(mode),
+            Err(err) => self
+                .hvac
+                .record_control_error(HaresError::Equipment(format!(
+                    "{}: {err}",
+                    self.descriptor.name
+                ))),
+        }
+    }
+
     fn update_control(&mut self, env: &EnvironmentState) -> OperatingMode {
+        self.preview_thermostat_mode = None;
+
+        // A failed preparation pass fails this control pass closed: the
+        // error stays parked for `step()` to take, and no schedule, FSM,
+        // economizer, or staging state moves.
+        if self.hvac.has_control_error() {
+            self.hvac.clear_control_preparation();
+            self.hvac.runtime.duty_cycle = 0.0;
+            self.operating_mode = OperatingMode::Off;
+            return OperatingMode::Off;
+        }
+
         self.cooling_oat_locked_out = false;
         self.use_ideal = self.hvac.use_ideal_capacity(env);
 
@@ -1478,6 +1550,7 @@ impl CoolingCore {
         if outage_forces_off(&mut self.hvac, env, bus_id)
             || unavailable_period_forces_off(&mut self.hvac, env, false, true)
         {
+            self.hvac.clear_control_preparation();
             self.operating_mode = OperatingMode::Off;
             self.hvac.update_prev_zone_temp(None);
             return OperatingMode::Off;
@@ -1553,7 +1626,6 @@ impl CoolingCore {
                 // netted capacity, so the share must not be netted twice.
                 let ((_, _), (cool_on, cool_off)) = self.hvac.thermostat_fsm.band_edges();
                 let ideal_band_fraction = cycling_load_fraction(zone_temp, cool_off, cool_on);
-                self.hvac.update_prev_zone_temp(Some(zone_temp));
                 self.hvac.runtime.duty_cycle = match self.hvac.config.speed_control_mode {
                     SpeedControlMode::VariableSpeedIdeal => {
                         self.select_variable_speed_cooling(ideal_band_fraction)
@@ -1578,6 +1650,10 @@ impl CoolingCore {
                             .part_load_ratio
                     }
                 };
+                // Record the zone temperature only after speed selection:
+                // the `TwoSpeedTime` wrong-way check must read the previous
+                // step's zone temperature, not the one being committed now.
+                self.hvac.update_prev_zone_temp(Some(zone_temp));
                 // The thermostat's latch owns the mode, like the heating
                 // arms: a latched hold step whose netted band estimate is
                 // zero (the zone below the setpoint) delivers nothing but
@@ -1636,6 +1712,22 @@ impl CoolingCore {
 
     /// Run one simulation step.
     pub(super) fn step(
+        &mut self,
+        env: &EnvironmentState,
+        dt: Duration,
+        ports: &mut PortSlots,
+    ) -> std::result::Result<(), HaresError> {
+        let result = self.step_inner(env, dt, ports);
+        // Solver capacity, its arrival flag, and LoadFraction belong to this
+        // attempted step only. Clear them on failure too, so a tolerated
+        // failure cannot extend transient control into the next step.
+        self.ideal_capacity_w = 0.0;
+        self.ideal_capacity_signal_arrived = false;
+        self.ctrl_load_fraction = 1.0;
+        result
+    }
+
+    fn step_inner(
         &mut self,
         env: &EnvironmentState,
         dt: Duration,
@@ -2276,26 +2368,17 @@ impl CoolingCore {
             },
         };
 
-        // Clear solver-provided capacity so next step starts fresh. The
-        // arrival flag clears with it: both carry this step's solve, and
-        // a stale one must neither deliver nor mask a starvation.
-        self.ideal_capacity_w = 0.0;
-        self.ideal_capacity_signal_arrived = false;
-        // LoadFraction is a one-step post-thermostat multiplier.
-        self.ctrl_load_fraction = 1.0;
-
-        // Advance the DR duration once per step, at the step's end. The
-        // thermal pipeline runs `update_control` twice per step (before the
-        // solver-feedback phase and again after the control dispatch), so
-        // the countdown lived there it burned twice the event's wall time
-        // and the post-event release landed after the solve, which read the
-        // still-forced-off mode and solved nothing; the release step then
-        // ran the unit's raw full duty, unmetered. Advancing here puts the
-        // release on the next step's first control pass, ahead of the
-        // solve, so the release step delivers the solved capacity; the
-        // step whose interval the event covers keeps the event's own
-        // dispatch level (the partial sheds included), and the timer
-        // reverts after it.
+        // Advance the DR duration once per successful step, at the step's end. The
+        // thermal pipeline calls a control pass before the solver-feedback
+        // phase and again after the control dispatch, so a countdown in the
+        // committing pass would land the post-event release after the solve,
+        // which read the still-forced-off mode and solved nothing; the
+        // release step then ran the unit's raw full duty, unmetered.
+        // Advancing here puts the release on the next step's first control
+        // pass, ahead of the solve, so the release step delivers the solved
+        // capacity; the step whose interval the event covers keeps the
+        // event's own dispatch level (the partial sheds included), and the
+        // timer reverts after it.
         if let Some(remaining) = self.dr_duration_remaining_s.as_mut() {
             *remaining -= dt.as_secs_f64();
             if *remaining <= 0.0 {
@@ -2843,6 +2926,16 @@ impl CoolingCore {
             "AirConditioner",
             self.descriptor.id,
         )?;
+        // Transient control state is not checkpointed: a restored unit must
+        // resolve its own current-step schedules and solver dispatch without
+        // retaining a preview, capacity request, load fraction, or parked error
+        // from the replaced run's unfinished step.
+        self.preview_thermostat_mode = None;
+        self.ideal_capacity_w = 0.0;
+        self.ideal_capacity_signal_arrived = false;
+        self.ctrl_load_fraction = 1.0;
+        self.hvac.clear_control_preparation();
+        let _ = self.hvac.take_control_error();
         self.hvac.thermostat_fsm.mode = decoded.mode;
         self.hvac.runtime.duty_cycle = decoded.duty_cycle;
         self.hvac.thermostat_fsm.last_mode_switch_at = decoded.last_mode_switch_at;
@@ -3006,19 +3099,20 @@ impl CoolingCore {
         if !self.use_ideal {
             return None;
         }
-        // The solver's gate reads the thermostat's latched call, never the
-        // step's dispatch mode. The forced-off branches of `update_control`
-        // (a de-energized bus, a DR shed, an explicit Off) return before the
-        // thermostat re-reads, so the mode the solver-feedback phase would
-        // find is Off while the thermostat's call still stands; a control
-        // signal landing at the dispatch (a DR cancel, a setpoint override)
-        // then flips the second control pass back to Cooling, and the step
-        // dispatches a call the solve never saw: the raw duty, unmetered to
-        // the zone's need. Reading the latch keeps the solve running for the
-        // call the dispatch may honor. The idle mode a step publishes never
-        // reaches this read: every control pass re-derives the mode from the
-        // same latch.
-        if self.hvac.thermostat_fsm.mode != ThermostatMode::Cooling {
+        // The solver's gate reads the step's thermostat call, not the mode
+        // the committing pass publishes. `prepare_control` previews the call
+        // this step's commit would land on; when preparation early-exited (a
+        // de-energized bus, a DR shed, an explicit Off, an OAT lockout) the
+        // preview is absent and the thermostat's latched call stands, so a
+        // control signal landing at the dispatch (a DR cancel, a setpoint
+        // override) that flips the second control pass back to Cooling still
+        // keeps the solve running for the call the dispatch may honor. The
+        // idle mode a step publishes never reaches this read: every control
+        // pass re-derives the call from the same preview or latch.
+        let mode = self
+            .preview_thermostat_mode
+            .unwrap_or(self.hvac.thermostat_fsm.mode);
+        if mode != ThermostatMode::Cooling {
             return None;
         }
         let setpoint = self.hvac.effective_setpoints().cooling_c + self.dr_setpoint_offset_c;
@@ -3129,9 +3223,9 @@ mod tests {
 
     use chrono::{Duration as ChronoDuration, FixedOffset, TimeZone};
     use hares_types::{
-        ControlSignal, DRLevel, EnvironmentState, ExecutionStage, GridState, HumidityAccumulator,
-        OperatingMode, PortSlots, ThermalAccumulator, ThermalCategory, WeatherState, ZoneId,
-        ZoneState, telemetry_keys as tk,
+        BoundaryPolicy, ControlSignal, DRLevel, EnvironmentState, ExecutionStage, GridState,
+        HumidityAccumulator, OperatingMode, PortSlots, ScheduleSource, ThermalAccumulator,
+        ThermalCategory, WeatherState, ZoneId, ZoneState, telemetry_keys as tk,
     };
 
     use super::{AirConditioner, CoolingCore, HvacEquipmentType, RoomAC, SpeedControlMode};
@@ -6533,6 +6627,10 @@ mod tests {
 
         let mut eq = AirConditioner::new(cfg.clone());
         eq.init(&cfg, &environment).unwrap();
+        // The preparation pass runs before the control dispatch; the
+        // transient LoadFraction the dispatch applies must survive into the
+        // committing pass.
+        eq.prepare_control(&environment);
         eq.apply_control(&ControlSignal::LoadFraction { fraction: 0.0 })
             .unwrap();
 
@@ -6562,6 +6660,605 @@ mod tests {
         assert!(
             kw_next > 0.0,
             "transient LoadFraction must clear after one step; got {kw_next}"
+        );
+    }
+
+    #[test]
+    fn transient_dispatch_does_not_leak_past_a_failed_step() {
+        let cfg = ac_config();
+        let mut initial = env(30.0, 0.010, 18.0, 35.0);
+        initial.time_res = ChronoDuration::seconds(900);
+        let mut controlled = AirConditioner::new(cfg.clone());
+        let mut reference = AirConditioner::new(cfg.clone());
+        controlled.init(&cfg, &initial).unwrap();
+        reference.init(&cfg, &initial).unwrap();
+
+        let recovering_schedule = || ScheduleSource::TimeWindows {
+            windows: vec![
+                hares_types::TimeWindow::new(hares_types::DayFilter::Any, 0, 1, 24.0),
+                hares_types::TimeWindow::new(hares_types::DayFilter::Any, 2, 3, 24.0),
+            ],
+            default: None,
+            rng_state: None,
+        };
+        controlled.core.hvac.thermostat_fsm.cooling_setpoint_source = Some(recovering_schedule());
+        reference.core.hvac.thermostat_fsm.cooling_setpoint_source = Some(recovering_schedule());
+
+        controlled
+            .apply_control(&ControlSignal::LoadFraction { fraction: 0.0 })
+            .unwrap();
+        controlled
+            .apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: -500.0,
+                degraded: false,
+            })
+            .unwrap();
+        let mut failed_env = initial.clone();
+        failed_env.current_time += ChronoDuration::minutes(1);
+        controlled.prepare_control(&failed_env);
+        assert_eq!(controlled.update_control(&failed_env), OperatingMode::Off);
+        controlled
+            .step(&failed_env, Duration::from_secs(60), &mut cooling_ports())
+            .expect_err("the absent schedule fails this step");
+
+        let mut recovered_env = initial.clone();
+        recovered_env.current_time += ChronoDuration::minutes(2);
+        for eq in [&mut controlled, &mut reference] {
+            eq.prepare_control(&recovered_env);
+            eq.update_control(&recovered_env);
+            eq.step(
+                &recovered_env,
+                Duration::from_secs(60),
+                &mut cooling_ports(),
+            )
+            .unwrap();
+        }
+
+        let reference_kw = reference.telemetry().get(tk::ELECTRIC_KW).unwrap_or(0.0);
+        assert!(reference_kw > 0.0);
+        assert_eq!(
+            controlled.telemetry().get(tk::ELECTRIC_KW).unwrap_or(0.0),
+            reference_kw,
+            "one-step dispatch must not curtail the step after a failure"
+        );
+        assert_eq!(
+            controlled.take_health_counts(),
+            reference.take_health_counts(),
+            "the recovered step must rebuild its solver-arrival state too"
+        );
+    }
+
+    /// The `TwoSpeedTime` wrong-way check compares the current zone
+    /// temperature against the previous step's, never against itself. A unit
+    /// that commits the current temperature before selecting its speed can
+    /// never see the wrong-way signal and stays stuck at low speed.
+    #[test]
+    fn two_speed_time_reads_the_previous_zone_temperature_before_committing() {
+        let cfg = ac_config_with(|typed| {
+            typed.number_of_speeds = 2;
+            typed.stage_capacities_w = Some(vec![4_000.0, 8_000.0]);
+            typed.stage_eirs = Some(vec![0.33, 0.33]);
+            typed.stage_shrs = Some(vec![0.75, 0.75]);
+        });
+        let mut eq = AirConditioner::new(cfg.clone());
+        eq.init(&cfg, &env(30.0, 0.010, 19.0, 35.0)).unwrap();
+        // The two-speed typed config derives `TwoSpeedSetpoint`; the wrong-way
+        // check only runs in `TwoSpeedTime`.
+        eq.core.hvac.config.speed_control_mode = SpeedControlMode::TwoSpeedTime;
+        eq.core.hvac.config.min_time_per_speed_s = 300.0;
+
+        // First step: no previous temperature, so the cycle starts at low speed
+        // and records the step's 30.0 C for the next comparison.
+        let first_env = env(30.0, 0.010, 19.0, 35.0);
+        eq.prepare_control(&first_env);
+        eq.update_control(&first_env);
+        assert_eq!(eq.core.hvac.runtime.last_speed_index, 0);
+        assert_eq!(eq.core.hvac.runtime.prev_zone_temp_c, Some(30.0));
+        eq.core.hvac.runtime.time_at_current_speed_s = eq.core.hvac.config.min_time_per_speed_s;
+
+        // Second step: the zone warms while cooling, the wrong way. The
+        // selector must read the first step's 30.0 C against this step's
+        // 31.0 C, not compare 31.0 C with itself.
+        let second_env = env(31.0, 0.010, 19.0, 35.0);
+        eq.prepare_control(&second_env);
+        eq.update_control(&second_env);
+        assert_eq!(
+            eq.core.hvac.runtime.last_speed_index, 1,
+            "a rising zone during cooling after the dwell must escalate to high speed"
+        );
+        assert_eq!(eq.core.hvac.runtime.prev_zone_temp_c, Some(31.0));
+    }
+
+    /// `prepare_control` publishes the step's previewed thermostat call for the
+    /// solver's pre-dispatch `ideal_target()` without committing any control
+    /// state: no mode, speed stage, dwell timer, zone history, economizer
+    /// damper, or deadband counter moves before the committing pass.
+    #[test]
+    fn prepare_control_previews_the_ideal_target_without_committing_control_state() {
+        let cfg = ac_config_with(|typed| {
+            typed.crankcase_heater_w = Some(0.0);
+            typed.economizer = Some(economizer_config());
+            typed.number_of_speeds = 2;
+            typed.stage_capacities_w = Some(vec![4_000.0, 8_000.0]);
+            typed.stage_eirs = Some(vec![0.33, 0.33]);
+            typed.stage_shrs = Some(vec![0.75, 0.75]);
+            typed.speed_control_mode = Some(SpeedControlMode::TwoSpeedSetpoint);
+        });
+        let mut e = env_with_oa(28.0, 9.0, 0.005);
+        e.time_res = ChronoDuration::seconds(900);
+        let mut eq = AirConditioner::new(cfg.clone());
+        eq.init(&cfg, &e).unwrap();
+        // The hot zone makes init seed the latch as Cooling; pin it to
+        // Deadband so the preview is the only thing driving the ideal target.
+        eq.core.hvac.thermostat_fsm.mode = ThermostatMode::Deadband;
+        // A completed dwell on the low stage makes premature escalation to
+        // the full-load high stage visible as both a stage and timer change.
+        eq.core.hvac.config.min_time_per_speed_s = 300.0;
+        eq.core.hvac.runtime.last_speed_index = 0;
+        eq.core.hvac.runtime.last_speed_frac = 0.72;
+        eq.core.hvac.runtime.time_at_current_speed_s = 300.0;
+        eq.core.hvac.runtime.prev_zone_temp_c = Some(27.0);
+        eq.core.damper_position_fraction = 0.75;
+        eq.core.economizer_oa_flow_m3_s = 0.2;
+        eq.core.economizer_free_cooling_w = 100.0;
+
+        let mode_before = eq.core.hvac.thermostat_fsm.mode;
+        let speed_before = eq.core.hvac.runtime.last_speed_index;
+        let speed_frac_before = eq.core.hvac.runtime.last_speed_frac;
+        let dwell_before = eq.core.hvac.runtime.time_at_current_speed_s;
+        let prev_zone_before = eq.core.hvac.runtime.prev_zone_temp_c;
+        let damper_before = eq.core.damper_position_fraction;
+        let oa_flow_before = eq.core.economizer_oa_flow_m3_s;
+        let credit_before = eq.core.economizer_free_cooling_w;
+
+        eq.prepare_control(&e);
+
+        assert_eq!(
+            eq.core.preview_thermostat_mode,
+            Some(ThermostatMode::Cooling),
+            "preparation must preview the cooling call the commit would land on"
+        );
+        assert!(
+            eq.ideal_target().is_some(),
+            "the solver's ideal target must read the previewed call"
+        );
+        assert_eq!(
+            eq.core.hvac.thermostat_fsm.mode, mode_before,
+            "preparation must not commit the mode"
+        );
+        assert_eq!(
+            eq.core.hvac.runtime.last_speed_index, speed_before,
+            "preparation must not select a speed stage"
+        );
+        assert_eq!(
+            eq.core.hvac.runtime.last_speed_frac, speed_frac_before,
+            "preparation must not change the speed bracket"
+        );
+        assert_eq!(
+            eq.core.hvac.runtime.time_at_current_speed_s, dwell_before,
+            "preparation must not reset the dwell timer"
+        );
+        assert_eq!(
+            eq.core.hvac.runtime.prev_zone_temp_c, prev_zone_before,
+            "preparation must not record the zone temperature"
+        );
+        assert_eq!(
+            eq.core.damper_position_fraction, damper_before,
+            "preparation must not move the economizer damper"
+        );
+        assert_eq!(eq.core.economizer_oa_flow_m3_s, oa_flow_before);
+        assert_eq!(eq.core.economizer_free_cooling_w, credit_before);
+
+        assert_eq!(eq.update_control(&e), OperatingMode::Cooling);
+        assert_eq!(eq.core.hvac.thermostat_fsm.mode, ThermostatMode::Cooling);
+        assert_eq!(
+            eq.core.preview_thermostat_mode, None,
+            "the committing pass must consume the transient preview"
+        );
+    }
+
+    /// The preparation preview shares the committing pass's decision without
+    /// counting the cross-tier collision itself: the pair is counted exactly
+    /// once per step, not once per control pass.
+    #[test]
+    fn prepare_control_then_commit_counts_a_cross_tier_collision_once() {
+        let cfg = ac_config();
+        let mut e = env(28.0, 0.010, 19.0, 35.0);
+        e.time_res = ChronoDuration::seconds(900);
+        let mut eq = AirConditioner::new(cfg.clone());
+        eq.init(&cfg, &e).unwrap();
+        // A schedule pair inside the required deadband: the runtime collision
+        // the init's static check cannot see.
+        eq.core.hvac.thermostat_fsm.schedule_setpoints = Some(crate::hvac::ScheduleSetpoints {
+            heating_c: Some(23.5),
+            cooling_c: Some(24.0),
+            ..Default::default()
+        });
+
+        eq.prepare_control(&e);
+        assert_eq!(
+            eq.core.hvac.thermostat_fsm.cross_tier_deadband_events, 0,
+            "the preparation preview must not count the collision"
+        );
+
+        eq.update_control(&e);
+        assert_eq!(
+            eq.core.hvac.thermostat_fsm.cross_tier_deadband_events, 1,
+            "the committing pass counts the collision exactly once"
+        );
+    }
+
+    /// A forced-off or locked-out preparation pass neither reads the schedule
+    /// nor leaves an earlier preview behind, while the committing pass lands
+    /// off and resolves the shortcut schedule tier once (parking a broken
+    /// source's error for `step()`).
+    #[test]
+    fn prepare_control_early_exits_skip_schedule_reads_and_clear_the_preview() {
+        let normal = env(28.0, 0.010, 19.0, 35.0);
+        let mut outage = normal.clone();
+        outage.grid.main_energized_fraction = 0.0;
+        let mut unavailable = normal.clone();
+        unavailable.unavailable_periods.no_space_cooling = true;
+        let mut oat_lockout = normal.clone();
+        oat_lockout.weather.outdoor_temp_c = -30.0;
+
+        let cases = [
+            ("outage", outage, None),
+            ("unavailable cooling period", unavailable, None),
+            (
+                "load shed",
+                normal.clone(),
+                Some(ControlSignal::DemandResponse {
+                    level: DRLevel::GridEmergency,
+                    duration_s: Some(900.0),
+                }),
+            ),
+            (
+                "forced off",
+                normal.clone(),
+                Some(ControlSignal::ModeOverride {
+                    mode: OperatingMode::Off,
+                }),
+            ),
+            ("OAT lockout", oat_lockout, None),
+        ];
+
+        for (label, mut early_env, signal) in cases {
+            let cfg = ac_config();
+            let mut eq = AirConditioner::new(cfg.clone());
+            eq.init(&cfg, &normal).unwrap();
+            eq.prepare_control(&normal);
+            assert_eq!(
+                eq.core.preview_thermostat_mode,
+                Some(ThermostatMode::Cooling),
+                "{label}: fixture must establish a preview before the early exit"
+            );
+            eq.core.hvac.thermostat_fsm.cooling_setpoint_source = Some(ScheduleSource::Shared {
+                data: std::sync::Arc::from(Vec::<f64>::new()),
+                cursor: 0,
+                boundary: BoundaryPolicy::Error,
+            });
+            early_env.current_time += ChronoDuration::seconds(60);
+            if let Some(signal) = signal {
+                eq.apply_control(&signal).unwrap();
+            }
+
+            eq.prepare_control(&early_env);
+            assert_eq!(
+                eq.core.preview_thermostat_mode, None,
+                "{label}: the early exit must drop the earlier preview"
+            );
+            assert!(
+                !eq.core.hvac.has_control_error(),
+                "{label}: preparation must not read the broken schedule while off"
+            );
+            assert_eq!(
+                eq.update_control(&early_env),
+                OperatingMode::Off,
+                "{label}: the committing pass must remain off"
+            );
+            assert!(
+                eq.core.hvac.has_control_error(),
+                "{label}: the committing shortcut resolves the current schedule tier and parks its read error for step()"
+            );
+        }
+    }
+
+    fn shared_source_cursor(source: &Option<ScheduleSource>) -> usize {
+        match source {
+            Some(ScheduleSource::Shared { cursor, .. }) => *cursor,
+            other => panic!("expected a shared schedule source, got {other:?}"),
+        }
+    }
+
+    /// A dispatch-time forced Off must clear the schedule pair resolved by
+    /// preparation. A direct committing call after the release therefore reads
+    /// the source again instead of treating the old marker as current.
+    #[test]
+    fn dispatch_time_forced_off_clears_prepared_schedule_before_the_next_commit() {
+        let cases = [
+            (
+                "mode override",
+                ControlSignal::ModeOverride {
+                    mode: OperatingMode::Off,
+                },
+                ControlSignal::ModeOverrideRelease,
+            ),
+            (
+                "load shed",
+                ControlSignal::DemandResponse {
+                    level: DRLevel::GridEmergency,
+                    duration_s: Some(900.0),
+                },
+                ControlSignal::DemandResponse {
+                    level: DRLevel::Normal,
+                    duration_s: None,
+                },
+            ),
+        ];
+
+        for (label, force_off, release) in cases {
+            let cfg = ac_config();
+            let e = env(28.0, 0.010, 19.0, 35.0);
+            let mut eq = AirConditioner::new(cfg.clone());
+            eq.init(&cfg, &e).unwrap();
+            eq.core.hvac.thermostat_fsm.cooling_setpoint_source = Some(ScheduleSource::Shared {
+                data: std::sync::Arc::from(vec![24.0, 24.0]),
+                cursor: 0,
+                boundary: BoundaryPolicy::Clamp,
+            });
+            eq.prepare_control(&e);
+            assert_eq!(
+                shared_source_cursor(&eq.core.hvac.thermostat_fsm.cooling_setpoint_source),
+                1,
+                "{label}: fixture must resolve the initial schedule"
+            );
+
+            eq.apply_control(&force_off).unwrap();
+            assert_eq!(eq.update_control(&e), OperatingMode::Off);
+            eq.apply_control(&release).unwrap();
+            assert_eq!(eq.update_control(&e), OperatingMode::Cooling);
+            assert_eq!(
+                shared_source_cursor(&eq.core.hvac.thermostat_fsm.cooling_setpoint_source),
+                2,
+                "{label}: the forced-off commit must not leave a reusable marker"
+            );
+        }
+    }
+
+    /// A schedule read error in preparation fails the committing pass closed:
+    /// it returns Off without re-reading the schedule or moving any control
+    /// state, and `step()` surfaces the parked error.
+    #[test]
+    fn control_error_in_prepare_control_fails_the_commit_closed_and_surfaces_from_step() {
+        let cfg = economizer_ac_config(|_| {});
+        let mut e = env(28.0, 0.010, 19.0, 35.0);
+        e.time_res = ChronoDuration::seconds(900);
+        let mut eq = AirConditioner::new(cfg.clone());
+        eq.init(&cfg, &e).unwrap();
+
+        // Heating resolves but cooling errors: the pair is partial, so
+        // preparation records the error and leaves its marker unset.
+        eq.core.hvac.thermostat_fsm.heating_setpoint_source = Some(ScheduleSource::Shared {
+            data: std::sync::Arc::from(vec![18.0, 18.5]),
+            cursor: 0,
+            boundary: BoundaryPolicy::Clamp,
+        });
+        eq.core.hvac.thermostat_fsm.cooling_setpoint_source = Some(ScheduleSource::Shared {
+            data: std::sync::Arc::from(Vec::<f64>::new()),
+            cursor: 0,
+            boundary: BoundaryPolicy::Error,
+        });
+
+        eq.prepare_control(&e);
+        assert!(
+            eq.core.hvac.has_control_error(),
+            "preparation must park the cooling schedule read failure"
+        );
+        assert_eq!(
+            shared_source_cursor(&eq.core.hvac.thermostat_fsm.heating_setpoint_source),
+            1,
+            "preparation reads the heating source once"
+        );
+
+        let mode_before = eq.core.hvac.thermostat_fsm.mode;
+        let speed_before = eq.core.hvac.runtime.last_speed_index;
+        let dwell_before = eq.core.hvac.runtime.time_at_current_speed_s;
+        eq.core.hvac.runtime.prev_zone_temp_c = Some(27.0);
+        eq.core.damper_position_fraction = 0.75;
+        eq.core.economizer_oa_flow_m3_s = 0.2;
+        eq.core.economizer_free_cooling_w = 100.0;
+
+        assert_eq!(
+            eq.update_control(&e),
+            OperatingMode::Off,
+            "a recorded preparation error must fail the commit closed"
+        );
+        assert_eq!(eq.core.operating_mode, OperatingMode::Off);
+        assert_eq!(eq.core.hvac.runtime.duty_cycle, 0.0);
+        assert_eq!(
+            shared_source_cursor(&eq.core.hvac.thermostat_fsm.heating_setpoint_source),
+            1,
+            "update_control must not re-read the schedule after a failed preparation"
+        );
+        assert_eq!(eq.core.hvac.thermostat_fsm.mode, mode_before);
+        assert_eq!(eq.core.hvac.runtime.last_speed_index, speed_before);
+        assert_eq!(eq.core.hvac.runtime.time_at_current_speed_s, dwell_before);
+        assert_eq!(eq.core.hvac.runtime.prev_zone_temp_c, Some(27.0));
+        assert_eq!(eq.core.damper_position_fraction, 0.75);
+        assert_eq!(eq.core.economizer_oa_flow_m3_s, 0.2);
+        assert_eq!(eq.core.economizer_free_cooling_w, 100.0);
+
+        let err = eq
+            .step(&e, Duration::from_secs(900), &mut cooling_ports())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("schedule source data is empty"),
+            "step must surface the parked schedule error, got: {err}"
+        );
+    }
+
+    /// The explicit cooling wrappers forward `Equipment::prepare_control` to
+    /// their core and route `reset_stochastic_state` through the core so the
+    /// transient preview is dropped across trait dispatch.
+    #[test]
+    fn cooling_wrappers_forward_prepare_control_and_clear_transient_preview() {
+        let cfg = ac_config();
+        let mut e = env(28.0, 0.010, 19.0, 35.0);
+        e.time_res = ChronoDuration::seconds(900);
+        let mut ac = AirConditioner::new(cfg.clone());
+        ac.init(&cfg, &e).unwrap();
+        ac.core.hvac.thermostat_fsm.mode = ThermostatMode::Deadband;
+        Equipment::prepare_control(&mut ac, &e);
+        assert_eq!(
+            ac.core.preview_thermostat_mode,
+            Some(ThermostatMode::Cooling),
+            "AirConditioner must forward prepare_control to its core"
+        );
+        assert!(ac.ideal_target().is_some());
+        Equipment::reset_stochastic_state(&mut ac);
+        assert_eq!(
+            ac.core.preview_thermostat_mode, None,
+            "AirConditioner reset must drop the transient preview"
+        );
+        assert!(
+            ac.ideal_target().is_none(),
+            "reset must fall back to the committed Deadband latch"
+        );
+        Equipment::prepare_control(&mut ac, &e);
+        assert_eq!(
+            ac.core.preview_thermostat_mode,
+            Some(ThermostatMode::Cooling)
+        );
+        ac.init(&cfg, &e).unwrap();
+        assert_eq!(
+            ac.core.preview_thermostat_mode, None,
+            "successful reinitialization must drop the replaced run's preview"
+        );
+
+        let cfg = room_ac_config();
+        let mut rac = RoomAC::new(cfg.clone());
+        rac.init(&cfg, &e).unwrap();
+        rac.core.hvac.thermostat_fsm.mode = ThermostatMode::Deadband;
+        Equipment::prepare_control(&mut rac, &e);
+        assert_eq!(
+            rac.core.preview_thermostat_mode,
+            Some(ThermostatMode::Cooling),
+            "RoomAC must forward prepare_control to its core"
+        );
+        Equipment::reset_stochastic_state(&mut rac);
+        assert_eq!(
+            rac.core.preview_thermostat_mode, None,
+            "RoomAC reset must drop the transient preview"
+        );
+        assert!(rac.ideal_target().is_none());
+    }
+
+    /// A checkpoint round trip clears the transient preparation state: the
+    /// preview is not checkpointed and the restored unit resolves its own
+    /// schedules, so the schema version stays put.
+    #[test]
+    fn checkpoint_round_trip_clears_the_transient_preparation_state() {
+        assert_eq!(
+            <AirConditioner as Equipment>::checkpoint_version(),
+            6,
+            "the transient preview needs no checkpoint version bump"
+        );
+        let cfg = ac_config();
+        let mut e = env(28.0, 0.010, 19.0, 35.0);
+        e.time_res = ChronoDuration::seconds(900);
+        let mut eq = AirConditioner::new(cfg.clone());
+        eq.init(&cfg, &e).unwrap();
+        eq.prepare_control(&e);
+        assert_eq!(
+            eq.core.preview_thermostat_mode,
+            Some(ThermostatMode::Cooling)
+        );
+        let blob = eq.save_state().unwrap();
+
+        let mut restored = AirConditioner::new(cfg.clone());
+        restored.init(&cfg, &e).unwrap();
+        restored.core.hvac.thermostat_fsm.cooling_setpoint_source = Some(ScheduleSource::Shared {
+            data: std::sync::Arc::from(vec![24.0, 24.0]),
+            cursor: 0,
+            boundary: BoundaryPolicy::Clamp,
+        });
+        restored.prepare_control(&e);
+        assert_eq!(
+            restored.core.preview_thermostat_mode,
+            Some(ThermostatMode::Cooling)
+        );
+        assert_eq!(
+            shared_source_cursor(&restored.core.hvac.thermostat_fsm.cooling_setpoint_source),
+            1
+        );
+        restored
+            .core
+            .hvac
+            .record_control_error(hares_types::HaresError::Equipment(
+                "stale preparation error".to_string(),
+            ));
+        restored.load_state(&blob).unwrap();
+        assert_eq!(
+            restored.core.preview_thermostat_mode, None,
+            "a restore must drop the replaced run's transient preview"
+        );
+        assert!(!restored.core.hvac.has_control_error());
+        assert_eq!(
+            restored.update_control(&e),
+            OperatingMode::Cooling,
+            "the restored unit must resume ordinary direct-call control"
+        );
+        assert_eq!(
+            shared_source_cursor(&restored.core.hvac.thermostat_fsm.cooling_setpoint_source),
+            2,
+            "restore must invalidate the replaced run's prepared schedule marker"
+        );
+    }
+
+    #[test]
+    fn checkpoint_restore_drops_unconsumed_transient_dispatch() {
+        let cfg = ac_config();
+        let mut e = env(30.0, 0.010, 18.0, 35.0);
+        e.time_res = ChronoDuration::seconds(900);
+        let mut restored = AirConditioner::new(cfg.clone());
+        restored.init(&cfg, &e).unwrap();
+        let checkpoint = restored.save_state().unwrap();
+
+        // A restore can replace a half-stepped unit after dispatch applied its
+        // transient signal but before the step reached its reset tail.
+        restored
+            .apply_control(&ControlSignal::LoadFraction { fraction: 0.0 })
+            .unwrap();
+        restored
+            .apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: -500.0,
+                degraded: false,
+            })
+            .unwrap();
+        restored.load_state(&checkpoint).unwrap();
+
+        let mut reference = AirConditioner::new(cfg.clone());
+        reference.init(&cfg, &e).unwrap();
+        reference.load_state(&checkpoint).unwrap();
+        for eq in [&mut restored, &mut reference] {
+            eq.prepare_control(&e);
+            eq.update_control(&e);
+            eq.step(&e, Duration::from_secs(900), &mut cooling_ports())
+                .unwrap();
+        }
+
+        let reference_kw = reference.telemetry().get(tk::ELECTRIC_KW).unwrap_or(0.0);
+        assert!(reference_kw > 0.0);
+        assert_eq!(
+            restored.telemetry().get(tk::ELECTRIC_KW).unwrap_or(0.0),
+            reference_kw,
+            "restoring a checkpoint must not retain the replaced run's transient dispatch"
+        );
+        assert_eq!(
+            restored.take_health_counts(),
+            reference.take_health_counts(),
+            "restoring a checkpoint must reset the solver-arrival flag too"
         );
     }
 

@@ -17,15 +17,23 @@
 //! end-to-end tests below drive the assembled dwellings through the
 //! production step pipeline, which validates every successful HVAC step with
 //! `verify_equipment_thermal_consistency`.
+//!
+//! The same module owns the transient control-signal `LoadFraction`: a Step 2
+//! actor or a pre-step `Dwelling::apply_control` scales the equipment for one
+//! step and the next step returns to full load, compared against an
+//! uncontrolled twin and an explicitly released reference.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use chrono::{Duration, TimeZone};
+use hares_control::{DispatchRequest, DispatchTarget, PriorityTier};
+use hares_core::actor::Actor;
 use hares_core::{Dwelling, DwellingConfig, DwellingSettings};
 use hares_input::{
     DefaultsSource, InputSource, SimulationConfig, SiteLocationOverride, WeatherInput,
 };
-use hares_types::{CoreOutput, HaresError};
+use hares_types::{ControlSignal, CoreOutput, EnvironmentState, HaresError, TelemetryField};
 
 #[path = "../../../tests/support/denver_offset.rs"]
 mod denver_offset;
@@ -162,6 +170,50 @@ fn electric_w(dwelling: &Dwelling, name: &str) -> f64 {
         .net_consumption_w()
 }
 
+/// A deterministic Step 2 actor that dispatches a transient `LoadFraction`
+/// to `ASHP Heater` on exactly one step, through the same
+/// `ControlSignal`/`DispatchRequest` boundary a demand-response actor uses.
+struct EmitLoadFractionActor {
+    name: String,
+    step: u64,
+    idx: u64,
+    fraction: f64,
+}
+
+impl EmitLoadFractionActor {
+    fn new(name: &str, step: u64, fraction: f64) -> Self {
+        Self {
+            name: name.to_string(),
+            step,
+            idx: 0,
+            fraction,
+        }
+    }
+}
+
+impl Actor for EmitLoadFractionActor {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn output_variables(&self) -> &[TelemetryField] {
+        &[]
+    }
+
+    fn decide(&mut self, _env: &EnvironmentState, out: &mut Vec<DispatchRequest>) {
+        if self.idx == self.step {
+            out.push(DispatchRequest {
+                target: DispatchTarget::ByName(Arc::from("ASHP Heater")),
+                signal: ControlSignal::LoadFraction {
+                    fraction: self.fraction,
+                },
+                priority: PriorityTier::UserOverride,
+            });
+        }
+        self.idx += 1;
+    }
+}
+
 /// Assert that `partial` is `fraction` of `full` on an extensive served
 /// surface, both read from the same step of two dwellings that started from
 /// the same state. `full` must be non-zero so a surface that never ran fails
@@ -174,7 +226,7 @@ fn assert_scales_by(partial: f64, full: f64, fraction: f64, surface: &str) {
     let ratio = partial / full;
     assert!(
         (ratio - fraction).abs() < 1e-9,
-        "the {fraction} space_fraction must scale '{surface}': \
+        "the {fraction} load fraction must scale '{surface}': \
          full={full}, partial={partial}, ratio={ratio}"
     );
 }
@@ -444,6 +496,266 @@ fn partial_fraction_heat_pump_heating_conserves_served_heat() {
         full_thermal / full_electric,
         partial_flows.flows.thermal_output_w.unwrap() / electric_w(&partial, "ASHP Heater"),
         "heat",
+    );
+}
+
+/// The multi-system HPXML document with the air-source heater raised to serve
+/// the full heating load and its backup element disabled, so a transient
+/// `LoadFraction` scales the served heat and the metered electricity exactly.
+fn compressor_only_ashp_overrides() -> Option<serde_json::Value> {
+    Some(serde_json::json!({
+        "ASHP Heater": {
+            "fraction_heating_load_served": 1.0,
+            "backup_capacity_w": 0.0,
+        }
+    }))
+}
+
+/// A Step 2 actor's transient `LoadFraction` reaches the assembled air-source
+/// heat pump on the step it is dispatched, and the next step automatically
+/// returns to full load without a second signal.
+///
+/// `LoadFraction` scales the compressor and fan, so the ASHP's backup element
+/// is disabled to make the served heat and the metered electricity scale
+/// exactly. The controlled dwelling and its twin start from the same state, so
+/// the first-step output ratio is the dispatched fraction. At the second step
+/// the controlled dwelling receives no new signal: its output matches a
+/// reference dwelling that was explicitly released to full load on the same
+/// step, proving the transient reset rather than a sticky signal. Both the
+/// controlled and reference dwellings carry the first step's curtailed state,
+/// so the comparison is not confounded by the colder zone the first step left.
+#[test]
+fn actor_load_fraction_scales_the_assembled_heat_pump_and_recovers_next_step() {
+    let hpxml = fixture("base-hvac-multiple.xml");
+
+    let mut controlled = Dwelling::from_config(config(
+        &hpxml,
+        1,
+        15,
+        10,
+        2,
+        compressor_only_ashp_overrides(),
+    ))
+    .expect("the controlled dwelling builds");
+    let mut released = Dwelling::from_config(config(
+        &hpxml,
+        1,
+        15,
+        10,
+        2,
+        compressor_only_ashp_overrides(),
+    ))
+    .expect("the released dwelling builds");
+    let mut twin = Dwelling::from_config(config(
+        &hpxml,
+        1,
+        15,
+        10,
+        2,
+        compressor_only_ashp_overrides(),
+    ))
+    .expect("the twin dwelling builds");
+    controlled
+        .add_actor(Box::new(EmitLoadFractionActor::new(
+            "load_fraction_curtail",
+            0,
+            0.5,
+        )))
+        .expect("the curtailing actor registers");
+    released
+        .add_actor(Box::new(EmitLoadFractionActor::new(
+            "load_fraction_curtail",
+            0,
+            0.5,
+        )))
+        .expect("the reference actor registers");
+    // The reference is explicitly released to full load on step 1, the
+    // automatic reset the controlled dwelling must reproduce without a signal.
+    released
+        .add_actor(Box::new(EmitLoadFractionActor::new(
+            "load_fraction_release",
+            1,
+            1.0,
+        )))
+        .expect("the release actor registers");
+
+    controlled.step().expect("the controlled dwelling steps");
+    released.step().expect("the released dwelling steps");
+    twin.step().expect("the twin dwelling steps");
+
+    let twin_thermal = thermal_output_w(&twin, "ASHP Heater");
+    let twin_electric = electric_w(&twin, "ASHP Heater");
+    assert!(
+        twin_thermal > 0.0 && twin_electric > 0.0,
+        "the twin heat pump must run in the January window"
+    );
+    assert_scales_by(
+        thermal_output_w(&controlled, "ASHP Heater"),
+        twin_thermal,
+        0.5,
+        "heat-pump thermal output",
+    );
+    assert_scales_by(
+        electric_w(&controlled, "ASHP Heater"),
+        twin_electric,
+        0.5,
+        "heat-pump metered electricity",
+    );
+
+    controlled
+        .step()
+        .expect("the controlled dwelling steps without a second signal");
+    released.step().expect("the released dwelling steps");
+    twin.step().expect("the twin dwelling steps");
+
+    let controlled_thermal = thermal_output_w(&controlled, "ASHP Heater");
+    let released_thermal = thermal_output_w(&released, "ASHP Heater");
+    assert!(
+        released_thermal > 0.0,
+        "the explicitly released reference heat pump must run on the recovery step"
+    );
+    assert!(
+        (controlled_thermal - released_thermal).abs() <= 1e-9_f64.max(released_thermal * 1e-9),
+        "the next step must recover to full load without a second signal: \
+         controlled={controlled_thermal}, explicitly released={released_thermal}"
+    );
+    let controlled_electric = electric_w(&controlled, "ASHP Heater");
+    let released_electric = electric_w(&released, "ASHP Heater");
+    assert!(
+        (controlled_electric - released_electric).abs() <= 1e-9_f64.max(released_electric * 1e-9),
+        "the next step's metered electricity must recover without a second signal: \
+         controlled={controlled_electric}, explicitly released={released_electric}"
+    );
+}
+
+/// A `LoadFraction(0.0)` dispatched by a Step 2 actor holds the assembled heat
+/// pump off for that step and the next step runs again without a second signal:
+/// the zero fraction is transient, not a latch.
+#[test]
+fn actor_zero_load_fraction_holds_the_heat_pump_off_for_one_step() {
+    let hpxml = fixture("base-hvac-multiple.xml");
+
+    let mut controlled = Dwelling::from_config(config(
+        &hpxml,
+        1,
+        15,
+        10,
+        2,
+        compressor_only_ashp_overrides(),
+    ))
+    .expect("the controlled dwelling builds");
+    let mut released = Dwelling::from_config(config(
+        &hpxml,
+        1,
+        15,
+        10,
+        2,
+        compressor_only_ashp_overrides(),
+    ))
+    .expect("the released dwelling builds");
+    let mut twin = Dwelling::from_config(config(
+        &hpxml,
+        1,
+        15,
+        10,
+        2,
+        compressor_only_ashp_overrides(),
+    ))
+    .expect("the twin dwelling builds");
+    controlled
+        .add_actor(Box::new(EmitLoadFractionActor::new(
+            "load_fraction_curtail",
+            0,
+            0.0,
+        )))
+        .expect("the curtailing actor registers");
+    released
+        .add_actor(Box::new(EmitLoadFractionActor::new(
+            "load_fraction_curtail",
+            0,
+            0.0,
+        )))
+        .expect("the reference actor registers");
+    released
+        .add_actor(Box::new(EmitLoadFractionActor::new(
+            "load_fraction_release",
+            1,
+            1.0,
+        )))
+        .expect("the release actor registers");
+
+    controlled.step().expect("the controlled dwelling steps");
+    released.step().expect("the released dwelling steps");
+    twin.step().expect("the twin dwelling steps");
+    assert!(
+        thermal_output_w(&twin, "ASHP Heater") > 0.0,
+        "the twin heat pump must run in the January window"
+    );
+    assert_eq!(
+        thermal_output_w(&controlled, "ASHP Heater"),
+        0.0,
+        "a zero load fraction must hold the compressor-only heat pump off"
+    );
+    assert_eq!(
+        electric_w(&controlled, "ASHP Heater"),
+        0.0,
+        "a zero load fraction must hold the compressor-only heat pump's draw off"
+    );
+
+    controlled.step().expect("the controlled dwelling steps");
+    released.step().expect("the released dwelling steps");
+    let controlled_thermal = thermal_output_w(&controlled, "ASHP Heater");
+    let released_thermal = thermal_output_w(&released, "ASHP Heater");
+    assert!(
+        controlled_thermal > 0.0,
+        "the next step must run the heat pump again without a second signal"
+    );
+    assert!(
+        (controlled_thermal - released_thermal).abs() <= 1e-9_f64.max(released_thermal * 1e-9),
+        "the next step must recover to full load without a second signal: \
+         controlled={controlled_thermal}, explicitly released={released_thermal}"
+    );
+}
+
+/// A `LoadFraction` queued on the dwelling before the step (the external-input
+/// channel, not an actor) reaches the assembled heat pump the same way.
+#[test]
+fn pre_step_load_fraction_scales_the_assembled_heat_pump() {
+    let hpxml = fixture("base-hvac-multiple.xml");
+
+    let mut controlled = Dwelling::from_config(config(
+        &hpxml,
+        1,
+        15,
+        10,
+        1,
+        compressor_only_ashp_overrides(),
+    ))
+    .expect("the controlled dwelling builds");
+    let mut twin = Dwelling::from_config(config(
+        &hpxml,
+        1,
+        15,
+        10,
+        1,
+        compressor_only_ashp_overrides(),
+    ))
+    .expect("the twin dwelling builds");
+    controlled.apply_control("ASHP Heater", ControlSignal::LoadFraction { fraction: 0.5 });
+
+    controlled.step().expect("the controlled dwelling steps");
+    twin.step().expect("the twin dwelling steps");
+
+    let twin_thermal = thermal_output_w(&twin, "ASHP Heater");
+    assert!(
+        twin_thermal > 0.0,
+        "the twin heat pump must run in the January window"
+    );
+    assert_scales_by(
+        thermal_output_w(&controlled, "ASHP Heater"),
+        twin_thermal,
+        0.5,
+        "pre-step heat-pump thermal output",
     );
 }
 

@@ -218,6 +218,7 @@ classDiagram
         +descriptor() &EquipmentDescriptor
         +ports() &[PortDeclaration]
         +init(config, env) Result
+        +prepare_control(env)
         +update_control(env) OperatingMode
         +step(env, dt, ports) Result
         +telemetry() &Telemetry
@@ -337,9 +338,19 @@ sequenceDiagram
     Env->>EqI: EnvironmentState (immutable)
     deactivate Env
 
+    Note over EqT: Step 1c: Thermal Control Preparation
+    loop each Thermal equipment
+        EqT->>EqT: prepare_control(env)
+    end
+
     Ctrl->>EqI: dispatch queued ControlSignals
     Ctrl->>EqE: dispatch queued ControlSignals
     Ctrl->>EqT: dispatch queued ControlSignals
+
+    Note over EqT: Step 2a: Thermal Control Commit
+    loop each Thermal equipment
+        EqT->>EqT: update_control(env)
+    end
 
     Note over Ports: Phase 2b: Occupancy Gains
     Ports->>Ports: accumulate occupant sensible + latent heat
@@ -352,7 +363,6 @@ sequenceDiagram
 
     Note over EqT,Ports: Phase 3b: Thermal Equipment
     loop each Thermal equipment
-        EqT->>EqT: update_control(env)
         EqT->>Ports: step(env, dt, ports) → accumulate contributions
     end
 
@@ -378,7 +388,7 @@ sequenceDiagram
 1. **Environment Update** -- `EnvironmentManager` reads weather/schedule at current offset, computes solar position via Perez model, derives psychrometric state, produces fresh `EnvironmentState`
 2. **Control Dispatch** -- Dequeues `DispatchRequest` items, routes by name or end-use, calls `apply_control()` with capability gating
 3. **Occupancy Gains** -- Accumulates occupant-driven sensible and latent heat into `PortSlots` thermal accumulators before equipment runs
-4. **Equipment Execution** -- Stage-ordered: Independent, then Electrical, then Thermal. Each calls `update_control()` then `step()`, writing contributions to `PortSlots`
+4. **Equipment Execution** -- Stage-ordered: Independent, then Electrical, then Thermal. Thermal equipment runs `prepare_control()` in Step 1c before actor dispatch and solver feedback, then `update_control()` in Step 2a after dispatch, leaving only `step()` in Phase 3b; HVAC implementations override `prepare_control()` to be non-committing (and new HVAC families must do the same), while non-HVAC and custom thermal equipment inherit the committing default that delegates to `update_control()`. Each equipment's `step()` writes contributions to `PortSlots`
 5. **Envelope Resolution** -- Domain solvers read port accumulations, solve physics, return `DomainUpdate` with new zone temperatures, humidity, power state. Zone states are then updated via `apply_thermal_update_to_zones()` and `apply_humidity_update_to_zones()` as separate operations
 6. **Output Recording** -- `StreamingRecorder` buffers rows into Arrow `RecordBatch`, flushes to Parquet/CSV at configurable chunk sizes
 

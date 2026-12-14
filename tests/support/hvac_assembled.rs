@@ -191,11 +191,48 @@ pub fn build(hpxml: &str, outdoor_c: f64) -> (tempfile::TempDir, Dwelling) {
     build_with_defaults(hpxml, outdoor_c, DefaultsOverrides::new())
 }
 
+/// [`build`] with dwelling-level equipment overrides, for a case that must
+/// configure a control parameter the HPXML document cannot state.
+pub fn build_with_overrides(
+    hpxml: &str,
+    outdoor_c: f64,
+    overrides: serde_json::Value,
+) -> (tempfile::TempDir, Dwelling) {
+    build_with_overrides_at(hpxml, outdoor_c, overrides, Duration::minutes(15))
+}
+
+/// [`build_with_overrides`] at an explicit step, for a case whose control
+/// mode depends on the timestep (a fine step keeps a staged unit out of the
+/// coarse-timestep auto-ideal path).
+pub fn build_with_overrides_at(
+    hpxml: &str,
+    outdoor_c: f64,
+    overrides: serde_json::Value,
+    time_res: Duration,
+) -> (tempfile::TempDir, Dwelling) {
+    let (dir, config) = dwelling_config(
+        hpxml,
+        outdoor_c,
+        DefaultsOverrides::new(),
+        Some(overrides),
+        time_res,
+    )
+    .expect("the config builds");
+    let dwelling = Dwelling::from_config(config).expect("the dwelling builds");
+    (dir, dwelling)
+}
+
 /// [`build`]'s fallible form, for the cases whose HPXML must fail the
 /// build before any step runs.
 pub fn build_error(hpxml: &str, outdoor_c: f64) -> hares_types::HaresError {
-    let (_dir, config) =
-        dwelling_config(hpxml, outdoor_c, DefaultsOverrides::new()).expect("the config builds");
+    let (_dir, config) = dwelling_config(
+        hpxml,
+        outdoor_c,
+        DefaultsOverrides::new(),
+        None,
+        Duration::minutes(15),
+    )
+    .expect("the config builds");
     match Dwelling::from_config(config) {
         Ok(_) => panic!("the dwelling build must fail"),
         Err(error) => error,
@@ -209,8 +246,14 @@ pub fn build_with_defaults(
     outdoor_c: f64,
     defaults_files: DefaultsOverrides,
 ) -> (tempfile::TempDir, Dwelling) {
-    let (dir, config) =
-        dwelling_config(hpxml, outdoor_c, defaults_files).expect("the config builds");
+    let (dir, config) = dwelling_config(
+        hpxml,
+        outdoor_c,
+        defaults_files,
+        None,
+        Duration::minutes(15),
+    )
+    .expect("the config builds");
     let dwelling = Dwelling::from_config(config).expect("the dwelling builds");
     (dir, dwelling)
 }
@@ -221,6 +264,8 @@ fn dwelling_config(
     hpxml: &str,
     outdoor_c: f64,
     defaults_files: DefaultsOverrides,
+    overrides: Option<serde_json::Value>,
+    time_res: Duration,
 ) -> Result<(tempfile::TempDir, DwellingConfig), hares_types::HaresError> {
     let dir = tempfile::tempdir().map_err(|err| hares_types::HaresError::Io(err.to_string()))?;
     let hpxml_path = write_file(dir.path(), "home.xml", hpxml);
@@ -244,7 +289,7 @@ fn dwelling_config(
                 schedule_diversity: Default::default(),
                 start_time: start,
                 duration: Duration::hours(24),
-                time_res: Duration::minutes(15),
+                time_res,
                 reports: Vec::new(),
                 diagnostics: false,
                 metrics: false,
@@ -260,7 +305,7 @@ fn dwelling_config(
                 warmup: hares_input::Warmup::Disabled,
                 strict_envelope_lut: false,
             },
-            None,
+            overrides,
             42,
             None,
         ),

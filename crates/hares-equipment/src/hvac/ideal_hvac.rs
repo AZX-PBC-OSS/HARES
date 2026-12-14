@@ -113,13 +113,13 @@ pub struct IdealHvac {
     use_ideal_cached: bool,
     load_fraction: f64,
     last_sim_time: Option<DateTime<FixedOffset>>,
-    /// Cached ideal target (zone, °C) computed in update_control() for
+    /// Cached ideal target (zone, °C) computed by the control passes for
     /// ideal_target(). Derived from zone temp vs effective setpoints
     /// independently of the FSM hysteresis, so Deadband does not block
     /// solver back-calculation in ideal capacity mode.
     cached_ideal_target: Option<(ZoneId, f64)>,
-    /// An error `update_control()` met and cannot return (the equipment's
-    /// zone missing from the environment); the next step returns it.
+    /// A control-pass error that cannot be returned directly (a schedule
+    /// source failure or the equipment's zone missing); the next step returns it.
     control_error: Option<HaresError>,
     /// Cooling sensible heat ratio (fraction of capacity that is sensible).
     /// Used to split ideal cooling capacity into sensible and latent components.
@@ -402,6 +402,39 @@ impl IdealHvac {
 
         Ok(mode)
     }
+
+    /// The ideal solver target for a zone temperature: whichever comfort
+    /// bound the temperature sits beyond, the heating bound inside a
+    /// non-degenerate band, or `None` when not in ideal-capacity mode.
+    ///
+    /// A zone strictly inside a non-degenerate band targets the heating
+    /// bound: the solve's capacity to land there is positive exactly when the
+    /// uncontrolled step would cross the bound, and negative when the zone
+    /// would stay above it, where the band's freedom to float is the case's
+    /// own subject (EnergyPlus ideal-load semantics). Gating on the pre-step
+    /// temperature being strictly beyond the bound instead leaves a delivered
+    /// step with no target, and the zone air node then collapses onto the
+    /// surface cluster in a two-step limit cycle.
+    ///
+    /// Pure: reads the resolved setpoints and mutates nothing, so the
+    /// pre-dispatch preparation pass and the committing pass derive the same
+    /// target.
+    fn compute_ideal_target(&self, zone_temp_c: f64) -> Option<(ZoneId, f64)> {
+        if !self.use_ideal_cached {
+            return None;
+        }
+        let zone = self.zone_id?;
+        let setpoints = self.thermostat_fsm.effective_setpoints();
+        if zone_temp_c <= setpoints.heating_c {
+            Some((zone, setpoints.heating_c))
+        } else if zone_temp_c >= setpoints.cooling_c {
+            Some((zone, setpoints.cooling_c))
+        } else if setpoints.heating_c < setpoints.cooling_c {
+            Some((zone, setpoints.heating_c))
+        } else {
+            None
+        }
+    }
 }
 
 impl Equipment for IdealHvac {
@@ -638,6 +671,7 @@ impl Equipment for IdealHvac {
                 self.route_end_use_by_mode(ThermostatMode::Heating);
             }
         }
+        self.thermostat_fsm.clear_control_preparation();
         self.zip = crate::config::resolve_reactive_zip(config)?;
         self.zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.zip.pf);
         self.telemetry = ideal_hvac_default_telemetry();
@@ -647,7 +681,63 @@ impl Equipment for IdealHvac {
         Ok(())
     }
 
+    /// Preparation half of the single-commit control split: caches the
+    /// current-step ideal-capacity mode, the simulation instant
+    /// `apply_signal` timestamps a forced-off mode transition with, the
+    /// dynamic end-use label, and the solver's ideal target, without
+    /// committing the thermostat mode, `current_target_c`, or
+    /// `ideal_capacity_w`.
+    ///
+    /// The committing pass ([`Self::update_control`]) runs after actor
+    /// dispatch; this pass runs before it. An outage, an unavailable period,
+    /// or a schedule read failure leaves the solver target cleared so no
+    /// capacity is delivered from stale state.
+    fn prepare_control(&mut self, env: &EnvironmentState) {
+        self.use_ideal_cached = self.use_ideal_capacity(env);
+        self.last_sim_time = Some(env.current_time);
+
+        let flags = env.unavailable_periods;
+        let period_off = flags.zeroes_space_heating() || flags.zeroes_space_cooling();
+        if !env.grid.bus_energized(self.electrical_bus_id()) || period_off {
+            self.cached_ideal_target = None;
+            return;
+        }
+
+        // A zone the environment does not carry sets no target; the
+        // committing pass reads the same zone and fails with the reason.
+        let Some(zone_temp) = self
+            .zone_id
+            .and_then(|zone| lookup_zone_temp(env, zone).ok())
+        else {
+            self.cached_ideal_target = None;
+            return;
+        };
+
+        match self.thermostat_fsm.preview_mode_at(env, zone_temp) {
+            Ok(preview_mode) => {
+                self.route_end_use_by_mode(preview_mode);
+                self.cached_ideal_target = self.compute_ideal_target(zone_temp);
+            }
+            Err(err) => {
+                self.control_error = Some(HaresError::Equipment(format!(
+                    "{}: {err}",
+                    self.descriptor.name
+                )));
+                self.cached_ideal_target = None;
+            }
+        }
+    }
+
     fn update_control(&mut self, env: &EnvironmentState) -> OperatingMode {
+        // A failed preparation pass fails this control pass closed: the error
+        // stays parked for `step()` to take, and no schedule, FSM, or target
+        // state moves.
+        if self.control_error.is_some() {
+            self.thermostat_fsm.clear_control_preparation();
+            self.cached_ideal_target = None;
+            return OperatingMode::Off;
+        }
+
         self.use_ideal_cached = self.use_ideal_capacity(env);
         self.last_sim_time = Some(env.current_time);
 
@@ -670,7 +760,10 @@ impl Equipment for IdealHvac {
                      forced to 0 with the setpoints unchanged"
                 );
             }
-            if let Err(err) = self.thermostat_fsm.resolve_profile_setpoints(env) {
+            if let Err(err) = self
+                .thermostat_fsm
+                .consume_or_resolve_profile_setpoints(env)
+            {
                 self.control_error = Some(err);
             }
             self.cached_ideal_target = None;
@@ -685,6 +778,9 @@ impl Equipment for IdealHvac {
         let mode = match self.update_mode(env) {
             Ok(mode) => mode,
             Err(err) => {
+                // A failed commit must not leave preparation for a direct
+                // retry at the same instant to mistake for a fresh resolution.
+                self.thermostat_fsm.clear_control_preparation();
                 self.control_error = Some(err);
                 self.cached_ideal_target = None;
                 return OperatingMode::Off;
@@ -692,48 +788,14 @@ impl Equipment for IdealHvac {
         };
         self.route_end_use_by_mode(mode);
 
-        // Compute the ideal solver target independently of FSM hysteresis.
-        // The FSM deadband is correct for physical equipment cycling; in
-        // ideal capacity mode the solver needs whichever comfort setpoint
-        // bounds the zone temperature:
-        //
-        // - at or below heating_c: the heating bound (the hold/fill);
-        // - at or above cooling_c: the cooling bound (the hold/shave);
-        // - strictly inside a non-degenerate band: the heating bound, with
-        //   the delivery's sign filter deciding; the solve's capacity to
-        //   land at the heating bound is positive exactly when the
-        //   uncontrolled step would cross the bound (E+'s ideal-load
-        //   semantics: the load required to maintain the setpoint), and
-        //   negative exactly when the zone would stay above it, where the
-        //   band's freedom to float is the case's own subject. Gating the
-        //   target on the PRE-step temperature being strictly beyond the
-        //   bound instead leaves a delivered step (which lands the zone
-        //   exactly on, or a solve-mismatch hair above, the bound) with no
-        //   target, and the light zone air node then collapses onto the
-        //   surface cluster within the hour: the two-step limit cycle the
-        //   BESTEST cases ran as a 20-to-13 C sawtooth with heating
-        //   delivered on every other hour.
-        //
-        // A zone the environment does not carry sets no target; `step`
-        // reads the same zone and fails with the reason.
-        let setpoints = self.thermostat_fsm.effective_setpoints();
+        // The solver target, recomputed from the committing pass's zone read
+        // through the same pure helper the preparation pass used. A zone the
+        // environment does not carry sets no target; `step` reads the same
+        // zone and fails with the reason.
         let zone_temp = self
             .zone_id
-            .and_then(|zone| Some((zone, lookup_zone_temp(env, zone).ok()?)));
-        self.cached_ideal_target = match zone_temp {
-            Some((zone, temp_c)) if self.use_ideal_cached => {
-                if temp_c <= setpoints.heating_c {
-                    Some((zone, setpoints.heating_c))
-                } else if temp_c >= setpoints.cooling_c {
-                    Some((zone, setpoints.cooling_c))
-                } else if setpoints.heating_c < setpoints.cooling_c {
-                    Some((zone, setpoints.heating_c))
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        };
+            .and_then(|zone| lookup_zone_temp(env, zone).ok());
+        self.cached_ideal_target = zone_temp.and_then(|temp_c| self.compute_ideal_target(temp_c));
 
         // When the ideal target is None (zone within comfort band), clear any
         // stale ideal capacity from the previous step so step() doesn't deliver
@@ -1200,6 +1262,14 @@ impl Equipment for IdealHvac {
         self.thermostat_fsm.mode_start_at = decoded.mode_start_at;
         self.load_fraction = decoded.load_fraction;
         self.last_sim_time = decoded.last_sim_time;
+        // Transient control state is not checkpointed: a restored unit must
+        // resolve its own current-step schedules without retaining a preview,
+        // degraded-capacity flag, or parked error from the replaced run's
+        // unfinished step.
+        self.thermostat_fsm.clear_control_preparation();
+        self.cached_ideal_target = None;
+        self.ideal_capacity_degraded = false;
+        let _ = self.control_error.take();
         self.thermostat_fsm
             .restore_hysteresis(decoded.thermostat_hysteresis_c)?;
         // Rebuild the restore-instant output from the persisted values —
@@ -1435,8 +1505,9 @@ mod tests {
     use chrono::{Duration as ChronoDuration, FixedOffset, TimeZone};
     use hares_types::{
         BoundaryPolicy, ControlCapabilities, ControlSignal, DomainUpdate, ElectricPower, EndUse,
-        EnvironmentState, GridState, HumidityAccumulator, PortSlots, SCHEDULE_DOMAIN_ID,
-        ScheduleSource, SurfaceIrradiance, ThermalAccumulator, WeatherState, ZoneId, ZoneState,
+        EnvironmentState, GridState, HumidityAccumulator, OperatingMode, PortSlots,
+        SCHEDULE_DOMAIN_ID, ScheduleSource, SurfaceIrradiance, ThermalAccumulator, WeatherState,
+        ZoneId, ZoneState,
     };
 
     use super::super::thermostat::ThermostatMode;
@@ -4647,5 +4718,320 @@ mod tests {
                 "{label}: {err}"
             );
         }
+    }
+
+    /// A shared schedule source's cursor: the position a resolved read left
+    /// it at, observed behaviourally rather than through the source's
+    /// internals.
+    fn shared_source_cursor(source: &Option<ScheduleSource>) -> usize {
+        match source {
+            Some(ScheduleSource::Shared { cursor, .. }) => *cursor,
+            other => panic!("expected a shared schedule source, got {other:?}"),
+        }
+    }
+
+    /// Preparation publishes the solver's pre-dispatch state (the cached
+    /// ideal target, the simulation instant, and the dynamic end-use label)
+    /// without committing the thermostat mode, the active target, the
+    /// delivered capacity, or the cross-tier collision count: the committing
+    /// pass owns those.
+    #[test]
+    fn prepare_control_populates_the_solver_state_without_committing_control_state() {
+        let cfg = ideal_config("IH", 20.0, 24.0);
+        let mut eq = IdealHvac::new(cfg.clone());
+        let cold = env(18.0, 60, 0);
+        eq.init(&cfg, &cold).unwrap();
+        // The committed pre-step state preparation must leave in place: a
+        // deadband latch with a prior solver dispatch's delivered capacity.
+        eq.thermostat_fsm.mode = ThermostatMode::Deadband;
+        eq.current_target_c = 20.0;
+        eq.ideal_capacity_w = 5_000.0;
+        let mode_before = eq.thermostat_fsm.mode;
+        let target_before = eq.current_target_c;
+
+        let hot = env(28.0, 60, 60);
+        eq.prepare_control(&hot);
+
+        assert_eq!(
+            eq.last_sim_time,
+            Some(hot.current_time),
+            "preparation stamps the current simulation instant"
+        );
+        assert_eq!(
+            eq.cached_ideal_target,
+            Some((ZoneId(1), 24.0)),
+            "preparation caches the cooling-bound target the hot zone calls for"
+        );
+        assert_eq!(
+            eq.descriptor().end_use,
+            EndUse::HVAC_COOLING,
+            "preparation routes the dynamic end use by the previewed mode"
+        );
+        assert_eq!(
+            eq.thermostat_fsm.mode, mode_before,
+            "preparation must not commit the thermostat mode"
+        );
+        assert_eq!(
+            eq.current_target_c, target_before,
+            "preparation must not commit the active target"
+        );
+        assert_eq!(
+            eq.ideal_capacity_w, 5_000.0,
+            "preparation must not clear the delivered capacity"
+        );
+        assert_eq!(
+            eq.thermostat_fsm.cross_tier_deadband_events, 0,
+            "preparation must not count the cross-tier collision"
+        );
+    }
+
+    /// A `ModeOverride::Off` applied between preparation and the committing
+    /// pass stamps the forced-off transition with the current simulation
+    /// instant preparation cached, not the previous step's.
+    #[test]
+    fn interleaved_mode_override_off_uses_the_preparation_timestamp() {
+        let cfg = ideal_config("IH", 20.0, 24.0);
+        let mut eq = IdealHvac::new(cfg.clone());
+        let env0 = env(18.0, 60, 0);
+        eq.init(&cfg, &env0).unwrap();
+        eq.prepare_control(&env0);
+        assert_eq!(
+            eq.update_control(&env0),
+            hares_types::OperatingMode::Heating
+        );
+
+        let env1 = env(18.0, 60, 60);
+        eq.prepare_control(&env1);
+        assert_eq!(eq.last_sim_time, Some(env1.current_time));
+
+        eq.apply_control(&ControlSignal::ModeOverride {
+            mode: hares_types::OperatingMode::Off,
+        })
+        .unwrap();
+        assert_eq!(
+            eq.thermostat_fsm.last_mode_switch_at,
+            Some(env1.current_time),
+            "the override's forced-off transition must stamp the preparation instant"
+        );
+    }
+
+    /// A schedule read error in preparation fails the committing pass closed:
+    /// it returns Off without re-reading the schedule or moving the FSM, and
+    /// `step()` surfaces the parked error.
+    #[test]
+    fn schedule_error_in_prepare_control_fails_the_commit_closed_and_surfaces_from_step() {
+        let cfg = ideal_config("IH", 20.0, 24.0);
+        let e = env(18.0, 60, 0);
+        let mut eq = IdealHvac::new(cfg.clone());
+        eq.init(&cfg, &e).unwrap();
+        // Heating resolves but cooling errors: the pair is partial, so
+        // preparation records the error and leaves its marker unset.
+        eq.thermostat_fsm.heating_setpoint_source = Some(ScheduleSource::Shared {
+            data: std::sync::Arc::from(vec![20.0, 20.5]),
+            cursor: 0,
+            boundary: BoundaryPolicy::Clamp,
+        });
+        eq.thermostat_fsm.cooling_setpoint_source = Some(ScheduleSource::Shared {
+            data: std::sync::Arc::from(Vec::<f64>::new()),
+            cursor: 0,
+            boundary: BoundaryPolicy::Error,
+        });
+
+        eq.prepare_control(&e);
+        assert!(
+            eq.control_error.is_some(),
+            "preparation must park the cooling schedule read failure"
+        );
+        assert_eq!(
+            shared_source_cursor(&eq.thermostat_fsm.heating_setpoint_source),
+            1,
+            "preparation reads the heating source once"
+        );
+        let mode_before = eq.thermostat_fsm.mode;
+        let target_before = eq.current_target_c;
+
+        assert_eq!(
+            eq.update_control(&e),
+            hares_types::OperatingMode::Off,
+            "a recorded preparation error must fail the commit closed"
+        );
+        assert_eq!(eq.cached_ideal_target, None);
+        assert_eq!(
+            shared_source_cursor(&eq.thermostat_fsm.heating_setpoint_source),
+            1,
+            "update_control must not re-read the schedule after a failed preparation"
+        );
+        assert_eq!(eq.thermostat_fsm.mode, mode_before);
+        assert_eq!(eq.current_target_c, target_before);
+
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        let err = eq
+            .step(&e, Duration::from_secs(60), &mut ports)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("schedule source data is empty"),
+            "step must surface the parked schedule error, got: {err}"
+        );
+    }
+
+    /// A failed committing zone read consumes the preparation, so a direct
+    /// retry at the same instant resolves the next schedule value rather than
+    /// reusing the setpoints from the failed attempt.
+    #[test]
+    fn failed_zone_read_clears_prepared_schedule_for_a_direct_retry() {
+        let cfg = ideal_config("IH", 20.0, 24.0);
+        let e = env(18.0, 60, 0);
+        let mut eq = IdealHvac::new(cfg.clone());
+        eq.init(&cfg, &e).unwrap();
+        eq.thermostat_fsm.heating_setpoint_source = Some(ScheduleSource::Shared {
+            data: std::sync::Arc::from(vec![20.0, 20.5]),
+            cursor: 0,
+            boundary: BoundaryPolicy::Clamp,
+        });
+        eq.prepare_control(&e);
+        assert_eq!(
+            shared_source_cursor(&eq.thermostat_fsm.heating_setpoint_source),
+            1
+        );
+        let mut missing_zone = e.clone();
+        missing_zone.zones.clear();
+
+        assert_eq!(
+            eq.update_control(&missing_zone),
+            OperatingMode::Off,
+            "a missing served zone fails the committing pass closed"
+        );
+        let mut ports = PortSlots::default();
+        eq.step(&missing_zone, Duration::from_secs(60), &mut ports)
+            .expect_err("step surfaces the zone-read failure");
+
+        assert_eq!(
+            eq.update_control(&e),
+            OperatingMode::Heating,
+            "the direct retry succeeds once its zone is restored"
+        );
+        assert_eq!(
+            shared_source_cursor(&eq.thermostat_fsm.heating_setpoint_source),
+            2,
+            "the retry must not reuse the failed attempt's prepared schedule"
+        );
+        assert_eq!(
+            eq.thermostat_fsm
+                .schedule_setpoints
+                .and_then(|sp| sp.heating_c),
+            Some(20.5)
+        );
+    }
+
+    /// Outage and unavailable-period preparation withdraw the solver target
+    /// without committing the off transition. The committing pass remains
+    /// responsible for clearing delivered capacity and moving the FSM.
+    #[test]
+    fn unavailable_preparation_clears_only_the_solver_target() {
+        let normal = env(18.0, 60, 60);
+        let mut outage = normal.clone();
+        outage.grid.main_energized_fraction = 0.0;
+        let mut no_heating = normal.clone();
+        no_heating.unavailable_periods.no_space_heating = true;
+        let mut no_cooling = normal.clone();
+        no_cooling.unavailable_periods.no_space_cooling = true;
+
+        for (label, unavailable) in [
+            ("outage", outage),
+            ("no space heating", no_heating),
+            ("no space cooling", no_cooling),
+        ] {
+            let cfg = ideal_config("IH", 20.0, 24.0);
+            let mut eq = IdealHvac::new(cfg.clone());
+            eq.init(&cfg, &normal).unwrap();
+            eq.thermostat_fsm.mode = ThermostatMode::Heating;
+            eq.current_target_c = 20.0;
+            eq.ideal_capacity_w = 5_000.0;
+            eq.ideal_capacity_degraded = true;
+            eq.cached_ideal_target = Some((ZoneId(1), 20.0));
+
+            eq.prepare_control(&unavailable);
+
+            assert_eq!(eq.cached_ideal_target, None, "{label}");
+            assert_eq!(eq.last_sim_time, Some(unavailable.current_time), "{label}");
+            assert_eq!(eq.thermostat_fsm.mode, ThermostatMode::Heating, "{label}");
+            assert_eq!(eq.current_target_c, 20.0, "{label}");
+            assert_eq!(eq.ideal_capacity_w, 5_000.0, "{label}");
+            assert!(eq.ideal_capacity_degraded, "{label}");
+
+            assert_eq!(
+                eq.update_control(&unavailable),
+                OperatingMode::Off,
+                "{label}"
+            );
+            assert_eq!(eq.thermostat_fsm.mode, ThermostatMode::Deadband, "{label}");
+            assert_eq!(eq.ideal_capacity_w, 0.0, "{label}");
+            assert!(!eq.ideal_capacity_degraded, "{label}");
+        }
+    }
+
+    /// A checkpoint restore replaces the run: the transient preparation marker
+    /// is dropped, so the restored unit resolves its own current-step
+    /// schedules.
+    #[test]
+    fn checkpoint_restore_clears_the_preparation_marker() {
+        let cfg = ideal_config("IH", 20.0, 24.0);
+        let e = env(18.0, 60, 0);
+        let mut eq = IdealHvac::new(cfg.clone());
+        eq.init(&cfg, &e).unwrap();
+        let checkpoint = eq.save_state().unwrap();
+        eq.thermostat_fsm.heating_setpoint_source = Some(ScheduleSource::Shared {
+            data: std::sync::Arc::from(vec![20.0, 20.5]),
+            cursor: 0,
+            boundary: BoundaryPolicy::Clamp,
+        });
+        eq.prepare_control(&e);
+        assert_eq!(
+            shared_source_cursor(&eq.thermostat_fsm.heating_setpoint_source),
+            1
+        );
+
+        eq.load_state(&checkpoint).unwrap();
+        eq.prepare_control(&e);
+        assert_eq!(
+            shared_source_cursor(&eq.thermostat_fsm.heating_setpoint_source),
+            2,
+            "a restore must clear the replaced run's preparation marker"
+        );
+    }
+
+    /// A checkpoint restore replaces the run: a parked preparation error is
+    /// dropped, so the restored unit resolves a healthy schedule instead of
+    /// failing closed on the replaced run's error.
+    #[test]
+    fn checkpoint_restore_drops_a_parked_preparation_error() {
+        let cfg = ideal_config("IH", 20.0, 24.0);
+        let e = env(18.0, 60, 0);
+        let mut eq = IdealHvac::new(cfg.clone());
+        eq.init(&cfg, &e).unwrap();
+        let checkpoint = eq.save_state().unwrap();
+
+        // A schedule read failure during preparation parks an error.
+        eq.thermostat_fsm.heating_setpoint_source = Some(ScheduleSource::Shared {
+            data: std::sync::Arc::from(Vec::<f64>::new()),
+            cursor: 0,
+            boundary: BoundaryPolicy::Error,
+        });
+        eq.prepare_control(&e);
+
+        eq.load_state(&checkpoint).unwrap();
+        eq.thermostat_fsm.heating_setpoint_source = Some(ScheduleSource::Shared {
+            data: std::sync::Arc::from(vec![20.0, 20.5]),
+            cursor: 0,
+            boundary: BoundaryPolicy::Clamp,
+        });
+        assert_eq!(
+            eq.update_control(&e),
+            hares_types::OperatingMode::Heating,
+            "a restored unit must not fail closed on the replaced run's parked error"
+        );
     }
 }

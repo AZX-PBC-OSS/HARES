@@ -2288,8 +2288,11 @@ PLR to the zone's computed load), never the unit's raw full duty.
 
 Two defects in the release's timing produced the unmetered dump. The DR
 duration's countdown lived in `update_control`, which the thermal
-pipeline invokes twice per step (once before the solver-feedback phase,
-once after the control dispatch), so the event burned twice its wall
+pipeline then invoked twice per step (once before the solver-feedback
+phase, once after the control dispatch; Step 1c now calls
+`prepare_control`, which HVAC classes override to be non-committing
+while default-hook thermal equipment still delegates to
+`update_control`), so the event burned twice its wall
 time and the release landed on the second control pass - after the
 solve, which read the still-forced-off mode and solved nothing; the
 release step then ran the raw duty, which for the ideal path is the

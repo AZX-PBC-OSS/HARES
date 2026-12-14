@@ -163,14 +163,20 @@ pub fn combustion_fuel_from_config(config: &EquipmentConfig) -> FuelType {
 }
 
 /// Resolves the current thermostat schedule on a control path that returns
-/// before `update_mode`. The ordinary thermostat path resolves in
-/// `update_mode`; calling this there as well would advance stateful schedule
-/// sources twice within a control pass. A shortcut resolves once per control
-/// pass, so typed setpoint inspection never exposes the preceding step's tier.
-/// A read failure follows the ordinary path: the following equipment step fails
-/// with its cause.
+/// before `update_mode`, consuming any matching preparation marker from Step 1c
+/// so stateful schedule sources are read at most once per timestep.
+///
+/// The ordinary thermostat path resolves in `update_mode` (or
+/// `update_heating_control`); calling this there as well would advance stateful
+/// schedule sources twice within a control pass. A shortcut resolves once per
+/// timestep when preparation skipped the read, so typed setpoint inspection
+/// never exposes the preceding step's tier. A read failure follows the ordinary
+/// path: the following equipment step fails with its cause.
 pub fn resolve_setpoints_for_control_shortcut(hvac: &mut HvacEquipment, env: &EnvironmentState) {
-    if let Err(err) = hvac.thermostat_fsm.resolve_profile_setpoints(env) {
+    if let Err(err) = hvac
+        .thermostat_fsm
+        .consume_or_resolve_profile_setpoints(env)
+    {
         let err = HaresError::Equipment(format!("{:?}: {err}", hvac.config.equipment_type));
         hvac.record_control_error(err);
     }
@@ -329,6 +335,57 @@ pub(crate) fn simple_heating_setpoint_state(
     )
 }
 
+/// Preparation half of the single-commit control split for simple heating
+/// equipment (furnaces, boilers, baseboards).
+///
+/// Resolves the current-step schedule setpoints the solver's pre-dispatch
+/// `ideal_target()` reads, without committing any control state. The
+/// committing pass ([`update_heating_control`] via the owner's
+/// `update_control`) runs after actor dispatch; this pass runs before it, so
+/// the pair reads each stateful schedule source exactly once per timestep.
+///
+/// The early exits mirror the committing pass's forced-off branches, so
+/// preparation never reads a schedule the commit will not use for
+/// `ideal_target()`: a de-energized bus, an unavailable heating period, a
+/// forced mode override, a `GridEmergency` shed, or the conditioned-zone
+/// safety cutoff. A schedule read failure is recorded on the core, naming the
+/// equipment, for the committing pass to fail closed on.
+pub fn prepare_heating_control(
+    hvac: &mut HvacEquipment,
+    env: &EnvironmentState,
+    bus_id: hares_types::BusId,
+    mode_override: Option<OperatingMode>,
+    dr_level: hares_types::DRLevel,
+    equipment_name: &str,
+) {
+    // A de-energized bus or an unavailable heating period forces the unit off
+    // before the committing pass runs the thermostat.
+    if !env.grid.bus_energized(bus_id) || env.unavailable_periods.zeroes_space_heating() {
+        return;
+    }
+    // A forced mode override or a GridEmergency shed bypasses thermostat
+    // resolution in the committing pass. DR levels below GridEmergency apply
+    // a setpoint offset and still read the schedule.
+    if matches!(
+        mode_override,
+        Some(OperatingMode::Off | OperatingMode::Heating | OperatingMode::On)
+    ) || dr_level == hares_types::DRLevel::GridEmergency
+    {
+        return;
+    }
+    // The safety cutoff forces the unit off in the committing pass before it
+    // runs the thermostat.
+    if let Some(zone_id) = hvac.config.zone_id
+        && let Ok(zone) = lookup_zone(env, zone_id)
+        && zone.temperature_c > MAX_CONDITIONED_ZONE_TEMP_C
+    {
+        return;
+    }
+
+    if let Err(err) = hvac.prepare_schedule_setpoints(env) {
+        hvac.record_control_error(HaresError::Equipment(format!("{equipment_name}: {err}")));
+    }
+}
 /// Shared `update_control` logic for simple heating equipment.
 ///
 /// Runs the thermostat FSM and returns the resulting `OperatingMode`.
@@ -366,10 +423,11 @@ pub fn update_heating_control(
         return Ok(OperatingMode::Off);
     }
 
-    // Resolve the current schedule before composing DR onto it. The shared
-    // tier resolver preserves a disabled sentinel rather than offsetting it.
+    // Consume any matching preparation marker or resolve the current schedule
+    // before composing DR onto it. The shared tier resolver preserves a
+    // disabled sentinel rather than offsetting it.
     hvac.thermostat_fsm
-        .resolve_profile_setpoints(env)
+        .consume_or_resolve_profile_setpoints(env)
         .map_err(|err| HaresError::Equipment(format!("{equipment_name}: {err}")))?;
     let saved_runtime_setpoints = hvac.thermostat_fsm.runtime_setpoints;
     if hvac.runtime.dr_setpoint_offset_c != 0.0 {
