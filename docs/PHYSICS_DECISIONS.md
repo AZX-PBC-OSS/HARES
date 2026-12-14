@@ -4,6 +4,54 @@ Recorded decisions where HARES resolves an input the HPXML file does not
 state, or refuses to. Each entry names the rule, the source, and why the
 stricter behaviour is correct for this codebase.
 
+## The coil apparatus dew point and the psychrometric inversions solve exactly by certified safeguarded Newton
+
+The DX coil's apparatus dew point solves the saturated-enthalpy residual
+`F(T) = h_adp - h_sat(T, P)` and the bypass factor solves the concave
+humidity-ratio residual `g(T) = (W_in - W_sat(T)) - m_c * (T_db - T)` by
+a safeguarded Newton solver with analytic first and second derivatives
+of the ASHRAE saturation polynomials, to a `1e-10 C` root tolerance.
+The solver certifies its bracket on the liquid saturation branch first
+(`[0.01, T_db]`) and the ice branch second (`[-100, min(T_db, 0.01)]`),
+and an uncertified triple-point slit fails closed with an equipment
+error instead of returning a guessed root or the bypass-factor floor.
+The dew point and wet bulb inversions solve the same way, replacing a
+`0.01 C` bisection. Non-finite or out-of-range inputs, entering air at
+or above its saturation temperature, a non-positive coil `Ao`, and a
+bypass factor with no heat-exchange path also fail closed where the
+legacy loops could stall, step past a pole, or silently return an
+approximate value.
+
+The legacy coil SHR solver used a 50-iteration secant/perturbation loop
+with a 1e-5 relative step tolerance, seeded at the entering dew point.
+The bypass-factor solver used up to 100 bisection-halving iterations
+with a 1e-3 relative residual tolerance, seeded at the outlet dew point.
+The old SHR tolerance left the delivered SHR uncertain at the 1e-5
+relative scale, its seed could sit near a saturation-curve pole, and the
+loop could report convergence from a stalled step. The exact roots
+eliminate the legacy 1e-5 to 1e-3 solver uncertainty and tighten the
+coil state to the `1e-10 C` root tolerance; the golden manifests pin
+the resulting bitwise digests, so a later change that moves a golden
+digest beyond last-bit floating-point rounding reflects a real physics
+change rather than coarse solver noise.
+
+Source: OCHRE solves the same enthalpy residual with a 50-iteration
+secant seeded at the entering dew point
+(`vendors/OCHRE/ochre/utils/psychrolib_jit.py:315-349`,
+`_calculate_shr_jit`), and EnergyPlus iterates the DX coil's SHR on the
+same residual in `DXCoils.cc`. Both accept the legacy tolerances; HARES
+replaces the iteration with an exact solve on the same residual, so the
+psychrometric model is unchanged and only the root's precision moves.
+
+The direction of the delta: the seven golden manifests whose window
+solves a cooling coil move at the old tolerance's scale, with heating
+and envelope columns moving in their last digits as second-order
+conditioned-zone coupling. Two move through the exact wet bulb inversion
+the heat pump water heater reads every step for its COP and capacity
+curves, and the three manifests whose homes run no consumer of any
+changed root (no delivered cooling, no heat pump water heater) stay
+bitwise identical.
+
 ## DX cooling SHR is a full-on intensive property with a linear multi-speed blend
 
 The DX cooling coil's sensible heat ratio is evaluated once per step at the

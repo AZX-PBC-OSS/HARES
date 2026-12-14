@@ -13,6 +13,25 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Changed: the psychrometric inversions and the DX cooling coil's
+  apparatus dew point solves are exact. Dew point, wet bulb from humidity
+  ratio, the coil SHR's saturated-enthalpy residual and the coil bypass
+  factor's humidity-ratio residual now solve by a certified safeguarded
+  Newton solver with analytic saturation derivatives to a `1e-10 C` root
+  tolerance, replacing a `0.01 C` bisection in the dew point and wet
+  bulb inversions, a 50-iteration secant/perturbation coil SHR solve
+  seeded at the entering dew point with a 1e-5 relative-step tolerance,
+  and a 100-iteration coil bypass-factor solve seeded at the outlet dew
+  point with a 1e-3 relative-residual tolerance. Invalid psychrometric
+  inputs fail closed as `NaN`. The coil solvers reject non-finite or
+  out-of-range inputs, entering air at or above its saturation
+  temperature, and an uncertified triple-point slit with equipment errors
+  where the legacy loops could stall or silently return an approximate
+  value. Nine golden manifests re-capture: seven have a cooling coil that
+  solves a root in their window, and two move through the heat pump water
+  heater's wet bulb input. The movement's attribution is in
+  [docs/python.md](docs/python.md) under "Numeric changes".
+
 - Changed: HVAC equipment control splits into a non-committing
   `Equipment::prepare_control` pass (Step 1c) and a single committing
   `update_control` pass (Step 2a). Previously every thermal HVAC unit ran

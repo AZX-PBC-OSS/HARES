@@ -862,6 +862,80 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-14: the psychrometric inversions and the DX coil's apparatus
+  dew point solves are exact. Dew point, wet bulb from humidity ratio,
+  the coil SHR's saturated-enthalpy residual and the coil bypass
+  factor's humidity-ratio residual now solve by a certified safeguarded
+  Newton solver with analytic saturation derivatives to a `1e-10 C` root
+  tolerance, replacing a `0.01 C` bisection in the dew point and wet
+  bulb inversions, a 50-iteration secant/perturbation coil SHR solve
+  seeded at the entering dew point with a 1e-5 relative-step tolerance,
+  and a 100-iteration coil bypass-factor solve seeded at the outlet dew
+  point with a 1e-3 relative-residual tolerance. The coil solver
+  certifies its bracket on the liquid saturation branch first and the
+  ice branch second, and fails closed on an uncertified triple-point
+  slit; non-finite or out-of-range inputs, entering air at or above its
+  saturation temperature, and singular coil states raise equipment
+  errors where the legacy loops could stall or silently return an
+  approximate value. Seven manifests with a cooling coil that solves a
+  root in their window re-capture: the cooling metrics move at the old
+  tolerance's scale and the heating, water heating and envelope columns
+  move in their last digits as second-order conditioned-zone coupling.
+  `leap_year_february_900s` and `weather_wrap_900s` deliver no cooling
+  energy in their windows; their water heating moves because the heat
+  pump water heater reads the zone wet bulb every step for its COP and
+  capacity curves, so the exact wet bulb inversion reaches their
+  trajectories directly, and the heating and envelope columns follow as
+  second-order coupling.
+
+  `consumer_shape_900s` moves `envelope_loads_kwh.hvac_cooling_kwh`
+  3822.50 to 3822.55 kWh with `total_energy_kwh.per_end_use.hvac_cooling`
+  1576.84 to 1576.55 kWh, `efficiency.hvac_cooling_cop` 2.42415 to
+  2.42463 and `total_energy_kwh.gross_consumption_kwh` 12351.06 to
+  12350.77 kWh; its heating end use stays 54.8928740 kWh through seven
+  decimals. `full_year_hourly` moves
+  `envelope_loads_kwh.hvac_cooling_kwh` 548.90 to 548.93 kWh with
+  per-end-use cooling 468.21 to 468.19 kWh, cooling COP 1.17234 to
+  1.17246 and gross 9199.17 to 9199.15 kWh. The DST `full_year_900s_dst`
+  moves `envelope_loads_kwh.hvac_cooling_kwh` 402.58 to 405.39 kWh and
+  `envelope_loads_kwh.hvac_heating_kwh` 9944.15 to 9948.01 kWh, with
+  per-end-use cooling 393.92 to 394.86 kWh, per-end-use heating 4942.16
+  to 4944.95 kWh, cooling COP 1.02199 to 1.02667, water heating 1043.16
+  to 1042.17 kWh, gross 11189.13 to 11191.87 kWh, `comfort_hours` 8571.0
+  to 8570.25 h and `unmet_load_hours` 189.0 to 189.75 h; its warm-up
+  still converges in 2 days. `der_pv_battery_ev_900s` moves per-end-use
+  cooling 7.10698 to 7.10748 kWh with cooling COP 2.69726 to 2.69703;
+  `economizer_shoulder_season` moves
+  `envelope_loads_kwh.hvac_cooling_kwh` 20.20879 to 20.20900 kWh with
+  per-end-use cooling 14.47877 to 14.47866 kWh and cooling COP 1.39575
+  to 1.39578. `fleet_same_offset_300s` moves its three homes'
+  per-end-use cooling 1.6116 to 1.6114, 8.7685 to 8.7684 and 4.4822 to
+  4.4819 kWh with per-end-use heating unchanged through five decimals.
+  `leap_year_february_900s` moves
+  `envelope_loads_kwh.hvac_heating_kwh` 190.53028 to 190.53056 kWh and
+  `total_energy_kwh.per_end_use.water_heating` 13.741910 to 13.741971
+  kWh with heating COP 2.08677571 to 2.08677577; `weather_wrap_900s`
+  moves `envelope_loads_kwh.hvac_heating_kwh` 284.41178 to 284.41187 kWh
+  and `total_energy_kwh.per_end_use.water_heating` 12.599872 to
+  12.599987 kWh. `resstock_2025_fleet` carries no metrics rows; its
+  aggregate frame's `Total Electric Power (kW)`, `Total Reactive Power
+  (kVAR)`, `Temperature - Indoor (C)`, `Room AC Electric Power (kW)`,
+  `Heat Pump Water Heater Electric Power (kW)`, `HVAC Cooling End Use
+  Electric Power (kW)`, `Water Heating End Use Electric Power (kW)` and
+  `Unmet HVAC Load (C)` columns move while its `covered_weight`,
+  `fleet_report` and `homes` products stay bitwise identical.
+
+  Three manifests stay bitwise identical: `der_pv_battery_900s`,
+  `fleet_mixed_offset` and `month_boundary_billing_3600s`. Every home in
+  their windows delivers zero cooling energy (cooling COP 0.0 or absent
+  when no cooling ran), so the coil solver never solves a root, and none
+  carries a heat pump water heater, the year-round wet bulb consumer;
+  the remaining equipment consumers of the changed roots (the
+  economizer's dew point lockout, the coil entering wet bulb behind the
+  cooling coil, the ambient-air evaporator, and the reverse-cycle
+  defrost inlet) never run in these windows, and no captured column
+  records a changed root.
+
 - 2026-12-14: HVAC control now commits once per timestep. The new
   `Equipment::prepare_control` hook resolves only the current step's
   schedule setpoints for the thermal solver's pre-dispatch target, and the
