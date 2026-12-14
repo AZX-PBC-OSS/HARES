@@ -218,6 +218,7 @@ classDiagram
         +descriptor() &EquipmentDescriptor
         +ports() &[PortDeclaration]
         +init(config, env) Result
+        +prepare_control(env)
         +update_control(env) OperatingMode
         +step(env, dt, ports) Result
         +telemetry() &Telemetry
@@ -378,7 +379,7 @@ sequenceDiagram
 1. **Environment Update** -- `EnvironmentManager` reads weather/schedule at current offset, computes solar position via Perez model, derives psychrometric state, produces fresh `EnvironmentState`
 2. **Control Dispatch** -- Dequeues `DispatchRequest` items, routes by name or end-use, calls `apply_control()` with capability gating
 3. **Occupancy Gains** -- Accumulates occupant-driven sensible and latent heat into `PortSlots` thermal accumulators before equipment runs
-4. **Equipment Execution** -- Stage-ordered: Independent, then Electrical, then Thermal. Each calls `update_control()` then `step()`, writing contributions to `PortSlots`
+4. **Equipment Execution** -- Stage-ordered: Independent, then Electrical, then Thermal. Thermal equipment calls non-committing `prepare_control()` before actor dispatch and solver feedback, then committing `update_control()` after dispatch; each equipment's `step()` writes contributions to `PortSlots`
 5. **Envelope Resolution** -- Domain solvers read port accumulations, solve physics, return `DomainUpdate` with new zone temperatures, humidity, power state. Zone states are then updated via `apply_thermal_update_to_zones()` and `apply_humidity_update_to_zones()` as separate operations
 6. **Output Recording** -- `StreamingRecorder` buffers rows into Arrow `RecordBatch`, flushes to Parquet/CSV at configurable chunk sizes
 

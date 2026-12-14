@@ -1,13 +1,18 @@
-//! Regression tests for dispatch ordering and telemetry staging inside a
-//! single timestep. Each test pins a dispatch-ordering or snapshot-staging
-//! invariant.
+//! Regression tests for control-state timing inside a single timestep:
+//! dispatch ordering, telemetry staging, and the once-per-step HVAC control
+//! commits that the Step 1c preparation / Step 2a commit split must preserve.
 //!
-//! Every scenario is deterministic: no stochastic schedules, no RNG, no
-//! wall-clock or weather sampling of real files. Scenarios build a minimal
-//! synthetic-TOML dwelling and inject a programmatic `StubPowerEquipment`
-//! that is fully controllable via the same `ControlSignal` / `DispatchRequest`
-//! boundary the production PV/Battery/EV equipment uses. The stub exercises
-//! the same dispatch path without requiring a parity HPXML fixture.
+//! The dispatch-ordering scenarios are deterministic: no stochastic
+//! schedules, no RNG, no wall-clock or weather sampling of real files. They
+//! build a minimal synthetic-TOML dwelling and inject a programmatic
+//! `StubPowerEquipment` that is fully controllable via the same
+//! `ControlSignal` / `DispatchRequest` boundary the production PV/Battery/EV
+//! equipment uses.
+//!
+//! The HVAC control-state scenarios drive a real assembled `Dwelling` from a
+//! spliced HPXML document over a constant-temperature synthetic EPW, so the
+//! equipment's own thermostat, ER lockout clocks, and speed staging run
+//! through the production pipeline exactly once per step.
 
 use std::borrow::Cow;
 use std::fs;
@@ -25,6 +30,9 @@ use hares_types::{
     EquipmentId, ExecutionStage, FuelType, HaresError, OperatingMode, PortContribution,
     PortDeclaration, PortSlots, Telemetry, TelemetryField, telemetry_keys as tk,
 };
+
+#[path = "../../../tests/support/hvac_assembled.rs"]
+mod hvac_assembled;
 
 // ---------------------------------------------------------------------------
 // Synthetic dwelling setup
@@ -551,5 +559,300 @@ fn humidity_solver_telemetry_survives_the_step() {
     assert!(
         has_alpha_keys,
         "HumiditySolver telemetry must contain per-zone alpha keys (prefix: {alpha_key_prefix})"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Assembled HVAC control-state timing inside a real `Dwelling`.
+//
+// The Step 1c preparation / Step 2a commit split must advance the ER hard and
+// soft lockout clocks, the recorded zone temperature, and the speed dwell
+// exactly once per step. These scenarios drive a real assembled dwelling so
+// those clocks run through the production pipeline rather than a
+// self-assembled equipment graph.
+// ---------------------------------------------------------------------------
+
+/// A two-speed air-source heat pump with electric backup, spliced into the
+/// shared single-zone envelope. At the 15-minute step the coarse-timestep
+/// auto-ideal path is active, so the ER demand follows the solver's ideal
+/// capacity.
+fn assembled_ashp_hpxml() -> String {
+    hvac_assembled::hpxml_with_hvac(&hvac_assembled::hvac(
+        r#"<PrimarySystems>
+             <PrimaryHeatingSystem idref="HeatPump1"/>
+             <PrimaryCoolingSystem idref="HeatPump1"/>
+           </PrimarySystems>
+           <HeatPump>
+             <SystemIdentifier id="HeatPump1"/>
+             <HeatPumpType>air-to-air</HeatPumpType>
+             <HeatPumpFuel>electricity</HeatPumpFuel>
+             <HeatingCapacity>36000.0</HeatingCapacity>
+             <CoolingCapacity>36000.0</CoolingCapacity>
+             <CompressorType>two stage</CompressorType>
+             <AnnualHeatingEfficiency><Units>HSPF</Units><Value>8.0</Value></AnnualHeatingEfficiency>
+             <AnnualCoolingEfficiency><Units>SEER</Units><Value>18.0</Value></AnnualCoolingEfficiency>
+             <BackupType>integrated</BackupType>
+             <BackupSystemFuel>electricity</BackupSystemFuel>
+             <BackupAnnualHeatingEfficiency><Units>Percent</Units><Value>1.0</Value></BackupAnnualHeatingEfficiency>
+             <BackupHeatingCapacity>10000.0</BackupHeatingCapacity>
+           </HeatPump>"#,
+        68.0,
+        78.0,
+    ))
+}
+
+/// A two-speed central air conditioner, sized below the envelope's design load
+/// so the zone keeps warming while it cools.
+fn assembled_two_speed_ac_hpxml() -> String {
+    hvac_assembled::hpxml_with_hvac(&hvac_assembled::hvac(
+        r#"<CoolingSystem>
+             <SystemIdentifier id="CoolingSystem1"/>
+             <CoolingSystemType>central air conditioner</CoolingSystemType>
+             <CoolingSystemFuel>electricity</CoolingSystemFuel>
+             <CoolingCapacity>4000.0</CoolingCapacity>
+             <CompressorType>two stage</CompressorType>
+             <AnnualCoolingEfficiency><Units>SEER</Units><Value>18.0</Value></AnnualCoolingEfficiency>
+             <SensibleHeatFraction>0.73</SensibleHeatFraction>
+           </CoolingSystem>"#,
+        50.0,
+        65.0,
+    ))
+}
+
+/// Build an assembled ASHP dwelling under a constant outdoor temperature and
+/// arm the ER hard lockout by raising the heating setpoint from a Step 2 actor
+/// on step 1, matching the OCHRE setpoint-raise trigger.
+fn ashp_dwelling_with_setpoint_raise(
+    outdoor_c: f64,
+    overrides: serde_json::Value,
+) -> (tempfile::TempDir, Dwelling) {
+    let (dir, mut dwelling) =
+        hvac_assembled::build_with_overrides(&assembled_ashp_hpxml(), outdoor_c, overrides);
+    dwelling
+        .add_actor(Box::new(OneShotActor::new(
+            "er_setpoint_raise",
+            1,
+            DispatchRequest {
+                target: DispatchTarget::ByName(Arc::from("ASHP Heater")),
+                signal: ControlSignal::ThermalSetpoint {
+                    heating_setpoint_c: Some(24.0),
+                    cooling_setpoint_c: None,
+                    deadband_c: None,
+                },
+                priority: PriorityTier::UserOverride,
+            },
+        )))
+        .expect("the setpoint-raise actor registers");
+    (dir, dwelling)
+}
+
+fn ashp_mode(dwelling: &Dwelling) -> OperatingMode {
+    dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "ASHP Heater")
+        .and_then(|eq| eq.core_output().state.operating_mode)
+        .unwrap_or(OperatingMode::Off)
+}
+
+fn er_engaged(mode: OperatingMode) -> bool {
+    matches!(
+        mode,
+        OperatingMode::HeatingER | OperatingMode::HeatingHPAndER
+    )
+}
+
+/// The ASHP's served-zone temperature from the environment the next step reads.
+fn ashp_zone_temp(dwelling: &Dwelling) -> f64 {
+    dwelling.latest_env().zones[0].temperature_c
+}
+
+/// A configured ER hard lockout holds the backup element off for exactly its
+/// duration once a Step 2 actor raises the setpoint, then releases. The
+/// lockout clock advances once per step: a committing Step 1c pass would burn
+/// two steps of lockout per timestep and release one step early.
+#[test]
+fn ashp_er_hard_lockout_holds_for_the_configured_steps_in_a_dwelling() {
+    // 1800 s at the 900 s step is two steps; soft = hard makes the soft stage
+    // inert so the release step isolates the hard clock.
+    let (_dir, mut dwelling) = ashp_dwelling_with_setpoint_raise(
+        -15.0,
+        serde_json::json!({"ASHP Heater": {
+            "er_hard_lockout_time_s": 1800.0,
+            "er_soft_lockout_time_s": 1800.0,
+            "er_lockout_temp_c": 10.0,
+            "hp_lockout_temp_c": -50.0,
+            "er_setpoint_offset_c": 0.0,
+        }}),
+    );
+
+    let mut modes = Vec::new();
+    for _ in 0..4 {
+        dwelling.step().expect("the assembled dwelling steps");
+        modes.push(ashp_mode(&dwelling));
+    }
+
+    assert!(
+        er_engaged(modes[0]),
+        "the backup element must run before the setpoint raise, got {:?}",
+        modes[0]
+    );
+    assert!(
+        !er_engaged(modes[1]) && !er_engaged(modes[2]),
+        "the 1800 s hard lockout must hold the backup element off for exactly \
+         two 900 s steps, got {:?}",
+        modes
+    );
+    assert!(
+        er_engaged(modes[3]),
+        "the backup element must be allowed after the hard lockout expires, got {:?}",
+        modes[3]
+    );
+}
+
+/// A long soft lockout releases on the first step whose zone temperature
+/// declines. The hard stage holds for its own duration; the soft stage then
+/// holds only while the zone is still rising or plateaued.
+#[test]
+fn ashp_er_soft_lockout_releases_on_the_first_declining_zone_step_in_a_dwelling() {
+    let (_dir, mut dwelling) = ashp_dwelling_with_setpoint_raise(
+        -40.0,
+        serde_json::json!({"ASHP Heater": {
+            "er_hard_lockout_time_s": 1800.0,
+            "er_soft_lockout_time_s": 7200.0,
+            "er_lockout_temp_c": 10.0,
+            "hp_lockout_temp_c": -50.0,
+            "er_setpoint_offset_c": 0.0,
+        }}),
+    );
+
+    // The zone the committing pass compares is the environment zone at the
+    // step's start, so record it before each step alongside the committed mode.
+    let mut modes = Vec::new();
+    let mut env_zones = Vec::new();
+    for _ in 0..4 {
+        env_zones.push(ashp_zone_temp(&dwelling));
+        dwelling.step().expect("the assembled dwelling steps");
+        modes.push(ashp_mode(&dwelling));
+    }
+
+    assert!(
+        er_engaged(modes[0]),
+        "the backup element must run before the setpoint raise, got {modes:?}"
+    );
+    assert!(
+        !er_engaged(modes[1]) && !er_engaged(modes[2]),
+        "the hard stage must hold for its own two steps before natural release is possible: {modes:?}"
+    );
+    let release = (1..modes.len())
+        .find(|&step| er_engaged(modes[step]))
+        .unwrap_or_else(|| {
+            panic!("the soft lockout must release once the zone temperature declines: {modes:?}")
+        });
+    let first_post_hard_decline = (3..env_zones.len())
+        .find(|&step| env_zones[step] < env_zones[step - 1])
+        .unwrap_or_else(|| {
+            panic!(
+                "the fixture must decline after the hard stage so natural release is isolated: {env_zones:?}"
+            )
+        });
+    assert_eq!(
+        release, first_post_hard_decline,
+        "the soft lockout must release on the first post-hard declining zone step, \
+         not a plateau or the later timeout: modes={modes:?}, zones={env_zones:?}"
+    );
+}
+
+/// A configured soft timeout holds the backup element off for exactly its
+/// duration while the zone keeps rising, then releases.
+#[test]
+fn ashp_er_soft_timeout_holds_for_the_configured_steps_in_a_dwelling() {
+    // hard = 1800 s (2 steps), soft = 5400 s (6 steps): the pair holds the ER
+    // off for six steps and releases on the seventh.
+    let (_dir, mut dwelling) = ashp_dwelling_with_setpoint_raise(
+        -15.0,
+        serde_json::json!({"ASHP Heater": {
+            "er_hard_lockout_time_s": 1800.0,
+            "er_soft_lockout_time_s": 5400.0,
+            "er_lockout_temp_c": 10.0,
+            "hp_lockout_temp_c": -50.0,
+            "er_setpoint_offset_c": 0.0,
+        }}),
+    );
+
+    let mut modes = Vec::new();
+    let mut env_zones = Vec::new();
+    for _ in 0..8 {
+        env_zones.push(ashp_zone_temp(&dwelling));
+        dwelling.step().expect("the assembled dwelling steps");
+        modes.push(ashp_mode(&dwelling));
+    }
+
+    assert!(
+        er_engaged(modes[0]),
+        "the backup element must run before the setpoint raise, got {:?}",
+        modes[0]
+    );
+    assert!(
+        modes[1..7].iter().all(|mode| !er_engaged(*mode)),
+        "the 5400 s soft timeout must hold the backup element off for six 900 s \
+         steps, got {:?}",
+        modes
+    );
+    assert!(
+        (3..=7).all(|step| env_zones[step] >= env_zones[step - 1]),
+        "the timeout fixture must keep the zone non-declining after the hard stage, \
+         so natural release cannot satisfy the assertion: {env_zones:?}"
+    );
+    assert!(
+        er_engaged(modes[7]),
+        "the backup element must be allowed once the soft timeout expires, got {:?}",
+        modes
+    );
+}
+
+/// `TwoSpeedTime` cooling escalates from low to high stage across steps inside
+/// a real dwelling: the wrong-way check reads the previous step's zone
+/// temperature, so a zone still warming while cooling drives the high stage.
+#[test]
+fn two_speed_time_cooling_escalates_across_steps_in_a_dwelling() {
+    // A 60 s step keeps the two-speed cooler out of the coarse-timestep
+    // auto-ideal path so its declared `TwoSpeedTime` mode runs.
+    let (_dir, mut dwelling) = hvac_assembled::build_with_overrides_at(
+        &assembled_two_speed_ac_hpxml(),
+        40.0,
+        serde_json::json!({"Air Conditioner": {"speed_control_mode": "TwoSpeedTime"}}),
+        chrono::Duration::seconds(60),
+    );
+
+    let mut observations = Vec::new();
+    for _ in 0..120 {
+        dwelling.step().expect("the assembled dwelling steps");
+        let (mode, speed) = dwelling
+            .equipment()
+            .iter()
+            .find(|eq| eq.descriptor().name == "Air Conditioner")
+            .map(|eq| {
+                (
+                    eq.core_output().state.operating_mode,
+                    eq.telemetry().get(tk::SPEED_INDEX).unwrap_or(f64::NAN),
+                )
+            })
+            .expect("the assembled dwelling carries the Air Conditioner");
+        observations.push((mode, speed));
+    }
+
+    let first_cooling_speed = observations
+        .iter()
+        .find(|(mode, _)| *mode == Some(OperatingMode::Cooling))
+        .map(|(_, speed)| *speed)
+        .expect("the cooler must run at least one cooling step in the hot window");
+    assert_eq!(
+        first_cooling_speed, 0.0,
+        "a fresh TwoSpeedTime cycle must start on the low stage, got {observations:?}"
+    );
+    assert!(
+        observations.iter().any(|(_, speed)| *speed == 1.0),
+        "a zone still warming while cooling must escalate to the high stage, got {observations:?}"
     );
 }

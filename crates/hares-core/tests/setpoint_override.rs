@@ -325,12 +325,13 @@ destination = "memory"
         );
     }
 
-    // The count: every collision step, not just the first.
-    let simultaneous = u64::try_from(simultaneous).expect("the step count is positive");
-    assert!(
-        run.health.cross_tier_deadband_events >= simultaneous,
-        "the run health counts the collision steps: {} against {simultaneous}",
-        run.health.cross_tier_deadband_events
+    // The count: every collision step of both crossed units, exactly once
+    // per step per unit. The single-commit control pass resolves each unit's
+    // setpoint pair once, so the run counts 96 steps x 2 units = 192; the
+    // former two-pass pipeline double-counted each step.
+    assert_eq!(
+        run.health.cross_tier_deadband_events, 192,
+        "the run health must count each crossed unit once per step (96 x 2)"
     );
 }
 

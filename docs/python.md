@@ -862,6 +862,22 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-14: HVAC control now commits once per timestep. The new
+  `Equipment::prepare_control` hook resolves only the current step's
+  schedule setpoints for the thermal solver's pre-dispatch target, and the
+  committing `update_control` pass runs once in Step 2a instead of twice.
+  The duplicate pass had double-counted the thermostat cross-tier deadband
+  diagnostics, so `economizer_shoulder_season` moves
+  `health.cross_tier_deadband_events` 2688 to 1344. The other eleven
+  manifests are bitwise identical: `consumer_shape_900s`,
+  `der_pv_battery_900s`, `der_pv_battery_ev_900s`, `fleet_mixed_offset`,
+  `fleet_same_offset_300s`, `full_year_900s_dst`, `full_year_hourly`,
+  `leap_year_february_900s`, `month_boundary_billing_3600s`,
+  `resstock_2025_fleet`, and `weather_wrap_900s`. The same split lets an
+  actor's transient `LoadFraction` reach the heat pump in the step it is
+  dispatched and fixes the two-speed cooling wrong-way speed check, neither
+  of which moves a golden manifest.
+
 - 2026-12-14: `RunMetrics.comfort_hours` and `RunMetrics.unmet_load_hours`
   now measure the run's real thermostat band, and the v2 `"Unmet HVAC Load
   (C)"` column is populated. Both were previously `null`: the calculator

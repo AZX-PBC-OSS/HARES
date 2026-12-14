@@ -13,6 +13,22 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Changed: HVAC equipment control splits into a non-committing
+  `Equipment::prepare_control` pass (Step 1c) and a single committing
+  `update_control` pass (Step 2a). Previously every thermal HVAC unit ran
+  its full control transition twice per timestep, which advanced the
+  heat-pump electric-resistance hard and soft lockout clocks twice per
+  step (making the declining-temperature natural release unreachable),
+  double-counted the thermostat cross-tier deadband diagnostics, and
+  erased a `LoadFraction` an actor dispatched between the two passes. The
+  single commit restores the once-per-step ER lockout timing, the natural
+  soft-lockout release, and the same-step actor `LoadFraction` scaling with
+  automatic next-step recovery; two-speed cooling now reads the previous
+  step's zone temperature for its wrong-way check. `economizer_shoulder_season`
+  is re-captured with `health.cross_tier_deadband_events` 2688 to 1344; the
+  movement is recorded in the numeric log under
+  [docs/python.md](docs/python.md).
+
 - Added: dwelling-level equipment overrides now target one unit of a
   multi-instance class by its canonical instance name (`"PV #1"`,
   `"PV #2"`, ...), beside the existing wildcard (`all` or `*`) and class
