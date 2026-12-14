@@ -140,6 +140,8 @@ fn simulation_config_with_frame(csv_path: PathBuf, with_frame: bool) -> Simulati
     }
     reports.push(csv_report("file", &csv_path, 0));
     SimulationConfig {
+        metrics_min_hvac_runtime_fraction: hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+        metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
         daylight_saving: hares_input::DaylightSavingMode::default(),
         grid: Default::default(),
         max_memory_rows: None,
@@ -445,6 +447,9 @@ fn run_without_metrics_request_returns_none_metrics() {
         defaults: DefaultsSource::directory(repo_defaults_path()),
         settings: DwellingSettings::new(
             SimulationConfig {
+                metrics_min_hvac_runtime_fraction:
+                    hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+                metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
                 grid: Default::default(),
                 max_memory_rows: None,
                 scenario_seed: None,

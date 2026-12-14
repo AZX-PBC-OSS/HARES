@@ -178,6 +178,8 @@ fn repo_defaults_path() -> PathBuf {
 
 fn simulation_config(csv_path: PathBuf) -> SimulationConfig {
     SimulationConfig {
+        metrics_min_hvac_runtime_fraction: hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+        metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
         daylight_saving: hares_input::DaylightSavingMode::default(),
         grid: Default::default(),
         max_memory_rows: None,
@@ -322,6 +324,9 @@ fn golden_fleet_config(bldg_id: i64, weather: &str) -> DwellingConfig {
         defaults: DefaultsSource::directory(repo_defaults_path()),
         settings: DwellingSettings::new(
             SimulationConfig {
+                metrics_min_hvac_runtime_fraction:
+                    hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+                metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
                 daylight_saving: hares_input::DaylightSavingMode::default(),
                 grid: Default::default(),
                 max_memory_rows: None,

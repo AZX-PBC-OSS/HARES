@@ -1975,6 +1975,9 @@ impl Dwelling {
             weather_path,
         } = inputs;
         let sim_config = SimulationConfig {
+            metrics_min_hvac_runtime_fraction:
+                hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+            metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
             daylight_saving: hares_input::DaylightSavingMode::default(),
             grid: Default::default(),
             max_memory_rows: None,
@@ -7568,6 +7571,9 @@ destination = "memory"
             defaults: DefaultsSource::directory(shipped_defaults_dir()),
             settings: DwellingSettings::new(
                 SimulationConfig {
+                    metrics_min_hvac_runtime_fraction:
+                        hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+                    metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
                     daylight_saving: hares_input::DaylightSavingMode::default(),
                     grid: Default::default(),
                     max_memory_rows: None,
@@ -20318,6 +20324,9 @@ latent_gain_fraction = 0.08
             ),
             settings: DwellingSettings::new(
                 SimulationConfig {
+                    metrics_min_hvac_runtime_fraction:
+                        hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+                    metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
                     daylight_saving: hares_input::DaylightSavingMode::default(),
                     grid: Default::default(),
                     max_memory_rows: None,

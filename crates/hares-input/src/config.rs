@@ -442,6 +442,17 @@ pub struct SimulationConfig {
     /// Optional global thermostat deadband in Celsius for comfort metrics.
     #[serde(default)]
     pub setpoint_deadband_c: Option<f64>,
+    /// Minimum HVAC runtime fraction for a seasonal COP to be reported
+    /// (default [`DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION`]). A heating or
+    /// cooling season whose active steps are below this fraction of the
+    /// run's steps reports no COP rather than a standby-dominated value.
+    #[serde(default = "default_metrics_min_hvac_runtime_fraction")]
+    pub metrics_min_hvac_runtime_fraction: f64,
+    /// Minimum HVAC delivered energy in joules for a seasonal COP to be
+    /// reported (default [`DEFAULT_METRICS_MIN_HVAC_DELIVERED_J`], 3.6 MJ =
+    /// 1.0 kWh). A season that delivers less than this reports no COP.
+    #[serde(default = "default_metrics_min_hvac_delivered_j")]
+    pub metrics_min_hvac_delivered_j: f64,
     /// Master RNG seed for reproducibility (default: 0).
     #[serde(default)]
     pub master_seed: u64,
@@ -592,6 +603,8 @@ impl hares_types::DescribeFields for SimulationConfig {
             output_chunk_size: default_output_chunk_size(),
             max_memory_rows: Some(2_880_000),
             setpoint_deadband_c: Some(1.0),
+            metrics_min_hvac_runtime_fraction: DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+            metrics_min_hvac_delivered_j: DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
             master_seed: 0,
             scenario_seed: None,
             schedule_diversity: ScheduleDiversity::default(),
@@ -678,6 +691,36 @@ impl hares_types::DescribeFields for SimulationConfig {
                             "the global thermostat deadband in Celsius for comfort metrics",
                         ),
                         ..Default::default()
+                    },
+                ),
+                (
+                    "metrics_min_hvac_runtime_fraction",
+                    FieldMeta {
+                        bounds: Some(hares_types::Bounds {
+                            min: Some(0.0),
+                            max: Some(1.0),
+                            ..Default::default()
+                        }),
+                        description: Some(
+                            "the minimum HVAC runtime fraction, in [0.0, 1.0], for a \
+                             seasonal COP to be reported; below it the season reports no COP",
+                        ),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "metrics_min_hvac_delivered_j",
+                    FieldMeta {
+                        unit: Some("J"),
+                        bounds: Some(hares_types::Bounds {
+                            min: Some(0.0),
+                            max: None,
+                            ..Default::default()
+                        }),
+                        description: Some(
+                            "the minimum HVAC delivered energy in joules, >= 0.0, for a \
+                             seasonal COP to be reported; below it the season reports no COP",
+                        ),
                     },
                 ),
                 (
@@ -1282,6 +1325,23 @@ impl SimulationConfig {
             )));
         }
 
+        if !self.metrics_min_hvac_runtime_fraction.is_finite()
+            || !(0.0..=1.0).contains(&self.metrics_min_hvac_runtime_fraction)
+        {
+            return Err(ConfigError::Validation(format!(
+                "metrics_min_hvac_runtime_fraction must be finite and in [0.0, 1.0], got {}",
+                self.metrics_min_hvac_runtime_fraction
+            )));
+        }
+
+        if !self.metrics_min_hvac_delivered_j.is_finite() || self.metrics_min_hvac_delivered_j < 0.0
+        {
+            return Err(ConfigError::Validation(format!(
+                "metrics_min_hvac_delivered_j must be finite and >= 0.0, got {}",
+                self.metrics_min_hvac_delivered_j
+            )));
+        }
+
         self.time_res_secs_u32()?;
 
         // The civil-time zone: an explicit IANA name is validated eagerly so a
@@ -1332,6 +1392,24 @@ pub const DEFAULT_TIME_RES_SECS: i64 = 60;
 /// The default rows-per-batch chunk size, shared by the serde default and
 /// the Python constructor's signature.
 pub const DEFAULT_OUTPUT_CHUNK_SIZE: usize = 10_000;
+
+/// The default minimum HVAC runtime fraction for a seasonal COP to be
+/// reported: 1% of the run's steps. Below it the season is dominated by
+/// standby draw and reports no COP.
+pub const DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION: f64 = 0.01;
+
+/// The default minimum HVAC delivered energy in joules for a seasonal COP
+/// to be reported: 3.6 MJ, i.e. 1.0 kWh. Below it the delivered load is
+/// noise relative to standby draw and reports no COP.
+pub const DEFAULT_METRICS_MIN_HVAC_DELIVERED_J: f64 = 3_600_000.0;
+
+fn default_metrics_min_hvac_runtime_fraction() -> f64 {
+    DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION
+}
+
+fn default_metrics_min_hvac_delivered_j() -> f64 {
+    DEFAULT_METRICS_MIN_HVAC_DELIVERED_J
+}
 
 /// The highest `output_verbosity` a report's `Selection::Verbosity`
 /// accepts. Public because every surface that builds a verbosity selection
@@ -1855,6 +1933,131 @@ setpoint_deadband_c = -0.1
         );
     }
 
+    /// A minimal config takes the documented HVAC COP guard defaults.
+    #[test]
+    fn minimal_config_defaults_the_hvac_cop_guards() {
+        let toml = r#"
+start_time = "2024-01-01T00:00:00Z"
+duration = 3600
+"#;
+        let cfg = SimulationConfig::from_toml(toml).expect("parse minimal config");
+        assert_eq!(
+            cfg.metrics_min_hvac_runtime_fraction,
+            DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION
+        );
+        assert_eq!(cfg.metrics_min_hvac_runtime_fraction, 0.01);
+        assert_eq!(
+            cfg.metrics_min_hvac_delivered_j,
+            DEFAULT_METRICS_MIN_HVAC_DELIVERED_J
+        );
+        assert_eq!(cfg.metrics_min_hvac_delivered_j, 3_600_000.0);
+    }
+
+    /// Explicit guard thresholds survive a TOML round trip.
+    #[test]
+    fn hvac_cop_guard_thresholds_round_trip_through_toml() {
+        let toml = r#"
+start_time = "2024-01-01T00:00:00Z"
+duration = 3600
+metrics_min_hvac_runtime_fraction = 0.25
+metrics_min_hvac_delivered_j = 7_200_000.0
+"#;
+        let cfg = SimulationConfig::from_toml(toml).expect("parse explicit guards");
+        assert_eq!(cfg.metrics_min_hvac_runtime_fraction, 0.25);
+        assert_eq!(cfg.metrics_min_hvac_delivered_j, 7_200_000.0);
+        let serialized = cfg.to_toml().expect("serialize the config");
+        let round_tripped =
+            SimulationConfig::from_toml(&serialized).expect("re-parse the serialized config");
+        assert_eq!(cfg, round_tripped);
+    }
+
+    /// The inclusive guard boundaries validate.
+    #[test]
+    fn hvac_cop_guard_boundary_values_validate() {
+        for runtime_fraction in [0.0, 0.01, 1.0] {
+            let cfg = config_with_guards(runtime_fraction, DEFAULT_METRICS_MIN_HVAC_DELIVERED_J);
+            cfg.validate().unwrap_or_else(|err| {
+                panic!("runtime fraction {runtime_fraction} must validate: {err}")
+            });
+        }
+        for delivered_j in [0.0, DEFAULT_METRICS_MIN_HVAC_DELIVERED_J] {
+            let cfg = config_with_guards(DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION, delivered_j);
+            cfg.validate()
+                .unwrap_or_else(|err| panic!("delivered {delivered_j} J must validate: {err}"));
+        }
+    }
+
+    /// Out-of-range or non-finite guard thresholds fail closed naming the field
+    /// and the bound.
+    #[test]
+    fn invalid_hvac_cop_guards_fail_closed() {
+        for runtime_fraction in [-0.01, 1.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let cfg = config_with_guards(runtime_fraction, DEFAULT_METRICS_MIN_HVAC_DELIVERED_J);
+            let err = cfg
+                .validate()
+                .expect_err("an out-of-range runtime fraction must fail");
+            assert!(
+                matches!(err, ConfigError::Validation(ref msg)
+                    if msg.contains("metrics_min_hvac_runtime_fraction")
+                        && msg.contains("[0.0, 1.0]")),
+                "runtime fraction {runtime_fraction} must name the field and bound: {err}"
+            );
+        }
+        for delivered_j in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let cfg = config_with_guards(DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION, delivered_j);
+            let err = cfg
+                .validate()
+                .expect_err("an out-of-range delivered energy must fail");
+            assert!(
+                matches!(err, ConfigError::Validation(ref msg)
+                    if msg.contains("metrics_min_hvac_delivered_j")
+                        && msg.contains(">= 0.0")),
+                "delivered {delivered_j} J must name the field and bound: {err}"
+            );
+        }
+    }
+
+    /// Non-finite guard thresholds in TOML fail validation with the same
+    /// field-specific errors as a Rust-built config.
+    #[test]
+    fn non_finite_hvac_cop_guards_in_toml_fail_closed() {
+        for (field, bound) in [
+            ("metrics_min_hvac_runtime_fraction", "[0.0, 1.0]"),
+            ("metrics_min_hvac_delivered_j", ">= 0.0"),
+        ] {
+            for value in ["nan", "inf", "-inf"] {
+                let toml = format!(
+                    "start_time = \"2024-01-01T00:00:00Z\"\nduration = 3600\n{field} = {value}\n"
+                );
+                let err = SimulationConfig::from_toml(&toml)
+                    .expect_err("a non-finite TOML guard must fail validation");
+                assert!(
+                    matches!(err, ConfigError::Validation(ref msg)
+                        if msg.contains(field) && msg.contains(bound)),
+                    "{field} = {value} must name the field and bound: {err}"
+                );
+            }
+        }
+    }
+
+    /// A minimal valid config with the guard thresholds overridden, for
+    /// exercising `validate` directly on a Rust-built config.
+    fn config_with_guards(
+        metrics_min_hvac_runtime_fraction: f64,
+        metrics_min_hvac_delivered_j: f64,
+    ) -> SimulationConfig {
+        let mut cfg = SimulationConfig::from_toml(
+            r#"
+start_time = "2024-01-01T00:00:00Z"
+duration = 3600
+"#,
+        )
+        .expect("parse minimal config");
+        cfg.metrics_min_hvac_runtime_fraction = metrics_min_hvac_runtime_fraction;
+        cfg.metrics_min_hvac_delivered_j = metrics_min_hvac_delivered_j;
+        cfg
+    }
+
     #[test]
     fn simulation_config_implements_serialize() {
         fn _assert_serialize<T: serde::Serialize>() {}
@@ -2343,6 +2546,8 @@ max_evictions = 0
     #[test]
     fn time_res_beyond_u32_seconds_is_an_error() {
         let cfg = SimulationConfig {
+            metrics_min_hvac_runtime_fraction: DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+            metrics_min_hvac_delivered_j: DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
             daylight_saving: DaylightSavingMode::default(),
             grid: Default::default(),
             max_memory_rows: None,
@@ -2407,6 +2612,8 @@ destination = { csv = { path = "/tmp/sim_output.csv" } }
         let toml_err = SimulationConfig::from_toml(toml)
             .expect_err("a duplicate report path is a validate error on the TOML path too");
         let built = SimulationConfig {
+            metrics_min_hvac_runtime_fraction: DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+            metrics_min_hvac_delivered_j: DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
             daylight_saving: DaylightSavingMode::default(),
             grid: Default::default(),
             max_memory_rows: None,
@@ -2459,6 +2666,8 @@ latitude_deg = 95.0
         let toml_err = SimulationConfig::from_toml(toml)
             .expect_err("an out-of-range site coordinate is a validate error on the TOML path too");
         let built = SimulationConfig {
+            metrics_min_hvac_runtime_fraction: DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+            metrics_min_hvac_delivered_j: DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
             daylight_saving: DaylightSavingMode::default(),
             grid: Default::default(),
             max_memory_rows: None,
@@ -2901,6 +3110,8 @@ utc_offset_h = -7.0
         };
         fn config_for_warmup(warmup: WarmupConfig) -> SimulationConfig {
             SimulationConfig {
+                metrics_min_hvac_runtime_fraction: DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+                metrics_min_hvac_delivered_j: DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
                 daylight_saving: DaylightSavingMode::default(),
                 grid: Default::default(),
                 max_memory_rows: None,

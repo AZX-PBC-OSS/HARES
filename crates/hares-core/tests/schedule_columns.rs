@@ -98,6 +98,8 @@ fn sim_config_from_manifest(manifest: &toml::Value) -> SimulationConfig {
         .and_then(|v| v.as_integer())
         .expect("time_res seconds");
     SimulationConfig {
+        metrics_min_hvac_runtime_fraction: hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+        metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
         daylight_saving: hares_input::DaylightSavingMode::default(),
         grid: Default::default(),
         max_memory_rows: None,
@@ -312,6 +314,8 @@ fn a_microwave_column_on_an_os_hpxml_building_counts_only_the_residual_mels() {
 fn bldg0176775_dwelling(schedule_path: &Path) -> Dwelling {
     let bldg = project_root().join("tests/fixtures/resstock/2025.1/bldg0176775");
     let sim = SimulationConfig {
+        metrics_min_hvac_runtime_fraction: hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+        metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
         daylight_saving: hares_input::DaylightSavingMode::default(),
         grid: Default::default(),
         max_memory_rows: None,

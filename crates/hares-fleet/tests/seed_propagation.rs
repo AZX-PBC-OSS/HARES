@@ -46,6 +46,9 @@ fn cz5a_config(master_seed: u64, bldg_id: i64) -> DwellingConfig {
         ),
         settings: DwellingSettings::new(
             hares_input::SimulationConfig {
+                metrics_min_hvac_runtime_fraction:
+                    hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+                metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
                 daylight_saving: hares_input::DaylightSavingMode::default(),
                 grid: Default::default(),
                 scenario_seed: None,
@@ -97,6 +100,9 @@ fn coordinate_lookup_config(bldg_id: i64) -> DwellingConfig {
         defaults: hares_input::DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: DwellingSettings::new(
             hares_input::SimulationConfig {
+                metrics_min_hvac_runtime_fraction:
+                    hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+                metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
                 daylight_saving: hares_input::DaylightSavingMode::default(),
                 grid: Default::default(),
                 scenario_seed: None,

@@ -75,6 +75,9 @@ fn cross_offset_homes_align_on_the_start_instant() {
             defaults: DefaultsSource::directory(repo_defaults_path()),
             settings: DwellingSettings::new(
                 SimulationConfig {
+                    metrics_min_hvac_runtime_fraction:
+                        hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+                    metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
                     daylight_saving: hares_input::DaylightSavingMode::default(),
                     grid: Default::default(),
                     max_memory_rows: None,
@@ -210,6 +213,9 @@ fn mixed_offset_config(
         defaults: DefaultsSource::directory(repo_defaults_path()),
         settings: DwellingSettings::new(
             SimulationConfig {
+                metrics_min_hvac_runtime_fraction:
+                    hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+                metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
                 daylight_saving: hares_input::DaylightSavingMode::default(),
                 grid: Default::default(),
                 max_memory_rows: None,
@@ -679,6 +685,9 @@ fn single_offset_config(bldg_id: i64, home: &str, weather: &str) -> DwellingConf
         defaults: DefaultsSource::directory(repo_defaults_path()),
         settings: DwellingSettings::new(
             SimulationConfig {
+                metrics_min_hvac_runtime_fraction:
+                    hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+                metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
                 daylight_saving: hares_input::DaylightSavingMode::default(),
                 grid: Default::default(),
                 max_memory_rows: None,
@@ -879,6 +888,9 @@ fn heterogeneous_time_grid_is_an_error() {
         defaults: DefaultsSource::directory(repo_defaults_path()),
         settings: DwellingSettings::new(
             SimulationConfig {
+                metrics_min_hvac_runtime_fraction:
+                    hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+                metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
                 daylight_saving: hares_input::DaylightSavingMode::default(),
                 grid: Default::default(),
                 max_memory_rows: None,
