@@ -3258,3 +3258,71 @@ moves downward on the full-year fixtures and upward on the shorter DER and
 economizer fixtures. The ten moving slab-bearing golden manifests are
 re-captured; `resstock_2025_fleet` and `fleet_same_offset_300s` are
 bitwise identical. See `docs/alignment/DIVERGENCES.md` D-043 and D-018.
+
+## ASHRAE 152 DSE is the sole HPXML duct-leakage infiltration owner
+
+An HPXML duct system leaks air through two distinct paths, and HARES
+charges each one exactly once. The ASHRAE 152 duct distribution
+efficiency (DSE) path already folds the fan-on infiltration interaction
+into its load factor: `hares-physics::ashrae152::calculate_dse` resolves
+the supply and return leakage flows from either a direct fraction or a
+`CFM25` measurement, evaluates
+`infil_fan_off = 0.35 * house_volume_ft3 / 60.0` in IP units, applies the
+superposition `(infil_fan_off^1.5 +/- imb_flow^1.5)^0.67`, and carries
+the difference from the fan-off baseline into the seasonal DSE for both
+`Percent` and `CFM25` ducts. `imb_flow` is the absolute supply-return
+leakage imbalance; a depressurisation whose imbalance exceeds the fan-off
+baseline drives the infiltration term to zero.
+
+Charging the same leakage a second time as a dynamic per-step
+infiltration in `ThermalSolver` double-counts it. HARES previously
+aggregated HPXML `Percent` leakage into
+`ThermalSolverConfig::{supply_duct_leakage_m3_s, return_duct_leakage_m3_s}`
+in `build_default_solvers`, so an HPXML-built dwelling paid the ASHRAE
+152 infiltration term twice on every HVAC-active step. That aggregation
+is removed: an HPXML-built dwelling leaves both dynamic fields at their
+`0.0` default and ASHRAE 152 DSE is the sole owner. This matches the
+vendored OCHRE reference (`ochre/utils/equipment.py` applies DSE only;
+its envelope model carries no dynamic duct-leakage infiltration) and
+OpenStudio-HPXML, which treats detailed EMS dynamic ducts and static DSE
+as mutually exclusive rather than combining them.
+
+The two dynamic fields remain public and functional for a standalone,
+non-DSE `ThermalSolver` caller that models ducts itself. Their
+`duct_leakage_infiltration_m3_s` interaction is evaluated in the IP units
+for which ASHRAE 152 defines its empirical equation. The expression is not
+unit-scale invariant (`1.5 * 0.67 = 1.005`, not `1.0`), so direct SI
+evaluation would not reproduce the standard: the function converts the
+house volume to `ft^3` and the leakage flows to `CFM`, evaluates the three
+branches against `infil_fan_off_cfm`, and scales the caller's base
+infiltration by the dimensionless `adjusted / infil_fan_off` ratio. With
+nonzero leakage, it returns `0.0` when the base rate or the fan-off
+baseline is zero; it passes the base rate through unchanged when both
+leakage flows are zero. For the canonical `75 / 25 CFM25` system in a
+`21,600 ft^3` house the ratio is `1.1896689`.
+
+`CFM25` precedence is resolved per duct, with presence aggregated per
+side. `compute_duct_dse_params` records
+`supply_cfm25_present` / `return_cfm25_present` when a duct
+carries a `CFM25` measurement, including an explicit `Some(0.0)` for
+tight ducts, and a present measurement overrides that duct's stale
+`leakage_fraction` and suppresses the zone type's default leakage class
+fallback. Independent `Percent` and `CFM25` ducts on the same side
+describe distinct leak paths, so `resolve_side_leakage` adds their
+resolved fractions and fails closed with a typed error when the sum
+leaves `[0, 1)`; a non-finite or negative programmatic `CFM25` is
+rejected at the same boundary.
+
+Measured direction: removing the second, fan-gated infiltration charge
+lowers heating draw on all nine `Percent`-ducted golden manifests. Net
+infiltration load generally becomes less negative, with fixture-specific
+exceptions such as `der_pv_battery_ev_900s` (-0.5431 to -0.5438 kWh).
+For example, `consumer_shape_900s` heating moves 1529.75 to 1527.13 kWh,
+`full_year_hourly` 7920.46 to 7919.91 kWh, and `full_year_900s_dst`
+9908.08 to 9904.34 kWh. The three unaffected manifests are
+bitwise identical: `der_pv_battery_900s` declares `CFM25` leakage,
+`fleet_same_offset_300s` models no ducts, and `resstock_2025_fleet`'s
+sole ok home has no ducts. The `cz4a_ashp_hpwh` fixture's pinned
+per-step diagnostics snapshot
+(`crates/hares-core/tests/fixtures/diagnostics_cz4a.csv`) is re-captured
+with the same cause.

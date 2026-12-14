@@ -18,6 +18,7 @@ use chrono::{DateTime, Duration};
 
 use hares_input::defaults::DefaultsStore;
 use hares_input::hpxml::DuctLocation;
+use hares_input::hpxml::DuctType;
 use hares_input::hpxml::HpxmlError;
 use hares_input::hpxml::ZoneType;
 use hares_input::hpxml::building::parse_building;
@@ -4208,6 +4209,91 @@ fn parse_ochre_sample(sample: &str) -> hares_input::Building {
     parse_hpxml(&path).unwrap_or_else(|e| panic!("{sample} should parse: {e:?}"))
 }
 
+/// The heating and cooling ASHRAE 152 DSE a fixture's unconditioned ducts
+/// resolve to through the real parse-to-resolve path, with the resolved
+/// equipment capacities that set the fan flows.
+struct DuctDse {
+    heating: f64,
+    heating_capacity_w: f64,
+    cooling: f64,
+    cooling_capacity_w: f64,
+}
+
+fn resolve_duct_dse(building: &hares_input::Building) -> DuctDse {
+    use hares_equipment::hvac::cooling_config::CentralAirConditionerConfig;
+    use hares_equipment::hvac::heating_config::GasFurnaceConfig;
+
+    let specs = resolve_equipment(
+        building,
+        building.climate_zone_iecc.as_deref(),
+        None,
+        &DefaultsStore::empty(),
+        None,
+        &mut Vec::new(),
+    )
+    .expect("the building must resolve");
+    let furnace = specs
+        .iter()
+        .find(|spec| spec.name == "Gas Furnace")
+        .expect("the building must resolve a gas furnace");
+    let furnace_cfg: GasFurnaceConfig = furnace
+        .typed_config
+        .as_ref()
+        .expect("the gas furnace must carry a typed config")
+        .typed()
+        .expect("the gas furnace typed config must deserialize");
+    let ac = specs
+        .iter()
+        .find(|spec| spec.name == "Air Conditioner")
+        .expect("the building must resolve a central AC");
+    let ac_cfg: CentralAirConditionerConfig = ac
+        .typed_config
+        .as_ref()
+        .expect("the central AC must carry a typed config")
+        .typed()
+        .expect("the central AC typed config must deserialize");
+
+    DuctDse {
+        heating: furnace_cfg.ducts.dse_heat.expect("heating DSE"),
+        heating_capacity_w: furnace
+            .parameters
+            .get("heating_capacity_w")
+            .and_then(|v| v.as_f64())
+            .expect("the gas furnace must carry a resolved heating capacity"),
+        cooling: ac_cfg.duct.dse_cool.expect("cooling DSE"),
+        cooling_capacity_w: ac
+            .parameters
+            .get("cooling_capacity_w")
+            .and_then(|v| v.as_f64())
+            .expect("the central AC must carry a resolved cooling capacity"),
+    }
+}
+
+/// The fan flow the ASHRAE 152 DSE path derives from a capacity at the given
+/// nominal airflow (350 CFM/ton heating, 400 CFM/ton cooling).
+fn fan_flow_cfm(capacity_w: f64, cfm_per_ton: f64) -> f64 {
+    use hares_physics::constants::{CFM_TO_M3_S, W_PER_TON};
+    capacity_w * (cfm_per_ton * CFM_TO_M3_S / W_PER_TON) / CFM_TO_M3_S
+}
+
+/// A copy of the building with every `CFM25` duct measurement replaced by the
+/// equivalent dimensionless fraction for `fan_flow_cfm`, leaving the duct
+/// geometry and routing untouched.
+fn cfm25_as_direct_fraction(
+    building: &hares_input::Building,
+    fan_flow_cfm: f64,
+) -> hares_input::Building {
+    let mut equivalent = building.clone();
+    for zone in &mut equivalent.zones {
+        for duct in &mut zone.duct_systems {
+            if let Some(cfm25) = duct.leakage_cfm25.take() {
+                duct.leakage_fraction = Some(cfm25 / fan_flow_cfm);
+            }
+        }
+    }
+    equivalent
+}
+
 /// `living space` is HPXML's standard label for ducts in the conditioned
 /// space. They attach to the conditioned zone with no duct warning, so they
 /// are not routed to a fabricated zone and silently dropped.
@@ -4381,6 +4467,59 @@ fn unconditioned_basement_ducts_resolve_to_the_foundation_dse_zone() {
     assert!(
         dse_cool.is_finite() && dse_cool > 0.0 && dse_cool < 1.0,
         "dse_cool={dse_cool}"
+    );
+}
+
+/// The unconditioned attic ducts in `base-pv-battery` declare their leakage as
+/// `CFM25` (75 supply / 25 return). The real parse-to-resolve path must reach
+/// both heating and cooling ASHRAE 152 DSE, matching the DSE of the same ducts
+/// expressed as the equivalent direct fraction.
+#[test]
+fn cfm25_unconditioned_ducts_match_the_equivalent_direct_fraction_dse() {
+    let building = parse_ochre_sample("base-pv-battery.xml");
+    for (duct_type, expected_cfm25) in [(DuctType::Supply, 75.0), (DuctType::Return, 25.0)] {
+        let actual = building
+            .zones
+            .iter()
+            .flat_map(|zone| &zone.duct_systems)
+            .find(|duct| duct.duct_type == duct_type)
+            .and_then(|duct| duct.leakage_cfm25);
+        assert_eq!(
+            actual,
+            Some(expected_cfm25),
+            "the real fixture must preserve its {duct_type:?} CFM25 measurement"
+        );
+    }
+    let cfm25_dse = resolve_duct_dse(&building);
+    assert!(
+        cfm25_dse.heating.is_finite() && (0.0..1.0).contains(&cfm25_dse.heating),
+        "the CFM25 ducts must reach a real heating DSE, got {}",
+        cfm25_dse.heating
+    );
+    assert!(
+        cfm25_dse.cooling.is_finite() && (0.0..1.0).contains(&cfm25_dse.cooling),
+        "the CFM25 ducts must reach a real cooling DSE, got {}",
+        cfm25_dse.cooling
+    );
+
+    // Heating and cooling use different fan flows (350 vs 400 CFM/ton), so the
+    // equivalent direct fraction differs per axis.
+    let heating_equivalent =
+        cfm25_as_direct_fraction(&building, fan_flow_cfm(cfm25_dse.heating_capacity_w, 350.0));
+    let cooling_equivalent =
+        cfm25_as_direct_fraction(&building, fan_flow_cfm(cfm25_dse.cooling_capacity_w, 400.0));
+
+    let heating_direct = resolve_duct_dse(&heating_equivalent).heating;
+    let cooling_direct = resolve_duct_dse(&cooling_equivalent).cooling;
+    assert!(
+        (cfm25_dse.heating - heating_direct).abs() < 1e-12,
+        "heating DSE from CFM25 ({}) must match the direct fraction ({heating_direct})",
+        cfm25_dse.heating
+    );
+    assert!(
+        (cfm25_dse.cooling - cooling_direct).abs() < 1e-12,
+        "cooling DSE from CFM25 ({}) must match the direct fraction ({cooling_direct})",
+        cfm25_dse.cooling
     );
 }
 

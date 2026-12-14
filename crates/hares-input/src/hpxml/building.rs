@@ -4198,8 +4198,7 @@ fn parse_duct_systems(
                         "hpxml",
                         format!(
                             "duct '{id}' omits DuctLocation; no location default is applied, \
-                             so the duct is excluded from ASHRAE 152 DSE and section 9.3 \
-                             duct-leakage infiltration"
+                             so the duct is excluded from ASHRAE 152 DSE"
                         ),
                     ));
                     continue;
@@ -4212,8 +4211,7 @@ fn parse_duct_systems(
                     "hpxml",
                     format!(
                         "duct '{}' has DuctLocation '{}'; this location has no modeled \
-                         thermal zone, so the duct is excluded from ASHRAE 152 DSE and \
-                         section 9.3 duct-leakage infiltration",
+                         thermal zone, so the duct is excluded from ASHRAE 152 DSE",
                         duct.id, duct.raw_location
                     ),
                 ));
@@ -12991,8 +12989,7 @@ mod tests {
             assert_eq!(warnings.len(), 1, "{location}: {warnings:?}");
             let expected = format!(
                 "duct 'Duct1' has DuctLocation '{location}'; this location has no modeled \
-                 thermal zone, so the duct is excluded from ASHRAE 152 DSE and section 9.3 \
-                 duct-leakage infiltration"
+                 thermal zone, so the duct is excluded from ASHRAE 152 DSE"
             );
             assert_eq!(warnings[0], expected.as_str(), "{location}");
             assert_eq!(
@@ -13025,8 +13022,7 @@ mod tests {
         let warnings = duct_warnings(&building);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         let expected = "duct 'Duct1' omits DuctLocation; no location default is applied, \
-             so the duct is excluded from ASHRAE 152 DSE and section 9.3 \
-             duct-leakage infiltration";
+             so the duct is excluded from ASHRAE 152 DSE";
         assert_eq!(warnings[0], expected);
         assert_eq!(
             building

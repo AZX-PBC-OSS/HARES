@@ -13,6 +13,34 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Changed: HPXML duct leakage is now charged exactly once. The ASHRAE 152
+  duct distribution efficiency path already folds the fan-on infiltration
+  interaction into its load factor for both `Percent` and `CFM25` ducts,
+  so an HPXML-built dwelling no longer also receives the same leakage as a
+  dynamic per-step infiltration; the thermal solver's
+  `supply_duct_leakage_m3_s` and `return_duct_leakage_m3_s` fields remain
+  available for standalone non-DSE models and stay `0.0` for HPXML
+  dwellings. The standalone duct-leakage superposition now evaluates the
+  ASHRAE 152 interaction in the IP units for which the standard defines its
+  empirical `1.5` and `0.67` exponents, instead of evaluating them directly
+  in SI. `CFM25` leakage presence is now tracked per duct, so an explicit
+  `CFM25` measurement (including `0.0` for tight ducts) overrides a stale
+  fraction and suppresses the zone-type default leakage class, and
+  independent `Percent` and `CFM25` ducts on one side add their resolved
+  fractions and fail closed outside `[0, 1)`. Nine `Percent`-ducted golden
+  manifests are re-captured with a small fall in heating draw
+  (`consumer_shape_900s` heating 1529.75 to 1527.13 kWh, `full_year_hourly`
+  7920.46 to 7919.91 kWh, `full_year_900s_dst` 9908.08 to 9904.34 kWh,
+  `economizer_shoulder_season` 216.14 to 216.12 kWh, `weather_wrap_900s`
+  282.66 to 282.62 kWh, `month_boundary_billing_3600s` 650.01 to 649.96 kWh,
+  `leap_year_february_900s` 190.21 to 190.20 kWh, `der_pv_battery_ev_900s`
+  7.0318 to 7.0316 kWh, and `fleet_mixed_offset`'s `bldg0176227` home
+  57.58 to 57.52 kWh); `der_pv_battery_900s`, `fleet_same_offset_300s` and
+  `resstock_2025_fleet` stay bitwise identical. `CHECKPOINT_VERSION`
+  remains `30` and the public Rust and Python APIs are unchanged. See
+  [docs/python.md](docs/python.md) under "Numeric changes" and
+  [docs/PHYSICS_DECISIONS.md](docs/PHYSICS_DECISIONS.md).
+
 - Changed: single-speed air-source heat pumps (`ASHP`/`MSHP` heater and
   cooler) now resolve their seasonal `HSPF` to the 47 F gross rated
   compressor `COP` through the OpenStudio-HPXML regression instead of
@@ -166,11 +194,10 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   zone the building does not declare now fails parsing closed with a typed
   error; a valid nonthermal location (such as `"under slab"` or `"outside"`)
   or an omitted `<DuctLocation>` records a structured `"hpxml"` warning and
-  excludes the duct from ASHRAE 152 DSE and section 9.3 duct-leakage
-  infiltration instead of attaching it to a fabricated zone. Section 9.3
-  duct-leakage aggregation also skips `InsideConditionedSpace` ducts directly
-  for parity with `compute_duct_dse_params`. All twelve `frame_golden`
-  manifests remain bitwise identical.
+  excludes the duct from ASHRAE 152 DSE instead of attaching it to a
+  fabricated zone. The resolver also skips `InsideConditionedSpace` ducts
+  directly, so neither location contributes duct losses or leakage-induced
+  infiltration. All twelve `frame_golden` manifests remain bitwise identical.
 
 - Changed: a slab floor's ground coupling is now the ISO 13370:2017
   reduced annual-harmonic model instead of the legacy F-factor perimeter
@@ -253,7 +280,7 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   had divided every `Percent` value by 100, under-counting supply and
   return duct leakage 100 times, which raised the ASHRAE 152 duct
   distribution efficiency toward unity, suppressed duct loss, and reduced
-  any section 9.3 duct-imbalance infiltration. The `<TotalOrToOutside>`
+  the duct-imbalance infiltration term. The `<TotalOrToOutside>`
   element is now required and
   validated per `<AirDistribution>`, and a missing `<Units>`, `<Value>`
   or `<TotalOrToOutside>`, an out-of-range fraction, an unrecognized

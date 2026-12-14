@@ -1,23 +1,34 @@
-//! End-to-end duct-leakage physics from a real ResStock HPXML fixture.
+//! End-to-end duct-leakage physics from real HPXML fixtures.
 //!
-//! The fixture's `<DuctLeakage>` measurements declare supply and return
-//! leakage as HPXML `Percent` values that are already dimensionless
-//! fractions (`0.067` and `0.033`). This suite drives the real `Dwelling`
-//! entry point and pins the three links the fix must keep connected: the
-//! parser stores the fractions verbatim, the ASHRAE 152 duct distribution
-//! efficiency the HVAC equipment applies is materially lower than a
-//! negligible-leakage control, and the thermal solver's section 9.3
-//! duct-leakage infiltration uses the true fractions.
+//! The fixtures declare their duct leakage through HPXML `Percent` and
+//! `CFM25` measurements. This suite drives the real `Dwelling` entry point
+//! and pins the single-owner contract: the parser keeps the declared leakage,
+//! the ASHRAE 152 duct distribution efficiency the HVAC equipment applies is
+//! materially lower than a lower-leakage control, and the thermal solver's
+//! standalone duct-leakage infiltration fields stay zero because DSE already
+//! folds the leakage into its load factor. A synthetic `ThermalSolver` case
+//! pins the standalone, non-DSE path's IP-consistent superposition ratio.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use chrono::{DateTime, FixedOffset};
+use chrono::{DateTime, FixedOffset, TimeZone};
 use hares_core::Dwelling;
+use hares_envelope::{
+    InfiltrationMethod, OutputMapping, StateSpaceModel, StateSpaceWiring, ThermalSolver,
+    ThermalSolverConfig,
+};
 use hares_input::hpxml::{DuctType, ZoneType};
-use hares_physics::constants::{CFM_TO_M3_S, W_PER_TON};
+use hares_physics::constants::CFM_TO_M3_S;
+use hares_physics::units::volume_ft3_to_m3;
+use hares_types::{
+    DomainSolver, EnvironmentState, GridState, PortSlots, ThermalAccumulator, ThermalCategory,
+    WeatherState, ZoneId, ZoneState,
+};
+use nalgebra::DMatrix;
 
-/// The fixture's declared supply and return leakage fractions (HPXML
-/// `Percent` is a dimensionless fraction, not a percentage).
+/// The ResStock fixture's declared supply and return leakage fractions
+/// (HPXML `Percent` is a dimensionless fraction, not a percentage).
 const SUPPLY_LEAKAGE: f64 = 0.067;
 const RETURN_LEAKAGE: f64 = 0.033;
 /// The control's leakage: 100 times smaller, the under-count the pre-fix
@@ -25,9 +36,9 @@ const RETURN_LEAKAGE: f64 = 0.033;
 const CONTROL_SUPPLY_LEAKAGE: f64 = 0.00067;
 const CONTROL_RETURN_LEAKAGE: f64 = 0.00033;
 
-/// The rated fan flow the solver's section 9.3 estimate uses: the standard
-/// 350 CFM/ton midpoint (the same constant `solver_builder.rs` reads).
-const AIRFLOW_CFM_PER_TON: f64 = 350.0;
+/// The unconditioned-sample fixture's declared CFM25 leakage (supply/return).
+const SAMPLE_SUPPLY_CFM25: f64 = 75.0;
+const SAMPLE_RETURN_CFM25: f64 = 25.0;
 
 /// The fixture's simulation window and step, matching its committed
 /// `config.toml`.
@@ -47,8 +58,8 @@ fn start_time() -> DateTime<FixedOffset> {
         .expect("the fixture start time parses")
 }
 
-/// Builds the fixture's dwelling through the production `Dwelling` entry
-/// point on the fixture's own window.
+/// Builds the ResStock fixture's dwelling through the production `Dwelling`
+/// entry point on the fixture's own window.
 fn build(hpxml: &Path) -> Dwelling {
     let dir = fixture_dir();
     Dwelling::from_hpxml(
@@ -60,6 +71,24 @@ fn build(hpxml: &Path) -> Dwelling {
         DURATION,
         None,
         &project_root().join("python/hares/defaults"),
+    )
+    .unwrap_or_else(|err| panic!("{}: dwelling builds: {err}", hpxml.display()))
+}
+
+/// Builds an OCHRE sample fixture through the production `Dwelling` entry
+/// point on the shared BEopt schedule and parity weather.
+fn build_ochre_sample(hpxml: &Path) -> Dwelling {
+    let root = project_root();
+    Dwelling::from_hpxml(
+        hpxml,
+        &root.join("data/examples/BEopt_example_schedule.csv"),
+        &root.join("tests/fixtures/parity/cz4a_ashp_hpwh/weather.epw"),
+        DateTime::parse_from_rfc3339("2023-01-15T00:00:00-07:00")
+            .expect("the sample start time parses"),
+        TIME_RES,
+        DURATION,
+        Some(serde_json::json!({"Battery": {"bms_mode": "\"Manual\""}})),
+        &root.join("python/hares/defaults"),
     )
     .unwrap_or_else(|err| panic!("{}: dwelling builds: {err}", hpxml.display()))
 }
@@ -95,6 +124,30 @@ fn resolved_leakage(dwelling: &Dwelling) -> (Vec<f64>, Vec<f64>) {
     (supply, ret)
 }
 
+/// The unconditioned zones' supply and return `CFM25` measurements, read
+/// from the building the production `Dwelling` parsed.
+fn resolved_cfm25(dwelling: &Dwelling) -> (Vec<f64>, Vec<f64>) {
+    let building = dwelling.blueprint().inputs().hpxml.building();
+    let mut supply = Vec::new();
+    let mut ret = Vec::new();
+    for zone in &building.zones {
+        if matches!(zone.zone_type, ZoneType::Conditioned) {
+            continue;
+        }
+        for duct in &zone.duct_systems {
+            let Some(cfm25) = duct.leakage_cfm25 else {
+                continue;
+            };
+            match duct.duct_type {
+                DuctType::Supply => supply.push(cfm25),
+                DuctType::Return => ret.push(cfm25),
+                DuctType::Unknown => {}
+            }
+        }
+    }
+    (supply, ret)
+}
+
 /// The fraction of the HVAC equipment's gross output that the ASHRAE 152
 /// DSE delivers to the conditioned zone, read from a stepped run as
 /// `delivered / (delivered + duct_loss)`. Both terms come from the thermal
@@ -117,11 +170,11 @@ fn observed_duct_dse(dwelling: &mut Dwelling, steps: usize) -> f64 {
     delivered_wh / (delivered_wh + duct_loss_wh)
 }
 
-/// The parser stores the fixture's HPXML `Percent` duct leakage verbatim and
-/// the thermal solver's section 9.3 infiltration multiplies the true
-/// fractions by the rated fan flow.
+/// The parser stores the fixture's HPXML `Percent` duct leakage verbatim
+/// while the thermal solver's standalone duct-leakage infiltration fields
+/// stay zero: the ASHRAE 152 DSE path is the sole HPXML owner.
 #[test]
-fn resstock_duct_leakage_fractions_reach_the_solver_infiltration() {
+fn resstock_percent_duct_leakage_stays_out_of_dynamic_infiltration() {
     let dwelling = build(&fixture_dir().join("building.xml"));
 
     let (supply, ret) = resolved_leakage(&dwelling);
@@ -138,32 +191,14 @@ fn resstock_duct_leakage_fractions_reach_the_solver_infiltration() {
          fraction {RETURN_LEAKAGE}, not a percentage-scaled value"
     );
 
-    let building = dwelling.blueprint().inputs().hpxml.building();
-    let capacity_w = building
-        .hvac_capacity_w
-        .expect("the fixture declares a space-conditioning capacity");
-    let fan_flow_m3_s = (capacity_w / W_PER_TON) * AIRFLOW_CFM_PER_TON * CFM_TO_M3_S;
-
     let config = dwelling.thermal_solver().config();
-    assert!(
-        approx_eq(
-            config.supply_duct_leakage_m3_s,
-            SUPPLY_LEAKAGE * fan_flow_m3_s,
-            1e-12
-        ),
-        "the solver's supply duct-leakage infiltration must be {} * fan flow, got {}",
-        SUPPLY_LEAKAGE,
-        config.supply_duct_leakage_m3_s
+    assert_eq!(
+        config.supply_duct_leakage_m3_s, 0.0,
+        "HPXML supply leakage must not reach the standalone dynamic field"
     );
-    assert!(
-        approx_eq(
-            config.return_duct_leakage_m3_s,
-            RETURN_LEAKAGE * fan_flow_m3_s,
-            1e-12
-        ),
-        "the solver's return duct-leakage infiltration must be {} * fan flow, got {}",
-        RETURN_LEAKAGE,
-        config.return_duct_leakage_m3_s
+    assert_eq!(
+        config.return_duct_leakage_m3_s, 0.0,
+        "HPXML return leakage must not reach the standalone dynamic field"
     );
 }
 
@@ -231,11 +266,11 @@ fn split_crawlspace_supply(xml: &str) -> String {
 }
 
 /// A 60/40 split of the fixture's single crawlspace supply duct and the
-/// unsplit control resolve to the same ASHRAE 152 DSE and the same section
-/// 9.3 duct-leakage infiltration: the parsed shares conserve the measurement
-/// instead of double-counting it on every same-side sibling.
+/// unsplit control resolve to the same ASHRAE 152 DSE while both leave the
+/// standalone dynamic duct-leakage fields at zero: the parsed shares conserve
+/// the measurement instead of double-counting it on every same-side sibling.
 #[test]
-fn split_crawlspace_supply_conserves_dse_and_infiltration() {
+fn split_crawlspace_supply_conserves_dse() {
     let xml = std::fs::read_to_string(fixture_dir().join("building.xml"))
         .expect("the fixture HPXML reads");
     let temp = tempfile::tempdir().expect("a temporary directory");
@@ -258,26 +293,17 @@ fn split_crawlspace_supply_conserves_dse_and_infiltration() {
         "the split supply shares must sum to {SUPPLY_LEAKAGE}, got {split_supply_sum}"
     );
 
-    let unsplit_config = unsplit.thermal_solver().config();
-    let split_config = split.thermal_solver().config();
-    assert!(
-        approx_eq(
-            split_config.supply_duct_leakage_m3_s,
-            unsplit_config.supply_duct_leakage_m3_s,
-            1e-12
-        ),
-        "section 9.3 supply infiltration must be conserved: split {} vs unsplit {}",
-        split_config.supply_duct_leakage_m3_s,
-        unsplit_config.supply_duct_leakage_m3_s
-    );
-    assert!(
-        approx_eq(
-            split_config.return_duct_leakage_m3_s,
-            unsplit_config.return_duct_leakage_m3_s,
-            1e-12
-        ),
-        "section 9.3 return infiltration must be conserved"
-    );
+    for (name, dwelling) in [("unsplit", &unsplit), ("split", &split)] {
+        let config = dwelling.thermal_solver().config();
+        assert_eq!(
+            config.supply_duct_leakage_m3_s, 0.0,
+            "{name}: HPXML supply leakage must not reach the standalone dynamic field"
+        );
+        assert_eq!(
+            config.return_duct_leakage_m3_s, 0.0,
+            "{name}: HPXML return leakage must not reach the standalone dynamic field"
+        );
+    }
 
     let unsplit_dse = observed_duct_dse(&mut unsplit, 1440);
     let split_dse = observed_duct_dse(&mut split, 1440);
@@ -285,5 +311,197 @@ fn split_crawlspace_supply_conserves_dse_and_infiltration() {
         approx_eq(split_dse, unsplit_dse, 1e-9),
         "the split and unsplit configurations must produce the same ASHRAE 152 \
          DSE: split {split_dse} vs unsplit {unsplit_dse}"
+    );
+}
+
+/// The CFM25 sample's leakage reaches the parser and the ASHRAE 152 DSE path
+/// while the standalone dynamic fields stay zero, and a zero-leakage control
+/// (explicit `0.0/0.0 CFM25`, which must not fall back to the zone's default
+/// leakage class) applies a materially higher DSE.
+#[test]
+fn ochre_cfm25_duct_leakage_reaches_dse_but_not_dynamic_infiltration() {
+    let sample = project_root().join("tests/fixtures/hpxml/ochre_samples/base-pv-battery.xml");
+    let xml = std::fs::read_to_string(&sample).expect("the sample HPXML reads");
+    let control_xml = xml
+        .replacen("<Value>75.0</Value>", "<Value>0.0</Value>", 1)
+        .replacen("<Value>25.0</Value>", "<Value>0.0</Value>", 1);
+    let temp = tempfile::tempdir().expect("a temporary directory");
+    let control_path = temp.path().join("base-pv-battery.xml");
+    std::fs::write(&control_path, control_xml).expect("the control HPXML writes");
+
+    let mut real = build_ochre_sample(&sample);
+    let mut control = build_ochre_sample(&control_path);
+
+    let (supply_cfm25, return_cfm25) = resolved_cfm25(&real);
+    assert_eq!(
+        supply_cfm25,
+        vec![SAMPLE_SUPPLY_CFM25],
+        "the CFM25 sample's supply measurement must reach the parsed ducts"
+    );
+    assert_eq!(
+        return_cfm25,
+        vec![SAMPLE_RETURN_CFM25],
+        "the CFM25 sample's return measurement must reach the parsed ducts"
+    );
+    let (control_supply, control_return) = resolved_cfm25(&control);
+    assert_eq!(control_supply, vec![0.0]);
+    assert_eq!(control_return, vec![0.0]);
+
+    for (name, dwelling) in [("real", &real), ("control", &control)] {
+        let config = dwelling.thermal_solver().config();
+        assert_eq!(
+            config.supply_duct_leakage_m3_s, 0.0,
+            "{name}: CFM25 leakage must not reach the standalone supply field"
+        );
+        assert_eq!(
+            config.return_duct_leakage_m3_s, 0.0,
+            "{name}: CFM25 leakage must not reach the standalone return field"
+        );
+    }
+
+    let real_dse = observed_duct_dse(&mut real, 1440);
+    let control_dse = observed_duct_dse(&mut control, 1440);
+    assert!(
+        real_dse + 0.01 < control_dse,
+        "the 75/25 CFM25 leakage must yield a materially lower DSE than the \
+         0.0/0.0 control: got {real_dse} vs {control_dse}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Standalone ThermalSolver: the non-DSE dynamic duct-leakage path
+// ---------------------------------------------------------------------------
+
+const ZONE: ZoneId = ZoneId(1);
+const UA_W_K: f64 = 20.0;
+const C_J_K: f64 = 200_000.0;
+const DT_S: f64 = 60.0;
+
+fn one_zone_env(zone_temp_c: f64, outdoor_temp_c: f64, volume_m3: f64) -> EnvironmentState {
+    EnvironmentState {
+        ambient_other_space_c: hares_types::AmbientOtherSpaceTemps::default(),
+        zones: vec![ZoneState {
+            id: ZONE,
+            temperature_c: zone_temp_c,
+            humidity_ratio: 0.008,
+            volume_m3,
+        }],
+        weather: WeatherState {
+            outdoor_temp_c,
+            outdoor_humidity_ratio: 0.004,
+            outdoor_wet_bulb_c: outdoor_temp_c - 5.0,
+            outdoor_enthalpy_j_kg: 22_800.0,
+            wind_speed_m_s: 0.0,
+            wind_dir_deg: 0.0,
+            ground_temp_c: outdoor_temp_c,
+            sky_temp_c: outdoor_temp_c - 5.0,
+            pressure_kpa: 101.325,
+            solar_irradiance: vec![],
+            ghi_w_m2: 0.0,
+            dni_w_m2: 0.0,
+            dhi_w_m2: 0.0,
+            solar_altitude_deg: 0.0,
+            solar_azimuth_deg: 180.0,
+            mains_temp_c: 15.0,
+            rainfall_m: 0.0,
+            ground_albedo: 0.2,
+            ground_t_mean_c: 10.0,
+            ground_t_amplitude_c: 0.0,
+            ground_phase_day: 35.0,
+            day_of_year: 1.0,
+        },
+        grid: GridState {
+            voltage_pu: 1.0,
+            frequency_hz: 60.0,
+            nominal_frequency_hz: 60.0,
+            island_bus_voltage_pu: None,
+            main_energized_fraction: 1.0,
+            sub_buses: Vec::new(),
+        },
+        schedule_row: None,
+        unavailable_periods: hares_types::UnavailablePeriodState::default(),
+        domains: hares_types::DomainSlots::default(),
+        equipment_telemetry: std::collections::HashMap::new(),
+        current_time: FixedOffset::east_opt(0)
+            .unwrap()
+            .with_ymd_and_hms(2026, 3, 20, 12, 0, 0)
+            .single()
+            .expect("valid timestamp"),
+        dst_offset_secs: 0,
+        time_res: chrono::Duration::seconds(DT_S as i64),
+        price_signal: Default::default(),
+        electrical: Default::default(),
+        equipment_core: Default::default(),
+    }
+}
+
+fn build_1r1c_solver(
+    env: &EnvironmentState,
+    indoor_temp_c: f64,
+    config: ThermalSolverConfig,
+) -> ThermalSolver {
+    let a_c = DMatrix::from_row_slice(1, 1, &[-UA_W_K / C_J_K]);
+    let b_c = DMatrix::from_row_slice(1, 2, &[UA_W_K / C_J_K, 1.0 / C_J_K]);
+    let mapping = OutputMapping {
+        output_count: 1,
+        node_to_output: vec![(0, 0, 1.0)],
+        input_to_output: vec![],
+    };
+    let model = StateSpaceModel::from_continuous(&a_c, &b_c, DT_S, &mapping)
+        .expect("1R1C state-space model must be stable");
+    let wiring = StateSpaceWiring {
+        zone_state_indices: std::collections::HashMap::from([(ZONE, 0)]),
+        zone_output_indices: std::collections::HashMap::from([(ZONE, 0)]),
+        zone_sensible_input_indices: std::collections::HashMap::from([(ZONE, 1)]),
+        outdoor_temp_input_indices: vec![0],
+        ground_temp_input_indices: vec![],
+        ground_temp_input_depths_m: vec![],
+        indoor_temp_input_indices: vec![],
+        solar_input_indices: std::collections::HashMap::new(),
+        c_zone_j_k: std::collections::HashMap::new(),
+        node_capacitances: std::collections::HashMap::new(),
+        node_index: std::collections::HashMap::new(),
+    };
+    ThermalSolver::new(model, wiring, config, DT_S, env, indoor_temp_c)
+        .expect("ThermalSolver construction must succeed")
+}
+
+/// A standalone `ThermalSolver` configured explicitly with non-HPXML dynamic
+/// duct leakage applies the fixed IP-consistent ASHRAE 152 superposition
+/// ratio when the HVAC fan is active. The real CFM25 sample's 75/25 CFM25 in
+/// a 21,600 ft^3 house gives an adjusted/baseline ratio of ~1.1896689.
+#[test]
+fn standalone_thermal_solver_applies_the_ip_superposition_ratio() {
+    let house_volume_ft3 = 21_600.0_f64;
+    let volume_m3 = volume_ft3_to_m3(house_volume_ft3);
+    let ach = 0.5_f64;
+    let base_infil_m3_s = ach * volume_m3 / 3600.0;
+
+    let env = one_zone_env(21.0, 5.0, volume_m3);
+    let config = ThermalSolverConfig {
+        indoor_zone_id: ZONE,
+        infiltration: vec![(ZONE, InfiltrationMethod::Ach { ach })],
+        supply_duct_leakage_m3_s: SAMPLE_SUPPLY_CFM25 * CFM_TO_M3_S,
+        return_duct_leakage_m3_s: SAMPLE_RETURN_CFM25 * CFM_TO_M3_S,
+        ..ThermalSolverConfig::new(ZONE)
+    };
+    let mut solver = build_1r1c_solver(&env, 21.0, config);
+
+    let mut ports = PortSlots {
+        thermal: vec![ThermalAccumulator::new(ZONE)],
+        ..Default::default()
+    };
+    // A non-zero HVAC heating contribution marks the fan active.
+    ports.thermal[0].add(5_000.0, 0.0, 0.0, ThermalCategory::HvacHeating);
+    solver
+        .resolve_new(&ports, &env, Duration::from_secs(DT_S as u64))
+        .expect("the standalone solver steps");
+
+    let raw_infiltration_m3_s = solver.component_gains().raw_infiltration_m3_s;
+    let ratio = raw_infiltration_m3_s / base_infil_m3_s;
+    assert!(
+        approx_eq(ratio, 1.189_668_9, 1e-6),
+        "the standalone dynamic duct leakage must apply the IP superposition \
+         ratio ~1.1896689, got {ratio}"
     );
 }
