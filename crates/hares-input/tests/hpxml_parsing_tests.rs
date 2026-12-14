@@ -4401,3 +4401,291 @@ fn explicit_slab_without_foundations_group_stays_warning_free() {
         building.parse_warnings
     );
 }
+
+// ===========================================================================
+// Per-AirDistribution multi-duct leakage apportionment
+// ===========================================================================
+
+fn duct_by_id<'a>(
+    building: &'a hares_input::Building,
+    id: &str,
+) -> &'a hares_input::hpxml::DuctSystem {
+    building
+        .zones
+        .iter()
+        .flat_map(|zone| &zone.duct_systems)
+        .find(|duct| duct.id == id)
+        .unwrap_or_else(|| panic!("duct '{id}' expected"))
+}
+
+fn duct_warning_messages(building: &hares_input::Building) -> Vec<&str> {
+    building
+        .parse_warnings
+        .iter()
+        .filter(|warning| warning.message.starts_with("duct '"))
+        .map(|warning| warning.message.as_str())
+        .collect()
+}
+
+/// The real OS-HPXML samples apportion each `<AirDistribution>`'s per-side
+/// leakage across its same-side child `<Ducts>`: an explicit-area pool splits
+/// by effective area, a fraction-only pool by `FractionDuctArea`, and a
+/// nonthermal sibling stays in the denominator before it is warned and
+/// skipped.
+#[test]
+fn os_hpxml_samples_apportion_multi_duct_leakage() {
+    let area = hares_physics::units::area_ft2_to_m2;
+
+    // Explicit areas: supply 75 splits 112.5/37.5 across the attic and the
+    // exterior wall; the return's single outside duct keeps the raw 25.
+    let two_stories = parse_vendored_sample("base-enclosure-2stories.xml");
+    assert_eq!(
+        duct_by_id(&two_stories, "Ducts1").leakage_cfm25,
+        Some(56.25)
+    );
+    assert_eq!(
+        duct_by_id(&two_stories, "Ducts1").surface_area_m2,
+        Some(area(112.5))
+    );
+    assert_eq!(duct_by_id(&two_stories, "Ducts2").leakage_cfm25, Some(25.0));
+    assert_eq!(
+        duct_by_id(&two_stories, "Ducts2").surface_area_m2,
+        Some(area(37.5))
+    );
+    assert_eq!(
+        duct_by_id(&two_stories, "Ducts4").leakage_cfm25,
+        None,
+        "the conditioned living-space sibling receives no share"
+    );
+    let warnings = duct_warning_messages(&two_stories);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("Ducts3") && warnings[0].contains("exterior wall"));
+
+    // Fraction-only pool: the same shares from 0.75/0.25 fractions, with no
+    // conductive area synthesized.
+    let fractions = parse_vendored_sample("base-hvac-ducts-area-fractions.xml");
+    assert_eq!(duct_by_id(&fractions, "Ducts1").leakage_cfm25, Some(56.25));
+    assert_eq!(duct_by_id(&fractions, "Ducts1").surface_area_m2, None);
+    assert_eq!(duct_by_id(&fractions, "Ducts2").leakage_cfm25, Some(25.0));
+    assert_eq!(duct_by_id(&fractions, "Ducts2").surface_area_m2, None);
+    let warnings = duct_warning_messages(&fractions);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("Ducts3") && warnings[0].contains("exterior wall"));
+
+    // Multipliers scale the stored effective area: 150 * 0.5 and 50 * 1.5 are
+    // both 75 ft2, and each single outside duct keeps its raw measurement.
+    let multipliers = parse_vendored_sample("base-hvac-ducts-area-multipliers.xml");
+    assert_eq!(duct_by_id(&multipliers, "Ducts1").leakage_cfm25, Some(75.0));
+    assert!(
+        (duct_by_id(&multipliers, "Ducts1").surface_area_m2.unwrap() - area(75.0)).abs() <= 1e-9,
+        "150 ft2 * 0.5 must be 75 ft2"
+    );
+    assert_eq!(duct_by_id(&multipliers, "Ducts2").leakage_cfm25, Some(25.0));
+    assert!(
+        (duct_by_id(&multipliers, "Ducts2").surface_area_m2.unwrap() - area(75.0)).abs() <= 1e-9,
+        "50 ft2 * 1.5 must be 75 ft2"
+    );
+    assert!(duct_warning_messages(&multipliers).is_empty());
+}
+
+/// Each `<AirDistribution>` in the multi-system sample apportions
+/// independently: every distribution's attic supply keeps 37.5 of its 75 and
+/// its attic return 12.5 of its 25, with the `outside` sibling warned and
+/// skipped.
+#[test]
+fn os_hpxml_multiple_distributions_apportion_independently() {
+    let building = parse_vendored_sample("base-hvac-multiple.xml");
+    for (supply_id, return_id, outside_supply, outside_return) in [
+        ("Ducts1", "Ducts3", "Ducts2", "Ducts4"),
+        ("Ducts5", "Ducts7", "Ducts6", "Ducts8"),
+        ("Ducts9", "Ducts11", "Ducts10", "Ducts12"),
+        ("Ducts13", "Ducts15", "Ducts14", "Ducts16"),
+    ] {
+        assert_eq!(
+            duct_by_id(&building, supply_id).leakage_cfm25,
+            Some(37.5),
+            "{supply_id}"
+        );
+        assert_eq!(
+            duct_by_id(&building, return_id).leakage_cfm25,
+            Some(12.5),
+            "{return_id}"
+        );
+        assert!(
+            building
+                .zones
+                .iter()
+                .flat_map(|zone| &zone.duct_systems)
+                .all(|duct| duct.id != outside_supply && duct.id != outside_return),
+            "{outside_supply}/{outside_return} must be skipped"
+        );
+    }
+    assert_eq!(
+        duct_warning_messages(&building).len(),
+        8,
+        "one warning per outside duct"
+    );
+}
+
+/// A same-zone unconditioned supply split 60/40 and an equivalent unsplit
+/// duct conserve Percent and CFM25 leakage, conductive DSE inputs, and the
+/// typed ASHRAE 152 heating DSE.
+#[test]
+fn split_same_zone_unconditioned_ducts_conserve_dse_inputs() {
+    fn crawlspace_document(supply_ducts: &str, units: &str, value: &str) -> String {
+        format!(
+            r#"<HPXML xmlns="http://hpxmlonline.com/2019/10" schemaVersion="4.0">
+  <Building>
+    <BuildingDetails>
+      <BuildingSummary>
+        <Site><SiteType>suburban</SiteType><Latitude>40.0</Latitude>
+          <Longitude>-105.0</Longitude></Site>
+        <BuildingConstruction>
+          <NumberofBedrooms>3</NumberofBedrooms>
+          <ConditionedFloorArea units="m2">200</ConditionedFloorArea>
+          <ConditionedBuildingVolume units="m3">500</ConditionedBuildingVolume>
+          <NumberofConditionedFloorsAboveGrade>1</NumberofConditionedFloorsAboveGrade>
+        </BuildingConstruction>
+      </BuildingSummary>
+      <Enclosure>
+        <Foundations><Foundation><FloorArea units="ft2">1000</FloorArea></Foundation></Foundations>
+      </Enclosure>
+      <Systems>
+        <HVAC>
+          <HVACDistribution>
+            <SystemIdentifier id="HVACDist1"/>
+            <DistributionSystemType>
+              <AirDistribution>
+                <DuctLeakageMeasurement>
+                  <SystemIdentifier id="LeakSupply"/>
+                  <DuctType>supply</DuctType>
+                  <DuctLeakage>
+                    <Value>{value}</Value>
+                    <Units>{units}</Units>
+                    <TotalOrToOutside>to outside</TotalOrToOutside>
+                  </DuctLeakage>
+                </DuctLeakageMeasurement>
+                {supply_ducts}
+              </AirDistribution>
+            </DistributionSystemType>
+          </HVACDistribution>
+          <HeatingSystem>
+            <SystemIdentifier id="Furnace"/>
+            <HeatingSystemFuel>natural gas</HeatingSystemFuel>
+            <HeatingSystemType><Furnace/></HeatingSystemType>
+            <HeatingCapacity>60000</HeatingCapacity>
+            <AnnualHeatingEfficiency><Units>AFUE</Units><Value>0.92</Value></AnnualHeatingEfficiency>
+          </HeatingSystem>
+        </HVAC>
+      </Systems>
+    </BuildingDetails>
+  </Building>
+</HPXML>"#
+        )
+    }
+
+    fn crawlspace_duct(id: &str, area_ft2: f64) -> String {
+        format!(
+            "<Ducts><SystemIdentifier id=\"{id}\"/><DuctType>supply</DuctType>\
+             <DuctInsulationRValue units=\"hr-ft2-F/BTU\">6</DuctInsulationRValue>\
+             <DuctSurfaceArea units=\"ft2\">{area_ft2}</DuctSurfaceArea>\
+             <DuctLocation>crawlspace - vented</DuctLocation></Ducts>"
+        )
+    }
+
+    fn furnace_dse_inputs(xml: &str) -> (f64, f64, f64, f64, f64) {
+        let building = parse_building(xml).expect("the document must parse");
+        let supply_cfm25 = building
+            .zones
+            .iter()
+            .flat_map(|zone| &zone.duct_systems)
+            .filter(|duct| duct.duct_type == hares_input::hpxml::DuctType::Supply)
+            .filter_map(|duct| duct.leakage_cfm25)
+            .sum();
+        let specs = resolve_equipment(
+            &building,
+            building.climate_zone_iecc.as_deref(),
+            None,
+            &DefaultsStore::empty(),
+            None,
+            &mut Vec::new(),
+        )
+        .expect("the document must resolve");
+        let furnace = specs
+            .iter()
+            .find(|spec| spec.name == "Gas Furnace")
+            .expect("the gas furnace must resolve");
+        let read = |key: &str| {
+            furnace
+                .parameters
+                .get(key)
+                .and_then(|value| value.as_f64())
+                .unwrap_or_else(|| panic!("missing {key}"))
+        };
+        let config: hares_equipment::hvac::heating_config::GasFurnaceConfig = furnace
+            .typed_config
+            .as_ref()
+            .expect("the gas furnace must have a typed config")
+            .typed()
+            .expect("the typed config must deserialize");
+        let dse_heat = config
+            .ducts
+            .dse_heat
+            .expect("the unconditioned supply duct must produce heating DSE");
+        (
+            read("duct_supply_leakage_frac"),
+            supply_cfm25,
+            read("duct_supply_area_m2"),
+            read("duct_supply_r_m2_k_w"),
+            dse_heat,
+        )
+    }
+
+    for (units, value, expected_leakage, expected_cfm25) in
+        [("Percent", "0.10", 0.10, 0.0), ("CFM25", "100", 0.0, 100.0)]
+    {
+        let unsplit = crawlspace_document(&crawlspace_duct("SupplyDuct", 100.0), units, value);
+        let split = crawlspace_document(
+            &format!(
+                "{}{}",
+                crawlspace_duct("SupplyDuctA", 60.0),
+                crawlspace_duct("SupplyDuctB", 40.0)
+            ),
+            units,
+            value,
+        );
+
+        let (unsplit_leakage, unsplit_cfm25, unsplit_area, unsplit_r, unsplit_dse) =
+            furnace_dse_inputs(&unsplit);
+        let (split_leakage, split_cfm25, split_area, split_r, split_dse) =
+            furnace_dse_inputs(&split);
+        assert!(
+            (unsplit_leakage - expected_leakage).abs() < 1e-12,
+            "{units}: the unsplit control keeps {expected_leakage}, got {unsplit_leakage}"
+        );
+        assert!(
+            (unsplit_cfm25 - expected_cfm25).abs() < 1e-12,
+            "{units}: the unsplit control keeps {expected_cfm25} CFM25, got {unsplit_cfm25}"
+        );
+        assert!(
+            (split_leakage - unsplit_leakage).abs() < 1e-12,
+            "{units}: split leakage {split_leakage} must equal unsplit {unsplit_leakage}"
+        );
+        assert!(
+            (split_cfm25 - unsplit_cfm25).abs() < 1e-12,
+            "{units}: split CFM25 {split_cfm25} must equal unsplit {unsplit_cfm25}"
+        );
+        assert!(
+            (split_area - unsplit_area).abs() < 1e-12,
+            "{units}: split area {split_area} must equal unsplit {unsplit_area}"
+        );
+        assert!(
+            (split_r - unsplit_r).abs() < 1e-12,
+            "{units}: split R {split_r} must equal unsplit {unsplit_r}"
+        );
+        assert!(
+            (split_dse - unsplit_dse).abs() < 1e-12,
+            "{units}: split DSE {split_dse} must equal unsplit {unsplit_dse}"
+        );
+    }
+}
