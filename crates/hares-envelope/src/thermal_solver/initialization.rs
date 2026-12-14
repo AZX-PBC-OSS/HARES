@@ -965,6 +965,77 @@ mod tests {
         );
     }
 
+    /// A rank-deficient (but not exactly zero) reduced `(I - A_d)` is also
+    /// singular: try_inverse returns None, so the discrete pinned arm warns
+    /// and falls back to the uniform indoor temperature.
+    #[test]
+    fn pinned_discrete_rank_deficient_solve_warns() {
+        let a_d = DMatrix::from_row_slice(
+            3,
+            3,
+            &[
+                0.5, 0.1, 0.1, //
+                0.2, 0.5, 0.5, //
+                0.3, 0.5, 0.5,
+            ],
+        );
+        let b_d = DMatrix::from_row_slice(3, 1, &[0.1, 0.1, 0.1]);
+        let model =
+            StateSpaceModel::from_discrete(a_d, b_d, DMatrix::identity(3, 3), DMatrix::zeros(3, 1))
+                .unwrap();
+
+        let mut zone_state_indices = HashMap::new();
+        zone_state_indices.insert(ZoneId(1), 0_usize);
+
+        let wiring = StateSpaceWiring {
+            zone_state_indices,
+            zone_output_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_sensible_input_indices: HashMap::new(),
+            outdoor_temp_input_indices: vec![0],
+            ground_temp_input_indices: vec![],
+            ground_temp_input_depths_m: vec![],
+            indoor_temp_input_indices: vec![],
+            solar_input_indices: HashMap::new(),
+            c_zone_j_k: HashMap::new(),
+            node_capacitances: HashMap::new(),
+            node_index: HashMap::new(),
+        };
+
+        let indoor = 21.0;
+        let env = minimal_env(indoor, -5.0);
+
+        let counter = std::sync::Arc::new(WarnCounter {
+            needle: "steady-state initialization",
+            count: std::sync::atomic::AtomicUsize::new(0),
+            messages: std::sync::Mutex::new(Vec::new()),
+        });
+        let x = {
+            let _guard = install_warn_counter(counter.clone());
+            initialize_steady_state(
+                &model,
+                &wiring,
+                &env,
+                indoor,
+                &[ZoneId(1)],
+                hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+            )
+            .unwrap()
+        };
+        assert_eq!(x.as_slice(), &[21.0, 21.0, 21.0]);
+        assert_eq!(
+            counter.count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the rank-deficient pinned arm must warn exactly once"
+        );
+        let messages = counter.messages.lock().unwrap();
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("discrete") && m.contains("initialize_steady_state")),
+            "the warn must name the discrete branch and the site: {messages:?}"
+        );
+    }
+
     #[test]
     fn zone_state_index_exceeds_state_dimension_errors() {
         // 1-state model; wiring registers ZoneId(1) at index 5, which is >= n=1.

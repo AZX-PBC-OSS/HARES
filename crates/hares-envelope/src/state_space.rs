@@ -376,11 +376,17 @@ impl StateSpaceModel {
     ///
     /// Continuous path: solves `A_c·x = -B_c·u`.
     /// Discrete path: solves `(I - N)·x = B_eff·u`.
-    /// Returns None if the system matrix is singular (e.g., integrating system).
+    /// Returns None if the system matrix is singular (e.g., integrating
+    /// system) or if the LU solve yields a non-finite entry (a subnormal
+    /// pivot can overflow the triangular back-substitution without the
+    /// factorization reporting singularity).
     pub fn steady_state(&self, u: &DVector<f64>) -> Option<DVector<f64>> {
         if let (Some(a_c), Some(b_c)) = (&self.a_c, &self.b_c) {
             let rhs = -(b_c * u);
-            a_c.clone().try_inverse().map(|inv| inv * rhs)
+            a_c.clone()
+                .lu()
+                .solve(&rhs)
+                .filter(|x| x.iter().all(|v| v.is_finite()))
         } else {
             // This branch is only correct when n_mat = A_d (from_discrete path).
             // For from_continuous models, a_c/b_c are always Some and the branch above handles it.
@@ -392,7 +398,9 @@ impl StateSpaceModel {
             let eye = DMatrix::<f64>::identity(n, n);
             let lhs = eye - &self.n_mat;
             let rhs = &self.b_eff * u;
-            lhs.try_inverse().map(|inv| inv * rhs)
+            lhs.lu()
+                .solve(&rhs)
+                .filter(|x| x.iter().all(|v| v.is_finite()))
         }
     }
 
@@ -1688,6 +1696,12 @@ mod tests {
         }
     }
 
+    /// Largest absolute entry over an iterator, used for residual and
+    /// backward-error bounds.
+    fn max_abs(values: impl Iterator<Item = f64>) -> f64 {
+        values.fold(0.0_f64, |acc, v| acc.max(v.abs()))
+    }
+
     /// Builds and factors `(I + D)` from the coupling list: the same matrix the
     /// coupled step solves in closed form, factorized here as the LU oracle the
     /// closed-form paths are checked against.
@@ -1975,6 +1989,120 @@ mod tests {
         );
         // State 1: should move toward steady state (positive, since b_c[1]=2 and a_c[1,1]=-1)
         assert!(x[1] > 0.0, "state 1 should increase from 0: got {}", x[1]);
+    }
+
+    /// A well-conditioned continuous model's `steady_state` satisfies the
+    /// equilibrium `A_c·x + B_c·u = 0` to a tight backward error.
+    #[test]
+    fn steady_state_continuous_equilibrium_has_tight_backward_error() {
+        let a_c = DMatrix::from_row_slice(2, 2, &[-1.0, 0.5, 0.2, -2.0]);
+        let b_c = DMatrix::from_row_slice(2, 1, &[1.0, 0.5]);
+        let mapping = OutputMapping {
+            output_count: 1,
+            node_to_output: vec![(0, 0, 1.0)],
+            input_to_output: vec![],
+        };
+        let model = StateSpaceModel::from_continuous(&a_c, &b_c, 60.0, &mapping)
+            .expect("well-conditioned continuous model");
+        let u = DVector::from_row_slice(&[10.0]);
+        let x = model.steady_state(&u).expect("non-singular solve");
+
+        let forcing = &b_c * &u;
+        let residual = &a_c * &x + &forcing;
+        let scale = max_abs(a_c.iter().copied()) * max_abs(x.iter().copied())
+            + max_abs(forcing.iter().copied());
+        let residual_max = max_abs(residual.iter().copied());
+        assert!(
+            residual_max <= 1e-14 * scale,
+            "continuous equilibrium residual {residual_max} exceeds backward-error bound {}",
+            1e-14 * scale
+        );
+    }
+
+    /// A well-conditioned discrete model's `steady_state` satisfies the
+    /// equilibrium `(I - N)·x - B_eff·u = 0` to a tight backward error.
+    #[test]
+    fn steady_state_discrete_equilibrium_has_tight_backward_error() {
+        let a_d = DMatrix::from_row_slice(2, 2, &[0.9, 0.05, 0.0, 0.85]);
+        let b_d = DMatrix::from_row_slice(2, 1, &[0.1, 0.2]);
+        let model = StateSpaceModel::from_discrete(
+            a_d.clone(),
+            b_d.clone(),
+            DMatrix::identity(2, 2),
+            DMatrix::zeros(2, 1),
+        )
+        .expect("discrete model");
+        let u = DVector::from_row_slice(&[5.0]);
+        let x = model.steady_state(&u).expect("non-singular solve");
+
+        let lhs = DMatrix::<f64>::identity(2, 2) - &a_d;
+        let forcing = &b_d * &u;
+        let residual = &lhs * &x - &forcing;
+        let scale = max_abs(lhs.iter().copied()) * max_abs(x.iter().copied())
+            + max_abs(forcing.iter().copied());
+        let residual_max = max_abs(residual.iter().copied());
+        assert!(
+            residual_max <= 1e-14 * scale,
+            "discrete equilibrium residual {residual_max} exceeds backward-error bound {}",
+            1e-14 * scale
+        );
+    }
+
+    /// A singular or rank-deficient system has no steady state: the LU solve
+    /// must report `None` rather than returning a meaningless solution.
+    #[test]
+    fn steady_state_returns_none_for_singular_and_rank_deficient_systems() {
+        let mapping = OutputMapping {
+            output_count: 1,
+            node_to_output: vec![(0, 0, 1.0)],
+            input_to_output: vec![],
+        };
+
+        // Continuous A_c with a zero eigenvalue (row 0 is all zeros).
+        let a_c = DMatrix::from_row_slice(2, 2, &[0.0, 0.0, 0.0, -1.0]);
+        let b_c = DMatrix::from_row_slice(2, 1, &[1.0, 2.0]);
+        let continuous = StateSpaceModel::from_continuous(&a_c, &b_c, 1.0, &mapping)
+            .expect("from_continuous accepts singular A_c");
+        assert!(
+            continuous
+                .steady_state(&DVector::from_row_slice(&[1.0]))
+                .is_none(),
+            "a singular continuous system must not report a steady state"
+        );
+
+        // Discrete N is rank one, so (I - N) is rank deficient.
+        let n = DMatrix::from_row_slice(2, 2, &[0.5, 0.5, 0.5, 0.5]);
+        let b_d = DMatrix::from_row_slice(2, 1, &[0.1, 0.2]);
+        let discrete =
+            StateSpaceModel::from_discrete(n, b_d, DMatrix::identity(2, 2), DMatrix::zeros(2, 1))
+                .expect("discrete model");
+        assert!(
+            discrete
+                .steady_state(&DVector::from_row_slice(&[1.0]))
+                .is_none(),
+            "a rank-deficient discrete system must not report a steady state"
+        );
+    }
+
+    /// A subnormal pivot overflows the triangular back-substitution to
+    /// infinity without the factorization reporting singularity, so the
+    /// finite filter is the only guard against a non-finite steady state.
+    #[test]
+    fn steady_state_rejects_non_finite_solution_from_subnormal_pivot() {
+        let a_c = DMatrix::from_row_slice(2, 2, &[-1.0, 0.0, 0.0, -1e-320]);
+        let b_c = DMatrix::from_row_slice(2, 1, &[0.0, 1.0]);
+        let mapping = OutputMapping {
+            output_count: 1,
+            node_to_output: vec![(0, 0, 1.0)],
+            input_to_output: vec![],
+        };
+        let model = StateSpaceModel::from_continuous(&a_c, &b_c, 1.0, &mapping)
+            .expect("from_continuous accepts the subnormal pivot");
+        let x = model.steady_state(&DVector::from_row_slice(&[1.0]));
+        assert!(
+            x.is_none(),
+            "a non-finite LU solution must be rejected, got {x:?}"
+        );
     }
 
     #[test]
