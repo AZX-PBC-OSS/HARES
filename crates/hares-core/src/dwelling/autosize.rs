@@ -681,6 +681,10 @@ pub fn autosize_equipment_capacities(
             if let Some(bus_id) = electrical_bus_id {
                 rebuilt.electrical_bus_id = bus_id;
             }
+            // Preserve the spec's canonical instance name: the rebuild is
+            // keyed on the class name (`spec.name`), so without this a
+            // multi-instance spec would lose its "#N" identity here.
+            rebuilt.name = spec.effective_instance_name().to_string();
             spec.typed_config = Some(rebuilt);
         }
     }
@@ -975,6 +979,10 @@ fn rebuild_autosized_wh_typed_config(spec: &mut EquipmentSpec) -> hares_types::R
     if let Some(bus_id) = electrical_bus_id {
         rebuilt.electrical_bus_id = bus_id;
     }
+    // Preserve the spec's canonical instance name: the rebuild is keyed on
+    // the class name (`spec.name`), so without this a multi-instance spec
+    // would lose its "#N" identity here.
+    rebuilt.name = spec.effective_instance_name().to_string();
     spec.typed_config = Some(rebuilt);
     Ok(())
 }
@@ -1920,7 +1928,7 @@ mod tests {
         };
         let spec = |params: Map<String, Value>| EquipmentSpec {
             name: "Air Conditioner".to_string(),
-            instance_name: Some("Air Conditioner".to_string()),
+            instance_name: Some("Air Conditioner #2".to_string()),
             fuel_type: hares_types::FuelType::Electric,
             parameters: params,
             zip_params: None,
@@ -1989,6 +1997,15 @@ mod tests {
             .expect("the autosize rebuild produces a typed config")
             .typed()
             .expect("the typed config deserializes");
+        assert_eq!(
+            auto_spec
+                .typed_config
+                .as_ref()
+                .expect("the autosize rebuild produces a typed config")
+                .name,
+            "Air Conditioner #2",
+            "the autosize rebuild must preserve the spec's instance name"
+        );
 
         // The stage ratios live in the parameter bag, not the typed config:
         // compare them bit for bit, then the typed fields with the absolute
@@ -4081,6 +4098,7 @@ mod tests {
             FuelType::Gas,
             &[("autosize_water_heater_min_w", json!(50_000.0))],
         );
+        tankless_spec.instance_name = Some("Tankless Water Heater #2".to_string());
         let tankless_cfg: hares_equipment::TanklessWaterHeaterConfig =
             serde_json::from_value(json!({
                 "fuel_type": "Gas",
@@ -4123,6 +4141,15 @@ mod tests {
             rebuilt_tankless.fixture_delivery_temp_c,
             Some(45.0),
             "the rebuild must not drop the typed tankless fixture delivery target"
+        );
+        assert_eq!(
+            specs[0]
+                .typed_config
+                .as_ref()
+                .expect("autosizing rebuilds the typed tankless config")
+                .name,
+            "Tankless Water Heater #2",
+            "the water-heater autosize rebuild must preserve the spec's instance name"
         );
 
         let rebuilt_storage: hares_equipment::ElectricResistanceWaterHeaterConfig = specs[1]

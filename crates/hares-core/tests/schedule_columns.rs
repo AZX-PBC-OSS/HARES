@@ -362,3 +362,83 @@ fn bldg0176775_schedule_warnings(schedule_path: &Path) -> Vec<String> {
         .filter(|warning| warning.starts_with("schedule: "))
         .collect()
 }
+
+/// A BEopt/OCHRE schedule carrying a `microwave` column on a home that
+/// declares no HPXML Microwave appends a Microwave spec after the assembly's
+/// aligned vectors are captured. The build must accept and apply the
+/// `Microwave` override, and the index-aligned RNG and autosize vectors must
+/// cover the appended spec rather than tripping their alignment assertions.
+#[test]
+fn schedule_injected_microwave_accepts_override_and_stays_aligned() {
+    let base_path = project_root().join("tests/fixtures/hpxml/ochre_samples/base.xml");
+    let base = std::fs::read_to_string(&base_path).expect("the base fixture reads");
+    assert!(
+        !base.contains("Microwave"),
+        "the fixture must declare no HPXML microwave"
+    );
+
+    let schedule =
+        std::fs::read_to_string(project_root().join("data/examples/BEopt_example_schedule.csv"))
+            .expect("the BEopt schedule reads");
+    let with_microwave: Vec<String> = schedule
+        .lines()
+        .enumerate()
+        .map(|(index, line)| {
+            if index == 0 {
+                format!("{line},microwave")
+            } else {
+                format!("{line},0.0")
+            }
+        })
+        .collect();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let schedule_path = dir.path().join("schedule.csv");
+    std::fs::write(&schedule_path, with_microwave.join("\n")).expect("the schedule writes");
+
+    let sim = SimulationConfig::from_toml(
+        r#"
+start_time = "2023-01-15T00:00:00-07:00"
+duration = 3600
+time_res = 900
+warmup = "disabled"
+master_seed = 0
+"#,
+    )
+    .expect("the sim config parses");
+    let config = DwellingConfig {
+        hpxml: InputSource::Path(base_path),
+        schedule: Some(InputSource::Path(schedule_path)),
+        weather: WeatherInput::Path(
+            project_root().join("data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
+        ),
+        defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
+        settings: DwellingSettings::new(
+            sim,
+            Some(serde_json::json!({"Microwave": {"active_power_w": 1200.0}})),
+            1,
+            None,
+        ),
+    };
+    let mut dwelling = Dwelling::from_config(config)
+        .expect("the schedule-injected Microwave must build with its override");
+
+    let microwave = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Microwave")
+        .expect("the microwave column creates a Microwave load");
+    let active_power_w = microwave
+        .resolved_parameters()
+        .into_iter()
+        .find(|param| param.name == "active_power_w")
+        .expect("the created load resolves its active power")
+        .value;
+    assert_eq!(
+        active_power_w, 1200.0,
+        "the Microwave override must reach the created load"
+    );
+
+    dwelling
+        .step()
+        .expect("the dwelling steps with the created load and aligned vectors");
+}

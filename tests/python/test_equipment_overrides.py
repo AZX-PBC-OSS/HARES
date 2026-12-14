@@ -28,6 +28,10 @@ from hares import (
 from hares._hares import HaresEquipmentError
 
 SAMPLES = ROOT / "vendors/OCHRE/test/OS-HPXML Sample Files"
+BASE_PV_SAMPLE = str(ROOT / "tests/fixtures/hpxml/ochre_samples/base-pv.xml")
+# A single shared PV array: one instance keeps the bare class name, so the
+# numbered "PV #1" is an unknown override key here.
+SINGLE_PV_SAMPLE = str(SAMPLES / "base-bldgtype-multifamily-shared-pv.xml")
 GAS_BACKUP_SAMPLE = str(
     SAMPLES
     / "base-hvac-autosize-dual-fuel-air-to-air-heat-pump-1-speed-"
@@ -89,7 +93,7 @@ class TestPvOpticsOverrides:
     """The typed override channel reaches the PV optics, part-load inverter,
     export cap and bifacial model on the assembled dwelling."""
 
-    HPXML = str(ROOT / "tests/fixtures/hpxml/ochre_samples/base-pv.xml")
+    HPXML = BASE_PV_SAMPLE
 
     def test_active_optics_override_drives_every_assembled_array(self):
         dw = make_sample_dwelling(
@@ -134,17 +138,91 @@ class TestKnownFieldOverrides:
     def test_unknown_pv_override_field_raises(self):
         with pytest.raises(HaresEquipmentError, match="totally_unknown"):
             make_sample_dwelling(
-                str(ROOT / "tests/fixtures/hpxml/ochre_samples/base-pv.xml"),
+                BASE_PV_SAMPLE,
                 overrides={"PV": {"totally_unknown": 1.0}},
             )
 
-    def test_pv_capacity_override_changes_generation(self):
-        baseline = make_sample_dwelling(
-            str(ROOT / "tests/fixtures/hpxml/ochre_samples/base-pv.xml"),
+    def test_pv_class_and_instance_overrides_layer_on_named_arrays(self):
+        """The class layer lands on every array and the ``PV #2`` instance
+        layer replaces the capacity and export cap of that array alone: the
+        read-back nameplates and the midday outputs differ per instance.
+        The sample's two arrays carry 4,000 W and 1,500 W nameplates."""
+        dw = make_sample_dwelling(
+            BASE_PV_SAMPLE,
+            start="2023-06-01T12:00:00-07:00",
+            overrides={
+                "PV": {"capacity_w": 6000.0, "export_limit_w": 2000.0},
+                "PV #2": {"capacity_w": 4000.0, "export_limit_w": 500.0},
+            },
         )
+        assert "PV #1" in dw.equipment_names()
+        assert "PV #2" in dw.equipment_names()
+
+        nameplates = {
+            e["name"]: next(
+                p["value"] for p in e["parameters"] if p["name"] == "nameplate_w"
+            )
+            for e in dw.resolved_model()["equipment"]
+            if e["name"].startswith("PV")
+        }
+        # The class capacity reaches the first array; the instance layer
+        # replaces it on the second.
+        assert nameplates == {"PV #1": 6000.0, "PV #2": 4000.0}
+
+        for _ in range(4):
+            dw.step()
+        outputs = {
+            eq.descriptor.name: eq.telemetry()["ac_power_kw"]
+            for eq in dw.equipment()
+            if eq.descriptor.name.startswith("PV")
+        }
+        # Midday generation exceeds each array's export cap, so each steps
+        # at its own layer's cap.
+        assert outputs == {"PV #1": 2000.0, "PV #2": 500.0}
+
+    def test_raw_instance_override_layers_on_named_scheduled_loads(self):
+        dw = make_sample_dwelling(
+            str(ROOT / "tests/fixtures/hpxml/ochre_samples/base-misc-loads-large-uncommon.xml"),
+            overrides={
+                "Refrigerator": {"usage_multiplier": 2.0},
+                "Refrigerator #2": {"usage_multiplier": 3.0},
+            },
+        )
+
+        multipliers = {
+            equipment["name"]: next(
+                parameter["value"]
+                for parameter in equipment["parameters"]
+                if parameter["name"] == "usage_multiplier"
+            )
+            for equipment in dw.resolved_model()["equipment"]
+            if equipment["name"].startswith("Refrigerator #")
+        }
+        assert multipliers == {
+            "Refrigerator #1": 2.0,
+            "Refrigerator #2": 3.0,
+            "Refrigerator #3": 2.0,
+        }
+
+    @pytest.mark.parametrize(
+        ("hpxml", "key"),
+        [
+            (BASE_PV_SAMPLE, "PV #3"),
+            (SINGLE_PV_SAMPLE, "PV #1"),
+        ],
+        ids=["two-pv-home-unknown-ordinal", "single-pv-home-numbered-key"],
+    )
+    def test_unknown_instance_override_raises_hares_equipment_error(
+        self, hpxml, key
+    ):
+        with pytest.raises(HaresEquipmentError, match=f"unknown equipment override key '{key}'"):
+            make_sample_dwelling(hpxml, overrides={key: {"capacity_w": 1.0}})
+
+    def test_pv_capacity_override_changes_generation(self):
+        baseline = make_sample_dwelling(BASE_PV_SAMPLE)
         baseline.step()
         enlarged = make_sample_dwelling(
-            str(ROOT / "tests/fixtures/hpxml/ochre_samples/base-pv.xml"),
+            BASE_PV_SAMPLE,
             overrides={"PV": {"capacity_w": 9000}},
         )
         enlarged.step()

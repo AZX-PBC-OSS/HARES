@@ -73,6 +73,28 @@ pub struct EquipmentSpec {
     pub electrical_bus_id: Option<BusId>,
 }
 
+impl EquipmentSpec {
+    /// The name that identifies this equipment to a caller: its instance
+    /// name when one is set, else its class name. Diagnostics and the
+    /// `EquipmentConfig` display name read this.
+    #[must_use]
+    pub fn effective_instance_name(&self) -> &str {
+        self.instance_name.as_deref().unwrap_or(&self.name)
+    }
+
+    /// The instance-qualified override key that reaches this equipment
+    /// alone, when it has one: the instance name when it differs from the
+    /// class name. A single-instance spec (`instance_name: None`, or an
+    /// instance name equal to the class name) has no distinct key, so it
+    /// never applies a duplicate instance layer.
+    #[must_use]
+    pub fn distinct_instance_name(&self) -> Option<&str> {
+        self.instance_name
+            .as_deref()
+            .filter(|instance| *instance != self.name.as_str())
+    }
+}
+
 /// The equipment the HPXML building describes, before any override: the
 /// dwelling applies overrides, checked against what each equipment reads,
 /// when it builds the equipment configs.
@@ -114,11 +136,49 @@ pub fn nested_update(base: &mut Map<String, Value>, overrides: &Map<String, Valu
     }
 }
 
+/// The keys of internally tagged enums: a change in one switches the
+/// variant, so the lower variant's sibling fields must not survive the
+/// merge.
+const INTERNAL_ENUM_TAG_KEYS: [&str; 3] = ["model", "kind", "type"];
+
+/// The known externally tagged enum object fields: their single key is the
+/// variant, so a different key replaces the variant whole.
+const EXTERNAL_ENUM_OBJECT_KEYS: [&str; 2] = ["bms_mode", "base_mode"];
+
+/// Whether merging `over` over `base` switches a tagged enum variant and so
+/// must replace the object wholesale instead of deep-merging it. Covers the
+/// internal tags (`model`, `kind`, `type`) and the externally tagged object
+/// fields (`bms_mode`, `base_mode`). A malformed override object (zero or
+/// multiple keys) replaces the lower value so it cannot disappear into that
+/// variant; a malformed multi-key lower object is never collapsed.
+fn tagged_variant_changed(key: &str, base: &Map<String, Value>, over: &Map<String, Value>) -> bool {
+    if INTERNAL_ENUM_TAG_KEYS.iter().any(|tag| {
+        matches!(
+            (base.get(*tag), over.get(*tag)),
+            (Some(Value::String(a)), Some(Value::String(b))) if a != b
+        )
+    }) {
+        return true;
+    }
+    if EXTERNAL_ENUM_OBJECT_KEYS.contains(&key) {
+        if over.len() != 1 {
+            return true;
+        }
+        if base.len() == 1 {
+            return base.keys().next() != over.keys().next();
+        }
+    }
+    false
+}
+
 /// Sets `key` to `value` in `base`, merging an object into an object
-/// already there key by key.
+/// already there key by key. A tagged enum variant change replaces the
+/// object wholesale so stale lower-variant fields cannot survive.
 pub fn nested_insert(base: &mut Map<String, Value>, key: &str, value: &Value) {
     match (base.get_mut(key), value) {
-        (Some(Value::Object(base_obj)), Value::Object(override_obj)) => {
+        (Some(Value::Object(base_obj)), Value::Object(override_obj))
+            if !tagged_variant_changed(key, base_obj, override_obj) =>
+        {
             nested_update(base_obj, override_obj);
         }
         _ => {
@@ -133,12 +193,38 @@ pub const WILDCARD_OVERRIDE_KEYS: [&str; 2] = ["all", "*"];
 /// The wildcard override: its spelling and its parameters.
 pub type WildcardOverride<'a> = (&'static str, &'a Map<String, Value>);
 
+/// One named override layer: its source key and its parameters.
+pub type NamedOverride<'a> = (&'a str, &'a Map<String, Value>);
+
 /// The override layers that reach one equipment, lowest first: the
-/// wildcard that reaches every equipment, then the equipment's own entry.
+/// wildcard that reaches every equipment, the equipment class's entry,
+/// and the instance-qualified entry that reaches one unit.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OverrideLayers<'a> {
     pub wildcard: Option<WildcardOverride<'a>>,
-    pub own: Option<&'a Map<String, Value>>,
+    pub class: Option<NamedOverride<'a>>,
+    pub instance: Option<NamedOverride<'a>>,
+}
+
+impl<'a> OverrideLayers<'a> {
+    /// The named layers that target one equipment, ascending: class then
+    /// instance. The wildcard, which reaches every equipment, is excluded.
+    pub fn targeted(self) -> impl Iterator<Item = NamedOverride<'a>> {
+        [self.class, self.instance].into_iter().flatten()
+    }
+
+    /// Every layer, lowest precedence first: wildcard, class, instance.
+    pub fn all_ascending(self) -> impl Iterator<Item = NamedOverride<'a>> {
+        self.wildcard.into_iter().chain(self.targeted())
+    }
+
+    /// Every layer, highest precedence first: instance, class, wildcard.
+    pub fn all_descending(self) -> impl Iterator<Item = NamedOverride<'a>> {
+        [self.instance, self.class]
+            .into_iter()
+            .flatten()
+            .chain(self.wildcard)
+    }
 }
 
 /// The wildcard of an override map: `all` or `*`, its one spelling.
@@ -166,7 +252,28 @@ pub fn wildcard_override(
     Ok(found)
 }
 
-/// The override layers of `root` that reach the equipment named `name`.
+/// Resolve the wildcard, class and instance layers of `root` that reach
+/// one equipment, borrowing every source key from `root`.
+fn resolve_override_layers<'a>(
+    root: &'a Map<String, Value>,
+    class_name: &str,
+    instance_name: Option<&str>,
+) -> Result<OverrideLayers<'a>, hares_types::HaresError> {
+    let lookup = |key: &str| -> Result<Option<NamedOverride<'a>>, hares_types::HaresError> {
+        root.get_key_value(key)
+            .map(|(k, value)| Ok((k.as_str(), override_object(k.as_str(), value)?)))
+            .transpose()
+    };
+    Ok(OverrideLayers {
+        wildcard: wildcard_override(root)?,
+        class: lookup(class_name)?,
+        instance: instance_name.map(lookup).transpose()?.flatten(),
+    })
+}
+
+/// The override layers of `root` that reach the equipment class `name`.
+/// Source-compatible with the class-only layering: no instance layer is
+/// resolved.
 ///
 /// # Errors
 ///
@@ -176,13 +283,22 @@ pub fn override_layers<'a>(
     root: &'a Map<String, Value>,
     name: &str,
 ) -> Result<OverrideLayers<'a>, hares_types::HaresError> {
-    Ok(OverrideLayers {
-        wildcard: wildcard_override(root)?,
-        own: root
-            .get(name)
-            .map(|value| override_object(name, value))
-            .transpose()?,
-    })
+    resolve_override_layers(root, name, None)
+}
+
+/// The override layers of `root` that reach `spec`: the wildcard, its
+/// class entry, and its instance-qualified entry when it has a distinct
+/// instance name.
+///
+/// # Errors
+///
+/// As [`wildcard_override`], or an equipment entry that is not an object of
+/// parameters.
+pub fn override_layers_for_spec<'a>(
+    root: &'a Map<String, Value>,
+    spec: &EquipmentSpec,
+) -> Result<OverrideLayers<'a>, hares_types::HaresError> {
+    resolve_override_layers(root, &spec.name, spec.distinct_instance_name())
 }
 
 fn override_object<'a>(
@@ -647,13 +763,16 @@ mod tests {
     use hares_physics::units as conv;
     use hares_types::{FuelType, ScheduleSourceConfig};
 
-    use super::{EquipmentSpec, HpxmlError, nested_update, override_layers, resolve_equipment};
+    use super::{
+        EquipmentSpec, HpxmlError, nested_insert, nested_update, override_layers,
+        override_layers_for_spec, resolve_equipment,
+    };
     use crate::defaults::DefaultsStore;
     use crate::hpxml::building::parse_building;
     use hares_types::Warning;
 
     /// The layers reaching one equipment are the wildcard, under either
-    /// spelling, and its own entry; both spellings, or a layer that is not
+    /// spelling, and its class entry; both spellings, or a layer that is not
     /// an object, are errors.
     #[test]
     fn override_layers_resolve_one_wildcard() {
@@ -664,11 +783,12 @@ mod tests {
             let (source, wildcard) = layers.wildcard.expect("a wildcard");
             assert_eq!(source, spelling);
             assert_eq!(wildcard.get("a"), Some(&json!(1)));
-            assert_eq!(layers.own.and_then(|own| own.get("b")), Some(&json!(2)));
+            assert_eq!(layers.class.and_then(|(_, c)| c.get("b")), Some(&json!(2)));
+            assert!(layers.instance.is_none());
             assert!(
                 override_layers(&overrides, "Dryer")
                     .expect("valid")
-                    .own
+                    .class
                     .is_none()
             );
         }
@@ -685,6 +805,172 @@ mod tests {
         ] {
             let err = override_layers(&root(overrides), "Range").expect_err(needle);
             assert!(err.to_string().contains(needle), "{err}");
+        }
+    }
+
+    /// The three tiers resolve to their own source keys and maps, the
+    /// iterators order them by precedence, a single-instance spec never
+    /// applies a duplicate instance layer, the legacy signature stays
+    /// class-only, and a malformed instance entry names its key.
+    #[test]
+    fn override_layers_for_spec_resolves_named_layers() {
+        let root = json!({
+            "all": { "a": 1 },
+            "PV": { "b": 2 },
+            "PV #2": { "c": 3 },
+        })
+        .as_object()
+        .cloned()
+        .expect("object");
+
+        let mut spec = make_spec("PV");
+        spec.instance_name = Some("PV #2".to_string());
+        let layers = override_layers_for_spec(&root, &spec).expect("valid");
+        assert_eq!(layers.wildcard.expect("wildcard").0, "all");
+        assert_eq!(layers.class.expect("class").0, "PV");
+        assert_eq!(layers.instance.expect("instance").0, "PV #2");
+        assert_eq!(spec.effective_instance_name(), "PV #2");
+        assert_eq!(spec.distinct_instance_name(), Some("PV #2"));
+
+        let targeted: Vec<&str> = layers.targeted().map(|(source, _)| source).collect();
+        assert_eq!(
+            targeted,
+            vec!["PV", "PV #2"],
+            "targeted layers ascend class then instance"
+        );
+        let ascending: Vec<&str> = layers.all_ascending().map(|(source, _)| source).collect();
+        assert_eq!(ascending, vec!["all", "PV", "PV #2"]);
+        let descending: Vec<&str> = layers.all_descending().map(|(source, _)| source).collect();
+        assert_eq!(descending, vec!["PV #2", "PV", "all"]);
+
+        // A spec without a distinct instance name resolves no instance
+        // layer: `None`, or an instance name equal to the class name.
+        let bare = make_spec("PV");
+        assert_eq!(bare.effective_instance_name(), "PV");
+        assert_eq!(bare.distinct_instance_name(), None);
+        assert!(
+            override_layers_for_spec(&root, &bare)
+                .expect("valid")
+                .instance
+                .is_none()
+        );
+        let mut same = make_spec("PV");
+        same.instance_name = Some("PV".to_string());
+        assert_eq!(same.distinct_instance_name(), None);
+        assert!(
+            override_layers_for_spec(&root, &same)
+                .expect("valid")
+                .instance
+                .is_none()
+        );
+
+        // The legacy signature is class-only.
+        let legacy = override_layers(&root, "PV").expect("valid");
+        assert!(legacy.instance.is_none());
+        assert_eq!(legacy.class.expect("class").0, "PV");
+
+        // A malformed instance entry fails naming its exact key.
+        let malformed = json!({ "PV #2": [1] })
+            .as_object()
+            .cloned()
+            .expect("object");
+        let err = override_layers_for_spec(&malformed, &spec).expect_err("malformed instance");
+        assert!(
+            err.to_string().contains("'PV #2'"),
+            "the error names the instance key: {err}"
+        );
+    }
+
+    /// Deep merge preserves plain sibling keys, same-tag and tag-omitted
+    /// patches merge normally, and a tagged variant change replaces the
+    /// object wholesale so stale lower-variant fields cannot survive.
+    #[test]
+    fn nested_insert_merges_plain_objects_and_replaces_changed_tags() {
+        fn merged(base: Value, patch: Value) -> Value {
+            let mut object = base.as_object().cloned().expect("object");
+            for (key, value) in patch.as_object().expect("patch object") {
+                nested_insert(&mut object, key, value);
+            }
+            Value::Object(object)
+        }
+
+        let cases: &[(&str, Value, Value, Value)] = &[
+            (
+                "plain sibling preserved",
+                json!({"zip": {"zp": 1.0, "ip": 2.0}}),
+                json!({"zip": {"pf": 0.9}}),
+                json!({"zip": {"zp": 1.0, "ip": 2.0, "pf": 0.9}}),
+            ),
+            (
+                "same internal tag merges",
+                json!({"shading": {"model": "fixed", "annual_fraction": 0.1}}),
+                json!({"shading": {"model": "fixed", "annual_fraction": 0.4}}),
+                json!({"shading": {"model": "fixed", "annual_fraction": 0.4}}),
+            ),
+            (
+                "omitted internal tag merges",
+                json!({"shading": {"model": "fixed", "annual_fraction": 0.1}}),
+                json!({"shading": {"annual_fraction": 0.4}}),
+                json!({"shading": {"model": "fixed", "annual_fraction": 0.4}}),
+            ),
+            (
+                "changed model replaces whole",
+                json!({"iam": {"model": "sapm", "b": 0.05}}),
+                json!({"iam": {"model": "pvwatts", "a": 0.1}}),
+                json!({"iam": {"model": "pvwatts", "a": 0.1}}),
+            ),
+            (
+                "changed kind replaces whole",
+                json!({"source": {"kind": "daily_profile", "weekday": [1.0]}}),
+                json!({"source": {"kind": "constant", "value": 2.0}}),
+                json!({"source": {"kind": "constant", "value": 2.0}}),
+            ),
+            (
+                "changed type replaces whole",
+                json!({"curve": {"type": "cubic", "coeffs": [1.0]}}),
+                json!({"curve": {"type": "linear", "slope": 2.0}}),
+                json!({"curve": {"type": "linear", "slope": 2.0}}),
+            ),
+            (
+                "changed direct bms_mode replaces whole",
+                json!({"bms_mode": {"SelfConsumption": {"min_soc": 0.1}}}),
+                json!({"bms_mode": {"BackupReserve": {"reserve_soc": 0.2}}}),
+                json!({"bms_mode": {"BackupReserve": {"reserve_soc": 0.2}}}),
+            ),
+            (
+                "same bms_mode variant patches",
+                json!({"bms_mode": {"SelfConsumption": {"min_soc": 0.1, "max_soc": 0.9}}}),
+                json!({"bms_mode": {"SelfConsumption": {"min_soc": 0.3}}}),
+                json!({"bms_mode": {"SelfConsumption": {"min_soc": 0.3, "max_soc": 0.9}}}),
+            ),
+            (
+                "changed nested base_mode replaces it whole",
+                json!({"bms_mode": {"DemandResponse": {"base_mode": {"SelfConsumption": {"min_soc": 0.1}}, "dr_discharge_rate": 0.8}}}),
+                json!({"bms_mode": {"DemandResponse": {"base_mode": {"BackupReserve": {"reserve_soc": 0.2}}}}}),
+                json!({"bms_mode": {"DemandResponse": {"base_mode": {"BackupReserve": {"reserve_soc": 0.2}}, "dr_discharge_rate": 0.8}}}),
+            ),
+            (
+                "same nested base_mode variant patches",
+                json!({"bms_mode": {"DemandResponse": {"base_mode": {"SelfConsumption": {"min_soc": 0.1, "max_soc": 0.9}}}}}),
+                json!({"bms_mode": {"DemandResponse": {"base_mode": {"SelfConsumption": {"min_soc": 0.3}}}}}),
+                json!({"bms_mode": {"DemandResponse": {"base_mode": {"SelfConsumption": {"min_soc": 0.3, "max_soc": 0.9}}}}}),
+            ),
+            (
+                "malformed multi-key external object is not collapsed",
+                json!({"bms_mode": {"SelfConsumption": {"min_soc": 0.1}}}),
+                json!({"bms_mode": {"SelfConsumption": {"min_soc": 0.2}, "BackupReserve": {"reserve_soc": 0.3}}}),
+                json!({"bms_mode": {"SelfConsumption": {"min_soc": 0.2}, "BackupReserve": {"reserve_soc": 0.3}}}),
+            ),
+            (
+                "empty external object does not disappear into the lower variant",
+                json!({"bms_mode": {"SelfConsumption": {"min_soc": 0.1}}}),
+                json!({"bms_mode": {}}),
+                json!({"bms_mode": {}}),
+            ),
+        ];
+
+        for (name, base, patch, expected) in cases {
+            assert_eq!(&merged(base.clone(), patch.clone()), expected, "{name}");
         }
     }
 

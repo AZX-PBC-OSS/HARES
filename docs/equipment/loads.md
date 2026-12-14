@@ -28,7 +28,7 @@ Deterministic power consumption driven by time-indexed schedules (CSV columns or
   ```
   Default: constant-power (zp=0, ip=0, pp=1.0, pf=0 sentinel → Q=0). Non-zero pf and reactive coefficients from class table when available.
 
-- ScheduledLoad with `ochre_class = "Ventilation Fan"` or `"Ceiling Fan"` now produces the same reactive power as the typed `ventilation.rs` model (both use PF 0.87 from the FAN class — the previous inconsistency is resolved)
+- ScheduledLoad with `ochre_class = "Ventilation Fan"` or `"Ceiling Fan"` now produces the same reactive power as the typed `ventilation.rs` model (both use PF 0.87 from the FAN class; the previous inconsistency is resolved)
 
 ### Zone Thermal Routing
 
@@ -153,6 +153,17 @@ by; in debug and test builds a read of a key off its list, or as another
 kind, fails, so the list cannot fall behind the code. The dwelling's
 equipment overrides use the same lists:
 
+- An override targets an equipment by key, applied in ascending
+  precedence: the wildcard (`all` or `*`), the equipment's class name
+  (`"PV"`), then the instance name (`"PV #2"`), each later layer winning
+  field by field. `Dwelling.equipment_names()` lists the assembled instance
+  names beside the separately accepted class names: a class with several
+  units is canonically numbered (`"PV #1"`, `"PV #2"`, ...), and a
+  single-instance blueprint spec may carry a custom `instance_name` instead.
+  Keys match class and instance names, never a `SystemIdentifier`. An
+  unknown key, or a key colliding with a reserved override key (`all`, `*`,
+  `envelope`) or matching multiple ambiguous targets, fails the build closed
+  naming the key.
 - An equipment's own override entry may set only parameters its kind reads,
   `zip` (the ZIP coefficients) aside; any other key, and the reserved
   `equipment_id`, fails the build naming the key and listing what the load

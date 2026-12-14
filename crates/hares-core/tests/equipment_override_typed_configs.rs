@@ -1207,3 +1207,399 @@ fn bypass_battery_with_a_manual_control_builds() {
             .expect("a Manual bypass UPS must build");
     dwelling.step().expect("the bypass UPS must step");
 }
+
+/// The resolved model's entry for `name`, or a panic naming the miss.
+fn resolved_equipment<'a>(
+    dwelling: &'a Dwelling,
+    name: &str,
+) -> &'a hares_core::resolved::ResolvedEquipment {
+    dwelling
+        .resolved_model()
+        .equipment
+        .iter()
+        .find(|eq| eq.name == name)
+        .unwrap_or_else(|| panic!("resolved equipment '{name}' not found"))
+}
+
+/// The value of the resolved parameter `key` on the equipment `name`.
+fn resolved_param(dwelling: &Dwelling, name: &str, key: &str) -> f64 {
+    resolved_equipment(dwelling, name)
+        .parameters
+        .iter()
+        .find(|param| param.name == key)
+        .unwrap_or_else(|| panic!("'{name}' carries no resolved parameter '{key}'"))
+        .value
+}
+
+/// The single front orientation of the PV equipment `name`.
+fn pv_orientation(dwelling: &Dwelling, name: &str) -> hares_equipment::PvOrientation {
+    let pv = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == name)
+        .unwrap_or_else(|| panic!("PV equipment '{name}' not found"));
+    let orientations = pv.pv_orientations();
+    assert_eq!(
+        orientations.len(),
+        1,
+        "'{name}' carries one front orientation, got {orientations:?}"
+    );
+    orientations[0]
+}
+
+/// The class and instance override layers compose per spec: the class layer
+/// reaches every sibling, the instance layer reaches only its own unit, and
+/// the two do not bleed into each other.
+#[test]
+fn pv_class_and_instance_overrides_layer_and_isolate_siblings() {
+    let dwelling = Dwelling::from_config(config(
+        &fixture("base-pv.xml"),
+        Some(json!({
+            "PV": {"capacity_w": 9000.0, "tilt_deg": 30.0},
+            "PV #2": {"capacity_w": 3000.0, "azimuth_deg": 270.0},
+        })),
+        10,
+    ))
+    .expect("the layered PV overrides must build");
+
+    assert_eq!(
+        resolved_param(&dwelling, "PV #1", "nameplate_w"),
+        9000.0,
+        "PV #1 takes the class capacity"
+    );
+    assert_eq!(
+        resolved_param(&dwelling, "PV #2", "nameplate_w"),
+        3000.0,
+        "PV #2 takes its instance capacity over the class layer"
+    );
+
+    let pv1 = pv_orientation(&dwelling, "PV #1");
+    assert!(
+        (pv1.tilt_deg - 30.0).abs() < 1e-9,
+        "class tilt reaches PV #1"
+    );
+    assert!(
+        (pv1.azimuth_deg - 180.0).abs() < 1e-9,
+        "PV #1 keeps its own azimuth"
+    );
+    let pv2 = pv_orientation(&dwelling, "PV #2");
+    assert!(
+        (pv2.tilt_deg - 30.0).abs() < 1e-9,
+        "class tilt reaches PV #2"
+    );
+    assert!(
+        (pv2.azimuth_deg - 270.0).abs() < 1e-9,
+        "the instance azimuth reaches PV #2 alone"
+    );
+}
+
+/// An instance-layer orientation change drives the surface and roof passes
+/// for that unit alone: a mismatched `PV #2` warns and detaches while `PV #1`
+/// keeps its roof, and an explicit `null` attachment suppresses only `PV #2`'s
+/// warning without releasing `PV #1`'s coverage.
+#[test]
+fn pv_instance_orientation_and_null_attachment_drive_surfaces_and_coverage() {
+    let baseline =
+        Dwelling::from_config(config(&fixture("base-pv.xml"), None, 10)).expect("baseline builds");
+    let (roof_boundary_id, pv1_capacity_w) = baseline
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "PV #1")
+        .and_then(|eq| eq.pv_roof_attachments().first().copied())
+        .expect("base-pv.xml auto-attaches PV #1 to Roof1");
+    let roof_area_m2 = baseline
+        .environment
+        .surface_geometry()
+        .iter()
+        .find(|surface| surface.surface_id == roof_boundary_id)
+        .expect("Roof1 has registered geometry")
+        .area_m2;
+    let pv1_only_coverage = pv1_capacity_w * hares_core::COLLECTOR_AREA_PER_W / roof_area_m2;
+
+    let mut mismatched = Dwelling::from_config(config(
+        &fixture("base-pv.xml"),
+        Some(json!({"PV #2": {"tilt_deg": 45.0}})),
+        10,
+    ))
+    .expect("an instance tilt outside Roof1's tolerance must build");
+    let attached: Vec<String> = mismatched
+        .equipment()
+        .iter()
+        .filter(|eq| !eq.pv_roof_attachments().is_empty())
+        .map(|eq| eq.descriptor().name.clone())
+        .collect();
+    assert_eq!(
+        attached,
+        vec!["PV #1".to_string()],
+        "only PV #1 keeps its automatic roof attachment"
+    );
+    let warnings = build_warnings(&mut mismatched);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("PV #2") && w.contains("attaches to no roof")),
+        "PV #2 must warn that it attaches to no roof: {warnings:?}"
+    );
+    assert!(
+        !warnings
+            .iter()
+            .any(|w| w.contains("PV #1") && w.contains("attaches to no roof")),
+        "PV #1 must not warn: {warnings:?}"
+    );
+    assert_eq!(
+        mismatched.environment.pv_roof_coverage(roof_boundary_id),
+        Some(pv1_only_coverage),
+        "only PV #1's collector area shades Roof1"
+    );
+
+    let mut detached = Dwelling::from_config(config(
+        &fixture("base-pv.xml"),
+        Some(json!({"PV #2": {"tilt_deg": 45.0, "attached_boundary_id": null}})),
+        10,
+    ))
+    .expect("an explicit null detaches PV #2 alone");
+    assert!(
+        detached
+            .equipment()
+            .iter()
+            .find(|eq| eq.descriptor().name == "PV #2")
+            .expect("PV #2 assembles")
+            .pv_roof_attachments()
+            .is_empty(),
+        "the explicit null leaves PV #2 detached"
+    );
+    let warnings = build_warnings(&mut detached);
+    assert!(
+        !warnings
+            .iter()
+            .any(|w| w.contains("PV #2") && w.contains("attaches to no roof")),
+        "an explicitly detached PV #2 must not warn: {warnings:?}"
+    );
+    assert_eq!(
+        detached.environment.pv_roof_coverage(roof_boundary_id),
+        Some(pv1_only_coverage),
+        "PV #2's detachment leaves exactly PV #1's coverage"
+    );
+}
+
+/// A second battery added through the blueprint joins under canonical
+/// `Battery #1`/`Battery #2` names before the battery-control pass runs, so an
+/// instance-qualified control reaches the added spec even though it joined
+/// with its own name; an instance power override reaches one battery, and
+/// clearing one battery's control with a terminal `null` fails the build
+/// naming that battery.
+#[test]
+fn blueprint_added_second_battery_accepts_class_and_instance_control() {
+    fn add_second_battery(blueprint: &mut hares_core::dwelling::DwellingBlueprintBuilder) {
+        let original = blueprint
+            .remove_equipment("Battery")
+            .expect("the battery is available");
+        let mut second = original.clone();
+        second.instance_name = Some("House Battery".to_string());
+        // A blueprint-added spec has no HPXML SystemIdentifier of its own;
+        // the clone must not carry the original's duplicate id.
+        second.system_id = None;
+        blueprint
+            .add_equipment_spec(original)
+            .expect("the original battery rejoins");
+        blueprint
+            .add_equipment_spec(second)
+            .expect("the added battery joins with a distinct instance name");
+    }
+
+    // Control is declared only by canonical instance key: the added battery
+    // must be named `Battery #2` before this pass reads it, and the original
+    // `Battery #1`.
+    let mut blueprint = hares_core::dwelling::DwellingBlueprintBuilder::from_config(config(
+        &fixture("base-battery.xml"),
+        Some(json!({
+            "Battery": {"max_charge_w": 4000.0},
+            "Battery #1": {"bms_mode": "Manual"},
+            "Battery #2": {"bms_mode": "Manual", "max_charge_w": 2500.0},
+        })),
+        10,
+    ))
+    .expect("the two-battery blueprint plans");
+    add_second_battery(&mut blueprint);
+    let dwelling = blueprint.build().expect("two controlled batteries build");
+    assert_eq!(
+        resolved_param(&dwelling, "Battery #1", "power_capacity_w"),
+        4000.0,
+        "the class power reaches Battery #1"
+    );
+    assert_eq!(
+        resolved_param(&dwelling, "Battery #2", "power_capacity_w"),
+        2500.0,
+        "the instance power overrides Battery #2"
+    );
+
+    let mut blueprint = hares_core::dwelling::DwellingBlueprintBuilder::from_config(config(
+        &fixture("base-battery.xml"),
+        Some(json!({
+            "Battery #1": {"bms_mode": "Manual"},
+            "Battery #2": {"bms_mode": null},
+        })),
+        10,
+    ))
+    .expect("the two-battery blueprint plans");
+    add_second_battery(&mut blueprint);
+    let err = blueprint
+        .build()
+        .err()
+        .expect("the battery whose control is cleared must fail the build");
+    let message = err.to_string();
+    assert!(
+        message.contains("Battery #2") && message.contains("no control is declared"),
+        "the error must name the uncontrolled instance and its missing control, got: {message}"
+    );
+}
+
+/// A custom single-instance name is its own override layer above the class:
+/// `Garage Battery` composes over the `Battery` class layer for one spec.
+#[test]
+fn blueprint_custom_single_instance_name_layers_over_its_class() {
+    let mut blueprint = hares_core::dwelling::DwellingBlueprintBuilder::from_config(config(
+        &fixture("base-battery.xml"),
+        Some(json!({
+            "Battery": {"bms_mode": "Manual", "max_charge_w": 4000.0},
+            "Garage Battery": {"max_charge_w": 2500.0},
+        })),
+        10,
+    ))
+    .expect("the blueprint plans");
+    let mut battery = blueprint
+        .remove_equipment("Battery")
+        .expect("the battery is available");
+    battery.instance_name = Some("Garage Battery".to_string());
+    blueprint
+        .add_equipment_spec(battery)
+        .expect("the renamed battery rejoins");
+    let dwelling = blueprint
+        .build()
+        .expect("a custom single-instance name builds");
+    assert_eq!(
+        resolved_param(&dwelling, "Garage Battery", "power_capacity_w"),
+        2500.0,
+        "the instance layer must win over the class layer for a custom name"
+    );
+}
+
+/// A blueprint that removes `PV #1` leaves `PV #2` targetable by its actual
+/// instance name (matched by effective name, not a presumed ordinal) and
+/// makes `PV #1` an unknown key.
+#[test]
+fn removed_first_pv_leaves_the_survivor_targetable_by_its_instance_name() {
+    let build =
+        |overrides: Value| {
+            let mut blueprint = hares_core::dwelling::DwellingBlueprintBuilder::from_config(
+                config(&fixture("base-pv.xml"), Some(overrides), 10),
+            )
+            .expect("the PV blueprint plans");
+            blueprint
+                .remove_equipment("PV #1")
+                .expect("PV #1 is available");
+            blueprint.build()
+        };
+
+    let dwelling = build(json!({"PV #2": {"capacity_w": 2500.0}}))
+        .expect("the surviving PV #2 is targetable by its instance name");
+    assert_eq!(
+        resolved_param(&dwelling, "PV #2", "nameplate_w"),
+        2500.0,
+        "the instance override reaches the non-contiguous survivor"
+    );
+
+    let err = build(json!({"PV #1": {"capacity_w": 2500.0}}))
+        .err()
+        .expect("PV #1 no longer names any equipment");
+    assert!(
+        err.to_string()
+            .contains("unknown equipment override key 'PV #1'"),
+        "the error must name the unknown key, got: {err}"
+    );
+}
+
+/// Assembled target validation fails closed: an unknown instance ordinal lists
+/// the overridable names, a reserved `equipment_id` on an instance names the
+/// instance and its source, and a spec named after a reserved or another
+/// class's key is rejected rather than silently shadowed.
+#[test]
+fn unknown_reserved_and_colliding_instance_overrides_fail_before_construction() {
+    let err = Dwelling::from_config(config(
+        &fixture("base-pv.xml"),
+        Some(json!({"PV #3": {"capacity_w": 1000.0}})),
+        10,
+    ))
+    .err()
+    .expect("PV #3 does not exist");
+    let message = err.to_string();
+    assert!(
+        message.contains("unknown equipment override key 'PV #3'"),
+        "the error must name the unknown key, got: {message}"
+    );
+    assert!(
+        message.contains("PV, PV #1, PV #2"),
+        "the error must list the sorted, deduplicated overridable names, got: {message}"
+    );
+
+    let err = Dwelling::from_config(config(
+        &fixture("base-pv.xml"),
+        Some(json!({"PV #2": {"equipment_id": 99}})),
+        10,
+    ))
+    .err()
+    .expect("equipment_id is reserved");
+    let message = err.to_string();
+    assert!(
+        message.contains("PV #2") && message.contains("equipment_id"),
+        "the error must name the instance and the reserved key, got: {message}"
+    );
+
+    let mut blueprint = hares_core::dwelling::DwellingBlueprintBuilder::from_config(config(
+        &fixture("base-battery.xml"),
+        Some(json!({"all": {"bms_mode": "Manual"}})),
+        10,
+    ))
+    .expect("the blueprint plans");
+    let mut battery = blueprint
+        .remove_equipment("Battery")
+        .expect("the battery is available");
+    battery.instance_name = Some("all".to_string());
+    blueprint
+        .add_equipment_spec(battery)
+        .expect("the renamed battery rejoins");
+    let err = blueprint
+        .build()
+        .err()
+        .expect("a reserved-name collision fails closed");
+    assert!(
+        err.to_string().contains("reserved override key"),
+        "the error must name the reserved-key collision, got: {err}"
+    );
+
+    let mut blueprint = hares_core::dwelling::DwellingBlueprintBuilder::from_config(config(
+        &fixture("base-pv-battery.xml"),
+        Some(json!({
+            "Battery": {"bms_mode": "Manual"},
+            "PV": {},
+        })),
+        10,
+    ))
+    .expect("the blueprint plans");
+    let mut battery = blueprint
+        .remove_equipment("Battery")
+        .expect("the battery is available");
+    battery.instance_name = Some("PV".to_string());
+    blueprint
+        .add_equipment_spec(battery)
+        .expect("the renamed battery rejoins");
+    let err = blueprint
+        .build()
+        .err()
+        .expect("a cross-class collision fails closed");
+    assert!(
+        err.to_string()
+            .contains("ambiguous across multiple targets"),
+        "the error must name the ambiguity, got: {err}"
+    );
+}

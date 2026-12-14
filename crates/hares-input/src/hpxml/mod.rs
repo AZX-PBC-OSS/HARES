@@ -45,8 +45,9 @@ pub use building::{
 pub use data_patches::HpxmlDataPatches;
 pub(crate) use equipment::build_spec;
 pub use equipment::{
-    EquipmentSpec, OverrideLayers, WILDCARD_OVERRIDE_KEYS, build_typed_spec, nested_insert,
-    nested_update, override_layers, resolve_equipment, wildcard_override,
+    EquipmentSpec, NamedOverride, OverrideLayers, WILDCARD_OVERRIDE_KEYS, build_typed_spec,
+    nested_insert, nested_update, override_layers, override_layers_for_spec, resolve_equipment,
+    wildcard_override,
 };
 pub use partition_wall_mass::PartitionWallFinish;
 pub(crate) use resolve_loads::MICROWAVE_DEFAULT_ANNUAL_KWH;

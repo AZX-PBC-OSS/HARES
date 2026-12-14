@@ -34,15 +34,12 @@ fn project_root() -> PathBuf {
         .to_path_buf()
 }
 
-/// base.xml over the Denver TMY3 weather with the repo defaults, a 24 h run
-/// at 900 s starting 2023-01-15 00:00 UTC-7, no warm-up, one full-verbosity
-/// frame report to memory, the dwelling-level overrides as given.
-fn dwelling(overrides: Option<serde_json::Value>) -> Dwelling {
-    dwelling_with_deadband(overrides, None)
-}
-
-/// The same dwelling with the config's `setpoint_deadband_c` set when given.
-fn dwelling_with_deadband(
+/// The named ochre sample over the Denver TMY3 weather with the repo
+/// defaults, a 24 h run at 900 s starting 2023-01-15 00:00 UTC-7, no warm-up,
+/// one full-verbosity frame report to memory, the dwelling-level overrides
+/// and optional `setpoint_deadband_c` as given.
+fn dwelling_for_with_deadband(
+    hpxml: &str,
     overrides: Option<serde_json::Value>,
     deadband_c: Option<f64>,
 ) -> Dwelling {
@@ -63,7 +60,9 @@ destination = "memory"
     );
     let config = DwellingConfig {
         hpxml: InputSource::Path(
-            project_root().join("tests/fixtures/hpxml/ochre_samples/base.xml"),
+            project_root()
+                .join("tests/fixtures/hpxml/ochre_samples")
+                .join(hpxml),
         ),
         schedule: None,
         weather: WeatherInput::Path(
@@ -78,6 +77,24 @@ destination = "memory"
         ),
     };
     Dwelling::from_config(config).expect("the dwelling builds")
+}
+
+/// The named ochre sample with the given overrides and default deadband.
+fn dwelling_for(hpxml: &str, overrides: Option<serde_json::Value>) -> Dwelling {
+    dwelling_for_with_deadband(hpxml, overrides, None)
+}
+
+/// base.xml with the given overrides.
+fn dwelling(overrides: Option<serde_json::Value>) -> Dwelling {
+    dwelling_for("base.xml", overrides)
+}
+
+/// base.xml with the config's `setpoint_deadband_c` set when given.
+fn dwelling_with_deadband(
+    overrides: Option<serde_json::Value>,
+    deadband_c: Option<f64>,
+) -> Dwelling {
+    dwelling_for_with_deadband("base.xml", overrides, deadband_c)
 }
 
 fn column_values(batches: &[RecordBatch], name: &str) -> Vec<f64> {
@@ -719,4 +736,46 @@ fn the_unmet_load_respects_the_configured_deadband() {
         (wide_indoor - (30.0 - 2.0)).to_bits(),
         "the configured deadband widens the band"
     );
+}
+
+/// An instance-layer constant setpoint is the tier the engine reads for the
+/// targeted unit alone: the resolved model reports the override for
+/// `Gas Furnace #2` and leaves its numbered siblings on their resolved
+/// sources.
+#[test]
+fn instance_setpoint_override_updates_only_targeted_unit_readback() {
+    let baseline = dwelling_for("base-hvac-multiple.xml", None);
+    let dwelling = dwelling_for(
+        "base-hvac-multiple.xml",
+        Some(json!({"Gas Furnace #2": {"setpoint": {"heating_setpoint_c": 25.0}}})),
+    );
+
+    let model = dwelling.resolved_model();
+    let targeted = model
+        .equipment
+        .iter()
+        .find(|eq| eq.name == "Gas Furnace #2")
+        .expect("the second gas furnace assembles");
+    assert_eq!(
+        targeted.heating_setpoint,
+        Some(hares_input::SetpointSource::OverrideConstant { setpoint_c: 25.0 }),
+        "the targeted unit reads the instance-layer constant"
+    );
+    for sibling in ["Gas Furnace #1", "Gas Furnace #3"] {
+        let equipment = model
+            .equipment
+            .iter()
+            .find(|eq| eq.name == sibling)
+            .unwrap_or_else(|| panic!("{sibling} assembles"));
+        let baseline_equipment = baseline
+            .resolved_model()
+            .equipment
+            .iter()
+            .find(|eq| eq.name == sibling)
+            .unwrap_or_else(|| panic!("{sibling} assembles in the baseline"));
+        assert_eq!(
+            equipment.heating_setpoint, baseline_equipment.heating_setpoint,
+            "{sibling} keeps its baseline source rather than reading the targeted unit's constant"
+        );
+    }
 }
