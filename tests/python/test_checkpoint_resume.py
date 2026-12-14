@@ -97,6 +97,10 @@ class TestCheckpointResume:
         )
         assert a.comfort_hours == b.comfort_hours
         assert a.unmet_load_hours == b.unmet_load_hours
+        assert (
+            a.rows_with_partial_setpoint_data_fraction
+            == b.rows_with_partial_setpoint_data_fraction
+        )
         assert a.nan_step_count == b.nan_step_count
         assert a.simulation_duration_hours == b.simulation_duration_hours
 

@@ -14,7 +14,14 @@ HPXML_PV = str(ROOT / "tests/fixtures/hpxml/ochre_samples/base-pv.xml")
 WEATHER = str(ROOT / "data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw")
 SCHEDULE = str(ROOT / "data/examples/BEopt_example_schedule.csv")
 
-from hares import Dwelling, ReportSpec, RunMetrics, RunResult, SimulationConfig  # noqa: E402
+from hares import (  # noqa: E402
+    Dwelling,
+    ReportSpec,
+    RunMetrics,
+    RunResult,
+    SimulationConfig,
+    metrics_from_table,
+)
 
 
 def _run_metrics(result: RunResult) -> RunMetrics:
@@ -243,7 +250,7 @@ class TestMetrics:
         # loudly rather than silently read a quantity whose meaning changed.
         assert not hasattr(env, "opaque_solar_lwr_kwh"), (
             "'opaque_solar_lwr_kwh' must not exist; the gross exterior "
-            "absorption is not a summable zone load — use "
+            "absorption is not a summable zone load; use "
             "'opaque_conduction_kwh'"
         )
 
@@ -336,7 +343,7 @@ class TestMetrics:
         annual = _run_metrics(result).total_energy_kwh
         # The base.xml fixture has no PV, so gross_pv_generation should be 0
         assert annual.gross_pv_generation_kwh == 0.0, (
-            "base.xml has no PV — gross_pv_generation_kwh should be zero"
+            "base.xml has no PV, so gross_pv_generation_kwh should be zero"
         )
         # gross_consumption should equal net_energy when there's no PV
         assert abs(annual.gross_consumption_kwh - annual.net_energy_kwh) < 0.01, (
@@ -352,10 +359,9 @@ class TestMetrics:
         gross_consumption_kwh (which counts only positive total_kw) when PV
         is present.
 
-        gross_pv_generation_kwh is asserted to be >= 0 (sanity only) — a
+        gross_pv_generation_kwh is asserted to be >= 0 (sanity only); a
         positive-value assertion requires the \"PV End Use Electric Power
-        (kW)\" aggregate column, which is a pre-existing infrastructure gap
-        (see T-0326 Known Limitations).
+        (kW)\" aggregate column, which is a pre-existing infrastructure gap.
         """
         dw = Dwelling.from_hpxml(
             HPXML_PV,
@@ -409,3 +415,176 @@ class TestMetrics:
         metrics = _run_metrics(requested_result)
         assert isinstance(metrics, RunMetrics)
         assert metrics.total_energy_kwh.net_energy_kwh > 0
+
+
+@pytest.fixture(scope="module")
+def comfort_run() -> RunResult:
+    """One default-deadband run whose verbosity-8 frame carries the
+    setpoint chain the table feed reads."""
+    dw = Dwelling.from_hpxml(
+        HPXML,
+        SCHEDULE,
+        WEATHER,
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=42,
+        config=_base_config(verbosity=8, master_seed=0),
+    )
+    dw.initialize()
+    return dw.simulate()
+
+
+@pytest.fixture(scope="module")
+def exact_setpoint_run() -> RunResult:
+    """The same run at a zero deadband: the bare setpoints, so the base
+    home's sub-band indoor temperature scores unmet."""
+    dw = Dwelling.from_hpxml(
+        HPXML,
+        SCHEDULE,
+        WEATHER,
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=42,
+        config=_base_config(verbosity=8, master_seed=0, setpoint_deadband_c=0.0),
+    )
+    dw.initialize()
+    return dw.simulate()
+
+
+class TestComfortAndUnmetHours:
+    """The comfort and unmet-hour metrics end to end: a real run reports
+    them from the thermostat band, the report selection does not move them,
+    the table feed scores them on the run's bits, and a frame records the
+    signed band gap."""
+
+    def test_real_run_populates_finite_comfort_and_unmet_hours(
+        self, comfort_run: RunResult
+    ) -> None:
+        metrics = _run_metrics(comfort_run)
+        duration_hours = metrics.simulation_duration_hours
+        assert duration_hours > 0.0
+        comfort = metrics.comfort_hours
+        unmet = metrics.unmet_load_hours
+        assert comfort is not None
+        assert unmet is not None
+        for value in (comfort, unmet):
+            assert math.isfinite(value)
+            assert 0.0 <= value <= duration_hours
+        # Every step with a finite indoor temperature and an active bound is
+        # scored exactly once, so this complete-data run's buckets sum to the
+        # run's duration.
+        assert comfort + unmet == duration_hours
+        partial = metrics.rows_with_partial_setpoint_data_fraction
+        assert partial is not None
+        assert 0.0 <= partial <= 1.0
+
+    def test_zero_deadband_scores_the_bare_setpoint_band(
+        self, exact_setpoint_run: RunResult
+    ) -> None:
+        # The base home floats just below its 20 C heating setpoint, so the
+        # bare band scores every step unmet while the default 1 C deadband
+        # widens the heating bound past the indoor temperature.
+        metrics = _run_metrics(exact_setpoint_run)
+        assert metrics.comfort_hours == 0.0
+        assert metrics.unmet_load_hours == metrics.simulation_duration_hours
+
+    def test_comfort_metrics_ignore_the_report_selection(self) -> None:
+        """The metrics' inputs resolve from the producer surface, so a run
+        with no report and the verbosity presets score identical comfort and
+        unmet metrics."""
+        configurations = {
+            "no-reports": SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=3600,
+                time_res=60,
+                metrics=True,
+            ),
+            "verbosity-0": _base_config(verbosity=0),
+            "verbosity-2": _base_config(verbosity=2),
+            "verbosity-8": _base_config(verbosity=8),
+        }
+        scored = {}
+        for label, config in configurations.items():
+            dw = Dwelling.from_hpxml(
+                HPXML,
+                SCHEDULE,
+                WEATHER,
+                defaults=str(HARES_DEFAULTS),
+                bldg_id=42,
+                config=config,
+            )
+            dw.initialize()
+            metrics = _run_metrics(dw.simulate())
+            scored[label] = (
+                metrics.comfort_hours,
+                metrics.unmet_load_hours,
+                metrics.rows_with_partial_setpoint_data_fraction,
+            )
+        baseline = scored["no-reports"]
+        assert baseline[0] is not None
+        for label, value in scored.items():
+            assert value == baseline, label
+
+    def test_metrics_from_table_scores_the_runs_comfort_metrics(
+        self, comfort_run: RunResult
+    ) -> None:
+        metrics = _run_metrics(comfort_run)
+        table = comfort_run.reports[0].arrow()
+        from_table = metrics_from_table(table, comfort_run.catalogue, 60)
+        assert from_table.comfort_hours == metrics.comfort_hours
+        assert from_table.unmet_load_hours == metrics.unmet_load_hours
+        assert (
+            from_table.rows_with_partial_setpoint_data_fraction
+            == metrics.rows_with_partial_setpoint_data_fraction
+        )
+
+    def test_metrics_from_table_scores_the_explicit_deadband(
+        self, exact_setpoint_run: RunResult
+    ) -> None:
+        metrics = _run_metrics(exact_setpoint_run)
+        table = exact_setpoint_run.reports[0].arrow()
+        from_table = metrics_from_table(
+            table, exact_setpoint_run.catalogue, 60, setpoint_deadband_c=0.0
+        )
+        assert from_table.comfort_hours == metrics.comfort_hours
+        assert from_table.unmet_load_hours == metrics.unmet_load_hours
+        assert (
+            from_table.rows_with_partial_setpoint_data_fraction
+            == metrics.rows_with_partial_setpoint_data_fraction
+        )
+
+    @pytest.mark.parametrize(
+        "deadband",
+        [-1.0, float("nan"), float("inf"), float("-inf")],
+        ids=["negative", "nan", "positive-infinity", "negative-infinity"],
+    )
+    def test_metrics_from_table_rejects_an_invalid_deadband(
+        self, comfort_run: RunResult, deadband: float
+    ) -> None:
+        from hares._hares import HaresSimulationError
+
+        table = comfort_run.reports[0].arrow()
+        with pytest.raises(HaresSimulationError, match="setpoint_deadband_c"):
+            metrics_from_table(
+                table, comfort_run.catalogue, 60, setpoint_deadband_c=deadband
+            )
+
+    def test_frames_record_the_unmet_load_from_the_setpoint_band(
+        self, exact_setpoint_run: RunResult
+    ) -> None:
+        """The v2 frame's "Unmet HVAC Load (C)" is the signed indoor gap
+        outside the active band. At a zero deadband it is the bare setpoint
+        gap, recomputed here from the frame's own columns."""
+        frame = exact_setpoint_run.reports[0].table()
+        indoor = frame["Temperature - Indoor (C)"].to_list()
+        heating = frame["Scheduled Heating Setpoint (C)"].to_list()
+        cooling = frame["Scheduled Cooling Setpoint (C)"].to_list()
+        load = frame["Unmet HVAC Load (C)"].to_list()
+        assert load
+        assert None not in load
+        assert all(math.isfinite(value) for value in load)
+        expected = [
+            max(indoor_c - cooling_c, 0.0) + min(indoor_c - heating_c, 0.0)
+            for indoor_c, heating_c, cooling_c in zip(
+                indoor, heating, cooling, strict=True
+            )
+        ]
+        assert load == expected

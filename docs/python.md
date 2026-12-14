@@ -821,6 +821,48 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-14: `RunMetrics.comfort_hours` and `RunMetrics.unmet_load_hours`
+  now measure the run's real thermostat band, and the v2 `"Unmet HVAC Load
+  (C)"` column is populated. Both were previously `null`: the calculator
+  looked up four column names HARES never emits (`"HVAC Heating Setpoint
+  (C)"`, `"HVAC Cooling Setpoint (C)"`, `"Setpoint Deadband (C)"`,
+  `"Deadband (C)"`), required both a heating and a cooling axis, fell back
+  to the Ground and Attic temperatures when the indoor zone was absent, and
+  gated the unmet hours on a rated-capacity telemetry key nothing
+  publishes. The setpoint plan therefore never resolved, so both metrics
+  stayed `null` on every real run; the unmet hours would have read `0.0`
+  even had it resolved, because the capacity gate never fired. The metrics
+  now read the emitted scheduled and runtime setpoint chain per axis
+  (`Runtime` wins over `Scheduled` when written, a valid `0.0 C` override is
+  a real bound, the disabled `-999.0`/`+999.0` sentinels switch an axis
+  off, a null unserved axis beside a valid one is not partial, and a
+  non-finite runtime marks the row partial without falling back), the exact
+  `"Temperature - Indoor (C)"` zone, and the config deadband or its `1.0 C`
+  default; the capacity gate is gone, so a home that cannot meet its band
+  reports the full signed gap. `rows_with_partial_setpoint_data_fraction`
+  reports the share of rows carrying non-finite setpoint data (every
+  manifest's rows read `0.0`). All twelve manifests are re-captured. The
+  eleven metrics-bearing manifests move from null to non-null comfort and
+  unmet hours: `consumer_shape_900s` 8606.5 and 153.5 h over 8760 h,
+  `full_year_hourly` 7852.0 and 908.0 h, the DST `full_year_900s_dst`
+  8581.0 and 179.0 h, `month_boundary_billing_3600s` 252.0 and 36.0 h,
+  `economizer_shoulder_season` 97.75 and 238.25 h, `leap_year_february_900s`
+  93.5 and 2.5 h, `weather_wrap_900s` 93.25 and 2.75 h, `der_pv_battery_900s`
+  168.0 and 0.0 h, `der_pv_battery_ev_900s` 162.0 and 6.0 h, and
+  `fleet_mixed_offset` 168.0/164.0/168.0 and 0.0/4.0/0.0 h across its three
+  homes and `fleet_same_offset_300s` 44.5833/24.9167/35.5 and
+  3.4167/23.0833/12.5 h. Every dwelling manifest's frame product and every
+  fleet manifest's `aggregate` and `covered_weight` products gain the
+  `"Unmet HVAC Load (C)"` column, and
+  `economizer_shoulder_season`'s verbosity-8 frame additionally moves its
+  `"Scheduled Cooling Setpoint (C)"`, `"Runtime Heating Setpoint (C)"` and
+  `"Runtime Cooling Setpoint (C)"` cells, because each axis now binds to its
+  own thermostat's setpoint state (the AC override's cooling setpoint)
+  instead of reading all four from one unit's telemetry. The
+  `resstock_2025_fleet` manifest keeps `metrics = []` while its `aggregate`
+  and `covered_weight` products gain the `"Unmet HVAC Load (C)"` column.
+  No physics, energy, power, or health column moves on any manifest.
+
 - 2026-12-14: storage water heaters partition the configured `ua_w_per_k`
   between the side walls and the two end caps instead of adding end-cap
   conductance on top, `GasWH` classifies `skin_loss_fraction` from the raw

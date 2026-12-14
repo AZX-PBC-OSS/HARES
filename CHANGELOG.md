@@ -13,6 +13,30 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Changed: `RunMetrics.comfort_hours` and `RunMetrics.unmet_load_hours`
+  now measure the run's real thermostat band, and the v2 `"Unmet HVAC Load
+  (C)"` frame column is populated with the signed indoor gap. Both metrics
+  were previously `null` on every run: the calculator looked up four column
+  names HARES never emits, required both a heating and a cooling axis, fell
+  back to the Ground and Attic temperatures, and gated the unmet hours on a
+  rated-capacity telemetry key nothing publishes, so its setpoint plan never
+  resolved. The equipment boundary now exposes each HVAC unit's typed
+  thermostat setpoint state, and the recording and the metrics both resolve
+  the emitted scheduled and runtime setpoint chain per axis: a runtime
+  override wins over the schedule, a valid `0.0 C` override is a real bound,
+  the disabled `-999.0`/`+999.0` sentinels switch an axis off, a null
+  unserved axis beside a valid one is not partial data, and a non-finite
+  runtime marks the row partial without falling back. The metrics read the
+  exact `"Temperature - Indoor (C)"` zone and apply the config's
+  `setpoint_deadband_c` or its `1.0 C` default; a negative or non-finite
+  deadband fails closed, and the rated-capacity gate is gone, so a home that
+  cannot meet its band reports the full gap.
+  `RunMetrics.rows_with_partial_setpoint_data_fraction` reports the share of
+  rows carrying non-finite setpoint data. `CHECKPOINT_VERSION` bumps from
+  `30` to `31`. All twelve `frame_golden` manifests are re-captured; the
+  movements are recorded in the numeric log under
+  [docs/python.md](docs/python.md).
+
 - Fixed: storage water heater tank heat loss and gas water heater jacket
   accounting. `StratifiedTank` now partitions its configured `ua_w_per_k`
   into the side walls and the two end caps, so the per-node conductances sum
