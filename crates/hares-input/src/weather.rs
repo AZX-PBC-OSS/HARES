@@ -9,6 +9,7 @@ use thiserror::Error;
 
 // Re-export from hares-types for use in this crate's fallback logic.
 use hares_types::DEFAULT_GROUND_ALBEDO;
+use hares_types::DstWindow;
 
 use crate::epw::DesignConditions;
 use crate::epw::{SkyTempModel, compute_sky_temp_c};
@@ -365,6 +366,7 @@ pub fn read_weather_meta(path: impl AsRef<Path>) -> Result<WeatherMeta, WeatherE
             data_period: DataPeriod::complete_year(),
             has_embedded_location: false,
             station_wmo: None,
+            dst_dates: WeatherDstDates::Absent,
         }),
     }
 }
@@ -489,6 +491,20 @@ pub fn parse_weather_with_location(
 /// Parses the file via [`parse_weather`] (auto-detecting format), then
 /// replaces `meta.latitude`, `meta.longitude`, `meta.elevation_m`, and
 /// `meta.timezone_offset_h` with the caller-provided values.
+pub(crate) fn validate_timezone_offset_h(
+    timezone_offset_h: f64,
+    field_name: &str,
+) -> Result<(), WeatherError> {
+    if !crate::site_location::is_valid_utc_offset_h(timezone_offset_h) {
+        return Err(WeatherError::Validation(format!(
+            "{field_name} must be finite and within [{}, {}] hours, got {timezone_offset_h}",
+            crate::site_location::UTC_OFFSET_MIN_H,
+            crate::site_location::UTC_OFFSET_MAX_H,
+        )));
+    }
+    Ok(())
+}
+
 pub fn parse_weather_override_location(
     path: impl AsRef<Path>,
     latitude: f64,
@@ -496,6 +512,7 @@ pub fn parse_weather_override_location(
     elevation_m: f64,
     timezone_offset_h: f64,
 ) -> Result<WeatherTimeSeries, WeatherError> {
+    validate_timezone_offset_h(timezone_offset_h, "timezone_offset_h")?;
     let mut weather = parse_weather(path)?;
     weather.meta.latitude = latitude;
     weather.meta.longitude = longitude;
@@ -641,6 +658,28 @@ pub(crate) fn solar_interpolation_weight(n: usize, ts: usize) -> f64 {
     };
     tweight1 - hpoint as f64 * tweight
 }
+
+/// The daylight saving dates a weather file's header declares.
+///
+/// EnergyPlus's `HOLIDAYS/DAYLIGHT SAVINGS` header carries the start and end
+/// of daylight saving in fields A2 and A3, either as numeric `month/day` or as
+/// a named rule (`2nd Sunday in March`). Only the numeric form maps onto a
+/// fixed-date [`DstWindow`]; a named rule is preserved as text so a caller
+/// that falls back to the weather file's dates can refuse it rather than
+/// silently substitute a wrong window.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum WeatherDstDates {
+    /// No daylight saving dates were supplied: the EPW A2/A3 tail is absent
+    /// or `0,0`, the format carries none, or only the LOCATION header was read.
+    #[default]
+    Absent,
+    /// A numeric `month/day` start and end that form a valid calendar window.
+    Fixed(DstWindow),
+    /// A non-numeric or named rule the parser cannot resolve to a fixed window;
+    /// the raw header fields are kept for the diagnostic.
+    Unsupported(String),
+}
+
 /// Metadata extracted from an EPW header.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WeatherMeta {
@@ -691,6 +730,13 @@ pub struct WeatherMeta {
     /// carry none (PSM3, ResStock CSV). OS-HPXML derives an HPXML's missing
     /// IECC climate zone from it.
     pub station_wmo: Option<String>,
+    /// The daylight saving dates the file's header declares. Full EPW parses
+    /// populate A2/A3; location-only header reads and formats without DST
+    /// metadata use `Absent`. A home whose HPXML declares daylight saving
+    /// without explicit dates falls back to a numeric EPW
+    /// window; a named rule the parser cannot resolve stays `Unsupported`
+    /// so the fallback fails closed instead of substituting a wrong window.
+    pub dst_dates: WeatherDstDates,
 }
 
 /// Addressable weather columns.
@@ -1615,8 +1661,8 @@ fn sum_downsample(values: &[f64], ratio: usize) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::{
-        DataPeriod, FirstHour, RecordLabel, WeatherError, WeatherField, WeatherMeta,
-        WeatherTimeSeries, WeatherYear, solar_interpolation_weight,
+        DataPeriod, FirstHour, RecordLabel, WeatherDstDates, WeatherError, WeatherField,
+        WeatherMeta, WeatherTimeSeries, WeatherYear, solar_interpolation_weight,
     };
     use chrono::NaiveDate;
 
@@ -1642,6 +1688,7 @@ mod tests {
             data_period: DataPeriod::complete_year(),
             has_embedded_location: true,
             station_wmo: None,
+            dst_dates: WeatherDstDates::Absent,
         }
     }
 

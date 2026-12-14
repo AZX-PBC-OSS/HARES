@@ -140,6 +140,7 @@ fn simulation_config_with_frame(csv_path: PathBuf, with_frame: bool) -> Simulati
     }
     reports.push(csv_report("file", &csv_path, 0));
     SimulationConfig {
+        daylight_saving: hares_input::DaylightSavingMode::default(),
         grid: Default::default(),
         max_memory_rows: None,
         scenario_seed: None,

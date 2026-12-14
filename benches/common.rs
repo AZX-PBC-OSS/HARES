@@ -174,6 +174,7 @@ pub fn cz4a_config(diagnostics: bool, output: &Path) -> DwellingConfig {
         defaults: DefaultsSource::directory(repo_defaults_path()),
         settings: DwellingSettings::new(
             SimulationConfig {
+                daylight_saving: hares_input::DaylightSavingMode::default(),
                 grid: Default::default(),
                 max_memory_rows: None,
                 scenario_seed: None,
@@ -226,6 +227,7 @@ pub fn build_dwelling_config(
         defaults: DefaultsSource::directory(defaults_path),
         settings: DwellingSettings::new(
             SimulationConfig {
+                daylight_saving: hares_input::DaylightSavingMode::default(),
                 grid: Default::default(),
                 max_memory_rows: None,
                 scenario_seed: None,

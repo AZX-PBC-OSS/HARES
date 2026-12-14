@@ -872,8 +872,13 @@ impl EvDriverActor {
     /// [`HaresError::Equipment`] naming the actor and the source whose
     /// read failed, carrying the source's own cause.
     fn maybe_roll_daily_event(&mut self, env: &EnvironmentState) -> Result<(), HaresError> {
-        let ordinal = env.current_time.ordinal0() as i32 + env.current_time.year() * 366;
-        if ordinal == self.current_day_ordinal {
+        // Civil-day roll: a monotonic `<=` guard so a DST fall-back that
+        // repeats (or steps back to) the same civil date does not roll a
+        // second daily event. The `==` guard would re-roll when the civil
+        // date returns to the day already rolled.
+        let now = env.civil_time();
+        let ordinal = now.ordinal0() as i32 + now.year() * 366;
+        if ordinal <= self.current_day_ordinal {
             return Ok(());
         }
         self.current_day_ordinal = ordinal;
@@ -1745,7 +1750,8 @@ impl Actor for EvDriverActor {
         }
 
         let before_out = out.len();
-        let current_minute = (env.current_time.hour() * 60 + env.current_time.minute()) as u16;
+        let civil_now = env.civil_time();
+        let current_minute = (civil_now.hour() * 60 + civil_now.minute()) as u16;
 
         // The needed-charge-hours channel promises an estimate from the
         // current battery state on every step, in every phase, so it is
@@ -3994,6 +4000,141 @@ mod tests {
             "the rollover step must keep reporting the observed at-target gap (≈0 h), got \
              {needed_after_rollover}"
         );
+    }
+
+    /// The daily-event schedule read follows the civil clock: a departure
+    /// profile with distinct hour-22 and hour-23 values samples the civil
+    /// hour, not the standard hour.
+    #[test]
+    fn daily_event_sampling_reads_the_civil_clock() {
+        let mut weekday = [0.0; 24];
+        weekday[22] = 400.0; // 06:40
+        weekday[23] = 500.0; // 08:20
+        let mut actor = EvDriverActor::new(
+            "TestDriver",
+            "EV1",
+            EvDriverParams {
+                strategy: ChargingStrategy::Immediate { target_soc: 0.9 },
+                plug_in_policy: PlugInPolicy::Always,
+                daily_drive_distance_m: ScheduleSource::Constant(48_280.32),
+                departure_time: ScheduleSource::DailyProfile {
+                    weekday,
+                    weekend: weekday,
+                    month_multipliers: [1.0; 12],
+                    max_value: 1.0,
+                },
+                trip_duration: ScheduleSource::Constant(600.0),
+                arrival_time: None,
+                event_day_ratio: 1.0,
+                fuel_economy_j_per_m: 671.0808876163206,
+                capacity_j: 216_000_000.0,
+                max_charge_w: 7200.0,
+                average_speed_m_per_s: 13.4112,
+                range_anxiety_distance_m: 32_186.88,
+                away_charge_fraction: 0.0,
+                away_charge_power_w: 6600.0,
+            },
+            seed_from_u64(42),
+        );
+
+        // 22:30 standard samples the hour-22 value.
+        let mut env = env_at_minute(22 * 60 + 30);
+        env.dst_offset_secs = 0;
+        actor.maybe_roll_daily_event(&env).expect("day roll");
+        let standard_departure = actor
+            .todays_event
+            .as_ref()
+            .expect("an event is sampled")
+            .departure_minute;
+        assert_eq!(standard_departure, 400);
+
+        // The +1 h civil clock reads 23:30 and samples the hour-23 value.
+        actor.current_day_ordinal = -1;
+        actor.todays_event = None;
+        env.dst_offset_secs = 3600;
+        actor.maybe_roll_daily_event(&env).expect("day roll");
+        let civil_departure = actor
+            .todays_event
+            .as_ref()
+            .expect("an event is sampled")
+            .departure_minute;
+        assert_eq!(
+            civil_departure, 500,
+            "the civil hour must select the hour-23 profile value"
+        );
+    }
+
+    #[test]
+    fn departure_dispatch_uses_the_civil_minute() {
+        let strategy = ChargingStrategy::Immediate { target_soc: 0.9 };
+        let mut standard = make_actor(strategy.clone(), PlugInPolicy::Always, 42);
+        let mut civil = make_actor(strategy, PlugInPolicy::Always, 42);
+        let mut env = env_at_minute(7 * 60);
+
+        let mut standard_out = Vec::new();
+        standard.decide(&env, &mut standard_out);
+        assert!(matches!(standard.phase, DriverPhase::HomePluggedIn));
+        assert!(!standard_out.iter().any(|request| matches!(
+            request.signal,
+            ControlSignal::EvPlugIn {
+                state: EvConnectionState::Disconnected
+            }
+        )));
+
+        env.dst_offset_secs = 3600;
+        let mut civil_out = Vec::new();
+        civil.decide(&env, &mut civil_out);
+        assert!(matches!(civil.phase, DriverPhase::Driving { .. }));
+        assert!(civil_out.iter().any(|request| matches!(
+            request.signal,
+            ControlSignal::EvPlugIn {
+                state: EvConnectionState::Disconnected
+            }
+        )));
+    }
+
+    /// A DST fall-back that steps the civil date back from `d+1` to `d`
+    /// must not roll a second daily event: the monotonic `<=` guard treats
+    /// the earlier date as already rolled, so the day's plan and ordinal
+    /// survive the transition.
+    #[test]
+    fn fall_back_across_civil_midnight_does_not_double_roll_the_day() {
+        let mut actor = make_actor(
+            ChargingStrategy::Immediate { target_soc: 0.9 },
+            PlugInPolicy::Always,
+            42,
+        );
+
+        // Standard 2026-01-01 23:30 with a +1 h DST offset reads as civil
+        // 2026-01-02 00:30: the day rolls.
+        let mut env = env_at_minute(23 * 60 + 30);
+        env.dst_offset_secs = 3600;
+        actor.maybe_roll_daily_event(&env).expect("day roll");
+        let rolled_ordinal = actor.current_day_ordinal;
+        assert!(
+            actor.todays_event.is_some(),
+            "the roll must sample an event"
+        );
+        let civil_day = env.civil_time().date_naive();
+        assert_eq!(
+            rolled_ordinal,
+            civil_day.ordinal0() as i32 + civil_day.year() * 366,
+            "the roll must key on the civil date"
+        );
+
+        // The fall-back drops the offset: the same standard instant now
+        // reads as civil 2026-01-01 23:30, a date already behind the roll.
+        env.dst_offset_secs = 0;
+        actor.maybe_roll_daily_event(&env).expect("no-op roll");
+        assert_eq!(
+            actor.current_day_ordinal, rolled_ordinal,
+            "a civil date stepping back must not re-roll the day"
+        );
+
+        // Returning to the rolled civil day is still a no-op.
+        env.dst_offset_secs = 3600;
+        actor.maybe_roll_daily_event(&env).expect("no-op roll");
+        assert_eq!(actor.current_day_ordinal, rolled_ordinal);
     }
 
     /// The warm-up term reads the equipment's current pack-temperature

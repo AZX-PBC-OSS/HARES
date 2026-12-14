@@ -26,6 +26,7 @@ fn psm3_fixture() -> PathBuf {
 
 fn config(time_res: i64, duration_secs: i64, start: &str) -> SimulationConfig {
     SimulationConfig {
+        daylight_saving: hares_input::DaylightSavingMode::default(),
         grid: Default::default(),
         max_memory_rows: None,
         scenario_seed: None,

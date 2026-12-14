@@ -35,6 +35,7 @@ def _make_blueprint(**kw: Any):
         "verbosity",
         "reports",
         "civil_timezone",
+        "daylight_saving",
         "setpoint_deadband_c",
         "output_chunk_size",
     ):

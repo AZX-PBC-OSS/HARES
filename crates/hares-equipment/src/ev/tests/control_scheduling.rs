@@ -559,6 +559,47 @@ fn ev_set_ready_by_delays_then_charges() {
     );
 }
 
+/// The ready-by pace reads the civil clock: at 03:00 standard the deadline
+/// is four hours out; a +1 h DST offset makes it 04:00 civil, three hours
+/// out, so the same deficit paces 4/3 higher.
+#[test]
+fn civil_time_paces_ready_by_deadline() {
+    let mut raw = base_raw();
+    raw.insert(KEY_INITIAL_SOC.to_string(), 0.75.into());
+    let config = ev_config(raw);
+    let mut ev = Ev::new(config.clone());
+    let mut env = sample_env();
+    ev.init(&config, &env).unwrap();
+
+    ev.apply_control_unchecked(&ControlSignal::EvSetReadyBy {
+        departure_hour: 7.0,
+        target_soc: 0.8,
+    })
+    .unwrap();
+
+    let step_power_w = |ev: &mut Ev, env: &mut EnvironmentState| -> f64 {
+        let mut ports = PortSlots::default();
+        ev.step(env, Duration::minutes(15), &mut ports).unwrap();
+        ev.telemetry().get("active_power_kw").unwrap()
+    };
+
+    env.current_time = dt(2026, 1, 1, 3, 0, 0);
+    env.dst_offset_secs = 0;
+    let standard_w = step_power_w(&mut ev, &mut env);
+
+    // Reset the deficit so both paces are computed from the same SOC.
+    ev.soc = 0.75;
+    env.dst_offset_secs = 3600;
+    let civil_w = step_power_w(&mut ev, &mut env);
+
+    let expected_ratio = 4.0 / 3.0;
+    assert!(
+        (civil_w / standard_w - expected_ratio).abs() < 0.01,
+        "the +1 h civil clock shortens the deadline by an hour and must raise \
+         the pace by 4/3: standard={standard_w} W, civil={civil_w} W"
+    );
+}
+
 #[test]
 fn ev_set_ready_by_tight_deadline_charges_immediately() {
     let mut raw = base_raw();

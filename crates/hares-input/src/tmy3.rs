@@ -36,7 +36,7 @@ use hares_types::parse_trimmed_f64;
 use crate::epw::{
     SkyTempModel, compute_sky_temp_c, doe2_ground_temp_monthly, interpolate_ground_temp_c,
 };
-use crate::weather::{RecordLabel, WeatherError, WeatherMeta, WeatherTimeSeries};
+use crate::weather::{RecordLabel, WeatherDstDates, WeatherError, WeatherMeta, WeatherTimeSeries};
 
 const EXPECTED_RECORDS_STANDARD: usize = 8760;
 const EXPECTED_RECORDS_LEAP: usize = 8784;
@@ -249,6 +249,7 @@ fn parse_station_header(line: &str) -> Result<WeatherMeta, WeatherError> {
 
     let location = fields[1].trim().to_string();
     let timezone_offset_h = parse_meta_f64(fields[3], "TZ offset")?;
+    crate::weather::validate_timezone_offset_h(timezone_offset_h, "TZ offset")?;
     let latitude = parse_meta_f64(fields[4], "Latitude")?;
     let longitude = parse_meta_f64(fields[5], "Longitude")?;
     let elevation_m = parse_meta_f64(fields[6], "Elevation")?;
@@ -271,6 +272,7 @@ fn parse_station_header(line: &str) -> Result<WeatherMeta, WeatherError> {
         station_wmo: Some(fields[0].trim())
             .filter(|id| !id.is_empty())
             .map(str::to_string),
+        dst_dates: WeatherDstDates::Absent,
     })
 }
 
@@ -490,6 +492,7 @@ mod tests {
         let csv = make_tmy3_csv(false);
         let ts = parse_tmy3_str(&csv).expect("should parse standard TMY3 year");
         assert_eq!(ts.len(), 8760);
+        assert_eq!(ts.meta.dst_dates, WeatherDstDates::Absent);
         assert_eq!(ts.meta.source_step_secs, 3600);
         assert!((ts.meta.latitude - 39.833).abs() < 1e-6);
         assert!((ts.meta.longitude - (-104.650)).abs() < 1e-6);

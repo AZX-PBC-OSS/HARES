@@ -13,6 +13,10 @@ license.workspace = true
 profiling = ["hares-types/profiling"]
 observe = ["hares-types/observe", "hares-input/observe", "hares-output/observe", "hares-equipment/observe", "hares-envelope/observe", "hares-physics/observe", "hares-tariff/observe"]
 observe_detailed = ["observe", "hares-envelope/observe_detailed"]
+# A no-op compatibility selector. Daylight saving is honoured
+# unconditionally, so this feature gates no code; it is retained so existing
+# `-F dst` commands and the `frame_golden -F dst` manifests that name it keep
+# working with no Cargo.lock or dependency change.
 dst = []
 # The residual-attribution study's explicit interior-LWR construction
 # path: `Dwelling::from_toml_config_with_interior_lwr_method` and the

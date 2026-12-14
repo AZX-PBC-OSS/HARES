@@ -46,6 +46,7 @@ fn cz5a_config(master_seed: u64, bldg_id: i64) -> DwellingConfig {
         ),
         settings: DwellingSettings::new(
             hares_input::SimulationConfig {
+                daylight_saving: hares_input::DaylightSavingMode::default(),
                 grid: Default::default(),
                 scenario_seed: None,
                 schedule_diversity: Default::default(),
@@ -96,6 +97,7 @@ fn coordinate_lookup_config(bldg_id: i64) -> DwellingConfig {
         defaults: hares_input::DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: DwellingSettings::new(
             hares_input::SimulationConfig {
+                daylight_saving: hares_input::DaylightSavingMode::default(),
                 grid: Default::default(),
                 scenario_seed: None,
                 schedule_diversity: Default::default(),

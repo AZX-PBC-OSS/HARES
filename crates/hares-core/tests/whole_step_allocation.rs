@@ -53,7 +53,7 @@
 //!   equipment's SHR write runs in the window's steady state (twenty
 //!   cooling steps, zero each);
 //! - the June gas-water-heater window (the cz5a minisplit with its gas
-//!   water heater, a 72-step warm-in then the asserted window) pins
+//!   water heater, a 70-step warm-in then the asserted window) pins
 //!   the gas water heater's steady state (the burner and pilot fire
 //!   every window step, zero each) and the minisplit's first cooling
 //!   step's SHR registration, schema adoption and capacity-cache fill
@@ -142,6 +142,9 @@ fn window_config(
         sim_config.start_time =
             chrono::DateTime::parse_from_rfc3339(start).expect("window start time parses");
     }
+    // Parity fixtures opt out of DST to match OCHRE; these allocation windows
+    // exercise HARES's production default HPXML daylight-saving mode.
+    sim_config.daylight_saving = hares_input::DaylightSavingMode::Hpxml;
     sim_config.time_res = chrono::Duration::seconds(900);
     sim_config.duration = chrono::Duration::seconds(900 * steps as i64);
     sim_config.reports = reports;
@@ -221,7 +224,7 @@ fn june_selfconsumption_dwelling() -> Dwelling {
 
 /// The June gas-water-heater window's dwelling: the cz5a minisplit
 /// fixture (the gas water heater, the draft-inducer fan), six days
-/// configured (72 warm-in steps, then 96 asserted).
+/// configured (70 warm-in steps, then 96 asserted).
 fn june_gas_water_heater_dwelling() -> Dwelling {
     window_dwelling(
         "cz5a_minisplit_gas_wh",
@@ -300,17 +303,71 @@ fn one_whole_step_between_the_reads_allocates_exactly_the_named_bound() {
     );
 }
 
+/// The active-DST allocation witness's dwelling: the cz6b parity dwelling
+/// with an explicit civil timezone and a summer start, so every asserted
+/// step carries a nonzero daylight-saving offset.
+fn june_civil_time_dwelling() -> Dwelling {
+    let mut config = window_config(
+        "cz6b_pv_battery_ev",
+        Some("2023-06-01T00:00:00-07:00"),
+        None,
+        672,
+        Vec::new(),
+        None,
+    );
+    config.settings.sim_config.civil_timezone = Some("America/Denver".to_string());
+    Dwelling::from_config(config).expect("the civil-time dwelling builds")
+}
+
+/// The active-DST steady-state allocation witness: a dwelling whose every
+/// asserted step carries a nonzero daylight-saving offset steps without
+/// allocating. The per-step civil offset is derived from the standard-time
+/// instant on the stack, so activating DST adds no heap site to the step.
+#[test]
+fn the_active_dst_step_allocates_nothing_in_steady_state() {
+    let mut dwelling = june_civil_time_dwelling();
+    let mut step_result = StepResult::default();
+
+    // The warm-in runs past the fixture's one-time first-cooling telemetry
+    // registration (an absolute-step event, not a per-step cost).
+    step_n(&mut dwelling, &mut step_result, 576, "civil-time warm-in");
+    assert_eq!(
+        dwelling.latest_env().dst_offset_secs,
+        3600,
+        "the asserted window must run with daylight saving active"
+    );
+    let before = thread_allocations().expect("the counting allocator is installed");
+    step_n(&mut dwelling, &mut step_result, 96, "civil-time asserted");
+    let after = thread_allocations().expect("the counting allocator is installed");
+
+    assert_eq!(
+        after - before,
+        0,
+        "the active-DST step allocated {} times over the 96 steps after the \
+         warm-in: deriving the per-step civil offset must stay allocation-free",
+        after - before,
+    );
+    assert_eq!(
+        dwelling.latest_env().dst_offset_secs,
+        3600,
+        "the asserted window must stay inside daylight saving"
+    );
+}
+
 /// The June `SelfConsumption` window: after the warm-in, which runs
 /// 480 steps so the cooling run's first step (its SHR registration)
 /// stays behind it, the window's 96 steps
-/// allocate exactly six, and each one is named.
+/// allocate exactly twelve, and each one is named.
 ///
-/// The six are the BMS's `SelfConsumption` decision transitions across
+/// The twelve are the BMS's `SelfConsumption` decision transitions across
 /// the window (the decide/re-evaluation content-change writes; the
 /// count is value-dependent on the June load trajectory and re-pinned
 /// when physics changes move the transitions, never loosened). The
-/// window's cooling steps (the SHR telemetry write's steady state)
-/// allocate exactly zero each.
+/// fixture declares `<DSTObserved>true</DSTObserved>` and the window runs
+/// inside the US window, so the civil clock shifts the schedule an hour
+/// and the decision transitions land at different steps than they would on
+/// standard time. The window's cooling steps (the SHR telemetry write's
+/// steady state) allocate exactly zero each.
 #[test]
 fn the_june_selfconsumption_steps_pin_their_named_event_writes() {
     let mut dwelling = june_selfconsumption_dwelling();
@@ -321,7 +378,7 @@ fn the_june_selfconsumption_steps_pin_their_named_event_writes() {
     let after = thread_allocations().expect("the counting allocator is installed");
     assert_eq!(
         after - before,
-        6,
+        12,
         "the June SelfConsumption window allocated {} times over the 96 \
          steps after the warm-in: the named events are the BMS's decision \
          transitions (the window's decide/re-evaluation content-change \
@@ -330,9 +387,12 @@ fn the_june_selfconsumption_steps_pin_their_named_event_writes() {
     );
 }
 
-/// The June gas-water-heater window: after the warm-in (72 steps, landing
+/// The June gas-water-heater window: after the warm-in (70 steps, landing
 /// on the first cooling step), the window's 96 steps allocate exactly 7, all
-/// on that first cooling step.
+/// on that first cooling step. The fixture declares
+/// `<DSTObserved>true</DSTObserved>` and the window runs inside the US
+/// window, so the civil clock shifts the schedule an hour and the first
+/// cooling step lands two steps earlier than it would on standard time.
 /// The dense `Telemetry` storage makes that step's SHR registration and
 /// snapshot adoption explicit, with the resolved per-stage curves keeping
 /// the curve-index clamp at zero (so no clamp-source record is written):
@@ -355,7 +415,7 @@ fn the_june_selfconsumption_steps_pin_their_named_event_writes() {
 fn the_june_gas_water_heater_steps_pin_their_named_event_writes() {
     let mut dwelling = june_gas_water_heater_dwelling();
     let mut step_result = StepResult::default();
-    step_n(&mut dwelling, &mut step_result, 72, "warm-in");
+    step_n(&mut dwelling, &mut step_result, 70, "warm-in");
     let clamps_before = dwelling.health().curve_index_clamps;
     let before = thread_allocations().expect("the counting allocator is installed");
     step_n(&mut dwelling, &mut step_result, 1, "first cooling");

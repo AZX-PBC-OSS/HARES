@@ -569,6 +569,7 @@ fn resumable_dwelling_config(case: &ResumeCase) -> DwellingConfig {
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: DwellingSettings::new(
             SimulationConfig {
+                daylight_saving: hares_input::DaylightSavingMode::default(),
                 grid: Default::default(),
                 max_memory_rows: None,
                 scenario_seed: None,
@@ -1266,6 +1267,7 @@ fn the_boiler_fluid_publish_marker_survives_a_checkpoint_restore() {
         defaults: DefaultsSource::directory(repo_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(
             SimulationConfig {
+                daylight_saving: hares_input::DaylightSavingMode::default(),
                 grid: Default::default(),
                 max_memory_rows: None,
                 scenario_seed: None,

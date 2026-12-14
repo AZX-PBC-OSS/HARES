@@ -2297,6 +2297,8 @@ pub(super) mod tests {
                 latitude_deg: None,
                 longitude_deg: None,
                 utc_offset_h: None,
+                dst_observed: None,
+                dst_window: None,
             },
             zones,
             boundaries,
@@ -4316,6 +4318,7 @@ pub(super) mod tests {
             domains: hares_types::DomainSlots::default(),
             equipment_telemetry: std::collections::HashMap::new(),
             equipment_core: Default::default(),
+            dst_offset_secs: 0,
             current_time: FixedOffset::east_opt(0)
                 .unwrap()
                 .with_ymd_and_hms(2026, 3, 18, 12, 0, 0)

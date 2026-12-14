@@ -19,6 +19,7 @@ pub mod clamp_census;
 pub mod control_signal;
 pub mod diversity;
 pub mod domain_solver;
+pub mod dst;
 pub mod electrical_service;
 pub mod environment;
 pub mod equipment;
@@ -48,6 +49,7 @@ pub mod zone_map;
 pub use bus::*;
 pub use control_signal::*;
 pub use domain_solver::*;
+pub use dst::*;
 pub use electrical_service::*;
 pub use environment::*;
 pub use equipment::*;
@@ -145,6 +147,7 @@ pub mod test_utils {
             domains: crate::domain_solver::DomainSlots::default(),
             equipment_telemetry: std::collections::HashMap::new(),
             equipment_core: std::collections::HashMap::new(),
+            dst_offset_secs: 0,
             current_time: FixedOffset::east_opt(0)
                 .expect("offset")
                 .with_ymd_and_hms(2026, 1, 1, 0, 0, 0)

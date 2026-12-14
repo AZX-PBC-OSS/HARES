@@ -2283,6 +2283,8 @@ mod tests {
                 latitude_deg: None,
                 longitude_deg: None,
                 utc_offset_h: None,
+                dst_observed: None,
+                dst_window: None,
             },
             zones,
             boundaries: vec![],
@@ -2337,6 +2339,7 @@ mod tests {
         use chrono::TimeZone;
 
         hares_input::SimulationConfig {
+            daylight_saving: hares_input::DaylightSavingMode::default(),
             grid: Default::default(),
             max_memory_rows: None,
             scenario_seed: None,
@@ -3706,6 +3709,8 @@ mod tests {
                 latitude_deg: None,
                 longitude_deg: None,
                 utc_offset_h: None,
+                dst_observed: None,
+                dst_window: None,
             },
             zones: vec![Zone {
                 zone_type: ZoneType::Conditioned,
@@ -3882,6 +3887,7 @@ mod tests {
             domains: hares_types::DomainSlots::default(),
             equipment_telemetry: HashMap::new(),
             equipment_core: HashMap::new(),
+            dst_offset_secs: 0,
             current_time: chrono::FixedOffset::east_opt(0)
                 .unwrap()
                 .with_ymd_and_hms(2025, 1, 1, 0, 0, 0)
@@ -3936,6 +3942,8 @@ mod tests {
                 latitude_deg: None,
                 longitude_deg: None,
                 utc_offset_h: None,
+                dst_observed: None,
+                dst_window: None,
             },
             zones: vec![Zone {
                 zone_type: ZoneType::Conditioned,
@@ -4104,6 +4112,7 @@ mod tests {
             domains: hares_types::DomainSlots::default(),
             equipment_telemetry: HashMap::new(),
             equipment_core: HashMap::new(),
+            dst_offset_secs: 0,
             current_time: chrono::FixedOffset::east_opt(0)
                 .unwrap()
                 .with_ymd_and_hms(2025, 1, 1, 0, 0, 0)
@@ -4177,6 +4186,8 @@ mod tests {
                 latitude_deg: None,
                 longitude_deg: None,
                 utc_offset_h: None,
+                dst_observed: None,
+                dst_window: None,
             },
             zones: vec![
                 Zone {
@@ -4371,6 +4382,7 @@ mod tests {
             domains: hares_types::DomainSlots::default(),
             equipment_telemetry: HashMap::new(),
             equipment_core: HashMap::new(),
+            dst_offset_secs: 0,
             current_time: chrono::FixedOffset::east_opt(0)
                 .unwrap()
                 .with_ymd_and_hms(2025, 1, 1, 0, 0, 0)
@@ -4514,6 +4526,8 @@ occupancy = 1.0
                 latitude_deg: None,
                 longitude_deg: None,
                 utc_offset_h: None,
+                dst_observed: None,
+                dst_window: None,
             },
             zones: vec![Zone {
                 zone_type: ZoneType::Conditioned,
@@ -4698,6 +4712,7 @@ occupancy = 1.0
             domains: hares_types::DomainSlots::default(),
             equipment_telemetry: HashMap::new(),
             equipment_core: HashMap::new(),
+            dst_offset_secs: 0,
             current_time: chrono::FixedOffset::east_opt(0)
                 .unwrap()
                 .with_ymd_and_hms(2025, 1, 1, 0, 0, 0)
@@ -4826,6 +4841,8 @@ occupancy = 1.0
                 latitude_deg: None,
                 longitude_deg: None,
                 utc_offset_h: None,
+                dst_observed: None,
+                dst_window: None,
             },
             zones: vec![Zone {
                 zone_type: ZoneType::Conditioned,
@@ -5013,6 +5030,7 @@ occupancy = 1.0
             domains: hares_types::DomainSlots::default(),
             equipment_telemetry: HashMap::new(),
             equipment_core: HashMap::new(),
+            dst_offset_secs: 0,
             current_time: chrono::FixedOffset::east_opt(0)
                 .unwrap()
                 .with_ymd_and_hms(2025, 1, 1, 0, 0, 0)
@@ -5116,6 +5134,8 @@ occupancy = 1.0
                 latitude_deg: None,
                 longitude_deg: None,
                 utc_offset_h: None,
+                dst_observed: None,
+                dst_window: None,
             },
             zones: vec![Zone {
                 zone_type: ZoneType::Conditioned,
@@ -5306,6 +5326,7 @@ occupancy = 1.0
             domains: hares_types::DomainSlots::default(),
             equipment_telemetry: HashMap::new(),
             equipment_core: HashMap::new(),
+            dst_offset_secs: 0,
             current_time: chrono::FixedOffset::east_opt(0)
                 .unwrap()
                 .with_ymd_and_hms(2025, 1, 1, 0, 0, 0)
@@ -5395,6 +5416,8 @@ occupancy = 1.0
                 latitude_deg: None,
                 longitude_deg: None,
                 utc_offset_h: None,
+                dst_observed: None,
+                dst_window: None,
             },
             zones: vec![Zone {
                 zone_type: ZoneType::Conditioned,
@@ -5592,6 +5615,7 @@ occupancy = 1.0
             domains: hares_types::DomainSlots::default(),
             equipment_telemetry: HashMap::new(),
             equipment_core: HashMap::new(),
+            dst_offset_secs: 0,
             current_time: chrono::FixedOffset::east_opt(0)
                 .unwrap()
                 .with_ymd_and_hms(2025, 1, 1, 0, 0, 0)

@@ -23,6 +23,7 @@ fn cz2a_config(defaults: PathBuf) -> DwellingConfig {
         defaults: DefaultsSource::directory(defaults),
         settings: DwellingSettings::new(
             SimulationConfig {
+                daylight_saving: hares_input::DaylightSavingMode::default(),
                 grid: Default::default(),
                 max_memory_rows: None,
                 scenario_seed: None,

@@ -153,6 +153,9 @@ def _run_hares_simulate(output_dir: Path) -> dict[str, float]:
         "time_res = 60\n"
         "master_seed = 42\n"
         "warmup = \"disabled\"\n"
+        # Vendored OCHRE ignores HPXML <DSTObserved>, so this like-for-like
+        # comparison runs HARES on standard time too.
+        "daylight_saving = \"off\"\n"
         "[[reports]]\n"
         "name = \"frame\"\n"
         "selection = { verbosity = 6 }\n"
@@ -188,6 +191,9 @@ def _run_hares_simulate_24h(output_dir: Path) -> dict[str, float]:
         "time_res = 60\n"
         "master_seed = 42\n"
         "warmup = \"disabled\"\n"
+        # Vendored OCHRE ignores HPXML <DSTObserved>, so this like-for-like
+        # comparison runs HARES on standard time too.
+        "daylight_saving = \"off\"\n"
         "[[reports]]\n"
         "name = \"frame\"\n"
         "selection = { verbosity = 6 }\n"

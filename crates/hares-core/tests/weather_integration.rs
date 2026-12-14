@@ -14,7 +14,8 @@ use hares_input::hpxml::building::XmlNode;
 use hares_input::hpxml::{Boundary, BoundaryType, Site, Window, Zone, ZoneType};
 use hares_input::schedule::ColumnAggregation;
 use hares_input::{
-    ScheduleColumn, ScheduleTimeSeries, ScheduleTimestampOrigin, WeatherMeta, WeatherTimeSeries,
+    ScheduleColumn, ScheduleTimeSeries, ScheduleTimestampOrigin, WeatherDstDates, WeatherMeta,
+    WeatherTimeSeries,
 };
 
 #[path = "../../../tests/support/denver_offset.rs"]
@@ -112,6 +113,7 @@ fn synthetic_weather() -> WeatherTimeSeries {
             data_period: hares_input::DataPeriod::complete_year(),
             has_embedded_location: true,
             station_wmo: None,
+            dst_dates: WeatherDstDates::Absent,
         },
         design_conditions: None,
         stamps: Vec::new(),
@@ -172,6 +174,8 @@ fn minimal_building() -> hares_input::Building {
             latitude_deg: Some(40.0),
             longitude_deg: Some(-105.0),
             utc_offset_h: None,
+            dst_observed: None,
+            dst_window: None,
         },
         zones: vec![Zone {
             zone_type: ZoneType::Conditioned,
@@ -592,6 +596,7 @@ fn leap_year_dec31_reads_correct_weather_row() {
             data_period: hares_input::DataPeriod::complete_year(),
             has_embedded_location: true,
             station_wmo: None,
+            dst_dates: WeatherDstDates::Absent,
         },
         design_conditions: None,
         stamps: Vec::new(),
@@ -656,6 +661,8 @@ fn leap_year_dec31_reads_correct_weather_row() {
                 latitude_deg: Some(40.0),
                 longitude_deg: Some(-105.0),
                 utc_offset_h: None,
+                dst_observed: None,
+                dst_window: None,
             },
             zones: vec![Zone {
                 zone_type: ZoneType::Conditioned,
@@ -872,6 +879,8 @@ fn wall_missing_azimuth_constructs_with_warning() {
             latitude_deg: Some(40.0),
             longitude_deg: Some(-105.0),
             utc_offset_h: None,
+            dst_observed: None,
+            dst_window: None,
         },
         zones: vec![Zone {
             zone_type: ZoneType::Conditioned,
@@ -993,6 +1002,8 @@ fn roof_missing_azimuth_constructs_successfully() {
             latitude_deg: Some(40.0),
             longitude_deg: Some(-105.0),
             utc_offset_h: None,
+            dst_observed: None,
+            dst_window: None,
         },
         zones: vec![Zone {
             zone_type: ZoneType::Conditioned,
@@ -1110,6 +1121,8 @@ fn window_missing_azimuth_returns_error() {
             latitude_deg: Some(40.0),
             longitude_deg: Some(-105.0),
             utc_offset_h: None,
+            dst_observed: None,
+            dst_window: None,
         },
         zones: vec![Zone {
             zone_type: ZoneType::Conditioned,

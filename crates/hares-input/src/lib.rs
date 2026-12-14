@@ -35,10 +35,10 @@ pub mod wsf;
 pub use config::{
     ConfigError, DEFAULT_LOADS_TOLERANCE, DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
     DEFAULT_MAX_WARMUP_DAYS, DEFAULT_MIN_WARMUP_DAYS, DEFAULT_OUTPUT_CHUNK_SIZE,
-    DEFAULT_TEMPERATURE_TOLERANCE_C, DEFAULT_TIME_RES_SECS, Destination, Frequency,
-    GridServiceConfig, HealthPolicy, KeyScope, MAX_VERBOSITY, REMOVED_KEYS, RemovedKey, ReportSpec,
-    ScheduleDiversity, Selection, SimulationConfig, Warmup, WarmupConfig, check_removed_toml_keys,
-    removed_key, removed_key_message,
+    DEFAULT_TEMPERATURE_TOLERANCE_C, DEFAULT_TIME_RES_SECS, DaylightSavingMode, Destination,
+    Frequency, GridServiceConfig, HealthPolicy, KeyScope, MAX_VERBOSITY, REMOVED_KEYS, RemovedKey,
+    ReportSpec, ScheduleDiversity, Selection, SimulationConfig, Warmup, WarmupConfig,
+    check_removed_toml_keys, removed_key, removed_key_message,
 };
 pub use defaults::{
     BiquadraticCoefficients, DefaultsCategory, DefaultsError, DefaultsStore, EquipmentDefaults,
@@ -112,8 +112,9 @@ pub use schedule_resolve::{
 };
 pub use setpoint_source::SetpointSource;
 pub use site_location::{
-    FieldSource, SiteDiagnostic, SiteLocation, SiteLocationOverride, emit_site_diagnostics,
-    resolve_site_location, resolve_site_location_with_diagnostics,
+    FieldSource, SiteDiagnostic, SiteLocation, SiteLocationOverride, UTC_OFFSET_MAX_H,
+    UTC_OFFSET_MIN_H, emit_site_diagnostics, is_valid_utc_offset_h, resolve_site_location,
+    resolve_site_location_with_diagnostics,
 };
 pub use tmy3::parse_tmy3;
 pub use unavailable_periods::{
@@ -121,8 +122,8 @@ pub use unavailable_periods::{
     check_schedule_flag_columns, row_zeroed_by, rows_zeroed_by_kind, unavailable_period_flags,
 };
 pub use weather::{
-    DataPeriod, FirstHour, RecordLabel, RecordStamp, WeatherAddressing, WeatherField, WeatherMeta,
-    WeatherTimeSeries, WeatherYear,
+    DataPeriod, FirstHour, RecordLabel, RecordStamp, WeatherAddressing, WeatherDstDates,
+    WeatherField, WeatherMeta, WeatherTimeSeries, WeatherYear,
 };
 pub use weather::{
     WeatherFormat, detect_weather_format, parse_weather, parse_weather_with_elevation,

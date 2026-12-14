@@ -932,8 +932,8 @@ pub struct EnvironmentState {
     /// simulation step grid, not an elapsed-second count. Selected by the
     /// table's timestamp origin (`ScheduleTimestampOrigin`): for a
     /// synthetic annual table the row of the step's 365-day calendar date
-    /// and time (leap-day skip and year wrap applied, optionally converted
-    /// to civil time under the `dst` feature); for an explicitly
+    /// and time (leap-day skip and year wrap applied, converted to civil
+    /// time under the run's daylight-saving rule); for an explicitly
     /// timestamped table the elapsed seconds from the table's first
     /// timestamp divided by the sim step. Every origin wraps cyclically
     /// past the table's span. An upsampled table holds its
@@ -966,6 +966,13 @@ pub struct EnvironmentState {
     #[serde(default, skip_serializing)]
     pub equipment_core: std::collections::HashMap<EquipmentId, CoreOutput>,
     pub current_time: DateTime<FixedOffset>,
+    /// Extra DST offset (seconds) added to `current_time`'s fixed offset to
+    /// reach local civil time; `0` in standard time. The environment manager
+    /// sets it once per step from the active DST rule. Schedule consumers read
+    /// [`EnvironmentState::civil_time`]; physical, weather, solar, mains, and
+    /// report domains keep reading `current_time`.
+    #[serde(default)]
+    pub dst_offset_secs: i32,
     /// Simulation timestep.
     ///
     /// Stored as `chrono::Duration` because `current_time` arithmetic (scheduling,
@@ -1011,6 +1018,36 @@ impl EnvironmentState {
     pub fn time_step_secs(&self) -> f64 {
         self.time_res.num_milliseconds() as f64 / 1000.0
     }
+
+    /// Local civil (wall-clock) time for this step.
+    ///
+    /// The standard-time [`current_time`](Self::current_time) with
+    /// `dst_offset_secs` applied to its fixed offset: the same UTC instant
+    /// read in the civil zone. Schedule-driven consumers (profiles, time
+    /// windows, civil-hour observers) read this so they shift with the civil
+    /// clock; physical, weather, solar, mains, and report domains read
+    /// `current_time` directly.
+    ///
+    /// Zero-alloc: the result is a `Copy` `DateTime<FixedOffset>` and the
+    /// offset is constructed on the stack. The offset is invariant-checked:
+    /// `dst_offset_secs` is a DST shift (at most a couple of hours), so a
+    /// value that would push the offset outside the representable range is a
+    /// programming error, not a silent fallback.
+    #[must_use]
+    pub fn civil_time(&self) -> DateTime<FixedOffset> {
+        if self.dst_offset_secs == 0 {
+            return self.current_time;
+        }
+        let offset_secs = self
+            .current_time
+            .offset()
+            .local_minus_utc()
+            .checked_add(self.dst_offset_secs)
+            .expect("civil_time: dst_offset_secs overflows the fixed-offset range");
+        let offset = FixedOffset::east_opt(offset_secs)
+            .expect("civil_time: dst_offset_secs pushes the offset outside +-24h");
+        self.current_time.with_timezone(&offset)
+    }
 }
 
 /// Serialize `chrono::Duration` as integer milliseconds.
@@ -1034,7 +1071,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use chrono::TimeZone;
+    use chrono::{Datelike, TimeZone, Timelike};
 
     use super::*;
     use crate::DomainUpdate;
@@ -1310,6 +1347,7 @@ mod tests {
             domains: crate::domain_solver::DomainSlots::default(),
             equipment_telemetry: std::collections::HashMap::new(),
             equipment_core: std::collections::HashMap::new(),
+            dst_offset_secs: 0,
             current_time: FixedOffset::east_opt(0)
                 .expect("offset")
                 .with_ymd_and_hms(2026, 3, 18, 12, 0, 0)
@@ -1363,6 +1401,7 @@ mod tests {
             domains: crate::domain_solver::DomainSlots::default(),
             equipment_telemetry: std::collections::HashMap::new(),
             equipment_core: std::collections::HashMap::new(),
+            dst_offset_secs: 0,
             current_time: FixedOffset::east_opt(0)
                 .expect("offset")
                 .with_ymd_and_hms(2026, 3, 18, 12, 0, 0)
@@ -1400,6 +1439,65 @@ mod tests {
         assert_eq!(summary.battery_power_w, 0.0);
         assert_eq!(summary.ev_power_w, 0.0);
         assert_eq!(summary.actual_pv_w, 0.0);
+    }
+
+    #[test]
+    fn civil_time_with_zero_offset_is_standard_time() {
+        let mut env = crate::test_utils::default_env();
+        env.current_time = FixedOffset::west_opt(5 * 3600)
+            .expect("offset")
+            .with_ymd_and_hms(2026, 3, 18, 12, 0, 0)
+            .single()
+            .expect("valid timestamp");
+        env.dst_offset_secs = 0;
+
+        let civil = env.civil_time();
+        assert_eq!(civil, env.current_time);
+        assert_eq!(civil.offset(), env.current_time.offset());
+    }
+
+    #[test]
+    fn civil_time_applies_dst_offset_preserving_utc_instant() {
+        let mut env = crate::test_utils::default_env();
+        env.current_time = FixedOffset::west_opt(5 * 3600)
+            .expect("offset")
+            .with_ymd_and_hms(2026, 3, 18, 23, 0, 0)
+            .single()
+            .expect("valid timestamp");
+        env.dst_offset_secs = 3600;
+
+        let civil = env.civil_time();
+        assert_eq!(civil.timestamp(), env.current_time.timestamp());
+        assert_eq!(
+            civil.offset().local_minus_utc(),
+            env.current_time.offset().local_minus_utc() + 3600
+        );
+        // 23:00 standard rolls over civil midnight to the next day.
+        assert_eq!((civil.year(), civil.month(), civil.day()), (2026, 3, 19));
+        assert_eq!((civil.hour(), civil.minute()), (0, 0));
+    }
+
+    #[test]
+    fn civil_time_rolls_month_and_year() {
+        let mut env = crate::test_utils::default_env();
+        env.current_time = FixedOffset::east_opt(0)
+            .expect("offset")
+            .with_ymd_and_hms(2026, 12, 31, 23, 30, 0)
+            .single()
+            .expect("valid timestamp");
+        env.dst_offset_secs = 3600;
+
+        let civil = env.civil_time();
+        assert_eq!((civil.year(), civil.month(), civil.day()), (2027, 1, 1));
+        assert_eq!((civil.hour(), civil.minute()), (0, 30));
+    }
+
+    #[test]
+    #[should_panic(expected = "dst_offset_secs")]
+    fn civil_time_rejects_unrepresentable_offset() {
+        let mut env = crate::test_utils::default_env();
+        env.dst_offset_secs = 2 * 86_400;
+        let _ = env.civil_time();
     }
 
     /// `SurfaceIrradiance` is the fixed 40-byte record (one `u32` surface
@@ -1445,6 +1543,7 @@ mod tests {
         }"#;
 
         let decoded: EnvironmentState = serde_json::from_str(json).expect("deserialize");
+        assert_eq!(decoded.dst_offset_secs, 0);
         assert_eq!(decoded.price_signal, PriceSignal::default());
         assert_eq!(decoded.electrical, ElectricalSummary::default());
     }

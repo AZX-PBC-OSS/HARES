@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use hares_input::{
     Building, ColumnAggregation, ScheduleColumn, ScheduleTimeSeries, ScheduleTimestampOrigin,
-    SimulationConfig, WeatherMeta, WeatherTimeSeries,
+    SimulationConfig, WeatherDstDates, WeatherMeta, WeatherTimeSeries,
 };
 use hares_physics::check_specific_heat_plausible;
 use hares_physics::solar::{EOT_C0, EOT_C1, EOT_C2, EOT_C3, EOT_C4};
@@ -1645,6 +1645,8 @@ pub(crate) fn build_synthetic_building(
             latitude_deg: Some(39.76),
             longitude_deg: Some(-104.86),
             utc_offset_h: None,
+            dst_observed: None,
+            dst_window: None,
         },
         zones: vec![Zone {
             zone_type: ZoneType::Conditioned,
@@ -1862,6 +1864,7 @@ pub(crate) fn build_synthetic_weather(
         data_period: hares_input::DataPeriod::complete_year(),
         has_embedded_location: true,
         station_wmo: None,
+        dst_dates: WeatherDstDates::Absent,
     };
 
     let outdoor_temp_c = config.weather.outdoor_temp_c;

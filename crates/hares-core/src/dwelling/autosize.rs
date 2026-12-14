@@ -1341,6 +1341,7 @@ mod tests {
             unavailable_periods: hares_types::UnavailablePeriodState::default(),
             domains: hares_types::DomainSlots::default(),
             equipment_telemetry: HashMap::new(),
+            dst_offset_secs: 0,
             current_time: chrono::FixedOffset::east_opt(0)
                 .unwrap()
                 .with_ymd_and_hms(2026, 3, 20, 12, 0, 0)
@@ -1390,6 +1391,8 @@ mod tests {
                 latitude_deg: Some(39.74),
                 longitude_deg: Some(-104.87),
                 utc_offset_h: None,
+                dst_observed: None,
+                dst_window: None,
             },
             zones: vec![],
             boundaries: vec![],

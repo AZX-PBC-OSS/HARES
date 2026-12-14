@@ -1430,6 +1430,7 @@ pub(super) mod tests {
             domains: hares_types::DomainSlots::default(),
             equipment_telemetry: std::collections::HashMap::new(),
             equipment_core: Default::default(),
+            dst_offset_secs: 0,
             current_time: FixedOffset::east_opt(0)
                 .unwrap()
                 .with_ymd_and_hms(2026, 1, 15, 12, 0, 0)
@@ -1489,6 +1490,46 @@ pub(super) mod tests {
             };
             assert!(config.validate(&env).is_err(), "{hysteresis_c}");
         }
+    }
+
+    #[test]
+    fn minimum_cycle_time_ignores_the_civil_dst_offset() {
+        let mut env = env_with_zone_temp(25.0);
+        env.dst_offset_secs = 3600;
+        let mut fsm = fsm_20_24();
+        fsm.thermostat.min_cycle_time_s = 300.0;
+        fsm.set_mode(
+            ThermostatMode::Heating,
+            env.current_time - ChronoDuration::seconds(60),
+        );
+
+        let mode = fsm.update_mode_at(&env, 25.0).unwrap();
+
+        assert_eq!(
+            mode,
+            ThermostatMode::Heating,
+            "a civil-only hour must not satisfy the standard-time cycle guard"
+        );
+    }
+
+    #[test]
+    fn minimum_on_time_ignores_the_civil_dst_offset() {
+        let mut env = env_with_zone_temp(25.0);
+        env.dst_offset_secs = 3600;
+        let mut fsm = fsm_20_24();
+        fsm.min_on_time_s = 300.0;
+        fsm.set_mode(
+            ThermostatMode::Heating,
+            env.current_time - ChronoDuration::seconds(60),
+        );
+
+        let mode = fsm.update_mode_at(&env, 25.0).unwrap();
+
+        assert_eq!(
+            mode,
+            ThermostatMode::Heating,
+            "a civil-only hour must not satisfy the standard-time minimum on-time"
+        );
     }
 
     #[test]

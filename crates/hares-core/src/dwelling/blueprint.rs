@@ -6,13 +6,14 @@ use std::sync::Arc;
 use chrono::{DateTime, Datelike, Duration, FixedOffset};
 use hares_input::{
     EquipmentSpec, HvacStageTable, InputRecords, InputSource, ParsedInputs, SiteLocation,
-    WeatherInput, epw::DesignConditions, hpxml::resolve_equipment, resolve_dx_spec_with_defaults,
-    site_location::resolve_site_location,
+    WeatherDstDates, WeatherInput, epw::DesignConditions, hpxml::resolve_equipment,
+    resolve_dx_spec_with_defaults, site_location::resolve_site_location,
 };
 use hares_output::Catalogue;
-use hares_types::{EndUse, HaresError, Warning};
+use hares_types::{DstWindow, EndUse, HaresError, Warning};
 
 use super::solver_builder::{WeatherAverages, compute_weather_averages};
+use crate::clock::DstRule;
 use crate::derive_dwelling_rng_scenario;
 use crate::dwelling::{DwellingConfig, DwellingSettings, WarningLog};
 use crate::resolved::ResolvedModel;
@@ -43,8 +44,7 @@ pub struct DwellingBlueprint {
     pub(super) local_start: DateTime<FixedOffset>,
     pub(super) init_chrono: Duration,
     pub(super) time_res: std::time::Duration,
-    #[cfg(feature = "dst")]
-    pub(super) parsed_civil_tz: Option<chrono_tz::Tz>,
+    pub(super) dst_rule: DstRule,
     pub(super) rng: rand_chacha::ChaCha8Rng,
     /// Whether a `DwellingBlueprintBuilder` mutator changed the parsed
     /// equipment before this blueprint froze: a run built from it is not
@@ -270,8 +270,7 @@ impl DwellingBlueprint {
             local_start: self.local_start,
             init_chrono: self.init_chrono,
             time_res: self.time_res,
-            #[cfg(feature = "dst")]
-            parsed_civil_tz: self.parsed_civil_tz,
+            dst_rule: self.dst_rule,
             input_records: self.input_records.clone(),
             blueprint_edited: self.blueprint_edited,
             #[cfg(feature = "experimental-scriptf")]
@@ -302,8 +301,7 @@ pub struct DwellingBlueprintBuilder {
     pub(super) local_start: DateTime<FixedOffset>,
     pub(super) init_chrono: Duration,
     pub(super) time_res: std::time::Duration,
-    #[cfg(feature = "dst")]
-    pub(super) parsed_civil_tz: Option<chrono_tz::Tz>,
+    pub(super) dst_rule: DstRule,
     pub(super) input_records: Option<InputRecords>,
     /// Whether a mutator changed the parsed equipment: frozen into the
     /// blueprint as the blueprint-edited replay blocker's record.
@@ -384,16 +382,8 @@ impl DwellingBlueprintBuilder {
             Duration::zero()
         };
 
-        #[cfg(feature = "dst")]
-        let parsed_civil_tz: Option<chrono_tz::Tz> = settings
-            .sim_config
-            .civil_timezone
-            .as_deref()
-            .map(|name| {
-                name.parse::<chrono_tz::Tz>()
-                    .map_err(|_| HaresError::Io(format!("invalid civil timezone: {name}")))
-            })
-            .transpose()?;
+        let dst_rule =
+            resolve_dst_rule(&settings.sim_config, &building.site, inputs.weather.meta())?;
 
         // A FixedOffset has no gaps or repeated hours, so a naive local
         // wall time converts to exactly one instant at that offset: the
@@ -402,6 +392,15 @@ impl DwellingBlueprintBuilder {
         // a construction error naming the value (the checked conversion
         // the fleet's alignment pre-pass shares).
         let tz_offset = checked_offset(site_location.utc_offset_h)?;
+        dst_rule
+            .validate_base_offset(tz_offset)
+            .map_err(|shifted| {
+                HaresError::Dwelling(format!(
+                    "site UTC offset {} h plus daylight-saving shift produces {} s, \
+                 outside the representable +-24 h range",
+                    site_location.utc_offset_h, shifted
+                ))
+            })?;
         let naive_utc = settings.sim_config.start_time.naive_local() - tz_offset;
         let local_start = DateTime::<FixedOffset>::from_naive_utc_and_offset(naive_utc, tz_offset);
 
@@ -445,8 +444,7 @@ impl DwellingBlueprintBuilder {
             local_start,
             init_chrono,
             time_res,
-            #[cfg(feature = "dst")]
-            parsed_civil_tz,
+            dst_rule,
             blueprint_edited: false,
             #[cfg(feature = "experimental-scriptf")]
             experimental_interior_lwr_method: hares_envelope::InteriorLwrMethod::StarMesh,
@@ -629,13 +627,26 @@ impl DwellingBlueprintBuilder {
             local_start,
             init_chrono,
             time_res,
-            #[cfg(feature = "dst")]
-            parsed_civil_tz,
+            dst_rule,
             input_records,
             blueprint_edited,
             #[cfg(feature = "experimental-scriptf")]
             experimental_interior_lwr_method,
         } = self;
+
+        let mut inputs = inputs;
+        if inputs.schedule.was_generated() {
+            let tail = generated_schedule_tail(
+                dst_rule,
+                local_start,
+                settings.sim_config.duration,
+                time_res,
+            );
+            if tail > Duration::hours(1) {
+                let generation = settings.schedule_generation()?;
+                inputs = inputs.regenerate_generated_schedule_with_tail(generation, tail)?;
+            }
+        }
 
         let step_secs = super::conversions::duration_to_u32_secs(settings.sim_config.time_res)?;
         // The schedule file's four unavailable-period flag columns must
@@ -682,8 +693,7 @@ impl DwellingBlueprintBuilder {
             local_start,
             init_chrono,
             time_res,
-            #[cfg(feature = "dst")]
-            parsed_civil_tz,
+            dst_rule,
             rng,
             blueprint_edited,
             #[cfg(feature = "experimental-scriptf")]
@@ -697,25 +707,105 @@ impl DwellingBlueprintBuilder {
 /// the blueprint reinterprets the naive start at: the offset is a physical
 /// site input, so an offset the fixed-offset type cannot represent, or a
 /// non-finite one (whose float→int cast would round to zero and silently
-/// become UTC), is an error naming the value. The representability check
-/// reads the rounded whole seconds, the value `FixedOffset::east_opt`
-/// consumes: a pre-rounding guard would let an offset inside ±24 h whose
-/// seconds round to exactly ±86 400 through to the type's own rejection.
+/// become UTC), is an error naming the value. The physical range
+/// `[-14.0, 14.0]` hours matches `SiteLocationOverride::validate` and keeps
+/// both standard time and any fixed-date daylight-saving shift well inside
+/// chrono's `(-86_400, 86_400)` s representable `FixedOffset` range.
 /// The fleet's alignment pre-pass runs the same conversion, so the pre-pass
 /// and the built dwelling cannot disagree except through their inputs.
 pub(crate) fn checked_offset(offset_hours: f64) -> Result<FixedOffset, HaresError> {
-    let offset_secs = offset_hours * 3600.0;
-    let secs = offset_secs.round() as i32;
-    if !offset_secs.is_finite() || secs.unsigned_abs() >= 86_400 {
+    if !hares_input::is_valid_utc_offset_h(offset_hours) {
         return Err(HaresError::Dwelling(format!(
             "site UTC offset {offset_hours} h is not a finite offset within \
-             ±24 h; the site's offset is a physical input and no UTC \
-             fallback may stand in for it"
+             [{}, {}] h; the site's offset is a physical input and no UTC \
+             fallback may stand in for it",
+            hares_input::UTC_OFFSET_MIN_H,
+            hares_input::UTC_OFFSET_MAX_H,
         )));
     }
-    // A FixedOffset has no gaps or repeated hours; the value was checked
-    // finite and within ±24 h after rounding.
+    let secs = (offset_hours * 3600.0).round() as i32;
+    // A FixedOffset has no gaps or repeated hours; a value in [-14, 14] h
+    // rounds to [-50 400, 50 400] s, strictly inside +-86 400 s.
     Ok(FixedOffset::east_opt(secs).expect("valid site offset"))
+}
+
+/// The generated table's tail must cover the largest positive civil offset
+/// the resolved rule can produce during the run. Fixed-date HPXML windows keep
+/// the one-hour tail; an IANA rule is evaluated at each configured step so a
+/// transition with a larger offset cannot wrap a final read to January.
+fn generated_schedule_tail(
+    dst_rule: DstRule,
+    local_start: DateTime<FixedOffset>,
+    duration: Duration,
+    time_res: std::time::Duration,
+) -> Duration {
+    const FIXED_DATE_TAIL_SECS: i64 = 3_600;
+    if !matches!(dst_rule, DstRule::Iana(_)) {
+        return Duration::seconds(FIXED_DATE_TAIL_SECS);
+    }
+
+    let step_secs = i64::try_from(time_res.as_secs())
+        .expect("the validated simulation resolution fits chrono's seconds");
+    debug_assert!(step_secs > 0);
+    let steps = duration.num_seconds() / step_secs;
+    let mut max_offset = FIXED_DATE_TAIL_SECS;
+    for step in 0..steps {
+        let at = local_start + Duration::seconds(step_secs * step);
+        max_offset = max_offset.max(i64::from(dst_rule.offset_seconds_at(at)));
+    }
+    Duration::seconds(max_offset)
+}
+
+/// Resolve the run's daylight-saving rule from the config, the home's HPXML
+/// site and the weather header, by the locked precedence:
+///
+/// 1. an explicit `civil_timezone` supplies an IANA rule;
+/// 2. `daylight_saving = "off"` disables daylight saving whatever the file
+///    declares;
+/// 3. a home declaring `<DSTObserved>true</DSTObserved>` gets a fixed-date
+///    window from its HPXML extension dates, else a numeric EPW window, else
+///    the US default;
+/// 4. `<DSTObserved>false</DSTObserved>` or an absent declaration runs on
+///    local standard time.
+///
+/// A `<DSTObserved>true</DSTObserved>` home that must fall back to a weather
+/// header rule the parser could not resolve to a fixed window fails closed
+/// rather than silently substituting the US dates.
+fn resolve_dst_rule(
+    config: &hares_input::SimulationConfig,
+    site: &hares_input::hpxml::Site,
+    weather_meta: &hares_input::WeatherMeta,
+) -> Result<DstRule, HaresError> {
+    if let Some(name) = &config.civil_timezone {
+        let tz = name
+            .parse::<chrono_tz::Tz>()
+            .map_err(|_| HaresError::Io(format!("invalid civil timezone: {name}")))?;
+        return Ok(DstRule::Iana(tz));
+    }
+    if config.daylight_saving == hares_input::DaylightSavingMode::Off {
+        return Ok(DstRule::None);
+    }
+    match site.dst_observed {
+        Some(true) => {
+            let window = match site.dst_window {
+                Some(window) => window,
+                None => match &weather_meta.dst_dates {
+                    WeatherDstDates::Fixed(window) => *window,
+                    WeatherDstDates::Unsupported(rule) => {
+                        return Err(HaresError::Io(format!(
+                            "the home declares <DSTObserved>true</DSTObserved> without explicit \
+                             DST dates, and the weather file's daylight-saving rule ({rule}) is \
+                             not a fixed month/day window HARES can apply; supply the DST begin \
+                             and end dates in the HPXML or set daylight_saving = \"off\""
+                        )));
+                    }
+                    WeatherDstDates::Absent => DstWindow::US_DEFAULT,
+                },
+            };
+            Ok(DstRule::FixedDateWindow(window))
+        }
+        Some(false) | None => Ok(DstRule::None),
+    }
 }
 
 /// Reads a home's site UTC offset from its inputs the way the built
@@ -731,7 +821,7 @@ pub(crate) fn checked_offset(offset_hours: f64) -> Result<FixedOffset, HaresErro
 /// # Errors
 ///
 /// [`HaresError`] when the site or the weather header cannot be read, or
-/// the resolved offset is not a finite offset within ±24 h.
+/// the resolved offset is not a finite offset within [-14, 14] h.
 pub fn site_offset(config: &DwellingConfig) -> Result<FixedOffset, HaresError> {
     site_offset_from_inputs(
         &config.hpxml,
@@ -749,7 +839,7 @@ pub fn site_offset(config: &DwellingConfig) -> Result<FixedOffset, HaresError> {
 /// # Errors
 ///
 /// [`HaresError`] when the site or the weather header cannot be read, or
-/// the resolved offset is not a finite offset within ±24 h.
+/// the resolved offset is not a finite offset within [-14, 14] h.
 pub fn site_offset_from_inputs(
     hpxml: &InputSource,
     weather: &WeatherInput,
@@ -806,7 +896,7 @@ fn resolve_offset_from_headers(
 ///
 /// The returned resolution's `offset` is `Err` when the site or the weather
 /// header cannot be read, or the resolved offset is not a finite offset
-/// within ±24 h.
+/// within [-14, 14] h.
 pub fn site_offset_cached_with_diagnostics(
     cache: &hares_input::SiteMetaCache,
     hpxml: &InputSource,

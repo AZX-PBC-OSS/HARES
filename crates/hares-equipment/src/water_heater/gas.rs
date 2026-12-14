@@ -854,7 +854,7 @@ impl Equipment for GasWH {
             / water_density_kg_m3(self.tank.node_temps()[0])
             * 1000.0;
         self.draw_tracker
-            .accumulate(draw_volume_l, env.current_time.hour());
+            .accumulate(draw_volume_l, env.civil_time().hour());
 
         let fuel_input_w = burner_input_w + active_pilot_power_w;
         if fuel_input_w > 0.0 {
@@ -1484,6 +1484,7 @@ mod tests {
             domains: hares_types::DomainSlots::default(),
             equipment_telemetry: std::collections::HashMap::new(),
             equipment_core: std::collections::HashMap::new(),
+            dst_offset_secs: 0,
             current_time: FixedOffset::east_opt(0)
                 .expect("UTC offset")
                 .with_ymd_and_hms(2026, 1, 1, 0, 0, 0)
@@ -1678,6 +1679,35 @@ mod tests {
             total, 0,
             "the gas water heater's heat-injection buffer allocated {total} \
              times over the 4 steps after the first"
+        );
+    }
+
+    /// The draw-volume observer bins by the civil hour: at 2026-01-31 23:30
+    /// standard the bin is hour 23; with a +1 h DST offset the civil clock
+    /// rolls to hour 0.
+    #[test]
+    fn civil_time_shifts_draw_volume_hour_bin() {
+        let config = config();
+        let mut eq = GasWH::new(config.clone());
+        let mut env = env(21.0);
+        env.current_time = FixedOffset::east_opt(0)
+            .expect("UTC offset")
+            .with_ymd_and_hms(2026, 1, 31, 23, 30, 0)
+            .single()
+            .expect("valid");
+        eq.init(&config, &env).unwrap();
+
+        let mut ports = ports();
+        env.dst_offset_secs = 0;
+        eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+        assert_eq!(eq.draw_tracker.last_hour, Some(23));
+
+        env.dst_offset_secs = 3600;
+        eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+        assert_eq!(
+            eq.draw_tracker.last_hour,
+            Some(0),
+            "the draw-volume bin must follow the civil hour"
         );
     }
 

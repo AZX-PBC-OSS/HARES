@@ -458,6 +458,7 @@ pub mod testing {
                 schedule_row: None,
                 unavailable_periods: hares_types::UnavailablePeriodState::default(),
                 domains: hares_types::DomainSlots::default(),
+                dst_offset_secs: 0,
                 current_time: FixedOffset::east_opt(0)
                     .expect("offset")
                     .with_ymd_and_hms(year, month, day, self.hour as u32, 0, 0)

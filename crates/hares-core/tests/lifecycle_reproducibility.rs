@@ -483,6 +483,7 @@ fn dwelling_config_resstock(time_res_s: u64, days: u64) -> DwellingConfig {
         ),
         settings: DwellingSettings::new(
             SimulationConfig {
+                daylight_saving: hares_input::DaylightSavingMode::default(),
                 grid: Default::default(),
                 scenario_seed: None,
                 schedule_diversity: Default::default(),

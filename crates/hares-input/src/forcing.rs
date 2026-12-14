@@ -23,16 +23,18 @@
 
 /// Identifies one forcing table's time grid. Plain values only: the naive
 /// local start (the wall clock the forcing reads), the resolved site UTC
-/// offset in seconds, the horizon in steps, the resolved site coordinates
-/// as bit patterns, and the civil timezone name.
+/// offset in seconds, the horizon in steps, and the resolved site
+/// coordinates as bit patterns. The daylight-saving rule is deliberately
+/// absent: the forcing reads local standard time only, so two grids that
+/// differ only in a DST rule share one table.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ForcingKey {
     /// Step resolution in seconds.
     pub time_res_secs: u32,
     /// The start's local wall clock. The forcing reads the wall clock
-    /// (the annual offset, the civil day of year) and the instant (the
-    /// solar position converts to UTC), so the key carries both this and
-    /// the offset.
+    /// (the annual offset, the standard-time day of year) and the instant
+    /// (the solar position converts to UTC), so the key carries both this
+    /// and the offset.
     pub local_start: chrono::NaiveDateTime,
     /// The first-hour interpolation rule. It changes which records the
     /// run's first hour's steps read (hour 24 or hour 1 of the first
@@ -54,8 +56,6 @@ pub struct ForcingKey {
     pub latitude_bits: u64,
     pub longitude_bits: u64,
     pub elevation_bits: u64,
-    /// The civil timezone's IANA name, when one is configured.
-    pub civil_timezone: Option<String>,
 }
 
 /// One step's surface-independent forcing: the values a step reads before
@@ -65,8 +65,9 @@ pub struct ForcingRow {
     pub humidity_ratio: f64,
     pub wet_bulb_c: f64,
     pub enthalpy_j_kg: f64,
-    /// The civil day of year (DST-aware when a civil timezone is
-    /// configured, the fixed-offset day otherwise).
+    /// The local standard-time day of year. Daylight saving never moves
+    /// it: solar geometry, the Perez sky and the water-mains model read
+    /// the sun's and the ground's own calendar.
     pub day_of_year: u32,
     /// The resampled weather row this step reads: the record the step's
     /// start resolves to under the file's calendar-date addressing and

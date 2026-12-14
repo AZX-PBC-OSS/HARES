@@ -8144,6 +8144,8 @@ mod tests {
                 latitude_deg: None,
                 longitude_deg: None,
                 utc_offset_h: None,
+                dst_observed: None,
+                dst_window: None,
             },
             zones,
             boundaries: vec![],
@@ -10963,6 +10965,7 @@ mod tests {
             domains: hares_types::DomainSlots::default(),
             equipment_telemetry: std::collections::HashMap::new(),
             equipment_core: std::collections::HashMap::new(),
+            dst_offset_secs: 0,
             current_time: FixedOffset::east_opt(0)
                 .unwrap()
                 .with_ymd_and_hms(2026, 1, 1, 0, 0, 0)
@@ -11091,6 +11094,7 @@ mod tests {
             domains: hares_types::DomainSlots::default(),
             equipment_telemetry: std::collections::HashMap::new(),
             equipment_core: std::collections::HashMap::new(),
+            dst_offset_secs: 0,
             current_time: FixedOffset::east_opt(0)
                 .unwrap()
                 .with_ymd_and_hms(2026, 7, 1, 14, 0, 0)

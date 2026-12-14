@@ -46,8 +46,8 @@ use std::sync::OnceLock;
 
 use chrono::{NaiveDate, Offset, TimeZone};
 
-use crate::WeatherMeta;
 use crate::hpxml::Site;
+use crate::{WeatherDstDates, WeatherMeta};
 
 /// Process-wide [`tzf_rs::EmbeddedFinder`]. The embedded finder queries the
 /// bundled dataset in place instead of decoding polygons onto the heap, so
@@ -136,6 +136,19 @@ impl FieldSource {
     }
 }
 
+/// Minimum physical standard-time UTC offset in hours (`UTC-14`).
+pub const UTC_OFFSET_MIN_H: f64 = -14.0;
+
+/// Maximum physical standard-time UTC offset in hours (`UTC+14`).
+pub const UTC_OFFSET_MAX_H: f64 = 14.0;
+
+/// Returns `true` when `offset_h` is finite and within the physical
+/// standard-time UTC offset range `[-14.0, 14.0]` hours.
+#[must_use]
+pub fn is_valid_utc_offset_h(offset_h: f64) -> bool {
+    offset_h.is_finite() && (UTC_OFFSET_MIN_H..=UTC_OFFSET_MAX_H).contains(&offset_h)
+}
+
 /// An explicit caller-supplied site location. Every field is optional; a
 /// `Some` value overrides both HPXML and the weather file for that field.
 #[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -195,8 +208,8 @@ impl hares_types::DescribeFields for SiteLocationOverride {
                     "utc_offset_h",
                     FieldMeta {
                         bounds: Some(crate::input_schema::Bounds {
-                            min: Some(-14.0),
-                            max: Some(14.0),
+                            min: Some(UTC_OFFSET_MIN_H),
+                            max: Some(UTC_OFFSET_MAX_H),
                             ..Default::default()
                         }),
                         description: Some("the site's standard-time UTC offset, hours"),
@@ -244,7 +257,12 @@ impl SiteLocationOverride {
             (self.latitude_deg, (-90.0, 90.0), "latitude", "degrees"),
             (self.longitude_deg, (-180.0, 180.0), "longitude", "degrees"),
             (self.elevation_m, (-500.0, 9000.0), "elevation_m", "m"),
-            (self.utc_offset_h, (-14.0, 14.0), "utc_offset_h", "hours"),
+            (
+                self.utc_offset_h,
+                (UTC_OFFSET_MIN_H, UTC_OFFSET_MAX_H),
+                "utc_offset_h",
+                "hours",
+            ),
         ] {
             if let Some(v) = value
                 && (!v.is_finite() || !(low..=high).contains(&v))
@@ -297,6 +315,7 @@ impl SiteLocation {
             data_period: crate::weather::DataPeriod::complete_year(),
             has_embedded_location: false,
             station_wmo: None,
+            dst_dates: WeatherDstDates::Absent,
         };
         resolve_site_location(site, &weather, &SiteLocationOverride::default())
     }
@@ -616,8 +635,8 @@ pub fn emit_site_diagnostics(diagnostics: &[SiteDiagnostic]) {
                     iana_timezone = %iana_timezone,
                     utc_offset_h = utc_offset_h,
                     "site UTC offset: no source provided an offset; looked up {utc_offset_h:+}h \
-                     (standard time, {iana_timezone}) from coordinates. DST is applied separately \
-                     via civil_timezone when enabled.",
+                     (standard time, {iana_timezone}) from coordinates. Daylight saving is \
+                     applied separately by the run's resolved DST rule.",
                 );
             }
             SiteDiagnostic::UtcOffsetDerivedFromLongitude {
@@ -673,6 +692,8 @@ mod tests {
             latitude_deg: lat,
             longitude_deg: lon,
             utc_offset_h: tz,
+            dst_observed: None,
+            dst_window: None,
         }
     }
 
@@ -690,6 +711,7 @@ mod tests {
             data_period: crate::weather::DataPeriod::complete_year(),
             has_embedded_location: true,
             station_wmo: None,
+            dst_dates: WeatherDstDates::Absent,
         }
     }
 

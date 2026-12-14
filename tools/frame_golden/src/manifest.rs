@@ -17,9 +17,11 @@ use serde::Deserialize;
 
 use crate::error::{FrameGoldenError, FrameGoldenResult};
 
-/// The simulation features a fixture runs under. Only `dst` changes engine
-/// behaviour today; a new behaviour-changing feature extends this enum,
-/// which rejects any other spelling.
+/// The simulation features a fixture runs under. `dst` is a no-op engine
+/// selector retained for compatibility: the engine honours daylight saving
+/// unconditionally, so it no longer changes behaviour, but the manifests
+/// that were captured under it still name it. A new behaviour-changing
+/// feature extends this enum, which rejects any other spelling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Feature {
@@ -290,6 +292,7 @@ const SIMULATION_KEYS: &[&str] = &[
     "scenario_seed",
     "schedule_diversity",
     "civil_timezone",
+    "daylight_saving",
     "site_location",
     "max_consecutive_step_failures",
     "health_policy",
@@ -301,7 +304,9 @@ const SIMULATION_KEYS: &[&str] = &[
 ];
 
 /// The feature set the running binary was built with. The tool's features
-/// forward to `hares-core`, so this is also the engine's feature set.
+/// forward to `hares-core`, so this is also the engine's feature set. `dst`
+/// is a no-op engine selector: it still selects the fixtures captured under
+/// it, so the manifest selection keeps its exact-match contract.
 pub fn running_features() -> Vec<String> {
     if cfg!(feature = "dst") {
         vec!["dst".to_string()]
@@ -629,6 +634,7 @@ mod tests {
     #[test]
     fn simulation_keys_match_the_struct() {
         let cfg = hares_input::SimulationConfig {
+            daylight_saving: hares_input::DaylightSavingMode::default(),
             max_memory_rows: Some(100_000),
             start_time: chrono::DateTime::parse_from_rfc3339("2023-01-01T00:00:00-07:00")
                 .expect("parse start"),

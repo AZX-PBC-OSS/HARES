@@ -13,6 +13,26 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Added: daylight-saving civil-clock schedule shifting. A home declaring
+  `<DSTObserved>true</DSTObserved>` in its HPXML (with optional extension
+  DST begin and end dates) reads its synthetic annual schedules, HPXML
+  thermostat setpoints, time windows, monthly schedule multipliers,
+  time-of-day actors, battery management, EV charging and water-heater
+  draw tracking through local civil time, shifted one hour inside its
+  daylight-saving window, while weather, solar, water mains temperature,
+  report timestamps and the RL clock stay on local standard time. The
+  rule resolves by precedence: an explicit `civil_timezone` (now always
+  accepted, validated eagerly as an IANA zone) supplies that zone's civil
+  clock, the new `SimulationConfig.daylight_saving` field (`"hpxml"` by
+  default, or `"off"` to force standard time) overrides the home's
+  declaration, and an unresolvable daylight-saving rule fails closed with
+  a typed error. The `dst` Cargo feature is retained as a no-op
+  compatibility selector. Five `frame_golden` manifests whose runs cross
+  a daylight-saving window are re-captured; the movements are recorded in
+  the numeric log under [docs/python.md](docs/python.md) and the
+  divergence from OCHRE's fixed-offset schedules is recorded as D-044 in
+  [docs/alignment/DIVERGENCES.md](docs/alignment/DIVERGENCES.md).
+
 - Changed: electric resistance heating now derives its energy input from
   the reciprocal of the rated efficiency. `ElectricFurnace`,
   `ElectricBoiler` and `ElectricBaseboard` had stored the efficiency

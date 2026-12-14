@@ -119,6 +119,7 @@ mod tests {
     #[test]
     fn input_schema_config_fields_equal_accepted_keys() {
         let config = hares_input::SimulationConfig {
+            daylight_saving: hares_input::DaylightSavingMode::default(),
             grid: Default::default(),
             max_memory_rows: Some(2_880_000),
             scenario_seed: Some(9),

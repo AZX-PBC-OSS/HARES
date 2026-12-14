@@ -4,7 +4,7 @@
 
 **Source**: `crates/hares-types/src/schedule.rs`
 
-Equipment parameters that vary over time (power draws, setpoints, deadbands, event probabilities) are driven by `ScheduleSource` — a unified enum that resolves to `f64` each timestep via `value_at(env)`.
+Equipment parameters that vary over time (power draws, setpoints, deadbands, event probabilities) are driven by `ScheduleSource`, a unified enum that resolves to `f64` each timestep via `value_at(env)`.
 
 ## The schedule CSV format
 
@@ -26,10 +26,13 @@ modular indexing the weather path uses (see D-034 in
   An index-only CSV synthesizes row 0 as Jan 1, 2007 and infers its step from
   the row count. A generated schedule starts at Jan 1 of the run's start year
   and uses the configured simulation interval. In either case February 29
-  shares March 1's address. In a `dst`-feature build of the engine, a
-  configured `civil_timezone` makes the run read the cycle through that
-  zone's civil clock, so the schedule follows local daylight-saving shifts;
-  a build without the feature fails at construction naming it.
+  shares March 1's address. The run reads the cycle through its resolved
+  daylight-saving rule: an explicit `civil_timezone` supplies that zone's
+  IANA civil clock, `daylight_saving = "off"` forces standard time, and
+  otherwise a home declaring `<DSTObserved>true</DSTObserved>` reads the
+  cycle through its HPXML, weather-file or US-default fixed date window, so
+  the schedule follows local daylight-saving shifts; every other home reads
+  it on standard time.
 - **Explicit offset-aware** (`ExplicitOffsetAware`): every timestamped row
   carries a UTC offset (RFC 3339 or a numeric offset). A row is addressed by
   the exact UTC instant elapsed from the table's first timestamp, so the
@@ -124,8 +127,8 @@ ScheduleSource::Constant(21.0)
 
 ```rust
 ScheduleSource::DailyProfile {
-    weekday: [f64; 24],       // fraction per hour, Mon–Fri
-    weekend: [f64; 24],       // fraction per hour, Sat–Sun
+    weekday: [f64; 24],       // fraction per hour, Mon-Fri
+    weekend: [f64; 24],       // fraction per hour, Sat-Sun
     month_multipliers: [f64; 12],
     max_value: f64,
 }
@@ -199,7 +202,7 @@ ScheduleSource::TimeWindows {
 }
 ```
 
-**Evaluation**: windows are checked in declaration order; the first match wins. Overlapping windows are allowed — use ordering to express priority (e.g. a Monday-specific override before a broad weekday rule). If no window matches, `default` is returned. If `default` is `None` and nothing matches, an error is raised.
+**Evaluation**: windows are checked in declaration order; the first match wins. Overlapping windows are allowed; use ordering to express priority (e.g. a Monday-specific override before a broad weekday rule). If no window matches, `default` is returned. If `default` is `None` and nothing matches, an error is raised.
 
 **Noise**: a window may carry a distribution; a matching window then samples `value + noise` from the source's ChaCha8 generator. The generator's key is the configured `seed` when one is set; without one it is derived from the source's identity (`<dwelling identity>:<owner name>:<source role>`, the dwelling identity the config-stable building id the per-dwelling stream derivations key on) at conversion, so two same-configured sources never draw identical series - not within a dwelling and not across homes, whose HPXML-derived equipment names are generic type strings - and the same identity is reproducible run to run. The default is never the all-zero key: sources sharing one key would correlate their noise.
 
@@ -223,7 +226,7 @@ TimeWindow {
 ```
 
 - `end_minute = 1440` represents end-of-day (24:00), so a full-day window is `(0, 1440)`.
-- **Midnight wrapping**: when `start_minute > end_minute`, the window spans midnight. The post-midnight portion matches the *next* calendar day. For example, `Day(Mon), 1320, 360` covers Monday 22:00–23:59 and Tuesday 00:00–05:59.
+- **Midnight wrapping**: when `start_minute > end_minute`, the window spans midnight. The post-midnight portion matches the *next* calendar day. For example, `Day(Mon), 1320, 360` covers Monday 22:00-23:59 and Tuesday 00:00-05:59.
 - Zero-width windows (`start == end`) are invalid and panic in debug builds.
 
 #### DayFilter
@@ -231,8 +234,8 @@ TimeWindow {
 | Variant | Matches |
 |---------|---------|
 | `Any` | Every day |
-| `Weekdays` | Monday–Friday |
-| `Weekends` | Saturday–Sunday |
+| `Weekdays` | Monday-Friday |
+| `Weekends` | Saturday-Sunday |
 | `Day(Weekday)` | A specific day (e.g. `Day(Mon)`) |
 
 #### Example: thermostat setback schedule
@@ -241,13 +244,13 @@ TimeWindow {
 ScheduleSource::TimeWindows {
     windows: vec![
         // Weekday daytime comfort
-        TimeWindow::new(DayFilter::Weekdays, 420, 1320, 21.0),  // 07:00–22:00
+        TimeWindow::new(DayFilter::Weekdays, 420, 1320, 21.0),  // 07:00-22:00
         // Weekday overnight setback
-        TimeWindow::new(DayFilter::Weekdays, 1320, 420, 18.0),  // 22:00–07:00
+        TimeWindow::new(DayFilter::Weekdays, 1320, 420, 18.0),  // 22:00-07:00
         // Weekend daytime (sleep in)
-        TimeWindow::new(DayFilter::Weekends, 540, 1380, 22.0),  // 09:00–23:00
+        TimeWindow::new(DayFilter::Weekends, 540, 1380, 22.0),  // 09:00-23:00
         // Weekend overnight
-        TimeWindow::new(DayFilter::Weekends, 1380, 540, 18.0),  // 23:00–09:00
+        TimeWindow::new(DayFilter::Weekends, 1380, 540, 18.0),  // 23:00-09:00
     ],
     default: Some(20.0),
 }

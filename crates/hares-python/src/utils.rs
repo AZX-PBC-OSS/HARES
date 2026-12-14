@@ -21,6 +21,7 @@ const SIM_CONFIG_FIELD_KEYWORDS: &[&str] = &[
     "setpoint_deadband_c",
     "master_seed",
     "civil_timezone",
+    "daylight_saving",
     "site_location",
     "grid",
     "max_consecutive_step_failures",

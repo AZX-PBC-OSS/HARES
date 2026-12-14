@@ -7,7 +7,7 @@ from abc import abstractmethod
 from collections.abc import Callable, Iterator
 from datetime import timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import polars as pl
 
@@ -3385,6 +3385,7 @@ class SimulationConfig:
         scenario_seed: int | None = ...,
         schedule_diversity: str = ...,
         civil_timezone: str | None = ...,
+        daylight_saving: Literal["hpxml", "off"] = ...,
         site_location: SiteLocationOverride | None = ...,
         max_consecutive_step_failures: int = ...,
         health_policy: HealthPolicy | None = ...,
@@ -3447,6 +3448,10 @@ class SimulationConfig:
     def civil_timezone(self) -> str | None: ...
     @civil_timezone.setter
     def civil_timezone(self, value: str | None) -> None: ...
+    @property
+    def daylight_saving(self) -> Literal["hpxml", "off"]: ...
+    @daylight_saving.setter
+    def daylight_saving(self, value: Literal["hpxml", "off"]) -> None: ...
     @property
     def weather_year(self) -> str: ...
     @weather_year.setter

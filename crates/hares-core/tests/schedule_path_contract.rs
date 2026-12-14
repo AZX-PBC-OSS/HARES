@@ -27,7 +27,7 @@ fn project_root() -> PathBuf {
 
 /// The default generated schedule for `base.xml` over the Denver TMY3
 /// weather with the repo defaults: a 24 h run starting 2023-01-15 00:00
-/// UTC-7 at 900 s steps. The digest moved four times. Twice before the
+/// UTC-7 at 900 s steps. The digest moved five times. Twice before the
 /// calendar-anchor contract: once when the constant 1.0 `occupants`
 /// column in front of the `Occupancy` profile column was deleted and the
 /// last column survived the resample; once when the two constant setpoint
@@ -47,10 +47,15 @@ fn project_root() -> PathBuf {
 /// diversity layer's hour shifts draw from the unbiased bounded sampler
 /// rather than a modulo of a 32-bit word, so the digest was re-captured
 /// with the shift draws' move (the scales and factors are the same
-/// draws).
+/// draws). The fifth move is the one-hour daylight saving tail: a
+/// partial-year table now runs one hour past the run's end, so a
+/// fixed-date daylight saving rule's `+1 h` shift of the final step stays
+/// inside the table instead of wrapping to January. The tail rows are
+/// beyond the run's end and no standard-time read addresses them, so
+/// every column the run reads is bitwise unchanged.
 /// The generation path must stay bitwise-equal to it.
 const GENERATED_SCHEDULE_DIGEST: &str =
-    "94a57314971f937a69cfc004a954b244479a3afbb77929c68c99247383341853";
+    "2cf1b702db89f47cb18d1e31e7d28d93c46854a2db7815100d20268e9334e21d";
 
 fn generated_schedule_config(schedule_path: Option<PathBuf>) -> DwellingConfig {
     let start_time = denver_offset::denver_offset()
@@ -68,6 +73,7 @@ fn generated_schedule_config(schedule_path: Option<PathBuf>) -> DwellingConfig {
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(
             SimulationConfig {
+                daylight_saving: hares_input::DaylightSavingMode::default(),
                 grid: Default::default(),
                 max_memory_rows: None,
                 scenario_seed: None,

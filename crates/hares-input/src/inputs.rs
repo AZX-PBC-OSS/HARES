@@ -18,7 +18,7 @@ use crate::hpxml::Building;
 use crate::input::{InputRecord, InputRecordSource};
 use crate::schedule::ScheduleTimeSeries;
 use crate::schedule_resolve::{DEFAULT_SCHEDULES_CSV, DefaultProfiles};
-use crate::weather::{WeatherFormat, WeatherMeta, WeatherTimeSeries};
+use crate::weather::{WeatherDstDates, WeatherFormat, WeatherMeta, WeatherTimeSeries};
 use hares_physics::zip::{ZipOverride, validate_zip_load};
 use hares_types::HaresError;
 use serde::{Deserialize, Serialize};
@@ -782,6 +782,7 @@ fn weather_meta_from_lines(
             data_period: crate::weather::DataPeriod::complete_year(),
             has_embedded_location: false,
             station_wmo: None,
+            dst_dates: WeatherDstDates::Absent,
         }),
     }
     .map_err(|err| HaresError::Io(format!("weather header read failed: {err}")))
@@ -983,6 +984,10 @@ pub struct ParsedSchedule {
     /// condition. A parsed CSV or a code-built series is never
     /// diversified.
     generated: bool,
+    /// The profiles that produced a generated schedule, including any
+    /// diversity transform already applied. Regenerating its span or coverage
+    /// tail must reuse these rather than silently returning to the defaults.
+    generated_profiles: Option<Arc<DefaultProfiles>>,
 }
 
 impl ParsedSchedule {
@@ -1022,6 +1027,7 @@ impl ParsedSchedule {
             schedule: Arc::new(schedule),
             source: Some(source.clone()),
             generated: false,
+            generated_profiles: None,
         })
     }
 
@@ -1037,16 +1043,42 @@ impl ParsedSchedule {
         interval: std::time::Duration,
         profiles: &DefaultProfiles,
     ) -> Result<Self, HaresError> {
+        Self::generate_with_tail(
+            start,
+            duration,
+            interval,
+            profiles,
+            ChronoDuration::hours(1),
+        )
+    }
+
+    /// Generate a schedule with an explicit civil-time coverage tail. The
+    /// ordinary `generate` entry point retains the one-hour fixed-date tail;
+    /// this form covers a resolved IANA rule with a larger positive offset.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError`] when the interval, duration, tail, or a profile is
+    /// invalid.
+    pub fn generate_with_tail(
+        start: DateTime<FixedOffset>,
+        duration: ChronoDuration,
+        interval: std::time::Duration,
+        profiles: &DefaultProfiles,
+        tail: ChronoDuration,
+    ) -> Result<Self, HaresError> {
         let interval =
             ChronoDuration::seconds(i64::try_from(interval.as_secs()).map_err(|_| {
                 HaresError::Io("the time resolution exceeds i64 seconds".to_string())
             })?);
-        let schedule =
-            crate::hpxml_schedule::generate_default_schedule(start, duration, interval, profiles)?;
+        let schedule = crate::hpxml_schedule::generate_default_schedule_with_tail(
+            start, duration, interval, profiles, tail,
+        )?;
         Ok(Self {
             schedule: Arc::new(schedule),
             source: None,
             generated: true,
+            generated_profiles: Some(Arc::new(profiles.clone())),
         })
     }
 
@@ -1058,6 +1090,7 @@ impl ParsedSchedule {
             schedule: Arc::new(schedule),
             source: None,
             generated: false,
+            generated_profiles: None,
         }
     }
 
@@ -1862,7 +1895,7 @@ impl ParsedInputs {
         let draws = hares_types::diversity::ScheduleDiversityDraws::draw(dwelling_key);
         let diversified =
             crate::schedule_diversity::diversify_profiles(&self.defaults.profiles(), &draws);
-        self.with_generated_schedule(generation, &diversified)
+        self.with_generated_schedule(generation, &diversified, None)
     }
 
     /// The generated schedule regenerated over `generation`'s span from
@@ -1884,7 +1917,35 @@ impl ParsedInputs {
         if !self.schedule.was_generated() {
             return Ok(self.clone());
         }
-        self.with_generated_schedule(generation, &self.defaults.profiles())
+        let profiles = self
+            .schedule
+            .generated_profiles
+            .clone()
+            .unwrap_or_else(|| self.defaults.profiles());
+        self.with_generated_schedule(generation, &profiles, None)
+    }
+
+    /// Regenerate a generated schedule with an explicit civil-time coverage
+    /// tail, retaining the profiles (including diversity transforms) that
+    /// produced the current schedule. Parsed schedules pass through unchanged.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError`] when the generation or tail is invalid.
+    pub fn regenerate_generated_schedule_with_tail(
+        &self,
+        generation: ScheduleGeneration,
+        tail: ChronoDuration,
+    ) -> Result<Self, HaresError> {
+        if !self.schedule.was_generated() {
+            return Ok(self.clone());
+        }
+        let profiles = self
+            .schedule
+            .generated_profiles
+            .clone()
+            .unwrap_or_else(|| self.defaults.profiles());
+        self.with_generated_schedule(generation, &profiles, Some(tail))
     }
 
     /// The inputs with the generated schedule rebuilt over `generation`'s
@@ -1895,13 +1956,23 @@ impl ParsedInputs {
         &self,
         generation: ScheduleGeneration,
         profiles: &DefaultProfiles,
+        tail: Option<ChronoDuration>,
     ) -> Result<Self, HaresError> {
-        let schedule = ParsedSchedule::generate(
-            generation.start,
-            generation.duration,
-            generation.interval,
-            profiles,
-        )?;
+        let schedule = match tail {
+            Some(tail) => ParsedSchedule::generate_with_tail(
+                generation.start,
+                generation.duration,
+                generation.interval,
+                profiles,
+                tail,
+            )?,
+            None => ParsedSchedule::generate(
+                generation.start,
+                generation.duration,
+                generation.interval,
+                profiles,
+            )?,
+        };
         Ok(Self {
             schedule: Arc::new(schedule),
             ..self.clone()
@@ -2741,7 +2812,6 @@ mod tests {
             latitude_bits: f64::from(marker).to_bits(),
             longitude_bits: (-104.99f64).to_bits(),
             elevation_bits: 1609.3f64.to_bits(),
-            civil_timezone: None,
         }
     }
 

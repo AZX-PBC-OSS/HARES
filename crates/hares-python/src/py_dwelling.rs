@@ -4274,6 +4274,7 @@ mod tests {
             domains: hares_types::DomainSlots::default(),
             equipment_telemetry: HashMap::new(),
             equipment_core: HashMap::new(),
+            dst_offset_secs: 0,
             current_time: FixedOffset::east_opt(0)
                 .expect("UTC")
                 .with_ymd_and_hms(2026, 6, 21, 12, 0, 0)
@@ -5226,6 +5227,7 @@ mod profiling_summary_tests {
                 None,
                 "on",
                 None,
+                "hpxml",
                 None,
                 hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
                 None,
@@ -5361,6 +5363,7 @@ mod profiling_summary_tests {
                 None,
                 "on",
                 None,
+                "hpxml",
                 None,
                 hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
                 None,
@@ -5473,6 +5476,7 @@ mod construction_gil_tests {
             None,
             "on",
             None,
+            "hpxml",
             None,
             hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
             None,
@@ -5687,6 +5691,7 @@ mod construction_gil_tests {
                 None,
                 "on",
                 None,
+                "hpxml",
                 None,
                 hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
                 None,
@@ -5923,6 +5928,7 @@ mod blueprint_readback_tests {
             None,
             "on",
             None,
+            "hpxml",
             None,
             hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
             None,
@@ -6239,6 +6245,7 @@ mod blueprint_readback_tests {
             None,
             "on",
             None,
+            "hpxml",
             None,
             hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
             None,
@@ -6342,6 +6349,7 @@ mod blueprint_readback_tests {
                 // draw in the product.
                 "off",
                 None,
+                "hpxml",
                 None,
                 hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
                 None,

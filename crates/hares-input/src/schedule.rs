@@ -1647,7 +1647,7 @@ mod tests {
         ColumnAggregation, PhysicalLineIndex, ScheduleColumn, ScheduleError, ScheduleTimeSeries,
         ScheduleTimestampOrigin, parse_schedule_csv, parse_schedule_csv_str,
     };
-    use crate::weather::WeatherMeta;
+    use crate::weather::{WeatherDstDates, WeatherMeta};
 
     /// Writes the CSV into a directory removed when the returned `TempDir`
     /// drops (panics included).
@@ -1682,6 +1682,7 @@ mod tests {
             data_period: crate::weather::DataPeriod::complete_year(),
             has_embedded_location: true,
             station_wmo: None,
+            dst_dates: WeatherDstDates::Absent,
         }
     }
 

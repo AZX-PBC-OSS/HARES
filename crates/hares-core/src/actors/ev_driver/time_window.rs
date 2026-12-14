@@ -31,7 +31,7 @@ impl TimeWindowPref {
 
 impl ChargingPreference for TimeWindowPref {
     fn constraint(&mut self, ctx: &DecisionContext) -> Constraint {
-        let weekday = ctx.env.current_time.weekday();
+        let weekday = ctx.env.civil_time().weekday();
         if !self.window.contains(weekday, ctx.current_minute) {
             Constraint::Override(PreferenceVote::idle("time_window:outside"))
         } else {
@@ -135,6 +135,24 @@ mod tests {
             }
             Constraint::Inactive => panic!("expected Override outside window"),
         }
+    }
+
+    #[test]
+    fn day_filter_follows_the_civil_clock() {
+        let mut env = TestEnvBuilder::new().date(2026, 1, 1).hour(23).build();
+        let window = TimeWindow::new(DayFilter::Day(Weekday::Fri), 0, 1440, 0.0);
+        let mut pref = TimeWindowPref::from_time_window(window);
+
+        assert!(matches!(
+            pref.constraint(&make_ctx(&env, 23 * 60)),
+            Constraint::Override(_)
+        ));
+
+        env.dst_offset_secs = 3600;
+        assert!(matches!(
+            pref.constraint(&make_ctx(&env, 0)),
+            Constraint::Inactive
+        ));
     }
 
     #[test]

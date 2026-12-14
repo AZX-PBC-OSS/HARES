@@ -4330,6 +4330,7 @@ mod tests {
             domains: hares_types::DomainSlots::default(),
             equipment_telemetry: std::collections::HashMap::new(),
             equipment_core: std::collections::HashMap::new(),
+            dst_offset_secs: 0,
             current_time: FixedOffset::east_opt(0)
                 .expect("UTC offset")
                 .with_ymd_and_hms(2026, 3, 18, 12, 0, 0)
@@ -5597,6 +5598,30 @@ mod tests {
             ord_jan1 - ord_dec31,
             1,
             "day_ordinal must be contiguous across year boundary: Dec 31={ord_dec31}, Jan 1={ord_jan1}"
+        );
+    }
+
+    #[test]
+    fn degradation_day_boundary_ignores_the_civil_dst_offset() {
+        let config = typed_battery_config(None, None);
+        let mut bat = Battery::new(config.clone());
+        let mut env = base_env();
+        env.current_time = FixedOffset::east_opt(0)
+            .expect("UTC offset")
+            .with_ymd_and_hms(2026, 3, 18, 23, 30, 0)
+            .single()
+            .expect("valid");
+        env.dst_offset_secs = 3600;
+        bat.init(&config, &env).unwrap();
+        let standard_day = Battery::day_ordinal(&env);
+        assert_eq!(bat.last_daily_update_day, standard_day);
+
+        let mut ports = default_ports();
+        bat.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+
+        assert_eq!(
+            bat.last_daily_update_day, standard_day,
+            "civil midnight must not roll degradation while the standard date is unchanged"
         );
     }
 
