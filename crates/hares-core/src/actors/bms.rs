@@ -304,7 +304,7 @@ impl BatteryManagementActor {
             GridExportRule::SolarOnly => {
                 // Battery may discharge up to load + PV, so net grid export
                 // (discharge - load) is at most PV generation.
-                let max_allowed = env.electrical.base_load_w.max(0.0) + pv_w;
+                let max_allowed = (env.electrical.base_load_w.max(0.0) + pv_w).max(0.0);
                 discharge_w.min(max_allowed)
             }
         }
@@ -349,11 +349,16 @@ impl BatteryManagementActor {
                 );
             }
             GridExportRule::Disabled | GridExportRule::SolarOnly => {
-                let raw_discharge = (-surplus_w).min(self.max_discharge_w);
+                // During a hysteresis-held discharge, `surplus_w` can be non-negative
+                // (up to `surplus_deadband_w`). Clamp the desired discharge magnitude
+                // to `[0.0, max_discharge_w]` so a held discharge never flips sign
+                // into a positive charge setpoint or emits `-0.0`.
+                let raw_discharge = (-surplus_w).clamp(0.0, self.max_discharge_w.max(0.0));
                 let clamped = self.clamp_discharge_for_export(raw_discharge, pv_w, env);
+                let active_power_w = if clamped == 0.0 { 0.0 } else { -clamped };
                 self.emit(
                     ControlSignal::PowerSetpoint {
-                        active_power_w: -clamped,
+                        active_power_w,
                         reactive_power_var: None,
                         min_soc: None,
                         max_soc: None,
@@ -3978,6 +3983,204 @@ mod tests {
             ),
             "leaving active charge must disable SelfConsumption, got {out:?}"
         );
+    }
+
+    #[test]
+    fn self_consumption_held_discharge_never_emits_positive_charge_setpoint() {
+        for grid_export_rule in [
+            GridExportRule::Disabled,
+            GridExportRule::SolarOnly,
+            GridExportRule::Unrestricted,
+        ] {
+            let mut actor = bms_with(
+                BmsMode::SelfConsumption {
+                    min_soc: 0.1,
+                    max_soc: 0.95,
+                    solar_only_charging: false,
+                    surplus_deadband_w: 500.0,
+                },
+                grid_export_rule,
+            );
+            let make_env = |actor: &mut BatteryManagementActor, pv_w: f64| {
+                let mut env = TestEnvBuilder::new()
+                    .with_electrical(ElectricalSummary {
+                        pv_generation_w: pv_w,
+                        actual_pv_w: pv_w,
+                        base_load_w: 2000.0,
+                        ..Default::default()
+                    })
+                    .build();
+                set_soc(actor, &mut env, "bat1", 0.5);
+                env
+            };
+
+            let mut out = Vec::new();
+
+            // Enter discharge with a 600 W deficit (below -500 W deadband).
+            let env_deficit = make_env(&mut actor, 1400.0);
+            actor.decide(&env_deficit, &mut out);
+            assert_eq!(actor.last_action(), "self_consumption:discharge");
+            match grid_export_rule {
+                GridExportRule::Disabled | GridExportRule::SolarOnly => match out.as_slice() {
+                    [
+                        DispatchRequest {
+                            signal: ControlSignal::PowerSetpoint { active_power_w, .. },
+                            ..
+                        },
+                    ] => assert!(
+                        (*active_power_w + 600.0).abs() < 1e-10,
+                        "{grid_export_rule:?}: expected -600 W discharge setpoint, got {active_power_w}"
+                    ),
+                    other => panic!(
+                        "{grid_export_rule:?}: expected PowerSetpoint on deficit discharge, got {other:?}"
+                    ),
+                },
+                GridExportRule::Unrestricted => assert!(
+                    matches!(
+                        out.as_slice(),
+                        [DispatchRequest {
+                            signal: ControlSignal::SelfConsumption {
+                                enabled: true,
+                                solar_only_charging: false,
+                            },
+                            ..
+                        }]
+                    ),
+                    "Unrestricted: expected SelfConsumption signal on deficit discharge, got {out:?}"
+                ),
+            }
+
+            // Hold discharge across zero surplus (0 W), positive surplus inside
+            // the deadband (+200 W), and the inclusive hold boundary (+500 W).
+            // Under export-restricted rules the setpoint must clamp to +0.0 W,
+            // never inverting sign into a positive charge setpoint or -0.0 W.
+            for pv_w in [2000.0, 2200.0, 2500.0] {
+                out.clear();
+                let env_hold = make_env(&mut actor, pv_w);
+                actor.decide(&env_hold, &mut out);
+                assert_eq!(
+                    actor.last_action(),
+                    "self_consumption:discharge",
+                    "{grid_export_rule:?}, pv={pv_w} W: must hold discharge within deadband"
+                );
+                match grid_export_rule {
+                    GridExportRule::Disabled | GridExportRule::SolarOnly => match out.as_slice() {
+                        [
+                            DispatchRequest {
+                                signal: ControlSignal::PowerSetpoint { active_power_w, .. },
+                                ..
+                            },
+                        ] => {
+                            assert!(
+                                *active_power_w <= 0.0,
+                                "{grid_export_rule:?}, pv={pv_w} W: held discharge must not emit positive charge setpoint, got {active_power_w}"
+                            );
+                            assert_eq!(
+                                active_power_w.to_bits(),
+                                0.0_f64.to_bits(),
+                                "{grid_export_rule:?}, pv={pv_w} W: held discharge at non-negative surplus must emit +0.0 W, got {active_power_w:?}"
+                            );
+                        }
+                        other => panic!(
+                            "{grid_export_rule:?}, pv={pv_w} W: expected PowerSetpoint on held discharge, got {other:?}"
+                        ),
+                    },
+                    GridExportRule::Unrestricted => assert!(
+                        matches!(
+                            out.as_slice(),
+                            [DispatchRequest {
+                                signal: ControlSignal::SelfConsumption {
+                                    enabled: true,
+                                    solar_only_charging: false,
+                                },
+                                ..
+                            }]
+                        ),
+                        "Unrestricted, pv={pv_w} W: expected SelfConsumption signal on held discharge, got {out:?}"
+                    ),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn self_consumption_held_charge_emits_self_consumption_across_export_rules() {
+        for grid_export_rule in [
+            GridExportRule::Disabled,
+            GridExportRule::SolarOnly,
+            GridExportRule::Unrestricted,
+        ] {
+            let mut actor = bms_with(
+                BmsMode::SelfConsumption {
+                    min_soc: 0.1,
+                    max_soc: 0.95,
+                    solar_only_charging: false,
+                    surplus_deadband_w: 500.0,
+                },
+                grid_export_rule,
+            );
+            let make_env = |actor: &mut BatteryManagementActor, pv_w: f64| {
+                let mut env = TestEnvBuilder::new()
+                    .with_electrical(ElectricalSummary {
+                        pv_generation_w: pv_w,
+                        actual_pv_w: pv_w,
+                        base_load_w: 2000.0,
+                        ..Default::default()
+                    })
+                    .build();
+                set_soc(actor, &mut env, "bat1", 0.5);
+                env
+            };
+
+            let expected_solar_only = matches!(grid_export_rule, GridExportRule::Disabled);
+            let mut out = Vec::new();
+
+            // Enter charge with a +600 W surplus (above +500 W deadband).
+            let env_surplus = make_env(&mut actor, 2600.0);
+            actor.decide(&env_surplus, &mut out);
+            assert_eq!(actor.last_action(), "self_consumption:charge");
+            assert!(
+                matches!(
+                    out.as_slice(),
+                    [DispatchRequest {
+                        signal: ControlSignal::SelfConsumption {
+                            enabled: true,
+                            solar_only_charging,
+                        },
+                        ..
+                    }] if *solar_only_charging == expected_solar_only
+                ),
+                "{grid_export_rule:?}: expected SelfConsumption charge signal, got {out:?}"
+            );
+
+            // Hold charge across zero surplus (0 W), negative surplus inside
+            // the deadband (-200 W), and the inclusive hold boundary (-500 W).
+            // Charge always emits SelfConsumption rather than a signed
+            // PowerSetpoint, with solar_only_charging forced under Disabled.
+            for pv_w in [2000.0, 1800.0, 1500.0] {
+                out.clear();
+                let env_hold = make_env(&mut actor, pv_w);
+                actor.decide(&env_hold, &mut out);
+                assert_eq!(
+                    actor.last_action(),
+                    "self_consumption:charge",
+                    "{grid_export_rule:?}, pv={pv_w} W: must hold charge within deadband"
+                );
+                assert!(
+                    matches!(
+                        out.as_slice(),
+                        [DispatchRequest {
+                            signal: ControlSignal::SelfConsumption {
+                                enabled: true,
+                                solar_only_charging,
+                            },
+                            ..
+                        }] if *solar_only_charging == expected_solar_only
+                    ),
+                    "{grid_export_rule:?}, pv={pv_w} W: expected SelfConsumption signal on held charge, got {out:?}"
+                );
+            }
+        }
     }
 
     #[test]

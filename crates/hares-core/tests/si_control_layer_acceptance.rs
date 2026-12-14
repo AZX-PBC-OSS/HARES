@@ -419,6 +419,7 @@ fn bms_surplus_deadband_w_suppresses_charging_within_deadband_on_assembled_dwell
     let mut deadband = der_pv_battery_midday(10_000.0);
 
     let action_col = "actor:BatteryManagementActor:Battery:bms_action";
+    let soc_col = "actor:BatteryManagementActor:Battery:soc";
     let toggled_col = "actor:BatteryManagementActor:Battery:bms_toggled";
     let pv_col = "actor:BatteryManagementActor:Battery:pv_kw";
     let load_col = "actor:BatteryManagementActor:Battery:load_kw";
@@ -455,8 +456,18 @@ fn bms_surplus_deadband_w_suppresses_charging_within_deadband_on_assembled_dwell
         // one-time transition to `idle:self_consumption` once SOC is
         // available. From step 2 the action string is settled, so any toggle
         // is a real direction change the deadband must prevent.
-        if step_index >= 2 {
-            let db_toggled = last_row_f64(&deadband, toggled_col, step_index);
+        let db_toggled = last_row_f64(&deadband, toggled_col, step_index);
+        if step_index == 1 {
+            let db_soc = last_row_f64(&deadband, soc_col, step_index);
+            assert!(
+                db_soc > 0.0,
+                "step 1: deadband dwelling must observe battery SOC before classifying, got {db_soc}"
+            );
+            assert_eq!(
+                db_toggled, 1.0,
+                "step 1: deadband dwelling must transition from idle:no_soc to idle:self_consumption"
+            );
+        } else if step_index >= 2 {
             assert_eq!(
                 db_toggled, 0.0,
                 "step {step_index}: 10,000 W deadband must not toggle after initial idle, got {db_toggled}"
