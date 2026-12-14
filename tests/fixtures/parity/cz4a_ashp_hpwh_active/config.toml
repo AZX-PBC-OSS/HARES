@@ -1,0 +1,51 @@
+bldg_id = 1
+
+[simulation]
+start_time = "2023-01-01T00:00:00-07:00"
+duration = 3600
+time_res = 60
+output_chunk_size = 1000
+master_seed = 0
+# Vendored OCHRE ignores HPXML <DSTObserved>, so this like-for-like
+# comparison runs HARES on standard time too.
+daylight_saving = "off"
+# The reference this fixture carries was generated with both sides cold
+# (OCHRE's initialization_time is None; the engine's warm-up disabled):
+# the comparison's initial condition is part of the premise. See
+# tests/python/generate_parity_reference.py.
+warmup = "disabled"
+
+[[simulation.reports]]
+name = "frame"
+selection = { verbosity = 7 }
+destination = "memory"
+
+# The indoor temperature HARES starts this window from (its seeded draw
+# within half the deadband, master_seed 0), to which the reference
+# generator pins OCHRE's otherwise unseeded starting draw.
+[ochre]
+initial_temp_setpoint_c = 18.083026715940175
+
+[property_parity]
+equipment_count = 14
+zone_count = 2
+conditioned_zone_count = 1
+
+# The cold-start tank temperature: HARES reads it as an equipment
+# override, and the reference generator passes the same value to OCHRE's
+# native `Water Tank = {"Initial Temperature (C)": val}`. One source of
+# truth starts both tanks at 40 C, so the compressor runs a full recovery
+# window instead of the 1 W standby a default hot tank holds.
+[overrides."Heat Pump Water Heater"]
+initial_tank_temp_c = 40.0
+
+# The dual-sided active-compressor precondition the harness enforces
+# before accepting this fixture's water-heating comparison: the roster
+# must declare exactly one Heat Pump Water Heater, HARES must run at
+# least 30 steps in OperatingMode::HeatPumpWH with no backup takeover,
+# and OCHRE's reference must carry a finite [0, 1] positive heat-pump
+# on-fraction with no resistance takeover.
+[water_heater]
+require_active_compressor = true
+min_compressor_steps = 30
+allow_backup_element = false

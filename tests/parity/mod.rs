@@ -15,7 +15,7 @@ use corpus::{
 use hares_core::{DwellingConfig, SimulationEngine};
 use hares_input::{Selection, SimulationConfig, parse_hpxml, resolve_equipment};
 use hares_input::{defaults::DefaultsStore, hpxml::ZoneType};
-use hares_types::{FuelType, telemetry_keys as tk};
+use hares_types::{FuelType, OperatingMode, telemetry_keys as tk};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde::Deserialize;
 use tolerance::{
@@ -46,6 +46,16 @@ const TOTAL_ELECTRIC_POWER_COLUMN: &str = "Total Electric Power (kW)";
 /// The EV state-of-charge columns, HARES' prefixed name against OCHRE's.
 const EV_SOC_ACTUAL_COLUMN: &str = "Electric Vehicle SOC (-)";
 const EV_SOC_REFERENCE_COLUMN: &str = "EV SOC (-)";
+
+/// The HARES heat-pump water heater's operating-mode column, the roster's
+/// HPWH instance name plus the catalogue's mode suffix.
+const HPWH_MODE_COLUMN: &str = "Heat Pump Water Heater Mode (-)";
+/// The OCHRE heat-pump water heater's verbosity-7 columns the reference
+/// side's active-compressor and no-backup gates read: the compressor duty
+/// fraction, its capacity, and the heat actually delivered to the tank.
+const OCHRE_HPWH_ON_FRACTION_COLUMN: &str = "Water Heating Heat Pump On Fraction (-)";
+const OCHRE_HPWH_MAX_CAPACITY_COLUMN: &str = "Water Heating Heat Pump Max Capacity (W)";
+const OCHRE_HPWH_DELIVERED_COLUMN: &str = "Water Heating Delivered (W)";
 
 /// kWh in a therm (ASHRAE HoF 2021 Ch. 38: 100 000 Btu).
 const KWH_PER_THERM: f64 = 29.307_107;
@@ -215,6 +225,20 @@ fn fixture_rule(fixture_id: &str, metric: ParityMetric) -> Option<ToleranceBand>
                 max_drift_percent: 2.0,
             })
         }
+        // cz4a_ashp_hpwh_active: both sides start the 40 C tank cold and run
+        // the compressor all 60 steps; the measured residual is about +2.0 %.
+        // HARES evaluates the compressor's wet-bulb input at the zone wet
+        // bulb, which the CZ4A Jan 1 midnight window puts at 3.84-4.45 C
+        // (mean 4.06 C), and clamps it up to
+        // `DEFAULT_ZONE_TEMP_BOUNDS_C.0 = 5.0 C` in
+        // `crates/hares-equipment/src/water_heater/hpwh_compressor.rs`,
+        // while OCHRE evaluates unclamped. The narrow band keeps the global
+        // 0.5 % water-heater default intact and fails loudly on a compressor
+        // capacity, COP, or fan regression; it drops inside 0.5 % once the
+        // wet-bulb clamp is widened in the separate physics follow-up.
+        ("cz4a_ashp_hpwh_active", ParityMetric::WaterHeaterEnergy) => {
+            Some(ToleranceBand::RelativePercent { max_percent: 3.0 })
+        }
         _ => None,
     }
 }
@@ -244,6 +268,27 @@ struct FixtureConfig {
     /// owns the `"Electric Vehicle"` key.
     #[serde(default)]
     overrides: Option<toml::Table>,
+    /// The optional `[water_heater]` active-compressor precondition: a
+    /// fixture that claims to exercise an HPWH compressor declares the
+    /// minimum compressor steps it must show on both sides and whether a
+    /// backup-element takeover is allowed. Enforced by
+    /// `require_active_compressor` before the fixture's water-heating
+    /// comparison is accepted.
+    #[serde(default)]
+    water_heater: Option<WaterHeaterFixturePolicy>,
+}
+
+/// The `[water_heater]` active-compressor precondition. `allow_backup_element`
+/// defaults to `false`, so a fixture that names a minimum compressor step
+/// count and omits the flag gets the strict no-takeover gate.
+#[derive(Debug, Deserialize, Default)]
+struct WaterHeaterFixturePolicy {
+    #[serde(default)]
+    require_active_compressor: bool,
+    #[serde(default)]
+    min_compressor_steps: usize,
+    #[serde(default)]
+    allow_backup_element: bool,
 }
 
 /// The generator's pins on OCHRE. `initial_temp_setpoint_c` is the indoor
@@ -524,8 +569,8 @@ fn ochre_fixtures_reconcile_every_end_use() {
         }
     }
     assert!(
-        complete.len() >= 12,
-        "the OCHRE parity corpus holds 12 complete fixtures; found {} (incomplete: {:?})",
+        complete.len() >= 13,
+        "the OCHRE parity corpus holds 13 complete fixtures; found {} (incomplete: {:?})",
         complete.len(),
         incomplete
     );
@@ -1209,7 +1254,10 @@ fn reconcile_fixture(fixture: &ParityFixture) -> Result<(), Vec<String>> {
     // fixture's furnace carries the Mode column only).
     if matches!(
         fixture.id.as_str(),
-        "cz4a_ashp_hpwh" | "cz6b_pv_battery_ev" | "cz6b_resistance_res_wh"
+        "cz4a_ashp_hpwh"
+            | "cz4a_ashp_hpwh_active"
+            | "cz6b_pv_battery_ev"
+            | "cz6b_resistance_res_wh"
     ) {
         for instance in roster
             .iter()
@@ -1965,6 +2013,13 @@ fn run_and_compare_fixture(fixture: &ParityFixture) -> Result<Vec<MetricCheck>, 
         false
     };
     let metrics = required_metrics(&roster, verbosity, has_attic_zone);
+    let active_compressor_policy = config
+        .water_heater
+        .as_ref()
+        .filter(|policy| policy.require_active_compressor);
+    if let Some(policy) = active_compressor_policy {
+        validate_active_compressor_authoring(policy, &roster, expected_rows, &fixture.id)?;
+    }
 
     // A pinned start must still be the temperature HARES starts from, or the
     // reference no longer starts where HARES does.
@@ -2014,6 +2069,28 @@ fn run_and_compare_fixture(fixture: &ParityFixture) -> Result<Vec<MetricCheck>, 
                  regenerate it with tests/python/generate_parity_reference.py"
             ));
         }
+    }
+
+    // The dual-sided active-compressor precondition, when the fixture
+    // declares one: enforced before any water-heating comparison is accepted,
+    // with the observed step counts on the fixture's observability line.
+    if let Some(policy) = active_compressor_policy {
+        let observation = require_active_compressor(
+            policy,
+            &roster,
+            &actual_columns,
+            &reference_columns,
+            expected_rows,
+            &fixture.id,
+        )?;
+        eprintln!(
+            "[parity] fixture={} hpwh_active_steps actual={}/{} reference={}/{}",
+            fixture.id,
+            observation.actual_steps,
+            observation.total,
+            observation.reference_steps,
+            observation.total
+        );
     }
 
     let checks = compare_metrics(
@@ -2141,6 +2218,178 @@ fn integrate_kw_series(series: &[f64], time_res_s: f64) -> Result<f64, String> {
         }
     }
     Ok(series.iter().sum::<f64>() * (time_res_s / 3600.0))
+}
+
+/// The compressor step counts a `[water_heater]` active-compressor
+/// precondition observed on both sides, for the fixture's observability line.
+#[derive(Debug)]
+struct ActiveCompressorObservation {
+    actual_steps: usize,
+    reference_steps: usize,
+    total: usize,
+}
+
+/// Validates the active-compressor policy against the prepared roster and
+/// window before the fixture is simulated.
+fn validate_active_compressor_authoring(
+    policy: &WaterHeaterFixturePolicy,
+    roster: &[ReconciledInstance],
+    expected_rows: usize,
+    fixture_id: &str,
+) -> Result<(), String> {
+    if policy.min_compressor_steps == 0 {
+        return Err(format!(
+            "fixture={fixture_id} [water_heater] require_active_compressor needs a positive \
+             min_compressor_steps"
+        ));
+    }
+    if policy.min_compressor_steps > expected_rows {
+        return Err(format!(
+            "fixture={fixture_id} [water_heater] min_compressor_steps {} exceeds the window's \
+             {expected_rows} steps",
+            policy.min_compressor_steps
+        ));
+    }
+
+    const HPWH_NAME: &str = "Heat Pump Water Heater";
+    let water_heating: Vec<&ReconciledInstance> = roster
+        .iter()
+        .filter(|instance| instance.end_use == "Water Heating")
+        .collect();
+    if water_heating.len() != 1 || water_heating[0].name != HPWH_NAME {
+        return Err(format!(
+            "fixture={fixture_id} [water_heater] require_active_compressor needs exactly one \
+             water-heating instance named '{HPWH_NAME}', got {:?}",
+            water_heating
+                .iter()
+                .map(|instance| instance.name.as_str())
+                .collect::<Vec<_>>()
+        ));
+    }
+    Ok(())
+}
+
+/// Enforces a fixture's `[water_heater]` active-compressor precondition on
+/// both sides before its water-heating comparison is accepted, returning the
+/// observed compressor step counts for the fixture's observability line.
+///
+/// Every gate fails closed, naming the fixture and the violated condition:
+/// the roster must declare exactly one Heat Pump Water Heater and the
+/// declared minimum must be a positive step count the window can hold; HARES
+/// must run at least `min_compressor_steps` steps in
+/// `OperatingMode::HeatPumpWH` and, unless a backup element is allowed, take
+/// over in neither `BackupElement` nor `HeatingHPAndER`; OCHRE must carry a
+/// finite `[0, 1]` heat-pump on-fraction with at least that many positive
+/// steps and, unless a backup element is allowed, never deliver more heat
+/// than the running compressor's capacity.
+fn require_active_compressor(
+    policy: &WaterHeaterFixturePolicy,
+    roster: &[ReconciledInstance],
+    actual: &BTreeMap<String, Vec<Option<f64>>>,
+    reference: &BTreeMap<String, Vec<Option<f64>>>,
+    expected_rows: usize,
+    fixture_id: &str,
+) -> Result<ActiveCompressorObservation, String> {
+    validate_active_compressor_authoring(policy, roster, expected_rows, fixture_id)?;
+
+    let metric = METRIC_ANNUAL_WATER_HEATER_ENERGY;
+    let modes = require_finite_series(
+        actual,
+        HPWH_MODE_COLUMN,
+        expected_rows,
+        fixture_id,
+        metric,
+        ParquetSide::Actual.label(),
+    )?;
+    let hp_code = OperatingMode::HeatPumpWH.as_code();
+    let backup_codes = [
+        OperatingMode::BackupElement.as_code(),
+        OperatingMode::HeatingHPAndER.as_code(),
+    ];
+    let actual_steps = modes.iter().filter(|mode| **mode == hp_code).count();
+    if actual_steps < policy.min_compressor_steps {
+        return Err(format!(
+            "fixture={fixture_id} [water_heater] HARES ran {actual_steps} HeatPumpWH steps, below \
+             the required {}",
+            policy.min_compressor_steps
+        ));
+    }
+    if !policy.allow_backup_element {
+        let backup_steps = modes
+            .iter()
+            .filter(|mode| backup_codes.contains(mode))
+            .count();
+        if backup_steps != 0 {
+            return Err(format!(
+                "fixture={fixture_id} [water_heater] HARES took over with a backup element on \
+                 {backup_steps} steps, but allow_backup_element = false"
+            ));
+        }
+    }
+
+    let on_fraction = require_finite_series(
+        reference,
+        OCHRE_HPWH_ON_FRACTION_COLUMN,
+        expected_rows,
+        fixture_id,
+        metric,
+        ParquetSide::Reference.label(),
+    )?;
+    for (row, fraction) in on_fraction.iter().enumerate() {
+        if !(0.0..=1.0).contains(fraction) {
+            return Err(format!(
+                "fixture={fixture_id} [water_heater] OCHRE heat-pump on-fraction row {row} is \
+                 {fraction}, outside [0.0, 1.0]"
+            ));
+        }
+    }
+    let reference_steps = on_fraction
+        .iter()
+        .filter(|fraction| **fraction > 0.0)
+        .count();
+    if reference_steps < policy.min_compressor_steps {
+        return Err(format!(
+            "fixture={fixture_id} [water_heater] OCHRE ran {reference_steps} heat-pump steps, \
+             below the required {}",
+            policy.min_compressor_steps
+        ));
+    }
+    if !policy.allow_backup_element {
+        let capacity = require_finite_series(
+            reference,
+            OCHRE_HPWH_MAX_CAPACITY_COLUMN,
+            expected_rows,
+            fixture_id,
+            metric,
+            ParquetSide::Reference.label(),
+        )?;
+        let delivered = require_finite_series(
+            reference,
+            OCHRE_HPWH_DELIVERED_COLUMN,
+            expected_rows,
+            fixture_id,
+            metric,
+            ParquetSide::Reference.label(),
+        )?;
+        for row in 0..expected_rows {
+            let hp_delivered = capacity[row] * on_fraction[row];
+            let tolerance = 1e-6 * capacity[row].abs().max(1.0);
+            if delivered[row] > hp_delivered + tolerance {
+                return Err(format!(
+                    "fixture={fixture_id} [water_heater] OCHRE delivered {} W at row {row}, above \
+                     the heat pump's {hp_delivered} W capacity, so a backup element took over while \
+                     allow_backup_element = false",
+                    delivered[row]
+                ));
+            }
+        }
+    }
+
+    Ok(ActiveCompressorObservation {
+        actual_steps,
+        reference_steps,
+        total: expected_rows,
+    })
 }
 
 /// HVAC prefix matcher. Rejects columns that also mention water-heater tokens
@@ -3208,6 +3457,280 @@ mod water_heating_energy_tests {
 }
 
 #[cfg(test)]
+mod water_heater_policy_tests {
+    use std::collections::BTreeMap;
+
+    use super::test_support::option_frame;
+    use super::{
+        FuelType, HPWH_MODE_COLUMN, OCHRE_HPWH_DELIVERED_COLUMN, OCHRE_HPWH_MAX_CAPACITY_COLUMN,
+        OCHRE_HPWH_ON_FRACTION_COLUMN, OperatingMode, ReconciledInstance, WaterHeaterFixturePolicy,
+        require_active_compressor,
+    };
+
+    const ROWS: usize = 60;
+
+    fn policy(min_compressor_steps: usize, allow_backup_element: bool) -> WaterHeaterFixturePolicy {
+        WaterHeaterFixturePolicy {
+            require_active_compressor: true,
+            min_compressor_steps,
+            allow_backup_element,
+        }
+    }
+
+    fn hpwh_roster() -> Vec<ReconciledInstance> {
+        vec![ReconciledInstance {
+            name: "Heat Pump Water Heater".to_string(),
+            end_use: "Water Heating".to_string(),
+            fuel: FuelType::Electric,
+            is_hp_heater: false,
+        }]
+    }
+
+    fn actual(modes: Vec<f64>) -> BTreeMap<String, Vec<Option<f64>>> {
+        option_frame(&[(HPWH_MODE_COLUMN, modes.into_iter().map(Some).collect())])
+    }
+
+    /// The reference OCHRE emits on the active fixture: the compressor runs
+    /// every step and delivers exactly its capacity.
+    fn active_reference() -> BTreeMap<String, Vec<Option<f64>>> {
+        option_frame(&[
+            (OCHRE_HPWH_ON_FRACTION_COLUMN, vec![Some(1.0); ROWS]),
+            (OCHRE_HPWH_MAX_CAPACITY_COLUMN, vec![Some(1500.0); ROWS]),
+            (OCHRE_HPWH_DELIVERED_COLUMN, vec![Some(1500.0); ROWS]),
+        ])
+    }
+
+    /// A HARES mode series that runs the compressor every step except where
+    /// an override replaces it.
+    fn compressor_modes(overrides: &[(usize, OperatingMode)]) -> Vec<f64> {
+        let mut modes = vec![OperatingMode::HeatPumpWH.as_code(); ROWS];
+        for (row, mode) in overrides {
+            modes[*row] = mode.as_code();
+        }
+        modes
+    }
+
+    #[test]
+    fn active_fixture_passes_and_reports_both_sides() {
+        let observation = require_active_compressor(
+            &policy(30, false),
+            &hpwh_roster(),
+            &actual(compressor_modes(&[])),
+            &active_reference(),
+            ROWS,
+            "fixture-active",
+        )
+        .expect("an all-compressor window with no takeover passes");
+
+        assert_eq!(observation.actual_steps, ROWS);
+        assert_eq!(observation.reference_steps, ROWS);
+        assert_eq!(observation.total, ROWS);
+    }
+
+    #[test]
+    fn standby_only_hares_fails_the_active_compressor_gate() {
+        for standby in [OperatingMode::Off, OperatingMode::Standby] {
+            let err = require_active_compressor(
+                &policy(30, false),
+                &hpwh_roster(),
+                &actual(vec![standby.as_code(); ROWS]),
+                &active_reference(),
+                ROWS,
+                "fixture-standby",
+            )
+            .expect_err("a standby-only HARES run must fail the active-compressor gate");
+            assert!(err.contains("fixture-standby"), "{err}");
+            assert!(err.contains("HeatPumpWH steps"), "{err}");
+        }
+    }
+
+    #[test]
+    fn hares_backup_takeover_fails_when_disallowed() {
+        for backup in [OperatingMode::BackupElement, OperatingMode::HeatingHPAndER] {
+            let err = require_active_compressor(
+                &policy(30, false),
+                &hpwh_roster(),
+                &actual(compressor_modes(&[(5, backup)])),
+                &active_reference(),
+                ROWS,
+                "fixture-backup",
+            )
+            .expect_err("a backup takeover must fail when the policy disallows it");
+            assert!(err.contains("fixture-backup"), "{err}");
+            assert!(err.contains("allow_backup_element = false"), "{err}");
+        }
+    }
+
+    #[test]
+    fn hares_backup_takeover_is_allowed_when_the_policy_permits_it() {
+        let observation = require_active_compressor(
+            &policy(30, true),
+            &hpwh_roster(),
+            &actual(compressor_modes(&[(5, OperatingMode::BackupElement)])),
+            &active_reference(),
+            ROWS,
+            "fixture-permitted",
+        )
+        .expect("a permitted backup takeover does not fail the compressor gate");
+        assert_eq!(observation.actual_steps, ROWS - 1);
+    }
+
+    #[test]
+    fn missing_hares_mode_column_fails_closed() {
+        let err = require_active_compressor(
+            &policy(30, false),
+            &hpwh_roster(),
+            &option_frame(&[]),
+            &active_reference(),
+            ROWS,
+            "fixture-no-mode",
+        )
+        .expect_err("a frame without the mode column must fail closed");
+        assert!(err.contains("fixture-no-mode"), "{err}");
+        assert!(err.contains(HPWH_MODE_COLUMN), "{err}");
+        assert!(err.contains("side=actual"), "{err}");
+    }
+
+    #[test]
+    fn ochre_all_zero_on_fraction_fails_the_active_compressor_gate() {
+        let mut reference = active_reference();
+        reference.insert(
+            OCHRE_HPWH_ON_FRACTION_COLUMN.to_string(),
+            vec![Some(0.0); ROWS],
+        );
+        let err = require_active_compressor(
+            &policy(30, false),
+            &hpwh_roster(),
+            &actual(compressor_modes(&[])),
+            &reference,
+            ROWS,
+            "fixture-idle-ref",
+        )
+        .expect_err("an all-zero OCHRE on-fraction must fail the active-compressor gate");
+        assert!(err.contains("fixture-idle-ref"), "{err}");
+        assert!(err.contains("OCHRE ran 0 heat-pump steps"), "{err}");
+    }
+
+    #[test]
+    fn ochre_out_of_range_on_fraction_fails_closed() {
+        for fraction in [-0.1, 1.1] {
+            let mut reference = active_reference();
+            reference.insert(
+                OCHRE_HPWH_ON_FRACTION_COLUMN.to_string(),
+                vec![Some(fraction); ROWS],
+            );
+            let err = require_active_compressor(
+                &policy(30, false),
+                &hpwh_roster(),
+                &actual(compressor_modes(&[])),
+                &reference,
+                ROWS,
+                "fixture-range",
+            )
+            .expect_err("an out-of-range OCHRE on-fraction must fail closed");
+            assert!(err.contains("outside [0.0, 1.0]"), "{err}");
+        }
+    }
+
+    #[test]
+    fn ochre_missing_and_null_on_fraction_fail_closed() {
+        let err = require_active_compressor(
+            &policy(30, false),
+            &hpwh_roster(),
+            &actual(compressor_modes(&[])),
+            &option_frame(&[]),
+            ROWS,
+            "fixture-no-ref",
+        )
+        .expect_err("a reference without the on-fraction column must fail closed");
+        assert!(err.contains("fixture-no-ref"), "{err}");
+        assert!(err.contains(OCHRE_HPWH_ON_FRACTION_COLUMN), "{err}");
+        assert!(err.contains("side=reference"), "{err}");
+
+        let mut nulled = vec![Some(1.0); ROWS];
+        nulled[9] = None;
+        let mut reference = active_reference();
+        reference.insert(OCHRE_HPWH_ON_FRACTION_COLUMN.to_string(), nulled);
+        let err = require_active_compressor(
+            &policy(30, false),
+            &hpwh_roster(),
+            &actual(compressor_modes(&[])),
+            &reference,
+            ROWS,
+            "fixture-null-ref",
+        )
+        .expect_err("a null OCHRE on-fraction cell must fail closed");
+        assert!(err.contains("row 9 is null"), "{err}");
+    }
+
+    #[test]
+    fn ochre_backup_takeover_above_capacity_fails_when_disallowed() {
+        let mut reference = active_reference();
+        let mut delivered = vec![Some(1500.0); ROWS];
+        delivered[7] = Some(3000.0);
+        reference.insert(OCHRE_HPWH_DELIVERED_COLUMN.to_string(), delivered);
+        let err = require_active_compressor(
+            &policy(30, false),
+            &hpwh_roster(),
+            &actual(compressor_modes(&[])),
+            &reference,
+            ROWS,
+            "fixture-ref-backup",
+        )
+        .expect_err("OCHRE delivering above compressor capacity must fail closed");
+        assert!(err.contains("fixture-ref-backup"), "{err}");
+        assert!(err.contains("allow_backup_element = false"), "{err}");
+        assert!(err.contains("row 7"), "{err}");
+    }
+
+    #[test]
+    fn non_hpwh_roster_fails_authoring() {
+        let roster = vec![
+            ReconciledInstance {
+                name: "Gas Water Heater".to_string(),
+                end_use: "Water Heating".to_string(),
+                fuel: FuelType::Gas,
+                is_hp_heater: false,
+            },
+            ReconciledInstance {
+                name: "Gas Water Heater".to_string(),
+                end_use: "Water Heating".to_string(),
+                fuel: FuelType::Gas,
+                is_hp_heater: false,
+            },
+        ];
+        let err = require_active_compressor(
+            &policy(30, false),
+            &roster,
+            &actual(compressor_modes(&[])),
+            &active_reference(),
+            ROWS,
+            "fixture-not-hpwh",
+        )
+        .expect_err("a fixture without a single Heat Pump Water Heater must fail authoring");
+        assert!(err.contains("fixture-not-hpwh"), "{err}");
+        assert!(err.contains("exactly one"), "{err}");
+    }
+
+    #[test]
+    fn invalid_min_compressor_steps_fail_authoring() {
+        for min_steps in [0, ROWS + 1] {
+            let err = require_active_compressor(
+                &policy(min_steps, false),
+                &hpwh_roster(),
+                &actual(compressor_modes(&[])),
+                &active_reference(),
+                ROWS,
+                "fixture-bad-min",
+            )
+            .expect_err("a zero or oversized min_compressor_steps must fail authoring");
+            assert!(err.contains("fixture-bad-min"), "{err}");
+            assert!(err.contains("min_compressor_steps"), "{err}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod parity_metric_contract_tests {
     use super::test_support::option_frame;
     use super::*;
@@ -3371,6 +3894,17 @@ mod parity_metric_contract_tests {
                 }) if max_drift_percent == 2.0
             ),
             "the resstock water-heating rule must be a two-sided recorded divergence: {rule:?}"
+        );
+    }
+
+    #[test]
+    fn active_hpwh_keeps_one_narrow_attributed_relative_band() {
+        let rule = fixture_rule("cz4a_ashp_hpwh_active", ParityMetric::WaterHeaterEnergy);
+        assert_eq!(
+            rule,
+            Some(ToleranceBand::RelativePercent { max_percent: 3.0 }),
+            "the active HPWH fixture keeps its one narrow attributed 3.0 % band, never a widened \
+             default"
         );
     }
 }
