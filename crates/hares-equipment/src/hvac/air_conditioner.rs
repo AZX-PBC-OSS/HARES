@@ -2422,6 +2422,71 @@ impl CoolingCore {
         effective_rated * (1.0 - max_rtf.clamp(0.0, 1.0))
     }
 
+    /// The entering air's flow and dry-bulb for one stage: the airflow the
+    /// stage's capacity implies and the zone air warmed by the fan's shaft
+    /// work. Dry-bulb only; the wet-bulb selection is separate so a dry-bulb
+    /// that is bit-identical to one already solved can reuse that wet-bulb
+    /// without a second iterative psychrometric solve.
+    fn coil_entering_flow_and_db(
+        &self,
+        stage_capacity_w: f64,
+        zone: &hares_types::ZoneState,
+        env: &EnvironmentState,
+    ) -> (f64, f64) {
+        let flow_m3_s_for_fan = stage_capacity_w.max(0.0) * self.hvac.config.airflow_m3_s_per_w;
+        let fan_shaft_heat_correction_c = if flow_m3_s_for_fan > 0.0 {
+            use hares_physics::{
+                air_properties::moist_air_density_kg_m3,
+                psychrometrics::SPECIFIC_HEAT_DRY_AIR_KJ_KG_K,
+            };
+            let fan_power_w = self.hvac.config.fan_power_w_per_m3_s * flow_m3_s_for_fan;
+            let rho = moist_air_density_kg_m3(
+                env.weather.pressure_kpa * 1000.0,
+                zone.temperature_c,
+                zone.humidity_ratio.max(0.0),
+            );
+            let mfr = flow_m3_s_for_fan * rho;
+            if mfr > 0.0 {
+                // The delta-K the fan's shaft heat adds to the entering
+                // air: W over (kg/s x J/(kg.K)); the specific heat in
+                // kJ carries its 1000 here.
+                (fan_power_w) / (mfr * SPECIFIC_HEAT_DRY_AIR_KJ_KG_K * 1000.0)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let coil_entering_db_c = zone.temperature_c + fan_shaft_heat_correction_c;
+        (flow_m3_s_for_fan, coil_entering_db_c)
+    }
+
+    /// The entering wet-bulb for one dry-bulb. With a bit-identical entering
+    /// dry-bulb the solve is the same call `zone_wb_c` already made: the coil
+    /// path's pre-clamp (`humidity_ratio.max(0.0)`) is absorbed by the
+    /// solver's own `max(MIN_HUMIDITY_RATIO)` for every finite input,
+    /// including negatives and signed zero (a non-finite zone wet-bulb fails
+    /// the guard in `calculate_performance`), and both paths convert the
+    /// pressure as `pressure_kpa * 1000.0`. So the guarded zone wet-bulb
+    /// stands in for the iterative solve exactly, bit for bit; any other
+    /// dry-bulb re-solves.
+    fn coil_entering_wb(
+        coil_entering_db_c: f64,
+        zone_wb_c: f64,
+        zone: &hares_types::ZoneState,
+        env: &EnvironmentState,
+    ) -> f64 {
+        if coil_entering_db_c.to_bits() == zone.temperature_c.to_bits() {
+            zone_wb_c
+        } else {
+            hares_physics::psychrometrics::wet_bulb_from_humidity_ratio(
+                coil_entering_db_c,
+                zone.humidity_ratio.max(0.0),
+                env.weather.pressure_kpa * 1000.0,
+            )
+        }
+    }
+
     fn calculate_performance(
         &mut self,
         env: &EnvironmentState,
@@ -2493,74 +2558,10 @@ impl CoolingCore {
 
         let source_temp_c = self.source_temp.compute(env);
 
-        // The entering air's flow and dry-bulb for one stage: the airflow the
-        // stage's capacity implies and the zone air warmed by the fan's shaft
-        // work. Dry-bulb only; the wet-bulb selection is separate so a
-        // dry-bulb that is bit-identical to one already solved can reuse that
-        // wet-bulb without a second iterative psychrometric solve.
-        fn coil_entering_flow_and_db(
-            stage_capacity_w: f64,
-            hvac: &HvacEquipment,
-            zone: &hares_types::ZoneState,
-            env: &EnvironmentState,
-        ) -> (f64, f64) {
-            let flow_m3_s_for_fan = stage_capacity_w.max(0.0) * hvac.config.airflow_m3_s_per_w;
-            let fan_shaft_heat_correction_c = if flow_m3_s_for_fan > 0.0 {
-                use hares_physics::{
-                    air_properties::moist_air_density_kg_m3,
-                    psychrometrics::SPECIFIC_HEAT_DRY_AIR_KJ_KG_K,
-                };
-                let fan_power_w = hvac.config.fan_power_w_per_m3_s * flow_m3_s_for_fan;
-                let rho = moist_air_density_kg_m3(
-                    env.weather.pressure_kpa * 1000.0,
-                    zone.temperature_c,
-                    zone.humidity_ratio.max(0.0),
-                );
-                let mfr = flow_m3_s_for_fan * rho;
-                if mfr > 0.0 {
-                    // The delta-K the fan's shaft heat adds to the entering
-                    // air: W over (kg/s x J/(kg.K)); the specific heat in
-                    // kJ carries its 1000 here.
-                    (fan_power_w) / (mfr * SPECIFIC_HEAT_DRY_AIR_KJ_KG_K * 1000.0)
-                } else {
-                    0.0
-                }
-            } else {
-                0.0
-            };
-            let coil_entering_db_c = zone.temperature_c + fan_shaft_heat_correction_c;
-            (flow_m3_s_for_fan, coil_entering_db_c)
-        }
-
-        // The entering wet-bulb for one dry-bulb. With a bit-identical
-        // entering dry-bulb the solve is the same call `zone_wb_c` already
-        // made: the coil path's pre-clamp (`humidity_ratio.max(0.0)`) is
-        // absorbed by the solver's own `max(MIN_HUMIDITY_RATIO)` for every
-        // finite input, including negatives and signed zero (a non-finite
-        // zone wet-bulb fails the guard above), and both paths convert the
-        // pressure as `pressure_kpa * 1000.0`. So the guarded zone wet-bulb
-        // stands in for the iterative solve exactly, bit for bit; any other
-        // dry-bulb re-solves.
-        fn coil_entering_wb(
-            coil_entering_db_c: f64,
-            zone_wb_c: f64,
-            zone: &hares_types::ZoneState,
-            env: &EnvironmentState,
-        ) -> f64 {
-            if coil_entering_db_c.to_bits() == zone.temperature_c.to_bits() {
-                zone_wb_c
-            } else {
-                hares_physics::psychrometrics::wet_bulb_from_humidity_ratio(
-                    coil_entering_db_c,
-                    zone.humidity_ratio.max(0.0),
-                    env.weather.pressure_kpa * 1000.0,
-                )
-            }
-        }
-
         let (mut flow_m3_s_for_fan, mut coil_entering_db_c) =
-            coil_entering_flow_and_db(stage_cap_w, &self.hvac, zone, env);
-        let mut coil_entering_wb_c = coil_entering_wb(coil_entering_db_c, zone_wb_c, zone, env);
+            self.coil_entering_flow_and_db(stage_cap_w, zone, env);
+        let mut coil_entering_wb_c =
+            Self::coil_entering_wb(coil_entering_db_c, zone_wb_c, zone, env);
         let (eval_speed_frac, clamp_speed_frac) = if is_ideal_variable_speed {
             let (selection, max_capacity_w) = self.select_curve_corrected_cooling_bracket(
                 self.ideal_capacity_w,
@@ -2579,11 +2580,11 @@ impl CoolingCore {
             // wet-bulb (itself exact, by the same determinism the initial
             // reuse relies on).
             let (new_flow_m3_s_for_fan, new_coil_db_c) =
-                coil_entering_flow_and_db(stage_cap_w, &self.hvac, zone, env);
+                self.coil_entering_flow_and_db(stage_cap_w, zone, env);
             flow_m3_s_for_fan = new_flow_m3_s_for_fan;
             if new_coil_db_c.to_bits() != coil_entering_db_c.to_bits() {
                 coil_entering_db_c = new_coil_db_c;
-                coil_entering_wb_c = coil_entering_wb(new_coil_db_c, zone_wb_c, zone, env);
+                coil_entering_wb_c = Self::coil_entering_wb(new_coil_db_c, zone_wb_c, zone, env);
             }
             (variable_selection.speed_frac, variable_selection.speed_frac)
         } else {

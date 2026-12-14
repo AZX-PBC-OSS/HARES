@@ -74,9 +74,10 @@ const MAX_NON_HALVING_ITERS: u32 = 10;
 /// current estimate, narrows the sign-change bracket to the side that still
 /// straddles the root, and takes a Newton step when it lands strictly inside
 /// the updated bracket and continues to contract. When a Newton step is
-/// already within `0.5 * x_tol` (or sub-ULP), the kernel takes a certification
-/// step of `0.5 * x_tol` (or one ULP) across the root to enclose it within
-/// `x_tol` in a single extra evaluation on one-sided convex or concave curves.
+/// sub-ULP (`x - dx == x`), or stalls while already within `0.5 * x_tol`, the
+/// kernel takes a certification step of `0.5 * x_tol` (or one ULP) across the
+/// root to enclose it within `x_tol` in a single extra evaluation on one-sided
+/// convex or concave curves.
 /// When a Newton step is unusable, fails to contract, fails a certification
 /// step, or leaves the bracket un-halved across consecutive iterations, the
 /// kernel falls back to bisection with backoff so worst-case progress remains
@@ -136,6 +137,7 @@ where
     let mut prev_step = f64::INFINITY;
     let mut prev_prev_step = f64::INFINITY;
     let mut slow_steps: u32 = 0;
+    let mut linear_steps: u32 = 0;
     let mut last_was_cert_step = false;
     let mut last_was_forced_bisect = false;
     let mut stagnations: u32 = 0;
@@ -183,7 +185,7 @@ where
         if width <= 0.5 * ref_width {
             ref_width = width;
             iters_since_halving = 0;
-            if !last_was_forced_bisect {
+            if !last_was_forced_bisect && slow_steps == 0 && linear_steps == 0 {
                 stagnations = 0;
             }
         } else {
@@ -197,6 +199,7 @@ where
             prev_prev_step = f64::INFINITY;
             prev_step = f64::INFINITY;
             slow_steps = 0;
+            linear_steps = 0;
             x = bracket_midpoint(lo, hi);
             continue;
         }
@@ -212,6 +215,7 @@ where
             prev_prev_step = f64::INFINITY;
             prev_step = f64::INFINITY;
             slow_steps = 0;
+            linear_steps = 0;
             x = bracket_midpoint(lo, hi);
             continue;
         }
@@ -229,6 +233,14 @@ where
             slow_steps += 1;
         } else {
             slow_steps = 0;
+        }
+        // Outside `0.5 * x_tol`, detect any linear contraction with ratio >= 0.5
+        // (every multiple root m >= 2 has asymptotic Newton ratio (m - 1)/m >= 0.5,
+        // including x^3 at 2/3 whose two-step ratio 4/9 falls below 0.5).
+        if abs_step > half_tol && abs_step >= 0.5 * prev_step {
+            linear_steps += 1;
+        } else {
+            linear_steps = 0;
         }
         let stalled = slow_steps >= 3 || iters_since_halving >= MAX_NON_HALVING_ITERS;
 
@@ -255,6 +267,7 @@ where
                 prev_prev_step = f64::INFINITY;
                 prev_step = f64::INFINITY;
                 slow_steps = 0;
+                linear_steps = 0;
                 x = bracket_midpoint(lo, hi);
             }
             continue;
@@ -266,8 +279,9 @@ where
             prev_prev_step = f64::INFINITY;
             prev_step = f64::INFINITY;
             slow_steps = 0;
+            linear_steps = 0;
             x = bracket_midpoint(lo, hi);
-        } else if stalled {
+        } else if stalled || linear_steps >= 3 {
             last_was_cert_step = false;
             last_was_forced_bisect = true;
             stagnations = stagnations.saturating_add(1);
@@ -275,6 +289,7 @@ where
             prev_prev_step = f64::INFINITY;
             prev_step = f64::INFINITY;
             slow_steps = 0;
+            linear_steps = 0;
             x = bracket_midpoint(lo, hi);
         } else {
             last_was_cert_step = false;
@@ -495,21 +510,60 @@ mod tests {
 
     #[test]
     fn multiple_root_recovers_via_stagnation_bisection_and_never_returns_uncertified() {
-        // x^5 has a multiple root at 0 where Newton steps stay on one side and
-        // contract linearly (by 0.8x). Stagnation bisection must shrink the
-        // opposite endpoint so a normal budget certifies the root within x_tol.
-        let sample = |x: f64| ScalarSample {
-            residual: x.powi(5),
-            derivative: 5.0 * x.powi(4),
+        // Odd multiple roots x^m have asymptotic Newton contraction (m - 1)/m >= 2/3
+        // on one side of the root; signed quadratic x * |x| contracts by 1/2.
+        // Stagnation bisection must shrink the opposite endpoint so a normal
+        // budget certifies every bracketed multiple root within x_tol.
+        for power in [3_i32, 5, 7] {
+            let sample = move |x: f64| ScalarSample {
+                residual: x.powi(power),
+                derivative: f64::from(power) * x.powi(power - 1),
+            };
+            for initial in [0.5, 0.0002] {
+                let root = safeguarded_newton(-1.0, 1.0, initial, 1e-10, 64, sample)
+                    .unwrap_or_else(|err| {
+                        panic!("x^{power} from {initial} must certify within budget: {err}")
+                    });
+                assert!(
+                    root.abs() <= 1e-10,
+                    "x^{power} from {initial}: expected |root| <= 1e-10, got {root}"
+                );
+            }
+        }
+
+        let shifted_cubic = |x: f64| {
+            let d = x - 0.3;
+            ScalarSample {
+                residual: d * d * d,
+                derivative: 3.0 * d * d,
+            }
         };
-        let root = safeguarded_newton(-1.0, 1.0, 0.0002, 1e-10, 64, sample)
-            .expect("stagnation bisection must certify a bracketed multiple root");
-        assert!(root.abs() <= 1e-10, "expected |root| <= 1e-10, got {root}");
+        let shifted = safeguarded_newton(-1.0, 1.0, 0.9, 1e-10, 64, shifted_cubic)
+            .expect("shifted cubic must certify within budget");
+        assert!(
+            (shifted - 0.3).abs() <= 1e-10,
+            "expected shifted cubic root near 0.3, got {shifted}"
+        );
+
+        let signed_quadratic = |x: f64| ScalarSample {
+            residual: x * x.abs(),
+            derivative: 2.0 * x.abs(),
+        };
+        let quad_root = safeguarded_newton(-1.0, 1.0, 0.5, 1e-10, 64, signed_quadratic)
+            .expect("signed quadratic (contraction 1/2) must certify within budget");
+        assert!(
+            quad_root.abs() <= 1e-10,
+            "expected |root| <= 1e-10, got {quad_root}"
+        );
 
         // Even when |dx| <= 0.5 * x_tol at the seed (2e-10 has |dx| = 4e-11),
         // the certification step fails to cross 0 and an insufficient budget
         // must fail closed rather than return an out-of-tolerance iterate.
-        let insufficient = safeguarded_newton(-1.0, 1.0, 2e-10, 1e-10, 5, sample);
+        let quintic = |x: f64| ScalarSample {
+            residual: x.powi(5),
+            derivative: 5.0 * x.powi(4),
+        };
+        let insufficient = safeguarded_newton(-1.0, 1.0, 2e-10, 1e-10, 5, quintic);
         assert_eq!(insufficient, Err(ScalarSolveError::IterationLimit));
     }
 

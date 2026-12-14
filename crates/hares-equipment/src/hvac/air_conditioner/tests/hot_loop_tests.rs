@@ -932,34 +932,24 @@ fn variable_speed_ideal_reselection_golden_parity() {
                 part_load_ratio: 1.0,
             })
             .0;
-        let airflow_m3_s_per_w = eq.core.hvac.config.airflow_m3_s_per_w;
-        let fan_power_w_per_m3_s = eq.core.hvac.config.fan_power_w_per_m3_s;
-        let entering_db = |stage_cap_w: f64| {
-            let flow = stage_cap_w.max(0.0) * airflow_m3_s_per_w;
-            let fan_w = fan_power_w_per_m3_s * flow;
-            let rho = hares_physics::air_properties::moist_air_density_kg_m3(
-                environment.weather.pressure_kpa * 1000.0,
-                zone_temp_c,
-                0.010,
-            );
-            let mfr = flow * rho;
-            zone_temp_c
-                + fan_w
-                    / (mfr * hares_physics::psychrometrics::SPECIFIC_HEAT_DRY_AIR_KJ_KG_K * 1000.0)
-        };
-        let initial_db = entering_db(initial_cap);
-        let initial_wb = hares_physics::psychrometrics::wet_bulb_from_humidity_ratio(
-            initial_db,
-            0.010,
-            environment.weather.pressure_kpa * 1000.0,
-        );
+        let zone =
+            super::super::lookup_zone(&environment, eq.core.hvac.config.served_zone().unwrap())
+                .unwrap();
+        let zone_wb_c =
+            hares_physics::psychrometrics::zone_wet_bulb_c(zone, environment.weather.pressure_pa());
+        let (_, initial_db) = eq
+            .core
+            .coil_entering_flow_and_db(initial_cap, zone, &environment);
+        let initial_wb = CoolingCore::coil_entering_wb(initial_db, zone_wb_c, zone, &environment);
         let (reselection, _) = eq.core.select_curve_corrected_cooling_bracket(
             ideal_capacity_w.expect("reselection scenarios supply an ideal capacity"),
             initial_wb,
-            35.0,
+            eq.core.source_temp.compute(&environment),
         );
         let reselected_cap = eq.core.variable_speed_point(reselection).0;
-        let reselected_db = entering_db(reselected_cap);
+        let (_, reselected_db) =
+            eq.core
+                .coil_entering_flow_and_db(reselected_cap, zone, &environment);
         let moved_dry_bulb = reselected_db.to_bits() != initial_db.to_bits();
         assert_eq!(
             moved_dry_bulb,
