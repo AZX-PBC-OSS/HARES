@@ -123,7 +123,7 @@ reference drops the fixture's `Water Fixtures (L/min)` draw (see
 reference by design. The lock holds each side within `2.0 %` of its recorded
 value independently, so a drift of either side fails even as the raw
 divergence moves. The recorded anchors live in the `fixture_rule` table in
-`tests/parity/mod.rs`.
+`tests/parity/metrics.rs`.
 
 ## Unsupported surfaces
 
@@ -142,10 +142,10 @@ seeded; a 1-hour window then measures the two draws. A fixture's
 and `tests/python/generate_parity_reference.py` pins OCHRE to it. The
 harness fails when HARES no longer starts there or the reference does
 not, so a changed draw forces a re-pin and a regenerated reference. The
-generator seeds numpy with the fixture's `master_seed` and pins Python's
-hash seed before importing OCHRE (the vendored engine derives its RC node
-ordering from a `set`, so the reference would otherwise vary by a ULP
-between runs), so a regenerated reference is byte-reproducible.
+generator seeds numpy with the fixture's `master_seed` and pins
+`PYTHONHASHSEED=0` before importing OCHRE so dict and set iteration order
+stays deterministic during generation, making a regenerated reference
+byte-reproducible.
 
 ## Tolerance bands
 

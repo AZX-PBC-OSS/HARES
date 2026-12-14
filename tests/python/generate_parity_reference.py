@@ -32,12 +32,10 @@ VENDOR_OCHRE = ROOT / "vendors" / "OCHRE"
 
 REQUIRED_FILES = ("building.xml", "schedule.csv", "weather.epw", "config.toml")
 
-# The vendored engine derives its RC state ordering from a `set` of node
-# names (`RCModel.py`: `all_nodes = set(...)`), so the order it folds a
-# floating node's resistors in follows the interpreter's randomized string
-# hash seed and two runs of one fixture can differ by a ULP in the envelope
-# diagnostics. The committed reference must be byte-reproducible, and Python
-# reads the seed only at interpreter start, so pin it once by re-exec.
+# Pin Python's string hash seed before importing OCHRE so dict and set
+# iteration order stays deterministic across generation runs. Python reads
+# PYTHONHASHSEED only at interpreter start, so re-exec once when unset or
+# different.
 DETERMINISTIC_HASH_SEED = "0"
 
 
@@ -49,17 +47,16 @@ def _pin_hash_seed() -> None:
 
 
 def _ensure_ochre_importable() -> None:
-    # Imported here, not at module scope, so the module's pure helpers (the
-    # tank-temperature validation) load without the optional OCHRE dependency
-    # group; only a real generation run needs it.
-    from ochre_units import register_removed_units
-
     vendor_str = str(VENDOR_OCHRE)
     if vendor_str not in sys.path:
         sys.path.insert(0, vendor_str)
     try:
+        # Imported inside the try block so running without the optional
+        # ochre dependency group (which provides pint for ochre_units) fails
+        # with the actionable uv command below instead of a raw ImportError.
         import ochre
         import ochre.utils.units
+        from ochre_units import register_removed_units
     except ImportError as exc:
         raise SystemExit(
             f"OCHRE is not importable from {VENDOR_OCHRE}. "
@@ -118,11 +115,27 @@ def _hpwh_initial_tank_temp_c(overrides: dict, fixture_name: str) -> float | Non
     Reads `[overrides."Heat Pump Water Heater"].initial_tank_temp_c`, the same
     entry HARES applies, and returns it as a float to hand to OCHRE's native
     `Water Tank` `Initial Temperature (C)` kwarg, so both sides start the
-    tank from one source of truth. Rejects a boolean, non-number, or
-    non-finite value rather than coercing a bad premise into a plausible
-    tank temperature.
+    tank from one source of truth. Rejects a boolean, non-number, non-finite
+    value, or `initial_tank_temp_c` declared under another override key rather
+    than silently leaving OCHRE at its default hot tank.
     """
+    for equipment_name, entry in overrides.items():
+        if (
+            equipment_name != "Heat Pump Water Heater"
+            and isinstance(entry, dict)
+            and "initial_tank_temp_c" in entry
+        ):
+            raise ValueError(
+                f'[{fixture_name}] [overrides."{equipment_name}"].initial_tank_temp_c is not '
+                'passed through to OCHRE; only [overrides."Heat Pump Water Heater"] is supported'
+            )
+
     hpwh_overrides = overrides.get("Heat Pump Water Heater", {})
+    if not isinstance(hpwh_overrides, dict):
+        raise ValueError(
+            f'[{fixture_name}] [overrides."Heat Pump Water Heater"] must be a table, '
+            f"got {hpwh_overrides!r}"
+        )
     if "initial_tank_temp_c" not in hpwh_overrides:
         return None
     tank_temp_c = hpwh_overrides["initial_tank_temp_c"]
@@ -132,7 +145,7 @@ def _hpwh_initial_tank_temp_c(overrides: dict, fixture_name: str) -> float | Non
         or not math.isfinite(tank_temp_c)
     ):
         raise ValueError(
-            f"[{fixture_name}] [overrides.\"Heat Pump Water Heater\"]"
+            f'[{fixture_name}] [overrides."Heat Pump Water Heater"]'
             f".initial_tank_temp_c must be a finite number, got {tank_temp_c!r}"
         )
     return float(tank_temp_c)

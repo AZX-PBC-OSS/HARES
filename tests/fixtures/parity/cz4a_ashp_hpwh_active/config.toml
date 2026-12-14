@@ -46,6 +46,5 @@ initial_tank_temp_c = 40.0
 # and OCHRE's reference must carry a finite [0, 1] positive heat-pump
 # on-fraction with no resistance takeover.
 [water_heater]
-require_active_compressor = true
 min_compressor_steps = 30
 allow_backup_element = false

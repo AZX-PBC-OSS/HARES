@@ -19,7 +19,7 @@ pub const SHORT_WINDOW_HVAC_ENERGY_REL_PCT_MAX: f64 = 25.0;
 /// corpus keeps. Short-window fixtures evaluate it too: a fixture whose
 /// tank never fires still pins a zero against a zero reference, and a
 /// fixture with a documented divergence carries its own
-/// `ToleranceBand::RecordedDivergence` rule in `mod.rs`.
+/// `ToleranceBand::RecordedDivergence` rule in `metrics.rs`.
 pub const ANNUAL_WATER_HEATER_ENERGY_REL_PCT_MAX: f64 = 0.5;
 pub const SHORT_WINDOW_TOTAL_SITE_ENERGY_REL_PCT_MAX: f64 = 25.0;
 /// Peak HVAC power relative tolerance for short-window fixtures.
