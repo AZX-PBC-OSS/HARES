@@ -288,6 +288,8 @@ const SIMULATION_KEYS: &[&str] = &[
     "output_chunk_size",
     "max_memory_rows",
     "setpoint_deadband_c",
+    "metrics_min_hvac_runtime_fraction",
+    "metrics_min_hvac_delivered_j",
     "master_seed",
     "scenario_seed",
     "schedule_diversity",
@@ -650,6 +652,9 @@ mod tests {
             metrics: false,
             output_chunk_size: 1024,
             setpoint_deadband_c: Some(1.0),
+            metrics_min_hvac_runtime_fraction:
+                hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+            metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
             master_seed: 0,
             scenario_seed: Some(3),
             schedule_diversity: Default::default(),
@@ -688,7 +693,7 @@ mod tests {
     }
 
     #[test]
-    fn manifest_parses_max_memory_rows_into_simulation_config() {
+    fn manifest_parses_configured_simulation_fields() {
         let toml_text = r#"
 kind = "dwelling"
 features = []
@@ -699,6 +704,8 @@ start_time = "2023-01-01T00:00:00-07:00"
 duration = 86400
 time_res = 3600
 max_memory_rows = 100000
+metrics_min_hvac_runtime_fraction = 0.25
+metrics_min_hvac_delivered_j = 7200000.0
 
 [[home]]
 bldg_id = 1
@@ -707,11 +714,13 @@ schedule = "tests/fixtures/resstock/2025.1/bldg0176227/in.schedules.csv"
 weather = "tests/fixtures/resstock/2025.1/weather/G0600770_2018.csv"
 overrides = {}
 "#;
-        let manifest = GoldenManifest::parse(Path::new("test_max_memory_rows.toml"), toml_text)
-            .expect("manifest with max_memory_rows should parse");
+        let manifest = GoldenManifest::parse(Path::new("test_simulation_fields.toml"), toml_text)
+            .expect("manifest with configured simulation fields should parse");
         let config = manifest
             .simulation_config()
             .expect("simulation config should parse");
         assert_eq!(config.max_memory_rows, Some(100_000));
+        assert_eq!(config.metrics_min_hvac_runtime_fraction, 0.25);
+        assert_eq!(config.metrics_min_hvac_delivered_j, 7_200_000.0);
     }
 }

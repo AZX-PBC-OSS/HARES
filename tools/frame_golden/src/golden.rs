@@ -191,6 +191,18 @@ pub fn flatten_metrics(metrics: &hares_core::RunMetrics) -> MetricsRow {
         opt_f64_field(metrics.efficiency.hvac_cooling_cop),
     );
     row.insert(
+        "efficiency.hvac_cooling_seasonal_eer".into(),
+        opt_f64_field(metrics.efficiency.hvac_cooling_seasonal_eer),
+    );
+    row.insert(
+        "efficiency.hvac_heating_runtime_fraction".into(),
+        opt_f64_field(metrics.efficiency.hvac_heating_runtime_fraction),
+    );
+    row.insert(
+        "efficiency.hvac_cooling_runtime_fraction".into(),
+        opt_f64_field(metrics.efficiency.hvac_cooling_runtime_fraction),
+    );
+    row.insert(
         "efficiency.water_heater_cop".into(),
         opt_f64_field(metrics.efficiency.water_heater_cop),
     );

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -195,6 +195,108 @@ def test_metrics_from_table_matches_run_metrics_in_python(result) -> None:
         result.reports[0].arrow(), result.catalogue, timedelta(seconds=900)
     )
     assert again == result.metrics
+
+
+def test_metrics_from_table_scores_the_seasonal_efficiency_fields(result) -> None:
+    """The table feed scores the new seasonal efficiency fields on the
+    run's bits: the guarded COP, the seasonal EER and both runtime
+    fractions equal the run's own."""
+    from hares import metrics_from_table
+
+    in_run = result.metrics.efficiency
+    from_table = metrics_from_table(result.reports[0].arrow(), result.catalogue, 900)
+    scored = from_table.efficiency
+    assert scored.hvac_heating_cop == in_run.hvac_heating_cop
+    assert scored.hvac_cooling_cop == in_run.hvac_cooling_cop
+    assert scored.hvac_cooling_seasonal_eer == in_run.hvac_cooling_seasonal_eer
+    assert scored.hvac_heating_runtime_fraction == in_run.hvac_heating_runtime_fraction
+    assert scored.hvac_cooling_runtime_fraction == in_run.hvac_cooling_runtime_fraction
+
+
+def test_metrics_from_table_honours_a_custom_guard_threshold(result) -> None:
+    """A runtime guard above the run's active fraction suppresses the
+    seasonal COP and its EER through the binding, while the runtime
+    fraction still reports the observed value."""
+    from hares import metrics_from_table
+
+    table = result.reports[0].arrow()
+    default = metrics_from_table(table, result.catalogue, 900)
+    assert default.efficiency.hvac_heating_cop is not None
+    fraction = default.efficiency.hvac_heating_runtime_fraction
+    assert fraction is not None and 0.0 < fraction < 1.0
+
+    guarded = metrics_from_table(
+        table, result.catalogue, 900, metrics_min_hvac_runtime_fraction=1.0
+    )
+    assert guarded.efficiency.hvac_heating_cop is None
+    assert guarded.efficiency.hvac_cooling_seasonal_eer is None
+    assert guarded.efficiency.hvac_heating_runtime_fraction == fraction
+
+
+def test_metrics_from_table_honours_a_custom_delivered_energy_guard(result) -> None:
+    """A delivered-energy guard above the run's heating output suppresses
+    the COP without hiding the observed runtime fraction."""
+    from hares import metrics_from_table
+
+    table = result.reports[0].arrow()
+    default = metrics_from_table(table, result.catalogue, 900)
+    assert default.efficiency.hvac_heating_cop is not None
+    loads = default.envelope_loads_kwh
+    assert loads is not None and loads.hvac_heating_kwh > 0.0
+
+    guarded = metrics_from_table(
+        table,
+        result.catalogue,
+        900,
+        metrics_min_hvac_delivered_j=loads.hvac_heating_kwh * 3_600_000.0 * 2.0,
+    )
+    assert guarded.efficiency.hvac_heating_cop is None
+    assert (
+        guarded.efficiency.hvac_heating_runtime_fraction
+        == default.efficiency.hvac_heating_runtime_fraction
+    )
+
+
+def test_metrics_from_table_guard_thresholds_are_keyword_only(result) -> None:
+    """The guard thresholds cannot be mistaken for another positional
+    argument: Python refuses them outside their declared keyword-only
+    surface."""
+    from hares import metrics_from_table
+
+    positional_call = cast("Any", metrics_from_table)
+    with pytest.raises(TypeError):
+        positional_call(result.reports[0].arrow(), result.catalogue, 900, None, 0.5)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"metrics_min_hvac_runtime_fraction": 2.0}, "min_runtime_fraction"),
+        ({"metrics_min_hvac_runtime_fraction": float("nan")}, "min_runtime_fraction"),
+        ({"metrics_min_hvac_delivered_j": -1.0}, "min_delivered_j"),
+        ({"metrics_min_hvac_delivered_j": float("inf")}, "min_delivered_j"),
+    ],
+    ids=["fraction-above-one", "fraction-nan", "delivered-negative", "delivered-infinity"],
+)
+def test_metrics_from_table_rejects_an_invalid_guard(result, kwargs, message) -> None:
+    """An invalid guard threshold is a ValueError naming the offending
+    bound, the same error class SimulationConfig's validation raises."""
+    from hares import metrics_from_table
+
+    with pytest.raises(ValueError, match=message):
+        metrics_from_table(result.reports[0].arrow(), result.catalogue, 900, **kwargs)
+
+
+def test_metrics_from_table_keeps_the_deadband_error_class(result) -> None:
+    """An invalid setpoint deadband stays the typed simulation error: only
+    the guard kwargs map to ValueError."""
+    from hares import metrics_from_table
+    from hares._hares import HaresSimulationError
+
+    with pytest.raises(HaresSimulationError, match="setpoint_deadband_c"):
+        metrics_from_table(
+            result.reports[0].arrow(), result.catalogue, 900, setpoint_deadband_c=-1.0
+        )
 
 
 def test_metrics_from_table_rejects_a_reduced_table(result) -> None:

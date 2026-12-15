@@ -27,6 +27,7 @@ from hares import (
     SimulationConfig,
     SiteLocationOverride,
     defaults_dir,
+    input_schema,
 )
 
 START = "2024-01-01T00:00:00Z"
@@ -52,6 +53,11 @@ class TestSimulationConfig:
         assert py_cfg.reports == toml_cfg.reports
         assert py_cfg.output_chunk_size == toml_cfg.output_chunk_size
         assert py_cfg.setpoint_deadband_c == toml_cfg.setpoint_deadband_c
+        assert (
+            py_cfg.metrics_min_hvac_runtime_fraction
+            == toml_cfg.metrics_min_hvac_runtime_fraction
+        )
+        assert py_cfg.metrics_min_hvac_delivered_j == toml_cfg.metrics_min_hvac_delivered_j
         assert py_cfg.master_seed == toml_cfg.master_seed
         assert py_cfg.civil_timezone == toml_cfg.civil_timezone
         assert py_cfg.daylight_saving == toml_cfg.daylight_saving
@@ -196,6 +202,112 @@ class TestSimulationConfig:
     def test_invalid_setpoint_deadband_raises_value_error(self):
         with pytest.raises(ValueError, match="setpoint_deadband_c must be finite"):
             SimulationConfig(start_time=START, duration=3600, setpoint_deadband_c=-1.0)
+
+    def test_metrics_min_hvac_guard_defaults_and_round_trip(self):
+        """The seasonal COP guard thresholds default to 0.01 and 3.6 MJ,
+        round-trip through the getters, setters and TOML, and the Python
+        default equals the TOML path's."""
+        cfg = SimulationConfig(**required_kwargs())
+        assert cfg.metrics_min_hvac_runtime_fraction == 0.01
+        assert cfg.metrics_min_hvac_delivered_j == 3_600_000.0
+
+        cfg.metrics_min_hvac_runtime_fraction = 0.25
+        cfg.metrics_min_hvac_delivered_j = 7_200_000.0
+        assert cfg.metrics_min_hvac_runtime_fraction == 0.25
+        assert cfg.metrics_min_hvac_delivered_j == 7_200_000.0
+
+        parsed = SimulationConfig.from_toml(cfg.to_toml())
+        assert parsed.metrics_min_hvac_runtime_fraction == 0.25
+        assert parsed.metrics_min_hvac_delivered_j == 7_200_000.0
+
+        default = SimulationConfig.from_toml(f'start_time = "{START}"\nduration = 3600\n')
+        assert default.metrics_min_hvac_runtime_fraction == 0.01
+        assert default.metrics_min_hvac_delivered_j == 3_600_000.0
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("metrics_min_hvac_runtime_fraction", -0.1),
+            ("metrics_min_hvac_runtime_fraction", 1.5),
+            ("metrics_min_hvac_runtime_fraction", float("nan")),
+            ("metrics_min_hvac_delivered_j", -1.0),
+            ("metrics_min_hvac_delivered_j", float("inf")),
+        ],
+        ids=[
+            "fraction-below-zero",
+            "fraction-above-one",
+            "fraction-nan",
+            "delivered-negative",
+            "delivered-infinity",
+        ],
+    )
+    def test_invalid_metrics_min_hvac_guard_raises_value_error(self, field, value):
+        """An out-of-bound guard fails closed at construction and at the
+        setter, naming the field, and a refused mutation leaves the config
+        unchanged."""
+        with pytest.raises(ValueError, match=field):
+            SimulationConfig(**required_kwargs(), **{field: value})
+
+        cfg = SimulationConfig(**required_kwargs())
+        with pytest.raises(ValueError, match=field):
+            setattr(cfg, field, value)
+        assert cfg.metrics_min_hvac_runtime_fraction == 0.01
+        assert cfg.metrics_min_hvac_delivered_j == 3_600_000.0
+
+    def test_metrics_guard_keyword_on_a_dwelling_names_the_typed_config(self):
+        """The guard thresholds are config fields, not dwelling keywords:
+        the unexpected-keyword guidance names the ``SimulationConfig(...)``
+        field on both dwelling constructors."""
+        cfg = SimulationConfig(**required_kwargs())
+        for key in (
+            "metrics_min_hvac_runtime_fraction",
+            "metrics_min_hvac_delivered_j",
+        ):
+            for constructor in (
+                DwellingConfig,
+                Dwelling.from_hpxml,
+                DwellingBlueprint.from_hpxml,
+            ):
+                with pytest.raises(
+                    TypeError, match=rf"SimulationConfig\({key}=\.\.\.\)"
+                ) as exc:
+                    constructor(
+                        HPXML,
+                        SCHEDULE,
+                        WEATHER,
+                        config=cfg,
+                        **cast("dict[str, Any]", {key: 0.0}),
+                    )
+                assert key in str(exc.value)
+
+    def test_every_config_field_keyword_on_a_dwelling_names_the_typed_config(self):
+        """Every field published by ``input_schema()["config_fields"]`` is
+        accepted by ``SimulationConfig(...)`` and, when passed on a dwelling
+        constructor, directs the caller to ``SimulationConfig(<field>=...)``."""
+        schema_fields = sorted(field["name"] for field in input_schema()["config_fields"])
+        assert schema_fields, "input_schema() must publish SimulationConfig fields"
+        sig = inspect.signature(SimulationConfig)
+        ctor_keywords = sorted(
+            name
+            for name, param in sig.parameters.items()
+            if param.kind is not param.kind.VAR_KEYWORD
+        )
+        assert schema_fields == ctor_keywords, (
+            "every schema config field must match SimulationConfig's Python constructor"
+        )
+        cfg = SimulationConfig(**required_kwargs())
+        for key in schema_fields:
+            with pytest.raises(
+                TypeError, match=rf"SimulationConfig\({re.escape(key)}=\.\.\.\)"
+            ) as exc:
+                Dwelling.from_hpxml(
+                    HPXML,
+                    SCHEDULE,
+                    WEATHER,
+                    config=cfg,
+                    **cast("dict[str, Any]", {key: 0.0}),
+                )
+            assert key in str(exc.value)
 
     def test_weather_year_defaults_to_typical_and_accepts_actual(self):
         cfg = SimulationConfig(start_time=START, duration=3600)

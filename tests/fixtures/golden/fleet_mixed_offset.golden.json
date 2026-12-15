@@ -3,7 +3,7 @@
   "features": [],
   "defaults_dir": "python/hares/defaults",
   "defaults_digest": "0c7f6220071c254765a5c7c43451833d289a8a51039fd36232587635fa2f21a8",
-  "git_head": "6c0c51e0ae1f4c1f6f311c05653002dcf5a63bcc",
+  "git_head": "6ffd45d7ff0429cf23983615b03b9bca35a31a36",
   "git_dirty": false,
   "metrics": [
     {
@@ -20,9 +20,21 @@
         "bits": null,
         "value": null
       },
+      "efficiency.hvac_cooling_runtime_fraction": {
+        "bits": "0x0000000000000000",
+        "value": 0.0
+      },
+      "efficiency.hvac_cooling_seasonal_eer": {
+        "bits": null,
+        "value": null
+      },
       "efficiency.hvac_heating_cop": {
         "bits": "0x405a3d9d0ea0b516",
         "value": 104.96271100706176
+      },
+      "efficiency.hvac_heating_runtime_fraction": {
+        "bits": "0x3ff0000000000000",
+        "value": 1.0
       },
       "efficiency.water_heater_cop": {
         "bits": null,
@@ -208,12 +220,24 @@
         "value": null
       },
       "efficiency.hvac_cooling_cop": {
+        "bits": null,
+        "value": null
+      },
+      "efficiency.hvac_cooling_runtime_fraction": {
         "bits": "0x0000000000000000",
         "value": 0.0
+      },
+      "efficiency.hvac_cooling_seasonal_eer": {
+        "bits": null,
+        "value": null
       },
       "efficiency.hvac_heating_cop": {
         "bits": "0x3fff79728d83d920",
         "value": 1.9671502616816454
+      },
+      "efficiency.hvac_heating_runtime_fraction": {
+        "bits": "0x3fe0000000000000",
+        "value": 0.5
       },
       "efficiency.water_heater_cop": {
         "bits": null,
@@ -399,12 +423,24 @@
         "value": null
       },
       "efficiency.hvac_cooling_cop": {
+        "bits": null,
+        "value": null
+      },
+      "efficiency.hvac_cooling_runtime_fraction": {
         "bits": "0x0000000000000000",
         "value": 0.0
+      },
+      "efficiency.hvac_cooling_seasonal_eer": {
+        "bits": null,
+        "value": null
       },
       "efficiency.hvac_heating_cop": {
         "bits": "0x403bdab295f23c23",
         "value": 27.854287501944906
+      },
+      "efficiency.hvac_heating_runtime_fraction": {
+        "bits": "0x3fd5555555555555",
+        "value": 0.3333333333333333
       },
       "efficiency.water_heater_cop": {
         "bits": null,

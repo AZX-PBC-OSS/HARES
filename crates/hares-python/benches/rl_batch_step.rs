@@ -84,6 +84,8 @@ impl BatchFleet {
                 hares_input::DEFAULT_OUTPUT_CHUNK_SIZE,
                 None,
                 None,
+                hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+                hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
                 0,
                 None,
                 "on",

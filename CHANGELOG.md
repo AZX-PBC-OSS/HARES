@@ -13,6 +13,34 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Added: low-load and minimum-runtime guards on seasonal HVAC COP
+  metrics. `SimulationConfig` gains `metrics_min_hvac_runtime_fraction`
+  (default `0.01`, a fraction of the run's timesteps) and
+  `metrics_min_hvac_delivered_j` (default `3600000.0`, one kWh of
+  delivered HVAC energy), both validated fail-closed: the fraction must
+  be finite in `[0.0, 1.0]` and the energy finite and non-negative.
+  `EfficiencyMetrics` gains `hvac_heating_runtime_fraction` and
+  `hvac_cooling_runtime_fraction`, the share of the run's timesteps on
+  which each side actually delivered thermal power (null when the
+  dwelling has no such equipment or the table omits the delivered or
+  per-side electric column), and `hvac_cooling_seasonal_eer`, the
+  guarded cooling COP times `3.412141633` BTU/h per W (null whenever
+  the cooling COP is null). A seasonal heating or cooling COP is now null when its side's
+  runtime fraction or delivered energy falls below its guard, so
+  standby electric draw no longer reports a bogus `0.0` cooling COP on
+  runs where the compressor never delivered; previously such a home
+  reported `hvac_cooling_cop` of `0.0`. `hares.metrics_from_table`
+  gains keyword-only `metrics_min_hvac_runtime_fraction` and
+  `metrics_min_hvac_delivered_j` overrides; guard values outside their
+  valid range raise `ValueError`, while an invalid
+  `setpoint_deadband_c` continues to raise `HaresSimulationError`.
+  `CHECKPOINT_VERSION` bumps from `31` to `32`: the checkpoint now
+  carries the two HVAC active-step counters alongside the rest of the
+  metrics state. The eleven metrics-bearing `frame_golden` manifests are
+  re-captured; `resstock_2025_fleet` is not re-captured and remains
+  bitwise unchanged. The movements are recorded in the numeric log under
+  [docs/python.md](docs/python.md).
+
 - Fixed: `BatteryManagementActor`'s `BmsMode::SelfConsumption` surplus
   deadband is now evaluated consistently in SI watts across both the primary
   `decide` pass and the PV re-evaluation pass (`adjust_for_pv`). Previously

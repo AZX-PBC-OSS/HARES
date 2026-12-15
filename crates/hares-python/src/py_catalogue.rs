@@ -268,15 +268,31 @@ impl PyCatalogue {
 /// interface itself (pyarrow's `pa.table` behaves identically); the
 /// guarantee covers schema-level mismatches (verified caught).
 /// `setpoint_deadband_c` is the config's comfort band when the run
-/// declared one.
+/// declared one. `metrics_min_hvac_runtime_fraction` and
+/// `metrics_min_hvac_delivered_j` are the seasonal COP guard thresholds
+/// (keyword-only, defaulting to the config's own defaults), so a table can
+/// be scored against custom low-load and minimum-runtime gates; an invalid
+/// guard raises `ValueError`, matching `SimulationConfig`'s validation
+/// error class, while an invalid `setpoint_deadband_c` stays a
+/// `HaresSimulationError`.
 #[pyfunction(name = "metrics_from_table")]
-#[pyo3(signature = (table, catalogue, time_res, setpoint_deadband_c = None))]
+#[pyo3(signature = (
+    table,
+    catalogue,
+    time_res,
+    setpoint_deadband_c = None,
+    *,
+    metrics_min_hvac_runtime_fraction = hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+    metrics_min_hvac_delivered_j = hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J
+))]
 pub fn metrics_from_table(
     py: Python<'_>,
     table: &Bound<'_, PyAny>,
     catalogue: &Bound<'_, PyCatalogue>,
     time_res: WholeSeconds,
     setpoint_deadband_c: Option<f64>,
+    metrics_min_hvac_runtime_fraction: f64,
+    metrics_min_hvac_delivered_j: f64,
 ) -> PyResult<PyRunMetrics> {
     let type_name = table
         .get_type()
@@ -322,15 +338,28 @@ pub fn metrics_from_table(
     let catalogue: Arc<hares_output::Catalogue> = catalogue.borrow().inner.clone();
 
     let metrics = py.detach(move || {
-        hares_output::metrics_from_table(
+        hares_output::metrics_from_table_with_guards(
             &batches,
             &catalogue,
             chrono::Duration::seconds(time_res.0),
             setpoint_deadband_c,
+            hares_output::HvacCopGuards {
+                min_runtime_fraction: metrics_min_hvac_runtime_fraction,
+                min_delivered_j: metrics_min_hvac_delivered_j,
+            },
         )
         .map(hares_core::RunMetrics::from)
     });
-    let metrics = metrics.map_err(|err| HaresSimulationError::new_err(err.to_string()))?;
+    // An invalid guard is a caller-configuration error, the same class the
+    // `SimulationConfig` boundary raises; every other metrics error (an
+    // invalid `setpoint_deadband_c`, a non-Timestep table, a stream defect)
+    // stays the typed simulation error.
+    let metrics = metrics.map_err(|err| match err {
+        hares_output::metrics::MetricsError::InvalidCopGuards(_) => {
+            PyValueError::new_err(err.to_string())
+        }
+        _ => HaresSimulationError::new_err(err.to_string()),
+    })?;
     Ok(PyRunMetrics { inner: metrics })
 }
 
@@ -538,6 +567,21 @@ mod tests {
             opt(y.battery_round_trip_efficiency),
             "{context}: battery_round_trip_efficiency"
         );
+        assert_eq!(
+            opt(x.hvac_cooling_seasonal_eer),
+            opt(y.hvac_cooling_seasonal_eer),
+            "{context}: hvac_cooling_seasonal_eer"
+        );
+        assert_eq!(
+            opt(x.hvac_heating_runtime_fraction),
+            opt(y.hvac_heating_runtime_fraction),
+            "{context}: hvac_heating_runtime_fraction"
+        );
+        assert_eq!(
+            opt(x.hvac_cooling_runtime_fraction),
+            opt(y.hvac_cooling_runtime_fraction),
+            "{context}: hvac_cooling_runtime_fraction"
+        );
 
         assert_eq!(
             opt(a.rows_with_partial_setpoint_data_fraction),
@@ -630,6 +674,8 @@ mod tests {
                 py_catalogue.bind(py),
                 WholeSeconds(900),
                 None,
+                hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+                hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
             )
             .expect("the binding scores the same table");
             assert_run_metrics_bitwise_equal(
@@ -672,6 +718,8 @@ mod tests {
                 py_catalogue.bind(py),
                 WholeSeconds(900),
                 None,
+                hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+                hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
             ) else {
                 panic!("the contract-violating stream is refused");
             };

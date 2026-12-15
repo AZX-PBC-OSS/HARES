@@ -197,7 +197,14 @@ use serde::{Deserialize, Serialize};
 /// written and renames the partial-setpoint row counter to match its per-axis
 /// semantics. Checkpoints written by v30 builds are rejected by the version
 /// gate.
-pub const CHECKPOINT_VERSION: u32 = 31;
+///
+/// v32: the metrics accumulator counts HVAC heating and cooling active
+/// steps (finite delivered readings above the floating-point noise floor) so
+/// a resumed run reproduces the runtime fractions and guarded seasonal COP
+/// and EER of the continuous run. The two counters travel in the
+/// accumulator snapshot, changing the checkpoint schema. Checkpoints written
+/// by v31 builds are rejected by the version gate.
+pub const CHECKPOINT_VERSION: u32 = 32;
 
 /// One equipment's checkpointed state, identity-keyed.
 ///
@@ -856,6 +863,8 @@ mod tests {
                     envelope_duct_loss_j: 11.5,
                     hvac_heating_electric_j: 12.5,
                     hvac_cooling_electric_j: 13.5,
+                    hvac_heating_active_steps: 48,
+                    hvac_cooling_active_steps: 12,
                     battery_energy_in_j: 14.5,
                     battery_energy_out_j: 15.5,
                     total_row_count: 96,
@@ -956,9 +965,9 @@ mod tests {
     /// The checkpoint schema `PINNED_VERSION` reads, as the SHA-256 of
     /// [`type_schema_with`] over `DwellingCheckpoint`, its nested enums
     /// traced before the root so every variant is recorded.
-    const PINNED_VERSION: u32 = 31;
+    const PINNED_VERSION: u32 = 32;
     const PINNED_SCHEMA_SHA256: &str =
-        "650e6a646b0aac245124d102f81e5ce032998cbb8920e66ba9380b5ecbe6294b";
+        "eec57b2f546f025637268a83333997ecd66674cd74ffc4a5b5d751cac8f6e9fa";
 
     /// The checkpoint's serde schema, including the embedded
     /// `ThermalSnapshot` and every type it nests, is the one pinned for the

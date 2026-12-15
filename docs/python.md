@@ -862,6 +862,43 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-14: seasonal HVAC COP metrics gain low-load and minimum-runtime
+  guards. The metrics calculator now counts the timesteps on which each
+  HVAC side actually delivered thermal power, and `finish()` reports
+  `efficiency.hvac_heating_runtime_fraction` and
+  `efficiency.hvac_cooling_runtime_fraction` (delivered steps over total
+  rows), a guarded `efficiency.hvac_heating_cop` and
+  `efficiency.hvac_cooling_cop` (each suppressed to null when the side's
+  runtime fraction falls below the config's
+  `metrics_min_hvac_runtime_fraction` or its delivered energy falls below
+  `metrics_min_hvac_delivered_j`), and
+  `efficiency.hvac_cooling_seasonal_eer` (the guarded cooling COP times
+  3.412141633 BTU/h per W, null whenever the cooling COP is null). All
+  eleven metrics-bearing manifests are re-captured:
+  `consumer_shape_900s`, `der_pv_battery_900s`,
+  `der_pv_battery_ev_900s`, `economizer_shoulder_season`,
+  `fleet_mixed_offset`, `fleet_same_offset_300s`, `full_year_hourly`,
+  `full_year_900s_dst`, `leap_year_february_900s`,
+  `month_boundary_billing_3600s`, and `weather_wrap_900s`. Every one gains
+  the three new keys; `products`, `resolved`, `health`, and every
+  non-`efficiency.*` metrics field stay bitwise identical, with only
+  `git_head` metadata otherwise moving. Five manifests (six homes) with
+  zero delivered cooling but positive standby cooling electric draw move
+  `efficiency.hvac_cooling_cop` from `0.0` to null, each with
+  `hvac_cooling_seasonal_eer` null and `hvac_cooling_runtime_fraction`
+  0.0: `der_pv_battery_900s` (0.0375 kWh standby draw),
+  `fleet_mixed_offset` homes 1 and 2 (7.5 and 5.65 kWh; home 0 keeps its
+  previous null COP with zero draw), `leap_year_february_900s` (4.3 kWh),
+  `month_boundary_billing_3600s` (14.4 kWh), and `weather_wrap_900s`
+  (4.8 kWh). No other COP moves: every previously non-null COP has
+  delivered energy above the 1.0 kWh guard and runtime fraction at least
+  0.01 (the lowest non-null cooling fraction is 0.0465 on
+  `full_year_900s_dst`; the lowest heating fraction behind a non-null COP
+  is 0.0729 on `der_pv_battery_ev_900s`). Previously null COPs stay null,
+  including `der_pv_battery_900s` heating with zero delivered heating and
+  `fleet_mixed_offset` home 0 cooling with zero electric draw.
+  `resstock_2025_fleet` carries `metrics = []` and does not move.
+
 - 2026-12-14: the psychrometric inversions and the DX coil's apparatus
   dew point solves are exact. Dew point, wet bulb from humidity ratio,
   the coil SHR's saturated-enthalpy residual and the coil bypass

@@ -3,7 +3,7 @@
   "features": [],
   "defaults_dir": "python/hares/defaults",
   "defaults_digest": "c6d170d27f19b2b69c989d41afa7c065952082d192412e9e9ceb600482797d71",
-  "git_head": "ebd097148594af0c7f446364c8e0a57be34d0992",
+  "git_head": "6ffd45d7ff0429cf23983615b03b9bca35a31a36",
   "git_dirty": false,
   "metrics": [
     {
@@ -20,9 +20,21 @@
         "bits": "0x400365a3fdf69b24",
         "value": 2.424629196251219
       },
+      "efficiency.hvac_cooling_runtime_fraction": {
+        "bits": "0x3fd03bd9a89003be",
+        "value": 0.2536529680365297
+      },
+      "efficiency.hvac_cooling_seasonal_eer": {
+        "bits": "0x40208bde042db4c0",
+        "value": 8.273178225116112
+      },
       "efficiency.hvac_heating_cop": {
         "bits": "0x403bdab295f23c2e",
         "value": 27.854287501944945
+      },
+      "efficiency.hvac_heating_runtime_fraction": {
+        "bits": "0x3fc00a4968f8c0a5",
+        "value": 0.12531392694063928
       },
       "efficiency.water_heater_cop": {
         "bits": null,

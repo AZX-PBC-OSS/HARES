@@ -119,6 +119,9 @@ mod tests {
     #[test]
     fn input_schema_config_fields_equal_accepted_keys() {
         let config = hares_input::SimulationConfig {
+            metrics_min_hvac_runtime_fraction:
+                hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+            metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
             daylight_saving: hares_input::DaylightSavingMode::default(),
             grid: Default::default(),
             max_memory_rows: Some(2_880_000),
@@ -180,6 +183,52 @@ mod tests {
         assert!(
             toml::from_str::<hares_input::SimulationConfig>(stray).is_err(),
             "a key the schema does not list is rejected"
+        );
+    }
+
+    /// The HVAC COP guards publish the same defaults, units and inclusive
+    /// bounds that TOML parsing and validation enforce.
+    #[test]
+    fn hvac_cop_guard_fields_publish_their_validation_contract() {
+        let schema = schema();
+        let field = |name: &str| {
+            schema
+                .config_fields
+                .iter()
+                .find(|field| field.name == name)
+                .unwrap_or_else(|| panic!("the schema publishes {name}"))
+        };
+
+        let runtime = field("metrics_min_hvac_runtime_fraction");
+        assert_eq!(runtime.value_type, hares_types::ValueType::Number);
+        assert_eq!(
+            runtime.default,
+            serde_json::json!(hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION)
+        );
+        assert_eq!(runtime.unit, None, "a runtime fraction is unitless");
+        assert_eq!(
+            runtime.bounds,
+            Some(hares_types::Bounds {
+                min: Some(0.0),
+                max: Some(1.0),
+                ..Default::default()
+            })
+        );
+
+        let delivered = field("metrics_min_hvac_delivered_j");
+        assert_eq!(delivered.value_type, hares_types::ValueType::Number);
+        assert_eq!(
+            delivered.default,
+            serde_json::json!(hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J)
+        );
+        assert_eq!(delivered.unit.as_deref(), Some("J"));
+        assert_eq!(
+            delivered.bounds,
+            Some(hares_types::Bounds {
+                min: Some(0.0),
+                max: None,
+                ..Default::default()
+            })
         );
     }
 

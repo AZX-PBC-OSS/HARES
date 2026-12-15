@@ -12,7 +12,8 @@
 //! any Timestep results table, its columns resolved through the
 //! catalogue. The two feeds run the same aggregations and produce the
 //! same values: a table the run itself recorded scores the run's metrics
-//! on bits.
+//! on bits when given the run's setpoint deadband and COP guard
+//! thresholds.
 //!
 //! The table feed's exact-delta gate checks consecutive `Time` pairs
 //! only, so a table truncated at either end passes it: there is no
@@ -28,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use hares_physics::constants::{
-    COOLING_DISABLED_SETPOINT_C, HEATING_DISABLED_SETPOINT_C, HOURS_PER_YEAR,
+    BTU_PER_HR_PER_W, COOLING_DISABLED_SETPOINT_C, HEATING_DISABLED_SETPOINT_C, HOURS_PER_YEAR,
 };
 use hares_types::EndUse;
 use hares_types::Unit;
@@ -43,7 +44,10 @@ use crate::columns::{
 };
 use crate::report::{mark_validity_bit, validity_word_count};
 use crate::setpoint_band::{DEFAULT_SETPOINT_DEADBAND_C, evaluate_setpoint_band};
-use hares_input::SimulationConfig;
+use hares_input::{
+    DEFAULT_METRICS_MIN_HVAC_DELIVERED_J, DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+    SimulationConfig,
+};
 
 const TOTAL_ELECTRIC_POWER_KW: &str = "Total Electric Power (kW)";
 const TOTAL_GAS_POWER_THERMS: &str = "Total Gas Power (therms/hour)";
@@ -83,6 +87,8 @@ pub enum MetricsError {
     EmptyTable,
     #[error("setpoint_deadband_c must be finite and non-negative, got {0}")]
     InvalidSetpointDeadband(String),
+    #[error("invalid HVAC COP guard configuration: {0}")]
+    InvalidCopGuards(String),
     #[error(
         "table batches do not share one schema: batch {batch} differs from the first at column `{column}`"
     )]
@@ -205,15 +211,79 @@ pub struct EnvelopeComponentLoadsKwh {
     pub internal_mass_kwh: f64,
 }
 
+/// Seasonal HVAC COP guard thresholds: the low-load and minimum-runtime
+/// gates a seasonal COP must clear before it is reported. A run whose HVAC
+/// operated for fewer than [`Self::min_runtime_fraction`] of its steps, or
+/// delivered less than [`Self::min_delivered_j`] joules on a side, reports
+/// `None` for that side's COP rather than a standby-dominated value.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HvacCopGuards {
+    /// Minimum active-step fraction of the run's rows for a seasonal COP.
+    pub min_runtime_fraction: f64,
+    /// Minimum delivered thermal energy in joules for a seasonal COP.
+    pub min_delivered_j: f64,
+}
+
+impl Default for HvacCopGuards {
+    fn default() -> Self {
+        Self {
+            min_runtime_fraction: DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+            min_delivered_j: DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
+        }
+    }
+}
+
+impl HvacCopGuards {
+    /// Validates both thresholds fail-closed: the runtime fraction must be
+    /// finite and in `[0.0, 1.0]`, the delivered energy finite and
+    /// non-negative. A guard the calculator cannot trust is a typed
+    /// refusal, never a silently disabled gate.
+    ///
+    /// # Errors
+    ///
+    /// [`MetricsError::InvalidCopGuards`] naming the offending threshold
+    /// and its bound.
+    pub fn validate(&self) -> Result<(), MetricsError> {
+        if !self.min_runtime_fraction.is_finite()
+            || !(0.0..=1.0).contains(&self.min_runtime_fraction)
+        {
+            return Err(MetricsError::InvalidCopGuards(format!(
+                "min_runtime_fraction must be finite and in [0.0, 1.0], got {}",
+                self.min_runtime_fraction
+            )));
+        }
+        if !self.min_delivered_j.is_finite() || self.min_delivered_j < 0.0 {
+            return Err(MetricsError::InvalidCopGuards(format!(
+                "min_delivered_j must be finite and >= 0.0, got {}",
+                self.min_delivered_j
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Per-equipment efficiency metrics.
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
 pub struct EfficiencyMetrics {
     /// HVAC heating COP: total thermal output / total electrical input.
-    /// `None` if no heating occurred.
+    /// `None` if no heating occurred, or if the low-load or minimum-runtime
+    /// guard suppressed a standby-dominated season.
     pub hvac_heating_cop: Option<f64>,
     /// HVAC cooling COP: total cooling delivered / total electrical input.
-    /// `None` if no cooling occurred.
+    /// `None` if no cooling occurred, or if the low-load or minimum-runtime
+    /// guard suppressed a standby-dominated season.
     pub hvac_cooling_cop: Option<f64>,
+    /// HVAC cooling seasonal EER (BTU/Wh): the cooling COP scaled by
+    /// [`BTU_PER_HR_PER_W`]. `None` whenever `hvac_cooling_cop` is `None`.
+    pub hvac_cooling_seasonal_eer: Option<f64>,
+    /// HVAC heating runtime fraction: active heating steps / the run's rows.
+    /// `None` when the surface carries no heating plant electric or delivered
+    /// column, or the run has no rows.
+    pub hvac_heating_runtime_fraction: Option<f64>,
+    /// HVAC cooling runtime fraction: active cooling steps / the run's rows.
+    /// `None` when the surface carries no cooling plant electric or delivered
+    /// column, or the run has no rows.
+    pub hvac_cooling_runtime_fraction: Option<f64>,
     /// Water heater COP: total delivered energy / total input energy.
     /// `None` if no water heating occurred.
     pub water_heater_cop: Option<f64>,
@@ -814,6 +884,8 @@ pub struct MetricsAccumulatorsSnapshot {
     pub envelope_duct_loss_j: f64,
     pub hvac_heating_electric_j: f64,
     pub hvac_cooling_electric_j: f64,
+    pub hvac_heating_active_steps: u64,
+    pub hvac_cooling_active_steps: u64,
     pub battery_energy_in_j: f64,
     pub battery_energy_out_j: f64,
     pub total_row_count: u64,
@@ -887,8 +959,13 @@ pub struct MetricsCalculator {
     // Efficiency accumulators
     hvac_heating_electric_j: f64,
     hvac_cooling_electric_j: f64,
+    hvac_heating_active_steps: u64,
+    hvac_cooling_active_steps: u64,
     battery_energy_in_j: f64,
     battery_energy_out_j: f64,
+
+    // Seasonal COP guard thresholds, applied only at finish.
+    cop_guards: HvacCopGuards,
 
     // Row counters for partial-setpoint diagnostics
     total_row_count: u64,
@@ -976,22 +1053,33 @@ impl RowView<'_> {
 impl MetricsCalculator {
     /// Build the metrics accumulator from a resolved input plan, the run's
     /// config deciding the coverage year (the leap-year normalisation's
-    /// calendar year).
+    /// calendar year) and the seasonal COP guard thresholds.
     ///
     /// # Errors
     ///
-    /// [`MetricsError::InvalidTimeResolution`] for a zero time resolution.
+    /// [`MetricsError::InvalidTimeResolution`] for a zero time resolution,
+    /// and [`MetricsError::InvalidCopGuards`] for a guard threshold the
+    /// config carries that is not a valid bound.
     pub fn new(
         plan: MetricsInputPlan,
         time_res_secs: u32,
         config: &SimulationConfig,
     ) -> Result<Self, MetricsError> {
-        Self::for_coverage_year(plan, time_res_secs, config.start_time.year())
+        let cop_guards = HvacCopGuards {
+            min_runtime_fraction: config.metrics_min_hvac_runtime_fraction,
+            min_delivered_j: config.metrics_min_hvac_delivered_j,
+        };
+        Self::for_coverage_year_with_guards(
+            plan,
+            time_res_secs,
+            config.start_time.year(),
+            cop_guards,
+        )
     }
 
-    /// Build the accumulator with the coverage year given directly: the
-    /// table feed's constructor, the year of the table's first `Time`
-    /// value standing in for the run's start time.
+    /// Convenience constructor building the accumulator with the coverage year
+    /// given directly and [`HvacCopGuards::default()`] thresholds (delegates
+    /// to [`Self::for_coverage_year_with_guards`]).
     ///
     /// # Errors
     ///
@@ -1001,9 +1089,34 @@ impl MetricsCalculator {
         time_res_secs: u32,
         coverage_year: i32,
     ) -> Result<Self, MetricsError> {
+        Self::for_coverage_year_with_guards(
+            plan,
+            time_res_secs,
+            coverage_year,
+            HvacCopGuards::default(),
+        )
+    }
+
+    /// Build the accumulator with the coverage year and the seasonal COP
+    /// guard thresholds given directly: the table feed's constructor, with the
+    /// year of the table's first `Time` value standing in for the run's start
+    /// time.
+    ///
+    /// # Errors
+    ///
+    /// [`MetricsError::InvalidTimeResolution`] for a zero time resolution,
+    /// and [`MetricsError::InvalidCopGuards`] for a guard threshold that is
+    /// not a valid bound.
+    pub fn for_coverage_year_with_guards(
+        plan: MetricsInputPlan,
+        time_res_secs: u32,
+        coverage_year: i32,
+        cop_guards: HvacCopGuards,
+    ) -> Result<Self, MetricsError> {
         if time_res_secs == 0 {
             return Err(MetricsError::InvalidTimeResolution);
         }
+        cop_guards.validate()?;
 
         let timestep_h = f64::from(time_res_secs) / 3600.0;
         let timestep_s = f64::from(time_res_secs);
@@ -1057,8 +1170,11 @@ impl MetricsCalculator {
             has_envelope_columns,
             hvac_heating_electric_j: 0.0,
             hvac_cooling_electric_j: 0.0,
+            hvac_heating_active_steps: 0,
+            hvac_cooling_active_steps: 0,
             battery_energy_in_j: 0.0,
             battery_energy_out_j: 0.0,
+            cop_guards,
             total_row_count: 0,
             setpoint_partial_row_count: 0,
             saw_setpoint_value: false,
@@ -1125,6 +1241,8 @@ impl MetricsCalculator {
                 envelope_duct_loss_j: self.envelope_duct_loss_j,
                 hvac_heating_electric_j: self.hvac_heating_electric_j,
                 hvac_cooling_electric_j: self.hvac_cooling_electric_j,
+                hvac_heating_active_steps: self.hvac_heating_active_steps,
+                hvac_cooling_active_steps: self.hvac_cooling_active_steps,
                 battery_energy_in_j: self.battery_energy_in_j,
                 battery_energy_out_j: self.battery_energy_out_j,
                 total_row_count: self.total_row_count,
@@ -1139,7 +1257,8 @@ impl MetricsCalculator {
     /// before any state changes: the input plan matches this run's resolved
     /// producer slots and setpoint deadband, the time resolution is this run's,
     /// the rolling peak's ring is the length this resolution produces with a
-    /// position and count inside it, and both end-use maps carry exactly this
+    /// position and count inside it, every per-row step and row counter fits
+    /// the checkpoint's row count, and both end-use maps carry exactly this
     /// run's keys. Any mismatch is a typed refusal, so a caller can gate a
     /// restore on it and leave the calculator untouched.
     ///
@@ -1170,14 +1289,55 @@ impl MetricsCalculator {
                 restored.rolling_peak.buffer.len()
             )));
         }
-        // A ring position or count outside the ring is corrupted state: the
-        // restore's clamp would otherwise fold it into a plausible-looking
-        // ring, silently scoring the resumed run's peaks from a mixed ring.
-        if restored.rolling_peak.head >= ring_len || restored.rolling_peak.count > ring_len {
+        // A ring position or count outside the ring (or above the rows fed)
+        // is corrupted state: the restore's clamp would otherwise fold it
+        // into a plausible-looking ring, silently scoring the resumed run's
+        // peaks from a mixed ring.
+        if restored.rolling_peak.head >= ring_len
+            || restored.rolling_peak.count > ring_len
+            || restored.rolling_peak.count as u64 > restored.total_row_count
+        {
             return Err(MetricsError::Snapshot(format!(
                 "the checkpoint's rolling peak ring is inconsistent: head {} \
-                 and count {} do not fit {ring_len} readings",
-                restored.rolling_peak.head, restored.rolling_peak.count
+                 and count {} do not fit {ring_len} readings over {} rows",
+                restored.rolling_peak.head, restored.rolling_peak.count, restored.total_row_count
+            )));
+        }
+        // Active-step counters cannot exceed the rows that produced them:
+        // a corrupted section could otherwise report a runtime fraction
+        // above 1.0 for the resumed run.
+        if restored.hvac_heating_active_steps > restored.total_row_count
+            || restored.hvac_cooling_active_steps > restored.total_row_count
+        {
+            return Err(MetricsError::Snapshot(format!(
+                "the checkpoint's HVAC active-step counts (heating {}, cooling {}) \
+                 exceed its {} rows",
+                restored.hvac_heating_active_steps,
+                restored.hvac_cooling_active_steps,
+                restored.total_row_count
+            )));
+        }
+        // Partial-setpoint and comfort/unmet step counters are incremented at
+        // most once per row (and comfort/unmet are mutually exclusive): a
+        // corrupted section could otherwise report a partial-setpoint fraction
+        // above 1.0 or comfort/unmet hours exceeding the run's duration.
+        if restored.setpoint_partial_row_count > restored.total_row_count {
+            return Err(MetricsError::Snapshot(format!(
+                "the checkpoint's partial-setpoint row count ({}) exceeds its {} rows",
+                restored.setpoint_partial_row_count, restored.total_row_count
+            )));
+        }
+        if !restored.comfort_step_count.is_finite()
+            || !restored.unmet_step_count.is_finite()
+            || restored.comfort_step_count < 0.0
+            || restored.unmet_step_count < 0.0
+            || restored.comfort_step_count + restored.unmet_step_count
+                > restored.total_row_count as f64
+        {
+            return Err(MetricsError::Snapshot(format!(
+                "the checkpoint's setpoint step counts (comfort {}, unmet {}) \
+                 do not fit its {} rows",
+                restored.comfort_step_count, restored.unmet_step_count, restored.total_row_count
             )));
         }
         // The ordered keys of both maps must be this run's canonical keys:
@@ -1250,6 +1410,8 @@ impl MetricsCalculator {
         self.envelope_duct_loss_j = restored.envelope_duct_loss_j;
         self.hvac_heating_electric_j = restored.hvac_heating_electric_j;
         self.hvac_cooling_electric_j = restored.hvac_cooling_electric_j;
+        self.hvac_heating_active_steps = restored.hvac_heating_active_steps;
+        self.hvac_cooling_active_steps = restored.hvac_cooling_active_steps;
         self.battery_energy_in_j = restored.battery_energy_in_j;
         self.battery_energy_out_j = restored.battery_energy_out_j;
         self.total_row_count = restored.total_row_count;
@@ -1484,15 +1646,23 @@ impl MetricsCalculator {
         }
 
         // HVAC thermal delivered accumulation for COP and envelope loads.
+        // A finite reading above the noise floor is an active step for that
+        // side; null and non-finite cells neither accumulate nor count.
         if let Some(slot) = self.plan.hvac_heating_delivered_w_slot
             && let Some(v) = values.finite(slot)
         {
             self.envelope_hvac_heating_j += v * self.timestep_s;
+            if v > EPSILON {
+                self.hvac_heating_active_steps += 1;
+            }
         }
         if let Some(slot) = self.plan.hvac_cooling_delivered_w_slot
             && let Some(v) = values.finite(slot)
         {
             self.envelope_hvac_cooling_j += v * self.timestep_s;
+            if v.abs() > EPSILON {
+                self.hvac_cooling_active_steps += 1;
+            }
         }
 
         // HVAC electric power accumulation for COP.
@@ -1741,6 +1911,39 @@ impl MetricsCalculator {
             );
         }
 
+        // Seasonal efficiency: runtime fractions report how much of the run
+        // each HVAC side was active, and the guarded COP is reported only
+        // when the side operated and clears both guard thresholds. A
+        // standby-dominated season reports `None`, never a misleading zero
+        // or sub-1.0 value.
+        let hvac_heating_runtime_fraction = hvac_runtime_fraction(
+            self.plan.hvac_heating_delivered_w_slot,
+            self.plan.hvac_heating_kw_slot,
+            self.hvac_heating_active_steps,
+            self.total_row_count,
+        );
+        let hvac_cooling_runtime_fraction = hvac_runtime_fraction(
+            self.plan.hvac_cooling_delivered_w_slot,
+            self.plan.hvac_cooling_kw_slot,
+            self.hvac_cooling_active_steps,
+            self.total_row_count,
+        );
+        let hvac_heating_cop = guarded_cop(
+            hvac_heating_runtime_fraction,
+            self.hvac_heating_active_steps,
+            self.envelope_hvac_heating_j.max(0.0),
+            self.hvac_heating_electric_j,
+            self.cop_guards,
+        );
+        let hvac_cooling_cop = guarded_cop(
+            hvac_cooling_runtime_fraction,
+            self.hvac_cooling_active_steps,
+            self.envelope_hvac_cooling_j.abs(),
+            self.hvac_cooling_electric_j,
+            self.cop_guards,
+        );
+        let hvac_cooling_seasonal_eer = hvac_cooling_cop.map(|cop| cop * BTU_PER_HR_PER_W);
+
         Ok(FullSimulationMetrics {
             metrics: SimulationMetrics {
                 total_energy_kwh: TotalEnergyKwh {
@@ -1809,28 +2012,11 @@ impl MetricsCalculator {
                     None
                 },
                 efficiency: EfficiencyMetrics {
-                    // COP = delivered thermal / electric input. The delivered
-                    // columns ("HVAC * Delivered (W)") only exist at high
-                    // output verbosity; when absent the thermal numerator is
-                    // unknown (not zero), so COP must be None — reporting
-                    // 0.0 would misstate a working heat pump's efficiency.
-                    hvac_heating_cop: if self.plan.hvac_heating_delivered_w_slot.is_some()
-                        && self.hvac_heating_electric_j > EPSILON
-                    {
-                        // Thermal output from envelope gains; electric input from telemetry column.
-                        let thermal = self.envelope_hvac_heating_j.max(0.0);
-                        Some(thermal / self.hvac_heating_electric_j)
-                    } else {
-                        None
-                    },
-                    hvac_cooling_cop: if self.plan.hvac_cooling_delivered_w_slot.is_some()
-                        && self.hvac_cooling_electric_j > EPSILON
-                    {
-                        let thermal = self.envelope_hvac_cooling_j.abs();
-                        Some(thermal / self.hvac_cooling_electric_j)
-                    } else {
-                        None
-                    },
+                    hvac_heating_cop,
+                    hvac_cooling_cop,
+                    hvac_cooling_seasonal_eer,
+                    hvac_heating_runtime_fraction,
+                    hvac_cooling_runtime_fraction,
                     water_heater_cop: None, // requires WH-specific telemetry columns
                     battery_round_trip_efficiency: if self.battery_energy_in_j > EPSILON {
                         Some(self.battery_energy_out_j / self.battery_energy_in_j)
@@ -1874,6 +2060,43 @@ impl MetricsCalculator {
     }
 }
 
+/// One HVAC side's runtime fraction: active steps over the run's rows,
+/// present only when the producer surface carries both the delivered and
+/// the end-use electric column and the run has rows. A side with no plant
+/// (`kw_slot` absent), a table without the delivered column, and a
+/// zero-row run all report `None` rather than a zero that hides the
+/// absence.
+fn hvac_runtime_fraction(
+    delivered_w_slot: Option<usize>,
+    kw_slot: Option<usize>,
+    active_steps: u64,
+    total_row_count: u64,
+) -> Option<f64> {
+    (delivered_w_slot.is_some() && kw_slot.is_some() && total_row_count > 0)
+        .then_some(active_steps as f64 / total_row_count as f64)
+}
+
+/// One HVAC side's guarded seasonal COP: `Some(delivered / electric)` only
+/// when the side operated (`active_steps > 0` with a non-noise delivered
+/// energy) and both the runtime-fraction and delivered-energy thresholds
+/// pass. Any other case is `None`, never a standby-dominated value.
+fn guarded_cop(
+    runtime_fraction: Option<f64>,
+    active_steps: u64,
+    delivered_j: f64,
+    electric_j: f64,
+    guards: HvacCopGuards,
+) -> Option<f64> {
+    let runtime_fraction = runtime_fraction?;
+    if active_steps == 0 || delivered_j <= EPSILON || electric_j <= EPSILON {
+        return None;
+    }
+    if runtime_fraction < guards.min_runtime_fraction || delivered_j < guards.min_delivered_j {
+        return None;
+    }
+    Some(delivered_j / electric_j)
+}
+
 /// Renders naive local wall-clock milliseconds as the wall clock they
 /// carry: the reading the `Time` column's values name in errors.
 fn naive_local_clock(local_ms: i64) -> String {
@@ -1902,7 +2125,9 @@ fn naive_local_clock(local_ms: i64) -> String {
 /// variable absent from the table leaves the metric it feeds `None`, by
 /// the same rule as in-run (the total electric power column is required).
 /// A table the run itself recorded therefore scores the run's metrics on
-/// bits.
+/// bits. The seasonal COP guard thresholds default to
+/// [`HvacCopGuards::default`]; a caller overriding them uses
+/// [`metrics_from_table_with_guards`].
 ///
 /// # Errors
 ///
@@ -1924,6 +2149,32 @@ pub fn metrics_from_table(
     time_res: Duration,
     setpoint_deadband_c: Option<f64>,
 ) -> Result<FullSimulationMetrics, MetricsError> {
+    metrics_from_table_with_guards(
+        table,
+        catalogue,
+        time_res,
+        setpoint_deadband_c,
+        HvacCopGuards::default(),
+    )
+}
+
+/// [`metrics_from_table`] with the seasonal COP guard thresholds given
+/// directly, so a caller can score a table against custom low-load and
+/// minimum-runtime gates. The guards are validated before any batch is
+/// scanned.
+///
+/// # Errors
+///
+/// [`MetricsError::InvalidCopGuards`] for a guard threshold that is not a
+/// valid bound, and the errors [`metrics_from_table`] documents.
+pub fn metrics_from_table_with_guards(
+    table: &[RecordBatch],
+    catalogue: &Catalogue,
+    time_res: Duration,
+    setpoint_deadband_c: Option<f64>,
+    cop_guards: HvacCopGuards,
+) -> Result<FullSimulationMetrics, MetricsError> {
+    cop_guards.validate()?;
     // The step resolution: a whole number of positive seconds, the rule
     // the config's own validation runs.
     let time_res_ms = time_res.num_milliseconds();
@@ -2072,7 +2323,12 @@ pub fn metrics_from_table(
         setpoint_deadband_c,
         catalogue.equipment_end_uses(),
     )?;
-    let mut calculator = MetricsCalculator::for_coverage_year(plan, time_res_secs, coverage_year)?;
+    let mut calculator = MetricsCalculator::for_coverage_year_with_guards(
+        plan,
+        time_res_secs,
+        coverage_year,
+        cop_guards,
+    )?;
 
     // Every row, in table order, through the accumulator the run feeds
     // per step: the same aggregation, the same values. The validity buffer
@@ -2361,6 +2617,9 @@ mod tests {
 
     fn test_config(deadband: Option<f64>) -> SimulationConfig {
         SimulationConfig {
+            metrics_min_hvac_runtime_fraction:
+                hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+            metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
             daylight_saving: hares_input::DaylightSavingMode::default(),
             grid: Default::default(),
             max_memory_rows: None,
@@ -2399,6 +2658,9 @@ mod tests {
             HOURS_PER_YEAR as i64
         };
         SimulationConfig {
+            metrics_min_hvac_runtime_fraction:
+                hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+            metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
             daylight_saving: hares_input::DaylightSavingMode::default(),
             grid: Default::default(),
             max_memory_rows: None,
@@ -2426,6 +2688,19 @@ mod tests {
             warmup: hares_input::Warmup::default(),
             strict_envelope_lut: false,
         }
+    }
+
+    /// The base test config with the seasonal COP guard thresholds given
+    /// directly: the fields `MetricsCalculator::new` reads into
+    /// `HvacCopGuards`.
+    fn test_config_with_guards(
+        min_runtime_fraction: f64,
+        min_delivered_j: f64,
+    ) -> SimulationConfig {
+        let mut config = test_config(None);
+        config.metrics_min_hvac_runtime_fraction = min_runtime_fraction;
+        config.metrics_min_hvac_delivered_j = min_delivered_j;
+        config
     }
 
     fn build_batch(columns: Vec<(&str, Vec<f64>)>) -> RecordBatch {
@@ -3030,20 +3305,429 @@ mod tests {
     }
 
     #[test]
-    fn cop_none_when_no_electric_draw() {
-        let schema = schema_from_columns(&[TOTAL_ELECTRIC_POWER_KW, "HVAC Heating Delivered (W)"]);
-        let mut calc = calc_for(&schema, 3600, &test_config(None));
+    fn active_delivery_without_electric_draw_reports_runtime_but_no_cop() {
+        let schema = schema_from_columns(&[
+            TOTAL_ELECTRIC_POWER_KW,
+            "HVAC Heating End Use Electric Power (kW)",
+            "HVAC Heating Delivered (W)",
+        ]);
+        let mut calc = calc_for(&schema, 3600, &test_config_with_guards(0.0, 0.0));
         accumulate(
             &mut calc,
             &build_batch(vec![
                 (TOTAL_ELECTRIC_POWER_KW, vec![0.0]),
+                ("HVAC Heating End Use Electric Power (kW)", vec![0.0]),
                 ("HVAC Heating Delivered (W)", vec![5000.0]),
             ]),
         )
         .unwrap();
         let metrics = calc.finish().unwrap();
+        let eff = &metrics.metrics.efficiency;
 
-        assert!(metrics.metrics.efficiency.hvac_heating_cop.is_none());
+        assert_eq!(eff.hvac_heating_runtime_fraction, Some(1.0));
+        assert!(eff.hvac_heating_cop.is_none());
+    }
+
+    /// Standby draw (positive electric, zero delivered thermal) reports a
+    /// zero runtime fraction and no COP or EER, even with both guard
+    /// thresholds disabled: zero activity can never produce a COP.
+    #[test]
+    fn standby_only_draw_reports_zero_runtime_and_no_cop() {
+        let schema = schema_from_columns(&[
+            TOTAL_ELECTRIC_POWER_KW,
+            "HVAC Heating End Use Electric Power (kW)",
+            "HVAC Heating Delivered (W)",
+            "HVAC Cooling End Use Electric Power (kW)",
+            "HVAC Cooling Delivered (W)",
+        ]);
+        let mut calc = calc_for(&schema, 3600, &test_config_with_guards(0.0, 0.0));
+        accumulate(
+            &mut calc,
+            &build_batch(vec![
+                (TOTAL_ELECTRIC_POWER_KW, vec![0.5, 0.6]),
+                ("HVAC Heating End Use Electric Power (kW)", vec![0.1, 0.1]),
+                ("HVAC Heating Delivered (W)", vec![0.0, 0.0]),
+                ("HVAC Cooling End Use Electric Power (kW)", vec![0.2, 0.3]),
+                ("HVAC Cooling Delivered (W)", vec![0.0, 0.0]),
+            ]),
+        )
+        .unwrap();
+        let metrics = calc.finish().unwrap();
+        let eff = &metrics.metrics.efficiency;
+        assert_eq!(eff.hvac_heating_runtime_fraction, Some(0.0));
+        assert_eq!(eff.hvac_heating_cop, None);
+        assert_eq!(eff.hvac_cooling_runtime_fraction, Some(0.0));
+        assert_eq!(eff.hvac_cooling_cop, None);
+        assert_eq!(eff.hvac_cooling_seasonal_eer, None);
+    }
+
+    /// Sub-nanowatt dust and null or non-finite delivered cells are not
+    /// active steps: the runtime fraction stays zero and the COP stays
+    /// `None`, so floating-point cancellation noise cannot fabricate a
+    /// season.
+    #[test]
+    fn sub_nanowatt_dust_and_null_delivered_cells_are_not_active_steps() {
+        let schema = schema_from_columns(&[
+            TOTAL_ELECTRIC_POWER_KW,
+            "HVAC Heating End Use Electric Power (kW)",
+            "HVAC Heating Delivered (W)",
+            "HVAC Cooling End Use Electric Power (kW)",
+            "HVAC Cooling Delivered (W)",
+        ]);
+        let mut calc = calc_for(&schema, 3600, &test_config_with_guards(0.0, 0.0));
+        accumulate_row_opt(
+            &mut calc,
+            &[Some(0.5), Some(0.1), Some(1e-12), Some(0.2), Some(1e-12)],
+        )
+        .unwrap();
+        accumulate_row_opt(&mut calc, &[Some(0.5), Some(0.1), None, Some(0.2), None]).unwrap();
+        accumulate_row_opt(
+            &mut calc,
+            &[
+                Some(0.5),
+                Some(0.1),
+                Some(f64::NAN),
+                Some(0.2),
+                Some(f64::NAN),
+            ],
+        )
+        .unwrap();
+        let metrics = calc.finish().unwrap();
+        let eff = &metrics.metrics.efficiency;
+        assert_eq!(eff.hvac_heating_runtime_fraction, Some(0.0));
+        assert_eq!(eff.hvac_heating_cop, None);
+        assert_eq!(eff.hvac_cooling_runtime_fraction, Some(0.0));
+        assert_eq!(eff.hvac_cooling_cop, None);
+        assert_eq!(eff.hvac_cooling_seasonal_eer, None);
+    }
+
+    /// A season with enough delivered energy but too small a runtime
+    /// fraction is suppressed, and the exact fraction is still reported so
+    /// a consumer can see why.
+    #[test]
+    fn cop_suppressed_below_runtime_fraction_with_delivered_energy() {
+        let schema = schema_from_columns(&[
+            TOTAL_ELECTRIC_POWER_KW,
+            "HVAC Cooling End Use Electric Power (kW)",
+            "HVAC Cooling Delivered (W)",
+        ]);
+        let mut calc = calc_for(&schema, 3600, &test_config(None));
+        // 200 rows, one active: runtime 0.005 < 0.01, but 10000 W over one
+        // hour is 3.6e7 J, above the 3.6e6 J delivered guard.
+        let mut total = vec![0.5; 200];
+        let mut kw = vec![0.0; 200];
+        let mut delivered = vec![0.0; 200];
+        total[0] = 2.0;
+        kw[0] = 2.0;
+        delivered[0] = 10_000.0;
+        accumulate(
+            &mut calc,
+            &build_batch(vec![
+                (TOTAL_ELECTRIC_POWER_KW, total),
+                ("HVAC Cooling End Use Electric Power (kW)", kw),
+                ("HVAC Cooling Delivered (W)", delivered),
+            ]),
+        )
+        .unwrap();
+        let metrics = calc.finish().unwrap();
+        let eff = &metrics.metrics.efficiency;
+        assert_eq!(eff.hvac_cooling_runtime_fraction, Some(1.0 / 200.0));
+        assert_eq!(eff.hvac_cooling_cop, None);
+        assert_eq!(eff.hvac_cooling_seasonal_eer, None);
+    }
+
+    /// A season with full runtime but too little delivered energy is
+    /// suppressed, and the exact fraction is still reported.
+    #[test]
+    fn cop_suppressed_below_delivered_energy_with_full_runtime() {
+        let schema = schema_from_columns(&[
+            TOTAL_ELECTRIC_POWER_KW,
+            "HVAC Cooling End Use Electric Power (kW)",
+            "HVAC Cooling Delivered (W)",
+        ]);
+        let mut calc = calc_for(&schema, 3600, &test_config(None));
+        // 4 rows all active: runtime 1.0, but 100 W over one hour is
+        // 3.6e5 J per row (1.44e6 J total), below the 3.6e6 J delivered guard.
+        accumulate(
+            &mut calc,
+            &build_batch(vec![
+                (TOTAL_ELECTRIC_POWER_KW, vec![0.5; 4]),
+                ("HVAC Cooling End Use Electric Power (kW)", vec![10.0; 4]),
+                ("HVAC Cooling Delivered (W)", vec![100.0; 4]),
+            ]),
+        )
+        .unwrap();
+        let metrics = calc.finish().unwrap();
+        let eff = &metrics.metrics.efficiency;
+        assert_eq!(eff.hvac_cooling_runtime_fraction, Some(1.0));
+        assert_eq!(eff.hvac_cooling_cop, None);
+        assert_eq!(eff.hvac_cooling_seasonal_eer, None);
+    }
+
+    /// A season above both guards reports the runtime fraction, the
+    /// thermal-over-electric COP, and the seasonal EER scaled by
+    /// `BTU_PER_HR_PER_W`.
+    #[test]
+    fn cop_and_seasonal_eer_reported_above_both_guards() {
+        let schema = schema_from_columns(&[
+            TOTAL_ELECTRIC_POWER_KW,
+            "HVAC Cooling End Use Electric Power (kW)",
+            "HVAC Cooling Delivered (W)",
+        ]);
+        let mut calc = calc_for(&schema, 3600, &test_config(None));
+        accumulate(
+            &mut calc,
+            &build_batch(vec![
+                (TOTAL_ELECTRIC_POWER_KW, vec![2.0; 4]),
+                ("HVAC Cooling End Use Electric Power (kW)", vec![2.0; 4]),
+                ("HVAC Cooling Delivered (W)", vec![-10_000.0; 4]),
+            ]),
+        )
+        .unwrap();
+        let metrics = calc.finish().unwrap();
+        let eff = &metrics.metrics.efficiency;
+        assert_eq!(eff.hvac_cooling_runtime_fraction, Some(1.0));
+        let cop = eff.hvac_cooling_cop.expect("cooling COP is reported");
+        assert!(
+            (cop - 5.0).abs() < 1e-12,
+            "cooling COP should be 5.0, got {cop}"
+        );
+        let eer = eff
+            .hvac_cooling_seasonal_eer
+            .expect("seasonal EER is reported");
+        assert!(
+            (eer - 5.0 * BTU_PER_HR_PER_W).abs() < 1e-9,
+            "seasonal EER should be 5.0 BTU/Wh, got {eer}"
+        );
+        assert_eq!(eff.hvac_heating_cop, None);
+        assert_eq!(eff.hvac_heating_runtime_fraction, None);
+    }
+
+    /// Disabled thresholds unlock a COP for a low-load active season the
+    /// default guards suppress; the exact runtime fraction is reported on
+    /// both sides.
+    #[test]
+    fn custom_guard_thresholds_unlock_low_load_active_cop() {
+        let schema = schema_from_columns(&[
+            TOTAL_ELECTRIC_POWER_KW,
+            "HVAC Cooling End Use Electric Power (kW)",
+            "HVAC Cooling Delivered (W)",
+        ]);
+        let build_rows = || {
+            let mut total = vec![0.5; 200];
+            let mut kw = vec![0.0; 200];
+            let mut delivered = vec![0.0; 200];
+            total[0] = 0.5;
+            kw[0] = 0.01;
+            delivered[0] = 100.0;
+            build_batch(vec![
+                (TOTAL_ELECTRIC_POWER_KW, total),
+                ("HVAC Cooling End Use Electric Power (kW)", kw),
+                ("HVAC Cooling Delivered (W)", delivered),
+            ])
+        };
+
+        let mut disabled = calc_for(&schema, 3600, &test_config_with_guards(0.0, 0.0));
+        accumulate(&mut disabled, &build_rows()).unwrap();
+        let disabled_eff = disabled.finish().unwrap().metrics.efficiency;
+        assert_eq!(
+            disabled_eff.hvac_cooling_runtime_fraction,
+            Some(1.0 / 200.0)
+        );
+        assert_eq!(disabled_eff.hvac_cooling_cop, Some(10.0));
+
+        // Both thresholds are inclusive: this season sits exactly on the
+        // custom runtime and delivered-energy bounds.
+        let mut at_thresholds = calc_for(
+            &schema,
+            3600,
+            &test_config_with_guards(1.0 / 200.0, 100.0 * 3600.0),
+        );
+        accumulate(&mut at_thresholds, &build_rows()).unwrap();
+        let at_thresholds_eff = at_thresholds.finish().unwrap().metrics.efficiency;
+        assert_eq!(
+            at_thresholds_eff.hvac_cooling_runtime_fraction,
+            Some(1.0 / 200.0)
+        );
+        assert_eq!(at_thresholds_eff.hvac_cooling_cop, Some(10.0));
+
+        let mut default = calc_for(&schema, 3600, &test_config(None));
+        accumulate(&mut default, &build_rows()).unwrap();
+        let default_eff = default.finish().unwrap().metrics.efficiency;
+        assert_eq!(default_eff.hvac_cooling_runtime_fraction, Some(1.0 / 200.0));
+        assert_eq!(default_eff.hvac_cooling_cop, None);
+    }
+
+    /// A surface without the delivered column or without the HVAC end-use
+    /// electric column has no runtime fraction and no COP: the metric
+    /// reports its own absence, not a zero.
+    #[test]
+    fn runtime_fraction_none_without_delivered_or_electric_column() {
+        let no_delivered = schema_from_columns(&[
+            TOTAL_ELECTRIC_POWER_KW,
+            "HVAC Cooling End Use Electric Power (kW)",
+        ]);
+        let mut calc = calc_for(&no_delivered, 3600, &test_config(None));
+        accumulate(
+            &mut calc,
+            &build_batch(vec![
+                (TOTAL_ELECTRIC_POWER_KW, vec![2.0]),
+                ("HVAC Cooling End Use Electric Power (kW)", vec![2.0]),
+            ]),
+        )
+        .unwrap();
+        let eff = calc.finish().unwrap().metrics.efficiency;
+        assert_eq!(eff.hvac_cooling_runtime_fraction, None);
+        assert_eq!(eff.hvac_cooling_cop, None);
+
+        let no_plant =
+            schema_from_columns(&[TOTAL_ELECTRIC_POWER_KW, "HVAC Cooling Delivered (W)"]);
+        let mut calc = calc_for(&no_plant, 3600, &test_config(None));
+        accumulate(
+            &mut calc,
+            &build_batch(vec![
+                (TOTAL_ELECTRIC_POWER_KW, vec![2.0]),
+                ("HVAC Cooling Delivered (W)", vec![-10_000.0]),
+            ]),
+        )
+        .unwrap();
+        let eff = calc.finish().unwrap().metrics.efficiency;
+        assert_eq!(eff.hvac_cooling_runtime_fraction, None);
+        assert_eq!(eff.hvac_cooling_cop, None);
+    }
+
+    /// A zero-row run reports no runtime fraction and no COP for either
+    /// side.
+    #[test]
+    fn zero_row_run_reports_no_runtime_or_cop() {
+        let schema = schema_from_columns(&[
+            TOTAL_ELECTRIC_POWER_KW,
+            "HVAC Heating End Use Electric Power (kW)",
+            "HVAC Heating Delivered (W)",
+            "HVAC Cooling End Use Electric Power (kW)",
+            "HVAC Cooling Delivered (W)",
+        ]);
+        let calc = calc_for(&schema, 3600, &test_config(None));
+        let metrics = calc.finish().unwrap();
+        let eff = &metrics.metrics.efficiency;
+        assert_eq!(eff.hvac_heating_runtime_fraction, None);
+        assert_eq!(eff.hvac_heating_cop, None);
+        assert_eq!(eff.hvac_cooling_runtime_fraction, None);
+        assert_eq!(eff.hvac_cooling_cop, None);
+        assert_eq!(eff.hvac_cooling_seasonal_eer, None);
+    }
+
+    /// A checkpoint written mid-run restores the active-step counters, so
+    /// the resumed calculator finishes to runtime fractions, COP, and EER
+    /// bitwise equal to the continuous run's.
+    #[test]
+    fn metrics_snapshot_restores_active_steps_and_seasonal_efficiency_bitwise() {
+        let schema = schema_from_columns(&[
+            TOTAL_ELECTRIC_POWER_KW,
+            "HVAC Heating End Use Electric Power (kW)",
+            "HVAC Heating Delivered (W)",
+            "HVAC Cooling End Use Electric Power (kW)",
+            "HVAC Cooling Delivered (W)",
+        ]);
+        let config = test_config(None);
+        let mut continuous = calc_for(&schema, 900, &config);
+        let mut interrupted = calc_for(&schema, 900, &config);
+
+        let pre = build_batch(vec![
+            (TOTAL_ELECTRIC_POWER_KW, vec![2.0; 5]),
+            (
+                "HVAC Heating End Use Electric Power (kW)",
+                vec![2.0, 2.0, 2.0, 0.0, 0.0],
+            ),
+            (
+                "HVAC Heating Delivered (W)",
+                vec![10_000.0, 10_000.0, 10_000.0, 0.0, 0.0],
+            ),
+            (
+                "HVAC Cooling End Use Electric Power (kW)",
+                vec![0.0, 0.0, 0.0, 2.0, 2.0],
+            ),
+            (
+                "HVAC Cooling Delivered (W)",
+                vec![0.0, 0.0, 0.0, -8_000.0, -8_000.0],
+            ),
+        ]);
+        accumulate(&mut continuous, &pre).unwrap();
+
+        let snapshot = continuous.snapshot();
+        assert_eq!(snapshot.accumulators.hvac_heating_active_steps, 3);
+        assert_eq!(snapshot.accumulators.hvac_cooling_active_steps, 2);
+        let json = serde_json::to_string(&snapshot).expect("serialize the snapshot");
+        let decoded: MetricsSnapshot = serde_json::from_str(&json).expect("decode the snapshot");
+        interrupted
+            .apply_snapshot(&decoded)
+            .expect("the snapshot applies");
+
+        let post = build_batch(vec![
+            (TOTAL_ELECTRIC_POWER_KW, vec![2.0; 4]),
+            (
+                "HVAC Heating End Use Electric Power (kW)",
+                vec![2.0, 0.0, 0.0, 0.0],
+            ),
+            ("HVAC Heating Delivered (W)", vec![10_000.0, 0.0, 0.0, 0.0]),
+            (
+                "HVAC Cooling End Use Electric Power (kW)",
+                vec![0.0, 2.0, 2.0, 2.0],
+            ),
+            (
+                "HVAC Cooling Delivered (W)",
+                vec![0.0, -8_000.0, -8_000.0, -8_000.0],
+            ),
+        ]);
+        accumulate(&mut continuous, &post).unwrap();
+        accumulate(&mut interrupted, &post).unwrap();
+
+        let a = continuous.finish().expect("finish");
+        let b = interrupted.finish().expect("finish");
+        let eff = &a.metrics.efficiency;
+        assert!(eff.hvac_heating_cop.is_some());
+        assert!(eff.hvac_cooling_cop.is_some());
+        assert!(eff.hvac_cooling_seasonal_eer.is_some());
+        assert_eq!(
+            serde_json::to_string(&a).expect("encode"),
+            serde_json::to_string(&b).expect("encode"),
+            "the resumed accumulator's seasonal efficiency is bitwise the continuous run's"
+        );
+    }
+
+    /// A checkpoint whose active-step count exceeds its row count is
+    /// refused before any state changes, so a resumed run cannot report a
+    /// runtime fraction above 1.0.
+    #[test]
+    fn metrics_snapshot_rejects_out_of_range_active_steps_atomically() {
+        let schema = schema_from_columns(&[
+            TOTAL_ELECTRIC_POWER_KW,
+            "HVAC Heating End Use Electric Power (kW)",
+            "HVAC Heating Delivered (W)",
+        ]);
+        let config = test_config(None);
+        let mut source = calc_for(&schema, 900, &config);
+        accumulate(
+            &mut source,
+            &build_batch(vec![
+                (TOTAL_ELECTRIC_POWER_KW, vec![2.0, 2.0]),
+                ("HVAC Heating End Use Electric Power (kW)", vec![2.0, 0.0]),
+                ("HVAC Heating Delivered (W)", vec![10_000.0, 0.0]),
+            ]),
+        )
+        .unwrap();
+        let snapshot = source.snapshot();
+        let too_many = snapshot.accumulators.total_row_count + 1;
+        for corrupt_cooling in [false, true] {
+            let mut bad = snapshot.clone();
+            let active_steps = if corrupt_cooling {
+                &mut bad.accumulators.hvac_cooling_active_steps
+            } else {
+                &mut bad.accumulators.hvac_heating_active_steps
+            };
+            *active_steps = too_many;
+            assert_snapshot_refused(&mut source, &bad, "active-step counts");
+        }
     }
 
     #[test]
@@ -4963,8 +5647,8 @@ mod tests {
         assert_snapshot_refused(&mut source, &mismatched_peak, "peak by end use");
     }
 
-    /// A ring position or count outside the ring is refused atomically
-    /// rather than silently clamped into a plausible ring.
+    /// A ring position or count outside the ring (or above the rows fed) is
+    /// refused atomically rather than silently clamped into a plausible ring.
     #[test]
     fn validate_snapshot_rejects_an_inconsistent_ring_position() {
         let schema = schema_from_columns(&[TOTAL_ELECTRIC_POWER_KW]);
@@ -4985,5 +5669,56 @@ mod tests {
         let mut bad_count = snapshot.clone();
         bad_count.accumulators.rolling_peak.count = ring_len + 1;
         assert_snapshot_refused(&mut source, &bad_count, "inconsistent");
+
+        let mut count_exceeds_rows = snapshot.clone();
+        count_exceeds_rows.accumulators.rolling_peak.count = 2;
+        assert!(count_exceeds_rows.accumulators.rolling_peak.count <= ring_len);
+        assert_snapshot_refused(&mut source, &count_exceeds_rows, "inconsistent");
+    }
+
+    /// Per-row and per-step counters cannot exceed the checkpoint's row count
+    /// (nor be negative or non-finite); any corrupted counter is refused
+    /// atomically without mutating live calculator state.
+    #[test]
+    fn validate_snapshot_rejects_out_of_range_row_and_step_counters_atomically() {
+        let schema = schema_from_columns(&[
+            TOTAL_ELECTRIC_POWER_KW,
+            INDOOR_TEMPERATURE_C,
+            SCHEDULED_HEATING_SETPOINT_COL,
+        ]);
+        let config = test_config(None);
+        let mut source = calc_for(&schema, 3600, &config);
+        accumulate_row_opt(&mut source, &[Some(1.0), Some(21.5), Some(21.0)]).unwrap();
+        accumulate_row_opt(&mut source, &[Some(1.0), Some(21.5), Some(f64::NAN)]).unwrap();
+        let snapshot = source.snapshot();
+        assert_eq!(snapshot.accumulators.total_row_count, 2);
+
+        let mut bad_partial = snapshot.clone();
+        bad_partial.accumulators.setpoint_partial_row_count =
+            snapshot.accumulators.total_row_count + 1;
+        assert_snapshot_refused(&mut source, &bad_partial, "partial-setpoint");
+
+        let mut bad_comfort = snapshot.clone();
+        bad_comfort.accumulators.comfort_step_count =
+            (snapshot.accumulators.total_row_count + 1) as f64;
+        assert_snapshot_refused(&mut source, &bad_comfort, "setpoint step counts");
+
+        let mut bad_unmet = snapshot.clone();
+        bad_unmet.accumulators.unmet_step_count =
+            (snapshot.accumulators.total_row_count + 1) as f64;
+        assert_snapshot_refused(&mut source, &bad_unmet, "setpoint step counts");
+
+        let mut bad_combined = snapshot.clone();
+        bad_combined.accumulators.comfort_step_count = 2.0;
+        bad_combined.accumulators.unmet_step_count = 1.0;
+        assert_snapshot_refused(&mut source, &bad_combined, "setpoint step counts");
+
+        let mut neg_comfort = snapshot.clone();
+        neg_comfort.accumulators.comfort_step_count = -1.0;
+        assert_snapshot_refused(&mut source, &neg_comfort, "setpoint step counts");
+
+        let mut nan_unmet = snapshot.clone();
+        nan_unmet.accumulators.unmet_step_count = f64::NAN;
+        assert_snapshot_refused(&mut source, &nan_unmet, "setpoint step counts");
     }
 }

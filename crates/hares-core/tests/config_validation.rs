@@ -10,6 +10,8 @@ use hares_core::{Dwelling, DwellingConfig, SimulationConfig};
 
 fn sim_config(duration_secs: i64, time_res_secs: i64) -> SimulationConfig {
     SimulationConfig {
+        metrics_min_hvac_runtime_fraction: hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+        metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
         daylight_saving: hares_input::DaylightSavingMode::default(),
         grid: Default::default(),
         max_memory_rows: None,
@@ -166,6 +168,26 @@ fn validate_fires_for_rust_built_blueprint_per_check_class() {
         "negative deadband",
         config,
         "\nstart_time = \"2018-01-01T00:00:00Z\"\nduration = 3600\ntime_res = 60\nsetpoint_deadband_c = -1.0\n"
+            .into(),
+    );
+
+    // The runtime-fraction guard must be finite and in [0.0, 1.0].
+    let mut config = sim_config(3600, 60);
+    config.metrics_min_hvac_runtime_fraction = 1.01;
+    assert_fails_like_from_toml(
+        "runtime fraction above one",
+        config,
+        "\nstart_time = \"2018-01-01T00:00:00Z\"\nduration = 3600\ntime_res = 60\nmetrics_min_hvac_runtime_fraction = 1.01\n"
+            .into(),
+    );
+
+    // The delivered-energy guard must be finite and non-negative.
+    let mut config = sim_config(3600, 60);
+    config.metrics_min_hvac_delivered_j = -1.0;
+    assert_fails_like_from_toml(
+        "negative delivered energy",
+        config,
+        "\nstart_time = \"2018-01-01T00:00:00Z\"\nduration = 3600\ntime_res = 60\nmetrics_min_hvac_delivered_j = -1.0\n"
             .into(),
     );
 

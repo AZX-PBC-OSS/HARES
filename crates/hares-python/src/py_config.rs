@@ -511,6 +511,8 @@ impl PySimulationConfig {
         output_chunk_size = hares_input::DEFAULT_OUTPUT_CHUNK_SIZE,
         max_memory_rows = None,
         setpoint_deadband_c = None,
+        metrics_min_hvac_runtime_fraction = hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+        metrics_min_hvac_delivered_j = hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
         master_seed = 0,
         scenario_seed = None,
         schedule_diversity = "on",
@@ -538,6 +540,8 @@ impl PySimulationConfig {
         output_chunk_size: usize,
         max_memory_rows: Option<usize>,
         setpoint_deadband_c: Option<f64>,
+        metrics_min_hvac_runtime_fraction: f64,
+        metrics_min_hvac_delivered_j: f64,
         master_seed: u64,
         scenario_seed: Option<u64>,
         schedule_diversity: &str,
@@ -614,6 +618,8 @@ impl PySimulationConfig {
         };
 
         let inner = SimulationConfig {
+            metrics_min_hvac_runtime_fraction,
+            metrics_min_hvac_delivered_j,
             start_time: start,
             duration: Duration::try_seconds(duration.0).ok_or_else(|| {
                 PyValueError::new_err(format!(
@@ -796,6 +802,32 @@ impl PySimulationConfig {
     #[setter]
     pub fn set_setpoint_deadband_c(&mut self, value: Option<f64>) -> PyResult<()> {
         self.assign(|cfg| cfg.setpoint_deadband_c = value)
+    }
+
+    /// The minimum HVAC runtime fraction, in `[0.0, 1.0]`, for a seasonal
+    /// heating or cooling COP to be reported: a season whose active steps
+    /// fall below this fraction of the run's steps reports no COP rather
+    /// than a standby-dominated value.
+    #[getter]
+    pub fn metrics_min_hvac_runtime_fraction(&self) -> f64 {
+        self.0.metrics_min_hvac_runtime_fraction
+    }
+
+    #[setter]
+    pub fn set_metrics_min_hvac_runtime_fraction(&mut self, value: f64) -> PyResult<()> {
+        self.assign(|cfg| cfg.metrics_min_hvac_runtime_fraction = value)
+    }
+
+    /// The minimum HVAC delivered energy in joules, `>= 0.0`, for a
+    /// seasonal heating or cooling COP to be reported.
+    #[getter]
+    pub fn metrics_min_hvac_delivered_j(&self) -> f64 {
+        self.0.metrics_min_hvac_delivered_j
+    }
+
+    #[setter]
+    pub fn set_metrics_min_hvac_delivered_j(&mut self, value: f64) -> PyResult<()> {
+        self.assign(|cfg| cfg.metrics_min_hvac_delivered_j = value)
     }
 
     #[getter]
@@ -1309,6 +1341,8 @@ mod tests {
             hares_input::DEFAULT_OUTPUT_CHUNK_SIZE,
             None,
             None,
+            hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+            hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
             0,
             None,
             "on",
@@ -1380,6 +1414,8 @@ mod tests {
                     hares_input::DEFAULT_OUTPUT_CHUNK_SIZE,
                     None,
                     None,
+                    hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+                    hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
                     0,
                     None,
                     "on",
@@ -1418,6 +1454,8 @@ mod tests {
                 hares_input::DEFAULT_OUTPUT_CHUNK_SIZE,
                 None,
                 None,
+                hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+                hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
                 0,
                 None,
                 "on",
@@ -1458,6 +1496,8 @@ mod tests {
                 hares_input::DEFAULT_OUTPUT_CHUNK_SIZE,
                 None,
                 None,
+                hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+                hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
                 0,
                 None,
                 "on",

@@ -787,6 +787,9 @@ fn fleet_homes_with_same_file_destination_are_rejected() {
         defaults: DefaultsSource::directory(repo_defaults_path()),
         settings: DwellingSettings::new(
             SimulationConfig {
+                metrics_min_hvac_runtime_fraction:
+                    hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+                metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
                 grid: Default::default(),
                 max_memory_rows: None,
                 scenario_seed: None,
