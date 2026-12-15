@@ -1121,6 +1121,16 @@ mod tests {
     }
 
     #[test]
+    fn power_and_energy_predicates_are_usable_in_const_contexts() {
+        const {
+            assert!(Unit::VoltAmpereReactive.is_power());
+            assert!(Unit::KilovoltAmpereReactive.is_power());
+            assert!(Unit::Joule.is_energy());
+            assert!(!Unit::Watt.is_energy());
+        }
+    }
+
+    #[test]
     fn hertz_is_an_identity_si_unit() {
         assert!(Unit::ALL.contains(&Unit::Hertz));
         assert_eq!(Unit::from_symbol("Hz"), Some(Unit::Hertz));
@@ -1206,6 +1216,12 @@ mod tests {
         let kvar = TelemetryField::power_kvar("reactive_power_kvar", "kvar");
         assert_eq!(kvar.unit, Unit::KilovoltAmpereReactive);
         assert_eq!(kvar.kind, VariableKind::Power);
+    }
+
+    #[test]
+    #[should_panic(expected = "a power declaration needs a power unit")]
+    fn power_constructor_rejects_a_non_power_unit() {
+        let _ = TelemetryField::power("temperature_c", Unit::Celsius, "not power");
     }
 
     #[test]
