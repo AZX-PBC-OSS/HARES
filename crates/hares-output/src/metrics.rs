@@ -12,7 +12,8 @@
 //! any Timestep results table, its columns resolved through the
 //! catalogue. The two feeds run the same aggregations and produce the
 //! same values: a table the run itself recorded scores the run's metrics
-//! on bits.
+//! on bits when given the run's setpoint deadband and COP guard
+//! thresholds.
 //!
 //! The table feed's exact-delta gate checks consecutive `Time` pairs
 //! only, so a table truncated at either end passes it: there is no
@@ -276,12 +277,12 @@ pub struct EfficiencyMetrics {
     /// [`BTU_PER_HR_PER_W`]. `None` whenever `hvac_cooling_cop` is `None`.
     pub hvac_cooling_seasonal_eer: Option<f64>,
     /// HVAC heating runtime fraction: active heating steps / the run's rows.
-    /// `None` when the surface carries no heating plant or delivered column,
-    /// or the run has no rows.
+    /// `None` when the surface carries no heating plant electric or delivered
+    /// column, or the run has no rows.
     pub hvac_heating_runtime_fraction: Option<f64>,
     /// HVAC cooling runtime fraction: active cooling steps / the run's rows.
-    /// `None` when the surface carries no cooling plant or delivered column,
-    /// or the run has no rows.
+    /// `None` when the surface carries no cooling plant electric or delivered
+    /// column, or the run has no rows.
     pub hvac_cooling_runtime_fraction: Option<f64>,
     /// Water heater COP: total delivered energy / total input energy.
     /// `None` if no water heating occurred.
@@ -1076,9 +1077,9 @@ impl MetricsCalculator {
         )
     }
 
-    /// Build the accumulator with the coverage year given directly and the
-    /// default guard thresholds: the table feed's constructor, the year of
-    /// the table's first `Time` value standing in for the run's start time.
+    /// Convenience constructor building the accumulator with the coverage year
+    /// given directly and [`HvacCopGuards::default()`] thresholds (delegates
+    /// to [`Self::for_coverage_year_with_guards`]).
     ///
     /// # Errors
     ///
@@ -1097,8 +1098,9 @@ impl MetricsCalculator {
     }
 
     /// Build the accumulator with the coverage year and the seasonal COP
-    /// guard thresholds given directly: the table feed's constructor when a
-    /// caller overrides the guards.
+    /// guard thresholds given directly: the table feed's constructor, with the
+    /// year of the table's first `Time` value standing in for the run's start
+    /// time.
     ///
     /// # Errors
     ///
@@ -1255,7 +1257,8 @@ impl MetricsCalculator {
     /// before any state changes: the input plan matches this run's resolved
     /// producer slots and setpoint deadband, the time resolution is this run's,
     /// the rolling peak's ring is the length this resolution produces with a
-    /// position and count inside it, and both end-use maps carry exactly this
+    /// position and count inside it, every per-row step and row counter fits
+    /// the checkpoint's row count, and both end-use maps carry exactly this
     /// run's keys. Any mismatch is a typed refusal, so a caller can gate a
     /// restore on it and leave the calculator untouched.
     ///
@@ -1286,14 +1289,18 @@ impl MetricsCalculator {
                 restored.rolling_peak.buffer.len()
             )));
         }
-        // A ring position or count outside the ring is corrupted state: the
-        // restore's clamp would otherwise fold it into a plausible-looking
-        // ring, silently scoring the resumed run's peaks from a mixed ring.
-        if restored.rolling_peak.head >= ring_len || restored.rolling_peak.count > ring_len {
+        // A ring position or count outside the ring (or above the rows fed)
+        // is corrupted state: the restore's clamp would otherwise fold it
+        // into a plausible-looking ring, silently scoring the resumed run's
+        // peaks from a mixed ring.
+        if restored.rolling_peak.head >= ring_len
+            || restored.rolling_peak.count > ring_len
+            || restored.rolling_peak.count as u64 > restored.total_row_count
+        {
             return Err(MetricsError::Snapshot(format!(
                 "the checkpoint's rolling peak ring is inconsistent: head {} \
-                 and count {} do not fit {ring_len} readings",
-                restored.rolling_peak.head, restored.rolling_peak.count
+                 and count {} do not fit {ring_len} readings over {} rows",
+                restored.rolling_peak.head, restored.rolling_peak.count, restored.total_row_count
             )));
         }
         // Active-step counters cannot exceed the rows that produced them:
@@ -1308,6 +1315,29 @@ impl MetricsCalculator {
                 restored.hvac_heating_active_steps,
                 restored.hvac_cooling_active_steps,
                 restored.total_row_count
+            )));
+        }
+        // Partial-setpoint and comfort/unmet step counters are incremented at
+        // most once per row (and comfort/unmet are mutually exclusive): a
+        // corrupted section could otherwise report a partial-setpoint fraction
+        // above 1.0 or comfort/unmet hours exceeding the run's duration.
+        if restored.setpoint_partial_row_count > restored.total_row_count {
+            return Err(MetricsError::Snapshot(format!(
+                "the checkpoint's partial-setpoint row count ({}) exceeds its {} rows",
+                restored.setpoint_partial_row_count, restored.total_row_count
+            )));
+        }
+        if !restored.comfort_step_count.is_finite()
+            || !restored.unmet_step_count.is_finite()
+            || restored.comfort_step_count < 0.0
+            || restored.unmet_step_count < 0.0
+            || restored.comfort_step_count + restored.unmet_step_count
+                > restored.total_row_count as f64
+        {
+            return Err(MetricsError::Snapshot(format!(
+                "the checkpoint's setpoint step counts (comfort {}, unmet {}) \
+                 do not fit its {} rows",
+                restored.comfort_step_count, restored.unmet_step_count, restored.total_row_count
             )));
         }
         // The ordered keys of both maps must be this run's canonical keys:
@@ -3604,28 +3634,28 @@ mod tests {
         let mut interrupted = calc_for(&schema, 900, &config);
 
         let pre = build_batch(vec![
-            (TOTAL_ELECTRIC_POWER_KW, vec![2.0; 4]),
+            (TOTAL_ELECTRIC_POWER_KW, vec![2.0; 5]),
             (
                 "HVAC Heating End Use Electric Power (kW)",
-                vec![2.0, 2.0, 0.0, 0.0],
+                vec![2.0, 2.0, 2.0, 0.0, 0.0],
             ),
             (
                 "HVAC Heating Delivered (W)",
-                vec![10_000.0, 10_000.0, 0.0, 0.0],
+                vec![10_000.0, 10_000.0, 10_000.0, 0.0, 0.0],
             ),
             (
                 "HVAC Cooling End Use Electric Power (kW)",
-                vec![0.0, 0.0, 2.0, 2.0],
+                vec![0.0, 0.0, 0.0, 2.0, 2.0],
             ),
             (
                 "HVAC Cooling Delivered (W)",
-                vec![0.0, 0.0, -8_000.0, -8_000.0],
+                vec![0.0, 0.0, 0.0, -8_000.0, -8_000.0],
             ),
         ]);
         accumulate(&mut continuous, &pre).unwrap();
 
         let snapshot = continuous.snapshot();
-        assert_eq!(snapshot.accumulators.hvac_heating_active_steps, 2);
+        assert_eq!(snapshot.accumulators.hvac_heating_active_steps, 3);
         assert_eq!(snapshot.accumulators.hvac_cooling_active_steps, 2);
         let json = serde_json::to_string(&snapshot).expect("serialize the snapshot");
         let decoded: MetricsSnapshot = serde_json::from_str(&json).expect("decode the snapshot");
@@ -5617,8 +5647,8 @@ mod tests {
         assert_snapshot_refused(&mut source, &mismatched_peak, "peak by end use");
     }
 
-    /// A ring position or count outside the ring is refused atomically
-    /// rather than silently clamped into a plausible ring.
+    /// A ring position or count outside the ring (or above the rows fed) is
+    /// refused atomically rather than silently clamped into a plausible ring.
     #[test]
     fn validate_snapshot_rejects_an_inconsistent_ring_position() {
         let schema = schema_from_columns(&[TOTAL_ELECTRIC_POWER_KW]);
@@ -5639,5 +5669,56 @@ mod tests {
         let mut bad_count = snapshot.clone();
         bad_count.accumulators.rolling_peak.count = ring_len + 1;
         assert_snapshot_refused(&mut source, &bad_count, "inconsistent");
+
+        let mut count_exceeds_rows = snapshot.clone();
+        count_exceeds_rows.accumulators.rolling_peak.count = 2;
+        assert!(count_exceeds_rows.accumulators.rolling_peak.count <= ring_len);
+        assert_snapshot_refused(&mut source, &count_exceeds_rows, "inconsistent");
+    }
+
+    /// Per-row and per-step counters cannot exceed the checkpoint's row count
+    /// (nor be negative or non-finite); any corrupted counter is refused
+    /// atomically without mutating live calculator state.
+    #[test]
+    fn validate_snapshot_rejects_out_of_range_row_and_step_counters_atomically() {
+        let schema = schema_from_columns(&[
+            TOTAL_ELECTRIC_POWER_KW,
+            INDOOR_TEMPERATURE_C,
+            SCHEDULED_HEATING_SETPOINT_COL,
+        ]);
+        let config = test_config(None);
+        let mut source = calc_for(&schema, 3600, &config);
+        accumulate_row_opt(&mut source, &[Some(1.0), Some(21.5), Some(21.0)]).unwrap();
+        accumulate_row_opt(&mut source, &[Some(1.0), Some(21.5), Some(f64::NAN)]).unwrap();
+        let snapshot = source.snapshot();
+        assert_eq!(snapshot.accumulators.total_row_count, 2);
+
+        let mut bad_partial = snapshot.clone();
+        bad_partial.accumulators.setpoint_partial_row_count =
+            snapshot.accumulators.total_row_count + 1;
+        assert_snapshot_refused(&mut source, &bad_partial, "partial-setpoint");
+
+        let mut bad_comfort = snapshot.clone();
+        bad_comfort.accumulators.comfort_step_count =
+            (snapshot.accumulators.total_row_count + 1) as f64;
+        assert_snapshot_refused(&mut source, &bad_comfort, "setpoint step counts");
+
+        let mut bad_unmet = snapshot.clone();
+        bad_unmet.accumulators.unmet_step_count =
+            (snapshot.accumulators.total_row_count + 1) as f64;
+        assert_snapshot_refused(&mut source, &bad_unmet, "setpoint step counts");
+
+        let mut bad_combined = snapshot.clone();
+        bad_combined.accumulators.comfort_step_count = 2.0;
+        bad_combined.accumulators.unmet_step_count = 1.0;
+        assert_snapshot_refused(&mut source, &bad_combined, "setpoint step counts");
+
+        let mut neg_comfort = snapshot.clone();
+        neg_comfort.accumulators.comfort_step_count = -1.0;
+        assert_snapshot_refused(&mut source, &neg_comfort, "setpoint step counts");
+
+        let mut nan_unmet = snapshot.clone();
+        nan_unmet.accumulators.unmet_step_count = f64::NAN;
+        assert_snapshot_refused(&mut source, &nan_unmet, "setpoint step counts");
     }
 }

@@ -27,6 +27,7 @@ from hares import (
     SimulationConfig,
     SiteLocationOverride,
     defaults_dir,
+    input_schema,
 )
 
 START = "2024-01-01T00:00:00Z"
@@ -280,13 +281,24 @@ class TestSimulationConfig:
                 assert key in str(exc.value)
 
     def test_every_config_field_keyword_on_a_dwelling_names_the_typed_config(self):
-        """The hint covers the whole config surface, not a hand-picked
-        subset: a field the hint list once omitted still directs the caller
-        to ``SimulationConfig(...)``."""
+        """Every field published by ``input_schema()["config_fields"]`` is
+        accepted by ``SimulationConfig(...)`` and, when passed on a dwelling
+        constructor, directs the caller to ``SimulationConfig(<field>=...)``."""
+        schema_fields = sorted(field["name"] for field in input_schema()["config_fields"])
+        assert schema_fields, "input_schema() must publish SimulationConfig fields"
+        sig = inspect.signature(SimulationConfig)
+        ctor_keywords = sorted(
+            name
+            for name, param in sig.parameters.items()
+            if param.kind is not param.kind.VAR_KEYWORD
+        )
+        assert schema_fields == ctor_keywords, (
+            "every schema config field must match SimulationConfig's Python constructor"
+        )
         cfg = SimulationConfig(**required_kwargs())
-        for key in ("metrics", "max_memory_rows", "scenario_seed", "weather_year"):
+        for key in schema_fields:
             with pytest.raises(
-                TypeError, match=rf"SimulationConfig\({key}=\.\.\.\)"
+                TypeError, match=rf"SimulationConfig\({re.escape(key)}=\.\.\.\)"
             ) as exc:
                 Dwelling.from_hpxml(
                     HPXML,
