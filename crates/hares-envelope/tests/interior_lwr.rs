@@ -408,6 +408,7 @@ fn lwr_zone_without_scriptf_must_error_at_construction() {
         boundary_diagnostics: Vec::new(),
         film_coefficient_model: FilmCoefficientModel::default(),
         interior_convection_injections: Vec::new(),
+        floor_buoyancy_surfaces: Vec::new(),
         ideal_capacity_degraded_threshold: 3,
     };
 
@@ -617,6 +618,7 @@ fn interior_lwr_converges_by_flux_residual_within_iter_budget() {
         boundary_diagnostics: Vec::new(),
         film_coefficient_model: FilmCoefficientModel::default(),
         interior_convection_injections: Vec::new(),
+        floor_buoyancy_surfaces: Vec::new(),
         ideal_capacity_degraded_threshold: 3,
     };
 

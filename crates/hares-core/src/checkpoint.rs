@@ -204,7 +204,14 @@ use serde::{Deserialize, Serialize};
 /// and EER of the continuous run. The two counters travel in the
 /// accumulator snapshot, changing the checkpoint schema. Checkpoints written
 /// by v31 builds are rejected by the version gate.
-pub const CHECKPOINT_VERSION: u32 = 32;
+///
+/// v33: the thermal snapshot carries the pre-buoyancy input vector the
+/// next ideal-capacity solve folds the floor buoyancy against, so a
+/// restored solver reproduces the written run's first capacity before the
+/// next prepare rebuilds the step inputs. The new field changes the
+/// checkpoint schema. Checkpoints written by v32 builds are rejected by the
+/// version gate.
+pub const CHECKPOINT_VERSION: u32 = 33;
 
 /// One equipment's checkpointed state, identity-keyed.
 ///
@@ -725,6 +732,7 @@ mod tests {
             schema_version: THERMAL_SNAPSHOT_SCHEMA_VERSION,
             x: vec![],
             last_u: vec![],
+            floor_buoyancy_pre_u: vec![],
             lwr_t_prev_c: vec![],
             interior_surface_temps: vec![],
             interior_surface_prev_temps: vec![],
@@ -762,6 +770,7 @@ mod tests {
                 schema_version: THERMAL_SNAPSHOT_SCHEMA_VERSION,
                 x: vec![1.0, 2.0],
                 last_u: vec![0.1],
+                floor_buoyancy_pre_u: vec![0.2],
                 lwr_t_prev_c: vec![15.0, 18.0],
                 interior_surface_temps: vec![vec![20.0, 21.0], vec![22.0]],
                 interior_surface_prev_temps: vec![vec![19.5, 20.5], vec![21.5]],
@@ -967,9 +976,9 @@ mod tests {
     /// The checkpoint schema `PINNED_VERSION` reads, as the SHA-256 of
     /// [`type_schema_with`] over `DwellingCheckpoint`, its nested enums
     /// traced before the root so every variant is recorded.
-    const PINNED_VERSION: u32 = 32;
+    const PINNED_VERSION: u32 = 33;
     const PINNED_SCHEMA_SHA256: &str =
-        "eec57b2f546f025637268a83333997ecd66674cd74ffc4a5b5d751cac8f6e9fa";
+        "9ade33a9e0c9f75c153d8227a164c560f6a21bca8875e7d32c3eb10909bf180e";
 
     /// The checkpoint's serde schema, including the embedded
     /// `ThermalSnapshot` and every type it nests, is the one pinned for the

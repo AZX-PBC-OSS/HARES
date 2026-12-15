@@ -46,11 +46,11 @@ pub use stepping::SiteLocation;
 pub(crate) use config::Result;
 pub use config::{
     AirflowControl, BoundaryCategory, BoundaryDiagnosticInfo, DrivingTemp, EnvelopeComponentGains,
-    ExteriorSurfaceInfo, FilmCoefficientModel, InfiltrationMethod, InteriorConvectionInjection,
-    InteriorLwrZoneConfig, InteriorSolarSurfaceInfo, InteriorSolarZoneConfig, InteriorSurfaceInfo,
-    MechanicalVentilationParams, NaturalVentilationConfig, NaturalVentilationPolicy,
-    StateSpaceWiring, ThermalSolverConfig, ThermalSolverError, WindowDiffuseShare,
-    WindowSolarProperties,
+    ExteriorSurfaceInfo, FilmCoefficientModel, FloorBuoyancySurface, InfiltrationMethod,
+    InteriorConvectionInjection, InteriorLwrZoneConfig, InteriorSolarSurfaceInfo,
+    InteriorSolarZoneConfig, InteriorSurfaceInfo, MechanicalVentilationParams,
+    NaturalVentilationConfig, NaturalVentilationPolicy, StateSpaceWiring, ThermalSolverConfig,
+    ThermalSolverError, WindowDiffuseShare, WindowSolarProperties,
 };
 use hares_physics::natural_ventilation::NaturalVentilationModel;
 
@@ -90,12 +90,14 @@ struct ActiveModelToken(Option<usize>);
 /// The indoor zone air node's exact discrete matrix exchange for one model
 /// variant.
 ///
-/// `row_w = C_zone/dt · (A_d − I)[zone_row, :]` is the zone air's RC exchange
+/// `row_w = C_zone/dt · (A_d - I)[zone_row, :]` is the zone air's RC exchange
 /// per unit of the previous state; `env_col_coeffs` holds
-/// `C_zone/dt · B_eff[zone_row, col]` for each driving-temperature input column.
-/// The step's balance dots the row with `x_prev` and the coefficients with `u`
-/// to recover the operator's own account of the exchange into the zone air,
-/// independent of the reported physical gains.
+/// `C_zone/dt · B_eff[zone_row, col]` for every input column that drives the
+/// zone air row except the zone's own sensible column (covering driving
+/// temperatures and direct zone-air Norton surface columns from StarMesh Schur
+/// reduction). The step's balance dots the row with `x_prev` and the
+/// coefficients with `u` to recover the operator's own account of the exchange
+/// into the zone air, independent of the reported physical gains.
 #[derive(Debug, Clone)]
 struct ZoneExchangeRow {
     row_w: Vec<f64>,
@@ -126,13 +128,18 @@ fn precompute_zone_exchange_row(
                 })
                 .collect();
             let b = model.b_eff();
-            let env_col_coeffs = wiring
-                .outdoor_temp_input_indices
-                .iter()
-                .chain(wiring.ground_temp_input_indices.iter())
-                .chain(wiring.indoor_temp_input_indices.iter())
-                .copied()
-                .filter(|&c| c < model.input_dim())
+            // Every input column that drives the zone air row is part of the
+            // matrix-borne exchange except the zone's own sensible column,
+            // which `terms_w` already reads directly as `u[zone_input_idx]`.
+            // This includes the direct zone-air Norton surface columns the
+            // StarMesh Schur reduction introduces, whose omission would show
+            // up as a spurious O(100 W) zone-air balance residual.
+            let zone_sensible_col = wiring
+                .zone_sensible_input_indices
+                .get(&indoor_zone_id)
+                .copied();
+            let env_col_coeffs = (0..model.input_dim())
+                .filter(|&c| Some(c) != zone_sensible_col && b[(z_row, c)] != 0.0)
                 .map(|c| (c, scale * b[(z_row, c)]))
                 .collect();
             ZoneExchangeRow {
@@ -145,6 +152,22 @@ fn precompute_zone_exchange_row(
             env_col_coeffs: Vec::new(),
         },
     }
+}
+
+/// Precomputed per-surface response vectors for the upward floor buoyancy
+/// projection: `d_i = B_d[i, zone_col] - B_d[i, surface_col]`, the next-state
+/// response of every state to a unit equal-and-opposite surface-to-air input
+/// transfer, for the base model and each ventilation flow-model variant.
+///
+/// Stored once at construction so the per-step projection allocates nothing
+/// and reads the response matching the step's active model variant.
+#[derive(Debug, Clone)]
+struct FloorBuoyancyResponse {
+    /// Base-model response vector.
+    d_base: Vec<f64>,
+    /// Per-variant response vectors, parallel to
+    /// `config.ventilation.flow_models`.
+    d_variants: Vec<Vec<f64>>,
 }
 
 #[derive(Debug, Clone)]
@@ -308,7 +331,8 @@ pub struct ThermalSolver {
     /// `config.ventilation.flow_models[i]`. Computed once at construction; the
     /// per-step balance reads the active variant's row so a scheduled
     /// forced-flow step closes against the operator that actually moved the
-    /// state. See [`ZoneExchangeRow`].
+    /// state, including direct zone-air Norton surface columns from StarMesh
+    /// Schur reduction. See [`ZoneExchangeRow`].
     zone_exchange_rows: Vec<ZoneExchangeRow>,
     /// `surface_id` → slot in `env.weather.solar_irradiance`, first-wins on
     /// duplicate ids. Rebuilt by [`Self::refresh_solar_slot_map`] only when
@@ -347,10 +371,54 @@ pub struct ThermalSolver {
     /// solver's lifetime, so the per-step TARP diagnostic reads the
     /// precomputed trig instead of recomputing `libm::cos` every step.
     abs_cos_tilt: Vec<f64>,
-    /// `|cos(tilt)|` per interior convection injection, parallel to
+    /// Signed `cos(tilt)` per interior convection injection, parallel to
     /// `config.interior_convection_injections`, precomputed for the same
-    /// reason as `abs_cos_tilt`.
-    per_injection_abs_cos_tilt: Vec<f64>,
+    /// reason as `abs_cos_tilt`. The sign selects the TARP branch the way
+    /// EnergyPlus does: `(T_zone − T_surface)·cos(tilt_outward) > 0` is the
+    /// enhanced upward-flow branch. Only read by the disabled `PerStepTarp`
+    /// path.
+    per_injection_cos_tilt: Vec<f64>,
+    /// Precomputed response vectors for the upward floor buoyancy projection,
+    /// parallel to `config.floor_buoyancy_surfaces`.
+    floor_buoyancy_responses: Vec<FloorBuoyancyResponse>,
+    /// Pre-allocated per-state coupling-diagonal scratch for the buoyancy
+    /// projection, so the per-step aggregation allocates nothing.
+    floor_buoyancy_d_agg: Vec<f64>,
+    /// Per-surface upward buoyancy flux [W] from the most recent projection,
+    /// parallel to `config.floor_buoyancy_surfaces`. Read by the port-receipt
+    /// instrument so the ports' response reflects the corrected inputs.
+    floor_buoyancy_flux_buf: Vec<f64>,
+    /// Scratch holding the base (pre-transfer) next-step state the buoyancy
+    /// projection evaluates its surface-air balance against, including the
+    /// production semi-implicit coupling. Advanced by each sequential
+    /// contraction so the following surface sees the same inputs the step
+    /// will.
+    floor_buoyancy_base_next: DVector<f64>,
+    /// The most recent prepare or integrate phase's pre-buoyancy input vector.
+    /// The ideal-capacity solve reads it as its background (instead of the
+    /// buoyancy-corrected `last_u`) so its absolute zone-column result is the
+    /// pre-transfer value the integration then projects, keeping the nonlinear
+    /// transfer from being counted twice. It travels in the checkpoint so a
+    /// solve before the next prepare sees the written run's background.
+    floor_buoyancy_pre_u: DVector<f64>,
+    /// Reusable trial input vector for the ideal-capacity solve's buoyancy
+    /// fixed point: the pre-buoyancy background with the zone's sensible
+    /// column overridden, so the projection can be evaluated without a second
+    /// allocation.
+    floor_buoyancy_trial_u: DVector<f64>,
+    /// Working copy of the pre-transfer input vector the projection contracts
+    /// sequentially, so a later surface's cross-surface reconstruction reads
+    /// the earlier surfaces' corrected sources exactly as the step will.
+    floor_buoyancy_work_u: DVector<f64>,
+    /// The base next-step state at a zero zone-column input, saved by the
+    /// ideal-capacity fixed point. The base state is affine in the zone input
+    /// (`base_next(z) = ref + gain*z`), so each trial adjusts `O(n)` rows
+    /// instead of re-running the step.
+    floor_buoyancy_base_next_ref: DVector<f64>,
+    /// Per-state response of the base next-step state to the zone column
+    /// (`b_eff[:, zone_col] / (1 + d_agg)`), the gain in the affine relation
+    /// above.
+    floor_buoyancy_zone_gain: Vec<f64>,
     /// Prior-step zone-air temperatures [°C] used to emit telemetry about the
     /// LWR zone temperature lag (the last committed value from a completed step).
     prev_zone_temps_c: HashMap<ZoneId, f64>,
@@ -476,6 +544,10 @@ pub struct ThermalSolver {
     /// build's step census pins that). Test and debug builds only.
     #[cfg(any(test, debug_assertions))]
     port_receipt_u_buf: DVector<f64>,
+    /// Full-step floor transfers saved while the receipt computes the
+    /// environment-only baseline. The port share is their difference.
+    #[cfg(any(test, debug_assertions))]
+    port_receipt_buoyancy_flux_buf: Vec<f64>,
     /// The receipt instrument's input-response scratch (the `B_d` or
     /// coupled `(I + D)⁻¹·B_d` product), sized to the state dimension at
     /// construction. Test and debug builds only.
@@ -1023,9 +1095,10 @@ impl ThermalSolver {
     /// capacitance-weighted account through the same operator the balance
     /// block applies to the full input vector (the discrete `B_d` when the
     /// step is uncoupled, `(I + D)⁻¹·B_d` when it carries coupling
-    /// entries). Linearity of the step operator in `u` splits the
-    /// production gains term into the ports' receipt and the boundary and
-    /// weather columns' share, so this receipt is the network's own
+    /// entries). With floor buoyancy, the port vector is the full corrected
+    /// input minus an independently projected environment-only input, so the
+    /// operator's linearity still splits the production gains term into the
+    /// ports' receipt and the boundary and weather columns' share. This is the network's own
     /// account of the joules the ports metered: the meter-versus-network
     /// reconciliation compares the ports' meters against it directly. Test
     /// and debug builds only (the field does not exist in release).
@@ -1645,11 +1718,38 @@ impl ThermalSolver {
                 BoundaryDiagnosticInfo::SteadyState { .. } => 0.0,
             })
             .collect();
-        let per_injection_abs_cos_tilt = config
+        let per_injection_cos_tilt = config
             .interior_convection_injections
             .iter()
-            .map(|inj| libm::cos(inj.tilt_deg.to_radians()).abs())
+            .map(|inj| libm::cos(inj.tilt_deg.to_radians()))
             .collect();
+        // The buoyancy projection's per-state response vectors: one pass per
+        // model variant over the surface's own and the zone's input columns,
+        // computed once so the hot loop reads a preallocated vector.
+        let floor_buoyancy_responses: Vec<FloorBuoyancyResponse> = config
+            .floor_buoyancy_surfaces
+            .iter()
+            .map(|surface| {
+                let response_for = |candidate: &StateSpaceModel| -> Vec<f64> {
+                    let b = candidate.b_eff();
+                    (0..candidate.state_dim())
+                        .map(|row| {
+                            b[(row, surface.zone_input_col)] - b[(row, surface.surface_input_col)]
+                        })
+                        .collect()
+                };
+                FloorBuoyancyResponse {
+                    d_base: response_for(&model),
+                    d_variants: config
+                        .ventilation
+                        .flow_models
+                        .iter()
+                        .map(|variant| response_for(&variant.model))
+                        .collect(),
+                }
+            })
+            .collect();
+        let n_floor_buoyancy_surfaces = floor_buoyancy_responses.len();
         let coupling_buf = Vec::with_capacity(env.zones.len());
         let last_coupling = Vec::new();
         let latent_buf = HashMap::new();
@@ -1938,7 +2038,16 @@ impl ThermalSolver {
             lwr_net_flux_prev_buf: Vec::with_capacity(max_interior_surfaces),
             per_boundary_static_r_film,
             abs_cos_tilt,
-            per_injection_abs_cos_tilt,
+            per_injection_cos_tilt,
+            floor_buoyancy_flux_buf: vec![0.0f64; n_floor_buoyancy_surfaces],
+            floor_buoyancy_responses,
+            floor_buoyancy_d_agg: vec![0.0f64; n_states],
+            floor_buoyancy_base_next: DVector::zeros(n_states),
+            floor_buoyancy_pre_u: DVector::zeros(n_inputs),
+            floor_buoyancy_trial_u: DVector::zeros(n_inputs),
+            floor_buoyancy_work_u: DVector::zeros(n_inputs),
+            floor_buoyancy_base_next_ref: DVector::zeros(n_states),
+            floor_buoyancy_zone_gain: vec![0.0f64; n_states],
             prev_zone_temps_c: env.zones.iter().map(|z| (z.id, z.temperature_c)).collect(),
             radiant_weights_buf: Vec::with_capacity(max_radiant_surfaces),
             prepared_solar_zones,
@@ -1974,6 +2083,8 @@ impl ThermalSolver {
             port_receipt_gap_w: 0.0,
             #[cfg(any(test, debug_assertions))]
             port_receipt_u_buf: DVector::<f64>::zeros(n_inputs),
+            #[cfg(any(test, debug_assertions))]
+            port_receipt_buoyancy_flux_buf: vec![0.0; n_floor_buoyancy_surfaces],
             #[cfg(any(test, debug_assertions))]
             port_receipt_bd_buf: DVector::<f64>::zeros(n_states),
             #[cfg(any(debug_assertions, feature = "observe_detailed"))]
@@ -3058,6 +3169,7 @@ mod tests {
             boundary_diagnostics: Vec::new(),
             film_coefficient_model: FilmCoefficientModel::default(),
             interior_convection_injections: Vec::new(),
+            floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
         };
         ThermalSolver::new(model, wiring, config, 60.0, env, env.zones[0].temperature_c).unwrap()
@@ -3514,6 +3626,7 @@ mod tests {
             boundary_diagnostics: Vec::new(),
             film_coefficient_model: FilmCoefficientModel::default(),
             interior_convection_injections: Vec::new(),
+            floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
         };
         ThermalSolver::new(model, wiring, config, 60.0, env, env.zones[0].temperature_c).unwrap()
@@ -3622,6 +3735,7 @@ mod tests {
             boundary_diagnostics: Vec::new(),
             film_coefficient_model: FilmCoefficientModel::default(),
             interior_convection_injections: Vec::new(),
+            floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
         };
         ThermalSolver::new(model, wiring, config, 60.0, env, env.zones[0].temperature_c).unwrap()
@@ -3677,6 +3791,7 @@ mod tests {
             boundary_diagnostics: Vec::new(),
             film_coefficient_model: FilmCoefficientModel::default(),
             interior_convection_injections: Vec::new(),
+            floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
         };
         ThermalSolver::new(model, wiring, config, 60.0, env, env.zones[0].temperature_c).unwrap()
@@ -3822,6 +3937,7 @@ mod tests {
             boundary_diagnostics: Vec::new(),
             film_coefficient_model: FilmCoefficientModel::default(),
             interior_convection_injections: Vec::new(),
+            floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
         };
         let solver = ThermalSolver::new(model, wiring, config, 60.0, &env, indoor).unwrap();
@@ -3922,6 +4038,7 @@ mod tests {
             boundary_diagnostics: Vec::new(),
             film_coefficient_model: FilmCoefficientModel::default(),
             interior_convection_injections: Vec::new(),
+            floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
         };
         let mut solver = ThermalSolver::new(model, wiring, config, 60.0, &env, 20.0).unwrap();
@@ -4419,6 +4536,7 @@ mod tests {
             boundary_diagnostics: Vec::new(),
             film_coefficient_model: FilmCoefficientModel::default(),
             interior_convection_injections: Vec::new(),
+            floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
         };
         let mut solver =
@@ -4475,6 +4593,7 @@ mod tests {
             boundary_diagnostics: Vec::new(),
             film_coefficient_model: FilmCoefficientModel::default(),
             interior_convection_injections: Vec::new(),
+            floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
         };
         let mut solver =
@@ -4766,6 +4885,7 @@ mod tests {
             boundary_diagnostics: Vec::new(),
             film_coefficient_model: FilmCoefficientModel::default(),
             interior_convection_injections: Vec::new(),
+            floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
         };
         let mut solver = ThermalSolver::new(model, wiring, config, 60.0, &env, zone_temp).unwrap();
@@ -4842,6 +4962,7 @@ mod tests {
             boundary_diagnostics: Vec::new(),
             film_coefficient_model: FilmCoefficientModel::default(),
             interior_convection_injections: Vec::new(),
+            floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
         };
         let mut solver = ThermalSolver::new(model, wiring, config, 60.0, &env, zone_temp).unwrap();
@@ -4900,6 +5021,7 @@ mod tests {
             boundary_diagnostics: Vec::new(),
             film_coefficient_model: FilmCoefficientModel::default(),
             interior_convection_injections: Vec::new(),
+            floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
         };
         let mut solver = ThermalSolver::new(model, wiring, config, 60.0, &env, zone_temp).unwrap();
@@ -4962,6 +5084,7 @@ mod tests {
             boundary_diagnostics: Vec::new(),
             film_coefficient_model: FilmCoefficientModel::default(),
             interior_convection_injections: Vec::new(),
+            floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
         };
         let mut solver = ThermalSolver::new(model, wiring, config, 60.0, &env, zone_temp).unwrap();
@@ -5046,6 +5169,7 @@ mod tests {
             boundary_diagnostics: Vec::new(),
             film_coefficient_model: FilmCoefficientModel::default(),
             interior_convection_injections: Vec::new(),
+            floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
         };
         let mut solver = ThermalSolver::new(model, wiring, config, 60.0, &env, zone_temp).unwrap();
@@ -5111,6 +5235,7 @@ mod tests {
             boundary_diagnostics: Vec::new(),
             film_coefficient_model: FilmCoefficientModel::default(),
             interior_convection_injections: Vec::new(),
+            floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
         };
         let mut solver = ThermalSolver::new(model, wiring, config, 60.0, &env, zone_temp).unwrap();
@@ -5186,6 +5311,7 @@ mod tests {
             boundary_diagnostics: Vec::new(),
             film_coefficient_model: FilmCoefficientModel::default(),
             interior_convection_injections: Vec::new(),
+            floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
         };
         let mut solver = ThermalSolver::new(model, wiring, config, 60.0, &env, zone_temp).unwrap();
@@ -5264,6 +5390,7 @@ mod tests {
             boundary_diagnostics: Vec::new(),
             film_coefficient_model: FilmCoefficientModel::default(),
             interior_convection_injections: Vec::new(),
+            floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
         };
         let mut solver = ThermalSolver::new(model, wiring, config, 60.0, &env, zone_temp).unwrap();
@@ -5347,6 +5474,7 @@ mod tests {
             boundary_diagnostics: Vec::new(),
             film_coefficient_model: FilmCoefficientModel::default(),
             interior_convection_injections: Vec::new(),
+            floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
         };
         let mut solver = ThermalSolver::new(model, wiring, config, 60.0, &env, zone_temp).unwrap();
@@ -5499,6 +5627,7 @@ mod tests {
                 boundary_diagnostics: Vec::new(),
                 film_coefficient_model: FilmCoefficientModel::default(),
                 interior_convection_injections: Vec::new(),
+                floor_buoyancy_surfaces: Vec::new(),
                 interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
                 ideal_capacity_degraded_threshold: 3,
             };
@@ -5672,6 +5801,7 @@ mod tests {
                 boundary_diagnostics: Vec::new(),
                 film_coefficient_model: FilmCoefficientModel::default(),
                 interior_convection_injections: Vec::new(),
+                floor_buoyancy_surfaces: Vec::new(),
                 interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
                 ideal_capacity_degraded_threshold: 3,
             };
@@ -5857,6 +5987,7 @@ mod tests {
                 boundary_diagnostics: Vec::new(),
                 film_coefficient_model: FilmCoefficientModel::default(),
                 interior_convection_injections: Vec::new(),
+                floor_buoyancy_surfaces: Vec::new(),
                 interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
                 ideal_capacity_degraded_threshold: 3,
             };
@@ -6230,6 +6361,7 @@ mod tests {
                 boundary_diagnostics: Vec::new(),
                 film_coefficient_model: FilmCoefficientModel::default(),
                 interior_convection_injections: Vec::new(),
+                floor_buoyancy_surfaces: Vec::new(),
                 interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
                 ideal_capacity_degraded_threshold: 3,
             };
@@ -6353,6 +6485,7 @@ mod tests {
             boundary_diagnostics: Vec::new(),
             film_coefficient_model: FilmCoefficientModel::default(),
             interior_convection_injections: Vec::new(),
+            floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
         };
         let mut solver_nv =
@@ -6443,6 +6576,7 @@ mod tests {
             boundary_diagnostics: Vec::new(),
             film_coefficient_model: FilmCoefficientModel::default(),
             interior_convection_injections: Vec::new(),
+            floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
         };
         let mut solver_nv =
@@ -6549,6 +6683,7 @@ mod tests {
                 boundary_diagnostics: Vec::new(),
                 film_coefficient_model: FilmCoefficientModel::default(),
                 interior_convection_injections: Vec::new(),
+                floor_buoyancy_surfaces: Vec::new(),
                 interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
                 ideal_capacity_degraded_threshold: 3,
             };
@@ -6721,6 +6856,7 @@ mod tests {
                 boundary_diagnostics: Vec::new(),
                 film_coefficient_model: FilmCoefficientModel::default(),
                 interior_convection_injections: Vec::new(),
+                floor_buoyancy_surfaces: Vec::new(),
                 interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
                 ideal_capacity_degraded_threshold: 3,
             };
@@ -6891,6 +7027,7 @@ mod tests {
             boundary_diagnostics: Vec::new(),
             film_coefficient_model: FilmCoefficientModel::default(),
             interior_convection_injections: Vec::new(),
+            floor_buoyancy_surfaces: Vec::new(),
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
             ideal_capacity_degraded_threshold: 3,
         };
@@ -7003,6 +7140,7 @@ mod tests {
                 boundary_diagnostics: Vec::new(),
                 film_coefficient_model: FilmCoefficientModel::default(),
                 interior_convection_injections: Vec::new(),
+                floor_buoyancy_surfaces: Vec::new(),
                 interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
                 ideal_capacity_degraded_threshold: 3,
             };
@@ -7131,6 +7269,7 @@ mod tests {
                     boundary_diagnostics: Vec::new(),
                     film_coefficient_model: FilmCoefficientModel::default(),
                     interior_convection_injections: Vec::new(),
+                    floor_buoyancy_surfaces: Vec::new(),
                     ideal_capacity_degraded_threshold: 3,
                 };
                 let mut s =
@@ -7488,6 +7627,7 @@ mod tests {
             boundary_diagnostics: Vec::new(),
             film_coefficient_model: FilmCoefficientModel::default(),
             interior_convection_injections: Vec::new(),
+            floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
         };
         let mut solver = ThermalSolver::new(model, wiring, config, 300.0, &env, 22.0).unwrap();
@@ -7560,6 +7700,7 @@ mod tests {
             boundary_diagnostics: Vec::new(),
             film_coefficient_model: FilmCoefficientModel::default(),
             interior_convection_injections: Vec::new(),
+            floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
         };
         let mut solver =
@@ -7760,6 +7901,7 @@ mod tests {
             boundary_diagnostics: Vec::new(),
             film_coefficient_model: FilmCoefficientModel::default(),
             interior_convection_injections: Vec::new(),
+            floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
         };
         let mut solver_combined = ThermalSolver::new(
@@ -7940,6 +8082,7 @@ mod tests {
                 boundary_diagnostics: Vec::new(),
                 film_coefficient_model: FilmCoefficientModel::default(),
                 interior_convection_injections: Vec::new(),
+                floor_buoyancy_surfaces: Vec::new(),
                 interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
                 ideal_capacity_degraded_threshold: 3,
             };
@@ -8425,6 +8568,7 @@ mod tests {
             boundary_diagnostics: Vec::new(),
             film_coefficient_model: FilmCoefficientModel::default(),
             interior_convection_injections: Vec::new(),
+            floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
         };
         let mut solver = ThermalSolver::new(model, wiring, config, 60.0, &env, 20.0).unwrap();
@@ -8571,6 +8715,7 @@ mod tests {
             boundary_diagnostics: Vec::new(),
             film_coefficient_model: FilmCoefficientModel::default(),
             interior_convection_injections: Vec::new(),
+            floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
         };
         let mut solver = ThermalSolver::new(model, wiring, config, 60.0, &env, t_zone).unwrap();
@@ -8843,6 +8988,7 @@ mod tests {
             boundary_diagnostics: Vec::new(),
             film_coefficient_model: FilmCoefficientModel::default(),
             interior_convection_injections: Vec::new(),
+            floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
         };
 
@@ -8984,6 +9130,7 @@ mod tests {
             }],
             film_coefficient_model: FilmCoefficientModel::default(),
             interior_convection_injections: Vec::new(),
+            floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
         };
 
@@ -9125,11 +9272,16 @@ mod tests {
                 },
             ],
         );
-        let x_initial = DVector::from_vec(vec![20.0, 40.0]);
+        // A roof-class surface (tilt 0, outward normal up) takes the enhanced
+        // branch when the zone is warmer than the surface, matching the
+        // EnergyPlus branch criterion `(T_zone - T_surface)·cos(tilt) > 0`.
+        let x_initial = DVector::from_vec(vec![40.0, 20.0]);
         solver.x.copy_from(&x_initial);
 
         let delta_t_k = 20.0;
-        let h_tarp = hares_physics::film_coefficients::tarp_h_natural(tilt_deg, delta_t_k, true);
+        let above_hotter = (40.0 - 20.0) * libm::cos(tilt_deg.to_radians()) > 0.0;
+        let h_tarp =
+            hares_physics::film_coefficients::tarp_h_natural(tilt_deg, delta_t_k, above_hotter);
         let delta_h = h_tarp - 1.0 / TARP_TEST_STATIC_R_FILM;
         assert!(delta_h > 0.0, "the fixture must apply the correction");
         let d_surface = 60.0 * delta_h * TARP_TEST_AREA_M2 / TARP_TEST_C_SURFACE;
@@ -9138,12 +9290,12 @@ mod tests {
             (
                 1,
                 d_surface,
-                60.0 * delta_h * TARP_TEST_AREA_M2 * 20.0 / TARP_TEST_C_SURFACE,
+                60.0 * delta_h * TARP_TEST_AREA_M2 * 40.0 / TARP_TEST_C_SURFACE,
             ),
             (
                 0,
                 d_zone,
-                60.0 * delta_h * TARP_TEST_AREA_M2 * 40.0 / TARP_TEST_C_ZONE,
+                60.0 * delta_h * TARP_TEST_AREA_M2 * 20.0 / TARP_TEST_C_ZONE,
             ),
         ];
         let mut expected = DVector::zeros(2);
@@ -9362,6 +9514,7 @@ mod tests {
             boundary_diagnostics: Vec::new(),
             film_coefficient_model: FilmCoefficientModel::default(),
             interior_convection_injections: Vec::new(),
+            floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
         };
 
@@ -9569,6 +9722,7 @@ mod tests {
             boundary_diagnostics: Vec::new(),
             film_coefficient_model: FilmCoefficientModel::default(),
             interior_convection_injections: Vec::new(),
+            floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
         };
 
@@ -9690,6 +9844,7 @@ mod tests {
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
             film_coefficient_model: FilmCoefficientModel::default(),
             interior_convection_injections: Vec::new(),
+            floor_buoyancy_surfaces: Vec::new(),
             boundary_diagnostics: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
         };
@@ -9791,6 +9946,21 @@ mod tests {
             ..solver.snapshot_state()
         };
         assert_restore_rejected_atomically(&mut solver, &bad_snap, "last_u length");
+    }
+
+    #[test]
+    fn restore_state_rejects_a_floor_buoyancy_pre_u_this_solver_does_not_configure() {
+        // A solver with no floor buoyancy surface snapshots an empty
+        // pre-buoyancy background; a snapshot carrying one is from a
+        // differently configured solver and must be rejected before the fold
+        // can index it.
+        let env = env_for_temp(22.0, 5.0);
+        let mut solver = one_zone_solver(&env);
+        let bad_snap = ThermalSnapshot {
+            floor_buoyancy_pre_u: vec![0.0],
+            ..solver.snapshot_state()
+        };
+        assert_restore_rejected_atomically(&mut solver, &bad_snap, "floor_buoyancy_pre_u length");
     }
 
     #[test]
@@ -12694,5 +12864,375 @@ mod tests {
         let fresh = run(true);
         let cached = run(false);
         assert_trajectories_bitwise_identical(&cached, &fresh);
+    }
+
+    fn discrete_floor_model() -> StateSpaceModel {
+        StateSpaceModel::from_discrete(
+            DMatrix::from_row_slice(2, 2, &[0.5, 0.0, 0.0, 1.0]),
+            DMatrix::from_row_slice(2, 2, &[0.003, 0.0, 0.0, 0.0002]),
+            DMatrix::from_row_slice(1, 2, &[1.0, 0.0]),
+            DMatrix::zeros(1, 2),
+        )
+        .unwrap()
+    }
+
+    fn discrete_floor_wiring() -> StateSpaceWiring {
+        StateSpaceWiring {
+            zone_state_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_output_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_sensible_input_indices: HashMap::from([(ZoneId(1), 0)]),
+            c_zone_j_k: HashMap::from([(ZoneId(1), 1_000.0)]),
+            node_capacitances: HashMap::from([
+                (crate::NodeId(0), 1_000.0),
+                (crate::NodeId(1), 5_000.0),
+            ]),
+            node_index: HashMap::from([(crate::NodeId(0), 0), (crate::NodeId(1), 1)]),
+            ..StateSpaceWiring::default()
+        }
+    }
+
+    fn discrete_floor_surface() -> crate::FloorBuoyancySurface {
+        let c_up = 1.520_f64;
+        let h_static = 0.948_f64;
+        crate::FloorBuoyancySurface {
+            surface_input_col: 1,
+            zone_state_row: 0,
+            zone_input_col: 0,
+            area_m2: 20.0,
+            c_up_w_m2_k43: c_up,
+            h_static_w_m2_k: h_static,
+            x_thresh_k: (h_static / c_up).powi(3),
+            r_th_k_w: 0.01,
+            temp_from_state: vec![(1, 1.0)],
+            temp_from_ext: Vec::new(),
+            cross_surface_inputs: Vec::new(),
+        }
+    }
+
+    /// The backward-Euler balance is defined on the unaugmented next-step
+    /// surface-air difference, including the production semi-implicit damping,
+    /// not on the current state difference.
+    #[test]
+    fn floor_buoyancy_satisfies_the_next_step_balance_with_coupling() {
+        let model = discrete_floor_model();
+        let surface = discrete_floor_surface();
+        let r_th = surface.r_th_k_w;
+        let config = ThermalSolverConfig {
+            floor_buoyancy_surfaces: vec![surface],
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+        let env = env_for_temp(24.0, 24.0);
+        let mut solver = ThermalSolver::new(
+            model.clone(),
+            discrete_floor_wiring(),
+            config,
+            60.0,
+            &env,
+            24.0,
+        )
+        .unwrap();
+        solver.x = DVector::from_vec(vec![24.0, 20.0]);
+        // One unit of zone damping makes the current and next-step differences
+        // unambiguous: the surface is colder now but warmer after the base step.
+        solver.coupling_buf = vec![(0, 1.0, 24.0)];
+
+        let mut u = DVector::zeros(2);
+        let mut base_next = DVector::zeros(2);
+        let mut d_agg = vec![0.0; 2];
+        model.step_with_identity_coupling_into_scratch(
+            &solver.x,
+            &u,
+            &mut base_next,
+            &solver.coupling_buf,
+            &mut d_agg,
+        );
+        let x0 = base_next[1] - base_next[0];
+        assert!(x0 > 0.0, "the base next-step floor must be warmer");
+
+        solver.apply_floor_buoyancy_forcing(&mut u).unwrap();
+        let q = u[0];
+        assert!(
+            q > 0.0,
+            "a floor that becomes warmer than the air over the base step must activate"
+        );
+        let mut corrected_next = DVector::zeros(2);
+        model.step_with_identity_coupling_into(
+            &solver.x,
+            &u,
+            &mut corrected_next,
+            &solver.coupling_buf,
+        );
+        let corrected_difference = corrected_next[1] + r_th * u[1] - corrected_next[0];
+        // d_zone = 0.003, d_surface = -0.0002. The zone response is
+        // damped by 1 + d_agg = 2; the surface row is undamped.
+        let r_eff = r_th - (-0.0002) + 0.003 / 2.0;
+        let balance_residual = corrected_difference + r_eff * q - x0;
+        assert!(
+            balance_residual.abs() < 1e-9,
+            "corrected next-step balance must close: residual {balance_residual}, \
+             x0={x0}, corrected difference={corrected_difference}, q={q}"
+        );
+    }
+
+    #[test]
+    fn floor_buoyancy_rejects_a_non_positive_effective_resistance() {
+        let mut surface = discrete_floor_surface();
+        surface.temp_from_state = vec![(0, 10.0)];
+        let config = ThermalSolverConfig {
+            floor_buoyancy_surfaces: vec![surface],
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+        let env = env_for_temp(24.0, 24.0);
+        let mut solver = ThermalSolver::new(
+            discrete_floor_model(),
+            discrete_floor_wiring(),
+            config,
+            60.0,
+            &env,
+            24.0,
+        )
+        .unwrap();
+        solver.x = DVector::from_vec(vec![24.0, 30.0]);
+        let mut u = DVector::zeros(2);
+
+        let err = solver
+            .apply_floor_buoyancy_forcing(&mut u)
+            .expect_err("a non-positive response must fail closed");
+
+        assert!(
+            err.to_string()
+                .contains("non-positive effective resistance"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(u, DVector::zeros(2));
+    }
+
+    /// The network's port receipt uses the full-minus-environment buoyancy
+    /// transfer. With only port radiant gain active, the corrected port vector
+    /// is exactly that incremental surface loss and zone gain.
+    #[test]
+    fn port_receipt_uses_the_buoyancy_corrected_port_inputs() {
+        let model = discrete_floor_model();
+        let config = ThermalSolverConfig {
+            interior_solar_zones: vec![InteriorSolarZoneConfig {
+                zone_id: ZoneId(1),
+                surfaces: vec![InteriorSolarSurfaceInfo {
+                    input_index: Some(1),
+                    area_m2: 20.0,
+                    solar_absorptance: 1.0,
+                    radiation_frac: 1.0,
+                    is_floor: true,
+                    tilt_deg: 180.0,
+                    azimuth_deg: 180.0,
+                }],
+            }],
+            floor_buoyancy_surfaces: vec![discrete_floor_surface()],
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+        let env = env_for_temp(12.0, 12.0);
+        let mut solver = ThermalSolver::new(
+            model.clone(),
+            discrete_floor_wiring(),
+            config,
+            60.0,
+            &env,
+            12.0,
+        )
+        .unwrap();
+        solver.x = DVector::from_vec(vec![12.0, 30.0]);
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator {
+                zone: ZoneId(1),
+                radiant_gain_w: 2_000.0,
+                radiant_by_category: [2_000.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                ..ThermalAccumulator::new(ZoneId(1))
+            }],
+            ..Default::default()
+        };
+        let empty_ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        let mut environment_only = solver.clone();
+        let mut environment_out = DomainUpdate::empty(hares_types::THERMAL);
+        environment_only
+            .resolve(
+                &empty_ports,
+                &env,
+                Duration::from_secs(60),
+                &mut environment_out,
+            )
+            .unwrap();
+        let q_environment = environment_only.last_u[0];
+
+        let mut out = DomainUpdate::empty(hares_types::THERMAL);
+        solver
+            .resolve(&ports, &env, Duration::from_secs(60), &mut out)
+            .unwrap();
+
+        let q = solver.last_u[0] - q_environment;
+        assert!(q > 0.0, "the port-driven floor must add buoyancy");
+        let corrected_port = DVector::from_vec(vec![q, 2_000.0 - q]);
+        let response = model.step(&DVector::zeros(2), &corrected_port);
+        let expected_receipt = (1_000.0 * response[0] + 5_000.0 * response[1]) / 60.0;
+        assert!(
+            (solver.port_receipt_w() - expected_receipt).abs() < 1e-9,
+            "receipt must use the corrected port inputs: actual={}, expected={expected_receipt}, q={q}",
+            solver.port_receipt_w()
+        );
+    }
+
+    /// The first post-restore capacity solve uses both the saved raw inputs
+    /// and the saved semi-implicit coupling when folding floor buoyancy.
+    #[test]
+    fn floor_buoyancy_ideal_capacity_restore_preserves_coupling() {
+        let config = ThermalSolverConfig {
+            infiltration: vec![(ZoneId(1), InfiltrationMethod::Ach { ach: 0.5 })],
+            floor_buoyancy_surfaces: vec![discrete_floor_surface()],
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+        let env = env_for_temp(24.0, 5.0);
+        let make_solver = || {
+            let mut solver = ThermalSolver::new(
+                discrete_floor_model(),
+                discrete_floor_wiring(),
+                config.clone(),
+                60.0,
+                &env,
+                24.0,
+            )
+            .unwrap();
+            solver.x = DVector::from_vec(vec![24.0, 30.0]);
+            solver
+        };
+        let mut written = make_solver();
+        let _ = written
+            .resolve_new(&PortSlots::default(), &env, Duration::from_secs(60))
+            .unwrap();
+        let expected = written.solve_ideal_capacity_for_target(ZoneId(1), 26.0);
+        let snapshot = written.snapshot_state();
+        assert!(
+            !snapshot.last_coupling.is_empty(),
+            "real infiltration must exercise the coupled restore path"
+        );
+
+        let mut restored = make_solver();
+        restored.restore_state(&snapshot).unwrap();
+        let actual = restored.solve_ideal_capacity_for_target(ZoneId(1), 26.0);
+        assert_eq!(
+            actual.to_bits(),
+            expected.to_bits(),
+            "the coupled post-restore capacity must match the written run"
+        );
+    }
+
+    /// The buoyancy projection reads the response vector of the active
+    /// ventilation flow-model variant, not the base model: a variant with extra
+    /// zone-air conductance changes the effective resistance and therefore the
+    /// projected flux.
+    #[test]
+    fn floor_buoyancy_uses_the_active_flow_variant_response() {
+        // 2 states: 0 zone air, 1 slab. 3 inputs: 0 outdoor, 1 zone sensible,
+        // 2 slab surface source.
+        let (cz, cs) = (200_000.0_f64, 500_000.0);
+        let (g_zs, g_out) = (100.0_f64, 50.0);
+        let a_c = DMatrix::from_row_slice(
+            2,
+            2,
+            &[-(g_zs + g_out) / cz, g_zs / cz, g_zs / cs, -g_zs / cs],
+        );
+        let b_c = DMatrix::from_row_slice(2, 3, &[g_out / cz, 1.0 / cz, 0.0, 0.0, 0.0, 1.0 / cs]);
+        let mapping = OutputMapping {
+            output_count: 1,
+            node_to_output: vec![(0, 0, 1.0)],
+            input_to_output: vec![],
+        };
+        let model = StateSpaceModel::from_continuous(&a_c, &b_c, 60.0, &mapping).unwrap();
+
+        let g_variant = 200.0_f64;
+        let mut a_variant = a_c.clone();
+        a_variant[(0, 0)] -= g_variant / cz;
+        let mut b_variant = b_c.clone();
+        b_variant[(0, 0)] += g_variant / cz;
+        let variant_model =
+            StateSpaceModel::from_continuous(&a_variant, &b_variant, 60.0, &mapping).unwrap();
+
+        let wiring = StateSpaceWiring {
+            zone_state_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_output_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
+            outdoor_temp_input_indices: vec![0],
+            ground_temp_input_indices: vec![],
+            ground_temp_input_depths_m: vec![],
+            indoor_temp_input_indices: vec![],
+            solar_input_indices: HashMap::new(),
+            c_zone_j_k: HashMap::from([(ZoneId(1), cz)]),
+            node_capacitances: HashMap::new(),
+            node_index: HashMap::new(),
+        };
+        let config = ThermalSolverConfig {
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+            indoor_zone_id: ZoneId(1),
+            window_properties: HashMap::new(),
+            window_zone_ids: HashMap::new(),
+            window_ids_sorted: Vec::new(),
+            exterior_surfaces: vec![],
+            interior_lwr_zones: vec![],
+            interior_solar_zones: vec![],
+            infiltration: vec![],
+            ventilation_flow_m3_s: 0.0,
+            ventilation: MechanicalVentilationParams {
+                flow_schedule_col: Some(0),
+                flow_models: vec![VentilationFlowModel {
+                    flow_m3_s: 0.1,
+                    forced_conductance_w_k: g_variant,
+                    model: variant_model,
+                }],
+                ..MechanicalVentilationParams::default()
+            },
+            natural_ventilation: None,
+            supply_duct_leakage_m3_s: 0.0,
+            return_duct_leakage_m3_s: 0.0,
+            interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
+            boundary_diagnostics: vec![],
+            film_coefficient_model: FilmCoefficientModel::default(),
+            interior_convection_injections: vec![],
+            floor_buoyancy_surfaces: vec![crate::FloorBuoyancySurface {
+                surface_input_col: 2,
+                zone_state_row: 0,
+                zone_input_col: 1,
+                area_m2: 20.0,
+                c_up_w_m2_k43: 1.520,
+                h_static_w_m2_k: 0.948,
+                x_thresh_k: (0.948_f64 / 1.520).powi(3),
+                r_th_k_w: 0.01,
+                temp_from_state: vec![],
+                temp_from_ext: vec![(0, 1.0)],
+                cross_surface_inputs: vec![],
+            }],
+            ideal_capacity_degraded_threshold: 3,
+        };
+        let env = env_for_temp(24.0, 30.0);
+        let mut solver = ThermalSolver::new(model, wiring, config, 60.0, &env, 24.0).unwrap();
+
+        let source_u = DVector::from_vec(vec![30.0, 0.0, 0.0]);
+        let projected_flux = |solver: &mut ThermalSolver, active: Option<usize>| {
+            solver.active_flow_model = active;
+            let mut u = source_u.clone();
+            solver.apply_floor_buoyancy_forcing(&mut u).unwrap();
+            u[1]
+        };
+        let base_flux = projected_flux(&mut solver, None);
+        let variant_flux = projected_flux(&mut solver, Some(0));
+        assert!(base_flux > 0.0, "the fixture must activate: {base_flux}");
+        assert!(
+            variant_flux > 0.0,
+            "the variant must activate: {variant_flux}"
+        );
+        assert!(
+            (base_flux - variant_flux).abs() > 1e-9,
+            "the active flow variant's response must change the projected flux: \
+             base={base_flux}, variant={variant_flux}"
+        );
     }
 }

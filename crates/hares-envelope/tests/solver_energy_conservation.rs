@@ -17,7 +17,9 @@ use hares_types::{
     DomainSolver, EnvironmentState, GridState, PortSlots, ThermalAccumulator, WeatherState, ZoneId,
     ZoneState,
 };
-use nalgebra::DMatrix;
+use nalgebra::{DMatrix, DVector};
+
+mod common;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -714,4 +716,172 @@ fn airflow_component_gains_close_at_the_committed_zone_temperature() {
              the committed temperature, whose physical gain is {at_committed:.6} W"
         );
     }
+}
+
+/// A warm slab can keep transferring heat after its radiant source switches
+/// off. That environment- and state-driven transfer must not be attributed to
+/// an empty set of thermal ports.
+#[test]
+fn environment_driven_buoyancy_does_not_create_a_port_receipt() {
+    let (mut solver, env, wiring) = common::floor_buoyancy_solver(DT_S, 24.0, 17.0, 20.0, true);
+    common::warm_zone_above_slab(&mut solver, &env, DT_S, 400.0, 24);
+    for _ in 0..24 {
+        let _ = solver
+            .resolve_new(
+                &common::radiant_ports(2_000.0),
+                &env,
+                Duration::from_secs_f64(DT_S),
+            )
+            .unwrap();
+    }
+
+    let _ = solver
+        .resolve_new(
+            &common::convective_ports(0.0),
+            &env,
+            Duration::from_secs_f64(DT_S),
+        )
+        .unwrap();
+    assert!(
+        solver.last_u_debug()[wiring.zone_col] > 0.0,
+        "the warm slab must still drive buoyancy after the port source stops"
+    );
+    assert_eq!(
+        solver.port_receipt_w(),
+        0.0,
+        "an empty port vector cannot deliver heat to the network"
+    );
+    assert_eq!(
+        solver.port_receipt_gap_w(),
+        0.0,
+        "an empty port vector has no receipt gap to explain"
+    );
+}
+
+/// A massless window's Schur map sends part of its surface source directly to
+/// the outdoor node. The completed step must account for that `W_E` fraction
+/// exactly once in both the full-system balance and the port reconciliation.
+#[test]
+fn massless_window_direct_external_path_closes_energy_accounts() {
+    use hares_envelope::boundary_rc::{
+        BoundaryInput, ExteriorTarget, InteriorLwrMethod, PrecomputedRCLayer,
+        TEMPERATURE_CAPACITANCE_MULTIPLIER_DEFAULT, ZoneInput, assemble_building_rc,
+        derive_zone_capacitances,
+    };
+    use hares_envelope::{InteriorSolarSurfaceInfo, InteriorSolarZoneConfig};
+
+    let area_m2 = 10.0;
+    let zone_caps = derive_zone_capacitances(
+        &[ZoneInput {
+            floor_area_m2: Some(48.0),
+            volume_m3: Some(129.6),
+            temperature_capacitance_multiplier: TEMPERATURE_CAPACITANCE_MULTIPLIER_DEFAULT,
+        }],
+        hares_physics::constants::SEA_LEVEL_PRESSURE_PA,
+    )
+    .unwrap();
+    let boundary = BoundaryInput {
+        area_m2,
+        interior_zone_idx: 0,
+        exterior: ExteriorTarget::Outdoor,
+        material_layers: Vec::new(),
+        precomputed_rc: Vec::<PrecomputedRCLayer>::new(),
+        fallback_r_m2_k_w: 0.5,
+        r_film_interior_m2_k_w: 0.12,
+        r_film_exterior_m2_k_w: 0.03,
+        framing_factor: None,
+        interior_emissivity: 0.9,
+        foundation_depth_m: 0.0,
+        reported_r_total_m2_k_w: None,
+        #[cfg(feature = "observe")]
+        used_default_r: false,
+    };
+    let (rc, _) =
+        assemble_building_rc(&[boundary], 1, &zone_caps, InteriorLwrMethod::StarMesh).unwrap();
+    let schur = rc.surface_schur_maps.get(&0).unwrap();
+    let external_fraction: f64 = schur.ext_weights.iter().map(|(_, weight)| weight).sum();
+    assert!(
+        external_fraction > 0.0,
+        "the massless window must have a direct external source fraction"
+    );
+
+    let n_states = rc.a_c.nrows();
+    let n_ext = rc.b_ext.ncols();
+    let surface_col = n_ext;
+    let zone_col = n_ext + 1;
+    let zone_row = rc.zone_state_rows[0];
+    let c_zone = zone_caps[0];
+    let mut b_c = DMatrix::zeros(n_states, n_ext + 2);
+    for row in 0..n_states {
+        for col in 0..n_ext {
+            b_c[(row, col)] = rc.b_ext[(row, col)];
+        }
+    }
+    for &(row, weight) in &schur.state_weights {
+        let node = rc.internal_node_order[row];
+        b_c[(row, surface_col)] = weight / rc.node_capacitances[&node];
+    }
+    b_c[(zone_row, zone_col)] = 1.0 / c_zone;
+    let mapping = OutputMapping {
+        output_count: 1,
+        node_to_output: vec![(zone_row, 0, 1.0)],
+        input_to_output: vec![],
+    };
+    let model = StateSpaceModel::from_continuous(&rc.a_c, &b_c, DT_S, &mapping).unwrap();
+    let wiring = StateSpaceWiring {
+        zone_state_indices: HashMap::from([(ZONE, zone_row)]),
+        zone_output_indices: HashMap::from([(ZONE, 0)]),
+        zone_sensible_input_indices: HashMap::from([(ZONE, zone_col)]),
+        outdoor_temp_input_indices: rc.outdoor_col.into_iter().collect(),
+        c_zone_j_k: HashMap::from([(ZONE, c_zone)]),
+        node_capacitances: rc.node_capacitances.clone(),
+        node_index: rc.node_index.clone(),
+        ..StateSpaceWiring::default()
+    };
+    let config = ThermalSolverConfig {
+        indoor_zone_id: ZONE,
+        interior_solar_zones: vec![InteriorSolarZoneConfig {
+            zone_id: ZONE,
+            surfaces: vec![InteriorSolarSurfaceInfo {
+                input_index: Some(surface_col),
+                area_m2,
+                solar_absorptance: 1.0,
+                radiation_frac: 1.0,
+                is_floor: false,
+                tilt_deg: 90.0,
+                azimuth_deg: 180.0,
+            }],
+        }],
+        ..ThermalSolverConfig::new(ZONE)
+    };
+    let env = one_zone_env(20.0, 5.0);
+    let mut solver = ThermalSolver::new(model.clone(), wiring, config, DT_S, &env, 20.0).unwrap();
+    let ports = common::radiant_ports(1_000.0);
+    let _ = solver
+        .resolve_new(&ports, &env, Duration::from_secs_f64(DT_S))
+        .unwrap();
+
+    let (gains, stored, loss) = solver.thermal_balance_terms();
+    let balance_residual = gains.iter().sum::<f64>() - stored - loss;
+    assert!(
+        balance_residual.abs() < 1e-9,
+        "the direct external fraction must close the full-system balance: {balance_residual}"
+    );
+
+    let mut port_input = DVector::zeros(model.input_dim());
+    port_input[surface_col] = 1_000.0;
+    let response = model.step(&DVector::zeros(n_states), &port_input);
+    let expected_receipt = c_zone * response[zone_row] / DT_S;
+    assert!(
+        (solver.port_receipt_w() - expected_receipt).abs() < 1e-9,
+        "the network receipt must match the independent dense response"
+    );
+    assert!(
+        (solver.port_receipt_w() + solver.port_receipt_gap_w() - 1_000.0).abs() < 1e-9,
+        "receipt plus direct external and within-step losses must equal the metered source"
+    );
+    assert!(
+        solver.port_receipt_gap_w() > 0.0,
+        "the direct external fraction must remain visible as an explained loss"
+    );
 }

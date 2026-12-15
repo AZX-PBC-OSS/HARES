@@ -16,9 +16,11 @@ use hares_types::{
     DomainSolver, EnvironmentState, GridState, PortSlots, ThermalAccumulator, WeatherState, ZoneId,
     ZoneState,
 };
-use nalgebra::DMatrix;
+use nalgebra::{DMatrix, DVector};
 
 const ZONE: ZoneId = ZoneId(1);
+
+mod common;
 const DT_S: f64 = 300.0;
 
 // ---------------------------------------------------------------------------
@@ -1032,4 +1034,495 @@ fn ground_coupled_rc_steady_state_is_isothermal_at_kusuda_temperature() {
              temperature: node {i} = {t:.9}°C vs {t_ground}°C"
         );
     }
+}
+
+/// A sunlit carpeted floor activates upward buoyancy even while the concrete
+/// core is still colder than the zone air, because the absorbed radiant gain
+/// lifts the reconstructed surface temperature through `R_th_ss · Q_s`. The
+/// flux transfers exactly from the surface column to the zone column.
+#[test]
+fn sunlit_floor_buoyancy_activates_above_a_cold_concrete_core() {
+    let (mut solver, env, wiring) = common::floor_buoyancy_solver(DT_S, 24.0, 17.0, 20.0, true);
+    common::warm_zone_above_slab(&mut solver, &env, DT_S, 400.0, 24);
+
+    let radiant_w = 2000.0;
+    solver
+        .prepare_inputs(&common::radiant_ports(radiant_w), &env)
+        .unwrap();
+    let u = solver.last_u_debug().to_vec();
+    let dq_up = u[wiring.zone_col];
+    assert!(
+        dq_up > 0.0,
+        "a sunlit floor must activate upward buoyancy: zone column got {dq_up} W"
+    );
+    // The surface column loses exactly what the zone column gains.
+    assert!(
+        (u[wiring.surface_col] + dq_up - radiant_w).abs() < 1e-9,
+        "surface column {} plus zone column {} must equal the injected {} W",
+        u[wiring.surface_col],
+        dq_up,
+        radiant_w
+    );
+}
+
+/// Without a radiant source the cold concrete core leaves the surface cooler
+/// than the zone air, so the projection is a strict no-op: neither column
+/// moves.
+#[test]
+fn cold_floor_buoyancy_is_a_strict_no_op() {
+    let (mut solver, env, wiring) = common::floor_buoyancy_solver(DT_S, 24.0, 17.0, 20.0, true);
+    common::warm_zone_above_slab(&mut solver, &env, DT_S, 400.0, 24);
+
+    solver
+        .prepare_inputs(&common::convective_ports(0.0), &env)
+        .unwrap();
+    let u = solver.last_u_debug().to_vec();
+    assert_eq!(
+        u[wiring.zone_col], 0.0,
+        "an inactive floor must not move the zone column"
+    );
+    assert_eq!(
+        u[wiring.surface_col], 0.0,
+        "an inactive floor must not move the surface column"
+    );
+}
+
+/// The buoyancy projection is a deterministic function of the state and
+/// inputs, so the prepare and integrate phases reproduce the same transfer
+/// when their inputs match: the two-phase path applies the floor physics once.
+#[test]
+fn floor_buoyancy_is_identical_in_prepare_and_integrate() {
+    let (mut solver, env, wiring) = common::floor_buoyancy_solver(DT_S, 24.0, 17.0, 20.0, true);
+    common::warm_zone_above_slab(&mut solver, &env, DT_S, 400.0, 24);
+
+    let ports = common::radiant_ports(2000.0);
+    solver.prepare_inputs(&ports, &env).unwrap();
+    let prepared = solver.last_u_debug().to_vec();
+
+    let mut out = hares_types::DomainUpdate::empty(hares_types::THERMAL);
+    solver.integrate(&ports, &env, &mut out).unwrap();
+    let integrated = solver.last_u_debug().to_vec();
+
+    assert!(
+        prepared[wiring.zone_col] > 0.0,
+        "the fixture must activate the projection"
+    );
+    assert_eq!(
+        prepared[wiring.zone_col], integrated[wiring.zone_col],
+        "the zone-column buoyancy transfer must be identical in both phases"
+    );
+    assert_eq!(
+        prepared[wiring.surface_col], integrated[wiring.surface_col],
+        "the surface-column buoyancy transfer must be identical in both phases"
+    );
+}
+
+/// Ideal capacity is solved against the pre-buoyancy inputs and folded
+/// together with the nonlinear upward floor buoyancy the integration
+/// rebuilds, so delivering the returned share through the ordinary two-phase
+/// path lands the zone on the requested target exactly once.
+#[test]
+fn floor_buoyancy_ideal_capacity_lands_on_target() {
+    let (mut solver, env, wiring) = common::floor_buoyancy_solver(DT_S, 24.0, 17.0, 20.0, true);
+    common::warm_zone_above_slab(&mut solver, &env, DT_S, 400.0, 24);
+    let target_c = 26.0;
+    let mut ports = common::radiant_ports(2000.0);
+    // Keep the same non-HVAC sensible gain used to establish the previous
+    // step's estimate, isolating buoyancy from schedule-change estimation.
+    ports.thermal[0].add(400.0, 0.0, 0.0, hares_types::ThermalCategory::InternalGain);
+    solver.prepare_inputs(&ports, &env).unwrap();
+    let prepared_zone_input = solver.last_u_debug()[wiring.zone_col];
+    let non_hvac_baseline = solver.snapshot_state().non_hvac_zone_input_w;
+    assert_eq!(non_hvac_baseline, vec![(ZONE, 400.0)]);
+    let capacity_w = solver.solve_ideal_capacity_for_target(ZONE, target_c);
+    assert!(capacity_w.is_finite() && capacity_w != 0.0);
+    let category = if capacity_w > 0.0 {
+        hares_types::ThermalCategory::HvacHeating
+    } else {
+        hares_types::ThermalCategory::HvacCooling
+    };
+    ports.thermal[0].add(capacity_w, 0.0, 0.0, category);
+
+    let mut out = hares_types::DomainUpdate::empty(hares_types::THERMAL);
+    solver.integrate(&ports, &env, &mut out).unwrap();
+    let integrated_zone_input = solver.last_u_debug()[wiring.zone_col];
+    // The integration adds the buoyancy transfer on top of the delivered share
+    // and the fixed non-HVAC baseline. The transfer is recomputed from the
+    // delivered zone input, so it differs from the prepare phase's; the
+    // invariant the solve targets is the pre-transfer input the delivered
+    // share plus the baseline reproduces.
+    let targeted_pre_transfer = capacity_w + 400.0;
+    let integrated_transfer = integrated_zone_input - targeted_pre_transfer;
+    let prepared_transfer = prepared_zone_input - 400.0;
+    assert!(
+        prepared_transfer > 0.0 && integrated_transfer > 0.0,
+        "both phases must carry a positive buoyancy transfer: \
+         prepared={prepared_transfer}, integrated={integrated_transfer}"
+    );
+    let actual_c = zone_temp(&out);
+    assert!(
+        (actual_c - target_c).abs() < 1e-9,
+        "ideal capacity must land on target with buoyancy active: \
+         target={target_c}, actual={actual_c}, capacity={capacity_w}"
+    );
+}
+
+/// The projection is contraction-stable at 60 s, 300 s and 3600 s timesteps:
+/// the corrected surface-air difference never amplifies, so a long run under a
+/// strong radiant source stays bounded and the transfer remains a cooling
+/// (positive) floor-to-air flux.
+#[test]
+fn floor_buoyancy_is_stable_across_timesteps() {
+    for dt_s in [60.0_f64, 300.0, 3600.0] {
+        let (mut solver, env, wiring) = common::floor_buoyancy_solver(dt_s, 24.0, 17.0, 20.0, true);
+        let warmup_steps = (24.0 * 300.0 / dt_s) as usize;
+        common::warm_zone_above_slab(&mut solver, &env, dt_s, 400.0, warmup_steps);
+
+        let mut peak_temp = f64::MIN;
+        for _ in 0..(24.0 * 3600.0 / dt_s) as usize {
+            let update = solver
+                .resolve_new(
+                    &common::radiant_ports(2000.0),
+                    &env,
+                    Duration::from_secs_f64(dt_s),
+                )
+                .unwrap();
+            let t = zone_temp(&update);
+            peak_temp = peak_temp.max(t);
+            let u = solver.last_u_debug();
+            assert!(
+                u[wiring.zone_col] >= 0.0,
+                "dt={dt_s}: the buoyancy transfer must never reverse sign: {} W",
+                u[wiring.zone_col]
+            );
+        }
+        // The synthetic slab's only loss path is its soil resistance, so a
+        // sustained 2 kW radiant source approaches a high but finite steady
+        // state. The point is boundedness: a projection that amplified the
+        // surface-air difference would diverge or go non-finite instead.
+        assert!(
+            peak_temp.is_finite() && peak_temp < 300.0,
+            "dt={dt_s}: a 2 kW radiant floor must stay bounded, peak {peak_temp:.1} °C"
+        );
+    }
+}
+
+/// The zone-air balance residual stays closed when a direct zone-air Norton
+/// surface column drives the zone row, and a simultaneous zone-sensible input
+/// is not counted twice. The independent oracle includes the direct input's
+/// ordinary within-step conduction residual, so any additional duplication is
+/// visible as an accounting error rather than hidden by a zero-input fixture.
+#[test]
+fn zone_air_balance_residual_closes_with_direct_norton_surface_columns() {
+    // Disable the buoyancy projection so the zone sensible column carries no
+    // input: the zone row is then driven purely by the direct Norton surface
+    // column, isolating the closure this extension provides.
+    let (mut solver, env, wiring) = common::floor_buoyancy_solver(DT_S, 24.0, 17.0, 20.0, false);
+    common::warm_zone_above_slab(&mut solver, &env, DT_S, 400.0, 24);
+
+    // The surface column drives the zone row through the Schur map, so its
+    // omission would show up directly in the residual.
+    assert!(
+        solver.b_d_zone_row_debug().unwrap()[wiring.surface_col].abs() > 0.0,
+        "the fixture must wire the surface column into the zone row"
+    );
+
+    let c_zone = hares_envelope::boundary_rc::derive_zone_capacitances(
+        &[hares_envelope::boundary_rc::ZoneInput {
+            floor_area_m2: Some(20.0),
+            volume_m3: Some(54.0),
+            temperature_capacitance_multiplier:
+                hares_envelope::boundary_rc::TEMPERATURE_CAPACITANCE_MULTIPLIER_DEFAULT,
+        }],
+        hares_physics::constants::SEA_LEVEL_PRESSURE_PA,
+    )
+    .unwrap()[0];
+    let (zone_row, _, _) = solver.zone_wiring_debug();
+    let a_row = solver.a_d_zone_row_debug().unwrap();
+    let b_row = solver.b_d_zone_row_debug().unwrap();
+    let mut worst_accounting_error_w = 0.0_f64;
+    for _ in 0..48 {
+        let previous = solver.state_vector().to_vec();
+        // A simultaneous direct zone-sensible input must be read exactly once
+        // through terms_w, not duplicated in zone_env_col_coeffs.
+        let mut ports = common::radiant_ports(2000.0);
+        ports.thermal[0].add(300.0, 0.0, 0.0, hares_types::ThermalCategory::InternalGain);
+        let _ = solver
+            .resolve_new(&ports, &env, Duration::from_secs_f64(DT_S))
+            .unwrap();
+        assert!(
+            solver.snapshot_state().last_coupling.is_empty(),
+            "this exact-closure fixture must remain on the uncoupled operator"
+        );
+        let u = solver.last_u_debug();
+        let next = solver.state_vector()[zone_row];
+        let stored_w = c_zone * (next - previous[zone_row]) / DT_S;
+        let matrix_exchange_w = c_zone / DT_S
+            * (a_row
+                .iter()
+                .zip(&previous)
+                .enumerate()
+                .map(|(row, (&coefficient, &temperature))| {
+                    let diagonal = if row == zone_row { 1.0 } else { 0.0 };
+                    (coefficient - diagonal) * temperature
+                })
+                .sum::<f64>()
+                + b_row
+                    .iter()
+                    .zip(u)
+                    .enumerate()
+                    .filter(|(col, _)| *col != wiring.zone_col)
+                    .map(|(_, (&coefficient, &input))| coefficient * input)
+                    .sum::<f64>());
+        let dense_residual_w = stored_w - u[wiring.zone_col] - matrix_exchange_w;
+        let accounting_error_w =
+            solver.component_gains().zone_air_balance_residual_w - dense_residual_w;
+        worst_accounting_error_w = worst_accounting_error_w.max(accounting_error_w.abs());
+    }
+    assert!(
+        worst_accounting_error_w < 1e-6,
+        "the diagnostic must match the independent zone-row accounting without \
+         double-counting zone-sensible input: worst {worst_accounting_error_w:.6} W"
+    );
+}
+
+/// The checkpoint carries both the corrected input vector and the raw
+/// pre-buoyancy background, so the trajectory and every input column resume
+/// bitwise.
+#[test]
+fn floor_buoyancy_checkpoint_resume_is_bitwise() {
+    let (mut continuous, env, _) = common::floor_buoyancy_solver(DT_S, 24.0, 17.0, 20.0, true);
+    common::warm_zone_above_slab(&mut continuous, &env, DT_S, 400.0, 24);
+    let ports = common::radiant_ports(2000.0);
+    let _ = continuous
+        .resolve_new(&ports, &env, Duration::from_secs_f64(DT_S))
+        .unwrap();
+    let snapshot = continuous.snapshot_state();
+
+    let (mut resumed, _, _) = common::floor_buoyancy_solver(DT_S, 24.0, 17.0, 20.0, true);
+    resumed.restore_state(&snapshot).unwrap();
+
+    for _ in 0..12 {
+        let expected = continuous
+            .resolve_new(&ports, &env, Duration::from_secs_f64(DT_S))
+            .unwrap();
+        let actual = resumed
+            .resolve_new(&ports, &env, Duration::from_secs_f64(DT_S))
+            .unwrap();
+        assert_eq!(actual.zone_temperatures_c.len(), 1);
+        assert_eq!(expected.zone_temperatures_c.len(), 1);
+        assert_eq!(
+            actual.zone_temperatures_c[0].1.to_bits(),
+            expected.zone_temperatures_c[0].1.to_bits(),
+            "resumed zone trajectory must be bitwise identical"
+        );
+        assert_eq!(
+            actual.custom_payload, expected.custom_payload,
+            "resumed diagnostics must be identical"
+        );
+        for (&actual, &expected) in resumed.last_u_debug().iter().zip(continuous.last_u_debug()) {
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "the corrected input vector must resume bitwise"
+            );
+        }
+    }
+}
+
+/// The first ideal-capacity solve after a checkpoint restore must reproduce
+/// the source solver before the next prepare rebuilds the step's inputs.
+#[test]
+fn floor_buoyancy_ideal_capacity_restore_is_bitwise() {
+    let (mut written, env, _) = common::floor_buoyancy_solver(DT_S, 24.0, 17.0, 20.0, true);
+    common::warm_zone_above_slab(&mut written, &env, DT_S, 400.0, 24);
+    let ports = common::radiant_ports(2000.0);
+    let _ = written
+        .resolve_new(&ports, &env, Duration::from_secs_f64(DT_S))
+        .unwrap();
+    let expected = written.solve_ideal_capacity_for_target(ZONE, 26.0);
+    let snapshot = written.snapshot_state();
+
+    let (mut restored, _, _) = common::floor_buoyancy_solver(DT_S, 24.0, 17.0, 20.0, true);
+    restored.restore_state(&snapshot).unwrap();
+    let actual = restored.solve_ideal_capacity_for_target(ZONE, 26.0);
+
+    assert_eq!(
+        actual.to_bits(),
+        expected.to_bits(),
+        "the first post-restore capacity must match the written run: \
+         actual={actual}, expected={expected}"
+    );
+}
+
+/// Two coupled slabs share the zone radiation star. Each floor's projection
+/// runs sequentially against the live input vector, so the second sees the
+/// first's corrected surface source through its cross Thevenin term, and the
+/// total transfer still conserves the First Law exactly.
+#[test]
+fn two_coupled_slabs_project_sequentially_and_conserve() {
+    use hares_envelope::FloorBuoyancySurface;
+
+    // states: 0 zone air, 1 slab A, 2 slab B
+    // inputs: 0 outdoor, 1 zone sensible, 2 slab A surface, 3 slab B surface
+    let (cz, ca, cb) = (500_000.0_f64, 200_000.0, 200_000.0);
+    let (ua, ub, uo) = (100.0_f64, 100.0, 50.0);
+    let a_c = DMatrix::from_row_slice(
+        3,
+        3,
+        &[
+            -(ua + ub + uo) / cz,
+            ua / cz,
+            ub / cz,
+            ua / ca,
+            -ua / ca,
+            0.0,
+            ub / cb,
+            0.0,
+            -ub / cb,
+        ],
+    );
+    let b_c = DMatrix::from_row_slice(
+        3,
+        4,
+        &[
+            uo / cz,
+            1.0 / cz,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0 / ca,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0 / cb,
+        ],
+    );
+    let mapping = OutputMapping {
+        output_count: 1,
+        node_to_output: vec![(0, 0, 1.0)],
+        input_to_output: vec![],
+    };
+    let model = StateSpaceModel::from_continuous(&a_c, &b_c, DT_S, &mapping).unwrap();
+    let wiring = StateSpaceWiring {
+        zone_state_indices: HashMap::from([(ZONE, 0)]),
+        zone_output_indices: HashMap::from([(ZONE, 0)]),
+        zone_sensible_input_indices: HashMap::from([(ZONE, 1)]),
+        outdoor_temp_input_indices: vec![0],
+        ground_temp_input_indices: vec![],
+        ground_temp_input_depths_m: vec![],
+        indoor_temp_input_indices: vec![],
+        solar_input_indices: HashMap::new(),
+        c_zone_j_k: HashMap::from([(ZONE, cz)]),
+        node_capacitances: HashMap::new(),
+        node_index: HashMap::new(),
+    };
+
+    let tilt_deg = 180.0_f64;
+    let c_up = 9.482 / (7.238 - 1.0);
+    let h_static = 0.948;
+    let surface = |surface_col: usize, cross_col: usize| FloorBuoyancySurface {
+        surface_input_col: surface_col,
+        zone_state_row: 0,
+        zone_input_col: 1,
+        area_m2: 20.0,
+        c_up_w_m2_k43: c_up,
+        h_static_w_m2_k: h_static,
+        x_thresh_k: (h_static / c_up).powi(3),
+        r_th_k_w: 0.01,
+        temp_from_state: Vec::new(),
+        temp_from_ext: vec![(0, 1.0)],
+        cross_surface_inputs: vec![(cross_col, 0.005)],
+    };
+    let config = ThermalSolverConfig {
+        indoor_zone_id: ZONE,
+        interior_solar_zones: vec![InteriorSolarZoneConfig {
+            zone_id: ZONE,
+            surfaces: vec![
+                InteriorSolarSurfaceInfo {
+                    input_index: Some(2),
+                    area_m2: 20.0,
+                    solar_absorptance: 0.9,
+                    radiation_frac: 1.0,
+                    is_floor: true,
+                    tilt_deg,
+                    azimuth_deg: 180.0,
+                },
+                InteriorSolarSurfaceInfo {
+                    input_index: Some(3),
+                    area_m2: 20.0,
+                    solar_absorptance: 0.9,
+                    radiation_frac: 1.0,
+                    is_floor: true,
+                    tilt_deg,
+                    azimuth_deg: 180.0,
+                },
+            ],
+        }],
+        floor_buoyancy_surfaces: vec![surface(2, 3), surface(3, 2)],
+        ..ThermalSolverConfig::new(ZoneId(1))
+    };
+
+    let r_eff_a = 0.01 + model.b_eff()[(0, 1)] - model.b_eff()[(0, 2)];
+    let r_eff_b = 0.01 + model.b_eff()[(0, 1)] - model.b_eff()[(0, 3)];
+    let oracle_model = model.clone();
+    let env = make_env(24.0, 30.0, 30.0);
+    let mut solver = ThermalSolver::new(model, wiring, config, DT_S, &env, 24.0).unwrap();
+    let initial = DVector::from_column_slice(solver.state_vector());
+    let ports = common::radiant_ports(4000.0);
+    solver.prepare_inputs(&ports, &env).unwrap();
+    let u = solver.last_u_debug().to_vec();
+
+    let q_a = 2000.0 - u[2];
+    let q_b = 2000.0 - u[3];
+    assert!(q_a > 0.0, "slab A must activate: q_a={q_a} W");
+    assert!(q_b > 0.0, "slab B must activate: q_b={q_b} W");
+    fn expected_transfer(x0: f64, r_eff: f64, area: f64, c_up: f64, h_static: f64) -> f64 {
+        let mut lo = 0.0_f64;
+        let mut hi = x0;
+        for _ in 0..100 {
+            let x = 0.5 * (lo + hi);
+            let delta_h = (c_up * x.cbrt() - h_static).max(0.0);
+            let residual = x + r_eff * area * delta_h * x - x0;
+            if residual > 0.0 {
+                hi = x;
+            } else {
+                lo = x;
+            }
+        }
+        let x = 0.5 * (lo + hi);
+        (c_up * x.cbrt() - h_static).max(0.0) * area * x
+    }
+    let raw_input = DVector::from_vec(vec![30.0, 0.0, 2_000.0, 2_000.0]);
+    let base_next = oracle_model.step(&initial, &raw_input);
+    let x0_a = 30.0 + 0.01 * 2_000.0 + 0.005 * 2_000.0 - base_next[0];
+    let expected_a = expected_transfer(x0_a, r_eff_a, 20.0, c_up, h_static);
+    let mut after_a = raw_input.clone();
+    after_a[1] += expected_a;
+    after_a[2] -= expected_a;
+    let base_next_after_a = oracle_model.step(&initial, &after_a);
+    let x0_b = 30.0 + 0.01 * 2_000.0 + 0.005 * (2_000.0 - expected_a) - base_next_after_a[0];
+    let expected_b = expected_transfer(x0_b, r_eff_b, 20.0, c_up, h_static);
+    assert!(
+        (q_a - expected_a).abs() < 1e-6,
+        "the first slab must satisfy its independent scalar balance: \
+         actual={q_a}, expected={expected_a}"
+    );
+    assert!(
+        (q_b - expected_b).abs() < 1e-6,
+        "the second slab must use the first slab's corrected source in its \
+         independent scalar balance: actual={q_b}, expected={expected_b}"
+    );
+    assert!(
+        (u[1] - (q_a + q_b)).abs() < 1e-9,
+        "the zone column must receive exactly the two transfers: {} vs {}",
+        u[1],
+        q_a + q_b
+    );
+    assert!(
+        (u[2] + u[3] + u[1] - 4000.0).abs() < 1e-9,
+        "the two surface columns plus the zone column must equal the injected 4000 W"
+    );
 }

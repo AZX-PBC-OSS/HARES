@@ -1,0 +1,308 @@
+//! Shared fixtures for the thermal-solver integration tests.
+//!
+//! Kept in `tests/common/` so the floor buoyancy fixture is defined once and
+//! consumed by both the physics regression suite and the zero-allocation
+//! witness, rather than copy-pasted per test binary.
+//!
+//! Each consuming test binary uses a subset of these helpers, so the module
+//! allows dead code rather than warning per binary about the helpers its
+//! sibling uses.
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use chrono::{FixedOffset, TimeZone};
+use hares_envelope::boundary_rc::{
+    BoundaryInput, ExteriorTarget, InteriorLwrMethod, PrecomputedRCLayer,
+    TEMPERATURE_CAPACITANCE_MULTIPLIER_DEFAULT, ZoneInput, assemble_building_rc,
+    derive_zone_capacitances,
+};
+use hares_envelope::{
+    FloorBuoyancySurface, InteriorSolarSurfaceInfo, InteriorSolarZoneConfig, OutputMapping,
+    StateSpaceModel, StateSpaceWiring, ThermalSolver, ThermalSolverConfig,
+};
+use hares_types::{
+    DomainSolver, EnvironmentState, GridState, PortSlots, ThermalAccumulator, WeatherState, ZoneId,
+    ZoneState,
+};
+use nalgebra::DMatrix;
+
+/// The single conditioned zone the fixtures build.
+pub const ZONE: ZoneId = ZoneId(1);
+
+/// Input columns and geometry of the floor buoyancy fixture.
+pub struct FloorBuoyancyWiring {
+    pub surface_col: usize,
+    pub zone_col: usize,
+}
+
+/// A one-zone environment for the floor buoyancy fixture.
+pub fn floor_buoyancy_env(zone_init_c: f64, ground_temp_c: f64) -> EnvironmentState {
+    EnvironmentState {
+        ambient_other_space_c: hares_types::AmbientOtherSpaceTemps::default(),
+        zones: vec![ZoneState {
+            id: ZONE,
+            temperature_c: zone_init_c,
+            humidity_ratio: 0.008,
+            volume_m3: 54.0,
+        }],
+        weather: WeatherState {
+            outdoor_temp_c: 30.0,
+            outdoor_humidity_ratio: 0.004,
+            outdoor_wet_bulb_c: 25.0,
+            outdoor_enthalpy_j_kg: 22_800.0,
+            wind_speed_m_s: 2.0,
+            wind_dir_deg: 0.0,
+            ground_temp_c,
+            sky_temp_c: 20.0,
+            pressure_kpa: 101.325,
+            solar_irradiance: vec![],
+            ghi_w_m2: 0.0,
+            dni_w_m2: 0.0,
+            dhi_w_m2: 0.0,
+            solar_altitude_deg: 0.0,
+            solar_azimuth_deg: 180.0,
+            mains_temp_c: 15.0,
+            rainfall_m: 0.0,
+            ground_albedo: 0.2,
+            ground_t_mean_c: ground_temp_c,
+            ground_t_amplitude_c: 0.0,
+            ground_phase_day: 35.0,
+            day_of_year: 1.0,
+        },
+        grid: GridState {
+            voltage_pu: 1.0,
+            frequency_hz: 60.0,
+            nominal_frequency_hz: 60.0,
+            island_bus_voltage_pu: None,
+            main_energized_fraction: 1.0,
+            sub_buses: Vec::new(),
+        },
+        schedule_row: None,
+        unavailable_periods: hares_types::UnavailablePeriodState::default(),
+        domains: hares_types::DomainSlots::default(),
+        equipment_telemetry: std::collections::HashMap::new(),
+        dst_offset_secs: 0,
+        current_time: FixedOffset::east_opt(0)
+            .unwrap()
+            .with_ymd_and_hms(2026, 1, 15, 12, 0, 0)
+            .single()
+            .expect("valid timestamp"),
+        time_res: chrono::Duration::seconds(300),
+        price_signal: Default::default(),
+        electrical: Default::default(),
+        equipment_core: Default::default(),
+    }
+}
+
+/// Builds a one-zone solver whose concrete slab is wired with the exact
+/// StarMesh Schur surface map and a floor buoyancy surface entry, so the
+/// upward buoyancy projection runs on the real assembled network.
+///
+/// The slab's interior film is the ASHRAE Simple winter downward floor value
+/// (`1 / 0.948 m²·K/W`), matching the production static film the projection
+/// enhances above. The radiant port gain reaches the surface column through
+/// `interior_solar_zones` with `radiation_frac = 1.0`. `enable_buoyancy`
+/// selects whether the projection entry is wired, so the same fixture can
+/// witness the projection's effect or isolate the surrounding accounting.
+pub fn floor_buoyancy_solver(
+    dt_s: f64,
+    zone_init_c: f64,
+    ground_temp_c: f64,
+    area_m2: f64,
+    enable_buoyancy: bool,
+) -> (ThermalSolver, EnvironmentState, FloorBuoyancyWiring) {
+    let zone_caps = derive_zone_capacitances(
+        &[ZoneInput {
+            floor_area_m2: Some(area_m2),
+            volume_m3: Some(area_m2 * 2.7),
+            temperature_capacitance_multiplier: TEMPERATURE_CAPACITANCE_MULTIPLIER_DEFAULT,
+        }],
+        hares_physics::constants::SEA_LEVEL_PRESSURE_PA,
+    )
+    .unwrap();
+
+    let r_film_int = 1.0 / 0.948;
+    let boundaries = vec![BoundaryInput {
+        area_m2,
+        interior_zone_idx: 0,
+        exterior: ExteriorTarget::Ground,
+        material_layers: vec![],
+        precomputed_rc: vec![
+            PrecomputedRCLayer {
+                resistance_m2_k_w: 1.0,
+                capacitance_kj_m2_k: 0.0,
+            },
+            PrecomputedRCLayer {
+                resistance_m2_k_w: 0.2,
+                capacitance_kj_m2_k: 5.0,
+            },
+        ],
+        fallback_r_m2_k_w: 2.5,
+        r_film_interior_m2_k_w: r_film_int,
+        r_film_exterior_m2_k_w: 0.0,
+        framing_factor: None,
+        interior_emissivity: 0.9,
+        foundation_depth_m: 0.0,
+        reported_r_total_m2_k_w: None,
+        #[cfg(feature = "observe")]
+        used_default_r: false,
+    }];
+
+    let (rc, _) = assemble_building_rc(&boundaries, 1, &zone_caps, InteriorLwrMethod::StarMesh)
+        .expect("slab RC assembly");
+    let schur = rc
+        .surface_schur_maps
+        .get(&0)
+        .expect("the slab carries a surface Schur map")
+        .clone();
+
+    let n_states = rc.a_c.nrows();
+    let n_ext = rc.b_ext.ncols();
+    let surface_col = n_ext;
+    let zone_col = n_ext + 1;
+    let mut b_c = DMatrix::<f64>::zeros(n_states, n_ext + 2);
+    for row in 0..n_states {
+        for col in 0..n_ext {
+            b_c[(row, col)] = rc.b_ext[(row, col)];
+        }
+    }
+    let mut c_by_row = vec![0.0_f64; n_states];
+    for (node, &row) in &rc.node_index {
+        c_by_row[row] = rc.node_capacitances[node];
+    }
+    for &(row, weight) in &schur.state_weights {
+        b_c[(row, surface_col)] = weight / c_by_row[row];
+    }
+    let zone_row = rc.zone_state_rows[0];
+    let c_zone = c_by_row[zone_row];
+    b_c[(zone_row, zone_col)] = 1.0 / c_zone;
+
+    let mapping = OutputMapping {
+        output_count: 1,
+        node_to_output: vec![(zone_row, 0, 1.0)],
+        input_to_output: vec![],
+    };
+    let model = StateSpaceModel::from_continuous(&rc.a_c, &b_c, dt_s, &mapping).unwrap();
+
+    let wiring = StateSpaceWiring {
+        zone_state_indices: HashMap::from([(ZONE, zone_row)]),
+        zone_output_indices: HashMap::from([(ZONE, 0)]),
+        zone_sensible_input_indices: HashMap::from([(ZONE, zone_col)]),
+        outdoor_temp_input_indices: rc.outdoor_col.into_iter().collect(),
+        ground_temp_input_indices: rc.ground_cols.iter().map(|(_, c)| *c).collect(),
+        ground_temp_input_depths_m: rc.ground_cols.iter().map(|(d, _)| *d).collect(),
+        indoor_temp_input_indices: vec![],
+        solar_input_indices: HashMap::new(),
+        c_zone_j_k: HashMap::from([(ZONE, c_zone)]),
+        node_capacitances: rc.node_capacitances.clone(),
+        node_index: rc.node_index.clone(),
+    };
+
+    let tilt_deg = 180.0_f64;
+    let abs_cos = libm::cos(tilt_deg.to_radians()).abs();
+    let c_up = 9.482 / (7.238 - abs_cos);
+    let h_static = 0.948;
+    let surface = FloorBuoyancySurface {
+        surface_input_col: surface_col,
+        zone_state_row: zone_row,
+        zone_input_col: zone_col,
+        area_m2,
+        c_up_w_m2_k43: c_up,
+        h_static_w_m2_k: h_static,
+        x_thresh_k: (h_static / c_up).powi(3),
+        r_th_k_w: schur.r_th_k_w,
+        temp_from_state: schur.state_weights.clone(),
+        temp_from_ext: schur.ext_weights.clone(),
+        cross_surface_inputs: Vec::new(),
+    };
+    let config = ThermalSolverConfig {
+        indoor_zone_id: ZONE,
+        interior_solar_zones: vec![InteriorSolarZoneConfig {
+            zone_id: ZONE,
+            surfaces: vec![InteriorSolarSurfaceInfo {
+                input_index: Some(surface_col),
+                area_m2,
+                solar_absorptance: 0.9,
+                radiation_frac: 1.0,
+                is_floor: true,
+                tilt_deg,
+                azimuth_deg: 180.0,
+            }],
+        }],
+        floor_buoyancy_surfaces: if enable_buoyancy {
+            vec![surface]
+        } else {
+            Vec::new()
+        },
+        ..ThermalSolverConfig::new(ZoneId(1))
+    };
+
+    let mut env = floor_buoyancy_env(zone_init_c, ground_temp_c);
+    // Keep the environment's declared timestep aligned with the solver's, so
+    // the inherent `prepare_inputs`/`integrate` entry points pass their
+    // runtime-timestep check for any fixture timestep.
+    env.time_res = chrono::Duration::milliseconds((dt_s * 1000.0) as i64);
+    let solver =
+        ThermalSolver::new(model, wiring, config, dt_s, &env, zone_init_c).expect("solver init");
+    (
+        solver,
+        env,
+        FloorBuoyancyWiring {
+            surface_col,
+            zone_col,
+        },
+    )
+}
+
+/// A radiant port accumulator with the given radiant gain.
+pub fn radiant_ports(radiant_w: f64) -> PortSlots {
+    let mut acc = ThermalAccumulator::new(ZONE);
+    acc.add(
+        0.0,
+        radiant_w,
+        0.0,
+        hares_types::ThermalCategory::InternalGain,
+    );
+    PortSlots {
+        thermal: vec![acc],
+        ..Default::default()
+    }
+}
+
+/// A convective port accumulator holding the zone air warm while the concrete
+/// core cools toward the ground, establishing `T_slab < T_air`.
+pub fn convective_ports(convective_w: f64) -> PortSlots {
+    let mut acc = ThermalAccumulator::new(ZONE);
+    acc.add(
+        convective_w,
+        0.0,
+        0.0,
+        hares_types::ThermalCategory::InternalGain,
+    );
+    PortSlots {
+        thermal: vec![acc],
+        ..Default::default()
+    }
+}
+
+/// Warm the zone air above the slab core, then return the solver ready for the
+/// measurement step.
+pub fn warm_zone_above_slab(
+    solver: &mut ThermalSolver,
+    env: &EnvironmentState,
+    dt_s: f64,
+    warmup_gain_w: f64,
+    steps: usize,
+) {
+    for _ in 0..steps {
+        let _ = solver
+            .resolve_new(
+                &convective_ports(warmup_gain_w),
+                env,
+                Duration::from_secs_f64(dt_s),
+            )
+            .unwrap();
+    }
+}
