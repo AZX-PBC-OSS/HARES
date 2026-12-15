@@ -14,8 +14,8 @@ Every callable, class and keyword added to, changed in or removed from
 replacement, plus the user-visible behavior changes in the same surfaces.
 
 - Changed: distributed wheels are now CPython Limited API (`abi3`) wheels
-  tagged `cp312-abi3`, so a single wheel installs on every CPython 3.12 and
-  3.13 environment instead of one build per interpreter minor version. The
+  tagged `cp312-abi3`, so one wheel per supported platform installs on both
+  CPython 3.12 and 3.13 instead of one build per interpreter minor version. The
   extension build emits an interpreter rpath only for targets that embed
   `libpython` (Rust tests and benches), so shipped extensions never record
   the build host's Python library path and link no host `libpython`.
