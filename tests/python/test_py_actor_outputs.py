@@ -163,6 +163,61 @@ def test_python_actor_rejects_case_folded_reactive_units():
             OutputVariable("reactive_var", bad, "power")
 
 
+@pytest.mark.parametrize(
+    ("unit", "kind", "aggregation", "across_homes"),
+    [
+        ("C", "power", None, None),
+        ("kg/kg", "power", None, None),
+        ("var", "energy", None, None),
+        ("kW", "energy", None, None),
+        ("C", "energy", None, None),
+        ("W", "quantity", "mean", "sum"),
+        ("var", "state", None, None),
+        ("kVAR", "ratio", None, None),
+        ("kWh", "state", None, None),
+        ("J", "temperature", None, None),
+    ],
+)
+def test_python_actor_rejects_mismatched_power_or_energy_unit_and_kind(
+    unit: str,
+    kind: str,
+    aggregation: str | None,
+    across_homes: str | None,
+):
+    """Power kinds require power units, power units require ``power``,
+    energy kinds require energy units, and energy units require ``energy``
+    (step flow) or ``quantity`` (stored stock)."""
+    from hares import OutputVariable
+
+    with pytest.raises(ValueError, match="unit"):
+        OutputVariable(
+            "x",
+            unit,
+            kind,
+            aggregation=aggregation,
+            across_homes=across_homes,
+        )
+
+
+def test_python_actor_accepts_energy_units_for_step_energy_and_stock_quantity():
+    """Energy units (``kWh``, ``J``) are valid for both step energy flows
+    (``kind='energy'``) and stored energy stocks (``kind='quantity'``)."""
+    from hares import OutputVariable
+
+    step_kwh = OutputVariable("step_energy_kwh", "kWh", "energy")
+    step_j = OutputVariable("step_energy_j", "J", "energy")
+    stock_kwh = OutputVariable(
+        "stored_energy_kwh",
+        "kWh",
+        "quantity",
+        aggregation="mean",
+        across_homes="sum",
+    )
+    assert step_kwh.unit == "kWh" and step_kwh.kind == "energy"
+    assert step_j.unit == "J" and step_j.kind == "energy"
+    assert stock_kwh.unit == "kWh" and stock_kwh.kind == "quantity"
+
+
 def test_python_actor_enum_output_decodes_labels():
     from hares import OutputVariable
 

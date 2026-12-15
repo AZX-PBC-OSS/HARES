@@ -27,9 +27,13 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   `KilovoltAmpereReactive` variant name in place of the old
   `VoltAmpereReactive` spelling for the `kVAR` columns; the pre-1.0
   surface has no persisted catalogue files, so no migration is needed.
+  `OutputVariable` now validates power and energy unit/kind pairing at
+  construction (power kinds require power units, power units require
+  `kind="power"`, energy kinds require energy units, and energy units
+  require `kind="energy"` or `kind="quantity"`).
 
-- Added: `Unit::KilovoltAmpereReactive` (`kVAR`), `Unit::from_symbol`
-  accepts `"var"` and `"kVAR"` (and still rejects `"VAR"` and
+- Added: `Unit::KilovoltAmpereReactive` (`kVAR`), `"var"` and `"kVAR"`
+  support in `Unit::from_symbol` (which continues to reject `"VAR"` and
   `"kvar"`), `TelemetryField::power_var` for custom equipment, and the
   Python `OutputVariable(unit="var")` declaration for actors.
 

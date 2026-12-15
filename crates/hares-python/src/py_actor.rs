@@ -254,6 +254,28 @@ impl PyOutputVariable {
                  {KIND_CHOICES}"
             )));
         }
+        if kind == "power" && !parsed_unit.is_power() {
+            return Err(PyValueError::new_err(format!(
+                "output variable '{name}': kind 'power' needs a power unit, not '{unit}'"
+            )));
+        }
+        if kind == "energy" && !parsed_unit.is_energy() {
+            return Err(PyValueError::new_err(format!(
+                "output variable '{name}': kind 'energy' needs an energy unit, not '{unit}'"
+            )));
+        }
+        if parsed_unit.is_power() && kind != "power" {
+            return Err(PyValueError::new_err(format!(
+                "output variable '{name}': power unit '{unit}' must be declared with kind \
+                 'power', not '{kind}'"
+            )));
+        }
+        if parsed_unit.is_energy() && !matches!(kind.as_str(), "energy" | "quantity") {
+            return Err(PyValueError::new_err(format!(
+                "output variable '{name}': energy unit '{unit}' must be declared with kind \
+                 'energy' or 'quantity', not '{kind}'"
+            )));
+        }
         let parsed_aggregation = match aggregation.as_deref() {
             None => match kind_default_aggregation(&kind) {
                 Some(default) => default,

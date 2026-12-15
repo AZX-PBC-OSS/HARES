@@ -1,12 +1,15 @@
-//! The RL observation plan's zero-allocation and bitwise contracts.
+//! The RL observation plan's zero-allocation, unit-metadata, and bitwise contracts.
 //!
 //! The plan is built once per episode from the environment's field list
 //! against a built dwelling; every step reads through it into a
-//! caller-owned buffer. Two contracts are pinned here:
+//! caller-owned buffer. Three contracts are pinned here:
 //!
 //! - `observe_into_allocates_nothing_after_the_first_step`: after the
 //!   executor's first pass, 96 `observe_into` calls allocate nothing
 //!   (the counting allocator installed on this test binary);
+//! - `observation_plan_labels_reactive_power_as_si_var`: `reactive_power_var`
+//!   carries the base SI `var` unit and matches `DwellingTelemetry.reactive_power_var`
+//!   on bits;
 //! - `observation_plan_matches_to_observation_vec`: the plan's values
 //!   equal `to_observation_vec`'s on bits, on the dwelling-direct and the
 //!   telemetry-snapshot executors, including the NaN row before the first

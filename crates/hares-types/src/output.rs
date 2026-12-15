@@ -258,7 +258,42 @@ impl Unit {
             Self::ThermPerHour => {
                 (Power::new::<watt>(value) * Time::new::<uom::si::time::hour>(1.0)).get::<therm>()
             }
-            _ => value,
+            Self::None
+            | Self::Dimensionless
+            | Self::Celsius
+            | Self::Watt
+            | Self::VoltAmpere
+            | Self::VoltAmpereReactive
+            | Self::WattPerSquareMeter
+            | Self::Second
+            | Self::Minute
+            | Self::Degree
+            | Self::Volt
+            | Self::Hertz
+            | Self::Ampere
+            | Self::AmpereHour
+            | Self::JoulePerKilogramKelvin
+            | Self::KilowattHourPerMile
+            | Self::KilogramPerSecond
+            | Self::CubicMeterPerSecond
+            | Self::KilogramPerCubicMeter
+            | Self::KilogramPerKilogram
+            | Self::Pascal
+            | Self::Kilopascal
+            | Self::MeterPerSecond
+            | Self::LitrePerDay
+            | Self::Joule
+            | Self::JoulePerMeter
+            | Self::JoulePerKelvin
+            | Self::WattPerSecond
+            | Self::CubicMeter
+            | Self::WattPerKelvin
+            | Self::Count
+            | Self::Byte
+            | Self::Percent
+            | Self::Fraction
+            | Self::Code
+            | Self::Boolean => value,
         }
     }
 
@@ -280,7 +315,42 @@ impl Unit {
             Self::ThermPerHour => {
                 (Energy::new::<therm>(value) / Time::new::<uom::si::time::hour>(1.0)).get::<watt>()
             }
-            _ => value,
+            Self::None
+            | Self::Dimensionless
+            | Self::Celsius
+            | Self::Watt
+            | Self::VoltAmpere
+            | Self::VoltAmpereReactive
+            | Self::WattPerSquareMeter
+            | Self::Second
+            | Self::Minute
+            | Self::Degree
+            | Self::Volt
+            | Self::Hertz
+            | Self::Ampere
+            | Self::AmpereHour
+            | Self::JoulePerKilogramKelvin
+            | Self::KilowattHourPerMile
+            | Self::KilogramPerSecond
+            | Self::CubicMeterPerSecond
+            | Self::KilogramPerCubicMeter
+            | Self::KilogramPerKilogram
+            | Self::Pascal
+            | Self::Kilopascal
+            | Self::MeterPerSecond
+            | Self::LitrePerDay
+            | Self::Joule
+            | Self::JoulePerMeter
+            | Self::JoulePerKelvin
+            | Self::WattPerSecond
+            | Self::CubicMeter
+            | Self::WattPerKelvin
+            | Self::Count
+            | Self::Byte
+            | Self::Percent
+            | Self::Fraction
+            | Self::Code
+            | Self::Boolean => value,
         }
     }
 }
