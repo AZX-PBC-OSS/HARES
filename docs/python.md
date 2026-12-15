@@ -1181,6 +1181,45 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-15: ground-coupled envelope physics. A below-grade
+  `<FoundationWall>` resolves through a typed SI construction and the ISO
+  13370:2017 steady-state and whole-basement periodic wall model (with the
+  ground-coupled wall split into a below-grade boundary plus an outdoor
+  above-grade strip and the attached apertures reattached), a slab's
+  whole-slab insulation sits below the concrete capacitor, the StarMesh
+  slab surface takes the exact Schur/Norton solar and radiant injection,
+  and a floor warmer than the zone air gains the conservative TARP upward
+  buoyancy. The change removes the legacy `Soil-12in` / `*FicR`
+  over-coupling, so the ground-coupled winter heating draw falls and the
+  summer cooling draw rises toward the physical value.
+
+  Nine of the eleven default manifests re-capture:
+  `consumer_shape_900s`, `der_pv_battery_900s`,
+  `der_pv_battery_ev_900s`, `economizer_shoulder_season`,
+  `fleet_mixed_offset`, `full_year_hourly`, `leap_year_february_900s`,
+  `month_boundary_billing_3600s`, and `weather_wrap_900s`; the DST
+  `full_year_900s_dst` re-captures under `-F dst`. Measured envelope-load
+  movements: `full_year_hourly` heating `8003.63` to `7957.43 kWh` and
+  cooling `492.93` to `510.08 kWh`; `consumer_shape_900s` heating `1611.42`
+  to `1577.95 kWh` and cooling `3497.48` to `3521.20 kWh`;
+  `full_year_900s_dst` heating `10053.17` to `9990.32 kWh` and cooling
+  `352.44` to `375.24 kWh`; `economizer_shoulder_season` heating `222.31`
+  to `219.53 kWh`; `month_boundary_billing_3600s` heating `652.02` to
+  `648.93 kWh`; `weather_wrap_900s` heating `284.99` to `283.69 kWh`;
+  `leap_year_february_900s` heating `192.38` to `191.76 kWh`; and
+  `der_pv_battery_900s` now delivers `2.16 kWh` of cooling where the legacy
+  path delivered none, moving its cooling COP and seasonal EER from null to
+  `2.4983` and `8.5246`. `fleet_same_offset_300s` (a building with neither
+  a slab nor a ground-coupled wall) and `resstock_2025_fleet` (three
+  crawlspace homes with no conditioned slab) stay bitwise identical.
+
+  `CHECKPOINT_VERSION` moves from `32` to `33` and the thermal snapshot
+  schema from `3` to `4`: the snapshot now carries the pre-buoyancy input
+  vector `floor_buoyancy_pre_u`, so a v32 checkpoint is refused and a v33
+  continuous-versus-resumed run stays bitwise identical. The physics is
+  recorded in `docs/PHYSICS_DECISIONS.md` and `docs/alignment/DIVERGENCES.md`
+  D-048 and D-049.
+
 - 2026-12-16: ResStock CSV weather now evaluates at the barometric pressure of
   each dwelling's resolved site elevation instead of the parse-time sea-level
   placeholder. The simplified 8-column CSV carries no pressure column, so the

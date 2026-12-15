@@ -1207,6 +1207,33 @@ fn floor_buoyancy_is_stable_across_timesteps() {
     }
 }
 
+/// Cooling autosizing must include the same upward floor convection as the
+/// runtime solver. A warm design-day ground temperature heats the slab above
+/// the zone setpoint, so enhancing that upward path increases the cooling load.
+#[test]
+fn cooling_design_day_applies_upward_floor_buoyancy() {
+    let site = hares_envelope::thermal_solver::SiteLocation {
+        latitude_deg: 39.7,
+        longitude_deg: -105.0,
+        elevation_m: 0.0,
+    };
+    let (with_buoyancy, _, _) = common::floor_buoyancy_solver(DT_S, 24.0, 17.0, 20.0, true);
+    let (without_buoyancy, _, _) = common::floor_buoyancy_solver(DT_S, 24.0, 17.0, 20.0, false);
+
+    let with = with_buoyancy
+        .autosize_design_day_cooling(ZONE, 23.9, 35.0, site, 0.0)
+        .unwrap();
+    let without = without_buoyancy
+        .autosize_design_day_cooling(ZONE, 23.9, 35.0, site, 0.0)
+        .unwrap();
+
+    assert!(
+        with > without,
+        "upward floor buoyancy must increase the design cooling load: \
+         with={with} W, without={without} W"
+    );
+}
+
 /// The zone-air balance residual stays closed when a direct zone-air Norton
 /// surface column drives the zone row, and a simultaneous zone-sensible input
 /// is not counted twice. The independent oracle includes the direct input's

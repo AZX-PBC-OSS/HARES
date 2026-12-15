@@ -13014,6 +13014,14 @@ mod tests {
             "unexpected error: {err}"
         );
         assert_eq!(u, DVector::zeros(2));
+
+        let err = solver
+            .autosize_design_day_heating(ZoneId(1), 21.0, -10.0)
+            .expect_err("design-day sizing must not continue without the failed projection");
+        assert!(
+            err.to_string().contains("floor buoyancy projection"),
+            "unexpected design-day error: {err}"
+        );
     }
 
     /// The network's port receipt uses the full-minus-environment buoyancy

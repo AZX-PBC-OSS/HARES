@@ -520,13 +520,6 @@ impl ThermalSolver {
                 &mut self.solve_scratch,
             )
         };
-        // Copy the background into the projection's trial buffer before the
-        // borrow ends, so the fixed point below can evaluate the projection
-        // without holding a second borrow of the solver.
-        if !self.config.floor_buoyancy_surfaces.is_empty() {
-            self.floor_buoyancy_trial_u.copy_from(background);
-        }
-
         let t_zone = self
             .wiring
             .zone_state_indices
@@ -2037,12 +2030,22 @@ impl ThermalSolver {
 
         let n_inputs = self.model.input_dim();
         let n_states = self.model.state_dim();
-        let mut x = self.x.clone();
         let mut u = DVector::zeros(n_inputs);
         let mut x_next = DVector::zeros(n_states);
         // Local scratch for the per-timestep ideal-input solves: this
         // autosizing loop runs on `&self` and is not the hot loop.
         let mut solve_scratch = SolveScratch::new(n_states);
+        // The design day must size against the same operator the runtime
+        // applies, including the upward floor buoyancy projection and its
+        // ideal-capacity fold; otherwise an autosized slab home is sized
+        // without the floor-to-air transfer the runtime delivers. `work` is a
+        // scratch copy of the solver so that projection runs against this
+        // loop's local state without mutating the live solver. The design day
+        // has zero infiltration and no ventilation variant, so the projection
+        // runs uncoupled against the base model.
+        let mut work = self.clone();
+        work.coupling_buf.clear();
+        work.active_flow_model = None;
 
         let mut peak_load: f64 = 0.0;
         #[cfg(feature = "observe")]
@@ -2150,8 +2153,12 @@ impl ThermalSolver {
             }
 
             // ── Solve for ideal HVAC input ─────────────────────────────
-            let hvac_input = match self.model.solve_for_output_input(
-                &x,
+            // The pre-transfer background the projection and the
+            // ideal-capacity fold read: the input vector with the zone's own
+            // sensible column still zero.
+            work.floor_buoyancy_pre_u.copy_from(&u);
+            let total = match work.model.solve_for_output_input(
+                &work.x,
                 &u,
                 target_c,
                 output_idx,
@@ -2168,11 +2175,25 @@ impl ThermalSolver {
                     0.0
                 }
             };
+            // Fold the nonlinear upward floor transfer into the ideal input,
+            // exactly as `solve_ideal_capacity_for_target` does: the equipment
+            // delivers the pre-transfer share, then the projection adds the
+            // equal-and-opposite floor-to-air transfer before the step.
+            let hvac_input = if work.config.floor_buoyancy_surfaces.is_empty() {
+                total
+            } else {
+                work.floor_buoyancy_capacity_share(zone, total)
+            };
             u[input_idx] = hvac_input;
+            work.apply_floor_buoyancy_forcing(&mut u).map_err(|err| {
+                ThermalSolverError::Configuration(format!(
+                    "design-day floor buoyancy projection failed at timestep {t}: {err}"
+                ))
+            })?;
 
             // ── Step the state-space model forward ─────────────────────
-            self.model.step_into(&x, &u, &mut x_next);
-            std::mem::swap(&mut x, &mut x_next);
+            work.model.step_into(&work.x, &u, &mut x_next);
+            std::mem::swap(&mut work.x, &mut x_next);
 
             // ── Record on the recording day ────────────────────────────
             if t >= WARMUP_DAYS * timesteps_per_day {
@@ -2193,8 +2214,8 @@ impl ThermalSolver {
                 {
                     observe_loads.push(hvac_input);
                     let zone_db = if let Some(si) = zone_state_idx {
-                        observe_temps.push(x[si]);
-                        x[si]
+                        observe_temps.push(work.x[si]);
+                        work.x[si]
                     } else {
                         f64::NAN
                     };
