@@ -283,9 +283,9 @@ fn resolved_model_reports_autosized_capacity() {
 /// series (the cut layer scaled by its kept fraction), which the read-back
 /// reports. The diagnostic's total is that same series plus the films, so
 /// `sum(layers) + films == r_effective` holds for every non-slab opaque
-/// boundary. Slabs (the ISO 13370 ground model) report no layers and are
-/// excluded because their ISO reported total and StarMesh film use
-/// different interior film conventions.
+/// boundary. Slabs and ground-coupled ISO 13370 foundation walls report no
+/// layers and are excluded because their ISO reported total and StarMesh film
+/// use different interior film conventions.
 #[test]
 fn resolved_layers_sum_to_the_boundary_resistance() {
     let dwelling =
@@ -297,10 +297,12 @@ fn resolved_layers_sum_to_the_boundary_resistance() {
     );
     let mut checked = 0;
     for boundary in &model.boundaries {
-        if boundary.kind == hares_input::hpxml::BoundaryType::Slab {
+        if boundary.kind == hares_input::hpxml::BoundaryType::Slab
+            || boundary.r_source == RValueSource::FoundationWallIso13370
+        {
             assert!(
                 boundary.layers.is_empty(),
-                "the ISO 13370 slab reports no layers (the plan's shape), got {}",
+                "an ISO 13370 boundary reports no layers (the plan's shape), got {}",
                 boundary.layers.len()
             );
             continue;
@@ -1372,6 +1374,7 @@ fn genuine_missing_r_boundary() -> hares_input::hpxml::Boundary {
         perimeter_insulation_r_m2_k_w: None,
         foundation_depth_m: None,
         slab_spec: None,
+        foundation_wall_spec: None,
         subsurface_area_m2: 0.0,
     }
 }
@@ -2068,8 +2071,9 @@ fn partition_wall_mass_derives_materials_from_defaults_store() {
 // ===========================================================================
 
 /// The LUT provenance the read-back attaches: a LUT-backed opaque boundary
-/// carries its selected row's provenance, while a window and a slab carry
-/// none. The blueprint's `validate()` returns the same read-back.
+/// carries its selected row's provenance, while a window, a slab, and a
+/// ground-coupled foundation wall carry none. The blueprint's `validate()`
+/// returns the same read-back.
 #[test]
 fn resolved_boundary_lut_provenance_attaches_only_to_lut_backed_boundaries() {
     let cfg = config(&fixture("base.xml"));
@@ -2083,14 +2087,19 @@ fn resolved_boundary_lut_provenance_attaches_only_to_lut_backed_boundaries() {
             .unwrap_or_else(|| panic!("'{id}' is in the read-back"))
     };
     let foundation = boundary("FoundationWall1");
-    let lut = foundation
-        .lut
-        .as_ref()
-        .expect("the foundation wall takes a LUT row");
-    assert_eq!(lut.row.boundary_name, "Foundation Wall");
     assert!(
-        lut.row.csv_line > 0,
-        "the selected row records its CSV line"
+        foundation.lut.is_none(),
+        "a ground-coupled foundation wall bypasses the LUT"
+    );
+    assert_eq!(
+        foundation.r_source,
+        RValueSource::FoundationWallIso13370,
+        "the wall resolves through the ISO 13370 ground model"
+    );
+    assert_eq!(foundation.r_source.label(), "ISO 13370 foundation wall");
+    assert!(
+        foundation.layers.is_empty(),
+        "the ISO 13370 wall reports its zone-to-ground resistance as a whole"
     );
     assert!(
         boundary("Window1").lut.is_none(),
@@ -2113,36 +2122,73 @@ fn resolved_boundary_lut_provenance_attaches_only_to_lut_backed_boundaries() {
         .find(|boundary| boundary.id == "FoundationWall1")
         .expect("FoundationWall1 is in the blueprint read-back");
     assert!(
-        foundation.lut.is_some(),
-        "the blueprint read-back carries the LUT provenance too"
+        foundation.lut.is_none(),
+        "the blueprint read-back carries no LUT provenance for the ground wall"
     );
 }
 
-/// The simulation setting reaches the production assembly path: the default
-/// keeps the real fixture's relaxed foundation-wall row and reports it, while
-/// strict mode rejects the same input with the boundary and filter named.
+/// The simulation setting reaches the production assembly path: the ISO 13370
+/// foundation wall raises no construction-table warning, so the default policy
+/// and strict mode both accept the base fixture, while strict mode still
+/// rejects a LUT-backed boundary with an unmatched filter.
 #[test]
 fn strict_envelope_lut_config_controls_real_dwelling_assembly() {
     let relaxed = Dwelling::from_config(config(&fixture("base.xml")))
-        .expect("the default policy accepts the relaxed fixture");
+        .expect("the default policy accepts the ISO 13370 foundation wall");
     assert!(
-        relaxed.resolved_model().warnings.iter().any(|warning| {
+        !relaxed.resolved_model().warnings.iter().any(|warning| {
             warning.source.as_ref() == "envelope"
-                && warning.message.starts_with("envelope_lut.unmatched_filter")
-                && warning.message.contains("FoundationWall1")
-                && warning.message.contains("R9")
+                && warning.message.starts_with("envelope_lut")
+                && warning.message.contains("FoundationWall")
         }),
-        "the relaxed construction warning reaches the resolved model"
+        "the ISO 13370 foundation wall raises no construction-table warning"
     );
 
     let mut strict = config(&fixture("base.xml"));
     strict.settings.sim_config.strict_envelope_lut = true;
-    let error = match Dwelling::from_config(strict) {
-        Err(error) => error,
-        Ok(_) => panic!("strict mode must reject the unmatched foundation-wall filter"),
-    };
+    Dwelling::from_config(strict).expect("strict mode accepts the ISO 13370 foundation wall");
+
+    // A LUT-backed boundary with an unmatched filter still fails closed under
+    // the strict policy and reports the relaxed warning under the default one.
+    use hares_core::dwelling::convert_building_boundaries;
+    use hares_input::{DefaultsStore, LutFilterPolicy};
+    let root = project_root();
+    let defaults =
+        DefaultsStore::load(&root.join("python/hares/defaults")).expect("the defaults tree loads");
+    let xml =
+        std::fs::read_to_string(root.join("tests/fixtures/resstock/2025.1/bldg0176227/home.xml"))
+            .expect("the fixture reads");
+    let building = hares_input::hpxml::parse_hpxml_str(&xml).expect("the fixture parses");
+    let zones = building.zones.len().max(1);
+    let relaxed = convert_building_boundaries(
+        &building,
+        zones,
+        &defaults,
+        2.0,
+        10.0,
+        10.0,
+        LutFilterPolicy::RelaxAndWarn,
+    )
+    .expect("the relaxed policy converts the fixture");
+    assert!(
+        relaxed.warnings.iter().any(|warning| {
+            warning.message.starts_with("envelope_lut.unmatched_filter")
+                && warning.message.contains("Roof1")
+        }),
+        "the relaxed policy reports the unmatched roof filter"
+    );
+    let error = convert_building_boundaries(
+        &building,
+        zones,
+        &defaults,
+        2.0,
+        10.0,
+        10.0,
+        LutFilterPolicy::FailClosed,
+    )
+    .expect_err("strict mode must reject the unmatched roof filter");
     let message = error.to_string();
-    for needle in ["FoundationWall1", "R9", "available values"] {
+    for needle in ["Roof1", "Flat", "available values"] {
         assert!(
             message.contains(needle),
             "the strict assembly error must name {needle}: {message}"
@@ -2365,6 +2411,37 @@ fn assert_natural_ventilation_mirrors_solver(dwelling: &Dwelling) {
         assert_eq!(resolved.side_ratio, spec.side_ratio);
         assert_eq!(resolved.discharge_coefficient, spec.discharge_coefficient);
     }
+}
+
+/// A basement window attached to a ground-coupled foundation wall reattaches
+/// to the above-grade outdoor sibling, so `build_natural_ventilation_openings`
+/// keeps it and the resolved model reports its aperture.
+#[test]
+fn a_basement_window_wires_an_outdoor_natural_ventilation_opening() {
+    let xml = std::fs::read_to_string(fixture("base.xml")).expect("base.xml reads");
+    let window = "<Window><SystemIdentifier id='BasementWindow'/><Area>20.0</Area>\
+                  <Azimuth>45</Azimuth><UFactor>0.33</UFactor><SHGC>0.45</SHGC>\
+                  <FractionOperable>0.67</FractionOperable>\
+                  <AttachedToWall idref='FoundationWall1'/></Window>";
+    let xml = xml.replace("</Windows>", &format!("{window}</Windows>"));
+    let (_dir, path) = write_hpxml(&xml);
+    let dwelling = Dwelling::from_config(config(&path)).expect("the dwelling builds");
+    let nv = dwelling
+        .resolved_model()
+        .natural_ventilation
+        .as_ref()
+        .expect("the dwelling declares operable windows");
+    let basement = nv
+        .openings
+        .iter()
+        .find(|opening| opening.azimuth_deg == 45.0)
+        .expect("the basement window produces an aperture");
+    let expected = 20.0 * 0.092_903_04 * 0.67 * 0.5;
+    assert!(
+        (basement.openable_area_m2 - expected).abs() < 1e-12,
+        "the basement window's openable area is {expected}, got {}",
+        basement.openable_area_m2
+    );
 }
 
 /// A single-storey HPXML dwelling reports one aperture per operable window on

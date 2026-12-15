@@ -381,6 +381,284 @@ fn slab_resolves_through_iso13370_ground_model() {
     assert_eq!(slab.r_source.label(), "ISO 13370 slab");
 }
 
+/// Assemble one real dwelling and check its StarMesh ground boundaries against
+/// the connected slab and wall group's independent ISO 13370 calculation.
+fn assert_ground_group_matches_iso(config: DwellingConfig) {
+    use hares_physics::ground::{
+        FoundationWallGroundSpec, FoundationWallGroupInput, SlabGroundInput,
+        iso13370_foundation_wall_group_periodic, iso13370_slab_ground,
+    };
+
+    let InputSource::Path(path) = &config.hpxml else {
+        panic!("the ground-group fixture uses an HPXML path")
+    };
+    let building = hares_input::parse_hpxml(path).expect("the HPXML parses");
+    let dwelling = Dwelling::from_config(config).expect("the dwelling builds");
+    let first_wall = building
+        .boundaries
+        .iter()
+        .find(|b| {
+            b.boundary_type == hares_input::hpxml::BoundaryType::FoundationWall
+                && b.exterior_zone == Some(hares_input::hpxml::ZoneType::Ground)
+                && b.area_m2 > 0.0
+        })
+        .expect("the fixture has a ground wall");
+    let space = first_wall
+        .foundation_wall_spec
+        .as_ref()
+        .and_then(|spec| spec.connected_space.as_ref())
+        .expect("the parsed wall carries its HPXML space");
+    let slab = building
+        .boundaries
+        .iter()
+        .find(|b| {
+            b.boundary_type == hares_input::hpxml::BoundaryType::Slab
+                && b.slab_spec
+                    .as_ref()
+                    .and_then(|spec| spec.connected_space.as_ref())
+                    == Some(space)
+        })
+        .expect("the connected slab resolves by HPXML space");
+    let slab_spec = slab.slab_spec.as_ref().expect("the slab has a typed spec");
+    assert_eq!(slab_spec.perimeter_insulation_r_m2_k_w, 0.0);
+    assert_eq!(slab_spec.under_slab_insulation_r_m2_k_w, 0.0);
+    assert_eq!(slab_spec.exterior_horizontal_insulation_r_m2_k_w, 0.0);
+    let slab_thermal = iso13370_slab_ground(&SlabGroundInput {
+        area_m2: slab.area_m2,
+        exposed_perimeter_m: slab_spec.exposed_perimeter_m,
+        burial_depth_m: slab_spec.burial_depth_m,
+        soil_conductivity_w_m_k: building.soil_conductivity_w_m_k,
+        soil_diffusivity_m2_per_day: building.soil_diffusivity_m2_per_day,
+        wall_thickness_m: slab_spec.wall_thickness_m,
+        slab_thickness_m: slab_spec.thickness_m,
+        carpet_fraction: slab_spec.carpet_fraction,
+        carpet_r_m2_k_w: slab_spec.carpet_r_m2_k_w,
+        whole_slab_insulation_r_m2_k_w: 0.0,
+        vertical_edge_insulation: None,
+        horizontal_edge_insulation: None,
+    })
+    .expect("the connected slab input is valid");
+    let walls: Vec<_> = building
+        .boundaries
+        .iter()
+        .filter(|b| {
+            b.boundary_type == hares_input::hpxml::BoundaryType::FoundationWall
+                && b.exterior_zone == Some(hares_input::hpxml::ZoneType::Ground)
+                && b.area_m2 > 0.0
+                && b.foundation_wall_spec
+                    .as_ref()
+                    .and_then(|spec| spec.connected_space.as_ref())
+                    == Some(space)
+        })
+        .collect();
+    let members: Vec<_> = walls
+        .iter()
+        .map(|wall| FoundationWallGroundSpec {
+            area_m2: wall.area_m2,
+            r_wall_m2_k_w: wall
+                .foundation_wall_spec
+                .as_ref()
+                .expect("the wall has a typed spec")
+                .r_wall_m2_k_w(),
+            connected_slab_d_t_m: Some(slab_thermal.d_t_m),
+        })
+        .collect();
+    let expected = iso13370_foundation_wall_group_periodic(&FoundationWallGroupInput {
+        members: &members,
+        exposed_perimeter_m: Some(slab_spec.exposed_perimeter_m),
+        burial_depth_m: slab_spec.burial_depth_m,
+        soil_conductivity_w_m_k: building.soil_conductivity_w_m_k,
+        soil_diffusivity_m2_per_day: building.soil_diffusivity_m2_per_day,
+    })
+    .expect("the wall group input is valid");
+
+    let resolved_slab = boundary(dwelling.resolved_model(), &slab.id);
+    assert!((resolved_slab.r_effective_m2k_w - slab_thermal.r_total_m2_k_w).abs() < 1e-12);
+    let mut actual_h_g = resolved_slab.area_m2 / resolved_slab.r_effective_m2k_w;
+    for (wall, member) in walls.iter().zip(&expected.members) {
+        let resolved = boundary(dwelling.resolved_model(), &wall.id);
+        let expected_r = 1.0 / member.steady_state.u_bw_w_m2_k;
+        assert!(
+            (resolved.r_effective_m2k_w - expected_r).abs() < 1e-12,
+            "{}: StarMesh resistance does not match ISO U_bw",
+            wall.id
+        );
+        actual_h_g += resolved.area_m2 / resolved.r_effective_m2k_w;
+        #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+        {
+            let wall_idx = building
+                .boundaries
+                .iter()
+                .position(|b| b.id == wall.id)
+                .expect("the wall index resolves");
+            let diagnostic = &dwelling.envelope_diagnostics().boundaries[wall_idx];
+            assert!(
+                (diagnostic.ua_w_per_k - wall.area_m2 * member.steady_state.u_bw_w_m2_k).abs()
+                    < 1e-9,
+                "{}: StarMesh conductance does not match A_bg * U_bw",
+                wall.id
+            );
+            assert!(
+                (diagnostic.foundation_depth_m - expected.effective_ground_depth_m).abs() < 1e-12,
+                "{}: the group periodic depth does not match ISO Annex H",
+                wall.id
+            );
+        }
+    }
+    let expected_h_g = slab_thermal.h_ss_w_per_k + expected.h_ss_group_w_per_k;
+    assert!(
+        (actual_h_g - expected_h_g).abs() < 1e-9,
+        "whole-basement H_g is not additive: {actual_h_g} vs {expected_h_g}"
+    );
+}
+
+/// The real StarMesh assembly matches each wall's ISO steady-state conductance
+/// and the whole basement's single periodic group, for one and six wall groups.
+#[test]
+fn star_mesh_foundation_walls_match_the_iso_ground_group() {
+    assert_ground_group_matches_iso(base_xml_config(24 * 3600, None));
+    let dir = project_root().join("tests/fixtures/parity/resstock_bldg0112631_24h");
+    let mut config = base_xml_config(24 * 3600, None);
+    config.hpxml = InputSource::Path(dir.join("building.xml"));
+    config.schedule = Some(InputSource::Path(dir.join("schedule.csv")));
+    config.weather = WeatherInput::Path(dir.join("weather.epw"));
+    assert_ground_group_matches_iso(config);
+}
+
+/// base.xml's ground-coupled foundation wall resolves through the ISO 13370
+/// model, its above-grade sibling carries real material layers, and the
+/// multi-wall parity fixture's ground walls all take the same ISO path (one
+/// group periodic term per basement).
+#[test]
+fn ground_foundation_wall_resolves_through_iso13370_ground_model() {
+    let dwelling =
+        Dwelling::from_config(base_xml_config(24 * 3600, None)).expect("the base dwelling builds");
+    let model = dwelling.resolved_model();
+    let wall = boundary(model, "FoundationWall1");
+    assert_eq!(
+        wall.r_source,
+        RValueSource::FoundationWallIso13370,
+        "the below-grade wall resolves through the ISO 13370 ground model"
+    );
+    assert_eq!(wall.r_source.label(), "ISO 13370 foundation wall");
+    assert!(
+        wall.layers.is_empty(),
+        "the ISO wall reports its zone-to-ground resistance as a whole"
+    );
+    assert!(wall.r_effective_m2k_w > 0.0);
+    let above = boundary(model, "FoundationWall1__above_grade");
+    assert!(
+        !above.layers.is_empty(),
+        "the above-grade strip carries its real material layers"
+    );
+    assert_eq!(
+        above.r_source,
+        RValueSource::MaterialLayers,
+        "the above-grade strip reports its typed material layers"
+    );
+    assert!(
+        above.films_m2k_w > wall.films_m2k_w,
+        "the above-grade strip carries an outdoor exterior film the ground wall does not"
+    );
+    let building = hares_input::parse_hpxml(
+        &project_root().join("tests/fixtures/hpxml/ochre_samples/base.xml"),
+    )
+    .expect("base.xml parses");
+    let above_idx = building
+        .boundaries
+        .iter()
+        .position(|b| b.id == "FoundationWall1__above_grade")
+        .expect("the sibling boundary index resolves") as u32;
+    let exterior = dwelling
+        .thermal_solver()
+        .config()
+        .exterior_surfaces
+        .iter()
+        .find(|surface| surface.surface_id == above_idx)
+        .expect("the sibling is registered for outdoor solar and longwave exchange");
+    assert!(exterior.absorptance > 0.0);
+    assert!(exterior.emissivity > 0.0);
+
+    // The six-wall parity fixture's ground walls all resolve through ISO.
+    let dir = project_root().join("tests/fixtures/parity/resstock_bldg0112631_24h");
+    let mut config = base_xml_config(24 * 3600, None);
+    config.hpxml = InputSource::Path(dir.join("building.xml"));
+    config.schedule = Some(InputSource::Path(dir.join("schedule.csv")));
+    config.weather = WeatherInput::Path(dir.join("weather.epw"));
+    let model = resolved_for(config);
+    let iso_walls: Vec<&ResolvedBoundary> = model
+        .boundaries
+        .iter()
+        .filter(|b| b.r_source == RValueSource::FoundationWallIso13370)
+        .collect();
+    assert!(
+        iso_walls.len() >= 2,
+        "the parity fixture has multiple ground walls, got {}",
+        iso_walls.len()
+    );
+    assert!(
+        iso_walls
+            .iter()
+            .all(|b| b.r_effective_m2k_w > 0.0 && b.layers.is_empty()),
+        "every ground wall reports a positive ISO zone-to-ground resistance"
+    );
+}
+
+/// A slab in another HPXML space does not join the conditioned basement's
+/// ground group merely because both spaces merge into the conditioned zone.
+#[test]
+fn unrelated_conditioned_slab_does_not_change_the_basement_ground_model() {
+    let baseline = Dwelling::from_config(base_xml_config(24 * 3600, None))
+        .expect("the baseline dwelling builds");
+    let original =
+        std::fs::read_to_string(project_root().join("tests/fixtures/hpxml/ochre_samples/base.xml"))
+            .expect("base.xml reads");
+    let living_slab = "<Slab><SystemIdentifier id='LivingSlab'/>\
+                       <InteriorAdjacentTo>living space</InteriorAdjacentTo>\
+                       <Area>400.0</Area><ExposedPerimeter>40.0</ExposedPerimeter>\
+                       </Slab>";
+    let edited = original.replace("</Slabs>", &format!("{living_slab}</Slabs>"));
+    let (dir, path) = temp_file::temp_file("separate-conditioned-slabs.xml");
+    std::fs::write(&path, edited).expect("the edited fixture writes");
+    let mut config = base_xml_config(24 * 3600, None);
+    config.hpxml = InputSource::Path(path);
+    let with_living_slab = Dwelling::from_config(config).expect("the edited dwelling builds");
+
+    let baseline_wall = boundary(baseline.resolved_model(), "FoundationWall1");
+    let edited_wall = boundary(with_living_slab.resolved_model(), "FoundationWall1");
+    assert_eq!(
+        edited_wall.r_effective_m2k_w.to_bits(),
+        baseline_wall.r_effective_m2k_w.to_bits(),
+        "the unrelated slab must not change the wall's steady-state ISO resistance"
+    );
+    #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+    {
+        let wall_idx = hares_input::parse_hpxml(
+            &project_root().join("tests/fixtures/hpxml/ochre_samples/base.xml"),
+        )
+        .expect("base.xml parses")
+        .boundaries
+        .iter()
+        .position(|b| b.id == "FoundationWall1")
+        .expect("the wall index resolves");
+        assert_eq!(
+            with_living_slab.envelope_diagnostics().boundaries[wall_idx]
+                .foundation_depth_m
+                .to_bits(),
+            baseline.envelope_diagnostics().boundaries[wall_idx]
+                .foundation_depth_m
+                .to_bits(),
+            "the unrelated slab must not join the wall's periodic ground group"
+        );
+    }
+    assert_eq!(
+        edited_wall.area_m2.to_bits(),
+        baseline_wall.area_m2.to_bits(),
+        "the unrelated slab must not change the wall's exposed area"
+    );
+    drop(dir);
+}
+
 /// A conditioned-finished 849 ft^2 variant of the mixed fixture's basement
 /// slab, buried 7 ft, retains the realistic ISO 13370 conductance rather
 /// than the legacy perimeter method's roughly 99 W/K.

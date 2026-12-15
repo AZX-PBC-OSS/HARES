@@ -29,8 +29,8 @@ fn examples_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/examples")
 }
 
-/// The repo's defaults directory with the two envelope construction-table
-/// gaps the corpus homes hit closed to the row the relaxed lookup selected
+/// The repo's defaults directory with the envelope construction-table
+/// gap the corpus homes hit closed to the row the relaxed lookup selected
 /// before the table was typed (see `lut_gap_defaults`). The regression suites
 /// measure determinism and aggregation, not the construction table, so a
 /// mechanical home must not degrade on a construction warning. Equipment

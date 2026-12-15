@@ -161,6 +161,11 @@ def test_resolved_model_boundaries_layers_sum_to_the_effective_resistance():
     for boundary in model["boundaries"]:
         if boundary["kind"] in ("slab", "window", "skylight"):
             continue
+        if boundary["r_source"] == "ISO 13370 foundation wall":
+            # The below-grade wall reports its ISO zone-to-ground resistance
+            # as a whole, with no layer stack.
+            assert boundary["layers"] == []
+            continue
         layers = sum(layer["r_m2k_w"] for layer in boundary["layers"])
         # The read-back reports the effective resistance uniformly as the
         # layer series plus the films: an outside-facing boundary's full
@@ -291,24 +296,23 @@ def test_resolved_model_exposes_lut_provenance():
     assert interior["lut"]["selection"] == "exact_single_row"
 
 
-def test_resolved_model_lut_records_a_relaxed_filter_miss():
-    """The fixture's Foundation Wall declares an R9 insulation the table does
-    not carry: the relaxed lookup still selects a row, and its provenance
-    records the unmatched filter and the selected row rather than dropping
-    the miss."""
+def test_resolved_model_ground_foundation_wall_bypasses_the_lut():
+    """A ground-coupled foundation wall resolves through the ISO 13370 ground
+    model rather than the construction table: it carries no LUT provenance,
+    names ``ISO 13370 foundation wall`` as its resistance source, and reports
+    no layer stack. Its above-grade sibling is emitted as a separate outdoor
+    boundary."""
     model = read_back()
     foundation = next(b for b in model["boundaries"] if b["id"] == "FoundationWall1")
-    lut = foundation["lut"]
-    assert lut is not None, "the relaxed miss still selects a row"
-    assert any(
-        outcome["column"] == "insulation_details"
-        and outcome["status"] == "no_match"
-        and outcome["value"] == "R9"
-        for outcome in lut["filter_outcomes"]
-    ), f"the R9 miss is recorded, got {lut['filter_outcomes']!r}"
-    assert lut["row"]["boundary_type"] == "FB, R5", (
-        "the selected row is the legacy relaxed fallback"
+    assert foundation["lut"] is None, "the ISO wall takes no LUT row"
+    assert foundation["r_source"] == "ISO 13370 foundation wall"
+    assert foundation["layers"] == []
+    assert foundation["r_effective_m2k_w"] > 0.0
+    sibling = next(
+        b for b in model["boundaries"] if b["id"] == "FoundationWall1__above_grade"
     )
+    assert sibling["lut"] is None
+    assert sibling["r_source"] != "ISO 13370 foundation wall"
 
 
 def test_resolved_model_lut_is_none_for_non_lut_boundaries():
@@ -449,28 +453,22 @@ def test_resolved_model_lut_marks_the_high_r_minimal_fallback(tmp_path: Path) ->
 
 
 # The appended construction the end-to-end overlay journey runs on: the same
-# (Boundary Name, Boundary Type) key the cleaned fixture's foundation wall
-# resolves to, with an assembly R and a material stack distinct from the
-# shipped row it replaces. With the insulation renamed to R5 the key is the
-# only shipped row in the wall's filter scope, so the same-key dedup hands
-# the appended row the selection, and the foundation wall assembles the
-# overlay's layers verbatim.
-_OVERLAY_BOUNDARY_NAME = "Foundation Wall"
-_OVERLAY_BOUNDARY_TYPE = "FB, R5"
+# (Boundary Name, Boundary Type) key the fixture's attic wall resolves to, with
+# a material stack distinct from the shipped row it replaces. The attic wall's
+# filter scope is a single shipped row, so the same-key dedup hands the appended
+# row the selection, and the wall assembles the overlay's layer proportions.
+_OVERLAY_BOUNDARY_NAME = "Attic Wall"
+_OVERLAY_BOUNDARY_TYPE = "WoodStud, wood siding, Est. R-3.1"
 _OVERLAY_ASSEMBLY_R = 2.0
 _OVERLAY_LAYERS = (0.25, 0.55)
 
 
 def _strict_clean_base_xml(tmp_path: Path) -> str:
-    """base.xml with the foundation wall's insulation renamed to the R5 the
-    shipped table carries: every supplied filter then matches a row, so the
-    fixture assembles under ``strict_envelope_lut=True``."""
+    """The base fixture, which assembles under ``strict_envelope_lut=True``
+    now that its ground-coupled foundation wall bypasses the construction
+    table."""
     hpxml = tmp_path / "strict_clean.xml"
-    hpxml.write_text(
-        Path(HPXML).read_text().replace(
-            "<NominalRValue>8.9</NominalRValue>", "<NominalRValue>4.9</NominalRValue>", 1
-        )
-    )
+    hpxml.write_text(Path(HPXML).read_text())
     return str(hpxml)
 
 
@@ -518,8 +516,8 @@ def test_overlay_construction_drives_the_strict_end_to_end_journey(
     the assembled wall's layers are the overlay's material stack, and the
     built dwelling steps cleanly."""
     material_rows = "\n".join(
-        f'{_OVERLAY_BOUNDARY_NAME},"{_OVERLAY_BOUNDARY_TYPE}",,'
-        f"Finished Basement,R5,{name},0.05,0.2,100.0,,{r},6.0,overlay,"
+        f'{_OVERLAY_BOUNDARY_NAME},"{_OVERLAY_BOUNDARY_TYPE}",wood siding,WoodStud,R-19,'
+        f"{name},0.05,0.2,100.0,,{r},6.0,overlay,"
         for name, r in zip(
             ("OVERLAY CONCRETE", "OVERLAY INSULATION"),
             _OVERLAY_LAYERS,
@@ -530,8 +528,8 @@ def test_overlay_construction_drives_the_strict_end_to_end_journey(
         tmp_path,
         _OVERLAY_BOUNDARY_NAME,
         _OVERLAY_BOUNDARY_TYPE,
-        f'{_OVERLAY_BOUNDARY_NAME},"{_OVERLAY_BOUNDARY_TYPE}",,'
-        f"Finished Basement,R5,overlay,{_OVERLAY_ASSEMBLY_R}\n",
+        f'{_OVERLAY_BOUNDARY_NAME},"{_OVERLAY_BOUNDARY_TYPE}",wood siding,WoodStud,R-19,'
+        f"overlay,{_OVERLAY_ASSEMBLY_R}\n",
         material_rows + "\n",
     )
     blueprint = DwellingBlueprint.from_hpxml(
@@ -550,10 +548,10 @@ def test_overlay_construction_drives_the_strict_end_to_end_journey(
 
     validated = blueprint.validate()
     assert validated["warnings"] == [], (
-        "the cleaned fixture assembles warning-free in strict mode"
+        "the fixture assembles warning-free in strict mode"
     )
     validated_wall = next(
-        b for b in validated["boundaries"] if b["id"] == "FoundationWall1"
+        b for b in validated["boundaries"] if b["id"] == "Wall2"
     )
     assert validated_wall["lut"] == {
         "row": {
@@ -567,25 +565,29 @@ def test_overlay_construction_drives_the_strict_end_to_end_journey(
             {
                 "column": "construction_type",
                 "status": "matched",
-                "value": "Finished Basement",
+                "value": "WoodStud",
             },
-            {"column": "insulation_details", "status": "matched", "value": "R5"},
+            {"column": "finish_type", "status": "matched", "value": "wood siding"},
         ],
     }
 
     dwelling = blueprint.build()
     model = dwelling.resolved_model()
-    wall = next(
-        b for b in model["boundaries"] if b["id"] == "FoundationWall1"
-    )
+    wall = next(b for b in model["boundaries"] if b["id"] == "Wall2")
     assert wall["lut"] == validated_wall["lut"], (
         "both surfaces report the same overlay provenance"
     )
-    assert [layer["r_m2k_w"] for layer in wall["layers"]] == pytest.approx(
-        _OVERLAY_LAYERS
-    ), "the assembled wall's layers are the overlay's material stack"
+    resolved_layers = [layer["r_m2k_w"] for layer in wall["layers"]]
+    assert len(resolved_layers) == len(_OVERLAY_LAYERS), (
+        "the assembled wall's layers are the overlay's material stack"
+    )
+    ratio = resolved_layers[0] / _OVERLAY_LAYERS[0]
+    assert all(
+        abs(resolved / expected - ratio) < 1e-9
+        for resolved, expected in zip(resolved_layers, _OVERLAY_LAYERS, strict=True)
+    ), "the overlay's layer proportions drive the assembled wall"
     assert wall["r_effective_m2k_w"] == pytest.approx(
-        sum(_OVERLAY_LAYERS) + wall["films_m2k_w"]
+        sum(resolved_layers) + wall["films_m2k_w"]
     )
 
     dwelling.initialize()
@@ -594,10 +596,10 @@ def test_overlay_construction_drives_the_strict_end_to_end_journey(
 
 
 def test_construction_warning_parity_across_validate_read_back_and_drain():
-    """On base.xml under the default policy the single FoundationWall1 ``R9``
-    envelope LUT miss surfaces identically from ``validate()``,
-    ``resolved_model()``, and ``take_warnings()``, and ``take_warnings()``
-    drains it exactly once."""
+    """On base.xml under the default policy the ISO 13370 foundation wall
+    raises no construction-table warning, and the empty warning list surfaces
+    identically from ``validate()``, ``resolved_model()``, and
+    ``take_warnings()``."""
     blueprint = DwellingBlueprint.from_hpxml(
         HPXML,
         SCHEDULE,
@@ -612,9 +614,7 @@ def test_construction_warning_parity_across_validate_read_back_and_drain():
     misses = [
         w for w in validated["warnings"] if "envelope_lut.unmatched_filter" in w
     ]
-    assert len(misses) == 1, f"exactly the fixture's R9 miss, got {misses!r}"
-    assert "'FoundationWall1'" in misses[0]
-    assert "'R9'" in misses[0]
+    assert misses == [], f"the ISO foundation wall raises no LUT miss, got {misses!r}"
 
     dwelling = blueprint.build()
     assert dwelling.resolved_model()["warnings"] == validated["warnings"]
@@ -622,22 +622,67 @@ def test_construction_warning_parity_across_validate_read_back_and_drain():
     assert dwelling.take_warnings() == [], "the warnings drain exactly once"
 
 
-def test_strict_envelope_lut_rejects_the_base_fixture():
-    """``strict_envelope_lut=True`` fails the fixture's assembly naming the
-    Foundation Wall whose declared R9 insulation matches no row, instead of
-    relaxing to the fallback the default mode selects."""
-    with pytest.raises(HaresConfigError, match=r"FoundationWall1.*R9") as exc:
-        make_dwelling(
-            duration_s=300,
-            time_res_s=60,
-            sim_config=SimulationConfig(
-                start_time="2019-01-01T00:00:00",
+def test_lut_warning_parity_across_validate_read_back_and_drain():
+    """A real unmatched LUT filter warns identically from validation and the
+    built model, then drains once from the dwelling."""
+    home = ROOT / "tests/fixtures/resstock/2025.1/bldg0176227"
+    blueprint = DwellingBlueprint.from_hpxml(
+        str(home / "home.xml"),
+        str(home / "in.schedules.csv"),
+        str(ROOT / "tests/fixtures/resstock/2025.1/weather/G0600770_2018.csv"),
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=1,
+        config=SimulationConfig(
+            start_time="2018-01-01T00:00:00", duration=300, time_res=60
+        ),
+    )
+    validated = blueprint.validate()
+    misses = [
+        w for w in validated["warnings"] if "envelope_lut.unmatched_filter" in w
+    ]
+    assert len(misses) == 1, f"exactly the roof filter miss, got {misses!r}"
+    assert "'Roof1'" in misses[0]
+    assert "'Flat'" in misses[0]
+
+    dwelling = blueprint.build()
+    assert dwelling.resolved_model()["warnings"] == validated["warnings"]
+    assert dwelling.take_warnings() == validated["warnings"]
+    assert dwelling.take_warnings() == [], "the LUT warning drains exactly once"
+
+
+def test_strict_envelope_lut_accepts_the_iso_foundation_wall_and_rejects_a_lut_miss():
+    """``strict_envelope_lut=True`` accepts base.xml now that its ground-coupled
+    foundation wall bypasses the construction table, while a LUT-backed
+    boundary with an unmatched filter still fails closed naming the boundary
+    and the filter value."""
+    make_dwelling(
+        duration_s=300,
+        time_res_s=60,
+        sim_config=SimulationConfig(
+            start_time="2019-01-01T00:00:00",
+            duration=300,
+            time_res=60,
+            strict_envelope_lut=True,
+        ),
+    )
+
+    home = ROOT / "tests/fixtures/resstock/2025.1/bldg0176227"
+    with pytest.raises(HaresConfigError, match=r"Roof1") as exc:
+        Dwelling.from_hpxml(
+            str(home / "home.xml"),
+            str(home / "in.schedules.csv"),
+            str(ROOT / "tests/fixtures/resstock/2025.1/weather/G0600770_2018.csv"),
+            config=SimulationConfig(
+                start_time="2018-01-01T00:00:00",
                 duration=300,
                 time_res=60,
                 strict_envelope_lut=True,
             ),
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=1,
         )
-    assert "FoundationWall1" in str(exc.value)
+    assert "Flat" in str(exc.value)
+    assert "available values" in str(exc.value)
 
 
 # ---------------------------------------------------------------------------

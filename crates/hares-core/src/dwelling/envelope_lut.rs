@@ -10,8 +10,9 @@ use hares_input::{
     FilterOutcome, LutFilterPolicy, RowSelection,
 };
 use hares_physics::ground::{
-    ISO13370_CONCRETE_CONDUCTIVITY_W_M_K, ISO13370_DEFAULT_SLAB_THICKNESS_M,
-    ISO13370_DEFAULT_WALL_THICKNESS_M, SlabEdgeInsulation, SlabGroundInput, SlabGroundThermal,
+    FoundationWallGroundSpec, FoundationWallGroupInput, ISO13370_CONCRETE_CONDUCTIVITY_W_M_K,
+    ISO13370_DEFAULT_SLAB_THICKNESS_M, ISO13370_DEFAULT_WALL_THICKNESS_M, SlabEdgeInsulation,
+    SlabGroundInput, SlabGroundThermal, iso13370_foundation_wall_group_periodic,
     iso13370_slab_ground,
 };
 use hares_types::{HaresError, Warning};
@@ -32,8 +33,8 @@ pub struct BoundaryConversion {
     /// The envelope-crate boundary inputs, one per `building.boundaries` entry.
     pub inputs: Vec<BoundaryInput>,
     /// The selected envelope LUT row's provenance per boundary, `None` when
-    /// the boundary selected no LUT row (fenestration, slab, explicit
-    /// material layers, an absent LUT, or a relaxed unknown/unresolved
+    /// the boundary selected no LUT row (fenestration, an ISO ground model,
+    /// explicit material layers, an absent LUT, or a relaxed unknown/unresolved
     /// boundary-name fallback). Relaxed filter misses, ambiguity, and
     /// high-R minimal fallbacks still select a row and carry populated
     /// provenance.
@@ -101,7 +102,13 @@ pub fn convert_building_boundaries(
     let mut lut_provenance = Vec::with_capacity(building.boundaries.len());
     let mut warnings = Vec::new();
 
-    for bd in &building.boundaries {
+    // Resolve every ground-coupled foundation wall's ISO 13370 steady-state and
+    // whole-basement group periodic model before the boundary loop, so a
+    // connected wall always receives its slab's `d_t` and the group's
+    // equivalent depth regardless of XML document order.
+    let ground_foundation_walls = resolve_ground_foundation_walls(building)?;
+
+    for (boundary_index, bd) in building.boundaries.iter().enumerate() {
         let interior_zone_idx =
             find_zone_idx(building, Some(&bd.id), bd.interior_zone.as_ref(), n_zones)?;
         let exterior = resolve_exterior(building, bd, n_zones)?;
@@ -177,6 +184,7 @@ pub fn convert_building_boundaries(
         // depth drives the existing per-depth ground node through
         // `foundation_depth_m`.
         let mut slab_ground_depth_m: Option<f64> = None;
+        let mut foundation_wall_ground_depth_m: Option<f64> = None;
         let mut reported_r_total_m2_k_w: Option<f64> = None;
         let (precomputed_rc, precomputed_lut, precomputed_warnings) = if bd.boundary_type
             == BoundaryType::Slab
@@ -203,6 +211,39 @@ pub fn convert_building_boundaries(
             );
 
             (layers, None, Vec::new())
+        } else if bd.boundary_type == BoundaryType::FoundationWall
+            && bd.exterior_zone.as_ref() == Some(&ZoneType::Ground)
+            && bd.area_m2 > 0.0
+        {
+            let thermal = ground_foundation_walls
+                .get(&boundary_index)
+                .ok_or_else(|| {
+                    HaresError::Dwelling(format!(
+                        "ground-coupled foundation wall '{}' has no resolved ISO 13370 model",
+                        bd.id
+                    ))
+                })?;
+            foundation_wall_ground_depth_m = Some(thermal.effective_ground_depth_m);
+            reported_r_total_m2_k_w = Some(thermal.r_total_m2_k_w);
+            let layers = foundation_wall_ground_layers(thermal, bd);
+
+            tracing::trace!(
+                wall_id = %bd.id,
+                area_m2 = bd.area_m2,
+                u_bw_w_m2_k = thermal.u_bw_w_m2_k,
+                r_fictitious_m2_k_w = thermal.r_fictitious_m2_k_w,
+                r_total_m2_k_w = thermal.r_total_m2_k_w,
+                effective_ground_depth_m = thermal.effective_ground_depth_m,
+                "foundation wall ISO 13370 ground model"
+            );
+
+            (layers, None, Vec::new())
+        } else if bd.boundary_type == BoundaryType::FoundationWall
+            && bd.foundation_wall_spec.is_some()
+        {
+            // An above-grade outdoor sibling, or an inert zero-area ground
+            // wall: real typed material layers without the ISO fictitious soil.
+            (foundation_wall_material_layers(bd), None, Vec::new())
         } else if !bd.material_layers.is_empty() {
             // Skip LUT when the boundary has explicit material layers (BESTEST
             // synthetic configs define their own layer stack).
@@ -312,7 +353,10 @@ pub fn convert_building_boundaries(
         // applies. The ISO 13370 slab model's fictitious soil resistance
         // captures the entire slab-to-ground pathway; adding an exterior film
         // would over-resist it.
-        let r_film_ext = if bd.boundary_type == BoundaryType::Slab {
+        let r_film_ext = if bd.boundary_type == BoundaryType::Slab
+            || (bd.boundary_type == BoundaryType::FoundationWall
+                && bd.exterior_zone.as_ref() == Some(&ZoneType::Ground))
+        {
             0.0
         } else {
             r_film_ext
@@ -427,7 +471,10 @@ pub fn convert_building_boundaries(
             r_film_exterior_m2_k_w: r_film_ext,
             framing_factor: bd.framing_factor,
             interior_emissivity,
-            foundation_depth_m: slab_ground_depth_m.or(bd.foundation_depth_m).unwrap_or(0.0),
+            foundation_depth_m: slab_ground_depth_m
+                .or(foundation_wall_ground_depth_m)
+                .or(bd.foundation_depth_m)
+                .unwrap_or(0.0),
             reported_r_total_m2_k_w,
             #[cfg(feature = "observe")]
             used_default_r,
@@ -592,6 +639,252 @@ fn slab_ground_layers(
         });
     }
     layers
+}
+
+/// The resolved ISO 13370 steady-state and whole-basement periodic result of
+/// one ground-coupled foundation wall.
+struct GroundWallThermal {
+    u_bw_w_m2_k: f64,
+    r_fictitious_m2_k_w: f64,
+    effective_ground_depth_m: f64,
+    r_total_m2_k_w: f64,
+}
+
+/// One connected foundation group, or an independent wall with no slab.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum FoundationGroundGroup {
+    Space(String),
+    Zone(hares_input::hpxml::ZoneType),
+    Wall(usize),
+}
+
+fn slab_ground_group(bd: &hares_input::hpxml::Boundary) -> Option<FoundationGroundGroup> {
+    if let Some(space) = bd
+        .slab_spec
+        .as_ref()
+        .and_then(|spec| spec.connected_space.as_ref())
+    {
+        return Some(FoundationGroundGroup::Space(space.clone()));
+    }
+    bd.interior_zone.clone().map(FoundationGroundGroup::Zone)
+}
+
+fn wall_ground_group(bd: &hares_input::hpxml::Boundary) -> FoundationGroundGroup {
+    if let Some(space) = bd
+        .foundation_wall_spec
+        .as_ref()
+        .and_then(|spec| spec.connected_space.as_ref())
+    {
+        return FoundationGroundGroup::Space(space.clone());
+    }
+    FoundationGroundGroup::Zone(
+        bd.interior_zone
+            .clone()
+            .unwrap_or(hares_input::hpxml::ZoneType::Foundation),
+    )
+}
+
+/// The solid-concrete conductivity OpenStudio-HPXML assigns to an untyped
+/// foundation wall [W/(m*K)].
+fn foundation_wall_concrete_conductivity_w_m_k() -> f64 {
+    hares_physics::units::conductivity_btu_in_h_ft2_f_to_w_m_k(12.5)
+}
+
+/// The 8 in. solid-concrete thickness [m] used when a programmatic ground wall
+/// declares no material layers.
+const DEFAULT_FOUNDATION_WALL_THICKNESS_M: f64 = 0.2032;
+
+/// Resolve every ground-coupled foundation wall's ISO 13370 model, grouped by
+/// connected HPXML space so the whole-basement periodic term is computed once
+/// per connected slab/basement group.
+fn resolve_ground_foundation_walls(
+    building: &Building,
+) -> super::Result<std::collections::HashMap<usize, GroundWallThermal>> {
+    use hares_input::hpxml::{BoundaryType, ZoneType};
+
+    // The connected slabs' characteristic dimension, exposed perimeter, and
+    // burial depth per raw HPXML space (or per zone for programmatic input).
+    let mut slab_d_t: std::collections::HashMap<FoundationGroundGroup, f64> =
+        std::collections::HashMap::new();
+    let mut slab_perimeter: std::collections::HashMap<FoundationGroundGroup, f64> =
+        std::collections::HashMap::new();
+    let mut slab_burial_depth: std::collections::HashMap<FoundationGroundGroup, f64> =
+        std::collections::HashMap::new();
+    for bd in &building.boundaries {
+        if bd.boundary_type != BoundaryType::Slab {
+            continue;
+        }
+        let (ground_input, thermal) = resolve_slab_ground(building, bd)
+            .map_err(|err| HaresError::Dwelling(format!("slab boundary '{}': {err}", bd.id)))?;
+        if let Some(group) = slab_ground_group(bd) {
+            slab_d_t.entry(group.clone()).or_insert(thermal.d_t_m);
+            slab_burial_depth
+                .entry(group.clone())
+                .or_insert(ground_input.burial_depth_m);
+            *slab_perimeter.entry(group).or_default() += ground_input.exposed_perimeter_m;
+        }
+    }
+
+    let mut groups: std::collections::HashMap<FoundationGroundGroup, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (index, bd) in building.boundaries.iter().enumerate() {
+        if bd.boundary_type == BoundaryType::FoundationWall
+            && bd.exterior_zone.as_ref() == Some(&ZoneType::Ground)
+            && bd.area_m2 > 0.0
+        {
+            let connected = wall_ground_group(bd);
+            let group = if slab_perimeter.contains_key(&connected) {
+                connected
+            } else {
+                FoundationGroundGroup::Wall(index)
+            };
+            groups.entry(group).or_default().push(index);
+        }
+    }
+
+    let mut out = std::collections::HashMap::new();
+    for (group_key, indices) in groups {
+        let mut members = Vec::with_capacity(indices.len());
+        let mut burial_depth_m: Option<f64> = None;
+        for &index in &indices {
+            let bd = &building.boundaries[index];
+            let (r_wall_m2_k_w, depth_m) = foundation_wall_ground_inputs(bd)?;
+            burial_depth_m.get_or_insert(depth_m);
+            members.push(FoundationWallGroundSpec {
+                area_m2: bd.area_m2,
+                r_wall_m2_k_w,
+                connected_slab_d_t_m: slab_d_t.get(&group_key).copied(),
+            });
+        }
+        // The connected slab's resolved burial depth represents the group when
+        // one exists; otherwise the first member's declared depth does.
+        let burial_depth_m = slab_burial_depth
+            .get(&group_key)
+            .copied()
+            .or(burial_depth_m)
+            .ok_or_else(|| {
+                HaresError::Dwelling("a ground-coupled foundation wall group is empty".to_string())
+            })?;
+        let group = iso13370_foundation_wall_group_periodic(&FoundationWallGroupInput {
+            members: &members,
+            exposed_perimeter_m: slab_perimeter.get(&group_key).copied(),
+            burial_depth_m,
+            soil_conductivity_w_m_k: building.soil_conductivity_w_m_k,
+            soil_diffusivity_m2_per_day: building.soil_diffusivity_m2_per_day,
+        })
+        .map_err(|err| {
+            HaresError::Dwelling(format!("foundation wall ground group {group_key:?}: {err}"))
+        })?;
+        tracing::trace!(
+            group = ?group_key,
+            member_count = indices.len(),
+            exposed_perimeter_m = ?slab_perimeter.get(&group_key),
+            burial_depth_m,
+            connected_slab_d_t_m = ?slab_d_t.get(&group_key),
+            d_w_group_m = group.d_w_group_m,
+            h_ss_group_w_per_k = group.h_ss_group_w_per_k,
+            h_pe_group_w_per_k = group.h_pe_group_w_per_k,
+            effective_ground_depth_m = group.effective_ground_depth_m,
+            "foundation wall ISO 13370 whole-basement group periodic model"
+        );
+        for (&index, member) in indices.iter().zip(&group.members) {
+            out.insert(
+                index,
+                GroundWallThermal {
+                    u_bw_w_m2_k: member.steady_state.u_bw_w_m2_k,
+                    r_fictitious_m2_k_w: member.steady_state.r_fictitious_m2_k_w,
+                    effective_ground_depth_m: group.effective_ground_depth_m,
+                    r_total_m2_k_w: 1.0 / member.steady_state.u_bw_w_m2_k,
+                },
+            );
+        }
+    }
+    Ok(out)
+}
+
+/// The wall build-up resistance and burial depth of one ground-coupled
+/// foundation wall: its typed spec, its explicit material layers, or the 8 in.
+/// solid-concrete default at the legacy centroid depth `2 * foundation_depth_m`.
+fn foundation_wall_ground_inputs(bd: &hares_input::hpxml::Boundary) -> super::Result<(f64, f64)> {
+    let (r_wall_m2_k_w, depth_m) = if let Some(spec) = &bd.foundation_wall_spec {
+        (spec.r_wall_m2_k_w(), Some(spec.depth_below_grade_m))
+    } else {
+        let r_wall_m2_k_w = if !bd.material_layers.is_empty() {
+            bd.material_layers
+                .iter()
+                .map(|layer| layer.thickness_m / layer.conductivity_w_m_k)
+                .sum()
+        } else {
+            DEFAULT_FOUNDATION_WALL_THICKNESS_M / foundation_wall_concrete_conductivity_w_m_k()
+        };
+        // Programmatic boundaries retain the legacy centroid convention.
+        (
+            r_wall_m2_k_w,
+            bd.foundation_depth_m.map(|depth| 2.0 * depth),
+        )
+    };
+    let depth_m = depth_m
+        .filter(|depth| depth.is_finite() && *depth > 0.0)
+        .ok_or_else(|| {
+            HaresError::Dwelling(format!(
+                "ground-coupled foundation wall '{}' has no positive burial depth",
+                bd.id
+            ))
+        })?;
+    Ok((r_wall_m2_k_w, depth_m))
+}
+
+/// The exterior-to-interior RC layers of a below-grade ISO 13370 foundation
+/// wall: a massless fictitious soil resistance outside the wall's real
+/// structure, finish, and insulation layers.
+fn foundation_wall_ground_layers(
+    thermal: &GroundWallThermal,
+    bd: &hares_input::hpxml::Boundary,
+) -> Vec<hares_envelope::PrecomputedRCLayer> {
+    let mut layers = vec![hares_envelope::PrecomputedRCLayer {
+        resistance_m2_k_w: thermal.r_fictitious_m2_k_w,
+        capacitance_kj_m2_k: 0.0,
+    }];
+    layers.extend(foundation_wall_material_layers(bd));
+    layers
+}
+
+/// The real material layers of a foundation wall strip, exterior to interior,
+/// as precomputed RC layers.
+fn foundation_wall_material_layers(
+    bd: &hares_input::hpxml::Boundary,
+) -> Vec<hares_envelope::PrecomputedRCLayer> {
+    if let Some(spec) = &bd.foundation_wall_spec {
+        return spec
+            .layers
+            .iter()
+            .map(|layer| hares_envelope::PrecomputedRCLayer {
+                resistance_m2_k_w: layer.resistance_m2_k_w,
+                capacitance_kj_m2_k: layer.capacitance_kj_m2_k,
+            })
+            .collect();
+    }
+    if !bd.material_layers.is_empty() {
+        return bd
+            .material_layers
+            .iter()
+            .map(|layer| hares_envelope::PrecomputedRCLayer {
+                resistance_m2_k_w: layer.thickness_m / layer.conductivity_w_m_k,
+                capacitance_kj_m2_k: layer.density_kg_m3
+                    * layer.specific_heat_j_kg_k
+                    * layer.thickness_m
+                    / 1000.0,
+            })
+            .collect();
+    }
+    let conductivity = foundation_wall_concrete_conductivity_w_m_k();
+    vec![hares_envelope::PrecomputedRCLayer {
+        resistance_m2_k_w: DEFAULT_FOUNDATION_WALL_THICKNESS_M / conductivity,
+        capacitance_kj_m2_k: hares_physics::constants::CONCRETE_DENSITY_KG_M3
+            * hares_physics::constants::CONCRETE_CP_J_KG_K
+            * DEFAULT_FOUNDATION_WALL_THICKNESS_M
+            / 1000.0,
+    }]
 }
 
 /// Resolve one opaque boundary's precomputed RC layers from the envelope
@@ -973,6 +1266,7 @@ mod tests {
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: None,
             slab_spec: None,
+            foundation_wall_spec: None,
             subsurface_area_m2: 0.0,
         }
     }
@@ -1377,18 +1671,11 @@ mod tests {
     #[test]
     fn strict_policy_rejects_the_relaxed_corpus_fixtures() {
         let store = load_defaults_store();
-        let cases = [
-            (
-                "tests/fixtures/hpxml/ochre_samples/base.xml",
-                "FoundationWall1",
-                "R9",
-            ),
-            (
-                "tests/fixtures/resstock/2025.1/bldg0176227/home.xml",
-                "Roof1",
-                "Flat",
-            ),
-        ];
+        let cases = [(
+            "tests/fixtures/resstock/2025.1/bldg0176227/home.xml",
+            "Roof1",
+            "Flat",
+        )];
         for (relative, boundary_id, filter_value) in cases {
             let xml = std::fs::read_to_string(
                 std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1483,6 +1770,7 @@ mod tests {
 
     fn concrete_slab_spec() -> hares_input::hpxml::SlabThermalSpec {
         hares_input::hpxml::SlabThermalSpec {
+            connected_space: None,
             burial_depth_m: 2.13,
             exposed_perimeter_m: 36.0,
             thickness_m: 0.1016,
@@ -1520,6 +1808,20 @@ mod tests {
             10.0,
             hares_input::LutFilterPolicy::RelaxAndWarn,
         )
+    }
+
+    /// A ground-coupled foundation wall boundary carrying an optional typed SI
+    /// spec.
+    fn ground_wall_boundary(
+        spec: Option<hares_input::hpxml::FoundationWallThermalSpec>,
+    ) -> Boundary {
+        let mut wall = lut_wall("ground-wall", None);
+        wall.boundary_type = BoundaryType::FoundationWall;
+        wall.exterior_zone = Some(ZoneType::Ground);
+        wall.area_m2 = 100.0;
+        wall.tilt_deg = Some(90.0);
+        wall.foundation_wall_spec = spec;
+        wall
     }
 
     /// A concrete slab assembles the ISO 13370 massless fictitious soil
@@ -1676,6 +1978,331 @@ mod tests {
                 "{name}: assembled layer resistance {layer_sum} does not match the ISO build-up"
             );
         }
+    }
+
+    /// A ground-coupled foundation wall assembles the ISO 13370 massless soil
+    /// resistance outside its real material layers, takes no LUT row, zeroes
+    /// its exterior film, and reports the ISO zone-to-ground total and
+    /// equivalent Kusuda depth.
+    #[test]
+    fn ground_foundation_wall_assembles_iso_soil_and_material_layers() {
+        use hares_input::hpxml::{FoundationWallLayer, FoundationWallThermalSpec};
+        use hares_physics::ground::{
+            FoundationWallGroundSpec, FoundationWallGroupInput,
+            iso13370_foundation_wall_group_periodic,
+        };
+
+        let spec = FoundationWallThermalSpec {
+            connected_space: None,
+            depth_below_grade_m: 2.1336,
+            layers: vec![FoundationWallLayer {
+                resistance_m2_k_w: 1.5,
+                capacitance_kj_m2_k: 100.0,
+            }],
+        };
+        let building = minimal_building(
+            vec![conditioned_zone()],
+            vec![ground_wall_boundary(Some(spec))],
+        );
+        let conversion = convert_building_boundaries(
+            &building,
+            1,
+            &load_defaults_store(),
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("the ground wall converts");
+        let input = &conversion.inputs[0];
+        assert_eq!(input.precomputed_rc.len(), 2, "massless soil plus the wall");
+        assert_eq!(input.precomputed_rc[0].capacitance_kj_m2_k, 0.0);
+        assert_eq!(input.precomputed_rc[1].resistance_m2_k_w, 1.5);
+        assert_eq!(input.precomputed_rc[1].capacitance_kj_m2_k, 100.0);
+        assert_eq!(input.r_film_exterior_m2_k_w, 0.0);
+        assert!(
+            conversion.lut_provenance[0].is_none(),
+            "the ISO wall takes no LUT row"
+        );
+
+        let group = iso13370_foundation_wall_group_periodic(&FoundationWallGroupInput {
+            members: &[FoundationWallGroundSpec {
+                area_m2: 100.0,
+                r_wall_m2_k_w: 1.5,
+                connected_slab_d_t_m: None,
+            }],
+            exposed_perimeter_m: None,
+            burial_depth_m: 2.1336,
+            soil_conductivity_w_m_k: building.soil_conductivity_w_m_k,
+            soil_diffusivity_m2_per_day: building.soil_diffusivity_m2_per_day,
+        })
+        .expect("the ground wall group is valid");
+        let steady = &group.members[0].steady_state;
+        assert_eq!(
+            input.reported_r_total_m2_k_w,
+            Some(1.0 / steady.u_bw_w_m2_k)
+        );
+        assert!(
+            (input.foundation_depth_m - group.effective_ground_depth_m).abs() < 1e-12,
+            "the ground node uses the ISO equivalent depth"
+        );
+    }
+
+    /// A typed ground wall with no opaque area is inert, but still bypasses
+    /// the legacy construction table rather than acquiring LUT provenance.
+    #[test]
+    fn zero_area_typed_ground_wall_does_not_fall_back_to_the_lut() {
+        use hares_input::hpxml::{FoundationWallLayer, FoundationWallThermalSpec};
+
+        let spec = FoundationWallThermalSpec {
+            connected_space: None,
+            depth_below_grade_m: 2.1336,
+            layers: vec![FoundationWallLayer {
+                resistance_m2_k_w: 1.5,
+                capacitance_kj_m2_k: 100.0,
+            }],
+        };
+        let mut wall = ground_wall_boundary(Some(spec));
+        wall.area_m2 = 0.0;
+        let building = minimal_building(vec![conditioned_zone()], vec![wall]);
+        let conversion = convert_building_boundaries(
+            &building,
+            1,
+            &load_defaults_store(),
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("the inert typed wall converts without the ISO kernel");
+
+        assert!(conversion.lut_provenance[0].is_none());
+        assert!(conversion.warnings.is_empty());
+        assert_eq!(conversion.inputs[0].precomputed_rc.len(), 1);
+    }
+
+    /// A programmatic ground wall with no positive burial depth fails closed
+    /// naming the wall rather than defaulting a plausible depth.
+    #[test]
+    fn programmatic_ground_foundation_wall_without_depth_fails_closed() {
+        let building = minimal_building(vec![conditioned_zone()], vec![ground_wall_boundary(None)]);
+        let err = convert_building_boundaries(
+            &building,
+            1,
+            &load_defaults_store(),
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect_err("a depth-less ground wall must fail closed");
+        assert!(err.to_string().contains("ground-wall"), "{err}");
+    }
+
+    /// A programmatic ground wall without a typed spec or material layers
+    /// derives the 8 in. solid-concrete default at the legacy centroid depth.
+    #[test]
+    fn programmatic_ground_foundation_wall_uses_the_solid_concrete_default() {
+        let mut wall = ground_wall_boundary(None);
+        wall.foundation_depth_m = Some(1.0668);
+        let building = minimal_building(vec![conditioned_zone()], vec![wall]);
+        let conversion = convert_building_boundaries(
+            &building,
+            1,
+            &load_defaults_store(),
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("the programmatic ground wall converts");
+        let input = &conversion.inputs[0];
+        assert_eq!(input.precomputed_rc.len(), 2, "massless soil plus concrete");
+        assert_eq!(input.precomputed_rc[0].capacitance_kj_m2_k, 0.0);
+        assert!(input.precomputed_rc[1].capacitance_kj_m2_k > 0.0);
+        assert!(input.reported_r_total_m2_k_w.is_some());
+    }
+
+    /// A typed wall's own burial depth remains mandatory when a connected
+    /// slab supplies the group's periodic depth.
+    #[test]
+    fn typed_ground_wall_depth_is_validated_with_a_connected_slab() {
+        use hares_input::hpxml::{FoundationWallLayer, FoundationWallThermalSpec};
+
+        let spec = FoundationWallThermalSpec {
+            connected_space: None,
+            depth_below_grade_m: 0.0,
+            layers: vec![FoundationWallLayer {
+                resistance_m2_k_w: 1.5,
+                capacitance_kj_m2_k: 100.0,
+            }],
+        };
+        let mut building = slab_building(concrete_slab_spec());
+        building
+            .boundaries
+            .insert(0, ground_wall_boundary(Some(spec)));
+
+        let err = convert_building_boundaries(
+            &building,
+            1,
+            &load_defaults_store(),
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect_err("a connected slab must not mask the wall's non-positive depth");
+        assert!(err.to_string().contains("ground-wall"), "{err}");
+    }
+
+    /// Two ground-coupled walls in one basement share the group's single
+    /// equivalent Kusuda depth, so the whole-basement periodic term is
+    /// computed once per group rather than once per wall.
+    #[test]
+    fn ground_foundation_wall_group_shares_one_periodic_depth() {
+        use hares_input::hpxml::{FoundationWallLayer, FoundationWallThermalSpec};
+
+        let spec = || FoundationWallThermalSpec {
+            connected_space: None,
+            depth_below_grade_m: 2.1336,
+            layers: vec![FoundationWallLayer {
+                resistance_m2_k_w: 1.5,
+                capacitance_kj_m2_k: 100.0,
+            }],
+        };
+        let mut first = ground_wall_boundary(Some(spec()));
+        first.id = "wall-a".to_string();
+        first.area_m2 = 100.0;
+        let mut second = ground_wall_boundary(Some(FoundationWallThermalSpec {
+            layers: vec![FoundationWallLayer {
+                resistance_m2_k_w: 2.5,
+                capacitance_kj_m2_k: 100.0,
+            }],
+            ..spec()
+        }));
+        second.id = "wall-b".to_string();
+        second.area_m2 = 50.0;
+        let mut slab = lut_wall("slab-1", None);
+        slab.boundary_type = BoundaryType::Slab;
+        slab.exterior_zone = Some(ZoneType::Ground);
+        slab.area_m2 = 79.0;
+        slab.perimeter_m = Some(36.0);
+        slab.tilt_deg = Some(180.0);
+        slab.slab_spec = Some(concrete_slab_spec());
+        let building = minimal_building(vec![conditioned_zone()], vec![first, second, slab]);
+        let conversion = convert_building_boundaries(
+            &building,
+            1,
+            &load_defaults_store(),
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("the two-wall group converts");
+        let first = &conversion.inputs[0];
+        let second = &conversion.inputs[1];
+        assert!(first.foundation_depth_m > 0.0);
+        assert_eq!(
+            first.foundation_depth_m.to_bits(),
+            second.foundation_depth_m.to_bits(),
+            "the two walls share the group's one equivalent depth"
+        );
+        assert_ne!(
+            first.reported_r_total_m2_k_w, second.reported_r_total_m2_k_w,
+            "each wall keeps its own steady-state resistance"
+        );
+    }
+
+    /// Boundary IDs are not unique storage keys: HPXML walls without a
+    /// SystemIdentifier all receive the parser's `unknown` fallback.
+    /// Each boundary must still retain its own ISO steady-state result.
+    #[test]
+    fn same_named_ground_walls_keep_independent_iso_models() {
+        use hares_input::hpxml::{FoundationWallLayer, FoundationWallThermalSpec};
+        use hares_physics::ground::{
+            FoundationWallGroundSpec, FoundationWallGroupInput,
+            iso13370_foundation_wall_group_periodic,
+        };
+
+        let spec = |depth_below_grade_m, r_wall_m2_k_w| FoundationWallThermalSpec {
+            connected_space: None,
+            depth_below_grade_m,
+            layers: vec![FoundationWallLayer {
+                resistance_m2_k_w: r_wall_m2_k_w,
+                capacitance_kj_m2_k: 100.0,
+            }],
+        };
+        let mut first = ground_wall_boundary(Some(spec(2.1336, 1.5)));
+        first.id = "unknown".to_string();
+        let mut second = ground_wall_boundary(Some(spec(0.9144, 0.25)));
+        second.id = "unknown".to_string();
+        second.area_m2 = 50.0;
+        let building = minimal_building(vec![conditioned_zone()], vec![first, second]);
+
+        let conversion = convert_building_boundaries(
+            &building,
+            1,
+            &load_defaults_store(),
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("same-named boundaries retain separate thermal inputs");
+
+        for (input, wall) in conversion.inputs.iter().zip(&building.boundaries) {
+            let spec = wall.foundation_wall_spec.as_ref().expect("typed spec");
+            let expected = iso13370_foundation_wall_group_periodic(&FoundationWallGroupInput {
+                members: &[FoundationWallGroundSpec {
+                    area_m2: wall.area_m2,
+                    r_wall_m2_k_w: spec.r_wall_m2_k_w(),
+                    connected_slab_d_t_m: None,
+                }],
+                exposed_perimeter_m: None,
+                burial_depth_m: spec.depth_below_grade_m,
+                soil_conductivity_w_m_k: building.soil_conductivity_w_m_k,
+                soil_diffusivity_m2_per_day: building.soil_diffusivity_m2_per_day,
+            })
+            .expect("the independent wall input is valid");
+            assert_eq!(
+                input.reported_r_total_m2_k_w,
+                Some(1.0 / expected.members[0].steady_state.u_bw_w_m2_k),
+                "each boundary reads the model resolved from its own depth and resistance"
+            );
+        }
+    }
+
+    /// Every wall without a connected slab uses the kernel's singleton
+    /// fallback, even when another slab-less wall shares its thermal zone.
+    #[test]
+    fn slab_less_ground_walls_resolve_as_independent_singleton_groups() {
+        let mut first = ground_wall_boundary(None);
+        first.id = "wall-a".to_string();
+        first.foundation_depth_m = Some(1.0668);
+        let mut second = ground_wall_boundary(None);
+        second.id = "wall-b".to_string();
+        second.area_m2 = 50.0;
+        second.foundation_depth_m = Some(0.9144);
+        let building = minimal_building(vec![conditioned_zone()], vec![first, second]);
+
+        let conversion = convert_building_boundaries(
+            &building,
+            1,
+            &load_defaults_store(),
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("each slab-less wall takes the singleton fallback");
+        assert_eq!(conversion.inputs.len(), 2);
+        assert!(
+            conversion
+                .inputs
+                .iter()
+                .all(|input| input.reported_r_total_m2_k_w.is_some())
+        );
     }
 
     /// The reduced model has no composition rule for exterior horizontal and

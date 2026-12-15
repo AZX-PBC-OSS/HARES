@@ -11,7 +11,8 @@ use arrow::array::{Array, Float64Array, RecordBatch, StringArray};
 use arrow::datatypes::DataType;
 use chrono::{DateTime, Duration, FixedOffset, TimeZone};
 use hares_core::{
-    DwellingBlueprint, DwellingConfig, DwellingSettings, ResolvedBoundary, ResolvedModel,
+    DwellingBlueprint, DwellingConfig, DwellingSettings, RValueSource, ResolvedBoundary,
+    ResolvedModel,
 };
 use hares_input::{
     DefaultsSource, Destination, Frequency, InputSource, ReportSpec, Selection, SimulationConfig,
@@ -102,7 +103,8 @@ fn resolved_for(config: DwellingConfig) -> ResolvedModel {
 }
 
 /// The opaque boundaries the scales act on: every boundary that is neither
-/// the ISO 13370 slab nor fenestration.
+/// the ISO 13370 slab, a ground-coupled ISO 13370 foundation wall, nor
+/// fenestration.
 fn scaled_boundaries(model: &ResolvedModel) -> Vec<&ResolvedBoundary> {
     model
         .boundaries
@@ -113,7 +115,7 @@ fn scaled_boundaries(model: &ResolvedModel) -> Vec<&ResolvedBoundary> {
                 hares_input::hpxml::BoundaryType::Slab
                     | hares_input::hpxml::BoundaryType::Window
                     | hares_input::hpxml::BoundaryType::Skylight
-            )
+            ) && b.r_source != RValueSource::FoundationWallIso13370
         })
         .collect()
 }
@@ -247,7 +249,7 @@ fn resolved_r_is_continuous_in_the_scale() {
                 hares_input::hpxml::BoundaryType::Slab
                     | hares_input::hpxml::BoundaryType::Window
                     | hares_input::hpxml::BoundaryType::Skylight
-            );
+            ) && scaled.r_source != RValueSource::FoundationWallIso13370;
             if opaque {
                 let relative = (material / unscaled_material - scale).abs() / scale;
                 assert!(

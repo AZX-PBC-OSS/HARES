@@ -9,7 +9,7 @@ import pytest
 from conftest import HARES_DEFAULTS, HPXML, SCHEDULE, WEATHER
 
 from hares import DwellingBlueprint, NaturalVentilationConfig, SimulationConfig
-from hares._hares import HaresConfigError, HaresEquipmentError
+from hares._hares import HaresEquipmentError
 
 
 def _blueprint(duration_s=48 * 3600, time_res=3600, overrides=None):
@@ -99,10 +99,10 @@ def test_validate_exposes_lut_provenance_with_pascal_case_kind():
     )
 
 
-def test_validate_rejects_the_base_fixture_under_strict_envelope_lut():
-    """`strict_envelope_lut=True` makes `validate()` fail the assembly,
-    naming the Foundation Wall whose declared R9 insulation matches no row
-    instead of relaxing to a fallback."""
+def test_validate_accepts_the_iso_foundation_wall_under_strict_envelope_lut():
+    """`strict_envelope_lut=True` validates the base fixture: its ground-coupled
+    foundation wall bypasses the construction table, so no relaxed filter miss
+    remains to reject."""
     blueprint = DwellingBlueprint.from_hpxml(
         HPXML,
         SCHEDULE,
@@ -116,9 +116,13 @@ def test_validate_rejects_the_base_fixture_under_strict_envelope_lut():
             strict_envelope_lut=True,
         ),
     )
-    with pytest.raises(HaresConfigError, match=r"FoundationWall1.*R9") as exc:
-        blueprint.validate()
-    assert "FoundationWall1" in str(exc.value)
+    validated = blueprint.validate()
+    foundation = next(
+        b for b in validated["boundaries"] if b["id"] == "FoundationWall1"
+    )
+    assert foundation["lut"] is None, (
+        "the ISO foundation wall bypasses the construction table"
+    )
 
 
 def test_validate_readback_names_each_equipments_end_use():

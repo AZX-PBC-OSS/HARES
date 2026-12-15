@@ -2456,6 +2456,7 @@ mod tests {
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: Some(0.6),
             slab_spec: Some(hares_input::hpxml::SlabThermalSpec {
+                connected_space: None,
                 burial_depth_m: 0.6,
                 exposed_perimeter_m: 32.0,
                 thickness_m: 0.0,
@@ -2470,6 +2471,7 @@ mod tests {
                 exterior_horizontal_insulation_width_m: 0.0,
                 wall_thickness_m: 0.30,
             }),
+            foundation_wall_spec: None,
             subsurface_area_m2: 0.0,
         }
     }
@@ -2700,8 +2702,10 @@ mod tests {
     #[test]
     fn envelope_warnings_survive_a_later_solver_assembly_error() {
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let xml = std::fs::read_to_string(root.join("tests/fixtures/hpxml/ochre_samples/base.xml"))
-            .expect("the base fixture reads");
+        let xml = std::fs::read_to_string(
+            root.join("tests/fixtures/resstock/2025.1/bldg0176227/home.xml"),
+        )
+        .expect("the fixture reads");
         let building = hares_input::hpxml::parse_hpxml_str(&xml).expect("the fixture parses");
         let defaults = hares_input::DefaultsStore::load(&root.join("python/hares/defaults"))
             .expect("the defaults tree loads");
@@ -2744,9 +2748,9 @@ mod tests {
             warnings.iter().any(|warning| {
                 warning.source.as_ref() == "envelope"
                     && warning.message.starts_with("envelope_lut.unmatched_filter")
-                    && warning.message.contains("FoundationWall1")
+                    && warning.message.contains("Roof1")
             }),
-            "the relaxed foundation-wall warning survives the later error: {:?}",
+            "the relaxed construction warning survives the later error: {:?}",
             warnings.iter().collect::<Vec<_>>()
         );
     }
@@ -2985,6 +2989,7 @@ mod tests {
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: None,
             slab_spec: None,
+            foundation_wall_spec: None,
             subsurface_area_m2: 0.0,
         }
     }
@@ -3039,6 +3044,7 @@ mod tests {
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: None,
             slab_spec: None,
+            foundation_wall_spec: None,
             subsurface_area_m2: 0.0,
         };
         assert_eq!(
@@ -3077,6 +3083,7 @@ mod tests {
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: None,
             slab_spec: None,
+            foundation_wall_spec: None,
             subsurface_area_m2: 0.0,
         };
         assert_eq!(
@@ -3143,6 +3150,7 @@ mod tests {
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: None,
             slab_spec: None,
+            foundation_wall_spec: None,
             subsurface_area_m2: 0.0,
         };
         assert_eq!(
@@ -3799,6 +3807,7 @@ mod tests {
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
                 slab_spec: None,
+                foundation_wall_spec: None,
                 subsurface_area_m2: 0.0,
             }],
             windows: vec![],
@@ -4032,6 +4041,7 @@ mod tests {
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
                 slab_spec: None,
+                foundation_wall_spec: None,
                 subsurface_area_m2: 0.0,
             }],
             windows: vec![],
@@ -4293,6 +4303,7 @@ mod tests {
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
                 slab_spec: None,
+                foundation_wall_spec: None,
                 subsurface_area_m2: 0.0,
             }],
             windows: vec![],
@@ -4612,6 +4623,7 @@ occupancy = 1.0
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
                 slab_spec: None,
+                foundation_wall_spec: None,
                 subsurface_area_m2: 0.0,
             }],
             windows: vec![],
@@ -4933,6 +4945,7 @@ occupancy = 1.0
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
                 slab_spec: None,
+                foundation_wall_spec: None,
                 subsurface_area_m2: 0.0,
             }],
             windows: vec![Window {
@@ -5227,6 +5240,7 @@ occupancy = 1.0
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
                 slab_spec: None,
+                foundation_wall_spec: None,
                 subsurface_area_m2: 0.0,
             }],
             windows: vec![Window {
@@ -5510,6 +5524,7 @@ occupancy = 1.0
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
                 slab_spec: None,
+                foundation_wall_spec: None,
                 subsurface_area_m2: 0.0,
             }],
             windows: vec![Window {

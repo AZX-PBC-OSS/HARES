@@ -40,6 +40,9 @@ const DEFAULT_CONDITIONED_CARPET_R_M2_K_W: f64 = 0.352_220;
 /// than a sentinel.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SlabThermalSpec {
+    /// Normalized HPXML space that connects this slab to its foundation walls.
+    /// `None` for a programmatic spec, whose consumer falls back to its zone.
+    pub connected_space: Option<String>,
     /// Depth of the floor below the ground surface `[m]`; 0 for slab-on-grade.
     pub burial_depth_m: f64,
     /// Exposed perimeter `[m]`; the declared `<ExposedPerimeter>`/`<Perimeter>`
@@ -298,6 +301,7 @@ pub(super) fn resolve_slab_thermal_spec(
         resolve_connected_wall_depth(&location, exposed_perimeter_m, declared_depth_m, walls);
 
     Ok(SlabThermalSpec {
+        connected_space: (!location.is_empty()).then(|| location.to_string()),
         burial_depth_m,
         exposed_perimeter_m,
         thickness_m,

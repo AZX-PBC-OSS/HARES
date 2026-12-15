@@ -299,21 +299,14 @@ def _make_gym_env(action_config: dict[str, list[str]]):
 
 def test_gym_env_clean_step_reports_zero_warnings():
     """A clean DwellingGymEnv step surfaces warning_count == 0, no list. The
-    fixture's one construction notice (base.xml's Foundation Wall R9 envelope
-    LUT miss) is drained on the first step; base.xml declares
-    ShieldingofHome, so there is no shielding notice. The exact first-step
-    set is pinned so any new warning trips the test."""
+    base fixture's ground-coupled foundation wall bypasses the construction
+    table, so no construction notice is raised; base.xml declares
+    ShieldingofHome, so there is no shielding notice either."""
     env = _make_gym_env(_CLEAN_ACTION_CONFIG)
     env.reset(seed=42)
     _, _, _, _, first = env.step(np.array([21.0], dtype=np.float64))
-    assert first["warning_count"] == 1
-    warnings = first.get("warnings", [])
-    assert len(warnings) == 1, (
-        f"exactly the fixture's one construction notice, got {warnings!r}"
-    )
-    assert warnings[0].startswith("envelope: envelope_lut.unmatched_filter:")
-    assert "'FoundationWall1'" in warnings[0]
-    assert "'R9'" in warnings[0]
+    assert first["warning_count"] == 0
+    assert "warnings" not in first
 
     _, _, _, _, info = env.step(np.array([21.0], dtype=np.float64))
 
