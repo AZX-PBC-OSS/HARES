@@ -2332,10 +2332,8 @@ impl PyDwelling {
 
     pub fn save_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let dwelling = self.acquire()?;
-        let bytes = dwelling
-            .save_checkpoint()
-            .and_then(|cp| cp.to_json_bytes())
-            .map_err(to_py_err_display)?;
+        let bytes =
+            self.map_nonterminal(|| dwelling.save_checkpoint().and_then(|cp| cp.to_json_bytes()))?;
         Ok(PyBytes::new(py, &bytes))
     }
 
@@ -2376,6 +2374,23 @@ impl PyDwelling {
     /// rather than resume without them.
     pub fn __reduce__<'py>(slf: &Bound<'py, Self>, py: Python<'py>) -> PyResult<Py<PyAny>> {
         let this = slf.borrow();
+        // A custom equipment's Python model cannot be rebuilt from the
+        // pickled configuration, so a dwelling carrying one would unpickle
+        // without it and then fail the checkpoint's equipment match. Refuse
+        // the pickle eagerly, naming the constraint, rather than emitting a
+        // blob that cannot restore.
+        if this
+            .acquire()?
+            .equipment()
+            .iter()
+            .any(|eq| eq.is_host_equipment())
+        {
+            return Err(PyTypeError::new_err(
+                "a dwelling carrying custom equipment cannot be pickled: its Python \
+                 equipment models cannot be rebuilt from the pickled configuration; \
+                 rebuild the dwelling and re-register them instead",
+            ));
+        }
         let config = serde_json::to_string(&this.pickle_config()).map_err(|err| {
             PyValueError::new_err(format!(
                 "the dwelling's config does not serialize for its pickle: {err}"
@@ -2405,10 +2420,8 @@ impl PyDwelling {
 
     pub fn save_checkpoint<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let dwelling = self.acquire()?;
-        let bytes = dwelling
-            .save_checkpoint()
-            .and_then(|cp| cp.to_json_bytes())
-            .map_err(to_py_err_display)?;
+        let bytes =
+            self.map_nonterminal(|| dwelling.save_checkpoint().and_then(|cp| cp.to_json_bytes()))?;
         Ok(PyBytes::new(py, &bytes))
     }
 

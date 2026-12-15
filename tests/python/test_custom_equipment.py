@@ -1,5 +1,5 @@
 """Python-implemented custom equipment: registration, stepping, telemetry,
-control dispatch, error preservation and the fail-closed checkpoint seam."""
+control dispatch and error preservation."""
 
 from __future__ import annotations
 
@@ -1689,24 +1689,6 @@ def test_hvac_port_core_mismatch_does_not_commit_staged_telemetry():
 
     equipment = next(eq for eq in dw.equipment() if eq.name == "PyMismatchedHvac")
     assert equipment.telemetry()["heat"] == 100.0
-
-
-# ---------------------------------------------------------------------------
-# Checkpoint seam
-# ---------------------------------------------------------------------------
-
-
-def test_checkpoint_save_fails_closed():
-    dw = build_with(Heater)
-    dw.step()
-    with pytest.raises(ValueError, match="checkpointing is not yet implemented"):
-        dw.save_state()
-    with pytest.raises(ValueError, match="checkpointing is not yet implemented"):
-        dw.save_checkpoint()
-    with pytest.raises(ValueError, match="checkpointing is not yet implemented"):
-        dw.snapshot_state()
-    with pytest.raises(ValueError, match="checkpointing is not yet implemented"):
-        pickle.dumps(dw)
 
 
 def test_humidity_declaration_does_not_authorize_thermal_writes():

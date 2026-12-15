@@ -1053,14 +1053,34 @@ impl Dwelling {
         };
         let saved_equipment: Vec<&[u8]> = saved_equipment.iter().map(Vec::as_slice).collect();
         let saved_actors: Vec<&[u8]> = saved_actors.iter().map(Vec::as_slice).collect();
-        self.load_component_blobs(&saved_equipment, &saved_actors)
-            .map_err(|rollback_err| {
-                HaresError::InvalidState(format!(
-                    "checkpoint load failed ({err}), and reloading the previous equipment \
-                     and actor state also failed ({rollback_err})"
-                ))
-            })?;
+        let rollback_errors = self.rollback_component_blobs(&saved_equipment, &saved_actors);
+        if !rollback_errors.is_empty() {
+            return Err(HaresError::InvalidState(format!(
+                "checkpoint load failed ({err}), and reloading the previous equipment \
+                 and actor state also failed ({})",
+                rollback_errors.join("; ")
+            )));
+        }
         Err(err)
+    }
+
+    /// Rolls back every component even when an earlier rollback fails. The
+    /// incoming load stops at its first rejection, but a rollback that stops
+    /// there would strand every later component at its partially restored
+    /// state. Each failure retains its component name for the combined error.
+    fn rollback_component_blobs(&mut self, equipment: &[&[u8]], actors: &[&[u8]]) -> Vec<String> {
+        let mut errors = Vec::new();
+        for (eq, blob) in self.equipment.iter_mut().zip(equipment) {
+            if let Err(err) = eq.load_state(blob) {
+                errors.push(format!("equipment '{}': {err}", eq.descriptor().name));
+            }
+        }
+        for (actor, blob) in self.actors.iter_mut().zip(actors) {
+            if let Err(err) = actor.load_state(blob) {
+                errors.push(format!("actor '{}': {err}", actor.name()));
+            }
+        }
+        errors
     }
 
     fn load_component_blobs(&mut self, equipment: &[&[u8]], actors: &[&[u8]]) -> Result<()> {

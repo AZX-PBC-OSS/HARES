@@ -26,10 +26,12 @@ use hares_types::{
     ensure_signal_supported,
 };
 use pyo3::exceptions::{
-    PyKeyError, PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError,
+    PyAttributeError, PyKeyError, PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError,
 };
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyTuple};
+use pyo3::types::{PyBytes, PyDict, PyList, PySet, PyTuple};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::py_actor::{PyMode, PySignal};
 use crate::py_bridge::{PyErrorSlot, ReentryGuard, record_py_error};
@@ -40,6 +42,41 @@ use crate::py_equipment::{PyCoreOutput, PyEquipmentDescriptor, PyPortDeclaration
 /// resolved electrical service reached its `init`: the North American
 /// single-phase line-to-neutral value.
 const DEFAULT_NOMINAL_VOLTAGE_V: f64 = 120.0;
+
+/// The envelope version of a custom equipment's checkpoint blob, passed to
+/// [`hares_equipment::serial::try_save_versioned`]. It gates the blob's
+/// shape independently of the outer checkpoint's `CHECKPOINT_VERSION`: a
+/// field added or removed here bumps this token so a blob written by an
+/// older adapter is rejected with a version mismatch naming the equipment.
+const PY_EQUIPMENT_ENVELOPE_VERSION: u32 = 1;
+
+/// The magic tag at the head of a custom equipment's checkpoint payload: a
+/// blob that decodes with the right version and CRC but a different tag is
+/// not one this adapter wrote.
+const PY_EQUIPMENT_BLOB_MAGIC: [u8; 4] = *b"HPYE";
+
+/// The checkpoint payload one custom equipment stores inside the opaque
+/// `EquipmentStateCheckpoint.blob`.
+///
+/// The envelope version and CRC-32/ISCSI come from
+/// [`hares_equipment::serial::try_save_versioned`]; `magic` tags the payload,
+/// `user_checkpoint_version` is the subclass's own format version, and
+/// `descriptor_fingerprint` is a deterministic SHA-256 of the declaration so
+/// a checkpoint cannot be restored onto a differently-declared equipment.
+/// The cached `core_output`, `telemetry`, `current_mode` and
+/// `stored_energy_j` are the adapter's committed state, restored only after
+/// every check passes and the subclass's `load_state` accepts its bytes.
+#[derive(Debug, Serialize, Deserialize)]
+struct PyEquipmentBlob {
+    magic: [u8; 4],
+    user_checkpoint_version: u32,
+    descriptor_fingerprint: [u8; 32],
+    user_state: Vec<u8>,
+    core_output: CoreOutput,
+    telemetry: Telemetry,
+    current_mode: OperatingMode,
+    stored_energy_j: Option<f64>,
+}
 
 // ---------------------------------------------------------------------------
 // Staged telemetry
@@ -1096,6 +1133,13 @@ pub struct PyEquipmentAdapter {
     uses_rng_stream: bool,
     pending_error: Option<HaresError>,
     warnings: Vec<Warning>,
+    /// The state a failed `load_state` restores: the subclass's attribute
+    /// namespace and the adapter's committed caches as of the most recent
+    /// `save_state`. The core captures every equipment's state before loading
+    /// any, so this is the whole checkpoint transaction's pre-restore point;
+    /// a per-call snapshot would instead capture whatever an earlier load in
+    /// the transaction already wrote.
+    rollback: Mutex<Option<RollbackPoint>>,
 }
 
 impl PyEquipmentAdapter {
@@ -1626,17 +1670,351 @@ impl Equipment for PyEquipmentAdapter {
     }
 
     fn save_state(&self) -> hares_equipment::Result<Vec<u8>> {
-        Err(HaresError::Equipment(format!(
-            "equipment '{}': custom-equipment checkpointing is not yet implemented",
-            self.descriptor.name
-        )))
+        // The rollback point is the state as of this save: the core captures
+        // every equipment's state before loading any, so a failed load later
+        // in the transaction restores this point rather than a partially
+        // loaded state.
+        self.remember_rollback_point("save_state")?;
+        // The subclass's own format version is read every save so a change
+        // is caught at the next restore, not silently overwritten.
+        let user_checkpoint_version = self.read_checkpoint_version()?;
+        let user_state = self.call_python("save_state", |py| {
+            let returned = self.obj.bind(py).call_method0("save_state")?;
+            let bytes = returned.cast::<PyBytes>().map_err(|_| {
+                PyTypeError::new_err("CustomEquipment.save_state() must return bytes")
+            })?;
+            Ok(bytes.as_bytes().to_vec())
+        })?;
+        let blob = PyEquipmentBlob {
+            magic: PY_EQUIPMENT_BLOB_MAGIC,
+            user_checkpoint_version,
+            descriptor_fingerprint: self.descriptor_fingerprint()?,
+            user_state,
+            core_output: self.core_output.clone(),
+            telemetry: self.telemetry.clone(),
+            current_mode: self.mode,
+            stored_energy_j: self.stored_energy_j,
+        };
+        hares_equipment::serial::try_save_versioned(
+            &blob,
+            PY_EQUIPMENT_ENVELOPE_VERSION,
+            "custom equipment",
+        )
     }
 
-    fn load_state(&mut self, _state: &[u8]) -> hares_equipment::Result<()> {
-        Err(HaresError::Equipment(format!(
-            "equipment '{}': custom-equipment checkpointing is not yet implemented",
-            self.descriptor.name
-        )))
+    fn load_state(&mut self, state: &[u8]) -> hares_equipment::Result<()> {
+        // Everything is checked before the subclass sees its bytes: the
+        // envelope, magic, the subclass's own version, the declaration
+        // fingerprint, and the restored caches. A rejected blob therefore
+        // leaves both the adapter and the subclass untouched.
+        let blob = decode_blob(state, self.descriptor.id)?;
+        let expected_version = self.read_checkpoint_version()?;
+        if blob.user_checkpoint_version != expected_version {
+            return Err(HaresError::Equipment(format!(
+                "equipment '{}': custom-equipment checkpoint version mismatch: blob={} \
+                 expected={}",
+                self.descriptor.name, blob.user_checkpoint_version, expected_version
+            )));
+        }
+        let fingerprint = self.descriptor_fingerprint()?;
+        if blob.descriptor_fingerprint != fingerprint {
+            return Err(HaresError::Equipment(format!(
+                "equipment '{}': custom-equipment checkpoint descriptor/ports fingerprint \
+                 mismatch: the checkpoint was written for a different declaration",
+                self.descriptor.name
+            )));
+        }
+        self.validate_restored_core_output(&blob.core_output)?;
+        self.validate_restored_telemetry(&blob.telemetry)?;
+        if let Some(value) = blob.stored_energy_j
+            && (!value.is_finite() || value < 0.0)
+        {
+            return Err(HaresError::Equipment(format!(
+                "equipment '{}': custom-equipment checkpoint stored_energy_j must be finite \
+                 and non-negative, got {value}",
+                self.descriptor.name
+            )));
+        }
+
+        // The hook mutates the Python instance directly, so a hook that
+        // raises after mutating would otherwise leave it partially restored.
+        // Restore the rollback point `save_state` recorded: the core saves
+        // every equipment before loading any, so it is the transaction's
+        // pre-restore state, not the state an earlier load already wrote.
+        let user_state = blob.user_state;
+        let restored_mode = blob.current_mode;
+        let rollback = self.rollback_snapshot()?;
+        let hook = self.call_python("load_state", |py| {
+            let bytes = PyBytes::new(py, &user_state);
+            self.obj
+                .bind(py)
+                .call_method1("load_state", (bytes,))
+                .map(|_| ())
+        });
+        if let Err(hook_err) = hook {
+            // Restore the committed caches, the mirrored base mode and the
+            // subclass's attributes together: an earlier load in this
+            // transaction may have committed the incoming state before this
+            // one failed.
+            self.core_output = rollback.core_output;
+            self.mode = rollback.mode;
+            self.stored_energy_j = rollback.stored_energy_j;
+            self.commit_restored_telemetry(&rollback.telemetry);
+            let restored = self
+                .write_base_mode(rollback.mode)
+                .and_then(|()| self.restore_user_namespace(rollback.namespace.as_ref()));
+            return Err(match restored {
+                Ok(()) => hook_err,
+                Err(rollback_err) => HaresError::HostEquipment {
+                    equipment: self.descriptor.name.clone(),
+                    operation: "load_state".to_string(),
+                    message: format!(
+                        "{hook_err}; additionally failed to roll back the subclass's \
+                         Python attributes: {rollback_err}"
+                    ),
+                },
+            });
+        }
+
+        self.core_output = blob.core_output;
+        self.mode = blob.current_mode;
+        self.stored_energy_j = blob.stored_energy_j;
+        self.commit_restored_telemetry(&blob.telemetry);
+        // Control runs before the next step's staging refresh, so mirror the
+        // restored mode now: a subclass calling super().update_control() on
+        // the first post-restore step reads the restored mode, not the
+        // pre-restore one.
+        self.write_base_mode(restored_mode)
+            .map_err(|err| self.record_host_error("load_state", err))?;
+        Ok(())
+    }
+}
+
+/// The state a failed `load_state` restores: the subclass's Python attribute
+/// namespace and the adapter's committed caches as of the last `save_state`,
+/// which the core calls before loading any equipment. The caches are part of
+/// it because an earlier load in the same transaction already commits them.
+struct RollbackPoint {
+    namespace: Option<Py<PyAny>>,
+    core_output: CoreOutput,
+    mode: OperatingMode,
+    stored_energy_j: Option<f64>,
+    telemetry: Telemetry,
+}
+
+/// A detached structural copy of `value` for the rollback snapshot: exact
+/// built-in containers (`dict`, `list`, `tuple`, `set`) are copied recursively
+/// so a later in-place mutation can be undone, while every other object is kept
+/// by reference. Container subclasses stay by reference too, preserving their
+/// type and bindings rather than restoring them as plain built-ins. This
+/// deliberately avoids `copy.deepcopy`, which fails or runs user
+/// code on a subclass's live-equipment references (their `__reduce__` refuses
+/// pickling), locks, and handles. `memo` keys on identity so shared references
+/// are retained and recursive container graphs terminate.
+fn structural_copy<'py>(
+    value: &Bound<'py, PyAny>,
+    memo: &mut HashMap<usize, Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyAny>> {
+    let key = value.as_ptr() as usize;
+    if let Some(existing) = memo.get(&key) {
+        return Ok(existing.clone());
+    }
+    if value.is_exact_instance_of::<PyDict>()
+        && let Ok(dict) = value.cast::<PyDict>()
+    {
+        let copy = PyDict::new(value.py());
+        memo.insert(key, copy.clone().into_any());
+        for (item_key, item) in dict.iter() {
+            copy.set_item(&item_key, structural_copy(&item, memo)?)?;
+        }
+        return Ok(copy.into_any());
+    }
+    if value.is_exact_instance_of::<PyList>()
+        && let Ok(list) = value.cast::<PyList>()
+    {
+        let copy = PyList::empty(value.py());
+        memo.insert(key, copy.clone().into_any());
+        for item in list.iter() {
+            copy.append(structural_copy(&item, memo)?)?;
+        }
+        return Ok(copy.into_any());
+    }
+    if value.is_exact_instance_of::<PyTuple>()
+        && let Ok(tuple) = value.cast::<PyTuple>()
+    {
+        // A tuple is immutable, so its own binding cannot change; only the
+        // containers it holds can. Seed the memo with the original first so a
+        // cycle through a tuple cannot recurse forever.
+        memo.insert(key, value.clone());
+        let items = tuple
+            .iter()
+            .map(|item| structural_copy(&item, memo))
+            .collect::<PyResult<Vec<_>>>()?;
+        let copy = PyTuple::new(value.py(), items)?.into_any();
+        memo.insert(key, copy.clone());
+        return Ok(copy);
+    }
+    if value.is_exact_instance_of::<PySet>()
+        && let Ok(set) = value.cast::<PySet>()
+    {
+        let copy = PySet::empty(value.py())?;
+        memo.insert(key, copy.clone().into_any());
+        for item in set.iter() {
+            copy.add(structural_copy(&item, memo)?)?;
+        }
+        return Ok(copy.into_any());
+    }
+    Ok(value.clone())
+}
+
+impl PyEquipmentAdapter {
+    /// Records the subclass's namespace and the adapter's caches as the point
+    /// a later failed `load_state` in the same checkpoint transaction
+    /// restores.
+    fn remember_rollback_point(&self, operation: &str) -> Result<(), HaresError> {
+        let point = self.current_rollback_point(operation)?;
+        *self
+            .rollback
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(point);
+        Ok(())
+    }
+
+    /// The adapter's current state as a rollback point.
+    fn current_rollback_point(&self, operation: &str) -> Result<RollbackPoint, HaresError> {
+        Ok(RollbackPoint {
+            namespace: self.capture_user_namespace(operation)?,
+            core_output: self.core_output.clone(),
+            mode: self.mode,
+            stored_energy_j: self.stored_energy_j,
+            telemetry: self.telemetry.clone(),
+        })
+    }
+
+    /// The state a failed `load_state` restores: the point `save_state`
+    /// recorded, or the current state when no save preceded this load. Taken
+    /// under the GIL and released before the hook runs, so a hook that
+    /// re-enters `save_state` cannot deadlock on the rollback mutex.
+    fn rollback_snapshot(&self) -> Result<RollbackPoint, HaresError> {
+        let recorded = Python::attach(|py| {
+            self.rollback
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_ref()
+                .map(|point| RollbackPoint {
+                    namespace: point.namespace.as_ref().map(|ns| ns.clone_ref(py)),
+                    core_output: point.core_output.clone(),
+                    mode: point.mode,
+                    stored_energy_j: point.stored_energy_j,
+                    telemetry: point.telemetry.clone(),
+                })
+        });
+        match recorded {
+            Some(point) => Ok(point),
+            None => self.current_rollback_point("load_state"),
+        }
+    }
+
+    /// Snapshots the Python instance's own attribute namespace (`__dict__`)
+    /// for rollback, as a detached structural copy of its built-in containers
+    /// so a later in-place mutation can be undone. `None` when the subclass
+    /// stores no attributes in a `__dict__` (a `__slots__`-only subclass),
+    /// which this adapter does not roll back.
+    fn capture_user_namespace(&self, operation: &str) -> Result<Option<Py<PyAny>>, HaresError> {
+        let captured: PyResult<Option<Py<PyAny>>> = Python::attach(|py| {
+            let instance = self.obj.bind(py);
+            match instance.getattr("__dict__") {
+                Ok(namespace) => {
+                    let mut memo = HashMap::new();
+                    Ok(Some(structural_copy(&namespace, &mut memo)?.unbind()))
+                }
+                Err(err) if err.is_instance_of::<PyAttributeError>(py) => Ok(None),
+                Err(err) => Err(err),
+            }
+        });
+        captured.map_err(|err| self.record_host_error(operation, err))
+    }
+
+    /// Restores a namespace captured by [`Self::capture_user_namespace`] onto
+    /// the instance's current `__dict__`, from a fresh structural copy so the
+    /// restored containers are detached from the snapshot and a further hook
+    /// failure can restore them again.
+    fn restore_user_namespace(&self, namespace: Option<&Py<PyAny>>) -> Result<(), PyErr> {
+        let Some(namespace) = namespace else {
+            return Ok(());
+        };
+        Python::attach(|py| {
+            let mut memo = HashMap::new();
+            let restored = structural_copy(namespace.bind(py), &mut memo)?;
+            let current = self.obj.bind(py).getattr("__dict__")?;
+            current.call_method1("clear", ())?;
+            current.call_method1("update", (restored,))?;
+            Ok(())
+        })
+    }
+
+    /// Mirrors `mode` onto the Python base object, whose `current_mode` a
+    /// subclass's `super().update_control()` reads. A load changes the mode
+    /// outside the step's staging refresh, so both the restored and the rolled
+    /// back mode are written here.
+    fn write_base_mode(&self, mode: OperatingMode) -> Result<(), PyErr> {
+        Python::attach(|py| {
+            let base = self.obj.bind(py).cast::<PyCustomEquipment>()?;
+            base.borrow_mut().current_mode = PyMode::from(mode);
+            Ok(())
+        })
+    }
+
+    /// The subclass's declared checkpoint format version.
+    fn read_checkpoint_version(&self) -> Result<u32, HaresError> {
+        self.call_python("checkpoint_version", |py| {
+            self.obj
+                .bind(py)
+                .call_method0("checkpoint_version")?
+                .extract::<u32>()
+        })
+    }
+
+    /// A deterministic SHA-256 fingerprint of the equipment's declaration:
+    /// the canonical postcard encoding of its descriptor and port
+    /// declarations. Two builds that agree on the declaration agree on the
+    /// fingerprint, in every process, so a checkpoint restored onto a
+    /// differently-declared equipment is rejected before its state is used.
+    fn descriptor_fingerprint(&self) -> Result<[u8; 32], HaresError> {
+        descriptor_fingerprint(&self.descriptor, &self.ports)
+    }
+
+    /// Validates a restored `CoreOutput` against the live descriptor exactly
+    /// as a fresh step's output is validated.
+    fn validate_restored_core_output(&self, output: &CoreOutput) -> Result<(), HaresError> {
+        validate_restored_core_output(&self.descriptor, output)
+    }
+
+    /// Validates a restored telemetry map against the sealed declaration.
+    fn validate_restored_telemetry(&self, restored: &Telemetry) -> Result<(), HaresError> {
+        validate_restored_telemetry(
+            &self.descriptor,
+            &self.telemetry,
+            &self.telemetry_nullable,
+            restored,
+        )
+    }
+
+    /// Copies a validated restored telemetry map into the adapter's sealed
+    /// map slot by slot, preserving the declaration's schema generation and
+    /// the pre-resolved slots: a finite value writes through its slot, a
+    /// withdrawn field takes the NaN marker. The key set was already checked
+    /// against the declaration, so no structural mutation happens here.
+    fn commit_restored_telemetry(&mut self, restored: &Telemetry) {
+        let keys: Vec<String> = self.telemetry.keys().map(str::to_string).collect();
+        for (index, key) in keys.iter().enumerate() {
+            match restored.get(key) {
+                Some(value) => {
+                    let _ = self.telemetry.set_slot(self.telemetry_slots[index], value);
+                }
+                None => self.telemetry.remove(key),
+            }
+        }
     }
 }
 
@@ -1757,6 +2135,132 @@ fn electrical_bus_of(ports: &[PortDeclaration]) -> BusId {
         .unwrap_or(BusId::MAIN)
 }
 
+/// A deterministic SHA-256 fingerprint of an equipment declaration: the
+/// canonical postcard encoding of the descriptor and port declarations.
+/// Postcard serialization of these plain types is byte-for-byte stable
+/// across runs and processes, so two builds that agree on the declaration
+/// agree on the fingerprint.
+fn descriptor_fingerprint(
+    descriptor: &EquipmentDescriptor,
+    ports: &[PortDeclaration],
+) -> Result<[u8; 32], HaresError> {
+    let canonical = hares_equipment::serial::try_save_postcard(&(descriptor, ports))?;
+    Ok(Sha256::digest(canonical).into())
+}
+
+/// Decodes a custom equipment checkpoint blob: the versioned postcard
+/// envelope (version token and CRC-32/ISCSI) and the payload's magic tag.
+/// Both are checked here, before any subclass hook or cache is touched.
+fn decode_blob(state: &[u8], equipment_id: EquipmentId) -> Result<PyEquipmentBlob, HaresError> {
+    let blob: PyEquipmentBlob = hares_equipment::serial::load_versioned(
+        state,
+        PY_EQUIPMENT_ENVELOPE_VERSION,
+        "custom equipment",
+        equipment_id,
+    )?;
+    if blob.magic != PY_EQUIPMENT_BLOB_MAGIC {
+        return Err(HaresError::Equipment(format!(
+            "custom equipment checkpoint for {:?} has an invalid magic tag {:?}",
+            equipment_id, blob.magic
+        )));
+    }
+    Ok(blob)
+}
+
+/// Validates a restored `CoreOutput` against the live descriptor exactly as a
+/// fresh step's output is validated.
+fn validate_restored_core_output(
+    descriptor: &EquipmentDescriptor,
+    output: &CoreOutput,
+) -> Result<(), HaresError> {
+    let invalid = |err: HaresError| {
+        HaresError::Equipment(format!(
+            "equipment '{}': custom-equipment checkpoint CoreOutput is invalid: {err}",
+            descriptor.name
+        ))
+    };
+    // Serde can construct these values without their validating constructors.
+    // Reapply those constructors at the checkpoint boundary before any hook
+    // or cache sees the restored output.
+    if let Some(power) = output.flows.electric_w {
+        match power {
+            hares_types::ElectricPower::Consumption(value) => {
+                hares_types::ElectricPower::consumption(value)
+            }
+            hares_types::ElectricPower::Generation(value) => {
+                hares_types::ElectricPower::generation(value)
+            }
+            hares_types::ElectricPower::Bidirectional(value) => {
+                hares_types::ElectricPower::bidirectional(value)
+            }
+        }
+        .map_err(invalid)?;
+    }
+    if let Some(fuel) = output.flows.fuel_w {
+        if fuel.fuel_type == FuelType::None {
+            return Err(invalid(HaresError::Equipment(
+                "fuel_w requires a concrete fuel type".to_string(),
+            )));
+        }
+        hares_types::FuelPower::new(fuel.fuel_type, fuel.consumption_w).map_err(invalid)?;
+    }
+    if let Some(soc) = output.state.soc {
+        hares_types::Soc::try_from(soc.get()).map_err(invalid)?;
+    }
+
+    let mut warnings = Vec::new();
+    hares_types::validate_core_contract(descriptor, output, &mut warnings).map_err(invalid)
+}
+
+/// Validates a restored telemetry map against the sealed declaration: its key
+/// set must be exactly the declared fields, a non-nullable field must carry a
+/// finite value, a nullable field may carry the withdrawn NaN marker, and no
+/// non-finite value or latch may survive.
+fn validate_restored_telemetry(
+    descriptor: &EquipmentDescriptor,
+    declared: &Telemetry,
+    nullable: &[bool],
+    restored: &Telemetry,
+) -> Result<(), HaresError> {
+    let restored_values: HashMap<&str, f64> = restored.iter_all().collect();
+    let declared_count = declared.keys().count();
+    let keys_match = restored_values.len() == declared_count
+        && declared.keys().all(|key| restored_values.contains_key(key));
+    if !keys_match {
+        return Err(HaresError::Equipment(format!(
+            "equipment '{}': custom-equipment checkpoint telemetry keys do not match \
+             the declaration",
+            descriptor.name
+        )));
+    }
+    for (index, key) in declared.keys().enumerate() {
+        let value = restored_values[key];
+        if value.is_nan() {
+            if !nullable[index] {
+                return Err(HaresError::Equipment(format!(
+                    "equipment '{}': custom-equipment checkpoint withdraws non-nullable \
+                     telemetry field '{key}'",
+                    descriptor.name
+                )));
+            }
+        } else if !value.is_finite() {
+            return Err(HaresError::Equipment(format!(
+                "equipment '{}': custom-equipment checkpoint telemetry field '{key}' is \
+                 non-finite",
+                descriptor.name
+            )));
+        }
+    }
+    if let Some((key, value)) = restored.non_finite_latch() {
+        return Err(HaresError::Equipment(format!(
+            "equipment '{}': custom-equipment checkpoint telemetry carries a non-finite \
+             latch for '{key}' ({value})",
+            descriptor.name
+        )));
+    }
+    Ok(())
+}
+
 /// Builds the adapter over one Python `CustomEquipment` instance, claiming the
 /// single-owner guard and reading the declaration once.
 pub(crate) fn build_adapter(
@@ -1851,6 +2355,7 @@ pub(crate) fn build_adapter(
         uses_rng_stream,
         pending_error: None,
         warnings: Vec::new(),
+        rollback: Mutex::new(None),
     };
     claim.armed = false;
     Ok(adapter)
@@ -1910,5 +2415,627 @@ pub(crate) fn adapter_from_equipment(
             "the custom equipment adapter construction panicked: {}",
             hares_types::panic_hook::panic_payload_to_string(payload)
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+    use std::collections::HashMap;
+    use std::ffi::CString;
+    use std::sync::{Arc, Mutex};
+
+    use hares_types::{
+        ControlCapabilities, CoreCapabilities, CoreOutput, EndUse, ExecutionStage, FuelType,
+        TelemetryField,
+    };
+    use pyo3::Python;
+    use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods, PyList, PyModule};
+
+    use super::*;
+
+    fn descriptor_with(
+        telemetry_fields: Vec<TelemetryField>,
+        core_capabilities: CoreCapabilities,
+    ) -> EquipmentDescriptor {
+        EquipmentDescriptor {
+            id: EquipmentId(7),
+            name: "TestEquipment".to_string(),
+            end_use: EndUse::OTHER,
+            equipment_type: Cow::Borrowed("TestEquipment"),
+            zone: None,
+            fuel: FuelType::None,
+            stage: ExecutionStage::Electrical,
+            control_capabilities: ControlCapabilities::empty(),
+            core_capabilities,
+            telemetry_fields,
+            zone_type: None,
+        }
+    }
+
+    fn sample_blob() -> PyEquipmentBlob {
+        PyEquipmentBlob {
+            magic: PY_EQUIPMENT_BLOB_MAGIC,
+            user_checkpoint_version: 3,
+            descriptor_fingerprint: [0xAB; 32],
+            user_state: vec![1, 2, 3],
+            core_output: CoreOutput::default(),
+            telemetry: Telemetry::new(),
+            current_mode: OperatingMode::Standby,
+            stored_energy_j: Some(42.0),
+        }
+    }
+
+    fn encoded(blob: &PyEquipmentBlob, version: u32) -> Vec<u8> {
+        hares_equipment::serial::try_save_versioned(blob, version, "custom equipment")
+            .expect("the sample blob serializes")
+    }
+
+    /// Builds a `Telemetry` with arbitrary raw channel values, including the
+    /// non-finite values and NaN withdrawal markers `insert` refuses, by
+    /// round-tripping the wire shape its own `Deserialize` reads.
+    fn raw_telemetry(channels: &[(&str, f64)], latch: Option<(&str, f64)>) -> Telemetry {
+        let channels: HashMap<String, f64> = channels
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), *value))
+            .collect();
+        let latch = latch.map(|(key, value)| (key.to_string(), value));
+        let bytes = hares_equipment::serial::try_save_postcard(&(channels, latch))
+            .expect("the raw channel map serializes");
+        hares_equipment::serial::load_postcard(&bytes).expect("the raw channel map deserializes")
+    }
+
+    #[test]
+    fn decode_blob_accepts_a_round_tripped_blob() {
+        let bytes = encoded(&sample_blob(), PY_EQUIPMENT_ENVELOPE_VERSION);
+        let decoded = decode_blob(&bytes, EquipmentId(7)).expect("a valid blob decodes");
+        assert_eq!(decoded.user_state, vec![1, 2, 3]);
+        assert_eq!(decoded.user_checkpoint_version, 3);
+        assert_eq!(decoded.current_mode, OperatingMode::Standby);
+        assert_eq!(decoded.stored_energy_j, Some(42.0));
+    }
+
+    #[test]
+    fn decode_blob_rejects_a_bad_magic_tag() {
+        let mut blob = sample_blob();
+        blob.magic = *b"XXXX";
+        let bytes = encoded(&blob, PY_EQUIPMENT_ENVELOPE_VERSION);
+        let err = decode_blob(&bytes, EquipmentId(7)).expect_err("a bad magic tag is rejected");
+        assert!(
+            err.to_string().contains("magic"),
+            "the error names the magic tag, got: {err}"
+        );
+    }
+
+    #[test]
+    fn decode_blob_rejects_crc_corruption() {
+        let mut bytes = encoded(&sample_blob(), PY_EQUIPMENT_ENVELOPE_VERSION);
+        // Past the 4-byte version prefix: the postcard payload's CRC-32/ISCSI
+        // suffix must catch the flip.
+        bytes[6] ^= 0x01;
+        assert!(decode_blob(&bytes, EquipmentId(7)).is_err());
+    }
+
+    #[test]
+    fn decode_blob_rejects_a_truncated_blob() {
+        let bytes = encoded(&sample_blob(), PY_EQUIPMENT_ENVELOPE_VERSION);
+        let err = decode_blob(&bytes[..3], EquipmentId(7)).expect_err("a short blob is rejected");
+        assert!(
+            err.to_string().contains("too short"),
+            "the error names the truncation, got: {err}"
+        );
+    }
+
+    #[test]
+    fn decode_blob_rejects_a_mismatched_envelope_version() {
+        let bytes = encoded(&sample_blob(), PY_EQUIPMENT_ENVELOPE_VERSION + 1);
+        let err = decode_blob(&bytes, EquipmentId(7)).expect_err("a foreign envelope is rejected");
+        assert!(
+            err.to_string().contains("version mismatch"),
+            "the error names the version mismatch, got: {err}"
+        );
+    }
+
+    #[test]
+    fn descriptor_fingerprint_is_stable_and_declaration_sensitive() {
+        let base = descriptor_with(
+            vec![TelemetryField::power_w("power", "Power")],
+            CoreCapabilities::ELECTRIC,
+        );
+        let ports = vec![
+            PortDeclaration::electrical(),
+            PortDeclaration::thermal(ZoneId(1)),
+        ];
+        let same = descriptor_with(
+            vec![TelemetryField::power_w("power", "Power")],
+            CoreCapabilities::ELECTRIC,
+        );
+        assert_eq!(
+            descriptor_fingerprint(&base, &ports).unwrap(),
+            descriptor_fingerprint(&same, &ports).unwrap(),
+            "the same declaration fingerprints identically"
+        );
+
+        let different_ports = vec![PortDeclaration::electrical()];
+        assert_ne!(
+            descriptor_fingerprint(&base, &ports).unwrap(),
+            descriptor_fingerprint(&base, &different_ports).unwrap(),
+            "a different port set fingerprints differently"
+        );
+
+        let different_fields = descriptor_with(
+            vec![TelemetryField::power_w("voltage", "Voltage")],
+            CoreCapabilities::ELECTRIC,
+        );
+        assert_ne!(
+            descriptor_fingerprint(&base, &ports).unwrap(),
+            descriptor_fingerprint(&different_fields, &ports).unwrap(),
+            "a different telemetry declaration fingerprints differently"
+        );
+    }
+
+    #[test]
+    fn validate_restored_core_output_rejects_an_invalid_output() {
+        let descriptor = descriptor_with(vec![], CoreCapabilities::ELECTRIC);
+        let err = validate_restored_core_output(&descriptor, &CoreOutput::default())
+            .expect_err("a missing declared capability is rejected");
+        assert!(
+            err.to_string().contains("CoreOutput"),
+            "the error names the restored output, got: {err}"
+        );
+
+        let valid = CoreOutput {
+            flows: hares_types::CoreFlows {
+                electric_w: Some(hares_types::ElectricPower::Consumption(1.0)),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        validate_restored_core_output(&descriptor, &valid).expect("a valid output is accepted");
+    }
+
+    #[test]
+    fn validate_restored_core_output_enforces_deserialized_value_invariants() {
+        let invalid_soc: hares_types::Soc =
+            serde_json::from_str("1.5").expect("deserialize past the constructor");
+        let cases = [
+            (
+                CoreCapabilities::ELECTRIC,
+                CoreOutput {
+                    flows: hares_types::CoreFlows {
+                        electric_w: Some(hares_types::ElectricPower::Consumption(f64::NAN)),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ),
+            (
+                CoreCapabilities::ELECTRIC,
+                CoreOutput {
+                    flows: hares_types::CoreFlows {
+                        electric_w: Some(hares_types::ElectricPower::Generation(-1.0)),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ),
+            (
+                CoreCapabilities::FUEL,
+                CoreOutput {
+                    flows: hares_types::CoreFlows {
+                        fuel_w: Some(hares_types::FuelPower {
+                            fuel_type: FuelType::Gas,
+                            consumption_w: f64::INFINITY,
+                        }),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ),
+            (
+                CoreCapabilities::FUEL,
+                CoreOutput {
+                    flows: hares_types::CoreFlows {
+                        fuel_w: Some(hares_types::FuelPower {
+                            fuel_type: FuelType::None,
+                            consumption_w: 1.0,
+                        }),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ),
+            (
+                CoreCapabilities::HAS_SOC,
+                CoreOutput {
+                    state: hares_types::CoreState {
+                        soc: Some(invalid_soc),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ),
+        ];
+
+        for (capabilities, output) in cases {
+            let descriptor = descriptor_with(vec![], capabilities);
+            assert!(
+                validate_restored_core_output(&descriptor, &output).is_err(),
+                "deserialization must not bypass the output value invariant: {output:?}"
+            );
+        }
+    }
+
+    fn declared_telemetry() -> (Telemetry, Vec<bool>) {
+        let fields = vec![
+            TelemetryField::power_w("power", "Power").not_nullable(),
+            TelemetryField::power_w("reading", "Reading"),
+        ];
+        let nullable = fields.iter().map(|field| field.nullable).collect();
+        (Telemetry::from_fields(&fields), nullable)
+    }
+
+    #[test]
+    fn validate_restored_telemetry_accepts_a_finite_declared_map() {
+        let (declared, nullable) = declared_telemetry();
+        let restored = raw_telemetry(&[("power", 1.0), ("reading", 2.0)], None);
+        validate_restored_telemetry(
+            &descriptor_with(vec![], CoreCapabilities::empty()),
+            &declared,
+            &nullable,
+            &restored,
+        )
+        .expect("a finite declared map is accepted");
+    }
+
+    #[test]
+    fn validate_restored_telemetry_rejects_an_undeclared_key() {
+        let (declared, nullable) = declared_telemetry();
+        let restored = raw_telemetry(&[("power", 1.0), ("extra", 2.0)], None);
+        let err = validate_restored_telemetry(
+            &descriptor_with(vec![], CoreCapabilities::empty()),
+            &declared,
+            &nullable,
+            &restored,
+        )
+        .expect_err("an undeclared key is rejected");
+        assert!(
+            err.to_string().contains("keys do not match"),
+            "the error names the key mismatch, got: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_restored_telemetry_rejects_a_non_finite_value() {
+        let (declared, nullable) = declared_telemetry();
+        let restored = raw_telemetry(&[("power", f64::INFINITY), ("reading", 2.0)], None);
+        let err = validate_restored_telemetry(
+            &descriptor_with(vec![], CoreCapabilities::empty()),
+            &declared,
+            &nullable,
+            &restored,
+        )
+        .expect_err("a non-finite value is rejected");
+        assert!(
+            err.to_string().contains("non-finite"),
+            "the error names the non-finite value, got: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_restored_telemetry_enforces_nullability_on_withdrawal() {
+        let (declared, nullable) = declared_telemetry();
+        let withdrawn_non_nullable = raw_telemetry(&[("power", f64::NAN), ("reading", 2.0)], None);
+        let err = validate_restored_telemetry(
+            &descriptor_with(vec![], CoreCapabilities::empty()),
+            &declared,
+            &nullable,
+            &withdrawn_non_nullable,
+        )
+        .expect_err("a withdrawn non-nullable field is rejected");
+        assert!(
+            err.to_string().contains("non-nullable"),
+            "the error names the nullability violation, got: {err}"
+        );
+
+        let withdrawn_nullable = raw_telemetry(&[("power", 1.0), ("reading", f64::NAN)], None);
+        validate_restored_telemetry(
+            &descriptor_with(vec![], CoreCapabilities::empty()),
+            &declared,
+            &nullable,
+            &withdrawn_nullable,
+        )
+        .expect("a withdrawn nullable field is accepted");
+    }
+
+    #[test]
+    fn validate_restored_telemetry_rejects_a_non_finite_latch() {
+        let (declared, nullable) = declared_telemetry();
+        let restored = raw_telemetry(
+            &[("power", 1.0), ("reading", 2.0)],
+            Some(("power", f64::INFINITY)),
+        );
+        let err = validate_restored_telemetry(
+            &descriptor_with(vec![], CoreCapabilities::empty()),
+            &declared,
+            &nullable,
+            &restored,
+        )
+        .expect_err("a non-finite latch is rejected");
+        assert!(
+            err.to_string().contains("latch"),
+            "the error names the latch, got: {err}"
+        );
+    }
+
+    /// Defines a `CustomEquipment` subclass in a module carrying this test
+    /// binary's registered classes, and builds the adapter over it. The
+    /// returned list records every `load_state` the subclass's hook receives,
+    /// so a test can prove the adapter rejected a blob before calling it (and
+    /// that a valid blob did reach it).
+    fn adapter_with_load_calls<'py>(py: Python<'py>) -> (PyEquipmentAdapter, Bound<'py, PyList>) {
+        let module = PyModule::new(py, "checkpoint_custom_equipment_module")
+            .expect("create the test's module");
+        crate::_hares(&module).expect("register the classes");
+        let globals = PyDict::new(py);
+        for name in [
+            "CustomEquipment",
+            "CoreOutput",
+            "EndUse",
+            "CoreCapabilities",
+            "EquipmentDescriptor",
+            "PortDeclaration",
+            "TelemetryField",
+        ] {
+            globals
+                .set_item(name, module.getattr(name).expect("the class"))
+                .expect("globals");
+        }
+        let calls = PyList::empty(py);
+        globals.set_item("calls", &calls).expect("globals");
+        let source = "\
+class CheckpointModel(CustomEquipment):
+    def descriptor(self):
+        return EquipmentDescriptor(
+            name=\"CheckpointEquipment\",
+            end_use=EndUse.OTHER,
+            equipment_type=\"CheckpointEquipment\",
+            core_capabilities=CoreCapabilities.ELECTRIC,
+            telemetry_fields=[TelemetryField(\"power\", \"W\", \"power\")],
+        )
+
+    def ports(self):
+        return [PortDeclaration.electrical()]
+
+    def step(self, env, dt_s, ports):
+        return CoreOutput(electric_w=0.0, electric_convention=\"consumption\")
+
+    def save_state(self):
+        return b\"\"
+
+    def load_state(self, state):
+        calls.append(state)
+
+    def checkpoint_version(self):
+        return 1
+
+model = CheckpointModel()
+";
+        let code = CString::new(source).expect("source has no interior NUL");
+        py.run(code.as_c_str(), Some(&globals), None)
+            .expect("define the CheckpointModel subclass");
+        let obj = globals
+            .get_item("model")
+            .expect("globals")
+            .expect("model is set");
+        let slot: PyErrorSlot = Arc::new(Mutex::new(None));
+        let adapter = build_adapter(py, &obj, &slot).expect("the checkpoint model adapts");
+        (adapter, calls)
+    }
+
+    fn electric_output() -> CoreOutput {
+        CoreOutput {
+            flows: hares_types::CoreFlows {
+                electric_w: Some(hares_types::ElectricPower::Consumption(1.0)),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn crafted_blob(
+        adapter: &PyEquipmentAdapter,
+        core_output: CoreOutput,
+        telemetry: Telemetry,
+    ) -> PyEquipmentBlob {
+        PyEquipmentBlob {
+            magic: PY_EQUIPMENT_BLOB_MAGIC,
+            user_checkpoint_version: 1,
+            descriptor_fingerprint: descriptor_fingerprint(adapter.descriptor(), adapter.ports())
+                .expect("the checkpoint declaration fingerprints"),
+            user_state: Vec::new(),
+            core_output,
+            telemetry,
+            current_mode: OperatingMode::Off,
+            stored_energy_j: None,
+        }
+    }
+
+    /// The full `load_state` path rejects an invalid restored `CoreOutput`
+    /// before the subclass's `load_state` hook runs, so the validation call is
+    /// behaviourally pinned and not just its standalone function.
+    #[test]
+    fn load_state_rejects_an_invalid_restored_core_output_before_the_hook() {
+        Python::attach(|py| {
+            let (mut adapter, calls) = adapter_with_load_calls(py);
+            let non_finite_electric = CoreOutput {
+                flows: hares_types::CoreFlows {
+                    electric_w: Some(hares_types::ElectricPower::Consumption(f64::NAN)),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            for output in [CoreOutput::default(), non_finite_electric] {
+                let bytes = encoded(
+                    &crafted_blob(&adapter, output, raw_telemetry(&[("power", 1.0)], None)),
+                    PY_EQUIPMENT_ENVELOPE_VERSION,
+                );
+                let err = adapter
+                    .load_state(&bytes)
+                    .expect_err("an invalid CoreOutput is rejected");
+                assert!(
+                    err.to_string().contains("CoreOutput"),
+                    "the validation error precedes the hook, got: {err}"
+                );
+                assert_eq!(calls.len(), 0, "the subclass load_state hook must not run");
+            }
+        });
+    }
+
+    /// The full `load_state` path rejects non-finite restored telemetry before
+    /// the subclass's `load_state` hook runs.
+    #[test]
+    fn load_state_rejects_non_finite_restored_telemetry_before_the_hook() {
+        Python::attach(|py| {
+            let (mut adapter, calls) = adapter_with_load_calls(py);
+            let bytes = encoded(
+                &crafted_blob(
+                    &adapter,
+                    electric_output(),
+                    raw_telemetry(&[("power", f64::INFINITY)], None),
+                ),
+                PY_EQUIPMENT_ENVELOPE_VERSION,
+            );
+            let err = adapter
+                .load_state(&bytes)
+                .expect_err("non-finite telemetry is rejected");
+            assert!(
+                err.to_string().contains("non-finite"),
+                "the validation error precedes the hook, got: {err}"
+            );
+            assert_eq!(calls.len(), 0, "the subclass load_state hook must not run");
+        });
+    }
+
+    #[test]
+    fn load_state_rejects_invalid_stored_energy_before_the_hook() {
+        Python::attach(|py| {
+            for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+                let (mut adapter, calls) = adapter_with_load_calls(py);
+                let mut blob = crafted_blob(
+                    &adapter,
+                    electric_output(),
+                    raw_telemetry(&[("power", 1.0)], None),
+                );
+                blob.stored_energy_j = Some(value);
+                let bytes = encoded(&blob, PY_EQUIPMENT_ENVELOPE_VERSION);
+
+                assert!(
+                    adapter.load_state(&bytes).is_err(),
+                    "stored energy {value} must be rejected"
+                );
+                assert_eq!(
+                    calls.len(),
+                    0,
+                    "stored energy {value} reached the subclass load_state hook"
+                );
+            }
+        });
+    }
+
+    /// A valid blob restores the adapter's committed state, including the
+    /// `stored_energy_j` cache that has no other observable surface, and the
+    /// subclass's `load_state` hook receives the saved user bytes.
+    #[test]
+    fn load_state_commits_the_restored_caches_and_user_state() {
+        Python::attach(|py| {
+            let (mut adapter, calls) = adapter_with_load_calls(py);
+            let mut blob = crafted_blob(
+                &adapter,
+                electric_output(),
+                raw_telemetry(&[("power", 42.0)], None),
+            );
+            blob.user_state = vec![1, 2, 3];
+            blob.stored_energy_j = Some(1234.0);
+            let bytes = encoded(&blob, PY_EQUIPMENT_ENVELOPE_VERSION);
+
+            adapter.load_state(&bytes).expect("a valid blob restores");
+
+            assert_eq!(calls.len(), 1, "the subclass load_state hook ran once");
+            assert_eq!(
+                adapter.stored_energy_j(),
+                Some(1234.0),
+                "the stored energy cache restores"
+            );
+            assert_eq!(
+                adapter.telemetry().get("power"),
+                Some(42.0),
+                "the restored telemetry value is committed"
+            );
+        });
+    }
+
+    /// The rollback snapshot is a detached structural copy: built-in
+    /// containers are copied so a later in-place mutation cannot reach the
+    /// snapshot, while a non-container object (a live equipment instance, a
+    /// handle) is kept by reference rather than deep-copied.
+    #[test]
+    fn structural_copy_detaches_containers_and_keeps_other_objects() {
+        Python::attach(|py| {
+            let sentinel = PyBytes::new(py, b"sentinel");
+            let inner = PyList::new(py, [1_i64, 2, 3]).expect("a list");
+            let nested = PyDict::new(py);
+            nested
+                .set_item("tuple", (1_i64, 2_i64))
+                .expect("tuple entry");
+            let original = PyDict::new(py);
+            original.set_item("list", &inner).expect("list entry");
+            original.set_item("nested", &nested).expect("nested entry");
+            original
+                .set_item("sentinel", &sentinel)
+                .expect("sentinel entry");
+
+            let mut memo = HashMap::new();
+            let snapshot = structural_copy(original.as_any(), &mut memo)
+                .expect("the namespace copies")
+                .cast_into::<PyDict>()
+                .expect("a dict");
+
+            // Mutate the original's containers in place after the snapshot.
+            inner.append(4_i64).expect("append");
+            nested.set_item("tuple", (9_i64, 9_i64)).expect("overwrite");
+
+            let copied_list = snapshot
+                .get_item("list")
+                .expect("list entry")
+                .expect("list entry")
+                .cast_into::<PyList>()
+                .expect("a list");
+            assert_eq!(copied_list.len(), 3, "the snapshot list is detached");
+            let copied_nested = snapshot
+                .get_item("nested")
+                .expect("nested entry")
+                .expect("nested entry")
+                .cast_into::<PyDict>()
+                .expect("a dict");
+            assert_eq!(
+                copied_nested
+                    .get_item("tuple")
+                    .expect("tuple entry")
+                    .expect("tuple entry")
+                    .extract::<(i64, i64)>()
+                    .expect("a tuple"),
+                (1, 2),
+                "the nested tuple is a detached copy"
+            );
+            assert!(
+                snapshot
+                    .get_item("sentinel")
+                    .expect("sentinel entry")
+                    .expect("sentinel entry")
+                    .is(&sentinel),
+                "a non-container object is kept by reference"
+            );
+        });
     }
 }
