@@ -548,7 +548,11 @@ class HeatPump(CustomEquipment):
             end_use=EndUse.HVAC_HEATING,
             equipment_type="PyHeatPump",
             fuel_type=FuelType.Electric,
-            core_capabilities=CoreCapabilities.ELECTRIC | CoreCapabilities.HAS_MODE,
+            core_capabilities=(
+                CoreCapabilities.ELECTRIC
+                | CoreCapabilities.HAS_MODE
+                | CoreCapabilities.THERMAL
+            ),
             control_capabilities=ControlCapabilities.POWER_SETPOINT,
             telemetry_fields=[TelemetryField("power", "kW", "power")],
         )
@@ -560,7 +564,10 @@ class HeatPump(CustomEquipment):
         # The final identity is assigned before init runs.
         assert context.equipment_id != 0
         return CoreOutput(
-            electric_w=0.0, electric_convention="consumption", operating_mode=Mode.Off
+            electric_w=0.0,
+            electric_convention="consumption",
+            operating_mode=Mode.Off,
+            thermal_output_w=0.0,
         )
 
     def validate_control(self, signal):
@@ -590,6 +597,7 @@ class HeatPump(CustomEquipment):
             electric_w=self.setpoint_w,
             electric_convention="consumption",
             operating_mode=mode,
+            thermal_output_w=self.setpoint_w,
         )
 ```
 
@@ -614,7 +622,7 @@ An instance is owned by exactly one dwelling: registering an already
 attached instance fails with `ValueError`, and the instance is released when
 its dwelling drops it, so a removed instance can be registered again.
 Registration is rejected once recording has started (`ValueError`), because
-a column set is frozen when the first report batch is written.
+the column set is frozen when the first row is recorded.
 `DwellingBlueprint.equipment_names()` never invokes a registered factory.
 
 ### Environment and initialization views
@@ -675,9 +683,11 @@ signal. Both receive an inspectable `hares.Signal` and can pattern-match it
 (`case Signal.PowerSetpoint(active_power_w=watts):`). Declaring control
 capabilities without overriding `apply_control` is refused with
 `HaresEquipmentError`, and an unoverridden `prepare_control` is a no-op, so
-a simple model is not called twice per step. A Python exception raised in a
-control hook propagates immediately with its type, arguments and full
-`__traceback__`.
+a simple model is not called twice per step. As for built-in equipment,
+`apply_control` must be overwrite-safe and idempotent: an immediate
+`EvPlugIn` is applied eagerly and again when its queued request drains. A
+Python exception raised in a control hook propagates immediately with its
+type, arguments and full `__traceback__`.
 
 ### Telemetry columns
 

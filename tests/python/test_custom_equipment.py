@@ -1026,6 +1026,61 @@ def test_rng_stream_is_assigned_and_reseeded():
     assert "reseed" in frames
 
 
+def test_rng_seed_preserves_stream_identity_across_reseed():
+    instances = []
+
+    class Stochastic(CustomEquipment):
+        def __init__(self, name):
+            super().__init__()
+            self.instance_name = name
+            self.initial_seed = None
+            self.reseeded_seed = None
+
+        def descriptor(self):
+            return EquipmentDescriptor(
+                name=self.instance_name,
+                end_use=EndUse.OTHER,
+                equipment_type="PyStochasticStream",
+            )
+
+        def uses_rng_stream(self):
+            return True
+
+        def init(self, context):
+            self.initial_seed = context.rng_seed
+            return CoreOutput()
+
+        def reseed(self, seed):
+            self.reseeded_seed = seed
+
+        def step(self, env, dt_s, ports):
+            return CoreOutput()
+
+    bp = make_blueprint(disable_warmup=True)
+    for name in ("PyStochasticA", "PyStochasticB"):
+
+        def factory(name=name):
+            model = Stochastic(name)
+            instances.append(model)
+            return model
+
+        bp.add_custom_equipment(factory)
+    dw = bp.build()
+    dw.initialize()
+    first, second = instances
+    assert first.initial_seed != second.initial_seed, (
+        "different name-keyed streams must not hand Python the same seed"
+    )
+
+    dw.reseed(5)
+    reseeded = (first.reseeded_seed, second.reseeded_seed)
+    dw.reset_with_seed(5)
+    rebuilt = instances[-2:]
+    assert reseeded == tuple(model.initial_seed for model in rebuilt), (
+        "reseed must derive the same Python seed as a fresh build under that seed"
+    )
+
+
 def test_duplicate_telemetry_declarations_are_rejected():
     class DuplicateFields(CustomEquipment):
         def descriptor(self):
@@ -1127,6 +1182,60 @@ def test_step_exception_preserves_type_args_and_traceback():
     equipment = next(eq for eq in dw.equipment() if eq.name == "PyBoom")
     assert equipment.telemetry()["power"] == 1.0
     assert equipment.core_output.electric_w == 0.0
+
+
+def test_optional_hook_introspection_preserves_metaclass_errors():
+    class HookMeta(type):
+        def __getattribute__(cls, name):
+            if name == "prepare_control":
+                raise Boom("hook inspection failed", 18)
+            return super().__getattribute__(name)
+
+    class Model(CustomEquipment, metaclass=HookMeta):
+        def descriptor(self):
+            return EquipmentDescriptor(
+                name="PyHookInspection",
+                end_use=EndUse.OTHER,
+                equipment_type="PyHookInspection",
+            )
+
+        def step(self, env, dt_s, ports):
+            return CoreOutput()
+
+    with pytest.raises(Boom) as excinfo:
+        build_with(Model, disable_warmup=True)
+    assert excinfo.value.args == ("hook inspection failed", 18)
+
+
+def test_exception_formatting_refuses_reentry_without_deadlocking():
+    from hares._hares import HaresCallbackError
+
+    captured: dict[str, Any] = {}
+
+    class ReentrantError(RuntimeError):
+        def __str__(self):
+            try:
+                captured["dwelling"].health()
+            except HaresCallbackError as exc:
+                captured["health_error"] = exc
+            return "the exception text"
+
+    class Failing(CustomEquipment):
+        def descriptor(self):
+            return EquipmentDescriptor(
+                name="PyReentrantError",
+                end_use=EndUse.OTHER,
+                equipment_type="PyReentrantError",
+            )
+
+        def step(self, env, dt_s, ports):
+            raise ReentrantError()
+
+    dw = build_with(Failing, disable_warmup=True)
+    captured["dwelling"] = dw
+    with pytest.raises(ReentrantError):
+        dw.simulate()
+    assert isinstance(captured["health_error"], HaresCallbackError)
 
 
 def test_reentering_the_dwelling_does_not_deadlock():

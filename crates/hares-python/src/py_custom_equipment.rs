@@ -1144,7 +1144,10 @@ pub struct PyEquipmentAdapter {
 
 impl PyEquipmentAdapter {
     fn record_host_error(&self, operation: &str, err: PyErr) -> HaresError {
-        let message = err.to_string();
+        let message = Python::attach(|_py| {
+            let _guard = ReentryGuard::new();
+            err.to_string()
+        });
         record_py_error(&self.error_slot, err);
         HaresError::HostEquipment {
             equipment: self.descriptor.name.clone(),
@@ -1278,10 +1281,12 @@ impl PyEquipmentAdapter {
         }
     }
 
-    fn apply_operating_mode(&mut self, output: &CoreOutput) {
+    fn apply_operating_mode(&mut self, output: &CoreOutput) -> Result<(), PyErr> {
         if let Some(mode) = output.state.operating_mode {
+            self.write_base_mode(mode)?;
             self.mode = mode;
         }
+        Ok(())
     }
 
     /// Applies the staged port contributions to `slots` atomically: a failure
@@ -1380,7 +1385,9 @@ impl Equipment for PyEquipmentAdapter {
                     service.line_to_neutral_v
                 }),
             nominal_frequency_hz: env.grid.nominal_frequency_hz,
-            rng_seed: self.rng_stream.map(|stream| stream.seed.to_vec()),
+            rng_seed: self
+                .rng_stream
+                .map(|stream| python_rng_seed(stream).to_vec()),
         };
 
         type InitSuccess = (CoreOutput, Staging, Vec<Warning>);
@@ -1432,8 +1439,9 @@ impl Equipment for PyEquipmentAdapter {
         match call {
             InitCall::Returned(success) => {
                 let (output, staging, warnings) = *success;
+                self.apply_operating_mode(&output)
+                    .map_err(|err| self.record_host_error("init", err))?;
                 self.commit_staged_telemetry(&staging);
-                self.apply_operating_mode(&output);
                 self.core_output = output;
                 self.warnings.extend(warnings);
                 Ok(())
@@ -1477,7 +1485,12 @@ impl Equipment for PyEquipmentAdapter {
             Ok(returned.extract::<PyMode>()?)
         }) {
             Ok(mode) => {
-                self.mode = operating_mode_from(mode);
+                let mode = operating_mode_from(mode);
+                if let Err(err) = self.write_base_mode(mode) {
+                    self.pending_error = Some(self.record_host_error("update_control", err));
+                } else {
+                    self.mode = mode;
+                }
                 self.mode
             }
             Err(err) => {
@@ -1545,13 +1558,17 @@ impl Equipment for PyEquipmentAdapter {
                 "this equipment holds no reseedable random stream".to_string(),
             ));
         }
+        let stream = RngStream::event_load(seed, &self.descriptor.name);
+        let python_seed = python_rng_seed(stream);
         self.call_python("reseed", |py| {
-            let seed_bytes = PyBytes::new(py, &seed);
+            let seed_bytes = PyBytes::new(py, &python_seed);
             self.obj
                 .bind(py)
                 .call_method1("reseed", (seed_bytes,))
                 .map(|_| ())
-        })
+        })?;
+        self.rng_stream = Some(stream);
+        Ok(())
     }
 
     fn take_pending_error(&mut self) -> Option<HaresError> {
@@ -1637,8 +1654,9 @@ impl Equipment for PyEquipmentAdapter {
         };
 
         self.commit_contributions(&contributions, &output, ports)?;
+        self.apply_operating_mode(&output)
+            .map_err(|err| self.record_host_error("step", err))?;
         self.commit_staged_telemetry(&staging);
-        self.apply_operating_mode(&output);
         self.core_output = output;
         Ok(())
     }
@@ -1924,6 +1942,7 @@ impl PyEquipmentAdapter {
     /// which this adapter does not roll back.
     fn capture_user_namespace(&self, operation: &str) -> Result<Option<Py<PyAny>>, HaresError> {
         let captured: PyResult<Option<Py<PyAny>>> = Python::attach(|py| {
+            let _guard = ReentryGuard::new();
             let instance = self.obj.bind(py);
             match instance.getattr("__dict__") {
                 Ok(namespace) => {
@@ -1946,6 +1965,7 @@ impl PyEquipmentAdapter {
             return Ok(());
         };
         Python::attach(|py| {
+            let _guard = ReentryGuard::new();
             let mut memo = HashMap::new();
             let restored = structural_copy(namespace.bind(py), &mut memo)?;
             let current = self.obj.bind(py).getattr("__dict__")?;
@@ -2048,12 +2068,11 @@ impl Drop for AttachClaim {
     }
 }
 
-fn is_overridden(py: Python<'_>, obj: &Bound<'_, PyAny>, name: &str) -> bool {
+fn is_overridden(py: Python<'_>, obj: &Bound<'_, PyAny>, name: &str) -> PyResult<bool> {
     let base = py.get_type::<PyCustomEquipment>();
-    match (obj.get_type().getattr(name), base.getattr(name)) {
-        (Ok(subclass), Ok(base_method)) => !subclass.is(&base_method),
-        _ => false,
-    }
+    let subclass = obj.get_type().getattr(name)?;
+    let base_method = base.getattr(name)?;
+    Ok(!subclass.is(&base_method))
 }
 
 fn read_descriptor(_py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<EquipmentDescriptor> {
@@ -2135,6 +2154,19 @@ fn electrical_bus_of(ports: &[PortDeclaration]) -> BusId {
         .find(|decl| decl.port_type == PortType::Electrical)
         .and_then(|decl| decl.electrical_bus_id)
         .unwrap_or(BusId::MAIN)
+}
+
+/// The seed a Python generator receives for one assigned Rust stream. The
+/// stream's name-keyed nonce is part of the derivation, so two custom models
+/// that seed their own generators directly do not correlate merely because
+/// the dwelling key is the same. Hashing both halves also keeps the public
+/// seed fixed at 32 bytes.
+fn python_rng_seed(stream: RngStream) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"hares/python-equipment/rng-seed/v1");
+    hasher.update(stream.seed);
+    hasher.update(stream.stream.to_le_bytes());
+    hasher.finalize().into()
 }
 
 /// A deterministic SHA-256 fingerprint of an equipment declaration: the
@@ -2349,11 +2381,11 @@ pub(crate) fn build_adapter(
         initialized: false,
         electrical_service: None,
         rng_stream: None,
-        has_prepare_control: is_overridden(py, obj, "prepare_control"),
-        has_update_control: is_overridden(py, obj, "update_control"),
-        has_validate_control: is_overridden(py, obj, "validate_control"),
-        has_apply_control: is_overridden(py, obj, "apply_control"),
-        has_reset_stochastic_state: is_overridden(py, obj, "reset_stochastic_state"),
+        has_prepare_control: is_overridden(py, obj, "prepare_control")?,
+        has_update_control: is_overridden(py, obj, "update_control")?,
+        has_validate_control: is_overridden(py, obj, "validate_control")?,
+        has_apply_control: is_overridden(py, obj, "apply_control")?,
+        has_reset_stochastic_state: is_overridden(py, obj, "reset_stochastic_state")?,
         uses_rng_stream,
         pending_error: None,
         warnings: Vec::new(),
@@ -2380,7 +2412,10 @@ pub(crate) fn adapter_from_factory(
     match outcome {
         Ok(Ok(adapter)) => Ok(Box::new(adapter)),
         Ok(Err(err)) => {
-            let message = err.to_string();
+            let message = Python::attach(|_py| {
+                let _guard = ReentryGuard::new();
+                err.to_string()
+            });
             record_py_error(error_slot, err);
             Err(HaresError::HostEquipment {
                 equipment: "custom equipment factory".to_string(),

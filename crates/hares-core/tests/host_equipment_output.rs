@@ -189,6 +189,34 @@ fn host_dwelling() -> Dwelling {
     dwelling
 }
 
+/// The generic public roster entrances refuse a publishing host once the
+/// frozen output schema has recorded a row.
+#[test]
+fn publishing_host_mutation_after_recording_fails_closed() {
+    let mut dwelling = host_dwelling();
+    dwelling.step().expect("the first step records a row");
+
+    let err = dwelling
+        .add_equipment(Box::new(HostEquipmentFixture::new("LateHost")))
+        .expect_err("a publishing host cannot join a frozen output schema");
+    assert!(
+        err.to_string().contains("after recording has started"),
+        "the rejection names the frozen schema: {err}"
+    );
+
+    let err = match dwelling.replace_equipment(
+        "HostEquipment",
+        Box::new(HostEquipmentFixture::new("HostEquipment")),
+    ) {
+        Ok(_) => panic!("a publishing host cannot replace into a frozen output schema"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("after recording has started"),
+        "the rejection names the frozen schema: {err}"
+    );
+}
+
 /// A host equipment added before the first recorded row joins the catalogue,
 /// so its declared columns are present in the verbosity-0 schema and recorded
 /// every step: the flow carries the declared kW conversion of the SI value,

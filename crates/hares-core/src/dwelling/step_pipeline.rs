@@ -1444,7 +1444,7 @@ impl StepPipeline {
         } else {
             if d.step_validation_enabled {
                 if let Err(err) = d.validate_equipment_contract(idx) {
-                    return Err(d.classify_step_validation_error(idx, err));
+                    return Err(d.classify_step_validation_error(idx, err, pre_state_energy_j));
                 }
                 if let Err(err) = validate_port_core_electrical_consistency(
                     d.equipment[idx].descriptor(),
@@ -1452,10 +1452,10 @@ impl StepPipeline {
                     pre_electrical,
                     &d.ports.electrical_totals(),
                 ) {
-                    return Err(d.classify_step_validation_error(idx, err));
+                    return Err(d.classify_step_validation_error(idx, err, pre_state_energy_j));
                 }
                 if let Err(err) = d.verify_equipment_thermal_consistency(idx) {
-                    return Err(d.classify_step_validation_error(idx, err));
+                    return Err(d.classify_step_validation_error(idx, err, pre_state_energy_j));
                 }
             }
             d.record_equipment_step_success(idx);

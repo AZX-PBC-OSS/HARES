@@ -6320,9 +6320,14 @@ impl Dwelling {
 
     /// Classifies a post-step validation failure: a host equipment's
     /// contract violation becomes a fail-closed `HostEquipment` error naming
-    /// the operation and latches the run's end; a built-in's keeps its own
-    /// typed cause.
-    fn classify_step_validation_error(&mut self, idx: usize, err: HaresError) -> HaresError {
+    /// the operation, rolls back the invalid step's partial ports, and latches
+    /// the run's end; a built-in's keeps its own typed cause.
+    fn classify_step_validation_error(
+        &mut self,
+        idx: usize,
+        err: HaresError,
+        pre_state_energy_j: Option<f64>,
+    ) -> HaresError {
         if !self.equipment[idx].is_host_equipment() {
             return err;
         }
@@ -6331,7 +6336,7 @@ impl Dwelling {
             operation: "validate_step".to_string(),
             message: err.to_string(),
         };
-        self.terminal_error = Some(wrapped.clone());
+        self.record_host_equipment_failure(idx, &wrapped, pre_state_energy_j);
         wrapped
     }
 

@@ -134,8 +134,9 @@ The residual is the comparator's own model semantics: air-node-only
 internal gains, convection-only films, its own solar transposition, its
 weather alignment, its damped ground. **The runner is not an acceptance
 oracle for the Annex B8 bands.** It is retained as a reference tool
-only; the strict heating assertion keeps failing exactly as it fails
-today; the bands [3993, 4504] and [5432, 6162] kWh are untouched; and
+only; the strict heating assertion is retained as a strict xfail, so a
+future fix that brings the runner inside the band turns into an XPASS
+failure; the bands [3993, 4504] and [5432, 6162] kWh are untouched; and
 no HARES-side conclusion is drawn from this OCHRE-only evidence.
 
 ## The preflight witnesses
@@ -159,7 +160,8 @@ no HARES-side conclusion is drawn from this OCHRE-only evidence.
 
 The existing slow tests continue to repeat the output-schema,
 thermostat, and integration-length checks, and the annual loads alone
-determine acceptance.
+determine acceptance: the heating band is the strict xfail above, held
+to its measured record, and the cooling band is the ±15% allowance.
 
 ## Reproducing the arms
 

@@ -905,6 +905,9 @@ impl Dwelling {
     ///
     /// # Errors
     ///
+    /// [`HaresError::Equipment`] when a host that publishes declared
+    /// telemetry columns tries to join after recording has started, because
+    /// the frozen schema cannot gain its columns. Otherwise
     /// [`HaresError::RejectedEquipment`], whose reason is the entrance
     /// validation's or the roster plan's error and which carries the
     /// warnings the equipment raised during its own `init`. On `Err` the
@@ -965,7 +968,7 @@ impl Dwelling {
         actors: Vec<Box<dyn Actor>>,
         initialize: bool,
     ) -> Result<()> {
-        if initialize && self.recording_started() {
+        if self.recording_started() && (initialize || eq.publishes_declared_telemetry_columns()) {
             return Err(HaresError::Equipment(format!(
                 "equipment '{}' cannot join after recording has started: its declared \
                  telemetry columns are not in the frozen output schema",
@@ -1327,6 +1330,9 @@ impl Dwelling {
     ///
     /// # Errors
     ///
+    /// [`HaresError::Equipment`] when a host that publishes declared
+    /// telemetry columns tries to replace after recording has started,
+    /// because the frozen schema cannot gain its columns. Otherwise
     /// [`HaresError::RejectedEquipment`], whose reason is
     /// `HaresError::Dwelling` when no equipment has the name, and the
     /// entrance validation's or the roster plan's error otherwise. On `Err`
@@ -1371,7 +1377,9 @@ impl Dwelling {
         mut new_equipment: Box<dyn Equipment>,
         initialize: bool,
     ) -> Result<Box<dyn Equipment>> {
-        if initialize && self.recording_started() {
+        if self.recording_started()
+            && (initialize || new_equipment.publishes_declared_telemetry_columns())
+        {
             return Err(HaresError::Equipment(format!(
                 "equipment '{}' cannot replace '{name}' after recording has started: its \
                  declared telemetry columns are not in the frozen output schema",

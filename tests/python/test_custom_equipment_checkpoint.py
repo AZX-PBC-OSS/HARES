@@ -41,7 +41,7 @@ from hares import (
     TelemetryField,
     ThermalCategory,
 )
-from hares._hares import HaresConfigError, HaresEquipmentError
+from hares._hares import HaresCallbackError, HaresConfigError, HaresEquipmentError
 from hares.simulation_plan import SimulationPlan
 
 
@@ -320,6 +320,63 @@ def test_nullable_telemetry_withdrawal_round_trips_checkpoint():
     column = "equipment:PyNullableStore:charge"
     assert resumed_frame[column].to_list() == continuous_frame[column].to_list()
     assert resumed_frame[column].null_count() == 2
+
+
+def test_successful_steps_refresh_the_base_mode_seen_by_update_control():
+    instances = []
+
+    class ModeTransitions(CustomEquipment):
+        def __init__(self):
+            super().__init__()
+            self.inherited_modes = []
+            self.requested_mode = Mode.Standby
+
+        def descriptor(self):
+            return EquipmentDescriptor(
+                name="PyModeTransitions",
+                end_use=EndUse.OTHER,
+                equipment_type="PyModeTransitions",
+                core_capabilities=CoreCapabilities.ELECTRIC | CoreCapabilities.HAS_MODE,
+            )
+
+        def ports(self):
+            return [PortDeclaration.electrical()]
+
+        def init(self, context):
+            return CoreOutput(
+                electric_w=1.0,
+                electric_convention="consumption",
+                operating_mode=Mode.Charging,
+            )
+
+        def update_control(self, env):
+            inherited = super().update_control(env)
+            self.inherited_modes.append(inherited)
+            return self.requested_mode
+
+        def step(self, env, dt_s, ports):
+            return CoreOutput(
+                electric_w=0.0,
+                electric_convention="consumption",
+                operating_mode=self.requested_mode,
+            )
+
+    bp = _blueprint()
+
+    def factory():
+        instance = ModeTransitions()
+        instances.append(instance)
+        return instance
+
+    bp.add_custom_equipment(factory)
+    dw = bp.build()
+    dw.initialize()
+    model = instances[-1]
+
+    dw.step()
+    dw.step()
+
+    assert model.inherited_modes == [Mode.Charging, Mode.Standby]
 
 
 def test_restore_updates_the_base_mode_seen_by_update_control():
@@ -749,6 +806,33 @@ def test_save_state_rejects_a_sequence_instead_of_bytes():
 
     with pytest.raises(TypeError, match="bytes"):
         dw.save_state()
+
+
+def test_checkpoint_namespace_access_refuses_reentry_without_deadlocking():
+    captured: dict[str, Any] = {}
+
+    class ReentrantNamespace(StatefulStore):
+        def __getattribute__(self, name: str):
+            if name == "__dict__":
+                reads = captured.get("namespace_reads", 0) + 1
+                captured["namespace_reads"] = reads
+                if reads in (1, 4):
+                    captured["dwelling"].health()
+            return super().__getattribute__(name)
+
+    bp = _blueprint()
+    bp.add_custom_equipment(lambda: ReentrantNamespace(captured))
+    dw = bp.build()
+    dw.initialize()
+    captured["dwelling"] = dw
+
+    with pytest.raises(HaresCallbackError, match="re-enter"):
+        dw.save_state()
+
+    store = captured["PyStore"]
+    store.fail_load_once = True
+    with pytest.raises(StoreFailure, match="load_state failed"):
+        dw.load_state(bytes(dw.save_state()))
 
 
 # ---------------------------------------------------------------------------

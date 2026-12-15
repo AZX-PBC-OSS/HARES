@@ -865,6 +865,37 @@ fn host_equipment_step_contract_violation_wraps_as_validate_step() {
     );
 }
 
+/// A host equipment whose output fails the post-step contract after it wrote
+/// ports gets the same rollback as a direct step failure: the invalid step's
+/// contribution must not leak into the shared buses.
+#[test]
+fn host_equipment_step_contract_violation_rolls_back_partial_port_writes() {
+    let mut dwelling = synthetic_dwelling(4118, 3600);
+    dwelling
+        .add_uninitialized_equipment(Box::new(
+            HostEquipment::new("Host Load")
+                .violating_core_contract()
+                .writing_electrical_before_error(750.0),
+        ))
+        .expect("the host equipment joins");
+    let before = dwelling.ports.electrical_totals();
+
+    let err = dwelling
+        .step()
+        .expect_err("the invalid output ends the run");
+
+    assert!(matches!(err, HaresError::HostEquipment { .. }));
+    let after = dwelling.ports.electrical_totals();
+    assert_eq!(after.load_power_w, before.load_power_w);
+    assert_eq!(after.generation_power_w, before.generation_power_w);
+    assert_eq!(after.reactive_power_var, before.reactive_power_var);
+    assert_eq!(
+        dwelling.health().port_rollbacks,
+        1,
+        "the invalid host contribution is rolled back and accounted for"
+    );
+}
+
 /// A pending error recorded by the non-`Result` `reset_stochastic_state` hook
 /// during warm-up restoration surfaces and ends the run.
 #[test]

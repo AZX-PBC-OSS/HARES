@@ -290,8 +290,8 @@ def test_python_actor_quantity_declares_across_homes():
 def test_output_variable_getters_preserve_the_declaration():
     from hares import OutputVariable
 
-    defaulted = OutputVariable("probe_power_w", "W", "power")
-    assert defaulted.name == "probe_power_w"
+    defaulted = OutputVariable("sensor_power_w", "W", "power")
+    assert defaulted.name == "sensor_power_w"
     assert defaulted.unit == "W"
     assert defaulted.kind == "power"
     assert defaulted.aggregation is None
@@ -302,7 +302,7 @@ def test_output_variable_getters_preserve_the_declaration():
     assert defaulted.description == ""
 
     quantity = OutputVariable(
-        "probe_level",
+        "sensor_level",
         "count",
         "quantity",
         aggregation="last",
@@ -317,7 +317,7 @@ def test_output_variable_getters_preserve_the_declaration():
     assert quantity.nullable is True
     assert quantity.description == "a running total"
 
-    enum = OutputVariable("probe_mode", "code", "enum", labels=["off", "on"])
+    enum = OutputVariable("sensor_mode", "code", "enum", labels=["off", "on"])
     assert enum.labels == ["off", "on"]
 
 
