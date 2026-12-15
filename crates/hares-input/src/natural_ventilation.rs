@@ -345,6 +345,34 @@ fn validate_schedule(source: &ScheduleSourceConfig) -> Result<(), HaresError> {
                 ));
             }
             for window in windows {
+                if window.start_minute >= 1440 {
+                    return Err(field_error(
+                        "schedule",
+                        format!(
+                            "a time-window start_minute {} is outside [0, 1440)",
+                            window.start_minute
+                        ),
+                    ));
+                }
+                if window.end_minute > 1440 {
+                    return Err(field_error(
+                        "schedule",
+                        format!(
+                            "a time-window end_minute {} is outside [0, 1440]",
+                            window.end_minute
+                        ),
+                    ));
+                }
+                if window.start_minute == window.end_minute {
+                    return Err(field_error(
+                        "schedule",
+                        format!(
+                            "a time-window is zero-width (start_minute == end_minute == {}); \
+                             use the default instead",
+                            window.start_minute
+                        ),
+                    ));
+                }
                 if !window.value.is_finite() || !(0.0..=1.0).contains(&window.value) {
                     return Err(field_error(
                         "schedule",

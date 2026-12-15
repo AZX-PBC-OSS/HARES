@@ -202,23 +202,137 @@ class ResolvedOverhangDict(TypedDict):
     height_m: float
     sky_dome_factor: float
 
+
+NaturalVentilationModeName = Literal[
+    "automatic_comfort", "scheduled", "forced_open", "no_vent"
+]
+
+NaturalVentilationScheduleKindName = Literal[
+    "daily profile", "column reference", "solar aware", "time windows"
+]
+
 class ResolvedNaturalVentilationDict(TypedDict):
     """The resolved AFN natural-ventilation configuration and apertures.
 
     Read from ``Dwelling.resolved_model()`` under the ``"natural_ventilation"``
-    key, or ``None`` when the dwelling has no operable windows. ``terrain`` is
-    the terrain class driving the local wind profile, and the scalar fields are
-    the runtime configuration the natural-ventilation model applies (all SI
-    units: areas in m^2, temperatures in C, humidity ratios in kg/kg,
-    ``max_ach`` in 1/h).
+    key, or ``None`` when the dwelling has no operable windows and no explicit
+    ``no_vent`` override. ``mode`` is the control mode, ``terrain`` the terrain
+    class driving the local wind profile, and the scalar fields are the runtime
+    configuration the natural-ventilation model applies (all SI units: areas in
+    m^2, temperatures in C, humidity ratios in kg/kg, ``max_ach`` in 1/h).
+    ``t_base_c`` is non-``None`` only in ``automatic_comfort``; the temperature
+    and humidity cutoffs are ``None`` when the policy declares none, and
+    ``schedule_kind`` names the stateless schedule's kind (``None`` when the
+    policy reads no schedule).
     """
 
+    mode: NaturalVentilationModeName
     terrain: Literal["rural", "suburban", "urban"]
     open_fraction: float
-    t_base_c: float
-    max_outdoor_humidity_ratio: float
+    close_on_hvac: bool
+    t_base_c: float | None
+    min_outdoor_temp_c: float | None
+    max_outdoor_temp_c: float | None
+    max_outdoor_humidity_ratio: float | None
     max_ach: float
+    schedule_kind: NaturalVentilationScheduleKindName | None
     openings: list[ResolvedOpeningDict]
+
+
+class DailyProfileSchedule(TypedDict):
+    """A weekday/weekend hourly profile scaled by monthly multipliers.
+
+    ``weekday`` and ``weekend`` carry 24 finite values each; an absent
+    ``month_multipliers`` defaults to twelve ones and an absent ``max_value``
+    to one. The natural-ventilation resolver requires every knowable product
+    to lie in ``[0, 1]``.
+    """
+
+    kind: Literal["daily_profile"]
+    weekday: list[float]
+    weekend: list[float]
+    month_multipliers: NotRequired[list[float]]
+    max_value: NotRequired[float]
+
+
+class ColumnRefSchedule(TypedDict):
+    """A schedule read from a custom-domain column at ``col_idx``.
+
+    ``boundary`` selects the out-of-range index behaviour and defaults to
+    ``"Clamp"``.
+    """
+
+    kind: Literal["column_ref"]
+    col_idx: int
+    boundary: NotRequired[Literal["Clamp", "Wrap", "Error"]]
+
+
+class SolarAwareSchedule(TypedDict):
+    """A three-phase day model driven by solar altitude.
+
+    ``daytime_fraction``, ``evening_fraction`` and ``overnight_fraction``
+    apply above the dusk threshold, between the thresholds, and below the
+    dawn threshold. ``month_multipliers`` and ``max_value`` default as for a
+    daily profile.
+    """
+
+    kind: Literal["solar_aware"]
+    daytime_fraction: float
+    evening_fraction: float
+    overnight_fraction: float
+    dusk_altitude_threshold_deg: float
+    dawn_altitude_threshold_deg: float
+    month_multipliers: NotRequired[list[float]]
+    max_value: NotRequired[float]
+
+
+class DayOfWeekFilter(TypedDict):
+    """A specific day of the week, the tagged ``Day`` filter form."""
+
+    Day: Literal["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+
+
+class TimeWindowDict(TypedDict):
+    """One time-of-day window in a ``time_windows`` schedule.
+
+    ``day`` is ``"Any"``, ``"Weekdays"``, ``"Weekends"`` or a tagged
+    ``Day`` filter; times are minutes from midnight with a half-open
+    ``[start_minute, end_minute)`` range and ``end_minute`` up to 1440.
+    ``noise``, ``min_value`` and ``max_value`` are the serialized window's
+    fields: operable windows refuse a noisy window, so ``noise`` is ``None``
+    on every accepted window.
+    """
+
+    day: Literal["Any", "Weekdays", "Weekends"] | DayOfWeekFilter
+    start_minute: int
+    end_minute: int
+    value: float
+    noise: NotRequired[None]
+    min_value: NotRequired[float | None]
+    max_value: NotRequired[float | None]
+
+
+class TimeWindowsSchedule(TypedDict):
+    """A window-based schedule evaluated in declaration order.
+
+    The first matching window wins; ``default`` applies when none matches
+    and may be absent. ``seed`` is the serialized window set's optional
+    keystream seed, ``None`` for a deterministic schedule; a noisy window is
+    refused for operable windows.
+    """
+
+    kind: Literal["time_windows"]
+    windows: list[TimeWindowDict]
+    default: NotRequired[float | None]
+    seed: NotRequired[list[int] | None]
+
+
+NaturalVentilationSchedule = (
+    DailyProfileSchedule
+    | ColumnRefSchedule
+    | SolarAwareSchedule
+    | TimeWindowsSchedule
+)
 
 class ArrowStreamExportable(Protocol):
     """Any object exporting its data as an Arrow stream.

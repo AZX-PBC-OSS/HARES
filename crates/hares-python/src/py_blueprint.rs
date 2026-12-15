@@ -11,6 +11,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyType};
 
+use crate::py_config::{PyNaturalVentilationConfig, apply_natural_ventilation_override};
 use crate::py_dwelling::{
     PyDwelling, construct_detached, lut_provenance_to_py, to_py_err, warnings_to_py,
 };
@@ -47,7 +48,7 @@ impl PyDwellingBlueprint {
     /// or parsed handles. A handle is shared: its parse is used as is, a
     /// path is parsed here.
     #[classmethod]
-    #[pyo3(signature = (hpxml, schedule, weather, config, *, bldg_id = 0, defaults = None, overrides = None, **unexpected))]
+    #[pyo3(signature = (hpxml, schedule, weather, config, *, bldg_id = 0, defaults = None, overrides = None, natural_ventilation = None, **unexpected))]
     // PyO3 #[classmethod] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     pub fn from_hpxml(
@@ -59,13 +60,14 @@ impl PyDwellingBlueprint {
         bldg_id: i64,
         defaults: Option<&Bound<'_, PyAny>>,
         overrides: Option<&Bound<'_, PyDict>>,
+        natural_ventilation: Option<PyNaturalVentilationConfig>,
         unexpected: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         // The dwelling-level keywords are the config's own; every simulation
         // setting rides on the one SimulationConfig object. Every handle
         // argument is shared: its parse is used as is. The sources' parses
         // and the assembly run in the detached section, the GIL released.
-        let (config, inputs) =
+        let (mut config, inputs) =
             crate::py_config::resolve_args(crate::py_config::DwellingConfigArgs {
                 hpxml: hpxml_arg(hpxml)?,
                 schedule: schedule_arg_maybe(schedule)?,
@@ -81,6 +83,7 @@ impl PyDwellingBlueprint {
                 overrides,
                 unexpected,
             })?;
+        apply_natural_ventilation_override(&mut config, natural_ventilation.as_ref())?;
         let settings = config.settings.clone();
         let builder = construct_detached(_cls.py(), move || {
             let inputs = builder_inputs(&inputs)?;
@@ -147,6 +150,22 @@ impl PyDwellingBlueprint {
         Ok(bp.remove_equipment_by_end_use(&rust_uses))
     }
 
+    /// Set (or clear, with `None`) the dwelling's operable-window
+    /// natural-ventilation policy, before `build()`. The override travels in
+    /// `overrides.json`, so unlike the equipment mutators this does not mark
+    /// the blueprint edited and a replay reproduces it cleanly.
+    pub fn set_natural_ventilation(
+        &mut self,
+        config: Option<PyNaturalVentilationConfig>,
+    ) -> PyResult<()> {
+        let bp = self
+            .builder
+            .as_mut()
+            .ok_or_else(|| PyValueError::new_err("DwellingBlueprint has already been built"))?;
+        bp.set_natural_ventilation(config.as_ref().map(|config| &config.0))
+            .map_err(to_py_err)
+    }
+
     /// Add a typed equipment config object (GasFurnace, ASHPHeater, etc.).
     pub fn add_equipment(&mut self, obj: &Bound<'_, PyAny>) -> PyResult<()> {
         let bp = self
@@ -178,10 +197,15 @@ impl PyDwellingBlueprint {
         }))
         .map_err(|_| PyValueError::new_err("DwellingBlueprint::build() panicked"))?
         .map_err(to_py_err)?;
+        // The Python-side config's settings are read back from the frozen
+        // blueprint, the single source of truth: a `set_natural_ventilation`
+        // mutation (or any other settings change) reaches the built
+        // dwelling's config, and so its replay export and pickle, without a
+        // second copy to keep in sync.
+        let mut config = self.config.clone();
+        config.settings = blueprint.settings().clone();
         Ok(PyDwelling::from_blueprint_build(
-            dwelling,
-            self.config.clone(),
-            blueprint,
+            dwelling, config, blueprint,
         ))
     }
 

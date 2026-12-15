@@ -9,8 +9,10 @@
 use chrono::Duration;
 use hares_core::DwellingConfig;
 use hares_input::{
-    GridServiceConfig, HealthPolicy, ReportSpec, SimulationConfig, SiteLocationOverride,
+    GridServiceConfig, HealthPolicy, NaturalVentilationControlConfig, NaturalVentilationMode,
+    NaturalVentilationOverride, ReportSpec, SimulationConfig, SiteLocationOverride,
 };
+use hares_types::ScheduleSourceConfig;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyAnyMethods, PyDict, PyDictMethods, PyType};
@@ -368,6 +370,245 @@ impl PyHealthPolicy {
             self.0.require_warmup_convergence,
         )
     }
+}
+
+/// The humidity-cutoff keyword's three cases: an absent keyword takes the
+/// mode's default, an explicit `None` clears the cutoff, and a value sets
+/// it. The signature default (`Absent`) distinguishes absent from an
+/// explicit `None`, mirroring [`NaturalVentilationOverride`]'s
+/// double-option field.
+#[derive(Debug, Clone, Copy)]
+pub enum NaturalVentilationHumidityArg {
+    Absent,
+    Cleared,
+    Value(f64),
+}
+
+impl<'a, 'py> FromPyObject<'a, 'py> for NaturalVentilationHumidityArg {
+    type Error = PyErr;
+
+    fn extract(obj: pyo3::Borrowed<'a, 'py, PyAny>) -> Result<Self, PyErr> {
+        if obj.is_none() {
+            return Ok(Self::Cleared);
+        }
+        match obj.extract::<f64>() {
+            Ok(value) => Ok(Self::Value(value)),
+            Err(_) => {
+                let type_name = obj
+                    .get_type()
+                    .name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                Err(PyTypeError::new_err(format!(
+                    "max_outdoor_humidity_ratio must be a number or None, got {type_name}"
+                )))
+            }
+        }
+    }
+}
+
+/// The operable-window natural-ventilation control policy: a frozen Python
+/// object over the validated [`NaturalVentilationControlConfig`].
+///
+/// The constructor mirrors the raw `natural_ventilation` override's fields,
+/// applies the mode-dependent defaults, and fails closed on every boundary
+/// invariant: an unknown mode, an unknown schedule key, a non-stateless
+/// schedule, an out-of-range cutoff, or a mode reading a field it does not
+/// support. A `schedule` is the tagged schedule dict the override's own
+/// `schedule` key carries; a constant schedule is refused with the
+/// `forced_open` guidance because the internally tagged representation
+/// cannot persist it.
+#[pyclass(name = "NaturalVentilationConfig", frozen, from_py_object)]
+#[derive(Debug, Clone)]
+pub struct PyNaturalVentilationConfig(pub NaturalVentilationControlConfig);
+
+#[pymethods]
+impl PyNaturalVentilationConfig {
+    #[new]
+    #[pyo3(signature = (
+        *,
+        mode = "automatic_comfort",
+        open_fraction = None,
+        schedule = None,
+        close_on_hvac = None,
+        t_base_c = None,
+        min_outdoor_temp_c = None,
+        max_outdoor_temp_c = None,
+        max_outdoor_humidity_ratio = NaturalVentilationHumidityArg::Absent,
+        max_ach = None,
+        **unexpected
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        mode: &str,
+        open_fraction: Option<f64>,
+        schedule: Option<&Bound<'_, PyAny>>,
+        close_on_hvac: Option<bool>,
+        t_base_c: Option<f64>,
+        min_outdoor_temp_c: Option<f64>,
+        max_outdoor_temp_c: Option<f64>,
+        max_outdoor_humidity_ratio: NaturalVentilationHumidityArg,
+        max_ach: Option<f64>,
+        unexpected: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Self> {
+        if let Some(unexpected) = unexpected {
+            unexpected_keyword_error("NaturalVentilationConfig", unexpected, &[])?;
+        }
+        let mode: NaturalVentilationMode = serde_json::from_value(serde_json::json!(mode))
+            .map_err(|_| {
+                PyValueError::new_err(format!(
+                    "mode must be one of 'automatic_comfort', 'scheduled', \
+                     'forced_open' or 'no_vent', got '{mode}'"
+                ))
+            })?;
+        let schedule = schedule.map(schedule_from_py).transpose()?;
+        let max_outdoor_humidity_ratio = match max_outdoor_humidity_ratio {
+            NaturalVentilationHumidityArg::Absent => None,
+            NaturalVentilationHumidityArg::Cleared => Some(None),
+            NaturalVentilationHumidityArg::Value(value) => Some(Some(value)),
+        };
+        let control = NaturalVentilationOverride {
+            mode,
+            open_fraction,
+            schedule,
+            close_on_hvac,
+            t_base_c,
+            min_outdoor_temp_c,
+            max_outdoor_temp_c,
+            max_outdoor_humidity_ratio,
+            max_ach,
+        }
+        .resolve()
+        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        Ok(Self(control))
+    }
+
+    #[getter]
+    pub fn mode(&self) -> &'static str {
+        self.0.mode.label()
+    }
+
+    #[getter]
+    pub fn open_fraction(&self) -> f64 {
+        self.0.open_fraction
+    }
+
+    /// The stateless schedule as the tagged dict the override carries, or
+    /// `None` when the policy reads no schedule.
+    #[getter]
+    pub fn schedule(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+        match &self.0.schedule {
+            Some(source) => {
+                let json = serde_json::to_value(source)
+                    .map_err(|err| PyValueError::new_err(err.to_string()))?;
+                Ok(Some(crate::py_tariff::json_value_to_py(py, &json)?))
+            }
+            None => Ok(None),
+        }
+    }
+
+    #[getter]
+    pub fn close_on_hvac(&self) -> bool {
+        self.0.close_on_hvac
+    }
+
+    #[getter]
+    pub fn t_base_c(&self) -> Option<f64> {
+        self.0.t_base_c
+    }
+
+    #[getter]
+    pub fn min_outdoor_temp_c(&self) -> Option<f64> {
+        self.0.min_outdoor_temp_c
+    }
+
+    #[getter]
+    pub fn max_outdoor_temp_c(&self) -> Option<f64> {
+        self.0.max_outdoor_temp_c
+    }
+
+    #[getter]
+    pub fn max_outdoor_humidity_ratio(&self) -> Option<f64> {
+        self.0.max_outdoor_humidity_ratio
+    }
+
+    #[getter]
+    pub fn max_ach(&self) -> f64 {
+        self.0.max_ach
+    }
+
+    pub fn __eq__(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+
+    pub fn __repr__(&self) -> String {
+        format!(
+            "NaturalVentilationConfig(mode='{}', open_fraction={}, close_on_hvac={}, \
+             t_base_c={}, min_outdoor_temp_c={}, max_outdoor_temp_c={}, \
+             max_outdoor_humidity_ratio={}, max_ach={})",
+            self.0.mode.label(),
+            self.0.open_fraction,
+            self.0.close_on_hvac,
+            opt_f64(self.0.t_base_c),
+            opt_f64(self.0.min_outdoor_temp_c),
+            opt_f64(self.0.max_outdoor_temp_c),
+            opt_f64(self.0.max_outdoor_humidity_ratio),
+            self.0.max_ach,
+        )
+    }
+}
+
+/// Convert a Python schedule dict into the validated schedule config. The
+/// dict is the tagged [`ScheduleSourceConfig`] shape, so a mistyped key is
+/// rejected by its `deny_unknown_fields`. A `kind = "constant"` dict cannot
+/// round-trip through the internally tagged representation, so it is
+/// refused here with the same `forced_open` guidance the Rust resolution
+/// gives rather than an opaque serde error.
+fn schedule_from_py(obj: &Bound<'_, PyAny>) -> PyResult<ScheduleSourceConfig> {
+    let value = python_to_json_value(obj)?;
+    if value.get("kind").and_then(serde_json::Value::as_str) == Some("constant") {
+        return Err(PyValueError::new_err(
+            "the 'natural_ventilation' override's schedule cannot be constant: \
+             express a constant opening fraction with mode='forced_open'",
+        ));
+    }
+    serde_json::from_value(value).map_err(|err| {
+        PyValueError::new_err(format!(
+            "the 'natural_ventilation' override's schedule is invalid: {err}"
+        ))
+    })
+}
+
+/// Apply a `natural_ventilation=` keyword to an already-resolved dwelling
+/// config: fail closed when the caller supplied both the keyword and
+/// `overrides["natural_ventilation"]`, else insert the validated override
+/// through the one shared settings mechanism.
+pub(crate) fn apply_natural_ventilation_override(
+    config: &mut DwellingConfig,
+    natural_ventilation: Option<&PyNaturalVentilationConfig>,
+) -> PyResult<()> {
+    let Some(control) = natural_ventilation else {
+        return Ok(());
+    };
+    let key = hares_input::NATURAL_VENTILATION_OVERRIDE_KEY;
+    let already_supplied = config
+        .settings
+        .overrides
+        .as_ref()
+        .and_then(|overrides| overrides.get(key))
+        .is_some();
+    if already_supplied {
+        return Err(PyValueError::new_err(format!(
+            "the '{key}' override is supplied twice: pass it either through the \
+             natural_ventilation= keyword or as overrides['{key}'], not both"
+        )));
+    }
+    config.settings = config
+        .settings
+        .clone()
+        .with_natural_ventilation(&control.0)
+        .map_err(crate::py_dwelling::to_py_err)?;
+    Ok(())
 }
 
 /// The one simulation config: a newtype over [`SimulationConfig`], so the

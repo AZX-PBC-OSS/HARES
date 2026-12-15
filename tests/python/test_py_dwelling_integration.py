@@ -14,7 +14,9 @@ from typing import Literal
 
 import polars as pl
 import pytest
-from conftest import as_float, make_dwelling
+from conftest import HARES_DEFAULTS, ROOT, as_float, make_dwelling
+
+from hares import NaturalVentilationConfig, NaturalVentilationSchedule
 
 
 def _init_dwelling(**kw):
@@ -2028,3 +2030,124 @@ class TestDaylightSavingTimeDomains:
         assert df_observing["Time"].to_list() == df_standard["Time"].to_list()
         outdoor = "Outdoor Dry Bulb (C)"
         assert df_observing[outdoor].to_list() == df_standard[outdoor].to_list()
+
+
+def _daily_profile_schedule(fraction: float = 1.0) -> NaturalVentilationSchedule:
+    return {
+        "kind": "daily_profile",
+        "weekday": [fraction] * 24,
+        "weekend": [fraction] * 24,
+    }
+
+
+class TestNaturalVentilationModes:
+    """The four operable-window modes run through the real HPXML dwelling.
+
+    The ``cz4a`` fixture's heat pump calls on a January day, so the default
+    ``close_on_hvac`` interlock closes the windows whenever the unit runs;
+    opting out isolates the mode's own opening behaviour. The ventilation
+    load (which sums forced and natural ventilation) is the observable:
+    a closed window matches the ``no_vent`` baseline, an open one does not.
+    """
+
+    FIXTURE = ROOT / "tests/fixtures/parity/cz4a_ashp_hpwh"
+    HPXML = str(FIXTURE / "building.xml")
+    SCHEDULE = str(FIXTURE / "schedule.csv")
+    WEATHER = str(FIXTURE / "weather.epw")
+
+    def _ventilation_kwh(self, config) -> float:
+        from hares import Dwelling, SimulationConfig
+
+        dwelling = Dwelling.from_hpxml(
+            self.HPXML,
+            self.SCHEDULE,
+            self.WEATHER,
+            config=SimulationConfig(
+                start_time="2023-01-01T00:00:00-07:00",
+                duration=24 * 3600,
+                time_res=3600,
+                metrics=True,
+            ),
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=1,
+            natural_ventilation=config,
+        )
+        dwelling.initialize()
+        metrics = dwelling.simulate().metrics
+        assert metrics is not None, "metrics=True records the run metrics"
+        loads = metrics.envelope_loads_kwh
+        assert loads is not None, "metrics=True records the envelope loads"
+        return loads.ventilation_kwh
+
+    @pytest.mark.parametrize(
+        "config",
+        [
+            pytest.param(NaturalVentilationConfig(mode="automatic_comfort"), id="automatic"),
+            pytest.param(NaturalVentilationConfig(mode="no_vent"), id="no_vent"),
+            pytest.param(
+                NaturalVentilationConfig(mode="forced_open", open_fraction=1.0),
+                id="forced_open",
+            ),
+            pytest.param(
+                NaturalVentilationConfig(
+                    mode="scheduled", schedule=_daily_profile_schedule()
+                ),
+                id="scheduled",
+            ),
+        ],
+    )
+    def test_every_mode_runs_through_the_real_dwelling(self, config) -> None:
+        from hares import Dwelling, SimulationConfig
+
+        dwelling = Dwelling.from_hpxml(
+            self.HPXML,
+            self.SCHEDULE,
+            self.WEATHER,
+            config=SimulationConfig(
+                start_time="2023-01-01T00:00:00-07:00",
+                duration=6 * 3600,
+                time_res=3600,
+            ),
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=1,
+            natural_ventilation=config,
+        )
+        assert dwelling.resolved_model()["natural_ventilation"]["mode"] == config.mode
+        dwelling.initialize()
+        dwelling.step()
+
+    def test_forced_open_bypasses_the_comfort_gate_and_no_vent_suppresses_flow(self) -> None:
+        forced = self._ventilation_kwh(
+            NaturalVentilationConfig(mode="forced_open", open_fraction=1.0, close_on_hvac=False)
+        )
+        no_vent = self._ventilation_kwh(NaturalVentilationConfig(mode="no_vent"))
+        assert forced < no_vent - 100.0, (
+            "forced-open windows must add a large ventilation load over the "
+            f"closed baseline, got {forced} against {no_vent}"
+        )
+
+    def test_hvac_interlock_closes_the_forced_open_windows(self) -> None:
+        open_windows = self._ventilation_kwh(
+            NaturalVentilationConfig(mode="forced_open", open_fraction=1.0, close_on_hvac=False)
+        )
+        interlocked = self._ventilation_kwh(
+            NaturalVentilationConfig(mode="forced_open", open_fraction=1.0, close_on_hvac=True)
+        )
+        no_vent = self._ventilation_kwh(NaturalVentilationConfig(mode="no_vent"))
+        assert interlocked == pytest.approx(no_vent), (
+            "the interlock must close the windows while the heat pump calls, "
+            f"matching the no-vent baseline, got {interlocked} against {no_vent}"
+        )
+        assert open_windows < interlocked - 100.0
+
+    def test_scheduled_mode_opens_on_its_profile_and_the_interlock_closes_it(self) -> None:
+        profile = _daily_profile_schedule()
+        scheduled_open = self._ventilation_kwh(
+            NaturalVentilationConfig(mode="scheduled", schedule=profile, close_on_hvac=False)
+        )
+        scheduled_interlocked = self._ventilation_kwh(
+            NaturalVentilationConfig(mode="scheduled", schedule=profile, close_on_hvac=True)
+        )
+        no_vent = self._ventilation_kwh(NaturalVentilationConfig(mode="no_vent"))
+        assert scheduled_open < no_vent - 100.0
+        assert scheduled_interlocked == pytest.approx(no_vent)

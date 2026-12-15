@@ -12,7 +12,9 @@ import pytest
 
 from hares import (
     Destination,
+    DwellingBlueprint,
     HealthPolicy,
+    NaturalVentilationConfig,
     ReportSpec,
     Selection,
     SimulationConfig,
@@ -2504,6 +2506,38 @@ def test_pickle_round_trip_continues_the_episode_bitwise():
         step_resumed["net_electric_power_w"].hex()
         == step_run["net_electric_power_w"].hex()
     ), "the step's power must be bit-identical across the pickle boundary"
+
+
+def test_pickle_preserves_a_blueprint_natural_ventilation_mutation():
+    """The settings read back at blueprint build reach the pickle rebuild."""
+    import pickle
+
+    blueprint = DwellingBlueprint.from_hpxml(
+        HPXML,
+        SCHEDULE,
+        WEATHER,
+        defaults=str(HARES_DEFAULTS),
+        config=SimulationConfig(
+            start_time="2019-01-01T00:00:00",
+            duration=600,
+            time_res=60,
+        ),
+    )
+    blueprint.set_natural_ventilation(
+        NaturalVentilationConfig(
+            mode="forced_open", open_fraction=1.0, close_on_hvac=False
+        )
+    )
+    dwelling = blueprint.build()
+    dwelling.initialize()
+
+    resumed = pickle.loads(pickle.dumps(dwelling))
+
+    natural_ventilation = resumed.resolved_model()["natural_ventilation"]
+    assert natural_ventilation is not None
+    assert natural_ventilation["mode"] == "forced_open"
+    assert natural_ventilation["open_fraction"] == 1.0
+    assert natural_ventilation["close_on_hvac"] is False
 
 
 def test_the_pickle_refuses_actors_it_cannot_rebuild():

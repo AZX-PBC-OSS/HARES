@@ -112,6 +112,7 @@ impl BatchFleet {
                 None,
                 None,
                 None,
+                None,
             )?;
             dwelling.initialize()?;
             let dwelling = Py::new(py, dwelling)?;

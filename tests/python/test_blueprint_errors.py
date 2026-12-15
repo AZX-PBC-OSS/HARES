@@ -19,6 +19,7 @@ from hares import (
     GasWaterHeater,
     HeatPumpWH,
     IndirectTank,
+    NaturalVentilationConfig,
     SimulationConfig,
     TanklessWaterHeater,
 )
@@ -591,3 +592,48 @@ def test_empty_blueprint_builds():
     dw.initialize()
     for _ in range(3):
         dw.step()
+
+
+def test_natural_ventilation_keyword_and_override_cannot_both_be_supplied():
+    """The `natural_ventilation=` keyword and `overrides['natural_ventilation']`
+    are two spellings of one override; supplying both is refused before the
+    dwelling builds."""
+    with pytest.raises(ValueError, match="natural_ventilation.*twice"):
+        DwellingBlueprint.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+            config=SimulationConfig(
+                duration=300, time_res=60, start_time="2019-01-01T00:00:00"
+            ),
+            overrides={"natural_ventilation": {"mode": "no_vent"}},
+            natural_ventilation=NaturalVentilationConfig(mode="no_vent"),
+        )
+
+
+def test_set_natural_ventilation_refuses_mutation_after_build():
+    blueprint = _make_blueprint()
+    blueprint.build()
+
+    with pytest.raises(ValueError, match="already been built"):
+        blueprint.set_natural_ventilation(NaturalVentilationConfig(mode="no_vent"))
+
+
+def test_set_natural_ventilation_refuses_an_override_already_on_the_blueprint():
+    """A blueprint whose overrides already declare the policy refuses a
+    second `set_natural_ventilation`, naming the already-set override."""
+    blueprint = DwellingBlueprint.from_hpxml(
+        HPXML,
+        SCHEDULE,
+        WEATHER,
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=42,
+        config=SimulationConfig(
+            duration=300, time_res=60, start_time="2019-01-01T00:00:00"
+        ),
+        overrides={"natural_ventilation": {"mode": "no_vent"}},
+    )
+    with pytest.raises(ValueError, match="natural_ventilation.*already set"):
+        blueprint.set_natural_ventilation(NaturalVentilationConfig(mode="no_vent"))

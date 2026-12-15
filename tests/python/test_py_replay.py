@@ -7,6 +7,7 @@ against the parent commit.
 
 from __future__ import annotations
 
+import json
 import shutil
 import struct
 from pathlib import Path
@@ -121,7 +122,7 @@ def test_replay_comparisons_preserve_float_bit_patterns() -> None:
         assert_metrics_bitwise_equal(original, replayed)
 
 
-def build_replayable(tmp_path: Path, defaults: Any = None) -> Any:
+def build_replayable(tmp_path: Path, defaults: Any = None, natural_ventilation: Any = None) -> Any:
     """The cz4a inputs copied into the temporary directory, the dwelling
     built from the copies: the originals can be deleted before replay.
     `defaults` overrides the defaults source; `None` reads the packaged
@@ -137,6 +138,7 @@ def build_replayable(tmp_path: Path, defaults: Any = None) -> Any:
         defaults=defaults if defaults is not None else str(HARES_DEFAULTS),
         bldg_id=1,
         config=replay_config(),
+        natural_ventilation=natural_ventilation,
     )
     dwelling.initialize()
     return dwelling
@@ -167,6 +169,113 @@ def test_replay_round_trip_in_python(tmp_path: Path) -> None:
     assert (
         replayed.provenance.bldg_id == original.provenance.bldg_id
     ), "the replay runs for the exported building id"
+
+
+def test_replay_round_trips_the_natural_ventilation_override(tmp_path: Path) -> None:
+    """A run with a natural-ventilation policy exports it into
+    ``overrides.json`` (explicit ``null`` cutoffs included) and replays
+    bitwise identically: the replayed physics sees the same policy."""
+    import hares
+
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    policy = hares.NaturalVentilationConfig(
+        mode="forced_open", open_fraction=1.0, close_on_hvac=False
+    )
+    original_dwelling = build_replayable(inputs, natural_ventilation=policy)
+    original = original_dwelling.simulate()
+
+    export = tmp_path / "export"
+    original.export_replay(str(export))
+
+    exported = json.loads((export / "overrides.json").read_text())
+    assert exported["natural_ventilation"]["mode"] == "forced_open"
+    assert exported["natural_ventilation"]["open_fraction"] == 1.0
+    assert exported["natural_ventilation"]["close_on_hvac"] is False
+    for cutoff in (
+        "t_base_c",
+        "min_outdoor_temp_c",
+        "max_outdoor_temp_c",
+        "max_outdoor_humidity_ratio",
+        "schedule",
+    ):
+        assert exported["natural_ventilation"][cutoff] is None, (
+            f"the export preserves the explicit null '{cutoff}'"
+        )
+    shutil.rmtree(inputs)
+
+    replayed = hares.replay(str(export), defaults=str(HARES_DEFAULTS))
+    assert_frames_bitwise_equal(original.reports[0].table(), replayed.reports[0].table())
+    assert_metrics_bitwise_equal(original.metrics, replayed.metrics)
+
+
+def test_replay_round_trips_a_natural_ventilation_schedule(tmp_path: Path) -> None:
+    """The typed schedule survives its JSON export and drives the replayed run."""
+    import hares
+
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    policy = hares.NaturalVentilationConfig(
+        mode="scheduled",
+        schedule={
+            "kind": "daily_profile",
+            "weekday": [0.75] * 24,
+            "weekend": [0.25] * 24,
+        },
+        close_on_hvac=False,
+    )
+    original = build_replayable(inputs, natural_ventilation=policy).simulate()
+
+    export = tmp_path / "export"
+    original.export_replay(str(export))
+    exported = json.loads((export / "overrides.json").read_text())
+    schedule = exported["natural_ventilation"]["schedule"]
+    assert schedule["kind"] == "daily_profile"
+    assert schedule["weekday"] == [0.75] * 24
+    assert schedule["weekend"] == [0.25] * 24
+    shutil.rmtree(inputs)
+
+    replayed = hares.replay(str(export), defaults=str(HARES_DEFAULTS))
+    assert_frames_bitwise_equal(original.reports[0].table(), replayed.reports[0].table())
+    assert_metrics_bitwise_equal(original.metrics, replayed.metrics)
+
+
+def test_replay_export_admits_a_blueprint_natural_ventilation_mutation(tmp_path: Path) -> None:
+    """A blueprint whose only edit is ``set_natural_ventilation`` exports and
+    replays: the settings override is not an equipment mutation, so it does
+    not raise the blueprint-edited replay blocker, and the override reaches
+    the physics (the replayed frames are bitwise identical)."""
+    import hares
+
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    for name in ("building.xml", "schedule.csv", "weather.epw"):
+        shutil.copy(FIXTURE / name, inputs / name)
+    blueprint = hares.DwellingBlueprint.from_hpxml(
+        str(inputs / "building.xml"),
+        str(inputs / "schedule.csv"),
+        str(inputs / "weather.epw"),
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=1,
+        config=replay_config(),
+    )
+    blueprint.set_natural_ventilation(
+        hares.NaturalVentilationConfig(
+            mode="forced_open", open_fraction=1.0, close_on_hvac=False
+        )
+    )
+    dwelling = blueprint.build()
+    dwelling.initialize()
+    original = dwelling.simulate()
+
+    export = tmp_path / "export"
+    original.export_replay(str(export))
+    exported = json.loads((export / "overrides.json").read_text())
+    assert exported["natural_ventilation"]["mode"] == "forced_open"
+    shutil.rmtree(inputs)
+
+    replayed = hares.replay(str(export), defaults=str(HARES_DEFAULTS))
+    assert_frames_bitwise_equal(original.reports[0].table(), replayed.reports[0].table())
 
 
 def test_replay_defaults_to_the_packaged_tree(tmp_path: Path) -> None:

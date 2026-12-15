@@ -120,6 +120,24 @@ class TestTypedHandles:
         assert_type(eff.hvac_heating_runtime_fraction, float | None)
         assert_type(eff.hvac_cooling_runtime_fraction, float | None)
 
+    def test_natural_ventilation_config_handle(self) -> None:
+        nv = hares.NaturalVentilationConfig(mode="scheduled", schedule={
+            "kind": "daily_profile",
+            "weekday": [0.5] * 24,
+            "weekend": [0.5] * 24,
+        })
+        assert_type(nv, hares.NaturalVentilationConfig)
+        assert_type(nv.mode, hares.NaturalVentilationModeName)
+        assert_type(nv.open_fraction, float)
+        assert_type(nv.schedule, hares.NaturalVentilationSchedule | None)
+        assert_type(nv.close_on_hvac, bool)
+        assert_type(nv.t_base_c, float | None)
+        assert_type(nv.min_outdoor_temp_c, float | None)
+        assert_type(nv.max_outdoor_temp_c, float | None)
+        assert_type(nv.max_outdoor_humidity_ratio, float | None)
+        assert_type(nv.max_ach, float)
+        assert nv.mode == "scheduled" and nv.schedule is not None
+
 
 # ---------------------------------------------------------------------------
 # Spot-check: Dwelling interface

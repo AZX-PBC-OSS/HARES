@@ -22,6 +22,8 @@ from hares import (
     ElectricalServiceName,
     GridServiceConfig,
     HealthPolicy,
+    NaturalVentilationConfig,
+    NaturalVentilationSchedule,
     ReportSpec,
     Selection,
     SimulationConfig,
@@ -1098,3 +1100,232 @@ class TestDefaultsKeyword:
         dw = self._call("dwelling", short_config, defaults=str(HARES_DEFAULTS))
         dw.initialize()
         assert dw.config().duration == short_config.duration
+
+
+def _daily_profile(fraction: float = 0.5) -> NaturalVentilationSchedule:
+    return {
+        "kind": "daily_profile",
+        "weekday": [fraction] * 24,
+        "weekend": [fraction] * 24,
+    }
+
+
+class TestNaturalVentilationConfig:
+    """The frozen operable-window control policy: mode-dependent defaults,
+    read-only getters, strict schedule dicts, and fail-closed validation."""
+
+    def test_automatic_comfort_defaults_match_the_engine(self):
+        config = NaturalVentilationConfig()
+        assert config.mode == "automatic_comfort"
+        assert config.open_fraction == pytest.approx(0.20)
+        assert config.close_on_hvac is True
+        assert config.t_base_c == pytest.approx(22.778)
+        assert config.min_outdoor_temp_c is None
+        assert config.max_outdoor_temp_c is None
+        assert config.max_outdoor_humidity_ratio == pytest.approx(0.0115)
+        assert config.max_ach == pytest.approx(20.0)
+        assert config.schedule is None
+
+    def test_mode_dependent_defaults(self):
+        scheduled = NaturalVentilationConfig(mode="scheduled", schedule=_daily_profile())
+        assert scheduled.t_base_c is None
+        assert scheduled.max_outdoor_humidity_ratio is None, (
+            "scheduled mode defaults every cutoff off, so no silent humidity gate"
+        )
+        assert scheduled.schedule is not None
+
+        forced = NaturalVentilationConfig(mode="forced_open", open_fraction=1.0)
+        assert forced.t_base_c is None
+        assert forced.max_outdoor_humidity_ratio is None
+        assert forced.open_fraction == 1.0
+
+        no_vent = NaturalVentilationConfig(mode="no_vent")
+        assert no_vent.t_base_c is None
+        assert no_vent.max_outdoor_humidity_ratio is None
+
+    def test_getters_are_read_only(self):
+        config = NaturalVentilationConfig()
+        with pytest.raises(AttributeError):
+            config.mode = "no_vent"  # pyright: ignore[reportAttributeAccessIssue]  # frozen-contract check
+        with pytest.raises(AttributeError):
+            config.open_fraction = 1.0  # pyright: ignore[reportAttributeAccessIssue]  # frozen-contract check
+
+    def test_equality_and_repr(self):
+        assert NaturalVentilationConfig() == NaturalVentilationConfig()
+        assert NaturalVentilationConfig(mode="forced_open") != NaturalVentilationConfig()
+        assert "automatic_comfort" in repr(NaturalVentilationConfig())
+
+    def test_humidity_absent_takes_the_default_and_none_clears_it(self):
+        absent = NaturalVentilationConfig(mode="automatic_comfort")
+        assert absent.max_outdoor_humidity_ratio == pytest.approx(0.0115)
+        cleared = NaturalVentilationConfig(
+            mode="automatic_comfort", max_outdoor_humidity_ratio=None
+        )
+        assert cleared.max_outdoor_humidity_ratio is None
+        assert absent != cleared
+
+    def test_schedule_dict_round_trips(self):
+        config = NaturalVentilationConfig(mode="scheduled", schedule=_daily_profile(0.4))
+        schedule = config.schedule
+        assert schedule is not None
+        assert schedule["kind"] == "daily_profile"
+        assert schedule["weekday"] == [0.4] * 24
+
+    def test_time_windows_schedule_round_trips(self):
+        config = NaturalVentilationConfig(
+            mode="scheduled",
+            schedule={
+                "kind": "time_windows",
+                "windows": [
+                    {
+                        "day": "Weekdays",
+                        "start_minute": 1320,
+                        "end_minute": 360,
+                        "value": 0.8,
+                    },
+                    {
+                        "day": {"Day": "Sat"},
+                        "start_minute": 0,
+                        "end_minute": 1440,
+                        "value": 0.3,
+                    },
+                ],
+                "default": 0.0,
+            },
+        )
+        schedule = config.schedule
+        assert schedule is not None
+        assert schedule["kind"] == "time_windows"
+        assert schedule["default"] == 0.0  # pyright: ignore[reportTypedDictNotRequiredAccess]  # the round trip preserves the declared default
+        assert len(schedule["windows"]) == 2
+
+    @pytest.mark.parametrize(
+        "window",
+        [
+            pytest.param(
+                {"day": "Any", "start_minute": 1440, "end_minute": 1440, "value": 0.5},
+                id="start-at-end-of-day",
+            ),
+            pytest.param(
+                {"day": "Any", "start_minute": 0, "end_minute": 1441, "value": 0.5},
+                id="end-after-end-of-day",
+            ),
+            pytest.param(
+                {"day": "Any", "start_minute": 60, "end_minute": 60, "value": 0.5},
+                id="zero-width",
+            ),
+        ],
+    )
+    def test_time_windows_reject_invalid_minute_ranges(self, window: dict[str, Any]):
+        with pytest.raises(ValueError, match="start_minute|end_minute"):
+            NaturalVentilationConfig(
+                mode="scheduled",
+                schedule={"kind": "time_windows", "windows": [window], "default": 0.0},  # pyright: ignore[reportArgumentType]  # runtime rejection check
+            )
+
+    def test_column_ref_and_solar_aware_schedules_round_trip(self):
+        column = NaturalVentilationConfig(
+            mode="scheduled", schedule={"kind": "column_ref", "col_idx": 3}
+        )
+        assert column.schedule is not None
+        assert column.schedule["kind"] == "column_ref"
+        assert column.schedule["col_idx"] == 3
+
+        solar = NaturalVentilationConfig(
+            mode="scheduled",
+            schedule={
+                "kind": "solar_aware",
+                "daytime_fraction": 0.1,
+                "evening_fraction": 0.2,
+                "overnight_fraction": 0.3,
+                "dusk_altitude_threshold_deg": 0.0,
+                "dawn_altitude_threshold_deg": -6.0,
+            },
+        )
+        assert solar.schedule is not None
+        assert solar.schedule["kind"] == "solar_aware"
+
+    def test_scheduled_mode_requires_a_schedule(self):
+        with pytest.raises(ValueError, match="schedule"):
+            NaturalVentilationConfig(mode="scheduled")
+
+    def test_constant_schedule_names_forced_open(self):
+        with pytest.raises(ValueError, match="forced_open"):
+            NaturalVentilationConfig(
+                mode="scheduled",
+                schedule={"kind": "constant", "value": 0.5},  # pyright: ignore[reportArgumentType]  # runtime rejection check
+            )
+
+    def test_noisy_schedule_is_rejected(self):
+        noisy: dict[str, object] = {
+            "kind": "time_windows",
+            "windows": [
+                {
+                    "day": "Any",
+                    "start_minute": 0,
+                    "end_minute": 1440,
+                    "value": 0.5,
+                    "noise": {"Gaussian": {"mean": 0.0, "std_dev": 0.01}},
+                }
+            ],
+            "default": 0.5,
+        }
+        with pytest.raises(ValueError, match="stochastic"):
+            NaturalVentilationConfig(
+                mode="scheduled",
+                schedule=noisy,  # pyright: ignore[reportArgumentType]  # runtime rejection check
+            )
+
+    def test_unknown_schedule_key_is_rejected(self):
+        with pytest.raises(ValueError, match="typo"):
+            NaturalVentilationConfig(
+                mode="scheduled",
+                schedule={**_daily_profile(), "typo": 1.0},  # pyright: ignore[reportArgumentType]  # runtime rejection check
+            )
+
+    @pytest.mark.parametrize(
+        ("kwargs", "field"),
+        [
+            ({"open_fraction": 1.5}, "open_fraction"),
+            ({"open_fraction": -0.1}, "open_fraction"),
+            ({"max_ach": 0.0}, "max_ach"),
+            ({"max_outdoor_humidity_ratio": 0.0}, "max_outdoor_humidity_ratio"),
+            (
+                {"min_outdoor_temp_c": 30.0, "max_outdoor_temp_c": 20.0},
+                "max_outdoor_temp_c",
+            ),
+            ({"mode": "scheduled", "schedule": _daily_profile(), "t_base_c": 20.0}, "t_base_c"),
+            ({"mode": "forced_open", "schedule": _daily_profile()}, "schedule"),
+            ({"mode": "no_vent", "min_outdoor_temp_c": 5.0}, "min_outdoor_temp_c"),
+        ],
+    )
+    def test_invalid_inputs_fail_closed(self, kwargs: dict[str, Any], field: str):
+        with pytest.raises(ValueError, match=field):
+            NaturalVentilationConfig(**kwargs)
+
+    def test_unknown_mode_names_the_accepted_modes(self):
+        with pytest.raises(ValueError, match="automatic_comfort.*scheduled.*forced_open"):
+            NaturalVentilationConfig(mode="bogus")  # pyright: ignore[reportArgumentType]  # runtime rejection check
+
+    def test_non_numeric_humidity_is_a_type_error(self):
+        with pytest.raises(TypeError, match="max_outdoor_humidity_ratio"):
+            NaturalVentilationConfig(
+                max_outdoor_humidity_ratio="wet"  # pyright: ignore[reportArgumentType]  # runtime rejection check
+            )
+
+    def test_unknown_keyword_is_a_type_error(self):
+        with pytest.raises(TypeError, match="not_a_field"):
+            NaturalVentilationConfig(not_a_field=1.0)
+
+    def test_dwelling_constructor_refuses_the_override_supplied_twice(self):
+        with pytest.raises(ValueError, match="natural_ventilation.*twice"):
+            Dwelling.from_hpxml(
+                HPXML,
+                SCHEDULE,
+                WEATHER,
+                config=SimulationConfig(start_time=START, duration=3600),
+                defaults=str(HARES_DEFAULTS),
+                bldg_id=42,
+                overrides={"natural_ventilation": {"mode": "no_vent"}},
+                natural_ventilation=NaturalVentilationConfig(mode="no_vent"),
+            )

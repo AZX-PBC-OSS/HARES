@@ -208,3 +208,39 @@ def test_input_schema_defaults_files_equal_files_read():
     assert expected, "the shipped defaults tree carries files"
     schema = hares.input_schema()
     assert schema["defaults_files"] == expected
+
+
+def test_input_schema_publishes_the_natural_ventilation_override_class():
+    """The reserved `natural_ventilation` override is published with the
+    operable-window policy's fields and their types."""
+    import hares
+
+    schema = hares.input_schema()
+    classes = {class_schema["name"]: class_schema for class_schema in schema["override_classes"]}
+    assert "natural_ventilation" in classes, (
+        "the schema must publish the reserved natural_ventilation override"
+    )
+    fields = {field["name"]: field for field in classes["natural_ventilation"]["fields"]}
+    assert set(fields) == {
+        "mode",
+        "open_fraction",
+        "schedule",
+        "close_on_hvac",
+        "t_base_c",
+        "min_outdoor_temp_c",
+        "max_outdoor_temp_c",
+        "max_outdoor_humidity_ratio",
+        "max_ach",
+    }
+    assert fields["mode"]["value_type"] == "string"
+    assert fields["schedule"]["value_type"] == "object"
+    assert fields["close_on_hvac"]["value_type"] == "boolean"
+    for number in (
+        "open_fraction",
+        "t_base_c",
+        "min_outdoor_temp_c",
+        "max_outdoor_temp_c",
+        "max_outdoor_humidity_ratio",
+        "max_ach",
+    ):
+        assert fields[number]["value_type"] == "number", f"{number} is numeric"
