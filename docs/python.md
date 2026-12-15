@@ -958,7 +958,7 @@ Maturin builds against the Python in the active virtualenv. Verify with
   cooling loads wherever cooling operates, relative to the clear-sky
   assumption.
 
-  Four manifests re-capture against `05eaaeb7f`:
+  Four manifests re-capture against `6acb7308c`:
   `consumer_shape_900s`, `fleet_mixed_offset`, `fleet_same_offset_300s`, and
   `resstock_2025_fleet`. The other eight stay bitwise identical:
   `der_pv_battery_900s`, `der_pv_battery_ev_900s`,
@@ -976,15 +976,15 @@ Maturin builds against the Python in the active virtualenv. Verify with
   (therms/hour)`, `HVAC Heating End Use Electric Power (kW)`, `HVAC Cooling
   End Use Electric Power (kW)`, `Temperature - Zone_2 (C)`, `Temperature -
   Zone_3 (C)`, and `Unmet HVAC Load (C)`. Its metrics: heating falls from
-  `1611.42` to `1470.77` kWh while cooling rises from `3497.48` to `3605.26`
-  kWh; the cooling COP improves `2.4004` to `2.4126` and the cooling runtime
-  fraction `0.2406` to `0.2468`; heating runtime falls `0.1323` to `0.1235`
+  `1611.42` to `1470.77` kWh while cooling rises from `4336.91` to `4469.10`
+  kWh; the cooling COP improves `2.5111` to `2.5232` and the cooling runtime
+  fraction `0.3053` to `0.3140`; heating runtime falls `0.1323` to `0.1235`
   with its COP unchanged at rounding precision; unmet load hours fall
-  `135.5` to `130.5` and comfort hours rise `8624.5` to `8629.5`; net energy
-  rises `1741.35` to `1773.60` kWh and gross consumption `12234.21` to
-  `12266.46` kWh; the cooling peak rises `2404.01` to `2488.25` W and peak
-  import `4.7359` to `4.7443` kW; duct losses deepen `-218.63` to
-  `-261.88` kWh.
+  `77.75` to `75.75` and comfort hours rise `8682.25` to `8684.25`; net
+  energy rises `2011.44` to `2050.43` kWh and gross consumption `12504.30`
+  to `12543.29` kWh; the cooling peak shifts `2.4711` to `2.4318` kW and
+  peak import rises `4.6929` to `4.7009` kW; duct losses deepen `-345.30`
+  to `-392.23` kWh.
 
   `fleet_mixed_offset` (three homes, gas boilers and water heating, one
   ASHP) moves 12 aggregate columns (`Total Electric Power (kW)`, `Total Gas
@@ -997,22 +997,24 @@ Maturin builds against the Python in the active virtualenv. Verify with
   `total_energy_kwh` and `peak_power_kw`. Heating falls in every home
   (`887.14` to `882.27`, `71.94` to `70.75`, and `59.19` to `50.24` kWh) and
   net energy follows (`137.97` to `137.92`, `194.65` to `194.11`, and
-  `174.30` to `173.98` kWh); water heating moves at most `4.3e-5` in
-  relative terms and cooling stays bitwise identical in all three homes.
+  `174.30` to `173.98` kWh); water heating moves at most `4.3e-7` in
+  relative terms (`27.220223` to `27.220211` kWh on home 1) and cooling
+  stays bitwise identical in all three homes.
 
-  `fleet_same_offset_300s` (three homes, one with a room AC) moves 11
+  `fleet_same_offset_300s` (three homes, each with a room AC) moves 11
   aggregate columns (`Total Electric Power (kW)`, `Total Gas Power
   (therms/hour)`, `Total Reactive Power (kVAR)`, `Temperature - Indoor (C)`,
   `Gas Boiler Electric Power (kW)`, `Gas Boiler Gas Power (therms/hour)`,
   `Room AC Electric Power (kW)`, `Gas Water Heater Gas Power (therms/hour)`,
   `HVAC Heating End Use Electric Power (kW)`, `HVAC Cooling End Use Electric
   Power (kW)`, `Unmet HVAC Load (C)`) and the homes' `total_energy_kwh` and
-  `peak_power_kw`. Cooling rises where it exists (`2.56` to `2.78`, `17.37`
-  to `17.69`, and `8.04` to `8.71` kWh) and heating falls (`35.85` to
-  `33.77`, `30.25` to `28.88`, and `25.35` to `23.58` kWh); the room AC
-  home's unmet load hours rise `10.33` to `11.58` as the warmer nights lift
-  its cooling duty, and the room AC's first diverging draw rises `671.33` to
-  `1006.24` W.
+  `peak_power_kw`. Cooling rises in every home (`2.56` to `2.78`, `17.77` to
+  `18.13`, and `8.04` to `8.71` kWh) and heating falls (`35.85` to `33.77`,
+  `29.97` to `28.61`, and `25.35` to `23.58` kWh); unmet load hours rise
+  across all three homes (`2.33` to `2.42`, `22.83` to `23.17`, and `10.33`
+  to `11.58` h) as the warmer nights lift cooling duty, and the cooling
+  peaks rise (`0.3631` to `0.3641`, `0.4141` to `0.4143`, and `0.3644` to
+  `0.3674` kW).
 
   `resstock_2025_fleet` (the assembled 2025 fleet) moves 8 aggregate
   columns (`Total Electric Power (kW)`, `Total Reactive Power
