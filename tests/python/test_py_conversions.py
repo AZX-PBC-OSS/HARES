@@ -4,6 +4,7 @@ from pathlib import Path
 
 import polars as pl
 import pytest
+from conftest import as_float
 
 from hares import (
     Destination,
@@ -278,12 +279,14 @@ def test_fleet_homes_row_count(fleet):
     aggregate = results.aggregate.table()
     electric_kw = aggregate["Total Electric Power (kW)"]
     assert row["total_energy_kwh"] == pytest.approx(
-        float(electric_kw.sum()), rel=1e-12
+        as_float(electric_kw.sum(), "total electric energy"), rel=1e-12
     ), (
         "total_energy_kwh must equal the aggregate's summed electric "
         "power over the 1 h steps"
     )
-    assert row["peak_power_kw"] == pytest.approx(float(electric_kw.max()), rel=1e-12), (
+    assert row["peak_power_kw"] == pytest.approx(
+        as_float(electric_kw.max(), "peak electric power"), rel=1e-12
+    ), (
         "peak_power_kw must equal the aggregate's peak electric power"
     )
 

@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from conftest import as_float
 
 ROOT = Path(__file__).resolve().parents[2]
 HARES_DEFAULTS = ROOT / "python" / "hares" / "defaults"
@@ -105,7 +106,7 @@ class TestMetrics:
         frame = result.reports[0].table()
         hvac_heating_kw = frame["HVAC Heating End Use Electric Power (kW)"]
         assert peak.per_end_use["hvac_heating"] == pytest.approx(
-            float(hvac_heating_kw.max()), rel=1e-12
+            as_float(hvac_heating_kw.max(), "HVAC heating peak power"), rel=1e-12
         )
 
         grid = metrics.grid_interaction

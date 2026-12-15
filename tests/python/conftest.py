@@ -146,6 +146,17 @@ def reports_for(verbosity: int = 0, csv_path: str | None = None) -> list[ReportS
     return reports
 
 
+def as_float(value: object, what: str = "value") -> float:
+    """Narrow a polars ``Series`` reduction to a float.
+
+    A reduction types as a union such as ``PythonLiteral | None`` that
+    ``float()`` rejects; a numeric column reduces to ``int``/``float``, so
+    assert that before converting. An empty or non-numeric column fails the
+    assertion rather than converting to a wrong value."""
+    assert isinstance(value, (int, float)), f"{what} must be numeric, got {value!r}"
+    return float(value)
+
+
 def _is_hares_helics_module(name: str) -> bool:
     return name == "hares.helics" or name.startswith("hares.helics.")
 
