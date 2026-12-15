@@ -1917,6 +1917,14 @@ pub struct PyPortDeclaration {
     inner: RustPortDeclaration,
 }
 
+impl PyPortDeclaration {
+    /// The validated Rust declaration a custom-equipment adapter registers
+    /// and pre-sizes its port slots from.
+    pub(crate) fn to_rust(self) -> RustPortDeclaration {
+        self.inner
+    }
+}
+
 #[pymethods]
 impl PyPortDeclaration {
     #[staticmethod]
@@ -2028,6 +2036,13 @@ impl PyEquipmentDescriptor {
             inner,
             python_fields: None,
         }
+    }
+
+    /// The Rust descriptor a custom-equipment adapter caches for its
+    /// zero-GIL `descriptor()` getter. The engine assigns the final id at
+    /// registration, so the declaration carries the unassigned sentinel 0.
+    pub(crate) fn to_rust(&self) -> RustEquipmentDescriptor {
+        self.inner.clone()
     }
 }
 
@@ -2203,6 +2218,12 @@ pub struct PyCoreOutput {
 impl PyCoreOutput {
     pub(crate) fn new(inner: RustCoreOutput) -> Self {
         Self { inner }
+    }
+
+    /// The validated Rust output a custom-equipment adapter commits to its
+    /// cached core output after the contract check.
+    pub(crate) fn to_rust(&self) -> RustCoreOutput {
+        self.inner.clone()
     }
 }
 

@@ -98,7 +98,10 @@ use hares_types::{
     PortSlots, ScheduleSource, ThermalAccumulator, ThermalCategory, Warning, ZoneId, ZoneMap,
     ZoneRole, ZoneState, telemetry_keys as tk, validate_core_contract,
 };
-use hares_types::{ControlCapabilities, CoreOutput, validate_port_core_electrical_consistency};
+use hares_types::{
+    ControlCapabilities, CoreOutput, validate_port_core_electrical_consistency,
+    validate_port_core_thermal_consistency,
+};
 #[cfg(test)]
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
@@ -5528,49 +5531,13 @@ impl Dwelling {
     /// jacket loss, dehumidification, and internal gains have separate
     /// accounting contracts.
     fn verify_equipment_thermal_consistency(&self, idx: usize) -> Result<()> {
-        let descriptor = self.equipment[idx].descriptor();
-        if descriptor.end_use != EndUse::HVAC_HEATING && descriptor.end_use != EndUse::HVAC_COOLING
-        {
-            return Ok(());
-        }
-        debug_assert_eq!(self.ports.thermal.len(), self.rollback_ports.thermal.len());
-        let port_total: f64 = self
-            .ports
-            .thermal
-            .iter()
-            .zip(&self.rollback_ports.thermal)
-            .map(|(after, before)| {
-                [ThermalCategory::HvacHeating, ThermalCategory::HvacCooling]
-                    .into_iter()
-                    .map(|cat| {
-                        let after = after.sensible_for_category(cat)
-                            + after.radiant_for_category(cat)
-                            + after.latent_for_category(cat);
-                        let before = before.sensible_for_category(cat)
-                            + before.radiant_for_category(cat)
-                            + before.latent_for_category(cat);
-                        after - before
-                    })
-                    .sum::<f64>()
-            })
-            .sum();
-        let equip_total = self.equipment[idx]
-            .core_output()
-            .flows
-            .thermal_output_w
-            .unwrap_or(0.0);
-        let tolerance = 1.0_f64.max(1e-6 * port_total.abs());
-        let diff = (port_total - equip_total).abs();
-        if diff > tolerance {
-            return Err(HaresError::InvalidState(format!(
-                "HVAC thermal consistency at step {} for '{}': HVAC port total {port_total:.6} W \
-                 does not match equipment thermal_output_w {equip_total:.6} W \
-                 (diff {diff:.6} W)",
-                self.clock.current_step(),
-                descriptor.name,
-            )));
-        }
-        Ok(())
+        validate_port_core_thermal_consistency(
+            self.equipment[idx].descriptor(),
+            self.equipment[idx].core_output(),
+            &self.rollback_ports,
+            &self.ports,
+            Some(self.clock.current_step()),
+        )
     }
 
     /// Drains and returns the warnings accumulated since the previous

@@ -1016,6 +1016,15 @@ pub struct PyDwelling {
     /// stores the callable's exception there and the run-error mapping
     /// chains it as `__cause__`. Cleared when the dwelling is rebuilt.
     callback_cause: crate::py_callback::CallbackCauseSlot,
+    /// The custom-equipment hooks' original exceptions: one slot the
+    /// dwelling owns and shares with every adapter it builds, so the
+    /// equipment-aware error mapper re-raises the exact Python exception
+    /// (type, args and full `__traceback__`) a hook raised. A terminal run
+    /// error retains it until `reset_with_seed` or a successful
+    /// `load_state`/`restore_state`; a nonterminal call runs against a
+    /// scoped slot that consumes only the error it recorded itself and
+    /// restores this one, so it never consumes or misattributes the latch.
+    pub(crate) equipment_errors: crate::py_bridge::PyErrorSlot,
 }
 
 #[pymethods]
@@ -1138,6 +1147,7 @@ impl PyDwelling {
             step_scratch: hares_core::StepResult::default(),
             gas_tariff: None,
             callback_cause: Arc::new(std::sync::Mutex::new(None)),
+            equipment_errors: Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
@@ -1427,9 +1437,13 @@ impl PyDwelling {
     ) -> PyResult<()> {
         let mut dwelling = self.acquire()?;
         let tier = priority.map(|p| p.into_priority_tier());
-        dwelling
-            .apply_control_validated(&name, signal.signal.clone(), tier)
-            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+        match self.scope_equipment_error(|| {
+            dwelling.apply_control_validated(&name, signal.signal.clone(), tier)
+        }) {
+            (Ok(()), _) => Ok(()),
+            (Err(_), Some(original)) => Err(original),
+            (Err(err), None) => Err(pyo3::exceptions::PyValueError::new_err(err.to_string())),
+        }
     }
 
     /// Adds a Python actor to the dwelling's decision-making loop.
@@ -1941,6 +1955,20 @@ impl PyDwelling {
         Ok(())
     }
 
+    /// Registers a Python `CustomEquipment` instance directly. The entrance
+    /// assigns its final identity, hands it the resolved electrical service
+    /// and runs its `init` before the roster commit, so its `init` observes
+    /// its final identity. Rejected once recording has started.
+    pub fn add_custom_equipment(&mut self, equipment: &Bound<'_, PyAny>) -> PyResult<()> {
+        let adapter = crate::py_custom_equipment::adapter_from_equipment(
+            equipment.py(),
+            equipment,
+            &self.equipment_errors,
+        )?;
+        let mut dwelling = self.acquire()?;
+        self.map_nonterminal(|| dwelling.add_uninitialized_equipment(adapter))
+    }
+
     pub fn remove_equipment(&mut self, name: &str) -> PyResult<()> {
         let mut dwelling = self.acquire()?;
         dwelling.remove_equipment(name).map_err(to_py_err)?;
@@ -1954,9 +1982,7 @@ impl PyDwelling {
     /// exposed for the Python step paths that dispatch themselves.
     pub fn check_control(&self, equipment: String, signal: &PyControlSignal) -> PyResult<()> {
         let dwelling = self.acquire()?;
-        dwelling
-            .check_control(&equipment, &signal.signal)
-            .map_err(to_py_err)
+        self.map_nonterminal(|| dwelling.check_control(&equipment, &signal.signal))
     }
 
     /// Replace equipment by name with a new equipment config object (Battery, PV, EV, or ProtocolBridge).
@@ -1976,6 +2002,19 @@ impl PyDwelling {
         name: String,
         equipment: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
+        if equipment.is_instance_of::<crate::py_custom_equipment::PyCustomEquipment>() {
+            let adapter = crate::py_custom_equipment::adapter_from_equipment(
+                equipment.py(),
+                equipment,
+                &self.equipment_errors,
+            )?;
+            let mut dwelling = self.acquire()?;
+            return self.map_nonterminal(|| {
+                dwelling
+                    .replace_uninitialized_equipment(&name, adapter)
+                    .map(|_| ())
+            });
+        }
         let mut dwelling = self.acquire()?;
         let prepared = self.prepare_equipment(equipment, &dwelling)?;
         dwelling
@@ -2116,18 +2155,19 @@ impl PyDwelling {
         })
     }
 
+    /// The pre-flight check the batch step runs before queueing a signal:
+    /// the named equipment exists and accepts `signal` in its current state.
+    /// A custom equipment's own `validate_control` runs here, so a Python
+    /// exception it raises surfaces with its exact traceback.
     pub fn validate_control(&self, name: &str, signal: &PyControlSignal) -> PyResult<bool> {
         let dwelling = self.acquire()?;
-        let required_cap = signal.signal.required_capability();
-        if let Some(eq) = dwelling
-            .equipment()
-            .iter()
-            .find(|e| e.descriptor().name == name)
-        {
-            let caps = eq.descriptor().control_capabilities;
-            Ok(caps.contains(required_cap))
-        } else {
-            Ok(false)
+        match self.scope_equipment_error(|| dwelling.check_control(name, &signal.signal)) {
+            (Ok(()), _) => Ok(true),
+            (Err(_), Some(original)) => Err(original),
+            (Err(err), None) if matches!(err, HaresError::HostEquipment { .. }) => {
+                Err(to_py_err(err))
+            }
+            (Err(_), None) => Ok(false),
         }
     }
 
@@ -2244,11 +2284,22 @@ impl PyDwelling {
         let mut config = self.config.clone();
         config.settings.sim_config.master_seed = seed;
 
-        let dwelling = construct_detached(py, {
-            let blueprint = Arc::clone(&self.blueprint);
-            move || blueprint.build_with_seed(seed).map_err(to_py_err)
-        })
-        .map_err(|_| PyRuntimeError::new_err("reset_with_seed panicked"))?;
+        // A reset is a new assembly, so its factory and hooks need an empty
+        // error slot even when the old run ended on a Python exception. If
+        // the rebuild fails, the old dwelling and its latched exception stay
+        // intact after the rebuild's own exception is returned.
+        let (built, recorded) = self.scope_equipment_error(|| {
+            construct_detached(py, {
+                let blueprint = Arc::clone(&self.blueprint);
+                move || blueprint.build_with_seed(seed)
+            })
+        });
+        let dwelling = match built {
+            Ok(dwelling) => dwelling,
+            Err(err) => {
+                return Err(recorded.unwrap_or_else(|| self.chain_callback_cause(err)));
+            }
+        };
         self.blueprint = Arc::clone(dwelling.blueprint());
         self.dwelling = Mutex::new(dwelling);
         self.poisoned.store(false, Ordering::SeqCst);
@@ -2264,6 +2315,7 @@ impl PyDwelling {
             .callback_cause
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        crate::py_bridge::clear_py_error(&self.equipment_errors);
 
         self.initialize()
     }
@@ -2275,7 +2327,7 @@ impl PyDwelling {
     /// rebuild stays `reset_with_seed`.
     pub fn reseed(&mut self, seed: u64) -> PyResult<()> {
         let mut dwelling = self.acquire()?;
-        dwelling.reseed(seed).map_err(to_py_err)
+        self.map_nonterminal(|| dwelling.reseed(seed))
     }
 
     pub fn save_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
@@ -2341,7 +2393,14 @@ impl PyDwelling {
     pub fn load_state(&self, state: &[u8]) -> PyResult<()> {
         let checkpoint = DwellingCheckpoint::deserialize_gated(state).map_err(to_py_err)?;
         let mut dwelling = self.acquire()?;
-        dwelling.load_checkpoint(checkpoint).map_err(to_py_err)
+        match self.scope_equipment_error(|| dwelling.load_checkpoint(checkpoint)) {
+            (Ok(()), _) => {
+                crate::py_bridge::clear_py_error(&self.equipment_errors);
+                Ok(())
+            }
+            (Err(_), Some(original)) => Err(original),
+            (Err(err), None) => Err(self.chain_callback_cause(err)),
+        }
     }
 
     pub fn save_checkpoint<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
@@ -2356,9 +2415,7 @@ impl PyDwelling {
     pub fn restore_building_state(&self, state: &[u8]) -> PyResult<()> {
         let checkpoint = DwellingCheckpoint::deserialize_gated(state).map_err(to_py_err)?;
         let mut dwelling = self.acquire()?;
-        dwelling
-            .restore_building_state(&checkpoint)
-            .map_err(to_py_err)
+        self.map_nonterminal(|| dwelling.restore_building_state(&checkpoint))
     }
 
     fn __repr__(&self) -> String {
@@ -2870,6 +2927,7 @@ impl PyDwelling {
         dwelling: Dwelling,
         config: DwellingConfig,
         blueprint: Arc<DwellingBlueprint>,
+        equipment_errors: crate::py_bridge::PyErrorSlot,
     ) -> Self {
         Self {
             dwelling: Mutex::new(dwelling),
@@ -2884,6 +2942,7 @@ impl PyDwelling {
             step_scratch: hares_core::StepResult::default(),
             gas_tariff: None,
             callback_cause: Arc::new(std::sync::Mutex::new(None)),
+            equipment_errors,
         }
     }
 
@@ -3514,6 +3573,66 @@ fn resolved_model_to_py(py: Python<'_>, model: &hares_core::ResolvedModel) -> Py
 }
 
 impl PyDwelling {
+    /// Maps a run's error to a Python exception, re-raising the exact
+    /// Python exception a custom-equipment hook raised when one did: the
+    /// adapter recorded the original `PyErr` (type, args and full
+    /// `__traceback__`) in the shared slot, and a terminal run error peeks
+    /// it without consuming so the engine's latch re-raises the same
+    /// original on every later call (`finish()` after the failing step).
+    /// With no equipment error the error maps through the callback-cause
+    /// chain.
+    fn map_run_error(&self, err: HaresError) -> PyErr {
+        let original =
+            Python::attach(|py| crate::py_bridge::peek_py_error(py, &self.equipment_errors));
+        if let Some(original) = original {
+            return original;
+        }
+        self.chain_callback_cause(err)
+    }
+
+    /// Runs a nonterminal equipment-invoking operation against a scoped
+    /// error slot and returns the operation's result beside the Python
+    /// exception it recorded (if any). A terminal exception latched by an
+    /// earlier run is held aside for the duration, so the operation records
+    /// into an empty slot and can consume only the error it raised itself.
+    /// The slot is drained and the latched exception restored before
+    /// returning whether the operation succeeded or failed, so a routine
+    /// nonterminal call never consumes, misattributes, or leaks a stale
+    /// exception and the engine's latch keeps re-raising the original.
+    fn scope_equipment_error<T>(
+        &self,
+        op: impl FnOnce() -> Result<T, HaresError>,
+    ) -> (Result<T, HaresError>, Option<PyErr>) {
+        let previous = crate::py_bridge::take_py_error(&self.equipment_errors);
+        let result = op();
+        // Drain whatever the operation recorded, whatever it returned: a
+        // hook that failed inside a non-`Result` engine seam records here
+        // even when the operation itself reports success, and a leftover
+        // exception would be misattributed to the next terminal failure.
+        let recorded = crate::py_bridge::take_py_error(&self.equipment_errors);
+        if let Some(previous) = previous {
+            crate::py_bridge::record_py_error(&self.equipment_errors, previous);
+        }
+        (result, recorded)
+    }
+
+    /// Maps a nonterminal equipment-invoking operation's failure through its
+    /// scoped slot: the operation's own recorded Python exception, or the
+    /// callback-cause chain when it recorded none.
+    fn map_nonterminal<T>(&self, op: impl FnOnce() -> Result<T, HaresError>) -> PyResult<T> {
+        match self.scope_equipment_error(op) {
+            (Ok(value), recorded) => {
+                debug_assert!(
+                    recorded.is_none(),
+                    "a nonterminal operation recorded a Python exception but returned success"
+                );
+                Ok(value)
+            }
+            (Err(_), Some(original)) => Err(original),
+            (Err(err), None) => Err(self.chain_callback_cause(err)),
+        }
+    }
+
     /// Maps a run's error to a Python exception, chaining the attached
     /// callback's stored exception as `__cause__` on a typed callback
     /// error: the adapter stored the callable's `PyErr` when it failed
@@ -3522,7 +3641,7 @@ impl PyDwelling {
     /// engine's latch re-raises the ended run's error on every later
     /// call (a `finish()` after the failing step or close), and each
     /// re-raise chains the same original exception.
-    fn map_run_error(&self, err: HaresError) -> PyErr {
+    fn chain_callback_cause(&self, err: HaresError) -> PyErr {
         let py_err = to_py_err(err);
         Python::attach(|py| {
             let cause = self
@@ -3647,7 +3766,12 @@ pub(crate) fn _dwelling_from_state(
         }
     })
     .map_err(|_| PyRuntimeError::new_err("the pickled dwelling's rebuild panicked"))?;
-    let mut out = PyDwelling::from_blueprint_build(dwelling, config, blueprint);
+    let mut out = PyDwelling::from_blueprint_build(
+        dwelling,
+        config,
+        blueprint,
+        Arc::new(std::sync::Mutex::new(None)),
+    );
     let rebuilt_count = out.acquire()?.actor_count();
     if rebuilt_count != actor_count {
         return Err(PyValueError::new_err(format!(

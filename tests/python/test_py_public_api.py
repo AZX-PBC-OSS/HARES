@@ -220,6 +220,43 @@ class TestTypedHandles:
         assert_type(nv.max_ach, float)
         assert nv.mode == "scheduled" and nv.schedule is not None
 
+    def test_custom_equipment_handles(self) -> None:
+        class TypedCustomEquipment(hares.CustomEquipment):
+            def descriptor(self) -> hares.EquipmentDescriptor:
+                return hares.EquipmentDescriptor(
+                    name="TypedPlant",
+                    end_use=hares.EndUse.OTHER,
+                    equipment_type="TypedPlant",
+                    telemetry_fields=[hares.TelemetryField("x", "W", "power")],
+                )
+
+            def ports(self) -> list[hares.PortDeclaration]:
+                return [hares.PortDeclaration.electrical()]
+
+            def step(
+                self,
+                env: hares.EnvironmentView,
+                dt_s: float,
+                ports: hares.StepPorts,
+            ) -> hares.CoreOutput:
+                ports.add_electrical(active_power_w=1.0)
+                self.set_output("x", 1.0)
+                return hares.CoreOutput()
+
+            def init(
+                self, context: hares.EquipmentInitContext
+            ) -> hares.CoreOutput | None:
+                return None
+
+        equipment = TypedCustomEquipment()
+        assert_type(equipment, TypedCustomEquipment)
+        assert_type(equipment.equipment_id, int)
+        assert_type(equipment.name, str)
+        assert_type(equipment.zone, int | None)
+        assert_type(equipment.electrical_bus_id, int)
+        assert_type(equipment.descriptor(), hares.EquipmentDescriptor)
+        assert_type(equipment.ports(), list[hares.PortDeclaration])
+
 
 # ---------------------------------------------------------------------------
 # Spot-check: Dwelling interface

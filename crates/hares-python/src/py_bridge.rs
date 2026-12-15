@@ -10,6 +10,51 @@
 //! refuse re-entry with a typed error instead of deadlocking.
 
 use std::cell::Cell;
+use std::sync::{Arc, Mutex};
+
+use pyo3::{PyErr, Python};
+
+/// The slot a host equipment's failing Python hook records its original
+/// `PyErr` in: the exact exception object with its type, args and full
+/// `__traceback__`, cloned under the GIL and kept so the dwelling's error
+/// mapper can re-raise it instead of a flattened engine error.
+///
+/// One slot is shared by every adapter a dwelling (or blueprint) builds, and
+/// the write is first-write-wins: the failing hook that ended the run is the
+/// diagnosis, and a later failure must not overwrite it.
+pub(crate) type PyErrorSlot = Arc<Mutex<Option<PyErr>>>;
+
+/// Record `err` in `slot` unless it already holds one, first-write-wins.
+pub(crate) fn record_py_error(slot: &PyErrorSlot, err: PyErr) {
+    let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.is_none() {
+        *guard = Some(err);
+    }
+}
+
+/// Clone the recorded error without consuming it: a terminal run error
+/// re-raises the same original exception on every later call.
+pub(crate) fn peek_py_error(py: Python<'_>, slot: &PyErrorSlot) -> Option<PyErr> {
+    slot.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .map(|err| err.clone_ref(py))
+}
+
+/// Take the recorded error, clearing the slot: a nonterminal entry point
+/// drains its scoped slot so a later unrelated call cannot re-raise a stale
+/// failure, and the terminal exception it held aside is restored afterward.
+pub(crate) fn take_py_error(slot: &PyErrorSlot) -> Option<PyErr> {
+    slot.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+}
+
+/// Clear the slot: a successful `reset_with_seed` or `load_state`/`restore`
+/// ends the latched failure.
+pub(crate) fn clear_py_error(slot: &PyErrorSlot) {
+    *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+}
 
 thread_local! {
     /// How many engine-to-Python call scopes the calling thread is inside.

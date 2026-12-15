@@ -22,6 +22,7 @@ mod py_callback;
 mod py_catalogue;
 mod py_config;
 mod py_control;
+mod py_custom_equipment;
 mod py_dwelling;
 mod py_enums;
 mod py_equipment;
@@ -66,6 +67,10 @@ use py_config::{
     PySimulationConfig, PySiteLocationOverride, PyWarmupConfig,
 };
 use py_control::PyControlSignal;
+use py_custom_equipment::{
+    PyCustomEquipment, PyElectricalSummaryView, PyEnvironmentView, PyEquipmentInitContext,
+    PyGridView, PyPriceSignalView, PyStepPorts, PyWeatherView, PyZoneView,
+};
 use py_dwelling::{PyDwelling, PyTimestepsIter};
 use py_enums::{
     PyBatteryChemistry, PyBatteryProductId, PyBmsAction, PyBmsMode, PyBmsScheduleWindow,
@@ -155,6 +160,15 @@ fn _hares(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyPortDirection>()?;
     m.add_class::<PyThermalCategory>()?;
     m.add_class::<PyCoreCapabilities>()?;
+    m.add_class::<PyCustomEquipment>()?;
+    m.add_class::<PyEnvironmentView>()?;
+    m.add_class::<PyZoneView>()?;
+    m.add_class::<PyWeatherView>()?;
+    m.add_class::<PyGridView>()?;
+    m.add_class::<PyElectricalSummaryView>()?;
+    m.add_class::<PyPriceSignalView>()?;
+    m.add_class::<PyEquipmentInitContext>()?;
+    m.add_class::<PyStepPorts>()?;
     m.add_class::<PyFleet>()?;
     m.add_class::<PySteppableFleet>()?;
     m.add_class::<PyFleetReport>()?;
