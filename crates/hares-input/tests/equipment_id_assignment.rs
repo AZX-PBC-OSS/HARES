@@ -30,6 +30,7 @@ fn spec_with_raw_equipment_id(id: Value) -> EquipmentSpec {
         heating_setpoint_source: None,
         cooling_setpoint_source: None,
         electrical_bus_id: None,
+        hvac_sequence_rank: None,
     }
 }
 
@@ -84,6 +85,7 @@ fn malformed_equipment_id_in_the_typed_payload_is_left_untouched() {
         heating_setpoint_source: None,
         cooling_setpoint_source: None,
         electrical_bus_id: None,
+        hvac_sequence_rank: None,
     };
     assign_equipment_ids(std::slice::from_mut(&mut spec));
     let ConfigPayload::Typed { data, .. } = &spec.typed_config.expect("typed config").payload
@@ -139,6 +141,7 @@ fn null_equipment_id_is_classified_absent_and_gets_an_assigned_id() {
                 heating_setpoint_source: None,
                 cooling_setpoint_source: None,
                 electrical_bus_id: None,
+                hvac_sequence_rank: None,
             }
         }),
     ] {

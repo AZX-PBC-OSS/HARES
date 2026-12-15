@@ -838,6 +838,7 @@ fn blueprint_added_pv_applies_the_spec_bag_override() {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
         };
         blueprint.add_equipment_spec(spec).expect("add PV spec");
         let mut dwelling = blueprint.build().expect("the dwelling must build");
@@ -1040,6 +1041,7 @@ fn unreadable_battery_config_fails_the_build_naming_the_battery() {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
         })
         .expect("add the battery spec");
 

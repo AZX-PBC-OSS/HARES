@@ -13542,6 +13542,7 @@ occupancy = 1.0
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
         };
 
         let base_cfg = equipment_config_from_spec(&spec).expect("raw spec conversion must succeed");

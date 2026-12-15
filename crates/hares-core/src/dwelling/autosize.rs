@@ -1513,6 +1513,7 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
         };
         let mut specs = vec![spec];
 
@@ -1574,6 +1575,7 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
         };
         let mut specs = vec![spec];
 
@@ -1643,6 +1645,7 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
         };
         let mut specs = vec![spec];
 
@@ -1706,6 +1709,7 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
         };
         let mut specs = vec![spec];
 
@@ -1775,6 +1779,7 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
         };
         let mut specs = vec![spec];
 
@@ -1843,6 +1848,7 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
         };
         let mut specs = vec![spec];
 
@@ -1942,6 +1948,7 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
         };
 
         // The declared twin: an up-front resolve with a stated capacity.
@@ -2082,6 +2089,7 @@ mod tests {
                 heating_setpoint_source: None,
                 cooling_setpoint_source: None,
                 electrical_bus_id: None,
+                hvac_sequence_rank: None,
             }
         };
         let mut specs = vec![
@@ -2198,6 +2206,7 @@ mod tests {
                 heating_setpoint_source: None,
                 cooling_setpoint_source: None,
                 electrical_bus_id: None,
+                hvac_sequence_rank: None,
             }
         };
         let mut specs = vec![
@@ -2296,6 +2305,7 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
         }];
         let mut hpxml_params = Map::new();
         hpxml_params.insert("autosize_heating".to_string(), json!(true));
@@ -2316,6 +2326,7 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
         });
 
         let defaults = hares_input::DefaultsStore::load(&crate::dwelling::shipped_defaults_dir())
@@ -2414,6 +2425,7 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
         }];
         let defaults = hares_input::DefaultsStore::load(&crate::dwelling::shipped_defaults_dir())
             .expect("the shipped defaults tree loads");
@@ -2488,6 +2500,7 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
         }];
         let defaults = hares_input::DefaultsStore::load(&crate::dwelling::shipped_defaults_dir())
             .expect("the shipped defaults tree loads");
@@ -2552,6 +2565,7 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
         };
         let mut specs = vec![spec];
 
@@ -2602,6 +2616,7 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
         };
         let mut specs = vec![spec];
 
@@ -2841,6 +2856,7 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
         };
         let mut specs = vec![spec];
 
@@ -2905,6 +2921,7 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
         };
         let mut specs = vec![spec];
 
@@ -2973,6 +2990,7 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
         };
         let mut specs = vec![spec];
 
@@ -4057,6 +4075,7 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
         }
     }
 
@@ -4415,6 +4434,7 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
         };
         let mut specs = vec![spec];
 
@@ -5127,6 +5147,7 @@ mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
         };
         let mut specs = vec![spec];
 

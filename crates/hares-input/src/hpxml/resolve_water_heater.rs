@@ -879,6 +879,7 @@ where
         heating_setpoint_source: None,
         cooling_setpoint_source: None,
         electrical_bus_id: None,
+        hvac_sequence_rank: None,
     })
 }
 

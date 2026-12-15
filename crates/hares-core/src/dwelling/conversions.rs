@@ -929,6 +929,7 @@ pub(crate) fn merged_equipment_config(
             spec.electrical_bus_id,
             display_name,
         )?),
+        hvac_sequence_rank: None,
     };
     equipment_config_from_spec(&merged_spec)
 }
@@ -2615,6 +2616,7 @@ pub(super) mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
         }
     }
 
@@ -3010,6 +3012,7 @@ pub(super) mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
         }
     }
 
@@ -3507,6 +3510,7 @@ pub(super) mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
         }
     }
 
@@ -3586,6 +3590,7 @@ pub(super) mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
         };
 
         apply_spec_bag_to_typed_config(&mut spec).expect("the raw-text fuel must land normalized");
@@ -3674,6 +3679,7 @@ pub(super) mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
         };
 
         let err = apply_spec_bag_to_typed_config(&mut spec)
@@ -3747,6 +3753,7 @@ pub(super) mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
         }
     }
 
@@ -3970,6 +3977,7 @@ pub(super) mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
         }
     }
 
@@ -4001,6 +4009,7 @@ pub(super) mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
         }
     }
 
@@ -4055,6 +4064,7 @@ pub(super) mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
         }
     }
 
@@ -4144,6 +4154,7 @@ pub(super) mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
         }
     }
 
@@ -4459,6 +4470,7 @@ pub(super) mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
         }
     }
 
@@ -6838,6 +6850,7 @@ pub(super) mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
         }
     }
 
@@ -7484,6 +7497,7 @@ pub(super) mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
         }
     }
 
@@ -7776,6 +7790,7 @@ pub(super) mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
         }
     }
 
@@ -7837,6 +7852,7 @@ pub(super) mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
         }
     }
 
@@ -7881,6 +7897,7 @@ pub(super) mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
         };
         let typed_payload = match class {
             "PV" => json!({"capacity_w": 5000.0, "tilt_deg": 30.0, "azimuth_deg": 180.0}),

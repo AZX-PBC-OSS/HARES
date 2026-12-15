@@ -155,6 +155,11 @@ mod tests {
                 "the skylight's roof link; no fixture declares a skylight",
             ),
             (
+                "BackupSystem",
+                "a heat pump's separate backup heating reference; no checked-in \
+                 fixture declares one",
+            ),
+            (
                 "BackupType",
                 "a heat pump's backup kind; the fixtures declare no backup",
             ),

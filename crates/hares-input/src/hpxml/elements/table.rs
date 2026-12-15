@@ -409,6 +409,14 @@ pub static BACKUP_HEATING_SWITCHOVER_TEMPERATURE: HpxmlElement = HpxmlElement {
     description: "the <BackupHeatingSwitchoverTemperature> element the parser reads under its parent",
 };
 
+/// the `<BackupSystem>` element the parser reads under its parent
+pub static BACKUP_SYSTEM: HpxmlElement = HpxmlElement {
+    name: "BackupSystem",
+    context: "BuildingDetails/Systems/HVAC/HVACPlant/HeatPump/BackupSystem",
+    unit: None,
+    description: "the <BackupSystem> element the parser reads under its parent",
+};
+
 /// the `<BackupSystemFuel>` element the parser reads under its parent
 pub static BACKUP_SYSTEM_FUEL: HpxmlElement = HpxmlElement {
     name: "BackupSystemFuel",
@@ -911,6 +919,14 @@ pub static DISTANCE_TO_TOP_OF_WINDOW: HpxmlElement = HpxmlElement {
     context: "BuildingDetails/Enclosure/Windows/Window/Overhangs/DistanceToTopOfWindow",
     unit: None,
     description: "the window top head's distance below the overhang",
+};
+
+/// the `<DistributionSystem>` element the parser reads under its parent
+pub static DISTRIBUTION_SYSTEM: HpxmlElement = HpxmlElement {
+    name: "DistributionSystem",
+    context: "BuildingDetails/Systems/HVAC/HVACPlant/*/DistributionSystem",
+    unit: None,
+    description: "the <DistributionSystem> element the parser reads under its parent",
 };
 
 /// the `<Door>` element the parser reads under its parent
@@ -3449,6 +3465,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &BACKUP_HEATING_CAPACITY,
     &BACKUP_HEATING_LOCKOUT_TEMPERATURE,
     &BACKUP_HEATING_SWITCHOVER_TEMPERATURE,
+    &BACKUP_SYSTEM,
     &BACKUP_SYSTEM_FUEL,
     &BACKUP_TYPE,
     &BASEMENT,
@@ -3513,6 +3530,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &DISTANCE_TO_BOTTOM_OF_WINDOW,
     &DISTANCE_TO_TOP_OF_INSULATION,
     &DISTANCE_TO_TOP_OF_WINDOW,
+    &DISTRIBUTION_SYSTEM,
     &DOOR,
     &DOORS,
     &DST_BEGIN_DAY_OF_MONTH,

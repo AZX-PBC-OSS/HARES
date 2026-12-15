@@ -12,6 +12,7 @@ pub mod data_patches;
 pub mod elements;
 pub mod equipment;
 mod foundation_wall_thermal;
+mod hvac_sequence;
 mod hvac_values;
 pub mod infiltration_geometry;
 mod partition_wall_mass;

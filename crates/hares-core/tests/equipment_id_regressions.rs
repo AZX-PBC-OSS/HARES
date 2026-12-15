@@ -709,6 +709,7 @@ fn dehumidifier_spec(instance: &str, equipment_id: u32) -> hares_input::Equipmen
         heating_setpoint_source: None,
         cooling_setpoint_source: None,
         electrical_bus_id: None,
+        hvac_sequence_rank: None,
     }
 }
 

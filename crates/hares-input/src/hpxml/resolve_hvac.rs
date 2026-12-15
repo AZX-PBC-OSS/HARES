@@ -26,10 +26,15 @@ use super::building::{
     parse_value_with_units,
 };
 use super::equipment::{EquipmentSpec, build_spec, fuel_type_label};
+use super::hvac_sequence::{
+    compute_hvac_sequence_ranks, heat_pump_backup_ids, is_heat_pump_backup,
+    validate_aggregate_load_fraction,
+};
 use super::hvac_values::{EfficiencyChannel, HvacEfficiency, HvacSystem, HvacSystemKind};
 use super::validation::ValidationError;
 use super::xml_helpers::{
     child_f64, child_f64_in_system, child_text, descendants_named, element_id, param_fuel,
+    parse_named_type,
 };
 use hares_physics::constants::{
     BOILER_AUXILIARY_HOURS_PER_YEAR, BTU_PER_HR_PER_W, CFM_TO_M3_S,
@@ -3523,6 +3528,33 @@ pub(super) fn conditioned_zone_id(
     Ok((idx as u16) + 1)
 }
 
+/// Read one axis's primary designation, rejecting repeated declarations rather
+/// than silently giving the first declaration precedence.
+fn primary_designation_idref(
+    hvac: &XmlNode,
+    element: &'static HpxmlElement,
+) -> std::result::Result<Option<String>, HpxmlError> {
+    let Some(plant) = hvac.child(&HVAC_PLANT) else {
+        return Ok(None);
+    };
+    let mut designations = plant
+        .children_named(&PRIMARY_SYSTEMS)
+        .flat_map(|primary_systems| primary_systems.children_named(element));
+    let idref = designations
+        .next()
+        .and_then(|node| node.attrs.get("idref").cloned());
+    if designations.next().is_some() {
+        return Err(HpxmlError::SchemaValidation(ValidationError::new(
+            element.name,
+            format!(
+                "multiple {} designations found; exactly one system must be designated as primary",
+                element.name
+            ),
+        )));
+    }
+    Ok(idref)
+}
+
 /// Check that the primary designation for heating/cooling is valid.
 ///
 /// When more than one system provides heating (or cooling), HPXML requires
@@ -3532,7 +3564,7 @@ pub(super) fn conditioned_zone_id(
 ///
 /// Returns a typed error when:
 /// - Zero primary designations found but multiple systems are present
-/// - The designated `idref` does not match any parsed `SystemIdentifier/@id`
+/// - The designated `idref` does not match exactly one parsed `SystemIdentifier/@id`
 fn check_primary_designation_invariant(
     mode: &str,
     parsed_ids: &[String],
@@ -3561,6 +3593,20 @@ fn check_primary_designation_invariant(
             ),
         )));
     };
+
+    let match_count = parsed_ids
+        .iter()
+        .filter(|parsed_id| parsed_id.as_str() == idref)
+        .count();
+    if match_count > 1 {
+        return Err(HpxmlError::SchemaValidation(ValidationError::new(
+            format!("Primary{system_label}System"),
+            format!(
+                "designated '{idref}' but {match_count} {mode} systems share that ID; \
+                 exactly one system must match the primary designation"
+            ),
+        )));
+    }
 
     let primary_roles: Vec<(usize, &mut EquipmentSpec)> = specs[start_idx..]
         .iter_mut()
@@ -3622,16 +3668,12 @@ pub(super) fn resolve_hvac(
         return Ok(());
     };
 
-    // Parse PrimarySystems designations. HPXML allows `<PrimaryHeatingSystem>` and
-    // `<PrimaryCoolingSystem>` children of `<HVACPlant>/<PrimarySystems>`, each with an
-    // `idref` attribute referencing a `SystemIdentifier/@id` on a HeatingSystem,
-    // CoolingSystem, or HeatPump element.
-    let primary_heating_idref = hvac
-        .path(&[&HVAC_PLANT, &PRIMARY_SYSTEMS, &PRIMARY_HEATING_SYSTEM])
-        .and_then(|n| n.attrs.get("idref").cloned());
-    let primary_cooling_idref = hvac
-        .path(&[&HVAC_PLANT, &PRIMARY_SYSTEMS, &PRIMARY_COOLING_SYSTEM])
-        .and_then(|n| n.attrs.get("idref").cloned());
+    // Parse PrimarySystems designations. HPXML allows one
+    // `<PrimaryHeatingSystem>` and one `<PrimaryCoolingSystem>` under
+    // `<HVACPlant>/<PrimarySystems>`, each with an `idref` attribute referencing
+    // a `SystemIdentifier/@id` on a HeatingSystem, CoolingSystem, or HeatPump.
+    let primary_heating_idref = primary_designation_idref(hvac, &PRIMARY_HEATING_SYSTEM)?;
+    let primary_cooling_idref = primary_designation_idref(hvac, &PRIMARY_COOLING_SYSTEM)?;
 
     let setpoint_params = parse_hvac_setpoint_params(details)?;
     let duct_params = compute_duct_dse_params(building, site)?;
@@ -3642,7 +3684,24 @@ pub(super) fn resolve_hvac(
 
     let starting_spec_count = specs.len();
 
-    for heating in super::hvac_values::system_nodes(details, HvacSystemKind::HeatingSystem) {
+    // The plant's systems in document order, collected once so the sequence
+    // ranks and the resolve loops read the same nodes.
+    let heating_nodes = super::hvac_values::system_nodes(details, HvacSystemKind::HeatingSystem);
+    let cooling_nodes = super::hvac_values::system_nodes(details, HvacSystemKind::CoolingSystem);
+    let heat_pump_nodes = super::hvac_values::system_nodes(details, HvacSystemKind::HeatPump);
+    let backup_heating_ids = heat_pump_backup_ids(&heat_pump_nodes);
+    let sequence_ranks = compute_hvac_sequence_ranks(
+        &heating_nodes,
+        &cooling_nodes,
+        &heat_pump_nodes,
+        &backup_heating_ids,
+    );
+
+    // The non-backup load fractions per axis, for the aggregate check below.
+    let mut heating_fractions: Vec<(String, f64)> = Vec::new();
+    let mut cooling_fractions: Vec<(String, f64)> = Vec::new();
+
+    for (heating_idx, heating) in heating_nodes.iter().enumerate() {
         let system = super::hvac_values::extract_system(heating, HvacSystemKind::HeatingSystem)?;
         let fuel = super::xml_helpers::parse_fuel(
             child_text(heating, &HEATING_SYSTEM_FUEL)
@@ -3659,6 +3718,15 @@ pub(super) fn resolve_hvac(
             });
         };
         let name = canonical_hvac_heating_name(&system_type, fuel)?;
+        // A separate heat-pump backup heating system serves the heat pump's
+        // backup, not the zone directly, so it does not count toward the
+        // zone's aggregate load fraction.
+        if !is_heat_pump_backup(heating, &backup_heating_ids) {
+            heating_fractions.push((
+                system.id.clone().unwrap_or_else(|| name.clone()),
+                system.fraction_heat_load_served.unwrap_or(1.0),
+            ));
+        }
         let mut params = Map::new();
         insert_capacity_param(&mut params, system.heating_capacity_w, "heating_capacity_w");
         insert_capacity_param(&mut params, system.cooling_capacity_w, "cooling_capacity_w");
@@ -3854,6 +3922,7 @@ pub(super) fn resolve_hvac(
         let mut spec = build_spec(name, fuel, params, defaults);
         spec.typed_config = typed_config;
         spec.system_id = element_id(heating);
+        spec.hvac_sequence_rank = Some(sequence_ranks.heating[heating_idx]);
         if let Some(ref id) = spec.system_id {
             heating_sys_ids.push(id.clone());
         }
@@ -3863,7 +3932,9 @@ pub(super) fn resolve_hvac(
     #[cfg(feature = "observe")]
     let heating_loop_end = specs.len();
 
-    for cooling in super::hvac_values::system_nodes(details, HvacSystemKind::CoolingSystem) {
+    let cooling_start = specs.len();
+
+    for (cooling_idx, cooling) in cooling_nodes.iter().enumerate() {
         let system = super::hvac_values::extract_system(cooling, HvacSystemKind::CoolingSystem)?;
         let fuel = super::xml_helpers::parse_fuel(
             child_text(cooling, &COOLING_SYSTEM_FUEL)
@@ -3894,6 +3965,10 @@ pub(super) fn resolve_hvac(
                 });
             }
         };
+        cooling_fractions.push((
+            system.id.clone().unwrap_or_else(|| name.clone()),
+            system.fraction_cool_load_served.unwrap_or(1.0),
+        ));
         let mut params = Map::new();
         insert_capacity_param(&mut params, system.cooling_capacity_w, "cooling_capacity_w");
         let is_ductless = matches!(name.as_str(), "MSHP Cooler" | "Room AC");
@@ -4038,12 +4113,14 @@ pub(super) fn resolve_hvac(
             cooling_sys_ids.push(id.clone());
         }
         spec.system_id = sys_id;
+        spec.hvac_sequence_rank = Some(sequence_ranks.cooling[cooling_idx]);
         specs.push(spec);
     }
 
-    let cooling_start = specs.len();
+    #[cfg(feature = "observe")]
+    let heat_pump_specs_start = specs.len();
 
-    for heat_pump in super::hvac_values::system_nodes(details, HvacSystemKind::HeatPump) {
+    for (heat_pump_idx, heat_pump) in heat_pump_nodes.iter().enumerate() {
         let system = super::hvac_values::extract_system(heat_pump, HvacSystemKind::HeatPump)?;
         let heat_pump_type = child_text(heat_pump, &HEAT_PUMP_TYPE)
             .ok_or_else(|| {
@@ -4223,6 +4300,15 @@ pub(super) fn resolve_hvac(
         if let Some(frac) = system.fraction_cool_load_served {
             params.insert("fraction_cooling_load_served".to_string(), json!(frac));
         }
+        let fraction_system_id = system.id.clone().unwrap_or_else(|| cooler_name.to_string());
+        heating_fractions.push((
+            fraction_system_id.clone(),
+            system.fraction_heat_load_served.unwrap_or(1.0),
+        ));
+        cooling_fractions.push((
+            fraction_system_id,
+            system.fraction_cool_load_served.unwrap_or(1.0),
+        ));
         if let Some(ext) = heat_pump.child(&EXTENSION) {
             let hp_id = element_id(heat_pump);
             if let Some(w_per_cfm) =
@@ -4313,6 +4399,7 @@ pub(super) fn resolve_hvac(
         heater_spec.typed_config = heater_typed;
         let hp_sys_id = element_id(heat_pump);
         heater_spec.system_id = hp_sys_id.clone();
+        heater_spec.hvac_sequence_rank = Some(sequence_ranks.heat_pump_heating[heat_pump_idx]);
         if let Some(ref id) = hp_sys_id {
             heating_sys_ids.push(id.clone());
         }
@@ -4325,21 +4412,30 @@ pub(super) fn resolve_hvac(
             defaults,
         );
         cooler_spec.typed_config = cooler_typed;
+        if let Some(ref id) = hp_sys_id {
+            cooling_sys_ids.push(id.clone());
+        }
         cooler_spec.system_id = hp_sys_id;
+        cooler_spec.hvac_sequence_rank = Some(sequence_ranks.heat_pump_cooling[heat_pump_idx]);
         specs.push(cooler_spec);
     }
 
-    // Heat pump coolers extend the cooling system set.
-    for spec in &specs[cooling_start..] {
-        if let Some(ref id) = spec.system_id {
-            // Heat-pump cooler names end with " Cooler" and the HP system_id was
-            // already pushed for the heater side; only add the cooler to
-            // cooling_sys_ids if the system_id is not already present.
-            let name_lower = spec.name.to_ascii_lowercase();
-            if name_lower.ends_with(" cooler") && !cooling_sys_ids.contains(id) {
-                cooling_sys_ids.push(id.clone());
-            }
-        }
+    // Aggregate load fractions per axis: a zone's non-backup systems may not
+    // serve more than 1.01 of the load on either axis.
+    if !heating_fractions.is_empty() || !cooling_fractions.is_empty() {
+        let zone_id = conditioned_zone_id(building, "HVAC")?;
+        validate_aggregate_load_fraction(
+            zone_id,
+            "heating",
+            "FractionHeatLoadServed",
+            &heating_fractions,
+        )?;
+        validate_aggregate_load_fraction(
+            zone_id,
+            "cooling",
+            "FractionCoolLoadServed",
+            &cooling_fractions,
+        )?;
     }
 
     // --- Invariant: primary heating system designation -----------------------
@@ -4368,12 +4464,13 @@ pub(super) fn resolve_hvac(
             column = "hvac_equipment_counts",
             total_hvac_specs = total_hvac,
             heating_equipment = heating_loop_end - starting_spec_count,
-            // cooling_start is the boundary between CoolingSystem and HeatPump specs:
-            // heating_loop_end..cooling_start → CoolingSystem, cooling_start..specs.len() → HeatPump
-            cooling_equipment = cooling_start - heating_loop_end,
+            // heat_pump_specs_start is the boundary between CoolingSystem and
+            // HeatPump specs: heating_loop_end..heat_pump_specs_start ->
+            // CoolingSystem, heat_pump_specs_start..specs.len() -> HeatPump
+            cooling_equipment = heat_pump_specs_start - heating_loop_end,
             // Each HeatPump element produces 2 specs (heater + cooler), so this
             // counts spec entries, not HPXML HeatPump elements.
-            heat_pumps = specs.len() - cooling_start,
+            heat_pumps = specs.len() - heat_pump_specs_start,
             "resolved {} total HVAC equipment specs from HPXML",
             total_hvac,
         );
@@ -4397,20 +4494,6 @@ pub(super) fn resolve_hvac(
     }
 
     Ok(())
-}
-
-fn parse_named_type(
-    node: &XmlNode,
-    element: &'static super::elements::HpxmlElement,
-) -> Option<String> {
-    let ty = node.child(element)?;
-    if !ty.text.trim().is_empty() {
-        return Some(ty.text.trim().to_string());
-    }
-    ty.children
-        .iter()
-        .find(|child| !child.name.is_empty())
-        .map(|child| child.name.clone())
 }
 
 fn canonical_hvac_heating_name(
@@ -15144,5 +15227,443 @@ mod tests {
             assert!(err.to_string().contains("fuel_type"), "{fuel}: {err}");
             assert!(err.to_string().contains(rejected), "{fuel}: {err}");
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // HPXML source-sequence ranks and aggregate load fractions
+    // -----------------------------------------------------------------------
+
+    /// A gas furnace element with an optional shared `HVACDistribution`.
+    fn gas_furnace_system_xml(id: &str, distribution: Option<&str>, fraction: &str) -> String {
+        let distribution = distribution
+            .map(|distribution| format!("<DistributionSystem idref=\"{distribution}\"/>"))
+            .unwrap_or_default();
+        format!(
+            r#"<HeatingSystem>
+                <SystemIdentifier id="{id}"/>
+                {distribution}
+                <HeatingSystemType><Furnace/></HeatingSystemType>
+                <HeatingSystemFuel>natural gas</HeatingSystemFuel>
+                <HeatingCapacity>40000</HeatingCapacity>
+                <AnnualHeatingEfficiency><Units>AFUE</Units><Value>0.80</Value></AnnualHeatingEfficiency>
+                <FractionHeatLoadServed>{fraction}</FractionHeatLoadServed>
+            </HeatingSystem>"#
+        )
+    }
+
+    /// A central air conditioner element with an optional shared
+    /// `HVACDistribution`.
+    fn central_ac_system_xml(id: &str, distribution: Option<&str>, fraction: &str) -> String {
+        let distribution = distribution
+            .map(|distribution| format!("<DistributionSystem idref=\"{distribution}\"/>"))
+            .unwrap_or_default();
+        format!(
+            r#"<CoolingSystem>
+                <SystemIdentifier id="{id}"/>
+                {distribution}
+                <CoolingSystemType>central air conditioner</CoolingSystemType>
+                <CoolingSystemFuel>electricity</CoolingSystemFuel>
+                <CoolingCapacity>36000</CoolingCapacity>
+                <AnnualCoolingEfficiency><Units>SEER2</Units><Value>15.0</Value></AnnualCoolingEfficiency>
+                <FractionCoolLoadServed>{fraction}</FractionCoolLoadServed>
+            </CoolingSystem>"#
+        )
+    }
+
+    /// A room air conditioner element.
+    fn room_ac_system_xml(id: &str, fraction: &str) -> String {
+        format!(
+            r#"<CoolingSystem>
+                <SystemIdentifier id="{id}"/>
+                <CoolingSystemType>room air conditioner</CoolingSystemType>
+                <CoolingSystemFuel>electricity</CoolingSystemFuel>
+                <CoolingCapacity>12000</CoolingCapacity>
+                <AnnualCoolingEfficiency><Units>CSPF</Units><Value>5.5</Value></AnnualCoolingEfficiency>
+                <FractionCoolLoadServed>{fraction}</FractionCoolLoadServed>
+            </CoolingSystem>"#
+        )
+    }
+
+    /// An air-to-air heat pump with an optional separate backup reference and
+    /// an equal served fraction on both axes.
+    fn air_to_air_heat_pump_xml(id: &str, backup_idref: Option<&str>, fraction: &str) -> String {
+        let backup = backup_idref.map_or_else(
+            || {
+                r#"<BackupType>integrated</BackupType>
+                <BackupHeatingCapacity>3412</BackupHeatingCapacity>
+                <BackupSystemFuel>electricity</BackupSystemFuel>
+                <BackupAnnualHeatingEfficiency><Units>AFUE</Units><Value>1.0</Value></BackupAnnualHeatingEfficiency>"#
+                    .to_string()
+            },
+            |backup| {
+                format!(
+                    r#"<BackupType>separate</BackupType>
+                <BackupSystem idref="{backup}"/>"#
+                )
+            },
+        );
+        format!(
+            r#"<HeatPump>
+                <SystemIdentifier id="{id}"/>
+                <HeatPumpType>air-to-air</HeatPumpType>
+                <HeatPumpFuel>electricity</HeatPumpFuel>
+                <HeatingCapacity>18000</HeatingCapacity>
+                <CoolingCapacity>18000</CoolingCapacity>
+                {backup}
+                <FractionHeatLoadServed>{fraction}</FractionHeatLoadServed>
+                <FractionCoolLoadServed>{fraction}</FractionCoolLoadServed>
+                <AnnualCoolingEfficiency><Units>SEER2</Units><Value>15.0</Value></AnnualCoolingEfficiency>
+                <AnnualHeatingEfficiency><Units>HSPF2</Units><Value>8.5</Value></AnnualHeatingEfficiency>
+            </HeatPump>"#
+        )
+    }
+
+    fn is_cooling_spec(spec: &EquipmentSpec) -> bool {
+        spec.name.ends_with(" Cooler")
+            || matches!(spec.name.as_str(), "Air Conditioner" | "Room AC")
+    }
+
+    fn axis_rank(specs: &[EquipmentSpec], id: &str, cooling: bool) -> u32 {
+        specs
+            .iter()
+            .find(|spec| spec.system_id.as_deref() == Some(id) && is_cooling_spec(spec) == cooling)
+            .and_then(|spec| spec.hvac_sequence_rank)
+            .unwrap_or_else(|| panic!("missing rank for {id} (cooling={cooling})"))
+    }
+
+    /// Resolve the HVAC systems of a checked-in OpenStudio-HPXML sample.
+    fn resolve_ochre_fixture(file: &str) -> Vec<EquipmentSpec> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/hpxml/ochre_samples")
+            .join(file);
+        let xml = std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("fixture {file} reads: {err}"));
+        let root = parse_xml_document(&xml).expect("fixture XML parses");
+        let details = root
+            .path(&[&BUILDING, &BUILDING_DETAILS])
+            .expect("fixture carries BuildingDetails")
+            .clone();
+        let mut building = empty_building(vec![conditioned_zone()]);
+        building.details_xml = details;
+        let mut specs = Vec::new();
+        resolve_hvac(
+            &building,
+            None,
+            &repo_defaults(),
+            &mut specs,
+            &mut Vec::new(),
+        )
+        .expect("fixture HVAC resolves");
+        specs
+    }
+
+    /// A standalone Central AC or Room AC named `<PrimaryCoolingSystem>` must
+    /// resolve and carry the cooling role, in either declaration order. The
+    /// primary check used to start at the heat-pump boundary, so it never saw
+    /// a standalone cooling system and failed the home closed.
+    #[test]
+    fn standalone_cooling_system_can_be_the_primary_cooling_system() {
+        for (first, second) in [
+            (
+                central_ac_system_xml("cs1", None, "0.6"),
+                room_ac_system_xml("cs2", "0.4"),
+            ),
+            (
+                room_ac_system_xml("cs1", "0.6"),
+                central_ac_system_xml("cs2", None, "0.4"),
+            ),
+        ] {
+            let systems = format!(
+                r#"<HVAC><HVACPlant>
+                    <PrimarySystems><PrimaryCoolingSystem idref="cs1"/></PrimarySystems>
+                    {first}{second}
+                </HVACPlant></HVAC>"#
+            );
+            let specs = resolve_systems(&systems).expect("a standalone cooling primary resolves");
+            let primary = specs
+                .iter()
+                .find(|spec| spec.system_id.as_deref() == Some("cs1"))
+                .expect("the primary cooling spec");
+            assert_eq!(
+                primary.primary_role.as_deref(),
+                Some("cooling"),
+                "the standalone system named primary must carry the cooling role"
+            );
+            let secondary = specs
+                .iter()
+                .find(|spec| spec.system_id.as_deref() == Some("cs2"))
+                .expect("the secondary cooling spec");
+            assert_eq!(
+                secondary.primary_role, None,
+                "the non-designated system must not carry a primary role"
+            );
+        }
+    }
+
+    /// A multi-cooling home still fails closed when its primary cooling
+    /// designation is absent, names no parsed system, or is ambiguous.
+    #[test]
+    fn multi_cooling_primary_designation_fails_closed_when_invalid_or_ambiguous() {
+        let cases = [
+            (
+                "a dangling primary idref must fail",
+                format!(
+                    r#"<HVAC><HVACPlant>
+                        <PrimarySystems><PrimaryCoolingSystem idref="missing"/></PrimarySystems>
+                        {}{}
+                    </HVACPlant></HVAC>"#,
+                    central_ac_system_xml("cs1", None, "0.5"),
+                    room_ac_system_xml("cs2", "0.5"),
+                ),
+            ),
+            (
+                "a missing designation must fail",
+                format!(
+                    "<HVAC><HVACPlant>{}{}</HVACPlant></HVAC>",
+                    central_ac_system_xml("cs1", None, "0.5"),
+                    room_ac_system_xml("cs2", "0.5"),
+                ),
+            ),
+            (
+                "a primary idref matching two cooling systems must fail",
+                format!(
+                    r#"<HVAC><HVACPlant>
+                        <PrimarySystems><PrimaryCoolingSystem idref="shared"/></PrimarySystems>
+                        {}{}
+                    </HVACPlant></HVAC>"#,
+                    central_ac_system_xml("shared", None, "0.5"),
+                    room_ac_system_xml("shared", "0.5"),
+                ),
+            ),
+            (
+                "a primary idref shared by standalone and heat-pump cooling must fail",
+                format!(
+                    r#"<HVAC><HVACPlant>
+                        <PrimarySystems><PrimaryCoolingSystem idref="shared"/></PrimarySystems>
+                        {}{}
+                    </HVACPlant></HVAC>"#,
+                    central_ac_system_xml("shared", None, "0.5"),
+                    air_to_air_heat_pump_xml("shared", None, "0.5"),
+                ),
+            ),
+            (
+                "conflicting primary cooling designations must fail",
+                format!(
+                    r#"<HVAC><HVACPlant>
+                        <PrimarySystems>
+                            <PrimaryCoolingSystem idref="cs1"/>
+                            <PrimaryCoolingSystem idref="cs2"/>
+                        </PrimarySystems>
+                        {}{}
+                    </HVACPlant></HVAC>"#,
+                    central_ac_system_xml("cs1", None, "0.5"),
+                    room_ac_system_xml("cs2", "0.5"),
+                ),
+            ),
+        ];
+        for (case, systems) in cases {
+            let err = resolve_systems(&systems).expect_err(case);
+            assert!(
+                matches!(err, HpxmlError::SchemaValidation(_)),
+                "{case}: expected a schema validation error, got {err:?}"
+            );
+        }
+    }
+
+    /// The attached central furnace shares its distribution with the central
+    /// AC and precedes the unpaired heating systems, standalone cooling
+    /// systems precede the heat-pump coolers, and heat pumps keep document
+    /// order (all three declare no separate backup).
+    #[test]
+    fn base_hvac_multiple_sequence_ranks_match_openstudio_hpxml_order() {
+        let specs = resolve_ochre_fixture("base-hvac-multiple.xml");
+        assert_eq!(axis_rank(&specs, "HeatingSystem2", false), 0);
+        assert_eq!(axis_rank(&specs, "HeatingSystem1", false), 1);
+        assert_eq!(axis_rank(&specs, "HeatingSystem7", false), 6);
+        assert_eq!(axis_rank(&specs, "HeatPump1", false), 7);
+        assert_eq!(axis_rank(&specs, "HeatPump2", false), 8);
+        assert_eq!(axis_rank(&specs, "HeatPump3", false), 9);
+        assert_eq!(axis_rank(&specs, "CoolingSystem1", true), 0);
+        assert_eq!(axis_rank(&specs, "CoolingSystem2", true), 1);
+        assert_eq!(axis_rank(&specs, "CoolingSystem3", true), 2);
+        assert_eq!(axis_rank(&specs, "HeatPump1", true), 3);
+        assert_eq!(axis_rank(&specs, "HeatPump2", true), 4);
+        assert_eq!(axis_rank(&specs, "HeatPump3", true), 5);
+    }
+
+    /// Heat pumps sort by `BackupSystem/@idref` lexicographically with the
+    /// absent reference first, so reversed declaration order does not decide
+    /// the ranks and the primary designation does not either.
+    #[test]
+    fn heat_pump_ranks_follow_backup_system_idref_lexicographically() {
+        let systems = format!(
+            r#"<HVAC><HVACPlant>
+                <PrimarySystems>
+                    <PrimaryHeatingSystem idref="hp_zzz"/>
+                    <PrimaryCoolingSystem idref="hp_zzz"/>
+                </PrimarySystems>
+                {}{}{}
+            </HVACPlant></HVAC>"#,
+            air_to_air_heat_pump_xml("hp_absent", None, "0.4"),
+            air_to_air_heat_pump_xml("hp_zzz", Some("zzz"), "0.35"),
+            air_to_air_heat_pump_xml("hp_aaa", Some("aaa"), "0.25"),
+        );
+        let specs = resolve_systems(&systems).expect("backup-bearing heat pumps resolve");
+        for cooling in [false, true] {
+            assert_eq!(axis_rank(&specs, "hp_absent", cooling), 0);
+            assert_eq!(axis_rank(&specs, "hp_aaa", cooling), 1);
+            assert_eq!(axis_rank(&specs, "hp_zzz", cooling), 2);
+        }
+    }
+
+    /// A per-axis aggregate above 1.01 fails closed, naming the zone, axis,
+    /// sum, and participating systems.
+    #[test]
+    fn aggregate_heating_fractions_above_the_maximum_fail_closed() {
+        let systems = format!(
+            r#"<HVAC><HVACPlant>
+                <PrimarySystems><PrimaryHeatingSystem idref="hs2"/></PrimarySystems>
+                {}{}
+            </HVACPlant></HVAC>"#,
+            gas_furnace_system_xml("hs1", None, "0.6"),
+            gas_furnace_system_xml("hs2", None, "0.5"),
+        );
+        let err = resolve_systems(&systems).expect_err("a 1.1 heating aggregate must fail");
+        let HpxmlError::SchemaValidation(validation) = err else {
+            panic!("expected a schema validation error, got {err:?}");
+        };
+        let message = validation.to_string();
+        assert!(message.contains("zone 1"), "{message}");
+        assert!(message.contains("heating"), "{message}");
+        assert!(message.contains("1.1"), "{message}");
+        assert!(
+            message.contains("hs1") && message.contains("hs2"),
+            "{message}"
+        );
+        assert!(message.contains("FractionHeatLoadServed"), "{message}");
+    }
+
+    /// The comparison itself must reject a genuine exceedance even when it is
+    /// close enough to the maximum to be vulnerable to floating-point slack.
+    #[test]
+    fn aggregate_fraction_just_above_the_maximum_fails_closed() {
+        let systems = format!(
+            r#"<HVAC><HVACPlant>
+                <PrimarySystems><PrimaryHeatingSystem idref="hs2"/></PrimarySystems>
+                {}{}
+            </HVACPlant></HVAC>"#,
+            gas_furnace_system_xml("hs1", None, "0.6"),
+            gas_furnace_system_xml("hs2", None, "0.4100000005"),
+        );
+        let err = resolve_systems(&systems)
+            .expect_err("an aggregate above 1.01 must fail without extra comparison slack");
+        let HpxmlError::SchemaValidation(validation) = err else {
+            panic!("expected a schema validation error, got {err:?}");
+        };
+        let message = validation.to_string();
+        assert!(message.contains("1.0100000005"), "{message}");
+    }
+
+    /// The cooling axis enforces the same aggregate limit and identifies all
+    /// participating standalone cooling systems.
+    #[test]
+    fn aggregate_cooling_fractions_above_the_maximum_fail_closed() {
+        let systems = format!(
+            r#"<HVAC><HVACPlant>
+                <PrimarySystems><PrimaryCoolingSystem idref="cs2"/></PrimarySystems>
+                {}{}
+            </HVACPlant></HVAC>"#,
+            central_ac_system_xml("cs1", None, "0.6"),
+            room_ac_system_xml("cs2", "0.5"),
+        );
+        let err = resolve_systems(&systems).expect_err("a 1.1 cooling aggregate must fail");
+        let HpxmlError::SchemaValidation(validation) = err else {
+            panic!("expected a schema validation error, got {err:?}");
+        };
+        let message = validation.to_string();
+        assert!(message.contains("zone 1"), "{message}");
+        assert!(message.contains("cooling"), "{message}");
+        assert!(message.contains("1.1"), "{message}");
+        assert!(
+            message.contains("cs1") && message.contains("cs2"),
+            "{message}"
+        );
+        assert!(message.contains("FractionCoolLoadServed"), "{message}");
+    }
+
+    /// A separate heat-pump backup ranks last but does not add its served
+    /// fraction to the zone's non-backup heating aggregate.
+    #[test]
+    fn separate_heat_pump_backup_is_excluded_from_the_heating_aggregate() {
+        let heat_pump = air_to_air_heat_pump_xml("hp1", Some("backup1"), "1.0");
+        let systems = format!(
+            r#"<HVAC><HVACPlant>
+                <PrimarySystems><PrimaryHeatingSystem idref="hp1"/></PrimarySystems>
+                {}{}
+            </HVACPlant></HVAC>"#,
+            gas_furnace_system_xml("backup1", None, "1.0"),
+            heat_pump,
+        );
+        let specs = resolve_systems(&systems)
+            .expect("a full-fraction heat pump and its separate backup resolve");
+        assert_eq!(axis_rank(&specs, "hp1", false), 0);
+        assert_eq!(axis_rank(&specs, "backup1", false), 1);
+        assert_eq!(
+            specs
+                .iter()
+                .find(|spec| spec.system_id.as_deref() == Some("backup1"))
+                .and_then(|spec| spec.primary_role.as_deref()),
+            None
+        );
+    }
+
+    /// An aggregate of exactly 1.01 is rounding tolerance and is accepted
+    /// without clamping any fraction (`base-hvac-furnace-x3-dse.xml`).
+    #[test]
+    fn aggregate_fraction_of_exactly_the_maximum_is_accepted_without_clamping() {
+        let systems = format!(
+            r#"<HVAC><HVACPlant>
+                <PrimarySystems><PrimaryHeatingSystem idref="hs3"/></PrimarySystems>
+                {}{}{}
+            </HVACPlant></HVAC>"#,
+            gas_furnace_system_xml("hs1", None, "0.33"),
+            gas_furnace_system_xml("hs2", None, "0.33"),
+            gas_furnace_system_xml("hs3", None, "0.35"),
+        );
+        let specs = resolve_systems(&systems).expect("a 1.01 heating aggregate is accepted");
+        for (id, expected) in [("hs1", 0.33), ("hs2", 0.33), ("hs3", 0.35)] {
+            let fraction = specs
+                .iter()
+                .find(|spec| spec.system_id.as_deref() == Some(id))
+                .and_then(|spec| spec.parameters.get("fraction_load_served"))
+                .and_then(Value::as_f64)
+                .unwrap_or_else(|| panic!("missing fraction for {id}"));
+            assert!(
+                (fraction - expected).abs() < 1e-12,
+                "{id}: the accepted aggregate must not clamp its fraction, got {fraction}"
+            );
+        }
+    }
+
+    /// The multi-system sample accepts a 1.0 heating and 0.9999 cooling
+    /// aggregate and leaves the cooling fractions unclamped, preserving the
+    /// `0.0001` residual the sequential allocation later models.
+    #[test]
+    fn base_hvac_multiple_aggregate_is_accepted_and_unclamped() {
+        let specs = resolve_ochre_fixture("base-hvac-multiple.xml");
+        let cooling_sum: f64 = specs
+            .iter()
+            .filter(|spec| is_cooling_spec(spec))
+            .filter_map(|spec| {
+                spec.parameters
+                    .get("fraction_cooling_load_served")
+                    .or_else(|| spec.parameters.get("fraction_load_served"))
+                    .and_then(Value::as_f64)
+            })
+            .sum();
+        assert!(
+            (cooling_sum - 0.9999).abs() < 1e-9,
+            "the fixture's cooling aggregate must stay 0.9999, got {cooling_sum}"
+        );
     }
 }
