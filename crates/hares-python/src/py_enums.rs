@@ -15,14 +15,16 @@ use hares_types::{
     BatteryChemistry as RustBatteryChemistry, BmsAction as RustBmsAction, BmsMode as RustBmsMode,
     BmsScheduleWindow as RustBmsScheduleWindow, BmsTimeWindow as RustBmsTimeWindow,
     ChargingLevel as RustChargingLevel, ChargingStrategy as RustChargingStrategy,
-    ControlCapabilities as RustControlCapabilities, DayFilter,
-    DepartureConstraint as RustDepartureConstraint, DutyCycleComponent as RustDutyCycleComponent,
-    EndUse as RustEndUse, EvConnectionState as RustEvConnectionState,
-    EvDriverMode as RustEvDriverMode, ExecutionStage as RustExecutionStage,
-    FluidType as RustFluidType, FuelType as RustFuelType, GridExportRule as RustGridExportRule,
+    ControlCapabilities as RustControlCapabilities, CoreCapabilities as RustCoreCapabilities,
+    DayFilter, DepartureConstraint as RustDepartureConstraint,
+    DutyCycleComponent as RustDutyCycleComponent, EndUse as RustEndUse,
+    EvConnectionState as RustEvConnectionState, EvDriverMode as RustEvDriverMode,
+    ExecutionStage as RustExecutionStage, FluidType as RustFluidType, FuelType as RustFuelType,
+    GridExportRule as RustGridExportRule, HeatTransferDirection as RustHeatTransferDirection,
     IdealCapacityMode as RustIdealCapacityMode, InverterPriority as RustInverterPriority,
     IslandTransfer as RustIslandTransfer, PlugInPolicy as RustPlugInPolicy,
-    StormWatchTrigger as RustStormWatchTrigger, VehicleType as RustVehicleType,
+    PortType as RustPortType, StormWatchTrigger as RustStormWatchTrigger,
+    ThermalCategory as RustThermalCategory, VehicleType as RustVehicleType,
 };
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -1227,6 +1229,344 @@ impl From<RustControlCapabilities> for PyControlCapabilities {
 impl From<PyControlCapabilities> for RustControlCapabilities {
     fn from(caps: PyControlCapabilities) -> Self {
         caps.inner
+    }
+}
+
+#[pyclass(name = "CoreCapabilities", eq, hash, frozen, from_py_object)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PyCoreCapabilities {
+    inner: RustCoreCapabilities,
+}
+
+impl PyCoreCapabilities {
+    pub(crate) fn new(inner: RustCoreCapabilities) -> Self {
+        Self { inner }
+    }
+}
+
+#[pymethods]
+impl PyCoreCapabilities {
+    #[classattr]
+    const ELECTRIC: Self = Self {
+        inner: RustCoreCapabilities::ELECTRIC,
+    };
+
+    #[classattr]
+    const REACTIVE: Self = Self {
+        inner: RustCoreCapabilities::REACTIVE,
+    };
+
+    #[classattr]
+    const FUEL: Self = Self {
+        inner: RustCoreCapabilities::FUEL,
+    };
+
+    #[classattr]
+    const HAS_SOC: Self = Self {
+        inner: RustCoreCapabilities::HAS_SOC,
+    };
+
+    #[classattr]
+    const HAS_MODE: Self = Self {
+        inner: RustCoreCapabilities::HAS_MODE,
+    };
+
+    #[classattr]
+    const THERMAL: Self = Self {
+        inner: RustCoreCapabilities::THERMAL,
+    };
+
+    #[classattr]
+    const HAS_SPEED: Self = Self {
+        inner: RustCoreCapabilities::HAS_SPEED,
+    };
+
+    #[classattr]
+    const HAS_SETPOINT: Self = Self {
+        inner: RustCoreCapabilities::HAS_SETPOINT,
+    };
+
+    #[classattr]
+    const HAS_COP: Self = Self {
+        inner: RustCoreCapabilities::HAS_COP,
+    };
+
+    /// The empty capability set: equipment that declares no `CoreOutput`
+    /// field publishes a defaulted output.
+    #[staticmethod]
+    fn none() -> Self {
+        Self {
+            inner: RustCoreCapabilities::empty(),
+        }
+    }
+
+    #[staticmethod]
+    fn from_list(_py: Python<'_>, names: &Bound<'_, PyList>) -> PyResult<Self> {
+        let mut caps = RustCoreCapabilities::empty();
+        for item in names.iter() {
+            let name: String = item.extract()?;
+            match name.to_uppercase().as_str() {
+                "ELECTRIC" => caps |= RustCoreCapabilities::ELECTRIC,
+                "REACTIVE" => caps |= RustCoreCapabilities::REACTIVE,
+                "FUEL" => caps |= RustCoreCapabilities::FUEL,
+                "HAS_SOC" => caps |= RustCoreCapabilities::HAS_SOC,
+                "HAS_MODE" => caps |= RustCoreCapabilities::HAS_MODE,
+                "THERMAL" => caps |= RustCoreCapabilities::THERMAL,
+                "HAS_SPEED" => caps |= RustCoreCapabilities::HAS_SPEED,
+                "HAS_SETPOINT" => caps |= RustCoreCapabilities::HAS_SETPOINT,
+                "HAS_COP" => caps |= RustCoreCapabilities::HAS_COP,
+                _ => {
+                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                        "invalid CoreCapabilities flag: {name}"
+                    )));
+                }
+            }
+        }
+        Ok(Self { inner: caps })
+    }
+
+    fn __or__(&self, other: &Bound<'_, PyAny>) -> PyResult<Self> {
+        if let Ok(other_caps) = other.extract::<PyCoreCapabilities>() {
+            Ok(Self {
+                inner: self.inner | other_caps.inner,
+            })
+        } else {
+            Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(
+                "expected CoreCapabilities",
+            ))
+        }
+    }
+
+    fn __contains__(&self, other: &Bound<'_, PyAny>) -> PyResult<bool> {
+        if let Ok(other_caps) = other.extract::<PyCoreCapabilities>() {
+            Ok(self.inner.contains(other_caps.inner))
+        } else {
+            Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(
+                "expected CoreCapabilities",
+            ))
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        let mut flags = Vec::new();
+        for (flag, name) in [
+            (RustCoreCapabilities::ELECTRIC, "ELECTRIC"),
+            (RustCoreCapabilities::REACTIVE, "REACTIVE"),
+            (RustCoreCapabilities::FUEL, "FUEL"),
+            (RustCoreCapabilities::HAS_SOC, "HAS_SOC"),
+            (RustCoreCapabilities::HAS_MODE, "HAS_MODE"),
+            (RustCoreCapabilities::THERMAL, "THERMAL"),
+            (RustCoreCapabilities::HAS_SPEED, "HAS_SPEED"),
+            (RustCoreCapabilities::HAS_SETPOINT, "HAS_SETPOINT"),
+            (RustCoreCapabilities::HAS_COP, "HAS_COP"),
+        ] {
+            if self.inner.contains(flag) {
+                flags.push(name);
+            }
+        }
+        if flags.is_empty() {
+            "CoreCapabilities(0)".to_string()
+        } else {
+            format!("CoreCapabilities({})", flags.join(" | "))
+        }
+    }
+
+    fn __str__(&self) -> String {
+        self.__repr__()
+    }
+}
+
+impl From<RustCoreCapabilities> for PyCoreCapabilities {
+    fn from(caps: RustCoreCapabilities) -> Self {
+        Self::new(caps)
+    }
+}
+
+impl From<PyCoreCapabilities> for RustCoreCapabilities {
+    fn from(caps: PyCoreCapabilities) -> Self {
+        caps.inner
+    }
+}
+
+#[pyclass(name = "PortType", from_py_object)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PyPortType {
+    Thermal,
+    Electrical,
+    Fuel,
+    Fluid,
+    Custom,
+    Humidity,
+}
+
+#[pymethods]
+impl PyPortType {
+    #[staticmethod]
+    fn from_str(name: &str) -> PyResult<Self> {
+        match name.to_lowercase().as_str() {
+            "thermal" => Ok(PyPortType::Thermal),
+            "electrical" => Ok(PyPortType::Electrical),
+            "fuel" => Ok(PyPortType::Fuel),
+            "fluid" => Ok(PyPortType::Fluid),
+            "custom" => Ok(PyPortType::Custom),
+            "humidity" => Ok(PyPortType::Humidity),
+            _ => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                "invalid PortType variant: {name}"
+            ))),
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        format!("PortType.{:?}", self)
+    }
+
+    fn __str__(&self) -> String {
+        match self {
+            PyPortType::Thermal => "Thermal".to_string(),
+            PyPortType::Electrical => "Electrical".to_string(),
+            PyPortType::Fuel => "Fuel".to_string(),
+            PyPortType::Fluid => "Fluid".to_string(),
+            PyPortType::Custom => "Custom".to_string(),
+            PyPortType::Humidity => "Humidity".to_string(),
+        }
+    }
+}
+
+impl From<RustPortType> for PyPortType {
+    fn from(port_type: RustPortType) -> Self {
+        match port_type {
+            RustPortType::Thermal => PyPortType::Thermal,
+            RustPortType::Electrical => PyPortType::Electrical,
+            RustPortType::Fuel => PyPortType::Fuel,
+            RustPortType::Fluid => PyPortType::Fluid,
+            RustPortType::Custom => PyPortType::Custom,
+            RustPortType::Humidity => PyPortType::Humidity,
+        }
+    }
+}
+
+/// Whether a fluid port's equipment injects heat into the loop (a source)
+/// or extracts it (a sink). The Python mirror of
+/// `hares_types::HeatTransferDirection`.
+#[pyclass(name = "PortDirection", from_py_object)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PyPortDirection {
+    Source,
+    Sink,
+}
+
+#[pymethods]
+impl PyPortDirection {
+    #[staticmethod]
+    fn from_str(name: &str) -> PyResult<Self> {
+        match name.to_lowercase().as_str() {
+            "source" => Ok(PyPortDirection::Source),
+            "sink" => Ok(PyPortDirection::Sink),
+            _ => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                "invalid PortDirection variant: {name}"
+            ))),
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        format!("PortDirection.{:?}", self)
+    }
+
+    fn __str__(&self) -> String {
+        match self {
+            PyPortDirection::Source => "Source".to_string(),
+            PyPortDirection::Sink => "Sink".to_string(),
+        }
+    }
+}
+
+impl From<RustHeatTransferDirection> for PyPortDirection {
+    fn from(direction: RustHeatTransferDirection) -> Self {
+        match direction {
+            RustHeatTransferDirection::Source => PyPortDirection::Source,
+            RustHeatTransferDirection::Sink => PyPortDirection::Sink,
+        }
+    }
+}
+
+impl From<PyPortDirection> for RustHeatTransferDirection {
+    fn from(direction: PyPortDirection) -> Self {
+        match direction {
+            PyPortDirection::Source => RustHeatTransferDirection::Source,
+            PyPortDirection::Sink => RustHeatTransferDirection::Sink,
+        }
+    }
+}
+
+#[pyclass(name = "ThermalCategory", from_py_object)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PyThermalCategory {
+    HvacHeating,
+    HvacCooling,
+    InternalGain,
+    JacketLoss,
+    DuctLoss,
+    HvacDehumidification,
+}
+
+#[pymethods]
+impl PyThermalCategory {
+    #[staticmethod]
+    fn from_str(name: &str) -> PyResult<Self> {
+        match name.to_lowercase().as_str() {
+            "hvacheating" | "hvac_heating" => Ok(PyThermalCategory::HvacHeating),
+            "hvaccooling" | "hvac_cooling" => Ok(PyThermalCategory::HvacCooling),
+            "internalgain" | "internal_gain" => Ok(PyThermalCategory::InternalGain),
+            "jacketloss" | "jacket_loss" => Ok(PyThermalCategory::JacketLoss),
+            "ductloss" | "duct_loss" => Ok(PyThermalCategory::DuctLoss),
+            "hvacdehumidification" | "hvac_dehumidification" => {
+                Ok(PyThermalCategory::HvacDehumidification)
+            }
+            _ => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                "invalid ThermalCategory variant: {name}"
+            ))),
+        }
+    }
+
+    fn __repr__(&self) -> String {
+        format!("ThermalCategory.{:?}", self)
+    }
+
+    fn __str__(&self) -> String {
+        match self {
+            PyThermalCategory::HvacHeating => "HvacHeating".to_string(),
+            PyThermalCategory::HvacCooling => "HvacCooling".to_string(),
+            PyThermalCategory::InternalGain => "InternalGain".to_string(),
+            PyThermalCategory::JacketLoss => "JacketLoss".to_string(),
+            PyThermalCategory::DuctLoss => "DuctLoss".to_string(),
+            PyThermalCategory::HvacDehumidification => "HvacDehumidification".to_string(),
+        }
+    }
+}
+
+impl From<RustThermalCategory> for PyThermalCategory {
+    fn from(category: RustThermalCategory) -> Self {
+        match category {
+            RustThermalCategory::HvacHeating => PyThermalCategory::HvacHeating,
+            RustThermalCategory::HvacCooling => PyThermalCategory::HvacCooling,
+            RustThermalCategory::InternalGain => PyThermalCategory::InternalGain,
+            RustThermalCategory::JacketLoss => PyThermalCategory::JacketLoss,
+            RustThermalCategory::DuctLoss => PyThermalCategory::DuctLoss,
+            RustThermalCategory::HvacDehumidification => PyThermalCategory::HvacDehumidification,
+        }
+    }
+}
+
+impl From<PyThermalCategory> for RustThermalCategory {
+    fn from(category: PyThermalCategory) -> Self {
+        match category {
+            PyThermalCategory::HvacHeating => RustThermalCategory::HvacHeating,
+            PyThermalCategory::HvacCooling => RustThermalCategory::HvacCooling,
+            PyThermalCategory::InternalGain => RustThermalCategory::InternalGain,
+            PyThermalCategory::JacketLoss => RustThermalCategory::JacketLoss,
+            PyThermalCategory::DuctLoss => RustThermalCategory::DuctLoss,
+            PyThermalCategory::HvacDehumidification => RustThermalCategory::HvacDehumidification,
+        }
     }
 }
 

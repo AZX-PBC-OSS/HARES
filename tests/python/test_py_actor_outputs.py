@@ -287,6 +287,40 @@ def test_python_actor_quantity_declares_across_homes():
     assert (df[LEVEL_COLUMN] == 3.0).all()
 
 
+def test_output_variable_getters_preserve_the_declaration():
+    from hares import OutputVariable
+
+    defaulted = OutputVariable("probe_power_w", "W", "power")
+    assert defaulted.name == "probe_power_w"
+    assert defaulted.unit == "W"
+    assert defaulted.kind == "power"
+    assert defaulted.aggregation is None
+    assert defaulted.across_homes is None
+    assert defaulted.sampling == "interval_mean"
+    assert defaulted.nullable is False
+    assert defaulted.labels is None
+    assert defaulted.description == ""
+
+    quantity = OutputVariable(
+        "probe_level",
+        "count",
+        "quantity",
+        aggregation="last",
+        across_homes="mean",
+        sampling="instant_at_end",
+        nullable=True,
+        description="a running total",
+    )
+    assert quantity.aggregation == "last"
+    assert quantity.across_homes == "mean"
+    assert quantity.sampling == "instant_at_end"
+    assert quantity.nullable is True
+    assert quantity.description == "a running total"
+
+    enum = OutputVariable("probe_mode", "code", "enum", labels=["off", "on"])
+    assert enum.labels == ["off", "on"]
+
+
 def test_python_actor_enum_without_labels_is_an_error():
     from hares import OutputVariable
 

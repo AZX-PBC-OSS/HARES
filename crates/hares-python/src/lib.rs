@@ -16,6 +16,7 @@ mod conversions;
 mod py_action_plan;
 mod py_actor;
 mod py_blueprint;
+mod py_bridge;
 mod py_calibration;
 mod py_callback;
 mod py_catalogue;
@@ -29,6 +30,7 @@ mod py_gym;
 mod py_hvac;
 mod py_inputs;
 mod py_metrics;
+mod py_output_decl;
 mod py_pv_sizing;
 mod py_report;
 mod py_result;
@@ -67,15 +69,16 @@ use py_control::PyControlSignal;
 use py_dwelling::{PyDwelling, PyTimestepsIter};
 use py_enums::{
     PyBatteryChemistry, PyBatteryProductId, PyBmsAction, PyBmsMode, PyBmsScheduleWindow,
-    PyChargingLevel, PyChargingStrategy, PyControlCapabilities, PyDepartureConstraint,
-    PyDutyCycleComponent, PyEndUse, PyEvArchetypeId, PyEvConnectionState, PyEvDriverMode,
-    PyExecutionStage, PyExtrapolationStrategy, PyFluidType, PyFuelType, PyGridExportRule,
-    PyIdealCapacityMode, PyInverterPriority, PyIslandTransfer, PyLutType, PyPlugInPolicy,
-    PyResStockVersion, PySimStatus, PyStormWatchTrigger, PyVehicleId, PyVehicleType,
+    PyChargingLevel, PyChargingStrategy, PyControlCapabilities, PyCoreCapabilities,
+    PyDepartureConstraint, PyDutyCycleComponent, PyEndUse, PyEvArchetypeId, PyEvConnectionState,
+    PyEvDriverMode, PyExecutionStage, PyExtrapolationStrategy, PyFluidType, PyFuelType,
+    PyGridExportRule, PyIdealCapacityMode, PyInverterPriority, PyIslandTransfer, PyLutType,
+    PyPlugInPolicy, PyPortDirection, PyPortType, PyResStockVersion, PySimStatus,
+    PyStormWatchTrigger, PyThermalCategory, PyVehicleId, PyVehicleType,
 };
 use py_equipment::{
-    PyBattery, PyCoreOutput, PyEquipment, PyEquipmentDescriptor, PyEv, PyProtocolBridge, PyPv,
-    PyPvSoilingConfig, PyTelemetryField,
+    PyBattery, PyCoreOutput, PyEquipment, PyEquipmentDescriptor, PyEv, PyPortDeclaration,
+    PyProtocolBridge, PyPv, PyPvSoilingConfig, PyTelemetryField,
 };
 use py_fleet::{PyAlignment, PyCoverage, PyFleet, PyFleetReport, PyFleetResult, PySteppableFleet};
 use py_metrics::{
@@ -147,6 +150,11 @@ fn _hares(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyProtocolBridge>()?;
     m.add_class::<PyTelemetryField>()?;
     m.add_class::<PyEquipmentDescriptor>()?;
+    m.add_class::<PyPortDeclaration>()?;
+    m.add_class::<PyPortType>()?;
+    m.add_class::<PyPortDirection>()?;
+    m.add_class::<PyThermalCategory>()?;
+    m.add_class::<PyCoreCapabilities>()?;
     m.add_class::<PyFleet>()?;
     m.add_class::<PySteppableFleet>()?;
     m.add_class::<PyFleetReport>()?;

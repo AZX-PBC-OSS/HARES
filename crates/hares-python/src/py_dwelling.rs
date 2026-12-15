@@ -1344,7 +1344,7 @@ impl PyDwelling {
     /// The run's live health totals: readable at any step, needing no
     /// report.
     pub fn health(&self) -> PyResult<PyRunHealth> {
-        if crate::py_callback::delivery_in_progress() {
+        if crate::py_bridge::reentry_in_progress() {
             return Err(reentry_refusal());
         }
         let dwelling = self.acquire()?;
@@ -1558,7 +1558,7 @@ impl PyDwelling {
     }
 
     pub fn telemetry(&self) -> PyResult<PyTelemetry> {
-        if crate::py_callback::delivery_in_progress() {
+        if crate::py_bridge::reentry_in_progress() {
             return Err(reentry_refusal());
         }
         let fatal = self.poisoned.load(Ordering::Acquire);
@@ -2905,7 +2905,7 @@ impl PyDwelling {
     /// Acquire the dwelling mutex after checking the poisoned flag.
     /// Returns `FatalDwellingError` if the dwelling is in a fatal error state.
     pub(crate) fn acquire(&self) -> PyResult<MutexGuard<'_, Dwelling>> {
-        if crate::py_callback::delivery_in_progress() {
+        if crate::py_bridge::reentry_in_progress() {
             return Err(reentry_refusal());
         }
         if self.poisoned.load(Ordering::Acquire) {
@@ -2927,9 +2927,9 @@ impl PyDwelling {
     /// fatal errors carry `fatal: true` as data, so callers distinguish permanent from
     /// transient failures without reading message content.
     pub(crate) fn acquire_string(&self) -> Result<MutexGuard<'_, Dwelling>, StepFailure> {
-        if crate::py_callback::delivery_in_progress() {
+        if crate::py_bridge::reentry_in_progress() {
             return Err(StepFailure {
-                msg: crate::py_callback::REENTRY_MESSAGE.to_string(),
+                msg: crate::py_bridge::REENTRY_MESSAGE.to_string(),
                 fatal: false,
             });
         }
@@ -2961,7 +2961,7 @@ impl PyDwelling {
     /// GIL-free variant that preserves [`HaresError`] for proper Python exception mapping
     /// via [`to_py_err`].
     fn acquire_hares(&self) -> Result<MutexGuard<'_, Dwelling>, HaresError> {
-        if crate::py_callback::delivery_in_progress() {
+        if crate::py_bridge::reentry_in_progress() {
             return Err(reentry_hares_error());
         }
         if self.poisoned.load(Ordering::Acquire) {
@@ -3214,7 +3214,7 @@ impl PyTimestepsIter {
 fn reentry_hares_error() -> HaresError {
     HaresError::Callback {
         report: hares_output::callback::TIMESTEP_REPORT.to_string(),
-        message: crate::py_callback::REENTRY_MESSAGE.to_string(),
+        message: crate::py_bridge::REENTRY_MESSAGE.to_string(),
     }
 }
 
