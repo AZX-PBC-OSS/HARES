@@ -625,10 +625,9 @@ impl HeatPumpWH {
                 ambient_c >= self.min_ambient_temp_c && ambient_c <= self.max_ambient_temp_c
             });
         // The compressor's performance curves are usable only when they
-        // evaluate finite and positive at the condenser. Evaluate them only on
-        // a pass that can turn the compressor on: an idle pass (no call for
-        // heat and no running compressor) resolves every arm to off and pays
-        // no wet-bulb solve.
+        // evaluate finite and positive at the condenser. Evaluate them only
+        // when heat is requested or the compressor is running: an idle pass
+        // resolves every arm to off and pays no wet-bulb solve.
         let curves_operable = if ambient_in_range && (call_for_heat || self.compressor_on) {
             let inlet = match precomputed_inlet {
                 Some(inlet) => Some(inlet),
@@ -3877,51 +3876,10 @@ mod tests {
             wet_bulb_c,
             pressure_pa,
         );
-        EnvironmentState {
-            ambient_other_space_c: hares_types::AmbientOtherSpaceTemps::default(),
-            zones: vec![ZoneState {
-                id: ZoneId(1),
-                temperature_c: zone_temp_c,
-                humidity_ratio,
-                volume_m3: 200.0,
-            }],
-            weather: WeatherState {
-                outdoor_temp_c: 10.0,
-                outdoor_humidity_ratio: 0.005,
-                wind_speed_m_s: 2.0,
-                wind_dir_deg: 0.0,
-                ground_temp_c: 12.0,
-                sky_temp_c: 8.0,
-                pressure_kpa,
-                solar_irradiance: vec![],
-                ghi_w_m2: 0.0,
-                dni_w_m2: 0.0,
-                dhi_w_m2: 0.0,
-                ..Default::default()
-            },
-            grid: GridState {
-                voltage_pu: 1.0,
-                frequency_hz: 60.0,
-                nominal_frequency_hz: 60.0,
-                island_bus_voltage_pu: None,
-                main_energized_fraction: 1.0,
-                sub_buses: Vec::new(),
-            },
-            schedule_row: None,
-            unavailable_periods: hares_types::UnavailablePeriodState::default(),
-            domains: hares_types::DomainSlots::default(),
-            equipment_telemetry: std::collections::HashMap::new(),
-            equipment_core: std::collections::HashMap::new(),
-            dst_offset_secs: 0,
-            current_time: FixedOffset::east_opt(0)
-                .expect("UTC offset")
-                .with_ymd_and_hms(2026, 1, 1, 0, 0, 0)
-                .single()
-                .expect("valid"),
-            time_res: ChronoDuration::seconds(60),
-            price_signal: Default::default(),
-            electrical: Default::default(),
-        }
+        let mut environment = env(zone_temp_c);
+        environment.zones[0].humidity_ratio = humidity_ratio;
+        environment.weather.pressure_kpa = pressure_kpa;
+        environment
     }
 
     /// The draw-volume observer bins by the civil hour: at 2026-01-31 23:30
@@ -4636,9 +4594,10 @@ mod tests {
     }
 
     /// The nonpositive-COP warning fires once per run, carrying the conditions
-    /// that produced it, even across consecutive inoperable steps.
+    /// that produced it, even across consecutive inoperable steps. Reinitializing
+    /// the equipment starts a fresh warning lifecycle.
     #[test]
-    fn nonpositive_cop_warns_once_across_consecutive_steps() {
+    fn nonpositive_cop_warns_once_per_run_and_again_after_reinitialization() {
         use std::sync::{Arc, Mutex};
         use tracing::field::{Field, Visit};
         use tracing::span::{Attributes, Id, Record};
@@ -4704,20 +4663,29 @@ mod tests {
         }
 
         let env = env_with_wet_bulb(62.77, 62.77);
-        let mut eq = stratified_hpwh(&env, stratified_config(4500.0, None), 92.0, 40.0);
+        let typed = stratified_config(4500.0, None);
+        let cfg = equipment_config(typed.clone());
+        let mut eq = stratified_hpwh(&env, typed, 92.0, 40.0);
         let events = Arc::new(Mutex::new(Vec::new()));
         let subscriber = WarnCapture(Arc::clone(&events));
         tracing::subscriber::with_default(subscriber, || {
             let mut p = ports();
             eq.step(&env, Duration::from_secs(60), &mut p).unwrap();
             eq.step(&env, Duration::from_secs(60), &mut p).unwrap();
+
+            eq.init(&cfg, &env).unwrap();
+            let n_nodes = eq.tank.n_nodes();
+            for (node, temp) in eq.tank.node_temps_mut().iter_mut().enumerate() {
+                *temp = if node + 1 < n_nodes { 92.0 } else { 40.0 };
+            }
+            eq.step(&env, Duration::from_secs(60), &mut p).unwrap();
         });
 
         let recorded = events.lock().expect("warn capture lock");
         assert_eq!(
             recorded.len(),
-            1,
-            "the nonpositive-COP warning must fire once per run"
+            2,
+            "consecutive steps share one warning, and reinitialization resets it"
         );
         assert_eq!(recorded[0].equipment.as_deref(), Some("HPWH"));
         assert!(
@@ -4729,6 +4697,12 @@ mod tests {
         assert!(recorded[0].wet_bulb_c.is_some());
         assert!(recorded[0].condenser_temp_c.is_some());
         assert!(recorded[0].cap_mult.is_some());
+        assert!(
+            recorded[1]
+                .cop_raw
+                .is_some_and(|cop| cop.is_finite() && cop <= 0.0),
+            "the first step after reinitialization must warn again"
+        );
     }
 
     /// A NaN COP curve output is a typed invariant violation, never a silent
@@ -4887,6 +4861,22 @@ mod tests {
             inlet_solve_count::get(),
             1,
             "load_state must discard the pre-restore inlet cache"
+        );
+
+        // Reinitialization likewise starts a fresh timestep: an inlet cached
+        // by the old configuration's control pass must not suppress the solve.
+        let mut reinitialized = HeatPumpWH::new(cfg.clone());
+        reinitialized.init(&cfg, &active_env).unwrap();
+        reinitialized.update_control(&active_env);
+        reinitialized.init(&cfg, &active_env).unwrap();
+        inlet_solve_count::reset();
+        reinitialized
+            .step(&active_env, Duration::from_secs(60), &mut p)
+            .unwrap();
+        assert_eq!(
+            inlet_solve_count::get(),
+            1,
+            "init must discard the previous configuration's inlet cache"
         );
 
         // A changed psychrometric input between the control pass and the step
