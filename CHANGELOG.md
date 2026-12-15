@@ -13,6 +13,27 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Fixed: the heat pump water heater's compressor performance curves.
+  The COP and capacity curves now evaluate over an inlet wet-bulb domain
+  of `(0.0, 100.0)` C instead of `(5.0, 45.0)` C, matching
+  OpenStudio-HPXML and EnergyPlus curve domains (HARES keeps the `0.0 C`
+  lower bound from OpenStudio-HPXML and EnergyPlus, diverging from OCHRE's
+  unclamped negative evaluation), so cold- and hot-side operation no
+  longer clamp to the 5.0 C or 45.0 C polynomial. An inoperable COP or
+  capacity curve output (COP below the First-Law `1.0` minimum,
+  nonpositive capacity, or non-finite values) now locks the compressor out
+  at the control layer, shutting the evaporator fan off, bypassing the
+  minimum-on-time, and handing off to backup when installed, and the step
+  contributes zero compressor power and zero heat delivery instead of
+  dividing by a near-zero or `1e-6`-clamped COP. The first actual
+  curve-driven lockout emits one structured warning per run or restore
+  (carrying the lockout reason and raw curve values), and infinite COP
+  curve outputs report `0.0` telemetry rather than clamping `+Inf` to
+  `8.0`. `CHECKPOINT_VERSION` remains `32` and `HPWH_CHECKPOINT_VERSION`
+  remains `6`, with no checkpoint schema changes. The DST full-year golden
+  manifest re-captures; see [docs/python.md](docs/python.md) under
+  "Numeric changes".
+
 - Added: HPXML `<Overhangs>` window shading. A vertical window whose
   `<Overhangs>` declares a positive depth and both window distances now
   receives the exact 2D infinite-width overhang shading on its beam and
