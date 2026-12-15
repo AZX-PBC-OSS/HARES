@@ -3395,24 +3395,6 @@ impl HeatPumpHeaterCore {
         (stage_cap * cap_eval.flow_adjusted).max(0.0)
     }
 
-    /// The compressor capacity the ideal backup demand is measured against
-    /// for the committed bracket: the selected stage's curve-corrected
-    /// capacity, or the variable-speed ladder maximum with the external
-    /// capacity limit. Mirrors `resolve_heating_staging`'s
-    /// `hp_available_capacity_w`, which the staging refresh has already
-    /// committed into the runtime bracket. Pure.
-    fn staged_compressor_capacity_w(&self, env: &EnvironmentState, zone_temp_c: f64) -> f64 {
-        if self.hvac.config.speed_control_mode == SpeedControlMode::VariableSpeedIdeal {
-            return self.heating_capacity_ceiling_w(env, zone_temp_c);
-        }
-        self.stage_curve_corrected_capacity_w(
-            env,
-            zone_temp_c,
-            self.hvac.runtime.last_speed_index,
-            self.hvac.runtime.last_speed_frac,
-        )
-    }
-
     /// The maximum curve-corrected heating capacity at the current conditions,
     /// the ceiling `resolve_heating_staging` compares an ideal request against
     /// to decide whether the backup elements are needed. The variable-speed
@@ -3555,15 +3537,46 @@ impl HeatPumpHeaterCore {
         requested_w: f64,
     ) -> bool {
         let hp_available = self.hp_available_at(env.weather.outdoor_temp_c);
-        let heating_capacity_ceiling_w = self.heating_capacity_ceiling_w(env, zone_temp_c);
-        let compressor_has_duty = self.use_ideal || {
+        let cycling_duty = {
             let ((heat_zero, heat_full), _) = self.hvac.thermostat_fsm.duty_bands();
             let band_fraction = cycling_load_fraction(zone_temp_c, heat_zero, heat_full);
             netted_cycling_duty(
                 band_fraction,
                 self.hvac.runtime.non_hvac_input_w,
                 self.hvac.rated_capacity_w(ThermostatMode::Heating),
-            ) > 0.0
+            )
+        };
+        let compressor_has_duty = self.use_ideal || cycling_duty > 0.0;
+        let ideal_variable_speed_call = self.use_ideal
+            && requested_w > f64::EPSILON
+            && self.hvac.config.speed_control_mode == SpeedControlMode::VariableSpeedIdeal;
+        let (staged_capacity_w, stage_capacity_w) = if ideal_variable_speed_call {
+            let source_temp_c = self.source_temp.compute(env);
+            let (selection, ceiling) = self.hvac.curve_corrected_selection(
+                true,
+                requested_w,
+                zone_temp_c,
+                source_temp_c,
+                1.0,
+            );
+            (
+                ceiling * self.hvac.control.max_capacity_fraction,
+                self.stage_nominal_capacity_w(selection.speed_index, selection.speed_frac),
+            )
+        } else {
+            let load_ratio = if self.use_ideal { 1.0 } else { cycling_duty };
+            let selection =
+                self.hvac
+                    .speed_selection_with_zone_temp(load_ratio, Some(zone_temp_c), true);
+            (
+                self.stage_curve_corrected_capacity_w(
+                    env,
+                    zone_temp_c,
+                    selection.speed_index,
+                    selection.speed_frac,
+                ),
+                self.stage_nominal_capacity_w(selection.speed_index, selection.speed_frac),
+            )
         };
         // Non-variable ideal staging keeps the compressor call latched even
         // when the coil curve clamps to zero, so its fan heat is still real
@@ -3571,10 +3584,9 @@ impl HeatPumpHeaterCore {
         // ladder, but a running bracket's fan heat survives reverse-cycle
         // defrost even though the coil heat is zero.
         let fan_delivers = self.full_indoor_fan_power_w() > 0.0
-            && (heating_capacity_ceiling_w > 0.0
+            && (staged_capacity_w > 0.0
                 || self.hvac.config.speed_control_mode != SpeedControlMode::VariableSpeedIdeal);
-        let coil_delivers =
-            heating_capacity_ceiling_w > 0.0 && !self.step_reverse_cycle_defrost(env);
+        let coil_delivers = staged_capacity_w > 0.0 && !self.step_reverse_cycle_defrost(env);
         if hp_available
             && (coil_delivers || fan_delivers)
             && compressor_has_duty
@@ -3591,16 +3603,9 @@ impl HeatPumpHeaterCore {
         // In ideal mode the request drives the demand above the committed
         // bracket's compressor capacity; otherwise the ER thermostat does.
         if self.use_ideal && requested_w > f64::EPSILON {
-            let staged_capacity_w = self.staged_compressor_capacity_w(env, zone_temp_c);
             if hp_available && requested_w <= staged_capacity_w {
                 return false;
             }
-            // The selected bracket's nominal capacity sizes the indoor fan,
-            // matching `compute_step`.
-            let stage_capacity_w = self.stage_nominal_capacity_w(
-                self.hvac.runtime.last_speed_index,
-                self.hvac.runtime.last_speed_frac,
-            );
             // `compute_step` fills the request's residual above the compressor's
             // delivered heat (its capacity capped by the external limit) and the
             // indoor fan heat, clamped to the rated backup capacity. The fan
@@ -3628,10 +3633,6 @@ impl HeatPumpHeaterCore {
             return backup_request_w > 0.0
                 && self.backup_survives_power_limit(env, backup_request_w, fan_heat_w);
         }
-        let stage_capacity_w = self.stage_nominal_capacity_w(
-            self.hvac.runtime.last_speed_index,
-            self.hvac.runtime.last_speed_frac,
-        );
         self.er_thermostat_call(zone_temp_c, setpoint)
             && self.backup_survives_power_limit(
                 env,
@@ -4051,6 +4052,7 @@ impl HeatPumpHeaterCore {
             || matches!(self.ctrl_mode_override, Some(OperatingMode::Off))
             || self.dr_load_fraction <= 0.0
             || self.hvac.config.space_fraction <= 0.0
+            || !self.hvac.has_served_zone_delivery()
             || self.hvac.control.max_capacity_fraction <= 0.0
         {
             return false;
@@ -4090,6 +4092,7 @@ impl HeatPumpHeaterCore {
             || self.hvac.has_control_error()
             || solved_capacity_w <= 1.0
             || self.hvac.config.space_fraction <= 0.0
+            || !self.hvac.has_served_zone_delivery()
             || self.hvac.control.max_capacity_fraction <= 0.0
             || self.hvac.control_forced_off
         {

@@ -637,6 +637,7 @@ pub fn preview_simple_heating_call(
         || env.unavailable_periods.zeroes_space_heating()
         || matches!(mode_override, Some(OperatingMode::Off))
         || hvac.config.space_fraction <= 0.0
+        || !hvac.has_served_zone_delivery()
         || rated_capacity_w <= 0.0
     {
         return false;
@@ -687,6 +688,7 @@ pub fn simple_heating_ideal_capacity_has_delivery(
     use_ideal
         && solved_capacity_w > 1.0
         && hvac.config.space_fraction > 0.0
+        && hvac.has_served_zone_delivery()
         && rated_capacity_w > 0.0
         && !hvac.control_forced_off
 }

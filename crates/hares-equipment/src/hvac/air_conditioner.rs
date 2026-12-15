@@ -2587,8 +2587,31 @@ impl CoolingCore {
         // reselection and the delivery below must key off the same condition.
         let is_ideal_variable_speed =
             is_variable_speed && self.use_ideal && self.ideal_capacity_w.abs() > f64::EPSILON;
-        let mut speed_index = self.hvac.runtime.last_speed_index;
-        let speed_frac = self.hvac.runtime.last_speed_frac;
+        let (mut speed_index, speed_frac) =
+            if is_variable_speed || self.use_ideal || self.preview_thermostat_mode.is_none() {
+                (
+                    self.hvac.runtime.last_speed_index,
+                    self.hvac.runtime.last_speed_frac,
+                )
+            } else {
+                // A fine-step preview precedes the committing stage selection.
+                // Predict that selection from the same duty and zone trend rather
+                // than reading the previous step's bracket. Committed reads and
+                // direct performance calls keep the runtime's explicit bracket.
+                let ((_, _), (cool_zero, cool_full)) = self.hvac.thermostat_fsm.duty_bands();
+                let band_fraction = cycling_load_fraction(zone.temperature_c, cool_zero, cool_full);
+                let netted_fraction = netted_cycling_duty(
+                    band_fraction,
+                    self.hvac.runtime.non_hvac_input_w,
+                    self.hvac.rated_capacity_w(ThermostatMode::Cooling),
+                );
+                let selection = self.hvac.speed_selection_with_zone_temp(
+                    netted_fraction,
+                    Some(zone.temperature_c),
+                    false,
+                );
+                (selection.speed_index, selection.speed_frac)
+            };
         // The bracket's stage count is the cooling capacity ladder's length:
         // `n_speed_stages()` reports one for `VariableSpeedIdeal`, which would
         // collapse every fractional blend onto the low stage.
@@ -3313,6 +3336,7 @@ impl CoolingCore {
             || self.ctrl_mode_override == Some(OperatingMode::Off)
             || env.weather.outdoor_temp_c < self.min_oat_cooling_c
             || self.hvac.config.space_fraction <= 0.0
+            || !self.hvac.has_served_zone_delivery()
             || self.hvac.control.max_capacity_fraction <= 0.0
             || self.ctrl_duty_cycle <= 0.0
             || self.ctrl_load_fraction <= 0.0
@@ -3357,6 +3381,7 @@ impl CoolingCore {
             // delivers nothing.
             && self.step_cooling_call
             && self.hvac.config.space_fraction > 0.0
+            && self.hvac.has_served_zone_delivery()
             && self.hvac.control.max_capacity_fraction > 0.0
             && !self.hvac.control_forced_off
             // The coil's delivered cooling is scaled by the actor-controlled

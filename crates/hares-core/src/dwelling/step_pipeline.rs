@@ -746,16 +746,25 @@ impl StepPipeline {
         // update_control. The pipeline compares the Step 2a committed state
         // against this to trigger a rare actor-override reconciliation.
         d.hvac_interlock_snapshot.clear();
+        let nv_closes = d.thermal_solver.natural_ventilation_closes_on_hvac();
+        // No natural-ventilation consumer means no reason to resolve the new
+        // HVAC previews: on the ordinary fixed-window roster they would add
+        // coil-curve and defrost work to every step without being read. Keep
+        // the opt-out policy's delivery telemetry alive, but skip the work
+        // only when no natural-ventilation policy exists at all.
+        let nv_configured = d.thermal_solver.config().natural_ventilation.is_some();
         let mut direct_call_1c = false;
-        for &idx in &d.roster.equipment_execution_order {
-            if d.roster.is_indoor_hvac.get(idx).copied().unwrap_or(false) {
-                let direct_call = d.equipment[idx].preview_hvac_call(&d.latest_env);
-                direct_call_1c |= direct_call;
-                d.hvac_interlock_snapshot.push(HvacInterlockSnapshot {
-                    idx,
-                    direct_call,
-                    ideal_target: d.equipment[idx].ideal_target(),
-                });
+        if nv_closes || (cfg!(feature = "observe") && nv_configured) {
+            for &idx in &d.roster.equipment_execution_order {
+                if d.roster.is_indoor_hvac.get(idx).copied().unwrap_or(false) {
+                    let direct_call = d.equipment[idx].preview_hvac_call(&d.latest_env);
+                    direct_call_1c |= direct_call;
+                    d.hvac_interlock_snapshot.push(HvacInterlockSnapshot {
+                        idx,
+                        direct_call,
+                        ideal_target: d.equipment[idx].ideal_target(),
+                    });
+                }
             }
         }
 
@@ -764,7 +773,6 @@ impl StepPipeline {
         // indoor HVAC unit is already calling, so the ideal-capacity solve is
         // sized against the closed-window airflow. The delivery-call bit feeds
         // the observe telemetry only and never the physics.
-        let nv_closes = d.thermal_solver.natural_ventilation_closes_on_hvac();
         let mut close_windows = nv_closes && direct_call_1c;
         d.step_close_windows_for_hvac = close_windows;
         d.step_hvac_delivery_call = direct_call_1c;
@@ -965,10 +973,13 @@ impl StepPipeline {
         // Solver-feedback requests were drained in Step 1f. What remains is
         // actor output, whose indoor-HVAC targets can invalidate the earlier
         // ideal-only closure without changing a mode or target.
-        let mut actor_touched_indoor_hvac = d
-            .actor_dispatch_buf
-            .iter()
-            .any(|request| request_targets_indoor_hvac(d, request));
+        let track_indoor_hvac_controls = d.thermal_solver.natural_ventilation_closes_on_hvac()
+            || (cfg!(feature = "observe")
+                && d.thermal_solver.config().natural_ventilation.is_some());
+        let mut actor_touched_indoor_hvac = track_indoor_hvac_controls
+            && d.actor_dispatch_buf
+                .iter()
+                .any(|request| request_targets_indoor_hvac(d, request));
 
         // Drain dispatch from all ActorDecide entries.
         for req in d.actor_dispatch_buf.drain(..) {
@@ -1091,7 +1102,8 @@ impl StepPipeline {
                     .check_protocol_native_registration(&capabilities)?;
             }
             for req in derived {
-                actor_touched_indoor_hvac |= request_targets_indoor_hvac(d, &req);
+                actor_touched_indoor_hvac |=
+                    track_indoor_hvac_controls && request_targets_indoor_hvac(d, &req);
                 d.control_dispatcher.queue(req);
             }
             #[cfg(feature = "observe")]

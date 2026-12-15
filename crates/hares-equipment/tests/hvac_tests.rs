@@ -6282,6 +6282,107 @@ fn simple_heating_delivery_predicate_tracks_sign_and_forced_off() {
     assert!(!eq.ideal_capacity_has_delivery(&env, 21.0, 5_000.0));
 }
 
+/// Ideal delivery follows the heat actually routed to the conditioned zone,
+/// not merely the coil's solved capacity. A zero duct efficiency sends no
+/// heating or cooling to that zone, so the interlock predicate must agree
+/// with the zero conditioned-zone port even though the equipment is calling.
+#[test]
+fn ideal_delivery_predicates_respect_conditioned_zone_routing() {
+    let furnace = {
+        let base = electric_furnace_config("ef_no_conditioned_delivery");
+        let mut typed = base.typed::<ElectricFurnaceConfig>().unwrap().clone();
+        typed.ducts.dse_heat = Some(0.0);
+        typed.ducts.duct_zone_id = Some(2);
+        EquipmentConfig::from_typed(base.name.clone(), "Electric Furnace".to_string(), typed)
+            .unwrap()
+    };
+    let heat_pump = {
+        let base = ashp_heater_preview_config("ashp_no_conditioned_delivery");
+        let mut typed = base.typed::<HeatPumpHeaterConfig>().unwrap().clone();
+        typed.common.duct.dse_heat = Some(0.0);
+        typed.common.duct.duct_zone_id = Some(2);
+        EquipmentConfig::from_typed(base.name.clone(), "ASHP Heater".to_string(), typed).unwrap()
+    };
+    let air_conditioner = {
+        let base = air_conditioner_preview_config("ac_no_conditioned_delivery");
+        let mut typed = base.typed::<CentralAirConditionerConfig>().unwrap().clone();
+        typed.duct.dse_cool = Some(0.0);
+        typed.duct.duct_zone_id = Some(2);
+        EquipmentConfig::from_typed(base.name.clone(), "Air Conditioner".to_string(), typed)
+            .unwrap()
+    };
+
+    let mut failures = Vec::new();
+    for (kind, cfg, mut env, target_c, solved_capacity_w, expected_mode) in [
+        (
+            "Electric Furnace",
+            furnace,
+            env_with_timestep(18.0, 300),
+            21.0,
+            5_000.0,
+            OperatingMode::Heating,
+        ),
+        (
+            "ASHP Heater",
+            heat_pump,
+            env_with_timestep(18.0, 300),
+            21.0,
+            5_000.0,
+            OperatingMode::HeatingHP,
+        ),
+        (
+            "Air Conditioner",
+            air_conditioner,
+            env_with_timestep(30.0, 300),
+            26.0,
+            -5_000.0,
+            OperatingMode::Cooling,
+        ),
+    ] {
+        env.weather.outdoor_temp_c = if kind == "Air Conditioner" {
+            35.0
+        } else {
+            -5.0
+        };
+        let mut eq = EquipmentRegistry::new().create(kind, cfg.clone()).unwrap();
+        eq.init(&cfg, &env).unwrap();
+        eq.prepare_control(&env);
+        assert_eq!(eq.update_control(&env), expected_mode, "{kind}");
+        let preview = eq.preview_hvac_call(&env);
+        let predicted = eq.ideal_capacity_has_delivery(&env, target_c, solved_capacity_w);
+
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: solved_capacity_w,
+            degraded: false,
+        })
+        .unwrap();
+        let mut ports = PortSlots {
+            thermal: vec![
+                ThermalAccumulator::new(ZoneId(1)),
+                ThermalAccumulator::new(ZoneId(2)),
+            ],
+            humidity: vec![
+                HumidityAccumulator::new(ZoneId(1)),
+                HumidityAccumulator::new(ZoneId(2)),
+            ],
+            ..PortSlots::default()
+        };
+        eq.step(&env, Duration::from_secs(300), &mut ports).unwrap();
+        let delivered_w = ports.thermal[0].sensible_gain_w;
+        let duct_zone_w = ports.thermal[1].sensible_gain_w;
+        if preview || predicted || delivered_w.abs() > 1.0 || duct_zone_w.abs() <= 1.0 {
+            failures.push(format!(
+                "{kind}: preview={preview}, predicate={predicted}, \
+                 conditioned-zone delivery={delivered_w} W, duct-zone delivery={duct_zone_w} W"
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "zero conditioned-zone delivery must not claim an HVAC delivery: {failures:?}"
+    );
+}
+
 /// A late `IdealCapacity` arriving after an actor forced the unit `Off` must
 /// not re-arm its duty cycle: the step delivers nothing.
 #[test]
@@ -7045,6 +7146,53 @@ fn air_conditioner_variable_speed_preview_uses_available_ladder_capacity() {
     );
 }
 
+/// A fine-step preview must anticipate the committing pass's transition to a
+/// positive-capacity stage rather than retaining the previous zero-curve stage.
+#[test]
+fn air_conditioner_preview_tracks_selected_stage_transition() {
+    use hares_equipment::hvac::SpeedControlMode;
+
+    let base = air_conditioner_preview_config("ac_stage_transition");
+    let mut typed = base.typed::<CentralAirConditionerConfig>().unwrap().clone();
+    typed.speed_control_mode = Some(SpeedControlMode::TwoSpeedTime);
+    typed.number_of_speeds = 2;
+    typed.stage_capacities_w = Some(vec![5_000.0, 10_000.0]);
+    typed.stage_eirs = Some(vec![0.25, 0.25]);
+    typed.fan_power_w = Some(0.0);
+    typed.capacity_biquadratic_coeffs = Some("[[1,0,0,-0.1,0,0],[1,0,0,0,0,0]]".to_string());
+    typed.eir_biquadratic_coeffs = Some("[[1,0,0,0,0,0],[1,0,0,0,0,0]]".to_string());
+    let cfg = EquipmentConfig::from_typed(base.name.clone(), "Air Conditioner".to_string(), typed)
+        .unwrap();
+    let mut env = env_with_timestep(30.0, 60);
+    env.weather.outdoor_temp_c = 35.0;
+    let mut eq = EquipmentRegistry::new()
+        .create("Air Conditioner", cfg.clone())
+        .unwrap();
+    eq.init(&cfg, &env).unwrap();
+    for _ in 0..5 {
+        eq.prepare_control(&env);
+        eq.update_control(&env);
+        let mut ports = ports_for_zone1();
+        eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+        env.current_time += ChronoDuration::seconds(60);
+    }
+
+    env.zones[0].temperature_c = 31.0;
+    eq.prepare_control(&env);
+    let preview = eq.preview_hvac_call(&env);
+    assert_eq!(eq.update_control(&env), OperatingMode::Cooling);
+    let mut ports = ports_for_zone1();
+    eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+    assert!(
+        ports.thermal[0].sensible_gain_w.abs() > 1.0,
+        "the high stage must deliver after the wrong-way transition"
+    );
+    assert!(
+        preview,
+        "the prepared preview must anticipate the high stage before the commit"
+    );
+}
+
 /// A mid-band cooling solve whose thermostat has not crossed its turn-on edge
 /// must not report delivery: the committing pass lands `Off` and the step
 /// delivers nothing, so the prepared and post-commit predicates must agree.
@@ -7333,6 +7481,55 @@ fn heat_pump_backup_delivery_uses_the_staged_residual() {
         "the staged residual must deliver; got {:.3} W",
         ports.thermal[0].sensible_gain_w
     );
+}
+
+/// A variable-speed backup request is measured against the capacity-limited
+/// ladder ceiling, not the unscaled ladder maximum.
+#[test]
+fn heat_pump_variable_speed_backup_uses_the_capacity_limited_ceiling() {
+    let base = ashp_reverse_cycle_defrost_config(0.0);
+    let mut typed = base.typed::<HeatPumpHeaterConfig>().unwrap().clone();
+    typed.common.backup_capacity_w = Some(8_000.0);
+    typed.common.is_mini_split = true;
+    typed.er_lockout_temp_c = Some(100.0);
+    let cfg =
+        EquipmentConfig::from_typed(base.name.clone(), "ASHP Heater".to_string(), typed).unwrap();
+    let mut env = env_with_timestep(18.0, 60);
+    env.weather.outdoor_temp_c = 0.0;
+    let mut eq = EquipmentRegistry::new()
+        .create("ASHP Heater", cfg.clone())
+        .unwrap();
+    eq.init(&cfg, &env).unwrap();
+    eq.apply_control(&ControlSignal::MaxCapacityFraction { fraction: 0.5 })
+        .unwrap();
+    let mut saw_defrost = false;
+    for _ in 0..200 {
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 5_000.0,
+            degraded: false,
+        })
+        .unwrap();
+        eq.prepare_control(&env);
+        let predicted = eq.ideal_capacity_has_delivery(&env, 21.0, 5_000.0);
+        eq.update_control(&env);
+        let mut ports = ports_for_zone1();
+        eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+        if eq.telemetry().get(tk::DEFROST_CYCLE_STATE) == Some(1.0) {
+            assert!(
+                predicted,
+                "the 5 kW request exceeds the capacity-limited ceiling and must demand backup"
+            );
+            assert!(
+                ports.thermal[0].sensible_gain_w > 1.0,
+                "the residual backup must deliver; got {:.3} W",
+                ports.thermal[0].sensible_gain_w
+            );
+            saw_defrost = true;
+            break;
+        }
+        env.current_time += ChronoDuration::seconds(60);
+    }
+    assert!(saw_defrost, "the fixture must reach a defrost step");
 }
 
 /// The power limit sheds the on/off backup element first, so an ER-only heat
@@ -7632,6 +7829,100 @@ fn heat_pump_zero_curve_capacity_delivery_follows_fan_heat() {
             );
         }
     }
+}
+
+/// A multi-speed unit whose selected stage clamps to zero must not claim
+/// delivery from a different stage's positive curve. Preview and the solved
+/// request must follow the stage the committing pass actually uses.
+#[test]
+fn heat_pump_selected_zero_stage_reports_no_delivery() {
+    use hares_equipment::hvac::SpeedControlMode;
+
+    let cfg = EquipmentConfig::from_typed(
+        "ashp_selected_zero_stage".to_string(),
+        "ASHP Heater".to_string(),
+        HeatPumpHeaterConfig {
+            reject_unknown_keys: RejectUnknownKeys,
+            common: HeatPumpCommonConfig {
+                zone_id: Some(1),
+                heating_capacity_w: Some(10_000.0),
+                stage_heating_capacities_w: Some(vec![5_000.0, 10_000.0]),
+                stage_heating_eirs: Some(vec![0.35, 0.35]),
+                backup_capacity_w: Some(0.0),
+                fan_power_w: Some(0.0),
+                number_of_speeds: 2,
+                speed_control_mode: Some(SpeedControlMode::TwoSpeedTime),
+                capacity_biquadratic_coeffs: Some("[[1,0,0,0.1,0,0],[1,0,0,0,0,0]]".to_string()),
+                eir_biquadratic_coeffs: Some("[[1,0,0,0,0,0],[1,0,0,0,0,0]]".to_string()),
+                setpoint: HvacSetpointConfig::default(),
+                ..Default::default()
+            },
+            hp_lockout_temp_c: Some(-100.0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut env = env_with_timestep(18.0, 300);
+    env.weather.outdoor_temp_c = -20.0;
+    let mut eq = EquipmentRegistry::new()
+        .create("ASHP Heater", cfg.clone())
+        .unwrap();
+    eq.init(&cfg, &env).unwrap();
+    for _ in 0..2 {
+        eq.prepare_control(&env);
+        eq.update_control(&env);
+        let mut ports = ports_for_zone1();
+        eq.step(&env, Duration::from_secs(300), &mut ports).unwrap();
+    }
+
+    eq.prepare_control(&env);
+    let preview = eq.preview_hvac_call(&env);
+    let has_delivery = eq.ideal_capacity_has_delivery(&env, 21.0, 5_000.0);
+    eq.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: 5_000.0,
+        degraded: false,
+    })
+    .unwrap();
+    eq.update_control(&env);
+    let mut ports = ports_for_zone1();
+    eq.step(&env, Duration::from_secs(300), &mut ports).unwrap();
+    assert_eq!(
+        (
+            preview,
+            has_delivery,
+            ports.thermal[0].sensible_gain_w.abs() > 1.0
+        ),
+        (false, false, false),
+        "the selected zero-capacity stage must suppress every delivery read; got {:.3} W",
+        ports.thermal[0].sensible_gain_w
+    );
+
+    // Once the minimum stage time has elapsed, a falling zone selects the
+    // positive high stage. Prepared reads must anticipate that transition
+    // rather than retaining the previous stage's zero curve.
+    env.current_time += ChronoDuration::seconds(300);
+    env.zones[0].temperature_c = 17.0;
+    eq.prepare_control(&env);
+    let preview = eq.preview_hvac_call(&env);
+    let has_delivery = eq.ideal_capacity_has_delivery(&env, 21.0, 5_000.0);
+    eq.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: 5_000.0,
+        degraded: false,
+    })
+    .unwrap();
+    eq.update_control(&env);
+    let mut ports = ports_for_zone1();
+    eq.step(&env, Duration::from_secs(300), &mut ports).unwrap();
+    assert_eq!(
+        (
+            preview,
+            has_delivery,
+            ports.thermal[0].sensible_gain_w.abs() > 1.0
+        ),
+        (true, true, true),
+        "the transition to the positive stage must be visible before the commit; got {:.3} W",
+        ports.thermal[0].sensible_gain_w
+    );
 }
 
 /// Reverse-cycle defrost deliberately delivers no coil heat, but any indoor

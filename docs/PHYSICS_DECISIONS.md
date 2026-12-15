@@ -1393,14 +1393,14 @@ at construction (`crates/hares-input/src/natural_ventilation.rs`):
   from the `None` a dwelling without operable windows reports.
 
 **Stateless schedule rules.** A natural-ventilation schedule must be
-one of the five deterministic `ScheduleSource` variants (constant,
-daily profile, column reference, solar-aware, or a time-window
-schedule with no noise state); `ScheduleSource::value_at_stateless`
+a daily profile, column reference, solar-aware source, or time-window
+schedule with no noise state; `ScheduleSource::value_at_stateless`
 evaluates those arms and returns a typed error for every stochastic
 variant, so the ventilation policy is a pure function of validated
-configuration, weather, and the step's schedule row. Every schedule
-value must lie finitely in `[0, 1]`; corrupt data errors rather than
-clamping.
+configuration, weather, and the step's schedule row. A constant opening
+uses `forced_open` with its `open_fraction`, not a constant schedule.
+Every schedule value must lie finitely in `[0, 1]`; corrupt data errors
+rather than clamping.
 
 **Three-state `UnavailablePeriod` precedence.** The availability
 manager's `natural_ventilation` flag (the upstream resolved state

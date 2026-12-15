@@ -92,6 +92,19 @@ impl HvacEquipment {
         self.config.zone_heat_fractions = merged;
     }
 
+    /// Whether the assembled routing delivers any of this unit's thermal
+    /// output to its served zone. The interlock's ideal-delivery predicate
+    /// reads this rather than mistaking a non-zero coil solve for indoor
+    /// delivery when DSE or another zone split routes all of it elsewhere.
+    pub(crate) fn has_served_zone_delivery(&self) -> bool {
+        self.config.zone_id.is_some_and(|served| {
+            self.config
+                .zone_heat_fractions
+                .iter()
+                .any(|&(zone, fraction)| zone == served && fraction > 0.0)
+        })
+    }
+
     /// Distribute pre-DSE capacity across zones using absolute `zone_heat_fractions`.
     ///
     /// Each fraction is a direct multiplier on `sensible_gain_w` / `latent_gain_w`.
