@@ -26,12 +26,11 @@ name = "python_equipment"
 harness = false
 
 [build-dependencies]
-# Version-locked to the pyo3 in use; provides the resolved interpreter's
-# lib dir for the test/dev rpath (see build.rs). Since pyo3-build-config 0.29
-# no longer inlines build configuration into itself, it resolves the config
-# through a direct pyo3 dependency in this build graph.
+# Version-locked to the pyo3 in use. pyo3-build-config 0.29+ reads the
+# resolved interpreter config from the `links` metadata pyo3 publishes
+# (`DEP_PYO3_PYTHON_PYO3_CONFIG`), so the normal pyo3 dependency below
+# supplies it and no second pyo3 entry is needed here.
 pyo3-build-config = "0.30"
-pyo3 = "0.30"
 
 [dependencies]
 hares-core = { workspace = true }
@@ -43,8 +42,7 @@ hares-output = { workspace = true }
 hares-physics = { workspace = true }
 hares-tariff = { workspace = true }
 hares-types = { workspace = true }
-pyo3 = { workspace = true, features = ["auto-initialize"] }
-numpy = { workspace = true }
+pyo3 = { workspace = true, features = ["abi3-py312"] }
 chrono = { workspace = true }
 chrono-tz = { workspace = true }
 arrow = { workspace = true, features = ["ipc"] }
@@ -59,6 +57,14 @@ tracing = { workspace = true }
 uom.workspace = true
 
 [dev-dependencies]
+# Tests and benches build as embedded binaries: `auto-initialize` starts the
+# interpreter and the dev rpath finds a dynamic libpython. The shipped
+# extension is loaded into an already-running interpreter and needs neither.
+# The direct numpy dependency serves the test-only `numpy::` interop (the
+# extension itself passes `PyUntypedBuffer`), keeping that interop out of
+# production code.
+pyo3 = { workspace = true, features = ["auto-initialize"] }
+numpy = { workspace = true }
 tempfile = { workspace = true }
 criterion = { workspace = true }
 # The observer snapshot read-back test constructs `EnvelopeComponentGains`

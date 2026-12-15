@@ -2167,9 +2167,9 @@ mod tests {
     where
         F: for<'py> FnOnce(Python<'py>),
     {
-        // Python::attach initialises the interpreter exactly once,
-        // thread-safely (auto-initialize feature) — the crate's production
-        // pattern. Raw Py_Initialize() is fatal when two parallel test
+        // Python::attach initialises the interpreter exactly once and
+        // thread-safely through the dev-only auto-initialize feature.
+        // Raw Py_Initialize() is fatal when two parallel test
         // threads initialise concurrently (CPython 3.13: "_PyImport_Init:
         // global import state already initialized").
         Python::attach(f);
