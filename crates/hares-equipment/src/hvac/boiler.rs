@@ -29,10 +29,11 @@ use super::{
         HvacHelperTelemetryCaches, apply_simple_heating_ideal_capacity_control,
         apply_simple_mode_override_and_dr, apply_simple_mode_override_in_control,
         combustion_fuel_from_config, lookup_zone, loop_id_from_config, outage_forces_off,
-        prepare_heating_control, register_ebm_telemetry_keys, require_loop_id,
-        resolve_setpoints_for_control_shortcut, served_zone_ports, simple_heating_setpoint_state,
-        step_equivalent_battery, unavailable_period_forces_off, update_heating_control,
-        write_ebm_telemetry,
+        prepare_heating_control, preview_simple_heating_call, register_ebm_telemetry_keys,
+        require_loop_id, resolve_setpoints_for_control_shortcut, served_zone_ports,
+        simple_heating_forced_off, simple_heating_ideal_capacity_has_delivery,
+        simple_heating_ideal_forced_off, simple_heating_setpoint_state, step_equivalent_battery,
+        unavailable_period_forces_off, update_heating_control, write_ebm_telemetry,
     },
 };
 use crate::config::{constructor_equipment_id, constructor_zone_id};
@@ -423,6 +424,8 @@ impl Equipment for ElectricBoiler {
             self.dr_level,
             &self.descriptor.name,
         );
+        self.hvac.control_forced_off =
+            simple_heating_forced_off(&self.hvac, env, bus_id, self.mode_override, self.dr_level);
     }
 
     fn update_control(&mut self, env: &EnvironmentState) -> OperatingMode {
@@ -443,6 +446,8 @@ impl Equipment for ElectricBoiler {
         // (battery/generator-backed) homes keep an energized bus and are
         // not affected. See docs/outage-behavior.md.
         let bus_id = self.electrical_bus_id();
+        self.hvac.control_forced_off =
+            simple_heating_forced_off(&self.hvac, env, bus_id, self.mode_override, self.dr_level);
         if outage_forces_off(&mut self.hvac, env, bus_id)
             || unavailable_period_forces_off(&mut self.hvac, env, true, false)
         {
@@ -455,6 +460,7 @@ impl Equipment for ElectricBoiler {
             &mut self.mode_override,
             self.dr_level,
             "Electric Boiler",
+            env,
         ) {
             resolve_setpoints_for_control_shortcut(&mut self.hvac, env);
             self.operating_mode = mode;
@@ -885,7 +891,14 @@ impl Equipment for ElectricBoiler {
             return Ok(());
         }
         self.hvac.apply_control_signal(signal)?;
-        apply_simple_heating_ideal_capacity_control(&mut self.hvac, signal, self.rated_capacity_w);
+        let forced_off =
+            simple_heating_ideal_forced_off(&self.hvac, self.mode_override, self.dr_level);
+        apply_simple_heating_ideal_capacity_control(
+            &mut self.hvac,
+            signal,
+            self.rated_capacity_w,
+            forced_off,
+        );
         Ok(())
     }
 
@@ -895,6 +908,34 @@ impl Equipment for ElectricBoiler {
         }
         let setpoint = self.hvac.effective_setpoints().heating_c;
         self.hvac.config.zone_id.map(|zone| (zone, setpoint))
+    }
+
+    fn preview_hvac_call(&self, env: &EnvironmentState) -> bool {
+        preview_simple_heating_call(
+            &self.hvac,
+            env,
+            self.electrical_bus_id(),
+            self.mode_override,
+            self.dr_level,
+            self.rated_capacity_w,
+        )
+    }
+
+    fn ideal_capacity_has_delivery(
+        &self,
+        _env: &EnvironmentState,
+        _target_c: f64,
+        solved_capacity_w: f64,
+    ) -> bool {
+        let forced_off =
+            simple_heating_ideal_forced_off(&self.hvac, self.mode_override, self.dr_level);
+        !forced_off
+            && simple_heating_ideal_capacity_has_delivery(
+                &self.hvac,
+                self.use_ideal,
+                self.rated_capacity_w,
+                solved_capacity_w,
+            )
     }
 
     fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
@@ -1118,6 +1159,8 @@ impl Equipment for GasBoiler {
             self.dr_level,
             &self.descriptor.name,
         );
+        self.hvac.control_forced_off =
+            simple_heating_forced_off(&self.hvac, env, bus_id, self.mode_override, self.dr_level);
     }
 
     fn update_control(&mut self, env: &EnvironmentState) -> OperatingMode {
@@ -1138,6 +1181,8 @@ impl Equipment for GasBoiler {
         // (battery/generator-backed) homes keep an energized bus and are
         // not affected. See docs/outage-behavior.md.
         let bus_id = self.electrical_bus_id();
+        self.hvac.control_forced_off =
+            simple_heating_forced_off(&self.hvac, env, bus_id, self.mode_override, self.dr_level);
         if outage_forces_off(&mut self.hvac, env, bus_id)
             || unavailable_period_forces_off(&mut self.hvac, env, true, false)
         {
@@ -1150,6 +1195,7 @@ impl Equipment for GasBoiler {
             &mut self.mode_override,
             self.dr_level,
             "Gas Boiler",
+            env,
         ) {
             resolve_setpoints_for_control_shortcut(&mut self.hvac, env);
             self.operating_mode = mode;
@@ -1590,7 +1636,14 @@ impl Equipment for GasBoiler {
             return Ok(());
         }
         self.hvac.apply_control_signal(signal)?;
-        apply_simple_heating_ideal_capacity_control(&mut self.hvac, signal, self.rated_capacity_w);
+        let forced_off =
+            simple_heating_ideal_forced_off(&self.hvac, self.mode_override, self.dr_level);
+        apply_simple_heating_ideal_capacity_control(
+            &mut self.hvac,
+            signal,
+            self.rated_capacity_w,
+            forced_off,
+        );
         Ok(())
     }
 
@@ -1600,6 +1653,34 @@ impl Equipment for GasBoiler {
         }
         let setpoint = self.hvac.effective_setpoints().heating_c;
         self.hvac.config.zone_id.map(|zone| (zone, setpoint))
+    }
+
+    fn preview_hvac_call(&self, env: &EnvironmentState) -> bool {
+        preview_simple_heating_call(
+            &self.hvac,
+            env,
+            self.electrical_bus_id(),
+            self.mode_override,
+            self.dr_level,
+            self.rated_capacity_w,
+        )
+    }
+
+    fn ideal_capacity_has_delivery(
+        &self,
+        _env: &EnvironmentState,
+        _target_c: f64,
+        solved_capacity_w: f64,
+    ) -> bool {
+        let forced_off =
+            simple_heating_ideal_forced_off(&self.hvac, self.mode_override, self.dr_level);
+        !forced_off
+            && simple_heating_ideal_capacity_has_delivery(
+                &self.hvac,
+                self.use_ideal,
+                self.rated_capacity_w,
+                solved_capacity_w,
+            )
     }
 
     fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {

@@ -941,10 +941,12 @@ fn variable_speed_ideal_reselection_golden_parity() {
             .core
             .coil_entering_flow_and_db(initial_cap, zone, &environment);
         let initial_wb = CoolingCore::coil_entering_wb(initial_db, zone_wb_c, zone, &environment);
-        let (reselection, _) = eq.core.select_curve_corrected_cooling_bracket(
+        let (reselection, _) = eq.core.hvac.curve_corrected_selection(
+            false,
             ideal_capacity_w.expect("reselection scenarios supply an ideal capacity"),
             initial_wb,
             eq.core.source_temp.compute(&environment),
+            eq.core.flow_fraction_correction,
         );
         let reselected_cap = eq.core.variable_speed_point(reselection).0;
         let (_, reselected_db) =

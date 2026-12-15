@@ -771,6 +771,67 @@ impl Equipment for Dehumidifier {
     /// contract.
     fn prepare_control(&mut self, _env: &EnvironmentState) {}
 
+    /// Pure Step 1c preview of the humidistat call: the exact mode-override
+    /// and relative-humidity hysteresis predicate [`Self::update_control`]
+    /// commits, evaluated from the unit's current `is_on` latch without
+    /// mutating `is_on` or `operating_mode`.
+    fn preview_hvac_call(&self, env: &EnvironmentState) -> bool {
+        let zone = self
+            .zone_id
+            .and_then(|id| env.zones.iter().find(|z| z.id == id));
+        let zone_rh = if let Some(zone_state) = zone {
+            if !zone_state.temperature_c.is_finite() || !zone_state.humidity_ratio.is_finite() {
+                return self.operating_mode == OperatingMode::Cooling;
+            }
+            let rh = hares_physics::psychrometrics::zone_relative_humidity(
+                zone_state,
+                env.weather.pressure_pa(),
+            );
+            if rh.is_nan() {
+                return self.operating_mode == OperatingMode::Cooling;
+            }
+            Some(rh)
+        } else {
+            None
+        };
+        if !env
+            .grid
+            .bus_voltage_pu(self.electrical_bus_id())
+            .is_finite()
+        {
+            return self.operating_mode == OperatingMode::Cooling;
+        }
+        if !env.grid.bus_energized(self.electrical_bus_id())
+            || env.unavailable_periods.zeroes_dehumidifier()
+        {
+            return false;
+        }
+        let Some(zone_state) = zone else {
+            return false;
+        };
+        let temp_c = zone_state.temperature_c;
+        if self.min_operating_temp_c.is_some_and(|min| temp_c < min)
+            || self.max_operating_temp_c.is_some_and(|max| temp_c > max)
+        {
+            return false;
+        }
+        let Some(raw_rh) = zone_rh else {
+            return false;
+        };
+        let rh = raw_rh.clamp(RH_MIN_FRACTION, RH_MAX_FRACTION);
+        match self.mode_override {
+            Some(OperatingMode::Off) | Some(OperatingMode::Standby) => false,
+            Some(OperatingMode::Cooling) => true,
+            Some(_) | None => {
+                if self.is_on {
+                    rh >= self.min_rh
+                } else {
+                    rh > self.max_rh
+                }
+            }
+        }
+    }
+
     fn update_control(&mut self, env: &EnvironmentState) -> OperatingMode {
         let zone = self
             .zone_id
@@ -1626,6 +1687,34 @@ mod tests {
         assert_eq!(eq.update_control(&env(0.48)), OperatingMode::Off);
         assert_eq!(eq.update_control(&env(0.47)), OperatingMode::Off);
         assert_eq!(eq.update_control(&env(0.50)), OperatingMode::Off);
+    }
+
+    /// The pure Step 1c preview returns the exact humidistat decision the
+    /// committing pass lands on across the hysteresis sequence, including a
+    /// forced-off override.
+    #[test]
+    fn preview_matches_the_committing_humidistat_decision() {
+        let cfg = config();
+        let mut eq = Dehumidifier::new(cfg.clone());
+        eq.init(&cfg, &env(0.40)).unwrap();
+
+        for rh in [0.53, 0.50, 0.48, 0.47, 0.50] {
+            let env = env(rh);
+            let preview = eq.preview_hvac_call(&env);
+            let committed = eq.update_control(&env) == OperatingMode::Cooling;
+            assert_eq!(
+                preview, committed,
+                "the preview must match the commit at RH {rh}"
+            );
+        }
+
+        eq.apply_control(&ControlSignal::ModeOverride {
+            mode: OperatingMode::Off,
+        })
+        .unwrap();
+        let env = env(0.60);
+        assert!(!eq.preview_hvac_call(&env));
+        assert_eq!(eq.update_control(&env), OperatingMode::Off);
     }
 
     /// At the AHAM rated condition (80 F / 60 % RH) the raw Winkler (2011)

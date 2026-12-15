@@ -9,15 +9,15 @@
 
 use hares_types::normalize_ascii;
 use hares_types::{
-    ControlSignal, EnvironmentState, FuelType, HaresError, LoopId, OperatingMode, PortDeclaration,
-    Telemetry, TelemetrySlotCache, ThermostatAxes, ThermostatAxis, ZoneId,
+    BusId, ControlSignal, EnvironmentState, FuelType, HaresError, LoopId, OperatingMode,
+    PortDeclaration, Telemetry, TelemetrySlotCache, ThermostatAxes, ThermostatAxis, ZoneId,
 };
 
 use crate::{ConfigPayload, EquipmentConfig};
 
 use super::equivalent_battery::EquivalentBatteryWindow;
 use super::hvac_core::MAX_CONDITIONED_ZONE_TEMP_C;
-use super::thermostat::{DrSetpoint, ThermostatSetpointState, lookup_zone_temp};
+use super::thermostat::{DrSetpoint, ThermostatMode, ThermostatSetpointState, lookup_zone_temp};
 
 use crate::HvacEquipment;
 
@@ -375,10 +375,7 @@ pub fn prepare_heating_control(
     }
     // The safety cutoff forces the unit off in the committing pass before it
     // runs the thermostat.
-    if let Some(zone_id) = hvac.config.zone_id
-        && let Ok(zone) = lookup_zone(env, zone_id)
-        && zone.temperature_c > MAX_CONDITIONED_ZONE_TEMP_C
-    {
+    if conditioned_zone_over_safe_temp(hvac, env) {
         return;
     }
 
@@ -386,6 +383,47 @@ pub fn prepare_heating_control(
         hvac.record_control_error(HaresError::Equipment(format!("{equipment_name}: {err}")));
     }
 }
+/// Whether the served conditioned zone is above the runaway-temperature safety
+/// cutoff. Pure: the preparation early exit, the committing safety cutoff, and
+/// the Step 1c preview share this one predicate, so they agree on the boundary.
+/// A missing or unreadable zone is not over the cutoff; the committing pass
+/// reads the same zone and fails for its own reason.
+#[must_use]
+fn conditioned_zone_over_safe_temp(hvac: &HvacEquipment, env: &EnvironmentState) -> bool {
+    hvac.config
+        .zone_id
+        .and_then(|zone_id| lookup_zone(env, zone_id).ok())
+        .is_some_and(|zone| zone.temperature_c > MAX_CONDITIONED_ZONE_TEMP_C)
+}
+
+/// Apply the conditioned-zone runaway-temperature cutoff. Forced heating and
+/// ordinary thermostat control share this guard; only outages and unavailable
+/// periods precede it.
+fn simple_heating_safety_cutoff(
+    hvac: &mut HvacEquipment,
+    env: &EnvironmentState,
+    equipment_name: &str,
+) -> bool {
+    if !conditioned_zone_over_safe_temp(hvac, env) {
+        return false;
+    }
+    if let Some(zone_id) = hvac.config.zone_id
+        && let Ok(zone) = lookup_zone(env, zone_id)
+    {
+        tracing::warn!(
+            equipment = equipment_name,
+            zone_temp_c = zone.temperature_c,
+            equipment_type = ?hvac.config.equipment_type,
+            zone_id = zone_id.0,
+            max_safe_temp = MAX_CONDITIONED_ZONE_TEMP_C,
+            "Safety cutoff: conditioned zone temperature exceeds max safe limit; forcing heating equipment Off"
+        );
+    }
+    resolve_setpoints_for_control_shortcut(hvac, env);
+    hvac.runtime.duty_cycle = 0.0;
+    true
+}
+
 /// Shared `update_control` logic for simple heating equipment.
 ///
 /// Runs the thermostat FSM and returns the resulting `OperatingMode`.
@@ -402,24 +440,7 @@ pub fn update_heating_control(
     env: &EnvironmentState,
     equipment_name: &str,
 ) -> crate::Result<OperatingMode> {
-    // Safety cutoff: prevent simulation runaway where zone temperatures
-    // reach physically impossible levels (e.g. 49.5 °C indoors in January).
-    // Only the served (conditioned) zone is checked; duct zones in attics
-    // or garages are not subject to this limit because they can legitimately
-    // reach high temperatures without heating equipment running.
-    if let Some(zone_id) = hvac.config.zone_id
-        && let Ok(zone) = lookup_zone(env, zone_id)
-        && zone.temperature_c > MAX_CONDITIONED_ZONE_TEMP_C
-    {
-        tracing::warn!(
-            zone_temp_c = zone.temperature_c,
-            equipment_type = ?hvac.config.equipment_type,
-            zone_id = zone_id.0,
-            max_safe_temp = MAX_CONDITIONED_ZONE_TEMP_C,
-            "Safety cutoff: conditioned zone temperature exceeds max safe limit; forcing heating equipment Off"
-        );
-        resolve_setpoints_for_control_shortcut(hvac, env);
-        hvac.runtime.duty_cycle = 0.0;
+    if simple_heating_safety_cutoff(hvac, env, equipment_name) {
         return Ok(OperatingMode::Off);
     }
 
@@ -490,21 +511,184 @@ pub fn update_heating_control(
 /// Apply solver-driven ideal heating capacity for simple heating equipment.
 ///
 /// `capacity_w` is interpreted as delivered heating capacity [W]. The control is
-/// converted to a duty-cycle fraction against the rated thermal capacity.
+/// converted to a duty-cycle fraction against the rated thermal capacity. A
+/// `forced_off` unit (a forced mode override, a GridEmergency shed, a
+/// DR-suppressed call, or a step-local outage/unavailable/safety cutoff) keeps
+/// its duty at 0.0: an `IdealCapacity` signal must never re-arm a unit whose
+/// current-step controls forced it off.
 pub fn apply_simple_heating_ideal_capacity_control(
     hvac: &mut HvacEquipment,
     signal: &ControlSignal,
     rated_capacity_w: f64,
+    forced_off: bool,
 ) {
     if let ControlSignal::IdealCapacity { capacity_w, .. } = signal {
-        let duty = if rated_capacity_w > 0.0 {
-            capacity_w.max(0.0) / rated_capacity_w
-        } else {
+        let duty = if forced_off || rated_capacity_w <= 0.0 {
             0.0
+        } else {
+            capacity_w.max(0.0) / rated_capacity_w
         };
         hvac.thermostat_fsm.thermostat.use_ideal_capacity = true;
         hvac.runtime.duty_cycle = duty.clamp(0.0, 1.0);
     }
+}
+
+/// The step's forced-off state for a simple heating unit: a de-energized bus,
+/// an unavailable heating period, a forced `Off`, a GridEmergency shed, the
+/// conditioned-zone safety cutoff, or a DR offset that suppresses a base
+/// thermostat heating call. The caller refreshes this after schedule
+/// preparation and before the committing pass so a late ideal-capacity signal
+/// observes the current step's control state.
+#[must_use]
+pub fn simple_heating_forced_off(
+    hvac: &HvacEquipment,
+    env: &EnvironmentState,
+    bus_id: BusId,
+    mode_override: Option<OperatingMode>,
+    dr_level: hares_types::DRLevel,
+) -> bool {
+    if hvac.has_control_error()
+        || !env.grid.bus_energized(bus_id)
+        || env.unavailable_periods.zeroes_space_heating()
+        || matches!(mode_override, Some(OperatingMode::Off))
+    {
+        return true;
+    }
+    let Some(zone_id) = hvac.config.zone_id else {
+        return false;
+    };
+    let Ok(zone) = lookup_zone(env, zone_id) else {
+        return false;
+    };
+    // The committing pass applies the safety cutoff before forced heating,
+    // and forced heating before DR.
+    if zone.temperature_c > MAX_CONDITIONED_ZONE_TEMP_C {
+        return true;
+    }
+    if matches!(
+        mode_override,
+        Some(OperatingMode::Heating | OperatingMode::On)
+    ) {
+        return false;
+    }
+    if dr_level == hares_types::DRLevel::GridEmergency {
+        return true;
+    }
+    let offset_c = simple_heating_dr_setpoint_offset_c(dr_level);
+    offset_c != 0.0
+        && hvac
+            .thermostat_fsm
+            .preview_mode_at_prepared(env, zone.temperature_c)
+            == ThermostatMode::Heating
+        && hvac
+            .thermostat_fsm
+            .preview_mode_at_prepared_with_scheduled_dr(
+                env,
+                zone.temperature_c,
+                ThermostatAxis::Heating,
+                offset_c,
+            )
+            != ThermostatMode::Heating
+}
+
+/// The forced-off state the simple-heating ideal-capacity guard reads: an
+/// actor-forced `Off`, a GridEmergency shed, or the step-local
+/// `control_forced_off`. Kept separate from `control_forced_off` so a direct
+/// `apply_control` or predicate call without a preparation pass still
+/// observes the override and the shed.
+#[must_use]
+pub fn simple_heating_ideal_forced_off(
+    hvac: &HvacEquipment,
+    mode_override: Option<OperatingMode>,
+    dr_level: hares_types::DRLevel,
+) -> bool {
+    if hvac.control_forced_off || matches!(mode_override, Some(OperatingMode::Off)) {
+        return true;
+    }
+    if matches!(
+        mode_override,
+        Some(OperatingMode::Heating | OperatingMode::On)
+    ) {
+        return false;
+    }
+    dr_level == hares_types::DRLevel::GridEmergency
+}
+
+/// Pure Step 1c preview of a simple heating unit's direct call, matching the
+/// committing [`update_heating_control`] decision without mutating state.
+///
+/// The caller must have run the unit's `prepare_control` for this step so the
+/// schedule tier is current. A de-energized bus, an unavailable heating
+/// period, a forced `Off`, a GridEmergency shed, a conditioned-zone safety
+/// cutoff, a zero space fraction, or a non-positive rated capacity returns
+/// `false`; a forced `Heating`/`On` override returns `true`; otherwise the
+/// thermostat's prepared mode decides.
+#[must_use]
+pub fn preview_simple_heating_call(
+    hvac: &HvacEquipment,
+    env: &EnvironmentState,
+    bus_id: BusId,
+    mode_override: Option<OperatingMode>,
+    dr_level: hares_types::DRLevel,
+    rated_capacity_w: f64,
+) -> bool {
+    if hvac.has_control_error()
+        || !env.grid.bus_energized(bus_id)
+        || env.unavailable_periods.zeroes_space_heating()
+        || matches!(mode_override, Some(OperatingMode::Off))
+        || hvac.config.space_fraction <= 0.0
+        || rated_capacity_w <= 0.0
+    {
+        return false;
+    }
+    let Some(zone_id) = hvac.config.zone_id else {
+        return false;
+    };
+    let Ok(zone) = lookup_zone(env, zone_id) else {
+        return false;
+    };
+    if conditioned_zone_over_safe_temp(hvac, env) {
+        return false;
+    }
+    // Match `apply_simple_mode_override_in_control`: forced heating precedes
+    // DR, but not the conditioned-zone safety cutoff.
+    if matches!(
+        mode_override,
+        Some(OperatingMode::Heating | OperatingMode::On)
+    ) {
+        return true;
+    }
+    if dr_level == hares_types::DRLevel::GridEmergency {
+        return false;
+    }
+    hvac.thermostat_fsm
+        .preview_mode_at_prepared_with_scheduled_dr(
+            env,
+            zone.temperature_c,
+            ThermostatAxis::Heating,
+            simple_heating_dr_setpoint_offset_c(dr_level),
+        )
+        == ThermostatMode::Heating
+}
+
+/// Whether a simple heating unit's solved ideal capacity will deliver, the
+/// simple-heating arm of [`crate::Equipment::ideal_capacity_has_delivery`].
+///
+/// Heating capacity is positive; a solved capacity at or below 1.0 W, a zero
+/// space fraction, a non-positive rated capacity, or a forced-off unit
+/// delivers nothing.
+#[must_use]
+pub fn simple_heating_ideal_capacity_has_delivery(
+    hvac: &HvacEquipment,
+    use_ideal: bool,
+    rated_capacity_w: f64,
+    solved_capacity_w: f64,
+) -> bool {
+    use_ideal
+        && solved_capacity_w > 1.0
+        && hvac.config.space_fraction > 0.0
+        && rated_capacity_w > 0.0
+        && !hvac.control_forced_off
 }
 
 /// Apply `ModeOverride` and `DemandResponse` signals for simple heating-only
@@ -560,7 +744,17 @@ pub fn apply_simple_mode_override_in_control(
     mode_override: &mut Option<OperatingMode>,
     dr_level: hares_types::DRLevel,
     equipment_name: &str,
+    env: &EnvironmentState,
 ) -> Option<OperatingMode> {
+    // Forced heating takes priority over thermostat and DR control, not over
+    // the conditioned-zone safety cutoff.
+    if matches!(
+        *mode_override,
+        Some(OperatingMode::Heating | OperatingMode::On)
+    ) && simple_heating_safety_cutoff(hvac, env, equipment_name)
+    {
+        return Some(OperatingMode::Off);
+    }
     // ModeOverride takes priority over all thermostat and DR control.
     if let Some(mode) = *mode_override {
         match mode {
@@ -885,10 +1079,50 @@ mod tests {
     use super::{
         DuctDseContext, HvacHelperTelemetryCaches, apply_simple_mode_override_and_dr,
         cycling_load_fraction, loop_id_from_config, netted_cycling_duty, parse_fuel_type,
-        parse_zone_id_key, register_ebm_telemetry_keys, resolve_duct_dse, step_equivalent_battery,
-        write_ebm_telemetry, zone_id_from_config,
+        parse_zone_id_key, register_ebm_telemetry_keys, resolve_duct_dse,
+        simple_heating_ideal_capacity_has_delivery, step_equivalent_battery, write_ebm_telemetry,
+        zone_id_from_config,
     };
     use hares_types::{ControlSignal, OperatingMode};
+
+    /// The simple-heating delivery predicate refuses a non-positive rated
+    /// capacity, a zero space fraction, a sub-threshold or wrong-sign solve,
+    /// and a step-local forced-off unit.
+    #[test]
+    fn simple_heating_delivery_predicate_tracks_fraction_and_forced_off() {
+        use crate::hvac::hvac_core::{HvacEquipment, HvacEquipmentType};
+        use hares_types::ZoneId;
+
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::GasFurnace, ZoneId(1));
+        hvac.config.space_fraction = 1.0;
+        hvac.control_forced_off = false;
+        assert!(simple_heating_ideal_capacity_has_delivery(
+            &hvac, true, 10_000.0, 5_000.0
+        ));
+        assert!(!simple_heating_ideal_capacity_has_delivery(
+            &hvac, false, 10_000.0, 5_000.0
+        ));
+        assert!(!simple_heating_ideal_capacity_has_delivery(
+            &hvac, true, 0.0, 5_000.0
+        ));
+        assert!(!simple_heating_ideal_capacity_has_delivery(
+            &hvac, true, 10_000.0, 1.0
+        ));
+        assert!(!simple_heating_ideal_capacity_has_delivery(
+            &hvac, true, 10_000.0, -5_000.0
+        ));
+
+        hvac.config.space_fraction = 0.0;
+        assert!(!simple_heating_ideal_capacity_has_delivery(
+            &hvac, true, 10_000.0, 5_000.0
+        ));
+
+        hvac.config.space_fraction = 1.0;
+        hvac.control_forced_off = true;
+        assert!(!simple_heating_ideal_capacity_has_delivery(
+            &hvac, true, 10_000.0, 5_000.0
+        ));
+    }
 
     /// The fraction runs 0 at the release edge, 1 at the call edge, and
     /// clamps outside; one formula covers both axes (the heating band's

@@ -296,31 +296,44 @@ impl HvacEquipment {
         source_temp_c: f64,
         flow_fraction_correction: f64,
     ) -> (SpeedSelection, f64) {
+        let (selection, max_capacity_w) = self.curve_corrected_selection(
+            heating,
+            requested_capacity_w,
+            entering_temp_c,
+            source_temp_c,
+            flow_fraction_correction,
+        );
+        self.runtime.last_speed_index = selection.speed_index;
+        self.runtime.last_speed_frac = selection.speed_frac;
+        (selection, max_capacity_w)
+    }
+
+    /// [`Self::select_curve_corrected_bracket`] without the runtime write: the
+    /// bracket selection is a pure function of the ladder and the request, so
+    /// a `&self` caller (the ideal delivery predicate) can resolve the same
+    /// selection the committing pass applies. Pure.
+    pub(crate) fn curve_corrected_selection(
+        &self,
+        heating: bool,
+        requested_capacity_w: f64,
+        entering_temp_c: f64,
+        source_temp_c: f64,
+        flow_fraction_correction: f64,
+    ) -> (SpeedSelection, f64) {
         use super::hvac_core::MAX_SPEEDS;
 
-        let capacities_w = if heating {
-            &self.config.heating_capacities_w
-        } else {
-            &self.config.cooling_capacities_w
-        };
-        let num_speeds = capacities_w.len().min(MAX_SPEEDS);
-        let mut corrected = [0.0_f64; MAX_SPEEDS];
+        let (corrected, num_speeds) = self.curve_corrected_ladder(
+            heating,
+            entering_temp_c,
+            source_temp_c,
+            flow_fraction_correction,
+        );
         // The last stage's corrected capacity is the ladder's maximum, the
         // same entry the nominal capacity fractions normalize against.
-        let mut max_capacity_w = 0.0_f64;
-        for (stage, &rated_w) in capacities_w.iter().take(num_speeds).enumerate() {
-            let cap_eval = self.interpolated_biquadratic(
-                stage * 2,
-                0.0,
-                num_speeds,
-                entering_temp_c,
-                source_temp_c,
-                flow_fraction_correction,
-            );
-            let corrected_w = (rated_w * cap_eval.flow_adjusted).max(0.0);
-            corrected[stage] = corrected_w;
-            max_capacity_w = corrected_w;
-        }
+        let max_capacity_w = num_speeds
+            .checked_sub(1)
+            .map(|top| corrected[top])
+            .unwrap_or(0.0);
         let selection = if num_speeds == 0 || max_capacity_w <= 0.0 {
             SpeedSelection {
                 speed_index: 0,
@@ -341,9 +354,42 @@ impl HvacEquipment {
             let requested_fraction = (requested_capacity_w / max_capacity_w).clamp(0.0, 1.0);
             interpolate_speed_stages(requested_fraction, &fractions[..num_speeds], true)
         };
-        self.runtime.last_speed_index = selection.speed_index;
-        self.runtime.last_speed_frac = selection.speed_frac;
         (selection, max_capacity_w)
+    }
+
+    /// The curve-corrected capacity of every populated stage at the given
+    /// entering conditions, in stage order, with the populated count. The
+    /// last entry is the ladder's maximum. Pure: reads `&self` and mutates
+    /// nothing, so the committing bracket selection and the ideal delivery
+    /// ceiling share one computation.
+    pub(crate) fn curve_corrected_ladder(
+        &self,
+        heating: bool,
+        entering_temp_c: f64,
+        source_temp_c: f64,
+        flow_fraction_correction: f64,
+    ) -> ([f64; super::hvac_core::MAX_SPEEDS], usize) {
+        use super::hvac_core::MAX_SPEEDS;
+
+        let capacities_w = if heating {
+            &self.config.heating_capacities_w
+        } else {
+            &self.config.cooling_capacities_w
+        };
+        let num_speeds = capacities_w.len().min(MAX_SPEEDS);
+        let mut corrected = [0.0_f64; MAX_SPEEDS];
+        for (stage, &rated_w) in capacities_w.iter().take(num_speeds).enumerate() {
+            let cap_eval = self.interpolated_biquadratic(
+                stage * 2,
+                0.0,
+                num_speeds,
+                entering_temp_c,
+                source_temp_c,
+                flow_fraction_correction,
+            );
+            corrected[stage] = (rated_w * cap_eval.flow_adjusted).max(0.0);
+        }
+        (corrected, num_speeds)
     }
 
     fn apply_disabled_speeds_two_speed(&self, desired_index: usize) -> usize {

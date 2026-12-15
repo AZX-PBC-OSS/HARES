@@ -337,6 +337,20 @@ impl Equipment for HpCooler {
         self.inner.ideal_target()
     }
 
+    fn preview_hvac_call(&self, env: &EnvironmentState) -> bool {
+        self.inner.preview_hvac_call(env)
+    }
+
+    fn ideal_capacity_has_delivery(
+        &self,
+        env: &EnvironmentState,
+        target_c: f64,
+        solved_capacity_w: f64,
+    ) -> bool {
+        self.inner
+            .ideal_capacity_has_delivery(env, target_c, solved_capacity_w)
+    }
+
     fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
         self.inner.resolved_parameters()
     }
@@ -825,6 +839,20 @@ impl Equipment for GshpCooler {
         self.inner.ideal_target()
     }
 
+    fn preview_hvac_call(&self, env: &EnvironmentState) -> bool {
+        self.inner.preview_hvac_call(env)
+    }
+
+    fn ideal_capacity_has_delivery(
+        &self,
+        env: &EnvironmentState,
+        target_c: f64,
+        solved_capacity_w: f64,
+    ) -> bool {
+        self.inner
+            .ideal_capacity_has_delivery(env, target_c, solved_capacity_w)
+    }
+
     fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
         self.inner.resolved_parameters()
     }
@@ -1263,6 +1291,20 @@ impl Equipment for WshpCooler {
 
     fn ideal_target(&self) -> Option<(hares_types::ZoneId, f64)> {
         self.inner.ideal_target()
+    }
+
+    fn preview_hvac_call(&self, env: &EnvironmentState) -> bool {
+        self.inner.preview_hvac_call(env)
+    }
+
+    fn ideal_capacity_has_delivery(
+        &self,
+        env: &EnvironmentState,
+        target_c: f64,
+        solved_capacity_w: f64,
+    ) -> bool {
+        self.inner
+            .ideal_capacity_has_delivery(env, target_c, solved_capacity_w)
     }
 
     fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {

@@ -556,6 +556,46 @@ pub trait Equipment: Send + Sync {
         None
     }
 
+    /// Pure, non-committing Step 1c preview of this HVAC unit's direct
+    /// space-conditioning call.
+    ///
+    /// Returns `true` iff the unit currently has a direct call (thermostat
+    /// call, humidistat call, or forced-On override) under the schedule and
+    /// mode state prepared for this step, evaluating the same eligibility
+    /// gates the committing Step 2a [`Self::update_control`] applies without
+    /// mutating any FSM, deadband, lockout, economizer, or humidistat state.
+    /// A non-HVAC unit returns `false`.
+    fn preview_hvac_call(&self, _env: &EnvironmentState) -> bool {
+        false
+    }
+
+    /// Whether applying `solved_capacity_w` for `target_c` under this unit's
+    /// current control and override state will produce nonzero
+    /// space-conditioning delivery during [`Self::step`] (a magnitude above
+    /// 1.0 W in the unit's active heating/cooling sign).
+    ///
+    /// The window interlock reads this to distinguish a solver request the
+    /// unit will actually deliver from one suppressed by a forced-off,
+    /// outage, unavailable period, demand-response, lockout, load-fraction,
+    /// or capacity-fraction gate. A unit that is not ideal-capable returns
+    /// `false`.
+    fn ideal_capacity_has_delivery(
+        &self,
+        _env: &EnvironmentState,
+        _target_c: f64,
+        _solved_capacity_w: f64,
+    ) -> bool {
+        false
+    }
+
+    /// Refresh ideal-capacity-dependent staging (a heat pump's variable-speed
+    /// bracket and supplemental-resistance demand) after a rare post-Step-2a
+    /// actor-override reconciliation, without advancing per-step lockout
+    /// timers, deadband counters, or economizer state. The default is a
+    /// no-op: only equipment whose step reads staging resolved from
+    /// `ideal_capacity_w` overrides it.
+    fn refresh_ideal_capacity_staging(&mut self, _env: &EnvironmentState) {}
+
     /// The resolved parameters the physics uses, read back: the values
     /// this equipment steps with, after defaults, autosizing and
     /// overrides, each SI, under the name the resolved model reports it
