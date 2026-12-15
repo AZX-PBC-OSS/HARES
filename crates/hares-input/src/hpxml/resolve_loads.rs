@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
 
-use hares_equipment::hvac::cooling_config::DehumidifierConfig;
+use hares_equipment::hvac::cooling_config::{DehumidifierConfig, DehumidifierType};
 use hares_equipment::{EquipmentConfig, EvConfig, VentilationConfig};
 use hares_types::{FuelType, Warning, parse_trimmed_f64};
 
@@ -580,6 +580,15 @@ pub(super) fn resolve_scheduled_loads(
                     | ApplianceTag::Dehumidifier => None,
                 };
                 let node_id = element_id(node);
+                // The dehumidifier's product class fixes its 10 CFR 430
+                // Appendix X1 integrated-energy-factor test condition. Parsed
+                // once here so the missing-Type check below and the typed
+                // config both read one value.
+                let dehumidifier_type = if matches!(kind, ApplianceTag::Dehumidifier) {
+                    parse_dehumidifier_type(node)?
+                } else {
+                    None
+                };
                 let rated_kwh = node
                     .child(&EXTENSION)
                     .map(|ext| child_f64_in_system(ext, &ADJUSTED_ANNUALK_WH, node_id.as_deref()))
@@ -918,6 +927,9 @@ pub(super) fn resolve_scheduled_loads(
                             };
                             params.insert("target_rh".to_string(), json!(target_rh));
                         }
+                        if let Some(ty) = dehumidifier_type {
+                            params.insert("dehumidifier_type".to_string(), json!(ty));
+                        }
                     }
                     // Refrigerator and Freezer keep their annual energy
                     // unscaled: their `UsageMultiplier` flows through
@@ -1027,12 +1039,43 @@ pub(super) fn resolve_scheduled_loads(
                     spec.instance_name = Some(format!("{name} (Secondary)"));
                 }
                 if matches!(kind, ApplianceTag::Dehumidifier) {
-                    // HPXML's Dehumidifier schema has no Location element;
-                    // OS-HPXML and HARES both model every dehumidifier in the
-                    // one conditioned zone. A building with no conditioned
-                    // zone cannot host one, so the spec is rejected instead of
-                    // silently landing on a guessed zone.
+                    // HPXML's Dehumidifier schema carries a `<Location>` element,
+                    // but OpenStudio-HPXML's `apply_dehumidifiers` ignores it
+                    // and places every dehumidifier in the conditioned space, so
+                    // HARES follows. A building with no conditioned zone cannot
+                    // host one, so the spec is rejected instead of silently
+                    // landing on a guessed zone.
                     let zone_id = super::resolve_hvac::conditioned_zone_id(building, name)?;
+                    // The autosize rebuild reconstructs the typed config from
+                    // the raw parameters, so the resolved conditioned zone must
+                    // ride the params like every other equipment class.
+                    spec.parameters
+                        .insert("zone_id".to_string(), json!(zone_id));
+                    let energy_factor =
+                        spec.parameters.get("energy_factor").and_then(Value::as_f64);
+                    let integrated_energy_factor = spec
+                        .parameters
+                        .get("integrated_energy_factor")
+                        .and_then(Value::as_f64);
+                    // An IEF-only rating cannot be converted without its
+                    // product class: fail closed with the canonical path
+                    // rather than substituting a test condition.
+                    if energy_factor.is_none()
+                        && integrated_energy_factor.is_some()
+                        && dehumidifier_type.is_none()
+                    {
+                        return Err(HpxmlError::MissingField {
+                            path: "Dehumidifier/Type",
+                            system_kind: "Dehumidifier",
+                            system_id: spec
+                                .system_id
+                                .clone()
+                                .unwrap_or_else(|| "unknown".to_string()),
+                            reason: "an integrated_energy_factor-only dehumidifier must \
+                                     declare its `<Type>` (`portable` or `whole-home`) to \
+                                     fix the 10 CFR 430 Appendix X1 conversion test condition",
+                        });
+                    }
                     let cfg = DehumidifierConfig {
                         equipment_id: None,
                         zone_id: Some(zone_id),
@@ -1040,11 +1083,9 @@ pub(super) fn resolve_scheduled_loads(
                             .parameters
                             .get("capacity_liters_per_day")
                             .and_then(Value::as_f64),
-                        energy_factor: spec.parameters.get("energy_factor").and_then(Value::as_f64),
-                        integrated_energy_factor: spec
-                            .parameters
-                            .get("integrated_energy_factor")
-                            .and_then(Value::as_f64),
+                        energy_factor,
+                        integrated_energy_factor,
+                        dehumidifier_type,
                         fraction_served: spec
                             .parameters
                             .get("fraction_served")
@@ -1554,6 +1595,29 @@ enum ApplianceSite {
     Zone(u16),
     /// Outside the dwelling unit: no gain to any zone.
     OutsideUnit,
+}
+
+/// Parse the canonical HPXML `<Dehumidifier><Type>` value into its product
+/// class, case-insensitively. Absent -> `None`; empty or unrecognized ->
+/// [`HpxmlError::InvalidField`]. The class fixes the 10 CFR 430 Appendix X1
+/// integrated-energy-factor test condition used to convert an IEF rating.
+fn parse_dehumidifier_type(node: &XmlNode) -> Result<Option<DehumidifierType>, HpxmlError> {
+    let Some(raw) = child_text(node, &TYPE) else {
+        return Ok(None);
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "portable" => Ok(Some(DehumidifierType::Portable)),
+        "whole-home" => Ok(Some(DehumidifierType::WholeHome)),
+        _ => Err(HpxmlError::InvalidField {
+            path: "Dehumidifier/Type",
+            system_kind: "Dehumidifier",
+            system_id: element_id(node).unwrap_or_else(|| "unknown".to_string()),
+            value_received: raw,
+            reason: "must be `portable` or `whole-home` per the HPXML Dehumidifier \
+                     schema and 10 CFR 430 Appendix X1"
+                .into(),
+        }),
+    }
 }
 
 /// The default location of an appliance with no `Location`, as

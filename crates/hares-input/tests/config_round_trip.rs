@@ -309,6 +309,7 @@ fn sample_dehumidifier_config() -> DehumidifierConfig {
         capacity_liters_per_day: Some(25.0),
         energy_factor: Some(2.0),
         integrated_energy_factor: Some(2.4),
+        dehumidifier_type: None,
         fraction_served: Some(1.0),
         target_rh: Some(0.50),
         part_load_curve_coeffs: None,
@@ -907,6 +908,32 @@ fn plf_cd_round_trips_and_is_omitted_when_absent() {
     let mut room = sample_room_ac_config();
     room.plf_cd = Some(0.25);
     assert_round_trip(room);
+}
+
+/// A numeric dehumidifier operating-temperature override round-trips through
+/// JSON and TOML, an explicit disable round-trips through JSON, and an omitted
+/// limit is skipped so the serialized form is unchanged for configs that never
+/// set it.
+#[test]
+fn dehumidifier_operating_limit_round_trips_and_is_omitted_when_absent() {
+    let mut overridden = sample_dehumidifier_config();
+    overridden.min_operating_temp_c = Some(Some(5.0));
+    overridden.max_operating_temp_c = Some(Some(45.0));
+    assert_round_trip(overridden.clone());
+    assert_toml_round_trip(overridden);
+
+    let mut disabled = sample_dehumidifier_config();
+    disabled.min_operating_temp_c = Some(None);
+    disabled.max_operating_temp_c = Some(None);
+    assert_round_trip(disabled);
+
+    let omitted = sample_dehumidifier_config();
+    let value = serde_json::to_value(&omitted).unwrap();
+    assert!(
+        value.get("min_operating_temp_c").is_none(),
+        "an omitted limit must be skipped in the serialized form"
+    );
+    assert!(value.get("max_operating_temp_c").is_none());
 }
 
 #[test]

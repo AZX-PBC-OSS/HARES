@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::time::Duration;
 
 use hares_physics::biquadratic::BiquadraticCurve;
+use hares_physics::biquadratic::biquadratic;
 use hares_physics::biquadratic::cubic;
 use hares_physics::constants::LATENT_HEAT_VAPORISATION_0C_J_KG;
 use hares_types::{
@@ -19,10 +20,12 @@ use hares_types::telemetry_keys as tk;
 
 use crate::{Equipment, EquipmentConfig, EquipmentRegistry, load_versioned, try_save_versioned};
 
-use super::ac_config::DehumidifierConfig;
+use super::ac_config::{DehumidifierConfig, DehumidifierType};
 use super::dehumidifier_defaults::{
     DEFAULT_CURVE_DB_BOUNDS_C, DEFAULT_CURVE_RH_BOUNDS, DEFAULT_ENERGY_FACTOR_CURVE,
-    DEFAULT_PLF_CURVE_COEFFS, DEFAULT_PLF_MAX, DEFAULT_PLF_MIN, DEFAULT_WATER_REMOVAL_CURVE,
+    DEFAULT_MAX_OPERATING_TEMP_C, DEFAULT_MIN_OPERATING_TEMP_C, DEFAULT_PLF_CURVE_COEFFS,
+    DEFAULT_PLF_MAX, DEFAULT_PLF_MIN, DEFAULT_WATER_REMOVAL_CURVE, IEF_PORTABLE_RATING_DB_C,
+    IEF_WHOLE_HOME_RATING_DB_C, RATED_RH,
 };
 use super::helpers::{resolve_served_zone, served_zone_ports};
 use crate::config::{constructor_equipment_id, constructor_zone_id, equipment_id_from_config};
@@ -51,17 +54,6 @@ const DEFAULT_TARGET_RH_FRACTION: f64 = 0.50;
 const DEFAULT_DEADBAND_HALF_WIDTH_RH_FRACTION: f64 = 0.0125;
 const RH_MIN_FRACTION: f64 = 0.0;
 const RH_MAX_FRACTION: f64 = 1.0;
-// Default inlet air temperature operating limits for the dehumidifier
-// compressor. OpenStudio-HPXML `hvac.rb` sets
-// `setMinimumDryBulbTemperatureforDehumidifierOperation(10)` and
-// `setMaximumDryBulbTemperatureforDehumidifierOperation(40)`; EnergyPlus
-// ZoneDehumidifier.cc:687-688 gates the unit when the inlet air temperature
-// falls outside [MinInletAirTemp, MaxInletAirTemp]. The limits are inclusive:
-// a unit at exactly 10.0 C or 40.0 C still operates, and `None` disables a
-// limit.
-const DEFAULT_MIN_OPERATING_TEMP_C: f64 = 10.0;
-const DEFAULT_MAX_OPERATING_TEMP_C: f64 = 40.0;
-
 const WATTS_PER_KILOWATT_HOUR: f64 = 3_600_000.0;
 // Identity curve for the pre-init state, before `init` installs the default
 // Winkler curves; `init` always runs before the first step.
@@ -559,15 +551,51 @@ impl Dehumidifier {
             .capacity_liters_per_day
             .unwrap_or(DEFAULT_RATED_WATER_REMOVAL_L_DAY);
 
-        if cfg.integrated_energy_factor.is_some() {
-            tracing::warn!(
-                equipment = %self.descriptor.name,
-                "integrated_energy_factor (IEF, composite rating per 10 CFR Part 430 \
-                 Appendix X1) is not supported; only the single-condition Energy Factor \
-                 (EF, AHAM DH-1-2008) model is implemented. IEF value will be ignored."
-            );
+        // An explicit `energy_factor` takes precedence over an
+        // `integrated_energy_factor`. An IEF-only rating is converted from its
+        // 10 CFR 430 Appendix X1 test condition to the AHAM 80 F rated
+        // condition with the raw Winkler curves, matching OpenStudio-HPXML's
+        // `convert_dehumidifier_ief_to_ef`: the curve value at the IEF
+        // condition divides the rated capacity (inverting the curve so a
+        // later step at that condition recovers the stated capacity) and the
+        // energy factor. A missing capacity keeps the unscaled 30 L/day
+        // programmatic default. Off-cycle parasitic draw is not inferred from
+        // IEF; the OpenStudio-HPXML composite-IEF approximation is recorded in
+        // docs/PHYSICS_DECISIONS.md.
+        match (cfg.energy_factor, cfg.integrated_energy_factor) {
+            (Some(ef), _) => self.rated_energy_factor_l_kwh = ef,
+            (None, Some(ief)) => {
+                let dehumidifier_type = cfg.dehumidifier_type.ok_or_else(|| {
+                    HaresError::Equipment(
+                        "Dehumidifier: integrated_energy_factor requires dehumidifier_type \
+                         (`portable` or `whole-home`) to convert per 10 CFR 430 Appendix X1"
+                            .to_string(),
+                    )
+                })?;
+                let ief_db_c = match dehumidifier_type {
+                    DehumidifierType::Portable => IEF_PORTABLE_RATING_DB_C,
+                    DehumidifierType::WholeHome => IEF_WHOLE_HOME_RATING_DB_C,
+                };
+                let wr_ief = biquadratic(&DEFAULT_WATER_REMOVAL_CURVE, ief_db_c, RATED_RH);
+                let ef_ief = biquadratic(&DEFAULT_ENERGY_FACTOR_CURVE, ief_db_c, RATED_RH);
+                if !wr_ief.is_finite() || !ef_ief.is_finite() || wr_ief <= 0.0 || ef_ief <= 0.0 {
+                    return Err(HaresError::InvariantViolation {
+                        check_name: "dehumidifier_ief_curve_divisor".to_string(),
+                        value: if !wr_ief.is_finite() || wr_ief <= 0.0 {
+                            wr_ief
+                        } else {
+                            ef_ief
+                        },
+                        tolerance: 0.0,
+                    });
+                }
+                self.rated_energy_factor_l_kwh = ief / ef_ief;
+                if let Some(cap) = cfg.capacity_liters_per_day {
+                    self.rated_water_removal_l_day = cap / wr_ief;
+                }
+            }
+            (None, None) => self.rated_energy_factor_l_kwh = 1.8,
         }
-        self.rated_energy_factor_l_kwh = cfg.energy_factor.unwrap_or(1.8);
 
         self.fraction_load_served = cfg.fraction_served.unwrap_or(1.0).clamp(0.0, 1.0);
 
@@ -581,12 +609,16 @@ impl Dehumidifier {
 
         self.off_cycle_parasitic_load_w = cfg.off_cycle_parasitic_load_w;
 
-        if cfg.min_operating_temp_c.is_some() {
-            self.min_operating_temp_c = cfg.min_operating_temp_c;
-        }
-        if cfg.max_operating_temp_c.is_some() {
-            self.max_operating_temp_c = cfg.max_operating_temp_c;
-        }
+        // An omitted limit keeps the documented default; an explicit `null`
+        // (`Some(None)`) disables the lockout on that side; a number overrides
+        // it. Assigning the outer option directly would let every omitted
+        // field disable the lockout instead of applying the default.
+        self.min_operating_temp_c = cfg
+            .min_operating_temp_c
+            .unwrap_or(Some(DEFAULT_MIN_OPERATING_TEMP_C));
+        self.max_operating_temp_c = cfg
+            .max_operating_temp_c
+            .unwrap_or(Some(DEFAULT_MAX_OPERATING_TEMP_C));
 
         let target_rh_raw = cfg.target_rh.unwrap_or(DEFAULT_TARGET_RH_FRACTION);
         self.target_rh = parse_rh_fraction(target_rh_raw, "target_rh")?;
@@ -1316,7 +1348,10 @@ mod tests {
         telemetry_keys as tk,
     };
 
-    use super::{Dehumidifier, KG_PER_LITER_WATER, SECONDS_PER_DAY};
+    use super::{
+        Dehumidifier, IEF_PORTABLE_RATING_DB_C, IEF_WHOLE_HOME_RATING_DB_C, KG_PER_LITER_WATER,
+        SECONDS_PER_DAY,
+    };
     use crate::{Equipment, EquipmentConfig, EquipmentRegistry};
 
     const TOLERANCE_REL: f64 = 1e-9;
@@ -1401,6 +1436,7 @@ mod tests {
                 capacity_liters_per_day: Some(70.0 * 0.473_176_5),
                 energy_factor: Some(2.0),
                 integrated_energy_factor: None,
+                dehumidifier_type: None,
                 fraction_served: None,
                 target_rh: Some(50.0),
                 part_load_curve_coeffs: None,
@@ -1411,6 +1447,24 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    /// Rebuild a dehumidifier config with explicit operating-temperature
+    /// limits: `Some(None)` disables a side, `Some(Some(c))` overrides it, and
+    /// `None` keeps the documented default.
+    fn with_operating_limits(
+        base: &EquipmentConfig,
+        min: Option<Option<f64>>,
+        max: Option<Option<f64>>,
+    ) -> EquipmentConfig {
+        let mut typed = base
+            .typed::<crate::DehumidifierConfig>()
+            .expect("dehumidifier config")
+            .clone();
+        typed.min_operating_temp_c = min;
+        typed.max_operating_temp_c = max;
+        EquipmentConfig::from_typed(base.name.clone(), "Dehumidifier".to_string(), typed)
+            .expect("config")
     }
 
     fn ports() -> PortSlots {
@@ -1646,13 +1700,9 @@ mod tests {
         approx_eq(slots.thermal[0].latent_gain_w, -latent_removal_w);
     }
 
-    /// Checkpoint restore contract: a restored core output must satisfy the
-    /// workspace's own `validate_core_contract` (presence rules and the
-    /// mode/flow guard). Pre-fix, the restore published
-    /// `CoreOutput::default()` - all fields `None` against the declared
-    /// ELECTRIC/HAS_MODE/REACTIVE capabilities. The dehumidifier's
-    /// checkpoint carries no committed power, so the restore publishes the
-    /// zero-flow truth (mode `Off`) - the same face the fix implements.
+    /// Checkpoint restore publishes zero committed power and an idle mode that
+    /// satisfies `validate_core_contract`'s presence and mode/flow rules for
+    /// the declared ELECTRIC/HAS_MODE/REACTIVE capabilities.
     #[test]
     fn restored_checkpoint_output_satisfies_the_core_contract() {
         let cfg = config();
@@ -1941,10 +1991,9 @@ mod tests {
         // so water removal must be strictly less than at rated conditions.
         // Disable temperature lockout for this test - it validates curve shape
         // at low temperature, not the operating limit gate.
-        let mut eq_cold = Dehumidifier::new(cfg.clone());
-        eq_cold.init(&cfg, &env(0.60)).unwrap();
-        eq_cold.min_operating_temp_c = None;
-        eq_cold.max_operating_temp_c = None;
+        let cfg_cold = with_operating_limits(&cfg, Some(None), Some(None));
+        let mut eq_cold = Dehumidifier::new(cfg_cold.clone());
+        eq_cold.init(&cfg_cold, &env(0.60)).unwrap();
         eq_cold
             .apply_control(&ControlSignal::ModeOverride {
                 mode: OperatingMode::Cooling,
@@ -2172,6 +2221,7 @@ mod tests {
                     capacity_liters_per_day: Some(70.0 * 0.473_176_5),
                     energy_factor: Some(2.0),
                     integrated_energy_factor: None,
+                    dehumidifier_type: None,
                     fraction_served: None,
                     target_rh: Some(50.0),
                     part_load_curve_coeffs: coeffs,
@@ -2275,6 +2325,7 @@ mod tests {
                 capacity_liters_per_day: Some(70.0 * 0.473_176_5),
                 energy_factor: Some(2.0),
                 integrated_energy_factor: None,
+                dehumidifier_type: None,
                 fraction_served: None,
                 target_rh: Some(50.0),
                 part_load_curve_coeffs: None,
@@ -2311,6 +2362,7 @@ mod tests {
                 capacity_liters_per_day: Some(70.0 * 0.473_176_5),
                 energy_factor: Some(2.0),
                 integrated_energy_factor: None,
+                dehumidifier_type: None,
                 fraction_served: None,
                 target_rh: Some(50.0),
                 part_load_curve_coeffs: None,
@@ -2481,6 +2533,7 @@ mod tests {
                     capacity_liters_per_day: Some(70.0 * 0.473_176_5),
                     energy_factor: Some(2.0),
                     integrated_energy_factor: None,
+                    dehumidifier_type: None,
                     fraction_served: None,
                     target_rh: Some(50.0),
                     part_load_curve_coeffs: coeffs,
@@ -2592,73 +2645,194 @@ mod tests {
         );
     }
 
-    /// Providing `integrated_energy_factor` without `energy_factor` must
-    /// fall back to the default EF (1.8 L/kWh) because IEF is not supported.
-    ///
-    /// At rated conditions (26.7°C / 60% RH, PLR=1.0, RTF=1.0), the
-    /// electric power directly reflects the energy factor used. If IEF=3.0
-    /// were accepted, power would be ~460 W; with the correct default EF=1.8,
-    /// power is ~767 W - matching a control dehumidifier with no EF set.
+    /// A dehumidifier config with an integrated-energy-factor-only rating.
+    fn ief_config(
+        name: &str,
+        capacity_liters_per_day: Option<f64>,
+        integrated_energy_factor: f64,
+        dehumidifier_type: Option<crate::DehumidifierType>,
+    ) -> EquipmentConfig {
+        EquipmentConfig::from_typed(
+            name.to_string(),
+            "Dehumidifier".to_string(),
+            crate::DehumidifierConfig {
+                equipment_id: Some(9),
+                zone_id: Some(1),
+                capacity_liters_per_day,
+                energy_factor: None,
+                integrated_energy_factor: Some(integrated_energy_factor),
+                dehumidifier_type,
+                fraction_served: None,
+                target_rh: Some(50.0),
+                part_load_curve_coeffs: None,
+                plf_min: None,
+                off_cycle_parasitic_load_w: None,
+                min_operating_temp_c: None,
+                max_operating_temp_c: None,
+            },
+        )
+        .unwrap()
+    }
+
+    fn resolved_param(eq: &Dehumidifier, name: &str) -> f64 {
+        eq.resolved_parameters()
+            .into_iter()
+            .find(|p| p.name == name)
+            .unwrap_or_else(|| panic!("resolved parameter '{name}' must be published"))
+            .value
+    }
+
+    /// Step a unit at a fixed dry-bulb/RH and return the delivered water
+    /// removal and electric power.
+    fn step_at(eq: &mut Dehumidifier, cfg: &EquipmentConfig, temp_c: f64, rh: f64) -> (f64, f64) {
+        let env = env_with_temp(temp_c, rh);
+        eq.init(cfg, &env).unwrap();
+        eq.update_control(&env);
+        let mut slots = ports();
+        eq.step(&env, Duration::from_secs(60), &mut slots).unwrap();
+        (
+            eq.telemetry().get(tk::WATER_REMOVAL_L_DAY).unwrap(),
+            eq.telemetry().get(tk::ELECTRIC_POWER_W).unwrap(),
+        )
+    }
+
+    /// A portable IEF-only rating converts from its 10 CFR 430 Appendix X1
+    /// 65 F test condition to the AHAM 80 F rated capacity and energy factor
+    /// (OpenStudio-HPXML `convert_dehumidifier_ief_to_ef`). Stepping at the
+    /// 65 F test condition then recovers the stated capacity and IEF exactly.
     #[test]
-    fn ief_only_falls_back_to_default_ef() {
-        let cfg_ief_only = EquipmentConfig::from_typed(
-            "IEF-only Test".to_string(),
-            "Dehumidifier".to_string(),
-            crate::DehumidifierConfig {
-                equipment_id: Some(9),
-                zone_id: Some(1),
-                capacity_liters_per_day: Some(70.0 * 0.473_176_5),
-                energy_factor: None,
-                integrated_energy_factor: Some(3.0),
-                fraction_served: None,
-                target_rh: Some(50.0),
-                part_load_curve_coeffs: None,
-                plf_min: None,
-                off_cycle_parasitic_load_w: None,
-                min_operating_temp_c: None,
-                max_operating_temp_c: None,
-            },
-        )
-        .unwrap();
-        let cfg_no_ef = EquipmentConfig::from_typed(
-            "No-EF Control".to_string(),
-            "Dehumidifier".to_string(),
-            crate::DehumidifierConfig {
-                equipment_id: Some(9),
-                zone_id: Some(1),
-                capacity_liters_per_day: Some(70.0 * 0.473_176_5),
-                energy_factor: None,
-                integrated_energy_factor: None,
-                fraction_served: None,
-                target_rh: Some(50.0),
-                part_load_curve_coeffs: None,
-                plf_min: None,
-                off_cycle_parasitic_load_w: None,
-                min_operating_temp_c: None,
-                max_operating_temp_c: None,
-            },
-        )
-        .unwrap();
+    fn portable_ief_converts_to_aham_rated_values_and_round_trips() {
+        let cap_l_day = 40.0 * 0.473_176_473;
+        let cfg = ief_config(
+            "Portable IEF",
+            Some(cap_l_day),
+            1.5,
+            Some(crate::DehumidifierType::Portable),
+        );
+        let mut eq = Dehumidifier::new(cfg.clone());
+        let (water_l_day, power_w) = step_at(&mut eq, &cfg, IEF_PORTABLE_RATING_DB_C, 0.60);
 
-        let mut eq_ief = Dehumidifier::new(cfg_ief_only.clone());
-        eq_ief.init(&cfg_ief_only, &env(0.60)).unwrap();
-        eq_ief.update_control(&env(0.60));
-        let mut slots_ief = ports();
-        eq_ief
-            .step(&env(0.60), Duration::from_secs(60), &mut slots_ief)
+        approx_eq(
+            resolved_param(&eq, "rated_water_removal_l_day"),
+            29.130_780_404_836,
+        );
+        approx_eq(
+            resolved_param(&eq, "rated_energy_factor_l_kwh"),
+            1.928_533_472_829,
+        );
+        approx_eq(water_l_day, cap_l_day);
+        let energy_kwh_per_day = power_w * 24.0 / 1000.0;
+        approx_eq(water_l_day / energy_kwh_per_day, 1.5);
+    }
+
+    /// A whole-home IEF-only rating converts from its 10 CFR 430 Appendix X1
+    /// 73 F test condition and round-trips at that condition.
+    #[test]
+    fn whole_home_ief_converts_to_aham_rated_values_and_round_trips() {
+        let cap_l_day = 40.0 * 0.473_176_473;
+        let cfg = ief_config(
+            "Whole-Home IEF",
+            Some(cap_l_day),
+            1.5,
+            Some(crate::DehumidifierType::WholeHome),
+        );
+        let mut eq = Dehumidifier::new(cfg.clone());
+        let (water_l_day, power_w) = step_at(&mut eq, &cfg, IEF_WHOLE_HOME_RATING_DB_C, 0.60);
+
+        approx_eq(
+            resolved_param(&eq, "rated_water_removal_l_day"),
+            22.775_662_903_312,
+        );
+        approx_eq(
+            resolved_param(&eq, "rated_energy_factor_l_kwh"),
+            1.668_635_360_845,
+        );
+        approx_eq(water_l_day, cap_l_day);
+        let energy_kwh_per_day = power_w * 24.0 / 1000.0;
+        approx_eq(water_l_day / energy_kwh_per_day, 1.5);
+    }
+
+    /// An IEF-only rating without a stated capacity keeps the unscaled 30
+    /// L/day programmatic default (the IEF test condition scales only a
+    /// stated capacity).
+    #[test]
+    fn ief_without_capacity_keeps_the_default_rated_capacity() {
+        let cfg = ief_config(
+            "IEF No Capacity",
+            None,
+            1.5,
+            Some(crate::DehumidifierType::Portable),
+        );
+        let mut eq = Dehumidifier::new(cfg.clone());
+        eq.init(&cfg, &env(0.60)).unwrap();
+        approx_eq(resolved_param(&eq, "rated_water_removal_l_day"), 30.0);
+        approx_eq(
+            resolved_param(&eq, "rated_energy_factor_l_kwh"),
+            1.928_533_472_829,
+        );
+    }
+
+    #[test]
+    fn ief_does_not_infer_an_off_cycle_parasitic_load() {
+        let cfg = ief_config(
+            "IEF Without Parasitic",
+            Some(18.9),
+            1.5,
+            Some(crate::DehumidifierType::Portable),
+        );
+        let mut eq = Dehumidifier::new(cfg.clone());
+        let environment = env(0.40);
+        eq.init(&cfg, &environment).unwrap();
+        assert_eq!(eq.update_control(&environment), OperatingMode::Off);
+        let mut slots = ports();
+        eq.step(&environment, Duration::from_secs(60), &mut slots)
             .unwrap();
-        let power_ief = eq_ief.telemetry().get(tk::ELECTRIC_POWER_W).unwrap();
+        assert_eq!(eq.telemetry().get(tk::ELECTRIC_POWER_W), Some(0.0));
+        assert_eq!(eq.telemetry().get(tk::PARASITIC_ELECTRIC_W), Some(0.0));
+        assert_eq!(slots.electrical.load_power_w, 0.0);
+    }
 
-        let mut eq_none = Dehumidifier::new(cfg_no_ef.clone());
-        eq_none.init(&cfg_no_ef, &env(0.60)).unwrap();
-        eq_none.update_control(&env(0.60));
-        let mut slots_none = ports();
-        eq_none
-            .step(&env(0.60), Duration::from_secs(60), &mut slots_none)
-            .unwrap();
-        let power_none = eq_none.telemetry().get(tk::ELECTRIC_POWER_W).unwrap();
+    #[test]
+    fn ief_conversion_emits_no_unsupported_rating_warning() {
+        let cfg = ief_config(
+            "Supported IEF",
+            Some(18.9),
+            1.5,
+            Some(crate::DehumidifierType::Portable),
+        );
+        let capture = crate::tracing_capture::WarningCapture::new("not supported");
+        {
+            let _guard = capture.install();
+            let mut eq = Dehumidifier::new(cfg.clone());
+            eq.init(&cfg, &env(0.60)).unwrap();
+        }
+        assert_eq!(
+            capture.count(),
+            0,
+            "a supported IEF conversion must not emit the obsolete unsupported-rating warning"
+        );
+    }
 
-        approx_eq(power_ief, power_none);
+    /// An IEF-only rating with no product class cannot be converted: the
+    /// config validation fails closed naming `dehumidifier_type`, and init
+    /// refuses the same state.
+    #[test]
+    fn ief_without_type_fails_closed() {
+        let cfg = ief_config("IEF No Type", Some(18.9), 1.5, None);
+        let typed: crate::DehumidifierConfig = cfg.typed().unwrap();
+        let err = typed
+            .validate()
+            .expect_err("IEF without a dehumidifier_type must fail validation");
+        assert!(
+            err.to_string().contains("dehumidifier_type"),
+            "the validation error must name dehumidifier_type, got: {err}"
+        );
+
+        let mut eq = Dehumidifier::new(cfg.clone());
+        assert!(
+            eq.init(&cfg, &env(0.60)).is_err(),
+            "init must fail closed on an IEF-only rating with no product class"
+        );
     }
 
     /// Providing both `energy_factor` and `integrated_energy_factor`
@@ -2678,6 +2852,7 @@ mod tests {
                 capacity_liters_per_day: Some(70.0 * 0.473_176_5),
                 energy_factor: Some(2.0),
                 integrated_energy_factor: Some(3.0),
+                dehumidifier_type: None,
                 fraction_served: None,
                 target_rh: Some(50.0),
                 part_load_curve_coeffs: None,
@@ -2697,6 +2872,7 @@ mod tests {
                 capacity_liters_per_day: Some(70.0 * 0.473_176_5),
                 energy_factor: Some(2.0),
                 integrated_energy_factor: None,
+                dehumidifier_type: None,
                 fraction_served: None,
                 target_rh: Some(50.0),
                 part_load_curve_coeffs: None,
@@ -2741,6 +2917,7 @@ mod tests {
                 capacity_liters_per_day: Some(70.0 * 0.473_176_5),
                 energy_factor: Some(2.0),
                 integrated_energy_factor: None,
+                dehumidifier_type: None,
                 fraction_served: None,
                 target_rh: Some(50.0),
                 part_load_curve_coeffs: None,
@@ -2923,18 +3100,13 @@ mod tests {
         assert_eq!(eq.telemetry().get(tk::TEMPERATURE_LOCKOUT), Some(0.0));
     }
 
-    /// When both `min_operating_temp_c` and `max_operating_temp_c` are `None`,
-    /// the temperature lockout is disabled and the unit operates as it did
-    /// before the feature was added (backward compatible).
+    /// Explicit null minimum and maximum operating temperatures disable both
+    /// lockouts, so humidity control still runs outside the default band.
     #[test]
-    fn temp_limits_none_disables_lockout_backward_compatible() {
-        let cfg = config();
+    fn explicit_null_operating_limits_disable_lockout() {
+        let cfg = with_operating_limits(&config(), Some(None), Some(None));
         let mut eq = Dehumidifier::new(cfg.clone());
         eq.init(&cfg, &env(0.60)).unwrap();
-
-        // Override internal limits to None - lockout disabled.
-        eq.min_operating_temp_c = None;
-        eq.max_operating_temp_c = None;
 
         // At 5°C (well below typical lockout thresholds), the unit must still
         // run when RH is high because the lockout is disabled.
@@ -2955,6 +3127,28 @@ mod tests {
         assert!(eq.telemetry().get(tk::ELECTRIC_POWER_W).unwrap() > 0.0);
         assert_eq!(eq.telemetry().get(tk::IS_ON), Some(1.0));
         assert_eq!(eq.telemetry().get(tk::TEMPERATURE_LOCKOUT), Some(0.0));
+    }
+
+    /// Reinitializing with a different operating-limit config applies the new
+    /// state rather than retaining the previous limit.
+    #[test]
+    fn reinit_applies_the_configured_operating_limits() {
+        let disabled = with_operating_limits(&config(), Some(None), Some(None));
+        let mut eq = Dehumidifier::new(disabled.clone());
+        eq.init(&disabled, &env(0.60)).unwrap();
+        assert_eq!(
+            eq.update_control(&env_with_temp(5.0, 0.60)),
+            OperatingMode::Cooling,
+            "the disabled config must run below the default minimum"
+        );
+
+        let defaulted = config();
+        eq.init(&defaulted, &env(0.60)).unwrap();
+        assert_eq!(
+            eq.update_control(&env_with_temp(5.0, 0.60)),
+            OperatingMode::Off,
+            "reinitializing with the default config must re-enable the lockout"
+        );
     }
 
     /// The dehumidifier's draw blends two responses: the on-cycle compressor
@@ -3100,6 +3294,7 @@ mod tests {
                 capacity_liters_per_day: Some(70.0 * 0.473_176_5),
                 energy_factor: Some(2.0),
                 integrated_energy_factor: None,
+                dehumidifier_type: None,
                 fraction_served,
                 target_rh: Some(50.0),
                 part_load_curve_coeffs: None,
@@ -3199,10 +3394,9 @@ mod tests {
     /// the curve, not the lockout, is what shuts the unit off.
     #[test]
     fn nonpositive_energy_factor_curve_cuts_off_cleanly() {
-        let cfg = cutoff_config(Some(5.0), None);
+        let cfg = with_operating_limits(&cutoff_config(Some(5.0), None), None, Some(None));
         let mut eq = Dehumidifier::new(cfg.clone());
         eq.init(&cfg, &env(0.60)).unwrap();
-        eq.max_operating_temp_c = None;
         eq.apply_control(&ControlSignal::ModeOverride {
             mode: OperatingMode::Cooling,
         })
@@ -3335,12 +3529,14 @@ mod tests {
 
     #[test]
     fn non_finite_zone_temperature_fails_closed() {
-        let cfg = config();
-        let mut eq = Dehumidifier::new(cfg.clone());
-        eq.init(&cfg, &env(0.60)).unwrap();
-        let mut environment = env(0.60);
-        environment.zones[0].temperature_c = f64::NAN;
-        assert_step_fails_closed(&mut eq, &environment, "dehumidifier_zone_temp_finite");
+        for temperature_c in [f64::NAN, f64::INFINITY] {
+            let cfg = config();
+            let mut eq = Dehumidifier::new(cfg.clone());
+            eq.init(&cfg, &env(0.60)).unwrap();
+            let mut environment = env(0.60);
+            environment.zones[0].temperature_c = temperature_c;
+            assert_step_fails_closed(&mut eq, &environment, "dehumidifier_zone_temp_finite");
+        }
     }
 
     #[test]
@@ -3365,12 +3561,14 @@ mod tests {
 
     #[test]
     fn non_finite_bus_voltage_fails_closed() {
-        let cfg = config();
-        let mut eq = Dehumidifier::new(cfg.clone());
-        eq.init(&cfg, &env(0.60)).unwrap();
-        let mut environment = env(0.60);
-        environment.grid.voltage_pu = f64::INFINITY;
-        assert_step_fails_closed(&mut eq, &environment, "dehumidifier_bus_voltage_finite");
+        for voltage_pu in [f64::NAN, f64::INFINITY] {
+            let cfg = config();
+            let mut eq = Dehumidifier::new(cfg.clone());
+            eq.init(&cfg, &env(0.60)).unwrap();
+            let mut environment = env(0.60);
+            environment.grid.voltage_pu = voltage_pu;
+            assert_step_fails_closed(&mut eq, &environment, "dehumidifier_bus_voltage_finite");
+        }
     }
 
     #[test]
@@ -3496,11 +3694,9 @@ mod tests {
             );
         }
 
-        let cfg = config();
+        let cfg = with_operating_limits(&config(), Some(None), Some(None));
         let mut eq = Dehumidifier::new(cfg.clone());
         eq.init(&cfg, &env(0.60)).unwrap();
-        eq.min_operating_temp_c = None;
-        eq.max_operating_temp_c = None;
         assert_eq!(
             eq.update_control(&env_with_temp(9.9, 0.60)),
             OperatingMode::Cooling

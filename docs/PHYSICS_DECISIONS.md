@@ -3762,3 +3762,17 @@ comment records the EnergyPlus reference
 `RhoH2O(15.7) = 998.951388651686 kg/m^3 = 0.998951388652 kg/L`,
 `0.104861134831 %` below unity, so the approximation's error is stated at its
 actual magnitude rather than the previously claimed `+/-0.35 %` at 26.7 C.
+
+An `integrated_energy_factor`-only rating is converted from its 10 CFR 430
+Appendix X1 test condition to the AHAM 80 F rated capacity and energy factor
+with the same raw curves, matching OpenStudio-HPXML's
+`convert_dehumidifier_ief_to_ef`: the curve value at 65 F (portable) or 73 F
+(whole-home), 60 % RH divides the rated capacity and the energy factor, so a
+step at the test condition recovers the stated rating. An explicit
+`energy_factor` takes precedence, and an IEF-only rating whose product class is
+absent fails closed at both config validation and HPXML resolution rather than
+substituting a test condition. This is the OpenStudio-HPXML composite-rating
+approximation: the IEF is treated as a pure efficiency rating at the test
+condition, and the off-cycle parasitic draw is never inferred from it, so a unit
+whose composite IEF folds in a parasitic component keeps the config's explicit
+`off_cycle_parasitic_load_w` (or zero).

@@ -128,7 +128,9 @@ pub use generator::GeneratorConfig;
 pub use generator::GeneratorEfficiencyCurvePoint;
 pub use hares_types::Telemetry;
 pub use hares_types::{CoreFlows, CoreOutput, CorePerformance, CoreState};
-pub use hvac::cooling_config::{CentralAirConditionerConfig, DehumidifierConfig, RoomAcConfig};
+pub use hvac::cooling_config::{
+    CentralAirConditionerConfig, DehumidifierConfig, DehumidifierType, RoomAcConfig,
+};
 pub use hvac::curve_config::{
     HvacCurveBoundsConfig, HvacCurveRatingPointConfig, HvacCurveSetConfig,
     HvacStageCurveBoundsConfig, HvacStageCurvesConfig,

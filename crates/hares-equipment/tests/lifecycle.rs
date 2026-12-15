@@ -819,6 +819,7 @@ fn typed_config_for_class(class: &str) -> EquipmentConfig {
                 capacity_liters_per_day: Some(20.0),
                 energy_factor: Some(2.0),
                 integrated_energy_factor: None,
+                dehumidifier_type: None,
                 fraction_served: Some(1.0),
                 target_rh: Some(0.5),
                 part_load_curve_coeffs: None,

@@ -72,6 +72,16 @@ pub(super) const DEFAULT_PLF_MIN: f64 = 0.7;
 /// `DXDH-PLF-fPLR` curve `max_y = 1.0` (`hvac.rb`).
 pub(super) const DEFAULT_PLF_MAX: f64 = 1.0;
 
+/// Default minimum inlet-air temperature for compressor operation, set by
+/// OpenStudio-HPXML `apply_dehumidifiers`. The limit is inclusive; an explicit
+/// null config value disables it.
+pub(super) const DEFAULT_MIN_OPERATING_TEMP_C: f64 = 10.0;
+
+/// Default maximum inlet-air temperature for compressor operation, set by
+/// OpenStudio-HPXML `apply_dehumidifiers`. The limit is inclusive; an explicit
+/// null config value disables it.
+pub(super) const DEFAULT_MAX_OPERATING_TEMP_C: f64 = 40.0;
+
 /// Dry-bulb input bounds for the default curves. OpenStudio-HPXML declares
 /// `min_x = -100, max_x = 100` for both curves (`hvac.rb`); these are numerical
 /// envelope bounds, not an empirical validation claim. The compressor operating
@@ -84,6 +94,18 @@ pub(super) const DEFAULT_CURVE_DB_BOUNDS_C: (f64, f64) = (-100.0, 100.0);
 /// percent-RH axis; HARES clamps the fraction to `[0, 1]`.
 pub(super) const DEFAULT_CURVE_RH_BOUNDS: (f64, f64) = (0.0, 1.0);
 
+/// Relative humidity at the AHAM DH-1 / 10 CFR 430 Appendix X1 rated and
+/// integrated-energy-factor test conditions: 60 % as a physical fraction.
+pub(super) const RATED_RH: f64 = 0.60;
+
+/// Dry-bulb temperature at the 10 CFR 430 Appendix X1 portable dehumidifier
+/// integrated-energy-factor test condition: 65 F = 18.333... C.
+pub(super) const IEF_PORTABLE_RATING_DB_C: f64 = (65.0 - 32.0) * 5.0 / 9.0;
+
+/// Dry-bulb temperature at the 10 CFR 430 Appendix X1 whole-home dehumidifier
+/// integrated-energy-factor test condition: 73 F = 22.777... C.
+pub(super) const IEF_WHOLE_HOME_RATING_DB_C: f64 = (73.0 - 32.0) * 5.0 / 9.0;
+
 /// Dry-bulb temperature at the AHAM DH-1 rated condition: 80 F = 26.666... C.
 #[cfg(test)]
 const RATED_DB_C: f64 = (80.0 - 32.0) * 5.0 / 9.0;
@@ -93,10 +115,6 @@ mod tests {
     use hares_physics::biquadratic::biquadratic;
 
     use super::*;
-
-    /// Relative humidity at the AHAM DH-1 rated condition, used only by the
-    /// reference-value table below.
-    const RATED_RH: f64 = 0.60;
 
     /// The upstream OpenStudio-HPXML coefficients, on the RH-percent axis, kept
     /// here so the RH-fraction transform is verified against the published

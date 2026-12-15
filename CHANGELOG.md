@@ -13,6 +13,28 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Added: standalone dehumidifiers convert an HPXML
+  `IntegratedEnergyFactor` (IEF) rating to the AHAM 80 F energy factor and
+  rated capacity. A new `dehumidifier_type` config field (`portable` or
+  `whole-home`) selects the 10 CFR 430 Appendix X1 test condition, and the
+  raw Winkler (2011) curves divide the capacity and the efficiency so a step
+  at the test condition recovers the stated rating. An explicit
+  `energy_factor` still takes precedence. The conversion does not infer an
+  off-cycle parasitic draw from the composite IEF. An IEF-only rating with no
+  `dehumidifier_type` now fails closed, as does a `<Dehumidifier>` placed
+  under `Systems/HVAC` rather than `BuildingDetails/Appliances`.
+
+- Changed: standalone dehumidifiers now use the raw Winkler (2011) capacity
+  and energy-factor curves without rated-point renormalization, the
+  OpenStudio-HPXML part-load curve `PLF = 0.90 + 0.10 * PLR`, and inclusive
+  10 to 40 C compressor operating limits. The `min_operating_temp_c` and
+  `max_operating_temp_c` fields are now three-state: omitted applies the
+  default limit, an explicit `null` (JSON or programmatic config) disables
+  that lockout, and a number overrides the limit. Finite non-positive curve
+  outputs stop moisture removal and on-cycle power for the step while
+  preserving the configured off-cycle parasitic load; non-finite inputs fail
+  closed.
+
 - Fixed: the heat pump water heater's compressor performance curves.
   The COP and capacity curves now evaluate over an inlet wet-bulb domain
   of `(0.0, 100.0)` C instead of `(5.0, 45.0)` C, matching
