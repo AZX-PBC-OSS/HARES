@@ -177,6 +177,13 @@ pub(super) struct CoolingCore {
     /// pre-dispatch `ideal_target()`. Never checkpointed: cleared on init,
     /// restore, reset, and at the entry of both control passes.
     preview_thermostat_mode: Option<ThermostatMode>,
+    /// The step's thermostat cooling call, set by `prepare_control` from the
+    /// preview and refreshed by `update_control` from the committed mode. The
+    /// delivery predicate reads it so a mid-band solve whose thermostat
+    /// commits `Off` reports no delivery, without resurrecting the previous
+    /// step's mode. Never checkpointed: cleared on init, restore, reset, and
+    /// at the entry of both control passes.
+    step_cooling_call: bool,
 
     // --- External control signals (sticky) ---
     ctrl_duty_cycle: f64,
@@ -367,6 +374,39 @@ struct PerformanceResult {
     /// stage load this step [W] (zero when no economizer or the damper
     /// never left the minimum position).
     economizer_credit_w: f64,
+}
+
+/// The coil's resolved operating point at the current conditions: the
+/// selected stage bracket, the entering-air psychrometrics, and the
+/// curve-corrected steady capacity. Resolved once by the committing
+/// `calculate_performance` and by the ideal delivery predicate, so a curve
+/// that clamps all available cooling to zero suppresses both together instead
+/// of only the step.
+struct CoilCapacityPoint {
+    speed_index: usize,
+    eval_speed_frac: f64,
+    clamp_speed_frac: f64,
+    num_speeds: usize,
+    stage_eir: f64,
+    flow_m3_s_for_fan: f64,
+    coil_entering_db_c: f64,
+    cap_eval: BiquadraticStageEvaluation,
+    eir_ratio_base: f64,
+    /// The step's delivered part-load ratio.
+    plr: f64,
+    /// The duty cycle `calculate_performance` writes back to the runtime.
+    duty_cycle: f64,
+    /// The variable-speed ideal reselection's `(speed_index, speed_frac)` to
+    /// write back, or `None` when the bracket was not reselected.
+    reselected_speed: Option<(usize, f64)>,
+    /// The selected bracket's curve-corrected steady capacity.
+    steady_capacity_w: f64,
+    /// Whether the ideal variable-speed path reselected its bracket this step.
+    is_ideal_variable_speed: bool,
+    /// The variable-speed ladder maximum at the current conditions (the ideal
+    /// path's delivery ceiling); zero for every other mode.
+    variable_speed_max_capacity_w: f64,
+    high_side_clamped: bool,
 }
 
 impl AirConditioner {
@@ -582,6 +622,24 @@ impl Equipment for AirConditioner {
         self.core.ideal_target()
     }
 
+    fn preview_hvac_call(&self, env: &EnvironmentState) -> bool {
+        self.core.preview_hvac_call(env)
+    }
+
+    fn ideal_capacity_has_delivery(
+        &self,
+        env: &EnvironmentState,
+        target_c: f64,
+        solved_capacity_w: f64,
+    ) -> bool {
+        self.core
+            .ideal_capacity_has_delivery(env, target_c, solved_capacity_w)
+    }
+
+    fn refresh_ideal_capacity_staging(&mut self, env: &EnvironmentState) {
+        self.core.refresh_ideal_capacity_staging(env);
+    }
+
     fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
         self.core.resolved_cooling_parameters()
     }
@@ -697,6 +755,24 @@ impl Equipment for RoomAC {
 
     fn ideal_target(&self) -> Option<(hares_types::ZoneId, f64)> {
         self.core.ideal_target()
+    }
+
+    fn preview_hvac_call(&self, env: &EnvironmentState) -> bool {
+        self.core.preview_hvac_call(env)
+    }
+
+    fn ideal_capacity_has_delivery(
+        &self,
+        env: &EnvironmentState,
+        target_c: f64,
+        solved_capacity_w: f64,
+    ) -> bool {
+        self.core
+            .ideal_capacity_has_delivery(env, target_c, solved_capacity_w)
+    }
+
+    fn refresh_ideal_capacity_staging(&mut self, env: &EnvironmentState) {
+        self.core.refresh_ideal_capacity_staging(env);
     }
 
     fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
@@ -816,27 +892,6 @@ impl CoolingCore {
         selection
     }
 
-    /// Select the variable-speed cooling bracket from the current-condition,
-    /// curve-corrected capacity ladder; see
-    /// [`HvacEquipment::select_curve_corrected_bracket`] for the ladder and
-    /// clamp rules. Returns the selection and the ladder's maximum (the
-    /// highest stage's curve-corrected capacity), which is also the ideal
-    /// path's delivery ceiling.
-    fn select_curve_corrected_cooling_bracket(
-        &mut self,
-        ideal_capacity_w: f64,
-        coil_entering_wb_c: f64,
-        source_temp_c: f64,
-    ) -> (SpeedSelection, f64) {
-        self.hvac.select_curve_corrected_bracket(
-            false,
-            ideal_capacity_w,
-            coil_entering_wb_c,
-            source_temp_c,
-            self.flow_fraction_correction,
-        )
-    }
-
     fn variable_speed_point(&self, selection: SpeedSelection) -> (f64, f64, f64) {
         let stage_capacity_w =
             if self.hvac.config.cooling_capacities_w.len() > 1 && selection.speed_frac > 0.0 {
@@ -949,6 +1004,7 @@ impl CoolingCore {
             ideal_capacity_signal_arrived: false,
             ideal_capacity_unsolved_steps: 0,
             preview_thermostat_mode: None,
+            step_cooling_call: false,
             ctrl_duty_cycle: 1.0,
             ctrl_power_limit_w: f64::INFINITY,
             ctrl_mode_override: None,
@@ -988,6 +1044,7 @@ impl CoolingCore {
         self.init_from_typed(config, env)?;
 
         self.preview_thermostat_mode = None;
+        self.step_cooling_call = false;
         crate::config::stamp_electrical_bus(&mut self.ports, config)?;
         Ok(())
     }
@@ -1474,6 +1531,7 @@ impl CoolingCore {
     /// warm-up run leaves no preparation state behind.
     pub(super) fn reset_stochastic_state(&mut self) {
         self.preview_thermostat_mode = None;
+        self.step_cooling_call = false;
         self.hvac.reset_stochastic_state();
     }
 
@@ -1487,7 +1545,15 @@ impl CoolingCore {
     /// once per timestep.
     fn prepare_control(&mut self, env: &EnvironmentState) {
         self.preview_thermostat_mode = None;
+        self.step_cooling_call = false;
         self.use_ideal = self.hvac.use_ideal_capacity(env);
+        let zone_temp_c = self
+            .hvac
+            .config
+            .zone_id
+            .and_then(|zone| lookup_zone(env, zone).ok())
+            .map(|zone| zone.temperature_c);
+        self.refresh_control_forced_off(env, zone_temp_c);
 
         // A de-energized bus, an unavailable cooling period, a load shed, a
         // forced-off override, or an OAT lockout bypasses thermostat
@@ -1504,7 +1570,10 @@ impl CoolingCore {
         }
 
         match self.hvac.preview_mode(env) {
-            Ok(mode) => self.preview_thermostat_mode = Some(mode),
+            Ok(mode) => {
+                self.preview_thermostat_mode = Some(mode);
+                self.step_cooling_call = mode == ThermostatMode::Cooling;
+            }
             Err(err) => self
                 .hvac
                 .record_control_error(HaresError::Equipment(format!(
@@ -1512,10 +1581,14 @@ impl CoolingCore {
                     self.descriptor.name
                 ))),
         }
+        // `preview_mode` resolved this step's schedule, so the demand-response
+        // suppression gate now reads the current cooling setpoint.
+        self.refresh_control_forced_off(env, zone_temp_c);
     }
 
     fn update_control(&mut self, env: &EnvironmentState) -> OperatingMode {
         self.preview_thermostat_mode = None;
+        self.step_cooling_call = false;
 
         // A failed preparation pass fails this control pass closed: the
         // error stays parked for `step()` to take, and no schedule, FSM,
@@ -1529,6 +1602,13 @@ impl CoolingCore {
 
         self.cooling_oat_locked_out = false;
         self.use_ideal = self.hvac.use_ideal_capacity(env);
+        let zone_temp_c = self
+            .hvac
+            .config
+            .zone_id
+            .and_then(|zone| lookup_zone(env, zone).ok())
+            .map(|zone| zone.temperature_c);
+        self.refresh_control_forced_off(env, zone_temp_c);
 
         // The economizer's damper rests at its minimum position (the IAQ
         // floor) and its flow and credit accounts are empty until this
@@ -1604,6 +1684,7 @@ impl CoolingCore {
             }
         };
         self.hvac.record_cross_tier_warning(&self.descriptor.name);
+        self.step_cooling_call = cooling_zone_temp_c.is_some();
         if let Some(zone_temp) = cooling_zone_temp_c {
             let base_setpoint = self.hvac.effective_setpoints().cooling_c;
             let setpoint = base_setpoint + self.dr_setpoint_offset_c;
@@ -2487,11 +2568,16 @@ impl CoolingCore {
         }
     }
 
-    fn calculate_performance(
-        &mut self,
+    /// Resolve the coil's operating point at the current conditions. Pure:
+    /// reads `&self` and the environment and mutates nothing (the runtime
+    /// writes the committing pass needs are returned for it to apply). The
+    /// committing `calculate_performance` and the ideal delivery predicate
+    /// share this one resolution, so a curve that clamps all available cooling
+    /// to zero suppresses both together instead of only the step.
+    fn resolve_coil_capacity_point(
+        &self,
         env: &EnvironmentState,
-        dt_min: f64,
-    ) -> crate::Result<PerformanceResult> {
+    ) -> crate::Result<CoilCapacityPoint> {
         let zone_id = self.hvac.config.served_zone()?;
         let zone = lookup_zone(env, zone_id)?;
         let pressure_pa = env.weather.pressure_pa();
@@ -2501,14 +2587,6 @@ impl CoolingCore {
                 "zone {zone_id:?} wet_bulb_c must be finite before HVAC cooling step"
             )));
         }
-        self.telemetry.set_existing_cached(
-            &mut self
-                .telemetry_caches
-                .helpers
-                .high_side_curve_clamped_speed_frac,
-            tk::HIGH_SIDE_CURVE_CLAMPED_SPEED_FRAC,
-            0.0,
-        );
 
         let is_variable_speed =
             self.hvac.config.speed_control_mode == SpeedControlMode::VariableSpeedIdeal;
@@ -2517,8 +2595,31 @@ impl CoolingCore {
         // reselection and the delivery below must key off the same condition.
         let is_ideal_variable_speed =
             is_variable_speed && self.use_ideal && self.ideal_capacity_w.abs() > f64::EPSILON;
-        let mut speed_index = self.hvac.runtime.last_speed_index;
-        let speed_frac = self.hvac.runtime.last_speed_frac;
+        let (mut speed_index, speed_frac) =
+            if is_variable_speed || self.use_ideal || self.preview_thermostat_mode.is_none() {
+                (
+                    self.hvac.runtime.last_speed_index,
+                    self.hvac.runtime.last_speed_frac,
+                )
+            } else {
+                // A fine-step preview precedes the committing stage selection.
+                // Predict that selection from the same duty and zone trend rather
+                // than reading the previous step's bracket. Committed reads and
+                // direct performance calls keep the runtime's explicit bracket.
+                let ((_, _), (cool_zero, cool_full)) = self.hvac.thermostat_fsm.duty_bands();
+                let band_fraction = cycling_load_fraction(zone.temperature_c, cool_zero, cool_full);
+                let netted_fraction = netted_cycling_duty(
+                    band_fraction,
+                    self.hvac.runtime.non_hvac_input_w,
+                    self.hvac.rated_capacity_w(ThermostatMode::Cooling),
+                );
+                let selection = self.hvac.speed_selection_with_zone_temp(
+                    netted_fraction,
+                    Some(zone.temperature_c),
+                    false,
+                );
+                (selection.speed_index, selection.speed_frac)
+            };
         // The bracket's stage count is the cooling capacity ladder's length:
         // `n_speed_stages()` reports one for `VariableSpeedIdeal`, which would
         // collapse every fractional blend onto the low stage.
@@ -2562,16 +2663,17 @@ impl CoolingCore {
             self.coil_entering_flow_and_db(stage_cap_w, zone, env);
         let mut coil_entering_wb_c =
             Self::coil_entering_wb(coil_entering_db_c, zone_wb_c, zone, env);
-        let (eval_speed_frac, clamp_speed_frac) = if is_ideal_variable_speed {
-            let (selection, max_capacity_w) = self.select_curve_corrected_cooling_bracket(
+        let reselected_speed = if is_ideal_variable_speed {
+            let (selection, max_capacity_w) = self.hvac.curve_corrected_selection(
+                false,
                 self.ideal_capacity_w,
                 coil_entering_wb_c,
                 source_temp_c,
+                self.flow_fraction_correction,
             );
             variable_selection = selection;
             variable_speed_max_capacity_w = max_capacity_w;
             speed_index = variable_selection.speed_index;
-            self.hvac.runtime.duty_cycle = variable_selection.part_load_ratio;
             (stage_cap_w, stage_eir, variable_plr) = self.variable_speed_point(variable_selection);
             // Re-derive the coil entering flow and dry-bulb at the reselected
             // stage, then blend the curves by the reselected `speed_frac`. The
@@ -2586,6 +2688,14 @@ impl CoolingCore {
                 coil_entering_db_c = new_coil_db_c;
                 coil_entering_wb_c = Self::coil_entering_wb(new_coil_db_c, zone_wb_c, zone, env);
             }
+            Some((
+                variable_selection.speed_index,
+                variable_selection.speed_frac,
+            ))
+        } else {
+            None
+        };
+        let (eval_speed_frac, clamp_speed_frac) = if is_ideal_variable_speed {
             (variable_selection.speed_frac, variable_selection.speed_frac)
         } else {
             (self.hvac.curve_interpolation_frac(speed_frac), speed_frac)
@@ -2608,23 +2718,36 @@ impl CoolingCore {
             source_temp_c,
             self.flow_fraction_correction,
         );
-        publish_high_side_curve_clamp(
-            &mut self.telemetry,
-            &mut self.telemetry_caches.helpers,
-            "cooling",
-            cap_eval.high_side_clamped || eir_eval.high_side_clamped,
-            speed_index,
-            num_speeds,
-            clamp_speed_frac,
-        );
         let cap_ratio = cap_eval.flow_adjusted;
         let eir_ratio_base = eir_eval.flow_adjusted;
 
-        // Derive PLR: from solver's ideal capacity (coarse timestep) or
-        // thermostat duty cycle (fine timestep).
+        // Derive PLR: from the solver's ideal capacity (coarse timestep) or the
+        // thermostat duty cycle (fine timestep). The duty cycle the step reads
+        // back is returned so the caller applies the runtime write.
         let steady_capacity_w = (stage_cap_w * cap_ratio).max(0.0);
-        let plr = if is_variable_speed {
-            variable_plr
+        // Before this step's solve arrives, a variable-speed preview still
+        // needs the ladder's available capacity: the previous bracket may
+        // clamp to zero even though the request will interpolate into a
+        // delivering higher stage. Resolve that fallback only when needed.
+        if is_variable_speed && !is_ideal_variable_speed && steady_capacity_w <= 0.0 {
+            let (corrected, populated) = self.hvac.curve_corrected_ladder(
+                false,
+                coil_entering_wb_c,
+                source_temp_c,
+                self.flow_fraction_correction,
+            );
+            variable_speed_max_capacity_w = populated
+                .checked_sub(1)
+                .map(|top| corrected[top])
+                .unwrap_or(0.0);
+        }
+        let (plr, duty_cycle) = if is_variable_speed {
+            let duty_cycle = if is_ideal_variable_speed {
+                variable_selection.part_load_ratio
+            } else {
+                self.hvac.runtime.duty_cycle
+            };
+            (variable_plr, duty_cycle)
         } else if self.use_ideal && self.ideal_capacity_w.abs() > f64::EPSILON {
             // Solver-provided ideal capacity (negative for cooling): derive PLR
             // from biquadratic-corrected capacity at current conditions.
@@ -2632,12 +2755,79 @@ impl CoolingCore {
             // when biquadratic evaluates near zero at extreme conditions.
             let min_cap = (stage_cap_w * 0.01).max(1.0);
             let p = (-self.ideal_capacity_w / steady_capacity_w.max(min_cap)).clamp(0.0, 1.0);
-            // Write back so telemetry and RTF reporting see the solver-derived value.
-            self.hvac.runtime.duty_cycle = p;
-            p
+            (p, p)
         } else {
-            self.hvac.runtime.duty_cycle.clamp(0.0, 1.0)
+            (
+                self.hvac.runtime.duty_cycle.clamp(0.0, 1.0),
+                self.hvac.runtime.duty_cycle,
+            )
         };
+
+        Ok(CoilCapacityPoint {
+            speed_index,
+            eval_speed_frac,
+            clamp_speed_frac,
+            num_speeds,
+            stage_eir,
+            flow_m3_s_for_fan,
+            coil_entering_db_c,
+            cap_eval,
+            eir_ratio_base,
+            plr,
+            duty_cycle,
+            reselected_speed,
+            steady_capacity_w,
+            is_ideal_variable_speed,
+            variable_speed_max_capacity_w,
+            high_side_clamped: cap_eval.high_side_clamped || eir_eval.high_side_clamped,
+        })
+    }
+
+    fn calculate_performance(
+        &mut self,
+        env: &EnvironmentState,
+        dt_min: f64,
+    ) -> crate::Result<PerformanceResult> {
+        let zone_id = self.hvac.config.served_zone()?;
+        let zone = lookup_zone(env, zone_id)?;
+        self.telemetry.set_existing_cached(
+            &mut self
+                .telemetry_caches
+                .helpers
+                .high_side_curve_clamped_speed_frac,
+            tk::HIGH_SIDE_CURVE_CLAMPED_SPEED_FRAC,
+            0.0,
+        );
+
+        let point = self.resolve_coil_capacity_point(env)?;
+        // Apply the runtime writes the pure resolution returned: the
+        // reselected bracket (when the ideal variable-speed path chose one)
+        // and the duty cycle the step's fan and economizer read.
+        if let Some((speed_index, speed_frac)) = point.reselected_speed {
+            self.hvac.runtime.last_speed_index = speed_index;
+            self.hvac.runtime.last_speed_frac = speed_frac;
+        }
+        self.hvac.runtime.duty_cycle = point.duty_cycle;
+        publish_high_side_curve_clamp(
+            &mut self.telemetry,
+            &mut self.telemetry_caches.helpers,
+            "cooling",
+            point.high_side_clamped,
+            point.speed_index,
+            point.num_speeds,
+            point.clamp_speed_frac,
+        );
+
+        let speed_index = point.speed_index;
+        let eval_speed_frac = point.eval_speed_frac;
+        let stage_eir = point.stage_eir;
+        let coil_entering_db_c = point.coil_entering_db_c;
+        let cap_eval = point.cap_eval;
+        let eir_ratio_base = point.eir_ratio_base;
+        let plr = point.plr;
+        let steady_capacity_w = point.steady_capacity_w;
+        let flow_m3_s_for_fan = point.flow_m3_s_for_fan;
+
         // Every mode evaluates its own stage's PLF, variable-speed included:
         // Stage 0 cycling reads the resolved per-stage PLF curve, while the
         // no-curve variable-speed unit keeps PLF == 1.0 (its Cd is 0.0).
@@ -2653,7 +2843,7 @@ impl CoolingCore {
         let staged_capacity_w = self.hvac.apply_startup_capacity_degradation(
             steady_capacity_w,
             dt_min,
-            self.hvac.runtime.duty_cycle > 0.0,
+            point.duty_cycle > 0.0,
         );
         // OCHRE HVAC.py:445-448 -- clip to rated_max * ext_capacity_frac.
         let capacity_ceiling = steady_capacity_w * self.hvac.control.max_capacity_fraction;
@@ -2668,9 +2858,9 @@ impl CoolingCore {
         // staged bracket capacity scaled by its part-load ratio. Startup
         // degradation scales the request exactly as it scales every other
         // path.
-        let total_capacity_w = if is_ideal_variable_speed {
+        let total_capacity_w = if point.is_ideal_variable_speed {
             let ideal_ceiling =
-                variable_speed_max_capacity_w * self.hvac.control.max_capacity_fraction;
+                point.variable_speed_max_capacity_w * self.hvac.control.max_capacity_fraction;
             let startup_multiplier = if steady_capacity_w > 0.0 {
                 staged_capacity_w / steady_capacity_w
             } else {
@@ -2933,6 +3123,7 @@ impl CoolingCore {
         // retaining a preview, capacity request, load fraction, or parked error
         // from the replaced run's unfinished step.
         self.preview_thermostat_mode = None;
+        self.step_cooling_call = false;
         self.ideal_capacity_w = 0.0;
         self.ideal_capacity_signal_arrived = false;
         self.ctrl_load_fraction = 1.0;
@@ -3119,6 +3310,120 @@ impl CoolingCore {
         }
         let setpoint = self.hvac.effective_setpoints().cooling_c + self.dr_setpoint_offset_c;
         self.hvac.config.zone_id.map(|zone| (zone, setpoint))
+    }
+
+    /// Whether an active demand-response setpoint offset suppresses cooling:
+    /// the offset raises the effective setpoint above the zone temperature,
+    /// so cooling is shed even though the base thermostat calls for it.
+    fn cooling_dr_suppressed(&self, zone_temp_c: Option<f64>) -> bool {
+        self.dr_setpoint_offset_c > 0.0
+            && zone_temp_c.is_some_and(|temp_c| {
+                temp_c <= self.hvac.effective_setpoints().cooling_c + self.dr_setpoint_offset_c
+            })
+    }
+
+    /// Refresh the step-local forced-off state the ideal delivery predicate
+    /// reads: a de-energized bus, an unavailable cooling period, a load shed,
+    /// a forced `Off`, an OAT lockout, or a demand-response suppression.
+    fn refresh_control_forced_off(&mut self, env: &EnvironmentState, zone_temp_c: Option<f64>) {
+        self.hvac.control_forced_off = !env.grid.bus_energized(self.electrical_bus_id())
+            || env.unavailable_periods.zeroes_space_cooling()
+            || self.dr_load_fraction <= 0.0
+            || self.ctrl_mode_override == Some(OperatingMode::Off)
+            || env.weather.outdoor_temp_c < self.min_oat_cooling_c
+            || self.cooling_dr_suppressed(zone_temp_c);
+    }
+
+    /// Pure Step 1c preview of the cooling unit's direct call, matching the
+    /// committing [`Self::update_control`] decision without mutating state.
+    fn preview_hvac_call(&self, env: &EnvironmentState) -> bool {
+        let bus_id = self.electrical_bus_id();
+        if !env.grid.bus_energized(bus_id)
+            || env.unavailable_periods.zeroes_space_cooling()
+            || self.dr_load_fraction <= 0.0
+            || self.ctrl_mode_override == Some(OperatingMode::Off)
+            || env.weather.outdoor_temp_c < self.min_oat_cooling_c
+            || self.hvac.config.space_fraction <= 0.0
+            || !self.hvac.has_served_zone_delivery()
+            || self.hvac.control.max_capacity_fraction <= 0.0
+            || self.ctrl_duty_cycle <= 0.0
+            || self.ctrl_load_fraction <= 0.0
+            || self.dr_duty_cycle <= 0.0
+            || self.ctrl_power_limit_w <= 0.0
+        {
+            return false;
+        }
+        // The committing pass honors only a forced `Off`; any other override
+        // falls through to the thermostat, so the preview reads the prepared
+        // call rather than short-circuiting on the override.
+        let zone_temp_c = self
+            .hvac
+            .config
+            .zone_id
+            .and_then(|zone| lookup_zone(env, zone).ok())
+            .map(|zone| zone.temperature_c);
+        if self.cooling_dr_suppressed(zone_temp_c) {
+            return false;
+        }
+        // A coil whose curve clamps to zero at the current conditions cannot
+        // deliver any cooling, so the preview reports no call even when the
+        // thermostat has crossed its turn-on edge.
+        // Preparation supplies the transient mode preview; a successful
+        // commit replaces it with `step_cooling_call`.
+        let cooling_call =
+            self.preview_thermostat_mode == Some(ThermostatMode::Cooling) || self.step_cooling_call;
+        cooling_call && self.coil_delivers_cooling(env)
+    }
+
+    fn ideal_capacity_has_delivery(
+        &self,
+        env: &EnvironmentState,
+        _target_c: f64,
+        solved_capacity_w: f64,
+    ) -> bool {
+        self.use_ideal
+            && solved_capacity_w < -1.0
+            // The committing pass only cools when the thermostat calls
+            // `Cooling`; a mid-band solve can request cooling the FSM has not
+            // crossed the turn-on edge for, and that step commits `Off` and
+            // delivers nothing.
+            && self.step_cooling_call
+            && self.hvac.config.space_fraction > 0.0
+            && self.hvac.has_served_zone_delivery()
+            && self.hvac.control.max_capacity_fraction > 0.0
+            && !self.hvac.control_forced_off
+            // The coil's delivered cooling is scaled by the actor-controlled
+            // transient load and the power limit, so a zero multiplier
+            // suppresses delivery even when the unit is not forced off.
+            && self.ctrl_duty_cycle > 0.0
+            && self.ctrl_load_fraction > 0.0
+            && self.dr_duty_cycle > 0.0
+            && self.ctrl_power_limit_w > 0.0
+            && self.coil_delivers_cooling(env)
+    }
+
+    /// Whether the coil's curve-corrected capacity at the current conditions is
+    /// positive, resolved through the same [`CoilCapacityPoint`] the committing
+    /// `calculate_performance` uses. A non-variable unit needs its selected
+    /// stage to deliver; a variable-speed unit can use a positive ladder
+    /// maximum when its previous bracket is clamped to zero. An unreadable
+    /// served zone fails closed. Pure.
+    fn coil_delivers_cooling(&self, env: &EnvironmentState) -> bool {
+        match self.resolve_coil_capacity_point(env) {
+            Ok(point) => point.steady_capacity_w > 0.0 || point.variable_speed_max_capacity_w > 0.0,
+            Err(_) => false,
+        }
+    }
+
+    fn refresh_ideal_capacity_staging(&mut self, _env: &EnvironmentState) {
+        if matches!(self.ctrl_mode_override, Some(OperatingMode::Off))
+            || self.dr_load_fraction <= 0.0
+        {
+            self.hvac.control_forced_off = true;
+            self.hvac.runtime.last_speed_index = 0;
+            self.hvac.runtime.duty_cycle = 0.0;
+            self.operating_mode = OperatingMode::Off;
+        }
     }
 
     fn apply_dr_level(&mut self, level: DRLevel) {

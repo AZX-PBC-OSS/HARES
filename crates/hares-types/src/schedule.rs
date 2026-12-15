@@ -943,9 +943,83 @@ impl ScheduleSource {
         Ok(value)
     }
 
-    /// Per-source-kind resolution, before the finiteness guard in
-    /// [`ScheduleSource::value_at`].
-    fn value_at_raw(&mut self, env: &EnvironmentState) -> Result<f64, HaresError> {
+    /// True when this source is deterministic and stateless: its value is a
+    /// pure function of the environment, never of prior draws or a mutable
+    /// cursor, so [`ScheduleSource::value_at_stateless`] can evaluate it
+    /// through a shared reference. The deterministic `TimeWindows` shape
+    /// (no RNG state and no noisy window) qualifies; either one disqualifies it.
+    #[must_use]
+    pub fn is_stateless(&self) -> bool {
+        match self {
+            Self::Constant(_)
+            | Self::DailyProfile { .. }
+            | Self::ColumnRef { .. }
+            | Self::SolarAware { .. } => true,
+            // A noisy window needs its rng state; without it the source is
+            // malformed and `value_at_stateless` fails closed, so it is not
+            // a stateless source.
+            Self::TimeWindows {
+                windows,
+                rng_state: None,
+                ..
+            } => windows.iter().all(|window| window.noise.is_none()),
+            _ => false,
+        }
+    }
+
+    /// Evaluate a stateless source through a shared reference, validating
+    /// the result into the `[0.0, 1.0]` fraction band an operable-window
+    /// schedule must lie in.
+    ///
+    /// The dynamic [`ScheduleSource::ColumnRef`] read is the reason the
+    /// band is enforced here rather than only at construction: a schedule
+    /// column is external data, and a corrupt value must fail closed
+    /// instead of silently clamping into range. The other four stateless
+    /// shapes are validated at construction, so this is the single
+    /// runtime gate for every one of them.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError::Dwelling`] for a stateful or stochastic source (which
+    /// has no pure evaluation), and for a resolved value outside
+    /// `[0.0, 1.0]` or non-finite.
+    pub fn value_at_stateless(&self, env: &EnvironmentState) -> Result<f64, HaresError> {
+        if !self.is_stateless() {
+            if let Self::TimeWindows {
+                windows,
+                rng_state: None,
+                ..
+            } = self
+                && windows.iter().any(|window| window.noise.is_some())
+            {
+                return Err(HaresError::Dwelling(
+                    "time window has noise but no rng_state is set; an operable-window \
+                     schedule must be deterministic"
+                        .into(),
+                ));
+            }
+            return Err(HaresError::Dwelling(format!(
+                "schedule source '{}' is stateful or stochastic and has no stateless \
+                 evaluation; an operable-window schedule must be deterministic",
+                self.kind_name()
+            )));
+        }
+        let value = self.evaluate_stateless(env)?;
+        if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+            return Err(HaresError::Dwelling(format!(
+                "natural-ventilation schedule value {value} is outside [0, 1]; an \
+                 operable-window schedule must be a fraction"
+            )));
+        }
+        Ok(value)
+    }
+
+    /// The pure per-kind evaluation shared by [`ScheduleSource::value_at_raw`]
+    /// (which delegates its five stateless arms here) and
+    /// [`ScheduleSource::value_at_stateless`] (which adds the `[0, 1]`
+    /// band). No mutation: a caller needing a mutable source reads it
+    /// through `value_at`.
+    fn evaluate_stateless(&self, env: &EnvironmentState) -> Result<f64, HaresError> {
         match self {
             Self::Constant(v) => Ok(*v),
             Self::DailyProfile {
@@ -990,6 +1064,54 @@ impl ScheduleSource {
 
                 Ok(frac * month_multipliers[month_idx] * *max_value)
             }
+            Self::TimeWindows {
+                windows,
+                default,
+                rng_state: None,
+            } => {
+                let now = env.civil_time();
+                let weekday = now.weekday();
+                let minute_of_day = now.hour() as u16 * 60 + now.minute() as u16;
+                for w in windows.iter() {
+                    if w.contains(weekday, minute_of_day) {
+                        if w.noise.is_some() {
+                            return Err(HaresError::Equipment(
+                                "time window has noise but no rng_state is set".into(),
+                            ));
+                        }
+                        return Ok(w.value);
+                    }
+                }
+                default.ok_or_else(|| {
+                    HaresError::Equipment(format!(
+                        "no time window matches {} {:02}:{:02} and no default is set",
+                        weekday,
+                        now.hour(),
+                        now.minute(),
+                    ))
+                })
+            }
+            other => Err(HaresError::Dwelling(format!(
+                "schedule source '{}' is stateful or stochastic and has no stateless \
+                 evaluation; an operable-window schedule must be deterministic",
+                other.kind_name()
+            ))),
+        }
+    }
+
+    /// Per-source-kind resolution, before the finiteness guard in
+    /// [`ScheduleSource::value_at`]. The five stateless arms delegate to
+    /// [`ScheduleSource::evaluate_stateless`] so the evaluation logic has
+    /// one source of truth.
+    fn value_at_raw(&mut self, env: &EnvironmentState) -> Result<f64, HaresError> {
+        match self {
+            Self::Constant(_)
+            | Self::DailyProfile { .. }
+            | Self::ColumnRef { .. }
+            | Self::SolarAware { .. }
+            | Self::TimeWindows {
+                rng_state: None, ..
+            } => self.evaluate_stateless(env),
             Self::Stochastic {
                 kind,
                 seed: _,
@@ -1017,7 +1139,7 @@ impl ScheduleSource {
             Self::TimeWindows {
                 windows,
                 default,
-                rng_state,
+                rng_state: rng_state @ Some(_),
             } => {
                 let now = env.civil_time();
                 let weekday = now.weekday();
@@ -2069,6 +2191,10 @@ mod tests {
         let err = source
             .value_at(&env)
             .expect_err("should error with no match and no default");
+        assert!(
+            matches!(err, crate::HaresError::Equipment(_)),
+            "the generic schedule read keeps its equipment error contract: {err}"
+        );
         assert!(
             err.to_string().contains("no time window matches"),
             "unexpected error: {err}"
@@ -4115,5 +4241,196 @@ mod tests {
         };
         // E[X] = exp(mu + sigma²/2) = exp(1.0 + 0.125) = exp(1.125)
         assert!((d.mean() - 1.125_f64.exp()).abs() < 1e-10);
+    }
+
+    // ── Stateless contract ──────────────────────────────────────────
+
+    /// Every deterministic source shape evaluates identically through
+    /// `value_at_stateless` and `value_at`, and reports itself stateless.
+    #[test]
+    fn stateless_sources_match_value_at() {
+        let mut env = default_env();
+        env.weather.solar_altitude_deg = 45.0;
+        env.domains.schedule.set_from(&DomainUpdate {
+            domain_id: SCHEDULE_DOMAIN_ID,
+            zone_temperatures_c: vec![(ZoneId(1), 21.0)],
+            custom_payload: Some(vec![0.25, 0.5, 0.75]),
+        });
+
+        let mut weekday = [0.0; 24];
+        weekday[12] = 0.5;
+        let mut weekend = [0.0; 24];
+        weekend[12] = 0.25;
+        let sources = vec![
+            ScheduleSource::Constant(0.4),
+            ScheduleSource::DailyProfile {
+                weekday,
+                weekend,
+                month_multipliers: [1.0; 12],
+                max_value: 1.0,
+            },
+            ScheduleSource::ColumnRef {
+                col_idx: 1,
+                boundary: BoundaryPolicy::Clamp,
+            },
+            ScheduleSource::SolarAware {
+                daytime_fraction: 0.6,
+                evening_fraction: 0.3,
+                overnight_fraction: 0.1,
+                month_multipliers: [1.0; 12],
+                max_value: 1.0,
+                dusk_altitude_threshold_deg: 0.0,
+                dawn_altitude_threshold_deg: -6.0,
+            },
+            ScheduleSource::TimeWindows {
+                windows: vec![TimeWindow {
+                    day: DayFilter::Any,
+                    start_minute: 0,
+                    end_minute: 1440,
+                    value: 0.8,
+                    noise: None,
+                    min_value: None,
+                    max_value: None,
+                }],
+                default: None,
+                rng_state: None,
+            },
+        ];
+
+        for source in &sources {
+            assert!(source.is_stateless(), "{source:?} is stateless");
+            let expected = source.clone().value_at(&env).expect("value_at resolves");
+            let actual = source
+                .value_at_stateless(&env)
+                .expect("value_at_stateless resolves");
+            assert_eq!(actual, expected, "{source:?} evaluates identically");
+        }
+    }
+
+    /// Stateful and stochastic sources have no pure evaluation and are
+    /// rejected with the configuration-facing error.
+    #[test]
+    fn stateless_contract_rejects_stateful_sources() {
+        let env = default_env();
+        let stochastic = ScheduleSource::Stochastic {
+            kind: DistributionKind::Uniform {
+                low: 0.0,
+                high: 1.0,
+            },
+            seed: [7; 32],
+            draw_count: 0,
+            rng: ChaCha8Rng::from_seed([7; 32]),
+            clamp_min: None,
+            clamp_max: None,
+        };
+        let shared = ScheduleSource::Shared {
+            data: Arc::from(vec![0.1, 0.2]),
+            cursor: 0,
+            boundary: BoundaryPolicy::Clamp,
+        };
+        let noisy = ScheduleSource::noisy_time_windows(
+            vec![TimeWindow {
+                day: DayFilter::Any,
+                start_minute: 0,
+                end_minute: 1440,
+                value: 0.5,
+                noise: Some(DistributionKind::Gaussian {
+                    mean: 0.0,
+                    std_dev: 0.01,
+                }),
+                min_value: None,
+                max_value: None,
+            }],
+            Some(0.5),
+            [3; 32],
+        );
+
+        for source in [stochastic, shared, noisy] {
+            assert!(!source.is_stateless(), "{source:?} is not stateless");
+            let err = source
+                .value_at_stateless(&env)
+                .expect_err("a stateful source has no stateless evaluation");
+            assert!(
+                err.to_string().contains("stateful or stochastic"),
+                "the error names the constraint: {err}"
+            );
+        }
+    }
+
+    /// A `TimeWindows` source that declares noise but carries no rng state
+    /// is malformed: it is not stateless, and its evaluation fails closed.
+    #[test]
+    fn noisy_window_without_rng_state_is_not_stateless() {
+        let source = ScheduleSource::TimeWindows {
+            windows: vec![TimeWindow {
+                day: DayFilter::Any,
+                start_minute: 0,
+                end_minute: 1440,
+                value: 0.5,
+                noise: Some(DistributionKind::Gaussian {
+                    mean: 0.0,
+                    std_dev: 0.01,
+                }),
+                min_value: None,
+                max_value: None,
+            }],
+            default: Some(0.5),
+            rng_state: None,
+        };
+        assert!(
+            !source.is_stateless(),
+            "a noisy window without rng state is not a stateless source"
+        );
+        let err = source
+            .value_at_stateless(&default_env())
+            .expect_err("the malformed source fails closed");
+        assert!(
+            err.to_string().contains("noise") && err.to_string().contains("rng_state"),
+            "the error names the malformed window: {err}"
+        );
+
+        let mut nonmatching = source.clone();
+        let ScheduleSource::TimeWindows { windows, .. } = &mut nonmatching else {
+            unreachable!("the fixture is a time-window source");
+        };
+        windows[0].start_minute = 1;
+        windows[0].end_minute = 2;
+        assert!(!nonmatching.is_stateless());
+        assert!(
+            nonmatching.value_at_stateless(&default_env()).is_err(),
+            "a default must not make a stochastic source valid at 00:00"
+        );
+    }
+
+    /// A dynamic column value outside `[0, 1]` (or non-finite) fails closed
+    /// instead of clamping, while an in-band value passes through.
+    #[test]
+    fn stateless_contract_rejects_out_of_band_column_values() {
+        let mut env = default_env();
+        let source = ScheduleSource::ColumnRef {
+            col_idx: 0,
+            boundary: BoundaryPolicy::Clamp,
+        };
+        for corrupt in [1.5, -0.1, f64::NAN, f64::INFINITY] {
+            env.domains.schedule.set_from(&DomainUpdate {
+                domain_id: SCHEDULE_DOMAIN_ID,
+                zone_temperatures_c: vec![(ZoneId(1), 21.0)],
+                custom_payload: Some(vec![corrupt]),
+            });
+            let err = source
+                .value_at_stateless(&env)
+                .expect_err("an out-of-band column value must be rejected");
+            assert!(
+                err.to_string().contains("outside [0, 1]")
+                    || err.to_string().contains("non-finite"),
+                "the error names the defect: {err}"
+            );
+        }
+        env.domains.schedule.set_from(&DomainUpdate {
+            domain_id: SCHEDULE_DOMAIN_ID,
+            zone_temperatures_c: vec![(ZoneId(1), 21.0)],
+            custom_payload: Some(vec![0.42]),
+        });
+        assert_eq!(source.value_at_stateless(&env).unwrap(), 0.42);
     }
 }

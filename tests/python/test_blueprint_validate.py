@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from conftest import HARES_DEFAULTS, HPXML, SCHEDULE, WEATHER
 
-from hares import DwellingBlueprint, SimulationConfig
+from hares import DwellingBlueprint, NaturalVentilationConfig, SimulationConfig
 from hares._hares import HaresConfigError, HaresEquipmentError
 
 
@@ -152,6 +152,41 @@ def test_validate_readback_carries_the_active_setpoint_sources():
     cooling = model["setpoints"]["cooling"]
     assert heating["source"] == "hpxml" and cooling["source"] == "hpxml"
     assert len(heating["weekday_c"]) == 24 and len(heating["weekend_c"]) == 24
+
+
+def test_blueprint_set_natural_ventilation_reaches_the_built_dwelling():
+    """`set_natural_ventilation` mutates the builder's settings before freeze,
+    so the built dwelling resolves the policy and reports it in the read-back."""
+    blueprint = _blueprint()
+    blueprint.set_natural_ventilation(
+        NaturalVentilationConfig(mode="forced_open", open_fraction=1.0, close_on_hvac=False)
+    )
+    dwelling = blueprint.build()
+    nv = dwelling.resolved_model()["natural_ventilation"]
+    assert nv is not None
+    assert nv["mode"] == "forced_open"
+    assert nv["open_fraction"] == 1.0
+    assert nv["close_on_hvac"] is False
+
+
+def test_blueprint_set_natural_ventilation_none_clears_the_override():
+    """Clearing the policy removes the override, so the built dwelling falls
+    back to the assembled default comfort policy."""
+    blueprint = DwellingBlueprint.from_hpxml(
+        HPXML,
+        SCHEDULE,
+        WEATHER,
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=1,
+        config=SimulationConfig(
+            duration=300, time_res=60, start_time="2023-01-01T00:00:00"
+        ),
+        natural_ventilation=NaturalVentilationConfig(mode="forced_open"),
+    )
+    blueprint.set_natural_ventilation(None)
+    nv = blueprint.build().resolved_model()["natural_ventilation"]
+    assert nv is not None
+    assert nv["mode"] == "automatic_comfort"
 
 
 def test_validate_rejects_an_infeasible_override():

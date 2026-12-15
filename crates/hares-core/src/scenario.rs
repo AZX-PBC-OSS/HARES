@@ -1140,6 +1140,57 @@ mod tests {
         );
     }
 
+    /// A sampled value targeted at the reserved `natural_ventilation` override
+    /// reaches the assembled policy, read back through the resolved model.
+    #[test]
+    fn a_sampled_natural_ventilation_override_reaches_the_assembled_policy() {
+        let spec = ScenarioSpec {
+            name: "natural_ventilation".to_string(),
+            parameters: vec![hares_types::ScenarioParameter {
+                name: "open_fraction".to_string(),
+                unit: ScenarioUnit::Fraction,
+                target: hares_types::ScenarioTarget::Override {
+                    equipment: hares_input::NATURAL_VENTILATION_OVERRIDE_KEY.to_string(),
+                    field: "open_fraction".to_string(),
+                },
+                distribution: hares_types::ScenarioDistribution::Discrete {
+                    values: vec![0.5],
+                    weights: vec![1.0],
+                },
+                correlation: None,
+            }],
+        };
+        let sample = spec.sample(42, 1, 7).expect("the sample draws");
+        let mut settings = DwellingSettings::new(test_sim_config(), None, 7, None);
+        apply_sample(&sample, &mut settings).expect("the natural-ventilation sample applies");
+        let config_for = |settings: DwellingSettings| DwellingConfig {
+            hpxml: hares_input::InputSource::Path(
+                project_root().join("tests/fixtures/hpxml/ochre_samples/base.xml"),
+            ),
+            schedule: Some(hares_input::InputSource::Path(
+                project_root().join("data/examples/BEopt_example_schedule.csv"),
+            )),
+            weather: hares_input::WeatherInput::Path(
+                project_root().join("data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
+            ),
+            defaults: hares_input::DefaultsSource::directory(
+                project_root().join("python/hares/defaults"),
+            ),
+            settings,
+        };
+        let dwelling =
+            Dwelling::from_config(config_for(settings)).expect("the sampled dwelling builds");
+        let nv = dwelling
+            .resolved_model()
+            .natural_ventilation
+            .as_ref()
+            .expect("the base fixture declares operable windows");
+        assert_eq!(
+            nv.open_fraction, 0.5,
+            "the sampled open fraction reaches the assembled policy"
+        );
+    }
+
     /// The wildcard override's round-trip: a sampled value whose target
     /// is the wildcard (`all` or `*`, the overrides map's
     /// pattern-matching keys) lands in every equipment that reads the

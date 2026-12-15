@@ -8,7 +8,7 @@
 //! | The equipment-override layers on a typed config (the wildcard, the equipment's class entry, its instance-qualified entry, the spec's parameter bag) | falls through to the layer beneath, else the resolution's value | the field's serde-defined null state: absent for an `Option`, or an explicit disable for the dehumidifier's nested operating-limit option; it never shadows another field and is never refused | the value, schema-validated at the merge that lands it |
 //! | The shadow readers (the setpoint-source removal, the ideal-fraction removal, the efficiency reject, the stage-scalar reject) | nothing to remove or refuse | removes nothing, refuses nothing: each reads the layers' effective value (the highest layer's last word, a null included, then the layer beneath, then the resolution's value), not a layer's key presence or the walk's intermediate state | removes the shadowed channel, refuses the shadowed override naming both fields |
 //! | The same layers on a raw-parameter load | falls through | refused: a `null` holds no kind a load reads, and a mistyped value may not run the load's default silently | the value, kind-checked |
-//! | The reserved override objects (`zip`, `envelope`) | the base stands (the sidecar, the class defaults, the unit scales) | refused: a `null` is not a value those structs deserialize from | field-wise merged, bounds-validated |
+//! | The reserved override objects (`zip`, `envelope`, `natural_ventilation`) | the base stands (the sidecar, the class defaults, the unit scales, the default policy) | refused: a `null` is not a value those structs deserialize from | field-wise merged, bounds-validated |
 //! | The scenario record's two channels (the sampled overrides, the patches) | the settings pass through | unreachable: a sampled value is a finite f64 (the sampler refuses the rest) | the value |
 //!
 //! One representative per class is pinned:
@@ -1057,6 +1057,36 @@ pub(crate) fn extract_envelope_scales(overrides: Option<&Value>) -> Result<Envel
     Ok(scales)
 }
 
+/// The reserved `natural_ventilation` override, deserialised, resolved and
+/// validated: the operable-window control policy the assembly builds the
+/// solver's apertures and policy from. Absent (the setting `None` or the key
+/// absent), `None`: the assembled default `AutomaticComfort` policy. A
+/// malformed object, an out-of-bounds field, a stateful schedule or a mode
+/// that reads an unsupported field is an error naming the key and the field,
+/// at the assembly boundary before any side effect.
+///
+/// # Errors
+///
+/// [`HaresError::Dwelling`] naming the key and the offending field when the
+/// object does not deserialise or does not resolve.
+pub(crate) fn extract_natural_ventilation_control(
+    overrides: Option<&Value>,
+) -> Result<Option<hares_input::NaturalVentilationControlConfig>> {
+    let Some(value) =
+        overrides.and_then(|root| root.get(hares_input::NATURAL_VENTILATION_OVERRIDE_KEY))
+    else {
+        return Ok(None);
+    };
+    let raw: hares_input::NaturalVentilationOverride = serde_json::from_value(value.clone())
+        .map_err(|err| {
+            HaresError::Dwelling(format!(
+                "the '{}' override rejected: {err}",
+                hares_input::NATURAL_VENTILATION_OVERRIDE_KEY
+            ))
+        })?;
+    raw.resolve().map(Some)
+}
+
 /// Apply the envelope scales to the boundary inputs, after the row
 /// selection: the resistance scale multiplies every opaque layer's
 /// resistance and the thermal-mass scale every such layer's capacitance,
@@ -1814,8 +1844,8 @@ fn reject_shadowed_stage_scalar(
 /// Validate equipment-override keys against the equipment population at
 /// the assembly boundary where the population is known.
 ///
-/// Every key must be the `"all"`/`"*"` wildcard, the reserved `envelope`
-/// key, an equipment class name, or an instance-qualified name of a unit
+/// Every key must be the `"all"`/`"*"` wildcard, a reserved `envelope` or
+/// `natural_ventilation` key, an equipment class name, or an instance-qualified name of a unit
 /// whose config is built through the override merge. An unknown key (for
 /// example an HPXML `SystemIdentifier` like `"ReproEV1"`, which never
 /// matches a spec name, because overrides are matched by class or instance
@@ -1884,12 +1914,13 @@ pub(crate) fn validate_equipment_override_keys(
 
     for key in root.keys() {
         let key = key.as_str();
-        // The reserved keys (`all`/`*` and `envelope`) are not equipment
+        // The reserved keys (`all`/`*`, `envelope` and `natural_ventilation`) are not equipment
         // names. An equipment that happens to share one of those names can
         // never be targeted: the key is the reserved channel, so the
         // collision is rejected.
         if hares_input::hpxml::WILDCARD_OVERRIDE_KEYS.contains(&key)
             || key == hares_input::ENVELOPE_OVERRIDE_KEY
+            || key == hares_input::NATURAL_VENTILATION_OVERRIDE_KEY
         {
             if overridable_classes.contains(key)
                 || instance_counts.contains_key(key)
@@ -5715,7 +5746,7 @@ pub(super) mod tests {
                 exterior_shading_summer: 1.0,
                 exterior_shading_winter: 1.0,
                 attached_to_wall_id: None,
-                height_m: None,
+                height: None,
                 overhang: None,
             }],
             ..minimal_building(
@@ -5802,7 +5833,7 @@ pub(super) mod tests {
                 exterior_shading_summer: 1.0,
                 exterior_shading_winter: 1.0,
                 attached_to_wall_id: None,
-                height_m: None,
+                height: None,
                 overhang: None,
             }],
             ..minimal_building(
@@ -5885,7 +5916,7 @@ pub(super) mod tests {
                 exterior_shading_summer: 1.0,
                 exterior_shading_winter: 1.0,
                 attached_to_wall_id: None,
-                height_m: None,
+                height: None,
                 overhang: None,
             }],
             ..minimal_building(
@@ -5963,7 +5994,7 @@ pub(super) mod tests {
                 exterior_shading_summer: 1.0,
                 exterior_shading_winter: 1.0,
                 attached_to_wall_id: None,
-                height_m: None,
+                height: None,
                 overhang: None,
             }],
             ..minimal_building(
@@ -6062,7 +6093,7 @@ pub(super) mod tests {
                     exterior_shading_summer: 1.0,
                     exterior_shading_winter: 1.0,
                     attached_to_wall_id: None,
-                    height_m: None,
+                    height: None,
                     overhang: None,
                 }],
                 ..minimal_building(
@@ -6337,7 +6368,7 @@ pub(super) mod tests {
                 exterior_shading_summer: 1.0,
                 exterior_shading_winter: 1.0,
                 attached_to_wall_id: None,
-                height_m: None,
+                height: None,
                 overhang: None,
             }],
             ..minimal_building(
@@ -8222,7 +8253,7 @@ pub(super) mod tests {
                 exterior_shading_summer: 1.0,
                 exterior_shading_winter: 1.0,
                 attached_to_wall_id: None,
-                height_m: None,
+                height: None,
                 overhang: None,
             }],
             ..minimal_building(vec![test_zone(ZoneType::Conditioned)], Vec::new())
@@ -9096,7 +9127,7 @@ pub(super) mod tests {
         assert!(err.to_string().contains("ambiguous"), "{err}");
 
         // Reserved keys colliding with class or instance names are ambiguous.
-        for reserved in ["all", "*", "envelope"] {
+        for reserved in ["all", "*", "envelope", "natural_ventilation"] {
             for reserved_name in [
                 population(&[(reserved, None)]),
                 population(&[("PV", Some(reserved))]),
@@ -9123,7 +9154,7 @@ pub(super) mod tests {
 
         // Reserved keys with no colliding equipment pass.
         validate_equipment_override_keys(
-            &json!({"all": {}, "envelope": {}}),
+            &json!({"all": {}, "envelope": {}, "natural_ventilation": {}}),
             &two_pv,
             &["Occupancy"],
         )

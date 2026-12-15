@@ -27,8 +27,8 @@ use crate::Actor;
 /// the actor decision phase.
 pub struct SolverFeedbackActor {
     /// Pre-allocated buffer for pending ideal capacity dispatches.
-    /// Each entry is (equipment_index, capacity_w, degraded).
-    pending: Vec<(usize, f64, bool)>,
+    /// Each entry is (equipment_index, target_c, capacity_w, degraded).
+    pending: Vec<(usize, f64, f64, bool)>,
     /// Pre-allocated buffer for pending non-HVAC share dispatches.
     /// Each entry is (equipment_index, zone, non_hvac_input_w).
     pending_shares: Vec<(usize, ZoneId, f64)>,
@@ -64,15 +64,76 @@ impl SolverFeedbackActor {
         equipment: &[Box<dyn Equipment>],
         solver: &mut ThermalSolver,
     ) {
+        self.collect_ideal_capacities_only(equipment, solver);
+        self.collect_shares(equipment, solver);
+    }
+
+    /// Re-solve only the ideal-capacity targets, leaving the pending
+    /// non-HVAC share signals untouched.
+    ///
+    /// The step pipeline's rare post-Step-2a actor-override reconciliation
+    /// calls this to re-size the ideal solve under the corrected window
+    /// state, then dispatches through [`Self::decide_ideal_capacities_only`].
+    /// The shares were already dispatched in the step's main pass and must
+    /// not be re-emitted.
+    pub fn collect_ideal_capacities_only(
+        &mut self,
+        equipment: &[Box<dyn Equipment>],
+        solver: &mut ThermalSolver,
+    ) {
         self.pending.clear();
         for (idx, eq) in equipment.iter().enumerate() {
             if let Some((zone, target_c)) = eq.ideal_target() {
                 let capacity_w = solver.solve_ideal_capacity_for_target(zone, target_c);
                 let degraded = solver.zone_capacity_degraded(zone);
-                self.pending.push((idx, capacity_w, degraded));
+                self.pending.push((idx, target_c, capacity_w, degraded));
             }
         }
-        self.collect_shares(equipment, solver);
+    }
+
+    /// Whether any indoor space-conditioning unit will actually deliver this
+    /// step: its solved ideal capacity clears `ideal_capacity_has_delivery`
+    /// under the unit's current control and override state.
+    ///
+    /// The natural-ventilation interlock reads this after a solve to decide
+    /// whether the open-window solve produced a delivery worth closing the
+    /// windows for. A unit the actor forced off, or one whose solve is
+    /// suppressed by an outage, lockout, or load fraction, reports `false`.
+    #[must_use]
+    pub fn any_indoor_hvac_will_deliver(
+        &self,
+        equipment: &[Box<dyn Equipment>],
+        env: &EnvironmentState,
+        is_indoor_hvac: &[bool],
+    ) -> bool {
+        self.pending.iter().any(|&(idx, target_c, capacity_w, _)| {
+            is_indoor_hvac.get(idx).copied().unwrap_or(false)
+                && equipment[idx].ideal_capacity_has_delivery(env, target_c, capacity_w)
+        })
+    }
+
+    /// Queue only the pending ideal-capacity signals, leaving the pending
+    /// non-HVAC shares for a later [`Actor::decide`] pass. Used by the
+    /// pipeline's reconciliation path, which already dispatched the shares.
+    pub fn decide_ideal_capacities_only(&mut self, out: &mut Vec<DispatchRequest>) {
+        for (idx, _target_c, capacity_w, degraded) in self.pending.drain(..) {
+            let Some(target) = self.dispatch_targets.get(idx) else {
+                tracing::warn!(
+                    idx,
+                    len = self.dispatch_targets.len(),
+                    "dispatch_targets not synced with equipment"
+                );
+                continue;
+            };
+            out.push(DispatchRequest {
+                target: target.clone(),
+                signal: ControlSignal::IdealCapacity {
+                    capacity_w,
+                    degraded,
+                },
+                priority: PriorityTier::Schedule,
+            });
+        }
     }
 
     /// Collect the per-zone non-HVAC shares for every cycling-class
@@ -121,7 +182,8 @@ impl SolverFeedbackActor {
         capacity_w: f64,
         degraded: bool,
     ) {
-        self.pending.push((equipment_index, capacity_w, degraded));
+        self.pending
+            .push((equipment_index, 20.0, capacity_w, degraded));
     }
 
     #[cfg(test)]
@@ -134,7 +196,7 @@ impl SolverFeedbackActor {
         for (idx, eq) in equipment.iter().enumerate() {
             if let Some((zone, target_c)) = eq.ideal_target() {
                 let capacity_w = solve(zone, target_c);
-                self.pending.push((idx, capacity_w, false));
+                self.pending.push((idx, target_c, capacity_w, false));
             }
         }
     }
@@ -171,7 +233,7 @@ impl Actor for SolverFeedbackActor {
                 priority: PriorityTier::Schedule,
             });
         }
-        for (idx, capacity_w, degraded) in self.pending.drain(..) {
+        for (idx, _target_c, capacity_w, degraded) in self.pending.drain(..) {
             let Some(target) = self.dispatch_targets.get(idx) else {
                 tracing::warn!(
                     idx,
@@ -222,7 +284,7 @@ mod tests {
     fn decide_produces_correct_dispatch_request() {
         let mut actor = SolverFeedbackActor::new();
         actor.set_dispatch_targets(mock_targets());
-        actor.pending.push((0, 5000.0, false));
+        actor.pending.push((0, 20.0, 5000.0, false));
 
         let env = crate::actor::testing::test_env().build();
         let mut out = Vec::new();
@@ -247,8 +309,8 @@ mod tests {
     fn decide_drains_pending_buffer() {
         let mut actor = SolverFeedbackActor::new();
         actor.set_dispatch_targets(mock_targets());
-        actor.pending.push((0, 5000.0, false));
-        actor.pending.push((1, -3000.0, false));
+        actor.pending.push((0, 20.0, 5000.0, false));
+        actor.pending.push((1, 26.0, -3000.0, false));
 
         let env = crate::actor::testing::test_env().build();
         let mut out = Vec::new();

@@ -433,6 +433,83 @@ dw.initialize()
 # PV #1: 6000 W nameplate, capped at 2000 W. PV #2: 4000 W, capped at 500 W.
 ```
 
+## Natural ventilation
+
+Operable windows carry a validated control policy: the frozen
+`NaturalVentilationConfig`, accepted as the keyword-only
+`natural_ventilation=` argument on `Dwelling.from_hpxml` and
+`DwellingBlueprint.from_hpxml`, or set on a builder with
+`DwellingBlueprint.set_natural_ventilation(config)` (pass `None` to
+clear). Supplying both the keyword and an
+`overrides["natural_ventilation"]` entry fails with `ValueError`.
+
+There are four modes. `automatic_comfort` (the default) opens the
+windows only while the zone is warmer than both the outdoors and
+`t_base_c` (default `22.778` °C), applies the outdoors humidity gate
+(default `0.0115` kg/kg, clear with an explicit `None`), optional
+`min_outdoor_temp_c` / `max_outdoor_temp_c` cutoffs, and a `max_ach`
+cap (default `20.0`). `scheduled` rides a stateless schedule dict and
+bypasses the comfort gate; its outdoor cutoffs default off and can be
+configured explicitly. `forced_open` opens to
+`open_fraction` (default `0.20`) with no schedule. `no_vent` disables
+natural ventilation outright. Every mode takes `close_on_hvac`
+(default `True`: the windows close while an indoor space-conditioning
+unit is calling or will deliver; set `False` to allow simultaneous
+open-window ventilation) and honors `UnavailablePeriod` availability.
+With neither the keyword nor a reserved override, a dwelling with
+operable windows assembles the `automatic_comfort` policy; a dwelling
+without operable windows reports `None`.
+
+```python
+from datetime import timedelta
+from hares import Dwelling, DwellingBlueprint, NaturalVentilationConfig, SimulationConfig
+
+config = SimulationConfig(start_time="2023-06-01", duration=timedelta(days=1))
+
+# Night-flush scheduled ventilation, allowed to run beside HVAC delivery.
+night_flush = NaturalVentilationConfig(
+    mode="scheduled",
+    schedule={
+        "kind": "daily_profile",
+        "weekday": [0.0] * 8 + [1.0] * 8 + [0.0] * 8,
+        "weekend": [0.0] * 8 + [1.0] * 8 + [0.0] * 8,
+    },
+    close_on_hvac=False,
+)
+dw = Dwelling.from_hpxml(
+    "building.xml",
+    None,
+    "weather.epw",
+    config=config,
+    natural_ventilation=night_flush,
+)
+
+# Or on a blueprint, before the freeze:
+blueprint = DwellingBlueprint.from_hpxml(
+    "building.xml", None, "weather.epw", config=config
+)
+blueprint.set_natural_ventilation(
+    NaturalVentilationConfig(mode="forced_open", open_fraction=1.0)
+)
+dw = blueprint.build()
+```
+
+The resolved policy reads back from the built dwelling:
+`resolved_model()["natural_ventilation"]` reports `mode`,
+`open_fraction`, `close_on_hvac`, `t_base_c` (set only in
+`automatic_comfort`), `min_outdoor_temp_c`, `max_outdoor_temp_c`,
+`max_outdoor_humidity_ratio`, `max_ach`, `schedule_kind`, the terrain
+class, and the per-aperture AFN geometry (`openings`, where each opening's
+`height_source` is `"overhang"`, `"configured"`, or `"default"`). `schedule_kind`
+names the resolved schedule in its label spelling (`"daily profile"`,
+`"column reference"`, `"solar aware"`, `"time windows"`, or `None`
+when the policy reads no schedule); the schedule you *supply* is one
+of the tagged `NaturalVentilationSchedule` dicts, whose `kind` spells
+the same four snake_case (`daily_profile`, `column_ref`,
+`solar_aware`, `time_windows`). A constant opening fraction is
+`forced_open` with its `open_fraction`, not a constant schedule, and a
+`kind = "constant"` dict is refused with that guidance.
+
 ## EV driver mode
 
 `EV` takes a keyword-only `driver_mode` and reports the configured value
@@ -861,6 +938,67 @@ Maturin builds against the Python in the active virtualenv. Verify with
 `uv run python --version`: it should be 3.12.x or 3.13.x.
 
 ## Numeric changes
+
+- 2026-12-15: the airflow sensible diagnostics now close at the committed
+  post-step zone temperature `T_z^{n+1}` instead of the pre-step `T_z^n`,
+  and the zone air heat-balance residual reads the discrete coupling
+  operator that actually stepped. Each `InfiltrationCoupling` carries three
+  additive component conductances (infiltration, forced ventilation after
+  balanced recovery, natural ventilation) that partition `h_inf_w_k`; the
+  integrate pass re-derives the reported `infiltration_w`, `ventilation_w`,
+  `natural_ventilation_w`, `combined_airflow_sensible_w` and per-zone
+  `infiltration_by_zone` at the committed temperature without re-solving
+  the AFN, AIM-2, duct-leakage, or humidity passes. `zone_air_balance_residual_w`
+  now sums the operator's own coupling entries at the zone node and reads
+  the active forced-flow variant's precomputed exchange row, removing the
+  pre-step-temperature error and the double-counted folded forced
+  conductance. This is a reporting-only change: every manifest's zone
+  temperatures, HVAC energy, electric/gas energy, and billing are bitwise
+  identical under this change alone. On the five non-interlock manifests
+  only `infiltration_kwh` and `ventilation_kwh` move: `der_pv_battery_900s`
+  (infiltration -1.032 to -1.027 kWh, ventilation -14.149 to -13.360 kWh),
+  `fleet_mixed_offset` (home 0 infiltration -459.399 to -459.385 kWh; home 1
+  infiltration -22.046 to -22.028 kWh, ventilation -3.632 to -3.621 kWh;
+  home 2 infiltration -60.868 to -60.743 kWh), `leap_year_february_900s`
+  (infiltration -4.132 to -4.130 kWh, ventilation -44.030 to -44.019 kWh),
+  `month_boundary_billing_3600s` (infiltration -27.369 to -27.366 kWh,
+  ventilation -201.952 to -201.949 kWh), and `weather_wrap_900s`
+  (infiltration -10.486 to -10.484 kWh, ventilation -71.581 to -71.587 kWh).
+  Together with the interlock entry below, all eleven metrics-bearing
+  manifests re-capture (`consumer_shape_900s`, `der_pv_battery_900s`,
+  `der_pv_battery_ev_900s`, `economizer_shoulder_season`,
+  `fleet_mixed_offset`, `fleet_same_offset_300s`, `full_year_900s_dst`,
+  `full_year_hourly`, `leap_year_february_900s`,
+  `month_boundary_billing_3600s`, and `weather_wrap_900s`),
+  `resstock_2025_fleet` carries `metrics = []`, and the
+  `diagnostics_cz4a.csv` pin is unchanged (its columns carry no airflow
+  gain).
+
+- 2026-12-15: operable windows now close while an indoor space-conditioning
+  unit is calling or will deliver (the default `close_on_hvac = true`
+  interlock). The step pipeline previews each indoor HVAC unit's call in Step
+  1c, closes the windows for the ideal-capacity solve when one calls or
+  delivers, re-solves once when the open-window solve produced flow and an
+  ideal unit will deliver, and reconciles actor control changes in Step 2c.
+  The integrate pass also closes the windows when a fan actually
+  delivered. Seven manifests carry the per-dwelling HVAC/operable-window
+  overlap and are re-captured: `consumer_shape_900s`,
+  `der_pv_battery_ev_900s`, `economizer_shoulder_season`,
+  `fleet_same_offset_300s`, `full_year_900s_dst`, `full_year_hourly`, and
+  `resstock_2025_fleet`. On `consumer_shape_900s` closing windows during
+  cooling raises `envelope_loads_kwh.hvac_cooling_kwh` 3497.48 to 4336.91 kWh
+  and gross consumption 12234.21 to 12504.30 kWh while cutting
+  `unmet_load_hours` 135.5 to 77.75 h and raising `comfort_hours` 8624.5 to
+  8682.25 h; on `full_year_hourly` `hvac_cooling_kwh` moves 492.93 to
+  549.62 kWh and gross consumption 9180.28 to 9199.74 kWh; on
+  `full_year_900s_dst` `hvac_cooling_kwh` moves 352.44 to 372.56 kWh and
+  gross consumption 11215.03 to 11219.81 kWh. The other five manifests stay
+  bitwise identical under the interlock alone: `der_pv_battery_900s`,
+  `fleet_mixed_offset`, `leap_year_february_900s`,
+  `month_boundary_billing_3600s`, and `weather_wrap_900s`. The actual-port
+  dehumidifier failsafe is scoped to standalone dehumidifiers, so heat-pump
+  water heaters sharing the dehumidification thermal category do not close
+  the windows; `full_year_900s_dst` includes that correction.
 
 - 2026-12-15: `peak_power_kw.per_end_use` now reports kilowatts. The
   metrics calculator held each end use's peak instantaneous power in an

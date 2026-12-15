@@ -25,7 +25,7 @@ use nalgebra::DVector;
 
 use super::ActiveModelToken;
 use super::ThermalSolver;
-use super::config::{FilmCoefficientModel, StateSpaceWiring, ThermalSolverError};
+use super::config::{AirflowControl, FilmCoefficientModel, StateSpaceWiring, ThermalSolverError};
 #[cfg(any(test, debug_assertions))]
 use super::solar::resnet_is_winter;
 use crate::boundary_rc::depth_mm_key;
@@ -802,6 +802,7 @@ impl ThermalSolver {
         &mut self,
         ports: &PortSlots,
         env: &EnvironmentState,
+        control: AirflowControl,
     ) -> Result<(), HaresError> {
         // Clear per-step degradation tracking: a new step starts fresh.
         self.ideal_capacity_degraded_zones.clear();
@@ -812,7 +813,7 @@ impl ThermalSolver {
 
         self.ext_temps_save_buf
             .copy_from_slice(&self.exterior_surface_temps);
-        let (u, latent) = self.build_input_vector(ports, env, true)?;
+        let (u, latent) = self.build_input_vector(ports, env, true, control)?;
         self.exterior_surface_temps
             .copy_from_slice(&self.ext_temps_save_buf);
 
@@ -826,6 +827,48 @@ impl ThermalSolver {
         // map every step.
         self.latent_buf = latent;
         Ok(())
+    }
+
+    /// Re-evaluate the airflow diagnostic gains at the committed post-step
+    /// zone temperatures.
+    ///
+    /// The component conductances were computed from the solved airflow in
+    /// `apply_infiltration_and_ventilation`; `build_input_vector` evaluated
+    /// their gains against the pre-step zone temperature. After the state swap
+    /// `self.x` holds `T_z^{n+1}`, so re-deriving each component gain as
+    /// `h_component · (T_forcing − T_z^{n+1})` makes the reported gains and
+    /// their sum close at the committed temperature. No AFN, AIM-2, duct
+    /// leakage, flow-model selection, or humidity work is repeated, and no
+    /// committed state entry, latent payload, or equipment output is touched.
+    ///
+    /// Zero allocation: the couplings and the per-zone report vector update in
+    /// place; their lengths and zone order are unchanged.
+    fn recompute_airflow_diagnostics(&mut self) {
+        let indoor_zone = self.config.indoor_zone_id;
+        for c in &mut self.infiltration_buf {
+            let Some(&state_idx) = self.wiring.zone_state_indices.get(&c.zone) else {
+                continue;
+            };
+            if state_idx >= self.x.len() {
+                continue;
+            }
+            let delta_t_c = c.t_forcing_c - self.x[state_idx];
+            c.q_infiltration_w = c.h_infiltration_w_k * delta_t_c;
+            c.q_forced_vent_w = c.h_forced_sensible_w_k * delta_t_c;
+            c.q_natural_vent_w = c.h_natural_w_k * delta_t_c;
+            c.q_sensible_diagnostic_w = c.h_inf_w_k * delta_t_c;
+        }
+        for entry in &mut self.component_gains.infiltration_by_zone {
+            if let Some(c) = self.infiltration_buf.iter().find(|c| c.zone == entry.0) {
+                entry.1 = c.q_infiltration_w;
+            }
+        }
+        if let Some(c) = self.infiltration_buf.iter().find(|c| c.zone == indoor_zone) {
+            self.component_gains.infiltration_w = c.q_infiltration_w;
+            self.component_gains.ventilation_w = c.q_forced_vent_w;
+            self.component_gains.natural_ventilation_w = c.q_natural_vent_w;
+            self.component_gains.combined_airflow_sensible_w = c.q_sensible_diagnostic_w;
+        }
     }
 
     /// Phase 2: rebuild u from post-dispatch ports, rebuild coupling, run ZOH integration.
@@ -842,6 +885,7 @@ impl ThermalSolver {
         ports: &PortSlots,
         env: &EnvironmentState,
         out: &mut DomainUpdate,
+        control: AirflowControl,
     ) -> Result<(), HaresError> {
         // last_u (rebuilt here) changes on this path, so the u-dependent
         // ideal-capacity prefix is stale. `x` does not change until the swap
@@ -849,7 +893,7 @@ impl ThermalSolver {
         // step's token check guards a model switch from `build_input_vector`.
         self.invalidate_solve_prefix();
 
-        let (u, latent_by_zone) = self.build_input_vector(ports, env, false)?;
+        let (u, latent_by_zone) = self.build_input_vector(ports, env, false, control)?;
 
         self.build_coupling();
 
@@ -920,6 +964,12 @@ impl ThermalSolver {
         // `self.x` is now the next state: the cached `N·x` describes the
         // previous one and must not be reused by the next step.
         self.invalidate_n_x();
+        // The airflow diagnostics were evaluated at the pre-step zone
+        // temperature when `build_input_vector` ran. Re-evaluate them at the
+        // committed post-step temperature now, so the reported component gains
+        // and their sum close at `T_z^{n+1}` without re-solving AFN, AIM-2,
+        // duct leakage, or humidity.
+        self.recompute_airflow_diagnostics();
 
         // Zero-allocation output: y_next = C·x + D·u into the persistent
         // `y_buf`, with `du_buf` holding the D·u half. The buffer is swapped
@@ -1057,7 +1107,7 @@ impl ThermalSolver {
         // ── Complete zone air heat-balance residual ───────────────────
         //
         // residual = C_zone·ΔT/dt − (direct air injections + exact matrix
-        // exchange + airflow sensible terms).
+        // exchange + exact semi-implicit coupling contribution).
         //
         // The matrix-exchange term is read from the state
         // equation itself — C/dt·(A_d−I)[zone]·x_prev + C/dt·B_d[zone, env]
@@ -1069,11 +1119,9 @@ impl ThermalSolver {
         // stay as attribution reporting; the residual is computed from the
         // quantities that actually moved the state).
         //
-        // What remains in the residual by construction: the semi-implicit
-        // coupling split (infiltration/LWR forcing applied at the diagonal
-        // vs. measured at the committed state) and the per-step TARP
-        // convection forcing when PerStepTarp is active — both small. A
-        // persistent O(kW) residual means mis-wired gains.
+        // Airflow-isolated zones close to machine precision. On production
+        // zones the port input's within-step discretization and surface-
+        // injection conduction remain reporting terms outside this closure.
         if let (Some(&zone_state_idx), Some(&c_zone), Some(&zone_input_idx)) = (
             self.wiring
                 .zone_state_indices
@@ -1082,32 +1130,46 @@ impl ThermalSolver {
             self.wiring
                 .zone_sensible_input_indices
                 .get(&self.config.indoor_zone_id),
-        ) && !self.zone_exchange_row_w.is_empty()
+        ) && !self.active_zone_exchange_row().row_w.is_empty()
             && zone_state_idx < self.x.len()
             && zone_state_idx < self.rhs_buf.len()
             && zone_input_idx < u.len()
         {
             // After the swap, self.x is T_next and self.rhs_buf is T_prev.
-            let stored_w =
-                c_zone * (self.x[zone_state_idx] - self.rhs_buf[zone_state_idx]) / self.dt_s;
-            // Exact RC exchange into zone air (all matrix paths).
-            let mut exchange_w: f64 = self
-                .zone_exchange_row_w
+            let t_prev = self.rhs_buf[zone_state_idx];
+            let t_next = self.x[zone_state_idx];
+            let stored_w = c_zone * (t_next - t_prev) / self.dt_s;
+            // Exact RC exchange into zone air (all matrix paths) for the active
+            // model variant: the discrete operator's own row, so a scheduled
+            // forced-flow step closes against the matrices that moved it.
+            let exchange = self.active_zone_exchange_row();
+            let mut exchange_w: f64 = exchange
+                .row_w
                 .iter()
                 .zip(self.rhs_buf.iter())
                 .map(|(c, t)| c * t)
                 .sum();
-            for &(col, coeff) in &self.zone_env_col_coeffs {
+            for &(col, coeff) in &exchange.env_col_coeffs {
                 if col < u.len() {
                     exchange_w += coeff * u[col];
                 }
             }
-            let g = &self.component_gains;
-            let terms_w = u[zone_input_idx]
-                + exchange_w
-                + g.infiltration_w
-                + g.ventilation_w
-                + g.natural_ventilation_w;
+            // The semi-implicit coupling's exact contribution to the stored
+            // energy at the zone air node. In the coupled step
+            // `(I + D)·x_next = (N − D)·x_prev + B_eff·u + f`, so each entry
+            // `(idx, d, f)` at this node contributes
+            // `scale·(f − d·(t_prev + t_next))` to `stored_w`. Reading the
+            // operator's own coupling entries (including the forced-flow
+            // variant's residual conductance) avoids the double count and the
+            // pre-step-temperature error that the raw physical gains carried.
+            let scale = c_zone / self.dt_s;
+            let coupled_w: f64 = self
+                .coupling_buf
+                .iter()
+                .filter(|&&(idx, _, _)| idx == zone_state_idx)
+                .map(|&(_, d_j, f_j)| scale * (f_j - d_j * (t_prev + t_next)))
+                .sum();
+            let terms_w = u[zone_input_idx] + exchange_w + coupled_w;
             self.component_gains.zone_air_balance_residual_w = stored_w - terms_w;
         }
 
@@ -1441,8 +1503,13 @@ impl ThermalSolver {
         env: &EnvironmentState,
         out: &mut DomainUpdate,
     ) -> Result<(), HaresError> {
-        self.prepare_inputs_inner(ports, env)?;
-        self.integrate_inner(ports, env, out)
+        // A non-dwelling caller drives both phases with the same ports. The
+        // predictive interlock bit stays false because this path has no
+        // dwelling pipeline to set it; the solver's actual-port failsafe and
+        // its legacy port-derived dehumidifier scope still apply.
+        let control = AirflowControl::default();
+        self.prepare_inputs_inner(ports, env, control)?;
+        self.integrate_inner(ports, env, out, control)
     }
 
     // ── Design-day autosizing (T-0192) ──────────────────────────────────────────

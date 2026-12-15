@@ -1015,6 +1015,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .expect("the cz4a fixture constructs")
     }

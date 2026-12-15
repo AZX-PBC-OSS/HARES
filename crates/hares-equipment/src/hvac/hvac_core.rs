@@ -594,6 +594,12 @@ pub struct HvacEquipment {
     /// warning among them), drained into the run's log through the
     /// owning equipment's `drain_warnings`.
     warnings: Vec<Warning>,
+    /// Step-local forced-off state refreshed by the owning unit's
+    /// `prepare_control` and `update_control` from this step's outage,
+    /// unavailable-period, safety-cutoff, demand-response, and override
+    /// gates. Read by `ideal_capacity_has_delivery` to refuse delivery from
+    /// a unit a late solver signal cannot re-arm; never checkpointed.
+    pub control_forced_off: bool,
 }
 
 impl HvacConfig {
@@ -614,6 +620,7 @@ impl HvacEquipment {
     /// from the construction position, whatever the warm-up drew.
     pub fn reset_stochastic_state(&mut self) {
         self.thermostat_fsm.reset_schedule_sources();
+        self.control_forced_off = false;
     }
 
     /// The cooling capacity fractions (`cap[i] / cap[last]`), read by the
@@ -730,6 +737,7 @@ impl HvacEquipment {
             },
             control_error: None,
             warnings: Vec::new(),
+            control_forced_off: false,
         }
     }
 

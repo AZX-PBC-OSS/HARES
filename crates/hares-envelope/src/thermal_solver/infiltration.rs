@@ -6,14 +6,12 @@ use hares_physics::constants::CP_DRY_AIR_J_KG_K;
 use hares_physics::infiltration::{
     ach_infiltration, ashrae_wind_stack, duct_leakage_infiltration_m3_s, ela_infiltration,
 };
-use hares_physics::natural_ventilation::{
-    AirflowConditions, NaturalVentilationModel, apply_comfort_gating_and_cap, comfort_gate_allows,
-    validate_step_inputs,
-};
+use hares_physics::natural_ventilation::{AirflowConditions, NaturalVentilationModel};
 use hares_types::{BoundaryPolicy, EnvironmentState, HaresError, ScheduleSource, ZoneId};
 
 use super::H_FG_J_PER_KG;
 use super::config::{InfiltrationMethod, ThermalSolverConfig};
+use super::natural_ventilation_control;
 
 /// Per-zone infiltration/ventilation coupling for semi-implicit treatment.
 ///
@@ -36,6 +34,18 @@ pub(crate) struct InfiltrationCoupling {
     pub zone: ZoneId,
     /// Infiltration+ventilation sensible conductance [W/K] = m_dot_sens * cp.
     pub h_inf_w_k: f64,
+    /// Scaled infiltration sensible conductance [W/K] (including the duct and
+    /// unbalanced-interaction effects), the infiltration share of `h_inf_w_k`.
+    /// The three component conductances sum to `h_inf_w_k`, so a diagnostic
+    /// re-evaluation at the committed post-step temperature partitions the
+    /// combined gain without re-solving the airflow.
+    pub h_infiltration_w_k: f64,
+    /// Forced ventilation sensible conductance [W/K] after balanced heat
+    /// recovery, the forced share of `h_inf_w_k`.
+    pub h_forced_sensible_w_k: f64,
+    /// Natural ventilation sensible conductance [W/K], the operable-window
+    /// share of `h_inf_w_k`.
+    pub h_natural_w_k: f64,
     /// Outdoor temperature driving the sensible forcing [°C].
     pub t_forcing_c: f64,
     /// Diagnostic sensible gain [W] = h_inf * (T_out - T_zone) for reporting.
@@ -81,6 +91,15 @@ pub(crate) struct InfiltrationCoupling {
     /// Newton iterations taken by the mass balance.
     #[cfg(feature = "observe")]
     pub natural_ventilation_iterations: f64,
+    /// The requested opening fraction before the HVAC interlock.
+    #[cfg(feature = "observe")]
+    pub nv_requested_open_fraction: f64,
+    /// The opening fraction actually fed to the AFN after the HVAC interlock.
+    #[cfg(feature = "observe")]
+    pub nv_effective_open_fraction: f64,
+    /// Whether the HVAC interlock forced the windows closed this step.
+    #[cfg(feature = "observe")]
+    pub nv_hvac_interlocked: bool,
 }
 
 /// The forced ventilation flow the solve reads this step: the config's
@@ -118,6 +137,7 @@ pub(crate) fn apply_infiltration_and_ventilation(
     env: &EnvironmentState,
     natural_ventilation_model: Option<&NaturalVentilationModel>,
     hvac_active: bool,
+    close_windows: bool,
     latent_out: &mut HashMap<ZoneId, f64>,
     couplings: &mut Vec<InfiltrationCoupling>,
 ) -> Result<f64, HaresError> {
@@ -201,20 +221,18 @@ pub(crate) fn apply_infiltration_and_ventilation(
         }
 
         // Natural ventilation is only applied to the indoor/conditioned zone.
-        // An unavailable period's `NaturalVentilation` option sets the
-        // availability on its flagged steps whatever the period's type
-        // (OpenStudio-HPXML applies the option to the natural-ventilation
-        // availability schedule through the same period rules,
-        // `resources/airflow.rb:337, 570-597`, v1.12.0): `always
-        // unavailable` closes the step's natural ventilation, `always
-        // available` and `regular schedule` leave it.
-        let nat_vent = if zone.id == config.indoor_zone_id
-            && env.unavailable_periods.natural_ventilation != Some(false)
-        {
-            // `ThermalSolver::new` builds the model exactly when the config
-            // declares natural ventilation, so the two `Option`s always agree
-            // here; a lone config (or lone model) leaves the step's flow at
-            // zero.
+        // The control policy resolves the `UnavailablePeriod` precedence, the
+        // outdoor cutoffs and the `AutomaticComfort` gate; the HVAC interlock
+        // (`close_windows`) is applied inside the same evaluation so the
+        // pressure solve never runs against a closed window. The evaluation
+        // always returns a step (a closed or gated window short-circuits with
+        // zero flow) so the observe telemetry reports the requested fraction
+        // even when the interlock closes it.
+        let nat_vent = if zone.id == config.indoor_zone_id {
+            // `ThermalSolver::new` builds the model only when the config
+            // declares natural ventilation with at least one opening, so an
+            // empty-aperture config (for example `NoVent`) leaves the model
+            // `None`; the fallback arm leaves the step's flow at zero.
             match (
                 natural_ventilation_model,
                 config.natural_ventilation.as_ref(),
@@ -230,38 +248,32 @@ pub(crate) fn apply_infiltration_and_ventilation(
                         wind_speed_m_s: env.weather.wind_speed_m_s,
                         wind_direction_deg: env.weather.wind_dir_deg,
                     };
-                    validate_step_inputs(&conditions, nv.open_fraction).inspect_err(|_| {
-                        // Validation or the AFN solve can fail after an earlier zone has
-                        // already produced a coupling. An error must not leave
-                        // that partial solve in the caller's reused buffer.
-                        couplings.clear();
-                    })?;
-                    if !comfort_gate_allows(&conditions, nv.t_base_c, nv.max_outdoor_humidity_ratio)
-                    {
-                        None
-                    } else {
-                        let summary = model
-                            .solve_step(&conditions, nv.open_fraction)
-                            .inspect_err(|_| {
-                                couplings.clear();
-                            })?;
-                        let q_nat_m3_s = apply_comfort_gating_and_cap(
-                            summary.inflow_m3_s,
+                    // Validation or the AFN solve can fail after an earlier
+                    // zone has already produced a coupling. An error must not
+                    // leave that partial solve in the caller's reused buffer.
+                    Some(
+                        natural_ventilation_control::solve_step(
+                            model,
+                            nv,
+                            env,
                             &conditions,
-                            nv.t_base_c,
-                            nv.max_outdoor_humidity_ratio,
                             zone.volume_m3,
-                            nv.max_ach,
-                        );
-                        Some((summary, q_nat_m3_s))
-                    }
+                            close_windows,
+                        )
+                        .inspect_err(|_| {
+                            couplings.clear();
+                        })?,
+                    )
                 }
                 _ => None,
             }
         } else {
             None
         };
-        let q_nat_m3_s = nat_vent.map(|(_, q)| q).unwrap_or(0.0);
+        let q_nat_m3_s = nat_vent
+            .as_ref()
+            .map(|step| step.effective_flow_m3_s)
+            .unwrap_or(0.0);
         #[cfg(feature = "observe")]
         let (
             nv_afn_m3_s,
@@ -271,7 +283,9 @@ pub(crate) fn apply_infiltration_and_ventilation(
             nv_residual_kg_s,
             nv_iterations,
         ) = nat_vent
-            .map(|(summary, _)| {
+            .as_ref()
+            .and_then(|step| step.summary.as_ref())
+            .map(|summary| {
                 (
                     summary.afn_inflow_m3_s,
                     summary.single_sided_floor_m3_s,
@@ -282,6 +296,18 @@ pub(crate) fn apply_infiltration_and_ventilation(
                 )
             })
             .unwrap_or((0.0, 0.0, false, 0.0, 0.0, 0.0));
+        #[cfg(feature = "observe")]
+        let (nv_requested_open_fraction, nv_effective_open_fraction, nv_hvac_interlocked) =
+            nat_vent
+                .as_ref()
+                .map(|step| {
+                    (
+                        step.requested_open_fraction,
+                        step.effective_open_fraction,
+                        step.hvac_interlocked,
+                    )
+                })
+                .unwrap_or((0.0, 0.0, false));
 
         // Forced mechanical ventilation flow -- only for zones with explicit flow
         // or the indoor zone (which gets the global ventilation rate). The
@@ -358,25 +384,34 @@ pub(crate) fn apply_infiltration_and_ventilation(
         let m_dot_sens = rho * sensible_flow_m3_s;
         let m_dot_lat = rho * latent_flow_m3_s;
         let h_inf = m_dot_sens * CP_DRY_AIR_J_KG_K;
-        let q_sensible_diagnostic = h_inf * (t_out - zone.temperature_c);
+        let dt_c = t_out - zone.temperature_c;
+        let q_sensible_diagnostic = h_inf * dt_c;
         let q_latent = m_dot_lat * H_FG_J_PER_KG * (w_out - zone.humidity_ratio);
 
         // Recompute diagnostic gains using scaled flows (for OCHRE parity in reporting).
         // OCHRE reports the scaled infiltration component, not the raw AIM-2 flow.
-        let dt_c = t_out - zone.temperature_c;
-        let q_infiltration_w_scaled = rho * scaled_q_inf_m3_s * CP_DRY_AIR_J_KG_K * dt_c;
-        let q_natural_vent_w_scaled = rho * scaled_q_nat_m3_s * CP_DRY_AIR_J_KG_K * dt_c;
+        // Each component's conductance is stored so the diagnostic can be
+        // re-evaluated at the committed post-step temperature without re-running
+        // the airflow solve; the scaled flows partition the combined sensible
+        // flow, so the three conductances sum to `h_inf_w_k`.
         let forced_sens_eff = if config.ventilation.balanced {
             1.0 - config.ventilation.sensible_recovery_efficiency
         } else {
             1.0 // Unbalanced: no heat recovery, quadrature combination already applied
         };
-        let q_forced_vent_w_scaled =
-            rho * scaled_forced_m3_s * forced_sens_eff * CP_DRY_AIR_J_KG_K * dt_c;
+        let h_infiltration_w_k = rho * scaled_q_inf_m3_s * CP_DRY_AIR_J_KG_K;
+        let h_natural_w_k = rho * scaled_q_nat_m3_s * CP_DRY_AIR_J_KG_K;
+        let h_forced_sensible_w_k = rho * scaled_forced_m3_s * forced_sens_eff * CP_DRY_AIR_J_KG_K;
+        let q_infiltration_w_scaled = h_infiltration_w_k * dt_c;
+        let q_natural_vent_w_scaled = h_natural_w_k * dt_c;
+        let q_forced_vent_w_scaled = h_forced_sensible_w_k * dt_c;
 
         couplings.push(InfiltrationCoupling {
             zone: zone.id,
             h_inf_w_k: h_inf,
+            h_infiltration_w_k,
+            h_forced_sensible_w_k,
+            h_natural_w_k,
             t_forcing_c: t_out,
             q_sensible_diagnostic_w: q_sensible_diagnostic,
             q_infiltration_w: q_infiltration_w_scaled,
@@ -400,6 +435,12 @@ pub(crate) fn apply_infiltration_and_ventilation(
             natural_ventilation_mass_residual_kg_s: nv_residual_kg_s,
             #[cfg(feature = "observe")]
             natural_ventilation_iterations: nv_iterations,
+            #[cfg(feature = "observe")]
+            nv_requested_open_fraction,
+            #[cfg(feature = "observe")]
+            nv_effective_open_fraction,
+            #[cfg(feature = "observe")]
+            nv_hvac_interlocked,
         });
         *latent_out.entry(zone.id).or_insert(0.0) += q_latent;
     }
@@ -422,7 +463,9 @@ mod tests {
     use super::{
         InfiltrationCoupling, apply_infiltration_and_ventilation, selected_scheduled_flow_m3_s,
     };
-    use crate::thermal_solver::config::{InfiltrationMethod, ThermalSolverConfig};
+    use crate::thermal_solver::config::{
+        InfiltrationMethod, NaturalVentilationPolicy, ThermalSolverConfig,
+    };
 
     /// Build the AFN model the solver would build for `config`, mirroring the
     /// construction-time step so a direct caller can pass it to
@@ -544,8 +587,16 @@ mod tests {
         let mut latent: HashMap<ZoneId, f64> = HashMap::new();
         let mut couplings: Vec<InfiltrationCoupling> = Vec::new();
 
-        apply_infiltration_and_ventilation(&config, &env, None, false, &mut latent, &mut couplings)
-            .unwrap();
+        apply_infiltration_and_ventilation(
+            &config,
+            &env,
+            None,
+            false,
+            false,
+            &mut latent,
+            &mut couplings,
+        )
+        .unwrap();
 
         assert_eq!(couplings.len(), 1);
         let coupling = &couplings[0];
@@ -596,8 +647,16 @@ mod tests {
         let mut latent: HashMap<ZoneId, f64> = HashMap::new();
         let mut couplings: Vec<InfiltrationCoupling> = Vec::new();
 
-        apply_infiltration_and_ventilation(&config, &env, None, false, &mut latent, &mut couplings)
-            .unwrap();
+        apply_infiltration_and_ventilation(
+            &config,
+            &env,
+            None,
+            false,
+            false,
+            &mut latent,
+            &mut couplings,
+        )
+        .unwrap();
 
         assert_eq!(couplings.len(), 1);
         let flow = couplings[0].raw_inf_m3_s;
@@ -643,8 +702,16 @@ mod tests {
         let mut latent: HashMap<ZoneId, f64> = HashMap::new();
         let mut couplings: Vec<InfiltrationCoupling> = Vec::new();
 
-        apply_infiltration_and_ventilation(&config, &env, None, false, &mut latent, &mut couplings)
-            .unwrap();
+        apply_infiltration_and_ventilation(
+            &config,
+            &env,
+            None,
+            false,
+            false,
+            &mut latent,
+            &mut couplings,
+        )
+        .unwrap();
 
         assert_eq!(couplings.len(), 1);
         let flow = couplings[0].raw_inf_m3_s;
@@ -692,8 +759,16 @@ mod tests {
         let mut latent: HashMap<ZoneId, f64> = HashMap::new();
         let mut couplings: Vec<InfiltrationCoupling> = Vec::new();
 
-        apply_infiltration_and_ventilation(&config, &env, None, false, &mut latent, &mut couplings)
-            .unwrap();
+        apply_infiltration_and_ventilation(
+            &config,
+            &env,
+            None,
+            false,
+            false,
+            &mut latent,
+            &mut couplings,
+        )
+        .unwrap();
 
         let flow = couplings[0].raw_inf_m3_s;
         let ela_cm2 = ela_m2 * 10_000.0;
@@ -733,8 +808,16 @@ mod tests {
 
         let mut latent: HashMap<ZoneId, f64> = HashMap::new();
         let mut couplings: Vec<InfiltrationCoupling> = Vec::new();
-        apply_infiltration_and_ventilation(&config, &env, None, true, &mut latent, &mut couplings)
-            .unwrap();
+        apply_infiltration_and_ventilation(
+            &config,
+            &env,
+            None,
+            true,
+            false,
+            &mut latent,
+            &mut couplings,
+        )
+        .unwrap();
         let adjusted_flow = couplings[0].raw_inf_m3_s;
 
         // ASHRAE 152 pressurisation evaluated in IP units (CFM). The
@@ -774,8 +857,16 @@ mod tests {
         let mut latent: HashMap<ZoneId, f64> = HashMap::new();
         let mut couplings: Vec<InfiltrationCoupling> = Vec::new();
 
-        apply_infiltration_and_ventilation(&config, &env, None, false, &mut latent, &mut couplings)
-            .unwrap();
+        apply_infiltration_and_ventilation(
+            &config,
+            &env,
+            None,
+            false,
+            false,
+            &mut latent,
+            &mut couplings,
+        )
+        .unwrap();
 
         let flow = couplings[0].raw_inf_m3_s;
         let expected = ach * volume_m3 / 3600.0;
@@ -812,8 +903,16 @@ mod tests {
         let mut latent: HashMap<ZoneId, f64> = HashMap::new();
         let mut couplings: Vec<InfiltrationCoupling> = Vec::new();
 
-        apply_infiltration_and_ventilation(&config, &env, None, false, &mut latent, &mut couplings)
-            .unwrap();
+        apply_infiltration_and_ventilation(
+            &config,
+            &env,
+            None,
+            false,
+            false,
+            &mut latent,
+            &mut couplings,
+        )
+        .unwrap();
 
         assert!(
             (couplings[0].forced_flow_m3_s - flow_m3_s).abs() < 1e-12,
@@ -845,6 +944,7 @@ mod tests {
             &env,
             None,
             false,
+            false,
             &mut latent,
             &mut couplings,
         )
@@ -875,8 +975,16 @@ mod tests {
         let mut latent: HashMap<ZoneId, f64> = HashMap::new();
         let mut couplings: Vec<InfiltrationCoupling> = Vec::new();
 
-        apply_infiltration_and_ventilation(&config, &env, None, false, &mut latent, &mut couplings)
-            .unwrap();
+        apply_infiltration_and_ventilation(
+            &config,
+            &env,
+            None,
+            false,
+            false,
+            &mut latent,
+            &mut couplings,
+        )
+        .unwrap();
 
         assert!(
             (couplings[0].forced_flow_m3_s - 0.1).abs() < 1e-12,
@@ -911,6 +1019,7 @@ mod tests {
             &config,
             &env,
             Some(&model),
+            false,
             false,
             &mut latent,
             &mut couplings,
@@ -957,6 +1066,7 @@ mod tests {
             &config,
             &env,
             Some(&model),
+            false,
             false,
             &mut latent,
             &mut couplings,
@@ -1006,6 +1116,7 @@ mod tests {
             &config,
             &env,
             Some(&model),
+            false,
             false,
             &mut latent,
             &mut couplings,
@@ -1067,6 +1178,7 @@ mod tests {
             &config,
             &env,
             None,
+            false,
             false,
             &mut latent,
             &mut couplings,
@@ -1132,8 +1244,16 @@ mod tests {
         let mut latent: HashMap<ZoneId, f64> = HashMap::new();
         let mut couplings: Vec<InfiltrationCoupling> = Vec::new();
 
-        apply_infiltration_and_ventilation(&config, &env, None, false, &mut latent, &mut couplings)
-            .unwrap();
+        apply_infiltration_and_ventilation(
+            &config,
+            &env,
+            None,
+            false,
+            false,
+            &mut latent,
+            &mut couplings,
+        )
+        .unwrap();
 
         assert_eq!(couplings.len(), 1);
         let c = &couplings[0];
@@ -1149,6 +1269,30 @@ mod tests {
             c.q_sensible_diagnostic_w,
             (decomposition_sum - c.q_sensible_diagnostic_w).abs(),
         );
+
+        // The component conductances partition h_inf_w_k: the committed-
+        // temperature recompute multiplies each by the same (T_forcing − T_zone),
+        // so the identity is what makes the component gains sum to the combined
+        // airflow sensible gain at the post-step temperature.
+        let h_sum = c.h_infiltration_w_k + c.h_forced_sensible_w_k + c.h_natural_w_k;
+        assert!(
+            (h_sum - c.h_inf_w_k).abs() < 1e-12,
+            "component conductances {h_sum:.15} W/K ≠ h_inf_w_k {:.15} W/K",
+            c.h_inf_w_k,
+        );
+        // Each component gain is its conductance times the same temperature gap.
+        let delta_t_c = c.t_forcing_c - 21.0;
+        for (component_w, conductance_w_k) in [
+            (c.q_infiltration_w, c.h_infiltration_w_k),
+            (c.q_forced_vent_w, c.h_forced_sensible_w_k),
+            (c.q_natural_vent_w, c.h_natural_w_k),
+        ] {
+            assert!(
+                (component_w - conductance_w_k * delta_t_c).abs() < 1e-9,
+                "component gain {component_w:.6} W ≠ conductance {conductance_w_k:.6} W/K \
+                 × ΔT {delta_t_c:.6} K",
+            );
+        }
 
         // Sanity: sensible diagnostic must be negative (cold outdoor → heat loss).
         assert!(
@@ -1209,6 +1353,7 @@ mod tests {
             &config_bypass,
             &env,
             None,
+            false,
             false,
             &mut latent,
             &mut couplings,
@@ -1271,6 +1416,7 @@ mod tests {
             &env,
             None,
             false,
+            false,
             &mut lat_bypass,
             &mut coup_bypass,
         )
@@ -1282,6 +1428,7 @@ mod tests {
             &make_config(0.75),
             &env,
             None,
+            false,
             false,
             &mut lat_rated,
             &mut coup_rated,
@@ -1339,6 +1486,7 @@ mod tests {
             &env_sea,
             None,
             false,
+            false,
             &mut latent,
             &mut couplings,
         )
@@ -1355,6 +1503,7 @@ mod tests {
             &config,
             &env_denver,
             None,
+            false,
             false,
             &mut latent,
             &mut couplings,
@@ -1393,6 +1542,7 @@ mod tests {
                 &config,
                 env,
                 Some(&model),
+                false,
                 false,
                 &mut latent,
                 &mut couplings,
@@ -1445,6 +1595,7 @@ mod tests {
             &env,
             Some(&model),
             false,
+            false,
             &mut latent,
             &mut couplings,
         )
@@ -1484,6 +1635,7 @@ mod tests {
             &env_bad_wind,
             Some(&model),
             false,
+            false,
             &mut latent,
             &mut couplings,
         )
@@ -1508,6 +1660,7 @@ mod tests {
             &env_closed,
             Some(&model),
             false,
+            false,
             &mut latent,
             &mut couplings,
         )
@@ -1527,5 +1680,248 @@ mod tests {
         // No schedule payload: the read errors, and the error is returned for
         // the caller to treat as a miss.
         assert!(selected_scheduled_flow_m3_s(&declared, &env).is_err());
+    }
+
+    // ── Operable-window control policy ─────────────────────────────
+
+    /// Build a one-zone solver config whose natural-ventilation policy is the
+    /// supplied one.
+    fn policy_config(policy: NaturalVentilationPolicy) -> ThermalSolverConfig {
+        use crate::thermal_solver::config::NaturalVentilationConfig;
+        let base = NaturalVentilationConfig::from_window_area(1.0);
+        ThermalSolverConfig {
+            indoor_zone_id: ZoneId(1),
+            infiltration: vec![(ZoneId(1), InfiltrationMethod::Ach { ach: 0.0 })],
+            natural_ventilation: Some(NaturalVentilationConfig {
+                openings: base.openings,
+                terrain: base.terrain,
+                open_fraction: base.open_fraction,
+                max_ach: base.max_ach,
+                close_on_hvac: true,
+                policy,
+            }),
+            ..ThermalSolverConfig::new(ZoneId(1))
+        }
+    }
+
+    fn schedule(value: f64) -> hares_types::ScheduleSource {
+        hares_types::ScheduleSource::DailyProfile {
+            weekday: [value; 24],
+            weekend: [value; 24],
+            month_multipliers: [1.0; 12],
+            max_value: 1.0,
+        }
+    }
+
+    fn natural_vent_coupling(
+        config: &ThermalSolverConfig,
+        env: &EnvironmentState,
+        close_windows: bool,
+    ) -> InfiltrationCoupling {
+        let model = natural_ventilation_model(config);
+        let mut latent = HashMap::new();
+        let mut couplings = Vec::new();
+        apply_infiltration_and_ventilation(
+            config,
+            env,
+            Some(&model),
+            false,
+            close_windows,
+            &mut latent,
+            &mut couplings,
+        )
+        .expect("the policy solve succeeds");
+        couplings
+            .into_iter()
+            .find(|c| c.zone == ZoneId(1))
+            .expect("the indoor zone has an airflow coupling")
+    }
+
+    fn natural_vent_flow_m3_s(
+        config: &ThermalSolverConfig,
+        env: &EnvironmentState,
+        close_windows: bool,
+    ) -> f64 {
+        natural_vent_coupling(config, env, close_windows).nat_flow_m3_s
+    }
+
+    #[test]
+    fn scheduled_policy_bypasses_the_comfort_gate_for_reverse_stack() {
+        use crate::thermal_solver::config::{NaturalVentilationConfig, NaturalVentilationPolicy};
+        // Zone 18 C against 25 C outdoors: the comfort gate would close, but a
+        // scheduled policy bypasses it for night flush / reverse stack.
+        let config = policy_config(NaturalVentilationPolicy::Scheduled {
+            schedule: schedule(1.0),
+            max_outdoor_humidity_ratio: None,
+            min_outdoor_temp_c: None,
+            max_outdoor_temp_c: None,
+        });
+        let env = make_env(25.0, 3.0, 18.0, 300.0);
+        assert!(
+            natural_vent_flow_m3_s(&config, &env, false) > 0.0,
+            "a scheduled reverse-stack step must ventilate"
+        );
+
+        // The same conditions under AutomaticComfort close the gate.
+        let auto = policy_config(NaturalVentilationPolicy::AutomaticComfort {
+            t_base_c: NaturalVentilationConfig::DEFAULT_T_BASE_C,
+            max_outdoor_humidity_ratio: Some(
+                NaturalVentilationConfig::DEFAULT_MAX_OUTDOOR_HUMIDITY_RATIO,
+            ),
+            min_outdoor_temp_c: None,
+            max_outdoor_temp_c: None,
+            schedule: None,
+        });
+        assert_eq!(
+            natural_vent_flow_m3_s(&auto, &env, false),
+            0.0,
+            "the comfort gate closes when the zone is cooler than the outdoors"
+        );
+    }
+
+    #[test]
+    fn forced_open_opens_regardless_of_the_comfort_gate() {
+        use crate::thermal_solver::config::NaturalVentilationPolicy;
+        let config = policy_config(NaturalVentilationPolicy::ForcedOpen {
+            max_outdoor_humidity_ratio: None,
+            min_outdoor_temp_c: None,
+            max_outdoor_temp_c: None,
+        });
+        // A normal stack (outdoors cooler) and a reverse stack (outdoors
+        // warmer) both open: the policy bypasses the comfort gate either way.
+        for (t_out_c, label) in [(5.0, "normal stack"), (25.0, "reverse stack")] {
+            let env = make_env(t_out_c, 3.0, 18.0, 300.0);
+            assert!(
+                natural_vent_flow_m3_s(&config, &env, false) > 0.0,
+                "forced_open must ventilate under a {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_vent_yields_zero_flow_without_an_afn_solve() {
+        use crate::thermal_solver::config::NaturalVentilationPolicy;
+        let config = policy_config(NaturalVentilationPolicy::NoVent);
+        let env = make_env(5.0, 3.0, 26.0, 300.0);
+        let coupling = natural_vent_coupling(&config, &env, false);
+        assert_eq!(coupling.nat_flow_m3_s, 0.0);
+        #[cfg(feature = "observe")]
+        assert_eq!(
+            coupling.natural_ventilation_iterations, 0.0,
+            "a disabled policy short-circuits before the AFN solve"
+        );
+    }
+
+    #[test]
+    fn outdoor_cutoffs_close_a_forced_open_policy() {
+        use crate::thermal_solver::config::NaturalVentilationPolicy;
+        let config = policy_config(NaturalVentilationPolicy::ForcedOpen {
+            max_outdoor_humidity_ratio: None,
+            min_outdoor_temp_c: Some(10.0),
+            max_outdoor_temp_c: Some(20.0),
+        });
+        let env = make_env(5.0, 3.0, 18.0, 300.0);
+        assert_eq!(
+            natural_vent_flow_m3_s(&config, &env, false),
+            0.0,
+            "the minimum outdoor temperature cutoff closes the step"
+        );
+        let warm = make_env(15.0, 3.0, 18.0, 300.0);
+        assert!(natural_vent_flow_m3_s(&config, &warm, false) > 0.0);
+        let hot = make_env(25.0, 3.0, 18.0, 300.0);
+        assert_eq!(
+            natural_vent_flow_m3_s(&config, &hot, false),
+            0.0,
+            "the maximum outdoor temperature cutoff closes the step"
+        );
+
+        // The humidity cutoff closes at equality with the environment's
+        // 0.005 kg/kg, not only above it.
+        let humid = policy_config(NaturalVentilationPolicy::ForcedOpen {
+            max_outdoor_humidity_ratio: Some(0.005),
+            min_outdoor_temp_c: None,
+            max_outdoor_temp_c: None,
+        });
+        assert_eq!(
+            natural_vent_flow_m3_s(&humid, &warm, false),
+            0.0,
+            "the humidity cutoff closes the step"
+        );
+    }
+
+    #[test]
+    fn automatic_comfort_schedule_multiplies_the_opening_fraction() {
+        use crate::thermal_solver::config::{NaturalVentilationConfig, NaturalVentilationPolicy};
+        let with_schedule = |fraction: f64| {
+            policy_config(NaturalVentilationPolicy::AutomaticComfort {
+                t_base_c: NaturalVentilationConfig::DEFAULT_T_BASE_C,
+                max_outdoor_humidity_ratio: Some(
+                    NaturalVentilationConfig::DEFAULT_MAX_OUTDOOR_HUMIDITY_RATIO,
+                ),
+                min_outdoor_temp_c: None,
+                max_outdoor_temp_c: None,
+                schedule: Some(schedule(fraction)),
+            })
+        };
+        // Zone 26 C against 5 C outdoors is above the comfort base, so the
+        // gate is open and the schedule is the only variable.
+        let env = make_env(5.0, 3.0, 26.0, 300.0);
+        let full = natural_vent_flow_m3_s(&with_schedule(1.0), &env, false);
+        let half = natural_vent_flow_m3_s(&with_schedule(0.5), &env, false);
+        assert!(full > 0.0, "the open gate ventilates");
+        assert!(
+            half > 0.0 && half < full,
+            "the schedule scales the opening fraction: half {half} vs full {full}"
+        );
+    }
+
+    #[test]
+    fn unavailable_period_three_state_precedence_over_the_schedule() {
+        use crate::thermal_solver::config::NaturalVentilationPolicy;
+        // A closed schedule hour.
+        let config = policy_config(NaturalVentilationPolicy::Scheduled {
+            schedule: schedule(0.0),
+            max_outdoor_humidity_ratio: None,
+            min_outdoor_temp_c: None,
+            max_outdoor_temp_c: None,
+        });
+        let env = make_env(25.0, 3.0, 18.0, 300.0);
+        assert_eq!(
+            natural_vent_flow_m3_s(&config, &env, false),
+            0.0,
+            "the regular schedule governs when no period flag is set"
+        );
+
+        let mut always_available = env.clone();
+        always_available.unavailable_periods.natural_ventilation = Some(true);
+        assert!(
+            natural_vent_flow_m3_s(&config, &always_available, false) > 0.0,
+            "an always-available period overrides the closed schedule hour"
+        );
+
+        let mut always_unavailable = env.clone();
+        always_unavailable.unavailable_periods.natural_ventilation = Some(false);
+        assert_eq!(
+            natural_vent_flow_m3_s(&config, &always_unavailable, false),
+            0.0,
+            "an always-unavailable period closes the step"
+        );
+    }
+
+    #[test]
+    fn hvac_interlock_closes_the_open_windows() {
+        use crate::thermal_solver::config::NaturalVentilationPolicy;
+        let config = policy_config(NaturalVentilationPolicy::ForcedOpen {
+            max_outdoor_humidity_ratio: None,
+            min_outdoor_temp_c: None,
+            max_outdoor_temp_c: None,
+        });
+        let env = make_env(5.0, 3.0, 26.0, 300.0);
+        assert!(natural_vent_flow_m3_s(&config, &env, false) > 0.0);
+        assert_eq!(
+            natural_vent_flow_m3_s(&config, &env, true),
+            0.0,
+            "the HVAC interlock closes the windows"
+        );
     }
 }

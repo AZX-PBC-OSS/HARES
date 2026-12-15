@@ -3796,7 +3796,7 @@ mod tests {
             exterior_shading_summer: 1.0,
             exterior_shading_winter: 1.0,
             attached_to_wall_id: Some("south-wall".to_string()),
-            height_m: Some(2.0),
+            height: Some(hares_input::hpxml::WindowHeight::Overhang(2.0)),
             overhang: Some(overhang),
         });
         let mut boundary = building.boundaries[0].clone();

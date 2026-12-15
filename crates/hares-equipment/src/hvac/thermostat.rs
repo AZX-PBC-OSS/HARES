@@ -1160,6 +1160,59 @@ impl ThermostatFsm {
             .next_mode)
     }
 
+    /// The mode the committing pass would land on this step from the already
+    /// prepared schedule, without resolving sources or committing state.
+    ///
+    /// Pure `&self`: a caller that ran `prepare_control` for this step reads
+    /// the committing pass's exact pre-dispatch decision with zero mutation.
+    pub(crate) fn preview_mode_at_prepared(
+        &self,
+        env: &EnvironmentState,
+        zone_temp: f64,
+    ) -> ThermostatMode {
+        let setpoints = self.effective_setpoints();
+        self.evaluate_mode_at(env.current_time, zone_temp, &setpoints)
+            .next_mode
+    }
+
+    /// The mode the committing pass would land on this step from the already
+    /// prepared schedule, composing a demand-response offset onto the
+    /// scheduled tier (the simple heating units' rule, matching
+    /// [`helpers::update_heating_control`](super::helpers::update_heating_control)).
+    ///
+    /// Pure `&self`: it reads the prepared setpoints and evaluates the shared
+    /// decision without resolving sources or committing state, so a caller
+    /// that ran `prepare_control` for this step gets the committing pass's
+    /// exact pre-dispatch decision with zero mutation. An `offset_c` of 0.0
+    /// composes nothing and reads the prepared tier unchanged.
+    pub(crate) fn preview_mode_at_prepared_with_scheduled_dr(
+        &self,
+        env: &EnvironmentState,
+        zone_temp: f64,
+        axis: ThermostatAxis,
+        offset_c: f64,
+    ) -> ThermostatMode {
+        let base = self.effective_setpoints();
+        let state = self.setpoint_state(
+            ThermostatAxes::One(axis),
+            DrSetpoint::on_scheduled_tier(axis, offset_c),
+        );
+        let setpoints = ThermalSetpoints {
+            heating_c: if axis == ThermostatAxis::Heating {
+                state.runtime_heating_c.unwrap_or(base.heating_c)
+            } else {
+                base.heating_c
+            },
+            cooling_c: if axis == ThermostatAxis::Cooling {
+                state.runtime_cooling_c.unwrap_or(base.cooling_c)
+            } else {
+                base.cooling_c
+            },
+        };
+        self.evaluate_mode_at(env.current_time, zone_temp, &setpoints)
+            .next_mode
+    }
+
     /// Apply `ThermalSetpoint` and `ThermalSetpointDelta` control signals.
     ///
     /// Returns `Ok(true)` if the signal was handled and `Ok(false)` for an

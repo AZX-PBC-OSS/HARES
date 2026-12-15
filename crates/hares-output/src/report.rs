@@ -114,6 +114,10 @@ pub enum RowPlanError {
     /// schema has none to select.
     #[error("diagnostics selection: the schema carries no diagnostics block")]
     NoDiagnostics,
+    /// A `Named` selection requested one or more observe-only variables in a
+    /// build compiled without the `observe` feature.
+    #[error("output variables require the 'observe' feature: {0}")]
+    ObserveFeatureRequired(String),
 }
 
 /// The frozen write plan for a run's output rows.
@@ -409,22 +413,24 @@ pub(crate) fn mark_validity_bit(words: &mut [u64], slot: usize) {
 ///
 /// A `Verbosity` selection resolves to every catalogue variable emitted at
 /// the tier (the observe gate honoured, as the schema builder honours it);
-/// a `Named` selection resolves exactly and case-sensitively, the error
-/// listing each unknown name with its nearest catalogue names; a `Pattern`
-/// selection globs over the catalogue names and errors when it matches
-/// nothing.
+/// a `Named` selection resolves exactly and case-sensitively against the
+/// variables emittable in this build (returning
+/// [`RowPlanError::ObserveFeatureRequired`] for observe-only variables when
+/// the `observe` feature is disabled, and [`RowPlanError::UnknownNames`] for
+/// unrecognized names with nearest suggestions); a `Pattern` selection globs
+/// over the emittable catalogue names and errors when it matches nothing.
 ///
 /// # Errors
 ///
-/// [`RowPlanError::UnknownNames`] and [`RowPlanError::EmptyPattern`], the
-/// same errors [`RowPlan::build`] raises against a surface.
+/// [`RowPlanError::UnknownNames`], [`RowPlanError::ObserveFeatureRequired`],
+/// and [`RowPlanError::EmptyPattern`].
 pub fn resolve_selection(
     selection: &Selection,
     catalogue: &Catalogue,
 ) -> Result<Vec<String>, RowPlanError> {
     let names: Vec<&str> = catalogue
-        .variables()
-        .iter()
+        .available_variables()
+        .into_iter()
         .map(|def| def.name.as_ref())
         .collect();
     match selection {
@@ -438,8 +444,20 @@ pub fn resolve_selection(
             .iter()
             .map(|def| def.name.to_string())
             .collect()),
-        Selection::Named(selected) => resolve_named(selected, &names)
-            .map(|slots| slots.iter().map(|&s| names[s].to_string()).collect()),
+        Selection::Named(selected) => {
+            if !cfg!(feature = "observe") {
+                let gated: Vec<String> = selected
+                    .iter()
+                    .filter(|name| catalogue.is_observe_only(name))
+                    .map(|name| format!("'{name}'"))
+                    .collect();
+                if !gated.is_empty() {
+                    return Err(RowPlanError::ObserveFeatureRequired(gated.join(", ")));
+                }
+            }
+            resolve_named(selected, &names)
+                .map(|slots| slots.iter().map(|&s| names[s].to_string()).collect())
+        }
         Selection::Pattern(pattern) => {
             let matched: Vec<String> = names
                 .iter()
@@ -773,5 +791,78 @@ mod tests {
             writer.validity_words(),
             &[1u64 | (1u64 << 63), (1u64 << 0) | (1u64 << 5)][..],
         );
+    }
+
+    #[test]
+    fn resolve_selection_honors_observe_feature_gate() {
+        let catalogue = crate::catalogue::build_catalogue(&crate::catalogue::CatalogueInput {
+            equipment: Vec::new(),
+            zones: Vec::new(),
+            actors: Vec::new(),
+            buses: Vec::new(),
+            island_components: Vec::new(),
+            has_immediate_transfer: false,
+        })
+        .expect("empty dwelling catalogue builds");
+
+        let observe_column = "Natural Ventilation Effective Open Fraction";
+        let named = Selection::Named(vec![observe_column.to_string()]);
+        let exact_pattern = Selection::Pattern("Natural Ventilation Effective*".to_string());
+        let wildcard = Selection::Pattern("*".to_string());
+
+        #[cfg(not(feature = "observe"))]
+        {
+            let err = resolve_selection(&named, &catalogue)
+                .expect_err("observe-only named column must error without the observe feature");
+            assert!(
+                matches!(&err, RowPlanError::ObserveFeatureRequired(msg) if msg.contains(observe_column)),
+                "expected ObserveFeatureRequired naming '{observe_column}', got: {err:?}"
+            );
+
+            let err = resolve_selection(&exact_pattern, &catalogue).expect_err(
+                "pattern matching only observe-only columns must error without the observe feature",
+            );
+            assert!(
+                matches!(&err, RowPlanError::EmptyPattern(p) if p == "Natural Ventilation Effective*"),
+                "got: {err:?}"
+            );
+
+            let all = resolve_selection(&wildcard, &catalogue)
+                .expect("wildcard pattern resolves available non-observe columns");
+            assert!(
+                !all.iter().any(|name| name == observe_column),
+                "wildcard pattern must exclude observe-only columns in non-observe builds"
+            );
+            // Every column resolved by `resolve_selection` must survive
+            // `build_schema_for_columns` so downstream row-plan freezing never
+            // sees a catalogue/schema mismatch.
+            let schema = crate::catalogue::build_schema_for_columns(&catalogue, &all);
+            assert_eq!(
+                schema.fields().len() - 1,
+                all.len(),
+                "every resolved wildcard column must appear in the built schema"
+            );
+        }
+
+        #[cfg(feature = "observe")]
+        {
+            let resolved = resolve_selection(&named, &catalogue)
+                .expect("observe-only named column resolves under the observe feature");
+            assert_eq!(resolved, vec![observe_column.to_string()]);
+
+            let matched = resolve_selection(&exact_pattern, &catalogue)
+                .expect("observe-only pattern matches under the observe feature");
+            assert!(
+                matched.iter().any(|name| name == observe_column),
+                "expected '{observe_column}' in matched columns: {matched:?}"
+            );
+
+            let all = resolve_selection(&wildcard, &catalogue)
+                .expect("wildcard pattern resolves under the observe feature");
+            assert!(
+                all.iter().any(|name| name == observe_column),
+                "wildcard pattern must include observe-only columns under the observe feature"
+            );
+        }
     }
 }

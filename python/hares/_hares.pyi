@@ -90,6 +90,15 @@ from ._hares_types import (
     LutRowRefDict as LutRowRefDict,
 )
 from ._hares_types import (
+    NaturalVentilationModeName as NaturalVentilationModeName,
+)
+from ._hares_types import (
+    NaturalVentilationSchedule as NaturalVentilationSchedule,
+)
+from ._hares_types import (
+    NaturalVentilationScheduleKindName as NaturalVentilationScheduleKindName,
+)
+from ._hares_types import (
     ResolvedLutDict as ResolvedLutDict,
 )
 from ._hares_types import (
@@ -3518,6 +3527,54 @@ class SiteLocationOverride:
     def utc_offset_h(self) -> float | None: ...
     def __repr__(self) -> str: ...
 
+class NaturalVentilationConfig:
+    """The operable-window natural-ventilation control policy.
+
+    Frozen and validated at construction: an unknown mode, an unknown
+    schedule key, a non-stateless schedule, a constant schedule, an
+    out-of-range cutoff, or a mode reading a field it does not support
+    raises ``ValueError`` naming the offending field. Mode-dependent
+    defaults apply to every omitted keyword. ``max_outdoor_humidity_ratio``
+    takes the mode's default when omitted and an explicit ``None`` clears
+    it; ``schedule`` is a tagged schedule dict (see
+    ``NaturalVentilationSchedule``). The getters are read-only.
+    """
+
+    def __init__(
+        self,
+        *,
+        mode: NaturalVentilationModeName = ...,
+        open_fraction: float | None = ...,
+        schedule: NaturalVentilationSchedule | None = ...,
+        close_on_hvac: bool | None = ...,
+        t_base_c: float | None = ...,
+        min_outdoor_temp_c: float | None = ...,
+        max_outdoor_temp_c: float | None = ...,
+        max_outdoor_humidity_ratio: float | None = ...,
+        max_ach: float | None = ...,
+        **unexpected: object,
+    ) -> None: ...
+    @property
+    def mode(self) -> NaturalVentilationModeName: ...
+    @property
+    def open_fraction(self) -> float: ...
+    @property
+    def schedule(self) -> NaturalVentilationSchedule | None: ...
+    @property
+    def close_on_hvac(self) -> bool: ...
+    @property
+    def t_base_c(self) -> float | None: ...
+    @property
+    def min_outdoor_temp_c(self) -> float | None: ...
+    @property
+    def max_outdoor_temp_c(self) -> float | None: ...
+    @property
+    def max_outdoor_humidity_ratio(self) -> float | None: ...
+    @property
+    def max_ach(self) -> float: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __repr__(self) -> str: ...
+
 class DwellingConfig:
     def __init__(
         self,
@@ -4218,6 +4275,7 @@ class DwellingBlueprint:
         bldg_id: int = ...,
         defaults: str | ParsedDefaults | None = ...,
         overrides: dict[str, Any] | None = ...,
+        natural_ventilation: NaturalVentilationConfig | None = ...,
         **unexpected: object,
     ) -> DwellingBlueprint: ...
     def equipment_names(self) -> list[str]: ...
@@ -4227,6 +4285,13 @@ class DwellingBlueprint:
         is ``None`` while the capacity is deferred to autosizing."""
     def remove_equipment(self, name: str) -> None: ...
     def remove_equipment_by_end_use(self, end_uses: EndUse | list[EndUse]) -> int: ...
+    def set_natural_ventilation(
+        self, config: NaturalVentilationConfig | None
+    ) -> None:
+        """Set (or clear, with ``None``) the operable-window
+        natural-ventilation policy before ``build()``. The override travels
+        in ``overrides.json``, so it does not mark the blueprint edited and a
+        replay reproduces it cleanly."""
     def add_equipment(self, obj: Any) -> None: ...
     def validate(self) -> dict[str, Any]:
         """Run the assembly alone and read the resolved model back as a
@@ -4272,6 +4337,7 @@ class Dwelling:
         bldg_id: int = ...,
         defaults: str | ParsedDefaults | None = ...,
         overrides: dict[str, Any] | None = ...,
+        natural_ventilation: NaturalVentilationConfig | None = ...,
         scenario_sample: ScenarioSample | None = ...,
         **unexpected: object,
     ) -> Dwelling: ...
@@ -4309,7 +4375,8 @@ class Dwelling:
         ``natural_ventilation``
         (the resolved AFN configuration and per-aperture geometry/provenance
         as a ``ResolvedNaturalVentilationDict``, or ``None`` when the dwelling
-        has no operable windows), ``site``, ``clock`` (the run's
+        has no operable windows and no explicit ``no_vent`` override), ``site``,
+        ``clock`` (the run's
         first step's local wall clock, the site offset, the step and the
         simulated step count of the configured horizon) and ``warnings``
         (the assembly's construction-time warnings, one

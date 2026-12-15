@@ -13,6 +13,59 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Added: operable-window natural-ventilation control. Every operable
+  window carries a validated control policy with four modes:
+  `automatic_comfort` (the default; opens only above a configured
+  `t_base_c` of `22.778` C with an outdoor humidity gate, optional
+  outdoor temperature cutoffs, and a `max_ach` cap), `scheduled` (a
+  stateless schedule driving the opening fraction, comfort gate off),
+  `forced_open` (a fixed opening fraction), and `no_vent`. Every mode
+  honors `UnavailablePeriod` availability and `close_on_hvac` (default
+  `true`: the windows close while an indoor space-conditioning unit is
+  calling or will deliver; see the interlock entry below). The policy
+  is configured through the `[natural_ventilation]` synthetic TOML
+  table, the `natural_ventilation` dwelling override, the Python
+  `NaturalVentilationConfig` accepted by
+  `Dwelling.from_hpxml(..., natural_ventilation=...)` and
+  `DwellingBlueprint.from_hpxml(..., natural_ventilation=...)`, and
+  `DwellingBlueprint.set_natural_ventilation(config)`; the resolved
+  policy and its per-aperture AFN geometry read back from
+  `Dwelling.resolved_model()["natural_ventilation"]`. Replay exports
+  the policy into `overrides.json` and replays it bit for bit, and
+  mid-run checkpoint resume matches the uninterrupted run exactly (the
+  control state is step-local transient and rides no checkpoint). The
+  interlock and the post-integration airflow diagnostic closure
+  re-captured the golden manifests listed in their entries below.
+
+- Added: operable windows close while an indoor space-conditioning unit
+  is calling or will deliver: the `close_on_hvac` interlock (default
+  `true`, opt-out on the natural-ventilation policy). The step pipeline
+  previews each indoor unit's call without committing control state,
+  sizes ideal capacity and integrates against the interlocked window
+  state, re-solves once when the open-window solve produced flow and an
+  ideal unit will deliver, and reconciles an actor control change with
+  a lockout-preserving staging refresh. Ideal HVAC accepts load-fraction
+  controls; an in-step shed reopens the windows without delivery, and a
+  restoration closes them before sizing and integration. Water heaters
+  and ventilation fans never close the windows. Seven manifests carry the
+  per-dwelling HVAC/operable-window overlap and are re-captured:
+  `consumer_shape_900s`, `der_pv_battery_ev_900s`,
+  `economizer_shoulder_season`, `fleet_same_offset_300s`,
+  `full_year_900s_dst`, `full_year_hourly`, and `resstock_2025_fleet`;
+  the movement is recorded in the numeric log under
+  [docs/python.md](docs/python.md).
+
+- Changed: the airflow sensible diagnostics (`infiltration_w`,
+  `ventilation_w`, `natural_ventilation_w`,
+  `combined_airflow_sensible_w`, and the per-zone infiltration shares)
+  now close at the committed post-step zone temperature instead of the
+  pre-step temperature, and `zone_air_balance_residual_w` reads the
+  discrete coupling operator that actually stepped. This is a
+  reporting-only change: temperatures, HVAC energy, electric/gas
+  energy, and billing are bitwise identical on every manifest. The
+  eleven metrics-bearing manifests are re-captured and attributed in
+  the numeric log under [docs/python.md](docs/python.md).
+
 - Fixed: `peak_power_kw.per_end_use` reported SI watts instead of
   kilowatts. The end-use peak accumulator holds watts (the unit its
   checkpoint section stores), and `finish()` copied it into the kW-named

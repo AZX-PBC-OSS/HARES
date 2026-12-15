@@ -171,6 +171,13 @@ struct HeatPumpHeaterCore {
     /// Used to force-release the soft lockout after `er_soft_lockout_time_s`
     /// to prevent it from holding indefinitely.
     soft_lockout_elapsed_s: f64,
+    /// The current step's resolved ER lockout eligibility (hard lockout and
+    /// soft latch combined). `prepare_control` resolves it for the Step 1c
+    /// preview and the Step 1e delivery predicate; the committing
+    /// `resolve_control` overwrites it with the decision it applies, which the
+    /// Step 2c delivery predicate and staging refresh read. Transient: never
+    /// checkpointed.
+    step_er_allowed_by_lockout: bool,
     /// Heating-side sensible heat ratio. Default 1.0 (all-sensible) per OCHRE
     /// HVAC.py:458-462. When < 1.0, reverse-cycle defrost produces a small
     /// positive latent gain from indoor-coil surface moisture.
@@ -392,6 +399,23 @@ impl HeaterControl {
     }
 }
 
+/// One step's ER lockout decision, resolved purely from the step's setpoint and
+/// zone trend without advancing either clock or latch. `resolve_control`
+/// applies it for the committing pass; `prepare_control` resolves the same
+/// decision for the Step 1c preview and the Step 1e delivery predicate.
+#[derive(Clone, Copy)]
+struct ErLockoutDecision {
+    /// The hard-lockout timer after this step's arm and decrement.
+    remaining_s: f64,
+    /// The soft-latch state after this step's evaluation.
+    soft_lockout: bool,
+    /// The soft-latch elapsed clock after this step's evaluation.
+    soft_elapsed_s: f64,
+    /// Whether the resolved state permits ER this step (hard lockout and soft
+    /// latch combined).
+    allowed: bool,
+}
+
 #[derive(Clone, Copy)]
 struct HeaterStep {
     thermal_output_w: f64,
@@ -487,6 +511,9 @@ impl Equipment for HeatPumpHeaterCore {
         // cursors: the warm-up boundary's call, so production reads them
         // from the construction position.
         self.hvac.reset_stochastic_state();
+        // The step-local ER lockout eligibility resolves again on the next
+        // prepared or committed control pass.
+        self.step_er_allowed_by_lockout = false;
     }
 
     fn checkpoint_version() -> u32 {
@@ -791,6 +818,7 @@ impl HeatPumpHeaterCore {
             prev_zone_temp_c: f64::NAN,
             er_soft_lockout: false,
             soft_lockout_elapsed_s: 0.0,
+            step_er_allowed_by_lockout: false,
             heating_shr: 1.0,
             pump_loop_depth_m: if matches!(variant, HeaterVariant::Gshp | HeaterVariant::Wshp) {
                 60.0
@@ -869,6 +897,7 @@ impl HeatPumpHeaterCore {
         self.prev_zone_temp_c = f64::NAN;
         self.er_soft_lockout = false;
         self.soft_lockout_elapsed_s = 0.0;
+        self.step_er_allowed_by_lockout = false;
         self.hp_available = env.weather.outdoor_temp_c >= self.hp_lockout_temp_c;
         self.run_time_s = 0.0;
         self.cycle_on_steps = 0;
@@ -1451,8 +1480,19 @@ impl HeatPumpHeaterCore {
 
         // A de-energized bus, an unavailable heating period, a forced mode, or
         // a load shed bypasses thermostat resolution in the committing pass,
-        // so preparation has no schedule work to do.
+        // so preparation has no schedule work to do. The step-local forced-off
+        // state (which gates the ideal delivery predicate) refreshes here for
+        // the solver's pre-dispatch reads.
         let bus_id = self.electrical_bus_id();
+        self.hvac.control_forced_off = !env.grid.bus_energized(bus_id)
+            || env.unavailable_periods.zeroes_space_heating()
+            || self
+                .ctrl_mode_override
+                .is_some_and(|mode| !self.forced_mode_has_call(mode))
+            || self.dr_load_fraction <= 0.0;
+        // Default to no ER eligibility; the resolved decision below replaces it
+        // for a step that reaches schedule preparation.
+        self.step_er_allowed_by_lockout = false;
         if !env.grid.bus_energized(bus_id)
             || env.unavailable_periods.zeroes_space_heating()
             || self.ctrl_mode_override.is_some()
@@ -1468,6 +1508,32 @@ impl HeatPumpHeaterCore {
                     self.descriptor.name
                 )));
         }
+        if self.hvac.has_control_error() {
+            self.hvac.control_forced_off = true;
+            return;
+        }
+        // Resolve the current step's ER lockout eligibility purely, so the
+        // Step 1c preview and the Step 1e delivery predicate read the same
+        // decision the committing pass will apply. Advances neither clock nor
+        // latch.
+        self.step_er_allowed_by_lockout = self.prepared_er_allowed_by_lockout(env);
+    }
+
+    /// The current step's ER lockout eligibility resolved from the prepared
+    /// schedule and the live zone without advancing either clock or latch.
+    /// False when the served zone cannot be read, so an unreadable prepared
+    /// step predicts no ER delivery rather than an unlocked one. Pure.
+    fn prepared_er_allowed_by_lockout(&self, env: &EnvironmentState) -> bool {
+        let Ok(zone_id) = self.hvac.config.served_zone() else {
+            return false;
+        };
+        let Ok(zone) = lookup_zone(env, zone_id) else {
+            return false;
+        };
+        let dt_s = env.time_res.num_milliseconds().max(0) as f64 / 1000.0;
+        let base_setpoint = self.hvac.effective_setpoints().heating_c;
+        self.er_lockout_decision(base_setpoint, zone.temperature_c, dt_s)
+            .allowed
     }
 
     fn update_control(&mut self, env: &EnvironmentState) -> OperatingMode {
@@ -1491,6 +1557,12 @@ impl HeatPumpHeaterCore {
         // keep an energized bus and are not affected.
         // See docs/outage-behavior.md.
         let bus_id = self.electrical_bus_id();
+        self.hvac.control_forced_off = !env.grid.bus_energized(bus_id)
+            || env.unavailable_periods.zeroes_space_heating()
+            || self
+                .ctrl_mode_override
+                .is_some_and(|mode| !self.forced_mode_has_call(mode))
+            || self.dr_load_fraction <= 0.0;
         if outage_forces_off(&mut self.hvac, env, bus_id)
             || unavailable_period_forces_off(&mut self.hvac, env, true, false)
         {
@@ -1545,6 +1617,7 @@ impl HeatPumpHeaterCore {
                         "{}: {err}",
                         self.descriptor.name
                     )));
+                self.hvac.control_forced_off = true;
                 HeaterControl::off()
             }
         };
@@ -1619,36 +1692,8 @@ impl HeatPumpHeaterCore {
         // below the cycle duration; a longer step cannot, and the continuous
         // model owns the multipliers there, so the pre-step evaluation is
         // skipped entirely.
-        let discrete_cycle = self.defrost_config.defrost_discrete_cycle
-            && self.defrost_cycle_tracker.resolves_event_at(dt_s);
-
-        // Pre-compute defrost conditions for FSM advance. evaluate_defrost is
-        // pure and uses only current weather + config, so we can call it here.
-        let defrost_conditions = if discrete_cycle && hp_on_control_pre {
-            let max_capacity_w = self
-                .hvac
-                .config
-                .heating_capacities_w
-                .last()
-                .copied()
-                .unwrap_or(0.0);
-            let rtf = self.hvac.runtime.duty_cycle.clamp(0.0, 1.0);
-            let defrost = evaluate_defrost(
-                &self.defrost_config,
-                DefrostInputs {
-                    outdoor_db_c: env.weather.outdoor_temp_c,
-                    outdoor_humidity_ratio: env.weather.outdoor_humidity_ratio,
-                    pressure_pa: env.weather.pressure_pa(),
-                    inlet_wb_c,
-                    rated_capacity_w: max_capacity_w,
-                    current_capacity_w: max_capacity_w,
-                    runtime_fraction: rtf,
-                },
-            )?;
-            (defrost.active, defrost.time_fraction)
-        } else {
-            (false, 0.0)
-        };
+        let (discrete_cycle, conditions_favor_frost, time_fraction) =
+            self.discrete_defrost_advance_inputs(env, dt_s, hp_on_control_pre, inlet_wb_c)?;
 
         // Advance the discrete defrost FSM BEFORE compute_step so the current
         // state is visible during step computation. The FSM runs only when
@@ -1660,8 +1705,8 @@ impl HeatPumpHeaterCore {
         if discrete_cycle {
             self.defrost_cycle_tracker.advance(
                 dt_s,
-                defrost_conditions.1,
-                defrost_conditions.0,
+                time_fraction,
+                conditions_favor_frost,
                 env.weather.outdoor_temp_c,
             )?;
         }
@@ -2182,6 +2227,47 @@ impl HeatPumpHeaterCore {
         Ok(())
     }
 
+    /// The discrete defrost FSM's advance inputs for one step: the regime flag
+    /// and `evaluate_defrost`'s `(active, time_fraction)`. `hp_on_control` is
+    /// whether the compressor runs this step and `inlet_wb_c` the shared inlet
+    /// wet-bulb. The committing `step_inner` advance and the delivery
+    /// predicate's post-advance prediction resolve the event through this one
+    /// computation. Pure.
+    fn discrete_defrost_advance_inputs(
+        &self,
+        env: &EnvironmentState,
+        dt_s: f64,
+        hp_on_control: bool,
+        inlet_wb_c: Option<f64>,
+    ) -> crate::Result<(bool, bool, f64)> {
+        let discrete_cycle = self.defrost_config.defrost_discrete_cycle
+            && self.defrost_cycle_tracker.resolves_event_at(dt_s);
+        if !discrete_cycle || !hp_on_control {
+            return Ok((discrete_cycle, false, 0.0));
+        }
+        let max_capacity_w = self
+            .hvac
+            .config
+            .heating_capacities_w
+            .last()
+            .copied()
+            .unwrap_or(0.0);
+        let rtf = self.hvac.runtime.duty_cycle.clamp(0.0, 1.0);
+        let defrost = evaluate_defrost(
+            &self.defrost_config,
+            DefrostInputs {
+                outdoor_db_c: env.weather.outdoor_temp_c,
+                outdoor_humidity_ratio: env.weather.outdoor_humidity_ratio,
+                pressure_pa: env.weather.pressure_pa(),
+                inlet_wb_c,
+                rated_capacity_w: max_capacity_w,
+                current_capacity_w: max_capacity_w,
+                runtime_fraction: rtf,
+            },
+        )?;
+        Ok((discrete_cycle, defrost.active, defrost.time_fraction))
+    }
+
     fn compute_step(
         &mut self,
         env: &EnvironmentState,
@@ -2686,17 +2772,8 @@ impl HeatPumpHeaterCore {
         // (duty, load fraction, power limit) acts on the values it sees;
         // the multiplicative parts commute with this response.
         let bus_voltage_pu = env.grid.bus_voltage_pu(self.electrical_bus_id());
-        let motor_multiplier = self.zip.deep_sag_real_multiplier(bus_voltage_pu);
-        // The fan's real response evaluates the physical fan-motor row (the
-        // sentinel or not: pf = 0.0 is reactive-only and must never flatten
-        // it); the sentinel-substituted `fan_zip` row is the reactive sum's
-        // surface only.
-        let fan_multiplier = crate::hvac::reactive::secondary_motor_real_multiplier(
-            &crate::hvac::reactive::FAN_MOTOR_ZIP,
-            bus_voltage_pu,
-        );
-        let v_norm = bus_voltage_pu / self.zip.v0;
-        let resistive_multiplier = v_norm * v_norm;
+        let (motor_multiplier, fan_multiplier, resistive_multiplier) =
+            self.voltage_response_multipliers(env);
         hp_electric_w *= motor_multiplier;
         fan_power_w *= fan_multiplier;
         er_capacity_w *= resistive_multiplier;
@@ -2770,7 +2847,7 @@ impl HeatPumpHeaterCore {
         // the thermal contribution, but the electric draw is unaffected.
         if self.ctrl_power_limit_w.is_finite() {
             let total_w = electric_w + (fuel_w);
-            if total_w > self.ctrl_power_limit_w {
+            if self.power_limit_sheds_backup(total_w) {
                 let hp_electric_w = electric_w - backup_er_w;
                 let hp_only_total_w = hp_electric_w; // fuel ER already shed in this branch
                 if hp_only_total_w <= self.ctrl_power_limit_w {
@@ -2917,6 +2994,70 @@ impl HeatPumpHeaterCore {
         })
     }
 
+    /// The current step's ER lockout decision, resolved purely from the step's
+    /// base setpoint and zone temperature. Pure: advances neither the hard
+    /// lockout clock nor the soft latch, so the non-committing Step 1c preview
+    /// and the Step 1e delivery predicate read the same eligibility the
+    /// committing `resolve_control` applies.
+    fn er_lockout_decision(
+        &self,
+        base_setpoint: f64,
+        zone_temp_c: f64,
+        dt_s: f64,
+    ) -> ErLockoutDecision {
+        // OCHRE HVAC.py: ER hard lockout after a setpoint increase prevents
+        // expensive resistance heating when the heat pump can handle the ramp.
+        // Compare against the BASE setpoint only -- DR offset changes are
+        // excluded. Skip the lockout on the very first call (`prev` is
+        // NEG_INFINITY while uninitialized).
+        let armed_s = if self.prev_base_setpoint.is_finite()
+            && base_setpoint > self.prev_base_setpoint + 0.1
+        {
+            self.er_hard_lockout_time_s
+        } else {
+            self.er_lockout_remaining_s
+        };
+        // Check the lock before decrementing so that a 600 s lockout blocks
+        // exactly 600/dt steps: on the step the lockout is set the check sees
+        // the full timer, and the final decrement to 0 lands at the end of that
+        // step.
+        let allowed_by_hard_lockout = armed_s <= 0.0;
+        let remaining_s = (armed_s - dt_s).max(0.0);
+
+        // OCHRE HVAC.py: two-stage lockout -- after the hard lockout expires,
+        // ER stays off while the zone temperature is still rising (the heat
+        // pump is winning the load). A time-based safety release fires once the
+        // soft lockout has been active for `er_soft_lockout_time_s`,
+        // regardless of the trend; the soft time defaults to the hard
+        // lockout's own value (OCHRE HVAC.py:1216), where the release fires the
+        // step the hard lockout expires and the soft stage is inert.
+        // OCHRE HVAC.py:1338: temp_indoor >= self.temp_indoor_prev (non-strict),
+        // so a plateau after a setpoint increase keeps ER off.
+        let zone_rising = self.prev_zone_temp_c.is_finite() && zone_temp_c >= self.prev_zone_temp_c;
+        let soft_lockout_timeout = self.er_soft_lockout_time_s > 0.0
+            && self.soft_lockout_elapsed_s >= self.er_soft_lockout_time_s;
+        let (soft_lockout, soft_elapsed_s) = if !allowed_by_hard_lockout {
+            // Hard lockout active; the soft latch mirrors it.
+            (true, self.soft_lockout_elapsed_s + dt_s)
+        } else if self.er_soft_lockout && zone_rising && !soft_lockout_timeout {
+            // Hard lockout just expired; hold while the temperature rises and
+            // the timeout has not been reached.
+            (true, self.soft_lockout_elapsed_s + dt_s)
+        } else if soft_lockout_timeout {
+            // After a timeout release, keep the elapsed clock high to prevent
+            // re-arming.
+            (false, self.soft_lockout_elapsed_s)
+        } else {
+            (false, 0.0)
+        };
+        ErLockoutDecision {
+            remaining_s,
+            soft_lockout,
+            soft_elapsed_s,
+            allowed: allowed_by_hard_lockout && !soft_lockout,
+        }
+    }
+
     fn resolve_control(&mut self, env: &EnvironmentState) -> crate::Result<HeaterControl> {
         // The FSM's zone read failing returns before the cross-tier check
         // can run, so a recorded warning here means the check saw a
@@ -2935,82 +3076,39 @@ impl HeatPumpHeaterCore {
         let zone = lookup_zone(env, self.hvac.config.served_zone()?)?;
         let dt_s = env.time_res.num_milliseconds().max(0) as f64 / 1000.0;
 
-        // OCHRE HVAC.py: ER hard lockout after setpoint increase prevents expensive
-        // resistance heating when the heat pump can handle the ramp.
-        // Reference: ResStock/BEopt thermostat modeling documentation.
-        // Compare against the BASE setpoint only -- DR offset changes are excluded.
-        // Skip lockout on the very first call (prev == NEG_INFINITY means uninitialized).
-        if self.prev_base_setpoint.is_finite() && base_setpoint > self.prev_base_setpoint + 0.1 {
-            self.er_lockout_remaining_s = self.er_hard_lockout_time_s;
-        }
-        self.prev_base_setpoint = base_setpoint;
-        // Check lock before decrementing so that a 600 s lockout blocks exactly
-        // 600/dt steps: on the step where lockout is set the check sees the full
-        // timer value, and the final decrement to 0 happens at the end of that step.
-        let er_allowed_by_hard_lockout = self.er_lockout_remaining_s <= 0.0;
-        self.er_lockout_remaining_s = (self.er_lockout_remaining_s - dt_s).max(0.0);
-
-        // OCHRE HVAC.py: two-stage lockout -- after hard lockout expires, ER stays
-        // off while zone temp is still rising (heat pump is winning the load).
-        // Time-based safety release: once the soft lockout has been active for
-        // er_soft_lockout_time_s it releases regardless of zone temp trend. The
-        // soft time defaults to the hard lockout's own value (OCHRE
-        // HVAC.py:1216), where the release fires the step the hard lockout
-        // expires and the soft stage is inert - the elapsed and remaining
-        // clocks run together while the hard lockout holds.
-        // OCHRE HVAC.py:1338: temp_indoor >= self.temp_indoor_prev (non-strict).
-        // Using >= prevents ER engagement when zone temperature plateaus after a
-        // setpoint increase, matching OCHRE's intent to give the heat pump time
-        // to satisfy the new load before supplemental resistance is enabled.
-        let zone_rising =
-            self.prev_zone_temp_c.is_finite() && zone.temperature_c >= self.prev_zone_temp_c;
+        let decision = self.er_lockout_decision(base_setpoint, zone.temperature_c, dt_s);
 
         #[cfg(feature = "observe")]
         {
+            let zone_rising =
+                self.prev_zone_temp_c.is_finite() && zone.temperature_c >= self.prev_zone_temp_c;
             self.telemetry.set_existing_cached(
                 &mut self.telemetry_caches.zone_rising,
                 tk::ZONE_RISING,
                 if zone_rising { 1.0 } else { 0.0 },
             );
-        }
-
-        let soft_lockout_max_s = self.er_soft_lockout_time_s;
-        let soft_lockout_timeout =
-            soft_lockout_max_s > 0.0 && self.soft_lockout_elapsed_s >= soft_lockout_max_s;
-        if !er_allowed_by_hard_lockout {
-            // Hard lockout active; soft lockout mirrors hard lockout state.
-            self.er_soft_lockout = true;
-            self.soft_lockout_elapsed_s += dt_s;
-        } else if self.er_soft_lockout && zone_rising && !soft_lockout_timeout {
-            // Hard lockout just expired; keep soft lockout while temp is rising
-            // and the timeout has not been reached.
-            self.er_soft_lockout = true;
-            self.soft_lockout_elapsed_s += dt_s;
-        } else {
-            #[cfg(feature = "observe")]
-            {
-                if self.er_soft_lockout {
-                    let release_cause = if soft_lockout_timeout {
+            if self.er_soft_lockout && !decision.soft_lockout {
+                let soft_lockout_timeout = self.er_soft_lockout_time_s > 0.0
+                    && self.soft_lockout_elapsed_s >= self.er_soft_lockout_time_s;
+                tracing::debug!(
+                    release_cause = if soft_lockout_timeout {
                         "timeout"
                     } else {
                         "!zone_rising"
-                    };
-                    tracing::debug!(
-                        release_cause,
-                        elapsed_s = self.soft_lockout_elapsed_s,
-                        zone_temp_c = zone.temperature_c,
-                        prev_zone_temp_c = self.prev_zone_temp_c,
-                        "ER soft lockout released",
-                    );
-                }
-            }
-            self.er_soft_lockout = false;
-            // Only reset elapsed when zone stopped rising (natural release).
-            // After timeout release, keep elapsed high to prevent re-arm.
-            if !soft_lockout_timeout {
-                self.soft_lockout_elapsed_s = 0.0;
+                    },
+                    elapsed_s = self.soft_lockout_elapsed_s,
+                    zone_temp_c = zone.temperature_c,
+                    prev_zone_temp_c = self.prev_zone_temp_c,
+                    "ER soft lockout released",
+                );
             }
         }
+
+        self.prev_base_setpoint = base_setpoint;
+        self.er_lockout_remaining_s = decision.remaining_s;
+        self.er_soft_lockout = decision.soft_lockout;
+        self.soft_lockout_elapsed_s = decision.soft_elapsed_s;
+        self.step_er_allowed_by_lockout = decision.allowed;
         self.prev_zone_temp_c = zone.temperature_c;
 
         if !heating_call {
@@ -3023,6 +3121,38 @@ impl HeatPumpHeaterCore {
             });
         }
 
+        let hp_available = self.update_hp_availability(env.weather.outdoor_temp_c);
+        let control = self.resolve_heating_staging(
+            env,
+            zone.temperature_c,
+            setpoint,
+            decision.allowed,
+            hp_available,
+        );
+        self.hvac.update_prev_zone_temp(Some(zone.temperature_c));
+        Ok(control)
+    }
+
+    /// The ideal-mode variable-speed bracket and supplemental-resistance
+    /// demand resolved from the current `ideal_capacity_w` and the step's
+    /// already-evaluated availability and lockout state.
+    ///
+    /// Advances no ER lockout clock and does not touch `prev_base_setpoint`,
+    /// `prev_zone_temp_c`, `er_soft_lockout`, `soft_lockout_elapsed_s`, or the
+    /// speed-staging `prev_zone_temp_c`. Idempotent: `resolve_control` calls it
+    /// for the committing pass, and `refresh_ideal_capacity_staging` calls it
+    /// after a rare post-dispatch reconciliation. `er_allowed_by_lockout` is the
+    /// caller's current-step lockout decision (hard lockout and soft latch
+    /// combined) and `hp_available` its current-step availability read.
+    fn resolve_heating_staging(
+        &mut self,
+        env: &EnvironmentState,
+        zone_temp_c: f64,
+        setpoint: f64,
+        er_allowed_by_lockout: bool,
+        hp_available: bool,
+    ) -> HeaterControl {
+        let ideal_heating_call = self.use_ideal && self.ideal_capacity_w > f64::EPSILON;
         let deadband = self.hvac.thermostat_fsm.thermostat.hysteresis_c.max(0.1);
 
         let ideal_variable_speed_call = ideal_heating_call
@@ -3036,7 +3166,7 @@ impl HeatPumpHeaterCore {
             let (selection, max_capacity_w) = self.hvac.select_curve_corrected_bracket(
                 true,
                 self.ideal_capacity_w,
-                zone.temperature_c,
+                zone_temp_c,
                 source_temp_c,
                 1.0,
             );
@@ -3052,7 +3182,7 @@ impl HeatPumpHeaterCore {
                 // compressor's electric draw follows the runtime fraction with
                 // the part-load degradation (EnergyPlus DXCoils.cc:9859).
                 let ((heat_zero, heat_full), _) = self.hvac.thermostat_fsm.duty_bands();
-                let band_fraction = cycling_load_fraction(zone.temperature_c, heat_zero, heat_full);
+                let band_fraction = cycling_load_fraction(zone_temp_c, heat_zero, heat_full);
                 netted_cycling_duty(
                     band_fraction,
                     self.hvac.runtime.non_hvac_input_w,
@@ -3061,65 +3191,38 @@ impl HeatPumpHeaterCore {
             };
             (
                 self.hvac
-                    .select_speed_with_zone_temp(load_ratio, Some(zone.temperature_c), true),
+                    .select_speed_with_zone_temp(load_ratio, Some(zone_temp_c), true),
                 None,
             )
         };
-        self.hvac.update_prev_zone_temp(Some(zone.temperature_c));
 
-        let hp_available = self.update_hp_availability(env.weather.outdoor_temp_c);
-        let hp_on_control = heating_call;
         // OCHRE HVAC.py aggressive lockout: ER off above er_lockout_temp_c (default 4.44°C).
         // EnergyPlus hard cap: ER off above max_oat_supplemental_c (default 21°C).
         // Both conditions must pass; in practice the OCHRE threshold is more restrictive
         // at default settings, but max_oat_supplemental_c is the hard safety ceiling.
-        let er_allowed_by_temp = env.weather.outdoor_temp_c < self.er_lockout_temp_c
-            && env.weather.outdoor_temp_c <= self.max_oat_supplemental_c;
+        let er_allowed_by_temp = self.er_allowed_by_temp(env);
         let er_allowed_by_cycle = self.er_cycle_ready(env.current_time);
-        let er_allowed_by_lockout = er_allowed_by_hard_lockout && !self.er_soft_lockout;
 
         // ER thermostat hysteresis band (matches OCHRE temp_turn_on / temp_turn_off).
         // Turn on:  zone <= setpoint - er_offset
         // Turn off: zone > er_turn_on + deadband
-        let er_turn_on_c = setpoint - self.er_setpoint_offset_c;
-        let er_turn_off_c = er_turn_on_c + self.hvac.thermostat_fsm.thermostat.hysteresis_c;
-        let er_thermostat_call = if self.er_was_on {
-            zone.temperature_c <= er_turn_off_c
-        } else {
-            zone.temperature_c <= er_turn_on_c
-        };
+        let er_turn_on_c = self.er_turn_on_c(setpoint);
+        let er_turn_off_c = self.er_turn_off_c(setpoint);
+        let er_thermostat_call = self.er_thermostat_call(zone_temp_c, setpoint);
 
-        let hp_on = hp_on_control && hp_available && speed.part_load_ratio > 0.0;
+        let hp_on = hp_available && speed.part_load_ratio > 0.0;
         let er_demand = if self.use_ideal && self.ideal_capacity_w > f64::EPSILON {
             if hp_available {
                 let hp_available_capacity_w =
                     if let Some(max_capacity_w) = variable_speed_max_capacity_w {
                         max_capacity_w * self.hvac.control.max_capacity_fraction
                     } else {
-                        let stage_cap = if matches!(
-                            self.hvac.config.speed_control_mode,
-                            SpeedControlMode::MultiSpeedInterpolated
-                        ) {
-                            self.hvac.interpolated_capacity(
-                                &self.hvac.config.heating_capacities_w,
-                                speed.speed_index,
-                                speed.speed_frac,
-                            )
-                        } else {
-                            HvacEquipment::capacity_at_stage(
-                                &self.hvac.config.heating_capacities_w,
-                                speed.speed_index,
-                            )
-                        };
-                        let cap_eval = self.hvac.interpolated_biquadratic(
-                            speed.speed_index * 2,
-                            self.hvac.curve_interpolation_frac(speed.speed_frac),
-                            self.hvac.config.heating_capacities_w.len().max(1),
-                            zone.temperature_c,
-                            self.source_temp.compute(env),
-                            1.0,
-                        );
-                        (stage_cap * cap_eval.flow_adjusted).max(0.0)
+                        self.stage_curve_corrected_capacity_w(
+                            env,
+                            zone_temp_c,
+                            speed.speed_index,
+                            speed.speed_frac,
+                        )
                     };
                 self.ideal_capacity_w > hp_available_capacity_w
             } else {
@@ -3138,8 +3241,8 @@ impl HeatPumpHeaterCore {
             eprintln!(
                 "[ASHP-CTL] t={} mode={:?} z={:.4} sp={:.4} deadband={:.4} hp_lockout={:.4} er_offset={:.4} er_turn_on={:.4} er_turn_off={:.4} hp_avail={} er_temp_ok={} er_cycle_ok={} er_lockout_ok={} er_call={} hp_on={} er_on={} speed_mode={:?} speed_idx={} duty={:.4}",
                 env.current_time,
-                mode,
-                zone.temperature_c,
+                self.hvac.thermostat_fsm.mode,
+                zone_temp_c,
                 setpoint,
                 deadband,
                 self.hp_lockout_temp_c,
@@ -3159,21 +3262,458 @@ impl HeatPumpHeaterCore {
             );
         }
 
-        Ok(HeaterControl {
+        HeaterControl {
             hp_on,
             er_on,
             speed_index: speed.speed_index,
             duty_cycle: speed.part_load_ratio,
-        })
+        }
     }
 
     fn update_hp_availability(&mut self, outdoor_temp_c: f64) -> bool {
-        self.hp_available = if self.hp_available {
+        self.hp_available = self.hp_available_at(outdoor_temp_c);
+        self.hp_available
+    }
+
+    /// Whether the compressor is available at `outdoor_temp_c`, using the
+    /// previous step's availability as hysteresis memory. Pure: reads `&self`,
+    /// mutates nothing, so the Step 1c preview and the delivery predicate share
+    /// [`Self::update_hp_availability`]'s decision without committing it.
+    fn hp_available_at(&self, outdoor_temp_c: f64) -> bool {
+        if self.hp_available {
             outdoor_temp_c >= self.hp_lockout_temp_c - self.hp_lockout_hysteresis_c
         } else {
             outdoor_temp_c >= self.hp_lockout_temp_c
+        }
+    }
+
+    /// Whether the outdoor temperature permits the backup resistance elements
+    /// (the OCHRE aggressive lockout and the EnergyPlus hard cap). Pure.
+    fn er_allowed_by_temp(&self, env: &EnvironmentState) -> bool {
+        env.weather.outdoor_temp_c < self.er_lockout_temp_c
+            && env.weather.outdoor_temp_c <= self.max_oat_supplemental_c
+    }
+
+    /// The ER thermostat's turn-on threshold for a setpoint. Pure.
+    fn er_turn_on_c(&self, setpoint: f64) -> f64 {
+        setpoint - self.er_setpoint_offset_c
+    }
+
+    /// The ER thermostat's turn-off threshold for a setpoint. Pure.
+    fn er_turn_off_c(&self, setpoint: f64) -> f64 {
+        self.er_turn_on_c(setpoint) + self.hvac.thermostat_fsm.thermostat.hysteresis_c
+    }
+
+    /// The ER thermostat hysteresis call for the given zone temperature and
+    /// setpoint. Pure.
+    fn er_thermostat_call(&self, zone_temp_c: f64, setpoint: f64) -> bool {
+        if self.er_was_on {
+            zone_temp_c <= self.er_turn_off_c(setpoint)
+        } else {
+            zone_temp_c <= self.er_turn_on_c(setpoint)
+        }
+    }
+
+    /// Whether the backup resistance elements are eligible this step, excluding
+    /// the demand term: configured capacity, outdoor-temperature ceiling,
+    /// min-cycle-off timer, and the caller's current-step lockout decision
+    /// (hard lockout and soft latch combined). Pure.
+    fn er_eligible(&self, env: &EnvironmentState, er_allowed_by_lockout: bool) -> bool {
+        self.backup_capacity_w > 0.0
+            && self.er_allowed_by_temp(env)
+            && self.er_cycle_ready(env.current_time)
+            && er_allowed_by_lockout
+    }
+
+    /// The load multipliers `step` applies to the compressor and fan. The
+    /// backup elements are on/off and deliberately unscaled. Pure.
+    fn compressor_load_fraction(&self) -> f64 {
+        self.ctrl_duty_cycle * self.ctrl_load_fraction * self.dr_load_fraction * self.dr_duty_cycle
+    }
+
+    /// Whether the compressor-side output survives the load and power-limit
+    /// controls. Pure.
+    fn compressor_delivers(&self) -> bool {
+        self.compressor_load_fraction() > 0.0 && self.ctrl_power_limit_w > 0.0
+    }
+
+    /// The bus-voltage real-power responses `compute_step` applies before its
+    /// control composition: the compressor motor's deep-sag row, the indoor
+    /// fan motor's own row, and the resistive sub-components' `P = V^2/R`
+    /// share. Pure, so the committing step and the delivery predicate apply
+    /// the same voltage response.
+    fn voltage_response_multipliers(&self, env: &EnvironmentState) -> (f64, f64, f64) {
+        let bus_voltage_pu = env.grid.bus_voltage_pu(self.electrical_bus_id());
+        let motor_multiplier = self.zip.deep_sag_real_multiplier(bus_voltage_pu);
+        // The fan's real response evaluates the physical fan-motor row (the
+        // sentinel or not: pf = 0.0 is reactive-only and must never flatten
+        // it); the sentinel-substituted `fan_zip` row is the reactive sum's
+        // surface only.
+        let fan_multiplier = crate::hvac::reactive::secondary_motor_real_multiplier(
+            &crate::hvac::reactive::FAN_MOTOR_ZIP,
+            bus_voltage_pu,
+        );
+        let v_norm = bus_voltage_pu / self.zip.v0;
+        (motor_multiplier, fan_multiplier, v_norm * v_norm)
+    }
+
+    /// The nominal (curve-uncorrected) capacity of one staged selection, the
+    /// capacity `compute_step` sizes the indoor airflow from. Pure.
+    fn stage_nominal_capacity_w(&self, speed_index: usize, speed_frac: f64) -> f64 {
+        if matches!(
+            self.hvac.config.speed_control_mode,
+            SpeedControlMode::MultiSpeedInterpolated | SpeedControlMode::VariableSpeedIdeal
+        ) {
+            self.hvac.interpolated_capacity(
+                &self.hvac.config.heating_capacities_w,
+                speed_index,
+                speed_frac,
+            )
+        } else {
+            HvacEquipment::capacity_at_stage(&self.hvac.config.heating_capacities_w, speed_index)
+        }
+    }
+
+    /// `resolve_heating_staging`'s non-variable `hp_available_capacity_w`: the
+    /// selected stage's curve-corrected capacity. Pure.
+    fn stage_curve_corrected_capacity_w(
+        &self,
+        env: &EnvironmentState,
+        zone_temp_c: f64,
+        speed_index: usize,
+        speed_frac: f64,
+    ) -> f64 {
+        let stage_cap = self.stage_nominal_capacity_w(speed_index, speed_frac);
+        let cap_eval = self.hvac.interpolated_biquadratic(
+            speed_index * 2,
+            self.hvac.curve_interpolation_frac(speed_frac),
+            self.hvac.config.heating_capacities_w.len().max(1),
+            zone_temp_c,
+            self.source_temp.compute(env),
+            1.0,
+        );
+        (stage_cap * cap_eval.flow_adjusted).max(0.0)
+    }
+
+    /// The maximum curve-corrected heating capacity at the current conditions,
+    /// the ceiling `resolve_heating_staging` compares an ideal request against
+    /// to decide whether the backup elements are needed. The variable-speed
+    /// bracket applies the external capacity limit to its ceiling, matching
+    /// `resolve_heating_staging`'s `hp_available_capacity_w`. Pure.
+    fn heating_capacity_ceiling_w(&self, env: &EnvironmentState, zone_temp_c: f64) -> f64 {
+        let source_temp_c = self.source_temp.compute(env);
+        let (corrected, num_speeds) =
+            self.hvac
+                .curve_corrected_ladder(true, zone_temp_c, source_temp_c, 1.0);
+        let ceiling = num_speeds
+            .checked_sub(1)
+            .map(|top| corrected[top])
+            .unwrap_or(0.0);
+        if self.hvac.config.speed_control_mode == SpeedControlMode::VariableSpeedIdeal {
+            ceiling * self.hvac.control.max_capacity_fraction
+        } else {
+            ceiling
+        }
+    }
+
+    /// The power limit's ER-first rule: the on/off backup element is shed
+    /// whenever the step's total electric draw exceeds the cap. Shared by the
+    /// committing `compute_step` composition and the delivery predicate so
+    /// both shed on the same boundary.
+    fn power_limit_sheds_backup(&self, total_electric_w: f64) -> bool {
+        self.ctrl_power_limit_w.is_finite() && total_electric_w > self.ctrl_power_limit_w
+    }
+
+    /// Whether the on/off backup element survives the power limit for a
+    /// backup thermal request. Applies the bus-voltage responses the
+    /// committing `compute_step` applies (the resistive element's `P = V^2/R`
+    /// share and the fan motor's own row) before the ER-first shedding rule,
+    /// so both shed on the same boundary. `fan_heat_w` is the indoor fan's
+    /// pre-control heat; its electric draw carries the same load multiplier as
+    /// the thermal step. Pure.
+    fn backup_survives_power_limit(
+        &self,
+        env: &EnvironmentState,
+        backup_thermal_w: f64,
+        fan_heat_w: f64,
+    ) -> bool {
+        let (_, fan_multiplier, resistive_multiplier) = self.voltage_response_multipliers(env);
+        let er_electric_w = backup_thermal_w.max(0.0).min(self.backup_capacity_w)
+            * self.backup_eir
+            * resistive_multiplier;
+        let fan_electric_w = fan_heat_w.max(0.0) * self.compressor_load_fraction() * fan_multiplier;
+        !self.power_limit_sheds_backup(er_electric_w + fan_electric_w)
+    }
+
+    /// The indoor fan's electric draw (equal to its delivered heat) for a
+    /// nominal stage capacity, matching `compute_step`'s fan composition.
+    fn staged_indoor_fan_power_w(&self, stage_capacity_w: f64) -> f64 {
+        let airflow_m3_s = self.hvac.airflow_m3_s_for_capacity_w(stage_capacity_w);
+        self.hvac.fan_power_w(airflow_m3_s)
+    }
+
+    /// The indoor fan's electric draw (equal to its delivered heat) at the
+    /// lowest stage's nominal capacity, used to tell whether the unit has a
+    /// fan that can still deliver heat when the coil curve clamps to zero.
+    fn full_indoor_fan_power_w(&self) -> f64 {
+        let stage_capacity_w = self.stage_nominal_capacity_w(0, 0.0);
+        self.staged_indoor_fan_power_w(stage_capacity_w)
+    }
+
+    /// The indoor fan's electric draw in the compressor-off (ER-only) branch,
+    /// where the fan follows the delivered backup load. Mirrors the
+    /// `compute_step` part-load ratio and fan composition for that case.
+    fn er_only_fan_draw_w(&self, requested_w: f64, stage_capacity_w: f64) -> f64 {
+        let plr = if self.backup_capacity_w > 0.0 {
+            (requested_w / self.backup_capacity_w).clamp(0.0, 1.0)
+        } else {
+            0.0
         };
-        self.hp_available
+        self.staged_indoor_fan_power_w(stage_capacity_w) * plr
+    }
+
+    /// Whether this step's discrete reverse-cycle defrost event zeroes the
+    /// coil's heating output. Predicts the tracker's post-advance state from
+    /// the same inputs the committing `step_inner` feeds its advance, so the
+    /// Step 1c preview, the Step 1e/2c delivery predicate, and the committing
+    /// pass agree on the event, the accumulating-to-defrosting entry step
+    /// included. The continuous defrost model keeps a positive coil capacity,
+    /// so only the discrete reverse-cycle event suppresses. Pure.
+    fn step_reverse_cycle_defrost(&self, env: &EnvironmentState) -> bool {
+        if self.defrost_config.strategy != DefrostStrategy::ReverseCycle {
+            return false;
+        }
+        // Both callers reach this helper only from a compressor-on branch.
+        // Reading `operating_mode` here would use the previous commit during
+        // a prepared preview, missing defrost entry on the first call after
+        // an off step.
+        let dt_s = env.time_res.num_milliseconds().max(0) as f64 / 1000.0;
+        let inlet_wb_c = if self
+            .defrost_config
+            .uses_inlet_wet_bulb(env.weather.outdoor_temp_c)
+        {
+            let Ok(zone_id) = self.hvac.config.served_zone() else {
+                return false;
+            };
+            let Ok(zone) = lookup_zone(env, zone_id) else {
+                return false;
+            };
+            Some(hares_physics::psychrometrics::zone_wet_bulb_c(
+                zone,
+                env.weather.pressure_pa(),
+            ))
+        } else {
+            None
+        };
+        let Ok((discrete_cycle, conditions_favor_frost, time_fraction)) =
+            self.discrete_defrost_advance_inputs(env, dt_s, true, inlet_wb_c)
+        else {
+            return false;
+        };
+        if !discrete_cycle {
+            return false;
+        }
+        self.defrost_cycle_tracker
+            .advanced(
+                dt_s,
+                time_fraction,
+                conditions_favor_frost,
+                env.weather.outdoor_temp_c,
+            )
+            .map(|next| next.is_defrosting())
+            .unwrap_or(false)
+    }
+
+    /// Whether the step delivers any heat for the given ideal request (the
+    /// armed request for the pre-solve thermostat path), reusing the committing
+    /// pass's availability and ER eligibility. The backup elements are exempt
+    /// from the load multipliers, so a zero load fraction still delivers ER
+    /// heat. Pure: reads `&self`, the environment, and the zone temperature.
+    fn heating_delivers(
+        &self,
+        env: &EnvironmentState,
+        zone_temp_c: f64,
+        setpoint: f64,
+        requested_w: f64,
+    ) -> bool {
+        let hp_available = self.hp_available_at(env.weather.outdoor_temp_c);
+        let cycling_duty = {
+            let ((heat_zero, heat_full), _) = self.hvac.thermostat_fsm.duty_bands();
+            let band_fraction = cycling_load_fraction(zone_temp_c, heat_zero, heat_full);
+            netted_cycling_duty(
+                band_fraction,
+                self.hvac.runtime.non_hvac_input_w,
+                self.hvac.rated_capacity_w(ThermostatMode::Heating),
+            )
+        };
+        let compressor_has_duty = self.use_ideal || cycling_duty > 0.0;
+        let ideal_variable_speed_call = self.use_ideal
+            && requested_w > f64::EPSILON
+            && self.hvac.config.speed_control_mode == SpeedControlMode::VariableSpeedIdeal;
+        let (staged_capacity_w, stage_capacity_w) = if ideal_variable_speed_call {
+            let source_temp_c = self.source_temp.compute(env);
+            let (selection, ceiling) = self.hvac.curve_corrected_selection(
+                true,
+                requested_w,
+                zone_temp_c,
+                source_temp_c,
+                1.0,
+            );
+            (
+                ceiling * self.hvac.control.max_capacity_fraction,
+                self.stage_nominal_capacity_w(selection.speed_index, selection.speed_frac),
+            )
+        } else {
+            let load_ratio = if self.use_ideal { 1.0 } else { cycling_duty };
+            let selection =
+                self.hvac
+                    .speed_selection_with_zone_temp(load_ratio, Some(zone_temp_c), true);
+            (
+                self.stage_curve_corrected_capacity_w(
+                    env,
+                    zone_temp_c,
+                    selection.speed_index,
+                    selection.speed_frac,
+                ),
+                self.stage_nominal_capacity_w(selection.speed_index, selection.speed_frac),
+            )
+        };
+        // Non-variable ideal staging keeps the compressor call latched even
+        // when the coil curve clamps to zero, so its fan heat is still real
+        // delivery. Variable-speed staging releases a wholly zero-capacity
+        // ladder, but a running bracket's fan heat survives reverse-cycle
+        // defrost even though the coil heat is zero.
+        let fan_delivers = self.full_indoor_fan_power_w() > 0.0
+            && (staged_capacity_w > 0.0
+                || self.hvac.config.speed_control_mode != SpeedControlMode::VariableSpeedIdeal);
+        let coil_delivers = staged_capacity_w > 0.0 && !self.step_reverse_cycle_defrost(env);
+        if hp_available
+            && (coil_delivers || fan_delivers)
+            && compressor_has_duty
+            && self.compressor_delivers()
+        {
+            return true;
+        }
+        if self.ctrl_power_limit_w <= 0.0 || !self.er_eligible(env, self.step_er_allowed_by_lockout)
+        {
+            return false;
+        }
+        // The backup elements are on/off and unscaled, so the load multipliers
+        // never suppress them; only their demand term and the power limit can.
+        // In ideal mode the request drives the demand above the committed
+        // bracket's compressor capacity; otherwise the ER thermostat does.
+        if self.use_ideal && requested_w > f64::EPSILON {
+            if hp_available && requested_w <= staged_capacity_w {
+                return false;
+            }
+            // `compute_step` fills the request's residual above the compressor's
+            // delivered heat (its capacity capped by the external limit) and the
+            // indoor fan heat, clamped to the rated backup capacity. The fan
+            // runs at full part-load while the compressor carries the request,
+            // and follows the delivered backup load when the compressor is
+            // unavailable.
+            let (compressor_delivered_w, fan_heat_w) = if hp_available {
+                let delivered_w = if self.hvac.config.speed_control_mode
+                    == SpeedControlMode::VariableSpeedIdeal
+                {
+                    staged_capacity_w
+                } else {
+                    staged_capacity_w * self.hvac.control.max_capacity_fraction
+                };
+                (
+                    delivered_w,
+                    self.staged_indoor_fan_power_w(stage_capacity_w),
+                )
+            } else {
+                (0.0, self.er_only_fan_draw_w(requested_w, stage_capacity_w))
+            };
+            let backup_request_w = (requested_w - compressor_delivered_w - fan_heat_w)
+                .max(0.0)
+                .min(self.backup_capacity_w);
+            return backup_request_w > 0.0
+                && self.backup_survives_power_limit(env, backup_request_w, fan_heat_w);
+        }
+        self.er_thermostat_call(zone_temp_c, setpoint)
+            && self.backup_survives_power_limit(
+                env,
+                self.backup_capacity_w,
+                self.staged_indoor_fan_power_w(stage_capacity_w),
+            )
+    }
+
+    fn forced_mode_has_call(&self, forced_mode: OperatingMode) -> bool {
+        let control = self.forced_control(forced_mode);
+        control.hp_on || control.er_on
+    }
+
+    fn forced_mode_delivers(
+        &self,
+        env: &EnvironmentState,
+        forced_mode: OperatingMode,
+        requested_w: f64,
+    ) -> bool {
+        let control = self.forced_control(forced_mode);
+        let compressor_ceiling_w = if control.hp_on {
+            let Ok(zone_id) = self.hvac.config.served_zone() else {
+                return false;
+            };
+            let Ok(zone) = lookup_zone(env, zone_id) else {
+                return false;
+            };
+            Some(self.heating_capacity_ceiling_w(env, zone.temperature_c))
+        } else {
+            None
+        };
+        let forced_coil_delivers = compressor_ceiling_w.is_some_and(|capacity_w| capacity_w > 0.0)
+            && !self.step_reverse_cycle_defrost(env);
+        let forced_fan_delivers = control.hp_on && self.full_indoor_fan_power_w() > 0.0;
+        if (forced_coil_delivers || forced_fan_delivers) && self.compressor_delivers() {
+            return true;
+        }
+        if !control.er_on {
+            return false;
+        }
+        let stage_capacity_w = self.stage_nominal_capacity_w(control.speed_index, 0.0);
+        let compressor_fan_heat_w = if control.hp_on {
+            self.staged_indoor_fan_power_w(stage_capacity_w)
+        } else {
+            0.0
+        };
+        let mut backup_request_w = if self.use_ideal {
+            requested_w
+        } else {
+            self.backup_capacity_w
+        };
+        if self.use_ideal && forced_mode == OperatingMode::HeatingHPAndER {
+            // With the compressor fully curtailed, only the residual above
+            // its available capacity reaches the unscaled backup element.
+            let Some(compressor_ceiling_w) = compressor_ceiling_w else {
+                return false;
+            };
+            // Forced staging uses the external capacity limit for every
+            // speed mode. The shared ceiling already includes it for the
+            // variable-speed bracket, so apply it only to the other modes.
+            let compressor_ceiling_w =
+                if self.hvac.config.speed_control_mode == SpeedControlMode::VariableSpeedIdeal {
+                    compressor_ceiling_w
+                } else {
+                    compressor_ceiling_w * self.hvac.control.max_capacity_fraction
+                };
+            if requested_w <= compressor_ceiling_w {
+                return false;
+            }
+            // ER residual is composed before load scaling, so the full fan
+            // heat reduces backup demand even when the compressor is curtailed.
+            backup_request_w =
+                (requested_w - compressor_ceiling_w - compressor_fan_heat_w).max(0.0);
+        }
+        let fan_heat_w = if control.hp_on {
+            compressor_fan_heat_w
+        } else {
+            self.er_only_fan_draw_w(backup_request_w, stage_capacity_w)
+        };
+        backup_request_w > 0.0
+            && self.backup_survives_power_limit(env, backup_request_w, fan_heat_w)
     }
 
     fn forced_control(&self, forced_mode: OperatingMode) -> HeaterControl {
@@ -3403,6 +3943,10 @@ impl HeatPumpHeaterCore {
         self.prev_zone_temp_c = decoded.prev_zone_temp_c;
         self.er_soft_lockout = decoded.er_soft_lockout;
         self.soft_lockout_elapsed_s = decoded.soft_lockout_elapsed_s;
+        // The step-local lockout eligibility is not checkpointed: the restored
+        // unit re-resolves it from the current step's prepared or committed
+        // decision before any delivery read.
+        self.step_er_allowed_by_lockout = false;
         // Rebuild the restore-instant output from the persisted step
         // values — mirroring the step's own literal where the checkpoint
         // carries the face: electric from `electric_w`, thermal from
@@ -3498,6 +4042,134 @@ impl HeatPumpHeaterCore {
         }
         let setpoint = self.hvac.effective_setpoints().heating_c + self.dr_setpoint_offset_c;
         self.hvac.config.zone_id.map(|zone| (zone, setpoint))
+    }
+
+    fn preview_hvac_call(&self, env: &EnvironmentState) -> bool {
+        let bus_id = self.electrical_bus_id();
+        if self.hvac.has_control_error()
+            || !env.grid.bus_energized(bus_id)
+            || env.unavailable_periods.zeroes_space_heating()
+            || matches!(self.ctrl_mode_override, Some(OperatingMode::Off))
+            || self.dr_load_fraction <= 0.0
+            || self.hvac.config.space_fraction <= 0.0
+            || !self.hvac.has_served_zone_delivery()
+            || self.hvac.control.max_capacity_fraction <= 0.0
+        {
+            return false;
+        }
+        // A forced mode bypasses the compressor lockout and the ER eligibility
+        // gates in the committing pass, so its delivery follows the forced
+        // control plus the load and power-limit multipliers alone.
+        if let Some(mode) = self.ctrl_mode_override {
+            return self.forced_mode_delivers(env, mode, self.ideal_capacity_w);
+        }
+        let Ok(zone_id) = self.hvac.config.served_zone() else {
+            return false;
+        };
+        let Ok(zone) = lookup_zone(env, zone_id) else {
+            return false;
+        };
+        if self
+            .hvac
+            .thermostat_fsm
+            .preview_mode_at_prepared(env, zone.temperature_c)
+            != ThermostatMode::Heating
+        {
+            return false;
+        }
+        let base_setpoint = self.hvac.effective_setpoints().heating_c;
+        let setpoint = base_setpoint + self.dr_setpoint_offset_c;
+        self.heating_delivers(env, zone.temperature_c, setpoint, self.ideal_capacity_w)
+    }
+
+    fn ideal_capacity_has_delivery(
+        &self,
+        env: &EnvironmentState,
+        _target_c: f64,
+        solved_capacity_w: f64,
+    ) -> bool {
+        if !self.use_ideal
+            || self.hvac.has_control_error()
+            || solved_capacity_w <= 1.0
+            || self.hvac.config.space_fraction <= 0.0
+            || !self.hvac.has_served_zone_delivery()
+            || self.hvac.control.max_capacity_fraction <= 0.0
+            || self.hvac.control_forced_off
+        {
+            return false;
+        }
+        if let Some(mode) = self.ctrl_mode_override {
+            return self.forced_mode_delivers(env, mode, solved_capacity_w);
+        }
+        let Ok(zone_id) = self.hvac.config.served_zone() else {
+            return false;
+        };
+        let Ok(zone) = lookup_zone(env, zone_id) else {
+            return false;
+        };
+        let base_setpoint = self.hvac.effective_setpoints().heating_c;
+        let setpoint = base_setpoint + self.dr_setpoint_offset_c;
+        self.heating_delivers(env, zone.temperature_c, setpoint, solved_capacity_w)
+    }
+
+    fn refresh_ideal_capacity_staging(&mut self, env: &EnvironmentState) {
+        if matches!(self.ctrl_mode_override, Some(OperatingMode::Off))
+            || self.dr_load_fraction <= 0.0
+        {
+            self.hvac.control_forced_off = true;
+            self.hvac.runtime.last_speed_index = 0;
+            self.hvac.runtime.duty_cycle = 0.0;
+            self.er_was_on = false;
+            self.operating_mode = OperatingMode::Off;
+            return;
+        }
+        if self.hvac.control_forced_off || self.ctrl_mode_override.is_some() {
+            return;
+        }
+        if !self.use_ideal {
+            return;
+        }
+        // Mirror `resolve_control`'s heating-call gate: a thermostat call or a
+        // positive ideal request. A revised request that dropped to zero while
+        // the thermostat is not calling releases the ideal-only call rather
+        // than leaving the previous bracket, duty, and operating mode to
+        // deliver heat the current solve did not request.
+        let heating_call = self.hvac.thermostat_fsm.mode == ThermostatMode::Heating
+            || self.ideal_capacity_w > f64::EPSILON;
+        if !heating_call {
+            self.hvac.runtime.last_speed_index = 0;
+            self.hvac.runtime.duty_cycle = 0.0;
+            self.er_was_on = false;
+            self.operating_mode = OperatingMode::Off;
+            return;
+        }
+        let Ok(zone_id) = self.hvac.config.served_zone() else {
+            return;
+        };
+        let Ok(zone) = lookup_zone(env, zone_id) else {
+            return;
+        };
+        let base_setpoint = self.hvac.effective_setpoints().heating_c;
+        let setpoint = base_setpoint + self.dr_setpoint_offset_c;
+        // Reuse the committing pass's resolved lockout eligibility rather than
+        // re-reading the post-commit clocks, which the commit has already
+        // advanced past the decision it applied.
+        let control = self.resolve_heating_staging(
+            env,
+            zone.temperature_c,
+            setpoint,
+            self.step_er_allowed_by_lockout,
+            self.hp_available,
+        );
+        self.hvac.runtime.last_speed_index = control.speed_index;
+        self.hvac.runtime.duty_cycle = control.duty_cycle;
+        self.operating_mode = match (control.hp_on, control.er_on) {
+            (true, true) => OperatingMode::HeatingHPAndER,
+            (true, false) => OperatingMode::HeatingHP,
+            (false, true) => OperatingMode::HeatingER,
+            (false, false) => OperatingMode::Off,
+        };
+        self.er_was_on = control.er_on;
     }
 }
 
@@ -14195,6 +14867,145 @@ mod ideal_capacity_tests {
             Equipment::take_health_counts(&mut eq).curve_index_clamps,
             1,
             "the wrapper must forward take_health_counts to the heater core"
+        );
+    }
+
+    /// Reconciliation updates supplemental-resistance demand in both
+    /// directions without advancing the lockout clocks or previous-step memory.
+    #[test]
+    fn refresh_ideal_capacity_staging_updates_supplemental_heat_demand() {
+        let cfg = variable_speed_heating_config_with(|typed| {
+            typed.common.backup_capacity_w = Some(4_000.0);
+            typed.er_lockout_temp_c = Some(100.0);
+            typed.er_hard_lockout_time_s = Some(0.0);
+        });
+        let mut env = make_env(18.0, 900);
+        env.weather.outdoor_temp_c = 0.0;
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 5_000.0,
+            degraded: false,
+        })
+        .unwrap();
+        assert_eq!(eq.update_control(&env), OperatingMode::HeatingHP);
+        let lockout_state = (
+            eq.core.er_lockout_remaining_s,
+            eq.core.soft_lockout_elapsed_s,
+            eq.core.prev_base_setpoint,
+            eq.core.prev_zone_temp_c,
+        );
+
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 40_000.0,
+            degraded: false,
+        })
+        .unwrap();
+        eq.refresh_ideal_capacity_staging(&env);
+        assert_eq!(
+            eq.core.operating_mode,
+            OperatingMode::HeatingHPAndER,
+            "a revised request above available heat-pump capacity must engage ER"
+        );
+
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 5_000.0,
+            degraded: false,
+        })
+        .unwrap();
+        eq.refresh_ideal_capacity_staging(&env);
+        assert_eq!(
+            eq.core.operating_mode,
+            OperatingMode::HeatingHP,
+            "a revised request within heat-pump capacity must release ER"
+        );
+        assert_eq!(
+            (
+                eq.core.er_lockout_remaining_s,
+                eq.core.soft_lockout_elapsed_s,
+                eq.core.prev_base_setpoint,
+                eq.core.prev_zone_temp_c,
+            ),
+            lockout_state,
+            "refresh must not advance lockout clocks or previous-step memory"
+        );
+    }
+
+    /// A rare post-dispatch reconciliation re-brackets the variable-speed
+    /// request from the updated `ideal_capacity_w` without advancing the ER
+    /// lockout clocks or the previous-step memory.
+    #[test]
+    fn refresh_ideal_capacity_staging_rebrackets_without_advancing_lockout_clocks() {
+        let cfg = variable_speed_heating_config();
+        let env = make_env(18.0, 900);
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 5_000.0,
+            degraded: false,
+        })
+        .unwrap();
+        eq.update_control(&env);
+
+        // Arm the lockout clocks and previous-step memory after the commit, as
+        // an intervening actor reconciliation would find them.
+        eq.core.er_lockout_remaining_s = 500.0;
+        eq.core.soft_lockout_elapsed_s = 200.0;
+        eq.core.er_soft_lockout = true;
+        eq.core.prev_base_setpoint = 21.0;
+        eq.core.prev_zone_temp_c = 18.5;
+        let clocks = (
+            eq.core.er_lockout_remaining_s,
+            eq.core.soft_lockout_elapsed_s,
+            eq.core.prev_base_setpoint,
+            eq.core.prev_zone_temp_c,
+        );
+        let bracket_before = (
+            eq.core.hvac.runtime.last_speed_index,
+            eq.core.hvac.runtime.last_speed_frac,
+        );
+
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 9_000.0,
+            degraded: false,
+        })
+        .unwrap();
+        eq.refresh_ideal_capacity_staging(&env);
+
+        assert_eq!(
+            (
+                eq.core.er_lockout_remaining_s,
+                eq.core.soft_lockout_elapsed_s,
+                eq.core.prev_base_setpoint,
+                eq.core.prev_zone_temp_c,
+            ),
+            clocks,
+            "refresh must leave the ER lockout clocks and previous-step memory unchanged"
+        );
+        let bracket_after = (
+            eq.core.hvac.runtime.last_speed_index,
+            eq.core.hvac.runtime.last_speed_frac,
+        );
+        assert_ne!(
+            bracket_before, bracket_after,
+            "refresh must re-bracket the variable-speed request from the updated capacity"
+        );
+
+        // A forced-off unit is a no-op: the bracket stays put.
+        eq.core.hvac.control_forced_off = true;
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 2_000.0,
+            degraded: false,
+        })
+        .unwrap();
+        eq.refresh_ideal_capacity_staging(&env);
+        assert_eq!(
+            (
+                eq.core.hvac.runtime.last_speed_index,
+                eq.core.hvac.runtime.last_speed_frac,
+            ),
+            bracket_after,
+            "refresh must be a no-op on a forced-off unit"
         );
     }
 }

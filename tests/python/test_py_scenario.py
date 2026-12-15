@@ -343,6 +343,50 @@ class TestOverridesRoundTrip:
         assert setpoint["value"] == sampled
         assert setpoint["unit"] == "C"
 
+    def test_sampled_natural_ventilation_override_reaches_the_assembled_policy(self):
+        """A sampled value targeted at the reserved ``natural_ventilation``
+        override reaches the assembled operable-window policy, read back from
+        the resolved model with no new scenario machinery."""
+        from conftest import HARES_DEFAULTS, HPXML, WEATHER
+
+        from hares import Dwelling, SimulationConfig
+
+        spec = ScenarioSpec(
+            {
+                "name": "natural-ventilation-sweep",
+                "parameters": [
+                    {
+                        "name": "open_fraction",
+                        "unit": "fraction",
+                        "target": {
+                            "override": {
+                                "equipment": "natural_ventilation",
+                                "field": "open_fraction",
+                            }
+                        },
+                        "distribution": {"discrete": {"values": [0.5], "weights": [1.0]}},
+                    }
+                ],
+            }
+        )
+        overrides = spec.sample_overrides(master_seed=42, scenario_id=1, bldg_id=7)
+        assert overrides == {"natural_ventilation": {"open_fraction": 0.5}}
+        dwelling = Dwelling.from_hpxml(
+            HPXML,
+            None,
+            WEATHER,
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00", duration=300, time_res=60
+            ),
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=7,
+            overrides=overrides,
+        )
+        nv = dwelling.resolved_model()["natural_ventilation"]
+        assert nv is not None
+        assert nv["open_fraction"] == 0.5
+        assert nv["mode"] == "automatic_comfort"
+
 
 class TestSpecSerializationRoundTrip:
     """The Python dict IS the spec's serialized form: a spec written out to

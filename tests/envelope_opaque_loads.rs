@@ -274,11 +274,11 @@ mod tests {
     }
 
     /// The zone air heat-balance residual column must exist and stay
-    /// small against the loads it reconciles. The residual is NOT expected
-    /// to be ~0 (semi-implicit coupling and one-step state lags leave a
-    /// physical remainder); what it must never do is reach the magnitude of
-    /// the loads themselves — that signature means a gain is mis-wired or a
-    /// boundary-condition flux is leaking into zone-load terms (I-02 class).
+    /// small against the loads it reconciles. The residual is not expected
+    /// to be zero on this production fixture: port-discretization and
+    /// surface-injection reporting terms remain outside the airflow-focused
+    /// closure. A residual reaching the magnitude of the loads themselves
+    /// indicates a mis-wired gain or a leaking boundary-condition flux.
     #[test]
     fn zone_air_balance_residual_is_small_against_loads() {
         let data = summer_24h_columns();
@@ -291,20 +291,15 @@ mod tests {
             "[residual] zone air balance residual: max |r| = {max_abs:.2} W, \
              mean |r| = {mean_abs:.2} W, max |net sensible| = {net_max:.2} W"
         );
-        // Bound rationale: this fixture cycles HVAC; the thermostat acts on
-        // the committed state while capacity lands in the same step, so
-        // on/off transitions carry an inherent one-step mismatch of
-        // O(capacity·dt fraction). Observed max 1.18 kW (mean 0.34 kW)
-        // against 16.4 kW peak loads. The bound 2.5 kW is ~2× observed max:
-        // tolerates cycling transients, still catches the I-02 class
-        // (a gross-flux leak would be O(10 kW) on this fixture).
-        // The tight bound lives on the freefloat case (no HVAC timing) — see
+        // The bound allows the documented production reporting terms and
+        // cycling transients while still catching a gross-flux leak (O(10 kW)
+        // on this fixture). The tighter free-float bound lives in
         // `bestest::case_600ff_zone_air_balance_residual_bounded`.
         assert!(
             max_abs < 2500.0,
-            "zone air heat-balance residual reached {max_abs:.1} W — O(kW-class \
-             residual means a mis-wired gain or a boundary-condition flux in \
-             zone-load terms (I-02 class)"
+            "zone air heat-balance residual reached {max_abs:.1} W, beyond the \
+             documented production reporting envelope; suspect a mis-wired gain \
+             or a boundary-condition flux in zone-load terms"
         );
     }
 
@@ -352,8 +347,8 @@ mod tests {
     /// load, and together they close the zone air heat
     /// balance. For a zone held near its setpoint over a full day, the signed
     /// sum of net gains must nearly cancel (what remains is the small air
-    /// storage change plus the semi-implicit coupling residual pinned by
-    /// `zone_air_balance_residual_is_small_against_loads`), so
+    /// storage change plus the documented production reporting residual pinned
+    /// by `zone_air_balance_residual_is_small_against_loads`), so
     /// |sum| must be a small fraction of sum|component|.
     ///
     /// This is the discriminating signature of the gross-vs-net defect class

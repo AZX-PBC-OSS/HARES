@@ -6,7 +6,9 @@
 use hares_physics::biquadratic::quadratic;
 
 use super::hvac_core::HvacEquipment;
-use super::speed_control::{SpeedControlMode, SpeedSelection, interpolate_speed_stages};
+use super::speed_control::{
+    SpeedControlMode, SpeedSelection, capacity_fractions_for, interpolate_speed_stages,
+};
 use super::thermostat::ThermostatMode;
 
 /// Default low-speed capacity fraction for two-speed equipment.
@@ -79,16 +81,18 @@ impl HvacEquipment {
         self.select_speed_with_zone_temp(load_fraction, None, false)
     }
 
-    /// Speed selection that accepts the current zone temperature and heating
-    /// direction for `TwoSpeedTime` mode.
-    pub fn select_speed_with_zone_temp(
-        &mut self,
+    /// The selection [`Self::select_speed_with_zone_temp`] would make, without
+    /// writing the runtime bracket or resetting its stage timer. The HVAC call
+    /// preview uses this to predict the committing pass's stage from the same
+    /// zone trend and minimum-time guards.
+    pub(crate) fn speed_selection_with_zone_temp(
+        &self,
         load_fraction: f64,
         zone_temp_c: Option<f64>,
         is_heating: bool,
     ) -> SpeedSelection {
         let load_fraction = load_fraction.clamp(0.0, 1.0);
-        let selection = match self.config.speed_control_mode {
+        match self.config.speed_control_mode {
             SpeedControlMode::SingleSpeed => SpeedSelection {
                 speed_index: 0,
                 part_load_ratio: load_fraction,
@@ -113,14 +117,7 @@ impl HvacEquipment {
                         "TwoSpeedAlternating: min-time guard blocking speed change"
                     );
                 }
-                let speed_index = if locked {
-                    old_speed
-                } else {
-                    if desired_index != old_speed {
-                        self.runtime.time_at_current_speed_s = 0.0;
-                    }
-                    desired_index
-                };
+                let speed_index = if locked { old_speed } else { desired_index };
                 #[cfg(debug_assertions)]
                 {
                     if speed_index != old_speed
@@ -154,9 +151,49 @@ impl HvacEquipment {
             }
             SpeedControlMode::MultiSpeedInterpolated => self.select_multi_speed(load_fraction),
             SpeedControlMode::VariableSpeedIdeal => self.select_multi_speed(load_fraction),
-        };
+        }
+    }
+
+    /// Speed selection that accepts the current zone temperature and heating
+    /// direction for `TwoSpeedTime` mode.
+    pub fn select_speed_with_zone_temp(
+        &mut self,
+        load_fraction: f64,
+        zone_temp_c: Option<f64>,
+        is_heating: bool,
+    ) -> SpeedSelection {
+        if matches!(
+            self.config.speed_control_mode,
+            SpeedControlMode::MultiSpeedInterpolated | SpeedControlMode::VariableSpeedIdeal
+        ) {
+            match self.thermostat_fsm.mode {
+                ThermostatMode::Heating if !self.config.heating_capacities_w.is_empty() => {
+                    self.heating_capacity_fractions_cached();
+                }
+                ThermostatMode::Cooling if !self.config.cooling_capacities_w.is_empty() => {
+                    self.cooling_capacity_fractions_cached();
+                }
+                _ if !self.config.heating_capacities_w.is_empty() => {
+                    self.heating_capacity_fractions_cached();
+                }
+                _ => {
+                    self.cooling_capacity_fractions_cached();
+                }
+            }
+        }
+        let selection = self.speed_selection_with_zone_temp(load_fraction, zone_temp_c, is_heating);
         let old_speed_index = self.runtime.last_speed_index;
         let old_speed_frac = self.runtime.last_speed_frac;
+        if selection.speed_index != old_speed_index
+            && matches!(
+                self.config.speed_control_mode,
+                SpeedControlMode::TwoSpeedSetpoint
+                    | SpeedControlMode::TwoSpeedTime
+                    | SpeedControlMode::TwoSpeedAlternating
+            )
+        {
+            self.runtime.time_at_current_speed_s = 0.0;
+        }
         self.runtime.last_speed_index = selection.speed_index;
         self.runtime.last_speed_frac = selection.speed_frac;
         if selection.speed_index != old_speed_index || selection.speed_frac != old_speed_frac {
@@ -171,7 +208,7 @@ impl HvacEquipment {
         selection
     }
 
-    fn select_two_speed_setpoint(&mut self, load_fraction: f64) -> SpeedSelection {
+    fn select_two_speed_setpoint(&self, load_fraction: f64) -> SpeedSelection {
         let low_cap = self.config.low_speed_capacity_fraction.clamp(0.01, 0.999);
         let desired_index = if load_fraction > low_cap { 1 } else { 0 };
         let desired_index = self.apply_disabled_speeds_two_speed(desired_index);
@@ -180,9 +217,6 @@ impl HvacEquipment {
         let speed_index = if locked {
             self.runtime.last_speed_index
         } else {
-            if desired_index != self.runtime.last_speed_index {
-                self.runtime.time_at_current_speed_s = 0.0;
-            }
             desired_index
         };
         if speed_index == 1 {
@@ -201,7 +235,7 @@ impl HvacEquipment {
     }
 
     fn select_two_speed_time(
-        &mut self,
+        &self,
         load_fraction: f64,
         zone_temp_c: Option<f64>,
         is_heating: bool,
@@ -231,9 +265,6 @@ impl HvacEquipment {
         let speed_index = if locked {
             self.runtime.last_speed_index
         } else {
-            if desired_index != self.runtime.last_speed_index {
-                self.runtime.time_at_current_speed_s = 0.0;
-            }
             desired_index
         };
         let low_cap = self.config.low_speed_capacity_fraction.clamp(0.01, 0.999);
@@ -252,23 +283,35 @@ impl HvacEquipment {
         }
     }
 
-    fn select_multi_speed(&mut self, load_fraction: f64) -> SpeedSelection {
-        // The fractions are the config's capacity lists normalized; they
-        // read through the runtime's caches (config-frozen data), so the
-        // step path's selections allocate nothing.
-        let cap_fracs: &[f64] = match self.thermostat_fsm.mode {
-            ThermostatMode::Heating if !self.config.heating_capacities_w.is_empty() => {
-                self.heating_capacity_fractions_cached()
-            }
-            ThermostatMode::Cooling if !self.config.cooling_capacities_w.is_empty() => {
-                self.cooling_capacity_fractions_cached()
-            }
-            _ if !self.config.heating_capacities_w.is_empty() => {
-                self.heating_capacity_fractions_cached()
-            }
-            _ => self.cooling_capacity_fractions_cached(),
+    fn select_multi_speed(&self, load_fraction: f64) -> SpeedSelection {
+        // Read the runtime's normalized-capacity cache when it is populated.
+        // The first preview may precede the first committing selection, in
+        // which case the one-time fallback fills no cache and allocates only
+        // for that call; every later preview reuses the committed cache.
+        let (caps, cached) = match self.thermostat_fsm.mode {
+            ThermostatMode::Heating if !self.config.heating_capacities_w.is_empty() => (
+                &self.config.heating_capacities_w,
+                &self.runtime.heating_capacity_fractions,
+            ),
+            ThermostatMode::Cooling if !self.config.cooling_capacities_w.is_empty() => (
+                &self.config.cooling_capacities_w,
+                &self.runtime.cooling_capacity_fractions,
+            ),
+            _ if !self.config.heating_capacities_w.is_empty() => (
+                &self.config.heating_capacities_w,
+                &self.runtime.heating_capacity_fractions,
+            ),
+            _ => (
+                &self.config.cooling_capacities_w,
+                &self.runtime.cooling_capacity_fractions,
+            ),
         };
-        interpolate_speed_stages(load_fraction, cap_fracs, false)
+        if cached.len() == caps.len() {
+            interpolate_speed_stages(load_fraction, cached, false)
+        } else {
+            let fractions = capacity_fractions_for(caps);
+            interpolate_speed_stages(load_fraction, &fractions, false)
+        }
     }
 
     /// Bracket `requested_capacity_w` against the current-condition,
@@ -296,31 +339,44 @@ impl HvacEquipment {
         source_temp_c: f64,
         flow_fraction_correction: f64,
     ) -> (SpeedSelection, f64) {
+        let (selection, max_capacity_w) = self.curve_corrected_selection(
+            heating,
+            requested_capacity_w,
+            entering_temp_c,
+            source_temp_c,
+            flow_fraction_correction,
+        );
+        self.runtime.last_speed_index = selection.speed_index;
+        self.runtime.last_speed_frac = selection.speed_frac;
+        (selection, max_capacity_w)
+    }
+
+    /// [`Self::select_curve_corrected_bracket`] without the runtime write: the
+    /// bracket selection is a pure function of the ladder and the request, so
+    /// a `&self` caller (the ideal delivery predicate) can resolve the same
+    /// selection the committing pass applies. Pure.
+    pub(crate) fn curve_corrected_selection(
+        &self,
+        heating: bool,
+        requested_capacity_w: f64,
+        entering_temp_c: f64,
+        source_temp_c: f64,
+        flow_fraction_correction: f64,
+    ) -> (SpeedSelection, f64) {
         use super::hvac_core::MAX_SPEEDS;
 
-        let capacities_w = if heating {
-            &self.config.heating_capacities_w
-        } else {
-            &self.config.cooling_capacities_w
-        };
-        let num_speeds = capacities_w.len().min(MAX_SPEEDS);
-        let mut corrected = [0.0_f64; MAX_SPEEDS];
+        let (corrected, num_speeds) = self.curve_corrected_ladder(
+            heating,
+            entering_temp_c,
+            source_temp_c,
+            flow_fraction_correction,
+        );
         // The last stage's corrected capacity is the ladder's maximum, the
         // same entry the nominal capacity fractions normalize against.
-        let mut max_capacity_w = 0.0_f64;
-        for (stage, &rated_w) in capacities_w.iter().take(num_speeds).enumerate() {
-            let cap_eval = self.interpolated_biquadratic(
-                stage * 2,
-                0.0,
-                num_speeds,
-                entering_temp_c,
-                source_temp_c,
-                flow_fraction_correction,
-            );
-            let corrected_w = (rated_w * cap_eval.flow_adjusted).max(0.0);
-            corrected[stage] = corrected_w;
-            max_capacity_w = corrected_w;
-        }
+        let max_capacity_w = num_speeds
+            .checked_sub(1)
+            .map(|top| corrected[top])
+            .unwrap_or(0.0);
         let selection = if num_speeds == 0 || max_capacity_w <= 0.0 {
             SpeedSelection {
                 speed_index: 0,
@@ -341,9 +397,42 @@ impl HvacEquipment {
             let requested_fraction = (requested_capacity_w / max_capacity_w).clamp(0.0, 1.0);
             interpolate_speed_stages(requested_fraction, &fractions[..num_speeds], true)
         };
-        self.runtime.last_speed_index = selection.speed_index;
-        self.runtime.last_speed_frac = selection.speed_frac;
         (selection, max_capacity_w)
+    }
+
+    /// The curve-corrected capacity of every populated stage at the given
+    /// entering conditions, in stage order, with the populated count. The
+    /// last entry is the ladder's maximum. Pure: reads `&self` and mutates
+    /// nothing, so the committing bracket selection and the ideal delivery
+    /// ceiling share one computation.
+    pub(crate) fn curve_corrected_ladder(
+        &self,
+        heating: bool,
+        entering_temp_c: f64,
+        source_temp_c: f64,
+        flow_fraction_correction: f64,
+    ) -> ([f64; super::hvac_core::MAX_SPEEDS], usize) {
+        use super::hvac_core::MAX_SPEEDS;
+
+        let capacities_w = if heating {
+            &self.config.heating_capacities_w
+        } else {
+            &self.config.cooling_capacities_w
+        };
+        let num_speeds = capacities_w.len().min(MAX_SPEEDS);
+        let mut corrected = [0.0_f64; MAX_SPEEDS];
+        for (stage, &rated_w) in capacities_w.iter().take(num_speeds).enumerate() {
+            let cap_eval = self.interpolated_biquadratic(
+                stage * 2,
+                0.0,
+                num_speeds,
+                entering_temp_c,
+                source_temp_c,
+                flow_fraction_correction,
+            );
+            corrected[stage] = (rated_w * cap_eval.flow_adjusted).max(0.0);
+        }
+        (corrected, num_speeds)
     }
 
     fn apply_disabled_speeds_two_speed(&self, desired_index: usize) -> usize {

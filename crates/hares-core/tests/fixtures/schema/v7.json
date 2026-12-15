@@ -2031,6 +2031,26 @@
   },
   {
     "arrow_type": "Float64",
+    "name": "Natural Ventilation Scheduled Open Fraction",
+    "nullable": true
+  },
+  {
+    "arrow_type": "Float64",
+    "name": "Natural Ventilation Effective Open Fraction",
+    "nullable": true
+  },
+  {
+    "arrow_type": "Float64",
+    "name": "Natural Ventilation HVAC Interlocked (bool)",
+    "nullable": true
+  },
+  {
+    "arrow_type": "Float64",
+    "name": "Natural Ventilation HVAC Delivery Call (bool)",
+    "nullable": true
+  },
+  {
+    "arrow_type": "Float64",
     "name": "Internal Heat Gain - Indoor (W)",
     "nullable": true
   },

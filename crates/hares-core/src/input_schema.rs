@@ -56,6 +56,18 @@ fn assemble(defaults_files: Vec<String>) -> InputSchema {
             .to_string(),
         fields: <hares_input::EnvelopeScales as DescribeFields>::fields(),
     });
+    // The reserved `natural_ventilation` override: the operable-window control
+    // policy, published the same way from the config's own `DescribeFields`
+    // impl beside the definition. The assembly's override-key validation
+    // exempts the key and the config's own deserialisation and resolution
+    // enforce it.
+    override_classes.push(OverrideClassSchema {
+        name: hares_input::NATURAL_VENTILATION_OVERRIDE_KEY.to_string(),
+        description: "the reserved 'natural_ventilation' override: the operable-window \
+             control mode, schedule, cutoffs and HVAC interlock the AFN solver evaluates"
+            .to_string(),
+        fields: <hares_input::NaturalVentilationControlConfig as DescribeFields>::fields(),
+    });
 
     InputSchema {
         config_fields: <hares_input::SimulationConfig as DescribeFields>::fields(),
@@ -246,11 +258,14 @@ mod tests {
                 "class '{}' lists its fields",
                 class.name
             );
-            if class.name == hares_input::ENVELOPE_OVERRIDE_KEY {
-                // The reserved `envelope` override has no equipment sample and no
-                // merged equipment config: its enforcement is the scales' own
-                // deserialisation and bounds validation, pinned in
-                // `envelope_scales_described_with_bounds` below.
+            if class.name == hares_input::ENVELOPE_OVERRIDE_KEY
+                || class.name == hares_input::NATURAL_VENTILATION_OVERRIDE_KEY
+            {
+                // The reserved `envelope` and `natural_ventilation` overrides
+                // have no equipment sample and no merged equipment config:
+                // their enforcement is their own deserialisation and
+                // validation, pinned here for envelope scales and by the
+                // natural-ventilation config's own schema tests.
                 continue;
             }
             let spec = sample_spec(&class.name)
@@ -467,7 +482,7 @@ mod tests {
     }
 
     /// The schema's override classes are the equipment registry's names
-    /// plus the reserved `envelope` key.
+    /// plus the reserved `envelope` and `natural_ventilation` keys.
     #[test]
     fn input_schema_classes_equal_registry() {
         let registry = hares_equipment::EquipmentRegistry::new();
@@ -477,6 +492,7 @@ mod tests {
             .map(str::to_string)
             .collect();
         expected.push(hares_input::ENVELOPE_OVERRIDE_KEY.to_string());
+        expected.push(hares_input::NATURAL_VENTILATION_OVERRIDE_KEY.to_string());
         expected.sort_unstable();
         let mut actual: Vec<String> = schema()
             .override_classes

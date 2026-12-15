@@ -60,8 +60,8 @@ use py_actor::{
     PyActor, PyDRLevel, PyDispatchRequest, PyMode, PyOutputVariable, PyPriority, PySignal,
 };
 use py_config::{
-    PyDwellingConfig, PyGridServiceConfig, PyHealthPolicy, PySimulationConfig,
-    PySiteLocationOverride, PyWarmupConfig,
+    PyDwellingConfig, PyGridServiceConfig, PyHealthPolicy, PyNaturalVentilationConfig,
+    PySimulationConfig, PySiteLocationOverride, PyWarmupConfig,
 };
 use py_control::PyControlSignal;
 use py_dwelling::{PyDwelling, PyTimestepsIter};
@@ -104,6 +104,7 @@ fn _hares(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyWarmupConfig>()?;
     m.add_class::<PySiteLocationOverride>()?;
     m.add_class::<PyDwellingConfig>()?;
+    m.add_class::<PyNaturalVentilationConfig>()?;
     m.add_class::<py_scenario::PyScenarioSpec>()?;
     m.add_class::<py_scenario::PyScenarioSample>()?;
     m.add_class::<PyReportSpec>()?;

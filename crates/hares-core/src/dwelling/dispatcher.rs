@@ -191,6 +191,25 @@ impl ControlDispatcher {
         );
     }
 
+    /// Drain solver-derived ideal-capacity replacements after the step's
+    /// controls have committed. Those replacements are computed from the
+    /// committed controls, so an earlier higher-priority setpoint or mode
+    /// signal must not suppress its own reconciled capacity.
+    pub(super) fn dispatch_ideal_reconciliation_into(
+        &mut self,
+        equipment: &mut [Box<dyn Equipment>],
+        warnings: &mut WarningLog,
+        rejected_control_signals: &mut RejectionGate,
+    ) {
+        self.drain_tiers_with_priority(
+            equipment,
+            warnings,
+            rejected_control_signals,
+            false,
+            |_, _, _, _| {},
+        );
+    }
+
     #[cfg(feature = "observe")]
     pub(super) fn dispatch_into_observed_into(
         &mut self,
@@ -300,11 +319,53 @@ impl ControlDispatcher {
         }
     }
 
+    #[cfg(feature = "observe")]
+    pub(super) fn dispatch_ideal_reconciliation_into_observed_into(
+        &mut self,
+        equipment: &mut [Box<dyn Equipment>],
+        warnings: &mut WarningLog,
+        rejected_control_signals: &mut RejectionGate,
+        signals: &mut Vec<DispatchedSignal>,
+    ) {
+        self.drain_tiers_with_priority(
+            equipment,
+            warnings,
+            rejected_control_signals,
+            false,
+            |request, delivered, overwrote, skipped| {
+                signals.push(DispatchedSignal {
+                    target: request.target.clone(),
+                    signal: request.signal.clone(),
+                    priority: request.priority,
+                    overwrote_earlier: overwrote,
+                    delivered: delivered && !skipped,
+                });
+            },
+        );
+    }
+
     pub(super) fn drain_tiers(
         &mut self,
         equipment: &mut [Box<dyn Equipment>],
         warnings: &mut WarningLog,
         rejected_control_signals: &mut RejectionGate,
+        on_signal: impl FnMut(&DispatchRequest, bool, bool, bool),
+    ) {
+        self.drain_tiers_with_priority(
+            equipment,
+            warnings,
+            rejected_control_signals,
+            true,
+            on_signal,
+        );
+    }
+
+    fn drain_tiers_with_priority(
+        &mut self,
+        equipment: &mut [Box<dyn Equipment>],
+        warnings: &mut WarningLog,
+        rejected_control_signals: &mut RejectionGate,
+        enforce_cross_pass_priority: bool,
         mut on_signal: impl FnMut(&DispatchRequest, bool, bool, bool),
     ) {
         // NOTE: `seen_targets` is deliberately NOT cleared here. The per-step
@@ -316,9 +377,10 @@ impl ControlDispatcher {
             for request in tier_que.drain(..) {
                 match &request.target {
                     DispatchTarget::ByName(_) => {
-                        let prior_higher = self.seen_targets.iter().any(|&(ref t, prev_tier)| {
-                            t.conflicts_with(&request.target) && tier_idx < prev_tier
-                        });
+                        let prior_higher = enforce_cross_pass_priority
+                            && self.seen_targets.iter().any(|&(ref t, prev_tier)| {
+                                t.conflicts_with(&request.target) && tier_idx < prev_tier
+                            });
                         if prior_higher {
                             tracing::debug!(
                                 target_equipment = ?request.target,
@@ -370,8 +432,8 @@ impl ControlDispatcher {
                             let eq_name = eq.descriptor().name.clone();
                             let by_name = DispatchTarget::ByName(Arc::from(eq_name.as_str()));
 
-                            let prior_higher =
-                                self.seen_targets.iter().any(|&(ref t, prev_tier)| {
+                            let prior_higher = enforce_cross_pass_priority
+                                && self.seen_targets.iter().any(|&(ref t, prev_tier)| {
                                     t.conflicts_with(&by_name) && tier_idx < prev_tier
                                 });
                             if prior_higher {

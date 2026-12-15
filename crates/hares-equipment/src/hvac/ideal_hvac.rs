@@ -118,6 +118,18 @@ pub struct IdealHvac {
     /// independently of the FSM hysteresis, so Deadband does not block
     /// solver back-calculation in ideal capacity mode.
     cached_ideal_target: Option<(ZoneId, f64)>,
+    /// Transient preview of the thermostat mode the committing pass would
+    /// land on this step, resolved by `prepare_control` for the pure Step 1c
+    /// call preview. Never checkpointed.
+    preview_mode: Option<ThermostatMode>,
+    /// Step-local: a `ModeOverride { Off }` arrived on this step, so a late
+    /// `IdealCapacity` signal must not re-arm the unit. Cleared at the end of
+    /// `step` and on reset. Never checkpointed.
+    mode_override_off_this_step: bool,
+    /// Step-local forced-off state refreshed by the control passes for the
+    /// ideal delivery predicate: a de-energized bus or an unavailable period.
+    /// Never checkpointed.
+    control_forced_off: bool,
     /// A control-pass error that cannot be returned directly (a schedule
     /// source failure or the equipment's zone missing); the next step returns it.
     control_error: Option<HaresError>,
@@ -206,6 +218,7 @@ impl IdealHvac {
             stage: ExecutionStage::Thermal,
             control_capabilities: ControlCapabilities::IDEAL_CAPACITY
                 | ControlCapabilities::IDEAL_CAPACITY_MODE_OVERRIDE
+                | ControlCapabilities::LOAD_FRACTION
                 | ControlCapabilities::THERMAL_SETPOINT
                 | ControlCapabilities::THERMAL_SETPOINT_DELTA
                 | ControlCapabilities::MODE_OVERRIDE,
@@ -240,6 +253,9 @@ impl IdealHvac {
             load_fraction: 1.0,
             last_sim_time: None,
             cached_ideal_target: None,
+            preview_mode: None,
+            mode_override_off_this_step: false,
+            control_forced_off: false,
             control_error: None,
             shr: 1.0,
             rated_fan_power_w: 0.0,
@@ -435,384 +451,7 @@ impl IdealHvac {
             None
         }
     }
-}
-
-impl Equipment for IdealHvac {
-    fn reset_stochastic_state(&mut self) {
-        // The thermostat's schedule setpoint sources at their seeds and
-        // cursors: the warm-up boundary's call, so production reads them
-        // from the construction position.
-        self.thermostat_fsm.reset_schedule_sources();
-    }
-
-    fn descriptor(&self) -> &EquipmentDescriptor {
-        &self.descriptor
-    }
-
-    fn rename(&mut self, name: String) {
-        self.descriptor.name = name;
-    }
-
-    fn set_equipment_id(&mut self, id: EquipmentId) -> crate::Result<()> {
-        crate::apply_identity_write(self.is_initialized(), &mut self.descriptor, id)
-    }
-
-    fn ports(&self) -> &[PortDeclaration] {
-        &self.ports
-    }
-
-    fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
-        let heating_source = build_setpoint_source(config, "heating")?;
-        let cooling_source = build_setpoint_source(config, "cooling")?;
-        let typed = config.require_typed::<IdealHvacConfig>("Ideal HVAC")?;
-        if let Some(v) = typed.heating_capacity_w {
-            self.rated_capacity_w = v.max(0.0);
-        }
-        if let Some(v) = typed.cooling_capacity_w {
-            self.cooling_capacity_w = v.max(0.0);
-        }
-        if let Some(shr) = typed.shr {
-            self.shr = shr.clamp(0.0, 1.0);
-        }
-        if let Some(heating_sp) = typed.setpoint.heating_setpoint_c {
-            self.thermostat_fsm.static_setpoints.heating_c = heating_sp;
-        }
-        if let Some(cooling_sp) = typed.setpoint.cooling_setpoint_c {
-            self.thermostat_fsm.static_setpoints.cooling_c = cooling_sp;
-        }
-        if let Some(deadband) = typed.deadband_c {
-            self.thermostat_fsm.thermostat.hysteresis_c = deadband;
-        }
-        if let Some(n_speeds) = typed.n_speeds {
-            // OCHRE parity: auto-ideal variable-speed threshold is 4+ speeds.
-            self.is_variable_speed = n_speeds >= 4;
-        }
-        if let Some(mode) = typed.ideal_capacity_mode {
-            self.ideal_capacity_mode = match mode {
-                IdealCapacityModeConfig::On => IdealCapacityMode::On,
-                IdealCapacityModeConfig::Off => IdealCapacityMode::Off,
-                IdealCapacityModeConfig::Auto => IdealCapacityMode::Auto,
-            };
-        }
-        if let Some(source) = heating_source {
-            self.thermostat_fsm.heating_setpoint_source = Some(source);
-        }
-        if let Some(source) = cooling_source {
-            self.thermostat_fsm.cooling_setpoint_source = Some(source);
-        }
-        // The unit serves both modes with ONE load-fraction control; the
-        // config's two fraction fields are its channels, the heating field
-        // the resolution channel (the HPXML heating system's
-        // FractionHeatLoadServed lands there) and the cooling field the
-        // per-side override channel. A config carrying both with different
-        // values is an ambiguous input the model cannot honor: the control
-        // is one number, so the init refuses it naming both fields and
-        // values instead of silently preferring one. (The override merge
-        // removes the field an override shadows, so an override of either
-        // field reaches this read alone.)
-        //
-        // Each channel is validated fail-closed before the ambiguity check: a
-        // non-finite or out-of-range fraction would otherwise be silently
-        // clamped (and `NAN.clamp(0.0, 1.0) == NAN` would poison the capacity).
-        validate_load_fraction(
-            &config.name,
-            "fraction_heating_load_served",
-            typed.fraction_heating_load_served,
-        )?;
-        validate_load_fraction(
-            &config.name,
-            "fraction_cooling_load_served",
-            typed.fraction_cooling_load_served,
-        )?;
-        let fraction = match (
-            typed.fraction_heating_load_served,
-            typed.fraction_cooling_load_served,
-        ) {
-            (Some(heating), Some(cooling)) if heating != cooling => {
-                return Err(HaresError::Equipment(format!(
-                    "{}: fraction_heating_load_served ({heating}) and \
-                     fraction_cooling_load_served ({cooling}) name one \
-                     load-fraction control and differ; the unit serves both \
-                     modes with one fraction, so set only the field the value \
-                     belongs to or make them equal",
-                    config.name
-                )));
-            }
-            (Some(heating), _) => Some(heating),
-            (None, cooling) => cooling,
-        };
-        if let Some(fraction) = fraction {
-            self.load_fraction = fraction;
-        }
-        if let Some(fp) = typed.rated_fan_power_w {
-            self.rated_fan_power_w = fp.max(0.0);
-        }
-        if let Some(eir) = typed.rated_eir {
-            self.rated_eir = eir.max(0.0);
-        }
-        if let Some(min_cap) = typed.capacity_min_w {
-            self.capacity_min_w = min_cap.max(0.0);
-        }
-        if let Some(fuel) = typed.fuel_type {
-            self.descriptor.fuel = fuel;
-        }
-
-        // Load biquadratic temperature-correction curves from typed config.
-        // Parse errors propagate via ? rather than silently falling back to identity,
-        // per the constitution: "Parse/init boundaries must fail loudly on invalid input."
-        if let Some(raw) = &typed.capacity_biquadratic_coeffs {
-            let curves = parse_biquadratic_list(raw)?;
-            if let Some(first) = curves.first() {
-                self.curves.capacity_coeffs = *first;
-            }
-        }
-        if let Some(raw) = &typed.eir_biquadratic_coeffs {
-            let curves = parse_biquadratic_list(raw)?;
-            if let Some(first) = curves.first() {
-                self.curves.eir_coeffs = *first;
-            }
-        }
-
-        let zone = resolve_served_zone(config, self.zone_id)?;
-        self.zone_id = Some(zone);
-        self.descriptor.zone = Some(zone);
-        self.ports = served_zone_ports(&[PortDeclaration::electrical()], Some(zone), true);
-        if let Some(heating_sp) = extract_numeric(config, "heating_setpoint_c") {
-            self.thermostat_fsm.static_setpoints.heating_c = heating_sp;
-        }
-        if let Some(cooling_sp) = extract_numeric(config, "cooling_setpoint_c") {
-            self.thermostat_fsm.static_setpoints.cooling_c = cooling_sp;
-        }
-        if let Some(cap) = extract_numeric(config, "capacity_w") {
-            self.rated_capacity_w = cap.max(0.0);
-            self.cooling_capacity_w = cap.max(0.0);
-        }
-        if let Some(cool_cap) = extract_numeric(config, "cooling_capacity_w") {
-            self.cooling_capacity_w = cool_cap.max(0.0);
-        }
-        if let Some(deadband) = extract_numeric(config, "deadband_c") {
-            self.thermostat_fsm.thermostat.hysteresis_c = deadband;
-        }
-        if let Some(n_speeds) = extract_numeric(config, "n_speeds") {
-            // OCHRE parity: auto-ideal variable-speed threshold is 4+ speeds.
-            self.is_variable_speed = n_speeds >= 4.0;
-        }
-        if let Some(mode) = extract_text(config, "ideal_capacity_mode") {
-            self.ideal_capacity_mode = match mode.trim().to_ascii_lowercase().as_str() {
-                "on" => IdealCapacityMode::On,
-                "off" => IdealCapacityMode::Off,
-                "auto" => IdealCapacityMode::Auto,
-                other => {
-                    return Err(HaresError::Equipment(format!(
-                        "unrecognized ideal_capacity_mode '{other}'; expected 'on', 'off', or 'auto'"
-                    )));
-                }
-            };
-        }
-        // Load biquadratic curves from raw config extras (overrides typed config
-        // if both are present). Parse errors propagate via ? matching hvac_core.rs:415-422
-        // which uses .transpose()? to propagate parse errors rather than silently swallowing.
-        if let Some(raw) = extract_text(config, "capacity_biquadratic_coeffs") {
-            let curves = parse_biquadratic_list(raw)?;
-            if let Some(first) = curves.first() {
-                self.curves.capacity_coeffs = *first;
-            }
-        }
-        if let Some(raw) = extract_text(config, "eir_biquadratic_coeffs") {
-            let curves = parse_biquadratic_list(raw)?;
-            if let Some(first) = curves.first() {
-                self.curves.eir_coeffs = *first;
-            }
-        }
-        self.curves.x1_bounds = load_bounds_pair(
-            config,
-            "biquadratic_x1_min",
-            "biquadratic_x1_max",
-            BiquadraticCurveSet::DEFAULT_X1_BOUNDS,
-        )?;
-        self.curves.x2_bounds = load_bounds_pair(
-            config,
-            "biquadratic_x2_min",
-            "biquadratic_x2_max",
-            BiquadraticCurveSet::DEFAULT_X2_BOUNDS,
-        )?;
-
-        // Compute fan_power_ratio per OCHRE: fan_power_max / (capacity_max * eir_max).
-        let max_capacity = self.rated_capacity_w.max(self.cooling_capacity_w);
-        let denom = max_capacity * self.rated_eir;
-        self.fan_power_ratio = if denom > 0.0 {
-            self.rated_fan_power_w / denom
-        } else {
-            0.0
-        };
-
-        self.thermostat_fsm.thermostat.band_class = ThermostatBandClass::Ideal;
-        self.thermostat_fsm.validate_configuration(env)?;
-        // The constant setpoints the config names are named axes and are
-        // never moved: the deadband reconciliation opens on the unnamed
-        // axis alone (the same rule the cycling units' init applies), and
-        // a both-named violation is the error the control tier raises.
-        let heating_named = typed.setpoint.heating_setpoint_c.is_some();
-        let cooling_named = typed.setpoint.cooling_setpoint_c.is_some();
-        self.thermostat_fsm.static_setpoints = self
-            .effective_setpoints()
-            .reconcile_for_deadband_keeping_named(
-                self.thermostat_fsm.thermostat.hysteresis_c,
-                heating_named,
-                cooling_named,
-            )?;
-        // End-use routing reads the descriptor before the first step: label
-        // the unit by the comfort bound its zone starts beyond.
-        if let Ok(zone_temp_c) = lookup_zone_temp(env, zone) {
-            let setpoints = self.thermostat_fsm.effective_setpoints();
-            if zone_temp_c > setpoints.cooling_c {
-                self.route_end_use_by_mode(ThermostatMode::Cooling);
-            } else if zone_temp_c < setpoints.heating_c {
-                self.route_end_use_by_mode(ThermostatMode::Heating);
-            }
-        }
-        self.thermostat_fsm.clear_control_preparation();
-        self.zip = crate::config::resolve_reactive_zip(config)?;
-        self.zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.zip.pf);
-        self.telemetry = ideal_hvac_default_telemetry();
-        register_ebm_telemetry_keys(&mut self.telemetry);
-        self.core_output = CoreOutput::default();
-        crate::config::stamp_electrical_bus(&mut self.ports, config)?;
-        Ok(())
-    }
-
-    /// Preparation half of the single-commit control split: caches the
-    /// current-step ideal-capacity mode, the simulation instant
-    /// `apply_signal` timestamps a forced-off mode transition with, the
-    /// dynamic end-use label, and the solver's ideal target, without
-    /// committing the thermostat mode, `current_target_c`, or
-    /// `ideal_capacity_w`.
-    ///
-    /// The committing pass ([`Self::update_control`]) runs after actor
-    /// dispatch; this pass runs before it. An outage, an unavailable period,
-    /// or a schedule read failure leaves the solver target cleared so no
-    /// capacity is delivered from stale state.
-    fn prepare_control(&mut self, env: &EnvironmentState) {
-        self.use_ideal_cached = self.use_ideal_capacity(env);
-        self.last_sim_time = Some(env.current_time);
-
-        let flags = env.unavailable_periods;
-        let period_off = flags.zeroes_space_heating() || flags.zeroes_space_cooling();
-        if !env.grid.bus_energized(self.electrical_bus_id()) || period_off {
-            self.cached_ideal_target = None;
-            return;
-        }
-
-        // A zone the environment does not carry sets no target; the
-        // committing pass reads the same zone and fails with the reason.
-        let Some(zone_temp) = self
-            .zone_id
-            .and_then(|zone| lookup_zone_temp(env, zone).ok())
-        else {
-            self.cached_ideal_target = None;
-            return;
-        };
-
-        match self.thermostat_fsm.preview_mode_at(env, zone_temp) {
-            Ok(preview_mode) => {
-                self.route_end_use_by_mode(preview_mode);
-                self.cached_ideal_target = self.compute_ideal_target(zone_temp);
-            }
-            Err(err) => {
-                self.control_error = Some(HaresError::Equipment(format!(
-                    "{}: {err}",
-                    self.descriptor.name
-                )));
-                self.cached_ideal_target = None;
-            }
-        }
-    }
-
-    fn update_control(&mut self, env: &EnvironmentState) -> OperatingMode {
-        // A failed preparation pass fails this control pass closed: the error
-        // stays parked for `step()` to take, and no schedule, FSM, or target
-        // state moves.
-        if self.control_error.is_some() {
-            self.thermostat_fsm.clear_control_preparation();
-            self.cached_ideal_target = None;
-            return OperatingMode::Off;
-        }
-
-        self.use_ideal_cached = self.use_ideal_capacity(env);
-        self.last_sim_time = Some(env.current_time);
-
-        // Grid outage: a de-energized bus removes the unit's supply power —
-        // force off (FSM to Deadband, since step() delivers capacity from
-        // the FSM mode) and clear any solver-driven ideal target so no
-        // capacity is delivered (WH precedent). Islanded homes keep an
-        // energized bus and are not affected. See docs/outage-behavior.md.
-        // An unavailable period zeroing the unit's rows forces off the
-        // same way with the setpoints unchanged (the ideal unit is one
-        // dispatch for both axes, so either row's flag closes the gate).
-        let flags = env.unavailable_periods;
-        let period_off = flags.zeroes_space_heating() || flags.zeroes_space_cooling();
-        if !env.grid.bus_energized(self.electrical_bus_id()) || period_off {
-            if period_off && env.grid.bus_energized(self.electrical_bus_id()) {
-                tracing::debug!(
-                    heating_zeroed = flags.zeroes_space_heating(),
-                    cooling_zeroed = flags.zeroes_space_cooling(),
-                    "the ideal HVAC unit's step is flagged unavailable: duty \
-                     forced to 0 with the setpoints unchanged"
-                );
-            }
-            if let Err(err) = self
-                .thermostat_fsm
-                .consume_or_resolve_profile_setpoints(env)
-            {
-                self.control_error = Some(err);
-            }
-            self.cached_ideal_target = None;
-            self.ideal_capacity_w = 0.0;
-            self.ideal_capacity_degraded = false;
-            self.set_mode(ThermostatMode::Deadband, env.current_time);
-            return OperatingMode::Off;
-        }
-
-        // A missing zone cannot be reported from here: it fails the step that
-        // follows, before the step changes any state.
-        let mode = match self.update_mode(env) {
-            Ok(mode) => mode,
-            Err(err) => {
-                // A failed commit must not leave preparation for a direct
-                // retry at the same instant to mistake for a fresh resolution.
-                self.thermostat_fsm.clear_control_preparation();
-                self.control_error = Some(err);
-                self.cached_ideal_target = None;
-                return OperatingMode::Off;
-            }
-        };
-        self.route_end_use_by_mode(mode);
-
-        // The solver target, recomputed from the committing pass's zone read
-        // through the same pure helper the preparation pass used. A zone the
-        // environment does not carry sets no target; `step` reads the same
-        // zone and fails with the reason.
-        let zone_temp = self
-            .zone_id
-            .and_then(|zone| lookup_zone_temp(env, zone).ok());
-        self.cached_ideal_target = zone_temp.and_then(|temp_c| self.compute_ideal_target(temp_c));
-
-        // When the ideal target is None (zone within comfort band), clear any
-        // stale ideal capacity from the previous step so step() doesn't deliver
-        // a now-inappropriate capacity.
-        if self.cached_ideal_target.is_none() {
-            self.ideal_capacity_w = 0.0;
-            self.ideal_capacity_degraded = false;
-        }
-
-        match mode {
-            ThermostatMode::Heating => OperatingMode::Heating,
-            ThermostatMode::Cooling => OperatingMode::Cooling,
-            ThermostatMode::Deadband => OperatingMode::Off,
-        }
-    }
-
-    fn step(
+    fn step_inner(
         &mut self,
         env: &EnvironmentState,
         _dt: Duration,
@@ -1190,6 +829,411 @@ impl Equipment for IdealHvac {
 
         Ok(())
     }
+}
+
+impl Equipment for IdealHvac {
+    fn reset_stochastic_state(&mut self) {
+        // The thermostat's schedule setpoint sources at their seeds and
+        // cursors: the warm-up boundary's call, so production reads them
+        // from the construction position. The step-local control transients
+        // reset with them.
+        self.thermostat_fsm.reset_schedule_sources();
+        self.preview_mode = None;
+        self.mode_override_off_this_step = false;
+        self.control_forced_off = false;
+    }
+
+    fn descriptor(&self) -> &EquipmentDescriptor {
+        &self.descriptor
+    }
+
+    fn rename(&mut self, name: String) {
+        self.descriptor.name = name;
+    }
+
+    fn set_equipment_id(&mut self, id: EquipmentId) -> crate::Result<()> {
+        crate::apply_identity_write(self.is_initialized(), &mut self.descriptor, id)
+    }
+
+    fn ports(&self) -> &[PortDeclaration] {
+        &self.ports
+    }
+
+    fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
+        let heating_source = build_setpoint_source(config, "heating")?;
+        let cooling_source = build_setpoint_source(config, "cooling")?;
+        let typed = config.require_typed::<IdealHvacConfig>("Ideal HVAC")?;
+        if let Some(v) = typed.heating_capacity_w {
+            self.rated_capacity_w = v.max(0.0);
+        }
+        if let Some(v) = typed.cooling_capacity_w {
+            self.cooling_capacity_w = v.max(0.0);
+        }
+        if let Some(shr) = typed.shr {
+            self.shr = shr.clamp(0.0, 1.0);
+        }
+        if let Some(heating_sp) = typed.setpoint.heating_setpoint_c {
+            self.thermostat_fsm.static_setpoints.heating_c = heating_sp;
+        }
+        if let Some(cooling_sp) = typed.setpoint.cooling_setpoint_c {
+            self.thermostat_fsm.static_setpoints.cooling_c = cooling_sp;
+        }
+        if let Some(deadband) = typed.deadband_c {
+            self.thermostat_fsm.thermostat.hysteresis_c = deadband;
+        }
+        if let Some(n_speeds) = typed.n_speeds {
+            // OCHRE parity: auto-ideal variable-speed threshold is 4+ speeds.
+            self.is_variable_speed = n_speeds >= 4;
+        }
+        if let Some(mode) = typed.ideal_capacity_mode {
+            self.ideal_capacity_mode = match mode {
+                IdealCapacityModeConfig::On => IdealCapacityMode::On,
+                IdealCapacityModeConfig::Off => IdealCapacityMode::Off,
+                IdealCapacityModeConfig::Auto => IdealCapacityMode::Auto,
+            };
+        }
+        if let Some(source) = heating_source {
+            self.thermostat_fsm.heating_setpoint_source = Some(source);
+        }
+        if let Some(source) = cooling_source {
+            self.thermostat_fsm.cooling_setpoint_source = Some(source);
+        }
+        // The unit serves both modes with ONE load-fraction control; the
+        // config's two fraction fields are its channels, the heating field
+        // the resolution channel (the HPXML heating system's
+        // FractionHeatLoadServed lands there) and the cooling field the
+        // per-side override channel. A config carrying both with different
+        // values is an ambiguous input the model cannot honor: the control
+        // is one number, so the init refuses it naming both fields and
+        // values instead of silently preferring one. (The override merge
+        // removes the field an override shadows, so an override of either
+        // field reaches this read alone.)
+        //
+        // Each channel is validated fail-closed before the ambiguity check: a
+        // non-finite or out-of-range fraction would otherwise be silently
+        // clamped (and `NAN.clamp(0.0, 1.0) == NAN` would poison the capacity).
+        validate_load_fraction(
+            &config.name,
+            "fraction_heating_load_served",
+            typed.fraction_heating_load_served,
+        )?;
+        validate_load_fraction(
+            &config.name,
+            "fraction_cooling_load_served",
+            typed.fraction_cooling_load_served,
+        )?;
+        let fraction = match (
+            typed.fraction_heating_load_served,
+            typed.fraction_cooling_load_served,
+        ) {
+            (Some(heating), Some(cooling)) if heating != cooling => {
+                return Err(HaresError::Equipment(format!(
+                    "{}: fraction_heating_load_served ({heating}) and \
+                     fraction_cooling_load_served ({cooling}) name one \
+                     load-fraction control and differ; the unit serves both \
+                     modes with one fraction, so set only the field the value \
+                     belongs to or make them equal",
+                    config.name
+                )));
+            }
+            (Some(heating), _) => Some(heating),
+            (None, cooling) => cooling,
+        };
+        if let Some(fraction) = fraction {
+            self.load_fraction = fraction;
+        }
+        if let Some(fp) = typed.rated_fan_power_w {
+            self.rated_fan_power_w = fp.max(0.0);
+        }
+        if let Some(eir) = typed.rated_eir {
+            self.rated_eir = eir.max(0.0);
+        }
+        if let Some(min_cap) = typed.capacity_min_w {
+            self.capacity_min_w = min_cap.max(0.0);
+        }
+        if let Some(fuel) = typed.fuel_type {
+            self.descriptor.fuel = fuel;
+        }
+
+        // Load biquadratic temperature-correction curves from typed config.
+        // Parse errors propagate via ? rather than silently falling back to identity,
+        // per the constitution: "Parse/init boundaries must fail loudly on invalid input."
+        if let Some(raw) = &typed.capacity_biquadratic_coeffs {
+            let curves = parse_biquadratic_list(raw)?;
+            if let Some(first) = curves.first() {
+                self.curves.capacity_coeffs = *first;
+            }
+        }
+        if let Some(raw) = &typed.eir_biquadratic_coeffs {
+            let curves = parse_biquadratic_list(raw)?;
+            if let Some(first) = curves.first() {
+                self.curves.eir_coeffs = *first;
+            }
+        }
+
+        let zone = resolve_served_zone(config, self.zone_id)?;
+        self.zone_id = Some(zone);
+        self.descriptor.zone = Some(zone);
+        self.ports = served_zone_ports(&[PortDeclaration::electrical()], Some(zone), true);
+        if let Some(heating_sp) = extract_numeric(config, "heating_setpoint_c") {
+            self.thermostat_fsm.static_setpoints.heating_c = heating_sp;
+        }
+        if let Some(cooling_sp) = extract_numeric(config, "cooling_setpoint_c") {
+            self.thermostat_fsm.static_setpoints.cooling_c = cooling_sp;
+        }
+        if let Some(cap) = extract_numeric(config, "capacity_w") {
+            self.rated_capacity_w = cap.max(0.0);
+            self.cooling_capacity_w = cap.max(0.0);
+        }
+        if let Some(cool_cap) = extract_numeric(config, "cooling_capacity_w") {
+            self.cooling_capacity_w = cool_cap.max(0.0);
+        }
+        if let Some(deadband) = extract_numeric(config, "deadband_c") {
+            self.thermostat_fsm.thermostat.hysteresis_c = deadband;
+        }
+        if let Some(n_speeds) = extract_numeric(config, "n_speeds") {
+            // OCHRE parity: auto-ideal variable-speed threshold is 4+ speeds.
+            self.is_variable_speed = n_speeds >= 4.0;
+        }
+        if let Some(mode) = extract_text(config, "ideal_capacity_mode") {
+            self.ideal_capacity_mode = match mode.trim().to_ascii_lowercase().as_str() {
+                "on" => IdealCapacityMode::On,
+                "off" => IdealCapacityMode::Off,
+                "auto" => IdealCapacityMode::Auto,
+                other => {
+                    return Err(HaresError::Equipment(format!(
+                        "unrecognized ideal_capacity_mode '{other}'; expected 'on', 'off', or 'auto'"
+                    )));
+                }
+            };
+        }
+        // Load biquadratic curves from raw config extras (overrides typed config
+        // if both are present). Parse errors propagate via ? matching hvac_core.rs:415-422
+        // which uses .transpose()? to propagate parse errors rather than silently swallowing.
+        if let Some(raw) = extract_text(config, "capacity_biquadratic_coeffs") {
+            let curves = parse_biquadratic_list(raw)?;
+            if let Some(first) = curves.first() {
+                self.curves.capacity_coeffs = *first;
+            }
+        }
+        if let Some(raw) = extract_text(config, "eir_biquadratic_coeffs") {
+            let curves = parse_biquadratic_list(raw)?;
+            if let Some(first) = curves.first() {
+                self.curves.eir_coeffs = *first;
+            }
+        }
+        self.curves.x1_bounds = load_bounds_pair(
+            config,
+            "biquadratic_x1_min",
+            "biquadratic_x1_max",
+            BiquadraticCurveSet::DEFAULT_X1_BOUNDS,
+        )?;
+        self.curves.x2_bounds = load_bounds_pair(
+            config,
+            "biquadratic_x2_min",
+            "biquadratic_x2_max",
+            BiquadraticCurveSet::DEFAULT_X2_BOUNDS,
+        )?;
+
+        // Compute fan_power_ratio per OCHRE: fan_power_max / (capacity_max * eir_max).
+        let max_capacity = self.rated_capacity_w.max(self.cooling_capacity_w);
+        let denom = max_capacity * self.rated_eir;
+        self.fan_power_ratio = if denom > 0.0 {
+            self.rated_fan_power_w / denom
+        } else {
+            0.0
+        };
+
+        self.thermostat_fsm.thermostat.band_class = ThermostatBandClass::Ideal;
+        self.thermostat_fsm.validate_configuration(env)?;
+        // The constant setpoints the config names are named axes and are
+        // never moved: the deadband reconciliation opens on the unnamed
+        // axis alone (the same rule the cycling units' init applies), and
+        // a both-named violation is the error the control tier raises.
+        let heating_named = typed.setpoint.heating_setpoint_c.is_some();
+        let cooling_named = typed.setpoint.cooling_setpoint_c.is_some();
+        self.thermostat_fsm.static_setpoints = self
+            .effective_setpoints()
+            .reconcile_for_deadband_keeping_named(
+                self.thermostat_fsm.thermostat.hysteresis_c,
+                heating_named,
+                cooling_named,
+            )?;
+        // End-use routing reads the descriptor before the first step: label
+        // the unit by the comfort bound its zone starts beyond.
+        if let Ok(zone_temp_c) = lookup_zone_temp(env, zone) {
+            let setpoints = self.thermostat_fsm.effective_setpoints();
+            if zone_temp_c > setpoints.cooling_c {
+                self.route_end_use_by_mode(ThermostatMode::Cooling);
+            } else if zone_temp_c < setpoints.heating_c {
+                self.route_end_use_by_mode(ThermostatMode::Heating);
+            }
+        }
+        self.thermostat_fsm.clear_control_preparation();
+        self.zip = crate::config::resolve_reactive_zip(config)?;
+        self.zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.zip.pf);
+        self.telemetry = ideal_hvac_default_telemetry();
+        register_ebm_telemetry_keys(&mut self.telemetry);
+        self.core_output = CoreOutput::default();
+        crate::config::stamp_electrical_bus(&mut self.ports, config)?;
+        Ok(())
+    }
+
+    /// Preparation half of the single-commit control split: caches the
+    /// current-step ideal-capacity mode, the simulation instant
+    /// `apply_signal` timestamps a forced-off mode transition with, the
+    /// dynamic end-use label, and the solver's ideal target, without
+    /// committing the thermostat mode, `current_target_c`, or
+    /// `ideal_capacity_w`.
+    ///
+    /// The committing pass ([`Self::update_control`]) runs after actor
+    /// dispatch; this pass runs before it. An outage, an unavailable period,
+    /// or a schedule read failure leaves the solver target cleared so no
+    /// capacity is delivered from stale state.
+    fn prepare_control(&mut self, env: &EnvironmentState) {
+        self.use_ideal_cached = self.use_ideal_capacity(env);
+        self.last_sim_time = Some(env.current_time);
+        self.preview_mode = None;
+
+        let flags = env.unavailable_periods;
+        let period_off = flags.zeroes_space_heating() || flags.zeroes_space_cooling();
+        self.control_forced_off = !env.grid.bus_energized(self.electrical_bus_id()) || period_off;
+        if self.control_forced_off {
+            self.cached_ideal_target = None;
+            return;
+        }
+
+        // A zone the environment does not carry sets no target; the
+        // committing pass reads the same zone and fails with the reason.
+        let Some(zone_temp) = self
+            .zone_id
+            .and_then(|zone| lookup_zone_temp(env, zone).ok())
+        else {
+            self.cached_ideal_target = None;
+            return;
+        };
+
+        match self.thermostat_fsm.preview_mode_at(env, zone_temp) {
+            Ok(preview_mode) => {
+                self.preview_mode = Some(preview_mode);
+                self.route_end_use_by_mode(preview_mode);
+                self.cached_ideal_target = self.compute_ideal_target(zone_temp);
+            }
+            Err(err) => {
+                self.control_error = Some(HaresError::Equipment(format!(
+                    "{}: {err}",
+                    self.descriptor.name
+                )));
+                self.control_forced_off = true;
+                self.cached_ideal_target = None;
+            }
+        }
+    }
+
+    fn update_control(&mut self, env: &EnvironmentState) -> OperatingMode {
+        self.preview_mode = None;
+        // A failed preparation pass fails this control pass closed: the error
+        // stays parked for `step()` to take, and no schedule, FSM, or target
+        // state moves.
+        if self.control_error.is_some() {
+            self.thermostat_fsm.clear_control_preparation();
+            self.cached_ideal_target = None;
+            return OperatingMode::Off;
+        }
+
+        self.use_ideal_cached = self.use_ideal_capacity(env);
+        self.last_sim_time = Some(env.current_time);
+
+        // Grid outage: a de-energized bus removes the unit's supply power —
+        // force off (FSM to Deadband, since step() delivers capacity from
+        // the FSM mode) and clear any solver-driven ideal target so no
+        // capacity is delivered (WH precedent). Islanded homes keep an
+        // energized bus and are not affected. See docs/outage-behavior.md.
+        // An unavailable period zeroing the unit's rows forces off the
+        // same way with the setpoints unchanged (the ideal unit is one
+        // dispatch for both axes, so either row's flag closes the gate).
+        let flags = env.unavailable_periods;
+        let period_off = flags.zeroes_space_heating() || flags.zeroes_space_cooling();
+        self.control_forced_off = !env.grid.bus_energized(self.electrical_bus_id()) || period_off;
+        // A current-step mode override to Off or a zero load fraction is a
+        // forced-off too: hold the unit Off and drop any armed solver capacity
+        // so `step` cannot deliver a stale request or report a live call.
+        let step_forced_off = self.mode_override_off_this_step || self.load_fraction <= 0.0;
+        if self.control_forced_off || step_forced_off {
+            if period_off && env.grid.bus_energized(self.electrical_bus_id()) {
+                tracing::debug!(
+                    heating_zeroed = flags.zeroes_space_heating(),
+                    cooling_zeroed = flags.zeroes_space_cooling(),
+                    "the ideal HVAC unit's step is flagged unavailable: duty \
+                     forced to 0 with the setpoints unchanged"
+                );
+            }
+            if let Err(err) = self
+                .thermostat_fsm
+                .consume_or_resolve_profile_setpoints(env)
+            {
+                self.control_error = Some(err);
+            }
+            self.cached_ideal_target = None;
+            self.ideal_capacity_w = 0.0;
+            self.ideal_capacity_degraded = false;
+            self.set_mode(ThermostatMode::Deadband, env.current_time);
+            return OperatingMode::Off;
+        }
+
+        // A missing zone cannot be reported from here: it fails the step that
+        // follows, before the step changes any state.
+        let mode = match self.update_mode(env) {
+            Ok(mode) => mode,
+            Err(err) => {
+                // A failed commit must not leave preparation for a direct
+                // retry at the same instant to mistake for a fresh resolution.
+                self.thermostat_fsm.clear_control_preparation();
+                self.control_error = Some(err);
+                self.cached_ideal_target = None;
+                return OperatingMode::Off;
+            }
+        };
+        self.route_end_use_by_mode(mode);
+
+        // The solver target, recomputed from the committing pass's zone read
+        // through the same pure helper the preparation pass used. A zone the
+        // environment does not carry sets no target; `step` reads the same
+        // zone and fails with the reason.
+        let zone_temp = self
+            .zone_id
+            .and_then(|zone| lookup_zone_temp(env, zone).ok());
+        self.cached_ideal_target = zone_temp.and_then(|temp_c| self.compute_ideal_target(temp_c));
+
+        // When the ideal target is None (zone within comfort band), clear any
+        // stale ideal capacity from the previous step so step() doesn't deliver
+        // a now-inappropriate capacity.
+        if self.cached_ideal_target.is_none() {
+            self.ideal_capacity_w = 0.0;
+            self.ideal_capacity_degraded = false;
+        }
+
+        match mode {
+            ThermostatMode::Heating => OperatingMode::Heating,
+            ThermostatMode::Cooling => OperatingMode::Cooling,
+            ThermostatMode::Deadband => OperatingMode::Off,
+        }
+    }
+
+    fn step(
+        &mut self,
+        env: &EnvironmentState,
+        dt: Duration,
+        ports: &mut PortSlots,
+    ) -> std::result::Result<(), HaresError> {
+        let result = self.step_inner(env, dt, ports);
+        // A forced-off override belongs to this attempted step only: clear it
+        // on failure too, so a tolerated equipment-step failure cannot extend
+        // the actor's one-step forced-off into the next step and suppress a
+        // solve after the failure has cleared.
+        self.mode_override_off_this_step = false;
+        result
+    }
 
     fn telemetry(&self) -> &Telemetry {
         &self.telemetry
@@ -1266,6 +1310,9 @@ impl Equipment for IdealHvac {
         // resolve its own current-step schedules without retaining a preview,
         // degraded-capacity flag, or parked error from the replaced run's
         // unfinished step.
+        self.preview_mode = None;
+        self.mode_override_off_this_step = false;
+        self.control_forced_off = false;
         self.thermostat_fsm.clear_control_preparation();
         self.cached_ideal_target = None;
         self.ideal_capacity_degraded = false;
@@ -1327,19 +1374,29 @@ impl Equipment for IdealHvac {
                 capacity_w,
                 degraded,
             } => {
-                self.ideal_capacity_w = *capacity_w;
-                self.ideal_capacity_degraded = *degraded;
+                // A unit an actor forced Off this step must not be re-armed by
+                // a late reconciliation solve.
+                if self.mode_override_off_this_step {
+                    self.ideal_capacity_w = 0.0;
+                    self.ideal_capacity_degraded = false;
+                } else {
+                    self.ideal_capacity_w = *capacity_w;
+                    self.ideal_capacity_degraded = *degraded;
+                }
             }
             ControlSignal::ThermalSetpoint { .. } | ControlSignal::ThermalSetpointDelta { .. } => {
                 self.thermostat_fsm.apply_thermal_setpoint_signal(signal)?;
             }
             ControlSignal::ModeOverride { mode } if *mode == OperatingMode::Off => {
+                self.mode_override_off_this_step = true;
+                // Drop any armed solver capacity: the unit is forced off this
+                // step, and the committing pass holds it Off.
+                self.ideal_capacity_w = 0.0;
+                self.ideal_capacity_degraded = false;
                 if let Some(sim_time) = self.last_sim_time {
                     self.set_mode(ThermostatMode::Deadband, sim_time);
                 } else {
                     self.thermostat_fsm.mode = ThermostatMode::Deadband;
-                    self.ideal_capacity_w = 0.0;
-                    self.ideal_capacity_degraded = false;
                 }
             }
             ControlSignal::IdealCapacityModeOverride { mode } => {
@@ -1364,6 +1421,52 @@ impl Equipment for IdealHvac {
 
     fn ideal_target(&self) -> Option<(ZoneId, f64)> {
         self.cached_ideal_target
+    }
+
+    fn preview_hvac_call(&self, env: &EnvironmentState) -> bool {
+        let flags = env.unavailable_periods;
+        if self.control_error.is_some()
+            || !env.grid.bus_energized(self.electrical_bus_id())
+            || flags.zeroes_space_heating()
+            || flags.zeroes_space_cooling()
+            || self.load_fraction <= 0.0
+            || self.mode_override_off_this_step
+        {
+            return false;
+        }
+        matches!(
+            self.preview_mode.unwrap_or(self.thermostat_fsm.mode),
+            ThermostatMode::Heating | ThermostatMode::Cooling
+        )
+    }
+
+    fn ideal_capacity_has_delivery(
+        &self,
+        _env: &EnvironmentState,
+        target_c: f64,
+        solved_capacity_w: f64,
+    ) -> bool {
+        if !self.use_ideal_cached
+            || self.control_error.is_some()
+            || self.mode_override_off_this_step
+            || self.control_forced_off
+            || self.load_fraction <= 0.0
+        {
+            return false;
+        }
+        let mut delivered = solved_capacity_w * self.load_fraction;
+        let setpoints = self.thermostat_fsm.effective_setpoints();
+        if setpoints.heating_c < setpoints.cooling_c {
+            delivered = if target_c == setpoints.heating_c {
+                delivered.max(0.0)
+            } else {
+                delivered.min(0.0)
+            };
+        }
+        if delivered.abs() > 0.0 && delivered.abs() < self.capacity_min_w {
+            delivered = delivered.signum() * self.capacity_min_w;
+        }
+        delivered.abs() > 1.0
     }
 
     fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
@@ -2434,11 +2537,26 @@ mod tests {
         .unwrap();
         assert!(eq.ideal_target().is_none());
 
+        // A current-step forced Off holds the committing pass Off.
+        let mode = eq.update_control(&env);
+        assert_eq!(
+            mode,
+            hares_types::OperatingMode::Off,
+            "a current-step forced Off must hold the committing pass Off"
+        );
+
+        // The override is step-local: the step clears it, and the next control
+        // pass recovers to heating.
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
         let mode = eq.update_control(&env);
         assert_eq!(
             mode,
             hares_types::OperatingMode::Heating,
-            "should recover to heating after mode override clears"
+            "should recover to heating after the step-local mode override clears"
         );
     }
 
@@ -2458,6 +2576,31 @@ mod tests {
         assert_eq!(
             eq.ideal_capacity_w, 0.0,
             "ModeOverride(Off) before first step must clear ideal_capacity_w"
+        );
+    }
+
+    #[test]
+    fn zero_load_fraction_holds_the_committing_pass_off() {
+        let mut cfg = config("IH");
+        cfg.test_extras_mut().insert("zone_id".into(), 1.0.into());
+        cfg.test_extras_mut()
+            .insert("heating_setpoint_c".into(), 20.0.into());
+        cfg.test_extras_mut()
+            .insert("cooling_setpoint_c".into(), 26.0.into());
+
+        let mut eq = IdealHvac::new(cfg.clone());
+        let env = env(18.0, 60, 0);
+        eq.init(&cfg, &env).unwrap();
+        assert_eq!(eq.update_control(&env), hares_types::OperatingMode::Heating);
+
+        // The ideal unit does not advertise the load-fraction capability, so
+        // the transient is driven directly to exercise the commit's guard.
+        eq.apply_control_unchecked(&hares_types::ControlSignal::LoadFraction { fraction: 0.0 })
+            .unwrap();
+        assert_eq!(
+            eq.update_control(&env),
+            hares_types::OperatingMode::Off,
+            "a zero load fraction must hold the committing pass Off"
         );
     }
 
@@ -5032,6 +5175,36 @@ mod tests {
             eq.update_control(&e),
             hares_types::OperatingMode::Heating,
             "a restored unit must not fail closed on the replaced run's parked error"
+        );
+    }
+
+    /// A checkpoint restore replaces the run: the step-local forced-off is
+    /// dropped, so the restored unit resolves its own call instead of staying
+    /// off on the replaced run's override.
+    #[test]
+    fn checkpoint_restore_clears_the_step_local_forced_off() {
+        let cfg = ideal_config("IH", 20.0, 24.0);
+        let e = env(18.0, 60, 0);
+        let mut eq = IdealHvac::new(cfg.clone());
+        eq.init(&cfg, &e).unwrap();
+        let checkpoint = eq.save_state().unwrap();
+
+        eq.apply_signal(&ControlSignal::ModeOverride {
+            mode: hares_types::OperatingMode::Off,
+        })
+        .unwrap();
+        assert!(eq.mode_override_off_this_step);
+
+        eq.load_state(&checkpoint).unwrap();
+        assert!(
+            !eq.mode_override_off_this_step,
+            "a restore must clear the replaced run's step-local forced-off"
+        );
+        eq.prepare_control(&e);
+        assert_eq!(
+            eq.update_control(&e),
+            hares_types::OperatingMode::Heating,
+            "the restored unit must recover the call"
         );
     }
 }

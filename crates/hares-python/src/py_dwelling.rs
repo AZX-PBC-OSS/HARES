@@ -1021,7 +1021,7 @@ pub struct PyDwelling {
 #[pymethods]
 impl PyDwelling {
     #[classmethod]
-    #[pyo3(signature = (hpxml, schedule, weather, config, *, bldg_id = 0, defaults = None, overrides = None, scenario_sample = None, **unexpected))]
+    #[pyo3(signature = (hpxml, schedule, weather, config, *, bldg_id = 0, defaults = None, overrides = None, natural_ventilation = None, scenario_sample = None, **unexpected))]
     // PyO3 #[classmethod] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     pub fn from_hpxml(
@@ -1033,6 +1033,7 @@ impl PyDwelling {
         bldg_id: i64,
         defaults: Option<&Bound<'_, PyAny>>,
         overrides: Option<&Bound<'_, PyDict>>,
+        natural_ventilation: Option<crate::py_config::PyNaturalVentilationConfig>,
         scenario_sample: Option<&crate::py_scenario::PyScenarioSample>,
         unexpected: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
@@ -1093,7 +1094,7 @@ impl PyDwelling {
         // setting rides on the one SimulationConfig object. Every handle
         // argument is shared: its parse is used as is. The sources' parses
         // and the assembly run in the detached section, the GIL released.
-        let (config, inputs) =
+        let (mut config, inputs) =
             crate::py_config::resolve_args(crate::py_config::DwellingConfigArgs {
                 hpxml: crate::py_inputs::hpxml_arg(hpxml)?,
                 schedule: crate::py_blueprint::schedule_arg_maybe(schedule)?,
@@ -1111,6 +1112,10 @@ impl PyDwelling {
                 overrides: overrides_arg.as_ref(),
                 unexpected,
             })?;
+        crate::py_config::apply_natural_ventilation_override(
+            &mut config,
+            natural_ventilation.as_ref(),
+        )?;
         let settings = config.settings.clone();
         let (dwelling, blueprint) = construct_detached(_cls.py(), move || {
             let inputs = crate::py_blueprint::builder_inputs(&inputs)?;
@@ -3446,18 +3451,23 @@ fn resolved_model_to_py(py: Python<'_>, model: &hares_core::ResolvedModel) -> Py
 
     // The resolved AFN natural-ventilation read-back: the scalar configuration
     // the physics received and, per aperture, its geometry and provenance.
-    // `None` on a dwelling with no operable windows.
+    // `None` only with no operable windows and no explicit `no_vent` override.
     match &model.natural_ventilation {
         Some(natural_ventilation) => {
             let block = PyDict::new(py);
+            block.set_item("mode", natural_ventilation.mode.label())?;
             block.set_item("terrain", terrain_label(natural_ventilation.terrain))?;
             block.set_item("open_fraction", natural_ventilation.open_fraction)?;
+            block.set_item("close_on_hvac", natural_ventilation.close_on_hvac)?;
             block.set_item("t_base_c", natural_ventilation.t_base_c)?;
+            block.set_item("min_outdoor_temp_c", natural_ventilation.min_outdoor_temp_c)?;
+            block.set_item("max_outdoor_temp_c", natural_ventilation.max_outdoor_temp_c)?;
             block.set_item(
                 "max_outdoor_humidity_ratio",
                 natural_ventilation.max_outdoor_humidity_ratio,
             )?;
             block.set_item("max_ach", natural_ventilation.max_ach)?;
+            block.set_item("schedule_kind", natural_ventilation.schedule_kind)?;
             let openings = PyList::empty(py);
             for opening in &natural_ventilation.openings {
                 let entry = PyDict::new(py);
@@ -3781,6 +3791,22 @@ fn snapshot_to_py(
             d.set_item(
                 "natural_ventilation_iterations",
                 gains.natural_ventilation_iterations,
+            )?;
+            d.set_item(
+                "natural_ventilation_scheduled_open_fraction",
+                gains.natural_ventilation_scheduled_open_fraction,
+            )?;
+            d.set_item(
+                "natural_ventilation_open_fraction_eff",
+                gains.natural_ventilation_open_fraction_eff,
+            )?;
+            d.set_item(
+                "natural_ventilation_hvac_interlocked",
+                gains.natural_ventilation_hvac_interlocked,
+            )?;
+            d.set_item(
+                "natural_ventilation_hvac_delivery_call",
+                gains.natural_ventilation_hvac_delivery_call,
             )?;
         }
         d.set_item("port_convective_w", gains.port_convective_w)?;
@@ -5270,6 +5296,7 @@ mod profiling_summary_tests {
                 None,
                 None,
                 None,
+                None,
             )
             .expect("cz2a fixture must load");
 
@@ -5408,6 +5435,7 @@ mod profiling_summary_tests {
                 None,
                 None,
                 None,
+                None,
             )
             .expect("cz2a fixture must load");
 
@@ -5526,6 +5554,7 @@ mod construction_gil_tests {
                 None,
                 None,
                 None,
+                None,
             )
             .expect("the cz4a fixture must construct");
         });
@@ -5634,6 +5663,7 @@ mod construction_gil_tests {
                 None,
                 None,
                 None,
+                None,
             )
             .expect("the cz4a fixture must construct");
             assert_eq!(
@@ -5661,6 +5691,7 @@ mod construction_gil_tests {
                 sim_config_1h_900s(),
                 1,
                 Some(de.as_any()),
+                None,
                 None,
                 None,
             )
@@ -5743,6 +5774,7 @@ mod construction_gil_tests {
                     )
                     .as_any(),
                 ),
+                None,
                 None,
                 None,
                 None,
@@ -5840,6 +5872,7 @@ mod construction_gil_tests {
                 None,
                 None,
                 None,
+                None,
             )
             .expect("the cz4a fixture must construct");
             let blueprint_before = Arc::clone(&dwelling.blueprint);
@@ -5861,6 +5894,7 @@ mod construction_gil_tests {
                 sim_config_1h_900s(),
                 1,
                 Some(defaults),
+                None,
                 None,
                 None,
                 None,
@@ -5983,6 +6017,7 @@ mod blueprint_readback_tests {
                 sim_config_1h_900s(),
                 1,
                 Some(PyString::new(py, defaults.to_str().expect("utf8")).as_any()),
+                None,
                 None,
                 None,
                 None,
@@ -6157,6 +6192,10 @@ mod blueprint_readback_tests {
         use pyo3::types::PyDictMethods;
 
         let gains = EnvelopeComponentGains {
+            natural_ventilation_scheduled_open_fraction: 0.2,
+            natural_ventilation_open_fraction_eff: 0.2,
+            natural_ventilation_hvac_interlocked: false,
+            natural_ventilation_hvac_delivery_call: false,
             natural_ventilation_afn_m3_s: 1.5,
             natural_ventilation_single_sided_floor_m3_s: 0.25,
             natural_ventilation_floor_active: true,
@@ -6216,6 +6255,8 @@ mod blueprint_readback_tests {
                     .expect("the AFN value is a float")
             };
             assert_eq!(number("natural_ventilation_afn_m3_s"), 1.5);
+            assert_eq!(number("natural_ventilation_scheduled_open_fraction"), 0.2);
+            assert_eq!(number("natural_ventilation_open_fraction_eff"), 0.2);
             assert_eq!(number("natural_ventilation_single_sided_floor_m3_s"), 0.25);
             assert_eq!(number("natural_ventilation_zone_pressure_pa"), -12.5);
             assert_eq!(number("natural_ventilation_mass_residual_kg_s"), 3.0e-13);
@@ -6227,6 +6268,18 @@ mod blueprint_readback_tests {
                 .extract()
                 .expect("the floor-active value is a bool");
             assert!(floor_active);
+            for key in [
+                "natural_ventilation_hvac_interlocked",
+                "natural_ventilation_hvac_delivery_call",
+            ] {
+                let value: bool = solvers
+                    .get_item(key)
+                    .expect("get_item must not raise")
+                    .unwrap_or_else(|| panic!("the control key '{key}' is present"))
+                    .extract()
+                    .expect("the HVAC control value is a bool");
+                assert!(!value, "{key} preserves the false control state");
+            }
 
             for legacy in [
                 "natural_ventilation_cw",
@@ -6297,6 +6350,7 @@ mod blueprint_readback_tests {
                 )
                 .as_any(),
             ),
+            None,
             None,
             None,
             None,
@@ -6415,6 +6469,7 @@ mod blueprint_readback_tests {
                     )
                     .as_any(),
                 ),
+                None,
                 None,
                 None,
                 None,

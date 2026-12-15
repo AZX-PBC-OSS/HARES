@@ -13,7 +13,7 @@ from typing import get_type_hints
 import pytest
 from conftest import HARES_DEFAULTS, HPXML, ROOT, SCHEDULE, WEATHER, make_dwelling
 
-from hares import Dwelling, DwellingBlueprint, SimulationConfig
+from hares import Dwelling, DwellingBlueprint, NaturalVentilationConfig, SimulationConfig
 from hares._hares import HaresConfigError
 from hares._hares_types import ResolvedOverhangDict
 
@@ -667,13 +667,23 @@ def test_resolved_model_exposes_natural_ventilation_openings():
     nv = read_back()["natural_ventilation"]
     assert nv is not None, "the base dwelling declares operable windows"
     assert set(nv) == {
+        "mode",
         "terrain",
         "open_fraction",
+        "close_on_hvac",
         "t_base_c",
+        "min_outdoor_temp_c",
+        "max_outdoor_temp_c",
         "max_outdoor_humidity_ratio",
         "max_ach",
+        "schedule_kind",
         "openings",
     }
+    assert nv["mode"] == "automatic_comfort"
+    assert nv["close_on_hvac"] is True
+    assert nv["min_outdoor_temp_c"] is None
+    assert nv["max_outdoor_temp_c"] is None
+    assert nv["schedule_kind"] is None
     assert nv["terrain"] == "suburban"
     assert nv["open_fraction"] == pytest.approx(0.20)
     assert nv["t_base_c"] == pytest.approx(22.778)
@@ -817,3 +827,91 @@ def test_resolved_model_natural_ventilation_is_none_without_operable_windows(
     )
     dwelling = _build_dwelling(str(hpxml), str(HARES_DEFAULTS))
     assert dwelling.resolved_model()["natural_ventilation"] is None
+
+
+def _build_with_override(config: NaturalVentilationConfig) -> Dwelling:
+    return Dwelling.from_hpxml(
+        HPXML,
+        SCHEDULE,
+        WEATHER,
+        config=SimulationConfig(
+            start_time="2019-01-01T00:00:00", duration=300, time_res=60
+        ),
+        defaults=str(HARES_DEFAULTS),
+        natural_ventilation=config,
+    )
+
+
+def test_resolved_model_natural_ventilation_reports_the_scheduled_policy():
+    """A scheduled override's read-back carries the mode, the stateless
+    schedule's provenance and the declared cutoffs, with the comfort-gate
+    fields off."""
+    dwelling = _build_with_override(
+        NaturalVentilationConfig(
+            mode="scheduled",
+            schedule={"kind": "daily_profile", "weekday": [0.5] * 24, "weekend": [0.5] * 24},
+            min_outdoor_temp_c=10.0,
+            max_outdoor_temp_c=30.0,
+        )
+    )
+    nv = dwelling.resolved_model()["natural_ventilation"]
+    assert nv is not None
+    assert nv["mode"] == "scheduled"
+    assert nv["schedule_kind"] == "daily profile"
+    assert nv["min_outdoor_temp_c"] == pytest.approx(10.0)
+    assert nv["max_outdoor_temp_c"] == pytest.approx(30.0)
+    assert nv["t_base_c"] is None
+    assert nv["max_outdoor_humidity_ratio"] is None
+    assert nv["openings"]
+
+
+def test_resolved_model_natural_ventilation_reports_forced_open():
+    dwelling = _build_with_override(
+        NaturalVentilationConfig(mode="forced_open", open_fraction=1.0, close_on_hvac=False)
+    )
+    nv = dwelling.resolved_model()["natural_ventilation"]
+    assert nv is not None
+    assert nv["mode"] == "forced_open"
+    assert nv["open_fraction"] == pytest.approx(1.0)
+    assert nv["close_on_hvac"] is False
+    assert nv["schedule_kind"] is None
+
+
+def test_resolved_model_no_vent_without_operable_windows_is_not_none(tmp_path: Path):
+    """An explicit ``no_vent`` override reports a distinct entry with no
+    apertures, rather than the ``None`` a dwelling with no operable windows
+    and no override reports."""
+    hpxml = tmp_path / "closed_windows.xml"
+    hpxml.write_text(
+        Path(HPXML)
+        .read_text()
+        .replace(
+            "<FractionOperable>0.67</FractionOperable>",
+            "<FractionOperable>0.0</FractionOperable>",
+        )
+    )
+    dwelling = Dwelling.from_hpxml(
+        str(hpxml),
+        SCHEDULE,
+        WEATHER,
+        config=SimulationConfig(
+            start_time="2019-01-01T00:00:00", duration=300, time_res=60
+        ),
+        defaults=str(HARES_DEFAULTS),
+        natural_ventilation=NaturalVentilationConfig(mode="no_vent"),
+    )
+    nv = dwelling.resolved_model()["natural_ventilation"]
+    assert nv is not None
+    assert nv["mode"] == "no_vent"
+    assert nv["openings"] == []
+
+
+def test_resolved_model_natural_ventilation_explicit_humidity_null_clears_the_gate():
+    dwelling = _build_with_override(
+        NaturalVentilationConfig(mode="automatic_comfort", max_outdoor_humidity_ratio=None)
+    )
+    nv = dwelling.resolved_model()["natural_ventilation"]
+    assert nv is not None
+    assert nv["mode"] == "automatic_comfort"
+    assert nv["t_base_c"] == pytest.approx(22.778)
+    assert nv["max_outdoor_humidity_ratio"] is None

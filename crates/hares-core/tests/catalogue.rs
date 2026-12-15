@@ -35,6 +35,10 @@ const OBSERVE_ONLY_COLUMNS: &[&str] = &[
     "Natural Ventilation Zone Pressure (Pa)",
     "Natural Ventilation Mass Residual (kg/s)",
     "Natural Ventilation Iterations (count)",
+    "Natural Ventilation Scheduled Open Fraction",
+    "Natural Ventilation Effective Open Fraction",
+    "Natural Ventilation HVAC Interlocked (bool)",
+    "Natural Ventilation HVAC Delivery Call (bool)",
 ];
 
 fn spec(name: &str, fuel: FuelType, instance_name: Option<String>) -> EquipmentSpec {
@@ -298,9 +302,9 @@ fn catalogue_queryable_before_run() {
     );
 }
 
-/// The observe-only AFN diagnostics carry the production solver's values
-/// through the recording layer on active natural-ventilation steps, and stay
-/// zero when the comfort gate is closed.
+/// The observe-only AFN and HVAC-control diagnostics carry the production
+/// solver's values through the recording layer on active natural-ventilation
+/// steps, and stay zero when the comfort gate is closed.
 #[cfg(feature = "observe")]
 #[test]
 fn natural_ventilation_diagnostics_reach_the_recorded_frame() {
@@ -363,14 +367,46 @@ fn natural_ventilation_diagnostics_reach_the_recorded_frame() {
             column("Natural Ventilation Zone Pressure (Pa)"),
             column("Natural Ventilation Mass Residual (kg/s)"),
             column("Natural Ventilation Iterations (count)"),
+            column("Natural Ventilation Scheduled Open Fraction"),
+            column("Natural Ventilation Effective Open Fraction"),
+            column("Natural Ventilation HVAC Interlocked (bool)"),
+            column("Natural Ventilation HVAC Delivery Call (bool)"),
         )
     };
 
     // Warm/shoulder period: natural ventilation opens and records both
     // sensible cooling gain and non-zero AFN solver diagnostics, while
-    // closed-gate steps stay at zero across all six AFN diagnostics.
-    let (nv_gain_w, afn, floor, floor_active, pressure, residual, iterations) =
-        run_window("2023-06-15T00:00:00-07:00", 4);
+    // closed-gate steps stay at zero across the AFN diagnostics.
+    let (
+        nv_gain_w,
+        afn,
+        floor,
+        floor_active,
+        pressure,
+        residual,
+        iterations,
+        scheduled_fraction,
+        effective_fraction,
+        interlocked,
+        delivery_call,
+    ) = run_window("2023-06-15T00:00:00-07:00", 4);
+    for step in 0..scheduled_fraction.len() {
+        assert!(scheduled_fraction[step] >= 0.0 && scheduled_fraction[step] <= 1.0);
+        assert!(effective_fraction[step] >= 0.0 && effective_fraction[step] <= 1.0);
+        assert!(interlocked[step] == 0.0 || interlocked[step] == 1.0);
+        assert!(delivery_call[step] == 0.0 || delivery_call[step] == 1.0);
+        assert!(
+            effective_fraction[step] <= scheduled_fraction[step],
+            "the interlock can only reduce the effective fraction"
+        );
+        if interlocked[step] == 1.0 {
+            assert!(
+                scheduled_fraction[step] > 0.0 && effective_fraction[step] == 0.0,
+                "an interlocked step closes a positive requested fraction"
+            );
+            assert_eq!(delivery_call[step], 1.0);
+        }
+    }
     assert!(
         nv_gain_w
             .iter()
@@ -402,8 +438,8 @@ fn natural_ventilation_diagnostics_reach_the_recorded_frame() {
         }
     }
 
-    // Winter period: verify closed-gate steps report strictly zero across all
-    // six AFN diagnostics instead of solving the pressure balance when the
+    // Winter period: verify closed-gate steps report strictly zero across the
+    // AFN diagnostics instead of solving the pressure balance when the
     // comfort gate is closed.
     let (
         winter_gain_w,
@@ -413,6 +449,10 @@ fn natural_ventilation_diagnostics_reach_the_recorded_frame() {
         winter_pressure,
         winter_residual,
         winter_iterations,
+        _winter_scheduled,
+        _winter_effective,
+        _winter_interlocked,
+        _winter_delivery,
     ) = run_window("2023-12-30T00:00:00-07:00", 2);
     let mut winter_closed_steps = 0usize;
     for step in 0..winter_afn.len() {

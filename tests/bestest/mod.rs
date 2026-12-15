@@ -841,12 +841,12 @@ fn run_case(case: &BestestCase) -> CaseObservation {
     }
 }
 
-/// On a FREE-FLOAT case (no HVAC, so no thermostat timing mismatch),
-/// the complete zone air heat-balance residual must stay small at ALL
-/// times — every gain term is then either an A-matrix coupling (exactly
-/// accounted) or a direct injection measured at the source. A persistent
-/// O(kW) residual here would be a genuine mis-wiring, not a discretization
-/// artifact.
+/// On a free-float case (no HVAC, so no thermostat timing mismatch), the
+/// complete zone air heat-balance residual must stay bounded at all times.
+/// Matrix exchange and semi-implicit coupling are accounted exactly; the
+/// remaining production residual is limited to the documented port-
+/// discretization and surface-injection reporting terms. A persistent O(kW)
+/// residual beyond that envelope indicates mis-wiring.
 #[test]
 fn case_600ff_zone_air_balance_residual_bounded() {
     let case = core_cases().into_iter().find(|c| c.id == "600FF").unwrap();
@@ -887,23 +887,16 @@ fn case_600ff_zone_air_balance_residual_bounded() {
         n, 8736,
         "600FF should run the full simulated year (the engine's own step count)"
     );
-    // Bounds (measured 2026-09-11: max 864 W, mean 291 W):
-    // the residual is dominated by two DOCUMENTED physical drivers, not
-    // mis-wiring — (a) interior LWR exchange between zone air and surfaces
-    // rides the StarMesh A-matrix but the per-boundary columns report
-    // convection only; (b) those columns use per-step TARP h_nat while the
-    // frozen matrix transfers with the static film (delta grows with |ΔT|,
-    // and 600FF swings ±40 K). Bounds are ~1.7×/2× observed; the defect
-    // class this guards (a gross boundary flux leaking into zone terms)
-    // presents at 10×+ these values — I-02 itself was +16 kW mean.
-    // Full reconciliation (per-boundary inside-face exchange including
-    // the star-mesh radiative part, plus an explicit convection-model
-    // delta column) is follow-up work.
+    // Current fixture measurement: max 841 W, mean 159 W. The remaining
+    // residual is the documented port-discretization and surface-injection
+    // reporting terms, not the already-accounted matrix exchange or
+    // semi-implicit coupling. The bounds leave headroom for those terms while
+    // still catching a gross boundary flux leaking into zone terms.
     assert!(
         max_abs < 1500.0,
         "freefloat zone air balance residual max {max_abs:.2} W at step {max_step} \
-         (mean {mean_abs:.2} W) exceeds the documented TARP/StarMesh-LWR \
-         reconciliation envelope — suspect a mis-wired or mislabeled gain"
+         (mean {mean_abs:.2} W) exceeds the documented production reporting \
+         envelope; suspect a mis-wired or mislabeled gain"
     );
     assert!(
         mean_abs < 600.0,

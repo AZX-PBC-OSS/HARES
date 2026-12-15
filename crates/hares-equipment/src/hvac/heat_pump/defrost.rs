@@ -353,6 +353,22 @@ impl DefrostCycleTracker {
         dt_s <= self.cycle_duration_s.min(self.max_defrost_duration_s)
     }
 
+    /// The tracker advanced by one step, without mutating the receiver. The
+    /// committing [`Self::advance`] applies exactly this transition, so a
+    /// preview can read the step's post-advance state (the
+    /// accumulating-to-defrosting entry included) from the same inputs. Pure.
+    pub fn advanced(
+        &self,
+        dt_s: f64,
+        time_fraction: f64,
+        conditions_favor_frost: bool,
+        outdoor_db_c: f64,
+    ) -> crate::Result<Self> {
+        let mut next = self.clone();
+        next.advance(dt_s, time_fraction, conditions_favor_frost, outdoor_db_c)?;
+        Ok(next)
+    }
+
     /// Advance the FSM by one timestep.
     ///
     /// The caller gates this on [`Self::resolves_event_at`]: at a step

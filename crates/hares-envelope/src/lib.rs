@@ -48,10 +48,10 @@ pub use state_space::{
     eigenvalue_check, matrix_exp, van_loan_discretize,
 };
 pub use thermal_solver::{
-    BoundaryCategory, BoundaryDiagnosticInfo, DrivingTemp, EnvelopeComponentGains,
+    AirflowControl, BoundaryCategory, BoundaryDiagnosticInfo, DrivingTemp, EnvelopeComponentGains,
     ExteriorSurfaceInfo, FilmCoefficientModel, InfiltrationMethod, InteriorConvectionInjection,
     InteriorLwrZoneConfig, InteriorSolarSurfaceInfo, InteriorSolarZoneConfig, InteriorSurfaceInfo,
-    MechanicalVentilationParams, NaturalVentilationConfig, StateSpaceWiring,
-    THERMAL_SNAPSHOT_SCHEMA_VERSION, ThermalSnapshot, ThermalSolver, ThermalSolverConfig,
-    ThermalSolverError, WindowSolarProperties, ZoneSensibleBreakdown,
+    MechanicalVentilationParams, NaturalVentilationConfig, NaturalVentilationPolicy,
+    StateSpaceWiring, THERMAL_SNAPSHOT_SCHEMA_VERSION, ThermalSnapshot, ThermalSolver,
+    ThermalSolverConfig, ThermalSolverError, WindowSolarProperties, ZoneSensibleBreakdown,
 };

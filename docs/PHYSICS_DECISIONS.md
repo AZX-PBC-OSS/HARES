@@ -1352,7 +1352,8 @@ the gross exterior conditioned wall area over the wider orthogonal side's
 area,
 recovering `area_m2 + subsurface_area_m2` so attached windows and doors
 do not distort the ratio. The aperture height is the parsed overhang
-height (`DistanceToBottomOfWindow - DistanceToTopOfWindow`) or the
+height (`DistanceToBottomOfWindow - DistanceToTopOfWindow`), an explicit
+configured window height (`"configured"` in synthetic fixtures), or the
 4.0 ft OS-HPXML default. Standard resolved defaults raise no warning, so
 `hares-fleet` never marks an ordinary home `HomeStatus::Degraded`.
 
@@ -1363,6 +1364,112 @@ regimes, the mass-balance residual, and the single-sided floor) and in
 `crates/hares-core/tests/natural_ventilation_stack.rs` (the gross-area
 side ratios, the OpenStudio-HPXML open area, the storey band
 distribution, and the overhang height on real HPXML fixtures).
+
+## Operable windows are a scheduled, interlocked control layer on the airflow network
+
+The AFN model above solves the physics for a given effective open
+fraction. The control layer that decides that fraction each step is
+canonical configuration (`NATURAL_VENTILATION_OVERRIDE_KEY`, the exact
+peer of the `envelope` override) with four modes, validated fail-closed
+at construction (`crates/hares-input/src/natural_ventilation.rs`):
+
+- **`automatic_comfort`** (the default when operable windows exist):
+  opens only while the zone is warmer than both the outdoors and
+  `t_base_c`, applies OCHRE's adjustment factor
+  `adj = clamp((T_zone - t_base_c) / (T_zone - T_out), 0, 1)`, and caps
+  the exchange at `max_ach` (default 20). The outdoor humidity gate
+  defaults to `0.0115` kg/kg (OCHRE's "From BA HSP" value) and can be
+  overridden to another positive value or cleared to JSON `null`.
+- **`scheduled`**: the opening fraction rides a stateless schedule;
+  the comfort gate, the adjustment factor, and every outdoor cutoff
+  default off, so night-flush and reverse-stack schedules run
+  (`adj = 1.0`). Supplying `t_base_c` fails closed.
+- **`forced_open`** (the EnergyPlus `VentControlType::Const` analogue):
+  opens to the configured `open_fraction` (default 0.20) with no
+  schedule and no comfort gate. It still honors `UnavailablePeriod`,
+  `close_on_hvac`, and the `max_ach` cap.
+- **`no_vent`**: disables natural ventilation outright (`F_open = 0`,
+  zero AFN iterations) but keeps a distinct
+  `resolved_model()["natural_ventilation"]` entry, distinguishable
+  from the `None` a dwelling without operable windows reports.
+
+**Stateless schedule rules.** A natural-ventilation schedule must be
+a daily profile, column reference, solar-aware source, or time-window
+schedule with no noise state; `ScheduleSource::value_at_stateless`
+evaluates those arms and returns a typed error for every stochastic
+variant, so the ventilation policy is a pure function of validated
+configuration, weather, and the step's schedule row. A constant opening
+uses `forced_open` with its `open_fraction`, not a constant schedule.
+Every schedule value must lie finitely in `[0, 1]`; corrupt data errors
+rather than clamping.
+
+**Three-state `UnavailablePeriod` precedence.** The availability
+manager's `natural_ventilation` flag (the upstream resolved state
+documented above) composes with the mode's own schedule as
+OpenStudio-HPXML's availability manager does (`airflow.rb:337,
+570-597`): `always unavailable` closes the step's ventilation,
+`always available` forces the scheduled fraction to 1.0 (overriding a
+closed regular-schedule hour, but never bypassing `no_vent`, the HVAC
+interlock, the outdoor cutoffs, the comfort gate, or the `max_ach`
+cap), and `regular schedule` reads the mode's schedule. Highest
+priority of all, `no_vent` or an active HVAC interlock closes the
+windows outright.
+
+**The comfort gate's base temperature.** OCHRE derives its
+natural-ventilation base from the thermostat when both scheduled
+setpoints exist (`(T_heat + T_cool) / 2`) and falls back to the fixed
+73 °F otherwise (`Envelope.py:612, 1228-1230`). HARES keeps the
+fixed base: `t_base_c` defaults to 22.778 °C (73 °F, OCHRE's own
+fallback constant) and is an explicit validated configuration field,
+never read from the setpoints. This is ledger entry **D-047** in
+`docs/alignment/DIVERGENCES.md`.
+
+**Phase-consistent HVAC interlock.** `close_on_hvac` (default true)
+closes the operable windows when an indoor space-conditioning unit is
+calling or will deliver. The step pipeline resolves the interlock
+phase-consistently: Step 1c previews each indoor unit's call through
+the pure `Equipment::preview_hvac_call` (zero FSM, timer, or latch
+mutation on top of the non-committing `prepare_control`), the
+interlocked window state feeds the ideal-capacity solve and the
+integration, Step 2a runs the single committing `update_control`
+pass, and Step 2c reconciles an actor control change with a
+lockout-preserving `refresh_ideal_capacity_staging`, re-solving once
+when the open-window solve produced flow and an ideal unit will
+deliver. The integrate pass also closes the windows when a space
+conditioning fan actually delivered. Every interlocked row of the
+equipment and actor truth table sizes its ideal capacity and
+integrates against the same window state.
+
+**ASHRAE 152 separation.** The interlock's predictive window closure
+never feeds the ASHRAE 152 duct-leakage model: `hvac_fan_active`
+inside `prepare_inputs` remains strictly the actual-port
+`HvacHeating` / `HvacCooling` (over 1 W), preserving the single-owner
+duct-leakage contract for `CFM25`-ducted homes. With
+`close_on_hvac = false`, simultaneous HVAC delivery and open-window
+ventilation is intentional: the airflow network stays natural-only
+plus the separate ASHRAE 152 leakage, never a coupled
+duct-pressure network.
+
+**Post-integration committed-`T_z^{n+1}` diagnostic closure.** After
+the state swap, the solver re-evaluates the reported
+`infiltration_w`, `ventilation_w`, `natural_ventilation_w`,
+`combined_airflow_sensible_w`, and per-zone infiltration gains
+against the committed post-step zone temperature (each component's
+conductance times the same driving gap), and the zone air heat
+balance residual reads the discrete operator that actually stepped.
+This is reporting only: no AFN, AIM-2, duct-leakage, or humidity pass
+re-runs, no state trajectory moves, and the interlocked and open
+steps both close (the interlocked step's natural-ventilation gain is
+exactly zero). The derivation and its bounds live in
+`docs/thermal-envelope-solver.md`.
+
+The behavioral pins live in
+`crates/hares-core/tests/natural_ventilation_stack.rs` (the mode
+policy, the interlock truth table, the environment-evaluation and
+allocation bounds, the checkpoint continuity, and the
+committed-temperature closure through the assembled dwelling) and in
+`crates/hares-input/src/natural_ventilation.rs` (the validated
+configuration, the mode-dependent defaults, and the schedule rules).
 
 ## The runtime transcendental math is pinned to the libm crate
 

@@ -114,6 +114,24 @@ macro_rules! delegate_equipment {
                 self.$inner.ideal_target()
             }
 
+            fn preview_hvac_call(&self, env: &hares_types::EnvironmentState) -> bool {
+                self.$inner.preview_hvac_call(env)
+            }
+
+            fn ideal_capacity_has_delivery(
+                &self,
+                env: &hares_types::EnvironmentState,
+                target_c: f64,
+                solved_capacity_w: f64,
+            ) -> bool {
+                self.$inner
+                    .ideal_capacity_has_delivery(env, target_c, solved_capacity_w)
+            }
+
+            fn refresh_ideal_capacity_staging(&mut self, env: &hares_types::EnvironmentState) {
+                self.$inner.refresh_ideal_capacity_staging(env)
+            }
+
             fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
                 self.$inner.resolved_parameters()
             }

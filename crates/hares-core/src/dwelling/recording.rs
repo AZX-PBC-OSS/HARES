@@ -107,10 +107,10 @@ fn envelope_column_terms() -> Vec<EnvelopeTerm> {
         }),
         ("HVAC Heating Delivered (W)", |g| g.hvac_heating_w),
         ("HVAC Cooling Delivered (W)", |g| g.hvac_cooling_w.abs()),
-        // Complete zone air heat-balance residual (E+ Output:Diagnostics
-        // analogue): C_zone·ΔT/dt − Σ(all gain terms). Small in a correct
-        // model; O(kW) values mean a mis-wired or mislabeled gain — the
-        // I-02 defect class made visible in every output file.
+        // Zone air heat-balance residual from the active discrete operator.
+        // Airflow-isolated zones close to machine precision; production zones
+        // can retain the documented port-discretization and surface-injection
+        // reporting terms.
         ("Zone Air Heat Balance Residual (W)", |g| {
             g.zone_air_balance_residual_w
         }),
@@ -151,6 +151,36 @@ fn envelope_column_terms() -> Vec<EnvelopeTerm> {
             "Natural Ventilation Iterations (count)",
             (|g: &EnvelopeComponentGains| g.natural_ventilation_iterations)
                 as fn(&EnvelopeComponentGains) -> f64,
+        ),
+        (
+            "Natural Ventilation Scheduled Open Fraction",
+            (|g: &EnvelopeComponentGains| g.natural_ventilation_scheduled_open_fraction)
+                as fn(&EnvelopeComponentGains) -> f64,
+        ),
+        (
+            "Natural Ventilation Effective Open Fraction",
+            (|g: &EnvelopeComponentGains| g.natural_ventilation_open_fraction_eff)
+                as fn(&EnvelopeComponentGains) -> f64,
+        ),
+        (
+            "Natural Ventilation HVAC Interlocked (bool)",
+            (|g: &EnvelopeComponentGains| {
+                if g.natural_ventilation_hvac_interlocked {
+                    1.0
+                } else {
+                    0.0
+                }
+            }) as fn(&EnvelopeComponentGains) -> f64,
+        ),
+        (
+            "Natural Ventilation HVAC Delivery Call (bool)",
+            (|g: &EnvelopeComponentGains| {
+                if g.natural_ventilation_hvac_delivery_call {
+                    1.0
+                } else {
+                    0.0
+                }
+            }) as fn(&EnvelopeComponentGains) -> f64,
         ),
     ]);
     terms

@@ -2345,10 +2345,11 @@ fn assert_natural_ventilation_mirrors_solver(dwelling: &Dwelling) {
         .expect("the solver assembled a natural-ventilation config");
     assert_eq!(read_back.terrain, config.terrain);
     assert_eq!(read_back.open_fraction, config.open_fraction);
-    assert_eq!(read_back.t_base_c, config.t_base_c);
+    assert_eq!(read_back.close_on_hvac, config.close_on_hvac);
+    assert_eq!(read_back.t_base_c, config.policy.t_base_c());
     assert_eq!(
         read_back.max_outdoor_humidity_ratio,
-        config.max_outdoor_humidity_ratio
+        config.policy.max_outdoor_humidity_ratio()
     );
     assert_eq!(read_back.max_ach, config.max_ach);
     assert_eq!(
@@ -2382,12 +2383,17 @@ fn resolved_model_reports_single_storey_natural_ventilation() {
         .as_ref()
         .expect("the base dwelling declares operable windows");
     assert_eq!(
+        nv.mode,
+        hares_input::NaturalVentilationMode::AutomaticComfort
+    );
+    assert!(nv.close_on_hvac, "the assembled default closes on HVAC");
+    assert_eq!(
         nv.terrain,
         hares_physics::infiltration::TerrainClass::Suburban
     );
     assert_eq!(nv.open_fraction, 0.20);
-    assert_eq!(nv.t_base_c, 22.778);
-    assert_eq!(nv.max_outdoor_humidity_ratio, 0.0115);
+    assert_eq!(nv.t_base_c, Some(22.778));
+    assert_eq!(nv.max_outdoor_humidity_ratio, Some(0.0115));
     assert_eq!(nv.max_ach, 20.0);
     assert_eq!(nv.openings.len(), 4, "one aperture per operable window");
 
@@ -2600,6 +2606,58 @@ fn resolved_model_reports_no_natural_ventilation_without_operable_windows() {
     );
 }
 
+/// An active natural-ventilation mode on a dwelling with no operable window
+/// area fails closed at assembly, while an explicit `no_vent` override still
+/// reports a distinct entry (so `NoVent` is distinguishable from `None`).
+#[test]
+fn natural_ventilation_override_without_operable_windows() {
+    let xml = std::fs::read_to_string(fixture("base.xml")).expect("base.xml reads");
+    let closed = xml.replace(
+        "<FractionOperable>0.67</FractionOperable>",
+        "<FractionOperable>0.0</FractionOperable>",
+    );
+    let (_dir, hpxml_path) = write_hpxml(&closed);
+
+    let mut active = config(&hpxml_path);
+    active.settings.overrides = Some(serde_json::json!({
+        "natural_ventilation": {"mode": "forced_open"}
+    }));
+    let Err(err) = Dwelling::from_config(active) else {
+        panic!("an active mode without operable window area must fail closed");
+    };
+    assert!(
+        err.to_string().contains("operable window area"),
+        "the error names the missing area: {err}"
+    );
+
+    let mut no_vent = config(&hpxml_path);
+    no_vent.settings.overrides = Some(serde_json::json!({
+        "natural_ventilation": {"mode": "no_vent"}
+    }));
+    let mut dwelling = Dwelling::from_config(no_vent).expect("the no_vent override builds");
+    let nv = dwelling
+        .resolved_model()
+        .natural_ventilation
+        .as_ref()
+        .expect("no_vent reports a distinct entry");
+    assert_eq!(nv.mode, hares_input::NaturalVentilationMode::NoVent);
+    assert!(
+        nv.openings.is_empty(),
+        "the windowless dwelling has no apertures"
+    );
+    dwelling
+        .step()
+        .expect("the aperture-free no_vent dwelling steps");
+    assert_eq!(
+        dwelling
+            .thermal_solver()
+            .component_gains()
+            .natural_vent_m3_s,
+        0.0,
+        "the empty AFN model remains disabled at runtime"
+    );
+}
+
 /// A four-facade dwelling whose exterior walls declare their azimuths reports
 /// the exact gross-area side ratios the pressure coefficient reads.
 #[test]
@@ -2636,6 +2694,94 @@ fn resolved_model_reports_gross_wall_side_ratios() {
             opening.side_ratio
         );
     }
+}
+
+/// A synthetic TOML dwelling reports `WindowHeightSource::Configured`
+/// (`"configured"`) for windows that set `height_m` explicitly, and
+/// `WindowHeightSource::Default` (`"default"`) for windows that omit it,
+/// rather than mislabeling synthetic heights as overhang-derived.
+#[test]
+fn synthetic_window_height_provenance_distinguishes_configured_from_default() {
+    let toml = r#"
+building_id = 1
+
+[simulation]
+start_time = "2023-07-01T00:00:00Z"
+duration = 3600
+time_res = 3600
+
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 100.0
+zone_volume_m3 = 250.0
+
+[materials]
+wall_r_value_m2_k_w = 2.5
+
+[hvac]
+equipment_name = "IdealHVAC"
+fuel = "electricity"
+heating_capacity_kbtu_h = 30.0
+
+[setpoints]
+heating_c = 20.0
+cooling_c = 25.0
+
+[infiltration]
+ach = 0.3
+
+[[windows]]
+id = "win-configured"
+area_m2 = 3.0
+azimuth_deg = 180.0
+u_factor_w_m2_k = 2.0
+shgc = 0.4
+fraction_operable = 0.67
+attached_to_wall_id = "wall-south"
+height_m = 1.0
+
+[[windows]]
+id = "win-default"
+area_m2 = 3.0
+azimuth_deg = 0.0
+u_factor_w_m2_k = 2.0
+shgc = 0.4
+fraction_operable = 0.67
+attached_to_wall_id = "wall-north"
+
+[weather]
+outdoor_temp_c = 15.0
+"#;
+    let dir = tempfile::tempdir().expect("tempdir creates");
+    let toml_path = dir.path().join("synthetic_windows.toml");
+    std::fs::write(&toml_path, toml).expect("synthetic TOML writes");
+    let dwelling = Dwelling::from_toml_config(&toml_path).expect("synthetic dwelling builds");
+    assert_natural_ventilation_mirrors_solver(&dwelling);
+
+    let nv = dwelling
+        .resolved_model()
+        .natural_ventilation
+        .as_ref()
+        .expect("synthetic dwelling declares operable windows");
+    assert_eq!(nv.openings.len(), 2);
+
+    let south = nv
+        .openings
+        .iter()
+        .find(|o| (o.azimuth_deg - 180.0).abs() < 1e-9)
+        .expect("south configured opening present");
+    assert!((south.height_m - 1.0).abs() < 1e-12);
+    assert_eq!(south.height_source, WindowHeightSource::Configured);
+    assert_eq!(south.height_source.label(), "configured");
+
+    let north = nv
+        .openings
+        .iter()
+        .find(|o| o.azimuth_deg.abs() < 1e-9)
+        .expect("north default opening present");
+    assert!((north.height_m - 1.2192).abs() < 1e-12);
+    assert_eq!(north.height_source, WindowHeightSource::Default);
+    assert_eq!(north.height_source.label(), "default");
 }
 
 // ---------------------------------------------------------------------------
