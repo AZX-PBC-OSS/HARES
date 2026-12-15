@@ -100,6 +100,14 @@ class TestMetrics:
         assert peak.rolling_15min_kw > 0, "Peak power must be positive for a heating case"
         assert len(peak.per_end_use) > 0
 
+        # The reported end-use peak is the frame's own kW data: a lost or
+        # doubled watts-to-kW conversion fails against the run's column.
+        frame = result.reports[0].table()
+        hvac_heating_kw = frame["HVAC Heating End Use Electric Power (kW)"]
+        assert peak.per_end_use["hvac_heating"] == pytest.approx(
+            float(hvac_heating_kw.max()), rel=1e-12
+        )
+
         grid = metrics.grid_interaction
         assert math.isfinite(grid.peak_import_kw)
         assert math.isfinite(grid.peak_export_kw)

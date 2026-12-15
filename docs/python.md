@@ -862,6 +862,35 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-15: `peak_power_kw.per_end_use` now reports kilowatts. The
+  metrics calculator held each end use's peak instantaneous power in an
+  SI-watt accumulator (the unit its checkpoint section stores) but
+  `finish()` copied that raw watt value into the kW-named field
+  unconverted, a 1000x mismatch against the field's contract, its
+  sibling kW fields (`peak_power_kw.rolling` and
+  `grid_interaction_metrics`), and the frame's
+  `* End Use Electric Power (kW)` source columns. The peak now converts
+  once to kW at the reporting boundary. The accumulator and the
+  checkpoint section stay in watts (`CHECKPOINT_VERSION` stays `32`, and
+  a restored checkpoint finalizes in kW), a `NEG_INFINITY` sentinel from
+  an end use with no finite reading still finalizes as `0.0`, and finite
+  peaks pass through unclamped, so an all-negative PV generation series
+  keeps its signed peak and signed zero stays signed. Every other metric
+  field, the frame and fleet and billing Parquet products, `resolved`,
+  and `health` are bitwise unchanged.
+
+  Eleven metrics-bearing manifests re-capture: `consumer_shape_900s`,
+  `der_pv_battery_900s`, `der_pv_battery_ev_900s`,
+  `economizer_shoulder_season`, `fleet_mixed_offset`,
+  `fleet_same_offset_300s`, `full_year_hourly`,
+  `leap_year_february_900s`, `month_boundary_billing_3600s`,
+  `weather_wrap_900s`, and `full_year_900s_dst`. In each, only the
+  nonzero `peak_power_kw.per_end_use` entries move, each scaling by
+  exactly 1/1000 (112 nonzero entries across the corpus; the 12 zero
+  entries stay put), and only the capture provenance moves with them.
+  `resstock_2025_fleet` (whose `metrics` list is empty) stays
+  byte-for-byte unchanged.
+
 - 2026-12-15: reactive power is split into its base SI unit and the OCHRE
   reporting spelling. `Unit::VoltAmpereReactive` is now the base SI `var`
   with identity `from_si`/`to_si`, and the new
