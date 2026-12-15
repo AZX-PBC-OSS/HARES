@@ -3,7 +3,7 @@
   "features": [],
   "defaults_dir": "python/hares/defaults",
   "defaults_digest": "0c7f6220071c254765a5c7c43451833d289a8a51039fd36232587635fa2f21a8",
-  "git_head": "3bde743fe5a6e06540cd5e0e79688e07488fd45f",
+  "git_head": "706d2e98682b176dc11bf67653f68fe437dc86c8",
   "git_dirty": false,
   "metrics": [
     {
@@ -98,36 +98,36 @@
       "nan_step_count": 0,
       "peak_power_kw.per_end_use": {
         "hvac_cooling": {
-          "bits": "0x4049000000000000",
-          "value": 50.0
+          "bits": "0x3fa999999999999a",
+          "value": 0.05
         },
         "hvac_heating": {
-          "bits": "0x40b666f44b766df0",
-          "value": 5734.954276468125
+          "bits": "0x4016f097da95f19a",
+          "value": 5.734954276468125
         },
         "lighting": {
-          "bits": "0x407982f4685edd46",
-          "value": 408.18466984802615
+          "bits": "0x3fda1fb297ee73fe",
+          "value": 0.40818466984802615
         },
         "other": {
-          "bits": "0x408645992c2ea903",
-          "value": 712.6997913022354
+          "bits": "0x3fe6ce6fcaf04ac4",
+          "value": 0.7126997913022355
         },
         "plug_loads": {
-          "bits": "0x40736de43d043913",
-          "value": 310.868222252365
+          "bits": "0x3fd3e543d3fc21de",
+          "value": 0.310868222252365
         },
         "refrigeration": {
-          "bits": "0x4048d56e78533ee1",
-          "value": 49.66743377747276
+          "bits": "0x3fa96e0287804063",
+          "value": 0.04966743377747276
         },
         "ventilation": {
-          "bits": "0x4033f33333333333",
-          "value": 19.95
+          "bits": "0x3f946dc5d6388659",
+          "value": 0.01995
         },
         "water_heating": {
-          "bits": "0x40822ebe7c468bdd",
-          "value": 581.8430104743417
+          "bits": "0x3fe29e753bac9769",
+          "value": 0.5818430104743416
         }
       },
       "peak_power_kw.rolling.peak_15min_kw": {

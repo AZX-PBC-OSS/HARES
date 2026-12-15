@@ -3,7 +3,7 @@
   "features": [],
   "defaults_dir": "python/hares/defaults",
   "defaults_digest": "0c7f6220071c254765a5c7c43451833d289a8a51039fd36232587635fa2f21a8",
-  "git_head": "3bde743fe5a6e06540cd5e0e79688e07488fd45f",
+  "git_head": "706d2e98682b176dc11bf67653f68fe437dc86c8",
   "git_dirty": false,
   "metrics": [
     {
@@ -98,32 +98,32 @@
       "nan_step_count": 0,
       "peak_power_kw.per_end_use": {
         "ceiling_fan": {
-          "bits": "0x4035283dd29ec1f5",
-          "value": 21.15719334007186
+          "bits": "0x3f95aa3b35e20e4b",
+          "value": 0.02115719334007186
         },
         "hvac_cooling": {
-          "bits": "0x4076b0e6036c7bfd",
-          "value": 363.05615560890857
+          "bits": "0x3fd73c4fe2bce976",
+          "value": 0.3630561556089086
         },
         "hvac_heating": {
-          "bits": "0x405433bbc4965cec",
-          "value": 80.80833544429669
+          "bits": "0x3fb4afdae5fa3a4a",
+          "value": 0.08080833544429669
         },
         "lighting": {
-          "bits": "0x406084409e5ee26f",
-          "value": 132.13288801700716
+          "bits": "0x3fc0e9bb00612967",
+          "value": 0.13213288801700715
         },
         "other": {
-          "bits": "0x40a0ef86d307fa88",
-          "value": 2167.763328790028
+          "bits": "0x400157944cd4f85a",
+          "value": 2.167763328790028
         },
         "plug_loads": {
-          "bits": "0x408d1080349bef67",
-          "value": 930.0626003439364
+          "bits": "0x3fedc312a476b7b5",
+          "value": 0.9300626003439364
         },
         "refrigeration": {
-          "bits": "0x404a03ec16695fcf",
-          "value": 52.03064232011058
+          "bits": "0x3faaa3c2a64f3b32",
+          "value": 0.05203064232011058
         },
         "water_heating": {
           "bits": "0x0000000000000000",
@@ -301,32 +301,32 @@
       "nan_step_count": 0,
       "peak_power_kw.per_end_use": {
         "ceiling_fan": {
-          "bits": "0x4035283dd29ec1f5",
-          "value": 21.15719334007186
+          "bits": "0x3f95aa3b35e20e4b",
+          "value": 0.02115719334007186
         },
         "hvac_cooling": {
-          "bits": "0x407a4d893b093e4d",
-          "value": 420.8460035668439
+          "bits": "0x3fdaef24137e3382",
+          "value": 0.4208460035668439
         },
         "hvac_heating": {
-          "bits": "0x40559c17f3c134f9",
-          "value": 86.43896192424644
+          "bits": "0x3fb620dd2290988c",
+          "value": 0.08643896192424644
         },
         "lighting": {
-          "bits": "0x406084409e5ee26f",
-          "value": 132.13288801700716
+          "bits": "0x3fc0e9bb00612967",
+          "value": 0.13213288801700715
         },
         "other": {
-          "bits": "0x40a0ef86d307fa88",
-          "value": 2167.763328790028
+          "bits": "0x400157944cd4f85a",
+          "value": 2.167763328790028
         },
         "plug_loads": {
-          "bits": "0x408d1080349bef67",
-          "value": 930.0626003439364
+          "bits": "0x3fedc312a476b7b5",
+          "value": 0.9300626003439364
         },
         "refrigeration": {
-          "bits": "0x404a03ec16695fcf",
-          "value": 52.03064232011058
+          "bits": "0x3faaa3c2a64f3b32",
+          "value": 0.05203064232011058
         },
         "water_heating": {
           "bits": "0x0000000000000000",
@@ -504,32 +504,32 @@
       "nan_step_count": 0,
       "peak_power_kw.per_end_use": {
         "ceiling_fan": {
-          "bits": "0x4035283dd29ec1f5",
-          "value": 21.15719334007186
+          "bits": "0x3f95aa3b35e20e4b",
+          "value": 0.02115719334007186
         },
         "hvac_cooling": {
-          "bits": "0x4076c70057f76610",
-          "value": 364.43758389129744
+          "bits": "0x3fd752f2040fc4ac",
+          "value": 0.36443758389129743
         },
         "hvac_heating": {
-          "bits": "0x4053b4d09e87ea56",
-          "value": 78.82523310921655
+          "bits": "0x3fb42de3f64dbcc3",
+          "value": 0.07882523310921656
         },
         "lighting": {
-          "bits": "0x406084409e5ee26f",
-          "value": 132.13288801700716
+          "bits": "0x3fc0e9bb00612967",
+          "value": 0.13213288801700715
         },
         "other": {
-          "bits": "0x40a0ef86d307fa88",
-          "value": 2167.763328790028
+          "bits": "0x400157944cd4f85a",
+          "value": 2.167763328790028
         },
         "plug_loads": {
-          "bits": "0x408d1080349bef67",
-          "value": 930.0626003439364
+          "bits": "0x3fedc312a476b7b5",
+          "value": 0.9300626003439364
         },
         "refrigeration": {
-          "bits": "0x404a03ec16695fcf",
-          "value": 52.03064232011058
+          "bits": "0x3faaa3c2a64f3b32",
+          "value": 0.05203064232011058
         },
         "water_heating": {
           "bits": "0x0000000000000000",

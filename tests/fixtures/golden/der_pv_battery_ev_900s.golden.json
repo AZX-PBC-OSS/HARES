@@ -3,7 +3,7 @@
   "features": [],
   "defaults_dir": "python/hares/defaults",
   "defaults_digest": "0c7f6220071c254765a5c7c43451833d289a8a51039fd36232587635fa2f21a8",
-  "git_head": "3bde743fe5a6e06540cd5e0e79688e07488fd45f",
+  "git_head": "706d2e98682b176dc11bf67653f68fe437dc86c8",
   "git_dirty": false,
   "metrics": [
     {
@@ -98,48 +98,48 @@
       "nan_step_count": 0,
       "peak_power_kw.per_end_use": {
         "battery": {
-          "bits": "0x40a62f0602276961",
-          "value": 2839.5117351833474
+          "bits": "0x4006b751edb9c3f9",
+          "value": 2.8395117351833474
         },
         "ev": {
-          "bits": "0x40c6760000000000",
-          "value": 11500.0
+          "bits": "0x4027000000000000",
+          "value": 11.5
         },
         "hvac_cooling": {
-          "bits": "0x4086e4159ef612ae",
-          "value": 732.5105571007205
+          "bits": "0x3fe770b9fad71d5e",
+          "value": 0.7325105571007204
         },
         "hvac_heating": {
-          "bits": "0x4095ff2fd143fe53",
-          "value": 1407.79669672241
+          "bits": "0x3ff68655d43d6eed",
+          "value": 1.40779669672241
         },
         "lighting": {
-          "bits": "0x407101f845949384",
-          "value": 272.12311323201743
+          "bits": "0x3fd16a770ff44d54",
+          "value": 0.27212311323201743
         },
         "other": {
-          "bits": "0x40a61e0e79023c12",
-          "value": 2831.028266973336
+          "bits": "0x4006a5f225e59dc5",
+          "value": 2.831028266973336
         },
         "plug_loads": {
-          "bits": "0x4069c0002146d3d8",
-          "value": 206.00001586755275
+          "bits": "0x3fca5e3561903517",
+          "value": 0.20600001586755276
         },
         "pv": {
           "bits": "0x0000000000000000",
           "value": 0.0
         },
         "refrigeration": {
-          "bits": "0x405042552c37b9d7",
-          "value": 65.03644853059755
+          "bits": "0x3fb0a63a8b7ca5b9",
+          "value": 0.06503644853059755
         },
         "ventilation": {
-          "bits": "0x4033f33333333333",
-          "value": 19.95
+          "bits": "0x3f946dc5d6388659",
+          "value": 0.01995
         },
         "water_heating": {
-          "bits": "0x4098f4bb5b1f12ab",
-          "value": 1597.1829647879738
+          "bits": "0x3ff98e0fb977e1f7",
+          "value": 1.5971829647879738
         }
       },
       "peak_power_kw.rolling.peak_15min_kw": {

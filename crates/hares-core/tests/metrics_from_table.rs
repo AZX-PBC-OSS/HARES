@@ -6,7 +6,7 @@
 //
 use hares_core::DwellingSettings;
 use hares_input::{DefaultsSource, InputSource, WeatherInput};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -18,7 +18,9 @@ use chrono::Duration;
 use hares_core::{Dwelling, DwellingConfig, RunMetrics};
 use hares_input::Frequency;
 use hares_output::Catalogue;
-use hares_output::columns::RUNTIME_HEATING_SETPOINT_COL;
+use hares_output::columns::{
+    RUNTIME_HEATING_SETPOINT_COL, parse_end_use_electric_power_column_key,
+};
 use hares_output::metrics::{
     HvacCopGuards, MetricsError, Reliability, metrics_from_table, metrics_from_table_with_guards,
 };
@@ -970,4 +972,63 @@ fn metrics_from_table_degrades_reliability_on_null_and_nan_power_cells() {
         baseline.total_energy_kwh.net_energy_kwh.to_bits(),
         "null end-use cell does not alter premise net energy"
     );
+}
+
+/// `peak_power_kw.per_end_use` matches the source frame's own
+/// `* End Use Electric Power (kW)` column maxima, in kW: the reported peak
+/// is the frame's data, so a lost watts-to-kW conversion or a double
+/// conversion fails against the table itself.
+#[test]
+fn metrics_from_table_peak_per_end_use_matches_frame_column_maxima() {
+    let (_result, catalogue, batches) = run_with_memory_report(8);
+    let metrics = metrics_from_table(&batches, &catalogue, Duration::seconds(900), None)
+        .expect("the run's own table scores");
+
+    // The reported keys are exactly the frame's end-use aggregate columns.
+    let mut column_peak_kw = BTreeMap::new();
+    for batch in &batches {
+        for (index, field) in batch.schema().fields().iter().enumerate() {
+            let Some(key) = parse_end_use_electric_power_column_key(field.name()) else {
+                continue;
+            };
+            let column = batch
+                .column(index)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .expect("the end-use aggregate is f64");
+            let max = (0..column.len())
+                .filter(|row| !column.is_null(*row))
+                .map(|row| column.value(row))
+                .filter(|v| v.is_finite())
+                .fold(f64::NEG_INFINITY, f64::max);
+            column_peak_kw
+                .entry(key)
+                .and_modify(|peak: &mut f64| *peak = peak.max(max))
+                .or_insert(max);
+        }
+    }
+    let expected_keys: BTreeSet<&String> = column_peak_kw.keys().collect();
+    assert_eq!(
+        expected_keys,
+        metrics.peak_power_kw.per_end_use.keys().collect(),
+        "the reported end uses are the frame's end-use aggregate columns"
+    );
+
+    for (key, expected_kw) in &column_peak_kw {
+        let expected_kw = if *expected_kw == f64::NEG_INFINITY {
+            0.0
+        } else {
+            *expected_kw
+        };
+        let reported_kw = metrics.peak_power_kw.per_end_use[key];
+        let relative_gap = if expected_kw == 0.0 {
+            (reported_kw - expected_kw).abs()
+        } else {
+            ((reported_kw - expected_kw) / expected_kw).abs()
+        };
+        assert!(
+            relative_gap <= 1e-12,
+            "peak per end use {key}: reported {reported_kw} kW, frame column max {expected_kw} kW"
+        );
+    }
 }

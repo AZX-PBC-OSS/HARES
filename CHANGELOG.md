@@ -13,6 +13,20 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Fixed: `peak_power_kw.per_end_use` reported SI watts instead of
+  kilowatts. The end-use peak accumulator holds watts (the unit its
+  checkpoint section stores), and `finish()` copied it into the kW-named
+  field unconverted, a 1000x mismatch against the field's contract, the
+  sibling `peak_power_kw.rolling` and `grid_interaction_metrics` kW
+  fields, and the frame's `* End Use Electric Power (kW)` columns. The
+  peak now converts once to kW at the reporting boundary. The accumulator
+  and checkpoint stay in watts (`CHECKPOINT_VERSION` stays `32`, restored
+  checkpoints finalize in kW), a `NEG_INFINITY` sentinel still finalizes
+  as `0.0`, and signed negative peaks pass through unclamped. Eleven
+  golden manifests re-capture with only `peak_power_kw.per_end_use`
+  moving (each nonzero entry scaling by exactly 1/1000); see
+  [docs/python.md](docs/python.md) under "Numeric changes".
+
 - Changed: reactive power now distinguishes the base SI `var` from the
   OCHRE reporting `kVAR`. `Unit::VoltAmpereReactive` is the SI `var`
   (identity conversion) and the new `Unit::KilovoltAmpereReactive` is

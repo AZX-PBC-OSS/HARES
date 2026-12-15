@@ -6,7 +6,7 @@ that would fail if the underlying physics or actor logic were broken.
 
 import polars as pl
 import pytest
-from conftest import make_dwelling
+from conftest import as_float, make_dwelling
 
 from hares import ReportSpec, SimulationConfig
 
@@ -20,12 +20,6 @@ def _frame_report(verbosity: int) -> list[ReportSpec]:
 
 # Tests that consume simulate() DataFrame columns read the verbosity memory
 # report's frame: make_dwelling's ``verbosity`` builds it.
-
-
-def _scalar(value: object, what: str) -> float:
-    """Narrow a polars reduction (``PythonLiteral | None``) to a float."""
-    assert isinstance(value, (int, float)), f"{what} must be numeric, got {value!r}"
-    return float(value)
 
 
 def _build_flat_tariff(rate: float = 0.15):
@@ -166,7 +160,7 @@ class TestArchetypeTariffIntegration:
             df = dw.simulate().reports[0].table()
             col = _ev_power_col(df, "Tesla Model Y LR AWD")
             # Sum of positive values = total charging energy
-            return _scalar(df[col].filter(df[col] > 0).sum(), "total EV charging energy")
+            return as_float(df[col].filter(df[col] > 0).sum(), "total EV charging energy")
 
         commuter_kwh = total_ev_kwh(EvArchetypeId.daily_commuter_l2())
         wfh_kwh = total_ev_kwh(EvArchetypeId.wfh_occasional())
@@ -235,7 +229,7 @@ class TestArchetypeTariffIntegration:
             )
             df = dw.simulate().reports[0].table()
             col = _ev_power_col(df, "Nissan Leaf S 30kWh")
-            return _scalar(df[col].max(), "max EV power")
+            return as_float(df[col].max(), "max EV power")
 
         l1_max = max_ev_power(EvArchetypeId.daily_commuter_l1())
         l2_max = max_ev_power(EvArchetypeId.daily_commuter_l2())
@@ -300,7 +294,7 @@ class TestChargingLoadProfile:
         )
         df = dw.simulate().reports[0].table()
         col = _ev_power_col(df, "Tesla Model Y LR AWD")
-        max_power = _scalar(df[col].max(), "max EV power")
+        max_power = as_float(df[col].max(), "max EV power")
 
         # Tesla Model Y LR has max_l2_power_kw = 11.5
         assert max_power <= 11.5 + 0.1, (
@@ -405,7 +399,7 @@ class TestChargingLoadProfile:
         charging = df.filter(pl.col(col) > 0.1)
 
         assert charging.height > 0, "the L1 commuter must charge within three days"
-        max_power = _scalar(charging[col].max(), "max L1 EV power")
+        max_power = as_float(charging[col].max(), "max L1 EV power")
         assert max_power == pytest.approx(expected_kw, rel=1e-9), (
             f"L1 EV power {max_power:.4f} kW must equal the {expected_kw} kW ceiling"
         )
@@ -447,7 +441,7 @@ class TestHpxmlDeclaredEv:
         df = dw.simulate().reports[0].table()
 
         col = _ev_power_col(df, "EV")
-        charge_kwh = _scalar(df[col].filter(df[col] > 0).sum(), "total charging energy")
+        charge_kwh = as_float(df[col].filter(df[col] > 0).sum(), "total charging energy")
         assert charge_kwh > 10.0, (
             f"HPXML-declared default-strategy EV must charge over 3 days "
             f"(got {charge_kwh:.1f} kWh); a flat column means no driver actor "
@@ -491,7 +485,7 @@ class TestHpxmlDeclaredEv:
         df = dw.simulate().reports[0].table()
 
         col = _ev_power_col(df, "EV")
-        peak_kw = _scalar(df[col].max(), "peak EV power")
+        peak_kw = as_float(df[col].max(), "peak EV power")
         assert peak_kw == pytest.approx(22.0, rel=1e-9), (
             f"the 22 kW HPXML EV must charge at its declared rating "
             f"(peak {peak_kw:.2f} kW); a lower peak means the rating was "
@@ -528,7 +522,7 @@ class TestDefaultStrategyEv:
         df = dw.simulate().reports[0].table()
 
         col = _ev_power_col(df, "EV1")
-        charge_kwh = _scalar(df[col].filter(df[col] > 0).sum(), "total charging energy")
+        charge_kwh = as_float(df[col].filter(df[col] > 0).sum(), "total charging energy")
         assert charge_kwh > 10.0, (
             f"Default-strategy EV must charge over 3 days (got {charge_kwh:.1f} kWh); "
             "a flat column means no driver actor was attached to simulate driving"
@@ -551,7 +545,7 @@ class TestDefaultStrategyEv:
         df = dw.simulate().reports[0].table()
 
         col = _ev_power_col(df, "EV1")
-        charge_kwh = _scalar(df[col].filter(df[col] > 0).sum(), "total charging energy")
+        charge_kwh = as_float(df[col].filter(df[col] > 0).sum(), "total charging energy")
         assert charge_kwh > 10.0, (
             f"Default-strategy EV must charge over 3 days without a tariff "
             f"(got {charge_kwh:.1f} kWh); a flat column means no driver actor "
@@ -616,7 +610,7 @@ class TestDefaultStrategyEv:
         df = dw.simulate().reports[0].table()
         for name in ("EV1", "EV2"):
             col = _ev_power_col(df, name)
-            charge_kwh = _scalar(df[col].filter(df[col] > 0).sum(), f"{name} charging energy")
+            charge_kwh = as_float(df[col].filter(df[col] > 0).sum(), f"{name} charging energy")
             assert charge_kwh > 10.0, (
                 f"{name} must charge over 3 days (got {charge_kwh:.1f} kWh); "
                 "a flat column means its driver was lost on re-registration"
@@ -665,7 +659,7 @@ class TestDefaultStrategyEv:
         df = dw.simulate().reports[0].table()
         for label in ("EV1", "Tesla Model Y LR AWD"):
             col = _ev_power_col(df, label)
-            charge_kwh = _scalar(df[col].filter(df[col] > 0).sum(), f"{label} charging energy")
+            charge_kwh = as_float(df[col].filter(df[col] > 0).sum(), f"{label} charging energy")
             assert charge_kwh > 10.0, (
                 f"{label} must charge over 3 days (got {charge_kwh:.1f} kWh)"
             )
@@ -936,7 +930,7 @@ class TestDefaultStrategyEv:
                 )
             df = dw.simulate().reports[0].table()
             col = _ev_power_col(df, "Tesla Model Y LR AWD")
-            return _scalar(df[col].filter(df[col] > 0).sum(), "total charging energy")
+            return as_float(df[col].filter(df[col] > 0).sum(), "total charging energy")
 
         control = charging_kwh(readd=False)
         readded = charging_kwh(readd=True)

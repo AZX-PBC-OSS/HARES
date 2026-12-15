@@ -111,7 +111,7 @@ pub struct TotalEnergyKwh {
     pub gross_consumption_kwh: f64,
     /// Gross PV generation — abs of negative PV power values (kWh).
     pub gross_pv_generation_kwh: f64,
-    /// Energy by end-use key.
+    /// Energy by end-use key (kWh).
     pub per_end_use: BTreeMap<String, f64>,
     /// Actual simulation duration in hours.
     pub duration_hours: f64,
@@ -132,7 +132,8 @@ pub struct RollingPeakKw {
 /// Peak power metrics.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PeakPowerKw {
-    /// Peak instantaneous power by end-use key.
+    /// Peak instantaneous power by end-use key (kW), converted once from
+    /// the W accumulator the calculator holds.
     pub per_end_use: BTreeMap<String, f64>,
     /// Rolling-window peak demand metrics for grid/total power.
     pub rolling: RollingPeakKw,
@@ -1742,17 +1743,22 @@ impl MetricsCalculator {
             battery = self.plan.battery_kw_slot.is_some(),
             "metric groups computed at finish"
         );
-        // The NEG_INFINITY sentinel an end use holds before its first finite
-        // reading finalizes as 0.0.
-        let peak_by_end_use: BTreeMap<String, f64> = self
+        // Each end use's peak is held in SI watts (the accumulator's and
+        // the checkpoint section's unit) and converts once to kW here, the
+        // reporting boundary the kW-named field contracts to. The
+        // NEG_INFINITY sentinel an end use holds before its first finite
+        // reading finalizes as 0.0; finite peaks pass through unclamped, so
+        // an all-negative series (PV generation) keeps its signed peak and
+        // a signed zero stays signed.
+        let peak_by_end_use_kw: BTreeMap<String, f64> = self
             .end_use_keys
             .iter()
             .cloned()
-            .zip(self.peak_by_end_use_w.iter().map(|peak| {
-                if *peak == f64::NEG_INFINITY {
+            .zip(self.peak_by_end_use_w.iter().map(|peak_w| {
+                if *peak_w == f64::NEG_INFINITY {
                     0.0
                 } else {
-                    *peak
+                    Unit::Kilowatt.from_si(*peak_w)
                 }
             }))
             .collect();
@@ -1965,7 +1971,7 @@ impl MetricsCalculator {
                     duration_hours: actual_duration_h,
                 },
                 peak_power_kw: PeakPowerKw {
-                    per_end_use: peak_by_end_use,
+                    per_end_use: peak_by_end_use_kw,
                     rolling: self.rolling_peak.finish(),
                 },
                 comfort_hours: self.setpoint_metric(self.comfort_step_count),
@@ -2765,9 +2771,97 @@ mod tests {
         ]);
         accumulate(&mut calc, &b1).unwrap();
         accumulate(&mut calc, &b2).unwrap();
+        let accumulator_peak_w = calc.snapshot().accumulators.peak_by_end_use["ev"];
         let metrics = calc.finish().unwrap();
 
-        assert_eq!(metrics.peak_power_kw.per_end_use["ev"], 6200.0);
+        assert_eq!(metrics.peak_power_kw.per_end_use["ev"], 6.2);
+        assert_eq!(
+            accumulator_peak_w,
+            Some(6200.0),
+            "the accumulator and its checkpoint section stay in SI watts"
+        );
+    }
+
+    /// An all-negative end-use series (PV generation reads negative) keeps
+    /// its signed peak: the least negative reading finalizes as a negative
+    /// kW value, never clamped to zero.
+    #[test]
+    fn peak_power_keeps_signed_negative_peaks() {
+        let schema =
+            schema_from_columns(&[TOTAL_ELECTRIC_POWER_KW, "PV End Use Electric Power (kW)"]);
+        let mut calc = calc_for(&schema, 3600, &test_config(None));
+
+        let batch = build_batch(vec![
+            (TOTAL_ELECTRIC_POWER_KW, vec![1.0, 1.0]),
+            ("PV End Use Electric Power (kW)", vec![-3.0, -1.25]),
+        ]);
+        accumulate(&mut calc, &batch).unwrap();
+        let metrics = calc.finish().unwrap();
+
+        assert_eq!(metrics.peak_power_kw.per_end_use["pv"], -1.25);
+    }
+
+    /// An end use whose every reading is zero reports zero kW, not the
+    /// `NEG_INFINITY` sentinel, and conversion preserves the reading's sign.
+    #[test]
+    fn peak_power_preserves_zero_readings_and_their_sign() {
+        let schema = schema_from_columns(&[
+            TOTAL_ELECTRIC_POWER_KW,
+            "HVAC Heating End Use Electric Power (kW)",
+        ]);
+
+        for reading in [0.0, -0.0] {
+            let mut calc = calc_for(&schema, 3600, &test_config(None));
+            let batch = build_batch(vec![
+                (TOTAL_ELECTRIC_POWER_KW, vec![1.0, 1.0]),
+                (
+                    "HVAC Heating End Use Electric Power (kW)",
+                    vec![reading, reading],
+                ),
+            ]);
+            accumulate(&mut calc, &batch).unwrap();
+            let metrics = calc.finish().unwrap();
+
+            let reported = metrics.peak_power_kw.per_end_use["hvac_heating"];
+            assert_eq!(reported, 0.0);
+            assert_eq!(
+                reported.to_bits(),
+                reading.to_bits(),
+                "a {reading:?} reading keeps its sign through W accumulation and kW reporting"
+            );
+        }
+    }
+
+    /// A checkpoint's peak section stores SI watts and a restored run
+    /// finalizes the same peaks in kW: the conversion happens at the
+    /// reporting boundary only, so v32 snapshots resume cleanly.
+    #[test]
+    fn restored_checkpoint_peaks_finalize_as_kilowatts() {
+        let schema =
+            schema_from_columns(&[TOTAL_ELECTRIC_POWER_KW, "EV End Use Electric Power (kW)"]);
+        let config = test_config(None);
+        let mut source = calc_for(&schema, 3600, &config);
+        accumulate(
+            &mut source,
+            &build_batch(vec![
+                (TOTAL_ELECTRIC_POWER_KW, vec![2.0, 1.0]),
+                ("EV End Use Electric Power (kW)", vec![1.6, 0.4]),
+            ]),
+        )
+        .unwrap();
+        let snapshot = source.snapshot();
+        assert_eq!(
+            snapshot.accumulators.peak_by_end_use["ev"],
+            Some(1600.0),
+            "the checkpoint's peak section stores SI watts"
+        );
+
+        let mut resumed = calc_for(&schema, 3600, &config);
+        resumed
+            .apply_snapshot(&snapshot)
+            .expect("the snapshot restores");
+        let metrics = resumed.finish().unwrap();
+        assert_eq!(metrics.peak_power_kw.per_end_use["ev"], 1.6);
     }
 
     #[test]
@@ -4810,7 +4904,7 @@ mod tests {
     // ── Duration coverage and leap-year normalization tests ────────────
 
     #[test]
-    fn leap_year_energy_is_normalized_to_standard_year() {
+    fn leap_year_energy_is_normalized_without_scaling_instantaneous_peaks() {
         // 2024 is a leap year (366 d = 8784 h). With 1 kW constant load,
         // raw accumulated = 8784 kWh; normalized should be 8760 kWh.
         let schema = schema_from_columns(&[
@@ -4845,6 +4939,10 @@ mod tests {
             (hvac - 8_760.0).abs() < 1e-9,
             "per-end-use leap-year energy should be normalized to 8760 kWh, got {}",
             hvac
+        );
+        assert_eq!(
+            metrics.peak_power_kw.per_end_use["hvac_heating"], 1.0,
+            "instantaneous peaks are not annualized with leap-year energy"
         );
     }
 
