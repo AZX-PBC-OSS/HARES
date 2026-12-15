@@ -3,7 +3,7 @@
   "features": [],
   "defaults_dir": "python/hares/defaults",
   "defaults_digest": "0c7f6220071c254765a5c7c43451833d289a8a51039fd36232587635fa2f21a8",
-  "git_head": "ebd097148594af0c7f446364c8e0a57be34d0992",
+  "git_head": "3bde743fe5a6e06540cd5e0e79688e07488fd45f",
   "git_dirty": false,
   "metrics": [],
   "products": {
@@ -156,9 +156,9 @@
         },
         {
           "name": "Total Electric Power (kW)",
-          "digest": "7794e95f7f179aac789da555b2b08859bd81be60b79068fb3eaa2852029f070c",
+          "digest": "252a6e89be951713482962ad0c138720030f0a10b1aa69b0bfe07b3c200fe029",
           "blocks": [
-            "7794e95f7f179aac789da555b2b08859bd81be60b79068fb3eaa2852029f070c"
+            "252a6e89be951713482962ad0c138720030f0a10b1aa69b0bfe07b3c200fe029"
           ]
         },
         {
@@ -170,9 +170,9 @@
         },
         {
           "name": "Total Reactive Power (kVAR)",
-          "digest": "52858735e94d8c6b9040b58fefa3d12cdc7f3340ed58876d570a8eb11af9e04b",
+          "digest": "704b3477855a851c82c1aaa6aa9d73d4e0cb3320ebbfef6e29b4d2316c4cbf85",
           "blocks": [
-            "52858735e94d8c6b9040b58fefa3d12cdc7f3340ed58876d570a8eb11af9e04b"
+            "704b3477855a851c82c1aaa6aa9d73d4e0cb3320ebbfef6e29b4d2316c4cbf85"
           ]
         },
         {
@@ -184,9 +184,9 @@
         },
         {
           "name": "Temperature - Indoor (C)",
-          "digest": "90414a14cf27cb48c77137e278897e54cccee5fa3fe5dfcd586f7557cdc36b65",
+          "digest": "3f9b304908fb5e22fa2277ad3a7d6a0e5a7694d0bc58a11a7aae4f0fa9d839a4",
           "blocks": [
-            "90414a14cf27cb48c77137e278897e54cccee5fa3fe5dfcd586f7557cdc36b65"
+            "3f9b304908fb5e22fa2277ad3a7d6a0e5a7694d0bc58a11a7aae4f0fa9d839a4"
           ]
         },
         {
@@ -198,16 +198,16 @@
         },
         {
           "name": "Room AC Electric Power (kW)",
-          "digest": "42157521864a3190316a74530af2d201b521d8a7100eff4693efadfef5e02218",
+          "digest": "9b9e35a831aa937aa143b63694546a9e74eb919b5791104fa336e6a3609e008d",
           "blocks": [
-            "42157521864a3190316a74530af2d201b521d8a7100eff4693efadfef5e02218"
+            "9b9e35a831aa937aa143b63694546a9e74eb919b5791104fa336e6a3609e008d"
           ]
         },
         {
           "name": "Heat Pump Water Heater Electric Power (kW)",
-          "digest": "3903ba031e1bd9f5d6b60310d8b256a9c7fd0b02b74ed72bbe2adbc1c26a6abf",
+          "digest": "9f84debe3c2ae3845e2b4fb87ebbd605333ce62f57c5c4d6a751391441ad1b58",
           "blocks": [
-            "3903ba031e1bd9f5d6b60310d8b256a9c7fd0b02b74ed72bbe2adbc1c26a6abf"
+            "9f84debe3c2ae3845e2b4fb87ebbd605333ce62f57c5c4d6a751391441ad1b58"
           ]
         },
         {
@@ -282,16 +282,16 @@
         },
         {
           "name": "HVAC Cooling End Use Electric Power (kW)",
-          "digest": "42157521864a3190316a74530af2d201b521d8a7100eff4693efadfef5e02218",
+          "digest": "9b9e35a831aa937aa143b63694546a9e74eb919b5791104fa336e6a3609e008d",
           "blocks": [
-            "42157521864a3190316a74530af2d201b521d8a7100eff4693efadfef5e02218"
+            "9b9e35a831aa937aa143b63694546a9e74eb919b5791104fa336e6a3609e008d"
           ]
         },
         {
           "name": "Water Heating End Use Electric Power (kW)",
-          "digest": "3903ba031e1bd9f5d6b60310d8b256a9c7fd0b02b74ed72bbe2adbc1c26a6abf",
+          "digest": "9f84debe3c2ae3845e2b4fb87ebbd605333ce62f57c5c4d6a751391441ad1b58",
           "blocks": [
-            "3903ba031e1bd9f5d6b60310d8b256a9c7fd0b02b74ed72bbe2adbc1c26a6abf"
+            "9f84debe3c2ae3845e2b4fb87ebbd605333ce62f57c5c4d6a751391441ad1b58"
           ]
         },
         {
@@ -324,9 +324,9 @@
         },
         {
           "name": "Unmet HVAC Load (C)",
-          "digest": "630c179956fdfa79608338c901ca9d9e2b1fc332e11a0cb21b45d15c8f8eeb02",
+          "digest": "07a7f175f295c4a1597c683f5ad43237939207ab13d5a9fa2a35be86b1593a41",
           "blocks": [
-            "630c179956fdfa79608338c901ca9d9e2b1fc332e11a0cb21b45d15c8f8eeb02"
+            "07a7f175f295c4a1597c683f5ad43237939207ab13d5a9fa2a35be86b1593a41"
           ]
         },
         {

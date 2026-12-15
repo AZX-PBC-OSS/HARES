@@ -849,6 +849,14 @@ pub static DENSITY: HpxmlElement = HpxmlElement {
     description: "the <Density> element the parser reads under its parent",
 };
 
+/// the overhang's depth in front of the window
+pub static OVERHANG_DEPTH: HpxmlElement = HpxmlElement {
+    name: "Depth",
+    context: "BuildingDetails/Enclosure/Windows/Window/Overhangs/Depth",
+    unit: None,
+    description: "the overhang's depth in front of the window",
+};
+
 /// the `<DepthBelowGrade>` element the parser reads under its parent
 pub static DEPTH_BELOW_GRADE: HpxmlElement = HpxmlElement {
     name: "DepthBelowGrade",
@@ -3009,7 +3017,7 @@ pub static TRACKING: HpxmlElement = HpxmlElement {
 /// a discriminator element (attic type, foundation type, finish type)
 pub static TYPE: HpxmlElement = HpxmlElement {
     name: "Type",
-    context: "BuildingDetails/Appliances/Dehumidifier/Type | BuildingDetails/Enclosure/Floors/Floor/InteriorFinish/Type | BuildingDetails/Enclosure/FoundationWalls/FoundationWall/InteriorFinish/Type | BuildingDetails/Enclosure/FoundationWalls/FoundationWall/Type | BuildingDetails/Enclosure/extension/PartitionWallMass/InteriorFinish/Type; and 13 more parent paths in the fixture corpus, plus the parser read path BuildingDetails/Systems/ElectricVehicleChargers/ElectricVehicleCharger/Type",
+    context: "BuildingDetails/Appliances/Dehumidifier/Type | BuildingDetails/Enclosure/Floors/Floor/InteriorFinish/Type | BuildingDetails/Enclosure/FoundationWalls/FoundationWall/InteriorFinish/Type | BuildingDetails/Enclosure/FoundationWalls/FoundationWall/Type | BuildingDetails/Enclosure/extension/PartitionWallMass/InteriorFinish/Type; and 13 more parent paths in the fixture corpus, plus the parser read paths BuildingDetails/Systems/ElectricVehicleChargers/ElectricVehicleCharger/Type and BuildingDetails/Enclosure/Windows/Window/ExteriorShading/Type",
     unit: None,
     description: "a discriminator element (attic type, foundation type, finish type)",
 };
@@ -3481,6 +3489,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &DEHUMIDIFIER,
     &DEHUMIDISTAT_SETPOINT,
     &DENSITY,
+    &OVERHANG_DEPTH,
     &DEPTH_BELOW_GRADE,
     &DIFFUSIVITY,
     &DISHWASHER,

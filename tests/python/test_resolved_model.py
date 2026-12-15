@@ -4,15 +4,18 @@ floats and strings, before any step runs."""
 
 import csv
 import io
+import math
 import shutil
 from collections import defaultdict
 from pathlib import Path
+from typing import get_type_hints
 
 import pytest
-from conftest import HARES_DEFAULTS, HPXML, SCHEDULE, WEATHER, make_dwelling
+from conftest import HARES_DEFAULTS, HPXML, ROOT, SCHEDULE, WEATHER, make_dwelling
 
 from hares import Dwelling, DwellingBlueprint, SimulationConfig
 from hares._hares import HaresConfigError
+from hares._hares_types import ResolvedOverhangDict
 
 
 def _csv_row_prefix(boundary_name: str, boundary_type: str) -> str:
@@ -80,6 +83,46 @@ def test_resolved_model_reads_back_the_input_values():
     # The declared HPXML setpoints read back as the input's source.
     assert furnace["heating_setpoint"] is not None
     assert "HPXML" in furnace["heating_setpoint"]
+
+
+def test_resolved_model_reports_each_windows_geometric_overhang():
+    """The resolved window read-back carries each window's effective geometric
+    overhang as a ``ResolvedOverhangDict`` on a shaded window and ``None`` on a
+    window with no ``<Overhangs>``."""
+    cz4a = ROOT / "tests/fixtures/parity/cz4a_ashp_hpwh"
+    shaded = Dwelling.from_hpxml(
+        str(cz4a / "building.xml"),
+        str(cz4a / "schedule.csv"),
+        str(cz4a / "weather.epw"),
+        config=SimulationConfig(
+            start_time="2023-01-15T10:00:00", duration=300, time_res=60
+        ),
+        defaults=str(HARES_DEFAULTS),
+    )
+    model = shaded.resolved_model()
+    assert model["windows"], "the fixture declares windows"
+    overhangs = [w["overhang"] for w in model["windows"] if w["overhang"] is not None]
+    assert len(overhangs) == 6, "the fixture declares six overhung windows"
+    expected_keys = set(get_type_hints(ResolvedOverhangDict))
+    for overhang in overhangs:
+        assert set(overhang) == expected_keys
+        assert all(isinstance(value, float) for value in overhang.values())
+        assert overhang["depth_m"] > 0.0
+        assert overhang["top_offset_m"] >= 0.0
+        assert overhang["height_m"] > 0.0
+        assert 0.0 < overhang["sky_dome_factor"] <= 1.0
+        h_bot = overhang["top_offset_m"] + overhang["height_m"]
+        expected_sky_dome = (overhang["top_offset_m"] + h_bot) / (
+            math.hypot(overhang["depth_m"], overhang["top_offset_m"])
+            + math.hypot(overhang["depth_m"], h_bot)
+        )
+        assert overhang["sky_dome_factor"] == pytest.approx(
+            expected_sky_dome, rel=1e-12
+        )
+
+    unshaded = read_back()
+    assert unshaded["windows"], "the base fixture declares windows"
+    assert all(w["overhang"] is None for w in unshaded["windows"])
 
 
 def test_resolved_model_is_a_dict_of_si_floats_and_strings():
@@ -600,8 +643,6 @@ def test_strict_envelope_lut_rejects_the_base_fixture():
 # ---------------------------------------------------------------------------
 # Resolved natural ventilation
 # ---------------------------------------------------------------------------
-
-ROOT = Path(__file__).resolve().parents[2]
 
 
 def _build_fixture(hpxml: Path, schedule: Path, weather: Path) -> Dwelling:

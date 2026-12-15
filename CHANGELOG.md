@@ -13,6 +13,26 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Added: HPXML `<Overhangs>` window shading. A vertical window whose
+  `<Overhangs>` declares a positive depth and both window distances now
+  receives the exact 2D infinite-width overhang shading on its beam and
+  sky-dome plane-of-array irradiance and on its exterior longwave sky
+  view, with the horizon band, ground reflection and angle-of-incidence
+  and glazing IAM unchanged. The geometry is resolved once at parse: a
+  zero-depth overhang normalizes to no shading without a warning, an
+  overhang with an invalid depth or no window distances degrades to no
+  shading with one structured warning, a skylight or programmatic
+  non-vertical window stays unshaded with a warning, and an active
+  overhang suppresses an
+  `<ExteriorShading>` of
+  `"external overhangs"` or `"awnings"` so the same shade is not removed
+  twice. The resolved model exposes the geometry as `ResolvedWindow.overhang`
+  and `resolved_model()["windows"][i]["overhang"]`. All eleven overhung
+  `frame_golden` manifests are re-captured; the movements are recorded in
+  the numeric log under [docs/python.md](docs/python.md), and the physics
+  is recorded under [docs/PHYSICS_DECISIONS.md](docs/PHYSICS_DECISIONS.md)
+  and [docs/alignment/DIVERGENCES.md](docs/alignment/DIVERGENCES.md) D-045.
+
 - Added: low-load and minimum-runtime guards on seasonal HVAC COP
   metrics. `SimulationConfig` gains `metrics_min_hvac_runtime_fraction`
   (default `0.01`, a fraction of the run's timesteps) and

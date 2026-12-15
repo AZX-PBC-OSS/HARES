@@ -4,7 +4,7 @@ use crate::NodeId;
 use crate::state_space::VentilationFlowModel;
 use hares_physics::infiltration::TerrainClass;
 use hares_physics::natural_ventilation::{DEFAULT_DISCHARGE_COEFFICIENT, OpeningSpec};
-use hares_physics::solar::GlazingCurve;
+use hares_physics::solar::{GlazingCurve, OverhangGeometry};
 use hares_types::ZoneId;
 use thiserror::Error;
 
@@ -375,6 +375,10 @@ pub struct WindowSolarProperties {
     /// Surface azimuth [°] clockwise from north.
     /// Used by autosizing to compute per-surface design-day solar irradiance.
     pub azimuth_deg: f64,
+    /// The effective geometric overhang shading this window, or `None` when it
+    /// is unshaded. The autosizing loops shade their design-day POA with it and
+    /// the resolved read-back reports it.
+    pub overhang: Option<OverhangGeometry>,
 }
 
 /// One window's share of its zone's diffuse short-wave distribution
@@ -567,8 +571,8 @@ impl InteriorLwrZoneConfig {
 
 /// Metadata for one exterior surface used to compute longwave radiation at runtime.
 ///
-/// The sky view factor is derived from `tilt_deg` on each call via [`crate::sky_view_factor`];
-/// it is not cached here so that the struct remains free of init ordering.
+/// The solver prepares the tilt-only sky view factor and the window's
+/// overhang-adjusted sky coefficient from this resolved geometry at construction.
 ///
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ExteriorSurfaceInfo {
@@ -625,6 +629,11 @@ pub struct ExteriorSurfaceInfo {
     /// Computed from boundary input r_film_exterior at build time. 0.0 for opaque surfaces.
     /// Used as denominator in T_eff = T_air + Δq / h_out. ASHRAE HoF 2021 Ch. 15, Table 1.
     pub h_out_w_m2_k: f64,
+    /// The sky-dome diffuse view factor of the surface's geometric overhang, in
+    /// `[0, 1]`; `1.0` for every opaque surface and unshaded window. The window
+    /// exterior LWR correction scales its sky coefficient by this, leaving the
+    /// opaque LWR branches untouched.
+    pub sky_dome_factor: f64,
 }
 
 /// Index mappings derived from the state-space model structure.
@@ -863,6 +872,12 @@ impl ThermalSolverConfig {
                 return Err(format!(
                     "{surface}: rad_res_k_w must be finite and non-negative, got {}",
                     info.rad_res_k_w
+                ));
+            }
+            if !info.sky_dome_factor.is_finite() || !(0.0..=1.0).contains(&info.sky_dome_factor) {
+                return Err(format!(
+                    "{surface}: sky_dome_factor must be finite and in [0, 1], got {}",
+                    info.sky_dome_factor
                 ));
             }
             if info.state_index >= n_states {
@@ -1463,6 +1478,14 @@ pub struct WindowSolarDiag {
     pub absorbed_zone_w: f64,
     /// SHGC used for this window.
     pub shgc: f64,
+    /// The declared geometric beam sunlit fraction (`1.0` when unshaded). It
+    /// reports the surface's geometric overhang factor and does not imply that
+    /// an external solar override applied it.
+    pub f_beam: f64,
+    /// The declared geometric sky-dome factor (`1.0` when unshaded). It reports
+    /// the surface's geometric overhang factor and does not imply that an
+    /// external solar override applied it.
+    pub f_sky_dome: f64,
 }
 
 #[cfg(test)]
@@ -1481,6 +1504,7 @@ mod tests {
             glazing_curve: hares_physics::solar::GlazingCurve::from_u_shgc(1.8, shgc),
             tilt_deg: 90.0,
             azimuth_deg: 180.0,
+            overhang: None,
         }
     }
 
@@ -1679,6 +1703,7 @@ mod tests {
             boundary_category: Some(BoundaryCategory::Wall),
             u_factor_w_m2_k: 0.0,
             h_out_w_m2_k: 33.0,
+            sky_dome_factor: 1.0,
         }
     }
 
@@ -1782,6 +1807,40 @@ mod tests {
             ..ThermalSolverConfig::new(ZoneId(1))
         };
         assert!(config.validate(4, 4).unwrap_err().contains("rad_res_k_w"));
+    }
+
+    /// The window sky correction scales by `sky_dome_factor`, so a value
+    /// outside the physical `[0, 1]` view-factor range is a wiring error the
+    /// solver must reject before a step rather than silently scale the flux.
+    #[test]
+    fn validate_rejects_non_physical_sky_dome_factor() {
+        for bad in [1.5, -0.1, f64::NAN, f64::INFINITY] {
+            let mut surface = valid_exterior_surface(3, 0, 1);
+            surface.sky_dome_factor = bad;
+            let config = ThermalSolverConfig {
+                exterior_surfaces: vec![surface],
+                ..ThermalSolverConfig::new(ZoneId(1))
+            };
+            assert!(
+                config
+                    .validate(4, 4)
+                    .unwrap_err()
+                    .contains("sky_dome_factor"),
+                "sky_dome_factor {bad} must be rejected naming the field"
+            );
+        }
+        for good in [0.0, 0.5, 1.0] {
+            let mut surface = valid_exterior_surface(3, 0, 1);
+            surface.sky_dome_factor = good;
+            let config = ThermalSolverConfig {
+                exterior_surfaces: vec![surface],
+                ..ThermalSolverConfig::new(ZoneId(1))
+            };
+            assert!(
+                config.validate(4, 4).is_ok(),
+                "sky_dome_factor {good} is physical and must validate"
+            );
+        }
     }
 
     #[test]

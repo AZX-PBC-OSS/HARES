@@ -99,6 +99,9 @@ from ._hares_types import (
     ResolvedOpeningDict as ResolvedOpeningDict,
 )
 from ._hares_types import (
+    ResolvedOverhangDict as ResolvedOverhangDict,
+)
+from ._hares_types import (
     SecondaryMotorPf as SecondaryMotorPf,
 )
 from ._hares_types import (
@@ -4301,7 +4304,9 @@ class Dwelling:
         ``heating_setpoint``/``cooling_setpoint`` provenance labels),
         ``boundaries`` (the RC network's effective R, films, C and layers,
         and each boundary's ``lut`` LUT provenance as a ``ResolvedLutDict``
-        or ``None``), ``windows``, ``infiltration``, ``natural_ventilation``
+        or ``None``), ``windows`` (each entry's ``overhang`` as a
+        ``ResolvedOverhangDict`` or ``None``), ``infiltration``,
+        ``natural_ventilation``
         (the resolved AFN configuration and per-aperture geometry/provenance
         as a ``ResolvedNaturalVentilationDict``, or ``None`` when the dwelling
         has no operable windows), ``site``, ``clock`` (the run's

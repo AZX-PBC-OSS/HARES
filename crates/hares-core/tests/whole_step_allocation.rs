@@ -53,7 +53,7 @@
 //!   equipment's SHR write runs in the window's steady state (twenty
 //!   cooling steps, zero each);
 //! - the June gas-water-heater window (the cz5a minisplit with its gas
-//!   water heater, a 72-step warm-in then the asserted window) pins
+//!   water heater, a 354-step warm-in then the asserted window) pins
 //!   the gas water heater's steady state (the burner fires
 //!   every window step, zero each) and the minisplit's first cooling
 //!   step's SHR registration, schema adoption and capacity-cache fill
@@ -224,7 +224,7 @@ fn june_selfconsumption_dwelling() -> Dwelling {
 
 /// The June gas-water-heater window's dwelling: the cz5a minisplit
 /// fixture (the gas water heater, the draft-inducer fan), six days
-/// configured (72 warm-in steps, then 96 asserted).
+/// configured (354 warm-in steps, then 96 asserted).
 fn june_gas_water_heater_dwelling() -> Dwelling {
     window_dwelling(
         "cz5a_minisplit_gas_wh",
@@ -387,13 +387,13 @@ fn the_june_selfconsumption_steps_pin_their_named_event_writes() {
     );
 }
 
-/// The June gas-water-heater window: after the warm-in (72 steps, landing
+/// The June gas-water-heater window: after the warm-in (354 steps, landing
 /// on the first cooling step), the window's 96 steps allocate exactly 7, all
 /// on that first cooling step. The fixture declares
 /// `<DSTObserved>true</DSTObserved>` and the window runs inside the US
-/// window, so the civil clock shifts the schedule an hour and the first
-/// cooling step lands on the shifted schedule (two steps later than before
-/// the water-heater skin-loss fix lowered indoor jacket heat).
+/// window, so the civil clock shifts the schedule an hour. Overhang shading
+/// lowers the window's solar gain, so the mild June cooling load first turns
+/// on 354 steps into the window; the warm-in is re-pinned to that step.
 /// The dense `Telemetry` storage makes that step's SHR registration and
 /// snapshot adoption explicit, with the resolved per-stage curves keeping
 /// the curve-index clamp at zero (so no clamp-source record is written):
@@ -416,7 +416,7 @@ fn the_june_selfconsumption_steps_pin_their_named_event_writes() {
 fn the_june_gas_water_heater_steps_pin_their_named_event_writes() {
     let mut dwelling = june_gas_water_heater_dwelling();
     let mut step_result = StepResult::default();
-    step_n(&mut dwelling, &mut step_result, 72, "warm-in");
+    step_n(&mut dwelling, &mut step_result, 354, "warm-in");
     let clamps_before = dwelling.health().curve_index_clamps;
     let before = thread_allocations().expect("the counting allocator is installed");
     step_n(&mut dwelling, &mut step_result, 1, "first cooling");

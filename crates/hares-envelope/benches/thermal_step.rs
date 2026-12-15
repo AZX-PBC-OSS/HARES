@@ -252,6 +252,7 @@ fn bench_solver(env: &EnvironmentState) -> ThermalSolver {
             boundary_category: Some(BoundaryCategory::Wall),
             u_factor_w_m2_k: 0.0,
             h_out_w_m2_k: 25.0,
+            sky_dome_factor: 1.0,
         });
     }
     // South window: U-factor sky-correction branch.
@@ -270,6 +271,7 @@ fn bench_solver(env: &EnvironmentState) -> ThermalSolver {
         boundary_category: Some(BoundaryCategory::Window),
         u_factor_w_m2_k: 2.5,
         h_out_w_m2_k: 25.0,
+        sky_dome_factor: 1.0,
     });
     // Slab: linearized path (rad_frac == 0).
     surfaces.push(ExteriorSurfaceInfo {
@@ -287,6 +289,7 @@ fn bench_solver(env: &EnvironmentState) -> ThermalSolver {
         boundary_category: Some(BoundaryCategory::Floor),
         u_factor_w_m2_k: 0.0,
         h_out_w_m2_k: 25.0,
+        sky_dome_factor: 1.0,
     });
 
     let wiring = StateSpaceWiring {
@@ -361,6 +364,7 @@ fn window_solver(env: &EnvironmentState) -> ThermalSolver {
                 glazing_curve: GlazingCurve::from_u_shgc(1.8, 0.45),
                 tilt_deg: 90.0,
                 azimuth_deg: azimuths[i],
+                overhang: None,
             },
         );
         window_zone_ids.insert(*id, ZONE);

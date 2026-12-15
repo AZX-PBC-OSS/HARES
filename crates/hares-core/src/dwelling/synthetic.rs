@@ -1387,8 +1387,10 @@ pub(crate) fn build_synthetic_building(
             exterior_shading_summer: 1.0,
             exterior_shading_winter: 1.0,
             attached_to_wall_id: wc.attached_to_wall_id.clone(),
-            // Synthetic windows declare no overhang, so no aperture height.
+            // Synthetic windows declare no overhang, so no aperture height
+            // and no geometric overhang.
             height_m: None,
+            overhang: None,
         })
         .collect();
 

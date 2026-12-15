@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use chrono::{DateTime, Duration};
 
 use hares_core::{Dwelling, DwellingSettings, SimulationConfig};
+use hares_physics::solar::OverhangGeometry;
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -95,6 +96,8 @@ fn window_solar_closes_shgc_through_the_real_builder() {
         // is the only changing surface.
         let props = dwelling.thermal_solver().config().window_properties.clone();
         let mut solar_steps = 0usize;
+        let mut shaded_steps = 0usize;
+        let mut shaded_dome_steps = 0usize;
         for step in 0..6 {
             dwelling.step().expect("the dwelling steps");
             let diag = dwelling
@@ -113,7 +116,23 @@ fn window_solar_closes_shgc_through_the_real_builder() {
                         d.surface_id
                     )
                 });
-                let poa = d.poa_beam_w_m2 + d.poa_diffuse_w_m2;
+                let env = dwelling.latest_env();
+                let irr = env
+                    .weather
+                    .solar_irradiance
+                    .iter()
+                    .find(|irr| irr.surface_id == d.surface_id)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{label} step {step}: surface {} has published irradiance",
+                            d.surface_id
+                        )
+                    });
+                // Compute the oracle from the environment's shaded POA, not
+                // from the diagnostic's own POA fields. A second overhang
+                // multiplication in the solver must break this closure.
+                let poa = irr.direct_w_m2 * d.iam_beam
+                    + (irr.diffuse_w_m2 + irr.reflected_w_m2) * d.iam_diffuse;
                 let transmitted = d.transmitted_beam_w + d.transmitted_diffuse_w;
                 let shgc_gain = win.area_m2 * d.shgc * poa;
                 assert!(
@@ -147,14 +166,53 @@ fn window_solar_closes_shgc_through_the_real_builder() {
                     d.absorbed_zone_w,
                     expected_absorbed,
                 );
+                let expected_f_beam = win.overhang.map_or(1.0, |overhang| {
+                    overhang.beam_sunlit_fraction(
+                        env.weather.solar_altitude_deg,
+                        win.azimuth_deg,
+                        env.weather.solar_azimuth_deg,
+                    )
+                });
+                assert_eq!(
+                    d.f_beam.to_bits(),
+                    expected_f_beam.to_bits(),
+                    "{label} step {step} surface {}: the diagnostic reports the declared beam factor",
+                    d.surface_id
+                );
+                assert_eq!(
+                    d.f_sky_dome.to_bits(),
+                    win.overhang
+                        .map_or(1.0, OverhangGeometry::sky_dome_factor)
+                        .to_bits(),
+                    "{label} step {step} surface {}: the diagnostic reports the declared sky-dome factor",
+                    d.surface_id
+                );
                 if poa > 0.0 {
                     solar_steps += 1;
+                }
+                // The fixture carries geometric overhangs, so the closure is
+                // exercised under shading, not only unshaded: a double-scaled
+                // overhang factor would break the identity above.
+                if d.f_beam < 1.0 {
+                    shaded_steps += 1;
+                }
+                if d.f_sky_dome < 1.0 {
+                    shaded_dome_steps += 1;
                 }
             }
         }
         assert!(
             solar_steps > 0,
             "{label}: the run must reach nonzero window irradiance, or the closure is vacuous"
+        );
+        assert!(
+            shaded_steps > 0,
+            "{label}: the run must shade a window through its overhang, or the \
+             double-scaling check is vacuous"
+        );
+        assert!(
+            shaded_dome_steps > 0,
+            "{label}: the diagnostic must report a shrunk sky dome for an overhung window"
         );
     }
 }

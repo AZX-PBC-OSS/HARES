@@ -281,6 +281,7 @@ fn run_to_steady_state(
             boundary_category: Some(BoundaryCategory::Wall),
             u_factor_w_m2_k: 0.0,
             h_out_w_m2_k: 1.0 / R_FILM_EXTERIOR_M2_K_W,
+            sky_dome_factor: 1.0,
         }],
         ..ThermalSolverConfig::new(ZoneId(1))
     };
@@ -435,6 +436,7 @@ fn skin_solve_is_timestep_independent_across_dt() {
                 boundary_category: Some(BoundaryCategory::Wall),
                 u_factor_w_m2_k: 0.0,
                 h_out_w_m2_k: 1.0 / R_FILM_EXTERIOR_M2_K_W,
+                sky_dome_factor: 1.0,
             }],
             ..ThermalSolverConfig::new(ZoneId(1))
         };
@@ -698,6 +700,7 @@ fn fallback_r_exterior_wall_steady_state_matches_exact_skin_balance() {
             boundary_category: Some(BoundaryCategory::Wall),
             u_factor_w_m2_k: 0.0,
             h_out_w_m2_k: 1.0 / R_FILM_EXTERIOR_M2_K_W,
+            sky_dome_factor: 1.0,
         }],
         ..ThermalSolverConfig::new(ZoneId(1))
     };

@@ -5258,6 +5258,7 @@ mod tests {
                     boundary_category: None,
                     u_factor_w_m2_k: 0.0,
                     h_out_w_m2_k: 0.0,
+                    sky_dome_factor: 1.0,
                 }],
                 interior_lwr_zones: vec![],
                 infiltration: vec![],
@@ -5430,6 +5431,7 @@ mod tests {
                     boundary_category: None,
                     u_factor_w_m2_k: 0.0,
                     h_out_w_m2_k: 0.0,
+                    sky_dome_factor: 1.0,
                 }],
                 interior_lwr_zones: vec![],
                 infiltration: vec![],
@@ -5614,6 +5616,7 @@ mod tests {
                     boundary_category: None,
                     u_factor_w_m2_k: 0.0,
                     h_out_w_m2_k: 0.0,
+                    sky_dome_factor: 1.0,
                 }],
                 interior_lwr_zones: vec![],
                 infiltration: vec![],
@@ -5986,6 +5989,7 @@ mod tests {
                     boundary_category: None,
                     u_factor_w_m2_k: 0.0,
                     h_out_w_m2_k: 0.0,
+                    sky_dome_factor: 1.0,
                 }],
                 interior_lwr_zones: vec![],
                 infiltration: vec![],
@@ -6279,6 +6283,7 @@ mod tests {
                     boundary_category: None,
                     u_factor_w_m2_k: 0.0,
                     h_out_w_m2_k: 0.0,
+                    sky_dome_factor: 1.0,
                 }]
             } else {
                 vec![]
@@ -6387,6 +6392,7 @@ mod tests {
             glazing_curve: hares_physics::solar::GlazingCurve::from_u_shgc(1.8, 0.4),
             tilt_deg: 90.0,
             azimuth_deg: 180.0,
+            overhang: None,
         };
 
         // 500 W/m² direct irradiance, no diffuse or reflected.
@@ -6569,6 +6575,7 @@ mod tests {
             glazing_curve: hares_physics::solar::GlazingCurve::from_u_shgc(1.8, 0.3),
             tilt_deg: 90.0,
             azimuth_deg: 180.0,
+            overhang: None,
         };
         let env = EnvironmentState {
             ambient_other_space_c: hares_types::AmbientOtherSpaceTemps::default(),
@@ -6747,6 +6754,7 @@ mod tests {
                 glazing_curve: GlazingCurve::from_u_shgc(u, shgc),
                 tilt_deg: 90.0,
                 azimuth_deg: 180.0,
+                overhang: None,
             };
             let cfg = ThermalSolverConfig {
                 soil_diffusivity_m2_per_day:
@@ -6859,6 +6867,7 @@ mod tests {
                     boundary_category: None,
                     u_factor_w_m2_k: 0.0,
                     h_out_w_m2_k: 0.0,
+                    sky_dome_factor: 1.0,
                 }];
                 let wiring = StateSpaceWiring {
                     zone_state_indices: HashMap::from([(ZoneId(1), 0)]),
@@ -7602,6 +7611,7 @@ mod tests {
             glazing_curve: hares_physics::solar::GlazingCurve::from_u_shgc(1.8, summer_shgc),
             tilt_deg: 90.0,
             azimuth_deg: 180.0,
+            overhang: None,
         };
 
         let make_env = |year_month: (i32, u32)| -> EnvironmentState {
@@ -9946,6 +9956,7 @@ mod tests {
             glazing_curve: hares_physics::solar::GlazingCurve::from_u_shgc(1.8, shgc),
             tilt_deg: 90.0,
             azimuth_deg: 180.0,
+            overhang: None,
         }
     }
 
@@ -10449,6 +10460,7 @@ mod tests {
                     boundary_category: Some(BoundaryCategory::Wall),
                     u_factor_w_m2_k: 0.0,
                     h_out_w_m2_k: 0.0,
+                    sky_dome_factor: 1.0,
                 }],
                 ..ThermalSolverConfig::new(ZoneId(1))
             };
@@ -11037,6 +11049,7 @@ mod tests {
             glazing_curve: hares_physics::solar::GlazingCurve::from_u_shgc(1.8, 0.4),
             tilt_deg: 90.0,
             azimuth_deg: 180.0,
+            overhang: None,
         };
 
         let r_film = 0.04;
@@ -11062,6 +11075,7 @@ mod tests {
                     boundary_category: Some(BoundaryCategory::Wall),
                     u_factor_w_m2_k: 0.0,
                     h_out_w_m2_k: 25.0,
+                    sky_dome_factor: 1.0,
                 },
                 ExteriorSurfaceInfo {
                     surface_id: 20,
@@ -11078,6 +11092,7 @@ mod tests {
                     boundary_category: Some(BoundaryCategory::Window),
                     u_factor_w_m2_k: 2.5,
                     h_out_w_m2_k: 25.0,
+                    sky_dome_factor: 1.0,
                 },
                 ExteriorSurfaceInfo {
                     surface_id: 30,
@@ -11094,6 +11109,7 @@ mod tests {
                     boundary_category: Some(BoundaryCategory::Floor),
                     u_factor_w_m2_k: 0.0,
                     h_out_w_m2_k: 25.0,
+                    sky_dome_factor: 1.0,
                 },
             ],
             boundary_diagnostics,

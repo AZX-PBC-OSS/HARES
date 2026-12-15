@@ -2273,3 +2273,138 @@ the references' differing scopes.
   daylight-saving rules share one forcing table), and the end-to-end
   `Dwelling` shift tests in
   `crates/hares-core/tests/timezone_weather_regressions.rs`.
+
+## D-045: HPXML window overhangs shade the plane-of-array irradiance and the window sky view; OCHRE models no overhangs
+
+- **Quantity:** the beam and sky-dome shortwave irradiance a
+  vertical window receives, and its exterior longwave sky view, when its
+  HPXML `<Overhangs>` declares a depth and window-top offset: whether the
+  simulation applies the geometric shading of an overhead eave or porch
+  roof, or treats every window as an unshaded plane.
+- **Reference behavior:** vendored OCHRE has no overhang model. Its
+  envelope reads the window's plane-of-array beam and diffuse irradiance
+  and its sky view factor from the surface geometry alone, so a window
+  with a 2 ft eave or a 10 ft porch roof receives exactly the irradiance
+  of a flush facade, and its exterior longwave exchange sees the full
+  vertical-wall sky view.
+- **HARES behavior:** HPXML `<Overhangs>` on a vertical window resolves
+  to an `OverhangGeometry` and shades the window end to end. The beam
+  sunlit fraction is the exact 2D infinite-width ASHRAE HoF Ch. 15
+  profile-angle projection and the sky-dome factor is the rationalized
+  Hottel crossed-strings ratio
+  `(h_top + h_bot) / (hypot(D, h_top) + hypot(D, h_bot))`, with the
+  horizon band at `1.0` and the ground reflection and angle-of-incidence
+  and glazing IAM unchanged. The shading is composed in the single
+  hoisted `PerezStepSky` / `PrecomputedOrientation` pass that
+  `EnvironmentManager` and the standalone autosizing entry point share,
+  and the window-only exterior longwave sky coefficient scales by the
+  same sky-dome factor while the opaque terms stay untouched. The
+  geometry is parsed once with fail-closed distance checks, zero-depth
+  overhangs normalize to no shading with no warning. Overhangs with
+  invalid depths or no window distances, and skylights, degrade to no
+  shading with one structured warning, and an active overhang suppresses an
+  `<ExteriorShading>` of `"external overhangs"` or `"awnings"` to avoid
+  removing the same shade twice.
+- **Justification:** class (a). OpenStudio-HPXML writes `<Overhangs>`
+  into the homes it produces and its translator passes them to the
+  OpenStudio SDK, and EnergyPlus shades the window shortwave and longwave
+  paths geometrically (`SolarShading.cc`, `WindowManager.cc`), so the
+  deeper upstream references treat the declaration as binding. OCHRE's
+  omission is consistent with its controls-first, lightweight envelope
+  design goal. The exact 2D infinite-width model is chosen over the
+  OpenStudio `addOverhang(D, h_top)` heuristic because the HPXML contract
+  declares no window width: the exact model matches a real 10 m
+  continuous roof eave to `0.0%` to `0.2%` annually, while
+  `addOverhang`'s `W + 2 h_top` lateral extensions fabricate an 18 ft
+  eave on a first-floor window with a 9 ft head, collapse to zero
+  extension at a flush head (`+12.2%` annual, `+32.6%` summer), and turn
+  10 ft porch roofs into narrow strips (`+19.7%` to `+39.1%`, with a
+  `+93%` sky-dome bias on one window).
+- **Measured impact:** the shading removes summer beam and dome solar, so
+  each metrics-bearing overhung golden home's window transmitted solar
+  falls, its cooling load falls or stays zero, and its heating load rises
+  as the zone loses passive solar. All eleven overhung manifests are re-captured;
+  `der_pv_battery_900s` (no `<Overhangs>`) stays bitwise identical to
+  `4f50ea18d` (SHA-256
+  `1f2bc82d6de82a20a439c68c188219b32fcdee8aef84bb0c88726bea761ac4bf`).
+  Representative movements against `4f50ea18d`: `consumer_shape_900s`
+  window solar `3162.75` to `2594.27 kWh` (`-18.0%`), cooling `3822.55` to
+  `3497.48 kWh` (`-8.5%`), heating `1529.00` to `1611.42 kWh` (`+5.4%`),
+  gross consumption `12350.77` to `12234.21 kWh`; `full_year_hourly` window
+  solar `1492.07` to `1347.02 kWh` (`-9.7%`), cooling `548.93` to `492.93
+  kWh` (`-10.2%`), heating `7921.04` to `8003.63 kWh` (`+1.0%`); the DST
+  full-year window solar `1493.27` to `1345.83 kWh` (`-9.9%`) with cooling
+  `405.39` to `352.44 kWh` (`-13.1%`) and heating `9948.01` to `10049.83
+  kWh` (`+1.0%`); `fleet_mixed_offset`'s three homes
+  each lose `6%` to `9%` of window solar and gain `0.7%` to `2.8%` of
+  heating; `resstock_2025_fleet` (metrics empty) moves only its fleet
+  `aggregate` digest. The OCHRE comparison suites move with the
+  divergence and stay inside their bands (all 13 parity fixtures pass on
+  `4f50ea18d`; the detailed before/after table below was measured against
+  baseline commit `81157bc82` with `cargo nextest run -p hares-core
+  -F observe --test parity --test freefloat_oracle --test
+  conditioned_oracle` and `tests/python/test_ochre_parity.py`'s HARES
+  simulation helpers, where the OCHRE side of every pair is the vendor's
+  own and unmoved):
+
+  - Rust `tests/parity` (12 complete fixtures, 48 checks): the HVAC and
+    total-site relative deviations move by at most `0.052` and `0.046`
+    percentage points on eleven fixtures and by `7.07` and `0.45` points
+    on `resstock_bldg0112631_24h` (HVAC `11.479` to `4.413 %`, total site
+    `2.607` to `2.155 %`), the conditioned zone-temperature MAE moves by
+    at most `0.005 C`, and the peak HVAC power is unchanged on every
+    fixture. Representative pairs:
+    `cz2a_gas_furnace_ac_res_wh` HVAC `3.642` to `3.693 %`,
+    `cz5a_minisplit_gas_wh` HVAC `4.453` to `4.501 %`,
+    `cz6b_resistance_res_wh` HVAC `21.969` to `22.011 %` and total site
+    `20.801` to `20.840 %`, and `resstock_bldg0112631_24h` zone MAE
+    `0.287` to `0.283 C`.
+  - Python `test_ochre_parity.py`: the 1 h window is bit-identical (every
+    compared column unchanged, the one-hour cooling of `0.025 kWh`
+    included); over 24 h the shading raises HVAC heating `23.5991` to
+    `23.9817 kWh` (`+1.6 %`) and total `45.9565` to `46.3392 kWh`
+    (`+0.8 %`) while cooling and every non-HVAC end use are unchanged.
+  - Free-float oracle (3 scenarios): HARES window-solar means fall from
+    `190.29` to `160.62 W` (spring 72 h, deviation `+0.3 %` to
+    `+15.8 %`), `206.45` to `183.63 W` (summer 48 h, `+1.0 %` to
+    `+12.0 %`), and `145.94` to `142.16 W` (winter 48 h, `+0.8 %` to
+    `+3.3 %`); the indoor MAE moves by at most `0.16 C` (summer `1.496`
+    to `1.401 C`), the attic MAE by at most `0.001 C`, and the opaque
+    solar-plus-LWR means by at most `2.3 W`. The three solar-override
+    runs keep the external POA override authoritative (their window
+    shortwave is unchanged) while the window-only exterior longwave still
+    shades, so the unshaded baseline now shades and the
+    baseline-to-override indoor MAE gaps widen (spring `+0.580` to
+    `+0.741 C`, summer `+0.317` to `+0.423 C`, winter `+0.175` to
+    `+0.186 C`).
+  - Conditioned oracle (3 scenarios, ideal and dynamic): the heating and
+    cooling load means move as the shading removes passive solar: ideal
+    spring heating `1084.82` to `1123.18 W`, ideal summer cooling `349.48`
+    to `328.30 W`, ideal winter heating `2080.11` to `2082.74 W`, dynamic
+    spring heating `1057.69` to `1095.72 W`, dynamic summer cooling
+    `335.4` to `316.4 W`, and dynamic winter heating `2018.77` to
+    `2021.26 W`; the indoor MAE moves by at most `0.02 C` and
+    the attic MAE by at most `0.012 C`.
+
+  The OCHRE 48 h thermal trace moves with the divergence and its
+  records are re-measured: window-solar mean ratio `0.9885` to `0.7393`,
+  worst sampled step error `9.2%` to `39.1%`, HARES 48 h heating `21.5018`
+  to `22.5923 kWh`, the worst-6 h zone divergence `2.1993` to `2.1805 C`,
+  the 48 h mean `0.4161` to `0.4107 C`, and the overnight worst zone
+  divergence `1.0007` to `1.0323 C` and the overnight mean `0.4127` to
+  `0.4124 C` (the OCHRE side is the vendor's own and unmoved).
+- **Pinning tests:** `crates/hares-physics/src/solar.rs` (the exact
+  `f_beam` and Hottel `R_dome` analytical oracles and the shaded
+  Perez/isotropic composition),
+  `crates/hares-input/src/hpxml/building.rs` (the reconciled `<Overhangs>`
+  parse matrix, the fail-closed distance errors, and the
+  `<ExteriorShading>` deduplication),
+  `crates/hares-core/tests/surface_irradiance.rs` (orientation
+  deduplication and non-aliasing, the standalone and on-the-fly shaded
+  POA bit-identity, and the solar-override bypass),
+  `crates/hares-envelope` (window-only longwave scaling, the `SHGC - tau`
+  closure, and both cooling design-day autosizing loops),
+  `crates/hares-core/tests/resolved_model.rs` and
+  `tests/python/test_resolved_model.py` (the overhang read-back),
+  `frame_golden compare-all` (default and `-F dst`), and the OCHRE
+  `tests/parity`, free-float and conditioned oracle suites.

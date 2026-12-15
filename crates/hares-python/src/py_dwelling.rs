@@ -3414,6 +3414,20 @@ fn resolved_model_to_py(py: Python<'_>, model: &hares_core::ResolvedModel) -> Py
         entry.set_item("area_m2", window.area_m2)?;
         entry.set_item("u_w_m2k", window.u_w_m2k)?;
         entry.set_item("shgc", window.shgc)?;
+        entry.set_item(
+            "overhang",
+            match window.overhang {
+                Some(overhang) => {
+                    let block = PyDict::new(py);
+                    block.set_item("depth_m", overhang.depth_m)?;
+                    block.set_item("top_offset_m", overhang.top_offset_m)?;
+                    block.set_item("height_m", overhang.height_m)?;
+                    block.set_item("sky_dome_factor", overhang.sky_dome_factor)?;
+                    block.into_any()
+                }
+                None => py.None().into_bound(py),
+            },
+        )?;
         windows.append(entry)?;
     }
     dict.set_item("windows", windows)?;

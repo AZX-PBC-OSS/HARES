@@ -24,9 +24,10 @@ use hares_core::{
     FORCE_PER_STEP_FORCING, FORCING_COMPUTATIONS, SimulationConfig,
 };
 use hares_physics::solar::{
-    OMNI_AZIMUTH_SAMPLES, SkyIrradiance, SunPosition, SurfaceOrientation,
-    omni_directional_irradiance, perez_tilted_irradiance,
+    OMNI_AZIMUTH_SAMPLES, OverhangGeometry, SkyIrradiance, SunPosition, SurfaceOrientation,
+    omni_directional_irradiance, perez_tilted_irradiance_with_overhang,
 };
+use hares_types::SurfaceIrradiance;
 
 /// The `FORCING_COMPUTATIONS` counter is process-global, and its assertion
 /// assumes no sibling construction or drop runs between the two samples (the
@@ -94,13 +95,55 @@ fn cz4a_settings(start_time: DateTime<chrono::FixedOffset>, days: i64) -> Dwelli
 }
 
 fn cz4a_config(start_time: DateTime<chrono::FixedOffset>, days: i64) -> hares_core::DwellingConfig {
+    cz4a_config_with_hpxml(cz4a().join("building.xml"), start_time, days)
+}
+
+/// The cz4a run over a caller-supplied HPXML path: the overhang comparison
+/// writes transformed fixtures to temporary paths and runs each.
+fn cz4a_config_with_hpxml(
+    hpxml: PathBuf,
+    start_time: DateTime<chrono::FixedOffset>,
+    days: i64,
+) -> hares_core::DwellingConfig {
     hares_core::DwellingConfig {
-        hpxml: hares_input::InputSource::Path(cz4a().join("building.xml")),
+        hpxml: hares_input::InputSource::Path(hpxml),
         schedule: Some(hares_input::InputSource::Path(cz4a().join("schedule.csv"))),
         weather: hares_input::WeatherInput::Path(cz4a().join("weather.epw")),
         defaults: hares_input::DefaultsSource::directory(repo_root().join("python/hares/defaults")),
         settings: cz4a_settings(start_time, days),
     }
+}
+
+/// The sum of one f64 frame column over every recorded row.
+fn column_sum(frame: &RecordBatch, name: &str) -> f64 {
+    let column = frame
+        .column_by_name(name)
+        .unwrap_or_else(|| panic!("the frame carries '{name}'"));
+    column
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap_or_else(|| panic!("'{name}' is an f64 column"))
+        .values()
+        .iter()
+        .sum()
+}
+
+/// Remove every `<Overhangs>` block from an HPXML document: the unshaded twin
+/// whose window aperture heights fall back to the 4 ft default the overhang
+/// distances already carry.
+fn strip_overhangs(xml: &str) -> String {
+    const OPEN: &str = "<Overhangs>";
+    const CLOSE: &str = "</Overhangs>";
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(start) = rest.find(OPEN) {
+        out.push_str(&rest[..start]);
+        let after = &rest[start..];
+        let end = after.find(CLOSE).expect("an <Overhangs> block is closed") + CLOSE.len();
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn cz4a_pv_config(
@@ -128,6 +171,14 @@ fn run_frame(config: &hares_core::DwellingConfig) -> RecordBatch {
         .collect();
     let schema = batches.first().expect("the run recorded rows").schema();
     concat_batches(&schema, &batches).expect("batches of one run share a schema")
+}
+
+/// Runs one config at verbosity 6, the tier that publishes the window
+/// transmitted-solar and HVAC delivered columns the overhang comparison reads.
+fn run_frame_at_full_verbosity(config: &hares_core::DwellingConfig) -> RecordBatch {
+    let mut config = config.clone();
+    config.settings.sim_config.reports[0].selection = hares_input::Selection::Verbosity(6);
+    run_frame(&config)
 }
 
 /// Runs one config twice, once over the shared forcing table and once with
@@ -193,8 +244,8 @@ fn assert_frames_bitwise_equal(expected: &RecordBatch, actual: &RecordBatch, con
 /// Asserts the published per-surface irradiance equals the legacy per-surface
 /// Perez calls bit for bit: one entry per registered surface, in the manager's
 /// own order, each carrying the surface's id and the exact bits the public
-/// `perez_tilted_irradiance` / `omni_directional_irradiance` produce from the
-/// step's own weather and solar position.
+/// `perez_tilted_irradiance_with_overhang` / `omni_directional_irradiance`
+/// produce from the step's own weather and solar position.
 fn assert_published_irradiance_matches_legacy_surface_calls(dwelling: &Dwelling, context: &str) {
     let state = dwelling.latest_env();
     let manager = &dwelling.environment;
@@ -237,7 +288,7 @@ fn assert_published_irradiance_matches_legacy_surface_calls(dwelling: &Dwelling,
                 elevation_m,
             )
         } else {
-            perez_tilted_irradiance(
+            perez_tilted_irradiance_with_overhang(
                 surface.surface_id,
                 sky,
                 sun,
@@ -247,6 +298,7 @@ fn assert_published_irradiance_matches_legacy_surface_calls(dwelling: &Dwelling,
                 },
                 weather.ground_albedo,
                 elevation_m,
+                surface.overhang,
             )
         };
         assert_eq!(
@@ -429,6 +481,7 @@ fn published_irradiance_is_exact_and_ordered_against_legacy_surface_calls() {
             tilt_deg: 30.0,
             area_m2: 1.0,
             omni_directional: true,
+            overhang: None,
         })
         .expect("the omnidirectional surface registers");
     dwelling
@@ -439,6 +492,7 @@ fn published_irradiance_is_exact_and_ordered_against_legacy_surface_calls() {
             tilt_deg: 30.0,
             area_m2: 1.0,
             omni_directional: false,
+            overhang: None,
         })
         .expect("the single-azimuth surface sharing exact tilt/azimuth bits registers");
     dwelling
@@ -449,6 +503,7 @@ fn published_irradiance_is_exact_and_ordered_against_legacy_surface_calls() {
             tilt_deg: 30.0,
             area_m2: 1.0,
             omni_directional: false,
+            overhang: None,
         })
         .expect("the north single-azimuth surface sharing normalized key bits registers");
     for step in 0..4 {
@@ -504,6 +559,7 @@ fn published_irradiance_is_exact_and_ordered_against_legacy_surface_calls() {
             tilt_deg: 60.0,
             area_m2: 1.0,
             omni_directional: false,
+            overhang: None,
         })
         .expect("the reoriented surface registers");
     for step in 0..2 {
@@ -513,4 +569,244 @@ fn published_irradiance_is_exact_and_ordered_against_legacy_surface_calls() {
             &format!("reoriented step {step}"),
         );
     }
+}
+
+/// Geometric overhangs join the projection plan's orientation key: an unshaded
+/// surface and a shaded window sharing `(tilt, azimuth)` evaluate distinctly,
+/// two windows with distinct overhang dimensions evaluate distinctly, and two
+/// windows with identical `(tilt, azimuth, overhang)` evaluate to the same
+/// bits, each still the standalone `perez_tilted_irradiance_with_overhang`
+/// result.
+#[test]
+fn overhang_shading_projects_distinctly_and_deduplicates() {
+    let _counter_exclusive = COUNTER_EXCLUSIVITY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut dwelling = Dwelling::from_config(cz4a_config(start_at("2023-06-21T12:00:00-07:00"), 1))
+        .expect("the dwelling builds");
+    let deep = OverhangGeometry::new(1.5, 0.5, 2.0).expect("valid overhang");
+    let shallow = OverhangGeometry::new(0.6, 0.2, 2.0).expect("valid overhang");
+    for (surface_id, overhang) in [
+        (920_001, None),
+        (920_002, Some(deep)),
+        (920_003, Some(shallow)),
+        (920_004, Some(deep)),
+    ] {
+        dwelling
+            .environment
+            .register_pv_surface(SurfaceGeometry {
+                surface_id,
+                azimuth_deg: 180.0,
+                tilt_deg: 90.0,
+                area_m2: 1.0,
+                omni_directional: false,
+                overhang,
+            })
+            .expect("the overhang surface registers");
+    }
+
+    let mut saw_daylight = false;
+    for step in 0..4 {
+        dwelling.step().expect("the dwelling steps");
+        let published = &dwelling.latest_env().weather.solar_irradiance;
+        let get = |id: u32| {
+            published
+                .iter()
+                .find(|irr| irr.surface_id == id)
+                .unwrap_or_else(|| panic!("step {step}: surface {id} published"))
+        };
+        let unshaded = get(920_001);
+        let shaded = get(920_002);
+        let shallow_shaded = get(920_003);
+        let shaded_twin = get(920_004);
+
+        if unshaded.diffuse_w_m2 > 0.0 {
+            saw_daylight = true;
+            assert_ne!(
+                unshaded.diffuse_w_m2.to_bits(),
+                shaded.diffuse_w_m2.to_bits(),
+                "step {step}: an unshaded surface and a shaded window sharing \
+                 (tilt, azimuth) must not alias"
+            );
+            assert_ne!(
+                shaded.diffuse_w_m2.to_bits(),
+                shallow_shaded.diffuse_w_m2.to_bits(),
+                "step {step}: two overhangs with distinct dimensions must not alias"
+            );
+        }
+        assert_eq!(
+            shaded.direct_w_m2.to_bits(),
+            shaded_twin.direct_w_m2.to_bits(),
+            "step {step}: identical (tilt, azimuth, overhang) share the beam evaluation"
+        );
+        assert_eq!(
+            shaded.diffuse_w_m2.to_bits(),
+            shaded_twin.diffuse_w_m2.to_bits(),
+            "step {step}: identical (tilt, azimuth, overhang) share the diffuse evaluation"
+        );
+        assert_published_irradiance_matches_legacy_surface_calls(
+            &dwelling,
+            &format!("overhang step {step}"),
+        );
+    }
+    assert!(
+        saw_daylight,
+        "the run must reach a daylight step, or the distinctness assertions are vacuous"
+    );
+}
+
+/// An external `solar_override` is authoritative: it replaces the computed
+/// plane-of-array irradiance for every surface, so a shaded window publishes
+/// the override's value rather than any geometric overhang attenuation.
+#[test]
+fn a_solar_override_bypasses_geometric_overhang_shading() {
+    let _counter_exclusive = COUNTER_EXCLUSIVITY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut dwelling = Dwelling::from_config(cz4a_config(start_at("2023-06-21T12:00:00-07:00"), 1))
+        .expect("the dwelling builds");
+    let surfaces = dwelling.environment.surface_geometry().to_vec();
+    assert!(
+        surfaces.iter().any(|surface| surface.overhang.is_some()),
+        "the fixture must carry a shaded window, or the bypass is vacuous"
+    );
+    let row: Vec<SurfaceIrradiance> = surfaces
+        .iter()
+        .map(|surface| SurfaceIrradiance {
+            surface_id: surface.surface_id,
+            direct_w_m2: 111.0,
+            diffuse_w_m2: 222.0,
+            reflected_w_m2: 333.0,
+            angle_of_incidence_rad: 0.25,
+        })
+        .collect();
+    dwelling
+        .environment
+        .set_solar_override(vec![row; 2])
+        .expect("the override carrying every surface is accepted");
+
+    for step in 0..2 {
+        dwelling.step().expect("the dwelling steps");
+        for irr in &dwelling.latest_env().weather.solar_irradiance {
+            assert_eq!(
+                irr.direct_w_m2.to_bits(),
+                111.0_f64.to_bits(),
+                "step {step} surface {}: the override's beam must publish unchanged",
+                irr.surface_id
+            );
+            assert_eq!(
+                irr.diffuse_w_m2.to_bits(),
+                222.0_f64.to_bits(),
+                "step {step} surface {}: the override's diffuse must publish unchanged",
+                irr.surface_id
+            );
+        }
+    }
+}
+
+/// End to end, an overhang lowers summer window transmitted solar and cooling
+/// load against a stripped-overhang twin, the winter effect is physically
+/// consistent, and a zero-depth twin (the OS-HPXML "no overhang" encoding)
+/// is bit-identical to the stripped twin because both resolve to no overhang.
+#[test]
+fn overhang_shading_lowers_summer_solar_and_cooling_and_zero_depth_matches_stripped() {
+    let _counter_exclusive = COUNTER_EXCLUSIVITY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let base = std::fs::read_to_string(cz4a().join("building.xml")).expect("building.xml reads");
+    // Normalize the two overhang pairs whose decimal distances (6.22 and
+    // 10.22 ft) do not subtract to an exact 4 ft in binary: the parsed AFN
+    // height must equal the 4 ft default the stripped twin falls back to, or a
+    // 1 ULP height difference would make the twins differ in ventilation
+    // rather than in overhang. The remaining pairs already give exactly 4 ft.
+    let overhung_xml = base.replace("6.22", "6.0").replace("10.22", "10.0");
+    let stripped = strip_overhangs(&overhung_xml);
+    let zero_depth = overhung_xml.replace("<Depth>2.0</Depth>", "<Depth>0.0</Depth>");
+    assert_ne!(
+        stripped, overhung_xml,
+        "the stripped twin drops the overhang blocks"
+    );
+    assert_eq!(
+        overhung_xml.matches("<Depth>2.0</Depth>").count(),
+        zero_depth.matches("<Depth>0.0</Depth>").count(),
+        "every overhang depth is zeroed in the zero-depth twin"
+    );
+
+    let dir = tempfile::tempdir().expect("the temp dir exists");
+    let overhung_path = dir.path().join("overhung.xml");
+    let stripped_path = dir.path().join("stripped.xml");
+    let zero_depth_path = dir.path().join("zero_depth.xml");
+    std::fs::write(&overhung_path, &overhung_xml).expect("the overhung fixture writes");
+    std::fs::write(&stripped_path, &stripped).expect("the stripped twin writes");
+    std::fs::write(&zero_depth_path, &zero_depth).expect("the zero-depth twin writes");
+
+    let mut summer_overhung_solar = 0.0;
+    let mut summer_stripped_solar = 0.0;
+    let mut summer_overhung_cooling = 0.0;
+    let mut summer_stripped_cooling = 0.0;
+    for (season, start) in [
+        ("summer", "2023-07-15T00:00:00-06:00"),
+        ("winter", "2023-01-15T00:00:00-07:00"),
+    ] {
+        let overhung = run_frame_at_full_verbosity(&cz4a_config_with_hpxml(
+            overhung_path.clone(),
+            start_at(start),
+            3,
+        ));
+        let stripped_frame = run_frame_at_full_verbosity(&cz4a_config_with_hpxml(
+            stripped_path.clone(),
+            start_at(start),
+            3,
+        ));
+        let zero_frame = run_frame_at_full_verbosity(&cz4a_config_with_hpxml(
+            zero_depth_path.clone(),
+            start_at(start),
+            3,
+        ));
+        assert_frames_bitwise_equal(
+            &stripped_frame,
+            &zero_frame,
+            &format!("{season}: the zero-depth twin vs the stripped twin"),
+        );
+
+        let overhung_solar = column_sum(&overhung, "Window Transmitted Solar Gain (W)");
+        let stripped_solar = column_sum(&stripped_frame, "Window Transmitted Solar Gain (W)");
+        if season == "summer" {
+            summer_overhung_solar = overhung_solar;
+            summer_stripped_solar = stripped_solar;
+            summer_overhung_cooling = column_sum(&overhung, "HVAC Cooling Delivered (W)");
+            summer_stripped_cooling = column_sum(&stripped_frame, "HVAC Cooling Delivered (W)");
+        } else {
+            assert!(
+                overhung_solar <= stripped_solar,
+                "winter: an overhang cannot add transmitted solar, overhung {overhung_solar} \
+                 W vs stripped {stripped_solar} W"
+            );
+            let overhung_heating = column_sum(&overhung, "HVAC Heating Delivered (W)");
+            let stripped_heating = column_sum(&stripped_frame, "HVAC Heating Delivered (W)");
+            assert!(
+                overhung_heating >= stripped_heating - 1.0,
+                "winter: an overhang cannot reduce the heating load, overhung \
+                 {overhung_heating} W vs stripped {stripped_heating} W"
+            );
+        }
+    }
+    assert!(
+        summer_stripped_solar > 0.0,
+        "the summer run must transmit window solar, or the comparison is vacuous"
+    );
+    assert!(
+        summer_stripped_cooling > 0.0,
+        "the summer run must call for cooling, or the comparison is vacuous"
+    );
+    assert!(
+        summer_overhung_solar < summer_stripped_solar,
+        "summer: the overhang lowers transmitted solar, overhung {summer_overhung_solar} W \
+         vs stripped {summer_stripped_solar} W"
+    );
+    assert!(
+        summer_overhung_cooling < summer_stripped_cooling,
+        "summer: the overhang lowers cooling delivered, overhung {summer_overhung_cooling} W \
+         vs stripped {summer_stripped_cooling} W"
+    );
 }
