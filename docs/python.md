@@ -954,14 +954,25 @@ Maturin builds against the Python in the active virtualenv. Verify with
   pre-step-temperature error and the double-counted folded forced
   conductance. This is a reporting-only change: every manifest's zone
   temperatures, HVAC energy, electric/gas energy, and billing are bitwise
-  identical. The eleven metrics-bearing manifests are re-captured:
-  `consumer_shape_900s`, `der_pv_battery_900s`, `der_pv_battery_ev_900s`,
-  `economizer_shoulder_season`, `fleet_mixed_offset`,
-  `fleet_same_offset_300s`, `full_year_900s_dst`, `full_year_hourly`,
-  `leap_year_february_900s`, `month_boundary_billing_3600s`, and
-  `weather_wrap_900s`. `resstock_2025_fleet` carries `metrics = []` and
-  stays bitwise identical, and the `diagnostics_cz4a.csv` pin is unchanged
-  (its columns carry no airflow gain).
+  identical under this change alone. On the five non-interlock manifests
+  only `infiltration_kwh` and `ventilation_kwh` move: `der_pv_battery_900s`
+  (infiltration -1.032 to -1.027 kWh, ventilation -14.149 to -13.360 kWh),
+  `fleet_mixed_offset` (home 0 infiltration -459.399 to -459.385 kWh; home 1
+  infiltration -22.046 to -22.028 kWh, ventilation -3.632 to -3.621 kWh;
+  home 2 infiltration -60.868 to -60.743 kWh), `leap_year_february_900s`
+  (infiltration -4.132 to -4.130 kWh, ventilation -44.030 to -44.019 kWh),
+  `month_boundary_billing_3600s` (infiltration -27.369 to -27.366 kWh,
+  ventilation -201.952 to -201.949 kWh), and `weather_wrap_900s`
+  (infiltration -10.486 to -10.484 kWh, ventilation -71.581 to -71.587 kWh).
+  Together with the interlock entry below, all eleven metrics-bearing
+  manifests re-capture (`consumer_shape_900s`, `der_pv_battery_900s`,
+  `der_pv_battery_ev_900s`, `economizer_shoulder_season`,
+  `fleet_mixed_offset`, `fleet_same_offset_300s`, `full_year_900s_dst`,
+  `full_year_hourly`, `leap_year_february_900s`,
+  `month_boundary_billing_3600s`, and `weather_wrap_900s`),
+  `resstock_2025_fleet` carries `metrics = []`, and the
+  `diagnostics_cz4a.csv` pin is unchanged (its columns carry no airflow
+  gain).
 
 - 2026-12-15: operable windows now close while an indoor space-conditioning
   unit is calling or will deliver (the default `close_on_hvac = true`
@@ -974,8 +985,16 @@ Maturin builds against the Python in the active virtualenv. Verify with
   overlap and are re-captured: `consumer_shape_900s`,
   `der_pv_battery_ev_900s`, `economizer_shoulder_season`,
   `fleet_same_offset_300s`, `full_year_900s_dst`, `full_year_hourly`, and
-  `resstock_2025_fleet`. The other five manifests are bitwise identical:
-  `der_pv_battery_900s`, `fleet_mixed_offset`, `leap_year_february_900s`,
+  `resstock_2025_fleet`. On `consumer_shape_900s` closing windows during
+  cooling raises `envelope_loads_kwh.hvac_cooling_kwh` 3497.48 to 4336.91 kWh
+  and gross consumption 12234.21 to 12504.30 kWh while cutting
+  `unmet_load_hours` 135.5 to 77.75 h and raising `comfort_hours` 8624.5 to
+  8682.25 h; on `full_year_hourly` `hvac_cooling_kwh` moves 492.93 to
+  549.62 kWh and gross consumption 9180.28 to 9199.74 kWh; on
+  `full_year_900s_dst` `hvac_cooling_kwh` moves 352.44 to 372.56 kWh and
+  gross consumption 11215.03 to 11219.81 kWh. The other five manifests stay
+  bitwise identical under the interlock alone: `der_pv_battery_900s`,
+  `fleet_mixed_offset`, `leap_year_february_900s`,
   `month_boundary_billing_3600s`, and `weather_wrap_900s`. The actual-port
   dehumidifier failsafe is scoped to standalone dehumidifiers, so heat-pump
   water heaters sharing the dehumidification thermal category do not close
