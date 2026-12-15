@@ -727,14 +727,16 @@ than resuming the previous segment's equipment checkpoint.
 
 ### Version 1 boundaries
 
-Version 1 fails closed, at declaration or registration, on surfaces without
-a blueprint allocation path: fluid and custom-domain ports, coordinated site
-export/PV allowances, island-forming sources, integrated DC PV, autosizing
-and ZIP models. `Fleet` and `SteppableFleet` are excluded because they are
-constructed from serializable configuration without Python-object channels.
-`Dwelling`, `DwellingBlueprint`, `SimulationPlan` and `VecDwellingGymEnv`
-(both the native batch paths and the pure-Python fallback) are fully
-supported.
+Version 1 fails closed on surfaces without a blueprint allocation path:
+fluid and custom-domain ports fail at declaration or registration,
+island-forming sources, integrated DC PV, autosizing and ZIP models remain
+unsupported via their fail-closed defaults, and coordinated site export/PV
+allowances are enforced during the step invariant pass when a dwelling's
+site export limit is exceeded. `Fleet` and `SteppableFleet` are excluded
+because they are constructed from serializable configuration without
+Python-object channels. `Dwelling`, `DwellingBlueprint`, `SimulationPlan`
+and `VecDwellingGymEnv` (both the native batch paths and the pure-Python
+fallback) are fully supported.
 
 ### RL batch isolation
 

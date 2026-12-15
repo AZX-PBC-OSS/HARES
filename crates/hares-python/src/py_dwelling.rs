@@ -1088,6 +1088,12 @@ pub struct PyDwelling {
     /// scoped slot that consumes only the error it recorded itself and
     /// restores this one, so it never consumes or misattributes the latch.
     pub(crate) equipment_errors: crate::py_bridge::PyErrorSlot,
+    /// The engine's contextual message from the most recent failed `step()`
+    /// call (cleared at the start of `step()`, on `reset_with_seed`, and on a
+    /// successful `load_state`). Read by the pure-Python batch fallback so
+    /// failed-row `info["error_msg"]` matches the native batch paths even when
+    /// `step()` re-raises a custom equipment's original Python exception.
+    last_step_error_msg: Mutex<Option<String>>,
 }
 
 #[pymethods]
@@ -1211,6 +1217,7 @@ impl PyDwelling {
             gas_tariff: None,
             callback_cause: Arc::new(std::sync::Mutex::new(None)),
             equipment_errors: Arc::new(std::sync::Mutex::new(None)),
+            last_step_error_msg: Mutex::new(None),
         })
     }
 
@@ -1428,6 +1435,7 @@ impl PyDwelling {
 
     pub fn step(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let _guard = PanicHookGuard::new();
+        self.set_last_step_error_msg(None);
         #[cfg(debug_assertions)]
         #[cfg(feature = "profiling")]
         {
@@ -1437,9 +1445,10 @@ impl PyDwelling {
             );
         }
         if !self.initialized {
-            return Err(PyRuntimeError::new_err(
-                "PyDwelling.step() called before initialize(). Call dwelling.initialize() first.",
-            ));
+            let msg =
+                "PyDwelling.step() called before initialize(). Call dwelling.initialize() first.";
+            self.set_last_step_error_msg(Some(msg.to_string()));
+            return Err(PyRuntimeError::new_err(msg));
         }
         // The loop scratch is taken out for the step and returned after
         // it, so the GIL-free section touches no Python state. The step
@@ -1459,8 +1468,10 @@ impl PyDwelling {
         match stepped {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
+                let msg = e.to_string();
+                self.set_last_step_error_msg(Some(msg.clone()));
                 if self.poisoned.load(Ordering::Acquire) {
-                    return Err(FatalDwellingError::new_err(e.to_string()));
+                    return Err(FatalDwellingError::new_err(msg));
                 }
                 return Err(self.map_run_error(e));
             }
@@ -1468,10 +1479,12 @@ impl PyDwelling {
                 if self.dwelling.is_poisoned() {
                     self.mark_poisoned();
                 }
-                return Err(PyRuntimeError::new_err(format!(
+                let msg = format!(
                     "HARES internal panic: {}",
                     panic_hook::panic_payload_to_string(payload)
-                )));
+                );
+                self.set_last_step_error_msg(Some(msg.clone()));
+                return Err(PyRuntimeError::new_err(msg));
             }
         }
 
@@ -1687,6 +1700,18 @@ impl PyDwelling {
     #[getter]
     pub fn dwelling_fatal(&self) -> bool {
         self.poisoned.load(Ordering::Acquire)
+    }
+
+    /// Internal helper: the engine's contextual message from the most recent
+    /// failed `step()` call, read by `VecDwellingGymEnv`'s pure-Python batch
+    /// fallback so failed-row `info["error_msg"]` matches the native batch
+    /// paths.
+    #[getter]
+    pub fn _last_step_error_msg(&self) -> Option<String> {
+        self.last_step_error_msg
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     pub fn equipment_descriptors(&self) -> PyResult<Vec<PyEquipmentDescriptor>> {
@@ -2382,6 +2407,7 @@ impl PyDwelling {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         crate::py_bridge::clear_py_error(&self.equipment_errors);
+        self.set_last_step_error_msg(None);
 
         self.initialize()
     }
@@ -2477,6 +2503,7 @@ impl PyDwelling {
         match self.scope_equipment_error(|| dwelling.load_checkpoint(checkpoint)) {
             (Ok(()), _) => {
                 crate::py_bridge::clear_py_error(&self.equipment_errors);
+                self.set_last_step_error_msg(None);
                 Ok(())
             }
             (Err(_), Some(original)) => Err(original),
@@ -3022,6 +3049,7 @@ impl PyDwelling {
             gas_tariff: None,
             callback_cause: Arc::new(std::sync::Mutex::new(None)),
             equipment_errors,
+            last_step_error_msg: Mutex::new(None),
         }
     }
 
@@ -3654,6 +3682,13 @@ fn resolved_model_to_py(py: Python<'_>, model: &hares_core::ResolvedModel) -> Py
 }
 
 impl PyDwelling {
+    fn set_last_step_error_msg(&self, msg: Option<String>) {
+        *self
+            .last_step_error_msg
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = msg;
+    }
+
     /// Maps a run's error to a Python exception, re-raising the exact
     /// Python exception a custom-equipment hook raised when one did: the
     /// adapter recorded the original `PyErr` (type, args and full

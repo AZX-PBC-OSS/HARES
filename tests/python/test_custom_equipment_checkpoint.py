@@ -930,6 +930,56 @@ def test_assembled_checkpoint_resume_matches_uninterrupted_run():
         assert continuous_frame[column].to_list() == resumed_frame[column].to_list(), column
 
 
+def test_deeply_nested_namespace_checkpoints_and_rolls_back():
+    """Checkpoint save, load, and rollback succeed on deeply nested built-in
+    containers without exhausting the native thread stack."""
+    depth = 2_500
+
+    class DeepStore(StatefulStore):
+        def __init__(self, captured: dict[str, StatefulStore]) -> None:
+            super().__init__(captured)
+            self.leaf: list[int] = [1]
+            nested: Any = self.leaf
+            for level in range(depth):
+                nested = {"next": nested} if level % 2 == 0 else [nested]
+            self.deep_state: Any = nested
+            self.corrupt_and_fail = False
+
+        def load_state(self, state: bytes) -> None:
+            if self.corrupt_and_fail:
+                self.corrupt_and_fail = False
+                self.leaf.append(999)
+                raise StoreFailure("load_state failed", 2)
+            super().load_state(state)
+
+    captured: dict[str, StatefulStore] = {}
+    bp = _blueprint()
+    bp.add_custom_equipment(lambda: DeepStore(captured))
+    dw = bp.build()
+    dw.initialize()
+    store = captured["PyStore"]
+    assert isinstance(store, DeepStore)
+    dw.step()
+
+    snapshot = bytes(dw.save_state())
+
+    # Trigger a partial in-place mutation of the deepest leaf inside a failing
+    # load_state; rollback must restore the detached deep snapshot cleanly.
+    store.corrupt_and_fail = True
+    with pytest.raises(StoreFailure, match="load_state failed"):
+        dw.load_state(snapshot)
+
+    cursor = store.deep_state
+    for level in range(depth - 1, -1, -1):
+        cursor = cursor["next"] if level % 2 == 0 else cursor[0]
+    assert cursor == [1], "rollback restores the detached deep container snapshot"
+
+    # A subsequent valid load_state also succeeds with the deep namespace
+    # (clear the rolled-back failure flag first).
+    store.corrupt_and_fail = False
+    dw.load_state(snapshot)
+
+
 # ---------------------------------------------------------------------------
 # Eager pickle refusal
 # ---------------------------------------------------------------------------

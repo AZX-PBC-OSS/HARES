@@ -3706,3 +3706,105 @@ def test_python_step_row_propagates_base_exceptions(
     row = np.full(2, 7.0, dtype=np.float64)
     with pytest.raises(base_exception):
         _python_step_row(cast(Any, _FailingRowDwelling(failing, base_exception)), None, row)
+
+
+@pytest.mark.parametrize("path", ["planned", "legacy", "fallback"])
+def test_vec_env_queue_time_refusal_raises_value_error_across_all_paths(
+    monkeypatch: pytest.MonkeyPatch, path: str
+):
+    """Queue-time control refusals (both custom ``validate_control``
+    exceptions and capability mismatches) raise ``ValueError`` uniformly
+    across the planned, legacy, and pure-Python fallback batch paths."""
+    import hares.rl.vec_env as vec_env_module
+
+    if path == "legacy":
+        calls = _watch_legacy_batch_step(monkeypatch)
+    elif path == "fallback":
+        monkeypatch.setattr(vec_env_module, "rust_batch_step", None)
+        calls = None
+    else:
+        calls = None
+
+    # Custom validate_control refusal -> ValueError on all three paths.
+    dwelling, state = make_raising_custom_equipment_dwelling()
+    env = VecDwellingGymEnv(
+        dwellings=[dwelling],
+        observation_fields=_OBS_FIELDS,
+        action_space_config={"PyRaising": ["active_power_w"]},
+        reward_fn=None,
+        episode_length=timedelta(minutes=5),
+    )
+    env.reset(seed=0)
+    state["fail_validation"] = True
+    with pytest.raises(ValueError, match="control validation failed"):
+        env.step(np.full((1, 1), 100.0, dtype=np.float64))
+
+    # Capability mismatch (PyRaising accepts PowerSetpoint, not ThermalSetpoint)
+    # -> ValueError on all three paths.
+    cap_dwelling, _cap_state = make_raising_custom_equipment_dwelling()
+    cap_env = VecDwellingGymEnv(
+        dwellings=[cap_dwelling],
+        observation_fields=_OBS_FIELDS,
+        action_space_config={"PyRaising": ["heating_setpoint_c"]},
+        reward_fn=None,
+        episode_length=timedelta(minutes=5),
+    )
+    cap_env.reset(seed=0)
+    with pytest.raises(ValueError):
+        cap_env.step(np.full((1, 1), 21.0, dtype=np.float64))
+
+    if calls is not None:
+        assert calls == [2]
+
+
+def test_vec_env_failed_row_error_msg_and_exception_match_across_all_paths(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A custom equipment step failure (and its latched repeat) publishes the
+    same contextual ``info["error_msg"]`` and preserves the original
+    ``info["step_exception"]`` across the planned, legacy, and pure-Python
+    fallback paths."""
+    import hares.rl.vec_env as vec_env_module
+
+    def run_two_steps(mode: str) -> tuple[str, str]:
+        with monkeypatch.context() as mp:
+            calls: list[int] | None = None
+            if mode == "legacy":
+                calls = _watch_legacy_batch_step(mp)
+            elif mode == "fallback":
+                mp.setattr(vec_env_module, "rust_batch_step", None)
+
+            original = CustomEquipmentFailure("the model failed", 17)
+            failing, state = make_raising_custom_equipment_dwelling(exception=original)
+            sibling, _ = make_raising_custom_equipment_dwelling(seed=1)
+            env = VecDwellingGymEnv(
+                dwellings=[failing, sibling],
+                observation_fields=_OBS_FIELDS,
+                action_space_config=_ACTION_CONFIG,
+                reward_fn=None,
+                episode_length=timedelta(minutes=5),
+            )
+            env.reset(seed=0)
+            state["fail"] = True
+            actions = np.full((2, 1), 21.0, dtype=np.float64)
+
+            _obs1, _r1, d1, _t1, infos1 = env.step(actions)
+            assert bool(d1[0])
+            assert infos1[0]["step_exception"] is original
+            first_msg = infos1[0]["error_msg"]
+            assert "PyRaising" in first_msg
+            assert "step" in first_msg
+
+            _obs2, _r2, d2, _t2, infos2 = env.step(actions)
+            assert bool(d2[0])
+            assert infos2[0]["step_exception"] is original
+            second_msg = infos2[0]["error_msg"]
+
+            if calls is not None:
+                assert calls == [2]
+            return first_msg, second_msg
+
+    planned = run_two_steps("planned")
+    legacy = run_two_steps("legacy")
+    fallback = run_two_steps("fallback")
+    assert planned == legacy == fallback

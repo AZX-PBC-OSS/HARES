@@ -780,7 +780,6 @@ struct StepPortsState {
     electrical_buses: HashSet<BusId>,
     thermal_zones: HashSet<ZoneId>,
     humidity_zones: HashSet<ZoneId>,
-    automatic_thermal_zones: HashSet<ZoneId>,
     explicit_latent_zones: HashSet<ZoneId>,
     has_fuel: bool,
     snapshots: HashMap<BusId, BusSnapshot>,
@@ -848,7 +847,6 @@ impl PyStepPorts {
                 electrical_buses,
                 thermal_zones,
                 humidity_zones,
-                automatic_thermal_zones: automatic_thermal_zones.clone(),
                 explicit_latent_zones: HashSet::new(),
                 has_fuel,
                 snapshots,
@@ -862,7 +860,6 @@ impl PyStepPorts {
 
     fn take_contributions(&self) -> Vec<PortContribution> {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let automatic_thermal_zones = std::mem::take(&mut state.automatic_thermal_zones);
         let explicit_latent_zones = std::mem::take(&mut state.explicit_latent_zones);
         let mut contributions = std::mem::take(&mut state.contributions);
         let automatic: Vec<PortContribution> = contributions
@@ -871,22 +868,18 @@ impl PyStepPorts {
                 PortContribution::Humidity {
                     zone,
                     moisture_mass_flow_kg_s,
-                } if automatic_thermal_zones.contains(zone)
-                    || !explicit_latent_zones.contains(zone) =>
-                {
-                    Some(PortContribution::Thermal {
-                        zone: *zone,
-                        sensible_gain_w: 0.0,
-                        radiant_gain_w: 0.0,
-                        latent_gain_w: *moisture_mass_flow_kg_s
-                            * hares_physics::constants::LATENT_HEAT_VAPORISATION_0C_J_KG,
-                        category: if *moisture_mass_flow_kg_s >= 0.0 {
-                            ThermalCategory::InternalGain
-                        } else {
-                            ThermalCategory::HvacDehumidification
-                        },
-                    })
-                }
+                } if !explicit_latent_zones.contains(zone) => Some(PortContribution::Thermal {
+                    zone: *zone,
+                    sensible_gain_w: 0.0,
+                    radiant_gain_w: 0.0,
+                    latent_gain_w: *moisture_mass_flow_kg_s
+                        * hares_physics::constants::LATENT_HEAT_VAPORISATION_0C_J_KG,
+                    category: if *moisture_mass_flow_kg_s >= 0.0 {
+                        ThermalCategory::InternalGain
+                    } else {
+                        ThermalCategory::HvacDehumidification
+                    },
+                }),
                 _ => None,
             })
             .collect();
@@ -1823,68 +1816,209 @@ struct RollbackPoint {
 }
 
 /// A detached structural copy of `value` for the rollback snapshot: exact
-/// built-in containers (`dict`, `list`, `tuple`, `set`) are copied recursively
-/// so a later in-place mutation can be undone, while every other object is kept
-/// by reference. Container subclasses stay by reference too, preserving their
-/// type and bindings rather than restoring them as plain built-ins. This
-/// deliberately avoids `copy.deepcopy`, which fails or runs user
-/// code on a subclass's live-equipment references (their `__reduce__` refuses
-/// pickling), locks, and handles. `memo` keys on identity so shared references
-/// are retained and recursive container graphs terminate.
+/// built-in containers (`dict`, `list`, `tuple`, `set`) are copied iteratively
+/// via an explicit heap worklist so a later in-place mutation can be undone
+/// without risking stack overflow on deeply nested containers, while every
+/// other object is kept by reference. Container subclasses stay by reference
+/// too, preserving their type and bindings rather than restoring them as plain
+/// built-ins. This deliberately avoids `copy.deepcopy`, which fails or runs
+/// user code on a subclass's live-equipment references (their `__reduce__`
+/// refuses pickling), locks, and handles. `memo` keys on identity so shared
+/// references are retained and cyclic container graphs terminate.
 fn structural_copy<'py>(
     value: &Bound<'py, PyAny>,
     memo: &mut HashMap<usize, Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let key = value.as_ptr() as usize;
-    if let Some(existing) = memo.get(&key) {
-        return Ok(existing.clone());
+    enum CopyFrame<'py> {
+        Dict {
+            copy: Bound<'py, PyDict>,
+            iter: pyo3::types::iter::BoundDictIterator<'py>,
+            pending_key: Option<Bound<'py, PyAny>>,
+        },
+        List {
+            source: Bound<'py, PyList>,
+            copy: Bound<'py, PyList>,
+            index: usize,
+            len: usize,
+        },
+        Tuple {
+            key: usize,
+            source: Bound<'py, PyTuple>,
+            index: usize,
+            len: usize,
+            built: Vec<Bound<'py, PyAny>>,
+        },
+        Set {
+            copy: Bound<'py, PySet>,
+            iter: pyo3::types::iter::BoundSetIterator<'py>,
+        },
     }
-    if value.is_exact_instance_of::<PyDict>()
-        && let Ok(dict) = value.cast::<PyDict>()
-    {
-        let copy = PyDict::new(value.py());
-        memo.insert(key, copy.clone().into_any());
-        for (item_key, item) in dict.iter() {
-            copy.set_item(&item_key, structural_copy(&item, memo)?)?;
+
+    fn enter_or_resolve<'py>(
+        value: Bound<'py, PyAny>,
+        memo: &mut HashMap<usize, Bound<'py, PyAny>>,
+        stack: &mut Vec<CopyFrame<'py>>,
+    ) -> PyResult<Option<Bound<'py, PyAny>>> {
+        let key = value.as_ptr() as usize;
+        if let Some(existing) = memo.get(&key) {
+            return Ok(Some(existing.clone()));
         }
-        return Ok(copy.into_any());
-    }
-    if value.is_exact_instance_of::<PyList>()
-        && let Ok(list) = value.cast::<PyList>()
-    {
-        let copy = PyList::empty(value.py());
-        memo.insert(key, copy.clone().into_any());
-        for item in list.iter() {
-            copy.append(structural_copy(&item, memo)?)?;
+        let py = value.py();
+        if value.is_exact_instance_of::<PyDict>()
+            && let Ok(dict) = value.cast::<PyDict>()
+        {
+            let copy = PyDict::new(py);
+            memo.insert(key, copy.clone().into_any());
+            if dict.is_empty() {
+                return Ok(Some(copy.into_any()));
+            }
+            stack.push(CopyFrame::Dict {
+                copy,
+                iter: dict.iter(),
+                pending_key: None,
+            });
+            return Ok(None);
         }
-        return Ok(copy.into_any());
-    }
-    if value.is_exact_instance_of::<PyTuple>()
-        && let Ok(tuple) = value.cast::<PyTuple>()
-    {
-        // A tuple is immutable, so its own binding cannot change; only the
-        // containers it holds can. Seed the memo with the original first so a
-        // cycle through a tuple cannot recurse forever.
-        memo.insert(key, value.clone());
-        let items = tuple
-            .iter()
-            .map(|item| structural_copy(&item, memo))
-            .collect::<PyResult<Vec<_>>>()?;
-        let copy = PyTuple::new(value.py(), items)?.into_any();
-        memo.insert(key, copy.clone());
-        return Ok(copy);
-    }
-    if value.is_exact_instance_of::<PySet>()
-        && let Ok(set) = value.cast::<PySet>()
-    {
-        let copy = PySet::empty(value.py())?;
-        memo.insert(key, copy.clone().into_any());
-        for item in set.iter() {
-            copy.add(structural_copy(&item, memo)?)?;
+        if value.is_exact_instance_of::<PyList>()
+            && let Ok(list) = value.cast::<PyList>()
+        {
+            let copy = PyList::empty(py);
+            memo.insert(key, copy.clone().into_any());
+            let len = list.len();
+            if len == 0 {
+                return Ok(Some(copy.into_any()));
+            }
+            stack.push(CopyFrame::List {
+                source: list.clone(),
+                copy,
+                index: 0,
+                len,
+            });
+            return Ok(None);
         }
-        return Ok(copy.into_any());
+        if value.is_exact_instance_of::<PyTuple>()
+            && let Ok(tuple) = value.cast::<PyTuple>()
+        {
+            let len = tuple.len();
+            if len == 0 {
+                let copy = PyTuple::empty(py).into_any();
+                memo.insert(key, copy.clone());
+                return Ok(Some(copy));
+            }
+            // A tuple is immutable, so its own binding cannot change; only the
+            // containers it holds can. Seed the memo with the original first so
+            // a cycle through a tuple cannot loop forever.
+            memo.insert(key, value.clone());
+            stack.push(CopyFrame::Tuple {
+                key,
+                source: tuple.clone(),
+                index: 0,
+                len,
+                built: Vec::with_capacity(len),
+            });
+            return Ok(None);
+        }
+        if value.is_exact_instance_of::<PySet>()
+            && let Ok(set) = value.cast::<PySet>()
+        {
+            let copy = PySet::empty(py)?;
+            memo.insert(key, copy.clone().into_any());
+            if set.is_empty() {
+                return Ok(Some(copy.into_any()));
+            }
+            stack.push(CopyFrame::Set {
+                copy,
+                iter: set.iter(),
+            });
+            return Ok(None);
+        }
+        Ok(Some(value))
     }
-    Ok(value.clone())
+
+    let py = value.py();
+    let mut stack: Vec<CopyFrame<'py>> = Vec::new();
+    let mut completed = enter_or_resolve(value.clone(), memo, &mut stack)?;
+
+    loop {
+        if let Some(child_copy) = completed.take() {
+            let Some(frame) = stack.last_mut() else {
+                return Ok(child_copy);
+            };
+            match frame {
+                CopyFrame::Dict {
+                    copy, pending_key, ..
+                } => {
+                    if let Some(item_key) = pending_key.take() {
+                        copy.set_item(&item_key, child_copy)?;
+                    }
+                }
+                CopyFrame::List { copy, .. } => {
+                    copy.append(child_copy)?;
+                }
+                CopyFrame::Tuple { built, .. } => {
+                    built.push(child_copy);
+                }
+                CopyFrame::Set { copy, .. } => {
+                    copy.add(child_copy)?;
+                }
+            }
+        }
+
+        let Some(top) = stack.last_mut() else {
+            return Ok(value.clone());
+        };
+        let next_child = match top {
+            CopyFrame::Dict {
+                iter, pending_key, ..
+            } => {
+                if let Some((item_key, item_val)) = iter.next() {
+                    *pending_key = Some(item_key);
+                    Some(item_val)
+                } else {
+                    None
+                }
+            }
+            CopyFrame::List {
+                source, index, len, ..
+            } => {
+                if *index < *len {
+                    let item = source.get_item(*index)?;
+                    *index += 1;
+                    Some(item)
+                } else {
+                    None
+                }
+            }
+            CopyFrame::Tuple {
+                source, index, len, ..
+            } => {
+                if *index < *len {
+                    let item = source.get_item(*index)?;
+                    *index += 1;
+                    Some(item)
+                } else {
+                    None
+                }
+            }
+            CopyFrame::Set { iter, .. } => iter.next(),
+        };
+
+        if let Some(child) = next_child {
+            completed = enter_or_resolve(child, memo, &mut stack)?;
+        } else if let Some(finished_frame) = stack.pop() {
+            let finished = match finished_frame {
+                CopyFrame::Dict { copy, .. } => copy.into_any(),
+                CopyFrame::List { copy, .. } => copy.into_any(),
+                CopyFrame::Tuple { key, built, .. } => {
+                    let copy = PyTuple::new(py, built)?.into_any();
+                    memo.insert(key, copy.clone());
+                    copy
+                }
+                CopyFrame::Set { copy, .. } => copy.into_any(),
+            };
+            completed = Some(finished);
+        }
+    }
 }
 
 impl PyEquipmentAdapter {
@@ -3074,5 +3208,150 @@ model = CheckpointModel()
                 "a non-container object is kept by reference"
             );
         });
+    }
+
+    /// Deeply nested containers and cyclic graphs copy iteratively on a small
+    /// worker thread stack without overflowing, preserving cycles, shared
+    /// identity, and exact built-in container detachment.
+    #[test]
+    fn structural_copy_handles_deep_nesting_and_cycles_on_small_stack() {
+        let handle = std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                Python::attach(|py| {
+                    const DEPTH: usize = 5_000;
+                    // Build a depth-5,000 chain alternating list, dict, and tuple.
+                    let leaf = PyList::new(py, [42_i64]).expect("leaf list");
+                    let mut current = leaf.clone().into_any();
+                    for i in 0..DEPTH {
+                        current = match i % 3 {
+                            0 => {
+                                let list = PyList::empty(py);
+                                list.append(&current).expect("append");
+                                list.into_any()
+                            }
+                            1 => {
+                                let dict = PyDict::new(py);
+                                dict.set_item("next", &current).expect("set_item");
+                                dict.into_any()
+                            }
+                            _ => PyTuple::new(py, [&current]).expect("tuple").into_any(),
+                        };
+                    }
+
+                    // Add a shared list, self-referential list, self-referential dict,
+                    // and cyclic list-through-tuple.
+                    let shared = PyList::new(py, [7_i64]).expect("shared list");
+                    let cyclic_list = PyList::empty(py);
+                    cyclic_list.append(&cyclic_list).expect("self list");
+                    let cyclic_dict = PyDict::new(py);
+                    cyclic_dict
+                        .set_item("self", &cyclic_dict)
+                        .expect("self dict");
+                    let tuple_cycle_list = PyList::empty(py);
+                    let tuple_cycle = PyTuple::new(py, [&tuple_cycle_list]).expect("cycle tuple");
+                    tuple_cycle_list
+                        .append(&tuple_cycle)
+                        .expect("append cycle tuple");
+                    let py_set = PySet::new(py, [1_i64, 2_i64]).expect("set");
+
+                    let root = PyDict::new(py);
+                    root.set_item("deep", &current).expect("deep");
+                    root.set_item("shared_a", &shared).expect("shared_a");
+                    root.set_item("shared_b", &shared).expect("shared_b");
+                    root.set_item("cyclic_list", &cyclic_list)
+                        .expect("cyclic_list");
+                    root.set_item("cyclic_dict", &cyclic_dict)
+                        .expect("cyclic_dict");
+                    root.set_item("tuple_cycle_list", &tuple_cycle_list)
+                        .expect("tuple_cycle_list");
+                    root.set_item("set", &py_set).expect("set");
+
+                    let mut memo = HashMap::new();
+                    let snapshot = structural_copy(root.as_any(), &mut memo)
+                        .expect("iterative structural copy succeeds")
+                        .cast_into::<PyDict>()
+                        .expect("root dict");
+
+                    // Mutate original leaf and set; snapshot must remain detached.
+                    leaf.append(99_i64).expect("mutate leaf");
+                    py_set.add(3_i64).expect("mutate set");
+
+                    let mut cursor = snapshot.get_item("deep").expect("deep").expect("deep");
+                    for i in (0..DEPTH).rev() {
+                        cursor = match i % 3 {
+                            0 => cursor
+                                .cast_into::<PyList>()
+                                .expect("list")
+                                .get_item(0)
+                                .expect("item 0"),
+                            1 => cursor
+                                .cast_into::<PyDict>()
+                                .expect("dict")
+                                .get_item("next")
+                                .expect("next")
+                                .expect("next"),
+                            _ => cursor
+                                .cast_into::<PyTuple>()
+                                .expect("tuple")
+                                .get_item(0)
+                                .expect("item 0"),
+                        };
+                    }
+                    let copied_leaf = cursor.cast_into::<PyList>().expect("copied leaf");
+                    assert_eq!(
+                        copied_leaf.extract::<Vec<i64>>().expect("leaf values"),
+                        vec![42],
+                        "the deep leaf list is detached from the original"
+                    );
+
+                    let sa = snapshot.get_item("shared_a").expect("sa").expect("sa");
+                    let sb = snapshot.get_item("shared_b").expect("sb").expect("sb");
+                    assert!(sa.is(&sb), "shared reference identity is preserved");
+                    assert!(!sa.is(&shared), "shared list is detached from original");
+
+                    let cl = snapshot
+                        .get_item("cyclic_list")
+                        .expect("cl")
+                        .expect("cl")
+                        .cast_into::<PyList>()
+                        .expect("list");
+                    assert!(!cl.is(&cyclic_list));
+                    assert!(cl.get_item(0).expect("self").is(&cl));
+
+                    let cd = snapshot
+                        .get_item("cyclic_dict")
+                        .expect("cd")
+                        .expect("cd")
+                        .cast_into::<PyDict>()
+                        .expect("dict");
+                    assert!(!cd.is(&cyclic_dict));
+                    assert!(cd.get_item("self").expect("self").expect("self").is(&cd));
+
+                    let tcl = snapshot
+                        .get_item("tuple_cycle_list")
+                        .expect("tcl")
+                        .expect("tcl")
+                        .cast_into::<PyList>()
+                        .expect("list");
+                    assert!(!tcl.is(&tuple_cycle_list));
+                    let copied_tuple = tcl
+                        .get_item(0)
+                        .expect("tuple")
+                        .cast_into::<PyTuple>()
+                        .expect("tuple");
+                    assert!(copied_tuple.get_item(0).expect("back").is(&tcl));
+
+                    let copied_set = snapshot
+                        .get_item("set")
+                        .expect("set")
+                        .expect("set")
+                        .cast_into::<PySet>()
+                        .expect("set");
+                    assert_eq!(copied_set.len(), 2, "copied set is detached");
+                });
+            })
+            .expect("spawn 512 KiB worker thread");
+        handle.join().expect("worker thread completed cleanly");
     }
 }

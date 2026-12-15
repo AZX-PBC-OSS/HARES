@@ -142,16 +142,14 @@ def _python_step_row(
 ) -> tuple[StepResult | None, bool, dict[str, Any]]:
     """Step and observe one dwelling with the batch row's failure
     contract: a step failure keeps its last observation and carries no
-    step dict; an observation failure ends the row with NaNs. Every engine
-    failure becomes row data, as it does on the native paths, so both calls
-    read the two families the extension classifies them into: `RuntimeError`
-    (a simulation, callback or fatal dwelling failure) and `ValueError` (an
-    equipment or configuration one). A failed row carries the exception
-    itself under ``info["step_exception"]``, the exact object the native
-    paths publish (a custom equipment's own exception, traceback included).
-    ``Exception`` is the widest class isolated to the row: a
-    ``KeyboardInterrupt`` or ``SystemExit`` is a ``BaseException``, not an
-    ``Exception``, and propagates out instead of ending the environment."""
+    step dict; an observation failure ends the row with NaNs. Every
+    ``Exception`` raised during step or observation becomes row data,
+    matching the native batch paths: ``info["error_msg"]`` carries the
+    engine's contextual error text and ``info["step_exception"]`` carries
+    the raised exception object (including a custom equipment's own
+    exception and traceback). ``KeyboardInterrupt`` and ``SystemExit`` are
+    ``BaseException``s, not ``Exception``s, and propagate out instead of
+    ending the environment."""
     step_data: StepResult | None = None
     step_exception: Exception | None = None
     try:
@@ -178,7 +176,10 @@ def _python_step_row(
         info["warnings"] = warning_messages
     if step_exception is not None:
         info["error"] = 1.0
-        info["error_msg"] = str(step_exception)
+        engine_msg = getattr(dwelling, "_last_step_error_msg", None)
+        info["error_msg"] = (
+            engine_msg if isinstance(engine_msg, str) else str(step_exception)
+        )
         info["step_exception"] = step_exception
         if fatal:
             info["dwelling_fatal"] = 1.0
@@ -610,9 +611,14 @@ class VecDwellingGymEnv(_VectorEnvBase):
                 self._signal_type_by_equipment[equipment],
                 action_values[equipment],
             )
-            # Queue-time acceptance: the same refusal the batch path
-            # raises, before any signal reaches any equipment.
-            dwelling.check_control(equipment, signal)
+            # Queue-time acceptance: the same ValueError refusal the native
+            # batch paths raise, before any signal reaches any equipment.
+            try:
+                dwelling.check_control(equipment, signal)
+            except ValueError:
+                raise
+            except Exception as exc:
+                raise ValueError(str(exc)) from exc
             signals.append((equipment, signal))
         return signals
 

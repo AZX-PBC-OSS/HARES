@@ -765,7 +765,9 @@ fn has_duplicate_dwelling_handles(dwellings: &[Py<PyDwelling>]) -> bool {
 
 /// The legacy attached pre-pass: validate every environment, then record and
 /// apply every environment's signals, both before any dwelling steps. A
-/// refused row leaves every dwelling untouched.
+/// queue-time validation refusal leaves every dwelling untouched; a later
+/// apply-time or clamp-limit failure aborts the call before any dwelling
+/// steps (with earlier rows' controls already queued).
 fn run_legacy_attached(
     borrows: &[PyRef<'_, PyDwelling>],
     compiled: &CompiledActionPlan,
