@@ -1489,10 +1489,12 @@ impl Equipment for PyEquipmentAdapter {
 
     fn apply_signal(&mut self, signal: &hares_types::ControlSignal) -> hares_equipment::Result<()> {
         if !self.has_apply_control {
-            return Err(HaresError::Equipment(format!(
-                "equipment '{}' declares control capabilities but does not override apply_control",
-                self.descriptor.name
-            )));
+            return Err(HaresError::HostEquipment {
+                equipment: self.descriptor.name.clone(),
+                operation: "apply_control".to_string(),
+                message: "declares control capabilities but does not override apply_control"
+                    .to_string(),
+            });
         }
         let py_signal = PySignal::from(signal);
         self.call_python("apply_control", |py| {

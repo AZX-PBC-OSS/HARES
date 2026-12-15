@@ -16,6 +16,7 @@ CRC-32/ISCSI.
 from __future__ import annotations
 
 import json
+import math
 import pickle
 import traceback
 from collections.abc import Sequence
@@ -259,6 +260,66 @@ def test_round_trip_resumes_state_caches_and_outputs():
     assert continuous_frame.columns == resumed_frame.columns
     for column in continuous_frame.columns:
         assert continuous_frame[column].to_list() == resumed_frame[column].to_list(), column
+
+
+def test_nullable_telemetry_withdrawal_round_trips_checkpoint():
+    class NullableStore(StatefulStore):
+        def descriptor(self) -> EquipmentDescriptor:
+            return EquipmentDescriptor(
+                name="PyNullableStore",
+                end_use=EndUse.OTHER,
+                equipment_type="PyNullableStore",
+                core_capabilities=CoreCapabilities.ELECTRIC | CoreCapabilities.HAS_MODE,
+                telemetry_fields=[
+                    TelemetryField("charge", "W", "power", nullable=True)
+                ],
+            )
+
+        def step(self, env, dt_s, ports):
+            self.energy_j += 250.0 * dt_s
+            ports.add_electrical(active_power_w=250.0)
+            self.clear_output("charge")
+            return CoreOutput(
+                electric_w=250.0,
+                electric_convention="consumption",
+                operating_mode=Mode.Charging,
+            )
+
+    def build():
+        captured: dict[str, StatefulStore] = {}
+        bp = _blueprint(reports=reports_for(0))
+
+        def factory() -> NullableStore:
+            instance = NullableStore(captured)
+            instance.instance_name = "PyNullableStore"
+            return instance
+
+        bp.add_custom_equipment(factory)
+        dw = bp.build()
+        dw.initialize()
+        return dw, captured
+
+    continuous, continuous_stores = build()
+    continuous.step()
+    state = bytes(continuous.save_state())
+
+    resumed, resumed_stores = build()
+    resumed.load_state(state)
+    resumed_snapshot = _snapshot(resumed, "PyNullableStore")
+    continuous_snapshot = _snapshot(continuous, "PyNullableStore")
+    assert resumed_snapshot[:2] == continuous_snapshot[:2]
+    assert math.isnan(resumed_snapshot[2]["charge"])
+    assert math.isnan(continuous_snapshot[2]["charge"])
+
+    assert resumed.step() == continuous.step()
+    assert resumed_stores["PyNullableStore"].energy_j == continuous_stores[
+        "PyNullableStore"
+    ].energy_j
+    continuous_frame = continuous.finish().reports[0].table()
+    resumed_frame = resumed.finish().reports[0].table()
+    column = "equipment:PyNullableStore:charge"
+    assert resumed_frame[column].to_list() == continuous_frame[column].to_list()
+    assert resumed_frame[column].null_count() == 2
 
 
 def test_restore_updates_the_base_mode_seen_by_update_control():
@@ -704,6 +765,11 @@ def test_warmup_resets_stochastic_state_and_preserves_physical_state():
 
 
 def test_simulation_plan_runs_custom_equipment_across_segments():
+    """A multi-segment ``SimulationPlan`` rebuilds its equipment per segment
+    by design (segments may swap equipment) and transfers the building state
+    through ``restore_building_state``, so each segment's factory gets a
+    fresh instance and the plan's frame carries the equipment's declared
+    telemetry column for every segment."""
     captured: dict[str, StatefulStore] = {}
     instances: list[StatefulStore] = []
 
@@ -741,6 +807,43 @@ def test_simulation_plan_runs_custom_equipment_across_segments():
     assert instances[0] is not instances[1]
     assert [instance.energy_j for instance in instances] == [150_000.0, 150_000.0]
     assert [instance.draws for instance in instances] == [10, 10]
+
+    # The default verbosity-0 report carries the declared telemetry column,
+    # and each segment's charge advances from its own fresh instance.
+    charge_column = "equipment:PyStore:charge"
+    assert charge_column in results.columns
+    assert results[charge_column].to_list() == [
+        15_000.0 * (step + 1) for step in range(10)
+    ] * 2
+
+
+def test_assembled_checkpoint_resume_matches_uninterrupted_run():
+    """A warmed-up dwelling carrying a factory-registered stateful custom
+    equipment checkpoints and resumes into a fresh dwelling whose subsequent
+    steps and finished frame match the uninterrupted run exactly, the custom
+    equipment's Python state included."""
+    continuous, continuous_stores = _build(
+        reports=reports_for(0), disable_warmup=False
+    )
+    for _ in range(3):
+        continuous.step()
+    state = bytes(continuous.save_state())
+    saved_energy = continuous_stores["PyStore"].energy_j
+
+    resumed, resumed_stores = _build(reports=reports_for(0), disable_warmup=False)
+    resumed.load_state(state)
+    assert resumed_stores["PyStore"].energy_j == saved_energy
+    assert _snapshot(resumed, "PyStore") == _snapshot(continuous, "PyStore")
+
+    for _ in range(3):
+        assert resumed.step() == continuous.step()
+    assert resumed_stores["PyStore"].energy_j == continuous_stores["PyStore"].energy_j
+
+    continuous_frame = continuous.finish().reports[0].table()
+    resumed_frame = resumed.finish().reports[0].table()
+    assert continuous_frame.columns == resumed_frame.columns
+    for column in continuous_frame.columns:
+        assert continuous_frame[column].to_list() == resumed_frame[column].to_list(), column
 
 
 # ---------------------------------------------------------------------------

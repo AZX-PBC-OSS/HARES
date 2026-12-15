@@ -21,6 +21,10 @@ crate-type = ["cdylib", "rlib"]
 name = "rl_batch_step"
 harness = false
 
+[[bench]]
+name = "python_equipment"
+harness = false
+
 [build-dependencies]
 # Version-locked to the pyo3 in use; provides the resolved interpreter's
 # lib dir for the test/dev rpath (see build.rs). Since pyo3-build-config 0.29

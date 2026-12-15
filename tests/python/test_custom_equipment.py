@@ -1156,6 +1156,30 @@ def test_reentering_the_dwelling_does_not_deadlock():
         dw.simulate()
 
 
+def test_direct_registration_rejects_reentrant_declaration():
+    state: dict[str, Any] = {"dwelling": None}
+
+    class ReentrantDescriptor(CustomEquipment):
+        def descriptor(self):
+            state["dwelling"].health()
+            return EquipmentDescriptor(
+                name="PyReentrantDescriptor",
+                end_use=EndUse.OTHER,
+                equipment_type="PyReentrantDescriptor",
+            )
+
+        def step(self, env, dt_s, ports):
+            return CoreOutput()
+
+    dw = build_with(Heater)
+    state["dwelling"] = dw
+    with pytest.raises(RuntimeError):
+        dw.add_custom_equipment(ReentrantDescriptor())
+
+    assert "PyReentrantDescriptor" not in dw.equipment_names()
+    dw.step()
+
+
 def test_a_leaked_step_ports_handle_refuses_writes():
     dw = build_with(LeakyEquipment)
     dw.step()
@@ -1224,6 +1248,57 @@ def test_check_control_preserves_validate_control_exception():
     assert type(excinfo.value) is ValueError
     frames = [frame.name for frame in __import__("traceback").extract_tb(excinfo.tb)]
     assert "validate_control" in frames
+
+
+def test_declared_control_without_apply_control_fails_closed():
+    from hares import ControlSignal
+    from hares._hares import HaresEquipmentError, HaresSimulationError
+
+    class MissingApply(CustomEquipment):
+        def descriptor(self):
+            return EquipmentDescriptor(
+                name="PyMissingApply",
+                end_use=EndUse.OTHER,
+                equipment_type="PyMissingApply",
+                control_capabilities=ControlCapabilities.POWER_SETPOINT,
+            )
+
+        def step(self, env, dt_s, ports):
+            return CoreOutput()
+
+    dw = build_with(MissingApply)
+    dw.apply_control(
+        "PyMissingApply", ControlSignal.power_setpoint(active_power_w=500.0)
+    )
+
+    with pytest.raises(HaresEquipmentError, match="does not override apply_control"):
+        dw.step()
+    with pytest.raises(HaresSimulationError, match="does not override apply_control"):
+        dw.step()
+
+
+def test_immediate_declared_control_without_apply_control_uses_equipment_error():
+    from hares import ControlSignal, EvConnectionState
+    from hares._hares import HaresEquipmentError
+
+    class MissingImmediateApply(CustomEquipment):
+        def descriptor(self):
+            return EquipmentDescriptor(
+                name="PyMissingImmediateApply",
+                end_use=EndUse.OTHER,
+                equipment_type="PyMissingImmediateApply",
+                control_capabilities=ControlCapabilities.EV_PLUG_IN,
+            )
+
+        def step(self, env, dt_s, ports):
+            return CoreOutput()
+
+    dw = build_with(MissingImmediateApply)
+    with pytest.raises(HaresEquipmentError, match="does not override apply_control"):
+        dw.apply_control(
+            "PyMissingImmediateApply",
+            ControlSignal.ev_plug_in(EvConnectionState.HomePluggedIn),
+        )
 
 
 def test_apply_control_delivers_a_typed_signal():
@@ -1709,3 +1784,169 @@ def test_humidity_declaration_does_not_authorize_thermal_writes():
 
     with pytest.raises(ValueError, match="thermal zone 1 is not declared"):
         build_with(HumidityOnly)
+
+
+# ---------------------------------------------------------------------------
+# Assembled end-to-end journey
+# ---------------------------------------------------------------------------
+
+
+class DispatchHeater(CustomEquipment):
+    """A stateful heater a factory registers. It follows an Actor's power
+    setpoint and publishes its draw in kW, so the assembled journey exercises
+    factory registration, warm-up, Signal dispatch, SI-to-display telemetry
+    and the Arrow/Parquet schema metadata together."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setpoint_w = 0.0
+        self.steps = 0
+        self.init_id = 0
+
+    def descriptor(self) -> EquipmentDescriptor:
+        from hares import ControlCapabilities
+
+        return EquipmentDescriptor(
+            name="PyDispatchHeater",
+            end_use=EndUse.OTHER,
+            equipment_type="PyDispatchHeater",
+            fuel_type=FuelType.Electric,
+            core_capabilities=CoreCapabilities.ELECTRIC,
+            control_capabilities=ControlCapabilities.POWER_SETPOINT,
+            telemetry_fields=[TelemetryField("power", "kW", "power")],
+        )
+
+    def ports(self):
+        return [PortDeclaration.electrical(), PortDeclaration.thermal(1)]
+
+    def init(self, context):
+        self.init_id = context.equipment_id
+        return CoreOutput(electric_w=0.0, electric_convention="consumption")
+
+    def validate_control(self, signal):
+        match signal:
+            case Signal.PowerSetpoint(active_power_w=watts) if watts < 0.0:
+                raise ValueError("power setpoint must be non-negative")
+            case Signal.PowerSetpoint():
+                pass
+            case _:
+                raise ValueError("unsupported signal")
+
+    def apply_control(self, signal):
+        match signal:
+            case Signal.PowerSetpoint(active_power_w=watts):
+                self.setpoint_w = watts
+
+    def step(self, env, dt_s, ports):
+        self.steps += 1
+        ports.add_electrical(active_power_w=self.setpoint_w)
+        ports.add_thermal(
+            zone=1, sensible_w=self.setpoint_w, category=ThermalCategory.InternalGain
+        )
+        self.set_output("power", self.setpoint_w)
+        return CoreOutput(electric_w=self.setpoint_w, electric_convention="consumption")
+
+
+def _setpoint_actor(target: str, watts: float):
+    """An Actor that dispatches one power setpoint to a named equipment every
+    step, so the assembled journey drives the real control-dispatch path."""
+    from hares import Actor, DispatchRequest
+
+    class SetpointActor(Actor):
+        def __init__(self) -> None:
+            super().__init__()
+            self.name = "SetpointActor"
+
+        def decide(self, env):
+            return [
+                DispatchRequest.power_setpoint(target=target, active_power_w=watts)
+            ]
+
+    return SetpointActor()
+
+
+COLUMN = "equipment:PyDispatchHeater:power"
+
+
+def _column_metadata(arrow_stream, column: str) -> dict[bytes, bytes]:
+    """The Arrow schema field metadata of one column, read off a stream."""
+    import pyarrow as pa
+
+    reader = pa.RecordBatchReader.from_stream(arrow_stream)
+    return dict(reader.read_all().schema.field(column).metadata or {})
+
+
+def test_assembled_journey_records_actor_dispatched_telemetry(tmp_path):
+    """The assembled production journey end to end: a blueprint factory
+    registers a stateful custom equipment, warm-up runs, an Actor dispatches
+    a Signal to it, and the run records its declared telemetry at verbosity
+    0, through a named Selection, and into Parquet, with the declared unit
+    and its telemetry-field source in the Arrow schema."""
+    import pyarrow.parquet as pq
+
+    from hares import Destination, ReportSpec, Selection, SimulationConfig
+
+    parquet_path = tmp_path / "assembled.parquet"
+    bp = DwellingBlueprint.from_hpxml(
+        HPXML,
+        SCHEDULE,
+        WEATHER,
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=42,
+        config=SimulationConfig(
+            start_time="2019-01-01T00:00:00",
+            duration=600,
+            time_res=60,
+            master_seed=0,
+            reports=[
+                ReportSpec("verbosity", Selection.verbosity(0), Destination.memory()),
+                ReportSpec("named", Selection.named([COLUMN]), Destination.memory()),
+                ReportSpec(
+                    "file",
+                    Selection.verbosity(0),
+                    Destination.parquet(str(parquet_path), overwrite=True),
+                ),
+            ],
+        ),
+    )
+    instances: list[DispatchHeater] = []
+
+    def factory() -> DispatchHeater:
+        instance = DispatchHeater()
+        instances.append(instance)
+        return instance
+
+    bp.add_custom_equipment(factory)
+    dw = bp.build()
+    dw.add_actor(_setpoint_actor("PyDispatchHeater", 750.0))
+    dw.initialize()
+
+    result = dw.simulate()
+
+    assert dw.health().warmup.outcome == "ran", (
+        "the factory-registered equipment participates in warm-up"
+    )
+    heater = instances[-1]
+    assert heater.init_id != 0, "init observes the assigned identity"
+    assert heater.steps > 0
+    assert heater.setpoint_w == 750.0, "the Actor's Signal reached the model"
+
+    # 750 W declared in kW records 0.75 in both the verbosity-0 and the named
+    # report, for every row the Actor drove.
+    for name in ("verbosity", "named"):
+        table = next(report for report in result.reports if report.name == name).table()
+        assert table[COLUMN].to_list() == [0.75] * 10, name
+
+    memory_metadata = _column_metadata(
+        next(report for report in result.reports if report.name == "named").arrow(),
+        COLUMN,
+    )
+    assert memory_metadata[b"unit"] == b"kW"
+    assert memory_metadata[b"unit_source"] == b"telemetry_field"
+
+    # The Parquet export round-trips the same column and schema metadata.
+    parquet_table = pq.read_table(parquet_path)
+    assert parquet_table.column(COLUMN).to_pylist() == [0.75] * 10
+    parquet_metadata = dict(parquet_table.schema.field(COLUMN).metadata or {})
+    assert parquet_metadata[b"unit"] == b"kW"
+    assert parquet_metadata[b"unit_source"] == b"telemetry_field"

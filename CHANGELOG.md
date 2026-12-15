@@ -13,6 +13,34 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Added: Python-implemented equipment. `hares.CustomEquipment` is a
+  subclassable base class for a physical model written in Python, backed by
+  the engine's own `Equipment` implementation. A subclass overrides
+  `descriptor()` and `step(env, dt_s, ports)` and may override `ports`,
+  `init`, `prepare_control`, `update_control`, `apply_control`,
+  `validate_control`, `save_state`, `load_state`, `checkpoint_version`,
+  `uses_rng_stream`, `reseed` and `reset_stochastic_state`; it stages port
+  contributions through the transactional `StepPorts` handle and publishes
+  declared telemetry with `set_output` / `clear_output` /
+  `set_stored_energy_j`. `DwellingBlueprint.add_custom_equipment(factory)`
+  registers a fresh-instance factory, `Dwelling.add_custom_equipment` and
+  `Dwelling.replace_equipment` register or replace a built instance, and
+  registration is refused once recording starts. The frozen typed views
+  `EnvironmentView`, `ZoneView`, `WeatherView`, `GridView`,
+  `ElectricalSummaryView`, `PriceSignalView` and `EquipmentInitContext`
+  expose the step environment, and `hares.Signal` gains the
+  `ChargePowerLimit` and `NonHvacZoneInput` variants so control hooks can
+  pattern-match every dispatched signal. Declared telemetry enters the
+  output catalogue as `equipment:{name}:{field}` at verbosity 0 with its
+  declared unit and `unit_source = "telemetry_field"` metadata. Custom
+  equipment state rides the dwelling checkpoint inside a validated,
+  fingerprinted envelope without changing `CHECKPOINT_VERSION`, and a
+  `VecDwellingGymEnv` row that fails carries the original Python exception
+  under `info["step_exception"]` while its siblings step on. Version 1
+  fails closed on fluid and custom-domain ports, site export allowances,
+  island-forming sources and `Fleet` / `SteppableFleet`. `CHECKPOINT_VERSION`
+  remains `32`, no checkpoint schema changes, and no golden manifest moves.
+
 - Added: opaque sky cover estimation for ResStock AMY CSV weather. The
   simplified 8-column CSV carries no sky cover, so the loader hardcoded clear
   sky all year and over-cooled cloudy climates by `1.9 %` to `8.8 %` on

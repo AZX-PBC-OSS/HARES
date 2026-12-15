@@ -1505,6 +1505,9 @@ impl PyDwelling {
         }) {
             (Ok(()), _) => Ok(()),
             (Err(_), Some(original)) => Err(original),
+            (Err(err), None) if matches!(err, HaresError::HostEquipment { .. }) => {
+                Err(to_py_err(err))
+            }
             (Err(err), None) => Err(pyo3::exceptions::PyValueError::new_err(err.to_string())),
         }
     }

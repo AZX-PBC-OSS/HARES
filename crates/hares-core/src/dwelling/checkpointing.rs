@@ -1,7 +1,7 @@
 //! Checkpoint save, and validated restore that leaves the dwelling unchanged
 //! when any part of the checkpoint is rejected.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono_tz::Tz;
 use hares_envelope::FluidSolver;
@@ -41,6 +41,33 @@ impl Dwelling {
             .collect();
         humidity_states.sort_by_key(|&(zone, _)| zone);
         let fluid_states = self.fluid_solver.snapshot_payload();
+        // A host equipment's nullable withdrawal is absent to every reader
+        // (`get` returns `None`), but its private NaN marker cannot ride
+        // JSON. Encode that absence by omitting the channel from the
+        // actor-facing snapshot. The adapter's opaque blob still carries
+        // the exact declared map, including its nullable withdrawal
+        // markers. Built-in equipment keeps the established fail-closed
+        // rejection of withdrawn telemetry.
+        let host_names: HashSet<&str> = self
+            .equipment
+            .iter()
+            .filter(|eq| eq.is_host_equipment())
+            .map(|eq| eq.descriptor().name.as_str())
+            .collect();
+        let mut env_equipment_telemetry = self.latest_env.equipment_telemetry.clone();
+        for (name, telemetry) in &mut env_equipment_telemetry {
+            if !host_names.contains(name.as_str()) {
+                continue;
+            }
+            let withdrawn: Vec<String> = telemetry
+                .iter_all()
+                .filter(|(_, value)| value.is_nan())
+                .map(|(key, _)| key.to_string())
+                .collect();
+            for key in withdrawn {
+                telemetry.unregister(&key);
+            }
+        }
 
         if self.consecutive_step_failures.len() != self.equipment.len() {
             return Err(HaresError::InvalidState(format!(
@@ -83,7 +110,7 @@ impl Dwelling {
             format_version: CHECKPOINT_VERSION,
             bldg_id: self.bldg_id,
             timestep_index: self.clock.current_step(),
-            env_equipment_telemetry: self.latest_env.equipment_telemetry.clone(),
+            env_equipment_telemetry,
             env_equipment_core: self.latest_env.equipment_core.clone(),
             equipment_states,
             rng_state: self.rng.get_seed(),

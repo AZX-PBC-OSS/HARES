@@ -44,14 +44,21 @@ mod py_weather;
 mod py_weather_resample;
 mod utils;
 
-/// The RL batch-step benchmark's in-process entry points. The extension's
-/// Rust types stay private to this crate, and a bench target is a separate
-/// crate, so the `rl_batch_step` bench reaches the same `pub fn`s the
-/// extension registers through this `doc(hidden)` facade rather than an
-/// installed extension module (whose build interpreter need not match the
-/// one the bench links).
+/// The in-process benchmark entry points. The extension's Rust types stay
+/// private to this crate, and a bench target is a separate crate, so a
+/// bench reaches the same `pub fn`s the extension registers through this
+/// `doc(hidden)` facade rather than an installed extension module (whose
+/// build interpreter need not match the one the bench links).
 #[doc(hidden)]
 pub mod bench_api {
+    use pyo3::prelude::*;
+
+    /// Registers the extension's classes into `module`, so a benchmark can
+    /// define a Python `CustomEquipment` subclass against the same classes
+    /// the linked extension registers instead of an installed copy.
+    pub fn register_hares_module(module: &Bound<'_, PyModule>) -> PyResult<()> {
+        crate::_hares(module)
+    }
     pub use crate::py_action_plan::PyActionPlan;
     pub use crate::py_config::{PySimulationConfig, PyWarmupArg, WholeSeconds};
     pub use crate::py_dwelling::PyDwelling;
