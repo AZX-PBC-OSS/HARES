@@ -2941,9 +2941,8 @@ impl StepPipeline {
             }
         }
 
-        // Capture electrical summary for next step's EnvironmentState. The
-        // summary is W (SI); the actors' pv_kw working value converts once
-        // from it until the control layer holds SI.
+        // Capture electrical summary for next step's EnvironmentState in W
+        // (SI), the control layer's working unit.
         let net_grid = d.electrical_solver.net_active_w();
         // The electrical summary observation is checked once here, where it
         // is built (the consumers' per-decide PV re-checks were deleted):
