@@ -13,6 +13,20 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Fixed: `BatteryManagementActor`'s `BmsMode::SelfConsumption` surplus
+  deadband is now evaluated consistently in SI watts across both the primary
+  `decide` pass and the PV re-evaluation pass (`adjust_for_pv`). Previously
+  `decide` converted `surplus_deadband_w` to kilowatts before comparing
+  against a watt surplus while `adjust_for_pv` compared in watts, shrinking
+  the primary deadband by 1000x and letting the two passes disagree. In
+  addition, when hysteresis holds `self_consumption:discharge` across a
+  non-negative surplus inside the deadband under export-restricted rules
+  (`Disabled` and `SolarOnly`), the emitted `PowerSetpoint` now clamps its
+  discharge magnitude to `[0.0, max_discharge_w]` and normalizes zero to
+  `+0.0 W` instead of inverting sign into a positive charge setpoint or
+  emitting `-0.0 W`. `CHECKPOINT_VERSION` remains `31`, no checkpoint schema
+  or version changes, and no golden manifest moves.
+
 - Fixed: the electric resistance water heater's setpoint ramp advanced
   three times per timestep. `update_control` now previews the ramped setpoint
   without mutating committed state and `step` commits exactly one
