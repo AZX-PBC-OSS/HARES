@@ -2286,6 +2286,118 @@ Year,Month,Day,Hour,Minute,DHI,DNI,GHI,Temperature,Pressure,Dew Point,Relative H
         }
     }
 
+    /// Parse the real ResStock AMY CSV fixture as the production zero-location
+    /// path does, giving an hourly series with an estimated opaque sky cover.
+    fn resstock_fixture_series() -> WeatherTimeSeries {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/resstock/2025.1/weather/G0600770_2018.csv");
+        crate::resstock_csv::parse_resstock_csv(&path, 0.0, 0.0, 0.0, 0.0)
+            .expect("the ResStock fixture parses")
+    }
+
+    /// A ResStock-parsed series carries its estimated opaque sky cover into
+    /// upsampling: the cover interpolates, the source range survives, and the
+    /// sky temperature is recomputed from the interpolated inputs.
+    #[test]
+    fn resstock_cover_propagates_through_upsampling() {
+        use crate::epw::{SkyTempModel, compute_sky_temp_c};
+
+        let source = resstock_fixture_series();
+        assert!(
+            source.opaque_sky_cover.iter().any(|&value| value > 0.0),
+            "the fixture carries an estimated cover"
+        );
+        let out = source
+            .resample(
+                900,
+                FirstHour::default(),
+                start_midnight(1),
+                WeatherYear::Typical,
+            )
+            .expect("upsampling a ResStock series succeeds");
+        assert_eq!(out.len(), source.len() * 4);
+
+        // The last step of each hour reads its record's cover exactly, so the
+        // source range survives the interpolation.
+        let range = |values: &[f64]| {
+            values
+                .iter()
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &v| {
+                    (lo.min(v), hi.max(v))
+                })
+        };
+        assert_eq!(
+            range(&out.opaque_sky_cover),
+            range(&source.opaque_sky_cover),
+            "the last step of each hour reads its record's cover"
+        );
+
+        // Within an hour whose cover differs from the previous hour, each
+        // step carries the published linear weight rather than a held value.
+        let hour = (1..source.len())
+            .find(|&k| source.opaque_sky_cover[k] != source.opaque_sky_cover[k - 1])
+            .expect("the fixture has adjacent hours with different cover");
+        let previous = source.opaque_sky_cover[hour - 1];
+        let current = source.opaque_sky_cover[hour];
+        for ts in 1..=4 {
+            let weight = ts as f64 / 4.0;
+            let expected = previous * (1.0 - weight) + current * weight;
+            assert_eq!(
+                out.opaque_sky_cover[hour * 4 + ts - 1],
+                expected,
+                "hour {hour}, step {ts}: cover interpolates between hourly records"
+            );
+        }
+
+        for i in 0..out.len() {
+            let expected = compute_sky_temp_c(
+                out.horizontal_infrared_w_m2[i],
+                out.dry_bulb_c[i],
+                out.dew_point_c[i],
+                out.rel_humidity_pct[i],
+                out.opaque_sky_cover[i],
+                SkyTempModel::default(),
+            );
+            assert_eq!(out.sky_temp_c[i], expected, "row {i}: sky temp recomputed");
+        }
+    }
+
+    /// Downsampling a ResStock-parsed series means the cover over each step and
+    /// recomputes the sky temperature from the mean inputs.
+    #[test]
+    fn resstock_cover_propagates_through_downsampling() {
+        use crate::epw::{SkyTempModel, compute_sky_temp_c};
+
+        let source = resstock_fixture_series();
+        let out = source
+            .resample(
+                7200,
+                FirstHour::default(),
+                start_midnight(1),
+                WeatherYear::Typical,
+            )
+            .expect("downsampling a ResStock series succeeds");
+        assert_eq!(out.len(), source.len() / 2);
+
+        for k in 0..out.len() {
+            let expected =
+                (source.opaque_sky_cover[2 * k] + source.opaque_sky_cover[2 * k + 1]) / 2.0;
+            assert_eq!(
+                out.opaque_sky_cover[k], expected,
+                "row {k}: the two-hour step means the cover"
+            );
+            let sky = compute_sky_temp_c(
+                out.horizontal_infrared_w_m2[k],
+                out.dry_bulb_c[k],
+                out.dew_point_c[k],
+                out.rel_humidity_pct[k],
+                out.opaque_sky_cover[k],
+                SkyTempModel::default(),
+            );
+            assert_eq!(out.sky_temp_c[k], sky, "row {k}: sky temp recomputed");
+        }
+    }
+
     /// The first hour of the run interpolates from hour 24 of the run's
     /// first day, by default: at 900 s the four steps of hour 1 read
     /// `h24 * 0.75 + h1 * 0.25` and so on, never a record from before the

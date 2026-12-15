@@ -1,7 +1,9 @@
 //! ResStock simplified CSV weather file parser.
 //!
-//! ResStock weather files (AMY 2018, etc.) contain 8 columns:
-//! `date_time`, dry bulb, RH, wind speed, wind direction, GHI, DNI, DHI.
+//! ResStock weather files (AMY 2018, etc.) contain 8 required columns:
+//! `date_time`, dry bulb, RH, wind speed, wind direction, GHI, DNI, DHI. A file
+//! may also carry the optional authoritative `Horizontal Infrared Radiation
+//! Intensity` and `Opaque Sky Cover` columns.
 //!
 //! Several fields required by HARES are **missing** and must be estimated:
 //!
@@ -16,15 +18,29 @@
 //! | DHI [W/m²]          | **Measured** -- CSV column                               |
 //! | Pressure (kPa)      | **Estimated** -- ISA standard atmosphere from elevation (ISO 2533:1975 §5) |
 //! | Dew point [°C]      | **Estimated** -- Magnus formula from dry bulb + RH       |
-//! | Horizontal IR [W/m²]| **Placeholder** -- set to 0.0 (triggers Clark-Allen)     |
-//! | Sky temperature [°C]| **Estimated** -- Clark-Allen from dry bulb + dew point   |
-//! | Opaque sky cover    | **Placeholder** -- set to 0.0 (unavailable)              |
+//! | Horizontal IR [W/m²]| **Measured or placeholder** -- optional `Horizontal Infrared Radiation Intensity` column, else 0.0 (routes `compute_sky_temp_c` to the sky-cover model) |
+//! | Sky temperature [°C]| **Computed** -- measured infrared at or above 50 W/m², else Clark-Allen with the Walton correction from the resolved opaque sky cover |
+//! | Opaque sky cover    | **Measured or estimated** -- optional `Opaque Sky Cover` column, else the daytime diffuse fraction `10 * (DHI / GHI)^2` interpolated across night gaps |
 //! | Precipitation (m)   | **Placeholder** -- set to 0.0 (unavailable)              |
 //! | Ground temp [°C]    | **Estimated** -- DOE-2 model from monthly dry-bulb avg   |
 //!
 //! ResStock CSV pressure is a constant ISA estimate derived from site elevation.
 //! The 8-column format contains no measured pressure data; per-row pressure
 //! variation is not achievable. See ISO 2533:1975 §5 for the ISA model.
+//!
+//! # Opaque sky cover
+//!
+//! A ResStock CSV without an `Opaque Sky Cover` column has no cloud observation,
+//! so the parser estimates one from the measured beam and diffuse split. A
+//! daytime row (`GHI >= 25 W/m²`) takes `N = 10 * (DHI / GHI)^2` tenths: a clear
+//! beam-dominated sky reads near zero cover, and an overcast sky reads ten. A
+//! dark row inside a gap of at most 48 hours interpolates linearly in time
+//! between the surrounding daytime estimates, a leading or trailing dark run of
+//! at most 48 hours holds the nearest daytime estimate, and a longer dark run
+//! (polar night) or an all-dark input takes EnergyPlus's missing-data default of
+//! 5.0 tenths (`WeatherManager.cc:1758`), reported once at debug level for the
+//! file. The estimate is location-independent, so the parsed series is the same
+//! whatever site the caller later resolves.
 
 use std::path::Path;
 
@@ -33,8 +49,8 @@ use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
 use hares_physics::constants::{ISA_LAPSE_COEFFICIENT, ISA_PRESSURE_EXPONENT};
 
 use crate::epw::{
-    SkyTempModel, compute_sky_temp_c, doe2_ground_temp_from_monthly_avg, interpolate_ground_temp_c,
-    monthly_average_dry_bulb,
+    MAX_HORIZONTAL_INFRARED_W_M2, SkyTempModel, compute_sky_temp_c,
+    doe2_ground_temp_from_monthly_avg, interpolate_ground_temp_c, monthly_average_dry_bulb,
 };
 use crate::weather::{RecordLabel, WeatherDstDates, WeatherError, WeatherMeta, WeatherTimeSeries};
 
@@ -66,6 +82,117 @@ fn magnus_dew_point_c(dry_bulb_c: f64, rh_pct: f64) -> f64 {
     let rh_frac = (rh_pct / 100.0).clamp(0.001, 1.0);
     let alpha = libm::log(rh_frac) + (17.67 * dry_bulb_c) / (243.5 + dry_bulb_c);
     (243.5 * alpha) / (17.67 - alpha)
+}
+
+/// The minimum global horizontal irradiance, in W/m², at which a row counts as
+/// daytime and its diffuse fraction estimates the opaque sky cover.
+const DAYTIME_GHI_THRESHOLD_W_M2: f64 = 25.0;
+
+/// The longest run of dark rows, in seconds, that is interpolated across.
+/// A longer run is polar night and takes the missing-data default instead.
+const MAX_NIGHT_INTERP_GAP_SECS: u64 = 48 * 3600;
+
+/// EnergyPlus's missing-data default for opaque sky cover, in tenths, used for
+/// dark runs longer than [`MAX_NIGHT_INTERP_GAP_SECS`] and for all-dark inputs.
+/// Cite: EnergyPlus `WeatherManager.cc:1758`.
+const DEFAULT_OPAQUE_SKY_COVER_TENTHS: f64 = 5.0;
+
+/// Estimate opaque sky cover, in tenths, from the measured diffuse fraction.
+///
+/// A daytime row (`GHI >= 25 W/m²`) takes `N = 10 * (DHI / GHI)^2`, with the
+/// diffuse fraction clamped to `[0, 1]` so a cloud-edge row whose DHI exceeds
+/// its GHI reads ten tenths. A dark row inside a gap of at most 48 hours
+/// interpolates linearly in time between the surrounding daytime estimates; a
+/// leading or trailing dark run of at most 48 hours holds the nearest daytime
+/// estimate. A longer dark run (polar night) or an all-dark input takes
+/// EnergyPlus's missing-data default of 5.0 tenths, reported once at debug level
+/// for the file.
+///
+/// Interpolation uses each row's parsed timestamp. A run's duration is its row
+/// count times the source step, independently of the anchors' separation.
+fn estimate_opaque_sky_cover_from_solar(
+    ghi_w_m2: &[f64],
+    dhi_w_m2: &[f64],
+    timestamps: &[NaiveDateTime],
+    source_step_secs: u32,
+) -> Vec<f64> {
+    debug_assert_eq!(ghi_w_m2.len(), dhi_w_m2.len());
+    debug_assert_eq!(ghi_w_m2.len(), timestamps.len());
+    let n = ghi_w_m2.len();
+    let is_daytime = |i: usize| ghi_w_m2[i] >= DAYTIME_GHI_THRESHOLD_W_M2;
+
+    let mut cover = vec![0.0; n];
+    for (i, value) in cover.iter_mut().enumerate() {
+        if is_daytime(i) {
+            let diffuse_frac = (dhi_w_m2[i] / ghi_w_m2[i]).clamp(0.0, 1.0);
+            *value = (10.0 * diffuse_frac * diffuse_frac).clamp(0.0, 10.0);
+        }
+    }
+
+    let mut fallback_rows = 0usize;
+    let mut long_gaps = 0usize;
+    let mut start = 0usize;
+    while start < n {
+        if is_daytime(start) {
+            start += 1;
+            continue;
+        }
+        let mut end = start;
+        while end < n && !is_daytime(end) {
+            end += 1;
+        }
+        let run_len = end - start;
+        let gap_secs = run_len as u64 * u64::from(source_step_secs);
+        match (start.checked_sub(1), (end < n).then_some(end)) {
+            // An interior night: interpolate in time between the daytime
+            // estimates that bracket it, or take the default for polar night.
+            (Some(before), Some(after)) if gap_secs <= MAX_NIGHT_INTERP_GAP_SECS => {
+                let first = cover[before];
+                let last = cover[after];
+                let span = timestamps[after]
+                    .signed_duration_since(timestamps[before])
+                    .num_seconds();
+                debug_assert!(span > 0);
+                for (offset, value) in cover[start..end].iter_mut().enumerate() {
+                    let elapsed = timestamps[start + offset]
+                        .signed_duration_since(timestamps[before])
+                        .num_seconds();
+                    let fraction = elapsed as f64 / span as f64;
+                    *value = first + (last - first) * fraction;
+                }
+            }
+            // A leading or trailing dark run holds the nearest daytime
+            // estimate, so a short run at the year's edge does not reach across
+            // the wrap to the other end of the file.
+            (Some(before), None) if gap_secs <= MAX_NIGHT_INTERP_GAP_SECS => {
+                let held = cover[before];
+                cover[start..end].fill(held);
+            }
+            (None, Some(after)) if gap_secs <= MAX_NIGHT_INTERP_GAP_SECS => {
+                let held = cover[after];
+                cover[start..end].fill(held);
+            }
+            // Polar night, or an all-dark input: the missing-data default.
+            _ => {
+                long_gaps += 1;
+                fallback_rows += run_len;
+                cover[start..end].fill(DEFAULT_OPAQUE_SKY_COVER_TENTHS);
+            }
+        }
+        start = end;
+    }
+
+    if fallback_rows > 0 {
+        tracing::debug!(
+            fallback_rows,
+            long_gaps,
+            source_step_secs,
+            default_opaque_sky_cover_tenths = DEFAULT_OPAQUE_SKY_COVER_TENTHS,
+            "opaque sky cover: long dark runs take the missing-data default"
+        );
+    }
+
+    cover
 }
 
 /// Parse a ResStock simplified 8-column CSV weather file from a path.
@@ -125,7 +252,7 @@ pub fn parse_resstock_csv_str(
     let pressure_kpa = isa_pressure_kpa(elevation_m);
 
     // The maximum column index the parser reads, checked once.
-    let max_idx = *[
+    let max_idx = [
         col_indices.date_time,
         col_indices.dry_bulb,
         col_indices.rh,
@@ -135,9 +262,11 @@ pub fn parse_resstock_csv_str(
         col_indices.dni,
         col_indices.dhi,
     ]
-    .iter()
+    .into_iter()
+    .chain(col_indices.horizontal_infrared)
+    .chain(col_indices.opaque_sky_cover)
     .max()
-    .expect("non-empty array");
+    .expect("the required columns are present");
 
     // The columns are pushed directly, one pre-sized vector per field: no
     // intermediate row struct and no transpose pass. The data rows are the
@@ -150,7 +279,24 @@ pub fn parse_resstock_csv_str(
     let mut ghi_w_m2: Vec<f64> = Vec::with_capacity(data_rows);
     let mut dni_w_m2: Vec<f64> = Vec::with_capacity(data_rows);
     let mut dhi_w_m2: Vec<f64> = Vec::with_capacity(data_rows);
+    let mut horizontal_infrared_w_m2: Vec<f64> = Vec::with_capacity(data_rows);
+    // Only a file that carries the optional column fills this; the standard
+    // 8-column file allocates nothing for it.
+    let mut explicit_opaque_sky_cover: Vec<f64> = if col_indices.opaque_sky_cover.is_some() {
+        Vec::with_capacity(data_rows)
+    } else {
+        Vec::new()
+    };
     let mut record_stamps: Vec<crate::weather::RecordStamp> = Vec::with_capacity(data_rows);
+    // Only the solar cover estimator reads timestamps; an authoritative cover
+    // column avoids allocating this transient vector while still validating
+    // strictly increasing `date_time` via `previous_dt`.
+    let mut record_times: Vec<NaiveDateTime> = if col_indices.opaque_sky_cover.is_none() {
+        Vec::with_capacity(data_rows)
+    } else {
+        Vec::new()
+    };
+    let mut previous_dt: Option<NaiveDateTime> = None;
     let mut first_year: Option<i32> = None;
     // One scratch buffer reused for every row's fields.
     let mut fields: Vec<&str> = Vec::new();
@@ -183,6 +329,16 @@ pub fn parse_resstock_csv_str(
                 ))
             })?,
         };
+
+        if previous_dt.is_some_and(|previous| dt <= previous) {
+            return Err(WeatherError::Validation(format!(
+                "row {row_num}: date_time must be strictly increasing: {dt_str}"
+            )));
+        }
+        previous_dt = Some(dt);
+        if col_indices.opaque_sky_cover.is_none() {
+            record_times.push(dt);
+        }
 
         // ResStock uses end-of-interval timestamps (01:00 = hour 1).
         // EPW convention: hour 1..=24. ResStock 00:00 → hour 24 of prev day.
@@ -248,6 +404,33 @@ pub fn parse_resstock_csv_str(
             )));
         }
 
+        // Optional authoritative columns, when the header carries them: the
+        // infrared intensity is finite on (0, 700] W/m^2, and the opaque sky
+        // cover is in tenths on [0, 10]. Both fail closed, naming the row and
+        // the field.
+        let horizontal_infrared_value = match col_indices.horizontal_infrared {
+            Some(index) => {
+                let value = parse_optional_number(fields[index], row_num, "horizontal_infrared")?;
+                if !(value.is_finite() && value > 0.0 && value <= MAX_HORIZONTAL_INFRARED_W_M2) {
+                    return Err(WeatherError::Validation(format!(
+                        "row {row_num}: horizontal infrared radiation intensity out of range \
+                         (0, {MAX_HORIZONTAL_INFRARED_W_M2}] W/m^2: {value}"
+                    )));
+                }
+                value
+            }
+            None => 0.0,
+        };
+        if let Some(index) = col_indices.opaque_sky_cover {
+            let value = parse_optional_number(fields[index], row_num, "opaque_sky_cover")?;
+            if !(value.is_finite() && (0.0..=10.0).contains(&value)) {
+                return Err(WeatherError::Validation(format!(
+                    "row {row_num}: opaque sky cover out of range [0, 10] tenths: {value}"
+                )));
+            }
+            explicit_opaque_sky_cover.push(value);
+        }
+
         dry_bulb_c.push(dry_bulb_value);
         rel_humidity_pct.push(rh_value);
         wind_speed_m_s.push(wind_speed_value);
@@ -255,6 +438,7 @@ pub fn parse_resstock_csv_str(
         ghi_w_m2.push(ghi_value);
         dni_w_m2.push(dni_value);
         dhi_w_m2.push(dhi_value);
+        horizontal_infrared_w_m2.push(horizontal_infrared_value);
         record_stamps.push(crate::weather::RecordStamp {
             year,
             month: month as u8,
@@ -287,6 +471,18 @@ pub fn parse_resstock_csv_str(
         3600
     };
 
+    // Resolve opaque sky cover: the optional authoritative column when present,
+    // otherwise the location-independent diffuse-fraction estimate. The
+    // estimate always runs when the column is absent, even alongside an
+    // infrared column, so rows whose infrared intensity is below
+    // `compute_sky_temp_c`'s direct-measurement threshold still fall back to a
+    // cover value.
+    let opaque_sky_cover = if col_indices.opaque_sky_cover.is_some() {
+        explicit_opaque_sky_cover
+    } else {
+        estimate_opaque_sky_cover_from_solar(&ghi_w_m2, &dhi_w_m2, &record_times, source_step_secs)
+    };
+
     // Compute monthly dry-bulb averages for ground temperature.
     let records_per_hour = (3600.0 / source_step_secs as f64).round() as usize;
     let monthly_avg = monthly_average_dry_bulb(&dry_bulb_c, is_leap_year, records_per_hour)
@@ -304,11 +500,11 @@ pub fn parse_resstock_csv_str(
     for (i, stamp) in record_stamps.iter().enumerate() {
         let t_dp = magnus_dew_point_c(dry_bulb_c[i], rel_humidity_pct[i]);
         let t_sky = compute_sky_temp_c(
-            0.0,
+            horizontal_infrared_w_m2[i],
             dry_bulb_c[i],
             t_dp,
             rel_humidity_pct[i],
-            0.0,
+            opaque_sky_cover[i],
             SkyTempModel::default(),
         );
         let t_ground = interpolate_ground_temp_c(
@@ -358,8 +554,8 @@ pub fn parse_resstock_csv_str(
         dhi_w_m2,
         wind_speed_m_s,
         wind_dir_deg,
-        opaque_sky_cover: vec![0.0; n],
-        horizontal_infrared_w_m2: vec![0.0; n],
+        opaque_sky_cover,
+        horizontal_infrared_w_m2,
         sky_temp_c,
         ground_temp_c,
         liquid_precip_m: vec![0.0; n],
@@ -401,6 +597,12 @@ struct ColumnIndices {
     ghi: usize,
     dni: usize,
     dhi: usize,
+    /// The optional authoritative `Horizontal Infrared Radiation Intensity`
+    /// column, when the header carries exactly one.
+    horizontal_infrared: Option<usize>,
+    /// The optional authoritative `Opaque Sky Cover` column, when the header
+    /// carries exactly one. `Total Sky Cover` never matches.
+    opaque_sky_cover: Option<usize>,
 }
 
 /// Resolve column indices by case-insensitive partial matching.
@@ -426,13 +628,53 @@ fn resolve_columns(headers: &[&str]) -> Result<ColumnIndices, WeatherError> {
         ghi: find("global horizontal radiation")?,
         dni: find("direct normal radiation")?,
         dhi: find("diffuse horizontal radiation")?,
+        horizontal_infrared: find_optional_column(headers, "horizontal infrared")?,
+        opaque_sky_cover: find_optional_column(headers, "opaque sky cover")?,
     })
+}
+
+/// Resolve an optional authoritative column by case-insensitive partial match.
+///
+/// Returns `None` when no header matches. More than one matching header is an
+/// error: an ambiguous mapping would silently pick one of two authoritative
+/// columns, so the file fails closed instead.
+fn find_optional_column(headers: &[&str], pattern: &str) -> Result<Option<usize>, WeatherError> {
+    let pattern_lower = pattern.to_ascii_lowercase();
+    let mut matches = headers
+        .iter()
+        .enumerate()
+        .filter(|(_, header)| header.to_ascii_lowercase().contains(&pattern_lower))
+        .map(|(index, _)| index);
+    let first = matches.next();
+    if let (Some(first), Some(second)) = (first, matches.next()) {
+        return Err(WeatherError::Parse(format!(
+            "ResStock CSV has more than one column matching `{pattern}` (columns {} and {})",
+            first + 1,
+            second + 1
+        )));
+    }
+    Ok(first)
 }
 
 fn parse_field(raw: &str, row: usize, name: &str) -> Result<f64, WeatherError> {
     hares_types::parse_trimmed_f64(raw).ok_or_else(|| {
         WeatherError::Parse(format!(
             "row {row}: failed to parse `{name}` as a finite number: `{}`",
+            raw.trim()
+        ))
+    })
+}
+
+/// Parse a field of an optional authoritative column.
+///
+/// Unlike [`parse_field`], a syntactically numeric value that is not finite
+/// (`inf`, `nan`, or an overflowing literal) is returned rather than rejected
+/// here, so the caller's range check reports it as a validation failure naming
+/// the row and the field.
+fn parse_optional_number(raw: &str, row: usize, name: &str) -> Result<f64, WeatherError> {
+    raw.trim().parse::<f64>().map_err(|_| {
+        WeatherError::Parse(format!(
+            "row {row}: failed to parse `{name}` as a number: `{}`",
             raw.trim()
         ))
     })
@@ -452,6 +694,64 @@ mod tests {
     use super::*;
     use crate::epw::clark_allen_sky_temp_c;
 
+    /// The standard 8-column ResStock CSV header.
+    const STANDARD_HEADER: &str = concat!(
+        "date_time,Dry Bulb Temperature [°C],Relative Humidity [%],",
+        "Wind Speed [m/s],Wind Direction [Deg],",
+        "Global Horizontal Radiation [W/m2],",
+        "Direct Normal Radiation [W/m2],",
+        "Diffuse Horizontal Radiation [W/m2]"
+    );
+
+    /// The standard header with the given optional authoritative columns
+    /// appended, in order.
+    fn header_with(optional: &[&str]) -> String {
+        let mut header = STANDARD_HEADER.to_string();
+        for column in optional {
+            header.push(',');
+            header.push_str(column);
+        }
+        header
+    }
+
+    /// Join a header and pre-formatted data rows into a CSV string.
+    fn csv_with(header: &str, rows: &[String]) -> String {
+        let mut csv = String::from(header);
+        for row in rows {
+            csv.push('\n');
+            csv.push_str(row);
+        }
+        csv
+    }
+
+    /// Append one standard 8-column data row.
+    fn push_row(
+        lines: &mut Vec<String>,
+        dt: chrono::NaiveDateTime,
+        temp: f64,
+        rh: f64,
+        ghi: f64,
+        dni: f64,
+        dhi: f64,
+    ) {
+        lines.push(format!(
+            "{},{temp:.1},{rh:.1},3.0,180.0,{ghi:.1},{dni:.1},{dhi:.1}",
+            dt.format("%Y-%m-%d %H:%M:%S")
+        ));
+    }
+
+    /// Evaluate the estimator over consecutive timestamps at the source step.
+    fn estimate_cover(ghi: &[f64], dhi: &[f64], source_step_secs: u32) -> Vec<f64> {
+        let base = chrono::NaiveDate::from_ymd_opt(2005, 1, 1)
+            .unwrap()
+            .and_hms_opt(1, 0, 0)
+            .unwrap();
+        let timestamps: Vec<NaiveDateTime> = (0..ghi.len())
+            .map(|i| base + chrono::TimeDelta::seconds(i as i64 * i64::from(source_step_secs)))
+            .collect();
+        super::estimate_opaque_sky_cover_from_solar(ghi, dhi, &timestamps, source_step_secs)
+    }
+
     /// Build a synthetic ResStock CSV with the given number of hourly rows.
     ///
     /// Uses end-of-interval timestamps starting at `2005-01-01 01:00:00`,
@@ -460,14 +760,7 @@ mod tests {
         use chrono::{NaiveDate, TimeDelta};
 
         let mut lines = Vec::with_capacity(rows + 1);
-        lines.push(
-            "date_time,Dry Bulb Temperature [°C],Relative Humidity [%],\
-             Wind Speed [m/s],Wind Direction [Deg],\
-             Global Horizontal Radiation [W/m2],\
-             Direct Normal Radiation [W/m2],\
-             Diffuse Horizontal Radiation [W/m2]"
-                .to_string(),
-        );
+        lines.push(STANDARD_HEADER.to_string());
 
         let base = NaiveDate::from_ymd_opt(2005, 1, 1)
             .unwrap()
@@ -478,33 +771,62 @@ mod tests {
             let dt = base + TimeDelta::hours(i as i64);
             let hour_of_day = dt.format("%H").to_string().parse::<u32>().unwrap();
             let temp = 10.0 + 5.0 * (2.0 * std::f64::consts::PI * i as f64 / 24.0).sin();
-            let rh = 60.0;
-            let wind = 3.0;
-            let wind_dir = 180.0;
-            let ghi = if (7..=18).contains(&hour_of_day) {
-                400.0
+            let (ghi, dni, dhi) = if (7..=18).contains(&hour_of_day) {
+                (400.0, 600.0, 100.0)
             } else {
-                0.0
+                (0.0, 0.0, 0.0)
             };
-            let dni = if (7..=18).contains(&hour_of_day) {
-                600.0
-            } else {
-                0.0
-            };
-            let dhi = if (7..=18).contains(&hour_of_day) {
-                100.0
-            } else {
-                0.0
-            };
-
-            lines.push(format!(
-                "{},{temp:.1},{rh:.1},{wind:.1},{wind_dir:.1},\
-                 {ghi:.1},{dni:.1},{dhi:.1}",
-                dt.format("%Y-%m-%d %H:%M:%S")
-            ));
+            push_row(&mut lines, dt, temp, 60.0, ghi, dni, dhi);
         }
 
         lines.join("\n")
+    }
+
+    /// Build a full-year (8760-row) standard 8-column CSV with a constant air
+    /// state and the given daytime global and diffuse irradiance. A full year
+    /// makes the parser infer a one-hour step, so the night runs stay inside
+    /// the interpolation cap.
+    fn build_year_csv(ghi_day: f64, dhi_day: f64) -> String {
+        use chrono::{NaiveDate, TimeDelta};
+
+        let mut lines = Vec::with_capacity(8761);
+        lines.push(STANDARD_HEADER.to_string());
+        let base = NaiveDate::from_ymd_opt(2005, 1, 1)
+            .unwrap()
+            .and_hms_opt(1, 0, 0)
+            .unwrap();
+        for i in 0..8760 {
+            let dt = base + TimeDelta::hours(i as i64);
+            let hour_of_day = dt.format("%H").to_string().parse::<u32>().unwrap();
+            let (ghi, dni, dhi) = if (7..=18).contains(&hour_of_day) {
+                (ghi_day, ghi_day, dhi_day)
+            } else {
+                (0.0, 0.0, 0.0)
+            };
+            push_row(&mut lines, dt, 20.0, 50.0, ghi, dni, dhi);
+        }
+        lines.join("\n")
+    }
+
+    /// Three consecutive daytime rows with the given optional trailing fields.
+    fn daytime_rows(trailing: &[&str]) -> Vec<String> {
+        (0..3)
+            .map(|i| {
+                let dt = chrono::NaiveDate::from_ymd_opt(2005, 1, 1)
+                    .unwrap()
+                    .and_hms_opt(8 + i, 0, 0)
+                    .unwrap();
+                let mut row = format!(
+                    "{},20.0,50.0,3.0,180.0,400.0,400.0,100.0",
+                    dt.format("%Y-%m-%d %H:%M:%S")
+                );
+                for field in trailing {
+                    row.push(',');
+                    row.push_str(field);
+                }
+                row
+            })
+            .collect()
     }
 
     #[test]
@@ -532,16 +854,28 @@ mod tests {
             "sea-level pressure should be ~101.325 kPa, got {p}"
         );
 
-        // All horizontal infrared should be 0.0 (placeholder).
+        // The standard 8-column file carries no infrared column, so the
+        // placeholder keeps `compute_sky_temp_c` on the sky-cover model.
         assert!(
             result.horizontal_infrared_w_m2.iter().all(|&v| v == 0.0),
-            "horizontal IR should be 0.0 placeholder"
+            "horizontal IR should be 0.0 when the file has no IR column"
         );
 
-        // All opaque sky cover should be 0.0 (placeholder).
+        // The daytime rows read N = 10 * (100 / 400)^2 = 0.625 tenths, and every
+        // daytime anchor is 0.625, so the interpolated night rows match too.
         assert!(
-            result.opaque_sky_cover.iter().all(|&v| v == 0.0),
-            "opaque sky cover should be 0.0 placeholder"
+            result
+                .opaque_sky_cover
+                .iter()
+                .all(|&v| (v - 0.625).abs() < 1e-12),
+            "a 0.25 diffuse fraction should estimate 0.625 tenths of cover"
+        );
+        assert!(
+            result
+                .opaque_sky_cover
+                .iter()
+                .all(|&v| v.is_finite() && (0.0..=10.0).contains(&v)),
+            "opaque sky cover stays finite in [0, 10] tenths"
         );
 
         // All precipitation should be 0.0 (placeholder).
@@ -633,21 +967,45 @@ mod tests {
         }
     }
 
+    /// The parser feeds the resolved opaque sky cover and horizontal infrared
+    /// into `compute_sky_temp_c`: a clear-sky file matches Clark-Allen, and a
+    /// cloudy file matches the cloud-corrected cascade and stays warmer.
     #[test]
-    fn sky_temp_uses_clark_allen() {
-        // Verify the parser produces sky temps consistent with Clark-Allen.
-        let csv = build_test_csv(8760);
-        let result = parse_resstock_csv_str(&csv, 0.0, 39.7, -105.0, -7.0).expect("should parse");
-
-        for i in 0..result.len() {
-            let t_db = result.dry_bulb_c[i];
-            let t_dp = result.dew_point_c[i];
-            let expected = clark_allen_sky_temp_c(t_db, t_dp);
+    fn sky_temp_follows_the_resolved_cover_cascade() {
+        let clear = parse_resstock_csv_str(&build_year_csv(400.0, 0.0), 0.0, 39.7, -105.0, -7.0)
+            .expect("the clear-sky CSV parses");
+        assert!(
+            clear.opaque_sky_cover.iter().all(|&v| v == 0.0),
+            "a zero diffuse fraction estimates zero cover"
+        );
+        for i in 0..clear.len() {
+            let expected = clark_allen_sky_temp_c(clear.dry_bulb_c[i], clear.dew_point_c[i]);
             assert!(
-                (result.sky_temp_c[i] - expected).abs() < 0.01,
-                "row {i}: sky temp {}, expected Clark-Allen {}",
-                result.sky_temp_c[i],
-                expected
+                (clear.sky_temp_c[i] - expected).abs() < 1e-9,
+                "row {i}: clear-sky sky temp {} should equal Clark-Allen {expected}",
+                clear.sky_temp_c[i]
+            );
+        }
+
+        let cloudy = parse_resstock_csv_str(&build_year_csv(400.0, 400.0), 0.0, 39.7, -105.0, -7.0)
+            .expect("the overcast CSV parses");
+        for i in 0..cloudy.len() {
+            let expected = compute_sky_temp_c(
+                0.0,
+                cloudy.dry_bulb_c[i],
+                cloudy.dew_point_c[i],
+                cloudy.rel_humidity_pct[i],
+                cloudy.opaque_sky_cover[i],
+                SkyTempModel::default(),
+            );
+            assert_eq!(
+                cloudy.sky_temp_c[i], expected,
+                "row {i}: the resolved cover feeds compute_sky_temp_c"
+            );
+            let clear_value = clark_allen_sky_temp_c(cloudy.dry_bulb_c[i], cloudy.dew_point_c[i]);
+            assert!(
+                cloudy.sky_temp_c[i] > clear_value,
+                "row {i}: cloud cover should warm the sky above the clear-sky value"
             );
         }
     }
@@ -807,14 +1165,7 @@ Diffuse Horizontal Radiation [W/m2]
         let total_rows = 366 * rows_per_day;
 
         let mut lines = Vec::with_capacity(total_rows + 1);
-        lines.push(
-            "date_time,Dry Bulb Temperature [°C],Relative Humidity [%],\
-             Wind Speed [m/s],Wind Direction [Deg],\
-             Global Horizontal Radiation [W/m2],\
-             Direct Normal Radiation [W/m2],\
-             Diffuse Horizontal Radiation [W/m2]"
-                .to_string(),
-        );
+        lines.push(STANDARD_HEADER.to_string());
 
         let base = NaiveDate::from_ymd_opt(2004, 1, 1)
             .unwrap()
@@ -1033,6 +1384,629 @@ Diffuse Horizontal Radiation [W/m2]
         assert_eq!(
             err.to_string(),
             format!("parse error: row 2: failed to parse date_time `{rejected}`: {cause}")
+        );
+    }
+
+    /// The daytime estimate is `10 * (DHI / GHI)^2`, clamped to ten tenths on a
+    /// cloud-edge row whose diffuse irradiance exceeds its global irradiance.
+    #[test]
+    fn solar_diffuse_fraction_estimates_clear_partly_cloudy_and_overcast_cover() {
+        let ghi = [400.0, 400.0, 400.0, 400.0, 0.0];
+        let dhi = [60.0, 280.0, 400.0, 480.0, 0.0];
+        let cover = estimate_cover(&ghi, &dhi, 3600);
+        // kd = 0.15 -> 0.225; kd = 0.70 -> 4.9; kd = 1.0 -> 10.0; kd > 1 clamps.
+        assert!((cover[0] - 0.225).abs() < 1e-12, "clear: {}", cover[0]);
+        assert!(
+            (cover[1] - 4.9).abs() < 1e-12,
+            "partly cloudy: {}",
+            cover[1]
+        );
+        assert!((cover[2] - 10.0).abs() < 1e-12, "overcast: {}", cover[2]);
+        assert!(
+            (cover[3] - 10.0).abs() < 1e-12,
+            "a cloud edge clamps to ten: {}",
+            cover[3]
+        );
+        assert!(
+            (cover[4] - 10.0).abs() < 1e-12,
+            "the trailing dark row holds the nearest estimate: {}",
+            cover[4]
+        );
+        assert!(
+            cover
+                .iter()
+                .all(|value| value.is_finite() && (0.0..=10.0).contains(value))
+        );
+    }
+
+    /// GHI at the threshold is a daytime anchor; a lower row is dark and
+    /// holds that anchor at the file's trailing edge.
+    #[test]
+    fn solar_daytime_threshold_is_inclusive() {
+        let cover = estimate_cover(&[25.0, 24.9], &[12.5, 0.0], 3600);
+        assert_eq!(cover, vec![2.5, 2.5]);
+    }
+
+    /// Night runs of at most 48 hours interpolate linearly in time between the
+    /// bracketing daytime estimates; a run of 49 hours or more takes the
+    /// missing-data default. The 48-hour boundary is measured as the number of
+    /// dark rows times the source step.
+    #[test]
+    fn night_cover_interpolates_across_a_forty_eight_hour_gap_and_defaults_beyond_it() {
+        // A clear daytime anchor, then dark rows, then an overcast anchor.
+        let build = |dark_rows: usize| {
+            let mut ghi = vec![400.0];
+            let mut dhi = vec![0.0];
+            ghi.extend(std::iter::repeat_n(0.0, dark_rows));
+            dhi.extend(std::iter::repeat_n(0.0, dark_rows));
+            ghi.push(400.0);
+            dhi.push(400.0);
+            (ghi, dhi)
+        };
+
+        let (ghi, dhi) = build(48);
+        let cover = estimate_cover(&ghi, &dhi, 3600);
+        assert_eq!(cover.len(), 50);
+        assert!(
+            (cover[1] - 10.0 / 49.0).abs() < 1e-12,
+            "first dark row: {}",
+            cover[1]
+        );
+        assert!(
+            (cover[48] - 10.0 * 48.0 / 49.0).abs() < 1e-12,
+            "last dark row: {}",
+            cover[48]
+        );
+        assert_eq!(cover[0], 0.0);
+        assert_eq!(cover[49], 10.0);
+
+        let (ghi, dhi) = build(49);
+        let cover = estimate_cover(&ghi, &dhi, 3600);
+        assert!(
+            cover[1..=49].iter().all(|&value| value == 5.0),
+            "a 49-hour dark run takes the default"
+        );
+        assert_eq!(cover[0], 0.0);
+        assert_eq!(cover[50], 10.0);
+
+        // At 1800 s the same 48-hour cap is 96 dark rows.
+        let (ghi, dhi) = build(96);
+        let cover = estimate_cover(&ghi, &dhi, 1800);
+        assert!(
+            (cover[1] - 10.0 / 97.0).abs() < 1e-12,
+            "first dark row at 1800 s: {}",
+            cover[1]
+        );
+        let (ghi, dhi) = build(97);
+        let cover = estimate_cover(&ghi, &dhi, 1800);
+        assert!(
+            cover[1..=97].iter().all(|&value| value == 5.0),
+            "97 dark rows at 1800 s is more than 48 hours and takes the default"
+        );
+    }
+
+    /// Night interpolation uses the parsed timestamps, not row positions, when
+    /// an otherwise valid input has missing rows between its daytime anchors.
+    #[test]
+    fn night_cover_interpolates_by_timestamp_across_missing_rows() {
+        let rows = vec![
+            "2005-01-01 01:00:00,20.0,50.0,3.0,180.0,400.0,400.0,0.0".to_string(),
+            "2005-01-01 02:00:00,20.0,50.0,3.0,180.0,0.0,0.0,0.0".to_string(),
+            "2005-01-01 03:00:00,20.0,50.0,3.0,180.0,0.0,0.0,0.0".to_string(),
+            "2005-01-01 06:00:00,20.0,50.0,3.0,180.0,400.0,400.0,400.0".to_string(),
+            "2005-01-01 07:00:00,20.0,50.0,3.0,180.0,400.0,400.0,400.0".to_string(),
+            "2005-01-01 08:00:00,20.0,50.0,3.0,180.0,400.0,400.0,400.0".to_string(),
+            "2005-01-01 09:00:00,20.0,50.0,3.0,180.0,400.0,400.0,400.0".to_string(),
+        ];
+        let parsed = parse_resstock_csv_str(&csv_with(STANDARD_HEADER, &rows), 0.0, 0.0, 0.0, 0.0)
+            .expect("the CSV parses");
+
+        // The 02:00 and 03:00 rows are one and two hours into the five-hour
+        // interval between the 01:00 clear and 06:00 overcast anchors.
+        assert_eq!(parsed.opaque_sky_cover[1], 2.0);
+        assert_eq!(parsed.opaque_sky_cover[2], 4.0);
+    }
+
+    /// Non-increasing timestamps are rejected before they can produce a
+    /// zero or negative interpolation span.
+    #[test]
+    fn non_increasing_timestamps_fail_closed() {
+        let rows = vec![
+            "2005-01-01 01:00:00,20.0,50.0,3.0,180.0,400.0,400.0,0.0".to_string(),
+            "2005-01-01 03:00:00,20.0,50.0,3.0,180.0,0.0,0.0,0.0".to_string(),
+            "2005-01-01 02:00:00,20.0,50.0,3.0,180.0,0.0,0.0,0.0".to_string(),
+            "2005-01-01 06:00:00,20.0,50.0,3.0,180.0,400.0,400.0,400.0".to_string(),
+            "2005-01-01 07:00:00,20.0,50.0,3.0,180.0,400.0,400.0,400.0".to_string(),
+            "2005-01-01 08:00:00,20.0,50.0,3.0,180.0,400.0,400.0,400.0".to_string(),
+            "2005-01-01 09:00:00,20.0,50.0,3.0,180.0,400.0,400.0,400.0".to_string(),
+        ];
+        let err = parse_resstock_csv_str(&csv_with(STANDARD_HEADER, &rows), 0.0, 0.0, 0.0, 0.0)
+            .expect_err("a backwards timestamp must fail");
+        assert!(matches!(err, WeatherError::Validation(_)), "{err:?}");
+        assert!(err.to_string().contains("row 4"), "{err}");
+        assert!(err.to_string().contains("strictly increasing"), "{err}");
+
+        // Equality is rejected just like backwards time, so interpolation never
+        // receives duplicate records or a zero span between daytime anchors.
+        let mut duplicate_rows = rows;
+        duplicate_rows[2] =
+            duplicate_rows[2].replacen("2005-01-01 02:00:00", "2005-01-01 03:00:00", 1);
+        let err = parse_resstock_csv_str(
+            &csv_with(STANDARD_HEADER, &duplicate_rows),
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        )
+        .expect_err("a duplicate timestamp must fail");
+        assert!(matches!(err, WeatherError::Validation(_)), "{err:?}");
+        assert!(err.to_string().contains("row 4"), "{err}");
+        assert!(err.to_string().contains("strictly increasing"), "{err}");
+
+        // Strictly increasing timestamp validation still runs when an
+        // authoritative `Opaque Sky Cover` column bypasses the solar estimator.
+        let cover_header = header_with(&["Opaque Sky Cover [tenths]"]);
+        let cover_rows: Vec<String> = duplicate_rows
+            .iter()
+            .map(|row| format!("{row},5.0"))
+            .collect();
+        let err = parse_resstock_csv_str(&csv_with(&cover_header, &cover_rows), 0.0, 0.0, 0.0, 0.0)
+            .expect_err("a duplicate timestamp must still fail with authoritative cover");
+        assert!(matches!(err, WeatherError::Validation(_)), "{err:?}");
+        assert!(err.to_string().contains("row 4"), "{err}");
+        assert!(err.to_string().contains("strictly increasing"), "{err}");
+    }
+
+    /// A leading or trailing dark run holds the nearest daytime estimate, so a
+    /// short run at the year's edge does not reach across the file. A run longer
+    /// than the cap defaults at the edge just as it does between anchors.
+    #[test]
+    fn leading_and_trailing_dark_runs_hold_the_nearest_daytime_estimate() {
+        let ghi = [0.0, 0.0, 0.0, 400.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let dhi = [0.0, 0.0, 0.0, 400.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let cover = estimate_cover(&ghi, &dhi, 3600);
+        assert_eq!(cover, vec![10.0; 10]);
+
+        // The cap is inclusive at both edges: 48 dark hours on either side of
+        // one overcast anchor hold its estimate rather than taking the default.
+        let mut ghi = vec![0.0; 48];
+        let mut dhi = vec![0.0; 48];
+        ghi.push(400.0);
+        dhi.push(400.0);
+        ghi.extend(std::iter::repeat_n(0.0, 48));
+        dhi.extend(std::iter::repeat_n(0.0, 48));
+        let cover = estimate_cover(&ghi, &dhi, 3600);
+        assert_eq!(cover, vec![10.0; 97]);
+
+        // A leading run longer than the cap takes the missing-data default.
+        let mut ghi = vec![0.0; 49];
+        let mut dhi = vec![0.0; 49];
+        ghi.push(400.0);
+        dhi.push(400.0);
+        let cover = estimate_cover(&ghi, &dhi, 3600);
+        assert!(
+            cover[..49].iter().all(|&value| value == 5.0),
+            "a leading polar-night run takes the default"
+        );
+        assert_eq!(cover[49], 10.0);
+
+        // A trailing run longer than the cap also takes the default rather
+        // than holding the last daytime estimate indefinitely.
+        let mut ghi = vec![400.0];
+        let mut dhi = vec![400.0];
+        ghi.extend(std::iter::repeat_n(0.0, 49));
+        dhi.extend(std::iter::repeat_n(0.0, 49));
+        let cover = estimate_cover(&ghi, &dhi, 3600);
+        assert_eq!(cover[0], 10.0);
+        assert!(cover[1..].iter().all(|&value| value == 5.0));
+    }
+
+    /// An all-dark file takes the missing-data default, reported once at debug
+    /// level and never at warning level.
+    #[test]
+    fn all_dark_input_uses_the_missing_data_default_and_logs_once() {
+        let csv = csv_with(
+            STANDARD_HEADER,
+            &[
+                "2005-01-01 01:00:00,5.0,60.0,3.0,180.0,0.0,0.0,0.0".to_string(),
+                "2005-01-01 02:00:00,5.0,60.0,3.0,180.0,0.0,0.0,0.0".to_string(),
+            ],
+        );
+        let warnings = crate::hpxml::test_support::captured_warnings(|| {
+            let parsed =
+                parse_resstock_csv_str(&csv, 0.0, 0.0, 0.0, 0.0).expect("an all-dark file parses");
+            assert_eq!(parsed.opaque_sky_cover, vec![5.0, 5.0]);
+        });
+        assert!(
+            warnings.is_empty(),
+            "the missing-data default is not a warning: {warnings}"
+        );
+
+        let debug = crate::hpxml::test_support::captured_debug(|| {
+            let _ =
+                parse_resstock_csv_str(&csv, 0.0, 0.0, 0.0, 0.0).expect("an all-dark file parses");
+        });
+        // The structured field, not the message prose, is the contract: exactly
+        // one aggregate event carries the fallback count.
+        assert_eq!(
+            debug.matches("fallback_rows").count(),
+            1,
+            "one aggregate debug event per file: {debug}"
+        );
+        assert!(
+            debug.contains("fallback_rows=2"),
+            "the event carries the number of defaulted rows: {debug}"
+        );
+    }
+
+    /// Separate polar-night runs share one aggregate event carrying their
+    /// total row and gap counts, rather than logging once per gap or per row.
+    #[test]
+    fn multiple_long_dark_runs_share_one_aggregate_debug_event() {
+        let mut ghi = vec![400.0];
+        let mut dhi = vec![0.0];
+        for _ in 0..2 {
+            ghi.extend(std::iter::repeat_n(0.0, 49));
+            dhi.extend(std::iter::repeat_n(0.0, 49));
+            ghi.push(400.0);
+            dhi.push(400.0);
+        }
+        let debug = crate::hpxml::test_support::captured_debug(|| {
+            let cover = estimate_cover(&ghi, &dhi, 3600);
+            assert_eq!(cover.iter().filter(|&&value| value == 5.0).count(), 98);
+        });
+        assert_eq!(debug.matches("fallback_rows").count(), 1, "{debug}");
+        assert!(debug.contains("fallback_rows=98"), "{debug}");
+        assert!(debug.contains("long_gaps=2"), "{debug}");
+    }
+
+    /// Parsing an overcast file gives a warmer sky than the identical air state
+    /// under a clear sky.
+    #[test]
+    fn overcast_sky_temp_is_warmer_than_clear_at_the_same_air_state() {
+        let clear = parse_resstock_csv_str(&build_year_csv(400.0, 0.0), 0.0, 0.0, 0.0, 0.0)
+            .expect("the clear-sky CSV parses");
+        let overcast = parse_resstock_csv_str(&build_year_csv(400.0, 400.0), 0.0, 0.0, 0.0, 0.0)
+            .expect("the overcast CSV parses");
+        assert!(clear.opaque_sky_cover.iter().all(|&value| value == 0.0));
+        assert!(overcast.opaque_sky_cover.iter().all(|&value| value == 10.0));
+        for i in 0..clear.len() {
+            assert_eq!(clear.dry_bulb_c[i], overcast.dry_bulb_c[i]);
+            assert_eq!(clear.rel_humidity_pct[i], overcast.rel_humidity_pct[i]);
+            assert!(
+                overcast.sky_temp_c[i] > clear.sky_temp_c[i],
+                "row {i}: overcast sky {} should be warmer than clear sky {}",
+                overcast.sky_temp_c[i],
+                clear.sky_temp_c[i]
+            );
+        }
+    }
+
+    /// The optional authoritative columns supply the cover and the infrared
+    /// intensity, and the parser feeds both into `compute_sky_temp_c`.
+    #[test]
+    fn optional_authoritative_columns_supply_the_cover_and_infrared() {
+        let header = header_with(&[
+            "Horizontal Infrared Radiation Intensity [W/m2]",
+            "Opaque Sky Cover [tenths]",
+        ]);
+        let csv = csv_with(&header, &daytime_rows(&["200.0", "7.0"]));
+        let parsed = parse_resstock_csv_str(&csv, 0.0, 0.0, 0.0, 0.0).expect("the CSV parses");
+        assert!(
+            parsed
+                .horizontal_infrared_w_m2
+                .iter()
+                .all(|&value| value == 200.0)
+        );
+        assert!(parsed.opaque_sky_cover.iter().all(|&value| value == 7.0));
+        for i in 0..parsed.len() {
+            let expected = compute_sky_temp_c(
+                200.0,
+                parsed.dry_bulb_c[i],
+                parsed.dew_point_c[i],
+                parsed.rel_humidity_pct[i],
+                7.0,
+                SkyTempModel::default(),
+            );
+            assert_eq!(parsed.sky_temp_c[i], expected, "row {i}");
+        }
+    }
+
+    /// Each optional column works alone as well as together: the cover column
+    /// supplies the cover with a zero infrared placeholder, and the infrared
+    /// column leaves the solar cover estimate active.
+    #[test]
+    fn optional_columns_work_independently() {
+        // (optional columns, trailing fields, expected IR, expected cover)
+        // The solar estimate for GHI 400 / DHI 100 is 10 * 0.25^2 = 0.625.
+        let cases: &[(&[&str], &[&str], f64, f64)] = &[
+            (&[], &[], 0.0, 0.625),
+            (
+                &["Horizontal Infrared Radiation Intensity [W/m2]"],
+                &["200.0"],
+                200.0,
+                0.625,
+            ),
+            (
+                &["HORIZONTAL INFRARED RADIATION INTENSITY [W/m2]"],
+                &["30.0"],
+                30.0,
+                0.625,
+            ),
+            // The infrared upper bound is inclusive at 700 W/m^2.
+            (
+                &["Horizontal Infrared Radiation Intensity [W/m2]"],
+                &["700.0"],
+                700.0,
+                0.625,
+            ),
+            (&["Opaque Sky Cover [tenths]"], &["7.0"], 0.0, 7.0),
+            // The cover range is inclusive: zero and ten tenths are valid.
+            (&["opaque sky cover [tenths]"], &["0.0"], 0.0, 0.0),
+            (&["Opaque Sky Cover [tenths]"], &["10.0"], 0.0, 10.0),
+            (
+                &[
+                    "Horizontal Infrared Radiation Intensity [W/m2]",
+                    "Opaque Sky Cover [tenths]",
+                ],
+                &["200.0", "7.0"],
+                200.0,
+                7.0,
+            ),
+        ];
+        for (optional, trailing, expected_ir, expected_cover) in cases {
+            let csv = csv_with(&header_with(optional), &daytime_rows(trailing));
+            let parsed = parse_resstock_csv_str(&csv, 0.0, 0.0, 0.0, 0.0)
+                .unwrap_or_else(|err| panic!("case {optional:?}: {err}"));
+            assert!(
+                parsed
+                    .horizontal_infrared_w_m2
+                    .iter()
+                    .all(|&value| value == *expected_ir),
+                "case {optional:?}: infrared"
+            );
+            assert!(
+                parsed
+                    .opaque_sky_cover
+                    .iter()
+                    .all(|&value| value == *expected_cover),
+                "case {optional:?}: cover"
+            );
+            for i in 0..parsed.len() {
+                let expected_sky = compute_sky_temp_c(
+                    *expected_ir,
+                    parsed.dry_bulb_c[i],
+                    parsed.dew_point_c[i],
+                    parsed.rel_humidity_pct[i],
+                    *expected_cover,
+                    SkyTempModel::default(),
+                );
+                assert_eq!(
+                    parsed.sky_temp_c[i], expected_sky,
+                    "case {optional:?}, row {i}: the resolved inputs drive sky temperature"
+                );
+            }
+        }
+    }
+
+    /// At and above 50 W/m^2 the infrared intensity is a direct measurement and
+    /// wins over the cover column; below it the cover column decides.
+    #[test]
+    fn infrared_at_or_above_fifty_wins_over_the_cover_column() {
+        let header = header_with(&[
+            "Horizontal Infrared Radiation Intensity [W/m2]",
+            "Opaque Sky Cover [tenths]",
+        ]);
+        let sky = |ir: &str, cover: &str| {
+            let csv = csv_with(&header, &daytime_rows(&[ir, cover]));
+            parse_resstock_csv_str(&csv, 0.0, 0.0, 0.0, 0.0)
+                .expect("the CSV parses")
+                .sky_temp_c
+        };
+        assert_eq!(sky("50.0", "0.0"), sky("50.0", "10.0"));
+        assert_eq!(sky("200.0", "0.0"), sky("200.0", "10.0"));
+        let clear = sky("49.9", "0.0");
+        let overcast = sky("49.9", "10.0");
+        for i in 0..clear.len() {
+            assert!(
+                overcast[i] > clear[i],
+                "row {i}: below the threshold the cover column warms the sky"
+            );
+        }
+    }
+
+    /// Invalid optional values fail closed with a located validation error.
+    /// Malformed values are parse failures, while non-finite and out-of-range
+    /// values (including infrared above the 700 W/m^2 ceiling) are validation
+    /// failures.
+    #[test]
+    fn optional_authoritative_columns_fail_closed_on_invalid_values() {
+        let ir_header = header_with(&["Horizontal Infrared Radiation Intensity [W/m2]"]);
+        let cover_header = header_with(&["Opaque Sky Cover [tenths]"]);
+        let cases: &[(&str, &str, &str, &str)] = &[
+            (ir_header.as_str(), "0.0", "horizontal infrared", "(0, 700]"),
+            (
+                ir_header.as_str(),
+                "-5.0",
+                "horizontal infrared",
+                "(0, 700]",
+            ),
+            (
+                ir_header.as_str(),
+                "700.01",
+                "horizontal infrared",
+                "(0, 700]",
+            ),
+            (ir_header.as_str(), "1e9", "horizontal infrared", "(0, 700]"),
+            (ir_header.as_str(), "nan", "horizontal infrared", "(0, 700]"),
+            (ir_header.as_str(), "inf", "horizontal infrared", "(0, 700]"),
+            (cover_header.as_str(), "-0.1", "opaque sky cover", "[0, 10]"),
+            (cover_header.as_str(), "10.1", "opaque sky cover", "[0, 10]"),
+            (cover_header.as_str(), "inf", "opaque sky cover", "[0, 10]"),
+        ];
+        for (header, value, field, range) in cases {
+            let csv = csv_with(header, &daytime_rows(&[value]));
+            let err = parse_resstock_csv_str(&csv, 0.0, 0.0, 0.0, 0.0)
+                .expect_err("an invalid optional value must fail");
+            assert!(
+                matches!(err, WeatherError::Validation(_)),
+                "case {value}: expected Validation, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains(field),
+                "case {value}: the error names the field: {err}"
+            );
+            assert!(
+                err.to_string().contains(range),
+                "case {value}: the error names the valid range {range}: {err}"
+            );
+            assert!(
+                err.to_string().contains("row 2"),
+                "case {value}: the error names the row: {err}"
+            );
+        }
+
+        for (header, field) in [
+            (ir_header.as_str(), "horizontal_infrared"),
+            (cover_header.as_str(), "opaque_sky_cover"),
+        ] {
+            let csv = csv_with(header, &daytime_rows(&["not-a-number"]));
+            let err = parse_resstock_csv_str(&csv, 0.0, 0.0, 0.0, 0.0)
+                .expect_err("a malformed optional value must fail");
+            assert!(
+                matches!(err, WeatherError::Parse(_)),
+                "case {field}: expected Parse, got {err:?}"
+            );
+            assert!(err.to_string().contains(field), "{err}");
+            assert!(err.to_string().contains("row 2"), "{err}");
+        }
+    }
+
+    /// A row that omits a declared optional value is a located parse error,
+    /// not an out-of-bounds read or an implicit estimate for that field.
+    #[test]
+    fn missing_optional_values_fail_closed() {
+        for optional in [
+            "Horizontal Infrared Radiation Intensity [W/m2]",
+            "Opaque Sky Cover [tenths]",
+        ] {
+            let csv = csv_with(&header_with(&[optional]), &daytime_rows(&[]));
+            let err = parse_resstock_csv_str(&csv, 0.0, 0.0, 0.0, 0.0)
+                .expect_err("a declared optional column needs a value on every row");
+            assert!(matches!(err, WeatherError::Parse(_)), "{err:?}");
+            assert!(err.to_string().contains("row 2"), "{err}");
+        }
+    }
+
+    /// An ambiguous optional header fails closed rather than silently choosing
+    /// one of two authoritative columns.
+    #[test]
+    fn duplicate_optional_authoritative_headers_fail_closed() {
+        for (header, value, pattern) in [
+            (
+                header_with(&[
+                    "Horizontal Infrared Radiation Intensity [W/m2]",
+                    "Horizontal Infrared Radiation Intensity [W/m2]",
+                ]),
+                "200.0",
+                "horizontal infrared",
+            ),
+            (
+                header_with(&["Opaque Sky Cover [tenths]", "Opaque Sky Cover [tenths]"]),
+                "5.0",
+                "opaque sky cover",
+            ),
+        ] {
+            let csv = csv_with(&header, &daytime_rows(&[value, value]));
+            let err = parse_resstock_csv_str(&csv, 0.0, 0.0, 0.0, 0.0)
+                .expect_err("a duplicate optional header must fail");
+            assert!(
+                matches!(err, WeatherError::Parse(_)),
+                "expected Parse, got {err:?}"
+            );
+            assert!(
+                err.to_string()
+                    .contains(&format!("more than one column matching `{pattern}`")),
+                "{err}"
+            );
+        }
+    }
+
+    /// A `Total Sky Cover` column is not opaque sky cover: the solar estimate
+    /// stays active, and when both columns are present the opaque one decides.
+    #[test]
+    fn total_sky_cover_is_not_treated_as_opaque_sky_cover() {
+        let header = header_with(&["Total Sky Cover [tenths]"]);
+        let csv = csv_with(&header, &daytime_rows(&["9.0"]));
+        let parsed = parse_resstock_csv_str(&csv, 0.0, 0.0, 0.0, 0.0).expect("the CSV parses");
+        assert!(
+            parsed
+                .opaque_sky_cover
+                .iter()
+                .all(|&value| (value - 0.625).abs() < 1e-12),
+            "a Total Sky Cover column leaves the solar estimate active"
+        );
+
+        let header = header_with(&["Total Sky Cover [tenths]", "Opaque Sky Cover [tenths]"]);
+        let csv = csv_with(&header, &daytime_rows(&["9.0", "3.0"]));
+        let parsed = parse_resstock_csv_str(&csv, 0.0, 0.0, 0.0, 0.0).expect("the CSV parses");
+        assert!(
+            parsed.opaque_sky_cover.iter().all(|&value| value == 3.0),
+            "when both columns are present the Opaque Sky Cover column decides"
+        );
+    }
+
+    /// Real ResStock AMY files parse with bounded cover: the cloudy file has a
+    /// higher mean than the sunny one, and the polar-night file falls back to
+    /// the missing-data default across its longest dark run.
+    #[test]
+    fn real_resstock_csv_fixtures_produce_bounded_climate_consistent_cover() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let load = |name: &str| {
+            let path = root
+                .join("tests/fixtures/resstock/2025.1/weather")
+                .join(name);
+            parse_resstock_csv(&path, 0.0, 0.0, 0.0, 0.0)
+                .unwrap_or_else(|err| panic!("{name}: {err}"))
+        };
+        let stockton = load("G0600770_2018.csv");
+        let seattle = load("G5300330_2018.csv");
+        let alaska = load("G0202900_2018.csv");
+
+        for series in [&stockton, &seattle, &alaska] {
+            assert_eq!(series.opaque_sky_cover.len(), series.len());
+            assert!(
+                series
+                    .opaque_sky_cover
+                    .iter()
+                    .all(|&value| value.is_finite() && (0.0..=10.0).contains(&value))
+            );
+        }
+
+        let mean = |series: &WeatherTimeSeries| {
+            series.opaque_sky_cover.iter().sum::<f64>() / series.len() as f64
+        };
+        assert!(
+            mean(&seattle) > mean(&stockton),
+            "cloudy Seattle ({}) should have more cover than sunny Stockton ({})",
+            mean(&seattle),
+            mean(&stockton)
+        );
+
+        // The longest consecutive default run is Alaska's 92-hour polar night.
+        let mut longest = 0usize;
+        let mut current = 0usize;
+        for &value in &alaska.opaque_sky_cover {
+            if value == DEFAULT_OPAQUE_SKY_COVER_TENTHS {
+                current += 1;
+                longest = longest.max(current);
+            } else {
+                current = 0;
+            }
+        }
+        assert_eq!(
+            longest, 92,
+            "Alaska's 92-hour polar night should take the default across all 92 rows"
         );
     }
 }

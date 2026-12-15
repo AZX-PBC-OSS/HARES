@@ -297,9 +297,9 @@ pub(crate) fn parse_epw_str(contents: &str) -> Result<WeatherTimeSeries, Weather
 
         let horizontal_infrared_value =
             parse_f64(fields[IDX_HORIZONTAL_INFRARED], row, "horizontal_infrared")?;
-        if !(0.0..=700.0).contains(&horizontal_infrared_value) {
+        if !(0.0..=MAX_HORIZONTAL_INFRARED_W_M2).contains(&horizontal_infrared_value) {
             return Err(WeatherError::Validation(format!(
-                "row {row}: horizontal infrared out of range [0, 700] W/m²: {horizontal_infrared_value}"
+                "row {row}: horizontal infrared out of range [0, {MAX_HORIZONTAL_INFRARED_W_M2}] W/m²: {horizontal_infrared_value}"
             )));
         }
 
@@ -1021,6 +1021,10 @@ pub(crate) fn doe2_ground_temp_from_monthly_avg(monthly_avg: &[f64; 12]) -> [f64
 /// Values below 50 W/m² are physically implausible for atmospheric downwelling
 /// longwave radiation and indicate missing or placeholder data.
 const INFRARED_FALLBACK_THRESHOLD: f64 = 50.0;
+
+/// Maximum physically plausible horizontal infrared radiation intensity [W/m²],
+/// shared by the EPW and ResStock CSV parsers.
+pub(crate) const MAX_HORIZONTAL_INFRARED_W_M2: f64 = 700.0;
 
 /// Sky emissivity model selection.
 ///

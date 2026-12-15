@@ -3888,3 +3888,61 @@ approximation: the IEF is treated as a pure efficiency rating at the test
 condition, and the off-cycle parasitic draw is never inferred from it, so a unit
 whose composite IEF folds in a parasitic component keeps the config's explicit
 `off_cycle_parasitic_load_w` (or zero).
+
+## A ResStock CSV's opaque sky cover is the measured diffuse fraction squared, not clear sky
+
+The ResStock simplified 8-column AMY CSV carries no sky cover or horizontal
+infrared field, and the loader used to fill the cover with `0.0` (clear sky
+all year) and the infrared with `0.0`. Over the 47 unique EPW files in the
+fixture and vendor trees (928,584 valid rows) that clear-sky assumption
+carries a mean sky-temperature bias of `-3.79 K` and a mean absolute error of
+`3.82 K`; cloudy climates over-cool by `1.9 %` to `8.8 %` on annual cooling.
+
+When the file supplies no authoritative columns (below), a daytime row
+(`GHI >= 25.0 W/m²`) now takes the measured diffuse fraction directly:
+`N = 10.0 * (DHI / GHI)²` tenths with the fraction clamped to `[0, 1]` so a
+cloud-edge row whose diffuse exceeds its global reads ten tenths, and the
+product clamped to `[0, 10]` (`estimate_opaque_sky_cover_from_solar`,
+`crates/hares-input/src/resstock_csv.rs`). A dark row inside a run of at most
+48 hours interpolates linearly in timestamp between the bracketing daytime
+estimates; a leading or trailing dark run of at most 48 hours holds the
+nearest daytime estimate so a short run at the year's edge never reaches
+across the Dec 31 to Jan 1 wrap. The run's duration is its row count times
+the source step, not the anchors' separation, so an exactly 48-hour dark run
+still interpolates. A longer dark run (Alaska polar night, a 92-hour
+`GHI < 25 W/m²` run in the `G0202900_2018.csv` fixture) and an all-dark
+synthetic input take EnergyPlus's missing-data default of `5.0` tenths
+(`WeatherManager.cc:1758`), reported once per file at debug level, never per
+row and never as a warning: a night-only input is valid, and fleet home
+status must not change because a file has no daylight. The interpolation cap
+is an engineering bound chosen here, not an EnergyPlus rule; EnergyPlus
+initializes every record's missing cover to the same `5.0` default.
+
+When the CSV header does carry an authoritative field, the measured value
+wins, with EnergyPlus's sky-temperature precedence: `Horizontal Infrared
+Radiation Intensity` (finite in `(0.0, 700.0] W/m²`, matching the EPW ceiling;
+at or above `50.0 W/m²` it drives the sky temperature directly) and `Opaque Sky
+Cover` (finite in `[0.0, 10.0]` tenths, consumed by the Clark-Allen and Walton
+cascade on rows below the infrared threshold) are matched case-insensitively,
+a duplicate header or an out-of-range value fails closed, and `Total Sky Cover`
+never matches the opaque column: Kasten-Czeplak's `C^3.4` relation was
+calibrated against total cover, and substituting it for the thermal-IR opacity
+measure would invert the very confusion the estimation exists to avoid. Cover
+and infrared are stored on the weather series, so resampling propagates them
+and recomputes sky temperature; no downstream consumer reads a sky temperature
+that predates the cover it was computed from.
+
+The estimate is deliberately location-independent: every production path
+(`ParsedWeather::parse`, so Dwelling, Fleet, and the Python blueprints) parses
+the weather before site-location resolution at zero elevation, latitude,
+longitude, and timezone, and the diffuse fraction needs no geometry at all.
+It is an empirically validated proxy for thermal-IR sky opacity, not a direct
+cloud observation: evaluated against measured horizontal infrared through the
+same Clark-Allen and Walton cascade across those 47 EPWs it reduces the mean
+absolute sky-temperature error from `3.82 K` to `2.22 K` (bias `-3.79 K` to
+`-0.08 K`), and across the 45 hourly files from `3.86 K` to `2.08 K` (bias
+`-3.82 K` to `+0.29 K`), with no real station regressing; overcast maps to
+`N = 10.0`, optically thin cirrus to roughly `N = 1.6`, and clear Rayleigh
+skies to `N = 0.1` to `0.5`. The EPW, TMY3, and PSM3 parsers are untouched,
+so their established sky-temperature behavior and golden manifests are
+unchanged.

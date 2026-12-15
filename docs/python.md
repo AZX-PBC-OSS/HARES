@@ -939,6 +939,92 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-15: a ResStock AMY CSV's opaque sky cover is now estimated from the
+  measured diffuse fraction, `N = 10.0 * (DHI / GHI)²` tenths on daytime rows
+  (`GHI >= 25.0 W/m²`), with linear interpolation across dark runs of at most
+  48 hours, the nearest anchor held at the year's edges, and EnergyPlus's
+  missing-data default of `5.0` tenths on longer dark runs; optional
+  authoritative `Horizontal Infrared Radiation Intensity` and `Opaque Sky
+  Cover` columns take precedence when present. The loader previously
+  hardcoded clear sky (`N = 0.0`) all year. See `docs/PHYSICS_DECISIONS.md`,
+  "A ResStock CSV's opaque sky cover is the measured diffuse fraction
+  squared, not clear sky". Against measured horizontal infrared across the
+  47 unique EPW files (928,584 valid rows) the estimated sky temperature's
+  mean absolute error falls from `3.82` to `2.22 K` and its mean bias from
+  `-3.79` to `-0.08 K`; across the 45 hourly files the mean absolute error
+  falls from `3.86` to `2.08 K` and the mean bias from `-3.82` to `+0.29 K`
+  (the two cohorts are reported separately, never pooled). The warmer,
+  cloudier sky cuts heating loads wherever heating operates and raises
+  cooling loads wherever cooling operates, relative to the clear-sky
+  assumption.
+
+  Four manifests re-capture against `6acb7308c`:
+  `consumer_shape_900s`, `fleet_mixed_offset`, `fleet_same_offset_300s`, and
+  `resstock_2025_fleet`. The other eight stay bitwise identical:
+  `der_pv_battery_900s`, `der_pv_battery_ev_900s`,
+  `economizer_shoulder_season`, `full_year_900s_dst`, `full_year_hourly`,
+  `leap_year_february_900s`, `month_boundary_billing_3600s`, and
+  `weather_wrap_900s`; all eight read EPW weather, which carries its own sky
+  cover and infrared fields, and the OCHRE parity corpus (also EPW-only)
+  together with `CHECKPOINT_VERSION` (`32`) is unchanged with them.
+
+  `consumer_shape_900s` (gas furnace, air conditioner, gas water heater) has
+  13 frame columns moving: `Total Electric Power (kW)`, `Total Gas Power
+  (therms/hour)`, `Total Reactive Power (kVAR)`, `Temperature - Indoor (C)`,
+  `Gas Furnace Electric Power (kW)`, `Gas Furnace Gas Power (therms/hour)`,
+  `Air Conditioner Electric Power (kW)`, `Gas Water Heater Gas Power
+  (therms/hour)`, `HVAC Heating End Use Electric Power (kW)`, `HVAC Cooling
+  End Use Electric Power (kW)`, `Temperature - Zone_2 (C)`, `Temperature -
+  Zone_3 (C)`, and `Unmet HVAC Load (C)`. Its metrics: heating falls from
+  `1611.42` to `1470.77` kWh while cooling rises from `4336.91` to `4469.10`
+  kWh; the cooling COP improves `2.5111` to `2.5232` and the cooling runtime
+  fraction `0.3053` to `0.3140`; heating runtime falls `0.1323` to `0.1235`
+  with its COP unchanged at rounding precision; unmet load hours fall
+  `77.75` to `75.75` and comfort hours rise `8682.25` to `8684.25`; net
+  energy rises `2011.44` to `2050.43` kWh and gross consumption `12504.30`
+  to `12543.29` kWh; the cooling peak shifts `2.4711` to `2.4318` kW and
+  peak import rises `4.6929` to `4.7009` kW; duct losses deepen `-345.30`
+  to `-392.23` kWh.
+
+  `fleet_mixed_offset` (three homes, gas boilers and water heating, one
+  ASHP) moves 12 aggregate columns (`Total Electric Power (kW)`, `Total Gas
+  Power (therms/hour)`, `Total Reactive Power (kVAR)`, `Temperature - Indoor
+  (C)`, `Gas Boiler Electric Power (kW)`, `Gas Boiler Gas Power
+  (therms/hour)`, `Gas Water Heater Gas Power (therms/hour)`, `HVAC Heating
+  End Use Electric Power (kW)`, `Water Heating End Use Electric Power (kW)`,
+  `Unmet HVAC Load (C)`, `ASHP Heater Electric Power (kW)`, `Electric
+  Resistance Water Heater Electric Power (kW)`) and the homes'
+  `total_energy_kwh` and `peak_power_kw`. Heating falls in every home
+  (`887.14` to `882.27`, `71.94` to `70.75`, and `59.19` to `50.24` kWh) and
+  net energy follows (`137.97` to `137.92`, `194.65` to `194.11`, and
+  `174.30` to `173.98` kWh); water heating moves at most `4.3e-7` in
+  relative terms (`27.220223` to `27.220211` kWh on home 1) and cooling
+  stays bitwise identical in all three homes.
+
+  `fleet_same_offset_300s` (three homes, each with a room AC) moves 11
+  aggregate columns (`Total Electric Power (kW)`, `Total Gas Power
+  (therms/hour)`, `Total Reactive Power (kVAR)`, `Temperature - Indoor (C)`,
+  `Gas Boiler Electric Power (kW)`, `Gas Boiler Gas Power (therms/hour)`,
+  `Room AC Electric Power (kW)`, `Gas Water Heater Gas Power (therms/hour)`,
+  `HVAC Heating End Use Electric Power (kW)`, `HVAC Cooling End Use Electric
+  Power (kW)`, `Unmet HVAC Load (C)`) and the homes' `total_energy_kwh` and
+  `peak_power_kw`. Cooling rises in every home (`2.56` to `2.78`, `17.77` to
+  `18.13`, and `8.04` to `8.71` kWh) and heating falls (`35.85` to `33.77`,
+  `29.97` to `28.61`, and `25.35` to `23.58` kWh); unmet load hours rise
+  across all three homes (`2.33` to `2.42`, `22.83` to `23.17`, and `10.33`
+  to `11.58` h) as the warmer nights lift cooling duty, and the cooling
+  peaks rise (`0.3631` to `0.3641`, `0.4141` to `0.4143`, and `0.3644` to
+  `0.3674` kW).
+
+  `resstock_2025_fleet` (the assembled 2025 fleet) moves 8 aggregate
+  columns (`Total Electric Power (kW)`, `Total Reactive Power
+  (kVAR)`, `Temperature - Indoor (C)`, `Room AC Electric Power (kW)`, `Heat
+  Pump Water Heater Electric Power (kW)`, `HVAC Cooling End Use Electric
+  Power (kW)`, `Water Heating End Use Electric Power (kW)`, and `Unmet HVAC
+  Load (C)`); the aggregate's `Total Gas Power (therms/hour)` column and the
+  `covered_weight`, `homes`, and `fleet_report` products stay bitwise
+  identical.
+
 - 2026-12-15: the airflow sensible diagnostics now close at the committed
   post-step zone temperature `T_z^{n+1}` instead of the pre-step `T_z^n`,
   and the zone air heat-balance residual reads the discrete coupling
