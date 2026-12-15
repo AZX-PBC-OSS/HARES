@@ -33,6 +33,19 @@ Temperature inversions (upper node < lower node) are corrected via PAV (piecewis
   finite and `2*cap <= ua_w_per_k` or construction fails closed. Both physical
   end caps attach to the top and bottom nodes, so a single-node tank carries
   `2*ua_end`
+- Exterior side-wall jacket: `jacket_r_value_m2_k_w` (HPXML
+  `<WaterHeaterInsulation><Jacket><JacketRValue>`) insulates the cylindrical
+  side wall only, in parallel with the unjacketed end caps, fittings, and flue
+  paths. The pre-jacket side-wall resistance is the factory foam (2-inch
+  `Standard`, or 1-inch `ThinFuel` on fuel-fired tanks below EF 0.7) plus the
+  interior and exterior surface films. On a tank whose effective whole-tank
+  resistance exceeds that factory skin resistance (modern high-EF electric
+  tanks), the pre-jacket side-wall conductance is capped at its area-weighted
+  share of `ua_w_per_k`, so the adjusted UA stays strictly positive and below
+  `ua_w_per_k` instead of going negative. A non-finite or negative UA or jacket
+  R-value, or a non-finite or non-positive dimension or derived area, fails
+  construction closed naming the offending field and value; a missing or zero
+  jacket leaves `ua_w_per_k` bit for bit unchanged.
 
 ### Draw Effect on Stratification
 
@@ -88,8 +101,23 @@ Each water heater type carries its own checkpoint version, and
 - **Simultaneous** mode: both can fire concurrently
 - Coarse-step (`dt >= 300 s`) ideal-capacity sizing targets
   `effective_setpoint_c(env)` for both elements, so demand-response setbacks
-  and `UnavailablePeriods` freeze protection bound it; the tempered draw
-  mixing keeps the raw setpoint
+  and `UnavailablePeriods` freeze protection bound it; tempered-draw mixing
+  reads the same committed setpoint
+
+### Setpoint Ramp
+
+`max_setpoint_ramp_rate_c_per_min` bounds how fast the tank setpoint follows
+a commanded change. `update_control` previews the ramped setpoint without
+mutating `setpoint_c` and, when a ramp rate is configured, restores the
+element-on flags after evaluation so the thermal pipeline's two
+`update_control` passes per step neither advance the setpoint nor alter prior
+hysteresis state (with no ramp rate configured, `update_control` still updates
+the element flags in place); `step` commits exactly one `rate * dt` step. A
+`ThermalSetpoint` (and `thermal_release()`) moves the target immediately and
+the setpoint ramps toward it, while demand-response setbacks and
+`UnavailablePeriods` freeze protection act on the effective setpoint and
+bypass the ramp. Coarse-step ideal-capacity sizing and the tempered-draw
+mixing read the committed ramped setpoint.
 
 ### Branch-Circuit Adequacy
 
@@ -365,5 +393,5 @@ Duration auto-revert: timer decrements each step, reverts to Normal on expiratio
 
 Safety cutout: if any node exceeds `max_tank_temp_c`, all heating is forced
 off until the tank cools back to the limit. The cutout auto-resets; it does
-not latch. The gas water heater additionally treats any non-finite node as
-tripped (a per-node check, so a NaN beside numeric nodes is not missed).
+not latch. Storage water heaters also treat any non-finite node as tripped,
+using a per-node check so a NaN beside numeric nodes is not missed.

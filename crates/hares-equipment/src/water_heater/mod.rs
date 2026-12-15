@@ -260,23 +260,144 @@ pub(super) fn require_mains_temp_c(
     }
 }
 
-/// Apply insulation jacket R-value correction to tank UA.
-/// Shared by resistance, gas, and heat-pump water heater modules.
+/// Factory skin insulation on a storage water heater tank.
+///
+/// The exterior blanket model needs the tank's own pre-jacket side-wall
+/// resistance. OpenStudio-HPXML's `apply_tank_jacket` assumes 2-inch factory
+/// foam (`Standard`) except on fuel-fired storage tanks below the EF 0.7
+/// threshold, which carry 1-inch foam (`ThinFuel`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FactorySkinInsulation {
+    /// 2-inch factory foam (electric, heat pump, indirect, and fuel tanks with EF >= 0.7).
+    Standard,
+    /// 1-inch factory foam (fuel-fired storage tanks with EF < 0.7).
+    ThinFuel,
+}
+
+impl FactorySkinInsulation {
+    /// Classify a fuel-fired storage tank's factory skin insulation from its
+    /// raw Energy Factor (OpenStudio-HPXML `waterheater.rb` threshold: EF < 0.7).
+    pub(super) fn from_fuel_ef(ef: f64) -> Self {
+        if ef < 0.7 {
+            Self::ThinFuel
+        } else {
+            Self::Standard
+        }
+    }
+
+    /// Pre-jacket cylindrical side-wall resistance [m^2*K/W]: factory foam
+    /// (R-5 per inch) plus the interior and exterior surface films
+    /// (Polly & Burch / OpenStudio-HPXML `waterheater.rb`). Converted through
+    /// `r_value_ip_to_si` so this crate carries no imperial conversion constant.
+    pub(super) fn pre_skin_r_m2_k_w(self) -> f64 {
+        let foam_r_ip = match self {
+            Self::Standard => 2.0 * 5.0,
+            Self::ThinFuel => 1.0 * 5.0,
+        };
+        hares_physics::units::r_value_ip_to_si(foam_r_ip + 1.0 / 1.3 + 1.0 / 52.8)
+    }
+}
+
+/// Apply an exterior side-wall blanket R-value to a storage tank's UA.
+///
+/// Bounded Model B' (Polly & Burch / OpenStudio-HPXML side-wall subtraction):
+/// the blanket insulates only the cylindrical side wall, in parallel with the
+/// unjacketed end caps, fittings, and flue paths. When the tank's pre-jacket
+/// side-wall conductance sits below its area-weighted share of `ua_base` the
+/// result is OpenStudio-HPXML's `apply_tank_jacket`; when a high-EF tank's
+/// effective whole-tank resistance exceeds the factory skin resistance the
+/// pre-jacket side conductance is capped at that share, so the adjusted UA
+/// stays strictly positive and below `ua_base` instead of going negative.
+///
+/// Fails closed with `HaresError::Equipment` on any non-finite or out-of-domain
+/// input, and returns `ua_base` bit for bit when no jacket is configured.
 pub(super) fn apply_jacket_r_value(
     ua_base: f64,
     height_m: f64,
     diameter_m: f64,
     jacket_r_m2_k_w: Option<f64>,
-) -> f64 {
-    let Some(jacket_r) = jacket_r_m2_k_w else {
-        return ua_base;
-    };
-    if jacket_r <= 0.0 || ua_base <= 0.0 {
-        return ua_base;
+    factory_insulation: FactorySkinInsulation,
+) -> crate::Result<f64> {
+    if !ua_base.is_finite() || ua_base < 0.0 {
+        return Err(HaresError::Equipment(format!(
+            "jacket UA adjustment requires a finite non-negative base conductance, \
+             got ua_base={ua_base}"
+        )));
     }
-    let lateral_area_m2 = std::f64::consts::PI * diameter_m * height_m;
-    let r_total = 1.0 / ua_base + jacket_r / lateral_area_m2;
-    1.0 / r_total
+    let Some(jacket_r) = jacket_r_m2_k_w else {
+        return Ok(ua_base);
+    };
+    if !jacket_r.is_finite() || jacket_r < 0.0 {
+        return Err(HaresError::Equipment(format!(
+            "jacket_r_value_m2_k_w must be finite and non-negative, got {jacket_r}"
+        )));
+    }
+    // No blanket to model: a zero jacket or a zero base conductance is a no-op.
+    if jacket_r == 0.0 || ua_base == 0.0 {
+        return Ok(ua_base);
+    }
+    if !height_m.is_finite() || height_m <= 0.0 {
+        return Err(HaresError::Equipment(format!(
+            "jacket UA adjustment requires a finite positive height, got height_m={height_m}"
+        )));
+    }
+    if !diameter_m.is_finite() || diameter_m <= 0.0 {
+        return Err(HaresError::Equipment(format!(
+            "jacket UA adjustment requires a finite positive diameter, \
+             got diameter_m={diameter_m}"
+        )));
+    }
+
+    let radius_m = 0.5 * diameter_m;
+    let cap_area_m2 = std::f64::consts::PI * radius_m * radius_m;
+    let side_area_m2 = std::f64::consts::PI * diameter_m * height_m;
+    let total_area_m2 = side_area_m2 + 2.0 * cap_area_m2;
+    for (field, area_m2) in [
+        ("cap_area_m2", cap_area_m2),
+        ("side_area_m2", side_area_m2),
+        ("total_area_m2", total_area_m2),
+    ] {
+        if !area_m2.is_finite() || area_m2 <= 0.0 {
+            return Err(HaresError::Equipment(format!(
+                "jacket UA adjustment requires finite positive tank areas, \
+                 got {field}={area_m2} from height_m={height_m}, diameter_m={diameter_m}"
+            )));
+        }
+    }
+
+    let r_pre_m2_k_w = factory_insulation.pre_skin_r_m2_k_w();
+    let ua_side_cap = ua_base * (side_area_m2 / total_area_m2);
+    let uncapped = ua_base >= total_area_m2 / r_pre_m2_k_w;
+    let ua_side_pre = if uncapped {
+        side_area_m2 / r_pre_m2_k_w
+    } else {
+        ua_side_cap
+    };
+    let ua_unjacketed = ua_base - ua_side_pre;
+    // Rearranged `side_area / (R_side_pre + jacket_r)` with
+    // `R_side_pre = side_area / ua_side_pre`: it avoids `Inf / Inf = NaN`
+    // as `jacket_r` approaches `f64::MAX`.
+    let ua_side_post = ua_side_pre / (1.0 + (ua_side_pre / side_area_m2) * jacket_r);
+    let ua_adjusted = if uncapped && (r_pre_m2_k_w + jacket_r).is_finite() {
+        // Preserve OpenStudio-HPXML's operation order where it is finite, so
+        // uncapped equivalence holds to the reference's own rounding.
+        ua_base - (jacket_r / (r_pre_m2_k_w + jacket_r)) * ua_side_pre
+    } else {
+        ua_unjacketed + ua_side_post
+    };
+
+    if !ua_adjusted.is_finite()
+        || ua_adjusted <= 0.0
+        || ua_adjusted < ua_unjacketed
+        || ua_adjusted > ua_base
+    {
+        return Err(HaresError::Equipment(format!(
+            "jacket UA adjustment produced an invalid conductance \
+             ua_adjusted={ua_adjusted} for ua_base={ua_base}, \
+             jacket_r_value_m2_k_w={jacket_r}"
+        )));
+    }
+    Ok(ua_adjusted)
 }
 
 /// What a `ThermalSetpoint` sets on a water heater's thermostat.
@@ -476,17 +597,37 @@ pub(super) fn parse_usize(raw: Option<f64>) -> Option<usize> {
     Some(value as usize)
 }
 
+/// The uncapped OpenStudio-HPXML `apply_tank_jacket` side-wall subtraction:
+/// `UA_adj = UA_base - (R_jacket / (R_pre + R_jacket)) * (A_side / R_pre)`.
+///
+/// Shared formula helper used by the storage water heaters' uncapped jacket
+/// tests alongside externally reproduced numeric pins for tanks whose
+/// pre-jacket side-wall conductance stays below its area-weighted share of the
+/// base UA.
+#[cfg(test)]
+pub(super) fn openstudio_uncapped_side_wall_ua(
+    ua_base: f64,
+    height_m: f64,
+    diameter_m: f64,
+    jacket_r_m2_k_w: f64,
+    r_pre_m2_k_w: f64,
+) -> f64 {
+    let side_area_m2 = std::f64::consts::PI * diameter_m * height_m;
+    ua_base - (jacket_r_m2_k_w / (r_pre_m2_k_w + jacket_r_m2_k_w)) * (side_area_m2 / r_pre_m2_k_w)
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::{Duration as ChronoDuration, FixedOffset, TimeZone};
     use hares_types::{
-        BoundaryPolicy, DomainUpdate, EnvironmentState, GridState, SCHEDULE_DOMAIN_ID,
+        BoundaryPolicy, DomainUpdate, EnvironmentState, GridState, HaresError, SCHEDULE_DOMAIN_ID,
         ScheduleSource, WeatherState,
     };
 
     use super::{
-        DEFAULT_FIXTURE_DELIVERY_TEMP_C, apply_jacket_r_value, draw_schedule_source,
-        hysteresis_call, mains_temp_schedule_source, resolve_storage_step_inputs, tmv_hot_fraction,
+        DEFAULT_FIXTURE_DELIVERY_TEMP_C, FactorySkinInsulation, apply_jacket_r_value,
+        draw_schedule_source, hysteresis_call, mains_temp_schedule_source,
+        openstudio_uncapped_side_wall_ua, resolve_storage_step_inputs, tmv_hot_fraction,
     };
     use crate::EquipmentConfig;
     use crate::config::resolve_reactive_zip;
@@ -714,44 +855,348 @@ mod tests {
     }
 
     #[test]
-    fn jacket_r_value_reduces_effective_ua() {
-        let ua_base = 2.0_f64;
-        let height_m = 1.5_f64;
-        let diameter_m = 0.5_f64;
-        let jacket_r_m2_k_w = 1.761_101_84_f64; // 10 hr·ft²·°F/BTU
+    fn jacket_r_value_matches_openstudio_uncapped_side_wall_ua() {
+        // R-10 (hr*ft^2*F/Btu) in SI; the oracle value below pins the result.
+        let jacket_r_m2_k_w = hares_physics::units::r_value_ip_to_si(10.0);
 
-        let ua_adjusted =
-            apply_jacket_r_value(ua_base, height_m, diameter_m, Some(jacket_r_m2_k_w));
-        let lateral_area_m2 = std::f64::consts::PI * diameter_m * height_m;
-        let ua_expected = 1.0 / (1.0 / ua_base + jacket_r_m2_k_w / lateral_area_m2);
-
-        assert!(
-            ua_adjusted < ua_base,
-            "jacket insulation should reduce tank UA: {ua_adjusted} < {ua_base}"
+        // Standard 2-inch factory foam: the base conductance keeps the
+        // pre-jacket side-wall resistance below the area-weighted cap.
+        let standard = FactorySkinInsulation::Standard;
+        let standard_ua = apply_jacket_r_value(2.0, 1.5, 0.5, Some(jacket_r_m2_k_w), standard)
+            .expect("a valid Standard jacket adjusts");
+        let standard_oracle = openstudio_uncapped_side_wall_ua(
+            2.0,
+            1.5,
+            0.5,
+            jacket_r_m2_k_w,
+            standard.pre_skin_r_m2_k_w(),
         );
         assert!(
-            (ua_adjusted - ua_expected).abs() < 1e-12,
-            "expected UA {ua_expected}, got {ua_adjusted}"
+            standard_ua.to_bits().abs_diff(standard_oracle.to_bits()) <= 1,
+            "Standard jacket must match the OpenStudio-HPXML oracle {standard_oracle} \
+             within one ULP, got {standard_ua}"
+        );
+        assert!(
+            (standard_ua - 1.403_428_261_540_032_6).abs() < 1e-12,
+            "the OpenStudio-HPXML Standard oracle moved: got {standard_ua}"
+        );
+
+        // ThinFuel 1-inch factory foam: a higher base conductance keeps the
+        // thinner pre-skin side-wall resistance below the cap as well.
+        let thin = FactorySkinInsulation::ThinFuel;
+        let thin_ua = apply_jacket_r_value(4.0, 1.5, 0.5, Some(jacket_r_m2_k_w), thin)
+            .expect("a valid ThinFuel jacket adjusts");
+        let thin_oracle = openstudio_uncapped_side_wall_ua(
+            4.0,
+            1.5,
+            0.5,
+            jacket_r_m2_k_w,
+            thin.pre_skin_r_m2_k_w(),
+        );
+        assert!(
+            thin_ua.to_bits().abs_diff(thin_oracle.to_bits()) <= 1,
+            "ThinFuel jacket must match the OpenStudio-HPXML oracle {thin_oracle} \
+             within one ULP, got {thin_ua}"
+        );
+        assert!(
+            (thin_ua - 2.535_957_655_632_764).abs() < 1e-12,
+            "the OpenStudio-HPXML ThinFuel oracle moved: got {thin_ua}"
         );
     }
 
     #[test]
-    fn jacket_r_value_guard_conditions_keep_base_ua() {
-        let ua_base = 2.0_f64;
-        let height_m = 1.4_f64;
-        let diameter_m = 0.55_f64;
+    fn jacket_r_value_matches_openstudio_within_one_ulp_at_the_cap_transition() {
+        let height_m = 1.5;
+        let diameter_m = 0.5;
+        let jacket_r = hares_physics::units::r_value_ip_to_si(10.0);
+        let radius_m = 0.5 * diameter_m;
+        let cap_area_m2 = std::f64::consts::PI * radius_m * radius_m;
+        let side_area_m2 = std::f64::consts::PI * diameter_m * height_m;
+        let total_area_m2 = side_area_m2 + 2.0 * cap_area_m2;
+        let capped_formula = |ua_base: f64| {
+            let r_eff_tank = total_area_m2 / ua_base;
+            ua_base * (2.0 * cap_area_m2 / total_area_m2) + side_area_m2 / (r_eff_tank + jacket_r)
+        };
 
-        // Missing jacket config: no adjustment.
-        assert_eq!(
-            apply_jacket_r_value(ua_base, height_m, diameter_m, None),
-            ua_base
+        for factory in [
+            FactorySkinInsulation::Standard,
+            FactorySkinInsulation::ThinFuel,
+        ] {
+            let r_pre = factory.pre_skin_r_m2_k_w();
+            let boundary = total_area_m2 / r_pre;
+            let below_step = boundary * (1.0 - 1.0e-6);
+            let below_ulp = boundary.next_down();
+            let above_ulp = boundary.next_up();
+            let above_step = boundary * (1.0 + 1.0e-6);
+
+            let adjusted_below_step =
+                apply_jacket_r_value(below_step, height_m, diameter_m, Some(jacket_r), factory)
+                    .expect("a small step below the cap transition is valid");
+            let adjusted_below_ulp =
+                apply_jacket_r_value(below_ulp, height_m, diameter_m, Some(jacket_r), factory)
+                    .expect("one ULP below the cap transition is valid");
+            let adjusted_at_boundary =
+                apply_jacket_r_value(boundary, height_m, diameter_m, Some(jacket_r), factory)
+                    .expect("the cap transition is a valid jacket adjustment");
+            let adjusted_above_ulp =
+                apply_jacket_r_value(above_ulp, height_m, diameter_m, Some(jacket_r), factory)
+                    .expect("one ULP above the cap transition is valid");
+            let adjusted_above_step =
+                apply_jacket_r_value(above_step, height_m, diameter_m, Some(jacket_r), factory)
+                    .expect("a small step above the cap transition is valid");
+
+            // Below the boundary the capped branch runs and stays strictly
+            // above the uncapped subtraction.
+            let expected_below_step = capped_formula(below_step);
+            let uncapped_below_step =
+                openstudio_uncapped_side_wall_ua(below_step, height_m, diameter_m, jacket_r, r_pre);
+            assert!(
+                (adjusted_below_step - expected_below_step).abs() <= 1e-12,
+                "the {factory:?} capped branch below the transition must match {expected_below_step}, \
+                 got {adjusted_below_step}"
+            );
+            assert!(
+                adjusted_below_step > uncapped_below_step + 1e-8,
+                "below the {factory:?} boundary the capped branch ({adjusted_below_step}) must \
+                 separate from the uncapped subtraction ({uncapped_below_step})"
+            );
+
+            let expected_below_ulp = capped_formula(below_ulp);
+            assert!(
+                adjusted_below_ulp
+                    .to_bits()
+                    .abs_diff(expected_below_ulp.to_bits())
+                    <= 4,
+                "one ULP below the {factory:?} boundary must match the capped formula within 4 ULP: \
+                 adjusted={adjusted_below_ulp}, expected={expected_below_ulp}"
+            );
+
+            // At and above the boundary the uncapped branch matches the
+            // OpenStudio-HPXML formula within 1 ULP.
+            for (label, ua_base, adjusted) in [
+                ("at boundary", boundary, adjusted_at_boundary),
+                ("one ULP above", above_ulp, adjusted_above_ulp),
+                ("step above", above_step, adjusted_above_step),
+            ] {
+                let oracle = openstudio_uncapped_side_wall_ua(
+                    ua_base, height_m, diameter_m, jacket_r, r_pre,
+                );
+                let ulp_difference = adjusted.to_bits().abs_diff(oracle.to_bits());
+                assert!(
+                    ulp_difference <= 1,
+                    "the {factory:?} {label} must match OpenStudio within one ULP: \
+                     adjusted={adjusted}, oracle={oracle}, difference={ulp_difference} ULP"
+                );
+            }
+
+            // Monotonicity across the transition (both branches increase with
+            // ua_base) and tight ULP continuity across the 1-ULP branch switch,
+            // where the capped parallel-sum form and the OpenStudio-HPXML
+            // subtraction form may differ by rounding at the last bit.
+            assert!(
+                adjusted_below_step < adjusted_below_ulp
+                    && adjusted_below_step < adjusted_at_boundary
+                    && adjusted_at_boundary <= adjusted_above_ulp
+                    && adjusted_above_ulp < adjusted_above_step,
+                "the {factory:?} cap transition must be monotone across the boundary: \
+                 below_step={adjusted_below_step}, below_ulp={adjusted_below_ulp}, \
+                 at_boundary={adjusted_at_boundary}, above_ulp={adjusted_above_ulp}, \
+                 above_step={adjusted_above_step}"
+            );
+            let across_below_ulp = adjusted_at_boundary
+                .to_bits()
+                .abs_diff(adjusted_below_ulp.to_bits());
+            let across_above_ulp = adjusted_above_ulp
+                .to_bits()
+                .abs_diff(adjusted_at_boundary.to_bits());
+            assert!(
+                across_below_ulp <= 2 && across_above_ulp <= 2,
+                "the {factory:?} cap transition must be continuous within 2 ULP: \
+                 below_to_boundary={across_below_ulp} ULP, boundary_to_above={across_above_ulp} ULP"
+            );
+        }
+    }
+
+    #[test]
+    fn jacket_r_value_extreme_resistance_stays_finite_when_uncapped() {
+        let height_m = 1.5;
+        let diameter_m = 0.5;
+        let side_area_m2 = std::f64::consts::PI * diameter_m * height_m;
+
+        for (factory, ua_base) in [
+            (FactorySkinInsulation::Standard, 2.0),
+            (FactorySkinInsulation::ThinFuel, 4.0),
+        ] {
+            let adjusted =
+                apply_jacket_r_value(ua_base, height_m, diameter_m, Some(f64::MAX), factory)
+                    .expect("an uncapped extreme jacket uses the overflow-safe asymptote");
+            let unjacketed = ua_base - side_area_m2 / factory.pre_skin_r_m2_k_w();
+            assert!(
+                adjusted.is_finite() && adjusted > 0.0 && adjusted <= ua_base,
+                "the {factory:?} asymptote must be finite, positive, and bounded: {adjusted}"
+            );
+            assert!(
+                (adjusted - unjacketed).abs() <= 1e-12,
+                "the {factory:?} asymptote must converge to {unjacketed}, got {adjusted}"
+            );
+        }
+    }
+
+    #[test]
+    fn jacket_r_value_guard_conditions_fail_closed() {
+        let standard = FactorySkinInsulation::Standard;
+
+        // Exact bitwise no-ops: no jacket, a zero jacket, and a zero base UA.
+        for (ua_base, jacket_r) in [(2.0, None), (2.0, Some(0.0)), (0.0, Some(1.761))] {
+            let adjusted = apply_jacket_r_value(ua_base, 1.4, 0.55, jacket_r, standard)
+                .expect("a no-op jacket adjustment succeeds");
+            assert_eq!(
+                adjusted.to_bits(),
+                ua_base.to_bits(),
+                "ua_base={ua_base}, jacket_r={jacket_r:?} must preserve every bit"
+            );
+        }
+
+        // Invalid base conductance, jacket R-value, and tank dimensions each
+        // fail closed with a typed error naming the offending field and value.
+        let cases: [(&str, f64, f64, f64, Option<f64>); 17] = [
+            ("ua_base", f64::NAN, 1.4, 0.55, Some(1.761)),
+            ("ua_base", f64::INFINITY, 1.4, 0.55, Some(1.761)),
+            ("ua_base", -1.0, 1.4, 0.55, Some(1.761)),
+            // Base validation precedes the absent-jacket no-op.
+            ("ua_base", f64::NAN, 1.4, 0.55, None),
+            ("jacket_r_value_m2_k_w", 2.0, 1.4, 0.55, Some(f64::NAN)),
+            ("jacket_r_value_m2_k_w", 2.0, 1.4, 0.55, Some(f64::INFINITY)),
+            ("jacket_r_value_m2_k_w", 2.0, 1.4, 0.55, Some(-1.0)),
+            // Jacket validation precedes the zero-base no-op.
+            ("jacket_r_value_m2_k_w", 0.0, 1.4, 0.55, Some(-1.0)),
+            ("height_m", 2.0, 0.0, 0.55, Some(1.761)),
+            ("height_m", 2.0, f64::NAN, 0.55, Some(1.761)),
+            ("height_m", 2.0, f64::INFINITY, 0.55, Some(1.761)),
+            ("height_m", 2.0, -1.0, 0.55, Some(1.761)),
+            ("diameter_m", 2.0, 1.4, 0.0, Some(1.761)),
+            ("diameter_m", 2.0, 1.4, f64::NAN, Some(1.761)),
+            ("diameter_m", 2.0, 1.4, f64::INFINITY, Some(1.761)),
+            ("diameter_m", 2.0, 1.4, -1.0, Some(1.761)),
+            // Finite dimensions whose derived cap area overflows f64.
+            ("cap_area_m2", 2.0, f64::MAX, f64::MAX, Some(1.761)),
+        ];
+        for (field, ua_base, height_m, diameter_m, jacket_r) in cases {
+            let err = apply_jacket_r_value(ua_base, height_m, diameter_m, jacket_r, standard)
+                .expect_err("an out-of-domain jacket input must fail closed");
+            assert!(
+                matches!(err, HaresError::Equipment(_)),
+                "{field}: expected HaresError::Equipment, got {err:?}"
+            );
+            let offending_value = match field {
+                "ua_base" => ua_base,
+                "jacket_r_value_m2_k_w" => jacket_r.expect("invalid jacket cases carry a value"),
+                "height_m" => height_m,
+                "diameter_m" => diameter_m,
+                "cap_area_m2" => {
+                    let radius_m = 0.5 * diameter_m;
+                    std::f64::consts::PI * radius_m * radius_m
+                }
+                _ => unreachable!("the table covers every diagnostic field"),
+            };
+            let message = err.to_string();
+            assert!(
+                message.contains(field) && message.contains(&offending_value.to_string()),
+                "the jacket error must name {field} and its value {offending_value}, got: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn jacket_r_value_rejects_an_underflowed_zero_conductance() {
+        // Finite extreme geometry can round the side-wall share to the whole
+        // base UA while the post-jacket side conductance underflows to zero.
+        // The resulting zero total UA violates the positive-conductance
+        // invariant and must not escape as a successful adjustment.
+        let diameter_m = 1.0e-160;
+        let height_m = 1.0e-300 / (std::f64::consts::PI * diameter_m);
+        let err = apply_jacket_r_value(
+            1.0e-320,
+            height_m,
+            diameter_m,
+            Some(f64::MAX),
+            FactorySkinInsulation::Standard,
+        )
+        .expect_err("an underflowed zero adjusted UA must fail closed");
+        assert!(matches!(err, HaresError::Equipment(_)));
+        assert!(
+            err.to_string().contains("ua_adjusted=0"),
+            "the error must name the invalid adjusted value, got: {err}"
+        );
+    }
+
+    #[test]
+    fn jacket_r_value_caps_high_ef_tanks_and_converges_to_the_end_cap_asymptote() {
+        // Shipped ResStock high-EF electric tank: 30 gal rated times the 0.9
+        // electric volume correction (27 gal), 1.2 m tall. Its effective
+        // whole-tank resistance exceeds the 2-inch factory skin resistance, so
+        // the OpenStudio-HPXML subtraction would go negative and the
+        // area-weighted cap must bind instead.
+        let ua_base = 0.413_846_338_589_212_8;
+        let volume_m3 = 27.0 * hares_physics::units::volume_gal_to_m3(1.0);
+        let height_m = 1.2;
+        let diameter_m = (4.0 * volume_m3 / (std::f64::consts::PI * height_m)).sqrt();
+        let standard = FactorySkinInsulation::Standard;
+
+        let ua_r6 = apply_jacket_r_value(
+            ua_base,
+            height_m,
+            diameter_m,
+            Some(hares_physics::units::r_value_ip_to_si(6.2)),
+            standard,
+        )
+        .expect("the R-6.2 jacket adjusts");
+        assert!(
+            (ua_r6 - 0.325_611_144_613_209_2).abs() < 1e-12,
+            "the capped R-6.2 conductance moved: got {ua_r6}"
+        );
+        assert!(
+            ua_r6 > 0.0 && ua_r6 < ua_base,
+            "the capped conductance must stay positive and below ua_base: {ua_r6}"
         );
 
-        // Non-positive jacket R-value: no adjustment.
-        assert_eq!(
-            apply_jacket_r_value(ua_base, height_m, diameter_m, Some(0.0)),
-            ua_base
+        let ua_r20 = apply_jacket_r_value(
+            ua_base,
+            height_m,
+            diameter_m,
+            Some(hares_physics::units::r_value_ip_to_si(20.0)),
+            standard,
+        )
+        .expect("the R-20 jacket adjusts");
+        assert!(
+            (ua_r20 - 0.228_982_753_320_205_15).abs() < 1e-12,
+            "the capped R-20 conductance moved: got {ua_r20}"
         );
+        assert!(
+            ua_r20 > 0.0 && ua_r20 < ua_r6,
+            "a thicker jacket must lower the capped conductance: {ua_r20} < {ua_r6}"
+        );
+
+        // As the jacket R grows without bound the adjusted UA converges to the
+        // unjacketed end-cap conductance (the base UA minus the area-weighted
+        // side-wall cap), staying finite and positive all the way to f64::MAX.
+        let radius_m = 0.5 * diameter_m;
+        let cap_area_m2 = std::f64::consts::PI * radius_m * radius_m;
+        let side_area_m2 = std::f64::consts::PI * diameter_m * height_m;
+        let unjacketed_bound = ua_base * (2.0 * cap_area_m2) / (side_area_m2 + 2.0 * cap_area_m2);
+        for jacket_r in [1.0e12, f64::MAX] {
+            let ua = apply_jacket_r_value(ua_base, height_m, diameter_m, Some(jacket_r), standard)
+                .expect("an extreme jacket R converges instead of overflowing");
+            assert!(
+                ua.is_finite() && ua > 0.0,
+                "the asymptote must stay finite and positive at jacket R {jacket_r}: {ua}"
+            );
+            assert!(
+                (ua - unjacketed_bound).abs() < 1e-9,
+                "the adjusted UA must converge to the unjacketed end-cap conductance \
+                 {unjacketed_bound} at jacket R {jacket_r}, got {ua}"
+            );
+        }
     }
 
     #[test]

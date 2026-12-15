@@ -424,6 +424,72 @@ impl GasWH {
             crate::hvac::helpers::require_loop_id(c.loop_id, "Gas Water Heater", &config.name)?;
         self.ports = siting::storage_ports(&GAS_LEADING_PORTS, &self.siting, self.loop_id);
 
+        // Efficiency precedence for the burner:
+        // 1. conversion_efficiency -- the physically meaningful parameter (direct use).
+        // 2. energy_factor -- pre-2015 EF test procedure value (direct use).
+        // 3. uniform_energy_factor -- post-2015 UEF test procedure value;
+        //    converted to EF-equivalent using the RESNET EF Calculator 2017 /
+        //    OCHRE HPXML parser (vendors/OCHRE/ochre/utils/hpxml.py:1115):
+        //      EF = UEF_TO_EF_GAS_SLOPE * UEF + UEF_TO_EF_GAS_INTERCEPT
+        //    UEF values are systematically higher than EF; raw UEF used as
+        //    burner efficiency overestimates efficiency by 1-3% for typical
+        //    gas storage water heaters.
+        // A config with none of the three is a construction error: the
+        // built-in 0.78 it used to fall back to would silently re-rate the
+        // burner. The jacket's factory skin insulation and the skin-loss
+        // classification both key off the raw EF/UEF, so this resolution runs
+        // before the tank is built.
+        let (efficiency, source) = if let Some(ce) = c.conversion_efficiency {
+            (ce, 1.0)
+        } else if let Some(ef) = c.energy_factor {
+            (ef * c.performance_adjustment.unwrap_or(1.0), 2.0)
+        } else if let Some(uef) = c.uniform_energy_factor {
+            let ef = UEF_TO_EF_GAS_SLOPE * uef + UEF_TO_EF_GAS_INTERCEPT;
+            if !ef.is_finite() || !(0.0..=1.0).contains(&ef) {
+                return Err(HaresError::Equipment(format!(
+                    "Gas Water Heater '{}': UEF-derived energy factor ({ef}) from \
+                     uniform_energy_factor ({uef}) must be finite and within [0.0, 1.0]",
+                    config.name
+                )));
+            }
+            (ef * c.performance_adjustment.unwrap_or(1.0), 3.0)
+        } else {
+            return Err(hares_types::HaresError::Equipment(format!(
+                "Gas Water Heater '{}': its config carries no efficiency field \
+                 (conversion_efficiency, energy_factor, or uniform_energy_factor); \
+                 the burner efficiency is a physical input and no default may \
+                 stand in for it",
+                config.name
+            )));
+        };
+
+        if !efficiency.is_finite() || !(0.0..=1.0).contains(&efficiency) {
+            return Err(HaresError::Equipment(format!(
+                "Gas Water Heater '{}': resolved burner efficiency ({efficiency}) must be \
+                 finite and within [0.0, 1.0]",
+                config.name
+            )));
+        }
+
+        // source: 0=Default, 1=ConversionEfficiency, 2=EnergyFactor, 3=UniformEnergyFactor
+        self.burner_efficiency_constant = efficiency;
+        self.burner_efficiency_poly = None;
+
+        // The skin-loss classification keys off the water heater's raw EF/UEF
+        // test-procedure value, not the burner's conversion efficiency: OCHRE
+        // WaterHeater.py:712-718 classifies atmospheric gas tanks by Energy
+        // Factor. A raw UEF converts through the same RESNET EF relation the
+        // burner uses; the fallback is the burner efficiency when the config
+        // carries neither EF nor UEF (a conversion-efficiency-only
+        // calibration).
+        let ef_for_skin_loss = c
+            .energy_factor
+            .or_else(|| {
+                c.uniform_energy_factor
+                    .map(|uef| UEF_TO_EF_GAS_SLOPE * uef + UEF_TO_EF_GAS_INTERCEPT)
+            })
+            .unwrap_or(efficiency);
+
         let tank_volume_m3 = c.tank_volume_m3.unwrap_or(DEFAULT_TANK_VOLUME_M3);
         let height_m = c.tank_height_m.unwrap_or(DEFAULT_TANK_HEIGHT_M).max(0.2);
         let diameter_m = (4.0 * tank_volume_m3 / (std::f64::consts::PI * height_m))
@@ -444,7 +510,8 @@ impl GasWH {
                 height_m,
                 diameter_m,
                 c.jacket_r_value_m2_k_w,
-            ),
+                super::FactorySkinInsulation::from_fuel_ef(ef_for_skin_loss),
+            )?,
             conductivity_w_m_k: DEFAULT_CONDUCTIVITY_W_M_K,
             initial_temp_c: c
                 .initial_tank_temp_c
@@ -505,73 +572,9 @@ impl GasWH {
 
         self.flue_loss_fraction = c.flue_loss_fraction.unwrap_or(DEFAULT_FLUE_LOSS_FRACTION);
 
-        // Efficiency precedence for the burner:
-        // 1. conversion_efficiency — the physically meaningful parameter (direct use).
-        // 2. energy_factor — pre-2015 EF test procedure value (direct use).
-        // 3. uniform_energy_factor — post-2015 UEF test procedure value;
-        //    converted to EF-equivalent using the RESNET EF Calculator 2017 /
-        //    OCHRE HPXML parser (vendors/OCHRE/ochre/utils/hpxml.py:1115):
-        //      EF = UEF_TO_EF_GAS_SLOPE * UEF + UEF_TO_EF_GAS_INTERCEPT
-        //    UEF values are systematically higher than EF; raw UEF used as
-        //    burner efficiency overestimates efficiency by 1-3% for typical
-        //    gas storage water heaters.
-        // A config with none of the three is a construction error: the
-        // built-in 0.78 it used to fall back to would silently re-rate the
-        // burner.
-        let (efficiency, source) = if let Some(ce) = c.conversion_efficiency {
-            (ce, 1.0)
-        } else if let Some(ef) = c.energy_factor {
-            (ef * c.performance_adjustment.unwrap_or(1.0), 2.0)
-        } else if let Some(uef) = c.uniform_energy_factor {
-            let ef = UEF_TO_EF_GAS_SLOPE * uef + UEF_TO_EF_GAS_INTERCEPT;
-            if !ef.is_finite() || !(0.0..=1.0).contains(&ef) {
-                return Err(HaresError::Equipment(format!(
-                    "Gas Water Heater '{}': UEF-derived energy factor ({ef}) from \
-                     uniform_energy_factor ({uef}) must be finite and within [0.0, 1.0]",
-                    config.name
-                )));
-            }
-            (ef * c.performance_adjustment.unwrap_or(1.0), 3.0)
-        } else {
-            return Err(hares_types::HaresError::Equipment(format!(
-                "Gas Water Heater '{}': its config carries no efficiency field \
-                 (conversion_efficiency, energy_factor, or uniform_energy_factor); \
-                 the burner efficiency is a physical input and no default may \
-                 stand in for it",
-                config.name
-            )));
-        };
-
-        if !efficiency.is_finite() || !(0.0..=1.0).contains(&efficiency) {
-            return Err(HaresError::Equipment(format!(
-                "Gas Water Heater '{}': resolved burner efficiency ({efficiency}) must be \
-                 finite and within [0.0, 1.0]",
-                config.name
-            )));
-        }
-
-        // source: 0=Default, 1=ConversionEfficiency, 2=EnergyFactor, 3=UniformEnergyFactor
-        self.burner_efficiency_constant = efficiency;
-
-        self.burner_efficiency_poly = None;
-
         self.fuel_type = c.fuel_type;
         self.descriptor.fuel = self.fuel_type;
 
-        // The skin-loss classification keys off the water heater's raw EF/UEF
-        // test-procedure value, not the burner's conversion efficiency: OCHRE
-        // WaterHeater.py:712-718 classifies atmospheric gas tanks by Energy
-        // Factor. A raw UEF converts through the same RESNET EF relation the
-        // burner uses; the fallback is the burner efficiency when the config
-        // carries neither EF nor UEF (a conversion-efficiency-only
-        // calibration).
-        let ef_for_skin_loss = c
-            .energy_factor
-            .or_else(|| {
-                c.uniform_energy_factor
-                    .map(|uef| UEF_TO_EF_GAS_SLOPE * uef + UEF_TO_EF_GAS_INTERCEPT)
-            })
-            .unwrap_or(self.burner_efficiency_constant);
         self.skin_loss_fraction = c
             .skin_loss_fraction
             .unwrap_or_else(|| default_skin_loss_fraction(ef_for_skin_loss));
@@ -3862,6 +3865,89 @@ mod tests {
                 eq.skin_loss_fraction, expected,
                 "conversion_efficiency {ce} with no EF/UEF must classify {expected}, got {}",
                 eq.skin_loss_fraction
+            );
+        }
+    }
+
+    /// The jacket's factory skin insulation uses the same raw-EF/UEF authority
+    /// as the skin-loss classification: EF < 0.7 (and a UEF converting below
+    /// it, and a sub-0.7 conversion-efficiency fallback) select the 1-inch
+    /// ThinFuel foam, otherwise the 2-inch Standard foam. The resolved tank UA
+    /// matches the corresponding OpenStudio-HPXML side-wall oracle, and the
+    /// per-node conductances sum back to it.
+    #[test]
+    fn gas_wh_jacket_selects_factory_skin_insulation_from_raw_ef_and_uef() {
+        let ua_base = 4.0_f64;
+        let volume_m3 = 0.2_f64;
+        let height_m = 1.0_f64;
+        let jacket_r_m2_k_w = hares_physics::units::r_value_ip_to_si(10.0);
+
+        let build = |energy_factor: Option<f64>,
+                     uniform_energy_factor: Option<f64>,
+                     conversion_efficiency: Option<f64>| {
+            let mut typed: crate::GasWaterHeaterConfig = config().typed().unwrap();
+            typed.tank_volume_m3 = Some(volume_m3);
+            typed.tank_height_m = Some(height_m);
+            typed.ua_w_per_k = Some(ua_base);
+            typed.jacket_r_value_m2_k_w = Some(jacket_r_m2_k_w);
+            typed.energy_factor = energy_factor;
+            typed.uniform_energy_factor = uniform_energy_factor;
+            typed.conversion_efficiency = conversion_efficiency;
+            let cfg = EquipmentConfig::from_typed(
+                "GWH".to_string(),
+                "Gas Water Heater".to_string(),
+                typed,
+            )
+            .unwrap();
+            let mut eq = GasWH::new(cfg.clone());
+            eq.init(&cfg, &env(21.0)).unwrap();
+            eq
+        };
+        let resolved_ua = |eq: &GasWH| {
+            eq.resolved_parameters()
+                .iter()
+                .find(|p| p.name == "ua_w_k")
+                .expect("the gas tank reports ua_w_k")
+                .value
+        };
+        let standard = super::super::FactorySkinInsulation::Standard.pre_skin_r_m2_k_w();
+        let thin = super::super::FactorySkinInsulation::ThinFuel.pre_skin_r_m2_k_w();
+        let diameter_m = (4.0 * volume_m3 / (std::f64::consts::PI * height_m)).sqrt();
+        let oracle = |r_pre: f64| {
+            super::super::openstudio_uncapped_side_wall_ua(
+                ua_base,
+                height_m,
+                diameter_m,
+                jacket_r_m2_k_w,
+                r_pre,
+            )
+        };
+
+        let cases = [
+            // Raw EF: 0.69 -> ThinFuel, 0.70 -> Standard, even beside a
+            // conversion efficiency in the other band.
+            (Some(0.69), None, Some(0.80), thin),
+            (Some(0.70), None, Some(0.80), standard),
+            // A UEF converting below 0.7 -> ThinFuel, above -> Standard.
+            (None, Some(0.60), Some(0.80), thin),
+            (None, Some(0.85), Some(0.80), standard),
+            // No EF/UEF: the conversion-efficiency fallback classifies.
+            (None, None, Some(0.65), thin),
+            (None, None, Some(0.75), standard),
+        ];
+        for (ef, uef, ce, r_pre) in cases {
+            let eq = build(ef, uef, ce);
+            let ua = resolved_ua(&eq);
+            assert!(
+                (ua - oracle(r_pre)).abs() <= 1e-12,
+                "EF {ef:?}/UEF {uef:?}/CE {ce:?}: the jacket must match the factory-skin \
+                 oracle {}, got {ua}",
+                oracle(r_pre)
+            );
+            let sum: f64 = eq.tank.ua_per_node().iter().sum();
+            assert!(
+                (sum - ua).abs() <= 1e-12 * ua.abs().max(1.0),
+                "EF {ef:?}/UEF {uef:?}/CE {ce:?}: the per-node UAs must sum to {ua}, got {sum}"
             );
         }
     }

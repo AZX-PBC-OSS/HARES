@@ -681,6 +681,120 @@ fn water_heater_only_unit_tagged_capacity_reaches_the_built_water_heater() {
     );
 }
 
+/// A storage water heater's HPXML jacket reaches the built tank as the
+/// OpenStudio-HPXML side-wall conductance: the shipped high-EF ResStock tank
+/// is capped by the HARES positivity bound, a genuinely uncapped tank matches
+/// the raw side-wall subtraction, and a negative JacketRValue fails the build
+/// closed with a typed error naming the field and rejected value.
+#[test]
+fn storage_water_heater_jacket_reaches_the_built_tank() {
+    // Capped high-EF case: bldg0000007 (30 gal electric, EF 0.97, R-6.2).
+    let high_ef = Dwelling::from_config(resstock_config("bldg0000007", "G1500030"))
+        .expect("the high-EF ResStock dwelling builds");
+    let high_ef_ua = parameter(
+        high_ef.resolved_model(),
+        "Electric Resistance Water Heater",
+        "ua_w_k",
+    )
+    .value;
+    // The OpenStudio-HPXML reference model evaluated with the codebase's
+    // r_value_ip_to_si conversion (uom) yields this value; a hand-derived
+    // imperial factor rounds it to 0.325611133.
+    assert!(
+        (high_ef_ua - 0.325_611_144_613_209_3).abs() < 1e-9,
+        "the capped high-EF tank UA moved: got {high_ef_ua}"
+    );
+
+    // Uncapped case: base.xml with EF 0.90 and a R-10 jacket. Resolve the
+    // pre-jacket UA from the same home without the jacket, then compare the
+    // jacketed UA against the raw OpenStudio-HPXML side-wall subtraction.
+    let base = std::fs::read_to_string(fixture("base.xml")).expect("base.xml reads");
+    let no_jacket = base.replacen(
+        "<EnergyFactor>0.95</EnergyFactor>",
+        "<EnergyFactor>0.90</EnergyFactor>",
+        1,
+    );
+    assert_ne!(
+        base, no_jacket,
+        "the base water-heater EF anchor must match"
+    );
+    let with_jacket = no_jacket.replacen(
+        "<EnergyFactor>0.90</EnergyFactor>",
+        "<EnergyFactor>0.90</EnergyFactor>\n            <WaterHeaterInsulation>\n              <Jacket>\n                <JacketRValue>10.0</JacketRValue>\n              </Jacket>\n            </WaterHeaterInsulation>",
+        1,
+    );
+    assert_ne!(
+        no_jacket, with_jacket,
+        "the base water-heater jacket anchor must match"
+    );
+
+    let (_no_dir, no_path) = write_hpxml(&no_jacket);
+    let (_jacket_dir, jacket_path) = write_hpxml(&with_jacket);
+    let unjacketed = Dwelling::from_config(config(&no_path)).expect("the unjacketed home builds");
+    let ua_base = parameter(
+        unjacketed.resolved_model(),
+        "Electric Resistance Water Heater",
+        "ua_w_k",
+    )
+    .value;
+    let volume_m3 = parameter(
+        unjacketed.resolved_model(),
+        "Electric Resistance Water Heater",
+        "tank_volume_m3",
+    )
+    .value;
+    let jacketed = Dwelling::from_config(config(&jacket_path)).expect("the jacketed home builds");
+    let ua_adj = parameter(
+        jacketed.resolved_model(),
+        "Electric Resistance Water Heater",
+        "ua_w_k",
+    )
+    .value;
+
+    // HPXML omits TankHeight, so the model uses its documented 1.2 m default.
+    let height_m = 1.2;
+    let diameter_m = (4.0 * volume_m3 / (std::f64::consts::PI * height_m)).sqrt();
+    let jacket_r_m2_k_w = hares_physics::units::r_value_ip_to_si(10.0);
+    let r_pre_m2_k_w = hares_physics::units::r_value_ip_to_si(10.0 + 1.0 / 1.3 + 1.0 / 52.8);
+    let side_area_m2 = std::f64::consts::PI * diameter_m * height_m;
+    let oracle = ua_base
+        - (jacket_r_m2_k_w / (r_pre_m2_k_w + jacket_r_m2_k_w)) * (side_area_m2 / r_pre_m2_k_w);
+    assert!(
+        (ua_adj - oracle).abs() <= 1e-12,
+        "the uncapped tank must match the OpenStudio-HPXML side-wall oracle {oracle}, \
+         got {ua_adj}"
+    );
+    assert!(
+        ua_adj < ua_base,
+        "the jacket must lower the uncapped tank UA: {ua_adj} < {ua_base}"
+    );
+
+    // Fail-closed case: a negative JacketRValue fails the build with a typed
+    // error naming the field and its rejected SI value.
+    let negative = no_jacket.replacen(
+        "<EnergyFactor>0.90</EnergyFactor>",
+        "<EnergyFactor>0.90</EnergyFactor>\n            <WaterHeaterInsulation>\n              <Jacket>\n                <JacketRValue>-5.0</JacketRValue>\n              </Jacket>\n            </WaterHeaterInsulation>",
+        1,
+    );
+    let (_bad_dir, bad_path) = write_hpxml(&negative);
+    let err = match Dwelling::from_config(config(&bad_path)) {
+        Err(err) => err,
+        Ok(_) => panic!("a negative JacketRValue must fail the build closed"),
+    };
+    assert!(
+        matches!(err, hares_types::HaresError::Equipment(_)),
+        "the build error must be a typed equipment validation error, got: {err:?}"
+    );
+    let message = err.to_string();
+    let rejected_si_value = hares_physics::units::r_value_ip_to_si(-5.0);
+    assert!(
+        message.contains("jacket_r_value_m2_k_w")
+            && message.contains(&rejected_si_value.to_string()),
+        "the build error must name jacket_r_value_m2_k_w and its rejected SI value \
+         {rejected_si_value}, got: {message}"
+    );
+}
+
 /// A window above the EnergyPlus Step 1 ceiling is refused at the parse
 /// boundary with the window diagnostic, before the decomposition's
 /// physics backstop the corrupted-TOML construction exercises: the domain
@@ -2515,12 +2629,16 @@ fn resolved_model_reports_gross_wall_side_ratios() {
 
 /// The ResStock fixture's own HPXML, schedule and weather, at the site's
 /// resolved standard-time offset and the weather file's own year.
-fn resstock_hpwh_config() -> DwellingConfig {
-    let home = project_root().join("tests/fixtures/resstock/2025.1/bldg0019694");
+fn resstock_config(building: &str, weather_station: &str) -> DwellingConfig {
+    let home = project_root()
+        .join("tests/fixtures/resstock/2025.1")
+        .join(building);
     let mut config = config(&home.join("home.xml"));
     config.schedule = Some(InputSource::Path(home.join("in.schedules.csv")));
     config.weather = WeatherInput::Path(
-        project_root().join("tests/fixtures/resstock/2025.1/weather/G5300330_2018.csv"),
+        project_root()
+            .join("tests/fixtures/resstock/2025.1/weather")
+            .join(format!("{weather_station}_2018.csv")),
     );
     config.settings.sim_config.weather_year = hares_input::WeatherYear::Actual;
     let offset = hares_core::dwelling::site_offset(&config).expect("the site offset resolves");
@@ -2529,6 +2647,10 @@ fn resstock_hpwh_config() -> DwellingConfig {
         .single()
         .expect("the local start resolves");
     config
+}
+
+fn resstock_hpwh_config() -> DwellingConfig {
+    resstock_config("bldg0019694", "G5300330")
 }
 
 /// The heat pump water heater's resolved typed config from the production

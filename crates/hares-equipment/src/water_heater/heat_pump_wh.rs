@@ -599,7 +599,8 @@ impl HeatPumpWH {
                 height_m,
                 diameter_m,
                 c.jacket_r_value_m2_k_w,
-            ),
+                super::FactorySkinInsulation::Standard,
+            )?,
             conductivity_w_m_k: DEFAULT_CONDUCTIVITY_W_M_K,
             initial_temp_c: initial_tank_temp_c,
             element_nodes: [Some(self.condenser_node), Some(self.thermostat_node)],
@@ -977,16 +978,15 @@ impl Equipment for HeatPumpWH {
     }
 
     fn update_control(&mut self, env: &EnvironmentState) -> OperatingMode {
-        // Safety cutout: force off if ANY node exceeds max tank temperature.
-        // A high-limit aquastat/thermal fuse responds to the hottest point in the tank.
-        let max_node_temp = self
+        // Safety cutout: force off if ANY node is non-finite or exceeds the
+        // maximum tank temperature. A high-limit aquastat/thermal fuse responds
+        // to the hottest point in the tank.
+        let high_limit_tripped = self
             .tank
             .node_temps()
             .iter()
-            .copied()
-            .reduce(f64::max)
-            .expect("node_temps is never empty");
-        if !max_node_temp.is_finite() || max_node_temp > self.max_tank_temp_c {
+            .any(|&temp| !temp.is_finite() || temp > self.max_tank_temp_c);
+        if high_limit_tripped {
             self.compressor_on = false;
             self.backup_on = false;
             return OperatingMode::Off;
@@ -2713,6 +2713,60 @@ mod tests {
         );
     }
 
+    /// The configured jacket reaches the heat-pump tank as the
+    /// OpenStudio-HPXML side-wall conductance, and the per-node conductances
+    /// sum back to the resolved `ua_w_k`.
+    #[test]
+    fn jacket_r_value_reaches_the_tank_as_openstudio_side_wall_ua() {
+        let ua_base = 4.0_f64;
+        let volume_m3 = 0.2_f64;
+        let height_m = 1.0_f64;
+        let jacket_r_m2_k_w = hares_physics::units::r_value_ip_to_si(10.0);
+
+        let build = |jacket: Option<f64>| {
+            let mut typed = base_typed_config();
+            typed.tank_volume_m3 = Some(volume_m3);
+            typed.tank_height_m = Some(height_m);
+            typed.ua_w_per_k = Some(ua_base);
+            typed.jacket_r_value_m2_k_w = jacket;
+            let cfg = equipment_config(typed);
+            let mut wh = HeatPumpWH::new(cfg.clone());
+            wh.init(&cfg, &env(21.0)).expect("init should succeed");
+            wh
+        };
+        let resolved_ua = |wh: &HeatPumpWH| {
+            wh.resolved_parameters()
+                .iter()
+                .find(|p| p.name == "ua_w_k")
+                .expect("the heat-pump tank reports ua_w_k")
+                .value
+        };
+
+        let unjacketed = build(None);
+        assert_eq!(resolved_ua(&unjacketed), ua_base);
+
+        let jacketed = build(Some(jacket_r_m2_k_w));
+        let diameter_m = (4.0 * volume_m3 / (std::f64::consts::PI * height_m)).sqrt();
+        let expected = super::super::openstudio_uncapped_side_wall_ua(
+            ua_base,
+            height_m,
+            diameter_m,
+            jacket_r_m2_k_w,
+            super::super::FactorySkinInsulation::Standard.pre_skin_r_m2_k_w(),
+        );
+        let ua = resolved_ua(&jacketed);
+        assert!(
+            (ua - expected).abs() <= 1e-12,
+            "the heat-pump tank jacket must match the OpenStudio-HPXML side-wall oracle \
+             {expected}, got {ua}"
+        );
+        let sum: f64 = jacketed.tank.ua_per_node().iter().sum();
+        assert!(
+            (sum - ua).abs() <= 1e-12 * ua.abs().max(1.0),
+            "the per-node UAs must sum to the resolved ua_w_k: sum={sum}, ua_w_k={ua}"
+        );
+    }
+
     /// Reactive-power contract for the HPWH: blended pf 0.97 on the total
     /// electric draw, Q/P = tan(acos(0.97)) at nominal voltage, REACTIVE
     /// declared, and port/CoreOutput/telemetry agree bit-for-bit.
@@ -4198,6 +4252,26 @@ mod tests {
         );
         assert!(!eq.compressor_on);
         assert!(!eq.backup_on);
+    }
+
+    /// A non-finite reading at any node trips the high-limit cutout even
+    /// when the thermostat nodes and every other reading are below the limit.
+    #[test]
+    fn max_tank_temp_safety_trips_on_any_non_finite_node() {
+        let mut typed = base_typed_config();
+        typed.max_tank_temp_c = Some(60.0);
+        let cfg = equipment_config(typed);
+        let mut eq = HeatPumpWH::new(cfg.clone());
+        eq.init(&cfg, &env(24.0)).unwrap();
+        eq.compressor_on = true;
+        eq.tank.node_temps_mut()[2] = f64::NAN;
+
+        assert_eq!(
+            eq.update_control(&env(24.0)),
+            hares_types::OperatingMode::Off,
+            "a NaN beside numeric nodes must trip the high-limit cutout"
+        );
+        assert!(!eq.compressor_on && !eq.backup_on);
     }
 
     /// Composite thermostat (3/4 upper + 1/4 lower) shuts compressor off earlier
