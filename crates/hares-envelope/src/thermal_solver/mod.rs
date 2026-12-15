@@ -87,6 +87,66 @@ const H_FG_J_PER_KG: f64 = LATENT_HEAT_VAPORISATION_0C_KJ_KG * KJ_TO_J;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ActiveModelToken(Option<usize>);
 
+/// The indoor zone air node's exact discrete matrix exchange for one model
+/// variant.
+///
+/// `row_w = C_zone/dt · (A_d − I)[zone_row, :]` is the zone air's RC exchange
+/// per unit of the previous state; `env_col_coeffs` holds
+/// `C_zone/dt · B_eff[zone_row, col]` for each driving-temperature input column.
+/// The step's balance dots the row with `x_prev` and the coefficients with `u`
+/// to recover the operator's own account of the exchange into the zone air,
+/// independent of the reported physical gains.
+#[derive(Debug, Clone)]
+struct ZoneExchangeRow {
+    row_w: Vec<f64>,
+    env_col_coeffs: Vec<(usize, f64)>,
+}
+
+/// Builds the [`ZoneExchangeRow`] for one model and wiring at construction.
+/// Empty when the indoor zone's state row or capacitance is unresolvable: the
+/// residual then reads 0.0 (its absence is caught by the no-silent-zeros guard
+/// on the conditioned fixtures).
+fn precompute_zone_exchange_row(
+    model: &StateSpaceModel,
+    wiring: &StateSpaceWiring,
+    indoor_zone_id: ZoneId,
+    dt_s: f64,
+) -> ZoneExchangeRow {
+    match (
+        wiring.zone_state_indices.get(&indoor_zone_id).copied(),
+        wiring.c_zone_j_k.get(&indoor_zone_id).copied(),
+    ) {
+        (Some(z_row), Some(c_zone)) if z_row < model.state_dim() => {
+            let scale = c_zone / dt_s;
+            let n = model.n_mat();
+            let row_w: Vec<f64> = (0..model.state_dim())
+                .map(|j| {
+                    let a = n[(z_row, j)] - if j == z_row { 1.0 } else { 0.0 };
+                    scale * a
+                })
+                .collect();
+            let b = model.b_eff();
+            let env_col_coeffs = wiring
+                .outdoor_temp_input_indices
+                .iter()
+                .chain(wiring.ground_temp_input_indices.iter())
+                .chain(wiring.indoor_temp_input_indices.iter())
+                .copied()
+                .filter(|&c| c < model.input_dim())
+                .map(|c| (c, scale * b[(z_row, c)]))
+                .collect();
+            ZoneExchangeRow {
+                row_w,
+                env_col_coeffs,
+            }
+        }
+        _ => ZoneExchangeRow {
+            row_w: Vec::new(),
+            env_col_coeffs: Vec::new(),
+        },
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ThermalSolver {
     model: StateSpaceModel,
@@ -243,21 +303,13 @@ pub struct ThermalSolver {
     /// every build profile; the count is zero whenever the film model is
     /// not `PerStepTarp`, which is the production default's own state.
     tarp_negative_delta_skips: u64,
-    /// Exact discrete-time matrix exchange into the indoor zone air node
-    /// [W/K]: `C_zone/dt · (A_d − I)[zone_row, :]` — the zone air's RC
-    /// exchange per unit of state. Computed once at construction; dotted
-    /// with `x_prev` each step for the zone air heat-balance residual.
-    /// Captures ALL matrix-borne exchange — inside-face
-    /// convection, StarMesh interior LWR, and the window/steady-state UA
-    /// sink — exactly as the state equation moves it, which the
-    /// convection-only per-boundary reporting columns cannot.
-    zone_exchange_row_w: Vec<f64>,
-    /// Environmental-column coefficients [W per unit input]:
-    /// `C_zone/dt · B_d[zone_row, col]` over driving-temperature columns
-    /// (outdoor, ground, indoor-driving) — the inflow side of the
-    /// steady-state boundary conduction that the exchange row's diagonal
-    /// sinks. Paired with `zone_exchange_row_w`.
-    zone_env_col_coeffs: Vec<(usize, f64)>,
+    /// The indoor zone air node's exact discrete matrix exchange, one row per
+    /// model variant: index 0 is the base model, index `i + 1` is
+    /// `config.ventilation.flow_models[i]`. Computed once at construction; the
+    /// per-step balance reads the active variant's row so a scheduled
+    /// forced-flow step closes against the operator that actually moved the
+    /// state. See [`ZoneExchangeRow`].
+    zone_exchange_rows: Vec<ZoneExchangeRow>,
     /// `surface_id` → slot in `env.weather.solar_irradiance`, first-wins on
     /// duplicate ids. Rebuilt by [`Self::refresh_solar_slot_map`] only when
     /// the incoming surface-id sequence changes; capacity is retained across
@@ -774,6 +826,15 @@ impl ThermalSolver {
                 &v[idx].model
             }
             None => &self.model,
+        }
+    }
+
+    /// The active model variant's precomputed [`ZoneExchangeRow`]: the base
+    /// model's row when no variant is active, else the selected variant's.
+    fn active_zone_exchange_row(&self) -> &ZoneExchangeRow {
+        match self.active_flow_model {
+            Some(idx) => &self.zone_exchange_rows[idx + 1],
+            None => &self.zone_exchange_rows[0],
         }
     }
 
@@ -1663,39 +1724,28 @@ impl ThermalSolver {
         let n_windows = config.window_properties.len();
         let n_ground_depths = wiring.ground_temp_input_depths_m.len();
 
-        // Precompute the exact discrete-time matrix exchange row for
-        // the indoor zone air node. Empty when the zone/capacitance is
-        // unresolvable — the residual then reads 0.0 (its absence is caught
-        // by the no-silent-zeros guard on the conditioned fixtures).
-        let (zone_exchange_row_w, zone_env_col_coeffs) = {
-            let zid = config.indoor_zone_id;
-            match (
-                wiring.zone_state_indices.get(&zid).copied(),
-                wiring.c_zone_j_k.get(&zid).copied(),
-            ) {
-                (Some(z_row), Some(c_zone)) if z_row < model.state_dim() => {
-                    let scale = c_zone / dt_s;
-                    let n = model.n_mat();
-                    let row: Vec<f64> = (0..model.state_dim())
-                        .map(|j| {
-                            let a = n[(z_row, j)] - if j == z_row { 1.0 } else { 0.0 };
-                            scale * a
-                        })
-                        .collect();
-                    let b = model.b_eff();
-                    let env_cols = wiring
-                        .outdoor_temp_input_indices
-                        .iter()
-                        .chain(wiring.ground_temp_input_indices.iter())
-                        .chain(wiring.indoor_temp_input_indices.iter())
-                        .copied()
-                        .filter(|&c| c < model.input_dim())
-                        .map(|c| (c, scale * b[(z_row, c)]))
-                        .collect();
-                    (row, env_cols)
-                }
-                _ => (Vec::new(), Vec::new()),
+        // Precompute the exact discrete-time matrix exchange row for the
+        // indoor zone air node, once per model variant: the base model at
+        // index 0, then each scheduled forced-flow variant. The step reads the
+        // active variant's row, so a forced-flow step's balance closes against
+        // the operator that actually moved the state.
+        let zone_exchange_rows = {
+            let mut rows = Vec::with_capacity(1 + config.ventilation.flow_models.len());
+            rows.push(precompute_zone_exchange_row(
+                &model,
+                &wiring,
+                config.indoor_zone_id,
+                dt_s,
+            ));
+            for variant in &config.ventilation.flow_models {
+                rows.push(precompute_zone_exchange_row(
+                    &variant.model,
+                    &wiring,
+                    config.indoor_zone_id,
+                    dt_s,
+                ));
             }
+            rows
         };
 
         // The balance sums' node list, NodeId-sorted: (state index,
@@ -1882,8 +1932,7 @@ impl ThermalSolver {
             tarp_negative_delta_skips: 0,
             solar_irr_slot_buf: HashMap::with_capacity(n_ext_surfaces),
             solar_slot_map_keys: Vec::with_capacity(env.weather.solar_irradiance.len()),
-            zone_exchange_row_w,
-            zone_env_col_coeffs,
+            zone_exchange_rows,
             opaque_exterior_solar_w: 0.0,
             lwr_net_flux_buf: Vec::with_capacity(max_interior_surfaces),
             lwr_net_flux_prev_buf: Vec::with_capacity(max_interior_surfaces),
@@ -3175,6 +3224,50 @@ mod tests {
              the step: 0.4731 m3/s landed at {}, 0.4 m3/s at {}",
             high.x[1],
             low.x[1]
+        );
+    }
+
+    /// The zone air balance residual closes against the operator that actually
+    /// stepped: the scheduled fan's variant row on a fan step, the base row on
+    /// a fan-free step. A balance that read the base row while the variant
+    /// stepped would show the variant's folded conductance as a spurious
+    /// residual, and one that added the raw pre-step airflow gains would leave
+    /// the pre-step-temperature error in place.
+    #[test]
+    fn zone_air_balance_residual_closes_on_the_active_flow_variant() {
+        let flow_m3_s = 0.4731_f64;
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+
+        let step = |fan_flow: f64| {
+            let mut env = env_for_temp(30.0, 10.0);
+            env.domains.schedule.payload_mut().push(fan_flow);
+            let mut solver = flow_variant_solver(&env, &[flow_m3_s]);
+            solver.x[0] = 30.0;
+            solver.x[1] = 30.0;
+            solver
+                .resolve_new(&ports, &env, std::time::Duration::from_secs(60))
+                .unwrap();
+            (
+                solver.active_flow_model,
+                solver.component_gains().zone_air_balance_residual_w,
+            )
+        };
+
+        let (active, residual) = step(flow_m3_s);
+        assert_eq!(active, Some(0), "the fan step must run the variant");
+        assert!(
+            residual.abs() <= 1e-8,
+            "the fan step's residual must close against the variant's operator: {residual} W"
+        );
+
+        let (base, residual_off) = step(0.0);
+        assert_eq!(base, None, "the fan-off step must run the base model");
+        assert!(
+            residual_off.abs() <= 1e-8,
+            "the fan-free step's residual must close against the base operator: {residual_off} W"
         );
     }
 

@@ -862,6 +862,30 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-15: the airflow sensible diagnostics now close at the committed
+  post-step zone temperature `T_z^{n+1}` instead of the pre-step `T_z^n`,
+  and the zone air heat-balance residual reads the discrete coupling
+  operator that actually stepped. Each `InfiltrationCoupling` carries three
+  additive component conductances (infiltration, forced ventilation after
+  balanced recovery, natural ventilation) that partition `h_inf_w_k`; the
+  integrate pass re-derives the reported `infiltration_w`, `ventilation_w`,
+  `natural_ventilation_w`, `combined_airflow_sensible_w` and per-zone
+  `infiltration_by_zone` at the committed temperature without re-solving
+  the AFN, AIM-2, duct-leakage, or humidity passes. `zone_air_balance_residual_w`
+  now sums the operator's own coupling entries at the zone node and reads
+  the active forced-flow variant's precomputed exchange row, removing the
+  pre-step-temperature error and the double-counted folded forced
+  conductance. This is a reporting-only change: every manifest's zone
+  temperatures, HVAC energy, electric/gas energy, and billing are bitwise
+  identical. The eleven metrics-bearing manifests are re-captured:
+  `consumer_shape_900s`, `der_pv_battery_900s`, `der_pv_battery_ev_900s`,
+  `economizer_shoulder_season`, `fleet_mixed_offset`,
+  `fleet_same_offset_300s`, `full_year_900s_dst`, `full_year_hourly`,
+  `leap_year_february_900s`, `month_boundary_billing_3600s`, and
+  `weather_wrap_900s`. `resstock_2025_fleet` carries `metrics = []` and
+  stays bitwise identical, and the `diagnostics_cz4a.csv` pin is unchanged
+  (its columns carry no airflow gain).
+
 - 2026-12-15: operable windows now close while an indoor space-conditioning
   unit is calling or will deliver (the default `close_on_hvac = true`
   interlock). The step pipeline previews each indoor HVAC unit's call in Step

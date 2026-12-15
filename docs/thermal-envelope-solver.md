@@ -429,6 +429,79 @@ closed-form diagonal solve instead of LU factorization:
 from `M + diag(d)` and reused for both the ideal HVAC solve and the
 ZOH step.
 
+### Committed-Temperature Airflow Diagnostics
+
+`apply_infiltration_and_ventilation()` stores each zone's three additive
+scaled sensible component conductances on its `InfiltrationCoupling`:
+`h_infiltration_w_k` (infiltration, including the duct and
+unbalanced-interaction effects), `h_forced_sensible_w_k` (forced
+ventilation after balanced heat recovery) and `h_natural_w_k`
+(operable-window flow). The three partition `h_inf_w_k`, so each
+component's gain is its conductance times the same driving-temperature gap.
+
+`build_input_vector()` reports the component gains against the pre-step
+zone temperature. After the state swap in `integrate_inner`, the solver
+re-evaluates them against the committed post-step temperature
+`T_z^{n+1}`:
+
+```
+q_component = h_component · (T_forcing − T_z^{n+1})
+```
+
+This closes the reported `infiltration_w`, `ventilation_w`,
+`natural_ventilation_w`, `combined_airflow_sensible_w` and the per-zone
+`infiltration_by_zone` at the committed state without re-running the AFN,
+AIM-2, duct-leakage, flow-model selection, or humidity passes. It touches
+no committed state vector entry, latent payload, or equipment output, and
+updates in place (zero allocation).
+
+### Zone Air Heat-Balance Residual
+
+`zone_air_balance_residual_w` closes the indoor zone air energy balance
+from the discrete operator that actually stepped:
+
+```
+stored_w   = C_zone · (T_z^{n+1} − T_z^n) / dt
+scale      = C_zone / dt
+exchange_w = Σ_j scale·(A_d − I)[zone, j]·T_j^n
+             + Σ_col scale·B_eff[zone, col]·u[col]
+coupled_w  = Σ_{(idx,d,f) at zone} scale·(f − d·(T_z^n + T_z^{n+1}))
+residual   = stored_w − (u[zone] + exchange_w + coupled_w)
+```
+
+`exchange_w` reads the active model variant's precomputed row
+(`scale·(A_d − I)[zone, :]` and the driving-temperature `B_eff` columns),
+so a scheduled forced-flow step closes against the variant whose
+conductance the step folded into the continuous matrices. `coupled_w`
+sums the operator's own semi-implicit coupling entries at the zone node
+(airflow, linearised exterior LWR, per-step TARP convection correction),
+which is exact for every coupling type and carries the multi-node
+`C_zone·B_eff[zone, input]/dt` factor, so it neither double-counts the
+folded forced conductance nor re-introduces the pre-step-temperature
+error. Airflow-isolated zones close to machine precision
+(`|residual| ≤ 1e-8 W`).
+
+### Airflow Control and Cache
+
+The dwelling pipeline passes an `AirflowControl` into the solver's prepare
+and integrate phases. `close_windows_for_hvac` is the pipeline's
+predictive interlock decision (an indoor space-conditioning unit is
+calling or will deliver), `hvac_delivery_call` is the observe-only
+delivery-telemetry bit, and `actual_dehumidifier_active` scopes the
+aggregate dehumidification port to standalone dehumidifiers. The solver
+closes the windows on the predictive bit and on the actual
+space-conditioning ports.
+
+The airflow solve is memoized per step in `AirflowCache`, keyed on the
+runtime-mutable inputs: pressure, outdoor temperature and humidity ratio,
+wind speed and direction, the `UnavailablePeriod` availability, the
+scheduled forced flow, the duct-leakage-normalized fan state, the
+`close_windows_for_hvac` bit, the evaluated stateless natural-ventilation
+schedule fraction, the recovery efficiencies, the constant ventilation
+flow, and the per-zone temperature/humidity/volume snapshot. An unchanged
+prepare-to-integrate step reuses the prepare solve; any interlock or
+schedule flip misses the cache and re-solves.
+
 ### Ideal HVAC Capacity
 
 For zones configured with ideal HVAC, the solver back-calculates the input
@@ -460,9 +533,11 @@ Populated by tracking u-vector sums before/after each application phase:
 | `window_solar_w`       | Δu from `apply_solar_inputs()`                |
 | `opaque_solar_lwr_w`   | Δu from opaque solar + iterative LWR          |
 | `interior_lwr_w`       | Δu from `apply_interior_longwave_inputs()`    |
-| `infiltration_w`       | Indoor-zone value from infiltration return map |
-| `ventilation_w`        | Forced ventilation sensible                   |
-| `natural_ventilation_w`| Natural ventilation sensible                  |
+| `infiltration_w`       | Indoor-zone infiltration sensible at `T_z^{n+1}` |
+| `ventilation_w`        | Forced ventilation sensible at `T_z^{n+1}`     |
+| `natural_ventilation_w`| Natural ventilation sensible at `T_z^{n+1}`    |
+| `combined_airflow_sensible_w` | Combined infiltration+ventilation sensible gain at `T_z^{n+1}` |
+| `zone_air_balance_residual_w` | Indoor zone air heat-balance residual (W) |
 | `port_convective_w`     | Sum of equipment port convective contributions |
 | `port_radiant_w`       | Sum of equipment port long-wave radiant contributions |
 | `port_shortwave_w`     | Sum of equipment port short-wave contributions |
@@ -472,7 +547,7 @@ Populated by tracking u-vector sums before/after each application phase:
 | `jacket_loss_w`        | JacketLoss category summed across all zone accumulators |
 | `indoor_jacket_loss_w` | JacketLoss category from the indoor-zone accumulator |
 | `duct_loss_w`          | DuctLoss category summed across all zone accumulators |
-| `infiltration_by_zone` | Per-zone infiltration from return map         |
+| `infiltration_by_zone` | Per-zone infiltration sensible at `T_z^{n+1}` |
 | `interior_lwr_by_zone` | Per-zone interior LWR from accumulation       |
 
 Accessible via `solver.component_gains()`.

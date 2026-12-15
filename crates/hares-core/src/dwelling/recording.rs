@@ -107,10 +107,10 @@ fn envelope_column_terms() -> Vec<EnvelopeTerm> {
         }),
         ("HVAC Heating Delivered (W)", |g| g.hvac_heating_w),
         ("HVAC Cooling Delivered (W)", |g| g.hvac_cooling_w.abs()),
-        // Complete zone air heat-balance residual (E+ Output:Diagnostics
-        // analogue): C_zone·ΔT/dt − Σ(all gain terms). Small in a correct
-        // model; O(kW) values mean a mis-wired or mislabeled gain — the
-        // I-02 defect class made visible in every output file.
+        // Zone air heat-balance residual from the active discrete operator.
+        // Airflow-isolated zones close to machine precision; production zones
+        // can retain the documented port-discretization and surface-injection
+        // reporting terms.
         ("Zone Air Heat Balance Residual (W)", |g| {
             g.zone_air_balance_residual_w
         }),

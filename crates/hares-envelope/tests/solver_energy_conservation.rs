@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use chrono::{FixedOffset, TimeZone};
 use hares_envelope::{
-    NodeId, OutputMapping, StateSpaceModel, StateSpaceWiring, ThermalSolver, ThermalSolverConfig,
+    InfiltrationMethod, MechanicalVentilationParams, NaturalVentilationConfig,
+    NaturalVentilationPolicy, NodeId, OutputMapping, StateSpaceModel, StateSpaceWiring,
+    ThermalSolver, ThermalSolverConfig, VentilationFlowModel,
 };
 use hares_types::{
     DomainSolver, EnvironmentState, GridState, PortSlots, ThermalAccumulator, WeatherState, ZoneId,
@@ -148,6 +150,109 @@ fn zone_temp(update: &hares_types::DomainUpdate) -> f64 {
         .find(|(id, _)| *id == ZONE)
         .expect("zone must be in output")
         .1
+}
+
+/// Build the airflow fixture's one- or two-node RC model at `dt_s`. When
+/// `scheduled_flow` is present, add the active operator whose continuous
+/// matrices carry that flow's sensible conductance, matching production's
+/// scheduled-ventilation construction.
+fn build_airflow_solver_at(
+    env: &EnvironmentState,
+    indoor_temp_c: f64,
+    dt_s: f64,
+    mut config: ThermalSolverConfig,
+    multi_node: bool,
+    scheduled_flow: Option<f64>,
+) -> ThermalSolver {
+    let (a_c, b_c, c_zone, node_capacitances, node_index) = if multi_node {
+        let c_air = 129_262.0;
+        let c_mass = 1.0e6;
+        let g_film = 300.0;
+        (
+            DMatrix::from_row_slice(
+                2,
+                2,
+                &[
+                    -g_film / c_air,
+                    g_film / c_air,
+                    g_film / c_mass,
+                    -g_film / c_mass,
+                ],
+            ),
+            DMatrix::from_row_slice(2, 2, &[0.0, 1.0 / c_air, 0.0, 0.0]),
+            c_air,
+            HashMap::from([(NodeId(0), c_air), (NodeId(1), c_mass)]),
+            HashMap::from([(NodeId(0), 0), (NodeId(1), 1)]),
+        )
+    } else {
+        (
+            DMatrix::from_row_slice(1, 1, &[-UA / C]),
+            DMatrix::from_row_slice(1, 2, &[UA / C, 1.0 / C]),
+            C,
+            HashMap::new(),
+            HashMap::new(),
+        )
+    };
+    let mapping = OutputMapping {
+        output_count: 1,
+        node_to_output: vec![(0, 0, 1.0)],
+        input_to_output: vec![],
+    };
+    let model = StateSpaceModel::from_continuous(&a_c, &b_c, dt_s, &mapping)
+        .expect("airflow state-space model must be stable");
+
+    if let Some(flow_m3_s) = scheduled_flow {
+        let density = hares_physics::air_properties::moist_air_density_kg_m3(
+            env.weather.pressure_pa(),
+            env.weather.outdoor_temp_c,
+            env.weather.outdoor_humidity_ratio,
+        );
+        let recovery = if config.ventilation.balanced {
+            1.0 - config.ventilation.sensible_recovery_efficiency
+        } else {
+            1.0
+        };
+        let forced_conductance_w_k =
+            density * flow_m3_s * hares_physics::constants::CP_DRY_AIR_J_KG_K * recovery;
+        let mut a_c_variant = a_c.clone();
+        a_c_variant[(0, 0)] -= forced_conductance_w_k / c_zone;
+        let mut b_c_variant = b_c.clone();
+        b_c_variant[(0, 0)] += forced_conductance_w_k / c_zone;
+        let variant_model =
+            StateSpaceModel::from_continuous(&a_c_variant, &b_c_variant, dt_s, &mapping)
+                .expect("scheduled-flow state-space model must be stable");
+        config.ventilation.flow_schedule_col = Some(0);
+        config.ventilation.flow_models = vec![VentilationFlowModel {
+            flow_m3_s,
+            forced_conductance_w_k,
+            model: variant_model,
+        }];
+    }
+
+    let wiring = StateSpaceWiring {
+        zone_state_indices: HashMap::from([(ZONE, 0)]),
+        zone_output_indices: HashMap::from([(ZONE, 0)]),
+        zone_sensible_input_indices: HashMap::from([(ZONE, 1)]),
+        outdoor_temp_input_indices: vec![0],
+        ground_temp_input_indices: vec![],
+        ground_temp_input_depths_m: vec![],
+        indoor_temp_input_indices: vec![],
+        solar_input_indices: HashMap::new(),
+        c_zone_j_k: HashMap::from([(ZONE, c_zone)]),
+        node_capacitances,
+        node_index,
+    };
+    ThermalSolver::new(model, wiring, config, dt_s, env, indoor_temp_c)
+        .expect("ThermalSolver construction must succeed")
+}
+
+fn build_1r1c_solver_at(
+    env: &EnvironmentState,
+    indoor_temp_c: f64,
+    dt_s: f64,
+    config: ThermalSolverConfig,
+) -> ThermalSolver {
+    build_airflow_solver_at(env, indoor_temp_c, dt_s, config, false, None)
 }
 
 // ---------------------------------------------------------------------------
@@ -412,4 +517,201 @@ fn thermal_balance_terms_close_with_populated_node_capacitances() {
         delta_e,
         q_loss,
     );
+}
+
+// ---------------------------------------------------------------------------
+// Airflow diagnostic closure at the committed post-step temperature
+// ---------------------------------------------------------------------------
+
+/// The zone air balance residual closes to machine precision against the
+/// discrete operator that actually stepped, and the reported component gains
+/// sum to the combined airflow gain, across a single-node and a multi-node RC
+/// zone, balanced and unbalanced forced ventilation, natural ventilation, and
+/// 900 s / 3600 s timesteps.
+///
+/// The residual reads `C·ΔT/dt − (port injection + operator exchange + exact
+/// coupling contribution)`. A balance that added the raw pre-step airflow
+/// gains, or read the base model's exchange row on a forced-flow step, would
+/// leave the pre-step-temperature error or the folded conductance behind; a
+/// diagnostic evaluated at the pre-step temperature would fail the component
+/// sum at `T_z^{n+1}`.
+#[test]
+fn zone_air_balance_residual_closes_across_airflow_configurations() {
+    let run = |dt_s: f64,
+               multi_node: bool,
+               balanced: bool,
+               ach: f64,
+               natural_ventilation: bool,
+               scheduled_flow: Option<f64>|
+     -> (f64, f64) {
+        let t_initial = 22.0;
+        // Reverse-stack natural ventilation drives the AFN against a warmer
+        // outdoor; the forced ventilation matrix keeps the normal winter stack.
+        let t_outdoor = if natural_ventilation { 26.0 } else { 2.0 };
+        let mut env = one_zone_env(t_initial, t_outdoor);
+        env.time_res = chrono::Duration::seconds(dt_s as i64);
+        if let Some(flow) = scheduled_flow {
+            env.domains.schedule.payload_mut().push(flow);
+        }
+
+        let mut config = ThermalSolverConfig {
+            indoor_zone_id: ZONE,
+            infiltration: vec![(ZONE, InfiltrationMethod::Ach { ach })],
+            ventilation_flow_m3_s: 0.05,
+            ventilation: MechanicalVentilationParams {
+                balanced,
+                sensible_recovery_efficiency: 0.6,
+                latent_recovery_efficiency: 0.4,
+                ..MechanicalVentilationParams::default()
+            },
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+        if natural_ventilation {
+            let mut nv = NaturalVentilationConfig::from_window_area(2.0);
+            nv.policy = NaturalVentilationPolicy::ForcedOpen {
+                max_outdoor_humidity_ratio: None,
+                min_outdoor_temp_c: None,
+                max_outdoor_temp_c: None,
+            };
+            config.natural_ventilation = Some(nv);
+        }
+
+        let mut solver =
+            build_airflow_solver_at(&env, t_initial, dt_s, config, multi_node, scheduled_flow);
+        let ports = one_zone_ports();
+
+        let mut worst_residual = 0.0_f64;
+        let mut worst_identity = 0.0_f64;
+        for _ in 0..10 {
+            let update = solver
+                .resolve_new(&ports, &env, Duration::from_secs(dt_s as u64))
+                .unwrap();
+            let t = zone_temp(&update);
+            env.zones[0].temperature_c = t;
+            let g = solver.component_gains();
+            worst_residual = worst_residual.max(g.zone_air_balance_residual_w.abs());
+            let identity = (g.infiltration_w + g.ventilation_w + g.natural_ventilation_w
+                - g.combined_airflow_sensible_w)
+                .abs();
+            worst_identity = worst_identity.max(identity);
+        }
+        (worst_residual, worst_identity)
+    };
+
+    for &dt_s in &[900.0_f64, 3600.0] {
+        for &multi_node in &[false, true] {
+            for &balanced in &[true, false] {
+                for &ach in &[5.0_f64, 10.0, 20.0] {
+                    for &scheduled_flow in &[None, Some(0.4731)] {
+                        let (residual, identity) =
+                            run(dt_s, multi_node, balanced, ach, false, scheduled_flow);
+                        assert!(
+                            residual <= 1e-8,
+                            "dt {dt_s} s, multi_node {multi_node}, balanced {balanced}, \
+                             ACH {ach}, scheduled_flow {scheduled_flow:?}: residual \
+                             {residual:.3e} W exceeds 1e-8 W"
+                        );
+                        assert!(
+                            identity < 1e-9,
+                            "dt {dt_s} s, multi_node {multi_node}, balanced {balanced}, \
+                             ACH {ach}, scheduled_flow {scheduled_flow:?}: component identity \
+                             {identity:.3e} W exceeds 1e-9 W"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Reverse-stack natural ventilation: the operable-window AFN flow joins
+    // the same coupling, so the closure must hold with the windows open
+    // against a warmer outdoor.
+    for &dt_s in &[900.0_f64, 3600.0] {
+        for &multi_node in &[false, true] {
+            for &balanced in &[true, false] {
+                let (residual, identity) = run(dt_s, multi_node, balanced, 0.0, true, None);
+                assert!(
+                    residual <= 1e-8,
+                    "dt {dt_s} s, multi_node {multi_node}, balanced {balanced}, natural \
+                     ventilation: residual {residual:.3e} W exceeds 1e-8 W"
+                );
+                assert!(
+                    identity < 1e-9,
+                    "dt {dt_s} s, multi_node {multi_node}, balanced {balanced}, natural \
+                     ventilation: component identity {identity:.3e} W exceeds 1e-9 W"
+                );
+            }
+        }
+    }
+}
+
+/// The reported airflow component gains are evaluated at the committed
+/// post-step zone temperature, not the pre-step temperature.
+///
+/// The reported combined airflow gain must equal the physical conductance
+/// (`rho·flow·cp`, recomputed here from the same weather the solver read)
+/// times `(T_out − T_z^{n+1})` with `T_z^{n+1}` the reported post-step zone
+/// temperature. A gain left at the pre-step temperature lands on
+/// `(T_out − T_z^n)`, which the assertion rejects by the step's temperature
+/// change. This is the observable committed-temperature contract, not the
+/// recompute's implementation.
+#[test]
+fn airflow_component_gains_close_at_the_committed_zone_temperature() {
+    use hares_physics::air_properties::moist_air_density_kg_m3;
+    use hares_physics::constants::CP_DRY_AIR_J_KG_K;
+
+    let t_initial = 22.0;
+    let t_outdoor = 2.0;
+    let volume_m3 = 200.0;
+    let ach = 10.0;
+    let mut env = one_zone_env(t_initial, t_outdoor);
+    let config = ThermalSolverConfig {
+        indoor_zone_id: ZONE,
+        infiltration: vec![(ZONE, InfiltrationMethod::Ach { ach })],
+        ..ThermalSolverConfig::new(ZoneId(1))
+    };
+
+    // The physical conductance the solver's airflow solve derives for a pure
+    // ACH infiltration, from the same weather inputs.
+    let rho = moist_air_density_kg_m3(
+        env.weather.pressure_pa(),
+        t_outdoor,
+        env.weather.outdoor_humidity_ratio,
+    );
+    let flow_m3_s = ach * volume_m3 / 3600.0;
+    let h_inf_w_k = rho * flow_m3_s * CP_DRY_AIR_J_KG_K;
+
+    let mut solver = build_1r1c_solver_at(&env, t_initial, DT_S, config);
+    let ports = one_zone_ports();
+
+    for step in 0..5 {
+        let t_prev = env.zones[0].temperature_c;
+        let update = solver
+            .resolve_new(&ports, &env, Duration::from_secs(DT_S as u64))
+            .unwrap();
+        let t_next = zone_temp(&update);
+        env.zones[0].temperature_c = t_next;
+        let gains = solver.component_gains();
+        let combined_w = gains.combined_airflow_sensible_w;
+        let per_zone_w = gains
+            .infiltration_by_zone
+            .iter()
+            .find(|(zone, _)| *zone == ZONE)
+            .map(|(_, gain)| *gain)
+            .expect("the indoor zone must have an infiltration diagnostic");
+
+        let at_committed = h_inf_w_k * (t_outdoor - t_next);
+        let at_pre_step = h_inf_w_k * (t_outdoor - t_prev);
+        assert!(
+            (combined_w - at_committed).abs() <= 1e-12 * at_committed.abs(),
+            "step {step}: combined airflow gain {combined_w:.6} W must equal the \
+             committed-temperature value {at_committed:.6} W (the pre-step value is \
+             {at_pre_step:.6} W)"
+        );
+        assert!(
+            (per_zone_w - at_committed).abs() <= 1e-12 * at_committed.abs(),
+            "step {step}: per-zone infiltration gain {per_zone_w:.6} W must also use \
+             the committed temperature, whose physical gain is {at_committed:.6} W"
+        );
+    }
 }

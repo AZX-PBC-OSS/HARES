@@ -1255,16 +1255,20 @@ pub struct EnvelopeComponentGains {
     /// For StarMesh mode this is always 0 (radiation is baked into the A-matrix
     /// at construction time and no per-timestep injection occurs).
     pub interior_lwr_w: f64,
-    /// Infiltration sensible heat gain (indoor zone only) (W).
+    /// Infiltration sensible heat gain (indoor zone only) (W), evaluated at
+    /// the committed post-step zone temperature.
     /// After unbalanced ventilation scaling: `raw_inf × nat_flow_ratio`.
     pub infiltration_w: f64,
-    /// Forced mechanical ventilation sensible heat gain (indoor zone only) (W).
+    /// Forced mechanical ventilation sensible heat gain (indoor zone only) (W),
+    /// evaluated at the committed post-step zone temperature.
     /// For unbalanced systems this is the forced component of the quadrature
     /// combination `sqrt(nat² + forced²)`. OCHRE may report this differently.
     pub ventilation_w: f64,
-    /// Natural ventilation sensible heat gain (W).
+    /// Natural ventilation sensible heat gain (W), evaluated at the committed
+    /// post-step zone temperature.
     pub natural_ventilation_w: f64,
-    /// Combined infiltration + ventilation sensible gain (W).
+    /// Combined infiltration + ventilation sensible gain (W), evaluated at the
+    /// committed post-step zone temperature.
     /// `= ρ × sqrt(nat² + forced²) × cp × ΔT` for unbalanced systems.
     /// Compare this to OCHRE's sum of infiltration + forced + natural ventilation.
     pub combined_airflow_sensible_w: f64,
@@ -1304,7 +1308,8 @@ pub struct EnvelopeComponentGains {
     /// Standalone dehumidifiers are zone HVAC equipment (EnergyPlus Eng. Ref.,
     /// Zone Equipment and Zone Forced Air Units), not passive internal gains.
     pub hvac_dehumidification_w: f64,
-    /// Per-zone infiltration sensible heat gains (W).
+    /// Per-zone infiltration sensible heat gains (W), evaluated at each zone's
+    /// committed post-step temperature.
     /// `infiltration_w` is the indoor-zone alias for backward compatibility.
     pub infiltration_by_zone: Vec<(ZoneId, f64)>,
     /// Per-zone interior LWR total exchange activity (W) (Σ|q_i|/2 per zone).
@@ -1328,18 +1333,15 @@ pub struct EnvelopeComponentGains {
     pub window_heat_gain_w: f64,
     /// Net sensible heat delivered from internal-mass surfaces to zone air (W).
     pub internal_mass_heat_gain_w: f64,
-    /// Zone air heat-balance residual (W) for the indoor zone, the
-    /// difference between stored energy and every accounted term:
-    /// `C_zone·ΔT/dt − u[zone] injections − matrix exchange − airflow
-    /// terms`. The matrix exchange is computed from
-    /// the discrete state equation (A_d−I row + environmental B_d
-    /// columns), so it includes interior LWR and steady-state boundary
-    /// conduction exactly as the solver moves them. The remaining residual
-    /// is the semi-implicit coupling split — at hourly timesteps on a light
-    /// air node (d = h·dt/C_zone ≈ 7), the implicit-vs-explicit difference
-    /// is legitimately O(100–900 W) on freefloat-class swings. O(kW)
-    /// sustained values beyond that envelope indicate mis-wired gains —
-    /// the I-02 defect class. Diagnostic only.
+    /// Zone air heat-balance residual (W) for the indoor zone:
+    /// `C_zone·ΔT/dt − u[zone] − active matrix exchange − exact coupling`.
+    /// The matrix exchange uses the active model's discrete state equation
+    /// (A_d−I row + environmental B_d columns). The coupling term reads the
+    /// semi-implicit entries that actually stepped, so airflow-isolated zones
+    /// close to machine precision without double-counting a scheduled flow
+    /// variant's folded conductance. On production zones, the port input's
+    /// within-step discretization and surface-injection conduction remain as
+    /// reporting terms outside this airflow-focused closure. Diagnostic only.
     pub zone_air_balance_residual_w: f64,
     /// Absorbed opaque exterior solar (W) -- the full skin-absorbed flux
     /// `α·A·POA`, summed over both application paths. The non-iterative

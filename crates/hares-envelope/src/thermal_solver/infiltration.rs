@@ -34,6 +34,18 @@ pub(crate) struct InfiltrationCoupling {
     pub zone: ZoneId,
     /// Infiltration+ventilation sensible conductance [W/K] = m_dot_sens * cp.
     pub h_inf_w_k: f64,
+    /// Scaled infiltration sensible conductance [W/K] (including the duct and
+    /// unbalanced-interaction effects), the infiltration share of `h_inf_w_k`.
+    /// The three component conductances sum to `h_inf_w_k`, so a diagnostic
+    /// re-evaluation at the committed post-step temperature partitions the
+    /// combined gain without re-solving the airflow.
+    pub h_infiltration_w_k: f64,
+    /// Forced ventilation sensible conductance [W/K] after balanced heat
+    /// recovery, the forced share of `h_inf_w_k`.
+    pub h_forced_sensible_w_k: f64,
+    /// Natural ventilation sensible conductance [W/K], the operable-window
+    /// share of `h_inf_w_k`.
+    pub h_natural_w_k: f64,
     /// Outdoor temperature driving the sensible forcing [°C].
     pub t_forcing_c: f64,
     /// Diagnostic sensible gain [W] = h_inf * (T_out - T_zone) for reporting.
@@ -372,25 +384,34 @@ pub(crate) fn apply_infiltration_and_ventilation(
         let m_dot_sens = rho * sensible_flow_m3_s;
         let m_dot_lat = rho * latent_flow_m3_s;
         let h_inf = m_dot_sens * CP_DRY_AIR_J_KG_K;
-        let q_sensible_diagnostic = h_inf * (t_out - zone.temperature_c);
+        let dt_c = t_out - zone.temperature_c;
+        let q_sensible_diagnostic = h_inf * dt_c;
         let q_latent = m_dot_lat * H_FG_J_PER_KG * (w_out - zone.humidity_ratio);
 
         // Recompute diagnostic gains using scaled flows (for OCHRE parity in reporting).
         // OCHRE reports the scaled infiltration component, not the raw AIM-2 flow.
-        let dt_c = t_out - zone.temperature_c;
-        let q_infiltration_w_scaled = rho * scaled_q_inf_m3_s * CP_DRY_AIR_J_KG_K * dt_c;
-        let q_natural_vent_w_scaled = rho * scaled_q_nat_m3_s * CP_DRY_AIR_J_KG_K * dt_c;
+        // Each component's conductance is stored so the diagnostic can be
+        // re-evaluated at the committed post-step temperature without re-running
+        // the airflow solve; the scaled flows partition the combined sensible
+        // flow, so the three conductances sum to `h_inf_w_k`.
         let forced_sens_eff = if config.ventilation.balanced {
             1.0 - config.ventilation.sensible_recovery_efficiency
         } else {
             1.0 // Unbalanced: no heat recovery, quadrature combination already applied
         };
-        let q_forced_vent_w_scaled =
-            rho * scaled_forced_m3_s * forced_sens_eff * CP_DRY_AIR_J_KG_K * dt_c;
+        let h_infiltration_w_k = rho * scaled_q_inf_m3_s * CP_DRY_AIR_J_KG_K;
+        let h_natural_w_k = rho * scaled_q_nat_m3_s * CP_DRY_AIR_J_KG_K;
+        let h_forced_sensible_w_k = rho * scaled_forced_m3_s * forced_sens_eff * CP_DRY_AIR_J_KG_K;
+        let q_infiltration_w_scaled = h_infiltration_w_k * dt_c;
+        let q_natural_vent_w_scaled = h_natural_w_k * dt_c;
+        let q_forced_vent_w_scaled = h_forced_sensible_w_k * dt_c;
 
         couplings.push(InfiltrationCoupling {
             zone: zone.id,
             h_inf_w_k: h_inf,
+            h_infiltration_w_k,
+            h_forced_sensible_w_k,
+            h_natural_w_k,
             t_forcing_c: t_out,
             q_sensible_diagnostic_w: q_sensible_diagnostic,
             q_infiltration_w: q_infiltration_w_scaled,
@@ -1248,6 +1269,30 @@ mod tests {
             c.q_sensible_diagnostic_w,
             (decomposition_sum - c.q_sensible_diagnostic_w).abs(),
         );
+
+        // The component conductances partition h_inf_w_k: the committed-
+        // temperature recompute multiplies each by the same (T_forcing − T_zone),
+        // so the identity is what makes the component gains sum to the combined
+        // airflow sensible gain at the post-step temperature.
+        let h_sum = c.h_infiltration_w_k + c.h_forced_sensible_w_k + c.h_natural_w_k;
+        assert!(
+            (h_sum - c.h_inf_w_k).abs() < 1e-12,
+            "component conductances {h_sum:.15} W/K ≠ h_inf_w_k {:.15} W/K",
+            c.h_inf_w_k,
+        );
+        // Each component gain is its conductance times the same temperature gap.
+        let delta_t_c = c.t_forcing_c - 21.0;
+        for (component_w, conductance_w_k) in [
+            (c.q_infiltration_w, c.h_infiltration_w_k),
+            (c.q_forced_vent_w, c.h_forced_sensible_w_k),
+            (c.q_natural_vent_w, c.h_natural_w_k),
+        ] {
+            assert!(
+                (component_w - conductance_w_k * delta_t_c).abs() < 1e-9,
+                "component gain {component_w:.6} W ≠ conductance {conductance_w_k:.6} W/K \
+                 × ΔT {delta_t_c:.6} K",
+            );
+        }
 
         // Sanity: sensible diagnostic must be negative (cold outdoor → heat loss).
         assert!(
