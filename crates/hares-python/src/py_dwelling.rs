@@ -3574,9 +3574,9 @@ pub(crate) fn to_py_err_msg(err: HaresError, msg: String) -> PyErr {
         // re-applied by re-running the script.
         | HaresError::NotReplayable { .. }
         | HaresError::ReplayDriverScript { .. } => HaresConfigError::new_err(msg),
-        HaresError::Equipment(_) | HaresError::InvalidEquipmentParameter { .. } => {
-            HaresEquipmentError::new_err(msg)
-        }
+        HaresError::Equipment(_)
+        | HaresError::InvalidEquipmentParameter { .. }
+        | HaresError::HostEquipment { .. } => HaresEquipmentError::new_err(msg),
         // The policy violation carries the variant's fields as attributes,
         // so a consumer that gates on health reads the event, the step,
         // the source, the count and the limit off the exception it caught.
@@ -3599,8 +3599,8 @@ pub(crate) fn to_py_err_msg(err: HaresError, msg: String) -> PyErr {
             py_err
         }
         // Physics variant is DEPRECATED: zero production constructors remain in
-        // the codebase (T-0144). Kept for serialization compatibility and future
-        // hares-physics crate retrofitting (T-0145).
+        // the codebase. Kept for serialization compatibility and future
+        // hares-physics crate retrofitting.
         HaresError::Callback { .. } => HaresCallbackError::new_err(msg),
         HaresError::Physics(_)
         | HaresError::Control(_)
@@ -3940,6 +3940,27 @@ mod tests {
 
             let simulation = super::to_py_err(rejected(HaresError::Control("taken".to_string())));
             assert!(simulation.is_instance_of::<super::HaresSimulationError>(py));
+        });
+    }
+
+    /// A host equipment failure keeps its equipment-specific Python
+    /// exception class and the equipment, operation, and original message.
+    #[test]
+    fn host_equipment_error_maps_to_python_error() {
+        let _test_count_exclusive = crate::py_dwelling::TEST_COUNT_EXCLUSIVITY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Python::attach(|py| {
+            let py_err = super::to_py_err(hares_types::HaresError::HostEquipment {
+                equipment: "MyHeater".to_string(),
+                operation: "step".to_string(),
+                message: "the pump is dry".to_string(),
+            });
+            assert!(py_err.is_instance_of::<super::HaresEquipmentError>(py));
+            let message = py_err.to_string();
+            assert!(message.contains("MyHeater"), "got: {message}");
+            assert!(message.contains("step"), "got: {message}");
+            assert!(message.contains("the pump is dry"), "got: {message}");
         });
     }
 

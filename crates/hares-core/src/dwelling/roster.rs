@@ -1453,6 +1453,7 @@ impl Dwelling {
                     core_capabilities: desc.core_capabilities,
                     telemetry: desc.telemetry_fields.clone(),
                     has_integrated_dc_pv: eq.has_integrated_dc_pv(),
+                    publishes_declared_telemetry_columns: eq.publishes_declared_telemetry_columns(),
                 }
             })
             .collect();
@@ -2297,7 +2298,11 @@ impl Dwelling {
     fn log_output_keys_without_columns(&self) {
         let mut covered: HashSet<&str> = HashSet::new();
         for cols in &self.roster.recording.bindings.equipment {
-            for col in cols.v8_state_columns.iter().chain(&cols.v8_flow_columns) {
+            for col in cols
+                .state_telemetry_columns
+                .iter()
+                .chain(&cols.flow_telemetry_columns)
+            {
                 covered.insert(col.key.as_ref());
             }
             let named = [
