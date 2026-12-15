@@ -143,8 +143,8 @@ pub struct Dehumidifier {
     energy_factor_curve: BiquadraticCurve,
     accumulated_water_removal_l: f64,
     /// Whether the one-shot warning for a finite non-positive curve shutoff
-    /// has fired since the last `init`. Transient diagnostic state, never
-    /// serialized in [`DehumidifierState`].
+    /// has fired since the last `init` or `load_state`. Transient diagnostic
+    /// state, never serialized in [`DehumidifierState`].
     nonpositive_curve_warned: bool,
     /// Cubic part-load curve coefficients [C0, C1, C2, C3] mapping PLR → PLF.
     part_load_curve_coeffs: [f64; 4],
@@ -914,26 +914,14 @@ impl Equipment for Dehumidifier {
         // controls, crankcase heater) must not be drawn from a de-energized
         // bus - matches the tankless.rs (lines 455-459), resistance.rs
         // (lines 488-491), and heat_pump_wh.rs (lines 784-790) precedent.
-        // update_control already forces is_on=false when the bus is
-        // de-energized; this guard zeroes the parasitic contribution that
-        // performance_snapshot would otherwise return for the off-cycle case.
-        // A step whose unavailable periods zero the dehumidifier's table row
-        // (a `Power Outage`) is forced off the same way by update_control,
-        // and the guard here zeroes the parasitic with it: the unit draws
-        // nothing on a flagged step.
+        // update_control normally forces is_on=false when the bus is
+        // de-energized or an unavailable period zeroes the dehumidifier; using
+        // inactive_snapshot(0.0) also zeroes water removal, latent load, PLR,
+        // and RTF if step() is invoked directly without update_control.
         let snapshot = if !env.grid.bus_energized(self.electrical_bus_id())
             || env.unavailable_periods.zeroes_dehumidifier()
         {
-            PerformanceSnapshot {
-                electric_power_w: 0.0,
-                sensible_gain_w: 0.0,
-                parasitic_electric_w: 0.0,
-                // The zeroed step's reference draw is zero too: the
-                // aggregate must not un-scale a dead step through a base
-                // the bus no longer supplies.
-                nominal_electric_w: 0.0,
-                ..raw
-            }
+            Self::inactive_snapshot(0.0)
         } else {
             raw
         };
@@ -1122,6 +1110,7 @@ impl Equipment for Dehumidifier {
         self.min_rh = decoded.min_rh;
         self.max_rh = decoded.max_rh;
         self.mode_override = decoded.mode_override;
+        self.nonpositive_curve_warned = false;
         self.operating_mode = if self.is_on {
             OperatingMode::Cooling
         } else {
@@ -3521,6 +3510,69 @@ mod tests {
             warning_count, 2,
             "one warning per init across repeated shutoff steps"
         );
+    }
+
+    /// Restoring state via `load_state` resets the transient one-shot curve
+    /// cutoff warning latch so a restored unit still surfaces the shutoff once.
+    #[test]
+    fn load_state_resets_nonpositive_curve_cutoff_warning_latch() {
+        let cfg = cutoff_config(Some(5.0), None);
+        let cold = env_with_temp(14.0, 0.35);
+        let warning_count = count_curve_cutoff_warnings(|| {
+            let mut eq = Dehumidifier::new(cfg.clone());
+            eq.init(&cfg, &env(0.60)).unwrap();
+            eq.apply_control(&ControlSignal::ModeOverride {
+                mode: OperatingMode::Cooling,
+            })
+            .unwrap();
+            eq.update_control(&cold);
+            let saved = eq.save_state().unwrap();
+
+            for _ in 0..2 {
+                let mut slots = ports();
+                eq.step(&cold, Duration::from_secs(60), &mut slots).unwrap();
+            }
+
+            // Restore onto the already-initialized unit without calling init.
+            eq.load_state(&saved).unwrap();
+            eq.update_control(&cold);
+            for _ in 0..2 {
+                let mut slots = ports();
+                eq.step(&cold, Duration::from_secs(60), &mut slots).unwrap();
+            }
+        });
+        assert_eq!(
+            warning_count, 2,
+            "load_state must reset the one-shot warning latch so the cutoff warns once after restore"
+        );
+    }
+
+    /// A direct `step()` on a de-energized bus zeroes water removal and latent
+    /// load as well as electric and sensible power even if `update_control()`
+    /// was not called first.
+    #[test]
+    fn direct_step_during_grid_outage_zeroes_moisture_and_latent_removal() {
+        let cfg = config_with_parasitic(Some(5.0));
+        let mut eq = Dehumidifier::new(cfg.clone());
+        eq.init(&cfg, &env(0.60)).unwrap();
+        assert_eq!(eq.update_control(&env(0.60)), OperatingMode::Cooling);
+
+        let mut env_outage = env(0.60);
+        env_outage.grid.voltage_pu = 0.0;
+        let mut slots = ports();
+        eq.step(&env_outage, Duration::from_secs(60), &mut slots)
+            .unwrap();
+
+        assert_eq!(slots.electrical.load_power_w, 0.0);
+        assert_eq!(slots.thermal[0].sensible_gain_w, 0.0);
+        assert_eq!(slots.thermal[0].latent_gain_w, 0.0);
+        assert_eq!(slots.humidity[0].moisture_mass_flow_kg_s, 0.0);
+        assert_eq!(eq.telemetry().get(tk::WATER_REMOVAL_L_DAY), Some(0.0));
+        assert_eq!(eq.telemetry().get(tk::PART_LOAD_RATIO), Some(0.0));
+        assert_eq!(eq.telemetry().get(tk::RUNTIME_FRACTION), Some(0.0));
+        assert_eq!(eq.telemetry().get(tk::PARASITIC_ELECTRIC_W), Some(0.0));
+        hares_types::validate_core_contract(eq.descriptor(), eq.core_output(), &mut Vec::new())
+            .expect("zeroed outage step must satisfy the core contract");
     }
 
     fn assert_step_fails_closed(

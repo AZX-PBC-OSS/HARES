@@ -10,14 +10,15 @@ use hares_equipment::hvac::cooling_config::DehumidifierType;
 use hares_input::defaults::DefaultsStore;
 use hares_input::hpxml::HpxmlError;
 use hares_input::hpxml::building::parse_building;
-use hares_input::hpxml::equipment::{EquipmentSpec, resolve_equipment};
+use hares_input::hpxml::equipment::{EquipmentSpec, build_typed_spec, resolve_equipment};
 use hares_input::hpxml::resolve_hvac::{DuctDseParams, rebuild_hvac_typed_config};
 use hares_input::hpxml::validation::validate_hpxml_schema;
 use hares_input::hpxml::{BoundaryType, ZoneType, parse_hpxml_str};
 use hares_types::{
-    EnvironmentState, GridState, HumidityAccumulator, PortSlots, ThermalAccumulator, WeatherState,
-    ZoneId, ZoneState, telemetry_keys as tk, validate_core_contract,
+    EnvironmentState, FuelType, GridState, HumidityAccumulator, PortSlots, ThermalAccumulator,
+    WeatherState, ZoneId, ZoneState, telemetry_keys as tk, validate_core_contract,
 };
+use serde_json::{Map, Value, json};
 
 fn fixture_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/hpxml/ochre_samples")
@@ -803,6 +804,103 @@ fn hpxml_dehumidifier_spec_survives_the_autosize_rebuild() {
         Some(DehumidifierType::Portable),
         "the rebuild must preserve the dehumidifier product class"
     );
+}
+
+#[test]
+fn programmatic_dehumidifier_spec_preserves_all_fields_through_rebuild() {
+    let expected = DehumidifierConfig {
+        equipment_id: Some(42),
+        zone_id: Some(2),
+        capacity_liters_per_day: Some(35.0),
+        energy_factor: Some(2.1),
+        integrated_energy_factor: Some(1.6),
+        dehumidifier_type: Some(DehumidifierType::WholeHome),
+        fraction_served: Some(0.75),
+        target_rh: Some(0.45),
+        part_load_curve_coeffs: Some([0.85, 0.15, 0.0, 0.0]),
+        plf_min: Some(0.80),
+        off_cycle_parasitic_load_w: Some(6.5),
+        min_operating_temp_c: Some(None),
+        max_operating_temp_c: Some(Some(38.0)),
+    };
+    let spec = build_typed_spec(
+        "Dehumidifier".to_string(),
+        FuelType::Electric,
+        expected.clone(),
+        &DefaultsStore::empty(),
+    )
+    .expect("building a typed dehumidifier spec must succeed");
+
+    let rebuilt =
+        rebuild_hvac_typed_config("Dehumidifier", &spec.parameters, &DuctDseParams::default())
+            .expect("rebuild must preserve all supported dehumidifier config fields");
+    let actual: DehumidifierConfig = rebuilt.typed().expect("the rebuilt config must downcast");
+    assert_eq!(
+        actual, expected,
+        "every DehumidifierConfig field must survive rebuild_hvac_typed_config intact"
+    );
+
+    // Explicit null on optional fields (other than the three-state operating
+    // limits) preserves None semantics just like omitted keys.
+    let mut null_params = Map::new();
+    for key in [
+        "equipment_id",
+        "capacity_liters_per_day",
+        "energy_factor",
+        "integrated_energy_factor",
+        "dehumidifier_type",
+        "fraction_served",
+        "target_rh",
+        "part_load_curve_coeffs",
+        "plf_min",
+        "off_cycle_parasitic_load_w",
+    ] {
+        null_params.insert(key.to_string(), Value::Null);
+    }
+    let null_rebuilt =
+        rebuild_hvac_typed_config("Dehumidifier", &null_params, &DuctDseParams::default())
+            .expect("explicit null on optional dehumidifier fields must map to None");
+    let null_cfg: DehumidifierConfig = null_rebuilt
+        .typed()
+        .expect("the rebuilt null config must downcast");
+    assert_eq!(null_cfg.equipment_id, None);
+    assert_eq!(null_cfg.part_load_curve_coeffs, None);
+    assert_eq!(null_cfg.plf_min, None);
+    assert_eq!(null_cfg.off_cycle_parasitic_load_w, None);
+    assert_eq!(null_cfg.min_operating_temp_c, None);
+    assert_eq!(null_cfg.max_operating_temp_c, None);
+}
+
+#[test]
+fn dehumidifier_rebuild_rejects_malformed_field_values() {
+    let bad_cases = [
+        ("equipment_id", json!("not-an-int")),
+        ("capacity_liters_per_day", json!("30")),
+        ("energy_factor", json!(true)),
+        ("integrated_energy_factor", json!([])),
+        ("fraction_served", json!("half")),
+        ("target_rh", json!("50")),
+        ("part_load_curve_coeffs", json!([0.9, 0.1])),
+        ("part_load_curve_coeffs", json!("linear")),
+        ("plf_min", json!("0.8")),
+        ("off_cycle_parasitic_load_w", json!("5.0")),
+        ("min_operating_temp_c", json!("cold")),
+        ("max_operating_temp_c", json!("hot")),
+    ];
+
+    for (key, bad_value) in bad_cases {
+        let mut params = Map::new();
+        params.insert(key.to_string(), bad_value);
+        let err = rebuild_hvac_typed_config("Dehumidifier", &params, &DuctDseParams::default())
+            .expect_err(&format!(
+                "malformed dehumidifier rebuild parameter '{key}' must fail closed"
+            ));
+        let msg = err.to_string();
+        assert!(
+            matches!(err, HpxmlError::Parse(_)) && msg.contains(key),
+            "expected Parse error naming '{key}', got: {err:?}"
+        );
+    }
 }
 
 #[test]

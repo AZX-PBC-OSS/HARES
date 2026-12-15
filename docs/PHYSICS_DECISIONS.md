@@ -3743,12 +3743,17 @@ omitted the cycling loss. The compressor operating band is the
 OpenStudio-HPXML `[10.0, 40.0] C` inclusive (`apply_dehumidifiers`), replacing
 the EnergyPlus IDD default 35.0 C maximum.
 
-Two failure modes are now handled as the thermodynamic cutoff EnergyPlus
-applies (`ZoneDehumidifier.cc:712-774`): a finite non-positive CAP-FT or EF-FT
-output, or a zero served-load fraction, returns the off-cycle face (zero water
-and latent, `PLR = RTF = 0`, `PLF = 1.0`, the off-cycle parasitic preserved)
-without latching the humidistat off, and a finite non-positive curve shutoff
-warns once per initialization. Non-finite zone temperature, RH, bus voltage,
+Two failure modes are now handled as a thermodynamic cutoff
+(`ZoneDehumidifier.cc:712-774`): a finite non-positive CAP-FT or EF-FT output,
+or a zero served-load fraction, returns the off-cycle face (zero water and
+latent, `PLR = RTF = 0`, `PLF = 1.0`, with the off-cycle parasitic draw
+preserved) without latching the humidistat off, and a finite non-positive curve
+shutoff warns once per initialization or state restore. On the non-positive
+EF-FT branch specifically, EnergyPlus `ZoneDehumidifier.cc` sets total
+`ElectricPowerAvg = 0.0`, whereas HARES deliberately keeps the off-cycle
+parasitic standby draw (`inactive_snapshot(parasitic)`, matching the normal
+off-cycle and CAP-FT cutoff paths, as documented in `docs/equipment/hvac.md`).
+Non-finite zone temperature, RH, bus voltage,
 or curve output fails the step closed with a typed invariant violation before
 any port or state commit, rather than clamping to a plausible value. The
 published `CoreState.operating_mode` is derived from the step's actual flows

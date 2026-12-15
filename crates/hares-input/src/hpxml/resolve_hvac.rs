@@ -2790,6 +2790,21 @@ fn try_build_room_ac_config(
     )
 }
 
+/// Decode an optional typed rebuild parameter, mapping absent or JSON `null`
+/// to `None` and failing closed on wrong types.
+fn optional_rebuild_param<T: serde::de::DeserializeOwned>(
+    name: &str,
+    params: &Map<String, Value>,
+    key: &str,
+) -> std::result::Result<Option<T>, HpxmlError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => serde_json::from_value::<T>(value.clone())
+            .map(Some)
+            .map_err(|err| super::xml_helpers::malformed_rebuild_param(name, key, value, err)),
+    }
+}
+
 /// Build a `DehumidifierConfig` typed config.
 ///
 /// # Errors
@@ -2800,6 +2815,7 @@ fn try_build_dehumidifier_config(
     params: &Map<String, Value>,
 ) -> std::result::Result<EquipmentConfig, HpxmlError> {
     let setpoints = extract_setpoints_reconciled(params);
+    let equipment_id = optional_rebuild_param::<u32>(name, params, "equipment_id")?;
     let zone_id = zone_id_from_params(params);
     // The rebuild path reads the product class from the raw parameters; an
     // unrecognized value is an input defect rather than a silent `None`.
@@ -2833,21 +2849,33 @@ fn try_build_dehumidifier_config(
     let min_operating_temp_c = operating_limit("min_operating_temp_c")?;
     let max_operating_temp_c = operating_limit("max_operating_temp_c")?;
     let cfg = DehumidifierConfig {
-        equipment_id: None,
+        equipment_id,
         zone_id,
-        capacity_liters_per_day: params
-            .get("capacity_liters_per_day")
-            .and_then(Value::as_f64),
-        energy_factor: params.get("energy_factor").and_then(Value::as_f64),
-        integrated_energy_factor: params
-            .get("integrated_energy_factor")
-            .and_then(Value::as_f64),
+        capacity_liters_per_day: optional_rebuild_param::<f64>(
+            name,
+            params,
+            "capacity_liters_per_day",
+        )?,
+        energy_factor: optional_rebuild_param::<f64>(name, params, "energy_factor")?,
+        integrated_energy_factor: optional_rebuild_param::<f64>(
+            name,
+            params,
+            "integrated_energy_factor",
+        )?,
         dehumidifier_type,
-        fraction_served: params.get("fraction_served").and_then(Value::as_f64),
-        target_rh: params.get("target_rh").and_then(Value::as_f64),
-        part_load_curve_coeffs: None,
-        plf_min: None,
-        off_cycle_parasitic_load_w: None,
+        fraction_served: optional_rebuild_param::<f64>(name, params, "fraction_served")?,
+        target_rh: optional_rebuild_param::<f64>(name, params, "target_rh")?,
+        part_load_curve_coeffs: optional_rebuild_param::<[f64; 4]>(
+            name,
+            params,
+            "part_load_curve_coeffs",
+        )?,
+        plf_min: optional_rebuild_param::<f64>(name, params, "plf_min")?,
+        off_cycle_parasitic_load_w: optional_rebuild_param::<f64>(
+            name,
+            params,
+            "off_cycle_parasitic_load_w",
+        )?,
         min_operating_temp_c,
         max_operating_temp_c,
     };
