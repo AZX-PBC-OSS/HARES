@@ -106,13 +106,14 @@ runs at least 30 steps in `OperatingMode::HeatPumpWH` with no
 delivers more heat than the running compressor's capacity. The fixture
 prints its observed counts on the `hpwh_active_steps` line.
 
-Its water-heating residual is about `+2.0 %`, held by one narrow `3.0 %`
-override. HARES evaluates the compressor's wet-bulb input at the zone wet
-bulb, which the CZ4A Jan 1 midnight window puts at 3.84-4.45 C (mean
-4.06 C), and clamps it up to `DEFAULT_ZONE_TEMP_BOUNDS_C.0 = 5.0 C` in
-`crates/hares-equipment/src/water_heater/hpwh_compressor.rs`; OCHRE
-evaluates unclamped. A separate physics follow-up to widen the clamp drops
-the override inside the global `0.5 %` band.
+Its water-heating residual passes under the global `0.5 %` water-heater
+band with no per-fixture override. HARES evaluates the compressor's
+wet-bulb input at the zone wet bulb, which the CZ4A Jan 1 midnight window
+puts at 3.84-4.45 C (mean 4.06 C); the HPWH curve domain is
+`DEFAULT_INLET_WET_BULB_BOUNDS_C = (0.0, 100.0)` C in
+`crates/hares-equipment/src/water_heater/hpwh_compressor.rs`, matching
+OpenStudio-HPXML and EnergyPlus, so OCHRE's unclamped evaluation is
+reproduced instead of clamping the wet bulb up to 5.0 C.
 
 ## Recorded divergence
 

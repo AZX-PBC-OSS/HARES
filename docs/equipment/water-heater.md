@@ -229,7 +229,9 @@ the volume-weighted whole-tank average.
 
 The tank-temperature curve domain is `(0.0, 100.0) C`, so cold post-draw
 lower-tank water is no longer clamped at `20 C` and the curve evaluates at its
-true temperature. The wet-bulb domain stays `(5.0, 45.0) C`.
+true temperature. The inlet wet-bulb domain is also `(0.0, 100.0) C`, matching
+OpenStudio-HPXML and EnergyPlus: dry winter air below `5 C` and hot low-power
+operation above `45 C` evaluate at their true wet bulb instead of clamping.
 
 ### Condenser Heat Distribution
 

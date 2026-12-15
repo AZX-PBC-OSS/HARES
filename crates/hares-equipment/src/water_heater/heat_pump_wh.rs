@@ -24,13 +24,13 @@ pub use super::hpwh_compressor::ElementHpControlMode;
 use super::hpwh_compressor::{
     DEFAULT_BACKUP_EFFICIENCY, DEFAULT_BACKUP_ELEMENT_POWER_W, DEFAULT_BACKUP_ENABLE_OFFSET_C,
     DEFAULT_CAPACITY_CURVE, DEFAULT_COMPRESSOR_POWER_W, DEFAULT_COP_CURVE, DEFAULT_DEADBAND_C,
-    DEFAULT_FAN_POWER_W, DEFAULT_LOST_HEAT_FRACTION, DEFAULT_LOW_POWER_CAPACITY_CURVE,
-    DEFAULT_LOW_POWER_COP_CURVE, DEFAULT_LOW_POWER_MAX_AMBIENT_TEMP_C,
-    DEFAULT_LOW_POWER_MIN_AMBIENT_TEMP_C, DEFAULT_MAX_AMBIENT_TEMP_C, DEFAULT_MIN_AMBIENT_TEMP_C,
-    DEFAULT_MIN_ON_TIME_S, DEFAULT_PARASITIC_POWER_W, DEFAULT_RATED_COP, DEFAULT_SHR,
-    DEFAULT_TANK_TEMP_BOUNDS_C, DEFAULT_ZONE_TEMP_BOUNDS_C, HPWH_COMPRESSOR_ELECTRICAL_INPUT_W,
-    LEGACY_COP_REF_TANK_TEMP_C, LEGACY_COP_REF_ZONE_TEMP_C, condenser_weighted_tank_temp,
-    default_condenser_weights, fill_heat_injections,
+    DEFAULT_FAN_POWER_W, DEFAULT_INLET_WET_BULB_BOUNDS_C, DEFAULT_LOST_HEAT_FRACTION,
+    DEFAULT_LOW_POWER_CAPACITY_CURVE, DEFAULT_LOW_POWER_COP_CURVE,
+    DEFAULT_LOW_POWER_MAX_AMBIENT_TEMP_C, DEFAULT_LOW_POWER_MIN_AMBIENT_TEMP_C,
+    DEFAULT_MAX_AMBIENT_TEMP_C, DEFAULT_MIN_AMBIENT_TEMP_C, DEFAULT_MIN_ON_TIME_S,
+    DEFAULT_PARASITIC_POWER_W, DEFAULT_RATED_COP, DEFAULT_SHR, DEFAULT_TANK_TEMP_BOUNDS_C,
+    HPWH_COMPRESSOR_ELECTRICAL_INPUT_W, LEGACY_COP_REF_TANK_TEMP_C, LEGACY_COP_REF_ZONE_TEMP_C,
+    condenser_weighted_tank_temp, default_condenser_weights, fill_heat_injections,
 };
 use super::siting::{self, Siting};
 use super::tank::{StratifiedTank, StratifiedTankConfig, TemperedDrawConfig, TemperedDrawInputs};
@@ -438,7 +438,7 @@ impl HeatPumpWH {
             backup_efficiency: DEFAULT_BACKUP_EFFICIENCY,
             cop_curve: BiquadraticCurve {
                 coeffs: DEFAULT_COP_CURVE,
-                x1_bounds: DEFAULT_ZONE_TEMP_BOUNDS_C,
+                x1_bounds: DEFAULT_INLET_WET_BULB_BOUNDS_C,
                 x2_bounds: DEFAULT_TANK_TEMP_BOUNDS_C,
                 warn_on_clamp: false,
                 output_min: None,
@@ -451,7 +451,7 @@ impl HeatPumpWH {
             fixture_delivery_temp_c: super::DEFAULT_FIXTURE_DELIVERY_TEMP_C,
             capacity_curve: BiquadraticCurve {
                 coeffs: DEFAULT_CAPACITY_CURVE,
-                x1_bounds: DEFAULT_ZONE_TEMP_BOUNDS_C,
+                x1_bounds: DEFAULT_INLET_WET_BULB_BOUNDS_C,
                 x2_bounds: DEFAULT_TANK_TEMP_BOUNDS_C,
                 warn_on_clamp: false,
                 output_min: Some(0.0),
@@ -881,8 +881,8 @@ impl HeatPumpWH {
 
         self.cop_curve = BiquadraticCurve {
             coeffs: c.cop_biquadratic_coeffs.unwrap_or(DEFAULT_COP_CURVE),
-            x1_bounds: (DEFAULT_ZONE_TEMP_BOUNDS_C.0, DEFAULT_ZONE_TEMP_BOUNDS_C.1),
-            x2_bounds: (DEFAULT_TANK_TEMP_BOUNDS_C.0, DEFAULT_TANK_TEMP_BOUNDS_C.1),
+            x1_bounds: DEFAULT_INLET_WET_BULB_BOUNDS_C,
+            x2_bounds: DEFAULT_TANK_TEMP_BOUNDS_C,
             warn_on_clamp: false,
             output_min: None,
             output_max: None,
@@ -2097,12 +2097,12 @@ mod tests {
 
     use super::{CopCurveSelection, HeatPumpWH, condenser_layout, weighted_average_tank_temp};
     use crate::water_heater::hpwh_compressor::{
-        DEFAULT_CAPACITY_CURVE, DEFAULT_COP_CURVE, DEFAULT_LOW_POWER_CAPACITY_CURVE,
-        DEFAULT_LOW_POWER_COP_CURVE, DEFAULT_LOW_POWER_MAX_AMBIENT_TEMP_C,
-        DEFAULT_LOW_POWER_MIN_AMBIENT_TEMP_C, DEFAULT_MIN_AMBIENT_TEMP_C, DEFAULT_RATED_COP,
-        DEFAULT_TANK_TEMP_BOUNDS_C, DEFAULT_ZONE_TEMP_BOUNDS_C, LEGACY_COP_REF_TANK_TEMP_C,
-        LEGACY_COP_REF_ZONE_TEMP_C, OCHRE_12NODE_CONDENSER_WEIGHTS, condenser_weighted_tank_temp,
-        default_condenser_weights, fill_heat_injections,
+        DEFAULT_CAPACITY_CURVE, DEFAULT_COP_CURVE, DEFAULT_INLET_WET_BULB_BOUNDS_C,
+        DEFAULT_LOW_POWER_CAPACITY_CURVE, DEFAULT_LOW_POWER_COP_CURVE,
+        DEFAULT_LOW_POWER_MAX_AMBIENT_TEMP_C, DEFAULT_LOW_POWER_MIN_AMBIENT_TEMP_C,
+        DEFAULT_MIN_AMBIENT_TEMP_C, DEFAULT_RATED_COP, DEFAULT_TANK_TEMP_BOUNDS_C,
+        LEGACY_COP_REF_TANK_TEMP_C, LEGACY_COP_REF_ZONE_TEMP_C, OCHRE_12NODE_CONDENSER_WEIGHTS,
+        condenser_weighted_tank_temp, default_condenser_weights, fill_heat_injections,
     };
     use crate::{Equipment, EquipmentConfig, EquipmentTypedConfig, HeatPumpWaterHeaterConfig};
 
@@ -3857,9 +3857,21 @@ mod tests {
     }
 
     fn env_with_wet_bulb(zone_temp_c: f64, wet_bulb_c: f64) -> EnvironmentState {
+        env_with_wet_bulb_at_pressure(zone_temp_c, wet_bulb_c, 101.325)
+    }
+
+    /// A one-zone environment whose resolved zone wet bulb is `wet_bulb_c` at
+    /// `pressure_kpa`: the humidity ratio is derived from the same
+    /// psychrometer equation the equipment's inlet solve inverts, so the
+    /// asserted `zone_wet_bulb_c` holds at the stated pressure.
+    fn env_with_wet_bulb_at_pressure(
+        zone_temp_c: f64,
+        wet_bulb_c: f64,
+        pressure_kpa: f64,
+    ) -> EnvironmentState {
         // Compute the humidity_ratio needed so that zone_wet_bulb_c() returns
         // the target wet_bulb_c at this temperature and pressure.
-        let pressure_pa = 101_325.0;
+        let pressure_pa = pressure_kpa * 1_000.0;
         let humidity_ratio = hares_physics::psychrometrics::humidity_ratio_from_twb(
             zone_temp_c,
             wet_bulb_c,
@@ -3880,7 +3892,7 @@ mod tests {
                 wind_dir_deg: 0.0,
                 ground_temp_c: 12.0,
                 sky_temp_c: 8.0,
-                pressure_kpa: 101.325,
+                pressure_kpa,
                 solar_irradiance: vec![],
                 ghi_w_m2: 0.0,
                 dni_w_m2: 0.0,
@@ -4412,6 +4424,66 @@ mod tests {
         let mut p = ports();
         eq.step(&env, Duration::from_secs(60), &mut p).unwrap();
         assert_eq!(eq.telemetry().get(tk::COMPRESSOR_POWER_W).unwrap(), 0.0);
+        assert_eq!(
+            eq.telemetry().get(tk::BACKUP_ELEMENT_POWER_W).unwrap(),
+            4500.0
+        );
+        assert_eq!(eq.telemetry().get(tk::OPERATING_MODE).unwrap(), 2.0);
+    }
+
+    /// The widened `[0.0, 100.0]` C wet-bulb domain reaches hot low-power
+    /// operation the old `(5.0, 45.0)` C clamp masked: a stratified tank whose
+    /// condenser band drives the low-power COP negative under the widened
+    /// domain locks the compressor out in every backup configuration, exactly
+    /// like the bounds-independent `(5.0, 45.0)` C case above.
+    #[test]
+    fn widened_bounds_stratified_low_power_nonpositive_cop_locks_out_the_compressor() {
+        let env = env_with_wet_bulb(62.77, 62.77);
+
+        // Backup-less: standby parasitics only.
+        let mut eq = stratified_hpwh(&env, stratified_config(0.0, None), 91.0, 40.0);
+        let cond = eq.condenser_temp_c();
+        assert!((cond - (105.0 * 91.0 + 5.0 * 40.0) / 110.0).abs() < 1e-9);
+        assert!(
+            (eq.active_cop_at(62.77, cond) + 0.146969).abs() < 1e-5,
+            "fixture must drive the low-power COP negative under the widened domain, got {}",
+            eq.active_cop_at(62.77, cond)
+        );
+        assert!(
+            eq.active_capacity_at(62.77, cond) > 0.0,
+            "fixture must keep the capacity positive"
+        );
+        let mut p = ports();
+        eq.step(&env, Duration::from_secs(60), &mut p).unwrap();
+        assert_eq!(eq.telemetry().get(tk::COMPRESSOR_POWER_W).unwrap(), 0.0);
+        assert_eq!(eq.telemetry().get(tk::ZONE_HEAT_EXTRACTION_W).unwrap(), 0.0);
+        assert_eq!(eq.telemetry().get(tk::ELECTRIC_KW).unwrap(), 1.0);
+
+        // MutuallyExclusive with an installed element: clean handoff above the
+        // backup threshold.
+        let mut eq = stratified_hpwh(&env, stratified_config(4500.0, None), 91.0, 40.0);
+        let mut p = ports();
+        eq.step(&env, Duration::from_secs(60), &mut p).unwrap();
+        assert_eq!(eq.telemetry().get(tk::COMPRESSOR_POWER_W).unwrap(), 0.0);
+        assert_eq!(eq.telemetry().get(tk::ZONE_HEAT_EXTRACTION_W).unwrap(), 0.0);
+        assert_eq!(
+            eq.telemetry().get(tk::BACKUP_ELEMENT_POWER_W).unwrap(),
+            4500.0
+        );
+        assert_eq!(eq.telemetry().get(tk::OPERATING_MODE).unwrap(), 2.0);
+        assert_eq!(eq.telemetry().get(tk::ELECTRIC_KW).unwrap(), 4501.0);
+
+        // Simultaneous with an installed element: the compressor stays off.
+        let mut eq = stratified_hpwh(
+            &env,
+            stratified_config(4500.0, Some("Simultaneous")),
+            91.0,
+            40.0,
+        );
+        let mut p = ports();
+        eq.step(&env, Duration::from_secs(60), &mut p).unwrap();
+        assert_eq!(eq.telemetry().get(tk::COMPRESSOR_POWER_W).unwrap(), 0.0);
+        assert_eq!(eq.telemetry().get(tk::ZONE_HEAT_EXTRACTION_W).unwrap(), 0.0);
         assert_eq!(
             eq.telemetry().get(tk::BACKUP_ELEMENT_POWER_W).unwrap(),
             4500.0
@@ -5547,7 +5619,7 @@ mod tests {
         typed.draw_flow_rate_kg_s = Some(0.0);
         let cfg = equipment_config(typed);
 
-        let ref_wb = (DEFAULT_ZONE_TEMP_BOUNDS_C.0 + DEFAULT_ZONE_TEMP_BOUNDS_C.1) * 0.5;
+        let ref_wb = LEGACY_COP_REF_ZONE_TEMP_C;
         let ref_tank = LEGACY_COP_REF_TANK_TEMP_C;
         let e = env_with_wet_bulb(30.0, ref_wb);
 
@@ -5592,7 +5664,7 @@ mod tests {
         typed.draw_flow_rate_kg_s = Some(0.0);
         let cfg = equipment_config(typed);
 
-        let ref_wb = (DEFAULT_ZONE_TEMP_BOUNDS_C.0 + DEFAULT_ZONE_TEMP_BOUNDS_C.1) * 0.5;
+        let ref_wb = LEGACY_COP_REF_ZONE_TEMP_C;
         let ref_tank = LEGACY_COP_REF_TANK_TEMP_C;
         let e = env_with_wet_bulb(30.0, ref_wb);
 
@@ -5651,7 +5723,7 @@ mod tests {
         typed.draw_flow_rate_kg_s = Some(0.0);
         let cfg = equipment_config(typed);
 
-        let ref_wb = (DEFAULT_ZONE_TEMP_BOUNDS_C.0 + DEFAULT_ZONE_TEMP_BOUNDS_C.1) * 0.5;
+        let ref_wb = LEGACY_COP_REF_ZONE_TEMP_C;
         let e = env_with_wet_bulb(30.0, ref_wb);
 
         let mut eq = HeatPumpWH::new(cfg.clone());
@@ -5669,13 +5741,12 @@ mod tests {
         );
     }
 
-    /// The tank curve domain widens to `(0.0, 100.0)` while the zone domain
-    /// stays `(5.0, 45.0)`, and an opt-in normalized COP curve still anchors at
-    /// the legacy `(25.0, 45.0)` reference.
+    /// Both curve domains widen to `(0.0, 100.0)` C, and an opt-in normalized
+    /// COP curve still anchors at the legacy `(25.0, 45.0)` reference.
     #[test]
-    fn tank_curve_bounds_widen_without_moving_the_legacy_cop_anchor() {
+    fn curve_bounds_widen_without_moving_the_legacy_cop_anchor() {
+        assert_eq!(DEFAULT_INLET_WET_BULB_BOUNDS_C, (0.0, 100.0));
         assert_eq!(DEFAULT_TANK_TEMP_BOUNDS_C, (0.0, 100.0));
-        assert_eq!(DEFAULT_ZONE_TEMP_BOUNDS_C, (5.0, 45.0));
         assert_eq!(LEGACY_COP_REF_ZONE_TEMP_C, 25.0);
         assert_eq!(LEGACY_COP_REF_TANK_TEMP_C, 45.0);
 
@@ -5698,13 +5769,228 @@ mod tests {
         );
     }
 
+    // --- Inlet wet-bulb domain bounds (0.0, 100.0) C ---
+
+    /// Dry-winter operation the old `(5.0, 45.0)` C clamp corrupted: at a
+    /// 4.06 C zone wet bulb (the CZ4A January mean, at 83.4 kPa) the standard
+    /// curves evaluate at their true wet bulb, so the stepped compressor
+    /// power drops below the old clamped value.
+    #[test]
+    fn dry_winter_wet_bulb_below_five_c_is_no_longer_clamped_up() {
+        let e = env_with_wet_bulb_at_pressure(17.3, 4.06, 83.4);
+        let resolved =
+            hares_physics::psychrometrics::zone_wet_bulb_c(&e.zones[0], e.weather.pressure_pa());
+        assert!(
+            (resolved - 4.06).abs() < 1e-4,
+            "fixture must produce a 4.06 C zone wet bulb, got {resolved}"
+        );
+
+        let mut typed = base_typed_config();
+        typed.cop = Some(3.45);
+        typed.cop_curve_is_normalized = Some(false);
+        typed.initial_tank_temp_c = Some(40.0);
+        typed.setpoint_c = Some(55.0);
+        // The 40 C tank sits below the 42 C backup handover threshold, so
+        // compressor-only operation keeps the curve physics under test
+        // instead of the element handover.
+        typed.hp_only_mode = Some(true);
+        let cfg = equipment_config(typed);
+        let mut eq = HeatPumpWH::new(cfg.clone());
+        eq.init(&cfg, &e).expect("init should succeed");
+
+        let mut p = ports();
+        eq.step(&e, Duration::from_secs(60), &mut p).unwrap();
+
+        let cap_mult = eq.telemetry().get(tk::CAP_MULT).unwrap();
+        assert!(
+            (cap_mult - 0.700716860400).abs() < 1e-9,
+            "CAP_MULT at an unclamped 4.06 C wet bulb must be 0.700716860400, got {cap_mult}"
+        );
+        let cop = eq.telemetry().get(tk::COP).unwrap();
+        assert!(
+            (cop - 2.495528720514).abs() < 1e-9,
+            "COP at an unclamped 4.06 C wet bulb must be 2.495528720514, got {cop}"
+        );
+        let power = eq.telemetry().get(tk::COMPRESSOR_POWER_W).unwrap();
+        assert!(
+            (power - 336.946726185868).abs() < 1e-6,
+            "the unclamped dry-winter wet bulb must step 336.946726185868 W, got {power}"
+        );
+    }
+
+    /// Hot low-power operation the old `(5.0, 45.0)` C clamp corrupted: at a
+    /// 48.0 C zone wet bulb the pure low-power curves evaluate at their true
+    /// wet bulb instead of clamping down to 45.0 C.
+    #[test]
+    fn hot_low_power_wet_bulb_above_45_c_is_no_longer_clamped_down() {
+        let e = env_with_wet_bulb(55.0, 48.0);
+        let resolved =
+            hares_physics::psychrometrics::zone_wet_bulb_c(&e.zones[0], e.weather.pressure_pa());
+        assert!(
+            (resolved - 48.0).abs() < 1e-4,
+            "fixture must produce a 48.0 C zone wet bulb, got {resolved}"
+        );
+
+        let mut typed = base_typed_config();
+        typed.cop = Some(3.45);
+        typed.cop_curve_is_normalized = Some(false);
+        typed.uniform_energy_factor = Some(5.0);
+        typed.initial_tank_temp_c = Some(45.0);
+        typed.setpoint_c = Some(55.0);
+        let cfg = equipment_config(typed);
+        let mut eq = HeatPumpWH::new(cfg.clone());
+        eq.init(&cfg, &e).expect("init should succeed");
+        assert!(
+            matches!(eq.cop_curve_selection, CopCurveSelection::LowPower),
+            "a UEF 5.0 unit must select the pure low-power pair"
+        );
+
+        let mut p = ports();
+        eq.step(&e, Duration::from_secs(60), &mut p).unwrap();
+
+        let cap_mult = eq.telemetry().get(tk::CAP_MULT).unwrap();
+        assert!(
+            (cap_mult - 2.587357500000).abs() < 1e-9,
+            "CAP_MULT at an unclamped 48.0 C wet bulb must be 2.587357500000, got {cap_mult}"
+        );
+        let cop = eq.telemetry().get(tk::COP).unwrap();
+        assert!(
+            (cop - 6.793544730000).abs() < 1e-9,
+            "COP at an unclamped 48.0 C wet bulb must be 6.793544730000, got {cop}"
+        );
+        let power = eq.telemetry().get(tk::COMPRESSOR_POWER_W).unwrap();
+        assert!(
+            (power - 457.026357137123).abs() < 1e-6,
+            "the unclamped hot low-power wet bulb must step 457.026357137123 W, got {power}"
+        );
+    }
+
+    /// A sub-freezing wet bulb clamps to the exact `0.0` C lower bound: both
+    /// a -5.0 C and a 0.0 C inlet evaluate the identical `0.0` C polynomial
+    /// values, and the stepped compressor power stays finite and physical.
+    #[test]
+    fn sub_freezing_wet_bulb_evaluates_the_exact_zero_c_lower_bound() {
+        // A 2 C zone with very dry air resolves a -5.0 C wet bulb. The
+        // standard ambient lockout is overridden so the fixture isolates the
+        // curve-domain lower bound, not the lockout.
+        let mut typed = base_typed_config();
+        typed.cop = Some(3.45);
+        typed.cop_curve_is_normalized = Some(false);
+        typed.min_ambient_temp_c = Some(-30.0);
+        typed.initial_tank_temp_c = Some(50.0);
+        typed.setpoint_c = Some(55.0);
+        let cfg = equipment_config(typed);
+
+        let mut cap_by_case = Vec::new();
+        for wet_bulb in [-5.0, 0.0] {
+            let e = env_with_wet_bulb(2.0, wet_bulb);
+            let resolved = hares_physics::psychrometrics::zone_wet_bulb_c(
+                &e.zones[0],
+                e.weather.pressure_pa(),
+            );
+            // The wet-bulb inverse solver converges to ~0.02 C, so the
+            // fixture round-trip holds only to that tolerance.
+            assert!(
+                (resolved - wet_bulb).abs() < 0.05,
+                "fixture must produce a {wet_bulb} C zone wet bulb, got {resolved}"
+            );
+            let mut eq = HeatPumpWH::new(cfg.clone());
+            eq.init(&cfg, &e).expect("init should succeed");
+            cap_by_case.push((
+                eq.active_capacity_at(resolved, 50.0),
+                eq.active_cop_at(resolved, 50.0),
+            ));
+            if wet_bulb < 0.0 {
+                let mut p = ports();
+                eq.step(&e, Duration::from_secs(60), &mut p).unwrap();
+                let power = eq.telemetry().get(tk::COMPRESSOR_POWER_W).unwrap();
+                assert!(
+                    (power - 296.561502451543).abs() < 1e-6,
+                    "the clamped -5.0 C wet bulb must step 296.561502451543 W, got {power}"
+                );
+            }
+        }
+
+        let (cap_sub_freezing, cop_sub_freezing) = cap_by_case[0];
+        let (cap_at_zero, cop_at_zero) = cap_by_case[1];
+        assert_eq!(
+            cap_sub_freezing, cap_at_zero,
+            "the 0.0 C lower bound must make -5.0 C and 0.0 C identical"
+        );
+        assert_eq!(
+            cop_sub_freezing, cop_at_zero,
+            "the 0.0 C lower bound must make -5.0 C and 0.0 C identical"
+        );
+        assert!((cap_at_zero - 0.468).abs() < 1e-12);
+        assert!((cop_at_zero - 0.5489).abs() < 1e-12);
+    }
+
+    /// Every curve selection carries the OpenStudio-HPXML/EnergyPlus
+    /// `(0.0, 100.0)` C domain on both axes, the `115.0` C inlet evaluates the
+    /// exact `100.0` C polynomial oracle, and a low-power inlet of `60.0` C
+    /// (unreachable under the old `45.0` C clamp) evaluates unclamped.
+    #[test]
+    fn inlet_wet_bulb_domain_holds_across_curve_selections_and_upper_boundary() {
+        for (label, low_power_hpwh, uef) in [
+            ("standard", None, None),
+            ("blended", None, Some(4.85)),
+            ("low-power", Some(true), Some(5.0)),
+        ] {
+            let mut typed = base_typed_config();
+            typed.cop = Some(3.45);
+            typed.low_power_hpwh = low_power_hpwh;
+            typed.uniform_energy_factor = uef;
+            let cfg = equipment_config(typed);
+            let mut eq = HeatPumpWH::new(cfg.clone());
+            eq.init(&cfg, &env(24.0)).expect("init should succeed");
+
+            let mut curves = vec![("cop", eq.cop_curve), ("capacity", eq.capacity_curve)];
+            if let Some(lp_cop) = eq.low_power_cop_curve {
+                curves.push(("low-power cop", lp_cop));
+                curves.push(("low-power capacity", eq.low_power_capacity_curve.unwrap()));
+            }
+            for (name, curve) in &curves {
+                assert_eq!(
+                    curve.x1_bounds,
+                    (0.0, 100.0),
+                    "{label} {name} wet-bulb domain must widen to (0.0, 100.0) C"
+                );
+                assert_eq!(
+                    curve.x2_bounds,
+                    (0.0, 100.0),
+                    "{label} {name} tank domain must stay (0.0, 100.0) C"
+                );
+                let at_100 = curve.evaluate(100.0, 45.0);
+                assert_eq!(
+                    curve.evaluate(115.0, 45.0),
+                    at_100,
+                    "{label} {name} must clamp a 115.0 C inlet onto the 100.0 C oracle"
+                );
+                assert_eq!(
+                    at_100,
+                    hares_physics::biquadratic::biquadratic(&curve.coeffs, 100.0, 45.0),
+                    "{label} {name} must evaluate the unclamped 100.0 C polynomial"
+                );
+            }
+
+            if matches!(eq.cop_curve_selection, CopCurveSelection::LowPower) {
+                let at_60 = eq.cop_curve.evaluate(60.0, 45.0);
+                assert_eq!(
+                    at_60,
+                    hares_physics::biquadratic::biquadratic(&eq.cop_curve.coeffs, 60.0, 45.0),
+                    "the low-power curve must evaluate a 60.0 C inlet unclamped"
+                );
+            }
+        }
+    }
+
     /// The default (`cop_curve_is_normalized: None`) is direct OCHRE scaling:
     /// `cop_scale == cop_rated`, so COP equals `cop_rated * cop_curve(T_wb, T_tank)`
     /// on both a standard and a pure low-power unit, with the capacity curve
     /// left unnormalized.
     #[test]
     fn cop_curve_default_uses_direct_ochre_scaling() {
-        let ref_wb = (DEFAULT_ZONE_TEMP_BOUNDS_C.0 + DEFAULT_ZONE_TEMP_BOUNDS_C.1) * 0.5;
+        let ref_wb = LEGACY_COP_REF_ZONE_TEMP_C;
         let ref_tank = LEGACY_COP_REF_TANK_TEMP_C;
         let e = env_with_wet_bulb(30.0, ref_wb);
 
@@ -5746,7 +6032,7 @@ mod tests {
     /// anchors the low-power curve to `cop_rated` at the legacy reference.
     #[test]
     fn cop_curve_normalized_low_power_anchors_cop_to_rated_at_legacy_reference() {
-        let ref_wb = (DEFAULT_ZONE_TEMP_BOUNDS_C.0 + DEFAULT_ZONE_TEMP_BOUNDS_C.1) * 0.5;
+        let ref_wb = LEGACY_COP_REF_ZONE_TEMP_C;
         let e = env_with_wet_bulb(30.0, ref_wb);
 
         let mut typed = base_typed_config();
@@ -5777,7 +6063,7 @@ mod tests {
     /// `cop_scale = cop_rated / ((1 - w) * std(ref) + w * lp(ref))`.
     #[test]
     fn cop_curve_normalized_blended_anchors_cop_to_rated_at_legacy_reference() {
-        let ref_wb = (DEFAULT_ZONE_TEMP_BOUNDS_C.0 + DEFAULT_ZONE_TEMP_BOUNDS_C.1) * 0.5;
+        let ref_wb = LEGACY_COP_REF_ZONE_TEMP_C;
         let ref_tank = LEGACY_COP_REF_TANK_TEMP_C;
         let e = env_with_wet_bulb(30.0, ref_wb);
 
@@ -5840,7 +6126,7 @@ mod tests {
     /// convention, while the capacity curve stays unnormalized in both.
     #[test]
     fn blended_cop_scaling_uses_the_active_curve_without_normalizing_capacity() {
-        let ref_wb = (DEFAULT_ZONE_TEMP_BOUNDS_C.0 + DEFAULT_ZONE_TEMP_BOUNDS_C.1) * 0.5;
+        let ref_wb = LEGACY_COP_REF_ZONE_TEMP_C;
         let ref_tank = LEGACY_COP_REF_TANK_TEMP_C;
         let mut e = env(30.0);
         e.weather.outdoor_temp_c = 30.0;
@@ -5904,7 +6190,7 @@ mod tests {
     /// pair, so the next step uses only the standard COP and capacity curves.
     #[test]
     fn reinitialization_clears_the_previous_blended_curve_pair() {
-        let ref_wb = (DEFAULT_ZONE_TEMP_BOUNDS_C.0 + DEFAULT_ZONE_TEMP_BOUNDS_C.1) * 0.5;
+        let ref_wb = LEGACY_COP_REF_ZONE_TEMP_C;
         let ref_tank = LEGACY_COP_REF_TANK_TEMP_C;
         let e = env_with_wet_bulb(30.0, ref_wb);
 
@@ -5993,7 +6279,7 @@ mod tests {
     /// - HARES anchoring:   COP = 3.45 (anchored to rated at the legacy reference)
     #[test]
     fn non_normalized_cop_matches_ochre_convention_at_reference_conditions() {
-        let ref_wb = (DEFAULT_ZONE_TEMP_BOUNDS_C.0 + DEFAULT_ZONE_TEMP_BOUNDS_C.1) * 0.5;
+        let ref_wb = LEGACY_COP_REF_ZONE_TEMP_C;
         let ref_tank = LEGACY_COP_REF_TANK_TEMP_C;
         let cop_at_ref = DEFAULT_COP_CURVE[0]
             + DEFAULT_COP_CURVE[1] * ref_wb

@@ -69,18 +69,27 @@ pub(super) const DEFAULT_LOW_POWER_COP_CURVE: [f64; 6] =
 /// Source: vendors/OCHRE/ochre/Equipment/WaterHeater.py line 469 (low-power capacity).
 pub(super) const DEFAULT_LOW_POWER_CAPACITY_CURVE: [f64; 6] =
     [0.813, 0.0160, 0.000537, 0.0020319, -0.0000860, -0.0000686];
-pub(super) const DEFAULT_ZONE_TEMP_BOUNDS_C: (f64, f64) = (5.0, 45.0);
+/// Evaporator inlet wet-bulb domain of the COP and capacity biquadratics.
+///
+/// OpenStudio-HPXML v1.12 (`waterheater.rb:961-972`) and EnergyPlus
+/// (`WaterHeaterHeatPumpWrappedCondenser.idf`) both bound the inlet wet-bulb
+/// axis at `(0.0, 100.0)` C: dry winter air below 5 C is evaluated at its
+/// true wet bulb rather than clamped up, and hot low-power operation above
+/// 45 C is evaluated rather than clamped down.
+pub(super) const DEFAULT_INLET_WET_BULB_BOUNDS_C: (f64, f64) = (0.0, 100.0);
 /// Tank-temperature domain of the COP and capacity biquadratics.
 ///
 /// Widened to `(0.0, 100.0)` so a stratified post-draw tank whose condenser
 /// sees sub-20 C water is evaluated at its true temperature rather than clamped
-/// up to 20 C. Matches OpenStudio-HPXML v1.12 (`waterheater.rb:961-972`).
+/// up to 20 C. Matches OpenStudio-HPXML v1.12 (`waterheater.rb:961-972`) and
+/// EnergyPlus (`WaterHeaterHeatPumpWrappedCondenser.idf`).
 pub(super) const DEFAULT_TANK_TEMP_BOUNDS_C: (f64, f64) = (0.0, 100.0);
-/// The zone and tank temperatures at which an opt-in normalized COP curve is
-/// anchored to the rated COP.
+/// The inlet wet-bulb and tank temperatures at which an opt-in normalized COP
+/// curve is anchored to the rated COP.
 ///
-/// These are the pre-widening domain midpoints, held fixed so widening
-/// `DEFAULT_TANK_TEMP_BOUNDS_C` never moves the legacy normalization.
+/// Held fixed at the legacy `(25.0, 45.0)` conditions so widening either
+/// curve domain (`DEFAULT_INLET_WET_BULB_BOUNDS_C` or
+/// `DEFAULT_TANK_TEMP_BOUNDS_C`) never moves the legacy normalization.
 pub(super) const LEGACY_COP_REF_ZONE_TEMP_C: f64 = 25.0;
 pub(super) const LEGACY_COP_REF_TANK_TEMP_C: f64 = 45.0;
 /// OCHRE-compatible ambient temperature lockout range (°C) -- standard HPWH.

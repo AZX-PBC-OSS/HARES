@@ -230,20 +230,6 @@ fn fixture_rule(fixture_id: &str, metric: ParityMetric) -> Option<ToleranceBand>
                 max_drift_percent: 2.0,
             })
         }
-        // cz4a_ashp_hpwh_active: both sides start the 40 C tank cold and run
-        // the compressor all 60 steps; the measured residual is about +2.0 %.
-        // HARES evaluates the compressor's wet-bulb input at the zone wet
-        // bulb, which the CZ4A Jan 1 midnight window puts at 3.84-4.45 C
-        // (mean 4.06 C), and clamps it up to
-        // `DEFAULT_ZONE_TEMP_BOUNDS_C.0 = 5.0 C` in
-        // `crates/hares-equipment/src/water_heater/hpwh_compressor.rs`,
-        // while OCHRE evaluates unclamped. The narrow band keeps the global
-        // 0.5 % water-heater default intact and fails loudly on a compressor
-        // capacity, COP, or fan regression; it drops inside 0.5 % once the
-        // wet-bulb clamp is widened in the separate physics follow-up.
-        ("cz4a_ashp_hpwh_active", ParityMetric::WaterHeaterEnergy) => {
-            Some(ToleranceBand::RelativePercent { max_percent: 3.0 })
-        }
         _ => None,
     }
 }
@@ -1484,7 +1470,7 @@ mod parity_metric_contract_tests {
     }
 
     #[test]
-    fn active_hpwh_keeps_one_narrow_attributed_relative_band() {
+    fn active_hpwh_uses_global_water_heater_band() {
         assert_eq!(
             default_band(ParityMetric::WaterHeaterEnergy),
             ToleranceBand::RelativePercent { max_percent: 0.5 },
@@ -1492,10 +1478,9 @@ mod parity_metric_contract_tests {
         );
         let rule = fixture_rule("cz4a_ashp_hpwh_active", ParityMetric::WaterHeaterEnergy);
         assert_eq!(
-            rule,
-            Some(ToleranceBand::RelativePercent { max_percent: 3.0 }),
-            "the active HPWH fixture keeps its one narrow attributed 3.0 % band, never a widened \
-             default"
+            rule, None,
+            "the active HPWH fixture must pass under the global 0.5 % band once the inlet \
+             wet-bulb domain matches OpenStudio-HPXML/EnergyPlus, never a per-fixture override"
         );
     }
 }
