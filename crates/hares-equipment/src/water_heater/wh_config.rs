@@ -813,8 +813,9 @@ pub struct HeatPumpWaterHeaterConfig {
     pub min_off_time_s: Option<f64>,
     /// Disables the backup resistance element while the compressor is available
     /// and during explicit `BackupElement`, `HeatingER`, or `HeatingHPAndER`
-    /// mode overrides. Outside the compressor's ambient lockout bounds, backup
-    /// remains allowed when a backup element is installed.
+    /// mode overrides. Whenever the compressor is locked out (ambient out of
+    /// range or performance curves inoperable), backup remains allowed when a
+    /// backup element is installed.
     pub hp_only_mode: Option<bool>,
     pub element_hp_control_mode: Option<String>,
     pub fan_power_w: Option<f64>,

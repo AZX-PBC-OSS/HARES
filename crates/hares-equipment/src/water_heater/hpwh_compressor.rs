@@ -90,8 +90,16 @@ pub(super) const DEFAULT_TANK_TEMP_BOUNDS_C: (f64, f64) = (0.0, 100.0);
 /// Held fixed at the legacy `(25.0, 45.0)` conditions so widening either
 /// curve domain (`DEFAULT_INLET_WET_BULB_BOUNDS_C` or
 /// `DEFAULT_TANK_TEMP_BOUNDS_C`) never moves the legacy normalization.
-pub(super) const LEGACY_COP_REF_ZONE_TEMP_C: f64 = 25.0;
+pub(super) const LEGACY_COP_REF_WET_BULB_C: f64 = 25.0;
 pub(super) const LEGACY_COP_REF_TANK_TEMP_C: f64 = 45.0;
+/// First-Law minimum operable compressor COP.
+///
+/// Evaporator heat extraction is
+/// `Q_evap = Q_cond - W_comp = Q_cond * (1 - 1 / COP)`. Below `COP = 1.0`,
+/// `Q_evap < 0`: the cooling evaporator would inject heat and moisture into
+/// the surrounding zone while drawing more electricity than a 100%-efficient
+/// resistance element, and `capacity / cop` diverges as `cop -> 0+`.
+pub(super) const MIN_OPERABLE_COP: f64 = 1.0;
 /// OCHRE-compatible ambient temperature lockout range (°C) -- standard HPWH.
 ///
 /// Source values in Fahrenheit: lower = 45°F, upper = 110°F.

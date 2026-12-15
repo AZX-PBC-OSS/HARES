@@ -257,11 +257,12 @@ per-step allocation.
 - Minimum on-time: 600s default (prevents short-cycling)
 - Backup element: fires at setpoint - offset (default 13C), 4500W default
 - Backup is available only when the unit has one (`backup_element_power_w >
-  0.0`): a backup-less 120 V unit never enters `BackupElement` mode. In the
-  ambient range, `hp_only_mode` suppresses the backup while the compressor is
-  available; outside the ambient range the compressor is locked out and an
-  available backup element is the only heat source, so ambient lockout runs
-  the backup even in `hp_only_mode`, matching OCHRE and OpenStudio-HPXML
+  0.0`): a backup-less 120 V unit never enters `BackupElement` mode. While the
+  compressor is available, `hp_only_mode` suppresses the backup; whenever the
+  compressor is locked out (ambient out of range or performance curves
+  inoperable, including COP below `1.0`, nonpositive capacity, or non-finite
+  curve outputs), an available backup element is the only heat source and runs
+  even in `hp_only_mode`, matching OCHRE and OpenStudio-HPXML
 - Under `MutuallyExclusive`, the compressor runs the normal band
   `(setpoint - offset, setpoint - deadband)`; at or below `setpoint - offset`
   the backup element takes over once the compressor's minimum on-time has
