@@ -352,6 +352,7 @@ fn window_props(area_m2: f64, shgc: f64, winter_shgc: f64) -> WindowSolarPropert
 fn make_daytime_solver(env: &EnvironmentState) -> ThermalSolver {
     let mut wiring = step_wiring();
     wiring.solar_input_indices = HashMap::from([(10, 2), (20, 3)]);
+    let overhang = OverhangGeometry::new(1.5, 0.5, 2.0).expect("valid test overhang");
 
     let config = ThermalSolverConfig {
         soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
@@ -360,7 +361,7 @@ fn make_daytime_solver(env: &EnvironmentState) -> ThermalSolver {
             (
                 10,
                 WindowSolarProperties {
-                    overhang: OverhangGeometry::new(1.5, 0.5, 2.0),
+                    overhang: Some(overhang),
                     ..window_props(4.0, 0.4, 0.35)
                 },
             ),
@@ -384,7 +385,7 @@ fn make_daytime_solver(env: &EnvironmentState) -> ThermalSolver {
                 boundary_category: Some(BoundaryCategory::Window),
                 u_factor_w_m2_k: 1.8,
                 h_out_w_m2_k: 20.0,
-                sky_dome_factor: 1.0,
+                sky_dome_factor: overhang.sky_dome_factor(),
             },
             ExteriorSurfaceInfo {
                 surface_id: 11,

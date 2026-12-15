@@ -630,17 +630,20 @@ const VERTICAL_WINDOW_TILT_TOLERANCE_DEG: f64 = 1e-3;
 
 /// The geometric overhang shading `boundary`, or `None` when it carries none.
 ///
-/// Only a vertical [`BoundaryType::Window`] is shaded. A skylight or a
-/// non-vertical window resolves to `None` everywhere (solar projection, the
-/// thermal solver, autosizing, exterior LWR and the resolved model), so a
-/// programmatically attached overhang on either never silently shades as if
-/// it were a vertical window.
+/// Only an exterior vertical [`BoundaryType::Window`] is shaded. A skylight, a
+/// non-vertical window, or a non-exterior window resolves to `None` everywhere
+/// (solar projection, the thermal solver, autosizing, exterior LWR and the
+/// resolved model), so a declared overhang on any of them never silently
+/// shades as if it were an exterior vertical window.
 #[must_use]
 pub(crate) fn effective_overhang(
     building: &Building,
     boundary: &Boundary,
 ) -> Option<OverhangGeometry> {
     if boundary.boundary_type != BoundaryType::Window {
+        return None;
+    }
+    if boundary.exterior_zone != Some(ZoneType::Outdoor) {
         return None;
     }
     let tilt_deg = boundary.tilt_deg.unwrap_or(90.0);

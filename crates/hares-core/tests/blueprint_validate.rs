@@ -23,7 +23,7 @@ use hares_core::{
     ResolvedBoundary, ResolvedClock, ResolvedLayer, ResolvedModel,
 };
 use hares_input::Building;
-use hares_input::hpxml::BoundaryType;
+use hares_input::hpxml::{BoundaryType, ZoneType};
 use hares_input::{
     DefaultsSource, Destination, Frequency, InputSource, ParsedDefaults, ParsedHpxml, ParsedInputs,
     ParsedSchedule, ParsedWeather, ReportSpec, Selection, SimulationConfig, SiteLocationOverride,
@@ -408,6 +408,63 @@ fn a_non_vertical_window_overhang_warns_once_and_resolves_to_none() {
     assert_eq!(
         exterior.sky_dome_factor, 1.0,
         "the exterior LWR correction reads no overhang for a non-vertical window"
+    );
+}
+
+/// A vertical window whose exterior side is not outdoors (for example,
+/// adjacent to an attic) is excluded from geometric overhang shading across
+/// the environment, the solver and the resolved read-back, with one warning.
+#[test]
+fn a_non_exterior_window_overhang_warns_once_and_resolves_to_none() {
+    let _step_count_exclusive = STEP_COUNT_EXCLUSIVITY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let (blueprint, index) = blueprint_from_mutated_building(|building| {
+        assert!(
+            window1_declares_an_overhang(building),
+            "Window1 must declare an overhang, or the drop is vacuous"
+        );
+        let index = window1_index(building);
+        building.boundaries[index].exterior_zone = Some(ZoneType::Attic);
+        index
+    });
+
+    let dwelling = blueprint.build().expect("the dwelling builds");
+    let model = dwelling.resolved_model();
+    let warnings: Vec<&str> = model
+        .warnings
+        .iter()
+        .filter(|warning| warning.message.contains("Window1"))
+        .map(|warning| warning.message.as_str())
+        .collect();
+    assert_eq!(
+        warnings.len(),
+        1,
+        "exactly one overhang warning for the non-exterior window, got {warnings:?}"
+    );
+    assert!(
+        warnings[0].contains("non-exterior"),
+        "the warning names the non-exterior guard: {}",
+        warnings[0]
+    );
+    let surface_id = u32::try_from(index).expect("the index fits u32");
+    let surface = dwelling
+        .environment
+        .surface_geometry()
+        .iter()
+        .find(|surface| surface.surface_id == surface_id)
+        .expect("Window1 registers an environment surface");
+    assert!(
+        surface.overhang.is_none(),
+        "the environment drops the non-exterior window's overhang"
+    );
+    assert!(
+        !dwelling
+            .thermal_solver()
+            .config()
+            .window_properties
+            .contains_key(&surface_id),
+        "a non-exterior window carries no exterior solar window properties"
     );
 }
 

@@ -594,16 +594,36 @@ impl OverhangGeometry {
     /// `solar_altitude_deg` is the sun's altitude above the horizon,
     /// `surface_azimuth_deg` the window's outward azimuth, and
     /// `solar_azimuth_deg` the sun's azimuth, all in degrees with north as
-    /// zero. Returns `1.0` when the sun is at or below the horizon or any
-    /// angle is non-finite (the continuous limit: no shadow is cast), `0.0`
-    /// when the sun is overhead, at grazing incidence, or behind the
-    /// facade, and the linear profile fraction otherwise.
+    /// zero. Returns `1.0` when the sun is at or below the horizon (the
+    /// continuous limit: no shadow is cast) or as a defensive full-beam
+    /// fallback when any angle is non-finite, `0.0` when the sun is overhead,
+    /// at grazing incidence, or behind the facade, and the linear profile
+    /// fraction otherwise.
     #[must_use]
     pub fn beam_sunlit_fraction(
         self,
         solar_altitude_deg: f64,
         surface_azimuth_deg: f64,
         solar_azimuth_deg: f64,
+    ) -> f64 {
+        self.beam_sunlit_fraction_inner(
+            solar_altitude_deg,
+            surface_azimuth_deg,
+            solar_azimuth_deg,
+            None,
+        )
+    }
+
+    /// Evaluates the beam sunlit fraction, reusing hoisted `(sin_alt, cos_alt)`
+    /// from [`SunGeometry`] when provided so per-orientation sky projection
+    /// avoids redundant transcendental calls while staying bit-identical to
+    /// [`Self::beam_sunlit_fraction`].
+    fn beam_sunlit_fraction_inner(
+        self,
+        solar_altitude_deg: f64,
+        surface_azimuth_deg: f64,
+        solar_azimuth_deg: f64,
+        sin_cos_alt: Option<(f64, f64)>,
     ) -> f64 {
         if !solar_altitude_deg.is_finite()
             || !surface_azimuth_deg.is_finite()
@@ -626,9 +646,15 @@ impl OverhangGeometry {
         // zenith, where the naive `D * tan(alt) / cos(delta)` divides by
         // `cos(90 deg)`. `cos_inc` is the incident ray's cosine along the
         // facade normal, positive because `cos_delta > 0`.
-        let alt_rad = solar_altitude_deg.to_radians();
-        let cos_inc = libm::cos(alt_rad) * cos_delta;
-        let d_sin_alt = self.depth_m * libm::sin(alt_rad);
+        let (sin_alt, cos_alt) = match sin_cos_alt {
+            Some(trig) => trig,
+            None => {
+                let alt_rad = solar_altitude_deg.to_radians();
+                (libm::sin(alt_rad), libm::cos(alt_rad))
+            }
+        };
+        let cos_inc = cos_alt * cos_delta;
+        let d_sin_alt = self.depth_m * sin_alt;
         let h_bot = self.top_offset_m + self.height_m;
         if d_sin_alt >= h_bot * cos_inc {
             return 0.0;
@@ -816,10 +842,11 @@ impl PrecomputedOrientation {
                 azimuth_deg,
                 overhang,
             } => overhang.map(|overhang| OverhangShading {
-                beam_sunlit_fraction: overhang.beam_sunlit_fraction(
+                beam_sunlit_fraction: overhang.beam_sunlit_fraction_inner(
                     sun.altitude_deg,
                     azimuth_deg,
                     sun.azimuth_deg,
+                    Some((sun.sin_alt, sun.cos_alt)),
                 ),
                 sky_dome_factor: overhang.sky_dome_factor(),
             }),

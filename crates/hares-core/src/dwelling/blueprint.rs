@@ -371,9 +371,9 @@ impl DwellingBlueprintBuilder {
         if let Some(warning) = &inputs.climate_zone_warning {
             equipment_warnings.push(warning.clone());
         }
-        // A programmatic Building can attach an overhang to a skylight or a
-        // non-vertical window. The effective-overhang filter drops it
-        // everywhere, so warn once per boundary that carries one to keep the
+        // A Building can attach an overhang to a skylight, a non-vertical
+        // window, or a non-exterior window. The effective-overhang filter drops
+        // it everywhere, so warn once per boundary that carries one to keep the
         // dropped geometry visible. HPXML skylights already resolved their
         // overhang to `None` with their own parse warning, so this scan never
         // double-warns them.
@@ -385,9 +385,10 @@ impl DwellingBlueprintBuilder {
                 equipment_warnings.push(Warning::new(
                     "hpxml",
                     format!(
-                        "boundary '{}': an overhang is attached to a skylight or a \
-                         non-vertical window; geometric overhang shading applies only to \
-                         vertical windows, so the overhang is ignored",
+                        "boundary '{}': an overhang is attached to a skylight, a \
+                         non-vertical window, or a non-exterior window; geometric overhang \
+                         shading applies only to exterior vertical windows, so the \
+                         overhang is ignored",
                         boundary.id,
                     ),
                 ));

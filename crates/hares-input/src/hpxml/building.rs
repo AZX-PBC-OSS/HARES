@@ -2172,23 +2172,6 @@ fn parse_windows(
 
         let (height_m, overhang) = parse_window_overhang(window, &id, ceiling_height_m, warnings)?;
 
-        // A geometric overhang already shades the window. When the window
-        // also declares an exterior overhang/awning multiplier, applying both
-        // would shade it twice, so reset the multiplier to unobstructed and
-        // report the suppression. Trees, screens, and shutters are not the
-        // same obstruction and compose multiplicatively with the geometry.
-        let (exterior_shading_summer, exterior_shading_winter) = if overhang.is_some() {
-            suppress_geometric_overhang_shading(
-                window,
-                &id,
-                exterior_shading_summer,
-                exterior_shading_winter,
-                warnings,
-            )
-        } else {
-            (exterior_shading_summer, exterior_shading_winter)
-        };
-
         let window_interior = parse_zone_ref(window.child(&INTERIOR_ADJACENT_TO));
         let window_exterior = parse_zone_ref(window.child(&EXTERIOR_ADJACENT_TO))
             .or_else(|| infer_exterior_zone(&BoundaryType::Window));
@@ -2236,6 +2219,23 @@ fn parse_windows(
             attached_to_wall_id.as_deref(),
             window_interior,
         )?;
+
+        // A geometric overhang already shades the window. When the window
+        // also declares an exterior overhang/awning multiplier, applying both
+        // would shade it twice, so reset the multiplier to unobstructed and
+        // report the suppression. Trees, screens, and shutters are not the
+        // same obstruction and compose multiplicatively with the geometry.
+        let (exterior_shading_summer, exterior_shading_winter) = if overhang.is_some() {
+            suppress_geometric_overhang_shading(
+                window,
+                &id,
+                exterior_shading_summer,
+                exterior_shading_winter,
+                warnings,
+            )
+        } else {
+            (exterior_shading_summer, exterior_shading_winter)
+        };
 
         windows.push(Window {
             id: id.clone(),
@@ -8673,6 +8673,29 @@ mod tests {
     }
 
     #[test]
+    fn flush_head_overhang_with_zero_top_distance_builds_geometry_without_warning() {
+        let xml = overhang_window(&overhangs_block(
+            "<Depth>2.0</Depth><DistanceToTopOfWindow>0</DistanceToTopOfWindow>\
+             <DistanceToBottomOfWindow>4.0</DistanceToBottomOfWindow>",
+        ));
+        let building = parse_building(&xml).expect("a flush-head overhang with zero top parses");
+        let window = &building.windows[0];
+        let expected_depth_m = 2.0 * 0.3048;
+        let expected_height_m = 4.0 * 0.3048;
+        assert_eq!(window.height_m, Some(expected_height_m));
+        let overhang = window
+            .overhang
+            .expect("a flush-head overhang with positive depth and zero top is valid geometry");
+        assert_eq!(overhang.top_offset_m(), 0.0);
+        assert!((overhang.depth_m() - expected_depth_m).abs() < 1e-9);
+        assert!((overhang.height_m() - expected_height_m).abs() < 1e-9);
+        let expected_sky_dome =
+            expected_height_m / (expected_depth_m + expected_depth_m.hypot(expected_height_m));
+        assert!((overhang.sky_dome_factor() - expected_sky_dome).abs() < 1e-12);
+        assert!(overhang_warnings(&building).is_empty());
+    }
+
+    #[test]
     fn overhang_depth_parses_feet_metres_and_inches() {
         let distances = "<DistanceToTopOfWindow>1.0</DistanceToTopOfWindow>\
                          <DistanceToBottomOfWindow>4.0</DistanceToBottomOfWindow>";
@@ -8860,6 +8883,42 @@ mod tests {
         assert!(
             warnings[0].contains("W1") && warnings[0].contains("external overhangs"),
             "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn skipped_adiabatic_party_window_emits_no_overhang_suppression_warning() {
+        // Wall2 in base-bldgtype-multifamily.xml is an adiabatic party wall, so
+        // a window attached to it is skipped and must not emit a double-count
+        // suppression warning for an overhang that is never kept.
+        let base = include_str!(
+            "../../../../tests/fixtures/hpxml/ochre_samples/base-bldgtype-multifamily.xml"
+        );
+        let party_window = format!(
+            "<Windows>\n          <Window>\n            <SystemIdentifier id='PartyWindow'/>\n            \
+             <Area>15.0</Area>\n            <Azimuth>180</Azimuth>\n            \
+             <UFactor>0.31</UFactor>\n            <SHGC>0.25</SHGC>\n            \
+             {}\n            {}\n            \
+             <AttachedToWall idref='Wall2'/>\n          </Window>\n          <Window>",
+            overhangs_block(
+                "<Depth>2.0</Depth><DistanceToTopOfWindow>1.0</DistanceToTopOfWindow>\
+                 <DistanceToBottomOfWindow>4.0</DistanceToBottomOfWindow>"
+            ),
+            exterior_shading_block("external overhangs", 0.3, 0.4),
+        );
+        let xml = base.replace("<Windows>\n          <Window>", &party_window);
+        assert_ne!(xml, base, "the fixture must receive the party window");
+        let building = parse_building(&xml).expect("parse should succeed");
+        assert!(
+            !building.windows.iter().any(|w| w.id == "PartyWindow"),
+            "the party-wall window is skipped"
+        );
+        assert!(
+            overhang_warnings(&building)
+                .iter()
+                .all(|msg| !msg.contains("PartyWindow")),
+            "a skipped party-wall window must not emit an overhang suppression warning: {:?}",
+            overhang_warnings(&building)
         );
     }
 

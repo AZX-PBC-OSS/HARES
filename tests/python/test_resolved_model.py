@@ -8,12 +8,14 @@ import math
 import shutil
 from collections import defaultdict
 from pathlib import Path
+from typing import get_type_hints
 
 import pytest
 from conftest import HARES_DEFAULTS, HPXML, ROOT, SCHEDULE, WEATHER, make_dwelling
 
 from hares import Dwelling, DwellingBlueprint, SimulationConfig
 from hares._hares import HaresConfigError
+from hares._hares_types import ResolvedOverhangDict
 
 
 def _csv_row_prefix(boundary_name: str, boundary_type: str) -> str:
@@ -101,13 +103,9 @@ def test_resolved_model_reports_each_windows_geometric_overhang():
     assert model["windows"], "the fixture declares windows"
     overhangs = [w["overhang"] for w in model["windows"] if w["overhang"] is not None]
     assert len(overhangs) == 6, "the fixture declares six overhung windows"
+    expected_keys = set(get_type_hints(ResolvedOverhangDict))
     for overhang in overhangs:
-        assert set(overhang) == {
-            "depth_m",
-            "top_offset_m",
-            "height_m",
-            "sky_dome_factor",
-        }
+        assert set(overhang) == expected_keys
         assert all(isinstance(value, float) for value in overhang.values())
         assert overhang["depth_m"] > 0.0
         assert overhang["top_offset_m"] >= 0.0
