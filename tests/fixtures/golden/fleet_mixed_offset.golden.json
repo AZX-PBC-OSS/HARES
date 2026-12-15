@@ -3,7 +3,7 @@
   "features": [],
   "defaults_dir": "python/hares/defaults",
   "defaults_digest": "0c7f6220071c254765a5c7c43451833d289a8a51039fd36232587635fa2f21a8",
-  "git_head": "6ffd45d7ff0429cf23983615b03b9bca35a31a36",
+  "git_head": "3bde743fe5a6e06540cd5e0e79688e07488fd45f",
   "git_dirty": false,
   "metrics": [
     {
@@ -29,8 +29,8 @@
         "value": null
       },
       "efficiency.hvac_heating_cop": {
-        "bits": "0x405a3d9d0ea0b516",
-        "value": 104.96271100706176
+        "bits": "0x405a3d9d0ea0b519",
+        "value": 104.9627110070618
       },
       "efficiency.hvac_heating_runtime_fraction": {
         "bits": "0x3ff0000000000000",
@@ -50,12 +50,12 @@
           "value": 0.0
         },
         "hvac_heating_kwh": {
-          "bits": "0x408b863b1e48a885",
-          "value": 880.7788663555554
+          "bits": "0x408bb9159f50c640",
+          "value": 887.1355577764989
         },
         "infiltration_kwh": {
-          "bits": "0xc07cb83576228ced",
-          "value": -459.51305211540495
+          "bits": "0xc07cb661926f9071",
+          "value": -459.3988212926843
         },
         "interior_lwr_kwh": {
           "bits": "0x0000000000000000",
@@ -66,24 +66,24 @@
           "value": 124.9697950682076
         },
         "internal_mass_kwh": {
-          "bits": "0x4071f110971af411",
-          "value": 287.06655035523096
+          "bits": "0x4071395420f89ca8",
+          "value": 275.58303925622977
         },
         "opaque_conduction_kwh": {
-          "bits": "0xc072621bae9d5863",
-          "value": -294.1317583223628
+          "bits": "0xc0727a65fa125123",
+          "value": -295.64989668994
         },
         "ventilation_kwh": {
           "bits": "0x0000000000000000",
           "value": 0.0
         },
         "window_conduction_kwh": {
-          "bits": "0xc073a3f22e05c49f",
-          "value": -314.2466259217562
+          "bits": "0xc073a3021a435a74",
+          "value": -314.18801332769294
         },
         "window_solar_kwh": {
-          "bits": "0x40545ab088c5120c",
-          "value": 81.41702479596296
+          "bits": "0x40529184d8b52a88",
+          "value": 74.2737333077622
         }
       },
       "grid_interaction_metrics.peak_export_kw": {
@@ -91,8 +91,8 @@
         "value": 0.0
       },
       "grid_interaction_metrics.peak_import_kw": {
-        "bits": "0x40140849d04654a6",
-        "value": 5.008094076435702
+        "bits": "0x401408350abb414d",
+        "value": 5.00801483886637
       },
       "metrics_reliability": "Reliable",
       "nan_step_count": 0,
@@ -106,8 +106,8 @@
           "value": 0.0
         },
         "hvac_heating": {
-          "bits": "0x40573cce640d2801",
-          "value": 92.95009709629814
+          "bits": "0x405738a53b0f3d12",
+          "value": 92.88508488166943
         },
         "lighting": {
           "bits": "0x406a477186038c6c",
@@ -131,16 +131,16 @@
         }
       },
       "peak_power_kw.rolling.peak_15min_kw": {
-        "bits": "0x40140849d04654a6",
-        "value": 5.008094076435702
+        "bits": "0x401408350abb414d",
+        "value": 5.00801483886637
       },
       "peak_power_kw.rolling.peak_30min_kw": {
-        "bits": "0x40140849d04654a6",
-        "value": 5.008094076435702
+        "bits": "0x401408350abb414d",
+        "value": 5.00801483886637
       },
       "peak_power_kw.rolling.peak_60min_kw": {
-        "bits": "0x40140849d04654a6",
-        "value": 5.008094076435702
+        "bits": "0x401408350abb414d",
+        "value": 5.00801483886637
       },
       "renewable_energy_fraction": {
         "bits": null,
@@ -159,16 +159,16 @@
         "value": 168.0
       },
       "total_energy_kwh.gross_consumption_kwh": {
-        "bits": "0x40613d092a571929",
-        "value": 137.90736882220634
+        "bits": "0x40613ef948daee3e",
+        "value": 137.96793024787797
       },
       "total_energy_kwh.gross_pv_generation_kwh": {
         "bits": "0x0000000000000000",
         "value": 0.0
       },
       "total_energy_kwh.net_energy_kwh": {
-        "bits": "0x40613d092a571929",
-        "value": 137.90736882220634
+        "bits": "0x40613ef948daee3e",
+        "value": 137.96793024787797
       },
       "total_energy_kwh.per_end_use": {
         "ceiling_fan": {
@@ -180,8 +180,8 @@
           "value": 0.0
         },
         "hvac_heating": {
-          "bits": "0x4020c85f0dc9876e",
-          "value": 8.391350203371726
+          "bits": "0x4020e760f606d8a6",
+          "value": 8.45191162904332
         },
         "lighting": {
           "bits": "0x4021f1039d4086aa",
@@ -232,8 +232,8 @@
         "value": null
       },
       "efficiency.hvac_heating_cop": {
-        "bits": "0x3fff79728d83d920",
-        "value": 1.9671502616816454
+        "bits": "0x3fff8ec78018a637",
+        "value": 1.9723582271348172
       },
       "efficiency.hvac_heating_runtime_fraction": {
         "bits": "0x3fe0000000000000",
@@ -253,12 +253,12 @@
           "value": 0.0
         },
         "hvac_heating_kwh": {
-          "bits": "0x40518a49c5d3c36e",
-          "value": 70.16075273208637
+          "bits": "0x4051fbec1b54574e",
+          "value": 71.93628581272534
         },
         "infiltration_kwh": {
-          "bits": "0xc0361572f38ef573",
-          "value": -22.08378526916699
+          "bits": "0xc0360be5008f5dd1",
+          "value": -22.04646304607542
         },
         "interior_lwr_kwh": {
           "bits": "0x0000000000000000",
@@ -269,24 +269,24 @@
           "value": 119.01728087625025
         },
         "internal_mass_kwh": {
-          "bits": "0x403647ee12303d66",
-          "value": 22.280976425912193
+          "bits": "0x4035aff35c4d7f73",
+          "value": 21.68730713741338
         },
         "opaque_conduction_kwh": {
-          "bits": "0xc04dfafd1f040de4",
-          "value": -59.96084964464151
+          "bits": "0xc04e26914719be49",
+          "value": -60.30130852467534
         },
         "ventilation_kwh": {
-          "bits": "0xc00fea772a6bbc8f",
-          "value": -3.9894851030472362
+          "bits": "0xc00d0ec79e87416b",
+          "value": -3.6322166810061183
         },
         "window_conduction_kwh": {
-          "bits": "0xc043fee3d6ee038e",
-          "value": -39.99132811185619
+          "bits": "0xc043f79440322600",
+          "value": -39.93421175430922
         },
         "window_solar_kwh": {
-          "bits": "0x40453a629ce47181",
-          "value": 42.456134425682656
+          "bits": "0x4043e61710240841",
+          "value": 39.79757882842433
         }
       },
       "grid_interaction_metrics.peak_export_kw": {
@@ -294,8 +294,8 @@
         "value": 0.0
       },
       "grid_interaction_metrics.peak_import_kw": {
-        "bits": "0x4011e1c3157011f3",
-        "value": 4.470470747914521
+        "bits": "0x4011e613576fc985",
+        "value": 4.474683157155941
       },
       "metrics_reliability": "Reliable",
       "nan_step_count": 0,
@@ -309,8 +309,8 @@
           "value": 50.0
         },
         "hvac_heating": {
-          "bits": "0x40a38dc77615a450",
-          "value": 2502.889572788532
+          "bits": "0x40a39790e0f12f49",
+          "value": 2507.7829661722394
         },
         "lighting": {
           "bits": "0x408592cb0cf75e5a",
@@ -334,16 +334,16 @@
         }
       },
       "peak_power_kw.rolling.peak_15min_kw": {
-        "bits": "0x4011e1c3157011f3",
-        "value": 4.470470747914521
+        "bits": "0x4011e613576fc985",
+        "value": 4.474683157155941
       },
       "peak_power_kw.rolling.peak_30min_kw": {
-        "bits": "0x4011e1c3157011f3",
-        "value": 4.470470747914521
+        "bits": "0x4011e613576fc985",
+        "value": 4.474683157155941
       },
       "peak_power_kw.rolling.peak_60min_kw": {
-        "bits": "0x4011e1c3157011f3",
-        "value": 4.470470747914521
+        "bits": "0x4011e613576fc985",
+        "value": 4.474683157155941
       },
       "renewable_energy_fraction": {
         "bits": null,
@@ -362,16 +362,16 @@
         "value": 168.0
       },
       "total_energy_kwh.gross_consumption_kwh": {
-        "bits": "0x40683aff644b8086",
-        "value": 193.84367575403684
+        "bits": "0x406854cb4a6c18c7",
+        "value": 194.64981576073316
       },
       "total_energy_kwh.gross_pv_generation_kwh": {
         "bits": "0x0000000000000000",
         "value": 0.0
       },
       "total_energy_kwh.net_energy_kwh": {
-        "bits": "0x40683aff644b8086",
-        "value": 193.84367575403684
+        "bits": "0x406854cb4a6c18c7",
+        "value": 194.64981576073316
       },
       "total_energy_kwh.per_end_use": {
         "ceiling_fan": {
@@ -383,8 +383,8 @@
           "value": 7.5
         },
         "hvac_heating": {
-          "bits": "0x4041d545ad20b798",
-          "value": 35.666188851332834
+          "bits": "0x40423c71bfabf8f2",
+          "value": 36.47222133538334
         },
         "lighting": {
           "bits": "0x403c0a701bc68576",
@@ -403,8 +403,8 @@
           "value": 7.2915742147402876
         },
         "water_heating": {
-          "bits": "0x403b38597a7aa31a",
-          "value": 27.220115332546904
+          "bits": "0x403b38608668e239",
+          "value": 27.220222855192535
         }
       },
       "unmet_load_hours": {
@@ -448,20 +448,20 @@
       },
       "envelope_loads_kwh": {
         "duct_loss_kwh": {
-          "bits": "0x40261925cbc950f1",
-          "value": 11.049116485905389
+          "bits": "0x4026b5fb674c5716",
+          "value": 11.355433681553716
         },
         "hvac_cooling_kwh": {
           "bits": "0x0000000000000000",
           "value": 0.0
         },
         "hvac_heating_kwh": {
-          "bits": "0x404ccbf1e3b70500",
-          "value": 57.59331938206196
+          "bits": "0x404d9851aa2f3858",
+          "value": 59.18999221139592
         },
         "infiltration_kwh": {
-          "bits": "0xc04e7ef17fd922de",
-          "value": -60.99174497701982
+          "bits": "0xc04e6f28d70d7d54",
+          "value": -60.86843383940382
         },
         "interior_lwr_kwh": {
           "bits": "0x0000000000000000",
@@ -472,24 +472,24 @@
           "value": 249.4180646478568
         },
         "internal_mass_kwh": {
-          "bits": "0x403468f22d98c9e1",
-          "value": 20.409945344736006
+          "bits": "0x40342e9c332bdf71",
+          "value": 20.18207092114557
         },
         "opaque_conduction_kwh": {
-          "bits": "0xc02b0a1635786504",
-          "value": -13.51970069021855
+          "bits": "0xc02bb63d8d37cf33",
+          "value": -13.855938351690929
         },
         "ventilation_kwh": {
           "bits": "0x0000000000000000",
           "value": 0.0
         },
         "window_conduction_kwh": {
-          "bits": "0xc0460c23f6405831",
-          "value": -44.094847470682346
+          "bits": "0xc0460418f969024f",
+          "value": -44.03201215388673
         },
         "window_solar_kwh": {
-          "bits": "0x4042346b2a6245d5",
-          "value": 36.409520433411366
+          "bits": "0x404100604d1b5410",
+          "value": 34.00293887934106
         }
       },
       "grid_interaction_metrics.peak_export_kw": {
@@ -508,8 +508,8 @@
           "value": 50.0
         },
         "hvac_heating": {
-          "bits": "0x4067a64e460eb836",
-          "value": 189.19705489039342
+          "bits": "0x4067b4d77a3dd4a0",
+          "value": 189.6513034064892
         },
         "lighting": {
           "bits": "0x407af1db902503ce",
@@ -549,8 +549,8 @@
         "value": 3.781879645593975
       },
       "renewable_energy_fraction": {
-        "bits": "0x3fd1265f1d26f15f",
-        "value": 0.2679670128525426
+        "bits": "0x3fd1255082f4a78a",
+        "value": 0.2679024962295605
       },
       "rows_with_partial_setpoint_data_fraction": {
         "bits": "0x0000000000000000",
@@ -565,16 +565,16 @@
         "value": 168.0
       },
       "total_energy_kwh.gross_consumption_kwh": {
-        "bits": "0x406dc0e9b798881a",
-        "value": 238.02852992812478
+        "bits": "0x406dc2bf4d3f60e6",
+        "value": 238.08585226420035
       },
       "total_energy_kwh.gross_pv_generation_kwh": {
         "bits": "0x404fe4535dc7df9b",
         "value": 63.783794138521635
       },
       "total_energy_kwh.net_energy_kwh": {
-        "bits": "0x4065c7d4e0269033",
-        "value": 174.24473578960314
+        "bits": "0x4065c9aa75cd6900",
+        "value": 174.30205812567874
       },
       "total_energy_kwh.per_end_use": {
         "hvac_cooling": {
@@ -582,8 +582,8 @@
           "value": 5.65
         },
         "hvac_heating": {
-          "bits": "0x40008a93a5898763",
-          "value": 2.0676644260974384
+          "bits": "0x4000fff90f3fbafa",
+          "value": 2.1249867621730774
         },
         "lighting": {
           "bits": "0x40345f20406c24d4",
@@ -802,26 +802,26 @@
         },
         {
           "name": "Total Electric Power (kW)",
-          "digest": "d662330a93d6e4b2e026e6d06b267f4dca82e3bce397c97542237b2b306a9b1c",
+          "digest": "96d8eaa07cfbb7900727633e38f09fb7dab8c51e1e1adf3b4f9c6e2aac2ce4f8",
           "blocks": [
-            "bea5181decd633ef6b1e9d0c7e4c51141cfc15e432d6aaf4eef1410ca755eccb",
-            "57bcedc8f0b37edab7395dee430b23d1126affae3e40d2c924188fd77ef518f2"
+            "aef65d1aeab8a56cc6f73ef9bfbbfc02171cb8f850f2c3762e33a02b030bd785",
+            "5426b4d75a24e03abb7941474f93ab162391972e58c04fd548d009372ad63796"
           ]
         },
         {
           "name": "Total Gas Power (therms/hour)",
-          "digest": "ffa8a16b74154a8ffac07c4eea1a5270b4998c1b87353d66b1297c4887dd3423",
+          "digest": "4e8115eb81ee7030d38ef44b132e542fe76f031628766489876d51ff53ba9391",
           "blocks": [
-            "c1f6ff0e75b693e33870abd2dc950d77f2829cab5ec1c40726ae697c27ed1bda",
-            "ac25679765897e17d69be2bdb9aa68c950c7de14bf16efdd55d026545d132a80"
+            "23ca7956c734e77ed2363aae173cc4c6e9ac736cf83dd2195b4271d99a4332d7",
+            "4fe018f2b53c279b8c29dbdd287cc02bc129a12cc020164444beeb4b29b97c4e"
           ]
         },
         {
           "name": "Total Reactive Power (kVAR)",
-          "digest": "2b18b3c830b46484c18a04d7582e338047f485ed7c4584eafe97cd10b12eab1f",
+          "digest": "f19d7ab69cc5b78f8faa6ad93db3124b074e777f03d77e257596e14d25cf8650",
           "blocks": [
-            "157b474ed3ed41d9e82e9fb40548b922a27480e68fd489f2288f3e6085dd7553",
-            "3bd8de28e7af8ad348583863784900055dcbbf09c17870d655292f3e6125a7dd"
+            "1cbe6844f3fe7467b4a35d8a879596ca208718eb1d96dda8ed933f80524cdcc0",
+            "2d019afa40ffb8134d68ae49b02d1d0f9b96e9dbf8f5a2f5a9fb2b41a8682c6d"
           ]
         },
         {
@@ -834,26 +834,26 @@
         },
         {
           "name": "Temperature - Indoor (C)",
-          "digest": "b37e1cc7fc6ec4762786753c2a7d84d02230ba5de9fb5b4ff992c030af87a37c",
+          "digest": "c3bcc4ab93c47dbe2931d36c17afb83ef35e030edb8173fd14b78070867a1b45",
           "blocks": [
-            "61f45e3b54246534048aa966ae0b416d64274286a5cf5fdfbc749f661b8bc326",
-            "8a3b6d3eb851083687759da0448a0b16ab394ce7c247665ef503936e9f7a077c"
+            "785f47e0588bd288caa3030052b8f75bed5d1cce83d9f656b7fe49aba1e663b6",
+            "1c34ca0d09373fc998f7f1f7023143f616424a8ebb6d40e892ac63fc5a41d356"
           ]
         },
         {
           "name": "Gas Boiler Electric Power (kW)",
-          "digest": "450a4098af9516835d896a3ba42a89d0453d34adae9c16c5e0022c0bdfdd4594",
+          "digest": "34d77ffbf07505dbc7ff1a9816de46c0d6b8285dfc25454dc60592095c96a493",
           "blocks": [
-            "9f7bbc0681332c5c4dac1722d13559d868519b163101625d57db92ae1034474c",
-            "a526edf6f322c824d5b1c9d6b7d86c5b2df1b3115b70cec8c3466b75aab38965"
+            "262b380544602230862868a27c8166edc3f66df066667d1f0a185beb90fe7853",
+            "95a62b1548bffce4241033641f58129a49ea84afdd19179e2e0abec1dd6f774d"
           ]
         },
         {
           "name": "Gas Boiler Gas Power (therms/hour)",
-          "digest": "ae591a24be9843988c9a9d289163b92f8440a275a247fd16bfa61d9e0e09f04d",
+          "digest": "ce1ed0586d47020e8785ee823eed10224891eae138a526d6efc8a347e9c02128",
           "blocks": [
-            "119b3017af4db871543fcf6abbf7150a66a981a96a4e57e707190bb7b99c3ab4",
-            "40896ced444518861a809ec36d6ee61b79258d74ed031e448ff0302fb632dd49"
+            "eb13c791ce71826d13ca23446a710adb99bd873b8e6d5a64fe0c1355cc1cb143",
+            "60cf36fb9485c27ebbe120aa32f844d3551e90119d21943c5e83b5d89f4f05bf"
           ]
         },
         {
@@ -874,10 +874,10 @@
         },
         {
           "name": "Gas Water Heater Gas Power (therms/hour)",
-          "digest": "77160c3e2a53f201162422f15a45ce1b7c8ff7b2ecccce421a8c30ac1e5b7617",
+          "digest": "0c59ef03146621019abee8f6137238259301e4912318f4ef6f48dc1074939b02",
           "blocks": [
-            "5f3dfbcb13a3dea94ef868592ed0f91390ad741d8b95e39ad17e35b90c5fff53",
-            "897a6b60cca6dafb8f544ebf79673ac7c9f07d866a0491e6f5859a3dca4dd2a4"
+            "c8356802566ceb2abe6cf71563a8811b5edb573ac529a913112c3bbe695beee5",
+            "2d47a14209dc69910f0a46b46c12c1581f6d9a86e6d6fef915345d640990756c"
           ]
         },
         {
@@ -954,10 +954,10 @@
         },
         {
           "name": "HVAC Heating End Use Electric Power (kW)",
-          "digest": "275baad3506a1cc799f3058f36a9602e80f9623ee639c60b8337a6464cca51e3",
+          "digest": "b4db7b72e19515305088c67ad75ff40abef203563034bfc7e131f77db4230075",
           "blocks": [
-            "d347aa0b46963435ea49512cd6e502eb224c1c5841b7409db5fd4df56ef96617",
-            "af23bcab1070fb3937a2dc2fa5530b6c285d76e0c4c6ffc31ba93e2e32b47a02"
+            "2a9edac40d0c2374a01616bc0189359ac4a0802f559193a98516489b8145597c",
+            "5210f2096100917e7e231f397accb7c84d97a13fd9543810bdfee592443008e0"
           ]
         },
         {
@@ -970,10 +970,10 @@
         },
         {
           "name": "Water Heating End Use Electric Power (kW)",
-          "digest": "98e4f7bbda5c63ef8a4ca23666fb8756b706981a9c5555bef13a8ffc8da56b0a",
+          "digest": "0dd2d3fd3832bb7dbf7ec5dab36e64520f623c69787ef4b82f75be7a36dc0bc2",
           "blocks": [
             "85414d98269f15fe4d8a5cae024831853ca307dc25d6eda23837c714633ec765",
-            "8f07e7c95ccfdda8ea4dbb4d9df1fb9a512f684b05257160c9d1896091d33768"
+            "ae1d5d1b9f55c3bf2107199ce9ba114d970478fed203e709da3914bf00e8f5bd"
           ]
         },
         {
@@ -1018,10 +1018,10 @@
         },
         {
           "name": "Unmet HVAC Load (C)",
-          "digest": "166b8fe32121ce22fedf05470ce9005c735d38b8acfdc2615720103c40be4ce2",
+          "digest": "cdf6e09397c4e44fae391f3ffb7adbc7a07a2d0dba1f168460363d58291258fd",
           "blocks": [
             "763d04c917dc9f2a90c82e705c1b24f8d940704f276a568012c3df1e1d088286",
-            "69eb356965acb9de7b7c5f9c5412b827d9be130833a48796794d2f39d033f2e6"
+            "e0100d77177035f9954bc47b7c463bbc3c20c93debba4ac54dfc70eb1c29713b"
           ]
         },
         {
@@ -1034,10 +1034,10 @@
         },
         {
           "name": "ASHP Heater Electric Power (kW)",
-          "digest": "a0413b86eddaed492f71bafc5c36cb73fcd0a2645ab7b73df25346eb20563667",
+          "digest": "337e9871524b653c178a031ef09f02dda1b440d445a19c461aed307ac118af74",
           "blocks": [
-            "87aa04b3f7cf04fce278959909d960b87bebdd52aac7cf3fa38ee2ad6125e396",
-            "1c4933ac88394dd8c67c3742afccbb4b5b8e3e3a0cfd47e0dce1c22761eb6ea0"
+            "f7a76c89423504311853f939973b930143f739aee23288cba60c9c418b773b04",
+            "fa04e68d713f85002e4c9999c3a41a847d14e226c6e10edac51e56821c84abd8"
           ]
         },
         {
@@ -1050,10 +1050,10 @@
         },
         {
           "name": "Electric Resistance Water Heater Electric Power (kW)",
-          "digest": "98e4f7bbda5c63ef8a4ca23666fb8756b706981a9c5555bef13a8ffc8da56b0a",
+          "digest": "0dd2d3fd3832bb7dbf7ec5dab36e64520f623c69787ef4b82f75be7a36dc0bc2",
           "blocks": [
             "85414d98269f15fe4d8a5cae024831853ca307dc25d6eda23837c714633ec765",
-            "8f07e7c95ccfdda8ea4dbb4d9df1fb9a512f684b05257160c9d1896091d33768"
+            "ae1d5d1b9f55c3bf2107199ce9ba114d970478fed203e709da3914bf00e8f5bd"
           ]
         },
         {
@@ -1649,16 +1649,16 @@
         },
         {
           "name": "total_energy_kwh",
-          "digest": "b2b5d33deb5c78a1c0ff00bf53f37f9619dcb9d895cd7f19faf556673e3ee4e5",
+          "digest": "aae2548fed0b42ae926f56aa28e0511adcafa143ad6fac6637c987ebc4a9053d",
           "blocks": [
-            "b2b5d33deb5c78a1c0ff00bf53f37f9619dcb9d895cd7f19faf556673e3ee4e5"
+            "aae2548fed0b42ae926f56aa28e0511adcafa143ad6fac6637c987ebc4a9053d"
           ]
         },
         {
           "name": "peak_power_kw",
-          "digest": "bf3beeca4e791952b80fe934592d5af124f95e09c79d19df450ca22307e56b84",
+          "digest": "8bde3857b3d86da8c5d5c716836ad9947064879b4956b53aac9dee800913fa83",
           "blocks": [
-            "bf3beeca4e791952b80fe934592d5af124f95e09c79d19df450ca22307e56b84"
+            "8bde3857b3d86da8c5d5c716836ad9947064879b4956b53aac9dee800913fa83"
           ]
         },
         {
