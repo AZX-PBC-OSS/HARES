@@ -2724,6 +2724,45 @@ mod tests {
         );
     }
 
+    /// The production zero-location parse path resolves the same opaque sky
+    /// cover and sky temperature as a direct parse with real site coordinates:
+    /// the diffuse-fraction estimate is location-independent, so the shared
+    /// parsed series is identical whatever site the caller later resolves.
+    #[test]
+    fn parsed_weather_zero_location_matches_explicit_coordinates() {
+        let path = repo_root().join("tests/fixtures/resstock/2025.1/weather/G0600770_2018.csv");
+        let content = std::fs::read_to_string(&path).expect("the fixture reads");
+        let handle =
+            ParsedWeather::parse(&WeatherInput::Path(path)).expect("the production path parses");
+        let direct =
+            crate::resstock_csv::parse_resstock_csv_str(&content, 1609.0, 39.7, -105.0, -7.0)
+                .expect("the direct parse succeeds");
+
+        let handle = handle.series();
+        assert_eq!(handle.opaque_sky_cover.len(), direct.opaque_sky_cover.len());
+        for (i, (from_handle, from_direct)) in handle
+            .opaque_sky_cover
+            .iter()
+            .zip(&direct.opaque_sky_cover)
+            .enumerate()
+        {
+            assert_eq!(
+                from_handle.to_bits(),
+                from_direct.to_bits(),
+                "row {i}: the cover estimate does not depend on the site coordinates"
+            );
+        }
+        for (i, (from_handle, from_direct)) in
+            handle.sky_temp_c.iter().zip(&direct.sky_temp_c).enumerate()
+        {
+            assert_eq!(
+                from_handle.to_bits(),
+                from_direct.to_bits(),
+                "row {i}: the sky temperature does not depend on the site coordinates"
+            );
+        }
+    }
+
     /// A generated schedule regenerates over a new span in memory: the
     /// schedule covers the new span, every other handle (and the records,
     /// the effective climate zone and the warnings) is the same
