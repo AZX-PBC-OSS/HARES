@@ -20,11 +20,24 @@ use super::config::{NaturalVentilationConfig, NaturalVentilationPolicy, ThermalS
 /// adjustment and cap.
 pub(crate) struct NaturalVentilationStep {
     /// The AFN solve's summary (observe-gated: only the diagnostic telemetry
-    /// reads it).
+    /// reads it). `None` when the effective fraction is zero and the pressure
+    /// solve short-circuits.
     #[cfg(feature = "observe")]
-    pub summary: NaturalVentilationSummary,
+    pub summary: Option<NaturalVentilationSummary>,
     /// The effective flow after the adjustment factor and `max_ach` cap.
     pub effective_flow_m3_s: f64,
+    /// The requested opening fraction before the HVAC interlock: the base
+    /// fraction scaled by the schedule and the outdoor cutoffs. Observe-only.
+    #[cfg(feature = "observe")]
+    pub requested_open_fraction: f64,
+    /// The opening fraction actually fed to the AFN after the HVAC interlock.
+    /// Observe-only.
+    #[cfg(feature = "observe")]
+    pub effective_open_fraction: f64,
+    /// Whether the HVAC interlock forced the windows closed on a step whose
+    /// requested fraction was positive. Observe-only.
+    #[cfg(feature = "observe")]
+    pub hvac_interlocked: bool,
 }
 
 /// Resolve the effective opening fraction for one step, before the HVAC
@@ -91,8 +104,9 @@ fn outdoor_cutoffs_allow(
 ///
 /// Validates the runtime inputs first (a corrupt input fails closed even when
 /// the policy would close the windows), applies the HVAC interlock, and
-/// returns `None` when the effective fraction is zero (no AFN iterations).
-/// The returned flow is the AFN inflow after the `AutomaticComfort`
+/// short-circuits with a zero-flow step when the effective fraction is zero
+/// (no AFN iterations). The returned flow is the AFN inflow after the
+/// `AutomaticComfort`
 /// adjustment factor and the `max_ach` cap.
 ///
 /// # Errors
@@ -106,16 +120,26 @@ pub(crate) fn solve_step(
     conditions: &AirflowConditions,
     zone_volume_m3: f64,
     close_windows: bool,
-) -> Result<Option<NaturalVentilationStep>, HaresError> {
+) -> Result<NaturalVentilationStep, HaresError> {
     validate_step_inputs(conditions, config.open_fraction)?;
-    let mut open_fraction = requested_open_fraction(config, env, conditions)?;
-    if close_windows {
-        open_fraction = 0.0;
+    let requested = requested_open_fraction(config, env, conditions)?;
+    let effective = if close_windows { 0.0 } else { requested };
+    #[cfg(feature = "observe")]
+    let hvac_interlocked = close_windows && requested > 0.0;
+    if effective == 0.0 {
+        return Ok(NaturalVentilationStep {
+            #[cfg(feature = "observe")]
+            summary: None,
+            effective_flow_m3_s: 0.0,
+            #[cfg(feature = "observe")]
+            requested_open_fraction: requested,
+            #[cfg(feature = "observe")]
+            effective_open_fraction: 0.0,
+            #[cfg(feature = "observe")]
+            hvac_interlocked,
+        });
     }
-    if open_fraction == 0.0 {
-        return Ok(None);
-    }
-    let summary = model.solve_step(conditions, open_fraction)?;
+    let summary = model.solve_step(conditions, effective)?;
     let effective_flow_m3_s = match &config.policy {
         NaturalVentilationPolicy::AutomaticComfort {
             t_base_c,
@@ -135,11 +159,17 @@ pub(crate) fn solve_step(
         }
         NaturalVentilationPolicy::NoVent => 0.0,
     };
-    Ok(Some(NaturalVentilationStep {
+    Ok(NaturalVentilationStep {
         #[cfg(feature = "observe")]
-        summary,
+        summary: Some(summary),
         effective_flow_m3_s,
-    }))
+        #[cfg(feature = "observe")]
+        requested_open_fraction: requested,
+        #[cfg(feature = "observe")]
+        effective_open_fraction: effective,
+        #[cfg(feature = "observe")]
+        hvac_interlocked,
+    })
 }
 
 /// The stateless natural-ventilation schedule's value for this step, or

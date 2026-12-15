@@ -2228,12 +2228,33 @@ impl ThermalSolver {
             })
             .unwrap_or(false);
 
-        // The natural-ventilation interlock: the caller's predictive decision,
-        // carried through to the airflow solve. The legacy `prepare_inputs` /
-        // `integrate` entry points pass the default control (no closure), so a
-        // caller that does not opt in keeps the pre-interlock behaviour. The
-        // actual-port fail-safe close is added by the dwelling pipeline.
-        let close_windows = control.close_windows_for_hvac;
+        // A standalone dehumidifier is indoor space-conditioning equipment
+        // (it conditions the zone air) but is not an ASHRAE 152 duct fan, so
+        // it closes the windows without activating duct leakage.
+        let dehumidification_w = ports
+            .thermal
+            .iter()
+            .find(|t| t.zone == indoor_zone)
+            .map(|a| a.sensible_for_category(ThermalCategory::HvacDehumidification))
+            .unwrap_or(0.0);
+        let dehumidifier_active =
+            dehumidification_w.abs() > 1.0 && control.actual_dehumidifier_active.unwrap_or(true);
+        let actual_space_cond_active = hvac_active || dehumidifier_active;
+
+        // The natural-ventilation interlock: the caller's predictive decision
+        // plus the actual-port fail-safe. The prepare build runs before any
+        // equipment steps (the ports are zeroed at the prior step's end), so
+        // the fail-safe is a no-op there and the pipeline's predictive bit
+        // alone closes the windows for the ideal-capacity solve. The
+        // integrate build runs after the equipment steps, so a fan that
+        // actually delivered closes the windows even when the predictive bit
+        // missed it. The legacy `prepare_inputs` / `integrate` entry points
+        // pass the default control (no predictive closure and no dwelling
+        // equipment scope); their actual-port fail-safe still applies.
+        let close_windows = control.close_windows_for_hvac
+            || (self.natural_ventilation_closes_on_hvac() && actual_space_cond_active);
+        #[cfg(feature = "observe")]
+        let hvac_delivery_call = control.hvac_delivery_call || actual_space_cond_active;
 
         // The airflow solve, or its cached result when every runtime-mutable
         // input is bitwise unchanged. `rho` is the validated air density the solve
@@ -2443,6 +2464,20 @@ impl ThermalSolver {
             natural_ventilation_iterations: indoor_inf
                 .map(|c| c.natural_ventilation_iterations)
                 .unwrap_or(0.0),
+            #[cfg(feature = "observe")]
+            natural_ventilation_scheduled_open_fraction: indoor_inf
+                .map(|c| c.nv_requested_open_fraction)
+                .unwrap_or(0.0),
+            #[cfg(feature = "observe")]
+            natural_ventilation_open_fraction_eff: indoor_inf
+                .map(|c| c.nv_effective_open_fraction)
+                .unwrap_or(0.0),
+            #[cfg(feature = "observe")]
+            natural_ventilation_hvac_interlocked: indoor_inf
+                .map(|c| c.nv_hvac_interlocked)
+                .unwrap_or(false),
+            #[cfg(feature = "observe")]
+            natural_ventilation_hvac_delivery_call: hvac_delivery_call,
             #[cfg(feature = "observe")]
             skin_iteration_cap_exits: self.skin_iteration_cap_exits,
             #[cfg(feature = "observe")]
@@ -2694,8 +2729,8 @@ impl ThermalSolver {
     ///
     /// The dwelling pipeline supplies the predictive HVAC interlock bit here
     /// (see [`AirflowControl`]); the legacy [`Self::prepare_inputs`] delegates
-    /// with the default control, so a caller that does not opt in keeps the
-    /// pre-interlock behaviour bit for bit.
+    /// with no predictive closure or dwelling equipment scope. The actual-port
+    /// fail-safe still applies on that path.
     ///
     /// # Errors
     ///
@@ -11322,6 +11357,8 @@ mod tests {
                 &env,
                 AirflowControl {
                     close_windows_for_hvac: true,
+                    hvac_delivery_call: true,
+                    actual_dehumidifier_active: None,
                 },
             )
             .unwrap();
@@ -11334,6 +11371,8 @@ mod tests {
                 &mut out,
                 AirflowControl {
                     close_windows_for_hvac: true,
+                    hvac_delivery_call: true,
+                    actual_dehumidifier_active: None,
                 },
             )
             .unwrap();
@@ -12360,6 +12399,73 @@ mod tests {
             solver.airflow_computations,
             base + 2,
             "rewriting the same flow value must hit"
+        );
+    }
+
+    /// The airflow cache misses when the HVAC interlock flips the window state
+    /// and hits on an unchanged prepare-to-integrate step, so a closure flip
+    /// never serves the open-window airflow and an unchanged step never
+    /// re-solves.
+    #[test]
+    fn airflow_cache_misses_on_hvac_interlock_flip() {
+        let env = env_cache_env();
+        let mut natural_ventilation = NaturalVentilationConfig::from_window_area(12.0);
+        natural_ventilation.policy = NaturalVentilationPolicy::ForcedOpen {
+            max_outdoor_humidity_ratio: None,
+            min_outdoor_temp_c: None,
+            max_outdoor_temp_c: None,
+        };
+        let mut solver =
+            env_cache_solver_with_boundary_diagnostics(&env, Vec::new(), Some(natural_ventilation));
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        let mut out = DomainUpdate::empty(hares_types::THERMAL);
+        let open = AirflowControl::default();
+        let closed = AirflowControl {
+            close_windows_for_hvac: true,
+            hvac_delivery_call: true,
+            actual_dehumidifier_active: None,
+        };
+
+        solver
+            .prepare_inputs_with_control(&ports, &env, open)
+            .unwrap();
+        let open_flow = solver.last_prepared_natural_vent_flow_m3_s();
+        solver
+            .integrate_with_control(&ports, &env, &mut out, open)
+            .unwrap();
+        let base = solver.airflow_computations;
+        assert!(open_flow > 0.0, "the open-window solve produced flow");
+        assert_eq!(base, 1, "the first step computes the airflow once");
+
+        solver
+            .prepare_inputs_with_control(&ports, &env, open)
+            .unwrap();
+        assert_eq!(
+            solver.airflow_computations, base,
+            "an unchanged open control hits the cache"
+        );
+
+        solver
+            .prepare_inputs_with_control(&ports, &env, closed)
+            .unwrap();
+        let closed_flow = solver.last_prepared_natural_vent_flow_m3_s();
+        assert_eq!(
+            solver.airflow_computations,
+            base + 1,
+            "the interlock flip must miss the airflow cache"
+        );
+        assert_eq!(closed_flow, 0.0, "closed windows produce no AFN flow");
+
+        solver
+            .integrate_with_control(&ports, &env, &mut out, closed)
+            .unwrap();
+        assert_eq!(
+            solver.airflow_computations,
+            base + 1,
+            "the closed step's integrate build hits the prepare's airflow"
         );
     }
 

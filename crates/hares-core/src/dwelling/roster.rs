@@ -25,9 +25,9 @@ use hares_output::{
 };
 use hares_tariff::{ElectricTariff, TariffEvaluator};
 use hares_types::{
-    AmbientLocation, BusId, CoreOutput, CustomAccumulator, EndUse, EquipmentId, FluidType,
-    HaresError, HumidityAccumulator, LoopId, PortDeclaration, PortSlots, TelemetrySlotCache,
-    ThermalAccumulator, Warning, ZoneId, telemetry_keys as tk,
+    AmbientLocation, BusId, CoreOutput, CustomAccumulator, EndUse, EquipmentId, ExecutionStage,
+    FluidType, HaresError, HumidityAccumulator, LoopId, PortDeclaration, PortSlots,
+    TelemetrySlotCache, ThermalAccumulator, Warning, ZoneId, telemetry_keys as tk,
 };
 
 use crate::Actor;
@@ -115,6 +115,12 @@ pub(super) fn build_invariant_read_caches(
 pub(super) struct RosterCaches {
     /// Equipment indices in stage-rank order.
     pub(super) equipment_execution_order: Vec<usize>,
+    /// Per equipment (index-aligned with `equipment`), whether the unit is an
+    /// indoor space-conditioning HVAC unit serving the conditioned zone. Built
+    /// once per roster from the descriptors; read by the step pipeline's
+    /// natural-ventilation interlock, which must never close windows for a
+    /// water heater or a ventilation-only fan.
+    pub(super) is_indoor_hvac: Vec<bool>,
     /// Equipment ids in equipment-vector order: the start-of-step
     /// `equipment_core` presence check and the per-step snapshot's
     /// positional id lookup both read it.
@@ -173,6 +179,7 @@ impl Default for RosterCaches {
     fn default() -> Self {
         Self {
             equipment_execution_order: Vec::new(),
+            is_indoor_hvac: Vec::new(),
             equipment_ids: Vec::new(),
             zone_temp_scratch: Vec::new(),
             row_plan: RowPlan::default(),
@@ -248,6 +255,10 @@ struct RosterPlan {
     ambient_locations: Vec<AmbientLocation>,
     pre_step: Option<PreStepRosterCaches>,
     equipment_execution_order: Vec<usize>,
+    /// Per equipment (index-aligned with the prospective `equipment` slice),
+    /// whether the unit is an indoor space-conditioning HVAC unit serving the
+    /// conditioned zone.
+    is_indoor_hvac: Vec<bool>,
     equipment_ids: Vec<EquipmentId>,
     /// The current core output of each equipment the environment snapshot
     /// has no entry for yet (equipment joining the dwelling).
@@ -1680,6 +1691,15 @@ impl Dwelling {
             ambient_locations,
             pre_step,
             equipment_execution_order: compute_equipment_execution_order(equipment),
+            is_indoor_hvac: equipment
+                .iter()
+                .map(|eq| {
+                    let desc = eq.descriptor();
+                    desc.stage == ExecutionStage::Thermal
+                        && desc.end_use.is_hvac()
+                        && desc.zone == Some(self.thermal_solver.config().indoor_zone_id)
+                })
+                .collect(),
             equipment_ids: equipment.iter().map(|eq| eq.descriptor().id).collect(),
             joining_core_outputs,
             zones,
@@ -2021,6 +2041,7 @@ impl Dwelling {
             self.actor_timings = ActorTimings::new(self.actors.iter().map(|a| Arc::from(a.name())));
         }
         self.roster.equipment_execution_order = plan.equipment_execution_order;
+        self.roster.is_indoor_hvac = plan.is_indoor_hvac;
         // Each surviving equipment carries its failure streak across the
         // change (an entering one has failed no step yet), and the
         // latest-step failure flags clear.

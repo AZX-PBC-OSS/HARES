@@ -556,15 +556,16 @@ pub trait Equipment: Send + Sync {
         None
     }
 
-    /// Pure, non-committing Step 1c preview of this HVAC unit's direct
-    /// space-conditioning call.
+    /// Pure preview of this HVAC unit's direct space-conditioning call under
+    /// the step's prepared or committed control state.
     ///
     /// Returns `true` iff the unit currently has a direct call (thermostat
-    /// call, humidistat call, or forced-On override) under the schedule and
-    /// mode state prepared for this step, evaluating the same eligibility
-    /// gates the committing Step 2a [`Self::update_control`] applies without
-    /// mutating any FSM, deadband, lockout, economizer, or humidistat state.
-    /// A non-HVAC unit returns `false`.
+    /// call, humidistat call, or forced-On override), evaluating the same
+    /// eligibility gates the committing Step 2a [`Self::update_control`]
+    /// applies without mutating any FSM, deadband, lockout, economizer, or
+    /// humidistat state. Step 1c reads the prepared state; the interlock's
+    /// post-commit reconciliation reads the committed state. A non-HVAC unit
+    /// returns `false`.
     fn preview_hvac_call(&self, _env: &EnvironmentState) -> bool {
         false
     }

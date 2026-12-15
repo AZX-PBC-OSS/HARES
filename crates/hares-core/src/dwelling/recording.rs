@@ -152,6 +152,36 @@ fn envelope_column_terms() -> Vec<EnvelopeTerm> {
             (|g: &EnvelopeComponentGains| g.natural_ventilation_iterations)
                 as fn(&EnvelopeComponentGains) -> f64,
         ),
+        (
+            "Natural Ventilation Scheduled Open Fraction",
+            (|g: &EnvelopeComponentGains| g.natural_ventilation_scheduled_open_fraction)
+                as fn(&EnvelopeComponentGains) -> f64,
+        ),
+        (
+            "Natural Ventilation Effective Open Fraction",
+            (|g: &EnvelopeComponentGains| g.natural_ventilation_open_fraction_eff)
+                as fn(&EnvelopeComponentGains) -> f64,
+        ),
+        (
+            "Natural Ventilation HVAC Interlocked (bool)",
+            (|g: &EnvelopeComponentGains| {
+                if g.natural_ventilation_hvac_interlocked {
+                    1.0
+                } else {
+                    0.0
+                }
+            }) as fn(&EnvelopeComponentGains) -> f64,
+        ),
+        (
+            "Natural Ventilation HVAC Delivery Call (bool)",
+            (|g: &EnvelopeComponentGains| {
+                if g.natural_ventilation_hvac_delivery_call {
+                    1.0
+                } else {
+                    0.0
+                }
+            }) as fn(&EnvelopeComponentGains) -> f64,
+        ),
     ]);
     terms
 }

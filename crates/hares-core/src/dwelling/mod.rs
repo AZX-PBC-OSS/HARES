@@ -1778,6 +1778,20 @@ pub struct Dwelling {
     /// Solver feedback actor: bridges thermal solver to IdealHvac equipment.
     /// Stored separately (not in actors Vec) so dwelling can call collect_and_solve().
     solver_feedback_actor: SolverFeedbackActor,
+    /// The step's resolved natural-ventilation HVAC interlock bit: whether
+    /// operable windows close for indoor space-conditioning this step. Set by
+    /// the scheduled-actor leg (Step 1c/1d/1e) and the conditional Step 2c
+    /// reconciliation, read by the Step 4 envelope integration so the
+    /// airflow solve and the delivered capacity share one window state.
+    step_close_windows_for_hvac: bool,
+    /// The step's HVAC-delivery-call determination (any indoor HVAC unit
+    /// called or will deliver). Feeds the observe-gated natural-ventilation
+    /// telemetry only.
+    step_hvac_delivery_call: bool,
+    /// Per-step scratch: the Step 1c indoor-HVAC call and ideal-target
+    /// snapshot, compared against the Step 2a committed state to trigger the
+    /// Step 2c reconciliation. Reused across steps; never checkpointed.
+    hvac_interlock_snapshot: Vec<step_pipeline::HvacInterlockSnapshot>,
     /// Previous-step zone temperatures for ActorInterest::ZoneTemperatureDelta.
     /// Empty on the very first step (all interests trigger).
     prev_zone_temps: HashMap<ZoneId, f64>,
@@ -3501,6 +3515,9 @@ fn assemble_from_blueprint_with_seed(
         next_ev_driver_stream: 0,
         actor_dispatch_buf: Vec::with_capacity(ACTOR_DISPATCH_BOUND),
         solver_feedback_actor,
+        step_close_windows_for_hvac: false,
+        step_hvac_delivery_call: false,
+        hvac_interlock_snapshot: Vec::new(),
         prev_zone_temps: HashMap::new(),
         prior_zone_temps: HashMap::new(),
         prev_price_signal: PriceSignal::default(),
@@ -5495,6 +5512,23 @@ impl Dwelling {
         )
     }
 
+    /// Observed counterpart of the final solver-derived reconciliation pass.
+    #[cfg(feature = "observe")]
+    fn dispatch_ideal_reconciliation_pass_observed_into(
+        &mut self,
+        signals: &mut Vec<DispatchedSignal>,
+    ) -> Result<()> {
+        let mut gate = self.rejection_gate();
+        self.control_dispatcher
+            .dispatch_ideal_reconciliation_into_observed_into(
+                &mut self.equipment,
+                &mut self.warnings,
+                &mut gate,
+                signals,
+            );
+        self.end_dispatch_pass(gate)
+    }
+
     /// Ends one dispatch pass: the pass's count lands on the run total,
     /// and a crossing the pass recorded becomes the latched violation that
     /// ends the run naming the rejection's source.
@@ -5516,6 +5550,19 @@ impl Dwelling {
         let mut gate = self.rejection_gate();
         self.control_dispatcher
             .dispatch_into(&mut self.equipment, &mut self.warnings, &mut gate);
+        self.end_dispatch_pass(gate)
+    }
+
+    /// Apply the final ideal-capacity replacements computed from the step's
+    /// committed controls. This is not a new actor decision: the controls
+    /// that already won priority are inputs to these replacements.
+    fn dispatch_ideal_reconciliation_pass(&mut self) -> Result<()> {
+        let mut gate = self.rejection_gate();
+        self.control_dispatcher.dispatch_ideal_reconciliation_into(
+            &mut self.equipment,
+            &mut self.warnings,
+            &mut gate,
+        );
         self.end_dispatch_pass(gate)
     }
 

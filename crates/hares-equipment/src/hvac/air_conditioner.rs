@@ -3314,6 +3314,10 @@ impl CoolingCore {
             || env.weather.outdoor_temp_c < self.min_oat_cooling_c
             || self.hvac.config.space_fraction <= 0.0
             || self.hvac.control.max_capacity_fraction <= 0.0
+            || self.ctrl_duty_cycle <= 0.0
+            || self.ctrl_load_fraction <= 0.0
+            || self.dr_duty_cycle <= 0.0
+            || self.ctrl_power_limit_w <= 0.0
         {
             return false;
         }
@@ -3332,8 +3336,11 @@ impl CoolingCore {
         // A coil whose curve clamps to zero at the current conditions cannot
         // deliver any cooling, so the preview reports no call even when the
         // thermostat has crossed its turn-on edge.
-        self.preview_thermostat_mode == Some(ThermostatMode::Cooling)
-            && self.coil_delivers_cooling(env)
+        // Preparation supplies the transient mode preview; a successful
+        // commit replaces it with `step_cooling_call`.
+        let cooling_call =
+            self.preview_thermostat_mode == Some(ThermostatMode::Cooling) || self.step_cooling_call;
+        cooling_call && self.coil_delivers_cooling(env)
     }
 
     fn ideal_capacity_has_delivery(

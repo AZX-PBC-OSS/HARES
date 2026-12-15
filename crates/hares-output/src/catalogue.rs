@@ -2512,6 +2512,76 @@ static DWELLING_VARIABLES: &[(&str, VariableDef, u8, bool)] = &[
         true,
     ),
     (
+        "Natural Ventilation Scheduled Open Fraction",
+        VariableDef {
+            name: Cow::Borrowed("Natural Ventilation Scheduled Open Fraction"),
+            unit: Unit::Dimensionless,
+            kind: VariableKind::Quantity {
+                across_homes: AcrossHomes::Mean,
+            },
+            aggregation: Aggregation::Mean,
+            sampling: Sampling::IntervalMean,
+            nullable: true,
+            source: VariableSource::Dwelling,
+            description: Cow::Borrowed(
+                "Requested operable-window fraction before the HVAC interlock",
+            ),
+        },
+        6,
+        true,
+    ),
+    (
+        "Natural Ventilation Effective Open Fraction",
+        VariableDef {
+            name: Cow::Borrowed("Natural Ventilation Effective Open Fraction"),
+            unit: Unit::Dimensionless,
+            kind: VariableKind::Quantity {
+                across_homes: AcrossHomes::Mean,
+            },
+            aggregation: Aggregation::Mean,
+            sampling: Sampling::IntervalMean,
+            nullable: true,
+            source: VariableSource::Dwelling,
+            description: Cow::Borrowed("Operable-window fraction actually fed to the AFN solver"),
+        },
+        6,
+        true,
+    ),
+    (
+        "Natural Ventilation HVAC Interlocked (bool)",
+        VariableDef {
+            name: Cow::Borrowed("Natural Ventilation HVAC Interlocked (bool)"),
+            unit: Unit::Boolean,
+            kind: VariableKind::State,
+            aggregation: Aggregation::Mean,
+            sampling: Sampling::InstantAtEnd,
+            nullable: true,
+            source: VariableSource::Dwelling,
+            description: Cow::Borrowed(
+                "Whether the HVAC interlock forced operable windows closed this step",
+            ),
+        },
+        6,
+        true,
+    ),
+    (
+        "Natural Ventilation HVAC Delivery Call (bool)",
+        VariableDef {
+            name: Cow::Borrowed("Natural Ventilation HVAC Delivery Call (bool)"),
+            unit: Unit::Boolean,
+            kind: VariableKind::State,
+            aggregation: Aggregation::Mean,
+            sampling: Sampling::InstantAtEnd,
+            nullable: true,
+            source: VariableSource::Dwelling,
+            description: Cow::Borrowed(
+                "Whether an indoor space-conditioning unit called or delivered this step",
+            ),
+        },
+        6,
+        true,
+    ),
+    (
         "Internal Heat Gain - Indoor (W)",
         VariableDef {
             name: Cow::Borrowed("Internal Heat Gain - Indoor (W)"),

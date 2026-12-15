@@ -821,6 +821,8 @@ fn natural_ventilation_reprepare_allocation_free_after_warmup() {
     let open = AirflowControl::default();
     let closed = AirflowControl {
         close_windows_for_hvac: true,
+        hvac_delivery_call: true,
+        actual_dehumidifier_active: None,
     };
 
     // Grow both control states' cache and output buffers before measuring.

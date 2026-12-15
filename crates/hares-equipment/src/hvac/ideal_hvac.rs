@@ -1434,8 +1434,8 @@ impl Equipment for IdealHvac {
             return false;
         }
         matches!(
-            self.preview_mode,
-            Some(ThermostatMode::Heating | ThermostatMode::Cooling)
+            self.preview_mode.unwrap_or(self.thermostat_fsm.mode),
+            ThermostatMode::Heating | ThermostatMode::Cooling
         )
     }
 

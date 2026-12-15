@@ -331,14 +331,26 @@ impl NaturalVentilationPolicy {
 ///
 /// `close_windows_for_hvac` is the pipeline's predictive interlock decision:
 /// true when a space-conditioning HVAC unit is calling or will deliver this
-/// step and the dwelling's policy closes on HVAC. The dwelling pipeline owns
-/// the actual-port fail-safe that closes the windows when a fan is running
-/// despite the predictive bit.
+/// step and the dwelling's policy closes on HVAC. The solver also closes on
+/// actual space-conditioning ports; the dwelling scopes the dehumidification
+/// port to standalone dehumidifiers through this control.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AirflowControl {
     /// True when the pipeline decided to close operable windows because an
     /// indoor space-conditioning unit is active or will deliver.
     pub close_windows_for_hvac: bool,
+    /// Whether any indoor space-conditioning unit had a direct call or a
+    /// positive ideal-capacity delivery this step. Purely diagnostic (it feeds
+    /// the observe-gated natural-ventilation telemetry) and never part of the
+    /// airflow cache key, so it cannot change the solve's physics or cost.
+    pub hvac_delivery_call: bool,
+    /// The dwelling's authoritative actual standalone-dehumidifier state at
+    /// integration. `Some` scopes the aggregate dehumidification port to real
+    /// dehumidifier equipment, excluding heat-pump water heaters that share
+    /// the category. `None` retains the standalone solver's port-derived
+    /// failsafe. Never part of the airflow cache key: it only resolves which
+    /// equipment owns the already-present actual port.
+    pub actual_dehumidifier_active: Option<bool>,
 }
 
 /// Configuration for natural ventilation through operable windows.
@@ -1385,6 +1397,20 @@ pub struct EnvelopeComponentGains {
     /// Newton iterations taken by the mass balance.
     #[cfg(feature = "observe")]
     pub natural_ventilation_iterations: f64,
+    /// The requested opening fraction before the HVAC interlock this step.
+    #[cfg(feature = "observe")]
+    pub natural_ventilation_scheduled_open_fraction: f64,
+    /// The opening fraction actually fed to the AFN after the HVAC interlock.
+    #[cfg(feature = "observe")]
+    pub natural_ventilation_open_fraction_eff: f64,
+    /// Whether the HVAC interlock forced the windows closed on a step whose
+    /// requested fraction was positive.
+    #[cfg(feature = "observe")]
+    pub natural_ventilation_hvac_interlocked: bool,
+    /// Whether any indoor space-conditioning unit had a direct call or a
+    /// positive ideal-capacity delivery this step.
+    #[cfg(feature = "observe")]
+    pub natural_ventilation_hvac_delivery_call: bool,
     /// Exterior-skin fixed-point iterations that exited on the iteration
     /// cap this step: the iterative-path (rad_frac > 0) surfaces whose
     /// budget ran out without the 0.01 K step tolerance break. The
@@ -1489,6 +1515,15 @@ impl Clone for EnvelopeComponentGains {
             #[cfg(feature = "observe")]
             natural_ventilation_iterations: self.natural_ventilation_iterations,
             #[cfg(feature = "observe")]
+            natural_ventilation_scheduled_open_fraction: self
+                .natural_ventilation_scheduled_open_fraction,
+            #[cfg(feature = "observe")]
+            natural_ventilation_open_fraction_eff: self.natural_ventilation_open_fraction_eff,
+            #[cfg(feature = "observe")]
+            natural_ventilation_hvac_interlocked: self.natural_ventilation_hvac_interlocked,
+            #[cfg(feature = "observe")]
+            natural_ventilation_hvac_delivery_call: self.natural_ventilation_hvac_delivery_call,
+            #[cfg(feature = "observe")]
             skin_iteration_cap_exits: self.skin_iteration_cap_exits,
             tarp_negative_delta_skips: self.tarp_negative_delta_skips,
             #[cfg(feature = "observe")]
@@ -1562,6 +1597,13 @@ impl Clone for EnvelopeComponentGains {
             self.natural_ventilation_mass_residual_kg_s =
                 source.natural_ventilation_mass_residual_kg_s;
             self.natural_ventilation_iterations = source.natural_ventilation_iterations;
+            self.natural_ventilation_scheduled_open_fraction =
+                source.natural_ventilation_scheduled_open_fraction;
+            self.natural_ventilation_open_fraction_eff =
+                source.natural_ventilation_open_fraction_eff;
+            self.natural_ventilation_hvac_interlocked = source.natural_ventilation_hvac_interlocked;
+            self.natural_ventilation_hvac_delivery_call =
+                source.natural_ventilation_hvac_delivery_call;
             self.skin_iteration_cap_exits = source.skin_iteration_cap_exits;
             self.max_skin_residual_k = source.max_skin_residual_k;
         }

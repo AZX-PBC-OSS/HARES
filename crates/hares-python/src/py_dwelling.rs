@@ -3782,6 +3782,22 @@ fn snapshot_to_py(
                 "natural_ventilation_iterations",
                 gains.natural_ventilation_iterations,
             )?;
+            d.set_item(
+                "natural_ventilation_scheduled_open_fraction",
+                gains.natural_ventilation_scheduled_open_fraction,
+            )?;
+            d.set_item(
+                "natural_ventilation_open_fraction_eff",
+                gains.natural_ventilation_open_fraction_eff,
+            )?;
+            d.set_item(
+                "natural_ventilation_hvac_interlocked",
+                gains.natural_ventilation_hvac_interlocked,
+            )?;
+            d.set_item(
+                "natural_ventilation_hvac_delivery_call",
+                gains.natural_ventilation_hvac_delivery_call,
+            )?;
         }
         d.set_item("port_convective_w", gains.port_convective_w)?;
         d.set_item("port_radiant_w", gains.port_radiant_w)?;
@@ -6157,6 +6173,10 @@ mod blueprint_readback_tests {
         use pyo3::types::PyDictMethods;
 
         let gains = EnvelopeComponentGains {
+            natural_ventilation_scheduled_open_fraction: 0.2,
+            natural_ventilation_open_fraction_eff: 0.2,
+            natural_ventilation_hvac_interlocked: false,
+            natural_ventilation_hvac_delivery_call: false,
             natural_ventilation_afn_m3_s: 1.5,
             natural_ventilation_single_sided_floor_m3_s: 0.25,
             natural_ventilation_floor_active: true,
@@ -6216,6 +6236,8 @@ mod blueprint_readback_tests {
                     .expect("the AFN value is a float")
             };
             assert_eq!(number("natural_ventilation_afn_m3_s"), 1.5);
+            assert_eq!(number("natural_ventilation_scheduled_open_fraction"), 0.2);
+            assert_eq!(number("natural_ventilation_open_fraction_eff"), 0.2);
             assert_eq!(number("natural_ventilation_single_sided_floor_m3_s"), 0.25);
             assert_eq!(number("natural_ventilation_zone_pressure_pa"), -12.5);
             assert_eq!(number("natural_ventilation_mass_residual_kg_s"), 3.0e-13);
@@ -6227,6 +6249,18 @@ mod blueprint_readback_tests {
                 .extract()
                 .expect("the floor-active value is a bool");
             assert!(floor_active);
+            for key in [
+                "natural_ventilation_hvac_interlocked",
+                "natural_ventilation_hvac_delivery_call",
+            ] {
+                let value: bool = solvers
+                    .get_item(key)
+                    .expect("get_item must not raise")
+                    .unwrap_or_else(|| panic!("the control key '{key}' is present"))
+                    .extract()
+                    .expect("the HVAC control value is a bool");
+                assert!(!value, "{key} preserves the false control state");
+            }
 
             for legacy in [
                 "natural_ventilation_cw",

@@ -11,8 +11,10 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use hares_control::{DispatchRequest, DispatchTarget, PriorityTier};
 use hares_core::Dwelling;
 use hares_envelope::NaturalVentilationConfig;
+use hares_types::{ControlCapabilities, ControlSignal, OperatingMode};
 
 /// One foot in metres, for the fixture dimensions HPXML declares in feet.
 const FT_TO_M: f64 = 0.3048;
@@ -447,8 +449,7 @@ fn scheduled_natural_ventilation_reports_and_applies_the_override() {
     assert_eq!(
         dwelling
             .thermal_solver()
-            .component_gains()
-            .natural_vent_m3_s,
+            .last_prepared_natural_vent_flow_m3_s(),
         0.0,
         "the January fixture's -18 C outdoor temperature crosses the 10 C cutoff"
     );
@@ -458,8 +459,14 @@ fn scheduled_natural_ventilation_reports_and_applies_the_override() {
 fn forced_open_and_no_vent_execute_through_the_dwelling() {
     use hares_input::NaturalVentilationMode;
 
+    // The cz4a heat pump calls in January, so the interlock would close the
+    // windows; opt out to isolate the forced-open comfort-gate bypass.
     let mut forced = cz4a_with_overrides(serde_json::json!({
-        "natural_ventilation": {"mode": "forced_open", "open_fraction": 1.0}
+        "natural_ventilation": {
+            "mode": "forced_open",
+            "open_fraction": 1.0,
+            "close_on_hvac": false
+        }
     }));
     let nv = forced
         .resolved_model()
@@ -510,5 +517,859 @@ fn close_on_hvac_reaches_the_solver() {
         !opted_out
             .thermal_solver()
             .natural_ventilation_closes_on_hvac()
+    );
+}
+
+/// Builds a synthetic single-zone dwelling with a fully operable south window
+/// and an `IdealHVAC` unit, so the interlock can be exercised with precise
+/// control over the setpoints, the HVAC call, and the window state. The
+/// natural-ventilation mode is `forced_open`, which bypasses the comfort gate
+/// so the only thing that can close the windows is the HVAC interlock.
+fn synthetic_interlock_dwelling(
+    heating_c: f64,
+    cooling_c: f64,
+    deadband_c: f64,
+    close_on_hvac: bool,
+) -> Dwelling {
+    let toml = format!(
+        r#"
+building_id = 1
+
+[simulation]
+start_time = "2024-01-01T00:00:00Z"
+time_res = 3600
+duration = 172800
+
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 120.0
+
+[materials]
+wall_r_value_m2_k_w = 2.0
+
+[hvac]
+equipment_name = "IdealHVAC"
+fuel = "electricity"
+heating_capacity_kbtu_h = 30.0
+deadband_c = {deadband_c}
+
+[setpoints]
+heating_c = {heating_c}
+cooling_c = {cooling_c}
+
+[infiltration]
+ach = 0.5
+
+[schedule]
+occupancy = 0.0
+occupants_present = false
+
+[[windows]]
+id = "win-1"
+area_m2 = 6.0
+azimuth_deg = 180.0
+u_factor_w_m2_k = 3.0
+shgc = 0.7
+attached_to_wall_id = "wall-south"
+fraction_operable = 0.67
+
+[natural_ventilation]
+mode = "forced_open"
+open_fraction = 1.0
+close_on_hvac = {close_on_hvac}
+"#
+    );
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("interlock.toml");
+    std::fs::write(&path, toml).expect("write the synthetic interlock TOML");
+    Dwelling::from_toml_config(&path).expect("the synthetic interlock dwelling builds")
+}
+
+/// A cz4a dwelling with a natural-ventilation override and a multi-step run.
+fn cz4a_with_natural_ventilation(hours: i64, overrides: serde_json::Value) -> Dwelling {
+    let dir = fixture_dir("parity/cz4a_ashp_hpwh");
+    Dwelling::from_hpxml(
+        &dir.join("building.xml"),
+        &dir.join("schedule.csv"),
+        &dir.join("weather.epw"),
+        chrono::DateTime::parse_from_rfc3339("2023-01-01T00:00:00-07:00")
+            .expect("the fixture start time parses"),
+        chrono::Duration::hours(1),
+        chrono::Duration::hours(hours),
+        Some(overrides),
+        &project_root().join("python/hares/defaults"),
+    )
+    .expect("the fixture dwelling builds")
+}
+
+/// A cz4a dwelling with fully open operable windows and a multi-step run,
+/// so the January heat pump calls across several steps.
+fn cz4a_forced_open(hours: i64) -> Dwelling {
+    cz4a_with_natural_ventilation(
+        hours,
+        serde_json::json!({
+            "natural_ventilation": {"mode": "forced_open", "open_fraction": 1.0}
+        }),
+    )
+}
+
+/// The name of the first indoor space-conditioning unit that takes a mode
+/// override, or panic when the fixture has none.
+fn first_mode_overridable_indoor_hvac(dwelling: &Dwelling) -> String {
+    dwelling
+        .equipment()
+        .iter()
+        .find(|eq| {
+            eq.descriptor().end_use.is_hvac()
+                && eq
+                    .descriptor()
+                    .control_capabilities
+                    .contains(ControlCapabilities::MODE_OVERRIDE)
+        })
+        .map(|eq| eq.descriptor().name.clone())
+        .expect("the fixture carries an indoor HVAC unit with mode override")
+}
+
+/// Steps until the dwelling's HVAC delivers heating, returning the step's
+/// delivered heating watts, or panics when heating never engages.
+fn step_until_heating(dwelling: &mut Dwelling) -> f64 {
+    for _ in 0..48 {
+        let result = dwelling.step().expect("the fixture step succeeds");
+        if result.hvac_heating_w > 0.0 {
+            return result.hvac_heating_w;
+        }
+    }
+    panic!("the fixture never delivers heating");
+}
+
+/// An indoor HVAC unit that calls closes the operable windows; the same
+/// dwelling with `close_on_hvac = false` keeps them open.
+#[test]
+fn hvac_interlock_closes_operable_windows_while_hvac_calls() {
+    let mut interlocked = synthetic_interlock_dwelling(38.0, 39.0, 0.0, true);
+    let heating_w = step_until_heating(&mut interlocked);
+    assert!(heating_w > 0.0, "the high heating setpoint forces a call");
+    assert_eq!(
+        interlocked
+            .thermal_solver()
+            .last_prepared_natural_vent_flow_m3_s(),
+        0.0,
+        "the interlock closes the forced-open windows while the unit calls"
+    );
+
+    let mut simultaneous = synthetic_interlock_dwelling(38.0, 39.0, 0.0, false);
+    step_until_heating(&mut simultaneous);
+    assert!(
+        simultaneous
+            .thermal_solver()
+            .last_prepared_natural_vent_flow_m3_s()
+            > 0.0,
+        "close_on_hvac = false keeps the windows open while the unit calls"
+    );
+
+    #[cfg(feature = "observe")]
+    {
+        let closed = interlocked.thermal_solver().component_gains();
+        assert_eq!(closed.natural_ventilation_scheduled_open_fraction, 1.0);
+        assert_eq!(closed.natural_ventilation_open_fraction_eff, 0.0);
+        assert!(closed.natural_ventilation_hvac_interlocked);
+        assert!(closed.natural_ventilation_hvac_delivery_call);
+
+        let open = simultaneous.thermal_solver().component_gains();
+        assert_eq!(open.natural_ventilation_scheduled_open_fraction, 1.0);
+        assert_eq!(open.natural_ventilation_open_fraction_eff, 1.0);
+        assert!(!open.natural_ventilation_hvac_interlocked);
+        assert!(open.natural_ventilation_hvac_delivery_call);
+    }
+}
+
+/// With no HVAC call the operable windows stay open.
+#[test]
+fn hvac_interlock_leaves_windows_open_when_hvac_is_idle() {
+    let mut idle = synthetic_interlock_dwelling(5.0, 39.0, 0.0, true);
+    for _ in 0..4 {
+        let result = idle.step().expect("the idle fixture step succeeds");
+        assert_eq!(
+            result.hvac_heating_w, 0.0,
+            "the low heating setpoint never calls for heat"
+        );
+    }
+    assert!(
+        idle.thermal_solver().last_prepared_natural_vent_flow_m3_s() > 0.0,
+        "an idle unit leaves the operable windows open"
+    );
+}
+
+/// An actor-forced `Off` on the only calling unit reopens the windows on the
+/// same step and the unit delivers no heat.
+#[test]
+fn actor_forced_off_reopens_the_interlocked_windows() {
+    let mut dwelling = cz4a_forced_open(6);
+    let name = first_mode_overridable_indoor_hvac(&dwelling);
+    step_until_heating(&mut dwelling);
+    assert_eq!(
+        dwelling
+            .thermal_solver()
+            .last_prepared_natural_vent_flow_m3_s(),
+        0.0,
+        "the baseline step is interlocked closed"
+    );
+
+    dwelling.apply_control(
+        &name,
+        ControlSignal::ModeOverride {
+            mode: OperatingMode::Off,
+        },
+    );
+    let forced = dwelling.step().expect("the forced-off step succeeds");
+    assert_eq!(
+        forced.hvac_heating_w, 0.0,
+        "the forced-off unit delivers no heat"
+    );
+    assert!(
+        dwelling
+            .thermal_solver()
+            .last_prepared_natural_vent_flow_m3_s()
+            > 0.0,
+        "the windows reopen once the only calling unit is forced off"
+    );
+}
+
+/// Water heating and ventilation-only fans do not close operable windows:
+/// only indoor space-conditioning units participate. The run covers active
+/// heat-pump water-heater and exhaust-fan steps and checks both prepare and
+/// integration, whose actual-port failsafe must not mistake the water
+/// heater's dehumidification-category heat removal for a dehumidifier.
+#[test]
+fn water_heater_and_ventilation_fan_do_not_close_the_windows() {
+    let mut dwelling = cz4a_forced_open(48);
+    let hvac = first_mode_overridable_indoor_hvac(&dwelling);
+    let mut active_water_heating_steps = 0usize;
+    let mut active_ventilation_steps = 0usize;
+
+    for step in 0..48 {
+        // Keep the space-conditioning unit off every step so no equipment
+        // may close the windows through the HVAC interlock.
+        dwelling.apply_control(
+            &hvac,
+            ControlSignal::ModeOverride {
+                mode: OperatingMode::Off,
+            },
+        );
+        let result = dwelling.step().expect("the water-heater step succeeds");
+        assert_eq!(
+            result.hvac_heating_w, 0.0,
+            "the forced-off HVAC delivers no heat"
+        );
+        assert!(
+            dwelling
+                .thermal_solver()
+                .last_prepared_natural_vent_flow_m3_s()
+                > 0.0,
+            "water heating and ventilation-only fans must not close the windows"
+        );
+        let gains = dwelling.thermal_solver().component_gains();
+        assert!(
+            gains.natural_vent_m3_s > 0.0,
+            "the integrated airflow must stay open with no space-conditioning call: \
+             step {step}, dehumidification port {} W",
+            gains.hvac_dehumidification_w
+        );
+        active_water_heating_steps += usize::from(gains.hvac_dehumidification_w.abs() > 1.0);
+        active_ventilation_steps += usize::from(dwelling.equipment().iter().any(|eq| {
+            eq.descriptor().end_use == hares_types::EndUse::VENTILATION
+                && eq
+                    .core_output()
+                    .flows
+                    .electric_w
+                    .is_some_and(|power| power.signed_w().abs() > 1.0)
+        }));
+        #[cfg(feature = "observe")]
+        {
+            assert!(!gains.natural_ventilation_hvac_interlocked);
+            assert!(!gains.natural_ventilation_hvac_delivery_call);
+        }
+    }
+    assert!(
+        active_water_heating_steps > 0,
+        "the fixture must exercise the water heater's indoor dehumidification port"
+    );
+    assert!(
+        active_ventilation_steps > 0,
+        "the fixture must exercise an active ventilation-only fan"
+    );
+}
+
+/// The interlock's re-prepare and the integrate build evaluate the
+/// environment exactly once per step, including the step whose HVAC call
+/// closes the windows.
+#[test]
+fn interlock_step_evaluates_the_environment_once() {
+    let mut dwelling = synthetic_interlock_dwelling(38.0, 39.0, 0.0, true);
+    dwelling.step().expect("the first step");
+    let before = dwelling.thermal_solver().environment_evaluations();
+    dwelling.step().expect("the second step");
+    let after = dwelling.thermal_solver().environment_evaluations();
+    assert_eq!(
+        after - before,
+        1,
+        "one environment evaluation per interlocked step"
+    );
+}
+
+/// The rare Step 2c actor-override reconciliation re-prepares the solver but
+/// reuses the captured environment half, so the step still evaluates it once.
+#[test]
+fn actor_override_reconciliation_evaluates_the_environment_once() {
+    let mut dwelling = synthetic_interlock_dwelling(38.0, 39.0, 0.0, true);
+    let name = first_mode_overridable_indoor_hvac(&dwelling);
+    step_until_heating(&mut dwelling);
+    let before = dwelling.thermal_solver().environment_evaluations();
+    dwelling.apply_control(
+        &name,
+        ControlSignal::ModeOverride {
+            mode: OperatingMode::Off,
+        },
+    );
+    dwelling.step().expect("the actor-override step");
+    let after = dwelling.thermal_solver().environment_evaluations();
+    assert_eq!(
+        after - before,
+        1,
+        "the Step 2c reconciliation reuses the environment capture"
+    );
+}
+
+#[derive(Clone, Copy)]
+enum VentilationCheckpointCase {
+    AutomaticComfort,
+    Scheduled,
+    ForcedOpen,
+    MidbandIdeal,
+    ActorOverride,
+}
+
+fn ventilation_checkpoint_dwelling(case: VentilationCheckpointCase) -> Dwelling {
+    match case {
+        VentilationCheckpointCase::AutomaticComfort => cz4a_with_natural_ventilation(
+            8,
+            serde_json::json!({
+                "natural_ventilation": {"mode": "automatic_comfort", "open_fraction": 1.0}
+            }),
+        ),
+        VentilationCheckpointCase::Scheduled => cz4a_with_natural_ventilation(
+            8,
+            serde_json::json!({
+                "natural_ventilation": {
+                    "mode": "scheduled",
+                    "open_fraction": 1.0,
+                    "schedule": daily_profile(1.0)
+                }
+            }),
+        ),
+        VentilationCheckpointCase::ForcedOpen => {
+            synthetic_interlock_dwelling(38.0, 39.0, 0.0, true)
+        }
+        VentilationCheckpointCase::MidbandIdeal => {
+            synthetic_interlock_dwelling(20.0, 27.0, 4.0, true)
+        }
+        VentilationCheckpointCase::ActorOverride => {
+            let mut dwelling = synthetic_interlock_dwelling(38.0, 39.0, 0.0, true);
+            let name = first_mode_overridable_indoor_hvac(&dwelling);
+            dwelling
+                .add_actor(Box::new(IndoorHvacSignalActor {
+                    target: DispatchTarget::ByName(name.as_str().into()),
+                    signal: ControlSignal::ModeOverride {
+                        mode: OperatingMode::Off,
+                    },
+                    priority: PriorityTier::Grid,
+                }))
+                .expect("the override actor registers");
+            dwelling
+        }
+    }
+}
+
+/// Every natural-ventilation control path resumes bitwise: the step-local
+/// interlock state is derived from checkpointed equipment and environment,
+/// including the solve and actor reconciliation that follow a restore.
+#[test]
+fn natural_ventilation_checkpoint_restore_matches_continuous_run() {
+    for case in [
+        VentilationCheckpointCase::AutomaticComfort,
+        VentilationCheckpointCase::Scheduled,
+        VentilationCheckpointCase::ForcedOpen,
+        VentilationCheckpointCase::MidbandIdeal,
+        VentilationCheckpointCase::ActorOverride,
+    ] {
+        let step_count = if matches!(case, VentilationCheckpointCase::MidbandIdeal) {
+            48
+        } else {
+            8
+        };
+        let checkpoint_step = step_count / 2;
+        let mut continuous = ventilation_checkpoint_dwelling(case);
+        let mut expected = Vec::new();
+        for _ in 0..step_count {
+            let result = continuous.step().expect("the continuous step succeeds");
+            let flow = continuous
+                .thermal_solver()
+                .component_gains()
+                .natural_vent_m3_s;
+            expected.push((result, flow.to_bits()));
+        }
+
+        if matches!(case, VentilationCheckpointCase::MidbandIdeal) {
+            assert!(
+                expected.iter().skip(checkpoint_step).any(|(result, flow)| {
+                    result.hvac_heating_w > 0.0 && f64::from_bits(*flow) == 0.0
+                }),
+                "the restored segment must exercise mid-band ideal-only closure"
+            );
+        }
+        if matches!(case, VentilationCheckpointCase::ActorOverride) {
+            assert!(
+                expected
+                    .iter()
+                    .all(|(result, _)| result.hvac_heating_w == 0.0),
+                "the actor must suppress the otherwise-calling unit"
+            );
+            assert!(
+                expected.iter().any(|(_, flow)| f64::from_bits(*flow) > 0.0),
+                "the actor-override case must exercise window reopening"
+            );
+        }
+
+        let mut split = ventilation_checkpoint_dwelling(case);
+        for _ in 0..checkpoint_step {
+            split.step().expect("the split warm-in step succeeds");
+        }
+        let checkpoint = split.save_checkpoint().expect("the checkpoint saves");
+        assert_eq!(checkpoint.format_version, 31);
+        let mut restored = ventilation_checkpoint_dwelling(case);
+        restored
+            .load_checkpoint(checkpoint)
+            .expect("the checkpoint restores");
+        let mut actual = Vec::new();
+        for _ in checkpoint_step..step_count {
+            let result = restored.step().expect("the restored step succeeds");
+            let flow = restored
+                .thermal_solver()
+                .component_gains()
+                .natural_vent_m3_s;
+            actual.push((result, flow.to_bits()));
+        }
+        assert_eq!(
+            actual,
+            expected[checkpoint_step..],
+            "the restored run must reproduce the continuous run bitwise"
+        );
+    }
+}
+
+/// A mid-band `IdealHVAC` solve that delivers positive heat closes the
+/// windows; the negative-sign counterpart (an idle unit) is covered by
+/// `hvac_interlock_leaves_windows_open_when_hvac_is_idle`.
+#[test]
+fn ideal_midband_positive_solve_closes_the_windows() {
+    // A 4 C deadband lets the zone sit between the setpoints across many
+    // steps; the positive heating-bound solve closes the windows.
+    let mut dwelling = synthetic_interlock_dwelling(20.0, 27.0, 4.0, true);
+    let mut interlocked_delivery = 0usize;
+    for _ in 0..48 {
+        let result = dwelling.step().expect("the mid-band step succeeds");
+        let flow = dwelling
+            .thermal_solver()
+            .last_prepared_natural_vent_flow_m3_s();
+        if result.hvac_heating_w > 0.0 && flow == 0.0 {
+            interlocked_delivery += 1;
+        }
+    }
+    assert!(
+        interlocked_delivery > 0,
+        "a positive mid-band ideal solve must close the windows"
+    );
+}
+
+/// An actor-forced heating mode on a unit that was not calling closes the
+/// windows through the Step 2c reconciliation, and the forced unit delivers
+/// heat. The unit is first forced `Off` so the windows reopen and the Step 1c
+/// preview reads no call.
+#[test]
+fn actor_forced_on_closes_the_windows() {
+    let mut dwelling = cz4a_forced_open(6);
+    let name = first_mode_overridable_indoor_hvac(&dwelling);
+
+    dwelling.apply_control(
+        &name,
+        ControlSignal::ModeOverride {
+            mode: OperatingMode::Off,
+        },
+    );
+    dwelling.step().expect("the forced-off step succeeds");
+    assert!(
+        dwelling
+            .thermal_solver()
+            .last_prepared_natural_vent_flow_m3_s()
+            > 0.0,
+        "the forced-off unit leaves the windows open"
+    );
+
+    dwelling.apply_control(
+        &name,
+        ControlSignal::ModeOverride {
+            mode: OperatingMode::HeatingHP,
+        },
+    );
+    let forced = dwelling.step().expect("the forced-on step succeeds");
+    assert!(
+        forced.hvac_heating_w > 0.0,
+        "the forced-on heat pump delivers heat"
+    );
+    assert_eq!(
+        dwelling
+            .thermal_solver()
+            .last_prepared_natural_vent_flow_m3_s(),
+        0.0,
+        "the forced-on unit closes the windows through the reconciliation"
+    );
+}
+
+/// A minimal in-step actor, so Step 2c reconciliation rather than Step 1a'
+/// external dispatch owns the resulting control and window change.
+struct IndoorHvacSignalActor {
+    target: DispatchTarget,
+    signal: ControlSignal,
+    priority: PriorityTier,
+}
+
+impl hares_core::actor::Actor for IndoorHvacSignalActor {
+    fn name(&self) -> &str {
+        "IndoorHvacSignalActor"
+    }
+
+    fn output_variables(&self) -> &[hares_types::TelemetryField] {
+        &[]
+    }
+
+    fn decide(&mut self, _env: &hares_types::EnvironmentState, out: &mut Vec<DispatchRequest>) {
+        out.push(DispatchRequest {
+            target: self.target.clone(),
+            signal: self.signal.clone(),
+            priority: self.priority,
+        });
+    }
+}
+
+/// An in-step actor that forces the only calling unit `Off` reopens the
+/// windows through the Step 2c reconciliation: the Step 1c preview still saw
+/// the call, so the closure must be undone under the corrected committed
+/// state.
+#[test]
+fn in_step_actor_forced_off_reopens_the_interlocked_windows() {
+    let mut dwelling = synthetic_interlock_dwelling(38.0, 39.0, 0.0, true);
+    let name = first_mode_overridable_indoor_hvac(&dwelling);
+    dwelling
+        .add_actor(Box::new(IndoorHvacSignalActor {
+            target: DispatchTarget::ByName(name.as_str().into()),
+            signal: ControlSignal::ModeOverride {
+                mode: OperatingMode::Off,
+            },
+            priority: PriorityTier::Grid,
+        }))
+        .expect("the forcing actor registers");
+
+    let forced = dwelling.step().expect("the in-step override step succeeds");
+    assert_eq!(
+        forced.hvac_heating_w, 0.0,
+        "the in-step forced-off unit delivers no heat"
+    );
+    assert!(
+        dwelling
+            .thermal_solver()
+            .last_prepared_natural_vent_flow_m3_s()
+            > 0.0,
+        "the Step 2c reconciliation reopens the windows"
+    );
+    #[cfg(feature = "observe")]
+    assert!(
+        !dwelling
+            .thermal_solver()
+            .component_gains()
+            .natural_ventilation_hvac_delivery_call,
+        "the reopened step reports no HVAC delivery call"
+    );
+}
+
+/// An in-step actor that forces the unit into heating closes the windows
+/// through the Step 2c reconciliation: the Step 1c preview read no call (the
+/// unit was held off), so the closure is the reconciliation's.
+#[test]
+fn in_step_actor_forced_on_closes_the_windows() {
+    let mut dwelling = cz4a_forced_open(6);
+    let name = first_mode_overridable_indoor_hvac(&dwelling);
+    // Hold the unit off for the first step so the Step 1c preview of the
+    // second step reads no call.
+    dwelling.apply_control(
+        &name,
+        ControlSignal::ModeOverride {
+            mode: OperatingMode::Off,
+        },
+    );
+    dwelling.step().expect("the held-off step succeeds");
+    assert!(
+        dwelling
+            .thermal_solver()
+            .last_prepared_natural_vent_flow_m3_s()
+            > 0.0,
+        "the held-off unit leaves the windows open"
+    );
+
+    dwelling
+        .add_actor(Box::new(IndoorHvacSignalActor {
+            target: DispatchTarget::ByName(name.as_str().into()),
+            signal: ControlSignal::ModeOverride {
+                mode: OperatingMode::HeatingHP,
+            },
+            priority: PriorityTier::Grid,
+        }))
+        .expect("the forcing actor registers");
+    let forced = dwelling
+        .step()
+        .expect("the in-step forced-on step succeeds");
+    assert!(
+        forced.hvac_heating_w > 0.0,
+        "the in-step forced-on unit delivers heat"
+    );
+    assert_eq!(
+        dwelling
+            .thermal_solver()
+            .last_prepared_natural_vent_flow_m3_s(),
+        0.0,
+        "the Step 2c reconciliation closes the windows"
+    );
+}
+
+/// An in-step setpoint change replaces the capacity solved for the old
+/// target, so the zone reaches the new target on that same step. The
+/// higher-priority setpoint must not suppress its own reconciled capacity.
+#[test]
+fn in_step_setpoint_change_reaches_the_new_target() {
+    let mut dwelling = synthetic_interlock_dwelling(38.0, 39.0, 0.0, true);
+    let name = first_mode_overridable_indoor_hvac(&dwelling);
+    dwelling
+        .add_actor(Box::new(IndoorHvacSignalActor {
+            target: DispatchTarget::ByName(name.as_str().into()),
+            signal: ControlSignal::ThermalSetpoint {
+                heating_setpoint_c: Some(35.0),
+                cooling_setpoint_c: None,
+                deadband_c: None,
+            },
+            priority: PriorityTier::UserOverride,
+        }))
+        .expect("the setpoint actor registers");
+
+    let result = dwelling.step().expect("the in-step setpoint step succeeds");
+    let zone_c = result
+        .zone_temperatures_c
+        .iter()
+        .map(|(_, temperature_c)| *temperature_c)
+        .next()
+        .expect("the synthetic dwelling has one zone");
+    assert!(
+        (zone_c - 35.0).abs() < 0.05,
+        "the reconciled capacity must reach the new 35 C target, got {zone_c} C"
+    );
+    assert!(
+        result.hvac_heating_w > 0.0,
+        "the new heating target still requires delivery"
+    );
+}
+
+/// A setpoint change that leaves the thermostat in its deadband can still
+/// create a positive ideal-capacity request. Step 2c must latch the windows
+/// closed after seeing that delivery and size the final request against the
+/// closed airflow rather than integrating the open-window solve.
+#[test]
+fn midband_setpoint_change_closes_before_ideal_delivery() {
+    let mut dwelling = synthetic_interlock_dwelling(5.0, 39.0, 4.0, true);
+    let name = first_mode_overridable_indoor_hvac(&dwelling);
+    dwelling
+        .add_actor(Box::new(IndoorHvacSignalActor {
+            target: DispatchTarget::ByName(name.as_str().into()),
+            signal: ControlSignal::ThermalSetpoint {
+                heating_setpoint_c: Some(14.0),
+                cooling_setpoint_c: None,
+                deadband_c: None,
+            },
+            priority: PriorityTier::UserOverride,
+        }))
+        .expect("the setpoint actor registers");
+
+    let evaluations_before = dwelling.thermal_solver().environment_evaluations();
+    let result = dwelling
+        .step()
+        .expect("the mid-band setpoint step succeeds");
+    assert_eq!(
+        dwelling.thermal_solver().environment_evaluations() - evaluations_before,
+        1,
+        "the extra closed re-prepare must reuse the step's environment capture"
+    );
+    assert!(
+        result.hvac_heating_w > 0.0,
+        "the changed heating bound requires ideal delivery"
+    );
+    let zone_c = result
+        .zone_temperatures_c
+        .iter()
+        .map(|(_, temperature_c)| *temperature_c)
+        .next()
+        .expect("the synthetic dwelling has one zone");
+    assert!(
+        (zone_c - 14.0).abs() < 0.05,
+        "the delivered request must come from the closed solve and reach 14 C, got {zone_c} C"
+    );
+    assert_eq!(
+        dwelling
+            .thermal_solver()
+            .last_prepared_natural_vent_flow_m3_s(),
+        0.0,
+        "the final ideal-capacity solve must be re-prepared with closed windows"
+    );
+    assert_eq!(
+        dwelling
+            .thermal_solver()
+            .component_gains()
+            .natural_vent_m3_s,
+        0.0,
+        "the final ideal delivery must not run against open windows"
+    );
+    #[cfg(feature = "observe")]
+    {
+        let gains = dwelling.thermal_solver().component_gains();
+        assert!(gains.natural_ventilation_hvac_delivery_call);
+        assert!(gains.natural_ventilation_hvac_interlocked);
+        assert_eq!(gains.natural_ventilation_open_fraction_eff, 0.0);
+    }
+}
+
+/// A zero load fraction suppresses a mid-band ideal-only delivery after the
+/// open solve has latched the windows closed. The committed control must
+/// reopen them rather than leaving the stale ideal-only closure in place.
+#[test]
+fn load_shed_reopens_after_midband_ideal_closure() {
+    let mut dwelling = synthetic_interlock_dwelling(5.0, 39.0, 4.0, true);
+    let name = first_mode_overridable_indoor_hvac(&dwelling);
+    dwelling
+        .add_actor(Box::new(IndoorHvacSignalActor {
+            target: DispatchTarget::ByName(name.as_str().into()),
+            signal: ControlSignal::LoadFraction { fraction: 0.0 },
+            priority: PriorityTier::Grid,
+        }))
+        .expect("the load-shed actor registers");
+
+    let result = dwelling.step().expect("the load-shed step succeeds");
+    assert_eq!(result.hvac_heating_w, 0.0);
+    assert!(
+        dwelling
+            .thermal_solver()
+            .last_prepared_natural_vent_flow_m3_s()
+            > 0.0,
+        "the suppressed ideal-only delivery must not leave the windows closed"
+    );
+}
+
+/// A heat pump's load shed must reopen windows that its earlier thermostat
+/// call closed when the shed suppresses all compressor and backup delivery.
+#[test]
+fn heat_pump_load_shed_reopens_the_interlocked_windows() {
+    let dir = fixture_dir("parity/cz4a_ashp_hpwh");
+    let mut dwelling = Dwelling::from_hpxml(
+        &dir.join("building.xml"),
+        &dir.join("schedule.csv"),
+        &dir.join("weather.epw"),
+        chrono::DateTime::parse_from_rfc3339("2023-01-01T00:00:00-07:00")
+            .expect("the fixture start time parses"),
+        chrono::Duration::hours(1),
+        chrono::Duration::hours(6),
+        Some(serde_json::json!({
+            "natural_ventilation": {"mode": "forced_open", "open_fraction": 1.0},
+            "ASHP Heater": {"backup_capacity_w": 0.0}
+        })),
+        &project_root().join("python/hares/defaults"),
+    )
+    .expect("the compressor-only fixture dwelling builds");
+    let name = first_mode_overridable_indoor_hvac(&dwelling);
+    step_until_heating(&mut dwelling);
+    dwelling
+        .add_actor(Box::new(IndoorHvacSignalActor {
+            target: DispatchTarget::ByName(name.as_str().into()),
+            signal: ControlSignal::LoadFraction { fraction: 0.0 },
+            priority: PriorityTier::Grid,
+        }))
+        .expect("the load-shed actor registers");
+
+    let result = dwelling
+        .step()
+        .expect("the heat-pump load-shed step succeeds");
+    assert_eq!(result.hvac_heating_w, 0.0);
+    assert!(
+        dwelling
+            .thermal_solver()
+            .last_prepared_natural_vent_flow_m3_s()
+            > 0.0,
+        "the load-shed step must reopen the windows"
+    );
+}
+
+/// An active indoor dehumidifier closes the operable windows (it is indoor
+/// space-conditioning equipment), without activating ASHRAE 152 duct leakage.
+#[test]
+fn active_dehumidifier_closes_the_windows() {
+    let root = project_root();
+    let mut dwelling = Dwelling::from_hpxml(
+        &root.join("tests/fixtures/hpxml/ochre_samples/base-appliances-dehumidifier.xml"),
+        &root.join("data/examples/BEopt_example_schedule.csv"),
+        &root.join("tests/fixtures/parity/cz4a_ashp_hpwh/weather.epw"),
+        chrono::DateTime::parse_from_rfc3339("2023-06-01T12:00:00-07:00")
+            .expect("the fixture start time parses"),
+        chrono::Duration::hours(1),
+        chrono::Duration::hours(2),
+        Some(serde_json::json!({
+            "natural_ventilation": {"mode": "forced_open", "open_fraction": 1.0}
+        })),
+        &root.join("python/hares/defaults"),
+    )
+    .expect("the dehumidifier fixture dwelling builds");
+    let dehumidifier = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().end_use == hares_types::EndUse::DEHUMIDIFIER)
+        .map(|eq| eq.descriptor().name.clone())
+        .expect("the fixture carries a dehumidifier");
+
+    dwelling.apply_control(
+        &dehumidifier,
+        ControlSignal::ModeOverride {
+            mode: OperatingMode::Cooling,
+        },
+    );
+    dwelling.step().expect("the dehumidifier step succeeds");
+    assert_eq!(
+        dwelling
+            .thermal_solver()
+            .last_prepared_natural_vent_flow_m3_s(),
+        0.0,
+        "an active dehumidifier closes the operable windows"
+    );
+    let gains = dwelling.thermal_solver().component_gains();
+    assert!(
+        gains.hvac_dehumidification_w.abs() > 1.0,
+        "the fixture must deliver through the actual dehumidification port"
+    );
+    assert_eq!(
+        gains.natural_vent_m3_s, 0.0,
+        "the actual standalone dehumidifier also closes the integrated airflow"
     );
 }

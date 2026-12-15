@@ -6331,7 +6331,9 @@ fraction_operable = {fraction_operable}
         );
         let toml = nv_toml(
             0.67,
-            &format!("mode = \"scheduled\"\nopen_fraction_schedule = {schedule}"),
+            &format!(
+                "mode = \"scheduled\"\nclose_on_hvac = false\nopen_fraction_schedule = {schedule}"
+            ),
         );
         let mut dwelling = write_and_build(&toml).expect("the scheduled NV dwelling builds");
         let nv = dwelling

@@ -6409,6 +6409,7 @@ fn air_conditioner_preview_and_delivery_match_the_committing_pass() {
     let mode = eq.update_control(&env);
     assert_eq!(mode, OperatingMode::Cooling);
     assert!(preview);
+    assert!(eq.preview_hvac_call(&env));
     assert!(eq.ideal_capacity_has_delivery(&env, 26.0, -5_000.0));
     assert!(!eq.ideal_capacity_has_delivery(&env, 26.0, -1.0));
     assert!(!eq.ideal_capacity_has_delivery(&env, 26.0, 5_000.0));
@@ -6450,6 +6451,7 @@ fn ideal_hvac_preview_and_delivery_match_the_committing_pass() {
     let mode = eq.update_control(&env);
     assert_eq!(mode, OperatingMode::Heating);
     assert!(preview);
+    assert!(eq.preview_hvac_call(&env));
 
     assert!(eq.ideal_capacity_has_delivery(&env, 21.0, 5_000.0));
     assert!(
@@ -6837,9 +6839,9 @@ fn heat_pump_zero_request_refresh_releases_the_ideal_only_call() {
 }
 
 /// A zero load fraction, duty cycle, or power limit suppresses the heat pump's
-/// delivered output, so the delivery predicate must agree with the step.
+/// delivered output, so the preview and delivery predicate agree with the step.
 #[test]
-fn heat_pump_delivery_predicate_tracks_suppression_controls() {
+fn heat_pump_preview_and_delivery_track_suppression_controls() {
     let cfg = ashp_heater_preview_config("ashp_curtail");
     let mut env = env_with_timestep(18.0, 300);
     env.weather.outdoor_temp_c = 8.0;
@@ -6861,12 +6863,19 @@ fn heat_pump_delivery_predicate_tracks_suppression_controls() {
             .unwrap();
         eq.init(&cfg, &env).unwrap();
         eq.prepare_control(&env);
+        assert!(eq.preview_hvac_call(&env));
         eq.update_control(&env);
+        assert!(eq.preview_hvac_call(&env));
         assert!(
             eq.ideal_capacity_has_delivery(&env, 21.0, 5_000.0),
             "the uncurtailed baseline must deliver"
         );
         eq.apply_control(&signal).unwrap();
+        eq.prepare_control(&env);
+        assert!(
+            !eq.preview_hvac_call(&env),
+            "the preview must report no delivery under {signal:?}"
+        );
         assert!(
             !eq.ideal_capacity_has_delivery(&env, 21.0, 5_000.0),
             "the predicate must report no delivery under {signal:?}"
@@ -6885,9 +6894,9 @@ fn heat_pump_delivery_predicate_tracks_suppression_controls() {
 }
 
 /// A zero load fraction, duty cycle, or power limit suppresses the cooling
-/// coil's delivered output, so the delivery predicate must agree with the step.
+/// coil's delivered output, so the preview and delivery predicate agree with the step.
 #[test]
-fn air_conditioner_delivery_predicate_tracks_suppression_controls() {
+fn air_conditioner_preview_and_delivery_track_suppression_controls() {
     let cfg = air_conditioner_preview_config("ac_curtail");
     let mut env = env_with_timestep(30.0, 300);
     env.weather.outdoor_temp_c = 35.0;
@@ -6909,12 +6918,19 @@ fn air_conditioner_delivery_predicate_tracks_suppression_controls() {
             .unwrap();
         eq.init(&cfg, &env).unwrap();
         eq.prepare_control(&env);
+        assert!(eq.preview_hvac_call(&env));
         eq.update_control(&env);
+        assert!(eq.preview_hvac_call(&env));
         assert!(
             eq.ideal_capacity_has_delivery(&env, 26.0, -5_000.0),
             "the uncurtailed baseline must deliver"
         );
         eq.apply_control(&signal).unwrap();
+        eq.prepare_control(&env);
+        assert!(
+            !eq.preview_hvac_call(&env),
+            "the preview must report no delivery under {signal:?}"
+        );
         assert!(
             !eq.ideal_capacity_has_delivery(&env, 26.0, -5_000.0),
             "the predicate must report no delivery under {signal:?}"

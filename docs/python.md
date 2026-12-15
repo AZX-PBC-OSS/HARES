@@ -862,6 +862,24 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-15: operable windows now close while an indoor space-conditioning
+  unit is calling or will deliver (the default `close_on_hvac = true`
+  interlock). The step pipeline previews each indoor HVAC unit's call in Step
+  1c, closes the windows for the ideal-capacity solve when one calls or
+  delivers, re-solves once when the open-window solve produced flow and an
+  ideal unit will deliver, and reconciles actor control changes in Step 2c.
+  The integrate pass also closes the windows when a fan actually
+  delivered. Seven manifests carry the per-dwelling HVAC/operable-window
+  overlap and are re-captured: `consumer_shape_900s`,
+  `der_pv_battery_ev_900s`, `economizer_shoulder_season`,
+  `fleet_same_offset_300s`, `full_year_900s_dst`, `full_year_hourly`, and
+  `resstock_2025_fleet`. The other five manifests are bitwise identical:
+  `der_pv_battery_900s`, `fleet_mixed_offset`, `leap_year_february_900s`,
+  `month_boundary_billing_3600s`, and `weather_wrap_900s`. The actual-port
+  dehumidifier failsafe is scoped to standalone dehumidifiers, so heat-pump
+  water heaters sharing the dehumidification thermal category do not close
+  the windows; `full_year_900s_dst` includes that correction.
+
 - 2026-12-15: `peak_power_kw.per_end_use` now reports kilowatts. The
   metrics calculator held each end use's peak instantaneous power in an
   SI-watt accumulator (the unit its checkpoint section stores) but

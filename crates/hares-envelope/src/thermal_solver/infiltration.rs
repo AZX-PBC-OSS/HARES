@@ -79,6 +79,15 @@ pub(crate) struct InfiltrationCoupling {
     /// Newton iterations taken by the mass balance.
     #[cfg(feature = "observe")]
     pub natural_ventilation_iterations: f64,
+    /// The requested opening fraction before the HVAC interlock.
+    #[cfg(feature = "observe")]
+    pub nv_requested_open_fraction: f64,
+    /// The opening fraction actually fed to the AFN after the HVAC interlock.
+    #[cfg(feature = "observe")]
+    pub nv_effective_open_fraction: f64,
+    /// Whether the HVAC interlock forced the windows closed this step.
+    #[cfg(feature = "observe")]
+    pub nv_hvac_interlocked: bool,
 }
 
 /// The forced ventilation flow the solve reads this step: the config's
@@ -203,7 +212,10 @@ pub(crate) fn apply_infiltration_and_ventilation(
         // The control policy resolves the `UnavailablePeriod` precedence, the
         // outdoor cutoffs and the `AutomaticComfort` gate; the HVAC interlock
         // (`close_windows`) is applied inside the same evaluation so the
-        // pressure solve never runs against a closed window.
+        // pressure solve never runs against a closed window. The evaluation
+        // always returns a step (a closed or gated window short-circuits with
+        // zero flow) so the observe telemetry reports the requested fraction
+        // even when the interlock closes it.
         let nat_vent = if zone.id == config.indoor_zone_id {
             // `ThermalSolver::new` builds the model exactly when the config
             // declares natural ventilation, so the two `Option`s always agree
@@ -227,17 +239,19 @@ pub(crate) fn apply_infiltration_and_ventilation(
                     // Validation or the AFN solve can fail after an earlier
                     // zone has already produced a coupling. An error must not
                     // leave that partial solve in the caller's reused buffer.
-                    natural_ventilation_control::solve_step(
-                        model,
-                        nv,
-                        env,
-                        &conditions,
-                        zone.volume_m3,
-                        close_windows,
+                    Some(
+                        natural_ventilation_control::solve_step(
+                            model,
+                            nv,
+                            env,
+                            &conditions,
+                            zone.volume_m3,
+                            close_windows,
+                        )
+                        .inspect_err(|_| {
+                            couplings.clear();
+                        })?,
                     )
-                    .inspect_err(|_| {
-                        couplings.clear();
-                    })?
                 }
                 _ => None,
             }
@@ -258,8 +272,8 @@ pub(crate) fn apply_infiltration_and_ventilation(
             nv_iterations,
         ) = nat_vent
             .as_ref()
-            .map(|step| {
-                let summary = &step.summary;
+            .and_then(|step| step.summary.as_ref())
+            .map(|summary| {
                 (
                     summary.afn_inflow_m3_s,
                     summary.single_sided_floor_m3_s,
@@ -270,6 +284,18 @@ pub(crate) fn apply_infiltration_and_ventilation(
                 )
             })
             .unwrap_or((0.0, 0.0, false, 0.0, 0.0, 0.0));
+        #[cfg(feature = "observe")]
+        let (nv_requested_open_fraction, nv_effective_open_fraction, nv_hvac_interlocked) =
+            nat_vent
+                .as_ref()
+                .map(|step| {
+                    (
+                        step.requested_open_fraction,
+                        step.effective_open_fraction,
+                        step.hvac_interlocked,
+                    )
+                })
+                .unwrap_or((0.0, 0.0, false));
 
         // Forced mechanical ventilation flow -- only for zones with explicit flow
         // or the indoor zone (which gets the global ventilation rate). The
@@ -388,6 +414,12 @@ pub(crate) fn apply_infiltration_and_ventilation(
             natural_ventilation_mass_residual_kg_s: nv_residual_kg_s,
             #[cfg(feature = "observe")]
             natural_ventilation_iterations: nv_iterations,
+            #[cfg(feature = "observe")]
+            nv_requested_open_fraction,
+            #[cfg(feature = "observe")]
+            nv_effective_open_fraction,
+            #[cfg(feature = "observe")]
+            nv_hvac_interlocked,
         });
         *latent_out.entry(zone.id).or_insert(0.0) += q_latent;
     }

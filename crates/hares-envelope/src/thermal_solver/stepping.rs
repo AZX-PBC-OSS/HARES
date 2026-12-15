@@ -1445,9 +1445,8 @@ impl ThermalSolver {
     ) -> Result<(), HaresError> {
         // A non-dwelling caller drives both phases with the same ports. The
         // predictive interlock bit stays false because this path has no
-        // dwelling pipeline to set it; the dwelling pipeline's
-        // integration-phase actual-port fail-safe is not part of this entry
-        // point.
+        // dwelling pipeline to set it; the solver's actual-port failsafe and
+        // its legacy port-derived dehumidifier scope still apply.
         let control = AirflowControl::default();
         self.prepare_inputs_inner(ports, env, control)?;
         self.integrate_inner(ports, env, out, control)
