@@ -2324,26 +2324,28 @@ the references' differing scopes.
   each metrics-bearing overhung golden home's window transmitted solar
   falls, its cooling load falls or stays zero, and its heating load rises
   as the zone loses passive solar. All eleven overhung manifests are re-captured;
-  `der_pv_battery_900s` (no `<Overhangs>`) stays bitwise identical to the
-  pre-initiative commit (SHA-256
-  `48ea3c10de576e2197495172f3505ddf48334cfdaa4bcbdb76defbac1430c279`).
-  Representative movements: `consumer_shape_900s` window solar
-  `3162.75` to `2594.27 kWh` (`-18.0%`), cooling `3822.50` to `3497.44
-  kWh` (`-8.5%`), heating `1529.00` to `1611.42 kWh` (`+5.4%`), gross
-  consumption `12351.06` to `12234.48 kWh`; `full_year_hourly` window
-  solar `1492.07` to `1347.02 kWh` (`-9.7%`), cooling `548.90` to `492.90
+  `der_pv_battery_900s` (no `<Overhangs>`) stays bitwise identical to
+  `4f50ea18d` (SHA-256
+  `1f2bc82d6de82a20a439c68c188219b32fcdee8aef84bb0c88726bea761ac4bf`).
+  Representative movements against `4f50ea18d`: `consumer_shape_900s`
+  window solar `3162.75` to `2594.27 kWh` (`-18.0%`), cooling `3822.55` to
+  `3497.48 kWh` (`-8.5%`), heating `1529.00` to `1611.42 kWh` (`+5.4%`),
+  gross consumption `12350.77` to `12234.21 kWh`; `full_year_hourly` window
+  solar `1492.07` to `1347.02 kWh` (`-9.7%`), cooling `548.93` to `492.93
   kWh` (`-10.2%`), heating `7921.04` to `8003.63 kWh` (`+1.0%`); the DST
   full-year window solar `1493.27` to `1345.83 kWh` (`-9.9%`) with cooling
-  `402.58` to `347.78 kWh` (`-13.6%`); `fleet_mixed_offset`'s three homes
+  `405.39` to `352.44 kWh` (`-13.1%`) and heating `9948.01` to `10049.83
+  kWh` (`+1.0%`); `fleet_mixed_offset`'s three homes
   each lose `6%` to `9%` of window solar and gain `0.7%` to `2.8%` of
   heating; `resstock_2025_fleet` (metrics empty) moves only its fleet
   `aggregate` digest. The OCHRE comparison suites move with the
-  divergence and stay inside their bands, measured against the
-  pre-initiative commit `81157bc82` with `cargo nextest run -p hares-core
+  divergence and stay inside their bands (all 13 parity fixtures pass on
+  `4f50ea18d`; the detailed before/after table below was measured against
+  baseline commit `81157bc82` with `cargo nextest run -p hares-core
   -F observe --test parity --test freefloat_oracle --test
   conditioned_oracle` and `tests/python/test_ochre_parity.py`'s HARES
-  simulation helpers (the OCHRE side of every pair is the vendor's own and
-  unmoved):
+  simulation helpers, where the OCHRE side of every pair is the vendor's
+  own and unmoved):
 
   - Rust `tests/parity` (12 complete fixtures, 48 checks): the HVAC and
     total-site relative deviations move by at most `0.052` and `0.046`

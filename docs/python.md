@@ -869,8 +869,8 @@ Maturin builds against the Python in the active virtualenv. Verify with
   pass and consumed directly by the thermal solver and both cooling
   design-day autosizing loops. OCHRE models no overhangs, so the eleven
   overhung golden manifests are re-captured and the overhang-free
-  `der_pv_battery_900s` stays bitwise identical to the pre-initiative
-  commit. Window transmitted solar falls in every metrics-bearing overhung
+  `der_pv_battery_900s` stays bitwise identical to `4f50ea18d`. Window
+  transmitted solar falls in every metrics-bearing overhung
   home (`consumer_shape_900s` 3162.75 to 2594.27 kWh, `full_year_hourly`
   1492.07 to 1347.02 kWh, `full_year_900s_dst` 1493.27 to 1345.83 kWh,
   `der_pv_battery_ev_900s` 32.13 to 28.71 kWh,
@@ -881,14 +881,14 @@ Maturin builds against the Python in the active virtualenv. Verify with
   74.27/39.80/34.00 kWh, `fleet_same_offset_300s` 13.95/23.17/15.49 to
   12.16/20.86/13.53 kWh, `resstock_2025_fleet` aggregate digest), cooling
   loads fall or stay zero and heating loads rise as the zones lose passive
-  solar (`consumer_shape_900s` cooling 3822.50 to 3497.44 kWh and
-  heating 1529.00 to 1611.42 kWh; `full_year_hourly` cooling 548.90 to
-  492.90 kWh and heating 7921.04 to 8003.63 kWh; `full_year_900s_dst`
-  cooling 402.58 to 347.78 kWh and heating 9944.15 to 10053.14 kWh). The
-  OCHRE parity corpus passes unchanged, and the OCHRE 48 h thermal trace
-  records move with the deliberate divergence (window-solar mean ratio
-  0.9885 to 0.7393). The `cz4a_ashp_hpwh` fixture's pinned per-step
-  diagnostics snapshot
+  solar (`consumer_shape_900s` cooling 3822.55 to 3497.48 kWh and
+  heating 1529.00 to 1611.42 kWh; `full_year_hourly` cooling 548.93 to
+  492.93 kWh and heating 7921.04 to 8003.63 kWh; `full_year_900s_dst`
+  cooling 405.39 to 352.44 kWh and heating 9948.01 to 10049.83 kWh). The
+  OCHRE parity corpus (13 fixtures) passes unchanged, and the OCHRE 48 h
+  thermal trace records move with the deliberate divergence (window-solar
+  mean ratio 0.9885 to 0.7393). The `cz4a_ashp_hpwh` fixture's pinned
+  per-step diagnostics snapshot
   (`crates/hares-core/tests/fixtures/diagnostics_cz4a.csv`) is re-captured
   with the same cause: all 60 rows of the midnight hour move as the window
   exterior longwave sees less sky, zone 1 warming by `0.0001` to `0.0007` C
