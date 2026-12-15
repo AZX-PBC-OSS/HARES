@@ -17,18 +17,20 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   simplified 8-column CSV carries no sky cover, so the loader hardcoded clear
   sky all year and over-cooled cloudy climates by `1.9 %` to `8.8 %` on
   annual cooling. A daytime row (`GHI >= 25.0 W/m^2`) now estimates the cover
-  as `10.0 * (DHI / GHI)^2` tenths, dark runs of at most 48 hours interpolate
-  linearly in time between the bracketing daytime estimates, and longer dark
-  runs take EnergyPlus's missing-data default of `5.0` tenths. Optional
-  authoritative `Horizontal Infrared Radiation Intensity` and `Opaque Sky
-  Cover` CSV columns take precedence and fail closed on out-of-range values;
-  `Total Sky Cover` never matches the opaque column. The estimate is
-  location-independent, so the shared parsed-weather path needs no site
-  geometry, and it cuts the mean sky-temperature error against measured
-  infrared from `3.82` to `2.22 K` across 47 unique EPW reference files.
-  `CHECKPOINT_VERSION` remains `32`, and the OCHRE parity corpus (all EPW
-  weather) is bitwise unchanged. The four ResStock-CSV golden manifests
-  re-capture; see [docs/python.md](docs/python.md) under "Numeric changes".
+  as `10.0 * (DHI / GHI)^2` tenths, dark runs of at most 48 hours (measured as
+  dark-row count times the source step) interpolate linearly in time between
+  the bracketing daytime estimates, and longer dark runs take EnergyPlus's
+  missing-data default of `5.0` tenths. Optional authoritative `Horizontal
+  Infrared Radiation Intensity` (valid in `(0, 700] W/m^2`) and `Opaque Sky
+  Cover` (valid in `[0, 10]` tenths) CSV columns take precedence and fail
+  closed on out-of-range values; `Total Sky Cover` never matches the opaque
+  column. The estimate is location-independent, so the shared parsed-weather
+  path needs no site geometry, and it cuts the mean sky-temperature error
+  against measured infrared from `3.82` to `2.22 K` across 47 unique EPW
+  reference files. `CHECKPOINT_VERSION` remains `32`, and the OCHRE parity
+  corpus (all EPW weather) is bitwise unchanged. The four ResStock-CSV golden
+  manifests re-capture; see [docs/python.md](docs/python.md) under "Numeric
+  changes".
 
 - Added: operable-window natural-ventilation control. Every operable
   window carries a validated control policy with four modes:

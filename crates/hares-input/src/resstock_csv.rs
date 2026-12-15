@@ -49,8 +49,8 @@ use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
 use hares_physics::constants::{ISA_LAPSE_COEFFICIENT, ISA_PRESSURE_EXPONENT};
 
 use crate::epw::{
-    SkyTempModel, compute_sky_temp_c, doe2_ground_temp_from_monthly_avg, interpolate_ground_temp_c,
-    monthly_average_dry_bulb,
+    MAX_HORIZONTAL_INFRARED_W_M2, SkyTempModel, compute_sky_temp_c,
+    doe2_ground_temp_from_monthly_avg, interpolate_ground_temp_c, monthly_average_dry_bulb,
 };
 use crate::weather::{RecordLabel, WeatherDstDates, WeatherError, WeatherMeta, WeatherTimeSeries};
 
@@ -288,7 +288,15 @@ pub fn parse_resstock_csv_str(
         Vec::new()
     };
     let mut record_stamps: Vec<crate::weather::RecordStamp> = Vec::with_capacity(data_rows);
-    let mut record_times: Vec<NaiveDateTime> = Vec::with_capacity(data_rows);
+    // Only the solar cover estimator reads timestamps; an authoritative cover
+    // column avoids allocating this transient vector while still validating
+    // strictly increasing `date_time` via `previous_dt`.
+    let mut record_times: Vec<NaiveDateTime> = if col_indices.opaque_sky_cover.is_none() {
+        Vec::with_capacity(data_rows)
+    } else {
+        Vec::new()
+    };
+    let mut previous_dt: Option<NaiveDateTime> = None;
     let mut first_year: Option<i32> = None;
     // One scratch buffer reused for every row's fields.
     let mut fields: Vec<&str> = Vec::new();
@@ -322,12 +330,15 @@ pub fn parse_resstock_csv_str(
             })?,
         };
 
-        if record_times.last().is_some_and(|previous| dt <= *previous) {
+        if previous_dt.is_some_and(|previous| dt <= previous) {
             return Err(WeatherError::Validation(format!(
                 "row {row_num}: date_time must be strictly increasing: {dt_str}"
             )));
         }
-        record_times.push(dt);
+        previous_dt = Some(dt);
+        if col_indices.opaque_sky_cover.is_none() {
+            record_times.push(dt);
+        }
 
         // ResStock uses end-of-interval timestamps (01:00 = hour 1).
         // EPW convention: hour 1..=24. ResStock 00:00 → hour 24 of prev day.
@@ -394,16 +405,16 @@ pub fn parse_resstock_csv_str(
         }
 
         // Optional authoritative columns, when the header carries them: the
-        // infrared intensity is finite and strictly positive, and the opaque
-        // sky cover is in tenths on [0, 10]. Both fail closed, naming the row
-        // and the field.
+        // infrared intensity is finite on (0, 700] W/m^2, and the opaque sky
+        // cover is in tenths on [0, 10]. Both fail closed, naming the row and
+        // the field.
         let horizontal_infrared_value = match col_indices.horizontal_infrared {
             Some(index) => {
                 let value = parse_optional_number(fields[index], row_num, "horizontal_infrared")?;
-                if !(value.is_finite() && value > 0.0) {
+                if !(value.is_finite() && value > 0.0 && value <= MAX_HORIZONTAL_INFRARED_W_M2) {
                     return Err(WeatherError::Validation(format!(
-                        "row {row_num}: horizontal infrared radiation intensity must be finite \
-                         and positive W/m^2: {value}"
+                        "row {row_num}: horizontal infrared radiation intensity out of range \
+                         (0, {MAX_HORIZONTAL_INFRARED_W_M2}] W/m^2: {value}"
                     )));
                 }
                 value
@@ -1531,6 +1542,19 @@ Diffuse Horizontal Radiation [W/m2]
         assert!(matches!(err, WeatherError::Validation(_)), "{err:?}");
         assert!(err.to_string().contains("row 4"), "{err}");
         assert!(err.to_string().contains("strictly increasing"), "{err}");
+
+        // Strictly increasing timestamp validation still runs when an
+        // authoritative `Opaque Sky Cover` column bypasses the solar estimator.
+        let cover_header = header_with(&["Opaque Sky Cover [tenths]"]);
+        let cover_rows: Vec<String> = duplicate_rows
+            .iter()
+            .map(|row| format!("{row},5.0"))
+            .collect();
+        let err = parse_resstock_csv_str(&csv_with(&cover_header, &cover_rows), 0.0, 0.0, 0.0, 0.0)
+            .expect_err("a duplicate timestamp must still fail with authoritative cover");
+        assert!(matches!(err, WeatherError::Validation(_)), "{err:?}");
+        assert!(err.to_string().contains("row 4"), "{err}");
+        assert!(err.to_string().contains("strictly increasing"), "{err}");
     }
 
     /// A leading or trailing dark run holds the nearest daytime estimate, so a
@@ -1709,6 +1733,13 @@ Diffuse Horizontal Radiation [W/m2]
                 30.0,
                 0.625,
             ),
+            // The infrared upper bound is inclusive at 700 W/m^2.
+            (
+                &["Horizontal Infrared Radiation Intensity [W/m2]"],
+                &["700.0"],
+                700.0,
+                0.625,
+            ),
             (&["Opaque Sky Cover [tenths]"], &["7.0"], 0.0, 7.0),
             // The cover range is inclusive: zero and ten tenths are valid.
             (&["opaque sky cover [tenths]"], &["0.0"], 0.0, 0.0),
@@ -1785,21 +1816,35 @@ Diffuse Horizontal Radiation [W/m2]
     }
 
     /// Invalid optional values fail closed with a located validation error.
-    /// Malformed values are parse failures, while non-finite values are
-    /// validation failures.
+    /// Malformed values are parse failures, while non-finite and out-of-range
+    /// values (including infrared above the 700 W/m^2 ceiling) are validation
+    /// failures.
     #[test]
     fn optional_authoritative_columns_fail_closed_on_invalid_values() {
         let ir_header = header_with(&["Horizontal Infrared Radiation Intensity [W/m2]"]);
         let cover_header = header_with(&["Opaque Sky Cover [tenths]"]);
-        let cases: &[(&str, &str, &str)] = &[
-            (ir_header.as_str(), "0.0", "horizontal infrared"),
-            (ir_header.as_str(), "-5.0", "horizontal infrared"),
-            (ir_header.as_str(), "nan", "horizontal infrared"),
-            (cover_header.as_str(), "-0.1", "opaque sky cover"),
-            (cover_header.as_str(), "10.1", "opaque sky cover"),
-            (cover_header.as_str(), "inf", "opaque sky cover"),
+        let cases: &[(&str, &str, &str, &str)] = &[
+            (ir_header.as_str(), "0.0", "horizontal infrared", "(0, 700]"),
+            (
+                ir_header.as_str(),
+                "-5.0",
+                "horizontal infrared",
+                "(0, 700]",
+            ),
+            (
+                ir_header.as_str(),
+                "700.01",
+                "horizontal infrared",
+                "(0, 700]",
+            ),
+            (ir_header.as_str(), "1e9", "horizontal infrared", "(0, 700]"),
+            (ir_header.as_str(), "nan", "horizontal infrared", "(0, 700]"),
+            (ir_header.as_str(), "inf", "horizontal infrared", "(0, 700]"),
+            (cover_header.as_str(), "-0.1", "opaque sky cover", "[0, 10]"),
+            (cover_header.as_str(), "10.1", "opaque sky cover", "[0, 10]"),
+            (cover_header.as_str(), "inf", "opaque sky cover", "[0, 10]"),
         ];
-        for (header, value, field) in cases {
+        for (header, value, field, range) in cases {
             let csv = csv_with(header, &daytime_rows(&[value]));
             let err = parse_resstock_csv_str(&csv, 0.0, 0.0, 0.0, 0.0)
                 .expect_err("an invalid optional value must fail");
@@ -1810,6 +1855,10 @@ Diffuse Horizontal Radiation [W/m2]
             assert!(
                 err.to_string().contains(field),
                 "case {value}: the error names the field: {err}"
+            );
+            assert!(
+                err.to_string().contains(range),
+                "case {value}: the error names the valid range {range}: {err}"
             );
             assert!(
                 err.to_string().contains("row 2"),

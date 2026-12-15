@@ -3920,16 +3920,16 @@ initializes every record's missing cover to the same `5.0` default.
 
 When the CSV header does carry an authoritative field, the measured value
 wins, with EnergyPlus's sky-temperature precedence: `Horizontal Infrared
-Radiation Intensity` (finite and positive; at or above `50.0 W/m²` it drives
-the sky temperature directly) and `Opaque Sky Cover` (finite in
-`[0.0, 10.0]` tenths, consumed by the Clark-Allen and Walton cascade on rows
-below the infrared threshold) are matched case-insensitively, a duplicate
-header or an out-of-range value fails closed, and `Total Sky Cover` never
-matches the opaque column: Kasten-Czeplak's `C^3.4` relation was calibrated
-against total cover, and substituting it for the thermal-IR opacity measure
-would invert the very confusion the estimation exists to avoid. Cover and
-infrared are stored on the weather series, so resampling propagates them and
-recomputes sky temperature; no downstream consumer reads a sky temperature
+Radiation Intensity` (finite in `(0.0, 700.0] W/m²`, matching the EPW ceiling;
+at or above `50.0 W/m²` it drives the sky temperature directly) and `Opaque Sky
+Cover` (finite in `[0.0, 10.0]` tenths, consumed by the Clark-Allen and Walton
+cascade on rows below the infrared threshold) are matched case-insensitively,
+a duplicate header or an out-of-range value fails closed, and `Total Sky Cover`
+never matches the opaque column: Kasten-Czeplak's `C^3.4` relation was
+calibrated against total cover, and substituting it for the thermal-IR opacity
+measure would invert the very confusion the estimation exists to avoid. Cover
+and infrared are stored on the weather series, so resampling propagates them
+and recomputes sky temperature; no downstream consumer reads a sky temperature
 that predates the cover it was computed from.
 
 The estimate is deliberately location-independent: every production path
