@@ -143,7 +143,9 @@ pub struct VariableDef {
     /// The column name. Borrowed in the static tables, owned for
     /// per-equipment expansions.
     pub name: Cow<'static, str>,
-    /// The variable's reporting unit; serialises as `Unit::symbol()`.
+    /// The variable's reporting unit. Serialises as the `Unit` variant
+    /// name; the Arrow field metadata and the pinned kind table use
+    /// `Unit::symbol()` instead.
     pub unit: Unit,
     /// The variable's kind.
     pub kind: VariableKind,
@@ -686,7 +688,7 @@ pub fn build_catalogue(input: &CatalogueInput) -> Result<Catalogue, CatalogueErr
             ),
             (
                 bus_net_reactive_power_column,
-                Unit::VoltAmpereReactive,
+                Unit::KilovoltAmpereReactive,
                 VariableKind::Power,
                 Aggregation::Mean,
                 Sampling::IntervalMean,
@@ -1504,7 +1506,7 @@ static CORE_OUTPUT_VARIABLES: &[(&str, VariableDef)] = &[
         REACTIVE_SUFFIX,
         VariableDef {
             name: Cow::Borrowed(REACTIVE_SUFFIX),
-            unit: Unit::VoltAmpereReactive,
+            unit: Unit::KilovoltAmpereReactive,
             kind: VariableKind::Power,
             aggregation: Aggregation::Mean,
             sampling: Sampling::IntervalMean,
@@ -1750,7 +1752,6 @@ static DIAGNOSTICS_ELECTRICAL_NET_W: VariableDef = diagnostics_variable!(
 );
 static DIAGNOSTICS_ELECTRICAL_NET_VAR: VariableDef = diagnostics_variable!(
     "electrical_net_var",
-    // Dimensionally W; the enum's reactive spelling is the kVAR one.
     Unit::VoltAmpereReactive,
     VariableKind::Power,
     Aggregation::Mean,
@@ -2213,7 +2214,7 @@ static DWELLING_VARIABLES: &[(&str, VariableDef, u8, bool)] = &[
         "Total Reactive Power (kVAR)",
         VariableDef {
             name: Cow::Borrowed("Total Reactive Power (kVAR)"),
-            unit: Unit::VoltAmpereReactive,
+            unit: Unit::KilovoltAmpereReactive,
             kind: VariableKind::Power,
             aggregation: Aggregation::Mean,
             sampling: Sampling::IntervalMean,

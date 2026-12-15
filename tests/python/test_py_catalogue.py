@@ -111,6 +111,32 @@ def test_catalogue_json_round_trips(result) -> None:
     assert [v.name for v in rebuilt] == [v.name for v in catalogue]
 
 
+def test_catalogue_json_round_trips_reactive_units() -> None:
+    """The ``var`` and ``kVAR`` units survive a to_json/from_json round
+    trip: a diagnostics-requesting dwelling declares ``electrical_net_var``
+    as ``var`` and ``Total Reactive Power (kVAR)`` as ``kVAR``, and the
+    rebuilt catalogue carries both unchanged."""
+    import json
+
+    from hares import Catalogue
+
+    catalogue = build(result_config(diagnostics=True)).catalogue()
+    reactive = {v.name: v.unit for v in catalogue if v.unit in ("var", "kVAR")}
+    assert reactive.get("electrical_net_var") == "var"
+    assert reactive.get("Total Reactive Power (kVAR)") == "kVAR"
+
+    payload = catalogue.to_json()
+    definitions = json.loads(payload)
+    units_by_name = {definition["name"]: definition["unit"] for definition in definitions}
+    assert units_by_name["electrical_net_var"] == "VoltAmpereReactive"
+    assert units_by_name["Total Reactive Power (kVAR)"] == "KilovoltAmpereReactive"
+
+    rebuilt = Catalogue.from_json(payload)
+    rebuilt_reactive = {v.name: v.unit for v in rebuilt if v.unit in ("var", "kVAR")}
+    assert rebuilt_reactive == reactive
+    assert rebuilt.digest() == catalogue.digest()
+
+
 def test_enum_codes_decode_to_labels(result) -> None:
     """An enum variable's labels decode the column's codes: every code in
     the frame is an index into the variable's label list."""

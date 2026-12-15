@@ -862,6 +862,26 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-15: reactive power is split into its base SI unit and the OCHRE
+  reporting spelling. `Unit::VoltAmpereReactive` is now the base SI `var`
+  with identity `from_si`/`to_si`, and the new
+  `Unit::KilovoltAmpereReactive` is `kVAR` with `/ 1000` and `* 1000`. The
+  diagnostics column `electrical_net_var` therefore emits SI `var`
+  instead of `kVAR`, removing its former 1000x under-reporting; for
+  example, the `cz4a_ashp_hpwh` midnight hour's
+  step 7 moves from `3.8418` to `3841.8347`. Every OCHRE/calibration
+  `kVAR` reporting column (the total and the per-equipment reactive power
+  columns) keeps its `kVAR` unit and numeric values. The equipment
+  telemetry key `reactive_power_kvar` keeps its legacy name and SI `var`
+  numeric values, and the calibration
+  `hares:units["reactive_power_var"]` Arrow metadata now reads `var`
+  instead of `kVAR`. No golden manifest moves: all twelve `frame_golden`
+  manifests stay strictly 0-ULP bitwise identical in the default and DST
+  profiles. The `cz4a_ashp_hpwh` fixture's pinned per-step diagnostics
+  snapshot (`crates/hares-core/tests/fixtures/diagnostics_cz4a.csv`) is
+  recaptured from the live run with only the `electrical_net_var` column
+  changed across all 60 rows.
+
 - 2026-12-14: the heat pump water heater's COP and capacity performance
   curves evaluate over an inlet wet-bulb domain of `(0.0, 100.0)` C,
   replacing the legacy `(5.0, 45.0)` C bounds. This matches the

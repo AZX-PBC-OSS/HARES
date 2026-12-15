@@ -299,6 +299,29 @@ class TestSchema:
         for name in table.column_names:
             assert streamed.column(name).to_pylist() == table.column(name).to_pylist()
 
+    def test_reactive_power_is_labelled_si_var_and_matches_stepped_telemetry(self):
+        """The calibration table labels ``reactive_power_var`` as the base
+        SI ``var``, and its values equal a direct stepped run's telemetry
+        over the same source: the Arrow metadata names the quantity the
+        engine actually publishes."""
+        source = make_source()
+        run = evaluate(source, observation_fields=["reactive_power_var"], seed=42)
+        table = cast(Any, ipc_table(run))
+        metadata = {k.decode(): v.decode() for k, v in table.schema.metadata.items()}
+        assert json.loads(metadata["hares:units"]) == {"reactive_power_var": "var"}
+
+        values = table.column("reactive_power_var").to_pylist()
+        assert any(value != 0.0 for value in values), (
+            "the source's hour carries nonzero reactive power"
+        )
+
+        stepped = make_source(config=cal_config(master_seed=42))
+        direct = []
+        for _ in range(run.rows):
+            stepped.step()
+            direct.append(stepped.telemetry().reactive_power_var)
+        assert values == direct, "the calibration values are the stepped telemetry's"
+
     def test_provenance_carries_the_source_input_records(self):
         """Every period's provenance names the source parse's input
         records (the HPXML, schedule and weather digests): the reuse path

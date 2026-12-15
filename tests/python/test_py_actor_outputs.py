@@ -25,6 +25,8 @@ WEATHER = str(FIXTURE / "weather.epw")
 DEFAULTS = str(ROOT / "python" / "hares" / "defaults")
 
 POWER_COLUMN = "actor:Probe:probe_power_w"
+REACTIVE_VAR_COLUMN = "actor:ReactiveOutputActor:reactive_var"
+REACTIVE_KVAR_COLUMN = "actor:ReactiveOutputActor:reactive_kvar"
 MODE_COLUMN = "actor:Probe:probe_mode"
 LEVEL_COLUMN = "actor:Probe:probe_level"
 
@@ -108,6 +110,112 @@ def test_python_actor_output_variable_appears_with_unit():
     assert (df[POWER_COLUMN] == 7.5).all(), "the published value lands in the column"
     metadata = _schema_field_metadata(result, POWER_COLUMN)
     assert metadata[b"unit"] == b"W", "the catalogue carries the declared unit"
+
+
+def test_python_actor_reactive_units_scale_si_and_label_metadata():
+    """An actor's ``var`` and ``kVAR`` power channels both carry SI var
+    into the row writer, which converts once through the declared unit: the
+    ``var`` column keeps ``2500.0`` and the ``kVAR`` column scales it to
+    ``2.5``, with matching catalogue and Arrow field units."""
+    from hares import OutputVariable
+
+    class ReactiveOutputActor(Actor):
+        def __init__(self):
+            super().__init__()
+            self.name = "ReactiveOutputActor"
+
+        def output_variables(self):
+            return [
+                OutputVariable("reactive_var", "var", "power", description="SI var"),
+                OutputVariable(
+                    "reactive_kvar", "kVAR", "power", description="reporting kVAR"
+                ),
+            ]
+
+        def decide(self, env):
+            self.set_output("reactive_var", 2500.0)
+            self.set_output("reactive_kvar", 2500.0)
+            return []
+
+    dw = _dwelling(_report_config())
+    dw.add_actor(ReactiveOutputActor())
+    dw.initialize()
+    result = dw.simulate()
+    df = result.reports[0].table()
+
+    assert df.height == 96, "the actor publishes one row per step"
+    assert REACTIVE_VAR_COLUMN in df.columns and REACTIVE_KVAR_COLUMN in df.columns
+    assert (df[REACTIVE_VAR_COLUMN] == 2500.0).all(), "the SI var slot keeps the value"
+    assert (df[REACTIVE_KVAR_COLUMN] == 2.5).all(), "the kVAR slot scales the value"
+    assert result.catalogue[REACTIVE_VAR_COLUMN].unit == "var"
+    assert result.catalogue[REACTIVE_KVAR_COLUMN].unit == "kVAR"
+    assert _schema_field_metadata(result, REACTIVE_VAR_COLUMN)[b"unit"] == b"var"
+    assert _schema_field_metadata(result, REACTIVE_KVAR_COLUMN)[b"unit"] == b"kVAR"
+
+
+def test_python_actor_rejects_case_folded_reactive_units():
+    """The reactive unit spellings are exact: ``VAR`` and ``kvar`` are not
+    the base SI ``var`` or the reporting ``kVAR``."""
+    from hares import OutputVariable
+
+    for bad in ("VAR", "kvar"):
+        with pytest.raises(ValueError, match="unit"):
+            OutputVariable("reactive_var", bad, "power")
+
+
+@pytest.mark.parametrize(
+    ("unit", "kind", "aggregation", "across_homes"),
+    [
+        ("C", "power", None, None),
+        ("kg/kg", "power", None, None),
+        ("var", "energy", None, None),
+        ("kW", "energy", None, None),
+        ("C", "energy", None, None),
+        ("W", "quantity", "mean", "sum"),
+        ("var", "state", None, None),
+        ("kVAR", "ratio", None, None),
+        ("kWh", "state", None, None),
+        ("J", "temperature", None, None),
+    ],
+)
+def test_python_actor_rejects_mismatched_power_or_energy_unit_and_kind(
+    unit: str,
+    kind: str,
+    aggregation: str | None,
+    across_homes: str | None,
+):
+    """Power kinds require power units, power units require ``power``,
+    energy kinds require energy units, and energy units require ``energy``
+    (step flow) or ``quantity`` (stored stock)."""
+    from hares import OutputVariable
+
+    with pytest.raises(ValueError, match="unit"):
+        OutputVariable(
+            "x",
+            unit,
+            kind,
+            aggregation=aggregation,
+            across_homes=across_homes,
+        )
+
+
+def test_python_actor_accepts_energy_units_for_step_energy_and_stock_quantity():
+    """Energy units (``kWh``, ``J``) are valid for both step energy flows
+    (``kind='energy'``) and stored energy stocks (``kind='quantity'``)."""
+    from hares import OutputVariable
+
+    step_kwh = OutputVariable("step_energy_kwh", "kWh", "energy")
+    step_j = OutputVariable("step_energy_j", "J", "energy")
+    stock_kwh = OutputVariable(
+        "stored_energy_kwh",
+        "kWh",
+        "quantity",
+        aggregation="mean",
+        across_homes="sum",
+    )
+    assert step_kwh.unit == "kWh" and step_kwh.kind == "energy"
+    assert step_j.unit == "J" and step_j.kind == "energy"
+    assert stock_kwh.unit == "kWh" and stock_kwh.kind == "quantity"
 
 
 def test_python_actor_enum_output_decodes_labels():

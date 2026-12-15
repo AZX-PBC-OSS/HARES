@@ -42,11 +42,11 @@ impl ObservationSource {
             | ObservationKind::SetpointHeat { .. }
             | ObservationKind::SetpointCool { .. } => hares_types::Unit::Celsius,
             ObservationKind::OutdoorHumidityRatio => hares_types::Unit::KilogramPerKilogram,
-            ObservationKind::TotalPowerKw
-            | ObservationKind::GridInterchangeKw
+            ObservationKind::TotalPowerW
+            | ObservationKind::GridInterchangeW
             | ObservationKind::ZoneEnergyBalance { .. }
             | ObservationKind::EquipmentPower { .. } => hares_types::Unit::Watt,
-            ObservationKind::ReactivePowerKvar => hares_types::Unit::VoltAmpereReactive,
+            ObservationKind::ReactivePowerVar => hares_types::Unit::VoltAmpereReactive,
             ObservationKind::Islanded => hares_types::Unit::Boolean,
             ObservationKind::GridFrequencyHz | ObservationKind::NominalFrequencyHz => {
                 hares_types::Unit::Hertz
@@ -78,9 +78,9 @@ pub(crate) enum SetpointSide {
 pub(crate) enum ObservationKind {
     OutdoorTemp,
     OutdoorHumidityRatio,
-    TotalPowerKw,
-    ReactivePowerKvar,
-    GridInterchangeKw,
+    TotalPowerW,
+    ReactivePowerVar,
+    GridInterchangeW,
     Islanded,
     BusVoltagePu,
     /// The instantaneous grid frequency (Hz): the service frequency or a
@@ -304,13 +304,13 @@ fn resolve_field(
         return Ok(ObservationKind::OutdoorHumidityRatio);
     }
     if field == "total_power_w" {
-        return Ok(ObservationKind::TotalPowerKw);
+        return Ok(ObservationKind::TotalPowerW);
     }
     if field == "reactive_power_var" {
-        return Ok(ObservationKind::ReactivePowerKvar);
+        return Ok(ObservationKind::ReactivePowerVar);
     }
     if field == "grid_interchange_w" {
-        return Ok(ObservationKind::GridInterchangeKw);
+        return Ok(ObservationKind::GridInterchangeW);
     }
     if field == "islanded" {
         return Ok(ObservationKind::Islanded);
@@ -542,9 +542,9 @@ fn telemetry_read(
     Ok(match &source.kind {
         ObservationKind::OutdoorTemp => telemetry.outdoor_temp_c,
         ObservationKind::OutdoorHumidityRatio => telemetry.outdoor_humidity_ratio,
-        ObservationKind::TotalPowerKw => telemetry.total_power_w,
-        ObservationKind::ReactivePowerKvar => telemetry.reactive_power_var,
-        ObservationKind::GridInterchangeKw => telemetry.grid_interchange_w,
+        ObservationKind::TotalPowerW => telemetry.total_power_w,
+        ObservationKind::ReactivePowerVar => telemetry.reactive_power_var,
+        ObservationKind::GridInterchangeW => telemetry.grid_interchange_w,
         ObservationKind::Islanded => telemetry.islanded as u8 as f64,
         ObservationKind::BusVoltagePu => telemetry.bus_voltage_pu,
         ObservationKind::GridFrequencyHz => telemetry.grid_frequency_hz,

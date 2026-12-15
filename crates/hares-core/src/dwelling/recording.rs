@@ -911,7 +911,8 @@ fn write_diagnostics_row(
             thermal.map_or(0.0, |t| t.heat().latent_w),
         );
     }
-    // The diagnostics CSV's reporting names convert once from SI here.
+    // The diagnostics columns are SI watts and vars; the row writer's
+    // `from_si` is the identity for both units.
     writer.write(
         diag.electrical_net_w,
         ports.electrical_totals().net_active_w(),
