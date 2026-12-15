@@ -2456,3 +2456,50 @@ the references' differing scopes.
   `hpxml_ief_without_type_fails_resolution`,
   `hpxml_invalid_or_empty_dehumidifier_type_fails_resolution`,
   `hpxml_systems_hvac_dehumidifier_fails_resolution`).
+
+## D-047: The automatic-comfort natural-ventilation gate uses a fixed configured base temperature, not the setpoint midpoint
+
+- **Quantity:** the base temperature the `automatic_comfort`
+  natural-ventilation comfort gate requires the zone to exceed:
+  a fixed validated configuration field versus a value derived from the
+  scheduled thermostat setpoints.
+- **Reference behavior:** OCHRE derives the base from the thermostat
+  whenever both scheduled setpoints exist
+  (`Envelope.py:1228-1230`,
+  `t_base = (self.heating_setpoint + self.cooling_setpoint) / 2`),
+  falling back to the fixed `_T_BASE_C = 73 °F` only when a setpoint
+  is missing (`Envelope.py:611-612`). Its ventilation gate therefore
+  tracks the scheduled setpoints, and shifts when demand response or a
+  schedule moves them.
+- **HARES behavior:** `t_base_c` is an explicit validated
+  configuration field defaulting to `22.778 °C` (73 °F, OCHRE's
+  own fallback constant), independent of the thermostat setpoints.
+  The `scheduled` and `forced_open` modes reject it and bypass the
+  comfort gate entirely; `no_vent` disables ventilation outright.
+- **Justification:** class (c). The AFN foundation's comfort gate is a
+  pure function of validated configuration, weather, and the step's
+  stateless schedule row, so the ventilation policy never moves when a
+  demand-response event or a schedule change shifts the setpoints, and
+  the gate cannot become stale across the step pipeline's control
+  passes: the non-committing preview and the committing
+  `update_control` resolve the same base because neither derives it
+  from evolving thermostat state. For fixed setpoints, a caller can
+  recover OCHRE's midpoint by computing it in the configuration (the
+  Python surface accepts any finite `t_base_c`). HARES does not track
+  later setpoint-schedule or demand-response changes into that fixed
+  field. The fixed default is OCHRE's own fallback constant, so
+  setpoint-free homes agree by construction.
+- **Measured impact:** a home whose scheduled setpoint midpoint
+  differs from 22.778 °C gates differently: heating 22.0 °C and
+  cooling 25.0 °C give a 23.5 °C OCHRE base, so OCHRE suppresses
+  ventilation in the 22.778 °C to 23.5 °C band where HARES allows it.
+  No golden manifest moves from this ledger entry: the fixed base is
+  the standing behavior the manifests already pin (the re-captures
+  recorded in `docs/python.md` attribute their own interlock and
+  diagnostic-closure movements).
+- **Pinning tests:** `crates/hares-input/src/natural_ventilation.rs`
+  (the mode-dependent defaults: `t_base_c` defaulting to
+  `22.778`, rejected outside `automatic_comfort`) and
+  `crates/hares-envelope/src/thermal_solver/infiltration.rs` (the
+  comfort gate closing at the fixed base against a 22.778 °C
+  fixture).

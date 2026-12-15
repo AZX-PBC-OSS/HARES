@@ -433,6 +433,82 @@ dw.initialize()
 # PV #1: 6000 W nameplate, capped at 2000 W. PV #2: 4000 W, capped at 500 W.
 ```
 
+## Natural ventilation
+
+Operable windows carry a validated control policy: the frozen
+`NaturalVentilationConfig`, accepted as the keyword-only
+`natural_ventilation=` argument on `Dwelling.from_hpxml` and
+`DwellingBlueprint.from_hpxml`, or set on a builder with
+`DwellingBlueprint.set_natural_ventilation(config)` (pass `None` to
+clear). Supplying both the keyword and an
+`overrides["natural_ventilation"]` entry fails with `ValueError`.
+
+There are four modes. `automatic_comfort` (the default) opens the
+windows only while the zone is warmer than both the outdoors and
+`t_base_c` (default `22.778` °C), applies the outdoors humidity gate
+(default `0.0115` kg/kg, clear with an explicit `None`), optional
+`min_outdoor_temp_c` / `max_outdoor_temp_c` cutoffs, and a `max_ach`
+cap (default `20.0`). `scheduled` rides a stateless schedule dict and
+bypasses the comfort gate; its outdoor cutoffs default off and can be
+configured explicitly. `forced_open` opens to
+`open_fraction` (default `0.20`) with no schedule. `no_vent` disables
+natural ventilation outright. Every mode takes `close_on_hvac`
+(default `True`: the windows close while an indoor space-conditioning
+unit is calling or will deliver; set `False` to allow simultaneous
+open-window ventilation) and honors `UnavailablePeriod` availability.
+With neither the keyword nor a reserved override, a dwelling with
+operable windows assembles the `automatic_comfort` policy; a dwelling
+without operable windows reports `None`.
+
+```python
+from datetime import timedelta
+from hares import Dwelling, DwellingBlueprint, NaturalVentilationConfig, SimulationConfig
+
+config = SimulationConfig(start_time="2023-06-01", duration=timedelta(days=1))
+
+# Night-flush scheduled ventilation, allowed to run beside HVAC delivery.
+night_flush = NaturalVentilationConfig(
+    mode="scheduled",
+    schedule={
+        "kind": "daily_profile",
+        "weekday": [0.0] * 8 + [1.0] * 8 + [0.0] * 8,
+        "weekend": [0.0] * 8 + [1.0] * 8 + [0.0] * 8,
+    },
+    close_on_hvac=False,
+)
+dw = Dwelling.from_hpxml(
+    "building.xml",
+    None,
+    "weather.epw",
+    config=config,
+    natural_ventilation=night_flush,
+)
+
+# Or on a blueprint, before the freeze:
+blueprint = DwellingBlueprint.from_hpxml(
+    "building.xml", None, "weather.epw", config=config
+)
+blueprint.set_natural_ventilation(
+    NaturalVentilationConfig(mode="forced_open", open_fraction=1.0)
+)
+dw = blueprint.build()
+```
+
+The resolved policy reads back from the built dwelling:
+`resolved_model()["natural_ventilation"]` reports `mode`,
+`open_fraction`, `close_on_hvac`, `t_base_c` (set only in
+`automatic_comfort`), `min_outdoor_temp_c`, `max_outdoor_temp_c`,
+`max_outdoor_humidity_ratio`, `max_ach`, `schedule_kind`, the terrain
+class, and the per-aperture AFN geometry (`openings`). `schedule_kind`
+names the resolved schedule in its label spelling (`"daily profile"`,
+`"column reference"`, `"solar aware"`, `"time windows"`, or `None`
+when the policy reads no schedule); the schedule you *supply* is one
+of the tagged `NaturalVentilationSchedule` dicts, whose `kind` spells
+the same four snake_case (`daily_profile`, `column_ref`,
+`solar_aware`, `time_windows`). A constant opening fraction is
+`forced_open` with its `open_fraction`, not a constant schedule, and a
+`kind = "constant"` dict is refused with that guidance.
+
 ## EV driver mode
 
 `EV` takes a keyword-only `driver_mode` and reports the configured value

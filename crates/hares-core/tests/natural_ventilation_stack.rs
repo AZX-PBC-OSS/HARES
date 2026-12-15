@@ -946,7 +946,7 @@ fn natural_ventilation_checkpoint_restore_matches_continuous_run() {
             split.step().expect("the split warm-in step succeeds");
         }
         let checkpoint = split.save_checkpoint().expect("the checkpoint saves");
-        assert_eq!(checkpoint.format_version, 31);
+        assert_eq!(checkpoint.format_version, 32);
         let mut restored = ventilation_checkpoint_dwelling(case);
         restored
             .load_checkpoint(checkpoint)
@@ -1259,7 +1259,23 @@ fn midband_setpoint_change_closes_before_ideal_delivery() {
 /// reopen them rather than leaving the stale ideal-only closure in place.
 #[test]
 fn load_shed_reopens_after_midband_ideal_closure() {
-    let mut dwelling = synthetic_interlock_dwelling(5.0, 39.0, 4.0, true);
+    let mut baseline = synthetic_interlock_dwelling(22.0, 39.0, 4.0, true);
+    let baseline_result = baseline
+        .step()
+        .expect("the baseline mid-band step succeeds");
+    assert!(
+        baseline_result.hvac_heating_w > 0.0,
+        "the baseline must exercise positive mid-band ideal delivery"
+    );
+    assert_eq!(
+        baseline
+            .thermal_solver()
+            .last_prepared_natural_vent_flow_m3_s(),
+        0.0,
+        "the control must exercise ideal-only closure before the load shed"
+    );
+
+    let mut dwelling = synthetic_interlock_dwelling(22.0, 39.0, 4.0, true);
     let name = first_mode_overridable_indoor_hvac(&dwelling);
     dwelling
         .add_actor(Box::new(IndoorHvacSignalActor {
@@ -1271,12 +1287,76 @@ fn load_shed_reopens_after_midband_ideal_closure() {
 
     let result = dwelling.step().expect("the load-shed step succeeds");
     assert_eq!(result.hvac_heating_w, 0.0);
+    assert_eq!(
+        dwelling.health().rejected_control_signals,
+        0,
+        "the ideal unit must accept its load-fraction control"
+    );
     assert!(
         dwelling
             .thermal_solver()
             .last_prepared_natural_vent_flow_m3_s()
             > 0.0,
         "the suppressed ideal-only delivery must not leave the windows closed"
+    );
+}
+
+/// Restoring an ideal unit from a zero load fraction during actor dispatch
+/// must size its new mid-band delivery against closed windows, just like the
+/// opposite load-shed transition must reopen them.
+#[test]
+fn load_restoration_closes_before_midband_ideal_delivery() {
+    let mut dwelling = synthetic_interlock_dwelling(20.0, 39.0, 4.0, true);
+    let name = first_mode_overridable_indoor_hvac(&dwelling);
+    dwelling.apply_control(&name, ControlSignal::LoadFraction { fraction: 0.0 });
+    dwelling
+        .add_actor(Box::new(IndoorHvacSignalActor {
+            target: DispatchTarget::ByName(name.as_str().into()),
+            signal: ControlSignal::LoadFraction { fraction: 1.0 },
+            priority: PriorityTier::Grid,
+        }))
+        .expect("the load-restoration actor registers");
+
+    let evaluations_before = dwelling.thermal_solver().environment_evaluations();
+    let result = dwelling.step().expect("the load-restoration step succeeds");
+    assert!(
+        result.hvac_heating_w > 0.0,
+        "the restored mid-band ideal unit delivers heat"
+    );
+    assert_eq!(
+        dwelling.health().rejected_control_signals,
+        0,
+        "both load-fraction controls must reach the ideal unit"
+    );
+    assert_eq!(
+        dwelling.thermal_solver().environment_evaluations() - evaluations_before,
+        1,
+        "the closed re-prepare must reuse the step's environment capture"
+    );
+    let zone_c = result
+        .zone_temperatures_c
+        .iter()
+        .map(|(_, temperature_c)| *temperature_c)
+        .next()
+        .expect("the synthetic dwelling has one zone");
+    assert!(
+        (zone_c - 20.0).abs() < 0.05,
+        "the delivered request must come from the closed solve and reach 20 C, got {zone_c} C"
+    );
+    assert_eq!(
+        dwelling
+            .thermal_solver()
+            .last_prepared_natural_vent_flow_m3_s(),
+        0.0,
+        "the final ideal-capacity solve must use closed windows"
+    );
+    assert_eq!(
+        dwelling
+            .thermal_solver()
+            .component_gains()
+            .natural_vent_m3_s,
+        0.0,
+        "the restored delivery must integrate against the same closed windows"
     );
 }
 
@@ -1371,5 +1451,97 @@ fn active_dehumidifier_closes_the_windows() {
     assert_eq!(
         gains.natural_vent_m3_s, 0.0,
         "the actual standalone dehumidifier also closes the integrated airflow"
+    );
+}
+
+/// The committed-Tz diagnostic closure through the assembled dwelling: the
+/// reported airflow gains must re-evaluate against the post-step zone
+/// temperature the integration committed, not the pre-step temperature the
+/// airflow solve read. The synthetic interlock fixture carries no forced
+/// ventilation, so its prepared natural-ventilation flow is the flow the
+/// gain's conductance used, and the gain must equal the conductance times
+/// the committed driving gap exactly. The identity is asserted on idle
+/// open-window steps, on a step where the HVAC delivers with
+/// `close_on_hvac = false` (open windows beside active delivery), and the
+/// interlocked step's gain must be exactly zero.
+#[test]
+fn airflow_diagnostics_close_at_the_committed_zone_temperature_through_the_dwelling() {
+    use hares_physics::air_properties::moist_air_density_kg_m3;
+    use hares_physics::constants::CP_DRY_AIR_J_KG_K;
+
+    let assert_closes = |dwelling: &Dwelling, label: String| {
+        let weather = &dwelling.latest_env().weather;
+        let t_out = weather.outdoor_temp_c;
+        let rho =
+            moist_air_density_kg_m3(weather.pressure_pa(), t_out, weather.outdoor_humidity_ratio);
+        let flow_m3_s = dwelling
+            .thermal_solver()
+            .last_prepared_natural_vent_flow_m3_s();
+        let t_committed = dwelling
+            .thermal_solver()
+            .zone_temperatures_c()
+            .into_iter()
+            .next()
+            .expect("the synthetic interlock dwelling has one zone")
+            .1;
+        let gains = dwelling.thermal_solver().component_gains();
+        // The gain's conductance was built as `rho * flow * cp` in that
+        // order, so the recomputation repeats it; the recomputed gain itself
+        // multiplies the committed driving gap.
+        let expected_w = rho * flow_m3_s * CP_DRY_AIR_J_KG_K * (t_out - t_committed);
+        assert!(
+            (gains.natural_ventilation_w - expected_w).abs() <= 1e-9 * expected_w.abs().max(1.0),
+            "{label}: the natural-ventilation gain must close at the committed \
+             zone temperature: reported {} W, expected {expected_w} W \
+             (t_out {t_out} C, committed {t_committed} C, flow {flow_m3_s} m3/s)",
+            gains.natural_ventilation_w
+        );
+        let decomposition_w =
+            gains.infiltration_w + gains.ventilation_w + gains.natural_ventilation_w;
+        assert!(
+            (decomposition_w - gains.combined_airflow_sensible_w).abs() < 1e-9,
+            "{label}: the airflow components must partition the combined \
+             sensible gain: {} + {} + {} against {} W",
+            gains.infiltration_w,
+            gains.ventilation_w,
+            gains.natural_ventilation_w,
+            gains.combined_airflow_sensible_w
+        );
+    };
+
+    // Idle HVAC, windows open: the natural-ventilation coupling flows.
+    let mut open_idle = synthetic_interlock_dwelling(5.0, 39.0, 0.0, false);
+    for step in 0..3 {
+        open_idle
+            .step()
+            .unwrap_or_else(|err| panic!("step {step} succeeds: {err}"));
+        assert!(
+            open_idle
+                .thermal_solver()
+                .last_prepared_natural_vent_flow_m3_s()
+                > 0.0,
+            "step {step}: the open windows must carry natural-ventilation flow"
+        );
+        assert_closes(&open_idle, format!("open-window idle step {step}"));
+    }
+
+    // Active delivery with the interlock opted out: the windows stay open
+    // while the ideal unit delivers, and the gain still closes at the
+    // committed temperature on that same step.
+    let mut open_delivering = synthetic_interlock_dwelling(38.0, 39.0, 0.0, false);
+    step_until_heating(&mut open_delivering);
+    assert_closes(&open_delivering, "open-window heating step".to_string());
+
+    // Active delivery under the default interlock: the windows close, so the
+    // committed-temperature recomputation of the zero coupling is exact zero.
+    let mut interlocked = synthetic_interlock_dwelling(38.0, 39.0, 0.0, true);
+    step_until_heating(&mut interlocked);
+    assert_eq!(
+        interlocked
+            .thermal_solver()
+            .component_gains()
+            .natural_ventilation_w,
+        0.0,
+        "the interlocked step's natural-ventilation gain must be exactly zero"
     );
 }

@@ -348,3 +348,87 @@ class TestSubBusImmediateSwitchoverCheckpointResume:
         assert a.columns == b.columns
         for column in a.columns:
             assert a[column].to_list() == b[column].to_list(), column
+
+
+class TestNaturalVentilationCheckpointResume:
+    """A natural-ventilation policy with the default HVAC interlock survives
+    a mid-run checkpoint.
+
+    The ``cz4a`` fixture's heat pump calls across the January morning, so the
+    checkpointed midday state carries interlocked-closed window steps behind
+    it. The natural-ventilation control state is step-local transient by
+    design (it rides no checkpoint), so the restored run must reproduce the
+    uninterrupted run's frames and metrics bit for bit.
+    """
+
+    FIXTURE = Path(__file__).resolve().parent.parent / "fixtures" / "parity" / "cz4a_ashp_hpwh"
+    CHECKPOINT_STEP = 48  # noon of the 96-step January day
+
+    @pytest.fixture(scope="class")
+    @classmethod
+    def nv_runs(cls):
+        from hares import (
+            Destination,
+            Dwelling,
+            NaturalVentilationConfig,
+            ReportSpec,
+            Selection,
+        )
+
+        def build():
+            dw = Dwelling.from_hpxml(
+                str(cls.FIXTURE / "building.xml"),
+                str(cls.FIXTURE / "schedule.csv"),
+                str(cls.FIXTURE / "weather.epw"),
+                defaults=str(DEFAULTS),
+                bldg_id=1,
+                natural_ventilation=NaturalVentilationConfig(
+                    mode="forced_open", open_fraction=1.0
+                ),
+                config=SimulationConfig(
+                    start_time="2023-01-01T00:00:00-07:00",
+                    duration=24 * 3600,
+                    time_res=TIME_RES_S,
+                    metrics=True,
+                    reports=[
+                        ReportSpec("frame", Selection.verbosity(3), Destination.memory())
+                    ],
+                ),
+            )
+            dw.initialize()
+            return dw
+
+        continuous = build()
+        for _ in range(cls.CHECKPOINT_STEP):
+            continuous.step()
+        state = bytes(continuous.save_state())
+        continuous_result = continuous.simulate()
+
+        resumed = build()
+        resumed.load_state(state)
+        resumed_result = resumed.simulate()
+        return continuous_result, resumed_result
+
+    def test_frames_match_bitwise(self, nv_runs):
+        from test_py_replay import assert_frames_bitwise_equal
+
+        continuous_result, resumed_result = nv_runs
+        assert_frames_bitwise_equal(
+            continuous_result.reports[0].table(), resumed_result.reports[0].table()
+        )
+
+    def test_metrics_match_bitwise(self, nv_runs):
+        from test_py_replay import assert_metrics_bitwise_equal
+
+        continuous_result, resumed_result = nv_runs
+        assert continuous_result.metrics is not None
+        assert resumed_result.metrics is not None
+        assert_metrics_bitwise_equal(continuous_result.metrics, resumed_result.metrics)
+
+    def test_health_and_warnings_match(self, nv_runs):
+        continuous_result, resumed_result = nv_runs
+        assert [(w.source, w.message, w.step_index) for w in continuous_result.warnings] == [
+            (w.source, w.message, w.step_index) for w in resumed_result.warnings
+        ]
+        assert continuous_result.warnings_dropped == resumed_result.warnings_dropped
+        assert continuous_result.health == resumed_result.health

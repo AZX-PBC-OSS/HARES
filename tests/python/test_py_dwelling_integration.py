@@ -2151,3 +2151,49 @@ class TestNaturalVentilationModes:
         no_vent = self._ventilation_kwh(NaturalVentilationConfig(mode="no_vent"))
         assert scheduled_open < no_vent - 100.0
         assert scheduled_interlocked == pytest.approx(no_vent)
+
+    def test_blueprint_set_natural_ventilation_drives_the_keyword_physics(self) -> None:
+        """The blueprint path runs the same physics as the keyword path: a
+        dwelling built after ``set_natural_ventilation`` matches the
+        equivalent ``from_hpxml`` dwelling's ventilation load bit for bit and
+        sits well below the no-vent baseline."""
+        from hares import DwellingBlueprint, SimulationConfig
+
+        blueprint = DwellingBlueprint.from_hpxml(
+            self.HPXML,
+            self.SCHEDULE,
+            self.WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=1,
+            config=SimulationConfig(
+                start_time="2023-01-01T00:00:00-07:00",
+                duration=24 * 3600,
+                time_res=3600,
+                metrics=True,
+            ),
+        )
+        blueprint.set_natural_ventilation(
+            NaturalVentilationConfig(
+                mode="forced_open", open_fraction=1.0, close_on_hvac=False
+            )
+        )
+        built_dwelling = blueprint.build()
+        built_dwelling.initialize()
+        built = built_dwelling.simulate().metrics
+        assert built is not None and built.envelope_loads_kwh is not None
+        built_kwh = built.envelope_loads_kwh.ventilation_kwh
+
+        keyword = self._ventilation_kwh(
+            NaturalVentilationConfig(
+                mode="forced_open", open_fraction=1.0, close_on_hvac=False
+            )
+        )
+        assert built_kwh == keyword, (
+            "the blueprint-built dwelling must run the keyword path's physics "
+            f"bit for bit, got {built_kwh} against {keyword} kWh"
+        )
+        no_vent = self._ventilation_kwh(NaturalVentilationConfig(mode="no_vent"))
+        assert built_kwh < no_vent - 100.0, (
+            f"the blueprint's open windows must add ventilation load against "
+            f"the {no_vent} kWh no-vent baseline, got {built_kwh}"
+        )

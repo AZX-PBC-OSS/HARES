@@ -1187,6 +1187,26 @@ impl StepPipeline {
                     final_close = true;
                 }
             }
+            if !final_close
+                && !close_windows
+                && actor_touched_indoor_hvac
+                && !any_ideal_target_changed
+            {
+                // An actor can enable ideal-only delivery without changing the
+                // target, for example by restoring a nonzero load fraction in
+                // the thermostat's deadband. Re-read the open solve under the
+                // committed control before deciding to leave the windows open.
+                d.solver_feedback_actor
+                    .collect_ideal_capacities_only(&d.equipment, &mut d.thermal_solver);
+                need_redispatch = true;
+                if d.solver_feedback_actor.any_indoor_hvac_will_deliver(
+                    &d.equipment,
+                    &d.latest_env,
+                    &d.roster.is_indoor_hvac,
+                ) {
+                    final_close = true;
+                }
+            }
             if final_close != prepared_close || any_ideal_target_changed {
                 // The final state or the ideal target changed: size the ideal
                 // solve against the corrected window state.

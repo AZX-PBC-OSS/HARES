@@ -218,6 +218,7 @@ impl IdealHvac {
             stage: ExecutionStage::Thermal,
             control_capabilities: ControlCapabilities::IDEAL_CAPACITY
                 | ControlCapabilities::IDEAL_CAPACITY_MODE_OVERRIDE
+                | ControlCapabilities::LOAD_FRACTION
                 | ControlCapabilities::THERMAL_SETPOINT
                 | ControlCapabilities::THERMAL_SETPOINT_DELTA
                 | ControlCapabilities::MODE_OVERRIDE,
