@@ -2630,6 +2630,7 @@ mod tests {
     fn dehumidifier_in_appliances_section_produces_typed_config() {
         let xml = minimal_appliance_xml(
             r#"<Dehumidifier>
+              <Type>portable</Type>
               <Capacity>30</Capacity>
               <IntegratedEnergyFactor>2.0</IntegratedEnergyFactor>
               <DehumidistatSetpoint>50</DehumidistatSetpoint>
@@ -2666,11 +2667,48 @@ mod tests {
             "capacity_liters_per_day mismatch"
         );
         assert_eq!(typed.integrated_energy_factor, Some(2.0));
+        assert_eq!(
+            typed.dehumidifier_type,
+            Some(hares_equipment::hvac::cooling_config::DehumidifierType::Portable)
+        );
         assert!(
             (typed.target_rh.expect("target_rh must be set") - 0.5).abs() < 1e-9,
             "target_rh must be normalized from 50 percent to 0.5"
         );
         assert_eq!(typed.fraction_served, Some(1.0));
+    }
+
+    /// An integrated-energy-factor-only dehumidifier with no `<Type>` cannot
+    /// be converted, so resolution fails closed naming `Dehumidifier/Type`.
+    #[test]
+    fn dehumidifier_ief_without_type_fails_resolution() {
+        let xml = minimal_appliance_xml(
+            r#"<Dehumidifier>
+              <Capacity>30</Capacity>
+              <IntegratedEnergyFactor>2.0</IntegratedEnergyFactor>
+              <FractionDehumidificationLoadServed>1.0</FractionDehumidificationLoadServed>
+            </Dehumidifier>"#,
+        );
+        let building = parse_building(&xml).expect("should parse");
+        let err = resolve_equipment(
+            &building,
+            building.climate_zone_iecc.as_deref(),
+            None,
+            &DefaultsStore::empty(),
+            None,
+            &mut Vec::new(),
+        )
+        .expect_err("an IEF-only dehumidifier with no Type must fail resolution");
+        assert!(
+            matches!(
+                err,
+                crate::hpxml::HpxmlError::MissingField {
+                    path: "Dehumidifier/Type",
+                    ..
+                }
+            ),
+            "expected MissingField naming Dehumidifier/Type, got: {err:?}"
+        );
     }
 
     /// HPXML Generator: gas generator with ElectricalPowerOutput and annual energy figures

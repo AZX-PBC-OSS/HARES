@@ -2408,3 +2408,51 @@ the references' differing scopes.
   `tests/python/test_resolved_model.py` (the overhang read-back),
   `frame_golden compare-all` (default and `-F dst`), and the OCHRE
   `tests/parity`, free-float and conditioned oracle suites.
+
+## D-046: The dehumidifier `IEF` rating converts through the OpenStudio-HPXML composite-rating approximation
+
+- **Quantity:** how an HPXML `IntegratedEnergyFactor` rating becomes the AHAM
+  80 F energy factor and rated capacity the runtime steps on, and what the
+  off-cycle parasitic draw is.
+- **Reference behavior:** vendored OCHRE does not model dehumidifiers at all
+  (`ochre/utils/hpxml.py` carries a `TODO: add dehumidifier`), so there is no
+  OCHRE conversion to diverge from. The deeper upstream reference is
+  OpenStudio-HPXML `apply_dehumidifiers` / `convert_dehumidifier_ief_to_ef`
+  (`hvac.rb`), which divides the IEF and the capacity by the raw Winkler curve
+  value at the 10 CFR 430 Appendix X1 test condition (65 F portable, 73 F
+  whole-home, 60 % RH).
+- **HARES behavior (since IEF conversion):** an `integrated_energy_factor`-only
+  rating is converted with the same raw Winkler curves, so a step at the test
+  condition recovers the stated capacity and IEF. The product class comes from
+  the new `dehumidifier_type` config field, populated by the canonical
+  `BuildingDetails/Appliances/Dehumidifier/Type` element; an IEF-only rating
+  with no product class fails closed at both config validation and HPXML
+  resolution. An explicit `energy_factor` takes precedence. The off-cycle
+  parasitic draw is never inferred from IEF; a unit whose composite IEF folds in
+  a parasitic component keeps the config's explicit `off_cycle_parasitic_load_w`
+  (or zero). A `<Dehumidifier>` under `Systems/HVAC` is rejected, since HPXML 4.x
+  places the element under `BuildingDetails/Appliances`.
+- **Justification:** class (a). The reference declines the equipment class
+  entirely; HARES accepts the rating the class publishes and converts it from
+  the primary source (OpenStudio-HPXML, which follows 10 CFR 430 Appendix X1)
+  rather than a fitted regression. The composite-rating approximation is the
+  reference's own treatment: the IEF is a single-condition composite and the
+  curves carry no parasitic term, so no parasitic can be recovered from it.
+- **Measured impact:** none on the parity corpus: no fixture carries an
+  IEF-only dehumidifier, and OCHRE skips the element without creating a model.
+  The capability is new coverage, not a changed number on an existing path.
+- **Pinning tests:** `crates/hares-equipment/src/hvac/dehumidifier.rs`
+  (`portable_ief_converts_to_aham_rated_values_and_round_trips`,
+  `whole_home_ief_converts_to_aham_rated_values_and_round_trips`,
+  `ief_without_capacity_keeps_the_default_rated_capacity`,
+  `ief_without_type_fails_closed`),
+  `crates/hares-equipment/src/hvac/cooling_config.rs`
+  (`dehumidifier_ief_without_type_is_rejected`,
+  `dehumidifier_type_serializes_as_kebab_case`),
+  `crates/hares-input/tests/hpxml_defaults_regressions.rs`
+  (`hpxml_portable_ief_dehumidifier_converts_and_steps_end_to_end`,
+  `hpxml_whole_home_ief_dehumidifier_converts_and_steps_end_to_end`,
+  `hpxml_explicit_ef_dehumidifier_without_type_steps_end_to_end`,
+  `hpxml_ief_without_type_fails_resolution`,
+  `hpxml_invalid_or_empty_dehumidifier_type_fails_resolution`,
+  `hpxml_systems_hvac_dehumidifier_fails_resolution`).

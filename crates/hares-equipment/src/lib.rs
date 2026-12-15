@@ -8,7 +8,7 @@
 static TEST_ALLOCATOR: hares_types::alloc_count::CountingAllocator =
     hares_types::alloc_count::CountingAllocator;
 
-#[cfg(all(test, feature = "observe"))]
+#[cfg(test)]
 #[path = "../../../tests/support/tracing_capture.rs"]
 mod tracing_capture;
 
@@ -128,7 +128,9 @@ pub use generator::GeneratorConfig;
 pub use generator::GeneratorEfficiencyCurvePoint;
 pub use hares_types::Telemetry;
 pub use hares_types::{CoreFlows, CoreOutput, CorePerformance, CoreState};
-pub use hvac::cooling_config::{CentralAirConditionerConfig, DehumidifierConfig, RoomAcConfig};
+pub use hvac::cooling_config::{
+    CentralAirConditionerConfig, DehumidifierConfig, DehumidifierType, RoomAcConfig,
+};
 pub use hvac::curve_config::{
     HvacCurveBoundsConfig, HvacCurveRatingPointConfig, HvacCurveSetConfig,
     HvacStageCurveBoundsConfig, HvacStageCurvesConfig,

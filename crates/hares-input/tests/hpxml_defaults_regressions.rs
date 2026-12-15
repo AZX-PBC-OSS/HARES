@@ -1,13 +1,24 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use chrono::{FixedOffset, TimeZone};
+use hares_equipment::EquipmentRegistry;
 use hares_equipment::hvac::cooling_config::CentralAirConditionerConfig;
 use hares_equipment::hvac::cooling_config::DehumidifierConfig;
+use hares_equipment::hvac::cooling_config::DehumidifierType;
 use hares_input::defaults::DefaultsStore;
+use hares_input::hpxml::HpxmlError;
 use hares_input::hpxml::building::parse_building;
-use hares_input::hpxml::equipment::resolve_equipment;
+use hares_input::hpxml::equipment::{EquipmentSpec, build_typed_spec, resolve_equipment};
+use hares_input::hpxml::resolve_hvac::{DuctDseParams, rebuild_hvac_typed_config};
 use hares_input::hpxml::validation::validate_hpxml_schema;
 use hares_input::hpxml::{BoundaryType, ZoneType, parse_hpxml_str};
+use hares_types::{
+    EnvironmentState, FuelType, GridState, HumidityAccumulator, PortSlots, ThermalAccumulator,
+    WeatherState, ZoneId, ZoneState, telemetry_keys as tk, validate_core_contract,
+};
+use serde_json::{Map, Value, json};
 
 fn fixture_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/hpxml/ochre_samples")
@@ -297,8 +308,8 @@ fn base_fixture_resolves_expected_typed_specs_with_repo_defaults() {
     );
 }
 
-// Regression test for ticket 082: HPXML <Capacity> is in US liquid pints/day and must be
-// converted to L/day using exactly 0.473176473 (1 US liquid pint = 0.473176473 L).
+// HPXML <Capacity> is in US liquid pints/day and must be converted to L/day
+// using exactly 0.473176473 (1 US liquid pint = 0.473176473 L).
 // The fixture has <Capacity>40.0</Capacity> → expected 40 × 0.473176473 = 18.92705892 L/day.
 #[test]
 fn dehumidifier_capacity_pints_to_liters_conversion_uses_correct_factor() {
@@ -499,4 +510,414 @@ fn central_ac_seer_22_fallback_4_speed_populates_per_stage_data() {
         .as_ref()
         .expect("stage_eirs should be populated for 4-speed AC");
     assert_eq!(stage_eirs.len(), 4);
+}
+
+// ---------------------------------------------------------------------------
+// Dehumidifier IEF conversion, HPXML resolution, and assembled end-to-end step
+// ---------------------------------------------------------------------------
+
+/// A conditioned-zone environment at a fixed dry-bulb temperature and relative
+/// humidity, matching the runtime accessor's humidity-ratio convention.
+fn dehumidifier_env(zone_id: ZoneId, temp_c: f64, rh: f64) -> EnvironmentState {
+    let pressure_pa = 101_325.0;
+    let p_sat = hares_physics::psychrometrics::saturation_pressure_pa(temp_c);
+    let p_v = (rh * p_sat).clamp(0.0, p_sat * 0.9999);
+    let humidity_ratio = if p_v > 0.0 {
+        hares_physics::psychrometrics::EPSILON * p_v / (pressure_pa - p_v)
+    } else {
+        0.0
+    };
+    EnvironmentState {
+        ambient_other_space_c: hares_types::AmbientOtherSpaceTemps::default(),
+        zones: vec![ZoneState {
+            id: zone_id,
+            temperature_c: temp_c,
+            humidity_ratio,
+            volume_m3: 200.0,
+        }],
+        weather: WeatherState {
+            outdoor_temp_c: 30.0,
+            outdoor_humidity_ratio: 0.012,
+            wind_speed_m_s: 2.0,
+            wind_dir_deg: 0.0,
+            ground_temp_c: 20.0,
+            sky_temp_c: 15.0,
+            pressure_kpa: 101.325,
+            solar_irradiance: vec![],
+            ghi_w_m2: 0.0,
+            dni_w_m2: 0.0,
+            dhi_w_m2: 0.0,
+            ..Default::default()
+        },
+        grid: GridState {
+            voltage_pu: 1.0,
+            frequency_hz: 60.0,
+            nominal_frequency_hz: 60.0,
+            island_bus_voltage_pu: None,
+            main_energized_fraction: 1.0,
+            sub_buses: Vec::new(),
+        },
+        schedule_row: None,
+        unavailable_periods: hares_types::UnavailablePeriodState::default(),
+        domains: hares_types::DomainSlots::default(),
+        equipment_telemetry: std::collections::HashMap::new(),
+        equipment_core: std::collections::HashMap::new(),
+        dst_offset_secs: 0,
+        current_time: FixedOffset::east_opt(0)
+            .expect("UTC offset")
+            .with_ymd_and_hms(2026, 1, 1, 0, 0, 0)
+            .unwrap(),
+        time_res: chrono::Duration::seconds(60),
+        price_signal: Default::default(),
+        electrical: Default::default(),
+    }
+}
+
+fn dehumidifier_appliance_xml(inner: &str) -> String {
+    minimal_hpxml_with_systems(&format!("<Appliances>{inner}</Appliances>"))
+}
+
+/// Resolve the `Dehumidifier` spec from a real HPXML document.
+fn resolve_dehumidifier_spec(xml: &str) -> Result<EquipmentSpec, HpxmlError> {
+    let building = parse_hpxml_str(xml).expect("the HPXML fixture must parse");
+    let specs = resolve_equipment(
+        &building,
+        building.climate_zone_iecc.as_deref(),
+        None,
+        &DefaultsStore::empty(),
+        None,
+        &mut Vec::new(),
+    )?;
+    Ok(specs
+        .into_iter()
+        .find(|spec| spec.name == "Dehumidifier")
+        .expect("the document must resolve a Dehumidifier spec"))
+}
+
+/// Drive a resolved dehumidifier through the real registry, control, and step
+/// path, asserting the published core contract, and return the step's water
+/// removal and implied energy factor (L/kWh).
+fn step_resolved_dehumidifier(xml: &str, temp_c: f64, rh: f64) -> (f64, f64) {
+    let spec = resolve_dehumidifier_spec(xml).expect("the dehumidifier must resolve");
+    let cfg: DehumidifierConfig = spec
+        .typed_config
+        .as_ref()
+        .expect("the spec must carry a typed config")
+        .typed()
+        .expect("the typed config must downcast");
+    let zone_id = ZoneId(cfg.zone_id.expect("the resolved zone must be injected"));
+    let ec = spec.typed_config.clone().expect("typed config");
+    let env = dehumidifier_env(zone_id, temp_c, rh);
+
+    let mut eq = EquipmentRegistry::new()
+        .create("Dehumidifier", ec.clone())
+        .expect("the registry must create a dehumidifier");
+    eq.init(&ec, &env).expect("the dehumidifier must init");
+    eq.update_control(&env);
+    let mut ports = PortSlots {
+        thermal: vec![ThermalAccumulator::new(zone_id)],
+        humidity: vec![HumidityAccumulator::new(zone_id)],
+        ..PortSlots::default()
+    };
+    eq.step(&env, Duration::from_secs(60), &mut ports)
+        .expect("the dehumidifier must step");
+
+    let mut warnings = Vec::new();
+    validate_core_contract(eq.descriptor(), eq.core_output(), &mut warnings)
+        .expect("the step's published core output must satisfy the contract");
+
+    let water_l_day = eq.telemetry().get(tk::WATER_REMOVAL_L_DAY).unwrap();
+    let power_w = eq.telemetry().get(tk::ELECTRIC_POWER_W).unwrap();
+    (water_l_day, water_l_day / (power_w * 24.0 / 1000.0))
+}
+
+#[test]
+fn hpxml_portable_ief_dehumidifier_converts_and_steps_end_to_end() {
+    let xml = dehumidifier_appliance_xml(
+        "<Dehumidifier>\
+         <Type>portable</Type>\
+         <Capacity>40</Capacity>\
+         <IntegratedEnergyFactor>1.5</IntegratedEnergyFactor>\
+         <DehumidistatSetpoint>50</DehumidistatSetpoint>\
+         <FractionDehumidificationLoadServed>1.0</FractionDehumidificationLoadServed>\
+         </Dehumidifier>",
+    );
+    let (water_l_day, implied_ef) =
+        step_resolved_dehumidifier(&xml, (65.0 - 32.0) * 5.0 / 9.0, 0.60);
+    assert!(
+        (water_l_day - 40.0 * 0.473_176_473).abs() < 1e-9,
+        "stepping at the 65 F IEF condition must recover the stated 40 pint/day capacity, got {water_l_day}"
+    );
+    assert!(
+        (implied_ef - 1.5).abs() < 1e-9,
+        "stepping at the 65 F IEF condition must recover the stated IEF, got {implied_ef}"
+    );
+}
+
+#[test]
+fn hpxml_whole_home_ief_dehumidifier_converts_and_steps_end_to_end() {
+    let xml = dehumidifier_appliance_xml(
+        "<Dehumidifier>\
+         <Type>whole-home</Type>\
+         <Capacity>40</Capacity>\
+         <IntegratedEnergyFactor>1.5</IntegratedEnergyFactor>\
+         <FractionDehumidificationLoadServed>1.0</FractionDehumidificationLoadServed>\
+         </Dehumidifier>",
+    );
+    let (water_l_day, implied_ef) =
+        step_resolved_dehumidifier(&xml, (73.0 - 32.0) * 5.0 / 9.0, 0.60);
+    assert!(
+        (water_l_day - 40.0 * 0.473_176_473).abs() < 1e-9,
+        "stepping at the 73 F IEF condition must recover the stated capacity, got {water_l_day}"
+    );
+    assert!(
+        (implied_ef - 1.5).abs() < 1e-9,
+        "stepping at the 73 F IEF condition must recover the stated IEF, got {implied_ef}"
+    );
+}
+
+#[test]
+fn hpxml_explicit_ef_dehumidifier_without_type_steps_end_to_end() {
+    for ratings in [
+        "<EnergyFactor>1.8</EnergyFactor>",
+        "<EnergyFactor>1.8</EnergyFactor><IntegratedEnergyFactor>3.0</IntegratedEnergyFactor>",
+    ] {
+        let xml = dehumidifier_appliance_xml(&format!(
+            "<Dehumidifier>\
+             <Capacity>40</Capacity>\
+             {ratings}\
+             <FractionDehumidificationLoadServed>1.0</FractionDehumidificationLoadServed>\
+             </Dehumidifier>"
+        ));
+        let (water_l_day, implied_ef) =
+            step_resolved_dehumidifier(&xml, (80.0 - 32.0) * 5.0 / 9.0, 0.60);
+        let expected_water = 40.0 * 0.473_176_473 * 0.985_984_733_000;
+        let expected_ef = 1.8 * 0.984_755_502_000;
+        assert!(
+            (water_l_day - expected_water).abs() < 1e-9,
+            "an explicit-EF unit must keep its AHAM capacity scaled by the raw 80 F curve, got {water_l_day}"
+        );
+        assert!(
+            (implied_ef - expected_ef).abs() < 1e-9,
+            "an explicit EF must take precedence over IEF and scale by the raw 80 F curve, got {implied_ef}"
+        );
+    }
+}
+
+#[test]
+fn hpxml_ief_without_type_fails_resolution() {
+    let xml = dehumidifier_appliance_xml(
+        "<Dehumidifier>\
+         <Capacity>40</Capacity>\
+         <IntegratedEnergyFactor>1.5</IntegratedEnergyFactor>\
+         </Dehumidifier>",
+    );
+    let err = resolve_dehumidifier_spec(&xml)
+        .expect_err("an IEF-only dehumidifier with no Type must fail resolution");
+    assert!(
+        matches!(
+            err,
+            HpxmlError::MissingField {
+                path: "Dehumidifier/Type",
+                ..
+            }
+        ),
+        "expected MissingField naming Dehumidifier/Type, got: {err:?}"
+    );
+}
+
+#[test]
+fn hpxml_invalid_or_empty_dehumidifier_type_fails_resolution() {
+    for type_element in ["<Type>desiccant</Type>", "<Type/>"] {
+        let xml = dehumidifier_appliance_xml(&format!(
+            "<Dehumidifier>\
+             {type_element}\
+             <Capacity>40</Capacity>\
+             <EnergyFactor>1.8</EnergyFactor>\
+             </Dehumidifier>"
+        ));
+        let err = resolve_dehumidifier_spec(&xml)
+            .expect_err("an unrecognized or empty Dehumidifier/Type must fail resolution");
+        assert!(
+            matches!(
+                err,
+                HpxmlError::InvalidField {
+                    path: "Dehumidifier/Type",
+                    ..
+                }
+            ),
+            "expected InvalidField naming Dehumidifier/Type for {type_element}, got: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn hpxml_systems_hvac_dehumidifier_fails_resolution() {
+    let xml = minimal_hpxml_with_systems(
+        "<Systems><HVAC>\
+         <Dehumidifier><Capacity>40</Capacity><EnergyFactor>1.8</EnergyFactor></Dehumidifier>\
+         </HVAC></Systems>",
+    );
+    let building = parse_hpxml_str(&xml).expect("the fixture must parse");
+    let err = resolve_equipment(
+        &building,
+        building.climate_zone_iecc.as_deref(),
+        None,
+        &DefaultsStore::empty(),
+        None,
+        &mut Vec::new(),
+    )
+    .expect_err("a Systems/HVAC/Dehumidifier must fail resolution");
+    assert!(
+        matches!(
+            err,
+            HpxmlError::InvalidField {
+                path: "Systems/HVAC/Dehumidifier",
+                ..
+            }
+        ),
+        "expected InvalidField naming Systems/HVAC/Dehumidifier, got: {err:?}"
+    );
+}
+
+#[test]
+fn hpxml_dehumidifier_spec_survives_the_autosize_rebuild() {
+    let xml = dehumidifier_appliance_xml(
+        "<Dehumidifier>\
+         <Type>portable</Type>\
+         <Capacity>40</Capacity>\
+         <IntegratedEnergyFactor>1.5</IntegratedEnergyFactor>\
+         </Dehumidifier>",
+    );
+    let spec = resolve_dehumidifier_spec(&xml).expect("the dehumidifier must resolve");
+    let rebuilt =
+        rebuild_hvac_typed_config("Dehumidifier", &spec.parameters, &DuctDseParams::default())
+            .expect("the autosize rebuild must preserve the dehumidifier");
+    let cfg: DehumidifierConfig = rebuilt.typed().expect("the rebuilt config must downcast");
+    assert_eq!(
+        cfg.zone_id,
+        Some(1),
+        "the rebuild must preserve the resolved conditioned zone"
+    );
+    assert_eq!(
+        cfg.dehumidifier_type,
+        Some(DehumidifierType::Portable),
+        "the rebuild must preserve the dehumidifier product class"
+    );
+}
+
+#[test]
+fn programmatic_dehumidifier_spec_preserves_all_fields_through_rebuild() {
+    let expected = DehumidifierConfig {
+        equipment_id: Some(42),
+        zone_id: Some(2),
+        capacity_liters_per_day: Some(35.0),
+        energy_factor: Some(2.1),
+        integrated_energy_factor: Some(1.6),
+        dehumidifier_type: Some(DehumidifierType::WholeHome),
+        fraction_served: Some(0.75),
+        target_rh: Some(0.45),
+        part_load_curve_coeffs: Some([0.85, 0.15, 0.0, 0.0]),
+        plf_min: Some(0.80),
+        off_cycle_parasitic_load_w: Some(6.5),
+        min_operating_temp_c: Some(None),
+        max_operating_temp_c: Some(Some(38.0)),
+    };
+    let spec = build_typed_spec(
+        "Dehumidifier".to_string(),
+        FuelType::Electric,
+        expected.clone(),
+        &DefaultsStore::empty(),
+    )
+    .expect("building a typed dehumidifier spec must succeed");
+
+    let rebuilt =
+        rebuild_hvac_typed_config("Dehumidifier", &spec.parameters, &DuctDseParams::default())
+            .expect("rebuild must preserve all supported dehumidifier config fields");
+    let actual: DehumidifierConfig = rebuilt.typed().expect("the rebuilt config must downcast");
+    assert_eq!(
+        actual, expected,
+        "every DehumidifierConfig field must survive rebuild_hvac_typed_config intact"
+    );
+
+    // Explicit null on optional fields (other than the three-state operating
+    // limits) preserves None semantics just like omitted keys.
+    let mut null_params = Map::new();
+    for key in [
+        "equipment_id",
+        "capacity_liters_per_day",
+        "energy_factor",
+        "integrated_energy_factor",
+        "dehumidifier_type",
+        "fraction_served",
+        "target_rh",
+        "part_load_curve_coeffs",
+        "plf_min",
+        "off_cycle_parasitic_load_w",
+    ] {
+        null_params.insert(key.to_string(), Value::Null);
+    }
+    let null_rebuilt =
+        rebuild_hvac_typed_config("Dehumidifier", &null_params, &DuctDseParams::default())
+            .expect("explicit null on optional dehumidifier fields must map to None");
+    let null_cfg: DehumidifierConfig = null_rebuilt
+        .typed()
+        .expect("the rebuilt null config must downcast");
+    assert_eq!(null_cfg.equipment_id, None);
+    assert_eq!(null_cfg.part_load_curve_coeffs, None);
+    assert_eq!(null_cfg.plf_min, None);
+    assert_eq!(null_cfg.off_cycle_parasitic_load_w, None);
+    assert_eq!(null_cfg.min_operating_temp_c, None);
+    assert_eq!(null_cfg.max_operating_temp_c, None);
+}
+
+#[test]
+fn dehumidifier_rebuild_rejects_malformed_field_values() {
+    let bad_cases = [
+        ("equipment_id", json!("not-an-int")),
+        ("capacity_liters_per_day", json!("30")),
+        ("energy_factor", json!(true)),
+        ("integrated_energy_factor", json!([])),
+        ("fraction_served", json!("half")),
+        ("target_rh", json!("50")),
+        ("part_load_curve_coeffs", json!([0.9, 0.1])),
+        ("part_load_curve_coeffs", json!("linear")),
+        ("plf_min", json!("0.8")),
+        ("off_cycle_parasitic_load_w", json!("5.0")),
+        ("min_operating_temp_c", json!("cold")),
+        ("max_operating_temp_c", json!("hot")),
+    ];
+
+    for (key, bad_value) in bad_cases {
+        let mut params = Map::new();
+        params.insert(key.to_string(), bad_value);
+        let err = rebuild_hvac_typed_config("Dehumidifier", &params, &DuctDseParams::default())
+            .expect_err(&format!(
+                "malformed dehumidifier rebuild parameter '{key}' must fail closed"
+            ));
+        let msg = err.to_string();
+        assert!(
+            matches!(err, HpxmlError::Parse(_)) && msg.contains(key),
+            "expected Parse error naming '{key}', got: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn hpxml_dehumidifier_type_is_case_insensitive() {
+    let xml = dehumidifier_appliance_xml(
+        "<Dehumidifier>\
+         <Type>Whole-Home</Type>\
+         <Capacity>40</Capacity>\
+         <IntegratedEnergyFactor>1.5</IntegratedEnergyFactor>\
+         </Dehumidifier>",
+    );
+    let spec = resolve_dehumidifier_spec(&xml).expect("a mixed-case Type must resolve");
+    let cfg: DehumidifierConfig = spec
+        .typed_config
+        .as_ref()
+        .expect("the spec must carry a typed config")
+        .typed()
+        .expect("the typed config must downcast");
+    assert_eq!(cfg.dehumidifier_type, Some(DehumidifierType::WholeHome));
 }

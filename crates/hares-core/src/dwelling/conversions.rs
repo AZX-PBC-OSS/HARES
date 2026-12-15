@@ -5,7 +5,7 @@
 //!
 //! | the channel | absent | `null` | a value |
 //! |---|---|---|---|
-//! | The equipment-override layers on a typed config (the wildcard, the equipment's class entry, its instance-qualified entry, the spec's parameter bag) | falls through to the layer beneath, else the resolution's value | the field's unset: it lands as the JSON `null` the init's `Option` reads as absent; it never shadows another field and is never refused | the value, schema-validated at the merge that lands it |
+//! | The equipment-override layers on a typed config (the wildcard, the equipment's class entry, its instance-qualified entry, the spec's parameter bag) | falls through to the layer beneath, else the resolution's value | the field's serde-defined null state: absent for an `Option`, or an explicit disable for the dehumidifier's nested operating-limit option; it never shadows another field and is never refused | the value, schema-validated at the merge that lands it |
 //! | The shadow readers (the setpoint-source removal, the ideal-fraction removal, the efficiency reject, the stage-scalar reject) | nothing to remove or refuse | removes nothing, refuses nothing: each reads the layers' effective value (the highest layer's last word, a null included, then the layer beneath, then the resolution's value), not a layer's key presence or the walk's intermediate state | removes the shadowed channel, refuses the shadowed override naming both fields |
 //! | The same layers on a raw-parameter load | falls through | refused: a `null` holds no kind a load reads, and a mistyped value may not run the load's default silently | the value, kind-checked |
 //! | The reserved override objects (`zip`, `envelope`) | the base stands (the sidecar, the class defaults, the unit scales) | refused: a `null` is not a value those structs deserialize from | field-wise merged, bounds-validated |
@@ -3940,6 +3940,22 @@ pub(super) mod tests {
         assert!(
             msg.contains("capacity_liters_per_day"),
             "the error must name the field, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn dehumidifier_null_operating_limit_survives_the_override_merge() {
+        let merged = merged_equipment_config(
+            &dehumidifier_spec(),
+            &json!({ "Dehumidifier": { "max_operating_temp_c": null } }),
+        )
+        .expect("an explicit null is a supported dehumidifier operating-limit state");
+        let cfg: hares_equipment::DehumidifierConfig =
+            merged.typed().expect("the merged config must deserialize");
+        assert_eq!(cfg.max_operating_temp_c, Some(None));
+        assert_eq!(
+            cfg.min_operating_temp_c, None,
+            "the untouched minimum must keep its omitted/default state"
         );
     }
 

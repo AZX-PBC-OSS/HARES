@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 
 use hares_equipment::hvac::SpeedControlMode;
 use hares_equipment::hvac::cooling_config::{
-    CentralAirConditionerConfig, DehumidifierConfig, RoomAcConfig,
+    CentralAirConditionerConfig, DehumidifierConfig, DehumidifierType, RoomAcConfig,
 };
 use hares_equipment::hvac::heat_pump::defrost::{DefrostConfig, DefrostControl, DefrostStrategy};
 use hares_equipment::hvac::heat_pump_config::{
@@ -2790,6 +2790,21 @@ fn try_build_room_ac_config(
     )
 }
 
+/// Decode an optional typed rebuild parameter, mapping absent or JSON `null`
+/// to `None` and failing closed on wrong types.
+fn optional_rebuild_param<T: serde::de::DeserializeOwned>(
+    name: &str,
+    params: &Map<String, Value>,
+    key: &str,
+) -> std::result::Result<Option<T>, HpxmlError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => serde_json::from_value::<T>(value.clone())
+            .map(Some)
+            .map_err(|err| super::xml_helpers::malformed_rebuild_param(name, key, value, err)),
+    }
+}
+
 /// Build a `DehumidifierConfig` typed config.
 ///
 /// # Errors
@@ -2800,23 +2815,69 @@ fn try_build_dehumidifier_config(
     params: &Map<String, Value>,
 ) -> std::result::Result<EquipmentConfig, HpxmlError> {
     let setpoints = extract_setpoints_reconciled(params);
+    let equipment_id = optional_rebuild_param::<u32>(name, params, "equipment_id")?;
+    let zone_id = zone_id_from_params(params);
+    // The rebuild path reads the product class from the raw parameters; an
+    // unrecognized value is an input defect rather than a silent `None`.
+    let dehumidifier_type = match params.get("dehumidifier_type") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            serde_json::from_value::<DehumidifierType>(value.clone()).map_err(|_| {
+                HpxmlError::InvalidField {
+                    path: "Dehumidifier/Type",
+                    system_kind: "Dehumidifier",
+                    system_id: name.to_string(),
+                    value_received: value.to_string(),
+                    reason: "must be `portable` or `whole-home`".into(),
+                }
+            })?,
+        ),
+    };
+    // Preserve all three operating-limit states through the rebuild. Decoding
+    // the inner option maps an omitted key to `None`, explicit null to
+    // `Some(None)`, and a number to `Some(Some(limit_c))`.
+    let operating_limit = |key: &'static str| {
+        params
+            .get(key)
+            .map(|value| {
+                serde_json::from_value::<Option<f64>>(value.clone()).map_err(|err| {
+                    super::xml_helpers::malformed_rebuild_param(name, key, value, err)
+                })
+            })
+            .transpose()
+    };
+    let min_operating_temp_c = operating_limit("min_operating_temp_c")?;
+    let max_operating_temp_c = operating_limit("max_operating_temp_c")?;
     let cfg = DehumidifierConfig {
-        equipment_id: None,
-        zone_id: None,
-        capacity_liters_per_day: params
-            .get("capacity_liters_per_day")
-            .and_then(Value::as_f64),
-        energy_factor: params.get("energy_factor").and_then(Value::as_f64),
-        integrated_energy_factor: params
-            .get("integrated_energy_factor")
-            .and_then(Value::as_f64),
-        fraction_served: params.get("fraction_served").and_then(Value::as_f64),
-        target_rh: params.get("target_rh").and_then(Value::as_f64),
-        part_load_curve_coeffs: None,
-        plf_min: None,
-        off_cycle_parasitic_load_w: None,
-        min_operating_temp_c: None,
-        max_operating_temp_c: None,
+        equipment_id,
+        zone_id,
+        capacity_liters_per_day: optional_rebuild_param::<f64>(
+            name,
+            params,
+            "capacity_liters_per_day",
+        )?,
+        energy_factor: optional_rebuild_param::<f64>(name, params, "energy_factor")?,
+        integrated_energy_factor: optional_rebuild_param::<f64>(
+            name,
+            params,
+            "integrated_energy_factor",
+        )?,
+        dehumidifier_type,
+        fraction_served: optional_rebuild_param::<f64>(name, params, "fraction_served")?,
+        target_rh: optional_rebuild_param::<f64>(name, params, "target_rh")?,
+        part_load_curve_coeffs: optional_rebuild_param::<[f64; 4]>(
+            name,
+            params,
+            "part_load_curve_coeffs",
+        )?,
+        plf_min: optional_rebuild_param::<f64>(name, params, "plf_min")?,
+        off_cycle_parasitic_load_w: optional_rebuild_param::<f64>(
+            name,
+            params,
+            "off_cycle_parasitic_load_w",
+        )?,
+        min_operating_temp_c,
+        max_operating_temp_c,
     };
     Ok(
         EquipmentConfig::from_typed(name.to_string(), "Dehumidifier".to_string(), cfg)
@@ -4318,39 +4379,21 @@ pub(super) fn resolve_hvac(
         );
     }
 
-    for dehumidifier in descendants_named(hvac, &DEHUMIDIFIER) {
-        let mut params = Map::new();
-        if let Some(cap_pints_day) = child_f64(dehumidifier, &CAPACITY)? {
-            // HPXML §Dehumidifier/Capacity is in US liquid pints/day per the HPXML 4.x schema
-            // annotation. 1 US liquid pint = 0.473176473 L (exact, NIST Handbook 44).
-            params.insert(
-                "capacity_liters_per_day".to_string(),
-                json!(cap_pints_day * 0.473_176_473),
-            );
-        }
-        if let Some(ef) = child_f64(dehumidifier, &ENERGY_FACTOR)? {
-            params.insert("energy_factor".to_string(), json!(ef));
-        }
-        if let Some(ief) = child_f64(dehumidifier, &INTEGRATED_ENERGY_FACTOR)? {
-            params.insert("integrated_energy_factor".to_string(), json!(ief));
-        }
-        if let Some(frac) = child_f64(dehumidifier, &FRACTION_DEHUMIDIFICATION_LOAD_SERVED)?
-            .or(child_f64(dehumidifier, &FRACTION_LOAD_SERVED)?)
-        {
-            params.insert("fraction_served".to_string(), json!(frac));
-        }
-        if let Some(setpoint) = child_f64(dehumidifier, &DEHUMIDISTAT_SETPOINT)? {
-            params.insert("target_rh".to_string(), json!(setpoint));
-        }
-        let typed_config = Some(try_build_dehumidifier_config("Dehumidifier", &params)?);
-        let mut spec = build_spec(
-            "Dehumidifier".to_string(),
-            FuelType::Electric,
-            params,
-            defaults,
-        );
-        spec.typed_config = typed_config;
-        specs.push(spec);
+    // HPXML 4.x places `<Dehumidifier>` under
+    // `BuildingDetails/Appliances/Dehumidifier`, not under `Systems/HVAC`.
+    // A `<Dehumidifier>` here is an input defect; reject it with the canonical
+    // path rather than emitting a spec that cannot initialize.
+    if let Some(dehumidifier) = descendants_named(hvac, &DEHUMIDIFIER).first() {
+        return Err(HpxmlError::InvalidField {
+            path: "Systems/HVAC/Dehumidifier",
+            system_kind: "Dehumidifier",
+            system_id: element_id(dehumidifier).unwrap_or_else(|| "unknown".to_string()),
+            value_received: "Systems/HVAC/Dehumidifier".to_string(),
+            reason: "a dehumidifier belongs under \
+                     `BuildingDetails/Appliances/Dehumidifier` in HPXML 4.x; \
+                     `Systems/HVAC` cannot host one"
+                .into(),
+        });
     }
 
     Ok(())
@@ -10382,17 +10425,53 @@ mod tests {
         let mut params = Map::new();
         params.insert("capacity_liters_per_day".to_string(), json!(25.0));
         params.insert("integrated_energy_factor".to_string(), json!(2.0));
+        params.insert("dehumidifier_type".to_string(), json!("whole-home"));
+        params.insert("zone_id".to_string(), json!(1u16));
         params.insert("fraction_served".to_string(), json!(0.8));
         params.insert("target_rh".to_string(), json!(0.5));
         let ec = try_build_dehumidifier_config("Dehumidifier", &params)
             .expect("dehumidifier typed config should be built");
 
-        use hares_equipment::hvac::cooling_config::DehumidifierConfig;
+        use hares_equipment::hvac::cooling_config::{DehumidifierConfig, DehumidifierType};
         let cfg: DehumidifierConfig = ec.typed().expect("typed dehumidifier config");
         assert_eq!(cfg.capacity_liters_per_day, Some(25.0));
         assert_eq!(cfg.integrated_energy_factor, Some(2.0));
+        assert_eq!(cfg.dehumidifier_type, Some(DehumidifierType::WholeHome));
+        assert_eq!(cfg.zone_id, Some(1));
         assert_eq!(cfg.fraction_served, Some(0.8));
         assert_eq!(cfg.target_rh, Some(0.5));
+    }
+
+    #[test]
+    fn dehumidifier_rebuild_preserves_operating_limits() {
+        let mut params = Map::new();
+        params.insert("energy_factor".to_string(), json!(1.8));
+        params.insert("min_operating_temp_c".to_string(), Value::Null);
+        params.insert("max_operating_temp_c".to_string(), json!(45.0));
+        let rebuilt = rebuild_hvac_typed_config("Dehumidifier", &params, &DuctDseParams::default())
+            .expect("the rebuild must preserve the configured operating limits");
+        let cfg: DehumidifierConfig = rebuilt.typed().expect("typed dehumidifier config");
+        assert_eq!(cfg.min_operating_temp_c, Some(None));
+        assert_eq!(cfg.max_operating_temp_c, Some(Some(45.0)));
+    }
+
+    #[test]
+    fn dehumidifier_rebuild_rejects_an_invalid_type() {
+        let mut params = Map::new();
+        params.insert("integrated_energy_factor".to_string(), json!(2.0));
+        params.insert("dehumidifier_type".to_string(), json!("desiccant"));
+        let err = rebuild_hvac_typed_config("Dehumidifier", &params, &DuctDseParams::default())
+            .expect_err("an unrecognized dehumidifier_type must fail the rebuild");
+        assert!(
+            matches!(
+                err,
+                HpxmlError::InvalidField {
+                    path: "Dehumidifier/Type",
+                    ..
+                }
+            ),
+            "expected InvalidField naming Dehumidifier/Type, got: {err:?}"
+        );
     }
 
     // -----------------------------------------------------------------------

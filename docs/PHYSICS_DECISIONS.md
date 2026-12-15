@@ -3710,3 +3710,74 @@ free-float and conditioned oracle suites still pass inside their bands;
 the OCHRE 48 h thermal trace records move with the deliberate divergence
 (window-solar mean ratio `0.9885` to `0.7393`) and are re-measured. See
 `docs/alignment/DIVERGENCES.md` D-045.
+
+## The dehumidifier's default performance map is the raw Winkler (2011) curve, not a rated-point-normalized EnergyPlus fit
+
+The standalone dehumidifier shipped with default CAP-FT and EF-FT biquadratics
+lifted from the EnergyPlus `WindACRHControl.idf` `ZoneHVAC:Dehumidifier:DX`
+example. Those coefficients were fitted only across `[21.0, 32.22] C x [40, 80] %`
+and were then evaluated across the full `[10, 40] C x [0, 100] %` operating
+envelope: at `10 C / 50 % RH` the normalized legacy capacity collapsed to
+`0.006013` against the generic map's `0.124990`, and at `40 C / 100 % RH` the
+legacy energy factor collapsed to `0.116` against `1.630748`. The runtime also
+divided each curve output by its value at the 80 F / 60 % rated point
+(`water_removal_curve_rated_value`, `evaluate_normalized_curve`), a
+renormalization EnergyPlus and OpenStudio-HPXML do not perform: both multiply
+the rated capacity and energy factor directly by the raw curve output
+(`ZoneDehumidifier.cc` `CalcZoneDehumidifier`; OpenStudio-HPXML
+`apply_dehumidifiers`). At the exact rated point the raw curve returns `0.985984733` (CAP-FT) and `0.984755502`
+(EF-FT), so the division biased water removal by `+1.421449 %` and the energy
+factor by `+1.548049 %` and broke exact algebraic cancellation with
+OpenStudio-HPXML's IEF conversion.
+
+The defaults are now the generic OpenStudio-HPXML dehumidifier map
+(Winkler, Christensen, and Tomerlin 2011, NREL/TP-5500-52791, Table 10), the
+`w_coeff` / `ef_coeff` constants in `apply_dehumidifiers`, algebraically
+transformed from the upstream RH-percent axis to HARES's RH fraction
+(`d' = 100 d`, `e' = 10000 e`, `f' = 100 f`). The runtime evaluates them raw
+and declares the upstream numerical envelope `[-100, 100] C x [0, 1]`. The
+default part-load factor is the OpenStudio-HPXML linear curve
+`PLF = 0.90 + 0.10 PLR` clamped to `[0.7, 1.0]` (`pl_coeff` and
+`DXDH-PLF-fPLR` in `apply_dehumidifiers`), replacing the identity PLF that
+omitted the cycling loss. The compressor operating band is the
+OpenStudio-HPXML `[10.0, 40.0] C` inclusive (`apply_dehumidifiers`), replacing
+the EnergyPlus IDD default 35.0 C maximum.
+
+Two failure modes are now handled as a thermodynamic cutoff
+(`ZoneDehumidifier.cc:712-774`): a finite non-positive CAP-FT or EF-FT output,
+or a zero served-load fraction, returns the off-cycle face (zero water and
+latent, `PLR = RTF = 0`, `PLF = 1.0`, with the off-cycle parasitic draw
+preserved) without latching the humidistat off, and a finite non-positive curve
+shutoff warns once per initialization or state restore. On the non-positive
+EF-FT branch specifically, EnergyPlus `ZoneDehumidifier.cc` sets total
+`ElectricPowerAvg = 0.0`, whereas HARES deliberately keeps the off-cycle
+parasitic standby draw (`inactive_snapshot(parasitic)`, matching the normal
+off-cycle and CAP-FT cutoff paths, as documented in `docs/equipment/hvac.md`).
+Non-finite zone temperature, RH, bus voltage,
+or curve output fails the step closed with a typed invariant violation before
+any port or state commit, rather than clamping to a plausible value. The
+published `CoreState.operating_mode` is derived from the step's actual flows
+(`Standby` when the off-cycle parasitic draws power at zero runtime), so the
+`validate_core_contract` mode/flow guard accepts every step. The checkpoint
+format is unchanged: the one-shot warning flag is transient and never
+serialized.
+
+Water density stays the constant `1.0 kg/L` approximation; the corrected
+comment records the EnergyPlus reference
+`RhoH2O(15.7) = 998.951388651686 kg/m^3 = 0.998951388652 kg/L`,
+`0.104861134831 %` below unity, so the approximation's error is stated at its
+actual magnitude rather than the previously claimed `+/-0.35 %` at 26.7 C.
+
+An `integrated_energy_factor`-only rating is converted from its 10 CFR 430
+Appendix X1 test condition to the AHAM 80 F rated capacity and energy factor
+with the same raw curves, matching OpenStudio-HPXML's
+`convert_dehumidifier_ief_to_ef`: the curve value at 65 F (portable) or 73 F
+(whole-home), 60 % RH divides the rated capacity and the energy factor, so a
+step at the test condition recovers the stated rating. An explicit
+`energy_factor` takes precedence, and an IEF-only rating whose product class is
+absent fails closed at both config validation and HPXML resolution rather than
+substituting a test condition. This is the OpenStudio-HPXML composite-rating
+approximation: the IEF is treated as a pure efficiency rating at the test
+condition, and the off-cycle parasitic draw is never inferred from it, so a unit
+whose composite IEF folds in a parasitic component keeps the config's explicit
+`off_cycle_parasitic_load_w` (or zero).

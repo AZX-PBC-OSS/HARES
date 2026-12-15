@@ -8,6 +8,7 @@ use super::core_config::LOAD_FRACTION_BOUNDS;
 use super::core_config::default_one;
 use super::core_config::equipment_type_name;
 use super::core_config::validate_load_fraction;
+use super::dehumidifier_defaults::{DEFAULT_MAX_OPERATING_TEMP_C, DEFAULT_MIN_OPERATING_TEMP_C};
 use super::heating_config::DuctConfig;
 use super::speed_control::SpeedControlMode;
 use crate::config::EquipmentTypedConfig;
@@ -573,7 +574,7 @@ impl RoomAcConfig {
     /// Returns `None` when `eir` is zero or non-finite, leaving the caller to
     /// choose a static fallback.
     ///
-    /// Thresholds match EnergyPlus `StandardRatings.cc:177–180`:
+    /// Thresholds match EnergyPlus `StandardRatings.cc:177-180`:
     /// - SEER ≥ 13 → Cd = 0.07 (high-efficiency, lower cycling penalty)
     /// - SEER < 13  → Cd = 0.20 (standard-efficiency)
     pub fn derived_cooling_startup_cd(&self) -> Option<f64> {
@@ -598,6 +599,36 @@ impl RoomAcConfig {
     }
 }
 
+/// The dehumidifier product class, which fixes the 10 CFR 430 Appendix X1
+/// integrated-energy-factor test condition used to convert an `IEF` rating to
+/// the AHAM 80 F energy factor and rated capacity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DehumidifierType {
+    /// A portable unit, rated at 65 F (10 CFR 430 Appendix X1 Table 1).
+    Portable,
+    /// A whole-home unit, rated at 73 F (10 CFR 430 Appendix X1 Table 1).
+    WholeHome,
+}
+
+/// Deserialize a dehumidifier operating-temperature limit that distinguishes
+/// an omitted field from an explicit disable.
+///
+/// `serde`'s `default` supplies the outer `None` when the key is absent, so the
+/// documented default limit applies. A present `null` deserializes to
+/// `Some(None)`, which disables the lockout on that side; a present number
+/// deserializes to `Some(Some(limit_c))`, which overrides the limit. The
+/// workspace has no `serde_with` dependency. The outer option keeps
+/// `skip_serializing_if`, so an omitted default is never written back into a
+/// TOML config; TOML has no `null`, so the disabled state is reachable through
+/// a JSON or programmatic config only.
+fn deserialize_operating_limit<'de, D>(deserializer: D) -> Result<Option<Option<f64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<f64>::deserialize(deserializer).map(Some)
+}
+
 /// Typed configuration for standalone dehumidifiers.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -607,35 +638,46 @@ pub struct DehumidifierConfig {
     /// Rated water removal capacity in liters per day.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capacity_liters_per_day: Option<f64>,
-    /// Energy factor in L/kWh.
+    /// Energy factor in L/kWh at the AHAM DH-1-2008 rated condition
+    /// (26.7 C / 60 % RH). When present this takes precedence over
+    /// [`Self::integrated_energy_factor`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub energy_factor: Option<f64>,
     /// Integrated energy factor in L/kWh (composite rating per 10 CFR Part 430
-    /// Appendix X1). **Not currently supported.** HARES implements the
-    /// single-condition Energy Factor (EF) model (AHAM DH-1-2008, 26.7°C / 60% RH
-    /// rated condition) and ignores this field. Reserved for future IEF support.
+    /// Appendix X1). When `energy_factor` is absent, the conversion at
+    /// [`Self::dehumidifier_type`]'s 10 CFR 430 Appendix X1 test condition
+    /// recovers the AHAM 80 F rated capacity and energy factor from this
+    /// value using the raw Winkler (2011) curves, matching OpenStudio-HPXML's
+    /// `convert_dehumidifier_ief_to_ef`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integrated_energy_factor: Option<f64>,
+    /// The unit's product class (`portable` or `whole-home`). Required to
+    /// convert an `integrated_energy_factor`-only rating; optional when an
+    /// explicit `energy_factor` is present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dehumidifier_type: Option<DehumidifierType>,
     /// Fraction of dehumidification load served.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fraction_served: Option<f64>,
-    /// Target relative humidity setpoint (fraction 0–1 or percent 0–100).
+    /// Target relative humidity setpoint (fraction 0-1 or percent 0-100).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_rh: Option<f64>,
     /// Cubic part-load curve coefficients [C0, C1, C2, C3] mapping PLR → PLF.
     ///
-    /// When `Some`, the PLF is computed as `cubic(&coeffs, plr)` instead of the
-    /// simplified `1 − Cd·(1−PLR)` formula. EnergyPlus `ZoneDehumidifier.cc`
-    /// supports an optional `PartLoadCurve` (Curve:Cubic or Curve:Quadratic) on
-    /// the `ZoneHVAC:Dehumidifier:DX` object.
+    /// When `Some`, the PLF is computed as `cubic(&coeffs, plr)`; when `None`,
+    /// the default below applies. EnergyPlus `ZoneDehumidifier.cc` supports an
+    /// optional `PartLoadCurve` (Curve:Cubic or Curve:Quadratic) on the
+    /// `ZoneHVAC:Dehumidifier:DX` object.
     ///
-    /// Default: identity curve `[1.0, 0.0, 0.0, 0.0]` giving PLF = 1.0 for all
-    /// PLR (no cycling degradation), matching the EnergyPlus default when no
-    /// `PartLoadCurve` is configured (ZoneDehumidifier.cc lines 763–767).
+    /// Default: the OpenStudio-HPXML linear curve `[0.90, 0.10, 0.0, 0.0]`
+    /// (PLF = 0.90 + 0.10 PLR, clamped to [0.7, 1.0]), modelling the cycling
+    /// loss of a single-speed dehumidifier. EnergyPlus applies PLF = 1.0 when
+    /// no `PartLoadCurve` is configured; HARES defaults to the OpenStudio-HPXML
+    /// curve instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part_load_curve_coeffs: Option<[f64; 4]>,
     /// Lower clamp for PLF (part-load factor). Defaults to 0.7 per
-    /// EnergyPlus `ZoneDehumidifier.cc` lines 769–808.
+    /// EnergyPlus `ZoneDehumidifier.cc` lines 769-808.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plf_min: Option<f64>,
     /// Off-cycle parasitic electric load (W).
@@ -644,7 +686,7 @@ pub struct DehumidifierConfig {
     /// crankcase heater) is drawn continuously. EnergyPlus
     /// `ZoneDehumidifier.hh:93` accepts `OffCycleParasiticLoad` as user input
     /// and applies it to the off-cycle portion of each timestep
-    /// (`ZoneDehumidifier.cc:852, 880–886`).
+    /// (`ZoneDehumidifier.cc:852, 880-886`).
     ///
     /// When `is_on == true`, the on-cycle rated power (via energy factor) already
     /// includes the parasitic implicitly; the parasitic is only applied to the
@@ -654,23 +696,34 @@ pub struct DehumidifierConfig {
     /// Minimum inlet air dry-bulb temperature for compressor operation [°C].
     ///
     /// Below this temperature the unit is locked out to prevent evaporator
-    /// freeze-up. EnergyPlus `ZoneDehumidifier.cc:687–688` gates on
+    /// freeze-up. EnergyPlus `ZoneDehumidifier.cc:687-688` gates on
     /// `MinInletAirTemp` / `MaxInletAirTemp`.
     ///
-    /// Default (when absent from config): 10.0°C, matching the EnergyPlus
-    /// IDD schema v4.2 default for `ZoneHVAC:Dehumidifier:DX` field N4.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub min_operating_temp_c: Option<f64>,
+    /// Omitted applies the 10.0°C default, matching the EnergyPlus IDD schema
+    /// v4.2 default for `ZoneHVAC:Dehumidifier:DX` field N4; an explicit
+    /// `null` disables the low-temperature lockout; a number overrides it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_operating_limit"
+    )]
+    pub min_operating_temp_c: Option<Option<f64>>,
     /// Maximum inlet air dry-bulb temperature for compressor operation [°C].
     ///
     /// Above this temperature the unit is locked out for compressor thermal
-    /// protection. EnergyPlus `ZoneDehumidifier.cc:687–688` gates on
+    /// protection. EnergyPlus `ZoneDehumidifier.cc:687-688` gates on
     /// `MinInletAirTemp` / `MaxInletAirTemp`.
     ///
-    /// Default (when absent from config): 35.0°C, matching the EnergyPlus
-    /// IDD schema v4.2 default for `ZoneHVAC:Dehumidifier:DX` field N5.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_operating_temp_c: Option<f64>,
+    /// Omitted applies the 40.0 C default, matching OpenStudio-HPXML
+    /// (`hvac.rb` sets `setMaximumDryBulbTemperatureforDehumidifierOperation(40)`);
+    /// an explicit `null` disables the high-temperature lockout; a number
+    /// overrides it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_operating_limit"
+    )]
+    pub max_operating_temp_c: Option<Option<f64>>,
 }
 
 impl EquipmentTypedConfig for DehumidifierConfig {
@@ -704,12 +757,44 @@ impl DehumidifierConfig {
                 "DehumidifierConfig: integrated_energy_factor must be finite and positive, got {ief}"
             )));
         }
+        if self.energy_factor.is_none()
+            && self.integrated_energy_factor.is_some()
+            && self.dehumidifier_type.is_none()
+        {
+            return Err(HaresError::Equipment(
+                "DehumidifierConfig: dehumidifier_type (`portable` or `whole-home`) is \
+                 required to convert an integrated_energy_factor rating per 10 CFR 430 \
+                 Appendix X1"
+                    .to_string(),
+            ));
+        }
         if let Some(coeffs) = self.part_load_curve_coeffs
             && coeffs.iter().any(|v| !v.is_finite())
         {
             return Err(HaresError::Equipment(
                 "DehumidifierConfig: part_load_curve_coeffs must be finite".to_string(),
             ));
+        }
+        if let Some(plf_min) = self.plf_min
+            && (!plf_min.is_finite() || !(0.0..=1.0).contains(&plf_min))
+        {
+            return Err(HaresError::Equipment(format!(
+                "DehumidifierConfig: plf_min must be finite and in [0.0, 1.0], got {plf_min}"
+            )));
+        }
+        validate_load_fraction(
+            "DehumidifierConfig",
+            "fraction_served",
+            self.fraction_served,
+        )?;
+        if let Some(target_rh) = self.target_rh
+            && (!target_rh.is_finite()
+                || !((0.0..=1.0).contains(&target_rh) || (1.0..=100.0).contains(&target_rh)))
+        {
+            return Err(HaresError::Equipment(format!(
+                "DehumidifierConfig: target_rh must be finite and in [0.0, 1.0] fraction \
+                 or (1.0, 100.0] percent, got {target_rh}"
+            )));
         }
         if let Some(parasitic) = self.off_cycle_parasitic_load_w
             && (!parasitic.is_finite() || parasitic < 0.0)
@@ -718,22 +803,27 @@ impl DehumidifierConfig {
                 "DehumidifierConfig: off_cycle_parasitic_load_w must be finite and >= 0, got {parasitic}"
             )));
         }
-        if let Some(min_temp) = self.min_operating_temp_c
+        if let Some(Some(min_temp)) = self.min_operating_temp_c
             && !min_temp.is_finite()
         {
             return Err(HaresError::Equipment(format!(
                 "DehumidifierConfig: min_operating_temp_c must be finite, got {min_temp}"
             )));
         }
-        if let Some(max_temp) = self.max_operating_temp_c
+        if let Some(Some(max_temp)) = self.max_operating_temp_c
             && !max_temp.is_finite()
         {
             return Err(HaresError::Equipment(format!(
                 "DehumidifierConfig: max_operating_temp_c must be finite, got {max_temp}"
             )));
         }
-        if let (Some(min_temp), Some(max_temp)) =
-            (self.min_operating_temp_c, self.max_operating_temp_c)
+        let min_temp = self
+            .min_operating_temp_c
+            .unwrap_or(Some(DEFAULT_MIN_OPERATING_TEMP_C));
+        let max_temp = self
+            .max_operating_temp_c
+            .unwrap_or(Some(DEFAULT_MAX_OPERATING_TEMP_C));
+        if let (Some(min_temp), Some(max_temp)) = (min_temp, max_temp)
             && min_temp >= max_temp
         {
             return Err(HaresError::Equipment(format!(
@@ -1273,7 +1363,7 @@ impl hares_types::DescribeFields for RoomAcConfig {
 /// The the dehumidifier's config's fields as the input schema publishes them.
 impl hares_types::DescribeFields for DehumidifierConfig {
     fn fields() -> Vec<hares_types::FieldSchema> {
-        crate::describe_fields::field_schemas::<Self>(&[
+        let mut schemas = crate::describe_fields::field_schemas::<Self>(&[
             (
                 "equipment_id",
                 hares_types::FieldMeta {
@@ -1306,6 +1396,16 @@ impl hares_types::DescribeFields for DehumidifierConfig {
                 "integrated_energy_factor",
                 hares_types::FieldMeta {
                     description: Some("the unit's integrated energy factor"),
+                    ..Default::default()
+                },
+            ),
+            (
+                "dehumidifier_type",
+                hares_types::FieldMeta {
+                    description: Some(
+                        "the unit's product class (`portable` or `whole-home`); fixes the \
+                         integrated-energy-factor test condition",
+                    ),
                     ..Default::default()
                 },
             ),
@@ -1347,18 +1447,34 @@ impl hares_types::DescribeFields for DehumidifierConfig {
             (
                 "min_operating_temp_c",
                 hares_types::FieldMeta {
-                    description: Some("the unit's minimum operating temperature, Celsius"),
+                    description: Some(
+                        "the unit's minimum operating temperature in Celsius; omit for the \
+                         default, null disables the lockout",
+                    ),
                     ..Default::default()
                 },
             ),
             (
                 "max_operating_temp_c",
                 hares_types::FieldMeta {
-                    description: Some("the unit's maximum operating temperature, Celsius"),
+                    description: Some(
+                        "the unit's maximum operating temperature in Celsius; omit for the \
+                         default, null disables the lockout",
+                    ),
                     ..Default::default()
                 },
             ),
-        ])
+        ]);
+        // The empty object defaults `dehumidifier_type` to `None`, which the
+        // schema inference publishes as the advisory `Number`; the override merge
+        // accepts the kebab-case string the enum serializes to, so the
+        // published schema must say so.
+        crate::describe_fields::patch_field_type(
+            &mut schemas,
+            "dehumidifier_type",
+            hares_types::ValueType::String,
+        );
+        schemas
     }
 }
 #[cfg(test)]
@@ -2018,6 +2134,7 @@ mod tests {
             capacity_liters_per_day: Some(33.1223531),
             energy_factor: Some(2.0),
             integrated_energy_factor: None,
+            dehumidifier_type: None,
             fraction_served: Some(1.0),
             target_rh: Some(0.50),
             part_load_curve_coeffs: None,
@@ -2049,6 +2166,7 @@ mod tests {
             capacity_liters_per_day: Some(0.0),
             energy_factor: None,
             integrated_energy_factor: None,
+            dehumidifier_type: None,
             fraction_served: None,
             target_rh: None,
             part_load_curve_coeffs: None,
@@ -2068,6 +2186,7 @@ mod tests {
             capacity_liters_per_day: Some(14.195),
             energy_factor: Some(f64::INFINITY),
             integrated_energy_factor: None,
+            dehumidifier_type: None,
             fraction_served: None,
             target_rh: None,
             part_load_curve_coeffs: None,
@@ -2106,6 +2225,7 @@ mod tests {
             capacity_liters_per_day: Some(14.195),
             energy_factor: Some(2.0),
             integrated_energy_factor: None,
+            dehumidifier_type: None,
             fraction_served: None,
             target_rh: None,
             part_load_curve_coeffs: None,
@@ -2117,9 +2237,204 @@ mod tests {
         assert!(cfg.validate().is_err());
     }
 
-    // --- Regression tests for ticket 009 ---
+    fn valid_dehumidifier_config() -> DehumidifierConfig {
+        DehumidifierConfig {
+            equipment_id: None,
+            zone_id: None,
+            capacity_liters_per_day: Some(14.195),
+            energy_factor: Some(2.0),
+            integrated_energy_factor: None,
+            dehumidifier_type: None,
+            fraction_served: None,
+            target_rh: None,
+            part_load_curve_coeffs: None,
+            plf_min: None,
+            off_cycle_parasitic_load_w: None,
+            min_operating_temp_c: None,
+            max_operating_temp_c: None,
+        }
+    }
 
-    // Issue 1: default_one() duplicated in cooling_config.rs and heat_pump_config.rs.
+    #[test]
+    fn dehumidifier_rejects_invalid_plf_min() {
+        for bad in [f64::NAN, f64::INFINITY, -0.1, 1.1] {
+            let mut cfg = valid_dehumidifier_config();
+            cfg.plf_min = Some(bad);
+            assert!(cfg.validate().is_err(), "plf_min {bad} must be rejected");
+        }
+        let mut cfg = valid_dehumidifier_config();
+        cfg.plf_min = Some(0.7);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn dehumidifier_rejects_invalid_fraction_served() {
+        for bad in [f64::NAN, f64::INFINITY, -0.1, 1.1] {
+            let mut cfg = valid_dehumidifier_config();
+            cfg.fraction_served = Some(bad);
+            assert!(
+                cfg.validate().is_err(),
+                "fraction_served {bad} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn dehumidifier_rejects_invalid_target_rh() {
+        for bad in [f64::NAN, f64::INFINITY, -0.1, 100.1] {
+            let mut cfg = valid_dehumidifier_config();
+            cfg.target_rh = Some(bad);
+            assert!(cfg.validate().is_err(), "target_rh {bad} must be rejected");
+        }
+        for ok in [0.0, 0.5, 1.0, 50.0, 100.0] {
+            let mut cfg = valid_dehumidifier_config();
+            cfg.target_rh = Some(ok);
+            assert!(cfg.validate().is_ok(), "target_rh {ok} must be accepted");
+        }
+    }
+
+    #[test]
+    fn dehumidifier_ief_without_type_is_rejected() {
+        let mut cfg = valid_dehumidifier_config();
+        cfg.energy_factor = None;
+        cfg.integrated_energy_factor = Some(2.0);
+        cfg.dehumidifier_type = None;
+        let err = cfg
+            .validate()
+            .expect_err("IEF without dehumidifier_type must be rejected");
+        assert!(
+            err.to_string().contains("dehumidifier_type"),
+            "the error must name dehumidifier_type: {err}"
+        );
+        cfg.dehumidifier_type = Some(DehumidifierType::Portable);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn dehumidifier_type_serializes_as_kebab_case() {
+        assert_eq!(
+            serde_json::to_value(DehumidifierType::Portable).unwrap(),
+            serde_json::json!("portable")
+        );
+        assert_eq!(
+            serde_json::to_value(DehumidifierType::WholeHome).unwrap(),
+            serde_json::json!("whole-home")
+        );
+        let parsed: DehumidifierType =
+            serde_json::from_value(serde_json::json!("whole-home")).unwrap();
+        assert_eq!(parsed, DehumidifierType::WholeHome);
+    }
+
+    #[test]
+    fn dehumidifier_schema_publishes_dehumidifier_type_as_string() {
+        use hares_types::{DescribeFields, ValueType};
+        let fields = DehumidifierConfig::fields();
+        let field = fields
+            .iter()
+            .find(|field| field.name == "dehumidifier_type")
+            .expect("the schema must publish dehumidifier_type");
+        assert_eq!(field.value_type, ValueType::String);
+    }
+
+    #[test]
+    fn dehumidifier_operating_limit_distinguishes_omitted_null_and_value() {
+        // Omitted: the outer `None` keeps the documented default limit.
+        let omitted: DehumidifierConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(omitted.min_operating_temp_c, None);
+        assert_eq!(omitted.max_operating_temp_c, None);
+
+        // Explicit null: `Some(None)` disables the lockout on that side.
+        let disabled: DehumidifierConfig = serde_json::from_value(serde_json::json!({
+            "min_operating_temp_c": null,
+            "max_operating_temp_c": null,
+        }))
+        .unwrap();
+        assert_eq!(disabled.min_operating_temp_c, Some(None));
+        assert_eq!(disabled.max_operating_temp_c, Some(None));
+
+        // A number overrides the limit.
+        let overridden: DehumidifierConfig = serde_json::from_value(serde_json::json!({
+            "min_operating_temp_c": 5.0,
+            "max_operating_temp_c": 45.0,
+        }))
+        .unwrap();
+        assert_eq!(overridden.min_operating_temp_c, Some(Some(5.0)));
+        assert_eq!(overridden.max_operating_temp_c, Some(Some(45.0)));
+    }
+
+    #[test]
+    fn dehumidifier_operating_limit_round_trips_through_typed_config() {
+        let mut cfg = valid_dehumidifier_config();
+        cfg.min_operating_temp_c = Some(None);
+        cfg.max_operating_temp_c = Some(Some(45.0));
+        let recovered: DehumidifierConfig = typed_config(cfg).typed().unwrap();
+        assert_eq!(recovered.min_operating_temp_c, Some(None));
+        assert_eq!(recovered.max_operating_temp_c, Some(Some(45.0)));
+
+        // An omitted limit stays omitted, so the runtime default applies.
+        let defaulted: DehumidifierConfig =
+            typed_config(valid_dehumidifier_config()).typed().unwrap();
+        assert_eq!(defaulted.min_operating_temp_c, None);
+        assert_eq!(defaulted.max_operating_temp_c, None);
+    }
+
+    #[test]
+    fn dehumidifier_rejects_non_finite_operating_limit_override() {
+        for bad in [f64::NAN, f64::INFINITY] {
+            let mut cfg = valid_dehumidifier_config();
+            cfg.min_operating_temp_c = Some(Some(bad));
+            assert!(
+                cfg.validate().is_err(),
+                "min_operating_temp_c override {bad} must be rejected"
+            );
+            // `from_typed` must reject it before serde_json maps the override
+            // to null and silently collapses it into a disabled limit.
+            let rejected =
+                EquipmentConfig::from_typed("test".to_string(), "Dehumidifier".to_string(), cfg);
+            assert!(
+                rejected.is_err(),
+                "from_typed must reject a non-finite min_operating_temp_c override"
+            );
+        }
+    }
+
+    #[test]
+    fn dehumidifier_rejects_inverted_explicit_operating_limits() {
+        let mut cfg = valid_dehumidifier_config();
+        cfg.min_operating_temp_c = Some(Some(40.0));
+        cfg.max_operating_temp_c = Some(Some(10.0));
+        assert!(cfg.validate().is_err());
+        // A disabled side imposes no ordering constraint.
+        cfg.max_operating_temp_c = Some(None);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn dehumidifier_rejects_override_inverted_with_default_limit() {
+        let mut high_minimum = valid_dehumidifier_config();
+        high_minimum.min_operating_temp_c = Some(Some(45.0));
+        assert!(
+            high_minimum.validate().is_err(),
+            "a 45 C minimum conflicts with the default 40 C maximum"
+        );
+
+        let mut low_maximum = valid_dehumidifier_config();
+        low_maximum.max_operating_temp_c = Some(Some(5.0));
+        assert!(
+            low_maximum.validate().is_err(),
+            "a 5 C maximum conflicts with the default 10 C minimum"
+        );
+
+        let mut valid = valid_dehumidifier_config();
+        valid.min_operating_temp_c = Some(Some(5.0));
+        assert!(valid.validate().is_ok());
+        valid.min_operating_temp_c = None;
+        valid.max_operating_temp_c = Some(Some(45.0));
+        assert!(valid.validate().is_ok());
+    }
+
+    // --- Shared default and validation regression tests ---
+
     #[test]
     fn central_ac_number_of_speeds_defaults_to_one() {
         let json = serde_json::json!({ "capacity_w": 10_000.0, "eir": 0.25 });
@@ -2130,7 +2445,6 @@ mod tests {
         );
     }
 
-    // Issue 3: equipment type name string literals.
     #[test]
     fn cooling_equipment_type_name_literals() {
         assert_eq!(

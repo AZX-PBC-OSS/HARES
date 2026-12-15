@@ -4,7 +4,7 @@ use hares_types::{Telemetry, TelemetryField, telemetry_keys as tk};
 
 pub(super) use super::cooling_config::{
     CentralAirConditionerConfig, DEFAULT_MIN_OAT_COMPRESSOR_COOLING_C, DehumidifierConfig,
-    RoomAcConfig,
+    DehumidifierType, RoomAcConfig,
 };
 pub(super) use super::heat_pump_config::{HeatPumpCoolerConfig, HeatPumpHeaterConfig};
 
