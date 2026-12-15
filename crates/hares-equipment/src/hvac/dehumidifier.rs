@@ -772,6 +772,35 @@ impl Equipment for Dehumidifier {
     fn prepare_control(&mut self, _env: &EnvironmentState) {}
 
     fn update_control(&mut self, env: &EnvironmentState) -> OperatingMode {
+        let zone = self
+            .zone_id
+            .and_then(|id| env.zones.iter().find(|z| z.id == id));
+        // Validate every zone input `step` rejects before any control branch
+        // can commit state. The step returns the typed error; this pass leaves
+        // the prior humidistat and mode untouched.
+        let zone_rh = if let Some(zone_state) = zone {
+            if !zone_state.temperature_c.is_finite() || !zone_state.humidity_ratio.is_finite() {
+                return self.operating_mode;
+            }
+            let rh = hares_physics::psychrometrics::zone_relative_humidity(
+                zone_state,
+                env.weather.pressure_pa(),
+            );
+            if rh.is_nan() {
+                return self.operating_mode;
+            }
+            Some(rh)
+        } else {
+            None
+        };
+        // The same transaction rule applies to a non-finite bus voltage.
+        if !env
+            .grid
+            .bus_voltage_pu(self.electrical_bus_id())
+            .is_finite()
+        {
+            return self.operating_mode;
+        }
         // Grid outage: a de-energized bus removes the compressor/fan supply -
         // force off before humidistat control (WH precedent). Humidistat
         // hysteresis resumes once power returns. Islanded homes keep an
@@ -799,10 +828,6 @@ impl Equipment for Dehumidifier {
             self.operating_mode = OperatingMode::Off;
             return OperatingMode::Off;
         }
-        let pressure_pa = env.weather.pressure_pa();
-        let zone = self
-            .zone_id
-            .and_then(|id| env.zones.iter().find(|z| z.id == id));
         if let Some(zone_state) = zone {
             // Inlet air temperature operating limits per EnergyPlus
             // ZoneDehumidifier.cc:687-688: lock out the compressor when
@@ -841,8 +866,9 @@ impl Equipment for Dehumidifier {
                 self.operating_mode = OperatingMode::Off;
                 return OperatingMode::Off;
             }
-            let rh = hares_physics::psychrometrics::zone_relative_humidity(zone_state, pressure_pa);
-            self.update_is_on(rh.clamp(RH_MIN_FRACTION, RH_MAX_FRACTION));
+            if let Some(rh) = zone_rh {
+                self.update_is_on(rh.clamp(RH_MIN_FRACTION, RH_MAX_FRACTION));
+            }
         } else {
             self.is_on = false;
             self.operating_mode = OperatingMode::Off;
@@ -3557,6 +3583,53 @@ mod tests {
         let mut environment = env(0.60);
         environment.zones[0].humidity_ratio = f64::NAN;
         assert_step_fails_closed(&mut eq, &environment, "dehumidifier_zone_rh_finite");
+    }
+
+    #[test]
+    fn non_finite_control_step_preserves_humidistat_state() {
+        let assert_preserved = |invalid: EnvironmentState| {
+            let cfg = config();
+            let mut eq = Dehumidifier::new(cfg.clone());
+            let environment = env(0.60);
+            eq.init(&cfg, &environment).unwrap();
+            assert_eq!(eq.update_control(&environment), OperatingMode::Cooling);
+            let state_before = eq.save_state().unwrap();
+
+            eq.update_control(&invalid);
+            let mut slots = ports();
+            assert!(
+                matches!(
+                    eq.step(&invalid, Duration::from_secs(60), &mut slots),
+                    Err(hares_types::HaresError::InvariantViolation { .. })
+                ),
+                "the non-finite input must fail the step"
+            );
+            assert_eq!(
+                eq.save_state().unwrap(),
+                state_before,
+                "control must not latch the humidistat off before the failed step"
+            );
+            assert_eq!(slots.electrical.load_power_w, 0.0);
+            assert_eq!(slots.thermal[0].sensible_gain_w, 0.0);
+            assert_eq!(slots.humidity[0].moisture_mass_flow_kg_s, 0.0);
+        };
+
+        let mut invalid_temperature = env(0.60);
+        invalid_temperature.zones[0].temperature_c = f64::NAN;
+        assert_preserved(invalid_temperature);
+        let mut invalid_humidity = env(0.60);
+        invalid_humidity.zones[0].humidity_ratio = f64::NAN;
+        assert_preserved(invalid_humidity);
+        let mut invalid_voltage = env(0.60);
+        invalid_voltage.grid.voltage_pu = f64::NAN;
+        assert_preserved(invalid_voltage);
+        let mut invalid_humidity_during_outage = env(0.60);
+        invalid_humidity_during_outage.zones[0].humidity_ratio = f64::NAN;
+        invalid_humidity_during_outage.grid.voltage_pu = 0.0;
+        assert_preserved(invalid_humidity_during_outage);
+        let mut invalid_pressure = env(0.60);
+        invalid_pressure.weather.pressure_kpa = f64::NAN;
+        assert_preserved(invalid_pressure);
     }
 
     #[test]

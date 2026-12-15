@@ -2817,6 +2817,21 @@ fn try_build_dehumidifier_config(
             })?,
         ),
     };
+    // Preserve all three operating-limit states through the rebuild. Decoding
+    // the inner option maps an omitted key to `None`, explicit null to
+    // `Some(None)`, and a number to `Some(Some(limit_c))`.
+    let operating_limit = |key: &'static str| {
+        params
+            .get(key)
+            .map(|value| {
+                serde_json::from_value::<Option<f64>>(value.clone()).map_err(|err| {
+                    super::xml_helpers::malformed_rebuild_param(name, key, value, err)
+                })
+            })
+            .transpose()
+    };
+    let min_operating_temp_c = operating_limit("min_operating_temp_c")?;
+    let max_operating_temp_c = operating_limit("max_operating_temp_c")?;
     let cfg = DehumidifierConfig {
         equipment_id: None,
         zone_id,
@@ -2833,8 +2848,8 @@ fn try_build_dehumidifier_config(
         part_load_curve_coeffs: None,
         plf_min: None,
         off_cycle_parasitic_load_w: None,
-        min_operating_temp_c: None,
-        max_operating_temp_c: None,
+        min_operating_temp_c,
+        max_operating_temp_c,
     };
     Ok(
         EquipmentConfig::from_typed(name.to_string(), "Dehumidifier".to_string(), cfg)
@@ -10397,6 +10412,19 @@ mod tests {
         assert_eq!(cfg.zone_id, Some(1));
         assert_eq!(cfg.fraction_served, Some(0.8));
         assert_eq!(cfg.target_rh, Some(0.5));
+    }
+
+    #[test]
+    fn dehumidifier_rebuild_preserves_operating_limits() {
+        let mut params = Map::new();
+        params.insert("energy_factor".to_string(), json!(1.8));
+        params.insert("min_operating_temp_c".to_string(), Value::Null);
+        params.insert("max_operating_temp_c".to_string(), json!(45.0));
+        let rebuilt = rebuild_hvac_typed_config("Dehumidifier", &params, &DuctDseParams::default())
+            .expect("the rebuild must preserve the configured operating limits");
+        let cfg: DehumidifierConfig = rebuilt.typed().expect("typed dehumidifier config");
+        assert_eq!(cfg.min_operating_temp_c, Some(None));
+        assert_eq!(cfg.max_operating_temp_c, Some(Some(45.0)));
     }
 
     #[test]
