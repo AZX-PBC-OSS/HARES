@@ -3,7 +3,7 @@
   "features": [],
   "defaults_dir": "python/hares/defaults",
   "defaults_digest": "0c7f6220071c254765a5c7c43451833d289a8a51039fd36232587635fa2f21a8",
-  "git_head": "706d2e98682b176dc11bf67653f68fe437dc86c8",
+  "git_head": "3cd89af94cdb57cd8db9c8d03edcc4a061448c26",
   "git_dirty": false,
   "metrics": [
     {
@@ -54,8 +54,8 @@
           "value": 284.9938178904192
         },
         "infiltration_kwh": {
-          "bits": "0xc024f90aba19e676",
-          "value": -10.486409965192461
+          "bits": "0xc024f7f7b3147207",
+          "value": -10.484311672445086
         },
         "interior_lwr_kwh": {
           "bits": "0x0000000000000000",
@@ -74,8 +74,8 @@
           "value": -110.74254345949308
         },
         "ventilation_kwh": {
-          "bits": "0xc051e52ee74085fd",
-          "value": -71.58098775197136
+          "bits": "0xc051e58c03e44849",
+          "value": -71.58667084973526
         },
         "window_conduction_kwh": {
           "bits": "0xc05405070b2ecdce",
