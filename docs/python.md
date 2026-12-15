@@ -862,6 +862,84 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-14: the heat pump water heater's COP and capacity performance
+  curves evaluate over an inlet wet-bulb domain of `(0.0, 100.0)` C,
+  replacing the legacy `(5.0, 45.0)` C bounds. This matches the
+  `[0, 100] x [0, 100]` C curve domains OpenStudio-HPXML's
+  `waterheater.rb` and EnergyPlus's
+  `WaterHeaterHeatPumpWrappedCondenser.idf` use. HARES keeps the `0.0 C`
+  lower bound from OpenStudio-HPXML and EnergyPlus (diverging from OCHRE,
+  which evaluates its curves unclamped below zero), so a wet bulb under
+  `0.0 C` clamps to the `0.0 C` polynomial. Separately, inoperable COP or
+  capacity curve outputs (COP below the First-Law `1.0` floor,
+  nonpositive capacity, or non-finite values) now lock the compressor out
+  at the control layer and contribute zero compressor power and zero heat
+  delivery instead of dividing by a near-zero or `1e-6`-clamped COP; that
+  lockout is bitwise neutral on every golden fixture, and the widened
+  domain is the only source of movement in this entry.
+
+  Exactly one manifest re-captures against `f4aa3b80d`:
+  `full_year_900s_dst`. Its living-space heat pump water heater is the
+  only one whose inlet wet-bulb trajectory leaves the legacy
+  `(5.0, 45.0)` C domain inside its window. The widened bounds change the
+  compressor's curve output from that first out-of-domain step on, and the
+  compressor's changed zone heat exchange carries the indoor temperature
+  and the air-to-air heat pump columns with it as coupling; the frame's
+  first differing digest block bounds that step to rows 288 to 383, all on
+  January 4 (with the two cooling columns first diverging in block 155,
+  rows 14880 to 14975). Its metrics move:
+
+  - `efficiency.hvac_heating_cop` 2.01412163 to 2.01393577 and
+    `efficiency.hvac_heating_runtime_fraction` 0.58558790 to 0.58598744;
+    `efficiency.hvac_cooling_cop` (0.941721853134647 to
+    0.9417218531346488) and `efficiency.hvac_cooling_seasonal_eer`
+    (3.2132883417866407 to 3.213288341786647) shift only at floating-point
+    rounding precision, while `comfort_hours`, `unmet_load_hours`, and
+    `efficiency.hvac_cooling_runtime_fraction` stay bitwise identical.
+  - `envelope_loads_kwh.hvac_heating_kwh` 10049.83381 to 10053.16997 kWh,
+    `duct_loss_kwh` 2161.07813 to 2161.81737 kWh, `infiltration_kwh`
+    -297.77708 to -297.74528 kWh, `internal_mass_kwh` 448.87127 to
+    448.91856 kWh, `opaque_conduction_kwh` -4566.38075 to -4566.00359 kWh,
+    `ventilation_kwh` -2802.97717 to -2802.84635 kWh,
+    `window_conduction_kwh` -3067.50876 to -3067.35810 kWh, and
+    `hvac_cooling_kwh` 352.44000767973097 to 352.4400076797321 kWh.
+  - `total_energy_kwh.gross_consumption_kwh` and `net_energy_kwh`
+    11217.67385 to 11215.02910 kWh, with per-end-use cooling
+    374.2506415313474 to 374.2506415313479 kWh, heating 4989.68566 to
+    4991.80267 kWh, and water heating 1043.83987 to 1039.07812 kWh.
+  - `peak_power_kw.per_end_use.water_heating` 4501.0 to 662.76829 W (the
+    widened domain avoids a 4500 W backup element kick-in that fired under
+    the legacy 5.0 C clamp), `hvac_heating` 7680.69586 to 7682.61545 W,
+    and `hvac_cooling` 1048.1906215238128 to 1048.1906215238184 W;
+    `grid_interaction_metrics.peak_import_kw` and
+    `peak_power_kw.rolling.peak_15min_kw` both move 8.778885388582 to
+    8.778885388611 kW, `peak_power_kw.rolling.peak_30min_kw` moves
+    7.681835354252 to 7.681835354284 kW, and
+    `peak_power_kw.rolling.peak_60min_kw` moves 7.050908011004 to
+    6.901350812554 kW.
+
+  Eleven frame columns re-capture: `Total Electric Power (kW)`,
+  `Total Reactive Power (kVAR)`, `Temperature - Indoor (C)`,
+  `ASHP Heater Electric Power (kW)`, `ASHP Cooler Electric Power (kW)`,
+  `Heat Pump Water Heater Electric Power (kW)`,
+  `HVAC Heating End Use Electric Power (kW)`,
+  `HVAC Cooling End Use Electric Power (kW)`,
+  `Water Heating End Use Electric Power (kW)`,
+  `Temperature - Attic (C)` and `Unmet HVAC Load (C)`. The warm-up still
+  converges in 2 days, `resolved` stays bitwise identical, and only the
+  `energy_closure` totals in `health` follow the end-use shifts.
+
+  The other eleven manifests stay bitwise identical: `consumer_shape_900s`,
+  `der_pv_battery_900s`, `der_pv_battery_ev_900s`,
+  `economizer_shoulder_season`, `fleet_mixed_offset`,
+  `fleet_same_offset_300s`, `full_year_hourly`,
+  `month_boundary_billing_3600s`, `leap_year_february_900s`,
+  `resstock_2025_fleet`, and `weather_wrap_900s`. The latter three carry
+  the year-round wet-bulb consumer in these windows but never leave the
+  legacy `(5.0, 45.0)` C domain, and the eight without a heat pump water
+  heater never read the changed bounds at all, so both fixes evaluate
+  identically on them.
+
 - 2026-12-14: HPXML `<Overhangs>` on vertical windows now shade the
   plane-of-array shortwave irradiance and the window exterior longwave sky
   view (the exact 2D infinite-width beam fraction and the rationalized

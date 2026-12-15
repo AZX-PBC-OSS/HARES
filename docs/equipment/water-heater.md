@@ -229,7 +229,9 @@ the volume-weighted whole-tank average.
 
 The tank-temperature curve domain is `(0.0, 100.0) C`, so cold post-draw
 lower-tank water is no longer clamped at `20 C` and the curve evaluates at its
-true temperature. The wet-bulb domain stays `(5.0, 45.0) C`.
+true temperature. The inlet wet-bulb domain is also `(0.0, 100.0) C`, matching
+OpenStudio-HPXML and EnergyPlus: dry winter air below `5 C` and hot low-power
+operation above `45 C` evaluate at their true wet bulb instead of clamping.
 
 ### Condenser Heat Distribution
 
@@ -255,11 +257,12 @@ per-step allocation.
 - Minimum on-time: 600s default (prevents short-cycling)
 - Backup element: fires at setpoint - offset (default 13C), 4500W default
 - Backup is available only when the unit has one (`backup_element_power_w >
-  0.0`): a backup-less 120 V unit never enters `BackupElement` mode. In the
-  ambient range, `hp_only_mode` suppresses the backup while the compressor is
-  available; outside the ambient range the compressor is locked out and an
-  available backup element is the only heat source, so ambient lockout runs
-  the backup even in `hp_only_mode`, matching OCHRE and OpenStudio-HPXML
+  0.0`): a backup-less 120 V unit never enters `BackupElement` mode. While the
+  compressor is available, `hp_only_mode` suppresses the backup; whenever the
+  compressor is locked out (ambient out of range or performance curves
+  inoperable, including COP below `1.0`, nonpositive capacity, or non-finite
+  curve outputs), an available backup element is the only heat source and runs
+  even in `hp_only_mode`, matching OCHRE and OpenStudio-HPXML
 - Under `MutuallyExclusive`, the compressor runs the normal band
   `(setpoint - offset, setpoint - deadband)`; at or below `setpoint - offset`
   the backup element takes over once the compressor's minimum on-time has

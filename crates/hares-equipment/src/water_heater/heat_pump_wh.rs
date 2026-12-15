@@ -7,12 +7,13 @@ use chrono::Timelike;
 use hares_physics::biquadratic::BiquadraticCurve;
 use hares_physics::water_density_kg_m3;
 use hares_types::{
-    BusAvailability, ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput,
-    CorePerformance, CoreState, DRLevel, DutyCycleComponent, ElectricPower, EndUse,
-    EnvironmentState, EquipmentDescriptor, EquipmentId, ExecutionStage, FluidNodeId, FluidType,
-    FuelType, HaresError, HeatTransferDirection, LoopId, OperatingMode, PortContribution,
-    PortDeclaration, PortSlots, ScheduleSource, ScheduleSourceState, Telemetry, TelemetryField,
-    TelemetrySlotCache, ThermalCategory, demand_response_command, telemetry_keys as tk,
+    AmbientAirTemps, BusAvailability, ControlCapabilities, ControlSignal, CoreCapabilities,
+    CoreFlows, CoreOutput, CorePerformance, CoreState, DRLevel, DutyCycleComponent, ElectricPower,
+    EndUse, EnvironmentState, EquipmentDescriptor, EquipmentId, ExecutionStage, FluidNodeId,
+    FluidType, FuelType, HaresError, HeatTransferDirection, LoopId, OperatingMode,
+    PortContribution, PortDeclaration, PortSlots, ScheduleSource, ScheduleSourceState, Telemetry,
+    TelemetryField, TelemetrySlotCache, ThermalCategory, demand_response_command,
+    telemetry_keys as tk,
 };
 use serde::{Deserialize, Serialize};
 
@@ -23,13 +24,14 @@ pub use super::hpwh_compressor::ElementHpControlMode;
 use super::hpwh_compressor::{
     DEFAULT_BACKUP_EFFICIENCY, DEFAULT_BACKUP_ELEMENT_POWER_W, DEFAULT_BACKUP_ENABLE_OFFSET_C,
     DEFAULT_CAPACITY_CURVE, DEFAULT_COMPRESSOR_POWER_W, DEFAULT_COP_CURVE, DEFAULT_DEADBAND_C,
-    DEFAULT_FAN_POWER_W, DEFAULT_LOST_HEAT_FRACTION, DEFAULT_LOW_POWER_CAPACITY_CURVE,
-    DEFAULT_LOW_POWER_COP_CURVE, DEFAULT_LOW_POWER_MAX_AMBIENT_TEMP_C,
-    DEFAULT_LOW_POWER_MIN_AMBIENT_TEMP_C, DEFAULT_MAX_AMBIENT_TEMP_C, DEFAULT_MIN_AMBIENT_TEMP_C,
-    DEFAULT_MIN_ON_TIME_S, DEFAULT_PARASITIC_POWER_W, DEFAULT_RATED_COP, DEFAULT_SHR,
-    DEFAULT_TANK_TEMP_BOUNDS_C, DEFAULT_ZONE_TEMP_BOUNDS_C, HPWH_COMPRESSOR_ELECTRICAL_INPUT_W,
-    LEGACY_COP_REF_TANK_TEMP_C, LEGACY_COP_REF_ZONE_TEMP_C, condenser_weighted_tank_temp,
-    default_condenser_weights, fill_heat_injections,
+    DEFAULT_FAN_POWER_W, DEFAULT_INLET_WET_BULB_BOUNDS_C, DEFAULT_LOST_HEAT_FRACTION,
+    DEFAULT_LOW_POWER_CAPACITY_CURVE, DEFAULT_LOW_POWER_COP_CURVE,
+    DEFAULT_LOW_POWER_MAX_AMBIENT_TEMP_C, DEFAULT_LOW_POWER_MIN_AMBIENT_TEMP_C,
+    DEFAULT_MAX_AMBIENT_TEMP_C, DEFAULT_MIN_AMBIENT_TEMP_C, DEFAULT_MIN_ON_TIME_S,
+    DEFAULT_PARASITIC_POWER_W, DEFAULT_RATED_COP, DEFAULT_SHR, DEFAULT_TANK_TEMP_BOUNDS_C,
+    HPWH_COMPRESSOR_ELECTRICAL_INPUT_W, LEGACY_COP_REF_TANK_TEMP_C, LEGACY_COP_REF_WET_BULB_C,
+    MIN_OPERABLE_COP, condenser_weighted_tank_temp, default_condenser_weights,
+    fill_heat_injections,
 };
 use super::siting::{self, Siting};
 use super::tank::{StratifiedTank, StratifiedTankConfig, TemperedDrawConfig, TemperedDrawInputs};
@@ -200,8 +202,9 @@ pub struct HeatPumpWH {
     /// OCHRE does not implement this; added for realistic compressor cycling.
     min_off_time_s: f64,
     /// When true, the backup resistance element is disabled while the
-    /// compressor is available. Ambient lockout can still use an installed
-    /// backup element.
+    /// compressor is available. Compressor lockout (ambient out of range or
+    /// performance curves inoperable) can still use an installed backup
+    /// element.
     /// OCHRE WaterHeater.py:521: `if not self.hp_only_mode`.
     hp_only_mode: bool,
     /// Fraction of sensible zone heat gain that goes to interior wall surfaces
@@ -241,6 +244,17 @@ pub struct HeatPumpWH {
     /// Tracks hourly/daily draw volumes for observer capture and invariant checks.
     draw_tracker: super::DrawVolumeTracker,
     telemetry_caches: HeatPumpWhTelemetryCaches,
+    /// The transient single-step evaporator-inlet cache: the active control
+    /// pass resolves the inlet once and `step` reuses it when the
+    /// psychrometric inputs are unchanged, keeping the timestep at one
+    /// wet-bulb solve. Taken (emptied) at the start of `step` and reset by
+    /// `init_typed`/`load_state`; never checkpointed.
+    inlet_cache: Option<siting::CachedInlet>,
+    /// One-shot guard for the curve-lockout warning, so a sustained inoperable
+    /// curve warns once per run or restore rather than every step. Transient
+    /// diagnostic state: reset in `init_typed` and `load_state`, never
+    /// checkpointed.
+    curve_lockout_warned: bool,
 }
 
 /// Slot caches for the heat pump water heater's per-step telemetry writes,
@@ -302,7 +316,47 @@ impl CopCurveSelection {
     }
 }
 
-/// Evaluate a biquadratic curve at `(zone_temp_c, tank_temp_c)`, cross-fading
+/// Why the compressor's performance curves are inoperable at the current
+/// `(wet_bulb_c, condenser_temp_c)` operating point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CurveLockoutReason {
+    CopBelowMinimum,
+    NonFiniteCop,
+    NonPositiveCapacity,
+    NonFiniteCapacity,
+}
+
+impl CurveLockoutReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::CopBelowMinimum => "cop_below_minimum",
+            Self::NonFiniteCop => "non_finite_cop",
+            Self::NonPositiveCapacity => "nonpositive_capacity",
+            Self::NonFiniteCapacity => "non_finite_capacity",
+        }
+    }
+}
+
+/// Classify whether `(cop_raw, cap_raw)` makes the compressor inoperable.
+///
+/// Single source of truth shared by control lockout and step physics: locks
+/// out on non-finite COP, COP below [`MIN_OPERABLE_COP`], non-finite capacity,
+/// or nonpositive capacity.
+fn curve_lockout_reason(cop_raw: f64, cap_raw: f64) -> Option<CurveLockoutReason> {
+    if !cop_raw.is_finite() {
+        Some(CurveLockoutReason::NonFiniteCop)
+    } else if cop_raw < MIN_OPERABLE_COP {
+        Some(CurveLockoutReason::CopBelowMinimum)
+    } else if !cap_raw.is_finite() {
+        Some(CurveLockoutReason::NonFiniteCapacity)
+    } else if cap_raw <= 0.0 {
+        Some(CurveLockoutReason::NonPositiveCapacity)
+    } else {
+        None
+    }
+}
+
+/// Evaluate a biquadratic curve at `(wet_bulb_c, tank_temp_c)`, cross-fading
 /// toward its low-power pair for a blended selection.
 ///
 /// A blended selection requires the low-power curve: a missing pair is a
@@ -312,15 +366,15 @@ fn blended_curve_value(
     standard: &BiquadraticCurve,
     low_power: Option<&BiquadraticCurve>,
     selection: CopCurveSelection,
-    zone_temp_c: f64,
+    wet_bulb_c: f64,
     tank_temp_c: f64,
 ) -> f64 {
-    let standard_value = standard.evaluate(zone_temp_c, tank_temp_c);
+    let standard_value = standard.evaluate(wet_bulb_c, tank_temp_c);
     match selection {
         CopCurveSelection::Blended { weight } => {
             let low_power =
                 low_power.expect("the low-power curve is set for a blended curve selection");
-            (1.0 - weight) * standard_value + weight * low_power.evaluate(zone_temp_c, tank_temp_c)
+            (1.0 - weight) * standard_value + weight * low_power.evaluate(wet_bulb_c, tank_temp_c)
         }
         CopCurveSelection::Standard | CopCurveSelection::LowPower => standard_value,
     }
@@ -427,7 +481,7 @@ impl HeatPumpWH {
             backup_efficiency: DEFAULT_BACKUP_EFFICIENCY,
             cop_curve: BiquadraticCurve {
                 coeffs: DEFAULT_COP_CURVE,
-                x1_bounds: DEFAULT_ZONE_TEMP_BOUNDS_C,
+                x1_bounds: DEFAULT_INLET_WET_BULB_BOUNDS_C,
                 x2_bounds: DEFAULT_TANK_TEMP_BOUNDS_C,
                 warn_on_clamp: false,
                 output_min: None,
@@ -440,7 +494,7 @@ impl HeatPumpWH {
             fixture_delivery_temp_c: super::DEFAULT_FIXTURE_DELIVERY_TEMP_C,
             capacity_curve: BiquadraticCurve {
                 coeffs: DEFAULT_CAPACITY_CURVE,
-                x1_bounds: DEFAULT_ZONE_TEMP_BOUNDS_C,
+                x1_bounds: DEFAULT_INLET_WET_BULB_BOUNDS_C,
                 x2_bounds: DEFAULT_TANK_TEMP_BOUNDS_C,
                 warn_on_clamp: false,
                 output_min: Some(0.0),
@@ -483,31 +537,33 @@ impl HeatPumpWH {
             siting,
             draw_tracker: super::DrawVolumeTracker::new(),
             telemetry_caches: HeatPumpWhTelemetryCaches::default(),
+            inlet_cache: None,
+            curve_lockout_warned: false,
         }
     }
 
-    /// Evaluate the active COP curve at `(zone_temp_c, tank_temp_c)`.
+    /// Evaluate the active COP curve at `(wet_bulb_c, tank_temp_c)`.
     ///
     /// A blended selection cross-fades the standard and low-power pairs; the
     /// standard and pure low-power selections both evaluate `self.cop_curve`
     /// (the pure low-power selection already replaced it).
-    fn active_cop_at(&self, zone_temp_c: f64, tank_temp_c: f64) -> f64 {
+    fn active_cop_at(&self, wet_bulb_c: f64, tank_temp_c: f64) -> f64 {
         blended_curve_value(
             &self.cop_curve,
             self.low_power_cop_curve.as_ref(),
             self.cop_curve_selection,
-            zone_temp_c,
+            wet_bulb_c,
             tank_temp_c,
         )
     }
 
-    /// Evaluate the active capacity curve at `(zone_temp_c, tank_temp_c)`.
-    fn active_capacity_at(&self, zone_temp_c: f64, tank_temp_c: f64) -> f64 {
+    /// Evaluate the active capacity curve at `(wet_bulb_c, tank_temp_c)`.
+    fn active_capacity_at(&self, wet_bulb_c: f64, tank_temp_c: f64) -> f64 {
         blended_curve_value(
             &self.capacity_curve,
             self.low_power_capacity_curve.as_ref(),
             self.cop_curve_selection,
-            zone_temp_c,
+            wet_bulb_c,
             tank_temp_c,
         )
     }
@@ -537,6 +593,285 @@ impl HeatPumpWH {
             self.deadband_c,
             self.compressor_on || self.backup_on,
         )
+    }
+
+    /// The condenser-weighted tank temperature the COP and capacity curves
+    /// evaluate at: the lower-tank water the condenser actually heats.
+    fn condenser_temp_c(&self) -> f64 {
+        condenser_weighted_tank_temp(self.tank.node_temps(), &self.condenser_node_weights)
+    }
+
+    /// The raw (pre-clamp) COP the active curve produces at
+    /// `(wet_bulb_c, condenser_temp_c)`, scaled by `cop_scale`.
+    fn evaluate_cop_raw(&self, wet_bulb_c: f64, condenser_temp_c: f64) -> f64 {
+        self.active_cop_at(wet_bulb_c, condenser_temp_c) * self.cop_scale
+    }
+
+    /// Resolve the evaporator inlet for this step through the transient
+    /// single-step cache, reusing the active control pass's solve when the
+    /// psychrometric inputs are unchanged.
+    fn resolve_inlet(&mut self, env: &EnvironmentState) -> crate::Result<AmbientAirTemps> {
+        self.siting
+            .inlet_air_cached(env, &self.descriptor.name, &mut self.inlet_cache)
+    }
+
+    /// The committing control transition, with the evaporator inlet optionally
+    /// already resolved by the caller. `step` passes the inlet it read, so the
+    /// timestep runs the wet-bulb solve once; a `None` inlet resolves through
+    /// the transient single-step cache.
+    fn update_control_with_inlet(
+        &mut self,
+        env: &EnvironmentState,
+        precomputed_inlet: Option<AmbientAirTemps>,
+    ) -> OperatingMode {
+        // Safety cutout: force off if ANY node is non-finite or exceeds the
+        // maximum tank temperature. A high-limit aquastat/thermal fuse responds
+        // to the hottest point in the tank.
+        let high_limit_tripped = self
+            .tank
+            .node_temps()
+            .iter()
+            .any(|&temp| !temp.is_finite() || temp > self.max_tank_temp_c);
+        if high_limit_tripped {
+            self.compressor_on = false;
+            self.backup_on = false;
+            return OperatingMode::Off;
+        }
+
+        // DR GridEmergency: full load shed.
+        if self.dr_load_fraction <= 0.0 {
+            self.compressor_on = false;
+            self.backup_on = false;
+            return OperatingMode::Off;
+        }
+
+        // Grid outage (de-energized bus): compressor and backup element have no
+        // supply power, so no heat can be pumped or dissipated into the tank.
+        // Gating here (the root of dispatch) keeps the energy balance
+        // consistent: previously only the *reported* electric draw was zeroed
+        // while the tank still received full compressor/element heat.
+        // On/off timers keep advancing in `step`, so min-off-time is honoured
+        // naturally when the grid is restored.
+        if !env.grid.bus_energized(self.electrical_bus_id()) {
+            self.compressor_on = false;
+            self.backup_on = false;
+            return OperatingMode::Off;
+        }
+
+        let call_for_heat = self.call_for_heat(env) && self.duty_cycle > 0.0;
+        // An unresolvable inlet keeps the compressor off here; `step` reads
+        // the same inlet first and fails the step with the reason.
+        let ambient_in_range = self
+            .siting
+            .dry_bulb_c(env, &self.descriptor.name)
+            .is_ok_and(|ambient_c| {
+                ambient_c >= self.min_ambient_temp_c && ambient_c <= self.max_ambient_temp_c
+            });
+        // Minimum on/off-time guards.
+        let min_off_elapsed = self
+            .compressor_off_since_s
+            .is_none_or(|t| t >= self.min_off_time_s);
+        let min_on_elapsed = self
+            .compressor_on_since_s
+            .is_none_or(|t| t >= self.min_on_time_s);
+
+        // The backup element is usable only when the unit has one. A
+        // backup-less unit (`backup_element_power_w == 0.0`, e.g. a 120 V
+        // heat-pump-only model) must never enter phantom BackupElement mode.
+        let has_backup_element = self.backup_element_power_w > 0.0;
+        // hp_only_mode disables the backup element while the compressor is
+        // available. OCHRE WaterHeater.py:521: `if not self.hp_only_mode`.
+        let backup_allowed = !self.hp_only_mode && has_backup_element;
+        // When the compressor is locked out (ambient out of range or curves
+        // inoperable) an available backup element is the only heat source
+        // (OCHRE WaterHeater.py:617-620). hp_only_mode does not deny it here.
+        let backup_allowed_lockout = has_backup_element;
+        let below_backup_threshold =
+            self.control_temp_c() <= self.effective_setpoint_c(env) - self.backup_enable_offset_c;
+        // Backup is wanted only while the tank is at or below the backup
+        // threshold; once it starts under MutuallyExclusive it latches to the
+        // setpoint.
+        let want_backup = call_for_heat && below_backup_threshold && backup_allowed;
+
+        // Whether the compressor is actually requested or held on under the
+        // current demand and override (ignoring curve operability). Evaluating
+        // curves only on this predicate avoids wet-bulb solves on idle,
+        // override-off, and backup-only passes, and ensures the one-shot
+        // curve-lockout warning fires strictly on an actual curve lockout.
+        let compressor_requested = match self.mode_override {
+            Some(OperatingMode::Off)
+            | Some(OperatingMode::BackupElement)
+            | Some(OperatingMode::HeatingER) => false,
+            Some(OperatingMode::HeatPumpWH)
+            | Some(OperatingMode::HeatingHP)
+            | Some(OperatingMode::HeatingHPAndER) => call_for_heat && min_off_elapsed,
+            _ => match self.element_hp_control {
+                ElementHpControlMode::MutuallyExclusive => {
+                    match (self.compressor_on, self.backup_on) {
+                        (true, true) => !want_backup && call_for_heat,
+                        (true, false) => {
+                            !(want_backup && min_on_elapsed) && (call_for_heat || !min_on_elapsed)
+                        }
+                        (false, true) => call_for_heat && !backup_allowed,
+                        (false, false) => {
+                            call_for_heat
+                                && !want_backup
+                                && (min_off_elapsed || backup_allowed_lockout)
+                        }
+                    }
+                }
+                ElementHpControlMode::Simultaneous => {
+                    (call_for_heat && (min_off_elapsed || backup_allowed_lockout))
+                        || (self.compressor_on && !min_on_elapsed)
+                }
+            },
+        };
+
+        // The compressor's performance curves are usable only when
+        // `curve_lockout_reason(cop_raw, cap_raw)` is `None` (finite COP >=
+        // MIN_OPERABLE_COP and finite capacity > 0).
+        let mut curve_lockout = None;
+        let curves_operable = if ambient_in_range && compressor_requested {
+            let inlet = match precomputed_inlet {
+                Some(inlet) => Some(inlet),
+                None => self.resolve_inlet(env).ok(),
+            };
+            match inlet {
+                Some(inlet) => {
+                    let condenser_temp_c = self.condenser_temp_c();
+                    let cop_raw = self.evaluate_cop_raw(inlet.wet_bulb_c, condenser_temp_c);
+                    let cap_raw = self.active_capacity_at(inlet.wet_bulb_c, condenser_temp_c);
+                    if let Some(reason) = curve_lockout_reason(cop_raw, cap_raw) {
+                        curve_lockout =
+                            Some((reason, inlet.wet_bulb_c, condenser_temp_c, cop_raw, cap_raw));
+                        false
+                    } else {
+                        true
+                    }
+                }
+                None => false,
+            }
+        } else {
+            true
+        };
+        if let Some((reason, wet_bulb_c, condenser_temp_c, cop_raw, cap_raw)) = curve_lockout
+            && !self.curve_lockout_warned
+        {
+            self.curve_lockout_warned = true;
+            let cap_mult = if cap_raw.is_finite() {
+                cap_raw.max(0.0)
+            } else {
+                0.0
+            };
+            tracing::warn!(
+                equipment = %self.descriptor.name,
+                reason = reason.as_str(),
+                wet_bulb_c,
+                condenser_temp_c,
+                cop_raw,
+                cap_raw,
+                cap_mult,
+                "HPWH performance curves are inoperable; compressor is locked out"
+            );
+        }
+        // An inoperable curve output is treated identically to an out-of-range
+        // ambient: both lock the compressor out and hand off to an installed
+        // backup.
+        let compressor_available = ambient_in_range && curves_operable;
+
+        match self.mode_override {
+            Some(OperatingMode::Off) => {
+                self.compressor_on = false;
+                self.backup_on = false;
+            }
+            Some(OperatingMode::HeatPumpWH) | Some(OperatingMode::HeatingHP) => {
+                // Respect mode override but still apply the compressor lockout
+                // and min-off-time.
+                self.compressor_on = call_for_heat && compressor_available && min_off_elapsed;
+                self.backup_on = false;
+            }
+            Some(OperatingMode::BackupElement) | Some(OperatingMode::HeatingER) => {
+                self.compressor_on = false;
+                self.backup_on = call_for_heat && backup_allowed;
+            }
+            Some(OperatingMode::HeatingHPAndER) => {
+                self.compressor_on = call_for_heat && compressor_available && min_off_elapsed;
+                self.backup_on = call_for_heat && backup_allowed;
+            }
+            _ => {
+                if !compressor_available {
+                    // Outside the operating envelope (ambient or curves):
+                    // compressor locked out, backup element only.
+                    self.compressor_on = false;
+                    self.backup_on = call_for_heat && backup_allowed_lockout;
+                } else {
+                    match self.element_hp_control {
+                        ElementHpControlMode::MutuallyExclusive => {
+                            // Idempotent transition table over the current
+                            // (compressor, backup) state. It is evaluated once
+                            // per control pass and must settle to the same
+                            // state on repeated calls with unchanged inputs.
+                            match (self.compressor_on, self.backup_on) {
+                                (true, true) => {
+                                    // Both forced on (e.g. releasing an
+                                    // override): enforce mutual exclusion,
+                                    // preferring backup when it is wanted.
+                                    self.backup_on = want_backup;
+                                    self.compressor_on = !self.backup_on && call_for_heat;
+                                }
+                                (true, false) => {
+                                    // Compressor running: hand over to backup at
+                                    // the threshold once its minimum on-time has
+                                    // elapsed, else hold through the minimum
+                                    // on-time.
+                                    if want_backup && min_on_elapsed {
+                                        self.compressor_on = false;
+                                        self.backup_on = true;
+                                    } else {
+                                        self.compressor_on = call_for_heat || !min_on_elapsed;
+                                        self.backup_on = false;
+                                    }
+                                }
+                                (false, true) => {
+                                    // Backup running: latch to the setpoint,
+                                    // running until the call for heat clears or
+                                    // backup becomes disallowed.
+                                    self.compressor_on = false;
+                                    self.backup_on = call_for_heat && backup_allowed;
+                                }
+                                (false, false) => {
+                                    // Neither running: start backup directly at
+                                    // or below the threshold, else start the
+                                    // compressor once its minimum off-time has
+                                    // elapsed.
+                                    if want_backup {
+                                        self.compressor_on = false;
+                                        self.backup_on = true;
+                                    } else {
+                                        self.compressor_on = call_for_heat && min_off_elapsed;
+                                        self.backup_on = false;
+                                    }
+                                }
+                            }
+                        }
+                        ElementHpControlMode::Simultaneous => {
+                            // Enforce min-on-time when compressor is running.
+                            self.compressor_on = (call_for_heat && min_off_elapsed)
+                                || (self.compressor_on && !min_on_elapsed);
+                            self.backup_on =
+                                call_for_heat && below_backup_threshold && backup_allowed;
+                        }
+                    }
+                }
+            }
+        }
+
+        match (self.compressor_on, self.backup_on) {
+            (true, true) => OperatingMode::HeatingHPAndER,
+            (true, false) => OperatingMode::HeatPumpWH,
+            (false, true) => OperatingMode::BackupElement,
+            (false, false) => OperatingMode::Off,
+        }
     }
 }
 
@@ -645,8 +980,8 @@ impl HeatPumpWH {
 
         self.cop_curve = BiquadraticCurve {
             coeffs: c.cop_biquadratic_coeffs.unwrap_or(DEFAULT_COP_CURVE),
-            x1_bounds: (DEFAULT_ZONE_TEMP_BOUNDS_C.0, DEFAULT_ZONE_TEMP_BOUNDS_C.1),
-            x2_bounds: (DEFAULT_TANK_TEMP_BOUNDS_C.0, DEFAULT_TANK_TEMP_BOUNDS_C.1),
+            x1_bounds: DEFAULT_INLET_WET_BULB_BOUNDS_C,
+            x2_bounds: DEFAULT_TANK_TEMP_BOUNDS_C,
             warn_on_clamp: false,
             output_min: None,
             output_max: None,
@@ -762,7 +1097,7 @@ impl HeatPumpWH {
         // reference conditions. Capacity curves stay unnormalized.
         self.cop_scale = if self.cop_curve_is_normalized {
             let cop_at_ref = self
-                .active_cop_at(LEGACY_COP_REF_ZONE_TEMP_C, LEGACY_COP_REF_TANK_TEMP_C)
+                .active_cop_at(LEGACY_COP_REF_WET_BULB_C, LEGACY_COP_REF_TANK_TEMP_C)
                 .max(1e-6);
             (cop_rated / cop_at_ref).max(0.1)
         } else {
@@ -881,6 +1216,8 @@ impl HeatPumpWH {
         self.tank.register_node_telemetry(&mut self.telemetry);
         self.core_output = CoreOutput::default();
         self.draw_tracker = super::DrawVolumeTracker::new();
+        self.inlet_cache = None;
+        self.curve_lockout_warned = false;
 
         #[cfg(feature = "observe")]
         {
@@ -977,172 +1314,14 @@ impl Equipment for HeatPumpWH {
         Ok(())
     }
 
+    /// A heat pump water heater has no pre-solver preparation: control runs
+    /// after actor dispatch and again in `step` with the resolved inlet. This
+    /// explicit no-op keeps Step 1c from solving the evaporator wet-bulb or
+    /// committing control before actor dispatch.
+    fn prepare_control(&mut self, _env: &EnvironmentState) {}
+
     fn update_control(&mut self, env: &EnvironmentState) -> OperatingMode {
-        // Safety cutout: force off if ANY node is non-finite or exceeds the
-        // maximum tank temperature. A high-limit aquastat/thermal fuse responds
-        // to the hottest point in the tank.
-        let high_limit_tripped = self
-            .tank
-            .node_temps()
-            .iter()
-            .any(|&temp| !temp.is_finite() || temp > self.max_tank_temp_c);
-        if high_limit_tripped {
-            self.compressor_on = false;
-            self.backup_on = false;
-            return OperatingMode::Off;
-        }
-
-        // DR GridEmergency: full load shed.
-        if self.dr_load_fraction <= 0.0 {
-            self.compressor_on = false;
-            self.backup_on = false;
-            return OperatingMode::Off;
-        }
-
-        // Grid outage (de-energized bus): compressor and backup element have no
-        // supply power, so no heat can be pumped or dissipated into the tank.
-        // Gating here (the root of dispatch) keeps the energy balance
-        // consistent: previously only the *reported* electric draw was zeroed
-        // while the tank still received full compressor/element heat.
-        // On/off timers keep advancing in `step`, so min-off-time is honoured
-        // naturally when the grid is restored.
-        if !env.grid.bus_energized(self.electrical_bus_id()) {
-            self.compressor_on = false;
-            self.backup_on = false;
-            return OperatingMode::Off;
-        }
-
-        let call_for_heat = self.call_for_heat(env) && self.duty_cycle > 0.0;
-        // An unresolvable inlet keeps the compressor off here; `step` reads
-        // the same inlet first and fails the step with the reason.
-        let ambient_in_range = self
-            .siting
-            .dry_bulb_c(env, &self.descriptor.name)
-            .is_ok_and(|ambient_c| {
-                ambient_c >= self.min_ambient_temp_c && ambient_c <= self.max_ambient_temp_c
-            });
-
-        // Minimum off-time guard: prevent compressor restart until min_off_time_s has elapsed.
-        let min_off_elapsed = self
-            .compressor_off_since_s
-            .is_none_or(|t| t >= self.min_off_time_s);
-
-        // The backup element is usable only when the unit has one. A
-        // backup-less unit (`backup_element_power_w == 0.0`, e.g. a 120 V
-        // heat-pump-only model) must never enter phantom BackupElement mode.
-        let has_backup_element = self.backup_element_power_w > 0.0;
-        // hp_only_mode disables the backup element while the compressor is
-        // available. OCHRE WaterHeater.py:521: `if not self.hp_only_mode`.
-        let backup_allowed = !self.hp_only_mode && has_backup_element;
-        // Outside the ambient operating range the compressor is locked out, so
-        // an available backup element is the only heat source (OCHRE
-        // WaterHeater.py:617-620). hp_only_mode does not deny it here.
-        let backup_allowed_lockout = has_backup_element;
-
-        match self.mode_override {
-            Some(OperatingMode::Off) => {
-                self.compressor_on = false;
-                self.backup_on = false;
-            }
-            Some(OperatingMode::HeatPumpWH) | Some(OperatingMode::HeatingHP) => {
-                // Respect mode override but still apply ambient lockout and min-off-time.
-                self.compressor_on = call_for_heat && ambient_in_range && min_off_elapsed;
-                self.backup_on = false;
-            }
-            Some(OperatingMode::BackupElement) | Some(OperatingMode::HeatingER) => {
-                self.compressor_on = false;
-                self.backup_on = call_for_heat && backup_allowed;
-            }
-            Some(OperatingMode::HeatingHPAndER) => {
-                self.compressor_on = call_for_heat && ambient_in_range && min_off_elapsed;
-                self.backup_on = call_for_heat && backup_allowed;
-            }
-            _ => {
-                if !ambient_in_range {
-                    // Outside the operating envelope: compressor locked out,
-                    // backup element only.
-                    self.compressor_on = false;
-                    self.backup_on = call_for_heat && backup_allowed_lockout;
-                } else {
-                    let below_backup_threshold = self.control_temp_c()
-                        <= self.effective_setpoint_c(env) - self.backup_enable_offset_c;
-                    // Backup is wanted only while the tank is at or below the
-                    // backup threshold; once it starts it latches to the
-                    // setpoint (see the `(false, true)` arm below).
-                    let want_backup = call_for_heat && below_backup_threshold && backup_allowed;
-                    match self.element_hp_control {
-                        ElementHpControlMode::MutuallyExclusive => {
-                            // Idempotent transition table over the current
-                            // (compressor, backup) state. It is evaluated once
-                            // per control pass and must settle to the same
-                            // state on repeated calls with unchanged inputs.
-                            match (self.compressor_on, self.backup_on) {
-                                (true, true) => {
-                                    // Both forced on (e.g. releasing an
-                                    // override): enforce mutual exclusion,
-                                    // preferring backup when it is wanted.
-                                    self.backup_on = want_backup;
-                                    self.compressor_on = !self.backup_on && call_for_heat;
-                                }
-                                (true, false) => {
-                                    // Compressor running: hand over to backup at
-                                    // the threshold once its minimum on-time has
-                                    // elapsed, else hold through the minimum
-                                    // on-time.
-                                    let min_on_elapsed = self
-                                        .compressor_on_since_s
-                                        .is_none_or(|t| t >= self.min_on_time_s);
-                                    if want_backup && min_on_elapsed {
-                                        self.compressor_on = false;
-                                        self.backup_on = true;
-                                    } else {
-                                        self.compressor_on = call_for_heat || !min_on_elapsed;
-                                        self.backup_on = false;
-                                    }
-                                }
-                                (false, true) => {
-                                    // Backup running: latch to the setpoint,
-                                    // running until the call for heat clears or
-                                    // backup becomes disallowed.
-                                    self.compressor_on = false;
-                                    self.backup_on = call_for_heat && backup_allowed;
-                                }
-                                (false, false) => {
-                                    // Neither running: start backup directly at
-                                    // or below the threshold, else start the
-                                    // compressor once its minimum off-time has
-                                    // elapsed.
-                                    if want_backup {
-                                        self.compressor_on = false;
-                                        self.backup_on = true;
-                                    } else {
-                                        self.compressor_on = call_for_heat && min_off_elapsed;
-                                        self.backup_on = false;
-                                    }
-                                }
-                            }
-                        }
-                        ElementHpControlMode::Simultaneous => {
-                            // Enforce min-on-time when compressor is running.
-                            let min_on_elapsed = self
-                                .compressor_on_since_s
-                                .is_none_or(|t| t >= self.min_on_time_s);
-                            self.compressor_on = (call_for_heat && min_off_elapsed)
-                                || (self.compressor_on && !min_on_elapsed);
-                            self.backup_on =
-                                call_for_heat && below_backup_threshold && backup_allowed;
-                        }
-                    }
-                }
-            }
-        }
-
-        match (self.compressor_on, self.backup_on) {
-            (true, true) => OperatingMode::HeatingHPAndER,
-            (true, false) => OperatingMode::HeatPumpWH,
-            (false, true) => OperatingMode::BackupElement,
-            (false, false) => OperatingMode::Off,
-        }
+        self.update_control_with_inlet(env, None)
     }
 
     fn step(
@@ -1152,8 +1331,14 @@ impl Equipment for HeatPumpWH {
         ports: &mut PortSlots,
     ) -> std::result::Result<(), HaresError> {
         // Evaporator inlet: the zone's air, or the location's ambient air.
-        let inlet = self.siting.inlet_air(env, &self.descriptor.name)?;
-        let mode = self.update_control(env);
+        // Take the active control pass's cache into a local so the timestep
+        // reuses its solve, and the equipment field is empty on every exit
+        // path (including an early `?`), never carrying across steps.
+        let mut inlet_cache = self.inlet_cache.take();
+        let inlet = self
+            .siting
+            .inlet_air_cached(env, &self.descriptor.name, &mut inlet_cache)?;
+        let mode = self.update_control_with_inlet(env, Some(inlet));
         let base_fraction =
             (self.duty_cycle * self.dr_load_fraction * self.ctrl_load_fraction).clamp(0.0, 1.0);
         let hp_duty = (base_fraction * self.hp_duty_cycle).clamp(0.0, 1.0);
@@ -1174,29 +1359,39 @@ impl Equipment for HeatPumpWH {
         // temperature: the lower-tank water the condenser actually heats, not
         // the whole-tank average. A stratified post-draw tank therefore keeps
         // its cold-water COP gain.
-        let condenser_temp_c =
-            condenser_weighted_tank_temp(self.tank.node_temps(), &self.condenser_node_weights);
+        let condenser_temp_c = self.condenser_temp_c();
         // Use wet-bulb temperature for COP/capacity curves: HPWH performance depends
         // on available enthalpy in the ambient air, not dry-bulb temperature alone.
         let wet_bulb_c = inlet.wet_bulb_c;
-        let cop_raw = self.active_cop_at(wet_bulb_c, condenser_temp_c) * self.cop_scale;
-        // Divisor floor: when the biquadratic COP curve evaluates to ≤ 0
-        // within valid input bounds, the raw COP would be zero or negative,
-        // producing divide-by-zero (Inf) in the compressor power calculation
-        // and downstream NaN that corrupts tank thermal state. Use a small
-        // non-zero floor for the physics computation to keep arithmetic safe.
-        let cop_for_physics = cop_raw.max(1e-6);
-        // AHRI 210/240-2023: HPWH COP clamp to [0.0, 8.0] to exclude
-        // physically impossible values from telemetry reporting.
-        let cop = cop_raw.clamp(0.0, 8.0);
+        let cop_raw = self.evaluate_cop_raw(wet_bulb_c, condenser_temp_c);
+        // AHRI 210/240-2023: clamp finite COP telemetry to [0.0, 8.0].
+        // Infinite curve outputs lock the compressor out and report 0.0
+        // rather than clamping +Inf to a healthy-looking 8.0; NaN is
+        // preserved so the `hpwh_cop_finite` invariant check below rejects it.
+        let cop = if cop_raw.is_infinite() {
+            0.0
+        } else {
+            cop_raw.clamp(0.0, 8.0)
+        };
         // Capacity multiplier modulates the rated delivered heat based on ambient
         // wet-bulb and tank temperature, matching EnergyPlus/OCHRE HPWH model.
-        let cap_mult = self
-            .active_capacity_at(wet_bulb_c, condenser_temp_c)
-            .max(0.0);
+        let cap_raw = self.active_capacity_at(wet_bulb_c, condenser_temp_c);
+        // A non-finite capacity is no usable capacity. Keep the invalid curve
+        // out of the finite-only telemetry channel as well as the power math.
+        let cap_mult = if cap_raw.is_finite() {
+            cap_raw.max(0.0)
+        } else {
+            0.0
+        };
         // capacity_actual_w = rated compressor input * cap_mult (rated capacity delivered).
         // power_input_w = capacity_actual_w / cop_actual (electrical input required).
         let capacity_actual_w = self.compressor_power_w * cap_mult;
+        // Defense-in-depth with the single shared operability predicate: the
+        // compressor delivers heat and draws power only when it is on and both
+        // curves are operable (`cop_raw >= MIN_OPERABLE_COP` and `cap_raw > 0`,
+        // both finite), preventing singular division and phantom heat exchange.
+        let compressor_active =
+            self.compressor_on && curve_lockout_reason(cop_raw, cap_raw).is_none();
         // The declared deep-sag response (docs/PHYSICS_DECISIONS.md, the
         // deep-sag entry): the unit's motor draw evaluates the unit row
         // (the OCHRE whole-unit HPWH row) at the ACTUAL bus voltage; the
@@ -1215,8 +1410,8 @@ impl Equipment for HeatPumpWH {
         // element through the impedance share). The premise aggregate
         // weights this unit by their sum and answers the assembled
         // response, the scaled sum over it.
-        let compressor_nominal_w = if self.compressor_on {
-            (capacity_actual_w / cop_for_physics) * hp_duty
+        let compressor_nominal_w = if compressor_active {
+            (capacity_actual_w / cop_raw) * hp_duty
         } else {
             0.0
         };
@@ -1225,8 +1420,8 @@ impl Equipment for HeatPumpWH {
         } else {
             0.0
         };
-        let compressor_power_w = if self.compressor_on {
-            (capacity_actual_w / cop_for_physics) * hp_duty * motor_multiplier
+        let compressor_power_w = if compressor_active {
+            (capacity_actual_w / cop_raw) * hp_duty * motor_multiplier
         } else {
             0.0
         };
@@ -1246,7 +1441,13 @@ impl Equipment for HeatPumpWH {
 
         // OCHRE WaterHeater.py:660-664: delivered heat from HP and ER.
         // HP delivers capacity_actual_w * duty to tank; electrical draw is compressor_power_w.
-        let delivered_hp_w = compressor_power_w * cop_for_physics;
+        // Gated on `compressor_active` so a non-finite `cop_raw` cannot make
+        // `0.0 * NaN` a NaN delivery.
+        let delivered_hp_w = if compressor_active {
+            compressor_power_w * cop_raw
+        } else {
+            0.0
+        };
         let delivered_er_w = backup_power_w * self.backup_efficiency;
         let q_tank_delivered_w = delivered_hp_w + delivered_er_w;
 
@@ -1451,9 +1652,9 @@ impl Equipment for HeatPumpWH {
             tk::TANK_AVG_TEMP_C,
             weighted_average_tank_temp(self.tank.node_temps(), self.tank.node_volumes_m3()),
         );
-        // HPWH COP finite and in [0, 8] after the clamp: non-finite input
-        // survives the clamp, so the finiteness half is a typed error in
-        // every build; the range half is tautological.
+        // NaN survives the clamp above, so a NaN curve output is a typed
+        // invariant violation in every build; finite values are already in
+        // [0.0, 8.0] and infinities were mapped to 0.0 alongside lockout.
         if !cop.is_finite() {
             return Err(HaresError::InvariantViolation {
                 check_name: "hpwh_cop_finite".to_string(),
@@ -1556,13 +1757,11 @@ impl Equipment for HeatPumpWH {
         self.last_nominal_draw_w = last_nominal_draw_w;
         self.core_output = core_output;
 
-        // Advance the DR duration once per step, at the step's end: the
-        // thermal pipeline calls `update_control` before the control
-        // dispatch and again after it, and this unit's `step` re-runs it a
-        // third time, so a countdown that lived there burned several
-        // timesteps of the event per step. The step whose interval the
-        // event covers stays shed, and the release lands on the next
-        // step's control pass.
+        // Advance the DR duration once per step, at the step's end: control
+        // runs after dispatch and again in this unit's `step`, so a countdown
+        // that lived there burned multiple timesteps of the event per step.
+        // The step whose interval the event covers stays shed, and the release
+        // lands on the next step's control pass.
         if let Some(remaining) = self.dr_duration_remaining_s {
             let next = remaining - dt.as_secs_f64();
             if next <= 0.0 {
@@ -1761,6 +1960,11 @@ impl Equipment for HeatPumpWH {
             },
             performance: CorePerformance::default(),
         };
+        // A restored unit starts a fresh timestep and warning lifecycle:
+        // neither the pre-restore inlet cache nor the one-shot curve-lockout
+        // warning latch survives restore, matching a fresh-process restore.
+        self.inlet_cache = None;
+        self.curve_lockout_warned = false;
 
         Ok(())
     }
@@ -1985,12 +2189,13 @@ mod tests {
 
     use super::{CopCurveSelection, HeatPumpWH, condenser_layout, weighted_average_tank_temp};
     use crate::water_heater::hpwh_compressor::{
-        DEFAULT_CAPACITY_CURVE, DEFAULT_COP_CURVE, DEFAULT_LOW_POWER_CAPACITY_CURVE,
-        DEFAULT_LOW_POWER_COP_CURVE, DEFAULT_LOW_POWER_MAX_AMBIENT_TEMP_C,
-        DEFAULT_LOW_POWER_MIN_AMBIENT_TEMP_C, DEFAULT_MIN_AMBIENT_TEMP_C, DEFAULT_RATED_COP,
-        DEFAULT_TANK_TEMP_BOUNDS_C, DEFAULT_ZONE_TEMP_BOUNDS_C, LEGACY_COP_REF_TANK_TEMP_C,
-        LEGACY_COP_REF_ZONE_TEMP_C, OCHRE_12NODE_CONDENSER_WEIGHTS, condenser_weighted_tank_temp,
-        default_condenser_weights, fill_heat_injections,
+        DEFAULT_CAPACITY_CURVE, DEFAULT_COP_CURVE, DEFAULT_INLET_WET_BULB_BOUNDS_C,
+        DEFAULT_LOW_POWER_CAPACITY_CURVE, DEFAULT_LOW_POWER_COP_CURVE,
+        DEFAULT_LOW_POWER_MAX_AMBIENT_TEMP_C, DEFAULT_LOW_POWER_MIN_AMBIENT_TEMP_C,
+        DEFAULT_MIN_AMBIENT_TEMP_C, DEFAULT_RATED_COP, DEFAULT_TANK_TEMP_BOUNDS_C,
+        LEGACY_COP_REF_TANK_TEMP_C, LEGACY_COP_REF_WET_BULB_C, MIN_OPERABLE_COP,
+        OCHRE_12NODE_CONDENSER_WEIGHTS, condenser_weighted_tank_temp, default_condenser_weights,
+        fill_heat_injections,
     };
     use crate::{Equipment, EquipmentConfig, EquipmentTypedConfig, HeatPumpWaterHeaterConfig};
 
@@ -3745,59 +3950,30 @@ mod tests {
     }
 
     fn env_with_wet_bulb(zone_temp_c: f64, wet_bulb_c: f64) -> EnvironmentState {
+        env_with_wet_bulb_at_pressure(zone_temp_c, wet_bulb_c, 101.325)
+    }
+
+    /// A one-zone environment whose resolved zone wet bulb is `wet_bulb_c` at
+    /// `pressure_kpa`: the humidity ratio is derived from the same
+    /// psychrometer equation the equipment's inlet solve inverts, so the
+    /// asserted `zone_wet_bulb_c` holds at the stated pressure.
+    fn env_with_wet_bulb_at_pressure(
+        zone_temp_c: f64,
+        wet_bulb_c: f64,
+        pressure_kpa: f64,
+    ) -> EnvironmentState {
         // Compute the humidity_ratio needed so that zone_wet_bulb_c() returns
         // the target wet_bulb_c at this temperature and pressure.
-        let pressure_pa = 101_325.0;
+        let pressure_pa = pressure_kpa * 1_000.0;
         let humidity_ratio = hares_physics::psychrometrics::humidity_ratio_from_twb(
             zone_temp_c,
             wet_bulb_c,
             pressure_pa,
         );
-        EnvironmentState {
-            ambient_other_space_c: hares_types::AmbientOtherSpaceTemps::default(),
-            zones: vec![ZoneState {
-                id: ZoneId(1),
-                temperature_c: zone_temp_c,
-                humidity_ratio,
-                volume_m3: 200.0,
-            }],
-            weather: WeatherState {
-                outdoor_temp_c: 10.0,
-                outdoor_humidity_ratio: 0.005,
-                wind_speed_m_s: 2.0,
-                wind_dir_deg: 0.0,
-                ground_temp_c: 12.0,
-                sky_temp_c: 8.0,
-                pressure_kpa: 101.325,
-                solar_irradiance: vec![],
-                ghi_w_m2: 0.0,
-                dni_w_m2: 0.0,
-                dhi_w_m2: 0.0,
-                ..Default::default()
-            },
-            grid: GridState {
-                voltage_pu: 1.0,
-                frequency_hz: 60.0,
-                nominal_frequency_hz: 60.0,
-                island_bus_voltage_pu: None,
-                main_energized_fraction: 1.0,
-                sub_buses: Vec::new(),
-            },
-            schedule_row: None,
-            unavailable_periods: hares_types::UnavailablePeriodState::default(),
-            domains: hares_types::DomainSlots::default(),
-            equipment_telemetry: std::collections::HashMap::new(),
-            equipment_core: std::collections::HashMap::new(),
-            dst_offset_secs: 0,
-            current_time: FixedOffset::east_opt(0)
-                .expect("UTC offset")
-                .with_ymd_and_hms(2026, 1, 1, 0, 0, 0)
-                .single()
-                .expect("valid"),
-            time_res: ChronoDuration::seconds(60),
-            price_signal: Default::default(),
-            electrical: Default::default(),
-        }
+        let mut environment = env(zone_temp_c);
+        environment.zones[0].humidity_ratio = humidity_ratio;
+        environment.weather.pressure_kpa = pressure_kpa;
+        environment
     }
 
     /// The draw-volume observer bins by the civil hour: at 2026-01-31 23:30
@@ -4121,17 +4297,56 @@ mod tests {
         );
     }
 
-    /// HPWH with a zero-output biquadratic COP curve produces a near-zero
-    /// raw COP at every evaluation point. The divisor floor (1e-6) must prevent
-    /// divide-by-zero / NaN in the per-step energy balance and delivered heat.
-    /// Regression for the lower-bound path: without the fix, `cop == 0.0` is
-    /// used as a divisor, producing Inf → NaN that corrupts tank thermal state.
+    /// A 12-node stratified HPWH fixture whose condenser sees a hot tank, the
+    /// reachable nonpositive-COP state: nodes `0..n-1` at `top_c`, the bottom
+    /// node at `bottom_c`.
+    fn stratified_hpwh(
+        env: &EnvironmentState,
+        typed: HeatPumpWaterHeaterConfig,
+        top_c: f64,
+        bottom_c: f64,
+    ) -> HeatPumpWH {
+        let cfg = equipment_config(typed);
+        let mut eq = HeatPumpWH::new(cfg.clone());
+        eq.init(&cfg, env).unwrap();
+        let n_nodes = eq.tank.n_nodes();
+        for (node, temp) in eq.tank.node_temps_mut().iter_mut().enumerate() {
+            *temp = if node + 1 < n_nodes { top_c } else { bottom_c };
+        }
+        eq
+    }
+
+    /// The shared stratified 12-node high-tank config: setpoint 85 C, backup
+    /// threshold 72 C, and a 100 C high limit, so the hot condenser band sits
+    /// above the backup threshold and the compressor would otherwise run.
+    fn stratified_config(
+        backup_element_power_w: f64,
+        control_mode: Option<&str>,
+    ) -> HeatPumpWaterHeaterConfig {
+        HeatPumpWaterHeaterConfig {
+            tank_nodes: Some(12),
+            setpoint_c: Some(85.0),
+            deadband_c: Some(2.0),
+            max_tank_temp_c: Some(100.0),
+            backup_enable_offset_c: Some(13.0),
+            compressor_power_w: Some(1200.0),
+            cop: Some(3.45),
+            fan_power_w: Some(35.0),
+            parasitic_power_w: Some(1.0),
+            backup_element_power_w: Some(backup_element_power_w),
+            element_hp_control_mode: control_mode.map(str::to_string),
+            low_power_hpwh: Some(true),
+            uniform_energy_factor: Some(5.0),
+            ..base_typed_config()
+        }
+    }
+
+    /// A zero-output COP curve locks the compressor out and hands off to the
+    /// installed backup element: zero compressor draw, zero delivered
+    /// heat-pump heat, zero zone extraction, and the element carries the call
+    /// for heat with no synthetic compressor draw.
     #[test]
     fn hpwh_cop_zero_curve_prevents_nan_in_energy_balance() {
-        // All-zero biquadratic: evaluate() returns 0 for every input pair
-        // within bounds. cop_ratio becomes (rated_cop / max(0, 1e-6)) ≈ huge,
-        // but the product 0.0 * huge = 0.0, giving a raw COP of 0.0.
-        // The divisor floor in cop_for_physics must keep arithmetic safe.
         let typed = HeatPumpWaterHeaterConfig {
             cop_biquadratic_coeffs: Some([0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
             cop: Some(3.45),
@@ -4139,35 +4354,994 @@ mod tests {
         };
         let cfg = equipment_config(typed);
         let mut eq = HeatPumpWH::new(cfg.clone());
-        // Tank starts at 40°C (from base_typed_config) with setpoint 52°C:
-        // call-for-heat is active and the compressor turns on during step().
+        // Tank starts at 40 C (from base_typed_config) with setpoint 52 C:
+        // the call for heat is active.
         eq.init(&cfg, &env(24.0)).unwrap();
         let mut ports = ports();
-        let result = eq.step(&env(24.0), Duration::from_secs(60), &mut ports);
-        assert!(result.is_ok(), "step must succeed without NaN panic");
+        eq.step(&env(24.0), Duration::from_secs(60), &mut ports)
+            .unwrap();
 
-        let cop = eq.telemetry().get(tk::COP).unwrap_or(f64::NAN);
-        assert!(
-            cop.is_finite() && (0.0..=8.0).contains(&cop),
-            "HPWH COP must be in [0.0, 8.0], got {cop}"
+        assert_eq!(eq.telemetry().get(tk::COP).unwrap(), 0.0);
+        assert_eq!(eq.telemetry().get(tk::COMPRESSOR_KW).unwrap(), 0.0);
+        assert_eq!(eq.telemetry().get(tk::COMPRESSOR_POWER_W).unwrap(), 0.0);
+        assert_eq!(eq.telemetry().get(tk::ZONE_HEAT_EXTRACTION_W).unwrap(), 0.0);
+        // The installed backup element takes over cleanly: the fan is off, so
+        // the total draw is the element plus the 1 W standby parasitic.
+        assert_eq!(
+            eq.telemetry().get(tk::BACKUP_ELEMENT_POWER_W).unwrap(),
+            4500.0
         );
-        // With an all-zero biquadratic, the raw COP is 0.0; telemetry must
-        // report 0.0 (clamped to the physical range) rather than NaN.
+        assert_eq!(eq.telemetry().get(tk::OPERATING_MODE).unwrap(), 2.0);
+        assert_eq!(eq.telemetry().get(tk::ELECTRIC_KW).unwrap(), 4501.0);
+    }
+
+    /// A backup-less unit with a zero-output COP curve draws only its standby
+    /// parasitic with the evaporator fan off, and no phantom heat reaches the
+    /// tank.
+    #[test]
+    fn hpwh_cop_zero_curve_backup_less_draws_only_standby() {
+        let typed = HeatPumpWaterHeaterConfig {
+            cop_biquadratic_coeffs: Some([0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            cop: Some(3.45),
+            backup_element_power_w: Some(0.0),
+            ..base_typed_config()
+        };
+        let cfg = equipment_config(typed);
+        let mut eq = HeatPumpWH::new(cfg.clone());
+        eq.init(&cfg, &env(24.0)).unwrap();
+        let before = weighted_average_tank_temp(eq.tank.node_temps(), eq.tank.node_volumes_m3());
+        let mut ports = ports();
+        eq.step(&env(24.0), Duration::from_secs(60), &mut ports)
+            .unwrap();
+
+        assert_eq!(eq.telemetry().get(tk::COMPRESSOR_POWER_W).unwrap(), 0.0);
+        assert_eq!(eq.telemetry().get(tk::BACKUP_ELEMENT_POWER_W).unwrap(), 0.0);
+        assert_eq!(eq.telemetry().get(tk::ZONE_HEAT_EXTRACTION_W).unwrap(), 0.0);
+        assert_eq!(eq.telemetry().get(tk::OPERATING_MODE).unwrap(), 0.0);
+        // Only the standby parasitic, with the 35 W fan off.
+        assert_eq!(eq.telemetry().get(tk::ELECTRIC_KW).unwrap(), 1.0);
+        let after = weighted_average_tank_temp(eq.tank.node_temps(), eq.tank.node_volumes_m3());
         assert!(
-            cop < 0.5,
-            "COP must be near zero for all-zero curve, got {cop}"
+            after <= before,
+            "a locked-out backup-less HPWH must not heat the tank: {after} > {before}"
+        );
+    }
+
+    /// A stratified 12-node low-power tank whose condenser band drives the
+    /// low-power COP curve negative: the compressor is locked out in every
+    /// backup configuration, the fan stops, and an installed element carries
+    /// the call for heat.
+    #[test]
+    fn stratified_low_power_nonpositive_cop_locks_out_the_compressor() {
+        let env = env_with_wet_bulb(62.77, 62.77);
+
+        // Backup-less: standby parasitics only.
+        let mut eq = stratified_hpwh(&env, stratified_config(0.0, None), 92.0, 40.0);
+        let cond = eq.condenser_temp_c();
+        assert!(
+            eq.active_cop_at(62.77, cond) < 0.0,
+            "fixture must drive the low-power COP negative, got {}",
+            eq.active_cop_at(62.77, cond)
+        );
+        assert!(
+            eq.active_capacity_at(62.77, cond) > 0.0,
+            "fixture must keep the capacity positive"
+        );
+        let mut p = ports();
+        eq.step(&env, Duration::from_secs(60), &mut p).unwrap();
+        assert_eq!(eq.telemetry().get(tk::COMPRESSOR_POWER_W).unwrap(), 0.0);
+        assert_eq!(eq.telemetry().get(tk::ZONE_HEAT_EXTRACTION_W).unwrap(), 0.0);
+        assert_eq!(eq.telemetry().get(tk::ELECTRIC_KW).unwrap(), 1.0);
+        assert!(
+            p.thermal[0].sensible_gain_w.abs() < 100.0,
+            "only standby parasitic and tank jacket loss may reach the zone, got {} W",
+            p.thermal[0].sensible_gain_w
+        );
+        assert_eq!(
+            p.thermal[0].latent_gain_w, 0.0,
+            "locked-out compressor must emit zero latent gain"
         );
 
-        let electric_w = eq.telemetry().get(tk::ELECTRIC_KW).unwrap_or(f64::NAN);
-        assert!(
-            electric_w.is_finite(),
-            "ELECTRIC_KW must be finite (not NaN/Inf), got {electric_w}"
+        // MutuallyExclusive with an installed element: clean handoff above the
+        // backup threshold.
+        let mut eq = stratified_hpwh(&env, stratified_config(4500.0, None), 92.0, 40.0);
+        let mut p = ports();
+        eq.step(&env, Duration::from_secs(60), &mut p).unwrap();
+        assert_eq!(eq.telemetry().get(tk::COMPRESSOR_POWER_W).unwrap(), 0.0);
+        assert_eq!(eq.telemetry().get(tk::ZONE_HEAT_EXTRACTION_W).unwrap(), 0.0);
+        assert_eq!(
+            eq.telemetry().get(tk::BACKUP_ELEMENT_POWER_W).unwrap(),
+            4500.0
         );
-        let compressor_w = eq.telemetry().get(tk::COMPRESSOR_KW).unwrap_or(f64::NAN);
-        assert!(
-            compressor_w.is_finite(),
-            "COMPRESSOR_KW must be finite (not NaN/Inf), got {compressor_w}"
+        assert_eq!(eq.telemetry().get(tk::OPERATING_MODE).unwrap(), 2.0);
+        assert_eq!(eq.telemetry().get(tk::ELECTRIC_KW).unwrap(), 4501.0);
+
+        // Simultaneous with an installed element: the compressor stays off.
+        let mut eq = stratified_hpwh(
+            &env,
+            stratified_config(4500.0, Some("Simultaneous")),
+            92.0,
+            40.0,
         );
+        let mut p = ports();
+        eq.step(&env, Duration::from_secs(60), &mut p).unwrap();
+        assert_eq!(eq.telemetry().get(tk::COMPRESSOR_POWER_W).unwrap(), 0.0);
+        assert_eq!(eq.telemetry().get(tk::ZONE_HEAT_EXTRACTION_W).unwrap(), 0.0);
+        assert_eq!(
+            eq.telemetry().get(tk::BACKUP_ELEMENT_POWER_W).unwrap(),
+            4500.0
+        );
+        assert_eq!(eq.telemetry().get(tk::OPERATING_MODE).unwrap(), 2.0);
+
+        // hp_only_mode still permits the installed element during curve lockout.
+        let mut hp_only = stratified_config(4500.0, None);
+        hp_only.hp_only_mode = Some(true);
+        let mut eq = stratified_hpwh(&env, hp_only, 92.0, 40.0);
+        let mut p = ports();
+        eq.step(&env, Duration::from_secs(60), &mut p).unwrap();
+        assert_eq!(eq.telemetry().get(tk::COMPRESSOR_POWER_W).unwrap(), 0.0);
+        assert_eq!(
+            eq.telemetry().get(tk::BACKUP_ELEMENT_POWER_W).unwrap(),
+            4500.0
+        );
+        assert_eq!(eq.telemetry().get(tk::OPERATING_MODE).unwrap(), 2.0);
+    }
+
+    /// The widened `[0.0, 100.0]` C wet-bulb domain reaches hot low-power
+    /// operation the old `(5.0, 45.0)` C clamp masked: a stratified tank whose
+    /// condenser band drives the low-power COP negative under the widened
+    /// domain locks the compressor out in every backup configuration, exactly
+    /// like the bounds-independent `(5.0, 45.0)` C case above.
+    #[test]
+    fn widened_bounds_stratified_low_power_nonpositive_cop_locks_out_the_compressor() {
+        let env = env_with_wet_bulb(62.77, 62.77);
+
+        // Backup-less: standby parasitics only.
+        let mut eq = stratified_hpwh(&env, stratified_config(0.0, None), 91.0, 40.0);
+        let cond = eq.condenser_temp_c();
+        assert!((cond - (105.0 * 91.0 + 5.0 * 40.0) / 110.0).abs() < 1e-9);
+        assert!(
+            (eq.active_cop_at(62.77, cond) + 0.146969).abs() < 1e-5,
+            "fixture must drive the low-power COP negative under the widened domain, got {}",
+            eq.active_cop_at(62.77, cond)
+        );
+        assert!(
+            eq.active_capacity_at(62.77, cond) > 0.0,
+            "fixture must keep the capacity positive"
+        );
+        let mut p = ports();
+        eq.step(&env, Duration::from_secs(60), &mut p).unwrap();
+        assert_eq!(eq.telemetry().get(tk::COMPRESSOR_POWER_W).unwrap(), 0.0);
+        assert_eq!(eq.telemetry().get(tk::ZONE_HEAT_EXTRACTION_W).unwrap(), 0.0);
+        assert_eq!(eq.telemetry().get(tk::ELECTRIC_KW).unwrap(), 1.0);
+
+        // MutuallyExclusive with an installed element: clean handoff above the
+        // backup threshold.
+        let mut eq = stratified_hpwh(&env, stratified_config(4500.0, None), 91.0, 40.0);
+        let mut p = ports();
+        eq.step(&env, Duration::from_secs(60), &mut p).unwrap();
+        assert_eq!(eq.telemetry().get(tk::COMPRESSOR_POWER_W).unwrap(), 0.0);
+        assert_eq!(eq.telemetry().get(tk::ZONE_HEAT_EXTRACTION_W).unwrap(), 0.0);
+        assert_eq!(
+            eq.telemetry().get(tk::BACKUP_ELEMENT_POWER_W).unwrap(),
+            4500.0
+        );
+        assert_eq!(eq.telemetry().get(tk::OPERATING_MODE).unwrap(), 2.0);
+        assert_eq!(eq.telemetry().get(tk::ELECTRIC_KW).unwrap(), 4501.0);
+
+        // Simultaneous with an installed element: the compressor stays off.
+        let mut eq = stratified_hpwh(
+            &env,
+            stratified_config(4500.0, Some("Simultaneous")),
+            91.0,
+            40.0,
+        );
+        let mut p = ports();
+        eq.step(&env, Duration::from_secs(60), &mut p).unwrap();
+        assert_eq!(eq.telemetry().get(tk::COMPRESSOR_POWER_W).unwrap(), 0.0);
+        assert_eq!(eq.telemetry().get(tk::ZONE_HEAT_EXTRACTION_W).unwrap(), 0.0);
+        assert_eq!(
+            eq.telemetry().get(tk::BACKUP_ELEMENT_POWER_W).unwrap(),
+            4500.0
+        );
+        assert_eq!(eq.telemetry().get(tk::OPERATING_MODE).unwrap(), 2.0);
+    }
+
+    /// A blended standard/low-power selection whose condenser band drives the
+    /// blended COP negative is locked out identically to the pure low-power
+    /// curve.
+    #[test]
+    fn blended_nonpositive_cop_locks_out_the_compressor() {
+        let env = env_with_wet_bulb(62.77, 62.77);
+        let mut typed = stratified_config(4500.0, None);
+        typed.low_power_hpwh = None;
+        typed.uniform_energy_factor = Some(4.9);
+        let mut eq = stratified_hpwh(&env, typed, 98.0, 35.0);
+        let cond = eq.condenser_temp_c();
+        assert!(
+            eq.active_cop_at(62.77, cond) < 0.0,
+            "fixture must drive the blended COP negative, got {}",
+            eq.active_cop_at(62.77, cond)
+        );
+        let mut p = ports();
+        eq.step(&env, Duration::from_secs(60), &mut p).unwrap();
+        assert_eq!(eq.telemetry().get(tk::COMPRESSOR_POWER_W).unwrap(), 0.0);
+        assert_eq!(eq.telemetry().get(tk::ZONE_HEAT_EXTRACTION_W).unwrap(), 0.0);
+        assert_eq!(
+            eq.telemetry().get(tk::BACKUP_ELEMENT_POWER_W).unwrap(),
+            4500.0
+        );
+        assert_eq!(eq.telemetry().get(tk::OPERATING_MODE).unwrap(), 2.0);
+    }
+
+    /// A zero-output capacity curve makes the compressor inoperable even when
+    /// the COP is positive: the fan stops and the element takes over instead
+    /// of spinning the evaporator for zero delivered heat.
+    #[test]
+    fn zero_capacity_curve_locks_out_the_compressor() {
+        let typed = HeatPumpWaterHeaterConfig {
+            capacity_biquadratic_coeffs: Some([0.0; 6]),
+            ..base_typed_config()
+        };
+        let cfg = equipment_config(typed);
+        let mut eq = HeatPumpWH::new(cfg.clone());
+        eq.init(&cfg, &env(24.0)).unwrap();
+        let mut p = ports();
+        eq.step(&env(24.0), Duration::from_secs(60), &mut p)
+            .unwrap();
+
+        assert_eq!(eq.telemetry().get(tk::COMPRESSOR_POWER_W).unwrap(), 0.0);
+        assert_eq!(eq.telemetry().get(tk::ZONE_HEAT_EXTRACTION_W).unwrap(), 0.0);
+        assert_eq!(
+            eq.telemetry().get(tk::BACKUP_ELEMENT_POWER_W).unwrap(),
+            4500.0
+        );
+        assert_eq!(eq.telemetry().get(tk::OPERATING_MODE).unwrap(), 2.0);
+        assert_eq!(eq.telemetry().get(tk::ELECTRIC_KW).unwrap(), 4501.0);
+    }
+
+    /// A non-finite capacity curve locks the compressor out without publishing
+    /// a non-finite telemetry value that would fail the dwelling's step.
+    #[test]
+    fn non_finite_capacity_curve_locks_out_without_non_finite_telemetry() {
+        let typed = HeatPumpWaterHeaterConfig {
+            // Finite coefficients overflow to +Inf at the evaluation point.
+            capacity_biquadratic_coeffs: Some([f64::MAX, f64::MAX, 0.0, 0.0, 0.0, 0.0]),
+            ..base_typed_config()
+        };
+        let cfg = equipment_config(typed);
+        let mut eq = HeatPumpWH::new(cfg.clone());
+        eq.init(&cfg, &env(24.0)).unwrap();
+        let mut p = ports();
+        eq.step(&env(24.0), Duration::from_secs(60), &mut p)
+            .unwrap();
+
+        assert!(!eq.compressor_on);
+        assert_eq!(eq.telemetry().get(tk::COMPRESSOR_POWER_W), Some(0.0));
+        assert_eq!(eq.telemetry().get(tk::BACKUP_ELEMENT_POWER_W), Some(4500.0));
+        assert_eq!(eq.telemetry().get(tk::OPERATING_MODE), Some(2.0));
+        assert_eq!(eq.telemetry().get(tk::CAP_MULT), Some(0.0));
+        assert_eq!(
+            eq.telemetry().non_finite_latch(),
+            None,
+            "an inoperable capacity curve must not fail the run through telemetry"
+        );
+    }
+
+    /// A heat-pump-only override cannot revive an inoperable compressor or
+    /// enable backup, while the combined override hands off to its element.
+    #[test]
+    fn nonpositive_cop_mode_overrides_respect_backup_permission() {
+        use hares_types::OperatingMode;
+
+        let env = env_with_wet_bulb(62.77, 62.77);
+        for (override_mode, expected_mode, backup_w, electric_w) in [
+            (OperatingMode::HeatPumpWH, OperatingMode::Off, 0.0, 1.0),
+            (
+                OperatingMode::HeatingHPAndER,
+                OperatingMode::BackupElement,
+                4500.0,
+                4501.0,
+            ),
+        ] {
+            let mut eq = stratified_hpwh(&env, stratified_config(4500.0, None), 92.0, 40.0);
+            eq.apply_signal(&hares_types::ControlSignal::ModeOverride {
+                mode: override_mode,
+            })
+            .unwrap();
+            assert_eq!(eq.update_control(&env), expected_mode);
+            assert!(!eq.compressor_on);
+
+            let mut p = ports();
+            eq.step(&env, Duration::from_secs(60), &mut p).unwrap();
+            assert_eq!(eq.telemetry().get(tk::COMPRESSOR_POWER_W).unwrap(), 0.0);
+            assert_eq!(
+                eq.telemetry().get(tk::BACKUP_ELEMENT_POWER_W).unwrap(),
+                backup_w
+            );
+            assert_eq!(eq.telemetry().get(tk::ELECTRIC_KW).unwrap(), electric_w);
+            assert_eq!(
+                eq.telemetry().get(tk::OPERATING_MODE).unwrap(),
+                match expected_mode {
+                    OperatingMode::Off => 0.0,
+                    OperatingMode::BackupElement => 2.0,
+                    _ => unreachable!(),
+                }
+            );
+        }
+    }
+
+    /// A running compressor whose curves turn nonpositive is released at once,
+    /// bypassing `min_on_time_s`, and an installed element takes over.
+    #[test]
+    fn nonpositive_cop_releases_a_running_compressor_despite_min_on_time() {
+        let env = env_with_wet_bulb(62.77, 62.77);
+        let mut typed = stratified_config(4500.0, None);
+        typed.min_on_time_s = Some(600.0);
+        let mut eq = stratified_hpwh(&env, typed, 92.0, 40.0);
+        eq.compressor_on = true;
+        eq.compressor_on_since_s = Some(10.0);
+
+        let mode = eq.update_control(&env);
+        assert!(
+            !eq.compressor_on,
+            "a nonpositive COP must release the compressor immediately"
+        );
+        assert!(eq.backup_on, "an installed backup must take over");
+        assert_eq!(mode, hares_types::OperatingMode::BackupElement);
+    }
+
+    #[derive(Default)]
+    struct RecordedWarn {
+        equipment: Option<String>,
+        reason: Option<String>,
+        wet_bulb_c: Option<f64>,
+        condenser_temp_c: Option<f64>,
+        cop_raw: Option<f64>,
+        cap_raw: Option<f64>,
+        cap_mult: Option<f64>,
+    }
+
+    impl tracing::field::Visit for RecordedWarn {
+        fn record_f64(&mut self, field: &tracing::field::Field, value: f64) {
+            match field.name() {
+                "wet_bulb_c" => self.wet_bulb_c = Some(value),
+                "condenser_temp_c" => self.condenser_temp_c = Some(value),
+                "cop_raw" => self.cop_raw = Some(value),
+                "cap_raw" => self.cap_raw = Some(value),
+                "cap_mult" => self.cap_mult = Some(value),
+                _ => {}
+            }
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            match field.name() {
+                "equipment" => self.equipment = Some(value.to_string()),
+                "reason" => self.reason = Some(value.to_string()),
+                _ => {}
+            }
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            match field.name() {
+                "equipment" => self.equipment = Some(format!("{value:?}")),
+                "reason" => self.reason = Some(format!("{value:?}")),
+                _ => {}
+            }
+        }
+    }
+
+    fn capture_warnings(f: impl FnOnce()) -> Vec<RecordedWarn> {
+        use std::sync::{Arc, Mutex};
+        use tracing::span::{Attributes, Id, Record};
+        use tracing::{Event, Metadata, Subscriber};
+
+        struct WarnCapture(Arc<Mutex<Vec<RecordedWarn>>>);
+
+        impl Subscriber for WarnCapture {
+            fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+                *metadata.level() == tracing::Level::WARN
+            }
+
+            fn new_span(&self, _attributes: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+
+            fn record(&self, _span: &Id, _values: &Record<'_>) {}
+
+            fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+            fn event(&self, event: &Event<'_>) {
+                let mut entry = RecordedWarn::default();
+                event.record(&mut entry);
+                self.0.lock().expect("warn capture lock").push(entry);
+            }
+
+            fn enter(&self, _span: &Id) {}
+
+            fn exit(&self, _span: &Id) {}
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = WarnCapture(Arc::clone(&events));
+        tracing::subscriber::with_default(subscriber, f);
+        let guard = events.lock().expect("warn capture lock");
+        guard
+            .iter()
+            .map(|e| RecordedWarn {
+                equipment: e.equipment.clone(),
+                reason: e.reason.clone(),
+                wet_bulb_c: e.wet_bulb_c,
+                condenser_temp_c: e.condenser_temp_c,
+                cop_raw: e.cop_raw,
+                cap_raw: e.cap_raw,
+                cap_mult: e.cap_mult,
+            })
+            .collect()
+    }
+
+    /// Approaching the shipped low-power COP cutoff from the positive side
+    /// (`0 < cop_raw < MIN_OPERABLE_COP`) locks out the compressor cleanly
+    /// instead of diverging `capacity / cop_raw` into extreme electrical draw
+    /// and phantom zone heat injection; normal operation (`T_tank <= 70 C`)
+    /// stays unaffected.
+    #[test]
+    fn low_power_sub_unity_positive_cop_locks_out_before_power_singularity() {
+        let env = env_with_wet_bulb(62.77, 62.77);
+
+        // Positive-side approach (85.5, 86.0, 86.05 C -> 0 < cop_raw < 1.0)
+        // and immediate negative crossing (86.10 C -> cop_raw < 0.0).
+        for (target_cond_c, expect_positive_cop) in
+            [(85.50, true), (86.00, true), (86.05, true), (86.10, false)]
+        {
+            let bottom_c = 40.0;
+            let top_c = (110.0 * target_cond_c - 5.0 * bottom_c) / 105.0;
+
+            // Backup-less: zero compressor draw, zero zone extraction/humidification.
+            let mut eq = stratified_hpwh(&env, stratified_config(0.0, None), top_c, bottom_c);
+            let cond = eq.condenser_temp_c();
+            assert!((cond - target_cond_c).abs() < 1e-9);
+            let cop_raw = eq.evaluate_cop_raw(62.77, cond);
+            assert!(
+                cop_raw < MIN_OPERABLE_COP,
+                "condenser {target_cond_c} C must sit below MIN_OPERABLE_COP, got {cop_raw}"
+            );
+            if expect_positive_cop {
+                assert!(
+                    cop_raw > 0.0,
+                    "condenser {target_cond_c} C must approach cutoff from positive side, got {cop_raw}"
+                );
+            } else {
+                assert!(
+                    cop_raw < 0.0,
+                    "condenser {target_cond_c} C must cross below zero, got {cop_raw}"
+                );
+            }
+            let mut p = ports();
+            eq.step(&env, Duration::from_secs(60), &mut p).unwrap();
+            assert!(!eq.compressor_on);
+            assert_eq!(eq.telemetry().get(tk::COMPRESSOR_POWER_W), Some(0.0));
+            assert_eq!(eq.telemetry().get(tk::ZONE_HEAT_EXTRACTION_W), Some(0.0));
+            assert_eq!(eq.telemetry().get(tk::OPERATING_MODE), Some(0.0));
+            assert_eq!(eq.telemetry().get(tk::ELECTRIC_KW), Some(1.0));
+            assert!(
+                p.thermal[0].sensible_gain_w.abs() < 100.0,
+                "locked-out backup-less unit at {target_cond_c} C must emit only parasitic + jacket loss, got {} W",
+                p.thermal[0].sensible_gain_w
+            );
+            assert_eq!(p.thermal[0].latent_gain_w, 0.0);
+
+            // Backup installed: clean handoff to backup resistance element.
+            let mut eq = stratified_hpwh(&env, stratified_config(4500.0, None), top_c, bottom_c);
+            let mut p = ports();
+            eq.step(&env, Duration::from_secs(60), &mut p).unwrap();
+            assert!(!eq.compressor_on);
+            assert_eq!(eq.telemetry().get(tk::COMPRESSOR_POWER_W), Some(0.0));
+            assert_eq!(eq.telemetry().get(tk::ZONE_HEAT_EXTRACTION_W), Some(0.0));
+            assert_eq!(eq.telemetry().get(tk::BACKUP_ELEMENT_POWER_W), Some(4500.0));
+            assert_eq!(eq.telemetry().get(tk::OPERATING_MODE), Some(2.0));
+            assert_eq!(eq.telemetry().get(tk::ELECTRIC_KW), Some(4501.0));
+            assert_eq!(p.thermal[0].latent_gain_w, 0.0);
+        }
+
+        // Normal operating point (T_tank = 70 C, setpoint = 75 C) stays well
+        // above MIN_OPERABLE_COP and runs the compressor normally.
+        let mut normal_cfg = stratified_config(4500.0, None);
+        normal_cfg.setpoint_c = Some(75.0);
+        let mut normal_eq = stratified_hpwh(&env, normal_cfg, 70.0, 70.0);
+        assert!(normal_eq.evaluate_cop_raw(62.77, 70.0) > MIN_OPERABLE_COP);
+        let mut p = ports();
+        normal_eq
+            .step(&env, Duration::from_secs(60), &mut p)
+            .unwrap();
+        assert!(normal_eq.compressor_on);
+        assert_eq!(normal_eq.telemetry().get(tk::OPERATING_MODE), Some(1.0));
+        assert!(normal_eq.telemetry().get(tk::COMPRESSOR_POWER_W).unwrap() > 0.0);
+        assert!(
+            normal_eq
+                .telemetry()
+                .get(tk::ZONE_HEAT_EXTRACTION_W)
+                .unwrap()
+                > 0.0
+        );
+    }
+
+    /// The curve-lockout warning fires once per run, carrying the reason and
+    /// curve inputs/outputs, even across consecutive inoperable steps.
+    /// Reinitializing the equipment starts a fresh warning lifecycle.
+    #[test]
+    fn nonpositive_cop_warns_once_per_run_and_again_after_reinitialization() {
+        let env = env_with_wet_bulb(62.77, 62.77);
+        let typed = stratified_config(4500.0, None);
+        let cfg = equipment_config(typed.clone());
+        let mut eq = stratified_hpwh(&env, typed, 92.0, 40.0);
+        let recorded = capture_warnings(|| {
+            let mut p = ports();
+            eq.step(&env, Duration::from_secs(60), &mut p).unwrap();
+            eq.step(&env, Duration::from_secs(60), &mut p).unwrap();
+
+            eq.init(&cfg, &env).unwrap();
+            let n_nodes = eq.tank.n_nodes();
+            for (node, temp) in eq.tank.node_temps_mut().iter_mut().enumerate() {
+                *temp = if node + 1 < n_nodes { 92.0 } else { 40.0 };
+            }
+            eq.step(&env, Duration::from_secs(60), &mut p).unwrap();
+        });
+
+        assert_eq!(
+            recorded.len(),
+            2,
+            "consecutive steps share one warning, and reinitialization resets it"
+        );
+        assert_eq!(recorded[0].equipment.as_deref(), Some("HPWH"));
+        assert_eq!(recorded[0].reason.as_deref(), Some("cop_below_minimum"));
+        assert!(
+            recorded[0]
+                .cop_raw
+                .is_some_and(|cop| cop.is_finite() && cop < MIN_OPERABLE_COP),
+            "the warning must carry the inoperable raw COP"
+        );
+        assert!(recorded[0].wet_bulb_c.is_some());
+        assert!(recorded[0].condenser_temp_c.is_some());
+        assert!(recorded[0].cap_raw.is_some());
+        assert!(recorded[0].cap_mult.is_some());
+        assert_eq!(recorded[1].reason.as_deref(), Some("cop_below_minimum"));
+        assert!(
+            recorded[1]
+                .cop_raw
+                .is_some_and(|cop| cop.is_finite() && cop < MIN_OPERABLE_COP),
+            "the first step after reinitialization must warn again"
+        );
+    }
+
+    /// Zero/nonpositive and non-finite capacity curve lockouts emit structured
+    /// diagnostics naming the capacity reason and raw curve outputs.
+    #[test]
+    fn capacity_curve_lockouts_emit_structured_warning() {
+        // Shipped standard curve at setpoint 85 C, dry bulb 8 C (inside
+        // [7.22, 43.33] C ambient bounds), wet bulb 0 C, tank at 83 C: COP
+        // stays above 1.0 (~1.185) while capacity hits 0.0.
+        let std_env = env_with_wet_bulb(8.0, 0.0);
+        let std_typed = HeatPumpWaterHeaterConfig {
+            cop: Some(DEFAULT_RATED_COP),
+            setpoint_c: Some(85.0),
+            deadband_c: Some(1.5),
+            max_tank_temp_c: Some(100.0),
+            initial_tank_temp_c: Some(83.0),
+            backup_enable_offset_c: Some(13.0),
+            ..base_typed_config()
+        };
+        let std_cfg = equipment_config(std_typed);
+        let mut std_eq = HeatPumpWH::new(std_cfg.clone());
+        std_eq.init(&std_cfg, &std_env).unwrap();
+        let resolved_wb = std_eq
+            .siting
+            .inlet_air_cached(&std_env, "HPWH", &mut None)
+            .unwrap()
+            .wet_bulb_c;
+        assert!(
+            resolved_wb.abs() < 1e-4,
+            "expected ~0 C wet bulb, got {resolved_wb}"
+        );
+        assert!(std_eq.evaluate_cop_raw(resolved_wb, 83.0) >= MIN_OPERABLE_COP);
+        assert_eq!(std_eq.active_capacity_at(resolved_wb, 83.0), 0.0);
+
+        let std_warns = capture_warnings(|| {
+            let mut p = ports();
+            std_eq
+                .step(&std_env, Duration::from_secs(60), &mut p)
+                .unwrap();
+            std_eq
+                .step(&std_env, Duration::from_secs(60), &mut p)
+                .unwrap();
+        });
+        assert_eq!(std_warns.len(), 1);
+        assert_eq!(std_warns[0].equipment.as_deref(), Some("HPWH"));
+        assert_eq!(std_warns[0].reason.as_deref(), Some("nonpositive_capacity"));
+        assert_eq!(std_warns[0].cap_raw, Some(0.0));
+        assert_eq!(std_warns[0].cap_mult, Some(0.0));
+        assert!(
+            std_warns[0]
+                .cop_raw
+                .is_some_and(|cop| cop.is_finite() && cop >= MIN_OPERABLE_COP)
+        );
+        assert_eq!(std_eq.telemetry().get(tk::OPERATING_MODE), Some(2.0));
+        assert_eq!(std_eq.telemetry().get(tk::COMPRESSOR_POWER_W), Some(0.0));
+
+        // Non-finite capacity curve emits `non_finite_capacity` with cap_mult 0.
+        let inf_typed = HeatPumpWaterHeaterConfig {
+            capacity_biquadratic_coeffs: Some([f64::MAX, f64::MAX, 0.0, 0.0, 0.0, 0.0]),
+            ..base_typed_config()
+        };
+        let inf_cfg = equipment_config(inf_typed);
+        let mut inf_eq = HeatPumpWH::new(inf_cfg.clone());
+        inf_eq.init(&inf_cfg, &env(24.0)).unwrap();
+        let inf_warns = capture_warnings(|| {
+            let mut p = ports();
+            inf_eq
+                .step(&env(24.0), Duration::from_secs(60), &mut p)
+                .unwrap();
+        });
+        assert_eq!(inf_warns.len(), 1);
+        assert_eq!(inf_warns[0].reason.as_deref(), Some("non_finite_capacity"));
+        assert!(inf_warns[0].cap_raw.is_some_and(|v| !v.is_finite()));
+        assert_eq!(inf_warns[0].cap_mult, Some(0.0));
+    }
+
+    /// Idle, ambient-locked, and backup-override steps with inoperable curves
+    /// neither emit a curve-lockout warning nor consume the one-shot latch, so
+    /// the first genuine curve-driven lockout still warns.
+    #[test]
+    fn idle_and_ambient_locked_steps_do_not_warn_or_consume_curve_lockout_latch() {
+        let valid_env = env_with_wet_bulb(62.77, 62.77);
+        let out_of_range_env = env_with_wet_bulb(70.0, 62.77);
+        let mut eq = stratified_hpwh(&valid_env, stratified_config(4500.0, None), 92.0, 40.0);
+
+        // 1. Idle step (all nodes at 92 C, above 85 C setpoint, below 100 C limit).
+        eq.tank.node_temps_mut().fill(92.0);
+        let idle_warns = capture_warnings(|| {
+            let mut p = ports();
+            eq.step(&valid_env, Duration::from_secs(60), &mut p)
+                .unwrap();
+        });
+        assert!(
+            idle_warns.is_empty(),
+            "idle step must not emit a curve-lockout warning"
+        );
+
+        // Restore active call-for-heat stratification (control_temp = 79 C < 83 C).
+        let n_nodes = eq.tank.n_nodes();
+        for (node, temp) in eq.tank.node_temps_mut().iter_mut().enumerate() {
+            *temp = if node + 1 < n_nodes { 92.0 } else { 40.0 };
+        }
+
+        // 2. Ambient-locked step (dry bulb 70 C > 62.78 C max ambient).
+        let ambient_warns = capture_warnings(|| {
+            let mut p = ports();
+            eq.step(&out_of_range_env, Duration::from_secs(60), &mut p)
+                .unwrap();
+        });
+        assert!(
+            ambient_warns.is_empty(),
+            "ambient-locked step must not emit a curve-lockout warning"
+        );
+
+        // 3. Explicit BackupElement mode override in valid ambient.
+        eq.apply_signal(&hares_types::ControlSignal::ModeOverride {
+            mode: hares_types::OperatingMode::BackupElement,
+        })
+        .unwrap();
+        let override_warns = capture_warnings(|| {
+            let mut p = ports();
+            eq.step(&valid_env, Duration::from_secs(60), &mut p)
+                .unwrap();
+        });
+        assert!(
+            override_warns.is_empty(),
+            "backup-only mode override must not emit a curve-lockout warning"
+        );
+
+        // 4. Release override and clear latched backup: genuine active curve
+        //    lockout now fires the warning for the first time.
+        eq.apply_signal(&hares_types::ControlSignal::ModeOverrideRelease)
+            .unwrap();
+        eq.backup_on = false;
+        let lockout_warns = capture_warnings(|| {
+            let mut p = ports();
+            eq.step(&valid_env, Duration::from_secs(60), &mut p)
+                .unwrap();
+        });
+        assert_eq!(
+            lockout_warns.len(),
+            1,
+            "the first genuine curve-driven lockout must still warn after non-lockout steps"
+        );
+        assert_eq!(
+            lockout_warns[0].reason.as_deref(),
+            Some("cop_below_minimum")
+        );
+    }
+
+    /// Restoring a checkpoint in-process resets the one-shot curve-lockout
+    /// warning latch so diagnostic behavior matches a fresh-process restore.
+    #[test]
+    fn curve_lockout_warning_latch_resets_on_load_state() {
+        let env = env_with_wet_bulb(62.77, 62.77);
+        let mut eq = stratified_hpwh(&env, stratified_config(4500.0, None), 92.0, 40.0);
+        let checkpoint = eq.save_state().unwrap();
+
+        let recorded = capture_warnings(|| {
+            let mut p = ports();
+            eq.step(&env, Duration::from_secs(60), &mut p).unwrap();
+            eq.step(&env, Duration::from_secs(60), &mut p).unwrap();
+
+            eq.load_state(&checkpoint).unwrap();
+            eq.step(&env, Duration::from_secs(60), &mut p).unwrap();
+        });
+
+        assert_eq!(
+            recorded.len(),
+            2,
+            "load_state must reset the curve-lockout warning latch"
+        );
+        assert_eq!(recorded[0].reason.as_deref(), Some("cop_below_minimum"));
+        assert_eq!(recorded[1].reason.as_deref(), Some("cop_below_minimum"));
+    }
+
+    /// An infinite (`+Inf`) COP curve output locks the compressor out, zeroes
+    /// compressor draw and zone extraction, publishes `0.0` (not `8.0`) COP
+    /// telemetry without tripping the non-finite telemetry latch, and emits a
+    /// `non_finite_cop` structured warning.
+    #[test]
+    fn infinite_cop_curve_output_locks_out_reports_zero_cop_and_warns() {
+        // Backup-installed: clean handoff to backup element.
+        let typed = HeatPumpWaterHeaterConfig {
+            cop_biquadratic_coeffs: Some([f64::MAX, f64::MAX, 0.0, 0.0, 0.0, 0.0]),
+            cop: Some(3.45),
+            ..base_typed_config()
+        };
+        let cfg = equipment_config(typed);
+        let mut eq = HeatPumpWH::new(cfg.clone());
+        eq.init(&cfg, &env(24.0)).unwrap();
+
+        let warns = capture_warnings(|| {
+            let mut p = ports();
+            eq.step(&env(24.0), Duration::from_secs(60), &mut p)
+                .unwrap();
+        });
+        assert!(!eq.compressor_on);
+        assert_eq!(eq.telemetry().get(tk::COP), Some(0.0));
+        assert_eq!(eq.telemetry().get(tk::COMPRESSOR_POWER_W), Some(0.0));
+        assert_eq!(eq.telemetry().get(tk::ZONE_HEAT_EXTRACTION_W), Some(0.0));
+        assert_eq!(eq.telemetry().get(tk::BACKUP_ELEMENT_POWER_W), Some(4500.0));
+        assert_eq!(eq.telemetry().get(tk::OPERATING_MODE), Some(2.0));
+        assert_eq!(eq.telemetry().get(tk::ELECTRIC_KW), Some(4501.0));
+        assert_eq!(eq.telemetry().non_finite_latch(), None);
+        assert_eq!(warns.len(), 1);
+        assert_eq!(warns[0].reason.as_deref(), Some("non_finite_cop"));
+        assert!(warns[0].cop_raw.is_some_and(f64::is_infinite));
+
+        // Backup-less: standby parasitic only, no tank heating.
+        let bl_typed = HeatPumpWaterHeaterConfig {
+            cop_biquadratic_coeffs: Some([f64::MAX, f64::MAX, 0.0, 0.0, 0.0, 0.0]),
+            cop: Some(3.45),
+            backup_element_power_w: Some(0.0),
+            ..base_typed_config()
+        };
+        let bl_cfg = equipment_config(bl_typed);
+        let mut bl_eq = HeatPumpWH::new(bl_cfg.clone());
+        bl_eq.init(&bl_cfg, &env(24.0)).unwrap();
+        let before =
+            weighted_average_tank_temp(bl_eq.tank.node_temps(), bl_eq.tank.node_volumes_m3());
+        let mut p = ports();
+        bl_eq
+            .step(&env(24.0), Duration::from_secs(60), &mut p)
+            .unwrap();
+        assert!(!bl_eq.compressor_on);
+        assert_eq!(bl_eq.telemetry().get(tk::COP), Some(0.0));
+        assert_eq!(bl_eq.telemetry().get(tk::COMPRESSOR_POWER_W), Some(0.0));
+        assert_eq!(bl_eq.telemetry().get(tk::OPERATING_MODE), Some(0.0));
+        assert_eq!(bl_eq.telemetry().get(tk::ELECTRIC_KW), Some(1.0));
+        let after =
+            weighted_average_tank_temp(bl_eq.tank.node_temps(), bl_eq.tank.node_volumes_m3());
+        assert!(after <= before);
+    }
+
+    /// A NaN COP curve output is a typed invariant violation, never a silent
+    /// compressor lockout. Finite coefficients that overflow to `Inf - Inf`
+    /// at the evaluation point produce the NaN the config validation cannot
+    /// carry directly.
+    #[test]
+    fn nan_cop_curve_output_is_an_invariant_violation() {
+        let typed = HeatPumpWaterHeaterConfig {
+            cop_biquadratic_coeffs: Some([0.0, f64::MAX, -f64::MAX, 0.0, 0.0, 0.0]),
+            ..base_typed_config()
+        };
+        let cfg = equipment_config(typed);
+        let mut eq = HeatPumpWH::new(cfg.clone());
+        eq.init(&cfg, &env(24.0)).unwrap();
+        let mut p = ports();
+        let err = eq
+            .step(&env(24.0), Duration::from_secs(60), &mut p)
+            .expect_err("a NaN COP curve output must fail the step");
+        assert!(
+            matches!(
+                &err,
+                hares_types::HaresError::InvariantViolation { check_name, .. }
+                    if check_name == "hpwh_cop_finite"
+            ),
+            "expected hpwh_cop_finite InvariantViolation, got {err:?}"
+        );
+    }
+
+    /// The `prepare_control -> update_control -> step` call sequence on
+    /// `HeatPumpWH` resolves the evaporator wet-bulb once per timestep: no
+    /// solve in `prepare_control`, no solve in an idle control pass, one solve
+    /// total on an idle step, and one solve in the active control pass reused
+    /// by the step. A changed psychrometric input between the control pass and
+    /// the step invalidates the transient cache.
+    #[test]
+    fn prepare_update_step_sequence_resolves_the_evaporator_wet_bulb_once_per_timestep() {
+        use crate::water_heater::siting::inlet_solve_count;
+
+        let cfg = config();
+
+        // Idle: the tank sits above the setpoint, so no pass calls for heat.
+        let idle_env = env(24.0);
+        let mut idle = HeatPumpWH::new(cfg.clone());
+        idle.init(&cfg, &idle_env).unwrap();
+        idle.tank.node_temps_mut().fill(60.0);
+
+        inlet_solve_count::reset();
+        idle.prepare_control(&idle_env);
+        assert_eq!(
+            inlet_solve_count::get(),
+            0,
+            "prepare_control must not solve the wet-bulb"
+        );
+        assert!(
+            !idle.compressor_on,
+            "prepare_control must not commit control"
+        );
+
+        inlet_solve_count::reset();
+        idle.update_control(&idle_env);
+        assert_eq!(
+            inlet_solve_count::get(),
+            0,
+            "an idle control pass must not solve the wet-bulb"
+        );
+
+        // The idle step still resolves the inlet once and evaluates the curves.
+        let pre_cond = idle.condenser_temp_c();
+        let pre_inlet = idle
+            .siting
+            .inlet_air_cached(&idle_env, "HPWH", &mut None)
+            .unwrap();
+        let expected_cop =
+            (idle.active_cop_at(pre_inlet.wet_bulb_c, pre_cond) * idle.cop_scale).clamp(0.0, 8.0);
+        let expected_cap = idle
+            .active_capacity_at(pre_inlet.wet_bulb_c, pre_cond)
+            .max(0.0);
+        inlet_solve_count::reset();
+        let mut p = ports();
+        idle.step(&idle_env, Duration::from_secs(60), &mut p)
+            .unwrap();
+        assert_eq!(
+            inlet_solve_count::get(),
+            1,
+            "an idle step must resolve the wet-bulb exactly once"
+        );
+        assert_eq!(idle.telemetry().get(tk::COP).unwrap(), expected_cop);
+        assert_eq!(idle.telemetry().get(tk::CAP_MULT).unwrap(), expected_cap);
+
+        // Active: the tank sits below the setpoint.
+        let active_env = env(24.0);
+        let mut active = HeatPumpWH::new(cfg.clone());
+        active.init(&cfg, &active_env).unwrap();
+
+        // Two active timesteps prove both the active no-op preparation and
+        // that each step clears the cache for the next timestep.
+        for _ in 0..2 {
+            let control_before = (active.compressor_on, active.backup_on);
+            inlet_solve_count::reset();
+            active.prepare_control(&active_env);
+            assert_eq!(inlet_solve_count::get(), 0);
+            assert_eq!(
+                (active.compressor_on, active.backup_on),
+                control_before,
+                "active prepare_control must not commit control"
+            );
+
+            inlet_solve_count::reset();
+            assert_eq!(
+                active.update_control(&active_env),
+                hares_types::OperatingMode::HeatPumpWH
+            );
+            assert_eq!(
+                inlet_solve_count::get(),
+                1,
+                "an active control pass must solve the wet-bulb exactly once"
+            );
+
+            inlet_solve_count::reset();
+            active
+                .step(&active_env, Duration::from_secs(60), &mut p)
+                .unwrap();
+            assert_eq!(
+                inlet_solve_count::get(),
+                0,
+                "an active step must reuse the control pass's inlet"
+            );
+        }
+
+        // A standalone step resolves the inlet once with no prior control pass.
+        let mut standalone = HeatPumpWH::new(cfg.clone());
+        standalone.init(&cfg, &active_env).unwrap();
+        inlet_solve_count::reset();
+        standalone
+            .step(&active_env, Duration::from_secs(60), &mut p)
+            .unwrap();
+        assert_eq!(
+            inlet_solve_count::get(),
+            1,
+            "a standalone step must resolve the wet-bulb exactly once"
+        );
+
+        // Restoring state discards an inlet cached by the pre-restore control
+        // pass, so the next step solves from its own environment.
+        let mut restored = HeatPumpWH::new(cfg.clone());
+        restored.init(&cfg, &active_env).unwrap();
+        let checkpoint = restored.save_state().unwrap();
+        restored.update_control(&active_env);
+        restored.load_state(&checkpoint).unwrap();
+        inlet_solve_count::reset();
+        restored
+            .step(&active_env, Duration::from_secs(60), &mut p)
+            .unwrap();
+        assert_eq!(
+            inlet_solve_count::get(),
+            1,
+            "load_state must discard the pre-restore inlet cache"
+        );
+
+        // Reinitialization likewise starts a fresh timestep: an inlet cached
+        // by the old configuration's control pass must not suppress the solve.
+        let mut reinitialized = HeatPumpWH::new(cfg.clone());
+        reinitialized.init(&cfg, &active_env).unwrap();
+        reinitialized.update_control(&active_env);
+        reinitialized.init(&cfg, &active_env).unwrap();
+        inlet_solve_count::reset();
+        reinitialized
+            .step(&active_env, Duration::from_secs(60), &mut p)
+            .unwrap();
+        assert_eq!(
+            inlet_solve_count::get(),
+            1,
+            "init must discard the previous configuration's inlet cache"
+        );
+
+        // A changed psychrometric input between the control pass and the step
+        // invalidates the cache and forces a fresh solve.
+        for changed in ["dry_bulb", "humidity_ratio", "pressure"] {
+            let mut eq = HeatPumpWH::new(cfg.clone());
+            let mut e = env(24.0);
+            eq.init(&cfg, &e).unwrap();
+            eq.update_control(&e);
+            match changed {
+                "dry_bulb" => e.zones[0].temperature_c += 0.5,
+                "humidity_ratio" => e.zones[0].humidity_ratio += 1e-4,
+                "pressure" => e.weather.pressure_kpa += 0.1,
+                _ => unreachable!(),
+            }
+            inlet_solve_count::reset();
+            eq.step(&e, Duration::from_secs(60), &mut p).unwrap();
+            assert_eq!(
+                inlet_solve_count::get(),
+                1,
+                "a changed {changed} must invalidate the cached inlet"
+            );
+        }
     }
 
     /// For a 12-node tank, condenser heat must be spread across multiple nodes
@@ -4877,7 +6051,7 @@ mod tests {
         typed.draw_flow_rate_kg_s = Some(0.0);
         let cfg = equipment_config(typed);
 
-        let ref_wb = (DEFAULT_ZONE_TEMP_BOUNDS_C.0 + DEFAULT_ZONE_TEMP_BOUNDS_C.1) * 0.5;
+        let ref_wb = LEGACY_COP_REF_WET_BULB_C;
         let ref_tank = LEGACY_COP_REF_TANK_TEMP_C;
         let e = env_with_wet_bulb(30.0, ref_wb);
 
@@ -4922,7 +6096,7 @@ mod tests {
         typed.draw_flow_rate_kg_s = Some(0.0);
         let cfg = equipment_config(typed);
 
-        let ref_wb = (DEFAULT_ZONE_TEMP_BOUNDS_C.0 + DEFAULT_ZONE_TEMP_BOUNDS_C.1) * 0.5;
+        let ref_wb = LEGACY_COP_REF_WET_BULB_C;
         let ref_tank = LEGACY_COP_REF_TANK_TEMP_C;
         let e = env_with_wet_bulb(30.0, ref_wb);
 
@@ -4981,7 +6155,7 @@ mod tests {
         typed.draw_flow_rate_kg_s = Some(0.0);
         let cfg = equipment_config(typed);
 
-        let ref_wb = (DEFAULT_ZONE_TEMP_BOUNDS_C.0 + DEFAULT_ZONE_TEMP_BOUNDS_C.1) * 0.5;
+        let ref_wb = LEGACY_COP_REF_WET_BULB_C;
         let e = env_with_wet_bulb(30.0, ref_wb);
 
         let mut eq = HeatPumpWH::new(cfg.clone());
@@ -4999,14 +6173,13 @@ mod tests {
         );
     }
 
-    /// The tank curve domain widens to `(0.0, 100.0)` while the zone domain
-    /// stays `(5.0, 45.0)`, and an opt-in normalized COP curve still anchors at
-    /// the legacy `(25.0, 45.0)` reference.
+    /// Both curve domains widen to `(0.0, 100.0)` C, and an opt-in normalized
+    /// COP curve still anchors at the legacy `(25.0, 45.0)` reference.
     #[test]
-    fn tank_curve_bounds_widen_without_moving_the_legacy_cop_anchor() {
+    fn curve_bounds_widen_without_moving_the_legacy_cop_anchor() {
+        assert_eq!(DEFAULT_INLET_WET_BULB_BOUNDS_C, (0.0, 100.0));
         assert_eq!(DEFAULT_TANK_TEMP_BOUNDS_C, (0.0, 100.0));
-        assert_eq!(DEFAULT_ZONE_TEMP_BOUNDS_C, (5.0, 45.0));
-        assert_eq!(LEGACY_COP_REF_ZONE_TEMP_C, 25.0);
+        assert_eq!(LEGACY_COP_REF_WET_BULB_C, 25.0);
         assert_eq!(LEGACY_COP_REF_TANK_TEMP_C, 45.0);
 
         let mut typed = base_typed_config();
@@ -5019,7 +6192,7 @@ mod tests {
         eq.init(&cfg, &e).expect("init should succeed");
 
         let cop_at_ref = eq
-            .active_cop_at(LEGACY_COP_REF_ZONE_TEMP_C, LEGACY_COP_REF_TANK_TEMP_C)
+            .active_cop_at(LEGACY_COP_REF_WET_BULB_C, LEGACY_COP_REF_TANK_TEMP_C)
             .max(1e-6);
         assert!(
             (eq.cop_scale - DEFAULT_RATED_COP / cop_at_ref).abs() < 1e-9,
@@ -5028,13 +6201,228 @@ mod tests {
         );
     }
 
+    // --- Inlet wet-bulb domain bounds (0.0, 100.0) C ---
+
+    /// Dry-winter operation the old `(5.0, 45.0)` C clamp corrupted: at a
+    /// 4.06 C zone wet bulb (the CZ4A January mean, at 83.4 kPa) the standard
+    /// curves evaluate at their true wet bulb, so the stepped compressor
+    /// power drops below the old clamped value.
+    #[test]
+    fn dry_winter_wet_bulb_below_five_c_is_no_longer_clamped_up() {
+        let e = env_with_wet_bulb_at_pressure(17.3, 4.06, 83.4);
+        let resolved =
+            hares_physics::psychrometrics::zone_wet_bulb_c(&e.zones[0], e.weather.pressure_pa());
+        assert!(
+            (resolved - 4.06).abs() < 1e-4,
+            "fixture must produce a 4.06 C zone wet bulb, got {resolved}"
+        );
+
+        let mut typed = base_typed_config();
+        typed.cop = Some(3.45);
+        typed.cop_curve_is_normalized = Some(false);
+        typed.initial_tank_temp_c = Some(40.0);
+        typed.setpoint_c = Some(55.0);
+        // The 40 C tank sits below the 42 C backup handover threshold, so
+        // compressor-only operation keeps the curve physics under test
+        // instead of the element handover.
+        typed.hp_only_mode = Some(true);
+        let cfg = equipment_config(typed);
+        let mut eq = HeatPumpWH::new(cfg.clone());
+        eq.init(&cfg, &e).expect("init should succeed");
+
+        let mut p = ports();
+        eq.step(&e, Duration::from_secs(60), &mut p).unwrap();
+
+        let cap_mult = eq.telemetry().get(tk::CAP_MULT).unwrap();
+        assert!(
+            (cap_mult - 0.700716860400).abs() < 1e-9,
+            "CAP_MULT at an unclamped 4.06 C wet bulb must be 0.700716860400, got {cap_mult}"
+        );
+        let cop = eq.telemetry().get(tk::COP).unwrap();
+        assert!(
+            (cop - 2.495528720514).abs() < 1e-9,
+            "COP at an unclamped 4.06 C wet bulb must be 2.495528720514, got {cop}"
+        );
+        let power = eq.telemetry().get(tk::COMPRESSOR_POWER_W).unwrap();
+        assert!(
+            (power - 336.946726185868).abs() < 1e-6,
+            "the unclamped dry-winter wet bulb must step 336.946726185868 W, got {power}"
+        );
+    }
+
+    /// Hot low-power operation the old `(5.0, 45.0)` C clamp corrupted: at a
+    /// 48.0 C zone wet bulb the pure low-power curves evaluate at their true
+    /// wet bulb instead of clamping down to 45.0 C.
+    #[test]
+    fn hot_low_power_wet_bulb_above_45_c_is_no_longer_clamped_down() {
+        let e = env_with_wet_bulb(55.0, 48.0);
+        let resolved =
+            hares_physics::psychrometrics::zone_wet_bulb_c(&e.zones[0], e.weather.pressure_pa());
+        assert!(
+            (resolved - 48.0).abs() < 1e-4,
+            "fixture must produce a 48.0 C zone wet bulb, got {resolved}"
+        );
+
+        let mut typed = base_typed_config();
+        typed.cop = Some(3.45);
+        typed.cop_curve_is_normalized = Some(false);
+        typed.uniform_energy_factor = Some(5.0);
+        typed.initial_tank_temp_c = Some(45.0);
+        typed.setpoint_c = Some(55.0);
+        let cfg = equipment_config(typed);
+        let mut eq = HeatPumpWH::new(cfg.clone());
+        eq.init(&cfg, &e).expect("init should succeed");
+        assert!(
+            matches!(eq.cop_curve_selection, CopCurveSelection::LowPower),
+            "a UEF 5.0 unit must select the pure low-power pair"
+        );
+
+        let mut p = ports();
+        eq.step(&e, Duration::from_secs(60), &mut p).unwrap();
+
+        let cap_mult = eq.telemetry().get(tk::CAP_MULT).unwrap();
+        assert!(
+            (cap_mult - 2.587357500000).abs() < 1e-9,
+            "CAP_MULT at an unclamped 48.0 C wet bulb must be 2.587357500000, got {cap_mult}"
+        );
+        let cop = eq.telemetry().get(tk::COP).unwrap();
+        assert!(
+            (cop - 6.793544730000).abs() < 1e-9,
+            "COP at an unclamped 48.0 C wet bulb must be 6.793544730000, got {cop}"
+        );
+        let power = eq.telemetry().get(tk::COMPRESSOR_POWER_W).unwrap();
+        assert!(
+            (power - 457.026357137123).abs() < 1e-6,
+            "the unclamped hot low-power wet bulb must step 457.026357137123 W, got {power}"
+        );
+    }
+
+    /// A sub-freezing wet bulb clamps to the exact `0.0` C lower bound: both
+    /// a -5.0 C and a 0.0 C inlet evaluate the identical `0.0` C polynomial
+    /// values, and the stepped compressor power stays finite and physical.
+    #[test]
+    fn sub_freezing_wet_bulb_evaluates_the_exact_zero_c_lower_bound() {
+        // A 2 C zone with very dry air resolves a -5.0 C wet bulb. The
+        // standard ambient lockout is overridden so the fixture isolates the
+        // curve-domain lower bound, not the lockout.
+        let mut typed = base_typed_config();
+        typed.cop = Some(3.45);
+        typed.cop_curve_is_normalized = Some(false);
+        typed.min_ambient_temp_c = Some(-30.0);
+        typed.initial_tank_temp_c = Some(50.0);
+        typed.setpoint_c = Some(55.0);
+        let cfg = equipment_config(typed);
+
+        let mut cap_by_case = Vec::new();
+        for wet_bulb in [-5.0, 0.0] {
+            let e = env_with_wet_bulb(2.0, wet_bulb);
+            let resolved = hares_physics::psychrometrics::zone_wet_bulb_c(
+                &e.zones[0],
+                e.weather.pressure_pa(),
+            );
+            // The wet-bulb inverse solver converges to ~0.02 C, so the
+            // fixture round-trip holds only to that tolerance.
+            assert!(
+                (resolved - wet_bulb).abs() < 0.05,
+                "fixture must produce a {wet_bulb} C zone wet bulb, got {resolved}"
+            );
+            let mut eq = HeatPumpWH::new(cfg.clone());
+            eq.init(&cfg, &e).expect("init should succeed");
+            cap_by_case.push((
+                eq.active_capacity_at(resolved, 50.0),
+                eq.active_cop_at(resolved, 50.0),
+            ));
+            if wet_bulb < 0.0 {
+                let mut p = ports();
+                eq.step(&e, Duration::from_secs(60), &mut p).unwrap();
+                let power = eq.telemetry().get(tk::COMPRESSOR_POWER_W).unwrap();
+                assert!(
+                    (power - 296.561502451543).abs() < 1e-6,
+                    "the clamped -5.0 C wet bulb must step 296.561502451543 W, got {power}"
+                );
+            }
+        }
+
+        let (cap_sub_freezing, cop_sub_freezing) = cap_by_case[0];
+        let (cap_at_zero, cop_at_zero) = cap_by_case[1];
+        assert_eq!(
+            cap_sub_freezing, cap_at_zero,
+            "the 0.0 C lower bound must make -5.0 C and 0.0 C identical"
+        );
+        assert_eq!(
+            cop_sub_freezing, cop_at_zero,
+            "the 0.0 C lower bound must make -5.0 C and 0.0 C identical"
+        );
+        assert!((cap_at_zero - 0.468).abs() < 1e-12);
+        assert!((cop_at_zero - 0.5489).abs() < 1e-12);
+    }
+
+    /// Every curve selection carries the OpenStudio-HPXML/EnergyPlus
+    /// `(0.0, 100.0)` C domain on both axes, the `115.0` C inlet evaluates the
+    /// exact `100.0` C polynomial oracle, and a low-power inlet of `60.0` C
+    /// (unreachable under the old `45.0` C clamp) evaluates unclamped.
+    #[test]
+    fn inlet_wet_bulb_domain_holds_across_curve_selections_and_upper_boundary() {
+        for (label, low_power_hpwh, uef) in [
+            ("standard", None, None),
+            ("blended", None, Some(4.85)),
+            ("low-power", Some(true), Some(5.0)),
+        ] {
+            let mut typed = base_typed_config();
+            typed.cop = Some(3.45);
+            typed.low_power_hpwh = low_power_hpwh;
+            typed.uniform_energy_factor = uef;
+            let cfg = equipment_config(typed);
+            let mut eq = HeatPumpWH::new(cfg.clone());
+            eq.init(&cfg, &env(24.0)).expect("init should succeed");
+
+            let mut curves = vec![("cop", eq.cop_curve), ("capacity", eq.capacity_curve)];
+            if let Some(lp_cop) = eq.low_power_cop_curve {
+                curves.push(("low-power cop", lp_cop));
+                curves.push(("low-power capacity", eq.low_power_capacity_curve.unwrap()));
+            }
+            for (name, curve) in &curves {
+                assert_eq!(
+                    curve.x1_bounds,
+                    (0.0, 100.0),
+                    "{label} {name} wet-bulb domain must widen to (0.0, 100.0) C"
+                );
+                assert_eq!(
+                    curve.x2_bounds,
+                    (0.0, 100.0),
+                    "{label} {name} tank domain must stay (0.0, 100.0) C"
+                );
+                let at_100 = curve.evaluate(100.0, 45.0);
+                assert_eq!(
+                    curve.evaluate(115.0, 45.0),
+                    at_100,
+                    "{label} {name} must clamp a 115.0 C inlet onto the 100.0 C oracle"
+                );
+                assert_eq!(
+                    at_100,
+                    hares_physics::biquadratic::biquadratic(&curve.coeffs, 100.0, 45.0),
+                    "{label} {name} must evaluate the unclamped 100.0 C polynomial"
+                );
+            }
+
+            if matches!(eq.cop_curve_selection, CopCurveSelection::LowPower) {
+                let at_60 = eq.cop_curve.evaluate(60.0, 45.0);
+                assert_eq!(
+                    at_60,
+                    hares_physics::biquadratic::biquadratic(&eq.cop_curve.coeffs, 60.0, 45.0),
+                    "the low-power curve must evaluate a 60.0 C inlet unclamped"
+                );
+            }
+        }
+    }
+
     /// The default (`cop_curve_is_normalized: None`) is direct OCHRE scaling:
     /// `cop_scale == cop_rated`, so COP equals `cop_rated * cop_curve(T_wb, T_tank)`
     /// on both a standard and a pure low-power unit, with the capacity curve
     /// left unnormalized.
     #[test]
     fn cop_curve_default_uses_direct_ochre_scaling() {
-        let ref_wb = (DEFAULT_ZONE_TEMP_BOUNDS_C.0 + DEFAULT_ZONE_TEMP_BOUNDS_C.1) * 0.5;
+        let ref_wb = LEGACY_COP_REF_WET_BULB_C;
         let ref_tank = LEGACY_COP_REF_TANK_TEMP_C;
         let e = env_with_wet_bulb(30.0, ref_wb);
 
@@ -5076,7 +6464,7 @@ mod tests {
     /// anchors the low-power curve to `cop_rated` at the legacy reference.
     #[test]
     fn cop_curve_normalized_low_power_anchors_cop_to_rated_at_legacy_reference() {
-        let ref_wb = (DEFAULT_ZONE_TEMP_BOUNDS_C.0 + DEFAULT_ZONE_TEMP_BOUNDS_C.1) * 0.5;
+        let ref_wb = LEGACY_COP_REF_WET_BULB_C;
         let e = env_with_wet_bulb(30.0, ref_wb);
 
         let mut typed = base_typed_config();
@@ -5107,7 +6495,7 @@ mod tests {
     /// `cop_scale = cop_rated / ((1 - w) * std(ref) + w * lp(ref))`.
     #[test]
     fn cop_curve_normalized_blended_anchors_cop_to_rated_at_legacy_reference() {
-        let ref_wb = (DEFAULT_ZONE_TEMP_BOUNDS_C.0 + DEFAULT_ZONE_TEMP_BOUNDS_C.1) * 0.5;
+        let ref_wb = LEGACY_COP_REF_WET_BULB_C;
         let ref_tank = LEGACY_COP_REF_TANK_TEMP_C;
         let e = env_with_wet_bulb(30.0, ref_wb);
 
@@ -5170,7 +6558,7 @@ mod tests {
     /// convention, while the capacity curve stays unnormalized in both.
     #[test]
     fn blended_cop_scaling_uses_the_active_curve_without_normalizing_capacity() {
-        let ref_wb = (DEFAULT_ZONE_TEMP_BOUNDS_C.0 + DEFAULT_ZONE_TEMP_BOUNDS_C.1) * 0.5;
+        let ref_wb = LEGACY_COP_REF_WET_BULB_C;
         let ref_tank = LEGACY_COP_REF_TANK_TEMP_C;
         let mut e = env(30.0);
         e.weather.outdoor_temp_c = 30.0;
@@ -5234,7 +6622,7 @@ mod tests {
     /// pair, so the next step uses only the standard COP and capacity curves.
     #[test]
     fn reinitialization_clears_the_previous_blended_curve_pair() {
-        let ref_wb = (DEFAULT_ZONE_TEMP_BOUNDS_C.0 + DEFAULT_ZONE_TEMP_BOUNDS_C.1) * 0.5;
+        let ref_wb = LEGACY_COP_REF_WET_BULB_C;
         let ref_tank = LEGACY_COP_REF_TANK_TEMP_C;
         let e = env_with_wet_bulb(30.0, ref_wb);
 
@@ -5323,7 +6711,7 @@ mod tests {
     /// - HARES anchoring:   COP = 3.45 (anchored to rated at the legacy reference)
     #[test]
     fn non_normalized_cop_matches_ochre_convention_at_reference_conditions() {
-        let ref_wb = (DEFAULT_ZONE_TEMP_BOUNDS_C.0 + DEFAULT_ZONE_TEMP_BOUNDS_C.1) * 0.5;
+        let ref_wb = LEGACY_COP_REF_WET_BULB_C;
         let ref_tank = LEGACY_COP_REF_TANK_TEMP_C;
         let cop_at_ref = DEFAULT_COP_CURVE[0]
             + DEFAULT_COP_CURVE[1] * ref_wb
@@ -6371,11 +7759,11 @@ mod dr_tests {
         );
     }
 
-    /// The DR duration is a timestep's clock, not a control pass's: the
-    /// thermal pipeline runs `update_control` twice per step, so a
-    /// countdown that lives there burns two timesteps of the event per
-    /// step. A 4-step (240 s at 60 s) GridEmergency must hold the unit off
-    /// for the four steps its duration names, and the step after must heat.
+    /// The DR duration is a timestep's clock, not a control pass's: control
+    /// runs after dispatch and again in `step`, so a countdown that lived
+    /// there would burn multiple timesteps of the event per step. A 4-step
+    /// (240 s at 60 s) GridEmergency must hold the unit off for the four steps
+    /// its duration names, and the step after must heat.
     #[test]
     fn dr_duration_advances_once_per_timestep_not_per_control_pass() {
         let cfg = config_cold_tank();
@@ -6390,7 +7778,6 @@ mod dr_tests {
 
         for step in 0..4 {
             eq.update_control(&e);
-            eq.update_control(&e);
             let mut p = ports();
             eq.step(&e, Duration::from_secs(60), &mut p).unwrap();
             let draw_w = p.electrical.net_active_w();
@@ -6401,7 +7788,6 @@ mod dr_tests {
             );
         }
 
-        eq.update_control(&e);
         eq.update_control(&e);
         let mut p = ports();
         eq.step(&e, Duration::from_secs(60), &mut p).unwrap();
@@ -7050,7 +8436,7 @@ mod new_feature_tests {
             "init must resolve the classified ambient placement"
         );
         assert_eq!(eq.descriptor().zone, None);
-        let inlet = eq.siting.inlet_air(&e, "HPWH").unwrap();
+        let inlet = eq.resolve_inlet(&e).unwrap();
         assert!((inlet.dry_bulb_c - 12.0).abs() < 1e-9);
         assert!((inlet.wet_bulb_c - 8.0).abs() < 1e-9);
     }

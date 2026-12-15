@@ -94,22 +94,42 @@ impl Siting {
     }
 
     /// Dry-bulb and wet-bulb temperature of the air a heat pump evaporator
-    /// draws this step: the zone's own state, or the precomputed ambient air.
-    pub(crate) fn inlet_air(
+    /// draws this step, with a transient single-step cache: a zone-sited
+    /// resolve whose psychrometric inputs (dry-bulb, humidity ratio, and
+    /// atmospheric pressure) match the cached ones returns the cached inlet
+    /// instead of running the wet-bulb solve again. The caller owns the cache
+    /// and clears it at the end of the timestep, so it never carries across
+    /// steps; a placement with precomputed ambient air has no solve to reuse.
+    pub(crate) fn inlet_air_cached(
         &self,
         env: &EnvironmentState,
         name: &str,
+        cache: &mut Option<CachedInlet>,
     ) -> crate::Result<AmbientAirTemps> {
         match self.placement(name)? {
             Placement::Zone(zone) => {
                 let state = zone_state(env, zone, name)?;
-                Ok(AmbientAirTemps {
+                let pressure_pa = env.weather.pressure_pa();
+                if let Some(cached) = cache
+                    && cached.dry_bulb_c == state.temperature_c
+                    && cached.humidity_ratio == state.humidity_ratio
+                    && cached.pressure_pa == pressure_pa
+                {
+                    return Ok(cached.inlet);
+                }
+                #[cfg(test)]
+                inlet_solve_count::record();
+                let inlet = AmbientAirTemps {
                     dry_bulb_c: state.temperature_c,
-                    wet_bulb_c: hares_physics::psychrometrics::zone_wet_bulb_c(
-                        state,
-                        env.weather.pressure_pa(),
-                    ),
-                })
+                    wet_bulb_c: hares_physics::psychrometrics::zone_wet_bulb_c(state, pressure_pa),
+                };
+                *cache = Some(CachedInlet {
+                    dry_bulb_c: state.temperature_c,
+                    humidity_ratio: state.humidity_ratio,
+                    pressure_pa,
+                    inlet,
+                });
+                Ok(inlet)
             }
             Placement::Ambient(location) => ambient_air(env, location, name),
         }
@@ -120,6 +140,17 @@ impl Siting {
     pub(crate) fn thermal_port(&self) -> Option<PortDeclaration> {
         self.zone().map(PortDeclaration::thermal)
     }
+}
+
+/// A resolved evaporator inlet paired with the psychrometric inputs it was
+/// solved from: two equal keys mean the same inlet, so a later resolve in the
+/// same timestep reuses it without another wet-bulb solve.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CachedInlet {
+    dry_bulb_c: f64,
+    humidity_ratio: f64,
+    pressure_pa: f64,
+    inlet: AmbientAirTemps,
 }
 
 fn zone_state<'a>(
@@ -184,4 +215,29 @@ pub(crate) fn storage_ports(
             PortDeclaration::fluid(super::DHW_DEMAND_LOOP, FluidType::Water),
         ])
         .collect()
+}
+
+/// Counts zone-sited wet-bulb solves in this crate's unit tests, so a test can
+/// prove the transient inlet cache leaves the per-timestep solve count at one.
+/// Compiled only for the test target; each test runs on its own thread, so the
+/// thread-local counter is isolated per test.
+#[cfg(test)]
+pub(crate) mod inlet_solve_count {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn reset() {
+        COUNT.with(|count| count.set(0));
+    }
+
+    pub(crate) fn get() -> u64 {
+        COUNT.with(Cell::get)
+    }
+
+    pub(crate) fn record() {
+        COUNT.with(|count| count.set(count.get() + 1));
+    }
 }
