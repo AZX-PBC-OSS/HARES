@@ -1,7 +1,11 @@
+#![allow(dead_code)]
+
 /// Shared test helpers for hares-equipment integration tests.
 ///
 /// Provides factory functions for EnvironmentState, EquipmentConfig, and PortSlots
 /// with sensible defaults and chainable setters.
+pub mod hvac;
+
 use chrono::{FixedOffset, TimeZone};
 use hares_types::{
     EnvironmentState, GridState, SurfaceIrradiance, WeatherState, ZoneId, ZoneState,

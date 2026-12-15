@@ -636,6 +636,10 @@ impl Equipment for AirConditioner {
             .ideal_capacity_has_delivery(env, target_c, solved_capacity_w)
     }
 
+    fn refresh_ideal_capacity_staging(&mut self, env: &EnvironmentState) {
+        self.core.refresh_ideal_capacity_staging(env);
+    }
+
     fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
         self.core.resolved_cooling_parameters()
     }
@@ -765,6 +769,10 @@ impl Equipment for RoomAC {
     ) -> bool {
         self.core
             .ideal_capacity_has_delivery(env, target_c, solved_capacity_w)
+    }
+
+    fn refresh_ideal_capacity_staging(&mut self, env: &EnvironmentState) {
+        self.core.refresh_ideal_capacity_staging(env);
     }
 
     fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
@@ -3404,6 +3412,17 @@ impl CoolingCore {
         match self.resolve_coil_capacity_point(env) {
             Ok(point) => point.steady_capacity_w > 0.0 || point.variable_speed_max_capacity_w > 0.0,
             Err(_) => false,
+        }
+    }
+
+    fn refresh_ideal_capacity_staging(&mut self, _env: &EnvironmentState) {
+        if matches!(self.ctrl_mode_override, Some(OperatingMode::Off))
+            || self.dr_load_fraction <= 0.0
+        {
+            self.hvac.control_forced_off = true;
+            self.hvac.runtime.last_speed_index = 0;
+            self.hvac.runtime.duty_cycle = 0.0;
+            self.operating_mode = OperatingMode::Off;
         }
     }
 

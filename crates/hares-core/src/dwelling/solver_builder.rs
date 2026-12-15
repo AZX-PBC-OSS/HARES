@@ -794,15 +794,19 @@ fn build_natural_ventilation_openings(
         if !(openable_area_m2.is_finite() && openable_area_m2 > 0.0) {
             continue;
         }
-        let height_source = if window.height_m.is_some() {
-            WindowHeightSource::Overhang
-        } else {
-            WindowHeightSource::Default
+        let (height_m, height_source) = match window.height {
+            Some(hares_input::hpxml::WindowHeight::Overhang(height_m)) => {
+                (height_m.min(ceiling_height_m), WindowHeightSource::Overhang)
+            }
+            Some(hares_input::hpxml::WindowHeight::Configured(height_m)) => (
+                height_m.min(ceiling_height_m),
+                WindowHeightSource::Configured,
+            ),
+            None => (
+                NaturalVentilationConfig::DEFAULT_WINDOW_HEIGHT_M.min(ceiling_height_m),
+                WindowHeightSource::Default,
+            ),
         };
-        let height_m = window
-            .height_m
-            .unwrap_or(NaturalVentilationConfig::DEFAULT_WINDOW_HEIGHT_M)
-            .min(ceiling_height_m);
         if !(height_m.is_finite() && height_m > 0.0) {
             continue;
         }
@@ -1950,29 +1954,19 @@ pub(crate) fn build_default_solvers(
         let ceiling_height_m = building_ceiling_height_m(building)?;
         let assembled = build_natural_ventilation_openings(building, ceiling_height_m)?;
         // The policy: the validated override when the dwelling declares one,
-        // else the assembled default `AutomaticComfort` policy.
-        let (policy, open_fraction, close_on_hvac, max_ach) = match natural_ventilation {
-            Some(control) => (
-                natural_ventilation_policy(control)?,
-                control.open_fraction,
-                control.close_on_hvac,
-                control.max_ach,
-            ),
-            None => (
-                NaturalVentilationPolicy::AutomaticComfort {
-                    t_base_c: NaturalVentilationConfig::DEFAULT_T_BASE_C,
-                    max_outdoor_humidity_ratio: Some(
-                        NaturalVentilationConfig::DEFAULT_MAX_OUTDOOR_HUMIDITY_RATIO,
-                    ),
-                    min_outdoor_temp_c: None,
-                    max_outdoor_temp_c: None,
-                    schedule: None,
-                },
-                NaturalVentilationConfig::DEFAULT_OPEN_FRACTION,
-                true,
-                NaturalVentilationConfig::DEFAULT_MAX_ACH,
-            ),
+        // else the canonical default override resolved once.
+        let default_control;
+        let control = match natural_ventilation {
+            Some(control) => control,
+            None => {
+                default_control = hares_input::NaturalVentilationOverride::default().resolve()?;
+                &default_control
+            }
         };
+        let policy = natural_ventilation_policy(control)?;
+        let open_fraction = control.open_fraction;
+        let close_on_hvac = control.close_on_hvac;
+        let max_ach = control.max_ach;
         // An active mode needs operable area to open; `NoVent` is legal with
         // none, and still reports a resolved `no_vent` entry.
         if assembled.is_empty()
@@ -4633,7 +4627,7 @@ occupancy = 1.0
                 exterior_shading_summer: 1.0,
                 exterior_shading_winter: 1.0,
                 attached_to_wall_id: None,
-                height_m: None,
+                height: None,
                 overhang: None,
             }],
             infiltration_ach50: None,
@@ -4953,7 +4947,7 @@ occupancy = 1.0
                 exterior_shading_summer: 1.0,
                 exterior_shading_winter: 1.0,
                 attached_to_wall_id: None,
-                height_m: None,
+                height: None,
                 overhang: None,
             }],
             skylights: vec![],
@@ -5247,7 +5241,7 @@ occupancy = 1.0
                 exterior_shading_summer: 1.0,
                 exterior_shading_winter: 1.0,
                 attached_to_wall_id: None,
-                height_m: None,
+                height: None,
                 overhang: None,
             }],
             skylights: vec![],
@@ -5530,7 +5524,7 @@ occupancy = 1.0
                 exterior_shading_summer: 1.0,
                 exterior_shading_winter: 1.0,
                 attached_to_wall_id: None,
-                height_m: None,
+                height: None,
                 overhang: None,
             }],
             skylights: vec![],

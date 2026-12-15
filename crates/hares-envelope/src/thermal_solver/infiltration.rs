@@ -229,10 +229,10 @@ pub(crate) fn apply_infiltration_and_ventilation(
         // zero flow) so the observe telemetry reports the requested fraction
         // even when the interlock closes it.
         let nat_vent = if zone.id == config.indoor_zone_id {
-            // `ThermalSolver::new` builds the model exactly when the config
-            // declares natural ventilation, so the two `Option`s always agree
-            // here; a lone config (or lone model) leaves the step's flow at
-            // zero.
+            // `ThermalSolver::new` builds the model only when the config
+            // declares natural ventilation with at least one opening, so an
+            // empty-aperture config (for example `NoVent`) leaves the model
+            // `None`; the fallback arm leaves the step's flow at zero.
             match (
                 natural_ventilation_model,
                 config.natural_ventilation.as_ref(),

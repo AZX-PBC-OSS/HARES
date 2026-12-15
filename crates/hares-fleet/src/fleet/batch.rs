@@ -861,7 +861,7 @@ impl SelectionMatcher {
             Selection::Named(names) => {
                 let mut kept = Vec::new();
                 for (position, name) in names.iter().enumerate() {
-                    if catalogue.resolve(name).is_some() {
+                    if catalogue.is_available(name) {
                         self.named_matched[position] = true;
                         kept.push(name.clone());
                     }

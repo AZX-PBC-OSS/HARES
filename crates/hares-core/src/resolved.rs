@@ -310,8 +310,11 @@ pub enum WindowHeightSource {
     /// The window's parsed overhang geometry
     /// (`DistanceToBottomOfWindow - DistanceToTopOfWindow`).
     Overhang,
+    /// An explicit aperture height supplied directly by configuration (for
+    /// example, a synthetic TOML window's `height_m`).
+    Configured,
     /// The OpenStudio-HPXML 4 ft default when the window declared no usable
-    /// overhang height.
+    /// aperture height.
     Default,
 }
 
@@ -321,6 +324,7 @@ impl WindowHeightSource {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Overhang => "overhang",
+            Self::Configured => "configured",
             Self::Default => "default",
         }
     }

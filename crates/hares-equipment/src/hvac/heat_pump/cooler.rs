@@ -351,6 +351,10 @@ impl Equipment for HpCooler {
             .ideal_capacity_has_delivery(env, target_c, solved_capacity_w)
     }
 
+    fn refresh_ideal_capacity_staging(&mut self, env: &EnvironmentState) {
+        self.inner.refresh_ideal_capacity_staging(env);
+    }
+
     fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
         self.inner.resolved_parameters()
     }
@@ -853,6 +857,10 @@ impl Equipment for GshpCooler {
             .ideal_capacity_has_delivery(env, target_c, solved_capacity_w)
     }
 
+    fn refresh_ideal_capacity_staging(&mut self, env: &EnvironmentState) {
+        self.inner.refresh_ideal_capacity_staging(env);
+    }
+
     fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
         self.inner.resolved_parameters()
     }
@@ -1305,6 +1313,10 @@ impl Equipment for WshpCooler {
     ) -> bool {
         self.inner
             .ideal_capacity_has_delivery(env, target_c, solved_capacity_w)
+    }
+
+    fn refresh_ideal_capacity_staging(&mut self, env: &EnvironmentState) {
+        self.inner.refresh_ideal_capacity_staging(env);
     }
 
     fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {

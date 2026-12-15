@@ -499,7 +499,8 @@ The resolved policy reads back from the built dwelling:
 `open_fraction`, `close_on_hvac`, `t_base_c` (set only in
 `automatic_comfort`), `min_outdoor_temp_c`, `max_outdoor_temp_c`,
 `max_outdoor_humidity_ratio`, `max_ach`, `schedule_kind`, the terrain
-class, and the per-aperture AFN geometry (`openings`). `schedule_kind`
+class, and the per-aperture AFN geometry (`openings`, where each opening's
+`height_source` is `"overhang"`, `"configured"`, or `"default"`). `schedule_kind`
 names the resolved schedule in its label spelling (`"daily profile"`,
 `"column reference"`, `"solar aware"`, `"time windows"`, or `None`
 when the policy reads no schedule); the schedule you *supply* is one

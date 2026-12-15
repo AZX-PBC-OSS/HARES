@@ -236,6 +236,29 @@ pub struct Boundary {
     pub subsurface_area_m2: f64,
 }
 
+/// Explicit aperture height carried by a [`Window`], paired with its
+/// provenance so solver assembly distinguishes parsed overhang geometry from
+/// directly configured synthetic heights.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WindowHeight {
+    /// Derived from parsed HPXML `<Overhangs>` distances
+    /// (`DistanceToBottomOfWindow - DistanceToTopOfWindow`).
+    Overhang(f64),
+    /// Supplied directly by configuration (for example, a synthetic TOML
+    /// window's `height_m`).
+    Configured(f64),
+}
+
+impl WindowHeight {
+    /// Aperture height in metres.
+    #[must_use]
+    pub const fn metres(self) -> f64 {
+        match self {
+            Self::Overhang(height_m) | Self::Configured(height_m) => height_m,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Window {
     pub id: String,
@@ -250,23 +273,21 @@ pub struct Window {
     /// Winter shading coefficient for seasonal SHGC adjustment.
     /// Per ANSI/RESNET/ICC 301: summer/winter shading may differ.
     pub winter_shading_fraction: f64,
-    /// Fraction of window area that is operable (0.0–1.0).
+    /// Fraction of window area that is operable (0.0-1.0).
     /// Used for natural ventilation flow calculation.
     pub fraction_operable: f64,
-    /// Exterior shading transmittance multiplier for summer (0.0–1.0).
+    /// Exterior shading transmittance multiplier for summer (0.0-1.0).
     /// 1.0 = unobstructed, 0.0 = fully shaded. Multiplied with interior shading.
     pub exterior_shading_summer: f64,
-    /// Exterior shading transmittance multiplier for winter (0.0–1.0).
+    /// Exterior shading transmittance multiplier for winter (0.0-1.0).
     pub exterior_shading_winter: f64,
     pub attached_to_wall_id: Option<String>,
-    /// The window's aperture height (m) from its exterior overhang's
-    /// declared distances: `<DistanceToBottomOfWindow>` minus
-    /// `<DistanceToTopOfWindow>`, converted to metres. `None` when the
-    /// window declares no `<Overhangs>`, or a declaration whose distances
-    /// give no usable aperture (both absent, or a zero-depth degenerate
-    /// pair). A positive-depth declaration with both distances absent
-    /// yields no height and a shading-degraded warning.
-    pub height_m: Option<f64>,
+    /// The window's explicit aperture height (m) and its provenance.
+    /// `None` when the window declares neither `<Overhangs>` distances nor a
+    /// configured synthetic height (solver assembly falls back to the
+    /// OpenStudio-HPXML 4 ft default). A positive-depth overhang with both
+    /// distances absent yields no height and a shading-degraded warning.
+    pub height: Option<WindowHeight>,
     /// The window's exterior overhang geometry, when its `<Overhangs>`
     /// declares a positive depth and a usable aperture. `None` when there
     /// is no overhang, the depth is zero (the OS-HPXML "no overhang"
@@ -2249,7 +2270,7 @@ fn parse_windows(
             exterior_shading_summer,
             exterior_shading_winter,
             attached_to_wall_id,
-            height_m,
+            height: height_m.map(WindowHeight::Overhang),
             overhang,
         });
 
@@ -2722,9 +2743,9 @@ fn parse_skylights(
             // comes off).
             attached_to_wall_id: attached_to_roof_id,
             // A skylight is non-vertical and receives no geometric overhang
-            // shading, so its <Overhangs> never yields geometry; the parse
-            // reads it only to report it.
-            height_m: None,
+            // shading, and only a <Window>'s aperture height feeds the facade
+            // model; parse <Overhangs> only to report warnings.
+            height: None,
             overhang: parse_skylight_overhang(skylight, &id, warnings)?,
         });
 
@@ -5893,8 +5914,8 @@ fn declared_foundation_zone_ids(details: &XmlNode) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        BoundaryType, Building, DstWindow, DuctLocation, DuctType, HpxmlError, ZoneType,
-        assembly_framing_factor, check_foundation_zone_invariant, parse_building,
+        BoundaryType, Building, DstWindow, DuctLocation, DuctType, HpxmlError, WindowHeight,
+        ZoneType, assembly_framing_factor, check_foundation_zone_invariant, parse_building,
         parse_xml_document, read_site_str,
     };
     use crate::hpxml::elements::TEXT;
@@ -8426,9 +8447,9 @@ mod tests {
         let cz4a = include_str!("../../../../tests/fixtures/parity/cz4a_pv_battery/building.xml");
         let building = parse_building(cz4a).expect("the parity fixture parses");
         for window in &building.windows {
-            let height = window
-                .height_m
-                .expect("every cz4a window declares an overhang");
+            let Some(WindowHeight::Overhang(height)) = window.height else {
+                panic!("every cz4a window declares an overhang height");
+            };
             assert!(
                 (height - 4.0 * 0.3048).abs() < 1e-9,
                 "window {} should be 4 ft = 1.2192 m tall, got {height}",
@@ -8447,14 +8468,18 @@ mod tests {
                 .iter()
                 .find(|w| w.id == id)
                 .unwrap_or_else(|| panic!("{id} exists"))
-                .height_m
+                .height
         };
-        let window1 = height_of("Window1").expect("Window1 declares an overhang");
+        let window1 = height_of("Window1")
+            .expect("Window1 declares an overhang")
+            .metres();
         assert!((window1 - 3.5 * 0.3048).abs() < 1e-9);
-        let window3 = height_of("Window3").expect("Window3 declares an overhang");
+        let window3 = height_of("Window3")
+            .expect("Window3 declares an overhang")
+            .metres();
         assert!((window3 - 3.1 * 0.3048).abs() < 1e-9);
         assert!(
-            height_of("Window2").is_some(),
+            matches!(height_of("Window2"), Some(WindowHeight::Overhang(_))),
             "Window2 declares an overhang too (1.0 to 4.5 ft)"
         );
     }
@@ -8463,7 +8488,7 @@ mod tests {
     fn window_without_overhangs_has_no_height() {
         let building = parse_building(SAMPLE_XML).expect("parse should succeed");
         assert_eq!(building.windows.len(), 1);
-        assert_eq!(building.windows[0].height_m, None);
+        assert_eq!(building.windows[0].height, None);
         assert!(
             building
                 .parse_warnings
@@ -8485,7 +8510,7 @@ mod tests {
             "<Overhangs>\n              <Depth>2.0</Depth>\n            </Overhangs>\n            <AttachedToWall idref=\"Wall1\"/>\n          </Window>",
         );
         let building = parse_building(&xml).expect("a depth-only overhang is valid HPXML");
-        assert_eq!(building.windows[0].height_m, None);
+        assert_eq!(building.windows[0].height, None);
         assert_eq!(building.windows[0].overhang, None);
         let warnings = overhang_warnings(&building);
         assert_eq!(
@@ -8522,7 +8547,10 @@ mod tests {
             );
         let building = parse_building(&xml).expect("a ceiling-height aperture must parse");
         assert_eq!(building.ceiling_height_m, 8.0);
-        assert_eq!(building.windows[0].height_m, Some(8.0));
+        assert_eq!(
+            building.windows[0].height,
+            Some(WindowHeight::Overhang(8.0))
+        );
     }
 
     #[test]
@@ -8661,7 +8689,7 @@ mod tests {
         ));
         let building = parse_building(&xml).expect("a valid overhang parses");
         let window = &building.windows[0];
-        assert_eq!(window.height_m, Some(3.0 * 0.3048));
+        assert_eq!(window.height, Some(WindowHeight::Overhang(3.0 * 0.3048)));
         let overhang = window
             .overhang
             .expect("a positive overhang with both distances is geometry");
@@ -8682,7 +8710,10 @@ mod tests {
         let window = &building.windows[0];
         let expected_depth_m = 2.0 * 0.3048;
         let expected_height_m = 4.0 * 0.3048;
-        assert_eq!(window.height_m, Some(expected_height_m));
+        assert_eq!(
+            window.height,
+            Some(WindowHeight::Overhang(expected_height_m))
+        );
         let overhang = window
             .overhang
             .expect("a flush-head overhang with positive depth and zero top is valid geometry");
@@ -8723,7 +8754,7 @@ mod tests {
     fn zero_depth_overhang_without_distances_is_ignored() {
         let xml = overhang_window(&overhangs_block("<Depth>0.0</Depth>"));
         let building = parse_building(&xml).expect("a zero-depth overhang is valid");
-        assert_eq!(building.windows[0].height_m, None);
+        assert_eq!(building.windows[0].height, None);
         assert_eq!(building.windows[0].overhang, None);
         assert!(overhang_warnings(&building).is_empty());
     }
@@ -8735,7 +8766,7 @@ mod tests {
              <DistanceToBottomOfWindow>0.0</DistanceToBottomOfWindow>",
         ));
         let building = parse_building(&xml).expect("a degenerate zero-depth overhang is valid");
-        assert_eq!(building.windows[0].height_m, None);
+        assert_eq!(building.windows[0].height, None);
         assert_eq!(building.windows[0].overhang, None);
         assert!(overhang_warnings(&building).is_empty());
     }
@@ -8747,7 +8778,10 @@ mod tests {
              <DistanceToBottomOfWindow>4.0</DistanceToBottomOfWindow>",
         ));
         let building = parse_building(&xml).expect("a zero-depth overhang with an aperture parses");
-        assert_eq!(building.windows[0].height_m, Some(3.0 * 0.3048));
+        assert_eq!(
+            building.windows[0].height,
+            Some(WindowHeight::Overhang(3.0 * 0.3048))
+        );
         assert_eq!(building.windows[0].overhang, None);
         assert!(overhang_warnings(&building).is_empty());
     }
@@ -8806,7 +8840,11 @@ mod tests {
             let xml = overhang_window(&overhangs_block(&format!("{depth}{distances}")));
             let building = parse_building(&xml)
                 .unwrap_or_else(|err| panic!("{label} depth must degrade, not fail: {err}"));
-            assert_eq!(building.windows[0].height_m, Some(3.0 * 0.3048), "{label}");
+            assert_eq!(
+                building.windows[0].height,
+                Some(WindowHeight::Overhang(3.0 * 0.3048)),
+                "{label}"
+            );
             assert_eq!(building.windows[0].overhang, None, "{label}");
             let warnings = overhang_warnings(&building);
             assert_eq!(warnings.len(), 1, "{label}: {warnings:?}");
@@ -8826,7 +8864,10 @@ mod tests {
             )));
             let building =
                 parse_building(&xml).expect("a negative top distance degrades, not fails");
-            assert_eq!(building.windows[0].height_m, Some(5.0 * 0.3048));
+            assert_eq!(
+                building.windows[0].height,
+                Some(WindowHeight::Overhang(5.0 * 0.3048))
+            );
             assert_eq!(building.windows[0].overhang, None);
             let warnings = overhang_warnings(&building);
             assert_eq!(warnings.len(), 1, "depth {depth}: {warnings:?}");

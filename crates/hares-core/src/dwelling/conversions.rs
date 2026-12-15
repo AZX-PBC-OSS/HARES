@@ -5746,7 +5746,7 @@ pub(super) mod tests {
                 exterior_shading_summer: 1.0,
                 exterior_shading_winter: 1.0,
                 attached_to_wall_id: None,
-                height_m: None,
+                height: None,
                 overhang: None,
             }],
             ..minimal_building(
@@ -5833,7 +5833,7 @@ pub(super) mod tests {
                 exterior_shading_summer: 1.0,
                 exterior_shading_winter: 1.0,
                 attached_to_wall_id: None,
-                height_m: None,
+                height: None,
                 overhang: None,
             }],
             ..minimal_building(
@@ -5916,7 +5916,7 @@ pub(super) mod tests {
                 exterior_shading_summer: 1.0,
                 exterior_shading_winter: 1.0,
                 attached_to_wall_id: None,
-                height_m: None,
+                height: None,
                 overhang: None,
             }],
             ..minimal_building(
@@ -5994,7 +5994,7 @@ pub(super) mod tests {
                 exterior_shading_summer: 1.0,
                 exterior_shading_winter: 1.0,
                 attached_to_wall_id: None,
-                height_m: None,
+                height: None,
                 overhang: None,
             }],
             ..minimal_building(
@@ -6093,7 +6093,7 @@ pub(super) mod tests {
                     exterior_shading_summer: 1.0,
                     exterior_shading_winter: 1.0,
                     attached_to_wall_id: None,
-                    height_m: None,
+                    height: None,
                     overhang: None,
                 }],
                 ..minimal_building(
@@ -6368,7 +6368,7 @@ pub(super) mod tests {
                 exterior_shading_summer: 1.0,
                 exterior_shading_winter: 1.0,
                 attached_to_wall_id: None,
-                height_m: None,
+                height: None,
                 overhang: None,
             }],
             ..minimal_building(
@@ -8253,7 +8253,7 @@ pub(super) mod tests {
                 exterior_shading_summer: 1.0,
                 exterior_shading_winter: 1.0,
                 attached_to_wall_id: None,
-                height_m: None,
+                height: None,
                 overhang: None,
             }],
             ..minimal_building(vec![test_zone(ZoneType::Conditioned)], Vec::new())

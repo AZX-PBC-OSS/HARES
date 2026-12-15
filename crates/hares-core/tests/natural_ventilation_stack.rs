@@ -1545,3 +1545,235 @@ fn airflow_diagnostics_close_at_the_committed_zone_temperature_through_the_dwell
         "the interlocked step's natural-ventilation gain must be exactly zero"
     );
 }
+
+/// Custom actor that emits an optional Step 2 signal in `decide` and a late
+/// PV-time indoor-HVAC revision in `adjust_for_pv`.
+struct PvTimeIndoorHvacActor {
+    target: DispatchTarget,
+    decide_signal: Option<ControlSignal>,
+    pv_signal: ControlSignal,
+    priority: PriorityTier,
+}
+
+impl hares_core::actor::Actor for PvTimeIndoorHvacActor {
+    fn name(&self) -> &str {
+        "PvTimeIndoorHvacActor"
+    }
+
+    fn output_variables(&self) -> &[hares_types::TelemetryField] {
+        &[]
+    }
+
+    fn decide(&mut self, _env: &hares_types::EnvironmentState, out: &mut Vec<DispatchRequest>) {
+        if let Some(signal) = &self.decide_signal {
+            out.push(DispatchRequest {
+                target: self.target.clone(),
+                signal: signal.clone(),
+                priority: self.priority,
+            });
+        }
+    }
+
+    fn adjust_for_pv(
+        &mut self,
+        _pv_w: f64,
+        _env: &hares_types::EnvironmentState,
+        out: &mut Vec<DispatchRequest>,
+    ) {
+        out.push(DispatchRequest {
+            target: self.target.clone(),
+            signal: self.pv_signal.clone(),
+            priority: self.priority,
+        });
+    }
+}
+
+/// An indoor-HVAC forced-off emitted during PV-time actor re-evaluation must
+/// reopen the operable windows before thermal delivery and integration, while
+/// preserving single-evaluation environment caching.
+#[test]
+fn pv_reeval_actor_forced_off_reopens_the_interlocked_windows() {
+    let mut dwelling = synthetic_interlock_dwelling(38.0, 39.0, 0.0, true);
+    let name = first_mode_overridable_indoor_hvac(&dwelling);
+    dwelling
+        .add_actor(Box::new(PvTimeIndoorHvacActor {
+            target: DispatchTarget::ByName(name.as_str().into()),
+            decide_signal: None,
+            pv_signal: ControlSignal::ModeOverride {
+                mode: OperatingMode::Off,
+            },
+            priority: PriorityTier::Grid,
+        }))
+        .expect("the PV-time forcing actor registers");
+
+    let evaluations_before = dwelling.thermal_solver().environment_evaluations();
+    let result = dwelling
+        .step()
+        .expect("the PV-time forced-off step succeeds");
+    assert_eq!(
+        dwelling.thermal_solver().environment_evaluations() - evaluations_before,
+        1,
+        "PV-time window reconciliation must reuse the step's environment capture"
+    );
+    assert_eq!(
+        result.hvac_heating_w, 0.0,
+        "the PV-time forced-off unit must deliver no heat"
+    );
+    assert!(
+        dwelling
+            .thermal_solver()
+            .last_prepared_natural_vent_flow_m3_s()
+            > 0.0,
+        "PV-time reconciliation must reopen the prepared natural-ventilation flow"
+    );
+    assert!(
+        dwelling
+            .thermal_solver()
+            .component_gains()
+            .natural_vent_m3_s
+            > 0.0,
+        "the envelope integration must run with the reopened windows"
+    );
+    #[cfg(feature = "observe")]
+    {
+        let gains = dwelling.thermal_solver().component_gains();
+        assert!(!gains.natural_ventilation_hvac_interlocked);
+        assert!(!gains.natural_ventilation_hvac_delivery_call);
+        assert!(gains.natural_ventilation_open_fraction_eff > 0.0);
+    }
+}
+
+/// An indoor-HVAC load restoration emitted during PV-time actor re-evaluation
+/// must close the operable windows and re-size ideal capacity against the
+/// closed airflow before thermal delivery so ideal sizing and integration agree.
+#[test]
+fn pv_reeval_actor_load_restoration_closes_windows_before_ideal_delivery() {
+    let build_compressor_only = || {
+        let dir = fixture_dir("parity/cz4a_ashp_hpwh");
+        Dwelling::from_hpxml(
+            &dir.join("building.xml"),
+            &dir.join("schedule.csv"),
+            &dir.join("weather.epw"),
+            chrono::DateTime::parse_from_rfc3339("2023-01-01T00:00:00-07:00")
+                .expect("the fixture start time parses"),
+            chrono::Duration::hours(1),
+            chrono::Duration::hours(6),
+            Some(serde_json::json!({
+                "natural_ventilation": {"mode": "forced_open", "open_fraction": 1.0},
+                "ASHP Heater": {"backup_capacity_w": 0.0}
+            })),
+            &project_root().join("python/hares/defaults"),
+        )
+        .expect("the compressor-only fixture dwelling builds")
+    };
+
+    // Baseline 1: uninterrupted closed-window heating step on the identical state.
+    let mut reference = build_compressor_only();
+    let ref_result = reference.step().expect("reference step succeeds");
+    assert!(
+        ref_result.hvac_heating_w > 0.0,
+        "the reference step must call for heating on the first winter hour"
+    );
+    assert_eq!(
+        reference
+            .thermal_solver()
+            .last_prepared_natural_vent_flow_m3_s(),
+        0.0,
+        "the reference step closes windows before ideal sizing"
+    );
+    let ref_indoor_c = ref_result.zone_temperatures_c[0].1;
+
+    // Baseline 2: open-window heating demand (`close_on_hvac = false`) on the
+    // same winter hour, confirming that an un-reconciled open-window ideal
+    // solve would request substantially more heat than the closed solve.
+    let dir = fixture_dir("parity/cz4a_ashp_hpwh");
+    let mut open_ref = Dwelling::from_hpxml(
+        &dir.join("building.xml"),
+        &dir.join("schedule.csv"),
+        &dir.join("weather.epw"),
+        chrono::DateTime::parse_from_rfc3339("2023-01-01T00:00:00-07:00")
+            .expect("the fixture start time parses"),
+        chrono::Duration::hours(1),
+        chrono::Duration::hours(6),
+        Some(serde_json::json!({
+            "natural_ventilation": {
+                "mode": "forced_open",
+                "open_fraction": 1.0,
+                "close_on_hvac": false
+            },
+            "ASHP Heater": {"backup_capacity_w": 0.0}
+        })),
+        &project_root().join("python/hares/defaults"),
+    )
+    .expect("the open-window reference dwelling builds");
+    let open_result = open_ref.step().expect("open-window reference succeeds");
+    assert!(
+        open_result.hvac_heating_w > ref_result.hvac_heating_w + 500.0,
+        "open-window heating ({} W) must exceed closed-window heating ({} W)",
+        open_result.hvac_heating_w,
+        ref_result.hvac_heating_w
+    );
+
+    // Subject: Step 2 sheds load to 0.0 (reopening windows in Step 2c), then
+    // `adjust_for_pv` restores load to 1.0 before thermal delivery.
+    let mut dwelling = build_compressor_only();
+    let name = first_mode_overridable_indoor_hvac(&dwelling);
+    dwelling
+        .add_actor(Box::new(PvTimeIndoorHvacActor {
+            target: DispatchTarget::ByName(name.as_str().into()),
+            decide_signal: Some(ControlSignal::LoadFraction { fraction: 0.0 }),
+            pv_signal: ControlSignal::LoadFraction { fraction: 1.0 },
+            priority: PriorityTier::Grid,
+        }))
+        .expect("the PV-time restoration actor registers");
+
+    let evaluations_before = dwelling.thermal_solver().environment_evaluations();
+    let result = dwelling
+        .step()
+        .expect("the PV-time load-restoration step succeeds");
+    assert_eq!(
+        dwelling.thermal_solver().environment_evaluations() - evaluations_before,
+        1,
+        "PV-time window reconciliation must reuse the step's environment capture"
+    );
+    assert_eq!(
+        dwelling
+            .thermal_solver()
+            .last_prepared_natural_vent_flow_m3_s(),
+        0.0,
+        "the final ideal-capacity solve must run against closed windows"
+    );
+    assert_eq!(
+        dwelling
+            .thermal_solver()
+            .component_gains()
+            .natural_vent_m3_s,
+        0.0,
+        "envelope integration must run against the same closed windows"
+    );
+    // PV-time reconciliation runs after Independent-stage internal gains have
+    // deposited to ports, so its closed-window solve accounts for those gains
+    // and lands right on the closed-window target temperature rather than
+    // carrying the much larger open-window heating request.
+    let indoor_c = result.zone_temperatures_c[0].1;
+    assert!(
+        result.hvac_heating_w > 0.0
+            && (result.hvac_heating_w - ref_result.hvac_heating_w).abs() < 200.0
+            && result.hvac_heating_w < open_result.hvac_heating_w - 500.0,
+        "PV-restored delivery ({} W) must come from the closed solve (ref {} W, open {} W)",
+        result.hvac_heating_w,
+        ref_result.hvac_heating_w,
+        open_result.hvac_heating_w
+    );
+    assert!(
+        (indoor_c - ref_indoor_c).abs() < 0.05,
+        "PV-restored zone temp ({indoor_c} C) must match closed-window target ({ref_indoor_c} C)"
+    );
+    #[cfg(feature = "observe")]
+    {
+        let gains = dwelling.thermal_solver().component_gains();
+        assert!(gains.natural_ventilation_hvac_interlocked);
+        assert!(gains.natural_ventilation_hvac_delivery_call);
+        assert_eq!(gains.natural_ventilation_open_fraction_eff, 0.0);
+    }
+}

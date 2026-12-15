@@ -2696,6 +2696,94 @@ fn resolved_model_reports_gross_wall_side_ratios() {
     }
 }
 
+/// A synthetic TOML dwelling reports `WindowHeightSource::Configured`
+/// (`"configured"`) for windows that set `height_m` explicitly, and
+/// `WindowHeightSource::Default` (`"default"`) for windows that omit it,
+/// rather than mislabeling synthetic heights as overhang-derived.
+#[test]
+fn synthetic_window_height_provenance_distinguishes_configured_from_default() {
+    let toml = r#"
+building_id = 1
+
+[simulation]
+start_time = "2023-07-01T00:00:00Z"
+duration = 3600
+time_res = 3600
+
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 100.0
+zone_volume_m3 = 250.0
+
+[materials]
+wall_r_value_m2_k_w = 2.5
+
+[hvac]
+equipment_name = "IdealHVAC"
+fuel = "electricity"
+heating_capacity_kbtu_h = 30.0
+
+[setpoints]
+heating_c = 20.0
+cooling_c = 25.0
+
+[infiltration]
+ach = 0.3
+
+[[windows]]
+id = "win-configured"
+area_m2 = 3.0
+azimuth_deg = 180.0
+u_factor_w_m2_k = 2.0
+shgc = 0.4
+fraction_operable = 0.67
+attached_to_wall_id = "wall-south"
+height_m = 1.0
+
+[[windows]]
+id = "win-default"
+area_m2 = 3.0
+azimuth_deg = 0.0
+u_factor_w_m2_k = 2.0
+shgc = 0.4
+fraction_operable = 0.67
+attached_to_wall_id = "wall-north"
+
+[weather]
+outdoor_temp_c = 15.0
+"#;
+    let dir = tempfile::tempdir().expect("tempdir creates");
+    let toml_path = dir.path().join("synthetic_windows.toml");
+    std::fs::write(&toml_path, toml).expect("synthetic TOML writes");
+    let dwelling = Dwelling::from_toml_config(&toml_path).expect("synthetic dwelling builds");
+    assert_natural_ventilation_mirrors_solver(&dwelling);
+
+    let nv = dwelling
+        .resolved_model()
+        .natural_ventilation
+        .as_ref()
+        .expect("synthetic dwelling declares operable windows");
+    assert_eq!(nv.openings.len(), 2);
+
+    let south = nv
+        .openings
+        .iter()
+        .find(|o| (o.azimuth_deg - 180.0).abs() < 1e-9)
+        .expect("south configured opening present");
+    assert!((south.height_m - 1.0).abs() < 1e-12);
+    assert_eq!(south.height_source, WindowHeightSource::Configured);
+    assert_eq!(south.height_source.label(), "configured");
+
+    let north = nv
+        .openings
+        .iter()
+        .find(|o| o.azimuth_deg.abs() < 1e-9)
+        .expect("north default opening present");
+    assert!((north.height_m - 1.2192).abs() < 1e-12);
+    assert_eq!(north.height_source, WindowHeightSource::Default);
+    assert_eq!(north.height_source.label(), "default");
+}
+
 // ---------------------------------------------------------------------------
 // HPXML heat pump water heater assembly
 // ---------------------------------------------------------------------------

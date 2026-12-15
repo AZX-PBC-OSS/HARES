@@ -4113,6 +4113,16 @@ impl HeatPumpHeaterCore {
     }
 
     fn refresh_ideal_capacity_staging(&mut self, env: &EnvironmentState) {
+        if matches!(self.ctrl_mode_override, Some(OperatingMode::Off))
+            || self.dr_load_fraction <= 0.0
+        {
+            self.hvac.control_forced_off = true;
+            self.hvac.runtime.last_speed_index = 0;
+            self.hvac.runtime.duty_cycle = 0.0;
+            self.er_was_on = false;
+            self.operating_mode = OperatingMode::Off;
+            return;
+        }
         if self.hvac.control_forced_off || self.ctrl_mode_override.is_some() {
             return;
         }

@@ -30,10 +30,37 @@ use crate::observer::{
 pub(super) struct HvacInterlockSnapshot {
     /// The equipment-vector index of the unit.
     pub(super) idx: usize,
-    /// The pure Step 1c call preview for the unit.
+    /// The pure Step 1c call preview (updated to the latest reconciled call).
     pub(super) direct_call: bool,
-    /// The unit's ideal-capacity target at Step 1c.
+    /// Whether Step 2a's single committing `update_control` returned an active
+    /// operating mode (neither `Off` nor `Standby`).
+    pub(super) committed_mode_active: bool,
+    /// The unit's ideal-capacity target at the last reconciled pass.
     pub(super) ideal_target: Option<(hares_types::ZoneId, f64)>,
+}
+
+/// Where the PV-time actor re-evaluation runs relative to thermal delivery.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PvReevalPhase {
+    /// Legacy pipeline: runs before `leg_thermal_equipment`, so indoor-HVAC
+    /// control changes must reconcile the window interlock and ideal capacities
+    /// before thermal delivery.
+    BeforeThermalDelivery,
+    /// Coordinated pipeline: `coordinated_ordinary_loads` has already stepped
+    /// thermal equipment against the Step 2c window state, so PV-time dispatch
+    /// governs storage/sources this step and cannot retroactively alter thermal
+    /// delivery.
+    AfterThermalDelivery,
+}
+
+/// How an interlock ideal-capacity reconciliation pass records observed
+/// dispatch signals.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InterlockDispatchCapture {
+    /// Inside `leg_dispatch_and_derived`, while `dispatch_capture_buf` is open.
+    PostDispatch,
+    /// After `post_dispatch` has closed (e.g., PV-time actor re-evaluation).
+    Standalone,
 }
 
 /// Whether a post-solver actor request addresses an indoor HVAC unit through
@@ -762,6 +789,7 @@ impl StepPipeline {
                     d.hvac_interlock_snapshot.push(HvacInterlockSnapshot {
                         idx,
                         direct_call,
+                        committed_mode_active: false,
                         ideal_target: d.equipment[idx].ideal_target(),
                     });
                 }
@@ -1128,13 +1156,14 @@ impl StepPipeline {
         // committing control call. The committed indoor-HVAC call and ideal
         // target are compared against the Step 1c snapshot to trigger the
         // conditional reconciliation below.
+        let direct_call_1c = d.hvac_interlock_snapshot.iter().any(|s| s.direct_call);
         let mut direct_call_2a = false;
         let mut any_ideal_target_changed = false;
         for &idx in &d.roster.equipment_execution_order {
             if d.equipment[idx].descriptor().stage == ExecutionStage::Thermal {
                 let mode = d.equipment[idx].update_control(&d.latest_env);
                 if d.roster.is_indoor_hvac.get(idx).copied().unwrap_or(false)
-                    && let Some(snap) = d.hvac_interlock_snapshot.iter().find(|s| s.idx == idx)
+                    && let Some(snap) = d.hvac_interlock_snapshot.iter_mut().find(|s| s.idx == idx)
                 {
                     let mode_active = mode != OperatingMode::Off && mode != OperatingMode::Standby;
                     // An unchanged ordinary call already has the Step 1c
@@ -1142,16 +1171,19 @@ impl StepPipeline {
                     // actor-touched step, where committed suppression can
                     // change the answer.
                     let call_already_confirmed = !actor_touched_indoor_hvac && snap.direct_call;
-                    if mode_active
+                    let unit_direct_call = mode_active
                         && (call_already_confirmed
-                            || d.equipment[idx].preview_hvac_call(&d.latest_env))
-                    {
+                            || d.equipment[idx].preview_hvac_call(&d.latest_env));
+                    if unit_direct_call {
                         direct_call_2a = true;
                     }
                     let target_2a = d.equipment[idx].ideal_target();
                     if snap.ideal_target != target_2a {
                         any_ideal_target_changed = true;
                     }
+                    snap.committed_mode_active = mode_active;
+                    snap.direct_call = unit_direct_call;
+                    snap.ideal_target = target_2a;
                 }
             }
         }
@@ -1163,138 +1195,19 @@ impl StepPipeline {
         // ideal-only closure, re-resolves the window state and ideal solve
         // under the corrected state without a second `update_control`.
         let nv_closes = d.thermal_solver.natural_ventilation_closes_on_hvac();
-        let direct_call_1c = d.hvac_interlock_snapshot.iter().any(|s| s.direct_call);
-        let mut close_windows = d.step_close_windows_for_hvac;
         if nv_closes
             && (direct_call_2a != direct_call_1c
                 || any_ideal_target_changed
                 || actor_touched_indoor_hvac)
         {
-            // The last prepare's window state: the Step 1d/1e decision. The
-            // reconciliation re-prepares only when the final state differs.
-            let mut prepared_close = close_windows;
-            let mut final_close = direct_call_2a;
-            let mut need_redispatch = false;
-            if !final_close && close_windows {
-                // An actor forced the only calling unit off: evaluate the open
-                // solve to see whether an ideal-only unit still delivers.
-                d.thermal_solver.prepare_inputs_with_control(
-                    &d.ports,
-                    &d.latest_env,
-                    AirflowControl {
-                        close_windows_for_hvac: false,
-                        hvac_delivery_call: false,
-                        actual_dehumidifier_active: None,
-                    },
-                )?;
-                prepared_close = false;
-                d.solver_feedback_actor
-                    .collect_ideal_capacities_only(&d.equipment, &mut d.thermal_solver);
-                need_redispatch = true;
-                if d.solver_feedback_actor.any_indoor_hvac_will_deliver(
-                    &d.equipment,
-                    &d.latest_env,
-                    &d.roster.is_indoor_hvac,
-                ) {
-                    final_close = true;
-                }
-            }
-            if !final_close
-                && !close_windows
-                && actor_touched_indoor_hvac
-                && !any_ideal_target_changed
-            {
-                // An actor can enable ideal-only delivery without changing the
-                // target, for example by restoring a nonzero load fraction in
-                // the thermostat's deadband. Re-read the open solve under the
-                // committed control before deciding to leave the windows open.
-                d.solver_feedback_actor
-                    .collect_ideal_capacities_only(&d.equipment, &mut d.thermal_solver);
-                need_redispatch = true;
-                if d.solver_feedback_actor.any_indoor_hvac_will_deliver(
-                    &d.equipment,
-                    &d.latest_env,
-                    &d.roster.is_indoor_hvac,
-                ) {
-                    final_close = true;
-                }
-            }
-            if final_close != prepared_close || any_ideal_target_changed {
-                // The final state or the ideal target changed: size the ideal
-                // solve against the corrected window state.
-                d.thermal_solver.prepare_inputs_with_control(
-                    &d.ports,
-                    &d.latest_env,
-                    AirflowControl {
-                        close_windows_for_hvac: final_close,
-                        hvac_delivery_call: final_close,
-                        actual_dehumidifier_active: None,
-                    },
-                )?;
-                d.solver_feedback_actor
-                    .collect_ideal_capacities_only(&d.equipment, &mut d.thermal_solver);
-                need_redispatch = true;
-                // A target change can create ideal-only delivery while the
-                // committed thermostat remains in its deadband. As in Step
-                // 1e, latch that delivery closed and re-solve once; never
-                // dispatch the positive open-window request unchanged.
-                if !final_close
-                    && any_ideal_target_changed
-                    && d.solver_feedback_actor.any_indoor_hvac_will_deliver(
-                        &d.equipment,
-                        &d.latest_env,
-                        &d.roster.is_indoor_hvac,
-                    )
-                {
-                    final_close = true;
-                    d.thermal_solver.prepare_inputs_with_control(
-                        &d.ports,
-                        &d.latest_env,
-                        AirflowControl {
-                            close_windows_for_hvac: true,
-                            hvac_delivery_call: true,
-                            actual_dehumidifier_active: None,
-                        },
-                    )?;
-                    d.solver_feedback_actor
-                        .collect_ideal_capacities_only(&d.equipment, &mut d.thermal_solver);
-                }
-            }
-            if need_redispatch {
-                // Read the delivery decision before draining the pending
-                // capacities: the final window state and ideal solve decide
-                // whether any indoor unit actually delivers this step.
-                let final_ideal_delivery = d.solver_feedback_actor.any_indoor_hvac_will_deliver(
-                    &d.equipment,
-                    &d.latest_env,
-                    &d.roster.is_indoor_hvac,
-                );
-                d.step_hvac_delivery_call = final_close || final_ideal_delivery;
-                d.actor_dispatch_buf.clear();
-                d.solver_feedback_actor
-                    .decide_ideal_capacities_only(&mut d.actor_dispatch_buf);
-                for req in d.actor_dispatch_buf.drain(..) {
-                    d.control_dispatcher.queue(req);
-                }
-                #[cfg(feature = "observe")]
-                if d.observer_buf.is_some() {
-                    d.dispatch_ideal_reconciliation_pass_observed_into(
-                        &mut self.dispatch_capture_buf.signals,
-                    )?;
-                } else {
-                    d.dispatch_ideal_reconciliation_pass()?;
-                }
-                #[cfg(not(feature = "observe"))]
-                d.dispatch_ideal_reconciliation_pass()?;
-                for &idx in &d.roster.equipment_execution_order {
-                    if d.roster.is_indoor_hvac.get(idx).copied().unwrap_or(false) {
-                        d.equipment[idx].refresh_ideal_capacity_staging(&d.latest_env);
-                    }
-                }
-            }
-            close_windows = final_close;
+            self.reconcile_indoor_hvac_interlock(
+                d,
+                direct_call_2a,
+                any_ideal_target_changed,
+                actor_touched_indoor_hvac,
+                InterlockDispatchCapture::PostDispatch,
+            )?;
         }
-        d.step_close_windows_for_hvac = close_windows;
 
         // The dispatch capture moves into the phase here: every pass this
         // step took (including any Step 2c reconciliation) has appended, so
@@ -1305,6 +1218,148 @@ impl StepPipeline {
         }
 
         Ok(())
+    }
+
+    /// Reconcile operable-window interlock and ideal-capacity sizing after
+    /// actor controls change an indoor HVAC unit (Step 2c or PV-time actor
+    /// re-evaluation), without calling `update_control` a second time.
+    ///
+    /// Returns `true` when ideal capacities were re-dispatched and staging
+    /// refreshed.
+    fn reconcile_indoor_hvac_interlock(
+        &mut self,
+        d: &mut Dwelling,
+        direct_call_now: bool,
+        any_ideal_target_changed: bool,
+        actor_touched_indoor_hvac: bool,
+        capture: InterlockDispatchCapture,
+    ) -> Result<bool> {
+        let close_windows = d.step_close_windows_for_hvac;
+        // The last prepare's window state: the Step 1d/1e (or Step 2c)
+        // decision. The reconciliation re-prepares only when the final state
+        // differs.
+        let mut prepared_close = close_windows;
+        let mut final_close = direct_call_now;
+        let mut need_redispatch = false;
+        if !final_close && close_windows {
+            // An actor forced the only calling unit off: evaluate the open
+            // solve to see whether an ideal-only unit still delivers.
+            d.thermal_solver.prepare_inputs_with_control(
+                &d.ports,
+                &d.latest_env,
+                AirflowControl {
+                    close_windows_for_hvac: false,
+                    hvac_delivery_call: false,
+                    actual_dehumidifier_active: None,
+                },
+            )?;
+            prepared_close = false;
+            d.solver_feedback_actor
+                .collect_ideal_capacities_only(&d.equipment, &mut d.thermal_solver);
+            need_redispatch = true;
+            if d.solver_feedback_actor.any_indoor_hvac_will_deliver(
+                &d.equipment,
+                &d.latest_env,
+                &d.roster.is_indoor_hvac,
+            ) {
+                final_close = true;
+            }
+        }
+        if !final_close && !close_windows && actor_touched_indoor_hvac && !any_ideal_target_changed
+        {
+            // An actor can enable ideal-only delivery without changing the
+            // target, for example by restoring a nonzero load fraction in
+            // the thermostat's deadband. Re-read the open solve under the
+            // committed control before deciding to leave the windows open.
+            d.solver_feedback_actor
+                .collect_ideal_capacities_only(&d.equipment, &mut d.thermal_solver);
+            need_redispatch = true;
+            if d.solver_feedback_actor.any_indoor_hvac_will_deliver(
+                &d.equipment,
+                &d.latest_env,
+                &d.roster.is_indoor_hvac,
+            ) {
+                final_close = true;
+            }
+        }
+        if final_close != prepared_close || any_ideal_target_changed {
+            // The final state or the ideal target changed: size the ideal
+            // solve against the corrected window state.
+            d.thermal_solver.prepare_inputs_with_control(
+                &d.ports,
+                &d.latest_env,
+                AirflowControl {
+                    close_windows_for_hvac: final_close,
+                    hvac_delivery_call: final_close,
+                    actual_dehumidifier_active: None,
+                },
+            )?;
+            d.solver_feedback_actor
+                .collect_ideal_capacities_only(&d.equipment, &mut d.thermal_solver);
+            need_redispatch = true;
+            // A target change can create ideal-only delivery while the
+            // committed thermostat remains in its deadband. As in Step
+            // 1e, latch that delivery closed and re-solve once; never
+            // dispatch the positive open-window request unchanged.
+            if !final_close
+                && any_ideal_target_changed
+                && d.solver_feedback_actor.any_indoor_hvac_will_deliver(
+                    &d.equipment,
+                    &d.latest_env,
+                    &d.roster.is_indoor_hvac,
+                )
+            {
+                final_close = true;
+                d.thermal_solver.prepare_inputs_with_control(
+                    &d.ports,
+                    &d.latest_env,
+                    AirflowControl {
+                        close_windows_for_hvac: true,
+                        hvac_delivery_call: true,
+                        actual_dehumidifier_active: None,
+                    },
+                )?;
+                d.solver_feedback_actor
+                    .collect_ideal_capacities_only(&d.equipment, &mut d.thermal_solver);
+            }
+        }
+        if need_redispatch {
+            // Read the delivery decision before draining the pending
+            // capacities: the final window state and ideal solve decide
+            // whether any indoor unit actually delivers this step.
+            let final_ideal_delivery = d.solver_feedback_actor.any_indoor_hvac_will_deliver(
+                &d.equipment,
+                &d.latest_env,
+                &d.roster.is_indoor_hvac,
+            );
+            d.step_hvac_delivery_call = final_close || final_ideal_delivery;
+            d.actor_dispatch_buf.clear();
+            d.solver_feedback_actor
+                .decide_ideal_capacities_only(&mut d.actor_dispatch_buf);
+            for req in d.actor_dispatch_buf.drain(..) {
+                d.control_dispatcher.queue(req);
+            }
+            #[cfg(feature = "observe")]
+            if capture == InterlockDispatchCapture::PostDispatch && d.observer_buf.is_some() {
+                d.dispatch_ideal_reconciliation_pass_observed_into(
+                    &mut self.dispatch_capture_buf.signals,
+                )?;
+            } else {
+                d.dispatch_ideal_reconciliation_pass()?;
+            }
+            #[cfg(not(feature = "observe"))]
+            {
+                let _ = capture;
+                d.dispatch_ideal_reconciliation_pass()?;
+            }
+            for &idx in &d.roster.equipment_execution_order {
+                if d.roster.is_indoor_hvac.get(idx).copied().unwrap_or(false) {
+                    d.equipment[idx].refresh_ideal_capacity_staging(&d.latest_env);
+                }
+            }
+        }
+        d.step_close_windows_for_hvac = final_close;
+        Ok(need_redispatch)
     }
     /// Steps one equipment with the observer-capture and rollback contract
     /// every pipeline phase shares: the pre-step port capture, the optional
@@ -1569,19 +1624,26 @@ impl StepPipeline {
                 // The actors' pv argument is W (SI), the port's generation
                 // read with no conversion.
                 let pv_w = -d.ports.electrical_totals().generation_power_w;
-                self.reeval_bms_actors(d, pv_w)?;
+                self.reeval_bms_actors(d, pv_w, PvReevalPhase::BeforeThermalDelivery)?;
             }
         }
 
         Ok(())
     }
 
-    /// Re-evaluates every BMS actor on the given same-step PV observation and
-    /// dispatches any queued control. The legacy branch calls it behind the
-    /// `PV_RE_EVAL_MIN_STEP_SECS` gate; the coordinated branch calls it
-    /// unconditionally on the prepared PV total so no step lags on shorter
-    /// timesteps.
-    fn reeval_bms_actors(&mut self, d: &mut Dwelling, pv_w: f64) -> Result<()> {
+    /// Re-evaluates every actor's `adjust_for_pv` hook on the given same-step
+    /// PV observation and dispatches any queued control. The legacy branch
+    /// calls it behind the `PV_RE_EVAL_MIN_STEP_SECS` gate before thermal
+    /// equipment steps, reconciling the window interlock and ideal-capacity
+    /// sizing if any indoor HVAC unit was targeted (without a second
+    /// `update_control`); the coordinated branch calls it unconditionally after
+    /// `coordinated_ordinary_loads` has already stepped thermal equipment.
+    fn reeval_bms_actors(
+        &mut self,
+        d: &mut Dwelling,
+        pv_w: f64,
+        phase: PvReevalPhase,
+    ) -> Result<()> {
         d.actor_dispatch_buf.clear();
         for actor in &mut d.actors {
             let emitted_from = d.actor_dispatch_buf.len();
@@ -1592,10 +1654,47 @@ impl StepPipeline {
             )?;
         }
         if !d.actor_dispatch_buf.is_empty() {
+            let pv_touched_indoor_hvac = phase == PvReevalPhase::BeforeThermalDelivery
+                && d.thermal_solver.natural_ventilation_closes_on_hvac()
+                && d.actor_dispatch_buf
+                    .iter()
+                    .any(|request| request_targets_indoor_hvac(d, request));
             for req in d.actor_dispatch_buf.drain(..) {
                 d.control_dispatcher.queue(req);
             }
             d.dispatch_pass()?;
+            if pv_touched_indoor_hvac {
+                let mut direct_call_pv = false;
+                let mut any_ideal_target_changed = false;
+                for snap in &mut d.hvac_interlock_snapshot {
+                    let idx = snap.idx;
+                    let unit_direct_call = snap.committed_mode_active
+                        && d.equipment[idx].preview_hvac_call(&d.latest_env);
+                    if unit_direct_call {
+                        direct_call_pv = true;
+                    }
+                    let target_pv = d.equipment[idx].ideal_target();
+                    if snap.ideal_target != target_pv {
+                        any_ideal_target_changed = true;
+                    }
+                    snap.direct_call = unit_direct_call;
+                    snap.ideal_target = target_pv;
+                }
+                let redispatched = self.reconcile_indoor_hvac_interlock(
+                    d,
+                    direct_call_pv,
+                    any_ideal_target_changed,
+                    true,
+                    InterlockDispatchCapture::Standalone,
+                )?;
+                if !redispatched {
+                    for &idx in &d.roster.equipment_execution_order {
+                        if d.roster.is_indoor_hvac.get(idx).copied().unwrap_or(false) {
+                            d.equipment[idx].refresh_ideal_capacity_staging(&d.latest_env);
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -1936,7 +2035,8 @@ impl StepPipeline {
         // returning so the public environment remains internally consistent.
         let prior_base_load_w = d.latest_env.electrical.base_load_w;
         d.latest_env.electrical.base_load_w = d.ports.electrical_totals().load_power_w;
-        let reeval_result = self.reeval_bms_actors(d, prepared_pv_w);
+        let reeval_result =
+            self.reeval_bms_actors(d, prepared_pv_w, PvReevalPhase::AfterThermalDelivery);
         d.latest_env.electrical.base_load_w = prior_base_load_w;
         reeval_result?;
         self.coordinated_storage(d)?;

@@ -1352,7 +1352,8 @@ the gross exterior conditioned wall area over the wider orthogonal side's
 area,
 recovering `area_m2 + subsurface_area_m2` so attached windows and doors
 do not distort the ratio. The aperture height is the parsed overhang
-height (`DistanceToBottomOfWindow - DistanceToTopOfWindow`) or the
+height (`DistanceToBottomOfWindow - DistanceToTopOfWindow`), an explicit
+configured window height (`"configured"` in synthetic fixtures), or the
 4.0 ft OS-HPXML default. Standard resolved defaults raise no warning, so
 `hares-fleet` never marks an ordinary home `HomeStatus::Degraded`.
 

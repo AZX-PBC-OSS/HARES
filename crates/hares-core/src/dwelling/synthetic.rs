@@ -670,7 +670,9 @@ pub(crate) fn build_synthetic_building(
     event_probability_schedule_col: Option<usize>,
     ventilation_flow_schedule_col: Option<usize>,
 ) -> Result<Building> {
-    use hares_input::hpxml::{Boundary, BoundaryType, MaterialLayer, Site, Window, Zone, ZoneType};
+    use hares_input::hpxml::{
+        Boundary, BoundaryType, MaterialLayer, Site, Window, WindowHeight, Zone, ZoneType,
+    };
     use hares_physics::units as conv;
 
     // ── Range validation ────────────────────────────────────────────────
@@ -1544,7 +1546,7 @@ pub(crate) fn build_synthetic_building(
             // The fixture's declared aperture height, else the solver's
             // OpenStudio-HPXML 4 ft default; synthetic windows declare no
             // geometric overhang.
-            height_m: wc.height_m,
+            height: wc.height_m.map(WindowHeight::Configured),
             overhang: None,
         })
         .collect();

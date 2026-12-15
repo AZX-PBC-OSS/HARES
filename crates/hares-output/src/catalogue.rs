@@ -456,6 +456,34 @@ impl Catalogue {
         self.defs.is_empty()
     }
 
+    /// Whether `name` is present in the catalogue and emittable under the
+    /// active build features (observe-only columns require the `observe`
+    /// feature).
+    #[must_use]
+    pub fn is_available(&self, name: &str) -> bool {
+        self.tag(name)
+            .is_some_and(|(_, observe_only)| !observe_only || cfg!(feature = "observe"))
+    }
+
+    /// Whether `name` is declared in the catalogue as an observe-only column
+    /// (emittable only when compiled with the `observe` feature).
+    #[must_use]
+    pub fn is_observe_only(&self, name: &str) -> bool {
+        self.tag(name).is_some_and(|(_, observe_only)| observe_only)
+    }
+
+    /// Every variable emittable under the active build features, in schema
+    /// order.
+    #[must_use]
+    pub fn available_variables(&self) -> Vec<&VariableDef> {
+        self.defs
+            .iter()
+            .zip(&self.tags)
+            .filter(|(_, tag)| !tag.observe_only || cfg!(feature = "observe"))
+            .map(|(def, _)| def)
+            .collect()
+    }
+
     /// The variables emitted at `verbosity`, in schema order, honouring the
     /// `observe` feature gate. The diagnostics variables are not a
     /// verbosity tier: they are selected by the diagnostics request alone.

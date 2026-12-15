@@ -2197,3 +2197,107 @@ class TestNaturalVentilationModes:
             f"the blueprint's open windows must add ventilation load against "
             f"the {no_vent} kWh no-vent baseline, got {built_kwh}"
         )
+
+    def test_pickle_preserves_a_blueprint_natural_ventilation_mutation(self):
+        """The settings read back at blueprint build reach the pickle rebuild."""
+        import pickle
+
+        from hares import DwellingBlueprint, SimulationConfig
+
+        blueprint = DwellingBlueprint.from_hpxml(
+            self.HPXML,
+            self.SCHEDULE,
+            self.WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            config=SimulationConfig(
+                start_time="2023-01-01T00:00:00-07:00",
+                duration=3600,
+                time_res=3600,
+            ),
+        )
+        blueprint.set_natural_ventilation(
+            NaturalVentilationConfig(
+                mode="forced_open", open_fraction=1.0, close_on_hvac=False
+            )
+        )
+        dwelling = blueprint.build()
+        dwelling.initialize()
+
+        resumed = pickle.loads(pickle.dumps(dwelling))
+
+        natural_ventilation = resumed.resolved_model()["natural_ventilation"]
+        assert natural_ventilation is not None
+        assert natural_ventilation["mode"] == "forced_open"
+        assert natural_ventilation["open_fraction"] == 1.0
+        assert natural_ventilation["close_on_hvac"] is False
+
+    def test_observe_only_natural_ventilation_report_selection_does_not_panic(self):
+        """Observe-only natural-ventilation columns return a catchable error
+        (or are excluded from patterns) in default builds rather than panicking."""
+        from hares import Destination, Dwelling, ReportSpec, Selection, SimulationConfig
+
+        observe_col = "Natural Ventilation Effective Open Fraction"
+
+        with pytest.raises(Exception, match="observe") as named_exc:
+            Dwelling.from_hpxml(
+                self.HPXML,
+                self.SCHEDULE,
+                self.WEATHER,
+                defaults=str(HARES_DEFAULTS),
+                config=SimulationConfig(
+                    start_time="2023-01-01T00:00:00-07:00",
+                    duration=3600,
+                    time_res=3600,
+                    reports=[
+                        ReportSpec(
+                            "nv_named",
+                            Selection.named([observe_col]),
+                            Destination.memory(),
+                        )
+                    ],
+                ),
+            )
+        assert isinstance(named_exc.value, Exception)
+
+        with pytest.raises(Exception, match="matches no variable"):
+            Dwelling.from_hpxml(
+                self.HPXML,
+                self.SCHEDULE,
+                self.WEATHER,
+                defaults=str(HARES_DEFAULTS),
+                config=SimulationConfig(
+                    start_time="2023-01-01T00:00:00-07:00",
+                    duration=3600,
+                    time_res=3600,
+                    reports=[
+                        ReportSpec(
+                            "nv_pattern",
+                            Selection.pattern("Natural Ventilation Effective*"),
+                            Destination.memory(),
+                        )
+                    ],
+                ),
+            )
+
+        dw = Dwelling.from_hpxml(
+            self.HPXML,
+            self.SCHEDULE,
+            self.WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            config=SimulationConfig(
+                start_time="2023-01-01T00:00:00-07:00",
+                duration=3600,
+                time_res=3600,
+                reports=[
+                    ReportSpec(
+                        "all",
+                        Selection.pattern("*"),
+                        Destination.memory(),
+                    )
+                ],
+            ),
+        )
+        dw.initialize()
+        result = dw.simulate()
+        table = result.reports[0].table()
+        assert observe_col not in table.columns
