@@ -5656,14 +5656,15 @@ impl Dwelling {
         signals: &mut Vec<DispatchedSignal>,
     ) -> Result<()> {
         let mut gate = self.rejection_gate();
-        self.control_dispatcher
+        let dispatched = self
+            .control_dispatcher
             .dispatch_ideal_reconciliation_into_observed_into(
                 &mut self.equipment,
                 &mut self.warnings,
                 &mut gate,
                 signals,
             );
-        self.end_dispatch_pass(gate)
+        self.finish_dispatch_pass(gate, dispatched)
     }
 
     /// Ends one dispatch pass: the pass's count lands on the run total,
@@ -5698,12 +5699,12 @@ impl Dwelling {
     /// that already won priority are inputs to these replacements.
     fn dispatch_ideal_reconciliation_pass(&mut self) -> Result<()> {
         let mut gate = self.rejection_gate();
-        self.control_dispatcher.dispatch_ideal_reconciliation_into(
+        let dispatched = self.control_dispatcher.dispatch_ideal_reconciliation_into(
             &mut self.equipment,
             &mut self.warnings,
             &mut gate,
         );
-        self.end_dispatch_pass(gate)
+        self.finish_dispatch_pass(gate, dispatched)
     }
 
     /// One observed dispatch pass under the run's health policy: the

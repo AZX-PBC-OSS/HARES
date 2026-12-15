@@ -200,14 +200,14 @@ impl ControlDispatcher {
         equipment: &mut [Box<dyn Equipment>],
         warnings: &mut WarningLog,
         rejected_control_signals: &mut RejectionGate,
-    ) {
+    ) -> Result<(), HaresError> {
         self.drain_tiers_with_priority(
             equipment,
             warnings,
             rejected_control_signals,
             false,
             |_, _, _, _| {},
-        );
+        )
     }
 
     #[cfg(feature = "observe")]
@@ -326,7 +326,7 @@ impl ControlDispatcher {
         warnings: &mut WarningLog,
         rejected_control_signals: &mut RejectionGate,
         signals: &mut Vec<DispatchedSignal>,
-    ) {
+    ) -> Result<(), HaresError> {
         self.drain_tiers_with_priority(
             equipment,
             warnings,
@@ -341,7 +341,7 @@ impl ControlDispatcher {
                     delivered: delivered && !skipped,
                 });
             },
-        );
+        )
     }
 
     pub(super) fn drain_tiers(
@@ -350,14 +350,14 @@ impl ControlDispatcher {
         warnings: &mut WarningLog,
         rejected_control_signals: &mut RejectionGate,
         on_signal: impl FnMut(&DispatchRequest, bool, bool, bool),
-    ) {
+    ) -> Result<(), HaresError> {
         self.drain_tiers_with_priority(
             equipment,
             warnings,
             rejected_control_signals,
             true,
             on_signal,
-        );
+        )
     }
 
     fn drain_tiers_with_priority(

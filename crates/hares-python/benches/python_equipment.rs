@@ -160,6 +160,7 @@ fn build_dwelling(
         None,
         None,
         None,
+        None,
     )?;
     dwelling.initialize()?;
     if let Some(class) = equipment_class {
