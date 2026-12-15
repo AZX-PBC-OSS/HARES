@@ -144,6 +144,36 @@ fn observe_into_allocates_nothing_after_the_first_step() {
     assert_eq!(after, before, "96 observe_into calls must allocate nothing");
 }
 
+/// The plan's unit metadata for `reactive_power_var` is the base SI `var`
+/// and the value it reads matches `DwellingTelemetry.reactive_power_var`
+/// on bits: the Arrow metadata labels the same quantity the plan reports.
+#[test]
+fn observation_plan_labels_reactive_power_as_si_var() {
+    let mut dwelling = Dwelling::from_config(base_xml_config()).expect("base.xml must load");
+    dwelling.step().expect("step");
+    let fields = vec!["reactive_power_var".to_string()];
+    let plan = dwelling
+        .observation_plan(&fields)
+        .expect("reactive_power_var resolves");
+    assert_eq!(
+        plan.field_units(),
+        vec![hares_types::Unit::VoltAmpereReactive],
+        "the reactive field's unit is the base SI var"
+    );
+    assert_eq!(plan.field_units()[0].symbol(), "var");
+
+    let mut out = vec![0.0_f64; fields.len()];
+    dwelling
+        .observe_into(&plan, &mut out)
+        .expect("the observation read succeeds");
+    let telemetry = dwelling.telemetry().expect("telemetry builds");
+    assert_eq!(
+        out[0].to_bits(),
+        telemetry.reactive_power_var.to_bits(),
+        "the planned value equals the telemetry's reactive power on bits"
+    );
+}
+
 /// The plan's values equal `to_observation_vec`'s on bits: the
 /// dwelling-direct executor against the telemetry-snapshot executor,
 /// before the first step (all NaN) and after one.

@@ -356,14 +356,23 @@ evicts the oldest snapshot when at capacity. It exposes `last()`, `snapshots()`,
 
 ## Diagnostic CSV Output
 
-Enabled by a `SimulationConfig.reports` entry whose selection is a
-verbosity of at least 4 and whose destination is a file (the writer rides
-that report's path). Writes one row per
-timestep via `hares-core/src/diagnostics.rs`.
+Enabled by the run's diagnostics request (`SimulationConfig.diagnostics`,
+the `diagnostics` keyword in Python). The catalogue always declares the
+diagnostics block; the request appends it to the report schema and enables
+the per-step capture. Without the request, a run emits no diagnostics
+columns and performs no per-step diagnostics capture. The columns are
+written through the report's own destination, so a file report
+(`Destination::Csv`) writes the CSV and a `Destination::Memory` report
+keeps the frame readable through `flushed_batches`.
 
 ### Columns
 
 Per-timestep: `step`, `timestamp_s`, `outdoor_temp_c`, `electrical_net_w`, `electrical_net_var`
+
+The electrical pair is SI: `electrical_net_w` is watts and
+`electrical_net_var` is the base SI `var` (identity, never scaled to
+`kVAR`). The `kVAR` reporting columns (the total and the per-equipment
+reactive power columns) stay in `kVAR`.
 
 Per-zone (repeated for each zone): `zoneN_temp_c`, `zoneN_thermal_gain_w`,
 `zoneN_latent_gain_w`
@@ -392,7 +401,7 @@ Extended fields (populated when available):
 
 ### Thermal Runaway
 
-1. Enable diagnostic CSV (a verbosity-4 report with a csv destination)
+1. Enable the diagnostics request (`SimulationConfig.diagnostics = true`) with a report whose destination writes the frame
 2. Plot `zone1_temp_c` vs `outdoor_temp_c` — look for divergence
 3. Enable observer, drain snapshots around the divergence timestep
 4. Inspect `SolverCapture.envelope_gains` — which component is unbounded?
@@ -422,7 +431,7 @@ When per-equipment or total reactive power doesn't match expectations:
 3. **Check reactive_balance residual**: if `reactive_balance` is failing in debug builds, the invariant error reports `q_solver`, `q_ports`, residual, and tolerance. A non-zero residual with balanced active power typically means one equipment is pushing reactive power but not declaring `REACTIVE` capability, or a sign inversion between port and CoreOutput.
 4. **Verify ZIP/PF config resolution**: for each equipment, trace the config chain: `EquipmentConfig.zip` sidecar → `zip_defaults_for_class(&ochre_class)` → `constant_power()`. If `ochre_class` is a variant not in the class table (e.g. a misspelled HPXML class name), the fallback is `constant_power()` with pf=0 sentinel → Q=0 silently.
 5. **Check PF value**: the `Power Factor (-)` column (verbosity ≥5) is derived as `|P| / sqrt(P² + Q²)` — if it's 1.0 but Q is non-zero, the column derivation or sign handling may be wrong.
-6. **Inspect diagnostic CSV** (verbosity ≥4): `electrical_net_var` (total reactive from solver) and per-equipment `reactive_var` fields show the reactive power flow at each timestep.
+6. **Inspect the diagnostics frame** (a run with `SimulationConfig.diagnostics = true`): `electrical_net_var` is the solver's total reactive power in SI `var`, while `Total Reactive Power (kVAR)` and the per-equipment `Reactive Power (kVAR)` columns stay in `kVAR`.
 
 ### Humidity Drift
 
@@ -493,7 +502,7 @@ For per-equipment columns in recorder output (`Dwelling::record_step`):
 | `hares-core/src/invariants.rs` | InvariantChecker — conservation law checks (incl. `check_reactive`) |
 | `hares-core/src/observer.rs` | Observer types and ObserverBuffer |
 | `hares-core/src/observer_capture.rs` | Capture functions and port diffing (per-equipment reactive delta) |
-| `hares-core/src/diagnostics.rs` | Diagnostic CSV output (incl. `electrical_net_var`, per-equipment `reactive_var`) |
+| `hares-core/src/diagnostics.rs` | Post-hoc diagnostics accumulator (the diagnostics request's checks) |
 | `hares-core/src/dwelling/mod.rs` | Integration: the step entry, `check_step_invariants`, the equipment contract check and the rollback and success recorders |
 | `hares-core/src/dwelling/step_pipeline.rs` | The nine step legs: the observation capture sites and the per-equipment `validate_port_core_electrical_consistency` calls |
 | `hares-envelope/src/thermal_solver/config.rs` | EnvelopeComponentGains |

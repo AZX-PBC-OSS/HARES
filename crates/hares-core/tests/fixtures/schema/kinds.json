@@ -973,7 +973,7 @@
 {"aggregation":"mean","kind":"power","name":"zone3_thermal_gain_w","nullable":true,"sampling":"interval_mean","unit":"W"},
 {"aggregation":"mean","kind":"power","name":"zone3_latent_gain_w","nullable":true,"sampling":"interval_mean","unit":"W"},
 {"aggregation":"mean","kind":"power","name":"electrical_net_w","nullable":true,"sampling":"interval_mean","unit":"W"},
-{"aggregation":"mean","kind":"power","name":"electrical_net_var","nullable":true,"sampling":"interval_mean","unit":"kVAR"},
+{"aggregation":"mean","kind":"power","name":"electrical_net_var","nullable":true,"sampling":"interval_mean","unit":"var"},
 {"aggregation":"mean","kind":"power","name":"port_radiant_w","nullable":true,"sampling":"interval_mean","unit":"W"},
 {"aggregation":"mean","kind":"power","name":"port_shortwave_w","nullable":true,"sampling":"interval_mean","unit":"W"},
 {"aggregation":"mean","kind":"power","name":"port_convective_w","nullable":true,"sampling":"interval_mean","unit":"W"},

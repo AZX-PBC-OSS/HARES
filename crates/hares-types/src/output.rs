@@ -32,8 +32,11 @@ pub enum Unit {
     KilowattHour,
     /// Volt-amperes (an apparent power, dimensionally W).
     VoltAmpere,
-    /// Kilovolt-amperes reactive.
+    /// Volt-amperes reactive (base SI `var`, dimensionally W).
     VoltAmpereReactive,
+    /// Kilovolt-amperes reactive (the OCHRE reporting spelling of the same
+    /// watt dimension).
+    KilovoltAmpereReactive,
     /// Therms per hour (gas power; the OCHRE-style column name is historical).
     ThermPerHour,
     /// Watts per square metre.
@@ -111,6 +114,7 @@ impl Unit {
         Self::KilowattHour,
         Self::VoltAmpere,
         Self::VoltAmpereReactive,
+        Self::KilovoltAmpereReactive,
         Self::ThermPerHour,
         Self::WattPerSquareMeter,
         Self::Second,
@@ -165,7 +169,8 @@ impl Unit {
             Self::Kilowatt => "kW",
             Self::KilowattHour => "kWh",
             Self::VoltAmpere => "VA",
-            Self::VoltAmpereReactive => "kVAR",
+            Self::VoltAmpereReactive => "var",
+            Self::KilovoltAmpereReactive => "kVAR",
             Self::ThermPerHour => "therms/hour",
             Self::WattPerSquareMeter => "W/m2",
             Self::Second => "s",
@@ -200,34 +205,45 @@ impl Unit {
         }
     }
 
-    /// Whether the unit measures power (`kW`, `W`, `kVAR`, `therms/hour`);
-    /// every such variable is declared [`VariableKind::Power`].
+    /// Whether the unit measures power (`kW`, `W`, `VA`, `var`, `kVAR`,
+    /// `therms/hour`); every such variable is declared
+    /// [`VariableKind::Power`].
     #[must_use]
-    pub fn is_power(self) -> bool {
+    pub const fn is_power(self) -> bool {
         matches!(
             self,
-            Self::Kilowatt | Self::Watt | Self::VoltAmpereReactive | Self::ThermPerHour
+            Self::Kilowatt
+                | Self::Watt
+                | Self::VoltAmpere
+                | Self::VoltAmpereReactive
+                | Self::KilovoltAmpereReactive
+                | Self::ThermPerHour
         )
     }
 
-    /// Whether the unit measures energy (`kWh`); a variable in an energy
-    /// unit is [`VariableKind::Energy`] only when it is the energy of the
-    /// step.
+    /// Whether the unit measures energy (`kWh`, `J`); a variable in an
+    /// energy unit is [`VariableKind::Energy`] only when it is the energy
+    /// of the step.
     #[must_use]
-    pub fn is_energy(self) -> bool {
-        matches!(self, Self::KilowattHour)
+    pub const fn is_energy(self) -> bool {
+        matches!(self, Self::KilowattHour | Self::Joule)
     }
 
     /// Converts an SI value of this unit's dimension to this reporting
     /// unit: the one reporting conversion the row plan applies when it
-    /// fills a report row. Every run-state value is SI from B-14's
-    /// run-state commit on, so a `kW` column reads `net_electric_power_w`
-    /// converted here, a `therms/hour` column the W gas power converted
-    /// here, and every SI or dimensionless unit is the identity.
+    /// fills a report row. Every run-state value is SI, so a `kW` column
+    /// reads `net_electric_power_w` converted here, a `kVAR` column the SI
+    /// var converted here, a `therms/hour` column the W gas power
+    /// converted here, and every other unit (the base SI `var` included)
+    /// is the identity.
     ///
-    /// A rate in therms per hour is `therm` over `uom`'s `hour`; the
-    /// `kVAR` spelling is the kilo prefix over the volt-ampere-reactive's
-    /// watt dimension.
+    /// Exactly four reporting variants scale from SI: `Kilowatt`
+    /// (`/ 1000`), `KilovoltAmpereReactive` (`/ 1000`, the kilo prefix over
+    /// the volt-ampere-reactive's watt dimension), `KilowattHour`
+    /// (J to kWh) and `ThermPerHour` (`therm` over `uom`'s `hour`). Every
+    /// other variant, including the legacy pre-converted non-SI units
+    /// (`Kilopascal`, `Minute`, `LitrePerDay`, `KilowattHourPerMile`,
+    /// `AmpereHour`, `Percent`, `Degree`), is the identity.
     #[must_use]
     pub fn from_si(self, value: f64) -> f64 {
         use crate::si_units::energy::therm;
@@ -235,7 +251,7 @@ impl Unit {
         use uom::si::f64::{Energy, Power, Time};
         use uom::si::power::{kilowatt, watt};
         match self {
-            Self::Kilowatt | Self::VoltAmpereReactive => {
+            Self::Kilowatt | Self::KilovoltAmpereReactive => {
                 Power::new::<watt>(value).get::<kilowatt>()
             }
             Self::KilowattHour => Energy::new::<joule>(value).get::<kilowatt_hour>(),
@@ -257,7 +273,7 @@ impl Unit {
         use uom::si::f64::{Energy, Power, Time};
         use uom::si::power::{kilowatt, watt};
         match self {
-            Self::Kilowatt | Self::VoltAmpereReactive => {
+            Self::Kilowatt | Self::KilovoltAmpereReactive => {
                 Power::new::<kilowatt>(value).get::<watt>()
             }
             Self::KilowattHour => Energy::new::<kilowatt_hour>(value).get::<joule>(),
@@ -377,7 +393,8 @@ impl PartialEq<&str> for EnumLabels {
 pub enum VariableKind {
     /// The energy of the step (a flow), never a stored amount.
     Energy,
-    /// A power: every variable in `kW`, `W`, `kVAR` or `therms/hour`.
+    /// A power: every variable in `kW`, `W`, `VA`, `var`, `kVAR` or
+    /// `therms/hour`.
     Power,
     /// A temperature.
     Temperature,
@@ -549,13 +566,7 @@ impl TelemetryField {
     /// `IntervalMean`.
     #[must_use]
     pub const fn power(name: &'static str, unit: Unit, description: &'static str) -> Self {
-        assert!(
-            matches!(
-                unit,
-                Unit::Kilowatt | Unit::Watt | Unit::VoltAmpereReactive | Unit::ThermPerHour
-            ),
-            "a power declaration needs a power unit"
-        );
+        assert!(unit.is_power(), "a power declaration needs a power unit");
         Self {
             name: Cow::Borrowed(name),
             unit,
@@ -570,6 +581,12 @@ impl TelemetryField {
     /// A power channel (`kVAR`): `Power`, `Mean`, `IntervalMean`.
     #[must_use]
     pub const fn power_kvar(name: &'static str, description: &'static str) -> Self {
+        Self::power(name, Unit::KilovoltAmpereReactive, description)
+    }
+
+    /// A power channel (`var`): `Power`, `Mean`, `IntervalMean`.
+    #[must_use]
+    pub const fn power_var(name: &'static str, description: &'static str) -> Self {
         Self::power(name, Unit::VoltAmpereReactive, description)
     }
 
@@ -1008,7 +1025,9 @@ mod tests {
         assert_eq!(Unit::Watt.symbol(), "W");
         assert_eq!(Unit::Kilowatt.symbol(), "kW");
         assert_eq!(Unit::KilowattHour.symbol(), "kWh");
-        assert_eq!(Unit::VoltAmpereReactive.symbol(), "kVAR");
+        assert_eq!(Unit::VoltAmpere.symbol(), "VA");
+        assert_eq!(Unit::VoltAmpereReactive.symbol(), "var");
+        assert_eq!(Unit::KilovoltAmpereReactive.symbol(), "kVAR");
         assert_eq!(Unit::ThermPerHour.symbol(), "therms/hour");
         assert_eq!(Unit::WattPerSquareMeter.symbol(), "W/m2");
         assert_eq!(Unit::Second.symbol(), "s");
@@ -1040,6 +1059,67 @@ mod tests {
         assert_eq!(Unit::from_symbol(""), Some(Unit::None));
     }
 
+    /// The reactive spellings are exact and injective: the base SI `var`
+    /// and the reporting `kVAR` are distinct variants, and no case-folded
+    /// spelling resolves.
+    #[test]
+    fn from_symbol_resolves_the_reactive_spellings_exactly() {
+        assert_eq!(Unit::from_symbol("VA"), Some(Unit::VoltAmpere));
+        assert_eq!(Unit::from_symbol("var"), Some(Unit::VoltAmpereReactive));
+        assert_eq!(
+            Unit::from_symbol("kVAR"),
+            Some(Unit::KilovoltAmpereReactive)
+        );
+        assert_eq!(Unit::from_symbol("VAR"), None);
+        assert_eq!(Unit::from_symbol("kvar"), None);
+    }
+
+    /// The base SI `var` is identity; the reporting `kVAR` is the kilo
+    /// prefix over the same watt dimension, across positive, zero and
+    /// negative values.
+    #[test]
+    fn reactive_units_scale_between_si_var_and_reporting_kvar() {
+        assert!(Unit::VoltAmpereReactive.is_power());
+        assert!(Unit::KilovoltAmpereReactive.is_power());
+        assert!(!Unit::VoltAmpereReactive.is_energy());
+        for value in [3841.8, 0.0, -2500.0, 0.1953] {
+            assert_eq!(Unit::VoltAmpereReactive.from_si(value), value);
+            assert_eq!(Unit::VoltAmpereReactive.to_si(value), value);
+            assert_eq!(Unit::KilovoltAmpereReactive.from_si(value), value / 1000.0);
+            assert_eq!(Unit::KilovoltAmpereReactive.to_si(value), value * 1000.0);
+        }
+    }
+
+    /// The taxonomy covers every power and energy spelling, and no other
+    /// variant is misclassified.
+    #[test]
+    fn power_and_energy_predicates_classify_every_unit() {
+        for &unit in Unit::ALL {
+            let expected_power = matches!(
+                unit,
+                Unit::Kilowatt
+                    | Unit::Watt
+                    | Unit::VoltAmpere
+                    | Unit::VoltAmpereReactive
+                    | Unit::KilovoltAmpereReactive
+                    | Unit::ThermPerHour
+            );
+            let expected_energy = matches!(unit, Unit::KilowattHour | Unit::Joule);
+            assert_eq!(
+                unit.is_power(),
+                expected_power,
+                "{} power classification",
+                unit.symbol()
+            );
+            assert_eq!(
+                unit.is_energy(),
+                expected_energy,
+                "{} energy classification",
+                unit.symbol()
+            );
+        }
+    }
+
     #[test]
     fn hertz_is_an_identity_si_unit() {
         assert!(Unit::ALL.contains(&Unit::Hertz));
@@ -1060,6 +1140,10 @@ mod tests {
         assert_eq!(p.aggregation, Aggregation::Mean);
         assert_eq!(p.sampling, Sampling::IntervalMean);
         assert!(p.nullable);
+
+        let apparent = TelemetryField::power("apparent_power_va", Unit::VoltAmpere, "power");
+        assert_eq!(apparent.unit, Unit::VoltAmpere);
+        assert_eq!(apparent.kind, VariableKind::Power);
 
         let t = TelemetryField::temp_c("tank_temp_c", "temp");
         assert_eq!(t.kind, VariableKind::Temperature);
@@ -1112,6 +1196,16 @@ mod tests {
                 across_homes: AcrossHomes::Mean
             }
         );
+
+        let var = TelemetryField::power_var("reactive_power_var", "var");
+        assert_eq!(var.unit, Unit::VoltAmpereReactive);
+        assert_eq!(var.kind, VariableKind::Power);
+        assert_eq!(var.aggregation, Aggregation::Mean);
+        assert_eq!(var.sampling, Sampling::IntervalMean);
+
+        let kvar = TelemetryField::power_kvar("reactive_power_kvar", "kvar");
+        assert_eq!(kvar.unit, Unit::KilovoltAmpereReactive);
+        assert_eq!(kvar.kind, VariableKind::Power);
     }
 
     #[test]
@@ -1131,9 +1225,14 @@ mod tests {
 
     #[test]
     fn telemetry_field_serialises_compactly() {
-        let field = TelemetryField::power_kw("electric_w", "power");
-        let json = serde_json::to_string(&field).expect("serialise");
-        let decoded: TelemetryField = serde_json::from_str(&json).expect("decode");
-        assert_eq!(decoded, field);
+        for field in [
+            TelemetryField::power_kw("electric_w", "power"),
+            TelemetryField::power_var("reactive_power_var", "var"),
+            TelemetryField::power_kvar("reactive_power_kvar", "kvar"),
+        ] {
+            let json = serde_json::to_string(&field).expect("serialise");
+            let decoded: TelemetryField = serde_json::from_str(&json).expect("decode");
+            assert_eq!(decoded, field);
+        }
     }
 }

@@ -611,13 +611,17 @@ fn every_quantity_declares_across_homes_and_power_units_are_power() {
                 def.unit.symbol()
             );
         }
-        // No variable in an energy unit other than the energy of the step
-        // is declared Energy.
-        if def.unit.is_energy() && matches!(def.kind, VariableKind::Energy) {
+        // Every Energy column is in an energy unit and sums; the step's
+        // energy is kWh or (for the switchover unserved energy) J.
+        if matches!(def.kind, VariableKind::Energy) {
             assert!(
-                name.ends_with("Energy (kWh)"),
-                "'{name}' is in an energy unit but is not the energy of the step; it must be a \
-                 Quantity (a stock, a constant or a running total), never Energy"
+                def.unit.is_energy(),
+                "'{name}' is declared Energy but is in unit {}; Energy needs an energy unit",
+                def.unit.symbol()
+            );
+            assert!(
+                name.ends_with("Energy (kWh)") || name.ends_with("Energy (J)"),
+                "'{name}' is declared Energy but is not an energy column (kWh or J)"
             );
             assert_eq!(
                 def.aggregation,

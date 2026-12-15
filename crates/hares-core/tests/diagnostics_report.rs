@@ -314,3 +314,95 @@ fn without_the_request_frames_equal_the_requested_frames_minus_diagnostics() {
         .collect();
     assert_eq!(without_rows, with_rows, "the shared columns must not move");
 }
+
+/// One Float64 column of a record batch, by name.
+fn float_column<'a>(
+    batch: &'a arrow::record_batch::RecordBatch,
+    name: &str,
+) -> &'a arrow::array::Float64Array {
+    batch
+        .column_by_name(name)
+        .unwrap_or_else(|| panic!("column '{name}' missing"))
+        .as_any()
+        .downcast_ref::<arrow::array::Float64Array>()
+        .expect("value columns are Float64")
+}
+
+/// A stepped diagnostics run (`output_chunk_size = 1`) labels each reactive
+/// surface with its own unit and agrees across surfaces: the SI `var`
+/// diagnostics column, the `kVAR` reporting column and
+/// `DwellingTelemetry.reactive_power_var`.
+#[test]
+fn diagnostics_arrow_units_and_reactive_parity_across_surfaces() {
+    let mut sim = cz4a_sim_config();
+    sim.diagnostics = true;
+    sim.output_chunk_size = 1;
+    sim.reports = vec![ReportSpec {
+        name: "frame".to_string(),
+        selection: Selection::Verbosity(0),
+        frequency: hares_input::Frequency::default(),
+        destination: Destination::Memory,
+    }];
+    let mut dwelling = Dwelling::from_config(cz4a_config(sim)).expect("fixture dwelling builds");
+    dwelling.simulate().expect("run succeeds");
+
+    let batches = dwelling.flushed_batches();
+    assert!(
+        !batches.is_empty(),
+        "the stepped run flushes one batch per step"
+    );
+
+    // The Arrow field metadata names each surface's own unit.
+    let schema = batches[0].schema();
+    let unit = |name: &str| -> String {
+        schema
+            .field_with_name(name)
+            .unwrap_or_else(|_| panic!("column '{name}' missing"))
+            .metadata()
+            .get("unit")
+            .unwrap_or_else(|| panic!("column '{name}' carries no unit metadata"))
+            .clone()
+    };
+    assert_eq!(unit("electrical_net_var"), "var");
+    assert_eq!(unit("electrical_net_w"), "W");
+    assert_eq!(unit("Total Reactive Power (kVAR)"), "kVAR");
+
+    // Row for row, the kVAR reporting column and the SI var diagnostics
+    // column describe the same reactive power.
+    let mut saw_nonzero = false;
+    for batch in batches {
+        let net_var = float_column(batch, "electrical_net_var");
+        let kvar = float_column(batch, "Total Reactive Power (kVAR)");
+        for row in 0..batch.num_rows() {
+            let si = net_var.value(row);
+            let reporting = kvar.value(row);
+            if si != 0.0 {
+                saw_nonzero = true;
+            }
+            let back = hares_types::Unit::KilovoltAmpereReactive.to_si(reporting);
+            let tol = 1e-6_f64.max(1e-6 * si.abs().max(back.abs()));
+            assert!(
+                (si - back).abs() <= tol,
+                "row {row}: electrical_net_var {si} and the kVAR column's {back} disagree"
+            );
+        }
+    }
+    assert!(
+        saw_nonzero,
+        "the fixture's hour carries nonzero reactive power"
+    );
+
+    // The last reporting row is the live telemetry's SI var converted once
+    // through the kVAR unit.
+    let last = batches.last().expect("a batch");
+    let last_row = last.num_rows() - 1;
+    let kvar_last = float_column(last, "Total Reactive Power (kVAR)").value(last_row);
+    let telemetry = dwelling.telemetry().expect("telemetry builds");
+    assert_eq!(
+        kvar_last.to_bits(),
+        hares_types::Unit::KilovoltAmpereReactive
+            .from_si(telemetry.reactive_power_var)
+            .to_bits(),
+        "the last kVAR row is the telemetry's SI var converted once"
+    );
+}

@@ -4917,9 +4917,9 @@ impl Dwelling {
         Ok(match &source.kind {
             ObservationKind::OutdoorTemp => self.latest_env.weather.outdoor_temp_c,
             ObservationKind::OutdoorHumidityRatio => self.latest_env.weather.outdoor_humidity_ratio,
-            ObservationKind::TotalPowerKw => self.electrical_solver.net_active_w(),
-            ObservationKind::ReactivePowerKvar => self.electrical_solver.net_reactive_var(),
-            ObservationKind::GridInterchangeKw => {
+            ObservationKind::TotalPowerW => self.electrical_solver.net_active_w(),
+            ObservationKind::ReactivePowerVar => self.electrical_solver.net_reactive_var(),
+            ObservationKind::GridInterchangeW => {
                 if self.latest_env.grid.grid_outage() {
                     0.0
                 } else {

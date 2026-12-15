@@ -13,6 +13,26 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Changed: reactive power now distinguishes the base SI `var` from the
+  OCHRE reporting `kVAR`. `Unit::VoltAmpereReactive` is the SI `var`
+  (identity conversion) and the new `Unit::KilovoltAmpereReactive` is
+  `kVAR` (`/ 1000` and `* 1000`), so the diagnostics column
+  `electrical_net_var` emits SI `var` instead of a `kVAR` value 1000
+  times smaller, and the calibration Arrow metadata
+  `hares:units["reactive_power_var"]` reads `var`. Every
+  OCHRE/calibration `kVAR` reporting column keeps its `kVAR` unit and
+  numeric values. The equipment telemetry key `reactive_power_kvar`
+  keeps its legacy name and SI `var` numeric values.
+  `Catalogue.to_json()`/`from_json()` now carry the
+  `KilovoltAmpereReactive` variant name in place of the old
+  `VoltAmpereReactive` spelling for the `kVAR` columns; the pre-1.0
+  surface has no persisted catalogue files, so no migration is needed.
+
+- Added: `Unit::KilovoltAmpereReactive` (`kVAR`), `Unit::from_symbol`
+  accepts `"var"` and `"kVAR"` (and still rejects `"VAR"` and
+  `"kvar"`), `TelemetryField::power_var` for custom equipment, and the
+  Python `OutputVariable(unit="var")` declaration for actors.
+
 - Added: standalone dehumidifiers convert an HPXML
   `IntegratedEnergyFactor` (IEF) rating to the AHAM 80 F energy factor and
   rated capacity. A new `dehumidifier_type` config field (`portable` or

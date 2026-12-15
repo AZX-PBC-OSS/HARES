@@ -684,6 +684,23 @@ mod tests {
         assert_eq!(plan.local_timestamp(), 1_700_000_060);
     }
 
+    /// `RowWriter` converts an SI value once through the slot's declared
+    /// unit: the base SI `var` slot keeps `3841.8`, the `kVAR` slot scales
+    /// it to `3.8418`.
+    #[test]
+    fn row_writer_scales_si_var_through_the_slot_unit() {
+        let mut plan = RowPlan::from_resolved_projections(
+            2,
+            vec![Unit::VoltAmpereReactive, Unit::KilovoltAmpereReactive],
+            vec![vec![0, 1]],
+        );
+        plan.begin_row(0);
+        plan.writer().write(0, 3841.8);
+        plan.writer().write(1, 3841.8);
+        assert_eq!(plan.row()[0], 3841.8, "the var slot keeps the SI value");
+        assert_eq!(plan.row()[1], 3.8418, "the kVAR slot scales the SI value");
+    }
+
     #[test]
     fn edit_distance_orders_suggestions() {
         assert_eq!(edit_distance("kw", "kW"), 1);
