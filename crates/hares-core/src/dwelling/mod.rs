@@ -5559,6 +5559,14 @@ impl Dwelling {
         &self.health
     }
 
+    /// Whether an earlier failure has permanently ended this run. The
+    /// Python batch bridge reads this after a detached operation to tell a
+    /// latched exception apart from a nonterminal control-dispatch failure.
+    #[must_use]
+    pub fn has_terminal_error(&self) -> bool {
+        self.terminal_error.is_some()
+    }
+
     /// The per-equipment enforcement block's switch, the validation bench's
     /// measurement instrument: `false` skips, for this dwelling's steps,
     /// the pre-step rollback capture and the per-equipment validations

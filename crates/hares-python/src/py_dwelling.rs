@@ -734,17 +734,80 @@ fn init_equipment_with_service(
 /// dwelling's state.
 const FATAL_DWELLING_PREFIX: &str = "[FATAL_DWELLING] ";
 
-/// A step failure crossing the GIL-free batch boundary: the message and
+/// The source of a step failure crossing the GIL-free batch boundary. An
+/// engine failure keeps its whole [`HaresError`] so the GIL-holding batch
+/// assembly maps it to the same Python exception the single-dwelling path
+/// raises; a failure that is already only a message (a panic, a poisoned
+/// acquire, a test injection) carries that message.
+#[derive(Debug, Clone)]
+pub(crate) enum StepFailureKind {
+    Engine(Box<HaresError>),
+    Message(String),
+}
+
+/// A step failure crossing the GIL-free batch boundary: its source and
 /// whether the dwelling is permanently failed. `fatal` is carried as
 /// data, set only by the paths that know the dwelling's state (the
 /// poisoned flag, a poisoned lock, a panic that poisoned the lock), so
 /// the receiving thread classifies the failure without reading message
 /// content: a transient error's message is the error's own text, never
 /// a classification.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct StepFailure {
-    pub(crate) msg: String,
+    pub(crate) kind: StepFailureKind,
     pub(crate) fatal: bool,
+    /// The engine has latched a terminal error, so its recorded Python
+    /// exception must survive this row and re-raise on later calls.
+    pub(crate) terminal: bool,
+    /// This control failure was scoped after an earlier terminal failure.
+    /// Its own owned exception travels with the row while the earlier one
+    /// remains latched on the dwelling. `None` maps the engine error itself.
+    pub(crate) terminal_preexisting: bool,
+    pub(crate) recorded_exception: Option<PyErr>,
+}
+
+impl StepFailure {
+    /// An engine failure: the message is the error's own text, and the
+    /// GIL-holding batch assembly maps the error to the Python exception
+    /// the single-dwelling path raises. Never fatal by itself: the
+    /// engine error's permanence is the dwelling's own state.
+    pub(crate) fn engine(err: HaresError) -> Self {
+        Self {
+            kind: StepFailureKind::Engine(Box::new(err)),
+            fatal: false,
+            terminal: false,
+            terminal_preexisting: false,
+            recorded_exception: None,
+        }
+    }
+
+    /// A failure that is already only a message (a panic, a poisoned
+    /// acquire, a test injection).
+    pub(crate) fn message(msg: impl Into<String>, fatal: bool) -> Self {
+        Self {
+            kind: StepFailureKind::Message(msg.into()),
+            fatal,
+            terminal: false,
+            terminal_preexisting: false,
+            recorded_exception: None,
+        }
+    }
+
+    /// The `info["error_msg"]` text.
+    pub(crate) fn msg(&self) -> String {
+        match &self.kind {
+            StepFailureKind::Engine(err) => err.to_string(),
+            StepFailureKind::Message(msg) => msg.clone(),
+        }
+    }
+
+    /// The engine error behind the failure, when it has one.
+    pub(crate) fn error(&self) -> Option<&HaresError> {
+        match &self.kind {
+            StepFailureKind::Engine(err) => Some(err.as_ref()),
+            StepFailureKind::Message(_) => None,
+        }
+    }
 }
 
 /// The per-zone temperature keys a step dict carries, in the step's zone
@@ -3000,26 +3063,28 @@ impl PyDwelling {
     /// transient failures without reading message content.
     pub(crate) fn acquire_string(&self) -> Result<MutexGuard<'_, Dwelling>, StepFailure> {
         if crate::py_bridge::reentry_in_progress() {
-            return Err(StepFailure {
-                msg: crate::py_bridge::REENTRY_MESSAGE.to_string(),
-                fatal: false,
-            });
+            return Err(StepFailure::message(
+                crate::py_bridge::REENTRY_MESSAGE,
+                false,
+            ));
         }
         if self.poisoned.load(Ordering::Acquire) {
-            return Err(StepFailure {
-                msg: format!(
+            return Err(StepFailure::message(
+                format!(
                     "{}dwelling is in a fatal error state (internal state corruption); create a new Dwelling instance",
                     FATAL_DWELLING_PREFIX
                 ),
-                fatal: true,
-            });
+                true,
+            ));
         }
         self.dwelling.lock().map_err(|e| {
-            let msg = format!(
-                "{}dwelling state is corrupted (internal panic: {}); create a new Dwelling instance",
-                FATAL_DWELLING_PREFIX, e
-            );
-            StepFailure { msg, fatal: true }
+            StepFailure::message(
+                format!(
+                    "{}dwelling state is corrupted (internal panic: {}); create a new Dwelling instance",
+                    FATAL_DWELLING_PREFIX, e
+                ),
+                true,
+            )
         })
     }
 
@@ -3059,7 +3124,7 @@ impl PyDwelling {
     /// The deadband range of the named equipment's thermostat class, or
     /// `None` when it takes no band.
     pub(crate) fn band_range_of(&self, name: &str) -> Result<Option<(f64, f64)>, String> {
-        let dwelling = self.acquire_string().map_err(|failure| failure.msg)?;
+        let dwelling = self.acquire_string().map_err(|failure| failure.msg())?;
         dwelling.band_range_of(name).map_err(|err| match err {
             // Preserve the bare "equipment '<name>' not found" the public
             // `thermostat_band_range` has always raised.
@@ -3612,7 +3677,7 @@ impl PyDwelling {
     /// returning whether the operation succeeded or failed, so a routine
     /// nonterminal call never consumes, misattributes, or leaks a stale
     /// exception and the engine's latch keeps re-raising the original.
-    fn scope_equipment_error<T>(
+    pub(crate) fn scope_equipment_error<T>(
         &self,
         op: impl FnOnce() -> Result<T, HaresError>,
     ) -> (Result<T, HaresError>, Option<PyErr>) {
@@ -4680,15 +4745,14 @@ mod tests {
 
         fn acquire(&self) -> Result<MutexGuard<'_, i32>, StepFailure> {
             if self.poisoned.load(Ordering::Acquire) {
-                return Err(StepFailure {
-                    msg: format!("{}fatal: state corruption", FATAL_DWELLING_PREFIX),
-                    fatal: true,
-                });
+                return Err(StepFailure::message(
+                    format!("{}fatal: state corruption", FATAL_DWELLING_PREFIX),
+                    true,
+                ));
             }
-            self.lock.lock().map_err(|_| StepFailure {
-                msg: "acquire failed: poison".to_string(),
-                fatal: true,
-            })
+            self.lock
+                .lock()
+                .map_err(|_| StepFailure::message("acquire failed: poison", true))
         }
 
         fn mark_poisoned(&self) {
@@ -4730,9 +4794,9 @@ mod tests {
             "the poisoned flag's failure is fatal, carried as data"
         );
         assert!(
-            failure.msg.contains("fatal: state corruption"),
+            failure.msg().contains("fatal: state corruption"),
             "the message states the corruption: {}",
-            failure.msg
+            failure.msg()
         );
     }
 
@@ -4806,7 +4870,7 @@ mod tests {
              the message"
         );
         assert!(
-            err.msg.starts_with(FATAL_DWELLING_PREFIX),
+            err.msg().starts_with(FATAL_DWELLING_PREFIX),
             "the sentinel text stays in the fatal message for its readers"
         );
     }

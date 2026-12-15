@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering;
 use hares_types::panic_hook::{self, PanicHookGuard};
 use pyo3::Python;
 use pyo3::buffer::{Element, PyUntypedBuffer};
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -59,7 +59,7 @@ pub(crate) static TEST_OBSERVATION_FAULT: AtomicUsize = AtomicUsize::new(usize::
 /// One batched RL step result. The observation is not carried here: the
 /// batch writes each environment's row into the caller's buffer, in
 /// place, through its buffer protocol.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct StepResult {
     /// The step dict `PyDwelling.step()` returns, so the caller's
     /// `reward_fn` sees the same context on the batch path as on a single
@@ -87,7 +87,7 @@ struct StepResult {
 /// The batch path's failure/panic observation read: re-acquire the dwelling's
 /// lock and read its last observation into the environment's row, which the
 /// plan fills in place with no per-row list and no Python object per field.
-/// A failed acquire or read crosses as the message alone and leaves the row
+/// A failed acquire or read crosses as a [`StepFailure`] and leaves the row
 /// NaN, so the row ends that environment with `error_msg` and no
 /// `dwelling_fatal`, whatever poisoned the acquire.
 fn observe_environment_into(
@@ -95,24 +95,24 @@ fn observe_environment_into(
     plan: &hares_core::ObservationPlan,
     out: &mut [f64],
     env_index: usize,
-) -> Result<(), String> {
+) -> Result<(), StepFailure> {
     #[cfg(test)]
     {
         if TEST_OBSERVATION_FAULT.load(Ordering::Relaxed) == env_index {
             out.fill(f64::NAN);
-            return Err(format!(
-                "injected observation fault for environment {env_index}"
+            return Err(StepFailure::message(
+                format!("injected observation fault for environment {env_index}"),
+                false,
             ));
         }
     }
     let _ = env_index;
-    let guard = dwelling.acquire_string().map_err(|failure| {
+    let guard = dwelling.acquire_string().inspect_err(|_| {
         out.fill(f64::NAN);
-        failure.msg
     })?;
     guard.observe_into(plan, out).map_err(|err| {
         out.fill(f64::NAN);
-        err.to_string()
+        StepFailure::engine(err)
     })
 }
 
@@ -372,7 +372,7 @@ struct BatchEnvOutcome {
     step_failure: Option<StepFailure>,
     /// The observation read's error, `None` on success. Its row is NaN when
     /// set.
-    observation_error: Option<String>,
+    observation_error: Option<StepFailure>,
     /// Warnings drained after the step (e.g. control-dispatch rejections).
     warnings: Vec<String>,
 }
@@ -390,12 +390,13 @@ enum BatchEntry {
     Planned,
 }
 
-/// A `HaresError` as a detached `StepFailure`, non-fatal.
-fn as_step_failure(err: hares_types::HaresError) -> StepFailure {
-    StepFailure {
-        msg: err.to_string(),
-        fatal: false,
-    }
+/// A `HaresError` as a detached `StepFailure`, non-fatal, carrying whether
+/// the engine latched it so the row assembly knows the recorded Python
+/// exception's lifetime.
+fn as_step_failure(err: hares_types::HaresError, terminal: bool) -> StepFailure {
+    let mut failure = StepFailure::engine(err);
+    failure.terminal = terminal;
+    failure
 }
 
 /// The detached step body shared by both batch paths: under the caller's
@@ -419,7 +420,7 @@ fn step_and_observe(
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
             match injected {
-                Some(msg) => (None, Some(StepFailure { msg, fatal: false })),
+                Some(msg) => (None, Some(StepFailure::message(msg, false))),
                 None => step_once(dwelling, guard, include_step_dict, scratch),
             }
         }
@@ -455,12 +456,11 @@ fn step_once(
     if !dwelling.is_initialized() {
         return (
             None,
-            Some(StepFailure {
-                msg: "PyDwelling.step() called before initialize(). Call dwelling.initialize() \
-                      first."
-                    .to_string(),
-                fatal: false,
-            }),
+            Some(StepFailure::message(
+                "PyDwelling.step() called before initialize(). Call dwelling.initialize() \
+                 first.",
+                false,
+            )),
         );
     }
     #[cfg(test)]
@@ -477,23 +477,27 @@ fn step_once(
     };
     match stepped {
         Ok(step) => (step, None),
-        Err(err) => (None, Some(as_step_failure(err))),
+        Err(err) => {
+            let terminal = guard.has_terminal_error();
+            (None, Some(as_step_failure(err, terminal)))
+        }
     }
 }
 
 /// Read the environment's observation under the caller's guard. A failed
-/// read leaves the row NaN and returns its message: no substitute vector.
+/// read leaves the row NaN and returns its failure: no substitute vector.
 fn observe_into_locked(
     guard: &hares_core::Dwelling,
     plan: &hares_core::ObservationPlan,
     obs_out: &mut [f64],
     env_index: usize,
-) -> Option<String> {
+) -> Option<StepFailure> {
     #[cfg(test)]
     if TEST_OBSERVATION_FAULT.load(Ordering::Relaxed) == env_index {
         obs_out.fill(f64::NAN);
-        return Some(format!(
-            "injected observation fault for environment {env_index}"
+        return Some(StepFailure::message(
+            format!("injected observation fault for environment {env_index}"),
+            false,
         ));
     }
     let _ = env_index;
@@ -501,7 +505,7 @@ fn observe_into_locked(
         Ok(()) => None,
         Err(err) => {
             obs_out.fill(f64::NAN);
-            Some(err.to_string())
+            Some(StepFailure::engine(err))
         }
     }
 }
@@ -527,13 +531,7 @@ fn assemble_env_result(outcome: BatchEnvOutcome) -> StepResult {
         // its error while keeping the step dict it stepped: the observation
         // failure is not classified here.
         info.push(("observation_error", 1.0));
-        (
-            true,
-            Some(StepFailure {
-                msg: observation_error,
-                fatal: false,
-            }),
-        )
+        (true, Some(observation_error))
     } else {
         (false, None)
     };
@@ -548,6 +546,50 @@ fn assemble_env_result(outcome: BatchEnvOutcome) -> StepResult {
     }
 }
 
+/// The Python exception a failed row carries under `info["step_exception"]`,
+/// built on the GIL-holding thread in environment index order. A host
+/// equipment failure's original exception wins: the adapter recorded it in
+/// the dwelling's slot with its `__traceback__`, so the row re-raises the
+/// same object the single-dwelling path re-raises. A failure from the step
+/// that latched the run also reads the slot, as does a later latched step,
+/// whose engine error is the terminal `Simulation` wrapper rather than another
+/// `HostEquipment`. A control failure after that latch instead carries its own
+/// scoped recording on `StepFailure`. A nonterminal
+/// native failure never reads the slot, so a stale recording cannot be
+/// misattributed to it. Other native failures map their engine error to the
+/// same Python exception `Dwelling.step()` raises; a message-only failure
+/// (a panic or a poisoned acquire) carries a `RuntimeError` with that message.
+fn row_step_exception(py: Python<'_>, dwelling: &PyDwelling, failure: &StepFailure) -> PyErr {
+    if failure.terminal_preexisting {
+        // The scoped control operation restored the earlier terminal
+        // exception to the dwelling. Only this row's own recording belongs
+        // here; with none, its engine error is the failure to map.
+        if let Some(original) = &failure.recorded_exception {
+            return original.clone_ref(py);
+        }
+    } else {
+        let host_failure = matches!(
+            failure.error(),
+            Some(hares_types::HaresError::HostEquipment { .. })
+        );
+        if (host_failure || failure.terminal)
+            && let Some(original) = crate::py_bridge::peek_py_error(py, &dwelling.equipment_errors)
+        {
+            if host_failure && !failure.terminal {
+                // A planned pre-step control failure ends only this row; the
+                // engine has not latched it. The row owns its clone, while the
+                // dwelling must not misattribute it to a later failure.
+                let _ = crate::py_bridge::take_py_error(&dwelling.equipment_errors);
+            }
+            return original;
+        }
+    }
+    match failure.error() {
+        Some(err) => to_py_err(err.clone()),
+        None => PyRuntimeError::new_err(failure.msg()),
+    }
+}
+
 /// The detached Phase 1 validation for one environment: the deadband band
 /// range, the finiteness screen in layout order, the in-place clamp, and the
 /// equipment's queue-time acceptance, all under one read-only lock. Returns
@@ -557,7 +599,7 @@ fn validate_plan_row(
     compiled: &CompiledActionPlan,
     row: &mut [f64],
 ) -> Result<u64, String> {
-    let guard = dwelling.acquire_string().map_err(|failure| failure.msg)?;
+    let guard = dwelling.acquire_string().map_err(|failure| failure.msg())?;
     for column in compiled.deadband_columns() {
         let (min, max) = guard
             .band_range_of(&column.equipment)
@@ -589,9 +631,13 @@ fn validate_plan_row(
     }
     let clamped_count = compiled.clamp_row(row);
     compiled.try_for_each_signal(row, |equipment, signal| {
-        guard
-            .check_control(equipment, &signal)
-            .map_err(|err| err.to_string())
+        let (result, recorded) =
+            dwelling.scope_equipment_error(|| guard.check_control(equipment, &signal));
+        debug_assert!(
+            result.is_err() || recorded.is_none(),
+            "queue-time control validation recorded an exception but returned success"
+        );
+        result.map_err(|err| err.to_string())
     })?;
     Ok(clamped_count)
 }
@@ -621,11 +667,32 @@ fn execute_env(
             {
                 guard
                     .record_clamped_actions(clamped_count)
-                    .map_err(as_step_failure)?;
+                    .map_err(|err| as_step_failure(err, guard.has_terminal_error()))?;
                 compiled.try_for_each_signal(row, |equipment, signal| {
-                    guard
-                        .apply_control_validated_arc(Arc::clone(equipment), signal, None)
-                        .map_err(as_step_failure)
+                    let terminal_preexisting = guard.has_terminal_error();
+                    let apply =
+                        || guard.apply_control_validated_arc(Arc::clone(equipment), signal, None);
+                    if terminal_preexisting {
+                        // A control hook may still run after an earlier
+                        // terminal failure. Scope its recording so the row
+                        // carries its own exception without consuming or
+                        // replacing the exception the run already latched.
+                        let (result, recorded) = dwelling.scope_equipment_error(apply);
+                        debug_assert!(
+                            result.is_err() || recorded.is_none(),
+                            "planned control apply recorded an exception but returned success"
+                        );
+                        result.map_err(|err| {
+                            let mut failure = as_step_failure(err, true);
+                            failure.terminal_preexisting = true;
+                            failure.recorded_exception = recorded;
+                            failure
+                        })
+                    } else {
+                        let result = apply();
+                        let terminal = guard.has_terminal_error();
+                        result.map_err(|err| as_step_failure(err, terminal))
+                    }
                 })?;
             }
             Ok(step_and_observe(
@@ -663,13 +730,13 @@ fn execute_env(
                 observe_environment_into(dwelling, plan, obs_out, env_index).err();
             assemble_env_result(BatchEnvOutcome {
                 step: None,
-                step_failure: Some(StepFailure {
-                    msg: format!(
+                step_failure: Some(StepFailure::message(
+                    format!(
                         "HARES internal panic: {}",
                         panic_hook::panic_payload_to_string(payload)
                     ),
-                    fatal: poisoned,
-                }),
+                    poisoned,
+                )),
                 observation_error,
                 warnings: Vec::new(),
             })
@@ -727,9 +794,14 @@ fn run_legacy_attached(
             .record_clamped_actions(clamped_counts[idx])
             .map_err(to_py_err)?;
         compiled.try_for_each_signal(row, |equipment, signal| {
-            guard
-                .apply_control_validated_arc(Arc::clone(equipment), signal, None)
-                .map_err(|err| PyValueError::new_err(err.to_string()))
+            let (result, recorded) = dwelling.scope_equipment_error(|| {
+                guard.apply_control_validated_arc(Arc::clone(equipment), signal, None)
+            });
+            debug_assert!(
+                result.is_err() || recorded.is_none(),
+                "attached control apply recorded an exception but returned success"
+            );
+            result.map_err(|err| PyValueError::new_err(err.to_string()))
         })?;
     }
     Ok(())
@@ -1068,7 +1140,9 @@ fn batch_step_impl(
             info_dict.set_item(*k, v)?;
         }
         if let Some(ref failure) = item.failure {
-            info_dict.set_item(intern!(py, "error_msg"), &failure.msg)?;
+            info_dict.set_item(intern!(py, "error_msg"), failure.msg())?;
+            let exception = row_step_exception(py, &borrows[env_index], failure);
+            info_dict.set_item(intern!(py, "step_exception"), exception.into_value(py))?;
         }
         if !item.warnings.is_empty() {
             info_dict.set_item(intern!(py, "warnings"), &item.warnings)?;
@@ -1572,6 +1646,14 @@ mod tests {
                     && error_msg.contains("injected step panic while the dwelling's lock is held"),
                 "the error is the panic's own, enriched: {error_msg}"
             );
+            let exception = info
+                .get_item("step_exception")
+                .expect("info reads")
+                .expect("the failed row carries step_exception");
+            assert!(
+                exception.is_instance_of::<PyRuntimeError>(),
+                "a message-only panic failure carries a RuntimeError step_exception"
+            );
             let terminated: bool = rows[0]
                 .bind(py)
                 .get_item("terminated")
@@ -1816,6 +1898,16 @@ mod tests {
                 error_msg.contains("injected observation fault for environment 0"),
                 "the error names the environment: {error_msg}"
             );
+            let exception = rows[0]
+                .bind(py)
+                .get_item("info")
+                .and_then(|info| info.get_item("step_exception"))
+                .expect("the failed row carries step_exception");
+            assert!(
+                exception.is_instance_of::<PyRuntimeError>(),
+                "the injected observation fault is message-only, so its \
+                 step_exception is a RuntimeError"
+            );
 
             let read = buffer.readonly();
             let view = read.as_array();
@@ -1827,6 +1919,157 @@ mod tests {
             assert!(
                 view[[1, 0]].is_finite(),
                 "the stepping environment's row is a real observation"
+            );
+        });
+    }
+
+    /// A native step failure's row carries the mapped Python exception the
+    /// single-dwelling path raises under `info["step_exception"]`: stepping
+    /// a dwelling past its configured end yields a `HaresSimulationError`,
+    /// and the row's `error_msg` is that exception's own message. A native
+    /// row whose `step_exception` is missing or a bare `RuntimeError` fails
+    /// this pin.
+    #[test]
+    fn a_native_step_failure_carries_its_mapped_step_exception() {
+        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Python::attach(|py| {
+            let short = base_dwelling_with_duration(py, 120);
+            let layout = vec![("Gas Furnace".to_string(), "heating_setpoint_c".to_string())];
+            let mut signal_types = HashMap::new();
+            signal_types.insert("Gas Furnace".to_string(), "ThermalSetpoint".to_string());
+            let plan = short
+                .bind(py)
+                .borrow()
+                .observation_plan(vec!["total_power_w".to_string()])
+                .expect("the plan builds");
+            let plan = Py::new(py, plan).expect("the plan wraps");
+            let buffer = numpy::PyArray2::<f64>::zeros(py, (1, 1), false);
+            let actions = actions_array(py, &[&[21.0]]);
+
+            // Two 60 s steps fill the 120 s episode; the third is past its
+            // end.
+            for _ in 0..2 {
+                batch_step_py(
+                    py,
+                    vec![short.clone_ref(py)],
+                    Some(actions.bind(py)),
+                    vec![plan.clone_ref(py)],
+                    layout.clone(),
+                    signal_types.clone(),
+                    vec![(-50.0, 80.0)],
+                    buffer.as_any(),
+                    false,
+                )
+                .expect("the in-episode steps run");
+            }
+            let rows = batch_step_py(
+                py,
+                vec![short.clone_ref(py)],
+                Some(actions.bind(py)),
+                vec![plan],
+                layout,
+                signal_types,
+                vec![(-50.0, 80.0)],
+                buffer.as_any(),
+                false,
+            )
+            .expect("the batch step itself runs");
+
+            let info = rows[0]
+                .bind(py)
+                .get_item("info")
+                .expect("the row carries info")
+                .cast_into::<PyDict>()
+                .expect("info is a dict");
+            let exception = info
+                .get_item("step_exception")
+                .expect("info reads")
+                .expect("the failed row carries step_exception");
+            assert!(
+                exception.is_instance_of::<crate::py_dwelling::HaresSimulationError>(),
+                "the native failure maps to the single-dwelling path's exception: {exception}"
+            );
+            let error_msg: String = info
+                .get_item("error_msg")
+                .expect("info reads")
+                .expect("the failed row carries error_msg")
+                .extract()
+                .expect("error_msg is a string");
+            assert_eq!(
+                error_msg,
+                exception.str().expect("str").to_string_lossy(),
+                "the row's error_msg is the mapped exception's own message"
+            );
+        });
+    }
+
+    /// A nonterminal native failure's row does not adopt an unrelated host
+    /// exception recorded on the dwelling: the row carries the mapped native
+    /// exception, not the stale custom one. A regression that reads the slot
+    /// unconditionally fails this pin.
+    #[test]
+    fn a_native_failure_does_not_adopt_a_stale_recorded_exception() {
+        let _observation_fault_exclusive = OBSERVATION_FAULT_EXCLUSIVITY
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Python::attach(|py| {
+            let short = base_dwelling_with_duration(py, 120);
+            // Isolate the row mapping with an unrelated recording already
+            // present; the behavioural batch tests drive the real refusal
+            // sequences that must leave no such recording behind.
+            crate::py_bridge::record_py_error(
+                &short.bind(py).borrow().equipment_errors,
+                pyo3::exceptions::PyKeyError::new_err("stale host failure"),
+            );
+            let layout = vec![("Gas Furnace".to_string(), "heating_setpoint_c".to_string())];
+            let mut signal_types = HashMap::new();
+            signal_types.insert("Gas Furnace".to_string(), "ThermalSetpoint".to_string());
+            let plan = short
+                .bind(py)
+                .borrow()
+                .observation_plan(vec!["total_power_w".to_string()])
+                .expect("the plan builds");
+            let plan = Py::new(py, plan).expect("the plan wraps");
+            let buffer = numpy::PyArray2::<f64>::zeros(py, (1, 1), false);
+            let actions = actions_array(py, &[&[21.0]]);
+
+            for _ in 0..2 {
+                batch_step_py(
+                    py,
+                    vec![short.clone_ref(py)],
+                    Some(actions.bind(py)),
+                    vec![plan.clone_ref(py)],
+                    layout.clone(),
+                    signal_types.clone(),
+                    vec![(-50.0, 80.0)],
+                    buffer.as_any(),
+                    false,
+                )
+                .expect("the in-episode steps run");
+            }
+            let rows = batch_step_py(
+                py,
+                vec![short.clone_ref(py)],
+                Some(actions.bind(py)),
+                vec![plan],
+                layout,
+                signal_types,
+                vec![(-50.0, 80.0)],
+                buffer.as_any(),
+                false,
+            )
+            .expect("the batch step itself runs");
+
+            let exception = rows[0]
+                .bind(py)
+                .get_item("info")
+                .and_then(|info| info.get_item("step_exception"))
+                .expect("the failed row carries step_exception");
+            assert!(
+                exception.is_instance_of::<crate::py_dwelling::HaresSimulationError>(),
+                "a native failure maps its own error, not the stale recorded one: {exception}"
             );
         });
     }
@@ -1903,6 +2146,14 @@ mod tests {
                 .extract()
                 .expect("the error message is a string");
             assert_eq!(error_msg, injected);
+            let exception = info
+                .get_item("step_exception")
+                .expect("info reads")
+                .expect("the failed row carries step_exception");
+            assert!(
+                exception.is_instance_of::<PyRuntimeError>(),
+                "the injected message-only failure carries a RuntimeError step_exception"
+            );
             let terminated: bool = rows[0]
                 .bind(py)
                 .get_item("terminated")

@@ -146,14 +146,18 @@ def _python_step_row(
     failure becomes row data, as it does on the native paths, so both calls
     read the two families the extension classifies them into: `RuntimeError`
     (a simulation, callback or fatal dwelling failure) and `ValueError` (an
-    equipment or configuration one)."""
-    step_data: StepResult | None
-    step_error: str | None = None
+    equipment or configuration one). A failed row carries the exception
+    itself under ``info["step_exception"]``, the exact object the native
+    paths publish (a custom equipment's own exception, traceback included).
+    ``Exception`` is the widest class isolated to the row: a
+    ``KeyboardInterrupt`` or ``SystemExit`` is a ``BaseException``, not an
+    ``Exception``, and propagates out instead of ending the environment."""
+    step_data: StepResult | None = None
+    step_exception: Exception | None = None
     try:
         step_data = dwelling.step()
-    except (RuntimeError, ValueError) as exc:
-        step_data = None
-        step_error = str(exc)
+    except Exception as exc:  # noqa: BLE001 - every engine and model failure is row data, never a BaseException
+        step_exception = exc
 
     fatal = dwelling.dwelling_fatal
     if fatal:
@@ -162,27 +166,33 @@ def _python_step_row(
     else:
         warning_count, warning_messages = drain_step_warnings(dwelling)
 
-    observation_error: str | None = None
+    observation_exception: Exception | None = None
     try:
         dwelling.observe_into(plan, obs_row)
-    except (RuntimeError, ValueError) as exc:
+    except Exception as exc:  # noqa: BLE001 - every engine failure is row data, never a BaseException
         obs_row.fill(np.nan)
-        observation_error = str(exc)
+        observation_exception = exc
 
     info: dict[str, Any] = {"step": step_data, "warning_count": warning_count}
     if warning_messages:
         info["warnings"] = warning_messages
-    if step_error is not None:
+    if step_exception is not None:
         info["error"] = 1.0
-        info["error_msg"] = step_error
+        info["error_msg"] = str(step_exception)
+        info["step_exception"] = step_exception
         if fatal:
             info["dwelling_fatal"] = 1.0
-        if observation_error is not None:
+        if observation_exception is not None:
             info["observation_error"] = 1.0
-    elif observation_error is not None:
+    elif observation_exception is not None:
         info["observation_error"] = 1.0
-        info["error_msg"] = observation_error
-    return step_data, step_error is not None or observation_error is not None, info
+        info["error_msg"] = str(observation_exception)
+        info["step_exception"] = observation_exception
+    return (
+        step_data,
+        step_exception is not None or observation_exception is not None,
+        info,
+    )
 
 
 class VecDwellingGymEnv(_VectorEnvBase):

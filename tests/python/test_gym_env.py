@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import struct
+import traceback
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, cast
@@ -23,6 +24,10 @@ from hares import (
 pytest.importorskip("gymnasium")
 
 import numpy as np
+from conftest import (
+    CustomEquipmentFailure,
+    make_raising_custom_equipment_dwelling,
+)
 from gymnasium import spaces
 
 from hares import Actor
@@ -3125,6 +3130,21 @@ def _step_outputs(
     )
 
 
+def _normalized_infos(infos: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The step infos with a failed row's ``step_exception`` reduced to its
+    type name and message: each dispatch path raises its own exception
+    instance, so a parity that holds on the observable class and text must
+    not compare the objects by identity."""
+    normalized: list[dict[str, Any]] = []
+    for info in infos:
+        row = dict(info)
+        exception = row.get("step_exception")
+        if exception is not None:
+            row["step_exception"] = (type(exception).__name__, str(exception))
+        normalized.append(row)
+    return normalized
+
+
 def _watch_legacy_batch_step(
     monkeypatch: pytest.MonkeyPatch,
 ) -> list[int]:
@@ -3261,7 +3281,12 @@ def test_step_paths_report_a_failed_dwelling_the_same_way(
     monkeypatch.setattr(vec_module, "rust_batch_step", None)
     pure = run_step()
 
-    assert fast == legacy == pure
+    assert fast[:4] == legacy[:4] == pure[:4]
+    assert (
+        _normalized_infos(fast[4])
+        == _normalized_infos(legacy[4])
+        == _normalized_infos(pure[4])
+    )
     assert fast[2] == np.asarray([True], dtype=np.bool_).tobytes()
     assert fast[4][0]["step"] is None
     assert fast[4][0]["seed"] == 7
@@ -3305,7 +3330,12 @@ def test_step_paths_report_an_observation_failure_the_same_way(
     monkeypatch.setattr(vec_module, "rust_batch_step", None)
     pure = run_step()
 
-    assert fast == legacy == pure
+    assert fast[:4] == legacy[:4] == pure[:4]
+    assert (
+        _normalized_infos(fast[4])
+        == _normalized_infos(legacy[4])
+        == _normalized_infos(pure[4])
+    )
     assert np.all(np.isnan(np.frombuffer(fast[0], dtype=np.float64)))
     assert fast[4][0]["observation_error"] == 1.0
     assert "equipment_power[Gas Furnace]" in fast[4][0]["error_msg"]
@@ -3468,13 +3498,14 @@ def test_a_replaced_action_attribute_falls_back_to_legacy_batch_step(
 
 
 class _FailingRowDwelling:
-    """A dwelling whose step or observation read fails with one of the
-    engine's ``ValueError``-family classes (an equipment failure, a
-    configuration one). No Python-reachable recipe makes the real engine
-    raise that family mid-run, so the row contract it must still honor is
-    pinned against the extension's own exception classes."""
+    """A dwelling whose step or observation read fails with the class given.
+    Used for the engine's ``ValueError``-family classes (an equipment
+    failure, a configuration one), for which no Python-reachable recipe
+    makes the real engine raise that family mid-run, and for the
+    ``BaseException`` control-flow signals (``KeyboardInterrupt``,
+    ``SystemExit``) the fallback must let propagate."""
 
-    def __init__(self, failing: str, error: type[Exception]) -> None:
+    def __init__(self, failing: str, error: type[BaseException]) -> None:
         self._failing = failing
         self._error = error
         self.dwelling_fatal = False
@@ -3528,3 +3559,150 @@ def test_the_python_row_absorbs_the_value_error_failure_family(
         assert info["observation_error"] == 1.0
         assert "left the roster" in info["error_msg"]
         assert bool(np.all(np.isnan(row))), "a failed observation read NaNs the row"
+    assert isinstance(info["step_exception"], error), (
+        "the failed row carries the exact exception object the engine raised"
+    )
+    assert str(info["step_exception"]) == info["error_msg"]
+
+
+@pytest.mark.parametrize("rust_path", [True, False], ids=["native", "fallback"])
+@pytest.mark.parametrize("failure_hook", ["step", "update_control", "apply_control"])
+def test_vec_env_preserves_a_custom_equipments_original_exception(
+    monkeypatch: pytest.MonkeyPatch, rust_path: bool, failure_hook: str
+):
+    """A custom equipment failure ends only its own environment on native
+    and fallback paths, carrying the exact object and its model traceback."""
+    import hares.rl.vec_env as vec_env_module
+
+    original = CustomEquipmentFailure("the model failed", 17)
+    failing, state = make_raising_custom_equipment_dwelling(
+        failure_hook=failure_hook, exception=original
+    )
+    sibling, _sibling_state = make_raising_custom_equipment_dwelling(seed=1)
+    if not rust_path:
+        monkeypatch.setattr(vec_env_module, "rust_batch_step", None)
+    action_config = (
+        {"PyRaising": ["active_power_w"]}
+        if failure_hook == "apply_control"
+        else _ACTION_CONFIG
+    )
+    env = VecDwellingGymEnv(
+        dwellings=[failing, sibling],
+        observation_fields=_OBS_FIELDS,
+        action_space_config=action_config,
+        reward_fn=None,
+        episode_length=timedelta(minutes=5),
+    )
+    env.reset(seed=0)
+    state["fail"] = True
+
+    _obs, rewards, dones, _truncs, infos = env.step(
+        np.full((2, 1), 21.0, dtype=np.float64)
+    )
+
+    assert bool(dones[0]), "the failing environment ends"
+    assert rewards[0] == 0.0
+    exception = infos[0]["step_exception"]
+    assert exception is original
+    assert exception.args == ("the model failed", 17)
+    frames = [frame.name for frame in traceback.extract_tb(exception.__traceback__)]
+    assert failure_hook in frames
+    assert not bool(dones[1]), "the sibling environment steps normally"
+    assert "step_exception" not in infos[1]
+
+
+def test_custom_equipment_failure_leaves_the_sibling_bitwise_identical_across_paths(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The surviving environment's complete row and advanced state match
+    across the planned, legacy, and pure-Python dispatch paths."""
+
+    def run_step():
+        failing, state = make_raising_custom_equipment_dwelling()
+        env = VecDwellingGymEnv(
+            dwellings=[failing, _make_dwelling(seed=1)],
+            observation_fields=_OBS_FIELDS,
+            action_space_config=_ACTION_CONFIG,
+            reward_fn=None,
+            episode_length=timedelta(minutes=5),
+        )
+        env.reset(seed=0)
+        state["fail"] = True
+        obs, rewards, dones, truncs, infos = env.step(
+            np.full((2, 1), 21.0, dtype=np.float64)
+        )
+        return (
+            obs[1].tobytes(),
+            struct.pack("<d", rewards[1]),
+            bool(dones[1]),
+            bool(truncs[1]),
+            infos[1],
+            env.envs[1].telemetry().timestep_index,
+        )
+
+    fast = run_step()
+    calls = _watch_legacy_batch_step(monkeypatch)
+    legacy = run_step()
+    assert calls == [1]
+
+    import hares.rl.vec_env as vec_env_module
+
+    monkeypatch.setattr(vec_env_module, "rust_batch_step", None)
+    pure = run_step()
+
+    assert fast == legacy == pure
+
+
+@pytest.mark.parametrize("rust_path", [True, False], ids=["native", "fallback"])
+def test_vec_env_maps_a_native_failure_to_its_step_exception(
+    monkeypatch: pytest.MonkeyPatch, rust_path: bool
+):
+    """A native (non-custom) step failure carries the same mapped Python
+    exception under ``info["step_exception"]`` on both the native and the
+    pure-Python paths: stepping past the configured end is a
+    ``HaresSimulationError``, and the row's ``error_msg`` is its message."""
+    import hares.rl.vec_env as vec_env_module
+    from hares._hares import HaresSimulationError
+
+    short = _make_dwelling(seed=0, duration_s=120)
+    living = _make_dwelling(seed=1, duration_s=600)
+    if not rust_path:
+        monkeypatch.setattr(vec_env_module, "rust_batch_step", None)
+    env = VecDwellingGymEnv(
+        dwellings=[short, living],
+        observation_fields=_OBS_FIELDS,
+        action_space_config=_ACTION_CONFIG,
+        reward_fn=None,
+        episode_length=timedelta(minutes=20),
+    )
+    env.reset(seed=0)
+    actions = np.full((2, 1), 21.0, dtype=np.float64)
+    for _ in range(2):
+        env.step(actions)
+
+    _obs, _rewards, dones, _truncs, infos = env.step(actions)
+
+    assert bool(dones[0]), "the short environment ends past its end"
+    exception = infos[0]["step_exception"]
+    assert isinstance(exception, HaresSimulationError), (
+        f"the native failure maps to the single env's exception: {exception!r}"
+    )
+    assert str(exception) == infos[0]["error_msg"]
+    assert not bool(dones[1]), "the living environment steps normally"
+
+
+@pytest.mark.parametrize("failing", ["step", "observe"])
+@pytest.mark.parametrize(
+    "base_exception", [KeyboardInterrupt, SystemExit], ids=["interrupt", "exit"]
+)
+def test_python_step_row_propagates_base_exceptions(
+    base_exception: type[BaseException], failing: str
+):
+    """The fallback isolates ``Exception`` failures to the row but lets a
+    ``BaseException`` (``KeyboardInterrupt``, ``SystemExit``) propagate: a
+    control-flow signal must not be swallowed as a per-environment error."""
+    from hares.rl.vec_env import _python_step_row
+
+    row = np.full(2, 7.0, dtype=np.float64)
+    with pytest.raises(base_exception):
+        _python_step_row(cast(Any, _FailingRowDwelling(failing, base_exception)), None, row)

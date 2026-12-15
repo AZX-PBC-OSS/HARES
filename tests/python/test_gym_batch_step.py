@@ -13,10 +13,19 @@ actions.
 
 from __future__ import annotations
 
+import traceback
 from array import array
 
 import pytest
-from conftest import HARES_DEFAULTS, ROOT, SCHEDULE, WEATHER, make_dwelling
+from conftest import (
+    HARES_DEFAULTS,
+    ROOT,
+    SCHEDULE,
+    WEATHER,
+    CustomEquipmentFailure,
+    make_dwelling,
+    make_raising_custom_equipment_dwelling,
+)
 
 _OBS_FIELDS = ["total_power_w", "outdoor_temp"]
 _SETPOINT_BOUNDS = [(-50.0, 80.0)]
@@ -1006,6 +1015,341 @@ def test_batch_step_with_plan_records_the_clamp_count_on_health():
     assert dwelling.health().clamped_actions == 1, (
         "the planned path records the clamped value on the acting dwelling"
     )
+
+
+@pytest.mark.parametrize("use_plan", [False, True], ids=["legacy", "planned"])
+@pytest.mark.parametrize("failure_hook", ["step", "update_control", "apply_control"])
+def test_batch_step_preserves_a_custom_equipments_original_exception(
+    use_plan, failure_hook
+):
+    """A custom equipment failure ends only its own environment. The row
+    carries the exact exception object and its model traceback, and a latched
+    failure re-raises that same object on the next batch call."""
+    from hares._hares import ActionPlan, batch_step, batch_step_with_plan
+
+    original = CustomEquipmentFailure("the model failed", 17)
+    failing, state = make_raising_custom_equipment_dwelling(
+        failure_hook=failure_hook, exception=original
+    )
+    sibling, _sibling_state = make_raising_custom_equipment_dwelling(seed=1)
+    state["fail"] = True
+    if failure_hook == "apply_control":
+        layout = [("PyRaising", "active_power_w")]
+        signal_types = {"PyRaising": "PowerSetpoint"}
+        bounds = [(-1_000_000.0, 1_000_000.0)]
+    else:
+        layout = _HEATING_LAYOUT
+        signal_types = _THERMAL_SIGNAL_TYPES
+        bounds = _SETPOINT_BOUNDS
+    action_plan = ActionPlan(layout, signal_types, bounds)
+
+    def run_step(dwellings, buffer):
+        actions = array("d", [21.0] * len(dwellings))
+        plans = [_plan(dwelling) for dwelling in dwellings]
+        if use_plan:
+            return batch_step_with_plan(
+                dwellings, actions, plans, action_plan, buffer, True
+            )
+        return batch_step(
+            dwellings,
+            actions,
+            plans,
+            layout,
+            signal_types,
+            bounds,
+            buffer,
+            True,
+        )
+
+    failed, ok = run_step(
+        [failing, sibling], _zero_buffer(2, len(_OBS_FIELDS))
+    )
+    assert failed["terminated"] is True
+    assert failed["step"] is None
+    assert failed["info"]["error"] == 1.0
+    assert failed["info"]["error_msg"]
+    exception = failed["info"]["step_exception"]
+    assert exception is original
+    assert exception.args == ("the model failed", 17)
+    frames = [frame.name for frame in traceback.extract_tb(exception.__traceback__)]
+    assert failure_hook in frames, (
+        f"the traceback points at the model's {failure_hook} frame: {frames}"
+    )
+
+    assert ok["terminated"] is False
+    assert ok["step"] is not None
+    assert "step_exception" not in ok["info"]
+
+    repeated = run_step([failing], _zero_buffer(1, len(_OBS_FIELDS)))
+    assert repeated[0]["info"]["step_exception"] is exception, (
+        "a latched custom failure re-raises the same object on every batch call"
+    )
+
+
+@pytest.mark.parametrize("use_plan", [False, True], ids=["legacy", "planned"])
+def test_batch_step_does_not_reuse_a_queue_time_exception_for_a_step_failure(use_plan):
+    """A refused control leaves the run usable. A later model step failure
+    carries its own exception, not the exception recorded for the earlier
+    whole-batch queue-time refusal."""
+    from hares._hares import ActionPlan, batch_step, batch_step_with_plan
+
+    dwelling, state = make_raising_custom_equipment_dwelling()
+    layout = [("PyRaising", "active_power_w")]
+    signal_types = {"PyRaising": "PowerSetpoint"}
+    bounds = [(-1_000_000.0, 1_000_000.0)]
+    actions = array("d", [100.0])
+    state["fail_validation"] = True
+
+    with pytest.raises(ValueError, match="control validation failed"):
+        if use_plan:
+            batch_step_with_plan(
+                [dwelling],
+                actions,
+                [_plan(dwelling)],
+                ActionPlan(layout, signal_types, bounds),
+                _zero_buffer(1, len(_OBS_FIELDS)),
+                True,
+            )
+        else:
+            batch_step(
+                [dwelling],
+                actions,
+                [_plan(dwelling)],
+                layout,
+                signal_types,
+                bounds,
+                _zero_buffer(1, len(_OBS_FIELDS)),
+                True,
+            )
+
+    state["fail_validation"] = False
+    state["fail"] = True
+    if use_plan:
+        rows = batch_step_with_plan(
+            [dwelling],
+            actions,
+            [_plan(dwelling)],
+            ActionPlan(layout, signal_types, bounds),
+            _zero_buffer(1, len(_OBS_FIELDS)),
+            True,
+        )
+    else:
+        rows = batch_step(
+            [dwelling],
+            actions,
+            [_plan(dwelling)],
+            layout,
+            signal_types,
+            bounds,
+            _zero_buffer(1, len(_OBS_FIELDS)),
+            True,
+        )
+
+    exception = rows[0]["info"]["step_exception"]
+    assert isinstance(exception, CustomEquipmentFailure)
+    assert exception.args == ("the model failed", 17)
+    assert "step" in [frame.name for frame in traceback.extract_tb(exception.__traceback__)]
+
+
+def _make_apply_failure_dwelling(
+    *,
+    terminal_exception: CustomEquipmentFailure | None = None,
+    control_exception: CustomEquipmentFailure | None = None,
+):
+    """A dwelling whose second control validation and optional step fail."""
+    from hares import (
+        ControlCapabilities,
+        CoreOutput,
+        CustomEquipment,
+        EndUse,
+        EquipmentDescriptor,
+    )
+
+    state = {"validation_calls": 0, "fail_step": False}
+
+    class ApplyFailure(CustomEquipment):
+        def descriptor(self) -> EquipmentDescriptor:
+            return EquipmentDescriptor(
+                name="PyApplyFailure",
+                end_use=EndUse.OTHER,
+                equipment_type="PyApplyFailure",
+                control_capabilities=ControlCapabilities.POWER_SETPOINT,
+            )
+
+        def validate_control(self, signal) -> None:
+            state["validation_calls"] += 1
+            if state["validation_calls"] == 2:
+                raise control_exception or CustomEquipmentFailure("control apply failed", 29)
+
+        def apply_control(self, signal) -> None:
+            pass
+
+        def step(self, env, dt_s, ports) -> CoreOutput:
+            if state["fail_step"]:
+                raise terminal_exception or CustomEquipmentFailure("the model failed", 17)
+            return CoreOutput()
+
+    dwelling = make_dwelling(duration_s=600)
+    dwelling.add_custom_equipment(ApplyFailure())
+    return dwelling, state
+
+
+@pytest.mark.parametrize("use_plan", [False, True], ids=["legacy", "planned"])
+def test_batch_step_does_not_reuse_an_apply_time_exception_for_a_step_failure(use_plan):
+    """A control hook that fails on its second call gets past queue-time
+    validation and fails during apply. The next call's step failure carries
+    its own exception on both the whole-batch legacy and per-row planned paths."""
+    from hares._hares import ActionPlan, batch_step, batch_step_with_plan
+
+    dwelling, state = _make_apply_failure_dwelling()
+    layout = [("PyApplyFailure", "active_power_w")]
+    signal_types = {"PyApplyFailure": "PowerSetpoint"}
+    bounds = [(-1_000_000.0, 1_000_000.0)]
+
+    def run_step():
+        if use_plan:
+            return batch_step_with_plan(
+                [dwelling],
+                array("d", [100.0]),
+                [_plan(dwelling)],
+                ActionPlan(layout, signal_types, bounds),
+                _zero_buffer(1, len(_OBS_FIELDS)),
+                True,
+            )
+        return batch_step(
+            [dwelling],
+            array("d", [100.0]),
+            [_plan(dwelling)],
+            layout,
+            signal_types,
+            bounds,
+            _zero_buffer(1, len(_OBS_FIELDS)),
+            True,
+        )
+
+    if use_plan:
+        apply_failure = run_step()[0]["info"]["step_exception"]
+        assert apply_failure.args == ("control apply failed", 29)
+    else:
+        with pytest.raises(ValueError, match="control apply failed"):
+            run_step()
+
+    state["fail_step"] = True
+    exception = run_step()[0]["info"]["step_exception"]
+    assert exception.args == ("the model failed", 17)
+    assert "step" in [frame.name for frame in traceback.extract_tb(exception.__traceback__)]
+
+
+@pytest.mark.parametrize("terminal_kind", ["native", "custom"])
+def test_planned_batch_scopes_control_failures_from_terminal_exceptions(terminal_kind):
+    """A control failure on an already-ended run carries its own object
+    without replacing the exception the ended run latched."""
+    from hares._hares import (
+        ActionPlan,
+        HaresCallbackError,
+        HaresSimulationError,
+        batch_step_with_plan,
+    )
+
+    terminal_exception = CustomEquipmentFailure("terminal step failed", 31)
+    control_exception = CustomEquipmentFailure("control apply failed", 29)
+    dwelling, state = _make_apply_failure_dwelling(
+        terminal_exception=terminal_exception,
+        control_exception=control_exception,
+    )
+    layout = [("PyApplyFailure", "active_power_w")]
+    signal_types = {"PyApplyFailure": "PowerSetpoint"}
+    bounds = [(-1_000_000.0, 1_000_000.0)]
+    action_plan = ActionPlan(layout, signal_types, bounds)
+
+    def run_step(actions):
+        return batch_step_with_plan(
+            [dwelling],
+            actions,
+            [_plan(dwelling)],
+            action_plan,
+            _zero_buffer(1, len(_OBS_FIELDS)),
+            True,
+        )
+
+    if terminal_kind == "native":
+
+        def fail_callback(info, batch) -> None:
+            raise RuntimeError("native callback failed")
+
+        dwelling.attach_callback("frame", fail_callback)
+        dwelling.step()
+        with pytest.raises(HaresCallbackError, match="native callback failed"):
+            dwelling.finish()
+    else:
+        state["fail_step"] = True
+        assert run_step(None)[0]["info"]["step_exception"] is terminal_exception
+        state["validation_calls"] = 0
+
+    control_failure = run_step(array("d", [100.0]))[0]["info"]["step_exception"]
+    assert control_failure is control_exception
+
+    latched = run_step(None)[0]["info"]["step_exception"]
+    if terminal_kind == "native":
+        assert isinstance(latched, HaresSimulationError)
+        assert "native callback failed" in str(latched)
+    else:
+        assert latched is terminal_exception
+
+
+@pytest.mark.parametrize("use_plan", [False, True], ids=["legacy", "planned"])
+def test_batch_step_maps_a_native_step_failure_to_its_step_exception(use_plan):
+    """A native (non-custom) step failure carries the same mapped Python
+    exception the single-dwelling path raises under
+    ``info["step_exception"]``: stepping past the configured end is a
+    ``HaresSimulationError``, and the row's ``error_msg`` is its message."""
+    from hares._hares import HaresSimulationError, batch_step, batch_step_with_plan
+
+    short = make_dwelling(duration_s=120)
+    living = make_dwelling(duration_s=600)
+    buffer = _zero_buffer(2, len(_OBS_FIELDS))
+    plans = [_plan(short), _plan(living)]
+    actions = array("d", [21.0, 21.0])
+    plan = _heating_plan()
+
+    for _ in range(2):
+        if use_plan:
+            batch_step_with_plan([short, living], actions, plans, plan, buffer, True)
+        else:
+            batch_step(
+                [short, living],
+                actions,
+                plans,
+                _HEATING_LAYOUT,
+                _THERMAL_SIGNAL_TYPES,
+                _SETPOINT_BOUNDS,
+                buffer,
+                True,
+            )
+
+    if use_plan:
+        rows = batch_step_with_plan([short, living], actions, plans, plan, buffer, True)
+    else:
+        rows = batch_step(
+            [short, living],
+            actions,
+            plans,
+            _HEATING_LAYOUT,
+            _THERMAL_SIGNAL_TYPES,
+            _SETPOINT_BOUNDS,
+            buffer,
+            True,
+        )
+
+    failed, ok = rows
+    assert failed["terminated"] is True
+    exception = failed["info"]["step_exception"]
+    assert isinstance(exception, HaresSimulationError), (
+        f"the native failure maps to the single-dwelling path's exception: {exception!r}"
+    )
+    assert str(exception) == failed["info"]["error_msg"]
+    assert ok["terminated"] is False
+    assert "step_exception" not in ok["info"]
 
 
 def test_batch_step_keeps_the_health_policy_exception_for_a_clamp_limit():

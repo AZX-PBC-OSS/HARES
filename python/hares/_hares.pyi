@@ -5230,6 +5230,12 @@ class ActionPlan:
 # A step whose observation read fails ends that environment with its
 # error: terminated=True, info["error_msg"] holding the error, and its
 # row of the buffer set to NaN; no substitute vector is produced.
+#
+# A failed row (a step failure or an observation failure) carries the
+# exception under info["step_exception"]: the exact original exception
+# object, __traceback__ included, that a custom equipment raised, or the
+# mapped engine exception the single-dwelling path raises for a native
+# failure. Sibling environments are unaffected.
 def batch_step(
     dwellings: list[Dwelling],
     actions: Any | None,

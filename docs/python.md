@@ -573,9 +573,13 @@ that buffer by default; a `VecDwellingGymEnv` constructed with
 Two contracts the batched step inherits from the engine. A step whose
 observation read fails ends that environment with its error:
 `terminated=True`, the error named in `info["error_msg"]`, and its row of
-the buffer set to NaN. And a Python actor's publication made outside
-`decide()` lands at the next drain (the next `decide()`'s return); one
-made after the last drain is dropped.
+the buffer set to NaN. A failed row also carries the Python exception
+under `info["step_exception"]`: the exact original exception object a
+custom equipment raised (its `__traceback__` included), or the mapped
+engine exception the single-dwelling path raises for a native failure,
+while the sibling environments step on. And a Python actor's publication
+made outside `decide()` lands at the next drain (the next `decide()`'s
+return); one made after the last drain is dropped.
 
 The episode's lifecycle surface on the dwelling: `snapshot_state()` returns
 the episode's state as the checkpoint blob (the checkpoint's own versioned
