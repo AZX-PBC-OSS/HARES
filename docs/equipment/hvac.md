@@ -460,9 +460,12 @@ Minimum cycle time prevents rapid cycling via `last_mode_switch_at` timestamp.
 
 ### Operating Model
 
-- On/off based on relative humidity deadband (default +/-0.05 around target)
-- Biquadratic performance curves for water removal and energy factor vs (zone DB, RH)
-- Actual removal = `rated_water_removal_l_day * fraction_load * multiplier(T, RH)`
+- On/off based on relative humidity deadband (default +/-0.0125 around target, a 2.5% total band)
+- Biquadratic performance curves for water removal (CAP-FT) and energy factor (EF-FT) vs (zone dry-bulb, RH fraction): the raw Winkler (2011) map OpenStudio-HPXML applies to a standalone `ZoneHVAC:Dehumidifier:DX` unit (NREL/TP-5500-52791, Table 10). The runtime evaluates the curves raw, with no rated-point division: the operating capacity is `rated_capacity * fraction_served * CAP_FT(T, RH)`, the delivered moisture is that capacity times `PLR`, and the operating energy factor is `rated_EF * EF_FT(T, RH)`.
+- Part-load factor: `PLF = 0.90 + 0.10 * PLR`, clamped to `[0.7, 1.0]`, and `RTF = PLR / PLF` (OpenStudio-HPXML `DXDH-PLF-fPLR`), modelling single-speed cycling loss.
+- Compressor operating limits: `[10.0, 40.0] C` inlet dry-bulb, inclusive; outside the band the unit locks out.
+- Thermodynamic cutoff: a finite non-positive CAP-FT or EF-FT curve output, or a zero served-load fraction, stops the unit for the step (zero water, zero latent, `PLR = RTF = 0`, `PLF = 1.0`) while preserving the off-cycle parasitic draw and the humidistat hysteresis. A finite non-positive curve shutoff warns once per initialization.
+- Non-finite zone temperature, RH, bus voltage, or curve output fails the step closed with `HaresError::InvariantViolation` before any port or state commit.
 
 ### Thermal Effect
 

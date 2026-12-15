@@ -21,16 +21,19 @@ use crate::{Equipment, EquipmentConfig, EquipmentRegistry, load_versioned, try_s
 
 use super::ac_config::DehumidifierConfig;
 use super::dehumidifier_defaults::{
-    DEFAULT_ENERGY_FACTOR_CURVE, DEFAULT_WATER_REMOVAL_CURVE, RATED_DB_C, RATED_RH,
+    DEFAULT_CURVE_DB_BOUNDS_C, DEFAULT_CURVE_RH_BOUNDS, DEFAULT_ENERGY_FACTOR_CURVE,
+    DEFAULT_PLF_CURVE_COEFFS, DEFAULT_PLF_MAX, DEFAULT_PLF_MIN, DEFAULT_WATER_REMOVAL_CURVE,
 };
 use super::helpers::{resolve_served_zone, served_zone_ports};
 use crate::config::{constructor_equipment_id, constructor_zone_id, equipment_id_from_config};
 
 // Water density assumed as 1.0 kg/L (constant approximation).
-// EnergyPlus ZoneDehumidifier.cc:723 uses RhoH2O(max(InletAirTemp - 11.0, 1.0))
-// — temperature-dependent water density. At rated conditions (26.7°C) this
-// is ~0.9965 kg/L. The constant 1.0 kg/L introduces ±0.35% error at rated
-// conditions, which is within engineering tolerance for residential simulation.
+// EnergyPlus ZoneDehumidifier.cc:723 uses RhoH2O(max(InletAirTemp - 11.0, 1.0)),
+// a temperature-dependent water density. At 15.7 C that function returns
+// 998.951388651686 kg/m^3 = 0.998951388652 kg/L (0.104861134831% below
+// 1.0 kg/L, per Psychrometrics.hh:1635-1650). The constant 1.0 kg/L is within
+// 0.105% of that density and within engineering tolerance for residential
+// simulation.
 const KG_PER_LITER_WATER: f64 = 1.0;
 const HOURS_PER_DAY: f64 = 24.0;
 const MINUTES_PER_HOUR: f64 = 60.0;
@@ -42,44 +45,27 @@ const DEFAULT_TARGET_RH_FRACTION: f64 = 0.50;
 // Engineering choice: 2.5% total deadband (±1.25% half-width) is a common
 // residential dehumidifier hysteresis specification. No primary standard (ASHRAE
 // HoF, AHAM DH-1, or EnergyPlus) prescribes a specific default RH deadband value
-// for standalone dehumidifiers. This value is set below the typical 3–5%
+// for standalone dehumidifiers. This value is set below the typical 3-5%
 // factory-set range to prioritise tighter humidity control over cycle duration.
 // If a standards-mandated default is identified, that value should replace this.
 const DEFAULT_DEADBAND_HALF_WIDTH_RH_FRACTION: f64 = 0.0125;
 const RH_MIN_FRACTION: f64 = 0.0;
 const RH_MAX_FRACTION: f64 = 1.0;
-// Default dry-bulb operating bounds. HPXML does not tag the AHAM DH-1 edition;
-// the rated conditions are:
-//   DH-1-2008 (legacy, pre-2019): 26.7°C DB (80°F) / 60% RH
-//   DH-1-2017 / DH-1-2022 (current, per 10 CFR Part 430 Appendix X1):
-//     18.3°C DB (65°F) / 60% RH for portable; 22.8°C DB (73°F) / 60% RH for whole-home
-const DEFAULT_DB_BOUNDS_C: (f64, f64) = (10.0, 40.0);
-// Default inlet air temperature operating limits for the dehumidifier compressor.
-// EnergyPlus ZoneDehumidifier.cc:687–688 gates the unit when inlet air temperature
-// is outside [MinInletAirTemp, MaxInletAirTemp].
-// EnergyPlus IDD schema v4.2 (`Energy+.idd.in:36987`): fields N4 "Minimum Dry-Bulb
-// Temperature for Dehumidifier Operation" default 10.0°C and N5 "Maximum Dry-Bulb
-// Temperature for Dehumidifier Operation" default 35.0°C. These are the
-// `MinInletAirTemp` / `MaxInletAirTemp` operating-lockout fields on the
-// `ZoneHVAC:Dehumidifier:DX` object, distinct from the `Curve:Biquadratic`
-// calibration domain (21.0°C / 32.22°C, see T-1703).
-// EnergyPlus `vendors/EnergyPlus/idd/Energy+.idd.in` (v4.2).
+// Default inlet air temperature operating limits for the dehumidifier
+// compressor. OpenStudio-HPXML `hvac.rb` sets
+// `setMinimumDryBulbTemperatureforDehumidifierOperation(10)` and
+// `setMaximumDryBulbTemperatureforDehumidifierOperation(40)`; EnergyPlus
+// ZoneDehumidifier.cc:687-688 gates the unit when the inlet air temperature
+// falls outside [MinInletAirTemp, MaxInletAirTemp]. The limits are inclusive:
+// a unit at exactly 10.0 C or 40.0 C still operates, and `None` disables a
+// limit.
 const DEFAULT_MIN_OPERATING_TEMP_C: f64 = 10.0;
-const DEFAULT_MAX_OPERATING_TEMP_C: f64 = 35.0;
-const DEFAULT_RH_BOUNDS: (f64, f64) = (RH_MIN_FRACTION, RH_MAX_FRACTION);
+const DEFAULT_MAX_OPERATING_TEMP_C: f64 = 40.0;
 
 const WATTS_PER_KILOWATT_HOUR: f64 = 3_600_000.0;
-const DEFAULT_NORMALIZED_CURVE: [f64; 6] = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-
-// Default PLF identity curve: PLF = 1.0 for all PLR (no cycling loss).
-// EnergyPlus defaults to PLF = 1.0 when no PartLoadCurve is configured
-// on the ZoneHVAC:Dehumidifier:DX object (ZoneDehumidifier.cc lines 763–767).
-// Users can supply custom cubic coefficients via `DehumidifierConfig::
-// part_load_curve_coeffs` to model cycling degradation.
-const DEFAULT_PLF_CURVE_COEFFS: [f64; 4] = [1.0, 0.0, 0.0, 0.0];
-// PLF lower clamp per EnergyPlus ZoneDehumidifier.cc lines 769–808.
-const DEFAULT_PLF_MIN: f64 = 0.7;
-const DEFAULT_PLF_MAX: f64 = 1.0;
+// Identity curve for the pre-init state, before `init` installs the default
+// Winkler curves; `init` always runs before the first step.
+const PRE_INIT_IDENTITY_CURVE: [f64; 6] = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
 
 const KEY_MIN_RH: &str = "min_rh";
 const KEY_MAX_RH: &str = "max_rh";
@@ -131,7 +117,7 @@ struct PerformanceSnapshot {
     /// scaled by the off-cycle fraction. EnergyPlus ZoneDehumidifier.cc:901:
     /// OffCycleParasiticElecPower = (1 - RunTimeFraction) * OffCycleParasiticLoad.
     /// Carried on the snapshot (not read from config) so the grid-outage gate
-    /// in `step()` zeroes it alongside `electric_power_w` — telemetry and port
+    /// in `step()` zeroes it alongside `electric_power_w` - telemetry and port
     /// contribution must never diverge.
     parasitic_electric_w: f64,
     /// The step's reference-voltage draw [W]: the on-cycle share at the
@@ -163,9 +149,11 @@ pub struct Dehumidifier {
     max_rh: f64,
     water_removal_curve: BiquadraticCurve,
     energy_factor_curve: BiquadraticCurve,
-    water_removal_curve_rated_value: f64,
-    energy_factor_curve_rated_value: f64,
     accumulated_water_removal_l: f64,
+    /// Whether the one-shot warning for a finite non-positive curve shutoff
+    /// has fired since the last `init`. Transient diagnostic state, never
+    /// serialized in [`DehumidifierState`].
+    nonpositive_curve_warned: bool,
     /// Cubic part-load curve coefficients [C0, C1, C2, C3] mapping PLR → PLF.
     part_load_curve_coeffs: [f64; 4],
     /// Lower clamp for PLF (part-load factor).
@@ -176,7 +164,7 @@ pub struct Dehumidifier {
     /// crankcase heater) is drawn continuously. EnergyPlus
     /// `ZoneDehumidifier.hh:93` accepts `OffCycleParasiticLoad` as user input
     /// and applies it to the off-cycle portion of each timestep
-    /// (`ZoneDehumidifier.cc:852, 880–886`).
+    /// (`ZoneDehumidifier.cc:852, 880-886`).
     ///
     /// When `is_on == true`, the on-cycle rated power (via energy factor) already
     /// includes the parasitic implicitly; the parasitic is only applied to the
@@ -244,24 +232,23 @@ impl Dehumidifier {
             min_rh: DEFAULT_TARGET_RH_FRACTION - DEFAULT_DEADBAND_HALF_WIDTH_RH_FRACTION,
             max_rh: DEFAULT_TARGET_RH_FRACTION + DEFAULT_DEADBAND_HALF_WIDTH_RH_FRACTION,
             water_removal_curve: BiquadraticCurve {
-                coeffs: DEFAULT_NORMALIZED_CURVE,
-                x1_bounds: DEFAULT_DB_BOUNDS_C,
-                x2_bounds: DEFAULT_RH_BOUNDS,
+                coeffs: PRE_INIT_IDENTITY_CURVE,
+                x1_bounds: DEFAULT_CURVE_DB_BOUNDS_C,
+                x2_bounds: DEFAULT_CURVE_RH_BOUNDS,
                 warn_on_clamp: false,
                 output_min: None,
                 output_max: None,
             },
             energy_factor_curve: BiquadraticCurve {
-                coeffs: DEFAULT_NORMALIZED_CURVE,
-                x1_bounds: DEFAULT_DB_BOUNDS_C,
-                x2_bounds: DEFAULT_RH_BOUNDS,
+                coeffs: PRE_INIT_IDENTITY_CURVE,
+                x1_bounds: DEFAULT_CURVE_DB_BOUNDS_C,
+                x2_bounds: DEFAULT_CURVE_RH_BOUNDS,
                 warn_on_clamp: false,
                 output_min: None,
                 output_max: None,
             },
-            water_removal_curve_rated_value: 1.0,
-            energy_factor_curve_rated_value: 1.0,
             accumulated_water_removal_l: 0.0,
+            nonpositive_curve_warned: false,
             part_load_curve_coeffs: DEFAULT_PLF_CURVE_COEFFS,
             plf_min: DEFAULT_PLF_MIN,
             off_cycle_parasitic_load_w: None,
@@ -296,32 +283,105 @@ impl Dehumidifier {
         };
     }
 
+    /// The off-cycle face of the unit: no moisture removed, no latent load,
+    /// zero PLR and RTF, and the configured off-cycle parasitic draw preserved
+    /// as both electric and sensible heat. Used whenever the unit is off and
+    /// whenever a finite non-positive curve output or a zero served load forces
+    /// the thermodynamic cutoff.
+    fn inactive_snapshot(parasitic: f64) -> PerformanceSnapshot {
+        PerformanceSnapshot {
+            water_removal_l_day: 0.0,
+            electric_power_w: parasitic,
+            latent_removal_w: 0.0,
+            sensible_gain_w: parasitic,
+            plr: 0.0,
+            plf: 1.0,
+            rtf: 0.0,
+            parasitic_electric_w: parasitic,
+            // The parasitic draw is added outside the unit row's
+            // voltage response, so the off-cycle moment's reference
+            // draw is the parasitic itself (a flat response of 1.0).
+            nominal_electric_w: parasitic,
+        }
+    }
+
     fn performance_snapshot(
-        &self,
+        &mut self,
         zone_temp_c: f64,
         zone_rh: f64,
         bus_voltage_pu: f64,
-    ) -> PerformanceSnapshot {
+    ) -> crate::Result<PerformanceSnapshot> {
+        // Fail closed on a non-finite boundary input before any curve
+        // evaluation, state change, or port write. A NaN or infinite zone
+        // temperature, RH, or bus voltage would otherwise propagate into
+        // telemetry, ports, and the checkpoint.
+        for (check_name, value) in [
+            ("dehumidifier_zone_temp_finite", zone_temp_c),
+            ("dehumidifier_zone_rh_finite", zone_rh),
+            ("dehumidifier_bus_voltage_finite", bus_voltage_pu),
+        ] {
+            if !value.is_finite() {
+                return Err(HaresError::InvariantViolation {
+                    check_name: check_name.to_string(),
+                    value,
+                    tolerance: 0.0,
+                });
+            }
+        }
+
+        let parasitic = self.off_cycle_parasitic_load_w.unwrap_or(0.0);
         if !self.is_on {
-            let parasitic = self.off_cycle_parasitic_load_w.unwrap_or(0.0);
-            return PerformanceSnapshot {
-                water_removal_l_day: 0.0,
-                electric_power_w: parasitic,
-                latent_removal_w: 0.0,
-                sensible_gain_w: parasitic,
-                plr: 0.0,
-                plf: 1.0,
-                rtf: 0.0,
-                parasitic_electric_w: parasitic,
-                // The parasitic draw is added outside the unit row's
-                // voltage response, so the off-cycle moment's reference
-                // draw is the parasitic itself (a flat response of 1.0).
-                nominal_electric_w: parasitic,
-            };
+            return Ok(Self::inactive_snapshot(parasitic));
+        }
+
+        // ---- Raw curve evaluation ---------------------------------------
+        // EnergyPlus ZoneDehumidifier.cc:710, 735, 748, 776 and
+        // OpenStudio-HPXML hvac.rb:1564-1575 multiply the rated capacity and
+        // energy factor directly by the raw biquadratic output; there is no
+        // rated-point division.
+        let wr_multiplier = self.water_removal_curve.evaluate(zone_temp_c, zone_rh);
+        let ef_multiplier = self.energy_factor_curve.evaluate(zone_temp_c, zone_rh);
+        if !wr_multiplier.is_finite() || !ef_multiplier.is_finite() {
+            return Err(HaresError::InvariantViolation {
+                check_name: "dehumidifier_curve_output_finite".to_string(),
+                value: if wr_multiplier.is_finite() {
+                    ef_multiplier
+                } else {
+                    wr_multiplier
+                },
+                tolerance: 0.0,
+            });
+        }
+
+        // ---- Thermodynamic cutoff ---------------------------------------
+        // EnergyPlus ZoneDehumidifier.cc:712-774 forces PLR = 0, RTF = 0,
+        // latent = 0, and electric_on = 0 whenever the curve output is
+        // non-positive (the unit cannot remove moisture at that state); HARES
+        // applies the same shutoff when the config serves no load. The unit
+        // returns to the off-cycle face without latching `is_on`, so the
+        // humidistat hysteresis survives the cutoff. A finite non-positive
+        // curve shutoff warns once per init so a mis-set condition is visible
+        // without flooding the log every step.
+        if wr_multiplier <= 0.0 || ef_multiplier <= 0.0 {
+            if !self.nonpositive_curve_warned {
+                self.nonpositive_curve_warned = true;
+                tracing::warn!(
+                    equipment = %self.descriptor.name,
+                    temp_c = zone_temp_c,
+                    rh = zone_rh,
+                    wr_multiplier,
+                    ef_multiplier,
+                    "dehumidifier shut off: curve output non-positive (thermodynamic cutoff)"
+                );
+            }
+            return Ok(Self::inactive_snapshot(parasitic));
+        }
+        if self.fraction_load_served <= 0.0 {
+            return Ok(Self::inactive_snapshot(parasitic));
         }
 
         // ---- PLR: part-load ratio ---------------------------------------
-        // EnergyPlus CalcZoneDehumidifier lines 726–731:
+        // EnergyPlus CalcZoneDehumidifier lines 726-731:
         //   PLR = max(0.0, min(1.0, -QZnDehumidReq / WaterRemovalMassRate))
         //
         // Under normal operation (no mode override) HARES approximates the
@@ -337,24 +397,24 @@ impl Dehumidifier {
         };
 
         // ---- PLF: part-load factor (cycling efficiency) ------------------
-        // EnergyPlus CalcZoneDehumidifier lines 763–767:
+        // EnergyPlus CalcZoneDehumidifier lines 763-767:
         //   PLF = PartLoadCurve->value(PLR)   if curve present
         //   PLF = 1.0                         otherwise (no degradation)
         //
-        // HARES defaults to the identity cubic [1,0,0,0] giving PLF = 1.0 at
-        // all PLR, matching the EnergyPlus default. Users can supply custom
+        // HARES defaults to the OpenStudio-HPXML linear curve
+        // [0.90, 0.10, 0, 0] (PLF = 0.90 + 0.10 PLR). Users can supply custom
         // coefficients via DehumidifierConfig::part_load_curve_coeffs.
         let plf_raw = cubic(&self.part_load_curve_coeffs, plr);
 
-        // EnergyPlus CalcZoneDehumidifier lines 769–808: clamps PLF to
+        // EnergyPlus CalcZoneDehumidifier lines 769-808: clamps PLF to
         // [0.7, 1.0] and then separately handles PLF < PLR by resetting
         // RTF to 1.0.  HARES deviates from that sequential strategy by
         // instead clamping PLF to [plf_min.max(plr), 1.0], guaranteeing
-        // PLF ≥ PLR structurally so RTF ≤ 1.0 without a downstream branch.
+        // PLF >= PLR structurally so RTF <= 1.0 without a downstream branch.
         let plf = plf_raw.clamp(self.plf_min.max(plr), DEFAULT_PLF_MAX);
 
         // ---- RTF: runtime fraction --------------------------------------
-        // EnergyPlus CalcZoneDehumidifier lines 810–831:
+        // EnergyPlus CalcZoneDehumidifier lines 810-831:
         //   if (PLF > 0.0 && PLF >= PLR) RunTimeFraction = PLR / PLF
         //   else                         RunTimeFraction = 1.0
         let rtf = if plf > 0.0 && plf >= plr {
@@ -363,40 +423,23 @@ impl Dehumidifier {
             1.0
         };
 
-        let wr_multiplier = evaluate_normalized_curve(
-            &self.water_removal_curve,
-            self.water_removal_curve_rated_value,
-            zone_temp_c,
-            zone_rh,
-        );
-        let ef_multiplier = evaluate_normalized_curve(
-            &self.energy_factor_curve,
-            self.energy_factor_curve_rated_value,
-            zone_temp_c,
-            zone_rh,
-        );
-
         let water_removal_l_day =
-            (self.rated_water_removal_l_day * self.fraction_load_served * wr_multiplier).max(0.0);
-        let energy_factor_l_kwh = (self.rated_energy_factor_l_kwh * ef_multiplier).max(0.0);
+            self.rated_water_removal_l_day * self.fraction_load_served * wr_multiplier;
+        let energy_factor_l_kwh = self.rated_energy_factor_l_kwh * ef_multiplier;
 
         // EnergyPlus CalcZoneDehumidifier lines 850, 852: average electric power
         // is on-cycle power (ElectricPowerOnCycle, line 850) scaled by runtime
         // fraction (RTF) as part of the blend at line 852.
         // EnergyPlus CalcZoneDehumidifier line 855: latent (moisture) output
-        // is scaled by PLR, not RTF — the two scalars are independent.
+        // is scaled by PLR, not RTF, so the two scalars are independent.
         let water_removal_kg_s = water_removal_l_day * KG_PER_LITER_WATER / SECONDS_PER_DAY;
-        let electric_power_w_on = if energy_factor_l_kwh > 0.0 {
-            water_removal_kg_s * WATTS_PER_KILOWATT_HOUR / energy_factor_l_kwh
-        } else {
-            0.0
-        };
-        // EnergyPlus CalcZoneDehumidifier lines 852, 880–886: off-cycle
+        let electric_power_w_on =
+            water_removal_kg_s * WATTS_PER_KILOWATT_HOUR / energy_factor_l_kwh;
+        // EnergyPlus CalcZoneDehumidifier lines 852, 880-886: off-cycle
         // parasitic load is applied to the off-cycle fraction (1 - RTF).
         // The on-cycle rated power (via energy factor) already includes
         // parasitic implicitly, so parasitic is only added to the off-cycle
         // portion to avoid double-counting.
-        let parasitic = self.off_cycle_parasitic_load_w.unwrap_or(0.0);
         // The declared deep-sag response (docs/PHYSICS_DECISIONS.md, the
         // deep-sag entry): the on-cycle compressor draw evaluates the unit
         // row (the recorded Hajagos & Danai cooling row, as fitted) at the
@@ -412,7 +455,7 @@ impl Dehumidifier {
         let latent_removal_w = water_removal_kg_s_avg * LATENT_HEAT_VAPORISATION_0C_J_KG;
         let sensible_gain_w = latent_removal_w + electric_power_w;
 
-        PerformanceSnapshot {
+        Ok(PerformanceSnapshot {
             water_removal_l_day: water_removal_l_day * plr,
             electric_power_w,
             latent_removal_w,
@@ -428,7 +471,7 @@ impl Dehumidifier {
             // reference voltage plus the parasitic share the response never
             // scales.
             nominal_electric_w: electric_power_w_on * rtf + parasitic * (1.0 - rtf),
-        }
+        })
     }
 
     fn write_step_telemetry(&mut self, snapshot: PerformanceSnapshot) {
@@ -552,59 +595,46 @@ impl Dehumidifier {
         self.max_rh = (self.target_rh + DEFAULT_DEADBAND_HALF_WIDTH_RH_FRACTION)
             .clamp(RH_MIN_FRACTION, RH_MAX_FRACTION);
 
-        // Use default dehumidifier biquadratic curves sourced from EnergyPlus
-        // ZoneHVAC:Dehumidifier:DX (WindACRHControl.idf), adapted from RH-% to
-        // RH-fraction domain.  Identity [1,0,0,0,0,0] is available as a
-        // last-resort fallback in new() for the pre-init state.
+        // Use the default OpenStudio-HPXML Winkler (2011) biquadratic curves
+        // (crates/hares-equipment/src/hvac/dehumidifier_defaults.rs). The
+        // runtime evaluates them raw, with no rated-point division. The
+        // identity [1,0,0,0,0,0] is available as a last-resort fallback in
+        // new() for the pre-init state.
         self.water_removal_curve = BiquadraticCurve {
             coeffs: DEFAULT_WATER_REMOVAL_CURVE,
-            x1_bounds: DEFAULT_DB_BOUNDS_C,
-            x2_bounds: DEFAULT_RH_BOUNDS,
+            x1_bounds: DEFAULT_CURVE_DB_BOUNDS_C,
+            x2_bounds: DEFAULT_CURVE_RH_BOUNDS,
             warn_on_clamp: false,
             output_min: None,
             output_max: None,
         };
         self.energy_factor_curve = BiquadraticCurve {
             coeffs: DEFAULT_ENERGY_FACTOR_CURVE,
-            x1_bounds: DEFAULT_DB_BOUNDS_C,
-            x2_bounds: DEFAULT_RH_BOUNDS,
+            x1_bounds: DEFAULT_CURVE_DB_BOUNDS_C,
+            x2_bounds: DEFAULT_CURVE_RH_BOUNDS,
             warn_on_clamp: false,
             output_min: None,
             output_max: None,
         };
-        // Compute normalisation divisors at the EnergyPlus rated condition
-        // (26.7°C / 60 %RH) so that rated_capacity_liters_per_day passes
-        // through unchanged at the design point.  Both curves are normalised
-        // to ≈1.0 at the rating point; the evaluated value self-corrects for
-        // any minor deviation.
-        self.water_removal_curve_rated_value =
-            self.water_removal_curve.evaluate(RATED_DB_C, RATED_RH);
-        self.energy_factor_curve_rated_value =
-            self.energy_factor_curve.evaluate(RATED_DB_C, RATED_RH);
-
-        #[cfg(feature = "observe")]
-        {
-            tracing::debug!(
-                equipment = %self.descriptor.name,
-                rating_type = "EF",
-                normalisation_temperature_c = RATED_DB_C,
-                normalisation_rh = RATED_RH,
-                "dehumidifier using single-condition Energy Factor (EF) model; \
-                 normalised at AHAM DH-1-2008 rated condition (26.7°C, 60% RH)"
-            );
-        }
 
         Ok(())
     }
 
     /// Check PLF/RTF part-load bounds.
     ///
-    /// EnergyPlus CalcZoneDehumidifier lines 769–808 require
-    /// `0.7 ≤ PLF ≤ 1.0` and `0 ≤ RTF ≤ 1`. Runs in every build profile:
-    /// a part-load factor outside the bounds is a physics violation, not a
-    /// debug-only concern.
+    /// EnergyPlus CalcZoneDehumidifier lines 769-808 require
+    /// `0.7 <= PLF <= 1.0` and `0 <= RTF <= 1`. Runs in every build profile:
+    /// a part-load factor outside the bounds, or non-finite, is a physics
+    /// violation, not a debug-only concern.
     fn check_part_load_bounds(&self, plf: f64, rtf: f64) -> crate::Result<()> {
         use hares_types::HaresError;
+        if !plf.is_finite() {
+            return Err(HaresError::InvariantViolation {
+                check_name: "dehumidifier_plf_finite".to_string(),
+                value: plf,
+                tolerance: 0.0,
+            });
+        }
         if plf < self.plf_min || plf > 1.0 {
             return Err(HaresError::InvariantViolation {
                 check_name: "dehumidifier_plf_bounds".to_string(),
@@ -682,6 +712,7 @@ impl Equipment for Dehumidifier {
         self.is_on = false;
         self.mode_override = None;
         self.accumulated_water_removal_l = 0.0;
+        self.nonpositive_curve_warned = false;
         self.zip = crate::config::resolve_reactive_zip(config)?;
         self.zip_pf_cache = hares_physics::zip::PowerFactorCache::new(self.zip.pf);
         self.telemetry = default_telemetry();
@@ -709,7 +740,7 @@ impl Equipment for Dehumidifier {
     fn prepare_control(&mut self, _env: &EnvironmentState) {}
 
     fn update_control(&mut self, env: &EnvironmentState) -> OperatingMode {
-        // Grid outage: a de-energized bus removes the compressor/fan supply —
+        // Grid outage: a de-energized bus removes the compressor/fan supply -
         // force off before humidistat control (WH precedent). Humidistat
         // hysteresis resumes once power returns. Islanded homes keep an
         // energized bus and are not affected. See docs/outage-behavior.md.
@@ -742,7 +773,7 @@ impl Equipment for Dehumidifier {
             .and_then(|id| env.zones.iter().find(|z| z.id == id));
         if let Some(zone_state) = zone {
             // Inlet air temperature operating limits per EnergyPlus
-            // ZoneDehumidifier.cc:687–688: lock out the compressor when
+            // ZoneDehumidifier.cc:687-688: lock out the compressor when
             // the inlet air temperature is outside [MinInletAirTemp, MaxInletAirTemp].
             // Low-temperature lockout prevents evaporator freeze-up;
             // high-temperature lockout provides compressor thermal protection.
@@ -805,16 +836,25 @@ impl Equipment for Dehumidifier {
             .find(|z| z.id == zone_id)
             .ok_or_else(|| HaresError::Equipment(format!("zone {} not found", zone_id.0)))?;
 
+        // The RH accessor normalizes a NaN humidity ratio to its minimum
+        // before the curve guard runs, so reject the stored input itself.
+        if !zone.humidity_ratio.is_finite() {
+            return Err(HaresError::InvariantViolation {
+                check_name: "dehumidifier_zone_rh_finite".to_string(),
+                value: zone.humidity_ratio,
+                tolerance: 0.0,
+            });
+        }
         let pressure_pa = env.weather.pressure_pa();
         let rh = hares_physics::psychrometrics::zone_relative_humidity(zone, pressure_pa);
         let raw = self.performance_snapshot(
             zone.temperature_c,
             rh.clamp(RH_MIN_FRACTION, RH_MAX_FRACTION),
             env.grid.bus_voltage_pu(self.electrical_bus_id()),
-        );
+        )?;
         // Grid outage guard: off-cycle parasitic load (standby electronics,
         // controls, crankcase heater) must not be drawn from a de-energized
-        // bus — matches the tankless.rs (lines 455-459), resistance.rs
+        // bus - matches the tankless.rs (lines 455-459), resistance.rs
         // (lines 488-491), and heat_pump_wh.rs (lines 784-790) precedent.
         // update_control already forces is_on=false when the bus is
         // de-energized; this guard zeroes the parasitic contribution that
@@ -891,7 +931,7 @@ impl Equipment for Dehumidifier {
         // 0.96). The dehumidifier is a sealed unit whose energy-factor model
         // never splits the small internal fan from the compressor, so the
         // single-component whole-unit pf is deliberate (unlike ducted HVAC,
-        // which computes Q per component — see `hvac::reactive`).
+        // which computes Q per component - see `hvac::reactive`).
         let reactive_power_var = self.zip.reactive_var_cached(
             &self.zip_pf_cache,
             snapshot.electric_power_w,
@@ -927,6 +967,15 @@ impl Equipment for Dehumidifier {
         let water_removed_l = snapshot.water_removal_l_day * dt.as_secs_f64() / SECONDS_PER_DAY;
         self.accumulated_water_removal_l += water_removed_l.max(0.0);
         let electric_w = snapshot.electric_power_w.max(0.0);
+        // Publish a mode consistent with the step's actual flows, as
+        // `validate_core_contract` requires: an off-cycle step that still draws
+        // the parasitic load is `Standby`, never `Off` with non-zero power, and
+        // an active step with zero flow resolves to `Standby`.
+        let published_mode = if snapshot.rtf == 0.0 && electric_w > 0.0 {
+            OperatingMode::Standby
+        } else {
+            self.operating_mode.resolve_idle(electric_w > 0.0, None)
+        };
         self.write_step_telemetry(snapshot);
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.reactive_power_kvar,
@@ -958,7 +1007,7 @@ impl Equipment for Dehumidifier {
                 latent_cooling_w: None,
             },
             state: CoreState {
-                operating_mode: Some(self.operating_mode),
+                operating_mode: Some(published_mode),
                 soc: None,
                 speed_index: None,
                 setpoint_c: None,
@@ -1022,7 +1071,7 @@ impl Equipment for Dehumidifier {
         };
         // The checkpoint carries no committed electric power (only the
         // `is_on` dispatch and the RH control state), so the restore
-        // publishes zero flow — and the mode must be resolved to the
+        // publishes zero flow - and the mode must be resolved to the
         // zero-flow truth the same way (active → `Standby`, which the
         // mode/flow guard does not count as active), keeping
         // `update_control` (which reports `self.operating_mode`) and the
@@ -1049,16 +1098,16 @@ impl Equipment for Dehumidifier {
         });
         self.core_output = CoreOutput {
             // Rebuild the restore-instant output from the persisted state
-            // — the zero-flow truth: the checkpoint does not carry the
+            // - the zero-flow truth: the checkpoint does not carry the
             // committed electric power (only the `is_on` dispatch and the
             // RH control state), so a running checkpoint cannot
             // consistently publish its flow, and an active mode (`Cooling`)
             // with zero flow is a Rule 1 violation. Publish `Off` with zero
-            // flows — the honest restore-instant state; the next step
+            // flows - the honest restore-instant state; the next step
             // re-derives the mode from the restored `is_on` dispatch and
             // recomputes the flow. `CoreOutput::default()` (all fields
             // `None`) violates the presence rules for every declared
-            // capability (ELECTRIC/HAS_MODE/REACTIVE) — the restore
+            // capability (ELECTRIC/HAS_MODE/REACTIVE) - the restore
             // contract is that a checkpoint restores a state
             // `validate_core_contract` accepts.
             flows: CoreFlows {
@@ -1171,19 +1220,6 @@ fn resolve_rh_band(
         min.clamp(RH_MIN_FRACTION, RH_MAX_FRACTION),
         max.clamp(RH_MIN_FRACTION, RH_MAX_FRACTION),
     ))
-}
-
-fn evaluate_normalized_curve(
-    curve: &BiquadraticCurve,
-    rated_value: f64,
-    dry_bulb_c: f64,
-    rh_fraction: f64,
-) -> f64 {
-    let value = curve.evaluate(dry_bulb_c, rh_fraction);
-    if !value.is_finite() || rated_value <= 0.0 || !rated_value.is_finite() {
-        return 0.0;
-    }
-    (value / rated_value).max(0.0)
 }
 
 fn default_telemetry() -> Telemetry {
@@ -1404,7 +1440,7 @@ mod tests {
         assert_eq!(slots.thermal[0].latent_gain_w, 0.0);
     }
 
-    /// Grid outage (de-energized bus): compressor/fan have no supply —
+    /// Grid outage (de-energized bus): compressor/fan have no supply -
     /// forced off at the control level even at high RH. Islanded homes keep
     /// dehumidifying; humidistat control resumes on restoration.
     #[test]
@@ -1523,8 +1559,12 @@ mod tests {
         assert_eq!(eq.update_control(&env(0.50)), OperatingMode::Off);
     }
 
+    /// At the AHAM rated condition (80 F / 60 % RH) the raw Winkler (2011)
+    /// curves multiply the rated capacity and energy factor directly: the
+    /// reference CAP-FT is 0.985984733 and EF-FT is 0.984755502, with no
+    /// rated-point renormalization.
     #[test]
-    fn rated_condition_reproduces_rated_outputs() {
+    fn rated_condition_outputs_follow_the_raw_curves() {
         let cfg = config();
         let mut eq = Dehumidifier::new(cfg.clone());
         eq.init(&cfg, &env(0.60)).unwrap();
@@ -1538,13 +1578,17 @@ mod tests {
         let electric_power_w = eq.telemetry().get(tk::ELECTRIC_POWER_W).unwrap();
         let latent_removal_w = eq.telemetry().get(tk::LATENT_REMOVAL_W).unwrap();
 
-        // 70 pints/day → liters/day (raw path converts from pints; uom uses 4.731765E-4 m³/pint = 0.4731765 L/pint)
+        // 70 pints/day to liters/day (uom uses 4.731765E-4 m^3/pint = 0.4731765 L/pint).
         let rated_l_day = 70.0 * 0.473_176_5;
-        approx_eq(water_l_day, rated_l_day);
+        let wr_multiplier = 0.985_984_733_000;
+        let ef_multiplier = 0.984_755_502_000;
+        approx_eq(water_l_day, rated_l_day * wr_multiplier);
 
-        let expected_electric_w = (rated_l_day / SECONDS_PER_DAY) * 3_600_000.0 / 2.0;
+        let expected_electric_w =
+            (rated_l_day * wr_multiplier / SECONDS_PER_DAY) * 3_600_000.0 / (2.0 * ef_multiplier);
         approx_eq(electric_power_w, expected_electric_w);
-        let expected_latent_w = (rated_l_day / SECONDS_PER_DAY) * LATENT_HEAT_VAPORISATION_0C_J_KG;
+        let expected_latent_w =
+            (rated_l_day * wr_multiplier / SECONDS_PER_DAY) * LATENT_HEAT_VAPORISATION_0C_J_KG;
         approx_eq(latent_removal_w, expected_latent_w);
     }
 
@@ -1605,10 +1649,10 @@ mod tests {
     /// Checkpoint restore contract: a restored core output must satisfy the
     /// workspace's own `validate_core_contract` (presence rules and the
     /// mode/flow guard). Pre-fix, the restore published
-    /// `CoreOutput::default()` — all fields `None` against the declared
+    /// `CoreOutput::default()` - all fields `None` against the declared
     /// ELECTRIC/HAS_MODE/REACTIVE capabilities. The dehumidifier's
     /// checkpoint carries no committed power, so the restore publishes the
-    /// zero-flow truth (mode `Off`) — the same face the fix implements.
+    /// zero-flow truth (mode `Off`) - the same face the fix implements.
     #[test]
     fn restored_checkpoint_output_satisfies_the_core_contract() {
         let cfg = config();
@@ -1790,17 +1834,14 @@ mod tests {
         assert_eq!(slots.electrical.load_power_w, 0.0);
     }
 
-    /// Regression test for ticket 001: the dehumidifier must use the same h_fg constant
-    /// as the humidity solver so that moisture mass round-trips without systematic error.
+    /// The dehumidifier must use the same h_fg constant as the humidity solver
+    /// so that moisture mass round-trips without systematic error.
     ///
     /// The dehumidifier writes `latent_gain_w = -water_removal_kg_s * h_fg_dehumidifier`
     /// to the thermal port. The humidity solver converts back via:
     ///   delta_w = latent_gain_w * dt / (h_fg_solver * rho * V)
     /// For the moisture mass to round-trip (delta_w * rho * V == water_removal_kg_s * dt)
-    /// both h_fg values must be identical. With the current bug, h_fg_dehumidifier = 2_454_000
-    /// but h_fg_solver = 2_501_000, creating a ~1.9% systematic error.
-    ///
-    /// This test FAILS until the fix in ticket 001 (Phase 1) is applied.
+    /// both h_fg values must be identical.
     #[test]
     fn dehumidifier_h_fg_matches_physics_constant() {
         use hares_physics::constants::LATENT_HEAT_VAPORISATION_0C_J_KG;
@@ -1828,7 +1869,7 @@ mod tests {
             (implied_h_fg - LATENT_HEAT_VAPORISATION_0C_J_KG).abs() < 1.0,
             "dehumidifier uses h_fg = {implied_h_fg:.0} J/kg but humidity solver uses \
              LATENT_HEAT_VAPORISATION_0C_J_KG = {LATENT_HEAT_VAPORISATION_0C_J_KG:.0} J/kg; \
-             this creates a {:.2}% moisture mass balance error (ticket 001)",
+             this creates a {:.2}% moisture mass balance error",
             ((implied_h_fg - LATENT_HEAT_VAPORISATION_0C_J_KG).abs()
                 / LATENT_HEAT_VAPORISATION_0C_J_KG)
                 * 100.0
@@ -1862,7 +1903,7 @@ mod tests {
             "expected non-zero sensible gain but got {sensible}"
         );
 
-        // InternalGain bucket must be zero — the dehumidifier is not a passive gain.
+        // InternalGain bucket must be zero - the dehumidifier is not a passive gain.
         let internal_gain_bucket =
             slots.thermal[0].sensible_for_category(ThermalCategory::InternalGain);
         assert_eq!(
@@ -1881,7 +1922,7 @@ mod tests {
     /// removal at 10°C than at the EnergyPlus rated condition (26.7°C / 60% RH).
     #[test]
     fn water_removal_decreases_below_rated_temperature() {
-        // Rated condition: 26.7°C / 60% RH — should give full capacity.
+        // Rated condition: 26.7°C / 60% RH - should give full capacity.
         let cfg = config();
         let mut eq_rated = Dehumidifier::new(cfg.clone());
         eq_rated.init(&cfg, &env(0.60)).unwrap();
@@ -1896,9 +1937,9 @@ mod tests {
             .unwrap();
         let wr_rated = eq_rated.telemetry().get(tk::WATER_REMOVAL_L_DAY).unwrap();
 
-        // Cold condition: 10°C / 60% RH — refrigerant cycle is less effective,
+        // Cold condition: 10°C / 60% RH - refrigerant cycle is less effective,
         // so water removal must be strictly less than at rated conditions.
-        // Disable temperature lockout for this test — it validates curve shape
+        // Disable temperature lockout for this test - it validates curve shape
         // at low temperature, not the operating limit gate.
         let mut eq_cold = Dehumidifier::new(cfg.clone());
         eq_cold.init(&cfg, &env(0.60)).unwrap();
@@ -1927,11 +1968,11 @@ mod tests {
         );
     }
 
-    /// At the EnergyPlus rated condition (26.7°C / 60% RH), the curve output
-    /// normalised by `rated_value` must equal exactly 1.0 so that
-    /// `rated_capacity_liters_per_day` passes through unchanged.
+    /// At the AHAM rated condition (80 F / 60 % RH) the raw Winkler CAP-FT
+    /// curve returns 0.985984733, so the rated capacity is multiplied by that
+    /// value: the runtime no longer divides by a rated-point reference.
     #[test]
-    fn water_removal_at_rated_condition_equals_rated_capacity() {
+    fn water_removal_at_rated_condition_follows_the_raw_curve() {
         let cfg = config();
         let mut eq = Dehumidifier::new(cfg.clone());
         eq.init(&cfg, &env(0.60)).unwrap();
@@ -1946,12 +1987,7 @@ mod tests {
 
         let wr = eq.telemetry().get(tk::WATER_REMOVAL_L_DAY).unwrap();
         let rated = 70.0 * 0.473_176_5;
-        let rel_err = (wr - rated).abs() / rated;
-        assert!(
-            rel_err < 1e-9,
-            "water removal at rated condition must equal rated capacity \
-             ({rated:.4} L/day) but got {wr:.4} L/day (rel_err={rel_err:.2e})"
-        );
+        approx_eq(wr, rated * 0.985_984_733_000);
     }
 
     /// Default deadband is 2.5% total (±1.25%) at the default 50% RH target.
@@ -1970,10 +2006,9 @@ mod tests {
 
     // ── PLF cycling model tests ──────────────────────────────────────────
 
-    /// At continuous full load (PLR = 1.0), PLF must equal 1.0 and RTF must
-    /// equal 1.0. The unit must produce the same water removal, electric power,
-    /// latent removal, and sensible gain as it would under the pre-PLF binary-on
-    /// model (i.e. no cycling degradation at full load).
+    /// At continuous full load (PLR = 1.0) the default OpenStudio-HPXML PLF
+    /// curve returns 1.0, so PLF and RTF are both 1.0 and the step's output is
+    /// the raw curve product with no cycling penalty.
     #[test]
     fn plf_at_full_load_is_identity() {
         let cfg = config();
@@ -1992,20 +2027,17 @@ mod tests {
         approx_eq(plf, 1.0);
         approx_eq(rtf, 1.0);
 
-        // Verify full-load output matches the rated capacity:
-        // At PLR=1.0, PLF=1.0, RTF=1.0 the output must equal the pre-PLF
-        // binary-on output.  The rated_condition_reproduces_rated_outputs test
-        // already validates this path; here we assert that the PLF model
-        // introduces identity scaling at full load.
+        // At PLR = 1.0 the PLF curve contributes no derating, so the output is
+        // the raw Winkler CAP-FT product at 80 F / 60 % RH.
         let water_l_day = eq.telemetry().get(tk::WATER_REMOVAL_L_DAY).unwrap();
         let rated_l_day = 70.0 * 0.473_176_5;
-        approx_eq(water_l_day, rated_l_day);
+        approx_eq(water_l_day, rated_l_day * 0.985_984_733_000);
     }
 
-    /// At part load (PLR ≈ 0.5), the default identity PLF curve gives 1.0.
-    /// The runtime fraction is PLR / PLF = 0.5 / 1.0 = 0.5.
+    /// At part load (PLR = 0.5) the default OpenStudio-HPXML PLF curve gives
+    /// `0.90 + 0.10 * 0.5 = 0.95`, so RTF = PLR / PLF = 0.526315789474.
     #[test]
-    fn plf_clamping_at_half_load() {
+    fn plf_default_curve_at_half_load() {
         let cfg = config();
         let mut eq = Dehumidifier::new(cfg.clone());
         eq.init(&cfg, &env(0.53)).unwrap();
@@ -2021,23 +2053,15 @@ mod tests {
         let plf = eq.telemetry().get(tk::PART_LOAD_FACTOR).unwrap();
         let rtf = eq.telemetry().get(tk::RUNTIME_FRACTION).unwrap();
 
-        // PLR ≈ 0.5 because RH is at the midpoint of the deadband:
+        // PLR = 0.5 because RH is at the midpoint of the deadband:
         // plr = (0.50 - 0.4875) / (0.5125 - 0.4875) = 0.0125 / 0.025 = 0.5
         approx_eq(plr, 0.5);
+        approx_eq(plf, 0.95);
+        approx_eq(rtf, 0.5 / 0.95);
 
-        // PLF at PLR=0.5 via identity cubic [1.0, 0.0, 0.0, 0.0]:
-        // PLF = 1.0 for all PLR; clamped to [0.7, 1.0] → 1.0
-        approx_eq(plf, 1.0);
-
-        // RTF = PLR / PLF = 0.5 / 1.0 = 0.5
-        approx_eq(rtf, 0.5);
-
-        // Water removal at RTF=0.5: rated * 0.5 (plus curve factors at 0.50 RH)
+        // Water removal scales by PLR, so at half load it is well below rated.
         let wr_rated = 70.0 * 0.473_176_5;
         let wr_observed = eq.telemetry().get(tk::WATER_REMOVAL_L_DAY).unwrap();
-        // At 0.50 RH (vs rated 0.60 RH) the curve decreases output.
-        // Water removal is scaled by PLR (0.5) per EnergyPlus line 858;
-        // since PLF=1.0 and RTF=0.5 at this point the scalars coincide.
         assert!(
             wr_observed < wr_rated * 0.6,
             "water removal at half load ({wr_observed:.4}) should be well below \
@@ -2179,7 +2203,7 @@ mod tests {
 
         let wr_full_load = eq.telemetry().get(tk::WATER_REMOVAL_L_DAY).unwrap();
         let rated_l_day = 70.0 * 0.473_176_5;
-        approx_eq(wr_full_load, rated_l_day);
+        approx_eq(wr_full_load, rated_l_day * 0.985_984_733_000);
 
         // ── Test 2: Part load, PLF=0.7 constant curve ────────────────────
         // PLF = 0.7 + 0·PLR + 0·PLR² + 0·PLR³ = 0.7 for all PLR.
@@ -2375,9 +2399,9 @@ mod tests {
         );
     }
 
-    /// Rule R1 regression: the power factor affects only Q. Twin instances —
+    /// Rule R1 regression: the power factor affects only Q. Twin instances -
     /// one with the class pf 0.96, one with a constant-power sidecar override
-    /// (pf 0 sentinel) — must produce bit-identical real power at every step
+    /// (pf 0 sentinel) - must produce bit-identical real power at every step
     /// and voltage.
     #[test]
     fn dehumidifier_real_power_follows_the_row_and_reactive_follows_pf() {
@@ -2540,19 +2564,15 @@ mod tests {
         }
     }
 
-    /// PLF curve defaults to constant 1.0 when not provided by the user,
-    /// producing RTF = PLR (no cycling loss).
-    ///
-    /// EnergyPlus ZoneDehumidifier.cc lines 763–767: when no PartLoadCurve
-    /// is configured, PLF = 1.0.
+    /// The default PLF curve is the OpenStudio-HPXML linear form
+    /// `PLF = 0.90 + 0.10 * PLR`, so at part load RTF = PLR / PLF exceeds PLR
+    /// (a cycling penalty). At PLR = 0.75, PLF = 0.975 and RTF = 0.769230...
     #[test]
-    fn plf_curve_default_identity_gives_rtf_equals_plr() {
-        let cfg = config(); // part_load_curve_coeffs: None → identity default
+    fn plf_curve_default_is_the_hpxml_linear_form() {
+        let cfg = config(); // part_load_curve_coeffs: None -> OpenStudio-HPXML default
         let mut eq = Dehumidifier::new(cfg.clone());
         eq.init(&cfg, &env(0.53)).unwrap();
 
-        // At PLR ≈ 0.75 (rh = 0.50625), identity curve gives PLF = 1.0,
-        // so RTF = 0.75 = PLR (no cycling loss).
         eq.update_control(&env(0.53));
         eq.update_control(&env(0.50625));
         let mut slots = ports();
@@ -2563,10 +2583,13 @@ mod tests {
         let plf = eq.telemetry().get(tk::PART_LOAD_FACTOR).unwrap();
         let rtf = eq.telemetry().get(tk::RUNTIME_FRACTION).unwrap();
 
-        approx_eq(plf, 1.0);
-        approx_eq(rtf, plr);
-        // RTF = PLR means no cycling penalty — the unit is derated only by PLR,
-        // not by an additional PLF factor.
+        approx_eq(plr, 0.75);
+        approx_eq(plf, 0.975);
+        approx_eq(rtf, 0.75 / 0.975);
+        assert!(
+            rtf > plr,
+            "cycling loss must make RTF exceed PLR at part load"
+        );
     }
 
     /// Providing `integrated_energy_factor` without `energy_factor` must
@@ -2575,7 +2598,7 @@ mod tests {
     /// At rated conditions (26.7°C / 60% RH, PLR=1.0, RTF=1.0), the
     /// electric power directly reflects the energy factor used. If IEF=3.0
     /// were accepted, power would be ~460 W; with the correct default EF=1.8,
-    /// power is ~767 W — matching a control dehumidifier with no EF set.
+    /// power is ~767 W - matching a control dehumidifier with no EF set.
     #[test]
     fn ief_only_falls_back_to_default_ef() {
         let cfg_ief_only = EquipmentConfig::from_typed(
@@ -2642,7 +2665,7 @@ mod tests {
     /// must use `energy_factor` and ignore `integrated_energy_factor`.
     ///
     /// If IEF=3.0 were erroneously used, power would be ~460 W at rated
-    /// conditions. With EF=2.0 correctly selected, power is ~690 W — matching
+    /// conditions. With EF=2.0 correctly selected, power is ~690 W - matching
     /// a control dehumidifier with EF=2.0 and no IEF.
     #[test]
     fn both_ef_and_ief_uses_ef() {
@@ -2781,7 +2804,7 @@ mod tests {
         let power_none = eq_none.telemetry().get(tk::ELECTRIC_POWER_W).unwrap();
         approx_eq(power_parasitic, power_none);
         // EnergyPlus ZoneDehumidifier.cc:901: reported parasitic power is
-        // (1 - RTF) * configured load — zero at full load (RTF = 1.0), not
+        // (1 - RTF) * configured load - zero at full load (RTF = 1.0), not
         // the configured nameplate value.
         assert_eq!(
             eq_parasitic.telemetry().get(tk::PARASITIC_ELECTRIC_W),
@@ -2822,7 +2845,7 @@ mod tests {
 
     /// Inlet air temperature below the minimum operating temperature forces
     /// `is_on = false` even when RH is above the deadband upper threshold.
-    /// EnergyPlus ZoneDehumidifier.cc:687–688: `InletAirTemp < MinInletAirTemp`
+    /// EnergyPlus ZoneDehumidifier.cc:687-688: `InletAirTemp < MinInletAirTemp`
     /// disables the unit.
     #[test]
     fn temp_below_min_operating_forces_is_on_false() {
@@ -2854,16 +2877,16 @@ mod tests {
     fn temp_above_max_operating_forces_is_on_false() {
         let cfg = config();
         let mut eq = Dehumidifier::new(cfg.clone());
-        eq.init(&cfg, &env_with_temp(40.0, 0.60)).unwrap();
+        eq.init(&cfg, &env_with_temp(40.1, 0.60)).unwrap();
 
-        // 40°C is above the default max_operating_temp_c of 35.0°C.
-        let mode = eq.update_control(&env_with_temp(40.0, 0.60));
+        // 40.1 C is above the default max_operating_temp_c of 40.0 C.
+        let mode = eq.update_control(&env_with_temp(40.1, 0.60));
         assert_eq!(mode, OperatingMode::Off, "unit must be off above max temp");
         assert_eq!(eq.telemetry().get(tk::IS_ON), Some(0.0));
 
         let mut slots = ports();
         eq.step(
-            &env_with_temp(40.0, 0.60),
+            &env_with_temp(40.1, 0.60),
             Duration::from_secs(60),
             &mut slots,
         )
@@ -2880,7 +2903,7 @@ mod tests {
         let mut eq = Dehumidifier::new(cfg.clone());
         eq.init(&cfg, &env_with_temp(25.0, 0.60)).unwrap();
 
-        // 25°C is within the default [10.0, 35.0]°C range.
+        // 25 C is within the default [10.0, 40.0] C range.
         let mode = eq.update_control(&env_with_temp(25.0, 0.60));
         assert_eq!(
             mode,
@@ -2909,7 +2932,7 @@ mod tests {
         let mut eq = Dehumidifier::new(cfg.clone());
         eq.init(&cfg, &env(0.60)).unwrap();
 
-        // Override internal limits to None — lockout disabled.
+        // Override internal limits to None - lockout disabled.
         eq.min_operating_temp_c = None;
         eq.max_operating_temp_c = None;
 
@@ -2943,7 +2966,7 @@ mod tests {
     /// blend through the compressor row publishes the row's 1.145 at 0.5 pu
     /// for a moment whose true response is (a x 1.145 + b) / (a + b). The
     /// fixture runs a partial-load on-cycle moment at RH 0.50 (plr 0.5, rtf
-    /// 0.5 with the identity PLF curve) beside a 30 W parasitic.
+    /// 0.5 / 0.95 with the default PLF curve) beside a 30 W parasitic.
     #[test]
     fn part_load_moment_reports_the_assembled_blend_not_the_compressor_row() {
         let make_cfg = || {
@@ -3061,5 +3084,490 @@ mod tests {
             !eq.is_on,
             "hysteresis must hold the committed pre-step off state inside the band"
         );
+    }
+
+    // ── Thermodynamic cutoff, non-finite fail-closed, and operating bounds ──
+
+    /// A full-override dehumidifier with an optional off-cycle parasitic load
+    /// and served-load fraction, for the cutoff and failure tests.
+    fn cutoff_config(parasitic_w: Option<f64>, fraction_served: Option<f64>) -> EquipmentConfig {
+        EquipmentConfig::from_typed(
+            "Cutoff Test".to_string(),
+            "Dehumidifier".to_string(),
+            crate::DehumidifierConfig {
+                equipment_id: Some(9),
+                zone_id: Some(1),
+                capacity_liters_per_day: Some(70.0 * 0.473_176_5),
+                energy_factor: Some(2.0),
+                integrated_energy_factor: None,
+                fraction_served,
+                target_rh: Some(50.0),
+                part_load_curve_coeffs: None,
+                plf_min: None,
+                off_cycle_parasitic_load_w: parasitic_w,
+                min_operating_temp_c: None,
+                max_operating_temp_c: None,
+            },
+        )
+        .unwrap()
+    }
+
+    fn count_curve_cutoff_warnings<F: FnOnce()>(f: F) -> usize {
+        let capture = crate::tracing_capture::WarningCapture::new("curve output non-positive");
+        {
+            let _guard = capture.install();
+            f();
+        }
+        capture.count()
+    }
+
+    /// A finite non-positive water-removal curve (14 C / 35 % RH under the raw
+    /// Winkler map) is the thermodynamic cutoff: no moisture, no latent load,
+    /// zero PLR/RTF, PLF 1.0, and the off-cycle parasitic preserved. The unit
+    /// stays on (`is_on` untouched) so the humidistat hysteresis survives, and
+    /// the published mode is `Standby`, which `validate_core_contract` accepts.
+    #[test]
+    fn nonpositive_water_removal_curve_cuts_off_cleanly() {
+        let cfg = cutoff_config(Some(5.0), None);
+        let mut eq = Dehumidifier::new(cfg.clone());
+        eq.init(&cfg, &env(0.60)).unwrap();
+        eq.apply_control(&ControlSignal::ModeOverride {
+            mode: OperatingMode::Cooling,
+        })
+        .unwrap();
+        let cold = env_with_temp(14.0, 0.35);
+        assert_eq!(eq.update_control(&cold), OperatingMode::Cooling);
+
+        let mut slots = ports();
+        eq.step(&cold, Duration::from_secs(60), &mut slots).unwrap();
+
+        assert_eq!(eq.telemetry().get(tk::WATER_REMOVAL_L_DAY), Some(0.0));
+        assert_eq!(eq.telemetry().get(tk::LATENT_REMOVAL_W), Some(0.0));
+        assert_eq!(eq.telemetry().get(tk::PART_LOAD_RATIO), Some(0.0));
+        assert_eq!(eq.telemetry().get(tk::PART_LOAD_FACTOR), Some(1.0));
+        assert_eq!(eq.telemetry().get(tk::RUNTIME_FRACTION), Some(0.0));
+        assert_eq!(eq.telemetry().get(tk::ELECTRIC_POWER_W), Some(5.0));
+        assert_eq!(eq.telemetry().get(tk::SENSIBLE_GAIN_W), Some(5.0));
+        assert_eq!(eq.telemetry().get(tk::PARASITIC_ELECTRIC_W), Some(5.0));
+        assert_eq!(slots.electrical.load_power_w, 5.0);
+        assert_eq!(slots.thermal[0].sensible_gain_w, 5.0);
+        assert_eq!(slots.thermal[0].latent_gain_w, 0.0);
+        assert_eq!(slots.humidity[0].moisture_mass_flow_kg_s, 0.0);
+        assert!(eq.is_on, "the cutoff must not latch is_on off");
+        assert_eq!(
+            eq.core_output().state.operating_mode,
+            Some(OperatingMode::Standby),
+            "an off-cycle step drawing the parasitic is Standby"
+        );
+        hares_types::validate_core_contract(eq.descriptor(), eq.core_output(), &mut Vec::new())
+            .expect("the cutoff output must satisfy the core contract");
+    }
+
+    #[test]
+    fn nonpositive_curve_cutoff_preserves_humidistat_hysteresis() {
+        let mut typed = cutoff_config(Some(5.0), None)
+            .typed::<crate::DehumidifierConfig>()
+            .expect("dehumidifier config")
+            .clone();
+        typed.target_rh = Some(30.0);
+        let cfg = EquipmentConfig::from_typed(
+            "Cutoff Hysteresis".to_string(),
+            "Dehumidifier".to_string(),
+            typed,
+        )
+        .expect("config");
+        let mut eq = Dehumidifier::new(cfg.clone());
+        eq.init(&cfg, &env(0.60)).unwrap();
+        let warm = env(0.35);
+        let cold = env_with_temp(14.0, 0.35);
+
+        assert_eq!(eq.update_control(&warm), OperatingMode::Cooling);
+        assert_eq!(eq.update_control(&cold), OperatingMode::Cooling);
+        let mut slots = ports();
+        eq.step(&cold, Duration::from_secs(60), &mut slots).unwrap();
+        assert_eq!(eq.telemetry().get(tk::WATER_REMOVAL_L_DAY), Some(0.0));
+        assert!(eq.is_on);
+
+        assert_eq!(eq.update_control(&warm), OperatingMode::Cooling);
+        let mut slots = ports();
+        eq.step(&warm, Duration::from_secs(60), &mut slots).unwrap();
+        assert!(eq.telemetry().get(tk::WATER_REMOVAL_L_DAY).unwrap() > 0.0);
+    }
+
+    /// A finite non-positive energy-factor curve (45 C / 10 % RH) is the same
+    /// thermodynamic cutoff. The default 40 C operating bound is disabled so
+    /// the curve, not the lockout, is what shuts the unit off.
+    #[test]
+    fn nonpositive_energy_factor_curve_cuts_off_cleanly() {
+        let cfg = cutoff_config(Some(5.0), None);
+        let mut eq = Dehumidifier::new(cfg.clone());
+        eq.init(&cfg, &env(0.60)).unwrap();
+        eq.max_operating_temp_c = None;
+        eq.apply_control(&ControlSignal::ModeOverride {
+            mode: OperatingMode::Cooling,
+        })
+        .unwrap();
+        let hot = env_with_temp(45.0, 0.10);
+        assert_eq!(eq.update_control(&hot), OperatingMode::Cooling);
+
+        let mut slots = ports();
+        eq.step(&hot, Duration::from_secs(60), &mut slots).unwrap();
+
+        assert_eq!(eq.telemetry().get(tk::WATER_REMOVAL_L_DAY), Some(0.0));
+        assert_eq!(eq.telemetry().get(tk::LATENT_REMOVAL_W), Some(0.0));
+        assert_eq!(eq.telemetry().get(tk::RUNTIME_FRACTION), Some(0.0));
+        assert_eq!(eq.telemetry().get(tk::ELECTRIC_POWER_W), Some(5.0));
+        assert_eq!(eq.telemetry().get(tk::SENSIBLE_GAIN_W), Some(5.0));
+        hares_types::validate_core_contract(eq.descriptor(), eq.core_output(), &mut Vec::new())
+            .expect("the cutoff output must satisfy the core contract");
+    }
+
+    /// A zero served-load fraction returns the same inactive face without a
+    /// curve warning: the config, not a non-positive curve, forced the shutoff.
+    #[test]
+    fn zero_served_load_cuts_off_without_a_curve_warning() {
+        let cfg = cutoff_config(Some(5.0), Some(0.0));
+        let mut eq = Dehumidifier::new(cfg.clone());
+        eq.init(&cfg, &env(0.60)).unwrap();
+        eq.update_control(&env(0.60));
+
+        let warning_count = count_curve_cutoff_warnings(|| {
+            let mut slots = ports();
+            eq.step(&env(0.60), Duration::from_secs(60), &mut slots)
+                .unwrap();
+        });
+        assert_eq!(eq.telemetry().get(tk::WATER_REMOVAL_L_DAY), Some(0.0));
+        assert_eq!(eq.telemetry().get(tk::RUNTIME_FRACTION), Some(0.0));
+        assert_eq!(eq.telemetry().get(tk::ELECTRIC_POWER_W), Some(5.0));
+        assert_eq!(
+            warning_count, 0,
+            "a zero served load is not a non-positive curve shutoff"
+        );
+    }
+
+    /// A zero-parasitic cutoff still publishes a contract-valid mode: the
+    /// active override with zero flow resolves to `Standby`.
+    #[test]
+    fn zero_parasitic_cutoff_publishes_standby() {
+        let cfg = cutoff_config(None, None);
+        let mut eq = Dehumidifier::new(cfg.clone());
+        eq.init(&cfg, &env(0.60)).unwrap();
+        eq.apply_control(&ControlSignal::ModeOverride {
+            mode: OperatingMode::Cooling,
+        })
+        .unwrap();
+        let cold = env_with_temp(14.0, 0.35);
+        eq.update_control(&cold);
+
+        let mut slots = ports();
+        eq.step(&cold, Duration::from_secs(60), &mut slots).unwrap();
+
+        assert_eq!(eq.telemetry().get(tk::ELECTRIC_POWER_W), Some(0.0));
+        assert_eq!(
+            eq.core_output().state.operating_mode,
+            Some(OperatingMode::Standby)
+        );
+        hares_types::validate_core_contract(eq.descriptor(), eq.core_output(), &mut Vec::new())
+            .expect("a zero-power cutoff must still satisfy the core contract");
+    }
+
+    /// The one-shot warning fires once per init across repeated shutoff steps,
+    /// and a re-init resets it.
+    #[test]
+    fn nonpositive_curve_cutoff_warns_once_per_init() {
+        let cfg = cutoff_config(Some(5.0), None);
+        let cold = env_with_temp(14.0, 0.35);
+        let shut_off_repeatedly = |eq: &mut Dehumidifier| {
+            eq.apply_control(&ControlSignal::ModeOverride {
+                mode: OperatingMode::Cooling,
+            })
+            .unwrap();
+            eq.update_control(&cold);
+            for _ in 0..3 {
+                let mut slots = ports();
+                eq.step(&cold, Duration::from_secs(60), &mut slots).unwrap();
+            }
+        };
+
+        let warning_count = count_curve_cutoff_warnings(|| {
+            let mut eq = Dehumidifier::new(cfg.clone());
+            eq.init(&cfg, &env(0.60)).unwrap();
+            shut_off_repeatedly(&mut eq);
+            // A re-init resets the transient one-shot flag.
+            eq.init(&cfg, &env(0.60)).unwrap();
+            shut_off_repeatedly(&mut eq);
+        });
+        assert_eq!(
+            warning_count, 2,
+            "one warning per init across repeated shutoff steps"
+        );
+    }
+
+    fn assert_step_fails_closed(
+        eq: &mut Dehumidifier,
+        environment: &EnvironmentState,
+        expected_check: &str,
+    ) {
+        let mut slots = ports();
+        let err = eq
+            .step(environment, Duration::from_secs(60), &mut slots)
+            .expect_err("a non-finite input must fail closed");
+        match err {
+            hares_types::HaresError::InvariantViolation { check_name, .. } => {
+                assert_eq!(check_name, expected_check);
+            }
+            other => panic!("expected InvariantViolation, got {other:?}"),
+        }
+        assert_eq!(slots.electrical.load_power_w, 0.0);
+        assert_eq!(slots.thermal[0].sensible_gain_w, 0.0);
+        assert_eq!(slots.thermal[0].latent_gain_w, 0.0);
+        assert_eq!(slots.humidity[0].moisture_mass_flow_kg_s, 0.0);
+        assert!(
+            eq.core_output().flows.electric_w.is_none(),
+            "a failed step must not commit a core output"
+        );
+        assert_eq!(eq.nominal_electric_draw_w(), None);
+        assert_eq!(
+            eq.accumulated_water_removal_l, 0.0,
+            "a failed step must not accumulate removed water"
+        );
+    }
+
+    #[test]
+    fn non_finite_zone_temperature_fails_closed() {
+        let cfg = config();
+        let mut eq = Dehumidifier::new(cfg.clone());
+        eq.init(&cfg, &env(0.60)).unwrap();
+        let mut environment = env(0.60);
+        environment.zones[0].temperature_c = f64::NAN;
+        assert_step_fails_closed(&mut eq, &environment, "dehumidifier_zone_temp_finite");
+    }
+
+    #[test]
+    fn non_finite_zone_humidity_fails_closed() {
+        let cfg = config();
+        let mut eq = Dehumidifier::new(cfg.clone());
+        eq.init(&cfg, &env(0.60)).unwrap();
+        let mut environment = env(0.60);
+        environment.zones[0].humidity_ratio = f64::INFINITY;
+        assert_step_fails_closed(&mut eq, &environment, "dehumidifier_zone_rh_finite");
+    }
+
+    #[test]
+    fn nan_zone_humidity_ratio_fails_closed() {
+        let cfg = config();
+        let mut eq = Dehumidifier::new(cfg.clone());
+        eq.init(&cfg, &env(0.60)).unwrap();
+        let mut environment = env(0.60);
+        environment.zones[0].humidity_ratio = f64::NAN;
+        assert_step_fails_closed(&mut eq, &environment, "dehumidifier_zone_rh_finite");
+    }
+
+    #[test]
+    fn non_finite_bus_voltage_fails_closed() {
+        let cfg = config();
+        let mut eq = Dehumidifier::new(cfg.clone());
+        eq.init(&cfg, &env(0.60)).unwrap();
+        let mut environment = env(0.60);
+        environment.grid.voltage_pu = f64::INFINITY;
+        assert_step_fails_closed(&mut eq, &environment, "dehumidifier_bus_voltage_finite");
+    }
+
+    #[test]
+    fn non_finite_curve_output_fails_closed() {
+        let cfg = config();
+        let mut eq = Dehumidifier::new(cfg.clone());
+        eq.init(&cfg, &env(0.60)).unwrap();
+        eq.update_control(&env(0.60));
+        // The default curve coefficients are compile-time constants, so corrupt
+        // one to reach the defensive finiteness branch.
+        eq.water_removal_curve.coeffs[0] = f64::NAN;
+        assert_step_fails_closed(&mut eq, &env(0.60), "dehumidifier_curve_output_finite");
+    }
+
+    #[test]
+    fn non_finite_energy_factor_curve_output_fails_closed() {
+        let cfg = config();
+        let mut eq = Dehumidifier::new(cfg.clone());
+        eq.init(&cfg, &env(0.60)).unwrap();
+        eq.update_control(&env(0.60));
+        eq.energy_factor_curve.coeffs[0] = f64::INFINITY;
+        assert_step_fails_closed(&mut eq, &env(0.60), "dehumidifier_curve_output_finite");
+    }
+
+    #[test]
+    fn non_finite_curve_failure_preserves_prior_step_and_ports() {
+        let cfg = config();
+        let mut eq = Dehumidifier::new(cfg.clone());
+        eq.init(&cfg, &env(0.60)).unwrap();
+        eq.update_control(&env(0.60));
+        let mut slots = ports();
+        eq.step(&env(0.60), Duration::from_secs(60), &mut slots)
+            .unwrap();
+
+        let state_before = eq.save_state().unwrap();
+        let telemetry_before = eq.telemetry().clone();
+        let core_before = eq.core_output().clone();
+        let nominal_before = eq.nominal_electric_draw_w();
+        eq.water_removal_curve.coeffs[0] = f64::NAN;
+
+        let mut slots = ports();
+        slots.electrical.load_power_w = 17.0;
+        slots.electrical.reactive_power_var = 3.0;
+        slots.thermal[0].sensible_gain_w = 23.0;
+        slots.thermal[0].latent_gain_w = -7.0;
+        slots.humidity[0].moisture_mass_flow_kg_s = 0.01;
+        let err = eq
+            .step(&env(0.60), Duration::from_secs(60), &mut slots)
+            .expect_err("a non-finite curve must reject the step");
+        assert!(matches!(
+            err,
+            hares_types::HaresError::InvariantViolation { .. }
+        ));
+        assert_eq!(slots.electrical.load_power_w, 17.0);
+        assert_eq!(slots.electrical.reactive_power_var, 3.0);
+        assert_eq!(slots.thermal[0].sensible_gain_w, 23.0);
+        assert_eq!(slots.thermal[0].latent_gain_w, -7.0);
+        assert_eq!(slots.humidity[0].moisture_mass_flow_kg_s, 0.01);
+        assert_eq!(eq.save_state().unwrap(), state_before);
+        assert_eq!(eq.telemetry(), &telemetry_before);
+        assert_eq!(eq.core_output(), &core_before);
+        assert_eq!(eq.nominal_electric_draw_w(), nominal_before);
+    }
+
+    #[test]
+    fn curve_warning_state_stays_out_of_checkpoint() {
+        let cfg = cutoff_config(Some(5.0), None);
+        let mut eq = Dehumidifier::new(cfg.clone());
+        eq.init(&cfg, &env(0.60)).unwrap();
+        eq.apply_control(&ControlSignal::ModeOverride {
+            mode: OperatingMode::Cooling,
+        })
+        .unwrap();
+        let cold = env_with_temp(14.0, 0.35);
+        eq.update_control(&cold);
+        let state_before = eq.save_state().unwrap();
+
+        let warning_count = count_curve_cutoff_warnings(|| {
+            let mut slots = ports();
+            eq.step(&cold, Duration::from_secs(60), &mut slots).unwrap();
+        });
+        assert_eq!(warning_count, 1);
+        assert_eq!(
+            eq.save_state().unwrap(),
+            state_before,
+            "the transient warning latch must not change the checkpoint"
+        );
+        assert_eq!(
+            &state_before[..4],
+            &Dehumidifier::checkpoint_version().to_le_bytes()
+        );
+        assert_eq!(Dehumidifier::checkpoint_version(), 1);
+    }
+
+    #[test]
+    fn check_part_load_bounds_rejects_non_finite_plf() {
+        let cfg = config();
+        let mut eq = Dehumidifier::new(cfg.clone());
+        eq.init(&cfg, &env(0.60)).unwrap();
+        let err = eq
+            .check_part_load_bounds(f64::NAN, 0.0)
+            .expect_err("a NaN PLF must be rejected");
+        assert!(matches!(
+            err,
+            hares_types::HaresError::InvariantViolation { .. }
+        ));
+        assert!(eq.check_part_load_bounds(1.0, 0.0).is_ok());
+    }
+
+    /// The operating bounds are inclusive: exactly 10.0 C and 40.0 C operate,
+    /// while 9.9 C and 40.1 C lock out. A `None` bound disables that side.
+    #[test]
+    fn operating_temperature_bounds_are_inclusive() {
+        for (temp_c, expected_on) in [(10.0, true), (40.0, true), (9.9, false), (40.1, false)] {
+            let cfg = config();
+            let mut eq = Dehumidifier::new(cfg.clone());
+            eq.init(&cfg, &env(0.60)).unwrap();
+            let mode = eq.update_control(&env_with_temp(temp_c, 0.60));
+            assert_eq!(
+                mode == OperatingMode::Cooling,
+                expected_on,
+                "temperature {temp_c} C: expected on={expected_on}, got {mode:?}"
+            );
+        }
+
+        let cfg = config();
+        let mut eq = Dehumidifier::new(cfg.clone());
+        eq.init(&cfg, &env(0.60)).unwrap();
+        eq.min_operating_temp_c = None;
+        eq.max_operating_temp_c = None;
+        assert_eq!(
+            eq.update_control(&env_with_temp(9.9, 0.60)),
+            OperatingMode::Cooling
+        );
+        assert_eq!(
+            eq.update_control(&env_with_temp(40.1, 0.60)),
+            OperatingMode::Cooling
+        );
+    }
+
+    /// The default PLF curve matches OpenStudio-HPXML's runtime fractions at
+    /// PLR = 0.1, 0.5, and 1.0.
+    #[test]
+    fn default_plf_curve_matches_hpxml_runtime_fractions() {
+        let cases: &[(f64, f64, f64)] = &[
+            (0.49, 0.1, 0.1 / 0.91),
+            (0.50, 0.5, 0.5 / 0.95),
+            (0.5125, 1.0, 1.0),
+        ];
+        for &(zone_rh, expected_plr, expected_rtf) in cases {
+            let cfg = config();
+            let mut eq = Dehumidifier::new(cfg.clone());
+            eq.init(&cfg, &env(0.53)).unwrap();
+            eq.update_control(&env(0.53));
+            eq.update_control(&env(zone_rh));
+            let mut slots = ports();
+            eq.step(&env(zone_rh), Duration::from_secs(60), &mut slots)
+                .unwrap();
+
+            approx_eq(
+                eq.telemetry().get(tk::PART_LOAD_RATIO).unwrap(),
+                expected_plr,
+            );
+            approx_eq(
+                eq.telemetry().get(tk::PART_LOAD_FACTOR).unwrap(),
+                0.90 + 0.10 * expected_plr,
+            );
+            approx_eq(
+                eq.telemetry().get(tk::RUNTIME_FRACTION).unwrap(),
+                expected_rtf,
+            );
+        }
+    }
+
+    /// An explicit identity PLF override restores the no-cycling-loss model.
+    #[test]
+    fn explicit_identity_plf_override_removes_cycling_loss() {
+        let mut typed = config()
+            .typed::<crate::DehumidifierConfig>()
+            .expect("dehumidifier config")
+            .clone();
+        typed.part_load_curve_coeffs = Some([1.0, 0.0, 0.0, 0.0]);
+        let cfg = EquipmentConfig::from_typed(
+            "Identity PLF".to_string(),
+            "Dehumidifier".to_string(),
+            typed,
+        )
+        .expect("config");
+        let mut eq = Dehumidifier::new(cfg.clone());
+        eq.init(&cfg, &env(0.53)).unwrap();
+        eq.update_control(&env(0.53));
+        eq.update_control(&env(0.50));
+        let mut slots = ports();
+        eq.step(&env(0.50), Duration::from_secs(60), &mut slots)
+            .unwrap();
+
+        approx_eq(eq.telemetry().get(tk::PART_LOAD_FACTOR).unwrap(), 1.0);
+        approx_eq(eq.telemetry().get(tk::RUNTIME_FRACTION).unwrap(), 0.5);
     }
 }

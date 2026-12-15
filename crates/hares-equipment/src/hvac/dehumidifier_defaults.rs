@@ -1,146 +1,278 @@
 //! Default biquadratic performance curves for standalone dehumidifiers.
 //!
-//! When no user-supplied curves are provided (via HPXML, config, or test
-//! extras), the dehumidifier init path substitutes these defaults instead of
-//! the identity placeholder `[1, 0, 0, 0, 0, 0]`.
+//! The dehumidifier init path installs these defaults for every standalone
+//! unit; the pre-init identity placeholder never participates in a step.
 //!
-//! Coefficients are sourced from EnergyPlus `ZoneHVAC:Dehumidifier:DX` test
-//! files (`WindACRHControl.idf`, `SingleFamilyHouse_HP_Slab_Dehumidification.idf`)
-//! and adapted for HARES's internal representation:
+//! The coefficients are the generic dehumidifier performance map OpenStudio-HPXML
+//! applies to a standalone `ZoneHVAC:Dehumidifier:DX` unit
+//! (`HPXMLtoOpenStudio/resources/hvac.rb`, the `w_coeff` / `ef_coeff` constants),
+//! from Winkler, Christensen, and Tomerlin (2011), NREL/TP-5500-52791, Table 10.
+//! The runtime evaluates them raw across the full `[-100, 100] C` numerical
+//! envelope the curve declares, unlike the previous EnergyPlus example curve
+//! that was calibrated on a narrow `[21.0, 32.22] C` band and extrapolated: the
+//! rated capacity and energy factor are multiplied directly by the raw curve
+//! output, matching EnergyPlus `ZoneDehumidifier.cc` and OpenStudio-HPXML. The
+//! envelope is a numerical bound, not an empirical validation claim beyond
+//! Winkler's lab matrix.
 //!
-//! EnergyPlus encodes relative humidity as *percent* (0–100) in its
-//! biquadratic curve independent variable.  HARES encodes relative humidity
-//! as a *fraction* (0–1).  The adapted coefficients below are scaled so that
-//! `f(T, rh_fraction)` = `f_ep(T, rh_fraction * 100)` for all (T, rh) in
-//! the domain: a, b, c are unchanged; d *= 100; e *= 10000; f *= 100.
+//! OpenStudio-HPXML encodes relative humidity as *percent* (0 to 100) in its
+//! biquadratic curves. HARES encodes relative humidity as a *fraction* (0 to 1).
+//! The constants below are the upstream percent-RH coefficients scaled so that
+//! `f(T, rh_fraction)` = `f_hpxml(T, rh_fraction * 100)` for all (T, rh) in the
+//! domain: a, b, c are unchanged; d *= 100; e *= 10000; f *= 100.
 //!
-//! Rated conditions per EnergyPlus `ZoneDehumidifier.cc`:
-//!   `RatedInletAirTemp = 26.7` (°C) and `RatedInletAirRH = 60.0` (%).
-//! The rated-temperature constant uses 26.666… = 80°F exactly for numerical
-//! symmetry in test assertions.
+//! Rated conditions per AHAM DH-1-2008 / 10 CFR 430 Appendix X1: 80 F (26.666...
+//! C) dry-bulb and 60 % RH. The rated-temperature constant uses 80 F exactly for
+//! numerical symmetry in test assertions.
 
-/// Default water-removal biquadratic curve coefficients, adapted from EnergyPlus
-/// `ZoneHVAC:Dehumidifier:DX` `WaterRemovalCurve` in `WindACRHControl.idf`.
+/// Default water-removal biquadratic curve coefficients, from OpenStudio-HPXML
+/// `hvac.rb` (Winkler et al. 2011, NREL/TP-5500-52791, Table 10), adapted from
+/// RH-percent to RH-fraction.
 ///
-/// Original EnergyPlus coefficients (RH in %):
-///   [-2.724878664080, 0.100711983591, -0.000990538285,
-///    0.050053043874, -0.000203629282, -0.000341750531]
+/// Original OpenStudio-HPXML coefficients (RH in %):
+///   [-1.162525707, 0.02271469, -0.000113208,
+///    0.021110538, -0.0000693034, 0.000378843]
 pub(super) const DEFAULT_WATER_REMOVAL_CURVE: [f64; 6] = [
-    -2.724_878_664_080,
-    0.100_711_983_591,
-    -0.000_990_538_285,
-    5.005_304_387_4,
-    -2.036_292_82,
-    -0.034_175_053_1,
+    -1.162_525_707,
+    0.022_714_69,
+    -0.000_113_208,
+    2.111_053_8,
+    -0.693_034,
+    0.037_884_3,
 ];
 
-/// Default energy-factor biquadratic curve coefficients, adapted from EnergyPlus
-/// `ZoneHVAC:Dehumidifier:DX` `EnergyFactorCurve` in `WindACRHControl.idf`.
+/// Default energy-factor biquadratic curve coefficients, from OpenStudio-HPXML
+/// `hvac.rb` (Winkler et al. 2011, NREL/TP-5500-52791, Table 10), adapted from
+/// RH-percent to RH-fraction.
 ///
-/// Original EnergyPlus coefficients (RH in %):
-///   [-2.388319068955, 0.093047739452, -0.001369700327,
-///    0.066533716758, -0.000343198063, -0.000562490295]
+/// Original OpenStudio-HPXML coefficients (RH in %):
+///   [-1.902154518, 0.063466565, -0.000622839,
+///    0.039540407, -0.000125637, -0.000176722]
 pub(super) const DEFAULT_ENERGY_FACTOR_CURVE: [f64; 6] = [
-    -2.388_319_068_955,
-    0.093_047_739_452,
-    -0.001_369_700_327,
-    6.653_371_675_8,
-    -3.431_980_63,
-    -0.056_249_029_5,
+    -1.902_154_518,
+    0.063_466_565,
+    -0.000_622_839,
+    3.954_040_7,
+    -1.256_37,
+    -0.017_672_2,
 ];
 
-/// Dry-bulb temperature at the EnergyPlus `ZoneHVAC:Dehumidifier:DX` rated
-/// condition: 26.7°C = 80°F.  Used with `RATED_RH` to normalise the curve
-/// output so that the rated capacity passes through unchanged at the design
-/// condition.
-///
-/// Source: EnergyPlus `ZoneDehumidifier.cc` constant `RatedInletAirTemp(26.7)`.
-pub(super) const RATED_DB_C: f64 = 26.666_666_666_666_7;
+/// Default part-load factor cubic coefficients `[C0, C1, C2, C3]`, from
+/// OpenStudio-HPXML `hvac.rb` (`pl_coeff = [0.90, 0.10, 0.0]`). PLF rises
+/// linearly from 0.90 at zero load to 1.0 at full load, modelling the cyclic
+/// efficiency loss of a single-speed dehumidifier (Winkler et al. 2014,
+/// NREL/TP-5500-61076).
+pub(super) const DEFAULT_PLF_CURVE_COEFFS: [f64; 4] = [0.90, 0.10, 0.0, 0.0];
 
-/// Relative humidity (fraction) at the EnergyPlus `ZoneHVAC:Dehumidifier:DX`
-/// rated condition: 60 %.  Used with `RATED_DB_C` to normalise the curve output.
-///
-/// Source: EnergyPlus `ZoneDehumidifier.cc` constant `RatedInletAirRH(60.0)`.
-pub(super) const RATED_RH: f64 = 0.60;
+/// Lower clamp for the part-load factor, matching OpenStudio-HPXML's
+/// `DXDH-PLF-fPLR` curve `min_y = 0.7` (`hvac.rb`).
+pub(super) const DEFAULT_PLF_MIN: f64 = 0.7;
 
-/// Dry-bulb temperature bounds from the EnergyPlus default dehumidifier curves
-/// (`Minimum Value of x` / `Maximum Value of x` in `Curve:Biquadratic`).
-/// Original: (21.0, 32.22) °C.  Used only in self-tests.
+/// Upper clamp for the part-load factor, matching OpenStudio-HPXML's
+/// `DXDH-PLF-fPLR` curve `max_y = 1.0` (`hvac.rb`).
+pub(super) const DEFAULT_PLF_MAX: f64 = 1.0;
+
+/// Dry-bulb input bounds for the default curves. OpenStudio-HPXML declares
+/// `min_x = -100, max_x = 100` for both curves (`hvac.rb`); these are numerical
+/// envelope bounds, not an empirical validation claim. The compressor operating
+/// lockout (`DEFAULT_MIN_OPERATING_TEMP_C` / `DEFAULT_MAX_OPERATING_TEMP_C`)
+/// keeps the curve inside the physically meaningful range at runtime.
+pub(super) const DEFAULT_CURVE_DB_BOUNDS_C: (f64, f64) = (-100.0, 100.0);
+
+/// Relative-humidity input bounds for the default curves, as a physical
+/// fraction. OpenStudio-HPXML declares `min_y = -100, max_y = 100` on its
+/// percent-RH axis; HARES clamps the fraction to `[0, 1]`.
+pub(super) const DEFAULT_CURVE_RH_BOUNDS: (f64, f64) = (0.0, 1.0);
+
+/// Dry-bulb temperature at the AHAM DH-1 rated condition: 80 F = 26.666... C.
 #[cfg(test)]
-const DEFAULT_DB_BOUNDS_FROM_CURVE_C: (f64, f64) = (21.0, 32.22);
-
-/// Relative-humidity bounds from the EnergyPlus default dehumidifier curves
-/// (`Minimum Value of y` / `Maximum Value of y` in `Curve:Biquadratic`).
-/// Original: (40, 80) %  →  (0.40, 0.80) fraction.  Used only in self-tests.
-#[cfg(test)]
-const DEFAULT_RH_BOUNDS_FROM_CURVE: (f64, f64) = (0.40, 0.80);
+const RATED_DB_C: f64 = (80.0 - 32.0) * 5.0 / 9.0;
 
 #[cfg(test)]
 mod tests {
-    use hares_physics::biquadratic::BiquadraticCurve;
+    use hares_physics::biquadratic::biquadratic;
 
     use super::*;
 
-    /// At the rated condition the raw curve output must be reasonably close to
-    /// 1.0 so the normalisation divisor does not distort the rated capacity.
-    /// EnergyPlus validates 0.90 ≤ curve_val ≤ 1.10 at (26.7°C, 60 %RH).
-    #[test]
-    fn water_removal_at_rated_is_near_unity() {
-        let wr = BiquadraticCurve {
-            coeffs: DEFAULT_WATER_REMOVAL_CURVE,
-            x1_bounds: DEFAULT_DB_BOUNDS_FROM_CURVE_C,
-            x2_bounds: DEFAULT_RH_BOUNDS_FROM_CURVE,
-            warn_on_clamp: false,
-            output_min: None,
-            output_max: None,
-        };
-        let val = wr.evaluate(RATED_DB_C, RATED_RH);
-        assert!(
-            (0.90..=1.10).contains(&val),
-            "water removal curve at rated ({},{}) = {val:.6}, expected 0.90–1.10",
-            RATED_DB_C,
-            RATED_RH,
-        );
+    /// Relative humidity at the AHAM DH-1 rated condition, used only by the
+    /// reference-value table below.
+    const RATED_RH: f64 = 0.60;
+
+    /// The upstream OpenStudio-HPXML coefficients, on the RH-percent axis, kept
+    /// here so the RH-fraction transform is verified against the published
+    /// source rather than against itself.
+    const WATER_REMOVAL_CURVE_RH_PERCENT: [f64; 6] = [
+        -1.162_525_707,
+        0.022_714_69,
+        -0.000_113_208,
+        0.021_110_538,
+        -0.000_069_303_4,
+        0.000_378_843,
+    ];
+    const ENERGY_FACTOR_CURVE_RH_PERCENT: [f64; 6] = [
+        -1.902_154_518,
+        0.063_466_565,
+        -0.000_622_839,
+        0.039_540_407,
+        -0.000_125_637,
+        -0.000_176_722,
+    ];
+
+    fn water_removal(temp_c: f64, rh_fraction: f64) -> f64 {
+        biquadratic(&DEFAULT_WATER_REMOVAL_CURVE, temp_c, rh_fraction)
     }
 
-    /// At the rated condition the energy-factor curve must also be near unity.
-    #[test]
-    fn energy_factor_at_rated_is_near_unity() {
-        let ef = BiquadraticCurve {
-            coeffs: DEFAULT_ENERGY_FACTOR_CURVE,
-            x1_bounds: DEFAULT_DB_BOUNDS_FROM_CURVE_C,
-            x2_bounds: DEFAULT_RH_BOUNDS_FROM_CURVE,
-            warn_on_clamp: false,
-            output_min: None,
-            output_max: None,
-        };
-        let val = ef.evaluate(RATED_DB_C, RATED_RH);
-        assert!(
-            (0.90..=1.10).contains(&val),
-            "energy factor curve at rated ({},{}) = {val:.6}, expected 0.90–1.10",
-            RATED_DB_C,
-            RATED_RH,
-        );
+    fn energy_factor(temp_c: f64, rh_fraction: f64) -> f64 {
+        biquadratic(&DEFAULT_ENERGY_FACTOR_CURVE, temp_c, rh_fraction)
     }
 
-    /// At 10°C / 60 %RH the water removal curve must output substantially less
-    /// than at the rated condition (26.7°C / 60 %RH) — this proves the curve
-    /// encodes temperature dependence.
+    /// Raw Winkler (2011) curve outputs at the plan's reference points. The
+    /// expected values are independent primary-source evaluations, so a change
+    /// to a coefficient fails here with the exact drift.
     #[test]
-    fn water_removal_decreases_at_lower_temperature() {
-        let wr = BiquadraticCurve {
-            coeffs: DEFAULT_WATER_REMOVAL_CURVE,
-            x1_bounds: DEFAULT_DB_BOUNDS_FROM_CURVE_C,
-            x2_bounds: DEFAULT_RH_BOUNDS_FROM_CURVE,
-            warn_on_clamp: false,
-            output_min: None,
-            output_max: None,
-        };
-        let val_rated = wr.evaluate(RATED_DB_C, RATED_RH);
-        let val_cold = wr.evaluate(10.0, 0.60);
-        assert!(
-            val_cold < val_rated,
-            "water removal at 10°C ({val_cold:.6}) must be less than at rated ({val_rated:.6})"
-        );
+    fn raw_winkler_curves_match_the_reference_values() {
+        let cases: &[(&str, f64, f64, f64, f64)] = &[
+            (
+                "80 F / 60 %",
+                RATED_DB_C,
+                RATED_RH,
+                0.985_984_733_000,
+                0.984_755_502_000,
+            ),
+            (
+                "65 F / 60 %",
+                18.333_333_333_333_332,
+                RATED_RH,
+                0.649_727_149_667,
+                0.777_793_085_333,
+            ),
+            (
+                "73 F / 60 %",
+                22.777_777_777_777_78,
+                RATED_RH,
+                0.831_021_208_926,
+                0.898_938_159_407,
+            ),
+            (
+                "26.7 C / 60 %",
+                26.7,
+                RATED_RH,
+                0.987_298_190_880,
+                0.985_409_648_790,
+            ),
+            (
+                "18.3 C / 60 %",
+                18.3,
+                RATED_RH,
+                0.648_350_546_880,
+                0.776_791_532_790,
+            ),
+            (
+                "10 C / 50 %",
+                10.0,
+                0.50,
+                0.124_990_293_000,
+                0.244_794_082_000,
+            ),
+            (
+                "10 C / 60 %",
+                10.0,
+                RATED_RH,
+                0.297_746_233_000,
+                0.484_325_252_000,
+            ),
+            (
+                "21.1 C / 50 %",
+                21.1,
+                0.50,
+                0.548_300_683_320,
+                0.636_181_992_310,
+            ),
+            (
+                "30 C / 80 %",
+                30.0,
+                0.80,
+                1.571_552_273_000,
+                1.376_310_292_000,
+            ),
+            (
+                "35 C / 20 %",
+                35.0,
+                0.20,
+                0.153_488_143_000,
+                0.173_045_422_000,
+            ),
+            (
+                "40 C / 100 %",
+                40.0,
+                1.00,
+                2.498_320_893_000,
+                1.630_748_382_000,
+            ),
+        ];
+
+        for &(label, temp_c, rh, wr_expected, ef_expected) in cases {
+            let wr = water_removal(temp_c, rh);
+            let ef = energy_factor(temp_c, rh);
+            assert!(
+                (wr - wr_expected).abs() < 1e-12,
+                "{label}: water removal = {wr}, expected {wr_expected}"
+            );
+            assert!(
+                (ef - ef_expected).abs() < 1e-12,
+                "{label}: energy factor = {ef}, expected {ef_expected}"
+            );
+        }
+    }
+
+    /// The RH-fraction coefficients must reproduce the upstream RH-percent
+    /// curve exactly (to floating-point rounding) across a dense grid of the
+    /// declared envelope, proving the `d' = 100 d`, `e' = 10000 e`, `f' = 100 f`
+    /// transform.
+    #[test]
+    fn percent_rh_coefficients_agree_with_fraction_coefficients() {
+        let mut temp_c = -100.0;
+        while temp_c <= 100.0 {
+            let mut rh = 0.0;
+            while rh <= 1.0 {
+                let wr_pct = biquadratic(&WATER_REMOVAL_CURVE_RH_PERCENT, temp_c, rh * 100.0);
+                let ef_pct = biquadratic(&ENERGY_FACTOR_CURVE_RH_PERCENT, temp_c, rh * 100.0);
+                assert!(
+                    (wr_pct - water_removal(temp_c, rh)).abs() < 1e-12,
+                    "water removal mismatch at T={temp_c} rh={rh}"
+                );
+                assert!(
+                    (ef_pct - energy_factor(temp_c, rh)).abs() < 1e-12,
+                    "energy factor mismatch at T={temp_c} rh={rh}"
+                );
+                rh += 0.05;
+            }
+            temp_c += 5.0;
+        }
+    }
+
+    /// The default PLF curve is the OpenStudio-HPXML linear form
+    /// `PLF = 0.90 + 0.10 * PLR`, clamped to `[0.7, 1.0]`.
+    #[test]
+    fn default_plf_curve_matches_the_hpxml_linear_form() {
+        assert_eq!(DEFAULT_PLF_CURVE_COEFFS, [0.90, 0.10, 0.0, 0.0]);
+        assert_eq!(DEFAULT_PLF_MIN, 0.7);
+        assert_eq!(DEFAULT_PLF_MAX, 1.0);
+        for (plr, expected) in [(0.0, 0.90), (0.1, 0.91), (0.5, 0.95), (1.0, 1.0)] {
+            let plf = hares_physics::biquadratic::cubic(&DEFAULT_PLF_CURVE_COEFFS, plr)
+                .clamp(DEFAULT_PLF_MIN, DEFAULT_PLF_MAX);
+            assert!(
+                (plf - expected).abs() < 1e-12,
+                "PLF at PLR={plr} = {plf}, expected {expected}"
+            );
+        }
+    }
+
+    /// The default curve bounds are the upstream numerical envelope and the
+    /// physical RH fraction range.
+    #[test]
+    fn default_curve_bounds_match_the_upstream_envelope() {
+        assert_eq!(DEFAULT_CURVE_DB_BOUNDS_C, (-100.0, 100.0));
+        assert_eq!(DEFAULT_CURVE_RH_BOUNDS, (0.0, 1.0));
     }
 }

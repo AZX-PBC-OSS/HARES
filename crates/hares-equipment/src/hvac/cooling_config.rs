@@ -573,7 +573,7 @@ impl RoomAcConfig {
     /// Returns `None` when `eir` is zero or non-finite, leaving the caller to
     /// choose a static fallback.
     ///
-    /// Thresholds match EnergyPlus `StandardRatings.cc:177–180`:
+    /// Thresholds match EnergyPlus `StandardRatings.cc:177-180`:
     /// - SEER ≥ 13 → Cd = 0.07 (high-efficiency, lower cycling penalty)
     /// - SEER < 13  → Cd = 0.20 (standard-efficiency)
     pub fn derived_cooling_startup_cd(&self) -> Option<f64> {
@@ -619,23 +619,25 @@ pub struct DehumidifierConfig {
     /// Fraction of dehumidification load served.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fraction_served: Option<f64>,
-    /// Target relative humidity setpoint (fraction 0–1 or percent 0–100).
+    /// Target relative humidity setpoint (fraction 0-1 or percent 0-100).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_rh: Option<f64>,
     /// Cubic part-load curve coefficients [C0, C1, C2, C3] mapping PLR → PLF.
     ///
-    /// When `Some`, the PLF is computed as `cubic(&coeffs, plr)` instead of the
-    /// simplified `1 − Cd·(1−PLR)` formula. EnergyPlus `ZoneDehumidifier.cc`
-    /// supports an optional `PartLoadCurve` (Curve:Cubic or Curve:Quadratic) on
-    /// the `ZoneHVAC:Dehumidifier:DX` object.
+    /// When `Some`, the PLF is computed as `cubic(&coeffs, plr)`; when `None`,
+    /// the default below applies. EnergyPlus `ZoneDehumidifier.cc` supports an
+    /// optional `PartLoadCurve` (Curve:Cubic or Curve:Quadratic) on the
+    /// `ZoneHVAC:Dehumidifier:DX` object.
     ///
-    /// Default: identity curve `[1.0, 0.0, 0.0, 0.0]` giving PLF = 1.0 for all
-    /// PLR (no cycling degradation), matching the EnergyPlus default when no
-    /// `PartLoadCurve` is configured (ZoneDehumidifier.cc lines 763–767).
+    /// Default: the OpenStudio-HPXML linear curve `[0.90, 0.10, 0.0, 0.0]`
+    /// (PLF = 0.90 + 0.10 PLR, clamped to [0.7, 1.0]), modelling the cycling
+    /// loss of a single-speed dehumidifier. EnergyPlus applies PLF = 1.0 when
+    /// no `PartLoadCurve` is configured; HARES defaults to the OpenStudio-HPXML
+    /// curve instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part_load_curve_coeffs: Option<[f64; 4]>,
     /// Lower clamp for PLF (part-load factor). Defaults to 0.7 per
-    /// EnergyPlus `ZoneDehumidifier.cc` lines 769–808.
+    /// EnergyPlus `ZoneDehumidifier.cc` lines 769-808.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plf_min: Option<f64>,
     /// Off-cycle parasitic electric load (W).
@@ -644,7 +646,7 @@ pub struct DehumidifierConfig {
     /// crankcase heater) is drawn continuously. EnergyPlus
     /// `ZoneDehumidifier.hh:93` accepts `OffCycleParasiticLoad` as user input
     /// and applies it to the off-cycle portion of each timestep
-    /// (`ZoneDehumidifier.cc:852, 880–886`).
+    /// (`ZoneDehumidifier.cc:852, 880-886`).
     ///
     /// When `is_on == true`, the on-cycle rated power (via energy factor) already
     /// includes the parasitic implicitly; the parasitic is only applied to the
@@ -654,7 +656,7 @@ pub struct DehumidifierConfig {
     /// Minimum inlet air dry-bulb temperature for compressor operation [°C].
     ///
     /// Below this temperature the unit is locked out to prevent evaporator
-    /// freeze-up. EnergyPlus `ZoneDehumidifier.cc:687–688` gates on
+    /// freeze-up. EnergyPlus `ZoneDehumidifier.cc:687-688` gates on
     /// `MinInletAirTemp` / `MaxInletAirTemp`.
     ///
     /// Default (when absent from config): 10.0°C, matching the EnergyPlus
@@ -664,11 +666,11 @@ pub struct DehumidifierConfig {
     /// Maximum inlet air dry-bulb temperature for compressor operation [°C].
     ///
     /// Above this temperature the unit is locked out for compressor thermal
-    /// protection. EnergyPlus `ZoneDehumidifier.cc:687–688` gates on
+    /// protection. EnergyPlus `ZoneDehumidifier.cc:687-688` gates on
     /// `MinInletAirTemp` / `MaxInletAirTemp`.
     ///
-    /// Default (when absent from config): 35.0°C, matching the EnergyPlus
-    /// IDD schema v4.2 default for `ZoneHVAC:Dehumidifier:DX` field N5.
+    /// Default (when absent from config): 40.0 C, matching OpenStudio-HPXML
+    /// (`hvac.rb` sets `setMaximumDryBulbTemperatureforDehumidifierOperation(40)`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_operating_temp_c: Option<f64>,
 }
@@ -2117,7 +2119,7 @@ mod tests {
         assert!(cfg.validate().is_err());
     }
 
-    // --- Regression tests for ticket 009 ---
+    // --- Shared default and validation regression tests ---
 
     // Issue 1: default_one() duplicated in cooling_config.rs and heat_pump_config.rs.
     #[test]

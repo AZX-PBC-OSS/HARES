@@ -8,7 +8,7 @@
 static TEST_ALLOCATOR: hares_types::alloc_count::CountingAllocator =
     hares_types::alloc_count::CountingAllocator;
 
-#[cfg(all(test, feature = "observe"))]
+#[cfg(test)]
 #[path = "../../../tests/support/tracing_capture.rs"]
 mod tracing_capture;
 
