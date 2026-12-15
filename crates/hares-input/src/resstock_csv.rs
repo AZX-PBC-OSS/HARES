@@ -1514,6 +1514,23 @@ Diffuse Horizontal Radiation [W/m2]
         assert!(matches!(err, WeatherError::Validation(_)), "{err:?}");
         assert!(err.to_string().contains("row 4"), "{err}");
         assert!(err.to_string().contains("strictly increasing"), "{err}");
+
+        // Equality is rejected just like backwards time, so interpolation never
+        // receives duplicate records or a zero span between daytime anchors.
+        let mut duplicate_rows = rows;
+        duplicate_rows[2] =
+            duplicate_rows[2].replacen("2005-01-01 02:00:00", "2005-01-01 03:00:00", 1);
+        let err = parse_resstock_csv_str(
+            &csv_with(STANDARD_HEADER, &duplicate_rows),
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        )
+        .expect_err("a duplicate timestamp must fail");
+        assert!(matches!(err, WeatherError::Validation(_)), "{err:?}");
+        assert!(err.to_string().contains("row 4"), "{err}");
+        assert!(err.to_string().contains("strictly increasing"), "{err}");
     }
 
     /// A leading or trailing dark run holds the nearest daytime estimate, so a
@@ -1525,6 +1542,17 @@ Diffuse Horizontal Radiation [W/m2]
         let dhi = [0.0, 0.0, 0.0, 400.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let cover = estimate_cover(&ghi, &dhi, 3600);
         assert_eq!(cover, vec![10.0; 10]);
+
+        // The cap is inclusive at both edges: 48 dark hours on either side of
+        // one overcast anchor hold its estimate rather than taking the default.
+        let mut ghi = vec![0.0; 48];
+        let mut dhi = vec![0.0; 48];
+        ghi.push(400.0);
+        dhi.push(400.0);
+        ghi.extend(std::iter::repeat_n(0.0, 48));
+        dhi.extend(std::iter::repeat_n(0.0, 48));
+        let cover = estimate_cover(&ghi, &dhi, 3600);
+        assert_eq!(cover, vec![10.0; 97]);
 
         // A leading run longer than the cap takes the missing-data default.
         let mut ghi = vec![0.0; 49];
@@ -1801,6 +1829,22 @@ Diffuse Horizontal Radiation [W/m2]
                 "case {field}: expected Parse, got {err:?}"
             );
             assert!(err.to_string().contains(field), "{err}");
+            assert!(err.to_string().contains("row 2"), "{err}");
+        }
+    }
+
+    /// A row that omits a declared optional value is a located parse error,
+    /// not an out-of-bounds read or an implicit estimate for that field.
+    #[test]
+    fn missing_optional_values_fail_closed() {
+        for optional in [
+            "Horizontal Infrared Radiation Intensity [W/m2]",
+            "Opaque Sky Cover [tenths]",
+        ] {
+            let csv = csv_with(&header_with(&[optional]), &daytime_rows(&[]));
+            let err = parse_resstock_csv_str(&csv, 0.0, 0.0, 0.0, 0.0)
+                .expect_err("a declared optional column needs a value on every row");
+            assert!(matches!(err, WeatherError::Parse(_)), "{err:?}");
             assert!(err.to_string().contains("row 2"), "{err}");
         }
     }

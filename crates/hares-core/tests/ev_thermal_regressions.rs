@@ -92,8 +92,7 @@ fn inject_ev(hpxml: &str) -> String {
 /// cold-snap behavior. A full year is written (8760 rows): the format's
 /// timestep detection divides the year's seconds by the record count, so
 /// a partial year parses as a bogus interval.
-fn write_constant_weather(dir: &std::path::Path, days: usize, temp_c: f64) -> PathBuf {
-    let _ = days;
+fn write_constant_weather(dir: &std::path::Path, temp_c: f64) -> PathBuf {
     let path = dir.join("constant_weather.csv");
     let mut out = String::from(
         "date_time,Dry Bulb Temperature [°C],Relative Humidity [%],Wind Speed [m/s],Wind Direction [Deg],Global Horizontal Radiation [W/m2],Direct Normal Radiation [W/m2],Diffuse Horizontal Radiation [W/m2]\n",
@@ -108,16 +107,16 @@ fn write_constant_weather(dir: &std::path::Path, days: usize, temp_c: f64) -> Pa
             .expect("a valid date");
         let (month, day_of_month) = (date.month(), date.day());
         for hour in 0..24u32 {
-            let (m, d, h) = if hour == 23 {
+            let (y, m, d, h) = if hour == 23 {
                 let nd = date
                     .checked_add_signed(chrono::Duration::days(1))
                     .expect("a valid next date");
-                (nd.month(), nd.day(), 0)
+                (nd.year(), nd.month(), nd.day(), 0)
             } else {
-                (month, day_of_month, hour + 1)
+                (date.year(), month, day_of_month, hour + 1)
             };
             out.push_str(&format!(
-                "2018-{m:02}-{d:02} {h:02}:00:00,{temp_c:.2},80.0,3.0,180.0,0.0,0.0,0.0\n"
+                "{y:04}-{m:02}-{d:02} {h:02}:00:00,{temp_c:.2},80.0,3.0,180.0,0.0,0.0,0.0\n"
             ));
         }
     }
@@ -422,7 +421,7 @@ fn parked_pack_stays_above_charge_cutoff_after_a_cold_night() {
 #[test]
 fn nightly_strategy_keeps_ev_charged_through_a_sustained_cold_snap() {
     let tmp = tempfile::tempdir().expect("temp dir");
-    let weather = write_constant_weather(tmp.path(), 46, -7.0);
+    let weather = write_constant_weather(tmp.path(), -7.0);
     let src = std::fs::read_to_string(fixture_dir().join("home.xml")).expect("fixture home.xml");
     let hpxml_path = tmp.path().join("bldg0000007_ev.xml");
     std::fs::write(&hpxml_path, inject_ev(&src)).expect("write injected HPXML");
@@ -812,7 +811,7 @@ fn cold_short_soc_predeparture_reaches_departure_readiness() {
 #[test]
 fn override_keyed_by_unknown_equipment_name_errors_loudly() {
     let tmp = tempfile::tempdir().expect("temp dir");
-    let weather = write_constant_weather(tmp.path(), 2, 10.0);
+    let weather = write_constant_weather(tmp.path(), 10.0);
     let src = std::fs::read_to_string(fixture_dir().join("home.xml")).expect("fixture home.xml");
     let hpxml_path = tmp.path().join("bldg0000007_ev.xml");
     std::fs::write(&hpxml_path, inject_ev(&src)).expect("write injected HPXML");
@@ -921,7 +920,7 @@ fn l1_cold_night_still_accepts_charge_energy() {
 #[test]
 fn override_keyed_by_spec_handled_outside_registry_errors_loudly() {
     let tmp = tempfile::tempdir().expect("temp dir");
-    let weather = write_constant_weather(tmp.path(), 2, 10.0);
+    let weather = write_constant_weather(tmp.path(), 10.0);
     let src = std::fs::read_to_string(fixture_dir().join("home.xml")).expect("fixture home.xml");
     let hpxml_path = tmp.path().join("bldg0000007_ev.xml");
     std::fs::write(&hpxml_path, inject_ev(&src)).expect("write injected HPXML");
@@ -972,7 +971,7 @@ fn override_keyed_by_spec_handled_outside_registry_errors_loudly() {
 #[test]
 fn non_object_overrides_payload_fails_the_build_loudly() {
     let tmp = tempfile::tempdir().expect("temp dir");
-    let weather = write_constant_weather(tmp.path(), 2, 10.0);
+    let weather = write_constant_weather(tmp.path(), 10.0);
     let src = std::fs::read_to_string(fixture_dir().join("home.xml")).expect("fixture home.xml");
     let hpxml_path = tmp.path().join("bldg0000007_ev.xml");
     std::fs::write(&hpxml_path, inject_ev(&src)).expect("write injected HPXML");
