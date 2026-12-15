@@ -19,8 +19,8 @@ use hares_types::{HaresError, Warning};
 
 use super::Result;
 use super::conversions::{
-    boundary_outside_roughness, derive_partition_finish_layers, find_zone_idx, resolve_exterior,
-    zone_type_to_label,
+    boundary_outside_roughness, derive_partition_finish_layers, find_zone_idx, interior_face_tilt,
+    resolve_exterior, zone_type_to_label,
 };
 
 const DEFAULT_R_M2_K_W: f64 = hares_envelope::boundary_rc::DEFAULT_R_M2_K_W;
@@ -114,7 +114,19 @@ pub fn convert_building_boundaries(
         let exterior = resolve_exterior(building, bd, n_zones)?;
 
         // Film resistances first -- needed to strip from assembly R-value.
-        let tilt_deg = bd.tilt_deg.unwrap_or(90.0);
+        // Only a plain tiltless slab needs the type-default horizontal film
+        // for the buoyancy threshold. Every non-slab boundary keeps its
+        // established conversion; in particular, a real attic floor with
+        // `FloorOrCeiling = ceiling` must not have its film changed by the
+        // solver's interior-face geometry.
+        let tilt_deg = if bd.boundary_type == BoundaryType::Slab
+            && bd.tilt_deg.is_none()
+            && bd.floor_or_ceiling.is_none()
+        {
+            interior_face_tilt(bd)
+        } else {
+            bd.tilt_deg.unwrap_or(90.0)
+        };
         let interior_label = zone_type_to_label(&bd.id, bd.interior_zone.as_ref())?;
         let exterior_label = zone_type_to_label(&bd.id, bd.exterior_zone.as_ref())?;
         let (r_film_int, r_film_ext) = film_resistances(
@@ -603,10 +615,14 @@ fn slab_horizontal_edge_insulation_candidates(
 ///
 /// The fictitious soil resistance is massless outside the concrete, so the
 /// annual soil harmonic the equivalent Kusuda depth already carries is never
-/// double-counted as an active capacitor. A concrete slab yields one
-/// capacitor (`R_concrete`, `C = rho * cp * thickness`); a dirt crawlspace
-/// floor (`slab_thickness_m == 0`) yields none. The carpet and whole-slab
-/// insulation resistance rides a massless interior layer.
+/// double-counted as an active capacitor. Whole-slab insulation rides the
+/// same massless exterior layer, on the cold side of the concrete, matching
+/// the exterior-to-interior `[under-slab insulation, concrete, carpet]` stack
+/// the HPXML slab model declares: the concrete mass stays thermally coupled to
+/// the room instead of being split off by the insulation above it. A concrete
+/// slab yields one capacitor (`R_concrete`, `C = rho * cp * thickness`); a
+/// dirt crawlspace floor (`slab_thickness_m == 0`) yields none. The carpet
+/// rides a massless interior layer.
 fn slab_ground_layers(
     input: &SlabGroundInput,
     thermal: &SlabGroundThermal,
@@ -618,7 +634,7 @@ fn slab_ground_layers(
     };
     let mut layers = Vec::with_capacity(3);
     layers.push(hares_envelope::PrecomputedRCLayer {
-        resistance_m2_k_w: thermal.r_fictitious_m2_k_w,
+        resistance_m2_k_w: thermal.r_fictitious_m2_k_w + input.whole_slab_insulation_r_m2_k_w,
         capacitance_kj_m2_k: 0.0,
     });
     if r_concrete > 0.0 {
@@ -631,10 +647,10 @@ fn slab_ground_layers(
             capacitance_kj_m2_k,
         });
     }
-    let r_interior = thermal.r_floor_m2_k_w - r_concrete;
-    if r_interior > 0.0 {
+    let r_carpet = input.carpet_fraction * input.carpet_r_m2_k_w;
+    if r_carpet > 0.0 {
         layers.push(hares_envelope::PrecomputedRCLayer {
-            resistance_m2_k_w: r_interior,
+            resistance_m2_k_w: r_carpet,
             capacitance_kj_m2_k: 0.0,
         });
     }
@@ -1289,6 +1305,63 @@ mod tests {
         );
     }
 
+    /// A slab without a resolved tilt takes the horizontal film its
+    /// buoyancy threshold needs. Non-slab boundaries keep their established
+    /// film conversion, including a programmatic attic floor without a
+    /// resolved tilt and with `FloorOrCeiling = ceiling`.
+    #[test]
+    fn implicit_tilt_films_are_slab_scoped() {
+        use hares_input::hpxml::building::FloorOrCeiling;
+
+        let store = load_defaults_store();
+
+        let mut slab = lut_wall("tiltless-slab", None);
+        slab.boundary_type = BoundaryType::Slab;
+        slab.exterior_zone = Some(ZoneType::Ground);
+        slab.tilt_deg = None;
+        let conversion = convert_single(slab, &store, hares_input::LutFilterPolicy::RelaxAndWarn)
+            .expect("the tiltless slab converts");
+        assert!(
+            (conversion.inputs[0].r_film_interior_m2_k_w - 1.0 / 0.948).abs() < 1e-12,
+            "a slab without a declared tilt takes the horizontal reduced film, got {}",
+            conversion.inputs[0].r_film_interior_m2_k_w
+        );
+
+        let mut attic_floor = lut_wall("tiltless-attic-floor", None);
+        attic_floor.boundary_type = BoundaryType::Floor;
+        attic_floor.exterior_zone = Some(ZoneType::Attic);
+        attic_floor.floor_or_ceiling = Some(FloorOrCeiling::Ceiling);
+        attic_floor.tilt_deg = None;
+        let mut attic = conditioned_zone();
+        attic.zone_type = ZoneType::Attic;
+        let building = minimal_building(vec![conditioned_zone(), attic], vec![attic_floor]);
+        let conversion = convert_building_boundaries(
+            &building,
+            2,
+            &store,
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("the tiltless attic floor converts");
+        assert!(
+            (conversion.inputs[0].r_film_interior_m2_k_w - 1.0 / 3.076).abs() < 1e-12,
+            "the non-slab attic floor keeps its established film, got {}",
+            conversion.inputs[0].r_film_interior_m2_k_w
+        );
+
+        let mut wall = lut_wall("tiltless-wall", None);
+        wall.tilt_deg = None;
+        let conversion = convert_single(wall, &store, hares_input::LutFilterPolicy::RelaxAndWarn)
+            .expect("the tiltless wall converts");
+        assert!(
+            (conversion.inputs[0].r_film_interior_m2_k_w - 1.0 / 3.076).abs() < 1e-12,
+            "a wall without a declared tilt keeps the vertical film, got {}",
+            conversion.inputs[0].r_film_interior_m2_k_w
+        );
+    }
+
     /// An unmatched construction filter relaxes to the wider candidate set
     /// under the default policy, naming the boundary, the filter, its
     /// available values, and the selected row.
@@ -1877,6 +1950,104 @@ mod tests {
         assert_eq!(dirt.precomputed_rc.len(), 1, "the massless soil alone");
         assert_eq!(dirt.precomputed_rc[0].capacitance_kj_m2_k, 0.0);
         assert!(dirt.reported_r_total_m2_k_w.is_some());
+    }
+
+    /// Whole-slab insulation rides the massless exterior layer beside the
+    /// fictitious soil, on the cold side of the concrete, so the concrete mass
+    /// stays thermally coupled to the room. The exterior-to-interior stack is
+    /// `[fictitious soil + whole-slab insulation, concrete, carpet]`, and the
+    /// total series resistance is unchanged (the ISO steady state is neutral).
+    #[test]
+    fn whole_slab_insulation_sits_outside_the_concrete_capacitor() {
+        use hares_input::hpxml::SlabThermalSpec;
+        use hares_physics::ground::{SlabGroundInput, iso13370_slab_ground};
+
+        let whole_slab_r = 1.76;
+        let carpet_fraction = 0.65;
+        let carpet_r = 0.4;
+        let spec = SlabThermalSpec {
+            under_slab_insulation_r_m2_k_w: whole_slab_r,
+            under_slab_insulation_spans_entire_slab: true,
+            carpet_fraction,
+            carpet_r_m2_k_w: carpet_r,
+            ..concrete_slab_spec()
+        };
+        let conversion = convert_slab(spec).expect("the insulated slab converts");
+        let slab = &conversion.inputs[0];
+
+        assert_eq!(
+            slab.precomputed_rc.len(),
+            3,
+            "exterior soil plus insulation, the concrete capacitor, and the carpet"
+        );
+        // Exterior massless layer: fictitious soil plus the whole-slab
+        // insulation, so the concrete's cold edge is insulated from the soil.
+        assert_eq!(slab.precomputed_rc[0].capacitance_kj_m2_k, 0.0);
+        // The concrete capacitor, now the middle layer.
+        assert!(slab.precomputed_rc[1].capacitance_kj_m2_k > 0.0);
+        // Only the carpet rides inside the concrete.
+        assert_eq!(slab.precomputed_rc[2].capacitance_kj_m2_k, 0.0);
+        assert!(
+            (slab.precomputed_rc[2].resistance_m2_k_w - carpet_fraction * carpet_r).abs() < 1e-12,
+            "the interior layer is the carpet alone"
+        );
+
+        let expected = iso13370_slab_ground(&SlabGroundInput {
+            area_m2: 79.0,
+            exposed_perimeter_m: 36.0,
+            burial_depth_m: 2.13,
+            soil_conductivity_w_m_k: hares_physics::ground::DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
+            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+            wall_thickness_m: 0.2032,
+            slab_thickness_m: 0.1016,
+            carpet_fraction,
+            carpet_r_m2_k_w: carpet_r,
+            whole_slab_insulation_r_m2_k_w: whole_slab_r,
+            vertical_edge_insulation: None,
+            horizontal_edge_insulation: None,
+        })
+        .expect("the insulated slab input is valid");
+        assert!(
+            (slab.precomputed_rc[0].resistance_m2_k_w
+                - (expected.r_fictitious_m2_k_w + whole_slab_r))
+                .abs()
+                < 1e-12,
+            "the exterior layer is the fictitious soil plus the whole-slab insulation"
+        );
+        let total: f64 = slab
+            .precomputed_rc
+            .iter()
+            .map(|layer| layer.resistance_m2_k_w)
+            .sum();
+        assert!(
+            (total - (expected.r_fictitious_m2_k_w + expected.r_floor_m2_k_w)).abs() < 1e-12,
+            "the reordered stack preserves the total series resistance"
+        );
+
+        // A dirt crawlspace floor (zero concrete thickness) stays
+        // zero-capacitance, with the whole-slab insulation still exterior.
+        let dirt = SlabThermalSpec {
+            thickness_m: 0.0,
+            under_slab_insulation_r_m2_k_w: whole_slab_r,
+            under_slab_insulation_spans_entire_slab: true,
+            carpet_fraction,
+            carpet_r_m2_k_w: carpet_r,
+            ..concrete_slab_spec()
+        };
+        let conversion = convert_slab(dirt).expect("the dirt slab converts");
+        let dirt = &conversion.inputs[0];
+        assert!(
+            dirt.precomputed_rc
+                .iter()
+                .all(|layer| layer.capacitance_kj_m2_k == 0.0),
+            "a dirt floor keeps no capacitor"
+        );
+        assert!(
+            (dirt.precomputed_rc[0].resistance_m2_k_w
+                - (expected.r_fictitious_m2_k_w + whole_slab_r))
+                .abs()
+                < 1e-12
+        );
     }
 
     /// Valid thermal declarations reach the ISO kernel with their intended

@@ -1159,6 +1159,15 @@ impl ThermalSolver {
         Some(self.model.b_eff().row(state_row).iter().copied().collect())
     }
 
+    /// Returns the continuous B_c row for the zone air state for debugging.
+    /// Unlike B_d, this excludes within-step conduction between input sites,
+    /// so a nonzero surface entry means direct zone-air injection.
+    pub fn b_c_zone_row_debug(&self) -> Option<Vec<f64>> {
+        let zone_id = self.config.indoor_zone_id;
+        let state_row = *self.wiring.zone_state_indices.get(&zone_id)?;
+        Some(self.model.b_c()?.row(state_row).iter().copied().collect())
+    }
+
     /// Returns the full A_d row for the zone air state for debugging.
     pub fn a_d_zone_row_debug(&self) -> Option<Vec<f64>> {
         let zone_id = self.config.indoor_zone_id;

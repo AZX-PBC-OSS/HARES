@@ -527,6 +527,10 @@ fn compressor_only_ashp_overrides() -> Option<serde_json::Value> {
 /// step, proving the transient reset rather than a sticky signal. Both the
 /// controlled and reference dwellings carry the first step's curtailed state,
 /// so the comparison is not confounded by the colder zone the first step left.
+/// The January start hour is chosen so the recovery step still carries a
+/// heating load: an exact-Schur slab delivers more of the internal radiant
+/// gain directly to the zone air, and a later hour leaves the zone satisfied
+/// with a zero recovery load, which would make the comparison vacuous.
 #[test]
 fn actor_load_fraction_scales_the_assembled_heat_pump_and_recovers_next_step() {
     let hpxml = fixture("base-hvac-multiple.xml");
@@ -535,7 +539,7 @@ fn actor_load_fraction_scales_the_assembled_heat_pump_and_recovers_next_step() {
         &hpxml,
         1,
         15,
-        10,
+        9,
         2,
         compressor_only_ashp_overrides(),
     ))
@@ -544,7 +548,7 @@ fn actor_load_fraction_scales_the_assembled_heat_pump_and_recovers_next_step() {
         &hpxml,
         1,
         15,
-        10,
+        9,
         2,
         compressor_only_ashp_overrides(),
     ))
@@ -553,7 +557,7 @@ fn actor_load_fraction_scales_the_assembled_heat_pump_and_recovers_next_step() {
         &hpxml,
         1,
         15,
-        10,
+        9,
         2,
         compressor_only_ashp_overrides(),
     ))

@@ -294,6 +294,25 @@ pub(crate) fn resolve_exterior(
     }
 }
 
+/// The interior-face tilt [°] a boundary presents to the solver: the declared
+/// value when present, else the boundary type's default, with a
+/// `FloorOrCeiling = ceiling` override for a floor whose interior zone lies
+/// below it. The envelope's film conversion uses this default only for a
+/// plain tiltless slab, whose buoyancy threshold needs the horizontal film;
+/// non-slab film conversion keeps its established behavior.
+pub(crate) fn interior_face_tilt(boundary: &hares_input::hpxml::Boundary) -> f64 {
+    use hares_input::hpxml::{BoundaryType, building::FloorOrCeiling};
+    let tilt = boundary.tilt_deg.unwrap_or(match boundary.boundary_type {
+        BoundaryType::Roof | BoundaryType::Skylight => 0.0,
+        BoundaryType::Slab | BoundaryType::Floor => 180.0,
+        _ => 90.0,
+    });
+    match boundary.floor_or_ceiling {
+        Some(FloorOrCeiling::Ceiling) => 0.0,
+        _ => tilt,
+    }
+}
+
 pub(crate) fn chrono_to_std_duration(duration: Duration) -> Result<StdDuration> {
     let millis = duration.num_milliseconds();
     if millis <= 0 {
