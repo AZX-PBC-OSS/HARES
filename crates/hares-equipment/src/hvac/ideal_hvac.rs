@@ -112,6 +112,13 @@ pub struct IdealHvac {
     is_variable_speed: bool,
     use_ideal_cached: bool,
     load_fraction: f64,
+    /// HPXML per-axis source-sequence rank, read from the config at init and
+    /// `None` for programmatic equipment; never checkpointed.
+    hvac_sequence_rank: Option<u32>,
+    /// Transient sequential-allocation mode: when true the unit takes the
+    /// ideal-capacity path at every timestep length. Set at roster freeze and
+    /// cleared on `load_state`; never checkpointed.
+    force_ideal_capacity: bool,
     last_sim_time: Option<DateTime<FixedOffset>>,
     /// Cached ideal target (zone, °C) computed by the control passes for
     /// ideal_target(). Derived from zone temp vs effective setpoints
@@ -251,6 +258,8 @@ impl IdealHvac {
             is_variable_speed: false,
             use_ideal_cached: true,
             load_fraction: 1.0,
+            hvac_sequence_rank: None,
+            force_ideal_capacity: false,
             last_sim_time: None,
             cached_ideal_target: None,
             preview_mode: None,
@@ -313,6 +322,9 @@ impl IdealHvac {
     }
 
     fn use_ideal_capacity(&self, env: &EnvironmentState) -> bool {
+        if self.force_ideal_capacity {
+            return true;
+        }
         match self.ideal_capacity_mode {
             IdealCapacityMode::On => true,
             IdealCapacityMode::Off => false,
@@ -832,6 +844,18 @@ impl IdealHvac {
 }
 
 impl Equipment for IdealHvac {
+    fn hvac_load_fraction(&self) -> Option<f64> {
+        Some(self.load_fraction)
+    }
+
+    fn hvac_sequence_rank(&self) -> Option<u32> {
+        self.hvac_sequence_rank
+    }
+
+    fn set_sequential_allocation_mode(&mut self, enabled: bool) {
+        self.force_ideal_capacity = enabled;
+    }
+
     fn reset_stochastic_state(&mut self) {
         // The thermostat's schedule setpoint sources at their seeds and
         // cursors: the warm-up boundary's call, so production reads them
@@ -860,6 +884,8 @@ impl Equipment for IdealHvac {
     }
 
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
+        self.hvac_sequence_rank = config.hvac_sequence_rank;
+        self.force_ideal_capacity = false;
         let heating_source = build_setpoint_source(config, "heating")?;
         let cooling_source = build_setpoint_source(config, "cooling")?;
         let typed = config.require_typed::<IdealHvacConfig>("Ideal HVAC")?;
@@ -1313,6 +1339,7 @@ impl Equipment for IdealHvac {
         self.preview_mode = None;
         self.mode_override_off_this_step = false;
         self.control_forced_off = false;
+        self.force_ideal_capacity = false;
         self.thermostat_fsm.clear_control_preparation();
         self.cached_ideal_target = None;
         self.ideal_capacity_degraded = false;

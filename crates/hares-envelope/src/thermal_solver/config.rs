@@ -1470,6 +1470,12 @@ pub struct EnvelopeComponentGains {
     /// Standalone dehumidifiers are zone HVAC equipment (EnergyPlus Eng. Ref.,
     /// Zone Equipment and Zone Forced Air Units), not passive internal gains.
     pub hvac_dehumidification_w: f64,
+    /// Sequential-allocation residual ideal capacity delivered to the indoor
+    /// zone (W). Enters the zone balance like the other port categories but is
+    /// not a physical HVAC delivery, so it stays out of `hvac_heating_w` /
+    /// `hvac_cooling_w` and every consumer of them. Its dedicated output
+    /// column is observe-only; net sensible zone input also reads this field.
+    pub residual_ideal_hvac_w: f64,
     /// Per-zone infiltration sensible heat gains (W), evaluated at each zone's
     /// committed post-step temperature.
     /// `infiltration_w` is the indoor-zone alias for backward compatibility.
@@ -1648,6 +1654,7 @@ impl Clone for EnvelopeComponentGains {
             jacket_loss_by_zone: self.jacket_loss_by_zone.clone(),
             duct_loss_w: self.duct_loss_w,
             hvac_dehumidification_w: self.hvac_dehumidification_w,
+            residual_ideal_hvac_w: self.residual_ideal_hvac_w,
             infiltration_by_zone: self.infiltration_by_zone.clone(),
             interior_lwr_by_zone: self.interior_lwr_by_zone.clone(),
             wall_heat_gain_w: self.wall_heat_gain_w,
@@ -1732,6 +1739,7 @@ impl Clone for EnvelopeComponentGains {
             .clone_from(&source.jacket_loss_by_zone);
         self.duct_loss_w = source.duct_loss_w;
         self.hvac_dehumidification_w = source.hvac_dehumidification_w;
+        self.residual_ideal_hvac_w = source.residual_ideal_hvac_w;
         self.infiltration_by_zone
             .clone_from(&source.infiltration_by_zone);
         self.interior_lwr_by_zone

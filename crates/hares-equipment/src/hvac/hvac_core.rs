@@ -600,6 +600,15 @@ pub struct HvacEquipment {
     /// gates. Read by `ideal_capacity_has_delivery` to refuse delivery from
     /// a unit a late solver signal cannot re-arm; never checkpointed.
     pub control_forced_off: bool,
+    /// HPXML per-axis source-sequence rank, read from the config at init and
+    /// `None` for programmatic equipment. The sequential-allocation planner
+    /// orders group members by it; never checkpointed (rebuilt from config).
+    pub hvac_sequence_rank: Option<u32>,
+    /// Transient sequential-allocation mode: when true the unit takes the
+    /// ideal-capacity control path at every timestep length, so a
+    /// multi-system group has one contract across `60 s..3600 s`. Set at
+    /// roster freeze and cleared on `load_state`; never checkpointed.
+    pub force_ideal_capacity: bool,
 }
 
 impl HvacConfig {
@@ -621,6 +630,23 @@ impl HvacEquipment {
     pub fn reset_stochastic_state(&mut self) {
         self.thermostat_fsm.reset_schedule_sources();
         self.control_forced_off = false;
+    }
+
+    /// The static declared fraction of its axis load this unit serves, read
+    /// from config: the sequential-allocation planner's per-member share.
+    pub fn hvac_load_fraction(&self) -> Option<f64> {
+        Some(self.config.space_fraction)
+    }
+
+    /// The HPXML per-axis source-sequence rank, or `None` for programmatic
+    /// equipment.
+    pub fn hvac_sequence_rank(&self) -> Option<u32> {
+        self.hvac_sequence_rank
+    }
+
+    /// Enables or disables sequential-allocation mode (transient).
+    pub fn set_sequential_allocation_mode(&mut self, enabled: bool) {
+        self.force_ideal_capacity = enabled;
     }
 
     /// The cooling capacity fractions (`cap[i] / cap[last]`), read by the
@@ -738,6 +764,8 @@ impl HvacEquipment {
             control_error: None,
             warnings: Vec::new(),
             control_forced_off: false,
+            hvac_sequence_rank: None,
+            force_ideal_capacity: false,
         }
     }
 
@@ -836,6 +864,8 @@ impl HvacEquipment {
 
     pub fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
         self.thermostat_fsm.clear_control_preparation();
+        self.hvac_sequence_rank = config.hvac_sequence_rank;
+        self.force_ideal_capacity = false;
         self.config.name.clone_from(&config.name);
         self.config.zone_id = Some(resolve_served_zone(config, self.config.zone_id)?);
         self.update_zone_heat_fractions()?;
@@ -1376,6 +1406,9 @@ impl HvacEquipment {
     }
 
     pub fn use_ideal_capacity(&self, env: &EnvironmentState) -> bool {
+        if self.force_ideal_capacity {
+            return true;
+        }
         let variable_speed_mode = matches!(
             self.config.speed_control_mode,
             SpeedControlMode::VariableSpeedIdeal

@@ -741,7 +741,7 @@ impl PortSlots {
 }
 ```
 
-- Per-zone thermal category breakdowns use **fixed-size stack arrays** (`[f64; 5]`), not `Vec`
+- Per-zone thermal category breakdowns use **fixed-size stack arrays** (`[f64; THERMAL_CATEGORY_COUNT]`), not `Vec`
 - `zero()` resets scalars and arrays in-place without deallocation
 - Equipment locates its zone accumulator via `iter_mut().find()` (small N, typically 1-4 zones)
 

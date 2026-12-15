@@ -2101,6 +2101,11 @@
   },
   {
     "arrow_type": "Float64",
+    "name": "Residual Ideal HVAC Delivered (W)",
+    "nullable": true
+  },
+  {
+    "arrow_type": "Float64",
     "name": "Infiltration Heat Gain - Attic (W)",
     "nullable": true
   },

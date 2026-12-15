@@ -2846,6 +2846,23 @@ static DWELLING_VARIABLES: &[(&str, VariableDef, u8, bool)] = &[
         false,
     ),
     (
+        "Residual Ideal HVAC Delivered (W)",
+        VariableDef {
+            name: Cow::Borrowed("Residual Ideal HVAC Delivered (W)"),
+            unit: Unit::Watt,
+            kind: VariableKind::Power,
+            aggregation: Aggregation::Mean,
+            sampling: Sampling::IntervalMean,
+            nullable: true,
+            source: VariableSource::Dwelling,
+            description: Cow::Borrowed(
+                "Sequential-allocation residual ideal capacity, not a physical HVAC delivery",
+            ),
+        },
+        6,
+        true,
+    ),
+    (
         "Hot Water Mains Temperature (C)",
         VariableDef {
             name: Cow::Borrowed("Hot Water Mains Temperature (C)"),

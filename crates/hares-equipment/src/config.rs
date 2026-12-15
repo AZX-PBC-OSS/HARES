@@ -499,6 +499,13 @@ pub struct EquipmentConfig {
     /// [`hares_types::PortDeclaration`].
     #[serde(default)]
     pub electrical_bus_id: BusId,
+    /// HPXML per-axis source-sequence rank for sequential load allocation.
+    /// `None` for programmatic equipment, which preserves stable caller
+    /// insertion / roster order. Carried outside the typed payload like
+    /// [`Self::zip`] and [`Self::electrical_bus_id`] so a
+    /// `deny_unknown_fields` payload never sees it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hvac_sequence_rank: Option<u32>,
     #[cfg(test)]
     #[serde(skip, default)]
     test_extras: HashMap<String, ConfigValue>,
@@ -553,6 +560,7 @@ impl EquipmentConfig {
             bldg_id: 0,
             zone_capacitance_j_per_k: 0.0,
             electrical_bus_id: BusId::MAIN,
+            hvac_sequence_rank: None,
             #[cfg(test)]
             test_extras: HashMap::new(),
         }
@@ -790,6 +798,7 @@ impl EquipmentConfig {
             bldg_id: 0,
             zone_capacitance_j_per_k: 0.0,
             electrical_bus_id: BusId::MAIN,
+            hvac_sequence_rank: None,
             #[cfg(test)]
             test_extras: HashMap::new(),
         })
@@ -809,6 +818,7 @@ impl EquipmentConfig {
             bldg_id: 0,
             zone_capacitance_j_per_k: 0.0,
             electrical_bus_id: BusId::MAIN,
+            hvac_sequence_rank: None,
             #[cfg(test)]
             test_extras: HashMap::new(),
         }
@@ -2114,6 +2124,25 @@ mod tests {
         );
         let back: EquipmentConfig = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back.zip, None);
+        assert_eq!(back, cfg);
+    }
+
+    #[test]
+    fn equipment_config_round_trips_hvac_sequence_rank_sidecar() {
+        let mut cfg = raw_cfg("ASHP Heater", &[]);
+        cfg.hvac_sequence_rank = Some(3);
+        let json = serde_json::to_string(&cfg).expect("serialize");
+        let back: EquipmentConfig = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, cfg);
+        assert_eq!(back.hvac_sequence_rank, Some(3));
+
+        cfg.hvac_sequence_rank = None;
+        let json = serde_json::to_string(&cfg).expect("serialize without a rank");
+        assert!(
+            !json.contains("\"hvac_sequence_rank\""),
+            "an absent rank must preserve the prior serialized shape: {json}"
+        );
+        let back: EquipmentConfig = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back, cfg);
     }
 

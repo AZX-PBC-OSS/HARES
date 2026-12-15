@@ -526,6 +526,18 @@ impl RoomAC {
 }
 
 impl Equipment for AirConditioner {
+    fn hvac_load_fraction(&self) -> Option<f64> {
+        self.core.hvac.hvac_load_fraction()
+    }
+
+    fn hvac_sequence_rank(&self) -> Option<u32> {
+        self.core.hvac.hvac_sequence_rank()
+    }
+
+    fn set_sequential_allocation_mode(&mut self, enabled: bool) {
+        self.core.hvac.set_sequential_allocation_mode(enabled);
+    }
+
     fn reset_stochastic_state(&mut self) {
         // The thermostat's schedule setpoint sources at their seeds and
         // cursors: the warm-up boundary's call, so production reads them
@@ -661,6 +673,18 @@ impl Equipment for AirConditioner {
 }
 
 impl Equipment for RoomAC {
+    fn hvac_load_fraction(&self) -> Option<f64> {
+        self.core.hvac.hvac_load_fraction()
+    }
+
+    fn hvac_sequence_rank(&self) -> Option<u32> {
+        self.core.hvac.hvac_sequence_rank()
+    }
+
+    fn set_sequential_allocation_mode(&mut self, enabled: bool) {
+        self.core.hvac.set_sequential_allocation_mode(enabled);
+    }
+
     fn reset_stochastic_state(&mut self) {
         // The thermostat's schedule setpoint sources at their seeds and
         // cursors: the warm-up boundary's call, so production reads them
@@ -3118,6 +3142,9 @@ impl CoolingCore {
             "AirConditioner",
             self.descriptor.id,
         )?;
+        // Sequential-allocation mode is re-applied by the dwelling at roster
+        // freeze; a restored unit must not carry the replaced run's mode.
+        self.hvac.force_ideal_capacity = false;
         // Transient control state is not checkpointed: a restored unit must
         // resolve its own current-step schedules and solver dispatch without
         // retaining a preview, capacity request, load fraction, or parked error

@@ -1571,14 +1571,17 @@ impl ThermalSolver {
 
         // Record each zone's non-HVAC share of the sensible input column for
         // the next ideal-capacity solve: the full port accumulation (this
-        // step's equipment has stepped) minus the HVAC categories. The
-        // prepare phase's partial accumulation does not write this estimate.
+        // step's equipment has stepped) minus the HVAC categories, the
+        // sequential-allocation residual included so it is treated as a known
+        // non-equipment load rather than credited to a real unit. The prepare
+        // phase's partial accumulation does not write this estimate.
         self.non_hvac_zone_input_w.clear();
         for acc in &ports.thermal {
             let non_hvac_w = acc.sensible_gain_w
                 - acc.sensible_for_category(hares_types::ThermalCategory::HvacHeating)
                 - acc.sensible_for_category(hares_types::ThermalCategory::HvacCooling)
-                - acc.sensible_for_category(hares_types::ThermalCategory::HvacDehumidification);
+                - acc.sensible_for_category(hares_types::ThermalCategory::HvacDehumidification)
+                - acc.sensible_for_category(hares_types::ThermalCategory::ResidualIdealHvac);
             self.non_hvac_zone_input_w.insert(acc.zone, non_hvac_w);
         }
 

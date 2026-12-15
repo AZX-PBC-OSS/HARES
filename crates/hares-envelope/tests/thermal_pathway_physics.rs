@@ -685,6 +685,100 @@ fn star_mesh_breakdown_splits_shortwave_between_surface_and_air() {
     );
 }
 
+/// The sequential-allocation residual category enters the zone balance like
+/// any other sensible injection, but stays out of the HVAC delivered gains.
+/// Delivered telemetry, COP, duct activation, and equipment thermal consistency
+/// likewise read only the physical HVAC categories, through these fields or
+/// directly from the ports.
+#[test]
+fn residual_ideal_hvac_enters_the_zone_balance_without_registering_as_hvac() {
+    use hares_types::ThermalCategory;
+
+    let (mut residual_only, env, _, dt) = one_surface_solver(InteriorMode::StarMesh);
+    let (mut mixed, _, _, _) = one_surface_solver(InteriorMode::StarMesh);
+    let (mut dark, _, _, _) = one_surface_solver(InteriorMode::StarMesh);
+
+    let heating_w = 500.0;
+    let residual_w = 4_000.0;
+    let mut residual_acc = ThermalAccumulator::new(ZONE);
+    residual_acc.add(residual_w, 0.0, 0.0, ThermalCategory::ResidualIdealHvac);
+    let residual_ports = PortSlots {
+        thermal: vec![residual_acc],
+        ..Default::default()
+    };
+    let mut mixed_acc = ThermalAccumulator::new(ZONE);
+    mixed_acc.add(heating_w, 0.0, 0.0, ThermalCategory::HvacHeating);
+    mixed_acc.add(residual_w, 0.0, 0.0, ThermalCategory::ResidualIdealHvac);
+    let mixed_ports = PortSlots {
+        thermal: vec![mixed_acc],
+        ..Default::default()
+    };
+    let dark_ports = PortSlots {
+        thermal: vec![ThermalAccumulator::new(ZONE)],
+        ..Default::default()
+    };
+
+    let step = Duration::from_secs_f64(dt);
+    residual_only
+        .resolve_new(&residual_ports, &env, step)
+        .unwrap();
+    mixed.resolve_new(&mixed_ports, &env, step).unwrap();
+    dark.resolve_new(&dark_ports, &env, step).unwrap();
+
+    let zone_temp = |solver: &ThermalSolver| {
+        solver
+            .zone_temperatures_c()
+            .into_iter()
+            .find(|(zone, _)| *zone == ZONE)
+            .map(|(_, t)| t)
+            .expect("zone temperature")
+    };
+    assert!(
+        zone_temp(&residual_only) > zone_temp(&dark) + 1e-6,
+        "the residual must reach the zone air: with {} °C, without {} °C",
+        zone_temp(&residual_only),
+        zone_temp(&dark)
+    );
+
+    let gains = mixed.component_gains();
+    assert_eq!(
+        gains.hvac_heating_w, heating_w,
+        "the residual must not be credited to the HVAC heating gain"
+    );
+    assert_eq!(gains.hvac_cooling_w, 0.0);
+    {
+        assert_eq!(
+            gains.residual_ideal_hvac_w, residual_w,
+            "the observe diagnostic must carry the residual category alone"
+        );
+        let cloned = gains.clone();
+        assert_eq!(cloned.residual_ideal_hvac_w, residual_w);
+        let mut copied = hares_envelope::EnvelopeComponentGains::default();
+        copied.clone_from(gains);
+        assert_eq!(
+            copied.residual_ideal_hvac_w, residual_w,
+            "observer capture must retain the residual diagnostic"
+        );
+    }
+
+    // A residual-only step is not an HVAC delivery: the delivered gains and
+    // the operable-window interlock's delivery call stay clean.
+    let residual_gains = residual_only.component_gains();
+    assert_eq!(residual_gains.hvac_heating_w, 0.0);
+    assert_eq!(residual_gains.hvac_cooling_w, 0.0);
+    #[cfg(feature = "observe")]
+    assert!(
+        !residual_gains.natural_ventilation_hvac_delivery_call,
+        "the residual must not trip the operable-window delivery call"
+    );
+
+    let non_hvac_w = mixed.non_hvac_zone_inputs()[&ZONE];
+    assert_eq!(
+        non_hvac_w, 0.0,
+        "both categories are subtracted from the non-HVAC share"
+    );
+}
+
 fn assert_production_step_injects_shortwave_gain(mode: InteriorMode) {
     let (mut lit, env, _, dt) = one_surface_solver(mode);
     let (mut dark, _, _, _) = one_surface_solver(mode);

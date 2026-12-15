@@ -227,6 +227,18 @@ impl ElectricFurnace {
 }
 
 impl Equipment for ElectricFurnace {
+    fn hvac_load_fraction(&self) -> Option<f64> {
+        self.hvac.hvac_load_fraction()
+    }
+
+    fn hvac_sequence_rank(&self) -> Option<u32> {
+        self.hvac.hvac_sequence_rank()
+    }
+
+    fn set_sequential_allocation_mode(&mut self, enabled: bool) {
+        self.hvac.set_sequential_allocation_mode(enabled);
+    }
+
     fn reset_stochastic_state(&mut self) {
         // The thermostat's schedule setpoint sources at their seeds and
         // cursors: the warm-up boundary's call, so production reads them
@@ -707,6 +719,9 @@ impl Equipment for ElectricFurnace {
             "ElectricFurnace",
             self.descriptor().id,
         )?;
+        // Sequential-allocation mode is re-applied by the dwelling at roster
+        // freeze; a restored unit must not carry the replaced run's mode.
+        self.hvac.force_ideal_capacity = false;
         self.hvac.thermostat_fsm.mode = decoded.mode;
         self.hvac.runtime.duty_cycle = decoded.duty_cycle;
         self.hvac.thermostat_fsm.last_mode_switch_at = decoded.last_mode_switch_at;
@@ -913,6 +928,18 @@ impl GasFurnace {
 }
 
 impl Equipment for GasFurnace {
+    fn hvac_load_fraction(&self) -> Option<f64> {
+        self.hvac.hvac_load_fraction()
+    }
+
+    fn hvac_sequence_rank(&self) -> Option<u32> {
+        self.hvac.hvac_sequence_rank()
+    }
+
+    fn set_sequential_allocation_mode(&mut self, enabled: bool) {
+        self.hvac.set_sequential_allocation_mode(enabled);
+    }
+
     fn reset_stochastic_state(&mut self) {
         // The thermostat's schedule setpoint sources at their seeds and
         // cursors: the warm-up boundary's call, so production reads them
@@ -1384,6 +1411,9 @@ impl Equipment for GasFurnace {
             "GasFurnace",
             self.descriptor().id,
         )?;
+        // Sequential-allocation mode is re-applied by the dwelling at roster
+        // freeze; a restored unit must not carry the replaced run's mode.
+        self.hvac.force_ideal_capacity = false;
         self.hvac.thermostat_fsm.mode = decoded.mode;
         self.hvac.runtime.duty_cycle = decoded.duty_cycle;
         self.hvac.thermostat_fsm.last_mode_switch_at = decoded.last_mode_switch_at;

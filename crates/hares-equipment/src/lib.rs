@@ -627,6 +627,30 @@ pub trait Equipment: Send + Sync {
     /// `ideal_capacity_w` overrides it.
     fn refresh_ideal_capacity_staging(&mut self, _env: &EnvironmentState) {}
 
+    /// The static declared fraction of its axis load this unit serves
+    /// (`0.0..=1.0`), read from config. `None` for equipment that is not a
+    /// space-conditioning unit. The sequential-allocation planner reads it to
+    /// order a multi-system group and precompute each member's share; a value
+    /// `<= 0.0` means the unit is configured off and stays in `Standby`.
+    fn hvac_load_fraction(&self) -> Option<f64> {
+        None
+    }
+
+    /// The HPXML per-axis source-sequence rank this unit was resolved with,
+    /// or `None` for programmatic equipment that preserves roster order. The
+    /// sequential-allocation planner orders a group's members by it.
+    fn hvac_sequence_rank(&self) -> Option<u32> {
+        None
+    }
+
+    /// Enables or disables sequential-allocation mode: when enabled the unit
+    /// uses ideal-capacity control regardless of timestep length, so a
+    /// multi-system group has one timestep-invariant contract. The default is
+    /// a no-op for equipment with no ideal-capacity path. The mode is
+    /// transient (never checkpointed) and is re-applied by the dwelling at
+    /// roster freeze after a restore.
+    fn set_sequential_allocation_mode(&mut self, _enabled: bool) {}
+
     /// The resolved parameters the physics uses, read back: the values
     /// this equipment steps with, after defaults, autosizing and
     /// overrides, each SI, under the name the resolved model reports it

@@ -199,11 +199,24 @@ impl HpCooler {
         cfg.zone_map = source.zone_map.clone();
         cfg.zone_capacitance_j_per_k = source.zone_capacitance_j_per_k;
         cfg.electrical_bus_id = source.electrical_bus_id;
+        cfg.hvac_sequence_rank = source.hvac_sequence_rank;
         Ok(cfg)
     }
 }
 
 impl Equipment for HpCooler {
+    fn hvac_load_fraction(&self) -> Option<f64> {
+        self.inner.hvac_load_fraction()
+    }
+
+    fn hvac_sequence_rank(&self) -> Option<u32> {
+        self.inner.hvac_sequence_rank()
+    }
+
+    fn set_sequential_allocation_mode(&mut self, enabled: bool) {
+        self.inner.set_sequential_allocation_mode(enabled);
+    }
+
     fn reset_stochastic_state(&mut self) {
         // The thermostat's schedule setpoint sources at their seeds and
         // cursors: the warm-up boundary's call, so production reads them
@@ -560,11 +573,24 @@ impl GshpCooler {
         cfg.zone_map = source.zone_map.clone();
         cfg.zone_capacitance_j_per_k = source.zone_capacitance_j_per_k;
         cfg.electrical_bus_id = source.electrical_bus_id;
+        cfg.hvac_sequence_rank = source.hvac_sequence_rank;
         Ok(cfg)
     }
 }
 
 impl Equipment for GshpCooler {
+    fn hvac_load_fraction(&self) -> Option<f64> {
+        self.inner.hvac_load_fraction()
+    }
+
+    fn hvac_sequence_rank(&self) -> Option<u32> {
+        self.inner.hvac_sequence_rank()
+    }
+
+    fn set_sequential_allocation_mode(&mut self, enabled: bool) {
+        self.inner.set_sequential_allocation_mode(enabled);
+    }
+
     fn reset_stochastic_state(&mut self) {
         // The thermostat's schedule setpoint sources at their seeds and
         // cursors: the warm-up boundary's call, so production reads them
@@ -1057,11 +1083,24 @@ impl WshpCooler {
         cfg.zone_map = source.zone_map.clone();
         cfg.zone_capacitance_j_per_k = source.zone_capacitance_j_per_k;
         cfg.electrical_bus_id = source.electrical_bus_id;
+        cfg.hvac_sequence_rank = source.hvac_sequence_rank;
         Ok(cfg)
     }
 }
 
 impl Equipment for WshpCooler {
+    fn hvac_load_fraction(&self) -> Option<f64> {
+        self.inner.hvac_load_fraction()
+    }
+
+    fn hvac_sequence_rank(&self) -> Option<u32> {
+        self.inner.hvac_sequence_rank()
+    }
+
+    fn set_sequential_allocation_mode(&mut self, enabled: bool) {
+        self.inner.set_sequential_allocation_mode(enabled);
+    }
+
     fn reset_stochastic_state(&mut self) {
         // The thermostat's schedule setpoint sources at their seeds and
         // cursors: the warm-up boundary's call, so production reads them
