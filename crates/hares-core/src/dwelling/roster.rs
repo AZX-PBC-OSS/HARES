@@ -349,6 +349,90 @@ fn reject_candidate(err: HaresError, candidate: &mut dyn Equipment) -> HaresErro
     }
 }
 
+/// Assigns one equipment its dwelling identity against the equipment already
+/// in `existing`: the unassigned sentinel takes the next free id from
+/// `next_id`, an explicit non-zero id must not collide with an existing one
+/// (except `replace_name`'s evictee, whose id leaves with it), and the write
+/// is verified against the descriptor. Returns the next never-reused id.
+///
+/// The counter is monotonic past every id it issued and every explicit id
+/// that could advance it, so the skip loop is normally zero iterations. The
+/// single id that can be in use at the counter is an explicit `u32::MAX` (a
+/// checked advance cannot pass it, so the counter stays below), and the skip
+/// hands the auto-assign the next genuinely free id instead of re-issuing the
+/// in-use boundary value. Exhaustion is a loud typed error, never a silent
+/// duplicate.
+///
+/// The write lands only when the id actually changes: an equipment being
+/// re-registered after `remove_equipment` still carries the initialized mark
+/// of its first registration, and a no-op write would trip the identity guard
+/// and break the remove then re-add flow for guard-tracking types (EV,
+/// Battery).
+pub(super) fn assign_equipment_identity(
+    eq: &mut dyn Equipment,
+    existing: &[Box<dyn Equipment>],
+    next_id: u32,
+    replace_name: Option<&str>,
+) -> Result<u32> {
+    let name = eq.descriptor().name.clone();
+    let requested = eq.descriptor().id;
+    let assigned = if requested.0 == 0 {
+        let mut candidate = next_id;
+        while existing.iter().any(|e| e.descriptor().id.0 == candidate) {
+            candidate = candidate.checked_add(1).ok_or_else(|| {
+                HaresError::Equipment(format!(
+                    "equipment '{name}': no free equipment id: the never-reused \
+                     id counter is exhausted at u32::MAX and every remaining id \
+                     is already in use; the dwelling cannot accept more equipment"
+                ))
+            })?;
+        }
+        EquipmentId(candidate)
+    } else {
+        // The exemption applies only on the replace path, where it excludes
+        // exactly the evictee (names are unique). The add path has no
+        // evictee, so `None` exempts nobody.
+        let collides_with = existing.iter().find(|e| {
+            e.descriptor().id == requested
+                && replace_name.is_none_or(|evictee| e.descriptor().name.as_str() != evictee)
+        });
+        if let Some(existing) = collides_with {
+            return Err(HaresError::Equipment(format!(
+                "duplicate equipment id {:?}: equipment '{}' cannot join \
+                 a dwelling that already has '{}' on that id; ids are \
+                 dwelling-assigned; omit the explicit id and the dwelling \
+                 will assign one",
+                requested,
+                name,
+                existing.descriptor().name
+            )));
+        }
+        requested
+    };
+    if eq.descriptor().id != assigned {
+        eq.set_equipment_id(assigned).map_err(|err| {
+            HaresError::Equipment(format!(
+                "equipment '{name}': identity assignment rejected: {err}"
+            ))
+        })?;
+    }
+    if eq.descriptor().id != assigned {
+        return Err(HaresError::Equipment(format!(
+            "equipment '{name}': identity write did not take the assigned id \
+             {assigned:?} (descriptor still reports {:?}); check its \
+             `Equipment::set_equipment_id` implementation",
+            eq.descriptor().id
+        )));
+    }
+    // Advance past every entering id, checked rather than saturating: an
+    // explicit `u32::MAX` cannot be advanced past, so the counter stays where
+    // it is and the skip loop above keeps the boundary safe.
+    Ok(match assigned.0.checked_add(1) {
+        Some(next) => next_id.max(next),
+        None => next_id,
+    })
+}
+
 impl Dwelling {
     fn equipment_refs(&self) -> Vec<&dyn Equipment> {
         self.equipment.iter().map(AsRef::as_ref).collect()
@@ -842,13 +926,59 @@ impl Dwelling {
     /// guard).
     pub fn add_equipment_with_actors(
         &mut self,
-        mut eq: Box<dyn Equipment>,
+        eq: Box<dyn Equipment>,
         actors: Vec<Box<dyn Actor>>,
     ) -> Result<()> {
+        self.add_equipment_with_actors_impl(eq, actors, false)
+    }
+
+    /// Adds an uninitialized host equipment: the entrance assigns its final
+    /// `EquipmentId`, builds its `EquipmentConfig` from the dwelling's
+    /// context, hands it the resolved electrical service, and runs `init`
+    /// before the roster plan or any actor planning, so the equipment's own
+    /// `init` observes its final identity and service and the dwelling never
+    /// exposes `EquipmentId(0)` or a stale identity.
+    ///
+    /// Rejected once recording has started: a host equipment publishes
+    /// declared telemetry columns, and the frozen output schema cannot gain
+    /// them, so the change fails closed rather than silently dropping
+    /// columns.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError::Equipment`] when recording has already started;
+    /// otherwise the entrance validation's or the roster plan's error as
+    /// [`Self::add_equipment`] returns it.
+    pub fn add_uninitialized_equipment(&mut self, eq: Box<dyn Equipment>) -> Result<()> {
+        self.add_equipment_with_actors_impl(eq, Vec::new(), true)
+    }
+
+    /// The shared body of [`Self::add_equipment_with_actors`] and
+    /// [`Self::add_uninitialized_equipment`]. With `initialize`, the
+    /// candidate's identity is assigned and its `init` runs (with the
+    /// resolved electrical service) after the entrance validation and before
+    /// the roster plan, so the equipment's own initialization sees its final
+    /// identity; without it the caller has already initialized the candidate.
+    fn add_equipment_with_actors_impl(
+        &mut self,
+        mut eq: Box<dyn Equipment>,
+        actors: Vec<Box<dyn Actor>>,
+        initialize: bool,
+    ) -> Result<()> {
+        if initialize && self.recording_started() {
+            return Err(HaresError::Equipment(format!(
+                "equipment '{}' cannot join after recording has started: its declared \
+                 telemetry columns are not in the frozen output schema",
+                eq.descriptor().name
+            )));
+        }
         let supplies_actors = !actors.is_empty();
         let planned = self
             .validate_candidate_equipment(&mut eq)
             .and_then(|next_equipment_id| {
+                if initialize {
+                    self.initialize_host_equipment(eq.as_mut(), None)?;
+                }
                 self.ensure_actor_names_free(&actors)?;
                 let mut change = self.actor_change(vec![true; self.actors.len()]);
                 change.supplied = actors;
@@ -890,6 +1020,40 @@ impl Dwelling {
         Ok(())
     }
 
+    /// Whether any output row has been recorded: the frozen-schema point
+    /// past which a host equipment's declared columns cannot join.
+    fn recording_started(&self) -> bool {
+        self.recorders
+            .first()
+            .map_or(0, StreamingRecorder::total_rows)
+            .max(
+                self.metrics_calculator
+                    .as_ref()
+                    .map_or(0, |c| c.rows_fed() as usize),
+            )
+            > 0
+    }
+
+    /// Initialize a host equipment: reject a reserved stream identity, build
+    /// its config from the dwelling's context, hand over the resolved
+    /// electrical service, and run `init`, the same sequence the assembly
+    /// uses.
+    fn initialize_host_equipment(
+        &self,
+        eq: &mut dyn Equipment,
+        replace_name: Option<&str>,
+    ) -> Result<()> {
+        super::ensure_host_rng_stream_free(eq, &self.equipment, replace_name, self.rng.get_seed())?;
+        super::initialize_host_equipment(
+            eq,
+            super::zone_role_map(&self.blueprint.building),
+            self.bldg_id,
+            self.rng.get_seed(),
+            self.sim_config.grid.resolved_service(),
+            &self.latest_env,
+        )
+    }
+
     /// The entrance validation `add_equipment` runs before a candidate may
     /// join the dwelling: duplicate-name rejection, identity assignment,
     /// declared-zone and ambient-location validation, and (once stepping
@@ -905,7 +1069,7 @@ impl Dwelling {
                 name
             )));
         }
-        let planned_next_equipment_id = self.assign_equipment_identity(eq, &name, None)?;
+        let planned_next_equipment_id = self.assign_equipment_identity(eq, None)?;
         self.validate_candidate_ports(eq.as_ref())?;
         Ok(planned_next_equipment_id)
     }
@@ -937,8 +1101,7 @@ impl Dwelling {
                  equipment's own name"
             )));
         }
-        let planned_next_equipment_id =
-            self.assign_equipment_identity(eq, &new_name, Some(replaced_name))?;
+        let planned_next_equipment_id = self.assign_equipment_identity(eq, Some(replaced_name))?;
         self.validate_candidate_ports(eq.as_ref())?;
         Ok(planned_next_equipment_id)
     }
@@ -991,85 +1154,14 @@ impl Dwelling {
     fn assign_equipment_identity(
         &self,
         eq: &mut Box<dyn Equipment>,
-        name: &str,
         replace_name: Option<&str>,
     ) -> Result<u32> {
-        let requested = eq.descriptor().id;
-        let assigned = if requested.0 == 0 {
-            // Auto-assign from the never-reused counter, skipping any id
-            // already in the vector. The counter is monotonic past every id
-            // it issued and every explicit id that could advance it, so the
-            // skip is normally zero iterations. The single id that can be
-            // in use at the counter is an explicit `u32::MAX` (a checked
-            // advance cannot pass it, so the counter stays below), and the
-            // skip hands the auto-assign the next genuinely free id instead
-            // of re-issuing the in-use boundary value. Exhaustion (every id
-            // from here to u32::MAX in use) is a loud typed error, never a
-            // silent duplicate.
-            let mut candidate = self.next_equipment_id;
-            while self
-                .equipment
-                .iter()
-                .any(|e| e.descriptor().id.0 == candidate)
-            {
-                candidate = candidate.checked_add(1).ok_or_else(|| {
-                    HaresError::Equipment(format!(
-                        "equipment '{name}': no free equipment id: the never-reused \
-                         id counter is exhausted at u32::MAX and every remaining id \
-                         is already in use; the dwelling cannot accept more equipment"
-                    ))
-                })?;
-            }
-            EquipmentId(candidate)
-        } else {
-            // The exemption applies only on the replace path, where it
-            // excludes exactly the evictee (names are unique). The add path
-            // has no evictee, so `None` exempts nobody.
-            let collides_with = self.equipment.iter().find(|e| {
-                e.descriptor().id == requested
-                    && replace_name.is_none_or(|evictee| e.descriptor().name.as_str() != evictee)
-            });
-            if let Some(existing) = collides_with {
-                return Err(HaresError::Equipment(format!(
-                    "duplicate equipment id {:?}: equipment '{}' cannot join \
-                     a dwelling that already has '{}' on that id; ids are \
-                     dwelling-assigned; omit the explicit id and the dwelling \
-                     will assign one",
-                    requested,
-                    name,
-                    existing.descriptor().name
-                )));
-            }
-            requested
-        };
-        // Write only when the id actually changes: an equipment being
-        // re-registered after `remove_equipment` still carries the
-        // initialized mark of its first registration, and a no-op write
-        // would trip the identity guard and break the remove then re-add
-        // flow for guard-tracking types (EV, Battery).
-        if eq.descriptor().id != assigned {
-            eq.set_equipment_id(assigned).map_err(|err| {
-                HaresError::Equipment(format!(
-                    "equipment '{name}': identity assignment rejected: {err}"
-                ))
-            })?;
-        }
-        if eq.descriptor().id != assigned {
-            return Err(HaresError::Equipment(format!(
-                "equipment '{name}': identity write did not take the assigned id \
-                 {assigned:?} (descriptor still reports {:?}); check its \
-                 `Equipment::set_equipment_id` implementation",
-                eq.descriptor().id
-            )));
-        }
-        // Advance past every entering id, checked rather than saturating:
-        // an explicit `u32::MAX` cannot be advanced past (saturating would
-        // pin the counter on the in-use id and reissue it), so the counter
-        // stays where it is and the skip loop above keeps the boundary safe.
-        Ok(match assigned.0.checked_add(1) {
-            Some(next) => self.next_equipment_id.max(next),
-            None => self.next_equipment_id,
-        })
+        assign_equipment_identity(
+            eq.as_mut(),
+            &self.equipment,
+            self.next_equipment_id,
+            replace_name,
+        )
     }
 
     /// Bring the environment's PV state to what the live roster implies.
@@ -1242,8 +1334,50 @@ impl Dwelling {
     pub fn replace_equipment(
         &mut self,
         name: &str,
-        mut new_equipment: Box<dyn Equipment>,
+        new_equipment: Box<dyn Equipment>,
     ) -> Result<Box<dyn Equipment>> {
+        self.replace_equipment_impl(name, new_equipment, false)
+    }
+
+    /// Replaces the equipment named `name` with an uninitialized host
+    /// equipment: the entrance assigns the replacement's final
+    /// `EquipmentId`, hands it the resolved electrical service, and runs
+    /// `init` before the roster plan or any actor planning, so its own
+    /// initialization observes its final identity and service.
+    ///
+    /// Rejected once recording has started, for the same frozen-schema
+    /// reason as [`Self::add_uninitialized_equipment`].
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError::Equipment`] when recording has already started;
+    /// otherwise as [`Self::replace_equipment`].
+    pub fn replace_uninitialized_equipment(
+        &mut self,
+        name: &str,
+        new_equipment: Box<dyn Equipment>,
+    ) -> Result<Box<dyn Equipment>> {
+        self.replace_equipment_impl(name, new_equipment, true)
+    }
+
+    /// The shared body of [`Self::replace_equipment`] and
+    /// [`Self::replace_uninitialized_equipment`]. With `initialize`, the
+    /// replacement's identity is assigned and its `init` runs (with the
+    /// resolved electrical service) after the entrance validation and before
+    /// the roster plan.
+    fn replace_equipment_impl(
+        &mut self,
+        name: &str,
+        mut new_equipment: Box<dyn Equipment>,
+        initialize: bool,
+    ) -> Result<Box<dyn Equipment>> {
+        if initialize && self.recording_started() {
+            return Err(HaresError::Equipment(format!(
+                "equipment '{}' cannot replace '{name}' after recording has started: its \
+                 declared telemetry columns are not in the frozen output schema",
+                new_equipment.descriptor().name
+            )));
+        }
         let planned = self
             .equipment
             .iter()
@@ -1252,6 +1386,9 @@ impl Dwelling {
             .and_then(|pos| {
                 let next_equipment_id =
                     self.validate_replacement_equipment(&mut new_equipment, name, pos)?;
+                if initialize {
+                    self.initialize_host_equipment(new_equipment.as_mut(), Some(name))?;
+                }
                 Ok((pos, next_equipment_id))
             })
             .and_then(|(pos, next_equipment_id)| {
@@ -1615,17 +1752,7 @@ impl Dwelling {
 
         let output = if self.reports.is_empty() && !self.sim_config.metrics {
             OutputCachesPlan::Disabled
-        } else if self
-            .recorders
-            .first()
-            .map_or(0, StreamingRecorder::total_rows)
-            .max(
-                self.metrics_calculator
-                    .as_ref()
-                    .map_or(0, |c| c.rows_fed() as usize),
-            )
-            == 0
-        {
+        } else if !self.recording_started() {
             self.plan_fresh_schema(equipment, actors, &catalogue, &topology.topology)?
         } else {
             // The freeze-time column index of the frozen union schema, the

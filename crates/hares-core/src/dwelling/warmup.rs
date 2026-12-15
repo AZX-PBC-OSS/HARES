@@ -83,6 +83,18 @@ impl WarmupRunner {
         }
         for eq in &mut dwelling.equipment {
             eq.reset_stochastic_state();
+            if let Some(err) = eq.take_pending_error() {
+                // A host equipment's non-`Result` reset cannot return its
+                // failure; the pending error is surfaced here and latched so
+                // the run cannot proceed with an unwound stochastic source.
+                failures.push(format!(
+                    "the post-warm-up reset of equipment '{}' failed: {err}",
+                    eq.descriptor().name
+                ));
+                if dwelling.terminal_error.is_none() {
+                    dwelling.terminal_error = Some(err);
+                }
+            }
         }
         // Production restarts at step 0, so interest filters must see the
         // same empty history as a fresh run rather than warm-up's last days.

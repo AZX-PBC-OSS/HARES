@@ -51,9 +51,9 @@ pub use checkpoint::DwellingCheckpoint;
 pub use clock::{DstRule, SimClock};
 pub use dwelling::COLLECTOR_AREA_PER_W;
 pub use dwelling::{
-    BatteryLutData, Dwelling, DwellingBlueprint, DwellingBlueprintBuilder, DwellingConfig,
-    DwellingSettings, HpxmlInputs, PremiseZip, StepResult, building_to_boundary_inputs,
-    building_to_zone_inputs, shipped_defaults_dir,
+    BatteryLutData, CustomEquipmentFactory, Dwelling, DwellingBlueprint, DwellingBlueprintBuilder,
+    DwellingConfig, DwellingSettings, HpxmlInputs, PremiseZip, StepResult,
+    building_to_boundary_inputs, building_to_zone_inputs, shipped_defaults_dir,
 };
 pub use engine::{KernelTimer, SimulationEngine};
 pub use environment::{

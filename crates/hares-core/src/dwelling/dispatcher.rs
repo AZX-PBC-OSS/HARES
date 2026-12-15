@@ -10,7 +10,7 @@ use std::sync::Arc;
 use hares_control::PriorityTier;
 use hares_control::{DispatchRequest, DispatchTarget, PRIORITY_TIER_COUNT};
 use hares_equipment::Equipment;
-use hares_types::{ControlSignal, EndUse, ThermostatAxis};
+use hares_types::{ControlSignal, EndUse, HaresError, ThermostatAxis};
 
 use super::warnings::WarningLog;
 use crate::health::RejectionGate;
@@ -182,13 +182,13 @@ impl ControlDispatcher {
         equipment: &mut [Box<dyn Equipment>],
         warnings: &mut WarningLog,
         rejected_control_signals: &mut RejectionGate,
-    ) {
+    ) -> Result<(), HaresError> {
         self.drain_tiers(
             equipment,
             warnings,
             rejected_control_signals,
             |_, _, _, _| {},
-        );
+        )
     }
 
     /// Drain solver-derived ideal-capacity replacements after the step's
@@ -218,7 +218,7 @@ impl ControlDispatcher {
         rejected_control_signals: &mut RejectionGate,
         signals: &mut Vec<DispatchedSignal>,
         conflicts: Option<&mut Vec<SameTierConflict>>,
-    ) {
+    ) -> Result<(), HaresError> {
         // The pass's conflict scan replaces the passed list's content
         // (`None`: the dispatcher's own scratch, the throwaway whose
         // records the merged capture never keeps); the signals append:
@@ -242,7 +242,7 @@ impl ControlDispatcher {
                     delivered: delivered && !skipped,
                 });
             },
-        );
+        )
     }
 
     /// One observing pass's same-tier conflict scan: every tier's
@@ -367,7 +367,7 @@ impl ControlDispatcher {
         rejected_control_signals: &mut RejectionGate,
         enforce_cross_pass_priority: bool,
         mut on_signal: impl FnMut(&DispatchRequest, bool, bool, bool),
-    ) {
+    ) -> Result<(), HaresError> {
         // NOTE: `seen_targets` is deliberately NOT cleared here. The per-step
         // ledger is reset by `begin_step()` exactly once per timestep so that
         // a lower-priority signal queued after a higher-priority one in an
@@ -404,7 +404,7 @@ impl ControlDispatcher {
                         self.seen_targets.push((request.target.clone(), tier_idx));
 
                         let delivered =
-                            route_request(&request, equipment, warnings, rejected_control_signals);
+                            route_request(&request, equipment, warnings, rejected_control_signals)?;
                         on_signal(&request, delivered, overwrote, false);
                     }
                     DispatchTarget::ByEndUse(end_use) => {
@@ -461,6 +461,9 @@ impl ControlDispatcher {
                             self.seen_targets.push((by_name, tier_idx));
 
                             if let Err(err) = eq.apply_control(&request.signal) {
+                                if matches!(err, HaresError::HostEquipment { .. }) {
+                                    return Err(err);
+                                }
                                 rejected_control_signals.record(&eq_name);
                                 warnings.push_from(
                                     "control",
@@ -497,6 +500,7 @@ impl ControlDispatcher {
                 .all(|(t, _)| matches!(t, DispatchTarget::ByName(_))),
             "seen_targets must contain only ByName entries — ByEndUse targets must be expanded before recording"
         );
+        Ok(())
     }
 }
 
@@ -505,7 +509,7 @@ fn route_request(
     equipment: &mut [Box<dyn Equipment>],
     warnings: &mut WarningLog,
     rejected_control_signals: &mut RejectionGate,
-) -> bool {
+) -> Result<bool, HaresError> {
     match &request.target {
         DispatchTarget::ByName(name) => {
             let delivered = apply_to_matching(
@@ -514,7 +518,7 @@ fn route_request(
                 warnings,
                 rejected_control_signals,
                 |eq| eq.descriptor().name.as_str() == &**name,
-            );
+            )?;
             if !delivered {
                 rejected_control_signals.record(name);
                 let instance_count = equipment
@@ -538,7 +542,7 @@ fn route_request(
                     );
                 }
             }
-            delivered
+            Ok(delivered)
         }
         DispatchTarget::ByEndUse(end_use) => {
             let delivered = apply_to_matching(
@@ -547,7 +551,7 @@ fn route_request(
                 warnings,
                 rejected_control_signals,
                 |eq| addressed_by_end_use(eq, end_use, EndUseReach::of(&request.signal)),
-            );
+            )?;
             if !delivered {
                 rejected_control_signals.record(&format!("{end_use:?}"));
                 warnings.push_from(
@@ -555,7 +559,7 @@ fn route_request(
                     format!("control target not found by end-use: {end_use:?}"),
                 );
             }
-            delivered
+            Ok(delivered)
         }
     }
 }
@@ -566,12 +570,17 @@ fn apply_to_matching(
     warnings: &mut WarningLog,
     rejected_control_signals: &mut RejectionGate,
     matches: impl Fn(&dyn Equipment) -> bool,
-) -> bool {
+) -> Result<bool, HaresError> {
     let mut delivered = false;
     for eq in equipment.iter_mut() {
         if matches(&**eq) {
             delivered = true;
             if let Err(err) = eq.apply_control(signal) {
+                // A host equipment's control failure is fail-closed: it
+                // propagates immediately instead of degrading to a warning.
+                if matches!(err, HaresError::HostEquipment { .. }) {
+                    return Err(err);
+                }
                 rejected_control_signals.record(&eq.descriptor().name);
                 warnings.push_from(
                     "control",
@@ -583,7 +592,7 @@ fn apply_to_matching(
             }
         }
     }
-    delivered
+    Ok(delivered)
 }
 /// Which units a `ByEndUse` target reaches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -728,7 +737,9 @@ mod tests {
 
         let mut warnings = WarningLog::new();
         let equipment: &mut [Box<dyn Equipment>] = &mut [];
-        dispatcher.dispatch_into(equipment, &mut warnings, &mut RejectionGate::new(0, None));
+        dispatcher
+            .dispatch_into(equipment, &mut warnings, &mut RejectionGate::new(0, None))
+            .expect("the dispatch pass succeeds");
 
         assert!(dispatcher.by_tier.iter().all(|q| q.is_empty()));
     }
@@ -762,11 +773,13 @@ mod tests {
 
         let mut warnings = WarningLog::new();
         let mut equipment: Vec<Box<dyn Equipment>> = vec![Box::new(eq)];
-        dispatcher.dispatch_into(
-            &mut equipment,
-            &mut warnings,
-            &mut RejectionGate::new(0, None),
-        );
+        dispatcher
+            .dispatch_into(
+                &mut equipment,
+                &mut warnings,
+                &mut RejectionGate::new(0, None),
+            )
+            .expect("the dispatch pass succeeds");
 
         assert!(warnings.is_empty());
         assert_eq!(
@@ -824,11 +837,13 @@ mod tests {
 
         let mut warnings = WarningLog::new();
         let mut equipment: Vec<Box<dyn Equipment>> = vec![Box::new(eq)];
-        dispatcher.dispatch_into(
-            &mut equipment,
-            &mut warnings,
-            &mut RejectionGate::new(0, None),
-        );
+        dispatcher
+            .dispatch_into(
+                &mut equipment,
+                &mut warnings,
+                &mut RejectionGate::new(0, None),
+            )
+            .expect("the dispatch pass succeeds");
 
         assert!(warnings.is_empty());
         assert_eq!(equipment[0].telemetry().get(tk::LAST_POWER_KW), Some(0.0));
@@ -852,11 +867,13 @@ mod tests {
 
         let mut warnings = WarningLog::new();
         let mut equipment: Vec<Box<dyn Equipment>> = vec![Box::new(eq)];
-        dispatcher.dispatch_into(
-            &mut equipment,
-            &mut warnings,
-            &mut RejectionGate::new(0, None),
-        );
+        dispatcher
+            .dispatch_into(
+                &mut equipment,
+                &mut warnings,
+                &mut RejectionGate::new(0, None),
+            )
+            .expect("the dispatch pass succeeds");
 
         assert_eq!(warnings.len(), 1);
         assert!(
@@ -885,11 +902,13 @@ mod tests {
 
         let mut warnings = WarningLog::new();
         let mut equipment: Vec<Box<dyn Equipment>> = vec![Box::new(eq)];
-        dispatcher.dispatch_into(
-            &mut equipment,
-            &mut warnings,
-            &mut RejectionGate::new(0, None),
-        );
+        dispatcher
+            .dispatch_into(
+                &mut equipment,
+                &mut warnings,
+                &mut RejectionGate::new(0, None),
+            )
+            .expect("the dispatch pass succeeds");
 
         assert_eq!(warnings.len(), 1);
         assert!(
@@ -918,11 +937,13 @@ mod tests {
 
         let mut warnings = WarningLog::new();
         let mut equipment: Vec<Box<dyn Equipment>> = vec![Box::new(eq)];
-        dispatcher.dispatch_into(
-            &mut equipment,
-            &mut warnings,
-            &mut RejectionGate::new(0, None),
-        );
+        dispatcher
+            .dispatch_into(
+                &mut equipment,
+                &mut warnings,
+                &mut RejectionGate::new(0, None),
+            )
+            .expect("the dispatch pass succeeds");
 
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].message.contains("control apply failed"));
@@ -948,11 +969,13 @@ mod tests {
 
         let mut warnings = WarningLog::new();
         let mut equipment: Vec<Box<dyn Equipment>> = vec![Box::new(eq)];
-        dispatcher.dispatch_into(
-            &mut equipment,
-            &mut warnings,
-            &mut RejectionGate::new(0, None),
-        );
+        dispatcher
+            .dispatch_into(
+                &mut equipment,
+                &mut warnings,
+                &mut RejectionGate::new(0, None),
+            )
+            .expect("the dispatch pass succeeds");
 
         // Should find the equipment and apply the signal
         assert!(warnings.is_empty(), "unexpected warnings: {:?}", warnings);
@@ -982,11 +1005,13 @@ mod tests {
 
         let mut warnings = WarningLog::new();
         let mut equipment: Vec<Box<dyn Equipment>> = vec![Box::new(eq)];
-        dispatcher.dispatch_into(
-            &mut equipment,
-            &mut warnings,
-            &mut RejectionGate::new(0, None),
-        );
+        dispatcher
+            .dispatch_into(
+                &mut equipment,
+                &mut warnings,
+                &mut RejectionGate::new(0, None),
+            )
+            .expect("the dispatch pass succeeds");
 
         // Should not find the equipment (different custom end use)
         assert_eq!(warnings.len(), 1);
@@ -1017,11 +1042,13 @@ mod tests {
 
         let mut warnings = WarningLog::new();
         let mut equipment: Vec<Box<dyn Equipment>> = vec![Box::new(eq)];
-        dispatcher.dispatch_into(
-            &mut equipment,
-            &mut warnings,
-            &mut RejectionGate::new(0, None),
-        );
+        dispatcher
+            .dispatch_into(
+                &mut equipment,
+                &mut warnings,
+                &mut RejectionGate::new(0, None),
+            )
+            .expect("the dispatch pass succeeds");
 
         assert_eq!(warnings.len(), 1);
         assert!(

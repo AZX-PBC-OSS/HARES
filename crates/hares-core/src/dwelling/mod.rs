@@ -33,7 +33,7 @@ pub use blueprint::SiteOffsetResolution;
 pub use blueprint::site_offset;
 pub use blueprint::site_offset_cached_with_diagnostics;
 pub use blueprint::site_offset_from_inputs;
-pub use blueprint::{DwellingBlueprint, DwellingBlueprintBuilder};
+pub use blueprint::{CustomEquipmentFactory, DwellingBlueprint, DwellingBlueprintBuilder};
 pub use conversions::{building_to_zone_inputs, stage_rank};
 pub use envelope_lut::{
     BoundaryConversion, building_to_boundary_inputs, convert_building_boundaries,
@@ -249,6 +249,149 @@ fn initialize_equipment(
         config.electrical_bus_id,
     );
     Ok(())
+}
+
+/// The zone-to-role map for equipment auto-routing: semantic roles
+/// (Indoor, Garage, Basement, etc.) to concrete `ZoneId`s derived from the
+/// building's sorted zone list. The last zone of a role wins, the same rule
+/// `hares_input`'s `appliance_site` resolves an appliance's zone by, so the
+/// two never name different zones for one role.
+fn zone_role_map(building: &hares_input::Building) -> ZoneMap {
+    let mut map = ZoneMap::new();
+    for (idx, zone) in building.zones.iter().enumerate() {
+        let id = ZoneId(u16::try_from(idx + 1).unwrap_or(u16::MAX));
+        match &zone.zone_type {
+            hares_input::hpxml::ZoneType::Conditioned => {
+                map.insert(ZoneRole::Indoor, id);
+            }
+            hares_input::hpxml::ZoneType::Garage => {
+                map.insert(ZoneRole::Garage, id);
+            }
+            hares_input::hpxml::ZoneType::Foundation => {
+                map.insert(ZoneRole::Basement, id);
+                map.insert(ZoneRole::Crawlspace, id);
+            }
+            hares_input::hpxml::ZoneType::Attic => {
+                map.insert(ZoneRole::Attic, id);
+            }
+            // Not modelled thermal zones, intentionally excluded from ZoneMap.
+            hares_input::hpxml::ZoneType::Outdoor
+            | hares_input::hpxml::ZoneType::Ground
+            | hares_input::hpxml::ZoneType::Adjacent => {}
+            hares_input::hpxml::ZoneType::Other(_) => {}
+        }
+    }
+    // A conditioned foundation merged into the conditioned space (a
+    // finished basement) has no zone of its own: its role is served by
+    // the conditioned zone, so equipment and loads named for it
+    // ("Basement Lighting", an HPWH's location) route there. OS-HPXML
+    // merges every conditioned location into the one conditioned space
+    // (geometry.rb `create_or_get_space`, 1704-1716).
+    if building.conditioned_foundation_merged
+        && let Some(indoor) = map.get(ZoneRole::Indoor)
+    {
+        map.insert(ZoneRole::Basement, indoor);
+        map.insert(ZoneRole::Crawlspace, indoor);
+    }
+    map
+}
+
+/// The initialization config a host equipment receives: its own descriptor
+/// identity, the dwelling's building id, its declared electrical bus, and
+/// (for an equipment that draws from one) a stable random stream keyed on
+/// its name. The zone map is the building's zone-role resolution, so the
+/// equipment's initialization sees the same zone routing a built-in does.
+fn host_equipment_config(
+    eq: &dyn Equipment,
+    zone_map: ZoneMap,
+    bldg_id: i64,
+    rng_seed: [u8; 32],
+) -> EquipmentConfig {
+    let desc = eq.descriptor();
+    let mut config = EquipmentConfig::with_payload(
+        desc.name.clone(),
+        desc.equipment_type.to_string(),
+        ConfigPayload::default(),
+    );
+    config.zone_map = Some(zone_map);
+    config.bldg_id = bldg_id;
+    config.electrical_bus_id = eq.electrical_bus_id();
+    if eq.uses_rng_stream() {
+        config.rng_stream = Some(RngStream::event_load(rng_seed, &desc.name));
+    }
+    config
+}
+
+/// Checks an equipment's pending error immediately after a non-`Result`
+/// trait hook (`prepare_control`, `update_control`, or
+/// `reset_stochastic_state`): a host equipment that failed inside one
+/// recorded it here, so the engine latches the run's end and returns before
+/// any unrelated work follows. A free function rather than a `Dwelling`
+/// method so a caller holding a borrow of one roster field can still latch
+/// `terminal_error`, which is a disjoint field.
+fn check_pending_host_error(
+    eq: &mut dyn Equipment,
+    terminal: &mut Option<HaresError>,
+) -> Result<()> {
+    let Some(err) = eq.take_pending_error() else {
+        return Ok(());
+    };
+    *terminal = Some(err.clone());
+    Err(err)
+}
+
+/// Rejects a host equipment whose name keys a reserved random stream or one
+/// already assigned to the live roster. `replace_name` exempts only the
+/// evictee, so replacing a stochastic equipment in kind keeps its stream.
+fn ensure_host_rng_stream_free(
+    eq: &dyn Equipment,
+    existing: &[Box<dyn Equipment>],
+    replace_name: Option<&str>,
+    rng_seed: [u8; 32],
+) -> Result<()> {
+    if !eq.uses_rng_stream() {
+        return Ok(());
+    }
+    let name = &eq.descriptor().name;
+    if name.starts_with(hares_types::rng::SCHEDULE_DIVERSITY_IDENTITY_PREFIX)
+        || name == hares_types::rng::SCENARIO_SAMPLER_IDENTITY
+    {
+        return Err(HaresError::Dwelling(format!(
+            "host equipment '{name}' carries a reserved stream identity: the \
+             schedule diversity's and the scenario sampler's identities are \
+             theirs alone; give the equipment a different name"
+        )));
+    }
+    let stream = RngStream::event_load(rng_seed, name);
+    if let Some(other) = existing.iter().find(|other| {
+        replace_name.is_none_or(|replaced| other.descriptor().name != replaced)
+            && other
+                .rng_stream_state()
+                .is_some_and(|state| state.seed == stream.seed && state.stream == stream.stream)
+    }) {
+        return Err(HaresError::Dwelling(format!(
+            "host equipment '{name}' and equipment '{}' map to the same random \
+             stream; give each a unique random-stream identity",
+            other.descriptor().name
+        )));
+    }
+    Ok(())
+}
+
+/// Initializes one host equipment: builds its config, hands over the resolved
+/// electrical service immediately before `init`, and runs `init`. The assembly
+/// and the direct add/replace seam share this, so both observe the same
+/// identity, config, and service contract.
+fn initialize_host_equipment(
+    eq: &mut dyn Equipment,
+    zone_map: ZoneMap,
+    bldg_id: i64,
+    rng_seed: [u8; 32],
+    service: ElectricalService,
+    env: &EnvironmentState,
+) -> Result<()> {
+    let config = host_equipment_config(eq, zone_map, bldg_id, rng_seed);
+    initialize_equipment(eq, service, &config, env)
 }
 
 /// Entrance-1 unassigned-id rejection, diagnosing *why* the sentinel
@@ -3007,45 +3150,7 @@ fn assemble_from_blueprint_with_seed(
     // zone of a role wins: `appliance_site` in hares-input resolves an
     // appliance's zone by the same rule, so the two never name different
     // zones for one role.
-    let zone_map = {
-        let mut map = ZoneMap::new();
-        for (idx, zone) in bp.building.zones.iter().enumerate() {
-            let id = ZoneId(u16::try_from(idx + 1).unwrap_or(u16::MAX));
-            match &zone.zone_type {
-                hares_input::hpxml::ZoneType::Conditioned => {
-                    map.insert(ZoneRole::Indoor, id);
-                }
-                hares_input::hpxml::ZoneType::Garage => {
-                    map.insert(ZoneRole::Garage, id);
-                }
-                hares_input::hpxml::ZoneType::Foundation => {
-                    map.insert(ZoneRole::Basement, id);
-                    map.insert(ZoneRole::Crawlspace, id);
-                }
-                hares_input::hpxml::ZoneType::Attic => {
-                    map.insert(ZoneRole::Attic, id);
-                }
-                // Not modelled thermal zones — intentionally excluded from ZoneMap.
-                hares_input::hpxml::ZoneType::Outdoor
-                | hares_input::hpxml::ZoneType::Ground
-                | hares_input::hpxml::ZoneType::Adjacent => {}
-                hares_input::hpxml::ZoneType::Other(_) => {}
-            }
-        }
-        // A conditioned foundation merged into the conditioned space (a
-        // finished basement) has no zone of its own: its role is served by
-        // the conditioned zone, so equipment and loads named for it
-        // ("Basement Lighting", an HPWH's location) route there. OS-HPXML
-        // merges every conditioned location into the one conditioned space
-        // (geometry.rb `create_or_get_space`, 1704-1716).
-        if bp.building.conditioned_foundation_merged
-            && let Some(indoor) = map.get(ZoneRole::Indoor)
-        {
-            map.insert(ZoneRole::Basement, indoor);
-            map.insert(ZoneRole::Crawlspace, indoor);
-        }
-        map
-    };
+    let zone_map = zone_role_map(&bp.building);
 
     // Invariant: after zone map construction, verify that every Attic zone's
     // `vented` flag is consistent. By default (no `<Attics>` group in HPXML),
@@ -3239,6 +3344,63 @@ fn assemble_from_blueprint_with_seed(
             });
         }
         equipment.push(eq);
+    }
+
+    // The host-equipment factories: invoked once per assembly, after the
+    // built-in population is constructed and before the population's
+    // identity validation, resolved-model readback, port planning and
+    // warm-up, so a factory-created equipment receives the same
+    // dwelling-assigned id, electrical service, `init`, and registration a
+    // built-in does. A factory must return a fresh, uninitialized
+    // equipment; the host layer's single-owner guard enforces it, and the
+    // identity assignment below rejects a colliding explicit id.
+    {
+        let mut next_host_id = equipment
+            .iter()
+            .map(|eq| eq.descriptor().id.0)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        for factory in &bp.custom_equipment_factories {
+            let mut eq = factory()?;
+            let name = eq.descriptor().name.clone();
+            if equipment.iter().any(|e| e.descriptor().name == name) {
+                return Err(HaresError::Equipment(format!(
+                    "duplicate equipment name '{name}' is not allowed"
+                )));
+            }
+            // Assign the final id before `init`, so the equipment's own
+            // initialization observes its identity and never the unassigned
+            // sentinel. The shared identity contract rejects a colliding
+            // explicit id and verifies the write.
+            next_host_id =
+                roster::assign_equipment_identity(eq.as_mut(), &equipment, next_host_id, None)?;
+            ensure_host_rng_stream_free(eq.as_ref(), &equipment, None, rng.get_seed())?;
+            let init_result = initialize_host_equipment(
+                eq.as_mut(),
+                zone_map.clone(),
+                config.bldg_id,
+                rng.get_seed(),
+                resolved_service,
+                &initial_env,
+            );
+            // As for built-ins, a failed init's warnings still belong in the
+            // construction log: they carry context the host error alone may not.
+            eq.drain_warnings(&mut init_warning_scratch);
+            for warning in init_warning_scratch.drain(..) {
+                warnings.push_warning(warning);
+            }
+            if let Err(err) = init_result {
+                return Err(match err {
+                    // A host equipment's own init failure keeps its typed
+                    // cause, so the host binding can recover the exception
+                    // rather than a flattened config error.
+                    err @ HaresError::HostEquipment { .. } => err,
+                    err => HaresError::Equipment(format!("equipment '{name}' init failed: {err}")),
+                });
+            }
+            equipment.push(eq);
+        }
     }
     let mut equipment_id_by_name = HashMap::with_capacity(equipment.len());
     // Entrance-1 identity validation, beside the name check it mirrors: no
@@ -5548,9 +5710,12 @@ impl Dwelling {
     /// One plain dispatch pass under the run's health policy.
     fn dispatch_pass(&mut self) -> Result<()> {
         let mut gate = self.rejection_gate();
-        self.control_dispatcher
-            .dispatch_into(&mut self.equipment, &mut self.warnings, &mut gate);
-        self.end_dispatch_pass(gate)
+        let dispatched = self.control_dispatcher.dispatch_into(
+            &mut self.equipment,
+            &mut self.warnings,
+            &mut gate,
+        );
+        self.finish_dispatch_pass(gate, dispatched)
     }
 
     /// Apply the final ideal-capacity replacements computed from the step's
@@ -5580,14 +5745,43 @@ impl Dwelling {
         conflicts: Option<&mut Vec<SameTierConflict>>,
     ) -> Result<()> {
         let mut gate = self.rejection_gate();
-        self.control_dispatcher.dispatch_into_observed_into(
+        let dispatched = self.control_dispatcher.dispatch_into_observed_into(
             &mut self.equipment,
             &mut self.warnings,
             &mut gate,
             signals,
             conflicts,
         );
-        self.end_dispatch_pass(gate)
+        self.finish_dispatch_pass(gate, dispatched)
+    }
+
+    /// Lands one dispatch pass's rejection count and, when the pass aborted
+    /// on a host equipment, latches the host failure so every later step runs
+    /// no equipment or actor work and returns it. A count escalation that
+    /// fires alongside the host failure is logged and warned rather than
+    /// dropped; the host failure remains the run's cause.
+    fn finish_dispatch_pass(&mut self, gate: RejectionGate, dispatched: Result<()>) -> Result<()> {
+        match dispatched {
+            Ok(()) => self.end_dispatch_pass(gate),
+            Err(err) => {
+                if let Err(count_err) = self.end_dispatch_pass(gate) {
+                    tracing::error!(
+                        host_error = %err,
+                        count_error = %count_err,
+                        "dispatch aborted by host equipment while the rejection count also escalated"
+                    );
+                    self.warnings.push_from(
+                        "control",
+                        format!(
+                            "the rejection count escalated while a host equipment aborted \
+                             dispatch: {count_err}"
+                        ),
+                    );
+                }
+                self.terminal_error = Some(err.clone());
+                Err(err)
+            }
+        }
     }
 
     #[cfg(feature = "profiling")]
@@ -6127,6 +6321,43 @@ impl Dwelling {
             return Err(ended);
         }
         Ok(())
+    }
+
+    /// Books a failed host equipment step: rolls back its partial port
+    /// contributions (when validation captured a pre-step snapshot), counts
+    /// the state energy the rollback cannot recover, and latches the run's
+    /// end. Unlike [`Self::record_equipment_step_failure`] it bypasses
+    /// `max_consecutive_step_failures`: a host equipment's failure is
+    /// fail-closed, so the run ends on the first one.
+    fn record_host_equipment_failure(
+        &mut self,
+        idx: usize,
+        err: &HaresError,
+        pre_state_energy_j: Option<f64>,
+    ) {
+        if self.step_validation_enabled {
+            self.rollback_failed_equipment_ports(idx, err);
+            self.count_discarded_state_energy(idx, pre_state_energy_j);
+        }
+        self.step_failed[idx] = true;
+        self.terminal_error = Some(err.clone());
+    }
+
+    /// Classifies a post-step validation failure: a host equipment's
+    /// contract violation becomes a fail-closed `HostEquipment` error naming
+    /// the operation and latches the run's end; a built-in's keeps its own
+    /// typed cause.
+    fn classify_step_validation_error(&mut self, idx: usize, err: HaresError) -> HaresError {
+        if !self.equipment[idx].is_host_equipment() {
+            return err;
+        }
+        let wrapped = HaresError::HostEquipment {
+            equipment: self.equipment[idx].descriptor().name.clone(),
+            operation: "validate_step".to_string(),
+            message: err.to_string(),
+        };
+        self.terminal_error = Some(wrapped.clone());
+        wrapped
     }
 
     /// Counts the state energy a failed step's rollback cannot recover:
@@ -10211,11 +10442,13 @@ occupancy = 1.0
             dispatcher.queue(req);
         }
         let mut warnings = WarningLog::new();
-        dispatcher.dispatch_into(
-            &mut equipment,
-            &mut warnings,
-            &mut RejectionGate::new(0, None),
-        );
+        dispatcher
+            .dispatch_into(
+                &mut equipment,
+                &mut warnings,
+                &mut RejectionGate::new(0, None),
+            )
+            .expect("the dispatch pass succeeds");
 
         assert!(warnings.is_empty(), "unexpected warnings: {:?}", warnings);
         assert!(
@@ -10438,16 +10671,18 @@ occupancy = 1.0
         let mut delivered_count = 0u32;
         let mut equipment: Vec<Box<dyn Equipment>> = vec![Box::new(eq1), Box::new(eq2)];
         dispatcher.begin_step();
-        dispatcher.drain_tiers(
-            &mut equipment,
-            &mut warnings,
-            &mut RejectionGate::new(0, None),
-            |_, delivered, _, _| {
-                if delivered {
-                    delivered_count += 1;
-                }
-            },
-        );
+        dispatcher
+            .drain_tiers(
+                &mut equipment,
+                &mut warnings,
+                &mut RejectionGate::new(0, None),
+                |_, delivered, _, _| {
+                    if delivered {
+                        delivered_count += 1;
+                    }
+                },
+            )
+            .expect("the dispatch pass succeeds");
 
         assert!(warnings.is_empty(), "unexpected warnings: {:?}", warnings);
         assert_eq!(delivered_count, 3, "all 3 signals must be delivered");
@@ -10488,12 +10723,15 @@ occupancy = 1.0
         let mut warnings = WarningLog::new();
         let mut tiers = Vec::new();
         dwelling.control_dispatcher.begin_step();
-        dwelling.control_dispatcher.drain_tiers(
-            &mut dwelling.equipment,
-            &mut warnings,
-            &mut RejectionGate::new(0, None),
-            |request, _, _, _| tiers.push(request.priority),
-        );
+        dwelling
+            .control_dispatcher
+            .drain_tiers(
+                &mut dwelling.equipment,
+                &mut warnings,
+                &mut RejectionGate::new(0, None),
+                |request, _, _, _| tiers.push(request.priority),
+            )
+            .expect("the dispatch pass succeeds");
         assert_eq!(
             tiers,
             vec![PriorityTier::Grid],
@@ -10534,11 +10772,13 @@ occupancy = 1.0
 
         let mut warnings = WarningLog::new();
         let mut equipment: Vec<Box<dyn Equipment>> = vec![Box::new(eq)];
-        dispatcher.dispatch_into(
-            &mut equipment,
-            &mut warnings,
-            &mut RejectionGate::new(0, None),
-        );
+        dispatcher
+            .dispatch_into(
+                &mut equipment,
+                &mut warnings,
+                &mut RejectionGate::new(0, None),
+            )
+            .expect("the dispatch pass succeeds");
 
         assert!(warnings.is_empty());
         // Last queued signal in the same tier wins (FIFO within tier, last write wins)
@@ -10579,11 +10819,13 @@ occupancy = 1.0
 
         let mut warnings = WarningLog::new();
         let mut equipment: Vec<Box<dyn Equipment>> = vec![Box::new(eq)];
-        dispatcher.dispatch_into(
-            &mut equipment,
-            &mut warnings,
-            &mut RejectionGate::new(0, None),
-        );
+        dispatcher
+            .dispatch_into(
+                &mut equipment,
+                &mut warnings,
+                &mut RejectionGate::new(0, None),
+            )
+            .expect("the dispatch pass succeeds");
 
         assert!(warnings.is_empty());
         // Now the 1.0 kW signal wins — it was queued last.
@@ -10613,11 +10855,13 @@ occupancy = 1.0
 
         let mut warnings = WarningLog::new();
         let mut equipment: Vec<Box<dyn Equipment>> = vec![Box::new(eq)];
-        dispatcher.dispatch_into(
-            &mut equipment,
-            &mut warnings,
-            &mut RejectionGate::new(0, None),
-        );
+        dispatcher
+            .dispatch_into(
+                &mut equipment,
+                &mut warnings,
+                &mut RejectionGate::new(0, None),
+            )
+            .expect("the dispatch pass succeeds");
 
         assert!(warnings.is_empty());
         // Last queued (4.0 kW) wins.
@@ -10657,13 +10901,15 @@ occupancy = 1.0
         let mut warnings = WarningLog::new();
         let mut equipment: Vec<Box<dyn Equipment>> = vec![Box::new(eq)];
         let mut capture = DispatchCapture::default();
-        dispatcher.dispatch_into_observed_into(
-            &mut equipment,
-            &mut warnings,
-            &mut RejectionGate::new(0, None),
-            &mut capture.signals,
-            Some(&mut capture.same_tier_conflicts),
-        );
+        dispatcher
+            .dispatch_into_observed_into(
+                &mut equipment,
+                &mut warnings,
+                &mut RejectionGate::new(0, None),
+                &mut capture.signals,
+                Some(&mut capture.same_tier_conflicts),
+            )
+            .expect("the dispatch pass succeeds");
 
         assert!(warnings.is_empty());
         assert_eq!(capture.same_tier_conflicts.len(), 1);
@@ -10712,13 +10958,15 @@ occupancy = 1.0
         let mut warnings = WarningLog::new();
         let mut equipment: Vec<Box<dyn Equipment>> = vec![Box::new(eq1), Box::new(eq2)];
         let mut capture = DispatchCapture::default();
-        dispatcher.dispatch_into_observed_into(
-            &mut equipment,
-            &mut warnings,
-            &mut RejectionGate::new(0, None),
-            &mut capture.signals,
-            Some(&mut capture.same_tier_conflicts),
-        );
+        dispatcher
+            .dispatch_into_observed_into(
+                &mut equipment,
+                &mut warnings,
+                &mut RejectionGate::new(0, None),
+                &mut capture.signals,
+                Some(&mut capture.same_tier_conflicts),
+            )
+            .expect("the dispatch pass succeeds");
 
         assert!(warnings.is_empty());
         assert!(
@@ -10760,13 +11008,15 @@ occupancy = 1.0
         let mut warnings = WarningLog::new();
         let mut equipment: Vec<Box<dyn Equipment>> = vec![Box::new(eq)];
         let mut capture = DispatchCapture::default();
-        dispatcher.dispatch_into_observed_into(
-            &mut equipment,
-            &mut warnings,
-            &mut RejectionGate::new(0, None),
-            &mut capture.signals,
-            Some(&mut capture.same_tier_conflicts),
-        );
+        dispatcher
+            .dispatch_into_observed_into(
+                &mut equipment,
+                &mut warnings,
+                &mut RejectionGate::new(0, None),
+                &mut capture.signals,
+                Some(&mut capture.same_tier_conflicts),
+            )
+            .expect("the dispatch pass succeeds");
 
         assert!(warnings.is_empty());
         // Cross-tier overwrite is normal priority-based dispatch, not a same-tier conflict.
@@ -10811,11 +11061,13 @@ occupancy = 1.0
 
         let mut warnings = WarningLog::new();
         let mut equipment: Vec<Box<dyn Equipment>> = vec![Box::new(battery)];
-        dispatcher.dispatch_into(
-            &mut equipment,
-            &mut warnings,
-            &mut RejectionGate::new(0, None),
-        );
+        dispatcher
+            .dispatch_into(
+                &mut equipment,
+                &mut warnings,
+                &mut RejectionGate::new(0, None),
+            )
+            .expect("the dispatch pass succeeds");
 
         assert!(warnings.is_empty());
         // Last-queued signal (0.30) wins.
@@ -10855,11 +11107,13 @@ occupancy = 1.0
 
         let mut warnings = WarningLog::new();
         let mut equipment: Vec<Box<dyn Equipment>> = vec![Box::new(battery)];
-        dispatcher.dispatch_into(
-            &mut equipment,
-            &mut warnings,
-            &mut RejectionGate::new(0, None),
-        );
+        dispatcher
+            .dispatch_into(
+                &mut equipment,
+                &mut warnings,
+                &mut RejectionGate::new(0, None),
+            )
+            .expect("the dispatch pass succeeds");
 
         assert!(warnings.is_empty());
         assert_eq!(
@@ -10899,13 +11153,15 @@ occupancy = 1.0
         let mut warnings = WarningLog::new();
         let mut equipment: Vec<Box<dyn Equipment>> = vec![Box::new(battery)];
         let mut capture = DispatchCapture::default();
-        dispatcher.dispatch_into_observed_into(
-            &mut equipment,
-            &mut warnings,
-            &mut RejectionGate::new(0, None),
-            &mut capture.signals,
-            Some(&mut capture.same_tier_conflicts),
-        );
+        dispatcher
+            .dispatch_into_observed_into(
+                &mut equipment,
+                &mut warnings,
+                &mut RejectionGate::new(0, None),
+                &mut capture.signals,
+                Some(&mut capture.same_tier_conflicts),
+            )
+            .expect("the dispatch pass succeeds");
 
         assert!(warnings.is_empty());
         assert_eq!(capture.same_tier_conflicts.len(), 1);
@@ -10951,13 +11207,15 @@ occupancy = 1.0
         let mut warnings = WarningLog::new();
         let mut equipment: Vec<Box<dyn Equipment>> = vec![Box::new(eq)];
         let mut capture = DispatchCapture::default();
-        dispatcher.dispatch_into_observed_into(
-            &mut equipment,
-            &mut warnings,
-            &mut RejectionGate::new(0, None),
-            &mut capture.signals,
-            Some(&mut capture.same_tier_conflicts),
-        );
+        dispatcher
+            .dispatch_into_observed_into(
+                &mut equipment,
+                &mut warnings,
+                &mut RejectionGate::new(0, None),
+                &mut capture.signals,
+                Some(&mut capture.same_tier_conflicts),
+            )
+            .expect("the dispatch pass succeeds");
 
         assert!(warnings.is_empty());
         assert_eq!(
@@ -11010,13 +11268,15 @@ occupancy = 1.0
         let mut warnings = WarningLog::new();
         let mut equipment: Vec<Box<dyn Equipment>> = vec![Box::new(battery), Box::new(heater)];
         let mut capture = DispatchCapture::default();
-        dispatcher.dispatch_into_observed_into(
-            &mut equipment,
-            &mut warnings,
-            &mut RejectionGate::new(0, None),
-            &mut capture.signals,
-            Some(&mut capture.same_tier_conflicts),
-        );
+        dispatcher
+            .dispatch_into_observed_into(
+                &mut equipment,
+                &mut warnings,
+                &mut RejectionGate::new(0, None),
+                &mut capture.signals,
+                Some(&mut capture.same_tier_conflicts),
+            )
+            .expect("the dispatch pass succeeds");
 
         assert!(warnings.is_empty());
         assert!(
@@ -11053,11 +11313,13 @@ occupancy = 1.0
         let mut warnings = WarningLog::new();
         let mut equipment: Vec<Box<dyn Equipment>> =
             vec![Box::new(eq1), Box::new(eq2), Box::new(eq3)];
-        dispatcher.dispatch_into(
-            &mut equipment,
-            &mut warnings,
-            &mut RejectionGate::new(0, None),
-        );
+        dispatcher
+            .dispatch_into(
+                &mut equipment,
+                &mut warnings,
+                &mut RejectionGate::new(0, None),
+            )
+            .expect("the dispatch pass succeeds");
 
         assert!(warnings.is_empty());
         // Both HVAC_HEATING equipment should receive the signal
@@ -11098,11 +11360,13 @@ occupancy = 1.0
 
         let mut warnings = WarningLog::new();
         let mut equipment: Vec<Box<dyn Equipment>> = vec![Box::new(ev), Box::new(battery)];
-        dispatcher.dispatch_into(
-            &mut equipment,
-            &mut warnings,
-            &mut RejectionGate::new(0, None),
-        );
+        dispatcher
+            .dispatch_into(
+                &mut equipment,
+                &mut warnings,
+                &mut RejectionGate::new(0, None),
+            )
+            .expect("the dispatch pass succeeds");
 
         assert!(warnings.is_empty());
         // EV should have received the DR signal (Critical = 3)
@@ -11145,12 +11409,14 @@ occupancy = 1.0
             },
             priority: PriorityTier::Safety,
         });
-        dispatcher.drain_tiers(
-            &mut equipment,
-            &mut warnings,
-            &mut RejectionGate::new(0, None),
-            |_, _, _, _| {},
-        );
+        dispatcher
+            .drain_tiers(
+                &mut equipment,
+                &mut warnings,
+                &mut RejectionGate::new(0, None),
+                |_, _, _, _| {},
+            )
+            .expect("the dispatch pass succeeds");
         // Pass 1: Safety setpoint applied.
         assert_eq!(
             equipment[0].telemetry().get(tk::LAST_POWER_KW),
@@ -11171,16 +11437,18 @@ occupancy = 1.0
             priority: PriorityTier::Schedule,
         });
         let mut skipped = false;
-        dispatcher.drain_tiers(
-            &mut equipment,
-            &mut warnings,
-            &mut RejectionGate::new(0, None),
-            |_, _, _, s| {
-                if s {
-                    skipped = true;
-                }
-            },
-        );
+        dispatcher
+            .drain_tiers(
+                &mut equipment,
+                &mut warnings,
+                &mut RejectionGate::new(0, None),
+                |_, _, _, s| {
+                    if s {
+                        skipped = true;
+                    }
+                },
+            )
+            .expect("the dispatch pass succeeds");
         assert!(
             skipped,
             "Schedule signal should be skipped — higher-priority Safety signal already applied"
@@ -11228,16 +11496,18 @@ occupancy = 1.0
         });
 
         let mut delivered_count = 0;
-        dispatcher.drain_tiers(
-            &mut equipment,
-            &mut warnings,
-            &mut RejectionGate::new(0, None),
-            |_, d, _, _| {
-                if d {
-                    delivered_count += 1;
-                }
-            },
-        );
+        dispatcher
+            .drain_tiers(
+                &mut equipment,
+                &mut warnings,
+                &mut RejectionGate::new(0, None),
+                |_, d, _, _| {
+                    if d {
+                        delivered_count += 1;
+                    }
+                },
+            )
+            .expect("the dispatch pass succeeds");
         assert!(warnings.is_empty());
         // Both signals should be "delivered" (the ByEndUse one applies, then
         // the ByName one overwrites). Last-write-wins: 8.0 is the final value.
@@ -11278,12 +11548,14 @@ occupancy = 1.0
             },
             priority: PriorityTier::Safety,
         });
-        dispatcher.drain_tiers(
-            &mut equipment,
-            &mut warnings,
-            &mut RejectionGate::new(0, None),
-            |_, _, _, _| {},
-        );
+        dispatcher
+            .drain_tiers(
+                &mut equipment,
+                &mut warnings,
+                &mut RejectionGate::new(0, None),
+                |_, _, _, _| {},
+            )
+            .expect("the dispatch pass succeeds");
 
         // Both batteries got the signal.
         assert_eq!(
@@ -11310,16 +11582,18 @@ occupancy = 1.0
             priority: PriorityTier::Schedule,
         });
         let mut skipped = false;
-        dispatcher.drain_tiers(
-            &mut equipment,
-            &mut warnings,
-            &mut RejectionGate::new(0, None),
-            |_, _, _, s| {
-                if s {
-                    skipped = true;
-                }
-            },
-        );
+        dispatcher
+            .drain_tiers(
+                &mut equipment,
+                &mut warnings,
+                &mut RejectionGate::new(0, None),
+                |_, _, _, s| {
+                    if s {
+                        skipped = true;
+                    }
+                },
+            )
+            .expect("the dispatch pass succeeds");
         assert!(
             skipped,
             "Schedule signal for Battery #1 must be skipped — Safety already applied"
@@ -11348,16 +11622,18 @@ occupancy = 1.0
             priority: PriorityTier::Schedule,
         });
         let mut skipped = false;
-        dispatcher.drain_tiers(
-            &mut equipment,
-            &mut warnings,
-            &mut RejectionGate::new(0, None),
-            |_, _, _, s| {
-                if s {
-                    skipped = true;
-                }
-            },
-        );
+        dispatcher
+            .drain_tiers(
+                &mut equipment,
+                &mut warnings,
+                &mut RejectionGate::new(0, None),
+                |_, _, _, s| {
+                    if s {
+                        skipped = true;
+                    }
+                },
+            )
+            .expect("the dispatch pass succeeds");
         assert!(
             skipped,
             "Schedule signal for Battery #2 must also be skipped"
@@ -11398,11 +11674,13 @@ occupancy = 1.0
         let mut equipment: Vec<Box<dyn Equipment>> = vec![Box::new(eq)];
 
         // First dispatch
-        dispatcher.dispatch_into(
-            &mut equipment,
-            &mut warnings,
-            &mut RejectionGate::new(0, None),
-        );
+        dispatcher
+            .dispatch_into(
+                &mut equipment,
+                &mut warnings,
+                &mut RejectionGate::new(0, None),
+            )
+            .expect("the dispatch pass succeeds");
         assert_eq!(
             equipment[0].telemetry().get(tk::LAST_POWER_KW),
             Some(5000.0)
@@ -11411,16 +11689,18 @@ occupancy = 1.0
         // Second dispatch with nothing queued -- queues should be empty
         let mut delivered_count = 0u32;
         dispatcher.begin_step();
-        dispatcher.drain_tiers(
-            &mut equipment,
-            &mut warnings,
-            &mut RejectionGate::new(0, None),
-            |_, delivered, _, _| {
-                if delivered {
-                    delivered_count += 1;
-                }
-            },
-        );
+        dispatcher
+            .drain_tiers(
+                &mut equipment,
+                &mut warnings,
+                &mut RejectionGate::new(0, None),
+                |_, delivered, _, _| {
+                    if delivered {
+                        delivered_count += 1;
+                    }
+                },
+            )
+            .expect("the dispatch pass succeeds");
         assert_eq!(
             delivered_count, 0,
             "no signals should be delivered on second dispatch"
@@ -11518,11 +11798,13 @@ occupancy = 1.0
             dispatcher.queue(req);
         }
         let mut warnings = WarningLog::new();
-        dispatcher.dispatch_into(
-            &mut equipment,
-            &mut warnings,
-            &mut RejectionGate::new(0, None),
-        );
+        dispatcher
+            .dispatch_into(
+                &mut equipment,
+                &mut warnings,
+                &mut RejectionGate::new(0, None),
+            )
+            .expect("the dispatch pass succeeds");
 
         // Grid priority (0W) should overwrite Schedule priority (5000W)
         assert!(warnings.is_empty());
@@ -11564,11 +11846,13 @@ occupancy = 1.0
 
         let mut warnings = WarningLog::new();
         let mut equipment: Vec<Box<dyn Equipment>> = vec![Box::new(eq1), Box::new(eq2)];
-        dispatcher.dispatch_into(
-            &mut equipment,
-            &mut warnings,
-            &mut RejectionGate::new(0, None),
-        );
+        dispatcher
+            .dispatch_into(
+                &mut equipment,
+                &mut warnings,
+                &mut RejectionGate::new(0, None),
+            )
+            .expect("the dispatch pass succeeds");
 
         // eq1 should generate a warning but eq2 should still receive the signal
         assert_eq!(warnings.len(), 1, "one warning for rejected signal");
