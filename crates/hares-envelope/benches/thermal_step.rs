@@ -37,6 +37,7 @@
 
 use std::collections::HashMap;
 use std::hint::black_box;
+use std::time::Duration;
 
 use chrono::TimeZone;
 use criterion::{Criterion, criterion_group, criterion_main};
@@ -546,10 +547,13 @@ fn window_distribution_benchmark(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(
-    benches,
-    thermal_step_benchmark,
+criterion_group! {
+    name = benches;
+    config = Criterion::default()
+        .warm_up_time(Duration::from_secs(1))
+        .measurement_time(Duration::from_secs(2));
+    targets = thermal_step_benchmark,
     prepare_solve_integrate_benchmark,
     window_distribution_benchmark,
-);
+}
 criterion_main!(benches);

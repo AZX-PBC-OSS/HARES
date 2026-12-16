@@ -112,7 +112,7 @@ fn bench_output_row_plan(c: &mut Criterion) {
     let mut group = c.benchmark_group("output_row_plan");
     group.sample_size(20);
     group.warm_up_time(Duration::from_secs(1));
-    group.measurement_time(Duration::from_secs(3));
+    group.measurement_time(Duration::from_secs(2));
 
     // One step's rows are consumed whole by the recorder's push, so both
     // sides observe the whole row: an xor over the value bits, every slot
@@ -173,7 +173,7 @@ fn bench_telemetry(c: &mut Criterion) {
     let mut group = c.benchmark_group("output_row_plan/telemetry");
     group.sample_size(20);
     group.warm_up_time(Duration::from_secs(1));
-    group.measurement_time(Duration::from_secs(3));
+    group.measurement_time(Duration::from_secs(2));
 
     for &channel_count in TELEMETRY_CHANNEL_COUNTS {
         group.throughput(Throughput::Elements(channel_count as u64));

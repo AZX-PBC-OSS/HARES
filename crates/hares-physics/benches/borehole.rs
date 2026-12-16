@@ -11,6 +11,7 @@
 
 use std::f64::consts::TAU;
 use std::hint::black_box;
+use std::time::Duration;
 
 use chrono::{FixedOffset, TimeZone};
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
@@ -132,5 +133,11 @@ fn bench_record_and_ewt(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_record_and_ewt);
+criterion_group! {
+    name = benches;
+    config = Criterion::default()
+        .warm_up_time(Duration::from_secs(1))
+        .measurement_time(Duration::from_secs(2));
+    targets = bench_record_and_ewt
+}
 criterion_main!(benches);
