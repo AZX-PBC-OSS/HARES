@@ -222,17 +222,21 @@ pub(crate) fn build(equipment: &[&dyn Equipment]) -> Result<SequentialHvacPlan> 
                 eq.descriptor().name
             )));
         }
-        let candidate = Candidate {
-            idx,
-            zone,
-            fraction,
-            rank: eq.hvac_sequence_rank(),
-        };
         if axes.serves(ThermostatAxis::Heating) {
-            heating.push(candidate);
+            heating.push(Candidate {
+                idx,
+                zone,
+                fraction,
+                rank: eq.hvac_sequence_rank_for(ThermostatAxis::Heating),
+            });
         }
         if axes.serves(ThermostatAxis::Cooling) {
-            cooling.push(candidate);
+            cooling.push(Candidate {
+                idx,
+                zone,
+                fraction,
+                rank: eq.hvac_sequence_rank_for(ThermostatAxis::Cooling),
+            });
         }
     }
 
@@ -437,8 +441,18 @@ mod tests {
 
     /// A single-zone ideal unit carrying `fraction`, serving both axes.
     fn ideal(name: &str, fraction: f64) -> Box<dyn Equipment> {
+        ideal_with_ranks(name, fraction, None, None)
+    }
+
+    /// A single-zone ideal unit carrying `fraction` and distinct per-axis ranks.
+    fn ideal_with_ranks(
+        name: &str,
+        fraction: f64,
+        heating_rank: Option<u32>,
+        cooling_rank: Option<u32>,
+    ) -> Box<dyn Equipment> {
         use hares_equipment::hvac::heating_config::IdealCapacityModeConfig;
-        let cfg = EquipmentConfig::from_typed(
+        let mut cfg = EquipmentConfig::from_typed(
             name.to_string(),
             "Ideal HVAC".to_string(),
             hares_equipment::IdealHvacConfig {
@@ -452,12 +466,56 @@ mod tests {
             },
         )
         .expect("the ideal config builds");
+        cfg.hvac_sequence_rank = heating_rank;
+        cfg.hvac_cooling_sequence_rank = cooling_rank;
         let mut eq = EquipmentRegistry::new()
             .create("Ideal HVAC", cfg.clone())
             .expect("the ideal unit creates");
         let env = crate::actor::testing::test_env().build();
         eq.init(&cfg, &env).expect("the ideal unit initializes");
         eq
+    }
+
+    #[test]
+    fn a_dual_axis_ideal_unit_uses_its_cooling_rank_on_the_cooling_axis() {
+        let mut cooler_cfg = EquipmentConfig::from_typed(
+            "Cooler".to_string(),
+            "ASHP Cooler".to_string(),
+            hares_equipment::HeatPumpCoolerConfig {
+                common: hares_equipment::HeatPumpCommonConfig {
+                    zone_id: Some(1),
+                    cooling_capacity_w: Some(5_000.0),
+                    cooling_eir: Some(0.3),
+                    fraction_cooling_load_served: Some(0.6),
+                    ..hares_equipment::HeatPumpCommonConfig::default()
+                },
+                ..hares_equipment::HeatPumpCoolerConfig::default()
+            },
+        )
+        .expect("the cooler config builds");
+        cooler_cfg.hvac_sequence_rank = Some(0);
+        let mut cooler = EquipmentRegistry::new()
+            .create("ASHP Cooler", cooler_cfg.clone())
+            .expect("the cooler creates");
+        let env = crate::actor::testing::test_env().build();
+        cooler
+            .init(&cooler_cfg, &env)
+            .expect("the cooler initializes");
+
+        // Ideal HVAC sits earlier in the roster with heating rank 0 and cooling
+        // rank 1, alongside a heater at heating rank 1 and the cooler at cooling
+        // rank 0. Heating must order [ideal, heater]; cooling must order [cooler, ideal].
+        let dual = ideal_with_ranks("Ideal", 0.4, Some(0), Some(1));
+        let heater = baseboard("BB", 0.6, Some(1));
+        let plan =
+            build(&[dual.as_ref(), cooler.as_ref(), heater.as_ref()]).expect("the plan builds");
+        assert_eq!(plan.groups.len(), 2);
+        assert_eq!(plan.groups[0].axis_category, ThermalCategory::HvacHeating);
+        assert_eq!(plan.groups[0].members, vec![0, 2]);
+        assert_eq!(plan.groups[1].axis_category, ThermalCategory::HvacCooling);
+        assert_eq!(plan.groups[1].members, vec![1, 0]);
+        assert_eq!(plan.share_in(1, 1), 0.6);
+        assert_eq!(plan.share_in(0, 1), 1.0);
     }
 
     #[test]

@@ -2029,3 +2029,145 @@ fn zero_share_tiny_fraction_cooler_delivers_nothing_behind_full_fraction_lead() 
          it delivered {min_room_ac} W"
     );
 }
+
+/// A mixed HPXML cooling group with a heating-system-backed partial
+/// `Ideal HVAC` declared before a capacity-limited standalone `CoolingSystem`
+/// must dispatch the standalone cooler first and spill its shortfall into
+/// `Ideal HVAC`, rather than letting `Ideal HVAC` lead on its heating rank.
+#[test]
+fn standalone_cooling_system_leads_heating_backed_ideal_hvac_in_cooling_cascade() {
+    let base = std::fs::read_to_string(fixture("base.xml")).expect("base.xml reads");
+    let heating_start = base
+        .find("<HeatingSystem>")
+        .expect("base.xml has HeatingSystem");
+    let heating_end = base
+        .find("</HeatingSystem>")
+        .expect("base.xml closes HeatingSystem")
+        + "</HeatingSystem>".len();
+    let ideal_heating = r#"<HeatingSystem>
+              <SystemIdentifier id='HeatingSystem1'/>
+              <HeatingSystemType>
+                <IdealHVAC/>
+              </HeatingSystemType>
+              <HeatingSystemFuel>electricity</HeatingSystemFuel>
+              <HeatingCapacity>60000.0</HeatingCapacity>
+              <CoolingCapacity>60000.0</CoolingCapacity>
+              <FractionHeatLoadServed>0.4</FractionHeatLoadServed>
+            </HeatingSystem>"#;
+    let mut edited = String::with_capacity(base.len());
+    edited.push_str(&base[..heating_start]);
+    edited.push_str(ideal_heating);
+    edited.push_str(&base[heating_end..]);
+    let edited = edited
+        .replacen(
+            "<CoolingCapacity>24000.0</CoolingCapacity>",
+            "<CoolingCapacity>3000.0</CoolingCapacity>",
+            1,
+        )
+        .replacen(
+            "<FractionCoolLoadServed>1.0</FractionCoolLoadServed>",
+            "<FractionCoolLoadServed>0.6</FractionCoolLoadServed>",
+            1,
+        )
+        .replacen(
+            "<SetpointTempCoolingSeason>78.0</SetpointTempCoolingSeason>",
+            "<SetpointTempCoolingSeason>72.0</SetpointTempCoolingSeason>",
+            1,
+        );
+    let dir = tempfile::tempdir().expect("temp dir");
+    let hpxml = dir.path().join("mixed_ideal_ac.xml");
+    std::fs::write(&hpxml, &edited).expect("mixed HPXML writes");
+
+    // Build a full-capacity single-Ideal-HVAC reference on the exact same
+    // building and setpoint to measure the step's total cooling demand.
+    let cooling_start = edited
+        .find("<CoolingSystem>")
+        .expect("mixed HPXML has CoolingSystem");
+    let cooling_end = edited
+        .find("</CoolingSystem>")
+        .expect("mixed HPXML closes CoolingSystem")
+        + "</CoolingSystem>".len();
+    let mut ref_xml = String::with_capacity(edited.len());
+    ref_xml.push_str(&edited[..cooling_start]);
+    ref_xml.push_str(&edited[cooling_end..]);
+    let ref_xml = ref_xml
+        .replacen("<PrimaryCoolingSystem idref='CoolingSystem1'/>", "", 1)
+        .replacen(
+            "<FractionHeatLoadServed>0.4</FractionHeatLoadServed>",
+            "<FractionHeatLoadServed>1.0</FractionHeatLoadServed>",
+            1,
+        );
+    let ref_hpxml = dir.path().join("full_ideal_ref.xml");
+    std::fs::write(&ref_hpxml, ref_xml).expect("reference HPXML writes");
+
+    let mut dwelling =
+        Dwelling::from_config(config(&hpxml, 7, 15, 14, 4, None)).expect("mixed dwelling builds");
+    let mut reference = Dwelling::from_config(config(&ref_hpxml, 7, 15, 14, 4, None))
+        .expect("reference dwelling builds");
+
+    let ac_rank = dwelling
+        .equipment()
+        .iter()
+        .find(|e| e.descriptor().name == "Air Conditioner")
+        .expect("Air Conditioner present")
+        .hvac_sequence_rank_for(hares_types::ThermostatAxis::Cooling);
+    let ideal_eq = dwelling
+        .equipment()
+        .iter()
+        .find(|e| e.descriptor().name == "Ideal HVAC")
+        .expect("Ideal HVAC present");
+    assert_eq!(
+        ideal_eq.hvac_sequence_rank_for(hares_types::ThermostatAxis::Heating),
+        Some(0),
+        "Ideal HVAC takes heating rank 0"
+    );
+    assert_eq!(
+        ac_rank,
+        Some(0),
+        "standalone Air Conditioner takes cooling rank 0"
+    );
+    assert_eq!(
+        ideal_eq.hvac_sequence_rank_for(hares_types::ThermostatAxis::Cooling),
+        Some(1),
+        "heating-backed Ideal HVAC ranks behind standalone cooling on the cooling axis"
+    );
+
+    let mut saw_capacity_limited_cascade = false;
+    for _ in 0..4 {
+        dwelling.step().expect("cooling step runs");
+        reference.step().expect("reference cooling step runs");
+        let ac_sensible = core_output(&dwelling, "Air Conditioner")
+            .flows
+            .sensible_cooling_w
+            .unwrap_or(0.0);
+        let ideal_sensible = thermal_output_w(&dwelling, "Ideal HVAC");
+        let ref_cooling = thermal_output_w(&reference, "Ideal HVAC");
+        if ac_sensible < -50.0 && ideal_sensible < -100.0 && ref_cooling < -500.0 {
+            let total = ac_sensible + ideal_sensible;
+            // With standalone AC (f = 0.6, capacity-limited) leading and
+            // Ideal HVAC (f = 0.4, ample capacity) trailing, AC saturates
+            // below 0.6 * Q and spills the unmet remainder into Ideal HVAC, so
+            // Ideal HVAC delivers well above its 0.4 nominal share and the
+            // pair covers the full cooling demand. Under the reversed order
+            // (Ideal HVAC leading on heating rank 0), Ideal HVAC would cap at
+            // 0.4 * Q and leave the small AC unable to meet the remaining load.
+            assert!(
+                ideal_sensible.abs() > 0.75 * ref_cooling.abs(),
+                "trailing Ideal HVAC must absorb the leading AC's capacity shortfall \
+                 (ref_cooling={ref_cooling:.1} W, ac={ac_sensible:.1} W, \
+                 ideal={ideal_sensible:.1} W)"
+            );
+            assert!(
+                (total - ref_cooling).abs() <= 0.05 * ref_cooling.abs(),
+                "standalone AC + trailing Ideal HVAC must cover the full cooling load \
+                 (ref_cooling={ref_cooling:.1} W, total={total:.1} W, \
+                 ac={ac_sensible:.1} W, ideal={ideal_sensible:.1} W)"
+            );
+            saw_capacity_limited_cascade = true;
+        }
+    }
+    assert!(
+        saw_capacity_limited_cascade,
+        "the July afternoon window must exercise a cooling step where both AC and Ideal HVAC run"
+    );
+}

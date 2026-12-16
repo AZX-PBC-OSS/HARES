@@ -36,16 +36,36 @@ const AGGREGATE_FRACTION_MAX: f64 = 1.01;
 ///
 /// The ranks are per axis: the paired furnace takes a heating rank at its
 /// cooling partner's position, so it precedes the unpaired heating systems,
-/// while each heat pump keeps one rank on each axis.
+/// each heat pump keeps one rank on each axis, and a `HeatingSystem` resolved
+/// as dual-axis `Ideal HVAC` also takes a cooling-axis rank at its heating
+/// group position (strictly after standalone `CoolingSystem` entries and
+/// before `HeatPump` entries).
 pub(super) struct HvacSequenceRanks {
-    /// Rank per `HeatingSystem` document index.
+    /// Heating-axis rank per `HeatingSystem` document index.
     pub(super) heating: Vec<u32>,
+    /// Cooling-axis rank per `HeatingSystem` document index for dual-axis
+    /// `Ideal HVAC` systems (`None` for heating-only systems).
+    pub(super) heating_cooling: Vec<Option<u32>>,
     /// Rank per `CoolingSystem` document index.
     pub(super) cooling: Vec<u32>,
     /// Cooling-axis rank per `HeatPump` document index.
     pub(super) heat_pump_cooling: Vec<u32>,
     /// Heating-axis rank per `HeatPump` document index.
     pub(super) heat_pump_heating: Vec<u32>,
+}
+
+/// Whether a `HeatingSystemType` name resolves to HARES's dual-axis
+/// `Ideal HVAC` equipment class.
+pub(super) fn is_ideal_hvac_heating_type(system_type: &str) -> bool {
+    matches!(system_type.trim(), "IdealHVAC" | "Ideal HVAC" | "IdealHvac")
+}
+
+/// Whether a `HeatingSystem` XML element resolves to HARES's dual-axis
+/// `Ideal HVAC` equipment class.
+fn is_ideal_hvac_heating_node(heating: &XmlNode) -> bool {
+    parse_named_type(heating, &HEATING_SYSTEM_TYPE)
+        .as_deref()
+        .is_some_and(is_ideal_hvac_heating_type)
 }
 
 /// The `DistributionSystem/@idref` a heating or cooling system references,
@@ -107,6 +127,7 @@ pub(super) fn compute_hvac_sequence_ranks(
     }
 
     let mut heating = vec![0u32; heating_nodes.len()];
+    let mut heating_cooling = vec![None; heating_nodes.len()];
     let mut cooling = vec![0u32; cooling_nodes.len()];
     let mut heat_pump_cooling = vec![0u32; heat_pump_nodes.len()];
     let mut heat_pump_heating = vec![0u32; heat_pump_nodes.len()];
@@ -132,6 +153,10 @@ pub(super) fn compute_hvac_sequence_ranks(
         }
         heating[heating_idx] = next_heating;
         next_heating += 1;
+        if is_ideal_hvac_heating_node(heating_node) {
+            heating_cooling[heating_idx] = Some(next_cooling);
+            next_cooling += 1;
+        }
     }
     // `sort_by` is stable, so heat pumps sharing a `BackupSystem/@idref`
     // (including the absent reference, sorted as "") keep document order.
@@ -153,11 +178,16 @@ pub(super) fn compute_hvac_sequence_ranks(
         if is_heat_pump_backup(heating_node, backup_heating_ids) {
             heating[heating_idx] = next_heating;
             next_heating += 1;
+            if is_ideal_hvac_heating_node(heating_node) {
+                heating_cooling[heating_idx] = Some(next_cooling);
+                next_cooling += 1;
+            }
         }
     }
 
     HvacSequenceRanks {
         heating,
+        heating_cooling,
         cooling,
         heat_pump_cooling,
         heat_pump_heating,

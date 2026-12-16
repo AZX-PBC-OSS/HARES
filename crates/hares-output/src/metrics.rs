@@ -3313,6 +3313,7 @@ mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
         }];
         let schema = crate::build_schema_for_specs(&specs, 1, &[]);

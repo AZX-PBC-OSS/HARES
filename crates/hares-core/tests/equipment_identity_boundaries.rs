@@ -407,6 +407,7 @@ fn malformed_explicit_equipment_id_fails_the_build_loudly() {
         cooling_setpoint_source: None,
         electrical_bus_id: None,
         hvac_sequence_rank: None,
+        hvac_cooling_sequence_rank: None,
         hvac_is_backup: false,
     };
     spec.parameters
@@ -534,6 +535,7 @@ fn malformed_equipment_id_in_the_typed_payload_fails_the_build_loudly() {
         cooling_setpoint_source: None,
         electrical_bus_id: None,
         hvac_sequence_rank: None,
+        hvac_cooling_sequence_rank: None,
         hvac_is_backup: false,
     };
     blueprint.add_equipment_spec(spec).expect("add spec");
@@ -613,6 +615,7 @@ fn non_identity_init_failure_is_fatal_after_the_identity_checks() {
         cooling_setpoint_source: None,
         electrical_bus_id: None,
         hvac_sequence_rank: None,
+        hvac_cooling_sequence_rank: None,
         hvac_is_backup: false,
     };
     blueprint.add_equipment_spec(spec).expect("add spec");

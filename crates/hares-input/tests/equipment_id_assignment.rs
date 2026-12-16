@@ -31,6 +31,7 @@ fn spec_with_raw_equipment_id(id: Value) -> EquipmentSpec {
         cooling_setpoint_source: None,
         electrical_bus_id: None,
         hvac_sequence_rank: None,
+        hvac_cooling_sequence_rank: None,
         hvac_is_backup: false,
     }
 }
@@ -87,6 +88,7 @@ fn malformed_equipment_id_in_the_typed_payload_is_left_untouched() {
         cooling_setpoint_source: None,
         electrical_bus_id: None,
         hvac_sequence_rank: None,
+        hvac_cooling_sequence_rank: None,
         hvac_is_backup: false,
     };
     assign_equipment_ids(std::slice::from_mut(&mut spec));
@@ -144,6 +146,7 @@ fn null_equipment_id_is_classified_absent_and_gets_an_assigned_id() {
                 cooling_setpoint_source: None,
                 electrical_bus_id: None,
                 hvac_sequence_rank: None,
+                hvac_cooling_sequence_rank: None,
                 hvac_is_backup: false,
             }
         }),

@@ -126,9 +126,13 @@ pub struct IdealHvac {
     /// checkpoint. It scales `step()` and `ideal_capacity_has_delivery()`
     /// and gates `preview_hvac_call()` at `<= 0.0`.
     ctrl_load_fraction: f64,
-    /// HPXML per-axis source-sequence rank, read from the config at init and
-    /// `None` for programmatic equipment; never checkpointed.
+    /// HPXML heating-axis source-sequence rank, read from the config at init
+    /// and `None` for programmatic equipment; never checkpointed.
     hvac_sequence_rank: Option<u32>,
+    /// HPXML cooling-axis source-sequence rank for this dual-axis unit, read
+    /// from the config at init and `None` for programmatic equipment; never
+    /// checkpointed.
+    hvac_cooling_sequence_rank: Option<u32>,
     /// Whether this unit is a heat pump's separate HPXML backup, read from the
     /// config at init; never checkpointed.
     hvac_is_backup: bool,
@@ -277,6 +281,7 @@ impl IdealHvac {
             space_fraction: 1.0,
             ctrl_load_fraction: 1.0,
             hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             force_ideal_capacity: false,
             last_sim_time: None,
@@ -888,6 +893,15 @@ impl Equipment for IdealHvac {
         self.hvac_sequence_rank
     }
 
+    fn hvac_sequence_rank_for(&self, axis: hares_types::ThermostatAxis) -> Option<u32> {
+        match axis {
+            hares_types::ThermostatAxis::Heating => self.hvac_sequence_rank,
+            hares_types::ThermostatAxis::Cooling => {
+                self.hvac_cooling_sequence_rank.or(self.hvac_sequence_rank)
+            }
+        }
+    }
+
     fn hvac_is_backup(&self) -> bool {
         self.hvac_is_backup
     }
@@ -925,6 +939,7 @@ impl Equipment for IdealHvac {
 
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
         self.hvac_sequence_rank = config.hvac_sequence_rank;
+        self.hvac_cooling_sequence_rank = config.hvac_cooling_sequence_rank;
         self.hvac_is_backup = config.hvac_is_backup;
         self.force_ideal_capacity = false;
         let heating_source = build_setpoint_source(config, "heating")?;

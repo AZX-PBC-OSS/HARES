@@ -136,7 +136,7 @@ pub(crate) fn sample_cooling_step(
     }
 }
 
-fn channel(sample: &CoolingStepSample, name: &str) -> f64 {
+pub(crate) fn channel(sample: &CoolingStepSample, name: &str) -> f64 {
     sample
         .channels
         .iter()
@@ -156,13 +156,42 @@ pub(crate) fn assert_cooling_delivers_full_nameplate(
     sf: f64,
     label: &str,
 ) {
-    // The full-fraction reference must actually serve cooling, or the
-    // invariance assertions would pass vacuously on all-zero surfaces.
+    // The full-fraction reference must actually serve cooling and draw power
+    // on every principal meter and telemetry surface, or the invariance and
+    // zero-fraction assertions would pass vacuously on all-zero surfaces.
+    assert_eq!(
+        reference.mode,
+        Some(OperatingMode::Cooling),
+        "{label}: the full-fraction reference must run in Cooling"
+    );
     assert!(
         channel(reference, "COIL_SENSIBLE_COOLING_W") > 1.0
             && channel(reference, "COIL_LATENT_COOLING_W") > 1.0,
         "{label}: the full-fraction reference must serve coil cooling"
     );
+    for name in [
+        "SENSIBLE_COOLING_W",
+        "LATENT_COOLING_W",
+        "LATENT_GAINS_W",
+        "FAN_HEAT_W",
+        "ELECTRIC_KW",
+        "COMPRESSOR_KW",
+        "FAN_KW",
+        "MAIN_POWER_KW",
+        "PORT_ELECTRIC_W",
+        "PORT_REACTIVE_VAR",
+        "CORE_ELECTRIC_W",
+        "CORE_REACTIVE_VAR",
+        "CORE_MAIN_POWER_W",
+        "EBM_BASELINE_POWER_KW",
+        "NOMINAL_ELECTRIC_DRAW_W",
+    ] {
+        let value = channel(reference, name);
+        assert!(
+            value.abs() > 1e-6,
+            "{label}: the full-fraction reference must exercise {name}, got {value}"
+        );
+    }
     assert!(
         reference.core_thermal_w < -1.0
             && reference.core_sensible_w < -1.0
@@ -177,6 +206,12 @@ pub(crate) fn assert_cooling_delivers_full_nameplate(
                 .all(|(_, sensible, latent)| sensible.abs() > 1.0 && latent.abs() > 1.0),
         "{label}: every declared thermal port must carry the reference's sensible and latent cooling"
     );
+    if channel(reference, "DUCT_LOSS_W").abs() > 1e-6 {
+        assert!(
+            reference.thermal_ports.len() >= 2,
+            "{label}: a ducted reference must carry both conditioned and duct-zone ports"
+        );
+    }
     assert!(
         !reference.humidity_ports.is_empty()
             && reference
@@ -189,6 +224,19 @@ pub(crate) fn assert_cooling_delivers_full_nameplate(
     if sf <= 0.0 {
         // A zero fraction is held in Standby: no served surface is written.
         for (name, value) in &sample.channels {
+            assert!(
+                value.abs() <= 1e-12,
+                "{label}: a zero-fraction step must write nothing to {name}, got {value}"
+            );
+        }
+        for (name, value) in [
+            ("CoreOutput.flows.thermal_output_w", sample.core_thermal_w),
+            (
+                "CoreOutput.flows.sensible_cooling_w",
+                sample.core_sensible_w,
+            ),
+            ("CoreOutput.flows.latent_cooling_w", sample.core_latent_w),
+        ] {
             assert!(
                 value.abs() <= 1e-12,
                 "{label}: a zero-fraction step must write nothing to {name}, got {value}"

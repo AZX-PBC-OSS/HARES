@@ -1004,9 +1004,10 @@ fn sequential_multi_system_dwelling(steps: usize) -> Dwelling {
 /// The sequential-allocation steady state: after a two-day warm-in fills the
 /// group scratch (the per-member done flags, the per-group done flags, and the
 /// first-step telemetry registrations of every member), a partial-fraction
-/// multi-system dwelling steps its ten-member heating group and its
-/// six-member cooling group without allocating. The residual-active steps are
-/// counted so a window that never exercised the virtual remainder fails
+/// multi-system dwelling steps its active January ten-member heating cascade
+/// and live virtual residual (with its six-member cooling group present in the
+/// plan but inactive in winter) without allocating. The residual-active steps
+/// are counted so a window that never exercised the virtual remainder fails
 /// loudly instead of passing vacuously.
 #[test]
 fn the_sequential_multi_system_step_allocates_nothing_in_steady_state() {

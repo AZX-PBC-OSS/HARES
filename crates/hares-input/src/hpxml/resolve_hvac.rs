@@ -28,7 +28,7 @@ use super::building::{
 use super::equipment::{EquipmentSpec, build_spec, fuel_type_label};
 use super::hvac_sequence::{
     compute_hvac_sequence_ranks, heat_pump_backup_ids, is_heat_pump_backup,
-    validate_aggregate_load_fraction,
+    is_ideal_hvac_heating_type, validate_aggregate_load_fraction,
 };
 use super::hvac_values::{EfficiencyChannel, HvacEfficiency, HvacSystem, HvacSystemKind};
 use super::validation::ValidationError;
@@ -3987,6 +3987,7 @@ pub(super) fn resolve_hvac(
         spec.typed_config = typed_config;
         spec.system_id = element_id(heating);
         spec.hvac_sequence_rank = Some(sequence_ranks.heating[heating_idx]);
+        spec.hvac_cooling_sequence_rank = sequence_ranks.heating_cooling[heating_idx];
         // A heating system a heat pump names as its separate backup serves
         // the primary's load as a fallback, not the zone directly; the
         // sequential-allocation planner excludes it from the aggregate.
@@ -4569,7 +4570,7 @@ fn canonical_hvac_heating_name(
     fuel: FuelType,
 ) -> std::result::Result<String, HpxmlError> {
     let ty = system_type.trim();
-    if matches!(ty, "IdealHVAC" | "Ideal HVAC" | "IdealHvac") {
+    if is_ideal_hvac_heating_type(ty) {
         return Ok("Ideal HVAC".to_string());
     }
     let name = match (ty, fuel) {
@@ -15828,6 +15829,55 @@ mod tests {
             "the rejection must name both cooling claimants: {message}"
         );
         assert!(message.contains("FractionCoolLoadServed"), "{message}");
+    }
+
+    /// A heating-system-backed `Ideal HVAC` carries its heating-group rank on
+    /// the heating axis and a distinct cooling-axis rank strictly behind
+    /// standalone `CoolingSystem` entries and ahead of `HeatPump` entries.
+    #[test]
+    fn ideal_hvac_receives_a_distinct_cooling_rank_behind_standalone_coolers() {
+        let ideal = r#"<HeatingSystem>
+            <SystemIdentifier id="ideal"/>
+            <HeatingSystemType><IdealHVAC/></HeatingSystemType>
+            <HeatingSystemFuel>electricity</HeatingSystemFuel>
+            <HeatingCapacity>18000</HeatingCapacity>
+            <CoolingCapacity>18000</CoolingCapacity>
+            <FractionHeatLoadServed>0.3</FractionHeatLoadServed>
+        </HeatingSystem>"#;
+        let systems = format!(
+            "<HVAC><HVACPlant>\
+                <PrimarySystems>\
+                    <PrimaryHeatingSystem idref=\"ideal\"/>\
+                    <PrimaryCoolingSystem idref=\"cs1\"/>\
+                </PrimarySystems>\
+                {ideal}{}{}\
+             </HVACPlant></HVAC>",
+            central_ac_system_xml("cs1", None, "0.4"),
+            air_to_air_heat_pump_xml("hp1", None, "0.3"),
+        );
+        let specs = resolve_systems(&systems).expect("valid mixed plant resolves");
+        let ideal_spec = specs
+            .iter()
+            .find(|s| s.system_id.as_deref() == Some("ideal"))
+            .expect("ideal spec");
+        let ac_spec = specs
+            .iter()
+            .find(|s| s.system_id.as_deref() == Some("cs1"))
+            .expect("standalone AC spec");
+        let hp_heater = specs
+            .iter()
+            .find(|s| s.system_id.as_deref() == Some("hp1") && s.name == "ASHP Heater")
+            .expect("heat pump heater spec");
+        let hp_cooler = specs
+            .iter()
+            .find(|s| s.system_id.as_deref() == Some("hp1") && s.name == "ASHP Cooler")
+            .expect("heat pump cooler spec");
+
+        assert_eq!(ideal_spec.hvac_sequence_rank, Some(0));
+        assert_eq!(hp_heater.hvac_sequence_rank, Some(1));
+        assert_eq!(ac_spec.hvac_sequence_rank, Some(0));
+        assert_eq!(ideal_spec.hvac_cooling_sequence_rank, Some(1));
+        assert_eq!(hp_cooler.hvac_sequence_rank, Some(2));
     }
 
     /// The cooling axis enforces the same aggregate limit and identifies all

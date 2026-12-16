@@ -2456,12 +2456,24 @@ mod tests {
     fn heat_pump_cooling_served_extensives_ignore_space_fraction() {
         let registry = EquipmentRegistry::new();
         let environment = cooling_env(28.0, 35.0);
-        for class in ["ASHP Cooler", "GSHP Cooler", "WSHP Cooler"] {
+        let fixtures: [(&'static str, &'static [&'static str]); 3] = [
+            ("ASHP Cooler", &[]),
+            ("GSHP Cooler", &["PUMP_POWER_KW"]),
+            ("WSHP Cooler", &["PUMP_POWER_KW"]),
+        ];
+        for (class, must_be_nonzero) in fixtures {
             let config_for = |sf: f64| heat_pump_cooler_at(class, sf);
             let reference_cfg = config_for(1.0);
             let mut reference_eq = registry.create(class, reference_cfg.clone()).unwrap();
             reference_eq.init(&reference_cfg, &environment).unwrap();
             let reference = sample_cooling_step(reference_eq.as_mut(), &environment);
+            for ch in must_be_nonzero {
+                assert!(
+                    crate::hvac::cooling_conservation::channel(&reference, ch).abs() > 1e-6,
+                    "{class}: the full-fraction reference must exercise {ch} \
+                     so its invariance is not vacuous"
+                );
+            }
             for sf in [0.0, 0.2, 0.4, 0.6] {
                 let cfg = config_for(sf);
                 let mut eq = registry.create(class, cfg.clone()).unwrap();

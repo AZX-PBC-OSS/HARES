@@ -4350,19 +4350,36 @@ mod tests {
     /// `heat_pump::cooler`.
     #[test]
     fn cooling_served_extensives_ignore_space_fraction() {
-        type Fixture = (&'static str, &'static str, fn(f64) -> EquipmentConfig);
+        type Fixture = (
+            &'static str,
+            &'static str,
+            fn(f64) -> EquipmentConfig,
+            &'static [&'static str],
+        );
         let registry = EquipmentRegistry::new();
         let environment = env(28.0, 0.010, 19.0, 35.0);
         let fixtures: [Fixture; 3] = [
-            ("central AC", "Air Conditioner", central_ac_at),
-            ("room AC", "Room AC", room_ac_at),
-            ("ducted central AC", "Air Conditioner", ducted_ac_at),
+            ("central AC", "Air Conditioner", central_ac_at, &[]),
+            ("room AC", "Room AC", room_ac_at, &[]),
+            (
+                "ducted central AC",
+                "Air Conditioner",
+                ducted_ac_at,
+                &["DUCT_LOSS_W"],
+            ),
         ];
-        for (label, class, config_for) in fixtures {
+        for (label, class, config_for, must_be_nonzero) in fixtures {
             let reference_cfg = config_for(1.0);
             let mut reference_eq = registry.create(class, reference_cfg.clone()).unwrap();
             reference_eq.init(&reference_cfg, &environment).unwrap();
             let reference = sample_cooling_step(reference_eq.as_mut(), &environment);
+            for ch in must_be_nonzero {
+                assert!(
+                    crate::hvac::cooling_conservation::channel(&reference, ch).abs() > 1e-6,
+                    "{label}: the full-fraction reference must exercise {ch} \
+                     so its invariance is not vacuous"
+                );
+            }
             for sf in [0.0, 0.2, 0.4, 0.6] {
                 let cfg = config_for(sf);
                 let mut eq = registry.create(class, cfg.clone()).unwrap();

@@ -144,6 +144,10 @@ macro_rules! delegate_equipment {
                 self.$inner.hvac_sequence_rank()
             }
 
+            fn hvac_sequence_rank_for(&self, axis: hares_types::ThermostatAxis) -> Option<u32> {
+                self.$inner.hvac_sequence_rank_for(axis)
+            }
+
             fn hvac_is_backup(&self) -> bool {
                 self.$inner.hvac_is_backup()
             }

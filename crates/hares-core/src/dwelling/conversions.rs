@@ -515,6 +515,7 @@ pub(crate) fn equipment_config_from_spec(
     // The HPXML per-axis source-sequence rank travels in the sidecar so the
     // sequential-allocation planner can order a multi-system group.
     cfg.hvac_sequence_rank = spec.hvac_sequence_rank;
+    cfg.hvac_cooling_sequence_rank = spec.hvac_cooling_sequence_rank;
     cfg.hvac_is_backup = spec.hvac_is_backup;
     Ok(cfg)
 }
@@ -787,6 +788,7 @@ fn spec_config_from_typed(
     // The HPXML per-axis source-sequence rank travels in the sidecar so the
     // sequential-allocation planner can order a multi-system group.
     eq_cfg.hvac_sequence_rank = spec.hvac_sequence_rank;
+    eq_cfg.hvac_cooling_sequence_rank = spec.hvac_cooling_sequence_rank;
     // The HPXML separate-backup marker travels with it so the planner can
     // exclude a backup from its zone's non-backup aggregate.
     eq_cfg.hvac_is_backup = spec.hvac_is_backup;
@@ -1074,6 +1076,7 @@ pub(crate) fn merged_equipment_config(
             display_name,
         )?),
         hvac_sequence_rank: spec.hvac_sequence_rank,
+        hvac_cooling_sequence_rank: spec.hvac_cooling_sequence_rank,
         hvac_is_backup: spec.hvac_is_backup,
     };
     equipment_config_from_spec(&merged_spec)
@@ -2762,6 +2765,7 @@ pub(super) mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
         }
     }
@@ -2852,6 +2856,9 @@ pub(super) mod tests {
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
             electrical_bus_id: None,
+            hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
+            hvac_is_backup: false,
         };
 
         // The lower layer's bypass survives a merge that does not touch it.
@@ -3159,6 +3166,7 @@ pub(super) mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
         }
     }
@@ -3727,6 +3735,7 @@ pub(super) mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
         }
     }
@@ -3808,6 +3817,7 @@ pub(super) mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
         };
 
@@ -3898,6 +3908,7 @@ pub(super) mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
         };
 
@@ -3973,6 +3984,7 @@ pub(super) mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
         }
     }
@@ -4198,6 +4210,7 @@ pub(super) mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
         }
     }
@@ -4231,6 +4244,7 @@ pub(super) mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
         }
     }
@@ -4287,6 +4301,7 @@ pub(super) mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
         }
     }
@@ -4378,6 +4393,7 @@ pub(super) mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
         }
     }
@@ -4695,6 +4711,7 @@ pub(super) mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
         }
     }
@@ -7076,6 +7093,7 @@ pub(super) mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
         }
     }
@@ -7724,6 +7742,7 @@ pub(super) mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
         }
     }
@@ -8018,6 +8037,7 @@ pub(super) mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
         }
     }
@@ -8081,6 +8101,7 @@ pub(super) mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
         }
     }
@@ -8127,6 +8148,7 @@ pub(super) mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             hvac_sequence_rank: None,
+            hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
         };
         let typed_payload = match class {

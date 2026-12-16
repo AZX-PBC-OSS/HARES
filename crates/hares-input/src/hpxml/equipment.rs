@@ -64,6 +64,11 @@ pub struct EquipmentSpec {
     /// systems by this rank so a multi-system dwelling dispatches in the
     /// source's precedence order.
     pub hvac_sequence_rank: Option<u32>,
+    /// Distinct cooling-axis HPXML source-sequence rank for a dual-axis
+    /// heating-system-backed `Ideal HVAC` spec whose heating rank sits in
+    /// [`Self::hvac_sequence_rank`]. `None` for single-axis, programmatic,
+    /// and non-HVAC specs.
+    pub hvac_cooling_sequence_rank: Option<u32>,
     /// Whether this heating spec is a heat pump's separate HPXML backup
     /// (`<BackupSystem idref=...>`). The resolver sets it for the named
     /// heating system; the sequential-allocation planner excludes such a
@@ -374,6 +379,7 @@ pub(crate) fn build_spec(
         related_hvac_idref: None,
         primary_role: None,
         hvac_sequence_rank: None,
+        hvac_cooling_sequence_rank: None,
         hvac_is_backup: false,
         heating_setpoint_source: None,
         cooling_setpoint_source: None,
@@ -413,6 +419,7 @@ where
         related_hvac_idref: None,
         primary_role: None,
         hvac_sequence_rank: None,
+        hvac_cooling_sequence_rank: None,
         hvac_is_backup: false,
         heating_setpoint_source: None,
         cooling_setpoint_source: None,

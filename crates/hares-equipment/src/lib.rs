@@ -643,6 +643,15 @@ pub trait Equipment: Send + Sync {
         None
     }
 
+    /// The HPXML source-sequence rank on `axis`, or `None` for programmatic
+    /// equipment that preserves roster order. Single-axis units use their sole
+    /// [`Self::hvac_sequence_rank`]; dual-axis units (`Ideal HVAC`) override
+    /// this to return their cooling-axis rank on
+    /// [`hares_types::ThermostatAxis::Cooling`].
+    fn hvac_sequence_rank_for(&self, _axis: hares_types::ThermostatAxis) -> Option<u32> {
+        self.hvac_sequence_rank()
+    }
+
     /// Whether this heating unit is a heat pump's separate HPXML backup
     /// (`<BackupSystem idref=...>`). A backup serves the primary's load only
     /// as a fallback, so the sequential-allocation planner excludes it from
