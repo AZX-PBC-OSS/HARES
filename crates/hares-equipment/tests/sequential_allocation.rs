@@ -410,6 +410,52 @@ fn zero_ideal_capacity_request_holds_off_every_sequential_hvac_class() {
     );
 }
 
+/// An explicit zero request is authoritative even for a direct equipment
+/// caller that does not run the sequential pipeline's staging refresh. The
+/// loop pump must follow the suppressed compressor rather than the mode that
+/// the earlier thermostat pass committed.
+#[test]
+fn zero_ideal_capacity_request_stops_loop_pump_without_staging_refresh() {
+    let registry = EquipmentRegistry::new();
+    for class in ["GSHP Heater", "WSHP Heater"] {
+        let cfg = config_with_fraction(class, 0.4);
+        let env = env_for_class(18.0, 8.0);
+        let mut eq = registry
+            .create(class, cfg.clone())
+            .unwrap_or_else(|err| panic!("{class} builds: {err}"));
+        eq.init(&cfg, &env)
+            .unwrap_or_else(|err| panic!("{class} init: {err}"));
+        eq.set_sequential_allocation_mode(true);
+        eq.prepare_control(&env);
+        assert!(
+            matches!(
+                eq.update_control(&env),
+                OperatingMode::HeatingHP | OperatingMode::HeatingHPAndER
+            ),
+            "{class}: setup requires a committed compressor call"
+        );
+
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 0.0,
+            degraded: false,
+        })
+        .unwrap_or_else(|err| panic!("{class} apply IdealCapacity(0.0): {err}"));
+        let mut ports = fresh_hvac_ports();
+        eq.step(&env, Duration::from_secs(60), &mut ports)
+            .unwrap_or_else(|err| panic!("{class} step: {err}"));
+
+        assert_eq!(
+            ports.thermal[0].sensible_gain_w, 0.0,
+            "{class}: a zero request must deliver no heat"
+        );
+        assert_eq!(
+            ports.electrical.net_active_w(),
+            0.0,
+            "{class}: a zero request must not leave the loop pump running"
+        );
+    }
+}
+
 /// A variable-speed `Air Conditioner` with a real multi-stage ladder and a
 /// nonzero blower, so an ideal request actually selects a bracket and draws
 /// fan power.

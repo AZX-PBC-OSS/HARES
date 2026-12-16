@@ -2506,6 +2506,14 @@ fn try_build_ideal_hvac_config(
     let cooling_eir = seer_from_params(params).map(|seer| BTU_PER_HR_PER_W / seer.max(1e-6));
     let rated_eir = heating_eir.or(cooling_eir);
     let fraction = params.get("fraction_load_served").and_then(Value::as_f64);
+    let heating_fraction = params
+        .get("fraction_heating_load_served")
+        .and_then(Value::as_f64)
+        .or(fraction);
+    let cooling_fraction = params
+        .get("fraction_cooling_load_served")
+        .and_then(Value::as_f64)
+        .or(fraction);
     let heating_setpoint_source = schedule_source_from_params(name, params, "heating")?;
     let cooling_setpoint_source = schedule_source_from_params(name, params, "cooling")?;
     let setpoints = extract_setpoints_reconciled(params);
@@ -2527,12 +2535,12 @@ fn try_build_ideal_hvac_config(
         cooling_capacity_w,
         shr: params.get("shr").and_then(Value::as_f64),
         // The HPXML heating system's FractionHeatLoadServed is one
-        // quantity; the typed vocabulary carries it on both fraction
-        // channels and the init reads the heating field ahead of the
-        // cooling one. An override of either field is the value the
-        // control reads: the override merge removes the field it shadows.
-        fraction_heating_load_served: fraction,
-        fraction_cooling_load_served: fraction,
+        // quantity carried on both channels. A programmatic autosize input
+        // can name the axes separately; preserve those declarations so the
+        // equipment boundary can reject a differing pair rather than having
+        // the generic channel silently erase it.
+        fraction_heating_load_served: heating_fraction,
+        fraction_cooling_load_served: cooling_fraction,
         rated_fan_power_w: None,
         rated_eir,
         capacity_min_w: None,
@@ -3617,7 +3625,10 @@ fn check_primary_designation_invariant(
         "Cooling"
     };
 
-    if count <= 1 {
+    // One system needs no primary designation. When a designation is present,
+    // however, it must still name that one system on this axis: the exemption
+    // is from requiring the element, not from validating a supplied idref.
+    if count <= 1 && primary_idref.is_none() {
         return Ok(());
     }
 
@@ -10572,6 +10583,26 @@ mod tests {
     }
 
     #[test]
+    fn ideal_hvac_builder_preserves_distinct_axis_fractions() {
+        let mut params = Map::new();
+        params.insert("fraction_load_served".to_string(), json!(0.9));
+        params.insert("fraction_heating_load_served".to_string(), json!(0.9));
+        params.insert("fraction_cooling_load_served".to_string(), json!(0.8));
+
+        let ec = try_build_ideal_hvac_config("Ideal HVAC", &params)
+            .expect("Ideal HVAC typed config should be built");
+
+        use hares_equipment::hvac::heating_config::IdealHvacConfig;
+        let cfg: IdealHvacConfig = ec.typed().expect("typed ideal config");
+        assert_eq!(cfg.fraction_heating_load_served, Some(0.9));
+        assert_eq!(
+            cfg.fraction_cooling_load_served,
+            Some(0.8),
+            "the rebuild must not erase the cooling channel's distinct declaration"
+        );
+    }
+
+    #[test]
     fn ideal_hvac_builder_preserves_heating_only_thermostat_source() {
         let mut params = Map::new();
         params.insert("heating_capacity_w".to_string(), json!(9_000.0));
@@ -15646,6 +15677,27 @@ mod tests {
         );
         let err = resolve_systems(&systems)
             .expect_err("a heating primary designation pointing at a cooling system must fail");
+        assert!(
+            matches!(err, HpxmlError::SchemaValidation(_)),
+            "expected a schema validation error, got {err:?}"
+        );
+    }
+
+    /// A wrong-axis designation is invalid even when only one heating system
+    /// exists. The single-system exemption removes the requirement to name a
+    /// primary; it does not make a designation naming the cooling system valid.
+    #[test]
+    fn primary_heating_designation_is_axis_checked_with_one_heating_system() {
+        let systems = format!(
+            r#"<HVAC><HVACPlant>
+                <PrimarySystems><PrimaryHeatingSystem idref="cs1"/></PrimarySystems>
+                {}{}
+            </HVACPlant></HVAC>"#,
+            gas_furnace_system_xml("hs1", None, "1.0"),
+            central_ac_system_xml("cs1", None, "1.0"),
+        );
+        let err = resolve_systems(&systems)
+            .expect_err("one heating system must not excuse a cooling-system heating primary");
         assert!(
             matches!(err, HpxmlError::SchemaValidation(_)),
             "expected a schema validation error, got {err:?}"

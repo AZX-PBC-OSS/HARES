@@ -189,8 +189,8 @@ struct Candidate {
 /// systems. A `(1.0, AGGREGATE_FRACTION_MAX]` sum is accepted without
 /// clamping. A heat pump's separate backup heating system contributes nothing
 /// to the aggregate and is held at a zero share. A single member with
-/// `F >= 1.0` is left out of the plan entirely so it executes the legacy path
-/// bit-for-bit.
+/// `F >= 1.0` is left out of the plan entirely so it executes the legacy
+/// dispatch path; exactly `F == 1.0` preserves the legacy output bit-for-bit.
 ///
 /// A unit serving both axes (the ideal fallback) is a candidate of both the
 /// heating and the cooling grouping. Its share in each non-bypassed group is
@@ -495,6 +495,30 @@ mod tests {
         assert!(plan.memberships(0).is_empty());
         assert_eq!(plan.group_of(0), None);
         assert_eq!(plan.delivery_scale(0, ThermalCategory::HvacHeating), 1.0);
+    }
+
+    #[test]
+    fn rounding_band_aggregate_preserves_the_unclamped_sequence_shares() {
+        let a = baseboard("BB-A", 0.33, Some(0));
+        let b = baseboard("BB-B", 0.33, Some(1));
+        let c = baseboard("BB-C", 0.35, Some(2));
+        let plan = build(&[a.as_ref(), b.as_ref(), c.as_ref()])
+            .expect("a 1.01 aggregate is accepted as rounding tolerance");
+
+        let group = &plan.groups[0];
+        assert_eq!(group.real_load_scale, 1.0);
+        assert_eq!(group.residual_share, 0.0);
+        assert_eq!(plan.share_in(0, 0), 0.33);
+        assert_eq!(
+            plan.share_in(1, 0),
+            0.49254,
+            "the second share is round5(0.33 / 0.67), not a normalized 1.01 split"
+        );
+        assert_eq!(
+            plan.share_in(2, 0),
+            1.0,
+            "the final member receives the unnormalized remainder, not 0.35 / 1.01"
+        );
     }
 
     #[test]

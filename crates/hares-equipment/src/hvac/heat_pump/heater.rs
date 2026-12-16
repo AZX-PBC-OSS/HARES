@@ -2401,14 +2401,24 @@ impl HeatPumpHeaterCore {
         // Derive PLR: from solver's ideal capacity (coarse timestep) or
         // thermostat duty cycle (fine timestep).
         let steady_capacity_w = (stage_capacity_w * cap_ratio).max(0.0);
-        let hp_on_control = matches!(
-            self.operating_mode,
-            OperatingMode::HeatingHP | OperatingMode::HeatingHPAndER
-        );
-        let er_on = matches!(
-            self.operating_mode,
-            OperatingMode::HeatingER | OperatingMode::HeatingHPAndER
-        );
+        // An arrived zero or wrong-sign request suppresses every active
+        // heating component, not just the PLR-derived coil output. Direct
+        // equipment callers need not run the sequential staging refresh, so
+        // the loop pump and supplemental heat cannot key off the committed
+        // thermostat mode alone.
+        let ideal_request_holds_off = self.use_ideal
+            && self.ideal_capacity_signal_arrived
+            && self.ideal_capacity_w <= f64::EPSILON;
+        let hp_on_control = !ideal_request_holds_off
+            && matches!(
+                self.operating_mode,
+                OperatingMode::HeatingHP | OperatingMode::HeatingHPAndER
+            );
+        let er_on = !ideal_request_holds_off
+            && matches!(
+                self.operating_mode,
+                OperatingMode::HeatingER | OperatingMode::HeatingHPAndER
+            );
         let ideal_variable_speed_call = self.hvac.config.speed_control_mode
             == SpeedControlMode::VariableSpeedIdeal
             && self.use_ideal

@@ -39,7 +39,7 @@ use crate::config::{constructor_equipment_id, constructor_zone_id};
 /// the persisted runtime control fraction replaced the conflated
 /// load-fraction field; the static `space_fraction` is config-derived and
 /// never serialized.
-pub const IDEAL_HVAC_CHECKPOINT_VERSION: u32 = 2;
+const IDEAL_HVAC_CHECKPOINT_VERSION: u32 = 2;
 
 /// Biquadratic curve pair (capacity + EIR) with shared input bounds.
 /// Encapsulates the temperature-correction curves used by the non-ideal

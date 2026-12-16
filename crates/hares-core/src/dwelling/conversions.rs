@@ -971,6 +971,26 @@ pub(crate) fn apply_hvac_load_fraction_overrides_for_autosize(
                 "Ideal HVAC",
                 &equipment,
             );
+            // A differing pair is an ambiguous declaration, not a value to
+            // normalize away. Reject it before sizing; the rebuild preserves
+            // the axis declarations for the equipment's own validation too.
+            let heating = spec
+                .parameters
+                .get("fraction_heating_load_served")
+                .and_then(Value::as_f64);
+            let cooling = spec
+                .parameters
+                .get("fraction_cooling_load_served")
+                .and_then(Value::as_f64);
+            if let (Some(heating), Some(cooling)) = (heating, cooling)
+                && heating != cooling
+            {
+                return Err(HaresError::Equipment(format!(
+                    "equipment '{equipment}': fraction_heating_load_served ({heating}) and \
+                     fraction_cooling_load_served ({cooling}) differ; Ideal HVAC serves both \
+                     modes with one declared fraction"
+                )));
+            }
             let effective = HVAC_LOAD_FRACTION_KEYS
                 .iter()
                 .find_map(|key| spec.parameters.get(*key).and_then(Value::as_f64));
@@ -3241,6 +3261,41 @@ pub(super) mod tests {
                 );
             }
         }
+    }
+
+    /// Autosizing must not normalize a differing declared pair into an
+    /// acceptable config: the autosizing boundary rejects that ambiguous input.
+    #[test]
+    fn autosize_preserves_differing_ideal_fraction_rejection() {
+        let mut spec = ideal_hvac_spec();
+        spec.parameters
+            .insert("fraction_cooling_load_served".to_string(), json!(0.8));
+        let typed = spec.typed_config.as_mut().expect("typed config");
+        let hares_equipment::ConfigPayload::Typed {
+            data: Value::Object(fields),
+            ..
+        } = &mut typed.payload
+        else {
+            panic!("Ideal HVAC carries a typed object payload");
+        };
+        fields.insert("fraction_cooling_load_served".to_string(), json!(0.8));
+        spec.parameters
+            .insert("autosize_heating".to_string(), json!(true));
+        spec.parameters
+            .insert("autosize_cooling".to_string(), json!(true));
+
+        let err = apply_hvac_load_fraction_overrides_for_autosize(
+            std::slice::from_mut(&mut spec),
+            &json!({}),
+        )
+        .expect_err("differing heating and cooling fractions must fail before autosizing");
+        let message = err.to_string();
+        assert!(
+            message.contains("fraction_heating_load_served")
+                && message.contains("fraction_cooling_load_served")
+                && message.contains("differ"),
+            "the rejection must name the differing pair: {message}"
+        );
     }
 
     /// An explicit null on one fraction channel unsets that channel; it
