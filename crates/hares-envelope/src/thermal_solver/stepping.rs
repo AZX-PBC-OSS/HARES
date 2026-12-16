@@ -410,7 +410,7 @@ impl ThermalSolver {
     ///
     /// Allocation behaviour: every intermediate of the scalar solve
     /// (`N·x`, `B_eff·u`, the RHS, the gain column, the aggregated damping)
-    /// lives in the solver-owned [`SolveScratch`], sized at construction, so
+    /// lives in the solver-owned [`crate::state_space::SolveScratch`], sized at construction, so
     /// a steady-state call performs no heap allocation. The zero-allocation
     /// test `thermal_solver_step_allocation_free_after_first_step` proves it:
     /// its allocation bracket wraps prepare → three ideal-capacity solves
