@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, Datelike, Duration, FixedOffset};
+use hares_equipment::Equipment;
 use hares_input::{
     EquipmentSpec, HvacStageTable, InputRecords, InputSource, ParsedInputs, SiteLocation,
     WeatherDstDates, WeatherInput, epw::DesignConditions, hpxml::resolve_equipment,
@@ -18,6 +19,13 @@ use crate::derive_dwelling_rng_scenario;
 use crate::dwelling::{DwellingConfig, DwellingSettings, WarningLog};
 use crate::environment::effective_overhang;
 use crate::resolved::ResolvedModel;
+
+/// A host-equipment factory: invoked once per assembly to produce a fresh,
+/// uninitialized equipment, so no assembled dwelling aliases another's
+/// mutable host state. PyO3-free: the host binding supplies a closure that
+/// constructs its adapter.
+pub type CustomEquipmentFactory =
+    Arc<dyn Fn() -> Result<Box<dyn Equipment>, HaresError> + Send + Sync>;
 
 /// The dwelling's pre-build state, immutable and shared as
 /// `Arc<DwellingBlueprint>`: the parsed-input handles (one parse per
@@ -36,6 +44,11 @@ pub struct DwellingBlueprint {
     pub(super) design_conditions: Option<DesignConditions>,
     pub(super) site_location: SiteLocation,
     pub(super) equipment_specs: Vec<EquipmentSpec>,
+    /// The host-equipment factories registered before the freeze, in
+    /// registration order: each is invoked once per assembly to produce a
+    /// fresh, uninitialized equipment. Shared by `Arc` so every clone and
+    /// `refrozen()` carries the same factories.
+    pub(super) custom_equipment_factories: Vec<CustomEquipmentFactory>,
     /// Warnings raised while building the blueprint, in the order they are
     /// reported: the HPXML parse warnings first, then the climate zone
     /// resolution's, then the equipment resolution warnings. The dwelling
@@ -267,6 +280,7 @@ impl DwellingBlueprint {
             building: Arc::clone(&self.building),
             site_location: self.site_location,
             equipment_specs: self.equipment_specs.clone(),
+            custom_equipment_factories: self.custom_equipment_factories.clone(),
             equipment_warnings: self.equipment_warnings.clone(),
             local_start: self.local_start,
             init_chrono: self.init_chrono,
@@ -298,6 +312,10 @@ pub struct DwellingBlueprintBuilder {
     pub(super) building: Arc<hares_input::Building>,
     pub(super) site_location: SiteLocation,
     pub(super) equipment_specs: Vec<EquipmentSpec>,
+    /// The host-equipment factories registered so far, in registration
+    /// order; each is invoked once per assembly for a fresh, uninitialized
+    /// equipment.
+    pub(super) custom_equipment_factories: Vec<CustomEquipmentFactory>,
     pub(super) equipment_warnings: Vec<Warning>,
     pub(super) local_start: DateTime<FixedOffset>,
     pub(super) init_chrono: Duration,
@@ -464,6 +482,7 @@ impl DwellingBlueprintBuilder {
             building,
             site_location,
             equipment_specs,
+            custom_equipment_factories: Vec::new(),
             equipment_warnings,
             local_start,
             init_chrono,
@@ -592,6 +611,16 @@ impl DwellingBlueprintBuilder {
         before - self.equipment_specs.len()
     }
 
+    /// Register a host-equipment factory: every assembly of this blueprint
+    /// (build, validate, catalogue, and a seeded rebuild) invokes it for a
+    /// fresh, uninitialized equipment, so no two dwellings alias one host
+    /// object. Marks the blueprint edited: a run built from it is not the
+    /// inputs' resolution a replay would rebuild.
+    pub fn add_custom_equipment_factory(&mut self, factory: CustomEquipmentFactory) {
+        self.custom_equipment_factories.push(factory);
+        self.blueprint_edited = true;
+    }
+
     /// Add an equipment spec.  Returns an error if an equipment with the same
     /// instance name (or canonical name, when instance name is absent) already
     /// exists in the blueprint.
@@ -665,6 +694,7 @@ impl DwellingBlueprintBuilder {
             building,
             site_location,
             equipment_specs,
+            custom_equipment_factories,
             equipment_warnings,
             local_start,
             init_chrono,
@@ -731,6 +761,7 @@ impl DwellingBlueprintBuilder {
             design_conditions,
             site_location,
             equipment_specs,
+            custom_equipment_factories,
             equipment_warnings,
             local_start,
             init_chrono,
@@ -1632,6 +1663,51 @@ mod tests {
             restored.hvac_stage_table("Custom Curve AC"),
             continuous.hvac_stage_table("Custom Curve AC"),
             "the rebuilt stage table matches the continuous run's"
+        );
+    }
+
+    /// Registering a host-equipment factory marks the blueprint edited, and
+    /// the factory list survives `refrozen()` (the seeded rebuild path), so a
+    /// seeded build still assembles the host equipment.
+    #[test]
+    fn custom_equipment_factories_survive_refrozen() {
+        use crate::dwelling::testing::TestEquipment;
+        use hares_types::ControlCapabilities;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut builder = builder();
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&invocations);
+        builder.add_custom_equipment_factory(Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(TestEquipment::new(
+                "Host Equipment",
+                ControlCapabilities::empty(),
+            )) as Box<dyn Equipment>)
+        }));
+        let blueprint = builder.freeze().expect("the blueprint freezes");
+        assert!(
+            blueprint.blueprint_edited,
+            "registering a factory marks the blueprint edited"
+        );
+
+        let refrozen = blueprint.refrozen(7).expect("the blueprint refreezes");
+        assert!(
+            refrozen.blueprint_edited,
+            "the edited marker survives the seeded rebuild"
+        );
+        let dwelling = refrozen.build().expect("the refrozen blueprint builds");
+        assert!(
+            dwelling
+                .equipment()
+                .iter()
+                .any(|eq| eq.descriptor().name == "Host Equipment"),
+            "the refrozen assembly invokes the factory"
+        );
+        assert_eq!(
+            invocations.load(Ordering::SeqCst),
+            1,
+            "the refrozen assembly invokes the factory exactly once"
         );
     }
 }

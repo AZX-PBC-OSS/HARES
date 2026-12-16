@@ -1139,6 +1139,49 @@ pub trait Equipment: Send + Sync {
     fn provenance_lines(&self) -> Vec<String> {
         Vec::new()
     }
+
+    // -----------------------------------------------------------------
+    // Host-implemented equipment seams
+    // -----------------------------------------------------------------
+
+    /// Whether this equipment publishes its declared [`hares_types::TelemetryField`]s
+    /// as per-instance output columns (`equipment:{instance}:{field}`) at
+    /// every verbosity, opt-in.
+    ///
+    /// Built-in equipment declares its output columns through the
+    /// catalogue's static per-capability tables, so the default is `false`
+    /// and no built-in schema changes. An equipment implemented outside the
+    /// built-in registry (a host binding) overrides it to `true` so the
+    /// catalogue emits one column per declared field, preserving the
+    /// field's own unit, kind, aggregation, sampling and nullability.
+    fn publishes_declared_telemetry_columns(&self) -> bool {
+        false
+    }
+
+    /// Whether this equipment is implemented by the host rather than built
+    /// into the engine.
+    ///
+    /// The engine's error policy reads this marker to classify a failure:
+    /// a host equipment's failure is fail-closed and names the equipment,
+    /// while a built-in failure keeps the step-failure budget. It is
+    /// deliberately separate from [`Self::publishes_declared_telemetry_columns`]
+    /// so an equipment can publish declared columns without changing the
+    /// error policy, and vice versa. The default is `false`.
+    fn is_host_equipment(&self) -> bool {
+        false
+    }
+
+    /// Takes the pending error a non-`Result` trait hook
+    /// ([`Self::prepare_control`], [`Self::update_control`], or
+    /// [`Self::reset_stochastic_state`]) recorded, or `None` when none was.
+    ///
+    /// Those hooks cannot return a `Result`, so an equipment that fails
+    /// inside one stores the failure and the engine checks this immediately
+    /// after the call, before any unrelated work follows it. The default
+    /// reports no pending error.
+    fn take_pending_error(&mut self) -> Option<HaresError> {
+        None
+    }
 }
 
 /// Re-export postcard CRC32 serialisation helpers from the serial module.
@@ -1649,6 +1692,24 @@ mod tests {
     fn default_is_initialized_returns_false() {
         let eq = MockEquipment::new(ControlCapabilities::POWER_SETPOINT);
         assert!(!eq.is_initialized());
+    }
+
+    #[test]
+    fn built_in_equipment_takes_the_host_equipment_seam_defaults() {
+        let mut eq = MockEquipment::new(ControlCapabilities::POWER_SETPOINT);
+        assert!(
+            !eq.publishes_declared_telemetry_columns(),
+            "built-in equipment declares through the catalogue's static tables, not per-instance columns"
+        );
+        assert!(
+            !eq.is_host_equipment(),
+            "built-in equipment is not host-implemented"
+        );
+        assert_eq!(
+            eq.take_pending_error(),
+            None,
+            "an equipment that records no pending error takes the trait default"
+        );
     }
 
     #[test]

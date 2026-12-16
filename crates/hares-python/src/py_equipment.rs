@@ -5,18 +5,26 @@ use hares_equipment::ev::catalog::{EvArchetypeId, VehicleId, VehicleSpec};
 use hares_equipment::ndinterp::ExtrapolationStrategy;
 use hares_equipment::ndinterp::RegularGridInterpolator;
 use hares_equipment::{OcvTable, UNegTable};
+use std::borrow::Cow;
+
 use hares_types::{
-    BusId, CoreOutput as RustCoreOutput, ElectricPower,
-    EquipmentDescriptor as RustEquipmentDescriptor, FuelType, IslandTransfer, OperatingMode,
-    Telemetry as RustTelemetry, TelemetryField as RustTelemetryField,
+    BusId, ControlCapabilities as RustControlCapabilities,
+    CoreCapabilities as RustCoreCapabilities, CoreFlows, CoreOutput as RustCoreOutput,
+    CorePerformance, CoreState, DomainId, ElectricPower, EndUse as RustEndUse,
+    EquipmentDescriptor as RustEquipmentDescriptor, EquipmentId,
+    ExecutionStage as RustExecutionStage, FluidNodeId, FuelPower, FuelType, IslandTransfer, LoopId,
+    OperatingMode, PortDeclaration as RustPortDeclaration, Soc, Telemetry as RustTelemetry,
+    TelemetryField as RustTelemetryField, ZoneId,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
+use crate::py_actor::PyMode;
 use crate::py_enums::{
-    PyBatteryChemistry, PyBatteryProductId, PyChargingLevel, PyEvArchetypeId, PyEvConnectionState,
-    PyEvDriverMode, PyIslandTransfer, PyVehicleId,
+    PyBatteryChemistry, PyBatteryProductId, PyChargingLevel, PyControlCapabilities,
+    PyCoreCapabilities, PyEndUse, PyEvArchetypeId, PyEvConnectionState, PyEvDriverMode,
+    PyExecutionStage, PyFluidType, PyFuelType, PyIslandTransfer, PyPortType, PyVehicleId,
 };
 
 /// Extract a `RegularGridInterpolator` from a Python dict with numpy arrays or an NPZ path.
@@ -1770,16 +1778,73 @@ impl PyEv {
 #[derive(Clone)]
 pub struct PyTelemetryField {
     inner: RustTelemetryField,
+    /// The aggregation the caller declared, `None` when it declared none and
+    /// the kind's default rule applies. A field built from a Rust declaration
+    /// always carries its effective rule, so this is `Some` there.
+    declared_aggregation: Option<String>,
 }
 
 impl PyTelemetryField {
     pub(crate) fn new(inner: RustTelemetryField) -> Self {
-        Self { inner }
+        let declared_aggregation = Some(inner.aggregation.tag().to_string());
+        Self {
+            inner,
+            declared_aggregation,
+        }
     }
 }
 
 #[pymethods]
 impl PyTelemetryField {
+    /// Declares one telemetry channel an equipment publishes. Validated
+    /// through the shared declaration parser used by `OutputVariable`.
+    #[new]
+    #[pyo3(signature = (
+        name,
+        unit,
+        kind,
+        aggregation=None,
+        across_homes=None,
+        sampling=None,
+        nullable=false,
+        enum_labels=None,
+        description=None
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn new_declaration(
+        name: String,
+        unit: String,
+        kind: String,
+        aggregation: Option<String>,
+        across_homes: Option<String>,
+        sampling: Option<String>,
+        nullable: bool,
+        enum_labels: Option<Vec<String>>,
+        description: Option<String>,
+    ) -> PyResult<Self> {
+        if name.is_empty() {
+            return Err(PyValueError::new_err(
+                "telemetry field: name must be non-empty",
+            ));
+        }
+        let inner = crate::py_output_decl::parse(
+            "telemetry field",
+            name,
+            unit,
+            kind,
+            aggregation.clone(),
+            across_homes,
+            sampling,
+            nullable,
+            enum_labels,
+            description,
+        )?;
+        Ok(Self {
+            inner,
+            declared_aggregation: aggregation,
+        })
+    }
+
     #[getter]
     fn name(&self) -> &str {
         &self.inner.name
@@ -1788,6 +1853,38 @@ impl PyTelemetryField {
     #[getter]
     fn unit(&self) -> String {
         self.inner.unit.symbol().to_string()
+    }
+
+    #[getter]
+    fn kind(&self) -> &'static str {
+        self.inner.kind.tag()
+    }
+
+    /// The over-time aggregation the caller declared, `None` when it
+    /// declared none and the kind's default rule applies.
+    #[getter]
+    fn aggregation(&self) -> Option<&str> {
+        self.declared_aggregation.as_deref()
+    }
+
+    #[getter]
+    fn across_homes(&self) -> Option<&'static str> {
+        crate::py_output_decl::across_homes_tag(&self.inner)
+    }
+
+    #[getter]
+    fn sampling(&self) -> &'static str {
+        crate::py_output_decl::sampling_tag(&self.inner)
+    }
+
+    #[getter]
+    fn nullable(&self) -> bool {
+        self.inner.nullable
+    }
+
+    #[getter]
+    fn enum_labels(&self) -> Option<Vec<String>> {
+        crate::py_output_decl::enum_labels(&self.inner)
     }
 
     #[getter]
@@ -1810,20 +1907,230 @@ impl From<RustTelemetryField> for PyTelemetryField {
     }
 }
 
+/// One port a custom equipment declares: the typed contribution channel the
+/// dwelling pre-sizes and validates against. Mirrors
+/// `hares_types::PortDeclaration`; the constructors only build valid
+/// declarations, so an incompatible field combination cannot be expressed.
+#[pyclass(name = "PortDeclaration", frozen, from_py_object)]
+#[derive(Clone, Copy)]
+pub struct PyPortDeclaration {
+    inner: RustPortDeclaration,
+}
+
+impl PyPortDeclaration {
+    /// The validated Rust declaration a custom-equipment adapter registers
+    /// and pre-sizes its port slots from.
+    pub(crate) fn to_rust(self) -> RustPortDeclaration {
+        self.inner
+    }
+}
+
+#[pymethods]
+impl PyPortDeclaration {
+    #[staticmethod]
+    #[pyo3(signature = (bus_id=0))]
+    fn electrical(bus_id: u16) -> Self {
+        Self {
+            inner: RustPortDeclaration::electrical_on_bus(BusId(bus_id)),
+        }
+    }
+
+    #[staticmethod]
+    fn thermal(zone: u16) -> Self {
+        Self {
+            inner: RustPortDeclaration::thermal(ZoneId(zone)),
+        }
+    }
+
+    #[staticmethod]
+    fn humidity(zone: u16) -> Self {
+        Self {
+            inner: RustPortDeclaration::humidity(ZoneId(zone)),
+        }
+    }
+
+    #[staticmethod]
+    fn fuel() -> Self {
+        Self {
+            inner: RustPortDeclaration::fuel(),
+        }
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (loop_id, fluid_type, node_id=0))]
+    fn fluid(loop_id: u16, fluid_type: PyFluidType, node_id: u16) -> Self {
+        Self {
+            inner: RustPortDeclaration::fluid_with_node(
+                LoopId(loop_id),
+                fluid_type.into(),
+                FluidNodeId(node_id),
+            ),
+        }
+    }
+
+    #[staticmethod]
+    fn custom(domain_id: u16) -> Self {
+        Self {
+            inner: RustPortDeclaration::custom(DomainId(domain_id)),
+        }
+    }
+
+    #[getter]
+    fn port_type(&self) -> PyPortType {
+        PyPortType::from(self.inner.port_type)
+    }
+
+    #[getter]
+    fn zone(&self) -> Option<u16> {
+        self.inner.zone.map(|zone| zone.0)
+    }
+
+    #[getter]
+    fn loop_id(&self) -> Option<u16> {
+        self.inner.loop_id.map(|loop_id| loop_id.0)
+    }
+
+    #[getter]
+    fn domain_id(&self) -> Option<u16> {
+        self.inner.domain_id.map(|domain_id| domain_id.0)
+    }
+
+    #[getter]
+    fn fluid_type(&self) -> Option<PyFluidType> {
+        self.inner.fluid_type.map(PyFluidType::from)
+    }
+
+    #[getter]
+    fn fluid_node_id(&self) -> Option<u16> {
+        self.inner.fluid_node_id.map(|node| node.0)
+    }
+
+    #[getter]
+    fn electrical_bus_id(&self) -> Option<u16> {
+        self.inner.electrical_bus_id.map(|bus| bus.0)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "PortDeclaration(port_type={:?}, zone={:?}, loop_id={:?}, domain_id={:?})",
+            self.inner.port_type,
+            self.zone(),
+            self.loop_id(),
+            self.domain_id()
+        )
+    }
+}
+
 #[pyclass(name = "EquipmentDescriptor", frozen, from_py_object)]
 #[derive(Clone)]
 pub struct PyEquipmentDescriptor {
     inner: RustEquipmentDescriptor,
+    /// Python's declaration wrappers, retained because the Rust field stores
+    /// only the effective aggregation, not whether the caller declared it.
+    python_fields: Option<Vec<PyTelemetryField>>,
 }
 
 impl PyEquipmentDescriptor {
     pub(crate) fn new(inner: RustEquipmentDescriptor) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            python_fields: None,
+        }
+    }
+
+    /// The Rust descriptor a custom-equipment adapter caches for its
+    /// zero-GIL `descriptor()` getter. The engine assigns the final id at
+    /// registration, so the declaration carries the unassigned sentinel 0.
+    pub(crate) fn to_rust(&self) -> RustEquipmentDescriptor {
+        self.inner.clone()
     }
 }
 
 #[pymethods]
 impl PyEquipmentDescriptor {
+    /// Declares one equipment's static metadata. The engine assigns the
+    /// final id at registration, so a declaration carries the unassigned
+    /// sentinel 0. `REACTIVE` requires `ELECTRIC`, and `FUEL` requires a
+    /// fuel type other than `NoFuel`: an incompatible capability/fuel
+    /// combination is rejected here, not at the first step.
+    #[new]
+    #[pyo3(signature = (
+        name,
+        end_use,
+        equipment_type,
+        fuel_type=None,
+        stage=None,
+        zone=None,
+        control_capabilities=None,
+        core_capabilities=None,
+        telemetry_fields=None,
+        zone_type=None
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn new_declaration(
+        name: String,
+        end_use: PyEndUse,
+        equipment_type: String,
+        fuel_type: Option<PyFuelType>,
+        stage: Option<PyExecutionStage>,
+        zone: Option<u16>,
+        control_capabilities: Option<PyControlCapabilities>,
+        core_capabilities: Option<PyCoreCapabilities>,
+        telemetry_fields: Option<Vec<PyTelemetryField>>,
+        zone_type: Option<String>,
+    ) -> PyResult<Self> {
+        if name.is_empty() {
+            return Err(PyValueError::new_err(
+                "equipment descriptor: name must be non-empty",
+            ));
+        }
+        if equipment_type.is_empty() {
+            return Err(PyValueError::new_err(
+                "equipment descriptor: equipment_type must be non-empty",
+            ));
+        }
+        let fuel = fuel_type.map(FuelType::from).unwrap_or(FuelType::None);
+        let caps: RustCoreCapabilities = core_capabilities.map(Into::into).unwrap_or_default();
+        if caps.contains(RustCoreCapabilities::REACTIVE)
+            && !caps.contains(RustCoreCapabilities::ELECTRIC)
+        {
+            return Err(PyValueError::new_err(format!(
+                "equipment descriptor '{name}': the REACTIVE capability requires ELECTRIC"
+            )));
+        }
+        if caps.contains(RustCoreCapabilities::FUEL) && fuel == FuelType::None {
+            return Err(PyValueError::new_err(format!(
+                "equipment descriptor '{name}': the FUEL capability requires a fuel type \
+                 other than NoFuel"
+            )));
+        }
+        let python_fields = telemetry_fields.unwrap_or_default();
+        let rust_fields = python_fields
+            .iter()
+            .map(|field| field.inner.clone())
+            .collect();
+        Ok(Self {
+            inner: RustEquipmentDescriptor {
+                id: EquipmentId(0),
+                name,
+                end_use: RustEndUse::from(end_use),
+                equipment_type: Cow::Owned(equipment_type),
+                zone: zone.map(ZoneId),
+                fuel,
+                stage: stage
+                    .map(RustExecutionStage::from)
+                    .unwrap_or(RustExecutionStage::Independent),
+                control_capabilities: control_capabilities
+                    .map(RustControlCapabilities::from)
+                    .unwrap_or_else(RustControlCapabilities::empty),
+                core_capabilities: caps,
+                telemetry_fields: rust_fields,
+                zone_type,
+            },
+            python_fields: Some(python_fields),
+        })
+    }
+
     #[getter]
     fn id(&self) -> u32 {
         self.inner.id.0
@@ -1860,12 +2167,25 @@ impl PyEquipmentDescriptor {
     }
 
     #[getter]
-    fn control_capabilities(&self) -> crate::py_enums::PyControlCapabilities {
-        crate::py_enums::PyControlCapabilities::new(self.inner.control_capabilities)
+    fn control_capabilities(&self) -> PyControlCapabilities {
+        PyControlCapabilities::new(self.inner.control_capabilities)
+    }
+
+    #[getter]
+    fn core_capabilities(&self) -> PyCoreCapabilities {
+        PyCoreCapabilities::new(self.inner.core_capabilities)
+    }
+
+    #[getter]
+    fn zone_type(&self) -> Option<&str> {
+        self.inner.zone_type.as_deref()
     }
 
     #[getter]
     fn telemetry_fields(&self) -> Vec<PyTelemetryField> {
+        if let Some(fields) = &self.python_fields {
+            return fields.clone();
+        }
         self.inner
             .telemetry_fields
             .iter()
@@ -1899,10 +2219,174 @@ impl PyCoreOutput {
     pub(crate) fn new(inner: RustCoreOutput) -> Self {
         Self { inner }
     }
+
+    /// The validated Rust output a custom-equipment adapter commits to its
+    /// cached core output after the contract check.
+    pub(crate) fn to_rust(&self) -> RustCoreOutput {
+        self.inner.clone()
+    }
 }
 
 #[pymethods]
 impl PyCoreOutput {
+    /// Builds one step's typed output. `electric_w` is a non-negative
+    /// magnitude for `"consumption"` and `"generation"`, or a signed net
+    /// for `"bidirectional"`; the `electric_w` getter always reports the
+    /// signed net. Every float is rejected when non-finite,
+    /// and an incompatible combination (`reactive_power_var` without
+    /// `electric_w`, a `fuel_w` without its `fuel_type`) fails here.
+    #[new]
+    #[pyo3(signature = (
+        electric_w=None,
+        electric_convention="consumption",
+        reactive_power_var=None,
+        fuel_w=None,
+        fuel_type=None,
+        operating_mode=None,
+        soc=None,
+        thermal_output_w=None,
+        sensible_cooling_w=None,
+        latent_cooling_w=None,
+        speed_index=None,
+        setpoint_c=None,
+        cop=None,
+        main_power_w=None
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn new_output(
+        electric_w: Option<f64>,
+        electric_convention: &str,
+        reactive_power_var: Option<f64>,
+        fuel_w: Option<f64>,
+        fuel_type: Option<PyFuelType>,
+        operating_mode: Option<PyMode>,
+        soc: Option<f64>,
+        thermal_output_w: Option<f64>,
+        sensible_cooling_w: Option<f64>,
+        latent_cooling_w: Option<f64>,
+        speed_index: Option<u8>,
+        setpoint_c: Option<f64>,
+        cop: Option<f64>,
+        main_power_w: Option<f64>,
+    ) -> PyResult<Self> {
+        // The convention is validated even with no `electric_w`, so a
+        // misspelled value never silently passes as the default.
+        let convention: fn(f64) -> Result<ElectricPower, hares_types::HaresError> =
+            match electric_convention {
+                "consumption" => ElectricPower::consumption,
+                "generation" => ElectricPower::generation,
+                "bidirectional" => ElectricPower::bidirectional,
+                other => {
+                    return Err(PyValueError::new_err(format!(
+                        "unknown electric_convention '{other}'; it is one of \
+                         'consumption', 'generation', 'bidirectional'"
+                    )));
+                }
+            };
+        let electric = match electric_w {
+            None => None,
+            Some(watts) => {
+                crate::utils::validate_finite(watts, "electric_w")?;
+                Some(convention(watts).map_err(|err| {
+                    PyValueError::new_err(format!(
+                        "electric_w is invalid for electric_convention \
+                         '{electric_convention}': {err}"
+                    ))
+                })?)
+            }
+        };
+        if reactive_power_var.is_some() && electric.is_none() {
+            return Err(PyValueError::new_err(
+                "reactive_power_var requires electric_w: reactive power has no meaning \
+                 without real electric power",
+            ));
+        }
+        if let Some(var) = reactive_power_var {
+            crate::utils::validate_finite(var, "reactive_power_var")?;
+        }
+        let fuel = match (fuel_w, fuel_type) {
+            (None, None) => None,
+            (Some(watts), Some(kind)) => {
+                if kind == PyFuelType::NoFuel {
+                    return Err(PyValueError::new_err(
+                        "fuel_type NoFuel cannot carry a fuel consumption",
+                    ));
+                }
+                Some(FuelPower::new(kind.into(), watts).map_err(|_| {
+                    PyValueError::new_err(format!("fuel_w must be finite and >= 0.0, got {watts}"))
+                })?)
+            }
+            (Some(_), None) => {
+                return Err(PyValueError::new_err(
+                    "fuel_w requires fuel_type: a fuel consumption names the fuel it burns",
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(PyValueError::new_err(
+                    "fuel_type requires fuel_w: a fuel type with no consumption is meaningless",
+                ));
+            }
+        };
+        let parsed_soc = match soc {
+            Some(value) => Some(Soc::try_from(value).map_err(|_| {
+                PyValueError::new_err(format!("soc must be finite and in [0.0, 1.0], got {value}"))
+            })?),
+            None => None,
+        };
+        for (value, name) in [
+            (thermal_output_w, "thermal_output_w"),
+            (sensible_cooling_w, "sensible_cooling_w"),
+            (latent_cooling_w, "latent_cooling_w"),
+            (setpoint_c, "setpoint_c"),
+            (cop, "cop"),
+            (main_power_w, "main_power_w"),
+        ] {
+            if let Some(value) = value {
+                crate::utils::validate_finite(value, name)?;
+            }
+        }
+        for (value, name) in [(cop, "cop"), (main_power_w, "main_power_w")] {
+            if let Some(value) = value
+                && value < 0.0
+            {
+                return Err(PyValueError::new_err(format!(
+                    "{name} must be >= 0.0, got {value}"
+                )));
+            }
+        }
+        for (value, name) in [
+            (sensible_cooling_w, "sensible_cooling_w"),
+            (latent_cooling_w, "latent_cooling_w"),
+        ] {
+            if let Some(value) = value
+                && value > 0.0
+            {
+                return Err(PyValueError::new_err(format!(
+                    "{name} must be <= 0.0, got {value}"
+                )));
+            }
+        }
+        Ok(Self {
+            inner: RustCoreOutput {
+                flows: CoreFlows {
+                    electric_w: electric,
+                    reactive_power_var,
+                    fuel_w: fuel,
+                    thermal_output_w,
+                    sensible_cooling_w,
+                    latent_cooling_w,
+                },
+                state: CoreState {
+                    operating_mode: operating_mode.map(PyMode::into_operating_mode),
+                    soc: parsed_soc,
+                    speed_index,
+                    setpoint_c,
+                },
+                performance: CorePerformance { cop, main_power_w },
+            },
+        })
+    }
+
     #[getter]
     fn electric_w(&self) -> Option<f64> {
         self.inner.flows.electric_w.map(|e| e.net_consumption_w())
@@ -1964,6 +2448,41 @@ impl PyCoreOutput {
     #[getter]
     fn soc(&self) -> Option<f64> {
         self.inner.state.soc.map(|s| s.get())
+    }
+
+    #[getter]
+    fn thermal_output_w(&self) -> Option<f64> {
+        self.inner.flows.thermal_output_w
+    }
+
+    #[getter]
+    fn sensible_cooling_w(&self) -> Option<f64> {
+        self.inner.flows.sensible_cooling_w
+    }
+
+    #[getter]
+    fn latent_cooling_w(&self) -> Option<f64> {
+        self.inner.flows.latent_cooling_w
+    }
+
+    #[getter]
+    fn speed_index(&self) -> Option<u8> {
+        self.inner.state.speed_index
+    }
+
+    #[getter]
+    fn setpoint_c(&self) -> Option<f64> {
+        self.inner.state.setpoint_c
+    }
+
+    #[getter]
+    fn cop(&self) -> Option<f64> {
+        self.inner.performance.cop
+    }
+
+    #[getter]
+    fn main_power_w(&self) -> Option<f64> {
+        self.inner.performance.main_power_w
     }
 
     fn __repr__(&self) -> String {

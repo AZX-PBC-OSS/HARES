@@ -734,17 +734,80 @@ fn init_equipment_with_service(
 /// dwelling's state.
 const FATAL_DWELLING_PREFIX: &str = "[FATAL_DWELLING] ";
 
-/// A step failure crossing the GIL-free batch boundary: the message and
+/// The source of a step failure crossing the GIL-free batch boundary. An
+/// engine failure keeps its whole [`HaresError`] so the GIL-holding batch
+/// assembly maps it to the same Python exception the single-dwelling path
+/// raises; a failure that is already only a message (a panic, a poisoned
+/// acquire, a test injection) carries that message.
+#[derive(Debug, Clone)]
+pub(crate) enum StepFailureKind {
+    Engine(Box<HaresError>),
+    Message(String),
+}
+
+/// A step failure crossing the GIL-free batch boundary: its source and
 /// whether the dwelling is permanently failed. `fatal` is carried as
 /// data, set only by the paths that know the dwelling's state (the
 /// poisoned flag, a poisoned lock, a panic that poisoned the lock), so
 /// the receiving thread classifies the failure without reading message
 /// content: a transient error's message is the error's own text, never
 /// a classification.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct StepFailure {
-    pub(crate) msg: String,
+    pub(crate) kind: StepFailureKind,
     pub(crate) fatal: bool,
+    /// The engine has latched a terminal error, so its recorded Python
+    /// exception must survive this row and re-raise on later calls.
+    pub(crate) terminal: bool,
+    /// This control failure was scoped after an earlier terminal failure.
+    /// Its own owned exception travels with the row while the earlier one
+    /// remains latched on the dwelling. `None` maps the engine error itself.
+    pub(crate) terminal_preexisting: bool,
+    pub(crate) recorded_exception: Option<PyErr>,
+}
+
+impl StepFailure {
+    /// An engine failure: the message is the error's own text, and the
+    /// GIL-holding batch assembly maps the error to the Python exception
+    /// the single-dwelling path raises. Never fatal by itself: the
+    /// engine error's permanence is the dwelling's own state.
+    pub(crate) fn engine(err: HaresError) -> Self {
+        Self {
+            kind: StepFailureKind::Engine(Box::new(err)),
+            fatal: false,
+            terminal: false,
+            terminal_preexisting: false,
+            recorded_exception: None,
+        }
+    }
+
+    /// A failure that is already only a message (a panic, a poisoned
+    /// acquire, a test injection).
+    pub(crate) fn message(msg: impl Into<String>, fatal: bool) -> Self {
+        Self {
+            kind: StepFailureKind::Message(msg.into()),
+            fatal,
+            terminal: false,
+            terminal_preexisting: false,
+            recorded_exception: None,
+        }
+    }
+
+    /// The `info["error_msg"]` text.
+    pub(crate) fn msg(&self) -> String {
+        match &self.kind {
+            StepFailureKind::Engine(err) => err.to_string(),
+            StepFailureKind::Message(msg) => msg.clone(),
+        }
+    }
+
+    /// The engine error behind the failure, when it has one.
+    pub(crate) fn error(&self) -> Option<&HaresError> {
+        match &self.kind {
+            StepFailureKind::Engine(err) => Some(err.as_ref()),
+            StepFailureKind::Message(_) => None,
+        }
+    }
 }
 
 /// The per-zone temperature keys a step dict carries, in the step's zone
@@ -1016,6 +1079,21 @@ pub struct PyDwelling {
     /// stores the callable's exception there and the run-error mapping
     /// chains it as `__cause__`. Cleared when the dwelling is rebuilt.
     callback_cause: crate::py_callback::CallbackCauseSlot,
+    /// The custom-equipment hooks' original exceptions: one slot the
+    /// dwelling owns and shares with every adapter it builds, so the
+    /// equipment-aware error mapper re-raises the exact Python exception
+    /// (type, args and full `__traceback__`) a hook raised. A terminal run
+    /// error retains it until `reset_with_seed` or a successful
+    /// `load_state`/`restore_state`; a nonterminal call runs against a
+    /// scoped slot that consumes only the error it recorded itself and
+    /// restores this one, so it never consumes or misattributes the latch.
+    pub(crate) equipment_errors: crate::py_bridge::PyErrorSlot,
+    /// The engine's contextual message from the most recent failed `step()`
+    /// call (cleared at the start of `step()`, on `reset_with_seed`, and on a
+    /// successful `load_state`). Read by the pure-Python batch fallback so
+    /// failed-row `info["error_msg"]` matches the native batch paths even when
+    /// `step()` re-raises a custom equipment's original Python exception.
+    last_step_error_msg: Mutex<Option<String>>,
 }
 
 #[pymethods]
@@ -1138,6 +1216,8 @@ impl PyDwelling {
             step_scratch: hares_core::StepResult::default(),
             gas_tariff: None,
             callback_cause: Arc::new(std::sync::Mutex::new(None)),
+            equipment_errors: Arc::new(std::sync::Mutex::new(None)),
+            last_step_error_msg: Mutex::new(None),
         })
     }
 
@@ -1344,7 +1424,7 @@ impl PyDwelling {
     /// The run's live health totals: readable at any step, needing no
     /// report.
     pub fn health(&self) -> PyResult<PyRunHealth> {
-        if crate::py_callback::delivery_in_progress() {
+        if crate::py_bridge::reentry_in_progress() {
             return Err(reentry_refusal());
         }
         let dwelling = self.acquire()?;
@@ -1355,6 +1435,7 @@ impl PyDwelling {
 
     pub fn step(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let _guard = PanicHookGuard::new();
+        self.set_last_step_error_msg(None);
         #[cfg(debug_assertions)]
         #[cfg(feature = "profiling")]
         {
@@ -1364,9 +1445,10 @@ impl PyDwelling {
             );
         }
         if !self.initialized {
-            return Err(PyRuntimeError::new_err(
-                "PyDwelling.step() called before initialize(). Call dwelling.initialize() first.",
-            ));
+            let msg =
+                "PyDwelling.step() called before initialize(). Call dwelling.initialize() first.";
+            self.set_last_step_error_msg(Some(msg.to_string()));
+            return Err(PyRuntimeError::new_err(msg));
         }
         // The loop scratch is taken out for the step and returned after
         // it, so the GIL-free section touches no Python state. The step
@@ -1386,8 +1468,10 @@ impl PyDwelling {
         match stepped {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
+                let msg = e.to_string();
+                self.set_last_step_error_msg(Some(msg.clone()));
                 if self.poisoned.load(Ordering::Acquire) {
-                    return Err(FatalDwellingError::new_err(e.to_string()));
+                    return Err(FatalDwellingError::new_err(msg));
                 }
                 return Err(self.map_run_error(e));
             }
@@ -1395,10 +1479,12 @@ impl PyDwelling {
                 if self.dwelling.is_poisoned() {
                     self.mark_poisoned();
                 }
-                return Err(PyRuntimeError::new_err(format!(
+                let msg = format!(
                     "HARES internal panic: {}",
                     panic_hook::panic_payload_to_string(payload)
-                )));
+                );
+                self.set_last_step_error_msg(Some(msg.clone()));
+                return Err(PyRuntimeError::new_err(msg));
             }
         }
 
@@ -1427,9 +1513,16 @@ impl PyDwelling {
     ) -> PyResult<()> {
         let mut dwelling = self.acquire()?;
         let tier = priority.map(|p| p.into_priority_tier());
-        dwelling
-            .apply_control_validated(&name, signal.signal.clone(), tier)
-            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+        match self.scope_equipment_error(|| {
+            dwelling.apply_control_validated(&name, signal.signal.clone(), tier)
+        }) {
+            (Ok(()), _) => Ok(()),
+            (Err(_), Some(original)) => Err(original),
+            (Err(err), None) if matches!(err, HaresError::HostEquipment { .. }) => {
+                Err(to_py_err(err))
+            }
+            (Err(err), None) => Err(pyo3::exceptions::PyValueError::new_err(err.to_string())),
+        }
     }
 
     /// Adds a Python actor to the dwelling's decision-making loop.
@@ -1558,7 +1651,7 @@ impl PyDwelling {
     }
 
     pub fn telemetry(&self) -> PyResult<PyTelemetry> {
-        if crate::py_callback::delivery_in_progress() {
+        if crate::py_bridge::reentry_in_progress() {
             return Err(reentry_refusal());
         }
         let fatal = self.poisoned.load(Ordering::Acquire);
@@ -1607,6 +1700,18 @@ impl PyDwelling {
     #[getter]
     pub fn dwelling_fatal(&self) -> bool {
         self.poisoned.load(Ordering::Acquire)
+    }
+
+    /// Internal helper: the engine's contextual message from the most recent
+    /// failed `step()` call, read by `VecDwellingGymEnv`'s pure-Python batch
+    /// fallback so failed-row `info["error_msg"]` matches the native batch
+    /// paths.
+    #[getter]
+    pub fn _last_step_error_msg(&self) -> Option<String> {
+        self.last_step_error_msg
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     pub fn equipment_descriptors(&self) -> PyResult<Vec<PyEquipmentDescriptor>> {
@@ -1941,6 +2046,20 @@ impl PyDwelling {
         Ok(())
     }
 
+    /// Registers a Python `CustomEquipment` instance directly. The entrance
+    /// assigns its final identity, hands it the resolved electrical service
+    /// and runs its `init` before the roster commit, so its `init` observes
+    /// its final identity. Rejected once recording has started.
+    pub fn add_custom_equipment(&mut self, equipment: &Bound<'_, PyAny>) -> PyResult<()> {
+        let adapter = crate::py_custom_equipment::adapter_from_equipment(
+            equipment.py(),
+            equipment,
+            &self.equipment_errors,
+        )?;
+        let mut dwelling = self.acquire()?;
+        self.map_nonterminal(|| dwelling.add_uninitialized_equipment(adapter))
+    }
+
     pub fn remove_equipment(&mut self, name: &str) -> PyResult<()> {
         let mut dwelling = self.acquire()?;
         dwelling.remove_equipment(name).map_err(to_py_err)?;
@@ -1954,9 +2073,7 @@ impl PyDwelling {
     /// exposed for the Python step paths that dispatch themselves.
     pub fn check_control(&self, equipment: String, signal: &PyControlSignal) -> PyResult<()> {
         let dwelling = self.acquire()?;
-        dwelling
-            .check_control(&equipment, &signal.signal)
-            .map_err(to_py_err)
+        self.map_nonterminal(|| dwelling.check_control(&equipment, &signal.signal))
     }
 
     /// Replace equipment by name with a new equipment config object (Battery, PV, EV, or ProtocolBridge).
@@ -1976,6 +2093,19 @@ impl PyDwelling {
         name: String,
         equipment: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
+        if equipment.is_instance_of::<crate::py_custom_equipment::PyCustomEquipment>() {
+            let adapter = crate::py_custom_equipment::adapter_from_equipment(
+                equipment.py(),
+                equipment,
+                &self.equipment_errors,
+            )?;
+            let mut dwelling = self.acquire()?;
+            return self.map_nonterminal(|| {
+                dwelling
+                    .replace_uninitialized_equipment(&name, adapter)
+                    .map(|_| ())
+            });
+        }
         let mut dwelling = self.acquire()?;
         let prepared = self.prepare_equipment(equipment, &dwelling)?;
         dwelling
@@ -2116,18 +2246,19 @@ impl PyDwelling {
         })
     }
 
+    /// The pre-flight check the batch step runs before queueing a signal:
+    /// the named equipment exists and accepts `signal` in its current state.
+    /// A custom equipment's own `validate_control` runs here, so a Python
+    /// exception it raises surfaces with its exact traceback.
     pub fn validate_control(&self, name: &str, signal: &PyControlSignal) -> PyResult<bool> {
         let dwelling = self.acquire()?;
-        let required_cap = signal.signal.required_capability();
-        if let Some(eq) = dwelling
-            .equipment()
-            .iter()
-            .find(|e| e.descriptor().name == name)
-        {
-            let caps = eq.descriptor().control_capabilities;
-            Ok(caps.contains(required_cap))
-        } else {
-            Ok(false)
+        match self.scope_equipment_error(|| dwelling.check_control(name, &signal.signal)) {
+            (Ok(()), _) => Ok(true),
+            (Err(_), Some(original)) => Err(original),
+            (Err(err), None) if matches!(err, HaresError::HostEquipment { .. }) => {
+                Err(to_py_err(err))
+            }
+            (Err(_), None) => Ok(false),
         }
     }
 
@@ -2244,11 +2375,22 @@ impl PyDwelling {
         let mut config = self.config.clone();
         config.settings.sim_config.master_seed = seed;
 
-        let dwelling = construct_detached(py, {
-            let blueprint = Arc::clone(&self.blueprint);
-            move || blueprint.build_with_seed(seed).map_err(to_py_err)
-        })
-        .map_err(|_| PyRuntimeError::new_err("reset_with_seed panicked"))?;
+        // A reset is a new assembly, so its factory and hooks need an empty
+        // error slot even when the old run ended on a Python exception. If
+        // the rebuild fails, the old dwelling and its latched exception stay
+        // intact after the rebuild's own exception is returned.
+        let (built, recorded) = self.scope_equipment_error(|| {
+            construct_detached(py, {
+                let blueprint = Arc::clone(&self.blueprint);
+                move || blueprint.build_with_seed(seed)
+            })
+        });
+        let dwelling = match built {
+            Ok(dwelling) => dwelling,
+            Err(err) => {
+                return Err(recorded.unwrap_or_else(|| self.chain_callback_cause(err)));
+            }
+        };
         self.blueprint = Arc::clone(dwelling.blueprint());
         self.dwelling = Mutex::new(dwelling);
         self.poisoned.store(false, Ordering::SeqCst);
@@ -2264,6 +2406,8 @@ impl PyDwelling {
             .callback_cause
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        crate::py_bridge::clear_py_error(&self.equipment_errors);
+        self.set_last_step_error_msg(None);
 
         self.initialize()
     }
@@ -2275,15 +2419,13 @@ impl PyDwelling {
     /// rebuild stays `reset_with_seed`.
     pub fn reseed(&mut self, seed: u64) -> PyResult<()> {
         let mut dwelling = self.acquire()?;
-        dwelling.reseed(seed).map_err(to_py_err)
+        self.map_nonterminal(|| dwelling.reseed(seed))
     }
 
     pub fn save_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let dwelling = self.acquire()?;
-        let bytes = dwelling
-            .save_checkpoint()
-            .and_then(|cp| cp.to_json_bytes())
-            .map_err(to_py_err_display)?;
+        let bytes =
+            self.map_nonterminal(|| dwelling.save_checkpoint().and_then(|cp| cp.to_json_bytes()))?;
         Ok(PyBytes::new(py, &bytes))
     }
 
@@ -2324,6 +2466,23 @@ impl PyDwelling {
     /// rather than resume without them.
     pub fn __reduce__<'py>(slf: &Bound<'py, Self>, py: Python<'py>) -> PyResult<Py<PyAny>> {
         let this = slf.borrow();
+        // A custom equipment's Python model cannot be rebuilt from the
+        // pickled configuration, so a dwelling carrying one would unpickle
+        // without it and then fail the checkpoint's equipment match. Refuse
+        // the pickle eagerly, naming the constraint, rather than emitting a
+        // blob that cannot restore.
+        if this
+            .acquire()?
+            .equipment()
+            .iter()
+            .any(|eq| eq.is_host_equipment())
+        {
+            return Err(PyTypeError::new_err(
+                "a dwelling carrying custom equipment cannot be pickled: its Python \
+                 equipment models cannot be rebuilt from the pickled configuration; \
+                 rebuild the dwelling and re-register them instead",
+            ));
+        }
         let config = serde_json::to_string(&this.pickle_config()).map_err(|err| {
             PyValueError::new_err(format!(
                 "the dwelling's config does not serialize for its pickle: {err}"
@@ -2341,24 +2500,28 @@ impl PyDwelling {
     pub fn load_state(&self, state: &[u8]) -> PyResult<()> {
         let checkpoint = DwellingCheckpoint::deserialize_gated(state).map_err(to_py_err)?;
         let mut dwelling = self.acquire()?;
-        dwelling.load_checkpoint(checkpoint).map_err(to_py_err)
+        match self.scope_equipment_error(|| dwelling.load_checkpoint(checkpoint)) {
+            (Ok(()), _) => {
+                crate::py_bridge::clear_py_error(&self.equipment_errors);
+                self.set_last_step_error_msg(None);
+                Ok(())
+            }
+            (Err(_), Some(original)) => Err(original),
+            (Err(err), None) => Err(self.chain_callback_cause(err)),
+        }
     }
 
     pub fn save_checkpoint<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let dwelling = self.acquire()?;
-        let bytes = dwelling
-            .save_checkpoint()
-            .and_then(|cp| cp.to_json_bytes())
-            .map_err(to_py_err_display)?;
+        let bytes =
+            self.map_nonterminal(|| dwelling.save_checkpoint().and_then(|cp| cp.to_json_bytes()))?;
         Ok(PyBytes::new(py, &bytes))
     }
 
     pub fn restore_building_state(&self, state: &[u8]) -> PyResult<()> {
         let checkpoint = DwellingCheckpoint::deserialize_gated(state).map_err(to_py_err)?;
         let mut dwelling = self.acquire()?;
-        dwelling
-            .restore_building_state(&checkpoint)
-            .map_err(to_py_err)
+        self.map_nonterminal(|| dwelling.restore_building_state(&checkpoint))
     }
 
     fn __repr__(&self) -> String {
@@ -2870,6 +3033,7 @@ impl PyDwelling {
         dwelling: Dwelling,
         config: DwellingConfig,
         blueprint: Arc<DwellingBlueprint>,
+        equipment_errors: crate::py_bridge::PyErrorSlot,
     ) -> Self {
         Self {
             dwelling: Mutex::new(dwelling),
@@ -2884,6 +3048,8 @@ impl PyDwelling {
             step_scratch: hares_core::StepResult::default(),
             gas_tariff: None,
             callback_cause: Arc::new(std::sync::Mutex::new(None)),
+            equipment_errors,
+            last_step_error_msg: Mutex::new(None),
         }
     }
 
@@ -2905,7 +3071,7 @@ impl PyDwelling {
     /// Acquire the dwelling mutex after checking the poisoned flag.
     /// Returns `FatalDwellingError` if the dwelling is in a fatal error state.
     pub(crate) fn acquire(&self) -> PyResult<MutexGuard<'_, Dwelling>> {
-        if crate::py_callback::delivery_in_progress() {
+        if crate::py_bridge::reentry_in_progress() {
             return Err(reentry_refusal());
         }
         if self.poisoned.load(Ordering::Acquire) {
@@ -2927,27 +3093,29 @@ impl PyDwelling {
     /// fatal errors carry `fatal: true` as data, so callers distinguish permanent from
     /// transient failures without reading message content.
     pub(crate) fn acquire_string(&self) -> Result<MutexGuard<'_, Dwelling>, StepFailure> {
-        if crate::py_callback::delivery_in_progress() {
-            return Err(StepFailure {
-                msg: crate::py_callback::REENTRY_MESSAGE.to_string(),
-                fatal: false,
-            });
+        if crate::py_bridge::reentry_in_progress() {
+            return Err(StepFailure::message(
+                crate::py_bridge::REENTRY_MESSAGE,
+                false,
+            ));
         }
         if self.poisoned.load(Ordering::Acquire) {
-            return Err(StepFailure {
-                msg: format!(
+            return Err(StepFailure::message(
+                format!(
                     "{}dwelling is in a fatal error state (internal state corruption); create a new Dwelling instance",
                     FATAL_DWELLING_PREFIX
                 ),
-                fatal: true,
-            });
+                true,
+            ));
         }
         self.dwelling.lock().map_err(|e| {
-            let msg = format!(
-                "{}dwelling state is corrupted (internal panic: {}); create a new Dwelling instance",
-                FATAL_DWELLING_PREFIX, e
-            );
-            StepFailure { msg, fatal: true }
+            StepFailure::message(
+                format!(
+                    "{}dwelling state is corrupted (internal panic: {}); create a new Dwelling instance",
+                    FATAL_DWELLING_PREFIX, e
+                ),
+                true,
+            )
         })
     }
 
@@ -2961,7 +3129,7 @@ impl PyDwelling {
     /// GIL-free variant that preserves [`HaresError`] for proper Python exception mapping
     /// via [`to_py_err`].
     fn acquire_hares(&self) -> Result<MutexGuard<'_, Dwelling>, HaresError> {
-        if crate::py_callback::delivery_in_progress() {
+        if crate::py_bridge::reentry_in_progress() {
             return Err(reentry_hares_error());
         }
         if self.poisoned.load(Ordering::Acquire) {
@@ -2987,7 +3155,7 @@ impl PyDwelling {
     /// The deadband range of the named equipment's thermostat class, or
     /// `None` when it takes no band.
     pub(crate) fn band_range_of(&self, name: &str) -> Result<Option<(f64, f64)>, String> {
-        let dwelling = self.acquire_string().map_err(|failure| failure.msg)?;
+        let dwelling = self.acquire_string().map_err(|failure| failure.msg())?;
         dwelling.band_range_of(name).map_err(|err| match err {
             // Preserve the bare "equipment '<name>' not found" the public
             // `thermostat_band_range` has always raised.
@@ -3214,7 +3382,7 @@ impl PyTimestepsIter {
 fn reentry_hares_error() -> HaresError {
     HaresError::Callback {
         report: hares_output::callback::TIMESTEP_REPORT.to_string(),
-        message: crate::py_callback::REENTRY_MESSAGE.to_string(),
+        message: crate::py_bridge::REENTRY_MESSAGE.to_string(),
     }
 }
 
@@ -3514,6 +3682,73 @@ fn resolved_model_to_py(py: Python<'_>, model: &hares_core::ResolvedModel) -> Py
 }
 
 impl PyDwelling {
+    fn set_last_step_error_msg(&self, msg: Option<String>) {
+        *self
+            .last_step_error_msg
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = msg;
+    }
+
+    /// Maps a run's error to a Python exception, re-raising the exact
+    /// Python exception a custom-equipment hook raised when one did: the
+    /// adapter recorded the original `PyErr` (type, args and full
+    /// `__traceback__`) in the shared slot, and a terminal run error peeks
+    /// it without consuming so the engine's latch re-raises the same
+    /// original on every later call (`finish()` after the failing step).
+    /// With no equipment error the error maps through the callback-cause
+    /// chain.
+    fn map_run_error(&self, err: HaresError) -> PyErr {
+        let original =
+            Python::attach(|py| crate::py_bridge::peek_py_error(py, &self.equipment_errors));
+        if let Some(original) = original {
+            return original;
+        }
+        self.chain_callback_cause(err)
+    }
+
+    /// Runs a nonterminal equipment-invoking operation against a scoped
+    /// error slot and returns the operation's result beside the Python
+    /// exception it recorded (if any). A terminal exception latched by an
+    /// earlier run is held aside for the duration, so the operation records
+    /// into an empty slot and can consume only the error it raised itself.
+    /// The slot is drained and the latched exception restored before
+    /// returning whether the operation succeeded or failed, so a routine
+    /// nonterminal call never consumes, misattributes, or leaks a stale
+    /// exception and the engine's latch keeps re-raising the original.
+    pub(crate) fn scope_equipment_error<T>(
+        &self,
+        op: impl FnOnce() -> Result<T, HaresError>,
+    ) -> (Result<T, HaresError>, Option<PyErr>) {
+        let previous = crate::py_bridge::take_py_error(&self.equipment_errors);
+        let result = op();
+        // Drain whatever the operation recorded, whatever it returned: a
+        // hook that failed inside a non-`Result` engine seam records here
+        // even when the operation itself reports success, and a leftover
+        // exception would be misattributed to the next terminal failure.
+        let recorded = crate::py_bridge::take_py_error(&self.equipment_errors);
+        if let Some(previous) = previous {
+            crate::py_bridge::record_py_error(&self.equipment_errors, previous);
+        }
+        (result, recorded)
+    }
+
+    /// Maps a nonterminal equipment-invoking operation's failure through its
+    /// scoped slot: the operation's own recorded Python exception, or the
+    /// callback-cause chain when it recorded none.
+    fn map_nonterminal<T>(&self, op: impl FnOnce() -> Result<T, HaresError>) -> PyResult<T> {
+        match self.scope_equipment_error(op) {
+            (Ok(value), recorded) => {
+                debug_assert!(
+                    recorded.is_none(),
+                    "a nonterminal operation recorded a Python exception but returned success"
+                );
+                Ok(value)
+            }
+            (Err(_), Some(original)) => Err(original),
+            (Err(err), None) => Err(self.chain_callback_cause(err)),
+        }
+    }
+
     /// Maps a run's error to a Python exception, chaining the attached
     /// callback's stored exception as `__cause__` on a typed callback
     /// error: the adapter stored the callable's `PyErr` when it failed
@@ -3522,7 +3757,7 @@ impl PyDwelling {
     /// engine's latch re-raises the ended run's error on every later
     /// call (a `finish()` after the failing step or close), and each
     /// re-raise chains the same original exception.
-    fn map_run_error(&self, err: HaresError) -> PyErr {
+    fn chain_callback_cause(&self, err: HaresError) -> PyErr {
         let py_err = to_py_err(err);
         Python::attach(|py| {
             let cause = self
@@ -3574,9 +3809,9 @@ pub(crate) fn to_py_err_msg(err: HaresError, msg: String) -> PyErr {
         // re-applied by re-running the script.
         | HaresError::NotReplayable { .. }
         | HaresError::ReplayDriverScript { .. } => HaresConfigError::new_err(msg),
-        HaresError::Equipment(_) | HaresError::InvalidEquipmentParameter { .. } => {
-            HaresEquipmentError::new_err(msg)
-        }
+        HaresError::Equipment(_)
+        | HaresError::InvalidEquipmentParameter { .. }
+        | HaresError::HostEquipment { .. } => HaresEquipmentError::new_err(msg),
         // The policy violation carries the variant's fields as attributes,
         // so a consumer that gates on health reads the event, the step,
         // the source, the count and the limit off the exception it caught.
@@ -3599,8 +3834,8 @@ pub(crate) fn to_py_err_msg(err: HaresError, msg: String) -> PyErr {
             py_err
         }
         // Physics variant is DEPRECATED: zero production constructors remain in
-        // the codebase (T-0144). Kept for serialization compatibility and future
-        // hares-physics crate retrofitting (T-0145).
+        // the codebase. Kept for serialization compatibility and future
+        // hares-physics crate retrofitting.
         HaresError::Callback { .. } => HaresCallbackError::new_err(msg),
         HaresError::Physics(_)
         | HaresError::Control(_)
@@ -3647,7 +3882,12 @@ pub(crate) fn _dwelling_from_state(
         }
     })
     .map_err(|_| PyRuntimeError::new_err("the pickled dwelling's rebuild panicked"))?;
-    let mut out = PyDwelling::from_blueprint_build(dwelling, config, blueprint);
+    let mut out = PyDwelling::from_blueprint_build(
+        dwelling,
+        config,
+        blueprint,
+        Arc::new(std::sync::Mutex::new(None)),
+    );
     let rebuilt_count = out.acquire()?.actor_count();
     if rebuilt_count != actor_count {
         return Err(PyValueError::new_err(format!(
@@ -3940,6 +4180,27 @@ mod tests {
 
             let simulation = super::to_py_err(rejected(HaresError::Control("taken".to_string())));
             assert!(simulation.is_instance_of::<super::HaresSimulationError>(py));
+        });
+    }
+
+    /// A host equipment failure keeps its equipment-specific Python
+    /// exception class and the equipment, operation, and original message.
+    #[test]
+    fn host_equipment_error_maps_to_python_error() {
+        let _test_count_exclusive = crate::py_dwelling::TEST_COUNT_EXCLUSIVITY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Python::attach(|py| {
+            let py_err = super::to_py_err(hares_types::HaresError::HostEquipment {
+                equipment: "MyHeater".to_string(),
+                operation: "step".to_string(),
+                message: "the pump is dry".to_string(),
+            });
+            assert!(py_err.is_instance_of::<super::HaresEquipmentError>(py));
+            let message = py_err.to_string();
+            assert!(message.contains("MyHeater"), "got: {message}");
+            assert!(message.contains("step"), "got: {message}");
+            assert!(message.contains("the pump is dry"), "got: {message}");
         });
     }
 
@@ -4522,15 +4783,14 @@ mod tests {
 
         fn acquire(&self) -> Result<MutexGuard<'_, i32>, StepFailure> {
             if self.poisoned.load(Ordering::Acquire) {
-                return Err(StepFailure {
-                    msg: format!("{}fatal: state corruption", FATAL_DWELLING_PREFIX),
-                    fatal: true,
-                });
+                return Err(StepFailure::message(
+                    format!("{}fatal: state corruption", FATAL_DWELLING_PREFIX),
+                    true,
+                ));
             }
-            self.lock.lock().map_err(|_| StepFailure {
-                msg: "acquire failed: poison".to_string(),
-                fatal: true,
-            })
+            self.lock
+                .lock()
+                .map_err(|_| StepFailure::message("acquire failed: poison", true))
         }
 
         fn mark_poisoned(&self) {
@@ -4572,9 +4832,9 @@ mod tests {
             "the poisoned flag's failure is fatal, carried as data"
         );
         assert!(
-            failure.msg.contains("fatal: state corruption"),
+            failure.msg().contains("fatal: state corruption"),
             "the message states the corruption: {}",
-            failure.msg
+            failure.msg()
         );
     }
 
@@ -4648,7 +4908,7 @@ mod tests {
              the message"
         );
         assert!(
-            err.msg.starts_with(FATAL_DWELLING_PREFIX),
+            err.msg().starts_with(FATAL_DWELLING_PREFIX),
             "the sentinel text stays in the fatal message for its readers"
         );
     }

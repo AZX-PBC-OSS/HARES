@@ -765,6 +765,7 @@ impl StepPipeline {
         for &idx in &d.roster.equipment_execution_order {
             if d.equipment[idx].descriptor().stage == ExecutionStage::Thermal {
                 d.equipment[idx].prepare_control(&d.latest_env);
+                super::check_pending_host_error(d.equipment[idx].as_mut(), &mut d.terminal_error)?;
             }
         }
 
@@ -1162,6 +1163,7 @@ impl StepPipeline {
         for &idx in &d.roster.equipment_execution_order {
             if d.equipment[idx].descriptor().stage == ExecutionStage::Thermal {
                 let mode = d.equipment[idx].update_control(&d.latest_env);
+                super::check_pending_host_error(d.equipment[idx].as_mut(), &mut d.terminal_error)?;
                 if d.roster.is_indoor_hvac.get(idx).copied().unwrap_or(false)
                     && let Some(snap) = d.hvac_interlock_snapshot.iter_mut().find(|s| s.idx == idx)
                 {
@@ -1404,6 +1406,7 @@ impl StepPipeline {
 
         if call_update_control {
             let _ = d.equipment[idx].update_control(&d.latest_env);
+            super::check_pending_host_error(d.equipment[idx].as_mut(), &mut d.terminal_error)?;
         }
         if d.step_validation_enabled {
             d.rollback_ports.copy_into(&d.ports);
@@ -1430,17 +1433,30 @@ impl StepPipeline {
             {
                 return Err(err);
             }
+            if matches!(err, HaresError::HostEquipment { .. }) {
+                // A host equipment's failure is fail-closed: roll back the
+                // partial port writes, latch the run's end, and return
+                // immediately, bypassing the built-in step-failure budget.
+                d.record_host_equipment_failure(idx, &err, pre_state_energy_j);
+                return Err(err);
+            }
             d.record_equipment_step_failure(idx, err, pre_state_energy_j)?;
         } else {
             if d.step_validation_enabled {
-                d.validate_equipment_contract(idx)?;
-                validate_port_core_electrical_consistency(
+                if let Err(err) = d.validate_equipment_contract(idx) {
+                    return Err(d.classify_step_validation_error(idx, err, pre_state_energy_j));
+                }
+                if let Err(err) = validate_port_core_electrical_consistency(
                     d.equipment[idx].descriptor(),
                     d.equipment[idx].core_output(),
                     pre_electrical,
                     &d.ports.electrical_totals(),
-                )?;
-                d.verify_equipment_thermal_consistency(idx)?;
+                ) {
+                    return Err(d.classify_step_validation_error(idx, err, pre_state_energy_j));
+                }
+                if let Err(err) = d.verify_equipment_thermal_consistency(idx) {
+                    return Err(d.classify_step_validation_error(idx, err, pre_state_energy_j));
+                }
             }
             d.record_equipment_step_success(idx);
             let stage = d.equipment[idx].descriptor().stage;

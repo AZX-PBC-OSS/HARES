@@ -397,8 +397,8 @@ impl RecordingLayer {
             if let Some(col) = &mut cols.defrost_state {
                 writer.write_opt(col.column, col.get(eq.telemetry())); // allowed: defrost cycle state remains telemetry-only until CoreOutput gains a defrost_state field.
             }
-            for col in &mut cols.v8_state_columns {
-                writer.write_opt(col.column, col.get(eq.telemetry())); // allowed: v8 telemetry pass-through binds pre-resolved tk:: constants in TelemetryColumn.key.
+            for col in &mut cols.state_telemetry_columns {
+                writer.write_opt(col.column, col.get(eq.telemetry())); // allowed: telemetry pass-through binds pre-resolved keys in TelemetryColumn.key.
             }
             if inputs.step_failed[eq_idx] {
                 // The step failed and was rolled back: the equipment
@@ -547,8 +547,8 @@ impl RecordingLayer {
                     col.get(eq.telemetry()).unwrap_or(0.0), // allowed: duct loss remains telemetry-only until CoreOutput gains a duct loss field.
                 );
             }
-            for col in &mut cols.v8_flow_columns {
-                writer.write_opt(col.column, col.get(eq.telemetry())); // allowed: v8 telemetry pass-through binds pre-resolved tk:: constants in TelemetryColumn.key.
+            for col in &mut cols.flow_telemetry_columns {
+                writer.write_opt(col.column, col.get(eq.telemetry())); // allowed: telemetry pass-through binds pre-resolved keys in TelemetryColumn.key.
             }
         }
 

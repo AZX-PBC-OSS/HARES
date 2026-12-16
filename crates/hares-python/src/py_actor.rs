@@ -31,15 +31,13 @@
 //!         return []
 //! ```
 
-use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 
 use hares_control::{DispatchRequest, DispatchTarget, PriorityTier};
 use hares_types::{
-    AcrossHomes, Aggregation, ControlSignal, DutyCycleComponent, EnumLabels, EnvironmentState,
-    EvConnectionState, HaresError, OperatingMode, ProtocolId, Sampling, Telemetry, TelemetryField,
-    Unit, VariableKind,
+    ControlSignal, DutyCycleComponent, EnvironmentState, EvConnectionState, HaresError,
+    OperatingMode, ProtocolId, Telemetry, TelemetryField,
 };
 
 use crate::py_enums::{
@@ -147,67 +145,16 @@ impl PyActor {
 /// One declared output variable of a Python actor: the typed declaration
 /// (`name`, unit, kind, aggregation, sampling, nullability, labels,
 /// description) the output catalogue and the wrapper's sealed telemetry are
-/// built from.
+/// built from. Validated through the shared declaration parser used by
+/// `TelemetryField`.
 #[pyclass(name = "OutputVariable")]
 pub struct PyOutputVariable {
-    #[pyo3(get)]
-    name: String,
-    #[pyo3(get)]
-    unit: String,
-    #[pyo3(get)]
-    kind: String,
-    #[pyo3(get)]
-    aggregation: Option<String>,
-    #[pyo3(get)]
-    across_homes: Option<String>,
-    #[pyo3(get)]
-    sampling: String,
-    #[pyo3(get)]
-    nullable: bool,
-    #[pyo3(get)]
-    labels: Option<Vec<String>>,
-    #[pyo3(get)]
-    description: String,
-    parsed_unit: Unit,
-    parsed_kind: VariableKind,
-    parsed_aggregation: Aggregation,
-    parsed_sampling: Sampling,
+    field: TelemetryField,
+    /// The aggregation the caller declared, `None` when it declared none and
+    /// the kind's default rule applies. Kept beside the validated field
+    /// because the field stores only the effective rule.
+    declared_aggregation: Option<String>,
 }
-
-/// The over-time aggregation each non-quantity kind takes (the aggregation
-/// rule the decision log gives the kind); a quantity declares its own rule.
-fn kind_default_aggregation(kind: &str) -> Option<Aggregation> {
-    match kind {
-        "energy" => Some(Aggregation::Sum),
-        "enum" => Some(Aggregation::Mode),
-        "state" | "power" | "temperature" | "ratio" => Some(Aggregation::Mean),
-        _ => None,
-    }
-}
-
-/// The aggregations each kind allows: one per non-quantity kind, and the
-/// quantity's three rules (`"sum"`, `"mean"`, `"last"`).
-fn kind_allowed_aggregations(kind: &str) -> &'static [&'static str] {
-    match kind {
-        "energy" => &["sum"],
-        "enum" => &["mode"],
-        "state" | "power" | "temperature" | "ratio" => &["mean"],
-        "quantity" => &["sum", "mean", "last"],
-        _ => &[],
-    }
-}
-
-fn parse_aggregation(spec: &str) -> Option<Aggregation> {
-    match spec {
-        "sum" => Some(Aggregation::Sum),
-        "mean" => Some(Aggregation::Mean),
-        "mode" => Some(Aggregation::Mode),
-        "last" => Some(Aggregation::Last),
-        _ => None,
-    }
-}
-
-const KIND_CHOICES: &str = "'energy', 'power', 'temperature', 'ratio', 'state', 'enum', 'quantity'";
 
 #[pymethods]
 impl PyOutputVariable {
@@ -235,179 +182,77 @@ impl PyOutputVariable {
         labels: Option<Vec<String>>,
         description: Option<String>,
     ) -> PyResult<Self> {
-        let sampling = sampling.unwrap_or_else(|| "interval_mean".to_string());
-        let description = description.unwrap_or_default();
-        let parsed_unit = Unit::from_symbol(&unit).ok_or_else(|| {
-            let symbols: Vec<&str> = Unit::ALL.iter().map(|u| u.symbol()).collect();
-            PyValueError::new_err(format!(
-                "output variable '{name}': unknown unit symbol '{unit}'; the unit must be a \
-                 Unit symbol, one of: {}",
-                symbols.join(", ")
-            ))
-        })?;
-        if !matches!(
-            kind.as_str(),
-            "energy" | "power" | "temperature" | "ratio" | "state" | "enum" | "quantity"
-        ) {
-            return Err(PyValueError::new_err(format!(
-                "output variable '{name}': unknown kind '{kind}'; the kind is one of \
-                 {KIND_CHOICES}"
-            )));
-        }
-        if kind == "power" && !parsed_unit.is_power() {
-            return Err(PyValueError::new_err(format!(
-                "output variable '{name}': kind 'power' needs a power unit, not '{unit}'"
-            )));
-        }
-        if kind == "energy" && !parsed_unit.is_energy() {
-            return Err(PyValueError::new_err(format!(
-                "output variable '{name}': kind 'energy' needs an energy unit, not '{unit}'"
-            )));
-        }
-        if parsed_unit.is_power() && kind != "power" {
-            return Err(PyValueError::new_err(format!(
-                "output variable '{name}': power unit '{unit}' must be declared with kind \
-                 'power', not '{kind}'"
-            )));
-        }
-        if parsed_unit.is_energy() && !matches!(kind.as_str(), "energy" | "quantity") {
-            return Err(PyValueError::new_err(format!(
-                "output variable '{name}': energy unit '{unit}' must be declared with kind \
-                 'energy' or 'quantity', not '{kind}'"
-            )));
-        }
-        let parsed_aggregation = match aggregation.as_deref() {
-            None => match kind_default_aggregation(&kind) {
-                Some(default) => default,
-                None => {
-                    return Err(PyValueError::new_err(format!(
-                        "output variable '{name}': a quantity declares its aggregation, one of \
-                         'sum', 'mean', 'last', the rule the variable holds"
-                    )));
-                }
-            },
-            Some(spec) => {
-                let parsed = parse_aggregation(spec).ok_or_else(|| {
-                    PyValueError::new_err(format!(
-                        "output variable '{name}': unknown aggregation '{spec}'; the aggregation \
-                         is one of 'sum', 'mean', 'mode', 'last'"
-                    ))
-                })?;
-                let allowed = kind_allowed_aggregations(&kind);
-                if !allowed.contains(&spec) {
-                    return Err(PyValueError::new_err(format!(
-                        "output variable '{name}': aggregation '{spec}' is not allowed for kind \
-                         '{kind}'; the kind allows {}",
-                        allowed.join(", ")
-                    )));
-                }
-                parsed
-            }
-        };
-        let parsed_across_homes = match across_homes.as_deref() {
-            None if kind == "quantity" => {
-                return Err(PyValueError::new_err(format!(
-                    "output variable '{name}': a quantity declares across_homes, one of 'sum', \
-                     'mean', the rule across homes"
-                )));
-            }
-            None => None,
-            Some(spec) => {
-                if kind != "quantity" {
-                    return Err(PyValueError::new_err(format!(
-                        "output variable '{name}': across_homes is declared only for kind \
-                         'quantity', not '{kind}'"
-                    )));
-                }
-                match spec {
-                    "sum" => Some(AcrossHomes::Sum),
-                    "mean" => Some(AcrossHomes::Mean),
-                    other => {
-                        return Err(PyValueError::new_err(format!(
-                            "output variable '{name}': unknown across_homes '{other}'; \
-                             across_homes is 'sum' or 'mean'"
-                        )));
-                    }
-                }
-            }
-        };
-        let parsed_labels = match (&labels, kind.as_str()) {
-            (None, "enum") => {
-                return Err(PyValueError::new_err(format!(
-                    "output variable '{name}': an enum declares labels, the list of strings its \
-                     codes decode to"
-                )));
-            }
-            (Some(list), "enum") if list.is_empty() => {
-                return Err(PyValueError::new_err(format!(
-                    "output variable '{name}': an enum's labels list is empty; a label-less \
-                     enum decodes to nothing"
-                )));
-            }
-            (None, _) => None,
-            (Some(_), "enum") => labels.clone(),
-            (Some(_), other) => {
-                return Err(PyValueError::new_err(format!(
-                    "output variable '{name}': labels are declared only for kind 'enum', not \
-                     '{other}'"
-                )));
-            }
-        };
-        let parsed_sampling = match sampling.as_str() {
-            "interval_mean" => Sampling::IntervalMean,
-            "instant_at_start" => Sampling::InstantAtStart,
-            "instant_at_end" => Sampling::InstantAtEnd,
-            "interval_total" => Sampling::IntervalTotal,
-            other => {
-                return Err(PyValueError::new_err(format!(
-                    "output variable '{name}': unknown sampling '{other}'; the sampling is one \
-                     of 'interval_mean', 'instant_at_start', 'instant_at_end', 'interval_total'"
-                )));
-            }
-        };
-        let parsed_kind = match kind.as_str() {
-            "energy" => VariableKind::Energy,
-            "power" => VariableKind::Power,
-            "temperature" => VariableKind::Temperature,
-            "ratio" => VariableKind::Ratio,
-            "state" => VariableKind::State,
-            "enum" => {
-                let declared = parsed_labels.clone().expect("an enum declares labels");
-                let labels: Arc<[Arc<str>]> = declared
-                    .into_iter()
-                    .map(Arc::<str>::from)
-                    .collect::<Vec<_>>()
-                    .into();
-                VariableKind::Enum {
-                    labels: EnumLabels::Runtime(labels),
-                }
-            }
-            "quantity" => VariableKind::Quantity {
-                across_homes: parsed_across_homes.expect("a quantity declares across_homes"),
-            },
-            _ => unreachable!("the kind was validated above"),
-        };
-        Ok(Self {
+        let field = crate::py_output_decl::parse(
+            "output variable",
             name,
             unit,
             kind,
-            aggregation,
+            aggregation.clone(),
             across_homes,
             sampling,
             nullable,
             labels,
             description,
-            parsed_unit,
-            parsed_kind,
-            parsed_aggregation,
-            parsed_sampling,
+        )?;
+        Ok(Self {
+            field,
+            declared_aggregation: aggregation,
         })
+    }
+
+    #[getter]
+    fn name(&self) -> &str {
+        &self.field.name
+    }
+
+    #[getter]
+    fn unit(&self) -> String {
+        self.field.unit.symbol().to_string()
+    }
+
+    #[getter]
+    fn kind(&self) -> &'static str {
+        self.field.kind.tag()
+    }
+
+    /// The over-time aggregation the caller declared, `None` when it
+    /// declared none and the kind's default rule applies.
+    #[getter]
+    fn aggregation(&self) -> Option<&str> {
+        self.declared_aggregation.as_deref()
+    }
+
+    #[getter]
+    fn across_homes(&self) -> Option<&'static str> {
+        crate::py_output_decl::across_homes_tag(&self.field)
+    }
+
+    #[getter]
+    fn sampling(&self) -> &'static str {
+        crate::py_output_decl::sampling_tag(&self.field)
+    }
+
+    #[getter]
+    fn nullable(&self) -> bool {
+        self.field.nullable
+    }
+
+    #[getter]
+    fn labels(&self) -> Option<Vec<String>> {
+        crate::py_output_decl::enum_labels(&self.field)
+    }
+
+    #[getter]
+    fn description(&self) -> &str {
+        &self.field.description
     }
 
     fn __repr__(&self) -> String {
         format!(
             "OutputVariable({}, {}, {})",
-            self.name, self.unit, self.kind
+            self.field.name,
+            self.field.unit.symbol(),
+            self.field.kind.tag()
         )
     }
 }
@@ -416,15 +261,7 @@ impl PyOutputVariable {
     /// The typed declaration the wrapper's sealed telemetry and the output
     /// catalogue are built from. Every field was validated at construction.
     pub(crate) fn to_field(&self) -> TelemetryField {
-        TelemetryField {
-            name: Cow::Owned(self.name.clone()),
-            unit: self.parsed_unit,
-            kind: self.parsed_kind.clone(),
-            aggregation: self.parsed_aggregation,
-            sampling: self.parsed_sampling,
-            nullable: self.nullable,
-            description: Cow::Owned(self.description.clone()),
-        }
+        self.field.clone()
     }
 }
 
@@ -807,6 +644,13 @@ pub enum PySignal {
     MaxCapacityFraction {
         fraction: f64,
     },
+    ChargePowerLimit {
+        max_charge_w: Option<f64>,
+    },
+    NonHvacZoneInput {
+        zone: u16,
+        watts: f64,
+    },
 }
 
 /// Strongly typed DR levels.
@@ -993,8 +837,159 @@ impl PySignal {
             PySignal::MaxCapacityFraction { fraction } => {
                 ControlSignal::MaxCapacityFraction { fraction }
             }
+            PySignal::ChargePowerLimit { max_charge_w } => {
+                ControlSignal::ChargePowerLimit { max_charge_w }
+            }
+            PySignal::NonHvacZoneInput { zone, watts } => ControlSignal::NonHvacZoneInput {
+                zone: hares_types::ZoneId(zone),
+                watts,
+            },
         };
         Ok(result)
+    }
+}
+
+/// The inspectable mirror of a dispatched [`ControlSignal`]: the engine hands
+/// a custom-equipment hook the typed signal it received, as the same
+/// pattern-matchable `hares.Signal` Python actors construct.
+impl From<&ControlSignal> for PySignal {
+    fn from(signal: &ControlSignal) -> Self {
+        match signal {
+            ControlSignal::ThermalSetpoint {
+                heating_setpoint_c,
+                cooling_setpoint_c,
+                deadband_c,
+            } => PySignal::ThermalSetpoint {
+                heating_c: *heating_setpoint_c,
+                cooling_c: *cooling_setpoint_c,
+                deadband_c: *deadband_c,
+            },
+            ControlSignal::HumiditySetpoint {
+                target_rh,
+                min_rh,
+                max_rh,
+            } => PySignal::HumiditySetpoint {
+                target_rh: *target_rh,
+                min_rh: *min_rh,
+                max_rh: *max_rh,
+            },
+            ControlSignal::PowerSetpoint {
+                active_power_w,
+                reactive_power_var,
+                min_soc,
+                max_soc,
+            } => PySignal::PowerSetpoint {
+                active_power_w: *active_power_w,
+                reactive_power_var: *reactive_power_var,
+                min_soc: *min_soc,
+                max_soc: *max_soc,
+            },
+            ControlSignal::PowerLimit {
+                max_power_w,
+                ramp_rate_w_per_s,
+            } => PySignal::PowerLimit {
+                max_power_w: *max_power_w,
+                ramp_rate_w_per_s: *ramp_rate_w_per_s,
+            },
+            ControlSignal::ChargePowerLimit { max_charge_w } => PySignal::ChargePowerLimit {
+                max_charge_w: *max_charge_w,
+            },
+            ControlSignal::SOCTarget {
+                target_soc,
+                min_soc,
+                max_soc,
+            } => PySignal::SOCTarget {
+                target_soc: *target_soc,
+                min_soc: *min_soc,
+                max_soc: *max_soc,
+            },
+            ControlSignal::ModeOverride { mode } => PySignal::ModeOverride {
+                mode: PyMode::from(*mode),
+            },
+            ControlSignal::ModeOverrideRelease => PySignal::ModeOverrideRelease(),
+            ControlSignal::DutyCycle {
+                on_fraction,
+                period_s,
+                component,
+            } => PySignal::DutyCycle {
+                on_fraction: *on_fraction,
+                period_s: *period_s,
+                component: component.map(PyDutyCycleComponent::from),
+            },
+            ControlSignal::LoadFraction { fraction } => PySignal::LoadFraction {
+                fraction: *fraction,
+            },
+            ControlSignal::GridConnect { connected } => PySignal::GridConnect {
+                connected: *connected,
+            },
+            ControlSignal::SelfConsumption {
+                enabled,
+                solar_only_charging,
+            } => PySignal::SelfConsumption {
+                enabled: *enabled,
+                solar_only_charging: *solar_only_charging,
+            },
+            ControlSignal::DemandResponse { level, duration_s } => PySignal::DemandResponse {
+                level: PyDRLevel::from(*level),
+                duration_s: *duration_s,
+            },
+            ControlSignal::ProtocolNative { protocol, payload } => PySignal::ProtocolNative {
+                protocol_id: protocol.0,
+                payload: payload.clone(),
+            },
+            ControlSignal::CurtailmentPercent { percent } => {
+                PySignal::CurtailmentPercent { percent: *percent }
+            }
+            ControlSignal::ReactiveSetpoint { var } => PySignal::ReactiveSetpoint { var: *var },
+            ControlSignal::PowerFactorSetpoint { power_factor } => PySignal::PowerFactorSetpoint {
+                power_factor: *power_factor,
+            },
+            ControlSignal::InverterPriorityMode { priority } => PySignal::InverterPriorityMode {
+                priority: PyInverterPriority::from(*priority),
+            },
+            ControlSignal::IdealCapacity {
+                capacity_w,
+                degraded,
+            } => PySignal::IdealCapacity {
+                capacity_w: *capacity_w,
+                degraded: *degraded,
+            },
+            ControlSignal::ThermalSetpointDelta {
+                heating_delta_c,
+                cooling_delta_c,
+            } => PySignal::ThermalSetpointDelta {
+                heating_delta_c: *heating_delta_c,
+                cooling_delta_c: *cooling_delta_c,
+            },
+            ControlSignal::IdealCapacityModeOverride { mode } => {
+                PySignal::IdealCapacityModeOverride {
+                    mode: PyIdealCapacityMode::from(*mode),
+                }
+            }
+            ControlSignal::EvPlugIn { state } => PySignal::EvPlugIn {
+                state: PyEvConnectionState::from(*state),
+            },
+            ControlSignal::EvDrive { energy_j } => PySignal::EvDrive {
+                energy_j: *energy_j,
+            },
+            ControlSignal::EvAwayCharge { power_w } => PySignal::EvAwayCharge { power_w: *power_w },
+            ControlSignal::EvSetReadyBy {
+                departure_hour,
+                target_soc,
+            } => PySignal::EvSetReadyBy {
+                departure_hour: *departure_hour,
+                target_soc: *target_soc,
+            },
+            ControlSignal::EvClearReadyBy => PySignal::EvClearReadyBy(),
+            ControlSignal::EventDelay { delay_s } => PySignal::EventDelay { delay_s: *delay_s },
+            ControlSignal::MaxCapacityFraction { fraction } => PySignal::MaxCapacityFraction {
+                fraction: *fraction,
+            },
+            ControlSignal::NonHvacZoneInput { zone, watts } => PySignal::NonHvacZoneInput {
+                zone: zone.0,
+                watts: *watts,
+            },
+        }
     }
 }
 
@@ -1006,6 +1001,18 @@ impl PyDRLevel {
             PyDRLevel::High => hares_types::DRLevel::High,
             PyDRLevel::Critical => hares_types::DRLevel::Critical,
             PyDRLevel::GridEmergency => hares_types::DRLevel::GridEmergency,
+        }
+    }
+}
+
+impl From<hares_types::DRLevel> for PyDRLevel {
+    fn from(level: hares_types::DRLevel) -> Self {
+        match level {
+            hares_types::DRLevel::Normal => PyDRLevel::Normal,
+            hares_types::DRLevel::Moderate => PyDRLevel::Moderate,
+            hares_types::DRLevel::High => PyDRLevel::High,
+            hares_types::DRLevel::Critical => PyDRLevel::Critical,
+            hares_types::DRLevel::GridEmergency => PyDRLevel::GridEmergency,
         }
     }
 }
@@ -1026,6 +1033,26 @@ impl PyMode {
             PyMode::HeatPumpWH => OperatingMode::HeatPumpWH,
             PyMode::BackupElement => OperatingMode::BackupElement,
             PyMode::On => OperatingMode::On,
+        }
+    }
+}
+
+impl From<OperatingMode> for PyMode {
+    fn from(mode: OperatingMode) -> Self {
+        match mode {
+            OperatingMode::Off => PyMode::Off,
+            OperatingMode::Heating => PyMode::Heating,
+            OperatingMode::Cooling => PyMode::Cooling,
+            OperatingMode::Standby => PyMode::Standby,
+            OperatingMode::Defrost => PyMode::Defrost,
+            OperatingMode::Charging => PyMode::Charging,
+            OperatingMode::Discharging => PyMode::Discharging,
+            OperatingMode::HeatingHP => PyMode::HeatingHP,
+            OperatingMode::HeatingER => PyMode::HeatingER,
+            OperatingMode::HeatingHPAndER => PyMode::HeatingHPAndER,
+            OperatingMode::HeatPumpWH => PyMode::HeatPumpWH,
+            OperatingMode::BackupElement => PyMode::BackupElement,
+            OperatingMode::On => PyMode::On,
         }
     }
 }
@@ -1703,6 +1730,21 @@ impl PySignal {
         PySignal::MaxCapacityFraction { fraction }
     }
 
+    #[staticmethod]
+    #[pyo3(signature = (max_charge_w=None))]
+    fn charge_power_limit(max_charge_w: Option<f64>) -> PyResult<Self> {
+        ControlSignal::ChargePowerLimit { max_charge_w }
+            .validate_numeric_bounds()
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        Ok(PySignal::ChargePowerLimit { max_charge_w })
+    }
+
+    #[staticmethod]
+    fn non_hvac_zone_input(zone: u16, watts: f64) -> PyResult<Self> {
+        validate_finite(watts, "watts")?;
+        Ok(PySignal::NonHvacZoneInput { zone, watts })
+    }
+
     fn __repr__(&self) -> String {
         format!("{:?}", self)
     }
@@ -1961,7 +2003,7 @@ mod tests {
     use super::*;
     use hares_core::Actor;
     use hares_output::{CatalogueActor, CatalogueInput, build_catalogue};
-    use hares_types::{AcrossHomes, Aggregation, Unit, VariableKind};
+    use hares_types::{AcrossHomes, Aggregation, Sampling, Unit, VariableKind};
     use pyo3::types::PyModule;
 
     /// Every `PySignal` variant maps to a `ControlSignal` with a non-zero
@@ -2481,5 +2523,139 @@ mod tests {
             err.to_string().contains("'interval_total'"),
             "the error lists the accepted spellings: {err}"
         );
+    }
+
+    /// Every `ControlSignal` variant converts to the inspectable `PySignal`
+    /// and back unchanged. The `From<&ControlSignal>` match is exhaustive,
+    /// so a new variant fails to compile until it is handled; this test pins
+    /// that each handled variant is faithful, the property custom-equipment
+    /// control dispatch relies on.
+    #[test]
+    fn every_control_signal_round_trips_through_py_signal() {
+        use hares_types::{
+            DRLevel, DutyCycleComponent as RustDutyCycleComponent, EvConnectionState,
+            IdealCapacityMode, InverterPriority, ZoneId,
+        };
+
+        let signals = vec![
+            ControlSignal::ThermalSetpoint {
+                heating_setpoint_c: Some(20.0),
+                cooling_setpoint_c: Some(24.0),
+                deadband_c: Some(1.0),
+            },
+            ControlSignal::HumiditySetpoint {
+                target_rh: 0.5,
+                min_rh: Some(0.3),
+                max_rh: Some(0.7),
+            },
+            ControlSignal::PowerSetpoint {
+                active_power_w: 1500.0,
+                reactive_power_var: Some(100.0),
+                min_soc: Some(0.1),
+                max_soc: Some(0.9),
+            },
+            ControlSignal::PowerLimit {
+                max_power_w: 3000.0,
+                ramp_rate_w_per_s: Some(10.0),
+            },
+            ControlSignal::ChargePowerLimit {
+                max_charge_w: Some(2500.0),
+            },
+            ControlSignal::ChargePowerLimit { max_charge_w: None },
+            ControlSignal::SOCTarget {
+                target_soc: 0.8,
+                min_soc: None,
+                max_soc: Some(1.0),
+            },
+            ControlSignal::ModeOverride {
+                mode: OperatingMode::Cooling,
+            },
+            ControlSignal::ModeOverrideRelease,
+            ControlSignal::DutyCycle {
+                on_fraction: 0.5,
+                period_s: Some(900.0),
+                component: Some(RustDutyCycleComponent::Compressor),
+            },
+            ControlSignal::LoadFraction { fraction: 0.7 },
+            ControlSignal::GridConnect { connected: true },
+            ControlSignal::SelfConsumption {
+                enabled: true,
+                solar_only_charging: false,
+            },
+            ControlSignal::DemandResponse {
+                level: DRLevel::High,
+                duration_s: Some(3600.0),
+            },
+            ControlSignal::ProtocolNative {
+                protocol: ProtocolId(7),
+                payload: vec![1, 2, 3],
+            },
+            ControlSignal::CurtailmentPercent { percent: 50.0 },
+            ControlSignal::ReactiveSetpoint { var: 250.0 },
+            ControlSignal::PowerFactorSetpoint { power_factor: 0.95 },
+            ControlSignal::InverterPriorityMode {
+                priority: InverterPriority::Watt,
+            },
+            ControlSignal::IdealCapacity {
+                capacity_w: 5000.0,
+                degraded: true,
+            },
+            ControlSignal::ThermalSetpointDelta {
+                heating_delta_c: Some(1.5),
+                cooling_delta_c: None,
+            },
+            ControlSignal::IdealCapacityModeOverride {
+                mode: IdealCapacityMode::On,
+            },
+            ControlSignal::EvPlugIn {
+                state: EvConnectionState::HomePluggedIn,
+            },
+            ControlSignal::EvDrive { energy_j: 1000.0 },
+            ControlSignal::EvAwayCharge { power_w: 7000.0 },
+            ControlSignal::EvSetReadyBy {
+                departure_hour: 7.5,
+                target_soc: 0.9,
+            },
+            ControlSignal::EvClearReadyBy,
+            ControlSignal::EventDelay { delay_s: 60.0 },
+            ControlSignal::MaxCapacityFraction { fraction: 0.6 },
+            ControlSignal::NonHvacZoneInput {
+                zone: ZoneId(3),
+                watts: 250.0,
+            },
+        ];
+
+        for signal in signals {
+            let round_tripped = PySignal::from(&signal)
+                .into_control_signal()
+                .expect("the mirrored signal converts back");
+            assert_eq!(
+                round_tripped, signal,
+                "a ControlSignal must survive the PySignal mirror unchanged"
+            );
+        }
+    }
+
+    /// The two new variants carry their payload through the mirror.
+    #[test]
+    fn charge_power_limit_and_non_hvac_zone_input_mirror_their_payloads() {
+        let limit = ControlSignal::ChargePowerLimit {
+            max_charge_w: Some(1234.0),
+        };
+        assert!(matches!(
+            PySignal::from(&limit),
+            PySignal::ChargePowerLimit {
+                max_charge_w: Some(w)
+            } if w == 1234.0
+        ));
+
+        let zone_input = ControlSignal::NonHvacZoneInput {
+            zone: hares_types::ZoneId(2),
+            watts: 321.0,
+        };
+        assert!(matches!(
+            PySignal::from(&zone_input),
+            PySignal::NonHvacZoneInput { zone: 2, watts } if watts == 321.0
+        ));
     }
 }

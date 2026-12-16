@@ -1,7 +1,7 @@
 //! Checkpoint save, and validated restore that leaves the dwelling unchanged
 //! when any part of the checkpoint is rejected.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono_tz::Tz;
 use hares_envelope::FluidSolver;
@@ -41,6 +41,33 @@ impl Dwelling {
             .collect();
         humidity_states.sort_by_key(|&(zone, _)| zone);
         let fluid_states = self.fluid_solver.snapshot_payload();
+        // A host equipment's nullable withdrawal is absent to every reader
+        // (`get` returns `None`), but its private NaN marker cannot ride
+        // JSON. Encode that absence by omitting the channel from the
+        // actor-facing snapshot. The adapter's opaque blob still carries
+        // the exact declared map, including its nullable withdrawal
+        // markers. Built-in equipment keeps the established fail-closed
+        // rejection of withdrawn telemetry.
+        let host_names: HashSet<&str> = self
+            .equipment
+            .iter()
+            .filter(|eq| eq.is_host_equipment())
+            .map(|eq| eq.descriptor().name.as_str())
+            .collect();
+        let mut env_equipment_telemetry = self.latest_env.equipment_telemetry.clone();
+        for (name, telemetry) in &mut env_equipment_telemetry {
+            if !host_names.contains(name.as_str()) {
+                continue;
+            }
+            let withdrawn: Vec<String> = telemetry
+                .iter_all()
+                .filter(|(_, value)| value.is_nan())
+                .map(|(key, _)| key.to_string())
+                .collect();
+            for key in withdrawn {
+                telemetry.unregister(&key);
+            }
+        }
 
         if self.consecutive_step_failures.len() != self.equipment.len() {
             return Err(HaresError::InvalidState(format!(
@@ -83,7 +110,7 @@ impl Dwelling {
             format_version: CHECKPOINT_VERSION,
             bldg_id: self.bldg_id,
             timestep_index: self.clock.current_step(),
-            env_equipment_telemetry: self.latest_env.equipment_telemetry.clone(),
+            env_equipment_telemetry,
             env_equipment_core: self.latest_env.equipment_core.clone(),
             equipment_states,
             rng_state: self.rng.get_seed(),
@@ -1053,14 +1080,34 @@ impl Dwelling {
         };
         let saved_equipment: Vec<&[u8]> = saved_equipment.iter().map(Vec::as_slice).collect();
         let saved_actors: Vec<&[u8]> = saved_actors.iter().map(Vec::as_slice).collect();
-        self.load_component_blobs(&saved_equipment, &saved_actors)
-            .map_err(|rollback_err| {
-                HaresError::InvalidState(format!(
-                    "checkpoint load failed ({err}), and reloading the previous equipment \
-                     and actor state also failed ({rollback_err})"
-                ))
-            })?;
+        let rollback_errors = self.rollback_component_blobs(&saved_equipment, &saved_actors);
+        if !rollback_errors.is_empty() {
+            return Err(HaresError::InvalidState(format!(
+                "checkpoint load failed ({err}), and reloading the previous equipment \
+                 and actor state also failed ({})",
+                rollback_errors.join("; ")
+            )));
+        }
         Err(err)
+    }
+
+    /// Rolls back every component even when an earlier rollback fails. The
+    /// incoming load stops at its first rejection, but a rollback that stops
+    /// there would strand every later component at its partially restored
+    /// state. Each failure retains its component name for the combined error.
+    fn rollback_component_blobs(&mut self, equipment: &[&[u8]], actors: &[&[u8]]) -> Vec<String> {
+        let mut errors = Vec::new();
+        for (eq, blob) in self.equipment.iter_mut().zip(equipment) {
+            if let Err(err) = eq.load_state(blob) {
+                errors.push(format!("equipment '{}': {err}", eq.descriptor().name));
+            }
+        }
+        for (actor, blob) in self.actors.iter_mut().zip(actors) {
+            if let Err(err) = actor.load_state(blob) {
+                errors.push(format!("actor '{}': {err}", actor.name()));
+            }
+        }
+        errors
     }
 
     fn load_component_blobs(&mut self, equipment: &[&[u8]], actors: &[&[u8]]) -> Result<()> {

@@ -9,9 +9,9 @@ use std::fmt;
 use bitflags::bitflags;
 use serde::{Deserialize, Serialize};
 
-use crate::ports::ElectricalAccumulator;
+use crate::ports::{ElectricalAccumulator, PortSlots};
 use crate::warning::Warning;
-use crate::{ControlCapabilities, DayFilter, HaresError, ZoneId};
+use crate::{ControlCapabilities, DayFilter, HaresError, ThermalCategory, ZoneId};
 
 /// Stable equipment instance identifier.
 #[derive(
@@ -1806,6 +1806,55 @@ pub fn validate_port_core_electrical_consistency(
         ));
     }
 
+    Ok(())
+}
+
+/// Verifies that an HVAC equipment's reported thermal output equals the
+/// sensible, radiant and latent HVAC contributions it deposited across all
+/// zones. Other thermal categories have separate accounting contracts and do
+/// not participate. `step_index` is optional context for the caller's error.
+pub fn validate_port_core_thermal_consistency(
+    desc: &EquipmentDescriptor,
+    co: &CoreOutput,
+    pre: &PortSlots,
+    post: &PortSlots,
+    step_index: Option<u64>,
+) -> Result<(), HaresError> {
+    if desc.end_use != EndUse::HVAC_HEATING && desc.end_use != EndUse::HVAC_COOLING {
+        return Ok(());
+    }
+    debug_assert_eq!(post.thermal.len(), pre.thermal.len());
+    let port_total: f64 = post
+        .thermal
+        .iter()
+        .zip(&pre.thermal)
+        .map(|(after, before)| {
+            [ThermalCategory::HvacHeating, ThermalCategory::HvacCooling]
+                .into_iter()
+                .map(|cat| {
+                    let after = after.sensible_for_category(cat)
+                        + after.radiant_for_category(cat)
+                        + after.latent_for_category(cat);
+                    let before = before.sensible_for_category(cat)
+                        + before.radiant_for_category(cat)
+                        + before.latent_for_category(cat);
+                    after - before
+                })
+                .sum::<f64>()
+        })
+        .sum();
+    let equip_total = co.flows.thermal_output_w.unwrap_or(0.0);
+    let tolerance = 1.0_f64.max(1e-6 * port_total.abs());
+    let diff = (port_total - equip_total).abs();
+    if diff > tolerance {
+        let step = step_index.map_or_else(String::new, |index| format!(" at step {index}"));
+        return Err(HaresError::InvalidState(format!(
+            "HVAC thermal consistency{step} for '{}': HVAC port total {port_total:.6} W \
+             does not match equipment thermal_output_w {equip_total:.6} W \
+             (diff {diff:.6} W)",
+            desc.name,
+        )));
+    }
     Ok(())
 }
 

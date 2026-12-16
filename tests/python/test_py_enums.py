@@ -7,6 +7,7 @@ from hares import (
     ChargingLevel,
     ChargingStrategy,
     ControlCapabilities,
+    CoreCapabilities,
     DutyCycleComponent,
     EndUse,
     EvConnectionState,
@@ -19,8 +20,11 @@ from hares import (
     Mode,
     OperatingMode,
     PlugInPolicy,
+    PortDirection,
+    PortType,
     ResStockVersion,
     SimStatus,
+    ThermalCategory,
     VehicleType,
 )
 
@@ -300,6 +304,131 @@ class TestControlCapabilities:
         r = repr(caps)
         assert "POWER_SETPOINT" in r
         assert "SOC_TARGET" in r
+
+
+class TestCoreCapabilities:
+    def test_class_attributes_exist(self):
+        assert CoreCapabilities.ELECTRIC is not None
+        assert CoreCapabilities.REACTIVE is not None
+        assert CoreCapabilities.FUEL is not None
+        assert CoreCapabilities.HAS_SOC is not None
+        assert CoreCapabilities.HAS_MODE is not None
+        assert CoreCapabilities.THERMAL is not None
+        assert CoreCapabilities.HAS_SPEED is not None
+        assert CoreCapabilities.HAS_SETPOINT is not None
+        assert CoreCapabilities.HAS_COP is not None
+
+    def test_none_is_the_empty_set(self):
+        caps = CoreCapabilities.none()
+        assert CoreCapabilities.ELECTRIC not in caps
+        assert CoreCapabilities.HAS_MODE not in caps
+        assert repr(caps) == "CoreCapabilities(0)"
+
+    def test_or_combine_flags(self):
+        caps = CoreCapabilities.ELECTRIC | CoreCapabilities.HAS_MODE
+        assert CoreCapabilities.ELECTRIC in caps
+        assert CoreCapabilities.HAS_MODE in caps
+        assert CoreCapabilities.FUEL not in caps
+
+    def test_from_list_valid(self):
+        caps = CoreCapabilities.from_list(["ELECTRIC", "HAS_SOC"])
+        assert CoreCapabilities.ELECTRIC in caps
+        assert CoreCapabilities.HAS_SOC in caps
+
+    def test_from_list_invalid_raises(self):
+        with pytest.raises(ValueError):
+            CoreCapabilities.from_list(["NOT_A_FLAG"])
+
+    def test_repr_shows_flags(self):
+        caps = CoreCapabilities.ELECTRIC | CoreCapabilities.HAS_COP
+        r = repr(caps)
+        assert "ELECTRIC" in r
+        assert "HAS_COP" in r
+
+    def test_equal_flag_sets_have_equal_value_semantics(self):
+        left = CoreCapabilities.from_list(["ELECTRIC", "HAS_SOC"])
+        right = CoreCapabilities.ELECTRIC | CoreCapabilities.HAS_SOC
+
+        assert left == right
+        assert hash(left) == hash(right)
+
+
+class TestPortType:
+    def test_variants_accessible(self):
+        for variant in [
+            PortType.Thermal,
+            PortType.Electrical,
+            PortType.Fuel,
+            PortType.Fluid,
+            PortType.Custom,
+            PortType.Humidity,
+        ]:
+            assert variant is not None
+
+    def test_from_str_round_trip(self):
+        for variant in [PortType.Thermal, PortType.Humidity, PortType.Fluid]:
+            assert PortType.from_str(str(variant)) == variant
+
+    def test_from_str_unknown_raises(self):
+        with pytest.raises(ValueError):
+            PortType.from_str("steam")
+
+
+class TestPortDirection:
+    def test_variants_accessible(self):
+        assert PortDirection.Source is not None
+        assert PortDirection.Sink is not None
+
+    def test_from_str_round_trip(self):
+        assert PortDirection.from_str("source") == PortDirection.Source
+        assert PortDirection.from_str("sink") == PortDirection.Sink
+
+    def test_from_str_unknown_raises(self):
+        with pytest.raises(ValueError):
+            PortDirection.from_str("sideways")
+
+
+class TestThermalCategory:
+    def test_all_six_variants_accessible(self):
+        for variant in [
+            ThermalCategory.HvacHeating,
+            ThermalCategory.HvacCooling,
+            ThermalCategory.InternalGain,
+            ThermalCategory.JacketLoss,
+            ThermalCategory.DuctLoss,
+            ThermalCategory.HvacDehumidification,
+        ]:
+            assert variant is not None
+
+    def test_from_str_round_trip(self):
+        for variant in [
+            ThermalCategory.HvacHeating,
+            ThermalCategory.InternalGain,
+            ThermalCategory.HvacDehumidification,
+        ]:
+            assert ThermalCategory.from_str(str(variant)) == variant
+
+    def test_from_str_accepts_snake_case(self):
+        assert ThermalCategory.from_str("duct_loss") == ThermalCategory.DuctLoss
+        assert ThermalCategory.from_str("jacket_loss") == ThermalCategory.JacketLoss
+
+    def test_from_str_unknown_raises(self):
+        with pytest.raises(ValueError):
+            ThermalCategory.from_str("solar_gain")
+
+
+@pytest.mark.parametrize(
+    ("enum_type", "variant"),
+    [
+        (PortType, PortType.Thermal),
+        (PortDirection, PortDirection.Source),
+        (ThermalCategory, ThermalCategory.InternalGain),
+    ],
+    ids=["port-type", "port-direction", "thermal-category"],
+)
+def test_declaration_enum_hash_matches_an_equal_variant(enum_type, variant):
+    assert variant == enum_type.from_str(str(variant))
+    assert hash(variant) == hash(enum_type.from_str(str(variant)))
 
 
 class TestLutType:

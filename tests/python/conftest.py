@@ -12,7 +12,7 @@ import pytest
 from skip_gate import pytest_addoption, pytest_configure  # noqa: F401  (hooks)
 
 if TYPE_CHECKING:
-    from hares import Battery, ParsedDefaults, ReportSpec
+    from hares import Battery, Dwelling, ParsedDefaults, ReportSpec
 
 # Every test runs off the network unless marked ``network`` (offline_guard).
 pytest_plugins = ["offline_guard_plugin", "pytester"]
@@ -320,3 +320,91 @@ def make_dwelling(
     )
     dw.initialize()
     return dw
+
+
+class CustomEquipmentFailure(Exception):
+    """The failure a test's custom equipment raises. A direct ``Exception``
+    subclass, not an engine ``RuntimeError`` or ``ValueError``, so the batch
+    tests prove the fallback isolates the whole ``Exception`` family, not
+    only the engine's own two. Distinct from ``HaresSimulationError`` so a
+    test can tell the original exception the row preserves from a mapped
+    engine one."""
+
+
+def make_raising_custom_equipment_dwelling(
+    *,
+    duration_s: int = 600,
+    time_res_s: int = 60,
+    seed: int = 0,
+    failure_hook: str = "step",
+    exception: CustomEquipmentFailure | None = None,
+) -> tuple[Dwelling, dict[str, bool]]:
+    """Build and initialize a base.xml dwelling carrying a no-op custom
+    equipment whose selected hook raises :class:`CustomEquipmentFailure` while
+    the returned ``state["fail"]`` is set. Pass ``exception`` to verify that
+    the caller receives that exact object.
+
+    The flag is clear through construction, ``initialize`` and warm-up, so the
+    dwelling reaches a stepable state with the equipment contributing nothing;
+    a test sets it just before the step it wants to fail. ``state`` is shared
+    with the blueprint's factory, so every fresh instance a build creates
+    reads the same flag.
+    """
+    from hares import (
+        ControlCapabilities,
+        CoreOutput,
+        CustomEquipment,
+        DwellingBlueprint,
+        EndUse,
+        EquipmentDescriptor,
+        Mode,
+        SimulationConfig,
+    )
+
+    state: dict[str, bool] = {"fail": False, "fail_validation": False}
+
+    class Raising(CustomEquipment):
+        def descriptor(self) -> EquipmentDescriptor:
+            return EquipmentDescriptor(
+                name="PyRaising",
+                end_use=EndUse.OTHER,
+                equipment_type="PyRaising",
+                control_capabilities=ControlCapabilities.POWER_SETPOINT,
+            )
+
+        def validate_control(self, signal) -> None:
+            if state["fail_validation"]:
+                raise CustomEquipmentFailure("control validation failed", 23)
+
+        def update_control(self, env) -> Mode:
+            if state["fail"] and failure_hook == "update_control":
+                raise exception or CustomEquipmentFailure("the model failed", 17)
+            return Mode.Off
+
+        def apply_control(self, signal) -> None:
+            if state["fail"] and failure_hook == "apply_control":
+                raise exception or CustomEquipmentFailure("the model failed", 17)
+
+        def step(self, env, dt_s, ports) -> CoreOutput:
+            if state["fail"] and failure_hook == "step":
+                raise exception or CustomEquipmentFailure("the model failed", 17)
+            return CoreOutput()
+
+    blueprint = DwellingBlueprint.from_hpxml(
+        HPXML,
+        SCHEDULE,
+        WEATHER,
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=42,
+        config=SimulationConfig(
+            start_time="2019-01-01T00:00:00",
+            duration=duration_s,
+            time_res=time_res_s,
+            master_seed=seed,
+            reports=reports_for(0),
+        ),
+    )
+    blueprint.add_custom_equipment(Raising)
+    dwelling = blueprint.build()
+    dwelling.initialize()
+    return dwelling, state

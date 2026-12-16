@@ -7,7 +7,7 @@ use std::sync::Arc;
 use hares_core::{DwellingBlueprint, DwellingBlueprintBuilder, DwellingConfig};
 use hares_input::{DefaultsSource, ParsedDefaults, ParsedHpxml, ParsedSchedule, ParsedWeather};
 use hares_types::EndUse;
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyType};
 
@@ -40,6 +40,11 @@ use crate::py_water_heater::{
 pub struct PyDwellingBlueprint {
     builder: Option<DwellingBlueprintBuilder>,
     config: DwellingConfig,
+    /// The custom-equipment hooks' original exceptions, shared with every
+    /// adapter a factory builds and handed to the dwelling `build()`
+    /// produces, so an exception raised during a factory or a hook is
+    /// re-raised with its exact traceback.
+    custom_equipment_errors: crate::py_bridge::PyErrorSlot,
 }
 
 #[pymethods]
@@ -93,7 +98,37 @@ impl PyDwellingBlueprint {
         Ok(Self {
             builder: Some(builder),
             config,
+            custom_equipment_errors: Arc::new(std::sync::Mutex::new(None)),
         })
+    }
+
+    /// Registers a factory that produces a fresh `CustomEquipment` instance
+    /// on every assembly (`validate`, `catalogue`, `build`, a seeded rebuild
+    /// and every `SimulationPlan` segment), so no two dwellings alias one
+    /// mutable host object. A non-callable is rejected eagerly with
+    /// `TypeError`. `equipment_names()` stays side-effect free: it never
+    /// invokes a factory.
+    pub fn add_custom_equipment(&mut self, factory: &Bound<'_, PyAny>) -> PyResult<()> {
+        if !factory.is_callable() {
+            let repr = factory
+                .repr()
+                .map(|r| r.to_string())
+                .unwrap_or_else(|_| "unprintable".to_string());
+            return Err(PyTypeError::new_err(format!(
+                "add_custom_equipment expects a callable factory returning a \
+                 CustomEquipment, got {repr}"
+            )));
+        }
+        let callable = factory.clone().unbind();
+        let slot = Arc::clone(&self.custom_equipment_errors);
+        let bp = self
+            .builder
+            .as_mut()
+            .ok_or_else(|| PyValueError::new_err("DwellingBlueprint has already been built"))?;
+        bp.add_custom_equipment_factory(Arc::new(move || {
+            crate::py_custom_equipment::adapter_from_factory(&callable, &slot)
+        }));
+        Ok(())
     }
 
     /// Return the list of equipment names currently in the blueprint.
@@ -188,7 +223,7 @@ impl PyDwellingBlueprint {
             construct_detached(py, move || builder.freeze())
         }))
         .map_err(|_| PyValueError::new_err("DwellingBlueprint::build() panicked"))?
-        .map_err(to_py_err)?;
+        .map_err(|err| self.map_blueprint_error(err))?;
         let dwelling = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             construct_detached(py, {
                 let blueprint = Arc::clone(&blueprint);
@@ -196,7 +231,7 @@ impl PyDwellingBlueprint {
             })
         }))
         .map_err(|_| PyValueError::new_err("DwellingBlueprint::build() panicked"))?
-        .map_err(to_py_err)?;
+        .map_err(|err| self.map_blueprint_error(err))?;
         // The Python-side config's settings are read back from the frozen
         // blueprint, the single source of truth: a `set_natural_ventilation`
         // mutation (or any other settings change) reaches the built
@@ -205,7 +240,10 @@ impl PyDwellingBlueprint {
         let mut config = self.config.clone();
         config.settings = blueprint.settings().clone();
         Ok(PyDwelling::from_blueprint_build(
-            dwelling, config, blueprint,
+            dwelling,
+            config,
+            blueprint,
+            Arc::clone(&self.custom_equipment_errors),
         ))
     }
 
@@ -226,7 +264,7 @@ impl PyDwellingBlueprint {
             construct_detached(py, move || blueprint.validate())
         }))
         .map_err(|_| PyValueError::new_err("DwellingBlueprint::validate() panicked"))?
-        .map_err(to_py_err)?;
+        .map_err(|err| self.map_blueprint_error(err))?;
         resolved_model_to_py(py, &model)
     }
 
@@ -240,12 +278,21 @@ impl PyDwellingBlueprint {
             construct_detached(py, move || blueprint.catalogue())
         }))
         .map_err(|_| PyValueError::new_err("DwellingBlueprint::catalogue() panicked"))?
-        .map_err(to_py_err)?;
+        .map_err(|err| self.map_blueprint_error(err))?;
         Ok(crate::py_catalogue::PyCatalogue { inner: catalogue })
     }
 }
 
 impl PyDwellingBlueprint {
+    /// Maps an assembly error to a Python exception, re-raising the exact
+    /// exception a custom-equipment factory or hook raised when one did.
+    fn map_blueprint_error(&self, err: hares_types::HaresError) -> PyErr {
+        if let Some(original) = crate::py_bridge::take_py_error(&self.custom_equipment_errors) {
+            return original;
+        }
+        to_py_err(err)
+    }
+
     /// The frozen blueprint the read-only calls run on: the builder
     /// cloned and frozen (the builder itself is untouched, so `build()`
     /// still works after a `validate()` or `catalogue()`).

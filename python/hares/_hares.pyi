@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import datetime
 from abc import abstractmethod
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from datetime import timedelta
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Never
 
 import polars as pl
 
@@ -429,6 +429,65 @@ class ControlCapabilities:
     def from_list(names: list[str]) -> ControlCapabilities: ...
     def __or__(self, other: ControlCapabilities) -> ControlCapabilities: ...
     def __contains__(self, other: ControlCapabilities) -> bool: ...
+    def __repr__(self) -> str: ...
+    def __str__(self) -> str: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class CoreCapabilities:
+    ELECTRIC: CoreCapabilities
+    REACTIVE: CoreCapabilities
+    FUEL: CoreCapabilities
+    HAS_SOC: CoreCapabilities
+    HAS_MODE: CoreCapabilities
+    THERMAL: CoreCapabilities
+    HAS_SPEED: CoreCapabilities
+    HAS_SETPOINT: CoreCapabilities
+    HAS_COP: CoreCapabilities
+    @staticmethod
+    def none() -> CoreCapabilities: ...
+    @staticmethod
+    def from_list(names: list[str]) -> CoreCapabilities: ...
+    def __or__(self, other: CoreCapabilities) -> CoreCapabilities: ...
+    def __contains__(self, other: CoreCapabilities) -> bool: ...
+    def __repr__(self) -> str: ...
+    def __str__(self) -> str: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class PortType:
+    Thermal: PortType
+    Electrical: PortType
+    Fuel: PortType
+    Fluid: PortType
+    Custom: PortType
+    Humidity: PortType
+    @staticmethod
+    def from_str(name: str) -> PortType: ...
+    def __repr__(self) -> str: ...
+    def __str__(self) -> str: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class PortDirection:
+    Source: PortDirection
+    Sink: PortDirection
+    @staticmethod
+    def from_str(name: str) -> PortDirection: ...
+    def __repr__(self) -> str: ...
+    def __str__(self) -> str: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+class ThermalCategory:
+    HvacHeating: ThermalCategory
+    HvacCooling: ThermalCategory
+    InternalGain: ThermalCategory
+    JacketLoss: ThermalCategory
+    DuctLoss: ThermalCategory
+    HvacDehumidification: ThermalCategory
+    @staticmethod
+    def from_str(name: str) -> ThermalCategory: ...
     def __repr__(self) -> str: ...
     def __str__(self) -> str: ...
     def __eq__(self, other: object) -> bool: ...
@@ -907,6 +966,152 @@ class Priority:
     def __hash__(self) -> int: ...
 
 class Signal:
+    """A dispatched control signal, inspectable and pattern-matchable.
+
+    Each variant is a nested class, so ``match signal: case
+    Signal.PowerSetpoint(active_power_w=w):`` narrows the subject.
+    """
+
+    class ThermalSetpoint(Signal):
+        __match_args__: tuple[
+            Literal["heating_c"], Literal["cooling_c"], Literal["deadband_c"]
+        ]
+        heating_c: float | None
+        cooling_c: float | None
+        deadband_c: float | None
+
+    class ThermalSetpointDelta(Signal):
+        __match_args__: tuple[Literal["heating_delta_c"], Literal["cooling_delta_c"]]
+        heating_delta_c: float | None
+        cooling_delta_c: float | None
+
+    class ModeOverride(Signal):
+        __match_args__: tuple[Literal["mode"]]
+        mode: Mode
+
+    class ModeOverrideRelease(Signal): ...
+
+    class LoadFraction(Signal):
+        __match_args__: tuple[Literal["fraction"]]
+        fraction: float
+
+    class PowerLimit(Signal):
+        __match_args__: tuple[Literal["max_power_w"], Literal["ramp_rate_w_per_s"]]
+        max_power_w: float
+        ramp_rate_w_per_s: float | None
+
+    class PowerSetpoint(Signal):
+        __match_args__: tuple[
+            Literal["active_power_w"],
+            Literal["reactive_power_var"],
+            Literal["min_soc"],
+            Literal["max_soc"],
+        ]
+        active_power_w: float
+        reactive_power_var: float | None
+        min_soc: float | None
+        max_soc: float | None
+
+    class SOCTarget(Signal):
+        __match_args__: tuple[Literal["target_soc"], Literal["min_soc"], Literal["max_soc"]]
+        target_soc: float
+        min_soc: float | None
+        max_soc: float | None
+
+    class DutyCycle(Signal):
+        __match_args__: tuple[
+            Literal["on_fraction"], Literal["period_s"], Literal["component"]
+        ]
+        on_fraction: float
+        period_s: float | None
+        component: DutyCycleComponent | None
+
+    class DemandResponse(Signal):
+        __match_args__: tuple[Literal["level"], Literal["duration_s"]]
+        level: DRLevel
+        duration_s: float | None
+
+    class IdealCapacity(Signal):
+        __match_args__: tuple[Literal["capacity_w"], Literal["degraded"]]
+        capacity_w: float
+        degraded: bool
+
+    class EvPlugIn(Signal):
+        __match_args__: tuple[Literal["state"]]
+        state: EvConnectionState
+
+    class EvDrive(Signal):
+        __match_args__: tuple[Literal["energy_j"]]
+        energy_j: float
+
+    class EvSetReadyBy(Signal):
+        __match_args__: tuple[Literal["departure_hour"], Literal["target_soc"]]
+        departure_hour: float
+        target_soc: float
+
+    class EvClearReadyBy(Signal): ...
+
+    class EvAwayCharge(Signal):
+        __match_args__: tuple[Literal["power_w"]]
+        power_w: float
+
+    class EventDelay(Signal):
+        __match_args__: tuple[Literal["delay_s"]]
+        delay_s: float
+
+    class HumiditySetpoint(Signal):
+        __match_args__: tuple[Literal["target_rh"], Literal["min_rh"], Literal["max_rh"]]
+        target_rh: float
+        min_rh: float | None
+        max_rh: float | None
+
+    class GridConnect(Signal):
+        __match_args__: tuple[Literal["connected"]]
+        connected: bool
+
+    class SelfConsumption(Signal):
+        __match_args__: tuple[Literal["enabled"], Literal["solar_only_charging"]]
+        enabled: bool
+        solar_only_charging: bool
+
+    class ProtocolNative(Signal):
+        __match_args__: tuple[Literal["protocol_id"], Literal["payload"]]
+        protocol_id: int
+        payload: bytes
+
+    class CurtailmentPercent(Signal):
+        __match_args__: tuple[Literal["percent"]]
+        percent: float
+
+    class ReactiveSetpoint(Signal):
+        __match_args__: tuple[Literal["var"]]
+        var: float
+
+    class PowerFactorSetpoint(Signal):
+        __match_args__: tuple[Literal["power_factor"]]
+        power_factor: float
+
+    class InverterPriorityMode(Signal):
+        __match_args__: tuple[Literal["priority"]]
+        priority: InverterPriority
+
+    class IdealCapacityModeOverride(Signal):
+        __match_args__: tuple[Literal["mode"]]
+        mode: IdealCapacityMode
+
+    class MaxCapacityFraction(Signal):
+        __match_args__: tuple[Literal["fraction"]]
+        fraction: float
+
+    class ChargePowerLimit(Signal):
+        __match_args__: tuple[Literal["max_charge_w"]]
+        max_charge_w: float | None
+
+    class NonHvacZoneInput(Signal):
+        __match_args__: tuple[Literal["zone"], Literal["watts"]]
+        zone: int
+        watts: float
+
     @staticmethod
     def thermal_setpoint(
         heating_c: float | None = ...,
@@ -929,10 +1134,8 @@ class Signal:
     @staticmethod
     def power_limit(
         *,
-        target: str,
         max_power_w: float,
         ramp_rate_w_per_s: float | None = ...,
-        priority: Priority | None = ...,
     ) -> Signal: ...
     @staticmethod
     def power_setpoint(
@@ -994,6 +1197,10 @@ class Signal:
     def ideal_capacity_mode_override(mode: IdealCapacityMode) -> Signal: ...
     @staticmethod
     def max_capacity_fraction(fraction: float) -> Signal: ...
+    @staticmethod
+    def charge_power_limit(max_charge_w: float | None = ...) -> Signal: ...
+    @staticmethod
+    def non_hvac_zone_input(zone: int, watts: float) -> Signal: ...
     def __repr__(self) -> str: ...
 
 class DispatchRequest:
@@ -1292,6 +1499,33 @@ class Telemetry:
     def __repr__(self) -> str: ...
 
 class CoreOutput:
+    """One step's typed equipment output.
+
+    ``electric_w`` is a non-negative magnitude for ``"consumption"`` and
+    ``"generation"``, or a signed net for ``"bidirectional"``; the
+    ``electric_w`` getter always reports the signed net.
+    Non-finite floats and incompatible combinations (``reactive_power_var``
+    without ``electric_w``, a ``fuel_w`` without its ``fuel_type``) are
+    rejected at construction.
+    """
+
+    def __init__(
+        self,
+        electric_w: float | None = None,
+        electric_convention: Literal["consumption", "generation", "bidirectional"] = "consumption",
+        reactive_power_var: float | None = None,
+        fuel_w: float | None = None,
+        fuel_type: FuelType | None = None,
+        operating_mode: Mode | None = None,
+        soc: float | None = None,
+        thermal_output_w: float | None = None,
+        sensible_cooling_w: float | None = None,
+        latent_cooling_w: float | None = None,
+        speed_index: int | None = None,
+        setpoint_c: float | None = None,
+        cop: float | None = None,
+        main_power_w: float | None = None,
+    ) -> None: ...
     @property
     def electric_w(self) -> float | None: ...
     @property
@@ -1306,6 +1540,20 @@ class CoreOutput:
     def operating_mode(self) -> str | None: ...
     @property
     def soc(self) -> float | None: ...
+    @property
+    def thermal_output_w(self) -> float | None: ...
+    @property
+    def sensible_cooling_w(self) -> float | None: ...
+    @property
+    def latent_cooling_w(self) -> float | None: ...
+    @property
+    def speed_index(self) -> int | None: ...
+    @property
+    def setpoint_c(self) -> float | None: ...
+    @property
+    def cop(self) -> float | None: ...
+    @property
+    def main_power_w(self) -> float | None: ...
     def __repr__(self) -> str: ...
 
 class Equipment:
@@ -1327,15 +1575,70 @@ class Equipment:
 # ---------------------------------------------------------------------------
 
 class TelemetryField:
+    """One telemetry channel an equipment declares.
+
+    ``unit`` must be a ``Unit`` symbol; ``aggregation`` defaults to the rule
+    the kind takes and is required for ``kind="quantity"``.
+    ``across_homes`` is required exactly for ``kind="quantity"``;
+    ``enum_labels`` (a list of strings decoding the codes) exactly for
+    ``kind="enum"``. Validated through the same parser as
+    ``OutputVariable``.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        unit: str,
+        kind: str,
+        aggregation: str | None = None,
+        across_homes: str | None = None,
+        sampling: str = "interval_mean",
+        nullable: bool = False,
+        enum_labels: list[str] | None = None,
+        description: str = "",
+    ) -> None: ...
     @property
     def name(self) -> str: ...
     @property
     def unit(self) -> str: ...
     @property
+    def kind(self) -> str: ...
+    @property
+    def aggregation(self) -> str | None: ...
+    @property
+    def across_homes(self) -> str | None: ...
+    @property
+    def sampling(self) -> str: ...
+    @property
+    def nullable(self) -> bool: ...
+    @property
+    def enum_labels(self) -> list[str] | None: ...
+    @property
     def description(self) -> str: ...
     def __repr__(self) -> str: ...
 
 class EquipmentDescriptor:
+    """One equipment's static metadata.
+
+    The engine assigns the final id at registration, so a declaration
+    carries the unassigned sentinel 0. ``REACTIVE`` requires ``ELECTRIC``
+    and ``FUEL`` requires a fuel type other than ``NoFuel``; an incompatible
+    combination is rejected at construction.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        end_use: EndUse,
+        equipment_type: str,
+        fuel_type: FuelType | None = None,
+        stage: ExecutionStage | None = None,
+        zone: int | None = None,
+        control_capabilities: ControlCapabilities | None = None,
+        core_capabilities: CoreCapabilities | None = None,
+        telemetry_fields: list[TelemetryField] | None = None,
+        zone_type: str | None = None,
+    ) -> None: ...
     @property
     def id(self) -> int: ...
     @property
@@ -1353,8 +1656,240 @@ class EquipmentDescriptor:
     @property
     def control_capabilities(self) -> ControlCapabilities: ...
     @property
+    def core_capabilities(self) -> CoreCapabilities: ...
+    @property
+    def zone_type(self) -> str | None: ...
+    @property
     def telemetry_fields(self) -> list[TelemetryField]: ...
     def __repr__(self) -> str: ...
+
+class PortDeclaration:
+    """One port a custom equipment declares.
+
+    The constructors only build valid declarations: a thermal or humidity
+    port always names its zone, an electrical port its bus (0 is the main
+    utility service bus).
+    """
+
+    @staticmethod
+    def electrical(bus_id: int = 0) -> PortDeclaration: ...
+    @staticmethod
+    def thermal(zone: int) -> PortDeclaration: ...
+    @staticmethod
+    def humidity(zone: int) -> PortDeclaration: ...
+    @staticmethod
+    def fuel() -> PortDeclaration: ...
+    @staticmethod
+    def fluid(loop_id: int, fluid_type: FluidType, node_id: int = 0) -> PortDeclaration: ...
+    @staticmethod
+    def custom(domain_id: int) -> PortDeclaration: ...
+    @property
+    def port_type(self) -> PortType: ...
+    @property
+    def zone(self) -> int | None: ...
+    @property
+    def loop_id(self) -> int | None: ...
+    @property
+    def domain_id(self) -> int | None: ...
+    @property
+    def fluid_type(self) -> FluidType | None: ...
+    @property
+    def fluid_node_id(self) -> int | None: ...
+    @property
+    def electrical_bus_id(self) -> int | None: ...
+    def __repr__(self) -> str: ...
+
+# ---------------------------------------------------------------------------
+# Python-implemented custom equipment
+# ---------------------------------------------------------------------------
+
+class EnvironmentView:
+    """The frozen, typed environment a custom equipment's hooks read."""
+
+    @property
+    def zones(self) -> tuple[ZoneView, ...]: ...
+    def zone(self, zone_id: int) -> ZoneView: ...
+    @property
+    def weather(self) -> WeatherView: ...
+    @property
+    def grid(self) -> GridView: ...
+    @property
+    def electrical(self) -> ElectricalSummaryView: ...
+    @property
+    def price_signal(self) -> PriceSignalView: ...
+    @property
+    def current_time(self) -> datetime.datetime: ...
+    @property
+    def time_res_s(self) -> float: ...
+
+class ZoneView:
+    """A frozen view of one zone's state."""
+
+    @property
+    def zone_id(self) -> int: ...
+    @property
+    def temp_c(self) -> float: ...
+    @property
+    def humidity_ratio(self) -> float: ...
+    @property
+    def volume_m3(self) -> float: ...
+    @property
+    def relative_humidity(self) -> float: ...
+    @property
+    def wet_bulb_c(self) -> float: ...
+    def __repr__(self) -> str: ...
+
+class WeatherView:
+    """A frozen view of the outdoor weather state."""
+
+    @property
+    def outdoor_temp_c(self) -> float: ...
+    @property
+    def outdoor_humidity_ratio(self) -> float: ...
+    @property
+    def outdoor_wet_bulb_c(self) -> float: ...
+    @property
+    def outdoor_enthalpy_j_kg(self) -> float: ...
+    @property
+    def wind_speed_m_s(self) -> float: ...
+    @property
+    def wind_dir_deg(self) -> float: ...
+    @property
+    def ground_temp_c(self) -> float: ...
+    @property
+    def sky_temp_c(self) -> float: ...
+    @property
+    def pressure_kpa(self) -> float: ...
+    @property
+    def ghi_w_m2(self) -> float: ...
+    @property
+    def dni_w_m2(self) -> float: ...
+    @property
+    def dhi_w_m2(self) -> float: ...
+    @property
+    def solar_altitude_deg(self) -> float: ...
+    @property
+    def solar_azimuth_deg(self) -> float: ...
+    @property
+    def mains_temp_c(self) -> float: ...
+
+class GridView:
+    """A frozen view of the electrical grid state."""
+
+    @property
+    def voltage_pu(self) -> float: ...
+    @property
+    def frequency_hz(self) -> float: ...
+    @property
+    def nominal_frequency_hz(self) -> float: ...
+    @property
+    def islanded(self) -> bool: ...
+    def bus_voltage_pu(self, bus_id: int = 0) -> float: ...
+    def bus_energized(self, bus_id: int = 0) -> bool: ...
+
+class ElectricalSummaryView:
+    """A frozen view of the prior step's electrical summary."""
+
+    @property
+    def pv_generation_w(self) -> float: ...
+    @property
+    def base_load_w(self) -> float: ...
+    @property
+    def net_grid_w(self) -> float: ...
+    @property
+    def battery_power_w(self) -> float: ...
+    @property
+    def ev_power_w(self) -> float: ...
+    @property
+    def actual_pv_w(self) -> float: ...
+
+class PriceSignalView:
+    """A frozen view of the tariff and greenhouse-gas signals."""
+
+    @property
+    def electricity_price(self) -> float | None: ...
+    @property
+    def export_price(self) -> float | None: ...
+    @property
+    def ghg_intensity(self) -> float | None: ...
+
+class EquipmentInitContext:
+    """The context a custom equipment's ``init`` hook reads."""
+
+    @property
+    def equipment_id(self) -> int: ...
+    @property
+    def name(self) -> str: ...
+    @property
+    def zone(self) -> int | None: ...
+    @property
+    def electrical_bus_id(self) -> int: ...
+    @property
+    def zone_ids(self) -> list[int]: ...
+    @property
+    def nominal_voltage_v(self) -> float: ...
+    @property
+    def nominal_frequency_hz(self) -> float: ...
+    @property
+    def rng_seed(self) -> bytes | None: ...
+
+class StepPorts:
+    """The transactional handle a custom equipment's ``step`` writes
+    through. Contributions are staged and committed only when the whole
+    hook succeeded; a leaked handle refuses writes after the step returns."""
+
+    def add_electrical(
+        self, active_power_w: float, reactive_power_var: float = 0.0, *, bus_id: int = 0
+    ) -> None: ...
+    def add_thermal(
+        self,
+        zone: int,
+        *,
+        sensible_w: float = 0.0,
+        radiant_w: float = 0.0,
+        latent_w: float = 0.0,
+        category: ThermalCategory = ...,
+    ) -> None: ...
+    def add_shortwave(self, zone: int, shortwave_w: float) -> None: ...
+    def add_humidity(self, zone: int, moisture_mass_flow_kg_s: float) -> None: ...
+    def add_fuel(self, fuel_type: FuelType, consumption_w: float) -> None: ...
+    def bus_load_w(self, bus_id: int = 0) -> float: ...
+    def bus_generation_w(self, bus_id: int = 0) -> float: ...
+    def bus_net_active_w(self, bus_id: int = 0) -> float: ...
+    def bus_reactive_var(self, bus_id: int = 0) -> float: ...
+
+class CustomEquipment:
+    """A subclassable base class for a Python-implemented physical
+    equipment model. Subclasses override ``descriptor`` and ``step`` and
+    optionally the remaining hooks."""
+
+    def __init__(self, *args: object, **kwargs: object) -> None: ...
+    @property
+    def equipment_id(self) -> int: ...
+    @property
+    def name(self) -> str: ...
+    @property
+    def zone(self) -> int | None: ...
+    @property
+    def electrical_bus_id(self) -> int: ...
+    def descriptor(self) -> EquipmentDescriptor: ...
+    def step(self, env: EnvironmentView, dt_s: float, ports: StepPorts) -> CoreOutput: ...
+    def ports(self) -> Sequence[PortDeclaration]: ...
+    def init(self, context: EquipmentInitContext) -> CoreOutput | None: ...
+    def prepare_control(self, env: EnvironmentView) -> None: ...
+    def update_control(self, env: EnvironmentView) -> Mode: ...
+    def apply_control(self, signal: Signal) -> None: ...
+    def validate_control(self, signal: Signal) -> None: ...
+    def save_state(self) -> bytes: ...
+    def load_state(self, state: bytes) -> None: ...
+    def checkpoint_version(self) -> int: ...
+    def uses_rng_stream(self) -> bool: ...
+    def reseed(self, seed: bytes) -> None: ...
+    def reset_stochastic_state(self) -> None: ...
+    def set_output(self, name: str, value: float) -> None: ...
+    def clear_output(self, name: str) -> None: ...
+    def set_stored_energy_j(self, joules: float | None) -> None: ...
+    def __reduce__(self) -> Never: ...
 
 # ---------------------------------------------------------------------------
 # Equipment types
@@ -4293,6 +4828,7 @@ class DwellingBlueprint:
         in ``overrides.json``, so it does not mark the blueprint edited and a
         replay reproduces it cleanly."""
     def add_equipment(self, obj: Any) -> None: ...
+    def add_custom_equipment(self, factory: Callable[[], CustomEquipment]) -> None: ...
     def validate(self) -> dict[str, Any]:
         """Run the assembly alone and read the resolved model back as a
         dict, with no warm-up and no step: the site with its per-field
@@ -4465,6 +5001,7 @@ class Dwelling:
     def add_pv(self, pv: PV) -> None: ...
     def add_ev(self, ev: EV) -> None: ...
     def add_protocol_bridge(self, bridge: ProtocolBridge) -> None: ...
+    def add_custom_equipment(self, equipment: CustomEquipment) -> None: ...
     def add_ev_with_driver(
         self,
         vehicle_id: VehicleId,
@@ -4477,7 +5014,7 @@ class Dwelling:
         is reported in `take_warnings()`: its control no longer applies."""
         ...
     def replace_equipment(
-        self, name: str, equipment: Battery | PV | EV | ProtocolBridge
+        self, name: str, equipment: Battery | PV | EV | ProtocolBridge | CustomEquipment
     ) -> None: ...
     def update_equipment(
         self,
@@ -4693,6 +5230,12 @@ class ActionPlan:
 # A step whose observation read fails ends that environment with its
 # error: terminated=True, info["error_msg"] holding the error, and its
 # row of the buffer set to NaN; no substitute vector is produced.
+#
+# A failed row (a step failure or an observation failure) carries the
+# exception under info["step_exception"]: the exact original exception
+# object, __traceback__ included, that a custom equipment raised, or the
+# mapped engine exception the single-dwelling path raises for a native
+# failure. Sibling environments are unaffected.
 def batch_step(
     dwellings: list[Dwelling],
     actions: Any | None,

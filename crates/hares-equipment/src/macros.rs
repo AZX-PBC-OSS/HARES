@@ -238,6 +238,18 @@ macro_rules! delegate_equipment {
             fn pv_generation_ac_w(&self) -> Option<f64> {
                 self.$inner.pv_generation_ac_w()
             }
+
+            fn publishes_declared_telemetry_columns(&self) -> bool {
+                self.$inner.publishes_declared_telemetry_columns()
+            }
+
+            fn is_host_equipment(&self) -> bool {
+                self.$inner.is_host_equipment()
+            }
+
+            fn take_pending_error(&mut self) -> Option<hares_types::HaresError> {
+                self.$inner.take_pending_error()
+            }
         }
     };
 }

@@ -510,6 +510,244 @@ the same four snake_case (`daily_profile`, `column_ref`,
 `forced_open` with its `open_fraction`, not a constant schedule, and a
 `kind = "constant"` dict is refused with that guidance.
 
+## Python-implemented equipment
+
+`hares.CustomEquipment` is a subclassable base class for a physical
+model written in Python. A subclass overrides `descriptor()` and
+`step(env, dt_s, ports)` and may override the optional hooks below. The
+model is backed by the engine's own `Equipment` implementation, so it
+participates in every surface a built-in unit does: warm-up, control
+dispatch, telemetry recording, checkpointing and RL batch stepping.
+
+```python
+from hares import (
+    ControlCapabilities,
+    CoreCapabilities,
+    CoreOutput,
+    CustomEquipment,
+    EndUse,
+    EquipmentDescriptor,
+    FuelType,
+    Mode,
+    PortDeclaration,
+    Signal,
+    TelemetryField,
+    ThermalCategory,
+)
+
+
+class HeatPump(CustomEquipment):
+    def __init__(self, rated_w: float = 3000.0):
+        super().__init__()
+        self.rated_w = rated_w
+        self.setpoint_w = 0.0
+
+    def descriptor(self) -> EquipmentDescriptor:
+        return EquipmentDescriptor(
+            name="PyHeatPump",
+            end_use=EndUse.HVAC_HEATING,
+            equipment_type="PyHeatPump",
+            fuel_type=FuelType.Electric,
+            core_capabilities=(
+                CoreCapabilities.ELECTRIC
+                | CoreCapabilities.HAS_MODE
+                | CoreCapabilities.THERMAL
+            ),
+            control_capabilities=ControlCapabilities.POWER_SETPOINT,
+            telemetry_fields=[TelemetryField("power", "kW", "power")],
+        )
+
+    def ports(self):
+        return [PortDeclaration.electrical(), PortDeclaration.thermal(1)]
+
+    def init(self, context):
+        # The final identity is assigned before init runs.
+        assert context.equipment_id != 0
+        return CoreOutput(
+            electric_w=0.0,
+            electric_convention="consumption",
+            operating_mode=Mode.Off,
+            thermal_output_w=0.0,
+        )
+
+    def validate_control(self, signal):
+        match signal:
+            case Signal.PowerSetpoint(active_power_w=watts) if watts < 0.0:
+                raise ValueError("power setpoint must be non-negative")
+            case Signal.PowerSetpoint():
+                pass
+            case _:
+                raise ValueError("unsupported signal")
+
+    def apply_control(self, signal):
+        match signal:
+            case Signal.PowerSetpoint(active_power_w=watts):
+                self.setpoint_w = min(watts, self.rated_w)
+
+    def step(self, env, dt_s, ports):
+        ports.add_electrical(active_power_w=self.setpoint_w)
+        ports.add_thermal(
+            zone=1,
+            sensible_w=self.setpoint_w,
+            category=ThermalCategory.HvacHeating,
+        )
+        self.set_output("power", self.setpoint_w)
+        mode = Mode.Heating if self.setpoint_w > 0.0 else Mode.Off
+        return CoreOutput(
+            electric_w=self.setpoint_w,
+            electric_convention="consumption",
+            operating_mode=mode,
+            thermal_output_w=self.setpoint_w,
+        )
+```
+
+### Registration
+
+A custom equipment joins a dwelling one of two ways.
+
+- `DwellingBlueprint.add_custom_equipment(factory)` registers a zero-argument
+  callable that returns a fresh `CustomEquipment`. The factory is invoked at
+  every assembly (`build()`, `validate()`, `catalogue()`, every
+  `SimulationPlan` segment and `reset_with_seed()`), so each assembly gets
+  its own instance and no mutable state is aliased between them. A
+  non-callable is refused eagerly with `TypeError`.
+- `Dwelling.add_custom_equipment(equipment)` registers a built instance
+  directly, and `Dwelling.replace_equipment(name, equipment)` replaces an
+  existing unit (including a custom one) by name. Both assign the final
+  equipment id, inject the resolved electrical service and run `init`
+  before the roster commits, so a rejected candidate leaves the dwelling
+  unchanged.
+
+An instance is owned by exactly one dwelling: registering an already
+attached instance fails with `ValueError`, and the instance is released when
+its dwelling drops it, so a removed instance can be registered again.
+Registration is rejected once recording has started (`ValueError`), because
+the column set is frozen when the first row is recorded.
+`DwellingBlueprint.equipment_names()` never invokes a registered factory.
+
+### Environment and initialization views
+
+The hooks receive frozen, typed views. `EnvironmentView` exposes `zones` (a
+tuple of `ZoneView`), `zone(zone_id)` (raising `KeyError` for an unknown
+zone), `weather`, `grid`, `electrical`, `price_signal`, `current_time` and
+`time_res_s`; every sub-view is read-only and carries SI floats.
+`EquipmentInitContext` carries the assigned `equipment_id`, `name`, `zone`,
+`electrical_bus_id`, `zone_ids`, `nominal_voltage_v`,
+`nominal_frequency_hz` and the optional `rng_seed`.
+
+`init(context)` runs once at registration. It may return `None` only when an
+empty `CoreOutput` already satisfies the declared `CoreCapabilities`;
+otherwise it must return the initial output, which is validated against the
+descriptor immediately. `step(env, dt_s, ports)` runs every timestep and
+returns the step's `CoreOutput`.
+
+### Ports and staged output
+
+`ports()` declares the equipment's connections, and `step` writes through
+the transactional `StepPorts` handle:
+
+- `add_electrical(active_power_w, reactive_power_var=0.0, *, bus_id=0)`,
+  `add_thermal(zone, *, sensible_w=0.0, radiant_w=0.0, latent_w=0.0,
+  category=ThermalCategory.InternalGain)`, `add_shortwave(zone, shortwave_w)`,
+  `add_humidity(zone, moisture_mass_flow_kg_s)` and
+  `add_fuel(fuel_type, consumption_w)`.
+- `bus_load_w`, `bus_generation_w`, `bus_net_active_w` and
+  `bus_reactive_var` read the pre-step bus totals.
+
+Every contribution is validated eagerly at the call site (for an exact
+traceback) and committed only after the whole hook succeeded and the
+`CoreOutput` and ports pass the engine's contract checks. An exception, a
+contract violation or a panic leaves the engine's port slots and the
+previously committed `CoreOutput`, telemetry and stored energy untouched,
+and ends the run. Mutations the hook already made to its own Python
+attributes are not rolled back. A handle leaked past `step` refuses further
+writes with `RuntimeError`.
+
+`set_output(name, value)` publishes one declared telemetry field for the
+current hook, `clear_output(name)` withdraws a declared nullable field and
+`set_stored_energy_j(joules)` stages the equipment's stored energy. An
+unknown name raises `KeyError`; a non-finite value raises `ValueError`; and
+clearing a non-nullable field raises `ValueError`. Every step must stage a
+complete publication: an omitted nullable field is recorded as Arrow null
+(no stale carry-forward) and an omitted non-nullable field fails closed.
+
+### Control dispatch
+
+A custom equipment declares the signals it accepts through
+`control_capabilities`, and an `Actor` dispatches to it by name with a
+`DispatchRequest` (for example
+`DispatchRequest.power_setpoint(target="PyHeatPump", active_power_w=2000.0)`).
+The engine's Rust capability check runs first; `validate_control(signal)` is
+the read-only pre-flight hook and `apply_control(signal)` applies the
+signal. Both receive an inspectable `hares.Signal` and can pattern-match it
+(`case Signal.PowerSetpoint(active_power_w=watts):`). Declaring control
+capabilities without overriding `apply_control` is refused with
+`HaresEquipmentError`, and an unoverridden `prepare_control` is a no-op, so
+a simple model is not called twice per step. As for built-in equipment,
+`apply_control` must be overwrite-safe and idempotent: an immediate
+`EvPlugIn` is applied eagerly and again when its queued request drains. A
+Python exception raised in a control hook propagates immediately with its
+type, arguments and full `__traceback__`.
+
+### Telemetry columns
+
+Every field a custom equipment declares in `descriptor().telemetry_fields`
+enters the output catalogue as `equipment:{name}:{field}` at
+`min_verbosity = 0` (present at every verbosity), in declared order, with
+the declared unit, kind, aggregation, sampling and nullable flags. A value
+passed to `set_output` is in SI; the report writer applies the single
+declared-unit conversion, so a field declared in `kW` records 1500 W as
+`1.5`. The column's Arrow schema metadata carries `unit` and
+`unit_source = "telemetry_field"`, and a named
+`Selection.named(["equipment:PyHeatPump:power"])` report resolves the same
+column. A duplicate or reserved column name fails closed at registration.
+
+### Checkpointing
+
+A custom equipment's state rides the dwelling checkpoint inside an opaque
+envelope, without changing the global checkpoint version. `save_state()`
+returns the model's bytes (the default returns `b""`), `load_state(state)`
+restores them (the default accepts only `b""`), and `checkpoint_version()`
+versions that payload (the default is `1`). The adapter validates the
+envelope's magic, CRC, version and a deterministic descriptor fingerprint
+before the subclass's `load_state` sees its bytes. A failed restore rolls
+back the adapter's caches and the instance's built-in attribute containers;
+internals of custom objects held in attributes and state stored only in
+`__slots__` are outside that rollback boundary. `uses_rng_stream()` opts
+into an assigned random stream, which `reseed(seed)` re-derives;
+`reset_stochastic_state()` rewinds stochastic schedule state and runs during
+warm-up. A `CustomEquipment` cannot be pickled, and neither can a dwelling
+carrying one: rebuild and re-register instead.
+
+A full dwelling checkpoint preserves the custom equipment's Python state and
+adapter caches. `SimulationPlan` has different semantics: every segment
+assembles fresh equipment from its blueprint and transfers only the building
+state, so custom equipment starts each segment with a fresh instance rather
+than resuming the previous segment's equipment checkpoint.
+
+### Version 1 boundaries
+
+Version 1 fails closed on surfaces without a blueprint allocation path:
+fluid and custom-domain ports fail at declaration or registration,
+island-forming sources, integrated DC PV, autosizing and ZIP models remain
+unsupported via their fail-closed defaults, and coordinated site export/PV
+allowances are enforced during the step invariant pass when a dwelling's
+site export limit is exceeded. `Fleet` and `SteppableFleet` are excluded
+because they are constructed from serializable configuration without
+Python-object channels. `Dwelling`, `DwellingBlueprint`, `SimulationPlan`
+and `VecDwellingGymEnv` (both the native batch paths and the pure-Python
+fallback) are fully supported.
+
+### RL batch isolation
+
+When one environment in a `VecDwellingGymEnv` batch carrying a custom
+equipment fails during a step, only that row ends: it reports
+`terminated=True`, `info["error"] == True`, `info["error_msg"]`, and
+`info["step_exception"]` holding the exact original Python exception object
+with its `__traceback__`. Sibling environments step on unaffected, across
+the native `batch_step`, the planned `batch_step_with_plan` and the
+pure-Python fallback paths.
+
 ## EV driver mode
 
 `EV` takes a keyword-only `driver_mode` and reports the configured value
@@ -573,9 +811,13 @@ that buffer by default; a `VecDwellingGymEnv` constructed with
 Two contracts the batched step inherits from the engine. A step whose
 observation read fails ends that environment with its error:
 `terminated=True`, the error named in `info["error_msg"]`, and its row of
-the buffer set to NaN. And a Python actor's publication made outside
-`decide()` lands at the next drain (the next `decide()`'s return); one
-made after the last drain is dropped.
+the buffer set to NaN. A failed row also carries the Python exception
+under `info["step_exception"]`: the exact original exception object a
+custom equipment raised (its `__traceback__` included), or the mapped
+engine exception the single-dwelling path raises for a native failure,
+while the sibling environments step on. And a Python actor's publication
+made outside `decide()` lands at the next drain (the next `decide()`'s
+return); one made after the last drain is dropped.
 
 The episode's lifecycle surface on the dwelling: `snapshot_state()` returns
 the episode's state as the checkpoint blob (the checkpoint's own versioned

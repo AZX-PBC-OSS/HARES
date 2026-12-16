@@ -21,6 +21,10 @@ crate-type = ["cdylib", "rlib"]
 name = "rl_batch_step"
 harness = false
 
+[[bench]]
+name = "python_equipment"
+harness = false
+
 [build-dependencies]
 # Version-locked to the pyo3 in use; provides the resolved interpreter's
 # lib dir for the test/dev rpath (see build.rs). Since pyo3-build-config 0.29
@@ -50,6 +54,7 @@ rand_chacha = { workspace = true }
 rayon = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 tracing = { workspace = true }
 uom.workspace = true
 

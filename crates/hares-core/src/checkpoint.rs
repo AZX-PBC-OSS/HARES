@@ -262,14 +262,16 @@ pub struct DwellingCheckpoint {
     pub format_version: u32,
     pub bldg_id: i64,
     pub timestep_index: u64,
-    /// The environment's actor-facing equipment snapshots, carried
-    /// exactly: the previous step's telemetry and typed core outputs the
-    /// actors read. Rebuilding them from the restored equipment would
-    /// hand the actors the equipment's committed state where the saved
-    /// run's actors read the freshest committed snapshot at save time -
-    /// a different thing whenever an equipment's telemetry and its
-    /// committed state diverge (an init-time default never stepped) - so
-    /// the restore overwrites the maps with these.
+    /// The environment's actor-facing equipment snapshots: the previous
+    /// step's telemetry and typed core outputs the actors read. Rebuilding
+    /// them from the restored equipment would hand the actors the
+    /// equipment's committed state where the saved run's actors read the
+    /// freshest committed snapshot at save time - a different thing
+    /// whenever an equipment's telemetry and its committed state diverge
+    /// (an init-time default never stepped) - so the restore overwrites the
+    /// maps with these. A host equipment's nullable telemetry withdrawal
+    /// is encoded as an omitted channel: its private NaN marker cannot
+    /// ride JSON, and an absent key has the same `get` semantics.
     #[serde(default)]
     pub env_equipment_telemetry: std::collections::HashMap<String, hares_types::Telemetry>,
     #[serde(default)]

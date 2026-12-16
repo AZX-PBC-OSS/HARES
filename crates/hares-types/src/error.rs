@@ -16,6 +16,18 @@ pub enum HaresError {
     Envelope(String),
     #[error("equipment error: {0}")]
     Equipment(String),
+    /// A host-implemented equipment failed during one of its trait
+    /// operations, carrying the equipment's name, the operation, and the
+    /// equipment's own message. Distinct from `Equipment`, which
+    /// classifies a configuration or capability problem: the engine treats
+    /// a host-equipment failure as fail-closed and preserves the message
+    /// for the caller rather than folding it into the step-failure budget.
+    #[error("host equipment '{equipment}' failed in {operation}: {message}")]
+    HostEquipment {
+        equipment: String,
+        operation: String,
+        message: String,
+    },
     #[error("io error: {0}")]
     Io(String),
     #[error("control error: {0}")]
@@ -252,6 +264,11 @@ mod tests {
             HaresError::Physics("invalid timestep".to_string()),
             HaresError::Envelope("missing surface".to_string()),
             HaresError::Equipment("unknown id".to_string()),
+            HaresError::HostEquipment {
+                equipment: "MyHeater".to_string(),
+                operation: "step".to_string(),
+                message: "the pump is dry".to_string(),
+            },
             HaresError::Io("file not found".to_string()),
             HaresError::Control("unsupported signal".to_string()),
             HaresError::Dwelling("missing window U-factor".to_string()),
@@ -312,8 +329,7 @@ mod tests {
 
     /// Verify the deprecated Physics variant still serializes and deserializes
     /// correctly. The variant must remain in the enum for compatibility with
-    /// existing serialized data and for future hares-physics crate retrofitting
-    /// (see T-0145).
+    /// existing serialized data and for future hares-physics crate retrofitting.
     #[test]
     fn deprecated_physics_variant_round_trips_through_json() {
         let err = HaresError::Physics("physically impossible temperature".to_string());

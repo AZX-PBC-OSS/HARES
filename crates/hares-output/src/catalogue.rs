@@ -86,6 +86,19 @@ pub enum CatalogueError {
     /// A catalogue built from no variables at all.
     #[error("a catalogue must carry variables: the definitions list is empty")]
     NoVariables,
+    /// A host-equipment declared telemetry column whose generated name
+    /// collides with a reserved aggregate column name. Emitted columns
+    /// must never take over the aggregate namespace, so the catalogue
+    /// refuses rather than silently skipping the column.
+    #[error(
+        "host-equipment telemetry column '{name}' from {origin} collides with a reserved output column name"
+    )]
+    ReservedName {
+        /// The generated column name that collided.
+        name: String,
+        /// The declaring equipment's source tag.
+        origin: String,
+    },
 }
 
 /// Where a catalogue variable comes from.
@@ -300,6 +313,12 @@ pub struct CatalogueEquipment {
     /// array, so the catalogue emits `"PV End Use Electric Power (kW)"` for
     /// a hybrid-only home that carries no standalone PV equipment.
     pub has_integrated_dc_pv: bool,
+    /// Whether the equipment publishes its declared `TelemetryField`s as
+    /// per-instance output columns (`equipment:{instance}:{field}`) at
+    /// every verbosity. Read from
+    /// [`hares_equipment::Equipment::publishes_declared_telemetry_columns`];
+    /// `false` for every built-in equipment, so no built-in schema changes.
+    pub publishes_declared_telemetry_columns: bool,
 }
 
 /// One actor's catalogue input: its registered name and typed declarations.
@@ -350,7 +369,9 @@ pub struct Catalogue {
     index: HashMap<String, usize>,
     /// Column name → the telemetry key the column's value is read from at
     /// record time, for the per-equipment telemetry-derived columns only.
-    telemetry_keys: HashMap<String, &'static str>,
+    /// Static-table columns carry a borrowed key; host-equipment declared
+    /// columns carry their declared field name, owned per instance.
+    telemetry_keys: HashMap<String, Cow<'static, str>>,
     /// The instance-qualified equipment names the catalogue was built from,
     /// in order; the schema metadata derivation (the lighting-created
     /// flags) reads them.
@@ -379,8 +400,8 @@ impl Catalogue {
     /// time, for the per-equipment telemetry-derived columns. The core
     /// output, dwelling, zone and actor columns read no telemetry key.
     #[must_use]
-    pub fn telemetry_key(&self, column: &str) -> Option<&'static str> {
-        self.telemetry_keys.get(column).copied()
+    pub fn telemetry_key(&self, column: &str) -> Option<&str> {
+        self.telemetry_keys.get(column).map(Cow::as_ref)
     }
 
     /// The instance-qualified equipment names the catalogue was built from.
@@ -620,13 +641,19 @@ impl Catalogue {
 pub fn build_catalogue(input: &CatalogueInput) -> Result<Catalogue, CatalogueError> {
     let mut defs: Vec<VariableDef> = Vec::new();
     let mut tags: Vec<VarTag> = Vec::new();
-    let mut telemetry_keys: HashMap<String, &'static str> = HashMap::new();
+    let mut telemetry_keys: HashMap<String, Cow<'static, str>> = HashMap::new();
 
     // The merged declaration table: one telemetry key, one declaration. Two
     // equipment declaring the same key with different properties contradict
-    // each other: an assembly error naming both.
+    // each other: an assembly error naming both. Host equipment's declared
+    // fields are namespaced per instance (`equipment:{instance}:{field}`),
+    // not workspace-global keys, so they do not enter this table; the
+    // per-instance columns carry their own declaration verbatim.
     let mut declared: HashMap<&str, (String, &TelemetryField)> = HashMap::new();
     for eq in &input.equipment {
+        if eq.publishes_declared_telemetry_columns {
+            continue;
+        }
         let tag = equipment_tag(eq);
         for field in &eq.telemetry {
             match declared.get(field.name.as_ref()) {
@@ -1142,6 +1169,48 @@ pub fn build_catalogue(input: &CatalogueInput) -> Result<Catalogue, CatalogueErr
         }
     }
 
+    // ── Host-equipment declared telemetry columns ─────────────────────────
+    // A host-implemented equipment that publishes its declared
+    // `TelemetryField`s gets one `equipment:{instance}:{field}` column per
+    // declared field, in declared order, present at every verbosity (the
+    // actor columns' contract). The column carries the field's own unit,
+    // kind, aggregation, sampling, nullability and description, and the
+    // owning equipment's id as its source, so the row bindings and the unit
+    // enrichment resolve it without a name classifier. Built-in equipment
+    // declares through the static tables above, so no built-in schema
+    // changes.
+    for (eq, name) in &instances {
+        if !eq.publishes_declared_telemetry_columns {
+            continue;
+        }
+        for field in &eq.telemetry {
+            let col_name = format!("equipment:{name}:{}", field.name);
+            if is_reserved_output_column_name(&col_name) {
+                return Err(CatalogueError::ReservedName {
+                    name: col_name,
+                    origin: equipment_tag(eq),
+                });
+            }
+            telemetry_keys.insert(col_name.clone(), field.name.clone());
+            push_traced(
+                &mut defs,
+                &mut tags,
+                VariableDef {
+                    name: Cow::Owned(col_name),
+                    unit: field.unit,
+                    kind: field.kind.clone(),
+                    aggregation: field.aggregation,
+                    sampling: field.sampling,
+                    nullable: field.nullable,
+                    source: VariableSource::Equipment(eq.id),
+                    description: field.description.clone(),
+                },
+                0,
+                false,
+            )?;
+        }
+    }
+
     // ── Actor columns: appended last, present at every verbosity ───────────
     for actor in &input.actors {
         let mut keys: Vec<&TelemetryField> = actor.output_variables.iter().collect();
@@ -1373,19 +1442,30 @@ fn fields_contradict(a: &TelemetryField, b: &TelemetryField) -> bool {
 }
 
 /// Builds one telemetry-derived column for one equipment instance: the
-/// static table's declaration, checked against the merged declaration of
-/// the telemetry key the column reads. A contradiction is an assembly
-/// error naming both sides. Records the column's telemetry key for the
-/// schema-enrichment check.
+/// static table's declaration, checked against the declaration of the
+/// telemetry key the column reads. Built-ins use the merged declaration;
+/// publishing hosts use their own per-instance declaration. A contradiction
+/// is an assembly error naming both sides. Records the column's telemetry key
+/// for the schema-enrichment check.
 fn telemetry_variable(
     t: &TelemetryColumn,
     name: &str,
     eq: &CatalogueEquipment,
     declared: &HashMap<&str, (String, &TelemetryField)>,
-    telemetry_keys: &mut HashMap<String, &'static str>,
+    telemetry_keys: &mut HashMap<String, Cow<'static, str>>,
 ) -> Result<VariableDef, CatalogueError> {
     let def = variable_for(t.def.clone(), &format!("{name} {}", t.suffix), eq.id);
-    if let Some((first_tag, field)) = declared.get(t.key)
+    // Host fields stay out of the cross-equipment declaration table, but a
+    // host's static family columns must still agree with its own field.
+    let declaration = if eq.publishes_declared_telemetry_columns {
+        eq.telemetry
+            .iter()
+            .find(|field| field.name.as_ref() == t.key)
+            .map(|field| (equipment_tag(eq), field))
+    } else {
+        declared.get(t.key).cloned()
+    };
+    if let Some((first_tag, field)) = declaration
         && column_field_contradiction(&def, field)
     {
         return Err(CatalogueError::DeclarationConflict {
@@ -1399,12 +1479,12 @@ fn telemetry_variable(
             second: format!("{first_tag} declares {}", field_summary(field)),
         });
     }
-    telemetry_keys.insert(def.name.to_string(), t.key);
+    telemetry_keys.insert(def.name.to_string(), Cow::Borrowed(t.key));
     Ok(def)
 }
 
-/// Whether a column's declaration and the merged declaration of the
-/// telemetry key it reads disagree on any semantic property. Prose (the
+/// Whether a column's declaration and the declaration of the telemetry key
+/// it reads disagree on any semantic property. Prose (the
 /// description) may differ; the unit, kind, aggregation, sampling and
 /// nullability may not.
 fn column_field_contradiction(def: &VariableDef, field: &TelemetryField) -> bool {
@@ -3163,6 +3243,7 @@ pub fn build_schema_for_specs(
                     core_capabilities,
                     telemetry,
                     has_integrated_dc_pv: false,
+                    publishes_declared_telemetry_columns: false,
                 }
             })
             .collect(),
@@ -3362,6 +3443,353 @@ mod digest_tests {
         assert!(
             matches!(err, CatalogueError::NoVariables),
             "the empty list is the no-variables error: {err}"
+        );
+    }
+}
+
+/// Host-implemented equipment's declared telemetry columns: the opt-in
+/// emission, its metadata preservation, and the fail-closed collision
+/// checks.
+#[cfg(test)]
+mod host_equipment_columns_tests {
+    use std::borrow::Cow;
+
+    use hares_types::{
+        Aggregation, CoreCapabilities, EndUse, EquipmentId, FuelType, Sampling, TelemetryField,
+        Unit, VariableKind,
+    };
+
+    use super::{
+        CatalogueEquipment, CatalogueError, CatalogueInput, VariableSource, build_catalogue,
+        build_schema,
+    };
+
+    fn field(
+        name: &'static str,
+        unit: Unit,
+        kind: VariableKind,
+        aggregation: Aggregation,
+        sampling: Sampling,
+        nullable: bool,
+    ) -> TelemetryField {
+        TelemetryField {
+            name: Cow::Borrowed(name),
+            unit,
+            kind,
+            aggregation,
+            sampling,
+            nullable,
+            description: Cow::Borrowed("a host-declared channel"),
+        }
+    }
+
+    fn host_equipment(
+        name: &str,
+        id: u32,
+        instance_name: Option<&str>,
+        publishes: bool,
+        telemetry: Vec<TelemetryField>,
+    ) -> CatalogueEquipment {
+        CatalogueEquipment {
+            name: name.to_string(),
+            instance_name: instance_name.map(str::to_string),
+            id: EquipmentId(id),
+            fuel: FuelType::Electric,
+            end_use: EndUse::OTHER,
+            core_capabilities: CoreCapabilities::empty(),
+            telemetry,
+            has_integrated_dc_pv: false,
+            publishes_declared_telemetry_columns: publishes,
+        }
+    }
+
+    fn catalogue_input(equipment: Vec<CatalogueEquipment>) -> CatalogueInput {
+        CatalogueInput {
+            equipment,
+            zones: Vec::new(),
+            actors: Vec::new(),
+            buses: Vec::new(),
+            island_components: Vec::new(),
+            has_immediate_transfer: false,
+        }
+    }
+
+    fn declared_fields() -> Vec<TelemetryField> {
+        vec![
+            field(
+                "heat_power",
+                Unit::Watt,
+                VariableKind::Power,
+                Aggregation::Mean,
+                Sampling::IntervalMean,
+                false,
+            ),
+            field(
+                "soc",
+                Unit::Dimensionless,
+                VariableKind::Ratio,
+                Aggregation::Mean,
+                Sampling::InstantAtEnd,
+                true,
+            ),
+        ]
+    }
+
+    #[test]
+    fn host_declared_columns_are_emitted_at_every_verbosity_in_declared_order() {
+        let input = catalogue_input(vec![host_equipment(
+            "MyHeater",
+            1,
+            None,
+            true,
+            declared_fields(),
+        )]);
+        let catalogue = build_catalogue(&input).expect("the host catalogue builds");
+
+        let power = catalogue
+            .resolve("equipment:MyHeater:heat_power")
+            .expect("the declared power column is catalogued");
+        assert_eq!(power.unit, Unit::Watt, "the field's unit is preserved");
+        assert_eq!(power.kind, VariableKind::Power);
+        assert_eq!(power.aggregation, Aggregation::Mean);
+        assert_eq!(power.sampling, Sampling::IntervalMean);
+        assert!(!power.nullable, "the field's nullability is preserved");
+        assert_eq!(power.description, "a host-declared channel");
+        assert_eq!(
+            power.source,
+            VariableSource::Equipment(EquipmentId(1)),
+            "the column's source is the owning equipment's id"
+        );
+        assert_eq!(
+            catalogue.tag("equipment:MyHeater:heat_power"),
+            Some((0, false)),
+            "host columns are present at every verbosity"
+        );
+        assert_eq!(
+            catalogue.telemetry_key("equipment:MyHeater:heat_power"),
+            Some("heat_power"),
+            "the column reads its declared field's key"
+        );
+        let soc = catalogue
+            .resolve("equipment:MyHeater:soc")
+            .expect("the declared state column is catalogued");
+        assert_eq!(soc.unit, Unit::Dimensionless);
+        assert_eq!(soc.kind, VariableKind::Ratio);
+        assert_eq!(soc.aggregation, Aggregation::Mean);
+        assert_eq!(soc.sampling, Sampling::InstantAtEnd);
+        assert!(soc.nullable, "the nullable field stays nullable");
+        assert_eq!(soc.description, "a host-declared channel");
+
+        // Declared order is preserved in schema order.
+        let names: Vec<&str> = catalogue
+            .variables()
+            .iter()
+            .map(|v| v.name.as_ref())
+            .collect();
+        let power_pos = names
+            .iter()
+            .position(|n| *n == "equipment:MyHeater:heat_power")
+            .expect("power column present");
+        let soc_pos = names
+            .iter()
+            .position(|n| *n == "equipment:MyHeater:soc")
+            .expect("soc column present");
+        assert!(
+            power_pos < soc_pos,
+            "columns follow the field declaration order"
+        );
+
+        // Present at verbosity 0, with the declared unit in the Arrow
+        // schema's metadata.
+        let schema = build_schema(&catalogue, 0, false);
+        let power_field = schema
+            .field_with_name("equipment:MyHeater:heat_power")
+            .expect("the host column is in the verbosity-0 schema");
+        assert_eq!(
+            power_field.metadata().get("unit").map(String::as_str),
+            Some("W")
+        );
+        assert!(schema.field_with_name("equipment:MyHeater:soc").is_ok());
+    }
+
+    #[test]
+    fn host_declared_columns_preserve_enum_labels_and_across_homes_metadata() {
+        let input = catalogue_input(vec![host_equipment(
+            "MyHeater",
+            1,
+            None,
+            true,
+            vec![
+                TelemetryField::code_code("mode", &["off", "low", "high"], "operating mode"),
+                TelemetryField::stock_kwh("stored", "stored energy"),
+            ],
+        )]);
+        let catalogue = build_catalogue(&input).expect("the host catalogue builds");
+        let mode_def = catalogue
+            .resolve("equipment:MyHeater:mode")
+            .expect("the enum declaration is catalogued");
+        assert_eq!(
+            mode_def.kind,
+            TelemetryField::code_code("mode", &["off", "low", "high"], "operating mode").kind,
+            "the complete enum label table is preserved, not only its count"
+        );
+        assert_eq!(mode_def.description, "operating mode");
+        let stored_def = catalogue
+            .resolve("equipment:MyHeater:stored")
+            .expect("the stock declaration is catalogued");
+        assert_eq!(
+            stored_def.kind,
+            TelemetryField::stock_kwh("stored", "stored energy").kind
+        );
+        assert_eq!(stored_def.description, "stored energy");
+        let schema = build_schema(&catalogue, 0, false);
+        let mode = schema
+            .field_with_name("equipment:MyHeater:mode")
+            .expect("the enum column is in the schema");
+        assert_eq!(
+            mode.metadata().get("enum_labels").map(String::as_str),
+            Some("3"),
+            "the field's enum label count reaches the schema metadata"
+        );
+        let stored = schema
+            .field_with_name("equipment:MyHeater:stored")
+            .expect("the quantity column is in the schema");
+        assert_eq!(
+            stored.metadata().get("across_homes").map(String::as_str),
+            Some("sum"),
+            "the field's across-homes rule reaches the schema metadata"
+        );
+    }
+
+    #[test]
+    fn host_declared_column_resolves_under_a_named_selection() {
+        let input = catalogue_input(vec![host_equipment(
+            "MyHeater",
+            1,
+            None,
+            true,
+            declared_fields(),
+        )]);
+        let catalogue = build_catalogue(&input).expect("the host catalogue builds");
+        let resolved = crate::resolve_selection(
+            &hares_input::Selection::Named(vec!["equipment:MyHeater:heat_power".to_string()]),
+            &catalogue,
+        )
+        .expect("the host column resolves by name");
+        assert_eq!(resolved, vec!["equipment:MyHeater:heat_power"]);
+    }
+
+    #[test]
+    fn built_in_equipment_emits_no_host_declared_columns() {
+        let input = catalogue_input(vec![host_equipment(
+            "MyHeater",
+            1,
+            None,
+            false,
+            declared_fields(),
+        )]);
+        let catalogue = build_catalogue(&input).expect("the built-in catalogue builds");
+        assert!(
+            catalogue.resolve("equipment:MyHeater:heat_power").is_none(),
+            "equipment that does not opt in emits no per-instance declared columns"
+        );
+        assert!(
+            catalogue
+                .variables()
+                .iter()
+                .all(|v| !v.name.starts_with("equipment:")),
+            "no built-in catalogue variable lives in the host namespace"
+        );
+    }
+
+    #[test]
+    fn duplicate_host_declared_field_names_fail_closed() {
+        // One host equipment declaring the same field name twice produces
+        // the same `equipment:{instance}:{field}` column twice; the
+        // catalogue refuses rather than silently dropping one.
+        let input = catalogue_input(vec![host_equipment(
+            "MyHeater",
+            1,
+            None,
+            true,
+            vec![
+                field(
+                    "heat_power",
+                    Unit::Watt,
+                    VariableKind::Power,
+                    Aggregation::Mean,
+                    Sampling::IntervalMean,
+                    false,
+                ),
+                field(
+                    "heat_power",
+                    Unit::Watt,
+                    VariableKind::Power,
+                    Aggregation::Mean,
+                    Sampling::IntervalMean,
+                    false,
+                ),
+            ],
+        )]);
+        let err = build_catalogue(&input).expect_err("a duplicate host column name is refused");
+        assert!(
+            matches!(err, CatalogueError::DuplicateName { ref name, .. } if name == "equipment:MyHeater:heat_power"),
+            "the error names the colliding host column: {err}"
+        );
+    }
+
+    #[test]
+    fn host_static_columns_validate_against_their_own_declaration() {
+        let mut equipment = host_equipment(
+            "EV",
+            1,
+            None,
+            true,
+            vec![TelemetryField::ratio(
+                "connection_state",
+                "contradicts the static enum declaration",
+            )],
+        );
+        equipment.end_use = EndUse::EV;
+
+        let err = build_catalogue(&catalogue_input(vec![equipment]))
+            .expect_err("the host declaration contradicts its static EV column");
+        assert!(
+            matches!(err, CatalogueError::DeclarationConflict { ref key, .. } if key == "connection_state"),
+            "the error names the contradicted key: {err}"
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains("EV Connection State (-)") && message.contains("equipment:1 (EV)"),
+            "the error names the static column and its host: {message}"
+        );
+    }
+
+    #[test]
+    fn host_field_named_like_an_aggregate_stays_namespaced() {
+        // The `equipment:` prefix keeps the host namespace disjoint from
+        // the reserved aggregate namespace, so a field named like an
+        // aggregate cannot take over the aggregate column.
+        let input = catalogue_input(vec![host_equipment(
+            "MyHeater",
+            1,
+            None,
+            true,
+            vec![field(
+                "Total Electric Power (kW)",
+                Unit::Kilowatt,
+                VariableKind::Power,
+                Aggregation::Mean,
+                Sampling::IntervalMean,
+                false,
+            )],
+        )]);
+        let catalogue = build_catalogue(&input).expect("the namespaced host column builds");
+        assert!(
+            catalogue
+                .resolve("equipment:MyHeater:Total Electric Power (kW)")
+                .is_some(),
+            "the reserved-looking field name is namespaced, not reserved"
         );
     }
 }

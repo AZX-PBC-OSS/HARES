@@ -1,7 +1,7 @@
 """Tests for ControlSignal Python bindings."""
 
 from collections.abc import Callable
-from typing import cast
+from typing import assert_type, cast
 
 import pytest
 
@@ -907,6 +907,88 @@ class TestNewSignalConstructors:
     def test_max_capacity_fraction(self):
         sig = Signal.max_capacity_fraction(0.5)
         assert "MaxCapacityFraction" in repr(sig)
+
+    def test_charge_power_limit(self):
+        sig = Signal.charge_power_limit(max_charge_w=2500.0)
+        assert "ChargePowerLimit" in repr(sig)
+
+    def test_charge_power_limit_defaults_to_clearing(self):
+        sig = Signal.charge_power_limit()
+        assert "ChargePowerLimit" in repr(sig)
+
+    def test_charge_power_limit_rejects_non_finite(self):
+        with pytest.raises(ValueError, match="max_charge_w"):
+            Signal.charge_power_limit(max_charge_w=float("nan"))
+
+    def test_charge_power_limit_rejects_negative(self):
+        with pytest.raises(ValueError, match="max_charge_w"):
+            Signal.charge_power_limit(max_charge_w=-1.0)
+
+    def test_non_hvac_zone_input(self):
+        sig = Signal.non_hvac_zone_input(zone=2, watts=250.0)
+        assert "NonHvacZoneInput" in repr(sig)
+
+    def test_non_hvac_zone_input_rejects_non_finite(self):
+        with pytest.raises(ValueError, match="watts"):
+            Signal.non_hvac_zone_input(zone=2, watts=float("inf"))
+
+
+class TestSignalPatternMatching:
+    """A dispatched Signal is inspectable through structural pattern matching:
+    each variant is a nested class with the variant's fields."""
+
+    def test_power_setpoint_matches_by_keyword(self):
+        signal = Signal.power_setpoint(active_power_w=1500.0, reactive_power_var=100.0)
+        match signal:
+            case Signal.PowerSetpoint(active_power_w=active_power_w):
+                assert active_power_w == 1500.0
+            case _:
+                pytest.fail("the PowerSetpoint variant must match")
+
+    def test_power_setpoint_matches_positionally(self):
+        signal = Signal.power_setpoint(active_power_w=1500.0)
+        match signal:
+            case Signal.PowerSetpoint(active_power_w, reactive_power_var):
+                assert active_power_w == 1500.0
+                assert reactive_power_var is None
+            case _:
+                pytest.fail("the PowerSetpoint variant must match")
+
+    def test_charge_power_limit_matches_its_payload(self):
+        signal = Signal.charge_power_limit(max_charge_w=2500.0)
+        match signal:
+            case Signal.ChargePowerLimit(max_charge_w=max_charge_w):
+                assert max_charge_w == 2500.0
+            case _:
+                pytest.fail("the ChargePowerLimit variant must match")
+
+    def test_non_hvac_zone_input_matches_its_payload(self):
+        signal = Signal.non_hvac_zone_input(zone=3, watts=400.0)
+        match signal:
+            case Signal.NonHvacZoneInput(zone=zone, watts=watts):
+                assert zone == 3
+                assert watts == 400.0
+            case _:
+                pytest.fail("the NonHvacZoneInput variant must match")
+
+    def test_protocol_native_payload_is_bytes(self):
+        signal = Signal.protocol_native(17, b"\xaa\xbb")
+        match signal:
+            case Signal.ProtocolNative(payload=payload):
+                assert_type(payload, bytes)
+                assert payload == b"\xaa\xbb"
+            case _:
+                pytest.fail("the ProtocolNative variant must match")
+
+    def test_a_different_variant_falls_through(self):
+        signal = Signal.load_fraction(0.5)
+        match signal:
+            case Signal.PowerSetpoint():
+                pytest.fail("a LoadFraction must not match PowerSetpoint")
+            case Signal.LoadFraction(fraction=fraction):
+                assert fraction == 0.5
+            case _:
+                pytest.fail("the LoadFraction variant must match")
 
 
 class TestNewDispatchRequestConstructors:

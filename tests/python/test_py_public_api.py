@@ -101,6 +101,88 @@ class TestTypedHandles:
         assert_type(d, dict[str, Any])
         assert d["active_power_w"] == 3000.0
 
+    def test_equipment_declaration_handles(self) -> None:
+        caps = hares.CoreCapabilities.from_list(["ELECTRIC", "HAS_MODE"])
+        assert_type(caps, hares.CoreCapabilities)
+        assert_type(hares.CoreCapabilities.none(), hares.CoreCapabilities)
+        assert_type(
+            hares.CoreCapabilities.ELECTRIC | hares.CoreCapabilities.HAS_MODE,
+            hares.CoreCapabilities,
+        )
+        assert hares.CoreCapabilities.ELECTRIC in caps
+
+        port = hares.PortDeclaration.electrical(bus_id=0)
+        assert_type(port, hares.PortDeclaration)
+        assert_type(port.port_type, hares.PortType)
+        assert_type(port.zone, int | None)
+        assert_type(port.electrical_bus_id, int | None)
+        assert_type(port.fluid_type, hares.FluidType | None)
+        assert_type(hares.PortType.Thermal, hares.PortType)
+        assert_type(hares.PortDirection.Source, hares.PortDirection)
+        assert_type(hares.ThermalCategory.InternalGain, hares.ThermalCategory)
+
+        field = hares.TelemetryField("efficiency", "fraction", "ratio")
+        assert_type(field, hares.TelemetryField)
+        assert_type(field.name, str)
+        assert_type(field.unit, str)
+        assert_type(field.kind, str)
+        assert_type(field.aggregation, str | None)
+        assert_type(field.across_homes, str | None)
+        assert_type(field.sampling, str)
+        assert_type(field.nullable, bool)
+        assert_type(field.enum_labels, list[str] | None)
+        assert_type(field.description, str)
+
+        descriptor = hares.EquipmentDescriptor(
+            name="Plant",
+            end_use=hares.EndUse.OTHER,
+            equipment_type="PyPlant",
+            core_capabilities=caps,
+            telemetry_fields=[field],
+        )
+        assert_type(descriptor, hares.EquipmentDescriptor)
+        assert_type(descriptor.core_capabilities, hares.CoreCapabilities)
+        assert_type(descriptor.control_capabilities, hares.ControlCapabilities)
+        assert_type(descriptor.zone_type, str | None)
+        assert_type(descriptor.telemetry_fields, list[hares.TelemetryField])
+        assert descriptor.core_capabilities is not None
+
+        output = hares.CoreOutput(electric_w=1000.0, electric_convention="generation")
+        assert_type(output, hares.CoreOutput)
+        assert_type(output.electric_w, float | None)
+        assert_type(output.electric_convention, str | None)
+        assert_type(output.cop, float | None)
+        assert_type(output.speed_index, int | None)
+        assert_type(output.thermal_output_w, float | None)
+        assert output.electric_w == -1000.0
+
+        signal = hares.Signal.charge_power_limit(max_charge_w=2500.0)
+        assert_type(signal, hares.Signal)
+        match signal:
+            case hares.Signal.ChargePowerLimit(max_charge_w=max_charge_w):
+                assert_type(max_charge_w, float | None)
+                assert max_charge_w == 2500.0
+            case _:
+                pytest.fail("the ChargePowerLimit variant must match")
+
+        zone_input = hares.Signal.non_hvac_zone_input(zone=3, watts=400.0)
+        assert_type(zone_input, hares.Signal)
+        match zone_input:
+            case hares.Signal.NonHvacZoneInput(zone=zone, watts=watts):
+                assert_type(zone, int)
+                assert_type(watts, float)
+                assert (zone, watts) == (3, 400.0)
+            case _:
+                pytest.fail("the NonHvacZoneInput variant must match")
+
+        power = hares.Signal.power_setpoint(active_power_w=1500.0)
+        match power:
+            case hares.Signal.PowerSetpoint(active_power_w=active_power_w):
+                assert_type(active_power_w, float)
+                assert active_power_w == 1500.0
+            case _:
+                pytest.fail("the PowerSetpoint variant must match")
+
     def test_simulation_config_guard_handle(self) -> None:
         cfg = hares.SimulationConfig(start_time="2024-01-01T00:00:00Z", duration=3600)
         assert_type(cfg.metrics_min_hvac_runtime_fraction, float)
@@ -137,6 +219,43 @@ class TestTypedHandles:
         assert_type(nv.max_outdoor_humidity_ratio, float | None)
         assert_type(nv.max_ach, float)
         assert nv.mode == "scheduled" and nv.schedule is not None
+
+    def test_custom_equipment_handles(self) -> None:
+        class TypedCustomEquipment(hares.CustomEquipment):
+            def descriptor(self) -> hares.EquipmentDescriptor:
+                return hares.EquipmentDescriptor(
+                    name="TypedPlant",
+                    end_use=hares.EndUse.OTHER,
+                    equipment_type="TypedPlant",
+                    telemetry_fields=[hares.TelemetryField("x", "W", "power")],
+                )
+
+            def ports(self) -> list[hares.PortDeclaration]:
+                return [hares.PortDeclaration.electrical()]
+
+            def step(
+                self,
+                env: hares.EnvironmentView,
+                dt_s: float,
+                ports: hares.StepPorts,
+            ) -> hares.CoreOutput:
+                ports.add_electrical(active_power_w=1.0)
+                self.set_output("x", 1.0)
+                return hares.CoreOutput()
+
+            def init(
+                self, context: hares.EquipmentInitContext
+            ) -> hares.CoreOutput | None:
+                return None
+
+        equipment = TypedCustomEquipment()
+        assert_type(equipment, TypedCustomEquipment)
+        assert_type(equipment.equipment_id, int)
+        assert_type(equipment.name, str)
+        assert_type(equipment.zone, int | None)
+        assert_type(equipment.electrical_bus_id, int)
+        assert_type(equipment.descriptor(), hares.EquipmentDescriptor)
+        assert_type(equipment.ports(), list[hares.PortDeclaration])
 
 
 # ---------------------------------------------------------------------------

@@ -16,11 +16,13 @@ mod conversions;
 mod py_action_plan;
 mod py_actor;
 mod py_blueprint;
+mod py_bridge;
 mod py_calibration;
 mod py_callback;
 mod py_catalogue;
 mod py_config;
 mod py_control;
+mod py_custom_equipment;
 mod py_dwelling;
 mod py_enums;
 mod py_equipment;
@@ -29,6 +31,7 @@ mod py_gym;
 mod py_hvac;
 mod py_inputs;
 mod py_metrics;
+mod py_output_decl;
 mod py_pv_sizing;
 mod py_report;
 mod py_result;
@@ -41,14 +44,21 @@ mod py_weather;
 mod py_weather_resample;
 mod utils;
 
-/// The RL batch-step benchmark's in-process entry points. The extension's
-/// Rust types stay private to this crate, and a bench target is a separate
-/// crate, so the `rl_batch_step` bench reaches the same `pub fn`s the
-/// extension registers through this `doc(hidden)` facade rather than an
-/// installed extension module (whose build interpreter need not match the
-/// one the bench links).
+/// The in-process benchmark entry points. The extension's Rust types stay
+/// private to this crate, and a bench target is a separate crate, so a
+/// bench reaches the same `pub fn`s the extension registers through this
+/// `doc(hidden)` facade rather than an installed extension module (whose
+/// build interpreter need not match the one the bench links).
 #[doc(hidden)]
 pub mod bench_api {
+    use pyo3::prelude::*;
+
+    /// Registers the extension's classes into `module`, so a benchmark can
+    /// define a Python `CustomEquipment` subclass against the same classes
+    /// the linked extension registers instead of an installed copy.
+    pub fn register_hares_module(module: &Bound<'_, PyModule>) -> PyResult<()> {
+        crate::_hares(module)
+    }
     pub use crate::py_action_plan::PyActionPlan;
     pub use crate::py_config::{PySimulationConfig, PyWarmupArg, WholeSeconds};
     pub use crate::py_dwelling::PyDwelling;
@@ -64,18 +74,23 @@ use py_config::{
     PySimulationConfig, PySiteLocationOverride, PyWarmupConfig,
 };
 use py_control::PyControlSignal;
+use py_custom_equipment::{
+    PyCustomEquipment, PyElectricalSummaryView, PyEnvironmentView, PyEquipmentInitContext,
+    PyGridView, PyPriceSignalView, PyStepPorts, PyWeatherView, PyZoneView,
+};
 use py_dwelling::{PyDwelling, PyTimestepsIter};
 use py_enums::{
     PyBatteryChemistry, PyBatteryProductId, PyBmsAction, PyBmsMode, PyBmsScheduleWindow,
-    PyChargingLevel, PyChargingStrategy, PyControlCapabilities, PyDepartureConstraint,
-    PyDutyCycleComponent, PyEndUse, PyEvArchetypeId, PyEvConnectionState, PyEvDriverMode,
-    PyExecutionStage, PyExtrapolationStrategy, PyFluidType, PyFuelType, PyGridExportRule,
-    PyIdealCapacityMode, PyInverterPriority, PyIslandTransfer, PyLutType, PyPlugInPolicy,
-    PyResStockVersion, PySimStatus, PyStormWatchTrigger, PyVehicleId, PyVehicleType,
+    PyChargingLevel, PyChargingStrategy, PyControlCapabilities, PyCoreCapabilities,
+    PyDepartureConstraint, PyDutyCycleComponent, PyEndUse, PyEvArchetypeId, PyEvConnectionState,
+    PyEvDriverMode, PyExecutionStage, PyExtrapolationStrategy, PyFluidType, PyFuelType,
+    PyGridExportRule, PyIdealCapacityMode, PyInverterPriority, PyIslandTransfer, PyLutType,
+    PyPlugInPolicy, PyPortDirection, PyPortType, PyResStockVersion, PySimStatus,
+    PyStormWatchTrigger, PyThermalCategory, PyVehicleId, PyVehicleType,
 };
 use py_equipment::{
-    PyBattery, PyCoreOutput, PyEquipment, PyEquipmentDescriptor, PyEv, PyProtocolBridge, PyPv,
-    PyPvSoilingConfig, PyTelemetryField,
+    PyBattery, PyCoreOutput, PyEquipment, PyEquipmentDescriptor, PyEv, PyPortDeclaration,
+    PyProtocolBridge, PyPv, PyPvSoilingConfig, PyTelemetryField,
 };
 use py_fleet::{PyAlignment, PyCoverage, PyFleet, PyFleetReport, PyFleetResult, PySteppableFleet};
 use py_metrics::{
@@ -147,6 +162,20 @@ fn _hares(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyProtocolBridge>()?;
     m.add_class::<PyTelemetryField>()?;
     m.add_class::<PyEquipmentDescriptor>()?;
+    m.add_class::<PyPortDeclaration>()?;
+    m.add_class::<PyPortType>()?;
+    m.add_class::<PyPortDirection>()?;
+    m.add_class::<PyThermalCategory>()?;
+    m.add_class::<PyCoreCapabilities>()?;
+    m.add_class::<PyCustomEquipment>()?;
+    m.add_class::<PyEnvironmentView>()?;
+    m.add_class::<PyZoneView>()?;
+    m.add_class::<PyWeatherView>()?;
+    m.add_class::<PyGridView>()?;
+    m.add_class::<PyElectricalSummaryView>()?;
+    m.add_class::<PyPriceSignalView>()?;
+    m.add_class::<PyEquipmentInitContext>()?;
+    m.add_class::<PyStepPorts>()?;
     m.add_class::<PyFleet>()?;
     m.add_class::<PySteppableFleet>()?;
     m.add_class::<PyFleetReport>()?;

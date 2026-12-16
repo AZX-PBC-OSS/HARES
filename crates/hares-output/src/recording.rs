@@ -21,7 +21,8 @@ use std::collections::{HashMap, HashSet};
 use arrow::datatypes::Schema;
 use hares_equipment::Equipment;
 use hares_types::{
-    EndUse, HaresError, Telemetry, TelemetrySlotCache, ThermostatAxis, ZoneId, telemetry_keys as tk,
+    EndUse, HaresError, Sampling, Telemetry, TelemetrySlotCache, ThermostatAxis, ZoneId,
+    telemetry_keys as tk,
 };
 
 use crate::Catalogue;
@@ -123,11 +124,13 @@ pub struct EquipmentColumns {
     pub runtime_fraction: Option<TelemetryColumn>,
     pub latent_gains: Option<TelemetryColumn>,
     pub duct_losses: Option<TelemetryColumn>,
-    /// Verbosity-8 per-equipment telemetry columns, split by what the value
-    /// is: a state is recorded even for a failed step (it keeps the
-    /// committed value), a flow is not (the failed step delivered nothing).
-    pub v8_state_columns: Vec<TelemetryColumn>,
-    pub v8_flow_columns: Vec<TelemetryColumn>,
+    /// Per-equipment telemetry columns, split by what the value is: a state
+    /// is recorded even for a failed step (it keeps the committed value), a
+    /// flow is not (the failed step delivered nothing). Carries the built-in
+    /// verbosity-8 diagnostics and a host equipment's declared telemetry
+    /// columns (`equipment:{instance}:{field}`).
+    pub state_telemetry_columns: Vec<TelemetryColumn>,
+    pub flow_telemetry_columns: Vec<TelemetryColumn>,
 }
 
 /// What a frame column's value is, which decides what a failed step
@@ -143,9 +146,16 @@ enum RecordedValue {
 /// the round-trip gap between equipment-declared units and the columns the
 /// aggregation pipeline reads.
 ///
-/// For every schema column whose name starts with an equipment instance
-/// name, the column's unit (the catalogue declaration's `Unit::symbol()`)
-/// is verified against the corresponding equipment's `telemetry_fields`.
+/// For every schema column the catalogue attributes to an equipment
+/// instance ([`crate::VariableSource::Equipment`]), the column's unit (the
+/// catalogue declaration's `Unit::symbol()`) is verified against the
+/// owning equipment's `telemetry_fields`. Ownership is the catalogue's own
+/// `source` resolution, so a host equipment's
+/// `equipment:{instance}:{field}` column resolves like a built-in
+/// `{instance} {suffix}` column with no name-prefix heuristic. The
+/// reserved end-use aggregate columns carry an equipment id for
+/// attribution but are rollups across equipment, so they are not
+/// unit-validated against a single owner.
 /// For a column the catalogue maps to a telemetry key
 /// ([`Catalogue::telemetry_key`]), the check is per field: the equipment's
 /// declared field for that key must carry the column's unit; a mismatch
@@ -168,28 +178,18 @@ pub fn enrich_schema_with_telemetry_units(
     equipment: &[&dyn Equipment],
     catalogue: &Catalogue,
 ) -> Schema {
-    // Compute instance-qualified names matching the catalogue's convention.
-    let mut counts: HashMap<&str, usize> = HashMap::new();
-    for eq in equipment {
-        *counts.entry(eq.descriptor().name.as_str()).or_default() += 1;
-    }
-    let mut indices: HashMap<&str, usize> = HashMap::new();
-    let instance_units: Vec<(
-        String,
-        HashSet<String>,
-        HashMap<&str, &hares_types::TelemetryField>,
-    )> = equipment
+    // The owning equipment's declared units and its per-key fields, keyed by
+    // the descriptor id the catalogue's `VariableSource::Equipment` carries.
+    // Resolving by id (not by a name prefix) makes the lookup exact for
+    // both built-in `{name} {suffix}` columns and host-equipment
+    // `equipment:{instance}:{field}` columns.
+    let by_id: HashMap<
+        hares_types::EquipmentId,
+        (HashSet<String>, HashMap<&str, &hares_types::TelemetryField>),
+    > = equipment
         .iter()
         .map(|eq| {
             let desc = eq.descriptor();
-            let base = desc.name.as_str();
-            let name = if counts[base] > 1 {
-                let idx = indices.entry(base).or_insert(0);
-                *idx += 1;
-                format!("{base} #{idx}")
-            } else {
-                base.to_string()
-            };
             let units: HashSet<String> = desc
                 .telemetry_fields
                 .iter()
@@ -200,13 +200,13 @@ pub fn enrich_schema_with_telemetry_units(
                 .iter()
                 .map(|tf| (tf.name.as_ref(), tf))
                 .collect();
-            (name, units, by_key)
+            (desc.id, (units, by_key))
         })
         .collect();
 
-    // For each schema field that belongs to a known equipment instance,
-    // verify the column's catalogue unit against the equipment's declared
-    // telemetry field units and enrich metadata.
+    // For each schema field the catalogue attributes to an equipment
+    // instance, verify the column's catalogue unit against the equipment's
+    // declared telemetry field units and enrich metadata.
     let fields: Vec<std::sync::Arc<arrow::datatypes::Field>> = schema
         .fields()
         .iter()
@@ -214,15 +214,16 @@ pub fn enrich_schema_with_telemetry_units(
             let col_name = field.name();
             let mut metadata = field.metadata().clone();
 
-            // Check if this column name starts with a known instance name
-            // followed by a space (to avoid false prefix matches).
-            let owner = instance_units.iter().find(|(name, _, _)| {
-                col_name.as_bytes().starts_with(name.as_bytes())
-                    && (col_name.len() == name.len() || col_name.as_bytes()[name.len()] == b' ')
-            });
-            if let Some((_name, units, by_key)) = owner
-                && let Some(def) = catalogue.resolve(col_name)
+            if let Some(def) = catalogue.resolve(col_name)
                 && def.unit != hares_types::Unit::None
+                // The end-use aggregate columns carry an equipment id as
+                // their source for attribution, but they are rollups across
+                // equipment, not one instance's telemetry: they are not
+                // unit-validated against a single owner (the reserved
+                // aggregate namespace).
+                && !is_reserved_output_column_name(col_name)
+                && let crate::VariableSource::Equipment(id) = &def.source
+                && let Some((units, by_key)) = by_id.get(id)
             {
                 // A telemetry-keyed column checks its key's declared field
                 // (per field, per key); a keyless column (the core-output
@@ -462,11 +463,14 @@ fn plan_equipment_columns(
                 )?,
             );
 
-            // V8 per-equipment telemetry diagnostic columns: resolved
-            // leniently (a column no report selects is skipped), so the
-            // run-level tier gate the old verbosity field carried is the
-            // selections' own.
-            let (v8_state_columns, v8_flow_columns) = resolve_v8_columns(
+            // Per-equipment telemetry columns: the built-in verbosity-8
+            // diagnostics plus, for a host equipment that publishes its
+            // declared fields, one `equipment:{instance}:{field}` column per
+            // declared field in declared order. Both ride the same
+            // state/flow write loops, so a host column records exactly like
+            // a built-in one (a state keeps its committed value through a
+            // failed step, a flow records nothing).
+            let (mut state_telemetry_columns, mut flow_telemetry_columns) = resolve_v8_columns(
                 &name,
                 column_index,
                 is_hvac,
@@ -474,6 +478,29 @@ fn plan_equipment_columns(
                 families.is_pv,
                 families.is_ev,
             );
+            if eq.publishes_declared_telemetry_columns() {
+                for field in &desc.telemetry_fields {
+                    let col_name = format!("equipment:{name}:{}", field.name);
+                    let Some(column) = resolve_against_index(
+                        &col_name,
+                        column_index,
+                        &name,
+                        expected.contains(&col_name),
+                    )?
+                    else {
+                        continue;
+                    };
+                    let col = TelemetryColumn::new(Cow::Owned(field.name.to_string()), column);
+                    match field.sampling {
+                        Sampling::InstantAtStart | Sampling::InstantAtEnd => {
+                            state_telemetry_columns.push(col);
+                        }
+                        Sampling::IntervalMean | Sampling::IntervalTotal => {
+                            flow_telemetry_columns.push(col);
+                        }
+                    }
+                }
+            }
 
             Ok(EquipmentColumns {
                 electric_power,
@@ -496,8 +523,8 @@ fn plan_equipment_columns(
                 runtime_fraction,
                 latent_gains,
                 duct_losses,
-                v8_state_columns,
-                v8_flow_columns,
+                state_telemetry_columns,
+                flow_telemetry_columns,
             })
         })
         .collect()
@@ -1278,6 +1305,9 @@ mod tests {
         /// The thermostat axes this stub serves, the setpoint-source
         /// binding test's input.
         thermostat_axes: Option<ThermostatAxes>,
+        /// Whether this stub opts into publishing its declared telemetry
+        /// fields as per-instance output columns.
+        publishes_declared_telemetry_columns: bool,
     }
 
     impl TestEquipment {
@@ -1300,12 +1330,20 @@ mod tests {
                 core_output: CoreOutput::default(),
                 initialized: false,
                 thermostat_axes: None,
+                publishes_declared_telemetry_columns: false,
             }
         }
 
         /// The same stub serving `axes`.
         fn serving(mut self, axes: ThermostatAxes) -> Self {
             self.thermostat_axes = Some(axes);
+            self
+        }
+
+        /// The same stub opting into publishing its declared telemetry
+        /// fields as per-instance output columns.
+        fn publishing_declared_columns(mut self) -> Self {
+            self.publishes_declared_telemetry_columns = true;
             self
         }
     }
@@ -1361,6 +1399,10 @@ mod tests {
 
         fn thermostat_axes(&self) -> Option<ThermostatAxes> {
             self.thermostat_axes
+        }
+
+        fn publishes_declared_telemetry_columns(&self) -> bool {
+            self.publishes_declared_telemetry_columns
         }
 
         fn core_output(&self) -> &CoreOutput {
@@ -1956,6 +1998,8 @@ mod tests {
                         core_capabilities: d.core_capabilities,
                         telemetry: d.telemetry_fields.clone(),
                         has_integrated_dc_pv: eq.has_integrated_dc_pv(),
+                        publishes_declared_telemetry_columns: eq
+                            .publishes_declared_telemetry_columns(),
                     }
                 })
                 .collect(),
@@ -2052,6 +2096,7 @@ mod tests {
                         }),
                     telemetry: Vec::new(),
                     has_integrated_dc_pv: false,
+                    publishes_declared_telemetry_columns: false,
                 })
                 .collect(),
             zones,
@@ -2121,8 +2166,210 @@ mod tests {
 
     fn make_multiple(declarations: Vec<TelemetryField>) -> Vec<Box<dyn Equipment>> {
         let mut eq = TestEquipment::new("EV");
+        // The spec-built catalogue numbers its single equipment 1; the
+        // enrichment resolves ownership by the catalogue's own
+        // `VariableSource::Equipment(id)`, so the stub must carry the same
+        // id the catalogue assigned it.
+        eq.descriptor.id = EquipmentId(1);
         eq.descriptor.telemetry_fields = declarations;
         vec![Box::new(eq)]
+    }
+
+    /// An end-use aggregate column is a rollup across equipment, not one
+    /// instance's telemetry: it keeps its catalogue-derived metadata
+    /// unannotated even though its attribution source carries an equipment
+    /// id.
+    #[test]
+    fn enrich_schema_leaves_end_use_aggregate_columns_unannotated() {
+        let mut eq = TestEquipment::new("MyHeater");
+        eq.descriptor.end_use = EndUse::HVAC_HEATING;
+        eq.descriptor.telemetry_fields =
+            vec![TelemetryField::power_kw("some_kw", "a declared kW channel")];
+        let equipment: Vec<Box<dyn Equipment>> = vec![Box::new(eq)];
+        let catalogue = catalogue_from_equipment(&equipment);
+        let schema = crate::build_schema(&catalogue, 1, false);
+
+        let enriched =
+            enrich_schema_with_telemetry_units(schema, &equipment_refs(&equipment), &catalogue);
+        let aggregate = enriched
+            .fields()
+            .iter()
+            .find(|f| f.name() == "HVAC Heating End Use Electric Power (kW)")
+            .expect("the end-use aggregate column is in the verbosity-1 schema");
+        assert!(
+            aggregate.metadata().get("unit_source").is_none(),
+            "an aggregate rollup must not be unit-validated against one owner"
+        );
+    }
+
+    /// A host equipment that publishes its declared fields binds each
+    /// `equipment:{instance}:{field}` column, classified into the state or
+    /// flow telemetry vectors by the field's sampling rule, so the existing
+    /// per-step write loops record it with no extra loop or name lookup.
+    #[test]
+    fn plan_equipment_columns_binds_host_declared_columns_by_sampling() {
+        let mut eq = TestEquipment::new("MyHeater");
+        eq.descriptor.telemetry_fields = vec![
+            TelemetryField::power_w("heat_power", "heat power"),
+            TelemetryField::ratio("soc", "state of charge"),
+        ];
+        let equipment: Vec<Box<dyn Equipment>> = vec![Box::new(eq.publishing_declared_columns())];
+        let catalogue = catalogue_from_equipment(&equipment);
+        let schema = crate::build_schema(&catalogue, 0, false);
+        let column_index = build_output_column_index(&schema);
+        let expected: std::collections::HashSet<String> = column_index.keys().cloned().collect();
+
+        let cols = &plan_equipment_columns(&equipment_refs(&equipment), &column_index, &expected)
+            .expect("column map resolves")[0];
+
+        // `power_w` is `IntervalMean` (a flow); `ratio` is `InstantAtEnd` (a
+        // state). Both read their declared field name as the telemetry key.
+        assert_eq!(
+            cols.flow_telemetry_columns
+                .iter()
+                .map(|c| c.key.as_ref())
+                .collect::<Vec<_>>(),
+            vec!["heat_power"]
+        );
+        assert_eq!(
+            cols.state_telemetry_columns
+                .iter()
+                .map(|c| c.key.as_ref())
+                .collect::<Vec<_>>(),
+            vec!["soc"]
+        );
+        assert_eq!(
+            cols.flow_telemetry_columns[0].column,
+            column_index["equipment:MyHeater:heat_power"],
+        );
+        assert_eq!(
+            cols.state_telemetry_columns[0].column,
+            column_index["equipment:MyHeater:soc"],
+        );
+    }
+
+    /// A named-only report has no verbosity-1 equipment membership column.
+    /// The host declaration still binds directly in that narrow union schema.
+    #[test]
+    fn plan_equipment_columns_binds_host_column_in_a_named_only_schema() {
+        let mut eq = TestEquipment::new("MyHeater");
+        eq.descriptor.telemetry_fields = vec![
+            TelemetryField::power_w("heat_power", "heat power"),
+            TelemetryField::ratio("soc", "state of charge"),
+        ];
+        let equipment: Vec<Box<dyn Equipment>> = vec![Box::new(eq.publishing_declared_columns())];
+        let catalogue = catalogue_from_equipment(&equipment);
+        let selected = vec!["equipment:MyHeater:heat_power".to_string()];
+        let schema = crate::build_schema_for_columns(&catalogue, &selected);
+        let column_index = build_output_column_index(&schema);
+        let expected = selected.into_iter().collect();
+
+        let cols = &plan_equipment_columns(&equipment_refs(&equipment), &column_index, &expected)
+            .expect("the named-only host column binds")[0];
+        assert_eq!(cols.flow_telemetry_columns.len(), 1);
+        assert_eq!(cols.flow_telemetry_columns[0].key, "heat_power");
+        assert_eq!(cols.flow_telemetry_columns[0].column, 0);
+        assert!(
+            cols.state_telemetry_columns.is_empty(),
+            "the unselected host state is not bound"
+        );
+    }
+
+    /// A host column a report selects but the frozen schema does not carry
+    /// is real schema drift and fails the plan, never a silent skip.
+    #[test]
+    fn plan_equipment_columns_reports_schema_drift_for_a_missing_host_column() {
+        // The schema is built from an equipment that does NOT publish its
+        // declared columns, so it carries no `equipment:...` column; the
+        // equipment the plan resolves DOES publish, and the report expects
+        // the column.
+        let schema_equipment: Vec<Box<dyn Equipment>> =
+            vec![Box::new(TestEquipment::new("MyHeater"))];
+        let schema = crate::build_schema(&catalogue_from_equipment(&schema_equipment), 0, false);
+        let column_index = build_output_column_index(&schema);
+        let mut expected: std::collections::HashSet<String> =
+            column_index.keys().cloned().collect();
+        expected.insert("equipment:MyHeater:heat_power".to_string());
+
+        let mut eq = TestEquipment::new("MyHeater");
+        eq.descriptor.telemetry_fields = vec![TelemetryField::power_w("heat_power", "heat power")];
+        let equipment: Vec<Box<dyn Equipment>> = vec![Box::new(eq.publishing_declared_columns())];
+
+        let err = plan_equipment_columns(&equipment_refs(&equipment), &column_index, &expected)
+            .expect_err("a missing expected host column must fail the plan");
+        assert!(
+            err.to_string().contains("output_schema_drift")
+                && err.to_string().contains("equipment:MyHeater:heat_power"),
+            "the drift error names the missing host column: {err}"
+        );
+    }
+
+    /// A host equipment's declared column resolves its unit through the
+    /// catalogue's own `VariableSource::Equipment(id)`, so the enrichment
+    /// annotates it `unit_source = telemetry_field` like a built-in column.
+    #[test]
+    fn enrich_schema_tags_host_declared_column_unit_source() {
+        let mut eq = TestEquipment::new("MyHeater");
+        eq.descriptor.telemetry_fields = vec![TelemetryField::power_w("heat_power", "heat power")];
+        let equipment: Vec<Box<dyn Equipment>> = vec![Box::new(eq.publishing_declared_columns())];
+        let catalogue = catalogue_from_equipment(&equipment);
+        let schema = crate::build_schema(&catalogue, 0, false);
+
+        let enriched =
+            enrich_schema_with_telemetry_units(schema, &equipment_refs(&equipment), &catalogue);
+        let col = enriched
+            .fields()
+            .iter()
+            .find(|f| f.name() == "equipment:MyHeater:heat_power")
+            .expect("the host column is in the schema");
+        assert_eq!(
+            col.metadata().get("unit_source").map(String::as_str),
+            Some("telemetry_field"),
+            "the host column's unit is validated against its declared field"
+        );
+        assert_eq!(col.metadata().get("unit").map(String::as_str), Some("W"));
+    }
+
+    /// Equal telemetry keys on different host instances remain independent:
+    /// their declarations do not conflict globally, and unit enrichment
+    /// resolves each column to its owning equipment id.
+    #[test]
+    fn enrich_schema_distinguishes_equal_host_keys_on_different_equipment() {
+        let mut watts = TestEquipment::new("WattsHost");
+        watts.descriptor.id = EquipmentId(1);
+        watts.descriptor.telemetry_fields =
+            vec![TelemetryField::power_w("heat_power", "watts declaration")];
+        let mut kilowatts = TestEquipment::new("KilowattsHost");
+        kilowatts.descriptor.id = EquipmentId(2);
+        kilowatts.descriptor.telemetry_fields = vec![TelemetryField::power_kw(
+            "heat_power",
+            "kilowatts declaration",
+        )];
+        let equipment: Vec<Box<dyn Equipment>> = vec![
+            Box::new(watts.publishing_declared_columns()),
+            Box::new(kilowatts.publishing_declared_columns()),
+        ];
+        let catalogue = catalogue_from_equipment(&equipment);
+        let schema = crate::build_schema(&catalogue, 0, false);
+
+        let enriched =
+            enrich_schema_with_telemetry_units(schema, &equipment_refs(&equipment), &catalogue);
+        for (name, unit) in [
+            ("equipment:WattsHost:heat_power", "W"),
+            ("equipment:KilowattsHost:heat_power", "kW"),
+        ] {
+            let col = enriched
+                .fields()
+                .iter()
+                .find(|field| field.name() == name)
+                .expect("each host instance keeps its declared column");
+            assert_eq!(col.metadata().get("unit").map(String::as_str), Some(unit));
+            assert_eq!(
+                col.metadata().get("unit_source").map(String::as_str),
+                Some("telemetry_field"),
+                "{name} validates against its own equipment's declaration"
+            );
+        }
     }
 
     /// Zone temperature columns map by the zone's TYPED role, not its id:
