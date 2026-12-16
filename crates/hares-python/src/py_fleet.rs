@@ -547,18 +547,45 @@ fn fleet_error_to_py_err(py: Python<'_>, err: hares_fleet::fleet::FleetError) ->
 /// step past the fleet's finished end are the simulation's failure
 /// (`HaresSimulationError`).
 fn steppable_error_to_py_err(err: hares_fleet::FleetError) -> PyErr {
+    use hares_fleet::FleetError;
+
     match &err {
-        hares_fleet::FleetError::NoSuchHome { index, len } => {
+        FleetError::NoSuchHome { index, len } => {
             PyIndexError::new_err(format!("dwelling_index {index} out of range (len={len})"))
         }
-        hares_fleet::FleetError::Telemetry { .. }
-        | hares_fleet::FleetError::AlreadyFinished { .. }
-        | hares_fleet::FleetError::SnapshotFailedDwelling { .. }
-        | hares_fleet::FleetError::SnapshotCapture { .. }
-        | hares_fleet::FleetError::CorruptedFleet { .. } => {
-            HaresSimulationError::new_err(err.to_string())
-        }
-        other => PyValueError::new_err(other.to_string()),
+        FleetError::Telemetry { .. }
+        | FleetError::AlreadyFinished { .. }
+        | FleetError::SnapshotFailedDwelling { .. }
+        | FleetError::SnapshotCapture { .. }
+        | FleetError::CorruptedFleet { .. } => HaresSimulationError::new_err(err.to_string()),
+        FleetError::EmptySnapshotSelection
+        | FleetError::DuplicateSnapshotSelection { .. }
+        | FleetError::MalformedSnapshot { .. }
+        | FleetError::SnapshotMismatch { .. }
+        | FleetError::RestoreFailed { .. }
+        | FleetError::InvalidGridVoltage { .. }
+        | FleetError::InvalidGridFrequency { .. }
+        // Batch/construction-only variants: not returned by SteppableFleet
+        // runtime methods, listed explicitly so any new FleetError variant
+        // forces a deliberate Python classification at compile time.
+        | FleetError::ResStock(_)
+        | FleetError::EmptySteppableFleetConfig
+        | FleetError::AllSteppableDwellingsFailed { .. }
+        | FleetError::ThreadPoolBuild(_)
+        | FleetError::NoCoveredWeight { .. }
+        | FleetError::SampleWeightLengthMismatch { .. }
+        | FleetError::InvalidSampleWeight { .. }
+        | FleetError::InvalidAggregationWeight { .. }
+        | FleetError::InvalidOutputVerbosity { .. }
+        | FleetError::ReservedReportName { .. }
+        | FleetError::UndeclaredKind { .. }
+        | FleetError::UnmatchedSelection { .. }
+        | FleetError::DuplicateDestination { .. }
+        | FleetError::AlignmentRequired { .. }
+        | FleetError::HeterogeneousTimeGrid { .. }
+        | FleetError::TypicalYearRequired { .. }
+        | FleetError::TypicalYearConflict { .. }
+        | FleetError::ResStockWeatherUnresolved { .. } => PyValueError::new_err(err.to_string()),
     }
 }
 
@@ -940,7 +967,7 @@ impl PySteppableFleet {
     /// object is allocated, so no allocation runs under it.
     ///
     /// A full-fleet frame rewinds the fleet clock when restored; a subset
-    /// frame restores in place at the fleet's current step.
+    /// frame restores in place only at the step at which it was captured.
     #[pyo3(signature = (indices=None))]
     pub fn snapshot_state<'py>(
         &self,
@@ -965,9 +992,10 @@ impl PySteppableFleet {
     /// Restores a `HARESFS\0` frame over the selected dwellings. The
     /// snapshot is read zero-copy from the Python `bytes` object across the
     /// GIL-released restore. A full-fleet frame rewinds the fleet clock to
-    /// the snapshot's step; a subset frame restores in place at the fleet's
-    /// current step. A `seed` re-derives every restored dwelling's random
-    /// streams for that seed, so equal seeds resume identical trajectories.
+    /// the snapshot's step; a subset frame restores in place only at the
+    /// step at which it was captured. A `seed` re-derives every restored
+    /// dwelling's random streams for that seed, so equal seeds resume
+    /// identical trajectories.
     ///
     /// Validation and ordinary restore failures are atomic: a snapshot this
     /// fleet cannot restore is rejected with the fleet unchanged. A panic or

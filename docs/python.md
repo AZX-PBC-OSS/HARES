@@ -1082,7 +1082,8 @@ where a column's unit and labels live).
 capture with no `indices` frames the whole fleet, and restoring it rewinds
 the fleet's clock to the snapshot's step; a capture of an explicit
 `Sequence[int]` frames only those dwellings, and restoring it restores
-them in place at the fleet's current step, leaving every unselected
+them in place only at the step at which the subset was captured (a
+different step is refused with `ValueError`), leaving every unselected
 dwelling untouched. The indices are canonicalized into ascending order,
 so an unsorted selection restores the same dwellings as its sorted form.
 

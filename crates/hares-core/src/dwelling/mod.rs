@@ -3848,6 +3848,9 @@ impl Dwelling {
     /// run, or when the run ended at an earlier error (the latched cause);
     /// a recorder or metrics failure carries its own cause.
     pub fn finish(&mut self) -> Result<Arc<RunResult>> {
+        if let Some(err @ HaresError::DwellingCorrupted(_)) = &self.terminal_error {
+            return Err(err.clone());
+        }
         if let Some(result) = &self.run_result {
             return Ok(Arc::clone(result));
         }

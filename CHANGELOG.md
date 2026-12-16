@@ -21,20 +21,22 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   sidecar, and a trailing CRC-32/ISCSI); `restore_state` restores one,
   optionally re-deriving every restored dwelling's random streams for
   `seed`. A full-fleet restore rewinds the fleet's clock to the captured
-  step and a subset restore restores in place, leaving unselected
-  dwellings untouched; a restored fleet resumes the captured trajectory
-  bitwise, including controls queued just before the capture and runtime
-  grid, frequency and price overrides. Validation and ordinary restore
-  failures refuse a malformed, corrupted or mismatched frame with the
-  fleet unchanged; a panic or failed rollback poisons the fleet and later
-  mutations fail closed. `indices` accepts
-  a `Sequence[int]` (canonicalized into ascending order); a negative or
-  out-of-range index raises `IndexError`, an empty or duplicate selection
-  raises `ValueError`, a failed or corrupted dwelling or a fleet poisoned
-  by a failed restore raises `HaresSimulationError`, and a poisoned
-  internal lock raises `RuntimeError`. `set_grid_voltage_all` and
-  `set_frequency_all` now classify a poisoned fleet the same way
-  (`HaresSimulationError`) instead of `ValueError`.
+  step and a subset restore restores in place only at the step at which
+  it was captured, leaving unselected dwellings untouched; a restored
+  fleet resumes the captured trajectory bitwise, including controls
+  queued just before the capture and runtime grid, frequency and price
+  overrides. Validation and ordinary restore failures refuse a
+  malformed, corrupted or mismatched frame with the fleet unchanged; a
+  panic or failed rollback poisons the fleet and later mutations fail
+  closed. `indices` accepts a `Sequence[int]` (canonicalized into
+  ascending order); a negative or out-of-range index raises `IndexError`,
+  an empty or duplicate selection raises `ValueError`, a failed or
+  corrupted dwelling or a fleet poisoned by a failed restore raises
+  `HaresSimulationError`, and a poisoned internal lock raises
+  `RuntimeError`. `set_grid_voltage_all`, `set_frequency_all`,
+  `set_price_signal_all`, and `update_price_signal_all` now guard
+  against a poisoned fleet and raise `HaresSimulationError` when it is
+  poisoned.
 
 - Changed: ground-coupled envelope physics. A below-grade
   `<FoundationWall>` now resolves through a typed SI construction and the

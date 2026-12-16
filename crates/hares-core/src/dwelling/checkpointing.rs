@@ -427,13 +427,18 @@ impl Dwelling {
     /// Any validation, decode, stage, component-load or reseed failure.
     /// The dwelling is unchanged unless the error is
     /// [`HaresError::DwellingCorrupted`], which reports that its own
-    /// component-state rollback also failed.
+    /// component-state rollback also failed and latches the dwelling into a
+    /// fail-closed terminal state so later stepping, checkpointing and
+    /// restores refuse it.
     pub fn prepare_checkpoint_restore(
         &mut self,
         cp: &DwellingCheckpoint,
         runtime: &FleetDwellingRuntimeState,
         seed: Option<u64>,
     ) -> Result<PreparedDwellingRestore> {
+        if let Some(err @ HaresError::DwellingCorrupted(_)) = &self.terminal_error {
+            return Err(err.clone());
+        }
         runtime.validate()?;
         cp.validate_for_json()?;
         self.validate_building_state(cp)?;
@@ -626,13 +631,14 @@ impl Dwelling {
         {
             let equipment: Vec<&[u8]> = saved_equipment.iter().map(Vec::as_slice).collect();
             let actors: Vec<&[u8]> = saved_actors.iter().map(Vec::as_slice).collect();
-            self.load_component_blobs(&equipment, &actors)
-                .map_err(|rollback_err| {
-                    HaresError::DwellingCorrupted(format!(
-                        "reseed failed ({err}), and reloading the previous equipment and \
-                         actor state also failed ({rollback_err})"
-                    ))
-                })?;
+            let rollback_errors = self.rollback_component_blobs(&equipment, &actors);
+            if !rollback_errors.is_empty() {
+                return Err(self.latch_corrupted(format!(
+                    "reseed failed ({err}), and reloading the previous equipment and \
+                     actor state also failed ({})",
+                    rollback_errors.join("; ")
+                )));
+            }
             self.rng = saved_rng;
             return Err(err);
         }
@@ -763,13 +769,20 @@ impl Dwelling {
     ///
     /// # Errors
     ///
-    /// The component's error when reloading the saved blobs fails (a
-    /// component that cannot reload its own saved state); the caller then
-    /// treats the dwelling as poisoned.
+    /// [`HaresError::DwellingCorrupted`] when reloading the saved blobs fails
+    /// (a component that cannot reload its own saved state); the dwelling
+    /// latches its fail-closed terminal state and the caller treats it as
+    /// poisoned.
     pub fn rollback_prepared_restore(&mut self, prepared: PreparedDwellingRestore) -> Result<()> {
         let equipment: Vec<&[u8]> = prepared.saved_equipment.iter().map(Vec::as_slice).collect();
         let actors: Vec<&[u8]> = prepared.saved_actors.iter().map(Vec::as_slice).collect();
-        self.load_component_blobs(&equipment, &actors)?;
+        let rollback_errors = self.rollback_component_blobs(&equipment, &actors);
+        if !rollback_errors.is_empty() {
+            return Err(self.latch_corrupted(format!(
+                "reloading the previous equipment and actor state failed ({})",
+                rollback_errors.join("; ")
+            )));
+        }
         self.rng = prepared.saved_rng;
         Ok(())
     }
@@ -1603,13 +1616,25 @@ impl Dwelling {
         let saved_actors: Vec<&[u8]> = saved_actors.iter().map(Vec::as_slice).collect();
         let rollback_errors = self.rollback_component_blobs(&saved_equipment, &saved_actors);
         if !rollback_errors.is_empty() {
-            return Err(HaresError::DwellingCorrupted(format!(
+            return Err(self.latch_corrupted(format!(
                 "checkpoint load failed ({err}), and reloading the previous equipment \
                  and actor state also failed ({})",
                 rollback_errors.join("; ")
             )));
         }
         Err(err)
+    }
+
+    /// Latches the dwelling's terminal error and permanent failure flag after
+    /// a failed component rollback leaves live component state inconsistent,
+    /// returning the original [`HaresError::DwellingCorrupted`] error so
+    /// every later step, checkpoint save, finish, or restore fails closed.
+    fn latch_corrupted(&mut self, message: String) -> HaresError {
+        let err = HaresError::DwellingCorrupted(message);
+        self.terminal_error = Some(err.clone());
+        self.failed = true;
+        self.run_result = None;
+        err
     }
 
     /// Rolls back every component even when an earlier rollback fails. The

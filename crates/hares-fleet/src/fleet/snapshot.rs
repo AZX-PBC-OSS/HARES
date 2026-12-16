@@ -31,18 +31,18 @@ use super::steppable::SteppableFleet;
 use super::{FleetError, Result};
 
 /// The frame's fixed magic.
-const MAGIC: [u8; 8] = *b"HARESFS\0";
+pub(super) const MAGIC: [u8; 8] = *b"HARESFS\0";
 /// The wire envelope version this build writes and accepts.
-const ENVELOPE_VERSION: u16 = 1;
+pub(super) const ENVELOPE_VERSION: u16 = 1;
 /// The fixed header length in bytes: magic, envelope, flags, checkpoint
 /// version, fleet length, fleet step, total steps, time resolution, and the
 /// directory entry count.
-const HEADER_LEN: usize = 52;
+pub(super) const HEADER_LEN: usize = 52;
 /// One directory entry's length in bytes: dwelling index, building id and
 /// payload length.
-const DIRECTORY_ENTRY_LEN: usize = 24;
+pub(super) const DIRECTORY_ENTRY_LEN: usize = 24;
 /// The integrity trailer's length in bytes.
-const CRC_LEN: usize = 4;
+pub(super) const CRC_LEN: usize = 4;
 /// The minimum frame length: a fixed header and the integrity trailer.
 const MIN_FRAME_LEN: usize = HEADER_LEN + CRC_LEN;
 
@@ -58,7 +58,7 @@ struct FleetDwellingPayloadRef<'a> {
 
 /// The per-entry payload's owned decoder.
 #[derive(Deserialize)]
-struct FleetDwellingPayload {
+pub(super) struct FleetDwellingPayload {
     checkpoint: DwellingCheckpoint,
     runtime: FleetDwellingRuntimeState,
 }
@@ -610,6 +610,30 @@ fn encode_entry(entry: &SnapshotEntry) -> Result<Vec<u8>> {
     })
 }
 
+/// Captures one selected dwelling under panic isolation: capture is
+/// read-only, so a component panic maps to [`FleetError::SnapshotCapture`]
+/// with the dwelling's identity and leaves the fleet unpoisoned and usable.
+fn capture_entry_isolated(
+    dwelling: &Dwelling,
+    dwelling_index: usize,
+    fleet_step: u64,
+) -> Result<SnapshotEntry> {
+    let bldg_id = dwelling.bldg_id;
+    match panic::catch_unwind(AssertUnwindSafe(|| {
+        capture_entry(dwelling, dwelling_index, fleet_step)
+    })) {
+        Ok(result) => result,
+        Err(payload) => Err(FleetError::SnapshotCapture {
+            index: dwelling_index,
+            bldg_id,
+            message: format!(
+                "snapshot panicked during capture: {}",
+                panic_hook::panic_payload_to_string(payload)
+            ),
+        }),
+    }
+}
+
 /// Captures one selected dwelling.
 fn capture_entry(
     dwelling: &Dwelling,
@@ -768,25 +792,35 @@ impl SteppableFleet {
     pub fn snapshot(&mut self, indices: Option<&[usize]>) -> Result<FleetSnapshot> {
         self.check_not_poisoned()?;
         let selected = self.canonical_selection(indices)?;
-        let targets = peel_selected(&mut self.dwellings, &selected);
-        let capture = || {
-            if targets.len() <= 1 {
-                targets
-                    .into_iter()
-                    .zip(selected.iter())
-                    .map(|(dwelling, &index)| capture_entry(dwelling, index, self.current_step))
-                    .collect::<Vec<_>>()
-            } else {
-                targets
-                    .into_par_iter()
-                    .zip(selected.par_iter())
-                    .map(|(dwelling, &index)| capture_entry(dwelling, index, self.current_step))
-                    .collect::<Vec<_>>()
+        // `selected` is strictly ascending and Rayon's indexed `collect`
+        // preserves its order, so collecting into `Result<Vec<_>>` reports
+        // the lowest failing or panicking dwelling index deterministically.
+        let captured = {
+            let targets = peel_selected(&mut self.dwellings, &selected);
+            let _guard = PanicHookGuard::new();
+            let capture = || {
+                if targets.len() <= 1 {
+                    targets
+                        .into_iter()
+                        .zip(selected.iter())
+                        .map(|(dwelling, &index)| {
+                            capture_entry_isolated(dwelling, index, self.current_step)
+                        })
+                        .collect::<Vec<_>>()
+                } else {
+                    targets
+                        .into_par_iter()
+                        .zip(selected.par_iter())
+                        .map(|(dwelling, &index)| {
+                            capture_entry_isolated(dwelling, index, self.current_step)
+                        })
+                        .collect::<Vec<_>>()
+                }
+            };
+            match &self.step_pool {
+                Some(pool) => pool.install(capture),
+                None => capture(),
             }
-        };
-        let captured = match &self.step_pool {
-            Some(pool) => pool.install(capture),
-            None => capture(),
         };
         let entries = captured.into_iter().collect::<Result<Vec<_>>>()?;
         Ok(FleetSnapshot {
@@ -811,7 +845,9 @@ impl SteppableFleet {
     /// Restores a decoded snapshot over the selected dwellings.
     ///
     /// A full snapshot rewinds the fleet clock to the snapshot's step; a
-    /// subset snapshot restores in place at the fleet's current step. The
+    /// subset snapshot restores in place only at the step at which it was
+    /// captured (mismatching the fleet's current step returns
+    /// [`FleetError::SnapshotMismatch`]). The
     /// restore is atomic: on a typed error the fleet is rolled back
     /// unchanged and the lowest-index failure is returned; a panic in any
     /// phase, a dwelling left inconsistent by a failed internal rollback,
@@ -1002,7 +1038,9 @@ impl SteppableFleet {
                 Some(pool) => pool.install(work),
                 None => work(),
             };
-            failures.into_iter().next()
+            failures
+                .into_iter()
+                .min_by_key(|(position, _)| commit_targets[*position])
         };
         if let Some((position, message)) = commit_panic {
             let cause = format!(

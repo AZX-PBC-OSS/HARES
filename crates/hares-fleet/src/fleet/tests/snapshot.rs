@@ -169,6 +169,26 @@ impl Actor for PanicOnLoadActor {
     }
 }
 
+/// An actor that panics when its checkpoint state saves: exercises panic
+/// isolation on `SteppableFleet::snapshot` / `snapshot_state`.
+struct PanicOnSaveActor;
+
+impl Actor for PanicOnSaveActor {
+    fn name(&self) -> &str {
+        "snapshot_panic_on_save"
+    }
+
+    fn output_variables(&self) -> &[TelemetryField] {
+        &[]
+    }
+
+    fn decide(&mut self, _env: &EnvironmentState, _out: &mut Vec<DispatchRequest>) {}
+
+    fn save_state(&self) -> std::result::Result<Vec<u8>, HaresError> {
+        panic!("snapshot_panic_on_save refuses every save");
+    }
+}
+
 /// An actor whose checkpoint load fails after `fail_after` successful
 /// loads: `fail_after = 0` fails the first (checkpoint) load and its own
 /// rollback reload, and `fail_after = 1` fails only the rollback reload of
@@ -1054,6 +1074,68 @@ fn from_bytes_rejects_malformed_frames() {
         FleetSnapshot::from_bytes(&payload_bldg),
         Err(FleetError::MalformedSnapshot { .. })
     ));
+
+    // Zero fleet_len is rejected before directory parsing.
+    let mut zero_fleet_len = valid.clone();
+    set_u64(&mut zero_fleet_len, 16, 0);
+    recompute_crc(&mut zero_fleet_len);
+    match FleetSnapshot::from_bytes(&zero_fleet_len) {
+        Err(FleetError::MalformedSnapshot { message }) => {
+            assert!(
+                message.contains("fleet_len is 0"),
+                "expected fleet_len == 0 detail, got: {message}"
+            );
+        }
+        other => panic!("expected MalformedSnapshot for fleet_len == 0, got: {other:?}"),
+    }
+
+    // entry_count > fleet_len is rejected before directory parsing.
+    let mut excess_entries = valid.clone();
+    set_u64(&mut excess_entries, 16, 2);
+    recompute_crc(&mut excess_entries);
+    match FleetSnapshot::from_bytes(&excess_entries) {
+        Err(FleetError::MalformedSnapshot { message }) => {
+            assert!(
+                message.contains("entry_count") && message.contains("exceeds fleet_len"),
+                "expected entry_count > fleet_len detail, got: {message}"
+            );
+        }
+        other => panic!("expected MalformedSnapshot for entry_count > fleet_len, got: {other:?}"),
+    }
+
+    // current_step > total_steps is rejected before directory parsing.
+    let mut step_past_total = valid.clone();
+    set_u64(&mut step_past_total, 24, fleet.total_steps() + 1);
+    recompute_crc(&mut step_past_total);
+    match FleetSnapshot::from_bytes(&step_past_total) {
+        Err(FleetError::MalformedSnapshot { message }) => {
+            assert!(
+                message.contains("fleet_current_step") && message.contains("exceeds total_steps"),
+                "expected current_step > total_steps detail, got: {message}"
+            );
+        }
+        other => {
+            panic!("expected MalformedSnapshot for current_step > total_steps, got: {other:?}")
+        }
+    }
+
+    // Declared directory end exceeding the frame body is rejected without
+    // panicking on an out-of-bounds slice.
+    let mut short_directory = valid[..52 + 24 + 4].to_vec();
+    set_u64(&mut short_directory, 16, 10);
+    set_u32(&mut short_directory, 48, 10);
+    recompute_crc(&mut short_directory);
+    match FleetSnapshot::from_bytes(&short_directory) {
+        Err(FleetError::MalformedSnapshot { message }) => {
+            assert!(
+                message.contains("directory needs") && message.contains("frame body is"),
+                "expected directory_end > body.len() detail, got: {message}"
+            );
+        }
+        other => {
+            panic!("expected MalformedSnapshot for directory_end > body.len(), got: {other:?}")
+        }
+    }
 }
 
 #[test]
@@ -1139,4 +1221,475 @@ fn snapshot_selection_fails_closed() {
         fleet.snapshot(Some(&[0, 2])).is_ok(),
         "an unrelated failed dwelling does not block a healthy subset"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot capture panic isolation.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn snapshot_capture_isolates_panicking_component_and_keeps_fleet_usable() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let mut fleet = build_fleet(dir.path(), 3, 2);
+
+    // Attach panicking save hooks to dwellings 1 and 2 so parallel capture
+    // hits multiple panics and must report the lowest dwelling index
+    // deterministically without poisoning the fleet.
+    for index in [1, 2] {
+        fleet.dwellings[index]
+            .add_actor(Box::new(PanicOnSaveActor))
+            .expect("the panicking save actor registers");
+    }
+    fleet.step().expect("steps run before capture");
+    let expected_bldg_id = fleet.bldg_id(1).expect("dwelling 1 exists");
+
+    let err = fleet
+        .snapshot(None)
+        .expect_err("panicking capture must return SnapshotCapture");
+    match err {
+        FleetError::SnapshotCapture {
+            index,
+            bldg_id,
+            message,
+        } => {
+            assert_eq!(index, 1, "lowest panicking dwelling index is reported");
+            assert_eq!(bldg_id, expected_bldg_id);
+            assert!(
+                message.contains("snapshot_panic_on_save"),
+                "panic payload is preserved: {message}"
+            );
+        }
+        other => panic!("expected SnapshotCapture, got: {other:?}"),
+    }
+
+    assert!(matches!(
+        fleet.snapshot_state(None),
+        Err(FleetError::SnapshotCapture { index: 1, .. })
+    ));
+
+    // Single-target serial capture path also isolates panics.
+    assert!(matches!(
+        fleet.snapshot(Some(&[1])),
+        Err(FleetError::SnapshotCapture { index: 1, .. })
+    ));
+
+    // Capture is read-only, so the fleet remains unpoisoned and usable.
+    let healthy = fleet
+        .snapshot(Some(&[0]))
+        .expect("unaffected subset captures cleanly");
+    assert_eq!(healthy.indices().collect::<Vec<_>>(), vec![0]);
+    fleet
+        .snapshot_state(Some(&[0]))
+        .expect("unaffected subset encodes cleanly");
+    let results = fleet
+        .step()
+        .expect("fleet remains steppable after capture panic");
+    assert!(results.iter().all(std::result::Result::is_ok));
+}
+
+// ---------------------------------------------------------------------------
+// Public typed `SteppableFleet::snapshot` -> `SteppableFleet::restore`.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn typed_snapshot_restore_rewinds_full_fleet_and_restores_subset_in_place() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let mut fleet = build_fleet(dir.path(), 3, 2);
+
+    for _ in 0..3 {
+        fleet.step().expect("steps run");
+    }
+    let expected = checkpoints(&fleet);
+
+    // Full-fleet typed capture, advance forward, then rewind via typed restore.
+    let full = fleet.snapshot(None).expect("full typed snapshot captures");
+    assert!(full.is_full());
+    assert_eq!(full.current_step(), 3);
+
+    for _ in 0..4 {
+        fleet.step().expect("steps run past snapshot");
+    }
+    assert_eq!(fleet.current_step(), 7);
+    assert_ne!(checkpoints(&fleet), expected);
+
+    fleet
+        .restore(full, None)
+        .expect("typed full snapshot restores");
+    assert_eq!(fleet.current_step(), 3);
+    assert_eq!(
+        checkpoints(&fleet),
+        expected,
+        "typed full restore reproduces checkpoints bitwise"
+    );
+
+    // Subset typed capture and same-step in-place restore.
+    let subset = fleet
+        .snapshot(Some(&[1]))
+        .expect("subset typed snapshot captures");
+    assert!(!subset.is_full());
+    assert_eq!(subset.indices().collect::<Vec<_>>(), vec![1]);
+
+    fleet
+        .set_grid_voltage(0, 1.1)
+        .expect("unselected home override");
+    fleet
+        .set_grid_voltage(1, 1.3)
+        .expect("selected home override");
+
+    fleet
+        .restore(subset, None)
+        .expect("typed subset snapshot restores in place");
+    assert_eq!(fleet.current_step(), 3);
+    assert_eq!(
+        fleet.dwellings[1]
+            .save_runtime_state()
+            .grid_voltage_override_pu,
+        None,
+        "selected home sidecar is restored"
+    );
+    assert_eq!(
+        fleet.dwellings[0]
+            .save_runtime_state()
+            .grid_voltage_override_pu,
+        Some(1.1),
+        "unselected home sidecar is untouched"
+    );
+    assert_eq!(checkpoints(&fleet), expected);
+}
+
+#[test]
+fn typed_restore_rejects_incompatible_targets_without_mutation() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let mut fleet = build_fleet(dir.path(), 3, 2);
+    for _ in 0..2 {
+        fleet.step().expect("steps run");
+    }
+    let baseline = checkpoints(&fleet);
+
+    // 1. Mismatched fleet length (metadata gate).
+    let mut smaller = build_fleet(dir.path(), 2, 1);
+    for _ in 0..2 {
+        smaller.step().expect("smaller fleet steps");
+    }
+    let smaller_snapshot = smaller.snapshot(None).expect("smaller fleet snapshots");
+    assert!(matches!(
+        fleet.restore(smaller_snapshot, None),
+        Err(FleetError::SnapshotMismatch { .. })
+    ));
+    assert_eq!(checkpoints(&fleet), baseline);
+
+    // 2. Wrong step on subset (metadata gate).
+    let stale_subset = fleet.snapshot(Some(&[1])).expect("subset captures");
+    fleet.step().expect("advance fleet past subset step");
+    let after_step = checkpoints(&fleet);
+    assert!(matches!(
+        fleet.restore(stale_subset, None),
+        Err(FleetError::SnapshotMismatch { .. })
+    ));
+    assert_eq!(checkpoints(&fleet), after_step);
+
+    // 3. Same fleet_len/total_steps/time_res_s/current_step but foreign
+    //    bldg_id: passes check_frame_metadata and fails in check_target.
+    let mut foreign_configs = build_valid_configs(dir.path(), 3);
+    for config in &mut foreign_configs {
+        config.settings.bldg_id += 50_000;
+        for report in &mut config.settings.sim_config.reports {
+            report.destination = hares_input::Destination::Memory;
+        }
+    }
+    let (mut foreign_fleet, errors) =
+        SteppableFleet::from_configs(foreign_configs, 1).expect("build foreign fleet");
+    assert!(errors.is_empty());
+    for _ in 0..3 {
+        foreign_fleet.step().expect("foreign fleet steps");
+    }
+    let foreign_snapshot = foreign_fleet
+        .snapshot(None)
+        .expect("foreign fleet snapshots");
+    match fleet.restore(foreign_snapshot, None) {
+        Err(FleetError::SnapshotMismatch { message }) => {
+            assert!(
+                message.contains("bldg_id"),
+                "check_target must report bldg_id mismatch, got: {message}"
+            );
+        }
+        other => panic!("expected SnapshotMismatch from check_target, got: {other:?}"),
+    }
+    assert_eq!(checkpoints(&fleet), after_step);
+
+    // 4. Failed target dwelling: passes check_frame_metadata and fails in
+    //    check_target with SnapshotFailedDwelling.
+    let matching_snapshot = fleet
+        .snapshot(None)
+        .expect("capture matching snapshot before marking failed");
+    fleet.dwellings[1].failed = true;
+    assert!(matches!(
+        fleet.restore(matching_snapshot, None),
+        Err(FleetError::SnapshotFailedDwelling { index: 1, .. })
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// Sidecar and envelope schema fingerprint tripwire tied to `ENVELOPE_VERSION`.
+// ---------------------------------------------------------------------------
+
+fn sha256_hex(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Traces every nested enum reachable from `FleetDwellingRuntimeState` so
+/// `serde-reflection` records every variant and payload shape.
+fn trace_runtime_sidecar_enums(
+    tracer: &mut serde_reflection::Tracer,
+) -> serde_reflection::Result<()> {
+    tracer
+        .trace_simple_type::<hares_types::OperatingMode>()
+        .map(|_| ())?;
+    tracer
+        .trace_simple_type::<hares_types::DutyCycleComponent>()
+        .map(|_| ())?;
+    tracer
+        .trace_simple_type::<hares_types::DRLevel>()
+        .map(|_| ())?;
+    tracer
+        .trace_simple_type::<hares_types::InverterPriority>()
+        .map(|_| ())?;
+    tracer
+        .trace_simple_type::<hares_types::IdealCapacityMode>()
+        .map(|_| ())?;
+    tracer
+        .trace_simple_type::<hares_types::EvConnectionState>()
+        .map(|_| ())?;
+    tracer
+        .trace_simple_type::<hares_types::ControlSignal>()
+        .map(|_| ())?;
+    tracer
+        .trace_simple_type::<hares_control::DispatchTarget>()
+        .map(|_| ())?;
+    tracer
+        .trace_simple_type::<hares_control::PriorityTier>()
+        .map(|_| ())?;
+    tracer
+        .trace_simple_type::<hares_types::ReplayBlocker>()
+        .map(|_| ())?;
+    Ok(())
+}
+
+/// Canonical schema JSON for the fleet snapshot envelope structure
+/// (`MAGIC`, `HEADER_LEN`, `DIRECTORY_ENTRY_LEN`, `CRC_LEN`, and
+/// `FleetDwellingPayload`'s top-level struct shape) together with the
+/// complete recursive schema of `FleetDwellingRuntimeState`.
+///
+/// Deliberately excludes `DwellingCheckpoint`'s internal fields (which are
+/// pinned to `CHECKPOINT_VERSION` in `hares-core`) so a checkpoint-only bump
+/// does not force an unrelated `ENVELOPE_VERSION` bump, while any change to
+/// the envelope framing, payload wrapper, or runtime sidecar fails this pin.
+fn fleet_envelope_and_sidecar_schema() -> String {
+    // 1. Complete recursive schema of `FleetDwellingRuntimeState`.
+    let mut sidecar_tracer =
+        serde_reflection::Tracer::new(serde_reflection::TracerConfig::default());
+    trace_runtime_sidecar_enums(&mut sidecar_tracer).expect("trace runtime sidecar enums");
+    let (sidecar_root, _) = sidecar_tracer
+        .trace_simple_type::<hares_core::FleetDwellingRuntimeState>()
+        .expect("trace FleetDwellingRuntimeState");
+    let sidecar_registry = sidecar_tracer
+        .registry()
+        .expect("FleetDwellingRuntimeState registry is complete");
+
+    // 2. Top-level struct shape of `FleetDwellingPayload` alone.
+    let mut payload_tracer =
+        serde_reflection::Tracer::new(serde_reflection::TracerConfig::default());
+    payload_tracer
+        .trace_simple_type::<hares_core::WarmupOutcome>()
+        .expect("trace WarmupOutcome");
+    payload_tracer
+        .trace_simple_type::<hares_types::ElectricPower>()
+        .expect("trace ElectricPower");
+    payload_tracer
+        .trace_simple_type::<hares_types::FuelType>()
+        .expect("trace FuelType");
+    trace_runtime_sidecar_enums(&mut payload_tracer).expect("trace runtime sidecar enums");
+    payload_tracer
+        .trace_simple_type::<crate::fleet::snapshot::FleetDwellingPayload>()
+        .expect("trace FleetDwellingPayload");
+    let payload_registry = payload_tracer
+        .registry()
+        .expect("FleetDwellingPayload registry is complete");
+    let payload_container = payload_registry
+        .get("FleetDwellingPayload")
+        .expect("FleetDwellingPayload is present in traced registry");
+
+    serde_json::to_string(&(
+        crate::fleet::snapshot::MAGIC,
+        crate::fleet::snapshot::HEADER_LEN,
+        crate::fleet::snapshot::DIRECTORY_ENTRY_LEN,
+        crate::fleet::snapshot::CRC_LEN,
+        payload_container,
+        sidecar_root,
+        sidecar_registry,
+    ))
+    .expect("serialize envelope and sidecar schema")
+}
+
+const PINNED_ENVELOPE_VERSION: u16 = 1;
+const PINNED_ENVELOPE_SCHEMA_SHA256: &str =
+    "ccb219ca8973c18484c42c2b6039a9efcb3b52bde892f565348c2bd1b94f601b";
+
+/// Pins the `HARESFS\0` envelope layout, `FleetDwellingPayload` field shape,
+/// and `FleetDwellingRuntimeState` recursive serde schema to
+/// `ENVELOPE_VERSION`. Any field addition, removal, rename, reorder, or
+/// retype in the sidecar or envelope fails this test until
+/// `ENVELOPE_VERSION` is bumped and both constants are re-pinned together
+/// (independently of `CHECKPOINT_VERSION`).
+#[test]
+fn fleet_snapshot_envelope_and_sidecar_shape_is_pinned_to_its_version() {
+    let schema = fleet_envelope_and_sidecar_schema();
+    let fingerprint = sha256_hex(&schema);
+    assert_eq!(
+        fingerprint, PINNED_ENVELOPE_SCHEMA_SHA256,
+        "the fleet snapshot envelope or runtime sidecar schema changed: bump \
+         ENVELOPE_VERSION and re-pin PINNED_ENVELOPE_VERSION and \
+         PINNED_ENVELOPE_SCHEMA_SHA256 together (do not bump CHECKPOINT_VERSION \
+         for a sidecar-only change). Actual fingerprint: {fingerprint}. Schema:\n{schema}"
+    );
+    assert_eq!(
+        crate::fleet::snapshot::ENVELOPE_VERSION,
+        PINNED_ENVELOPE_VERSION,
+        "ENVELOPE_VERSION changed: re-pin PINNED_ENVELOPE_SCHEMA_SHA256 for the new version"
+    );
+}
+
+/// Proves the schema-tracing tripwire detects structural edits to a traced
+/// sidecar/payload shape (added field, retyped field, reordered fields,
+/// altered enum variant) without modifying `ENVELOPE_VERSION`.
+#[test]
+fn envelope_schema_tripwire_changes_when_traced_shape_changes() {
+    fn fingerprint_of<E: serde::Deserialize<'static>, T: serde::Deserialize<'static>>() -> String {
+        let mut tracer = serde_reflection::Tracer::new(serde_reflection::TracerConfig::default());
+        tracer
+            .trace_simple_type::<E>()
+            .expect("trace synthetic schema enum");
+        let (root, _) = tracer
+            .trace_simple_type::<T>()
+            .expect("trace synthetic schema type");
+        let registry = tracer.registry().expect("synthetic registry is complete");
+        let json = serde_json::to_string(&(root, registry)).expect("serialize schema");
+        sha256_hex(&json)
+    }
+
+    mod baseline {
+        #[derive(serde::Deserialize)]
+        #[expect(dead_code, reason = "variants are traced by serde-reflection")]
+        pub enum Mode {
+            Idle,
+            Active(f64),
+        }
+
+        #[derive(serde::Deserialize)]
+        #[expect(dead_code, reason = "fields are traced by serde-reflection")]
+        pub struct SidecarShape {
+            pub voltage_pu: Option<f64>,
+            pub applied: bool,
+            pub mode: Mode,
+        }
+    }
+    mod added_field {
+        #[derive(serde::Deserialize)]
+        #[expect(dead_code, reason = "variants are traced by serde-reflection")]
+        pub enum Mode {
+            Idle,
+            Active(f64),
+        }
+
+        #[derive(serde::Deserialize)]
+        #[expect(dead_code, reason = "fields are traced by serde-reflection")]
+        pub struct SidecarShape {
+            pub voltage_pu: Option<f64>,
+            pub applied: bool,
+            pub mode: Mode,
+            pub extra_flag: bool,
+        }
+    }
+    mod retyped_field {
+        #[derive(serde::Deserialize)]
+        #[expect(dead_code, reason = "variants are traced by serde-reflection")]
+        pub enum Mode {
+            Idle,
+            Active(f64),
+        }
+
+        #[derive(serde::Deserialize)]
+        #[expect(dead_code, reason = "fields are traced by serde-reflection")]
+        pub struct SidecarShape {
+            pub voltage_pu: Option<f32>,
+            pub applied: bool,
+            pub mode: Mode,
+        }
+    }
+    mod reordered_fields {
+        #[derive(serde::Deserialize)]
+        #[expect(dead_code, reason = "variants are traced by serde-reflection")]
+        pub enum Mode {
+            Idle,
+            Active(f64),
+        }
+
+        #[derive(serde::Deserialize)]
+        #[expect(dead_code, reason = "fields are traced by serde-reflection")]
+        pub struct SidecarShape {
+            pub applied: bool,
+            pub voltage_pu: Option<f64>,
+            pub mode: Mode,
+        }
+    }
+    mod altered_enum_variant {
+        #[derive(serde::Deserialize)]
+        #[expect(dead_code, reason = "variants are traced by serde-reflection")]
+        pub enum Mode {
+            Idle,
+            Active(f64),
+            Faulted,
+        }
+
+        #[derive(serde::Deserialize)]
+        #[expect(dead_code, reason = "fields are traced by serde-reflection")]
+        pub struct SidecarShape {
+            pub voltage_pu: Option<f64>,
+            pub applied: bool,
+            pub mode: Mode,
+        }
+    }
+
+    let base_fp = fingerprint_of::<baseline::Mode, baseline::SidecarShape>();
+    for (label, altered_fp) in [
+        (
+            "added field",
+            fingerprint_of::<added_field::Mode, added_field::SidecarShape>(),
+        ),
+        (
+            "retyped field",
+            fingerprint_of::<retyped_field::Mode, retyped_field::SidecarShape>(),
+        ),
+        (
+            "reordered fields",
+            fingerprint_of::<reordered_fields::Mode, reordered_fields::SidecarShape>(),
+        ),
+        (
+            "altered enum variant",
+            fingerprint_of::<altered_enum_variant::Mode, altered_enum_variant::SidecarShape>(),
+        ),
+    ] {
+        assert_ne!(
+            base_fp, altered_fp,
+            "the envelope schema fingerprint must change on {label}"
+        );
+    }
+    assert_eq!(crate::fleet::snapshot::ENVELOPE_VERSION, 1);
 }
