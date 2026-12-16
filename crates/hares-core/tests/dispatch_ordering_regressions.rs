@@ -21,14 +21,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hares_control::{DispatchRequest, DispatchTarget, PriorityTier};
-use hares_core::Dwelling;
 use hares_core::actor::Actor;
+use hares_core::{Dwelling, DwellingConfig, DwellingSettings};
 use hares_equipment::{Equipment, EquipmentConfig};
+use hares_input::{
+    DefaultsSource, InputSource, SimulationConfig, SiteLocationOverride, WeatherInput,
+};
 use hares_types::{
     BusId, ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput,
-    CorePerformance, CoreState, ElectricPower, EndUse, EnvironmentState, EquipmentDescriptor,
-    EquipmentId, ExecutionStage, FuelType, HaresError, OperatingMode, PortContribution,
-    PortDeclaration, PortSlots, Telemetry, TelemetryField, telemetry_keys as tk,
+    CorePerformance, CoreState, DRLevel, ElectricPower, EndUse, EnvironmentState,
+    EquipmentDescriptor, EquipmentId, ExecutionStage, FuelType, HaresError, OperatingMode,
+    PortContribution, PortDeclaration, PortSlots, Telemetry, TelemetryField, telemetry_keys as tk,
 };
 
 #[path = "../../../tests/support/hvac_assembled.rs"]
@@ -854,5 +857,193 @@ fn two_speed_time_cooling_escalates_across_steps_in_a_dwelling() {
     assert!(
         observations.iter().any(|(_, speed)| *speed == 1.0),
         "a zone still warming while cooling must escalate to the high stage, got {observations:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Assembled heat pump water heater control timing.
+//
+// The Step 1c prepare_control no-op, the committing Step 2a update_control,
+// and each 300 s substep's own control pass run the heat pump water heater's
+// transition table several times per coarse step. The table must settle to a
+// single dispatch so the compressor timers advance once per substep, the
+// demand-response countdown decrements once per outer step, and ordinary
+// operation suppresses the backup element. These scenarios drive the committed
+// cz4a fixture (ASHP plus heat pump water heater) through the real pipeline.
+// ---------------------------------------------------------------------------
+
+/// The committed cz4a fixture (ASHP plus heat pump water heater) built through
+/// the production `Dwelling::from_config` at the given step and duration.
+fn hpwh_fixture_dwelling(time_res: chrono::Duration, duration: chrono::Duration) -> Dwelling {
+    let project_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let fixture = project_root.join("tests/fixtures/parity/cz4a_ashp_hpwh");
+    let start_time = chrono::DateTime::parse_from_rfc3339("2023-01-01T00:00:00-07:00")
+        .expect("the fixture start parses");
+    let config = DwellingConfig {
+        hpxml: InputSource::Path(fixture.join("building.xml")),
+        schedule: Some(InputSource::Path(fixture.join("schedule.csv"))),
+        weather: WeatherInput::Path(fixture.join("weather.epw")),
+        defaults: DefaultsSource::directory(project_root.join("python/hares/defaults")),
+        settings: DwellingSettings::new(
+            SimulationConfig {
+                metrics_min_hvac_runtime_fraction:
+                    hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+                metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
+                daylight_saving: hares_input::DaylightSavingMode::default(),
+                grid: Default::default(),
+                max_memory_rows: None,
+                scenario_seed: None,
+                schedule_diversity: Default::default(),
+                start_time,
+                duration,
+                time_res,
+                reports: Vec::new(),
+                diagnostics: false,
+                metrics: false,
+                output_chunk_size: 1024,
+                setpoint_deadband_c: None,
+                master_seed: 0,
+                civil_timezone: None,
+                site_location: SiteLocationOverride::default(),
+                max_consecutive_step_failures: hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
+                health_policy: hares_input::HealthPolicy::default(),
+                first_hour_interpolation: Default::default(),
+                weather_year: hares_input::WeatherYear::default(),
+                warmup: hares_input::Warmup::Disabled,
+                strict_envelope_lut: false,
+            },
+            None,
+            1,
+            None,
+        ),
+    };
+    Dwelling::from_config(config).expect("the HPWH fixture dwelling builds")
+}
+
+/// The index of the dwelling's heat pump water heater.
+fn hpwh_index(dwelling: &Dwelling) -> usize {
+    dwelling
+        .equipment()
+        .iter()
+        .position(|eq| eq.descriptor().equipment_type.as_ref() == "Heat Pump Water Heater")
+        .expect("the fixture carries a heat pump water heater")
+}
+
+fn hpwh_telemetry(dwelling: &Dwelling, index: usize, key: &str) -> f64 {
+    dwelling.equipment()[index]
+        .telemetry()
+        .get(key)
+        .unwrap_or_else(|| panic!("the heat pump water heater publishes '{key}'"))
+}
+
+/// Step the dwelling until the heat pump water heater's compressor is drawing
+/// power, so a control-timing assertion is not vacuous on an idle unit. Returns
+/// the index of the heat pump water heater.
+fn step_until_compressor_runs(dwelling: &mut Dwelling, max_steps: usize) -> usize {
+    let index = hpwh_index(dwelling);
+    for _ in 0..max_steps {
+        dwelling.step().expect("the dwelling steps");
+        if hpwh_telemetry(dwelling, index, tk::COMPRESSOR_POWER_W) > 0.0 {
+            return index;
+        }
+    }
+    panic!("the fixture must reach an active compressor call within {max_steps} steps")
+}
+
+/// A coarse step runs control once in Step 2a and again in substep 0, so a
+/// demand-response countdown that lived in control would burn two steps of the
+/// event per outer step and release early. The 7200 s event must shed exactly
+/// two 3600 s outer steps and release on the third.
+#[test]
+fn hpwh_demand_response_sheds_exactly_its_outer_step_window() {
+    let mut dwelling =
+        hpwh_fixture_dwelling(chrono::Duration::hours(1), chrono::Duration::hours(24));
+    let index = step_until_compressor_runs(&mut dwelling, 24);
+
+    dwelling.apply_control(
+        "Heat Pump Water Heater",
+        ControlSignal::DemandResponse {
+            level: DRLevel::GridEmergency,
+            duration_s: Some(7200.0),
+        },
+    );
+
+    let mut shed = Vec::new();
+    for _ in 0..3 {
+        dwelling.step().expect("the dwelling steps");
+        shed.push(
+            hpwh_telemetry(&dwelling, index, tk::COMPRESSOR_POWER_W) == 0.0
+                && hpwh_telemetry(&dwelling, index, tk::BACKUP_ELEMENT_POWER_W) == 0.0,
+        );
+    }
+    assert_eq!(
+        shed,
+        vec![true, true, false],
+        "a 7200 s GridEmergency must shed exactly two 3600 s outer steps and release \
+         on the third; the countdown decrements once per step"
+    );
+}
+
+/// Ordinary coarse operation keeps the backup element off over a day in which
+/// the compressor runs. The full-year Python reproducer owns the original
+/// full-hour latch regression; this assembled smoke test guards the same
+/// dispatch contract through the Rust pipeline without duplicating that run.
+#[test]
+fn hpwh_coarse_dwelling_keeps_backup_off_during_ordinary_operation() {
+    let mut dwelling =
+        hpwh_fixture_dwelling(chrono::Duration::hours(1), chrono::Duration::hours(24));
+    let index = hpwh_index(&dwelling);
+
+    let mut compressor_steps = 0;
+    for hour in 0..24 {
+        dwelling.step().expect("the dwelling steps");
+        if hpwh_telemetry(&dwelling, index, tk::COMPRESSOR_POWER_W) > 0.0 {
+            compressor_steps += 1;
+        }
+        assert_eq!(
+            hpwh_telemetry(&dwelling, index, tk::BACKUP_ELEMENT_POWER_W),
+            0.0,
+            "hour {hour}: the coarse step must not dispatch the backup element"
+        );
+    }
+    assert!(
+        compressor_steps > 0,
+        "the fixture must run the compressor at least one step so the backup check is \
+         not vacuous"
+    );
+}
+
+/// The fixture's time-indexed schedule sources return the same value on a
+/// per-substep re-read, so this checks coarse/fine schedule-row alignment over
+/// multiple hours. Stateful cursor single-advance discipline is covered at the
+/// equipment level.
+#[test]
+fn hpwh_coarse_step_holds_the_schedule_draw_across_substeps() {
+    let mut coarse = hpwh_fixture_dwelling(chrono::Duration::hours(1), chrono::Duration::hours(24));
+    let mut fine = hpwh_fixture_dwelling(chrono::Duration::minutes(5), chrono::Duration::hours(24));
+    let coarse_index = hpwh_index(&coarse);
+    let fine_index = hpwh_index(&fine);
+
+    let mut loaded_hours = 0;
+    for hour in 0..24 {
+        coarse.step().expect("the coarse dwelling steps");
+        let coarse_draw = hpwh_telemetry(&coarse, coarse_index, tk::DRAW_FLOW_RATE_KG_S);
+        for substep in 0..12 {
+            fine.step().expect("the fine dwelling steps");
+            let fine_draw = hpwh_telemetry(&fine, fine_index, tk::DRAW_FLOW_RATE_KG_S);
+            assert!(
+                (coarse_draw - fine_draw).abs() <= 1e-12,
+                "hour {hour} substep {substep}: the coarse step's schedule draw {coarse_draw} \
+                 kg/s must equal the fine step's {fine_draw} kg/s"
+            );
+        }
+        if coarse_draw > 0.0 {
+            loaded_hours += 1;
+        }
+    }
+    assert!(
+        loaded_hours > 0,
+        "the fixture schedule must drive a hot-water draw on some hour so the comparison is \
+         not vacuous"
     );
 }

@@ -270,6 +270,55 @@ per-step allocation.
   reached), matching EnergyPlus/OCHRE, rather than chattering back to the
   compressor at the offset
 
+### Coarse-Step Sub-Stepping
+
+`HeatPumpWH::step` evaluates thermostat control, the compressor/backup
+dispatch, the COP and capacity curves, and the tank on internal substeps of
+at most `300 s` whenever the outer `dt` exceeds `300 s`. The partition is
+exact in integer nanoseconds (`n = ceil(dt_ns / 300e9)`,
+`base = dt_ns / n`, `rem = dt_ns % n`, `sub_ns = base + (k < rem)`), so the
+substeps sum to the outer `dt` with no rounding drift: `900 s` becomes
+`3 x 300 s` and `3600 s` becomes `12 x 300 s`. The substep count is driven
+by the `dt: Duration` passed to `step`, never by the configured timestep,
+and fails closed with `HaresError::Equipment` when it cannot be represented
+as a `usize`. A `dt` of `300 s` or less is a single substep through the
+shared `step_substep` evaluation and `commit_step` path; its result is
+bitwise identical to the pre-change single-step result, so an edit to the
+shared substep code can still move that path and must be checked against the
+bitwise parity lane.
+
+Before the loop the step resolves the once-per-step invariants: the
+evaporator inlet (one wet-bulb solve per outer step), the fixture draw,
+mains temperature, and appliance draw schedule reads (each cursor advances
+exactly once), the draw and mixing-valve invariants, the grid/ZIP/voltage
+multipliers, and the psychrometric fractions. Each substep then re-evaluates
+control at the current condenser temperature, advances the min-on/off
+timers by the substep duration, evaluates the curves (failing closed on a
+non-finite COP), and steps the tank. Ports, telemetry, `CoreOutput`, the
+draw tracker, the `ctrl_load_fraction` reset, and the demand-response
+duration decrement commit once after the loop, so the schedule and control
+commits stay once-per-step.
+
+The outer step reports energy-weighted averages: every electric, reactive,
+delivered-heat, zone/wall/latent-gain, unmet-load, and jacket-loss channel
+accumulates `value * dt_sub` and divides once by the outer `dt`. On
+partitioned steps, the published jacket-loss power is the duration-weighted
+average of the pre-step `StratifiedTank::applied_skin_loss_w` (the pre-mixing
+`total_skin_loss_w` the tank already computed) across substeps
+(`sum(applied_skin_loss_w * dt_sub_s) / dt_s`), while single-substep
+(`dt <= 300 s`) steps retain post-mixing `StratifiedTank::skin_loss_w()` for
+bitwise parity. The reported `tk::COP` is
+`sum_delivered_hp_j / sum_comp_elec_j` clamped to `[0, 8]` with the unclamped
+zone heat extraction preserved. `tk::CAP_MULT`
+is the mean of the substep multipliers weighted by seconds with positive
+compressor electric power, or the duration-weighted average when every
+substep has zero compressor electric power. `step` and `load_state` share one
+`aggregate_operating_mode` helper, so `tk::OPERATING_MODE` and
+`core_output.state.operating_mode` report and restore the same mode from the
+final-substep compressor/backup flags widened by any aggregated component
+draw. Earlier activity therefore remains visible
+even when the final substep is off.
+
 ### Composite Control Temperature
 
 Weighted average: `0.75 * T_upper_node + 0.25 * T_lower_node` (OCHRE convention for usable energy representation)
