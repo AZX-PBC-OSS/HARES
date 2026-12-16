@@ -183,6 +183,10 @@ mod tests {
                 "a frame floor; no checked-in fixture carries one",
             ),
             ("Garage", "a garage zone; no checked-in fixture carries one"),
+            (
+                "GarageType",
+                "a conditioned garage declaration; no checked-in fixture carries one",
+            ),
             ("Generator", "a generator element; no fixture declares one"),
             (
                 "Generators",

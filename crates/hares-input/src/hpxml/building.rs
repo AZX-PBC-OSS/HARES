@@ -528,11 +528,11 @@ impl Building {
         }
     }
 
-    /// Whether a garage is modeled: the building resolves at least one
-    /// Garage zone. Gates garage-only equipment (garage lighting): OCHRE
-    /// hpxml.py:1703-1709 creates it only when a garage is modeled, and an
-    /// equipment giving zone heat to a Garage zone that does not exist
-    /// cannot join the dwelling.
+    /// Whether the building resolves at least one separate Garage zone.
+    /// A conditioned garage declaration instead merges into the conditioned
+    /// zone, so consumers of garage-only equipment must also check
+    /// `has_conditioned_garage_declaration` rather than treating `false` as
+    /// proof that the building has no garage.
     pub fn models_garage(&self) -> bool {
         self.zones
             .iter()
@@ -4071,6 +4071,35 @@ fn parse_ventilation_rate(node: &XmlNode) -> Result<(Option<f64>, Option<f64>), 
     }
 }
 
+fn garage_node_is_conditioned(node: &XmlNode) -> Result<Option<bool>, HpxmlError> {
+    node.path(&[&GARAGE_TYPE, &CONDITIONED])
+        .map(|conditioned_node| {
+            xs_boolean(
+                conditioned_node,
+                "Garage/GarageType/Conditioned",
+                "Garage",
+                &element_id(node).unwrap_or_else(|| "unknown".to_string()),
+            )
+        })
+        .transpose()
+}
+
+/// Whether any garage declaration merges into the conditioned space. This
+/// distinguishes a merged garage from a building with no garage for
+/// downstream garage-only loads whose HPXML location has no conditioned
+/// spelling.
+pub(super) fn has_conditioned_garage_declaration(details: &XmlNode) -> Result<bool, HpxmlError> {
+    let Some(group) = details.path(&[&ENCLOSURE, &GARAGES]) else {
+        return Ok(false);
+    };
+    for node in group.children_named(&GARAGE) {
+        if garage_node_is_conditioned(node)?.unwrap_or(false) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether an HPXML `<Foundation>` node's foundation is conditioned: the
 /// explicit `<Conditioned>` flag (HPXML 4.x, read under either
 /// `<Basement>` or `<Crawlspace>`), else the OCHRE finished-basement
@@ -4199,6 +4228,11 @@ fn build_zone_map(
         // Garages
         if let Some(group) = enclosure.child(&GARAGES) {
             for node in group.children_named(&GARAGE) {
+                // A conditioned garage merges into the conditioned space,
+                // just as its conditioned-garage surfaces do.
+                if garage_node_is_conditioned(node)? == Some(true) {
+                    continue;
+                }
                 record_declared_id(&mut declared_ids, "garage", node);
                 let floor_area_m2 =
                     parse_value_with_units(node.child(&FLOOR_AREA), ValueKind::Area)?;
@@ -7246,6 +7280,38 @@ mod tests {
         assert!(
             !attic.vented,
             "the sibling's <Vented>false</Vented> must survive the conditioned declaration"
+        );
+    }
+
+    /// A conditioned garage declaration and its surfaces merge into the
+    /// conditioned space rather than leaving a contradictory second zone.
+    #[test]
+    fn conditioned_garage_declaration_merges_into_the_conditioned_zone() {
+        let xml = zones_only_groups_xml(
+            "<Garages><Garage><SystemIdentifier id='Garage1'/>\
+             <GarageType><Conditioned>true</Conditioned></GarageType>\
+             <FloorArea units='m2'>30</FloorArea></Garage></Garages>",
+            SLAB_ON_GRADE_FOUNDATION,
+        )
+        .replacen(
+            "<InteriorAdjacentTo>conditioned space</InteriorAdjacentTo>",
+            "<InteriorAdjacentTo>garage - conditioned</InteriorAdjacentTo>",
+            1,
+        );
+        let building = parse_building(&xml).expect("the document parses");
+        let wall = building
+            .boundaries
+            .iter()
+            .find(|boundary| boundary.id == "W1")
+            .expect("the garage wall parses");
+        assert_eq!(wall.interior_zone, Some(ZoneType::Conditioned));
+        assert!(
+            !building
+                .zones
+                .iter()
+                .any(|zone| zone.zone_type == ZoneType::Garage),
+            "a conditioned garage must not also build an unconditioned Garage zone: {:?}",
+            building.zones
         );
     }
 
@@ -12237,9 +12303,9 @@ mod tests {
     }
 
     /// A minimal conditioned-home document whose enclosure carries the given
-    /// attic and foundation group declarations and no surface adjacent to
-    /// either zone.
-    fn zones_only_groups_xml(attic_groups: &str, foundation_groups: &str) -> String {
+    /// additional space and foundation group declarations and no surface
+    /// adjacent to either zone.
+    fn zones_only_groups_xml(additional_groups: &str, foundation_groups: &str) -> String {
         format!(
             r#"
 <HPXML xmlns="http://hpxmlonline.com/2019/10" schemaVersion="4.0">
@@ -12262,7 +12328,7 @@ mod tests {
             <Area units="m2">100</Area>
           </Wall>
         </Walls>
-        {attic_groups}
+        {additional_groups}
         {foundation_groups}
       </Enclosure>
     </BuildingDetails>

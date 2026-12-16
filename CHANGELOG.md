@@ -14,18 +14,21 @@ Every callable, class and keyword added to, changed in or removed from
 replacement, plus the user-visible behavior changes in the same surfaces.
 
 - Fixed: HPXML conditioned attic and conditioned garage locations now resolve
-  as conditioned space everywhere. `attic - conditioned` and
-  `garage - conditioned` classify as the conditioned zone instead of a
-  separate attic or garage zone, a conditioned attic with no `<Vented>`
-  merges into the conditioned space instead of building an unconditioned
-  attic zone, and a conditioned attic no longer poisons a sibling unvented
-  attic's `<Vented>false</Vented>` flag. A heat pump water heater in a
+  as conditioned space across zone parsing and the downstream consumers below.
+  `attic - conditioned` and `garage - conditioned` classify as the conditioned
+  zone instead of a separate attic or garage zone, a conditioned attic with no
+  `<Vented>` and a garage with `<GarageType><Conditioned>true</Conditioned>`
+  merge into the conditioned space instead of building unconditioned zones,
+  and a conditioned attic no longer poisons a sibling unvented attic's
+  `<Vented>false</Vented>` flag. A heat pump water heater in a
   conditioned attic or garage now takes the convective zone gain (no interior
   partition wall), a conditioned attic or garage surface counts as
   conditioned space for the infiltration geometry, and a
   `garage - conditioned` appliance location resolves to conditioned space
   (matching the HPXML schema, which does not allow `attic - conditioned` for
-  appliances). `CHECKPOINT_VERSION` remains `33`, no golden manifest moves,
+  appliances). Lighting in a conditioned garage keeps its garage schedule and
+  annual energy, with its heat assigned to the conditioned zone.
+  `CHECKPOINT_VERSION` remains `33`, no golden manifest moves,
   and the OCHRE parity corpus is bitwise unchanged. See
   [docs/alignment/DIVERGENCES.md](docs/alignment/DIVERGENCES.md) D-050.
 

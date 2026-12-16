@@ -3919,6 +3919,55 @@ fn infiltration_heights_without_their_inputs_error() {
     foundation_top_m(&no_depth).expect_err("no wall depth must fail");
 }
 
+/// A conditioned garage has no separate Garage zone, but its lighting is
+/// still a real load. Keep the garage schedule and energy, with the heat
+/// assigned explicitly to the conditioned zone the garage merged into.
+#[test]
+fn conditioned_garage_lighting_is_preserved_in_the_conditioned_zone() {
+    let xml = minimal_xml_with_systems(
+        "<Lighting><LightingGroup>\
+         <Location>garage</Location>\
+         <LightingType><LightEmittingDiode/></LightingType>\
+         <FractionofUnitsInLocation>1.0</FractionofUnitsInLocation>\
+         </LightingGroup></Lighting>",
+    )
+    .replace(
+        "<Enclosure><Walls /></Enclosure>",
+        "<Enclosure><Walls /><Garages><Garage>\
+         <GarageType><Conditioned>true</Conditioned></GarageType>\
+         <FloorArea units='m2'>30</FloorArea></Garage></Garages></Enclosure>",
+    );
+    let building = parse_building(&xml).expect("the conditioned garage parses");
+    assert!(!building.models_garage());
+    let specs = resolve_equipment(
+        &building,
+        building.climate_zone_iecc.as_deref(),
+        None,
+        &DefaultsStore::empty(),
+        None,
+        &mut Vec::new(),
+    )
+    .expect("the conditioned garage's equipment resolves");
+    let lighting = specs
+        .iter()
+        .find(|spec| spec.name == "Garage Lighting")
+        .expect("conditioned garage lighting must not be dropped");
+    assert_eq!(
+        lighting.parameters.get("zone_id").and_then(|v| v.as_f64()),
+        Some(1.0),
+        "the garage lighting heat must land in the conditioned zone"
+    );
+    let annual_j = lighting
+        .parameters
+        .get("annual_electric_j")
+        .and_then(|v| v.as_f64())
+        .expect("garage lighting keeps its annual energy");
+    assert!(
+        (annual_j - 60_000_000.0).abs() < 1e-6,
+        "the 100 kWh garage base at the all-LED adjustment is 60 MJ, got {annual_j}"
+    );
+}
+
 /// The vendored conditioned-attic sample declares Attic1 as conditioned and
 /// Attic2 as unvented. Attic1 merges into the conditioned space and must not
 /// poison Attic2's `Vented` flag through the zone map's first-insertion rule.

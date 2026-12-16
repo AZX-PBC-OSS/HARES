@@ -684,7 +684,7 @@ pub static COMPRESSOR_TYPE: HpxmlElement = HpxmlElement {
 /// the `<Conditioned>` element the parser reads under its parent
 pub static CONDITIONED: HpxmlElement = HpxmlElement {
     name: "Conditioned",
-    context: "BuildingDetails/Enclosure/Foundations/Foundation/FoundationType/Basement/Conditioned",
+    context: "BuildingDetails/Enclosure/Attics/Attic/AtticType/Attic/Conditioned | BuildingDetails/Enclosure/Garages/Garage/GarageType/Conditioned | BuildingDetails/Enclosure/Foundations/Foundation/FoundationType/Basement/Conditioned | BuildingDetails/Enclosure/Foundations/Foundation/FoundationType/Crawlspace/Conditioned",
     unit: None,
     description: "the <Conditioned> element the parser reads under its parent",
 };
@@ -1588,6 +1588,14 @@ pub static GARAGE: HpxmlElement = HpxmlElement {
     context: "Enclosure/Garages (garage zones)",
     unit: None,
     description: "the <Garage> element the parser reads under its parent",
+};
+
+/// the `<GarageType>` element the parser reads under its parent
+pub static GARAGE_TYPE: HpxmlElement = HpxmlElement {
+    name: "GarageType",
+    context: "BuildingDetails/Enclosure/Garages/Garage/GarageType",
+    unit: None,
+    description: "the <GarageType> element the parser reads under its parent",
 };
 
 /// the `<Garages>` element the parser reads under its parent
@@ -3589,6 +3597,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &FUEL_TYPE,
     &FURNITURE_MASS,
     &GARAGE,
+    &GARAGE_TYPE,
     &GARAGES,
     &GENERATOR,
     &GENERATORS,

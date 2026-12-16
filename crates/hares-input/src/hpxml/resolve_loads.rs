@@ -9,7 +9,7 @@ use hares_equipment::{EquipmentConfig, EvConfig, VentilationConfig};
 use hares_types::{FuelType, Warning, parse_trimmed_f64};
 
 use super::HpxmlError;
-use super::building::{Building, XmlNode, ZoneType};
+use super::building::{Building, XmlNode, ZoneType, has_conditioned_garage_declaration};
 use super::equipment::{EquipmentSpec, build_spec, build_typed_spec, canonical_instance_namer};
 use super::resolve_pool::resolve_pool_and_spa_loads;
 use super::ventilation::resolve_ventilation_fan;
@@ -1228,14 +1228,19 @@ pub(super) fn resolve_scheduled_loads(
             }
 
             // OCHRE hpxml.py:1703-1709: garage lighting is only created when a
-            // garage is modeled. A garage is modeled when a Garage zone exists —
-            // either from an `Enclosure/Garages` element or from walls
-            // referencing garage adjacency (ResStock style, where the zone
-            // carries no floor area but OCHRE's wall-geometry-derived garage
-            // area is positive, so the floor area alone must not gate this).
-            // HPXML files commonly carry garage lighting groups even for
-            // houses without any garage.
-            if location == "garage" && !has_garage_zone(building) {
+            // garage is modeled. A separate Garage zone exists either from an
+            // `Enclosure/Garages` element or from walls referencing garage
+            // adjacency (ResStock style, where the zone carries no floor area
+            // but OCHRE's wall-geometry-derived garage area is positive, so
+            // the floor area alone must not gate this). A conditioned garage
+            // declaration instead merges into the conditioned zone; its
+            // lighting must survive there because LightingGroup/Location has
+            // no conditioned-garage spelling. HPXML files commonly carry
+            // garage lighting groups even for houses without any garage.
+            let garage_zone_missing = location == "garage" && !has_garage_zone(building);
+            let conditioned_garage =
+                garage_zone_missing && has_conditioned_garage_declaration(&building.details_xml)?;
+            if garage_zone_missing && !conditioned_garage {
                 #[cfg(feature = "observe")]
                 tracing::info!(
                     target: "observe",
@@ -1279,6 +1284,14 @@ pub(super) fn resolve_scheduled_loads(
             };
 
             let mut params = Map::new();
+            if conditioned_garage {
+                // Garage Lighting normally auto-routes to a Garage zone. The
+                // explicit id preserves that heat in the merged conditioned
+                // zone without changing the garage schedule or equipment class.
+                let zone_id =
+                    super::resolve_hvac::conditioned_zone_id(building, "Garage Lighting")?;
+                params.insert("zone_id".to_string(), json!(zone_id));
+            }
             params.insert("annual_electric_j".to_string(), json!(annual_j));
             for (key, value) in extension_params {
                 params.insert(key, value);
@@ -1912,9 +1925,11 @@ fn garage_floor_area_m2(building: &Building) -> f64 {
         .unwrap_or(0.0)
 }
 
-/// A garage is modeled when a Garage zone exists, regardless of whether its
-/// floor area is populated (ResStock-style wall-referenced garages create the
-/// zone without an area). Mirrors OCHRE's positive garage floor area gate in
+/// A separate Garage zone exists, regardless of whether its floor area is
+/// populated (ResStock-style wall-referenced garages create the zone without
+/// an area). A conditioned garage merged into the conditioned zone returns
+/// false; garage lighting checks the declaration separately so its energy is
+/// not dropped. Mirrors OCHRE's positive garage floor area gate in
 /// hpxml.py:1703-1709, which is derived from garage wall geometry.
 fn has_garage_zone(building: &Building) -> bool {
     building.models_garage()
