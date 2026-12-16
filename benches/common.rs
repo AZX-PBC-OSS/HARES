@@ -1,10 +1,12 @@
 // Each bench binary compiles this module and uses a different subset of it.
 #![allow(dead_code)]
 
+use std::cell::RefCell;
 use std::fs;
 use std::num::{NonZeroUsize, ParseIntError};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use chrono::{Duration, FixedOffset, TimeZone};
 use hares_core::Dwelling;
@@ -432,8 +434,9 @@ pub const INVARIANT_COST_SMALL_ARM_STEPS: u64 = 480;
 pub const INVARIANT_COST_LARGE_ARM_STEPS: u64 = 96;
 
 /// The invariant-cost bench's small-roster fixture: the shared synthetic
-/// TOML written once, outside every timed and setup region. The bench
-/// builds a fresh dwelling from the returned path per iteration.
+/// TOML written once, outside every timed and setup region. The bench builds
+/// one dwelling from the returned path and restores its step-0 checkpoint per
+/// iteration.
 pub fn invariant_cost_small_fixture(dir: &Path) -> PathBuf {
     let path = numbered_path(dir, "hares-bench-invariant-small", "toml");
     synthetic_toml_case(&path, INVARIANT_COST_SMALL_DURATION_S);
@@ -458,9 +461,9 @@ pub fn invariant_cost_small_dwelling(dir: &Path) -> Dwelling {
 /// The invariant-cost bench's large-roster dwelling config: the schedule
 /// and weather fixtures written once, the shared HPXML fixture resolved
 /// through `build_dwelling_config` at the fleet shape (no own reports,
-/// 900 s steps) at the bench's 48-hour run length. The bench builds this
-/// once outside the timed region and clones it per iteration, so no
-/// iteration pays a fixture write.
+/// 900 s steps) at the bench's 48-hour run length. The bench builds one
+/// dwelling from this config and restores its step-0 checkpoint per
+/// iteration, so no iteration pays a fixture write or input parse.
 pub fn invariant_cost_large_config(dir: &Path, bldg_id: i64) -> DwellingConfig {
     let schedule_path = numbered_path(dir, "hares-bench-invariant-schedule", "csv");
     let weather_path = numbered_path(dir, "hares-bench-invariant-weather", "epw");
@@ -837,6 +840,104 @@ pub fn step_n(dwelling: &mut Dwelling, n: u64, what: &str) {
         dwelling
             .step()
             .unwrap_or_else(|err| panic!("{what}: the step fails: {err}"));
+    }
+}
+
+/// Times `iters` iterations of `step`, running `reset` before every one
+/// outside the timer so each iteration starts from the same state. Only
+/// `step` is measured: the reset and the step's returned value's `Drop`
+/// both land outside the timed region, so an owned result (a
+/// `FleetResult`, a `Dwelling`) never contaminates the measurement and at
+/// most one result is resident at a time. Setup and restore failures
+/// panic with their own context rather than being timed as success.
+pub fn measure_with_reset<T, R, S, O>(
+    iters: u64,
+    state: &mut T,
+    mut reset: R,
+    mut step: S,
+) -> std::time::Duration
+where
+    R: FnMut(&mut T),
+    S: FnMut(&mut T) -> O,
+{
+    let mut total = std::time::Duration::ZERO;
+    for _ in 0..iters {
+        reset(state);
+        let start = Instant::now();
+        let output = step(state);
+        total += start.elapsed();
+        // Drop the step's output only after the timer has stopped: an
+        // owned result's drop is allocator work the measured routine must
+        // not carry, and dropping here bounds retention to one result.
+        drop(output);
+    }
+    total
+}
+
+/// Step-0 checkpoints for a roster, in roster order. A dwelling that
+/// cannot snapshot fails the bench loudly rather than being silently
+/// skipped.
+pub fn save_checkpoints(dwellings: &[Dwelling]) -> Vec<hares_core::DwellingCheckpoint> {
+    dwellings
+        .iter()
+        .enumerate()
+        .map(|(idx, dwelling)| {
+            dwelling.save_checkpoint().unwrap_or_else(|err| {
+                panic!("the benchmark roster's dwelling {idx} step-0 checkpoint saves: {err}")
+            })
+        })
+        .collect()
+}
+
+/// Restores each dwelling from its step-0 checkpoint, in roster order,
+/// failing loudly on a length mismatch or a rejected checkpoint rather
+/// than timing a partially restored roster.
+pub fn restore_checkpoints(
+    dwellings: &mut [Dwelling],
+    checkpoints: &[hares_core::DwellingCheckpoint],
+) {
+    assert_eq!(
+        dwellings.len(),
+        checkpoints.len(),
+        "the benchmark roster has {} dwellings but {} step-0 checkpoints",
+        dwellings.len(),
+        checkpoints.len()
+    );
+    for (idx, (dwelling, checkpoint)) in dwellings.iter_mut().zip(checkpoints).enumerate() {
+        dwelling
+            .load_checkpoint(checkpoint.clone())
+            .unwrap_or_else(|err| {
+                panic!("the benchmark roster's dwelling {idx} step-0 checkpoint restores: {err}")
+            });
+    }
+}
+
+/// A benchmark's state, built on the benchmark's first sample and reused for
+/// the rest of the sitting. Building it from the benchmark's own closure
+/// keeps the construction outside every timed region, lets a filtered run
+/// skip a benchmark's construction entirely, and drops the state with its
+/// owner rather than holding every roster for the whole process.
+pub struct BenchState<T> {
+    inner: RefCell<Option<T>>,
+}
+
+impl<T> BenchState<T> {
+    pub fn new() -> Self {
+        Self {
+            inner: RefCell::new(None),
+        }
+    }
+
+    /// Builds the state on first use, then runs `run` with it.
+    pub fn with<R>(&self, build: impl FnOnce() -> T, run: impl FnOnce(&mut T) -> R) -> R {
+        let mut guard = self.inner.borrow_mut();
+        run(guard.get_or_insert_with(build))
+    }
+}
+
+impl<T> Default for BenchState<T> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

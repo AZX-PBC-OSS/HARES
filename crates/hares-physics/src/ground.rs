@@ -1373,9 +1373,8 @@ pub enum SourceTemperature {
         /// construct their own, so the two thermal histories stay independent
         /// even when both serve the same borehole loop, and neither is
         /// checkpointed: a restored simulation resumes at the undisturbed
-        /// far-field temperature. The [`Arc`] carries the enum's `Clone`
-        /// derive (`BoreholeGFunctionModel` is not `Clone`), so a cloned
-        /// `SourceTemperature` shares one history instead of forking it.
+        /// far-field temperature. The [`Arc`] makes the enum's `Clone`
+        /// derive share one history instead of forking it.
         model: Arc<BoreholeGFunctionModel>,
     },
 }

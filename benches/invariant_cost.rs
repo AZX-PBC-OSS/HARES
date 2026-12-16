@@ -18,51 +18,66 @@
 //! roster the fleet and single_building benches run, so the block runs
 //! eight times per step. Both rosters run constant weather, so the
 //! march's samples step the same steady state and the arms' medians
-//! compare like for like. The fixtures are written once and each iteration
-//! builds its own dwelling from them (the rl_step bench's construction
-//! shape, the construction in setup outside the timed region) and marches
-//! it from the run's first step, so every iteration times the same stretch
-//! of the same fixture and no iteration meets the run's end.
+//! compare like for like. The fixtures are written once, each roster's
+//! dwelling and its step-0 checkpoint are built once, and every iteration
+//! restores the checkpoint outside the timed region and marches the
+//! dwelling from the run's first step, so every iteration times the same
+//! stretch of the same fixture and no iteration meets the run's end.
 
 mod common;
 
 use std::time::Duration;
 
 use criterion::{
-    BatchSize, BenchmarkGroup, BenchmarkId, Criterion, criterion_group, criterion_main,
-    measurement::WallTime,
+    BenchmarkGroup, BenchmarkId, Criterion, criterion_group, criterion_main, measurement::WallTime,
 };
 use hares_core::Dwelling;
 
 /// One roster's two arms: the block on (the default, the untouched path)
-/// and off (`set_step_validation_enabled`), each from a fresh dwelling
-/// built by `build`. The arms alternate on/off so each pair sits adjacent
-/// in the sitting.
+/// and off (`set_step_validation_enabled`), each from the roster's dwelling
+/// restored to its step-0 checkpoint. The arms alternate on/off so each
+/// pair sits adjacent in the sitting. The dwelling and its checkpoint are
+/// built once, on the first arm's first sample, so a filtered run skips the
+/// roster's construction; each iteration restores the checkpoint and sets
+/// the arm's validation flag outside the timer, so the timed region is only
+/// the arm's march.
 fn bench_arm<F: Fn() -> Dwelling>(
     group: &mut BenchmarkGroup<'_, WallTime>,
     size: &str,
     arm_steps: u64,
     build: F,
 ) {
+    let state: common::BenchState<(Dwelling, Vec<_>)> = common::BenchState::new();
     for (arm, enabled) in [("on", true), ("off", false)] {
         group.bench_function(BenchmarkId::new(arm, size), |b| {
-            b.iter_batched(
+            state.with(
                 || {
-                    let mut dwelling = build();
-                    dwelling.set_step_validation_enabled(enabled);
-                    dwelling
+                    let dwelling = build();
+                    let checkpoints = common::save_checkpoints(std::slice::from_ref(&dwelling));
+                    (dwelling, checkpoints)
                 },
-                |mut dwelling| {
-                    for _ in 0..arm_steps {
-                        dwelling.step().unwrap_or_else(|err| {
-                            panic!("invariant_cost {arm}/{size}: the step runs: {err}")
-                        });
-                    }
+                |(dwelling, checkpoints)| {
+                    b.iter_custom(|iters| {
+                        common::measure_with_reset(
+                            iters,
+                            dwelling,
+                            |dwelling| {
+                                common::restore_checkpoints(
+                                    std::slice::from_mut(dwelling),
+                                    checkpoints,
+                                );
+                                dwelling.set_step_validation_enabled(enabled);
+                            },
+                            |dwelling| {
+                                for _ in 0..arm_steps {
+                                    dwelling.step().unwrap_or_else(|err| {
+                                        panic!("invariant_cost {arm}/{size}: the step runs: {err}")
+                                    });
+                                }
+                            },
+                        )
+                    })
                 },
-                // Each input is a full dwelling (the large roster's is an
-                // eight-equipment home), so hold one batch at a time:
-                // SmallInput would pre-allocate iters/10 of them.
-                BatchSize::LargeInput,
             );
         });
     }
@@ -86,11 +101,10 @@ fn bench_invariant_cost(c: &mut Criterion) {
     group.measurement_time(Duration::from_secs(2));
 
     // The fixtures are written once here, outside every timed and setup
-    // region; each setup call only constructs a fresh dwelling from the
-    // already-written files, so no iteration pays a fixture write. The
-    // timed closure marches the dwelling from the run's first step, so
-    // every iteration times the same stretch of the same fixture and no
-    // iteration meets the run's end.
+    // region; each roster's dwelling and its step-0 checkpoint are built
+    // once, on the roster's first sample, so an iteration pays only the
+    // checkpoint restore (outside the timer) and the arm's march from the
+    // run's first step.
     let small_path = common::invariant_cost_small_fixture(dir);
     bench_arm(
         &mut group,

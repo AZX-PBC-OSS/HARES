@@ -12,8 +12,11 @@ mod bench_common;
 
 use std::path::Path;
 
-use hares_core::{Dwelling, DwellingBlueprint, SimulationEngine};
+use hares_core::{
+    Dwelling, DwellingBlueprint, ObservationPlan, ObservationWarnOnce, SimulationEngine,
+};
 use hares_fleet::Fleet;
+use rayon::prelude::*;
 use tempfile::tempdir;
 
 /// The rl_step bench's construction path: the shared synthetic TOML
@@ -289,6 +292,387 @@ fn bench_diagnostics_report_blueprint_constructs_and_runs() {
             "the diagnostics bench's {label} arm must run the full one-day fixture"
         );
     }
+}
+
+/// The RL benches' narrow observation width: the same five fields
+/// `benches/rl_episode.rs` reads, so the reset-equivalence tests observe
+/// the surface the benches time.
+const RL_OBSERVATION_FIELDS: &[&str] = &[
+    "outdoor_temp",
+    "zone_temp[Indoor]",
+    "total_power_w",
+    "equipment_power[Electric Furnace]",
+    "setpoint_heat[Indoor]",
+];
+
+/// One step followed by the dwelling's narrow observation vector, the work
+/// the RL benches time per iteration.
+fn step_and_observe(dwelling: &mut Dwelling) -> Vec<f64> {
+    dwelling.step().expect("the dwelling steps");
+    dwelling
+        .telemetry()
+        .expect("the dwelling reports telemetry")
+        .observation_vec(RL_OBSERVATION_FIELDS, &mut ObservationWarnOnce::default())
+        .expect("the narrow observation resolves")
+}
+
+/// The checkpoint reset the RL benches use: a step-0
+/// checkpoint-restored dwelling takes the same next step as a fresh one,
+/// in state, observation and canonical checkpoint bytes, and a repeated
+/// restore into an already-stepped dwelling is the same step again.
+#[test]
+fn bench_step_zero_checkpoint_reset_matches_fresh_single() {
+    let dir = tempdir().expect("bench temp dir");
+    let path = bench_common::numbered_path(dir.path(), "hares-bench-rl-single", "toml");
+    bench_common::synthetic_toml_case(&path, 86_400);
+    let build = || {
+        Dwelling::from_toml_config_with_reports(&path, Some(Vec::new()))
+            .expect("the rl_step bench's dwelling must construct")
+    };
+
+    let template = build();
+    let checkpoints = bench_common::save_checkpoints(std::slice::from_ref(&template));
+    let mut fresh = build();
+    let mut restored = build();
+    bench_common::restore_checkpoints(std::slice::from_mut(&mut restored), &checkpoints);
+
+    let fresh_observation = step_and_observe(&mut fresh);
+    let restored_observation = step_and_observe(&mut restored);
+    assert_eq!(
+        fresh_observation, restored_observation,
+        "the restored dwelling's next observation differs from the fresh dwelling's"
+    );
+    assert_eq!(
+        bench_common::canonical_checkpoint_bytes(
+            &fresh.save_checkpoint().expect("the fresh state saves")
+        ),
+        bench_common::canonical_checkpoint_bytes(
+            &restored
+                .save_checkpoint()
+                .expect("the restored state saves")
+        ),
+        "the restored dwelling's next-step state differs from the fresh dwelling's"
+    );
+
+    // A repeated restore into an already-stepped dwelling is the same step.
+    bench_common::restore_checkpoints(std::slice::from_mut(&mut restored), &checkpoints);
+    assert_eq!(
+        step_and_observe(&mut restored),
+        fresh_observation,
+        "a repeated restore into an already-stepped dwelling is not the fresh step"
+    );
+    assert_eq!(
+        bench_common::canonical_checkpoint_bytes(
+            &restored
+                .save_checkpoint()
+                .expect("the repeatedly restored state saves")
+        ),
+        bench_common::canonical_checkpoint_bytes(
+            &fresh.save_checkpoint().expect("the fresh state saves")
+        ),
+        "a repeated restore into an already-stepped dwelling changes its next-step state"
+    );
+}
+
+/// The RL boundary's full-day reset: a restored dwelling reuses its frozen
+/// observation plan through the same control, step, observation and reward
+/// loop as a fresh dwelling, including when reset after a completed episode.
+#[test]
+fn bench_fixed_policy_reset_matches_fresh_full_day() {
+    let dir = tempdir().expect("bench temp dir");
+    let path = bench_common::numbered_path(dir.path(), "hares-bench-rl-boundary", "toml");
+    std::fs::write(&path, bench_common::synthetic_toml(86_400, 900))
+        .expect("write the RL boundary fixture");
+    let build = || {
+        Dwelling::from_toml_config_with_reports(&path, Some(Vec::new()))
+            .expect("the RL boundary dwelling constructs")
+    };
+    let fields: Vec<String> = RL_OBSERVATION_FIELDS
+        .iter()
+        .map(|field| (*field).to_string())
+        .collect();
+
+    let template = build();
+    let checkpoints = bench_common::save_checkpoints(std::slice::from_ref(&template));
+    let mut fresh = build();
+    let fresh_plan = fresh
+        .observation_plan(&fields)
+        .expect("the fresh plan resolves");
+    let mut restored = build();
+    let restored_plan = restored
+        .observation_plan(&fields)
+        .expect("the restored plan resolves");
+    bench_common::restore_checkpoints(std::slice::from_mut(&mut restored), &checkpoints);
+
+    let fresh_trace = fixed_policy_day_trace(&mut fresh, &fresh_plan);
+    let restored_trace = fixed_policy_day_trace(&mut restored, &restored_plan);
+    assert_eq!(
+        fresh_trace, restored_trace,
+        "the restored dwelling's full-day observations or rewards differ from the fresh run"
+    );
+    let fresh_end = bench_common::canonical_checkpoint_bytes(
+        &fresh.save_checkpoint().expect("the fresh day saves"),
+    );
+    assert_eq!(
+        fresh_end,
+        bench_common::canonical_checkpoint_bytes(
+            &restored.save_checkpoint().expect("the restored day saves")
+        ),
+        "the restored dwelling's full-day end state differs from the fresh run"
+    );
+
+    bench_common::restore_checkpoints(std::slice::from_mut(&mut restored), &checkpoints);
+    assert_eq!(
+        fresh_trace,
+        fixed_policy_day_trace(&mut restored, &restored_plan),
+        "resetting a completed episode does not reproduce the fresh full-day trace"
+    );
+    assert_eq!(
+        fresh_end,
+        bench_common::canonical_checkpoint_bytes(
+            &restored
+                .save_checkpoint()
+                .expect("the repeated restored day saves")
+        ),
+        "resetting a completed episode changes its full-day end state"
+    );
+}
+
+/// One day of the boundary benchmark's fixed policy: every step applies the
+/// same furnace setpoint, observes through the frozen plan, and computes the
+/// default reward from net electric power.
+fn fixed_policy_day_trace(dwelling: &mut Dwelling, plan: &ObservationPlan) -> Vec<(Vec<f64>, f64)> {
+    let signal = hares_types::ControlSignal::ThermalSetpoint {
+        heating_setpoint_c: Some(21.0),
+        cooling_setpoint_c: None,
+        deadband_c: Some(2.0),
+    };
+    let mut out = vec![0.0; RL_OBSERVATION_FIELDS.len()];
+    (0..96)
+        .map(|_| {
+            dwelling.apply_control("Electric Furnace", signal.clone());
+            let result = dwelling.step().expect("the fixed-policy step runs");
+            dwelling
+                .observe_into(plan, &mut out)
+                .expect("the frozen plan observes");
+            (out.clone(), -result.net_electric_power_w / 1000.0)
+        })
+        .collect()
+}
+
+/// Two restores from one step-0 checkpoint mutate independently: stepping
+/// one leaves the other at the checkpoint's state and its next step the
+/// same as the first's.
+#[test]
+fn bench_step_zero_checkpoint_resets_are_independent() {
+    let dir = tempdir().expect("bench temp dir");
+    let path = bench_common::numbered_path(dir.path(), "hares-bench-rl-single", "toml");
+    bench_common::synthetic_toml_case(&path, 86_400);
+    let build = || {
+        Dwelling::from_toml_config_with_reports(&path, Some(Vec::new()))
+            .expect("the rl_step bench's dwelling must construct")
+    };
+
+    let template = build();
+    let checkpoints = bench_common::save_checkpoints(std::slice::from_ref(&template));
+    let mut first = build();
+    let mut second = build();
+    bench_common::restore_checkpoints(std::slice::from_mut(&mut first), &checkpoints);
+    bench_common::restore_checkpoints(std::slice::from_mut(&mut second), &checkpoints);
+
+    let first_observation = step_and_observe(&mut first);
+    assert_eq!(
+        bench_common::canonical_checkpoint_bytes(
+            &second.save_checkpoint().expect("the second state saves")
+        ),
+        bench_common::canonical_checkpoint_bytes(&checkpoints[0]),
+        "stepping one restore mutated the other"
+    );
+    assert_eq!(
+        step_and_observe(&mut second),
+        first_observation,
+        "the two restores' next steps differ"
+    );
+}
+
+/// The vector RL benches' reset: a parallel step over checkpoint-restored
+/// dwellings matches the same step over fresh dwellings, per-dwelling
+/// observation and canonical checkpoint bytes included.
+#[test]
+fn bench_step_zero_checkpoint_reset_matches_fresh_vector() {
+    let dir = tempdir().expect("bench temp dir");
+    let path = bench_common::numbered_path(dir.path(), "hares-bench-rl-vec", "toml");
+    bench_common::synthetic_toml_case(&path, 86_400);
+    let build = || {
+        Dwelling::from_toml_config_with_reports(&path, Some(Vec::new()))
+            .expect("the rl_step bench's vector dwelling must construct")
+    };
+
+    let template: Vec<Dwelling> = (0..3).map(|_| build()).collect();
+    let checkpoints = bench_common::save_checkpoints(&template);
+    let mut fresh: Vec<Dwelling> = (0..3).map(|_| build()).collect();
+    let mut restored: Vec<Dwelling> = (0..3).map(|_| build()).collect();
+    bench_common::restore_checkpoints(&mut restored, &checkpoints);
+
+    let fresh_observations = step_vector_and_observe(&mut fresh);
+    let restored_observations = step_vector_and_observe(&mut restored);
+    assert_eq!(
+        fresh_observations, restored_observations,
+        "the restored vector's parallel-step observations differ from the fresh vector's"
+    );
+    for (fresh, restored) in fresh.iter().zip(&restored) {
+        assert_eq!(
+            bench_common::canonical_checkpoint_bytes(
+                &fresh.save_checkpoint().expect("the fresh state saves")
+            ),
+            bench_common::canonical_checkpoint_bytes(
+                &restored
+                    .save_checkpoint()
+                    .expect("the restored state saves")
+            ),
+            "the restored vector's next-step state differs from the fresh vector's"
+        );
+    }
+}
+
+/// The vector step-and-observe the `rl_episode/batch_step` bench times:
+/// every dwelling steps and reports its observation in one parallel pass.
+fn step_vector_and_observe(dwellings: &mut [Dwelling]) -> Vec<Vec<f64>> {
+    dwellings
+        .par_iter_mut()
+        .map(|dwelling| {
+            dwelling.step().expect("the vector dwelling steps");
+            dwelling
+                .telemetry()
+                .expect("the vector dwelling reports telemetry")
+                .observation_vec(RL_OBSERVATION_FIELDS, &mut ObservationWarnOnce::default())
+                .expect("the narrow observation resolves")
+        })
+        .collect()
+}
+
+/// The invariant-cost benches' full-arm reset: for each roster, a
+/// checkpoint-restored dwelling marches the arm to the same end state as a
+/// fresh one. The large HPXML roster exercises the step-0 checkpoint's
+/// eight-equipment state, the roster the fleet and single_building benches
+/// run.
+#[test]
+fn bench_step_zero_checkpoint_reset_matches_fresh_full_arm() {
+    let dir = tempdir().expect("bench temp dir");
+    let path = bench_common::invariant_cost_small_fixture(dir.path());
+    assert_full_arm_restore_matches_fresh(
+        || bench_common::invariant_cost_small_dwelling_at(&path),
+        bench_common::INVARIANT_COST_SMALL_ARM_STEPS,
+        "the small roster",
+    );
+    assert_full_arm_restore_matches_fresh(
+        || bench_common::invariant_cost_large_dwelling(dir.path(), 1),
+        bench_common::INVARIANT_COST_LARGE_ARM_STEPS,
+        "the large roster",
+    );
+}
+
+/// One roster's full-arm reset witness: save a step-0 checkpoint from a
+/// template dwelling, restore it into a second dwelling, march both the
+/// fresh and the restored dwelling the arm's steps, and require the two
+/// end states' canonical bytes to match.
+fn assert_full_arm_restore_matches_fresh(
+    build: impl Fn() -> Dwelling,
+    arm_steps: u64,
+    label: &str,
+) {
+    let template = build();
+    let checkpoints = bench_common::save_checkpoints(std::slice::from_ref(&template));
+    let mut fresh = build();
+    let mut restored = build();
+    bench_common::restore_checkpoints(std::slice::from_mut(&mut restored), &checkpoints);
+
+    for _ in 0..arm_steps {
+        fresh
+            .step()
+            .unwrap_or_else(|err| panic!("{label}: the fresh arm steps: {err}"));
+        restored
+            .step()
+            .unwrap_or_else(|err| panic!("{label}: the restored arm steps: {err}"));
+    }
+    assert_eq!(
+        bench_common::canonical_checkpoint_bytes(
+            &fresh.save_checkpoint().expect("the fresh arm saves")
+        ),
+        bench_common::canonical_checkpoint_bytes(
+            &restored.save_checkpoint().expect("the restored arm saves")
+        ),
+        "{label}: the restored arm's end state differs from the fresh arm's"
+    );
+}
+
+/// The reset-timing helper's contract: it runs the reset before every
+/// iteration (each step starts from the reset state) and drops each
+/// iteration's output, so an owned result is never retained across
+/// iterations.
+#[test]
+fn bench_measure_with_reset_resets_each_iteration_and_drops_output() {
+    use std::cell::Cell;
+
+    struct CountedDrop<'a>(&'a Cell<usize>);
+    impl Drop for CountedDrop<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    let resets = Cell::new(0usize);
+    let drops = Cell::new(0usize);
+    let mut state = 0usize;
+    bench_common::measure_with_reset(
+        5,
+        &mut state,
+        |state| {
+            resets.set(resets.get() + 1);
+            *state = 0;
+        },
+        |state| {
+            *state += 1;
+            CountedDrop(&drops)
+        },
+    );
+
+    assert_eq!(resets.get(), 5, "the reset must run once per iteration");
+    assert_eq!(drops.get(), 5, "each iteration's output must be dropped");
+    assert_eq!(
+        state, 1,
+        "the reset must run before the last step, not after it"
+    );
+}
+
+/// The reset helper refuses a roster whose checkpoints do not line up with
+/// its dwellings rather than restoring a partial roster.
+#[test]
+#[should_panic(expected = "step-0 checkpoints")]
+fn bench_restore_checkpoints_rejects_length_mismatch() {
+    let dir = tempdir().expect("bench temp dir");
+    let path = bench_common::numbered_path(dir.path(), "hares-bench-rl-single", "toml");
+    bench_common::synthetic_toml_case(&path, 86_400);
+    let dwelling = Dwelling::from_toml_config_with_reports(&path, Some(Vec::new()))
+        .expect("the rl_step bench's dwelling must construct");
+    let checkpoints = bench_common::save_checkpoints(std::slice::from_ref(&dwelling));
+    let mut empty: Vec<Dwelling> = Vec::new();
+    bench_common::restore_checkpoints(&mut empty, &checkpoints);
+}
+
+/// A rejected checkpoint names the roster slot whose restore failed instead
+/// of leaving the benchmark to time a partially restored roster.
+#[test]
+#[should_panic(expected = "dwelling 0 step-0 checkpoint restores")]
+fn bench_restore_checkpoints_reports_the_failing_roster_slot() {
+    let dir = tempdir().expect("bench temp dir");
+    let path = bench_common::numbered_path(dir.path(), "hares-bench-rl-single", "toml");
+    bench_common::synthetic_toml_case(&path, 86_400);
+    let mut dwelling = Dwelling::from_toml_config_with_reports(&path, Some(Vec::new()))
+        .expect("the rl_step bench's dwelling must construct");
+    let mut checkpoints = bench_common::save_checkpoints(std::slice::from_ref(&dwelling));
+    checkpoints[0].format_version += 1;
+    bench_common::restore_checkpoints(std::slice::from_mut(&mut dwelling), &checkpoints);
 }
 
 /// The shared fixture's report destinations are relative to the bench

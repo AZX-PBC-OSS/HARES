@@ -183,8 +183,7 @@ fn bench_episode_single(c: &mut Criterion, dir: &Path) {
             // interval's Feb 29 (86,400 s), so a 365-day duration holds
             // 8,736 steps and the episode's 8,760th step is past the
             // configured end (the run steps 8,736 times, then refuses:
-            // "simulation already reached configured end"; the base
-            // commit's own probe, run before this fix). The duration is
+            // "simulation already reached configured end"). The duration is
             // 366 days: with the skip, exactly 8,760 steps; without it,
             // 8,784, and the 8,760-step loop is inside the run either
             // way. The constants are the shared bench constants
@@ -398,30 +397,46 @@ fn bench_batch_step(c: &mut Criterion, dir: &Path) {
         group.warm_up_time(Duration::from_secs(1));
         group.measurement_time(Duration::from_secs(3));
 
+        // The dwellings and their step-0 checkpoints are built once per
+        // benchmark, on its first sample; each iteration restores the
+        // checkpoints before the timer starts, so the timed routine is the
+        // parallel step plus observation from step 0, never a construction
+        // or a dwelling drop.
+        let state: common::BenchState<(Vec<Dwelling>, Vec<_>)> = common::BenchState::new();
         group.bench_with_input(
             BenchmarkId::new("step_and_observe", num_dwellings),
             &num_dwellings,
-            |b, &num_dwellings| {
-                b.iter_batched(
+            |b, _num_dwellings| {
+                state.with(
                     || {
-                        (0..num_dwellings)
+                        let dwellings: Vec<Dwelling> = (0..num_dwellings)
                             .map(|_| dwelling_at(&batch_fixture))
-                            .collect::<Vec<_>>()
+                            .collect();
+                        let checkpoints = common::save_checkpoints(&dwellings);
+                        (dwellings, checkpoints)
                     },
-                    |mut dwellings| {
-                        dwellings.par_iter_mut().for_each(|dwelling| {
-                            black_box(dwelling.step().expect("step"));
-                            let t = dwelling.telemetry().unwrap();
-                            black_box(
-                                t.observation_vec(
-                                    NARROW_FIELDS,
-                                    &mut hares_core::ObservationWarnOnce::default(),
-                                )
-                                .expect("obs"),
-                            );
-                        });
+                    |(dwellings, checkpoints)| {
+                        b.iter_custom(|iters| {
+                            common::measure_with_reset(
+                                iters,
+                                dwellings,
+                                |dwellings| common::restore_checkpoints(dwellings, checkpoints),
+                                |dwellings| {
+                                    dwellings.par_iter_mut().for_each(|dwelling| {
+                                        black_box(dwelling.step().expect("step"));
+                                        let t = dwelling.telemetry().unwrap();
+                                        black_box(
+                                            t.observation_vec(
+                                                NARROW_FIELDS,
+                                                &mut hares_core::ObservationWarnOnce::default(),
+                                            )
+                                            .expect("obs"),
+                                        );
+                                    });
+                                },
+                            )
+                        })
                     },
-                    criterion::BatchSize::LargeInput,
                 );
             },
         );
@@ -451,6 +466,7 @@ fn bench_rl_boundary(c: &mut Criterion, dir: &Path) {
         cooling_setpoint_c: None,
         deadband_c: Some(2.0),
     };
+    let fields: Vec<String> = NARROW_FIELDS.iter().map(|s| (*s).to_string()).collect();
     for &n_envs in &[8usize, 16] {
         for &(time_res_s, label, warm_up_s, measure_s) in &[
             (900i64, "res900s", 1u64, 4u64),
@@ -462,38 +478,68 @@ fn bench_rl_boundary(c: &mut Criterion, dir: &Path) {
             group.sample_size(10);
             group.warm_up_time(Duration::from_secs(warm_up_s));
             group.measurement_time(Duration::from_secs(measure_s));
+
+            // The envs, their frozen observation plans and their step-0
+            // checkpoints are built once per benchmark, on its first sample;
+            // each iteration restores the checkpoints before the timer
+            // starts, so the timed routine is the full day's fixed-policy
+            // loop from step 0, never a construction or a drop.
+            let state: common::BenchState<(Vec<Dwelling>, Vec<_>, Vec<_>)> =
+                common::BenchState::new();
             group.bench_function(
                 BenchmarkId::new("fixed_policy_day", format!("{n_envs}envs_{label}")),
                 |b| {
-                    b.iter_batched(
+                    state.with(
                         || {
-                            let fields: Vec<String> =
-                                NARROW_FIELDS.iter().map(|s| (*s).to_string()).collect();
-                            (0..n_envs)
-                                .map(|_| {
-                                    let dwelling = dwelling_at(&boundary_fixture);
-                                    let plan = dwelling
+                            let dwellings: Vec<Dwelling> = (0..n_envs)
+                                .map(|_| dwelling_at(&boundary_fixture))
+                                .collect();
+                            let plans: Vec<_> = dwellings
+                                .iter()
+                                .map(|dwelling| {
+                                    dwelling
                                         .observation_plan(&fields)
-                                        .expect("the narrow fields resolve");
-                                    (dwelling, plan)
+                                        .expect("the narrow fields resolve")
                                 })
-                                .collect::<Vec<_>>()
+                                .collect();
+                            let checkpoints = common::save_checkpoints(&dwellings);
+                            (dwellings, plans, checkpoints)
                         },
-                        |mut envs| {
-                            envs.par_iter_mut().for_each(|(dwelling, plan)| {
-                                let mut out = vec![0.0_f64; NARROW_FIELDS.len()];
-                                for _ in 0..n_steps {
-                                    dwelling.apply_control("Electric Furnace", signal.clone());
-                                    let step_result = dwelling.step().expect("step");
-                                    dwelling.observe_into(plan, &mut out).expect("observe");
-                                    // The default reward: minus the step's
-                                    // net electric power in kW, the same
-                                    // conversion the gym's applies.
-                                    black_box(-step_result.net_electric_power_w / 1000.0);
-                                }
-                            });
+                        |state| {
+                            b.iter_custom(|iters| {
+                                common::measure_with_reset(
+                                    iters,
+                                    state,
+                                    |(dwellings, _plans, checkpoints)| {
+                                        common::restore_checkpoints(dwellings, checkpoints)
+                                    },
+                                    |(dwellings, plans, _checkpoints)| {
+                                        dwellings.par_iter_mut().zip(plans.par_iter()).for_each(
+                                            |(dwelling, plan)| {
+                                                let mut out = vec![0.0_f64; NARROW_FIELDS.len()];
+                                                for _ in 0..n_steps {
+                                                    dwelling.apply_control(
+                                                        "Electric Furnace",
+                                                        signal.clone(),
+                                                    );
+                                                    let step_result =
+                                                        dwelling.step().expect("step");
+                                                    dwelling
+                                                        .observe_into(plan, &mut out)
+                                                        .expect("observe");
+                                                    // The default reward: minus the step's
+                                                    // net electric power in kW, the same
+                                                    // conversion the gym's applies.
+                                                    black_box(
+                                                        -step_result.net_electric_power_w / 1000.0,
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    },
+                                )
+                            })
                         },
-                        criterion::BatchSize::LargeInput,
                     );
                 },
             );
