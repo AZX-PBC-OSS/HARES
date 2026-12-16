@@ -1,8 +1,8 @@
 # Root Clippy policy for cross-platform numerical determinism.
 #
 # Production code (the strict `--lib --bins` Clippy lanes in CI and the
-# Makefile) must never reach the platform's libm: glibc and Apple's libm can
-# differ by one ULP, and a single ULP amplified across tens
+# Makefile) must not make unguarded calls into the platform's libm: glibc
+# and Apple's libm can differ by one ULP, and a single ULP amplified across tens
 # of thousands of simulation steps breaks the bitwise golden contract. The
 # guarded methods route through the pure-Rust `libm` crate instead; the guarded
 # `rand_distr` types are held back until the Phase 2 seeded-stream contract
@@ -111,11 +111,12 @@ disallowed-methods = [
     { path = "num_complex::Complex::fdiv", reason = "num-complex routes this through the platform libm; compose it from libm::hypot, the conjugate, and basic arithmetic" },
 ]
 
-# rand_distr samplers reach the platform libm through num-traits/std feature
-# unification. Guarding the types prevents a new stochastic leak into
-# production while the existing seams use a narrow `#[expect]` where Clippy
-# fires and a matching comment for unit-struct value expressions until the
-# Phase 2 seeded-stream contract decision lands.
+# Transcendental rand_distr samplers reach the platform libm through
+# num-traits/std feature unification. Guarding these types rejects new uses of
+# the listed distributions in production; it is not a complete stochastic seal.
+# The existing seams use a narrow `#[expect]` where Clippy fires and a matching
+# comment for unit-struct value expressions until the Phase 2 seeded-stream
+# contract decision lands.
 disallowed-types = [
     { path = "rand_distr::Normal", reason = "rand_distr samples through the platform libm; tracked by the Phase 2 stochastic determinism seam" },
     { path = "rand_distr::LogNormal", reason = "rand_distr samples through the platform libm; tracked by the Phase 2 stochastic determinism seam" },

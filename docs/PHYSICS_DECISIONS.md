@@ -1580,12 +1580,15 @@ Stochastic sampling is the remaining residual, recorded as Phase 2:
 samplers reach the platform libm through `num-traits/std`, so the seeded
 `DistributionKind` and schedule-diversity draws are not yet
 cross-platform bit-identical. The 22 parameterized transcendental
-`rand_distr` types are guarded, so a new production use outside the
-annotated seam fails the build; the unit-struct samplers (`StandardNormal`,
-`Exp1`) cannot be caught by `disallowed-types` and stay part of the Phase 2
-seam. The two existing seam sites are annotated: `DistributionKind::sample`
-carries a narrow `#[expect(clippy::disallowed_types)]`, while the
-schedule-diversity site carries a matching seam comment because Clippy does
+`rand_distr` types listed in `clippy.toml` are guarded, so a new production
+use of one of those types outside the annotated seam fails the build. This
+is not a complete stochastic seal: unit-struct samplers (`StandardNormal`,
+`Exp1`) cannot be caught by `disallowed-types`, and unlisted parameterized
+samplers such as `NormalInverseGaussian` and `multi::Dirichlet` also remain
+in the Phase 2 residual. The two existing seam sites are annotated:
+`DistributionKind::sample` carries a narrow
+`#[expect(clippy::disallowed_types)]`, while the schedule-diversity site
+carries a matching seam comment because Clippy does
 not flag its unit-struct value expression.
 
 Closing the residual means replacing `rand_distr`'s samplers, which changes
