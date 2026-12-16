@@ -356,8 +356,10 @@ For each zone with ≥2 interior surfaces:
 For each `PortSlots.thermal` entry: `u[zone_idx] += sensible_gain_w`
 
 The `ThermalAccumulator` tracks gains by category in a fixed-size stack array
-`[f64; 5]`: HvacHeating, HvacCooling, InternalGain, JacketLoss, DuctLoss.
-These feed `EnvelopeComponentGains` but are summed for the u vector.
+`[f64; THERMAL_CATEGORY_COUNT]` (`THERMAL_CATEGORY_COUNT = 7`): HvacHeating,
+HvacCooling, InternalGain, JacketLoss, DuctLoss, HvacDehumidification,
+ResidualIdealHvac. These feed `EnvelopeComponentGains` but are summed for the
+u vector.
 
 ### Infiltration and Ventilation
 

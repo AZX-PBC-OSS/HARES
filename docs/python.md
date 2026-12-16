@@ -1238,6 +1238,29 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-16: a zero (or wrong-sign) `IdealCapacity` request now holds an
+  HVAC unit off instead of falling through to the committed thermostat
+  duty, and a unit declared to serve none of its axis load holds `Standby`
+  across `apply_control` and `refresh_ideal_capacity_staging`. A
+  sequential-allocation member whose share of the remaining load is zero
+  (a satisfied axis, a zero-share member, or a zero-fraction unit) no
+  longer delivers its whole nameplate; the residual ideal HVAC covers the
+  unserved share as before. `fleet_same_offset_300s` (three `bldg0000002`
+  homes, the Room AC at `f = 0.4` asked for zero on a satisfied step) is
+  re-captured. On home 0, `envelope_loads_kwh.hvac_cooling_kwh` moves
+  1.3388 to 1.1934 kWh, `total_energy_kwh.per_end_use.hvac_cooling`
+  0.7472 to 0.6753 kWh, `envelope_loads_kwh.hvac_heating_kwh` 36.2910 to
+  36.2120 kWh, `total_energy_kwh.gross_consumption_kwh` 35.2056 to
+  35.1329 kWh, and `efficiency.hvac_cooling_cop` 1.7916 to 1.7674. On
+  home 1, `hvac_cooling_kwh` moves 16.4384 to 16.1333 kWh,
+  `per_end_use.hvac_cooling` 9.9323 to 9.7814 kWh, `hvac_heating_kwh`
+  32.8048 to 32.7213 kWh, and `gross_consumption_kwh` 44.3574 to 44.2058
+  kWh. On home 2, `hvac_cooling_kwh` moves 4.2978 to 3.8884 kWh,
+  `per_end_use.hvac_cooling` 2.5526 to 2.3440 kWh, `hvac_heating_kwh`
+  26.0077 to 25.8753 kWh, and `gross_consumption_kwh` 36.9130 to 36.7032
+  kWh. The other eleven golden manifests carry no zero-request or
+  zero-fraction member and stay bitwise identical.
+
 - 2026-12-16: a declared HPXML load fraction no longer scales an HVAC
   unit's runtime delivery or meter. A `(zone, axis)` served by several
   systems, or by one partial system, is planned once at roster freeze:

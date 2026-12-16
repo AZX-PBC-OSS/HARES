@@ -557,6 +557,7 @@ pub fn simple_heating_forced_off(
     dr_level: hares_types::DRLevel,
 ) -> bool {
     if hvac.has_control_error()
+        || hvac.config.space_fraction <= 0.0
         || !env.grid.bus_energized(bus_id)
         || env.unavailable_periods.zeroes_space_heating()
         || matches!(mode_override, Some(OperatingMode::Off))
@@ -611,6 +612,12 @@ pub fn simple_heating_ideal_forced_off(
     mode_override: Option<OperatingMode>,
     dr_level: hares_types::DRLevel,
 ) -> bool {
+    // Configured zero service precedes every override: a late ideal-capacity
+    // signal must not re-arm a unit whose declared fraction holds it out of
+    // service.
+    if hvac.config.space_fraction <= 0.0 {
+        return true;
+    }
     if hvac.control_forced_off || matches!(mode_override, Some(OperatingMode::Off)) {
         return true;
     }

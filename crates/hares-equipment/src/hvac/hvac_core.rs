@@ -1331,8 +1331,12 @@ impl HvacEquipment {
 
         // Evaluate initial thermostat mode from zone temperature so the
         // FSM doesn't start stuck in Deadband when the zone is already
-        // outside the comfort band (cold-start fix).
-        if let Ok(zone_temp) = lookup_zone_temp(env, self.config.served_zone()?) {
+        // outside the comfort band (cold-start fix). A unit declared to serve
+        // none of its axis load seeds no active call: it holds `Standby`
+        // until the fraction changes.
+        if let Ok(zone_temp) = lookup_zone_temp(env, self.config.served_zone()?)
+            && self.config.space_fraction > 0.0
+        {
             let sp = self.thermostat_fsm.effective_setpoints();
             let hysteresis = self.thermostat_fsm.thermostat.hysteresis_c;
             let offset = self

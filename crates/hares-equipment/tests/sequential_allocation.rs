@@ -9,10 +9,15 @@
 
 mod common;
 
+use std::time::Duration;
+
 use common::hvac::{env_with_timestep, ideal_hvac_config};
 use hares_equipment::hvac::heating_config::IdealCapacityModeConfig;
 use hares_equipment::{ConfigPayload, EquipmentConfig, EquipmentRegistry};
-use hares_types::{ZoneId, ZoneMap, ZoneRole};
+use hares_types::{
+    ControlSignal, FluidAccumulator, FluidType, HumidityAccumulator, LoopId, OperatingMode,
+    PortSlots, ThermalAccumulator, ZoneId, ZoneMap, ZoneRole,
+};
 
 /// Every built-in class whose `Equipment` implementation carries the
 /// sequential-allocation hooks, with the fine-step environment that gives the
@@ -282,4 +287,191 @@ fn ideal_hvac_auto_mode_does_not_engage_at_a_fine_timestep() {
     eq.set_sequential_allocation_mode(true);
     eq.prepare_control(&env);
     assert!(eq.ideal_target().is_some());
+}
+
+fn fresh_hvac_ports() -> PortSlots {
+    PortSlots {
+        thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+        humidity: vec![HumidityAccumulator::new(ZoneId(1))],
+        fluid: vec![FluidAccumulator::new(LoopId(1), FluidType::Water)],
+        ..PortSlots::default()
+    }
+}
+
+/// A zero-fraction sequential group member holds `Standby` and delivers
+/// nothing across every built-in HVAC class, even when its thermostat
+/// cold-starts calling and the production sequential leg arms `IdealCapacity`
+/// (zero or non-zero) and runs `refresh_ideal_capacity_staging`.
+#[test]
+fn zero_fraction_sequential_member_delivers_nothing_after_staging_refresh() {
+    let registry = EquipmentRegistry::new();
+    let mut failures = Vec::new();
+    for &(class, _, outdoor_temp_c) in HVAC_CLASSES {
+        let is_cooling =
+            class == "Air Conditioner" || class == "Room AC" || class.ends_with("Cooler");
+        let call_zone_temp = if is_cooling { 32.0 } else { 8.0 };
+        let nonzero_request = if is_cooling { -3_000.0 } else { 3_000.0 };
+
+        for request in [0.0, nonzero_request] {
+            let cfg = config_with_fraction(class, 0.0);
+            let env = env_for_class(call_zone_temp, outdoor_temp_c);
+            let mut eq = registry
+                .create(class, cfg.clone())
+                .unwrap_or_else(|err| panic!("{class} builds: {err}"));
+            eq.init(&cfg, &env)
+                .unwrap_or_else(|err| panic!("{class} init: {err}"));
+            assert_eq!(eq.hvac_load_fraction(), Some(0.0), "{class}");
+
+            eq.prepare_control(&env);
+            eq.set_sequential_allocation_mode(true);
+            eq.prepare_control(&env);
+            assert_eq!(
+                eq.update_control(&env),
+                OperatingMode::Standby,
+                "{class}: a zero-fraction unit must hold Standby"
+            );
+
+            eq.apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: request,
+                degraded: false,
+            })
+            .unwrap_or_else(|err| panic!("{class} apply IdealCapacity({request}): {err}"));
+            eq.refresh_ideal_capacity_staging(&env);
+
+            let mut ports = fresh_hvac_ports();
+            eq.step(&env, Duration::from_secs(60), &mut ports)
+                .unwrap_or_else(|err| panic!("{class} step: {err}"));
+
+            let sensible = ports.thermal[0].sensible_gain_w;
+            let latent = ports.thermal[0].latent_gain_w;
+            let electric = ports.electrical.net_active_w();
+            if sensible != 0.0 || latent != 0.0 || electric != 0.0 {
+                failures.push(format!(
+                    "{class} (request={request}): sensible={sensible} W, latent={latent} W, electric={electric} W"
+                ));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "zero-fraction sequential members delivered output or drew power:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// An explicit zero `IdealCapacity` request in sequential mode holds off
+/// thermal delivery across every built-in HVAC class, even when the unit
+/// declares a positive `space_fraction` and its thermostat committed an active
+/// call in `update_control`.
+#[test]
+fn zero_ideal_capacity_request_holds_off_every_sequential_hvac_class() {
+    let registry = EquipmentRegistry::new();
+    let mut failures = Vec::new();
+    for &(class, zone_temp_c, outdoor_temp_c) in HVAC_CLASSES {
+        let cfg = config_with_fraction(class, 0.4);
+        let env = env_for_class(zone_temp_c, outdoor_temp_c);
+        let mut eq = registry
+            .create(class, cfg.clone())
+            .unwrap_or_else(|err| panic!("{class} builds: {err}"));
+        eq.init(&cfg, &env)
+            .unwrap_or_else(|err| panic!("{class} init: {err}"));
+
+        eq.set_sequential_allocation_mode(true);
+        eq.prepare_control(&env);
+        let committed_mode = eq.update_control(&env);
+        assert!(
+            !matches!(committed_mode, OperatingMode::Off | OperatingMode::Standby),
+            "{class}: setup requires an active thermostat call before the zero request, got {committed_mode:?}"
+        );
+
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 0.0,
+            degraded: false,
+        })
+        .unwrap_or_else(|err| panic!("{class} apply IdealCapacity(0.0): {err}"));
+        eq.refresh_ideal_capacity_staging(&env);
+
+        let mut ports = fresh_hvac_ports();
+        eq.step(&env, Duration::from_secs(60), &mut ports)
+            .unwrap_or_else(|err| panic!("{class} step: {err}"));
+
+        let sensible = ports.thermal[0].sensible_gain_w;
+        let latent = ports.thermal[0].latent_gain_w;
+        if sensible != 0.0 || latent != 0.0 {
+            failures.push(format!(
+                "{class}: sensible={sensible} W, latent={latent} W after IdealCapacity(0.0)"
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "sequential members delivered thermal output on an explicit zero IdealCapacity request:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// A variable-speed `Air Conditioner` with a real multi-stage ladder and a
+/// nonzero blower, so an ideal request actually selects a bracket and draws
+/// fan power.
+fn variable_speed_cooler_config() -> EquipmentConfig {
+    let mut cfg = config_with_fraction("Air Conditioner", 0.4);
+    let ConfigPayload::Typed { data, .. } = &mut cfg.payload else {
+        panic!("Air Conditioner sample config must carry a typed payload");
+    };
+    data["speed_control_mode"] = "VariableSpeedIdeal".into();
+    data["number_of_speeds"] = 4.into();
+    data["stage_capacities_w"] = serde_json::json!([2_000.0, 4_000.0, 6_000.0, 8_000.0]);
+    data["fan_power_w"] = 200.0.into();
+    cfg
+}
+
+/// A positive (heating-sign) `IdealCapacity` request on a variable-speed
+/// cooler must hold the coil off: it must neither select a bracket and draw
+/// fan power for a coil that clamps to zero delivery, nor re-arm the unit
+/// after `refresh_ideal_capacity_staging`. Checked both on a direct step and
+/// after the staging refresh the sequential leg runs.
+#[test]
+fn variable_speed_cooler_holds_off_on_positive_ideal_capacity_request() {
+    let registry = EquipmentRegistry::new();
+    let cfg = variable_speed_cooler_config();
+    let env = env_for_class(30.0, 35.0);
+    let mut eq = registry
+        .create("Air Conditioner", cfg.clone())
+        .expect("Air Conditioner builds");
+    eq.init(&cfg, &env).expect("Air Conditioner init");
+    eq.set_sequential_allocation_mode(true);
+
+    for refresh in [false, true] {
+        eq.prepare_control(&env);
+        assert_eq!(
+            eq.update_control(&env),
+            OperatingMode::Cooling,
+            "refresh={refresh}: the setup requires a committed cooling call"
+        );
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 3_000.0,
+            degraded: false,
+        })
+        .expect("positive IdealCapacity applies");
+        if refresh {
+            eq.refresh_ideal_capacity_staging(&env);
+        }
+
+        let mut ports = fresh_hvac_ports();
+        eq.step(&env, Duration::from_secs(60), &mut ports)
+            .expect("step");
+        assert_eq!(
+            ports.thermal[0].sensible_gain_w, 0.0,
+            "refresh={refresh}: a positive ideal request must deliver no sensible cooling"
+        );
+        assert_eq!(
+            ports.thermal[0].latent_gain_w, 0.0,
+            "refresh={refresh}: a positive ideal request must deliver no latent cooling"
+        );
+        assert_eq!(
+            ports.electrical.net_active_w(),
+            0.0,
+            "refresh={refresh}: a positive ideal request must draw no electric power"
+        );
+    }
 }

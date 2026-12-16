@@ -186,10 +186,11 @@ ASHRAE_140_BANDS = {
 # What this comparison is, stated on the record. The runner is an
 # OCHRE-side reference construction, not an acceptance oracle for the
 # Annex B8 bands: the limitations below are OCHRE's own model and weather
-# semantics, and none of them is a licensed tolerance -- the band
-# assertions stay strict and the diagnosis report holds the measured
-# attribution. Each entry states the mismatch and its measured annual
-# leverage (the one-factor arms in
+# semantics, and none of them is a licensed tolerance -- the cooling band
+# assertion stays strict, the heating band assertion is held as a strict
+# xfail in tests/python/test_ochre_bestest_600.py, and the diagnosis report
+# holds the measured attribution. Each entry states the mismatch and its
+# measured annual leverage (the one-factor arms in
 # docs/ochre-bestest-600-comparison-diagnosis.md).
 COMPARISON_LIMITATIONS = {
     "internal_gains_radiant_fraction": (

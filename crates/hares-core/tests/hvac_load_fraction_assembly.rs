@@ -1869,3 +1869,158 @@ fn out_of_range_hpxml_heating_fraction_fails_the_build() {
         );
     }
 }
+
+/// A zero-share tiny-fraction heat pump behind a full-fraction lead in the
+/// accepted `(1.0, 1.01]` aggregate rounding band must deliver nothing even
+/// when the zero-capacity lead cannot hold the zone.
+#[test]
+fn zero_share_tiny_fraction_heat_pump_delivers_nothing_behind_full_fraction_lead() {
+    let hpxml = fixture("base-hvac-multiple.xml");
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "Electric Baseboard".to_string(),
+        serde_json::json!({
+            "fraction_load_served": 1.0,
+            "capacity_w": 0.0,
+        }),
+    );
+    map.insert(
+        "GSHP Heater".to_string(),
+        serde_json::json!({"fraction_heating_load_served": 0.005}),
+    );
+    for name in SIMPLE_HEATERS {
+        if name == "Electric Baseboard" {
+            continue;
+        }
+        map.insert(
+            name.to_string(),
+            serde_json::json!({"fraction_load_served": 0.0}),
+        );
+    }
+    map.insert(
+        "ASHP Heater".to_string(),
+        serde_json::json!({"fraction_heating_load_served": 0.0}),
+    );
+    map.insert(
+        "MSHP Heater".to_string(),
+        serde_json::json!({"fraction_heating_load_served": 0.0}),
+    );
+
+    let mut cfg = config(&hpxml, 1, 15, 10, 24, Some(serde_json::Value::Object(map)));
+    cfg.settings.sim_config.setpoint_deadband_c = Some(2.0);
+    let mut dwelling = Dwelling::from_config(cfg).expect("dwelling builds");
+    let mut max_gshp = 0.0_f64;
+    for _ in 0..12 {
+        dwelling.step().expect("step");
+        max_gshp = max_gshp.max(thermal_output_w(&dwelling, "GSHP Heater"));
+    }
+    assert_eq!(
+        max_gshp, 0.0,
+        "a zero-share tiny-fraction GSHP member must deliver nothing; it delivered {max_gshp} W"
+    );
+}
+
+/// A zero-fraction heat pump alongside a full-fraction primary furnace must
+/// deliver nothing even when its thermostat starts calling and the sequential
+/// leg refreshes staging with a zero request.
+#[test]
+fn zero_fraction_heat_pump_delivers_nothing_alongside_primary_furnace() {
+    let hpxml = fixture("base-hvac-multiple.xml");
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "ASHP Heater".to_string(),
+        serde_json::json!({
+            "fraction_heating_load_served": 0.0,
+            "backup_capacity_w": 0.0,
+            "hysteresis_c": 0.2,
+        }),
+    );
+    map.insert(
+        "Gas Furnace #1".to_string(),
+        serde_json::json!({"fraction_load_served": 1.0}),
+    );
+    for name in SIMPLE_HEATERS {
+        if name == "Gas Furnace #1" {
+            continue;
+        }
+        map.insert(
+            name.to_string(),
+            serde_json::json!({"fraction_load_served": 0.0}),
+        );
+    }
+    for name in OTHER_HEAT_PUMPS {
+        map.insert(
+            name.to_string(),
+            serde_json::json!({"fraction_heating_load_served": 0.0}),
+        );
+    }
+
+    let mut cfg = config(&hpxml, 1, 15, 10, 24, Some(serde_json::Value::Object(map)));
+    cfg.settings.sim_config.setpoint_deadband_c = Some(2.0);
+    let mut dwelling = Dwelling::from_config(cfg).expect("dwelling builds");
+    let mut max_ashp = 0.0_f64;
+    for _ in 0..6 {
+        dwelling.step().expect("step");
+        max_ashp = max_ashp.max(thermal_output_w(&dwelling, "ASHP Heater"));
+    }
+    assert_eq!(
+        max_ashp, 0.0,
+        "a zero-fraction heat-pump member must deliver nothing alongside Gas Furnace #1; \
+         it delivered {max_ashp} W"
+    );
+}
+
+/// A zero-share tiny-fraction cooler behind a full-fraction lead in the
+/// accepted `(1.0, 1.01]` aggregate rounding band must deliver no cooling
+/// across a July cooling day.
+#[test]
+fn zero_share_tiny_fraction_cooler_delivers_nothing_behind_full_fraction_lead() {
+    let hpxml = fixture("base-hvac-multiple.xml");
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "Air Conditioner".to_string(),
+        serde_json::json!({"fraction_load_served": 1.0}),
+    );
+    map.insert(
+        "Room AC #1".to_string(),
+        serde_json::json!({"fraction_load_served": 0.005}),
+    );
+    map.insert(
+        "Room AC #2".to_string(),
+        serde_json::json!({"fraction_load_served": 0.0}),
+    );
+    for name in ["ASHP Cooler", "GSHP Cooler", "MSHP Cooler"] {
+        map.insert(
+            name.to_string(),
+            serde_json::json!({"fraction_cooling_load_served": 0.0}),
+        );
+    }
+
+    let mut dwelling = Dwelling::from_config(config(
+        &hpxml,
+        7,
+        15,
+        10,
+        24,
+        Some(serde_json::Value::Object(map)),
+    ))
+    .expect("July dwelling builds");
+    let mut saw_lead_cooling = false;
+    let mut min_room_ac = 0.0_f64;
+    for _ in 0..12 {
+        dwelling.step().expect("step");
+        if thermal_output_w(&dwelling, "Air Conditioner") < 0.0 {
+            saw_lead_cooling = true;
+        }
+        min_room_ac = min_room_ac.min(thermal_output_w(&dwelling, "Room AC #1"));
+    }
+    assert!(
+        saw_lead_cooling,
+        "the lead Air Conditioner must cool in the July window"
+    );
+    assert_eq!(
+        min_room_ac, 0.0,
+        "a zero-share tiny-fraction Room AC #1 must deliver no cooling; \
+         it delivered {min_room_ac} W"
+    );
+}

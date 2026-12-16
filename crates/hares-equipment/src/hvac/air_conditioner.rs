@@ -2642,8 +2642,11 @@ impl CoolingCore {
         // The variable-speed ideal path (solver request present) is the one
         // path that reselects its bracket and delivers the request itself; the
         // reselection and the delivery below must key off the same condition.
+        // Only a cooling-sign request (negative) selects a variable-speed
+        // bracket: a wrong-sign positive request must not enter
+        // `curve_corrected_selection` and draw fan power for zero delivery.
         let is_ideal_variable_speed =
-            is_variable_speed && self.use_ideal && self.ideal_capacity_w.abs() > f64::EPSILON;
+            is_variable_speed && self.use_ideal && self.ideal_capacity_w < -f64::EPSILON;
         let (mut speed_index, speed_frac) =
             if is_variable_speed || self.use_ideal || self.preview_thermostat_mode.is_none() {
                 (
@@ -2790,14 +2793,22 @@ impl CoolingCore {
                 .map(|top| corrected[top])
                 .unwrap_or(0.0);
         }
-        let (plr, duty_cycle) = if is_variable_speed {
+        // An arrived ideal request is authoritative: a zero or wrong-sign
+        // request holds the coil off rather than falling through to the
+        // committed thermostat duty.
+        let ideal_request_holds_off = self.use_ideal
+            && self.ideal_capacity_signal_arrived
+            && self.ideal_capacity_w >= -f64::EPSILON;
+        let (plr, duty_cycle) = if ideal_request_holds_off {
+            (0.0, 0.0)
+        } else if is_variable_speed {
             let duty_cycle = if is_ideal_variable_speed {
                 variable_selection.part_load_ratio
             } else {
                 self.hvac.runtime.duty_cycle
             };
             (variable_plr, duty_cycle)
-        } else if self.use_ideal && self.ideal_capacity_w.abs() > f64::EPSILON {
+        } else if self.use_ideal && self.ideal_capacity_w < -f64::EPSILON {
             // Solver-provided ideal capacity (negative for cooling): derive PLR
             // from biquadratic-corrected capacity at current conditions.
             // Use 1% of nominal as floor to prevent near-zero denominators
@@ -3378,7 +3389,11 @@ impl CoolingCore {
     /// reads: a de-energized bus, an unavailable cooling period, a load shed,
     /// a forced `Off`, an OAT lockout, or a demand-response suppression.
     fn refresh_control_forced_off(&mut self, env: &EnvironmentState, zone_temp_c: Option<f64>) {
-        self.hvac.control_forced_off = !env.grid.bus_energized(self.electrical_bus_id())
+        // A configured zero service is part of the forced-off state: the
+        // declared fraction no longer scales the served surface, so this gate
+        // is where the zero-fraction contract lives.
+        self.hvac.control_forced_off = self.hvac.config.space_fraction <= 0.0
+            || !env.grid.bus_energized(self.electrical_bus_id())
             || env.unavailable_periods.zeroes_space_cooling()
             || self.dr_load_fraction <= 0.0
             || self.ctrl_mode_override == Some(OperatingMode::Off)
@@ -3468,14 +3483,47 @@ impl CoolingCore {
     }
 
     fn refresh_ideal_capacity_staging(&mut self, _env: &EnvironmentState) {
+        // A unit declared to serve none of its axis load stays in `Standby`:
+        // the sequential leg's request (zero or non-zero) must never re-arm
+        // it. `update_control` already committed `Standby`; preserve it.
+        if self.hvac.config.space_fraction <= 0.0 {
+            self.hvac.control_forced_off = true;
+            self.rest_staging();
+            if self.operating_mode != OperatingMode::Off {
+                self.operating_mode = OperatingMode::Standby;
+            }
+            return;
+        }
         if matches!(self.ctrl_mode_override, Some(OperatingMode::Off))
             || self.dr_load_fraction <= 0.0
         {
             self.hvac.control_forced_off = true;
-            self.hvac.runtime.last_speed_index = 0;
-            self.hvac.runtime.duty_cycle = 0.0;
+            self.rest_staging();
+            self.operating_mode = OperatingMode::Off;
+            return;
+        }
+        // An arrived ideal request is authoritative: a zero or wrong-sign
+        // request holds the coil off rather than falling through to the
+        // committed thermostat duty.
+        if self.use_ideal
+            && self.ideal_capacity_signal_arrived
+            && self.ideal_capacity_w >= -f64::EPSILON
+        {
+            self.rest_staging();
             self.operating_mode = OperatingMode::Off;
         }
+    }
+
+    /// Hold the coil off at the current step's staging: zero the selected
+    /// speed and duty cycle, and rest the economizer damper at its IAQ
+    /// minimum so an off step reports the resting position.
+    fn rest_staging(&mut self) {
+        self.hvac.runtime.last_speed_index = 0;
+        self.hvac.runtime.duty_cycle = 0.0;
+        self.damper_position_fraction = self
+            .economizer
+            .as_ref()
+            .map_or(0.0, |econ| econ.minimum_position_fraction);
     }
 
     fn apply_dr_level(&mut self, level: DRLevel) {

@@ -1822,7 +1822,10 @@ the references' differing scopes.
   homes, active Room AC cooling at `f = 0.4`) is re-captured; the exact
   movements are in the numeric log under `docs/python.md`. The other
   eleven golden manifests and all 13 Rust OCHRE parity fixtures are
-  bitwise identical.
+  bitwise identical. A follow-up repair holds a zero-request sequential
+  member off instead of falling through to the committed thermostat
+  duty; that repair re-captures the same manifest, and its movements are
+  recorded in the numeric log under `docs/python.md`.
 - **Pinning tests:** `crates/hares-core/tests/hvac_load_fraction_assembly.rs`
   (the assembled source order, the `0.9999` cooling residual, the `1.01`
   aggregate boundary, the outage/island/unavailable suppression, the

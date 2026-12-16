@@ -3636,12 +3636,21 @@ fn check_primary_designation_invariant(
         .iter()
         .filter(|parsed_id| parsed_id.as_str() == idref)
         .count();
-    if match_count > 1 {
+    // The designation must name exactly one system on this axis: zero matches
+    // (an idref pointing at the other axis's system) fails closed here rather
+    // than matching that system's spec across the shared slice and accepting
+    // the document with no primary marked.
+    if match_count != 1 {
+        let detail = if match_count == 0 {
+            "no system matches that ID".to_string()
+        } else {
+            format!("{match_count} {mode} systems share that ID")
+        };
         return Err(HpxmlError::SchemaValidation(ValidationError::new(
             format!("Primary{system_label}System"),
             format!(
-                "designated '{idref}' but {match_count} {mode} systems share that ID; \
-                 exactly one system must match the primary designation"
+                "designated '{idref}' but {detail}; exactly one system must match the \
+                 primary designation (parsed: {parsed_ids:?})"
             ),
         )));
     }
@@ -15618,6 +15627,29 @@ mod tests {
                 "{case}: expected a schema validation error, got {err:?}"
             );
         }
+    }
+
+    /// A `<PrimaryHeatingSystem>` naming a standalone cooling system must fail
+    /// closed as a schema validation error rather than matching the cooling
+    /// spec across the shared spec slice and accepting the document with no
+    /// heating primary marked.
+    #[test]
+    fn primary_heating_designation_naming_a_cooling_system_fails_closed() {
+        let systems = format!(
+            r#"<HVAC><HVACPlant>
+                <PrimarySystems><PrimaryHeatingSystem idref="cs1"/></PrimarySystems>
+                {}{}{}
+            </HVACPlant></HVAC>"#,
+            gas_furnace_system_xml("hs1", None, "0.6"),
+            gas_furnace_system_xml("hs2", None, "0.4"),
+            central_ac_system_xml("cs1", None, "1.0"),
+        );
+        let err = resolve_systems(&systems)
+            .expect_err("a heating primary designation pointing at a cooling system must fail");
+        assert!(
+            matches!(err, HpxmlError::SchemaValidation(_)),
+            "expected a schema validation error, got {err:?}"
+        );
     }
 
     /// The attached central furnace shares its distribution with the central

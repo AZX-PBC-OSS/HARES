@@ -49,6 +49,7 @@ def bestest_600_run(tmp_path_factory: pytest.TempPathFactory) -> tuple[dict, Pat
 
 
 @pytest.mark.slow
+@pytest.mark.ochre
 def test_ochre_bestest_600_produces_valid_results(
     bestest_600_run: tuple[dict, Path],
 ) -> None:
@@ -114,6 +115,7 @@ def test_ochre_bestest_600_produces_valid_results(
 
 
 @pytest.mark.slow
+@pytest.mark.ochre
 @pytest.mark.xfail(
     reason=(
         "The OCHRE runner's annual heating load is 4614.4 kWh against the "

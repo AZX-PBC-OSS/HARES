@@ -194,6 +194,14 @@ struct HeatPumpHeaterCore {
     // --- Ideal capacity (solver-driven) ---
     use_ideal: bool,
     ideal_capacity_w: f64,
+    /// Whether an `IdealCapacity` signal arrived this step. The capacity's
+    /// own field clears at each step's end (a stale capacity must never
+    /// deliver), so a zero reading cannot distinguish "the solve requested
+    /// no heat" from "no signal arrived"; this flag carries the
+    /// distinction, and an arrived zero (or wrong-sign) request is
+    /// authoritative. Per-step bookkeeping, not checkpoint state: it clears
+    /// at every step's end, so a restore always finds it false.
+    ideal_capacity_signal_arrived: bool,
 
     // --- External control signals (sticky) ---
     /// DutyCycle override fraction [0..1]; 1.0 = no effect (sticky).
@@ -872,6 +880,7 @@ impl HeatPumpHeaterCore {
             },
             use_ideal: false,
             ideal_capacity_w: 0.0,
+            ideal_capacity_signal_arrived: false,
             ctrl_duty_cycle: 1.0,
             ctrl_power_limit_w: f64::INFINITY,
             ctrl_mode_override: None,
@@ -1500,9 +1509,12 @@ impl HeatPumpHeaterCore {
         // a load shed bypasses thermostat resolution in the committing pass,
         // so preparation has no schedule work to do. The step-local forced-off
         // state (which gates the ideal delivery predicate) refreshes here for
-        // the solver's pre-dispatch reads.
+        // the solver's pre-dispatch reads. A configured zero service is part
+        // of that state: the declared fraction no longer scales the served
+        // surface, so this gate is where the zero-fraction contract lives.
         let bus_id = self.electrical_bus_id();
-        self.hvac.control_forced_off = !env.grid.bus_energized(bus_id)
+        self.hvac.control_forced_off = self.hvac.config.space_fraction <= 0.0
+            || !env.grid.bus_energized(bus_id)
             || env.unavailable_periods.zeroes_space_heating()
             || self
                 .ctrl_mode_override
@@ -1575,7 +1587,8 @@ impl HeatPumpHeaterCore {
         // keep an energized bus and are not affected.
         // See docs/outage-behavior.md.
         let bus_id = self.electrical_bus_id();
-        self.hvac.control_forced_off = !env.grid.bus_energized(bus_id)
+        self.hvac.control_forced_off = self.hvac.config.space_fraction <= 0.0
+            || !env.grid.bus_energized(bus_id)
             || env.unavailable_periods.zeroes_space_heating()
             || self
                 .ctrl_mode_override
@@ -1680,10 +1693,11 @@ impl HeatPumpHeaterCore {
         ports: &mut PortSlots,
     ) -> std::result::Result<(), HaresError> {
         let result = self.step_inner(env, dt, ports);
-        // Solver capacity and LoadFraction belong to this attempted step only.
-        // Clear them on failure too, so a tolerated failure cannot extend a
-        // transient curtailment into the next step.
+        // Solver capacity, its arrival flag, and LoadFraction belong to this
+        // attempted step only. Clear them on failure too, so a tolerated
+        // failure cannot extend a transient curtailment into the next step.
         self.ideal_capacity_w = 0.0;
+        self.ideal_capacity_signal_arrived = false;
         self.ctrl_load_fraction = 1.0;
         result
     }
@@ -2408,11 +2422,13 @@ impl HeatPumpHeaterCore {
             // applying the external capacity limit. Re-deriving PLR from the
             // uncapped request here would erase lowest-stage cycling.
             self.hvac.runtime.duty_cycle.clamp(0.0, 1.0)
-        } else if self.use_ideal && self.ideal_capacity_w.abs() > f64::EPSILON {
-            // Solver-provided ideal capacity (positive for heating): derive PLR
-            // from biquadratic-corrected capacity at current conditions.
-            // When ER is also on, HP runs at full available capacity first; ER fills
-            // the residual. Do not inflate the denominator with ER rated capacity.
+        } else if self.use_ideal && self.ideal_capacity_signal_arrived {
+            // An arrived ideal request is authoritative: derive PLR from
+            // biquadratic-corrected capacity at current conditions. A zero or
+            // wrong-sign request clamps to zero rather than falling through to
+            // the committed thermostat duty. When ER is also on, HP runs at
+            // full available capacity first; ER fills the residual. Do not
+            // inflate the denominator with ER rated capacity.
             let hp_denominator = if er_on && !hp_on_control {
                 self.backup_capacity_w
             } else {
@@ -3889,6 +3905,7 @@ impl HeatPumpHeaterCore {
         // the replaced run's unfinished step.
         self.hvac.clear_control_preparation();
         self.ideal_capacity_w = 0.0;
+        self.ideal_capacity_signal_arrived = false;
         self.ctrl_load_fraction = 1.0;
         let _ = self.hvac.take_control_error();
         self.hvac.thermostat_fsm.mode = decoded.mode;
@@ -4056,6 +4073,7 @@ impl HeatPumpHeaterCore {
             }
             ControlSignal::IdealCapacity { capacity_w, .. } => {
                 self.ideal_capacity_w = *capacity_w;
+                self.ideal_capacity_signal_arrived = true;
             }
             ControlSignal::MaxCapacityFraction { fraction } => {
                 self.hvac.control.max_capacity_fraction = *fraction;
@@ -4144,13 +4162,22 @@ impl HeatPumpHeaterCore {
     }
 
     fn refresh_ideal_capacity_staging(&mut self, env: &EnvironmentState) {
+        // A unit declared to serve none of its axis load stays in `Standby`:
+        // the sequential leg's request (zero or non-zero) must never re-arm
+        // it. `update_control` already committed `Standby`; preserve it.
+        if self.hvac.config.space_fraction <= 0.0 {
+            self.hvac.control_forced_off = true;
+            self.reset_staging();
+            if self.operating_mode != OperatingMode::Off {
+                self.operating_mode = OperatingMode::Standby;
+            }
+            return;
+        }
         if matches!(self.ctrl_mode_override, Some(OperatingMode::Off))
             || self.dr_load_fraction <= 0.0
         {
             self.hvac.control_forced_off = true;
-            self.hvac.runtime.last_speed_index = 0;
-            self.hvac.runtime.duty_cycle = 0.0;
-            self.er_was_on = false;
+            self.reset_staging();
             self.operating_mode = OperatingMode::Off;
             return;
         }
@@ -4158,6 +4185,15 @@ impl HeatPumpHeaterCore {
             return;
         }
         if !self.use_ideal {
+            return;
+        }
+        // An arrived ideal request is authoritative: a zero or wrong-sign
+        // request holds the unit off rather than falling through to the
+        // thermostat mode and `resolve_heating_staging`'s no-request
+        // placeholder, which selects the top stage.
+        if self.ideal_capacity_signal_arrived && self.ideal_capacity_w <= f64::EPSILON {
+            self.reset_staging();
+            self.operating_mode = OperatingMode::Off;
             return;
         }
         // Mirror `resolve_control`'s heating-call gate: a thermostat call or a
@@ -4168,9 +4204,7 @@ impl HeatPumpHeaterCore {
         let heating_call = self.hvac.thermostat_fsm.mode == ThermostatMode::Heating
             || self.ideal_capacity_w > f64::EPSILON;
         if !heating_call {
-            self.hvac.runtime.last_speed_index = 0;
-            self.hvac.runtime.duty_cycle = 0.0;
-            self.er_was_on = false;
+            self.reset_staging();
             self.operating_mode = OperatingMode::Off;
             return;
         }
@@ -4201,6 +4235,14 @@ impl HeatPumpHeaterCore {
             (false, false) => OperatingMode::Off,
         };
         self.er_was_on = control.er_on;
+    }
+
+    /// Hold the unit off at the current step's staging: zero the selected
+    /// speed and duty, and release the ER latch. The caller sets the mode.
+    fn reset_staging(&mut self) {
+        self.hvac.runtime.last_speed_index = 0;
+        self.hvac.runtime.duty_cycle = 0.0;
+        self.er_was_on = false;
     }
 }
 
