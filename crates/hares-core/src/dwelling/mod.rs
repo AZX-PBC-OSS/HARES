@@ -891,6 +891,14 @@ impl PvOwnerConfig {
         }
     }
 
+    /// Where the owner's array is mounted: a roof, the ground, or other.
+    fn mount_location(&self) -> hares_equipment::PvMountLocation {
+        match self {
+            Self::Standalone(config) => config.mount_location,
+            Self::Hybrid(config) => config.mount_location,
+        }
+    }
+
     /// Whether the owner is a multi-array system. A multi-array system's
     /// arrays carry their own attachments and are never auto-attached.
     fn is_multi_array(&self) -> bool {
@@ -929,20 +937,31 @@ fn resolve_pv_owner(
     spec: &hares_input::EquipmentSpec,
     overrides: &Value,
 ) -> Result<Option<PvOwnerConfig>> {
-    match spec.name.as_str() {
-        "PV" => Ok(Some(PvOwnerConfig::Standalone(Box::new(
+    let owner = match spec.name.as_str() {
+        "PV" => Some(PvOwnerConfig::Standalone(Box::new(
             conversions::merged_equipment_config(spec, overrides)?
                 .require_typed::<hares_equipment::PvConfig>("PV")?,
-        )))),
+        ))),
         "Battery" => {
             let config = conversions::merged_equipment_config(spec, overrides)?
                 .require_typed::<hares_equipment::BatteryConfig>("Battery")?;
-            Ok(config
+            config
                 .dc_pv
-                .map(|dc_pv| PvOwnerConfig::Hybrid(Box::new(dc_pv))))
+                .map(|dc_pv| PvOwnerConfig::Hybrid(Box::new(dc_pv)))
         }
-        _ => Ok(None),
+        _ => None,
+    };
+    if let Some(owner) = &owner {
+        // A non-roof mount paired with an explicit roof attachment is a
+        // contradiction the merged config already carries: reject it here,
+        // naming the owner, before any surface or roof work runs.
+        let name = pv_owner_name(spec);
+        owner
+            .harvest_spec()
+            .validate_mount_attachment()
+            .map_err(|e| HaresError::Dwelling(format!("{}: {e}", owner.describe(name))))?;
     }
+    Ok(owner)
 }
 
 /// The owner name a spec's surfaces, attachments and warnings name: its
@@ -1088,6 +1107,25 @@ fn record_roof_attachment(
 /// (PV roof coverage).
 pub const COLLECTOR_AREA_PER_W: f64 = 2.0 / 420.0;
 
+/// The azimuth tolerance, in degrees, within which a roof matches a PV
+/// array.
+const PV_ROOF_MAX_AZIMUTH_DIFF_DEG: f64 = 15.0;
+
+/// The tilt tolerance, in degrees, within which a roof matches a PV array.
+const PV_ROOF_MAX_TILT_DIFF_DEG: f64 = 10.0;
+
+/// The tilt, in degrees, at or below which a roof or PV array is a flat
+/// plane. A flat plane has no meaningful azimuth, so it matches any azimuth.
+const FLAT_PLANE_TILT_EPS_DEG: f64 = 1e-6;
+
+/// The summed orientation difference, in degrees, within which two roofs
+/// count as orientation-tied, so the larger remaining roof area decides.
+const ORIENTATION_TIE_EPS_DEG: f64 = 1e-12;
+
+/// The remaining roof area, in square meters, within which two roofs count
+/// as equal, so the smaller boundary index decides.
+const ROOF_AREA_TIE_EPS_M2: f64 = 1e-9;
+
 /// Auto-attach PV arrays to the closest matching roof boundary by
 /// orientation. The roof's orientation is the one the envelope registered
 /// for that roof's solar gains (the environment's surface geometry: tilt,
@@ -1097,17 +1135,22 @@ pub const COLLECTOR_AREA_PER_W: f64 = 2.0 / 420.0;
 /// value. The attachment is recorded on the resolved PV's typed config,
 /// never a JSON key.
 ///
-/// Matching rule: a roof with an azimuth matches a PV within 15° of
-/// azimuth and 10° of tilt, the closest by summed difference. An
-/// equidistant match picks the first roof in boundary order: the
-/// candidates scan in the building's boundary order and a running best
-/// is replaced only on a strictly smaller sum. An
-/// omnidirectional roof (no azimuth) has no azimuth to compare, because
-/// the envelope averages its solar gain over every azimuth, so it matches
-/// by tilt alone: every PV within 10° of its tilt attaches to it, whatever
-/// the PV's azimuth, and their coverages sum on that roof. A PV that
-/// matches no roof attaches to none, and the run's warning log names it
-/// and the nearest roof's azimuth (when it has one) and tilt differences.
+/// Matching rule: a roof with an azimuth matches a PV within
+/// `PV_ROOF_MAX_AZIMUTH_DIFF_DEG` of azimuth and
+/// `PV_ROOF_MAX_TILT_DIFF_DEG` of tilt, the closest by summed difference.
+/// A flat plane (a roof or PV at or below `FLAT_PLANE_TILT_EPS_DEG`) and an
+/// omnidirectional roof have no azimuth to compare, so they match by tilt
+/// alone whatever the azimuth.
+///
+/// Allocation is deterministic. Arrays are placed largest capacity first,
+/// with declaration order breaking equal-capacity ties, and each array takes
+/// the largest remaining roof area among the roofs tied on the smallest
+/// summed orientation difference. Equal orientation differences and equal
+/// remaining areas break by the smallest boundary index. Explicit
+/// attachments reserve their collector area before any automatic placement.
+/// A PV that matches no roof attaches to none, and the
+/// run's warning log names it and the nearest roof's azimuth (when it has
+/// one) and tilt differences.
 fn attach_pv_to_roofs(
     specs: &mut [hares_input::EquipmentSpec],
     building: &Building,
@@ -1128,6 +1171,9 @@ fn attach_pv_to_roofs(
         id: &'a str,
         tilt_deg: f64,
         azimuth_deg: Option<f64>,
+        /// The roof's registered area, the budget automatic attachment
+        /// draws from.
+        area_m2: f64,
     }
     let roofs: Vec<Roof<'_>> = building
         .boundaries
@@ -1145,6 +1191,7 @@ fn attach_pv_to_roofs(
                 } else {
                     Some(geom.azimuth_deg)
                 },
+                area_m2: geom.area_m2,
             })
         })
         .collect();
@@ -1155,14 +1202,141 @@ fn attach_pv_to_roofs(
         d.min(360.0 - d)
     }
 
-    for spec in specs.iter_mut() {
-        let Some(owner) = resolve_pv_owner(spec, overrides)? else {
+    /// The azimuth and tilt differences between a roof and a PV array, in
+    /// degrees. A flat plane (the roof's or the array's tilt at or below
+    /// `FLAT_PLANE_TILT_EPS_DEG`) or an omnidirectional roof has no azimuth
+    /// to compare, so the azimuth difference is `None` and cannot disqualify
+    /// the candidate; the tilt difference is always returned.
+    fn orientation_mismatch(roof: &Roof<'_>, pv_az: f64, pv_tilt: f64) -> (Option<f64>, f64) {
+        let tilt_diff = (roof.tilt_deg - pv_tilt).abs();
+        let azimuth_independent = roof.azimuth_deg.is_none()
+            || roof.tilt_deg <= FLAT_PLANE_TILT_EPS_DEG
+            || pv_tilt <= FLAT_PLANE_TILT_EPS_DEG;
+        if azimuth_independent {
+            (None, tilt_diff)
+        } else {
+            (
+                roof.azimuth_deg.map(|az| azimuth_difference(az, pv_az)),
+                tilt_diff,
+            )
+        }
+    }
+
+    /// The summed orientation difference of a roof within both tolerances,
+    /// or `None` when the roof is not a candidate.
+    fn orientation_matches(roof: &Roof<'_>, pv_az: f64, pv_tilt: f64) -> Option<f64> {
+        let (az_diff, tilt_diff) = orientation_mismatch(roof, pv_az, pv_tilt);
+        if tilt_diff > PV_ROOF_MAX_TILT_DIFF_DEG {
+            return None;
+        }
+        let az_diff = az_diff.unwrap_or(0.0);
+        if az_diff > PV_ROOF_MAX_AZIMUTH_DIFF_DEG {
+            return None;
+        }
+        Some(az_diff + tilt_diff)
+    }
+
+    /// The warning for a PV array that matched no roof: the nearest roof by
+    /// the summed orientation difference and how far away it is. A flat
+    /// plane or an omnidirectional roof has no azimuth to compare, so the
+    /// message reports the tilt difference alone rather than inventing an
+    /// azimuth difference.
+    fn unattached_warning(display: &str, roofs: &[Roof<'_>], pv_az: f64, pv_tilt: f64) -> String {
+        let nearest = roofs.iter().min_by(|a, b| {
+            let key = |roof: &Roof<'_>| {
+                let (az_diff, tilt_diff) = orientation_mismatch(roof, pv_az, pv_tilt);
+                az_diff.unwrap_or(0.0) + tilt_diff
+            };
+            key(a)
+                .partial_cmp(&key(b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        match nearest {
+            Some(roof) => {
+                let (az_diff, tilt_diff) = orientation_mismatch(roof, pv_az, pv_tilt);
+                match az_diff {
+                    Some(az) => format!(
+                        "{display} attaches to no roof: the nearest roof '{}' is {:.1}° away in \
+                         azimuth and {:.1}° away in tilt",
+                        roof.id, az, tilt_diff
+                    ),
+                    None => format!(
+                        "{display} attaches to no roof: the nearest roof '{}' has no azimuth to \
+                         compare and is {:.1}° away in tilt",
+                        roof.id, tilt_diff
+                    ),
+                }
+            }
+            None => format!("{display} attaches to no roof: the building has no roof"),
+        }
+    }
+
+    // Materialize each spec's PV owner once and validate it before any roof
+    // area is reserved or a candidate is sorted: a contradictory or malformed
+    // config fails here, naming the owner, rather than partway through
+    // allocation.
+    let mut owners: Vec<Option<PvOwnerConfig>> = Vec::with_capacity(specs.len());
+    for spec in specs.iter() {
+        let owner = resolve_pv_owner(spec, overrides)?;
+        if let Some(owner) = &owner {
+            let name = pv_owner_name(spec);
+            owner
+                .harvest_spec()
+                .validate()
+                .map_err(|e| HaresError::Dwelling(format!("{}: {e}", owner.describe(name))))?;
+        }
+        owners.push(owner);
+    }
+
+    // The roof area still free for automatic attachment: each roof starts at
+    // its registered area, and every explicit attachment reserves its
+    // collector area first. An unknown or non-roof boundary id is left
+    // untouched so `register_pv_roof_shading` stays the authoritative error
+    // site for a bad attachment.
+    let mut remaining_area_m2: Vec<f64> = roofs.iter().map(|roof| roof.area_m2).collect();
+    let roof_pos_by_index: HashMap<u32, usize> = roofs
+        .iter()
+        .enumerate()
+        .map(|(pos, roof)| (roof.index, pos))
+        .collect();
+
+    /// One array eligible for automatic attachment.
+    struct Candidate {
+        spec_idx: usize,
+        capacity_w: f64,
+        pv_az: f64,
+        pv_tilt: f64,
+        display: String,
+        source: String,
+        path: &'static [&'static str],
+    }
+    let mut candidates: Vec<Candidate> = Vec::new();
+
+    for (spec_idx, spec) in specs.iter().enumerate() {
+        let Some(owner) = &owners[spec_idx] else {
             continue;
         };
-        // A multi-array owner is not attached automatically: each array's
-        // own `attached_boundary_id` attaches it. The single-element case is
-        // included: `array_orientations` still yields one orientation, so
-        // without this guard it would auto-attach.
+        for (boundary_id, capacity_w) in owner.harvest_spec().roof_attachments() {
+            if let Some(&pos) = roof_pos_by_index.get(&boundary_id) {
+                remaining_area_m2[pos] -= capacity_w * COLLECTOR_AREA_PER_W;
+            }
+        }
+
+        // A non-roof array never shades a roof: skip it without a warning,
+        // since its mount location is the caller's explicit choice.
+        if !owner.mount_location().is_roof() {
+            tracing::debug!(
+                pv = %pv_owner_name(spec),
+                mount_location = owner.mount_location().as_str(),
+                "PV mount location is not roof; skipping automatic attachment"
+            );
+            continue;
+        }
+
+        // A multi-array owner attaches each array through its own
+        // `attached_boundary_id`. The single-element case is included:
+        // `array_orientations` still yields one orientation, so without this
+        // guard it would auto-attach.
         if owner.is_multi_array() {
             continue;
         }
@@ -1182,85 +1356,106 @@ fn attach_pv_to_roofs(
         let [orientation] = owner.harvest_spec().array_orientations(owner_name)?[..] else {
             continue;
         };
-        let pv_name = owner_name.to_string();
-        let display = owner.describe(&pv_name);
-        let pv_az = orientation.azimuth_deg;
-        let pv_tilt = orientation.tilt_deg;
+        candidates.push(Candidate {
+            spec_idx,
+            capacity_w: owner.harvest_spec().total_dc_capacity(),
+            pv_az: orientation.azimuth_deg,
+            pv_tilt: orientation.tilt_deg,
+            display: owner.describe(owner_name),
+            source: spec.name.clone(),
+            path,
+        });
+    }
 
-        // The candidates: oriented roofs within both tolerances,
-        // omnidirectional roofs within the tilt tolerance alone.
-        let mut best: Option<(&Roof<'_>, f64)> = None;
+    // Largest capacity first, ties by declaration order: a larger array
+    // claims roof area before a smaller one regardless of declaration order;
+    // equal-capacity arrays retain their declared order.
+    candidates.sort_by(|a, b| {
+        b.capacity_w
+            .total_cmp(&a.capacity_w)
+            .then(a.spec_idx.cmp(&b.spec_idx))
+    });
+
+    // Warnings are buffered by declaration order and emitted after
+    // allocation, so the capacity sort does not reorder them.
+    let mut unattached: Vec<(usize, String, String)> = Vec::new();
+    for candidate in &candidates {
+        // Pass 1: the smallest summed orientation mismatch over the roofs
+        // within both tolerances.
+        let mut min_sum = f64::INFINITY;
         for roof in &roofs {
-            let tilt_diff = (roof.tilt_deg - pv_tilt).abs();
-            if tilt_diff > 10.0 {
-                continue;
-            }
-            let azimuth_diff = match roof.azimuth_deg {
-                Some(az) if azimuth_difference(az, pv_az) > 15.0 => continue,
-                Some(az) => azimuth_difference(az, pv_az),
-                // An omnidirectional roof has no azimuth to compare: the
-                // envelope averages its solar gain over every azimuth.
-                None => 0.0,
-            };
-            let sum = azimuth_diff + tilt_diff;
-            if best.is_none_or(|(_, best_sum)| sum < best_sum) {
-                best = Some((roof, sum));
+            if let Some(sum) = orientation_matches(roof, candidate.pv_az, candidate.pv_tilt)
+                && sum < min_sum
+            {
+                min_sum = sum;
             }
         }
+        // Pass 2: among the roofs tied with the smallest mismatch, the one
+        // with the largest remaining area; equal remaining areas break by the
+        // smallest boundary index. A roof with no finite area cannot win the
+        // largest-area choice, so an unmeasurable roof never shadows a
+        // measurable one.
+        let mut tied: Vec<usize> = Vec::new();
+        for (pos, roof) in roofs.iter().enumerate() {
+            if orientation_matches(roof, candidate.pv_az, candidate.pv_tilt)
+                .is_some_and(|sum| sum <= min_sum + ORIENTATION_TIE_EPS_DEG)
+            {
+                tied.push(pos);
+            }
+        }
+        let mut max_free: Option<f64> = None;
+        for &pos in &tied {
+            let free = remaining_area_m2[pos];
+            if free.is_finite() && max_free.is_none_or(|best| free > best) {
+                max_free = Some(free);
+            }
+        }
+        let chosen = tied
+            .iter()
+            .copied()
+            .filter(|&pos| match max_free {
+                Some(max_free) => remaining_area_m2[pos] >= max_free - ROOF_AREA_TIE_EPS_M2,
+                None => true,
+            })
+            .min_by_key(|&pos| roofs[pos].index);
 
+        let Some(pos) = chosen else {
+            let message = unattached_warning(
+                &candidate.display,
+                &roofs,
+                candidate.pv_az,
+                candidate.pv_tilt,
+            );
+            unattached.push((candidate.spec_idx, candidate.source.clone(), message));
+            continue;
+        };
+        let roof = &roofs[pos];
+        remaining_area_m2[pos] -= candidate.capacity_w * COLLECTOR_AREA_PER_W;
         tracing::debug!(
-            pv = %pv_name,
-            pv_azimuth_deg = pv_az,
-            pv_tilt_deg = pv_tilt,
-            attached = best.is_some(),
-            roof = best.map(|(roof, _)| roof.id),
-            roof_azimuth_diff_deg = best.and_then(|(roof, _)| roof.azimuth_deg)
-                .map(|az| azimuth_difference(az, pv_az)),
-            roof_tilt_diff_deg = best.map(|(roof, _)| (roof.tilt_deg - pv_tilt).abs()),
+            pv = %candidate.display,
+            pv_azimuth_deg = candidate.pv_az,
+            pv_tilt_deg = candidate.pv_tilt,
+            attached = true,
+            roof = roof.id,
+            roof_area_m2 = roof.area_m2,
+            roof_remaining_area_m2 = remaining_area_m2[pos],
             "PV attachment decision: the roof's registered orientation against \
              the array's"
         );
-
-        let Some((roof, _)) = best else {
-            // The nearest roof by the summed difference, for the warning's
-            // differences: an omnidirectional roof contributes no azimuth
-            // difference (it has none to compare).
-            let nearest = roofs.iter().min_by(|a, b| {
-                let diff = |r: &Roof<'_>| {
-                    r.azimuth_deg
-                        .map_or(0.0, |az| azimuth_difference(az, pv_az))
-                        + (r.tilt_deg - pv_tilt).abs()
-                };
-                diff(a)
-                    .partial_cmp(&diff(b))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            let message = match nearest {
-                Some(roof) => match roof.azimuth_deg {
-                    Some(az) => format!(
-                        "{display} attaches to no roof: the nearest roof \
-                         '{}' is {:.1}° away in azimuth and {:.1}° away in tilt",
-                        roof.id,
-                        azimuth_difference(az, pv_az),
-                        (roof.tilt_deg - pv_tilt).abs()
-                    ),
-                    None => format!(
-                        "{display} attaches to no roof: the nearest roof \
-                         '{}' has no azimuth to compare and is {:.1}° away in tilt",
-                        roof.id,
-                        (roof.tilt_deg - pv_tilt).abs()
-                    ),
-                },
-                None => format!("{display} attaches to no roof: the building has no roof"),
-            };
-            warnings.push_from(&spec.name, message);
-            continue;
-        };
-
         // The attachment lands on the resolved owner's typed config: the
         // equipment reads it at init and the coverage step reads it back, so
         // no JSON key carries it.
-        record_roof_attachment(spec, path, roof.index, &display)?;
+        record_roof_attachment(
+            &mut specs[candidate.spec_idx],
+            candidate.path,
+            roof.index,
+            &candidate.display,
+        )?;
+    }
+
+    unattached.sort_by_key(|(spec_idx, _, _)| *spec_idx);
+    for (_, source, message) in unattached {
+        warnings.push_from(&source, message);
     }
     Ok(())
 }

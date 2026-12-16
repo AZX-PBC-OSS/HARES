@@ -37,10 +37,27 @@ fn base_pv_dwelling(name: &str, xml: &str) -> Result<Dwelling, hares_types::Hare
     base_pv_dwelling_with_config(name, xml, sim_config())
 }
 
+fn base_pv_dwelling_with_overrides(
+    name: &str,
+    xml: &str,
+    overrides: serde_json::Value,
+) -> Result<Dwelling, hares_types::HaresError> {
+    base_pv_dwelling_full(name, xml, sim_config(), overrides)
+}
+
 fn base_pv_dwelling_with_config(
     name: &str,
     xml: &str,
     sim_config: hares_input::SimulationConfig,
+) -> Result<Dwelling, hares_types::HaresError> {
+    base_pv_dwelling_full(name, xml, sim_config, json!({}))
+}
+
+fn base_pv_dwelling_full(
+    name: &str,
+    xml: &str,
+    sim_config: hares_input::SimulationConfig,
+    overrides: serde_json::Value,
 ) -> Result<Dwelling, hares_types::HaresError> {
     let root = repo_root();
     let dir = tempfile::tempdir().expect("temp dir for the edited base-pv.xml");
@@ -55,7 +72,7 @@ fn base_pv_dwelling_with_config(
             root.join("data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
         ),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
-        settings: DwellingSettings::new(sim_config, Some(json!({})), 1, None),
+        settings: DwellingSettings::new(sim_config, Some(overrides), 1, None),
     })
 }
 
@@ -1190,5 +1207,571 @@ fn multi_array_hybrid_registers_each_arrays_roof_coverage() {
         hybrid_battery(&dwelling).pv_roof_attachments(),
         vec![(roof.surface_id, 1000.0), (roof.surface_id, 2000.0)],
         "the battery reports each array's attachment"
+    );
+}
+
+/// The sample `base-pv.xml` with its single roof replaced by the given flat
+/// roofs, declared in the given boundary order, with the sample's attic
+/// attached to each of them.
+fn flat_roofs_xml(roofs: &[(&str, f64)]) -> String {
+    let xml = base_pv_xml();
+    let mut block = String::from("<Roofs>");
+    for (id, area_ft2) in roofs {
+        block.push_str(&format!(
+            r#"
+          <Roof>
+            <SystemIdentifier id='{id}'/>
+            <InteriorAdjacentTo>attic - unvented</InteriorAdjacentTo>
+            <Area>{area_ft2}</Area>
+            <RoofType>asphalt or fiberglass shingles</RoofType>
+            <SolarAbsorptance>0.7</SolarAbsorptance>
+            <Emittance>0.92</Emittance>
+            <Pitch>0.0</Pitch>
+            <RadiantBarrier>false</RadiantBarrier>
+            <Insulation>
+              <SystemIdentifier id='{id}Insulation'/>
+              <AssemblyEffectiveRValue>2.3</AssemblyEffectiveRValue>
+            </Insulation>
+          </Roof>"#
+        ));
+    }
+    block.push_str("\n        </Roofs>");
+    let start = xml.find("<Roofs>").expect("base-pv.xml declares Roofs");
+    let end = xml.find("</Roofs>").expect("base-pv.xml closes Roofs") + "</Roofs>".len();
+    // The attic's `<AttachedToRoof idref='Roof1'/>` is left as the sample
+    // wrote it: a roof joins the attic through its own `<InteriorAdjacentTo>`,
+    // so the second roof needs no attic reference and the sample's single
+    // reference stays valid.
+    format!("{}{}{}", &xml[..start], block, &xml[end..])
+}
+
+/// The given XML with its `<Photovoltaics>` block replaced by one
+/// roof-mounted system per `(capacity_w, tilt_deg, azimuth_deg)` entry,
+/// numbered `PVSystem1`, `PVSystem2`, ... in declaration order.
+fn photovoltaics_xml(xml: &str, systems: &[(f64, f64, f64)]) -> String {
+    let mut block = String::from("<Photovoltaics>");
+    for (i, (capacity_w, tilt_deg, azimuth_deg)) in systems.iter().enumerate() {
+        let id = i + 1;
+        block.push_str(&format!(
+            r#"
+          <PVSystem>
+            <SystemIdentifier id='PVSystem{id}'/>
+            <Location>roof</Location>
+            <ModuleType>standard</ModuleType>
+            <Tracking>fixed</Tracking>
+            <ArrayAzimuth>{azimuth_deg}</ArrayAzimuth>
+            <ArrayTilt>{tilt_deg}</ArrayTilt>
+            <MaxPowerOutput>{capacity_w}</MaxPowerOutput>
+            <SystemLossesFraction>0.14</SystemLossesFraction>
+            <AttachedToInverter idref='Inverter1'/>
+          </PVSystem>"#
+        ));
+    }
+    block.push_str(
+        r#"
+          <Inverter>
+            <SystemIdentifier id='Inverter1'/>
+            <InverterEfficiency>0.96</InverterEfficiency>
+          </Inverter>
+        </Photovoltaics>"#,
+    );
+    let start = xml
+        .find("<Photovoltaics>")
+        .expect("base-pv.xml declares Photovoltaics");
+    let end = xml
+        .find("</Photovoltaics>")
+        .expect("base-pv.xml closes Photovoltaics")
+        + "</Photovoltaics>".len();
+    format!("{}{}{}", &xml[..start], block, &xml[end..])
+}
+
+/// The sample with the given flat roofs and roof-mounted PV systems.
+fn flat_roof_pv_xml(roofs: &[(&str, f64)], systems: &[(f64, f64, f64)]) -> String {
+    photovoltaics_xml(&flat_roofs_xml(roofs), systems)
+}
+
+/// The dwelling's registered flat-roof surfaces, smallest area first. The
+/// roof planes come from the parsed HPXML's roof boundaries, so the ceiling
+/// floor (also tilt 0) and the PV orientation surfaces (1 m^2 placeholders)
+/// never enter.
+fn flat_roofs_by_area(
+    dwelling: &Dwelling,
+    xml: &str,
+) -> Vec<hares_core::environment::SurfaceGeometry> {
+    let building = hares_input::hpxml::parse_hpxml_str(xml).expect("the edited HPXML parses");
+    let (roof_info, _) = hares_input::pv_sizing::extract_roof_info(&building);
+    let roof_ids: Vec<u32> = roof_info
+        .planes
+        .iter()
+        .filter(|plane| plane.tilt_deg.abs() < 1e-9)
+        .filter_map(|plane| plane.boundary_index)
+        .collect();
+    let mut roofs: Vec<_> = dwelling
+        .environment
+        .surface_geometry()
+        .iter()
+        .filter(|surface| roof_ids.contains(&surface.surface_id))
+        .cloned()
+        .collect();
+    roofs.sort_by(|a, b| a.area_m2.total_cmp(&b.area_m2));
+    roofs
+}
+
+/// The roof boundary the named PV attaches to, or `None`.
+fn pv_attachment(dwelling: &Dwelling, name: &str) -> Option<(u32, f64)> {
+    dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == name)
+        .and_then(|eq| eq.pv_roof_attachments().first().copied())
+}
+
+/// A flat array on a building whose small flat garage roof (`Roof1`) is
+/// declared before its larger flat main roof (`Roof2`) attaches to the
+/// larger roof, whatever the roof declaration order. The old tie-break took
+/// the first boundary on an equal orientation difference, so a 10 kW array
+/// (about 47.6 m^2 of collector) landed on the ~40 m^2 garage and failed
+/// coverage.
+#[test]
+fn flat_pv_attaches_to_the_largest_flat_roof_regardless_of_declaration_order() {
+    let garage_first = [("Roof1", 430.56), ("Roof2", 1291.67)];
+    let main_first = [("Roof2", 1291.67), ("Roof1", 430.56)];
+    for (name, roofs) in [("garage-first", &garage_first), ("main-first", &main_first)] {
+        let xml = flat_roof_pv_xml(roofs, &[(10_000.0, 0.0, 180.0)]);
+        let dwelling = base_pv_dwelling(name, &xml).expect("the two-flat-roof dwelling builds");
+        let roofs_by_area = flat_roofs_by_area(&dwelling, &xml);
+        let smallest = roofs_by_area
+            .first()
+            .expect("the garage roof is registered");
+        let largest = roofs_by_area.last().expect("the main roof is registered");
+        assert!(
+            dwelling
+                .environment
+                .pv_roof_coverage(largest.surface_id)
+                .is_some(),
+            "{name}: the array must shade the larger flat roof"
+        );
+        assert_eq!(
+            dwelling.environment.pv_roof_coverage(smallest.surface_id),
+            None,
+            "{name}: the smaller garage roof must stay unshaded"
+        );
+    }
+}
+
+/// A flat array that would fit on the small garage roof alone still attaches
+/// to the larger main roof: the selector takes the largest remaining area,
+/// not the smallest roof that fits.
+#[test]
+fn flat_pv_that_would_fit_on_the_small_roof_still_attaches_to_the_largest() {
+    let roofs = [("Roof1", 430.56), ("Roof2", 1291.67)];
+    let xml = flat_roof_pv_xml(&roofs, &[(2_000.0, 0.0, 0.0)]);
+    let dwelling = base_pv_dwelling("fits-small", &xml).expect("the dwelling builds");
+    let roofs_by_area = flat_roofs_by_area(&dwelling, &xml);
+    assert!(
+        dwelling
+            .environment
+            .pv_roof_coverage(roofs_by_area.last().expect("main roof").surface_id)
+            .is_some(),
+        "a flat array that fits on the garage still takes the larger main roof"
+    );
+    assert_eq!(
+        dwelling
+            .environment
+            .pv_roof_coverage(roofs_by_area.first().expect("garage roof").surface_id),
+        None
+    );
+}
+
+/// Three flat roofs tied on orientation pick the largest remaining area,
+/// independently of their declaration order.
+#[test]
+fn orientation_tied_flat_roofs_pick_the_largest_remaining_area() {
+    let ascending = [("Roof1", 430.56), ("Roof2", 861.11), ("Roof3", 1291.67)];
+    let descending = [("Roof3", 1291.67), ("Roof2", 861.11), ("Roof1", 430.56)];
+    for (name, roofs) in [("ascending", &ascending), ("descending", &descending)] {
+        let xml = flat_roof_pv_xml(roofs, &[(2_000.0, 0.0, 180.0)]);
+        let dwelling = base_pv_dwelling(name, &xml).expect("the three-flat-roof dwelling builds");
+        let roofs_by_area = flat_roofs_by_area(&dwelling, &xml);
+        assert_eq!(roofs_by_area.len(), 3);
+        assert!(
+            dwelling
+                .environment
+                .pv_roof_coverage(roofs_by_area[2].surface_id)
+                .is_some(),
+            "{name}: the largest remaining roof must carry the array"
+        );
+        assert!(
+            roofs_by_area[..2].iter().all(|roof| dwelling
+                .environment
+                .pv_roof_coverage(roof.surface_id)
+                .is_none()),
+            "{name}: the smaller roofs stay unshaded"
+        );
+    }
+}
+
+/// Two flat roofs whose remaining areas differ by less than the area tie
+/// tolerance break the tie by the smallest boundary index: the roof declared
+/// first wins even though the second is microscopically larger.
+#[test]
+fn nearly_equal_area_flat_roofs_break_ties_by_smallest_boundary_index() {
+    let roofs = [("Roof1", 861.11), ("Roof2", 861.110000000001)];
+    let xml = flat_roof_pv_xml(&roofs, &[(2_000.0, 0.0, 180.0)]);
+    let dwelling = base_pv_dwelling("nearly-equal-area", &xml).expect("the dwelling builds");
+    let registered = flat_roofs_by_area(&dwelling, &xml);
+    assert_eq!(registered.len(), 2);
+    let area_delta = registered[1].area_m2 - registered[0].area_m2;
+    assert!(
+        area_delta > 0.0 && area_delta < 1e-9,
+        "the fixture must be a positive sub-tolerance area difference, got {area_delta}"
+    );
+    let first = registered
+        .into_iter()
+        .min_by_key(|surface| surface.surface_id)
+        .expect("a flat roof is registered");
+    assert_eq!(
+        pv_attachment(&dwelling, "PV")
+            .expect("the array attaches")
+            .0,
+        first.surface_id,
+        "nearly equal remaining areas must break by the smallest boundary index"
+    );
+}
+
+/// Three oriented roofs whose summed orientation differences fall within the
+/// tie tolerance pick the largest area, not the exact minimum or the first XML
+/// boundary. Reversing the roof declarations does not change that outcome.
+#[test]
+fn nearly_tied_oriented_roofs_pick_the_largest_area_regardless_of_declaration_order() {
+    let tilt_deg = (6.0_f64 / 12.0).atan().to_degrees();
+    let small = ("Roof1", 645.83);
+    let large = ("Roof2", 861.11);
+    let medium = ("Roof3", 753.47);
+    let exact = 180.0;
+    let above = 180.00000000000005;
+    let below = 179.99999999999994;
+    let cases = [
+        ("exact-first", [small, large, medium], [exact, above, below]),
+        (
+            "largest-first",
+            [large, medium, small],
+            [above, below, exact],
+        ),
+    ];
+    for (name, roofs, azimuths) in cases {
+        let mut xml = flat_roof_pv_xml(&roofs, &[(2_000.0, tilt_deg, 180.0)]);
+        for azimuth in azimuths {
+            xml = xml.replacen(
+                "<Pitch>0.0</Pitch>",
+                &format!("<Pitch>6.0</Pitch><Azimuth>{azimuth}</Azimuth>"),
+                1,
+            );
+        }
+        let dwelling = base_pv_dwelling(name, &xml).expect("the oriented dwelling builds");
+        let mut registered: Vec<_> = pitched_roof(&dwelling).cloned().collect();
+        registered.sort_by(|a, b| a.area_m2.total_cmp(&b.area_m2));
+        assert_eq!(registered.len(), 3);
+        assert!(
+            dwelling
+                .environment
+                .pv_roof_coverage(registered[2].surface_id)
+                .is_some(),
+            "{name}: the largest roof in the orientation tie band must carry the array"
+        );
+        assert!(
+            registered[..2].iter().all(|roof| dwelling
+                .environment
+                .pv_roof_coverage(roof.surface_id)
+                .is_none()),
+            "{name}: the exact-minimum and intermediate roofs stay unshaded"
+        );
+    }
+}
+
+/// A 6 kW and a 10 kW array on 40 m^2 and 60 m^2 flat roofs both attach and
+/// stay within coverage, whatever the `<PVSystem>` declaration order: the
+/// 10 kW array takes the 60 m^2 roof first, leaving the 40 m^2 roof the
+/// larger remaining area for the 6 kW array.
+#[test]
+fn multi_pv_allocation_is_independent_of_declaration_order() {
+    let roofs = [("Roof1", 430.56), ("Roof2", 645.83)];
+    let six_first = flat_roof_pv_xml(&roofs, &[(6_000.0, 0.0, 180.0), (10_000.0, 0.0, 180.0)]);
+    let ten_first = flat_roof_pv_xml(&roofs, &[(10_000.0, 0.0, 180.0), (6_000.0, 0.0, 180.0)]);
+    for (name, xml) in [("six-first", six_first), ("ten-first", ten_first)] {
+        let dwelling = base_pv_dwelling(name, &xml).expect("the multi-PV dwelling builds");
+        let roofs_by_area = flat_roofs_by_area(&dwelling, &xml);
+        let small = &roofs_by_area[0];
+        let large = &roofs_by_area[1];
+        let small_coverage = dwelling
+            .environment
+            .pv_roof_coverage(small.surface_id)
+            .expect("the 6 kW array shades the smaller roof");
+        let large_coverage = dwelling
+            .environment
+            .pv_roof_coverage(large.surface_id)
+            .expect("the 10 kW array shades the larger roof");
+        assert!(small_coverage <= 1.0 && large_coverage <= 1.0);
+        assert!(
+            (large_coverage - 10_000.0 * COLLECTOR_AREA_PER_W / large.area_m2).abs() < 1e-12,
+            "{name}: the 10 kW array must shade the larger roof"
+        );
+        assert!(
+            (small_coverage - 6_000.0 * COLLECTOR_AREA_PER_W / small.area_m2).abs() < 1e-12,
+            "{name}: the 6 kW array must shade the smaller roof"
+        );
+    }
+}
+
+/// An explicit standalone attachment reserves its collector area before
+/// automatic placement: a 10 kW array bound to the 60 m^2 roof leaves less
+/// free area there than the 40 m^2 roof, so the automatic 6 kW array takes
+/// the smaller roof instead of over-subscribing the larger.
+#[test]
+fn explicit_attachment_reserves_roof_area_before_auto_attachment() {
+    let roofs = [("Roof1", 430.56), ("Roof2", 645.83)];
+    let baseline_xml = flat_roof_pv_xml(&roofs, &[(6_000.0, 0.0, 180.0)]);
+    let baseline =
+        base_pv_dwelling("reserve-baseline", &baseline_xml).expect("the baseline builds");
+    let large_id = flat_roofs_by_area(&baseline, &baseline_xml)
+        .last()
+        .expect("the larger roof is registered")
+        .surface_id;
+
+    let xml = flat_roof_pv_xml(&roofs, &[(6_000.0, 0.0, 180.0), (10_000.0, 0.0, 180.0)]);
+    let dwelling = base_pv_dwelling_with_overrides(
+        "reserve",
+        &xml,
+        json!({"PV #2": {"attached_boundary_id": large_id}}),
+    )
+    .expect("the explicitly attached dwelling builds");
+    let roofs_by_area = flat_roofs_by_area(&dwelling, &xml);
+    let small = &roofs_by_area[0];
+    let large = &roofs_by_area[1];
+    assert_eq!(
+        pv_attachment(&dwelling, "PV #2"),
+        Some((large.surface_id, 10_000.0)),
+        "the explicit binding stays on the larger roof"
+    );
+    assert_eq!(
+        pv_attachment(&dwelling, "PV #1"),
+        Some((small.surface_id, 6_000.0)),
+        "the automatic array takes the roof with the larger remaining area"
+    );
+}
+
+/// A multi-array owner's per-array attachments reserve roof area before
+/// automatic placement, exactly as a standalone explicit attachment does.
+#[test]
+fn multi_array_attachment_reserves_roof_area_before_auto_attachment() {
+    let roofs = [("Roof1", 430.56), ("Roof2", 645.83)];
+    let baseline_xml = flat_roof_pv_xml(&roofs, &[(6_000.0, 0.0, 180.0)]);
+    let baseline =
+        base_pv_dwelling("multi-reserve-baseline", &baseline_xml).expect("the baseline builds");
+    let large_id = flat_roofs_by_area(&baseline, &baseline_xml)
+        .last()
+        .expect("the larger roof is registered")
+        .surface_id;
+
+    let xml = flat_roof_pv_xml(&roofs, &[(6_000.0, 0.0, 180.0), (10_000.0, 0.0, 180.0)]);
+    let dwelling = base_pv_dwelling_with_overrides(
+        "multi-reserve",
+        &xml,
+        json!({"PV #2": {
+            "capacity_w": 10_000.0,
+            "arrays": [{
+                "capacity_w": 10_000.0,
+                "tilt_deg": 0.0,
+                "azimuth_deg": 180.0,
+                "attached_boundary_id": large_id
+            }]
+        }}),
+    )
+    .expect("the multi-array dwelling builds");
+    let roofs_by_area = flat_roofs_by_area(&dwelling, &xml);
+    let small = &roofs_by_area[0];
+    assert_eq!(
+        pv_attachment(&dwelling, "PV #1"),
+        Some((small.surface_id, 6_000.0)),
+        "the automatic array takes the roof with the larger remaining area"
+    );
+}
+
+/// A flat roof matches a tilted array, and a flat array at the inclusive tilt
+/// threshold matches a tilted roof, independently of their azimuths.
+#[test]
+fn flat_roof_and_flat_pv_match_independently_of_azimuth() {
+    let flat_roof = flat_roof_pv_xml(&[("Roof1", 861.11)], &[(4_000.0, 5.0, 0.0)]).replacen(
+        "<Pitch>0.0</Pitch>",
+        "<Pitch>0.0</Pitch><Azimuth>90</Azimuth>",
+        1,
+    );
+    let five_degree_pitch = 12.0 * 5.0_f64.to_radians().tan();
+    let flat_pv = photovoltaics_xml(&base_pv_xml(), &[(4_000.0, 1e-6, 0.0)]).replacen(
+        "<Pitch>6.0</Pitch>",
+        &format!("<Pitch>{five_degree_pitch}</Pitch><Azimuth>90</Azimuth>"),
+        1,
+    );
+    for (name, xml) in [("flat-roof", flat_roof), ("flat-pv", flat_pv)] {
+        let mut dwelling = base_pv_dwelling(name, &xml).expect("the dwelling builds");
+        assert!(
+            pv_attachment(&dwelling, "PV").is_some(),
+            "{name}: the flat plane must match despite the 90 degree azimuth difference"
+        );
+        assert!(
+            !dwelling
+                .take_warnings()
+                .iter()
+                .any(|warning| warning.message.contains("attaches to no roof")),
+            "{name}: a matching flat plane must not warn"
+        );
+    }
+}
+
+/// A flat roof has no azimuth to compare, so the unattached warning reports
+/// the tilt difference alone rather than inventing an azimuth difference.
+#[test]
+fn unattached_warning_reports_no_azimuth_for_a_flat_roof() {
+    let xml = flat_roof_pv_xml(&[("Roof1", 861.11)], &[(4_000.0, 80.0, 0.0)]).replacen(
+        "<Pitch>0.0</Pitch>",
+        "<Pitch>0.0</Pitch><Azimuth>90</Azimuth>",
+        1,
+    );
+    let mut dwelling = base_pv_dwelling("flat-warning", &xml).expect("the dwelling builds");
+    let warnings = build_warnings(&mut dwelling);
+    let message = warnings
+        .iter()
+        .find(|message| message.contains("attaches to no roof"))
+        .expect("the 80 degree array attaches to no roof");
+    assert!(
+        message.contains("has no azimuth to compare"),
+        "the warning must report no azimuth to compare: {message}"
+    );
+    assert!(
+        !message.contains("away in azimuth"),
+        "the warning must not invent an azimuth difference: {message}"
+    );
+}
+
+/// A flat PV array has no azimuth to compare either, so its unattached
+/// warning reports the tilt difference alone rather than inventing an
+/// azimuth difference.
+#[test]
+fn unattached_warning_reports_no_azimuth_for_a_flat_pv() {
+    let xml = base_pv_xml().replacen(
+        "<Pitch>6.0</Pitch>",
+        "<Pitch>6.0</Pitch><Azimuth>180</Azimuth>",
+        1,
+    );
+    let mut dwelling =
+        base_pv_dwelling_with_overrides("flat-pv-warning", &xml, json!({"PV": {"tilt_deg": 0.0}}))
+            .expect("the dwelling builds");
+    let warnings = dwelling.take_warnings();
+    let messages: Vec<&String> = warnings
+        .iter()
+        .map(|warning| &warning.message)
+        .filter(|message| message.contains("attaches to no roof"))
+        .collect();
+    assert_eq!(
+        messages.len(),
+        2,
+        "both flat arrays attach to no roof: {warnings:?}"
+    );
+    for message in messages {
+        assert!(
+            !message.contains("away in azimuth"),
+            "a flat array's warning must not report an azimuth difference: {message}"
+        );
+    }
+}
+
+/// Unattached warnings follow declaration order even though the
+/// descending-capacity allocation visits the larger array first.
+#[test]
+fn unattached_warnings_emit_in_declaration_order() {
+    let xml = base_pv_xml().replacen(
+        "<Pitch>6.0</Pitch>",
+        "<Pitch>6.0</Pitch><Azimuth>180</Azimuth>",
+        1,
+    );
+    let mut dwelling = base_pv_dwelling_with_overrides(
+        "warn-order",
+        &xml,
+        json!({
+            "PV #1": {"capacity_w": 1_000.0, "azimuth_deg": 90.0},
+            "PV #2": {"capacity_w": 9_000.0, "azimuth_deg": 90.0},
+        }),
+    )
+    .expect("the dwelling builds");
+    let warnings = dwelling.take_warnings();
+    let order: Vec<&str> = warnings
+        .iter()
+        .map(|warning| warning.message.as_str())
+        .filter(|message| message.contains("attaches to no roof"))
+        .map(|message| {
+            if message.contains("PV #1") {
+                "PV #1"
+            } else {
+                "PV #2"
+            }
+        })
+        .collect();
+    assert_eq!(
+        order,
+        vec!["PV #1", "PV #2"],
+        "unattached warnings must follow declaration order: {warnings:?}"
+    );
+}
+
+/// `<Location>ground</Location>` and `<Location>other</Location>` assemble
+/// detached with no shading and no attachment warning, even when the array's
+/// collector area exceeds the roof's.
+#[test]
+fn ground_and_other_mounts_assemble_detached_without_warning() {
+    for location in ["ground", "other"] {
+        let xml = base_pv_xml()
+            .replace(
+                "<Location>roof</Location>",
+                &format!("<Location>{location}</Location>"),
+            )
+            .replace(
+                "<MaxPowerOutput>4000.0</MaxPowerOutput>",
+                "<MaxPowerOutput>40000.0</MaxPowerOutput>",
+            );
+        let mut dwelling = base_pv_dwelling(location, &xml).expect("a non-roof mount builds");
+        assert!(
+            dwelling
+                .equipment()
+                .iter()
+                .all(|eq| eq.pv_roof_attachments().is_empty()),
+            "{location}: a non-roof array attaches to no roof"
+        );
+        let roof = omni_roof(&dwelling);
+        assert_eq!(
+            dwelling.environment.pv_roof_coverage(roof.surface_id),
+            None,
+            "{location}: a non-roof array shades no roof"
+        );
+        assert!(
+            !build_warnings(&mut dwelling)
+                .iter()
+                .any(|message| message.contains("attaches to no roof")),
+            "{location}: a non-roof array must not warn"
+        );
+    }
+}
+
+/// `<Location>wall</Location>` is not in the HPXML enumeration, so the build
+/// fails closed naming the field.
+#[test]
+fn wall_mount_location_fails_the_build() {
+    let xml = base_pv_xml().replacen("<Location>roof</Location>", "<Location>wall</Location>", 1);
+    let err = base_pv_dwelling("wall-mount", &xml)
+        .map(|_| ())
+        .expect_err("a wall mount fails the build");
+    let message = err.to_string();
+    assert!(
+        message.contains("PVSystem/Location"),
+        "the error must name the HPXML field, got: {message}"
     );
 }
