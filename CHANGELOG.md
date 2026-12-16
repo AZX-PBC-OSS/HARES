@@ -13,6 +13,27 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Added: `SteppableFleet.snapshot_state(indices=None)` and
+  `SteppableFleet.restore_state(state, seed=None)`. `snapshot_state`
+  captures the selected dwellings, or the whole fleet when `indices` is
+  `None`, as a compact binary `bytes` frame (a `HARESFS` header, a
+  per-dwelling directory, each dwelling's checkpoint beside its runtime
+  sidecar, and a trailing CRC-32/ISCSI); `restore_state` restores one,
+  optionally re-deriving every restored dwelling's random streams for
+  `seed`. A full-fleet restore rewinds the fleet's clock to the captured
+  step and a subset restore restores in place, leaving unselected
+  dwellings untouched; a restored fleet resumes the captured trajectory
+  bitwise, including controls queued just before the capture and runtime
+  grid, frequency and price overrides. A malformed, corrupted or
+  mismatched frame is refused with the fleet unchanged. `indices` accepts
+  a `Sequence[int]` (canonicalized into ascending order); a negative or
+  out-of-range index raises `IndexError`, an empty or duplicate selection
+  raises `ValueError`, a failed or corrupted dwelling or a fleet poisoned
+  by a failed restore raises `HaresSimulationError`, and a poisoned
+  internal lock raises `RuntimeError`. `set_grid_voltage_all` and
+  `set_frequency_all` now classify a poisoned fleet the same way
+  (`HaresSimulationError`) instead of `ValueError`.
+
 - Changed: ground-coupled envelope physics. A below-grade
   `<FoundationWall>` now resolves through a typed SI construction and the
   ISO 13370:2017 steady-state and whole-basement periodic wall model, and a

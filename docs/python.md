@@ -1074,8 +1074,60 @@ with units and enum labels read from the catalogue (polars drops Arrow
 field metadata, so the schema, `ReportResult`'s and the catalogue's, is
 where a column's unit and labels live).
 
-`SteppableFleet` stepping does not rewind: a stepped fleet's dwellings
-advance one step per `step()` call across the whole fleet.
+## SteppableFleet
+
+`SteppableFleet` steps a fleet of dwellings together one step at a time.
+`snapshot_state(indices=None)` captures the selected dwellings as a
+`bytes` frame and `restore_state(state, seed=None)` restores one. A
+capture with no `indices` frames the whole fleet, and restoring it rewinds
+the fleet's clock to the snapshot's step; a capture of an explicit
+`Sequence[int]` frames only those dwellings, and restoring it restores
+them in place at the fleet's current step, leaving every unselected
+dwelling untouched. The indices are canonicalized into ascending order,
+so an unsorted selection restores the same dwellings as its sorted form.
+
+```python
+from hares import ControlSignal, DwellingConfig, SimulationConfig, SteppableFleet
+
+config = DwellingConfig(
+    hpxml="path/to/building.xml",
+    schedule="path/to/schedules.csv",
+    weather="path/to/weather.epw",
+    config=SimulationConfig(start_time="2019-01-01T00:00:00", duration=86400, time_res=900),
+)
+fleet = SteppableFleet.from_configs([config], n_threads=0)
+fleet.set_grid_voltage_all(0.95)
+fleet.apply_control(0, "Gas Furnace", ControlSignal.thermal_setpoint(heat_c=21.0))
+for _ in range(4):
+    fleet.step()
+state = fleet.snapshot_state()        # the whole fleet's frame
+for _ in range(4):
+    fleet.step()                      # branch A: step forward
+fleet.restore_state(state)            # back to the captured step
+fleet.step()                          # resumes the captured trajectory bitwise
+```
+
+The frame is the engine's own binary form: a `HARESFS` header, a
+per-dwelling directory, each dwelling's checkpoint beside its runtime
+sidecar (grid voltage and frequency overrides, price signal, queued
+controls, actor-interest history), and a trailing CRC-32/ISCSI. The
+snapshot is a counterfactual twin: restore it and the fleet resumes the
+captured trajectory bitwise, including a control queued just before the
+capture and any override in effect, so a caller can branch from a state
+and return to it exactly.
+
+`seed` re-derives every restored dwelling's random streams for the seed
+given, so restoring the same frame with the same seed resumes identical
+trajectories and a distinct seed diverges where the dwelling has
+stochastic streams. The restore is atomic: a malformed, corrupted or
+mismatched frame is rejected with the fleet unchanged.
+
+The exception contract, on every mutating method: a negative or
+out-of-range index raises `IndexError`; an empty or duplicate selection, a
+malformed frame, or a frame that does not match this fleet raises
+`ValueError`; a failed or corrupted dwelling, a fleet poisoned by a failed
+restore, and a step past the configured end raise `HaresSimulationError`;
+and a poisoned internal lock raises `RuntimeError`.
 
 ## Calibration
 

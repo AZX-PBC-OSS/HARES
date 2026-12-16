@@ -10,9 +10,10 @@ use arrow::record_batch::RecordBatch;
 use hares_fleet::{Coverage, Fleet, FleetReport, FleetResult};
 use hares_input::ResStockVersion as IoResStockVersion;
 use pyo3::Python;
-use pyo3::exceptions::{PyIndexError, PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyIndexError, PyOverflowError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyDict, PyList, PyType};
+use pyo3::pybacked::PyBackedBytes;
+use pyo3::types::{PyAny, PyBytes, PyDict, PyList, PyType};
 use pyo3_arrow::PyTable;
 use tracing::warn;
 
@@ -470,6 +471,38 @@ fn dict_to_filter(d: &Bound<'_, PyDict>) -> PyResult<HashMap<String, String>> {
     Ok(out)
 }
 
+/// A Python dwelling index: negative values and arbitrary Python integers
+/// outside `isize` are the caller's bad index ([`PyIndexError`]), never the
+/// extractor's `OverflowError`.
+fn extract_dwelling_index(index: &Bound<'_, PyAny>) -> PyResult<usize> {
+    let py = index.py();
+    let native = index.extract::<isize>().map_err(|err| {
+        if err.is_instance_of::<PyOverflowError>(py) {
+            PyIndexError::new_err("dwelling_index is outside the native integer range")
+        } else {
+            err
+        }
+    })?;
+    usize::try_from(native)
+        .map_err(|_| PyIndexError::new_err(format!("dwelling_index {native} is negative")))
+}
+
+/// The `snapshot_state` selection: `None` selects the whole fleet, a
+/// sequence of non-negative indices selects those dwellings. An index past
+/// the fleet's end is rejected by the fleet's own selection gate with the
+/// same exception class as a negative index.
+fn snapshot_selection(indices: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Vec<usize>>> {
+    let Some(indices) = indices else {
+        return Ok(None);
+    };
+    indices
+        .extract::<Vec<Bound<'_, PyAny>>>()?
+        .into_iter()
+        .map(|index| extract_dwelling_index(&index))
+        .collect::<PyResult<Vec<usize>>>()
+        .map(Some)
+}
+
 fn normalize_thread_count(n_threads: Option<isize>) -> PyResult<usize> {
     match n_threads {
         None => Ok(0),
@@ -505,18 +538,24 @@ fn fleet_error_to_py_err(py: Python<'_>, err: hares_fleet::fleet::FleetError) ->
 }
 
 /// The conversion function the SteppableFleet binding uses for a
-/// `FleetError`: `NoSuchHome` is the caller's bad index (`IndexError`), a
-/// failed telemetry snapshot is the simulation's failure
-/// (`HaresSimulationError` naming the home and the cause), and a step
-/// past the fleet's finished end is a `HaresSimulationError` naming the
-/// finished step count.
+/// `FleetError`, so every mutating method classifies a fleet failure the
+/// same way: `NoSuchHome` is the caller's bad index (`IndexError`); a
+/// malformed frame, a frame that does not match this fleet, a bad
+/// selection, or a dwelling that refused a clean rolled-back restore is
+/// the caller's input (`ValueError`); a failed or corrupted dwelling, a
+/// fleet poisoned by a failed restore, a failed telemetry snapshot, and a
+/// step past the fleet's finished end are the simulation's failure
+/// (`HaresSimulationError`).
 fn steppable_error_to_py_err(err: hares_fleet::FleetError) -> PyErr {
     match &err {
         hares_fleet::FleetError::NoSuchHome { index, len } => {
             PyIndexError::new_err(format!("dwelling_index {index} out of range (len={len})"))
         }
         hares_fleet::FleetError::Telemetry { .. }
-        | hares_fleet::FleetError::AlreadyFinished { .. } => {
+        | hares_fleet::FleetError::AlreadyFinished { .. }
+        | hares_fleet::FleetError::SnapshotFailedDwelling { .. }
+        | hares_fleet::FleetError::SnapshotCapture { .. }
+        | hares_fleet::FleetError::CorruptedFleet { .. } => {
             HaresSimulationError::new_err(err.to_string())
         }
         other => PyValueError::new_err(other.to_string()),
@@ -795,7 +834,12 @@ impl PySteppableFleet {
         Ok(list.unbind())
     }
 
-    pub fn set_grid_voltage(&self, dwelling_index: usize, voltage_pu: f64) -> PyResult<()> {
+    pub fn set_grid_voltage(
+        &self,
+        dwelling_index: &Bound<'_, PyAny>,
+        voltage_pu: f64,
+    ) -> PyResult<()> {
+        let dwelling_index = extract_dwelling_index(dwelling_index)?;
         let mut fleet = self.acquire()?;
         fleet
             .set_grid_voltage(dwelling_index, voltage_pu)
@@ -804,11 +848,17 @@ impl PySteppableFleet {
 
     pub fn set_grid_voltage_all(&self, voltage_pu: f64) -> PyResult<()> {
         let mut fleet = self.acquire()?;
-        fleet.set_grid_voltage_all(voltage_pu).map_err(to_py_err)?;
-        Ok(())
+        fleet
+            .set_grid_voltage_all(voltage_pu)
+            .map_err(steppable_error_to_py_err)
     }
 
-    pub fn set_frequency(&self, dwelling_index: usize, frequency_hz: f64) -> PyResult<()> {
+    pub fn set_frequency(
+        &self,
+        dwelling_index: &Bound<'_, PyAny>,
+        frequency_hz: f64,
+    ) -> PyResult<()> {
+        let dwelling_index = extract_dwelling_index(dwelling_index)?;
         let mut fleet = self.acquire()?;
         fleet
             .set_frequency(dwelling_index, frequency_hz)
@@ -817,8 +867,9 @@ impl PySteppableFleet {
 
     pub fn set_frequency_all(&self, frequency_hz: f64) -> PyResult<()> {
         let mut fleet = self.acquire()?;
-        fleet.set_frequency_all(frequency_hz).map_err(to_py_err)?;
-        Ok(())
+        fleet
+            .set_frequency_all(frequency_hz)
+            .map_err(steppable_error_to_py_err)
     }
 
     #[pyo3(signature = (electricity_price, export_price=None, ghg_intensity=None))]
@@ -869,14 +920,70 @@ impl PySteppableFleet {
 
     pub fn apply_control(
         &self,
-        dwelling_index: usize,
+        dwelling_index: &Bound<'_, PyAny>,
         name: String,
         signal: &PyControlSignal,
     ) -> PyResult<()> {
+        let dwelling_index = extract_dwelling_index(dwelling_index)?;
         let mut fleet = self.acquire()?;
         fleet
             .apply_control(dwelling_index, &name, signal.signal.clone())
             .map_err(steppable_error_to_py_err)
+    }
+
+    /// Captures the selected dwellings' state as a `HARESFS\0` frame, or
+    /// the whole fleet when `indices` is `None`. The selection accepts a
+    /// `Sequence[int]` (a `tuple` or `list`); the indices are canonicalized
+    /// into ascending order, so an unsorted selection restores the same
+    /// dwellings either way. The encode runs with the GIL released and the
+    /// fleet lock held; the lock is dropped before the Python `bytes`
+    /// object is allocated, so no allocation runs under it.
+    ///
+    /// A full-fleet frame rewinds the fleet clock when restored; a subset
+    /// frame restores in place at the fleet's current step.
+    #[pyo3(signature = (indices=None))]
+    pub fn snapshot_state<'py>(
+        &self,
+        py: Python<'py>,
+        indices: Option<Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let selection = snapshot_selection(indices.as_ref())?;
+        // The frame is built detached, under the fleet's lock; the guard
+        // drops when the closure returns, before `PyBytes` allocates.
+        let frame = py.detach(|| {
+            let mut fleet = self.acquire()?;
+            fleet
+                .snapshot_state(selection.as_deref())
+                .map_err(steppable_error_to_py_err)
+        })?;
+        PyBytes::new_with(py, frame.len(), |buffer| {
+            buffer.copy_from_slice(&frame);
+            Ok(())
+        })
+    }
+
+    /// Restores a `HARESFS\0` frame over the selected dwellings. The
+    /// snapshot is read zero-copy from the Python `bytes` object across the
+    /// GIL-released restore. A full-fleet frame rewinds the fleet clock to
+    /// the snapshot's step; a subset frame restores in place at the fleet's
+    /// current step. A `seed` re-derives every restored dwelling's random
+    /// streams for that seed, so equal seeds resume identical trajectories.
+    ///
+    /// The restore is atomic: a snapshot this fleet cannot restore is
+    /// rejected with the fleet unchanged.
+    #[pyo3(signature = (state, seed=None))]
+    pub fn restore_state(
+        &self,
+        py: Python<'_>,
+        state: PyBackedBytes,
+        seed: Option<u64>,
+    ) -> PyResult<()> {
+        py.detach(|| {
+            let mut fleet = self.acquire()?;
+            fleet
+                .restore_state(&state, seed)
+                .map_err(steppable_error_to_py_err)
+        })
     }
 
     pub fn telemetry(&self, dwelling_index: usize) -> PyResult<PyTelemetry> {
@@ -944,18 +1051,23 @@ impl PySteppableFleet {
 mod tests {
     use std::num::NonZeroUsize;
     use std::path::PathBuf;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
 
     use hares_core::{DwellingConfig, DwellingSettings};
     use hares_input::{DefaultsSource, Frequency, InputSource, Selection, WeatherInput};
+    use hares_types::HaresError;
+    use hares_types::panic_hook::PanicHookGuard;
     use pyo3::Python;
-    use pyo3::exceptions::PyIndexError;
+    use pyo3::exceptions::{PyIndexError, PyRuntimeError, PyValueError};
+    use pyo3::pybacked::PyBackedBytes;
     use pyo3::types::PyTypeMethods;
-    use pyo3::types::{PyAnyMethods, PyCapsule};
+    use pyo3::types::{PyAnyMethods, PyBytes, PyCapsule};
     use pyo3_arrow::PyTable;
 
-    use super::PyFleetResult;
     use super::normalize_thread_count;
     use super::steppable_error_to_py_err;
+    use super::{PyFleetResult, PySteppableFleet};
     use crate::py_dwelling::HaresSimulationError;
 
     #[test]
@@ -969,21 +1081,85 @@ mod tests {
         assert!(normalize_thread_count(Some(-1)).is_err());
     }
 
-    /// The one conversion function the binding uses maps `NoSuchHome` to
-    /// `IndexError` and a failed snapshot to `HaresSimulationError` whose
-    /// message names the building id and the snapshot error.
+    /// Asserts `err` converts to the Python class `E` (a subclass is
+    /// accepted, so the concrete exception family is what is pinned).
+    fn assert_maps_to<E: pyo3::PyTypeInfo>(
+        py: Python<'_>,
+        err: hares_fleet::FleetError,
+        label: &str,
+    ) {
+        let py_err = steppable_error_to_py_err(err);
+        assert!(
+            py_err
+                .get_type(py)
+                .is_subclass_of::<E>()
+                .expect("subclass check"),
+            "{label} maps to {}, got: {py_err:?}",
+            std::any::type_name::<E>()
+        );
+    }
+
+    /// The one conversion function the binding uses classifies every
+    /// `FleetError` a Python caller can reach: the caller's bad index is an
+    /// `IndexError`; a bad selection, a malformed or mismatched frame and a
+    /// cleanly rolled-back restore are `ValueError`; a failed or corrupted
+    /// dwelling, a poisoned fleet and a step past the end are
+    /// `HaresSimulationError`.
     #[test]
     fn fleet_error_maps_to_python_exception() {
         Python::attach(|py| {
-            let no_such_home =
-                steppable_error_to_py_err(hares_fleet::FleetError::NoSuchHome { index: 3, len: 2 });
-            assert!(
-                no_such_home
-                    .get_type(py)
-                    .is_subclass_of::<PyIndexError>()
-                    .expect("subclass check"),
-                "NoSuchHome maps to IndexError, got: {no_such_home:?}"
+            assert_maps_to::<PyIndexError>(
+                py,
+                hares_fleet::FleetError::NoSuchHome { index: 3, len: 2 },
+                "NoSuchHome",
             );
+
+            for (err, label) in [
+                (
+                    hares_fleet::FleetError::EmptySnapshotSelection,
+                    "EmptySnapshotSelection",
+                ),
+                (
+                    hares_fleet::FleetError::DuplicateSnapshotSelection { index: 1 },
+                    "DuplicateSnapshotSelection",
+                ),
+                (
+                    hares_fleet::FleetError::MalformedSnapshot {
+                        message: "short frame".to_string(),
+                    },
+                    "MalformedSnapshot",
+                ),
+                (
+                    hares_fleet::FleetError::SnapshotMismatch {
+                        message: "another fleet".to_string(),
+                    },
+                    "SnapshotMismatch",
+                ),
+                (
+                    hares_fleet::FleetError::RestoreFailed {
+                        index: 1,
+                        bldg_id: 7,
+                        source: HaresError::Simulation("corrupt payload".to_string()),
+                    },
+                    "RestoreFailed",
+                ),
+                (
+                    hares_fleet::FleetError::InvalidGridVoltage {
+                        index: 0,
+                        message: "out of band".to_string(),
+                    },
+                    "InvalidGridVoltage",
+                ),
+                (
+                    hares_fleet::FleetError::InvalidGridFrequency {
+                        index: 0,
+                        message: "out of band".to_string(),
+                    },
+                    "InvalidGridFrequency",
+                ),
+            ] {
+                assert_maps_to::<PyValueError>(py, err, label);
+            }
 
             let telemetry = steppable_error_to_py_err(hares_fleet::FleetError::Telemetry {
                 bldg_id: 7,
@@ -1007,12 +1183,43 @@ mod tests {
                 message.contains("the snapshot error"),
                 "the message names the snapshot error: {message}"
             );
+
+            for (err, label) in [
+                (
+                    hares_fleet::FleetError::AlreadyFinished { total_steps: 4 },
+                    "AlreadyFinished",
+                ),
+                (
+                    hares_fleet::FleetError::SnapshotFailedDwelling {
+                        index: 1,
+                        bldg_id: 7,
+                    },
+                    "SnapshotFailedDwelling",
+                ),
+                (
+                    hares_fleet::FleetError::SnapshotCapture {
+                        index: 1,
+                        bldg_id: 7,
+                        message: "save failed".to_string(),
+                    },
+                    "SnapshotCapture",
+                ),
+                (
+                    hares_fleet::FleetError::CorruptedFleet {
+                        message: "latched".to_string(),
+                    },
+                    "CorruptedFleet",
+                ),
+            ] {
+                assert_maps_to::<HaresSimulationError>(py, err, label);
+            }
         });
     }
 
-    /// The `fleet_same_offset_300s` manifest's homes, run at `Hourly`:
-    /// the fleet the capsule export's acceptance test reads.
-    fn fleet_same_offset_homes_hourly() -> hares_fleet::FleetResult {
+    /// The `fleet_same_offset_300s` manifest's homes and weights: one
+    /// builder so the simulated fleet and the steppable fleet read the
+    /// same fixture.
+    fn same_offset_configs() -> (Vec<DwellingConfig>, Vec<f64>) {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let manifest = frame_golden::GoldenManifest::load(
             &root.join("tests/fixtures/golden/fleet_same_offset_300s.toml"),
@@ -1048,6 +1255,13 @@ mod tests {
             .iter()
             .map(|home| home.weight.expect("a fleet home carries a weight"))
             .collect();
+        (configs, weights)
+    }
+
+    /// The `fleet_same_offset_300s` manifest's homes, run at `Hourly`:
+    /// the fleet the capsule export's acceptance test reads.
+    fn fleet_same_offset_homes_hourly() -> hares_fleet::FleetResult {
+        let (configs, weights) = same_offset_configs();
         let fleet = hares_fleet::Fleet::from_buildings(configs)
             .expect("the fleet builds")
             .with_sample_weights(weights)
@@ -1060,6 +1274,69 @@ mod tests {
         fleet
             .simulate(&report, 1, NonZeroUsize::new(64).expect("64"))
             .expect("the fleet runs")
+    }
+
+    /// A built `PySteppableFleet` over the manifest's homes, the real
+    /// wrapper the poison test drives. Its fleet lock is poisoned by a
+    /// panic on the calling thread, exactly as a panic under the lock in
+    /// production would, with no test-only hatch on the binding.
+    fn steppable_same_offset_fleet() -> PySteppableFleet {
+        let (configs, _) = same_offset_configs();
+        let (fleet, errors) = hares_fleet::SteppableFleet::from_configs(configs, 0)
+            .expect("the steppable fleet builds");
+        assert!(errors.is_empty(), "every manifest home builds");
+        PySteppableFleet {
+            fleet: Mutex::new(fleet),
+            step_results: Mutex::new(Vec::new()),
+            poisoned: AtomicBool::new(false),
+            build_errors: Vec::new(),
+        }
+    }
+
+    /// A poisoned fleet lock is the documented `RuntimeError` on both the
+    /// snapshot and the restore path, before either reaches the fleet.
+    #[test]
+    fn poisoned_fleet_lock_raises_runtime_error() {
+        let _guard = PanicHookGuard::new();
+
+        fn poison(fleet: &PySteppableFleet) {
+            let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _held = fleet.fleet.lock().expect("the fleet lock is fresh");
+                panic!("poison the fleet lock");
+            }));
+            assert!(poisoned.is_err(), "the poisoning panic unwinds and poisons");
+        }
+
+        Python::attach(|py| {
+            // Each method drives a freshly poisoned lock, so both reach the
+            // mutex-poison branch rather than the latched-flag shortcut.
+            let snapshot_fleet = steppable_same_offset_fleet();
+            poison(&snapshot_fleet);
+            let snapshot = snapshot_fleet
+                .snapshot_state(py, None)
+                .expect_err("a poisoned fleet refuses to snapshot");
+            assert!(
+                snapshot
+                    .get_type(py)
+                    .is_subclass_of::<PyRuntimeError>()
+                    .expect("subclass check"),
+                "snapshot_state on a poisoned lock is a RuntimeError, got: {snapshot:?}"
+            );
+
+            let restore_fleet = steppable_same_offset_fleet();
+            poison(&restore_fleet);
+            let state: PyBackedBytes = PyBytes::new(py, &[]).into();
+            let restore = restore_fleet
+                .restore_state(py, state, None)
+                .expect_err("a poisoned fleet refuses to restore");
+            assert!(
+                restore
+                    .get_type(py)
+                    .is_subclass_of::<PyRuntimeError>()
+                    .expect("subclass check"),
+                "restore_state on a poisoned lock is a RuntimeError, got: {restore:?}"
+            );
+        });
     }
 
     /// The three fleet tables export through `__arrow_c_stream__` and
