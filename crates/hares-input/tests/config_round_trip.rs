@@ -670,6 +670,7 @@ fn sample_ventilation_config() -> VentilationConfig {
         latent_effectiveness: Some(0.20),
         bypass_temp_min_c: Some(18.0),
         bypass_temp_max_c: Some(24.0),
+        bypass_indoor_min_temp_c: Some(20.0),
         defrost_temp_c: Some(-5.0),
         defrost_initial_time_fraction: Some(0.0),
         defrost_time_increase_rate_per_k: Some(0.05),

@@ -3293,14 +3293,62 @@ type's 70% default recovery. Exhaust-only, supply-only, whole-house and
 unrecognized fan types keep their existing unbalanced resolution.
 
 Out of scope for this change, recorded as follow-ups: supply-fan waste-heat
-injection to the zone thermal port, ERV bypass latent suppression,
-multi-fan flow-weighted aggregation, and HPXML airflow precedence.
+injection to the zone thermal port, multi-fan flow-weighted aggregation, and
+HPXML airflow precedence.
 
 Source: HVI Publication 920 rating procedure and CAN/CSA C439; the exact
 numeric oracles and the 8 HVI-certified RenewAire cross-form rows live in
 `crates/hares-physics/src/ventilation.rs`, the boundary rules in
 `crates/hares-input/src/hpxml/ventilation.rs`, and the end-to-end behaviour
 in `crates/hares-core/tests/ventilation_flow_envelope_coupling.rs`.
+
+## HRV/ERV economizer bypass is opt-in and thermodynamically gated
+
+An HPXML HRV or ERV declares no bypass, and HARES now matches that: the
+three config fields `bypass_temp_min_c`, `bypass_temp_max_c` and
+`bypass_indoor_min_temp_c` must be supplied together, or the bypass is
+disabled. An incomplete triple fails closed at init naming every missing
+field, a non-finite value fails naming the field and value, an inverted
+outdoor band fails naming both bounds, and any bypass field on a coreless
+`ExhaustFan` or `Balanced` unit fails naming the unit and type. The old
+`18..24 °C` default silently actuated a bypass damper on every HPXML
+HRV/ERV, zeroing recovery and cutting supply-fan power even when outdoor
+air was warmer than the zone or the zone already wanted heat.
+
+When configured, one predicate
+`Ventilation::is_bypass_active(t_outdoor, w_outdoor, t_indoor, w_indoor)`
+decides the step's bypass state and drives the sensible and latent
+effectiveness, the `0.6` supply-fan power fraction and the `bypass_active`
+telemetry together:
+
+- inclusive outdoor band `[bypass_temp_min_c, bypass_temp_max_c]`,
+- strict sensible free cooling `t_outdoor < t_indoor` (equality never
+  actuates the damper),
+- strict indoor comfort floor `t_indoor > bypass_indoor_min_temp_c`, which
+  protects a heating call and keeps the furnace deadband from fighting the
+  bypass without coupling the equipment to the HVAC pipeline,
+- for an ERV with latent recovery, strict
+  `moist_air_enthalpy(t_outdoor, w_outdoor) < moist_air_enthalpy(t_indoor, w_indoor)`,
+  so cool but humid outdoor air keeps the core in circuit.
+
+The predicate is written in negated positive form and explicitly rejects
+non-finite temperatures and humidity ratios, so every `NaN` runtime input
+fails closed to `false`. `moist_air_enthalpy` floors `w` with `f64::max`,
+where `NaN.max(MIN_HUMIDITY_RATIO)` yields the floor rather than `NaN`;
+without the explicit check a `NaN` humidity ratio would evaluate to a dry,
+low outdoor enthalpy and fail open. This matches EnergyPlus, whose
+economizer bypass is opt-in (`EconomizerFlag = false` with no
+`ZoneHVAC:EnergyRecoveryVentilator:Controller`) and whose
+`DifferentialDryBulbAndEnthalpy` control gates on outdoor enthalpy.
+
+`resolved_parameters()` reports `bypass_configured` only for heat-recovery
+units (`Hrv` and `Erv`, omitting it on coreless `ExhaustFan` and `Balanced`
+units) and reports the three thresholds in Celsius only when configured.
+`VentilationCheckpoint` is unchanged: the bypass is configuration, not state.
+
+Source: EnergyPlus `HVACStandAloneERV.cc` and `MixedAir.cc` economizer
+control (the opt-in `EconomizerFlag` and the `DifferentialDryBulbAndEnthalpy`
+enthalpy gate).
 
 ## Window absorbed-inward solar is `SHGC - τ`, not `(SHGC - τ) · N_i`
 

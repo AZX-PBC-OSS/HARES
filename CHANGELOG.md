@@ -13,6 +13,26 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Changed: HRV/ERV economizer bypass is now strictly opt-in. An HPXML
+  `VentilationFan` that declares no bypass fields, and any `VentilationConfig`
+  that omits them, runs with the recovery core in circuit. The old `18..24 °C`
+  outdoor default silently bypassed recovery on every HPXML HRV/ERV, zeroing
+  sensible and latent effectiveness and cutting supply-fan power to `0.6` of
+  rated even when outdoor air was warmer than the zone or the zone already
+  wanted heat. `VentilationConfig` gains `bypass_indoor_min_temp_c` and
+  requires all three of `bypass_temp_min_c`, `bypass_temp_max_c` and
+  `bypass_indoor_min_temp_c` together: an incomplete triple, a non-finite
+  value, an inverted band, or any bypass field on a coreless exhaust or
+  balanced fan fails closed at init with a descriptive error. When configured,
+  a single thermodynamically gated predicate actuates the bypass only within
+  the inclusive outdoor band, strictly below the zone temperature, strictly
+  above the indoor comfort floor, and, for an ERV with latent recovery,
+  strictly below the zone's moist-air enthalpy. `resolved_parameters()` reports
+  `bypass_configured` for HRV and ERV units and, when configured, the three
+  thresholds in Celsius; coreless exhaust and balanced fans omit bypass
+  parameters. No checkpoint schema change (`CHECKPOINT_VERSION` remains `33`)
+  and no golden manifest changes (0 of 12 manifests move).
+
 - Added: `SteppableFleet.snapshot_state(indices=None)` and
   `SteppableFleet.restore_state(state, seed=None)`. `snapshot_state`
   captures the selected dwellings, or the whole fleet when `indices` is
