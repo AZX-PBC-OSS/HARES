@@ -2540,26 +2540,30 @@ the references' differing scopes.
   Kiva rest on, and the pre-change path's dropped above-grade strip,
   unguarded non-ground scaling, and detached apertures were HARES defects.
 - **Measured impact:** nine of the eleven default golden manifests
-  re-capture and the DST `full_year_900s_dst` re-captures. The ground-coupled
-  walls exchange less heat, so the winter heating draw falls and the summer
-  cooling draw rises toward the physical value: `full_year_hourly` heating
-  `8003.63` to `7957.43 kWh` and cooling `492.93` to `510.08 kWh`;
-  `consumer_shape_900s` heating `1611.42` to `1577.95 kWh` and cooling
-  `3497.48` to `3521.20 kWh`; `full_year_900s_dst` heating `10053.17` to
-  `9990.32 kWh` and cooling `352.44` to `375.24 kWh`; `economizer_shoulder_season`
-  heating `222.31` to `219.53 kWh`; `month_boundary_billing_3600s` heating
-  `652.02` to `648.93 kWh`; `weather_wrap_900s` heating `284.99` to
-  `283.69 kWh`; and `leap_year_february_900s` heating `192.38` to
-  `191.76 kWh`. The short `der_pv_battery_900s` window now delivers
-  `2.16 kWh` of cooling where the legacy path delivered none (its cooling
-  COP and seasonal EER move from null to `2.4983` and `8.5246`), and
-  `fleet_mixed_offset` home 1 heating `59.19` to `54.76 kWh`. `fleet_same_offset_300s`
-  (a building with neither a slab nor a ground-coupled wall) and
-  `resstock_2025_fleet` (three crawlspace homes with no conditioned slab)
-  stay bitwise identical. The OCHRE parity corpus holds at 63 passed and 6
-  declared xfails, unchanged from the pre-change baseline; no global
-  tolerance was widened and the remaining residuals stay on the existing
-  two-sided divergence entries.
+  re-capture against `2e47c18f3` and the DST `full_year_900s_dst`
+  re-captures. The ground-coupled walls exchange less heat, so the winter
+  heating draw falls and the summer cooling draw rises toward the physical
+  value: `full_year_hourly` heating `8001.56` to `7955.35 kWh` and cooling
+  `549.62` to `566.28 kWh` (`opaque_conduction_kwh` `-4222.79` to
+  `-3113.38 kWh`); `consumer_shape_900s` heating `1470.77` to
+  `1431.60 kWh` and cooling `4469.10` to `4506.13 kWh`;
+  `full_year_900s_dst` heating `10047.12` to `9985.40 kWh` and cooling
+  `372.56` to `391.65 kWh`; `economizer_shoulder_season` heating `222.31`
+  to `219.53 kWh`; `month_boundary_billing_3600s` heating `652.02` to
+  `648.93 kWh`; `weather_wrap_900s` heating `284.99` to `283.69 kWh`; and
+  `leap_year_february_900s` heating `192.38` to `191.76 kWh`. The short
+  `der_pv_battery_900s` window now delivers `2.39 kWh` of cooling where
+  the base delivered `0.00 kWh` (its cooling COP and seasonal EER move
+  from null to `2.5315` and `8.6380`), `der_pv_battery_ev_900s` heating
+  `8.01` to `7.94 kWh` and cooling `17.81` to `18.59 kWh`, and
+  `fleet_mixed_offset` home 1 heating `70.75` to `69.18 kWh` and home 2
+  heating `50.24` to `45.99 kWh`. `fleet_same_offset_300s` (a building
+  with neither a slab nor a ground-coupled wall) and `resstock_2025_fleet`
+  (three crawlspace homes with no conditioned slab) stay bitwise
+  identical. The OCHRE parity corpus holds at 63 passed and 6 declared
+  xfails, unchanged from the pre-change baseline; no global tolerance was
+  widened and the remaining residuals stay on the existing two-sided
+  divergence entries.
 - **Pinning tests:** `crates/hares-physics/tests/ground_slab.rs` (the ISO
   wall steady-state shallow/deep and R-10 oracles, the `d_eff` branch, the
   single-perimeter multi-wall group, and group additivity with

@@ -1185,54 +1185,53 @@ Maturin builds against the Python in the active virtualenv. Verify with
   `<FoundationWall>` resolves through a typed SI construction and the ISO
   13370:2017 steady-state and whole-basement periodic wall model (with the
   ground-coupled wall split into a below-grade boundary plus an outdoor
-  above-grade strip and the attached apertures reattached), a slab's
-  whole-slab insulation sits below the concrete capacitor, the StarMesh
-  slab surface takes the exact Schur/Norton solar and radiant injection,
-  and a floor warmer than the zone air gains the conservative TARP upward
-  buoyancy. The change removes the legacy `Soil-12in` / `*FicR`
-  over-coupling, so the ground-coupled winter heating draw falls and the
-  summer cooling draw rises toward the physical value.
+  above-grade strip and the attached apertures reattached, and each member
+  wall of a mixed-basement group sized at its own steady-state burial depth),
+  a slab's whole-slab insulation sits below the concrete capacitor, the
+  StarMesh slab surface takes the exact Schur/Norton solar and radiant
+  injection, a floor warmer than the zone air gains the conservative TARP
+  upward buoyancy, and the floor heat-gain diagnostic includes the projected
+  floor-to-air transfer so `envelope_loads_kwh.opaque_conduction_kwh` and
+  `Floor Heat Gain - Indoor (W)` carry the same convection. The change
+  removes the legacy `Soil-12in` / `*FicR` over-coupling, so the
+  ground-coupled winter heating draw falls and the summer cooling draw rises
+  toward the physical value.
 
-  Nine of the eleven default manifests re-capture:
+  Nine of the eleven default manifests re-capture against `2e47c18f3`:
   `consumer_shape_900s`, `der_pv_battery_900s`,
   `der_pv_battery_ev_900s`, `economizer_shoulder_season`,
   `fleet_mixed_offset`, `full_year_hourly`, `leap_year_february_900s`,
   `month_boundary_billing_3600s`, and `weather_wrap_900s`; the DST
-  `full_year_900s_dst` re-captures under `-F dst`. Measured envelope-load
-  movements: `full_year_hourly` heating `8003.63` to `7957.43 kWh` and
-  cooling `492.93` to `510.08 kWh`; `consumer_shape_900s` heating `1611.42`
-  to `1577.95 kWh` and cooling `3497.48` to `3521.20 kWh`;
-  `full_year_900s_dst` heating `10053.17` to `9990.32 kWh` and cooling
-  `352.44` to `375.24 kWh`; `economizer_shoulder_season` heating `222.31`
-  to `219.53 kWh`; `month_boundary_billing_3600s` heating `652.02` to
-  `648.93 kWh`; `weather_wrap_900s` heating `284.99` to `283.69 kWh`;
-  `leap_year_february_900s` heating `192.38` to `191.76 kWh`; and
-  `der_pv_battery_900s` now delivers `2.16 kWh` of cooling where the legacy
-  path delivered none, moving its cooling COP and seasonal EER from null to
-  `2.4983` and `8.5246`. `fleet_same_offset_300s` (a building with neither
-  a slab nor a ground-coupled wall) and `resstock_2025_fleet` (three
-  crawlspace homes with no conditioned slab) stay bitwise identical.
-
-  Two corrections to the assembled ground model re-capture those same ten
-  manifests once more. A mixed-basement group now sizes each member wall at
-  its own steady-state burial depth rather than the slab's resolved depth,
-  and the floor diagnostic now includes the projected floor-to-air transfer
-  the state step applies, so `envelope_loads_kwh.opaque_conduction_kwh` and
-  the `Floor Heat Gain - Indoor (W)` frame column carry the same convection.
-  The dominant opaque-conduction term moves: `full_year_hourly` `-4260.20`
-  to `-3077.17 kWh`, `full_year_900s_dst` `-4637.83` to `-3517.24 kWh`,
-  `month_boundary_billing_3600s` `-276.98` to `-235.12 kWh`,
-  `weather_wrap_900s` `-110.88` to `-102.37 kWh`, `economizer_shoulder_season`
-  `-101.80` to `-80.14 kWh`, `leap_year_february_900s` `-89.37` to
-  `-71.84 kWh`, `fleet_mixed_offset` home 1 `-61.89` to `-54.96 kWh`,
-  `der_pv_battery_ev_900s` `-57.72` to `-23.39 kWh`, and
-  `der_pv_battery_900s` `-46.32` to `-40.97 kWh`. `consumer_shape_900s`
-  and `economizer_shoulder_season` also carry frame-level state and equipment
-  differences (the `Floor Heat Gain - Indoor (W)` and
-  `Opaque Surface Heat Gain - Indoor (W)` columns among them) while their
-  annual metrics move only in the last floating-point bits; the remaining
-  per-home values move only in the last bits. `fleet_same_offset_300s` and
-  `resstock_2025_fleet` again stay bitwise identical.
+  `full_year_900s_dst` re-captures under `-F dst`. Measured base-to-head
+  envelope-load movements (`2e47c18f3` to head): `full_year_hourly` heating
+  `8001.56` to `7955.35 kWh`, cooling `549.62` to `566.28 kWh`, and
+  `opaque_conduction_kwh` `-4222.79` to `-3113.38 kWh`;
+  `consumer_shape_900s` heating `1470.77` to `1431.60 kWh`, cooling
+  `4469.10` to `4506.13 kWh`, and `opaque_conduction_kwh` `-3474.01` to
+  `-3565.96 kWh`; `full_year_900s_dst` heating `10047.12` to `9985.40 kWh`,
+  cooling `372.56` to `391.65 kWh`, and `opaque_conduction_kwh` `-4569.21`
+  to `-3524.48 kWh`; `economizer_shoulder_season` heating `222.31` to
+  `219.53 kWh`, cooling `19.63` to `19.55 kWh`, and `opaque_conduction_kwh`
+  `-98.78` to `-80.14 kWh`; `month_boundary_billing_3600s` heating `652.02`
+  to `648.93 kWh` and `opaque_conduction_kwh` `-274.36` to `-235.12 kWh`;
+  `weather_wrap_900s` heating `284.99` to `283.69 kWh` and
+  `opaque_conduction_kwh` `-110.74` to `-102.37 kWh`;
+  `leap_year_february_900s` heating `192.38` to `191.76 kWh` and
+  `opaque_conduction_kwh` `-88.54` to `-71.84 kWh`; `der_pv_battery_900s`
+  now delivers `2.39 kWh` of cooling where the base delivered `0.00 kWh`
+  (moving cooling COP and seasonal EER from null to `2.5315` and `8.6380`,
+  and `opaque_conduction_kwh` from `-66.83` to `-41.66 kWh`);
+  `der_pv_battery_ev_900s` heating `8.01` to `7.94 kWh`, cooling `17.81` to
+  `18.59 kWh`, and `opaque_conduction_kwh` `-56.42` to `-23.82 kWh`; and
+  `fleet_mixed_offset` home 1 heating `70.75` to `69.18 kWh`
+  (`opaque_conduction_kwh` `-59.84` to `-54.37 kWh`) and home 2 heating
+  `50.24` to `45.99 kWh` (`opaque_conduction_kwh` `-11.63` to `-15.73 kWh`).
+  `fleet_same_offset_300s` (a building with neither a slab nor a
+  ground-coupled wall) and `resstock_2025_fleet` (three crawlspace homes
+  with no conditioned slab) stay bitwise identical. The `cz4a_ashp_hpwh`
+  pinned diagnostics snapshot
+  (`crates/hares-core/tests/fixtures/diagnostics_cz4a.csv`) is re-captured
+  against the combined SI `var` units and ground-model physics.
 
   `CHECKPOINT_VERSION` moves from `32` to `33` and the thermal snapshot
   schema from `3` to `4`: the snapshot now carries the pre-buoyancy input
