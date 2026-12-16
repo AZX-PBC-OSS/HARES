@@ -3525,8 +3525,11 @@ and pushed 42 to 50 percent more jacket heat into the zone.
 The zone jacket heat is now the signed post-step
 `tank.skin_loss_w() * skin_loss_fraction`, emitted as a `JacketLoss` thermal
 port contribution whenever its magnitude exceeds `1e-3 W`, so a tank cooler
-than its ambient draws heat from the zone. This matches `ResistanceWH`,
-`HeatPumpWH` and `IndirectTank`, and replaces the pre-step clamped
+than its ambient draws heat from the zone. This matches `ResistanceWH` and
+`IndirectTank`, and `HeatPumpWH` on its `dt <= 300 s` fast path; a partitioned
+`dt > 300 s` `HeatPumpWH` step publishes the pre-mixing
+`StratifiedTank::applied_skin_loss_w` summed over its substeps instead (see
+the coarse-step sub-stepping decision). It replaces the pre-step clamped
 `ua_w_per_k * (avg_temp_before - ambient).max(0)` estimate. The same scaled
 value reaches `tk::SKIN_LOSS_W` through the single writer
 `StratifiedTank::update_node_telemetry_with_skin_loss`, which `GasWH::step`
@@ -3946,3 +3949,72 @@ absolute sky-temperature error from `3.82 K` to `2.22 K` (bias `-3.79 K` to
 skies to `N = 0.1` to `0.5`. The EPW, TMY3, and PSM3 parsers are untouched,
 so their established sky-temperature behavior and golden manifests are
 unchanged.
+
+## Coarse-step HeatPumpWH sub-steps at 300 s with exact outer-step aggregation
+
+`HeatPumpWH::step` used to evaluate thermostat control once at the start of
+`dt` and hold the compressor, backup element, fan, and parasitics at that
+dispatch for the whole step. At `dt = 900 s` or `3600 s` that produced three
+coupled errors: an initially-off compressor could not start mid-step during a
+draw, an active backup element latched for the whole outer step (`4.5 kW`
+for up to `3600 s`, about `16.2 MJ` into a 50-gal tank, roughly `+20.6 K` at
+`COP = 1.0`), and a draw larger than one tank volume clipped against
+`StratifiedTank::step_tempered`'s single-step tank-volume clamp.
+
+`HeatPumpWH::step` now partitions `dt` into exact integer-nanosecond
+substeps of at most `MAX_HPWH_SUBSTEP_NS = 300 * 10^9 ns` whenever
+`dt.as_nanos() > MAX_HPWH_SUBSTEP_NS`, and leaves the existing single-step
+arithmetic and ordering untouched on the `dt <= 300 s` fast path so every
+`dt <= 300 s` run stays bitwise identical. The partition is
+`n = ceil(total_ns / MAX)`, `base = total_ns / n`, `rem = total_ns % n`,
+`sub_ns = base + (k < rem)`, so the substeps sum to the outer `dt` exactly
+(`900 s` gives `3 x 300 s`, `3600 s` gives `12 x 300 s`) with no rounding
+drift. The substep count is checked into `usize` and fails closed with
+`HaresError::Equipment` when unrepresentable. The ceiling is driven by the
+`dt: Duration` argument, never by `env.time_res`.
+
+Control is re-evaluated on every substep (`update_control_with_inlet` at the
+current condenser temperature, deadbands, `MutuallyExclusive`/`Simultaneous`,
+`hp_only_mode`, `ModeOverride`, and the min-on/off timers), while the
+once-per-step invariants resolve before the loop: the evaporator inlet (one
+wet-bulb solve per outer step), the three `ScheduleSource` reads (so each
+cursor advances once), the draw and mixing-valve invariants, the
+grid/ZIP/voltage multipliers, and the psychrometric fractions. The COP and
+capacity curves run per substep, and a non-finite COP fails closed through
+`HaresError::InvariantViolation { check_name: "hpwh_cop_finite" }`.
+
+The outer step publishes exact Joule-over-`dt` averages: every power, heat,
+and gain channel accumulates `value_k * dt_sub_s` and divides once by the
+outer `dt_s`, so a reported electric power is the energy-weighted mean of the
+substeps rather than the final substep's value. The jacket loss is the
+pre-mixing `StratifiedTank::applied_skin_loss_w` summed over substeps and
+written to `ThermalCategory::JacketLoss` when its magnitude exceeds `1e-3 W`,
+and to the node telemetry on every partitioned step. The effective `tk::COP` is
+`sum_delivered_hp_j / sum_comp_elec_j` clamped to `[0, 8]`, and the unclamped
+`zone_heat_extraction_w = delivered_hp - compressor` is preserved. `step` and
+`load_state` share one `aggregate_operating_mode` helper so both
+`tk::OPERATING_MODE` and `core_output.state.operating_mode` restore the same
+mode from the final-substep flags widened by any aggregated component draw,
+keeping earlier activity visible when the final substep is off. Ports,
+telemetry, the draw tracker, the `ctrl_load_fraction = 1.0` reset, and the
+demand-response duration decrement commit once after the loop. The checkpoint versions are unchanged
+(`CHECKPOINT_VERSION = 32`, `HPWH_CHECKPOINT_VERSION = 6`,
+`STRATIFIED_TANK_CHECKPOINT_VERSION = 1`), and steady-state stepping
+allocates nothing (stack-only substep accumulators and reused scratch
+buffers).
+
+Measured direction: the 300 s ceiling bounds a backup substep to
+`4.5 kW * 300 s = 1.35 MJ` (about `+1.72 K` on 50 gal) and lets the
+compressor start mid-draw. Every `dt <= 300 s` run is bitwise identical: the
+60 s `resstock_2025_fleet` and 300 s `fleet_same_offset_300s` golden
+manifests and all 13 60 s OCHRE parity fixtures are unchanged. The three
+900 s `cz4a_ashp_hpwh` manifests move because their 900 s HPWH steps now
+sub-step, and because the heat pump's evaporator cools its zone the movement
+reaches the coupled HVAC and envelope ledgers as well. On `full_year_900s_dst`
+the heat pump water heating rises `1038.991` to `1057.977 kWh` (its peak draw
+rising `0.6607` to `4.501 kW`), the space heating falls `4989.148` to
+`4983.868 kWh`, the space cooling falls `381.774` to `377.090 kWh`, and
+`unmet_load_hours` falls `191.0` to `168.0`; the two short windows move their
+water heating by less than `0.8 kWh` and their space heating by less than
+`1.4 kWh`. The exact per-manifest columns and metric deltas are recorded in
+`docs/python.md` under "Numeric changes".

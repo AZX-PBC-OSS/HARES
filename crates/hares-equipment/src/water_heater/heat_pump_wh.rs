@@ -7588,6 +7588,72 @@ mod tests {
             );
         }
 
+        #[test]
+        fn coarse_step_duration_averages_curve_telemetry_while_idle() {
+            let e = env(21.0);
+            let mut typed = base_typed_config();
+            typed.initial_tank_temp_c = Some(60.0);
+            typed.draw_flow_rate_kg_s = Some(40.0 / 3600.0);
+            let mut coarse = hpwh(typed.clone(), &e);
+            let mut fine = hpwh(typed, &e);
+            for eq in [&mut coarse, &mut fine] {
+                eq.apply_control(&ControlSignal::DutyCycle {
+                    on_fraction: 0.0,
+                    period_s: None,
+                    component: None,
+                })
+                .unwrap();
+            }
+
+            let mut p = ports();
+            coarse.step(&e, Duration::from_secs(3600), &mut p).unwrap();
+            let mut cop_weighted_s = 0.0;
+            let mut cap_mult_weighted_s = 0.0;
+            let mut first_cop = None;
+            let mut last_cop = 0.0;
+            let mut first_cap_mult = None;
+            let mut last_cap_mult = 0.0;
+            for _ in 0..12 {
+                let mut p = ports();
+                fine.step(&e, Duration::from_secs(300), &mut p).unwrap();
+                let cop = fine.telemetry().get(tk::COP).unwrap();
+                let cap_mult = fine.telemetry().get(tk::CAP_MULT).unwrap();
+                cop_weighted_s += cop * 300.0;
+                cap_mult_weighted_s += cap_mult * 300.0;
+                first_cop.get_or_insert(cop);
+                last_cop = cop;
+                first_cap_mult.get_or_insert(cap_mult);
+                last_cap_mult = cap_mult;
+                assert_eq!(fine.telemetry().get(tk::COMPRESSOR_POWER_W), Some(0.0));
+            }
+
+            assert_ne!(
+                first_cop.unwrap().to_bits(),
+                last_cop.to_bits(),
+                "the idle draw must move the curve operating point so the average is not vacuous"
+            );
+            assert_ne!(
+                first_cap_mult.unwrap().to_bits(),
+                last_cap_mult.to_bits(),
+                "the idle draw must move the capacity curve too"
+            );
+            assert_eq!(
+                coarse.telemetry().get(tk::COMPRESSOR_POWER_W),
+                Some(0.0),
+                "the coarse fixture must remain idle"
+            );
+            assert!(
+                (coarse.telemetry().get(tk::COP).unwrap() - cop_weighted_s / 3600.0).abs() <= 1e-12,
+                "idle COP must be averaged over substep durations"
+            );
+            assert!(
+                (coarse.telemetry().get(tk::CAP_MULT).unwrap() - cap_mult_weighted_s / 3600.0)
+                    .abs()
+                    <= 1e-12,
+                "idle capacity multiplier must be averaged over substep durations"
+            );
+        }
+
         /// The hoisted bus/ZIP/SHR/wall invariants are applied on every
         /// substep: a partial-availability, voltage-sagged step with a wall
         /// share must still match the equivalent fine steps exactly, and the
