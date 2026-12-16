@@ -1197,18 +1197,18 @@ Maturin builds against the Python in the active virtualenv. Verify with
   ground-coupled winter heating draw falls and the summer cooling draw rises
   toward the physical value.
 
-  Nine of the eleven default manifests re-capture against `55c902333`:
+  Nine of the eleven default manifests re-capture against `6e225b246`:
   `consumer_shape_900s`, `der_pv_battery_900s`,
   `der_pv_battery_ev_900s`, `economizer_shoulder_season`,
   `fleet_mixed_offset`, `full_year_hourly`, `leap_year_february_900s`,
   `month_boundary_billing_3600s`, and `weather_wrap_900s`; the DST
   `full_year_900s_dst` re-captures under `-F dst`. Measured base-to-head
-  envelope-load movements (`55c902333` to head): `full_year_hourly` heating
+  envelope-load movements (`6e225b246` to head): `full_year_hourly` heating
   `8001.56` to `7955.35 kWh`, cooling `549.62` to `566.28 kWh`, and
   `opaque_conduction_kwh` `-4222.79` to `-3113.38 kWh`;
-  `consumer_shape_900s` heating `1470.77` to `1431.60 kWh`, cooling
-  `4469.10` to `4506.13 kWh`, and `opaque_conduction_kwh` `-3474.01` to
-  `-3565.96 kWh`; `full_year_900s_dst` heating `10034.29` to `9984.69 kWh`,
+  `consumer_shape_900s` heating `1469.38` to `1430.25 kWh`, cooling
+  `4469.31` to `4506.39 kWh`, and `opaque_conduction_kwh` `-3475.15` to
+  `-3567.05 kWh`; `full_year_900s_dst` heating `10034.29` to `9984.69 kWh`,
   cooling `363.45` to `384.70 kWh`, and `opaque_conduction_kwh` `-4575.64`
   to `-3525.55 kWh`; `economizer_shoulder_season` heating `222.31` to
   `219.53 kWh`, cooling `19.63` to `19.55 kWh`, and `opaque_conduction_kwh`
@@ -1223,9 +1223,9 @@ Maturin builds against the Python in the active virtualenv. Verify with
   and `opaque_conduction_kwh` from `-66.83` to `-41.66 kWh`);
   `der_pv_battery_ev_900s` heating `8.01` to `7.94 kWh`, cooling `17.81` to
   `18.59 kWh`, and `opaque_conduction_kwh` `-56.42` to `-23.82 kWh`; and
-  `fleet_mixed_offset` home 1 heating `70.75` to `69.18 kWh`
-  (`opaque_conduction_kwh` `-59.84` to `-54.37 kWh`) and home 2 heating
-  `50.24` to `45.99 kWh` (`opaque_conduction_kwh` `-11.63` to `-15.73 kWh`).
+  `fleet_mixed_offset` home 1 heating `69.64` to `68.08 kWh`
+  (`opaque_conduction_kwh` `-60.49` to `-54.99 kWh`) and home 2 heating
+  `50.19` to `45.95 kWh` (`opaque_conduction_kwh` `-11.66` to `-15.77 kWh`).
   `fleet_same_offset_300s` (a building with neither a slab nor a
   ground-coupled wall) and `resstock_2025_fleet` (three crawlspace homes
   with no conditioned slab) stay bitwise identical. The `cz4a_ashp_hpwh`
