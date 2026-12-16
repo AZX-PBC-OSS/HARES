@@ -13,6 +13,22 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Fixed: HPXML conditioned attic and conditioned garage locations now resolve
+  as conditioned space everywhere. `attic - conditioned` and
+  `garage - conditioned` classify as the conditioned zone instead of a
+  separate attic or garage zone, a conditioned attic with no `<Vented>`
+  merges into the conditioned space instead of building an unconditioned
+  attic zone, and a conditioned attic no longer poisons a sibling unvented
+  attic's `<Vented>false</Vented>` flag. A heat pump water heater in a
+  conditioned attic or garage now takes the convective zone gain (no interior
+  partition wall), a conditioned attic or garage surface counts as
+  conditioned space for the infiltration geometry, and a
+  `garage - conditioned` appliance location resolves to conditioned space
+  (matching the HPXML schema, which does not allow `attic - conditioned` for
+  appliances). `CHECKPOINT_VERSION` remains `33`, no golden manifest moves,
+  and the OCHRE parity corpus is bitwise unchanged. See
+  [docs/alignment/DIVERGENCES.md](docs/alignment/DIVERGENCES.md) D-050.
+
 - Changed: HRV/ERV economizer bypass is now strictly opt-in. An HPXML
   `VentilationFan` that declares no bypass fields, and any `VentilationConfig`
   that omits them, runs with the recovery core in circuit. The old `18..24 °C`

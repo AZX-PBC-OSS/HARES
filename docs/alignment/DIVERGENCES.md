@@ -2644,3 +2644,67 @@ the references' differing scopes.
   `crates/hares-core/tests/whole_step_allocation.rs`
   (zero hot-loop allocation), and `frame_golden compare-all` (default and
   `-F dst`).
+
+## D-050: A conditioned attic or garage is the conditioned space, and a conditioned attic declaration merges instead of building an attic zone
+
+- **Quantity:** how HPXML conditioned attic and conditioned garage locations
+  classify, how an `<AtticType><Attic>` declaration's `<Conditioned>` flag is
+  read and merged, and how those locations feed the heat pump water heater
+  wall share, the infiltration geometry and the appliance sites.
+- **Reference behavior:** OpenStudio-HPXML v1.12.0 merges every conditioned
+  location (`living space`, `attic - conditioned`, `garage - conditioned`,
+  `basement - conditioned`, `crawlspace - conditioned`) into the one
+  conditioned space (`conditioned_locations`, hpxml.rb:12311-12316;
+  `create_or_get_space`, geometry.rb:1704-1716), and reads an attic's vented
+  state `<Vented>` first (hpxml.rb:3515-3522), so an attic with
+  `<Conditioned>true</Conditioned>` and no `<Vented>` is conditioned space
+  and builds no attic zone. OCHRE keeps a finished basement a separate,
+  unheated Foundation zone (hpxml.py:673-684).
+- **HARES behavior (since this change):** `parse_zone_label` checks the
+  conditioned spellings (excluding `unconditioned`, `non-conditioned` and
+  `not conditioned`) before the attic, garage, foundation, basement and crawl
+  tests, so a conditioned attic or garage location is `ZoneType::Conditioned`.
+  `build_zone_map` reads both `<Vented>` and `<Conditioned>` unconditionally
+  (a malformed boolean fails the parse) and, following `<Vented>` first,
+  skips the attic zone when `<Vented>` is absent and `<Conditioned>` is true;
+  a conditioned attic therefore neither builds a phantom unconditioned attic
+  zone nor poisons a sibling attic's `Vented` flag. `is_living_space_label`
+  is the exact allowlist `living space`, `conditioned space`, `conditioned`,
+  so the heat pump water heater's interior-wall share stays `0.5` only in the
+  living zone and `0.0` in a conditioned attic, garage, basement or
+  crawlspace. `infiltration_geometry::canonical` reads `attic - conditioned`
+  and `garage - conditioned` as the conditioned space, and `appliance_site`
+  accepts `garage - conditioned` (the HPXML v4.0/v4.2 XSD permits it for
+  laundry and refrigerator locations) while keeping `attic - conditioned`
+  rejected.
+- **Justification:** class (a) against OCHRE with a class (b) component. HARES
+  follows OpenStudio-HPXML's conditioned-location merge and `<Vented>`-first
+  precedence; the previous `<Vented>`-only read and substring living-space
+  test were HARES defects that misclassified conditioned labels and let one
+  attic declaration overwrite another's vented state through the zone map's
+  first-insertion rule.
+- **Measured impact:** no golden manifest moves. No committed non-vendor
+  HPXML document carries an `attic - conditioned` or `garage - conditioned`
+  location, and none declares a `<Conditioned>` flag under `<AtticType>`, so
+  the parsed zones and physics outputs of the `frame_golden` manifests and the
+  OCHRE parity corpus are unchanged. On the vendored
+  `base-atticroof-conditioned.xml` the conditioned `Attic1` no longer merges
+  its default `vented = true` into the unvented `Attic2`.
+- **Pinning tests:** `crates/hares-input/src/hpxml/building.rs`
+  (`conditioned_zone_labels_resolve_to_the_conditioned_zone`,
+  `only_the_living_space_takes_the_hpwh_wall_share`,
+  `conditioned_attic_without_a_vented_flag_builds_no_attic_zone`,
+  `a_conditioned_attic_does_not_poison_an_unvented_sibling`,
+  `a_present_vented_flag_wins_over_a_conditioned_flag`,
+  `malformed_attic_vented_or_conditioned_fails_closed`),
+  `crates/hares-input/src/hpxml/infiltration_geometry.rs`
+  (`conditioned_locations_canonicalize_to_the_conditioned_space`),
+  `crates/hares-input/src/hpxml/resolve_loads.rs`
+  (`appliance_sites_follow_openstudio_hpxml_locations`), and
+  `crates/hares-input/tests/hpxml_parsing_tests.rs`
+  (`conditioned_attic_declaration_does_not_poison_an_unvented_sibling`,
+  `conditioned_attic_and_garage_floors_are_thermal_boundaries`,
+  `infiltration_height_treats_a_conditioned_garage_as_conditioned_space`,
+  `conditioned_attic_does_not_add_a_second_attic_height`,
+  `conditioned_surface_labels_preserve_compartmentalization`,
+  `parse_hpwh_wall_heat_fraction_is_explicit_per_location`).

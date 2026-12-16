@@ -1672,7 +1672,8 @@ fn appliance_site(
         "conditioned space"
         | "living space"
         | "basement - conditioned"
-        | "crawlspace - conditioned" => return Ok(ApplianceSite::ConditionedSpace),
+        | "crawlspace - conditioned"
+        | "garage - conditioned" => return Ok(ApplianceSite::ConditionedSpace),
         "outside"
         | "other housing unit"
         | "other heated space"
@@ -1974,6 +1975,7 @@ mod tests {
             "living space",
             "basement - conditioned",
             "crawlspace - conditioned",
+            "garage - conditioned",
         ] {
             assert_eq!(site(location).unwrap(), ApplianceSite::ConditionedSpace);
         }
@@ -1990,6 +1992,13 @@ mod tests {
         assert!(
             site("basement - unconditioned").is_err(),
             "a location whose zone the building does not model is an error"
+        );
+        assert!(
+            matches!(
+                site("attic - conditioned"),
+                Err(HpxmlError::InvalidField { .. })
+            ),
+            "the XSD does not permit a conditioned attic as an appliance location"
         );
         assert!(site("kitchen").is_err(), "not an HPXML appliance location");
     }

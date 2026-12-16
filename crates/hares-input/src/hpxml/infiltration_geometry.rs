@@ -15,13 +15,12 @@ use super::zone_geometry::{average_ceiling_height_m, surfaces};
 
 const CONDITIONED_SPACE: &str = "conditioned space";
 
-/// `location` with the HPXML 3 name of the conditioned space, "living
-/// space", read as its current one.
+/// Canonical name for the HPXML 3 "living space" label and the conditioned
+/// attic and garage locations that merge into the conditioned space.
 fn canonical(location: &str) -> &str {
-    if location == "living space" {
-        CONDITIONED_SPACE
-    } else {
-        location
+    match location {
+        "living space" | "attic - conditioned" | "garage - conditioned" => CONDITIONED_SPACE,
+        other => other,
     }
 }
 
@@ -465,4 +464,32 @@ pub fn infiltration_height_estimate_m(building: &Building) -> Result<f64, HpxmlE
     height_m += foundation_height_m;
 
     Ok(height_m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CONDITIONED_SPACE, canonical};
+
+    /// The living space and conditioned attic or garage labels share one
+    /// canonical name, so the infiltration boundary and height helpers treat
+    /// them as conditioned space.
+    #[test]
+    fn conditioned_locations_canonicalize_to_the_conditioned_space() {
+        for location in [
+            "living space",
+            "attic - conditioned",
+            "garage - conditioned",
+        ] {
+            assert_eq!(canonical(location), CONDITIONED_SPACE, "{location}");
+        }
+        for location in [
+            "attic - unvented",
+            "attic - vented",
+            "garage",
+            "basement - unconditioned",
+            "outside",
+        ] {
+            assert_eq!(canonical(location), location, "{location}");
+        }
+    }
 }

@@ -92,7 +92,7 @@ fn zone_id_for_location(building: &Building, location_text: &str) -> Option<u16>
 /// "Interior Wall"); every other zone has no such wall and OS-HPXML adds all
 /// HPWH gains convectively to the zone air (waterheater.rb,
 /// apply_hpwh_zone_heat_gain_program, frac_radiant 0), so the share there is
-/// 0.0, including a conditioned basement or crawlspace.
+/// 0.0, including a conditioned attic, garage, basement or crawlspace.
 fn hpwh_wall_heat_fraction(location: &str) -> f64 {
     if super::building::is_living_space_label(location) {
         0.5

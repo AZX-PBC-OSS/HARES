@@ -24,7 +24,7 @@ use hares_input::hpxml::ZoneType;
 use hares_input::hpxml::building::parse_building;
 use hares_input::hpxml::equipment::resolve_equipment;
 use hares_input::hpxml::infiltration_geometry::{
-    exterior_leakage_fraction, foundation_top_m, walls_top_m,
+    exterior_leakage_fraction, foundation_top_m, infiltration_height_estimate_m, walls_top_m,
 };
 use hares_input::hpxml::parse_hpxml;
 use hares_input::hpxml::validation::{
@@ -3004,10 +3004,18 @@ fn unlocated_water_heater_rejects_an_unknown_iecc_zone() {
 /// The HPWH wall share is OCHRE's partition-wall split, which exists only
 /// in the living zone; OS-HPXML puts every HPWH gain convectively into the
 /// zone air. Parsing makes the value explicit per location: 0.5 for the
-/// living zone, 0.0 for a conditioned basement or any other zone.
+/// living space and its synonyms (conditioned space, conditioned), 0.0 for a
+/// conditioned attic, garage, basement or any other zone.
 #[test]
 fn parse_hpwh_wall_heat_fraction_is_explicit_per_location() {
-    for (location, expected) in [("living space", 0.5), ("basement - conditioned", 0.0)] {
+    for (location, expected) in [
+        ("living space", 0.5),
+        ("conditioned space", 0.5),
+        ("conditioned", 0.5),
+        ("basement - conditioned", 0.0),
+        ("attic - conditioned", 0.0),
+        ("garage - conditioned", 0.0),
+    ] {
         let spec = wh_spec_from_vendored_sample("base-dhw-tank-heat-pump.xml", |xml| {
             xml.replacen(
                 "<WaterHeaterType>heat pump water heater</WaterHeaterType>\n            <Location>living space</Location>",
@@ -3911,6 +3919,151 @@ fn infiltration_heights_without_their_inputs_error() {
     foundation_top_m(&no_depth).expect_err("no wall depth must fail");
 }
 
+/// The vendored conditioned-attic sample declares Attic1 as conditioned and
+/// Attic2 as unvented. Attic1 merges into the conditioned space and must not
+/// poison Attic2's `Vented` flag through the zone map's first-insertion rule.
+#[test]
+fn conditioned_attic_declaration_does_not_poison_an_unvented_sibling() {
+    let building = parse_vendored_sample("base-atticroof-conditioned.xml");
+    let attic = building
+        .zones
+        .iter()
+        .find(|zone| zone.zone_type == ZoneType::Attic)
+        .expect("Attic2 builds the one Attic zone");
+    assert!(
+        !attic.vented,
+        "Attic2's <Vented>false</Vented> must survive Attic1's conditioned declaration"
+    );
+}
+
+/// A conditioned attic or garage is part of the conditioned space for the
+/// infiltration geometry: a floor bounding it to the outside is a thermal
+/// boundary floor, so an ambient-foundation unit with no
+/// `UnitHeightAboveGrade` takes OS-HPXML's 2 ft default. The same floor
+/// labelled an unconditioned attic is no thermal boundary and takes none.
+#[test]
+fn conditioned_attic_and_garage_floors_are_thermal_boundaries() {
+    let two_ft = hares_physics::units::length_ft_to_m(2.0);
+    for (label, expected_m) in [
+        ("attic - conditioned", two_ft),
+        ("garage - conditioned", two_ft),
+        ("attic - unvented", 0.0),
+    ] {
+        let building = parse_edited_sample("base-foundation-ambient.xml", |xml| {
+            xml.replacen(
+                "<InteriorAdjacentTo>living space</InteriorAdjacentTo>\n            \
+                 <FloorOrCeiling>floor</FloorOrCeiling>",
+                &format!(
+                    "<InteriorAdjacentTo>{label}</InteriorAdjacentTo>\n            \
+                     <FloorOrCeiling>floor</FloorOrCeiling>"
+                ),
+                1,
+            )
+        });
+        let top = foundation_top_m(&building).expect("foundation top");
+        assert!(
+            (top - expected_m).abs() < 1e-9,
+            "{label}: foundation top {top} m, expected {expected_m} m"
+        );
+    }
+}
+
+/// An infiltration-height document whose one foundation wall sits at the
+/// given HPXML location.
+fn infiltration_height_document(foundation_wall_location: &str) -> String {
+    format!(
+        r#"<HPXML xmlns="http://hpxmlonline.com/2019/10" schemaVersion="4.0">
+  <Building>
+    <BuildingDetails>
+      <BuildingSummary>
+        <Site><SiteType>suburban</SiteType></Site>
+        <BuildingConstruction>
+          <ConditionedFloorArea units="m2">200</ConditionedFloorArea>
+          <ConditionedBuildingVolume units="m3">500</ConditionedBuildingVolume>
+          <NumberofConditionedFloorsAboveGrade>1</NumberofConditionedFloorsAboveGrade>
+        </BuildingConstruction>
+      </BuildingSummary>
+      <Enclosure>
+        <Walls>
+          <Wall>
+            <SystemIdentifier id='Wall1'/>
+            <InteriorAdjacentTo>conditioned space</InteriorAdjacentTo>
+            <ExteriorAdjacentTo>outside</ExteriorAdjacentTo>
+            <Area units="m2">100</Area>
+          </Wall>
+        </Walls>
+        <FoundationWalls>
+          <FoundationWall>
+            <SystemIdentifier id='FoundationWall1'/>
+            <InteriorAdjacentTo>{foundation_wall_location}</InteriorAdjacentTo>
+            <ExteriorAdjacentTo>ground</ExteriorAdjacentTo>
+            <Area units="m2">20</Area>
+            <Height units="m">3</Height>
+            <DepthBelowGrade units="m">1</DepthBelowGrade>
+          </FoundationWall>
+        </FoundationWalls>
+      </Enclosure>
+    </BuildingDetails>
+  </Building>
+</HPXML>"#
+    )
+}
+
+/// The infiltration height treats a foundation wall in a conditioned garage
+/// as one in the conditioned space, and one in an unconditioned garage as
+/// outside the infiltration volume.
+#[test]
+fn infiltration_height_treats_a_conditioned_garage_as_conditioned_space() {
+    let height = |location: &str| {
+        let building = hares_input::hpxml::parse_hpxml_str(&infiltration_height_document(location))
+            .unwrap_or_else(|e| panic!("{location}: {e:?}"));
+        infiltration_height_estimate_m(&building).expect("infiltration height")
+    };
+    let conditioned = height("conditioned space");
+    assert!(
+        (height("garage - conditioned") - conditioned).abs() < 1e-12,
+        "a conditioned garage foundation wall must count as conditioned space"
+    );
+    assert!(
+        height("garage - unconditioned") < conditioned,
+        "an unconditioned garage foundation wall is not in the infiltration volume"
+    );
+}
+
+/// A conditioned attic's roof and declaration merge into the conditioned
+/// space. They add no second, unconditioned-attic height term: this sample
+/// has two storeys at its volume-derived 6.625 ft ceiling height, a 6 in
+/// storey rim joist, and a conditioned basement 1 ft above grade with a
+/// 9 in rim joist and sill.
+#[test]
+fn conditioned_attic_does_not_add_a_second_attic_height() {
+    let sample = "base-atticroof-conditioned.xml";
+    let roof = "<InteriorAdjacentTo>living space</InteriorAdjacentTo>";
+    let with_label = |label: &str| {
+        parse_edited_sample(sample, |xml| {
+            xml.replacen(
+                roof,
+                &format!("<InteriorAdjacentTo>{label}</InteriorAdjacentTo>"),
+                1,
+            )
+        })
+    };
+    let conditioned = with_label("attic - conditioned");
+    let canonical = with_label("conditioned space");
+    let height = infiltration_height_estimate_m(&conditioned).expect("infiltration height");
+    let expected = conditioned.ceiling_height_m * 2.0
+        + hares_physics::units::length_ft_to_m(0.5 + 1.0 + 9.0 / 12.0);
+    assert!(
+        (height - expected).abs() < 1e-12,
+        "conditioned attic height {height} m, expected {expected} m without an attic term"
+    );
+    assert_eq!(
+        height,
+        infiltration_height_estimate_m(&canonical).expect("canonical infiltration height"),
+        "the conditioned attic label must match the canonical conditioned-space label"
+    );
+}
+
 /// The exterior share of a unit-total leakage measurement: a given `Aext`;
 /// for an attached unit without one, OS-HPXML's compartmentalization split
 /// (test_defaults.rb `test_infiltration_compartmentalization_test_adjustment`
@@ -3943,6 +4096,50 @@ fn exterior_leakage_share_follows_os_hpxml() {
         assert!(
             (share - expected).abs() < 1e-12,
             "exterior leakage share {share}, expected {expected}"
+        );
+    }
+}
+
+/// Conditioned attic and garage surface labels take part in the
+/// compartmentalization boundary exactly as the canonical conditioned-space
+/// label does, rather than falling outside the infiltration volume.
+#[test]
+fn conditioned_surface_labels_preserve_compartmentalization() {
+    let sample = "base-bldgtype-attached-infil-compartmentalization-test.xml";
+    let share = |from: &str, to: &str, conditioned_attic: bool| {
+        let building = parse_edited_sample(sample, |xml| {
+            let xml = xml.replace(
+                &format!("<InteriorAdjacentTo>{from}</InteriorAdjacentTo>"),
+                &format!("<InteriorAdjacentTo>{to}</InteriorAdjacentTo>"),
+            );
+            let xml = xml.replace(
+                &format!("<ExteriorAdjacentTo>{from}</ExteriorAdjacentTo>"),
+                &format!("<ExteriorAdjacentTo>{to}</ExteriorAdjacentTo>"),
+            );
+            if conditioned_attic {
+                xml.replace(
+                    &format!("<DuctLocation>{from}</DuctLocation>"),
+                    &format!("<DuctLocation>{to}</DuctLocation>"),
+                )
+                .replacen(
+                    "<Vented>false</Vented>",
+                    "<Conditioned>true</Conditioned>",
+                    1,
+                )
+            } else {
+                xml
+            }
+        });
+        exterior_leakage_fraction(&building).expect("exterior leakage share")
+    };
+    for (from, to, conditioned_attic) in [
+        ("attic - unvented", "attic - conditioned", true),
+        ("living space", "garage - conditioned", false),
+    ] {
+        assert_eq!(
+            share(from, to, conditioned_attic),
+            share(from, "conditioned space", conditioned_attic),
+            "{to} must match the canonical conditioned-space boundary"
         );
     }
 }

@@ -4147,24 +4147,33 @@ fn build_zone_map(
                 {
                     continue;
                 }
+
+                // Parse both flags unconditionally so malformed boolean
+                // text in either fails the parse, whatever the precedence.
+                let attic_id = element_id(node).unwrap_or_else(|| "unknown".to_string());
+                let vented_explicit = attic_type_child
+                    .and_then(|child| child.child(&VENTED))
+                    .map(|v| xs_boolean(v, "Attic/AtticType/Attic/Vented", "Attic", &attic_id))
+                    .transpose()?;
+                let conditioned_explicit = attic_type_child
+                    .and_then(|child| child.child(&CONDITIONED))
+                    .map(|c| xs_boolean(c, "Attic/AtticType/Attic/Conditioned", "Attic", &attic_id))
+                    .transpose()?;
+
+                // OS-HPXML's Vented-first precedence (hpxml.rb:3515-3522):
+                // a conditioned attic with no <Vented> merges into the
+                // conditioned space and builds no zone, while a present
+                // <Vented> keeps its own attic zone either way.
+                if vented_explicit.is_none() && conditioned_explicit == Some(true) {
+                    continue;
+                }
+
                 record_declared_id(&mut declared_ids, "attic", node);
 
                 let floor_area_m2 =
                     parse_value_with_units(node.child(&FLOOR_AREA), ValueKind::Area)?;
 
-                // Parse vented status from <AtticType><Attic><Vented>
-                let vented = attic_type_child
-                    .and_then(|child| child.child(&VENTED))
-                    .map(|v| {
-                        xs_boolean(
-                            v,
-                            "Attic/AtticType/Attic/Vented",
-                            "Attic",
-                            &element_id(node).unwrap_or_else(|| "unknown".to_string()),
-                        )
-                    })
-                    .transpose()?
-                    .unwrap_or(true); // default vented for attics
+                let vented = vented_explicit.unwrap_or(true); // default vented for attics
 
                 let (ventilation_ach, ventilation_sla) = parse_ventilation_rate(node)?;
 
@@ -5846,25 +5855,26 @@ fn parse_zone_ref(node: Option<&XmlNode>) -> Option<ZoneType> {
 
 pub(crate) fn parse_zone_label(text: &str) -> ZoneType {
     let norm = normalize_ascii(text);
-    // A conditioned foundation is conditioned space, not a separate zone:
-    // OS-HPXML merges every conditioned location ("basement - conditioned",
-    // "crawlspace - conditioned") into the one conditioned space
-    // (geometry.rb `create_or_get_space`, 1704-1716; hpxml.rb
-    // `conditioned_locations`, 12311-12316). "unconditioned" contains
-    // "conditioned" as a substring, so the negation is checked first.
-    let is_conditioned = norm.contains("condition") && !norm.contains("unconditioned");
-    if norm.contains("attic") {
+    // A conditioned location is the conditioned space, not a separate zone:
+    // OS-HPXML merges every conditioned location ("living space",
+    // "attic - conditioned", "garage - conditioned", "basement -
+    // conditioned", "crawlspace - conditioned") into the one conditioned
+    // space (geometry.rb `create_or_get_space`, 1704-1716; hpxml.rb
+    // `conditioned_locations`, 12311-12316). "conditioned" is a substring of
+    // the negated spellings ("unconditioned", "non-conditioned", "not
+    // conditioned"), so those are excluded first and keep their own zone.
+    let is_conditioned = norm.contains("condition")
+        && !norm.contains("unconditioned")
+        && !norm.contains("non-conditioned")
+        && !norm.contains("not conditioned");
+    if is_conditioned || norm == "living space" {
+        ZoneType::Conditioned
+    } else if norm.contains("attic") {
         ZoneType::Attic
     } else if norm.contains("garage") {
         ZoneType::Garage
     } else if norm.contains("foundation") || norm.contains("basement") || norm.contains("crawl") {
-        if is_conditioned {
-            ZoneType::Conditioned
-        } else {
-            ZoneType::Foundation
-        }
-    } else if is_conditioned || norm == "living space" {
-        ZoneType::Conditioned
+        ZoneType::Foundation
     } else if norm == "ground" {
         ZoneType::Ground
     } else if norm.contains("out") || norm.contains("ambient") {
@@ -5879,19 +5889,16 @@ pub(crate) fn parse_zone_label(text: &str) -> ZoneType {
 }
 
 /// Whether an HPXML location label names the living space itself rather
-/// than a conditioned foundation merged into it. OCHRE builds the
+/// than another conditioned location merged into it. OCHRE builds the
 /// "Interior Wall" surface only in the living zone (hpxml.py
 /// `add_interior_boundaries`), so the splits that assume that surface
-/// (the HPWH wall interaction) key on the living space, not on any
-/// conditioned label.
+/// (the HPWH wall interaction) key on the living space, not on a
+/// conditioned attic, garage, basement, or crawlspace.
 pub(crate) fn is_living_space_label(text: &str) -> bool {
-    let norm = normalize_ascii(text);
-    norm == "living space"
-        || (norm.contains("condition")
-            && !norm.contains("unconditioned")
-            && !norm.contains("basement")
-            && !norm.contains("crawl")
-            && !norm.contains("foundation"))
+    matches!(
+        normalize_ascii(text).as_str(),
+        "living space" | "conditioned space" | "conditioned"
+    )
 }
 
 /// Rewrite `ZoneType::Adjacent` to match the non-Adjacent zone in the pair.
@@ -6237,8 +6244,8 @@ fn declared_foundation_zone_ids(details: &XmlNode) -> Vec<String> {
 mod tests {
     use super::{
         BoundaryType, Building, DstWindow, DuctLocation, DuctType, HpxmlError, WindowHeight,
-        ZoneType, assembly_framing_factor, check_foundation_zone_invariant, parse_building,
-        parse_xml_document, read_site_str,
+        ZoneType, assembly_framing_factor, check_foundation_zone_invariant, is_living_space_label,
+        parse_building, parse_xml_document, parse_zone_label, read_site_str,
     };
     use crate::hpxml::elements::TEXT;
     use crate::hpxml::xml_helpers::assert_reads_xs_boolean;
@@ -7122,6 +7129,197 @@ mod tests {
             attic.vented,
             "attic created by boundary reference (no <Attics> group) must default to vented: true"
         );
+    }
+
+    /// A slab-on-grade foundation declaration for `zones_only_groups_xml`:
+    /// it names no zone, so the document has no missing-foundations default
+    /// warning to confuse the zone assertions.
+    const SLAB_ON_GRADE_FOUNDATION: &str = "<Foundations><Foundation><SystemIdentifier id='Foundation1'/>\
+         <FoundationType><SlabOnGrade/></FoundationType>\
+         <FloorArea units='m2'>20</FloorArea></Foundation></Foundations>";
+
+    /// The conditioned labels route to the conditioned zone and their
+    /// negated spellings keep their own zone. "conditioned" is a substring
+    /// of "unconditioned", "non-conditioned" and "not conditioned", so
+    /// those guards run before the attic and garage tests (OpenStudio-HPXML
+    /// `conditioned_locations`, hpxml.rb:12311-12316).
+    #[test]
+    fn conditioned_zone_labels_resolve_to_the_conditioned_zone() {
+        for label in [
+            "attic - conditioned",
+            "garage - conditioned",
+            "basement - conditioned",
+            "crawlspace - conditioned",
+            "conditioned space",
+            "living space",
+        ] {
+            assert_eq!(parse_zone_label(label), ZoneType::Conditioned, "{label}");
+        }
+        for label in [
+            "attic",
+            "attic - vented",
+            "attic - unvented",
+            "attic - unconditioned",
+            "attic - non-conditioned",
+            "attic - not conditioned",
+        ] {
+            assert_eq!(parse_zone_label(label), ZoneType::Attic, "{label}");
+        }
+        for label in [
+            "garage",
+            "garage - unconditioned",
+            "garage - non-conditioned",
+            "garage - not conditioned",
+        ] {
+            assert_eq!(parse_zone_label(label), ZoneType::Garage, "{label}");
+        }
+    }
+
+    /// Only the living space takes the HPWH partition-wall share; a
+    /// conditioned attic, garage, basement or crawlspace does not.
+    #[test]
+    fn only_the_living_space_takes_the_hpwh_wall_share() {
+        for label in ["living space", "conditioned space", "conditioned"] {
+            assert!(is_living_space_label(label), "{label} is the living space");
+        }
+        for label in [
+            "attic - conditioned",
+            "garage - conditioned",
+            "basement - conditioned",
+            "crawlspace - conditioned",
+            "attic - unvented",
+            "garage",
+            "outside",
+        ] {
+            assert!(
+                !is_living_space_label(label),
+                "{label} is not the living space"
+            );
+        }
+    }
+
+    /// A conditioned attic with no <Vented> merges into the conditioned
+    /// space and builds no Attic zone (OpenStudio-HPXML Vented-first
+    /// precedence, hpxml.rb:3515-3522).
+    #[test]
+    fn conditioned_attic_without_a_vented_flag_builds_no_attic_zone() {
+        let xml = zones_only_groups_xml(
+            "<Attics><Attic><SystemIdentifier id='Attic1'/>\
+             <AtticType><Attic><Conditioned>true</Conditioned></Attic></AtticType>\
+             <FloorArea units='m2'>20</FloorArea></Attic></Attics>",
+            SLAB_ON_GRADE_FOUNDATION,
+        );
+        let building = parse_building(&xml).expect("the document parses");
+        assert!(
+            !building
+                .zones
+                .iter()
+                .any(|z| z.zone_type == ZoneType::Attic),
+            "a conditioned attic must merge into the conditioned space, got {:?}",
+            building.zones
+        );
+    }
+
+    /// A conditioned attic followed by an unvented attic leaves the unvented
+    /// flag on the one Attic zone: the conditioned declaration must not
+    /// poison its sibling's <Vented>false</Vented> through the zone map's
+    /// first-insertion rule (base-atticroof-conditioned.xml).
+    #[test]
+    fn a_conditioned_attic_does_not_poison_an_unvented_sibling() {
+        let xml = zones_only_groups_xml(
+            "<Attics>\
+             <Attic><SystemIdentifier id='Attic1'/>\
+             <AtticType><Attic><Conditioned>true</Conditioned></Attic></AtticType>\
+             <FloorArea units='m2'>20</FloorArea></Attic>\
+             <Attic><SystemIdentifier id='Attic2'/>\
+             <AtticType><Attic><Vented>false</Vented></Attic></AtticType>\
+             <FloorArea units='m2'>30</FloorArea></Attic>\
+             </Attics>",
+            SLAB_ON_GRADE_FOUNDATION,
+        );
+        let building = parse_building(&xml).expect("the document parses");
+        let attic = building
+            .zones
+            .iter()
+            .find(|z| z.zone_type == ZoneType::Attic)
+            .expect("the unvented sibling builds an Attic zone");
+        assert!(
+            !attic.vented,
+            "the sibling's <Vented>false</Vented> must survive the conditioned declaration"
+        );
+    }
+
+    /// When one attic carries both <Vented> and <Conditioned>, <Vented>
+    /// wins and the attic keeps its own zone (OpenStudio-HPXML
+    /// hpxml.rb:3515-3522).
+    #[test]
+    fn a_present_vented_flag_wins_over_a_conditioned_flag() {
+        for (vented, expected) in [("true", true), ("false", false)] {
+            let xml = zones_only_groups_xml(
+                &format!(
+                    "<Attics><Attic><SystemIdentifier id='Attic1'/>\
+                     <AtticType><Attic><Vented>{vented}</Vented>\
+                     <Conditioned>true</Conditioned></Attic></AtticType>\
+                     <FloorArea units='m2'>20</FloorArea></Attic></Attics>"
+                ),
+                SLAB_ON_GRADE_FOUNDATION,
+            );
+            let building = parse_building(&xml).expect("the document parses");
+            let attic = building
+                .zones
+                .iter()
+                .find(|z| z.zone_type == ZoneType::Attic)
+                .unwrap_or_else(|| panic!("<Vented>{vented}</Vented> must keep the attic zone"));
+            assert_eq!(attic.vented, expected, "<Vented>{vented}</Vented>");
+        }
+    }
+
+    /// Malformed boolean text in either <Vented> or <Conditioned> fails the
+    /// parse, whatever the other flag says (fail closed).
+    #[test]
+    fn malformed_attic_vented_or_conditioned_fails_closed() {
+        for (label, body, path) in [
+            (
+                "vented",
+                "<Vented>yes</Vented><Conditioned>true</Conditioned>",
+                "Attic/AtticType/Attic/Vented",
+            ),
+            (
+                "conditioned",
+                "<Vented>true</Vented><Conditioned>yes</Conditioned>",
+                "Attic/AtticType/Attic/Conditioned",
+            ),
+            (
+                "conditioned only",
+                "<Conditioned>yes</Conditioned>",
+                "Attic/AtticType/Attic/Conditioned",
+            ),
+        ] {
+            let xml = zones_only_groups_xml(
+                &format!(
+                    "<Attics><Attic><SystemIdentifier id='Attic1'/>\
+                     <AtticType><Attic>{body}</Attic></AtticType>\
+                     <FloorArea units='m2'>20</FloorArea></Attic></Attics>"
+                ),
+                SLAB_ON_GRADE_FOUNDATION,
+            );
+            let err = parse_building(&xml).expect_err("a malformed boolean must fail the parse");
+            match err {
+                HpxmlError::InvalidField {
+                    path: actual_path,
+                    system_kind,
+                    system_id,
+                    value_received,
+                    ..
+                } => {
+                    assert_eq!(actual_path, path, "{label}");
+                    assert_eq!(system_kind, "Attic", "{label}");
+                    assert_eq!(system_id, "Attic1", "{label}");
+                    assert_eq!(value_received, "yes", "{label}");
+                }
+                other => panic!("{label}: expected InvalidField, got {other:?}"),
+            }
+        }
     }
 
     #[test]
