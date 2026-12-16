@@ -661,7 +661,10 @@ impl StateSpaceModel {
     /// Computes the eigenvalue magnitudes of N and checks them all.
     pub fn verify_stability(&self) -> Result<StabilityVerdict> {
         let eigs = self.n_mat.complex_eigenvalues();
-        let max_mag = eigs.iter().map(|l| l.norm()).fold(0.0_f64, f64::max);
+        let max_mag = eigs
+            .iter()
+            .map(|l| libm::hypot(l.re, l.im))
+            .fold(0.0_f64, f64::max);
         if max_mag <= 1.0 + 1e-10 {
             Ok(StabilityVerdict::Stable)
         } else {
@@ -1551,7 +1554,7 @@ pub fn matrix_exp(m: &DMatrix<f64>) -> Result<DMatrix<f64>> {
 
     let theta_13 = 5.371_920_351_148_152_f64;
     let s = (libm::log2(norm_1 / theta_13).ceil().max(0.0)) as u32;
-    let scale = 2_f64.powi(-(s as i32));
+    let scale = libm::ldexp(1.0, -(s as i32));
     let a = m * scale;
 
     let a2 = &a * &a;
@@ -1611,13 +1614,15 @@ pub fn eigenvalue_check(
     let discrete_eigs = a_d.clone().complex_eigenvalues();
 
     let continuous_stable = continuous_eigs.iter().all(|lambda| lambda.re < 0.0);
-    let discrete_stable = discrete_eigs.iter().all(|lambda| lambda.norm() < 1.0);
+    let discrete_stable = discrete_eigs
+        .iter()
+        .all(|lambda| libm::hypot(lambda.re, lambda.im) < 1.0);
 
     let near_unity_eigenvalues = discrete_eigs
         .iter()
         .copied()
         .enumerate()
-        .filter(|(_, lambda)| lambda.norm() > NEAR_UNITY_EIGENVALUE_THRESHOLD)
+        .filter(|(_, lambda)| libm::hypot(lambda.re, lambda.im) > NEAR_UNITY_EIGENVALUE_THRESHOLD)
         .collect::<Vec<_>>();
 
     for (index, eigenvalue) in &near_unity_eigenvalues {
@@ -1625,7 +1630,7 @@ pub fn eigenvalue_check(
             eigen_index = *index,
             eigen_real = eigenvalue.re,
             eigen_imag = eigenvalue.im,
-            magnitude = eigenvalue.norm(),
+            magnitude = libm::hypot(eigenvalue.re, eigenvalue.im),
             "Near-unity discrete eigenvalue detected; convergence may be slow"
         );
     }
@@ -2209,6 +2214,38 @@ mod tests {
             }
             other => panic!("expected MarginallyUnstable, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn verify_stability_uses_complex_eigenvalue_magnitude() {
+        // Eigenvalues are +/-1.5i: their real parts are zero, but their
+        // magnitudes place the discrete system outside the unit circle.
+        let model = StateSpaceModel::from_discrete(
+            DMatrix::from_row_slice(2, 2, &[0.0, 1.5, -1.5, 0.0]),
+            DMatrix::zeros(2, 1),
+            DMatrix::identity(2, 2),
+            DMatrix::zeros(2, 1),
+        )
+        .unwrap();
+
+        match model.verify_stability().unwrap() {
+            StabilityVerdict::MarginallyUnstable {
+                max_eigenvalue_magnitude,
+            } => assert!((max_eigenvalue_magnitude - 1.5).abs() < 1e-12),
+            other => panic!("expected MarginallyUnstable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn eigenvalue_check_rejects_complex_eigenvalues_outside_unit_circle() {
+        let a_c = DMatrix::from_row_slice(2, 2, &[-1.0, 0.0, 0.0, -2.0]);
+        let a_d = DMatrix::from_row_slice(2, 2, &[0.0, 1.5, -1.5, 0.0]);
+
+        let result = eigenvalue_check(&a_c, &a_d)
+            .expect_err("complex eigenvalues with magnitude 1.5 must be unstable");
+        assert!(result.continuous_stable);
+        assert!(!result.discrete_stable);
+        assert_eq!(result.near_unity_eigenvalues.len(), 2);
     }
 
     #[test]
