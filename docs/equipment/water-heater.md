@@ -281,8 +281,11 @@ substeps sum to the outer `dt` with no rounding drift: `900 s` becomes
 `3 x 300 s` and `3600 s` becomes `12 x 300 s`. The substep count is driven
 by the `dt: Duration` passed to `step`, never by the configured timestep,
 and fails closed with `HaresError::Equipment` when it cannot be represented
-as a `usize`. A `dt` of `300 s` or less takes the original single-step
-arithmetic unchanged, so fine-step runs stay bitwise identical.
+as a `usize`. A `dt` of `300 s` or less is a single substep through the
+shared `step_substep` evaluation and `commit_step` path; its result is
+bitwise identical to the pre-change single-step result, so an edit to the
+shared substep code can still move that path and must be checked against the
+bitwise parity lane.
 
 Before the loop the step resolves the once-per-step invariants: the
 evaporator inlet (one wet-bulb solve per outer step), the fixture draw,

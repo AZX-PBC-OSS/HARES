@@ -3963,9 +3963,11 @@ for up to `3600 s`, about `16.2 MJ` into a 50-gal tank, roughly `+20.6 K` at
 
 `HeatPumpWH::step` now partitions `dt` into exact integer-nanosecond
 substeps of at most `MAX_HPWH_SUBSTEP_NS = 300 * 10^9 ns` whenever
-`dt.as_nanos() > MAX_HPWH_SUBSTEP_NS`, and leaves the existing single-step
-arithmetic and ordering untouched on the `dt <= 300 s` fast path so every
-`dt <= 300 s` run stays bitwise identical. The partition is
+`dt.as_nanos() > MAX_HPWH_SUBSTEP_NS`. The `dt <= 300 s` path is a single
+substep through the shared `step_substep` evaluation and `commit_step` path;
+its result is bitwise identical to the pre-change single-step result, so an
+edit to the shared substep code can still move that path and must be checked
+against the bitwise parity lane. The partition is
 `n = ceil(total_ns / MAX)`, `base = total_ns / n`, `rem = total_ns % n`,
 `sub_ns = base + (k < rem)`, so the substeps sum to the outer `dt` exactly
 (`900 s` gives `3 x 300 s`, `3600 s` gives `12 x 300 s`) with no rounding

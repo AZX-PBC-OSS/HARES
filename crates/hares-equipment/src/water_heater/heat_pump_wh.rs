@@ -58,9 +58,9 @@ const HPWH_CHECKPOINT_VERSION: u32 = 6;
 
 /// The largest internal substep a coarse outer step is partitioned into.
 /// A coarser `dt` is split into exact nanosecond-conserving substeps of at
-/// most this length so an initially-off compressor can engage mid-step and a
-/// backup element cannot latch across a whole coarse step. Driven strictly by
-/// the `dt` passed to `step`, never by the environment's resolution.
+/// most this length so an initially-off compressor can engage mid-step and
+/// backup dispatch is re-evaluated throughout a coarse step. Driven strictly
+/// by the `dt` passed to `step`, never by the environment's resolution.
 const MAX_HPWH_SUBSTEP_NS: u128 = 300 * 1_000_000_000;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2109,11 +2109,13 @@ impl Equipment for HeatPumpWH {
 
     /// Advance the heat pump water heater one outer step.
     ///
-    /// A `dt` of at most [`MAX_HPWH_SUBSTEP_NS`] executes the literal
-    /// single-step path, preserving the exact legacy arithmetic; a coarser
-    /// `dt` is partitioned into exact nanosecond-conserving substeps, each
-    /// re-evaluating control and evolving the tank, with the outer powers the
-    /// duration-weighted averages of the substeps.
+    /// A `dt` of at most `MAX_HPWH_SUBSTEP_NS` runs the shared substep
+    /// evaluation once and commits it through the single-substep outer
+    /// outcome, so its result is bitwise identical to the pre-change
+    /// single-step result; a coarser `dt` is partitioned into exact
+    /// nanosecond-conserving substeps, each re-evaluating control and evolving
+    /// the tank, with the outer powers the duration-weighted averages of the
+    /// substeps.
     fn step(
         &mut self,
         env: &EnvironmentState,
@@ -7199,8 +7201,8 @@ mod tests {
         use std::time::Duration;
 
         use hares_types::{
-            BoundaryPolicy, ControlSignal, DRLevel, EnvironmentState, OperatingMode, PortSlots,
-            ScheduleSource, ThermalCategory, telemetry_keys as tk,
+            BoundaryPolicy, ControlSignal, DRLevel, DutyCycleComponent, EnvironmentState,
+            OperatingMode, PortSlots, ScheduleSource, ThermalCategory, telemetry_keys as tk,
         };
 
         use super::super::{HeatPumpWH, MAX_HPWH_SUBSTEP_NS, partition_substeps};
@@ -7654,6 +7656,39 @@ mod tests {
             );
         }
 
+        #[test]
+        fn coarse_step_reuses_one_inlet_solve_per_outer_step() {
+            use crate::water_heater::siting::inlet_solve_count;
+
+            let e = env(21.0);
+            let mut eq = hpwh(base_typed_config(), &e);
+            let mut p = ports();
+
+            inlet_solve_count::reset();
+            assert_eq!(eq.update_control(&e), OperatingMode::HeatPumpWH);
+            assert_eq!(
+                inlet_solve_count::get(),
+                1,
+                "the active control pass resolves the inlet once"
+            );
+
+            inlet_solve_count::reset();
+            eq.step(&e, Duration::from_secs(3600), &mut p).unwrap();
+            assert_eq!(
+                inlet_solve_count::get(),
+                0,
+                "all twelve substeps must reuse the control pass's inlet"
+            );
+
+            inlet_solve_count::reset();
+            eq.step(&e, Duration::from_secs(3600), &mut p).unwrap();
+            assert_eq!(
+                inlet_solve_count::get(),
+                1,
+                "the next outer step resolves a fresh inlet rather than carrying the cache"
+            );
+        }
+
         /// The hoisted bus/ZIP/SHR/wall invariants are applied on every
         /// substep: a partial-availability, voltage-sagged step with a wall
         /// share must still match the equivalent fine steps exactly, and the
@@ -7845,7 +7880,12 @@ mod tests {
             assert_eq!(
                 restored.core_output().state.operating_mode,
                 eq.core_output().state.operating_mode,
-                "the restored mode must match the stepped mode"
+                "the restored core mode must match the stepped mode"
+            );
+            assert_eq!(
+                restored.telemetry().get(tk::OPERATING_MODE),
+                eq.telemetry().get(tk::OPERATING_MODE),
+                "the restored telemetry mode must match the stepped mode"
             );
             hares_types::validate_core_contract(eq.descriptor(), eq.core_output(), &mut Vec::new())
                 .expect("a coarse-step core output must satisfy the declared capabilities");
@@ -8117,31 +8157,55 @@ mod tests {
             let e = env(21.0);
             let mut typed = base_typed_config();
             typed.initial_tank_temp_c = Some(40.0);
-            let full_cfg = equipment_config(typed.clone());
-            let mut full = HeatPumpWH::new(full_cfg.clone());
-            full.init(&full_cfg, &e).unwrap();
-            let mut p_full = ports();
-            full.step(&e, Duration::from_secs(3600), &mut p_full)
-                .unwrap();
 
+            // A persistent compressor duty of 0.5 is the exact reference for
+            // a transient whole-unit load fraction held across every substep.
+            let mut expected = hpwh(typed.clone(), &e);
+            expected
+                .apply_signal(&ControlSignal::DutyCycle {
+                    on_fraction: 0.5,
+                    period_s: None,
+                    component: Some(DutyCycleComponent::Compressor),
+                })
+                .unwrap();
             let mut reduced = hpwh(typed, &e);
             reduced
                 .apply_signal(&ControlSignal::LoadFraction { fraction: 0.5 })
                 .unwrap();
+
+            let mut p_expected = ports();
             let mut p_reduced = ports();
+            expected
+                .step(&e, Duration::from_secs(3600), &mut p_expected)
+                .unwrap();
             reduced
                 .step(&e, Duration::from_secs(3600), &mut p_reduced)
                 .unwrap();
 
-            let full_w = full.telemetry().get(tk::COMPRESSOR_POWER_W).unwrap_or(0.0);
-            let reduced_w = reduced
-                .telemetry()
-                .get(tk::COMPRESSOR_POWER_W)
-                .unwrap_or(0.0);
-            assert!(full_w > 0.0, "the full-load fixture must heat");
             assert!(
-                reduced_w < full_w,
-                "a 0.5 load fraction must reduce the compressor draw: {reduced_w} vs {full_w}"
+                expected.telemetry().get(tk::COMPRESSOR_POWER_W).unwrap() > 0.0,
+                "the half-duty reference must heat"
+            );
+            assert_same_state(
+                &reduced,
+                &expected,
+                "load fraction held across all twelve substeps",
+            );
+            assert_eq!(
+                reduced
+                    .telemetry()
+                    .get(tk::COMPRESSOR_POWER_W)
+                    .map(f64::to_bits),
+                expected
+                    .telemetry()
+                    .get(tk::COMPRESSOR_POWER_W)
+                    .map(f64::to_bits),
+                "the outer compressor average must include the fraction in every substep"
+            );
+            assert_eq!(
+                p_reduced.electrical.load_power_w.to_bits(),
+                p_expected.electrical.load_power_w.to_bits(),
+                "the outer electrical average must include the fraction in every substep"
             );
             assert_eq!(
                 reduced.ctrl_load_fraction, 1.0,

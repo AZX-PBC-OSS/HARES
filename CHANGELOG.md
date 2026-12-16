@@ -16,10 +16,11 @@ replacement, plus the user-visible behavior changes in the same surfaces.
 - Changed: the heat pump water heater sub-steps any timestep longer than
   `300 s` internally, so a coarse `900 s` or `3600 s` step no longer holds one
   thermostat dispatch across the whole step. A compressor that was off at the
-  start of a step can start mid-draw, an active backup element is bounded to a
-  `300 s` substep instead of running at `4.5 kW` for the full outer step, and
-  a draw larger than one tank volume is sliced across substeps instead of
-  clipping at the single-step tank-volume clamp. Timesteps of `300 s` or less
+  start of a step can start mid-draw, an active backup element is re-evaluated
+  every `300 s` and can release as the tank recovers instead of being held at
+  `4.5 kW` for the full outer step, and a draw larger than one tank volume is
+  sliced across substeps instead of clipping at the single-step tank-volume
+  clamp. Timesteps of `300 s` or less
   keep their existing single-step arithmetic bit for bit, so the 60 s OCHRE
   parity corpus and the 60 s and 300 s golden manifests are unchanged. Three
   900 s `cz4a_ashp_hpwh` golden manifests re-capture; see

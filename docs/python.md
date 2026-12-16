@@ -1189,8 +1189,10 @@ Maturin builds against the Python in the active virtualenv. Verify with
   substep, and publishes energy-weighted outer-step averages (electric,
   reactive, delivered heat, zone/wall/latent gains, unmet load, and jacket
   loss all accumulate `power * dt_sub` and divide once by the outer `dt`). The
-  `dt <= 300 s` path is the untouched single-step arithmetic, so every
-  `dt <= 300 s` run stays bitwise identical: the 60 s `resstock_2025_fleet`
+  `dt <= 300 s` path is a single substep through the shared substep
+  evaluation and `commit_step` path, and its result is bitwise identical to
+  the pre-change single-step result, so every `dt <= 300 s` run stays bitwise
+  identical: the 60 s `resstock_2025_fleet`
   and 300 s `fleet_same_offset_300s` golden manifests and all 13 60 s OCHRE
   parity fixtures are unchanged. Three 900 s `cz4a_ashp_hpwh` manifests move
   because their 900 s HPWH steps now sub-step: `weather_wrap_900s`,

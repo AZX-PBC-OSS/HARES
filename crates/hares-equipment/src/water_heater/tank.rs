@@ -306,7 +306,7 @@ impl StratifiedTank {
     }
 
     /// The skin (jacket) heat loss the most recent `apply_conduction_and_standby`
-    /// applied, from the pre-mixing node profile [W]. Positive means heat
+    /// applied, from the pre-mixing node profile (W). Positive means heat
     /// flowing OUT of the tank. This is the scalar a multi-substep step
     /// aggregates; it is `0.0` for a zero-length step.
     pub fn applied_skin_loss_w(&self) -> f64 {

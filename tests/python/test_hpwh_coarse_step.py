@@ -254,8 +254,21 @@ def test_annual_900_seconds_has_no_systemic_backup_latching(
     """The 900 s run's residual is confined to the single Jan 28 envelope
     boundary crossing: total annual backup stays within the 2.0 h bound rather
     than latching the backup element systemically."""
-    backup_h = as_float(annual_hourly[900]["backup_h"].sum(), "900 s annual backup")
+    candidate = annual_hourly[900]
+    assert candidate.height == YEAR_HOURS, "the 900 s run must cover the full year"
+    backup_h = as_float(candidate["backup_h"].sum(), "900 s annual backup")
     assert backup_h <= MAX_ANNUAL_BACKUP_H, (
         f"900 s annual backup {backup_h:.2f} h must stay within "
         f"{MAX_ANNUAL_BACKUP_H:.2f} h across {YEAR_HOURS} hours"
     )
+    if backup_h > 0.0:
+        backup_days = (
+            candidate.filter(pl.col("backup_h") > 0.0)["hour"]
+            .dt.strftime("%Y-%m-%d")
+            .unique()
+            .to_list()
+        )
+        assert backup_days == ["2023-01-28"], (
+            "the accepted residual is the Jan 28 boundary crossing, not backup on other days: "
+            f"{backup_days}"
+        )
