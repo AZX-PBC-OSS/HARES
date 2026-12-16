@@ -2382,6 +2382,28 @@ impl Dwelling {
         blueprint.build()
     }
 
+    /// The residual-attribution study's explicit interior-LWR construction
+    /// from an HPXML config: the same parse and composition as
+    /// [`Self::from_config`], with the named method frozen into the blueprint
+    /// instead of the production StarMesh selection. Feature
+    /// `experimental-scriptf` only: no production constructor, config field,
+    /// schema surface or TOML key reaches this path, and a run built here is
+    /// experiment-only.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError`] exactly as [`Self::from_config`] returns; the method
+    /// selection adds no validation of its own.
+    #[cfg(feature = "experimental-scriptf")]
+    pub fn from_config_with_interior_lwr_method(
+        config: DwellingConfig,
+        method: hares_envelope::InteriorLwrMethod,
+    ) -> Result<Self> {
+        let mut builder = DwellingBlueprintBuilder::from_config(config)?;
+        builder.experimental_interior_lwr_method = method;
+        builder.freeze()?.build()
+    }
+
     /// Builds a dwelling directly from ResStock-style input files.
     ///
     /// The dwelling reads the defaults tree at `defaults`: an equipment

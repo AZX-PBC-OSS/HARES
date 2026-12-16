@@ -216,7 +216,17 @@ use serde::{Deserialize, Serialize};
 /// next prepare rebuilds the step inputs. The new field changes the
 /// checkpoint schema. Checkpoints written by v32 builds are rejected by the
 /// version gate.
-pub const CHECKPOINT_VERSION: u32 = 33;
+///
+/// v34: production StarMesh inter-zone exterior faces conduct to the
+/// adjacent zone's radiation star, changing the assembled A-matrix
+/// conductance, and experimental ScriptF wiring grows the per-step input
+/// vector with the unconditioned-zone and inter-zone surface columns. Both
+/// change the restored solver's numeric state, so a v33 checkpoint's saved
+/// input vector and node conductances no longer describe the rebuilt
+/// network. The serde schema is unchanged (the input and LWR vectors keep
+/// their types); only the version gate moves. Checkpoints written by v33
+/// builds are rejected by the version gate.
+pub const CHECKPOINT_VERSION: u32 = 34;
 
 /// One equipment's checkpointed state, identity-keyed.
 ///
@@ -1334,7 +1344,7 @@ mod tests {
     /// The checkpoint schema `PINNED_VERSION` reads, as the SHA-256 of
     /// [`type_schema_with`] over `DwellingCheckpoint`, its nested enums
     /// traced before the root so every variant is recorded.
-    const PINNED_VERSION: u32 = 33;
+    const PINNED_VERSION: u32 = 34;
     const PINNED_SCHEMA_SHA256: &str =
         "9ade33a9e0c9f75c153d8227a164c560f6a21bca8875e7d32c3eb10909bf180e";
 
