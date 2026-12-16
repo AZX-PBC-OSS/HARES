@@ -313,8 +313,9 @@ make fuzz FUZZ_TARGET=parse_weather  # unbounded, run until interrupted
 
 `make fuzz-quick` also runs `fuzz/tests/checkpoint_reachability.rs`, which
 proves the `checkpoint_decode` target reaches the inner JSON and postcard
-decoders behind valid SHA-256/CRC32 frames and that corrupt or truncated
-frames return a typed `Err`. CI runs a 15 s-per-target smoke on every push and
+decoders behind valid SHA-256/CRC32 frames, reaches the fleet snapshot payload
+decoder behind a recomputed-CRC `HARESFS\0` frame, and that corrupt or
+truncated frames return a typed `Err`. CI runs a 15 s-per-target smoke on every push and
 pull request (`fuzz-smoke` in `ci.yml`); `.github/workflows/fuzz.yml` runs a
 60 s-per-target pass weekly and uploads the artifacts and evolved corpus on
 failure.

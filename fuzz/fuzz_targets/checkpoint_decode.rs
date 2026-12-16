@@ -7,6 +7,6 @@ use libfuzzer_sys::fuzz_target;
 fuzz_target!(|data: &[u8]| {
     let mut input = arbitrary::Unstructured::new(data);
     if let Ok(frame) = CheckpointFrame::arbitrary(&mut input) {
-        checkpoint::decode(frame, input.take_rest());
+        let _ = checkpoint::decode(frame, input.take_rest());
     }
 });

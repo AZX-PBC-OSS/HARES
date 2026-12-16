@@ -23,6 +23,7 @@ hares-input = { path = "../crates/hares-input" }
 hares-tariff = { path = "../crates/hares-tariff" }
 hares-core = { path = "../crates/hares-core" }
 hares-equipment = { path = "../crates/hares-equipment" }
+hares-fleet = { path = "../crates/hares-fleet" }
 hares-types = { path = "../crates/hares-types" }
 # Framing crate so a target can wrap arbitrary bytes in the CRC32 integrity
 # frame the production decoders expect, reaching the inner postcard

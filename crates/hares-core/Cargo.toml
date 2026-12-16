@@ -173,6 +173,11 @@ path = "../../benches/checkpoint.rs"
 harness = false
 
 [[bench]]
+name = "fleet_snapshot"
+path = "../../benches/fleet_snapshot.rs"
+harness = false
+
+[[bench]]
 name = "invariant_cost"
 path = "../../benches/invariant_cost.rs"
 harness = false
