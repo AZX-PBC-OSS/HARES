@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[lib]
+bench = false
+
 [features]
 observe = []
 # The panic hook's install machinery is compiled out of no-feature builds

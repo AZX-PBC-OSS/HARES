@@ -29,6 +29,11 @@ default-members = [
     "crates/hares-tariff",
     "crates/hares-fleet",
 ]
+# Every workspace library and the frame_golden binary set `bench = false`:
+# `cargo bench` otherwise builds a libtest harness for each of them, and the
+# benchmark gate's build ThinLTO-links those unused harnesses beside the real
+# bench targets. Cargo has no workspace-wide equivalent, so the setting is
+# repeated in each member's manifest.
 resolver = "3"
 
 [workspace.package]
