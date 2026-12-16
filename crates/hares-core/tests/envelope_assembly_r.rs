@@ -463,8 +463,18 @@ fn assert_ground_group_matches_iso(config: DwellingConfig) {
             connected_slab_d_t_m: Some(slab_thermal.d_t_m),
         })
         .collect();
+    let member_burial_depths_m: Vec<_> = walls
+        .iter()
+        .map(|wall| {
+            wall.foundation_wall_spec
+                .as_ref()
+                .expect("the wall has a typed spec")
+                .depth_below_grade_m
+        })
+        .collect();
     let expected = iso13370_foundation_wall_group_periodic(&FoundationWallGroupInput {
         members: &members,
+        member_burial_depths_m: &member_burial_depths_m,
         exposed_perimeter_m: Some(slab_spec.exposed_perimeter_m),
         burial_depth_m: slab_spec.burial_depth_m,
         soil_conductivity_w_m_k: building.soil_conductivity_w_m_k,

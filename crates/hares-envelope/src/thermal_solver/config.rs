@@ -124,6 +124,11 @@ pub struct FloorBuoyancySurface {
     pub zone_state_row: usize,
     /// Input column of the zone's sensible heat injection.
     pub zone_input_col: usize,
+    /// Index of this slab's RC-node boundary diagnostic, when one is
+    /// configured. The inside-face heat-gain column uses the same corrected
+    /// Schur surface reconstruction as the projection instead of the legacy
+    /// two-path surface divider.
+    pub diagnostic_index: Option<usize>,
     /// Floor area (`m²`).
     pub area_m2: f64,
     /// TARP upward-flow correlation coefficient (`W/(m²·K^(4/3))`):
@@ -1123,8 +1128,30 @@ impl ThermalSolverConfig {
         for (&surface_id, window) in &self.window_properties {
             window.validate(surface_id)?;
         }
+        let mut seen_diagnostic_indices = std::collections::HashSet::new();
         for (idx, surface) in self.floor_buoyancy_surfaces.iter().enumerate() {
             let label = format!("floor buoyancy surface {idx}");
+            if let Some(diagnostic_index) = surface.diagnostic_index {
+                if diagnostic_index >= self.boundary_diagnostics.len() {
+                    return Err(format!(
+                        "{label}: diagnostic_index {diagnostic_index} out of range ({} diagnostics)",
+                        self.boundary_diagnostics.len()
+                    ));
+                }
+                if !matches!(
+                    self.boundary_diagnostics[diagnostic_index],
+                    BoundaryDiagnosticInfo::RCNode { .. }
+                ) {
+                    return Err(format!(
+                        "{label}: diagnostic_index {diagnostic_index} does not name an RC-node diagnostic"
+                    ));
+                }
+                if !seen_diagnostic_indices.insert(diagnostic_index) {
+                    return Err(format!(
+                        "{label}: diagnostic_index {diagnostic_index} is shared by multiple buoyancy surfaces"
+                    ));
+                }
+            }
             if surface.surface_input_col >= n_inputs {
                 return Err(format!(
                     "{label}: surface_input_col {} out of range (model has {n_inputs} inputs)",

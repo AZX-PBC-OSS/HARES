@@ -19,8 +19,9 @@ use hares_envelope::boundary_rc::{
     derive_zone_capacitances,
 };
 use hares_envelope::{
-    FloorBuoyancySurface, InteriorSolarSurfaceInfo, InteriorSolarZoneConfig, OutputMapping,
-    StateSpaceModel, StateSpaceWiring, ThermalSolver, ThermalSolverConfig,
+    BoundaryCategory, BoundaryDiagnosticInfo, FloatingSurfaceSchurMap, FloorBuoyancySurface,
+    InteriorSolarSurfaceInfo, InteriorSolarZoneConfig, OutputMapping, StateSpaceModel,
+    StateSpaceWiring, ThermalSolver, ThermalSolverConfig, WindowSolarProperties,
 };
 use hares_types::{
     DomainSolver, EnvironmentState, GridState, PortSlots, ThermalAccumulator, WeatherState, ZoneId,
@@ -35,6 +36,8 @@ pub const ZONE: ZoneId = ZoneId(1);
 pub struct FloorBuoyancyWiring {
     pub surface_col: usize,
     pub zone_col: usize,
+    pub zone_state_row: usize,
+    pub schur: FloatingSurfaceSchurMap,
 }
 
 /// A one-zone environment for the floor buoyancy fixture.
@@ -113,6 +116,44 @@ pub fn floor_buoyancy_solver(
     area_m2: f64,
     enable_buoyancy: bool,
 ) -> (ThermalSolver, EnvironmentState, FloorBuoyancyWiring) {
+    floor_buoyancy_solver_with_window_column(
+        dt_s,
+        zone_init_c,
+        ground_temp_c,
+        area_m2,
+        enable_buoyancy,
+        WindowSolarMode::SeparateColumn,
+        0.8,
+    )
+}
+
+/// Window routing and distribution choices for the design-day fixture.
+#[derive(Clone, Copy)]
+pub enum WindowSolarMode {
+    /// A separate, otherwise unused solar column with interior distribution.
+    SeparateColumn,
+    /// The zone's sensible column with interior distribution.
+    SharedColumn,
+    /// The zone's sensible column with no interior distribution.
+    SharedColumnWithoutDistribution,
+}
+
+/// Variant whose window routing and distribution can be varied without
+/// changing the assembled slab network.
+pub fn floor_buoyancy_solver_with_window_column(
+    dt_s: f64,
+    zone_init_c: f64,
+    ground_temp_c: f64,
+    area_m2: f64,
+    enable_buoyancy: bool,
+    window_mode: WindowSolarMode,
+    window_shgc: f64,
+) -> (ThermalSolver, EnvironmentState, FloorBuoyancyWiring) {
+    let window_uses_zone_column = !matches!(window_mode, WindowSolarMode::SeparateColumn);
+    let distribute_window_solar = !matches!(
+        window_mode,
+        WindowSolarMode::SharedColumnWithoutDistribution
+    );
     let zone_caps = derive_zone_capacitances(
         &[ZoneInput {
             floor_area_m2: Some(area_m2),
@@ -162,7 +203,12 @@ pub fn floor_buoyancy_solver(
     let n_ext = rc.b_ext.ncols();
     let surface_col = n_ext;
     let zone_col = n_ext + 1;
-    let mut b_c = DMatrix::<f64>::zeros(n_states, n_ext + 2);
+    let window_col = if window_uses_zone_column {
+        zone_col
+    } else {
+        n_ext + 2
+    };
+    let mut b_c = DMatrix::<f64>::zeros(n_states, n_ext + 3);
     for row in 0..n_states {
         for col in 0..n_ext {
             b_c[(row, col)] = rc.b_ext[(row, col)];
@@ -194,7 +240,7 @@ pub fn floor_buoyancy_solver(
         ground_temp_input_indices: rc.ground_cols.iter().map(|(_, c)| *c).collect(),
         ground_temp_input_depths_m: rc.ground_cols.iter().map(|(d, _)| *d).collect(),
         indoor_temp_input_indices: vec![],
-        solar_input_indices: HashMap::new(),
+        solar_input_indices: HashMap::from([(99, window_col)]),
         c_zone_j_k: HashMap::from([(ZONE, c_zone)]),
         node_capacitances: rc.node_capacitances.clone(),
         node_index: rc.node_index.clone(),
@@ -208,6 +254,7 @@ pub fn floor_buoyancy_solver(
         surface_input_col: surface_col,
         zone_state_row: zone_row,
         zone_input_col: zone_col,
+        diagnostic_index: Some(0),
         area_m2,
         c_up_w_m2_k43: c_up,
         h_static_w_m2_k: h_static,
@@ -219,18 +266,47 @@ pub fn floor_buoyancy_solver(
     };
     let config = ThermalSolverConfig {
         indoor_zone_id: ZONE,
-        interior_solar_zones: vec![InteriorSolarZoneConfig {
-            zone_id: ZONE,
-            surfaces: vec![InteriorSolarSurfaceInfo {
-                input_index: Some(surface_col),
-                area_m2,
-                solar_absorptance: 0.9,
-                radiation_frac: 1.0,
-                is_floor: true,
-                tilt_deg,
+        window_properties: HashMap::from([(
+            99,
+            WindowSolarProperties {
+                shgc: window_shgc,
+                winter_shgc: 0.7,
+                u_factor_w_m2_k: 1.8,
+                area_m2: 20.0,
+                transmittance: 0.6,
+                winter_transmittance: 0.5,
+                radiation_frac: 0.45,
+                glazing_curve: hares_physics::solar::GlazingCurve::from_u_shgc(1.8, 0.8),
+                tilt_deg: 90.0,
                 azimuth_deg: 180.0,
-            }],
+                overhang: None,
+            },
+        )]),
+        window_zone_ids: HashMap::from([(99, ZONE)]),
+        window_ids_sorted: vec![99],
+        boundary_diagnostics: vec![BoundaryDiagnosticInfo::RCNode {
+            inner_state_index: rc.node_index[&rc.layer_info[&0].inner_node],
+            area_m2,
+            tilt_deg,
+            radiation_frac: 0.5,
+            category: BoundaryCategory::Floor,
         }],
+        interior_solar_zones: if distribute_window_solar {
+            vec![InteriorSolarZoneConfig {
+                zone_id: ZONE,
+                surfaces: vec![InteriorSolarSurfaceInfo {
+                    input_index: Some(surface_col),
+                    area_m2,
+                    solar_absorptance: 0.9,
+                    radiation_frac: 1.0,
+                    is_floor: true,
+                    tilt_deg,
+                    azimuth_deg: 180.0,
+                }],
+            }]
+        } else {
+            Vec::new()
+        },
         floor_buoyancy_surfaces: if enable_buoyancy {
             vec![surface]
         } else {
@@ -252,6 +328,8 @@ pub fn floor_buoyancy_solver(
         FloorBuoyancyWiring {
             surface_col,
             zone_col,
+            zone_state_row: zone_row,
+            schur,
         },
     )
 }

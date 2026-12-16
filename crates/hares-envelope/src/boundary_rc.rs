@@ -1067,13 +1067,13 @@ pub struct BoundaryInput {
     /// read-back report, when it differs from the assembled RC network's own
     /// series.
     ///
-    /// A slab reports the ISO 13370 `R_fictitious + R_floor + R_si` here: the
-    /// RC network keeps the convection-only StarMesh interior film (its
-    /// radiation rides the zone star), while the ISO 13370 standard fixes the
-    /// reported surface resistance at 0.17 m²·K/W. `None` for every boundary
-    /// whose reported total is the assembled layer series plus films, which is
-    /// every boundary but a slab. Set by `building_to_boundary_inputs` in
-    /// `hares-core`.
+    /// A slab reports the ISO 13370 `R_fictitious + R_floor + R_si` here; a
+    /// below-grade foundation wall reports `R_fictitious + R_wall + R_si_wall`.
+    /// The RC network keeps the convection-only StarMesh interior film (its
+    /// radiation rides the zone star), while ISO 13370 fixes the reported
+    /// surface resistance at 0.17 m²·K/W for a slab and 0.13 m²·K/W for a wall.
+    /// `None` for every boundary whose reported total is the assembled layer
+    /// series plus films. Set by `building_to_boundary_inputs` in `hares-core`.
     pub reported_r_total_m2_k_w: Option<f64>,
     /// Whether this positive-area boundary used the default 2.5 m²·K/W R-value
     /// fallback because no usable R-value data was specified: no

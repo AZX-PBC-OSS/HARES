@@ -1213,6 +1213,27 @@ Maturin builds against the Python in the active virtualenv. Verify with
   a slab nor a ground-coupled wall) and `resstock_2025_fleet` (three
   crawlspace homes with no conditioned slab) stay bitwise identical.
 
+  Two corrections to the assembled ground model re-capture those same ten
+  manifests once more. A mixed-basement group now sizes each member wall at
+  its own steady-state burial depth rather than the slab's resolved depth,
+  and the floor diagnostic now includes the projected floor-to-air transfer
+  the state step applies, so `envelope_loads_kwh.opaque_conduction_kwh` and
+  the `Floor Heat Gain - Indoor (W)` frame column carry the same convection.
+  The dominant opaque-conduction term moves: `full_year_hourly` `-4260.20`
+  to `-3077.17 kWh`, `full_year_900s_dst` `-4637.83` to `-3517.24 kWh`,
+  `month_boundary_billing_3600s` `-276.98` to `-235.12 kWh`,
+  `weather_wrap_900s` `-110.88` to `-102.37 kWh`, `economizer_shoulder_season`
+  `-101.80` to `-80.14 kWh`, `leap_year_february_900s` `-89.37` to
+  `-71.84 kWh`, `fleet_mixed_offset` home 1 `-61.89` to `-54.96 kWh`,
+  `der_pv_battery_ev_900s` `-57.72` to `-23.39 kWh`, and
+  `der_pv_battery_900s` `-46.32` to `-40.97 kWh`. `consumer_shape_900s`
+  and `economizer_shoulder_season` also carry frame-level state and equipment
+  differences (the `Floor Heat Gain - Indoor (W)` and
+  `Opaque Surface Heat Gain - Indoor (W)` columns among them) while their
+  annual metrics move only in the last floating-point bits; the remaining
+  per-home values move only in the last bits. `fleet_same_offset_300s` and
+  `resstock_2025_fleet` again stay bitwise identical.
+
   `CHECKPOINT_VERSION` moves from `32` to `33` and the thermal snapshot
   schema from `3` to `4`: the snapshot now carries the pre-buoyancy input
   vector `floor_buoyancy_pre_u`, so a v32 checkpoint is refused and a v33

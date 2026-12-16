@@ -1682,6 +1682,9 @@ pub(crate) fn build_default_solvers(
         let Some(schur) = schur_slabs.get(&sb.surface_idx) else {
             continue;
         };
+        let Some(inner_wiring) = sb.inner_wiring.as_ref() else {
+            continue;
+        };
         // A floor presents its downward face to the zone (interior tilt
         // near 180); a vertical or ceiling-facing slab takes no upward
         // buoyancy.
@@ -1708,12 +1711,22 @@ pub(crate) fn build_default_solvers(
                     .map(|sibling| (sibling.input_col, weight))
             })
             .collect();
+        let diagnostic_index = thermal_cfg
+            .boundary_diagnostics
+            .iter()
+            .position(|diagnostic| match diagnostic {
+                BoundaryDiagnosticInfo::RCNode {
+                    inner_state_index, ..
+                } => *inner_state_index == inner_wiring.state_row,
+                BoundaryDiagnosticInfo::SteadyState { .. } => false,
+            });
         thermal_cfg
             .floor_buoyancy_surfaces
             .push(FloorBuoyancySurface {
                 surface_input_col: schur.input_col,
                 zone_state_row,
                 zone_input_col,
+                diagnostic_index,
                 area_m2: sb.area_m2,
                 c_up_w_m2_k43,
                 h_static_w_m2_k,

@@ -3459,9 +3459,10 @@ insulation, interior finish]`, with zero exterior film, so no `Soil-12in`
 capacitor or `*FicR` placeholder survives and the soil mass is never
 double-counted.
 
-The periodic coupling is the ISO Annex H whole-basement second term,
-computed once per connected slab/basement group from the group's exposed
-perimeter, burial depth, and area-harmonic wall resistance, then
+Each member wall's own burial depth drives its steady-state `U_bw`. The
+periodic coupling is the ISO Annex H whole-basement second term, computed
+once per connected slab/basement group from the group's exposed perimeter,
+resolved slab burial depth, and area-harmonic wall resistance, then
 distributed to the member walls by their steady-state conductance share.
 Multiplying the perimeter by the wall count would double-count the basement
 periodic path (a six-wall basement would receive six copies); the group
@@ -3516,8 +3517,8 @@ non-slab surface, dirt and unconditioned slabs, and the synthetic BESTEST
 
 Because the exact injection has a direct zone-air component, the zone-air
 balance accounting (`zone_env_col_coeffs`) now includes every input column
-with a nonzero `B_d` row, so `zone_air_balance_residual_w` closes to zero
-without a spurious residual.
+with a nonzero `B_d` row, so the direct Norton surface columns add no
+spurious `zone_air_balance_residual_w`.
 
 A sunlit floor can be warmer than the indoor air while its concrete core
 is still colder, so the A-matrix's frozen winter downward `0.948
@@ -3530,12 +3531,15 @@ between the surface and zone-air input columns, so the First-Law identity
 holds exactly, and it contracts the surface-air difference rather than
 amplifying it. The static film and the ZOH/LU reuse are left in place;
 only the upward excess above the static value is projected. The
+inside-face floor heat-gain diagnostic uses the same corrected Schur
+surface, so its reported convection includes the projected transfer. The
 pre-buoyancy input vector rides the thermal snapshot
 (`floor_buoyancy_pre_u`) so the first post-restore ideal-capacity solve
 matches the continuous run, which bumps `CHECKPOINT_VERSION` to 33 and the
-thermal snapshot schema to 4. Design-day equipment autosizing runs the same
-projection and ideal-capacity fold against a scratch copy of the solver, so
-a design-day sizing includes the same upward transfer the runtime delivers.
+thermal snapshot schema to 4. Design-day window solar follows the same
+prepared interior distribution as the runtime, and equipment autosizing runs
+the same projection and ideal-capacity fold against a scratch copy of the
+solver, so the sizing includes the upward transfer the runtime delivers.
 
 ## ASHRAE 152 DSE is the sole HPXML duct-leakage infiltration owner
 

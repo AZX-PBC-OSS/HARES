@@ -1405,8 +1405,29 @@ impl ThermalSolver {
                         radiation_frac,
                         category,
                     } => {
-                        let t_node = self.x[*inner_state_index];
-                        let t_surface = radiation_frac * t_node + (1.0 - radiation_frac) * t_zone;
+                        let t_surface = if let Some(surface_idx) =
+                            self.floor_buoyancy_by_diagnostic[i]
+                        {
+                            // An exact-Schur slab's diagnostic must include
+                            // the same source-driven surface lift and upward
+                            // transfer the state step used. The legacy
+                            // two-path divider omits both.
+                            let surface = &self.config.floor_buoyancy_surfaces[surface_idx];
+                            let mut reconstructed = surface.r_th_k_w * u[surface.surface_input_col];
+                            for &(row, weight) in &surface.temp_from_state {
+                                reconstructed += weight * self.x[row];
+                            }
+                            for &(col, weight) in &surface.temp_from_ext {
+                                reconstructed += weight * u[col];
+                            }
+                            for &(col, weight) in &surface.cross_surface_inputs {
+                                reconstructed += weight * u[col];
+                            }
+                            reconstructed
+                        } else {
+                            let t_node = self.x[*inner_state_index];
+                            radiation_frac * t_node + (1.0 - radiation_frac) * t_zone
+                        };
                         let delta_t_k = (t_surface - t_zone).abs();
                         // 0.1 K floor for numerical stability at exactly-equal
                         // temperatures (matches the floor in film_coefficients.rs
@@ -2046,6 +2067,10 @@ impl ThermalSolver {
         let mut work = self.clone();
         work.coupling_buf.clear();
         work.active_flow_model = None;
+        // Derive one deterministic window order for the whole sizing run so
+        // floating-point accumulation does not depend on HashMap iteration.
+        let mut window_ids: Vec<u32> = self.config.window_properties.keys().copied().collect();
+        window_ids.sort_unstable();
 
         let mut peak_load: f64 = 0.0;
         #[cfg(feature = "observe")]
@@ -2094,9 +2119,15 @@ impl ThermalSolver {
                     let azimuth_deg = sol.4;
                     if zenith_deg < 90.0 {
                         let doy: u32 = 202; // July 21 (non-leap year)
-                        // Window solar
-                        for (surface_id, win_props) in &self.config.window_properties {
-                            let Some(&solar_idx) = self.wiring.solar_input_indices.get(surface_id)
+                        // Window solar: the glass absorbs its inward share;
+                        // transmitted beam and diffuse pools follow the same
+                        // prepared interior distribution as the runtime, so a
+                        // sunlit slab receives the source the buoyancy
+                        // projection reconstructs.
+                        work.solar_beam_stamp = work.solar_beam_stamp.wrapping_add(1);
+                        for surface_id in window_ids.iter().copied() {
+                            let win_props = &self.config.window_properties[&surface_id];
+                            let Some(&solar_idx) = self.wiring.solar_input_indices.get(&surface_id)
                             else {
                                 continue;
                             };
@@ -2104,7 +2135,7 @@ impl ThermalSolver {
                                 continue;
                             }
                             let irr = perez_tilted_irradiance_with_overhang(
-                                *surface_id,
+                                surface_id,
                                 hares_physics::solar::SkyIrradiance { ghi, dni, dhi },
                                 hares_physics::solar::SunPosition {
                                     zenith_deg,
@@ -2119,8 +2150,40 @@ impl ThermalSolver {
                                 site_elevation_m,
                                 win_props.overhang,
                             );
-                            let poa_w_m2 = irr.direct_w_m2 + irr.diffuse_w_m2 + irr.reflected_w_m2;
-                            u[solar_idx] += poa_w_m2 * win_props.shgc * win_props.area_m2;
+                            let transmitted_beam_w =
+                                irr.direct_w_m2 * win_props.transmittance * win_props.area_m2;
+                            let transmitted_diffuse_w = (irr.diffuse_w_m2 + irr.reflected_w_m2)
+                                * win_props.transmittance
+                                * win_props.area_m2;
+                            let transmitted_total_w = transmitted_beam_w + transmitted_diffuse_w;
+                            let absorbed_zone_w = (win_props.shgc - win_props.transmittance)
+                                .max(0.0)
+                                * (irr.direct_w_m2 + irr.diffuse_w_m2 + irr.reflected_w_m2)
+                                * win_props.area_m2;
+                            let zone_id = self.config.window_zone_ids.get(&surface_id).copied();
+                            let air_input_index = zone_id
+                                .and_then(|zone| {
+                                    self.wiring.zone_sensible_input_indices.get(&zone).copied()
+                                })
+                                .unwrap_or(solar_idx);
+                            // The inward-absorbed share is zone-air heat, not
+                            // a window-node source. This is the same routing
+                            // as `apply_solar_inputs` in the runtime path.
+                            u[air_input_index] += absorbed_zone_w;
+                            let distributed = zone_id.and_then(|window_zone| {
+                                work.distribute_transmitted_solar(
+                                    &mut u,
+                                    window_zone,
+                                    false,
+                                    transmitted_beam_w,
+                                    transmitted_diffuse_w,
+                                    90.0 - zenith_deg,
+                                    azimuth_deg,
+                                )
+                            });
+                            if distributed.is_none() {
+                                u[air_input_index] += transmitted_total_w;
+                            }
                         }
                         // Opaque surface solar
                         for info in &self.config.exterior_surfaces {
@@ -2153,9 +2216,11 @@ impl ThermalSolver {
             }
 
             // ── Solve for ideal HVAC input ─────────────────────────────
-            // The pre-transfer background the projection and the
-            // ideal-capacity fold read: the input vector with the zone's own
-            // sensible column still zero.
+            // The pre-transfer background the projection and the ideal-capacity
+            // fold read. The zone column can already contain solar heat; the
+            // scalar solve treats that column as its variable and excludes its
+            // existing value, so retain the non-HVAC share explicitly.
+            let zone_non_hvac_w = u[input_idx];
             work.floor_buoyancy_pre_u.copy_from(&u);
             let total = match work.model.solve_for_output_input(
                 &work.x,
@@ -2165,26 +2230,32 @@ impl ThermalSolver {
                 input_idx,
                 &mut solve_scratch,
             ) {
-                Ok(val) if val.is_finite() => val,
+                Ok(val) if val.is_finite() => Some(val),
                 _other => {
                     tracing::debug!(
                         timestep = t,
                         "design-day solve_for_output_input returned non-finite or \
                          errored; using 0.0 for this timestep"
                     );
-                    0.0
+                    None
                 }
             };
             // Fold the nonlinear upward floor transfer into the ideal input,
-            // exactly as `solve_ideal_capacity_for_target` does: the equipment
-            // delivers the pre-transfer share, then the projection adds the
-            // equal-and-opposite floor-to-air transfer before the step.
-            let hvac_input = if work.config.floor_buoyancy_surfaces.is_empty() {
-                total
-            } else {
-                work.floor_buoyancy_capacity_share(zone, total)
+            // exactly as `solve_ideal_capacity_for_target` does. The returned
+            // HVAC share excludes the non-HVAC heat already in the zone column;
+            // adding it back below preserves that background for the state step.
+            let hvac_input = match total {
+                Some(total) => {
+                    let required = if work.config.floor_buoyancy_surfaces.is_empty() {
+                        total
+                    } else {
+                        work.floor_buoyancy_capacity_share(zone, total)
+                    };
+                    required - zone_non_hvac_w
+                }
+                None => 0.0,
             };
-            u[input_idx] = hvac_input;
+            u[input_idx] += hvac_input;
             work.apply_floor_buoyancy_forcing(&mut u).map_err(|err| {
                 ThermalSolverError::Configuration(format!(
                     "design-day floor buoyancy projection failed at timestep {t}: {err}"

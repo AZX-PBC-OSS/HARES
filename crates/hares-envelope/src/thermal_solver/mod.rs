@@ -381,6 +381,10 @@ pub struct ThermalSolver {
     /// Precomputed response vectors for the upward floor buoyancy projection,
     /// parallel to `config.floor_buoyancy_surfaces`.
     floor_buoyancy_responses: Vec<FloorBuoyancyResponse>,
+    /// Boundary-diagnostic index to optional buoyancy-surface index. A marked
+    /// slab's inside-face diagnostic reads the same corrected Schur surface
+    /// reconstruction as the projection.
+    floor_buoyancy_by_diagnostic: Vec<Option<usize>>,
     /// Pre-allocated per-state coupling-diagonal scratch for the buoyancy
     /// projection, so the per-step aggregation allocates nothing.
     floor_buoyancy_d_agg: Vec<f64>,
@@ -1759,6 +1763,12 @@ impl ThermalSolver {
             })
             .collect();
         let n_floor_buoyancy_surfaces = floor_buoyancy_responses.len();
+        let mut floor_buoyancy_by_diagnostic = vec![None; config.boundary_diagnostics.len()];
+        for (surface_idx, surface) in config.floor_buoyancy_surfaces.iter().enumerate() {
+            if let Some(diagnostic_index) = surface.diagnostic_index {
+                floor_buoyancy_by_diagnostic[diagnostic_index] = Some(surface_idx);
+            }
+        }
         let coupling_buf = Vec::with_capacity(env.zones.len());
         let last_coupling = Vec::new();
         let latent_buf = HashMap::new();
@@ -2050,6 +2060,7 @@ impl ThermalSolver {
             per_injection_cos_tilt,
             floor_buoyancy_flux_buf: vec![0.0f64; n_floor_buoyancy_surfaces],
             floor_buoyancy_responses,
+            floor_buoyancy_by_diagnostic,
             floor_buoyancy_d_agg: vec![0.0f64; n_states],
             floor_buoyancy_base_next: DVector::zeros(n_states),
             floor_buoyancy_pre_u: DVector::zeros(n_inputs),
@@ -12907,6 +12918,7 @@ mod tests {
             surface_input_col: 1,
             zone_state_row: 0,
             zone_input_col: 0,
+            diagnostic_index: None,
             area_m2: 20.0,
             c_up_w_m2_k43: c_up,
             h_static_w_m2_k: h_static,
@@ -13218,6 +13230,7 @@ mod tests {
                 surface_input_col: 2,
                 zone_state_row: 0,
                 zone_input_col: 1,
+                diagnostic_index: None,
                 area_m2: 20.0,
                 c_up_w_m2_k43: 1.520,
                 h_static_w_m2_k: 0.948,

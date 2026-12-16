@@ -3621,12 +3621,73 @@ fn split_ground_foundation_walls(
         }
     }
 
+    // A declared ground-wall ID must name exactly one parsed surface. A
+    // walkout may not generate a sibling, but another wall with the same ID
+    // may, and an aperture reference cannot distinguish the two parents.
+    let mut id_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for bd in boundaries.iter() {
+        *id_counts.entry(bd.id.as_str()).or_default() += 1;
+    }
+    for (slot, &index) in wall_indices.iter().enumerate() {
+        if boundaries[index].exterior_zone != Some(ZoneType::Ground) {
+            continue;
+        }
+        if let Some(id) = element_id(wall_nodes[slot])
+            && id_counts.get(id.as_str()).copied() != Some(1)
+        {
+            return Err(HpxmlError::InvalidField {
+                path: "FoundationWall/SystemIdentifier",
+                system_kind: "FoundationWall",
+                system_id: id.clone(),
+                value_received: id,
+                reason: "the declared ground-wall ID is shared by multiple parsed surfaces, so \
+                         aperture and generated-sibling references are ambiguous"
+                    .into(),
+            });
+        }
+    }
+
+    // The parser's unidentified-wall fallback is not a usable aperture
+    // reference when more than one surface carries it. Reject that ambiguity
+    // before generating siblings: otherwise every matching wall loses the
+    // aperture area and the aperture ends up on the last sibling.
+    for (slot, &index) in wall_indices.iter().enumerate() {
+        if boundaries[index].exterior_zone != Some(ZoneType::Ground)
+            || element_id(wall_nodes[slot]).is_some()
+        {
+            continue;
+        }
+        let id = &boundaries[index].id;
+        if id_counts.get(id.as_str()).copied() != Some(1)
+            && (windows
+                .iter()
+                .any(|window| window.attached_to_wall_id.as_deref() == Some(id.as_str()))
+                || door_attachments
+                    .iter()
+                    .any(|attachment| attachment.wall_id == *id))
+        {
+            return Err(HpxmlError::InvalidField {
+                path: "FoundationWall/SystemIdentifier",
+                system_kind: "FoundationWall",
+                system_id: id.clone(),
+                value_received: id.clone(),
+                reason: "the unidentified ground-wall fallback ID is shared by multiple parsed \
+                         surfaces, so its aperture reference is ambiguous"
+                    .into(),
+            });
+        }
+    }
+
     let mut siblings = Vec::new();
     let mut boundary_ids: std::collections::HashSet<String> =
         boundaries.iter().map(|bd| bd.id.clone()).collect();
+    // Only siblings of unidentified walls may be disambiguated by position;
+    // declared duplicates were rejected above.
+    let mut generated_sibling_ids = std::collections::HashSet::new();
     let mut outdoor_parents: Vec<(String, String)> = Vec::new();
     for (slot, &index) in wall_indices.iter().enumerate() {
         let wall_node = wall_nodes[slot];
+        let unidentified = element_id(wall_node).is_none();
         let geometry = &geometries[slot];
         if let Some(name) = foundation_name {
             boundaries[index].construction_type = Some(name.to_string());
@@ -3689,7 +3750,13 @@ fn split_ground_foundation_walls(
             boundaries[index].foundation_depth_m = None;
             boundaries[index].foundation_wall_spec = Some(below_spec);
             let mut sibling = boundaries[index].clone();
-            let sibling_id = format!("{original_id}__above_grade");
+            let mut sibling_id = format!("{original_id}__above_grade");
+            if unidentified && generated_sibling_ids.contains(&sibling_id) {
+                // The parser's fallback ID is not unique. Disambiguate only
+                // a repeated generated ID by its stable boundary position;
+                // a collision with a declared surface still fails closed.
+                sibling_id = format!("{original_id}_{index}__above_grade");
+            }
             if !boundary_ids.insert(sibling_id.clone()) {
                 return Err(HpxmlError::InvalidField {
                     path: "FoundationWall",
@@ -3699,6 +3766,9 @@ fn split_ground_foundation_walls(
                     reason: "the generated above-grade sibling ID collides with another boundary"
                         .into(),
                 });
+            }
+            if unidentified {
+                generated_sibling_ids.insert(sibling_id.clone());
             }
             sibling.id = sibling_id.clone();
             sibling.area_m2 = above_net;
@@ -8386,6 +8456,106 @@ mod tests {
         assert_eq!(wall.insulation_details.as_deref(), Some("R9"));
     }
 
+    /// Multiple unidentified ground-coupled walls keep distinct generated
+    /// above-grade siblings instead of colliding on the parser's fallback ID.
+    #[test]
+    fn unidentified_ground_walls_generate_distinct_above_grade_siblings() {
+        let mut xml =
+            include_str!("../../../../tests/fixtures/parity/resstock_bldg0112631_24h/building.xml")
+                .to_string();
+        for index in 1..=6 {
+            xml = xml.replace(
+                &format!("<SystemIdentifier id='FoundationWall{index}'/>"),
+                "",
+            );
+        }
+
+        let building = crate::hpxml::parse_hpxml_str(&xml)
+            .expect("unidentified ground walls remain parseable");
+        let siblings: Vec<_> = building
+            .boundaries
+            .iter()
+            .filter(|boundary| {
+                boundary.boundary_type == BoundaryType::FoundationWall
+                    && boundary.exterior_zone == Some(ZoneType::Outdoor)
+            })
+            .collect();
+        assert_eq!(siblings.len(), 6);
+        let unique_ids: std::collections::HashSet<_> =
+            siblings.iter().map(|boundary| &boundary.id).collect();
+        assert_eq!(unique_ids.len(), siblings.len());
+    }
+
+    /// An aperture cannot identify one of several walls that all use the
+    /// parser's unidentified-wall fallback ID. Accepting the reference would
+    /// subtract the aperture from every wall and attach it to the last sibling.
+    #[test]
+    fn unidentified_wall_aperture_references_fail_closed() {
+        let second_wall = "<FoundationWall>\
+                           <InteriorAdjacentTo>basement - conditioned</InteriorAdjacentTo>\
+                           <ExteriorAdjacentTo>ground</ExteriorAdjacentTo>\
+                           <Area>600.0</Area><Height>8.0</Height>\
+                           <DepthBelowGrade>7.0</DepthBelowGrade></FoundationWall>";
+        let window = "<Window><SystemIdentifier id='AmbiguousBasementWindow'/>\
+                      <Area>10.0</Area><Azimuth>45</Azimuth><UFactor>0.33</UFactor>\
+                      <SHGC>0.45</SHGC><FractionOperable>0.5</FractionOperable>\
+                      <AttachedToWall idref='unknown'/></Window>";
+        let xml = include_str!("../../../../tests/fixtures/hpxml/ochre_samples/base.xml")
+            .replace("<SystemIdentifier id='FoundationWall1'/>", "")
+            .replace(
+                "</FoundationWalls>",
+                &format!("{second_wall}</FoundationWalls>"),
+            )
+            .replace("</Windows>", &format!("{window}</Windows>"));
+
+        let err = crate::hpxml::parse_hpxml_str(&xml)
+            .expect_err("an aperture reference to duplicated fallback IDs must fail closed");
+        assert!(err.to_string().contains("unknown"), "{err}");
+    }
+
+    /// Repeated declared IDs are not the parser's unidentified-wall fallback.
+    /// Their generated siblings and aperture references remain ambiguous, so
+    /// the split must retain its fail-closed collision behavior.
+    #[test]
+    fn duplicate_declared_ground_wall_ids_fail_closed() {
+        let xml =
+            include_str!("../../../../tests/fixtures/parity/resstock_bldg0112631_24h/building.xml")
+                .replace(
+                    "<SystemIdentifier id='FoundationWall2'/>",
+                    "<SystemIdentifier id='FoundationWall1'/>",
+                );
+
+        let err = crate::hpxml::parse_hpxml_str(&xml)
+            .expect_err("duplicate declared wall IDs must not be disambiguated silently");
+        let message = err.to_string();
+        assert!(
+            message.contains("FoundationWall1") && message.contains("ambiguous"),
+            "{message}"
+        );
+
+        // A walkout generates no second sibling, but its declared ID is just
+        // as ambiguous when another wall with that ID splits and an aperture
+        // references the shared name.
+        let walkout_duplicate = "<FoundationWall><SystemIdentifier id='FoundationWall1'/>\
+                                 <InteriorAdjacentTo>basement - conditioned</InteriorAdjacentTo>\
+                                 <ExteriorAdjacentTo>ground</ExteriorAdjacentTo>\
+                                 <Area>60.0</Area><Height>8.0</Height>\
+                                 <DepthBelowGrade>0.0</DepthBelowGrade></FoundationWall>";
+        let window = "<Window><SystemIdentifier id='BasementWindow'/><Area>10.0</Area>\
+                      <Azimuth>45</Azimuth><UFactor>0.33</UFactor><SHGC>0.45</SHGC>\
+                      <FractionOperable>0.5</FractionOperable>\
+                      <AttachedToWall idref='FoundationWall1'/></Window>";
+        let xml = include_str!("../../../../tests/fixtures/hpxml/ochre_samples/base.xml")
+            .replace(
+                "</FoundationWalls>",
+                &format!("{walkout_duplicate}</FoundationWalls>"),
+            )
+            .replace("</Windows>", &format!("{window}</Windows>"));
+        let err = crate::hpxml::parse_hpxml_str(&xml)
+            .expect_err("a walkout must not make a duplicate declared ID unambiguous");
+        assert!(err.to_string().contains("FoundationWall1"), "{err}");
+    }
+
     /// A ground-coupled wall with an above-grade strip splits into a
     /// below-grade wall and an outdoor sibling, apportioning the connected
     /// slab's exposed perimeter. In the garage fixture the basement slab's
@@ -8579,6 +8749,55 @@ mod tests {
             .iter()
             .find(|w| w.id == "BasementWindow")
             .expect("the basement window is parsed");
+        assert_eq!(
+            window.attached_to_wall_id.as_deref(),
+            Some("FoundationWall1__above_grade")
+        );
+    }
+
+    /// Perimeter apportionment scales the opaque notch, not the aperture
+    /// itself. OpenStudio-HPXML creates the full-size window beside the
+    /// exposed wall's scaled subsurface notch, so the two areas deliberately
+    /// differ when the exposed fraction is below one.
+    #[test]
+    fn an_aperture_on_an_apportioned_wall_keeps_its_full_area() {
+        let base = include_str!(
+            "../../../../tests/fixtures/hpxml/ochre_samples/base-enclosure-garage.xml"
+        );
+        let window = "<Window><SystemIdentifier id='BasementWindow'/><Area>10.0</Area>\
+                      <Azimuth>45</Azimuth><UFactor>0.33</UFactor><SHGC>0.45</SHGC>\
+                      <FractionOperable>0.5</FractionOperable>\
+                      <AttachedToWall idref='FoundationWall1'/></Window>";
+        let xml = base.replace("</Windows>", &format!("{window}</Windows>"));
+        let building = crate::hpxml::parse_hpxml_str(&xml).expect("the fixture parses");
+
+        let ft2 = 0.092_903_04;
+        // At f = 0.8, the 120 ft2 above-grade gross less the 8 ft2 notch
+        // leaves 112 ft2; the below-grade opaque area is 840 ft2.
+        let above = building
+            .boundaries
+            .iter()
+            .find(|b| b.id == "FoundationWall1__above_grade")
+            .expect("the above-grade sibling is emitted");
+        assert!((above.area_m2 - 112.0 * ft2).abs() < 1e-9);
+        assert!((above.subsurface_area_m2 - 8.0 * ft2).abs() < 1e-9);
+        let below = building
+            .boundaries
+            .iter()
+            .find(|b| b.id == "FoundationWall1")
+            .expect("the below-grade wall is emitted");
+        assert!((below.area_m2 - 840.0 * ft2).abs() < 1e-9);
+        assert!(
+            (below.area_m2 + above.area_m2 - 1190.0 * 0.8 * ft2).abs() < 1e-9,
+            "the exposed net opaque area is conserved"
+        );
+
+        let window = building
+            .windows
+            .iter()
+            .find(|w| w.id == "BasementWindow")
+            .expect("the basement window is parsed");
+        assert!((window.area_m2 - 10.0 * ft2).abs() < 1e-9);
         assert_eq!(
             window.attached_to_wall_id.as_deref(),
             Some("FoundationWall1__above_grade")

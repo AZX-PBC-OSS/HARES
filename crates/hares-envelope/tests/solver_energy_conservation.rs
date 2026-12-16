@@ -3,6 +3,11 @@
 //! These tests run the solver over extended periods and verify that the energy
 //! balance closes: the change in stored thermal energy must equal the net heat
 //! flow through the envelope (and HVAC, when active).
+//!
+//! Two cases read `ThermalSolver::port_receipt_w` / `port_receipt_gap_w`, whose
+//! fields and accessors are `cfg(any(test, debug_assertions))` on the library:
+//! a release build carries no receipt. Those two cases are gated on
+//! `debug_assertions`; the rest run in every profile.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -17,7 +22,11 @@ use hares_types::{
     DomainSolver, EnvironmentState, GridState, PortSlots, ThermalAccumulator, WeatherState, ZoneId,
     ZoneState,
 };
-use nalgebra::{DMatrix, DVector};
+use nalgebra::DMatrix;
+// The receipt cases below are the import's only users, and they exist only
+// under debug assertions (the accessor has no release counterpart).
+#[cfg(debug_assertions)]
+use nalgebra::DVector;
 
 mod common;
 
@@ -722,6 +731,7 @@ fn airflow_component_gains_close_at_the_committed_zone_temperature() {
 /// off. That environment- and state-driven transfer must not be attributed to
 /// an empty set of thermal ports.
 #[test]
+#[cfg(debug_assertions)]
 fn environment_driven_buoyancy_does_not_create_a_port_receipt() {
     let (mut solver, env, wiring) = common::floor_buoyancy_solver(DT_S, 24.0, 17.0, 20.0, true);
     common::warm_zone_above_slab(&mut solver, &env, DT_S, 400.0, 24);
@@ -762,6 +772,7 @@ fn environment_driven_buoyancy_does_not_create_a_port_receipt() {
 /// the outdoor node. The completed step must account for that `W_E` fraction
 /// exactly once in both the full-system balance and the port reconciliation.
 #[test]
+#[cfg(debug_assertions)]
 fn massless_window_direct_external_path_closes_energy_accounts() {
     use hares_envelope::boundary_rc::{
         BoundaryInput, ExteriorTarget, InteriorLwrMethod, PrecomputedRCLayer,

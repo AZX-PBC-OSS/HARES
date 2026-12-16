@@ -96,9 +96,9 @@ impl FoundationWallGeometry {
     /// Parse and validate one `<FoundationWall>`.
     ///
     /// `<Thickness>` and `<Height>`/`<DepthBelowGrade>` are read in HPXML's
-    /// units (thickness in inches, the other two in feet). A negative
-    /// `DepthBelowGrade`, or one above the (defaulted) wall height, fails
-    /// closed naming the wall.
+    /// units (thickness in inches, the other two in feet). A non-positive
+    /// height, a negative `DepthBelowGrade`, or a depth above the (defaulted)
+    /// wall height fails closed naming the wall.
     pub(super) fn parse(node: &XmlNode) -> Result<Self, HpxmlError> {
         let id = element_id(node);
         let interior_adjacent_to = adjacency(node, &INTERIOR_ADJACENT_TO);
@@ -141,6 +141,15 @@ fn validate_depth(
     depth_below_grade_m: f64,
     height_m: f64,
 ) -> Result<(), HpxmlError> {
+    if !height_m.is_finite() || height_m <= 0.0 {
+        return Err(HpxmlError::InvalidField {
+            path: "FoundationWall/Height",
+            system_kind: "FoundationWall",
+            system_id: id.unwrap_or("unknown").to_string(),
+            value_received: height_m.to_string(),
+            reason: "the wall height must be finite and positive".into(),
+        });
+    }
     if depth_below_grade_m >= 0.0 && depth_below_grade_m <= height_m {
         return Ok(());
     }
@@ -622,6 +631,24 @@ mod tests {
         );
         assert!((geometry.effective_height_m - 0.3048).abs() < 1e-12);
         assert!((geometry.depth_below_grade_m - 0.3048).abs() < 1e-12);
+    }
+
+    /// A zero-height wall is not a walkout: its geometry is invalid even
+    /// when the burial depth is also zero.
+    #[test]
+    fn zero_height_fails_closed() {
+        let err = FoundationWallGeometry::parse(&node(
+            "<FoundationWall><SystemIdentifier id='W1'/>\
+             <Area units='ft2'>60</Area><Height units='ft'>0</Height>\
+             <DepthBelowGrade units='ft'>0</DepthBelowGrade></FoundationWall>",
+        ))
+        .expect_err("a zero-height wall must fail");
+        let shown = err.to_string();
+        assert!(shown.contains("W1"), "the error names the wall: {shown}");
+        assert!(
+            shown.contains("Height"),
+            "the error names the height: {shown}"
+        );
     }
 
     /// A negative burial depth fails closed naming the wall.

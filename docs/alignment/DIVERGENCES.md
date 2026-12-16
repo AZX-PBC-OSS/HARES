@@ -2521,15 +2521,17 @@ the references' differing scopes.
   OpenStudio-HPXML v1.12.0 `<Type>` structures, the interior finish, and the
   exterior/interior insulation intervals intersected with the strip), splits
   only a ground-coupled wall into a below-grade boundary and an outdoor
-  above-grade sibling, preserves the net opaque area exactly, subtracts
+  above-grade sibling, preserves the exposed net opaque area after the
+  connected slab's perimeter apportionment, subtracts
   attached windows and doors from the above-grade strip first, and
   reattaches the apertures to the sibling. `iso13370_foundation_wall_steady_state`
   forms `U_bw` with `R_si_wall = 0.13 m^2*K/W`, `d_eff = min(d_t, d_w)`, and
   a massless `R_fictitious = 1 / U_bw - R_si_wall - R_wall` with no separate
-  exterior film; `iso13370_foundation_wall_group_periodic` computes the
-  Annex H periodic term once per connected slab/basement group and
-  distributes it by steady-state conductance, so a multi-wall basement does
-  not receive one perimeter term per wall. The dwelling reports the wall
+  exterior film. Each member's own burial depth drives its steady-state
+  `U_bw`; `iso13370_foundation_wall_group_periodic` computes the Annex H
+  periodic term once per connected slab/basement group from the resolved
+  slab depth and distributes it by steady-state conductance, so a multi-wall
+  basement does not receive one perimeter term per wall. The dwelling reports the wall
   under `RValueSource::FoundationWallIso13370` and excludes the below-grade
   strip from `EnvelopeScales`.
 - **Justification:** class (a) with a class (b) component. OCHRE's static
@@ -2571,6 +2573,8 @@ the references' differing scopes.
   (`star_mesh_foundation_walls_match_the_iso_ground_group`,
   `ground_foundation_wall_resolves_through_iso13370_ground_model`,
   `unrelated_conditioned_slab_does_not_change_the_basement_ground_model`),
+  `crates/hares-core/src/dwelling/envelope_lut.rs`
+  (`connected_walls_keep_their_own_steady_state_burial_depths`),
   `frame_golden compare-all` (default and `-F dst`), and the OCHRE parity
   suite.
 
@@ -2594,8 +2598,10 @@ the references' differing scopes.
   `W_I`, `M_FE`, and the Thevenin terms, the slab's existing input column is
   filled with `W_I[:, s] / C_i`, and its interior radiant fraction is one so
   the solar and radiant ports deposit once. The zone-air balance accounting
-  includes every input column with a nonzero `B_d` row, so
-  `zone_air_balance_residual_w` closes to zero. When the reconstructed
+  includes every input column with a nonzero `B_d` row, so the direct Norton
+  surface columns add no spurious `zone_air_balance_residual_w`. The
+  inside-face floor heat-gain diagnostic uses the same corrected Schur
+  surface, so it includes the projected transfer. When the reconstructed
   surface temperature (including the `R_th_ss Q_s` lift) exceeds the zone
   air, a conservative backward-Euler TARP upward projection (`h_up = c_up
   dT^(1/3)`, `c_up = 9.482 / (7.238 - |cos(tilt)|)`) transfers equal and
@@ -2603,7 +2609,9 @@ the references' differing scopes.
   surface-air difference. The static film, the ZOH/LU reuse, and winter
   stratification are untouched; `ScriptF`, every non-slab surface, dirt and
   unconditioned slabs, and the synthetic BESTEST `Floor` boundaries keep the
-  established divider.
+  established divider. Design-day window solar follows the same prepared
+  interior distribution, and sizing applies the projection and ideal-capacity
+  fold against a scratch solver.
 - **Justification:** class (b) with a class (a) component. The omitted
   radiation path and the never-engaged upward convection were HARES defects;
   the deeper upstream reference is EnergyPlus's full surface convection
@@ -2625,7 +2633,9 @@ the references' differing scopes.
   (`star_mesh_slab_wires_exact_schur_injection_and_floor_buoyancy`,
   `two_conditioned_slabs_carry_cross_surface_coupling`,
   `exact_schur_and_buoyancy_are_limited_to_star_mesh_slabs`),
-  `crates/hares-envelope/tests/solver_energy_conservation.rs` (the First-Law
-  identity and warm/cold regimes), `crates/hares-core/tests/whole_step_allocation.rs`
+  `crates/hares-envelope/tests/thermal_pathway_physics.rs` (the First-Law
+  identity, warm/cold regimes, `floor_heat_gain_includes_the_projected_upward_flux`,
+  and `cooling_design_day_applies_solar_driven_floor_buoyancy`),
+  `crates/hares-core/tests/whole_step_allocation.rs`
   (zero hot-loop allocation), and `frame_golden compare-all` (default and
   `-F dst`).

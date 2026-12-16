@@ -839,6 +839,7 @@ fn foundation_wall_group_periodic_matches_shallow_and_deep_oracles() {
         let members = [wall_spec(1.0, 0.234_179_345, None)];
         let group = iso13370_foundation_wall_group_periodic(&FoundationWallGroupInput {
             members: &members,
+            member_burial_depths_m: &[burial_depth_m],
             exposed_perimeter_m: None,
             burial_depth_m,
             soil_conductivity_w_m_k: WALL_ORACLE_SOIL_CONDUCTIVITY_W_M_K,
@@ -869,6 +870,7 @@ fn foundation_wall_shallow_equivalent_depth_exceeds_wall_depth() {
     let members = [wall_spec(1.0, 0.234_179_345, None)];
     let group = iso13370_foundation_wall_group_periodic(&FoundationWallGroupInput {
         members: &members,
+        member_burial_depths_m: &[0.30],
         exposed_perimeter_m: None,
         burial_depth_m: 0.30,
         soil_conductivity_w_m_k: WALL_ORACLE_SOIL_CONDUCTIVITY_W_M_K,
@@ -885,6 +887,7 @@ fn foundation_wall_group_periodic_matches_r10_oracle() {
     let members = [wall_spec(64.8, 1.995_011, Some(1.188_291))];
     let group = iso13370_foundation_wall_group_periodic(&FoundationWallGroupInput {
         members: &members,
+        member_burial_depths_m: &[1.8],
         exposed_perimeter_m: Some(36.0),
         burial_depth_m: 1.8,
         soil_conductivity_w_m_k: WALL_ORACLE_SOIL_CONDUCTIVITY_W_M_K,
@@ -909,6 +912,7 @@ fn foundation_wall_group_uses_one_perimeter_term_for_multiple_walls() {
     let members = [wall_spec(30.0, 0.5, None), wall_spec(50.0, 1.0, None)];
     let group = iso13370_foundation_wall_group_periodic(&FoundationWallGroupInput {
         members: &members,
+        member_burial_depths_m: &[1.5, 1.5],
         exposed_perimeter_m: Some(40.0),
         burial_depth_m: 1.5,
         soil_conductivity_w_m_k: WALL_ORACLE_SOIL_CONDUCTIVITY_W_M_K,
@@ -943,6 +947,7 @@ fn foundation_wall_group_uses_one_perimeter_term_for_multiple_walls() {
     let combined = [wall_spec(80.0, area_harmonic_r, None)];
     let single = iso13370_foundation_wall_group_periodic(&FoundationWallGroupInput {
         members: &combined,
+        member_burial_depths_m: &[1.5],
         exposed_perimeter_m: Some(40.0),
         burial_depth_m: 1.5,
         soil_conductivity_w_m_k: WALL_ORACLE_SOIL_CONDUCTIVITY_W_M_K,
@@ -953,10 +958,64 @@ fn foundation_wall_group_uses_one_perimeter_term_for_multiple_walls() {
 }
 
 #[test]
+fn foundation_wall_group_uses_member_depths_for_steady_state() {
+    let members = [wall_spec(30.0, 0.5, None), wall_spec(50.0, 1.0, None)];
+    let member_burial_depths_m = [0.6, 2.4];
+    let group = iso13370_foundation_wall_group_periodic(&FoundationWallGroupInput {
+        members: &members,
+        member_burial_depths_m: &member_burial_depths_m,
+        exposed_perimeter_m: Some(40.0),
+        burial_depth_m: 1.5,
+        soil_conductivity_w_m_k: WALL_ORACLE_SOIL_CONDUCTIVITY_W_M_K,
+        soil_diffusivity_m2_per_day: WALL_ORACLE_SOIL_DIFFUSIVITY_M2_PER_DAY,
+    })
+    .expect("mixed member depths are valid");
+
+    for ((spec, &depth), member) in members
+        .iter()
+        .zip(&member_burial_depths_m)
+        .zip(&group.members)
+    {
+        let expected =
+            iso13370_foundation_wall_steady_state(spec, depth, WALL_ORACLE_SOIL_CONDUCTIVITY_W_M_K)
+                .expect("each member's own depth is valid");
+        assert_eq!(member.steady_state, expected);
+    }
+    let delta = oracle_delta_m();
+    let area_harmonic_r = (30.0 + 50.0) / (30.0 / 0.5 + 50.0 / 1.0);
+    let d_w_group = WALL_ORACLE_SOIL_CONDUCTIVITY_W_M_K * (0.13 + area_harmonic_r + 0.04);
+    let expected_h_pe = 0.37
+        * 40.0
+        * WALL_ORACLE_SOIL_CONDUCTIVITY_W_M_K
+        * 2.0
+        * (1.0 - libm::exp(-1.5 / delta))
+        * libm::log(delta / d_w_group + 1.0);
+    assert_close(group.h_pe_group_w_per_k, expected_h_pe, 1e-9);
+
+    let err = iso13370_foundation_wall_group_periodic(&FoundationWallGroupInput {
+        members: &members,
+        member_burial_depths_m: &[1.5],
+        exposed_perimeter_m: Some(40.0),
+        burial_depth_m: 1.5,
+        soil_conductivity_w_m_k: WALL_ORACLE_SOIL_CONDUCTIVITY_W_M_K,
+        soil_diffusivity_m2_per_day: WALL_ORACLE_SOIL_DIFFUSIVITY_M2_PER_DAY,
+    })
+    .expect_err("parallel member and depth slices must have equal lengths");
+    assert_eq!(
+        err,
+        FoundationWallGroundError::MemberDepthCountMismatch {
+            members: 2,
+            depths: 1,
+        }
+    );
+}
+
+#[test]
 fn foundation_wall_singleton_fallback_uses_area_over_depth_perimeter() {
     let members = [wall_spec(24.0, 0.6, None)];
     let fallback = iso13370_foundation_wall_group_periodic(&FoundationWallGroupInput {
         members: &members,
+        member_burial_depths_m: &[1.2],
         exposed_perimeter_m: None,
         burial_depth_m: 1.2,
         soil_conductivity_w_m_k: WALL_ORACLE_SOIL_CONDUCTIVITY_W_M_K,
@@ -965,6 +1024,7 @@ fn foundation_wall_singleton_fallback_uses_area_over_depth_perimeter() {
     .expect("the singleton fallback group is valid");
     let explicit = iso13370_foundation_wall_group_periodic(&FoundationWallGroupInput {
         members: &members,
+        member_burial_depths_m: &[1.2],
         exposed_perimeter_m: Some(24.0 / 1.2),
         burial_depth_m: 1.2,
         soil_conductivity_w_m_k: WALL_ORACLE_SOIL_CONDUCTIVITY_W_M_K,
@@ -993,6 +1053,7 @@ fn foundation_wall_group_periodic_is_additive_with_slab_ground() {
     ];
     let group = iso13370_foundation_wall_group_periodic(&FoundationWallGroupInput {
         members: &members,
+        member_burial_depths_m: &[2.13, 2.13],
         exposed_perimeter_m: Some(36.0),
         burial_depth_m: 2.13,
         soil_conductivity_w_m_k: DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
@@ -1040,6 +1101,7 @@ fn foundation_wall_group_harmonic_resistance_admits_zero_resistance_members() {
     let members = [wall_spec(30.0, 0.0, None), wall_spec(50.0, 1.0, None)];
     let group = iso13370_foundation_wall_group_periodic(&FoundationWallGroupInput {
         members: &members,
+        member_burial_depths_m: &[1.5, 1.5],
         exposed_perimeter_m: Some(40.0),
         burial_depth_m: 1.5,
         soil_conductivity_w_m_k: WALL_ORACLE_SOIL_CONDUCTIVITY_W_M_K,
@@ -1115,6 +1177,7 @@ fn foundation_wall_group_fails_closed_on_invalid_group_inputs() {
     // An empty group has no walls to couple.
     let err = iso13370_foundation_wall_group_periodic(&FoundationWallGroupInput {
         members: &empty,
+        member_burial_depths_m: &[],
         exposed_perimeter_m: Some(36.0),
         burial_depth_m: 1.5,
         soil_conductivity_w_m_k: WALL_ORACLE_SOIL_CONDUCTIVITY_W_M_K,
@@ -1127,6 +1190,7 @@ fn foundation_wall_group_fails_closed_on_invalid_group_inputs() {
     let two = [valid_member, valid_member];
     let err = iso13370_foundation_wall_group_periodic(&FoundationWallGroupInput {
         members: &two,
+        member_burial_depths_m: &[1.5, 1.5],
         exposed_perimeter_m: None,
         burial_depth_m: 1.5,
         soil_conductivity_w_m_k: WALL_ORACLE_SOIL_CONDUCTIVITY_W_M_K,
@@ -1142,6 +1206,7 @@ fn foundation_wall_group_fails_closed_on_invalid_group_inputs() {
     let one = [wall_spec(1.0, 0.6, None)];
     let err = iso13370_foundation_wall_group_periodic(&FoundationWallGroupInput {
         members: &one,
+        member_burial_depths_m: &[0.30],
         exposed_perimeter_m: Some(1000.0),
         burial_depth_m: 0.30,
         soil_conductivity_w_m_k: WALL_ORACLE_SOIL_CONDUCTIVITY_W_M_K,
@@ -1157,6 +1222,7 @@ fn foundation_wall_group_fails_closed_on_invalid_group_inputs() {
     // periodic path entirely.
     let err = iso13370_foundation_wall_group_periodic(&FoundationWallGroupInput {
         members: &one,
+        member_burial_depths_m: &[1.5],
         exposed_perimeter_m: Some(36.0),
         burial_depth_m: 1.5,
         soil_conductivity_w_m_k: WALL_ORACLE_SOIL_CONDUCTIVITY_W_M_K,
@@ -1171,6 +1237,7 @@ fn foundation_wall_group_fails_closed_on_invalid_group_inputs() {
     // A non-positive group soil parameter is named in the error.
     let err = iso13370_foundation_wall_group_periodic(&FoundationWallGroupInput {
         members: &one,
+        member_burial_depths_m: &[1.5],
         exposed_perimeter_m: Some(36.0),
         burial_depth_m: 1.5,
         soil_conductivity_w_m_k: WALL_ORACLE_SOIL_CONDUCTIVITY_W_M_K,
@@ -1188,6 +1255,7 @@ fn foundation_wall_group_fails_closed_on_invalid_group_inputs() {
     for perimeter in [f64::NAN, 0.0, -1.0] {
         let err = iso13370_foundation_wall_group_periodic(&FoundationWallGroupInput {
             members: &one,
+            member_burial_depths_m: &[1.5],
             exposed_perimeter_m: Some(perimeter),
             burial_depth_m: 1.5,
             soil_conductivity_w_m_k: WALL_ORACLE_SOIL_CONDUCTIVITY_W_M_K,
@@ -1211,6 +1279,7 @@ fn foundation_wall_group_rejects_non_finite_equivalent_depth() {
     let members = [wall_spec(8.9e307, 0.6, None), wall_spec(8.9e307, 0.6, None)];
     let err = iso13370_foundation_wall_group_periodic(&FoundationWallGroupInput {
         members: &members,
+        member_burial_depths_m: &[0.30, 0.30],
         exposed_perimeter_m: Some(1.0),
         burial_depth_m: 0.30,
         soil_conductivity_w_m_k: WALL_ORACLE_SOIL_CONDUCTIVITY_W_M_K,

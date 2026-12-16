@@ -688,9 +688,9 @@ pub const HPXML_INTERIOR_WALL_FILM_R_M2_K_W: f64 = 0.119755;
 /// Every field is SI. `r_wall_m2_k_w` is the real wall build-up (structure,
 /// interior finish, and insulation) excluding both surface films and the soil
 /// outside; [`iso13370_foundation_wall_steady_state`] adds the ISO interior
-/// wall film and the exterior soil path. Burial depth and soil properties are
-/// site parameters shared by a basement group, so they are passed alongside
-/// this spec rather than duplicated into it.
+/// wall film and the exterior soil path. Each member's burial depth is
+/// supplied separately, and the group's soil properties are passed alongside
+/// the member specs rather than duplicated into them.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FoundationWallGroundSpec {
     /// Below-grade wall area [m^2].
@@ -730,16 +730,20 @@ pub struct FoundationWallMemberThermal {
 /// Pure-SI inputs for the ISO 13370 Annex H whole-basement periodic coupling.
 ///
 /// A basement group is one connected slab/basement with a shared exposed
-/// perimeter, burial depth, and soil. Members are the below-grade walls
-/// connected to it.
+/// perimeter, periodic-group depth, and soil. Members are the below-grade
+/// walls connected to it; each retains its own steady-state burial depth.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FoundationWallGroupInput<'a> {
     /// Below-grade member walls of one connected basement.
     pub members: &'a [FoundationWallGroundSpec],
+    /// Each member wall's own burial depth `[m]`, parallel to `members`.
+    /// These depths drive the members' steady-state `U_bw` values.
+    pub member_burial_depths_m: &'a [f64],
     /// Exposed perimeter of the connected slab `[m]`. `None` selects the
     /// singleton fallback `P = A_bg / z`, which requires exactly one member.
     pub exposed_perimeter_m: Option<f64>,
-    /// Resolved burial depth of the basement group `[m]`.
+    /// Resolved burial depth of the basement group `[m]`, used only by the
+    /// whole-basement periodic term.
     pub burial_depth_m: f64,
     /// Soil thermal conductivity [W/(m*K)].
     pub soil_conductivity_w_m_k: f64,
@@ -823,6 +827,14 @@ pub enum FoundationWallGroundError {
     /// The group declared no member walls.
     #[error("a foundation wall group must contain at least one member wall")]
     EmptyGroup,
+    /// The member and member-depth slices have different lengths.
+    #[error("foundation wall group has {members} members but {depths} member burial depths")]
+    MemberDepthCountMismatch {
+        /// Number of member walls supplied.
+        members: usize,
+        /// Number of member burial depths supplied.
+        depths: usize,
+    },
     /// The singleton perimeter fallback needs exactly one member wall.
     #[error("the singleton perimeter fallback requires exactly one wall, got {count}")]
     SingletonFallbackRequiresSingleWall {
@@ -930,8 +942,9 @@ pub fn iso13370_foundation_wall_steady_state(
 /// # Errors
 ///
 /// Returns [`FoundationWallGroundError`] for non-finite, non-positive, or
-/// negative inputs, an empty group, a singleton perimeter fallback with more
-/// than one wall, a non-positive or non-finite derived periodic conductance, a
+/// negative inputs, an empty group or mismatched member-depth slices, a
+/// singleton perimeter fallback with more than one wall, a non-positive or
+/// non-finite derived periodic conductance, a
 /// periodic conductance above the group steady-state conductance, and a
 /// non-finite equivalent ground depth.
 pub fn iso13370_foundation_wall_group_periodic(
@@ -951,6 +964,12 @@ pub fn iso13370_foundation_wall_group_periodic(
     )?;
     if input.members.is_empty() {
         return Err(FoundationWallGroundError::EmptyGroup);
+    }
+    if input.member_burial_depths_m.len() != input.members.len() {
+        return Err(FoundationWallGroundError::MemberDepthCountMismatch {
+            members: input.members.len(),
+            depths: input.member_burial_depths_m.len(),
+        });
     }
     let exposed_perimeter_m = match input.exposed_perimeter_m {
         Some(perimeter_m) => {
@@ -974,10 +993,10 @@ pub fn iso13370_foundation_wall_group_periodic(
     let mut area_sum = 0.0;
     let mut area_over_r_sum = 0.0;
     let mut h_ss_group = 0.0;
-    for spec in input.members {
+    for (spec, &member_burial_depth_m) in input.members.iter().zip(input.member_burial_depths_m) {
         let steady_state = iso13370_foundation_wall_steady_state(
             spec,
-            input.burial_depth_m,
+            member_burial_depth_m,
             input.soil_conductivity_w_m_k,
         )?;
         area_sum += spec.area_m2;

@@ -1065,6 +1065,42 @@ fn sunlit_floor_buoyancy_activates_above_a_cold_concrete_core() {
     );
 }
 
+/// The inside-face floor heat-gain column uses the same corrected Schur
+/// surface as the state step, so it includes the projected upward flux rather
+/// than stopping at the legacy two-path diagnostic.
+#[test]
+fn floor_heat_gain_includes_the_projected_upward_flux() {
+    let (mut solver, env, wiring) = common::floor_buoyancy_solver(DT_S, 24.0, 17.0, 20.0, true);
+    common::warm_zone_above_slab(&mut solver, &env, DT_S, 400.0, 24);
+
+    let update = solver
+        .resolve_new(
+            &common::radiant_ports(2_000.0),
+            &env,
+            Duration::from_secs_f64(DT_S),
+        )
+        .unwrap();
+    let t_zone = zone_temp(&update);
+    let u = solver.last_u_debug();
+    let mut t_surface = wiring.schur.r_th_k_w * u[wiring.surface_col];
+    for &(row, weight) in &wiring.schur.state_weights {
+        t_surface += weight * solver.state_vector()[row];
+    }
+    for &(col, weight) in &wiring.schur.ext_weights {
+        t_surface += weight * u[col];
+    }
+    assert!(wiring.schur.cross_r_th_k_w.is_empty());
+    let corrected_delta = t_surface - t_zone;
+    assert!(corrected_delta > 0.0);
+    let expected_w = 0.948 * 20.0 * corrected_delta + u[wiring.zone_col];
+    assert!(
+        (solver.component_gains().floor_heat_gain_w - expected_w).abs() < 1e-9,
+        "floor heat gain must equal static film flux plus the projected transfer: \
+         actual={} W, expected={expected_w} W",
+        solver.component_gains().floor_heat_gain_w
+    );
+}
+
 /// Without a radiant source the cold concrete core leaves the surface cooler
 /// than the zone air, so the projection is a strict no-op: neither column
 /// moves.
@@ -1167,6 +1203,45 @@ fn floor_buoyancy_ideal_capacity_lands_on_target() {
     );
 }
 
+/// Cooling capacity uses the same nonlinear fold with the opposite HVAC sign:
+/// upward floor buoyancy offsets part of the cooling the equipment must supply,
+/// and the delivered share still lands on target after integration.
+#[test]
+fn floor_buoyancy_ideal_cooling_capacity_lands_on_target() {
+    let (mut solver, env, wiring) = common::floor_buoyancy_solver(DT_S, 24.0, 17.0, 20.0, true);
+    common::warm_zone_above_slab(&mut solver, &env, DT_S, 400.0, 24);
+    let target_c = 22.0;
+    let mut ports = common::radiant_ports(2000.0);
+    ports.thermal[0].add(400.0, 0.0, 0.0, hares_types::ThermalCategory::InternalGain);
+    solver.prepare_inputs(&ports, &env).unwrap();
+
+    let capacity_w = solver.solve_ideal_capacity_for_target(ZONE, target_c);
+    assert!(
+        capacity_w < 0.0,
+        "the warm sunlit zone must require cooling, got {capacity_w} W"
+    );
+    ports.thermal[0].add(
+        capacity_w,
+        0.0,
+        0.0,
+        hares_types::ThermalCategory::HvacCooling,
+    );
+
+    let mut out = hares_types::DomainUpdate::empty(hares_types::THERMAL);
+    solver.integrate(&ports, &env, &mut out).unwrap();
+    let integrated_zone_input = solver.last_u_debug()[wiring.zone_col];
+    assert!(
+        integrated_zone_input > capacity_w + 400.0,
+        "integration must add upward floor buoyancy to the delivered cooling share"
+    );
+    let actual_c = zone_temp(&out);
+    assert!(
+        (actual_c - target_c).abs() < 1e-9,
+        "ideal cooling must land on target with buoyancy active: \
+         target={target_c}, actual={actual_c}, capacity={capacity_w}"
+    );
+}
+
 /// The projection is contraction-stable at 60 s, 300 s and 3600 s timesteps:
 /// the corrected surface-air difference never amplifies, so a long run under a
 /// strong radiant source stays bounded and the transfer remains a cooling
@@ -1231,6 +1306,119 @@ fn cooling_design_day_applies_upward_floor_buoyancy() {
         with > without,
         "upward floor buoyancy must increase the design cooling load: \
          with={with} W, without={without} W"
+    );
+}
+
+/// Cooling sizing must distribute transmitted window solar onto the slab
+/// before applying buoyancy. A cold design day isolates that path from the
+/// warm-ground activation covered above.
+#[test]
+fn cooling_design_day_applies_solar_driven_floor_buoyancy() {
+    let site = hares_envelope::thermal_solver::SiteLocation {
+        latitude_deg: 39.7,
+        longitude_deg: -105.0,
+        elevation_m: 0.0,
+    };
+    let (with_buoyancy, _, _) = common::floor_buoyancy_solver(DT_S, 24.0, 17.0, 20.0, true);
+    let (without_buoyancy, _, _) = common::floor_buoyancy_solver(DT_S, 24.0, 17.0, 20.0, false);
+
+    let with = with_buoyancy
+        .autosize_design_day_cooling(ZONE, 23.9, 20.0, site, 0.0)
+        .unwrap();
+    let without = without_buoyancy
+        .autosize_design_day_cooling(ZONE, 23.9, 20.0, site, 0.0)
+        .unwrap();
+
+    assert!(
+        with > without,
+        "transmitted window solar must warm the slab and increase cooling through \
+         upward buoyancy: with={with} W, without={without} W"
+    );
+}
+
+/// The inward-absorbed window share belongs to zone air, just as in the
+/// runtime solar pass. A separate, otherwise unused window solar column must
+/// not make that energy disappear from design-day sizing.
+#[test]
+fn cooling_design_day_routes_absorbed_window_solar_to_zone_air() {
+    let site = hares_envelope::thermal_solver::SiteLocation {
+        latitude_deg: 39.7,
+        longitude_deg: -105.0,
+        elevation_m: 0.0,
+    };
+    let (separate, _, _) = common::floor_buoyancy_solver_with_window_column(
+        DT_S,
+        24.0,
+        17.0,
+        20.0,
+        true,
+        common::WindowSolarMode::SeparateColumn,
+        0.8,
+    );
+    let (shared, _, _) = common::floor_buoyancy_solver_with_window_column(
+        DT_S,
+        24.0,
+        17.0,
+        20.0,
+        true,
+        common::WindowSolarMode::SharedColumn,
+        0.8,
+    );
+
+    let separate_load = separate
+        .autosize_design_day_cooling(ZONE, 23.9, 20.0, site, 0.0)
+        .unwrap();
+    let shared_load = shared
+        .autosize_design_day_cooling(ZONE, 23.9, 20.0, site, 0.0)
+        .unwrap();
+
+    assert_eq!(
+        separate_load.to_bits(),
+        shared_load.to_bits(),
+        "equivalent window routing must produce the same design-day load: \
+         separate={separate_load}, shared={shared_load}"
+    );
+}
+
+/// Increasing the window's inward-absorbed share must increase the cooling
+/// design load; it may not vanish when the zone-sensible column is solved.
+#[test]
+fn cooling_design_day_counts_inward_absorbed_window_solar() {
+    let site = hares_envelope::thermal_solver::SiteLocation {
+        latitude_deg: 39.7,
+        longitude_deg: -105.0,
+        elevation_m: 0.0,
+    };
+    let (lower, _, _) = common::floor_buoyancy_solver_with_window_column(
+        DT_S,
+        24.0,
+        17.0,
+        20.0,
+        true,
+        common::WindowSolarMode::SharedColumnWithoutDistribution,
+        0.6,
+    );
+    let (higher, _, _) = common::floor_buoyancy_solver_with_window_column(
+        DT_S,
+        24.0,
+        17.0,
+        20.0,
+        true,
+        common::WindowSolarMode::SharedColumnWithoutDistribution,
+        0.8,
+    );
+
+    let lower_load = lower
+        .autosize_design_day_cooling(ZONE, 23.9, 20.0, site, 0.0)
+        .unwrap();
+    let higher_load = higher
+        .autosize_design_day_cooling(ZONE, 23.9, 20.0, site, 0.0)
+        .unwrap();
+
+    assert!(
+        higher_load > lower_load,
+        "a larger inward-absorbed window share must increase cooling sizing: \
+         lower={lower_load}, higher={higher_load}"
     );
 }
 
@@ -1454,6 +1642,7 @@ fn two_coupled_slabs_project_sequentially_and_conserve() {
         surface_input_col: surface_col,
         zone_state_row: 0,
         zone_input_col: 1,
+        diagnostic_index: None,
         area_m2: 20.0,
         c_up_w_m2_k43: c_up,
         h_static_w_m2_k: h_static,

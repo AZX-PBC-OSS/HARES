@@ -710,6 +710,44 @@ fn foundation_wall_concrete_conductivity_w_m_k() -> f64 {
 /// declares no material layers.
 const DEFAULT_FOUNDATION_WALL_THICKNESS_M: f64 = 0.2032;
 
+/// One connected slab's resolved ISO ground inputs, held until a ground wall
+/// actually consumes its group.
+struct ConnectedSlabGround {
+    boundary_id: String,
+    d_t_m: f64,
+    burial_depth_m: f64,
+    exposed_perimeter_m: f64,
+}
+
+/// The value every slab in one connected foundation group must share, or a
+/// contextual error naming the slab that disagrees.
+///
+/// The group's reduced ISO 13370 model carries a single characteristic
+/// dimension and burial depth. Slabs that disagree on either are ambiguous
+/// geometry, so the wall model fails closed rather than silently taking
+/// whichever slab appears first in the boundary list.
+fn shared_slab_value(
+    slabs: &[ConnectedSlabGround],
+    value: impl Fn(&ConnectedSlabGround) -> f64,
+    field: &str,
+) -> super::Result<f64> {
+    let first = slabs
+        .first()
+        .expect("a recorded slab group holds at least one slab");
+    let reference = value(first);
+    for slab in &slabs[1..] {
+        let candidate = value(slab);
+        if candidate != reference {
+            return Err(HaresError::Dwelling(format!(
+                "connected slabs in one foundation group disagree on {field}: \
+                 boundary '{}' has {candidate}, while '{}' has {reference}",
+                slab.boundary_id, first.boundary_id
+            )));
+        }
+    }
+    Ok(reference)
+}
+
 /// Resolve every ground-coupled foundation wall's ISO 13370 model, grouped by
 /// connected HPXML space so the whole-basement periodic term is computed once
 /// per connected slab/basement group.
@@ -718,14 +756,13 @@ fn resolve_ground_foundation_walls(
 ) -> super::Result<std::collections::HashMap<usize, GroundWallThermal>> {
     use hares_input::hpxml::{BoundaryType, ZoneType};
 
-    // The connected slabs' characteristic dimension, exposed perimeter, and
-    // burial depth per raw HPXML space (or per zone for programmatic input).
-    let mut slab_d_t: std::collections::HashMap<FoundationGroundGroup, f64> =
-        std::collections::HashMap::new();
-    let mut slab_perimeter: std::collections::HashMap<FoundationGroundGroup, f64> =
-        std::collections::HashMap::new();
-    let mut slab_burial_depth: std::collections::HashMap<FoundationGroundGroup, f64> =
-        std::collections::HashMap::new();
+    // Every connected slab's characteristic dimension, burial depth, and
+    // exposed perimeter per raw HPXML space (or per zone for programmatic
+    // input), validated only when a ground wall consumes the group.
+    let mut slab_groups: std::collections::HashMap<
+        FoundationGroundGroup,
+        Vec<ConnectedSlabGround>,
+    > = std::collections::HashMap::new();
     for bd in &building.boundaries {
         if bd.boundary_type != BoundaryType::Slab {
             continue;
@@ -733,11 +770,15 @@ fn resolve_ground_foundation_walls(
         let (ground_input, thermal) = resolve_slab_ground(building, bd)
             .map_err(|err| HaresError::Dwelling(format!("slab boundary '{}': {err}", bd.id)))?;
         if let Some(group) = slab_ground_group(bd) {
-            slab_d_t.entry(group.clone()).or_insert(thermal.d_t_m);
-            slab_burial_depth
-                .entry(group.clone())
-                .or_insert(ground_input.burial_depth_m);
-            *slab_perimeter.entry(group).or_default() += ground_input.exposed_perimeter_m;
+            slab_groups
+                .entry(group)
+                .or_default()
+                .push(ConnectedSlabGround {
+                    boundary_id: bd.id.clone(),
+                    d_t_m: thermal.d_t_m,
+                    burial_depth_m: ground_input.burial_depth_m,
+                    exposed_perimeter_m: ground_input.exposed_perimeter_m,
+                });
         }
     }
 
@@ -749,7 +790,7 @@ fn resolve_ground_foundation_walls(
             && bd.area_m2 > 0.0
         {
             let connected = wall_ground_group(bd);
-            let group = if slab_perimeter.contains_key(&connected) {
+            let group = if slab_groups.contains_key(&connected) {
                 connected
             } else {
                 FoundationGroundGroup::Wall(index)
@@ -760,30 +801,45 @@ fn resolve_ground_foundation_walls(
 
     let mut out = std::collections::HashMap::new();
     for (group_key, indices) in groups {
+        let connected_slabs = slab_groups.get(&group_key);
+        let connected_slab_d_t_m = connected_slabs
+            .map(|slabs| {
+                shared_slab_value(slabs, |slab| slab.d_t_m, "characteristic dimension d_t")
+            })
+            .transpose()?;
+        let exposed_perimeter_m = connected_slabs.map(|slabs| {
+            slabs
+                .iter()
+                .map(|slab| slab.exposed_perimeter_m)
+                .sum::<f64>()
+        });
+        let group_burial_depth_m = connected_slabs
+            .map(|slabs| shared_slab_value(slabs, |slab| slab.burial_depth_m, "burial depth"))
+            .transpose()?;
         let mut members = Vec::with_capacity(indices.len());
-        let mut burial_depth_m: Option<f64> = None;
+        let mut member_burial_depths_m = Vec::with_capacity(indices.len());
         for &index in &indices {
             let bd = &building.boundaries[index];
             let (r_wall_m2_k_w, depth_m) = foundation_wall_ground_inputs(bd)?;
-            burial_depth_m.get_or_insert(depth_m);
+            member_burial_depths_m.push(depth_m);
             members.push(FoundationWallGroundSpec {
                 area_m2: bd.area_m2,
                 r_wall_m2_k_w,
-                connected_slab_d_t_m: slab_d_t.get(&group_key).copied(),
+                connected_slab_d_t_m,
             });
         }
-        // The connected slab's resolved burial depth represents the group when
-        // one exists; otherwise the first member's declared depth does.
-        let burial_depth_m = slab_burial_depth
-            .get(&group_key)
-            .copied()
-            .or(burial_depth_m)
+        // The connected slab's resolved burial depth represents the periodic
+        // group when one exists; otherwise the sole member's declared depth
+        // does. Each member keeps its own depth for steady state.
+        let burial_depth_m = group_burial_depth_m
+            .or_else(|| member_burial_depths_m.first().copied())
             .ok_or_else(|| {
                 HaresError::Dwelling("a ground-coupled foundation wall group is empty".to_string())
             })?;
         let group = iso13370_foundation_wall_group_periodic(&FoundationWallGroupInput {
             members: &members,
-            exposed_perimeter_m: slab_perimeter.get(&group_key).copied(),
+            member_burial_depths_m: &member_burial_depths_m,
+            exposed_perimeter_m,
             burial_depth_m,
             soil_conductivity_w_m_k: building.soil_conductivity_w_m_k,
             soil_diffusivity_m2_per_day: building.soil_diffusivity_m2_per_day,
@@ -794,9 +850,9 @@ fn resolve_ground_foundation_walls(
         tracing::trace!(
             group = ?group_key,
             member_count = indices.len(),
-            exposed_perimeter_m = ?slab_perimeter.get(&group_key),
+            exposed_perimeter_m = ?exposed_perimeter_m,
             burial_depth_m,
-            connected_slab_d_t_m = ?slab_d_t.get(&group_key),
+            connected_slab_d_t_m = ?connected_slab_d_t_m,
             d_w_group_m = group.d_w_group_m,
             h_ss_group_w_per_k = group.h_ss_group_w_per_k,
             h_pe_group_w_per_k = group.h_pe_group_w_per_k,
@@ -1861,14 +1917,23 @@ mod tests {
     }
 
     fn slab_building(spec: hares_input::hpxml::SlabThermalSpec) -> hares_input::Building {
-        let mut slab = lut_wall("slab-1", None);
+        minimal_building(
+            vec![conditioned_zone()],
+            vec![slab_boundary("slab-1", spec)],
+        )
+    }
+
+    /// A ground-coupled slab boundary with an explicit id, carrying a typed SI
+    /// spec.
+    fn slab_boundary(id: &str, spec: hares_input::hpxml::SlabThermalSpec) -> Boundary {
+        let mut slab = lut_wall(id, None);
         slab.boundary_type = BoundaryType::Slab;
         slab.exterior_zone = Some(ZoneType::Ground);
         slab.area_m2 = 79.0;
         slab.perimeter_m = Some(36.0);
         slab.tilt_deg = Some(180.0);
         slab.slab_spec = Some(spec);
-        minimal_building(vec![conditioned_zone()], vec![slab])
+        slab
     }
 
     fn convert_slab(spec: hares_input::hpxml::SlabThermalSpec) -> Result<BoundaryConversion> {
@@ -1895,6 +1960,35 @@ mod tests {
         wall.tilt_deg = Some(90.0);
         wall.foundation_wall_spec = spec;
         wall
+    }
+
+    /// Convert one 300 m^2 ground-coupled wall that shares a space with
+    /// `slabs`, the group the connected-slab resolution tests exercise.
+    fn convert_wall_with_slabs(slabs: Vec<Boundary>) -> Result<BoundaryConversion> {
+        use hares_input::hpxml::{FoundationWallLayer, FoundationWallThermalSpec};
+
+        let wall_spec = FoundationWallThermalSpec {
+            connected_space: None,
+            depth_below_grade_m: 2.1336,
+            layers: vec![FoundationWallLayer {
+                resistance_m2_k_w: 1.5,
+                capacitance_kj_m2_k: 100.0,
+            }],
+        };
+        let mut wall = ground_wall_boundary(Some(wall_spec));
+        wall.area_m2 = 300.0;
+        let mut boundaries = vec![wall];
+        boundaries.extend(slabs);
+        let building = minimal_building(vec![conditioned_zone()], boundaries);
+        convert_building_boundaries(
+            &building,
+            1,
+            &load_defaults_store(),
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
     }
 
     /// A concrete slab assembles the ISO 13370 massless fictitious soil
@@ -2202,6 +2296,7 @@ mod tests {
                 r_wall_m2_k_w: 1.5,
                 connected_slab_d_t_m: None,
             }],
+            member_burial_depths_m: &[2.1336],
             exposed_perimeter_m: None,
             burial_depth_m: 2.1336,
             soil_conductivity_w_m_k: building.soil_conductivity_w_m_k,
@@ -2385,6 +2480,67 @@ mod tests {
         );
     }
 
+    /// Member walls use their own depths for steady-state transmittance;
+    /// only the whole-basement periodic term uses the slab's resolved depth.
+    #[test]
+    fn connected_walls_keep_their_own_steady_state_burial_depths() {
+        use hares_input::hpxml::{FoundationWallLayer, FoundationWallThermalSpec};
+        use hares_physics::ground::{
+            FoundationWallGroundSpec, iso13370_foundation_wall_steady_state,
+        };
+
+        let spec = |depth_below_grade_m, r_wall_m2_k_w| FoundationWallThermalSpec {
+            connected_space: None,
+            depth_below_grade_m,
+            layers: vec![FoundationWallLayer {
+                resistance_m2_k_w: r_wall_m2_k_w,
+                capacitance_kj_m2_k: 100.0,
+            }],
+        };
+        let mut first = ground_wall_boundary(Some(spec(2.1336, 1.5)));
+        first.id = "wall-deep".to_string();
+        first.area_m2 = 100.0;
+        let mut second = ground_wall_boundary(Some(spec(0.9144, 2.5)));
+        second.id = "wall-shallow".to_string();
+        second.area_m2 = 50.0;
+        let slab = slab_boundary("slab-1", concrete_slab_spec());
+        let building = minimal_building(vec![conditioned_zone()], vec![first, second, slab]);
+        let conversion = convert_building_boundaries(
+            &building,
+            1,
+            &load_defaults_store(),
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("the mixed-depth group converts");
+
+        let connected_slab_d_t_m = super::resolve_slab_ground(&building, &building.boundaries[2])
+            .expect("the connected slab resolves")
+            .1
+            .d_t_m;
+        for (input, wall) in conversion.inputs.iter().zip(&building.boundaries).take(2) {
+            let spec = wall.foundation_wall_spec.as_ref().expect("typed spec");
+            let expected = iso13370_foundation_wall_steady_state(
+                &FoundationWallGroundSpec {
+                    area_m2: wall.area_m2,
+                    r_wall_m2_k_w: spec.r_wall_m2_k_w(),
+                    connected_slab_d_t_m: Some(connected_slab_d_t_m),
+                },
+                spec.depth_below_grade_m,
+                building.soil_conductivity_w_m_k,
+            )
+            .expect("each member's own depth is valid");
+            assert_eq!(
+                input.reported_r_total_m2_k_w,
+                Some(1.0 / expected.u_bw_w_m2_k),
+                "wall '{}' must not inherit the slab's periodic depth for steady state",
+                wall.id
+            );
+        }
+    }
+
     /// Boundary IDs are not unique storage keys: HPXML walls without a
     /// SystemIdentifier all receive the parser's `unknown` fallback.
     /// Each boundary must still retain its own ISO steady-state result.
@@ -2430,6 +2586,7 @@ mod tests {
                     r_wall_m2_k_w: spec.r_wall_m2_k_w(),
                     connected_slab_d_t_m: None,
                 }],
+                member_burial_depths_m: &[spec.depth_below_grade_m],
                 exposed_perimeter_m: None,
                 burial_depth_m: spec.depth_below_grade_m,
                 soil_conductivity_w_m_k: building.soil_conductivity_w_m_k,
@@ -2442,6 +2599,97 @@ mod tests {
                 "each boundary reads the model resolved from its own depth and resistance"
             );
         }
+    }
+
+    /// A connected foundation group carries one ISO characteristic dimension
+    /// and burial depth. Two slabs in one space that disagree on either are
+    /// ambiguous geometry, so the wall model fails closed naming the conflict
+    /// rather than silently taking whichever slab the boundary list holds
+    /// first.
+    #[test]
+    fn connected_slabs_with_conflicting_ground_inputs_fail_closed() {
+        type Mutation = fn(&mut hares_input::hpxml::SlabThermalSpec);
+        let cases: [(&str, Mutation); 2] = [
+            ("characteristic dimension d_t", |spec| {
+                spec.thickness_m = 0.2032
+            }),
+            ("burial depth", |spec| spec.burial_depth_m = 1.5),
+        ];
+        for (field, mutate) in cases {
+            let mut other = concrete_slab_spec();
+            mutate(&mut other);
+            let base = slab_boundary("slab-a", concrete_slab_spec());
+            let differing = slab_boundary("slab-b", other);
+            for (order, second_id) in [
+                (vec![base.clone(), differing.clone()], "slab-b"),
+                (vec![differing.clone(), base.clone()], "slab-a"),
+            ] {
+                let err = convert_wall_with_slabs(order)
+                    .expect_err("conflicting connected slabs must fail closed");
+                let message = err.to_string();
+                assert!(
+                    message.contains(field) && message.contains(second_id),
+                    "the {field} conflict must name the second boundary {second_id}: {message}"
+                );
+            }
+        }
+    }
+
+    /// Two slabs in one space only make the group's shared ISO inputs
+    /// ambiguous for a ground wall that consumes them. A space with no
+    /// ground-coupled wall keeps its independent per-slab models rather than
+    /// failing closed on a conflict nothing reads.
+    #[test]
+    fn conflicting_connected_slabs_without_a_ground_wall_are_accepted() {
+        let base = slab_boundary("slab-a", concrete_slab_spec());
+        let differing = slab_boundary(
+            "slab-b",
+            hares_input::hpxml::SlabThermalSpec {
+                thickness_m: 0.2032,
+                ..concrete_slab_spec()
+            },
+        );
+        let building = minimal_building(vec![conditioned_zone()], vec![base, differing]);
+        let conversion = convert_building_boundaries(
+            &building,
+            1,
+            &load_defaults_store(),
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("a slab-only group is never consumed by a ground wall");
+        assert_eq!(conversion.inputs.len(), 2);
+        assert!(
+            conversion
+                .inputs
+                .iter()
+                .all(|input| input.reported_r_total_m2_k_w.is_some())
+        );
+    }
+
+    /// Identical slabs in one connected space resolve to the same wall model
+    /// regardless of the order they appear in the boundary list.
+    #[test]
+    fn identical_connected_slabs_resolve_independently_of_boundary_order() {
+        let first = slab_boundary("slab-a", concrete_slab_spec());
+        let second = slab_boundary("slab-b", concrete_slab_spec());
+        let a_first = convert_wall_with_slabs(vec![first.clone(), second.clone()])
+            .expect("identical connected slabs share one group model")
+            .inputs[0]
+            .reported_r_total_m2_k_w
+            .expect("the wall reports its ISO resistance");
+        let b_first = convert_wall_with_slabs(vec![second, first])
+            .expect("identical connected slabs share one group model")
+            .inputs[0]
+            .reported_r_total_m2_k_w
+            .expect("the wall reports its ISO resistance");
+        assert_eq!(
+            a_first.to_bits(),
+            b_first.to_bits(),
+            "reordering identical slabs changes the wall resistance: {a_first} vs {b_first}"
+        );
     }
 
     /// Every wall without a connected slab uses the kernel's singleton
