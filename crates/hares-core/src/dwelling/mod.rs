@@ -1260,6 +1260,16 @@ fn attach_pv_to_roofs(
                          azimuth and {:.1}° away in tilt",
                         roof.id, az, tilt_diff
                     ),
+                    None if pv_tilt <= FLAT_PLANE_TILT_EPS_DEG
+                        && roof.azimuth_deg.is_some()
+                        && roof.tilt_deg > FLAT_PLANE_TILT_EPS_DEG =>
+                    {
+                        format!(
+                            "{display} attaches to no roof: the array is flat (no azimuth to \
+                             compare) and the nearest roof '{}' is {:.1}° away in tilt",
+                            roof.id, tilt_diff
+                        )
+                    }
                     None => format!(
                         "{display} attaches to no roof: the nearest roof '{}' has no azimuth to \
                          compare and is {:.1}° away in tilt",
@@ -1414,7 +1424,10 @@ fn attach_pv_to_roofs(
             .iter()
             .copied()
             .filter(|&pos| match max_free {
-                Some(max_free) => remaining_area_m2[pos] >= max_free - ROOF_AREA_TIE_EPS_M2,
+                Some(max_free) => {
+                    let free = remaining_area_m2[pos];
+                    free.is_finite() && free >= max_free - ROOF_AREA_TIE_EPS_M2
+                }
                 None => true,
             })
             .min_by_key(|&pos| roofs[pos].index);

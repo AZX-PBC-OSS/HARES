@@ -229,10 +229,15 @@ impl PvHarvestSpec<'_> {
             .map(|(boundary_id, _)| boundary_id.to_string())
             .collect::<Vec<_>>()
             .join(", ");
+        let field = if self.arrays.is_some() {
+            "arrays[i].attached_boundary_id"
+        } else {
+            "attached_boundary_id"
+        };
         Err(HaresError::Equipment(format!(
             "PV mount_location is \"{}\" but the configuration attaches to roof \
              boundary {boundary_ids}; set mount_location to \"roof\" or set \
-             attached_boundary_id to null",
+             {field} to null",
             self.mount_location.as_str()
         )))
     }

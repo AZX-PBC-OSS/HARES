@@ -1211,7 +1211,7 @@ fn multi_array_hybrid_registers_each_arrays_roof_coverage() {
 }
 
 /// The given HPXML with its roofs replaced by the given flat roofs, declared
-/// in the given boundary order, with the sample's attic attached to each.
+/// in the given boundary order, each adjacent to `attic - unvented`.
 fn flat_roofs_in_xml(xml: &str, roofs: &[(&str, f64)]) -> String {
     let mut block = String::from("<Roofs>");
     for (id, area_ft2) in roofs {
@@ -1443,6 +1443,40 @@ fn nearly_equal_area_flat_roofs_break_ties_by_smallest_boundary_index() {
     );
 }
 
+/// Two flat roofs whose remaining areas differ by slightly more than the area
+/// tie tolerance pick the larger roof even when it has a larger boundary index.
+#[test]
+fn area_difference_just_outside_epsilon_picks_the_larger_roof() {
+    let roofs = [("Roof1", 861.11), ("Roof2", 861.1100001)];
+    let xml = flat_roof_pv_xml(&roofs, &[(2_000.0, 0.0, 180.0)]);
+    let dwelling = base_pv_dwelling("just-outside-area-eps", &xml).expect("the dwelling builds");
+    let registered = flat_roofs_by_area(&dwelling, &xml);
+    assert_eq!(registered.len(), 2);
+    let smaller = &registered[0];
+    let larger = &registered[1];
+    let area_delta = larger.area_m2 - smaller.area_m2;
+    assert!(
+        area_delta > 1e-9 && area_delta < 1e-7,
+        "the fixture must lie just outside ROOF_AREA_TIE_EPS_M2, got {area_delta}"
+    );
+    assert!(
+        larger.surface_id > smaller.surface_id,
+        "the larger roof must carry the higher boundary index so index tie-breaking cannot pass"
+    );
+    assert_eq!(
+        pv_attachment(&dwelling, "PV")
+            .expect("the array attaches")
+            .0,
+        larger.surface_id,
+        "a remaining-area difference above the tie tolerance must pick the larger roof"
+    );
+    assert_eq!(
+        dwelling.environment.pv_roof_coverage(smaller.surface_id),
+        None,
+        "the slightly smaller first roof must stay unshaded"
+    );
+}
+
 /// Three oriented roofs whose summed orientation differences fall within the
 /// tie tolerance pick the largest area, not the exact minimum or the first XML
 /// boundary. Reversing the roof declarations does not change that outcome.
@@ -1490,6 +1524,167 @@ fn nearly_tied_oriented_roofs_pick_the_largest_area_regardless_of_declaration_or
                 .is_none()),
             "{name}: the exact-minimum and intermediate roofs stay unshaded"
         );
+    }
+}
+
+/// Between two in-tolerance oriented roofs with genuinely different orientation
+/// mismatches, the closer roof wins even when the farther roof is much larger,
+/// regardless of XML declaration order.
+#[test]
+fn closer_oriented_smaller_roof_beats_larger_farther_roof_regardless_of_order() {
+    let tilt_deg = (6.0_f64 / 12.0).atan().to_degrees();
+    let small_closer = ("Roof1", 645.83, 182.0_f64);
+    let large_farther = ("Roof2", 1291.67, 190.0_f64);
+    let cases = [
+        ("closer-first", [small_closer, large_farther]),
+        ("larger-first", [large_farther, small_closer]),
+    ];
+    for (name, roofs) in cases {
+        let flat_specs: Vec<(&str, f64)> = roofs.iter().map(|(id, area, _)| (*id, *area)).collect();
+        let mut xml = flat_roof_pv_xml(&flat_specs, &[(2_000.0, tilt_deg, 180.0)]);
+        for (_, _, azimuth) in roofs {
+            xml = xml.replacen(
+                "<Pitch>0.0</Pitch>",
+                &format!("<Pitch>6.0</Pitch><Azimuth>{azimuth}</Azimuth>"),
+                1,
+            );
+        }
+        let dwelling = base_pv_dwelling(name, &xml).expect("the two-oriented-roof dwelling builds");
+        let mut registered: Vec<_> = pitched_roof(&dwelling).cloned().collect();
+        registered.sort_by(|a, b| a.area_m2.total_cmp(&b.area_m2));
+        assert_eq!(registered.len(), 2);
+        let closer = &registered[0];
+        let farther = &registered[1];
+        assert!(
+            (closer.azimuth_deg - 182.0).abs() < 1e-9
+                && (farther.azimuth_deg - 190.0).abs() < 1e-9
+                && closer.area_m2 < farther.area_m2,
+            "{name}: the smaller roof must be closer in orientation than the larger roof"
+        );
+        assert_eq!(
+            pv_attachment(&dwelling, "PV"),
+            Some((closer.surface_id, 2_000.0)),
+            "{name}: closest orientation must win over larger roof area"
+        );
+        let expected = 2_000.0 * COLLECTOR_AREA_PER_W / closer.area_m2;
+        assert_eq!(
+            dwelling.environment.pv_roof_coverage(closer.surface_id),
+            Some(expected),
+            "{name}: the closer smaller roof must receive the array's shading"
+        );
+        assert_eq!(
+            dwelling.environment.pv_roof_coverage(farther.surface_id),
+            None,
+            "{name}: the larger farther roof must receive zero coverage"
+        );
+    }
+}
+
+/// An orientation difference just outside `ORIENTATION_TIE_EPS_DEG` breaks out
+/// of the tie band so the closer smaller roof beats the larger roof.
+#[test]
+fn orientation_difference_just_outside_epsilon_picks_the_closer_smaller_roof() {
+    let tilt_deg = (6.0_f64 / 12.0).atan().to_degrees();
+    let small_exact = ("Roof1", 645.83, 180.0_f64);
+    let large_offset = ("Roof2", 1291.67, 180.00000000001_f64);
+    let cases = [
+        ("exact-first", [small_exact, large_offset]),
+        ("larger-first", [large_offset, small_exact]),
+    ];
+    for (name, roofs) in cases {
+        let flat_specs: Vec<(&str, f64)> = roofs.iter().map(|(id, area, _)| (*id, *area)).collect();
+        let mut xml = flat_roof_pv_xml(&flat_specs, &[(2_000.0, tilt_deg, 180.0)]);
+        for (_, _, azimuth) in roofs {
+            xml = xml.replacen(
+                "<Pitch>0.0</Pitch>",
+                &format!("<Pitch>6.0</Pitch><Azimuth>{azimuth}</Azimuth>"),
+                1,
+            );
+        }
+        let dwelling = base_pv_dwelling(name, &xml).expect("the dwelling builds");
+        let mut registered: Vec<_> = pitched_roof(&dwelling).cloned().collect();
+        registered.sort_by(|a, b| a.area_m2.total_cmp(&b.area_m2));
+        assert_eq!(registered.len(), 2);
+        let closer = &registered[0];
+        let farther = &registered[1];
+        let az_delta = (farther.azimuth_deg - closer.azimuth_deg).abs();
+        assert!(
+            az_delta > 1e-12 && az_delta < 1e-9,
+            "{name}: the fixture must lie just outside ORIENTATION_TIE_EPS_DEG, got {az_delta}"
+        );
+        assert_eq!(
+            pv_attachment(&dwelling, "PV"),
+            Some((closer.surface_id, 2_000.0)),
+            "{name}: a mismatch above the orientation tie epsilon must pick the closer roof"
+        );
+        assert_eq!(
+            dwelling.environment.pv_roof_coverage(farther.surface_id),
+            None,
+            "{name}: the larger roof outside the orientation tie band must stay unshaded"
+        );
+    }
+}
+
+/// Azimuth (15 deg) and tilt (10 deg) eligibility tolerances apply
+/// independently: 12 deg passes azimuth but fails tilt, while 16 deg fails
+/// azimuth at 0 deg tilt difference and 9 deg passes tilt at 0 deg azimuth
+/// difference.
+#[test]
+fn azimuth_and_tilt_tolerances_apply_independently() {
+    let roof_tilt = (6.0_f64 / 12.0).atan().to_degrees();
+    let cases = [
+        ("az-12-within-15", roof_tilt, 192.0_f64, true),
+        ("az-16-above-15", roof_tilt, 196.0_f64, false),
+        ("tilt-9-within-10", roof_tilt + 9.0, 180.0_f64, true),
+        ("tilt-12-above-10", roof_tilt + 12.0, 180.0_f64, false),
+    ];
+    for (name, pv_tilt, pv_az, expect_attached) in cases {
+        let xml = flat_roof_pv_xml(&[("Roof1", 861.11)], &[(2_000.0, pv_tilt, pv_az)]).replacen(
+            "<Pitch>0.0</Pitch>",
+            "<Pitch>6.0</Pitch><Azimuth>180</Azimuth>",
+            1,
+        );
+        let mut dwelling = base_pv_dwelling(name, &xml).expect("the dwelling builds");
+        let roof = pitched_roof(&dwelling)
+            .find(|s| !s.omni_directional)
+            .cloned()
+            .expect("the oriented roof is registered");
+        let warnings = build_warnings(&mut dwelling);
+        if expect_attached {
+            assert_eq!(
+                pv_attachment(&dwelling, "PV"),
+                Some((roof.surface_id, 2_000.0)),
+                "{name}: in-tolerance array must attach"
+            );
+            assert!(
+                dwelling
+                    .environment
+                    .pv_roof_coverage(roof.surface_id)
+                    .is_some(),
+                "{name}: in-tolerance array must shade the roof"
+            );
+            assert!(
+                !warnings.iter().any(|m| m.contains("attaches to no roof")),
+                "{name}: in-tolerance array must not warn: {warnings:?}"
+            );
+        } else {
+            assert_eq!(
+                pv_attachment(&dwelling, "PV"),
+                None,
+                "{name}: out-of-tolerance array must not attach"
+            );
+            assert_eq!(
+                dwelling.environment.pv_roof_coverage(roof.surface_id),
+                None,
+                "{name}: out-of-tolerance array must leave roof unshaded"
+            );
+            assert!(
+                warnings
+                    .iter()
+                    .any(|m| m.contains("attaches to no roof") && m.contains("away in azimuth")),
+                "{name}: out-of-tolerance array must emit an oriented unattached warning: {warnings:?}"
+            );
+        }
     }
 }
 
@@ -1741,8 +1936,14 @@ fn unattached_warning_reports_no_azimuth_for_a_flat_pv() {
     );
     for message in messages {
         assert!(
-            !message.contains("away in azimuth"),
-            "a flat array's warning must not report an azimuth difference: {message}"
+            message.contains("array is flat"),
+            "a flat array's warning must identify the flat array rather than claiming the sloped \
+             roof lacks an azimuth: {message}"
+        );
+        assert!(
+            !message.contains("away in azimuth") && !message.contains("'Roof1' has no azimuth"),
+            "a flat array's warning must neither report an azimuth difference nor claim the \
+             sloped roof has no azimuth: {message}"
         );
     }
 }

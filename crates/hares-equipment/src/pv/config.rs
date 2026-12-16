@@ -1569,6 +1569,7 @@ mod tests {
         }]);
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("ground") && err.contains('4'), "{err}");
+        assert!(err.contains("arrays[i].attached_boundary_id"), "{err}");
     }
 
     #[test]
@@ -1610,5 +1611,6 @@ mod tests {
         }]);
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("ground") && err.contains('9'), "{err}");
+        assert!(err.contains("arrays[i].attached_boundary_id"), "{err}");
     }
 }

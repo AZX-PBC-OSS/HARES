@@ -1117,11 +1117,13 @@ the shaded surface on the same orientation. Direction of the delta: a
 covered roof's solar gains fall on the sunlit steps, so moving an array
 from a small garage roof (41.5 % coverage) to a main roof it shades
 more lightly (10.8 %) trades main-roof solar for garage-roof solar.
-The array's electrical generation is bitwise unchanged; only the
-thermal columns of the building it shades move. The measurement log
-(`docs/python.md`, "Numeric changes") records the two re-captured
-manifests and the exact movements; the other ten manifests (default and
-DST) and all 13 OCHRE parity fixtures stay bitwise identical (0-ULP).
+The array's electrical generation is bitwise unchanged; moving roof shading
+shifts the affected building's thermal trajectory and its derived HVAC,
+comfort, peak, energy, and energy-closure metrics. The measurement log
+(`docs/python.md`, "Numeric changes") records representative measured
+movements for the two re-captured manifests; the other ten manifests
+(default and DST) and all 13 OCHRE parity fixtures stay bitwise identical
+(0-ULP).
 
 ## The part-load inverter omits night tare so PV generation stays non-negative
 

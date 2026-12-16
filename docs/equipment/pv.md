@@ -34,10 +34,10 @@ A PV system is configured as either a single array or a list of arrays.
 deserialization error (there is no `array_count` / `array_0_*` dialect).
 
 - **Single array**: the top-level fields `capacity_w` (SI), `tilt_deg`,
-  `azimuth_deg`, `module_type`, `noct_c`, `array_type`, `sam_lut_path`, and an
-  optional `attached_boundary_id`. `tilt_deg` must be within `[0, 90]` and
-  `azimuth_deg` within `[0, 360)`; a missing orientation is reported as a
-  `MissingInput`.
+  `azimuth_deg`, `mount_location`, `module_type`, `noct_c`, `array_type`,
+  `sam_lut_path`, and an optional `attached_boundary_id`. `tilt_deg` must be
+  within `[0, 90]` and `azimuth_deg` within `[0, 360)`; a missing orientation
+  is reported as a `MissingInput`.
 - **Multi-array**: the optional `arrays` list of `PvArraySpec` entries, each
   carrying its own `capacity_w`, `tilt_deg`, `azimuth_deg`, `module_type`,
   `noct_c`, `array_type`, `sam_lut_path`, and `attached_boundary_id`. When
