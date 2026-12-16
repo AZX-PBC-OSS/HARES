@@ -486,6 +486,7 @@ class ThermalCategory:
     JacketLoss: ThermalCategory
     DuctLoss: ThermalCategory
     HvacDehumidification: ThermalCategory
+    ResidualIdealHvac: ThermalCategory
     @staticmethod
     def from_str(name: str) -> ThermalCategory: ...
     def __repr__(self) -> str: ...

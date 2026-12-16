@@ -1170,10 +1170,15 @@ fn zero_share_lead_with_the_same_target_does_not_suppress_the_residual() {
 fn small_cooling_residual_is_not_suppressed() {
     let base = std::fs::read_to_string(fixture("base-hvac-multiple.xml"))
         .expect("base-hvac-multiple.xml reads");
-    let edited = base.replace(
-        "<SetpointTempCoolingSeason>78.0</SetpointTempCoolingSeason>",
-        "<SetpointTempCoolingSeason>60.0</SetpointTempCoolingSeason>",
-    );
+    let edited = base
+        .replace(
+            "<SetpointTempHeatingSeason>68.0</SetpointTempHeatingSeason>",
+            "<SetpointTempHeatingSeason>50.0</SetpointTempHeatingSeason>",
+        )
+        .replace(
+            "<SetpointTempCoolingSeason>78.0</SetpointTempCoolingSeason>",
+            "<SetpointTempCoolingSeason>60.0</SetpointTempCoolingSeason>",
+        );
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().join("home.xml");
     std::fs::write(&path, edited).expect("the edited HPXML writes");

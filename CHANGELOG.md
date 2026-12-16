@@ -20,8 +20,9 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   their OpenStudio-HPXML source rank (`hvac.rb:5482`), each is asked for
   its share of the remaining sensible load, and the unserved `1 - F`
   share is covered by the availability-gated `ResidualIdealHvac` category
-  (sensible only; a blackout, island, unavailable period, or forced-off
-  override suppresses it with the real delivery). A single full-fraction
+  (also exposed as `hares.ThermalCategory.ResidualIdealHvac`, sensible
+  only; a blackout, island, unavailable period, or forced-off override
+  suppresses it with the real delivery). A single full-fraction
   system keeps its previous behavior bit for bit. Fraction-aware
   autosizing now scales the raw design heating, cooling, and backup loads
   by the axis fraction before Manual S oversizing and

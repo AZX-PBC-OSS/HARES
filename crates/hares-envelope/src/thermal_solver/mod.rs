@@ -13077,7 +13077,7 @@ mod tests {
             thermal: vec![ThermalAccumulator {
                 zone: ZoneId(1),
                 radiant_gain_w: 2_000.0,
-                radiant_by_category: [2_000.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                radiant_by_category: [2_000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
                 ..ThermalAccumulator::new(ZoneId(1))
             }],
             ..Default::default()

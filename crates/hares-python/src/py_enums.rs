@@ -1507,6 +1507,7 @@ pub enum PyThermalCategory {
     JacketLoss,
     DuctLoss,
     HvacDehumidification,
+    ResidualIdealHvac,
 }
 
 #[pymethods]
@@ -1522,6 +1523,7 @@ impl PyThermalCategory {
             "hvacdehumidification" | "hvac_dehumidification" => {
                 Ok(PyThermalCategory::HvacDehumidification)
             }
+            "residualidealhvac" | "residual_ideal_hvac" => Ok(PyThermalCategory::ResidualIdealHvac),
             _ => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
                 "invalid ThermalCategory variant: {name}"
             ))),
@@ -1540,6 +1542,7 @@ impl PyThermalCategory {
             PyThermalCategory::JacketLoss => "JacketLoss".to_string(),
             PyThermalCategory::DuctLoss => "DuctLoss".to_string(),
             PyThermalCategory::HvacDehumidification => "HvacDehumidification".to_string(),
+            PyThermalCategory::ResidualIdealHvac => "ResidualIdealHvac".to_string(),
         }
     }
 }
@@ -1553,6 +1556,7 @@ impl From<RustThermalCategory> for PyThermalCategory {
             RustThermalCategory::JacketLoss => PyThermalCategory::JacketLoss,
             RustThermalCategory::DuctLoss => PyThermalCategory::DuctLoss,
             RustThermalCategory::HvacDehumidification => PyThermalCategory::HvacDehumidification,
+            RustThermalCategory::ResidualIdealHvac => PyThermalCategory::ResidualIdealHvac,
         }
     }
 }
@@ -1566,6 +1570,7 @@ impl From<PyThermalCategory> for RustThermalCategory {
             PyThermalCategory::JacketLoss => RustThermalCategory::JacketLoss,
             PyThermalCategory::DuctLoss => RustThermalCategory::DuctLoss,
             PyThermalCategory::HvacDehumidification => RustThermalCategory::HvacDehumidification,
+            PyThermalCategory::ResidualIdealHvac => RustThermalCategory::ResidualIdealHvac,
         }
     }
 }
