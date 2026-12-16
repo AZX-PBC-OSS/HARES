@@ -622,6 +622,14 @@ fn capture_entry(
             bldg_id: dwelling.bldg_id,
         });
     }
+    let runtime = dwelling.save_runtime_state();
+    runtime
+        .validate()
+        .map_err(|err| FleetError::SnapshotCapture {
+            index: dwelling_index,
+            bldg_id: dwelling.bldg_id,
+            message: format!("runtime state validation failed: {err}"),
+        })?;
     let checkpoint = dwelling
         .save_checkpoint()
         .map_err(|err| FleetError::SnapshotCapture {
@@ -643,7 +651,7 @@ fn capture_entry(
         dwelling_index,
         bldg_id: dwelling.bldg_id,
         checkpoint,
-        runtime: dwelling.save_runtime_state(),
+        runtime,
     })
 }
 

@@ -17458,6 +17458,78 @@ destination = "memory"
         );
     }
 
+    /// The prior-step electrical summary feeds the next step's actor-facing
+    /// environment, so a non-finite value is corrupted input rather than a
+    /// state the restore may publish.
+    #[test]
+    fn prepare_restore_rejects_non_finite_prior_electrical_summary_without_mutation() {
+        let mut source = cz4a_with_metrics_chunk(false, 900, 10_000);
+        source.step().expect("source step");
+        let mut checkpoint = source.save_checkpoint().expect("source checkpoint");
+        checkpoint.prior_electrical_summary.net_grid_w = f64::NAN;
+
+        let mut target = cz4a_with_metrics_chunk(false, 900, 10_000);
+        let before = target.save_checkpoint().expect("target checkpoint");
+        let runtime = target.save_runtime_state();
+        target
+            .prepare_checkpoint_restore(&checkpoint, &runtime, None)
+            .map(|_| ())
+            .expect_err("a non-finite prior summary refuses the restore");
+        assert_eq!(
+            target.save_checkpoint().expect("save after refusal"),
+            before,
+            "the refused restore leaves the target unchanged"
+        );
+    }
+
+    /// Duplicate humidity entries for a live zone are ambiguous corruption,
+    /// not a last-write-wins map: validation and staging must reject them
+    /// before the dwelling changes.
+    #[test]
+    fn prepare_restore_rejects_duplicate_live_humidity_zone_without_mutation() {
+        let mut source = cz4a_with_metrics_chunk(false, 900, 10_000);
+        source.step().expect("source step");
+        let mut checkpoint = source.save_checkpoint().expect("source checkpoint");
+        let zone = checkpoint.humidity_states[0].0;
+        let duplicate = checkpoint.humidity_states[0].1 + 0.01;
+        checkpoint.humidity_states.push((zone, duplicate));
+
+        let mut target = cz4a_with_metrics_chunk(false, 900, 10_000);
+        let before = target.save_checkpoint().expect("target checkpoint");
+        let runtime = target.save_runtime_state();
+        target
+            .prepare_checkpoint_restore(&checkpoint, &runtime, None)
+            .map(|_| ())
+            .expect_err("a duplicate live zone refuses the restore");
+        assert_eq!(
+            target.save_checkpoint().expect("save after refusal"),
+            before,
+            "the refused restore leaves the target unchanged"
+        );
+    }
+
+    /// A building-only segment restore also consumes the prior electrical
+    /// summary, so it applies the same finite checkpoint gate without
+    /// partially transferring the building state.
+    #[test]
+    fn building_restore_rejects_non_finite_prior_electrical_summary_without_mutation() {
+        let mut source = cz4a_with_metrics_chunk(false, 900, 10_000);
+        source.step().expect("source step");
+        let mut checkpoint = source.save_checkpoint().expect("source checkpoint");
+        checkpoint.prior_electrical_summary.net_grid_w = f64::NAN;
+
+        let mut target = cz4a_with_metrics_chunk(false, 900, 10_000);
+        let before = target.save_checkpoint().expect("target checkpoint");
+        target
+            .restore_building_state(&checkpoint)
+            .expect_err("a non-finite prior summary refuses the building restore");
+        assert_eq!(
+            target.save_checkpoint().expect("save after refusal"),
+            before,
+            "the refused building restore leaves the target unchanged"
+        );
+    }
+
     /// A reseed that fails during Phase 1 is rolled back: the component blobs
     /// and the RNG return to their pre-call state, so the dwelling is
     /// unchanged and the run steps on.
@@ -19986,6 +20058,79 @@ latent_gain_fraction = 0.08
         for (i, bill) in resumed_bills.iter().enumerate() {
             assert_billing_bitwise_equal(bill, &continuous_bills[i]);
         }
+    }
+
+    /// The opaque tariff section must fit the restoring run's own clock
+    /// before the evaluator allocates its price horizon or any state loads.
+    #[test]
+    fn checkpoint_restore_rejects_a_tariff_horizon_mismatch_without_mutation() {
+        type Mutator = fn(&mut hares_tariff::TariffSnapshot);
+        let cases: [(&str, Mutator); 4] = [
+            ("interval_seconds", |snapshot| {
+                snapshot.interval_seconds += 1;
+            }),
+            ("total_steps", |snapshot| {
+                snapshot.total_steps += 1;
+            }),
+            ("step_index", |snapshot| {
+                snapshot.step_index += 1;
+            }),
+            ("simulation_start", |snapshot| {
+                snapshot.simulation_start.wall_clock = "2000-01-01T00:00:00".to_string();
+            }),
+        ];
+        for (field, mutate) in cases {
+            let mut source = bestest_dwelling();
+            source
+                .set_tariff(flat_tariff(), chrono_tz::Tz::UTC)
+                .expect("attach the tariff");
+            source.step().expect("source step");
+            let mut checkpoint = source.save_checkpoint().expect("source checkpoint");
+            let mut tariff = hares_tariff::TariffSnapshot::from_blob(
+                checkpoint.tariff_state.as_deref().expect("tariff state"),
+            )
+            .expect("decode the tariff state");
+            mutate(&mut tariff);
+            checkpoint.tariff_state = Some(tariff.to_blob().expect("encode the tariff state"));
+
+            let mut target = bestest_dwelling();
+            let before = target.save_checkpoint().expect("target checkpoint");
+            let err = target
+                .load_checkpoint(checkpoint)
+                .expect_err("a foreign tariff horizon refuses the restore");
+            assert!(err.to_string().contains(field), "{field}: {err}");
+            assert_eq!(
+                target.save_checkpoint().expect("save after refusal"),
+                before,
+                "the refused restore leaves the target unchanged"
+            );
+        }
+    }
+
+    /// The final step leaves the tariff cursor on the last price while the
+    /// dwelling clock reaches total_steps; that valid finished checkpoint
+    /// must not be mistaken for a cursor mismatch.
+    #[test]
+    fn checkpoint_restore_accepts_the_finished_tariff_cursor() {
+        let mut source = cz4a_with_metrics_chunk(false, 900, 10_000);
+        source
+            .set_tariff(flat_tariff(), chrono_tz::Tz::UTC)
+            .expect("attach the tariff");
+        while source.clock.current_step() < source.clock.total_steps() {
+            source.step().expect("source step");
+        }
+        let checkpoint = source.save_checkpoint().expect("source checkpoint");
+        let tariff = hares_tariff::TariffSnapshot::from_blob(
+            checkpoint.tariff_state.as_deref().expect("tariff state"),
+        )
+        .expect("decode the tariff state");
+        assert_eq!(tariff.step_index + 1, tariff.total_steps);
+
+        let mut target = cz4a_with_metrics_chunk(false, 900, 10_000);
+        target
+            .load_checkpoint(checkpoint)
+            .expect("the finished checkpoint restores");
+        assert_eq!(target.clock.current_step(), source.clock.current_step());
     }
 
     /// A dwelling checkpointed mid-run over a demand/ratchet tariff

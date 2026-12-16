@@ -4674,9 +4674,12 @@ class SteppableFleet:
     def restore_state(self, state: bytes, seed: int | None = None) -> None:
         """Restore a frame captured by ``snapshot_state``. A ``seed``
         re-derives every restored dwelling's random streams for that seed,
-        so equal seeds resume identical trajectories. A malformed,
-        corrupted or mismatched frame raises ``ValueError``; the restore
-        is atomic, so a rejected frame leaves the fleet unchanged."""
+        so equal seeds resume identical trajectories. A malformed or
+        mismatched frame, or a cleanly rejected corrupt payload, raises
+        ``ValueError``. Validation and ordinary restore failures leave the
+        fleet unchanged; a panic or failed rollback poisons it and later
+        mutations fail closed. Every configured report must use a memory
+        destination."""
     def telemetry(self, dwelling_index: int) -> Telemetry: ...
     def equipment_descriptors(self, dwelling_index: int) -> list[EquipmentDescriptor]:
         """Each equipment's descriptor for the dwelling, in equipment

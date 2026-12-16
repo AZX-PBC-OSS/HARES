@@ -1119,8 +1119,12 @@ and return to it exactly.
 `seed` re-derives every restored dwelling's random streams for the seed
 given, so restoring the same frame with the same seed resumes identical
 trajectories and a distinct seed diverges where the dwelling has
-stochastic streams. The restore is atomic: a malformed, corrupted or
-mismatched frame is rejected with the fleet unchanged.
+stochastic streams. Validation and ordinary restore failures are atomic:
+a malformed, corrupted or mismatched frame is rejected with the fleet
+unchanged. A panic or a failed rollback instead poisons the fleet, after
+which later mutating calls fail closed. As with single-dwelling
+checkpoints, every configured report must use a memory destination;
+file-backed and callback reports cannot be restored.
 
 The exception contract, on every mutating method: a negative or
 out-of-range index raises `IndexError`; an empty or duplicate selection, a

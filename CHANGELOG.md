@@ -24,8 +24,10 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   step and a subset restore restores in place, leaving unselected
   dwellings untouched; a restored fleet resumes the captured trajectory
   bitwise, including controls queued just before the capture and runtime
-  grid, frequency and price overrides. A malformed, corrupted or
-  mismatched frame is refused with the fleet unchanged. `indices` accepts
+  grid, frequency and price overrides. Validation and ordinary restore
+  failures refuse a malformed, corrupted or mismatched frame with the
+  fleet unchanged; a panic or failed rollback poisons the fleet and later
+  mutations fail closed. `indices` accepts
   a `Sequence[int]` (canonicalized into ascending order); a negative or
   out-of-range index raises `IndexError`, an empty or duplicate selection
   raises `ValueError`, a failed or corrupted dwelling or a fleet poisoned

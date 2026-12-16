@@ -969,8 +969,11 @@ impl PySteppableFleet {
     /// current step. A `seed` re-derives every restored dwelling's random
     /// streams for that seed, so equal seeds resume identical trajectories.
     ///
-    /// The restore is atomic: a snapshot this fleet cannot restore is
-    /// rejected with the fleet unchanged.
+    /// Validation and ordinary restore failures are atomic: a snapshot this
+    /// fleet cannot restore is rejected with the fleet unchanged. A panic or
+    /// failed rollback instead poisons the fleet and fails later mutations.
+    /// Every configured report must use a memory destination, as for a
+    /// single-dwelling checkpoint restore.
     #[pyo3(signature = (state, seed=None))]
     pub fn restore_state(
         &self,

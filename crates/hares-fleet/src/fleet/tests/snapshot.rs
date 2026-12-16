@@ -284,6 +284,29 @@ fn snapshot_capture_uses_the_fleet_step_pool() {
 }
 
 #[test]
+fn snapshot_capture_rejects_a_non_finite_price_instead_of_emitting_an_undecodable_frame() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let mut fleet = build_fleet(dir.path(), 2, 1);
+    fleet
+        .set_price_signal_all(PriceSignal {
+            electricity_price: Some(f64::NAN),
+            export_price: None,
+            ghg_intensity: None,
+        })
+        .expect("the Rust price setter accepts the signal");
+
+    assert!(matches!(
+        fleet.snapshot(None),
+        Err(FleetError::SnapshotCapture { index: 0, .. })
+    ));
+    assert!(matches!(
+        fleet.snapshot_state(None),
+        Err(FleetError::SnapshotCapture { index: 0, .. })
+    ));
+}
+
+#[test]
 fn full_snapshot_round_trips_metadata_and_restores_physics() {
     let _exclusive = exclusive();
     let dir = tempdir().expect("temp dir");
@@ -320,6 +343,10 @@ fn full_snapshot_round_trips_metadata_and_restores_physics() {
     assert_eq!(checkpoints(&fleet), expected);
 }
 
+// `set_thermal_invariant_failure_for_test` is `#[cfg(any(test, debug_assertions))]`
+// gated, so the test compiles only where the hook exists (test builds with
+// debug assertions on, not the release-derived bench profile).
+#[cfg(debug_assertions)]
 #[test]
 fn snapshot_refuses_a_dwelling_clock_behind_the_fleet_after_a_step_error() {
     let _exclusive = exclusive();

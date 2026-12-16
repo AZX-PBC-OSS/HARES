@@ -435,6 +435,7 @@ impl Dwelling {
         seed: Option<u64>,
     ) -> Result<PreparedDwellingRestore> {
         runtime.validate()?;
+        cp.validate_for_json()?;
         self.validate_building_state(cp)?;
         self.validate_electrical_checkpoint(cp)?;
         self.validate_published_grid_matches_checkpoint(cp, &runtime.published_grid)?;
@@ -864,6 +865,7 @@ impl Dwelling {
                  restore the whole checkpoint with load_checkpoint: {ended}"
             )));
         }
+        cp.validate_for_json()?;
         self.validate_building_state(cp)?;
         for (recorder, spec) in self.recorders.iter().zip(self.reports.iter()) {
             recorder.validate_reset_for_rerun().map_err(|err| {
@@ -1094,12 +1096,56 @@ impl Dwelling {
         match &cp.tariff_state {
             Some(blob) => {
                 let snapshot = TariffSnapshot::from_blob(blob)?;
+                let interval_seconds =
+                    super::conversions::duration_to_u32_secs(self.clock.time_res)?;
+                let expected_total_steps = usize::try_from(
+                    self.clock.duration.num_seconds() / i64::from(interval_seconds),
+                )
+                .map_err(|_| {
+                    HaresError::Tariff(
+                        "the dwelling's tariff horizon does not fit this platform".to_string(),
+                    )
+                })?;
+                if snapshot.interval_seconds != interval_seconds {
+                    return Err(HaresError::Tariff(format!(
+                        "tariff snapshot interval_seconds {} does not match the dwelling's \
+                         {interval_seconds}",
+                        snapshot.interval_seconds
+                    )));
+                }
+                if snapshot.total_steps != expected_total_steps {
+                    return Err(HaresError::Tariff(format!(
+                        "tariff snapshot total_steps {} does not match the dwelling's \
+                         {expected_total_steps}",
+                        snapshot.total_steps
+                    )));
+                }
+                // The evaluator stops advancing its cursor on the final
+                // step, while the dwelling clock reaches total_steps.
+                let expected_step_index = cp
+                    .timestep_index
+                    .min(expected_total_steps.saturating_sub(1) as u64);
+                if snapshot.step_index as u64 != expected_step_index {
+                    return Err(HaresError::Tariff(format!(
+                        "tariff snapshot step_index {} does not match the dwelling \
+                         checkpoint's {expected_step_index}",
+                        snapshot.step_index
+                    )));
+                }
                 let tz: Tz = snapshot.timezone.parse().map_err(|_| {
                     HaresError::Tariff(format!(
                         "tariff snapshot: unknown time zone '{}'",
                         snapshot.timezone
                     ))
                 })?;
+                let simulation_start = snapshot.simulation_start.resolve(tz)?;
+                let expected_start = self.clock.start_time.with_timezone(&tz);
+                if simulation_start != expected_start {
+                    return Err(HaresError::Tariff(format!(
+                        "tariff snapshot simulation_start {simulation_start} does not match \
+                         the dwelling's {expected_start}"
+                    )));
+                }
                 Ok((Some(snapshot), tz))
             }
             None => Ok((None, chrono_tz::Tz::UTC)),
@@ -1120,13 +1166,19 @@ impl Dwelling {
             .validate_snapshot(&cp.thermal)
             .map_err(|err| HaresError::Envelope(format!("restore thermal state failed: {err}")))?;
         for zone in &self.latest_env.zones {
-            let Some(&(_, humidity)) = cp.humidity_states.iter().find(|(id, _)| *id == zone.id)
-            else {
+            let mut matches = cp.humidity_states.iter().filter(|(id, _)| *id == zone.id);
+            let Some(&(_, humidity)) = matches.next() else {
                 return Err(HaresError::Io(format!(
                     "checkpoint missing humidity state for zone {:?}",
                     zone.id
                 )));
             };
+            if matches.next().is_some() {
+                return Err(HaresError::Io(format!(
+                    "checkpoint has duplicate humidity states for zone {:?}",
+                    zone.id
+                )));
+            }
             if !(humidity.is_finite() && humidity >= 0.0) {
                 return Err(HaresError::Io(format!(
                     "checkpoint humidity ratio {humidity} for zone {:?} is not a finite \

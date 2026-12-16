@@ -921,6 +921,103 @@ pub struct MetricsSnapshot {
     pub time_res_secs: u32,
 }
 
+impl MetricsSnapshot {
+    /// Rejects non-finite values in every floating-point accumulator,
+    /// including the dense end-use maps and rolling ring. This context-free
+    /// check is shared by the checkpoint codec and calculator restore.
+    ///
+    /// # Errors
+    ///
+    /// [`MetricsError::Snapshot`] naming the first non-finite field.
+    pub fn validate_finite(&self) -> Result<(), MetricsError> {
+        let restored = &self.accumulators;
+        for (field, value) in [
+            ("total_electric_energy_j", restored.total_electric_energy_j),
+            ("total_gas_energy_j", restored.total_gas_energy_j),
+            ("total_consumption_j", restored.total_consumption_j),
+            (
+                "total_pv_generation_j_abs",
+                restored.total_pv_generation_j_abs,
+            ),
+            ("peak_import_w", restored.peak_import_w),
+            ("peak_export_w", restored.peak_export_w),
+            ("comfort_step_count", restored.comfort_step_count),
+            ("unmet_step_count", restored.unmet_step_count),
+            ("envelope_window_solar_j", restored.envelope_window_solar_j),
+            (
+                "envelope_opaque_conduction_j",
+                restored.envelope_opaque_conduction_j,
+            ),
+            (
+                "envelope_window_conduction_j",
+                restored.envelope_window_conduction_j,
+            ),
+            (
+                "envelope_internal_mass_j",
+                restored.envelope_internal_mass_j,
+            ),
+            ("envelope_interior_lwr_j", restored.envelope_interior_lwr_j),
+            ("envelope_infiltration_j", restored.envelope_infiltration_j),
+            ("envelope_ventilation_j", restored.envelope_ventilation_j),
+            ("envelope_hvac_heating_j", restored.envelope_hvac_heating_j),
+            ("envelope_hvac_cooling_j", restored.envelope_hvac_cooling_j),
+            (
+                "envelope_internal_gains_j",
+                restored.envelope_internal_gains_j,
+            ),
+            ("envelope_duct_loss_j", restored.envelope_duct_loss_j),
+            ("hvac_heating_electric_j", restored.hvac_heating_electric_j),
+            ("hvac_cooling_electric_j", restored.hvac_cooling_electric_j),
+            ("battery_energy_in_j", restored.battery_energy_in_j),
+            ("battery_energy_out_j", restored.battery_energy_out_j),
+            (
+                "rolling_peak.peak_15min_w",
+                restored.rolling_peak.peak_15min_w,
+            ),
+            (
+                "rolling_peak.peak_30min_w",
+                restored.rolling_peak.peak_30min_w,
+            ),
+            (
+                "rolling_peak.peak_60min_w",
+                restored.rolling_peak.peak_60min_w,
+            ),
+        ] {
+            if !value.is_finite() {
+                return Err(MetricsError::Snapshot(format!(
+                    "metrics accumulator `{field}` is non-finite ({value})"
+                )));
+            }
+        }
+        for (key, value) in &restored.energy_by_end_use {
+            if !value.is_finite() {
+                return Err(MetricsError::Snapshot(format!(
+                    "metrics accumulator `energy_by_end_use.{key}` is non-finite ({value})"
+                )));
+            }
+        }
+        for (key, value) in restored
+            .peak_by_end_use
+            .iter()
+            .filter_map(|(key, value)| value.map(|value| (key, value)))
+        {
+            if !value.is_finite() {
+                return Err(MetricsError::Snapshot(format!(
+                    "metrics accumulator `peak_by_end_use.{key}` is non-finite ({value})"
+                )));
+            }
+        }
+        for (index, value) in restored.rolling_peak.buffer.iter().enumerate() {
+            if !value.is_finite() {
+                return Err(MetricsError::Snapshot(format!(
+                    "metrics accumulator `rolling_peak.buffer[{index}]` is non-finite ({value})"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Streaming post-processing calculator fed one row per step.
 #[derive(Debug, Clone)]
 pub struct MetricsCalculator {
@@ -1281,6 +1378,7 @@ impl MetricsCalculator {
                 snapshot.time_res_secs, self.time_res_secs
             )));
         }
+        snapshot.validate_finite()?;
         let restored = &snapshot.accumulators;
         let ring_len = self.rolling_peak.buffer.len();
         if restored.rolling_peak.buffer.len() != ring_len {
@@ -5884,6 +5982,49 @@ mod tests {
 
         let mut nan_unmet = snapshot.clone();
         nan_unmet.accumulators.unmet_step_count = f64::NAN;
-        assert_snapshot_refused(&mut source, &nan_unmet, "setpoint step counts");
+        assert_snapshot_refused(&mut source, &nan_unmet, "unmet_step_count");
+    }
+
+    /// Every floating-point accumulator must remain finite across the
+    /// snapshot boundary, including the dense maps and rolling ring.
+    #[test]
+    fn validate_snapshot_rejects_non_finite_accumulators_atomically() {
+        let schema = schema_from_columns(&[
+            TOTAL_ELECTRIC_POWER_KW,
+            "HVAC Heating End Use Electric Power (kW)",
+        ]);
+        let config = test_config(None);
+        let mut source = calc_for(&schema, 900, &config);
+        accumulate(
+            &mut source,
+            &build_batch(vec![
+                (TOTAL_ELECTRIC_POWER_KW, vec![5.0, 7.0]),
+                ("HVAC Heating End Use Electric Power (kW)", vec![1.0, 2.0]),
+            ]),
+        )
+        .unwrap();
+        let snapshot = source.snapshot();
+        let mutators: [fn(&mut MetricsSnapshot); 4] = [
+            |snapshot| snapshot.accumulators.total_electric_energy_j = f64::NAN,
+            |snapshot| {
+                snapshot
+                    .accumulators
+                    .energy_by_end_use
+                    .insert("hvac_heating".to_string(), f64::INFINITY);
+            },
+            |snapshot| {
+                snapshot
+                    .accumulators
+                    .peak_by_end_use
+                    .insert("hvac_heating".to_string(), Some(f64::NAN));
+            },
+            |snapshot| snapshot.accumulators.rolling_peak.buffer[0] = f64::NAN,
+        ];
+
+        for mutate in mutators {
+            let mut bad = snapshot.clone();
+            mutate(&mut bad);
+            assert_snapshot_refused(&mut source, &bad, "non-finite");
+        }
     }
 }

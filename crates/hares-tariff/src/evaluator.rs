@@ -4,7 +4,8 @@ use hares_types::{HaresError, season_contains_month};
 
 use crate::billing::{
     BillingPeriodCharges, BillingPeriodSummary, BillingState, BillingStep,
-    compute_tiered_energy_cost, containing_period_start, period_month_segments,
+    compute_tiered_energy_cost, containing_period_start, demand_window_capacity,
+    period_month_segments, prior_period_capacity,
 };
 use crate::snapshot::{
     LocalInstant, SnapshotError, TARIFF_SNAPSHOT_SCHEMA_VERSION, TariffSnapshot,
@@ -1076,26 +1077,59 @@ impl TariffEvaluator {
                 expected: TARIFF_SNAPSHOT_SCHEMA_VERSION,
             });
         }
+        if snapshot.billing.billing_cycle != snapshot.tariff.billing_cycle {
+            return Err(SnapshotError::Decode(format!(
+                "billing_cycle {:?} does not match the tariff's {:?}",
+                snapshot.billing.billing_cycle, snapshot.tariff.billing_cycle
+            )));
+        }
+        let expected_max_prior_periods = prior_period_capacity(
+            snapshot.tariff.billing_cycle,
+            max_ratchet_lookback(&snapshot.tariff),
+        );
+        if snapshot.billing.max_prior_periods != expected_max_prior_periods {
+            return Err(SnapshotError::Decode(format!(
+                "max_prior_periods {} does not match the tariff's {expected_max_prior_periods}",
+                snapshot.billing.max_prior_periods
+            )));
+        }
+        if snapshot.step_index >= snapshot.total_steps {
+            return Err(SnapshotError::Decode(format!(
+                "step_index {} out of bounds for {} steps",
+                snapshot.step_index, snapshot.total_steps
+            )));
+        }
         let tz: Tz = snapshot
             .timezone
             .parse()
             .map_err(|_| SnapshotError::UnknownZone(snapshot.timezone.clone()))?;
         let simulation_start = snapshot.simulation_start.resolve(tz)?;
+        let horizon_seconds = i64::try_from(snapshot.total_steps)
+            .ok()
+            .and_then(|steps| steps.checked_mul(i64::from(snapshot.interval_seconds)))
+            .ok_or_else(|| {
+                SnapshotError::Decode(
+                    "tariff snapshot horizon overflows the supported time range".to_string(),
+                )
+            })?;
+        let horizon = Duration::try_seconds(horizon_seconds).ok_or_else(|| {
+            SnapshotError::Decode(
+                "tariff snapshot horizon overflows the supported duration range".to_string(),
+            )
+        })?;
         let simulation_end = simulation_start
-            + Duration::seconds(snapshot.total_steps as i64 * snapshot.interval_seconds as i64);
+            .checked_add_signed(horizon)
+            .ok_or_else(|| {
+                SnapshotError::Decode(
+                    "tariff snapshot horizon is outside the supported calendar range".to_string(),
+                )
+            })?;
         let mut evaluator = TariffEvaluator::new(
             snapshot.tariff.clone(),
             simulation_start,
             simulation_end,
             snapshot.interval_seconds,
         )?;
-        if !snapshot.finished && snapshot.step_index >= evaluator.price_array.len() {
-            return Err(SnapshotError::Decode(format!(
-                "step_index {} out of bounds for {} steps",
-                snapshot.step_index,
-                evaluator.price_array.len()
-            )));
-        }
         evaluator.step_index = snapshot.step_index;
         evaluator.finished = snapshot.finished;
         evaluator.finalized = snapshot.finalized;
@@ -1103,6 +1137,10 @@ impl TariffEvaluator {
             snapshot.billing.clone(),
             tz,
             evaluator.period_name_table.len(),
+            demand_window_capacity(
+                snapshot.tariff.demand_window_minutes,
+                snapshot.interval_seconds,
+            ),
         )?;
         Ok(evaluator)
     }
