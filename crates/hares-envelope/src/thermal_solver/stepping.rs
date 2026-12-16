@@ -980,7 +980,8 @@ impl ThermalSolver {
                     surface.surface_input_col
                 ))
             })?;
-            let delta_h = (surface.c_up_w_m2_k43 * x.cbrt() - surface.h_static_w_m2_k).max(0.0);
+            let delta_h =
+                (surface.c_up_w_m2_k43 * libm::cbrt(x) - surface.h_static_w_m2_k).max(0.0);
             let q = delta_h * surface.area_m2 * x;
             if q <= 0.0 {
                 continue;
@@ -2395,9 +2396,10 @@ fn solve_floor_buoyancy(
         FLOOR_BUOYANCY_TOLERANCE_K,
         FLOOR_BUOYANCY_MAX_ITERATIONS,
         |x| {
-            let delta_h = (c_up * x.cbrt() - h_static).max(0.0);
+            let cbrt_x = libm::cbrt(x);
+            let delta_h = (c_up * cbrt_x - h_static).max(0.0);
             let slope = if delta_h > 0.0 {
-                ((4.0 / 3.0) * c_up * x.cbrt() - h_static).max(0.0)
+                ((4.0 / 3.0) * c_up * cbrt_x - h_static).max(0.0)
             } else {
                 0.0
             };

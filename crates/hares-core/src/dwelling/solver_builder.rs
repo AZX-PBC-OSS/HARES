@@ -1688,7 +1688,7 @@ pub(crate) fn build_default_solvers(
         // A floor presents its downward face to the zone (interior tilt
         // near 180); a vertical or ceiling-facing slab takes no upward
         // buoyancy.
-        let cos_tilt = sb.tilt_deg.to_radians().cos();
+        let cos_tilt = libm::cos(sb.tilt_deg.to_radians());
         if !(cos_tilt < 0.0 && cos_tilt.abs() >= 0.9239) {
             continue;
         }
