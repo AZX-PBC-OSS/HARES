@@ -20,9 +20,13 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   leaving a home at `988.0 m` about `12.6%` high in barometric pressure. A
   weather series now records whether its pressure is explicit (EPW, TMY3, PSM3,
   synthetic) or elevation-derived, and only the elevation-derived case resolves
-  pressure from the site; explicit per-row pressure is unchanged bitwise.
-  Elevations outside the finite `[-500.0, 9000.0] m` range now fail closed at
-  the input and evaluator boundaries. `CHECKPOINT_VERSION` remains `32`. Four
+  pressure from the site; explicit per-row pressure is unchanged bitwise. A
+  direct parse's caller-supplied location now remains the fallback when a
+  pre-parsed blueprint's HPXML omits those site fields. Weather and HPXML site
+  parsing reject non-finite or out-of-range coordinates before using them as
+  site metadata. Elevations outside the finite
+  `[-500.0, 9000.0] m` range now fail closed at the input and evaluator
+  boundaries. `CHECKPOINT_VERSION` remains `32`. Four
   golden manifests re-capture and the other eight, together with the OCHRE
   parity corpus, stay bitwise identical; the measured deltas are in
   [docs/python.md](docs/python.md) under "Numeric changes".

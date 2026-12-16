@@ -136,6 +136,12 @@ impl FieldSource {
     }
 }
 
+/// Physical coordinate bounds shared by caller-supplied and HPXML site inputs.
+pub(crate) const LATITUDE_MIN_DEG: f64 = -90.0;
+pub(crate) const LATITUDE_MAX_DEG: f64 = 90.0;
+pub(crate) const LONGITUDE_MIN_DEG: f64 = -180.0;
+pub(crate) const LONGITUDE_MAX_DEG: f64 = 180.0;
+
 /// Minimum physical standard-time UTC offset in hours (`UTC-14`).
 pub const UTC_OFFSET_MIN_H: f64 = -14.0;
 
@@ -191,8 +197,8 @@ impl hares_types::DescribeFields for SiteLocationOverride {
                     "latitude_deg",
                     FieldMeta {
                         bounds: Some(crate::input_schema::Bounds {
-                            min: Some(-90.0),
-                            max: Some(90.0),
+                            min: Some(LATITUDE_MIN_DEG),
+                            max: Some(LATITUDE_MAX_DEG),
                             ..Default::default()
                         }),
                         description: Some("the site's latitude, degrees"),
@@ -203,8 +209,8 @@ impl hares_types::DescribeFields for SiteLocationOverride {
                     "longitude_deg",
                     FieldMeta {
                         bounds: Some(crate::input_schema::Bounds {
-                            min: Some(-180.0),
-                            max: Some(180.0),
+                            min: Some(LONGITUDE_MIN_DEG),
+                            max: Some(LONGITUDE_MAX_DEG),
                             ..Default::default()
                         }),
                         description: Some("the site's longitude, degrees"),
@@ -273,8 +279,18 @@ impl SiteLocationOverride {
     /// elevation [-500, 9000] m, UTC offset [-14, 14] hours.
     pub fn validate(&self) -> Result<(), crate::config::ConfigError> {
         for (value, (low, high), name, unit) in [
-            (self.latitude_deg, (-90.0, 90.0), "latitude", "degrees"),
-            (self.longitude_deg, (-180.0, 180.0), "longitude", "degrees"),
+            (
+                self.latitude_deg,
+                (LATITUDE_MIN_DEG, LATITUDE_MAX_DEG),
+                "latitude",
+                "degrees",
+            ),
+            (
+                self.longitude_deg,
+                (LONGITUDE_MIN_DEG, LONGITUDE_MAX_DEG),
+                "longitude",
+                "degrees",
+            ),
             (
                 self.elevation_m,
                 (ELEVATION_MIN_M, ELEVATION_MAX_M),
@@ -489,11 +505,12 @@ fn resolve_coord(
 ///
 /// Whether the weather file's lat/lon/timezone are real or `0.0` placeholders
 /// is read from [`WeatherMeta::has_embedded_location`]: EPW/PSM3/TMY3 set it
-/// `true` (their headers carry location), ResStock CSV sets it `false` (parsed
-/// with `0.0` placeholders). When `false` the zero placeholders are treated as
-/// absent so a genuine equator/prime-meridian/UTC site is never confused with
-/// a missing value. A direct ResStock parse's non-zero elevation remains a
-/// lowest-precedence source because the caller supplied it explicitly.
+/// `true` (their headers carry location), ResStock CSV sets it `false` (its
+/// site-independent parse uses `0.0` placeholders). When `false` the zero
+/// placeholders are treated as absent so a genuine equator/prime-meridian/UTC
+/// site is never confused with
+/// a missing value. A direct ResStock parse's non-zero location fields remain
+/// lowest-precedence sources because the caller supplied them explicitly.
 #[must_use]
 pub fn resolve_site_location(
     site: &Site,
@@ -519,13 +536,14 @@ pub fn resolve_site_location_with_diagnostics(
     over: &SiteLocationOverride,
 ) -> (SiteLocation, Vec<SiteDiagnostic>) {
     let has_location = weather.has_embedded_location;
-    let weather_lat = has_location.then_some(weather.latitude);
-    let weather_lon = has_location.then_some(weather.longitude);
-    // A direct ResStock parse can carry a caller-supplied elevation even
-    // though the format has no location header. Its zero placeholder means
-    // unknown, but a non-zero elevation is a real lowest-precedence source.
+    // A direct ResStock parse can carry a caller-supplied location even though
+    // the format has no location header. Zero placeholders mean unknown, but
+    // non-zero values are real lowest-precedence sources.
+    let weather_lat = (has_location || weather.latitude != 0.0).then_some(weather.latitude);
+    let weather_lon = (has_location || weather.longitude != 0.0).then_some(weather.longitude);
     let weather_elev = (has_location || weather.elevation_m != 0.0).then_some(weather.elevation_m);
-    let weather_tz = has_location.then_some(weather.timezone_offset_h);
+    let weather_tz =
+        (has_location || weather.timezone_offset_h != 0.0).then_some(weather.timezone_offset_h);
 
     let mut diagnostics = Vec::new();
     let (latitude_deg, latitude_source) = resolve_coord(

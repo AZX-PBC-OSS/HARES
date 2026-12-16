@@ -481,6 +481,32 @@ pub fn parse_weather_with_location(
     Ok(result)
 }
 
+/// The fail-closed coordinate check shared by entry points that consume
+/// caller-supplied latitude and longitude as site metadata.
+pub(crate) fn validate_coordinates(latitude: f64, longitude: f64) -> Result<(), WeatherError> {
+    for (value, low, high, field_name) in [
+        (
+            latitude,
+            crate::site_location::LATITUDE_MIN_DEG,
+            crate::site_location::LATITUDE_MAX_DEG,
+            "latitude",
+        ),
+        (
+            longitude,
+            crate::site_location::LONGITUDE_MIN_DEG,
+            crate::site_location::LONGITUDE_MAX_DEG,
+            "longitude",
+        ),
+    ] {
+        if !value.is_finite() || !(low..=high).contains(&value) {
+            return Err(WeatherError::Validation(format!(
+                "{field_name} must be finite and within [{low}, {high}] degrees, got {value}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The one fail-closed UTC-offset check every weather parser and the location
 /// override share: finite and within the physical standard-time range, with
 /// the error naming the field and its bounds.
@@ -531,8 +557,8 @@ pub(crate) fn validate_elevation_m(elevation_m: f64, field_name: &str) -> Result
 ///
 /// # Errors
 ///
-/// [`WeatherError::Validation`] when the timezone offset or elevation is not
-/// finite or is outside its physical range.
+/// [`WeatherError::Validation`] when a coordinate, timezone offset, or
+/// elevation is not finite or is outside its physical range.
 pub fn parse_weather_override_location(
     path: impl AsRef<Path>,
     latitude: f64,
@@ -540,6 +566,7 @@ pub fn parse_weather_override_location(
     elevation_m: f64,
     timezone_offset_h: f64,
 ) -> Result<WeatherTimeSeries, WeatherError> {
+    validate_coordinates(latitude, longitude)?;
     validate_timezone_offset_h(timezone_offset_h, "timezone_offset_h")?;
     validate_elevation_m(elevation_m, "elevation_m")?;
     let mut weather = parse_weather(path)?;
@@ -777,8 +804,9 @@ pub struct WeatherMeta {
     pub data_period: DataPeriod,
     /// Whether this weather format embeds its own site location (latitude,
     /// longitude, timezone) in its header. EPW, PSM3, and TMY3 do (`true`);
-    /// ResStock CSV does not (`false`) and is parsed with `0.0` placeholders
-    /// that callers must supply from HPXML or an explicit override.
+    /// ResStock CSV does not (`false`); its site-independent parse uses `0.0`
+    /// placeholders that site resolution supplies from HPXML, an explicit
+    /// override, or a direct location-aware parse.
     ///
     /// The site-location resolver uses this to distinguish a genuine
     /// equator/prime-meridian/UTC site from an absent value: a `0.0` from a
@@ -2403,6 +2431,54 @@ Year,Month,Day,Hour,Minute,DHI,DNI,GHI,Temperature,Pressure,Dew Point,Relative H
             series.pressure_kpa.iter().all(|&p| p == expected),
             "every row carries standard_pressure_kpa({elevation_m})"
         );
+    }
+
+    /// Headerless ResStock weather consumes the caller's coordinates during
+    /// site resolution, so both location-parser boundaries reject values that
+    /// cannot describe a physical site instead of admitting them to solar
+    /// geometry. The override entry point applies the same rule to every
+    /// format because it replaces the file's coordinates.
+    #[test]
+    fn location_parsers_reject_invalid_coordinates() {
+        for (latitude, longitude, field) in [
+            (f64::NAN, -105.0, "latitude"),
+            (f64::INFINITY, -105.0, "latitude"),
+            (-90.1, -105.0, "latitude"),
+            (90.1, -105.0, "latitude"),
+            (39.7, f64::NAN, "longitude"),
+            (39.7, f64::NEG_INFINITY, "longitude"),
+            (39.7, -180.1, "longitude"),
+            (39.7, 180.1, "longitude"),
+        ] {
+            let direct = super::parse_weather_with_location(
+                resstock_fixture_path(),
+                1609.344,
+                latitude,
+                longitude,
+                -7.0,
+            );
+            let overridden = super::parse_weather_override_location(
+                resstock_fixture_path(),
+                latitude,
+                longitude,
+                1609.344,
+                -7.0,
+            );
+            for result in [direct, overridden] {
+                let err = match result {
+                    Ok(_) => panic!("an invalid coordinate must fail the parse"),
+                    Err(err) => err,
+                };
+                assert!(
+                    matches!(err, WeatherError::Validation(_)),
+                    "expected a validation error, got {err:?}"
+                );
+                assert!(
+                    err.to_string().contains(field),
+                    "the error names {field}: {err}"
+                );
+            }
+        }
     }
 
     /// Same-step, interpolated, and downsampled grids all preserve either

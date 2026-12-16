@@ -223,6 +223,7 @@ pub fn parse_resstock_csv_str(
     timezone_offset_h: f64,
 ) -> Result<WeatherTimeSeries, WeatherError> {
     crate::parse_counts::bump_weather();
+    crate::weather::validate_coordinates(latitude, longitude)?;
     crate::weather::validate_timezone_offset_h(timezone_offset_h, "timezone_offset_h")?;
     crate::weather::validate_elevation_m(elevation_m, "elevation_m")?;
     let mut lines = contents.lines();

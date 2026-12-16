@@ -169,11 +169,11 @@ fn site_location_override_elevation_supersedes_hpxml() {
     );
 }
 
-/// A direct ResStock parse's elevation remains the fallback when a pre-parsed
-/// blueprint's HPXML omits elevation: the caller supplied a real site to the
-/// parser, and no higher-precedence source replaces it.
+/// A direct ResStock parse's location remains the fallback when a pre-parsed
+/// blueprint's HPXML omits those site fields: the caller supplied a real site
+/// to the parser, and no higher-precedence source replaces it.
 #[test]
-fn preparsed_direct_resstock_elevation_is_used_when_hpxml_omits_elevation() {
+fn preparsed_direct_resstock_location_is_used_when_hpxml_omits_site_fields() {
     let elevation_m = 1609.344;
     let weather = hares_input::parse_weather_with_location(
         resstock_weather(),
@@ -187,8 +187,18 @@ fn preparsed_direct_resstock_elevation_is_used_when_hpxml_omits_elevation() {
 
     let hpxml_text = std::fs::read_to_string(resstock_dir().join("home.xml"))
         .expect("the fixture reads")
-        .replacen("<Elevation>26.2</Elevation>", "", 1);
-    assert!(!hpxml_text.contains("<Elevation>26.2</Elevation>"));
+        .replacen("<Latitude>37.89</Latitude>", "", 1)
+        .replacen("<Longitude>-121.24</Longitude>", "", 1)
+        .replacen("<Elevation>26.2</Elevation>", "", 1)
+        .replacen("<UTCOffset>-8.0</UTCOffset>", "", 1);
+    for removed in [
+        "<Latitude>37.89</Latitude>",
+        "<Longitude>-121.24</Longitude>",
+        "<Elevation>26.2</Elevation>",
+        "<UTCOffset>-8.0</UTCOffset>",
+    ] {
+        assert!(!hpxml_text.contains(removed));
+    }
     let hpxml = Arc::new(
         ParsedHpxml::parse(&InputSource::Text(hpxml_text.into())).expect("the HPXML parses"),
     );
@@ -229,6 +239,10 @@ fn preparsed_direct_resstock_elevation_is_used_when_hpxml_omits_elevation() {
         hares_physics::air_properties::standard_pressure_kpa(elevation_m).to_bits(),
         "the direct parse's elevation must survive when HPXML supplies none"
     );
+    let resolved = dwelling.environment.weather_meta();
+    assert_eq!(resolved.latitude, 37.89);
+    assert_eq!(resolved.longitude, -121.24);
+    assert_eq!(resolved.timezone_offset_h, -8.0);
 }
 
 /// An EPW series carries an authoritative pressure column: a

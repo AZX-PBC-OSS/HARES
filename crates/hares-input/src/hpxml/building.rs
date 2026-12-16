@@ -958,6 +958,32 @@ fn extract_site(root: &XmlNode) -> Result<Site, HpxmlError> {
         .transpose()?;
     let longitude_fallback = find_descendant_f64(root, &LONGITUDE, ValueKind::Raw)?;
     let longitude_deg = longitude_primary.or(longitude_fallback);
+    for (value, path, low, high) in [
+        (
+            latitude_deg,
+            "Building/Site/Latitude",
+            crate::site_location::LATITUDE_MIN_DEG,
+            crate::site_location::LATITUDE_MAX_DEG,
+        ),
+        (
+            longitude_deg,
+            "Building/Site/Longitude",
+            crate::site_location::LONGITUDE_MIN_DEG,
+            crate::site_location::LONGITUDE_MAX_DEG,
+        ),
+    ] {
+        if let Some(coordinate) = value
+            && (!coordinate.is_finite() || !(low..=high).contains(&coordinate))
+        {
+            return Err(HpxmlError::InvalidField {
+                path,
+                system_kind: "Site",
+                system_id: "site".to_string(),
+                value_received: coordinate.to_string(),
+                reason: format!("must be finite and within [{low}, {high}] degrees").into(),
+            });
+        }
+    }
 
     // HPXML Building/Site/TimeZone is the canonical location (ResStock and
     // OpenStudio-HPXML place it as a direct child of Building/Site); the
@@ -6661,6 +6687,82 @@ mod tests {
         match err {
             HpxmlError::InvalidField { path, .. } => assert_eq!(path, "Building/Site/Altitude"),
             other => panic!("expected InvalidField, got {other:?}"),
+        }
+    }
+
+    /// The document-level `Building/Site/Elevation` fallback faces the same
+    /// physical bounds and names its own element when it is the selected source.
+    #[test]
+    fn extract_site_validates_building_site_elevation_fallback() {
+        let xml = "<HPXML schemaVersion=\"4.0\"><Building><BuildingDetails>\
+                   <BuildingSummary><Site/></BuildingSummary></BuildingDetails>\
+                   <Site><Elevation units=\"m\">9000.1</Elevation></Site>\
+                   </Building></HPXML>";
+
+        let err = read_site_str(xml)
+            .expect_err("an out-of-range document-level elevation must fail the parse");
+        match err {
+            HpxmlError::InvalidField {
+                path,
+                value_received,
+                ..
+            } => {
+                assert_eq!(path, "Building/Site/Elevation");
+                assert_eq!(value_received, "9000.1");
+            }
+            other => panic!("expected InvalidField, got {other:?}"),
+        }
+    }
+
+    /// Site coordinates face their physical bounds whether declared at the
+    /// canonical Building/Site path or the BuildingSummary fallback.
+    #[test]
+    fn extract_site_validates_coordinates() {
+        for (latitude, longitude) in [(-90.0, -180.0), (90.0, 180.0)] {
+            let xml = format!(
+                "<HPXML schemaVersion=\"4.0\"><Building>\
+                 <Site><Latitude>{latitude}</Latitude><Longitude>{longitude}</Longitude></Site>\
+                 <BuildingDetails><BuildingSummary><Site/></BuildingSummary></BuildingDetails>\
+                 </Building></HPXML>"
+            );
+            let site = read_site_str(&xml).expect("the coordinate boundaries parse");
+            assert_eq!(site.latitude_deg, Some(latitude));
+            assert_eq!(site.longitude_deg, Some(longitude));
+        }
+
+        for (element, value, path) in [
+            ("Latitude", "90.1", "Building/Site/Latitude"),
+            ("Latitude", "-90.1", "Building/Site/Latitude"),
+            ("Longitude", "180.1", "Building/Site/Longitude"),
+            ("Longitude", "-180.1", "Building/Site/Longitude"),
+        ] {
+            let declaration = format!("<{element}>{value}</{element}>");
+            let canonical = format!(
+                "<HPXML schemaVersion=\"4.0\"><Building>\
+                 <Site>{declaration}</Site>\
+                 <BuildingDetails><BuildingSummary><Site/></BuildingSummary></BuildingDetails>\
+                 </Building></HPXML>"
+            );
+            let fallback = format!(
+                "<HPXML schemaVersion=\"4.0\"><Building><BuildingDetails>\
+                 <BuildingSummary><Site>{declaration}</Site></BuildingSummary></BuildingDetails>\
+                 </Building></HPXML>"
+            );
+            for xml in [canonical, fallback] {
+                let err = read_site_str(&xml)
+                    .expect_err("an out-of-range site coordinate must fail the parse");
+                match err {
+                    HpxmlError::InvalidField {
+                        path: actual,
+                        value_received,
+                        ..
+                    } => {
+                        assert_eq!(actual, path);
+                        assert_eq!(value_received, value);
+                    }
+                    other => panic!("expected InvalidField, got {other:?}"),
+                }
+            }
         }
     }
 
