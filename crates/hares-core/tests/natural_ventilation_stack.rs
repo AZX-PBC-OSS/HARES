@@ -14,6 +14,10 @@ use std::path::{Path, PathBuf};
 use hares_control::{DispatchRequest, DispatchTarget, PriorityTier};
 use hares_core::Dwelling;
 use hares_envelope::NaturalVentilationConfig;
+use hares_equipment::{
+    ElectricBaseboardConfig, EquipmentConfig, EquipmentRegistry, HvacSetpointConfig,
+    IdealHvacConfig, RoomAcConfig,
+};
 use hares_types::{ControlCapabilities, ControlSignal, OperatingMode};
 
 /// One foot in metres, for the fixture dimensions HPXML declares in feet.
@@ -1453,6 +1457,147 @@ fn small_sequential_heating_share_does_not_close_windows_on_the_full_zone_load()
             .last_prepared_natural_vent_flow_m3_s()
             > 0.0,
         "the full zone load must not close windows when the unit's own share is below its delivery threshold"
+    );
+}
+
+/// Add a dual-axis unit with a small declaration on both axes and explicit
+/// comfort bounds for the scenario under test.
+fn add_partial_dual_axis_unit(dwelling: &mut Dwelling, heating_c: f64, cooling_c: f64) {
+    let config = EquipmentConfig::from_typed(
+        "Partial Dual Axis".to_string(),
+        "Ideal HVAC".to_string(),
+        IdealHvacConfig {
+            zone_id: Some(1),
+            heating_capacity_w: Some(50_000.0),
+            cooling_capacity_w: Some(50_000.0),
+            fraction_heating_load_served: Some(0.001),
+            fraction_cooling_load_served: Some(0.001),
+            ideal_capacity_mode: Some(
+                hares_equipment::hvac::heating_config::IdealCapacityModeConfig::On,
+            ),
+            deadband_c: Some(0.0),
+            setpoint: HvacSetpointConfig {
+                heating_setpoint_c: Some(heating_c),
+                cooling_setpoint_c: Some(cooling_c),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .expect("the dual-axis config builds");
+    let mut equipment = EquipmentRegistry::new()
+        .create("Ideal HVAC", config.clone())
+        .expect("the dual-axis unit creates");
+    equipment
+        .init(&config, dwelling.latest_env())
+        .expect("the dual-axis unit initializes");
+    dwelling
+        .add_equipment(equipment)
+        .expect("the dual-axis unit joins the roster");
+}
+
+/// A dual-axis unit must evaluate the interlock on the axis that is actually
+/// calling. Its zero cooling share must not hide a real partial heating call.
+#[test]
+fn dual_axis_unit_closes_windows_on_its_active_axis_share() {
+    let mut dwelling = synthetic_interlock_dwelling(38.0, 39.0, 0.0, true);
+    dwelling
+        .remove_equipment("Ideal HVAC")
+        .expect("the host ideal unit leaves before the mixed roster is added");
+    let registry = EquipmentRegistry::new();
+
+    // The full cooling system leads the cooling sequence. The dual-axis unit's
+    // subsequent 0.001 declaration therefore has a zero cooling share, while
+    // it remains the only real heating member and carries a 0.001 heating share.
+    let cooling_typed: RoomAcConfig = serde_json::from_value(serde_json::json!({
+        "zone_id": 1,
+        "capacity_w": 10_000.0,
+        "eir": 0.3,
+        "fraction_load_served": 1.0,
+        "setpoint": {"cooling_setpoint_c": 39.0}
+    }))
+    .expect("the room AC config deserializes");
+    let cooling_config = EquipmentConfig::from_typed(
+        "Full Cooling".to_string(),
+        "Room AC".to_string(),
+        cooling_typed,
+    )
+    .expect("the room AC config builds");
+    let mut cooling = registry
+        .create("Room AC", cooling_config.clone())
+        .expect("the room AC creates");
+    cooling
+        .init(&cooling_config, dwelling.latest_env())
+        .expect("the room AC initializes");
+    dwelling
+        .add_equipment(cooling)
+        .expect("the full cooling system joins first");
+
+    add_partial_dual_axis_unit(&mut dwelling, 38.0, 39.0);
+
+    let result = dwelling.step().expect("the mixed-roster dwelling steps");
+    assert!(
+        result.hvac_heating_w > 1.0,
+        "the fixture must produce a real heating call above the interlock threshold: {} W",
+        result.hvac_heating_w
+    );
+    assert_eq!(
+        dwelling
+            .thermal_solver()
+            .last_prepared_natural_vent_flow_m3_s(),
+        0.0,
+        "the active heating share must close the windows even though the cooling share is zero"
+    );
+}
+
+/// The negative-solve counterpart: a zero heating share must not hide a real
+/// partial cooling call on the same kind of dual-axis roster.
+#[test]
+fn dual_axis_unit_closes_windows_on_an_active_cooling_share() {
+    let mut dwelling = synthetic_interlock_dwelling(5.0, 6.0, 0.0, true);
+    dwelling
+        .remove_equipment("Ideal HVAC")
+        .expect("the host ideal unit leaves before the mixed roster is added");
+
+    let heating_config = EquipmentConfig::from_typed(
+        "Full Heating".to_string(),
+        "Electric Baseboard".to_string(),
+        ElectricBaseboardConfig {
+            equipment_id: None,
+            zone_id: Some(1),
+            capacity_w: 10_000.0,
+            eir: 1.0,
+            fraction_load_served: Some(1.0),
+            setpoint: HvacSetpointConfig {
+                heating_setpoint_c: Some(5.0),
+                ..Default::default()
+            },
+        },
+    )
+    .expect("the baseboard config builds");
+    let mut heating = EquipmentRegistry::new()
+        .create("Electric Baseboard", heating_config.clone())
+        .expect("the baseboard creates");
+    heating
+        .init(&heating_config, dwelling.latest_env())
+        .expect("the baseboard initializes");
+    dwelling
+        .add_equipment(heating)
+        .expect("the full heating system joins first");
+    add_partial_dual_axis_unit(&mut dwelling, 5.0, 6.0);
+
+    let result = dwelling.step().expect("the mixed-roster dwelling steps");
+    assert!(
+        result.hvac_cooling_w > 1.0,
+        "the fixture must produce a real cooling call above the interlock threshold: {} W",
+        result.hvac_cooling_w
+    );
+    assert_eq!(
+        dwelling
+            .thermal_solver()
+            .last_prepared_natural_vent_flow_m3_s(),
+        0.0,
+        "the active cooling share must close the windows even though the heating share is zero"
     );
 }
 

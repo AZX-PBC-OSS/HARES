@@ -241,8 +241,10 @@ COMPARISON_LIMITATIONS = {
         "net +34.6 kWh (they worsen it). The residual is the comparator's "
         "own model semantics -- the unrepresentable radiant split first of "
         "all -- so this runner is not an acceptance oracle for the bands; "
-        "it is retained as a reference tool only, the strict band "
-        "assertions stay as written, and the bands are not adjusted. See "
+        "it is retained as a reference tool only, the bands are not "
+        "adjusted, and the heating band assertion is held as a strict "
+        "xfail citing the measured excess (the cooling band assertion "
+        "stays strict). See "
         "docs/ochre-bestest-600-comparison-diagnosis.md."
     ),
 }

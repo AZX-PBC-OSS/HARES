@@ -19,6 +19,7 @@ use hares_equipment::Equipment;
 use hares_types::{ControlSignal, EnvironmentState, TelemetryField, ZoneId};
 
 use crate::Actor;
+use crate::dwelling::sequential_hvac::SequentialDeliveryScales;
 
 /// Actor that bridges thermal solver back-solve to IdealHvac equipment.
 ///
@@ -36,11 +37,12 @@ pub struct SolverFeedbackActor {
     /// Set once at init via `set_dispatch_targets()`, avoids per-step name cloning.
     dispatch_targets: Vec<DispatchTarget>,
     /// Per-equipment sequential-allocation delivery scales, indexed by
-    /// equipment position: the `real_load_scale * share` a sequential group
-    /// member's solved capacity is multiplied by before the delivery predicate
-    /// sees it, or `1.0` for a unit outside the plan. Set once per roster
-    /// freeze via `set_sequential_delivery_scales()`; empty means no scaling.
-    sequential_delivery_scales: Vec<f64>,
+    /// equipment position and split by thermostat axis. A sequential group
+    /// member's solved capacity is multiplied by the active axis's
+    /// `real_load_scale * share` before the delivery predicate sees it; a unit
+    /// outside that axis's plan keeps scale `1.0`. Set once per roster freeze;
+    /// empty means no scaling.
+    sequential_delivery_scales: Vec<SequentialDeliveryScales>,
 }
 
 impl SolverFeedbackActor {
@@ -63,8 +65,8 @@ impl SolverFeedbackActor {
     /// Set the per-equipment sequential-allocation delivery scales indexed by
     /// equipment position. Called by the dwelling at every roster freeze so
     /// the delivery predicate evaluates a sequential member against its own
-    /// sequential share rather than the whole solved load.
-    pub fn set_sequential_delivery_scales(&mut self, scales: Vec<f64>) {
+    /// active-axis share rather than the whole solved load.
+    pub(crate) fn set_sequential_delivery_scales(&mut self, scales: Vec<SequentialDeliveryScales>) {
         self.sequential_delivery_scales = scales;
     }
 
@@ -101,14 +103,16 @@ impl SolverFeedbackActor {
             if let Some((zone, target_c)) = eq.ideal_target() {
                 let solved_capacity_w = solver.solve_ideal_capacity_for_target(zone, target_c);
                 // A sequential group member is evaluated against its own
-                // sequential share of the real load, not the whole solved
-                // load, so a small partial fraction cannot spuriously report
-                // delivery or trip the window-closure latch.
+                // active-axis share of the real load, not the whole solved
+                // load or its share on the other axis. The signed solve
+                // selects the only axis whose equipment direction can deliver;
+                // an in-band no-call solve remains suppressed by the
+                // equipment's target-direction predicate.
                 let scale = self
                     .sequential_delivery_scales
                     .get(idx)
                     .copied()
-                    .unwrap_or(1.0);
+                    .map_or(1.0, |scales| scales.for_solved_capacity(solved_capacity_w));
                 let capacity_w = solved_capacity_w * scale;
                 let degraded = solver.zone_capacity_degraded(zone);
                 self.pending.push((idx, target_c, capacity_w, degraded));

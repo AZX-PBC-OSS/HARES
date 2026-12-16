@@ -1432,6 +1432,36 @@ fn resolve_side_leakage(
     Ok(resolved)
 }
 
+/// The effective fraction on one thermostat axis, matching runtime and
+/// autosizing: an absent or null axis-specific value falls back to the
+/// generic load fraction.
+fn effective_axis_load_fraction(
+    params: &Map<String, Value>,
+    axis_fraction_key: &str,
+) -> Option<f64> {
+    params
+        .get(axis_fraction_key)
+        .and_then(Value::as_f64)
+        .or_else(|| params.get("fraction_load_served").and_then(Value::as_f64))
+}
+
+/// The capacity a duct DSE calculation may use on one thermostat axis.
+///
+/// A resolved axis load fraction of zero leaves only the positive-capacity
+/// placeholder the equipment constructor requires. The runtime holds that unit
+/// in `Standby` and it serves no flow, so its duct delivery effectiveness is
+/// undefined: deriving it from the placeholder turns any absolute `CFM25`
+/// leakage into a fail-closed out-of-range fraction (a 1 Btu/h fan flow against
+/// a 75 `CFM25` measurement is 2250). Returning zero makes
+/// [`compute_duct_config`] take its documented no-duct-DSE path.
+fn duct_dse_capacity(axis_fraction: Option<f64>, capacity_w: f64) -> f64 {
+    if axis_fraction.is_some_and(|fraction| fraction <= 0.0) {
+        0.0
+    } else {
+        capacity_w
+    }
+}
+
 /// Compute a `DuctConfig` from the duct parameter bundle produced by
 /// `compute_duct_dse_params`.
 ///
@@ -2139,9 +2169,10 @@ fn try_build_gas_furnace_config(
             .unwrap_or_else(|| {
                 350.0_f64 * CFM_TO_M3_S / W_PER_TON * airflow_defect_multiplier(params)
             });
+    let fraction_load_served = params.get("fraction_load_served").and_then(Value::as_f64);
     let mut ducts = compute_duct_config(
         duct_params,
-        capacity_w,
+        duct_dse_capacity(fraction_load_served, capacity_w),
         true,
         n_speeds,
         false,
@@ -2158,7 +2189,7 @@ fn try_build_gas_furnace_config(
         zone_id,
         afue,
         fuel_type,
-        fraction_load_served: params.get("fraction_load_served").and_then(Value::as_f64),
+        fraction_load_served,
         capacity_w,
         number_of_speeds: n_speeds,
         fan_power_w,
@@ -2206,9 +2237,10 @@ fn try_build_electric_furnace_config(
             .unwrap_or_else(|| {
                 350.0_f64 * CFM_TO_M3_S / W_PER_TON * airflow_defect_multiplier(params)
             });
+    let fraction_load_served = params.get("fraction_load_served").and_then(Value::as_f64);
     let mut ducts = compute_duct_config(
         duct_params,
-        capacity_w,
+        duct_dse_capacity(fraction_load_served, capacity_w),
         true,
         n_speeds,
         false,
@@ -2224,7 +2256,7 @@ fn try_build_electric_furnace_config(
         equipment_id: None,
         zone_id,
         eir,
-        fraction_load_served: params.get("fraction_load_served").and_then(Value::as_f64),
+        fraction_load_served,
         capacity_w,
         number_of_speeds: n_speeds,
         fan_power_w,
@@ -2590,7 +2622,7 @@ fn try_build_central_ac_config(
             });
     let duct = compute_duct_config(
         duct_params,
-        capacity_w,
+        duct_dse_capacity(fraction_load_served, capacity_w),
         false,
         n_speeds,
         false,
@@ -2990,7 +3022,10 @@ fn try_build_heat_pump_heater_config(
     } else {
         compute_duct_config(
             duct_params,
-            ref_cap,
+            duct_dse_capacity(
+                effective_axis_load_fraction(params, "fraction_heating_load_served"),
+                ref_cap,
+            ),
             true,
             n_speeds,
             true,
@@ -3216,9 +3251,9 @@ fn try_build_heat_pump_cooler_config(
     // A `<CoolingSystem><CoolingSystemType>mini-split</CoolingSystemType>`
     // writes the generic `fraction_load_served` key, while a `<HeatPump>`
     // writes `fraction_cooling_load_served`; read both so a cooling-only
-    // mini-split keeps its fraction. Heating never falls back to the generic
-    // key, so a cooling-only mini-split keeps `fraction_heating_load_served`
-    // absent.
+    // mini-split keeps its fraction. The typed heating field does not inherit
+    // the generic key here, so a cooling-only mini-split keeps
+    // `fraction_heating_load_served` absent.
     let fraction_cooling_load_served = params
         .get("fraction_cooling_load_served")
         .or_else(|| params.get("fraction_load_served"))
@@ -3244,7 +3279,10 @@ fn try_build_heat_pump_cooler_config(
     } else {
         compute_duct_config(
             duct_params,
-            ref_cap,
+            duct_dse_capacity(
+                effective_axis_load_fraction(params, "fraction_cooling_load_served"),
+                ref_cap,
+            ),
             false,
             n_speeds,
             true,
@@ -3722,10 +3760,16 @@ pub(super) fn resolve_hvac(
         // backup, not the zone directly, so it does not count toward the
         // zone's aggregate load fraction.
         if !is_heat_pump_backup(heating, &backup_heating_ids) {
-            heating_fractions.push((
-                system.id.clone().unwrap_or_else(|| name.clone()),
-                system.fraction_heat_load_served.unwrap_or(1.0),
-            ));
+            let fraction_system_id = system.id.clone().unwrap_or_else(|| name.clone());
+            let fraction = system.fraction_heat_load_served.unwrap_or(1.0);
+            heating_fractions.push((fraction_system_id.clone(), fraction));
+            // Ideal HVAC is one both-axis unit driven by the heating
+            // system's single declared fraction. Its cooling claim belongs
+            // in the cooling aggregate too, or an over-served composition
+            // would escape this boundary and fail only at roster freeze.
+            if name == "Ideal HVAC" {
+                cooling_fractions.push((fraction_system_id, fraction));
+            }
         }
         let mut params = Map::new();
         insert_capacity_param(&mut params, system.heating_capacity_w, "heating_capacity_w");
@@ -9734,6 +9778,108 @@ mod tests {
         }
     }
 
+    /// A zero axis load fraction leaves only the positive-capacity
+    /// placeholder the constructor requires. The builder must not derive a
+    /// duct DSE from it: an absolute CFM25 leakage against a 1 Btu/h fan flow
+    /// resolves far outside [0, 1) and would fail the whole build. The
+    /// placeholder axis takes the no-DSE path; a served twin keeps its
+    /// computed DSE.
+    #[test]
+    fn zero_axis_fraction_builders_skip_the_duct_dse() {
+        let mut duct_params = ducted_dse_params(2);
+        duct_params.supply_leakage_cfm25 = 75.0;
+        duct_params.supply_cfm25_present = true;
+        duct_params.return_leakage_cfm25 = 25.0;
+        duct_params.return_cfm25_present = true;
+
+        // The 1 Btu/h positive floor the autosize skip leaves on the spec.
+        let floor_w = 0.293_071_07;
+
+        let mut cooling_params = minimal_central_ac_params(16.0, floor_w);
+        cooling_params.insert("fraction_load_served".to_string(), json!(0.0));
+        let cooling = try_build_central_ac_config("Air Conditioner", &cooling_params, &duct_params)
+            .expect("a zero-fraction cooler must build without a duct DSE error");
+        use hares_equipment::hvac::cooling_config::CentralAirConditionerConfig;
+        let cooling: CentralAirConditionerConfig = cooling.typed().expect("typed central AC");
+        assert!(
+            cooling.duct.dse_cool.is_none() && cooling.duct.duct_zone_id.is_none(),
+            "a zero-fraction cooler must take the no-duct-DSE path"
+        );
+
+        let mut heating_params = minimal_furnace_params(0.96, floor_w);
+        heating_params.insert("fraction_load_served".to_string(), json!(0.0));
+        let heating = try_build_gas_furnace_config("Gas Furnace", &heating_params, &duct_params)
+            .expect("a zero-fraction furnace must build without a duct DSE error");
+        use hares_equipment::hvac::heating_config::GasFurnaceConfig;
+        let heating: GasFurnaceConfig = heating.typed().expect("typed gas furnace");
+        assert!(
+            heating.ducts.dse_heat.is_none() && heating.ducts.duct_zone_id.is_none(),
+            "a zero-fraction furnace must take the no-duct-DSE path"
+        );
+
+        // A served twin keeps the DSE its real capacity produces.
+        let served_cooling = try_build_central_ac_config(
+            "Air Conditioner",
+            &minimal_central_ac_params(16.0, 12_000.0),
+            &duct_params,
+        )
+        .expect("the served cooler builds");
+        let served_cooling: CentralAirConditionerConfig =
+            served_cooling.typed().expect("typed central AC");
+        assert!(served_cooling.duct.dse_cool.is_some());
+
+        let served_heating = try_build_gas_furnace_config(
+            "Gas Furnace",
+            &minimal_furnace_params(0.96, 10_000.0),
+            &duct_params,
+        )
+        .expect("the served furnace builds");
+        let served_heating: GasFurnaceConfig = served_heating.typed().expect("typed gas furnace");
+        assert!(served_heating.ducts.dse_heat.is_some());
+    }
+
+    /// Heat-pump runtime and autosizing resolve an axis fraction from the
+    /// axis-specific key, then the generic key, with an explicit null axis
+    /// treated as unset. The duct guard must use that same effective fraction
+    /// rather than deriving a DSE from the zero-load placeholder capacity.
+    #[test]
+    fn heat_pump_duct_dse_uses_the_effective_axis_fraction() {
+        let mut duct_params = ducted_dse_params(2);
+        duct_params.supply_leakage_cfm25 = 75.0;
+        duct_params.supply_cfm25_present = true;
+        duct_params.return_leakage_cfm25 = 25.0;
+        duct_params.return_cfm25_present = true;
+        let floor_w = 0.293_071_07;
+
+        let heater_params = Map::from_iter([
+            ("heating_capacity_w".to_string(), json!(floor_w)),
+            ("cooling_capacity_w".to_string(), json!(floor_w)),
+            ("efficiency_hspf".to_string(), json!(8.5)),
+            ("fraction_load_served".to_string(), json!(0.0)),
+        ]);
+        let heater =
+            try_build_heat_pump_heater_config("ASHP Heater", &heater_params, &duct_params, false);
+
+        let cooler_params = Map::from_iter([
+            ("heating_capacity_w".to_string(), json!(floor_w)),
+            ("cooling_capacity_w".to_string(), json!(floor_w)),
+            ("efficiency_seer".to_string(), json!(14.0)),
+            ("fraction_cooling_load_served".to_string(), Value::Null),
+            ("fraction_load_served".to_string(), json!(0.0)),
+        ]);
+        let cooler =
+            try_build_heat_pump_cooler_config("ASHP Cooler", &cooler_params, &duct_params, false);
+
+        assert!(
+            heater.is_ok() && cooler.is_ok(),
+            "zero effective fractions must skip duct DSE; heater={heater:?}; cooler={cooler:?}"
+        );
+        let heater: HeatPumpHeaterConfig = heater.unwrap().typed().expect("typed ASHP heater");
+        let cooler: HeatPumpCoolerConfig = cooler.unwrap().typed().expect("typed ASHP cooler");
+        assert!(heater.common.duct.dse_heat.is_none());
+        assert!(cooler.common.duct.dse_cool.is_none());
+    }
+
     /// Every ducted builder carries the resolved duct zone onto its typed
     /// config, so the equipment routes duct losses into the modeled
     /// unconditioned duct zone on the real HPXML path.
@@ -15566,6 +15712,38 @@ mod tests {
         };
         let message = validation.to_string();
         assert!(message.contains("1.0100000005"), "{message}");
+    }
+
+    /// Ideal HVAC serves both axes from the heating system's one declared
+    /// fraction, so its cooling claim counts at the HPXML boundary just as it
+    /// does in the roster planner.
+    #[test]
+    fn ideal_hvac_counts_in_the_cooling_aggregate() {
+        let ideal = r#"<HeatingSystem>
+            <SystemIdentifier id="ideal"/>
+            <HeatingSystemType><IdealHVAC/></HeatingSystemType>
+            <HeatingSystemFuel>electricity</HeatingSystemFuel>
+            <HeatingCapacity>18000</HeatingCapacity>
+            <CoolingCapacity>18000</CoolingCapacity>
+            <FractionHeatLoadServed>0.6</FractionHeatLoadServed>
+        </HeatingSystem>"#;
+        let systems = format!(
+            "<HVAC><HVACPlant>{ideal}{}</HVACPlant></HVAC>",
+            central_ac_system_xml("cs1", None, "0.5"),
+        );
+        let err = resolve_systems(&systems)
+            .expect_err("Ideal HVAC's 0.6 plus the cooler's 0.5 must over-serve cooling");
+        let HpxmlError::SchemaValidation(validation) = err else {
+            panic!("expected a schema validation error, got {err:?}");
+        };
+        let message = validation.to_string();
+        assert!(message.contains("cooling"), "{message}");
+        assert!(message.contains("1.1"), "{message}");
+        assert!(
+            message.contains("ideal") && message.contains("cs1"),
+            "the rejection must name both cooling claimants: {message}"
+        );
+        assert!(message.contains("FractionCoolLoadServed"), "{message}");
     }
 
     /// The cooling axis enforces the same aggregate limit and identifies all

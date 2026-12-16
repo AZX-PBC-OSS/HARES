@@ -413,6 +413,49 @@ fn partial_hpxml_heating_fraction_scales_the_assembled_heater() {
     );
 }
 
+/// The virtual residual belongs to the phase's zone balance, not to the next
+/// real equipment's observed contribution. The idle air conditioner steps
+/// immediately after the furnace with identical inputs in the full- and
+/// partial-fraction twins, so its observed thermal contribution must match.
+#[cfg(feature = "observe")]
+#[test]
+fn residual_is_not_attributed_to_the_next_equipment_observation() {
+    let build = |fraction: &str| {
+        let (_dir, path) = home_with_heating_fraction(fraction);
+        let mut dwelling = Dwelling::from_config(config(&path, 1, 15, 10, 1, None))
+            .expect("the observed dwelling builds");
+        dwelling.enable_observer(1);
+        dwelling.step().expect("the observed dwelling steps");
+        let residual = dwelling
+            .thermal_solver()
+            .component_gains()
+            .residual_ideal_hvac_w;
+        let snapshots = dwelling.drain_observations();
+        let thermal = snapshots[0]
+            .phases
+            .post_thermal_equipment
+            .as_ref()
+            .expect("the thermal phase is captured")
+            .equipment
+            .iter()
+            .find(|observation| observation.name == "Air Conditioner")
+            .expect("the air conditioner is observed after the heating group")
+            .contribution
+            .thermal
+            .clone();
+        (thermal, residual)
+    };
+
+    let (full_thermal, full_residual) = build("1.0");
+    let (partial_thermal, partial_residual) = build("0.4");
+    assert_eq!(full_residual, 0.0);
+    assert!(partial_residual > 0.0);
+    assert_eq!(
+        partial_thermal, full_thermal,
+        "the residual must not leak into the air conditioner's own port contribution"
+    );
+}
+
 /// A nonzero real share below the window interlock's 1 W delivery threshold
 /// still represents an active partial-fraction system. Its virtual remainder
 /// must serve the rest of the zone load rather than being suppressed with it.

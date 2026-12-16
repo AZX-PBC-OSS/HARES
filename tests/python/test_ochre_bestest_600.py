@@ -4,7 +4,9 @@ Runs the completed OCHRE BESTEST runner and verifies that:
   1. The script produces a time-series CSV with the expected columns.
   2. Zone temperature stays within the thermostat setpoints (20-27 C).
   3. Annual heating and cooling loads are computed and comparable to
-     ASHRAE 140-2023 Annex B8 Tables B8-1 and B8-2 reference bands.
+     ASHRAE 140-2023 Annex B8 Tables B8-1 and B8-2 reference bands. The
+     runner's documented heating-band divergence is held as a strict
+     xfail; see docs/ochre-bestest-600-comparison-diagnosis.md.
 
 Requires the OCHRE dependency group::
 
@@ -17,6 +19,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from ochre_records import check_record
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_DIR = ROOT / "scripts"
@@ -25,16 +28,37 @@ SCRIPTS_DIR = ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+# The runner's measured annual heating load, recorded by
+# docs/ochre-bestest-600-comparison-diagnosis.md: 2.45% (110.42 kWh) above
+# the ASHRAE 140-2023 Annex B8 Case 600 band ceiling 4504 kWh. The strict
+# xfail below holds it so the reason cannot go stale.
+BESTEST_600_MEASURED_HEATING_KWH = 4614.424385201
+
+
+@pytest.fixture(scope="module")
+def bestest_600_run(tmp_path_factory: pytest.TempPathFactory) -> tuple[dict, Path]:
+    """The runner's metrics and output directory, shared within each worker.
+
+    The comparison is a multi-second OCHRE simulation with deterministic
+    output, so tests scheduled on one worker share that worker's run.
+    """
+    from ochre_bestest_600 import run_bestest_600
+
+    output_dir = tmp_path_factory.mktemp("ochre_bestest_600")
+    return run_bestest_600(output_dir=output_dir), output_dir
+
 
 @pytest.mark.slow
-def test_ochre_bestest_600_produces_valid_results(tmp_path: Path) -> None:
+def test_ochre_bestest_600_produces_valid_results(
+    bestest_600_run: tuple[dict, Path],
+) -> None:
     """Run the OCHRE BESTEST 600 runner and validate output."""
-    from ochre_bestest_600 import ASHRAE_140_BANDS, run_bestest_600
+    from ochre_bestest_600 import ASHRAE_140_BANDS
 
-    metrics = run_bestest_600(output_dir=tmp_path)
+    metrics, output_dir = bestest_600_run
 
     # 1. CSV file was produced
-    csv_path = tmp_path / "ochre_bestest_600_results.csv"
+    csv_path = output_dir / "ochre_bestest_600_results.csv"
     assert csv_path.exists(), "Results CSV was not produced"
 
     # 2. Annual loads are positive and finite
@@ -51,7 +75,11 @@ def test_ochre_bestest_600_produces_valid_results(tmp_path: Path) -> None:
     assert mn >= 19.9, f"Zone temp dropped below heating setpoint: {mn}"
     assert peak <= 27.1, f"Zone temp exceeded cooling setpoint: {peak}"
 
-    # 4. Annual cooling load should be within a tight range of the band.
+    # 4. Annual heating load: the runner's documented divergence from the
+    # ASHRAE 140 band is held by the strict xfail test below, which carries
+    # the band assertion so a future fix surfaces as an XPASS.
+
+    # 5. Annual cooling load should be within a tight range of the band.
     # Measured actual is 5746.6 kWh, 105.8% of the 5432 kWh band minimum
     # (inside the band). The +-15% allowance stays from the comparison's
     # original contract: it admits OCHRE's weather-alignment and film
@@ -67,65 +95,10 @@ def test_ochre_bestest_600_produces_valid_results(tmp_path: Path) -> None:
         f"OCHRE's convection-only film model"
     )
 
-
-# The OCHRE-only runner's measured annual heating load, in kWh. The runner
-# is not an acceptance oracle for the Annex B8 bands: its 0%-radiant
-# internal gains, convection-only films, and damped ground leave the load
-# 110.4 kWh (2.45%) above the 4504 kWh ceiling. See
-# docs/ochre-bestest-600-comparison-diagnosis.md.
-_OCHRE_BESTEST_600_HEATING_KWH = 4614.424385201
-
-
-@pytest.mark.slow
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "the OCHRE-only runner is not an acceptance oracle for the Annex B8 "
-        "Case 600 band: its documented model semantics leave the annual "
-        "heating load 2.45% above the 4504 kWh ceiling "
-        "(docs/ochre-bestest-600-comparison-diagnosis.md)"
-    ),
-)
-def test_ochre_bestest_600_heating_stays_within_the_annex_b8_band(
-    tmp_path: Path,
-) -> None:
-    """The runner's annual heating load against the Annex B8 Case 600 band.
-
-    The excess is the comparator's own model semantics, documented and
-    retained as a strict xfail: a change that brings the runner inside the
-    band turns this into an XPASS failure. The measured load is held to its
-    record outside the mark, so the xfail cannot go stale."""
-    from ochre_bestest_600 import ASHRAE_140_BANDS, run_bestest_600
-    from ochre_records import check_record
-
-    metrics = run_bestest_600(output_dir=tmp_path)
-    heating = metrics["annual_heating_load_kwh"]
-    # `check_record` raises `pytest.fail`, not `AssertionError`, so a stale
-    # record fails here even under the mark.
-    check_record(
-        "OCHRE BESTEST 600 annual heating load",
-        heating,
-        _OCHRE_BESTEST_600_HEATING_KWH,
-    )
-    h_min, h_max = ASHRAE_140_BANDS["annual_heating_load_kwh"]
-    assert h_min <= heating <= h_max, (
-        f"Annual heating load {heating:.0f} kWh outside ASHRAE 140 "
-        f"band [{h_min}, {h_max}] kWh"
-    )
-
-
-@pytest.mark.slow
-def test_ochre_bestest_600_csv_has_expected_columns(tmp_path: Path) -> None:
-    """Verify the time-series CSV contains the required output columns."""
+    # 6. The time-series CSV carries the expected columns and complete year.
     import pandas as pd
-    from ochre_bestest_600 import run_bestest_600
 
-    run_bestest_600(output_dir=tmp_path)
-
-    csv_path = tmp_path / "ochre_bestest_600_results.csv"
     df = pd.read_csv(csv_path, index_col="Time", parse_dates=True)
-
     expected_cols = {
         "Temperature - Indoor (C)",
         "Heating Load (W)",
@@ -135,13 +108,53 @@ def test_ochre_bestest_600_csv_has_expected_columns(tmp_path: Path) -> None:
     assert expected_cols.issubset(set(df.columns)), (
         f"CSV missing columns. Expected {expected_cols}, got {set(df.columns)}"
     )
-
-    # Should have approximately 8736 timesteps (364 days after 1-day warmup)
     assert len(df) == 8736, f"Expected 8736 timesteps, got {len(df)}"
-
-    # No NaN values in critical columns
     for col in expected_cols:
         assert not df[col].isna().any(), f"NaN values in column {col}"
+
+
+@pytest.mark.slow
+@pytest.mark.xfail(
+    reason=(
+        "The OCHRE runner's annual heating load is 4614.4 kWh against the "
+        "ASHRAE 140-2023 Annex B8 Case 600 band [3993.0, 4504.0] kWh: 2.45% "
+        "above the ceiling. The excess is the comparator's own model "
+        "semantics (air-node-only internal gains with no radiant split, "
+        "convection-only films, its own damped ground series and weather "
+        "alignment); no admissible input correction closes it, so the runner "
+        "is a reference tool rather than an acceptance oracle. See "
+        "docs/ochre-bestest-600-comparison-diagnosis.md. Strict, so a fix "
+        "that brings the runner inside the band turns this into a visible "
+        "XPASS and the mark is removed."
+    ),
+    raises=AssertionError,
+    strict=True,
+)
+def test_ochre_bestest_600_heating_load_stays_outside_the_band(
+    bestest_600_run: tuple[dict, Path],
+) -> None:
+    """The runner's documented non-oracle heating divergence, held strict.
+
+    The band assertion lives here so the runner's annual heating load stays
+    pinned: a fix that closes the gap turns the strict xfail into an XPASS.
+    While the divergence remains, the measured value is recorded first, so
+    drift beyond its margin fails rather than passing as the expected failure.
+    """
+    from ochre_bestest_600 import ASHRAE_140_BANDS
+
+    metrics, _ = bestest_600_run
+    heating = metrics["annual_heating_load_kwh"]
+    h_min, h_max = ASHRAE_140_BANDS["annual_heating_load_kwh"]
+    if not h_min <= heating <= h_max:
+        check_record(
+            "OCHRE BESTEST 600 annual heating load (kWh)",
+            heating,
+            BESTEST_600_MEASURED_HEATING_KWH,
+        )
+    assert h_min <= heating <= h_max, (
+        f"Annual heating load {heating:.0f} kWh outside ASHRAE 140 "
+        f"band [{h_min}, {h_max}] kWh"
+    )
 
 
 # ---------------------------------------------------------------------------

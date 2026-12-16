@@ -93,6 +93,26 @@ pub(crate) struct SequentialMembership {
     pub share: f64,
 }
 
+/// An equipment's initial sequential request scale on each thermostat axis.
+/// A unit outside a group keeps the legacy scale of one on that axis.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SequentialDeliveryScales {
+    pub heating: f64,
+    pub cooling: f64,
+}
+
+impl SequentialDeliveryScales {
+    /// The axis a signed ideal-capacity solve can deliver on. A zero solve has
+    /// no delivery, so either axis's scale produces the same zero request.
+    pub(crate) fn for_solved_capacity(self, solved_capacity_w: f64) -> f64 {
+        if solved_capacity_w >= 0.0 {
+            self.heating
+        } else {
+            self.cooling
+        }
+    }
+}
+
 /// The roster-frozen sequential-allocation plan.
 #[derive(Debug, Default)]
 pub(crate) struct SequentialHvacPlan {
@@ -126,26 +146,29 @@ impl SequentialHvacPlan {
             .map_or(0.0, |m| m.share)
     }
 
-    /// The scale the solver-feedback delivery predicate applies to a member's
-    /// solved capacity: `real_load_scale * share`, else `1.0`. The interlock
-    /// must evaluate a sequential member against its own sequential request,
-    /// not the whole solved load, so a small partial fraction cannot
-    /// spuriously trip the window-closure latch. A unit serving both axes has
-    /// one scale per axis and no committed axis at roster freeze, so the
-    /// smallest, most conservative scale is used.
-    pub(crate) fn delivery_scale(&self, idx: usize) -> f64 {
+    /// The scale the solver-feedback delivery predicate applies on one axis:
+    /// `real_load_scale * share`, else `1.0` when the unit is outside that
+    /// axis's plan. Keeping the axes separate is necessary for a dual-axis
+    /// unit whose inactive or zero-share axis must not hide a real call on the
+    /// other axis.
+    fn delivery_scale(&self, idx: usize, axis_category: ThermalCategory) -> f64 {
         self.memberships(idx)
             .iter()
-            .map(|m| self.groups[m.group].real_load_scale * m.share)
-            .reduce(f64::min)
-            .unwrap_or(1.0)
+            .find(|m| self.groups[m.group].axis_category == axis_category)
+            .map_or(1.0, |m| self.groups[m.group].real_load_scale * m.share)
     }
 
-    /// The per-equipment delivery scales, indexed by equipment position.
-    /// Handed to the solver-feedback actor at roster freeze so its per-step
-    /// predicate reads a plain slice instead of borrowing the plan.
-    pub(crate) fn delivery_scales(&self, count: usize) -> Vec<f64> {
-        (0..count).map(|idx| self.delivery_scale(idx)).collect()
+    /// The per-equipment delivery scales, indexed by equipment position and
+    /// split by thermostat axis. Handed to the solver-feedback actor at roster
+    /// freeze so its per-step predicate reads a plain slice instead of
+    /// borrowing the plan.
+    pub(crate) fn delivery_scales(&self, count: usize) -> Vec<SequentialDeliveryScales> {
+        (0..count)
+            .map(|idx| SequentialDeliveryScales {
+                heating: self.delivery_scale(idx, ThermalCategory::HvacHeating),
+                cooling: self.delivery_scale(idx, ThermalCategory::HvacCooling),
+            })
+            .collect()
     }
 }
 
@@ -378,7 +401,7 @@ mod tests {
             "a single full-fraction system keeps the legacy fast path"
         );
         assert_eq!(plan.group_of(0), None);
-        assert_eq!(plan.delivery_scale(0), 1.0);
+        assert_eq!(plan.delivery_scale(0, ThermalCategory::HvacHeating), 1.0);
     }
 
     #[test]
@@ -390,7 +413,7 @@ mod tests {
         assert_eq!(group.real_load_scale, 0.4);
         assert_eq!(group.residual_share, 0.6);
         assert_eq!(plan.share_in(0, 0), 1.0);
-        assert_eq!(plan.delivery_scale(0), 0.4);
+        assert_eq!(plan.delivery_scale(0, ThermalCategory::HvacHeating), 0.4);
     }
 
     #[test]
@@ -471,7 +494,7 @@ mod tests {
         );
         assert!(plan.memberships(0).is_empty());
         assert_eq!(plan.group_of(0), None);
-        assert_eq!(plan.delivery_scale(0), 1.0);
+        assert_eq!(plan.delivery_scale(0, ThermalCategory::HvacHeating), 1.0);
     }
 
     #[test]

@@ -1955,6 +1955,15 @@ impl StepPipeline {
                     0.0,
                     ThermalCategory::ResidualIdealHvac,
                 );
+                // The residual is a phase-level virtual contribution, not
+                // part of the next real equipment's step. Advance the
+                // observer's diff baseline just as that equipment's own
+                // post-step capture would, so the next observation starts
+                // after this injection.
+                #[cfg(feature = "observe")]
+                if self.observing {
+                    d.port_snapshot_buf.copy_into(&d.ports);
+                }
             }
         }
         Ok(())

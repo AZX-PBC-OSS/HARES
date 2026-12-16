@@ -316,8 +316,8 @@ fn preserve_typed_config_field(spec: &mut EquipmentSpec, field: &str) {
 fn resolve_axis_load_fraction(params: &Map<String, Value>, axis_fraction_key: &str) -> f64 {
     params
         .get(axis_fraction_key)
-        .or_else(|| params.get("fraction_load_served"))
         .and_then(Value::as_f64)
+        .or_else(|| params.get("fraction_load_served").and_then(Value::as_f64))
         .unwrap_or(1.0)
 }
 
@@ -2902,10 +2902,15 @@ mod tests {
         // and scaling afterwards would size the spec to half the clamp.
         let mut clamped = unclamped.clone();
         clamped.insert("autosize_heating_max_w".to_string(), json!(scaled * 0.5));
+        // An explicit null unsets the axis-specific channel, so the generic
+        // fraction governs exactly as it does in the runtime config reader.
+        let mut null_axis = unclamped.clone();
+        null_axis.insert("fraction_heating_load_served".to_string(), Value::Null);
 
         let mut specs = vec![
             hvac_spec("Gas Furnace", FuelType::Gas, unclamped),
             hvac_spec("Gas Furnace", FuelType::Gas, clamped),
+            hvac_spec("Gas Furnace", FuelType::Gas, null_axis),
         ];
         autosize_equipment_capacities(
             &mut specs,
@@ -2932,6 +2937,12 @@ mod tests {
              expected {}, got {clamped_w} (a clamp-then-scale order would give {})",
             scaled * 0.5,
             scaled * 0.25,
+        );
+        let null_axis_w = read_capacity(&specs[2], "heating_capacity_w");
+        assert!(
+            (null_axis_w - scaled).abs() < 1e-6,
+            "an unset axis-specific fraction must fall back to the generic 0.4 \
+             fraction rather than autosizing at full load: expected {scaled}, got {null_axis_w}"
         );
     }
 
