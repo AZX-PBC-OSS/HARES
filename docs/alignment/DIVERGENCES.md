@@ -2189,7 +2189,7 @@ the references' differing scopes.
   90.1-2022 Table A6.3.1-1 API; the legacy scalar `f2_coefficient` is
   retained for backwards compatibility and delegates to the `24 in.
   vertical` row. A buried `FoundationWall`'s own ISO `U_bw`, flux-weighted
-  depth and above-grade strip have since landed; see D-047.
+  depth and above-grade strip have since landed; see D-048.
 - **Justification:** class (a) with a class (b) component. The reference's
   geometry-independent material R is simpler and consistent with OCHRE's
   controls-first design goal; HARES follows the deeper upstream standard,

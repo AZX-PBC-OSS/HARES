@@ -11,8 +11,8 @@ use hares_envelope::{
     InteriorConvectionInjection, InteriorSolarSurfaceInfo, InteriorSolarZoneConfig,
     NaturalVentilationConfig, NaturalVentilationPolicy, NodeId, SOLAR_ABSORPTANCE_DEFAULT,
     SOLAR_ABSORPTANCE_RADIANT_BARRIER, StateSpaceWiring, SurfaceLayerInfo, ThermalSolver,
-    ThermalSolverConfig, VentilationFlowModel,
-    WindowSolarProperties, assemble_building_rc, derive_zone_capacitances, skin_rad_coupling,
+    ThermalSolverConfig, VentilationFlowModel, WindowSolarProperties, assemble_building_rc,
+    derive_zone_capacitances, skin_rad_coupling,
 };
 use hares_input::{Building, DefaultsStore, EquipmentSpec, SimulationConfig, WeatherTimeSeries};
 use hares_physics::constants::CP_DRY_AIR_J_KG_K;
@@ -2840,6 +2840,7 @@ mod tests {
                 site_elevation_m: 0.0,
                 envelope_scales: &hares_input::EnvelopeScales::default(),
                 interior_lwr_method,
+                natural_ventilation: None,
             },
             &mut warnings,
         )

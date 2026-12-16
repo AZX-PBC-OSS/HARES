@@ -3487,7 +3487,7 @@ the physical value. Nine of the eleven default golden manifests re-capture
 `-F dst`. `fleet_same_offset_300s` (a building with neither a slab nor a
 ground-coupled wall) and `resstock_2025_fleet` (three crawlspace homes with
 no conditioned slab) stay bitwise identical. See
-`docs/alignment/DIVERGENCES.md` D-047.
+`docs/alignment/DIVERGENCES.md` D-048.
 
 ## Under-slab insulation sits below the concrete, and the StarMesh slab surface injection and upward floor buoyancy are exact
 
@@ -3517,7 +3517,7 @@ non-slab surface, dirt and unconditioned slabs, and the synthetic BESTEST
 `Floor` boundaries keep the established divider.
 
 Because the exact injection has a direct zone-air component, the zone-air
-balance accounting (`zone_env_col_coeffs`) now includes every input column
+balance accounting (`ZoneExchangeRow::env_col_coeffs`) now includes every input column
 with a nonzero `B_d` row, so the direct Norton surface columns add no
 spurious `zone_air_balance_residual_w`.
 
