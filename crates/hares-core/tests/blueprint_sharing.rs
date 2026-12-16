@@ -646,6 +646,119 @@ fn site_offset_reads_content_sources() {
     );
 }
 
+/// A three-dwelling fleet over one shared ResStock weather handle with three
+/// resolved elevations (`0.0 m`, `1609.344 m`, `1609.344 m`): the raw and
+/// resampled series are shared across all three, the forcing tables differ
+/// across differing elevations and share across equal ones, and each
+/// dwelling's run evaluates at its own resolved ISA pressure with no cross
+/// contamination.
+#[test]
+fn multi_elevation_fleet_shares_weather_and_isolates_forcing_tables() {
+    let resstock = project_root().join("tests/fixtures/resstock/2025.1");
+    let hpxml_path = resstock.join("bldg0176227/home.xml");
+    let schedule_path = resstock.join("bldg0176227/in.schedules.csv");
+    let weather_path = resstock.join("weather/G0600770_2018.csv");
+
+    let weather =
+        Arc::new(ParsedWeather::parse(&WeatherInput::Path(weather_path)).expect("weather parses"));
+    let hpxml = Arc::new(ParsedHpxml::parse(&InputSource::Path(hpxml_path)).expect("hpxml parses"));
+    let schedule = Arc::new(
+        ParsedSchedule::parse(&InputSource::Path(schedule_path), Some(weather.meta()))
+            .expect("schedule parses"),
+    );
+    let defaults = Arc::new(
+        ParsedDefaults::parse(&DefaultsSource::directory(
+            project_root().join("python/hares/defaults"),
+        ))
+        .expect("defaults load"),
+    );
+
+    let elevations_m = [0.0, 1609.344, 1609.344];
+    let mut dwellings = Vec::new();
+    for (index, elevation_m) in elevations_m.iter().enumerate() {
+        let inputs = ParsedInputs::from_handles(
+            Arc::clone(&hpxml),
+            Some(Arc::clone(&schedule)),
+            Arc::clone(&weather),
+            Arc::clone(&defaults),
+            None,
+        )
+        .expect("the shared inputs assemble");
+        let mut sim = sim_config(
+            DateTime::parse_from_rfc3339("2018-01-01T00:00:00-08:00").expect("start time"),
+            86_400,
+            900,
+        );
+        sim.site_location = SiteLocationOverride {
+            elevation_m: Some(*elevation_m),
+            ..SiteLocationOverride::default()
+        };
+        let settings = DwellingSettings {
+            sim_config: sim,
+            overrides: None,
+            bldg_id: i64::try_from(index + 1).expect("id"),
+            patches: None,
+        };
+        dwellings.push(
+            DwellingBlueprintBuilder::new(inputs, settings)
+                .expect("the builder builds")
+                .freeze()
+                .expect("the blueprint freezes")
+                .build()
+                .expect("the dwelling builds"),
+        );
+    }
+
+    // The shared handles: one raw parse and one resampled series across all
+    // three dwellings.
+    for pair in dwellings.windows(2) {
+        assert!(
+            Arc::ptr_eq(
+                &pair[0].blueprint().inputs().weather,
+                &pair[1].blueprint().inputs().weather
+            ),
+            "one weather parse across the fleet"
+        );
+        assert!(
+            Arc::ptr_eq(
+                &pair[0].blueprint().resampled_weather(),
+                &pair[1].blueprint().resampled_weather()
+            ),
+            "one resampled series across the fleet"
+        );
+    }
+
+    // The forcing tables: differing elevations must not share, equal ones
+    // must.
+    let tables: Vec<_> = dwellings
+        .iter()
+        .map(|dwelling| {
+            dwelling
+                .environment
+                .forcing_table()
+                .expect("the table built")
+        })
+        .collect();
+    assert!(
+        !Arc::ptr_eq(tables[0], tables[1]),
+        "differing elevations must not share a forcing table"
+    );
+    assert!(
+        Arc::ptr_eq(tables[1], tables[2]),
+        "equal elevations must share a forcing table"
+    );
+
+    // Zero cross contamination: each dwelling evaluates at its own resolved
+    // ISA pressure.
+    for (dwelling, elevation_m) in dwellings.iter().zip(elevations_m) {
+        assert_eq!(
+            dwelling.latest_env().weather.pressure_kpa.to_bits(),
+            hares_physics::air_properties::standard_pressure_kpa(elevation_m).to_bits(),
+            "the dwelling at {elevation_m} m must evaluate at its own ISA pressure"
+        );
+    }
+}
+
 fn copy_tree(src: &std::path::Path, dst: &std::path::Path) {
     for entry in std::fs::read_dir(src).expect("the source dir reads") {
         let entry = entry.expect("the entry reads");

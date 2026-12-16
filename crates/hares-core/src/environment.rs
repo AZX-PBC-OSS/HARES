@@ -9,9 +9,9 @@ use chrono::{DateTime, Datelike, FixedOffset, NaiveDateTime, Timelike};
 use hares_input::forcing::{ForcingKey, ForcingRow, ForcingTable};
 use hares_input::hpxml::building::{Boundary, BoundaryType, ZoneType};
 use hares_input::{
-    Building, GridServiceConfig, ParsedWeather, ScheduleTimeSeries, ScheduleTimestampOrigin,
-    SiteLocation, WeatherAddressing, WeatherInput, WeatherMeta, WeatherTimeSeries,
-    monthly_day_counts,
+    Building, GridServiceConfig, ParsedWeather, PressureSource, ScheduleTimeSeries,
+    ScheduleTimestampOrigin, SiteLocation, WeatherAddressing, WeatherInput, WeatherMeta,
+    WeatherTimeSeries, monthly_day_counts,
 };
 use hares_input::{schedule::ScheduleError, weather::WeatherError, weather::WeatherField};
 use hares_output::DEFAULT_SETPOINT_DEADBAND_C;
@@ -142,6 +142,12 @@ pub(crate) struct StepWeatherEvaluator {
     ground_t_mean_c: f64,
     ground_t_amplitude_c: f64,
     ground_phase_day: f64,
+    /// The site-resolved barometric pressure a weather series whose pressure
+    /// was synthesized from elevation must be evaluated at, computed once at
+    /// construction. `None` for an explicit pressure series, whose per-row
+    /// column stays authoritative. Reading it is a scalar copy, so the
+    /// hot-loop pressure read stays free of `pow` and allocation.
+    site_pressure_override_kpa: Option<f64>,
     forcing: Option<Arc<ForcingTable>>,
     forcing_key: ForcingKey,
 }
@@ -289,6 +295,37 @@ impl StepWeatherEvaluator {
             weather_meta.has_embedded_location = true;
         }
 
+        // The resolved elevation is validated fail-closed before anything
+        // derives from it: it drives both the site's ISA barometric pressure
+        // and the Perez air mass, so an unphysical value must stop the run at
+        // construction rather than silently simulate at the wrong pressure.
+        if !hares_input::is_valid_elevation_m(weather_meta.elevation_m) {
+            return Err(StepWeatherError::Manager(
+                EnvironmentManagerError::InvalidElevation {
+                    elevation_m: weather_meta.elevation_m,
+                },
+            ));
+        }
+
+        // The site-resolved pressure, computed once: an elevation-derived
+        // series carries a parse-time placeholder column, so its true
+        // pressure is the ISA standard atmosphere at the resolved elevation.
+        // An explicit series' per-row column stays authoritative. Either way
+        // the scalar is a constant per step, never recomputed in the loop.
+        let site_pressure_override_kpa = match weather_meta.pressure_source {
+            PressureSource::Explicit => None,
+            PressureSource::ElevationDerived => {
+                let pressure_kpa =
+                    hares_physics::air_properties::standard_pressure_kpa(weather_meta.elevation_m);
+                tracing::debug!(
+                    elevation_m = weather_meta.elevation_m,
+                    pressure_kpa,
+                    "resolved ISA barometric pressure from site elevation"
+                );
+                Some(pressure_kpa)
+            }
+        };
+
         // Validate timezone offset: mismatched offset silently produces wrong solar position.
         // The caller is responsible for providing a correctly-offset local time; this
         // warning makes the error detectable without a breaking API change.
@@ -347,6 +384,7 @@ impl StepWeatherEvaluator {
                 forcing_key.horizon_steps,
                 mains_t_annual_avg_c,
                 mains_dt_annual_range_c,
+                site_pressure_override_kpa,
             )
         };
         let forcing = if FORCE_PER_STEP_FORCING.load(std::sync::atomic::Ordering::Relaxed) {
@@ -377,6 +415,7 @@ impl StepWeatherEvaluator {
             ground_t_mean_c,
             ground_t_amplitude_c,
             ground_phase_day,
+            site_pressure_override_kpa,
             forcing,
             forcing_key,
         })
@@ -437,6 +476,31 @@ impl StepWeatherEvaluator {
         })
     }
 
+    /// The barometric pressure (kPa) a step at `weather_idx` evaluates at:
+    /// the site-resolved ISA pressure for an elevation-derived series, the
+    /// series' own row otherwise. Inline and allocation-free, so the per-step
+    /// pressure read stays a scalar copy.
+    #[must_use]
+    #[inline]
+    pub(crate) fn pressure_kpa_at(&self, weather_idx: usize) -> f64 {
+        match self.site_pressure_override_kpa {
+            Some(pressure_kpa) => pressure_kpa,
+            None => self.weather.get(WeatherField::PressureKpa, weather_idx),
+        }
+    }
+
+    /// [`Self::pressure_kpa_at`] for a caller that may read past the series
+    /// (the initial-conditions read): `None` when an explicit series has no
+    /// row at `weather_idx`, `Some` of the site-resolved constant otherwise.
+    #[must_use]
+    #[inline]
+    pub(crate) fn pressure_kpa_at_checked(&self, weather_idx: usize) -> Option<f64> {
+        match self.site_pressure_override_kpa {
+            Some(pressure_kpa) => Some(pressure_kpa),
+            None => self.weather.pressure_kpa.get(weather_idx).copied(),
+        }
+    }
+
     /// One step's weather: the channels the state's weather carries, the
     /// values the environment update's Step 1 computes and the exposed
     /// `resample_weather` rows carry.
@@ -494,7 +558,7 @@ impl StepWeatherEvaluator {
 
         let outdoor_temp_c = self.weather.get(WeatherField::DryBulbC, weather_idx);
         let dew_point_c = self.weather.get(WeatherField::DewPointC, weather_idx);
-        let pressure_kpa = self.weather.get(WeatherField::PressureKpa, weather_idx);
+        let pressure_kpa = self.pressure_kpa_at(weather_idx);
         let pressure_pa = pressure_kpa * 1000.0;
         let ghi = self.weather.get(WeatherField::GhiWM2, weather_idx);
         let dni = self.weather.get(WeatherField::DniWM2, weather_idx);
@@ -797,6 +861,14 @@ pub enum EnvironmentManagerError {
     EmptySchedule,
     #[error("invalid IANA timezone: {0}")]
     InvalidTimezone(String),
+    #[error(
+        "resolved site elevation {elevation_m} m is not finite or is outside the physical \
+         range [{}, {}] m: the site's barometric pressure and solar air mass cannot be \
+         evaluated",
+        hares_input::ELEVATION_MIN_M,
+        hares_input::ELEVATION_MAX_M
+    )]
+    InvalidElevation { elevation_m: f64 },
     #[error(
         "base UTC offset {base_offset_secs} s plus daylight-saving shift produces \
          {shifted_offset_secs} s, outside the representable +-24 h range"
@@ -1233,10 +1305,8 @@ impl EnvironmentManager {
         // run actually starts in. An empty weather series falls back to the
         // default weather state's outdoor humidity ratio (0.008 kg/kg, the
         // documented 55.2 % RH at 20.0 °C).
-        let initial_pressure_kpa = weather
-            .pressure_kpa
-            .get(init_offset)
-            .copied()
+        let initial_pressure_kpa = weather_evaluator
+            .pressure_kpa_at_checked(init_offset)
             .unwrap_or(101.325);
         let initial_outdoor_humidity_ratio = weather
             .dew_point_c
@@ -2218,6 +2288,7 @@ fn build_forcing_table(
     horizon_steps: u64,
     mains_t_annual_avg_c: f64,
     mains_dt_annual_range_c: f64,
+    site_pressure_override_kpa: Option<f64>,
 ) -> Result<ForcingTable, HaresError> {
     let is_southern = weather_meta.latitude < 0.0;
     let mains_hemisphere = if is_southern {
@@ -2316,7 +2387,8 @@ fn build_forcing_table(
         })?;
         let outdoor_temp_c = weather.get(WeatherField::DryBulbC, weather_idx);
         let dew_point_c = weather.get(WeatherField::DewPointC, weather_idx);
-        let pressure_kpa = weather.get(WeatherField::PressureKpa, weather_idx);
+        let pressure_kpa = site_pressure_override_kpa
+            .unwrap_or_else(|| weather.get(WeatherField::PressureKpa, weather_idx));
         let pressure_pa = pressure_kpa * 1000.0;
         let outdoor_humidity_ratio = humidity_ratio_from_tdp(dew_point_c, pressure_pa);
         let outdoor_wet_bulb_c =
@@ -3508,6 +3580,267 @@ mod tests {
         );
     }
 
+    /// An elevation-derived series evaluates at the ISA pressure of the
+    /// resolved site elevation, not its parse-time sea-level placeholder: the
+    /// step's pressure and the humidity ratio derived from it both move to
+    /// the resolved value, and the shared raw series is never mutated.
+    #[test]
+    fn elevation_derived_pressure_uses_the_resolved_site_elevation() {
+        let series = Arc::new(elevation_derived_weather(365));
+        let site = test_site(1609.344);
+        let evaluator = evaluator_over(&series, Some(&site), 3600, 24);
+        let resolved_kpa = hares_physics::air_properties::standard_pressure_kpa(1609.344);
+        assert_ne!(
+            resolved_kpa.to_bits(),
+            hares_physics::air_properties::standard_pressure_kpa(0.0).to_bits(),
+            "the case must move the pressure off the sea-level placeholder"
+        );
+
+        let step = evaluator.evaluate(ts(0), 0).expect("the step evaluates");
+        assert_eq!(step.pressure_kpa.to_bits(), resolved_kpa.to_bits());
+        let expected_ratio = humidity_ratio_from_tdp(10.0, resolved_kpa * 1000.0);
+        assert_eq!(
+            step.outdoor_humidity_ratio.to_bits(),
+            expected_ratio.to_bits()
+        );
+        assert_eq!(
+            series.pressure_kpa[0].to_bits(),
+            hares_physics::air_properties::standard_pressure_kpa(0.0).to_bits(),
+            "the shared raw series keeps its parse-time placeholder"
+        );
+    }
+
+    /// Site-resolved pressure reads add no allocation to either the forcing
+    /// table hit or the per-step fallback.
+    #[test]
+    fn elevation_derived_evaluation_allocates_nothing_per_step() {
+        use hares_types::alloc_count::thread_allocations;
+
+        std::hint::black_box(Box::new(0u8));
+        let series = Arc::new(elevation_derived_weather(365));
+        let site = test_site(1609.344);
+        let evaluator = evaluator_over(&series, Some(&site), 3600, 24);
+        let mut per_step = evaluator.clone();
+        per_step.forcing = None;
+
+        for evaluator in [&evaluator, &per_step] {
+            for step in 0..3u64 {
+                evaluator
+                    .evaluate(evaluator.time_at(step), step)
+                    .expect("warm-up step");
+            }
+            let before = thread_allocations().expect("the test counting allocator is installed");
+            for step in 3..7u64 {
+                evaluator
+                    .evaluate(evaluator.time_at(step), step)
+                    .expect("measured step");
+            }
+            let after = thread_allocations().expect("the test counting allocator is installed");
+            assert_eq!(after - before, 0, "the pressure read must stay scalar");
+        }
+    }
+
+    /// An explicit pressure series keeps its per-row column bitwise even when
+    /// the resolved site elevation differs: only an elevation-derived series
+    /// is superseded.
+    #[test]
+    fn explicit_pressure_ignores_the_resolved_site_elevation() {
+        let series = Arc::new(weather_series());
+        let site = test_site(3000.0);
+        let evaluator = evaluator_over(&series, Some(&site), 3600, 24);
+        let step = evaluator.evaluate(ts(0), 0).expect("the step evaluates");
+        assert_eq!(
+            step.pressure_kpa.to_bits(),
+            series.pressure_kpa[0].to_bits(),
+            "an explicit row stays authoritative"
+        );
+        assert_eq!(
+            evaluator.pressure_kpa_at_checked(series.len()),
+            None,
+            "an out-of-range explicit read retains the checked fallback"
+        );
+    }
+
+    /// The evaluator rejects an unphysical resolved elevation fail-closed for
+    /// either pressure provenance, and the physical boundaries succeed.
+    #[test]
+    fn evaluator_rejects_unphysical_resolved_elevation() {
+        for pressure_source in [PressureSource::Explicit, PressureSource::ElevationDerived] {
+            let mut series = elevation_derived_weather(365);
+            series.meta.pressure_source = pressure_source;
+            let series = Arc::new(series);
+            for elevation_m in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -500.1, 9000.1] {
+                let site = test_site(elevation_m);
+                let error = StepWeatherEvaluator::new(
+                    Arc::clone(&series),
+                    Arc::clone(&series),
+                    WeatherYear::Typical,
+                    Some(&site),
+                    3600,
+                    ts(0),
+                    hares_input::FirstHour::default(),
+                    Some(24),
+                    None,
+                )
+                .expect_err("an unphysical elevation must fail closed");
+                assert!(
+                    matches!(
+                        error,
+                        StepWeatherError::Manager(EnvironmentManagerError::InvalidElevation { .. })
+                    ),
+                    "expected InvalidElevation for {pressure_source:?} at {elevation_m}, got {error:?}"
+                );
+                assert!(
+                    error.to_string().contains(&elevation_m.to_string()),
+                    "the error must name the elevation {elevation_m}, got: {error}"
+                );
+            }
+            for elevation_m in [-500.0, -86.0, 9000.0] {
+                let site = test_site(elevation_m);
+                evaluator_over(&series, Some(&site), 3600, 24);
+            }
+        }
+
+        // With no separate site resolution, the series' own elevation is the
+        // resolved value and must face the same check.
+        let mut series = weather_series();
+        series.meta.elevation_m = f64::NAN;
+        let series = Arc::new(series);
+        let error = evaluator_over_result(&series, None, 3600, 24)
+            .expect_err("an unphysical series elevation must fail closed");
+        assert!(matches!(
+            error,
+            StepWeatherError::Manager(EnvironmentManagerError::InvalidElevation { .. })
+        ));
+    }
+
+    /// The eager forcing table and the per-step path agree bitwise for an
+    /// elevation-derived series across the direct, interpolate and downsample
+    /// layouts, and the table's derived humidity ratio is the value at the
+    /// resolved site pressure rather than the sea-level placeholder.
+    #[test]
+    fn forcing_table_uses_resolved_pressure_across_layouts() {
+        let series = Arc::new(elevation_derived_weather(365));
+        let site = test_site(1609.344);
+        let resolved_kpa = hares_physics::air_properties::standard_pressure_kpa(1609.344);
+        let expected_ratio = humidity_ratio_from_tdp(10.0, resolved_kpa * 1000.0);
+        for (name, step_secs) in [
+            ("direct", 3600u32),
+            ("interpolate", 900),
+            ("downsample", 7200),
+        ] {
+            let evaluator = evaluator_over(&series, Some(&site), step_secs, 48);
+            let mut per_step = evaluator.clone();
+            per_step.forcing = None;
+            let table = evaluator.forcing.as_ref().expect("the table built");
+            for step in 0..48usize {
+                let now = evaluator.time_at(step as u64);
+                let expected = per_step.evaluate(now, step as u64).expect("per-step");
+                assert_forcing_row_matches_step(table.row(step), &expected, name);
+                assert_eq!(
+                    table.row(step).humidity_ratio.to_bits(),
+                    expected_ratio.to_bits(),
+                    "{name}: step {step} must use the resolved site pressure"
+                );
+            }
+        }
+    }
+
+    /// A direct explicit-elevation ResStock parse and the production
+    /// zero-location parse resolved to the same site evaluate to bitwise-equal
+    /// steps across every field: the resolved elevation supersedes the
+    /// parse-time placeholder without changing any other channel.
+    #[test]
+    fn direct_and_site_resolved_resstock_parses_evaluate_identically() {
+        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let path = repo.join("tests/fixtures/resstock/2025.1/weather/G0600770_2018.csv");
+        let latitude = 37.89;
+        let longitude = -121.24;
+        let timezone_offset_h = -8.0;
+        let elevation_m = 1609.344;
+
+        let direct = Arc::new(
+            hares_input::parse_weather_with_location(
+                &path,
+                elevation_m,
+                latitude,
+                longitude,
+                timezone_offset_h,
+            )
+            .expect("the direct parse"),
+        );
+        let production = ParsedWeather::parse(&WeatherInput::Path(path))
+            .expect("the production parse")
+            .series();
+        let site = SiteLocation {
+            latitude_deg: latitude,
+            longitude_deg: longitude,
+            elevation_m,
+            utc_offset_h: timezone_offset_h,
+            latitude_source: hares_input::FieldSource::Hpxml,
+            longitude_source: hares_input::FieldSource::Hpxml,
+            elevation_source: hares_input::FieldSource::Hpxml,
+            utc_offset_source: hares_input::FieldSource::Hpxml,
+        };
+
+        let start = FixedOffset::west_opt(8 * 3600)
+            .expect("offset")
+            .with_ymd_and_hms(2018, 1, 1, 0, 0, 0)
+            .single()
+            .expect("start");
+        let direct_eval = StepWeatherEvaluator::new(
+            Arc::clone(&direct),
+            Arc::clone(&direct),
+            WeatherYear::Typical,
+            None,
+            3600,
+            start,
+            hares_input::FirstHour::default(),
+            Some(24),
+            None,
+        )
+        .expect("the direct evaluator");
+        let production_eval = StepWeatherEvaluator::new(
+            Arc::clone(&production),
+            Arc::clone(&production),
+            WeatherYear::Typical,
+            Some(&site),
+            3600,
+            start,
+            hares_input::FirstHour::default(),
+            Some(24),
+            None,
+        )
+        .expect("the production evaluator");
+
+        assert_eq!(
+            direct.meta.pressure_source,
+            PressureSource::ElevationDerived
+        );
+        assert_eq!(
+            production.meta.pressure_source,
+            PressureSource::ElevationDerived
+        );
+        assert_ne!(
+            direct.meta.elevation_m.to_bits(),
+            production.meta.elevation_m.to_bits(),
+            "the parses differ in elevation, so the resolved pressure does the work"
+        );
+
+        for step in 0..24u64 {
+            let now = direct_eval.time_at(step);
+            let direct_step = direct_eval.evaluate(now, step).expect("direct step");
+            let production_step = production_eval
+                .evaluate(now, step)
+                .expect("production step");
+            assert_step_weather_bits_equal(&direct_step, &production_step, "resstock parity");
+            assert_eq!(
+                direct_step.pressure_kpa.to_bits(),
+                hares_physics::air_properties::standard_pressure_kpa(elevation_m).to_bits()
+            );
+        }
+    }
+
     /// A synthetic hourly series of `days` days whose wind-speed column
     /// names its own row, so a step's published wind speed reports which
     /// weather row the evaluator read. The dry bulb stays physical (the
@@ -3576,6 +3909,66 @@ mod tests {
             liquid_precip_m: vec![0.0; n],
             surface_albedo: None,
         }
+    }
+
+    /// A complete-year hourly series tagged elevation-derived: the ResStock
+    /// CSV shape, whose pressure column is a parse-time placeholder at the
+    /// file's own sea-level elevation, with a non-trivial dew point so the
+    /// derived humidity ratio depends on the pressure a step evaluates at.
+    fn elevation_derived_weather(days: usize) -> WeatherTimeSeries {
+        let mut series = daily_weather(days);
+        series.meta.pressure_source = PressureSource::ElevationDerived;
+        series.meta.elevation_m = 0.0;
+        series.dew_point_c = vec![10.0; series.dew_point_c.len()];
+        series.pressure_kpa = vec![
+            hares_physics::air_properties::standard_pressure_kpa(0.0);
+            series.pressure_kpa.len()
+        ];
+        series
+    }
+
+    /// The resolved site the evaluator patches into its own metadata copy.
+    fn test_site(elevation_m: f64) -> SiteLocation {
+        SiteLocation {
+            latitude_deg: 40.0,
+            longitude_deg: 0.0,
+            elevation_m,
+            utc_offset_h: 0.0,
+            latitude_source: hares_input::FieldSource::Hpxml,
+            longitude_source: hares_input::FieldSource::Hpxml,
+            elevation_source: hares_input::FieldSource::Hpxml,
+            utc_offset_source: hares_input::FieldSource::Hpxml,
+        }
+    }
+
+    /// The evaluator over one synthetic series and resolved site, built the
+    /// way the manager builds its own.
+    fn evaluator_over(
+        series: &Arc<WeatherTimeSeries>,
+        site: Option<&SiteLocation>,
+        step_secs: u32,
+        horizon_steps: u64,
+    ) -> StepWeatherEvaluator {
+        evaluator_over_result(series, site, step_secs, horizon_steps).expect("the evaluator builds")
+    }
+
+    fn evaluator_over_result(
+        series: &Arc<WeatherTimeSeries>,
+        site: Option<&SiteLocation>,
+        step_secs: u32,
+        horizon_steps: u64,
+    ) -> Result<StepWeatherEvaluator, StepWeatherError> {
+        StepWeatherEvaluator::new(
+            Arc::clone(series),
+            Arc::clone(series),
+            WeatherYear::Typical,
+            site,
+            step_secs,
+            ts(0),
+            hares_input::FirstHour::default(),
+            Some(horizon_steps),
+            None,
+        )
     }
 
     fn schedule_series() -> ScheduleTimeSeries {
