@@ -3,6 +3,12 @@
 from pathlib import Path
 
 import pytest
+from conftest import (
+    DENVER_ELEVATION_M,
+    DENVER_ISA_PRESSURE_KPA,
+    INVALID_ELEVATIONS_M,
+    RESSTOCK_WEATHER,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 EPW_PATH = str(ROOT / "data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw")
@@ -140,6 +146,36 @@ class TestParseResStockCsv:
         assert "latitude" in params
         assert "longitude" in params
         assert "timezone_offset_h" in params
+
+    def test_pressure_is_isa_at_site_elevation(self):
+        """A CSV parse at Denver's elevation tags every row with the ISA
+        pressure at that elevation: the series the site-resolved run
+        evaluates at, not the sea-level placeholder the raw parse used to
+        carry."""
+        from hares import parse_resstock_csv
+
+        weather = parse_resstock_csv(
+            RESSTOCK_WEATHER, DENVER_ELEVATION_M, 37.89, -121.24, -8.0
+        )
+        assert weather.elevation_m == DENVER_ELEVATION_M
+
+        pressures = weather.to_polars()["pressure_kpa"].to_list()
+        assert len(pressures) == 8760
+        assert set(pressures) == {DENVER_ISA_PRESSURE_KPA}, (
+            "every row carries the resolved site's ISA pressure"
+        )
+
+    @pytest.mark.parametrize("elevation_m", INVALID_ELEVATIONS_M)
+    def test_invalid_elevation_raises_value_error(self, elevation_m: float):
+        from hares import parse_resstock_csv
+
+        with pytest.raises(ValueError, match="elevation_m") as exc_info:
+            parse_resstock_csv(
+                RESSTOCK_WEATHER, elevation_m, 37.89, -121.24, -8.0
+            )
+        message = str(exc_info.value)
+        assert "[-500, 9000] m" in message
+        assert str(elevation_m).lower() in message.lower()
 
 
 class TestRepr:

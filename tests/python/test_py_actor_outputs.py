@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pyarrow as pa
 import pytest
+from conftest import DENVER_ISA_PRESSURE_KPA, make_resstock_dwelling
 
 from hares import Actor
 
@@ -524,3 +525,88 @@ def test_python_actor_output_variables_exception_propagates():
     dw = _dwelling(_day_config())
     with pytest.raises(RuntimeError, match="declaration blew up"):
         dw.add_actor(Raising())
+
+
+class _PressureObserver(Actor):
+    """An actor that republishes the weather environment's barometric
+    pressure, so the test reads the observation the actor actually sees."""
+
+    def __init__(self):
+        super().__init__()
+        self.name = "PressureObserver"
+
+    def output_variables(self):
+        from hares import OutputVariable
+
+        return [
+            OutputVariable(
+                "observed_pressure_kpa",
+                "kPa",
+                "quantity",
+                aggregation="mean",
+                across_homes="mean",
+                description="the observed outdoor barometric pressure",
+            )
+        ]
+
+    def decide(self, env):
+        self.set_output("observed_pressure_kpa", env["weather"]["pressure_kpa"])
+        return []
+
+
+PRESSURE_COLUMN = "actor:PressureObserver:observed_pressure_kpa"
+
+
+class TestWeatherObservations:
+    """The weather environment a Python actor reads carries the resolved
+    site's ISA barometric pressure for an elevation-derived ResStock CSV
+    dwelling: the first step observes it and every later step keeps it,
+    including the first step after a checkpoint restore."""
+
+    def _config(self):
+        from hares import Destination, ReportSpec, Selection, SimulationConfig
+
+        return SimulationConfig(
+            start_time="2018-01-01T00:00:00-08:00",
+            duration=24 * 3600,
+            time_res=900,
+            reports=[ReportSpec("frame", Selection.verbosity(0), Destination.memory())],
+        )
+
+    def test_actor_observed_pressure_matches_resolved_site_isa(self):
+        dw = make_resstock_dwelling(self._config())
+        dw.add_actor(_PressureObserver())
+        dw.initialize()
+        df = dw.simulate().reports[0].table()
+
+        assert df.height == 96, f"24 h at 900 s is 96 rows, got {df.height}"
+        observed = df.get_column(PRESSURE_COLUMN).to_list()
+        assert set(observed) == {DENVER_ISA_PRESSURE_KPA}, (
+            "every step's observed pressure is the resolved site's ISA pressure"
+        )
+
+    def test_actor_observed_pressure_after_checkpoint_restore(self):
+        dw = make_resstock_dwelling(self._config())
+        dw.add_actor(_PressureObserver())
+        dw.initialize()
+        for _ in range(8):
+            dw.step()
+        state = bytes(dw.save_state())
+
+        resumed = make_resstock_dwelling(self._config())
+        resumed.add_actor(_PressureObserver())
+        resumed.initialize()
+        resumed.load_state(state)
+        resumed.step()
+        restored = resumed.simulate().reports[0].table()
+        continuous = dw.simulate().reports[0].table()
+
+        assert restored.height == continuous.height == 96
+        assert restored.get_column("Time").to_list() == continuous.get_column(
+            "Time"
+        ).to_list()
+        observed = restored.get_column(PRESSURE_COLUMN).to_list()
+        assert observed == continuous.get_column(PRESSURE_COLUMN).to_list()
+        assert set(observed) == {DENVER_ISA_PRESSURE_KPA}, (
+            "the restored run's actors keep observing the resolved site's ISA pressure"
+        )

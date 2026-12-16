@@ -10,11 +10,22 @@ import math
 import threading
 from array import array
 from datetime import datetime
+from pathlib import Path
 from typing import Literal
 
 import polars as pl
 import pytest
-from conftest import HARES_DEFAULTS, ROOT, as_float, make_dwelling
+from conftest import (
+    DENVER_ISA_PRESSURE_KPA,
+    HARES_DEFAULTS,
+    RESSTOCK_HOME,
+    RESSTOCK_SCHEDULE,
+    RESSTOCK_WEATHER,
+    ROOT,
+    as_float,
+    make_dwelling,
+    make_resstock_dwelling,
+)
 
 from hares import NaturalVentilationConfig, NaturalVentilationSchedule
 
@@ -550,6 +561,87 @@ class TestCheckpoint:
         # Next step after restore should succeed
         result = dw.step()
         assert "timestamp" in result
+
+
+# ---------------------------------------------------------------------------
+# Site-resolved barometric pressure
+# ---------------------------------------------------------------------------
+
+
+class TestResStockSitePressure:
+    """A ResStock CSV dwelling (weather with no pressure column) evaluates
+    at the ISA pressure of its resolved site elevation: before stepping,
+    after stepping, and across a checkpoint restore."""
+
+    def _config(self):
+        from hares import SimulationConfig
+
+        return SimulationConfig(
+            start_time="2018-01-01T00:00:00-08:00",
+            duration=24 * 3600,
+            time_res=900,
+        )
+
+    def _dwelling(self):
+        return make_resstock_dwelling(self._config())
+
+    def test_latest_env_pressure_is_resolved_isa_before_and_after_stepping(self):
+        dw = self._dwelling()
+        assert dw.latest_env()["pressure_kpa"] == DENVER_ISA_PRESSURE_KPA, (
+            "the environment carries the resolved site's ISA pressure from "
+            "construction on"
+        )
+
+        dw.initialize()
+        assert dw.latest_env()["pressure_kpa"] == DENVER_ISA_PRESSURE_KPA
+
+        for _ in range(4):
+            dw.step()
+        assert dw.latest_env()["pressure_kpa"] == DENVER_ISA_PRESSURE_KPA, (
+            "the run keeps evaluating the CSV weather at the resolved site's ISA pressure"
+        )
+
+    def test_checkpoint_restore_preserves_resolved_pressure(self):
+        dw = self._dwelling()
+        dw.initialize()
+        for _ in range(8):
+            dw.step()
+        state = bytes(dw.save_state())
+        interrupted = dw.latest_env()
+
+        resumed = self._dwelling()
+        resumed.load_state(state)
+        assert resumed.latest_env()["pressure_kpa"] == DENVER_ISA_PRESSURE_KPA
+        assert (
+            resumed.latest_env()["outdoor_humidity_ratio"]
+            == interrupted["outdoor_humidity_ratio"]
+        ), "the restore resumes at the interrupted run's own environment"
+
+    def test_from_hpxml_rejects_out_of_range_site_elevation(self, tmp_path):
+        from hares import Dwelling
+
+        hpxml = tmp_path / "home.xml"
+        contents = Path(RESSTOCK_HOME).read_text(encoding="utf-8")
+        hpxml.write_text(
+            contents.replace(
+                "<Elevation>26.2</Elevation>",
+                "<Elevation units=\"m\">9000.1</Elevation>",
+                1,
+            ),
+            encoding="utf-8",
+        )
+
+        with pytest.raises(ValueError, match="Building/Site/Elevation") as exc_info:
+            Dwelling.from_hpxml(
+                str(hpxml),
+                RESSTOCK_SCHEDULE,
+                RESSTOCK_WEATHER,
+                config=self._config(),
+                bldg_id=176227,
+            )
+        message = str(exc_info.value)
+        assert "9000.1" in message
+        assert "[-500, 9000] m" in message
 
 
 # ---------------------------------------------------------------------------

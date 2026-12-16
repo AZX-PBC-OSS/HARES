@@ -5,7 +5,16 @@ internal series bitwise."""
 from pathlib import Path
 
 import pytest
-from conftest import HARES_DEFAULTS
+from conftest import (
+    DENVER_ELEVATION_M,
+    DENVER_ISA_PRESSURE_KPA,
+    HARES_DEFAULTS,
+    INVALID_ELEVATIONS_M,
+    RESSTOCK_DENVER_SITE,
+    RESSTOCK_HOME,
+    RESSTOCK_SCHEDULE,
+    RESSTOCK_WEATHER,
+)
 
 from hares import (
     Destination,
@@ -14,6 +23,7 @@ from hares import (
     ReportSpec,
     Selection,
     SimulationConfig,
+    SiteLocationOverride,
     resample_weather,
 )
 
@@ -109,3 +119,66 @@ def test_resample_weather_row_counts(time_res: int):
     steps = (48 * 3600) // time_res
     assert frame.height == steps
     assert frame.columns == ["Time", *WEATHER_VARIABLES]
+
+
+PRESSURE_HUMIDITY_VARIABLES = [
+    "Outdoor Pressure (kPa)",
+    "Outdoor Humidity Ratio (kg/kg)",
+]
+
+
+def _resstock_config(time_res: int) -> SimulationConfig:
+    """A day over the ResStock CSV weather, resolved to Denver's elevation."""
+    return SimulationConfig(
+        start_time="2018-01-01T00:00:00-08:00",
+        duration=24 * 3600,
+        time_res=time_res,
+        site_location=SiteLocationOverride(elevation_m=DENVER_ELEVATION_M),
+        reports=[
+            ReportSpec(
+                "weather",
+                Selection.named(PRESSURE_HUMIDITY_VARIABLES),
+                Destination.memory(),
+            )
+        ],
+    )
+
+
+class TestResStockSitePressure:
+    def test_pressure_and_humidity_match_dwelling_bitwise(self):
+        """The exposed channels for an elevation-derived ResStock CSV at
+        Denver's elevation are the run's own series: the pressure and
+        humidity columns equal the dwelling report's bitwise."""
+        config = _resstock_config(900)
+        frame = resample_weather(RESSTOCK_WEATHER, RESSTOCK_DENVER_SITE, config)
+
+        dwelling = Dwelling.from_hpxml(
+            RESSTOCK_HOME,
+            RESSTOCK_SCHEDULE,
+            RESSTOCK_WEATHER,
+            config=config,
+            bldg_id=176227,
+        )
+        dwelling.initialize()
+        run = dwelling.simulate().reports[0].table()
+
+        assert frame.height == run.height, "one row per step"
+        for name in PRESSURE_HUMIDITY_VARIABLES:
+            exposed = frame.get_column(name).to_list()
+            internal = run.get_column(name).to_list()
+            assert exposed == internal, (
+                f"{name}: the exposed channel equals the run's series on bits"
+            )
+        pressures = run.get_column("Outdoor Pressure (kPa)").to_list()
+        assert set(pressures) == {DENVER_ISA_PRESSURE_KPA}, (
+            "the run evaluates the CSV weather at the resolved site's ISA pressure"
+        )
+
+    @pytest.mark.parametrize("elevation_m", INVALID_ELEVATIONS_M)
+    def test_invalid_elevation_raises_value_error(self, elevation_m: float):
+        site = dict(RESSTOCK_DENVER_SITE, elevation_m=elevation_m)
+        with pytest.raises(ValueError, match="elevation") as exc_info:
+            resample_weather(RESSTOCK_WEATHER, site, _resstock_config(900))
+        message = str(exc_info.value)
+        assert "[-500, 9000] m" in message
+        assert str(elevation_m).lower() in message.lower()
