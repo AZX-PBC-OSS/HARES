@@ -521,10 +521,10 @@ pub fn update_heating_control(
 ///
 /// `capacity_w` is interpreted as delivered heating capacity [W]. The control is
 /// converted to a duty-cycle fraction against the rated thermal capacity. A
-/// `forced_off` unit (a forced mode override, a GridEmergency shed, a
-/// DR-suppressed call, or a step-local outage/unavailable/safety cutoff) keeps
-/// its duty at 0.0: an `IdealCapacity` signal must never re-arm a unit whose
-/// current-step controls forced it off.
+/// `forced_off` unit (a zero declared fraction, a forced mode override, a
+/// GridEmergency shed, a DR-suppressed call, or a step-local
+/// outage/unavailable/safety cutoff) keeps its duty at 0.0: an `IdealCapacity`
+/// signal must never re-arm a unit whose current-step controls forced it off.
 pub fn apply_simple_heating_ideal_capacity_control(
     hvac: &mut HvacEquipment,
     signal: &ControlSignal,
@@ -542,12 +542,12 @@ pub fn apply_simple_heating_ideal_capacity_control(
     }
 }
 
-/// The step's forced-off state for a simple heating unit: a de-energized bus,
-/// an unavailable heating period, a forced `Off`, a GridEmergency shed, the
-/// conditioned-zone safety cutoff, or a DR offset that suppresses a base
-/// thermostat heating call. The caller refreshes this after schedule
-/// preparation and before the committing pass so a late ideal-capacity signal
-/// observes the current step's control state.
+/// The step's forced-off state for a simple heating unit: a zero declared
+/// fraction, a de-energized bus, an unavailable heating period, a forced
+/// `Off`, a GridEmergency shed, the conditioned-zone safety cutoff, or a DR
+/// offset that suppresses a base thermostat heating call. The caller refreshes
+/// this after schedule preparation and before the committing pass so a late
+/// ideal-capacity signal observes the current step's control state.
 #[must_use]
 pub fn simple_heating_forced_off(
     hvac: &HvacEquipment,
@@ -601,10 +601,10 @@ pub fn simple_heating_forced_off(
             != ThermostatMode::Heating
 }
 
-/// The forced-off state the simple-heating ideal-capacity guard reads: an
-/// actor-forced `Off`, a GridEmergency shed, or the step-local
-/// `control_forced_off`. Kept separate from `control_forced_off` so a direct
-/// `apply_control` or predicate call without a preparation pass still
+/// The forced-off state the simple-heating ideal-capacity guard reads: a zero
+/// declared fraction, an actor-forced `Off`, a GridEmergency shed, or the
+/// step-local `control_forced_off`. Kept separate from `control_forced_off` so
+/// a direct `apply_control` or predicate call without a preparation pass still
 /// observes the override and the shed.
 #[must_use]
 pub fn simple_heating_ideal_forced_off(

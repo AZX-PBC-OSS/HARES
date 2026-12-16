@@ -3386,8 +3386,9 @@ impl CoolingCore {
     }
 
     /// Refresh the step-local forced-off state the ideal delivery predicate
-    /// reads: a de-energized bus, an unavailable cooling period, a load shed,
-    /// a forced `Off`, an OAT lockout, or a demand-response suppression.
+    /// reads: a zero declared fraction, a de-energized bus, an unavailable
+    /// cooling period, a load shed, a forced `Off`, an OAT lockout, or a
+    /// demand-response suppression.
     fn refresh_control_forced_off(&mut self, env: &EnvironmentState, zone_temp_c: Option<f64>) {
         // A configured zero service is part of the forced-off state: the
         // declared fraction no longer scales the served surface, so this gate
