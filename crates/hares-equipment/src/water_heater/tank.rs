@@ -116,7 +116,16 @@ pub struct StratifiedTank {
     ua_per_node: Vec<f64>,
     /// Total skin (jacket) heat loss from the most recent conduction step [W].
     /// Positive means heat flowing OUT of the tank (warming the ambient zone).
+    /// After a full `step_tempered`/`step` this is recomputed from the
+    /// post-mixing profile; the pre-mixing conduction loss the step actually
+    /// applied is preserved separately in `applied_skin_loss_w`.
     last_skin_loss_w: f64,
+    /// The pre-mixing skin loss `apply_conduction_and_standby` applied during
+    /// the most recent step [W]. A coarse step's substeps each apply their own
+    /// loss, and this is the scalar the substep aggregation reads without
+    /// re-deriving it from the (post-mixing) node profile. Transient, never
+    /// checkpointed.
+    applied_skin_loss_w: f64,
     /// Pre-computed telemetry key strings: `["tank_node_0_c", "tank_node_1_c", ...]`.
     telemetry_keys: Vec<String>,
     /// Per-node slot caches for [`Self::update_node_telemetry`], parallel to
@@ -252,6 +261,7 @@ impl StratifiedTank {
             element_nodes: config.element_nodes,
             ua_per_node,
             last_skin_loss_w: 0.0,
+            applied_skin_loss_w: 0.0,
             telemetry_keys: (0..config.n_nodes).map(tk::tank_node_key).collect(),
             node_telemetry_caches: vec![TelemetrySlotCache::default(); config.n_nodes],
             skin_loss_telemetry_cache: TelemetrySlotCache::default(),
@@ -293,6 +303,14 @@ impl StratifiedTank {
     /// Positive means heat flowing OUT of the tank into the ambient zone.
     pub fn skin_loss_w(&self) -> f64 {
         self.last_skin_loss_w
+    }
+
+    /// The skin (jacket) heat loss the most recent `apply_conduction_and_standby`
+    /// applied, from the pre-mixing node profile [W]. Positive means heat
+    /// flowing OUT of the tank. This is the scalar a multi-substep step
+    /// aggregates; it is `0.0` for a zero-length step.
+    pub fn applied_skin_loss_w(&self) -> f64 {
+        self.applied_skin_loss_w
     }
 
     pub fn node_temps(&self) -> &[f64] {
@@ -837,6 +855,7 @@ impl StratifiedTank {
         validate_nonnegative("dt_seconds", seconds)?;
         if seconds == 0.0 {
             self.last_skin_loss_w = 0.0;
+            self.applied_skin_loss_w = 0.0;
             return Ok(());
         }
 
@@ -859,6 +878,7 @@ impl StratifiedTank {
             self.scratch_delta_energy[idx] -= loss_w * seconds;
         }
         self.last_skin_loss_w = total_skin_loss_w;
+        self.applied_skin_loss_w = total_skin_loss_w;
 
         for (idx, node_temp_c) in self.node_temps_c.iter_mut().enumerate() {
             let thermal_mass_j_per_k = water_density_kg_m3(*node_temp_c)
@@ -1463,6 +1483,57 @@ mod tests {
             "skin loss correction must produce a measurable difference: pre {:.6}, post {:.6}",
             pre_mix_loss,
             tank.skin_loss_w()
+        );
+    }
+
+    /// `applied_skin_loss_w` exposes the pre-mixing loss the conduction step
+    /// applied, distinct from the post-mixing `skin_loss_w` the tank reports.
+    /// A zero-length step applies nothing and reports exactly `0.0`.
+    #[test]
+    fn applied_skin_loss_reports_the_pre_mixing_conduction_loss() {
+        let mut tank = StratifiedTank::new(StratifiedTankConfig {
+            n_nodes: 4,
+            height_m: 1.2,
+            diameter_m: 0.5,
+            ua_w_per_k: 4.0,
+            conductivity_w_m_k: 0.0,
+            initial_temp_c: 40.0,
+            element_nodes: [Some(0), Some(3)],
+            node_volumes_m3: None,
+            ua_end_cap_w_per_k: Some(0.5),
+        })
+        .expect("tank");
+
+        let original_temps = vec![40.0, 60.0, 70.0, 50.0];
+        tank.node_temps_c.copy_from_slice(&original_temps);
+        let ambient = 20.0;
+        let expected_applied: f64 = original_temps
+            .iter()
+            .zip(tank.ua_per_node().iter())
+            .map(|(&t, &ua)| ua * (t - ambient))
+            .sum();
+
+        tank.step(ambient, 0.0, 15.0, &[], Duration::from_secs(60))
+            .expect("step with inversion");
+
+        assert!(
+            (tank.applied_skin_loss_w() - expected_applied).abs() < 1e-9,
+            "applied skin loss {:.6} must match the pre-mixing profile {:.6}",
+            tank.applied_skin_loss_w(),
+            expected_applied
+        );
+        assert!(
+            (tank.applied_skin_loss_w() - tank.skin_loss_w()).abs() > 1e-9,
+            "the applied loss must differ from the post-mixing value on an inverted profile"
+        );
+
+        let mut idle = test_tank_with_ua(4, 4.0);
+        idle.step(20.0, 0.0, 15.0, &[], Duration::from_secs(0))
+            .expect("zero-length step");
+        assert_eq!(
+            idle.applied_skin_loss_w(),
+            0.0,
+            "a zero-length step applies no skin loss"
         );
     }
 

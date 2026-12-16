@@ -56,6 +56,13 @@ use super::{
 /// positions, so a restore continues both where the saved run left them.
 const HPWH_CHECKPOINT_VERSION: u32 = 6;
 
+/// The largest internal substep a coarse outer step is partitioned into.
+/// A coarser `dt` is split into exact nanosecond-conserving substeps of at
+/// most this length so an initially-off compressor can engage mid-step and a
+/// backup element cannot latch across a whole coarse step. Driven strictly by
+/// the `dt` passed to `step`, never by the environment's resolution.
+const MAX_HPWH_SUBSTEP_NS: u128 = 300 * 1_000_000_000;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct HpwhState {
     setpoint_c: f64,
@@ -278,6 +285,197 @@ struct HeatPumpWhTelemetryCaches {
     operating_mode: TelemetrySlotCache,
 }
 
+/// The once-per-outer-step inputs every substep shares: the resolved
+/// evaporator inlet, the draw schedule readings, the duty fractions, and the
+/// bus/ZIP multipliers. Resolving them once keeps each `ScheduleSource` cursor
+/// at one advance per outer step and the bus lookups out of the loop.
+#[derive(Clone, Copy)]
+struct StepInvariants {
+    inlet: AmbientAirTemps,
+    wet_bulb_c: f64,
+    appliance_draw_kg_s: f64,
+    draw_flow_rate_kg_s: f64,
+    total_draw_kg_s: f64,
+    mains_temp_c: f64,
+    tmv: TemperedDrawConfig,
+    bus_voltage_pu: f64,
+    motor_multiplier: f64,
+    resistive_multiplier: f64,
+    availability: BusAvailability,
+    hp_duty: f64,
+    er_duty: f64,
+    shr: f64,
+    keep_fraction: f64,
+}
+
+/// The per-substep values the outer aggregation consumes. Stack-only and
+/// `Copy`: a substep never allocates to report its outcome.
+#[derive(Clone, Copy, Default)]
+struct SubstepOutcome {
+    electric_power_w: f64,
+    reactive_power_var: f64,
+    switchover_unserved_w: f64,
+    compressor_power_w: f64,
+    backup_power_w: f64,
+    nominal_component_w: f64,
+    delivered_hp_w: f64,
+    zone_heat_extraction_w: f64,
+    sensible_to_zone_w: f64,
+    sensible_to_wall_w: f64,
+    latent_gain_w: f64,
+    unmet_load_w: f64,
+    applied_skin_loss_w: f64,
+    draw_outlet_temp_c: f64,
+    draw_volume_l: f64,
+    cop: f64,
+    cap_mult: f64,
+}
+
+/// The committed outer-step values: a single substep's own values on the fast
+/// path, or the duration-weighted outer averages on the partitioned path.
+#[derive(Clone, Copy, Default)]
+struct OuterOutcome {
+    electric_power_w: f64,
+    reactive_power_var: f64,
+    switchover_unserved_w: f64,
+    compressor_power_w: f64,
+    backup_power_w: f64,
+    nominal_component_w: f64,
+    zone_heat_extraction_w: f64,
+    sensible_to_zone_w: f64,
+    sensible_to_wall_w: f64,
+    latent_gain_w: f64,
+    unmet_load_w: f64,
+    skin_loss_w: f64,
+    total_draw_kg_s: f64,
+    supply_temp_c: f64,
+    mains_temp_c: f64,
+    draw_volume_l: f64,
+    cop: f64,
+    cap_mult: f64,
+}
+
+impl OuterOutcome {
+    /// The outer outcome of a single substep: its own values, with the tank's
+    /// own post-mixing skin loss and the invariant draw readings carried
+    /// through unchanged.
+    fn from_single(
+        substep: &SubstepOutcome,
+        invariants: &StepInvariants,
+        tank_skin_loss_w: f64,
+    ) -> Self {
+        Self {
+            electric_power_w: substep.electric_power_w,
+            reactive_power_var: substep.reactive_power_var,
+            switchover_unserved_w: substep.switchover_unserved_w,
+            compressor_power_w: substep.compressor_power_w,
+            backup_power_w: substep.backup_power_w,
+            nominal_component_w: substep.nominal_component_w,
+            zone_heat_extraction_w: substep.zone_heat_extraction_w,
+            sensible_to_zone_w: substep.sensible_to_zone_w,
+            sensible_to_wall_w: substep.sensible_to_wall_w,
+            latent_gain_w: substep.latent_gain_w,
+            unmet_load_w: substep.unmet_load_w,
+            skin_loss_w: tank_skin_loss_w,
+            total_draw_kg_s: invariants.total_draw_kg_s,
+            supply_temp_c: substep.draw_outlet_temp_c,
+            mains_temp_c: invariants.mains_temp_c,
+            draw_volume_l: substep.draw_volume_l,
+            cop: substep.cop,
+            cap_mult: substep.cap_mult,
+        }
+    }
+}
+
+/// Joules-over-`dt` accumulator for a partitioned outer step. Every channel is
+/// a `power_w * dt_sub_s` sum divided once by the outer `dt_s` at the end, so
+/// the outer value is the exact duration-weighted average of the substeps.
+#[derive(Clone, Copy, Default)]
+struct SubstepAccumulator {
+    electric_j: f64,
+    reactive_j: f64,
+    switchover_j: f64,
+    compressor_j: f64,
+    backup_j: f64,
+    nominal_j: f64,
+    delivered_hp_j: f64,
+    zone_heat_extraction_j: f64,
+    sensible_zone_j: f64,
+    sensible_wall_j: f64,
+    latent_j: f64,
+    unmet_load_j: f64,
+    skin_loss_j: f64,
+    cop_weighted_s: f64,
+    cap_mult_weighted_s: f64,
+    cap_mult_on_s: f64,
+    hp_on_s: f64,
+    supply_temp_weighted_s: f64,
+    draw_volume_l: f64,
+}
+
+impl SubstepAccumulator {
+    fn add(&mut self, outcome: &SubstepOutcome, dt_sub_s: f64) {
+        self.electric_j += outcome.electric_power_w * dt_sub_s;
+        self.reactive_j += outcome.reactive_power_var * dt_sub_s;
+        self.switchover_j += outcome.switchover_unserved_w * dt_sub_s;
+        self.compressor_j += outcome.compressor_power_w * dt_sub_s;
+        self.backup_j += outcome.backup_power_w * dt_sub_s;
+        self.nominal_j += outcome.nominal_component_w * dt_sub_s;
+        self.delivered_hp_j += outcome.delivered_hp_w * dt_sub_s;
+        self.zone_heat_extraction_j += outcome.zone_heat_extraction_w * dt_sub_s;
+        self.sensible_zone_j += outcome.sensible_to_zone_w * dt_sub_s;
+        self.sensible_wall_j += outcome.sensible_to_wall_w * dt_sub_s;
+        self.latent_j += outcome.latent_gain_w * dt_sub_s;
+        self.unmet_load_j += outcome.unmet_load_w * dt_sub_s;
+        self.skin_loss_j += outcome.applied_skin_loss_w * dt_sub_s;
+        self.cop_weighted_s += outcome.cop * dt_sub_s;
+        self.cap_mult_weighted_s += outcome.cap_mult * dt_sub_s;
+        if outcome.compressor_power_w > 0.0 {
+            self.cap_mult_on_s += outcome.cap_mult * dt_sub_s;
+            self.hp_on_s += dt_sub_s;
+        }
+        self.supply_temp_weighted_s += outcome.draw_outlet_temp_c * dt_sub_s;
+        self.draw_volume_l += outcome.draw_volume_l;
+    }
+
+    /// The outer outcome: the effective COP is delivered heat-pump heat over
+    /// compressor electricity (the unclamped ratio clamped to the telemetry
+    /// band), while an idle compressor reports the duration-weighted curve
+    /// value. `cap_mult` averages over the substeps the compressor drew in.
+    fn finish(&self, dt_s: f64, invariants: &StepInvariants) -> OuterOutcome {
+        let cop = if self.compressor_j > 0.0 {
+            (self.delivered_hp_j / self.compressor_j).clamp(0.0, 8.0)
+        } else {
+            self.cop_weighted_s / dt_s
+        };
+        let cap_mult = if self.hp_on_s > 0.0 {
+            self.cap_mult_on_s / self.hp_on_s
+        } else {
+            self.cap_mult_weighted_s / dt_s
+        };
+        OuterOutcome {
+            electric_power_w: self.electric_j / dt_s,
+            reactive_power_var: self.reactive_j / dt_s,
+            switchover_unserved_w: self.switchover_j / dt_s,
+            compressor_power_w: self.compressor_j / dt_s,
+            backup_power_w: self.backup_j / dt_s,
+            nominal_component_w: self.nominal_j / dt_s,
+            zone_heat_extraction_w: self.zone_heat_extraction_j / dt_s,
+            sensible_to_zone_w: self.sensible_zone_j / dt_s,
+            sensible_to_wall_w: self.sensible_wall_j / dt_s,
+            latent_gain_w: self.latent_j / dt_s,
+            unmet_load_w: self.unmet_load_j / dt_s,
+            skin_loss_w: self.skin_loss_j / dt_s,
+            total_draw_kg_s: invariants.total_draw_kg_s,
+            supply_temp_c: self.supply_temp_weighted_s / dt_s,
+            mains_temp_c: invariants.mains_temp_c,
+            draw_volume_l: self.draw_volume_l,
+            cop,
+            cap_mult,
+        }
+    }
+}
+
 /// The resolved COP/capacity curve pair for a heat pump water heater.
 ///
 /// HARES cross-fades a standard and a low-power (120 V) biquadratic curve pair
@@ -354,6 +552,66 @@ fn curve_lockout_reason(cop_raw: f64, cap_raw: f64) -> Option<CurveLockoutReason
     } else {
         None
     }
+}
+
+/// The single restorable `OperatingMode` derivation shared by `step` and
+/// `load_state`.
+///
+/// The physical `(compressor_on, backup_on)` dispatch flags are widened by any
+/// nonzero reported component draw, then resolved against the reported
+/// electric flow. A partitioned step keeps its final-substep dispatch flags
+/// while its aggregated draws may cover earlier substeps, so the draw is what
+/// names the mode the step actually delivered.
+fn aggregate_operating_mode(
+    compressor_on: bool,
+    backup_on: bool,
+    compressor_power_w: f64,
+    backup_power_w: f64,
+    electric_power_w: f64,
+) -> OperatingMode {
+    let compressor = compressor_on || compressor_power_w > 0.0;
+    let backup = backup_on || backup_power_w > 0.0;
+    match (compressor, backup) {
+        (true, true) => OperatingMode::HeatingHPAndER,
+        (true, false) => OperatingMode::HeatPumpWH,
+        (false, true) => OperatingMode::BackupElement,
+        (false, false) => OperatingMode::Off,
+    }
+    .resolve_idle(electric_power_w > 0.0, None)
+}
+
+/// The telemetry code for a resolved [`OperatingMode`]: 1 heat pump, 2 backup
+/// element, 3 both, 0 otherwise (including the resolved idle variants).
+fn operating_mode_telemetry_code(mode: OperatingMode) -> f64 {
+    match mode {
+        OperatingMode::HeatPumpWH => 1.0,
+        OperatingMode::BackupElement => 2.0,
+        OperatingMode::HeatingHPAndER => 3.0,
+        _ => 0.0,
+    }
+}
+
+/// Partition `dt` into the exact nanosecond-conserving substeps of at most
+/// [`MAX_HPWH_SUBSTEP_NS`].
+///
+/// Returns `(n, base_ns, rem_ns)`: substep `k` spans `base_ns + 1` nanoseconds
+/// for `k < rem_ns` and `base_ns` otherwise, so the `n` substeps sum to `dt`
+/// exactly. A step of at most the ceiling returns a single substep; a zero
+/// step returns none. A substep count not representable as a `usize` (a
+/// 32-bit target facing an extreme step) fails closed rather than truncating.
+fn partition_substeps(dt: Duration, equipment_name: &str) -> crate::Result<(usize, u128, u128)> {
+    let total_ns = dt.as_nanos();
+    if total_ns == 0 {
+        return Ok((0, 0, 0));
+    }
+    let n_u128 = total_ns.div_ceil(MAX_HPWH_SUBSTEP_NS);
+    let n = usize::try_from(n_u128).map_err(|_| {
+        HaresError::Equipment(format!(
+            "{equipment_name}: a {total_ns} ns step partitions into {n_u128} substeps, \
+             exceeding usize"
+        ))
+    })?;
+    Ok((n, total_ns / n_u128, total_ns % n_u128))
 }
 
 /// Evaluate a biquadratic curve at `(wet_bulb_c, tank_temp_c)`, cross-fading
@@ -873,6 +1131,531 @@ impl HeatPumpWH {
             (false, false) => OperatingMode::Off,
         }
     }
+
+    /// Resolve the constant-input invariants every substep of one outer step
+    /// shares: the duty fractions, the three draw schedule readings, the TMV
+    /// configuration, and the bus/ZIP multipliers. None depend on the tank or
+    /// the compressor state, so resolving them once both hoists them out of the
+    /// substep loop and advances each `ScheduleSource` cursor exactly once.
+    fn resolve_step_invariants(
+        &mut self,
+        env: &EnvironmentState,
+        inlet: AmbientAirTemps,
+    ) -> crate::Result<StepInvariants> {
+        let base_fraction =
+            (self.duty_cycle * self.dr_load_fraction * self.ctrl_load_fraction).clamp(0.0, 1.0);
+        let hp_duty = (base_fraction * self.hp_duty_cycle).clamp(0.0, 1.0);
+        let er_duty = (base_fraction * self.er_duty_cycle).clamp(0.0, 1.0);
+
+        let appliance_draw_kg_s = self
+            .appliance_draw_source
+            .as_mut()
+            .map(|source| {
+                source
+                    .value_at(env)
+                    .map_err(|err| {
+                        HaresError::Equipment(format!("{}: {err}", self.descriptor.name))
+                    })
+                    .map(|v| v.max(0.0))
+            })
+            .transpose()?
+            .unwrap_or(0.0);
+        // The per-step mains temperature and tempered fixture draw, resolved
+        // from the schedule sources beside the appliance draw. The mains
+        // temperature follows the weather when it is finite, so it tracks the
+        // year rather than freezing at the init value.
+        let draw_flow_rate_source = self.draw_flow_rate_source.as_mut();
+        let mains_temp_c_source = self.mains_temp_c_source.as_mut();
+        let (mains_temp_c, draw_flow_rate_kg_s) = super::resolve_storage_step_inputs(
+            env,
+            &self.descriptor.name,
+            self.mains_temp_c,
+            self.draw_flow_rate_kg_s,
+            draw_flow_rate_source,
+            mains_temp_c_source,
+        )?;
+        let total_draw_kg_s = draw_flow_rate_kg_s + appliance_draw_kg_s;
+        let hot_draw_temp_c = self.tempering_valve_setpoint_c.unwrap_or(self.setpoint_c);
+        let tmv = TemperedDrawConfig {
+            tempered_draw_temp_c: self.fixture_delivery_temp_c,
+            hot_draw_temp_c,
+            setpoint_temp_c: self.setpoint_c,
+        };
+
+        // The declared deep-sag response (docs/PHYSICS_DECISIONS.md, the
+        // deep-sag entry): the unit's motor draw evaluates the unit row
+        // (the OCHRE whole-unit HPWH row) at the ACTUAL bus voltage; the
+        // backup element evaluates the impedance share, P = V²/R.
+        let bus_voltage_pu = env.grid.bus_voltage_pu(self.electrical_bus_id());
+        let motor_multiplier = self.zip.deep_sag_real_multiplier(bus_voltage_pu);
+        let v_norm = bus_voltage_pu / self.zip.v0;
+        let resistive_multiplier = v_norm * v_norm;
+        // An immediate island transfer energizes the bus for only part of
+        // the outage's first step: the compressor, backup element, fan, and
+        // the heat they deliver to the tank run for the energized fraction.
+        let availability = BusAvailability::of(&env.grid, self.electrical_bus_id());
+
+        let wet_bulb_c = inlet.wet_bulb_c;
+        // The evaporator's moisture removal scales the compressor's zone heat
+        // split; a dry evaporator condenses nothing.
+        let shr = if (inlet.dry_bulb_c - wet_bulb_c) > 0.1 {
+            self.shr
+        } else {
+            1.0
+        };
+        let keep_fraction = 1.0 - self.lost_heat_fraction;
+
+        Ok(StepInvariants {
+            inlet,
+            wet_bulb_c,
+            appliance_draw_kg_s,
+            draw_flow_rate_kg_s,
+            total_draw_kg_s,
+            mains_temp_c,
+            tmv,
+            bus_voltage_pu,
+            motor_multiplier,
+            resistive_multiplier,
+            availability,
+            hp_duty,
+            er_duty,
+            shr,
+            keep_fraction,
+        })
+    }
+
+    /// Evaluate one substep: control, timers, curves, powers, the tank's
+    /// conduction/injection/draw evolution, and the substep's zone/waste-heat
+    /// bookkeeping. Mutates the tank, the dispatch flags, and the timers; the
+    /// caller aggregates the returned outcome and commits once per outer step.
+    fn step_substep(
+        &mut self,
+        env: &EnvironmentState,
+        dt_sub: Duration,
+        invariants: &StepInvariants,
+    ) -> crate::Result<SubstepOutcome> {
+        self.update_control_with_inlet(env, Some(invariants.inlet));
+
+        // Update compressor on/off timers for min-on-time and min-off-time enforcement.
+        if self.compressor_on {
+            let elapsed = self.compressor_on_since_s.get_or_insert(0.0);
+            *elapsed += dt_sub.as_secs_f64();
+            self.compressor_off_since_s = None;
+        } else {
+            self.compressor_on_since_s = None;
+            let off_elapsed = self.compressor_off_since_s.get_or_insert(0.0);
+            *off_elapsed += dt_sub.as_secs_f64();
+        }
+
+        // COP and capacity are sensed at the condenser-weighted tank
+        // temperature: the lower-tank water the condenser actually heats, not
+        // the whole-tank average. A stratified post-draw tank therefore keeps
+        // its cold-water COP gain.
+        let condenser_temp_c = self.condenser_temp_c();
+        // Use wet-bulb temperature for COP/capacity curves: HPWH performance depends
+        // on available enthalpy in the ambient air, not dry-bulb temperature alone.
+        let wet_bulb_c = invariants.wet_bulb_c;
+        let cop_raw = self.evaluate_cop_raw(wet_bulb_c, condenser_temp_c);
+        // AHRI 210/240-2023: clamp finite COP telemetry to [0.0, 8.0].
+        // Infinite curve outputs lock the compressor out and report 0.0
+        // rather than clamping +Inf to a healthy-looking 8.0; NaN is
+        // preserved so the `hpwh_cop_finite` invariant check below rejects it.
+        let cop = if cop_raw.is_infinite() {
+            0.0
+        } else {
+            cop_raw.clamp(0.0, 8.0)
+        };
+        // NaN survives the clamp above, so a NaN curve output is a typed
+        // invariant violation in every build. Checked before this substep's
+        // tank or telemetry mutation.
+        if !cop.is_finite() {
+            return Err(HaresError::InvariantViolation {
+                check_name: "hpwh_cop_finite".to_string(),
+                value: cop,
+                tolerance: 0.0,
+            });
+        }
+        // Capacity multiplier modulates the rated delivered heat based on ambient
+        // wet-bulb and tank temperature, matching EnergyPlus/OCHRE HPWH model.
+        let cap_raw = self.active_capacity_at(wet_bulb_c, condenser_temp_c);
+        // A non-finite capacity is no usable capacity. Keep the invalid curve
+        // out of the finite-only telemetry channel as well as the power math.
+        let cap_mult = if cap_raw.is_finite() {
+            cap_raw.max(0.0)
+        } else {
+            0.0
+        };
+        // capacity_actual_w = rated compressor input * cap_mult (rated capacity delivered).
+        // power_input_w = capacity_actual_w / cop_actual (electrical input required).
+        let capacity_actual_w = self.compressor_power_w * cap_mult;
+        // Defense-in-depth with the single shared operability predicate: the
+        // compressor delivers heat and draws power only when it is on and both
+        // curves are operable (`cop_raw >= MIN_OPERABLE_COP` and `cap_raw > 0`,
+        // both finite), preventing singular division and phantom heat exchange.
+        let compressor_active =
+            self.compressor_on && curve_lockout_reason(cop_raw, cap_raw).is_none();
+        // The moment's nominal component draws: the pre-scaling values the
+        // scaled draws below evaluate through their own rows (the
+        // compressor and fan/parasitic through the unit row, the backup
+        // element through the impedance share). The premise aggregate
+        // weights this unit by their sum and answers the assembled
+        // response, the scaled sum over it.
+        let compressor_nominal_w = if compressor_active {
+            (capacity_actual_w / cop_raw) * invariants.hp_duty
+        } else {
+            0.0
+        };
+        let backup_nominal_w = if self.backup_on {
+            self.backup_element_power_w * invariants.er_duty
+        } else {
+            0.0
+        };
+        let compressor_power_w = if compressor_active {
+            (capacity_actual_w / cop_raw) * invariants.hp_duty * invariants.motor_multiplier
+        } else {
+            0.0
+        };
+        let backup_power_w = if self.backup_on {
+            self.backup_element_power_w * invariants.er_duty * invariants.resistive_multiplier
+        } else {
+            0.0
+        };
+        let mut switchover_unserved_w = invariants.availability.unserved(compressor_power_w)
+            + invariants.availability.unserved(backup_power_w);
+        let compressor_power_w = invariants.availability.served(compressor_power_w);
+        let backup_power_w = invariants.availability.served(backup_power_w);
+
+        // OCHRE WaterHeater.py:660-664: delivered heat from HP and ER.
+        // HP delivers capacity_actual_w * duty to tank; electrical draw is compressor_power_w.
+        // Gated on `compressor_active` so a non-finite `cop_raw` cannot make
+        // `0.0 * NaN` a NaN delivery.
+        let delivered_hp_w = if compressor_active {
+            compressor_power_w * cop_raw
+        } else {
+            0.0
+        };
+        let delivered_er_w = backup_power_w * self.backup_efficiency;
+        let q_tank_delivered_w = delivered_hp_w + delivered_er_w;
+
+        // The substep's heat injections, built in the equipment's persistent
+        // scratch (cleared, refilled): the condenser's per-node shares are
+        // known up front, so the buffer allocates once and the step's steady
+        // state pays nothing. Each node's share multiplies the heat by its
+        // init-normalized weight.
+        fill_heat_injections(
+            &mut self.heat_injections_scratch,
+            &self.condenser_node_weights,
+            q_tank_delivered_w,
+            self.tank.n_nodes(),
+        );
+
+        // Pre-step top-node density, evaluated once for both pre-step flow
+        // conversions. The post-step conversion below keeps its own call:
+        // step_tempered changes the top node's temperature, and the two
+        // densities must stay bit-identical to the pre-hoist physics
+        // (including NaN propagation from a NaN tank).
+        let rho_top_pre = water_density_kg_m3(self.tank.node_temps()[0]);
+        let tempered_flow_m3_s = invariants.draw_flow_rate_kg_s / rho_top_pre;
+        let hot_flow_m3_s = invariants.appliance_draw_kg_s / rho_top_pre;
+        let draw = self.tank.step_tempered(
+            TemperedDrawInputs {
+                ambient_temp_c: invariants.inlet.dry_bulb_c,
+                tempered_flow_m3_s,
+                hot_flow_m3_s,
+                mains_temp_c: invariants.mains_temp_c,
+            },
+            &self.heat_injections_scratch,
+            invariants.tmv,
+            dt_sub,
+        )?;
+
+        let draw_volume_l = invariants.total_draw_kg_s * dt_sub.as_secs_f64()
+            / water_density_kg_m3(self.tank.node_temps()[0])
+            * 1000.0;
+
+        // OCHRE WaterHeater.py:662: fan runs when compressor is on; parasitic when off.
+        // Grid outage (de-energized bus): the standby parasitic draw is also lost:
+        // compressor/backup are already forced off at the root in `update_control`.
+        let fan_parasitic_w = if !env.grid.bus_energized(self.electrical_bus_id()) {
+            0.0
+        } else if self.compressor_on {
+            self.fan_power_w
+        } else {
+            self.parasitic_power_w
+        };
+
+        // OCHRE WaterHeater.py:671: total electric = compressor + ER + fan/parasitic.
+        // The fan/parasitic draw evaluates the unit row at the ACTUAL bus
+        // voltage (the whole-unit row; the draws above carry the same
+        // response). The nominal component draw is the pre-scaling sum;
+        // storing it lets the premise aggregate answer the assembled
+        // response, the scaled sum over it.
+        let nominal_component_w = compressor_nominal_w + backup_nominal_w + fan_parasitic_w;
+        switchover_unserved_w += invariants
+            .availability
+            .unserved(fan_parasitic_w * invariants.motor_multiplier);
+        let fan_parasitic_w = invariants.availability.served(fan_parasitic_w);
+        let electric_power_w =
+            compressor_power_w + backup_power_w + fan_parasitic_w * invariants.motor_multiplier;
+        // Q from the already-computed (voltage-scaled) real power.
+        // Blended pf 0.97 on the total draw: OCHRE lab values are
+        // whole-unit; per-component PFs are a future refinement hook.
+        let reactive_power_var = self.zip.reactive_var_cached(
+            &self.zip_pf_cache,
+            electric_power_w,
+            invariants.bus_voltage_pu,
+        );
+
+        // OCHRE WaterHeater.py:666-674: zone heat gains decomposed by SHR and lost_heat_fraction.
+        // hp_waste = power_hp - delivered_hp (negative: HP extracts heat from zone)
+        // er_waste = power_er - delivered_er (zero for 100% efficient electric)
+        let hp_waste_w = compressor_power_w - delivered_hp_w; // negative when COP > 1
+        let er_waste_w = backup_power_w - delivered_er_w; // zero for ideal ER
+        let sensible_gain_w =
+            (hp_waste_w * invariants.shr + fan_parasitic_w + er_waste_w) * invariants.keep_fraction;
+        let latent_gain_w = hp_waste_w * (1.0 - invariants.shr) * invariants.keep_fraction;
+
+        // zone_heat_extraction_w records the total heat moved from zone to tank.
+        let zone_heat_extraction_w = delivered_hp_w - compressor_power_w;
+
+        // OCHRE WaterHeater.py:678-685: split sensible gain between zone air and interior wall.
+        // The wall share is tracked separately so downstream envelope solvers can
+        // preserve the physical distinction between zone air and jacket coupling.
+        let sensible_to_zone_w = sensible_gain_w * (1.0 - self.wall_heat_fraction);
+        let sensible_to_wall_w = sensible_gain_w * self.wall_heat_fraction;
+
+        Ok(SubstepOutcome {
+            electric_power_w,
+            reactive_power_var,
+            switchover_unserved_w,
+            compressor_power_w,
+            backup_power_w,
+            nominal_component_w,
+            delivered_hp_w,
+            zone_heat_extraction_w,
+            sensible_to_zone_w,
+            sensible_to_wall_w,
+            latent_gain_w,
+            unmet_load_w: draw.unmet_load_w,
+            applied_skin_loss_w: self.tank.applied_skin_loss_w(),
+            draw_outlet_temp_c: draw.outlet_temp_c,
+            draw_volume_l,
+            cop,
+            cap_mult,
+        })
+    }
+
+    /// Commit one outer step's ports, telemetry, output, and end-of-step state
+    /// from the aggregated outcome. `partitioned` selects the tank telemetry
+    /// skin-loss writer: a partitioned step publishes its aggregated applied
+    /// skin loss, a single step the tank's own post-mixing value.
+    fn commit_step(
+        &mut self,
+        env: &EnvironmentState,
+        dt: Duration,
+        ports: &mut PortSlots,
+        outcome: &OuterOutcome,
+        partitioned: bool,
+    ) -> crate::Result<()> {
+        if outcome.electric_power_w > 0.0 || outcome.reactive_power_var != 0.0 {
+            ports.accumulate(&PortContribution::Electrical {
+                active_power_w: outcome.electric_power_w,
+                reactive_power_var: outcome.reactive_power_var,
+                bus_id: self.electrical_bus_id(),
+                switchover_unserved_w: outcome.switchover_unserved_w,
+            })?;
+        }
+
+        if let Some(zone) = self.descriptor.zone {
+            if outcome.sensible_to_zone_w != 0.0 || outcome.latent_gain_w != 0.0 {
+                ports.accumulate(&PortContribution::Thermal {
+                    zone,
+                    sensible_gain_w: outcome.sensible_to_zone_w,
+                    radiant_gain_w: 0.0,
+                    latent_gain_w: outcome.latent_gain_w,
+                    // HPWH compressor waste heat and evaporator moisture removal
+                    // are mechanical equipment effects, not passive internal gains.
+                    // EnergyPlus Engineering Reference: the HP evaporator extracts
+                    // sensible + latent heat from zone air: the same physics as a
+                    // standalone dehumidifier. OCHRE WaterHeater.py folds this into
+                    // internal_sens_gain but HARES separates it for per-category
+                    // diagnostics (mechanical conditioning vs occupant/appliance heat).
+                    category: ThermalCategory::HvacDehumidification,
+                })?;
+            }
+            if outcome.sensible_to_wall_w != 0.0 {
+                ports.accumulate(&PortContribution::Thermal {
+                    zone,
+                    sensible_gain_w: outcome.sensible_to_wall_w,
+                    radiant_gain_w: 0.0,
+                    latent_gain_w: 0.0,
+                    // Compressor waste heat routed to interior wall face.
+                    // Shares JacketLoss with tank skin conduction (below);
+                    // the two are distinguishable in per-category diagnostics
+                    // only by telemetry (skin_loss_w, wall_sensible_gain_w).
+                    // A dedicated HvacWasteHeat variant would allow full
+                    // separation of HP-cycle losses from tank losses.
+                    category: ThermalCategory::JacketLoss,
+                })?;
+            }
+        }
+
+        if let Some(zone) = self.descriptor.zone
+            && outcome.skin_loss_w.abs() > 1e-3
+        {
+            ports.accumulate(&PortContribution::Thermal {
+                zone,
+                sensible_gain_w: outcome.skin_loss_w,
+                radiant_gain_w: 0.0,
+                latent_gain_w: 0.0,
+                category: ThermalCategory::JacketLoss,
+            })?;
+        }
+
+        if outcome.total_draw_kg_s > 0.0 {
+            // TMV blending is handled inside step_tempered; the aggregated
+            // supply temperature already reflects the delivered temperature
+            // after mixing-valve adjustment.
+            ports.accumulate(&PortContribution::Fluid {
+                loop_id: self.loop_id,
+                flow_rate_kg_s: outcome.total_draw_kg_s,
+                supply_temp_c: outcome.supply_temp_c,
+                return_temp_c: outcome.mains_temp_c,
+                fluid_type: self.fluid_type,
+                thermal_power_w: None,
+                node_id: FluidNodeId(0),
+                direction: HeatTransferDirection::Source,
+            })?;
+        }
+
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.tank_avg_temp_c,
+            tk::TANK_AVG_TEMP_C,
+            weighted_average_tank_temp(self.tank.node_temps(), self.tank.node_volumes_m3()),
+        );
+        self.telemetry
+            .set_existing_cached(&mut self.telemetry_caches.cop, tk::COP, outcome.cop);
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.cap_mult,
+            tk::CAP_MULT,
+            outcome.cap_mult,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.electric_kw,
+            tk::ELECTRIC_KW,
+            outcome.electric_power_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.reactive_power_kvar,
+            tk::REACTIVE_POWER_KVAR,
+            outcome.reactive_power_var,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.compressor_kw,
+            tk::COMPRESSOR_KW,
+            outcome.compressor_power_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.element_kw,
+            tk::ELEMENT_KW,
+            outcome.backup_power_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.compressor_power_w,
+            tk::COMPRESSOR_POWER_W,
+            outcome.compressor_power_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.backup_element_power_w,
+            tk::BACKUP_ELEMENT_POWER_W,
+            outcome.backup_power_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.zone_heat_extraction_w,
+            tk::ZONE_HEAT_EXTRACTION_W,
+            outcome.zone_heat_extraction_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.draw_flow_rate_kg_s,
+            tk::DRAW_FLOW_RATE_KG_S,
+            outcome.total_draw_kg_s,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.wall_sensible_gain_w,
+            tk::WALL_SENSIBLE_GAIN_W,
+            outcome.sensible_to_wall_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.unmet_load_w,
+            tk::UNMET_LOAD_W,
+            outcome.unmet_load_w,
+        );
+        let mode = aggregate_operating_mode(
+            self.compressor_on,
+            self.backup_on,
+            outcome.compressor_power_w,
+            outcome.backup_power_w,
+            outcome.electric_power_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.operating_mode,
+            tk::OPERATING_MODE,
+            operating_mode_telemetry_code(mode),
+        );
+        if partitioned {
+            self.tank
+                .update_node_telemetry_with_skin_loss(&mut self.telemetry, outcome.skin_loss_w);
+        } else {
+            self.tank.update_node_telemetry(&mut self.telemetry);
+        }
+        let core_output = CoreOutput {
+            flows: CoreFlows {
+                electric_w: Some(ElectricPower::Consumption(
+                    (outcome.electric_power_w).max(0.0),
+                )),
+                reactive_power_var: Some(outcome.reactive_power_var),
+                fuel_w: None,
+                thermal_output_w: None,
+                sensible_cooling_w: None,
+                latent_cooling_w: None,
+            },
+            state: CoreState {
+                operating_mode: Some(mode),
+                soc: None,
+                speed_index: None,
+                setpoint_c: None,
+            },
+            performance: CorePerformance::default(),
+        };
+
+        // Reset transient ctrl_load_fraction after this step so it does not
+        // carry over to the next step unless reapplied by the controller.
+        self.ctrl_load_fraction = 1.0;
+        // The base output fields commit only after the step's fallible port work.
+        self.last_nominal_draw_w =
+            (outcome.nominal_component_w > 0.0).then_some(outcome.nominal_component_w);
+        self.core_output = core_output;
+
+        self.draw_tracker
+            .accumulate(outcome.draw_volume_l, env.civil_time().hour());
+
+        // Advance the DR duration once per step, at the step's end: control
+        // runs after dispatch and again in this unit's `step`, so a countdown
+        // that lived there burned multiple timesteps of the event per step.
+        // The step whose interval the event covers stays shed, and the release
+        // lands on the next step's control pass.
+        if let Some(remaining) = self.dr_duration_remaining_s {
+            let next = remaining - dt.as_secs_f64();
+            if next <= 0.0 {
+                self.dr_duration_remaining_s = None;
+                self.apply_dr_level(DRLevel::Normal);
+            } else {
+                self.dr_duration_remaining_s = Some(next);
+            }
+        }
+
+        Ok(())
+    }
 }
 
 impl HeatPumpWH {
@@ -1324,6 +2107,13 @@ impl Equipment for HeatPumpWH {
         self.update_control_with_inlet(env, None)
     }
 
+    /// Advance the heat pump water heater one outer step.
+    ///
+    /// A `dt` of at most [`MAX_HPWH_SUBSTEP_NS`] executes the literal
+    /// single-step path, preserving the exact legacy arithmetic; a coarser
+    /// `dt` is partitioned into exact nanosecond-conserving substeps, each
+    /// re-evaluating control and evolving the tank, with the outer powers the
+    /// duration-weighted averages of the substeps.
     fn step(
         &mut self,
         env: &EnvironmentState,
@@ -1338,438 +2128,31 @@ impl Equipment for HeatPumpWH {
         let inlet = self
             .siting
             .inlet_air_cached(env, &self.descriptor.name, &mut inlet_cache)?;
-        let mode = self.update_control_with_inlet(env, Some(inlet));
-        let base_fraction =
-            (self.duty_cycle * self.dr_load_fraction * self.ctrl_load_fraction).clamp(0.0, 1.0);
-        let hp_duty = (base_fraction * self.hp_duty_cycle).clamp(0.0, 1.0);
-        let er_duty = (base_fraction * self.er_duty_cycle).clamp(0.0, 1.0);
+        // Every once-per-step input, including all three ScheduleSource reads,
+        // resolves before any tank or timer mutation so each cursor advances
+        // exactly once per outer step.
+        let invariants = self.resolve_step_invariants(env, inlet)?;
 
-        // Update compressor on/off timers for min-on-time and min-off-time enforcement.
-        if self.compressor_on {
-            let elapsed = self.compressor_on_since_s.get_or_insert(0.0);
-            *elapsed += dt.as_secs_f64();
-            self.compressor_off_since_s = None;
+        let total_ns = dt.as_nanos();
+        if total_ns <= MAX_HPWH_SUBSTEP_NS {
+            let substep = self.step_substep(env, dt, &invariants)?;
+            let outer = OuterOutcome::from_single(&substep, &invariants, self.tank.skin_loss_w());
+            self.commit_step(env, dt, ports, &outer, false)?;
         } else {
-            self.compressor_on_since_s = None;
-            let off_elapsed = self.compressor_off_since_s.get_or_insert(0.0);
-            *off_elapsed += dt.as_secs_f64();
-        }
-
-        // COP and capacity are sensed at the condenser-weighted tank
-        // temperature: the lower-tank water the condenser actually heats, not
-        // the whole-tank average. A stratified post-draw tank therefore keeps
-        // its cold-water COP gain.
-        let condenser_temp_c = self.condenser_temp_c();
-        // Use wet-bulb temperature for COP/capacity curves: HPWH performance depends
-        // on available enthalpy in the ambient air, not dry-bulb temperature alone.
-        let wet_bulb_c = inlet.wet_bulb_c;
-        let cop_raw = self.evaluate_cop_raw(wet_bulb_c, condenser_temp_c);
-        // AHRI 210/240-2023: clamp finite COP telemetry to [0.0, 8.0].
-        // Infinite curve outputs lock the compressor out and report 0.0
-        // rather than clamping +Inf to a healthy-looking 8.0; NaN is
-        // preserved so the `hpwh_cop_finite` invariant check below rejects it.
-        let cop = if cop_raw.is_infinite() {
-            0.0
-        } else {
-            cop_raw.clamp(0.0, 8.0)
-        };
-        // Capacity multiplier modulates the rated delivered heat based on ambient
-        // wet-bulb and tank temperature, matching EnergyPlus/OCHRE HPWH model.
-        let cap_raw = self.active_capacity_at(wet_bulb_c, condenser_temp_c);
-        // A non-finite capacity is no usable capacity. Keep the invalid curve
-        // out of the finite-only telemetry channel as well as the power math.
-        let cap_mult = if cap_raw.is_finite() {
-            cap_raw.max(0.0)
-        } else {
-            0.0
-        };
-        // capacity_actual_w = rated compressor input * cap_mult (rated capacity delivered).
-        // power_input_w = capacity_actual_w / cop_actual (electrical input required).
-        let capacity_actual_w = self.compressor_power_w * cap_mult;
-        // Defense-in-depth with the single shared operability predicate: the
-        // compressor delivers heat and draws power only when it is on and both
-        // curves are operable (`cop_raw >= MIN_OPERABLE_COP` and `cap_raw > 0`,
-        // both finite), preventing singular division and phantom heat exchange.
-        let compressor_active =
-            self.compressor_on && curve_lockout_reason(cop_raw, cap_raw).is_none();
-        // The declared deep-sag response (docs/PHYSICS_DECISIONS.md, the
-        // deep-sag entry): the unit's motor draw evaluates the unit row
-        // (the OCHRE whole-unit HPWH row) at the ACTUAL bus voltage; the
-        // backup element evaluates the impedance share, P = V²/R. The
-        // tank's deliveries and the zone's waste-heat bookkeeping derive
-        // from these draws (draw × COP, draw × efficiency), so the
-        // delivered heat follows the scaled draw and the energy balance
-        // holds at every voltage.
-        let bus_voltage_pu = env.grid.bus_voltage_pu(self.electrical_bus_id());
-        let motor_multiplier = self.zip.deep_sag_real_multiplier(bus_voltage_pu);
-        let v_norm = bus_voltage_pu / self.zip.v0;
-        let resistive_multiplier = v_norm * v_norm;
-        // The moment's nominal component draws: the pre-scaling values the
-        // scaled draws below evaluate through their own rows (the
-        // compressor and fan/parasitic through the unit row, the backup
-        // element through the impedance share). The premise aggregate
-        // weights this unit by their sum and answers the assembled
-        // response, the scaled sum over it.
-        let compressor_nominal_w = if compressor_active {
-            (capacity_actual_w / cop_raw) * hp_duty
-        } else {
-            0.0
-        };
-        let backup_nominal_w = if self.backup_on {
-            self.backup_element_power_w * er_duty
-        } else {
-            0.0
-        };
-        let compressor_power_w = if compressor_active {
-            (capacity_actual_w / cop_raw) * hp_duty * motor_multiplier
-        } else {
-            0.0
-        };
-        let backup_power_w = if self.backup_on {
-            self.backup_element_power_w * er_duty * resistive_multiplier
-        } else {
-            0.0
-        };
-        // An immediate island transfer energizes the bus for only part of
-        // the outage's first step: the compressor, backup element, fan, and
-        // the heat they deliver to the tank run for the energized fraction.
-        let availability = BusAvailability::of(&env.grid, self.electrical_bus_id());
-        let mut switchover_unserved_w =
-            availability.unserved(compressor_power_w) + availability.unserved(backup_power_w);
-        let compressor_power_w = availability.served(compressor_power_w);
-        let backup_power_w = availability.served(backup_power_w);
-
-        // OCHRE WaterHeater.py:660-664: delivered heat from HP and ER.
-        // HP delivers capacity_actual_w * duty to tank; electrical draw is compressor_power_w.
-        // Gated on `compressor_active` so a non-finite `cop_raw` cannot make
-        // `0.0 * NaN` a NaN delivery.
-        let delivered_hp_w = if compressor_active {
-            compressor_power_w * cop_raw
-        } else {
-            0.0
-        };
-        let delivered_er_w = backup_power_w * self.backup_efficiency;
-        let q_tank_delivered_w = delivered_hp_w + delivered_er_w;
-
-        // The step's heat injections, built in the equipment's persistent
-        // scratch (cleared, refilled): the condenser's per-node shares are
-        // known up front, so the buffer allocates once and the step's steady
-        // state pays nothing. Each node's share multiplies the heat by its
-        // init-normalized weight.
-        fill_heat_injections(
-            &mut self.heat_injections_scratch,
-            &self.condenser_node_weights,
-            q_tank_delivered_w,
-            self.tank.n_nodes(),
-        );
-
-        let appliance_draw_kg_s = self
-            .appliance_draw_source
-            .as_mut()
-            .map(|source| {
-                source
-                    .value_at(env)
-                    .map_err(|err| {
-                        HaresError::Equipment(format!("{}: {err}", self.descriptor.name))
-                    })
-                    .map(|v| v.max(0.0))
-            })
-            .transpose()?;
-        // The per-step mains temperature and tempered fixture draw, resolved
-        // from the schedule sources beside the appliance draw. The mains
-        // temperature follows the weather when it is finite, so it tracks the
-        // year rather than freezing at the init value.
-        let draw_flow_rate_source = self.draw_flow_rate_source.as_mut();
-        let mains_temp_c_source = self.mains_temp_c_source.as_mut();
-        let (mains_temp_c, draw_flow_rate_kg_s) = super::resolve_storage_step_inputs(
-            env,
-            &self.descriptor.name,
-            self.mains_temp_c,
-            self.draw_flow_rate_kg_s,
-            draw_flow_rate_source,
-            mains_temp_c_source,
-        )?;
-        let total_draw_kg_s = draw_flow_rate_kg_s + appliance_draw_kg_s.unwrap_or(0.0);
-        let hot_draw_temp_c = self.tempering_valve_setpoint_c.unwrap_or(self.setpoint_c);
-        let tmv = TemperedDrawConfig {
-            tempered_draw_temp_c: self.fixture_delivery_temp_c,
-            hot_draw_temp_c,
-            setpoint_temp_c: self.setpoint_c,
-        };
-        // Pre-step top-node density, evaluated once for both pre-step flow
-        // conversions. The post-step conversion below keeps its own call:
-        // step_tempered changes the top node's temperature, and the two
-        // densities must stay bit-identical to the pre-hoist physics
-        // (including NaN propagation from a NaN tank).
-        let rho_top_pre = water_density_kg_m3(self.tank.node_temps()[0]);
-        let tempered_flow_m3_s = draw_flow_rate_kg_s / rho_top_pre;
-        let hot_flow_m3_s = appliance_draw_kg_s.unwrap_or(0.0) / rho_top_pre;
-        let draw = self.tank.step_tempered(
-            TemperedDrawInputs {
-                ambient_temp_c: inlet.dry_bulb_c,
-                tempered_flow_m3_s,
-                hot_flow_m3_s,
-                mains_temp_c,
-            },
-            &self.heat_injections_scratch,
-            tmv,
-            dt,
-        )?;
-
-        let draw_volume_l = total_draw_kg_s * dt.as_secs_f64()
-            / water_density_kg_m3(self.tank.node_temps()[0])
-            * 1000.0;
-        self.draw_tracker
-            .accumulate(draw_volume_l, env.civil_time().hour());
-
-        // OCHRE WaterHeater.py:662: fan runs when compressor is on; parasitic when off.
-        // Grid outage (de-energized bus): the standby parasitic draw is also lost:
-        // compressor/backup are already forced off at the root in
-        // `update_control`.
-        let fan_parasitic_w = if !env.grid.bus_energized(self.electrical_bus_id()) {
-            0.0
-        } else if self.compressor_on {
-            self.fan_power_w
-        } else {
-            self.parasitic_power_w
-        };
-
-        // OCHRE WaterHeater.py:671: total electric = compressor + ER + fan/parasitic.
-        // The fan/parasitic draw evaluates the unit row at the ACTUAL bus
-        // voltage (the whole-unit row; the draws above carry the same
-        // response). The nominal component draw is the pre-scaling sum;
-        // storing it here lets the premise aggregate answer the assembled
-        // response, the scaled sum over it.
-        let nominal_component_w = compressor_nominal_w + backup_nominal_w + fan_parasitic_w;
-        let last_nominal_draw_w = (nominal_component_w > 0.0).then_some(nominal_component_w);
-        switchover_unserved_w += availability.unserved(fan_parasitic_w * motor_multiplier);
-        let fan_parasitic_w = availability.served(fan_parasitic_w);
-        let electric_power_w =
-            compressor_power_w + backup_power_w + fan_parasitic_w * motor_multiplier;
-        // Q from the already-computed (voltage-scaled) real power.
-        // Blended pf 0.97 on the total draw: OCHRE lab values are
-        // whole-unit; per-component PFs are a future refinement hook.
-        let reactive_power_var =
-            self.zip
-                .reactive_var_cached(&self.zip_pf_cache, electric_power_w, bus_voltage_pu);
-
-        if electric_power_w > 0.0 || reactive_power_var != 0.0 {
-            ports.accumulate(&PortContribution::Electrical {
-                active_power_w: electric_power_w,
-                reactive_power_var,
-                bus_id: self.electrical_bus_id(),
-                switchover_unserved_w,
-            })?;
-        }
-
-        // OCHRE WaterHeater.py:666-674: zone heat gains decomposed by SHR and lost_heat_fraction.
-        // hp_waste = power_hp - delivered_hp (negative: HP extracts heat from zone)
-        // er_waste = power_er - delivered_er (zero for 100% efficient electric)
-        let shr = if (inlet.dry_bulb_c - wet_bulb_c) > 0.1 {
-            self.shr
-        } else {
-            1.0
-        };
-        let hp_waste_w = compressor_power_w - delivered_hp_w; // negative when COP > 1
-        let er_waste_w = backup_power_w - delivered_er_w; // zero for ideal ER
-        let keep_fraction = 1.0 - self.lost_heat_fraction;
-        let sensible_gain_w = (hp_waste_w * shr + fan_parasitic_w + er_waste_w) * keep_fraction;
-        let latent_gain_w = hp_waste_w * (1.0 - shr) * keep_fraction;
-
-        // zone_heat_extraction_w records the total heat moved from zone to tank.
-        let zone_heat_extraction_w = delivered_hp_w - compressor_power_w;
-
-        // OCHRE WaterHeater.py:678-685: split sensible gain between zone air and interior wall.
-        // The wall share is tracked separately so downstream envelope solvers can
-        // preserve the physical distinction between zone air and jacket coupling.
-        let sensible_to_zone_w = sensible_gain_w * (1.0 - self.wall_heat_fraction);
-        let sensible_to_wall_w = sensible_gain_w * self.wall_heat_fraction;
-
-        if let Some(zone) = self.descriptor.zone {
-            if sensible_to_zone_w != 0.0 || latent_gain_w != 0.0 {
-                ports.accumulate(&PortContribution::Thermal {
-                    zone,
-                    sensible_gain_w: sensible_to_zone_w,
-                    radiant_gain_w: 0.0,
-                    latent_gain_w,
-                    // HPWH compressor waste heat and evaporator moisture removal
-                    // are mechanical equipment effects, not passive internal gains.
-                    // EnergyPlus Engineering Reference: the HP evaporator extracts
-                    // sensible + latent heat from zone air: the same physics as a
-                    // standalone dehumidifier. OCHRE WaterHeater.py folds this into
-                    // internal_sens_gain but HARES separates it for per-category
-                    // diagnostics (mechanical conditioning vs occupant/appliance heat).
-                    category: ThermalCategory::HvacDehumidification,
-                })?;
+            // Exact nanosecond partition: `n` substeps of `base_ns` plus one
+            // extra nanosecond on the first `rem_ns`, summing to `total_ns`
+            // exactly. `base_ns + 1` never exceeds the substep ceiling, so the
+            // cast to the `Duration` constructor's `u64` is exact.
+            let (n, base_ns, rem_ns) = partition_substeps(dt, &self.descriptor.name)?;
+            let mut accumulator = SubstepAccumulator::default();
+            for k in 0..n {
+                let sub_ns = base_ns + u128::from((k as u128) < rem_ns);
+                let dt_sub = Duration::from_nanos(sub_ns as u64);
+                let substep = self.step_substep(env, dt_sub, &invariants)?;
+                accumulator.add(&substep, dt_sub.as_secs_f64());
             }
-            if sensible_to_wall_w != 0.0 {
-                ports.accumulate(&PortContribution::Thermal {
-                    zone,
-                    sensible_gain_w: sensible_to_wall_w,
-                    radiant_gain_w: 0.0,
-                    latent_gain_w: 0.0,
-                    // Compressor waste heat routed to interior wall face.
-                    // Shares JacketLoss with tank skin conduction (below);
-                    // the two are distinguishable in per-category diagnostics
-                    // only by telemetry (skin_loss_w, wall_sensible_gain_w).
-                    // A dedicated HvacWasteHeat variant would allow full
-                    // separation of HP-cycle losses from tank losses.
-                    category: ThermalCategory::JacketLoss,
-                })?;
-            }
-        }
-
-        let skin_loss_w = self.tank.skin_loss_w();
-        if let Some(zone) = self.descriptor.zone
-            && skin_loss_w.abs() > 1e-3
-        {
-            ports.accumulate(&PortContribution::Thermal {
-                zone,
-                sensible_gain_w: skin_loss_w,
-                radiant_gain_w: 0.0,
-                latent_gain_w: 0.0,
-                category: ThermalCategory::JacketLoss,
-            })?;
-        }
-
-        if total_draw_kg_s > 0.0 {
-            // TMV blending is handled inside step_tempered; outlet_temp_c already
-            // reflects the delivered temperature after mixing-valve adjustment.
-            ports.accumulate(&PortContribution::Fluid {
-                loop_id: self.loop_id,
-                flow_rate_kg_s: total_draw_kg_s,
-                supply_temp_c: draw.outlet_temp_c,
-                return_temp_c: mains_temp_c,
-                fluid_type: self.fluid_type,
-                thermal_power_w: None,
-                node_id: FluidNodeId(0),
-                direction: HeatTransferDirection::Source,
-            })?;
-        }
-
-        self.telemetry.set_existing_cached(
-            &mut self.telemetry_caches.tank_avg_temp_c,
-            tk::TANK_AVG_TEMP_C,
-            weighted_average_tank_temp(self.tank.node_temps(), self.tank.node_volumes_m3()),
-        );
-        // NaN survives the clamp above, so a NaN curve output is a typed
-        // invariant violation in every build; finite values are already in
-        // [0.0, 8.0] and infinities were mapped to 0.0 alongside lockout.
-        if !cop.is_finite() {
-            return Err(HaresError::InvariantViolation {
-                check_name: "hpwh_cop_finite".to_string(),
-                value: cop,
-                tolerance: 0.0,
-            });
-        }
-        self.telemetry
-            .set_existing_cached(&mut self.telemetry_caches.cop, tk::COP, cop);
-        self.telemetry.set_existing_cached(
-            &mut self.telemetry_caches.cap_mult,
-            tk::CAP_MULT,
-            cap_mult,
-        );
-        self.telemetry.set_existing_cached(
-            &mut self.telemetry_caches.electric_kw,
-            tk::ELECTRIC_KW,
-            electric_power_w,
-        );
-        self.telemetry.set_existing_cached(
-            &mut self.telemetry_caches.reactive_power_kvar,
-            tk::REACTIVE_POWER_KVAR,
-            reactive_power_var,
-        );
-        self.telemetry.set_existing_cached(
-            &mut self.telemetry_caches.compressor_kw,
-            tk::COMPRESSOR_KW,
-            compressor_power_w,
-        );
-        self.telemetry.set_existing_cached(
-            &mut self.telemetry_caches.element_kw,
-            tk::ELEMENT_KW,
-            backup_power_w,
-        );
-        self.telemetry.set_existing_cached(
-            &mut self.telemetry_caches.compressor_power_w,
-            tk::COMPRESSOR_POWER_W,
-            compressor_power_w,
-        );
-        self.telemetry.set_existing_cached(
-            &mut self.telemetry_caches.backup_element_power_w,
-            tk::BACKUP_ELEMENT_POWER_W,
-            backup_power_w,
-        );
-        self.telemetry.set_existing_cached(
-            &mut self.telemetry_caches.zone_heat_extraction_w,
-            tk::ZONE_HEAT_EXTRACTION_W,
-            zone_heat_extraction_w,
-        );
-        self.telemetry.set_existing_cached(
-            &mut self.telemetry_caches.draw_flow_rate_kg_s,
-            tk::DRAW_FLOW_RATE_KG_S,
-            total_draw_kg_s,
-        );
-        self.telemetry.set_existing_cached(
-            &mut self.telemetry_caches.wall_sensible_gain_w,
-            tk::WALL_SENSIBLE_GAIN_W,
-            sensible_to_wall_w,
-        );
-        self.telemetry.set_existing_cached(
-            &mut self.telemetry_caches.unmet_load_w,
-            tk::UNMET_LOAD_W,
-            draw.unmet_load_w,
-        );
-        let mode = mode.resolve_idle(electric_power_w > 0.0, None);
-        self.telemetry.set_existing_cached(
-            &mut self.telemetry_caches.operating_mode,
-            tk::OPERATING_MODE,
-            match mode {
-                OperatingMode::HeatPumpWH => 1.0,
-                OperatingMode::BackupElement => 2.0,
-                OperatingMode::HeatingHPAndER => 3.0,
-                _ => 0.0,
-            },
-        );
-        self.tank.update_node_telemetry(&mut self.telemetry);
-        let core_output = CoreOutput {
-            flows: CoreFlows {
-                electric_w: Some(ElectricPower::Consumption((electric_power_w).max(0.0))),
-                reactive_power_var: Some(reactive_power_var),
-                fuel_w: None,
-                thermal_output_w: None,
-                sensible_cooling_w: None,
-                latent_cooling_w: None,
-            },
-            state: CoreState {
-                operating_mode: Some(mode),
-                soc: None,
-                speed_index: None,
-                setpoint_c: None,
-            },
-            performance: CorePerformance::default(),
-        };
-
-        // Reset transient ctrl_load_fraction after this step so it does not
-        // carry over to the next step unless reapplied by the controller.
-        self.ctrl_load_fraction = 1.0;
-        // The base commits only after the step's fallible work: a failed
-        // step leaves the checkpointed state unchanged.
-        self.last_nominal_draw_w = last_nominal_draw_w;
-        self.core_output = core_output;
-
-        // Advance the DR duration once per step, at the step's end: control
-        // runs after dispatch and again in this unit's `step`, so a countdown
-        // that lived there burned multiple timesteps of the event per step.
-        // The step whose interval the event covers stays shed, and the release
-        // lands on the next step's control pass.
-        if let Some(remaining) = self.dr_duration_remaining_s {
-            let next = remaining - dt.as_secs_f64();
-            if next <= 0.0 {
-                self.dr_duration_remaining_s = None;
-                self.apply_dr_level(DRLevel::Normal);
-            } else {
-                self.dr_duration_remaining_s = Some(next);
-            }
+            let outer = accumulator.finish(dt.as_secs_f64(), &invariants);
+            self.commit_step(env, dt, ports, &outer, true)?;
         }
 
         Ok(())
@@ -1916,33 +2299,29 @@ impl Equipment for HeatPumpWH {
             .insert(tk::UNMET_LOAD_W, decoded.unmet_load_w);
         self.telemetry
             .insert(tk::DRAW_FLOW_RATE_KG_S, decoded.draw_flow_rate_kg_s);
+        // One unified restorable mode for both faces of the restore: the
+        // persisted `(compressor_on, backup_on)` dispatch widened by the
+        // checkpointed component draws, resolved against the persisted flow.
+        // `step` calls the same helper, so a restored unit reports the mode
+        // the checkpoint's moment actually delivered.
+        let restored_mode = aggregate_operating_mode(
+            decoded.compressor_on,
+            decoded.backup_on,
+            decoded.compressor_power_w,
+            decoded.backup_element_power_w,
+            decoded.electric_w,
+        );
         self.telemetry.insert(
             tk::OPERATING_MODE,
-            match (decoded.compressor_on, decoded.backup_on) {
-                (true, false) => 1.0,
-                (false, true) => 2.0,
-                (true, true) => 3.0,
-                (false, false) => 0.0,
-            },
+            operating_mode_telemetry_code(restored_mode),
         );
         // Rebuild the restore-instant output from the persisted step
-        // values: mirroring the step's own literal. The mode is the same
-        // pure function of the persisted `(compressor_on, backup_on)`
-        // dispatch that `update_control` returns, resolved against the
-        // persisted flow (`resolve_idle`, as the step does); the flows are
-        // the checkpointed `electric_w`/`reactive_power_var`. The pair
-        // the step published was guard-valid, and the checkpoint carries
-        // both faces. `CoreOutput::default()` (all fields `None`) violates
-        // the capability-presence rules for every declared capability
-        // (ELECTRIC/REACTIVE/HAS_MODE): the restore contract is that a
-        // checkpoint restores a state `validate_core_contract` accepts.
-        let restored_mode = match (decoded.compressor_on, decoded.backup_on) {
-            (true, true) => OperatingMode::HeatingHPAndER,
-            (true, false) => OperatingMode::HeatPumpWH,
-            (false, true) => OperatingMode::BackupElement,
-            (false, false) => OperatingMode::Off,
-        }
-        .resolve_idle(decoded.electric_w > 0.0, None);
+        // values. The flows are the checkpointed
+        // `electric_w`/`reactive_power_var`. `CoreOutput::default()` (all
+        // fields `None`) violates the capability-presence rules for every
+        // declared capability (ELECTRIC/REACTIVE/HAS_MODE): the restore
+        // contract is that a checkpoint restores a state
+        // `validate_core_contract` accepts.
         self.core_output = CoreOutput {
             flows: CoreFlows {
                 electric_w: Some(ElectricPower::Consumption(decoded.electric_w.max(0.0))),
@@ -5153,25 +5532,42 @@ mod tests {
     /// carry directly.
     #[test]
     fn nan_cop_curve_output_is_an_invariant_violation() {
-        let typed = HeatPumpWaterHeaterConfig {
-            cop_biquadratic_coeffs: Some([0.0, f64::MAX, -f64::MAX, 0.0, 0.0, 0.0]),
-            ..base_typed_config()
-        };
-        let cfg = equipment_config(typed);
-        let mut eq = HeatPumpWH::new(cfg.clone());
-        eq.init(&cfg, &env(24.0)).unwrap();
-        let mut p = ports();
-        let err = eq
-            .step(&env(24.0), Duration::from_secs(60), &mut p)
-            .expect_err("a NaN COP curve output must fail the step");
-        assert!(
-            matches!(
-                &err,
-                hares_types::HaresError::InvariantViolation { check_name, .. }
-                    if check_name == "hpwh_cop_finite"
-            ),
-            "expected hpwh_cop_finite InvariantViolation, got {err:?}"
-        );
+        for dt in [Duration::from_secs(60), Duration::from_secs(3600)] {
+            let typed = HeatPumpWaterHeaterConfig {
+                cop_biquadratic_coeffs: Some([0.0, f64::MAX, -f64::MAX, 0.0, 0.0, 0.0]),
+                ..base_typed_config()
+            };
+            let cfg = equipment_config(typed);
+            let e = env(24.0);
+            let mut eq = HeatPumpWH::new(cfg.clone());
+            eq.init(&cfg, &e).unwrap();
+            let tank_before: Vec<u64> = eq.tank.node_temps().iter().map(|t| t.to_bits()).collect();
+            let mut p = ports();
+            let err = eq
+                .step(&e, dt, &mut p)
+                .expect_err("a NaN COP curve output must fail the step");
+            assert!(
+                matches!(
+                    &err,
+                    hares_types::HaresError::InvariantViolation { check_name, .. }
+                        if check_name == "hpwh_cop_finite"
+                ),
+                "expected hpwh_cop_finite InvariantViolation at {dt:?}, got {err:?}"
+            );
+            assert_eq!(
+                eq.tank
+                    .node_temps()
+                    .iter()
+                    .map(|t| t.to_bits())
+                    .collect::<Vec<_>>(),
+                tank_before,
+                "the invalid curve must be rejected before tank mutation at {dt:?}"
+            );
+            assert!(
+                eq.inlet_cache.is_none(),
+                "the transient inlet cache must be empty after the error at {dt:?}"
+            );
+        }
     }
 
     /// The `prepare_control -> update_control -> step` call sequence on
@@ -6793,6 +7189,1057 @@ mod tests {
 
         assert_eq!(lines[0], "# eq cop_curve_is_normalized: HPWH -> false");
         assert_eq!(lines[1], "# eq cop_scale: HPWH -> 3.4500");
+    }
+
+    /// Coarse-step (sub-stepping) behaviour: exact nanosecond partitioning,
+    /// single-step equivalence, mid-hour control, energy aggregation, schedule
+    /// cursor discipline, and allocation behaviour.
+    mod coarse_step_tests {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use hares_types::{
+            BoundaryPolicy, ControlSignal, DRLevel, EnvironmentState, OperatingMode, PortSlots,
+            ScheduleSource, ThermalCategory, telemetry_keys as tk,
+        };
+
+        use super::super::{HeatPumpWH, MAX_HPWH_SUBSTEP_NS, partition_substeps};
+        use super::{base_typed_config, env, equipment_config, ports};
+        use crate::{Equipment, HeatPumpWaterHeaterConfig};
+
+        fn hpwh(typed: HeatPumpWaterHeaterConfig, env: &EnvironmentState) -> HeatPumpWH {
+            let cfg = equipment_config(typed);
+            let mut eq = HeatPumpWH::new(cfg.clone());
+            eq.init(&cfg, env).expect("init should succeed");
+            eq
+        }
+
+        fn shared_source(values: &[f64]) -> ScheduleSource {
+            ScheduleSource::Shared {
+                data: Arc::from(values.to_vec().into_boxed_slice()),
+                cursor: 0,
+                boundary: BoundaryPolicy::Clamp,
+            }
+        }
+
+        fn cursor_of(source: &Option<ScheduleSource>) -> usize {
+            match source {
+                Some(ScheduleSource::Shared { cursor, .. }) => *cursor,
+                other => panic!("expected a shared schedule source, got {other:?}"),
+            }
+        }
+
+        fn state_bits(eq: &HeatPumpWH) -> (Vec<u64>, bool, bool, Option<u64>, Option<u64>) {
+            (
+                eq.tank.node_temps().iter().map(|t| t.to_bits()).collect(),
+                eq.compressor_on,
+                eq.backup_on,
+                eq.compressor_on_since_s.map(f64::to_bits),
+                eq.compressor_off_since_s.map(f64::to_bits),
+            )
+        }
+
+        fn assert_same_state(a: &HeatPumpWH, b: &HeatPumpWH, label: &str) {
+            assert_eq!(state_bits(a), state_bits(b), "{label}: state differs");
+        }
+
+        /// One coarse step and the equivalent sequence of fine steps over the
+        /// same interval must reach a bit-identical tank, dispatch, and timer
+        /// state, agree on stored energy exactly, and agree on the electrical
+        /// and zone-sensible energy and the fluid supply temperature to machine
+        /// precision.
+        fn assert_coarse_matches_fine(
+            typed: HeatPumpWaterHeaterConfig,
+            environment: &EnvironmentState,
+            coarse_dt: Duration,
+            fine_dt: Duration,
+            label: &str,
+        ) -> PortSlots {
+            let e = environment;
+            let mut coarse = hpwh(typed.clone(), e);
+            let mut fine = hpwh(typed, e);
+            let initial_stored_j = coarse.stored_energy_j().expect("tank stored energy");
+            let mut p_coarse = ports();
+            coarse.step(e, coarse_dt, &mut p_coarse).unwrap();
+
+            let n = coarse_dt.as_secs() / fine_dt.as_secs();
+            let mut fine_electrical_j = 0.0;
+            let mut fine_reactive_j = 0.0;
+            let mut fine_switchover_j = 0.0;
+            let mut fine_zone_j = 0.0;
+            let mut fine_latent_j = 0.0;
+            let mut fine_wall_j = 0.0;
+            let mut fine_unmet_j = 0.0;
+            let mut fine_compressor_j = 0.0;
+            let mut fine_backup_j = 0.0;
+            let mut fine_delivered_hp_j = 0.0;
+            let mut fine_delivered_er_j = 0.0;
+            let mut fine_fluid_out_j = 0.0;
+            let mut fine_fluid_in_j = 0.0;
+            let mut fine_cap_mult_on_s = 0.0;
+            let mut fine_hp_on_s = 0.0;
+            let mut fine_nominal_j = 0.0;
+            let mut fine_applied_skin_j = 0.0;
+            let mut fine_fluid = hares_types::FluidAccumulator::new(
+                hares_types::LoopId(1),
+                hares_types::FluidType::Water,
+            );
+            for _ in 0..n {
+                let dt_s = fine_dt.as_secs_f64();
+                let applied_skin_w: f64 = fine
+                    .tank
+                    .ua_per_node()
+                    .iter()
+                    .zip(fine.tank.node_temps())
+                    .map(|(&ua, &temp)| ua * (temp - e.zones[0].temperature_c))
+                    .sum();
+                fine_applied_skin_j += applied_skin_w * dt_s;
+
+                let mut p = ports();
+                fine.step(e, fine_dt, &mut p).unwrap();
+                fine_electrical_j += p.electrical.load_power_w * dt_s;
+                fine_reactive_j += p.electrical.reactive_power_var * dt_s;
+                fine_switchover_j += p.electrical.switchover_unserved_w * dt_s;
+                fine_zone_j += p.thermal[0]
+                    .sensible_for_category(ThermalCategory::HvacDehumidification)
+                    * dt_s;
+                fine_latent_j += p.thermal[0].latent_gain_w * dt_s;
+
+                let compressor_w = fine.telemetry().get(tk::COMPRESSOR_POWER_W).unwrap();
+                let backup_w = fine.telemetry().get(tk::BACKUP_ELEMENT_POWER_W).unwrap();
+                let extraction_w = fine.telemetry().get(tk::ZONE_HEAT_EXTRACTION_W).unwrap();
+                fine_compressor_j += compressor_w * dt_s;
+                fine_backup_j += backup_w * dt_s;
+                fine_delivered_hp_j += (extraction_w + compressor_w) * dt_s;
+                fine_delivered_er_j += backup_w * fine.backup_efficiency * dt_s;
+                fine_fluid_out_j += p.fluid[0].total_flow_kg_s
+                    * p.fluid[0].mean_supply_temp_c
+                    * hares_physics::constants::CP_LIQUID_WATER_J_KG_K
+                    * dt_s;
+                fine_fluid_in_j += p.fluid[0].total_flow_kg_s
+                    * p.fluid[0].mean_return_temp_c
+                    * hares_physics::constants::CP_LIQUID_WATER_J_KG_K
+                    * dt_s;
+                fine_wall_j += fine.telemetry().get(tk::WALL_SENSIBLE_GAIN_W).unwrap() * dt_s;
+                fine_unmet_j += fine.telemetry().get(tk::UNMET_LOAD_W).unwrap() * dt_s;
+                fine_nominal_j += fine.nominal_electric_draw_w().unwrap_or(0.0) * dt_s;
+                if compressor_w > 0.0 {
+                    fine_cap_mult_on_s += fine.telemetry().get(tk::CAP_MULT).unwrap() * dt_s;
+                    fine_hp_on_s += dt_s;
+                }
+                fine_fluid
+                    .add(
+                        p.fluid[0].total_flow_kg_s,
+                        p.fluid[0].mean_supply_temp_c,
+                        p.fluid[0].mean_return_temp_c,
+                        None,
+                        hares_types::HeatTransferDirection::Source,
+                    )
+                    .unwrap();
+            }
+
+            assert_same_state(&coarse, &fine, label);
+            assert_eq!(
+                coarse.stored_energy_j().map(f64::to_bits),
+                fine.stored_energy_j().map(f64::to_bits),
+                "{label}: stored energy must match exactly"
+            );
+
+            let dt_s = coarse_dt.as_secs_f64();
+            let coarse_electrical_j = p_coarse.electrical.load_power_w * dt_s;
+            let coarse_reactive_j = p_coarse.electrical.reactive_power_var * dt_s;
+            let coarse_switchover_j = p_coarse.electrical.switchover_unserved_w * dt_s;
+            let coarse_zone_j = p_coarse.thermal[0]
+                .sensible_for_category(ThermalCategory::HvacDehumidification)
+                * dt_s;
+            let coarse_compressor_j =
+                coarse.telemetry().get(tk::COMPRESSOR_POWER_W).unwrap() * dt_s;
+            let coarse_backup_j =
+                coarse.telemetry().get(tk::BACKUP_ELEMENT_POWER_W).unwrap() * dt_s;
+            let coarse_delivered_hp_j =
+                (coarse.telemetry().get(tk::ZONE_HEAT_EXTRACTION_W).unwrap()
+                    + coarse.telemetry().get(tk::COMPRESSOR_POWER_W).unwrap())
+                    * dt_s;
+            let coarse_skin_j = coarse.telemetry().get(tk::SKIN_LOSS_W).unwrap() * dt_s;
+            let coarse_wall_j = coarse.telemetry().get(tk::WALL_SENSIBLE_GAIN_W).unwrap() * dt_s;
+            let coarse_delivered_er_j = coarse_backup_j * coarse.backup_efficiency;
+            let coarse_fluid_out_j = p_coarse.fluid[0].total_flow_kg_s
+                * p_coarse.fluid[0].mean_supply_temp_c
+                * hares_physics::constants::CP_LIQUID_WATER_J_KG_K
+                * dt_s;
+            let coarse_fluid_in_j = p_coarse.fluid[0].total_flow_kg_s
+                * p_coarse.fluid[0].mean_return_temp_c
+                * hares_physics::constants::CP_LIQUID_WATER_J_KG_K
+                * dt_s;
+            assert!(
+                (coarse_electrical_j - fine_electrical_j).abs() <= 1e-6,
+                "{label}: electrical energy disagrees: {coarse_electrical_j} vs {fine_electrical_j}"
+            );
+            assert!(
+                (coarse_reactive_j - fine_reactive_j).abs() <= 1e-6,
+                "{label}: reactive energy disagrees: {coarse_reactive_j} vs {fine_reactive_j}"
+            );
+            assert!(
+                (coarse_switchover_j - fine_switchover_j).abs() <= 1e-6,
+                "{label}: switchover-unserved energy disagrees: {coarse_switchover_j} vs {fine_switchover_j}"
+            );
+            assert!(
+                (coarse_zone_j - fine_zone_j).abs() <= 1e-6,
+                "{label}: zone sensible energy disagrees: {coarse_zone_j} vs {fine_zone_j}"
+            );
+            for (channel, coarse_j, fine_j) in [
+                (
+                    "latent",
+                    p_coarse.thermal[0].latent_gain_w * dt_s,
+                    fine_latent_j,
+                ),
+                ("wall", coarse_wall_j, fine_wall_j),
+                (
+                    "unmet-load",
+                    coarse.telemetry().get(tk::UNMET_LOAD_W).unwrap() * dt_s,
+                    fine_unmet_j,
+                ),
+                ("compressor", coarse_compressor_j, fine_compressor_j),
+                ("backup", coarse_backup_j, fine_backup_j),
+                (
+                    "nominal ZIP weight",
+                    coarse.nominal_electric_draw_w().unwrap_or(0.0) * dt_s,
+                    fine_nominal_j,
+                ),
+            ] {
+                assert!(
+                    (coarse_j - fine_j).abs() <= 1e-6,
+                    "{label}: {channel} energy disagrees: {coarse_j} vs {fine_j}"
+                );
+            }
+            assert!(
+                (coarse_skin_j - fine_applied_skin_j).abs() <= 1e-6,
+                "{label}: jacket energy must match the independent pre-substep UA integral: \
+                 {coarse_skin_j} vs {fine_applied_skin_j}"
+            );
+            // Close the tank's first law independently at the equipment
+            // boundary. The volume-weighted tank mixing and temperature-
+            // dependent density convention leave a small, bounded residual;
+            // the coarse and fine residuals themselves must agree exactly.
+            let first_law_residual = |final_stored_j: f64,
+                                      delivered_hp_j: f64,
+                                      delivered_er_j: f64,
+                                      skin_j: f64,
+                                      fluid_out_j: f64,
+                                      fluid_in_j: f64| {
+                final_stored_j - initial_stored_j - delivered_hp_j - delivered_er_j
+                    + skin_j
+                    + fluid_out_j
+                    - fluid_in_j
+            };
+            let coarse_residual_j = first_law_residual(
+                coarse.stored_energy_j().unwrap(),
+                coarse_delivered_hp_j,
+                coarse_delivered_er_j,
+                coarse_skin_j,
+                coarse_fluid_out_j,
+                coarse_fluid_in_j,
+            );
+            let fine_residual_j = first_law_residual(
+                fine.stored_energy_j().unwrap(),
+                fine_delivered_hp_j,
+                fine_delivered_er_j,
+                fine_applied_skin_j,
+                fine_fluid_out_j,
+                fine_fluid_in_j,
+            );
+            assert!(
+                (coarse_residual_j - fine_residual_j).abs() <= 1e-6,
+                "{label}: tank first-law residuals disagree: \
+                 {coarse_residual_j} vs {fine_residual_j}"
+            );
+            assert!(
+                coarse_residual_j.abs() <= 250_000.0,
+                "{label}: fixed-volume density-convention residual is unbounded: \
+                 {coarse_residual_j} J"
+            );
+            let coarse_jacket_j =
+                p_coarse.thermal[0].sensible_for_category(ThermalCategory::JacketLoss) * dt_s;
+            assert!(
+                (coarse_jacket_j - coarse_wall_j - coarse_skin_j).abs() <= 1e-6,
+                "{label}: jacket port must contain wall and applied skin energy: \
+                 {coarse_jacket_j} vs {} + {coarse_skin_j}",
+                coarse_wall_j
+            );
+            if fine_compressor_j > 0.0 {
+                let expected_cop = (fine_delivered_hp_j / fine_compressor_j).clamp(0.0, 8.0);
+                assert!(
+                    (coarse.telemetry().get(tk::COP).unwrap() - expected_cop).abs() <= 1e-9,
+                    "{label}: effective COP must be delivered heat over compressor electricity"
+                );
+                assert!(
+                    (coarse_delivered_hp_j - fine_delivered_hp_j).abs() <= 1e-6,
+                    "{label}: delivered heat-pump energy disagrees"
+                );
+            }
+            if fine_hp_on_s > 0.0 {
+                let expected_cap_mult = fine_cap_mult_on_s / fine_hp_on_s;
+                assert!(
+                    (coarse.telemetry().get(tk::CAP_MULT).unwrap() - expected_cap_mult).abs()
+                        <= 1e-9,
+                    "{label}: capacity multiplier must average over compressor-on time"
+                );
+            }
+            assert!(
+                (p_coarse.fluid[0].total_flow_kg_s * dt_s
+                    - fine_fluid.total_flow_kg_s * fine_dt.as_secs_f64())
+                .abs()
+                    <= 1e-9,
+                "{label}: fluid mass disagrees"
+            );
+            assert!(
+                (coarse.draw_tracker.current_hour_volume_l
+                    - fine.draw_tracker.current_hour_volume_l)
+                    .abs()
+                    <= 1e-9,
+                "{label}: draw-volume tracking must sum the same substep volumes"
+            );
+            if p_coarse.fluid[0].total_flow_kg_s > 0.0 {
+                assert!(
+                    (p_coarse.fluid[0].mean_supply_temp_c - fine_fluid.mean_supply_temp_c).abs()
+                        < 1e-9,
+                    "{label}: fluid supply temperature must match FluidAccumulator: \
+                     {} vs {}",
+                    p_coarse.fluid[0].mean_supply_temp_c,
+                    fine_fluid.mean_supply_temp_c
+                );
+            }
+
+            p_coarse
+        }
+
+        #[test]
+        fn partition_substeps_conserves_nanoseconds_exactly() {
+            for dt in [
+                Duration::ZERO,
+                Duration::from_secs(60),
+                Duration::from_secs(300),
+                Duration::from_secs(300) + Duration::from_nanos(1),
+                Duration::from_secs(900),
+                Duration::from_secs(900) + Duration::from_nanos(1),
+                Duration::from_secs(3600),
+                Duration::from_secs(86400),
+            ] {
+                let (n, base_ns, rem_ns) =
+                    partition_substeps(dt, "HPWH").expect("partition must succeed");
+                if dt.is_zero() {
+                    assert_eq!((n, base_ns, rem_ns), (0, 0, 0));
+                    continue;
+                }
+                let total: u128 = (0..n)
+                    .map(|k| base_ns + u128::from((k as u128) < rem_ns))
+                    .sum();
+                assert_eq!(total, dt.as_nanos(), "substeps must sum to {dt:?} exactly");
+                assert!(rem_ns < n as u128, "remainder must be below the count");
+                for k in 0..n {
+                    let sub_ns = base_ns + u128::from((k as u128) < rem_ns);
+                    assert!(sub_ns > 0, "substep {k} of {dt:?} must be positive");
+                    assert!(
+                        sub_ns <= MAX_HPWH_SUBSTEP_NS,
+                        "substep {k} of {dt:?} exceeds the ceiling: {sub_ns}"
+                    );
+                }
+            }
+            assert_eq!(
+                partition_substeps(Duration::from_secs(900), "HPWH").unwrap(),
+                (3, 300_000_000_000, 0)
+            );
+            assert_eq!(
+                partition_substeps(Duration::from_secs(3600), "HPWH").unwrap(),
+                (12, 300_000_000_000, 0)
+            );
+            assert_eq!(
+                partition_substeps(Duration::from_secs(300) + Duration::from_nanos(1), "HPWH")
+                    .unwrap(),
+                (2, 150_000_000_000, 1)
+            );
+        }
+
+        #[test]
+        fn coarse_step_matches_fine_steps_under_constant_inputs() {
+            assert_coarse_matches_fine(
+                base_typed_config(),
+                &env(21.0),
+                Duration::from_secs(3600),
+                Duration::from_secs(300),
+                "3600 vs 12x300",
+            );
+            assert_coarse_matches_fine(
+                base_typed_config(),
+                &env(21.0),
+                Duration::from_secs(900),
+                Duration::from_secs(300),
+                "900 vs 3x300",
+            );
+            let mut min_on = base_typed_config();
+            min_on.min_on_time_s = Some(600.0);
+            min_on.initial_tank_temp_c = Some(40.0);
+            assert_coarse_matches_fine(
+                min_on,
+                &env(21.0),
+                Duration::from_secs(1000),
+                Duration::from_secs(250),
+                "1000 vs 4x250 with min-on-time",
+            );
+        }
+
+        /// The hoisted bus/ZIP/SHR/wall invariants are applied on every
+        /// substep: a partial-availability, voltage-sagged step with a wall
+        /// share must still match the equivalent fine steps exactly, and the
+        /// half-energized bus must book nonzero switchover-unserved energy.
+        #[test]
+        fn coarse_step_matches_fine_steps_under_partial_availability_and_voltage_sag() {
+            let mut e = env(24.0);
+            e.grid.main_energized_fraction = 0.5;
+            e.grid.voltage_pu = 0.9;
+            let mut typed = base_typed_config();
+            typed.initial_tank_temp_c = Some(40.0);
+            typed.wall_heat_fraction = Some(0.5);
+            typed.lost_heat_fraction = Some(0.2);
+            let ports = assert_coarse_matches_fine(
+                typed,
+                &e,
+                Duration::from_secs(3600),
+                Duration::from_secs(300),
+                "partial availability and voltage sag",
+            );
+            assert!(
+                ports.electrical.switchover_unserved_w > 0.0,
+                "a half-energized bus must book nonzero switchover-unserved energy; \
+                 the scenario would otherwise be inert"
+            );
+            assert!(
+                ports.thermal[0].latent_gain_w.abs() > 0.0,
+                "the nonzero SHR fixture must book latent heat"
+            );
+        }
+
+        #[test]
+        fn coarse_step_matches_fine_steps_for_a_large_hourly_draw() {
+            let mut typed = base_typed_config();
+            typed.initial_tank_temp_c = Some(60.0);
+            typed.setpoint_c = Some(52.0);
+            typed.fixture_delivery_temp_c = Some(80.0);
+            typed.draw_flow_rate_kg_s = Some(250.0 / 3600.0);
+            assert_coarse_matches_fine(
+                typed,
+                &env(21.0),
+                Duration::from_secs(3600),
+                Duration::from_secs(300),
+                "large draw 3600 vs 12x300",
+            );
+        }
+
+        #[test]
+        fn coarse_step_engages_the_compressor_mid_hour_without_phantom_backup() {
+            let mut e = env(21.0);
+            e.weather.mains_temp_c = 12.0;
+            let mut typed = base_typed_config();
+            typed.initial_tank_temp_c = Some(53.0);
+            typed.draw_flow_rate_kg_s = Some(40.0 / 3600.0);
+            let mut eq = hpwh(typed, &e);
+            let mut p = ports();
+            eq.step(&e, Duration::from_secs(3600), &mut p).unwrap();
+
+            let compressor_w = eq.telemetry().get(tk::COMPRESSOR_POWER_W).unwrap_or(-1.0);
+            let backup_w = eq
+                .telemetry()
+                .get(tk::BACKUP_ELEMENT_POWER_W)
+                .unwrap_or(-1.0);
+            assert!(
+                compressor_w > 0.0,
+                "the compressor must engage mid-hour once the draw cools the tank; got {compressor_w}"
+            );
+            assert_eq!(backup_w, 0.0, "no phantom backup may fire; got {backup_w}");
+            assert_eq!(eq.telemetry().get(tk::OPERATING_MODE), Some(1.0));
+        }
+
+        #[test]
+        fn coarse_step_releases_backup_early_in_both_control_modes() {
+            for mode in [None, Some("Simultaneous")] {
+                let mut typed = base_typed_config();
+                typed.initial_tank_temp_c = Some(35.0);
+                typed.max_tank_temp_c = Some(60.0);
+                typed.element_hp_control_mode = mode.map(str::to_string);
+                let e = env(21.0);
+                let mut eq = hpwh(typed, &e);
+                let mut p = ports();
+                eq.step(&e, Duration::from_secs(3600), &mut p).unwrap();
+
+                let backup_w = eq
+                    .telemetry()
+                    .get(tk::BACKUP_ELEMENT_POWER_W)
+                    .unwrap_or(-1.0);
+                let backup_j = backup_w * 3600.0;
+                let max_node = eq
+                    .tank
+                    .node_temps()
+                    .iter()
+                    .copied()
+                    .fold(f64::MIN, f64::max);
+                assert!(backup_w > 0.0, "backup must engage for {mode:?}");
+                assert!(
+                    backup_w < 4500.0,
+                    "backup must release before the hour ends for {mode:?}; got {backup_w}"
+                );
+                assert!(
+                    !eq.backup_on,
+                    "the final substep must be backup-off for {mode:?}"
+                );
+                assert_eq!(
+                    eq.telemetry().get(tk::OPERATING_MODE),
+                    Some(if mode.is_some() { 3.0 } else { 2.0 }),
+                    "aggregated earlier activity must survive the final-off flag for {mode:?}"
+                );
+                assert!(
+                    backup_j < 16.2e6,
+                    "backup energy must stay below a full-hour latch for {mode:?}; got {backup_j} J"
+                );
+                assert!(
+                    max_node <= 52.0 + 2.5,
+                    "backup overshoot must stay bounded for {mode:?}; got {max_node}"
+                );
+                assert!(
+                    max_node < 60.0,
+                    "the 60 C high limit must not trip for {mode:?}; got {max_node}"
+                );
+            }
+        }
+
+        #[test]
+        fn coarse_step_slices_a_large_hourly_draw_with_declining_outlet() {
+            let mut e = env(21.0);
+            e.weather.mains_temp_c = 12.0;
+            let mut typed = base_typed_config();
+            typed.initial_tank_temp_c = Some(55.0);
+            typed.setpoint_c = Some(52.0);
+            typed.fixture_delivery_temp_c = Some(60.0);
+            typed.draw_flow_rate_kg_s = Some(250.0 / 3600.0);
+            let mut eq = hpwh(typed, &e);
+            let mut p = ports();
+            eq.step(&e, Duration::from_secs(3600), &mut p).unwrap();
+
+            // Non-truncation is proven bit-for-bit by
+            // `coarse_step_matches_fine_steps_for_a_large_hourly_draw`, whose
+            // fine reference draws 1/12 of the volume per step. This test
+            // observes the resulting physics: the tank cools and the deficit
+            // surfaces as unmet load.
+            let final_top = eq.tank.node_temps()[0];
+            assert!(
+                final_top < 55.0,
+                "the large draw must cool the tank; top node {final_top}"
+            );
+            assert!(
+                p.fluid[0].mean_supply_temp_c < 55.0,
+                "the delivered outlet temperature must decline below its initial 55 C: {}",
+                p.fluid[0].mean_supply_temp_c
+            );
+            let unmet = eq.telemetry().get(tk::UNMET_LOAD_W).unwrap_or(-1.0);
+            assert!(
+                unmet > 0.0,
+                "a draw the heat supply cannot meet must report unmet load; got {unmet}"
+            );
+        }
+
+        #[test]
+        fn coarse_step_operating_mode_and_checkpoint_round_trip() {
+            let e = env(21.0);
+            let mut typed = base_typed_config();
+            typed.initial_tank_temp_c = Some(49.0);
+            let cfg = equipment_config(typed);
+            let mut eq = HeatPumpWH::new(cfg.clone());
+            eq.init(&cfg, &e).unwrap();
+            let mut p = ports();
+            eq.step(&e, Duration::from_secs(3600), &mut p).unwrap();
+
+            // The compressor runs early and releases before the final substep;
+            // the aggregated draw still names the mode the step delivered.
+            assert!(!eq.compressor_on, "the fixture must end compressor-off");
+            assert!(eq.telemetry().get(tk::COMPRESSOR_POWER_W).unwrap() > 0.0);
+            assert_eq!(eq.telemetry().get(tk::OPERATING_MODE), Some(1.0));
+            assert_eq!(
+                eq.core_output().state.operating_mode,
+                Some(OperatingMode::HeatPumpWH)
+            );
+
+            let checkpoint = eq.save_state().unwrap();
+            let mut restored = HeatPumpWH::new(cfg.clone());
+            restored.init(&cfg, &e).unwrap();
+            restored.load_state(&checkpoint).unwrap();
+            assert_eq!(
+                restored.save_state().unwrap(),
+                checkpoint,
+                "a coarse-step checkpoint must re-save byte-identically"
+            );
+            assert_eq!(
+                restored.core_output().state.operating_mode,
+                eq.core_output().state.operating_mode,
+                "the restored mode must match the stepped mode"
+            );
+            hares_types::validate_core_contract(eq.descriptor(), eq.core_output(), &mut Vec::new())
+                .expect("a coarse-step core output must satisfy the declared capabilities");
+            hares_types::validate_core_contract(
+                restored.descriptor(),
+                restored.core_output(),
+                &mut Vec::new(),
+            )
+            .expect("a restored coarse-step core output must satisfy the declared capabilities");
+
+            let mut p1 = ports();
+            let mut p2 = ports();
+            eq.step(&e, Duration::from_secs(3600), &mut p1).unwrap();
+            restored
+                .step(&e, Duration::from_secs(3600), &mut p2)
+                .unwrap();
+            assert_same_state(&eq, &restored, "restored coarse step");
+            assert_eq!(
+                p1.electrical.load_power_w.to_bits(),
+                p2.electrical.load_power_w.to_bits(),
+                "the next step's electrical power must be bit-identical"
+            );
+            assert_eq!(
+                p1.electrical.reactive_power_var.to_bits(),
+                p2.electrical.reactive_power_var.to_bits(),
+                "the next step's reactive power must be bit-identical"
+            );
+            assert_eq!(
+                p1.thermal[0].sensible_gain_w.to_bits(),
+                p2.thermal[0].sensible_gain_w.to_bits(),
+                "the next step's zone heat must be bit-identical"
+            );
+            for (key, value) in eq.telemetry().iter() {
+                assert_eq!(
+                    Some(value.to_bits()),
+                    restored.telemetry().get(key).map(f64::to_bits),
+                    "the next step's {key} telemetry must be bit-identical"
+                );
+            }
+
+            let mut idle = hpwh(base_typed_config(), &e);
+            idle.apply_control(&ControlSignal::DutyCycle {
+                on_fraction: 0.0,
+                period_s: None,
+                component: None,
+            })
+            .unwrap();
+            let mut p = ports();
+            idle.step(&e, Duration::from_secs(3600), &mut p).unwrap();
+            assert_eq!(
+                idle.core_output().state.operating_mode,
+                Some(OperatingMode::On)
+            );
+            let checkpoint = idle.save_state().unwrap();
+            let cfg = equipment_config(base_typed_config());
+            let mut restored_idle = HeatPumpWH::new(cfg.clone());
+            restored_idle.init(&cfg, &e).unwrap();
+            restored_idle.load_state(&checkpoint).unwrap();
+            assert_eq!(restored_idle.save_state().unwrap(), checkpoint);
+            assert_eq!(
+                restored_idle.core_output().state.operating_mode,
+                Some(OperatingMode::On),
+                "zero duty with a parasitic draw must restore the same resolved idle mode"
+            );
+        }
+
+        #[test]
+        fn coarse_steps_are_allocation_free() {
+            for tank_nodes in [1u8, 2, 6, 12] {
+                for dt_s in (1..=12u64).map(|substeps| substeps * 300) {
+                    let mut typed = base_typed_config();
+                    typed.tank_nodes = Some(tank_nodes);
+                    typed.initial_tank_temp_c = Some(40.0);
+                    let e = env(21.0);
+                    let mut eq = hpwh(typed, &e);
+                    let mut p = ports();
+                    eq.step(&e, Duration::from_secs(dt_s), &mut p).unwrap();
+                    let before = hares_types::alloc_count::thread_allocations()
+                        .expect("the unit-test allocator is installed");
+                    eq.step(&e, Duration::from_secs(dt_s), &mut p).unwrap();
+                    let after = hares_types::alloc_count::thread_allocations()
+                        .expect("the unit-test allocator is installed");
+                    assert_eq!(
+                        after,
+                        before,
+                        "{tank_nodes} nodes at {dt_s} s allocated {} times",
+                        after.saturating_sub(before)
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn coarse_step_advances_each_schedule_source_once_and_resumes() {
+            let mut e = env(21.0);
+            let mut typed = base_typed_config();
+            typed.initial_tank_temp_c = Some(40.0);
+
+            // Init requires a finite weather mains temperature; make it
+            // non-finite afterwards so the step reads the mains schedule
+            // source, exercising all three cursors.
+            let mut eq = hpwh(typed.clone(), &e);
+            eq.draw_flow_rate_source = Some(shared_source(&[0.05; 64]));
+            eq.mains_temp_c_source = Some(shared_source(&[12.0; 64]));
+            eq.appliance_draw_source = Some(shared_source(&[0.01; 64]));
+            let mut fine = hpwh(typed.clone(), &e);
+            fine.draw_flow_rate_source = Some(shared_source(&[0.05; 64]));
+            fine.mains_temp_c_source = Some(shared_source(&[12.0; 64]));
+            fine.appliance_draw_source = Some(shared_source(&[0.01; 64]));
+            let mut restored = hpwh(typed, &e);
+            restored.draw_flow_rate_source = Some(shared_source(&[0.05; 64]));
+            restored.mains_temp_c_source = Some(shared_source(&[12.0; 64]));
+            restored.appliance_draw_source = Some(shared_source(&[0.01; 64]));
+            e.weather.mains_temp_c = f64::NAN;
+
+            let mut p = ports();
+            eq.step(&e, Duration::from_secs(3600), &mut p).unwrap();
+            assert_eq!(
+                cursor_of(&eq.draw_flow_rate_source),
+                1,
+                "the fixture-draw source must advance once per outer step"
+            );
+            assert_eq!(
+                cursor_of(&eq.mains_temp_c_source),
+                1,
+                "the mains-temperature source must advance once per outer step"
+            );
+            assert_eq!(
+                cursor_of(&eq.appliance_draw_source),
+                1,
+                "the appliance-draw source must advance once per outer step"
+            );
+
+            // The same interval as twelve fine steps advances each cursor once
+            // per step: the coarse path must not advance it per substep.
+            let mut pf = ports();
+            for _ in 0..12 {
+                fine.step(&e, Duration::from_secs(300), &mut pf).unwrap();
+            }
+            assert_eq!(cursor_of(&fine.draw_flow_rate_source), 12);
+            assert_eq!(cursor_of(&fine.mains_temp_c_source), 12);
+            assert_eq!(cursor_of(&fine.appliance_draw_source), 12);
+
+            // A checkpoint resumes the cursor where the saved run left it.
+            let checkpoint = eq.save_state().unwrap();
+            restored.load_state(&checkpoint).unwrap();
+            assert_eq!(cursor_of(&restored.draw_flow_rate_source), 1);
+            assert_eq!(cursor_of(&restored.mains_temp_c_source), 1);
+            assert_eq!(cursor_of(&restored.appliance_draw_source), 1);
+            let mut pr = ports();
+            restored
+                .step(&e, Duration::from_secs(3600), &mut pr)
+                .unwrap();
+            assert_eq!(
+                cursor_of(&restored.draw_flow_rate_source),
+                2,
+                "the restored cursor must continue from the checkpoint"
+            );
+            assert_eq!(cursor_of(&restored.mains_temp_c_source), 2);
+            assert_eq!(cursor_of(&restored.appliance_draw_source), 2);
+        }
+
+        #[test]
+        fn coarse_step_enforces_min_cycle_times_across_fractional_substeps() {
+            let e = env(21.0);
+            let dt = Duration::from_secs(601);
+
+            let mut off_typed = base_typed_config();
+            off_typed.min_off_time_s = Some(400.0);
+            off_typed.hp_only_mode = Some(true);
+            let mut off = hpwh(off_typed, &e);
+            off.compressor_off_since_s = Some(0.0);
+            let mut p = ports();
+            off.step(&e, dt, &mut p).unwrap();
+            assert!(
+                off.compressor_on,
+                "the third substep must restart the compressor"
+            );
+            assert!(off.telemetry().get(tk::COMPRESSOR_POWER_W).unwrap() > 0.0);
+            assert!(
+                (off.compressor_on_since_s.unwrap() - 200.333_333_333).abs() < 1e-6,
+                "only the third 200.333... s substep may run: {:?}",
+                off.compressor_on_since_s
+            );
+
+            let mut on_typed = base_typed_config();
+            on_typed.initial_tank_temp_c = Some(60.0);
+            on_typed.min_on_time_s = Some(500.0);
+            on_typed.hp_only_mode = Some(true);
+            let mut on = hpwh(on_typed, &e);
+            on.compressor_on = true;
+            on.compressor_on_since_s = Some(100.0);
+            let mut p = ports();
+            on.step(&e, dt, &mut p).unwrap();
+            assert!(
+                !on.compressor_on,
+                "the third substep must release the compressor"
+            );
+            assert!(on.telemetry().get(tk::COMPRESSOR_POWER_W).unwrap() > 0.0);
+            assert!(
+                (on.compressor_off_since_s.unwrap() - 200.333_333_333).abs() < 1e-6,
+                "only the third 200.333... s substep may be off: {:?}",
+                on.compressor_off_since_s
+            );
+        }
+
+        #[test]
+        fn coarse_step_clamps_cop_telemetry_without_clamping_zone_extraction() {
+            let e = env(24.0);
+            let mut typed = base_typed_config();
+            typed.cop = Some(100.0);
+            typed.cop_biquadratic_coeffs = Some([1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+            typed.setpoint_c = Some(85.0);
+            typed.backup_element_power_w = Some(0.0);
+            let mut eq = hpwh(typed, &e);
+            let mut p = ports();
+            eq.step(&e, Duration::from_secs(3600), &mut p).unwrap();
+
+            let compressor_w = eq.telemetry().get(tk::COMPRESSOR_POWER_W).unwrap();
+            let extraction_w = eq.telemetry().get(tk::ZONE_HEAT_EXTRACTION_W).unwrap();
+            assert!(
+                compressor_w > 0.0,
+                "the high-COP fixture must heat all hour"
+            );
+            assert!(
+                eq.compressor_on,
+                "the high-COP fixture must still be heating"
+            );
+            assert_eq!(eq.telemetry().get(tk::COP), Some(8.0));
+            assert!(
+                (extraction_w - compressor_w * 99.0).abs() <= 1e-6,
+                "raw COP 100 must conserve unclamped zone extraction: \
+                 {extraction_w} vs {}",
+                compressor_w * 99.0
+            );
+            assert!(
+                extraction_w > compressor_w * 7.0,
+                "the conservation channel must exceed what clamped COP 8 could explain"
+            );
+        }
+
+        #[test]
+        fn coarse_step_advances_the_dr_countdown_once_per_outer_step() {
+            let e = env(21.0);
+            let mut typed = base_typed_config();
+            typed.initial_tank_temp_c = Some(40.0);
+            let mut eq = hpwh(typed, &e);
+            eq.apply_control(&ControlSignal::DemandResponse {
+                level: DRLevel::GridEmergency,
+                duration_s: Some(240.0),
+            })
+            .unwrap();
+            let mut p = ports();
+            eq.step(&e, Duration::from_secs(3600), &mut p).unwrap();
+            let draw_w = p.electrical.net_active_w();
+            assert!(
+                draw_w <= 2.0,
+                "a 240 s GridEmergency in a 3600 s step must hold the unit at parasitic \
+                 standby for the whole step, got {draw_w} W"
+            );
+            assert!(
+                eq.dr_duration_remaining_s.is_none(),
+                "the DR countdown must clear after one outer step"
+            );
+        }
+
+        #[test]
+        fn coarse_step_applies_a_load_fraction_once_and_resets_it() {
+            let e = env(21.0);
+            let mut typed = base_typed_config();
+            typed.initial_tank_temp_c = Some(40.0);
+            let full_cfg = equipment_config(typed.clone());
+            let mut full = HeatPumpWH::new(full_cfg.clone());
+            full.init(&full_cfg, &e).unwrap();
+            let mut p_full = ports();
+            full.step(&e, Duration::from_secs(3600), &mut p_full)
+                .unwrap();
+
+            let mut reduced = hpwh(typed, &e);
+            reduced
+                .apply_signal(&ControlSignal::LoadFraction { fraction: 0.5 })
+                .unwrap();
+            let mut p_reduced = ports();
+            reduced
+                .step(&e, Duration::from_secs(3600), &mut p_reduced)
+                .unwrap();
+
+            let full_w = full.telemetry().get(tk::COMPRESSOR_POWER_W).unwrap_or(0.0);
+            let reduced_w = reduced
+                .telemetry()
+                .get(tk::COMPRESSOR_POWER_W)
+                .unwrap_or(0.0);
+            assert!(full_w > 0.0, "the full-load fixture must heat");
+            assert!(
+                reduced_w < full_w,
+                "a 0.5 load fraction must reduce the compressor draw: {reduced_w} vs {full_w}"
+            );
+            assert_eq!(
+                reduced.ctrl_load_fraction, 1.0,
+                "the transient load fraction must reset after one outer step"
+            );
+        }
+
+        #[test]
+        fn coarse_step_honours_thermal_setpoint() {
+            let e = env(21.0);
+            let mut idle_typed = base_typed_config();
+            idle_typed.initial_tank_temp_c = Some(53.0);
+            let mut idle = hpwh(idle_typed.clone(), &e);
+            let mut p = ports();
+            idle.step(&e, Duration::from_secs(3600), &mut p).unwrap();
+            assert_eq!(idle.telemetry().get(tk::COMPRESSOR_POWER_W), Some(0.0));
+
+            let mut raised = hpwh(idle_typed, &e);
+            raised
+                .apply_control(&ControlSignal::ThermalSetpoint {
+                    heating_setpoint_c: Some(60.0),
+                    cooling_setpoint_c: None,
+                    deadband_c: None,
+                })
+                .unwrap();
+            let mut p = ports();
+            raised.step(&e, Duration::from_secs(3600), &mut p).unwrap();
+            assert!(raised.telemetry().get(tk::COMPRESSOR_POWER_W).unwrap() > 0.0);
+        }
+
+        #[test]
+        fn coarse_step_honours_power_limit_and_resets_it() {
+            let e = env(21.0);
+            let mut full = hpwh(base_typed_config(), &e);
+            let mut limited = hpwh(base_typed_config(), &e);
+            limited
+                .apply_control(&ControlSignal::PowerLimit {
+                    max_power_w: 2_850.0,
+                    ramp_rate_w_per_s: None,
+                })
+                .unwrap();
+            let mut p_full = ports();
+            let mut p_limited = ports();
+            full.step(&e, Duration::from_secs(3600), &mut p_full)
+                .unwrap();
+            limited
+                .step(&e, Duration::from_secs(3600), &mut p_limited)
+                .unwrap();
+            assert!(
+                limited.telemetry().get(tk::COMPRESSOR_POWER_W).unwrap()
+                    < full.telemetry().get(tk::COMPRESSOR_POWER_W).unwrap()
+            );
+            assert_eq!(limited.ctrl_load_fraction, 1.0);
+        }
+
+        #[test]
+        fn coarse_step_grid_outage_blocks_all_electric_heat() {
+            let e = env(21.0);
+            let mut outage = hpwh(base_typed_config(), &e);
+            let mut outage_env = e.clone();
+            outage_env.grid.voltage_pu = 0.0;
+            let mut p = ports();
+            outage
+                .step(&outage_env, Duration::from_secs(3600), &mut p)
+                .unwrap();
+            assert_eq!(p.electrical.net_active_w(), 0.0);
+            assert_eq!(outage.telemetry().get(tk::COMPRESSOR_POWER_W), Some(0.0));
+            assert_eq!(
+                outage.telemetry().get(tk::BACKUP_ELEMENT_POWER_W),
+                Some(0.0)
+            );
+        }
+
+        #[test]
+        fn coarse_step_rejects_power_setpoint_capability() {
+            let e = env(21.0);
+            let mut rejected = hpwh(base_typed_config(), &e);
+            let err = rejected
+                .apply_control(&ControlSignal::PowerSetpoint {
+                    active_power_w: 1_000.0,
+                    reactive_power_var: None,
+                    min_soc: None,
+                    max_soc: None,
+                })
+                .expect_err("HPWH must reject an unsupported direct power setpoint");
+            assert!(err.to_string().contains("POWER_SETPOINT"), "{err}");
+        }
+
+        #[test]
+        fn single_substep_clamps_a_draw_above_one_tank_volume() {
+            let mut e = env(21.0);
+            e.weather.mains_temp_c = 12.0;
+            let mut typed = base_typed_config();
+            typed.initial_tank_temp_c = Some(55.0);
+            typed.fixture_delivery_temp_c = Some(60.0);
+            // About 250 L requested against the roughly 189 L tank. With heat
+            // disabled, a full-tank-volume draw leaves only mains water.
+            typed.draw_flow_rate_kg_s = Some(250.0 / 300.0);
+            let mut eq = hpwh(typed, &e);
+            eq.apply_control(&ControlSignal::DutyCycle {
+                on_fraction: 0.0,
+                period_s: None,
+                component: None,
+            })
+            .unwrap();
+            let mut p = ports();
+            eq.step(&e, Duration::from_secs(300), &mut p).unwrap();
+            assert!(
+                eq.tank.node_temps().iter().all(|&temp| temp == 12.0),
+                "the single-substep draw must clamp to one tank volume: {:?}",
+                eq.tank.node_temps()
+            );
+        }
+
+        #[test]
+        fn coarse_step_respects_hp_only_mode_override_and_a_zero_capacity_backup() {
+            let e = env(21.0);
+
+            // hp_only_mode suppresses the element even under Simultaneous.
+            let mut typed = base_typed_config();
+            typed.initial_tank_temp_c = Some(35.0);
+            typed.hp_only_mode = Some(true);
+            typed.element_hp_control_mode = Some("Simultaneous".to_string());
+            let mut eq = hpwh(typed, &e);
+            let mut p = ports();
+            eq.step(&e, Duration::from_secs(3600), &mut p).unwrap();
+            assert_eq!(
+                eq.telemetry().get(tk::BACKUP_ELEMENT_POWER_W),
+                Some(0.0),
+                "hp_only_mode must suppress the element across substeps"
+            );
+
+            // Both backup-only override spellings drive the element.
+            for mode in [OperatingMode::BackupElement, OperatingMode::HeatingER] {
+                let mut typed = base_typed_config();
+                typed.initial_tank_temp_c = Some(40.0);
+                let mut eq = hpwh(typed, &e);
+                eq.apply_signal(&ControlSignal::ModeOverride { mode })
+                    .unwrap();
+                let mut p = ports();
+                eq.step(&e, Duration::from_secs(3600), &mut p).unwrap();
+                assert!(
+                    eq.telemetry()
+                        .get(tk::BACKUP_ELEMENT_POWER_W)
+                        .unwrap_or(0.0)
+                        > 0.0,
+                    "{mode:?} must run the element"
+                );
+            }
+
+            // A zero-capacity backup never enters BackupElement mode.
+            let mut typed = base_typed_config();
+            typed.initial_tank_temp_c = Some(20.0);
+            typed.backup_element_power_w = Some(0.0);
+            typed.backup_enable_offset_c = Some(20.0);
+            let mut eq = hpwh(typed, &e);
+            let mut p = ports();
+            eq.step(&e, Duration::from_secs(3600), &mut p).unwrap();
+            assert_eq!(
+                eq.telemetry().get(tk::BACKUP_ELEMENT_POWER_W),
+                Some(0.0),
+                "a backup-less unit must not enter BackupElement mode"
+            );
+        }
     }
 }
 

@@ -1295,3 +1295,91 @@ fn hpwh_compressor_zone_heat_not_reported_as_internal_gain() {
         "HvacDehumidification must carry zone sensible heat when HP is running (got {dehumid_w:.2} W)"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 10. Coarse-timestep sub-stepping through the public trait boundary.
+//
+// An hour-long step is partitioned into 300 s substeps, each re-evaluating
+// control, so an initially-off compressor engages mid-hour and a backup element
+// cannot latch for the full hour. A coarse step reaches the same observable
+// state and energy as the equivalent sequence of fine steps.
+// ---------------------------------------------------------------------------
+
+fn hpwh_coarse_config(initial_tank_temp_c: f64, draw_kg_s: f64) -> EquipmentConfig {
+    let mut typed: HeatPumpWaterHeaterConfig =
+        hpwh_cfg_with(initial_tank_temp_c, 2.0, 13.0, 0.0, 0.0, false, None)
+            .typed()
+            .expect("typed HPWH config");
+    typed.draw_flow_rate_kg_s = Some(draw_kg_s);
+    EquipmentConfig::from_typed(
+        "HPWH".to_string(),
+        "Heat Pump Water Heater".to_string(),
+        typed,
+    )
+    .unwrap()
+}
+
+#[test]
+fn hpwh_coarse_step_engages_the_compressor_mid_hour_without_phantom_backup() {
+    use hares_equipment::water_heater::heat_pump_wh::HeatPumpWH;
+
+    let mut env = make_env(21.0);
+    env.weather.mains_temp_c = 12.0;
+    // Starts above the 50 C cut-in, so the hour opens with the compressor off.
+    let cfg = hpwh_coarse_config(53.0, 40.0 / 3600.0);
+    let mut wh = HeatPumpWH::new(cfg.clone());
+    wh.init(&cfg, &env).unwrap();
+    let mut ports = PortSlots::from_declarations(wh.ports());
+    wh.step(&env, Duration::from_secs(3600), &mut ports)
+        .unwrap();
+
+    let compressor_w = wh.telemetry().get("compressor_power_w").unwrap_or(-1.0);
+    let backup_w = wh.telemetry().get("backup_element_power_w").unwrap_or(-1.0);
+    assert!(
+        compressor_w > 0.0,
+        "the compressor must engage mid-hour once the draw cools the tank; got {compressor_w} W"
+    );
+    assert_eq!(
+        backup_w, 0.0,
+        "no phantom backup may fire; got {backup_w} W"
+    );
+}
+
+#[test]
+fn hpwh_coarse_step_matches_fine_steps_at_the_trait_boundary() {
+    use hares_equipment::water_heater::heat_pump_wh::HeatPumpWH;
+    use hares_types::telemetry_keys;
+
+    let env = make_env(21.0);
+    let cfg = hpwh_coarse_config(40.0, 0.0);
+    let mut coarse = HeatPumpWH::new(cfg.clone());
+    coarse.init(&cfg, &env).unwrap();
+    let mut fine = HeatPumpWH::new(cfg.clone());
+    fine.init(&cfg, &env).unwrap();
+
+    let mut p_coarse = PortSlots::from_declarations(coarse.ports());
+    coarse
+        .step(&env, Duration::from_secs(3600), &mut p_coarse)
+        .unwrap();
+
+    let mut fine_electrical_j = 0.0;
+    for _ in 0..12 {
+        let mut p = PortSlots::from_declarations(fine.ports());
+        fine.step(&env, Duration::from_secs(300), &mut p).unwrap();
+        fine_electrical_j += p.electrical.load_power_w * 300.0;
+    }
+
+    for node in 0..6 {
+        let key = telemetry_keys::tank_node_key(node);
+        assert_eq!(
+            coarse.telemetry().get(&key).map(f64::to_bits),
+            fine.telemetry().get(&key).map(f64::to_bits),
+            "node {node} temperature must match the fine sequence bit for bit"
+        );
+    }
+    let coarse_electrical_j = p_coarse.electrical.load_power_w * 3600.0;
+    assert!(
+        (coarse_electrical_j - fine_electrical_j).abs() <= 1e-6,
+        "coarse electrical energy must match the fine sequence: {coarse_electrical_j} vs {fine_electrical_j}"
+    );
+}
