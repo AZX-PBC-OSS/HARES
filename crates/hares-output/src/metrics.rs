@@ -1422,6 +1422,24 @@ impl MetricsCalculator {
         Ok(())
     }
 
+    /// Builds a validated replacement calculator from a checkpoint
+    /// section, leaving this calculator untouched: the clone takes the
+    /// snapshot's accumulators only after the whole section validates
+    /// against this calculator's plan, so a refused restore discards the
+    /// clone and the live calculator is unchanged. The counterpart of
+    /// [`Self::apply_snapshot`] for a two-phase restore that stages the
+    /// replacement before committing it.
+    ///
+    /// # Errors
+    ///
+    /// [`MetricsError::Snapshot`] when [`Self::validate_snapshot`] refuses
+    /// the section.
+    pub fn restored(&self, snapshot: &MetricsSnapshot) -> Result<Self, MetricsError> {
+        let mut restored = self.clone();
+        restored.apply_snapshot(snapshot)?;
+        Ok(restored)
+    }
+
     /// Read the total electric power slot's value from the row view,
     /// returning `Some` for finite values and `None` for missing (null) or
     /// non-finite (NaN/Inf) values, incrementing
@@ -5419,6 +5437,55 @@ mod tests {
         assert!(
             err.contains("time resolution 900 s") && err.contains("is 1000 s"),
             "the refusal names both resolutions: {err}"
+        );
+    }
+
+    /// `restored` stages a validated replacement: the live calculator is
+    /// untouched on success, and a refused section leaves it exactly as it
+    /// was (the same accumulators, plan and resolution), so a two-phase
+    /// restore can discard the replacement without a rollback.
+    #[test]
+    fn metrics_snapshot_restored_replacement_leaves_the_live_one_untouched() {
+        let schema = schema_from_columns(&[TOTAL_ELECTRIC_POWER_KW]);
+        let config = test_config(None);
+        let mut live = calc_for(&schema, 900, &config);
+        accumulate(
+            &mut live,
+            &build_batch(vec![(TOTAL_ELECTRIC_POWER_KW, vec![5.0, 7.0])]),
+        )
+        .unwrap();
+        let before = live.snapshot();
+        let mut source = calc_for(&schema, 900, &config);
+        accumulate(
+            &mut source,
+            &build_batch(vec![(TOTAL_ELECTRIC_POWER_KW, vec![11.0, 13.0])]),
+        )
+        .unwrap();
+        let snapshot = source.snapshot();
+        assert_ne!(snapshot, before);
+
+        let replacement = live.restored(&snapshot).expect("the section restores");
+        assert_eq!(
+            replacement.snapshot(),
+            snapshot,
+            "the replacement carries the source section's accumulators, not the live ones"
+        );
+        assert_eq!(
+            live.snapshot(),
+            before,
+            "building the replacement leaves the live calculator unchanged"
+        );
+
+        let mut foreign = snapshot.clone();
+        foreign.time_res_secs = 300;
+        let err = live
+            .restored(&foreign)
+            .expect_err("the foreign resolution refuses the replacement");
+        assert!(err.to_string().contains("time resolution"), "{err}");
+        assert_eq!(
+            live.snapshot(),
+            before,
+            "a refused section leaves the live calculator unchanged"
         );
     }
 

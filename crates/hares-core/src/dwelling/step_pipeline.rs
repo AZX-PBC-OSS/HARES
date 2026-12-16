@@ -3468,9 +3468,12 @@ impl StepPipeline {
 /// [`BusTopology::components`] slot order (a component with no energized bus
 /// keeps `(0.0, 0.0)`), so the per-component output columns and the
 /// checkpoint read the same breakdown the aggregate sums.
-fn island_component_imbalance(d: &Dwelling, out: &mut Vec<(f64, f64)>) -> (f64, f64) {
-    let grid = &d.latest_env.grid;
-    let topology = &d.roster.bus_topology;
+fn island_component_imbalance(
+    grid: &hares_types::GridState,
+    topology: &super::bus_topology::BusTopology,
+    solver: &hares_envelope::ElectricalSolver,
+    out: &mut Vec<(f64, f64)>,
+) -> (f64, f64) {
     let components = topology.components();
     out.clear();
     out.resize(components.len(), (0.0, 0.0));
@@ -3487,7 +3490,7 @@ fn island_component_imbalance(d: &Dwelling, out: &mut Vec<(f64, f64)>) -> (f64, 
         let Some(slot) = topology.component_index(component) else {
             continue;
         };
-        out[slot].0 += d.electrical_solver.bus_net_active_w(bus);
+        out[slot].0 += solver.bus_net_active_w(bus);
     }
     let mut unserved_w = 0.0;
     let mut excess_w = 0.0;
@@ -3502,22 +3505,39 @@ fn island_component_imbalance(d: &Dwelling, out: &mut Vec<(f64, f64)>) -> (f64, 
     (unserved_w, excess_w)
 }
 
+/// The island imbalance a restore installs from a staged grid and solver:
+/// the aggregate `(unserved, excess)` pair, with `out` filled in place with
+/// the per-component breakdown. A non-islanded grid contributes zeros and a
+/// zeroed per-component vector, exactly as the step-time refresh leaves it.
+/// Phase 1 of a restore calls this so Phase 2 only moves the result.
+pub(super) fn island_imbalance_snapshot(
+    grid: &hares_types::GridState,
+    topology: &super::bus_topology::BusTopology,
+    solver: &hares_envelope::ElectricalSolver,
+    out: &mut Vec<(f64, f64)>,
+) -> (f64, f64) {
+    if grid.any_bus_islanded() {
+        island_component_imbalance(grid, topology, solver, out)
+    } else {
+        out.clear();
+        out.resize(topology.components().len(), (0.0, 0.0));
+        (0.0, 0.0)
+    }
+}
+
 /// Refreshes the aggregate and per-component island imbalance from the
 /// solver's retained per-bus state. The step calls this after the solve;
 /// a roster change calls it after dropping departed buses so a checkpoint
 /// taken before the next step still describes the current topology.
 pub(super) fn refresh_island_component_imbalance(d: &mut Dwelling) {
     let mut component_imbalance = std::mem::take(&mut d.island_component_imbalance);
-    if d.latest_env.grid.any_bus_islanded() {
-        let (unserved_w, excess_w) = island_component_imbalance(d, &mut component_imbalance);
-        d.island_unserved_w = unserved_w;
-        d.island_excess_w = excess_w;
-    } else {
-        d.island_unserved_w = 0.0;
-        d.island_excess_w = 0.0;
-        let component_count = d.roster.bus_topology.components().len();
-        component_imbalance.clear();
-        component_imbalance.resize(component_count, (0.0, 0.0));
-    }
+    let (unserved_w, excess_w) = island_imbalance_snapshot(
+        &d.latest_env.grid,
+        &d.roster.bus_topology,
+        &d.electrical_solver,
+        &mut component_imbalance,
+    );
+    d.island_unserved_w = unserved_w;
+    d.island_excess_w = excess_w;
     d.island_component_imbalance = component_imbalance;
 }

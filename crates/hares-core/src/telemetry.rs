@@ -128,7 +128,7 @@ pub struct DwellingTelemetry {
 /// the first dot-notation and bare-name fallback resolution in a run each
 /// warn once, and a fresh run (a dwelling rebuilt from its blueprint)
 /// starts with fresh gates instead of inheriting the previous run's.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ObservationWarnOnce {
     /// The dot-notation fallback (`<actor>.<channel>`) warned this run.
     pub(crate) dot: bool,

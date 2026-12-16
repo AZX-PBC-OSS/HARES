@@ -1,24 +1,95 @@
 //! Checkpoint save, and validated restore that leaves the dwelling unchanged
 //! when any part of the checkpoint is rejected.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use chrono_tz::Tz;
-use hares_envelope::FluidSolver;
+use hares_control::{DispatchRequest, PRIORITY_TIER_COUNT};
+use hares_envelope::{ElectricalSolver, FluidSolver, ThermalSolver};
 use hares_input::Destination;
-use hares_output::MetricsCalculator;
-use hares_types::{EnvironmentState, HaresError, ZoneId};
+use hares_output::{MetricsCalculator, StreamingRecorder};
+use hares_types::{
+    BusId, CoreOutput, ElectricalSummary, EnvironmentState, EquipmentId, GridState, HaresError,
+    OperatingMode, PriceSignal, ReplayBlocker, Telemetry, ZoneId,
+};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 
 use super::Dwelling;
 use crate::checkpoint::{
     ActorStateCheckpoint, CHECKPOINT_VERSION, DwellingCheckpoint, EquipmentStateCheckpoint,
-    ReportSection,
+    FleetDwellingRuntimeState, ReportSection,
 };
-use crate::health::WarmupOutcome;
+use crate::health::{RunHealth, WarmupOutcome};
 use crate::rng::{EV_DRIVER_STREAM_COUNT, RNG_STREAM_EV_DRIVER_BASE};
+use crate::telemetry::ObservationWarnOnce;
 use hares_tariff::{BillingPeriodSummary, TariffEvaluator, TariffSnapshot};
+
+use super::warnings::WarningLogSnapshot;
+
+/// The runtime sidecar's values staged for an infallible install: the
+/// collections a [`FleetDwellingRuntimeState`] decodes into are rebuilt in
+/// Phase 1, so Phase 2 only moves and swaps them.
+struct PreparedRuntimeState {
+    grid_voltage_override_pu: Option<f64>,
+    grid_frequency_override_hz: Option<f64>,
+    grid_override: Option<GridState>,
+    price_signal: PriceSignal,
+    price_signal_applied: bool,
+    pending_by_tier: [VecDeque<DispatchRequest>; PRIORITY_TIER_COUNT],
+    prev_zone_temps: HashMap<ZoneId, f64>,
+    prior_zone_temps: HashMap<ZoneId, f64>,
+    prev_price_signal: PriceSignal,
+    prev_equipment_modes: HashMap<EquipmentId, Option<OperatingMode>>,
+    warned_discarded_state: bool,
+    island_unserved_warned: bool,
+    warned_empty_backed_buses: Vec<BusId>,
+    observation_warn_once: ObservationWarnOnce,
+    replay_blockers: Vec<ReplayBlocker>,
+}
+
+/// A dwelling restore prepared but not yet committed: every fallible step
+/// has run against staged copies, so only infallible moves, swaps and
+/// assignments remain in [`Dwelling::commit_prepared_restore`].
+///
+/// The one live mutation Phase 1 makes is loading the checkpoint's
+/// equipment and actor blobs (their opaque state can only be checked by
+/// decoding it), which the prepared restore carries the pre-call backups
+/// for: [`Dwelling::rollback_prepared_restore`] reloads them and the saved
+/// RNG, leaving the dwelling exactly as it was. Every other staged value
+/// (the environment, the thermal and fluid solvers, the restored electrical
+/// solver and island imbalance, the metrics calculator and the recorders,
+/// the tariff and billing state, the roster-filtered telemetry snapshots,
+/// and the runtime sidecar) is built off to the side, so an error in any of
+/// them leaves the live dwelling untouched.
+#[must_use = "a prepared restore must be committed or rolled back"]
+pub struct PreparedDwellingRestore {
+    env: EnvironmentState,
+    thermal_solver: ThermalSolver,
+    fluid_solver: FluidSolver,
+    humidity_ratios: HashMap<ZoneId, f64>,
+    clock_step: u64,
+    rng: ChaCha8Rng,
+    prior_electrical_summary: ElectricalSummary,
+    next_ev_driver_stream: u64,
+    tariff_evaluator: Option<TariffEvaluator>,
+    billing_summaries: Vec<BillingPeriodSummary>,
+    metrics_calculator: Option<MetricsCalculator>,
+    recorders: Vec<StreamingRecorder>,
+    consecutive_step_failures: Vec<u32>,
+    electrical_solver: ElectricalSolver,
+    island_unserved_w: f64,
+    island_excess_w: f64,
+    island_component_imbalance: Vec<(f64, f64)>,
+    health: RunHealth,
+    warnings: WarningLogSnapshot,
+    env_equipment_telemetry: HashMap<String, Telemetry>,
+    env_equipment_core: HashMap<EquipmentId, CoreOutput>,
+    runtime: PreparedRuntimeState,
+    saved_equipment: Vec<Vec<u8>>,
+    saved_actors: Vec<Vec<u8>>,
+    saved_rng: ChaCha8Rng,
+}
 
 type Result<T> = std::result::Result<T, HaresError>;
 
@@ -210,10 +281,10 @@ impl Dwelling {
     /// Restore simulation state from a checkpoint.
     ///
     /// Every part of the checkpoint is validated against this dwelling
-    /// before anything changes. Equipment and actor blobs can only be
-    /// checked by decoding them, so they load first; if one fails, every
-    /// equipment and actor is reloaded with the state it held before the
-    /// call. On any error the dwelling is therefore left as it was.
+    /// before anything changes, and the restore runs as a two-phase
+    /// prepare/commit (see [`Self::prepare_checkpoint_restore`]) so every
+    /// fallible step finishes before dwelling-level state commits; component
+    /// blobs load during Phase 1 under their pre-call backups for rollback.
     ///
     /// The restore replaces all of a run's state, so it also resumes a run
     /// that ended part way through a step (the failure budget): the
@@ -222,6 +293,15 @@ impl Dwelling {
     /// part of that state: a restored dwelling's later `finish()`
     /// finalises the restored run and returns its own result, never a
     /// result recorded before the restore.
+    ///
+    /// This single-dwelling path keeps the restoring run's own runtime
+    /// sidecar inputs (its grid overrides, stored price signal, queued
+    /// controls and interest shift registers), so it restores exactly the
+    /// checkpointed physics and clock without adopting another home's
+    /// external inputs. Its between-steps public views keep the established
+    /// single-dwelling shape: the grid recomposed from the live overrides
+    /// and reconciled with the checkpointed outage, and the price and
+    /// electrical views cleared.
     pub fn load_checkpoint(&mut self, cp: DwellingCheckpoint) -> Result<()> {
         // The stage-rank scratch needs no invalidation here: the restore
         // validates the checkpoint's equipment against this dwelling's
@@ -230,21 +310,144 @@ impl Dwelling {
         // equipment phase clears the buffer before its first push (the
         // field's doc carries the full proof). A restored step therefore
         // cannot read a rank from the pre-restore run.
-        self.validate_building_state(&cp)?;
-        self.validate_electrical_checkpoint(&cp)?;
+        let mut runtime = self.save_runtime_state();
+        // Single-dwelling semantics: the between-steps view is recomputed
+        // through the restoring dwelling's live grid overrides and reconciled
+        // with the checkpointed outage, and the price and electrical views
+        // stay cleared, rather than adopting a foreign snapshot's published
+        // views.
+        runtime.published_grid = self.legacy_boundary_grid(&cp);
+        runtime.published_price_signal = PriceSignal::default();
+        runtime.published_electrical = ElectricalSummary::default();
+        let prepared = self.prepare_checkpoint_restore(&cp, &runtime, None)?;
+        self.commit_prepared_restore(prepared);
+        Ok(())
+    }
+
+    /// The single-dwelling restore's between-steps grid view: the live grid
+    /// overrides composed onto the declared service, reconciled with the
+    /// checkpointed step's resolved outage state.
+    ///
+    /// `voltage_pu` is a run input, not checkpoint state, but the
+    /// between-steps outage view must agree with the checkpointed step:
+    /// `grid_outage()` and the next step's `prior_step_outage` capture both
+    /// read it. Restoring a mid-outage checkpoint after a caller's
+    /// `set_grid_voltage(0.0)` keeps it at 0.0 (the override is the composed
+    /// voltage); restoring a utility-up checkpoint onto a dwelling that
+    /// already applied an outage override clears the stale outage so the next
+    /// step re-enters it cleanly. The declared service voltage is the
+    /// non-outage fallback, never a non-default donor override.
+    fn legacy_boundary_grid(&self, cp: &DwellingCheckpoint) -> GridState {
+        let mut grid = self.override_composed_grid();
+        grid.island_bus_voltage_pu = cp.electrical.grid.island_bus_voltage_pu;
+        grid.main_energized_fraction = cp.electrical.grid.main_energized_fraction;
+        grid.sub_buses = cp.electrical.grid.sub_buses.clone();
+        if cp.electrical.grid.was_utility_outage() {
+            grid.voltage_pu = 0.0;
+        } else if grid.voltage_pu == 0.0 {
+            let service_voltage_pu = self.sim_config.grid.voltage_pu;
+            grid.voltage_pu = if service_voltage_pu == 0.0 {
+                1.0
+            } else {
+                service_voltage_pu
+            };
+        }
+        grid
+    }
+
+    /// Captures this dwelling's snapshot-time runtime sidecar state: the
+    /// fields a counterfactual twin must carry that the checkpoint schema
+    /// deliberately does not (see [`FleetDwellingRuntimeState`]).
+    ///
+    /// The maps are sorted so two captures of identical state serialize
+    /// byte-identically.
+    #[must_use]
+    pub fn save_runtime_state(&self) -> FleetDwellingRuntimeState {
+        let mut prev_zone_temps: Vec<(ZoneId, f64)> =
+            self.prev_zone_temps.iter().map(|(z, t)| (*z, *t)).collect();
+        prev_zone_temps.sort_by_key(|&(zone, _)| zone);
+        let mut prior_zone_temps: Vec<(ZoneId, f64)> = self
+            .prior_zone_temps
+            .iter()
+            .map(|(z, t)| (*z, *t))
+            .collect();
+        prior_zone_temps.sort_by_key(|&(zone, _)| zone);
+        let mut prev_equipment_modes: Vec<(EquipmentId, Option<hares_types::OperatingMode>)> = self
+            .prev_equipment_modes
+            .iter()
+            .map(|(id, m)| (*id, *m))
+            .collect();
+        prev_equipment_modes.sort_by_key(|&(id, _)| id);
+        FleetDwellingRuntimeState {
+            grid_voltage_override_pu: self.grid_voltage_override_pu,
+            grid_frequency_override_hz: self.grid_frequency_override_hz,
+            price_signal: self.price_signal.clone(),
+            price_signal_applied: self.price_signal_applied,
+            published_grid: self.latest_env.grid.clone(),
+            published_price_signal: self.latest_env.price_signal.clone(),
+            published_electrical: self.latest_env.electrical.clone(),
+            pending_dispatch: self.control_dispatcher.pending_requests(),
+            prev_zone_temps,
+            prior_zone_temps,
+            prev_price_signal: self.prev_price_signal.clone(),
+            prev_equipment_modes,
+            warned_discarded_state: self.warned_discarded_state,
+            island_unserved_warned: self.island_unserved_warned,
+            warned_empty_backed_buses: self.warned_empty_backed_buses.clone(),
+            observation_warn_once: self.observation_warn_once.clone(),
+            replay_blockers: self.replay_blockers.clone(),
+        }
+    }
+
+    /// Phase 1 of an atomic restore: validates the checkpoint and the
+    /// runtime sidecar, stages every restored value, and loads the
+    /// checkpoint's equipment and actor blobs into the live dwelling (the
+    /// one live mutation, backed by the pre-call blobs the prepared restore
+    /// carries).
+    ///
+    /// The staged values are the restored environment (computed on a clone
+    /// of the live environment manager, so the manager itself is untouched),
+    /// the thermal and fluid solvers, the restored electrical solver and its
+    /// derived island imbalance, the humidity ratios, the metrics calculator
+    /// and the recorders, the tariff and billing state, the roster-filtered
+    /// equipment snapshots, the rebuilt runtime sidecar, and the run
+    /// bookkeeping. The thermal solver is restored exactly once; the
+    /// environment's zone temperatures are read from that one restore. The
+    /// between-steps public views (the grid, price and electrical summary)
+    /// are the sidecar's published ones.
+    ///
+    /// `seed` re-derives every random stream from the given master seed
+    /// after the checkpoint's component state loads: `Some(s)` makes the
+    /// restored run deterministic from `s` (a fresh episode), `None`
+    /// continues the checkpointed streams. A reseed that fails is rolled
+    /// back immediately, so an error leaves the dwelling as it was.
+    ///
+    /// # Errors
+    ///
+    /// Any validation, decode, stage, component-load or reseed failure;
+    /// the dwelling is unchanged in every case.
+    pub fn prepare_checkpoint_restore(
+        &mut self,
+        cp: &DwellingCheckpoint,
+        runtime: &FleetDwellingRuntimeState,
+        seed: Option<u64>,
+    ) -> Result<PreparedDwellingRestore> {
+        runtime.validate()?;
+        self.validate_building_state(cp)?;
+        self.validate_electrical_checkpoint(cp)?;
         // The run-surface sections validate against this dwelling before
         // anything changes: a report the dwelling cannot resume, a
         // section without its live counterpart (or the reverse), a metrics
         // plan that resolves differently, or a summary in a foreign zone
         // is a typed error leaving the dwelling as it was. The tariff
         // snapshot decodes here too; the evaluator rebuild below reuses it.
-        let (tariff_snapshot, evaluator_tz) = self.validate_run_sections(&cp)?;
-        let equipment_states = self.matched_equipment_states(&cp)?;
+        let (tariff_snapshot, evaluator_tz) = self.validate_run_sections(cp)?;
+        let equipment_states = self.matched_equipment_states(cp)?;
         let equipment_blobs: Vec<&[u8]> = equipment_states
             .iter()
             .map(|state| state.blob.as_slice())
             .collect();
-        let actor_blobs = self.matched_actor_blobs(&cp)?;
+        let actor_blobs = self.matched_actor_blobs(cp)?;
         // The tariff evaluator rebuilds from its decoded snapshot before
         // anything mutates, so a snapshot that fails to restore leaves the
         // dwelling as it was.
@@ -274,97 +477,77 @@ impl Dwelling {
         };
         let use_initial_environment_zones =
             cp.timestep_index == 0 && matches!(cp.health.warmup, WarmupOutcome::Disabled);
-        let restore_env = self.environment_with_checkpoint_zones(
-            &cp,
+        // The restored thermal solver is built once; the environment's zone
+        // temperatures come from it, and it commits as-is.
+        let thermal_solver = self.restored_thermal_solver(cp)?;
+        let mut env = self.staged_environment(
+            cp,
+            &thermal_solver.zone_temperatures_c(),
             restore_step,
             use_initial_environment_zones,
         )?;
-        self.load_component_states(&equipment_blobs, &actor_blobs, |dwelling| {
-            dwelling.check_ev_driver_cursor(cp.next_ev_driver_stream)
-        })?;
-        self.consecutive_step_failures = equipment_states
+        // The between-steps public views are the source's published grid,
+        // price and electrical summary, not the override-composed grid and
+        // cleared price and summary the environment update stamps: the
+        // overrides and stored price govern the next step, and a caller
+        // reading the environment before that step must see exactly what the
+        // source published at the snapshot boundary. The single-dwelling
+        // `load_checkpoint` path stages its own reconciled view here instead.
+        env.grid = runtime.published_grid.clone();
+        env.price_signal = runtime.published_price_signal.clone();
+        env.electrical = runtime.published_electrical.clone();
+        // The fluid solver restores on a clone: `restore_from_payload` is
+        // fallible, and it validates the payload again rather than trusting
+        // the building-state check, so the staged clone is known good.
+        let mut fluid_solver = self.fluid_solver.clone();
+        fluid_solver
+            .restore_from_payload(&cp.fluid_states)
+            .map_err(|err| HaresError::Envelope(format!("restore fluid state failed: {err}")))?;
+        // The metrics calculator and the recorders stage validated
+        // replacements, so a refused section leaves the live instances
+        // untouched. `validate_run_sections` pins the calculator's presence
+        // to the section's, so the lookup on the `Some` arm cannot miss.
+        let metrics_calculator = match cp.metrics.as_ref() {
+            Some(snapshot) => Some(
+                self.metrics_calculator
+                    .as_ref()
+                    .expect(
+                        "validate_run_sections pins the metrics calculator to the section's \
+                         presence",
+                    )
+                    .restored(snapshot)
+                    .map_err(|err| HaresError::InvalidState(format!("metrics restore: {err}")))?,
+            ),
+            None => None,
+        };
+        let recorders = self
+            .recorders
+            .iter()
+            .zip(&cp.reports)
+            .map(|(recorder, section)| {
+                recorder.restored(&section.rows).map_err(|err| {
+                    HaresError::Io(format!("report '{}' restore: {err}", section.name))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // The staged environment has already resolved and validated the
+        // checkpoint's humidity against the live zones. Insert the restored
+        // ratios into a clone of the live map (rather than the raw checkpoint
+        // entries) so foreign zone ids cannot leak into the restore and any
+        // live zone the checkpoint omitted keeps its value.
+        let mut humidity_ratios = self.humidity_solver.humidity_ratios.clone();
+        for zone in &env.zones {
+            humidity_ratios.insert(zone.id, zone.humidity_ratio);
+        }
+        let consecutive_step_failures = equipment_states
             .iter()
             .map(|state| state.consecutive_step_failures)
             .collect();
-
-        self.latest_env = restore_env;
-        // The environment grid view resolved at the checkpoint step is the
-        // written run's: the update inside `environment_with_checkpoint_zones`
-        // stamped the rebuild's override defaults, so a between-steps bus
-        // read before the first post-restore step would otherwise differ from
-        // the written run's. Frequency stays the restoring run's input; utility
-        // voltage is reconciled below from the checkpoint's resolved view.
-        self.latest_env.grid.island_bus_voltage_pu = cp.electrical.grid.island_bus_voltage_pu;
-        self.latest_env.grid.main_energized_fraction = cp.electrical.grid.main_energized_fraction;
-        self.latest_env.grid.sub_buses = cp.electrical.grid.sub_buses.clone();
-        // `voltage_pu` is a run input, not checkpoint state, but the
-        // between-steps outage view must agree with the checkpointed step:
-        // `grid_outage()` and the next step's `prior_step_outage` capture
-        // both read it. Restoring a mid-outage checkpoint after a caller's
-        // `set_grid_voltage(0.0)` leaves it at 0.0 (the override is applied
-        // by `environment_with_checkpoint_zones`); restoring a utility-up
-        // checkpoint onto a dwelling that already applied an outage override
-        // clears the stale outage so the next step re-enters it cleanly. The
-        // declared service voltage is the non-outage fallback, never a
-        // non-default donor override.
-        if cp.electrical.grid.was_utility_outage() {
-            self.latest_env.grid.voltage_pu = 0.0;
-        } else if self.latest_env.grid.voltage_pu == 0.0 {
-            let service_voltage_pu = self.sim_config.grid.voltage_pu;
-            self.latest_env.grid.voltage_pu = if service_voltage_pu == 0.0 {
-                1.0
-            } else {
-                service_voltage_pu
-            };
-        }
-        self.apply_building_state(&cp)?;
-        self.clock.current_step = cp.timestep_index;
-        let mut restored_rng = ChaCha8Rng::from_seed(cp.rng_state);
-        restored_rng.set_stream(cp.rng_stream);
-        restored_rng.set_word_pos(cp.rng_word_pos);
-        self.rng = restored_rng;
-        self.prior_electrical_summary = cp.prior_electrical_summary;
-        self.next_ev_driver_stream = cp.next_ev_driver_stream;
-        // The tariff evaluator's state restores exactly: a resumed dwelling
-        // with a tariff prices and bills the post-restore steps as the
-        // continuous run would, open period and accruals included. A
-        // checkpoint without a tariff leaves the dwelling without one. The
-        // prior-segment path (`restore_building_state`) does not restore the
-        // tariff: it resets the clock to step 0 and the segment attaches its
-        // own tariff as assembly does.
-        self.tariff_evaluator = tariff_evaluator;
-        self.billing_summaries = billing_summaries;
-        // The metrics accumulator's state restores exactly: the calculator
-        // keeps its own plan and config, and the checkpoint's accumulators
-        // replace its current state, so the resumed run's finish() is the
-        // continuous run's. The whole metrics
-        // section was validated before anything changed.
-        if let (Some(calculator), Some(snapshot)) =
-            (self.metrics_calculator.as_mut(), cp.metrics.as_ref())
-        {
-            calculator
-                .apply_snapshot(snapshot)
-                .map_err(|err| HaresError::InvalidState(format!("metrics restore: {err}")))?;
-        }
-        // The reports' row streams restore: every `Memory` report holds the
-        // written run's rows, the dwelling's own rows past the checkpoint
-        // step discarded with them, so the resumed run's frame is the
-        // continuous run's.
-        for (recorder, section) in self.recorders.iter_mut().zip(&cp.reports) {
-            recorder.restore_rows(&section.rows).map_err(|err| {
-                HaresError::Io(format!("report '{}' restore: {err}", section.name))
-            })?;
-        }
-        self.health = cp.health;
-        // The electrical domain's between-steps state continues the written
-        // run's: the aggregate solver's last solve, its per-bus breakdown
-        // (the per-bus telemetry and output columns), the switchover energy a
-        // transfer step booked, and the island imbalance the step's
-        // accounting derived from it (the observation's power fields, the
-        // telemetry's totals and island fields, the Python env dict) are the
-        // saved run's, not the rebuild's warm-up's. The per-component
-        // imbalance is the one part derived from the rest rather than adopted
-        // verbatim, so it is recomputed below in canonical component order.
+        // The electrical solver restores on a clone: `restore_state` is
+        // infallible, and Phase 2 installs the clone with a move. The
+        // per-component island imbalance is derived from the restored
+        // clone and the staged grid here, in canonical component order,
+        // rather than adopted from the checkpoint's array order.
         let bus_states: Vec<hares_envelope::BusElectricalState> = cp
             .electrical
             .buses
@@ -376,31 +559,183 @@ impl Dwelling {
                 switchover_unserved_energy_j: bus.switchover_unserved_energy_j,
             })
             .collect();
-        self.electrical_solver.restore_state(
+        let mut electrical_solver = self.electrical_solver.clone();
+        electrical_solver.restore_state(
             cp.electrical.net_active_w,
             cp.electrical.net_reactive_var,
             cp.electrical.switchover_unserved_energy_j,
             &bus_states,
         );
-        // The per-component imbalance is derived from the solver's per-bus
-        // state, so recompute it in canonical component order from the state
-        // just restored rather than adopting the checkpoint's array order.
-        // This keeps a checkpoint written under a different component ordering
-        // from misattributing a component's values, and the aggregate fields
-        // are the same derivation the save performed.
-        super::step_pipeline::refresh_island_component_imbalance(self);
-        self.warnings.restore(cp.warnings.clone());
+        let mut island_component_imbalance = Vec::new();
+        let (island_unserved_w, island_excess_w) = super::step_pipeline::island_imbalance_snapshot(
+            &env.grid,
+            &self.roster.bus_topology,
+            &electrical_solver,
+            &mut island_component_imbalance,
+        );
+        // The actor-facing equipment snapshots are filtered and reserved
+        // here, against the live roster, so any foreign keys a hand-edited
+        // checkpoint carries are dropped once rather than on every step.
+        let mut env_equipment_telemetry = cp.env_equipment_telemetry.clone();
+        let mut env_equipment_core = cp.env_equipment_core.clone();
+        super::roster::retain_live_snapshots(
+            &mut env_equipment_core,
+            &mut env_equipment_telemetry,
+            &self.roster.equipment_ids,
+            &self.equipment_id_by_name,
+            self.equipment.len(),
+        );
+        // The runtime sidecar's collections are rebuilt here, so Phase 2
+        // only moves them.
+        let prepared_runtime = self.prepare_runtime_state(runtime);
+        let saved_rng = self.rng.clone();
+        // The component blobs are the one live mutation Phase 1 makes; the
+        // pre-call blobs are captured for rollback.
+        let saved_equipment = self
+            .equipment
+            .iter()
+            .map(|eq| eq.save_state())
+            .collect::<Result<Vec<_>>>()?;
+        let saved_actors = self
+            .actors
+            .iter()
+            .map(|actor| actor.save_state())
+            .collect::<Result<Vec<_>>>()?;
+        self.load_component_states(
+            &equipment_blobs,
+            &actor_blobs,
+            &saved_equipment,
+            &saved_actors,
+            |dwelling| dwelling.check_ev_driver_cursor(cp.next_ev_driver_stream),
+        )?;
+        // A reseed re-derives the restored streams from the given seed; a
+        // failure rolls the component state and the RNG back to the pre-call
+        // values so the caller sees the dwelling unchanged.
+        let restored_rng = {
+            let mut rng = ChaCha8Rng::from_seed(cp.rng_state);
+            rng.set_stream(cp.rng_stream);
+            rng.set_word_pos(cp.rng_word_pos);
+            rng
+        };
+        if let Some(seed) = seed
+            && let Err(err) = self.reseed(seed)
+        {
+            let equipment: Vec<&[u8]> = saved_equipment.iter().map(Vec::as_slice).collect();
+            let actors: Vec<&[u8]> = saved_actors.iter().map(Vec::as_slice).collect();
+            self.load_component_blobs(&equipment, &actors)
+                .map_err(|rollback_err| {
+                    HaresError::InvalidState(format!(
+                        "reseed failed ({err}), and reloading the previous equipment and \
+                         actor state also failed ({rollback_err})"
+                    ))
+                })?;
+            self.rng = saved_rng;
+            return Err(err);
+        }
+        let rng = if seed.is_some() {
+            self.rng.clone()
+        } else {
+            restored_rng
+        };
+        Ok(PreparedDwellingRestore {
+            env,
+            thermal_solver,
+            fluid_solver,
+            humidity_ratios,
+            clock_step: cp.timestep_index,
+            rng,
+            prior_electrical_summary: cp.prior_electrical_summary.clone(),
+            next_ev_driver_stream: cp.next_ev_driver_stream,
+            tariff_evaluator,
+            billing_summaries,
+            metrics_calculator,
+            recorders,
+            consecutive_step_failures,
+            electrical_solver,
+            island_unserved_w,
+            island_excess_w,
+            island_component_imbalance,
+            health: cp.health.clone(),
+            warnings: cp.warnings.clone(),
+            env_equipment_telemetry,
+            env_equipment_core,
+            runtime: prepared_runtime,
+            saved_equipment,
+            saved_actors,
+            saved_rng,
+        })
+    }
 
-        // Restore the checkpoint's actor-facing equipment snapshots directly:
-        // the saved run's actors read these exact maps at save time, which can
-        // differ from rebuilt equipment telemetry whenever an equipment's
-        // committed state diverges from its latest step snapshot. Then filter
-        // against the live roster and reserve capacity so any foreign keys
-        // from a hand-edited checkpoint are dropped once here rather than on
-        // every step.
-        self.latest_env.equipment_telemetry = cp.env_equipment_telemetry;
-        self.latest_env.equipment_core = cp.env_equipment_core;
-        self.retain_live_equipment_snapshots();
+    /// Phase 2 of an atomic restore: installs the staged state. Strictly
+    /// infallible, and a move, swap or direct assignment per field (every
+    /// allocation and derivation happened in Phase 1), so a prepared restore
+    /// always commits cleanly once Phase 1 has returned it.
+    pub fn commit_prepared_restore(&mut self, prepared: PreparedDwellingRestore) {
+        let PreparedDwellingRestore {
+            env,
+            thermal_solver,
+            fluid_solver,
+            mut humidity_ratios,
+            clock_step,
+            rng,
+            prior_electrical_summary,
+            next_ev_driver_stream,
+            tariff_evaluator,
+            billing_summaries,
+            metrics_calculator,
+            recorders,
+            consecutive_step_failures,
+            electrical_solver,
+            island_unserved_w,
+            island_excess_w,
+            island_component_imbalance,
+            health,
+            warnings,
+            env_equipment_telemetry,
+            env_equipment_core,
+            runtime,
+            saved_equipment: _,
+            saved_actors: _,
+            saved_rng: _,
+        } = prepared;
+        self.consecutive_step_failures = consecutive_step_failures;
+        self.latest_env = env;
+        self.thermal_solver = thermal_solver;
+        self.fluid_solver = fluid_solver;
+        std::mem::swap(
+            &mut self.humidity_solver.humidity_ratios,
+            &mut humidity_ratios,
+        );
+        self.clock.current_step = clock_step;
+        self.rng = rng;
+        self.prior_electrical_summary = prior_electrical_summary;
+        self.next_ev_driver_stream = next_ev_driver_stream;
+        self.tariff_evaluator = tariff_evaluator;
+        self.billing_summaries = billing_summaries;
+        self.metrics_calculator = metrics_calculator;
+        self.recorders = recorders;
+        self.health = health;
+        // The electrical domain's between-steps state continues the written
+        // run's: the aggregate solver's last solve, its per-bus breakdown
+        // (the per-bus telemetry and output columns), the switchover energy a
+        // transfer step booked, and the island imbalance the step's
+        // accounting derived from it (the observation's power fields, the
+        // telemetry's totals and island fields, the Python env dict) are the
+        // saved run's, not the rebuild's warm-up's. The solver and the
+        // imbalance were staged in Phase 1.
+        self.electrical_solver = electrical_solver;
+        self.island_unserved_w = island_unserved_w;
+        self.island_excess_w = island_excess_w;
+        self.island_component_imbalance = island_component_imbalance;
+        self.warnings.restore(warnings);
+        // The checkpoint's actor-facing equipment snapshots are restored
+        // directly (the saved run's actors read these exact maps at save
+        // time, which can differ from rebuilt equipment telemetry whenever an
+        // equipment's committed state diverges from its latest step
+        // snapshot); they were filtered and reserved against the live roster
+        // in Phase 1.
+        self.latest_env.equipment_telemetry = env_equipment_telemetry;
+        self.latest_env.equipment_core = env_equipment_core;
         self.restored_from_checkpoint = true;
         self.step_failed.fill(false);
         // The restore replaces all of a run's state, the finished-run latch
@@ -411,8 +746,86 @@ impl Dwelling {
         if self.terminal_error.take().is_some() {
             self.ports.zero();
         }
-        self.record_replay_blocker(hares_types::ReplayBlocker::StateRestored);
+        // The runtime sidecar restores exactly, the restore itself recorded
+        // as a replay blocker (composed in Phase 1): the snapshot's blockers
+        // plus this one, the same set a single-dwelling restore carries.
+        self.install_prepared_runtime(runtime);
+    }
+
+    /// Rolls a prepared restore back: reloads the pre-call equipment and
+    /// actor blobs and the pre-call RNG, the only live state Phase 1
+    /// touched. The staged values are dropped, so the dwelling is left
+    /// exactly as it was before [`Self::prepare_checkpoint_restore`].
+    ///
+    /// # Errors
+    ///
+    /// `HaresError::InvalidState` when reloading the saved blobs also fails
+    /// (a component that cannot reload its own saved state); the caller
+    /// then treats the dwelling as poisoned.
+    pub fn rollback_prepared_restore(&mut self, prepared: PreparedDwellingRestore) -> Result<()> {
+        let equipment: Vec<&[u8]> = prepared.saved_equipment.iter().map(Vec::as_slice).collect();
+        let actors: Vec<&[u8]> = prepared.saved_actors.iter().map(Vec::as_slice).collect();
+        self.load_component_blobs(&equipment, &actors)?;
+        self.rng = prepared.saved_rng;
         Ok(())
+    }
+
+    /// Stages the runtime sidecar for an infallible install: composes the
+    /// grid override, buckets the pending dispatch, rebuilds the shift
+    /// registers' maps, and composes the replay blockers (the snapshot's
+    /// plus `StateRestored`). Phase 2 installs the result with moves.
+    fn prepare_runtime_state(&self, runtime: &FleetDwellingRuntimeState) -> PreparedRuntimeState {
+        let mut replay_blockers = runtime.replay_blockers.clone();
+        if !replay_blockers.contains(&ReplayBlocker::StateRestored) {
+            replay_blockers.push(ReplayBlocker::StateRestored);
+        }
+        PreparedRuntimeState {
+            grid_voltage_override_pu: runtime.grid_voltage_override_pu,
+            grid_frequency_override_hz: runtime.grid_frequency_override_hz,
+            grid_override: self.override_grid_state(
+                runtime.grid_voltage_override_pu,
+                runtime.grid_frequency_override_hz,
+            ),
+            price_signal: runtime.price_signal.clone(),
+            price_signal_applied: runtime.price_signal_applied,
+            pending_by_tier: super::dispatcher::ControlDispatcher::bucket_pending(
+                runtime.pending_dispatch.clone(),
+            ),
+            prev_zone_temps: runtime.prev_zone_temps.iter().copied().collect(),
+            prior_zone_temps: runtime.prior_zone_temps.iter().copied().collect(),
+            prev_price_signal: runtime.prev_price_signal.clone(),
+            prev_equipment_modes: runtime.prev_equipment_modes.iter().copied().collect(),
+            warned_discarded_state: runtime.warned_discarded_state,
+            island_unserved_warned: runtime.island_unserved_warned,
+            warned_empty_backed_buses: runtime.warned_empty_backed_buses.clone(),
+            observation_warn_once: runtime.observation_warn_once.clone(),
+            replay_blockers,
+        }
+    }
+
+    /// Installs the staged runtime sidecar with moves and assignments: the
+    /// grid override, stored price and marker, pending queues, shift
+    /// registers, warn-once latches and replay blockers.
+    fn install_prepared_runtime(&mut self, runtime: PreparedRuntimeState) {
+        self.grid_voltage_override_pu = runtime.grid_voltage_override_pu;
+        self.grid_frequency_override_hz = runtime.grid_frequency_override_hz;
+        match runtime.grid_override {
+            Some(grid) => self.environment.set_grid_override(grid),
+            None => self.environment.clear_grid_override(),
+        }
+        self.price_signal = runtime.price_signal;
+        self.price_signal_applied = runtime.price_signal_applied;
+        self.control_dispatcher
+            .install_pending_by_tier(runtime.pending_by_tier);
+        self.prev_zone_temps = runtime.prev_zone_temps;
+        self.prior_zone_temps = runtime.prior_zone_temps;
+        self.prev_price_signal = runtime.prev_price_signal;
+        self.prev_equipment_modes = runtime.prev_equipment_modes;
+        self.warned_discarded_state = runtime.warned_discarded_state;
+        self.island_unserved_warned = runtime.island_unserved_warned;
+        self.warned_empty_backed_buses = runtime.warned_empty_backed_buses;
+        self.observation_warn_once = runtime.observation_warn_once;
+        self.replay_blockers = runtime.replay_blockers;
     }
 
     /// Restore building shell state from a prior-segment checkpoint.
@@ -467,9 +880,20 @@ impl Dwelling {
         // The segment's post-build callback can initialize equipment against
         // this snapshot before the first step. Recompute it at the segment's
         // start from the transferred zones, before mutating the dwelling, so
-        // a failure still leaves the restore target unchanged.
-        let env = self.environment_with_checkpoint_zones(cp, 0, false)?;
+        // a failure still leaves the restore target unchanged. The thermal
+        // solver restores once, and the environment's zones read that one
+        // restore.
+        let thermal_solver = self.restored_thermal_solver(cp)?;
+        let mut env =
+            self.staged_environment(cp, &thermal_solver.zone_temperatures_c(), 0, false)?;
+        // The prior segment re-runs from step 0 under its own declared
+        // inputs, so its between-steps grid is the live override composed
+        // onto the declared service (the environment update stamped the
+        // declared service alone). The price view stays cleared, as the
+        // environment update left it.
+        env.grid = self.override_composed_grid();
         self.apply_building_state(cp)?;
+        self.thermal_solver = thermal_solver;
         self.latest_env = env;
         // The environment rebuild clears the resolved sub-bus entries. This
         // restore starts a new segment with its own roster, so its declared
@@ -494,34 +918,49 @@ impl Dwelling {
         Ok(())
     }
 
+    /// Restores the thermal solver from `cp` on a clone, leaving the live
+    /// solver untouched: the checkpoint's thermal snapshot has already been
+    /// validated by [`Self::validate_building_state`], so this is the one
+    /// `restore_state` call a restore makes, and a failure leaves the
+    /// dwelling's solver as it was.
+    fn restored_thermal_solver(&self, cp: &DwellingCheckpoint) -> Result<ThermalSolver> {
+        let mut restored = self.thermal_solver.clone();
+        restored
+            .restore_state(&cp.thermal)
+            .map_err(|err| HaresError::Envelope(format!("restore thermal state failed: {err}")))?;
+        Ok(restored)
+    }
+
     /// The environment at `step`, with its zones and scheduled-space air
-    /// restored from the checkpoint. A full restore passes the preceding
-    /// production step, or the environment step that preceded production
-    /// for a run-start checkpoint, so equipment joining immediately
-    /// afterwards sees the restored time and weather as well as the restored
-    /// zones. Computed on a clone so a failure leaves the dwelling's snapshot
-    /// unchanged. `use_initial_environment_zones` is true only for a full
-    /// no-warm-up step-0 restore, whose published unconditioned-zone defaults
-    /// predate the thermal solver's steady-state initialization.
-    fn environment_with_checkpoint_zones(
-        &mut self,
+    /// restored from the checkpoint, computed on a clone of the live
+    /// environment manager so a failure leaves the manager untouched. A full
+    /// restore passes the preceding production step, or the environment step
+    /// that preceded production for a run-start checkpoint, so equipment
+    /// joining immediately afterwards sees the restored time and weather as
+    /// well as the restored zones.
+    ///
+    /// The grid, price and electrical views are the caller's to install
+    /// after this returns: the update stamps the live manager's declared
+    /// grid and cleared price and electrical summary, which a full restore
+    /// replaces with the source's published views and a prior-segment
+    /// restore replaces with its own override-composed grid.
+    /// `thermal_temperatures` are the restored
+    /// thermal solver's zone temperatures; `use_initial_environment_zones`
+    /// is true only for a full no-warm-up step-0 restore, whose published
+    /// unconditioned-zone defaults predate the thermal solver's steady-state
+    /// initialization.
+    fn staged_environment(
+        &self,
         cp: &DwellingCheckpoint,
+        thermal_temperatures: &[(ZoneId, f64)],
         step: u64,
         use_initial_environment_zones: bool,
     ) -> Result<EnvironmentState> {
+        let mut environment = self.environment.clone();
         let mut clock = self.clock.clone();
         clock.current_step = step;
         let mut env = self.latest_env.clone();
 
-        // Dry-run the already-validated thermal restore on a clone to settle
-        // the environment's zones without mutating the dwelling before the
-        // restore's other failure points have passed. `apply_building_state`
-        // performs the real restore after this computation succeeds.
-        let mut restored_thermal = self.thermal_solver.clone();
-        restored_thermal
-            .restore_state(&cp.thermal)
-            .map_err(|err| HaresError::Envelope(format!("restore thermal state failed: {err}")))?;
-        let thermal_temperatures = restored_thermal.zone_temperatures_c();
         if use_initial_environment_zones {
             // A no-warm-up step-0 checkpoint predates the first solver step.
             // Its published unconditioned-zone defaults are not the thermal
@@ -538,7 +977,7 @@ impl Dwelling {
                 }
             }
         } else {
-            for (zone_id, temp_c) in thermal_temperatures {
+            for &(zone_id, temp_c) in thermal_temperatures {
                 if let Some(zone) = env.zones.iter_mut().find(|z| z.id == zone_id) {
                     zone.temperature_c = temp_c;
                 }
@@ -560,8 +999,7 @@ impl Dwelling {
         // the resumed snapshot: the established fresh-target restore reads
         // the slot as absent and reports that degradation on the next step.
         env.domains.fluid.clear();
-        self.environment
-            .update_in_place_preserving_zones(&mut env, &clock)?;
+        environment.update_in_place_preserving_zones(&mut env, &clock)?;
         Ok(env)
     }
 
@@ -889,13 +1327,12 @@ impl Dwelling {
     }
 
     /// Applies the building physics part of a checkpoint that
-    /// [`Self::validate_building_state`] accepted. The caller's
-    /// `environment_with_checkpoint_zones` has already settled the published
-    /// zone temperatures; this restores the solvers and their humidity state.
+    /// [`Self::validate_building_state`] accepted: the humidity solver's
+    /// ratios and the fluid solver's payload. The thermal solver and the
+    /// published environment are the caller's to stage, so a two-phase
+    /// restore moves the already-restored thermal solver in separately and
+    /// a prior-segment restore assigns it directly.
     fn apply_building_state(&mut self, cp: &DwellingCheckpoint) -> Result<()> {
-        self.thermal_solver
-            .restore_state(&cp.thermal)
-            .map_err(|err| HaresError::Envelope(format!("restore thermal state failed: {err}")))?;
         let checkpoint_zones: HashMap<ZoneId, f64> = cp.humidity_states.iter().copied().collect();
         for zone in &mut self.latest_env.zones {
             let humidity = *checkpoint_zones.get(&zone.id).ok_or_else(|| {
@@ -1053,25 +1490,19 @@ impl Dwelling {
     }
 
     /// Loads the equipment and actor blobs, then runs `check_loaded` on the
-    /// loaded dwelling; if any load or the check fails, reloads every
-    /// equipment and actor with the state it held before and returns the
-    /// failure.
+    /// loaded dwelling; if any load or the check fails, reloads
+    /// `saved_equipment`/`saved_actors` (the state the components held
+    /// before) and returns the failure. The caller supplies the backups so
+    /// it can reuse them for a later explicit rollback rather than saving
+    /// twice.
     fn load_component_states(
         &mut self,
         equipment_blobs: &[&[u8]],
         actor_blobs: &[&[u8]],
+        saved_equipment: &[Vec<u8>],
+        saved_actors: &[Vec<u8>],
         check_loaded: impl FnOnce(&Self) -> Result<()>,
     ) -> Result<()> {
-        let saved_equipment = self
-            .equipment
-            .iter()
-            .map(|eq| eq.save_state())
-            .collect::<Result<Vec<_>>>()?;
-        let saved_actors = self
-            .actors
-            .iter()
-            .map(|actor| actor.save_state())
-            .collect::<Result<Vec<_>>>()?;
         let Err(err) = self
             .load_component_blobs(equipment_blobs, actor_blobs)
             .and_then(|()| check_loaded(self))

@@ -26,7 +26,7 @@ use hares_output::{
 use hares_tariff::{ElectricTariff, TariffEvaluator};
 use hares_types::{
     AmbientLocation, BusId, CoreOutput, CustomAccumulator, EndUse, EquipmentId, ExecutionStage,
-    FluidType, HaresError, HumidityAccumulator, LoopId, PortDeclaration, PortSlots,
+    FluidType, HaresError, HumidityAccumulator, LoopId, PortDeclaration, PortSlots, Telemetry,
     TelemetrySlotCache, ThermalAccumulator, Warning, ZoneId, telemetry_keys as tk,
 };
 
@@ -56,6 +56,24 @@ pub(super) fn is_live_telemetry_name(
     name: &str,
 ) -> bool {
     name == tk::HUMIDITY_SOLVER_TELEMETRY_KEY || live_names.contains_key(name)
+}
+
+/// Filters `core` and `telemetry` to the live roster (preserving the
+/// synthetic `HumiditySolver` telemetry entry) and reserves capacity for the
+/// live roster so end-of-step snapshot inserts do not rehash. Shared by the
+/// live `latest_env` refresh and a restore's Phase-1 staging, so a staged
+/// snapshot map is filtered exactly as a live one.
+pub(super) fn retain_live_snapshots(
+    core: &mut HashMap<EquipmentId, CoreOutput>,
+    telemetry: &mut HashMap<String, Telemetry>,
+    live_ids: &[EquipmentId],
+    live_names: &HashMap<String, EquipmentId>,
+    equipment_len: usize,
+) {
+    core.retain(|id, _| live_ids.contains(id));
+    telemetry.retain(|name, _| is_live_telemetry_name(live_names, name));
+    core.reserve(equipment_len);
+    telemetry.reserve(equipment_len + 1);
 }
 
 /// The slot caches [`Dwelling::check_step_invariants`] reads one live
@@ -2410,18 +2428,13 @@ impl Dwelling {
     /// reserves capacity for the live roster so end-of-step snapshot inserts do
     /// not rehash.
     pub(super) fn retain_live_equipment_snapshots(&mut self) {
-        let live_ids = &self.roster.equipment_ids;
-        self.latest_env
-            .equipment_core
-            .retain(|id, _| live_ids.contains(id));
-        let live_names = &self.equipment_id_by_name;
-        self.latest_env
-            .equipment_telemetry
-            .retain(|name, _| is_live_telemetry_name(live_names, name));
-        self.latest_env.equipment_core.reserve(self.equipment.len());
-        self.latest_env
-            .equipment_telemetry
-            .reserve(self.equipment.len() + 1);
+        retain_live_snapshots(
+            &mut self.latest_env.equipment_core,
+            &mut self.latest_env.equipment_telemetry,
+            &self.roster.equipment_ids,
+            &self.equipment_id_by_name,
+            self.equipment.len(),
+        );
     }
 
     /// Reports output-scoped telemetry keys that have no output column, so

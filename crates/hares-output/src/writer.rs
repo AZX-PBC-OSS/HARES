@@ -366,6 +366,30 @@ impl StreamingRecorder {
         Ok(())
     }
 
+    /// Builds a validated replacement recorder from a checkpoint row
+    /// stream, leaving this recorder untouched. The replacement is a fresh
+    /// memory recorder at this recorder's schema and chunk size, carrying
+    /// this recorder's attached callback; the row stream restores into it
+    /// only after the section is accepted, so a refused restore discards
+    /// the replacement and this recorder is unchanged. The counterpart of
+    /// [`Self::restore_rows`] for a two-phase restore that stages the
+    /// replacement before committing it.
+    ///
+    /// # Errors
+    ///
+    /// [`OutputError::Snapshot`] when the section does not fit this
+    /// recorder (including a non-memory destination, which a checkpoint
+    /// cannot resume), and [`OutputError::InvalidChunkSize`] if this
+    /// recorder's chunk size is zero (it cannot be: `new` rejects zero).
+    pub fn restored(&self, snapshot: &ReportRowsSnapshot) -> Result<Self, OutputError> {
+        self.validate_rows(snapshot)?;
+        let mut replacement =
+            Self::new((*self.schema).clone(), self.chunk_size, Destination::Memory)?;
+        replacement.restore_rows(snapshot)?;
+        replacement.callback = self.callback.clone();
+        Ok(replacement)
+    }
+
     /// Validates whether this recorder can be reset for a fresh rerun without
     /// changing any recorder state.
     ///
@@ -1839,6 +1863,103 @@ mod tests {
         );
     }
 
+    /// `restored` stages a validated replacement recorder: the live
+    /// recorder is untouched on success, and a refused section leaves it
+    /// exactly as it was, so a two-phase restore can discard the
+    /// replacement without a rollback.
+    #[test]
+    fn recorder_rows_snapshot_restored_replacement_leaves_the_live_one_untouched() {
+        let schema = test_schema();
+        let mut live = memory_recorder(&schema, 4);
+        for i in 0..9_i64 {
+            live.push_row(
+                1_000 * i,
+                &[i as f64 * 1.5, i as f64 * -0.25],
+                &[true, true],
+            )
+            .unwrap();
+        }
+        let before = rows_of(live.flushed_batches());
+        let counters = (
+            live.total_rows(),
+            live.buffered_rows(),
+            live.batches_built(),
+        );
+
+        let snapshot = live.rows_snapshot();
+        let replacement = live.restored(&snapshot).expect("the section restores");
+        assert_eq!(replacement.total_rows(), counters.0);
+        assert_eq!(rows_of(replacement.flushed_batches()), before);
+        assert_eq!(
+            (
+                live.total_rows(),
+                live.buffered_rows(),
+                live.batches_built()
+            ),
+            counters,
+            "building the replacement leaves the live recorder unchanged"
+        );
+        assert_eq!(rows_of(live.flushed_batches()), before);
+
+        let mut foreign = snapshot.clone();
+        foreign.chunk_size = 8;
+        let err = live
+            .restored(&foreign)
+            .map(|_| ())
+            .expect_err("the foreign chunk size refuses the replacement");
+        assert!(err.to_string().contains("chunk size"), "{err}");
+        assert_eq!(rows_of(live.flushed_batches()), before);
+    }
+
+    /// The replacement carries the source recorder's attached callback, so a
+    /// two-phase restore does not silently drop a caller's batch sink: the
+    /// replacement's next flush continues the source's delivery index.
+    #[test]
+    fn recorder_rows_snapshot_restored_replacement_carries_the_attached_callback() {
+        struct Counting(std::sync::Arc<std::sync::Mutex<Vec<u64>>>);
+        impl BatchCallback for Counting {
+            fn on_batch(
+                &mut self,
+                ctx: &BatchContext<'_>,
+                _batch: &RecordBatch,
+            ) -> Result<(), CallbackError> {
+                self.0.lock().unwrap().push(ctx.batch_index);
+                Ok(())
+            }
+        }
+
+        let schema = test_schema();
+        let mut live = memory_recorder(&schema, 4);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        live.attach_callback(CallbackAttachment::new(
+            TIMESTEP_REPORT,
+            1,
+            Box::new(Counting(std::sync::Arc::clone(&seen))),
+        ));
+        for i in 0..9_i64 {
+            live.push_row(1_000 * i, &[i as f64, 0.0], &[true, true])
+                .unwrap();
+        }
+        assert_eq!(*seen.lock().unwrap(), [0, 1]);
+
+        let snapshot = live.rows_snapshot();
+        let mut replacement = live.restored(&snapshot).expect("the section restores");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [0, 1],
+            "staging the replacement does not replay historical batches"
+        );
+        replacement
+            .push_row(9_000, &[9.0, 0.0], &[true, true])
+            .unwrap();
+        replacement.flush().unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [0, 1, 2],
+            "the replacement's next delivery continues the source recorder's index"
+        );
+    }
+
     /// Asserts two batch streams carry the same rows: timestamps, values
     /// (on bits), and null bitmaps, in order.
     fn assert_same_batches(left: &[RecordBatch], right: &[RecordBatch]) {
@@ -2517,10 +2638,10 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), bytes_before);
     }
 
-    /// `restore_rows` refuses a file-backed recorder so closed file outputs
-    /// cannot be reopened by direct calls either.
+    /// Both row restoration and staged replacement refuse a file-backed
+    /// recorder, so closed file outputs cannot be reopened by either path.
     #[test]
-    fn restore_rows_refuses_non_memory_recorder() {
+    fn restore_rows_and_staged_replacement_refuse_non_memory_recorder() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("out.parquet");
         let mut recorder = recorder_at(test_schema(), &path, 2);
@@ -2535,6 +2656,15 @@ mod tests {
         let err = recorder
             .restore_rows(&empty)
             .expect_err("file recorder must reject restore_rows");
+        assert!(
+            matches!(err, OutputError::Snapshot(_)),
+            "expected Snapshot error, got: {err:?}"
+        );
+
+        let err = recorder
+            .restored(&empty)
+            .map(|_| ())
+            .expect_err("file recorder must reject a staged replacement");
         assert!(
             matches!(err, OutputError::Snapshot(_)),
             "expected Snapshot error, got: {err:?}"

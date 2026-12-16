@@ -170,6 +170,39 @@ impl ControlDispatcher {
         self.by_tier[request.priority.index()].push_back(request);
     }
 
+    /// The queued requests in dispatch order: tier queues ascending, FIFO
+    /// within each tier. The checkpoint's runtime sidecar carries this so a
+    /// restored home re-dispatches exactly the requests the saved run held.
+    pub(super) fn pending_requests(&self) -> Vec<DispatchRequest> {
+        self.by_tier
+            .iter()
+            .flat_map(|tier| tier.iter().cloned())
+            .collect()
+    }
+
+    /// The queued requests bucketed by priority tier, in dispatch order:
+    /// tier queues ascending, FIFO within each tier. A prepared restore's
+    /// Phase 1 calls this so Phase 2 installs the queues with a move.
+    pub(super) fn bucket_pending(
+        requests: Vec<DispatchRequest>,
+    ) -> [VecDeque<DispatchRequest>; PRIORITY_TIER_COUNT] {
+        let mut by_tier: [VecDeque<DispatchRequest>; PRIORITY_TIER_COUNT] =
+            std::array::from_fn(|_| VecDeque::with_capacity(ACTOR_DISPATCH_BOUND));
+        for request in requests {
+            by_tier[request.priority.index()].push_back(request);
+        }
+        by_tier
+    }
+
+    /// Replaces the tier queues with `by_tier` in one move, leaving the
+    /// scratch ledgers alone.
+    pub(super) fn install_pending_by_tier(
+        &mut self,
+        by_tier: [VecDeque<DispatchRequest>; PRIORITY_TIER_COUNT],
+    ) {
+        self.by_tier = by_tier;
+    }
+
     /// Resets the per-step priority ledger. Must be called once per timestep
     /// before the first `dispatch_into` call; subsequent dispatches within the
     /// step inherit the ledger so priority ordering holds across passes.
@@ -681,6 +714,49 @@ mod tests {
     use super::*;
     use hares_control::PriorityTier;
     use hares_types::{ControlCapabilities, telemetry_keys as tk};
+
+    /// Capturing the queued requests, bucketing them and installing them
+    /// round-trips the queue exactly: dispatch order (tier ascending, FIFO
+    /// within a tier) is preserved, so a restored dwelling re-dispatches the
+    /// saved run's requests in the saved run's order.
+    #[test]
+    fn restore_pending_requests_bucket_and_install_preserve_tier_and_fifo_order() {
+        let mut dispatcher = ControlDispatcher::default();
+        let signal = || ControlSignal::ThermalSetpoint {
+            heating_setpoint_c: Some(20.0),
+            cooling_setpoint_c: None,
+            deadband_c: None,
+        };
+        for (name, priority) in [
+            ("A", PriorityTier::Schedule),
+            ("B", PriorityTier::Grid),
+            ("C", PriorityTier::Schedule),
+            ("D", PriorityTier::Safety),
+        ] {
+            dispatcher.queue(DispatchRequest {
+                target: DispatchTarget::ByName(Arc::from(name)),
+                signal: signal(),
+                priority,
+            });
+        }
+        let captured = dispatcher.pending_requests();
+        let names: Vec<String> = captured
+            .iter()
+            .map(|request| match &request.target {
+                DispatchTarget::ByName(name) => name.to_string(),
+                DispatchTarget::ByEndUse(end_use) => end_use.as_str().to_string(),
+            })
+            .collect();
+        assert_eq!(
+            names,
+            ["A", "C", "B", "D"],
+            "the capture is in dispatch order: tier ascending, FIFO within a tier"
+        );
+
+        let mut restored = ControlDispatcher::default();
+        restored.install_pending_by_tier(ControlDispatcher::bucket_pending(captured.clone()));
+        assert_eq!(restored.pending_requests(), captured);
+    }
 
     #[test]
     fn control_dispatcher_routes_by_tier_schedule_applied_first() {
