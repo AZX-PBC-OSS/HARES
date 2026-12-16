@@ -4030,3 +4030,51 @@ to `168.0`. On the two short windows (`weather_wrap_900s` and
 thermal `hvac_heating_kwh` by less than `1.4 kWh`. The exact per-manifest
 columns and metric deltas are recorded in `docs/python.md` under "Numeric
 changes".
+
+## Site-resolved barometric pressure follows the resolved elevation, not the parse-time placeholder
+
+The ResStock simplified AMY CSV carries no barometric pressure column, so the
+loader synthesizes the ISA standard-atmosphere pressure and previously baked
+`101.325 kPa` at a `0.0 m` parse-time elevation into every row of
+`WeatherTimeSeries::pressure_kpa`. Site resolution patched the elevation on
+`WeatherMeta` afterward but left the shared, immutable pressure vector alone,
+so every ResStock home simulated at sea level regardless of where it stood: a
+home at `988.0092 m` ran about `12.6%` high in barometric pressure, and the
+outdoor humidity ratio the psychrometrics derive from it was correspondingly
+low.
+
+A weather series now records the provenance of its pressure column.
+`WeatherMeta::pressure_source` is `PressureSource::Explicit` when the per-row
+values are authoritative (measured EPW/TMY3/PSM3 records, configured synthetic
+weather, or caller-supplied programmatic series) and
+`PressureSource::ElevationDerived` when the loader synthesized them from a
+parse-time elevation placeholder (ResStock CSV). `WeatherTimeSeries::resample`
+preserves the tag. Consumers resolve pressure from their own resolved site
+elevation only for the elevation-derived case; an explicit vector is read
+bitwise and a site override never rewrites it.
+
+The pressure is derived from one helper,
+`hares_physics::air_properties::standard_pressure_kpa`, which delegates to
+`standard_pressure_pa` (ISO 2533:1975 section 2.7 Eq. 12 / U.S. Standard
+Atmosphere 1976 Part 1 section 1.2.5 tropospheric constants, in the ASHRAE
+Handbook of Fundamentals 2021 Ch. 1 Eq. 3 form). The previous private
+`resstock_csv::isa_pressure_kpa` duplicate and its silent `1.0 kPa` floor are
+deleted, so the parse-time and site-resolved pressures cannot drift apart.
+
+Elevations are bounded once, at `[-500.0, 9000.0] m` and finite, by the shared
+`is_valid_elevation_m` guard, and every boundary that admits an elevation fails
+closed outside it: `SiteLocationOverride::validate`, HPXML `extract_site`
+after unit conversion, `parse_resstock_csv_str`,
+`parse_weather_override_location`, and `StepWeatherEvaluator::new` on the
+resolved site. Raw EPW/TMY3/PSM3 file header elevations are left as their
+files state them. The guard protects the ISA pressure and the Perez airmass
+alike.
+
+The site-resolved evaluation adds no per-step cost. `StepWeatherEvaluator::new`
+evaluates `standard_pressure_kpa` once for an elevation-derived series and
+stores the scalar; the step, the forcing table, and the initial zone moisture
+read that scalar instead of the placeholder vector, with no per-step `pow`, no
+allocation, no mutation or cloning of the shared `Arc<ParsedWeather>`, and no
+change to the `ForcingRow` layout. The multi-elevation fleet key already
+carries the resolved elevation bits, so homes sharing one weather handle still
+share forcing tables exactly when their elevations agree.

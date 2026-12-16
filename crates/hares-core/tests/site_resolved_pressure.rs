@@ -9,11 +9,15 @@
 //! the composition is exercised rather than a hand-assembled graph.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use chrono::{DateTime, Duration};
-use hares_core::{Dwelling, DwellingConfig, DwellingSettings, SimulationConfig};
+use hares_core::{
+    Dwelling, DwellingBlueprintBuilder, DwellingConfig, DwellingSettings, SimulationConfig,
+};
 use hares_input::{
-    DefaultsSource, InputSource, PressureSource, SiteLocationOverride, WeatherInput,
+    DefaultsSource, InputSource, ParsedDefaults, ParsedHpxml, ParsedInputs, ParsedSchedule,
+    ParsedWeather, PressureSource, SiteLocationOverride, WeatherInput,
 };
 
 fn project_root() -> PathBuf {
@@ -162,6 +166,68 @@ fn site_location_override_elevation_supersedes_hpxml() {
         default_kpa.to_bits(),
         overridden_kpa.to_bits(),
         "the override must move the evaluated pressure off the HPXML elevation's value"
+    );
+}
+
+/// A direct ResStock parse's elevation remains the fallback when a pre-parsed
+/// blueprint's HPXML omits elevation: the caller supplied a real site to the
+/// parser, and no higher-precedence source replaces it.
+#[test]
+fn preparsed_direct_resstock_elevation_is_used_when_hpxml_omits_elevation() {
+    let elevation_m = 1609.344;
+    let weather = hares_input::parse_weather_with_location(
+        resstock_weather(),
+        elevation_m,
+        37.89,
+        -121.24,
+        -8.0,
+    )
+    .expect("the direct ResStock parse");
+    let weather = Arc::new(ParsedWeather::from_series(weather));
+
+    let hpxml_text = std::fs::read_to_string(resstock_dir().join("home.xml"))
+        .expect("the fixture reads")
+        .replacen("<Elevation>26.2</Elevation>", "", 1);
+    assert!(!hpxml_text.contains("<Elevation>26.2</Elevation>"));
+    let hpxml = Arc::new(
+        ParsedHpxml::parse(&InputSource::Text(hpxml_text.into())).expect("the HPXML parses"),
+    );
+    let schedule = Arc::new(
+        ParsedSchedule::parse(
+            &InputSource::Path(resstock_dir().join("in.schedules.csv")),
+            Some(weather.meta()),
+        )
+        .expect("the schedule parses"),
+    );
+    let defaults = Arc::new(
+        ParsedDefaults::parse(&DefaultsSource::directory(
+            project_root().join("python/hares/defaults"),
+        ))
+        .expect("the defaults load"),
+    );
+    let inputs = ParsedInputs::from_handles(hpxml, Some(schedule), weather, defaults, None)
+        .expect("the pre-parsed inputs assemble");
+    let settings = DwellingSettings::new(
+        sim_config(
+            DateTime::parse_from_rfc3339("2018-01-01T00:00:00-08:00").expect("start time"),
+            900,
+        ),
+        None,
+        176_227,
+        None,
+    );
+
+    let dwelling = DwellingBlueprintBuilder::new(inputs, settings)
+        .expect("the builder builds")
+        .freeze()
+        .expect("the blueprint freezes")
+        .build()
+        .expect("the dwelling builds");
+
+    assert_eq!(
+        dwelling.latest_env().weather.pressure_kpa.to_bits(),
+        hares_physics::air_properties::standard_pressure_kpa(elevation_m).to_bits(),
+        "the direct parse's elevation must survive when HPXML supplies none"
     );
 }
 

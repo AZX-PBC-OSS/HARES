@@ -490,9 +490,10 @@ fn resolve_coord(
 /// Whether the weather file's lat/lon/timezone are real or `0.0` placeholders
 /// is read from [`WeatherMeta::has_embedded_location`]: EPW/PSM3/TMY3 set it
 /// `true` (their headers carry location), ResStock CSV sets it `false` (parsed
-/// with `0.0` placeholders). When `false` the weather metadata is treated as
+/// with `0.0` placeholders). When `false` the zero placeholders are treated as
 /// absent so a genuine equator/prime-meridian/UTC site is never confused with
-/// a missing value.
+/// a missing value. A direct ResStock parse's non-zero elevation remains a
+/// lowest-precedence source because the caller supplied it explicitly.
 #[must_use]
 pub fn resolve_site_location(
     site: &Site,
@@ -520,7 +521,10 @@ pub fn resolve_site_location_with_diagnostics(
     let has_location = weather.has_embedded_location;
     let weather_lat = has_location.then_some(weather.latitude);
     let weather_lon = has_location.then_some(weather.longitude);
-    let weather_elev = has_location.then_some(weather.elevation_m);
+    // A direct ResStock parse can carry a caller-supplied elevation even
+    // though the format has no location header. Its zero placeholder means
+    // unknown, but a non-zero elevation is a real lowest-precedence source.
+    let weather_elev = (has_location || weather.elevation_m != 0.0).then_some(weather.elevation_m);
     let weather_tz = has_location.then_some(weather.timezone_offset_h);
 
     let mut diagnostics = Vec::new();
