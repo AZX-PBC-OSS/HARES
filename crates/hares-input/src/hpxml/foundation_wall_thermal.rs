@@ -213,7 +213,9 @@ pub struct FoundationWallThermalSpec {
     /// Normalized HPXML space that connects this wall to its slab. `None` for
     /// a programmatic spec, whose consumer falls back to its zone.
     pub connected_space: Option<String>,
-    /// Depth below grade `[m]`.
+    /// Source foundation wall's burial depth below grade `[m]`. Carried on
+    /// both strips from the source element and consumed only for below-grade
+    /// ground coupling.
     pub depth_below_grade_m: f64,
     /// Exterior-to-interior material layers of the strip.
     pub layers: Vec<FoundationWallLayer>,

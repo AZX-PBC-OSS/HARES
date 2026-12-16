@@ -1980,14 +1980,19 @@ fn parse_boundaries(
         }
     };
 
+    let mut door_indices = Vec::new();
     for (container, item_name, boundary_type) in boundary_specs {
         if let Some(group) = enclosure.child(container) {
             for node in group.children_named(item_name) {
+                let idx = out.len();
                 out.push(parse_boundary(
                     node,
                     boundary_type.clone(),
                     &mut pitch_absent_ids,
                 )?);
+                if matches!(boundary_type, BoundaryType::Door) {
+                    door_indices.push(idx);
+                }
             }
         }
     }
@@ -2014,7 +2019,8 @@ fn parse_boundaries(
     // conditioned space their attached roof or floor names, failing when
     // that parent surface is unconditioned.
     if let Some(doors) = enclosure.child(&DOORS) {
-        for door in doors.children_named(&DOOR) {
+        let mut drop_door_indices = Vec::new();
+        for (door, door_idx) in doors.children_named(&DOOR).zip(door_indices) {
             let Some(wall_id) = door
                 .child(&ATTACHED_TO_WALL)
                 .and_then(|n| n.attrs.get("idref"))
@@ -2039,17 +2045,12 @@ fn parse_boundaries(
                     kind = "door",
                     "subsurface skipped: its parent wall is an adiabatic party surface"
                 );
-                out.retain(|bd| !(bd.boundary_type == BoundaryType::Door && bd.id == door_id));
+                drop_door_indices.push(door_idx);
                 continue;
             }
             let (wall_interior, wall_exterior) =
                 (wall.interior_zone.clone(), wall.exterior_zone.clone());
-            let Some(bd) = out
-                .iter_mut()
-                .find(|bd| bd.boundary_type == BoundaryType::Door && bd.id == door_id)
-            else {
-                continue;
-            };
+            let bd = &mut out[door_idx];
             let mut inherited: Vec<String> = Vec::new();
             if bd.interior_zone.is_none() {
                 bd.interior_zone = wall_interior;
@@ -2085,9 +2086,22 @@ fn parse_boundaries(
             }
             door_attachments.push(DoorAttachment {
                 wall_id,
-                door_id: door_id.clone(),
+                boundary_index: door_idx,
                 area_m2: bd.area_m2,
             });
+        }
+        if !drop_door_indices.is_empty() {
+            let mut idx = 0usize;
+            out.retain(|_| {
+                let keep = drop_door_indices.binary_search(&idx).is_err();
+                idx += 1;
+                keep
+            });
+            for attachment in &mut door_attachments {
+                let removed_before =
+                    drop_door_indices.partition_point(|&i| i < attachment.boundary_index);
+                attachment.boundary_index -= removed_before;
+            }
         }
     }
 
@@ -2118,12 +2132,12 @@ fn is_adiabatic_party_parent(bd: &Boundary) -> bool {
 }
 
 /// A kept door attached to its parent wall, reported by `parse_boundaries`
-/// so the parent wall's gross-area subtraction has one source of truth: the
-/// same pass that decides which doors stay in the model records the areas
-/// to subtract.
+/// so parent-wall gross-area subtraction and ground-wall reattachment share
+/// one source of truth and identify each door by its stable boundary index
+/// rather than a potentially non-unique fallback ID.
 struct DoorAttachment {
     wall_id: String,
-    door_id: String,
+    boundary_index: usize,
     area_m2: f64,
 }
 
@@ -3808,10 +3822,8 @@ fn split_ground_foundation_walls(
             if attachment.wall_id != wall_id {
                 continue;
             }
-            if let Some(door) = boundaries
-                .iter_mut()
-                .find(|bd| bd.boundary_type == BoundaryType::Door && bd.id == attachment.door_id)
-            {
+            if let Some(door) = boundaries.get_mut(attachment.boundary_index) {
+                debug_assert_eq!(door.boundary_type, BoundaryType::Door);
                 door.exterior_zone = Some(ZoneType::Outdoor);
             }
         }
@@ -8901,6 +8913,96 @@ mod tests {
             .find(|b| b.id == "BasementDoor")
             .expect("the basement door is parsed");
         assert_eq!(door.exterior_zone, Some(ZoneType::Outdoor));
+    }
+
+    /// Multiple attached doors without a SystemIdentifier all share the
+    /// fallback ID "unknown". Reattaching through each door's boundary index
+    /// ensures every door on a split foundation wall moves to Outdoor instead
+    /// of updating only the first match.
+    #[test]
+    fn multiple_unidentified_doors_on_a_split_foundation_wall_all_become_outdoor() {
+        let base = include_str!("../../../../tests/fixtures/hpxml/ochre_samples/base.xml");
+        let doors = "<Door><AttachedToWall idref='FoundationWall1'/><Area>10.0</Area>\
+                     <InteriorAdjacentTo>basement - conditioned</InteriorAdjacentTo>\
+                     <ExteriorAdjacentTo>ground</ExteriorAdjacentTo>\
+                     <Azimuth>0</Azimuth><RValue>4.4</RValue></Door>\
+                     <Door><AttachedToWall idref='FoundationWall1'/><Area>12.0</Area>\
+                     <InteriorAdjacentTo>basement - conditioned</InteriorAdjacentTo>\
+                     <ExteriorAdjacentTo>ground</ExteriorAdjacentTo>\
+                     <Azimuth>90</Azimuth><RValue>4.4</RValue></Door>";
+        let xml = base.replace("</Doors>", &format!("{doors}</Doors>"));
+        assert_ne!(xml, base, "the door edit applies");
+        let building =
+            crate::hpxml::parse_hpxml_str(&xml).expect("the fixture with two doors parses");
+        let unidentified_doors: Vec<_> = building
+            .boundaries
+            .iter()
+            .filter(|b| b.boundary_type == BoundaryType::Door && b.id == "unknown")
+            .collect();
+        assert_eq!(unidentified_doors.len(), 2, "both unidentified doors stay");
+        for door in unidentified_doors {
+            assert_eq!(
+                door.exterior_zone,
+                Some(ZoneType::Outdoor),
+                "each unidentified door on a split foundation wall must become Outdoor"
+            );
+        }
+        let above = building
+            .boundaries
+            .iter()
+            .find(|b| b.id == "FoundationWall1__above_grade")
+            .expect("the above-grade sibling is emitted");
+        let ft2 = 0.092_903_04;
+        assert!(
+            (above.subsurface_area_m2 - 22.0 * ft2).abs() < 1e-9,
+            "both doors' areas must be subtracted from the above-grade strip"
+        );
+    }
+
+    /// Dropping an unidentified door on an adiabatic party wall must remove
+    /// only that door, while remaining unidentified doors still inherit zones
+    /// and reattach to their split foundation wall's above-grade sibling.
+    #[test]
+    fn unidentified_adiabatic_door_preserves_other_unidentified_doors() {
+        let base = include_str!("../../../../tests/fixtures/hpxml/ochre_samples/base.xml");
+        let party_wall = "<Wall><SystemIdentifier id='PartyWall1'/>\
+                          <InteriorAdjacentTo>living space</InteriorAdjacentTo>\
+                          <ExteriorAdjacentTo>other housing unit</ExteriorAdjacentTo>\
+                          <Area>100.0</Area></Wall>";
+        let doors = "<Door><AttachedToWall idref='PartyWall1'/><Area>20.0</Area>\
+                     <Azimuth>0</Azimuth><RValue>4.4</RValue></Door>\
+                     <Door><AttachedToWall idref='FoundationWall1'/><Area>8.0</Area>\
+                     <Azimuth>0</Azimuth><RValue>4.4</RValue></Door>\
+                     <Door><AttachedToWall idref='FoundationWall1'/><Area>14.0</Area>\
+                     <Azimuth>90</Azimuth><RValue>4.4</RValue></Door>";
+        let xml = base
+            .replace("</Walls>", &format!("{party_wall}</Walls>"))
+            .replace("</Doors>", &format!("{doors}</Doors>"));
+        let building = crate::hpxml::parse_hpxml_str(&xml).expect("the fixture parses");
+        let unidentified_doors: Vec<_> = building
+            .boundaries
+            .iter()
+            .filter(|b| b.boundary_type == BoundaryType::Door && b.id == "unknown")
+            .collect();
+        assert_eq!(
+            unidentified_doors.len(),
+            2,
+            "only the adiabatic party door is dropped"
+        );
+        for door in &unidentified_doors {
+            assert_eq!(door.interior_zone, Some(ZoneType::Conditioned));
+            assert_eq!(door.exterior_zone, Some(ZoneType::Outdoor));
+        }
+        let above = building
+            .boundaries
+            .iter()
+            .find(|b| b.id == "FoundationWall1__above_grade")
+            .expect("the above-grade sibling is emitted");
+        let ft2 = 0.092_903_04;
+        assert!(
+            (above.subsurface_area_m2 - 22.0 * ft2).abs() < 1e-9,
+            "each kept door contributes its own area to the above-grade strip"
+        );
     }
 
     /// Site soil properties parsed from `<Site><Soil>` reach the `Building`.

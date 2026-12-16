@@ -3506,7 +3506,8 @@ off from it by insulation above it, matching OpenStudio-HPXML's
 Second, an eligible `BoundaryType::Slab` surface in StarMesh mode receives
 the exact Schur/Norton injection of its floating surface node
 (`BuildingRC::surface_schur_maps`): the reduced weights `W_I` and the
-Thevenin terms are computed once at assembly from one `G_FF` LU solve, the
+Thevenin terms are computed once at assembly using one `G_FF` LU
+factorization per component and one solve per mapped surface, the
 slab's existing input column is filled with `W_I[:, s] / C_i`, and its
 interior radiant fraction is one so solar and radiant ports deposit once
 into that column. This replaces the two-path convection-only divider,
@@ -3537,9 +3538,11 @@ pre-buoyancy input vector rides the thermal snapshot
 (`floor_buoyancy_pre_u`) so the first post-restore ideal-capacity solve
 matches the continuous run, which bumps `CHECKPOINT_VERSION` to 33 and the
 thermal snapshot schema to 4. Design-day window solar follows the same
-prepared interior distribution as the runtime, and equipment autosizing runs
-the same projection and ideal-capacity fold against a scratch copy of the
-solver, so the sizing includes the upward transfer the runtime delivers.
+prepared interior distribution as the runtime, and design-day equipment
+autosizing (`autosize_design_day_heating` / `autosize_design_day_cooling`)
+runs the same projection and ideal-capacity fold against a scratch copy of
+the solver, so design-day sizing includes the upward transfer the runtime
+delivers (the linear `dc_gain_autosize` entry points stay unchanged).
 
 ## ASHRAE 152 DSE is the sole HPXML duct-leakage infiltration owner
 

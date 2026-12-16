@@ -863,12 +863,8 @@ impl ThermalSolver {
     /// column (which the caller adjusts in place).
     fn floor_buoyancy_base_next_into(&mut self, u: &DVector<f64>) {
         let n_states = self.model.state_dim();
-        self.floor_buoyancy_d_agg.clear();
-        self.floor_buoyancy_d_agg.resize(n_states, 0.0);
-        for &(state_idx, d, _) in &self.coupling_buf {
-            if state_idx < n_states {
-                self.floor_buoyancy_d_agg[state_idx] += d;
-            }
+        if self.floor_buoyancy_d_agg.len() != n_states {
+            self.floor_buoyancy_d_agg.resize(n_states, 0.0);
         }
         // The base (pre-transfer) next-step state: the balance is defined on
         // the difference this operator produces, not on the current state.

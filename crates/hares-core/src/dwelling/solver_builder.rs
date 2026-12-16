@@ -1699,7 +1699,7 @@ pub(crate) fn build_default_solvers(
             continue;
         };
         let abs_cos_tilt = cos_tilt.abs();
-        let c_up_w_m2_k43 = 9.482 / (7.238 - abs_cos_tilt);
+        let c_up_w_m2_k43 = hares_physics::film_coefficients::tarp_upward_coeff(abs_cos_tilt);
         let h_static_w_m2_k = 1.0 / sb.r_film_int_m2_k_w;
         let cross_surface_inputs: Vec<(usize, f64)> = schur
             .map

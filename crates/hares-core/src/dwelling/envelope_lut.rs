@@ -102,11 +102,20 @@ pub fn convert_building_boundaries(
     let mut lut_provenance = Vec::with_capacity(building.boundaries.len());
     let mut warnings = Vec::new();
 
-    // Resolve every ground-coupled foundation wall's ISO 13370 steady-state and
-    // whole-basement group periodic model before the boundary loop, so a
-    // connected wall always receives its slab's `d_t` and the group's
-    // equivalent depth regardless of XML document order.
-    let ground_foundation_walls = resolve_ground_foundation_walls(building)?;
+    // Resolve every slab and ground-coupled foundation wall's ISO 13370 model
+    // once before the boundary loop, so a connected wall always receives its
+    // slab's `d_t` and the group's equivalent depth regardless of XML document
+    // order, and the boundary loop reuses each slab's resolved model directly.
+    let mut resolved_slabs = std::collections::HashMap::new();
+    for (index, bd) in building.boundaries.iter().enumerate() {
+        if bd.boundary_type != BoundaryType::Slab {
+            continue;
+        }
+        let resolved = resolve_slab_ground(building, bd)
+            .map_err(|err| HaresError::Dwelling(format!("slab boundary '{}': {err}", bd.id)))?;
+        resolved_slabs.insert(index, resolved);
+    }
+    let ground_foundation_walls = resolve_ground_foundation_walls(building, &resolved_slabs)?;
 
     for (boundary_index, bd) in building.boundaries.iter().enumerate() {
         let interior_zone_idx =
@@ -201,8 +210,13 @@ pub fn convert_building_boundaries(
         let (precomputed_rc, precomputed_lut, precomputed_warnings) = if bd.boundary_type
             == BoundaryType::Slab
         {
-            let (ground_input, thermal) = resolve_slab_ground(building, bd)
-                .map_err(|err| HaresError::Dwelling(format!("slab boundary '{}': {err}", bd.id)))?;
+            let (ground_input, thermal) =
+                resolved_slabs.remove(&boundary_index).ok_or_else(|| {
+                    HaresError::Dwelling(format!(
+                        "slab boundary '{}' has no resolved ISO 13370 model",
+                        bd.id
+                    ))
+                })?;
             slab_ground_depth_m = Some(thermal.effective_ground_depth_m);
             reported_r_total_m2_k_w = Some(thermal.r_total_m2_k_w);
             let layers = slab_ground_layers(&ground_input, &thermal);
@@ -753,6 +767,7 @@ fn shared_slab_value(
 /// per connected slab/basement group.
 fn resolve_ground_foundation_walls(
     building: &Building,
+    resolved_slabs: &std::collections::HashMap<usize, (SlabGroundInput, SlabGroundThermal)>,
 ) -> super::Result<std::collections::HashMap<usize, GroundWallThermal>> {
     use hares_input::hpxml::{BoundaryType, ZoneType};
 
@@ -763,12 +778,13 @@ fn resolve_ground_foundation_walls(
         FoundationGroundGroup,
         Vec<ConnectedSlabGround>,
     > = std::collections::HashMap::new();
-    for bd in &building.boundaries {
+    for (index, bd) in building.boundaries.iter().enumerate() {
         if bd.boundary_type != BoundaryType::Slab {
             continue;
         }
-        let (ground_input, thermal) = resolve_slab_ground(building, bd)
-            .map_err(|err| HaresError::Dwelling(format!("slab boundary '{}': {err}", bd.id)))?;
+        let Some((ground_input, thermal)) = resolved_slabs.get(&index) else {
+            continue;
+        };
         if let Some(group) = slab_ground_group(bd) {
             slab_groups
                 .entry(group)

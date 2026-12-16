@@ -2594,7 +2594,8 @@ the references' differing scopes.
 - **HARES behavior (since this change):** an eligible `BoundaryType::Slab`
   surface with interior wiring in StarMesh mode receives the exact
   Schur/Norton injection of its floating surface node
-  (`BuildingRC::surface_schur_maps`): one `G_FF` LU solve at assembly yields
+  (`BuildingRC::surface_schur_maps`): one `G_FF` LU factorization per
+  component and one solve per mapped surface at assembly yield
   `W_I`, `M_FE`, and the Thevenin terms, the slab's existing input column is
   filled with `W_I[:, s] / C_i`, and its interior radiant fraction is one so
   the solar and radiant ports deposit once. The zone-air balance accounting
@@ -2610,8 +2611,8 @@ the references' differing scopes.
   stratification are untouched; `ScriptF`, every non-slab surface, dirt and
   unconditioned slabs, and the synthetic BESTEST `Floor` boundaries keep the
   established divider. Design-day window solar follows the same prepared
-  interior distribution, and sizing applies the projection and ideal-capacity
-  fold against a scratch solver.
+  interior distribution, and design-day sizing applies the projection and
+  ideal-capacity fold against a scratch solver.
 - **Justification:** class (b) with a class (a) component. The omitted
   radiation path and the never-engaged upward convection were HARES defects;
   the deeper upstream reference is EnergyPlus's full surface convection

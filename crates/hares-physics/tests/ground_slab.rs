@@ -10,9 +10,9 @@
 //! residential geometries.
 //!
 //! The below-grade foundation wall suite pins the clause 7.3.3 steady-state
-//! transmittance and the Annex H whole-basement group periodic coupling to the
-//! shallow, deep, and R-10 worked oracles, and proves the `min(d_t, d_w)`
-//! branch, group conservation, and fail-closed input handling.
+//! transmittance and the Annex H whole-basement group periodic coupling to
+//! shallow, deep, and R-10 formula regression pins, and proves the
+//! `min(d_t, d_w)` branch, group conservation, and fail-closed input handling.
 //!
 //! The ASHRAE 90.1 reference values are the tabulated `Btu/(h*ft*F)` factors
 //! converted to SI, checked against every populated row.
