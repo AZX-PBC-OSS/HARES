@@ -13,6 +13,27 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Changed: PV roof attachment and mount location. A PV array now attaches
+  to the roof with the largest remaining area among the roofs tied on the
+  smallest summed orientation difference, instead of the first roof in
+  boundary order, so a flat array on a building with a small flat garage
+  roof declared before a larger main roof shades the main roof and no
+  longer trips the roof-coverage error. A flat roof or flat array (tilt at
+  or below `1e-6` degrees) matches independently of azimuth, explicit
+  attachments reserve their collector area before automatic placement,
+  automatic attachment runs largest capacity first, and unattached-array
+  warnings emit in declaration order. New: PV mount location. The HPXML
+  `PVSystem/Location` element and a typed `mount_location` field on the PV
+  configs (`roof` by default, `ground` or `other`) detach an array from the
+  roofs entirely, a non-roof mount assembles with zero warnings even when
+  its collector area exceeds every roof's, an unresolvable location such as
+  `wall` fails HPXML parsing, and a non-roof mount carrying a roof
+  attachment fails configuration closed across the typed configs, every
+  override channel and the hybrid PV-battery form. Two golden manifests
+  re-capture and the other ten, together with the OCHRE parity corpus, stay
+  bitwise identical; the measured deltas are in
+  [docs/python.md](docs/python.md) under "Numeric changes".
+
 - Changed: a declared HPXML heating or cooling load fraction no longer
   scales an HVAC unit's runtime delivered output or metered input. A zone
   and axis served by several systems, or by one partial system, is served

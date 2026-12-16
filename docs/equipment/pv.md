@@ -59,16 +59,29 @@ deserialization error (there is no `array_count` / `array_0_*` dialect).
 - Each array's (tilt, azimuth) quantized to a `surface_id` for irradiance lookup
 - Module types: Standard (gamma=-0.0047/C), Premium (-0.0035), ThinFilm (-0.0020)
 
-### Roof attachment
+### Mount location and roof attachment
 
-Assembly (`crates/hares-core/src/dwelling/mod.rs`, `attach_pv_to_roofs`)
-attaches a single-array PV to the closest matching roof within 15 deg of
-azimuth and 10 deg of tilt (an omnidirectional roof matches by tilt alone,
-within 10 deg), unless the typed config or an override explicitly names
-`attached_boundary_id` (an explicit `null` detaches it). Multi-array PVs
-(`arrays.is_some()`, including a
-single-element list) are never auto-attached; each `PvArraySpec` carries its own
-`attached_boundary_id`.
+The top-level `mount_location` is `roof` by default, or `ground` or `other`.
+HPXML reads the same values from `PVSystem/Location`, defaulting an omitted
+element to `roof` and rejecting any other value. Ground and other mounts stay
+detached without an attachment warning. Pairing either with an explicit roof
+attachment is a configuration error; set the mount to `roof` or clear the
+attachment with `attached_boundary_id: null`.
+
+For a roof-mounted single-array PV, assembly
+(`crates/hares-core/src/dwelling/mod.rs`, `attach_pv_to_roofs`) considers roofs
+within 15 deg of azimuth and 10 deg of tilt. An omnidirectional roof, a flat
+roof, or a flat array (tilt at or below `1e-6` deg) matches independently of
+azimuth. Among roofs tied on the smallest summed orientation difference, the
+array attaches to the one with the largest remaining area. Explicit
+attachments reserve their collector area first, and automatic placement runs
+largest capacity first. A present `attached_boundary_id` in the typed config
+takes control of the binding. An override that names the field also takes
+control, including an explicit `null`, which detaches the array.
+Unattached-array warnings follow declaration order.
+
+Multi-array PVs (`arrays.is_some()`, including a single-element list) are never
+auto-attached; each `PvArraySpec` carries its own `attached_boundary_id`.
 
 Roster mutations (`add`, `remove`, `replace`, `clear`) rebuild the PV irradiance
 surface suffix and reconcile roof coverage from the live roster only after
@@ -436,8 +449,8 @@ PV supports full reactive control with unified sign convention per [power-factor
 **Control precedence** (highest first):
 
 1. `q_setpoint_var` (from `ReactiveSetpoint` or `PowerSetpoint.reactive_power_var`) - absolute override
-2. PowerFactorSetpoint-updated `power_factor` — clears the `q_setpoint` override (`None`), future steps use updated pf
-3. Baseline `PvConfig.power_factor` (default 1.0) — `Q = -|P_gen| · tan(acos(pf))` (generating PV at pf < 1 supplies vars to the bus, making bus Q negative)
+2. PowerFactorSetpoint-updated `power_factor`: clears the `q_setpoint` override (`None`), future steps use updated pf
+3. Baseline `PvConfig.power_factor` (default 1.0): `Q = -|P_gen| · tan(acos(pf))` (generating PV at pf < 1 supplies vars to the bus, making bus Q negative)
 
 **Sign convention**: The default pf=1.0 path produces Q=0 (unchanged from pre-PF behaviour). At pf < 1, the baseline produces negative bus Q because a generating inverter supplies vars. The `ReactiveSetpoint` passes through as-commanded with no sign flip.
 
@@ -515,7 +528,7 @@ not surfaced to callers.
 ## Grid Outage Behaviour
 
 IEEE 1547 anti-islanding: on a de-energized bus the grid-following inverter
-trips — no AC export, no DC extraction, no vars. When the home is islanded
+trips: no AC export, no DC extraction, no vars. When the home is islanded
 on a grid-forming source (battery/generator), the bus stays energized and PV
 keeps producing. PV itself is never an island source. See
 [outage-behavior.md](../outage-behavior.md).

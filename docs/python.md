@@ -1238,6 +1238,40 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-16: PV roof attachment follows the envelope's own orientation.
+  A PV array now attaches to the roof with the largest remaining area among
+  the roofs tied on the smallest summed orientation difference (previously
+  the first roof in boundary order), a flat roof or flat array (tilt at or
+  below `1e-6` degrees) matches independently of azimuth, explicit
+  attachments reserve their collector area before automatic placement, and
+  automatic attachment runs largest capacity first. The HPXML
+  `PVSystem/Location` element and the typed `mount_location` field resolve
+  to a mount location that can detach an array from the roofs entirely
+  (`ground` or `other`), and a non-roof mount carrying a roof attachment
+  fails configuration closed. See `docs/PHYSICS_DECISIONS.md`, "PV roof
+  attachment and coverage follow the envelope's own orientation".
+
+  Only two manifests re-capture, both carrying the same building whose flat
+  7 kW array moves from the small garage roof (41.5 % coverage) to the
+  main roof it shades more lightly (10.8 % coverage):
+  `consumer_shape_900s` and `fleet_mixed_offset`. The array's gross
+  electrical generation is bitwise identical (0-ULP) in both; only the
+  shaded building's thermal columns move. Measured base-to-head movements:
+  `consumer_shape_900s` heating `1430.25` to `1442.20 kWh` (`+11.95 kWh`),
+  cooling `4506.39` to `4451.14 kWh` (`-55.25 kWh`), and
+  `envelope_loads_kwh.opaque_conduction_kwh` `-3567.05` to `-3568.60 kWh`
+  (`-1.55 kWh`); `fleet_mixed_offset` home 2 heating `45.95` to `46.28 kWh`
+  (`+0.34 kWh`) and `envelope_loads_kwh.opaque_conduction_kwh` `-15.77` to
+  `-15.66 kWh` (`+0.11 kWh`); the fixture's January week delivers no
+  cooling, so its cooling metric stays `0.00 kWh`.
+
+  The other ten manifests (default and DST) stay bitwise identical (0-ULP),
+  and all 13 Rust OCHRE parity-corpus outputs are 0-ULP identical between
+  the pre-fix baseline and this tree, proved by a paired bitwise comparison
+  of the baseline and candidate outputs kept by `PARITY_KEEP_OUTPUT`
+  (identical schemas, row counts and null masks, bitwise-identical values
+  in every column). `CHECKPOINT_VERSION` (`33`) is unchanged.
+
 - 2026-12-16: a declared HPXML load fraction no longer scales an HVAC
   unit's runtime delivery or meter. A `(zone, axis)` served by several
   systems, or by one partial system, is planned once at roster freeze:
