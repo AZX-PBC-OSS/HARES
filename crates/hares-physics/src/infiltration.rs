@@ -181,7 +181,8 @@ pub fn ela_infiltration(
     wind_speed_m_s: f64,
 ) -> f64 {
     let ela_cm2 = ela_m2 * M2_TO_CM2;
-    let driver = (stack_coeff * delta_t_c.abs() + wind_coeff * wind_speed_m_s.powi(2)).max(0.0);
+    let driver =
+        (stack_coeff * delta_t_c.abs() + wind_coeff * (wind_speed_m_s * wind_speed_m_s)).max(0.0);
     (ela_cm2 * LPS_PER_CM2_TO_M3PS_PER_CM2) * driver.sqrt()
 }
 
@@ -490,7 +491,8 @@ pub fn aim2_coefficients_from_ach50(params: &Aim2Params) -> Aim2Coefficients {
     let x_i_raw = (leak_ceil - leak_floor) * (1.0 - y_i);
 
     // Step 3: Stack factor -- Walker & Wilson (1998) Eq. 9-12
-    let m_o = (x_i_raw + (2.0 * n_i + 1.0) * y_i).powi(2) / (2.0 - r_i);
+    let m_o_num = x_i_raw + (2.0 * n_i + 1.0) * y_i;
+    let m_o = m_o_num * m_o_num / (2.0 - r_i);
     // The distribution clamps' firings are counted, never silent.
     #[cfg(feature = "observe")]
     if m_o > 1.0 {
@@ -508,10 +510,11 @@ pub fn aim2_coefficients_from_ach50(params: &Aim2Params) -> Aim2Coefficients {
         let x_c =
             r_i + (2.0 * (1.0 - r_i - y_i)) / (n_i + 1.0) - 2.0 * y_i * libm::pow(z_f - 1.0, n_i);
         // Additive flue function (Eq. 12)
+        let x_c_delta = x_c - x_i_raw;
         n_i * y_i
             * libm::pow(z_f - 1.0, (3.0 * n_i - 1.0) / 3.0)
             * (1.0
-                - (3.0 * (x_c - x_i_raw).powi(2) * libm::pow(r_i, 1.0 - n_i)) / (2.0 * (z_f + 1.0)))
+                - (3.0 * (x_c_delta * x_c_delta) * libm::pow(r_i, 1.0 - n_i)) / (2.0 * (z_f + 1.0)))
     } else {
         0.0
     };
@@ -539,13 +542,15 @@ pub fn aim2_coefficients_from_ach50(params: &Aim2Params) -> Aim2Coefficients {
         let r_x = 1.0 - r_i * (n_i / 2.0 + 0.2); // Eq. 21
         let y_x = 1.0 - y_i / 4.0; // Eq. 22
         let x_s = (1.0 - r_i) / 5.0 - 1.5 * y_i; // Eq. 24
-        let x_x = 1.0 - libm::pow(((x_i - x_s) / (2.0 - r_i)).powi(2), 0.75); // Eq. 23
+        let x_ratio = (x_i - x_s) / (2.0 - r_i);
+        let x_x = 1.0 - libm::pow(x_ratio * x_ratio, 0.75); // Eq. 23
         0.19 * (2.0 - n_i) * x_x * r_x * y_x // Eq. 20
     } else {
         // Non-crawlspace wind factor (Eq. 15-19)
         let j_i = (x_i_raw + r_i + 2.0 * y_i) / 2.0;
+        let j_i2 = j_i * j_i;
         0.19 * (2.0 - n_i) * (1.0 - libm::pow((x_i_raw + r_i) / 2.0, 1.5 - y_i))
-            - y_i / 4.0 * (j_i - 2.0 * y_i * j_i.powi(4))
+            - y_i / 4.0 * (j_i - 2.0 * y_i * (j_i2 * j_i2))
     };
 
     // Step 6: Wind coefficient Cw -- pure SI

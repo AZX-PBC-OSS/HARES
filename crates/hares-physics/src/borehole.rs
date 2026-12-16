@@ -357,7 +357,8 @@ pub fn borehole_resistance_first_order_multipole(config: &BoreholeConfig) -> f64
     let p = compute_multipole_params(config);
     let k_g_eff = k_g.max(f64::MIN_POSITIVE);
 
-    let theta1_4 = p.theta1.powi(4);
+    let theta1_2 = p.theta1 * p.theta1;
+    let theta1_4 = theta1_2 * theta1_2;
     let one_minus_theta1_4 = 1.0 - theta1_4;
 
     // Final term 1: ln(θ₂ / (2 · θ₁ · (1 − θ₁⁴)^σ))
@@ -366,7 +367,9 @@ pub fn borehole_resistance_first_order_multipole(config: &BoreholeConfig) -> f64
 
     // Numerator of final term 2: θ₃² · [1 − 4σ·θ₁⁴ / (1 − θ₁⁴)]²
     let inner_num = 1.0 - (4.0 * p.sigma * theta1_4) / one_minus_theta1_4;
-    let num_ft2 = p.theta3.powi(2) * inner_num.powi(2);
+    let theta3_2 = p.theta3 * p.theta3;
+    let inner_num2 = inner_num * inner_num;
+    let num_ft2 = theta3_2 * inner_num2;
 
     // Denominator of final term 2: (1+β)/(1−β) + θ₃²·[1 + 16σ·θ₁⁴ / (1−θ₁⁴)²]
     let den_ft2_pt1 = if (1.0 - p.beta).abs() > f64::EPSILON {
@@ -376,7 +379,7 @@ pub fn borehole_resistance_first_order_multipole(config: &BoreholeConfig) -> f64
         f64::MAX
     };
     let den_ft2_pt2 =
-        p.theta3.powi(2) * (1.0 + (16.0 * p.sigma * theta1_4) / one_minus_theta1_4.powi(2));
+        theta3_2 * (1.0 + (16.0 * p.sigma * theta1_4) / (one_minus_theta1_4 * one_minus_theta1_4));
     let den_ft2 = den_ft2_pt1 + den_ft2_pt2;
 
     let ft2 = if den_ft2.abs() > f64::EPSILON {
@@ -556,7 +559,7 @@ fn g_function(tau: f64, rb_over_h: f64) -> f64 {
     }
     // ILS g-function argument: with t = τ t_s = τ H² / (9α),
     // x = rb² / (4αt) = (9/4) (rb/H)² / τ
-    let x = (9.0 / 4.0) * rb_over_h.powi(2) / tau.max(f64::MIN_POSITIVE);
+    let x = (9.0 / 4.0) * (rb_over_h * rb_over_h) / tau.max(f64::MIN_POSITIVE);
     if x > 700.0 {
         // e^{-x} → 0, E₁ is negligible
         return 0.0;
@@ -603,7 +606,7 @@ impl BoreholeGFunctionModel {
             DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY / SECONDS_PER_DAY
         };
         // Eskilson (1987): characteristic time t_s = H² / (9α)
-        let ts_s = config.borehole_depth_m.powi(2) / (9.0 * diffusivity_m2_per_s);
+        let ts_s = config.borehole_depth_m * config.borehole_depth_m / (9.0 * diffusivity_m2_per_s);
         let rb_over_h = config.borehole_radius_m / config.borehole_depth_m;
         let rb_per_unit_length = borehole_resistance_per_unit_length(&config);
 
@@ -942,6 +945,11 @@ mod tests {
         for &(r, tau, expected) in CASES {
             let x = (9.0 / 4.0) * r.powi(2) / tau;
             let actual = g_function(tau, r);
+            assert_eq!(
+                actual.to_bits(),
+                (0.5 * exp_int_e1(x)).to_bits(),
+                "the aspect-ratio square changed at tau={tau}, r={r}"
+            );
             let tol = if x <= 1.0 {
                 4.0 * f64::EPSILON * expected.abs()
             } else {

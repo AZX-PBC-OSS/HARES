@@ -3338,7 +3338,8 @@ pub(crate) fn assembly_framing_factor(
     // The (16/spacing)² scaling reduces the misc term for wider spacing
     // to approximate advanced framing provisions (lighter headers,
     // fewer corner assemblies) that accompany lower stud density.
-    let ff_misc = 0.09 * (16.0 / stud_spacing_in).powi(2);
+    let spacing_ratio = 16.0 / stud_spacing_in;
+    let ff_misc = 0.09 * (spacing_ratio * spacing_ratio);
 
     (ff_studs + ff_plates + ff_misc).clamp(0.10, 0.35)
 }
@@ -12166,6 +12167,13 @@ mod tests {
     #[test]
     fn assembly_framing_factor_2x4_24oc_advanced_8ft_wall() {
         let ff = assembly_framing_factor(1.5, 24.0, 96.0);
+        let expected =
+            (1.5 / 24.0 + 3.0 * 1.5 / 96.0 + 0.09 * (16.0 / 24.0_f64).powi(2)).clamp(0.10, 0.35);
+        assert_eq!(
+            ff.to_bits(),
+            expected.to_bits(),
+            "the spacing-ratio square must preserve the legacy bits"
+        );
         assert!(
             (ff - 0.15).abs() < 5.0 * 0.15 / 100.0,
             "2×4 at 24\" OC advanced should be within 5% of 0.15, got {ff:.4}"

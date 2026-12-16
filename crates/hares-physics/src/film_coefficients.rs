@@ -579,8 +579,9 @@ pub fn film_resistances(
         }
         let delta_t = delta_t_unfloored.max(0.1);
         let h_natural = tarp_h_natural(tilt_deg, delta_t, above_hotter_ext);
-        let h_glass =
-            (h_natural.powi(2) + (3.40 * libm::pow(avg_wind_speed_m_s, 0.75)).powi(2)).sqrt();
+        let h_natural2 = h_natural * h_natural;
+        let wind_term = 3.40 * libm::pow(avg_wind_speed_m_s, 0.75);
+        let h_glass = (h_natural2 + wind_term * wind_term).sqrt();
         let h_forced = roughness.factor() * (h_glass - h_natural);
         // Floor the exterior convection coefficient to 1.0 W/(m²·K) — the
         // natural convection floor for a vertical surface at ΔT ≈ 0.4°C

@@ -372,7 +372,7 @@ fn normal_standard(rng: &mut ChaCha8Rng) -> f64 {
     let u1 = open_unit(rng);
     let u2: f64 = rng.random::<f64>();
     let r = libm::sqrt(-2.0 * libm::log(u1));
-    r * (2.0 * std::f64::consts::PI * u2).cos()
+    r * libm::cos(2.0 * std::f64::consts::PI * u2)
 }
 
 /// A uniform draw on the open interval (0, 1]: the uniform sampler yields

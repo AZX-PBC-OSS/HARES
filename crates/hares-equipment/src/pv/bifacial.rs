@@ -270,8 +270,8 @@ struct GroundViewFactorGeometry {
 
 impl GroundViewFactorGeometry {
     fn new(front_tilt_rad: f64, ground_clearance_m: f64, module_length_m: f64) -> Self {
-        let cos_beta = front_tilt_rad.cos();
-        let sin_beta = front_tilt_rad.sin();
+        let cos_beta = libm::cos(front_tilt_rad);
+        let sin_beta = libm::sin(front_tilt_rad);
         let sky_view_factor = (1.0 - cos_beta) / 2.0;
         let rear_tilt_rad = super::config::opposite_tilt_rad(front_tilt_rad);
         let total_ground_view_factor = (1.0 + cos_beta) / 2.0;
@@ -358,7 +358,7 @@ impl GroundViewFactorModel {
 
         // Direct beam reaches the rear only when the sun is behind the front
         // plane; the rear incidence angle is the supplement of the front one.
-        let cos_rear_aoi = -inputs.front_aoi_rad.cos();
+        let cos_rear_aoi = -libm::cos(inputs.front_aoi_rad);
         let beam = if cos_rear_aoi > 0.0 {
             inputs.dni_w_m2
                 * cos_rear_aoi

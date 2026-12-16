@@ -326,7 +326,7 @@ pub const STEFAN_BOLTZMANN: f64 = 5.670_374_419e-8;
 #[must_use]
 #[inline]
 pub fn linearised_h_rad(emissivity: f64, t_kelvin: f64) -> f64 {
-    4.0 * emissivity * STEFAN_BOLTZMANN * t_kelvin.powi(3)
+    4.0 * emissivity * STEFAN_BOLTZMANN * (t_kelvin * t_kelvin * t_kelvin)
 }
 
 /// Celsius to Kelvin offset (K).
@@ -785,6 +785,18 @@ mod tests {
             h_hot > h_cold,
             "h_rad should increase with temperature: h_cold={h_cold:.4}, h_hot={h_hot:.4}"
         );
+    }
+
+    #[test]
+    fn linearised_h_rad_preserves_legacy_cube_bits() {
+        for t_kelvin in [263.15_f64, 293.15, 295.0, 333.15] {
+            let expected = 4.0 * 0.90 * STEFAN_BOLTZMANN * t_kelvin.powi(3);
+            assert_eq!(
+                linearised_h_rad(0.90, t_kelvin).to_bits(),
+                expected.to_bits(),
+                "the cubic arithmetic changed at {t_kelvin} K"
+            );
+        }
     }
 
     #[test]

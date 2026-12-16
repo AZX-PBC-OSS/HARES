@@ -126,7 +126,7 @@ impl PvIamConfig {
         let model = match self {
             Self::None {} => IamModel::None,
             Self::MartinRuiz { a_r } => IamModel::MartinRuiz {
-                inv_denom: 1.0 / (1.0 - (-1.0 / a_r).exp()),
+                inv_denom: 1.0 / (1.0 - libm::exp(-1.0 / a_r)),
                 c1: 4.0 / (3.0 * std::f64::consts::PI),
                 c2: 0.5 * a_r - 0.154,
                 a_r: *a_r,
@@ -240,7 +240,7 @@ impl ResolvedIam {
                 if !aoi_rad.is_finite() || aoi_rad >= std::f64::consts::FRAC_PI_2 {
                     return 0.0;
                 }
-                (1.0 - (-aoi_rad.cos() / a_r).exp()) * inv_denom
+                (1.0 - libm::exp(-libm::cos(aoi_rad) / a_r)) * inv_denom
             }
             IamModel::Physical { n, k_l, tau0 } => {
                 if !aoi_rad.is_finite() || aoi_rad >= std::f64::consts::FRAC_PI_2 {
@@ -264,7 +264,7 @@ impl ResolvedIam {
             IamModel::None => 1.0,
             IamModel::MartinRuiz { a_r, c1, c2, .. } => {
                 let x = martin_ruiz_diffuse_term(tilt_rad);
-                1.0 - (-(c1 * x + c2 * x * x) / a_r).exp()
+                1.0 - libm::exp(-(c1 * x + c2 * x * x) / a_r)
             }
             IamModel::Physical { .. } | IamModel::Tabulated { .. } => {
                 self.beam(brandemuehl_beckman_angle(tilt_rad, Component::Diffuse))
@@ -279,7 +279,7 @@ impl ResolvedIam {
             IamModel::None => 1.0,
             IamModel::MartinRuiz { a_r, c1, c2, .. } => {
                 let y = martin_ruiz_ground_term(tilt_rad);
-                1.0 - (-(c1 * y + c2 * y * y) / a_r).exp()
+                1.0 - libm::exp(-(c1 * y + c2 * y * y) / a_r)
             }
             IamModel::Physical { .. } | IamModel::Tabulated { .. } => {
                 self.beam(brandemuehl_beckman_angle(tilt_rad, Component::Ground))
@@ -291,8 +291,8 @@ impl ResolvedIam {
 /// The De Soto, Klein & Beckman (2006) unpolarized cover transmittance at an
 /// angle of incidence `[rad]`, singularity-free down to `theta = 0`.
 fn physical_tau(k_l: f64, n: f64, aoi_rad: f64) -> f64 {
-    let cos_theta = aoi_rad.cos();
-    let sin_theta = aoi_rad.sin();
+    let cos_theta = libm::cos(aoi_rad);
+    let sin_theta = libm::sin(aoi_rad);
     let cos_theta_t = (1.0 - sin_theta * sin_theta / (n * n)).max(0.0).sqrt();
     let rs_num = cos_theta - n * cos_theta_t;
     let rs_den = cos_theta + n * cos_theta_t;
@@ -300,19 +300,19 @@ fn physical_tau(k_l: f64, n: f64, aoi_rad: f64) -> f64 {
     let rp_den = n * cos_theta + cos_theta_t;
     let r_s = (rs_num / rs_den) * (rs_num / rs_den);
     let r_p = (rp_num / rp_den) * (rp_num / rp_den);
-    let beer_lambert = (-k_l / cos_theta_t).exp();
+    let beer_lambert = libm::exp(-k_l / cos_theta_t);
     beer_lambert * (1.0 - 0.5 * (r_s + r_p))
 }
 
 /// The Martin & Ruiz angle-integrated sky-diffuse term `X(beta)`, exact at
 /// both endpoints through the complementary ground term.
 fn martin_ruiz_diffuse_term(tilt_rad: f64) -> f64 {
-    tilt_rad.sin() + martin_ruiz_ground_ratio(std::f64::consts::PI - tilt_rad)
+    libm::sin(tilt_rad) + martin_ruiz_ground_ratio(std::f64::consts::PI - tilt_rad)
 }
 
 /// The Martin & Ruiz angle-integrated ground-reflected term `Y(beta)`.
 fn martin_ruiz_ground_term(tilt_rad: f64) -> f64 {
-    tilt_rad.sin() + martin_ruiz_ground_ratio(tilt_rad)
+    libm::sin(tilt_rad) + martin_ruiz_ground_ratio(tilt_rad)
 }
 
 /// `(x - sin x) / (1 - cos x)`, the Martin & Ruiz ratio that is `0/0` at
@@ -322,7 +322,7 @@ fn martin_ruiz_ground_ratio(x: f64) -> f64 {
     if x < MARTIN_RUIZ_TAYLOR_THRESHOLD {
         x / 3.0 + x * x * x / 90.0
     } else {
-        (x - x.sin()) / (1.0 - x.cos())
+        (x - libm::sin(x)) / (1.0 - libm::cos(x))
     }
 }
 

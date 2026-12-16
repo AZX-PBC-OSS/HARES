@@ -21507,20 +21507,26 @@ latent_gain_fraction = 0.08
         );
     }
 
-    /// Warm-up capped at two days on a non-converging run records
-    /// `Ran { converged: false, days_run: 2 }` on the run health and pushes
-    /// exactly one warm-up warning naming the exceeding zones.
+    /// Warm-up capped at two days on a non-converging caller-driven run
+    /// records `Ran { converged: false, days_run: 2 }` on the run health and
+    /// pushes exactly one warm-up warning naming the exceeding zones.
     #[test]
     fn warmup_nonconvergence_recorded_and_warned() {
-        let mut dwelling = bestest_dwelling();
+        // The cz2a candidate is built with warm-up disabled, so the
+        // caller-driven warm-up starts from the construction state and is
+        // still transient after two replayed days: day 2's daily minimum
+        // temperature misses the default 0.4 C tolerance by more than 0.7 C,
+        // a margin no floating-point change can close.
+        let config = parity_candidate(
+            "cz2a_gas_furnace_ac_res_wh",
+            "2023-01-01T00:00:00-07:00",
+            3600,
+            hares_input::Warmup::Disabled,
+        );
+        let mut dwelling = Dwelling::from_config(config).expect("the candidate builds");
 
-        // A 0.0 °C temperature tolerance demands two bitwise-identical
-        // warm-up days' daily extremes: the stochastic dwelling never
-        // repeats a day bit for bit, so the run is non-converging by
-        // construction.
         let days = dwelling
             .run_warmup_converged(&hares_input::WarmupConfig {
-                temperature_tolerance_c: 0.0,
                 max_days: 2,
                 ..hares_input::WarmupConfig::default()
             })

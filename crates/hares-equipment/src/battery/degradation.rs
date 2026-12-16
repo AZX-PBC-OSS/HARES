@@ -582,7 +582,7 @@ impl DegradationState {
         let dq_li1 = if self.q_li1.abs() < 1e-5 && self.day_age > 0 {
             b1_eff / (self.day_age as f64).sqrt()
         } else if self.q_li1.abs() >= 1e-5 {
-            0.5 * b1_eff.powi(2) / self.q_li1
+            0.5 * (b1_eff * b1_eff) / self.q_li1
         } else {
             // day_age == 0: first day, skip to avoid division-by-zero
             0.0
@@ -1686,6 +1686,31 @@ mod tests {
             ds_cumulative.q_li1,
             sum_increments,
             (ds_cumulative.q_li1 - sum_increments).abs()
+        );
+    }
+
+    #[test]
+    fn calendar_sei_squared_branch_preserves_legacy_arithmetic_bits() {
+        let initial_q_li1 = 1e-3;
+        let mut state = DegradationState {
+            b1_accum: B1_REF,
+            sum_cell_temp_k: T_REF,
+            n_temp_samples: 1,
+            q_li1: initial_q_li1,
+            day_age: 2,
+            ..Default::default()
+        };
+        let b1_eff = B1_REF * tafel_b1_factor(0.5, T_REF);
+        let expected = initial_q_li1 + 0.5 * b1_eff.powi(2) / initial_q_li1;
+
+        state
+            .update_daily(&make_u_neg_table(), &RainflowCounter::default())
+            .expect("the squared calendar-SEI branch updates");
+
+        assert_eq!(
+            state.q_li1.to_bits(),
+            expected.to_bits(),
+            "the squared calendar-SEI increment changed its legacy bits"
         );
     }
 
