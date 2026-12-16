@@ -1181,6 +1181,65 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-16: ground-coupled envelope physics. A below-grade
+  `<FoundationWall>` resolves through a typed SI construction and the ISO
+  13370:2017 steady-state and whole-basement periodic wall model (with the
+  ground-coupled wall split into a below-grade boundary plus an outdoor
+  above-grade strip and the attached apertures reattached, and each member
+  wall of a mixed-basement group sized at its own steady-state burial depth),
+  a slab's whole-slab insulation sits below the concrete capacitor, the
+  StarMesh slab surface takes the exact Schur/Norton solar and radiant
+  injection, a floor warmer than the zone air gains the conservative TARP
+  upward buoyancy, and the floor heat-gain diagnostic includes the projected
+  floor-to-air transfer so `envelope_loads_kwh.opaque_conduction_kwh` and
+  `Floor Heat Gain - Indoor (W)` carry the same convection. The change
+  removes the legacy `Soil-12in` / `*FicR` over-coupling, so the
+  ground-coupled winter heating draw falls and the summer cooling draw rises
+  toward the physical value.
+
+  Nine of the eleven default manifests re-capture against `6e225b246`:
+  `consumer_shape_900s`, `der_pv_battery_900s`,
+  `der_pv_battery_ev_900s`, `economizer_shoulder_season`,
+  `fleet_mixed_offset`, `full_year_hourly`, `leap_year_february_900s`,
+  `month_boundary_billing_3600s`, and `weather_wrap_900s`; the DST
+  `full_year_900s_dst` re-captures under `-F dst`. Measured base-to-head
+  envelope-load movements (`6e225b246` to head): `full_year_hourly` heating
+  `8001.56` to `7955.35 kWh`, cooling `549.62` to `566.28 kWh`, and
+  `opaque_conduction_kwh` `-4222.79` to `-3113.38 kWh`;
+  `consumer_shape_900s` heating `1469.38` to `1430.25 kWh`, cooling
+  `4469.31` to `4506.39 kWh`, and `opaque_conduction_kwh` `-3475.15` to
+  `-3567.05 kWh`; `full_year_900s_dst` heating `10034.29` to `9984.69 kWh`,
+  cooling `363.45` to `384.70 kWh`, and `opaque_conduction_kwh` `-4575.64`
+  to `-3525.55 kWh`; `economizer_shoulder_season` heating `222.31` to
+  `219.53 kWh`, cooling `19.63` to `19.55 kWh`, and `opaque_conduction_kwh`
+  `-98.78` to `-80.14 kWh`; `month_boundary_billing_3600s` heating `652.02`
+  to `648.93 kWh` and `opaque_conduction_kwh` `-274.36` to `-235.12 kWh`;
+  `weather_wrap_900s` heating `283.60` to `282.72 kWh` and
+  `opaque_conduction_kwh` `-108.83` to `-101.15 kWh`;
+  `leap_year_february_900s` heating `192.60` to `191.97 kWh` and
+  `opaque_conduction_kwh` `-88.31` to `-71.66 kWh`; `der_pv_battery_900s`
+  now delivers `2.39 kWh` of cooling where the base delivered `0.00 kWh`
+  (moving cooling COP and seasonal EER from null to `2.5315` and `8.6380`,
+  and `opaque_conduction_kwh` from `-66.83` to `-41.66 kWh`);
+  `der_pv_battery_ev_900s` heating `8.01` to `7.94 kWh`, cooling `17.81` to
+  `18.59 kWh`, and `opaque_conduction_kwh` `-56.42` to `-23.82 kWh`; and
+  `fleet_mixed_offset` home 1 heating `69.64` to `68.08 kWh`
+  (`opaque_conduction_kwh` `-60.49` to `-54.99 kWh`) and home 2 heating
+  `50.19` to `45.95 kWh` (`opaque_conduction_kwh` `-11.66` to `-15.77 kWh`).
+  `fleet_same_offset_300s` (a building with neither a slab nor a
+  ground-coupled wall) and `resstock_2025_fleet` (three crawlspace homes
+  with no conditioned slab) stay bitwise identical. The `cz4a_ashp_hpwh`
+  pinned diagnostics snapshot
+  (`crates/hares-core/tests/fixtures/diagnostics_cz4a.csv`) is re-captured
+  against the combined SI `var` units and ground-model physics.
+
+  `CHECKPOINT_VERSION` moves from `32` to `33` and the thermal snapshot
+  schema from `3` to `4`: the snapshot now carries the pre-buoyancy input
+  vector `floor_buoyancy_pre_u`, so a v32 checkpoint is refused and a v33
+  continuous-versus-resumed run stays bitwise identical. The physics is
+  recorded in `docs/PHYSICS_DECISIONS.md` and `docs/alignment/DIVERGENCES.md`
+  D-048 and D-049.
+
 - 2026-12-16: ResStock CSV weather now evaluates at the barometric pressure of
   each dwelling's resolved site elevation instead of the parse-time sea-level
   placeholder. The simplified 8-column CSV carries no pressure column, so the

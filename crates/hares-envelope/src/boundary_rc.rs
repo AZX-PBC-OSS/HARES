@@ -15,7 +15,9 @@ use hares_types::HaresError;
 use crate::NodeId;
 #[cfg(debug_assertions)]
 use crate::rc_network::sorted_internal_nodes;
-use crate::rc_network::{RCNetwork, parallel_resistance};
+use crate::rc_network::{
+    FloatingNodeSchur, RCNetwork, floating_node_schur_maps, parallel_resistance,
+};
 
 // ── Physical constants ──────────────────────────────────────────────────────
 
@@ -1065,13 +1067,13 @@ pub struct BoundaryInput {
     /// read-back report, when it differs from the assembled RC network's own
     /// series.
     ///
-    /// A slab reports the ISO 13370 `R_fictitious + R_floor + R_si` here: the
-    /// RC network keeps the convection-only StarMesh interior film (its
-    /// radiation rides the zone star), while the ISO 13370 standard fixes the
-    /// reported surface resistance at 0.17 m²·K/W. `None` for every boundary
-    /// whose reported total is the assembled layer series plus films, which is
-    /// every boundary but a slab. Set by `building_to_boundary_inputs` in
-    /// `hares-core`.
+    /// A slab reports the ISO 13370 `R_fictitious + R_floor + R_si` here; a
+    /// below-grade foundation wall reports `R_fictitious + R_wall + R_si_wall`.
+    /// The RC network keeps the convection-only StarMesh interior film (its
+    /// radiation rides the zone star), while ISO 13370 fixes the reported
+    /// surface resistance at 0.17 m²·K/W for a slab and 0.13 m²·K/W for a wall.
+    /// `None` for every boundary whose reported total is the assembled layer
+    /// series plus films. Set by `building_to_boundary_inputs` in `hares-core`.
     pub reported_r_total_m2_k_w: Option<f64>,
     /// Whether this positive-area boundary used the default 2.5 m²·K/W R-value
     /// fallback because no usable R-value data was specified: no
@@ -1263,6 +1265,35 @@ pub struct BuildingRC {
     /// read-back agreement probe sums these edges.
     #[cfg(test)]
     pub(crate) resistances: HashMap<(NodeId, NodeId), f64>,
+    /// Per-boundary exact Schur-complement (Norton/Thevenin) reduction of the
+    /// boundary's floating interior surface node, keyed by boundary index.
+    ///
+    /// Populated in [`InteriorLwrMethod::StarMesh`] mode for every boundary
+    /// that carries an interior surface node (material-layer, precomputed,
+    /// window and fallback-R boundaries); empty in `ScriptF` mode, which has
+    /// no floating surface node. Callers reconstruct the true interior surface
+    /// temperature from these weights (state nodes, external driving nodes,
+    /// and the self and cross-surface source terms) instead of the
+    /// convection-only two-path divider.
+    pub surface_schur_maps: HashMap<usize, FloatingSurfaceSchurMap>,
+}
+
+/// The exact Schur-complement (Norton/Thevenin) reduction of one boundary's
+/// floating interior surface node, with all indices resolved against the
+/// assembled state vector and external driving columns.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FloatingSurfaceSchurMap {
+    /// `(state_row, M_FI[s, i])` pairs. By Laplacian symmetry these are also
+    /// the Norton injection weights `W_I[i, s]`: a unit source deposited at
+    /// this surface node injects `M_FI[s, i]` W into state row `i`.
+    pub state_weights: Vec<(usize, f64)>,
+    /// `(external_col, M_FE[s, e])` pairs.
+    pub ext_weights: Vec<(usize, f64)>,
+    /// Self Thevenin resistance `G_FF⁻¹[s, s]` [K/W].
+    pub r_th_k_w: f64,
+    /// `(sibling_boundary_idx, G_FF⁻¹[s, s'])` cross terms to the other mapped
+    /// surface nodes in the same connected block (a shared radiation star).
+    pub cross_r_th_k_w: Vec<(usize, f64)>,
 }
 
 // ── Interior LWR method ─────────────────────────────────────────────────────
@@ -1457,12 +1488,41 @@ fn same_zone_cut_error(bd_idx: usize, err: HaresError) -> String {
 /// Assemble the multi-layer RC network from pre-resolved boundary data.
 ///
 /// Returns the continuous-time state-space matrices and metadata needed
-/// to construct the thermal solver.
+/// to construct the thermal solver, computing StarMesh floating-surface
+/// Schur-complement maps for every floating surface boundary.
 pub fn assemble_building_rc(
     boundaries: &[BoundaryInput],
     n_zones: usize,
     zone_capacitances: &[f64],
     interior_lwr_method: InteriorLwrMethod,
+) -> Result<(BuildingRC, EnvelopeDiagnostics), String> {
+    assemble_building_rc_with_schur_targets(
+        boundaries,
+        n_zones,
+        zone_capacitances,
+        interior_lwr_method,
+        None,
+    )
+}
+
+/// Assemble the multi-layer RC network, optionally restricting StarMesh
+/// floating-surface Schur-complement maps to the listed boundary indices.
+///
+/// Passing `None` computes maps for every floating surface boundary (matching
+/// [`assemble_building_rc`]). Passing `Some(indices)` computes maps only for
+/// the listed boundaries, skipping Schur reduction completely when `indices`
+/// is empty.
+///
+/// When `schur_boundary_indices` is `Some(indices)`, each returned
+/// [`FloatingSurfaceSchurMap::cross_r_th_k_w`] includes only sibling targets
+/// that are also listed in `schur_boundary_indices`; unmapped floating
+/// boundaries in the same radiation star are omitted from `cross_r_th_k_w`.
+pub fn assemble_building_rc_with_schur_targets(
+    boundaries: &[BoundaryInput],
+    n_zones: usize,
+    zone_capacitances: &[f64],
+    interior_lwr_method: InteriorLwrMethod,
+    schur_boundary_indices: Option<&[usize]>,
 ) -> Result<(BuildingRC, EnvelopeDiagnostics), String> {
     let outdoor_node = NodeId(OUTDOOR_NODE_ID);
 
@@ -2143,6 +2203,56 @@ pub fn assemble_building_rc(
     // Ground nodes (GROUND_NODE_BASE + i) are all < OUTDOOR_NODE_ID,
     // so RCNetwork::from_elements will sort them: ground[0] < ground[1] < ... < outdoor.
 
+    // ── Floating-surface Schur-complement maps ──────────────────────────
+    //
+    // Before the star-mesh reduction discards the floating surface and star
+    // nodes, capture each interior surface node's exact Norton/Thevenin
+    // equivalent against the reduced network. Slab callers reconstruct the
+    // true surface temperature (including the self and cross-surface source
+    // terms) from these weights instead of the convection-only two-path
+    // divider. StarMesh only: ScriptF carries no floating surface node. The
+    // raw maps are NodeId-keyed here; they are resolved to state rows and
+    // external columns once `build_matrices` fixes that ordering below.
+    let mut schur_target_by_bd: Vec<(usize, NodeId)> = Vec::new();
+    let mut raw_schur_maps: HashMap<NodeId, FloatingNodeSchur> = HashMap::new();
+    let collect_schur = interior_lwr_method == InteriorLwrMethod::StarMesh
+        && !matches!(schur_boundary_indices, Some(&[]));
+    if collect_schur {
+        let include_bd = |bd_idx: usize| -> bool {
+            match schur_boundary_indices {
+                None => true,
+                Some(allowed) => allowed.contains(&bd_idx),
+            }
+        };
+        let mut target_by_bd: Vec<(usize, NodeId)> = Vec::new();
+        for (&bd_idx, info) in &layer_info {
+            if include_bd(bd_idx)
+                && let Some(surface_node) = info.surface_node
+            {
+                target_by_bd.push((bd_idx, surface_node));
+            }
+        }
+        for &(bd_idx, surface_node) in &floating_surface_nodes {
+            if include_bd(bd_idx) && !target_by_bd.iter().any(|&(b, _)| b == bd_idx) {
+                target_by_bd.push((bd_idx, surface_node));
+            }
+        }
+        target_by_bd.sort_unstable_by_key(|&(bd_idx, _)| bd_idx);
+        let mut target_nodes: Vec<NodeId> = target_by_bd.iter().map(|&(_, node)| node).collect();
+        target_nodes.sort_unstable();
+        target_nodes.dedup();
+        if !target_nodes.is_empty() {
+            raw_schur_maps = floating_node_schur_maps(
+                &graph.capacitances,
+                &graph.resistances,
+                &external_nodes,
+                &target_nodes,
+            )
+            .map_err(|err| format!("floating-node Schur reduction failed: {err}"))?;
+            schur_target_by_bd = target_by_bd;
+        }
+    }
+
     // Drain the assembly's clamp counter before the graph is consumed: the
     // zone-air count (declared sub-floor capacitances) plus every layer node
     // the floor lifted during boundary construction.
@@ -2269,6 +2379,89 @@ pub fn assemble_building_rc(
     }
 
     let n_ext = b_ext.ncols();
+
+    // Resolve the raw NodeId-keyed Schur maps to state rows and external
+    // columns now that `build_matrices` has fixed the internal-node ordering
+    // and `external_nodes()` exposes the sorted external column order.
+    let surface_schur_maps: HashMap<usize, FloatingSurfaceSchurMap> = {
+        let external_order = rc.external_nodes();
+        let bd_of_node: HashMap<NodeId, usize> = schur_target_by_bd
+            .iter()
+            .map(|&(bd_idx, node)| (node, bd_idx))
+            .collect();
+        let mut resolved = HashMap::with_capacity(schur_target_by_bd.len());
+        for &(bd_idx, node) in &schur_target_by_bd {
+            // Every mapped surface node must have a map: the reduction either
+            // produces one or fails closed. A missing entry is a wiring error,
+            // not a surface to skip silently.
+            let schur = raw_schur_maps.get(&node).ok_or_else(|| {
+                format!(
+                    "boundary {bd_idx}: surface node {node:?} has no Schur map; \
+                     the floating-node reduction must produce one for every mapped node"
+                )
+            })?;
+            // Every weight names a node the assembly already resolved: a
+            // capacitance node (a state), a fixed external node (a column), or
+            // a sibling mapped surface node. A miss would silently drop an
+            // energy-carrying term, so each lookup fails closed instead.
+            let state_weights = schur
+                .state_weights
+                .iter()
+                .map(|&(state_node, weight)| {
+                    node_index
+                        .get(&state_node)
+                        .map(|&row| (row, weight))
+                        .ok_or_else(|| {
+                            format!(
+                                "boundary {bd_idx}: Schur state weight references node \
+                             {state_node:?}, which is not an assembled state node"
+                            )
+                        })
+                })
+                .collect::<std::result::Result<Vec<_>, String>>()?;
+            let ext_weights = schur
+                .ext_weights
+                .iter()
+                .map(|&(ext_node, weight)| {
+                    external_order
+                        .iter()
+                        .position(|&candidate| candidate == ext_node)
+                        .map(|col| (col, weight))
+                        .ok_or_else(|| {
+                            format!(
+                                "boundary {bd_idx}: Schur external weight references node \
+                                 {ext_node:?}, which is not a fixed external node"
+                            )
+                        })
+                })
+                .collect::<std::result::Result<Vec<_>, String>>()?;
+            let cross_r_th_k_w = schur
+                .cross_r_th_k_w
+                .iter()
+                .map(|&(sibling, weight)| {
+                    bd_of_node
+                        .get(&sibling)
+                        .map(|&sibling_bd| (sibling_bd, weight))
+                        .ok_or_else(|| {
+                            format!(
+                                "boundary {bd_idx}: Schur cross term references sibling node \
+                                 {sibling:?}, which has no mapped boundary"
+                            )
+                        })
+                })
+                .collect::<std::result::Result<Vec<_>, String>>()?;
+            resolved.insert(
+                bd_idx,
+                FloatingSurfaceSchurMap {
+                    state_weights,
+                    ext_weights,
+                    r_th_k_w: schur.r_th_k_w,
+                    cross_r_th_k_w,
+                },
+            );
+        }
+        resolved
+    };
 
     let node_capacitances = rc.capacitances.clone();
 
@@ -2420,6 +2613,7 @@ pub fn assemble_building_rc(
             ground_cols,
             n_ext,
             node_capacitances,
+            surface_schur_maps,
             #[cfg(test)]
             resistances: rc.resistances.clone(),
         },
@@ -5067,6 +5261,207 @@ mod tests {
                 "{label}: r_total bookkeeping must match the wired series"
             );
         }
+    }
+
+    /// One-zone capacitance fixture for the Schur-map tests.
+    fn schur_test_zone_capacitances() -> Vec<f64> {
+        derive_zone_capacitances(
+            &[ZoneInput {
+                floor_area_m2: Some(100.0),
+                volume_m3: Some(250.0),
+                temperature_capacitance_multiplier: TEMPERATURE_CAPACITANCE_MULTIPLIER_DEFAULT,
+            }],
+            hares_physics::constants::SEA_LEVEL_PRESSURE_PA,
+        )
+        .unwrap()
+    }
+
+    /// A slab precomputed stack with one concrete capacitor, used by the
+    /// Schur-map tests.
+    fn schur_test_slab() -> BoundaryInput {
+        make_precomputed_boundary(
+            20.0,
+            0,
+            ExteriorTarget::Ground,
+            vec![
+                PrecomputedRCLayer {
+                    resistance_m2_k_w: 1.0,
+                    capacitance_kj_m2_k: 0.0,
+                },
+                PrecomputedRCLayer {
+                    resistance_m2_k_w: 0.2,
+                    capacitance_kj_m2_k: 50.0,
+                },
+            ],
+            2.5,
+        )
+    }
+
+    /// The surface Schur map conserves source current across the reduced
+    /// network (`Σ state_weights + Σ ext_weights == 1`) and reconstructs the
+    /// uniform temperature exactly, which is the exact KCL identity the slab
+    /// injection and surface-temperature reconstruction rely on.
+    #[test]
+    fn star_mesh_surface_schur_map_conserves_and_reconstructs_uniform_temperature() {
+        let caps = schur_test_zone_capacitances();
+        let (rc, _) =
+            assemble_building_rc(&[schur_test_slab()], 1, &caps, InteriorLwrMethod::StarMesh)
+                .unwrap();
+
+        let map = rc
+            .surface_schur_maps
+            .get(&0)
+            .expect("a StarMesh slab carries a surface Schur map");
+        let state_sum: f64 = map.state_weights.iter().map(|(_, w)| w).sum();
+        let ext_sum: f64 = map.ext_weights.iter().map(|(_, w)| w).sum();
+        assert!(
+            (state_sum + ext_sum - 1.0).abs() < 1e-12,
+            "Schur Norton weights must conserve: got {}",
+            state_sum + ext_sum
+        );
+        assert!(map.r_th_k_w > 0.0 && map.r_th_k_w.is_finite());
+        assert!(map.cross_r_th_k_w.is_empty());
+        // The Schur map is metadata over the existing graph: it adds no RC
+        // state and no external input column.
+        assert_eq!(
+            rc.a_c.nrows(),
+            rc.node_capacitances.len(),
+            "the Schur map must not add RC states"
+        );
+        assert_eq!(rc.n_ext, rc.b_ext.ncols());
+        for &(row, _) in &map.state_weights {
+            assert!(row < rc.a_c.nrows(), "state weight row {row} out of range");
+        }
+        for &(col, _) in &map.ext_weights {
+            assert!(col < rc.n_ext, "external weight col {col} out of range");
+        }
+
+        // Uniform temperature: the reconstructed surface temperature is that
+        // temperature with no source.
+        let t = 21.5_f64;
+        let reconstructed: f64 = map.state_weights.iter().map(|(_, w)| w * t).sum::<f64>()
+            + map.ext_weights.iter().map(|(_, w)| w * t).sum::<f64>();
+        assert!(
+            (reconstructed - t).abs() < 1e-12,
+            "uniform-temperature reconstruction must be exact: {reconstructed} vs {t}"
+        );
+    }
+
+    /// `ScriptF` mode carries no floating surface node, so no Schur map is
+    /// produced. The map is a `StarMesh`-only surface.
+    #[test]
+    fn script_f_mode_has_no_surface_schur_maps() {
+        let caps = schur_test_zone_capacitances();
+        let (rc, _) =
+            assemble_building_rc(&[schur_test_slab()], 1, &caps, InteriorLwrMethod::ScriptF)
+                .unwrap();
+        assert!(rc.surface_schur_maps.is_empty());
+    }
+
+    /// Two ground slabs in one zone share the zone radiation star, so each
+    /// surface map exposes a nonzero cross-surface Thevenin term to the other
+    /// slab. A self-only map would mis-reconstruct the sunlit floor when a
+    /// second slab also receives radiant input.
+    #[test]
+    fn star_mesh_two_slabs_expose_cross_surface_thevenin_terms() {
+        let caps = schur_test_zone_capacitances();
+        let mut second = schur_test_slab();
+        second.area_m2 = 15.0;
+        let (rc, _) = assemble_building_rc(
+            &[schur_test_slab(), second],
+            1,
+            &caps,
+            InteriorLwrMethod::StarMesh,
+        )
+        .unwrap();
+
+        let first = rc.surface_schur_maps.get(&0).expect("slab 0 map");
+        let second_map = rc.surface_schur_maps.get(&1).expect("slab 1 map");
+        assert_eq!(first.cross_r_th_k_w.len(), 1);
+        assert_eq!(first.cross_r_th_k_w[0].0, 1);
+        assert!(first.cross_r_th_k_w[0].1 > 0.0);
+        assert_eq!(second_map.cross_r_th_k_w.len(), 1);
+        assert_eq!(second_map.cross_r_th_k_w[0].0, 0);
+        assert!(second_map.cross_r_th_k_w[0].1 > 0.0);
+    }
+
+    #[test]
+    fn filtered_schur_targets_match_unfiltered_weights_bit_for_bit() {
+        let caps = schur_test_zone_capacitances();
+        let mut second = schur_test_slab();
+        second.area_m2 = 15.0;
+        let boundaries = [schur_test_slab(), second];
+
+        let (full, _) =
+            assemble_building_rc(&boundaries, 1, &caps, InteriorLwrMethod::StarMesh).unwrap();
+        let (only_first, _) = assemble_building_rc_with_schur_targets(
+            &boundaries,
+            1,
+            &caps,
+            InteriorLwrMethod::StarMesh,
+            Some(&[0]),
+        )
+        .unwrap();
+        let (none, _) = assemble_building_rc_with_schur_targets(
+            &boundaries,
+            1,
+            &caps,
+            InteriorLwrMethod::StarMesh,
+            Some(&[]),
+        )
+        .unwrap();
+
+        assert!(none.surface_schur_maps.is_empty());
+        assert_eq!(only_first.surface_schur_maps.len(), 1);
+        let full_first = &full.surface_schur_maps[&0];
+        let filtered_first = &only_first.surface_schur_maps[&0];
+        assert_eq!(filtered_first.state_weights, full_first.state_weights);
+        assert_eq!(filtered_first.ext_weights, full_first.ext_weights);
+        assert_eq!(
+            filtered_first.r_th_k_w.to_bits(),
+            full_first.r_th_k_w.to_bits()
+        );
+        assert!(filtered_first.cross_r_th_k_w.is_empty());
+    }
+
+    /// A massless window's floating interior surface node splits its source
+    /// between the zone air (through the convection-only film) and the
+    /// outdoor driving node (through the glass plus exterior film). The
+    /// surface map exposes that direct external fraction as its external
+    /// weight, so the `W_E` path is neither dropped nor double-counted: the
+    /// weights sum to one and the outdoor share is positive.
+    #[test]
+    fn star_mesh_massless_window_surface_map_exposes_the_direct_external_fraction() {
+        let caps = schur_test_zone_capacitances();
+        // No material layers and a fallback R: the StarMesh path decomposes the
+        // interior film into a convection-only edge plus a floating window
+        // node, whose other edge is the glass plus exterior film to outdoor.
+        let window = make_boundary(10.0, 0, ExteriorTarget::Outdoor, vec![], 0.5);
+        let (rc, _) =
+            assemble_building_rc(&[window], 1, &caps, InteriorLwrMethod::StarMesh).unwrap();
+
+        let map = rc
+            .surface_schur_maps
+            .get(&0)
+            .expect("a StarMesh window carries a surface Schur map");
+        let state_sum: f64 = map.state_weights.iter().map(|(_, w)| w).sum();
+        let ext_sum: f64 = map.ext_weights.iter().map(|(_, w)| w).sum();
+        assert!(
+            (state_sum + ext_sum - 1.0).abs() < 1e-12,
+            "the window weights must conserve: {} + {} = {}",
+            state_sum,
+            ext_sum,
+            state_sum + ext_sum
+        );
+        assert!(
+            ext_sum > 0.0,
+            "the window's direct external (W_E) fraction must be nonzero"
+        );
+        let outdoor_col = rc.outdoor_col.expect("the window connects to outdoor");
+        assert!(
+            map.ext_weights.iter().any(|&(col, _)| col == outdoor_col),
+            "the external weight must land on the outdoor driving column"
+        );
     }
 
     /// Controlled DC on a multi-surface zone: with a large guard surface near

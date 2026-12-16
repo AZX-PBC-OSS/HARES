@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use nalgebra::DMatrix;
+use nalgebra::{DMatrix, DVector};
 use thiserror::Error;
 
 /// Node identifier in the RC network graph.
@@ -37,6 +37,12 @@ pub enum RCNetworkError {
     DuplicateExternalNode { node: NodeId },
     #[error("node {node:?} in reduced graph is neither internal nor external")]
     UnclassifiedReducedNode { node: NodeId },
+    #[error(
+        "the floating-node block {nodes:?} has a singular Schur complement G_FF: it either \
+         has no path to any capacitance or external node, or its grounded conductance \
+         matrix does not factor"
+    )]
+    SingularFloatingBlock { nodes: Vec<NodeId> },
 }
 
 pub type Result<T> = std::result::Result<T, RCNetworkError>;
@@ -45,6 +51,234 @@ pub type Result<T> = std::result::Result<T, RCNetworkError>;
 #[must_use]
 pub fn parallel_resistance(r1: f64, r2: f64) -> f64 {
     (r1 * r2) / (r1 + r2)
+}
+
+/// The exact Schur-complement (Norton/Thevenin) reduction of one floating
+/// (zero-capacitance) network node against the capacitance and fixed external
+/// nodes.
+///
+/// Eliminating the floating node `s` from the conductance Laplacian leaves the
+/// algebraic identity
+///
+/// ```text
+/// T_s = Σ_i state_weights[i]·T_i + Σ_e ext_weights[e]·T_e + Σ_s' thevenin[s']·Q_s'
+/// ```
+///
+/// where `state_weights = M_FI[s, :]`, `ext_weights = M_FE[s, :]`, and
+/// `thevenin = G_FF⁻¹[s, :]`. By Laplacian symmetry (`G_IF = G_FIᵀ`,
+/// `G_FF = G_FFᵀ`), the state coefficients are *identical* to the Norton
+/// injection weights `W_I[:, s] = -G_IF·G_FF⁻¹`: a unit source deposited at
+/// the floating node distributes across the capacitance nodes with exactly the
+/// coefficients that reconstruct its temperature from them.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FloatingNodeSchur {
+    /// `(capacitance_node, M_FI[s, i])` pairs. Also the Norton injection
+    /// weights `W_I[i, s]` by Laplacian symmetry.
+    pub state_weights: Vec<(NodeId, f64)>,
+    /// `(external_node, M_FE[s, e])` pairs.
+    pub ext_weights: Vec<(NodeId, f64)>,
+    /// Self Thevenin resistance `G_FF⁻¹[s, s]` [K/W].
+    pub r_th_k_w: f64,
+    /// `(sibling_floating_node, G_FF⁻¹[s, s'])` cross terms to the other
+    /// mapped floating nodes in the same connected block. A source deposited
+    /// at a sibling surface node raises this node's temperature through these;
+    /// empty when this node is the only mapped node in its block.
+    pub cross_r_th_k_w: Vec<(NodeId, f64)>,
+}
+
+/// Compute the exact Schur-complement reduction of every requested floating
+/// node once, before any floating-node elimination.
+///
+/// The conductance Laplacian is partitioned into capacitance nodes `I`, fixed
+/// external nodes `E`, and floating nodes `F`. For each connected component of
+/// `F` that touches `I ∪ E`, `G_FF` is assembled dense and factored once with
+/// an LU solve; a unit source at each requested node `s` in the component
+/// gives that node's row of `G_FF⁻¹` and its Norton weights in one solve.
+/// Components with no path to a capacitance or external node (isolated star
+/// nodes and ungrounded stubs) contribute nothing to the reduced network and
+/// are skipped; a requested node in such a component is a wiring error and
+/// fails closed, as does a connected block whose factorization is singular.
+///
+/// # Errors
+///
+/// [`RCNetworkError::UnclassifiedReducedNode`] for a requested node that is
+/// not a floating node, and [`RCNetworkError::SingularFloatingBlock`] for a
+/// singular connected block.
+pub(crate) fn floating_node_schur_maps(
+    capacitances: &HashMap<NodeId, f64>,
+    resistances: &HashMap<(NodeId, NodeId), f64>,
+    external_nodes: &[NodeId],
+    targets: &[NodeId],
+) -> Result<HashMap<NodeId, FloatingNodeSchur>> {
+    let mut maps = HashMap::new();
+    if targets.is_empty() {
+        return Ok(maps);
+    }
+
+    let external: HashSet<NodeId> = external_nodes.iter().copied().collect();
+
+    // Conductance adjacency, deterministically ordered by neighbour id.
+    let mut adjacency: HashMap<NodeId, Vec<(NodeId, f64)>> = HashMap::new();
+    for (&(a, b), &r) in resistances {
+        let g = 1.0 / r;
+        adjacency.entry(a).or_default().push((b, g));
+        adjacency.entry(b).or_default().push((a, g));
+    }
+    for neighbours in adjacency.values_mut() {
+        neighbours.sort_by_key(|(node, _)| *node);
+    }
+
+    // Floating nodes: present in the resistance graph but neither a
+    // capacitance node nor a fixed external node.
+    let mut floating: Vec<NodeId> = adjacency
+        .keys()
+        .copied()
+        .filter(|node| !capacitances.contains_key(node) && !external.contains(node))
+        .collect();
+    floating.sort_unstable();
+    let floating_set: HashSet<NodeId> = floating.iter().copied().collect();
+
+    for &target in targets {
+        if !floating_set.contains(&target) {
+            return Err(RCNetworkError::UnclassifiedReducedNode { node: target });
+        }
+    }
+
+    // Connected components of the floating subgraph.
+    let mut component_of: HashMap<NodeId, usize> = HashMap::with_capacity(floating.len());
+    let mut components: Vec<Vec<NodeId>> = Vec::new();
+    for &start in &floating {
+        if component_of.contains_key(&start) {
+            continue;
+        }
+        let component_idx = components.len();
+        component_of.insert(start, component_idx);
+        let mut stack = vec![start];
+        let mut component = Vec::new();
+        while let Some(node) = stack.pop() {
+            component.push(node);
+            for &(neighbour, _) in &adjacency[&node] {
+                if floating_set.contains(&neighbour) && !component_of.contains_key(&neighbour) {
+                    component_of.insert(neighbour, component_idx);
+                    stack.push(neighbour);
+                }
+            }
+        }
+        component.sort_unstable();
+        components.push(component);
+    }
+
+    for (component_idx, component) in components.iter().enumerate() {
+        let component_targets: Vec<NodeId> = targets
+            .iter()
+            .copied()
+            .filter(|target| component_of.get(target) == Some(&component_idx))
+            .collect();
+        if component_targets.is_empty() {
+            continue;
+        }
+
+        let grounded = component.iter().any(|node| {
+            adjacency[node]
+                .iter()
+                .any(|(neighbour, _)| !floating_set.contains(neighbour))
+        });
+        if !grounded {
+            // An ungrounded island is dropped by the star-mesh reduction; a
+            // mapped surface node inside one would have no definable
+            // equivalent, so fail closed rather than silently omit it.
+            return Err(RCNetworkError::SingularFloatingBlock {
+                nodes: component.clone(),
+            });
+        }
+
+        let local: HashMap<NodeId, usize> = component
+            .iter()
+            .enumerate()
+            .map(|(idx, &node)| (node, idx))
+            .collect();
+        let size = component.len();
+
+        // Grounded Laplacian G_FF: diagonal carries every incident
+        // conductance (including edges to capacitance/external nodes).
+        let mut g_ff = DMatrix::<f64>::zeros(size, size);
+        for (row, &node) in component.iter().enumerate() {
+            let mut diagonal = 0.0;
+            for &(neighbour, g) in &adjacency[&node] {
+                diagonal += g;
+                if let Some(&col) = local.get(&neighbour) {
+                    g_ff[(row, col)] -= g;
+                }
+            }
+            g_ff[(row, row)] += diagonal;
+        }
+        let lu = g_ff.lu();
+
+        for &target in &component_targets {
+            let target_row = local[&target];
+            let mut unit = DVector::<f64>::zeros(size);
+            unit[target_row] = 1.0;
+            let column = lu
+                .solve(&unit)
+                .filter(|column| column.iter().all(|value| value.is_finite()))
+                .ok_or_else(|| RCNetworkError::SingularFloatingBlock {
+                    nodes: component.clone(),
+                })?;
+
+            // M_FI[s, i] = Σ_f w_{i,f}·v_s[f], accumulated over the floating
+            // block's neighbours; the same loop collects M_FE from the
+            // external neighbours.
+            let mut state_acc: HashMap<NodeId, f64> = HashMap::new();
+            let mut ext_acc: HashMap<NodeId, f64> = HashMap::new();
+            for &node in component {
+                let v = column[local[&node]];
+                if v == 0.0 {
+                    continue;
+                }
+                for &(neighbour, g) in &adjacency[&node] {
+                    if floating_set.contains(&neighbour) {
+                        continue;
+                    }
+                    let entry = if capacitances.contains_key(&neighbour) {
+                        state_acc.entry(neighbour).or_insert(0.0)
+                    } else {
+                        ext_acc.entry(neighbour).or_insert(0.0)
+                    };
+                    *entry += g * v;
+                }
+            }
+            let mut state_weights: Vec<(NodeId, f64)> = state_acc
+                .into_iter()
+                .filter(|(_, weight)| *weight != 0.0)
+                .collect();
+            state_weights.sort_by_key(|(node, _)| *node);
+            let mut ext_weights: Vec<(NodeId, f64)> = ext_acc
+                .into_iter()
+                .filter(|(_, weight)| *weight != 0.0)
+                .collect();
+            ext_weights.sort_by_key(|(node, _)| *node);
+
+            let cross_r_th_k_w: Vec<(NodeId, f64)> = component_targets
+                .iter()
+                .copied()
+                .filter(|&sibling| sibling != target)
+                .map(|sibling| (sibling, column[local[&sibling]]))
+                .filter(|(_, value)| *value != 0.0)
+                .collect();
+
+            maps.insert(
+                target,
+                FloatingNodeSchur {
+                    state_weights,
+                    ext_weights,
+                    r_th_k_w: column[target_row],
+                    cross_r_th_k_w,
+                },
+            );
+        }
+    }
+
+    Ok(maps)
 }
 
 /// RC graph used to assemble continuous-time state matrices.
@@ -338,7 +572,9 @@ mod tests {
 
     use nalgebra::DMatrix;
 
-    use crate::rc_network::{NodeId, RCNetwork, RCNetworkError, parallel_resistance};
+    use crate::rc_network::{
+        NodeId, RCNetwork, RCNetworkError, floating_node_schur_maps, parallel_resistance,
+    };
 
     fn n(id: u32) -> NodeId {
         NodeId(id)
@@ -1096,5 +1332,183 @@ mod tests {
 
         assert_eq!(a_c.nrows(), internal_order.len());
         assert_eq!(b_ext.ncols(), net.external_nodes().len());
+    }
+
+    // ── Floating-node Schur-complement maps ──────────────────────────────
+
+    /// One floating node's independent dense Schur reduction: its state
+    /// weights, external weights, and self Thevenin resistance.
+    type DenseSchur = (Vec<(NodeId, f64)>, Vec<(NodeId, f64)>, f64);
+
+    /// Independent dense oracle for one floating node's Schur reduction:
+    /// partition the conductance Laplacian into internal/external/floating
+    /// blocks and invert `G_FF` directly (no per-target LU, no adjacency
+    /// accumulation), so the production map cannot pass by construction.
+    fn dense_schur_oracle(
+        caps: &HashMap<NodeId, f64>,
+        res: &HashMap<(NodeId, NodeId), f64>,
+        ext: &[NodeId],
+        target: NodeId,
+    ) -> DenseSchur {
+        let mut internal: Vec<NodeId> = caps.keys().copied().collect();
+        internal.sort_unstable();
+        let mut external: Vec<NodeId> = ext.to_vec();
+        external.sort_unstable();
+        let mut floating: Vec<NodeId> = res
+            .keys()
+            .flat_map(|&(a, b)| [a, b])
+            .filter(|node| !caps.contains_key(node) && !external.contains(node))
+            .collect();
+        floating.sort_unstable();
+        floating.dedup();
+
+        let mut full = DMatrix::<f64>::zeros(floating.len(), floating.len());
+        for (row, &a) in floating.iter().enumerate() {
+            let mut diagonal = 0.0;
+            for (&(u, v), &r) in res {
+                let neighbour = if u == a {
+                    v
+                } else if v == a {
+                    u
+                } else {
+                    continue;
+                };
+                let g = 1.0 / r;
+                diagonal += g;
+                if let Some(col) = floating.iter().position(|&f| f == neighbour) {
+                    full[(row, col)] -= g;
+                }
+            }
+            full[(row, row)] += diagonal;
+        }
+        let inverse = full.try_inverse().expect("dense G_FF must be invertible");
+        let target_row = floating.iter().position(|&f| f == target).unwrap();
+        let column = inverse.column(target_row).into_owned();
+
+        let mut state_weights = Vec::new();
+        for &node in &internal {
+            let mut coefficient = 0.0;
+            for (&(u, v), &r) in res {
+                let neighbour = if u == node {
+                    v
+                } else if v == node {
+                    u
+                } else {
+                    continue;
+                };
+                if let Some(f) = floating.iter().position(|&f| f == neighbour) {
+                    coefficient += (1.0 / r) * column[f];
+                }
+            }
+            if coefficient != 0.0 {
+                state_weights.push((node, coefficient));
+            }
+        }
+        let mut ext_weights = Vec::new();
+        for &node in &external {
+            let mut coefficient = 0.0;
+            for (&(u, v), &r) in res {
+                let neighbour = if u == node {
+                    v
+                } else if v == node {
+                    u
+                } else {
+                    continue;
+                };
+                if let Some(f) = floating.iter().position(|&f| f == neighbour) {
+                    coefficient += (1.0 / r) * column[f];
+                }
+            }
+            if coefficient != 0.0 {
+                ext_weights.push((node, coefficient));
+            }
+        }
+        (state_weights, ext_weights, column[target_row])
+    }
+
+    #[test]
+    fn floating_node_schur_kcl_weights_sum_to_one() {
+        let caps = HashMap::from([(n(1), 100.0), (n(2), 200.0)]);
+        let res = HashMap::from([
+            ((n(1), n(50)), 2.0),  // cap A <-> star
+            ((n(2), n(50)), 3.0),  // cap B <-> star
+            ((n(10), n(50)), 6.0), // external X <-> star
+        ]);
+        let maps = floating_node_schur_maps(&caps, &res, &[n(10)], &[n(50)]).unwrap();
+        let map = &maps[&n(50)];
+        let state_sum: f64 = map.state_weights.iter().map(|(_, w)| w).sum();
+        let ext_sum: f64 = map.ext_weights.iter().map(|(_, w)| w).sum();
+        assert!(
+            (state_sum + ext_sum - 1.0).abs() < 1e-12,
+            "Norton weights must conserve: got {}",
+            state_sum + ext_sum
+        );
+        // Star node conductance sum: 1/2 + 1/3 + 1/6 = 1 S, so R_th = 1 ohm.
+        assert!((map.r_th_k_w - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn floating_node_schur_matches_dense_oracle_with_two_floating_nodes() {
+        let caps = HashMap::from([(n(1), 100.0), (n(2), 200.0)]);
+        let res = HashMap::from([
+            ((n(1), n(50)), 2.0),  // cap A <-> surface S1
+            ((n(2), n(51)), 3.0),  // cap B <-> star S2
+            ((n(50), n(51)), 5.0), // surface S1 <-> star S2
+            ((n(10), n(51)), 7.0), // external X <-> star S2
+        ]);
+        let maps = floating_node_schur_maps(&caps, &res, &[n(10)], &[n(50), n(51)]).unwrap();
+        for target in [n(50), n(51)] {
+            let (state, ext, r_th) = dense_schur_oracle(&caps, &res, &[n(10)], target);
+            let map = &maps[&target];
+            assert_eq!(map.state_weights.len(), state.len());
+            for (actual, expected) in map.state_weights.iter().zip(&state) {
+                assert_eq!(actual.0, expected.0);
+                assert!(
+                    (actual.1 - expected.1).abs() < 1e-12,
+                    "{target:?} state weight for {:?}: {} vs {}",
+                    actual.0,
+                    actual.1,
+                    expected.1
+                );
+            }
+            assert_eq!(map.ext_weights.len(), ext.len());
+            for (actual, expected) in map.ext_weights.iter().zip(&ext) {
+                assert_eq!(actual.0, expected.0);
+                assert!((actual.1 - expected.1).abs() < 1e-12);
+            }
+            assert!((map.r_th_k_w - r_th).abs() < 1e-12);
+        }
+        // Cross terms expose the star coupling between the two surfaces.
+        let s1 = &maps[&n(50)];
+        assert_eq!(s1.cross_r_th_k_w.len(), 1);
+        assert_eq!(s1.cross_r_th_k_w[0].0, n(51));
+        assert!(s1.cross_r_th_k_w[0].1 > 0.0);
+    }
+
+    #[test]
+    fn floating_node_schur_skips_ungrounded_stub_but_maps_grounded_surface() {
+        // Nodes 98 and 99 form an unrequested, ungrounded stub component;
+        // node 50 is a grounded surface node. The stub must not make the
+        // requested solve singular.
+        let caps = HashMap::from([(n(1), 100.0)]);
+        let res = HashMap::from([
+            ((n(1), n(50)), 2.0),
+            ((n(50), n(10)), 4.0),
+            ((n(98), n(99)), 4.0),
+        ]);
+        let maps = floating_node_schur_maps(&caps, &res, &[n(10)], &[n(50)]).unwrap();
+        assert!(maps.contains_key(&n(50)));
+        assert_eq!(maps.len(), 1, "the unrequested stub contributes no map");
+    }
+
+    #[test]
+    fn floating_node_schur_fails_closed_on_ungrounded_block() {
+        // Two floating nodes wired only to each other have no path to a
+        // capacitance or external node: G_FF is singular, so a mapped target
+        // inside the island must fail closed.
+        let caps = HashMap::from([(n(1), 100.0)]);
+        let res = HashMap::from([((n(1), n(10)), 2.0), ((n(50), n(51)), 4.0)]);
+        let err = floating_node_schur_maps(&caps, &res, &[n(10)], &[n(50)]).unwrap_err();
+        assert!(matches!(err, RCNetworkError::SingularFloatingBlock { .. }));
     }
 }

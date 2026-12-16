@@ -1870,6 +1870,14 @@ pub static INSULATION: HpxmlElement = HpxmlElement {
     description: "the <Insulation> element the parser reads under its parent",
 };
 
+/// the `<InstallationType>` element the parser reads under its parent
+pub static INSTALLATION_TYPE: HpxmlElement = HpxmlElement {
+    name: "InstallationType",
+    context: "BuildingDetails/Enclosure/FoundationWalls/FoundationWall/Insulation/Layer/InstallationType",
+    unit: None,
+    description: "the <InstallationType> element the parser reads under its parent",
+};
+
 /// the `<InsulationDepth>` element the parser reads under its parent
 pub static INSULATION_DEPTH: HpxmlElement = HpxmlElement {
     name: "InsulationDepth",
@@ -3616,6 +3624,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &IGNITION_TYPE,
     &INFILTRATION_HEIGHT,
     &INSULATION,
+    &INSTALLATION_TYPE,
     &INSULATION_DEPTH,
     &INSULATION_R_VALUE,
     &INSULATION_SPANS_ENTIRE_SLAB,

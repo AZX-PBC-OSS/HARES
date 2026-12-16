@@ -13,6 +13,30 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Changed: ground-coupled envelope physics. A below-grade
+  `<FoundationWall>` now resolves through a typed SI construction and the
+  ISO 13370:2017 steady-state and whole-basement periodic wall model, and a
+  ground-coupled wall is split into its below-grade portion plus an outdoor
+  above-grade strip with the attached windows and doors reattached to the
+  strip, instead of the legacy `Soil-12in` / `*FicR` construction-table
+  path that dropped the strip and scaled non-ground walls. A slab's
+  whole-slab insulation now sits below the concrete capacitor, the StarMesh
+  slab surface takes the exact Schur/Norton solar and radiant injection
+  (including the surface-to-star radiation path), and a floor warmer than
+  the zone air gains the conservative TARP upward buoyancy. Below-grade
+  walls report `RValueSource::FoundationWallIso13370` (`"ISO 13370
+  foundation wall"`) and are excluded from `EnvelopeScales`, matching
+  slabs. `CHECKPOINT_VERSION` moves from `32` to `33` and the thermal
+  snapshot schema from `3` to `4` (the snapshot now carries the
+  pre-buoyancy input vector `floor_buoyancy_pre_u`), so a v32 checkpoint is
+  refused. Nine of the eleven default `frame_golden` manifests and the DST
+  `full_year_900s_dst` re-capture; `fleet_same_offset_300s` and
+  `resstock_2025_fleet` stay bitwise identical. See
+  [docs/python.md](docs/python.md) under "Numeric changes",
+  [docs/PHYSICS_DECISIONS.md](docs/PHYSICS_DECISIONS.md), and
+  [docs/alignment/DIVERGENCES.md](docs/alignment/DIVERGENCES.md) D-048 and
+  D-049.
+
 - Fixed: ResStock CSV weather now simulates at the barometric pressure of each
   dwelling's resolved site elevation instead of the parse-time sea-level
   placeholder. The simplified CSV carries no pressure column, so the loader

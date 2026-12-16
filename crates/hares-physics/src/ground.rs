@@ -3,17 +3,19 @@
 //! Implements the Kusuda-Achenbach undisturbed ground temperature model
 //! (EnergyPlus ERM 26.1, Undisturbed Ground Temperature Model: Kusuda-Achenbach),
 //! the ISO 13370:2017 reduced annual-harmonic slab-on-grade and buried-slab
-//! ground heat transfer kernel, the ASHRAE 90.1-2022 perimeter conduction factor
-//! (F2) method for slab-on-grade heat loss, and the `SourceTemperature` enum for
-//! heat pump source-side temperature selection (air-source, ground-source,
-//! water-source).
+//! ground heat transfer kernel, the ISO 13370:2017 clause 7.3.3 below-grade
+//! foundation wall steady-state and Annex H whole-basement periodic coupling,
+//! the ASHRAE 90.1-2022 perimeter conduction factor (F2) method for
+//! slab-on-grade heat loss, and the `SourceTemperature` enum for heat pump
+//! source-side temperature selection (air-source, ground-source, water-source).
 //!
 //! Reference:
 //! - Kusuda, T. and Achenbach, P.R. (1965), "Earth Temperatures and Thermal
 //!   Diffusivity at Selected Stations in the United States", ASHRAE Transactions,
 //!   Vol. 71(1), pp. 61-74.
 //! - ISO 13370:2017, *Thermal performance of buildings. Heat transfer via the
-//!   ground. Calculation methods*, clause 9.3.2 and Annexes C and D.
+//!   ground. Calculation methods*, clause 7.3.3 and Annex H (below-grade walls),
+//!   and clause 9.3.2 with Annexes C and D (slab-on-grade and buried slabs).
 //! - ASHRAE Handbook of Fundamentals 2021, Ch. 27 (Heat, Air, and Moisture Control
 //!   in Building Assemblies: Examples): below-grade heat transfer boundary
 //!   conditions for basement walls, slab-on-grade, and crawlspace floors.
@@ -320,6 +322,9 @@ pub struct SlabGroundThermal {
     /// Floor build-up resistance (concrete plus carpet plus whole-slab
     /// insulation) [m^2*K/W].
     pub r_floor_m2_k_w: f64,
+    /// Characteristic dimension `d_t` of the slab `[m]`, for direct use as
+    /// [`FoundationWallGroundSpec::connected_slab_d_t_m`] on connected walls.
+    pub d_t_m: f64,
 }
 
 /// Failure to compute the ISO 13370 slab ground model from the supplied input.
@@ -480,6 +485,7 @@ pub fn iso13370_slab_ground(input: &SlabGroundInput) -> Result<SlabGroundThermal
         r_total_m2_k_w: 1.0 / u_eff,
         effective_ground_depth_m: -delta * libm::log(h_pe / h_ss),
         r_floor_m2_k_w: r_f,
+        d_t_m: d_t,
     })
 }
 
@@ -607,31 +613,439 @@ fn validate_slab_ground_input(input: &SlabGroundInput) -> Result<(), SlabGroundE
     Ok(())
 }
 
+/// A ground-kernel input error that names the offending field.
+///
+/// The slab and foundation-wall kernels share the same finite, positive, and
+/// non-negative input checks but return distinct public error enums, so each
+/// error type supplies its own field-naming constructors.
+trait GroundInputFieldError: Sized {
+    fn non_finite(field: &'static str, value: f64) -> Self;
+    fn not_positive(field: &'static str, value: f64) -> Self;
+    fn negative(field: &'static str, value: f64) -> Self;
+}
+
+impl GroundInputFieldError for SlabGroundError {
+    fn non_finite(field: &'static str, value: f64) -> Self {
+        Self::NonFinite { field, value }
+    }
+    fn not_positive(field: &'static str, value: f64) -> Self {
+        Self::NotPositive { field, value }
+    }
+    fn negative(field: &'static str, value: f64) -> Self {
+        Self::Negative { field, value }
+    }
+}
+
 /// Require a finite input value.
-fn require_finite(field: &'static str, value: f64) -> Result<(), SlabGroundError> {
+fn require_finite<E: GroundInputFieldError>(field: &'static str, value: f64) -> Result<(), E> {
     if value.is_finite() {
         Ok(())
     } else {
-        Err(SlabGroundError::NonFinite { field, value })
+        Err(E::non_finite(field, value))
     }
 }
 
 /// Require a strictly positive input value.
-fn require_positive(field: &'static str, value: f64) -> Result<(), SlabGroundError> {
+fn require_positive<E: GroundInputFieldError>(field: &'static str, value: f64) -> Result<(), E> {
     if value > 0.0 {
         Ok(())
     } else {
-        Err(SlabGroundError::NotPositive { field, value })
+        Err(E::not_positive(field, value))
     }
 }
 
 /// Require a non-negative input value.
-fn require_non_negative(field: &'static str, value: f64) -> Result<(), SlabGroundError> {
+fn require_non_negative<E: GroundInputFieldError>(
+    field: &'static str,
+    value: f64,
+) -> Result<(), E> {
     if value >= 0.0 {
         Ok(())
     } else {
-        Err(SlabGroundError::Negative { field, value })
+        Err(E::negative(field, value))
     }
+}
+
+// ---------------------------------------------------------------------------
+// ISO 13370:2017 clause 7.3.3 below-grade foundation wall ground model
+// ---------------------------------------------------------------------------
+
+/// ISO 13370:2017 interior surface resistance for a below-grade wall under
+/// horizontal heat flow [m^2*K/W].
+pub const ISO13370_R_SI_WALL_M2_K_W: f64 = 0.13;
+
+/// OpenStudio-HPXML interior wall surface film resistance [m^2*K/W] (0.68
+/// h*ft^2*F/Btu).
+///
+/// An HPXML `AssemblyEffectiveRValue` includes this interior film. The ISO
+/// 13370 wall kernel applies its own [`ISO13370_R_SI_WALL_M2_K_W`], so a typed
+/// foundation wall construction strips this value from the declared assembly
+/// resistance before adding the real material layers.
+pub const HPXML_INTERIOR_WALL_FILM_R_M2_K_W: f64 = 0.119755;
+
+/// Construction and geometry of one below-grade foundation wall.
+///
+/// Every field is SI. `r_wall_m2_k_w` is the real wall build-up (structure,
+/// interior finish, and insulation) excluding both surface films and the soil
+/// outside; [`iso13370_foundation_wall_steady_state`] adds the ISO interior
+/// wall film and the exterior soil path. Each member's burial depth is
+/// supplied separately, and the group's soil properties are passed alongside
+/// the member specs rather than duplicated into them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FoundationWallGroundSpec {
+    /// Below-grade wall area [m^2].
+    pub area_m2: f64,
+    /// Wall build-up resistance excluding films and soil [m^2*K/W].
+    pub r_wall_m2_k_w: f64,
+    /// Characteristic dimension `d_t` of the connected slab `[m]`, obtained
+    /// directly from [`SlabGroundThermal::d_t_m`] when the wall belongs to a
+    /// slab-on-grade or basement floor.
+    pub connected_slab_d_t_m: Option<f64>,
+}
+
+/// Steady-state results of [`iso13370_foundation_wall_steady_state`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FoundationWallSteadyState {
+    /// Steady-state below-grade wall transmittance [W/(m^2*K)].
+    pub u_bw_w_m2_k: f64,
+    /// Steady-state ground-coupled conductance `A_bg * U_bw` [W/K].
+    pub h_ss_w_per_k: f64,
+    /// Fictitious soil resistance outside the real wall build-up [m^2*K/W].
+    pub r_fictitious_m2_k_w: f64,
+    /// Equivalent soil thickness `d_w` from the wall build-up `[m]`.
+    pub d_w_m: f64,
+    /// Characteristic soil thickness `min(d_t, d_w)` used by the kernel `[m]`.
+    pub d_eff_m: f64,
+}
+
+/// One member wall's steady-state and periodic results inside a group.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FoundationWallMemberThermal {
+    /// Steady-state results of this member wall.
+    pub steady_state: FoundationWallSteadyState,
+    /// Periodic conductance distributed to this member [W/K].
+    pub h_pe_w_per_k: f64,
+}
+
+/// Pure-SI inputs for the ISO 13370 Annex H whole-basement periodic coupling.
+///
+/// A basement group is one connected slab/basement with a shared exposed
+/// perimeter, periodic-group depth, and soil. Members are the below-grade
+/// walls connected to it; each retains its own steady-state burial depth.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FoundationWallGroupInput<'a> {
+    /// Below-grade member walls of one connected basement.
+    pub members: &'a [FoundationWallGroundSpec],
+    /// Each member wall's own burial depth `[m]`, parallel to `members`.
+    /// These depths drive the members' steady-state `U_bw` values.
+    pub member_burial_depths_m: &'a [f64],
+    /// Exposed perimeter of the connected slab `[m]`. `None` selects the
+    /// singleton fallback `P = A_bg / z`, which requires exactly one member.
+    pub exposed_perimeter_m: Option<f64>,
+    /// Resolved burial depth of the basement group `[m]`, used only by the
+    /// whole-basement periodic term.
+    pub burial_depth_m: f64,
+    /// Soil thermal conductivity [W/(m*K)].
+    pub soil_conductivity_w_m_k: f64,
+    /// Soil thermal diffusivity [m^2/day].
+    pub soil_diffusivity_m2_per_day: f64,
+}
+
+/// Whole-basement periodic results of [`iso13370_foundation_wall_group_periodic`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct FoundationWallGroupThermal {
+    /// Whole-basement periodic wall conductance [W/K].
+    pub h_pe_group_w_per_k: f64,
+    /// Sum of member steady-state conductances [W/K].
+    pub h_ss_group_w_per_k: f64,
+    /// Equivalent soil thickness from the area-harmonic group wall resistance
+    /// `[m]`.
+    pub d_w_group_m: f64,
+    /// Equivalent Kusuda ground depth matching `H_pe_group` `[m]`.
+    pub effective_ground_depth_m: f64,
+    /// Per-member results, parallel to [`FoundationWallGroupInput::members`].
+    pub members: Vec<FoundationWallMemberThermal>,
+}
+
+/// Failure to compute the ISO 13370 below-grade foundation wall ground model.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum FoundationWallGroundError {
+    /// An input was not finite.
+    #[error("{field} must be finite, got {value}")]
+    NonFinite {
+        /// Name of the offending input.
+        field: &'static str,
+        /// The non-finite value.
+        value: f64,
+    },
+    /// An input that must be strictly positive was not.
+    #[error("{field} must be positive, got {value}")]
+    NotPositive {
+        /// Name of the offending input.
+        field: &'static str,
+        /// The non-positive value.
+        value: f64,
+    },
+    /// An input that must be non-negative was negative.
+    #[error("{field} must be non-negative, got {value}")]
+    Negative {
+        /// Name of the offending input.
+        field: &'static str,
+        /// The negative value.
+        value: f64,
+    },
+    /// The derived steady-state conductance was not positive.
+    #[error("steady-state foundation wall conductance must be positive, got {h_ss_w_per_k} W/K")]
+    NonPositiveSteadyStateConductance {
+        /// The non-positive steady-state conductance.
+        h_ss_w_per_k: f64,
+    },
+    /// The derived whole-basement periodic conductance was not positive.
+    #[error("periodic foundation wall conductance must be positive, got {h_pe_w_per_k} W/K")]
+    NonPositivePeriodicConductance {
+        /// The non-positive periodic conductance.
+        h_pe_w_per_k: f64,
+    },
+    /// The derived periodic conductance exceeded the steady-state conductance.
+    #[error(
+        "periodic foundation wall conductance {h_pe_w_per_k} W/K exceeds steady-state \
+         conductance {h_ss_w_per_k} W/K"
+    )]
+    PeriodicExceedsSteadyState {
+        /// The periodic conductance.
+        h_pe_w_per_k: f64,
+        /// The steady-state conductance.
+        h_ss_w_per_k: f64,
+    },
+    /// The derived fictitious soil resistance was not positive.
+    #[error("fictitious soil resistance must be positive, got {r_fictitious_m2_k_w} m^2*K/W")]
+    NonPositiveFictitiousResistance {
+        /// The non-positive fictitious soil resistance.
+        r_fictitious_m2_k_w: f64,
+    },
+    /// The group declared no member walls.
+    #[error("a foundation wall group must contain at least one member wall")]
+    EmptyGroup,
+    /// The member and member-depth slices have different lengths.
+    #[error("foundation wall group has {members} members but {depths} member burial depths")]
+    MemberDepthCountMismatch {
+        /// Number of member walls supplied.
+        members: usize,
+        /// Number of member burial depths supplied.
+        depths: usize,
+    },
+    /// The singleton perimeter fallback needs exactly one member wall.
+    #[error("the singleton perimeter fallback requires exactly one wall, got {count}")]
+    SingletonFallbackRequiresSingleWall {
+        /// Number of member walls supplied.
+        count: usize,
+    },
+    /// The derived equivalent ground depth was not finite.
+    #[error("equivalent ground depth must be finite, got {effective_ground_depth_m} m")]
+    NonFiniteEffectiveGroundDepth {
+        /// The non-finite equivalent ground depth.
+        effective_ground_depth_m: f64,
+    },
+}
+
+impl GroundInputFieldError for FoundationWallGroundError {
+    fn non_finite(field: &'static str, value: f64) -> Self {
+        Self::NonFinite { field, value }
+    }
+    fn not_positive(field: &'static str, value: f64) -> Self {
+        Self::NotPositive { field, value }
+    }
+    fn negative(field: &'static str, value: f64) -> Self {
+        Self::Negative { field, value }
+    }
+}
+
+/// ISO 13370:2017 clause 7.3.3 steady-state below-grade wall transmittance.
+///
+/// The wall build-up `r_wall_m2_k_w` excludes both surface films and the soil.
+/// The kernel forms `d_w = lambda_g * (0.13 + R_w + 0.04)`, replaces `d_t` with
+/// `d_w` when `d_w < d_t` (never the reverse), and reports the fictitious soil
+/// resistance outside the real build-up as `1 / U_bw - 0.13 - R_w` with no
+/// separate exterior film subtraction, matching [`iso13370_slab_ground`] where
+/// the ground is a fixed-temperature node with zero exterior film.
+///
+/// # Errors
+///
+/// Returns [`FoundationWallGroundError`] for non-finite, non-positive, or
+/// negative inputs, a non-positive derived steady-state conductance, and a
+/// non-positive fictitious soil resistance.
+pub fn iso13370_foundation_wall_steady_state(
+    spec: &FoundationWallGroundSpec,
+    burial_depth_m: f64,
+    soil_conductivity_w_m_k: f64,
+) -> Result<FoundationWallSteadyState, FoundationWallGroundError> {
+    require_finite("area_m2", spec.area_m2)?;
+    require_positive("area_m2", spec.area_m2)?;
+    require_finite("r_wall_m2_k_w", spec.r_wall_m2_k_w)?;
+    require_non_negative("r_wall_m2_k_w", spec.r_wall_m2_k_w)?;
+    require_finite("burial_depth_m", burial_depth_m)?;
+    require_positive("burial_depth_m", burial_depth_m)?;
+    require_finite("soil_conductivity_w_m_k", soil_conductivity_w_m_k)?;
+    require_positive("soil_conductivity_w_m_k", soil_conductivity_w_m_k)?;
+    let connected_slab_d_t_m = match spec.connected_slab_d_t_m {
+        Some(d_t) => {
+            require_finite("connected_slab_d_t_m", d_t)?;
+            require_positive("connected_slab_d_t_m", d_t)?;
+            Some(d_t)
+        }
+        None => None,
+    };
+
+    let d_w = soil_conductivity_w_m_k
+        * (ISO13370_R_SI_WALL_M2_K_W + spec.r_wall_m2_k_w + ISO13370_R_SE_M2_K_W);
+    let d_eff = connected_slab_d_t_m.map_or(d_w, |d_t| d_t.min(d_w));
+    let u_bw = (2.0 * soil_conductivity_w_m_k / (PI * burial_depth_m))
+        * (1.0 + 0.5 * d_eff / (d_eff + burial_depth_m))
+        * libm::log(burial_depth_m / d_w + 1.0);
+
+    let h_ss = spec.area_m2 * u_bw;
+    if !h_ss.is_finite() || h_ss <= 0.0 {
+        return Err(
+            FoundationWallGroundError::NonPositiveSteadyStateConductance { h_ss_w_per_k: h_ss },
+        );
+    }
+    let r_fictitious = 1.0 / u_bw - ISO13370_R_SI_WALL_M2_K_W - spec.r_wall_m2_k_w;
+    if !r_fictitious.is_finite() || r_fictitious <= 0.0 {
+        return Err(FoundationWallGroundError::NonPositiveFictitiousResistance {
+            r_fictitious_m2_k_w: r_fictitious,
+        });
+    }
+
+    Ok(FoundationWallSteadyState {
+        u_bw_w_m2_k: u_bw,
+        h_ss_w_per_k: h_ss,
+        r_fictitious_m2_k_w: r_fictitious,
+        d_w_m: d_w,
+        d_eff_m: d_eff,
+    })
+}
+
+/// ISO 13370:2017 Annex H whole-basement group periodic wall coupling.
+///
+/// The basement periodic term is computed once for the whole connected group
+/// from the group's exposed perimeter `P`, burial depth `z`, and area-harmonic
+/// wall resistance `R_w_group`, then distributed to each member wall by its
+/// share of the steady-state conductance. Multiplying `P` by the wall count
+/// would double-count the basement periodic path.
+///
+/// The group maps to one equivalent Kusuda depth
+/// `z_eq = -delta * ln(H_pe_group / sum(H_ss))`, preserving the established
+/// reduced annual-harmonic phase convention. A finite `z_eq` deeper than the
+/// wall is physically valid on shallow walls and is not rejected.
+///
+/// # Errors
+///
+/// Returns [`FoundationWallGroundError`] for non-finite, non-positive, or
+/// negative inputs, an empty group or mismatched member-depth slices, a
+/// singleton perimeter fallback with more than one wall, a non-positive or
+/// non-finite derived periodic conductance, a
+/// periodic conductance above the group steady-state conductance, and a
+/// non-finite equivalent ground depth.
+pub fn iso13370_foundation_wall_group_periodic(
+    input: &FoundationWallGroupInput<'_>,
+) -> Result<FoundationWallGroupThermal, FoundationWallGroundError> {
+    require_finite("burial_depth_m", input.burial_depth_m)?;
+    require_positive("burial_depth_m", input.burial_depth_m)?;
+    require_finite("soil_conductivity_w_m_k", input.soil_conductivity_w_m_k)?;
+    require_positive("soil_conductivity_w_m_k", input.soil_conductivity_w_m_k)?;
+    require_finite(
+        "soil_diffusivity_m2_per_day",
+        input.soil_diffusivity_m2_per_day,
+    )?;
+    require_positive(
+        "soil_diffusivity_m2_per_day",
+        input.soil_diffusivity_m2_per_day,
+    )?;
+    if input.members.is_empty() {
+        return Err(FoundationWallGroundError::EmptyGroup);
+    }
+    if input.member_burial_depths_m.len() != input.members.len() {
+        return Err(FoundationWallGroundError::MemberDepthCountMismatch {
+            members: input.members.len(),
+            depths: input.member_burial_depths_m.len(),
+        });
+    }
+    let exposed_perimeter_m = match input.exposed_perimeter_m {
+        Some(perimeter_m) => {
+            require_finite("exposed_perimeter_m", perimeter_m)?;
+            require_positive("exposed_perimeter_m", perimeter_m)?;
+            perimeter_m
+        }
+        None => {
+            if input.members.len() != 1 {
+                return Err(
+                    FoundationWallGroundError::SingletonFallbackRequiresSingleWall {
+                        count: input.members.len(),
+                    },
+                );
+            }
+            input.members[0].area_m2 / input.burial_depth_m
+        }
+    };
+
+    let mut members = Vec::with_capacity(input.members.len());
+    let mut area_sum = 0.0;
+    let mut area_over_r_sum = 0.0;
+    let mut h_ss_group = 0.0;
+    for (spec, &member_burial_depth_m) in input.members.iter().zip(input.member_burial_depths_m) {
+        let steady_state = iso13370_foundation_wall_steady_state(
+            spec,
+            member_burial_depth_m,
+            input.soil_conductivity_w_m_k,
+        )?;
+        area_sum += spec.area_m2;
+        area_over_r_sum += spec.area_m2 / spec.r_wall_m2_k_w;
+        h_ss_group += steady_state.h_ss_w_per_k;
+        members.push(FoundationWallMemberThermal {
+            steady_state,
+            h_pe_w_per_k: 0.0,
+        });
+    }
+
+    let r_wall_group = area_sum / area_over_r_sum;
+    let d_w_group = input.soil_conductivity_w_m_k
+        * (ISO13370_R_SI_WALL_M2_K_W + r_wall_group + ISO13370_R_SE_M2_K_W);
+    let delta = (input.soil_diffusivity_m2_per_day * ISO13370_ANNUAL_PERIOD_DAYS / PI).sqrt();
+    let h_pe_group = 0.37
+        * exposed_perimeter_m
+        * input.soil_conductivity_w_m_k
+        * 2.0
+        * (1.0 - libm::exp(-input.burial_depth_m / delta))
+        * libm::log(delta / d_w_group + 1.0);
+    if !h_pe_group.is_finite() || h_pe_group <= 0.0 {
+        return Err(FoundationWallGroundError::NonPositivePeriodicConductance {
+            h_pe_w_per_k: h_pe_group,
+        });
+    }
+    if h_pe_group > h_ss_group {
+        return Err(FoundationWallGroundError::PeriodicExceedsSteadyState {
+            h_pe_w_per_k: h_pe_group,
+            h_ss_w_per_k: h_ss_group,
+        });
+    }
+    let effective_ground_depth_m = -delta * libm::log(h_pe_group / h_ss_group);
+    if !effective_ground_depth_m.is_finite() {
+        return Err(FoundationWallGroundError::NonFiniteEffectiveGroundDepth {
+            effective_ground_depth_m,
+        });
+    }
+    for member in &mut members {
+        member.h_pe_w_per_k = h_pe_group * member.steady_state.h_ss_w_per_k / h_ss_group;
+    }
+
+    Ok(FoundationWallGroupThermal {
+        h_pe_group_w_per_k: h_pe_group,
+        h_ss_group_w_per_k: h_ss_group,
+        d_w_group_m: d_w_group,
+        effective_ground_depth_m,
+        members,
+    })
 }
 
 // ---------------------------------------------------------------------------

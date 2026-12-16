@@ -33,7 +33,13 @@ use crate::state_space::ZERO_GAIN_EPSILON;
 /// first post-restore ideal-capacity solve reads it for the same reason
 /// the recovery efficiencies ride the snapshot: the propagation from the
 /// equipment runs inside a step, and a restore lands between steps.
-pub const THERMAL_SNAPSHOT_SCHEMA_VERSION: u32 = 3;
+///
+/// v4: the pre-buoyancy input vector the next ideal-capacity solve reads
+/// when floor buoyancy is configured. The solve folds the nonlinear floor
+/// transfer in against that raw vector, and the first post-restore solve
+/// runs before the next prepare rebuilds it, so it must travel with the
+/// snapshot rather than be reconstructed from the corrected `last_u`.
+pub const THERMAL_SNAPSHOT_SCHEMA_VERSION: u32 = 4;
 
 /// Captured thermal state for checkpoint save/restore: every piece of
 /// mutable solver state that a step's or an ideal-capacity solve's result
@@ -56,6 +62,10 @@ pub struct ThermalSnapshot {
     pub schema_version: u32,
     pub x: Vec<f64>,
     pub last_u: Vec<f64>,
+    /// Pre-buoyancy (raw) input vector of the last prepare or integrate
+    /// phase, the background the next ideal-capacity solve folds the floor
+    /// buoyancy against. Empty when no floor buoyancy surface is configured.
+    pub floor_buoyancy_pre_u: Vec<f64>,
     pub lwr_t_prev_c: Vec<f64>,
     pub interior_surface_temps: Vec<Vec<f64>>,
     pub interior_surface_prev_temps: Vec<Vec<f64>>,
@@ -151,6 +161,11 @@ impl ThermalSolver {
             schema_version: THERMAL_SNAPSHOT_SCHEMA_VERSION,
             x: self.x.iter().copied().collect(),
             last_u: self.last_u.iter().copied().collect(),
+            floor_buoyancy_pre_u: if self.config.floor_buoyancy_surfaces.is_empty() {
+                Vec::new()
+            } else {
+                self.floor_buoyancy_pre_u.iter().copied().collect()
+            },
             lwr_t_prev_c: self.exterior_surface_temps.clone(),
             interior_surface_temps: self.interior_surface_temps.clone(),
             interior_surface_prev_temps: self.interior_surface_prev_temps.clone(),
@@ -193,6 +208,20 @@ impl ThermalSolver {
         check_finite("x", &snap.x)?;
         check_len("last_u", snap.last_u.len(), self.last_u.len())?;
         check_finite("last_u", &snap.last_u)?;
+        // The pre-buoyancy background is either absent (no floor surfaces) or
+        // the full input vector. Its length is validated so a mismatch fails
+        // before any mutation, and its entries so the fold cannot read NaN.
+        let expected_pre_u = if self.config.floor_buoyancy_surfaces.is_empty() {
+            0
+        } else {
+            self.last_u.len()
+        };
+        check_len(
+            "floor_buoyancy_pre_u",
+            snap.floor_buoyancy_pre_u.len(),
+            expected_pre_u,
+        )?;
+        check_finite("floor_buoyancy_pre_u", &snap.floor_buoyancy_pre_u)?;
         check_len(
             "lwr_t_prev_c",
             snap.lwr_t_prev_c.len(),
@@ -333,7 +362,15 @@ impl ThermalSolver {
         self.active_flow_model = snap.active_flow_model;
         self.x.copy_from_slice(&snap.x);
         self.last_u.copy_from_slice(&snap.last_u);
+        if !snap.floor_buoyancy_pre_u.is_empty() {
+            self.floor_buoyancy_pre_u
+                .copy_from_slice(&snap.floor_buoyancy_pre_u);
+        }
         self.last_coupling.clone_from(&snap.last_coupling);
+        // The floor buoyancy projection aggregates the semi-implicit diagonal
+        // from `coupling_buf`, so a solve before the next prepare must see the
+        // restored coupling there; `last_coupling` alone is not enough.
+        self.coupling_buf.clone_from(&snap.last_coupling);
         self.exterior_surface_temps
             .copy_from_slice(&snap.lwr_t_prev_c);
         for (live, saved) in self

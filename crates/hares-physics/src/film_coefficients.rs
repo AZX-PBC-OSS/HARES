@@ -394,6 +394,21 @@ pub fn typical_zone_temps(avg_ground_c: f64, avg_ambient_c: f64) -> [f64; 6] {
     ]
 }
 
+/// Upward (enhanced) TARP natural-convection correlation constants
+/// (Walton 1983, NBSSIR 83-2655, p. 79).
+const TARP_UPWARD_NUMERATOR: f64 = 9.482;
+const TARP_UPWARD_DENOM_OFFSET: f64 = 7.238;
+
+/// Upward (enhanced) TARP natural-convection prefactor [W/(m^2*K^(4/3))]
+/// for a non-vertical surface with precomputed `abs_cos_tilt = |cos(tilt)|`.
+///
+/// Used by the floor-buoyancy projection so it shares the Walton (1983)
+/// upward constants with [`tarp_h_natural_with_abs_cos`].
+#[must_use]
+pub fn tarp_upward_coeff(abs_cos_tilt: f64) -> f64 {
+    TARP_UPWARD_NUMERATOR / (TARP_UPWARD_DENOM_OFFSET - abs_cos_tilt)
+}
+
 /// TARP natural convection coefficient h [W/(m²·K)].
 ///
 /// - Vertical surface (`tilt_deg == 90`): `h = 1.31 · ΔT^(1/3)`
@@ -427,7 +442,9 @@ pub fn tarp_h_natural_with_abs_cos(
     if (tilt_deg - 90.0).abs() < 1e-9 {
         1.31 * cbrt_dt
     } else if above_hotter {
-        9.482 * cbrt_dt / (7.238 - abs_cos_tilt)
+        // Keep `(a * cbrt_dt) / denom` operation order so `tarp_h_natural`
+        // stays bit-identical to the Walton (1983) reference formula.
+        TARP_UPWARD_NUMERATOR * cbrt_dt / (TARP_UPWARD_DENOM_OFFSET - abs_cos_tilt)
     } else {
         1.810 * cbrt_dt / (1.382 + abs_cos_tilt)
     }
@@ -874,6 +891,13 @@ mod tests {
                         "direct entry point: tilt {tilt_deg}, delta_t {delta_t_k}, above_hotter {above_hotter}"
                     );
                 }
+            }
+            if (tilt_deg - 90.0).abs() >= 1e-9 {
+                assert_eq!(
+                    tarp_upward_coeff(abs_cos_tilt).to_bits(),
+                    tarp_h_natural_with_abs_cos(tilt_deg, abs_cos_tilt, 1.0, true).to_bits(),
+                    "upward prefactor matches unit-delta-T TARP at tilt {tilt_deg}"
+                );
             }
         }
     }

@@ -36,6 +36,8 @@ use hares_types::{
 };
 use nalgebra::DMatrix;
 
+mod common;
+
 // ---------------------------------------------------------------------------
 // Counting allocator: the workspace-shared per-thread counter, installed for
 // this test binary.
@@ -268,6 +270,7 @@ fn make_solver(
         boundary_diagnostics: Vec::new(),
         film_coefficient_model: FilmCoefficientModel::default(),
         interior_convection_injections: Vec::new(),
+        floor_buoyancy_surfaces: Vec::new(),
         ideal_capacity_degraded_threshold: 3,
     };
 
@@ -434,6 +437,7 @@ fn make_daytime_solver(env: &EnvironmentState) -> ThermalSolver {
         boundary_diagnostics: Vec::new(),
         film_coefficient_model: FilmCoefficientModel::default(),
         interior_convection_injections: Vec::new(),
+        floor_buoyancy_surfaces: Vec::new(),
         ideal_capacity_degraded_threshold: 3,
     };
 
@@ -493,6 +497,7 @@ fn make_ground_airflow_solver(
         boundary_diagnostics: Vec::new(),
         film_coefficient_model: FilmCoefficientModel::default(),
         interior_convection_injections: Vec::new(),
+        floor_buoyancy_surfaces: Vec::new(),
         ideal_capacity_degraded_threshold: 3,
     };
 
@@ -868,5 +873,50 @@ fn natural_ventilation_reprepare_allocation_free_after_warmup() {
         after - before,
         0,
         "open prepare, closed re-prepare and closed integrate must not allocate in steady state"
+    );
+}
+
+/// The conservative upward floor buoyancy projection and the ideal-capacity
+/// fixed point that folds it into the delivered share are allocation-free in
+/// steady state: the per-step response-vector selection, the
+/// coupling-diagonal aggregation, the bracketed scalar solve, and the base
+/// next-step adjustment all reuse solver-owned buffers.
+#[test]
+fn floor_buoyancy_projection_step_allocation_free() {
+    const DT: f64 = 60.0;
+    let (mut solver, env, wiring) = common::floor_buoyancy_solver(DT, 24.0, 17.0, 20.0, true);
+    // Establish a cold concrete core and grow the one-time buffers.
+    common::warm_zone_above_slab(&mut solver, &env, DT, 400.0, 24);
+
+    let ports = common::radiant_ports(2000.0);
+    let mut out = DomainUpdate::empty(hares_types::THERMAL);
+
+    // The dwelling's two-phase sequence: prepare (which projects the
+    // buoyancy), the ideal-capacity solve (which folds the same transfer in),
+    // then integrate (which rebuilds it).
+    let step = |solver: &mut ThermalSolver, out: &mut DomainUpdate| {
+        solver.prepare_inputs(&ports, &env).unwrap();
+        let _ = solver.solve_ideal_capacity_for_target(common::ZONE, 26.0);
+        solver.integrate(&ports, &env, out).unwrap();
+    };
+
+    // Warm-up step: the projection and the fold run and grow any remaining
+    // one-time buffers so the bracket below measures steady state.
+    step(&mut solver, &mut out);
+    assert!(
+        solver.last_u_debug()[wiring.zone_col] > 0.0,
+        "the fixture must activate the buoyancy projection"
+    );
+
+    let before = thread_allocations().expect("the test installs the counting allocator");
+    for _ in 0..100 {
+        step(&mut solver, &mut out);
+    }
+    let after = thread_allocations().expect("the test installs the counting allocator");
+    let step_allocs = after - before;
+    assert_eq!(
+        step_allocs, 0,
+        "the buoyancy projection and its ideal-capacity fold allocated \
+         {step_allocs} times over 100 steps after the first; expected zero."
     );
 }

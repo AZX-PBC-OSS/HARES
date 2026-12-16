@@ -3404,10 +3404,8 @@ The F-factor perimeter method is retained only as the typed ASHRAE
 90.1-2022 Table A6.3.1-1 API (`f2_ashrae_90_1`), whose legacy scalar
 `f2_coefficient` entry point delegates to the `24 in. vertical` row; no
 production path calls it. A buried `FoundationWall`'s own ISO `U_bw`,
-flux-weighted depth and above-grade strip are a clean Phase 2 boundary: the
-connected-wall resolution weights the slab's exposed perimeter by each
-wall's gross length and apportions the walkout remainder, but the wall
-keeps its legacy construction path.
+flux-weighted depth and above-grade strip have since moved off that legacy
+path; see the foundation wall ground-coupling decision below.
 
 Measured direction: the over-coupled legacy path is gone, so the floor
 exchanges less heat with the ground and the winter heating draw falls
@@ -4078,3 +4076,132 @@ allocation, no mutation or cloning of the shared `Arc<ParsedWeather>`, and no
 change to the `ForcingRow` layout. The multi-elevation fleet key already
 carries the resolved elevation bits, so homes sharing one weather handle still
 share forcing tables exactly when their elevations agree.
+
+## A buried foundation wall's ground coupling is the ISO 13370 steady-state and whole-basement periodic model
+
+A ground-coupled `FoundationWall` exchanges heat with the soil through a
+path set by its burial depth, its build-up, and the exposed perimeter of
+the slab or basement it bounds. HARES resolves it with ISO 13370:2017's
+below-grade wall equations (`iso13370_foundation_wall_steady_state` and
+`iso13370_foundation_wall_group_periodic`, `hares-physics::ground`), and
+the HPXML parser builds the wall's real construction from the declared
+`<FoundationWall>` rather than from OCHRE's static soil construction-table
+rows.
+
+The HPXML construction (`foundation_wall_thermal.rs`, `hares-input`) covers
+all eight `<FoundationWall><Type>` structures with the OpenStudio-HPXML
+v1.12.0 SI material properties. Typed solid concrete uses `1.802848875
+W/(m*K)` (the HPXML `12.5 Btu*in/(h*ft^2*F)` declaration) while the slab
+keeps `1.312675 W/(m*K)`: HPXML declares no universal concrete
+conductivity and the two elements are different materials. A declared
+`AssemblyEffectiveRValue` strips only the HPXML interior wall film
+`0.119755 m^2*K/W` (0.68 h*ft^2*F/Btu), the structural wall, and the
+interior finish; exterior and interior insulation `<Layer>` intervals
+intersect the strip's height range, preserving exterior-versus-interior
+mass ordering. The above-grade strip is the declared wall height minus the
+burial depth, and it is emitted as a second `FoundationWall` boundary whose
+`exterior_zone` is outdoor. A connected slab's `exposed_fraction =
+min(sum(connected slab exposed perimeter) / sum(connected ground wall gross
+length), 1.0)` apportions the ground-coupled area before the split, so a
+garage-adjacent or walkout wall carries only its exposed share. Only a wall
+whose `exterior_zone` is ground is split or scaled; a non-ground interzonal
+or party wall keeps its full area and adjacency. Basement windows and doors
+are reattached to the outdoor above-grade sibling so the natural-ventilation
+openings keep an outdoor parent.
+
+The below-grade kernel forms `d_w = lambda_g (R_si_wall + R_wall + R_se)`
+with the ISO wall film `R_si_wall = 0.13 m^2*K/W`, replaces `d_t` with `d_w`
+when `d_w < d_t` (`d_eff = min(d_t, d_w)`, never the reverse), and reports
+the massless fictitious soil resistance outside the real build-up as
+`R_fictitious = 1 / U_bw - R_si_wall - R_wall`, with no separate exterior
+film subtraction: the ground edge is a fixed-temperature node, matching the
+slab kernel. The dwelling assembly emits the wall exterior-to-interior as
+`[massless R_fictitious, exterior insulation, structural wall, interior
+insulation, interior finish]`, with zero exterior film, so no `Soil-12in`
+capacitor or `*FicR` placeholder survives and the soil mass is never
+double-counted.
+
+Each member wall's own burial depth drives its steady-state `U_bw`. The
+periodic coupling is the ISO Annex H whole-basement second term, computed
+once per connected slab/basement group from the group's exposed perimeter,
+resolved slab burial depth, and area-harmonic wall resistance, then
+distributed to the member walls by their steady-state conductance share.
+Multiplying the perimeter by the wall count would double-count the basement
+periodic path (a six-wall basement would receive six copies); the group
+total sums exactly with the slab's own first periodic term. The group maps
+to one equivalent Kusuda depth `z_eq = -delta ln(H_pe_group / H_ss_group)`,
+preserving the established reduced annual-harmonic phase convention; a
+finite `z_eq` deeper than the wall is physically valid on a shallow wall
+and is not rejected. The dwelling reports `R_total = 1 / U_bw` under
+`RValueSource::FoundationWallIso13370` while the StarMesh network keeps the
+convection-only interior film. Below-grade ISO walls are excluded from
+`EnvelopeScales` (matching slabs), and the above-grade outdoor strip scales
+normally.
+
+Measured direction: routing the ground-coupled walls through ISO soil
+resistance and restoring their above-grade strips removes the legacy
+over-coupling, so the ground-coupled heating and cooling draws move toward
+the physical value. Nine of the eleven default golden manifests re-capture
+(`consumer_shape_900s`, `der_pv_battery_900s`, `der_pv_battery_ev_900s`,
+`economizer_shoulder_season`, `fleet_mixed_offset`, `full_year_hourly`,
+`leap_year_february_900s`, `month_boundary_billing_3600s`, and
+`weather_wrap_900s`); the DST `full_year_900s_dst` re-captures under
+`-F dst`. `fleet_same_offset_300s` (a building with neither a slab nor a
+ground-coupled wall) and `resstock_2025_fleet` (three crawlspace homes with
+no conditioned slab) stay bitwise identical. See
+`docs/alignment/DIVERGENCES.md` D-048.
+
+## Under-slab insulation sits below the concrete, and the StarMesh slab surface injection and upward floor buoyancy are exact
+
+Two slab-assembly decisions follow from the same single-source-of-truth
+rule.
+
+First, `slab_ground_layers` (`hares-core::dwelling::envelope_lut`) places
+the whole-slab insulation in the exterior massless layer beside the
+fictitious soil resistance, leaving only the carpet above the concrete
+capacitor: `[R_fictitious + R_whole_slab, concrete, carpet]`. The series
+resistance is unchanged, so the ISO steady-state `U_eff` is neutral, but
+the concrete mass is thermally coupled to the room instead of being split
+off from it by insulation above it, matching OpenStudio-HPXML's
+`apply_kiva_foundation_slab` exterior-to-interior stack.
+
+Second, an eligible `BoundaryType::Slab` surface in StarMesh mode receives
+the exact Schur/Norton injection of its floating surface node
+(`BuildingRC::surface_schur_maps`): the reduced weights `W_I` and the
+Thevenin terms are computed once at assembly using one `G_FF` LU
+factorization per component and one solve per mapped surface, the
+slab's existing input column is filled with `W_I[:, s] / C_i`, and its
+interior radiant fraction is one so solar and radiant ports deposit once
+into that column. This replaces the two-path convection-only divider,
+which ignored the surface-to-star radiation path (`G_rad`); it adds no
+state, no input column, and no hot-loop allocation. `ScriptF`, every
+non-slab surface, dirt and unconditioned slabs, and the synthetic BESTEST
+`Floor` boundaries keep the established divider.
+
+Because the exact injection has a direct zone-air component, the zone-air
+balance accounting (`ZoneExchangeRow::env_col_coeffs`) now includes every input column
+with a nonzero `B_d` row, so the direct Norton surface columns add no
+spurious `zone_air_balance_residual_w`.
+
+A sunlit floor can be warmer than the indoor air while its concrete core
+is still colder, so the A-matrix's frozen winter downward `0.948
+W/(m^2*K)` film understates the interior convection. The solver adds a
+conservative backward-Euler TARP upward projection (`h_up = c_up
+dT^(1/3)`, `c_up = 9.482 / (7.238 - |cos(tilt)|)`) when the reconstructed
+surface temperature (including the `R_th_ss Q_s` solar and radiant lift)
+exceeds the zone air. The projection transfers equal and opposite watts
+between the surface and zone-air input columns, so the First-Law identity
+holds exactly, and it contracts the surface-air difference rather than
+amplifying it. The static film and the ZOH/LU reuse are left in place;
+only the upward excess above the static value is projected. The
+inside-face floor heat-gain diagnostic uses the same corrected Schur
+surface, so its reported convection includes the projected transfer. The
+pre-buoyancy input vector rides the thermal snapshot
+(`floor_buoyancy_pre_u`) so the first post-restore ideal-capacity solve
+matches the continuous run, which bumps `CHECKPOINT_VERSION` to 33 and the
+thermal snapshot schema to 4. Design-day window solar follows the same
+prepared interior distribution as the runtime, and design-day equipment
+autosizing (`autosize_design_day_heating` / `autosize_design_day_cooling`)
+runs the same projection and ideal-capacity fold against a scratch copy of
+the solver, so design-day sizing includes the upward transfer the runtime
+delivers (the linear `dc_gain_autosize` entry points stay unchanged).

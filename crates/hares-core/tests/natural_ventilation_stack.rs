@@ -946,7 +946,7 @@ fn natural_ventilation_checkpoint_restore_matches_continuous_run() {
             split.step().expect("the split warm-in step succeeds");
         }
         let checkpoint = split.save_checkpoint().expect("the checkpoint saves");
-        assert_eq!(checkpoint.format_version, 32);
+        assert_eq!(checkpoint.format_version, hares_core::CHECKPOINT_VERSION);
         let mut restored = ventilation_checkpoint_dwelling(case);
         restored
             .load_checkpoint(checkpoint)

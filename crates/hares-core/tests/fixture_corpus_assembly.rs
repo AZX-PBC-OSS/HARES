@@ -87,13 +87,12 @@ fn committed_fixtures_resolve_their_envelope_boundary_inputs() {
 }
 
 /// The accepted corpus fixtures' envelope conversion under the default
-/// relaxed policy raises exactly the documented LUT warnings: 15 unmatched
-/// filters, 12 of them the `Foundation Wall` / `Finished Basement` / `R9`
-/// miss and 3 the `Garage Roof` / `Flat` miss. Every other construction
-/// warning is unexpected. The 13 `tests/fixtures/parity` fixtures raise none,
-/// the one fixture with physically equivalent nearest-R ties
-/// (`bldg0000022`) raises none, and no fenestration boundary ever carries
-/// LUT provenance.
+/// relaxed policy raises exactly the documented LUT warnings: 3 unmatched
+/// filters, all the `Garage Roof` / `Flat` miss. The 13 `tests/fixtures/parity`
+/// fixtures raise none, the one fixture with physically equivalent nearest-R
+/// ties (`bldg0000022`) raises none, no fenestration boundary ever carries
+/// LUT provenance, and no ground-coupled foundation wall takes a LUT row
+/// (the ISO 13370 path replaces the legacy `Foundation Wall` misses).
 #[test]
 fn committed_corpus_raises_only_the_documented_envelope_lut_warnings() {
     let root = project_root();
@@ -188,12 +187,12 @@ fn committed_corpus_raises_only_the_documented_envelope_lut_warnings() {
     assert_eq!(accepted, 68, "the accepted corpus size is pinned");
     assert_eq!(parity_fixtures, 13, "the parity fixture count is pinned");
     assert_eq!(
-        unmatched_filter, 15,
+        unmatched_filter, 3,
         "the unmatched-filter total is pinned: {unexpected:?}"
     );
     assert_eq!(
-        foundation_wall, 12,
-        "the Foundation Wall R9 misses are pinned: {unexpected:?}"
+        foundation_wall, 0,
+        "no ground-coupled foundation wall takes a LUT row: {unexpected:?}"
     );
     assert_eq!(garage_roof, 3, "the Garage Roof Flat misses are pinned");
     assert!(
@@ -267,12 +266,11 @@ fn bldg0176227_raises_one_envelope_warning_for_its_flat_garage_roof() {
 
 /// The closed-gap defaults overlay the fleet and regression harnesses build on
 /// assembles exactly the RC the relaxed lookup selected from the real table.
-/// Its appended rows copy the fallback rows' `Boundary Type`, so the material
-/// stack they key into is unchanged; a row copied from the wrong table line
+/// Its appended row copies the fallback row's `Boundary Type`, so the material
+/// stack it keys into is unchanged; a row copied from the wrong table line
 /// silently drops a layer from those suites' physics while every mechanics
-/// assertion stays green. Both closed-gap rows are pinned here: `bldg0176227`
-/// exercises the `Garage Roof` / `Flat` row, and `base.xml` exercises the
-/// `Foundation Wall` / `Finished Basement` / `R9` row.
+/// assertion stays green. `bldg0176227` exercises the `Garage Roof` / `Flat`
+/// row.
 #[test]
 fn closed_gap_overlay_assembles_the_relaxed_fallbacks_own_layers() {
     let root = project_root();
@@ -299,18 +297,11 @@ fn closed_gap_overlay_assembles_the_relaxed_fallbacks_own_layers() {
     let overlay_dir = lut_gap_defaults::closed_gap_defaults(&repo_defaults);
     let overlay = DefaultsStore::load(overlay_dir.path()).expect("the overlay defaults tree loads");
 
-    let cases = [
-        (
-            "tests/fixtures/resstock/2025.1/bldg0176227/home.xml",
-            "'Garage Roof'",
-            "Flat",
-        ),
-        (
-            "tests/fixtures/hpxml/ochre_samples/base.xml",
-            "'Foundation Wall'",
-            "R9",
-        ),
-    ];
+    let cases = [(
+        "tests/fixtures/resstock/2025.1/bldg0176227/home.xml",
+        "'Garage Roof'",
+        "Flat",
+    )];
 
     for (relative_fixture, expected_construction, expected_filter) in cases {
         let xml = std::fs::read_to_string(root.join(relative_fixture)).expect("the fixture reads");

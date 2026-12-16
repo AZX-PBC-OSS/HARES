@@ -1381,6 +1381,7 @@ pub(crate) fn build_synthetic_building(
                     perimeter_insulation_r_m2_k_w: None,
                     foundation_depth_m: None,
                     slab_spec: None,
+                    foundation_wall_spec: None,
                     subsurface_area_m2: 0.0,
                 }
             })
@@ -1460,6 +1461,7 @@ pub(crate) fn build_synthetic_building(
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: None,
             slab_spec: None,
+            foundation_wall_spec: None,
             subsurface_area_m2: 0.0,
         };
 
@@ -1489,6 +1491,7 @@ pub(crate) fn build_synthetic_building(
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
                 slab_spec: None,
+                foundation_wall_spec: None,
                 subsurface_area_m2: 0.0,
             };
 
@@ -1580,6 +1583,7 @@ pub(crate) fn build_synthetic_building(
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: None,
             slab_spec: None,
+            foundation_wall_spec: None,
             subsurface_area_m2: 0.0,
         });
     }

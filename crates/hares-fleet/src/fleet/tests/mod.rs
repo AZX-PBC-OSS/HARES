@@ -164,8 +164,8 @@ fn fixture_hpxml_path() -> PathBuf {
         .join("../../tests/fixtures/hpxml/ochre_samples/base.xml")
 }
 
-/// The repo's defaults directory with the two envelope construction-table
-/// gaps the corpus homes hit closed to the row the relaxed lookup selected
+/// The repo's defaults directory with the envelope construction-table
+/// gap the corpus homes hit closed to the row the relaxed lookup selected
 /// before the table was typed (see `lut_gap_defaults`). These tests
 /// exercise the fleet's fold and status mechanics, not the construction
 /// table, so a mechanical home must not degrade on a construction warning.

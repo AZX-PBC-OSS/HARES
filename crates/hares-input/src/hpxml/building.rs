@@ -21,6 +21,7 @@ use super::HpxmlError;
 use super::ParseError;
 use super::SlabThermalSpec;
 use super::elements::*;
+use super::foundation_wall_thermal::{FoundationWallStrip, FoundationWallThermalSpec};
 use super::partition_wall_mass::{PartitionWallFinish, parse_partition_wall_mass};
 use super::xml_helpers::{element_id, xs_boolean};
 use crate::envelope_lut::resolve_boundary_name;
@@ -205,15 +206,16 @@ pub struct Boundary {
     pub perimeter_insulation_r_m2_k_w: Option<f64>,
     /// Foundation depth below grade (m).
     ///
-    /// For foundation walls: the centroid depth of the below-grade portion
-    /// (typically `DepthBelowGrade / 2.0`), passed directly to the
-    /// Kusuda-Achenbach ground temperature model for `DrivingTemp::Ground`
-    /// boundaries. For parsed slabs: the resolved burial depth from the
-    /// connected ground-coupled foundation walls' weighted mean or the slab's
-    /// own `<DepthBelowGrade>` (see [`SlabThermalSpec`]); assembly
-    /// (`convert_building_boundaries`) drives Kusuda-Achenbach with the
-    /// ISO 13370 equivalent depth `z_eq` instead of this burial depth.
-    /// `None` for above-grade boundaries. Populated during HPXML post-processing.
+    /// A programmatic foundation wall may carry the centroid depth of its
+    /// below-grade portion (typically `DepthBelowGrade / 2.0`); a parsed
+    /// ground-coupled wall instead carries its typed spec's burial depth and
+    /// leaves this `None`, and assembly (`convert_building_boundaries`) drives
+    /// Kusuda-Achenbach with the ISO 13370 equivalent depth `z_eq`. For parsed
+    /// slabs: the resolved burial depth from the connected ground-coupled
+    /// foundation walls' weighted mean or the slab's own `<DepthBelowGrade>`
+    /// (see [`SlabThermalSpec`]), with assembly driving Kusuda-Achenbach with
+    /// the ISO 13370 equivalent depth `z_eq` instead. `None` for above-grade
+    /// boundaries. Populated during HPXML post-processing.
     pub foundation_depth_m: Option<f64>,
     /// The complete SI thermal spec of a slab boundary, populated only for
     /// [`BoundaryType::Slab`]. It carries the space-matched burial depth and
@@ -223,6 +225,15 @@ pub struct Boundary {
     /// reads. `None` for every non-slab boundary and for programmatically
     /// built slab boundaries, which derive their spec from the flat fields.
     pub slab_spec: Option<SlabThermalSpec>,
+    /// The complete SI thermal spec of a foundation wall strip, populated only
+    /// for a ground-coupled [`BoundaryType::FoundationWall`] and its
+    /// above-grade sibling. It carries the OpenStudio-HPXML structure, finish,
+    /// and insulation layers resolved for the boundary's strip, so the
+    /// envelope conversion builds the ISO 13370 wall instead of the legacy
+    /// construction-table soil placeholders. `None` for every other boundary
+    /// and for programmatically built ground walls, which derive their build-up
+    /// from explicit material layers or the solid-concrete default.
+    pub foundation_wall_spec: Option<FoundationWallThermalSpec>,
     /// Gross subsurface area (m²) deducted from this boundary's `area_m2`:
     /// the attached window and door areas on an exterior wall, capped at the
     /// wall's declared area (a subsurface total larger than its parent is a
@@ -230,9 +241,10 @@ pub struct Boundary {
     /// declared area rather than inflating with the excess). Skylights are
     /// excluded, leaving roof parents with zero subsurface area. On a `Wall`,
     /// `area_m2 + subsurface_area_m2` recovers the gross area a facade's side
-    /// ratio needs without net-of-window distortion; a `FoundationWall`'s net
-    /// area is rescaled to its below-grade portion after the deduction, so its
-    /// record is the deducted area alone and recovers no gross.
+    /// ratio needs without net-of-window distortion. A ground-coupled
+    /// `FoundationWall` carries the attached subsurface on its above-grade
+    /// sibling only, whose `area_m2 + subsurface_area_m2` recovers its exposed
+    /// gross; the below-grade wall carries none.
     pub subsurface_area_m2: f64,
 }
 
@@ -581,7 +593,7 @@ impl XmlNode {
         self.children.iter().filter(move |n| n.name == element.name)
     }
 
-    fn descendants<'a>(
+    pub(super) fn descendants<'a>(
         &'a self,
         element: &'static super::elements::HpxmlElement,
         out: &mut Vec<&'a XmlNode>,
@@ -1384,7 +1396,7 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
     let mut boundaries = parsed.boundaries;
     let door_attachments = parsed.door_attachments;
     let pitch_absent_ids = parsed.pitch_absent_ids;
-    let windows = parse_windows(
+    let mut windows = parse_windows(
         details,
         &mut boundaries,
         ceiling_height_m,
@@ -1445,28 +1457,6 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
     // than the 4:12 default.
     infer_roof_tilt_from_geometry(&mut boundaries, &pitch_absent_ids);
 
-    // Post-process foundation wall boundaries: override construction_type with
-    // foundation_name, apply insulation details and area scaling.
-    // OCHRE hpxml.py:408-410: boundaries["Foundation Wall"]["Construction Type"] = foundation_name
-    // `parse_boundaries` emits one boundary per node in document order, so the
-    // zip preserves the association even when a node has no SystemIdentifier.
-    if let Some(walls_group) = details.path(&[&ENCLOSURE, &FOUNDATION_WALLS]) {
-        for (bd, wall_node) in boundaries
-            .iter_mut()
-            .filter(|bd| bd.boundary_type == BoundaryType::FoundationWall)
-            .zip(walls_group.children_named(&FOUNDATION_WALL))
-        {
-            if let Some(ref fnd_name) = foundation_name {
-                bd.construction_type = Some(fnd_name.clone());
-            }
-            let (insulation, area_scale, depth_below_grade) =
-                extract_foundation_wall_insulation(wall_node)?;
-            bd.insulation_details = insulation;
-            bd.area_m2 *= area_scale;
-            bd.foundation_depth_m = Some(depth_below_grade / 2.0);
-        }
-    }
-
     // Post-process slab boundaries: resolve each slab's complete SI thermal
     // spec from its own <Slab> node and the connected <FoundationWall>s that
     // share its space, and keep the flat perimeter fields that programmatic
@@ -1475,6 +1465,10 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
     // OCHRE envelope.py:462-485 for insulation details.
     // OpenStudio-HPXML Slab.connected_foundation_walls and
     // Defaults.apply_slabs for the depth and wall-thickness precedence.
+    //
+    // The slabs resolve before the foundation walls so a ground-coupled wall's
+    // connected slab exposes its perimeter for the `exposed_fraction`
+    // apportionment and its `d_t` for the ISO 13370 wall kernel.
     let foundation_wall_geometries =
         super::slab_thermal::collect_foundation_wall_geometries(details)?;
     if let Some(slabs_group) = details.path(&[&ENCLOSURE, &SLABS]) {
@@ -1513,6 +1507,31 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
             bd.foundation_depth_m = Some(spec.burial_depth_m);
             bd.slab_spec = Some(spec);
         }
+    }
+
+    // Post-process foundation wall boundaries: override construction_type with
+    // foundation_name, resolve each ground-coupled wall's typed SI spec, and
+    // split it into a below-grade wall and an above-grade outdoor sibling.
+    // OCHRE hpxml.py:408-410: boundaries["Foundation Wall"]["Construction Type"] = foundation_name
+    // `parse_boundaries` emits one boundary per node in document order, so the
+    // zip preserves the association even when a node has no SystemIdentifier.
+    if let Some(walls_group) = details.path(&[&ENCLOSURE, &FOUNDATION_WALLS]) {
+        let wall_nodes: Vec<&XmlNode> = walls_group.children_named(&FOUNDATION_WALL).collect();
+        let wall_indices: Vec<usize> = boundaries
+            .iter()
+            .enumerate()
+            .filter(|(_, bd)| bd.boundary_type == BoundaryType::FoundationWall)
+            .map(|(index, _)| index)
+            .collect();
+        split_ground_foundation_walls(
+            &mut boundaries,
+            &mut windows,
+            &door_attachments,
+            &wall_nodes,
+            &wall_indices,
+            &foundation_wall_geometries,
+            foundation_name.as_deref(),
+        )?;
     }
 
     // The conditioned zone should exclude below-grade foundation area when a basement
@@ -1641,6 +1660,7 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
                 slab_spec: None,
+                foundation_wall_spec: None,
                 subsurface_area_m2: 0.0,
             });
         }
@@ -1705,6 +1725,7 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
                     perimeter_insulation_r_m2_k_w: None,
                     foundation_depth_m: None,
                     slab_spec: None,
+                    foundation_wall_spec: None,
                     subsurface_area_m2: 0.0,
                 });
             }
@@ -1959,14 +1980,19 @@ fn parse_boundaries(
         }
     };
 
+    let mut door_indices = Vec::new();
     for (container, item_name, boundary_type) in boundary_specs {
         if let Some(group) = enclosure.child(container) {
             for node in group.children_named(item_name) {
+                let idx = out.len();
                 out.push(parse_boundary(
                     node,
                     boundary_type.clone(),
                     &mut pitch_absent_ids,
                 )?);
+                if matches!(boundary_type, BoundaryType::Door) {
+                    door_indices.push(idx);
+                }
             }
         }
     }
@@ -1993,7 +2019,8 @@ fn parse_boundaries(
     // conditioned space their attached roof or floor names, failing when
     // that parent surface is unconditioned.
     if let Some(doors) = enclosure.child(&DOORS) {
-        for door in doors.children_named(&DOOR) {
+        let mut drop_door_indices = Vec::new();
+        for (door, door_idx) in doors.children_named(&DOOR).zip(door_indices) {
             let Some(wall_id) = door
                 .child(&ATTACHED_TO_WALL)
                 .and_then(|n| n.attrs.get("idref"))
@@ -2018,17 +2045,12 @@ fn parse_boundaries(
                     kind = "door",
                     "subsurface skipped: its parent wall is an adiabatic party surface"
                 );
-                out.retain(|bd| !(bd.boundary_type == BoundaryType::Door && bd.id == door_id));
+                drop_door_indices.push(door_idx);
                 continue;
             }
             let (wall_interior, wall_exterior) =
                 (wall.interior_zone.clone(), wall.exterior_zone.clone());
-            let Some(bd) = out
-                .iter_mut()
-                .find(|bd| bd.boundary_type == BoundaryType::Door && bd.id == door_id)
-            else {
-                continue;
-            };
+            let bd = &mut out[door_idx];
             let mut inherited: Vec<String> = Vec::new();
             if bd.interior_zone.is_none() {
                 bd.interior_zone = wall_interior;
@@ -2064,8 +2086,22 @@ fn parse_boundaries(
             }
             door_attachments.push(DoorAttachment {
                 wall_id,
+                boundary_index: door_idx,
                 area_m2: bd.area_m2,
             });
+        }
+        if !drop_door_indices.is_empty() {
+            let mut idx = 0usize;
+            out.retain(|_| {
+                let keep = drop_door_indices.binary_search(&idx).is_err();
+                idx += 1;
+                keep
+            });
+            for attachment in &mut door_attachments {
+                let removed_before =
+                    drop_door_indices.partition_point(|&i| i < attachment.boundary_index);
+                attachment.boundary_index -= removed_before;
+            }
         }
     }
 
@@ -2096,11 +2132,12 @@ fn is_adiabatic_party_parent(bd: &Boundary) -> bool {
 }
 
 /// A kept door attached to its parent wall, reported by `parse_boundaries`
-/// so the parent wall's gross-area subtraction has one source of truth: the
-/// same pass that decides which doors stay in the model records the areas
-/// to subtract.
+/// so parent-wall gross-area subtraction and ground-wall reattachment share
+/// one source of truth and identify each door by its stable boundary index
+/// rather than a potentially non-unique fallback ID.
 struct DoorAttachment {
     wall_id: String,
+    boundary_index: usize,
     area_m2: f64,
 }
 
@@ -2348,6 +2385,7 @@ fn parse_windows(
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: None,
             slab_spec: None,
+            foundation_wall_spec: None,
             subsurface_area_m2: 0.0,
         });
     }
@@ -2828,6 +2866,7 @@ fn parse_skylights(
             perimeter_insulation_r_m2_k_w: None,
             foundation_depth_m: None,
             slab_spec: None,
+            foundation_wall_spec: None,
             subsurface_area_m2: 0.0,
         });
     }
@@ -3150,6 +3189,7 @@ fn parse_boundary(
         perimeter_insulation_r_m2_k_w: None,
         foundation_depth_m: None,
         slab_spec: None,
+        foundation_wall_spec: None,
         subsurface_area_m2: 0.0,
     })
 }
@@ -3490,36 +3530,18 @@ fn infer_exterior_zone(boundary_type: &BoundaryType) -> Option<ZoneType> {
     }
 }
 
-/// Extract foundation wall insulation details, area scale factor and depth
-/// below grade [m].
+/// Extract the foundation wall insulation details string for LUT matching.
 ///
-/// Mirrors OCHRE `get_fnd_wall_insulation` (envelope.py:434-459):
-/// - Area scaled by `DepthBelowGrade / Height` when they differ.
-/// - Insulation details: "Half R{n}", "R{n}", or "Uninsulated".
-///
-/// Returns `(insulation_details, area_scale, depth_below_grade_m)`.
-/// `depth_below_grade_m` defaults to the wall height when absent from HPXML.
+/// Mirrors OCHRE `get_fnd_wall_insulation` (envelope.py:434-459): "Half R{n}",
+/// "R{n}", or "Uninsulated". Read raw IP values (no unit conversion) because
+/// the LUT CSV uses IP R-values; `height_m` is the wall's effective height.
 ///
 /// `node` is the FoundationWall associated with the boundary in document order.
-fn extract_foundation_wall_insulation(
+fn foundation_wall_insulation_details(
     node: &XmlNode,
-) -> Result<(Option<String>, f64, f64), HpxmlError> {
-    // The shared geometry parse validates the burial depth and applies the
-    // one-foot missing-height default; the area scales by the below-grade
-    // fraction of the wall.
-    let geometry = super::slab_thermal::FoundationWallGeometry::parse(node)?;
-    let height_for_scale = geometry.effective_height_m;
-    let depth_below_grade = geometry.depth_below_grade_m;
-    let area_scale =
-        if height_for_scale > 0.0 && (depth_below_grade - height_for_scale).abs() > 0.01 {
-            (depth_below_grade / height_for_scale).clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-
+    height_m: f64,
+) -> Result<Option<String>, HpxmlError> {
     // Sum nominal R-values from insulation layers.
-    // Read raw IP values (no unit conversion) for the LUT insulation details string,
-    // since the LUT CSV uses IP R-values ("R10", "Half R5", etc.).
     let mut insulation_layers = Vec::new();
     if let Some(ins) = node.child(&INSULATION) {
         ins.descendants(&LAYER, &mut insulation_layers);
@@ -3541,7 +3563,7 @@ fn extract_foundation_wall_insulation(
                     layer.child(&DISTANCE_TO_BOTTOM_OF_INSULATION),
                     ValueKind::Length,
                 )?
-                .unwrap_or(height_for_scale);
+                .unwrap_or(height_m);
                 let dist_top = parse_value_with_units(
                     layer.child(&DISTANCE_TO_TOP_OF_INSULATION),
                     ValueKind::Length,
@@ -3552,10 +3574,10 @@ fn extract_foundation_wall_insulation(
             .collect::<Result<Vec<_>, HpxmlError>>()?
             .into_iter()
             .reduce(f64::min)
-            .unwrap_or(height_for_scale);
+            .unwrap_or(height_m);
 
         let r_int = r_ip.round() as i32;
-        if insulation_height > 0.0 && insulation_height <= height_for_scale / 2.0 {
+        if insulation_height > 0.0 && insulation_height <= height_m / 2.0 {
             format!("Half R{r_int}")
         } else {
             format!("R{r_int}")
@@ -3564,7 +3586,258 @@ fn extract_foundation_wall_insulation(
         "Uninsulated".to_string()
     };
 
-    Ok((Some(insulation_details), area_scale, depth_below_grade))
+    Ok(Some(insulation_details))
+}
+
+/// Split every ground-coupled foundation wall into a below-grade wall and an
+/// above-grade outdoor sibling, apportioning the connected slab's exposed
+/// perimeter, and reattach the wall's windows and doors to the sibling.
+///
+/// A non-ground interzonal or same-zone adiabatic wall keeps its full area and
+/// adjacency. A ground-coupled wall preserves its exact net opaque area
+/// (`A_bg + A_ag == A_net * exposed_fraction`) and subtracts its attached
+/// window and door area from the above-grade strip first; a positive
+/// subsurface area with no above-grade host fails closed. `exposed_fraction`
+/// is the connected slabs' exposed perimeter over the ground-coupled walls'
+/// gross length, capped at one, matching OpenStudio-HPXML `geometry.rb`.
+fn split_ground_foundation_walls(
+    boundaries: &mut Vec<Boundary>,
+    windows: &mut [Window],
+    door_attachments: &[DoorAttachment],
+    wall_nodes: &[&XmlNode],
+    wall_indices: &[usize],
+    geometries: &[super::slab_thermal::FoundationWallGeometry],
+    foundation_name: Option<&str>,
+) -> Result<(), HpxmlError> {
+    // The exposed perimeter of the connected slab(s) per raw HPXML space.
+    // Several spaces can merge into one conditioned thermal zone, but their
+    // slabs and foundation walls remain distinct ground-coupling groups.
+    let mut slab_perimeter: std::collections::HashMap<String, f64> =
+        std::collections::HashMap::new();
+    for bd in boundaries.iter() {
+        if bd.boundary_type == BoundaryType::Slab
+            && let Some(spec) = bd.slab_spec.as_ref()
+            && let Some(space) = spec.connected_space.as_ref()
+        {
+            *slab_perimeter.entry(space.clone()).or_default() += spec.exposed_perimeter_m;
+        }
+    }
+    // The gross length of the ground-coupled walls per raw HPXML space.
+    let mut wall_length: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+    for (slot, &index) in wall_indices.iter().enumerate() {
+        if boundaries[index].exterior_zone == Some(ZoneType::Ground) {
+            let geometry = &geometries[slot];
+            if geometry.effective_height_m > 0.0 && !geometry.interior_adjacent_to.is_empty() {
+                *wall_length
+                    .entry(geometry.interior_adjacent_to.clone())
+                    .or_default() += geometry.gross_area_m2 / geometry.effective_height_m;
+            }
+        }
+    }
+
+    // A declared ground-wall ID must name exactly one parsed surface. A
+    // walkout may not generate a sibling, but another wall with the same ID
+    // may, and an aperture reference cannot distinguish the two parents.
+    let mut id_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for bd in boundaries.iter() {
+        *id_counts.entry(bd.id.as_str()).or_default() += 1;
+    }
+    for (slot, &index) in wall_indices.iter().enumerate() {
+        if boundaries[index].exterior_zone != Some(ZoneType::Ground) {
+            continue;
+        }
+        if let Some(id) = element_id(wall_nodes[slot])
+            && id_counts.get(id.as_str()).copied() != Some(1)
+        {
+            return Err(HpxmlError::InvalidField {
+                path: "FoundationWall/SystemIdentifier",
+                system_kind: "FoundationWall",
+                system_id: id.clone(),
+                value_received: id,
+                reason: "the declared ground-wall ID is shared by multiple parsed surfaces, so \
+                         aperture and generated-sibling references are ambiguous"
+                    .into(),
+            });
+        }
+    }
+
+    // The parser's unidentified-wall fallback is not a usable aperture
+    // reference when more than one surface carries it. Reject that ambiguity
+    // before generating siblings: otherwise every matching wall loses the
+    // aperture area and the aperture ends up on the last sibling.
+    for (slot, &index) in wall_indices.iter().enumerate() {
+        if boundaries[index].exterior_zone != Some(ZoneType::Ground)
+            || element_id(wall_nodes[slot]).is_some()
+        {
+            continue;
+        }
+        let id = &boundaries[index].id;
+        if id_counts.get(id.as_str()).copied() != Some(1)
+            && (windows
+                .iter()
+                .any(|window| window.attached_to_wall_id.as_deref() == Some(id.as_str()))
+                || door_attachments
+                    .iter()
+                    .any(|attachment| attachment.wall_id == *id))
+        {
+            return Err(HpxmlError::InvalidField {
+                path: "FoundationWall/SystemIdentifier",
+                system_kind: "FoundationWall",
+                system_id: id.clone(),
+                value_received: id.clone(),
+                reason: "the unidentified ground-wall fallback ID is shared by multiple parsed \
+                         surfaces, so its aperture reference is ambiguous"
+                    .into(),
+            });
+        }
+    }
+
+    let mut siblings = Vec::new();
+    let mut boundary_ids: std::collections::HashSet<String> =
+        boundaries.iter().map(|bd| bd.id.clone()).collect();
+    // Only siblings of unidentified walls may be disambiguated by position;
+    // declared duplicates were rejected above.
+    let mut generated_sibling_ids = std::collections::HashSet::new();
+    let mut outdoor_parents: Vec<(String, String)> = Vec::new();
+    for (slot, &index) in wall_indices.iter().enumerate() {
+        let wall_node = wall_nodes[slot];
+        let unidentified = element_id(wall_node).is_none();
+        let geometry = &geometries[slot];
+        if let Some(name) = foundation_name {
+            boundaries[index].construction_type = Some(name.to_string());
+        }
+        let insulation =
+            foundation_wall_insulation_details(wall_node, geometry.effective_height_m)?;
+        boundaries[index].insulation_details = insulation;
+        if boundaries[index].exterior_zone != Some(ZoneType::Ground) {
+            // A non-ground interzonal or same-zone adiabatic foundation wall
+            // keeps its full area and adjacency; no ISO 13370 routing.
+            boundaries[index].foundation_depth_m = None;
+            continue;
+        }
+        let below_spec = super::foundation_wall_thermal::resolve_foundation_wall_spec(
+            wall_node,
+            FoundationWallStrip::BelowGrade,
+        )?;
+        let above_spec = super::foundation_wall_thermal::resolve_foundation_wall_spec(
+            wall_node,
+            FoundationWallStrip::AboveGrade,
+        )?;
+        let connected_space = below_spec.connected_space.as_ref();
+        let exposed_fraction = match (
+            connected_space.and_then(|space| slab_perimeter.get(space)),
+            connected_space.and_then(|space| wall_length.get(space)),
+        ) {
+            (Some(perimeter), Some(length)) if *length > 0.0 => (*perimeter / *length).min(1.0),
+            _ => 1.0,
+        };
+        let height_m = geometry.effective_height_m;
+        let below_grade_m = geometry.depth_below_grade_m;
+        let gross = boundaries[index].area_m2 + boundaries[index].subsurface_area_m2;
+        let net = boundaries[index].area_m2;
+        let subsurface = boundaries[index].subsurface_area_m2;
+        let below_fraction = if height_m > 0.0 {
+            (below_grade_m / height_m).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let net_exposed = net * exposed_fraction;
+        let above_gross = gross * exposed_fraction * (1.0 - below_fraction);
+        let subsurface_exposed = subsurface * exposed_fraction;
+        if subsurface_exposed > above_gross + 1e-9 || (subsurface > 0.0 && above_gross <= 0.0) {
+            return Err(HpxmlError::InvalidField {
+                path: "FoundationWall",
+                system_kind: "FoundationWall",
+                system_id: boundaries[index].id.clone(),
+                value_received: format!("subsurface {subsurface} m2"),
+                reason: "the attached window and door area has no above-grade host on this \
+                         foundation wall"
+                    .into(),
+            });
+        }
+        let above_net = (above_gross - subsurface_exposed).max(0.0);
+        let below_net = (net_exposed - above_net).max(0.0);
+        let original_id = boundaries[index].id.clone();
+        if below_net > 0.0 && above_gross > 0.0 {
+            boundaries[index].area_m2 = below_net;
+            boundaries[index].subsurface_area_m2 = 0.0;
+            boundaries[index].foundation_depth_m = None;
+            boundaries[index].foundation_wall_spec = Some(below_spec);
+            let mut sibling = boundaries[index].clone();
+            let mut sibling_id = format!("{original_id}__above_grade");
+            if unidentified && generated_sibling_ids.contains(&sibling_id) {
+                // The parser's fallback ID is not unique. Disambiguate only
+                // a repeated generated ID by its stable boundary position;
+                // a collision with a declared surface still fails closed.
+                sibling_id = format!("{original_id}_{index}__above_grade");
+            }
+            if !boundary_ids.insert(sibling_id.clone()) {
+                return Err(HpxmlError::InvalidField {
+                    path: "FoundationWall",
+                    system_kind: "FoundationWall",
+                    system_id: original_id,
+                    value_received: sibling_id,
+                    reason: "the generated above-grade sibling ID collides with another boundary"
+                        .into(),
+                });
+            }
+            if unidentified {
+                generated_sibling_ids.insert(sibling_id.clone());
+            }
+            sibling.id = sibling_id.clone();
+            sibling.area_m2 = above_net;
+            sibling.subsurface_area_m2 = subsurface_exposed;
+            sibling.exterior_zone = Some(ZoneType::Outdoor);
+            sibling.foundation_depth_m = None;
+            sibling.foundation_wall_spec = Some(above_spec);
+            apply_default_foundation_finish(&mut sibling);
+            siblings.push(sibling);
+            outdoor_parents.push((original_id, sibling_id));
+        } else if above_gross > 0.0 || below_fraction <= 0.0 {
+            // Walkout: the whole wall is above grade.
+            boundaries[index].area_m2 = above_net;
+            boundaries[index].subsurface_area_m2 = subsurface_exposed;
+            boundaries[index].exterior_zone = Some(ZoneType::Outdoor);
+            boundaries[index].foundation_depth_m = None;
+            boundaries[index].foundation_wall_spec = Some(above_spec);
+            apply_default_foundation_finish(&mut boundaries[index]);
+            outdoor_parents.push((original_id.clone(), original_id));
+        } else {
+            // No above-grade strip is exposed.
+            boundaries[index].area_m2 = below_net;
+            boundaries[index].subsurface_area_m2 = 0.0;
+            boundaries[index].foundation_depth_m = None;
+            boundaries[index].foundation_wall_spec = Some(below_spec);
+        }
+    }
+
+    boundaries.extend(siblings);
+    for (wall_id, outdoor_parent_id) in outdoor_parents {
+        for window in windows.iter_mut() {
+            if window.attached_to_wall_id.as_deref() == Some(wall_id.as_str()) {
+                window.attached_to_wall_id = Some(outdoor_parent_id.clone());
+            }
+        }
+        for attachment in door_attachments {
+            if attachment.wall_id != wall_id {
+                continue;
+            }
+            if let Some(door) = boundaries.get_mut(attachment.boundary_index) {
+                debug_assert_eq!(door.boundary_type, BoundaryType::Door);
+                door.exterior_zone = Some(ZoneType::Outdoor);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Give an auto-generated above-grade foundation wall sibling the
+/// OpenStudio-HPXML default outside material when the HPXML named none, so the
+/// roughness resolution does not warn about a surface the user never declared.
+fn apply_default_foundation_finish(boundary: &mut Boundary) {
+    if boundary.finish_type.is_none() {
+        boundary.finish_type = Some("solid concrete".to_string());
+    }
 }
 
 /// Extract slab insulation details for LUT matching.
@@ -7338,15 +7611,24 @@ mod tests {
             "half-height R-10 insulation expected"
         );
 
-        // Regression: foundation_depth_m must be populated from DepthBelowGrade.
-        // DepthBelowGrade=4 ft → 1.2192 m; centroid = half the below-grade portion.
-        let expected_foundation_depth_m = 4.0 * 0.3048 / 2.0;
+        // Regression: the below-grade wall carries no centroid depth of its
+        // own; the envelope conversion resolves the ISO 13370 equivalent
+        // depth. The above-grade sibling holds the complementary net area.
+        assert_eq!(fnd_wall.foundation_depth_m, None);
         assert!(
-            (fnd_wall.foundation_depth_m.unwrap_or(0.0) - expected_foundation_depth_m).abs()
-                < 0.001,
-            "foundation_depth_m should be half of DepthBelowGrade (converted to m): got {:?}, expected {}",
-            fnd_wall.foundation_depth_m,
-            expected_foundation_depth_m
+            fnd_wall.foundation_wall_spec.is_some(),
+            "the ground-coupled wall carries its typed SI spec"
+        );
+        let above = building
+            .boundaries
+            .iter()
+            .find(|b| b.id == "FoundationWall1__above_grade")
+            .expect("the above-grade sibling is emitted");
+        assert_eq!(above.exterior_zone, Some(ZoneType::Outdoor));
+        assert!(
+            (above.area_m2 - original_area_m2 * 0.5).abs() < 0.01,
+            "the sibling holds the above-grade net area: got {}",
+            above.area_m2
         );
     }
 
@@ -7367,15 +7649,20 @@ mod tests {
             .expect("foundation wall expected");
 
         let declared_area_m2 = 60.0 * 0.092_903_04;
+        // The connected slab's square-plan exposed perimeter over the wall's
+        // gross length sets the exposed fraction.
+        let slab_perimeter_m = 4.0 * (80.0 * 0.092_903_04f64).sqrt();
+        let wall_length_m = 60.0 * 0.3048;
+        let exposed_fraction = (slab_perimeter_m / wall_length_m).min(1.0);
         assert!(
-            (wall.area_m2 - declared_area_m2 * 0.5).abs() < 1e-9,
-            "a half-foot burial in the defaulted one-foot wall keeps half the area: got {}, expected {}",
+            (wall.area_m2 - declared_area_m2 * exposed_fraction * 0.5).abs() < 1e-9,
+            "a half-foot burial in the defaulted one-foot wall keeps half the exposed area: got {}, expected {}",
             wall.area_m2,
-            declared_area_m2 * 0.5
+            declared_area_m2 * exposed_fraction * 0.5
         );
-        assert!(
-            (wall.foundation_depth_m.unwrap_or(0.0) - 0.25 * 0.3048).abs() < 1e-12,
-            "the ground temperature uses the below-grade centroid"
+        assert_eq!(
+            wall.foundation_depth_m, None,
+            "the below-grade wall's ISO depth is resolved at envelope conversion"
         );
     }
 
@@ -8177,8 +8464,545 @@ mod tests {
             .iter()
             .find(|b| b.boundary_type == BoundaryType::FoundationWall)
             .expect("the foundation wall remains in the model");
-        assert_eq!(wall.foundation_depth_m, Some(7.0 * 0.3048 / 2.0));
+        assert_eq!(wall.foundation_depth_m, None);
         assert_eq!(wall.insulation_details.as_deref(), Some("R9"));
+    }
+
+    /// Multiple unidentified ground-coupled walls keep distinct generated
+    /// above-grade siblings instead of colliding on the parser's fallback ID.
+    #[test]
+    fn unidentified_ground_walls_generate_distinct_above_grade_siblings() {
+        let mut xml =
+            include_str!("../../../../tests/fixtures/parity/resstock_bldg0112631_24h/building.xml")
+                .to_string();
+        for index in 1..=6 {
+            xml = xml.replace(
+                &format!("<SystemIdentifier id='FoundationWall{index}'/>"),
+                "",
+            );
+        }
+
+        let building = crate::hpxml::parse_hpxml_str(&xml)
+            .expect("unidentified ground walls remain parseable");
+        let siblings: Vec<_> = building
+            .boundaries
+            .iter()
+            .filter(|boundary| {
+                boundary.boundary_type == BoundaryType::FoundationWall
+                    && boundary.exterior_zone == Some(ZoneType::Outdoor)
+            })
+            .collect();
+        assert_eq!(siblings.len(), 6);
+        let unique_ids: std::collections::HashSet<_> =
+            siblings.iter().map(|boundary| &boundary.id).collect();
+        assert_eq!(unique_ids.len(), siblings.len());
+    }
+
+    /// An aperture cannot identify one of several walls that all use the
+    /// parser's unidentified-wall fallback ID. Accepting the reference would
+    /// subtract the aperture from every wall and attach it to the last sibling.
+    #[test]
+    fn unidentified_wall_aperture_references_fail_closed() {
+        let second_wall = "<FoundationWall>\
+                           <InteriorAdjacentTo>basement - conditioned</InteriorAdjacentTo>\
+                           <ExteriorAdjacentTo>ground</ExteriorAdjacentTo>\
+                           <Area>600.0</Area><Height>8.0</Height>\
+                           <DepthBelowGrade>7.0</DepthBelowGrade></FoundationWall>";
+        let window = "<Window><SystemIdentifier id='AmbiguousBasementWindow'/>\
+                      <Area>10.0</Area><Azimuth>45</Azimuth><UFactor>0.33</UFactor>\
+                      <SHGC>0.45</SHGC><FractionOperable>0.5</FractionOperable>\
+                      <AttachedToWall idref='unknown'/></Window>";
+        let xml = include_str!("../../../../tests/fixtures/hpxml/ochre_samples/base.xml")
+            .replace("<SystemIdentifier id='FoundationWall1'/>", "")
+            .replace(
+                "</FoundationWalls>",
+                &format!("{second_wall}</FoundationWalls>"),
+            )
+            .replace("</Windows>", &format!("{window}</Windows>"));
+
+        let err = crate::hpxml::parse_hpxml_str(&xml)
+            .expect_err("an aperture reference to duplicated fallback IDs must fail closed");
+        assert!(err.to_string().contains("unknown"), "{err}");
+    }
+
+    /// Repeated declared IDs are not the parser's unidentified-wall fallback.
+    /// Their generated siblings and aperture references remain ambiguous, so
+    /// the split must retain its fail-closed collision behavior.
+    #[test]
+    fn duplicate_declared_ground_wall_ids_fail_closed() {
+        let xml =
+            include_str!("../../../../tests/fixtures/parity/resstock_bldg0112631_24h/building.xml")
+                .replace(
+                    "<SystemIdentifier id='FoundationWall2'/>",
+                    "<SystemIdentifier id='FoundationWall1'/>",
+                );
+
+        let err = crate::hpxml::parse_hpxml_str(&xml)
+            .expect_err("duplicate declared wall IDs must not be disambiguated silently");
+        let message = err.to_string();
+        assert!(
+            message.contains("FoundationWall1") && message.contains("ambiguous"),
+            "{message}"
+        );
+
+        // A walkout generates no second sibling, but its declared ID is just
+        // as ambiguous when another wall with that ID splits and an aperture
+        // references the shared name.
+        let walkout_duplicate = "<FoundationWall><SystemIdentifier id='FoundationWall1'/>\
+                                 <InteriorAdjacentTo>basement - conditioned</InteriorAdjacentTo>\
+                                 <ExteriorAdjacentTo>ground</ExteriorAdjacentTo>\
+                                 <Area>60.0</Area><Height>8.0</Height>\
+                                 <DepthBelowGrade>0.0</DepthBelowGrade></FoundationWall>";
+        let window = "<Window><SystemIdentifier id='BasementWindow'/><Area>10.0</Area>\
+                      <Azimuth>45</Azimuth><UFactor>0.33</UFactor><SHGC>0.45</SHGC>\
+                      <FractionOperable>0.5</FractionOperable>\
+                      <AttachedToWall idref='FoundationWall1'/></Window>";
+        let xml = include_str!("../../../../tests/fixtures/hpxml/ochre_samples/base.xml")
+            .replace(
+                "</FoundationWalls>",
+                &format!("{walkout_duplicate}</FoundationWalls>"),
+            )
+            .replace("</Windows>", &format!("{window}</Windows>"));
+        let err = crate::hpxml::parse_hpxml_str(&xml)
+            .expect_err("a walkout must not make a duplicate declared ID unambiguous");
+        assert!(err.to_string().contains("FoundationWall1"), "{err}");
+    }
+
+    /// A ground-coupled wall with an above-grade strip splits into a
+    /// below-grade wall and an outdoor sibling, apportioning the connected
+    /// slab's exposed perimeter. In the garage fixture the basement slab's
+    /// 120 ft perimeter over the wall's 150 ft gross length gives an
+    /// exposed fraction of 0.8.
+    #[test]
+    fn ground_foundation_wall_splits_and_apportions_the_slab_perimeter() {
+        let xml = include_str!(
+            "../../../../tests/fixtures/hpxml/ochre_samples/base-enclosure-garage.xml"
+        );
+        let building = crate::hpxml::parse_hpxml_str(xml).expect("the garage fixture parses");
+        let wall = building
+            .boundaries
+            .iter()
+            .find(|b| b.id == "FoundationWall1")
+            .expect("the ground wall is in the model");
+        let above = building
+            .boundaries
+            .iter()
+            .find(|b| b.id == "FoundationWall1__above_grade")
+            .expect("the above-grade sibling is emitted");
+
+        let net_m2 = 1200.0 * 0.092_903_04;
+        let exposed_fraction = 0.8;
+        let below_expected = net_m2 * exposed_fraction * (7.0 / 8.0);
+        let above_expected = net_m2 * exposed_fraction * (1.0 / 8.0);
+        assert!((wall.area_m2 - below_expected).abs() < 1e-6);
+        assert!((above.area_m2 - above_expected).abs() < 1e-6);
+        assert!(
+            (wall.area_m2 + above.area_m2 - net_m2 * exposed_fraction).abs() < 1e-6,
+            "the net opaque area is conserved"
+        );
+        assert_eq!(wall.exterior_zone, Some(ZoneType::Ground));
+        assert_eq!(above.exterior_zone, Some(ZoneType::Outdoor));
+        assert!(wall.foundation_wall_spec.is_some());
+        assert!(above.foundation_wall_spec.is_some());
+        assert_eq!(above.foundation_depth_m, None);
+    }
+
+    /// Slabs connect to foundation walls by HPXML space, not by the merged
+    /// conditioned thermal zone. A separate living-space slab must not change
+    /// the basement wall's exposed-perimeter apportionment.
+    #[test]
+    fn exposed_perimeter_apportionment_uses_the_connected_hpxml_space() {
+        let base = include_str!(
+            "../../../../tests/fixtures/hpxml/ochre_samples/base-enclosure-garage.xml"
+        );
+        let living_slab = "<Slab><SystemIdentifier id='LivingSlab'/>\
+                           <InteriorAdjacentTo>living space</InteriorAdjacentTo>\
+                           <Area>100.0</Area><ExposedPerimeter>1000.0</ExposedPerimeter>\
+                           </Slab>";
+        let xml = base.replace("</Slabs>", &format!("{living_slab}</Slabs>"));
+        let building = crate::hpxml::parse_hpxml_str(&xml).expect("the fixture parses");
+        let wall = building
+            .boundaries
+            .iter()
+            .find(|b| b.id == "FoundationWall1")
+            .expect("the basement wall is in the model");
+
+        let expected = 1200.0 * 0.092_903_04 * 0.8 * (7.0 / 8.0);
+        assert!(
+            (wall.area_m2 - expected).abs() < 1e-6,
+            "the unrelated living-space slab must not alter the basement area: {} vs {expected}",
+            wall.area_m2
+        );
+    }
+
+    /// A same-zone adiabatic party foundation wall keeps its full area and
+    /// adjacency and is never split.
+    #[test]
+    fn non_ground_foundation_walls_keep_their_full_area_and_adjacency() {
+        let xml = include_str!("../../../../tests/fixtures/resstock/2025.1/bldg0000013/home.xml");
+        let building = crate::hpxml::parse_hpxml_str(xml).expect("the fixture parses");
+        let party = building
+            .boundaries
+            .iter()
+            .find(|b| b.id == "FoundationWall2")
+            .expect("the party foundation wall is in the model");
+        assert_eq!(party.exterior_zone, party.interior_zone);
+        assert!(party.exterior_zone.is_some());
+        assert!((party.area_m2 - 186.4 * 0.092_903_04).abs() < 1e-6);
+        assert_eq!(party.foundation_wall_spec, None);
+        assert_eq!(party.foundation_depth_m, None);
+        assert!(
+            building
+                .boundaries
+                .iter()
+                .all(|b| b.id != "FoundationWall2__above_grade")
+        );
+    }
+
+    /// A walkout wall (`DepthBelowGrade == 0`) becomes a single outdoor
+    /// boundary, and a fully buried wall (`DepthBelowGrade == Height`) keeps a
+    /// single below-grade boundary with no above-grade sibling.
+    #[test]
+    fn walkout_and_full_burial_limits_split_cleanly() {
+        let base = include_str!("../../../../tests/fixtures/hpxml/ochre_samples/base.xml");
+        let walkout = base.replace(
+            "<DepthBelowGrade>7.0</DepthBelowGrade>",
+            "<DepthBelowGrade>0.0</DepthBelowGrade>",
+        );
+        assert_ne!(walkout, base, "the walkout edit applies");
+        let building = crate::hpxml::parse_hpxml_str(&walkout).expect("the walkout parses");
+        let wall = building
+            .boundaries
+            .iter()
+            .find(|b| b.id == "FoundationWall1")
+            .expect("the walkout wall is in the model");
+        assert_eq!(wall.exterior_zone, Some(ZoneType::Outdoor));
+        assert!(
+            building
+                .boundaries
+                .iter()
+                .all(|b| b.id != "FoundationWall1__above_grade")
+        );
+
+        let buried = base.replace(
+            "<DepthBelowGrade>7.0</DepthBelowGrade>",
+            "<DepthBelowGrade>8.0</DepthBelowGrade>",
+        );
+        let building = crate::hpxml::parse_hpxml_str(&buried).expect("the buried wall parses");
+        let wall = building
+            .boundaries
+            .iter()
+            .find(|b| b.id == "FoundationWall1")
+            .expect("the buried wall is in the model");
+        assert_eq!(wall.exterior_zone, Some(ZoneType::Ground));
+        assert!(
+            building
+                .boundaries
+                .iter()
+                .all(|b| b.id != "FoundationWall1__above_grade")
+        );
+    }
+
+    /// A positive subsurface area with no above-grade host fails closed naming
+    /// the wall rather than silently losing the aperture or the opaque area.
+    #[test]
+    fn subsurface_area_without_an_above_grade_host_fails_closed() {
+        let base = include_str!("../../../../tests/fixtures/hpxml/ochre_samples/base.xml");
+        let window = "<Window><SystemIdentifier id='BasementWindow'/><Area>100.0</Area>\
+                      <Azimuth>0</Azimuth><UFactor>0.33</UFactor><SHGC>0.45</SHGC>\
+                      <FractionOperable>0.0</FractionOperable>\
+                      <AttachedToWall idref='FoundationWall1'/></Window>";
+        let xml = base
+            .replace(
+                "<DepthBelowGrade>7.0</DepthBelowGrade>",
+                "<DepthBelowGrade>7.9</DepthBelowGrade>",
+            )
+            .replace("</Windows>", &format!("{window}</Windows>"));
+        let err = crate::hpxml::parse_hpxml_str(&xml)
+            .expect_err("an unhosted subsurface must fail closed");
+        let shown = err.to_string();
+        assert!(shown.contains("FoundationWall1"), "{shown}");
+    }
+
+    /// Zero exposed perimeter leaves no above-grade host at all. A real
+    /// aperture must fail closed rather than becoming outdoor through a zero
+    /// exposed subsurface area.
+    #[test]
+    fn subsurface_with_zero_exposed_perimeter_fails_closed() {
+        let base = include_str!("../../../../tests/fixtures/hpxml/ochre_samples/base.xml").replace(
+            "<ExposedPerimeter>150.0</ExposedPerimeter>",
+            "<ExposedPerimeter>0.0</ExposedPerimeter>",
+        );
+        let window = "<Window><SystemIdentifier id='BasementWindow'/><Area>10.0</Area>\
+                      <Azimuth>0</Azimuth><UFactor>0.33</UFactor><SHGC>0.45</SHGC>\
+                      <FractionOperable>0.5</FractionOperable>\
+                      <AttachedToWall idref='FoundationWall1'/></Window>";
+        let xml = base.replace("</Windows>", &format!("{window}</Windows>"));
+
+        let err = crate::hpxml::parse_hpxml_str(&xml)
+            .expect_err("an aperture with no exposed host must fail closed");
+        assert!(err.to_string().contains("FoundationWall1"), "{err}");
+    }
+
+    /// An attached basement window reattaches to the above-grade sibling so it
+    /// keeps an outdoor parent.
+    #[test]
+    fn a_basement_window_reattaches_to_the_above_grade_sibling() {
+        let base = include_str!("../../../../tests/fixtures/hpxml/ochre_samples/base.xml");
+        let window = "<Window><SystemIdentifier id='BasementWindow'/><Area>10.0</Area>\
+                      <Azimuth>0</Azimuth><UFactor>0.33</UFactor><SHGC>0.45</SHGC>\
+                      <FractionOperable>0.5</FractionOperable>\
+                      <AttachedToWall idref='FoundationWall1'/></Window>";
+        let xml = base.replace("</Windows>", &format!("{window}</Windows>"));
+        assert_ne!(xml, base, "the window edit applies");
+        let building = crate::hpxml::parse_hpxml_str(&xml).expect("the fixture parses");
+        let window = building
+            .windows
+            .iter()
+            .find(|w| w.id == "BasementWindow")
+            .expect("the basement window is parsed");
+        assert_eq!(
+            window.attached_to_wall_id.as_deref(),
+            Some("FoundationWall1__above_grade")
+        );
+    }
+
+    /// Perimeter apportionment scales the opaque notch, not the aperture
+    /// itself. OpenStudio-HPXML creates the full-size window beside the
+    /// exposed wall's scaled subsurface notch, so the two areas deliberately
+    /// differ when the exposed fraction is below one.
+    #[test]
+    fn an_aperture_on_an_apportioned_wall_keeps_its_full_area() {
+        let base = include_str!(
+            "../../../../tests/fixtures/hpxml/ochre_samples/base-enclosure-garage.xml"
+        );
+        let window = "<Window><SystemIdentifier id='BasementWindow'/><Area>10.0</Area>\
+                      <Azimuth>45</Azimuth><UFactor>0.33</UFactor><SHGC>0.45</SHGC>\
+                      <FractionOperable>0.5</FractionOperable>\
+                      <AttachedToWall idref='FoundationWall1'/></Window>";
+        let xml = base.replace("</Windows>", &format!("{window}</Windows>"));
+        let building = crate::hpxml::parse_hpxml_str(&xml).expect("the fixture parses");
+
+        let ft2 = 0.092_903_04;
+        // At f = 0.8, the 120 ft2 above-grade gross less the 8 ft2 notch
+        // leaves 112 ft2; the below-grade opaque area is 840 ft2.
+        let above = building
+            .boundaries
+            .iter()
+            .find(|b| b.id == "FoundationWall1__above_grade")
+            .expect("the above-grade sibling is emitted");
+        assert!((above.area_m2 - 112.0 * ft2).abs() < 1e-9);
+        assert!((above.subsurface_area_m2 - 8.0 * ft2).abs() < 1e-9);
+        let below = building
+            .boundaries
+            .iter()
+            .find(|b| b.id == "FoundationWall1")
+            .expect("the below-grade wall is emitted");
+        assert!((below.area_m2 - 840.0 * ft2).abs() < 1e-9);
+        assert!(
+            (below.area_m2 + above.area_m2 - 1190.0 * 0.8 * ft2).abs() < 1e-9,
+            "the exposed net opaque area is conserved"
+        );
+
+        let window = building
+            .windows
+            .iter()
+            .find(|w| w.id == "BasementWindow")
+            .expect("the basement window is parsed");
+        assert!((window.area_m2 - 10.0 * ft2).abs() < 1e-9);
+        assert_eq!(
+            window.attached_to_wall_id.as_deref(),
+            Some("FoundationWall1__above_grade")
+        );
+    }
+
+    /// A window that fills the above-grade strip leaves no opaque area there,
+    /// but still needs the outdoor sibling as its parent.
+    #[test]
+    fn window_covering_the_above_grade_strip_keeps_an_outdoor_parent() {
+        let base = include_str!("../../../../tests/fixtures/hpxml/ochre_samples/base.xml")
+            .replace("<Area>1200.0</Area>", "<Area units='m2'>8.0</Area>")
+            .replace("<Height>8.0</Height>", "<Height units='m'>8.0</Height>")
+            .replace(
+                "<DepthBelowGrade>7.0</DepthBelowGrade>",
+                "<DepthBelowGrade units='m'>7.0</DepthBelowGrade>",
+            );
+        let window = "<Window><SystemIdentifier id='BasementWindow'/><Area units='m2'>1.0</Area>\
+                      <Azimuth>45</Azimuth><UFactor>0.33</UFactor><SHGC>0.45</SHGC>\
+                      <FractionOperable>0.5</FractionOperable>\
+                      <AttachedToWall idref='FoundationWall1'/></Window>";
+        let xml = base.replace("</Windows>", &format!("{window}</Windows>"));
+        let building = crate::hpxml::parse_hpxml_str(&xml).expect("the fixture parses");
+
+        let above = building
+            .boundaries
+            .iter()
+            .find(|b| b.id == "FoundationWall1__above_grade")
+            .expect("the aperture retains its above-grade host");
+        assert_eq!(above.area_m2, 0.0);
+        assert_eq!(above.exterior_zone, Some(ZoneType::Outdoor));
+        let window = building
+            .windows
+            .iter()
+            .find(|w| w.id == "BasementWindow")
+            .expect("the basement window is parsed");
+        assert_eq!(
+            window.attached_to_wall_id.as_deref(),
+            Some("FoundationWall1__above_grade")
+        );
+    }
+
+    /// A walkout keeps its original ID, so its attached door needs no new
+    /// parent ID but must still follow the parent's new outdoor adjacency.
+    #[test]
+    fn a_walkout_door_follows_the_outdoor_parent() {
+        let base = include_str!("../../../../tests/fixtures/hpxml/ochre_samples/base.xml");
+        let door = "<Door><SystemIdentifier id='WalkoutDoor'/>\
+                    <AttachedToWall idref='FoundationWall1'/><Area>10.0</Area>\
+                    <Azimuth>0</Azimuth><RValue>4.4</RValue></Door>";
+        let xml = base
+            .replace(
+                "<DepthBelowGrade>7.0</DepthBelowGrade>",
+                "<DepthBelowGrade>0.0</DepthBelowGrade>",
+            )
+            .replace("</Doors>", &format!("{door}</Doors>"));
+        let building = crate::hpxml::parse_hpxml_str(&xml).expect("the walkout parses");
+
+        let door = building
+            .boundaries
+            .iter()
+            .find(|b| b.id == "WalkoutDoor")
+            .expect("the walkout door is parsed");
+        assert_eq!(door.exterior_zone, Some(ZoneType::Outdoor));
+    }
+
+    /// An existing surface may already use the sibling's deterministic ID.
+    /// Accepting the collision would make an aperture's reattached parent
+    /// ambiguous, so the split fails closed instead.
+    #[test]
+    fn above_grade_sibling_id_collision_fails_closed() {
+        let base = include_str!("../../../../tests/fixtures/hpxml/ochre_samples/base.xml");
+        let existing = "<Wall><SystemIdentifier id='FoundationWall1__above_grade'/>\
+                        <InteriorAdjacentTo>living space</InteriorAdjacentTo>\
+                        <ExteriorAdjacentTo>outside</ExteriorAdjacentTo>\
+                        <Area>1.0</Area></Wall>";
+        let xml = base.replace("</Walls>", &format!("{existing}</Walls>"));
+
+        let err = crate::hpxml::parse_hpxml_str(&xml)
+            .expect_err("a generated sibling ID must not collide with a declared surface");
+        assert!(
+            err.to_string().contains("FoundationWall1__above_grade"),
+            "{err}"
+        );
+    }
+
+    /// An attached basement door reattaches to the above-grade sibling: its
+    /// exterior zone becomes Outdoor rather than the wall's ground adjacency.
+    #[test]
+    fn a_basement_door_reattaches_to_the_above_grade_sibling() {
+        let base = include_str!("../../../../tests/fixtures/hpxml/ochre_samples/base.xml");
+        let door = "<Door><SystemIdentifier id='BasementDoor'/>\
+                    <AttachedToWall idref='FoundationWall1'/><Area>10.0</Area>\
+                    <Azimuth>0</Azimuth><RValue>4.4</RValue></Door>";
+        let xml = base.replace("</Doors>", &format!("{door}</Doors>"));
+        assert_ne!(xml, base, "the door edit applies");
+        let building = crate::hpxml::parse_hpxml_str(&xml).expect("the fixture parses");
+        let door = building
+            .boundaries
+            .iter()
+            .find(|b| b.id == "BasementDoor")
+            .expect("the basement door is parsed");
+        assert_eq!(door.exterior_zone, Some(ZoneType::Outdoor));
+    }
+
+    /// Multiple attached doors without a SystemIdentifier all share the
+    /// fallback ID "unknown". Reattaching through each door's boundary index
+    /// ensures every door on a split foundation wall moves to Outdoor instead
+    /// of updating only the first match.
+    #[test]
+    fn multiple_unidentified_doors_on_a_split_foundation_wall_all_become_outdoor() {
+        let base = include_str!("../../../../tests/fixtures/hpxml/ochre_samples/base.xml");
+        let doors = "<Door><AttachedToWall idref='FoundationWall1'/><Area>10.0</Area>\
+                     <InteriorAdjacentTo>basement - conditioned</InteriorAdjacentTo>\
+                     <ExteriorAdjacentTo>ground</ExteriorAdjacentTo>\
+                     <Azimuth>0</Azimuth><RValue>4.4</RValue></Door>\
+                     <Door><AttachedToWall idref='FoundationWall1'/><Area>12.0</Area>\
+                     <InteriorAdjacentTo>basement - conditioned</InteriorAdjacentTo>\
+                     <ExteriorAdjacentTo>ground</ExteriorAdjacentTo>\
+                     <Azimuth>90</Azimuth><RValue>4.4</RValue></Door>";
+        let xml = base.replace("</Doors>", &format!("{doors}</Doors>"));
+        assert_ne!(xml, base, "the door edit applies");
+        let building =
+            crate::hpxml::parse_hpxml_str(&xml).expect("the fixture with two doors parses");
+        let unidentified_doors: Vec<_> = building
+            .boundaries
+            .iter()
+            .filter(|b| b.boundary_type == BoundaryType::Door && b.id == "unknown")
+            .collect();
+        assert_eq!(unidentified_doors.len(), 2, "both unidentified doors stay");
+        for door in unidentified_doors {
+            assert_eq!(
+                door.exterior_zone,
+                Some(ZoneType::Outdoor),
+                "each unidentified door on a split foundation wall must become Outdoor"
+            );
+        }
+        let above = building
+            .boundaries
+            .iter()
+            .find(|b| b.id == "FoundationWall1__above_grade")
+            .expect("the above-grade sibling is emitted");
+        let ft2 = 0.092_903_04;
+        assert!(
+            (above.subsurface_area_m2 - 22.0 * ft2).abs() < 1e-9,
+            "both doors' areas must be subtracted from the above-grade strip"
+        );
+    }
+
+    /// Dropping an unidentified door on an adiabatic party wall must remove
+    /// only that door, while remaining unidentified doors still inherit zones
+    /// and reattach to their split foundation wall's above-grade sibling.
+    #[test]
+    fn unidentified_adiabatic_door_preserves_other_unidentified_doors() {
+        let base = include_str!("../../../../tests/fixtures/hpxml/ochre_samples/base.xml");
+        let party_wall = "<Wall><SystemIdentifier id='PartyWall1'/>\
+                          <InteriorAdjacentTo>living space</InteriorAdjacentTo>\
+                          <ExteriorAdjacentTo>other housing unit</ExteriorAdjacentTo>\
+                          <Area>100.0</Area></Wall>";
+        let doors = "<Door><AttachedToWall idref='PartyWall1'/><Area>20.0</Area>\
+                     <Azimuth>0</Azimuth><RValue>4.4</RValue></Door>\
+                     <Door><AttachedToWall idref='FoundationWall1'/><Area>8.0</Area>\
+                     <Azimuth>0</Azimuth><RValue>4.4</RValue></Door>\
+                     <Door><AttachedToWall idref='FoundationWall1'/><Area>14.0</Area>\
+                     <Azimuth>90</Azimuth><RValue>4.4</RValue></Door>";
+        let xml = base
+            .replace("</Walls>", &format!("{party_wall}</Walls>"))
+            .replace("</Doors>", &format!("{doors}</Doors>"));
+        let building = crate::hpxml::parse_hpxml_str(&xml).expect("the fixture parses");
+        let unidentified_doors: Vec<_> = building
+            .boundaries
+            .iter()
+            .filter(|b| b.boundary_type == BoundaryType::Door && b.id == "unknown")
+            .collect();
+        assert_eq!(
+            unidentified_doors.len(),
+            2,
+            "only the adiabatic party door is dropped"
+        );
+        for door in &unidentified_doors {
+            assert_eq!(door.interior_zone, Some(ZoneType::Conditioned));
+            assert_eq!(door.exterior_zone, Some(ZoneType::Outdoor));
+        }
+        let above = building
+            .boundaries
+            .iter()
+            .find(|b| b.id == "FoundationWall1__above_grade")
+            .expect("the above-grade sibling is emitted");
+        let ft2 = 0.092_903_04;
+        assert!(
+            (above.subsurface_area_m2 - 22.0 * ft2).abs() < 1e-9,
+            "each kept door contributes its own area to the above-grade strip"
+        );
     }
 
     /// Site soil properties parsed from `<Site><Soil>` reach the `Building`.

@@ -118,6 +118,10 @@ pub enum RValueSource {
     /// `R_fictitious + R_floor + R_si` zone-to-ground resistance a slab
     /// reports. No declared R drives it.
     SlabIso13370,
+    /// The ISO 13370 below-grade foundation wall ground model: the
+    /// `R_fictitious + R_wall + R_si` zone-to-ground resistance a
+    /// ground-coupled foundation wall reports. No declared R drives it.
+    FoundationWallIso13370,
 }
 
 impl RValueSource {
@@ -131,6 +135,7 @@ impl RValueSource {
             Self::MaterialLayers => "material layers",
             Self::FallbackR => "fallback R",
             Self::SlabIso13370 => "ISO 13370 slab",
+            Self::FoundationWallIso13370 => "ISO 13370 foundation wall",
         }
     }
 }
@@ -140,8 +145,9 @@ impl RValueSource {
 /// and the kept layers' own resistances and capacitances (per area), outside
 /// to inside. A same-zone fin's series runs from its zero-flux plane to its
 /// inside face; its node-centred wiring omits the cut surface's opening stub.
-/// Layers are empty for slab (ISO 13370) boundaries: the slab's zone-to-ground
-/// resistance is reported as a whole, not as a layer stack.
+/// Layers are empty for slab and below-grade ground-coupled foundation wall
+/// (ISO 13370) boundaries: their zone-to-ground resistance is reported as a
+/// whole, not as a layer stack.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedBoundary {
     pub id: String,
@@ -151,12 +157,13 @@ pub struct ResolvedBoundary {
     /// same-zone fin this runs from the zero-flux plane to the inside face.
     pub r_effective_m2k_w: f64,
     /// Interior plus exterior film resistance (the exterior film zero
-    /// where the assembly applies none). For a slab this is the RC
-    /// network's convection-only StarMesh film, while
+    /// where the assembly applies none). For a slab or a below-grade
+    /// ground-coupled foundation wall this is the RC network's
+    /// convection-only StarMesh film, while
     /// [`r_effective_m2k_w`](Self::r_effective_m2k_w) is the ISO 13370
     /// zone-to-ground total (which carries the standard's 0.17 m²·K/W
-    /// surface resistance instead), so the two do not sum to the slab's
-    /// `r_effective`.
+    /// slab or 0.13 m²·K/W wall surface resistance instead), so the two do
+    /// not sum to the boundary's `r_effective`.
     pub films_m2k_w: f64,
     /// The boundary's full-stack thermal capacitance, including layers
     /// outside a same-zone adiabatic cut (matching
@@ -170,8 +177,9 @@ pub struct ResolvedBoundary {
     pub same_zone: bool,
     /// The winning source of the boundary's resistance (the opaque-R
     /// precedence): the declared assembly R-value, the LUT row's own
-    /// construction R, the explicit material layers, the fallback, or
-    /// the ISO 13370 slab ground model.
+    /// construction R, the explicit material layers, the fallback, the
+    /// ISO 13370 slab ground model, or the ISO 13370 below-grade
+    /// foundation wall ground model.
     pub r_source: RValueSource,
     pub layers: Vec<ResolvedLayer>,
     /// The selected envelope LUT row's full provenance: the row identity,
@@ -478,14 +486,16 @@ pub(crate) fn resolved_envelope(
             same_zone,
             &bd.boundary_type,
             bd.assembly_r_value_m2_k_w.is_some(),
+            input.reported_r_total_m2_k_w.is_some(),
+            bd.foundation_wall_spec.is_some(),
         )?;
-        // The diagnostic supplies the effective resistance. For non-slabs it
-        // is the network's series with films included: an outside-facing
-        // boundary's full layer series plus both films, or a same-zone fin's
-        // kept-layer series plus the one interior film, so the read-back's
-        // layers satisfy `sum(layers) + films == r_effective`. A slab instead
-        // reports the ISO zone-to-ground total and no layer list, as documented
-        // on `ResolvedBoundary`.
+        // The diagnostic supplies the effective resistance. Outside the ISO
+        // ground models it is the network's series with films included: an
+        // outside-facing boundary's full layer series plus both films, or a
+        // same-zone fin's kept-layer series plus the one interior film, so the
+        // read-back's layers satisfy `sum(layers) + films == r_effective`. An
+        // ISO ground boundary instead reports its zone-to-ground total and no
+        // layer list, as documented on `ResolvedBoundary`.
         let r_effective_m2k_w = diagnostic.r_total_m2_k_w;
         // The LUT provenance is index-aligned with the boundary inputs (and
         // thus with `building.boundaries`), so it is read strictly by the
@@ -540,17 +550,22 @@ pub(crate) fn resolved_envelope(
 /// one is declared, else the row's own), the material layers' effective
 /// resistances (the framing correction the parallel-path method applies)
 /// when it took the material path, and a single layer carrying the
-/// fallback assembly R when no layer stack exists. Slabs report none and
-/// the ISO 13370 slab ground model as their source: the slab's
-/// zone-to-ground resistance is reported as a whole, not as a layer stack.
+/// fallback assembly R when no layer stack exists. ISO 13370 slabs and
+/// below-grade foundation walls report no layers: their zone-to-ground
+/// resistance is reported as a whole, not as a layer stack.
 fn resolved_layers(
     input: &BoundaryInput,
     same_zone: bool,
     kind: &BoundaryType,
     has_declared_r: bool,
+    iso_foundation_wall: bool,
+    typed_foundation_wall: bool,
 ) -> Result<(Vec<ResolvedLayer>, RValueSource), HaresError> {
     if *kind == BoundaryType::Slab {
         return Ok((Vec::new(), RValueSource::SlabIso13370));
+    }
+    if *kind == BoundaryType::FoundationWall && iso_foundation_wall {
+        return Ok((Vec::new(), RValueSource::FoundationWallIso13370));
     }
     if !input.precomputed_rc.is_empty() {
         let layers = input
@@ -562,7 +577,9 @@ fn resolved_layers(
             })
             .collect::<Vec<_>>();
         let kept = same_zone_kept_layers(layers, same_zone)?;
-        let source = if has_declared_r {
+        let source = if typed_foundation_wall {
+            RValueSource::MaterialLayers
+        } else if has_declared_r {
             RValueSource::DeclaredAssemblyR
         } else {
             RValueSource::LutRowR
@@ -789,9 +806,15 @@ mod tests {
             used_default_r: false,
         };
 
-        let (kept, _) =
-            resolved_layers(&input, true, &hares_input::hpxml::BoundaryType::Wall, false)
-                .expect("the area-weighted cut succeeds");
+        let (kept, _) = resolved_layers(
+            &input,
+            true,
+            &hares_input::hpxml::BoundaryType::Wall,
+            false,
+            false,
+            false,
+        )
+        .expect("the area-weighted cut succeeds");
 
         assert_eq!(kept.len(), 1);
         assert!((kept[0].r_m2k_w - 17.0 / 18.0).abs() < 1e-12);

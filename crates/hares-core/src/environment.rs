@@ -4258,6 +4258,7 @@ mod tests {
                     perimeter_insulation_r_m2_k_w: None,
                     foundation_depth_m: None,
                     slab_spec: None,
+                    foundation_wall_spec: None,
                     subsurface_area_m2: 0.0,
                 },
                 Boundary {
@@ -4285,6 +4286,7 @@ mod tests {
                     perimeter_insulation_r_m2_k_w: None,
                     foundation_depth_m: None,
                     slab_spec: None,
+                    foundation_wall_spec: None,
                     subsurface_area_m2: 0.0,
                 },
             ],
@@ -7554,6 +7556,7 @@ mod tests {
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
                 slab_spec: None,
+                foundation_wall_spec: None,
                 subsurface_area_m2: 0.0,
             });
             b
@@ -7633,6 +7636,7 @@ mod tests {
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
                 slab_spec: None,
+                foundation_wall_spec: None,
                 subsurface_area_m2: 0.0,
             });
             b
@@ -7688,6 +7692,7 @@ mod tests {
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
                 slab_spec: None,
+                foundation_wall_spec: None,
                 subsurface_area_m2: 0.0,
             });
             b
@@ -7745,6 +7750,7 @@ mod tests {
                 perimeter_insulation_r_m2_k_w: None,
                 foundation_depth_m: None,
                 slab_spec: None,
+                foundation_wall_spec: None,
                 subsurface_area_m2: 0.0,
             });
             b

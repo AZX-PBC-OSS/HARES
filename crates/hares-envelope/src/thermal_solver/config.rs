@@ -101,6 +101,59 @@ pub struct InteriorConvectionInjection {
     pub c_zone_j_k: f64,
 }
 
+/// Per-surface data for the conservative backward-Euler TARP upward floor
+/// buoyancy projection.
+///
+/// A sunlit floor can be warmer than the indoor air while its concrete core
+/// is still colder, because the absorbed solar and radiant gain lifts the
+/// surface temperature by `R_th_ss · Q_s` above the reduced-state
+/// reconstruction. The projection reconstructs that true surface temperature
+/// from the exact Schur map, then applies the TARP upward-flow correlation
+/// (`h_up = c_up · ΔT^(1/3)`) as an equal-and-opposite surface-to-air input
+/// transfer, so the strict First-Law identity holds exactly.
+///
+/// The A-matrix's frozen winter downward `0.948 W/(m²·K)` film is left
+/// untouched (preserving the ZOH/LU reuse and winter stratification); only
+/// the additional upward buoyancy above that static value is projected.
+#[derive(Debug, Clone)]
+pub struct FloorBuoyancySurface {
+    /// Input column carrying the surface-node source (solar, radiant, and
+    /// short-wave gain absorbed by the slab).
+    pub surface_input_col: usize,
+    /// State-vector row of the zone air node the surface exchanges with.
+    pub zone_state_row: usize,
+    /// Input column of the zone's sensible heat injection.
+    pub zone_input_col: usize,
+    /// Index of this slab's RC-node boundary diagnostic, when one is
+    /// configured. The inside-face heat-gain column uses the same corrected
+    /// Schur surface reconstruction as the projection instead of the legacy
+    /// two-path surface divider.
+    pub diagnostic_index: Option<usize>,
+    /// Floor area (`m²`).
+    pub area_m2: f64,
+    /// TARP upward-flow correlation coefficient (`W/(m²·K^(4/3))`):
+    /// `9.482 / (7.238 − |cos(tilt)|)`.
+    pub c_up_w_m2_k43: f64,
+    /// Frozen static interior film coefficient (`W/(m²·K)`) the A-matrix
+    /// carries; the projection applies only the upward excess above it.
+    pub h_static_w_m2_k: f64,
+    /// Surface-to-air temperature difference (`K`) below which the upward
+    /// correlation does not exceed the static film, so the projection is a
+    /// strict no-op: `(h_static / c_up)^3`.
+    pub x_thresh_k: f64,
+    /// Self Thevenin resistance of the surface node (`K/W`), `G_FF⁻¹[s, s]`.
+    pub r_th_k_w: f64,
+    /// `(state_row, M_FI[s, i])` pairs reconstructing the surface temperature
+    /// from the reduced states.
+    pub temp_from_state: Vec<(usize, f64)>,
+    /// `(external_col, M_FE[s, e])` pairs reconstructing the surface
+    /// temperature from the fixed external driving temperatures.
+    pub temp_from_ext: Vec<(usize, f64)>,
+    /// `(sibling_surface_input_col, G_FF⁻¹[s, s'])` cross terms to the other
+    /// mapped slab surface nodes sharing the radiation star.
+    pub cross_surface_inputs: Vec<(usize, f64)>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum InfiltrationMethod {
     AshraeWindStack {
@@ -965,6 +1018,11 @@ pub struct ThermalSolverConfig {
     /// RC nodes; the per-step correction reads it only when
     /// `film_coefficient_model == PerStepTarp`.
     pub interior_convection_injections: Vec<InteriorConvectionInjection>,
+    /// Eligible floor surfaces for the conservative backward-Euler TARP upward
+    /// buoyancy projection. Empty (the default) disables the projection
+    /// entirely; each entry names a Schur-wired horizontal slab surface and
+    /// its exact surface-temperature reconstruction map.
+    pub floor_buoyancy_surfaces: Vec<FloorBuoyancySurface>,
     /// Maximum number of consecutive solver non-convergence events before the
     /// solver falls back to the last-good capacity value for a zone.
     ///
@@ -1070,6 +1128,109 @@ impl ThermalSolverConfig {
         for (&surface_id, window) in &self.window_properties {
             window.validate(surface_id)?;
         }
+        let mut seen_diagnostic_indices = std::collections::HashSet::new();
+        for (idx, surface) in self.floor_buoyancy_surfaces.iter().enumerate() {
+            let label = format!("floor buoyancy surface {idx}");
+            if let Some(diagnostic_index) = surface.diagnostic_index {
+                if diagnostic_index >= self.boundary_diagnostics.len() {
+                    return Err(format!(
+                        "{label}: diagnostic_index {diagnostic_index} out of range ({} diagnostics)",
+                        self.boundary_diagnostics.len()
+                    ));
+                }
+                if !matches!(
+                    self.boundary_diagnostics[diagnostic_index],
+                    BoundaryDiagnosticInfo::RCNode { .. }
+                ) {
+                    return Err(format!(
+                        "{label}: diagnostic_index {diagnostic_index} does not name an RC-node diagnostic"
+                    ));
+                }
+                if !seen_diagnostic_indices.insert(diagnostic_index) {
+                    return Err(format!(
+                        "{label}: diagnostic_index {diagnostic_index} is shared by multiple buoyancy surfaces"
+                    ));
+                }
+            }
+            if surface.surface_input_col >= n_inputs {
+                return Err(format!(
+                    "{label}: surface_input_col {} out of range (model has {n_inputs} inputs)",
+                    surface.surface_input_col
+                ));
+            }
+            if surface.zone_input_col >= n_inputs {
+                return Err(format!(
+                    "{label}: zone_input_col {} out of range (model has {n_inputs} inputs)",
+                    surface.zone_input_col
+                ));
+            }
+            if surface.zone_state_row >= n_states {
+                return Err(format!(
+                    "{label}: zone_state_row {} out of range (model has {n_states} states)",
+                    surface.zone_state_row
+                ));
+            }
+            if !surface.area_m2.is_finite() || surface.area_m2 <= 0.0 {
+                return Err(format!(
+                    "{label}: area must be finite and positive, got {}",
+                    surface.area_m2
+                ));
+            }
+            if !surface.c_up_w_m2_k43.is_finite() || surface.c_up_w_m2_k43 <= 0.0 {
+                return Err(format!(
+                    "{label}: c_up must be finite and positive, got {}",
+                    surface.c_up_w_m2_k43
+                ));
+            }
+            if !surface.h_static_w_m2_k.is_finite() || surface.h_static_w_m2_k < 0.0 {
+                return Err(format!(
+                    "{label}: h_static must be finite and non-negative, got {}",
+                    surface.h_static_w_m2_k
+                ));
+            }
+            if !surface.x_thresh_k.is_finite() || surface.x_thresh_k < 0.0 {
+                return Err(format!(
+                    "{label}: x_thresh must be finite and non-negative, got {}",
+                    surface.x_thresh_k
+                ));
+            }
+            if !surface.r_th_k_w.is_finite() || surface.r_th_k_w <= 0.0 {
+                return Err(format!(
+                    "{label}: r_th must be finite and positive, got {}",
+                    surface.r_th_k_w
+                ));
+            }
+            for &(_, weight) in surface
+                .temp_from_state
+                .iter()
+                .chain(&surface.temp_from_ext)
+                .chain(&surface.cross_surface_inputs)
+            {
+                if !weight.is_finite() {
+                    return Err(format!(
+                        "{label}: reconstruction weight {weight} is not finite"
+                    ));
+                }
+            }
+            for &(row, _) in &surface.temp_from_state {
+                if row >= n_states {
+                    return Err(format!(
+                        "{label}: temp_from_state row {row} out of range (model has {n_states} states)"
+                    ));
+                }
+            }
+            for &(col, _) in surface
+                .temp_from_ext
+                .iter()
+                .chain(&surface.cross_surface_inputs)
+            {
+                if col >= n_inputs {
+                    return Err(format!(
+                        "{label}: reconstruction input col {col} out of range (model has {n_inputs} inputs)"
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -1097,6 +1258,7 @@ impl ThermalSolverConfig {
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
             film_coefficient_model: FilmCoefficientModel::default(),
             interior_convection_injections: Vec::new(),
+            floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
             soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
         }

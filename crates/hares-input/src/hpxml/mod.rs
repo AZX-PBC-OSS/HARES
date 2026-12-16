@@ -11,6 +11,7 @@ pub mod climate_zone;
 pub mod data_patches;
 pub mod elements;
 pub mod equipment;
+mod foundation_wall_thermal;
 mod hvac_values;
 pub mod infiltration_geometry;
 mod partition_wall_mass;
@@ -49,6 +50,9 @@ pub use equipment::{
     EquipmentSpec, NamedOverride, OverrideLayers, WILDCARD_OVERRIDE_KEYS, build_typed_spec,
     nested_insert, nested_update, override_layers, override_layers_for_spec, resolve_equipment,
     wildcard_override,
+};
+pub use foundation_wall_thermal::{
+    FoundationWallLayer, FoundationWallStrip, FoundationWallThermalSpec,
 };
 pub use partition_wall_mass::PartitionWallFinish;
 pub(crate) use resolve_loads::MICROWAVE_DEFAULT_ANNUAL_KWH;

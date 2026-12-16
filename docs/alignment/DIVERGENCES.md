@@ -2189,10 +2189,7 @@ the references' differing scopes.
   90.1-2022 Table A6.3.1-1 API; the legacy scalar `f2_coefficient` is
   retained for backwards compatibility and delegates to the `24 in.
   vertical` row. A buried `FoundationWall`'s own ISO `U_bw`, flux-weighted
-  depth and above-grade strip remain a clean Phase 2 boundary: the
-  connected-wall depth resolution weights the slab's exposed perimeter by
-  each wall's gross length and apportions the walkout remainder, but the
-  wall itself keeps its legacy construction path.
+  depth and above-grade strip have since landed; see D-048.
 - **Justification:** class (a) with a class (b) component. The reference's
   geometry-independent material R is simpler and consistent with OCHRE's
   controls-first design goal; HARES follows the deeper upstream standard,
@@ -2503,3 +2500,147 @@ the references' differing scopes.
   `crates/hares-envelope/src/thermal_solver/infiltration.rs` (the
   comfort gate closing at the fixed base against a 22.778 °C
   fixture).
+
+## D-048: A buried foundation wall's ground coupling is the ISO 13370 steady-state and whole-basement periodic model
+
+- **Quantity:** the steady-state and periodic conductance between a
+  below-grade foundation wall and the ground, and the above-grade strip the
+  legacy path dropped.
+- **Reference behavior:** OCHRE routes every ground-coupled wall through its
+  static construction table: a `Soil-12in` layer that carries a real
+  `235.143 kJ/(m^2*K)` capacitor plus `FBaseWall-FicR` / `UFBaseWall-FicR`
+  fictitious ground resistance, and it scales the whole wall by
+  `depth_below_grade / height`, dropping the above-grade strip. The
+  pre-change HARES path inherited that table and additionally scaled every
+  `FoundationWall` without checking the ground adjacency, so it also shrank
+  non-ground interzonal walls and left basement windows and doors attached
+  to a ground boundary, where the natural-ventilation opening builder drops
+  them.
+- **HARES behavior (since this change):** the HPXML parser resolves each
+  `<FoundationWall>` into a typed pure-SI construction (all eight
+  OpenStudio-HPXML v1.12.0 `<Type>` structures, the interior finish, and the
+  exterior/interior insulation intervals intersected with the strip), splits
+  only a ground-coupled wall into a below-grade boundary and an outdoor
+  above-grade sibling, preserves the exposed net opaque area after the
+  connected slab's perimeter apportionment, subtracts
+  attached windows and doors from the above-grade strip first, and
+  reattaches the apertures to the sibling. `iso13370_foundation_wall_steady_state`
+  forms `U_bw` with `R_si_wall = 0.13 m^2*K/W`, `d_eff = min(d_t, d_w)`, and
+  a massless `R_fictitious = 1 / U_bw - R_si_wall - R_wall` with no separate
+  exterior film. Each member's own burial depth drives its steady-state
+  `U_bw`; `iso13370_foundation_wall_group_periodic` computes the Annex H
+  periodic term once per connected slab/basement group from the resolved
+  slab depth and distributes it by steady-state conductance, so a multi-wall
+  basement does not receive one perimeter term per wall. The dwelling reports the wall
+  under `RValueSource::FoundationWallIso13370` and excludes the below-grade
+  strip from `EnvelopeScales`.
+- **Justification:** class (a) with a class (b) component. OCHRE's static
+  soil table is simpler and consistent with its controls-first design goal;
+  HARES follows ISO 13370:2017, the standard ASHRAE 90.1 and EnergyPlus
+  Kiva rest on, and the pre-change path's dropped above-grade strip,
+  unguarded non-ground scaling, and detached apertures were HARES defects.
+- **Measured impact:** nine of the eleven default golden manifests
+  re-capture against `55c902333` and the DST `full_year_900s_dst`
+  re-captures. The ground-coupled walls exchange less heat, so the winter
+  heating draw falls and the summer cooling draw rises toward the physical
+  value: `full_year_hourly` heating `8001.56` to `7955.35 kWh` and cooling
+  `549.62` to `566.28 kWh` (`opaque_conduction_kwh` `-4222.79` to
+  `-3113.38 kWh`); `consumer_shape_900s` heating `1470.77` to
+  `1431.60 kWh` and cooling `4469.10` to `4506.13 kWh`;
+  `full_year_900s_dst` heating `10034.29` to `9984.69 kWh` and cooling
+  `363.45` to `384.70 kWh`; `economizer_shoulder_season` heating `222.31`
+  to `219.53 kWh`; `month_boundary_billing_3600s` heating `652.02` to
+  `648.93 kWh`; `weather_wrap_900s` heating `283.60` to `282.72 kWh`; and
+  `leap_year_february_900s` heating `192.60` to `191.97 kWh`. The short
+  `der_pv_battery_900s` window now delivers `2.39 kWh` of cooling where
+  the base delivered `0.00 kWh` (its cooling COP and seasonal EER move
+  from null to `2.5315` and `8.6380`), `der_pv_battery_ev_900s` heating
+  `8.01` to `7.94 kWh` and cooling `17.81` to `18.59 kWh`, and
+  `fleet_mixed_offset` home 1 heating `70.75` to `69.18 kWh` and home 2
+  heating `50.24` to `45.99 kWh`. `fleet_same_offset_300s` (a building
+  with neither a slab nor a ground-coupled wall) and `resstock_2025_fleet`
+  (three crawlspace homes with no conditioned slab) stay bitwise
+  identical. The OCHRE parity corpus holds at 63 passed and 6 declared
+  xfails, unchanged from the pre-change baseline; no global tolerance was
+  widened and the remaining residuals stay on the existing two-sided
+  divergence entries.
+- **Pinning tests:** `crates/hares-physics/tests/ground_slab.rs` (the ISO
+  wall steady-state shallow/deep and R-10 oracles, the `d_eff` branch, the
+  single-perimeter multi-wall group, and group additivity with
+  `iso13370_slab_ground`), `crates/hares-input/src/hpxml/building.rs` (the
+  ground-only split, net-area conservation, the walkout and full-burial
+  limits, the fail-closed subsurface-without-host case, aperture
+  reattachment, non-ground preservation, and the sibling-ID collision),
+  `crates/hares-input/src/hpxml/foundation_wall_thermal.rs` (the eight
+  structure types, the assembly-R strip, and the insulation interval
+  intersection), `crates/hares-core/tests/envelope_assembly_r.rs`
+  (`star_mesh_foundation_walls_match_the_iso_ground_group`,
+  `ground_foundation_wall_resolves_through_iso13370_ground_model`,
+  `unrelated_conditioned_slab_does_not_change_the_basement_ground_model`),
+  `crates/hares-core/src/dwelling/envelope_lut.rs`
+  (`connected_walls_keep_their_own_steady_state_burial_depths`),
+  `frame_golden compare-all` (default and `-F dst`), and the OCHRE parity
+  suite.
+
+## D-049: The StarMesh slab surface is injected exactly and upward floor buoyancy is a conservative projection
+
+- **Quantity:** how a slab's absorbed solar and radiant gain reach the
+  reduced zone network, and the interior convection on a floor warmer than
+  the zone air.
+- **Reference behavior:** OCHRE's slab is a two-path convection/conduction
+  divider that omits the surface-to-star radiation path, and it freezes the
+  interior floor convection at the winter downward `0.948 W/(m^2*K)` film
+  regardless of the surface-air sign. The pre-change HARES path inherited
+  both; its exact StarMesh surface node carries a surface-to-star
+  radiative conductance `G_rad = h_rad(e) * A` (about `5.143 * A` at the
+  default 0.9 emissivity) that the divider ignored, and its upward floor
+  convection never engaged.
+- **HARES behavior (since this change):** an eligible `BoundaryType::Slab`
+  surface with interior wiring in StarMesh mode receives the exact
+  Schur/Norton injection of its floating surface node
+  (`BuildingRC::surface_schur_maps`): one `G_FF` LU factorization per
+  component and one solve per mapped surface at assembly yield
+  `W_I`, `M_FE`, and the Thevenin terms, the slab's existing input column is
+  filled with `W_I[:, s] / C_i`, and its interior radiant fraction is one so
+  the solar and radiant ports deposit once. The zone-air balance accounting
+  includes every input column with a nonzero `B_d` row, so the direct Norton
+  surface columns add no spurious `zone_air_balance_residual_w`. The
+  inside-face floor heat-gain diagnostic uses the same corrected Schur
+  surface, so it includes the projected transfer. When the reconstructed
+  surface temperature (including the `R_th_ss Q_s` lift) exceeds the zone
+  air, a conservative backward-Euler TARP upward projection (`h_up = c_up
+  dT^(1/3)`, `c_up = 9.482 / (7.238 - |cos(tilt)|)`) transfers equal and
+  opposite watts between the surface and zone-air columns, contracting the
+  surface-air difference. The static film, the ZOH/LU reuse, and winter
+  stratification are untouched; `ScriptF`, every non-slab surface, dirt and
+  unconditioned slabs, and the synthetic BESTEST `Floor` boundaries keep the
+  established divider. Design-day window solar follows the same prepared
+  interior distribution, and design-day sizing applies the projection and
+  ideal-capacity fold against a scratch solver.
+- **Justification:** class (b) with a class (a) component. The omitted
+  radiation path and the never-engaged upward convection were HARES defects;
+  the deeper upstream reference is EnergyPlus's full surface convection
+  correlation, and the exact reduced-network injection is the algebra the
+  StarMesh assembly already implies.
+- **Measured impact:** the exact slab injection and upward buoyancy move the
+  slab-bearing manifests with the same re-capture set as D-048. The
+  under-slab insulation ordering alone is steady-state neutral, so the
+  slab-side contribution comes from the surface injection and sunlit-floor
+  convection; the manifest totals also include D-048's wall changes. The
+  BESTEST drift baselines are unchanged (their synthetic `Floor` boundaries
+  are not slab surfaces), and `fleet_same_offset_300s` stays bitwise
+  identical.
+- **Pinning tests:** `crates/hares-core/src/dwelling/envelope_lut.rs`
+  (`whole_slab_insulation_sits_outside_the_concrete_capacitor`),
+  `crates/hares-envelope/src/boundary_rc.rs` and `rc_network.rs` (the Schur
+  map KCL, `sum(W_I) + sum(W_E) = 1`, and isolated-star handling),
+  `crates/hares-core/src/dwelling/solver_builder.rs`
+  (`star_mesh_slab_wires_exact_schur_injection_and_floor_buoyancy`,
+  `two_conditioned_slabs_carry_cross_surface_coupling`,
+  `exact_schur_and_buoyancy_are_limited_to_star_mesh_slabs`),
+  `crates/hares-envelope/tests/thermal_pathway_physics.rs` (the First-Law
+  identity, warm/cold regimes, `floor_heat_gain_includes_the_projected_upward_flux`,
+  and `cooling_design_day_applies_solar_driven_floor_buoyancy`),
+  `crates/hares-core/tests/whole_step_allocation.rs`
+  (zero hot-loop allocation), and `frame_golden compare-all` (default and
+  `-F dst`).

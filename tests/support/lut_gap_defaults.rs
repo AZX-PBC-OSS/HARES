@@ -1,16 +1,13 @@
-//! A test-only defaults overlay that closes the two envelope
-//! construction-table gaps the corpus homes hit, so a home built for a
-//! fleet-mechanics or regression test does not degrade on a construction
-//! warning.
+//! A test-only defaults overlay that closes the envelope construction-table
+//! gap the corpus homes hit, so a home built for a fleet-mechanics or
+//! regression test does not degrade on a construction warning.
 //!
 //! The shipped table has no `Garage Roof` row whose `Construction Type` is
-//! `Flat` and no `Foundation Wall` `Finished Basement` row whose
-//! `Insulation Details` is `R9`. The relaxed lookup selected the nearest
-//! existing row for each: the `asphalt or fiberglass shingles, Unfinished,
-//! Uninsulated, Pitched, Radiant Barrier` roof row and `FB, R5`. The added
-//! rows reuse those rows' `Boundary Type` and `Assembly R Value`, so the
-//! material lookup and the assembled RC are identical to the fallback they
-//! replaced.
+//! `Flat`. The relaxed lookup selected the nearest existing row: the `asphalt
+//! or fiberglass shingles, Unfinished, Uninsulated, Pitched, Radiant Barrier`
+//! roof row. The added row reuses that row's `Boundary Type` and `Assembly R
+//! Value`, so the material lookup and the assembled RC are identical to the
+//! fallback it replaced.
 //!
 //! Included with `#[path]` by the fleet crate's tests and the regression
 //! harness; it depends only on `std` and `tempfile`.
@@ -25,17 +22,16 @@ thread_local! {
     static OVERLAY: RefCell<Option<tempfile::TempDir>> = const { RefCell::new(None) };
 }
 
-/// The two `Envelope Boundary Types.csv` rows that close the gaps, each
-/// copying the `Boundary Type` of the row the relaxed lookup chose.
+/// The `Envelope Boundary Types.csv` row that closes the gap, copying the
+/// `Boundary Type` of the row the relaxed lookup chose.
 const CLOSED_GAP_BOUNDARY_ROWS: &str = concat!(
     "Garage Roof,\"asphalt or fiberglass shingles, Unfinished, Uninsulated, Pitched, Radiant Barrier\",",
     "asphalt or fiberglass shingles,Flat,\"Unfinished, Uninsulated\",",
     "Copied from the Pitched Radiant Barrier row,0.2447154061\n",
-    "Foundation Wall,\"FB, R5\",,Finished Basement,R9,\"Copied from FB, R5\",1.2905439903\n",
 );
 
-/// Mirrors `repo` into a fresh temp directory, appending the two closed-gap
-/// rows to its `Envelope Boundary Types.csv`; every other file is a symlink
+/// Mirrors `repo` into a fresh temp directory, appending the closed-gap row
+/// to its `Envelope Boundary Types.csv`; every other file is a symlink
 /// into `repo` (a copy off unix). The caller retains the returned guard for
 /// as long as the overlay is in use, so its directory is removed on drop.
 pub fn closed_gap_defaults(repo: &Path) -> tempfile::TempDir {
