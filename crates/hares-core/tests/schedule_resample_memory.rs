@@ -277,6 +277,7 @@ fn minute_weather() -> WeatherTimeSeries {
             has_embedded_location: true,
             station_wmo: None,
             dst_dates: WeatherDstDates::Absent,
+            pressure_source: hares_input::PressureSource::Explicit,
         },
         design_conditions: None,
         stamps: Vec::new(),

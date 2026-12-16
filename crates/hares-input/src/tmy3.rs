@@ -36,7 +36,9 @@ use hares_types::parse_trimmed_f64;
 use crate::epw::{
     SkyTempModel, compute_sky_temp_c, doe2_ground_temp_monthly, interpolate_ground_temp_c,
 };
-use crate::weather::{RecordLabel, WeatherDstDates, WeatherError, WeatherMeta, WeatherTimeSeries};
+use crate::weather::{
+    PressureSource, RecordLabel, WeatherDstDates, WeatherError, WeatherMeta, WeatherTimeSeries,
+};
 
 const EXPECTED_RECORDS_STANDARD: usize = 8760;
 const EXPECTED_RECORDS_LEAP: usize = 8784;
@@ -251,7 +253,9 @@ fn parse_station_header(line: &str) -> Result<WeatherMeta, WeatherError> {
     let timezone_offset_h = parse_meta_f64(fields[3], "TZ offset")?;
     crate::weather::validate_timezone_offset_h(timezone_offset_h, "TZ offset")?;
     let latitude = parse_meta_f64(fields[4], "Latitude")?;
+    crate::weather::validate_latitude_deg(latitude, "Latitude")?;
     let longitude = parse_meta_f64(fields[5], "Longitude")?;
+    crate::weather::validate_longitude_deg(longitude, "Longitude")?;
     let elevation_m = parse_meta_f64(fields[6], "Elevation")?;
 
     Ok(WeatherMeta {
@@ -273,6 +277,7 @@ fn parse_station_header(line: &str) -> Result<WeatherMeta, WeatherError> {
             .filter(|id| !id.is_empty())
             .map(str::to_string),
         dst_dates: WeatherDstDates::Absent,
+        pressure_source: PressureSource::Explicit,
     })
 }
 
@@ -447,6 +452,36 @@ mod tests {
         let meta = parse_station_header(" ,Denver Intl AP,CO,-7,39.833,-104.650,1650")
             .expect("valid header");
         assert_eq!(meta.station_wmo, None);
+    }
+
+    /// Out-of-range or non-finite coordinates in a TMY3 station header are
+    /// rejected at parse time, while physical boundary coordinates succeed.
+    #[test]
+    fn station_header_validates_latitude_and_longitude_bounds() {
+        for (lat, lon, expected_field) in [
+            ("-200.0", "-104.650", "Latitude"),
+            ("95.0", "-104.650", "Latitude"),
+            ("NaN", "-104.650", "Latitude"),
+            ("39.833", "-200.0", "Longitude"),
+            ("39.833", "200.0", "Longitude"),
+            ("39.833", "inf", "Longitude"),
+        ] {
+            let line = format!("723860,Test Station,CO,-7,{lat},{lon},1650");
+            let err = parse_station_header(&line)
+                .expect_err("invalid TMY3 header coordinates must fail closed");
+            assert!(
+                err.to_string().contains(expected_field),
+                "expected error to name '{expected_field}', got: {err}"
+            );
+        }
+
+        for (lat, lon) in [(-90.0, -180.0), (90.0, 180.0)] {
+            let line = format!("723860,Test Station,CO,0,{lat},{lon},0");
+            let meta =
+                parse_station_header(&line).expect("boundary TMY3 header coordinates must succeed");
+            assert_eq!(meta.latitude, lat);
+            assert_eq!(meta.longitude, lon);
+        }
     }
 
     /// Build a minimal TMY3 CSV string for testing.

@@ -21,8 +21,8 @@ use hares_types::parse_trimmed_f64;
 use tracing::{debug, warn};
 
 use crate::weather::{
-    DataPeriod, RecordLabel, RecordStamp, WeatherDstDates, WeatherError, WeatherMeta,
-    WeatherTimeSeries,
+    DataPeriod, PressureSource, RecordLabel, RecordStamp, WeatherDstDates, WeatherError,
+    WeatherMeta, WeatherTimeSeries,
 };
 
 const EXPECTED_RECORDS_STANDARD: usize = 8760;
@@ -545,7 +545,9 @@ fn parse_location_header(line: &str) -> Result<WeatherMeta, WeatherError> {
 
     let location = fields[1].trim().to_string();
     let latitude = parse_f64_field(fields[6], "location latitude")?;
+    crate::weather::validate_latitude_deg(latitude, "location latitude")?;
     let longitude = parse_f64_field(fields[7], "location longitude")?;
+    crate::weather::validate_longitude_deg(longitude, "location longitude")?;
     let timezone_offset_h = parse_f64_field(fields[8], "location timezone")?;
     crate::weather::validate_timezone_offset_h(timezone_offset_h, "location timezone")?;
     let elevation_m = parse_f64_field(fields[9], "location elevation")?;
@@ -570,6 +572,7 @@ fn parse_location_header(line: &str) -> Result<WeatherMeta, WeatherError> {
         has_embedded_location: true,
         station_wmo,
         dst_dates: WeatherDstDates::Absent,
+        pressure_source: PressureSource::Explicit,
     })
 }
 
@@ -1532,6 +1535,36 @@ mod tests {
         )
         .expect("valid header");
         assert_eq!(meta.station_wmo.as_deref(), Some("725650"));
+    }
+
+    /// Out-of-range or non-finite coordinates in an EPW LOCATION header are
+    /// rejected at parse time, while physical boundary coordinates succeed.
+    #[test]
+    fn location_header_validates_latitude_and_longitude_bounds() {
+        for (lat, lon, expected_field) in [
+            ("-200.0", "-104.65", "location latitude"),
+            ("95.0", "-104.65", "location latitude"),
+            ("NaN", "-104.65", "location latitude"),
+            ("39.83", "-200.0", "location longitude"),
+            ("39.83", "200.0", "location longitude"),
+            ("39.83", "inf", "location longitude"),
+        ] {
+            let line = format!("LOCATION,Test,CO,USA,TMY3,725650,{lat},{lon},-7.0,1650.0");
+            let err = super::parse_location_header(&line)
+                .expect_err("invalid EPW header coordinates must fail closed");
+            assert!(
+                err.to_string().contains(expected_field),
+                "expected error to name '{expected_field}', got: {err}"
+            );
+        }
+
+        for (lat, lon) in [(-90.0, -180.0), (90.0, 180.0)] {
+            let line = format!("LOCATION,Test,CO,USA,TMY3,725650,{lat},{lon},0.0,0.0");
+            let meta = super::parse_location_header(&line)
+                .expect("boundary EPW header coordinates must succeed");
+            assert_eq!(meta.latitude, lat);
+            assert_eq!(meta.longitude, lon);
+        }
     }
 
     use tracing_subscriber;
@@ -2860,6 +2893,19 @@ mod tests {
             "timezone_offset_h: expected {}, got {}",
             override_tz,
             weather.meta.timezone_offset_h
+        );
+
+        // EPW pressure is measured, so the series is `Explicit` and the
+        // override leaves the pressure column bitwise untouched: only an
+        // elevation-derived series is refilled.
+        let direct = parse_epw(&path).expect("EPW parses directly");
+        assert_eq!(
+            weather.meta.pressure_source,
+            crate::weather::PressureSource::Explicit
+        );
+        assert_eq!(
+            weather.pressure_kpa, direct.pressure_kpa,
+            "an explicit pressure column is never refilled by a location override"
         );
     }
 

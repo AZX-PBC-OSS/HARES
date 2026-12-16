@@ -346,7 +346,34 @@ fn forcing_table_run_equals_uncached_run_consumer_shape() {
     let _counter_exclusive = COUNTER_EXCLUSIVITY
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let config = DwellingConfig {
+    let config = resstock_config_at_step(900);
+    let (with_table, per_step) = table_and_per_step_frames(config);
+    assert_frames_bitwise_equal(&per_step, &with_table, "consumer shape");
+}
+
+/// The same elevation-derived ResStock shape at the direct, interpolate and
+/// downsample layouts: the eager forcing table and the
+/// `FORCE_PER_STEP_FORCING` path agree bitwise at 3600 s, 900 s and 7200 s,
+/// so the site-resolved pressure enters both paths identically.
+#[test]
+fn forcing_table_run_equals_uncached_run_resstock_across_layouts() {
+    let _counter_exclusive = COUNTER_EXCLUSIVITY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    for (name, step_s) in [
+        ("direct", 3600i64),
+        ("interpolate", 900),
+        ("downsample", 7200),
+    ] {
+        let (with_table, per_step) = table_and_per_step_frames(resstock_config_at_step(step_s));
+        assert_frames_bitwise_equal(&per_step, &with_table, name);
+    }
+}
+
+/// The ResStock consumer shape at the given step: one home, one day, an
+/// equipment override and no warm-up.
+fn resstock_config_at_step(step_s: i64) -> DwellingConfig {
+    DwellingConfig {
         hpxml: hares_input::InputSource::Path(
             repo_root().join("tests/fixtures/resstock/2025.1/bldg0176227/home.xml"),
         ),
@@ -358,14 +385,12 @@ fn forcing_table_run_equals_uncached_run_consumer_shape() {
         ),
         defaults: hares_input::DefaultsSource::directory(repo_root().join("python/hares/defaults")),
         settings: DwellingSettings {
-            sim_config: sim_config(start_at("2018-01-01T00:00:00-08:00"), 1, 900, None),
+            sim_config: sim_config(start_at("2018-01-01T00:00:00-08:00"), 1, step_s, None),
             overrides: Some(serde_json::json!({"Gas Water Heater": {"ua_w_per_k": 2.0}})),
             bldg_id: 176_227,
             patches: None,
         },
-    };
-    let (with_table, per_step) = table_and_per_step_frames(config);
-    assert_frames_bitwise_equal(&per_step, &with_table, "consumer shape");
+    }
 }
 
 fn subhourly_config(

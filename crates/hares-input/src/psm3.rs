@@ -17,7 +17,9 @@ use crate::epw::{
     SkyTempModel, compute_sky_temp_c, doe2_ground_temp_from_monthly_avg, doe2_ground_temp_monthly,
     interpolate_ground_temp_c,
 };
-use crate::weather::{RecordLabel, WeatherDstDates, WeatherError, WeatherMeta, WeatherTimeSeries};
+use crate::weather::{
+    PressureSource, RecordLabel, WeatherDstDates, WeatherError, WeatherMeta, WeatherTimeSeries,
+};
 
 /// Valid PSM3 timestep intervals in seconds.
 const VALID_STEP_SECS: [u32; 4] = [300, 900, 1800, 3600];
@@ -114,7 +116,9 @@ fn parse_header_meta(names_line: &str, values_line: &str) -> Result<WeatherMeta,
     };
 
     let latitude = parse_meta_f64(lookup_meta("Latitude")?, "Latitude")?;
+    crate::weather::validate_latitude_deg(latitude, "Latitude")?;
     let longitude = parse_meta_f64(lookup_meta("Longitude")?, "Longitude")?;
+    crate::weather::validate_longitude_deg(longitude, "Longitude")?;
     let timezone_offset_h = parse_meta_f64(lookup_meta("Time Zone")?, "Time Zone")?;
     crate::weather::validate_timezone_offset_h(timezone_offset_h, "Time Zone")?;
     let elevation_m = parse_meta_f64(lookup_meta("Elevation")?, "Elevation")?;
@@ -143,6 +147,7 @@ fn parse_header_meta(names_line: &str, values_line: &str) -> Result<WeatherMeta,
         has_embedded_location: true,
         station_wmo: None,
         dst_dates: WeatherDstDates::Absent,
+        pressure_source: PressureSource::Explicit,
     })
 }
 
@@ -962,5 +967,36 @@ mod tests {
             msg.contains("row 1:"),
             "error should identify row 1, got: {msg}"
         );
+    }
+
+    /// Out-of-range or non-finite coordinates in a PSM3 header are rejected at
+    /// parse time, while physical boundary coordinates succeed.
+    #[test]
+    fn psm3_header_validates_latitude_and_longitude_bounds() {
+        let names = "Source,Location ID,City,State,Country,Latitude,Longitude,Time Zone,Elevation,Local Time Zone";
+        for (lat, lon, expected_field) in [
+            ("-200.0", "-104.99", "Latitude"),
+            ("95.0", "-104.99", "Latitude"),
+            ("NaN", "-104.99", "Latitude"),
+            ("39.74", "-200.0", "Longitude"),
+            ("39.74", "200.0", "Longitude"),
+            ("39.74", "inf", "Longitude"),
+        ] {
+            let values = format!("NSRDB,12345,TestCity,-,-,{lat},{lon},-7,1609.0,-7");
+            let err = super::parse_header_meta(names, &values)
+                .expect_err("invalid PSM3 header coordinates must fail closed");
+            assert!(
+                err.to_string().contains(expected_field),
+                "expected error to name '{expected_field}', got: {err}"
+            );
+        }
+
+        for (lat, lon) in [(-90.0, -180.0), (90.0, 180.0)] {
+            let values = format!("NSRDB,12345,TestCity,-,-,{lat},{lon},0,0.0,0");
+            let meta = super::parse_header_meta(names, &values)
+                .expect("boundary PSM3 header coordinates must succeed");
+            assert_eq!(meta.latitude, lat);
+            assert_eq!(meta.longitude, lon);
+        }
     }
 }

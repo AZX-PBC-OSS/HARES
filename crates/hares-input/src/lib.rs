@@ -118,8 +118,10 @@ pub use schedule_resolve::{
 };
 pub use setpoint_source::SetpointSource;
 pub use site_location::{
-    FieldSource, SiteDiagnostic, SiteLocation, SiteLocationOverride, UTC_OFFSET_MAX_H,
-    UTC_OFFSET_MIN_H, emit_site_diagnostics, is_valid_utc_offset_h, resolve_site_location,
+    ELEVATION_MAX_M, ELEVATION_MIN_M, FieldSource, LATITUDE_MAX_DEG, LATITUDE_MIN_DEG,
+    LONGITUDE_MAX_DEG, LONGITUDE_MIN_DEG, SiteDiagnostic, SiteLocation, SiteLocationOverride,
+    UTC_OFFSET_MAX_H, UTC_OFFSET_MIN_H, emit_site_diagnostics, is_valid_elevation_m,
+    is_valid_latitude_deg, is_valid_longitude_deg, is_valid_utc_offset_h, resolve_site_location,
     resolve_site_location_with_diagnostics,
 };
 pub use tmy3::parse_tmy3;
@@ -128,8 +130,8 @@ pub use unavailable_periods::{
     check_schedule_flag_columns, row_zeroed_by, rows_zeroed_by_kind, unavailable_period_flags,
 };
 pub use weather::{
-    DataPeriod, FirstHour, RecordLabel, RecordStamp, WeatherAddressing, WeatherDstDates,
-    WeatherField, WeatherMeta, WeatherTimeSeries, WeatherYear,
+    DataPeriod, FirstHour, PressureSource, RecordLabel, RecordStamp, WeatherAddressing,
+    WeatherDstDates, WeatherField, WeatherMeta, WeatherTimeSeries, WeatherYear,
 };
 pub use weather::{
     WeatherFormat, detect_weather_format, parse_weather, parse_weather_with_elevation,

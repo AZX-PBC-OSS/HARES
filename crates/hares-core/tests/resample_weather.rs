@@ -120,12 +120,26 @@ fn time_values(batch: &RecordBatch) -> Vec<i64> {
 }
 
 fn run_batches(config: &SimulationConfig) -> RecordBatch {
+    run_batches_with(
+        config,
+        &fixture_dir().join("building.xml"),
+        &fixture_dir().join("schedule.csv"),
+        &fixture_dir().join("weather.epw"),
+    )
+}
+
+/// Runs one dwelling over the given fixture files and returns its
+/// concatenated memory frames.
+fn run_batches_with(
+    config: &SimulationConfig,
+    hpxml: &std::path::Path,
+    schedule: &std::path::Path,
+    weather: &std::path::Path,
+) -> RecordBatch {
     let mut dwelling = Dwelling::from_config(DwellingConfig {
-        hpxml: hares_input::InputSource::Path(fixture_dir().join("building.xml")),
-        schedule: Some(hares_input::InputSource::Path(
-            fixture_dir().join("schedule.csv"),
-        )),
-        weather: hares_input::WeatherInput::Path(fixture_dir().join("weather.epw")),
+        hpxml: hares_input::InputSource::Path(hpxml.to_path_buf()),
+        schedule: Some(hares_input::InputSource::Path(schedule.to_path_buf())),
+        weather: hares_input::WeatherInput::Path(weather.to_path_buf()),
         defaults: hares_input::DefaultsSource::directory(
             project_root().join("python/hares/defaults"),
         ),
@@ -136,6 +150,39 @@ fn run_batches(config: &SimulationConfig) -> RecordBatch {
     let batches = result.reports[0].batches();
     assert!(!batches.is_empty(), "the run's report retains batches");
     concat_batches(&batches[0].schema(), batches).expect("the batches concatenate")
+}
+
+/// The 2025.1 ResStock fixture: an elevation-derived CSV weather whose
+/// pressure resolves from the HPXML site elevation.
+fn resstock_fixture() -> (PathBuf, PathBuf, PathBuf) {
+    let dir = project_root().join("tests/fixtures/resstock/2025.1/bldg0176227");
+    (
+        dir.join("home.xml"),
+        dir.join("in.schedules.csv"),
+        project_root().join("tests/fixtures/resstock/2025.1/weather/G0600770_2018.csv"),
+    )
+}
+
+/// The resolved site of a fixture pair under a location override, the same
+/// resolution the build runs.
+fn resolved_site_for(
+    hpxml: &std::path::Path,
+    weather: &std::path::Path,
+    override_location: &hares_input::SiteLocationOverride,
+) -> hares_input::SiteLocation {
+    let building = hares_input::parse_hpxml(hpxml).expect("the fixture parses");
+    let weather = hares_input::parse_weather(weather).expect("the weather parses");
+    hares_input::resolve_site_location(&building.site, &weather.meta, override_location)
+}
+
+/// A one-day ResStock run config at the given step, the fixture's 2018
+/// weather year.
+fn resstock_config(time_res: i64) -> SimulationConfig {
+    let mut config = report_config(time_res, &WEATHER_VARIABLES);
+    config.start_time =
+        DateTime::parse_from_rfc3339("2018-01-01T00:00:00-08:00").expect("valid start time");
+    config.duration = Duration::hours(24);
+    config
 }
 
 /// `resample_weather` with the run's own weather input, site and config
@@ -198,4 +245,156 @@ fn resample_weather_columns_are_the_catalogue_names_in_order() {
             .collect::<Vec<_>>(),
         names
     );
+}
+
+/// A ResStock dwelling's exposed weather columns match its internal series
+/// bitwise at its resolved site elevation: the elevation-derived pressure and
+/// the humidity ratio derived from it both move to the resolved ISA value,
+/// not the sea-level placeholder the shared parse carries.
+#[test]
+fn resample_weather_matches_resstock_dwelling_at_resolved_elevation() {
+    let (hpxml, schedule, weather) = resstock_fixture();
+    let site = resolved_site_for(
+        &hpxml,
+        &weather,
+        &hares_input::SiteLocationOverride::default(),
+    );
+    let elevation_m = site.elevation_m;
+    let resolved_kpa = hares_physics::air_properties::standard_pressure_kpa(elevation_m);
+    assert_ne!(
+        resolved_kpa.to_bits(),
+        hares_physics::air_properties::standard_pressure_kpa(0.0).to_bits(),
+        "the fixture elevation must move the pressure off the sea-level placeholder"
+    );
+
+    let config = resstock_config(900);
+    let run = run_batches_with(&config, &hpxml, &schedule, &weather);
+    let batch = resample_weather(&hares_input::WeatherInput::Path(weather), &site, &config)
+        .expect("the resample completes");
+
+    assert_eq!(batch.num_rows(), run.num_rows(), "one row per step");
+    for name in WEATHER_VARIABLES {
+        assert_eq!(
+            column_values(&batch, name),
+            column_values(&run, name),
+            "'{name}': the exposed channel equals the run's series on bits"
+        );
+    }
+    assert!(
+        column_values(&batch, "Outdoor Pressure (kPa)")
+            .iter()
+            .all(|&bits| bits == resolved_kpa.to_bits()),
+        "every pressure row is the resolved ISA pressure, never the placeholder"
+    );
+}
+
+/// An unphysical resolved site elevation fails the resample closed, with the
+/// cause naming the elevation rather than returning a plausible pressure.
+#[test]
+fn resample_weather_rejects_unphysical_site_elevation() {
+    let (hpxml, _schedule, weather) = resstock_fixture();
+    let config = resstock_config(3600);
+    let base = resolved_site_for(
+        &hpxml,
+        &weather,
+        &hares_input::SiteLocationOverride::default(),
+    );
+    for elevation_m in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -500.1, 9000.1] {
+        let site = hares_input::SiteLocation {
+            elevation_m,
+            ..base
+        };
+        let error = resample_weather(
+            &hares_input::WeatherInput::Path(weather.clone()),
+            &site,
+            &config,
+        )
+        .expect_err("an unphysical elevation must fail the resample");
+        assert!(
+            error.to_string().contains(&elevation_m.to_string()),
+            "the error must name the elevation {elevation_m}, got: {error}"
+        );
+    }
+}
+
+/// Non-finite or out-of-range latitude, longitude, and UTC offset fail the
+/// resample closed, naming the offending field and value.
+#[test]
+fn resample_weather_rejects_unphysical_site_coordinates_and_utc_offset() {
+    let (hpxml, _schedule, weather) = resstock_fixture();
+    let config = resstock_config(3600);
+    let base = resolved_site_for(
+        &hpxml,
+        &weather,
+        &hares_input::SiteLocationOverride::default(),
+    );
+
+    let cases: [(&str, hares_input::SiteLocation, f64); 6] = [
+        (
+            "latitude",
+            hares_input::SiteLocation {
+                latitude_deg: -200.0,
+                ..base
+            },
+            -200.0,
+        ),
+        (
+            "latitude",
+            hares_input::SiteLocation {
+                latitude_deg: f64::NAN,
+                ..base
+            },
+            f64::NAN,
+        ),
+        (
+            "longitude",
+            hares_input::SiteLocation {
+                longitude_deg: 200.0,
+                ..base
+            },
+            200.0,
+        ),
+        (
+            "longitude",
+            hares_input::SiteLocation {
+                longitude_deg: f64::NAN,
+                ..base
+            },
+            f64::NAN,
+        ),
+        (
+            "UTC offset",
+            hares_input::SiteLocation {
+                utc_offset_h: 20.0,
+                ..base
+            },
+            20.0,
+        ),
+        (
+            "UTC offset",
+            hares_input::SiteLocation {
+                utc_offset_h: f64::NAN,
+                ..base
+            },
+            f64::NAN,
+        ),
+    ];
+
+    for (field, site, bad_value) in cases {
+        let error = resample_weather(
+            &hares_input::WeatherInput::Path(weather.clone()),
+            &site,
+            &config,
+        )
+        .expect_err("an unphysical site field must fail the resample");
+        let message = error.to_string();
+        assert!(
+            message.contains(field),
+            "the error must name {field}, got: {message}"
+        );
+        assert!(
+            message.contains(&bad_value.to_string()),
+            "the error must include {bad_value}, got: {message}"
+        );
+    }
 }

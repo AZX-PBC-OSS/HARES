@@ -77,6 +77,7 @@ fn empty_weather_meta() -> WeatherMeta {
         has_embedded_location: false,
         station_wmo: None,
         dst_dates: WeatherDstDates::Absent,
+        pressure_source: hares_input::PressureSource::Explicit,
     }
 }
 

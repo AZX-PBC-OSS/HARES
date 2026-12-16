@@ -2727,7 +2727,7 @@ latitude_deg = 95.0
             site.validate()
                 .expect("boundary values are inside the physical ranges");
         }
-        let rejected: [(&str, SiteLocationOverride); 9] = [
+        let rejected: [(&str, SiteLocationOverride); 12] = [
             (
                 "latitude",
                 SiteLocationOverride {
@@ -2767,6 +2767,27 @@ latitude_deg = 95.0
                 "elevation_m",
                 SiteLocationOverride {
                     elevation_m: Some(-500.1),
+                    ..SiteLocationOverride::default()
+                },
+            ),
+            (
+                "elevation_m",
+                SiteLocationOverride {
+                    elevation_m: Some(f64::NAN),
+                    ..SiteLocationOverride::default()
+                },
+            ),
+            (
+                "elevation_m",
+                SiteLocationOverride {
+                    elevation_m: Some(f64::INFINITY),
+                    ..SiteLocationOverride::default()
+                },
+            ),
+            (
+                "elevation_m",
+                SiteLocationOverride {
+                    elevation_m: Some(f64::NEG_INFINITY),
                     ..SiteLocationOverride::default()
                 },
             ),

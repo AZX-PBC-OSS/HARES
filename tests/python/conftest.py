@@ -12,7 +12,7 @@ import pytest
 from skip_gate import pytest_addoption, pytest_configure  # noqa: F401  (hooks)
 
 if TYPE_CHECKING:
-    from hares import Battery, Dwelling, ParsedDefaults, ReportSpec
+    from hares import Battery, Dwelling, ParsedDefaults, ReportSpec, SimulationConfig
 
 # Every test runs off the network unless marked ``network`` (offline_guard).
 pytest_plugins = ["offline_guard_plugin", "pytester"]
@@ -36,6 +36,35 @@ HARES_DEFAULTS = ROOT / "python" / "hares" / "defaults"
 HPXML = str(ROOT / "tests/fixtures/hpxml/ochre_samples/base.xml")
 WEATHER = str(ROOT / "data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw")
 SCHEDULE = str(ROOT / "data/examples/BEopt_example_schedule.csv")
+
+# The ResStock corpus home whose weather is CSV (no pressure column): the
+# pressure tests resolve it to Denver's elevation and pin the ISA pressure
+# the evaluator must produce there.
+RESSTOCK_FIXTURE = ROOT / "tests/fixtures/resstock/2025.1"
+RESSTOCK_HOME = str(RESSTOCK_FIXTURE / "bldg0176227/home.xml")
+RESSTOCK_SCHEDULE = str(RESSTOCK_FIXTURE / "bldg0176227/in.schedules.csv")
+RESSTOCK_WEATHER = str(RESSTOCK_FIXTURE / "weather/G0600770_2018.csv")
+DENVER_ELEVATION_M = 1609.344
+# The ISA barometric pressure at DENVER_ELEVATION_M; the Rust evaluator
+# tests assert the same value (to 1e-6).
+DENVER_ISA_PRESSURE_KPA = 83.42758502320876
+# The site dict `resample_weather` takes: the fixture home's own coordinates
+# (the HPXML site) with the elevation overridden to Denver's.
+RESSTOCK_DENVER_SITE: dict[str, float] = {
+    "latitude_deg": 37.89,
+    "longitude_deg": -121.24,
+    "elevation_m": DENVER_ELEVATION_M,
+    "utc_offset_h": -8.0,
+}
+# The elevations every fail-closed elevation boundary must reject: outside
+# [-500, 9000] m or not finite.
+INVALID_ELEVATIONS_M = (
+    float("nan"),
+    float("inf"),
+    float("-inf"),
+    -500.1,
+    9000.1,
+)
 
 # The removed-key messages the four site keywords raise on every Python
 # constructor, exactly as the Rust removed-keys table spells them. One
@@ -320,6 +349,35 @@ def make_dwelling(
     )
     dw.initialize()
     return dw
+
+
+def make_resstock_dwelling(
+    config: SimulationConfig,
+    elevation_m: float = DENVER_ELEVATION_M,
+    bldg_id: int = 176227,
+) -> Dwelling:
+    """The ResStock corpus home over its CSV weather, resolved to the given
+    site elevation (the config's site elevation override, Denver's by
+    default). Constructed but uninitialized: the caller decides the
+    lifecycle it tests. Copies ``config`` before setting the site override
+    so the caller's instance is not mutated. The hares imports are inside
+    the body like ``make_dwelling``'s."""
+    from hares import Dwelling, SimulationConfig, SiteLocationOverride
+
+    copied = SimulationConfig.from_toml(config.to_toml())
+    copied.site_location = SiteLocationOverride(
+        latitude_deg=copied.site_location.latitude_deg,
+        longitude_deg=copied.site_location.longitude_deg,
+        elevation_m=elevation_m,
+        utc_offset_h=copied.site_location.utc_offset_h,
+    )
+    return Dwelling.from_hpxml(
+        RESSTOCK_HOME,
+        RESSTOCK_SCHEDULE,
+        RESSTOCK_WEATHER,
+        config=copied,
+        bldg_id=bldg_id,
+    )
 
 
 class CustomEquipmentFailure(Exception):

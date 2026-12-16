@@ -13,6 +13,24 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Fixed: ResStock CSV weather now simulates at the barometric pressure of each
+  dwelling's resolved site elevation instead of the parse-time sea-level
+  placeholder. The simplified CSV carries no pressure column, so the loader
+  synthesized `101.325 kPa` and every runtime consumer read that shared vector,
+  leaving a home at `988.0 m` about `12.6%` high in barometric pressure. A
+  weather series now records whether its pressure is explicit (EPW, TMY3, PSM3,
+  synthetic) or elevation-derived, and only the elevation-derived case resolves
+  pressure from the site; explicit per-row pressure is unchanged bitwise. A
+  direct parse's caller-supplied location now remains the fallback when a
+  pre-parsed blueprint's HPXML omits those site fields. Weather and HPXML site
+  parsing reject non-finite or out-of-range coordinates before using them as
+  site metadata. Elevations outside the finite
+  `[-500.0, 9000.0] m` range now fail closed at the input and evaluator
+  boundaries. `CHECKPOINT_VERSION` remains `32`. Four
+  golden manifests re-capture and the other eight, together with the OCHRE
+  parity corpus, stay bitwise identical; the measured deltas are in
+  [docs/python.md](docs/python.md) under "Numeric changes".
+
 - Changed: the heat pump water heater sub-steps any timestep longer than
   `300 s` internally, so a coarse `900 s` or `3600 s` step no longer holds one
   thermostat dispatch across the whole step. A compressor that was off at the

@@ -157,6 +157,7 @@ fn sequential_weather(start_temp_c: f64, rows: usize, timezone_offset_h: f64) ->
             has_embedded_location: true,
             station_wmo: None,
             dst_dates: WeatherDstDates::Absent,
+            pressure_source: hares_input::PressureSource::Explicit,
         },
         design_conditions: None,
         stamps: Vec::new(),

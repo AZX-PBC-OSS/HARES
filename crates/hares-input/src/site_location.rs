@@ -7,8 +7,10 @@
 //! 1. **HPXML** — the building model carries authoritative `Site/Latitude`,
 //!    `Site/Longitude`, `Site/Elevation`, and an optional
 //!    `Site/TimeZone/UTCOffset` (standard time).
-//! 2. **Weather file** — EPW/PSM3/TMY3 headers embed their own lat/lon/tz for
-//!    the recording *station*; ResStock CSV carries none.
+//! 2. **Weather file**: EPW/PSM3/TMY3 headers embed their own lat/lon/tz for
+//!    the recording *station*; ResStock CSV has no location header, though a
+//!    direct location-aware ResStock parse can still supply non-zero
+//!    caller-provided fields as a lowest-precedence fallback.
 //! 3. **Caller override** — an explicit lat/lon/elevation/UTC-offset passed in
 //!    by the API user (e.g. a Python `from_hpxml(..., latitude=...)` kwarg).
 //!
@@ -47,7 +49,7 @@ use std::sync::OnceLock;
 use chrono::{NaiveDate, Offset, TimeZone};
 
 use crate::hpxml::Site;
-use crate::{WeatherDstDates, WeatherMeta};
+use crate::{PressureSource, WeatherDstDates, WeatherMeta};
 
 /// Process-wide [`tzf_rs::EmbeddedFinder`]. The embedded finder queries the
 /// bundled dataset in place instead of decoding polygons onto the heap, so
@@ -136,6 +138,32 @@ impl FieldSource {
     }
 }
 
+/// Minimum physical site latitude in degrees (South Pole).
+pub const LATITUDE_MIN_DEG: f64 = -90.0;
+
+/// Maximum physical site latitude in degrees (North Pole).
+pub const LATITUDE_MAX_DEG: f64 = 90.0;
+
+/// Returns `true` when `latitude_deg` is finite and within the physical
+/// latitude range `[-90.0, 90.0]` degrees.
+#[must_use]
+pub fn is_valid_latitude_deg(latitude_deg: f64) -> bool {
+    latitude_deg.is_finite() && (LATITUDE_MIN_DEG..=LATITUDE_MAX_DEG).contains(&latitude_deg)
+}
+
+/// Minimum physical site longitude in degrees.
+pub const LONGITUDE_MIN_DEG: f64 = -180.0;
+
+/// Maximum physical site longitude in degrees.
+pub const LONGITUDE_MAX_DEG: f64 = 180.0;
+
+/// Returns `true` when `longitude_deg` is finite and within the physical
+/// longitude range `[-180.0, 180.0]` degrees.
+#[must_use]
+pub fn is_valid_longitude_deg(longitude_deg: f64) -> bool {
+    longitude_deg.is_finite() && (LONGITUDE_MIN_DEG..=LONGITUDE_MAX_DEG).contains(&longitude_deg)
+}
+
 /// Minimum physical standard-time UTC offset in hours (`UTC-14`).
 pub const UTC_OFFSET_MIN_H: f64 = -14.0;
 
@@ -147,6 +175,25 @@ pub const UTC_OFFSET_MAX_H: f64 = 14.0;
 #[must_use]
 pub fn is_valid_utc_offset_h(offset_h: f64) -> bool {
     offset_h.is_finite() && (UTC_OFFSET_MIN_H..=UTC_OFFSET_MAX_H).contains(&offset_h)
+}
+
+/// Minimum physical site elevation in metres (the Dead Sea shore is about
+/// -430 m; the bound leaves margin below it).
+///
+/// The ISA troposphere model `standard_pressure_pa` stays finite and positive
+/// over this range, so every input parser and the site-location
+/// resolution can reject a declared elevation outside it fail-closed.
+pub const ELEVATION_MIN_M: f64 = -500.0;
+
+/// Maximum physical site elevation in metres (above the highest permanent
+/// settlement; the ISA troposphere model is valid to 11 000 m).
+pub const ELEVATION_MAX_M: f64 = 9000.0;
+
+/// Returns `true` when `elevation_m` is finite and within the physical
+/// elevation range `[-500.0, 9000.0]` metres.
+#[must_use]
+pub fn is_valid_elevation_m(elevation_m: f64) -> bool {
+    elevation_m.is_finite() && (ELEVATION_MIN_M..=ELEVATION_MAX_M).contains(&elevation_m)
 }
 
 /// An explicit caller-supplied site location. Every field is optional; a
@@ -172,8 +219,8 @@ impl hares_types::DescribeFields for SiteLocationOverride {
                     "latitude_deg",
                     FieldMeta {
                         bounds: Some(crate::input_schema::Bounds {
-                            min: Some(-90.0),
-                            max: Some(90.0),
+                            min: Some(LATITUDE_MIN_DEG),
+                            max: Some(LATITUDE_MAX_DEG),
                             ..Default::default()
                         }),
                         description: Some("the site's latitude, degrees"),
@@ -184,8 +231,8 @@ impl hares_types::DescribeFields for SiteLocationOverride {
                     "longitude_deg",
                     FieldMeta {
                         bounds: Some(crate::input_schema::Bounds {
-                            min: Some(-180.0),
-                            max: Some(180.0),
+                            min: Some(LONGITUDE_MIN_DEG),
+                            max: Some(LONGITUDE_MAX_DEG),
                             ..Default::default()
                         }),
                         description: Some("the site's longitude, degrees"),
@@ -196,8 +243,8 @@ impl hares_types::DescribeFields for SiteLocationOverride {
                     "elevation_m",
                     FieldMeta {
                         bounds: Some(crate::input_schema::Bounds {
-                            min: Some(-500.0),
-                            max: Some(9000.0),
+                            min: Some(ELEVATION_MIN_M),
+                            max: Some(ELEVATION_MAX_M),
                             ..Default::default()
                         }),
                         description: Some("the site's elevation above sea level, metres"),
@@ -253,19 +300,38 @@ impl SiteLocationOverride {
     /// latitude [-90, 90] degrees, longitude [-180, 180] degrees,
     /// elevation [-500, 9000] m, UTC offset [-14, 14] hours.
     pub fn validate(&self) -> Result<(), crate::config::ConfigError> {
-        for (value, (low, high), name, unit) in [
-            (self.latitude_deg, (-90.0, 90.0), "latitude", "degrees"),
-            (self.longitude_deg, (-180.0, 180.0), "longitude", "degrees"),
-            (self.elevation_m, (-500.0, 9000.0), "elevation_m", "m"),
+        for (value, is_valid, (low, high), name, unit) in [
+            (
+                self.latitude_deg,
+                is_valid_latitude_deg as fn(f64) -> bool,
+                (LATITUDE_MIN_DEG, LATITUDE_MAX_DEG),
+                "latitude",
+                "degrees",
+            ),
+            (
+                self.longitude_deg,
+                is_valid_longitude_deg as fn(f64) -> bool,
+                (LONGITUDE_MIN_DEG, LONGITUDE_MAX_DEG),
+                "longitude",
+                "degrees",
+            ),
+            (
+                self.elevation_m,
+                is_valid_elevation_m as fn(f64) -> bool,
+                (ELEVATION_MIN_M, ELEVATION_MAX_M),
+                "elevation_m",
+                "m",
+            ),
             (
                 self.utc_offset_h,
+                is_valid_utc_offset_h as fn(f64) -> bool,
                 (UTC_OFFSET_MIN_H, UTC_OFFSET_MAX_H),
                 "utc_offset_h",
                 "hours",
             ),
         ] {
             if let Some(v) = value
-                && (!v.is_finite() || !(low..=high).contains(&v))
+                && !is_valid(v)
             {
                 return Err(crate::config::ConfigError::Validation(format!(
                     "{name} must be finite and within [{low}, {high}] {unit}, got {v}"
@@ -316,6 +382,7 @@ impl SiteLocation {
             has_embedded_location: false,
             station_wmo: None,
             dst_dates: WeatherDstDates::Absent,
+            pressure_source: PressureSource::Explicit,
         };
         resolve_site_location(site, &weather, &SiteLocationOverride::default())
     }
@@ -464,10 +531,12 @@ fn resolve_coord(
 ///
 /// Whether the weather file's lat/lon/timezone are real or `0.0` placeholders
 /// is read from [`WeatherMeta::has_embedded_location`]: EPW/PSM3/TMY3 set it
-/// `true` (their headers carry location), ResStock CSV sets it `false` (parsed
-/// with `0.0` placeholders). When `false` the weather metadata is treated as
-/// absent so a genuine equator/prime-meridian/UTC site is never confused with
-/// a missing value.
+/// `true` (their headers carry location), ResStock CSV sets it `false` (its
+/// site-independent parse uses `0.0` placeholders). When `false` the zero
+/// placeholders are treated as absent so a genuine equator/prime-meridian/UTC
+/// site is never confused with
+/// a missing value. A direct ResStock parse's non-zero location fields remain
+/// lowest-precedence sources because the caller supplied them explicitly.
 #[must_use]
 pub fn resolve_site_location(
     site: &Site,
@@ -493,10 +562,14 @@ pub fn resolve_site_location_with_diagnostics(
     over: &SiteLocationOverride,
 ) -> (SiteLocation, Vec<SiteDiagnostic>) {
     let has_location = weather.has_embedded_location;
-    let weather_lat = has_location.then_some(weather.latitude);
-    let weather_lon = has_location.then_some(weather.longitude);
-    let weather_elev = has_location.then_some(weather.elevation_m);
-    let weather_tz = has_location.then_some(weather.timezone_offset_h);
+    // A direct ResStock parse can carry a caller-supplied location even though
+    // the format has no location header. Zero placeholders mean unknown, but
+    // non-zero values are real lowest-precedence sources.
+    let weather_lat = (has_location || weather.latitude != 0.0).then_some(weather.latitude);
+    let weather_lon = (has_location || weather.longitude != 0.0).then_some(weather.longitude);
+    let weather_elev = (has_location || weather.elevation_m != 0.0).then_some(weather.elevation_m);
+    let weather_tz =
+        (has_location || weather.timezone_offset_h != 0.0).then_some(weather.timezone_offset_h);
 
     let mut diagnostics = Vec::new();
     let (latitude_deg, latitude_source) = resolve_coord(
@@ -712,6 +785,7 @@ mod tests {
             has_embedded_location: true,
             station_wmo: None,
             dst_dates: WeatherDstDates::Absent,
+            pressure_source: PressureSource::Explicit,
         }
     }
 
@@ -864,6 +938,22 @@ mod tests {
             loc.utc_offset_source,
             FieldSource::TimezoneLookup | FieldSource::DerivedFromLongitude
         ));
+    }
+
+    /// The public input schema advertises the same inclusive physical
+    /// elevation bounds that the override validator enforces.
+    #[test]
+    fn site_location_schema_publishes_elevation_bounds() {
+        let fields = <SiteLocationOverride as hares_types::DescribeFields>::fields();
+        let elevation = fields
+            .iter()
+            .find(|field| field.name == "elevation_m")
+            .expect("the schema describes elevation_m");
+        let bounds = elevation.bounds.expect("elevation_m publishes bounds");
+        assert_eq!(bounds.min, Some(-500.0));
+        assert_eq!(bounds.max, Some(9000.0));
+        assert!(!bounds.min_exclusive);
+        assert!(!bounds.max_exclusive);
     }
 
     #[test]

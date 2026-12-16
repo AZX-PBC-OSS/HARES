@@ -711,7 +711,10 @@ fn parse_weather_str(
         WeatherFormat::Psm3 => crate::psm3::parse_psm3_str(content),
         WeatherFormat::Tmy3 => crate::tmy3::parse_tmy3_str(content),
         WeatherFormat::ResStockCsv => {
-            tracing::warn!(
+            // Routine: every ResStock CSV parse takes this placeholder path and
+            // the site-location resolution immediately supplies the real site,
+            // so this is debug-level context, not a warning.
+            tracing::debug!(
                 "ResStock CSV parsed with default sea-level elevation and equator location; \
                  the site-location resolution supplies the site"
             );
@@ -783,6 +786,7 @@ fn weather_meta_from_lines(
             has_embedded_location: false,
             station_wmo: None,
             dst_dates: WeatherDstDates::Absent,
+            pressure_source: crate::weather::PressureSource::ElevationDerived,
         }),
     }
     .map_err(|err| HaresError::Io(format!("weather header read failed: {err}")))
@@ -1986,6 +1990,85 @@ mod tests {
 
     fn repo_root() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    /// The routine ResStock placeholder path is a debug line, not a warning:
+    /// every ResStock parse takes it and the site-location resolution
+    /// immediately supplies the real site, so warning on it would train
+    /// operators to ignore warnings.
+    #[test]
+    fn resstock_parse_logs_the_placeholder_path_at_debug() {
+        let csv = "\
+            date_time,Dry Bulb Temperature [\u{b0}C],Relative Humidity [%],\
+            Wind Speed [m/s],Wind Direction [Deg],\
+            Global Horizontal Radiation [W/m2],\
+            Direct Normal Radiation [W/m2],\
+            Diffuse Horizontal Radiation [W/m2]\n\
+            2005-01-01 01:00:00,5.0,60.0,3.0,180.0,0.0,0.0,0.0\n\
+            2005-01-01 02:00:00,5.0,60.0,3.0,180.0,0.0,0.0,0.0";
+        let input = WeatherInput::Text {
+            content: csv.into(),
+            format: WeatherFormat::ResStockCsv,
+        };
+
+        let warnings = crate::hpxml::test_support::captured_warnings(|| {
+            ParsedWeather::parse(&input).expect("the ResStock CSV parses");
+        });
+        assert!(
+            !warnings.contains("ResStock CSV parsed with default"),
+            "the routine placeholder path must not warn: {warnings}"
+        );
+
+        let debug = crate::hpxml::test_support::captured_debug(|| {
+            ParsedWeather::parse(&input).expect("the ResStock CSV parses");
+        });
+        assert!(
+            debug.contains("ResStock CSV parsed with default"),
+            "the routine placeholder path is reported at debug: {debug}"
+        );
+    }
+
+    /// Header-only reads classify pressure exactly as their full parsers do,
+    /// whether the fleet alignment pre-pass reads a path or in-memory content.
+    #[test]
+    fn weather_header_reads_preserve_pressure_provenance() {
+        let cases = [
+            (
+                "data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw",
+                WeatherFormat::Epw,
+                crate::PressureSource::Explicit,
+            ),
+            (
+                "data/examples/703165TY.csv",
+                WeatherFormat::Tmy3,
+                crate::PressureSource::Explicit,
+            ),
+            (
+                "tests/fixtures/weather/psm3_15min_2019.csv",
+                WeatherFormat::Psm3,
+                crate::PressureSource::Explicit,
+            ),
+            (
+                "tests/fixtures/resstock/2025.1/weather/G0600770_2018.csv",
+                WeatherFormat::ResStockCsv,
+                crate::PressureSource::ElevationDerived,
+            ),
+        ];
+        for (relative, format, expected) in cases {
+            let path = repo_root().join(relative);
+            let from_path = read_weather_meta_input(&WeatherInput::Path(path.clone()))
+                .unwrap_or_else(|err| panic!("{relative} path header must parse: {err}"));
+            assert_eq!(from_path.pressure_source, expected, "{relative} path");
+
+            let content = std::fs::read_to_string(&path)
+                .unwrap_or_else(|err| panic!("{relative} must be readable: {err}"));
+            let from_text = read_weather_meta_input(&WeatherInput::Text {
+                content: content.into(),
+                format,
+            })
+            .unwrap_or_else(|err| panic!("{relative} text header must parse: {err}"));
+            assert_eq!(from_text.pressure_source, expected, "{relative} text");
+        }
     }
 
     #[test]

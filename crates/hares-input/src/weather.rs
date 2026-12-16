@@ -367,6 +367,7 @@ pub fn read_weather_meta(path: impl AsRef<Path>) -> Result<WeatherMeta, WeatherE
             has_embedded_location: false,
             station_wmo: None,
             dst_dates: WeatherDstDates::Absent,
+            pressure_source: PressureSource::ElevationDerived,
         }),
     }
 }
@@ -480,17 +481,51 @@ pub fn parse_weather_with_location(
     Ok(result)
 }
 
-/// Parse a weather file and override its embedded location metadata with
-/// caller-supplied values.
-///
-/// Use when the file's embedded latitude, longitude, elevation, or timezone
-/// are known to be incorrect and must be replaced with the HPXML/IDF site
-/// data. For the standard path (emit a warning on mismatch but keep the
-/// file's location authoritative), use [`parse_weather_with_location`].
-///
-/// Parses the file via [`parse_weather`] (auto-detecting format), then
-/// replaces `meta.latitude`, `meta.longitude`, `meta.elevation_m`, and
-/// `meta.timezone_offset_h` with the caller-provided values.
+/// The one fail-closed latitude check every weather parser and the location
+/// override share: finite and within the physical latitude range, with the
+/// error naming the field and its bounds.
+pub(crate) fn validate_latitude_deg(
+    latitude_deg: f64,
+    field_name: &str,
+) -> Result<(), WeatherError> {
+    if !crate::site_location::is_valid_latitude_deg(latitude_deg) {
+        return Err(WeatherError::Validation(format!(
+            "{field_name} must be finite and within [{}, {}] degrees, got {latitude_deg}",
+            crate::site_location::LATITUDE_MIN_DEG,
+            crate::site_location::LATITUDE_MAX_DEG,
+        )));
+    }
+    Ok(())
+}
+
+/// The one fail-closed longitude check every weather parser and the location
+/// override share: finite and within the physical longitude range, with the
+/// error naming the field and its bounds.
+pub(crate) fn validate_longitude_deg(
+    longitude_deg: f64,
+    field_name: &str,
+) -> Result<(), WeatherError> {
+    if !crate::site_location::is_valid_longitude_deg(longitude_deg) {
+        return Err(WeatherError::Validation(format!(
+            "{field_name} must be finite and within [{}, {}] degrees, got {longitude_deg}",
+            crate::site_location::LONGITUDE_MIN_DEG,
+            crate::site_location::LONGITUDE_MAX_DEG,
+        )));
+    }
+    Ok(())
+}
+
+/// The fail-closed coordinate check shared by entry points that consume
+/// caller-supplied latitude and longitude as site metadata.
+pub(crate) fn validate_coordinates(latitude: f64, longitude: f64) -> Result<(), WeatherError> {
+    validate_latitude_deg(latitude, "latitude")?;
+    validate_longitude_deg(longitude, "longitude")?;
+    Ok(())
+}
+
+/// The one fail-closed UTC-offset check every weather parser and the location
+/// override share: finite and within the physical standard-time range, with
+/// the error naming the field and its bounds.
 pub(crate) fn validate_timezone_offset_h(
     timezone_offset_h: f64,
     field_name: &str,
@@ -505,6 +540,41 @@ pub(crate) fn validate_timezone_offset_h(
     Ok(())
 }
 
+/// The one fail-closed elevation check the weather parsers and the location
+/// override share: finite and within the physical range, with the error naming
+/// the field and its bounds. A declared elevation outside the range cannot be
+/// trusted to produce a physical ISA pressure, so it is rejected at the parse
+/// boundary rather than silently clamped.
+pub(crate) fn validate_elevation_m(elevation_m: f64, field_name: &str) -> Result<(), WeatherError> {
+    if !crate::site_location::is_valid_elevation_m(elevation_m) {
+        return Err(WeatherError::Validation(format!(
+            "{field_name} must be finite and within [{}, {}] m, got {elevation_m}",
+            crate::site_location::ELEVATION_MIN_M,
+            crate::site_location::ELEVATION_MAX_M,
+        )));
+    }
+    Ok(())
+}
+
+/// Parse a weather file and override its embedded location metadata with
+/// caller-supplied values.
+///
+/// Use when the file's embedded latitude, longitude, elevation, or timezone
+/// are known to be incorrect and must be replaced with the HPXML/IDF site
+/// data. For the standard path (emit a warning on mismatch but keep the
+/// file's location authoritative), use [`parse_weather_with_location`].
+///
+/// Parses the file via [`parse_weather`] (auto-detecting format), then
+/// replaces `meta.latitude`, `meta.longitude`, `meta.elevation_m`, and
+/// `meta.timezone_offset_h` with the caller-provided values. A series whose
+/// [`PressureSource`] is [`PressureSource::ElevationDerived`] has its
+/// `pressure_kpa` refilled at the new elevation; an explicit pressure column
+/// is left bitwise untouched.
+///
+/// # Errors
+///
+/// [`WeatherError::Validation`] when a coordinate, timezone offset, or
+/// elevation is not finite or is outside its physical range.
 pub fn parse_weather_override_location(
     path: impl AsRef<Path>,
     latitude: f64,
@@ -512,12 +582,24 @@ pub fn parse_weather_override_location(
     elevation_m: f64,
     timezone_offset_h: f64,
 ) -> Result<WeatherTimeSeries, WeatherError> {
+    validate_coordinates(latitude, longitude)?;
     validate_timezone_offset_h(timezone_offset_h, "timezone_offset_h")?;
+    validate_elevation_m(elevation_m, "elevation_m")?;
     let mut weather = parse_weather(path)?;
     weather.meta.latitude = latitude;
     weather.meta.longitude = longitude;
     weather.meta.elevation_m = elevation_m;
     weather.meta.timezone_offset_h = timezone_offset_h;
+    // A series whose pressure was synthesized from elevation must be refilled
+    // at the new elevation; an explicit (measured or caller-supplied) pressure
+    // column is authoritative and stays bitwise untouched.
+    if weather.meta.pressure_source == PressureSource::ElevationDerived {
+        weather
+            .pressure_kpa
+            .fill(hares_physics::air_properties::standard_pressure_kpa(
+                elevation_m,
+            ));
+    }
     Ok(weather)
 }
 
@@ -680,6 +762,27 @@ pub enum WeatherDstDates {
     Unsupported(String),
 }
 
+/// Provenance of the barometric pressure column in a [`WeatherTimeSeries`].
+///
+/// A consumer that resolves the site itself (a dwelling, a fleet) must know
+/// whether `WeatherTimeSeries::pressure_kpa` is authoritative or a parse-time
+/// placeholder, because a shared series parsed without a site cannot carry the
+/// site's pressure. The variant is set once by the producer and preserved by
+/// [`WeatherTimeSeries::resample`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PressureSource {
+    /// Per-row pressure values in `WeatherTimeSeries::pressure_kpa` are
+    /// authoritative: measured EPW/TMY3/PSM3 records, configured synthetic
+    /// weather, or caller-supplied programmatic series.
+    Explicit,
+    /// `WeatherTimeSeries::pressure_kpa` was synthesized from the ISA standard
+    /// atmosphere at parse-time elevation (ResStock CSV without a pressure
+    /// column). Site-resolved consumers must derive constant barometric
+    /// pressure from their resolved site elevation instead of reading the
+    /// parse-time placeholder vector.
+    ElevationDerived,
+}
+
 /// Metadata extracted from an EPW header.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WeatherMeta {
@@ -717,8 +820,9 @@ pub struct WeatherMeta {
     pub data_period: DataPeriod,
     /// Whether this weather format embeds its own site location (latitude,
     /// longitude, timezone) in its header. EPW, PSM3, and TMY3 do (`true`);
-    /// ResStock CSV does not (`false`) and is parsed with `0.0` placeholders
-    /// that callers must supply from HPXML or an explicit override.
+    /// ResStock CSV does not (`false`); its site-independent parse uses `0.0`
+    /// placeholders that site resolution supplies from HPXML, an explicit
+    /// override, or a direct location-aware parse.
     ///
     /// The site-location resolver uses this to distinguish a genuine
     /// equator/prime-meridian/UTC site from an absent value: a `0.0` from a
@@ -737,6 +841,10 @@ pub struct WeatherMeta {
     /// window; a named rule the parser cannot resolve stays `Unsupported`
     /// so the fallback fails closed instead of substituting a wrong window.
     pub dst_dates: WeatherDstDates,
+    /// Whether `pressure_kpa` is authoritative or a parse-time placeholder.
+    /// Required and non-defaulted: every producer must state its provenance,
+    /// and `has_embedded_location` is orthogonal and never substitutes for it.
+    pub pressure_source: PressureSource,
 }
 
 /// Addressable weather columns.
@@ -1661,8 +1769,8 @@ fn sum_downsample(values: &[f64], ratio: usize) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::{
-        DataPeriod, FirstHour, RecordLabel, WeatherDstDates, WeatherError, WeatherField,
-        WeatherMeta, WeatherTimeSeries, WeatherYear, solar_interpolation_weight,
+        DataPeriod, FirstHour, PressureSource, RecordLabel, WeatherDstDates, WeatherError,
+        WeatherField, WeatherMeta, WeatherTimeSeries, WeatherYear, solar_interpolation_weight,
     };
     use chrono::NaiveDate;
 
@@ -1689,6 +1797,7 @@ mod tests {
             has_embedded_location: true,
             station_wmo: None,
             dst_dates: WeatherDstDates::Absent,
+            pressure_source: PressureSource::Explicit,
         }
     }
 
@@ -2286,13 +2395,234 @@ Year,Month,Day,Hour,Minute,DHI,DNI,GHI,Temperature,Pressure,Dew Point,Relative H
         }
     }
 
+    /// The real ResStock AMY CSV fixture's path.
+    fn resstock_fixture_path() -> std::path::PathBuf {
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/resstock/2025.1/weather/G0600770_2018.csv")
+    }
+
     /// Parse the real ResStock AMY CSV fixture as the production zero-location
     /// path does, giving an hourly series with an estimated opaque sky cover.
     fn resstock_fixture_series() -> WeatherTimeSeries {
-        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/resstock/2025.1/weather/G0600770_2018.csv");
-        crate::resstock_csv::parse_resstock_csv(&path, 0.0, 0.0, 0.0, 0.0)
+        crate::resstock_csv::parse_resstock_csv(resstock_fixture_path(), 0.0, 0.0, 0.0, 0.0)
             .expect("the ResStock fixture parses")
+    }
+
+    /// The standalone generic parser still warns when it must use placeholder
+    /// location metadata; only the routine site-resolved input path is quiet.
+    #[test]
+    fn standalone_resstock_parse_warns_about_placeholder_location() {
+        let warnings = crate::hpxml::test_support::captured_warnings(|| {
+            super::parse_weather(resstock_fixture_path()).expect("the ResStock fixture parses");
+        });
+        assert!(
+            warnings.contains("ResStock CSV parsed with default sea-level elevation")
+                && warnings.contains("use parse_weather_with_location"),
+            "the standalone parser explains its placeholder location at warn: {warnings}"
+        );
+    }
+
+    /// A ResStock CSV parsed through the site-aware entry point carries the
+    /// single-source ISA pressure at the requested elevation in every row and
+    /// is tagged `ElevationDerived`, so a site-resolved consumer knows the
+    /// column is a placeholder it may supersede.
+    #[test]
+    fn resstock_parse_with_location_fills_elevation_pressure() {
+        let elevation_m = 1609.344;
+        let series = super::parse_weather_with_location(
+            resstock_fixture_path(),
+            elevation_m,
+            39.7,
+            -105.0,
+            -7.0,
+        )
+        .expect("the ResStock fixture parses with a site location");
+        assert_eq!(series.meta.elevation_m, elevation_m);
+        assert_eq!(
+            series.meta.pressure_source,
+            PressureSource::ElevationDerived
+        );
+        let expected = hares_physics::air_properties::standard_pressure_kpa(elevation_m);
+        assert!(
+            series.pressure_kpa.iter().all(|&p| p == expected),
+            "every row carries standard_pressure_kpa({elevation_m})"
+        );
+    }
+
+    /// Headerless ResStock weather consumes the caller's coordinates during
+    /// site resolution, so both location-parser boundaries reject values that
+    /// cannot describe a physical site instead of admitting them to solar
+    /// geometry. The override entry point applies the same rule to every
+    /// format because it replaces the file's coordinates.
+    #[test]
+    fn location_parsers_reject_invalid_coordinates() {
+        for (latitude, longitude, field) in [
+            (f64::NAN, -105.0, "latitude"),
+            (f64::INFINITY, -105.0, "latitude"),
+            (-90.1, -105.0, "latitude"),
+            (90.1, -105.0, "latitude"),
+            (39.7, f64::NAN, "longitude"),
+            (39.7, f64::NEG_INFINITY, "longitude"),
+            (39.7, -180.1, "longitude"),
+            (39.7, 180.1, "longitude"),
+        ] {
+            let direct = super::parse_weather_with_location(
+                resstock_fixture_path(),
+                1609.344,
+                latitude,
+                longitude,
+                -7.0,
+            );
+            let overridden = super::parse_weather_override_location(
+                resstock_fixture_path(),
+                latitude,
+                longitude,
+                1609.344,
+                -7.0,
+            );
+            for result in [direct, overridden] {
+                let err = match result {
+                    Ok(_) => panic!("an invalid coordinate must fail the parse"),
+                    Err(err) => err,
+                };
+                assert!(
+                    matches!(err, WeatherError::Validation(_)),
+                    "expected a validation error, got {err:?}"
+                );
+                assert!(
+                    err.to_string().contains(field),
+                    "the error names {field}: {err}"
+                );
+            }
+        }
+    }
+
+    /// Same-step, interpolated, and downsampled grids all preserve either
+    /// pressure provenance, so no resample branch loses the producer's tag.
+    #[test]
+    fn resample_preserves_pressure_source() {
+        let assert_preserved = |series: &WeatherTimeSeries, expected: PressureSource| {
+            for target_step_secs in [3600, 900, 7200] {
+                let out = series
+                    .resample(
+                        target_step_secs,
+                        FirstHour::default(),
+                        start_midnight(1),
+                        WeatherYear::Typical,
+                    )
+                    .expect("resampling succeeds at every supported layout");
+                assert_eq!(
+                    out.meta.pressure_source, expected,
+                    "target step {target_step_secs}"
+                );
+            }
+        };
+
+        let elevation_derived = super::parse_weather_with_location(
+            resstock_fixture_path(),
+            1609.344,
+            39.7,
+            -105.0,
+            -7.0,
+        )
+        .expect("the ResStock fixture parses with a site location");
+        assert_preserved(&elevation_derived, PressureSource::ElevationDerived);
+        assert_preserved(&hourly_series(&[0.0; 24]), PressureSource::Explicit);
+    }
+
+    /// Overriding a ResStock series' location refills the elevation-derived
+    /// pressure column at the new elevation.
+    #[test]
+    fn parse_weather_override_location_refills_elevation_derived_pressure() {
+        let elevation_m = 1609.344;
+        let series = super::parse_weather_override_location(
+            resstock_fixture_path(),
+            39.7,
+            -105.0,
+            elevation_m,
+            -7.0,
+        )
+        .expect("the ResStock fixture parses with an overridden location");
+        assert_eq!(series.meta.elevation_m, elevation_m);
+        assert_eq!(
+            series.meta.pressure_source,
+            PressureSource::ElevationDerived
+        );
+        let expected = hares_physics::air_properties::standard_pressure_kpa(elevation_m);
+        assert!(
+            series.pressure_kpa.iter().all(|&p| p == expected),
+            "every row carries standard_pressure_kpa({elevation_m})"
+        );
+    }
+
+    /// The location override rejects a non-finite or out-of-range elevation
+    /// fail-closed, before the file is parsed.
+    #[test]
+    fn parse_weather_override_location_rejects_invalid_elevation() {
+        for elevation_m in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -500.1, 9000.1] {
+            let err = super::parse_weather_override_location(
+                resstock_fixture_path(),
+                39.7,
+                -105.0,
+                elevation_m,
+                -7.0,
+            )
+            .expect_err("an out-of-range elevation is an error");
+            assert!(
+                matches!(err, WeatherError::Validation(_)),
+                "expected a validation error, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains("elevation_m"),
+                "the error names the field: {err}"
+            );
+        }
+    }
+
+    /// Both physical elevation boundaries remain valid override inputs and
+    /// refill an elevation-derived series at the requested boundary.
+    #[test]
+    fn parse_weather_override_location_accepts_elevation_boundaries() {
+        for elevation_m in [-500.0, -86.0, 9000.0] {
+            let series = super::parse_weather_override_location(
+                resstock_fixture_path(),
+                39.7,
+                -105.0,
+                elevation_m,
+                -7.0,
+            )
+            .expect("a boundary elevation is inside the physical range");
+            let expected = hares_physics::air_properties::standard_pressure_kpa(elevation_m);
+            assert_eq!(series.meta.elevation_m, elevation_m);
+            assert!(
+                series.pressure_kpa.iter().all(|&p| p == expected),
+                "every row carries standard_pressure_kpa({elevation_m})"
+            );
+        }
+    }
+
+    /// TMY3 and PSM3 pressure columns are measured, so their series are
+    /// `Explicit` and a location override leaves the pressure vector bitwise
+    /// untouched (only an elevation-derived series is refilled).
+    #[test]
+    fn parse_weather_override_location_leaves_explicit_pressure_untouched() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for relative in [
+            "data/examples/703165TY.csv",
+            "tests/fixtures/weather/psm3_15min_2019.csv",
+        ] {
+            let path = root.join(relative);
+            let direct = super::parse_weather(&path)
+                .unwrap_or_else(|err| panic!("{relative} must parse: {err}"));
+            assert_eq!(direct.meta.pressure_source, PressureSource::Explicit);
+            let overridden =
+                super::parse_weather_override_location(&path, 33.45, -112.07, 331.0, -7.0)
+                    .unwrap_or_else(|err| panic!("{relative} must parse with an override: {err}"));
+            assert_eq!(
+                overridden.pressure_kpa, direct.pressure_kpa,
+                "{relative}: an explicit pressure column is never refilled"
+            );
+        }
     }
 
     /// A ResStock-parsed series carries its estimated opaque sky cover into

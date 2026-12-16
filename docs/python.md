@@ -1181,6 +1181,85 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-16: ResStock CSV weather now evaluates at the barometric pressure of
+  each dwelling's resolved site elevation instead of the parse-time sea-level
+  placeholder. The simplified 8-column CSV carries no pressure column, so the
+  loader synthesized `101.325 kPa` at `0.0 m` and every runtime consumer read
+  that shared vector; a home at `988.0092 m` therefore simulated about `12.6%`
+  high in barometric pressure. A weather series now records whether its
+  pressure is explicit or elevation-derived, `StepWeatherEvaluator`
+  precomputes one ISA scalar from the resolved site elevation and routes the
+  step, forcing-table, and initialization read sites through it, and
+  elevations outside the finite `[-500.0, 9000.0] m` range fail closed at the
+  input and evaluator boundaries. EPW, TMY3, PSM3, and synthetic weather keep
+  their explicit per-row pressure bitwise. See `docs/PHYSICS_DECISIONS.md`,
+  "Site-resolved barometric pressure follows the resolved elevation, not the
+  parse-time placeholder".
+
+  Four manifests re-capture against `7cb41601a`: `consumer_shape_900s`,
+  `fleet_mixed_offset`, `fleet_same_offset_300s`, and `resstock_2025_fleet`.
+  The other eight stay bitwise identical: `der_pv_battery_900s`,
+  `der_pv_battery_ev_900s`, `economizer_shoulder_season`,
+  `full_year_900s_dst`, `full_year_hourly`, `leap_year_february_900s`,
+  `month_boundary_billing_3600s`, and `weather_wrap_900s`; all eight read EPW
+  weather, which carries its own pressure column. The 13 complete OCHRE parity
+  fixtures (also EPW-only) are bitwise identical between the parent commit and
+  the re-baselined tree, and `CHECKPOINT_VERSION` (`32`) is unchanged.
+
+  `consumer_shape_900s` (`bldg0176227`, `26.2 ft = 7.98576 m`,
+  `101.229103 kPa`, `-0.095%`) moves 13 frame columns: `Total Electric Power
+  (kW)`, `Total Gas Power (therms/hour)`, `Total Reactive Power (kVAR)`,
+  `Temperature - Indoor (C)`, `Gas Furnace Electric Power (kW)`, `Gas Furnace
+  Gas Power (therms/hour)`, `Air Conditioner Electric Power (kW)`, `Gas Water
+  Heater Gas Power (therms/hour)`, `HVAC Heating End Use Electric Power (kW)`,
+  `HVAC Cooling End Use Electric Power (kW)`, `Temperature - Zone_2 (C)`,
+  `Temperature - Zone_3 (C)`, and `Unmet HVAC Load (C)`. Its metrics: heating
+  falls from `1470.77` to `1469.38` kWh while cooling rises from `4469.10` to
+  `4469.31` kWh; the cooling COP falls `2.523250` to `2.522850` and the
+  heating runtime fraction `0.123516` to `0.123430`; unmet load hours rise
+  `75.75` to `76.25` and comfort hours fall `8684.25` to `8683.75`; gross
+  consumption rises `12543.29` to `12543.61` kWh and net energy `2050.43` to
+  `2050.75` kWh; the cooling peak rises `2.4318` to `2.4333` kW and peak
+  import `4.700909` to `4.701032` kW; duct losses deepen `-392.23` to `-392.53`
+  kWh.
+
+  `fleet_mixed_offset` (three homes) moves 12 aggregate columns (`Total
+  Electric Power (kW)`, `Total Gas Power (therms/hour)`, `Total Reactive Power
+  (kVAR)`, `Temperature - Indoor (C)`, `Gas Boiler Electric Power (kW)`, `Gas
+  Boiler Gas Power (therms/hour)`, `Gas Water Heater Gas Power
+  (therms/hour)`, `HVAC Heating End Use Electric Power (kW)`, `Water Heating
+  End Use Electric Power (kW)`, `Unmet HVAC Load (C)`, `ASHP Heater Electric
+  Power (kW)`, `Electric Resistance Water Heater Electric Power (kW)`) and the
+  homes' `total_energy_kwh` and `peak_power_kw`. The homes resolve to
+  `100.941122 kPa` (`32.004 m`), `90.005363 kPa` (`988.0092 m`), and
+  `101.229103 kPa` (`7.98576 m`). Heating falls in every home (`882.27` to
+  `881.20`, `70.75` to `69.64`, and `50.24` to `50.19` kWh); the `988.0092 m`
+  home's infiltration moves most (`-22.06` to `-19.61` kWh) with its
+  ventilation (`-3.82` to `-3.55` kWh), and its water heating falls by
+  `1.61e-5` kWh (`27.220211` to `27.220195` kWh).
+
+  `fleet_same_offset_300s` (three homes, each with a room AC, all resolving to
+  `100.941122 kPa` at `32.004 m`) moves 11 aggregate columns (`Total Electric
+  Power (kW)`, `Total Gas Power (therms/hour)`, `Total Reactive Power (kVAR)`,
+  `Temperature - Indoor (C)`, `Gas Boiler Electric Power (kW)`, `Gas Boiler
+  Gas Power (therms/hour)`, `Room AC Electric Power (kW)`, `Gas Water Heater
+  Gas Power (therms/hour)`, `HVAC Heating End Use Electric Power (kW)`, `HVAC
+  Cooling End Use Electric Power (kW)`, `Unmet HVAC Load (C)`) and the homes'
+  `total_energy_kwh` and `peak_power_kw`. Heating falls in every home
+  (`33.77` to `33.72`, `28.61` to `28.57`, and `23.58` to `23.54` kWh) while
+  the homes' cooling COP falls (`2.011126` to `2.007707`, `2.108023` to
+  `2.104674`, and `1.974162` to `1.970784`).
+
+  `resstock_2025_fleet` (the assembled 2025 fleet, three homes at
+  `101.217029 kPa`, `29.5 ft = 8.9916 m`) moves 8 aggregate columns (`Total
+  Electric Power (kW)`, `Total Reactive Power (kVAR)`, `Temperature - Indoor
+  (C)`, `Room AC Electric Power (kW)`, `Heat Pump Water Heater Electric Power
+  (kW)`, `HVAC Cooling End Use Electric Power (kW)`, `Water Heating End Use
+  Electric Power (kW)`, and `Unmet HVAC Load (C)`); the largest cell moves are
+  the heat pump water heater (`7.067` kW) and total electric power (`7.089`
+  kW). Its `covered_weight`, `homes`, and `fleet_report` products stay bitwise
+  identical.
+
 - 2026-12-16: `HeatPumpWH` now sub-steps any timestep longer than `300 s`
   internally. At `dt > 300 s` the step partitions `dt` into exact
   integer-nanosecond substeps of at most `300 s` (`900 s` becomes `3 x 300 s`,
