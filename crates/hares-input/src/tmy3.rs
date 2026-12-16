@@ -36,7 +36,9 @@ use hares_types::parse_trimmed_f64;
 use crate::epw::{
     SkyTempModel, compute_sky_temp_c, doe2_ground_temp_monthly, interpolate_ground_temp_c,
 };
-use crate::weather::{RecordLabel, WeatherDstDates, WeatherError, WeatherMeta, WeatherTimeSeries};
+use crate::weather::{
+    PressureSource, RecordLabel, WeatherDstDates, WeatherError, WeatherMeta, WeatherTimeSeries,
+};
 
 const EXPECTED_RECORDS_STANDARD: usize = 8760;
 const EXPECTED_RECORDS_LEAP: usize = 8784;
@@ -273,6 +275,7 @@ fn parse_station_header(line: &str) -> Result<WeatherMeta, WeatherError> {
             .filter(|id| !id.is_empty())
             .map(str::to_string),
         dst_dates: WeatherDstDates::Absent,
+        pressure_source: PressureSource::Explicit,
     })
 }
 

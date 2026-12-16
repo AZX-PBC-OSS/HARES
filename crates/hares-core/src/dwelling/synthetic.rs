@@ -5,8 +5,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use hares_input::{
-    Building, ColumnAggregation, ScheduleColumn, ScheduleTimeSeries, ScheduleTimestampOrigin,
-    SimulationConfig, WeatherDstDates, WeatherMeta, WeatherTimeSeries,
+    Building, ColumnAggregation, PressureSource, ScheduleColumn, ScheduleTimeSeries,
+    ScheduleTimestampOrigin, SimulationConfig, WeatherDstDates, WeatherMeta, WeatherTimeSeries,
 };
 use hares_physics::check_specific_heat_plausible;
 use hares_physics::solar::{EOT_C0, EOT_C1, EOT_C2, EOT_C3, EOT_C4};
@@ -2024,6 +2024,7 @@ pub(crate) fn build_synthetic_weather(
         has_embedded_location: true,
         station_wmo: None,
         dst_dates: WeatherDstDates::Absent,
+        pressure_source: PressureSource::Explicit,
     };
 
     let outdoor_temp_c = config.weather.outdoor_temp_c;
@@ -2655,6 +2656,25 @@ diurnal_amplitude_c = 10.0
         assert!(
             (13..=17).contains(&peak_hour),
             "day 180 (June 29) peak dry-bulb hour ({peak_hour}) should be in 13-17"
+        );
+    }
+
+    /// Programmatic synthetic weather carries caller-configured pressure, so
+    /// its provenance is explicit rather than elevation-derived.
+    #[test]
+    fn synthetic_weather_marks_configured_pressure_explicit() {
+        let mut config = diurnal_config();
+        config.weather.pressure_kpa = 83.4;
+        let weather = build_synthetic_weather(&config, Path::new(".")).expect("weather");
+        assert_eq!(
+            weather.meta.pressure_source,
+            hares_input::PressureSource::Explicit
+        );
+        assert!(
+            weather
+                .pressure_kpa
+                .iter()
+                .all(|&pressure| pressure == 83.4)
         );
     }
 

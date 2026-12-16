@@ -18,6 +18,16 @@ pub fn standard_pressure_pa(elevation_m: f64) -> f64 {
         )
 }
 
+/// ISA standard pressure at altitude (kPa).
+///
+/// Delegates to [`standard_pressure_pa`]: ISO 2533:1975 section 2.7 Eq. 12 /
+/// U.S. Standard Atmosphere 1976 Part 1 section 1.2.5 tropospheric constants
+/// evaluated in geometric elevation (ASHRAE HOF 2021 Ch. 1 Eq. 3 form).
+#[must_use]
+pub fn standard_pressure_kpa(elevation_m: f64) -> f64 {
+    standard_pressure_pa(elevation_m) / 1000.0
+}
+
 /// Dry-air-basis density of moist air [kg_da/m³].
 ///
 /// Inverts ASHRAE HOF 2021 Ch.1 Eq.28 moist-air specific volume
@@ -90,6 +100,22 @@ mod tests {
         approx_eq(standard_pressure_pa(0.0), 101_325.0, 1.0);
         approx_eq(standard_pressure_pa(1000.0), 89_874.6, 400.0);
         approx_eq(standard_pressure_pa(1609.0), 83_431.1, 10.0);
+    }
+
+    /// The kilopascal helper is the pascal helper divided by 1000, bit for
+    /// bit, so a caller reading either form sees the same pressure. The
+    /// elevations span the physical site range and the site fixtures in use.
+    #[test]
+    fn standard_pressure_kpa_is_pa_over_1000_bitwise() {
+        for elevation_m in [
+            -500.0, -430.0, -86.0, 0.0, 988.0092, 1609.344, 3100.0, 9000.0,
+        ] {
+            assert_eq!(
+                standard_pressure_kpa(elevation_m).to_bits(),
+                (standard_pressure_pa(elevation_m) / 1000.0).to_bits(),
+                "standard_pressure_kpa({elevation_m}) must be the pascal form / 1000.0"
+            );
+        }
     }
 
     #[test]

@@ -47,7 +47,7 @@ use std::sync::OnceLock;
 use chrono::{NaiveDate, Offset, TimeZone};
 
 use crate::hpxml::Site;
-use crate::{WeatherDstDates, WeatherMeta};
+use crate::{PressureSource, WeatherDstDates, WeatherMeta};
 
 /// Process-wide [`tzf_rs::EmbeddedFinder`]. The embedded finder queries the
 /// bundled dataset in place instead of decoding polygons onto the heap, so
@@ -149,6 +149,25 @@ pub fn is_valid_utc_offset_h(offset_h: f64) -> bool {
     offset_h.is_finite() && (UTC_OFFSET_MIN_H..=UTC_OFFSET_MAX_H).contains(&offset_h)
 }
 
+/// Minimum physical site elevation in metres (the Dead Sea shore is about
+/// -430 m; the bound leaves margin below it).
+///
+/// The ISA troposphere model `standard_pressure_pa` stays finite and positive
+/// over this range, so every input parser and the site-location
+/// resolution can reject a declared elevation outside it fail-closed.
+pub const ELEVATION_MIN_M: f64 = -500.0;
+
+/// Maximum physical site elevation in metres (above the highest permanent
+/// settlement; the ISA troposphere model is valid to 11 000 m).
+pub const ELEVATION_MAX_M: f64 = 9000.0;
+
+/// Returns `true` when `elevation_m` is finite and within the physical
+/// elevation range `[-500.0, 9000.0]` metres.
+#[must_use]
+pub fn is_valid_elevation_m(elevation_m: f64) -> bool {
+    elevation_m.is_finite() && (ELEVATION_MIN_M..=ELEVATION_MAX_M).contains(&elevation_m)
+}
+
 /// An explicit caller-supplied site location. Every field is optional; a
 /// `Some` value overrides both HPXML and the weather file for that field.
 #[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -196,8 +215,8 @@ impl hares_types::DescribeFields for SiteLocationOverride {
                     "elevation_m",
                     FieldMeta {
                         bounds: Some(crate::input_schema::Bounds {
-                            min: Some(-500.0),
-                            max: Some(9000.0),
+                            min: Some(ELEVATION_MIN_M),
+                            max: Some(ELEVATION_MAX_M),
                             ..Default::default()
                         }),
                         description: Some("the site's elevation above sea level, metres"),
@@ -256,7 +275,12 @@ impl SiteLocationOverride {
         for (value, (low, high), name, unit) in [
             (self.latitude_deg, (-90.0, 90.0), "latitude", "degrees"),
             (self.longitude_deg, (-180.0, 180.0), "longitude", "degrees"),
-            (self.elevation_m, (-500.0, 9000.0), "elevation_m", "m"),
+            (
+                self.elevation_m,
+                (ELEVATION_MIN_M, ELEVATION_MAX_M),
+                "elevation_m",
+                "m",
+            ),
             (
                 self.utc_offset_h,
                 (UTC_OFFSET_MIN_H, UTC_OFFSET_MAX_H),
@@ -316,6 +340,7 @@ impl SiteLocation {
             has_embedded_location: false,
             station_wmo: None,
             dst_dates: WeatherDstDates::Absent,
+            pressure_source: PressureSource::Explicit,
         };
         resolve_site_location(site, &weather, &SiteLocationOverride::default())
     }
@@ -712,6 +737,7 @@ mod tests {
             has_embedded_location: true,
             station_wmo: None,
             dst_dates: WeatherDstDates::Absent,
+            pressure_source: PressureSource::Explicit,
         }
     }
 
@@ -864,6 +890,22 @@ mod tests {
             loc.utc_offset_source,
             FieldSource::TimezoneLookup | FieldSource::DerivedFromLongitude
         ));
+    }
+
+    /// The public input schema advertises the same inclusive physical
+    /// elevation bounds that the override validator enforces.
+    #[test]
+    fn site_location_schema_publishes_elevation_bounds() {
+        let fields = <SiteLocationOverride as hares_types::DescribeFields>::fields();
+        let elevation = fields
+            .iter()
+            .find(|field| field.name == "elevation_m")
+            .expect("the schema describes elevation_m");
+        let bounds = elevation.bounds.expect("elevation_m publishes bounds");
+        assert_eq!(bounds.min, Some(-500.0));
+        assert_eq!(bounds.max, Some(9000.0));
+        assert!(!bounds.min_exclusive);
+        assert!(!bounds.max_exclusive);
     }
 
     #[test]

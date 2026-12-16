@@ -21,8 +21,8 @@ use hares_types::parse_trimmed_f64;
 use tracing::{debug, warn};
 
 use crate::weather::{
-    DataPeriod, RecordLabel, RecordStamp, WeatherDstDates, WeatherError, WeatherMeta,
-    WeatherTimeSeries,
+    DataPeriod, PressureSource, RecordLabel, RecordStamp, WeatherDstDates, WeatherError,
+    WeatherMeta, WeatherTimeSeries,
 };
 
 const EXPECTED_RECORDS_STANDARD: usize = 8760;
@@ -570,6 +570,7 @@ fn parse_location_header(line: &str) -> Result<WeatherMeta, WeatherError> {
         has_embedded_location: true,
         station_wmo,
         dst_dates: WeatherDstDates::Absent,
+        pressure_source: PressureSource::Explicit,
     })
 }
 
@@ -2860,6 +2861,19 @@ mod tests {
             "timezone_offset_h: expected {}, got {}",
             override_tz,
             weather.meta.timezone_offset_h
+        );
+
+        // EPW pressure is measured, so the series is `Explicit` and the
+        // override leaves the pressure column bitwise untouched: only an
+        // elevation-derived series is refilled.
+        let direct = parse_epw(&path).expect("EPW parses directly");
+        assert_eq!(
+            weather.meta.pressure_source,
+            crate::weather::PressureSource::Explicit
+        );
+        assert_eq!(
+            weather.pressure_kpa, direct.pressure_kpa,
+            "an explicit pressure column is never refilled by a location override"
         );
     }
 

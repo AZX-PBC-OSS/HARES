@@ -913,9 +913,30 @@ fn extract_site(root: &XmlNode) -> Result<Site, HpxmlError> {
     )?;
     let elevation_fallback2 =
         parse_value_with_units(root.first_descendant(&ALTITUDE), ValueKind::Length)?;
+    let elevation_path = if elevation_primary.is_some() || elevation_fallback1.is_some() {
+        "Building/Site/Elevation"
+    } else {
+        "Building/Site/Altitude"
+    };
     let elevation_m = elevation_primary
         .or(elevation_fallback1)
         .or(elevation_fallback2);
+    if let Some(elev) = elevation_m
+        && !crate::site_location::is_valid_elevation_m(elev)
+    {
+        return Err(HpxmlError::InvalidField {
+            path: elevation_path,
+            system_kind: "Site",
+            system_id: "site".to_string(),
+            value_received: elev.to_string(),
+            reason: format!(
+                "must be finite and within [{}, {}] m",
+                crate::site_location::ELEVATION_MIN_M,
+                crate::site_location::ELEVATION_MAX_M
+            )
+            .into(),
+        });
+    }
     let site_type = match site_node.child(&SITE_TYPE) {
         Some(node) => Some(parse_site_type(&node.text)?),
         None => None,
@@ -6567,6 +6588,80 @@ mod tests {
         assert_eq!(building.site.utc_offset_h, None);
         assert_eq!(building.site.latitude_deg, None);
         assert_eq!(building.site.longitude_deg, None);
+    }
+
+    /// A document whose `BuildingSummary/Site` carries the given elevation
+    /// element body (with no other Site children).
+    fn elevation_document(elevation: &str) -> String {
+        format!(
+            "<HPXML schemaVersion=\"4.0\"><Building><BuildingDetails>\
+             <BuildingSummary><Site>{elevation}</Site></BuildingSummary>\
+             </BuildingDetails></Building></HPXML>"
+        )
+    }
+
+    /// A declared `<Elevation>` is validated after unit conversion: the
+    /// physical boundaries are accepted, and an out-of-range elevation fails
+    /// closed naming the element rather than being silently clamped. The feet
+    /// case proves the check runs on the converted metres; a non-finite text
+    /// value is already rejected by the numeric guard before conversion.
+    #[test]
+    fn extract_site_validates_declared_elevation() {
+        for elevation in [
+            "<Elevation units=\"m\">-500.0</Elevation>",
+            "<Elevation units=\"m\">-86.0</Elevation>",
+            "<Elevation units=\"m\">9000.0</Elevation>",
+            "<Elevation units=\"ft\">5280</Elevation>",
+        ] {
+            let site = read_site_str(&elevation_document(elevation))
+                .unwrap_or_else(|err| panic!("{elevation} must parse: {err}"));
+            assert!(site.elevation_m.is_some());
+        }
+
+        for elevation in [
+            "<Elevation units=\"m\">9000.1</Elevation>",
+            "<Elevation units=\"m\">-500.1</Elevation>",
+            "<Elevation units=\"ft\">30000</Elevation>",
+        ] {
+            let err = read_site_str(&elevation_document(elevation))
+                .expect_err("an out-of-range elevation must fail the parse");
+            assert!(
+                err.to_string().contains("Building/Site/Elevation"),
+                "the error names the element: {err}"
+            );
+            assert_error_variant(err, "InvalidField", elevation);
+        }
+
+        // Every non-finite text value fails closed at the numeric guard.
+        for value in ["NaN", "inf", "-inf"] {
+            let elevation = format!("<Elevation units=\"m\">{value}</Elevation>");
+            let err = read_site_str(&elevation_document(&elevation))
+                .expect_err("a non-finite elevation must fail the parse");
+            assert!(
+                err.to_string().contains("Elevation"),
+                "the error names the element for {value}: {err}"
+            );
+        }
+    }
+
+    /// The legacy `<Altitude>` fallback follows the same physical bounds, and
+    /// its validation error names the element the document actually declared.
+    #[test]
+    fn extract_site_validates_altitude_fallback_and_names_it() {
+        let site = read_site_str(&elevation_document(
+            "<Altitude units=\"m\">-86.0</Altitude>",
+        ))
+        .expect("an in-range legacy altitude parses");
+        assert_eq!(site.elevation_m, Some(-86.0));
+
+        let err = read_site_str(&elevation_document(
+            "<Altitude units=\"m\">9000.1</Altitude>",
+        ))
+        .expect_err("an out-of-range legacy altitude must fail the parse");
+        match err {
+            HpxmlError::InvalidField { path, .. } => assert_eq!(path, "Building/Site/Altitude"),
+            other => panic!("expected InvalidField, got {other:?}"),
+        }
     }
 
     /// The site's shielding is read from HPXML's `ShieldingofHome` (lower-case

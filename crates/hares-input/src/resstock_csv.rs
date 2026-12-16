@@ -16,7 +16,7 @@
 //! | GHI [W/m²]          | **Measured** -- CSV column                               |
 //! | DNI [W/m²]          | **Measured** -- CSV column                               |
 //! | DHI [W/m²]          | **Measured** -- CSV column                               |
-//! | Pressure (kPa)      | **Estimated** -- ISA standard atmosphere from elevation (ISO 2533:1975 §5) |
+//! | Pressure (kPa)      | **Estimated** -- ISA standard atmosphere from elevation (ISO 2533:1975 section 2.7 Eq. 12) |
 //! | Dew point [°C]      | **Estimated** -- Magnus formula from dry bulb + RH       |
 //! | Horizontal IR [W/m²]| **Measured or placeholder** -- optional `Horizontal Infrared Radiation Intensity` column, else 0.0 (routes `compute_sky_temp_c` to the sky-cover model) |
 //! | Sky temperature [°C]| **Computed** -- measured infrared at or above 50 W/m², else Clark-Allen with the Walton correction from the resolved opaque sky cover |
@@ -26,7 +26,8 @@
 //!
 //! ResStock CSV pressure is a constant ISA estimate derived from site elevation.
 //! The 8-column format contains no measured pressure data; per-row pressure
-//! variation is not achievable. See ISO 2533:1975 §5 for the ISA model.
+//! variation is not achievable. See ISO 2533:1975 section 2.7 Eq. 12 for the ISA
+//! model.
 //!
 //! # Opaque sky cover
 //!
@@ -46,29 +47,15 @@ use std::path::Path;
 
 use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
 
-use hares_physics::constants::{ISA_LAPSE_COEFFICIENT, ISA_PRESSURE_EXPONENT};
+use hares_physics::air_properties::standard_pressure_kpa;
 
 use crate::epw::{
     MAX_HORIZONTAL_INFRARED_W_M2, SkyTempModel, compute_sky_temp_c,
     doe2_ground_temp_from_monthly_avg, interpolate_ground_temp_c, monthly_average_dry_bulb,
 };
-use crate::weather::{RecordLabel, WeatherDstDates, WeatherError, WeatherMeta, WeatherTimeSeries};
-
-/// ISA standard atmosphere: pressure [kPa] at a given elevation [m].
-///
-/// Formula: `P = 101.325 * (1 - L * h)^E`
-/// where L = [`ISA_LAPSE_COEFFICIENT`] and E = [`ISA_PRESSURE_EXPONENT`]
-/// from `hares-physics`.
-///
-/// Valid for elevations 0–11 000 m (troposphere). Returns NaN-safe minimum
-/// of 1.0 kPa for elevations beyond the formula's validity range.
-fn isa_pressure_kpa(elevation_m: f64) -> f64 {
-    let base = 1.0 - ISA_LAPSE_COEFFICIENT * elevation_m;
-    if base <= 0.0 {
-        return 1.0; // Above ~44 km -- return a safe floor
-    }
-    101.325 * libm::pow(base, ISA_PRESSURE_EXPONENT)
-}
+use crate::weather::{
+    PressureSource, RecordLabel, WeatherDstDates, WeatherError, WeatherMeta, WeatherTimeSeries,
+};
 
 /// Magnus formula dew point [°C] from dry-bulb [°C] and relative humidity [%].
 ///
@@ -237,6 +224,7 @@ pub fn parse_resstock_csv_str(
 ) -> Result<WeatherTimeSeries, WeatherError> {
     crate::parse_counts::bump_weather();
     crate::weather::validate_timezone_offset_h(timezone_offset_h, "timezone_offset_h")?;
+    crate::weather::validate_elevation_m(elevation_m, "elevation_m")?;
     let mut lines = contents.lines();
 
     // Parse header row to find column indices.
@@ -249,7 +237,7 @@ pub fn parse_resstock_csv_str(
     let col_indices = resolve_columns(&columns)?;
 
     // Constant pressure from elevation.
-    let pressure_kpa = isa_pressure_kpa(elevation_m);
+    let pressure_kpa = standard_pressure_kpa(elevation_m);
 
     // The maximum column index the parser reads, checked once.
     let max_idx = [
@@ -539,6 +527,7 @@ pub fn parse_resstock_csv_str(
         has_embedded_location: false,
         station_wmo: None,
         dst_dates: WeatherDstDates::Absent,
+        pressure_source: PressureSource::ElevationDerived,
     };
 
     Ok(WeatherTimeSeries {
@@ -911,25 +900,70 @@ mod tests {
     #[test]
     fn pressure_from_elevation() {
         // Sea level: 101.325 kPa
-        let p_sea = isa_pressure_kpa(0.0);
+        let p_sea = standard_pressure_kpa(0.0);
         assert!(
             (p_sea - 101.325).abs() < 0.001,
             "sea level: got {p_sea}, expected 101.325"
         );
 
         // Denver, CO ~1609 m: ~83.4 kPa
-        let p_denver = isa_pressure_kpa(1609.0);
+        let p_denver = standard_pressure_kpa(1609.0);
         assert!(
             (p_denver - 83.4).abs() < 0.5,
             "Denver 1609m: got {p_denver}, expected ~83.4"
         );
 
         // Mexico City ~2250 m: ~77.0 kPa
-        let p_mexico = isa_pressure_kpa(2250.0);
+        let p_mexico = standard_pressure_kpa(2250.0);
         assert!(
             (p_mexico - 77.0).abs() < 1.0,
             "Mexico City 2250m: got {p_mexico}, expected ~77.0"
         );
+    }
+
+    /// The direct parser tags its series `ElevationDerived` and fills every row
+    /// with the single-source ISA pressure at the requested elevation, so a
+    /// raw `to_polars()` caller reads the exact elevation pressure while a
+    /// site-resolved consumer can supersede it.
+    #[test]
+    fn direct_parse_fills_rows_with_elevation_pressure() {
+        let elevation_m = 1609.344;
+        let csv = build_test_csv(24);
+        let result =
+            parse_resstock_csv_str(&csv, elevation_m, 39.7, -105.0, -7.0).expect("the CSV parses");
+        assert_eq!(
+            result.meta.pressure_source,
+            PressureSource::ElevationDerived
+        );
+        let expected = standard_pressure_kpa(elevation_m);
+        assert!(
+            result.pressure_kpa.iter().all(|&p| p == expected),
+            "every row must carry standard_pressure_kpa({elevation_m})"
+        );
+    }
+
+    /// A declared elevation outside the physical range, or non-finite, is
+    /// rejected fail-closed rather than clamped; the boundaries themselves
+    /// succeed.
+    #[test]
+    fn rejects_elevation_outside_the_physical_range() {
+        let csv = build_test_csv(24);
+        for elevation_m in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -500.1, 9000.1] {
+            let err = parse_resstock_csv_str(&csv, elevation_m, 39.7, -105.0, -7.0)
+                .expect_err("an out-of-range elevation is an error");
+            assert!(
+                matches!(err, WeatherError::Validation(_)),
+                "expected a validation error, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains("elevation_m"),
+                "the error names the field: {err}"
+            );
+        }
+        for elevation_m in [-500.0, -86.0, 9000.0] {
+            parse_resstock_csv_str(&csv, elevation_m, 39.7, -105.0, -7.0)
+                .expect("a boundary elevation is inside the physical range");
+        }
     }
 
     #[test]
@@ -1104,21 +1138,6 @@ Diffuse Horizontal Radiation [W/m2]
                 );
             }
         }
-    }
-
-    #[test]
-    fn isa_extreme_elevation_safe() {
-        // Beyond troposphere (~44 km), formula base goes negative.
-        // Should return the safety floor, not NaN or negative.
-        let p = isa_pressure_kpa(50_000.0);
-        assert!(
-            p > 0.0,
-            "extreme elevation should return positive pressure: {p}"
-        );
-        assert!(
-            p.is_finite(),
-            "extreme elevation should return finite pressure: {p}"
-        );
     }
 
     #[test]

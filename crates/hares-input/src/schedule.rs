@@ -1683,6 +1683,7 @@ mod tests {
             has_embedded_location: true,
             station_wmo: None,
             dst_dates: WeatherDstDates::Absent,
+            pressure_source: crate::weather::PressureSource::Explicit,
         }
     }
 

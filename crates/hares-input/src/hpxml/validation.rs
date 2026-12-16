@@ -763,6 +763,12 @@ pub fn validate_epw_location_distance(
     weather_meta: &WeatherMeta,
     max_distance_km: f64,
 ) -> Option<ValidationWarning> {
+    // A format without an embedded location (ResStock CSV) carries `0.0`
+    // placeholders, not a real station position: there is nothing to compare
+    // against, so the distance check does not apply.
+    if !weather_meta.has_embedded_location {
+        return None;
+    }
     let (Some(lat), Some(lon)) = (building.site.latitude_deg, building.site.longitude_deg) else {
         return None;
     };
@@ -915,7 +921,7 @@ fn haversine_km(lat1_deg: f64, lon1_deg: f64, lat2_deg: f64, lon2_deg: f64) -> f
 mod tests {
     use super::{
         ENERGYPLUS_SIMPLE_WINDOW_MAX_U_W_M2_K, MAX_WINDOW_U_W_M2_K, ValidationWarning,
-        validate_building_ranges, validate_hpxml_schema,
+        validate_building_ranges, validate_epw_location_distance, validate_hpxml_schema,
     };
     use crate::hpxml::building::parse_building;
 
@@ -979,6 +985,43 @@ mod tests {
         let bad = r#"<HPXML xmlns="http://hpxmlonline.com/2019/10" schemaVersion="4.0"><Building /></HPXML>"#;
         let err = validate_hpxml_schema(bad).expect_err("schema should fail");
         assert!(err.message.contains("missing required path"));
+    }
+
+    /// The site-distance check only applies to formats that embed a real
+    /// station location: a ResStock CSV's `0.0` placeholders are not a
+    /// position, so no distance warning is raised.
+    #[test]
+    fn location_distance_is_skipped_without_an_embedded_location() {
+        let xml = BASE_XML.replace(
+            "<SiteType>suburban</SiteType>",
+            "<Latitude>39.74</Latitude><Longitude>-104.99</Longitude>\
+                 <SiteType>suburban</SiteType>",
+        );
+        let building = parse_building(&xml).expect("the document parses");
+        let weather_meta = |has_embedded_location: bool| crate::WeatherMeta {
+            location: "Weather".to_string(),
+            latitude: 0.0,
+            longitude: 0.0,
+            timezone_offset_h: 0.0,
+            elevation_m: 0.0,
+            wf_allows_leap_years: true,
+            source_step_secs: 3600,
+            record_label: crate::weather::RecordLabel::IntervalEnd,
+            data_period: crate::weather::DataPeriod::complete_year(),
+            has_embedded_location,
+            station_wmo: None,
+            dst_dates: crate::WeatherDstDates::Absent,
+            pressure_source: crate::weather::PressureSource::Explicit,
+        };
+
+        assert!(
+            validate_epw_location_distance(&building, &weather_meta(true), 100.0).is_some(),
+            "an embedded location 0/0 far from the site raises the warning"
+        );
+        assert!(
+            validate_epw_location_distance(&building, &weather_meta(false), 100.0).is_none(),
+            "a format without an embedded location has no station to compare"
+        );
     }
 
     #[test]
