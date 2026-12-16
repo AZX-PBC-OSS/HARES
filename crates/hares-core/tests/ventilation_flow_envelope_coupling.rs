@@ -8,7 +8,9 @@ use arrow::array::Float64Array;
 use arrow::record_batch::RecordBatch;
 use hares_core::dwelling::DwellingBlueprintBuilder;
 use hares_core::{Dwelling, DwellingConfig, DwellingSettings, RunResult};
-use hares_input::{DefaultsSource, EquipmentSpec, InputSource, SimulationConfig, WeatherInput};
+use hares_input::{
+    DefaultsSource, EquipmentSpec, InputSource, SimulationConfig, WeatherFormat, WeatherInput,
+};
 use hares_types::{EndUse, FuelType, telemetry_keys as tk};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -35,12 +37,14 @@ destination = "memory"
     .to_string()
 }
 
-fn dwelling_config() -> DwellingConfig {
-    let fixture = project_root().join("tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh");
+/// The fixture dwelling's build configuration with the weather given: the
+/// bypass scenarios run it on synthetic constant-condition weather years.
+fn dwelling_config_with_weather(weather: WeatherInput) -> DwellingConfig {
+    let fixture = project_root().join(HPXML_FIXTURE);
     DwellingConfig {
         hpxml: InputSource::Path(fixture.join("building.xml")),
         schedule: Some(InputSource::Path(fixture.join("schedule.csv"))),
-        weather: WeatherInput::Path(fixture.join("weather.epw")),
+        weather,
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(
             SimulationConfig::from_toml(&sim_toml()).expect("sim config parses"),
@@ -51,10 +55,9 @@ fn dwelling_config() -> DwellingConfig {
     }
 }
 
-/// A dwelling whose ventilation fan is a typed HRV with the given
-/// `hours_in_operation` and `balanced` fields; every other input is the
-/// fixture's own.
-fn built_dwelling(hours_in_operation: Option<f64>, balanced: Option<bool>) -> Dwelling {
+/// The typed HRV payload the assembly scenarios vary: the given
+/// `hours_in_operation` and `balanced` fields over the shared ratings.
+fn hrv_payload(hours_in_operation: Option<f64>, balanced: Option<bool>) -> serde_json::Value {
     let mut data = serde_json::json!({
         "flow_rate_m3_s": 0.035,
         "fan_power_w": 50.0,
@@ -68,42 +71,71 @@ fn built_dwelling(hours_in_operation: Option<f64>, balanced: Option<bool>) -> Dw
     if let Some(balanced) = balanced {
         data["balanced"] = serde_json::json!(balanced);
     }
+    data
+}
+
+/// The ventilation end use's spec: a typed Ventilation payload the
+/// dwelling-level override layer lands on. The typed config serialized to
+/// its parameters is the form the HPXML resolver's own specs carry: the
+/// schedule-source power resolution reads the parameters map.
+fn fan_spec(ventilation: serde_json::Value) -> EquipmentSpec {
     let typed = hares_equipment::EquipmentConfig::with_payload(
         "Ventilation Fan".to_string(),
         "Ventilation Fan".to_string(),
         hares_equipment::ConfigPayload::Typed {
             type_name: "Ventilation".to_string(),
             version: 1,
-            data: data.clone(),
+            data: ventilation.clone(),
         },
     );
-    let mut builder =
-        DwellingBlueprintBuilder::from_config(dwelling_config()).expect("blueprint builds");
+    EquipmentSpec {
+        name: "Ventilation Fan".to_string(),
+        instance_name: None,
+        fuel_type: FuelType::Electric,
+        parameters: ventilation.as_object().cloned().unwrap_or_default(),
+        zip_params: None,
+        typed_overrides: serde_json::Map::new(),
+        typed_config: Some(typed),
+        system_id: None,
+        related_hvac_idref: None,
+        primary_role: None,
+        heating_setpoint_source: None,
+        cooling_setpoint_source: None,
+        electrical_bus_id: None,
+    }
+}
+
+/// A dwelling whose ventilation fan is the typed Ventilation payload
+/// `ventilation` carries, with `overrides` as the dwelling-level override
+/// layer above it, run on `weather`. Every other input is the fixture's
+/// own, assembled through the production blueprint builder.
+fn fan_override_dwelling(
+    ventilation: serde_json::Value,
+    overrides: Option<serde_json::Value>,
+    weather: WeatherInput,
+) -> Dwelling {
+    let mut config = dwelling_config_with_weather(weather);
+    config.settings.overrides = overrides;
+    let mut builder = DwellingBlueprintBuilder::from_config(config).expect("blueprint builds");
     builder.remove_equipment_by_end_use(&[EndUse::VENTILATION]);
     builder
-        .add_equipment_spec(EquipmentSpec {
-            name: "Ventilation Fan".to_string(),
-            instance_name: None,
-            fuel_type: FuelType::Electric,
-            // The typed config serialized to its parameters, the form the
-            // HPXML resolver's own specs carry: the schedule-source power
-            // resolution reads the parameters map.
-            parameters: data.as_object().cloned().unwrap_or_default(),
-            zip_params: None,
-            typed_overrides: serde_json::Map::new(),
-            typed_config: Some(typed),
-            system_id: None,
-            related_hvac_idref: None,
-            primary_role: None,
-            heating_setpoint_source: None,
-            cooling_setpoint_source: None,
-            electrical_bus_id: None,
-        })
+        .add_equipment_spec(fan_spec(ventilation))
         .expect("the ventilation spec joins the assembly");
     builder
         .freeze()
         .and_then(|blueprint| blueprint.build())
         .expect("dwelling builds")
+}
+
+/// A dwelling whose ventilation fan is a typed HRV with the given
+/// `hours_in_operation` and `balanced` fields; every other input is the
+/// fixture's own.
+fn built_dwelling(hours_in_operation: Option<f64>, balanced: Option<bool>) -> Dwelling {
+    fan_override_dwelling(
+        hrv_payload(hours_in_operation, balanced),
+        None,
+        WeatherInput::Path(project_root().join(HPXML_FIXTURE).join("weather.epw")),
+    )
 }
 
 /// One frame column's values across a finished run's memory report.
@@ -291,12 +323,23 @@ destination = "memory"
     )
 }
 
+/// A fixture weather file as its path input.
+fn fixture_weather(relative: &str) -> WeatherInput {
+    WeatherInput::Path(project_root().join(relative))
+}
+
 /// The dwelling a real HPXML document builds: the parity fixture's
 /// building with its ventilation fan replaced by `fan_block`, through the
 /// production entry point. The fixture's gas furnace and air conditioner
 /// are the conditioning system whose loads the ventilation recovery
 /// feeds.
-fn hpxml_dwelling(fan_block: &str, weather: &str, month: u32, day: u32, days: i64) -> Dwelling {
+fn hpxml_dwelling(
+    fan_block: &str,
+    weather: WeatherInput,
+    month: u32,
+    day: u32,
+    days: i64,
+) -> Dwelling {
     let fixture = project_root().join(HPXML_FIXTURE);
     let xml = std::fs::read_to_string(fixture.join("building.xml"))
         .expect("the fixture building must be readable");
@@ -327,7 +370,7 @@ fn hpxml_dwelling(fan_block: &str, weather: &str, month: u32, day: u32, days: i6
     Dwelling::from_config(DwellingConfig {
         hpxml: InputSource::Path(hpxml_path),
         schedule: Some(InputSource::Path(fixture.join("schedule.csv"))),
-        weather: WeatherInput::Path(project_root().join(weather)),
+        weather,
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(
             SimulationConfig::from_toml(&seasonal_sim_toml(month, day, days))
@@ -361,12 +404,20 @@ struct VentilationStepTelemetry {
 /// dwelling stopped producing shows up as a missing step value.
 fn stepped_run(
     fan_block: &str,
-    weather: &str,
+    weather: WeatherInput,
     month: u32,
     day: u32,
     days: i64,
 ) -> (Vec<VentilationStepTelemetry>, Arc<RunResult>, Dwelling) {
     let mut dwelling = hpxml_dwelling(fan_block, weather, month, day, days);
+    let series = stepped_telemetry(&mut dwelling);
+    let run = dwelling.finish().expect("the run finishes");
+    (series, run, dwelling)
+}
+
+/// Steps the dwelling through its horizon, reading the ventilation unit's
+/// own telemetry after every step.
+fn stepped_telemetry(dwelling: &mut Dwelling) -> Vec<VentilationStepTelemetry> {
     let mut series = Vec::new();
     for _ in 0..dwelling.clock.total_steps() {
         dwelling.step().expect("the stepped run succeeds");
@@ -374,7 +425,7 @@ fn stepped_run(
             .equipment()
             .iter()
             .find(|eq| eq.descriptor().name == "Ventilation Fan")
-            .expect("the HPXML fan joins the roster as the Ventilation Fan");
+            .expect("the ventilation fan joins the roster");
         let telemetry = fan.telemetry();
         let channel = |key: &str| {
             telemetry
@@ -390,6 +441,19 @@ fn stepped_run(
             exhaust_fan_power_w: channel(tk::VENT_EXHAUST_FAN_POWER_W),
         });
     }
+    series
+}
+
+/// One stepped run of the override scenarios: the per-step ventilation
+/// telemetry, the finished run's frames, and the dwelling whose resolved
+/// model reads the landed overrides back.
+fn stepped_override_run(
+    ventilation: serde_json::Value,
+    overrides: Option<serde_json::Value>,
+    weather: WeatherInput,
+) -> (Vec<VentilationStepTelemetry>, Arc<RunResult>, Dwelling) {
+    let mut dwelling = fan_override_dwelling(ventilation, overrides, weather);
+    let series = stepped_telemetry(&mut dwelling);
     let run = dwelling.finish().expect("the run finishes");
     (series, run, dwelling)
 }
@@ -424,7 +488,7 @@ fn sum_abs(values: Vec<f64>) -> f64 {
 fn an_erv_lowers_the_humid_summer_latent_load_against_an_equivalent_hrv() {
     let hrv_adjusted = stepped_run(
         &hrv_block(ADJUSTED_SENSIBLE_RATING),
-        HUMID_SUMMER_EPW,
+        fixture_weather(HUMID_SUMMER_EPW),
         SUMMER_MONTH,
         SUMMER_START_DAY,
         SUMMER_DAYS,
@@ -434,14 +498,14 @@ fn an_erv_lowers_the_humid_summer_latent_load_against_an_equivalent_hrv() {
             "<AdjustedSensibleRecoveryEfficiency>0.79</AdjustedSensibleRecoveryEfficiency>\
                     <AdjustedTotalRecoveryEfficiency>0.526</AdjustedTotalRecoveryEfficiency>",
         ),
-        HUMID_SUMMER_EPW,
+        fixture_weather(HUMID_SUMMER_EPW),
         SUMMER_MONTH,
         SUMMER_START_DAY,
         SUMMER_DAYS,
     );
     let hrv_standard = stepped_run(
         &hrv_block("<SensibleRecoveryEfficiency>0.72</SensibleRecoveryEfficiency>"),
-        HUMID_SUMMER_EPW,
+        fixture_weather(HUMID_SUMMER_EPW),
         SUMMER_MONTH,
         SUMMER_START_DAY,
         SUMMER_DAYS,
@@ -451,7 +515,7 @@ fn an_erv_lowers_the_humid_summer_latent_load_against_an_equivalent_hrv() {
             "<SensibleRecoveryEfficiency>0.72</SensibleRecoveryEfficiency>\
                     <TotalRecoveryEfficiency>0.48</TotalRecoveryEfficiency>",
         ),
-        HUMID_SUMMER_EPW,
+        fixture_weather(HUMID_SUMMER_EPW),
         SUMMER_MONTH,
         SUMMER_START_DAY,
         SUMMER_DAYS,
@@ -502,7 +566,7 @@ fn an_erv_keeps_sensible_recovery_and_frost_derating_in_cold_winter() {
             "<AdjustedSensibleRecoveryEfficiency>0.79</AdjustedSensibleRecoveryEfficiency>\
                     <AdjustedTotalRecoveryEfficiency>0.526</AdjustedTotalRecoveryEfficiency>",
         ),
-        FIXTURE_WINTER_EPW,
+        fixture_weather(FIXTURE_WINTER_EPW),
         WINTER_MONTH,
         WINTER_START_DAY,
         WINTER_DAYS,
@@ -521,7 +585,7 @@ fn an_erv_keeps_sensible_recovery_and_frost_derating_in_cold_winter() {
 
     let (_, balanced_run, _) = stepped_run(
         &balanced_block(),
-        FIXTURE_WINTER_EPW,
+        fixture_weather(FIXTURE_WINTER_EPW),
         WINTER_MONTH,
         WINTER_START_DAY,
         WINTER_DAYS,
@@ -549,14 +613,14 @@ fn a_balanced_fan_stays_recovery_free_in_both_seasons() {
     for (label, weather, month, day, days) in [
         (
             "winter",
-            FIXTURE_WINTER_EPW,
+            fixture_weather(FIXTURE_WINTER_EPW),
             WINTER_MONTH,
             WINTER_START_DAY,
             WINTER_DAYS,
         ),
         (
             "summer",
-            HUMID_SUMMER_EPW,
+            fixture_weather(HUMID_SUMMER_EPW),
             SUMMER_MONTH,
             SUMMER_START_DAY,
             SUMMER_DAYS,
@@ -597,5 +661,457 @@ fn a_balanced_fan_stays_recovery_free_in_both_seasons() {
              got {:?}",
             ventilation
         );
+    }
+}
+
+/// An HPXML HRV or ERV declares no bypass fields, so neither ever actuates a
+/// bypass damper: the economizer is strictly opt-in, and the warm summer
+/// window whose outdoor temperatures span the old 18..24 °C default band must
+/// still recover heat. This is the end-to-end form of the default-disabled
+/// reproducer at the production HPXML entry point.
+#[test]
+fn an_hpxml_hrv_and_erv_never_bypass_without_an_explicit_opt_in() {
+    for (label, fan_block) in [
+        (
+            "HRV",
+            hrv_block("<SensibleRecoveryEfficiency>0.72</SensibleRecoveryEfficiency>"),
+        ),
+        (
+            "ERV",
+            erv_block(
+                "<SensibleRecoveryEfficiency>0.72</SensibleRecoveryEfficiency>\
+                 <TotalRecoveryEfficiency>0.48</TotalRecoveryEfficiency>",
+            ),
+        ),
+    ] {
+        let (series, _, _) = stepped_run(
+            &fan_block,
+            fixture_weather(HUMID_SUMMER_EPW),
+            SUMMER_MONTH,
+            SUMMER_START_DAY,
+            SUMMER_DAYS,
+        );
+        assert!(
+            series.iter().any(|s| s.sensible_recovery_w != 0.0),
+            "the {label} must recover sensible heat in the summer window"
+        );
+        for (step, s) in series.iter().enumerate() {
+            assert_eq!(
+                s.bypass_active, 0.0,
+                "step {step}: an HPXML {label} with no bypass opt-in must never bypass"
+            );
+        }
+    }
+}
+
+// ===========================================================================
+// The opt-in economizer bypass: the override layer couples into the run
+// ===========================================================================
+//
+// An HPXML document never configures the bypass (the resolver passes no
+// bypass fields), so the only path that actuates the damper is the
+// dwelling-level override layer landing the full three-field opt-in on the
+// fan's typed config. The scenarios below run it on a synthetic weather
+// year holding one constant outdoor condition, so the bypass predicate's
+// inputs are hermetic and its actuation and lockouts are readable step by
+// step.
+
+/// The one-day January scenario's occupied window in steps: the fixture's
+/// heating setpoint holds the zone at 71 F from 06:00, so from noon the
+/// zone temperature has long settled at 21.7 C, above the scenarios' 19 C
+/// outdoor air and below every lockout's threshold.
+const OCCUPIED_WINDOW: std::ops::Range<usize> = 48..88;
+
+/// A synthetic weather year holding one constant dry bulb and dew point:
+/// the hermetic outdoor condition each bypass scenario needs.
+fn constant_weather(dry_bulb_c: f64, dew_point_c: f64) -> WeatherInput {
+    let mut lines = vec![
+        "LOCATION,Test Site,CO,USA,TMY3,999999,39.74,-104.99,-7.0,1609.3".to_string(),
+        "DESIGN CONDITIONS,0".to_string(),
+        "GROUND TEMPERATURES,0".to_string(),
+        "TYPICAL/EXTREME PERIODS,0".to_string(),
+        "HOLIDAYS/DAYLIGHT SAVINGS,No,0,0,0".to_string(),
+        "COMMENTS 1,synthetic".to_string(),
+        "COMMENTS 2,synthetic".to_string(),
+        "DATA PERIODS,1,1,Data,Sunday, 1/ 1,12/31".to_string(),
+    ];
+    use chrono::{Datelike, Timelike};
+    let mut timestamp = chrono::NaiveDate::from_ymd_opt(2023, 1, 1)
+        .expect("valid date")
+        .and_hms_opt(0, 0, 0)
+        .expect("valid time");
+    for _ in 0..8760 {
+        let row = [
+            timestamp.year().to_string(),
+            timestamp.month().to_string(),
+            timestamp.day().to_string(),
+            (timestamp.hour() + 1).to_string(),
+            "0".to_string(),
+            "A0A0A0A0*0*0*0*0*0*0*0*0*0*0*0*0*0*0*0*0*0*0*0*0*0*0*0*0*0*0*0*0".to_string(),
+            dry_bulb_c.to_string(),
+            dew_point_c.to_string(),
+            "50".to_string(),
+            "101325".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            "300".to_string(),
+            "100".to_string(),
+            "200".to_string(),
+            "50".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            "180".to_string(),
+            "3.5".to_string(),
+            "4".to_string(),
+            "4".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+        ];
+        lines.push(row.join(","));
+        timestamp += chrono::Duration::hours(1);
+    }
+    WeatherInput::Text {
+        content: lines.join("\n").into(),
+        format: WeatherFormat::Epw,
+    }
+}
+
+/// The full three-field bypass opt-in as the dwelling-level override layer
+/// addressed to the fan.
+fn bypass_overrides(
+    min_outdoor_c: f64,
+    max_outdoor_c: f64,
+    indoor_floor_c: f64,
+) -> Option<serde_json::Value> {
+    Some(serde_json::json!({
+        "Ventilation Fan": {
+            "bypass_temp_min_c": min_outdoor_c,
+            "bypass_temp_max_c": max_outdoor_c,
+            "bypass_indoor_min_temp_c": indoor_floor_c,
+        }
+    }))
+}
+
+/// A resolved parameter the dwelling's model reports for the ventilation fan.
+fn resolved_fan_parameter(dwelling: &Dwelling, parameter: &str) -> f64 {
+    dwelling
+        .resolved_model()
+        .equipment
+        .iter()
+        .find(|eq| eq.name == "Ventilation Fan")
+        .expect("the ventilation fan's resolved parameters are published")
+        .parameters
+        .iter()
+        .find(|p| p.name == parameter)
+        .unwrap_or_else(|| {
+            panic!("the ventilation fan publishes the {parameter} resolved parameter")
+        })
+        .value
+}
+
+/// Whether the ventilation fan's resolved model reports a parameter at all.
+fn resolves_fan_parameter(dwelling: &Dwelling, parameter: &str) -> bool {
+    dwelling
+        .resolved_model()
+        .equipment
+        .iter()
+        .find(|eq| eq.name == "Ventilation Fan")
+        .expect("the ventilation fan's resolved parameters are published")
+        .parameters
+        .iter()
+        .any(|p| p.name == parameter)
+}
+
+/// An HPXML HRV whose document declares no bypass keeps its rated recovery
+/// in circuit at warm shoulder-season outdoor temperatures: no damper ever
+/// actuates (the old 18..24 C default would have actuated one at 23.5 C),
+/// and the 0.76 SRE core delivers materially less unrecovered ventilation
+/// load than an otherwise identical 0.01 SRE unit.
+#[test]
+fn an_hpxml_hrv_keeps_its_rated_recovery_at_warm_shoulder_outdoor_temperatures() {
+    for outdoor_c in [23.5, 24.5] {
+        let weather = constant_weather(outdoor_c, outdoor_c - 10.0);
+        let rated = stepped_run(
+            &hrv_block("<SensibleRecoveryEfficiency>0.76</SensibleRecoveryEfficiency>"),
+            weather.clone(),
+            WINTER_MONTH,
+            WINTER_START_DAY,
+            1,
+        );
+        let weak = stepped_run(
+            &hrv_block("<SensibleRecoveryEfficiency>0.01</SensibleRecoveryEfficiency>"),
+            weather,
+            WINTER_MONTH,
+            WINTER_START_DAY,
+            1,
+        );
+        for (label, run, sre) in [("0.76 SRE", &rated, 0.76), ("0.01 SRE", &weak, 0.01)] {
+            let expected = hares_physics::ventilation::derive_hrv_erv_effectiveness(
+                hares_physics::ventilation::SensibleRecoveryRating::Sre(sre),
+                None,
+                RATED_FLOW_CFM * hares_physics::constants::CFM_TO_M3_S,
+                RATED_FAN_POWER_W,
+            )
+            .expect("the fixture's recovery rating is physical");
+            assert_eq!(
+                run.2
+                    .thermal_solver()
+                    .config()
+                    .ventilation
+                    .sensible_recovery_efficiency,
+                expected.sensible,
+                "the {label} HRV's derived rated effectiveness must reach the envelope \
+                 unchanged at {outdoor_c} C outdoor"
+            );
+            for (step, s) in run.0.iter().enumerate() {
+                assert_eq!(
+                    s.bypass_active, 0.0,
+                    "step {step}: the {label} HRV with no bypass opt-in must never bypass \
+                     at {outdoor_c} C outdoor"
+                );
+            }
+        }
+        let rated_recovery: f64 = rated.0.iter().map(|s| s.sensible_recovery_w.abs()).sum();
+        let weak_recovery: f64 = weak.0.iter().map(|s| s.sensible_recovery_w.abs()).sum();
+        assert!(
+            weak_recovery > 0.0 && rated_recovery > 2.0 * weak_recovery,
+            "the 0.76 SRE core must keep its rated recovery working at {outdoor_c} C \
+             outdoor against the 0.01 SRE twin, got {rated_recovery} W vs {weak_recovery} W"
+        );
+        let rated_gain = forced_ventilation_magnitude(&rated.1);
+        let weak_gain = forced_ventilation_magnitude(&weak.1);
+        assert!(
+            weak_gain > 0.0 && rated_gain < 0.7 * weak_gain,
+            "the 0.76 SRE HRV's unrecovered ventilation load must sit materially below \
+             the 0.01 SRE twin's at {outdoor_c} C outdoor, got {rated_gain} vs {weak_gain}"
+        );
+    }
+}
+
+/// A full three-field bypass override lands through the real override layer
+/// and actuates the damper across the occupied window: the effective
+/// recovery zeroes, the supply fan runs at its bypass fraction, and the
+/// envelope's unrecovered ventilation exchange grows against the same
+/// dwelling without the override.
+#[test]
+fn a_full_bypass_override_actuates_free_cooling_and_couples_to_the_envelope() {
+    let weather = constant_weather(19.0, 9.0);
+    let ventilation = hrv_payload(None, None);
+    let (on_series, on_run, on_dwelling) = stepped_override_run(
+        ventilation.clone(),
+        bypass_overrides(17.0, 26.0, 10.0),
+        weather.clone(),
+    );
+    let (off_series, off_run, off_dwelling) = stepped_override_run(ventilation, None, weather);
+
+    // The override landed: the resolved model reports the configured band,
+    // and the unconfigured twin reports the bypass off with no thresholds.
+    assert_eq!(
+        resolved_fan_parameter(&on_dwelling, "bypass_configured"),
+        1.0,
+        "the override must configure the fan's bypass"
+    );
+    for (parameter, expected) in [
+        ("bypass_temp_min_c", 17.0),
+        ("bypass_temp_max_c", 26.0),
+        ("bypass_indoor_min_temp_c", 10.0),
+    ] {
+        assert_eq!(
+            resolved_fan_parameter(&on_dwelling, parameter),
+            expected,
+            "the override's {parameter} threshold must read back"
+        );
+    }
+    assert_eq!(
+        resolved_fan_parameter(&off_dwelling, "bypass_configured"),
+        0.0,
+        "the fan without the override must stay unconfigured"
+    );
+    assert!(
+        !resolves_fan_parameter(&off_dwelling, "bypass_temp_min_c"),
+        "an unconfigured bypass publishes no threshold parameters"
+    );
+
+    // The scenario: the zone sat above the 19 C outdoor air and above the
+    // 10 C floor through the occupied window, so the predicate's direction
+    // and floor tests genuinely passed there.
+    let indoor = frame_column(&on_run, "Temperature - Indoor (C)");
+    for step in OCCUPIED_WINDOW {
+        assert!(
+            indoor[step] > 19.0,
+            "step {step}: the zone must sit above the 19 C outdoor air, got {}",
+            indoor[step]
+        );
+        assert_eq!(
+            on_series[step].bypass_active, 1.0,
+            "step {step}: the configured bypass must actuate in the occupied window"
+        );
+        assert_eq!(
+            on_series[step].sensible_recovery_w, 0.0,
+            "step {step}: the bypass must zero the effective recovery"
+        );
+        assert!(
+            (on_series[step].supply_fan_power_w - 0.6 * off_series[step].supply_fan_power_w).abs()
+                < 1e-9,
+            "step {step}: the bypass must scale the supply fan to its 0.6 fraction, \
+             got {} against {} W",
+            on_series[step].supply_fan_power_w,
+            off_series[step].supply_fan_power_w
+        );
+        assert_eq!(
+            off_series[step].bypass_active, 0.0,
+            "step {step}: the same fan without the override must never bypass"
+        );
+    }
+    // The bypassed core's unrecovered exchange reaches the envelope: the
+    // solver's ventilation load grows once the damper opens.
+    let on_gain = forced_ventilation_magnitude(&on_run);
+    let off_gain = forced_ventilation_magnitude(&off_run);
+    assert!(
+        on_gain > off_gain,
+        "the bypassed run's unrecovered ventilation exchange must exceed the \
+         recovering twin's, got {on_gain} vs {off_gain}"
+    );
+}
+
+/// A configured bypass stays put and the recovery core stays in circuit
+/// when the thermodynamic gate locks the damper out: outdoor air warmer
+/// than the zone the air conditioner holds, and an indoor comfort floor
+/// above any temperature the zone reaches.
+#[test]
+fn a_configured_bypass_re_engages_recovery_when_locked_out() {
+    for (label, overrides, weather, ceiling_c) in [
+        (
+            "outdoor air warmer than the zone",
+            bypass_overrides(17.0, 40.0, 10.0),
+            constant_weather(30.0, 15.0),
+            30.0,
+        ),
+        (
+            "the indoor comfort floor above the zone",
+            bypass_overrides(17.0, 26.0, 40.0),
+            constant_weather(19.0, 9.0),
+            40.0,
+        ),
+    ] {
+        let (series, run, _) = stepped_override_run(hrv_payload(None, None), overrides, weather);
+        let indoor = frame_column(&run, "Temperature - Indoor (C)");
+        let max_indoor = indoor.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            max_indoor < ceiling_c,
+            "the {label} scenario must hold the zone below the {ceiling_c} C lockout, \
+             got {max_indoor} C"
+        );
+        for (step, s) in series.iter().enumerate() {
+            assert_eq!(
+                s.bypass_active, 0.0,
+                "step {step}: the {label} lockout must keep the damper put"
+            );
+        }
+        let recovered: f64 = series.iter().map(|s| s.sensible_recovery_w.abs()).sum();
+        assert!(
+            recovered > 0.0,
+            "the {label} lockout must re-engage the recovery core, got {recovered} W"
+        );
+    }
+}
+
+/// A lower layer's configured bypass is disabled by a three-null override:
+/// the damper never actuates where the configured twin's does, the recovery
+/// core stays in circuit, and the resolved model reports the bypass
+/// unconfigured with no threshold parameters.
+#[test]
+fn a_three_null_override_disables_the_lower_layer_configured_bypass() {
+    let weather = constant_weather(19.0, 9.0);
+    let mut ventilation = hrv_payload(None, None);
+    ventilation["bypass_temp_min_c"] = serde_json::json!(17.0);
+    ventilation["bypass_temp_max_c"] = serde_json::json!(26.0);
+    ventilation["bypass_indoor_min_temp_c"] = serde_json::json!(10.0);
+    let nulls = serde_json::json!({
+        "Ventilation Fan": {
+            "bypass_temp_min_c": serde_json::Value::Null,
+            "bypass_temp_max_c": serde_json::Value::Null,
+            "bypass_indoor_min_temp_c": serde_json::Value::Null,
+        }
+    });
+
+    let (enabled_series, _, _) = stepped_override_run(ventilation.clone(), None, weather.clone());
+    let (disabled_series, _, disabled_dwelling) =
+        stepped_override_run(ventilation, Some(nulls), weather);
+
+    // The scenario: the lower layer's bypass really actuates in the
+    // occupied window, so the null run's silence is the override's own work.
+    for step in OCCUPIED_WINDOW {
+        assert_eq!(
+            enabled_series[step].bypass_active, 1.0,
+            "step {step}: the lower layer's configured bypass must actuate in the \
+             occupied window"
+        );
+        assert_eq!(
+            disabled_series[step].bypass_active, 0.0,
+            "step {step}: the three-null override must disable the bypass"
+        );
+    }
+    assert!(
+        disabled_series.iter().any(|s| s.sensible_recovery_w != 0.0),
+        "the disabled run's recovery core must stay in circuit"
+    );
+    assert_eq!(
+        resolved_fan_parameter(&disabled_dwelling, "bypass_configured"),
+        0.0,
+        "the three-null override must read back as unconfigured"
+    );
+    assert!(
+        !resolves_fan_parameter(&disabled_dwelling, "bypass_temp_min_c"),
+        "a disabled bypass publishes no threshold parameters"
+    );
+}
+
+/// An incomplete bypass override fails the dwelling build closed with the
+/// missing fields named, rather than actuating a damper on a partial band.
+#[test]
+fn an_incomplete_bypass_override_fails_the_dwelling_build_closed() {
+    for (label, overrides, missing) in [
+        (
+            "band-only",
+            serde_json::json!({"Ventilation Fan": {"bypass_temp_min_c": 17.0}}),
+            ["bypass_temp_max_c", "bypass_indoor_min_temp_c"].as_slice(),
+        ),
+        (
+            "floorless band",
+            serde_json::json!({
+                "Ventilation Fan": {"bypass_temp_min_c": 17.0, "bypass_temp_max_c": 26.0}
+            }),
+            ["bypass_indoor_min_temp_c"].as_slice(),
+        ),
+    ] {
+        let mut config = dwelling_config_with_weather(constant_weather(19.0, 9.0));
+        config.settings.overrides = Some(overrides);
+        let mut builder = DwellingBlueprintBuilder::from_config(config).expect("blueprint builds");
+        builder.remove_equipment_by_end_use(&[EndUse::VENTILATION]);
+        builder
+            .add_equipment_spec(fan_spec(hrv_payload(None, None)))
+            .expect("the ventilation spec joins the assembly");
+        let err = builder
+            .freeze()
+            .and_then(|blueprint| blueprint.build())
+            .err()
+            .unwrap_or_else(|| panic!("the {label} bypass override must fail the build"));
+        for field in missing {
+            assert!(
+                err.to_string().contains(field),
+                "the {label} override's error must name the missing {field}: {err}"
+            );
+        }
     }
 }
