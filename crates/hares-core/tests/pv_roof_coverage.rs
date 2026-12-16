@@ -1210,11 +1210,9 @@ fn multi_array_hybrid_registers_each_arrays_roof_coverage() {
     );
 }
 
-/// The sample `base-pv.xml` with its single roof replaced by the given flat
-/// roofs, declared in the given boundary order, with the sample's attic
-/// attached to each of them.
-fn flat_roofs_xml(roofs: &[(&str, f64)]) -> String {
-    let xml = base_pv_xml();
+/// The given HPXML with its roofs replaced by the given flat roofs, declared
+/// in the given boundary order, with the sample's attic attached to each.
+fn flat_roofs_in_xml(xml: &str, roofs: &[(&str, f64)]) -> String {
     let mut block = String::from("<Roofs>");
     for (id, area_ft2) in roofs {
         block.push_str(&format!(
@@ -1236,13 +1234,19 @@ fn flat_roofs_xml(roofs: &[(&str, f64)]) -> String {
         ));
     }
     block.push_str("\n        </Roofs>");
-    let start = xml.find("<Roofs>").expect("base-pv.xml declares Roofs");
-    let end = xml.find("</Roofs>").expect("base-pv.xml closes Roofs") + "</Roofs>".len();
+    let start = xml.find("<Roofs>").expect("the HPXML declares Roofs");
+    let end = xml.find("</Roofs>").expect("the HPXML closes Roofs") + "</Roofs>".len();
     // The attic's `<AttachedToRoof idref='Roof1'/>` is left as the sample
     // wrote it: a roof joins the attic through its own `<InteriorAdjacentTo>`,
     // so the second roof needs no attic reference and the sample's single
     // reference stays valid.
     format!("{}{}{}", &xml[..start], block, &xml[end..])
+}
+
+/// The sample `base-pv.xml` with its single roof replaced by the given flat
+/// roofs.
+fn flat_roofs_xml(roofs: &[(&str, f64)]) -> String {
+    flat_roofs_in_xml(&base_pv_xml(), roofs)
 }
 
 /// The given XML with its `<Photovoltaics>` block replaced by one
@@ -1597,13 +1601,71 @@ fn multi_array_attachment_reserves_roof_area_before_auto_attachment() {
     );
 }
 
+/// A hybrid battery's explicit DC-PV attachment reserves roof area before a
+/// standalone array's automatic placement, just like a standalone explicit
+/// attachment does.
+#[test]
+fn hybrid_attachment_reserves_roof_area_before_auto_attachment() {
+    let roofs = [("Roof1", 430.56), ("Roof2", 645.83)];
+    let xml = photovoltaics_xml(
+        &flat_roofs_in_xml(
+            &std::fs::read_to_string(
+                repo_root().join("tests/fixtures/hpxml/ochre_samples/base-pv-battery.xml"),
+            )
+            .expect("the PV-battery fixture reads"),
+            &roofs,
+        ),
+        &[(6_000.0, 0.0, 180.0)],
+    );
+    let baseline = base_pv_dwelling_with_overrides(
+        "hybrid-reserve-baseline",
+        &xml,
+        json!({"Battery": {"bms_mode": "\"Manual\""}}),
+    )
+    .expect("the baseline builds");
+    let large_id = flat_roofs_by_area(&baseline, &xml)
+        .last()
+        .expect("the larger roof is registered")
+        .surface_id;
+
+    let dwelling = base_pv_dwelling_with_overrides(
+        "hybrid-reserve",
+        &xml,
+        json!({"Battery": {
+            "bms_mode": "\"Manual\"",
+            "dc_pv": {
+                "capacity_w": 10_000.0,
+                "tilt_deg": 0.0,
+                "azimuth_deg": 180.0,
+                "attached_boundary_id": large_id
+            },
+            "inverter_ac_limit_w": 10_000.0
+        }}),
+    )
+    .expect("the explicitly attached hybrid dwelling builds");
+    let roofs_by_area = flat_roofs_by_area(&dwelling, &xml);
+    let small = &roofs_by_area[0];
+    let large = &roofs_by_area[1];
+    assert_eq!(
+        pv_attachment(&dwelling, "Battery"),
+        Some((large.surface_id, 10_000.0)),
+        "the hybrid's explicit binding stays on the larger roof"
+    );
+    assert_eq!(
+        pv_attachment(&dwelling, "PV"),
+        Some((small.surface_id, 6_000.0)),
+        "the automatic standalone array takes the roof with the larger remaining area"
+    );
+}
+
 /// A flat roof matches a tilted array, and a flat array at the inclusive tilt
 /// threshold matches a tilted roof, independently of their azimuths.
 #[test]
 fn flat_roof_and_flat_pv_match_independently_of_azimuth() {
+    let flat_roof_pitch = 12.0 * 1e-6_f64.to_radians().tan();
     let flat_roof = flat_roof_pv_xml(&[("Roof1", 861.11)], &[(4_000.0, 5.0, 0.0)]).replacen(
         "<Pitch>0.0</Pitch>",
-        "<Pitch>0.0</Pitch><Azimuth>90</Azimuth>",
+        &format!("<Pitch>{flat_roof_pitch}</Pitch><Azimuth>90</Azimuth>"),
         1,
     );
     let five_degree_pitch = 12.0 * 5.0_f64.to_radians().tan();

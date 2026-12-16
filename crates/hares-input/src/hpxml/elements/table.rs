@@ -2118,12 +2118,12 @@ pub static LOAD: HpxmlElement = HpxmlElement {
     description: "an appliance's or pool's annual energy load",
 };
 
-/// the zone or space the equipment or load sits in
+/// the equipment or load's zone, space, or mount location
 pub static LOCATION: HpxmlElement = HpxmlElement {
     name: "Location",
     context: "BuildingDetails/Appliances/ClothesDryer/Location | BuildingDetails/Appliances/ClothesWasher/Location | BuildingDetails/Appliances/CookingRange/Location | BuildingDetails/Appliances/Dehumidifier/Location; and 8 more parent paths in the fixture corpus",
     unit: None,
-    description: "the zone or space the equipment or load sits in",
+    description: "the equipment or load's zone, space, or mount location",
 };
 
 /// the site's longitude, degrees
