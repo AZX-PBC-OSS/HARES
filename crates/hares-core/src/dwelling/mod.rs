@@ -3005,6 +3005,7 @@ fn assemble_from_blueprint_with_seed(
             &ctx,
             &bp.building,
             indoor_zone,
+            &override_root,
         )?;
     }
 

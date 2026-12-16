@@ -871,6 +871,120 @@ fn merge_zip_override(
     Ok(Some(zip))
 }
 
+pub(crate) const HVAC_LOAD_FRACTION_KEYS: [&str; 3] = [
+    "fraction_heating_load_served",
+    "fraction_cooling_load_served",
+    "fraction_load_served",
+];
+
+/// Whether a spec defers any capacity axis to autosizing.
+pub(crate) fn defers_capacity_to_autosizing(spec: &hares_input::EquipmentSpec) -> bool {
+    ["autosize_heating", "autosize_cooling", "autosize_backup"]
+        .iter()
+        .any(|key| spec.parameters.get(*key).and_then(Value::as_bool) == Some(true))
+}
+
+/// Supply the typed schema an autosized spec's fraction overrides are checked
+/// against. A pending spec has no typed payload yet, so the registry's valid
+/// sample supplies only the schema probe; none of its values enter the spec.
+fn autosize_fraction_override_schema(
+    spec: &hares_input::EquipmentSpec,
+) -> Result<(String, Map<String, Value>)> {
+    let config = spec
+        .typed_config
+        .clone()
+        .or_else(|| hares_equipment::sample_config::sample_config_for_class(&spec.name))
+        .ok_or_else(|| {
+            HaresError::Equipment(format!(
+                "equipment '{}': no typed config schema is registered for autosizing",
+                spec.effective_instance_name()
+            ))
+        })?;
+    let ConfigPayload::Typed {
+        type_name,
+        data: Value::Object(data),
+        ..
+    } = config.payload
+    else {
+        return Err(HaresError::Equipment(format!(
+            "equipment '{}': autosizing requires a typed config schema",
+            spec.effective_instance_name()
+        )));
+    };
+    Ok((type_name, data))
+}
+
+/// Land the effective load-fraction overrides on specs whose capacities are
+/// deferred to autosizing. The ordinary equipment merge runs after autosizing,
+/// but the sized nameplate must already reflect the same fraction the runtime
+/// roster will read. Wildcards follow the typed schema, class and instance
+/// layers retain their ordinary precedence, and Ideal HVAC keeps its single
+/// heating-first fraction control on both sizing axes.
+pub(crate) fn apply_hvac_load_fraction_overrides_for_autosize(
+    specs: &mut [hares_input::EquipmentSpec],
+    overrides: &Value,
+) -> Result<()> {
+    let Value::Object(root) = overrides else {
+        return Err(non_object_overrides(overrides));
+    };
+    for spec in specs {
+        if !defers_capacity_to_autosizing(spec) {
+            continue;
+        }
+        let layers = hares_input::hpxml::override_layers_for_spec(root, spec)?;
+        let has_fraction_override = layers.all_ascending().any(|(_, layer)| {
+            HVAC_LOAD_FRACTION_KEYS
+                .iter()
+                .any(|key| layer.contains_key(*key))
+        });
+        if has_fraction_override {
+            let (type_name, schema) = autosize_fraction_override_schema(spec)?;
+            if let Some((_, wildcard)) = layers.wildcard {
+                for key in HVAC_LOAD_FRACTION_KEYS {
+                    if let Some(value) = wildcard.get(key)
+                        && typed_reads(
+                            &type_name,
+                            &schema,
+                            key,
+                            value,
+                            spec.effective_instance_name(),
+                        )?
+                    {
+                        spec.parameters.insert(key.to_string(), value.clone());
+                    }
+                }
+            }
+            for (_, layer) in layers.targeted() {
+                for key in HVAC_LOAD_FRACTION_KEYS {
+                    if let Some(value) = layer.get(key) {
+                        spec.parameters.insert(key.to_string(), value.clone());
+                    }
+                }
+            }
+        }
+
+        if spec.name == "Ideal HVAC" {
+            let equipment = spec.effective_instance_name().to_string();
+            remove_override_shadowed_ideal_fractions(
+                &mut spec.parameters,
+                layers,
+                "Ideal HVAC",
+                &equipment,
+            );
+            let effective = HVAC_LOAD_FRACTION_KEYS
+                .iter()
+                .find_map(|key| spec.parameters.get(*key).and_then(Value::as_f64));
+            if let Some(fraction) = effective {
+                for key in HVAC_LOAD_FRACTION_KEYS {
+                    spec.parameters
+                        .insert(key.to_string(), Value::from(fraction));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The config of `spec` with the dwelling's equipment overrides applied:
 /// the wildcard's parameters the equipment reads, then its class entry,
 /// then its instance-qualified entry.
@@ -2434,11 +2548,11 @@ pub(super) mod tests {
     use hares_types::FuelType;
 
     use super::{
-        apply_spec_bag_to_typed_config, building_to_boundary_inputs, building_to_zone_inputs,
-        chrono_to_std_duration, derive_partition_finish_layers, duration_to_u32_secs,
-        equipment_config_from_spec, find_zone_idx, merged_equipment_config,
-        override_constant_setpoint_value, resolve_exterior, validate_equipment_override_keys,
-        validate_wildcard_override, zone_type_to_label,
+        apply_hvac_load_fraction_overrides_for_autosize, apply_spec_bag_to_typed_config,
+        building_to_boundary_inputs, building_to_zone_inputs, chrono_to_std_duration,
+        derive_partition_finish_layers, duration_to_u32_secs, equipment_config_from_spec,
+        find_zone_idx, merged_equipment_config, override_constant_setpoint_value, resolve_exterior,
+        validate_equipment_override_keys, validate_wildcard_override, zone_type_to_label,
     };
     use hares_types::HaresError;
 
@@ -3093,6 +3207,40 @@ pub(super) mod tests {
             Some(0.9),
             "the resolution's cooling value stands beside it"
         );
+    }
+
+    /// Autosizing reads the same unshadowed Ideal HVAC fraction as the
+    /// runtime merge, on both axes and on the generic key its rebuild reads.
+    #[test]
+    fn autosize_ideal_fraction_override_uses_the_unshadowed_value_on_both_axes() {
+        for overridden_key in [
+            "fraction_heating_load_served",
+            "fraction_cooling_load_served",
+        ] {
+            let mut spec = ideal_hvac_spec();
+            spec.parameters
+                .insert("autosize_heating".to_string(), json!(true));
+            spec.parameters
+                .insert("autosize_cooling".to_string(), json!(true));
+            let overrides = json!({"Ideal HVAC": {overridden_key: 0.4}});
+            apply_hvac_load_fraction_overrides_for_autosize(
+                std::slice::from_mut(&mut spec),
+                &overrides,
+            )
+            .expect("the Ideal HVAC fraction override lands for autosizing");
+
+            for key in [
+                "fraction_heating_load_served",
+                "fraction_cooling_load_served",
+                "fraction_load_served",
+            ] {
+                assert_eq!(
+                    spec.parameters.get(key).and_then(Value::as_f64),
+                    Some(0.4),
+                    "{overridden_key}: {key} must carry the unshadowed fraction"
+                );
+            }
+        }
     }
 
     /// An explicit null on one fraction channel unsets that channel; it
